@@ -12,6 +12,7 @@ in the dependent binary.
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -269,6 +270,158 @@ class ReactiveSklibIncrementalTests(unittest.TestCase):
         self.assertEqual(
             self.snapshot_obj_mtimes(binary, "unrelated*.o"), unrelated_before
         )
+
+    def test_native_archive_sklib_edits_do_not_reemit_all_functions(self):
+        """Editing `.sk` in a `.sklib` that bundles native `.a` object code
+        must NOT invalidate `computeFunctionChunk` across unrelated units, while
+        editing the bundled native `.c`/`.a` archive still triggers relinking.
+        """
+        app_flags = ["--release", "-O2", "--verify", "--debug-skstore"]
+
+        def build_native_archive(c_val):
+            c_src = self.write(
+                "nathelper.c",
+                f"#include <stdint.h>\nint64_t sk_test_nathelper(void) {{ return {c_val}; }}\n",
+            )
+            obj = self.root / "nathelper.o"
+            arc = self.root / "libnathelper.a"
+            subprocess.run(
+                ["clang", "-O0", "-c", str(c_src), "-o", str(obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if arc.exists():
+                arc.unlink()
+            ar_bin = shutil.which("llvm-ar") or "ar"
+            subprocess.run(
+                [ar_bin, "crs", str(arc), str(obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return arc
+
+        def build_natlib(nat_src, arc):
+            db = self.root / "natlib.db"
+            out = self.libs / "libnatlib.sklib"
+            db_flag = "--data" if db.exists() else "--init"
+            res = subprocess.run(
+                [
+                    self.compiler,
+                    "--emit=sklib",
+                    "--sklib-name=natlib",
+                    "-L",
+                    str(self.libs),
+                    db_flag,
+                    str(db),
+                    "-o",
+                    str(out),
+                    str(arc),
+                    str(nat_src),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            self.assertEqual(
+                res.returncode, 0, f"{res.stdout}\n{res.stderr}".strip()
+            )
+
+        nat_v1 = (
+            "module NatLib;\n"
+            '@cpp_extern("sk_test_nathelper")\n'
+            "@no_alloc\n"
+            "native fun nativeVal(): Int;\n"
+            "@no_inline fun compute(x: Int): Int { x + nativeVal() }\n"
+            "module end;\n"
+        )
+        unrelated_src = self.write(
+            "untouched.sk",
+            'module Untouched;\n@no_inline fun label(): String { "steady" }\nmodule end;\n',
+        )
+        main_src = self.write(
+            "main_nat.sk",
+            "fun main(): void {\n"
+            "  print_raw(`${Untouched.label()}:${NatLib.compute(1)}`);\n"
+            "}\n",
+        )
+        nat_src = self.write("natlib.sk", nat_v1)
+        arc = build_native_archive(41)
+        build_natlib(nat_src, arc)
+
+        binary, _ = self.build_app(
+            [unrelated_src, main_src], deps=["natlib"], extra=app_flags
+        )
+        self.assertEqual(self.run_binary(binary), "steady:42")
+        all_objs_before = self.snapshot_obj_mtimes(binary, "*.o")
+        self.assertTrue(
+            all_objs_before,
+            "expected compiled .o files before incremental edits",
+        )
+
+        # 1. Comment-only edit in the `.sklib` with bundled C object code:
+        #    ZERO functions may be re-emitted and ZERO `.o` files recompiled!
+        self.write("natlib.sk", "// harmless comment edit\n" + nat_v1)
+        build_natlib(nat_src, arc)
+        binary, res_comment = self.build_app(
+            [unrelated_src, main_src], deps=["natlib"], extra=app_flags
+        )
+        self.assertEqual(self.run_binary(binary), "steady:42")
+        combined_log = res_comment.stdout + "\n" + res_comment.stderr
+        self.assertNotIn(
+            "WRITTEN:  /reactive/emit/functions/",
+            combined_log,
+            "comment-only edit in native-archive .sklib must not re-emit functions",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes(binary, "*.o"), all_objs_before
+        )
+
+        # 2. 1-line body edit in `NatLib.compute`: `NatLib.compute` IS re-emitted
+        #    (positive control for the log format), while the untouched unit is
+        #    neither re-emitted nor recompiled.
+        nat_v2 = nat_v1.replace("x + nativeVal()", "x + nativeVal() + 10")
+        self.write("natlib.sk", nat_v2)
+        build_natlib(nat_src, arc)
+        binary, res_body = self.build_app(
+            [unrelated_src, main_src], deps=["natlib"], extra=app_flags
+        )
+        self.assertEqual(self.run_binary(binary), "steady:52")
+        untouched_before = {
+            k: v
+            for k, v in all_objs_before.items()
+            if k.startswith("untouched")
+        }
+        self.assertTrue(
+            untouched_before, "expected untouched*.o in initial object snapshot"
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes(binary, "untouched*.o"), untouched_before
+        )
+        body_log = res_body.stdout + "\n" + res_body.stderr
+        self.assertIn("WRITTEN:  /reactive/emit/functions/", body_log)
+        self.assertIn("NatLib.compute", body_log)
+        self.assertNotIn("Untouched.label", body_log)
+
+        # 3. Native-only C edit in the bundled `.a` archive (41 -> 99):
+        #    ZERO Skip functions re-emitted, ZERO `.o` recompiled, binary relinks!
+        objs_before_c = self.snapshot_obj_mtimes(binary, "*.o")
+        arc2 = build_native_archive(99)
+        build_natlib(nat_src, arc2)
+        binary, res_c = self.build_app(
+            [unrelated_src, main_src], deps=["natlib"], extra=app_flags
+        )
+        self.assertEqual(self.run_binary(binary), "steady:110")
+        c_log = res_c.stdout + "\n" + res_c.stderr
+        self.assertNotIn(
+            "WRITTEN:  /reactive/emit/functions/",
+            c_log,
+            "native-only archive edit must not re-emit Skip functions",
+        )
+        self.assertEqual(self.snapshot_obj_mtimes(binary, "*.o"), objs_before_c)
 
 
 if __name__ == "__main__":

@@ -163,9 +163,9 @@ register(
         suite="compiler",
         description="skfmt formatting all .sk files in compiler+prelude+skargo (wall, CPU, RSS, GC)",
         source_paths=[
-            "skiplang/compiler/src/skfmt/*",
-            "skiplang/compiler/src/SkipParser.sk",
-            "skiplang/compiler/src/SkipLexer.sk",
+            "skiplang/compiler/src/format/*",
+            "skiplang/compiler/src/frontend/SkipParser.sk",
+            "skiplang/compiler/src/frontend/SkipLexer.sk",
             "skiplang/prelude/runtime/gc_heap.c",
         ],
         prs=[2081, 2092],
@@ -403,7 +403,6 @@ def _make_compile_skargo_bench(profile: str, prs: List[int]) -> None:
             ),
             source_paths=[
                 "skiplang/compiler/src/*",
-                "skiplang/compiler/src/reactive/*",
                 "skiplang/prelude/runtime/gc_heap.c",
                 "skiplang/prelude/runtime/palloc.c",
             ],
@@ -430,87 +429,7 @@ _make_compile_skargo_bench("release", [2008, 2017, 2021, 2035, 2036])
 
 
 # ---------------------------------------------------------------------------
-# 5. compiler/skc-codegen-units (PR #2082)
-# ---------------------------------------------------------------------------
-
-
-def _prep_codegen_units(
-    cfg: RunConfig, tc: Toolchain, tag: str
-) -> Dict[str, Any]:
-    return _prep_skargo_scratch(cfg, tc, tag, profile="release", one_shot=True)
-
-
-def _run_codegen_units(
-    prep: Dict[str, Any], cfg: RunConfig, tc: Toolchain
-) -> Dict[str, MetricResult]:
-    skargo: Path = prep["skargo"]
-    pkg_dir: Path = prep["pkg_dir"]
-    env = {"PATH": tc.env_path}
-    out: Dict[str, MetricResult] = {}
-    cgus = (1, 4) if cfg.quick else (1, 4, 8)
-    for cgu in cgus:
-        run_target = prep["work_root"] / f"run-cgu-{cgu}"
-        _copy_deps_target(prep["deps_target"], run_target)
-        cmd = [
-            str(skargo),
-            "build",
-            "--release",
-            "--one-shot",
-            "--bin",
-            "skargo",
-            f"--skcopt=--codegen-units={cgu}",
-            "--manifest-path",
-            str(pkg_dir / "Skargo.toml"),
-            "--target-dir",
-            str(run_target),
-        ]
-        res = run_timed_subprocess(cmd, env=env)
-        out[f"cgu{cgu}_wall_s"] = MetricResult.single(
-            res["wall_s"], "s", "lower", 5.0
-        )
-        if cgu == cgus[-1]:
-            if res["peak_rss_mb"] is not None:
-                out[f"cgu{cgu}_rss_mb"] = MetricResult.single(
-                    res["peak_rss_mb"], "MB", "lower", 5.0
-                )
-            bin_path = run_target / "host" / "release" / "skargo"
-            if bin_path.is_file():
-                out["binary_kb"] = MetricResult.single(
-                    bin_path.stat().st_size / 1024.0, "KB", "lower", 2.0
-                )
-    return out
-
-
-register(
-    BenchmarkDef(
-        id="compiler/skc-codegen-units",
-        suite="compiler",
-        description="Native --one-shot --release build comparing --codegen-units=1, 4, 8",
-        source_paths=[
-            "skiplang/compiler/src/AsmOutput.sk",
-            "skiplang/compiler/src/AsmEmit.sk",
-            "skiplang/compiler/src/compile.sk",
-            "skiplang/compiler/src/ReleaseBuild.sk",
-        ],
-        prs=[2082],
-        metrics_desc=[
-            "cgu1_wall_s",
-            "cgu4_wall_s",
-            "cgu8_wall_s",
-            "cgu8_rss_mb",
-            "binary_kb",
-        ],
-        prepare_fn=_prep_codegen_units,
-        run_once_fn=_run_codegen_units,
-        tags=["compiler", "codegen"],
-        default_runs=3,
-        default_warmup=0,
-    )
-)
-
-
-# ---------------------------------------------------------------------------
-# 6. compiler/skc-vtable-and-ir-metrics (PR #1730, #2040, #2048, #2060, #2101)
+# 5. compiler/skc-vtable-and-ir-metrics (PR #1730, #2040, #2048, #2060, #2101)
 # Non-timing deterministic structural codegen metrics!
 # ---------------------------------------------------------------------------
 
@@ -566,19 +485,15 @@ def _run_vtable_ir(
     env = {"PATH": tc.env_path}
     # Compile bench_prelude.sk (exercises Iterator combinators, Array bounds
     # loops, String intrinsics, SortedMap/SortedSet, RadixTreeVector) with
-    # --one-shot --release -O2 --split-support-module --emit=llvm-ir.
+    # --one-shot --release -O2 --emit=llvm-ir.
     ll_out = work / "prelude_bench.ll"
-    vt_out = work / "prelude_bench.vtables.ll"
-    for p in (ll_out, vt_out):
-        p.unlink(missing_ok=True)
+    ll_out.unlink(missing_ok=True)
 
     cmd = [
         str(skc),
         "--one-shot",
-        "--no-incremental-backend",
         "--release",
         "-O2",
-        "--split-support-module",
         "--emit=llvm-ir",
         "-o",
         str(ll_out),
@@ -589,12 +504,18 @@ def _run_vtable_ir(
 
     res = run_timed_subprocess(cmd, env=env)
     ll_text = ll_out.read_text(errors="replace") if ll_out.is_file() else ""
-    vt_text = vt_out.read_text(errors="replace") if vt_out.is_file() else ""
 
-    if not vt_text:
+    vt_lines = re.findall(
+        r'^@(?:"sk\.vtable\.[^"\n]+"|sk\.vtable\.[^\s=\n]+)'
+        r"\s*=\s*(?!external\b)\S[^\n]*$",
+        ll_text,
+        re.M,
+    )
+    if vt_lines:
+        vt_text = "\n".join(vt_lines)
+    else:
         m_vt = re.search(r"^@\.allVTables\s*=.*?^\}", ll_text, re.M | re.S)
-        if m_vt:
-            vt_text = m_vt.group(0)
+        vt_text = m_vt.group(0) if m_vt else ""
 
     ir_mb = (
         ll_out.stat().st_size / (1024.0 * 1024.0) if ll_out.is_file() else 0.0
@@ -659,12 +580,13 @@ register(
             "vtable slots, Iterator slots, and OOB checks"
         ),
         source_paths=[
-            "skiplang/compiler/src/specialize.sk",
-            "skiplang/compiler/src/optinfo.sk",
-            "skiplang/compiler/src/bounds.sk",
-            "skiplang/compiler/src/skipNaming.sk",
-            "skiplang/compiler/src/skipTyping.sk",
-            "skiplang/compiler/src/AsmOutput.sk",
+            "skiplang/compiler/src/backend/Specialize.sk",
+            "skiplang/compiler/src/backend/CSE.sk",
+            "skiplang/compiler/src/backend/Inline.sk",
+            "skiplang/compiler/src/backend/Hierarchy.sk",
+            "skiplang/compiler/src/backend/Emit.sk",
+            "skiplang/compiler/src/frontend/skipNaming.sk",
+            "skiplang/compiler/src/frontend/skipTyping.sk",
             "skiplang/prelude/src/core/*",
             "skiplang/prelude/src/core/language/Iterator.sk",
         ],
@@ -902,8 +824,8 @@ register(
         suite="compiler",
         description="Wasm32 dev & release build wall time + .wasm module size (cross-lang LTO)",
         source_paths=[
-            "skiplang/compiler/src/compile.sk",
-            "skiplang/compiler/src/reactive/Link.sk",
+            "skiplang/compiler/src/driver/compile.sk",
+            "skiplang/compiler/src/backend/Link.sk",
             "skiplang/prelude/build.sk",
             "skiplang/prelude/preamble/preamble32.ll",
         ],
@@ -954,8 +876,6 @@ def _run_skc_self(
     ]
     if cfg.skip_mode == "one-shot":
         cmd.append("--one-shot")
-    elif cfg.skip_mode == "no-gc":
-        cmd.append("--skcopt=--no-gc")
     for opt in cfg.extra_skc_opts:
         cmd.append(f"--skcopt={opt}")
 
@@ -992,7 +912,6 @@ register(
         description="Full skc self-compilation (--release): wall, CPU, peak RSS, GC, binary & state.db size",
         source_paths=[
             "skiplang/compiler/src/*",
-            "skiplang/compiler/src/reactive/*",
             "skiplang/prelude/runtime/gc_heap.c",
             "skiplang/prelude/src/skstore/*",
         ],

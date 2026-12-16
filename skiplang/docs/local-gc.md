@@ -34,8 +34,7 @@ Skip separates ephemeral computation from shared immutable state:
 1. **Thread-Local Ephemeral GC Heap (`gc_heap.c`)**:
    - 100% thread-local (Skip's type system forbids sharing mutable objects across threads).
    - Zero synchronization on allocation, write barriers, minor GC, or region exit.
-   - Replaces bump-allocated obstacks when `--gc` is active (default in the reactive backend, including `--one-shot`).
-   - Under `--no-gc` or `--no-incremental-backend`, `skc` falls back to the classic obstack allocator (`obstack.c`).
+   - Always active (both incremental `--init`/`--data` and `--one-shot` builds).
 2. **Persistent / Interned Heap (`palloc.c` on `SKIP64`, `memory.c` on `SKIP32`)**:
    - Holds refcounted immutable `SKStore` state and interned constants.
    - **Address isolation**:
@@ -118,7 +117,7 @@ Wasm linear memory cannot inspect the Wasm value stack, so `SKIP32` uses an exac
 - **Stack boxes**: `Escape.sk` (`demoteEscapingStackBoxes`) demotes escaping `onStack = true` boxes before `ReactiveAlloc` runs; non-escaping local-variable stack boxes mirror their GC-pointer fields into `%gcframe`.
 - **C/IR helper pinning**: C runtime helpers and LLVM support stubs that hold raw GC pointers across an allocation (`copy.c`, `string.c`, `obstack.c:SKIP_Obstack_shallowClone`, `Link.sk:@sk_backend_array_clone`) wrap the allocation with `SKIP_gc_pin_all_push()` / `SKIP_gc_pin_all_pop()`, forcing minor GC to promote in place while those C locals are live.
 - **C-to-Skip re-entry frames**: `context_sync.c` (`SKIP_context_sync_no_lock_v2`, `SKIP_context_sync_v2`), `runtime.c` (`sk_context_sync_prepare`), and `preamble32.ll` (`@SKIP_etry`, rooting `%onError.1` across `invoke`) push stack `sk_gc_frame_t` frames rooting locals across callbacks into Skip code.
-- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into a growable pin table (`SK_GC_PIN_INLINE_CAP = 64` inline slots + dynamic `pin_extra`, cleared before `SKIP_destroy_Obstack` on outermost `runWithGc` exit and in the `finally` block of outermost `main` / `runCheckError` calls). `Utils.{main,call,callWithException,etry,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on exception unwind, and `Utils.unwrapWasmException` / outermost `finally` blocks clear `exn`/`sk_gc_exn_root` (`SKIP_clearExn()`) and pins after decoding an uncaught `WebAssembly.Exception`.
+- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into a growable pin table (`SK_GC_PIN_INLINE_CAP = 64` inline slots + dynamic `pin_extra`, cleared before `SKIP_destroy_Obstack` on outermost `runWithGc` exit and in the `finally` block of outermost `main` / `runCheckError` calls). `Utils.{main,call,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on exception unwind, and `Utils.unwrapWasmException` / outermost `finally` blocks clear `exn`/`sk_gc_exn_root` (`SKIP_clearExn()`) and pins after decoding an uncaught `WebAssembly.Exception`.
 
 ---
 
@@ -190,7 +189,7 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
   - On `SKIP64`: Itanium `landingpad { ptr, i32 } cleanup` -> `SKIP_gc_region_unwind` -> `resume`.
   - On `SKIP32`: Wasm EH `cleanuppad` -> `SKIP_gc_region_unwind` -> `cleanupret`.
   - `SKIP_gc_region_unwind` merges the region into its parent in O(1) **without moving objects**, keeping the in-flight exception pointer valid.
-- **`SKStore` region wrappers**: under `SKStore.isLocalGCEnabled()` (`SKIP_gc_is_enabled()`), `withRegion`, `withRegionVoid`, `withCollectedRegion`, `withRegionLoop`, and `withForkedContext` dispatch to `@no_inline @gc` helpers (enabling nested O(1) region reclamation and automatic exception rollback without `try/catch` closures), while `withRegionValue`, `readOnlyWithRegionFold`, `withRegionFold`, and `withRegionFoldRec` run directly on the generational copying nursery without per-item parent-obstack switching.
+- **`SKStore` region wrappers**: `withRegion`, `withRegionVoid`, `withCollectedRegion`, `withRegionLoop`, and `withForkedContext` dispatch to `@no_inline @gc` helpers (enabling nested O(1) region reclamation and automatic exception rollback without `try/catch` closures). All in-repo callers of `*RegionFold*` and `withRegionValue` (outside `TestWithRegion.sk`) have been replaced with direct loops or `@gc` helpers (preserving identical generational-nursery behavior); the legacy wrappers remain available as `@deprecated` API-compatibility shims in `skiplang/prelude/src/skstore/DeprecatedRegions.sk`.
 
 ---
 
@@ -200,22 +199,15 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
   - `sk_intern_set_gc_owns_hook(sk_gc_owns_ptr)` classifies pointers as `0` (not GC), `1` (current thread's GC heap — may forward in place during interning), or `2` (parent thread's read-only GC heap during `parallel_map` — tracked in an out-of-line `ro_fwd` hash table so workers never mutate parent object headers).
   - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook at entry (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) and keeps its restore/traversal stacks in static state so `SKIP_gc_restore_frame()` (`sk_intern_abort_cleanup()`) restores all in-place forwarding headers and frees the stacks if a recoverable Wasm OOM unwinds mid-intern.
 - **`parallel_map` (`parallel_map.cpp`, `gc_heap.c`)**:
-  - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
-  - Under `--no-gc` / `--no-incremental-backend` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.
+  - Each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
 - **String allocation (`string.c`)**:
   - `sk_string_alloc` immediately tags `obj->hash = 2` (bit 1 set) so the object is recognizable as a `String` even before `sk_string_set_hash` computes its final hash.
 
 ---
 
-## 10. CLI Flags, Environment Variables & Diagnostics
+## 10. Environment Variables & Diagnostics
 
-### Compiler Flags (`skc`)
-
-| Flag | Behavior |
-| --- | --- |
-| `--gc` *(default: on)* | Enables the hybrid generational GC in the reactive backend (both `SKIP64` and `SKIP32`, including `--one-shot`). |
-| `--no-gc` | Disables local GC and falls back to the classic obstack runtime (last of `--gc` / `--no-gc` wins). |
-| `--local-gc` | Explicit alias for `--gc`; rejected when combined with `--no-gc` or `--no-incremental-backend`. |
+The hybrid generational GC is always enabled on both `SKIP64` and `SKIP32` (including `--one-shot` builds).
 
 ### Runtime Environment Variables (`SKIP64` only)
 

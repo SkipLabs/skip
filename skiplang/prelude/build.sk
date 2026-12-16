@@ -65,6 +65,9 @@ fun main(): void {
     print_string("skargo:rerun-if-changed=src/skstore/PrefixScanDir.sk");
     print_string("skargo:rerun-if-changed=src/skstore/SeqDir.sk");
     print_string("skargo:rerun-if-changed=src/skstore/SpatialDir.sk");
+    print_string("skargo:rerun-if-changed=src/skstore/MountDir.sk");
+    print_string("skargo:rerun-if-changed=src/skstore/LazyMountDir.sk");
+    print_string("skargo:rerun-if-changed=src/skstore/ContextDir.sk");
     magic_c = Path.join(out_dir, "magic.c");
     FileSystem.writeTextFile(
       magic_c,
@@ -97,6 +100,7 @@ fun main(): void {
       "runtime/consts.c",
       "runtime/palloc.c",
       "runtime/posix.c",
+      "runtime/runtime_cli_default.c",
     ];
     native_srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
     // Match skc's ELF localexec TLS model for non-PIC Linux executable builds
@@ -111,6 +115,7 @@ fun main(): void {
 
     native_cpp_srcs = Array[
       "runtime/runtime64_specific.cpp",
+      "runtime/stacktrace.cpp",
       "runtime/parallel_map.cpp",
     ];
     print_string("skargo:rerun-if-changed=runtime/runtime64_support.h");

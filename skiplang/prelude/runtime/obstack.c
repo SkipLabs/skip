@@ -83,6 +83,24 @@ static __thread void (*sk_obstack_gc_collect_hook)(void) = NULL;
 static __thread int sk_gc_region_depth = 0;
 static __thread void* (*sk_obstack_gc_region_push_hook)(void) = NULL;
 static __thread int (*sk_obstack_gc_region_destroy_hook)(void*) = NULL;
+static void (*sk_obstack_on_free_page_hook)(const void* start,
+                                            const void* end) = NULL;
+static void (*sk_obstack_mark_doomed_hook)(const void* start,
+                                           const void* end) = NULL;
+static void (*sk_obstack_sweep_doomed_hook)(void) = NULL;
+
+void sk_obstack_set_on_free_page_hook(void (*hook)(const void*, const void*)) {
+  __atomic_store_n(&sk_obstack_on_free_page_hook, hook, __ATOMIC_RELAXED);
+}
+
+void sk_obstack_set_trace_doom_hooks(void (*mark_doomed_fn)(const void*,
+                                                            const void*),
+                                     void (*sweep_doomed_fn)(void)) {
+  __atomic_store_n(&sk_obstack_mark_doomed_hook, mark_doomed_fn,
+                   __ATOMIC_RELAXED);
+  __atomic_store_n(&sk_obstack_sweep_doomed_hook, sweep_doomed_fn,
+                   __ATOMIC_RELAXED);
+}
 static __thread int (*sk_obstack_gc_region_destroy_val_hook)(void*, void*,
                                                              void**) = NULL;
 static __thread int (*sk_obstack_gc_region_collect_val_hook)(void*, void*,
@@ -248,6 +266,7 @@ void* SKIP_Obstack_calloc(size_t size) {
 }
 
 char* SKIP_Obstack_shallowClone(size_t /* size */, char* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return obj;
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t memsize = ty->m_userByteSize;
@@ -328,12 +347,27 @@ void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
     saved_end = saved->end;
   }
 
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
+  sk_obstack_t* old_page = page;
+  char* old_head = head;
   sk_obstack_t* tofree;
   sk_obstack_t* current = page;
   while (current != NULL && current != saved_page) {
     tofree = current;
     current = current->previous;
+    if (__builtin_expect(free_hook != NULL, 0)) {
+      free_hook((const void*)tofree, (const char*)tofree + tofree->size);
+    }
     sk_free_page(tofree);
+  }
+  if (__builtin_expect(free_hook != NULL && saved_page != NULL, 0)) {
+    const char* rewind_end = (old_page == saved_page)
+                                 ? old_head
+                                 : (const char*)saved_page + saved_page->size;
+    if (saved_head < rewind_end) {
+      free_hook(saved_head, rewind_end);
+    }
   }
   head = saved_head;
   page = saved_page;
@@ -363,6 +397,10 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
     if (sk_gc_region_depth > 0) sk_gc_region_depth--;
     return toCopy;
   }
+  sk_obstack_t* old_page = page;
+  char* old_head = head;
+  sk_obstack_t* saved_page = saved->page;
+  char* saved_head = saved->head;
   size_t nbr_pages = sk_get_nbr_pages(page, saved->page);
   sk_cell_t* pages = sk_get_pages(page, nbr_pages);
 
@@ -374,14 +412,48 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
   saved->head = NULL;
   saved->end = NULL;
 
+  void (*mark_doomed_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_mark_doomed_hook, __ATOMIC_RELAXED);
+  void (*sweep_doomed_hook)(void) =
+      __atomic_load_n(&sk_obstack_sweep_doomed_hook, __ATOMIC_RELAXED);
+  const char* rewind_end =
+      (saved_page == NULL) ? NULL
+                           : ((old_page == saved_page)
+                                  ? old_head
+                                  : (const char*)saved_page + saved_page->size);
+  int used_doom = 0;
+  if (__builtin_expect(mark_doomed_hook != NULL && sweep_doomed_hook != NULL &&
+                           saved_page != NULL && saved_head < rewind_end,
+                       0)) {
+    // Mark all trace ring entries in the rewound tail of `saved_page` as
+    // doomed before copying. Every live exception copied out (root AND nested
+    // cause chains, whether placed on `saved_page` or spilled to a new page,
+    // including in-place copies where `old == new`) clears its doomed flag in
+    // `rekeyActiveTrace`; uncopied dead entries are evicted after the copy.
+    mark_doomed_hook(saved_head, rewind_end);
+    used_doom = 1;
+  }
+
   void* result = SKIP_copy_with_pages(toCopy, nbr_pages, pages);
 
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
   unsigned int i;
   for (i = 0; i < nbr_pages; i++) {
     if ((uint64_t)pages[i].key != pages[i].value) {
       sk_obstack_t* fpage = (sk_obstack_t*)(pages[i].key);
+      if (__builtin_expect(free_hook != NULL, 0)) {
+        free_hook((const void*)fpage, (const char*)fpage + fpage->size);
+      }
       sk_free_page(fpage);
     }
+  }
+  if (__builtin_expect(used_doom, 0)) {
+    sweep_doomed_hook();
+  } else if (__builtin_expect(free_hook != NULL && saved_page != NULL &&
+                                  page == saved_page && head < rewind_end,
+                              0)) {
+    free_hook(head, rewind_end);
   }
 
   sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
@@ -408,6 +480,7 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
   sk_stack_push(&stack, &root, NULL);
   while (stack.head != 0) {
     char* obj = *sk_stack_pop(&stack).value;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
     size_t index = sk_get_obstack_idx(obj, pages, count);
     if (index >= count) continue;
     sk_obstack_t* source = pages[index].key;
@@ -438,7 +511,9 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
         for (size_t bit = 0; bit < mask_bits && remaining != 0; bit++) {
           if ((ty->m_refMask[slot] >> bit) & 1) {
             void** child = (void**)cursor;
-            if (*child != NULL) sk_stack_push(&stack, child, NULL);
+            if (*child != NULL && !sk_is_tagged_int(*child)) {
+              sk_stack_push(&stack, child, NULL);
+            }
           }
           cursor += sizeof(void*);
           remaining -= sizeof(void*);
@@ -465,7 +540,7 @@ static uint64_t sk_region_bits(sk_region_page_t* stats, size_t word) {
 
 static void* sk_region_forward(void* value, sk_cell_t* pages, size_t count,
                                sk_region_page_t* stats) {
-  if (value == NULL) return NULL;
+  if (value == NULL || sk_is_tagged_int(value)) return value;
   size_t index = sk_get_obstack_idx(value, pages, count);
   if (index >= count || stats[index].relocated == NULL) return value;
   size_t bit = ((uintptr_t)value - (uintptr_t)pages[index].key) / sizeof(void*);
@@ -478,7 +553,7 @@ static void* sk_region_forward(void* value, sk_cell_t* pages, size_t count,
 
 static void sk_region_rewrite(char* obj, sk_cell_t* pages, size_t count,
                               sk_region_page_t* stats) {
-  if (SKIP_is_string(obj)) return;
+  if (obj == NULL || sk_is_tagged_int(obj) || SKIP_is_string(obj)) return;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   if ((ty->m_refsHintMask & 1) == 0) return;
   char* limit = obj + ty->m_userByteSize * skip_object_len(ty, obj);

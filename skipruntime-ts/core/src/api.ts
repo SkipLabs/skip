@@ -701,6 +701,26 @@ export type NamedInputDefinitions = {
 };
 
 /**
+ * Configuration for the resource garbage collector.
+ * Returned by SkipService.gcConfig; all fields are optional and any
+ * unspecified field uses its default value.
+ */
+export interface GCConfig {
+  enabled?: boolean;
+  /**
+   * How long (ms) a resource may stay queued before collection. 0 collects
+   * almost immediately; a negative value disables time-based eviction.
+   */
+  ttlMillis?: number;
+  /**
+   * Cap on the number of queued entries; oldest are evicted past the cap.
+   * null or a negative value means no cap; 0 evicts the whole queue each sweep.
+   */
+  maxGarbageSize?: number | null;
+  logsEnabled?: boolean;
+}
+
+/**
  * A Skip reactive service encapsulating a reactive computation.
  *
  * A reactive Skip service is defined by a class implementing this `SkipService` interface.
@@ -774,21 +794,10 @@ export interface SkipService<
     inputs: InputCollections<InputDefs>,
     context: Context,
   ) => ResourceInputs;
-}
 
-/**
- * Type-erased `SkipService`, for use by the Skip runtime internals only.
- *
- * Exported so that the runtime packages (`@skipruntime/wasm`,
- * `@skipruntime/native`) can share the type across the FFI boundary. It erases
- * the link between `inputs`, `createGraph`, and `resources`, so annotating a
- * service with it opts out of all static checking between them. Service
- * authors must not use it: write services against
- * `SkipService<InputDefs, ResourceInputs>` (or let it be inferred) instead.
- *
- * @internal
- */
-export type AnySkipService = SkipService<
-  NamedInputDefinitions,
-  SharedCollections
->;
+  /**
+   * Optional garbage-collection configuration provider.
+   * Called each time the runtime needs the current GC config.
+   */
+  readonly gcConfig?: () => GCConfig;
+}

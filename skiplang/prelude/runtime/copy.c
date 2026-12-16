@@ -20,6 +20,11 @@ static void (*sk_copy_gc_push_frame_hook)(sk_gc_frame_t*, uint32_t) = NULL;
 static void (*sk_copy_gc_pop_frame_hook)(sk_gc_frame_t*) = NULL;
 static void (*sk_copy_gc_pin_push_hook)(void) = NULL;
 static void (*sk_copy_gc_pin_pop_hook)(void) = NULL;
+static void (*sk_copy_on_move_hook)(void* old_obj, void* new_obj) = NULL;
+
+void sk_copy_set_on_move_hook(void (*hook)(void* old_obj, void* new_obj)) {
+  __atomic_store_n(&sk_copy_on_move_hook, hook, __ATOMIC_RELAXED);
+}
 
 void sk_copy_set_gc_wb_hook(void (*hook)(void*, void*)) {
   sk_copy_gc_wb_hook = hook;
@@ -221,7 +226,8 @@ static char* shallow_copy(char* obj, size_t memsize, size_t leftsize,
 
 static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
                                     sk_cell_t* large_page, void** inflight_root,
-                                    uint64_t range_low, uint64_t range_span) {
+                                    uint64_t range_low, uint64_t range_span,
+                                    int notify_move) {
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t len = skip_object_len(ty, obj);
@@ -253,7 +259,7 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
             mask &= mask - 1;
             void** ptr = (void**)(ohead + (size_t)bit * sizeof(void*));
             void* child = *ptr;
-            if (child != NULL &&
+            if (child != NULL && !sk_is_tagged_int(child) &&
                 (uint64_t)(uintptr_t)child - range_low < range_span) {
               void** slot = (void**)(rhead + (size_t)bit * sizeof(void*));
               if (st3 != NULL) {
@@ -284,7 +290,7 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
             mask &= mask - 1;
             void** ptr = (void**)(co + (size_t)bit * sizeof(void*));
             void* child = *ptr;
-            if (child != NULL &&
+            if (child != NULL && !sk_is_tagged_int(child) &&
                 (uint64_t)(uintptr_t)child - range_low < range_span) {
               void** slot = (void**)(cr + (size_t)bit * sizeof(void*));
               if (st3 != NULL) {
@@ -305,13 +311,20 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
     }
   }
 
+  if (notify_move) {
+    void (*move_hook)(void*, void*) =
+        __atomic_load_n(&sk_copy_on_move_hook, __ATOMIC_RELAXED);
+    if (__builtin_expect(move_hook != NULL, 0)) {
+      move_hook(obj, result);
+    }
+  }
   return result;
 }
 
 __attribute__((unused)) static char* SKIP_copy_obj(sk_stack_t* st, char* obj,
                                                    sk_cell_t* large_page) {
   return SKIP_copy_obj_internal(st, NULL, obj, large_page, NULL, 0,
-                                ~UINT64_C(0));
+                                ~UINT64_C(0), 0);
 }
 
 static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
@@ -326,7 +339,7 @@ typedef struct {
 } sk_copy_page_cache_t;
 
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  if (obj == NULL || nbr_pages == 0 || pages == NULL) {
+  if (obj == NULL || sk_is_tagged_int(obj) || nbr_pages == 0 || pages == NULL) {
     return obj;
   }
 
@@ -417,6 +430,10 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     void** slot = (void**)delayed.value2;
     void* owner = delayed.value3;
 
+    if (toCopy == NULL || sk_is_tagged_int(toCopy)) {
+      continue;
+    }
+
     large_page = NULL;
     uint64_t addr = (uint64_t)(uintptr_t)toCopy;
     if (!((addr >= pcache[0].start && addr < pcache[0].end) ||
@@ -477,7 +494,7 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     if (((uintptr_t)vtable_ptr & 1) == 0) {
       copied_ptr = SKIP_copy_obj_internal(NULL, st, toCopy, large_page,
                                           &gc_frame.body.roots[1], range_low,
-                                          range_span);
+                                          range_span, nbr_pages > 0);
       sk_copy_restore_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
       *addr_vtable_ptr = (void*)((uintptr_t)copied_ptr | 1);
     } else {

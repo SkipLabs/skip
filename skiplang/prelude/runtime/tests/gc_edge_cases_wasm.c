@@ -29,11 +29,6 @@ void* memcpy(void* dst, const void* src, size_t n) {
   return dst;
 }
 
-void js_replace_exn(void* old, void* n) {
-  (void)old;
-  (void)n;
-}
-
 char* sk_get_external_pointer(void) {
   return NULL;
 }

@@ -471,8 +471,8 @@ fi
 tree_sitter=false
 if ! raw_changed \
      skiplang/tree-sitter-skip \
-     skiplang/compiler/src/SkipParser.sk \
-     skiplang/compiler/src/SkipLexer.sk \
+     skiplang/compiler/src/frontend/SkipParser.sk \
+     skiplang/compiler/src/frontend/SkipLexer.sk \
      bin/ci_tree_sitter.sh; then
   tree_sitter=true
 fi

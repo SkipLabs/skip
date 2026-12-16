@@ -1,0 +1,1479 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SkcBuildTests;
+
+private fun expectThrows(msgSubstr: String, f: () -> void): void {
+  caught: ?String = None();
+  try {
+    f()
+  } catch {
+  | err @ BuildDescriptor.Error _ -> !caught = Some(err.getMessage())
+  | err @ BuildProfiles.Error _ -> !caught = Some(err.getMessage())
+  | err @ BuildGraph.Error _ -> !caught = Some(err.getMessage())
+  | exn -> throw exn
+  };
+  caught match {
+  | None() -> T.fail(`Expected error containing '${msgSubstr}', got none`)
+  | Some(msg) ->
+    T.expectTrue(
+      msg.contains(msgSubstr),
+      `Expected '${msgSubstr}' in error: ${msg}`,
+    )
+  }
+}
+
+fun testDescriptorParsingAndValidation(): void {
+  appToml = `
+[module]
+name = "app"
+deps = ["base", "mid"]
+sources = ["src/**/*.sk"]
+
+[module.target.native]
+extra-sources = ["extra/Host.sk", "extra/Events.sk"]
+preambles = ["preamble/preamble64.ll"]
+link-groups = ["lld"]
+
+[module.target.wasm32]
+extra-sources = ["extra/Wasm32.sk"]
+wasm-version-symbol = "SKIP_get_version"
+
+[[c]]
+name = "app"
+target = "native"
+sources = ["native/src/**/*.c", "native/src/**/*.cpp"]
+exclude = ["native/src/unused.c"]
+include = ["native/src/includes"]
+export-include = ["native/src/includes"]
+defines = ["APP_ENABLE_LEGACY=0"]
+flags = ["recommended-c", "skip64", "pic"]
+sdks = ["mysdk"]
+
+[[resource]]
+target = "native"
+files = ["assets/a.bin", "assets/b.bin"]
+
+[env]
+git-commit-hash = true
+vars = { CUSTOM_FLAG = "1" }
+`;
+  desc = BuildDescriptor.parse(appToml, "/repo/app/build.toml");
+  T.expectEq(desc.name, "app");
+  T.expectEq(desc.baseDir, "/repo/app");
+  T.expectEq(desc.deps, Array["base", "mid"]);
+  T.expectEq(desc.sources, Array["src/**/*.sk"]);
+  T.expectEq(desc.env.gitCommitHash, true);
+  T.expectEq(desc.env.vars.get("CUSTOM_FLAG"), "1");
+
+  nativeTargets = desc.activeTargets("x86_64-unknown-linux-gnu");
+  T.expectEq(nativeTargets.size(), 1);
+  T.expectEq(
+    nativeTargets[0].extraSources,
+    Array["extra/Host.sk", "extra/Events.sk"],
+  );
+  T.expectEq(nativeTargets[0].linkGroups, Array["lld"]);
+
+  wasmTargets = desc.activeTargets("wasm32-unknown-unknown");
+  T.expectEq(wasmTargets.size(), 1);
+  T.expectEq(wasmTargets[0].wasmVersionSymbol, Some("SKIP_get_version"));
+
+  T.expectEq(desc.activeCUnits("x86_64-unknown-linux-gnu").size(), 1);
+  T.expectEq(desc.activeCUnits("wasm32-unknown-unknown").size(), 0);
+  T.expectEq(desc.activeResources("x86_64-unknown-linux-gnu").size(), 1);
+  T.expectEq(desc.activeResources("wasm32-unknown-unknown").size(), 0);
+
+  // Raw compiler flags in [[c]].flags must be rejected.
+  rawFlagToml = `
+[module]
+name = "bad"
+
+[[c]]
+name = "bad"
+flags = ["-O3"]
+`;
+  expectThrows("raw compiler flag '-O3'", () -> {
+    _ = BuildDescriptor.parse(rawFlagToml, "/repo/bad/build.toml")
+  });
+
+  // Raw linker flags in link-groups must be rejected.
+  rawLinkToml = `
+[module]
+name = "badlink"
+
+[module.target.native]
+link-groups = ["-fuse-ld=lld"]
+`;
+  expectThrows("raw flag '-fuse-ld=lld'", () -> {
+    _ = BuildDescriptor.parse(rawLinkToml, "/repo/badlink/build.toml")
+  });
+
+  // Unknown fields must be rejected.
+  unknownKeyToml = `
+[module]
+name = "badkey"
+bogus = true
+`;
+  expectThrows("unknown field 'bogus'", () -> {
+    _ = BuildDescriptor.parse(unknownKeyToml, "/repo/badkey/build.toml")
+  })
+}
+
+fun testProfilesAndSdkExpansion(): void {
+  profileToml = `
+[flaggroup.custom-extra]
+flags = ["-fno-exceptions"]
+defines = ["CUSTOM_BUILD=1"]
+
+[linkgroup.math]
+flags = ["-lm"]
+
+[sdk.mysdk]
+env = "CUSTOM_SDK_DIR"
+default = "/opt/mysdk"
+include = "include"
+lib = "lib"
+libs = ["mysdk"]
+rpath = true
+`;
+  profiles = BuildProfiles.Profiles::builtins().merge(
+    BuildProfiles.parse(profileToml, "/repo/profiles.toml"),
+  );
+  unit = BuildDescriptor.CUnitDescriptor(
+    "app",
+    BuildDescriptor.TargetNative(),
+    false,
+    Array["native/src/main.c"],
+    Array[],
+    Array["native/src/includes"],
+    Array[],
+    Array[],
+    Array["UNIT_DEF=2"],
+    Array["pic", "skip64", "custom-extra"],
+    Array["mysdk"],
+  );
+  envLookup = (varName: String) ->
+    if (varName == "CUSTOM_SDK_DIR") Some("/custom/mysdk") else None();
+  expanded = profiles.expandCUnit(
+    unit,
+    "aarch64-unknown-linux-gnu",
+    Array["/repo/app/native/src/includes", "/repo/base/native/src/includes"],
+  ){release => true, optLevel => 2, debugInfo => true, envLookup};
+  T.expectEq(expanded.compiler, "clang");
+  T.expectTrue(expanded.flags.contains("-O2"));
+  T.expectTrue(expanded.flags.contains("-g"));
+  T.expectTrue(expanded.flags.contains("-fPIC"));
+  T.expectTrue(expanded.flags.contains("-fno-exceptions"));
+  T.expectTrue(expanded.defines.contains("SKIP_RELEASE"));
+  T.expectTrue(expanded.defines.contains("SKIP64"));
+  T.expectTrue(expanded.defines.contains("CUSTOM_BUILD=1"));
+  T.expectTrue(expanded.defines.contains("UNIT_DEF=2"));
+  T.expectEq(
+    expanded.includeDirs,
+    Array[
+      "/repo/app/native/src/includes",
+      "/repo/base/native/src/includes",
+      "/custom/mysdk/include",
+    ],
+  );
+  T.expectEq(
+    expanded.linkArgs,
+    Array["-L/custom/mysdk/lib", "-Wl,-rpath,/custom/mysdk/lib", "-lmysdk"],
+  );
+  T.expectEq(
+    profiles.expandLinkGroups(Array["lld", "math"]),
+    Array["-fuse-ld=lld", "-lm"],
+  );
+
+  // Unknown flag group must error clearly.
+  badUnit = unit with {flags => Array["nonexistent"]};
+  expectThrows("unknown flag group 'nonexistent'", () -> {
+    _ = profiles.expandCUnit(badUnit, "aarch64-unknown-linux-gnu", Array[])
+  })
+}
+
+fun testGraphTopoOrderCyclesAndExportIncludes(): void {
+  baseDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "base"
+
+[[c]]
+name = "base"
+target = "native"
+export-include = ["native/src/includes"]
+generated-include = ["generated"]
+`,
+    "/repo/base/build.toml",
+  );
+  midDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "mid"
+deps = ["base"]
+
+[[c]]
+name = "mid"
+target = "native"
+export-include = ["native/src/includes"]
+`,
+    "/repo/mid/build.toml",
+  );
+  appDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "app"
+deps = ["mid"]
+
+[[c]]
+name = "app"
+target = "native"
+include = ["native/src/includes"]
+`,
+    "/repo/app/build.toml",
+  );
+  unrelated = BuildDescriptor.parse(
+    `
+[module]
+name = "unused"
+`,
+    "/repo/unused/build.toml",
+  );
+
+  graph = BuildGraph.ModuleGraph::build(
+    Array[appDesc, midDesc, baseDesc, unrelated],
+    "aarch64-unknown-linux-gnu",
+  ){root => Some("app")};
+  T.expectEq(
+    graph.ordered.map(m -> m.descriptor.name),
+    Array["base", "mid", "app"],
+  );
+  // app inherits direct dep (mid) export-include before transitive
+  // dep (base) export-include so closer dependencies take precedence.
+  T.expectEq(
+    graph.byName["app"].inheritedIncludeDirs,
+    Array["/repo/mid/native/src/includes", "/repo/base/native/src/includes"],
+  );
+  T.expectEq(
+    graph.byName["app"].generatedIncludeOwners.get("/repo/base/generated"),
+    "base",
+  );
+
+  // Cycle detection.
+  cycA = BuildDescriptor.parse(
+    `
+[module]
+name = "a"
+deps = ["b"]
+`,
+    "/repo/a/build.toml",
+  );
+  cycB = BuildDescriptor.parse(
+    `
+[module]
+name = "b"
+deps = ["a"]
+`,
+    "/repo/b/build.toml",
+  );
+  expectThrows("Circular module dependency", () -> {
+    _ = BuildGraph.ModuleGraph::build(
+      Array[cycA, cycB],
+      "aarch64-unknown-linux-gnu",
+    )
+  });
+
+  // Glob expansion and exclusions.
+  T.expectTrue(BuildGraph.matchGlob("src/**/*.sk", "src/a.sk"));
+  T.expectTrue(BuildGraph.matchGlob("src/**/*.sk", "src/sub/deep/b.sk"));
+  T.expectFalse(BuildGraph.matchGlob("src/*.sk", "src/sub/b.sk"));
+  T.expectTrue(BuildGraph.matchGlob("runtime/foo_?.c", "runtime/foo_1.c"));
+  T.expectEq(BuildGraph.globStaticPrefix("src/sub/**/*.sk"), "src/sub");
+
+  expanded = BuildGraph.expandPatternsFromList(
+    Array["runtime/**/*.c", "extra/init.c"],
+    Array["runtime/posix.c", "runtime/tests/**"],
+    Array[
+      "runtime/a.c",
+      "runtime/posix.c",
+      "runtime/ryu/d2s.c",
+      "runtime/tests/t.c",
+    ],
+  );
+  T.expectEq(
+    expanded,
+    Array["extra/init.c", "runtime/a.c", "runtime/ryu/d2s.c"],
+  )
+}
+
+fun testDepfileParser(): void {
+  sample =
+    "/out/foo.o: /repo/src/foo.c \\\n" +
+    "  /repo/include/a.h /repo/include/b\\ with\\ space.h \\\n" +
+    "  /repo/include/price$$1.h /repo/include/a.h\n" +
+    "\n" +
+    "/repo/include/a.h:\n";
+  parsed = BuildDepfile.parse(sample);
+  T.expectEq(
+    parsed,
+    Array[
+      "/repo/include/a.h",
+      "/repo/include/b with space.h",
+      "/repo/include/price$1.h",
+      "/repo/src/foo.c",
+    ],
+  )
+}
+
+fun testHeaderScanDirectivesAndComments(): void {
+  src =
+    "// #include \"in_line_comment.h\"\n" +
+    "/* multi-line\n" +
+    "#include \"in_block_comment.h\"\n" +
+    "*/\n" +
+    "const char* s = \"#include \\\"in_string.h\\\"\";\n" +
+    "#include /* comment */ \"local.h\"\n" +
+    "#  include <sys/types.h>\n" +
+    "#define OS_HDR \"platform.h\"\n" +
+    "#define FUNC_MACRO(x) \"ignored.h\"\n" +
+    "#if 0\n" +
+    "#include \"ifdef_branch.h\"\n" +
+    "#endif\n" +
+    "#inc\\\n" +
+    "lude OS_HDR\n" +
+    "#include UNKNOWN_MACRO\n";
+  res = BuildHeaderScan.scanSource(src);
+  T.expectEq(
+    res.includes,
+    Array[
+      BuildHeaderScan.IncludeDirective(BuildHeaderScan.Quoted("local.h"), 6),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Angled("sys/types.h"),
+        7,
+      ),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Quoted("ifdef_branch.h"),
+        11,
+      ),
+      BuildHeaderScan.IncludeDirective(BuildHeaderScan.Macro("OS_HDR"), 13),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Macro("UNKNOWN_MACRO"),
+        15,
+      ),
+    ],
+  );
+  T.expectEq(res.objectMacros.get("OS_HDR"), Array["\"platform.h\""]);
+  T.expectFalse(res.objectMacros.containsKey("FUNC_MACRO"))
+}
+
+fun testHeaderScanTransitiveCyclesMacrosAndHybridUnion(): void {
+  files = Map[
+    "/repo/mod/src/main.c" => "#include \"local.h\"\n#include <dep.h>\n#include <gen_api.h>\n#include CFG_HDR\n",
+    "/repo/mod/src/local.h" => "#include \"cycle.h\"\n",
+    "/repo/mod/src/cycle.h" => "#include \"local.h\"\n",
+    "/repo/dep/inc/dep.h" => "#include \"dep_inner.h\"\n",
+    "/repo/dep/inc/dep_inner.h" => "int x;\n",
+    "/repo/mod/inc/cfg.h" => "int cfg;\n",
+    "/repo/mod/inc/extra.h" => "int extra;\n",
+  ];
+  fileExists = (p: String) -> files.containsKey(p);
+  readFile = (p: String) -> files[p];
+  listHeaders = (dir: String) ->
+    if (dir == "/repo/mod/inc") {
+      Array["/repo/mod/inc/cfg.h", "/repo/mod/inc/extra.h"]
+    } else {
+      Array[]
+    };
+  cache = mutable UnorderedMap<String, BuildHeaderScan.ScanResult>[];
+
+  // Case 1: CFG_HDR is resolved via knownDefines -> zero warnings, no over-approx!
+  resResolved = BuildHeaderScan.resolveTransitive(
+    "mod",
+    "/repo/mod/src/main.c",
+    Array["/repo/mod/inc", "/repo/dep/inc", "/repo/genmod/generated"],
+    Array["/repo/mod/inc"],
+    BuildHeaderScan.parseDefinesMap(Array["CFG_HDR=\"cfg.h\""]),
+    Map["/repo/genmod/generated" => "genmod"],
+    fileExists,
+    readFile,
+    listHeaders,
+    cache,
+  );
+  T.expectFalse(resResolved.overApproximated);
+  T.expectEq(resResolved.warnings.size(), 0);
+  T.expectEq(resResolved.generatedModuleDeps, Array["genmod"]);
+  T.expectEq(
+    resResolved.headers,
+    Array[
+      "/repo/dep/inc/dep.h",
+      "/repo/dep/inc/dep_inner.h",
+      "/repo/mod/inc/cfg.h",
+      "/repo/mod/src/cycle.h",
+      "/repo/mod/src/local.h",
+    ],
+  );
+
+  // Case 2: CFG_HDR is unknown -> explicit warning + local over-approximation
+  // includes extra.h as well.
+  resUnresolved = BuildHeaderScan.resolveTransitive(
+    "mod",
+    "/repo/mod/src/main.c",
+    Array["/repo/mod/inc", "/repo/dep/inc"],
+    Array["/repo/mod/inc"],
+    Map[],
+    Map[],
+    fileExists,
+    readFile,
+    listHeaders,
+    cache,
+  );
+  T.expectTrue(resUnresolved.overApproximated);
+  T.expectEq(resUnresolved.warnings.size(), 1);
+  T.expectEq(resUnresolved.warnings[0].line, 4);
+  T.expectEq(resUnresolved.warnings[0].expr, "CFG_HDR");
+  T.expectTrue(resUnresolved.headers.contains("/repo/mod/inc/extra.h"));
+
+  // Hybrid union with -MMD depfile refines dependencies and excludes sourcePath.
+  merged = BuildHeaderScan.mergeWithDepfile(
+    resResolved,
+    Array["/repo/mod/src/main.c", "/repo/sdk/magic.h", "/repo/mod/inc/cfg.h"],
+    "/repo/mod/src/main.c",
+  );
+  T.expectFalse(merged.contains("/repo/mod/src/main.c"));
+  T.expectTrue(merged.contains("/repo/sdk/magic.h"));
+  T.expectTrue(merged.contains("/repo/mod/inc/cfg.h"))
+}
+
+fun testResourceLlvmIrAndManifestJson(): void {
+  T.expectEq(
+    BuildResources.symbolName("resources/textures/steel.rgba"),
+    "resources_textures_steel_rgba",
+  );
+  T.expectEq(BuildResources.symbolName("0_lead.bin"), "_0_lead_bin");
+  ir = BuildResources.emitResourceLlvmIr(
+    "res_demo",
+    Array[UInt8::truncate(65), UInt8::truncate(0), UInt8::truncate(255)],
+    "aarch64-unknown-linux-gnu",
+  );
+  T.expectTrue(ir.contains("@res_demo = constant [3 x i8] c\"A\\00\\FF\""));
+  T.expectTrue(ir.contains("@res_demo_len = constant i32 3"));
+
+  verIr1 = BuildResources.emitVersionSymbolLlvmIr(
+    "SKIP_get_version",
+    "xxh3:abc123",
+    "wasm32-unknown-unknown",
+  );
+  verIr2 = BuildResources.emitVersionSymbolLlvmIr(
+    "SKIP_get_version",
+    "xxh3:abc123",
+    "wasm32-unknown-unknown",
+  );
+  T.expectEq(verIr1, verIr2);
+  T.expectTrue(verIr1.contains("define i32 @SKIP_get_version()"));
+
+  manifest = BuildManifest.Manifest(
+    BuildManifest.ToolchainInfo(
+      "0.11.0",
+      "clang",
+      "clang 20",
+      "aarch64-unknown-linux-gnu",
+      "xxh3:tc",
+    ),
+    Array[
+      BuildManifest.ModuleManifest(
+        "foo",
+        "xxh3:m1",
+        Array["bar"],
+        Array[BuildManifest.ArtifactEntry("/out/foo.o", "xxh3:a1")],
+        Array["/repo/foo/inc/a.h"],
+        Array["res/icon.bin"],
+      ),
+    ],
+    Array["foo: main.c:12: unresolved macro include 'M'"],
+  );
+  json = manifest.toJson();
+  T.expectTrue(json.contains("\"toolchain\""));
+  T.expectTrue(json.contains("\"foo\""));
+  T.expectTrue(json.contains("\"warnings\""));
+  ccJson = BuildManifest.compileCommandsToJson(
+    Array[
+      BuildManifest.CompileCommand(
+        "/repo/foo",
+        "/repo/foo/src/a.c",
+        "/out/a.o",
+        Array["clang", "-c", "/repo/foo/src/a.c", "-o", "/out/a.o"],
+      ),
+    ],
+  );
+  T.expectTrue(ccJson.contains("\"arguments\""))
+}
+
+fun testRunnerIncrementalCAndResourceBuild(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_test_${Time.time_ns()}`;
+  depDir = Path.join(tmpRoot, "dep");
+  appDir = Path.join(tmpRoot, "app");
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(Path.join(depDir, "inc"));
+  BuildManifest.ensureDir(Path.join(appDir, "src"));
+  BuildManifest.ensureDir(Path.join(appDir, "res"));
+
+  // Dependency module exporting a header.
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#define HELPER_VAL 41\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(depDir, "build.toml"),
+    `[module]
+name = "dep"
+
+[[c]]
+name = "dep_headers"
+target = "native"
+export-include = ["inc"]
+`,
+  );
+
+  // App module with two C sources (only calc.c includes helper.h; other.c is
+  // independent) + a binary resource.
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/calc.c"),
+    "#include \"helper.h\"\nint calc_value(void) { return HELPER_VAL + 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/other.c"),
+    "int other_value(void) { return 7; }\n",
+  );
+  FileSystem.writeTextFile(Path.join(appDir, "res/data.bin"), "HELLO");
+  FileSystem.writeTextFile(
+    Path.join(appDir, "build.toml"),
+    `[module]
+name = "app"
+deps = ["dep"]
+
+[[c]]
+name = "app_c"
+target = "native"
+sources = ["src/**/*.c"]
+flags = ["recommended-c", "pic"]
+
+[[resource]]
+target = "native"
+files = ["res/data.bin"]
+`,
+  );
+
+  descPaths = Array[
+    Path.join(depDir, "build.toml"),
+    Path.join(appDir, "build.toml"),
+  ];
+  profiles = BuildProfiles.Profiles::builtins();
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  opts = BuildRunner.BuildOptions(target, objDir, Some("app")){pic => true};
+
+  ctx = SKStore.Context::mcreate{};
+
+  // 1st run (cold): compiles 2 C units + 1 resource in parallel via SKStore.
+  plan1 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan1.recompiledCUnits, 2);
+  T.expectEq(plan1.skippedCUnits, 0);
+  T.expectEq(plan1.recompiledResources, 1);
+  T.expectEq(plan1.skippedResources, 0);
+  T.expectEq(plan1.objectFiles.size(), 3);
+  T.expectEq(plan1.compileCommands.size(), 2);
+  T.expectTrue(
+    plan1.manifest.modules.any(m ->
+      m.name == "app" && m.headers.contains(Path.join(depDir, "inc/helper.h"))
+    ),
+  );
+
+  // Write atomic manifests and check they exist on disk.
+  manifestPath = Path.join(tmpRoot, "external.info");
+  ccPath = Path.join(tmpRoot, "compile_commands.json");
+  BuildManifest.writeAtomic(manifestPath, plan1.manifest.toJson());
+  BuildManifest.writeAtomic(
+    ccPath,
+    BuildManifest.compileCommandsToJson(plan1.compileCommands),
+  );
+  T.expectTrue(FileSystem.exists(manifestPath));
+  T.expectTrue(FileSystem.exists(ccPath));
+
+  // 2nd run (no changes): SKStore skips ALL C units and resources (0 rebuilds!).
+  plan2 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan2.recompiledCUnits, 0);
+  T.expectEq(plan2.skippedCUnits, 2);
+  T.expectEq(plan2.recompiledResources, 0);
+  T.expectEq(plan2.skippedResources, 1);
+
+  // 3rd run (edit exported header body in `dep`): SKStore invalidates ONLY
+  // calc.c (other.c and the resource stay untouched!), AND keeps stable `.o`
+  // path (no orphan `.o` files!).
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#define HELPER_VAL 99\n",
+  );
+  plan3 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan3.recompiledCUnits, 1);
+  T.expectEq(plan3.skippedCUnits, 1);
+  T.expectEq(plan3.recompiledResources, 0);
+  T.expectEq(plan3.skippedResources, 1);
+  T.expectEq(plan3.objectFiles, plan1.objectFiles);
+
+  // 4th run (add brand-new transitive header `nested.h` via helper.h):
+  // SKStore discovers and tracks nested.h automatically.
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/nested.h"),
+    "#define NESTED_ADD 5\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#include \"nested.h\"\n#define HELPER_VAL (99 + NESTED_ADD)\n",
+  );
+  plan4 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan4.recompiledCUnits, 1);
+  T.expectEq(plan4.skippedCUnits, 1);
+  T.expectEq(plan4.recompiledResources, 0);
+  T.expectEq(plan4.skippedResources, 1);
+  T.expectTrue(
+    plan4.manifest.modules.any(m ->
+      m.name == "app" && m.headers.contains(Path.join(depDir, "inc/nested.h"))
+    ),
+  );
+
+  // 5th run (edit the newly discovered transitive header nested.h):
+  // SKStore invalidates ONLY calc.c!
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/nested.h"),
+    "#define NESTED_ADD 10\n",
+  );
+  plan5 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan5.recompiledCUnits, 1);
+  T.expectEq(plan5.skippedCUnits, 1);
+  T.expectEq(plan5.recompiledResources, 0);
+  T.expectEq(plan5.skippedResources, 1);
+
+  // 6th run (add a brand-new .c file matching `src/**/*.c`):
+  // detected immediately without touching build.toml, only the new file compiles!
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/added.c"),
+    "int added_value(void) { return 123; }\n",
+  );
+  plan6 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan6.recompiledCUnits, 1);
+  T.expectEq(plan6.skippedCUnits, 2);
+  T.expectEq(plan6.recompiledResources, 0);
+  T.expectEq(plan6.skippedResources, 1);
+
+  // 7th run (delete one compiled .o on disk): refresh invalidates ONLY that .o!
+  removedObj = plan6.objectFiles[0];
+  _ = System.subprocess(Array["rm", "-f", removedObj]);
+  plan7 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan7.recompiledCUnits + plan7.recompiledResources, 1);
+  T.expectTrue(FileSystem.exists(removedObj));
+
+  // Verify PIC C + resource objects link cleanly into a shared library (`cdylib`).
+  resObjDir = Path.join(opts.objDir, "resources") + "/";
+  cObjDir = Path.join(opts.objDir, "c") + "/";
+  resObj = plan7.objectFiles.find(p -> p.startsWith(resObjDir)).fromSome();
+  cObj = plan7.objectFiles.find(p -> p.startsWith(cObjDir)).fromSome();
+  soPath = Path.join(tmpRoot, "libpic_res.so");
+  soLink = System.subprocess(
+    Array["clang", "-shared", cObj, resObj, "-o", soPath],
+  ).fromSuccess();
+  T.expectTrue(soLink.success(), `PIC shared link failed: ${soLink.stderr}`);
+
+  // Clean up scratch directory.
+  _ = System.subprocess(Array["rm", "-rf", "--", tmpRoot])
+}
+
+fun testPlanTomlRoundTrip(): void {
+  plan = BuildPlan.Plan(
+    Array[
+      BuildPlan.ModuleEntry("dep", "/repo/dep"),
+      BuildPlan.ModuleEntry(
+        "app",
+        "/repo/app",
+        Array["dep"],
+        Array["/repo/app/src/Main.sk"],
+        Array["/repo/app/preamble.ll"],
+        Array["-fuse-ld=lld"],
+        Some("SKIP_get_version"),
+        Map["GIT_COMMIT_HASH" => "abc1234"],
+      ),
+    ],
+    Array[
+      BuildPlan.ExternStep(
+        "rust-bridge",
+        "app",
+        "/repo/app/rust",
+        Array["cargo", "build", "--release"],
+        Array["/repo/app/rust/Cargo.toml", "/repo/app/rust/Cargo.lock"],
+        Array["/repo/app/rust/target/release/libbridge.so"],
+        Some("/repo/app/rust/target/release/libbridge.d"),
+        Array["RUSTFLAGS"],
+        false,
+        Array["/repo/app/rust/target/release/libbridge.so"],
+        Array["-Wl,-rpath,/repo/app/rust/target/release"],
+        Array["/repo/app/rust/include/bridge.h"],
+        Array["/repo/app/rust/bindings.sk"],
+      ),
+    ],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "app",
+        "app_c",
+        "/repo/app",
+        "/repo/app/src/c.c",
+        "clang",
+        Array["-O0", "-fPIC"],
+        Array["SKIP64"],
+        Array["/repo/app/rust/include"],
+        Array["/repo/app/inc"],
+        Map["/repo/app/rust/include" => "app"],
+        Array[],
+        Array["rust-bridge"],
+      ),
+    ],
+    Array[
+      BuildPlan.ResourceEntry(
+        "app",
+        "res/a.bin",
+        "/repo/app/res/a.bin",
+        "res_a_bin",
+      ),
+    ],
+  );
+  tomlText = BuildPlan.toToml(plan);
+  parsed = BuildPlan.parse(tomlText, "/repo/plan.toml");
+  T.expectEq(parsed, plan)
+}
+
+fun testExternStepWithDepfileAndOutputCutoff(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_extern_test_${Time.time_ns()}`;
+  extDir = Path.join(tmpRoot, "ext");
+  cDir = Path.join(tmpRoot, "c");
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(Path.join(extDir, "src"));
+  BuildManifest.ensureDir(Path.join(extDir, "out"));
+  BuildManifest.ensureDir(cDir);
+
+  // External tool (simulating cargo + cbindgen):
+  // - reads manifest.txt (declared in `inputs`) and src/value.txt (ONLY listed
+  //   in the generated `.d` depfile, NOT in `inputs`!).
+  // - writes out/gen.h (generated header) and out/gen.d (GNU Make depfile).
+  FileSystem.writeTextFile(Path.join(extDir, "manifest.txt"), "v1\n");
+  FileSystem.writeTextFile(Path.join(extDir, "src/value.txt"), "42\n");
+  scriptPath = Path.join(extDir, "gen.sh");
+  FileSystem.writeTextFile(
+    scriptPath,
+    "#!/usr/bin/env bash\n" +
+      "set -euo pipefail\n" +
+      "val=$(head -n 1 src/value.txt)\n" +
+      "printf '#define EXT_VAL %s\\n' \"$val\" > out/gen.h\n" +
+      "printf 'LIB_%s\\n' \"$val\" > out/libfake.so\n" +
+      "printf 'out/gen.h: src/value.txt\\n' > out/gen.d\n",
+  );
+  _ = System.subprocess(Array["chmod", "+x", scriptPath]).fromSuccess();
+
+  cSrc = Path.join(cDir, "use_ext.c");
+  FileSystem.writeTextFile(
+    cSrc,
+    "#include \"gen.h\"\nint use_ext(void) { return EXT_VAL; }\n",
+  );
+
+  genH = Path.join(extDir, "out/gen.h");
+  genD = Path.join(extDir, "out/gen.d");
+  fakeSo = Path.join(extDir, "out/libfake.so");
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[
+      BuildPlan.ExternStep(
+        "gen-hdr",
+        "app",
+        extDir,
+        Array["bash", scriptPath],
+        Array[Path.join(extDir, "manifest.txt")],
+        Array[genH, fakeSo],
+        Some(genD),
+        Array[],
+        false,
+        Array[fakeSo],
+        Array[],
+        Array[genH],
+        Array[],
+      ),
+    ],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "app",
+        "use_ext",
+        cDir,
+        cSrc,
+        "clang",
+        Array["-O0", "-fPIC"],
+        Array[],
+        Array[Path.join(extDir, "out")],
+        Array[],
+        Map[],
+        Array[],
+        Array["gen-hdr"],
+      ),
+    ],
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  opts = BuildRunner.BuildOptions(target, objDir);
+  ctx = SKStore.Context::mcreate{};
+
+  // 1st run (cold): runs extern step, parses out/gen.d, compiles use_ext.c.
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r1.ranExternSteps, 1);
+  T.expectEq(r1.skippedExternSteps, 0);
+  T.expectEq(r1.recompiledCUnits, 1);
+
+  // 2nd run (no-op): skips BOTH extern step (< 1ms!) AND C unit!
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.ranExternSteps, 0);
+  T.expectEq(r2.skippedExternSteps, 1);
+  T.expectEq(r2.recompiledCUnits, 0);
+  T.expectEq(r2.skippedCUnits, 1);
+
+  // 3rd run (edit src/value.txt — tracked ONLY via gen.d — without changing
+  // the 1st line so out/gen.h content stays identical):
+  // extern step reruns, but SKStore cuts off C recompilation!
+  FileSystem.writeTextFile(
+    Path.join(extDir, "src/value.txt"),
+    "42\n# comment only\n",
+  );
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.ranExternSteps, 1);
+  T.expectEq(r3.recompiledCUnits, 0);
+  T.expectEq(r3.skippedCUnits, 1);
+
+  // 4th run (edit 1st line of src/value.txt -> out/gen.h changes -> C unit
+  // recompiles!).
+  FileSystem.writeTextFile(Path.join(extDir, "src/value.txt"), "77\n");
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.ranExternSteps, 1);
+  T.expectEq(r4.recompiledCUnits, 1);
+
+  // 5th run (manual/external same-size overwrite of out/libfake.so on disk with
+  // identical mtime preserved via `touch -r`, without touching any extern input):
+  // extern does not rerun, and kRacyMtime content hashing detects the new hash!
+  hashBefore = r4.objectHashes.find(kv -> kv.i0 == fakeSo).fromSome().i1;
+  mtimeRef = Path.join(tmpRoot, "mtime_ref");
+  T.expectTrue(
+    System.subprocess(Array["cp", "-p", "--", fakeSo, mtimeRef])
+      .fromSuccess()
+      .success(),
+  );
+  FileSystem.writeTextFile(fakeSo, "LIB_78\n");
+  T.expectTrue(
+    System.subprocess(Array["touch", "-r", mtimeRef, "--", fakeSo])
+      .fromSuccess()
+      .success(),
+  );
+  r5 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r5.ranExternSteps, 0);
+  T.expectEq(r5.recompiledCUnits, 0);
+  hashAfter = r5.objectHashes.find(kv -> kv.i0 == fakeSo).fromSome().i1;
+  T.expectNe(hashBefore, hashAfter);
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
+fun testRunnerMultiIncrementDeletionAndColdEquivalence(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_cold_eq_${Time.time_ns()}`;
+  cDir = Path.join(tmpRoot, "c");
+  resDir = Path.join(tmpRoot, "res");
+  extDir = Path.join(tmpRoot, "ext");
+  incObjDir = Path.join(tmpRoot, "objs_inc");
+  coldObjDir = Path.join(tmpRoot, "objs_cold");
+  BuildManifest.ensureDir(cDir);
+  BuildManifest.ensureDir(resDir);
+  BuildManifest.ensureDir(extDir);
+
+  hPath = Path.join(cDir, "val.h");
+  aPath = Path.join(cDir, "a.c");
+  bPath = Path.join(cDir, "b.c");
+  cPath = Path.join(cDir, "c.c");
+  r1Path = Path.join(resDir, "r1.bin");
+  extOut = Path.join(extDir, "gen.sk");
+  extScript = Path.join(extDir, "gen.sh");
+
+  FileSystem.writeTextFile(hPath, "#define VAL 1\n");
+  FileSystem.writeTextFile(
+    aPath,
+    "#include \"val.h\"\nint fn_a(void) { return VAL; }\n",
+  );
+  FileSystem.writeTextFile(bPath, "int fn_b(void) { return 2; }\n");
+  FileSystem.writeTextFile(cPath, "int fn_c(void) { return 3; }\n");
+  FileSystem.writeTextFile(r1Path, "hello");
+  FileSystem.writeTextFile(
+    extScript,
+    "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'fun gen(): Int { 1 }\\n' > gen.sk\n",
+  );
+  _ = System.subprocess(Array["chmod", "+x", extScript]).fromSuccess();
+
+  makeCUnit = (name: String, src: String) ->
+    BuildPlan.CTranslationUnit(
+      "app",
+      name,
+      cDir,
+      src,
+      "clang",
+      Array["-O0"],
+      Array[],
+      Array[cDir],
+      Array[cDir],
+      Map[],
+      Array[],
+      Array[],
+    );
+  res1 = BuildPlan.ResourceEntry("app", "res/r1.bin", r1Path, "res_r1_bin");
+  ext1 = BuildPlan.ExternStep(
+    "gen-sk",
+    "app",
+    extDir,
+    Array["bash", extScript],
+    Array[extScript],
+    Array[extOut],
+    None(),
+    Array[],
+    false,
+    Array[],
+    Array[],
+    Array[],
+    Array[extOut],
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  incOpts = BuildRunner.BuildOptions(target, incObjDir);
+  incCtx = SKStore.Context::mcreate{};
+
+  // Step 1: initial build with a.c, b.c, r1.bin, ext1.
+  plan1 = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[ext1],
+    Array[makeCUnit("a", aPath), makeCUnit("b", bPath)],
+    Array[res1],
+  );
+  r1 = BuildRunner.runPlan(incCtx, plan1, incOpts);
+  T.expectEq(r1.ranExternSteps, 1);
+  T.expectEq(r1.recompiledCUnits, 2);
+  T.expectEq(r1.recompiledResources, 1);
+  T.expectEq(r1.objectFiles.size(), 3);
+
+  // Step 2: remove b.c and ext1 from plan (no edits to a.c or r1.bin).
+  // Deletions must NOT be miscounted as recompilations or extern reruns.
+  plan2 = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[],
+    Array[makeCUnit("a", aPath)],
+    Array[res1],
+  );
+  r2 = BuildRunner.runPlan(incCtx, plan2, incOpts);
+  T.expectEq(r2.ranExternSteps, 0);
+  T.expectEq(r2.recompiledCUnits, 0);
+  T.expectEq(r2.skippedCUnits, 1);
+  T.expectEq(r2.recompiledResources, 0);
+  T.expectEq(r2.objectFiles.size(), 2);
+  T.expectFalse(r2.compileCommands.any(cc -> cc.file == bPath));
+
+  // Step 3: edit val.h, edit r1.bin, and add c.c.
+  FileSystem.writeTextFile(hPath, "#define VAL 99\n");
+  FileSystem.writeTextFile(r1Path, "world!");
+  plan3 = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[],
+    Array[makeCUnit("a", aPath), makeCUnit("c", cPath)],
+    Array[res1],
+  );
+  r3 = BuildRunner.runPlan(incCtx, plan3, incOpts);
+  T.expectEq(r3.recompiledCUnits, 2);
+  T.expectEq(r3.recompiledResources, 1);
+  T.expectEq(r3.objectFiles.size(), 3);
+
+  // Compare final incremental state against a fresh cold build oracle.
+  coldCtx = SKStore.Context::mcreate{};
+  coldOpts = BuildRunner.BuildOptions(target, coldObjDir);
+  rCold = BuildRunner.runPlan(coldCtx, plan3, coldOpts);
+  T.expectEq(r3.objectFiles.size(), rCold.objectFiles.size());
+  T.expectEq(
+    r3.objectFiles.map(Path.basename),
+    rCold.objectFiles.map(Path.basename),
+  );
+  T.expectEq(r3.linkArgs, rCold.linkArgs);
+  T.expectEq(r3.manifest.modules.size(), rCold.manifest.modules.size());
+  T.expectEq(r3.manifest.modules[0].headers, rCold.manifest.modules[0].headers);
+  T.expectEq(
+    r3.manifest.modules[0].resources,
+    rCold.manifest.modules[0].resources,
+  );
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
+fun testExternMultiWaveOrderingAndRemovedStepNeverRuns(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_waves_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  inPath = Path.join(tmpRoot, "in.txt");
+  w0Out = Path.join(tmpRoot, "w0.out");
+  w1Out = Path.join(tmpRoot, "w1.out");
+  deadIn = Path.join(tmpRoot, "dead.in");
+  deadOut = Path.join(tmpRoot, "dead.out");
+  deadMarker = Path.join(tmpRoot, "dead.ran");
+  orderLog = Path.join(tmpRoot, "order.log");
+
+  FileSystem.writeTextFile(inPath, "v1\n");
+  FileSystem.writeTextFile(deadIn, "d1\n");
+
+  stepW0 = BuildPlan.ExternStep(
+    "wave0",
+    "app",
+    tmpRoot,
+    Array["sh", "-c", `echo w0 >> '${orderLog}'; cp '${inPath}' '${w0Out}'`],
+    Array[inPath],
+    Array[w0Out],
+    None(),
+    Array[],
+    false,
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+  );
+  stepW1 = BuildPlan.ExternStep(
+    "wave1",
+    "app",
+    tmpRoot,
+    Array["sh", "-c", `echo w1 >> '${orderLog}'; cp '${w0Out}' '${w1Out}'`],
+    Array[w0Out],
+    Array[w1Out],
+    None(),
+    Array[],
+    false,
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+  );
+  stepDead = BuildPlan.ExternStep(
+    "dead_step",
+    "app",
+    tmpRoot,
+    Array[
+      "sh",
+      "-c",
+      `echo ran >> '${deadMarker}'; cp '${deadIn}' '${deadOut}'`,
+    ],
+    Array[deadIn],
+    Array[deadOut],
+    None(),
+    Array[],
+    false,
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  opts = BuildRunner.BuildOptions(target, objDir);
+
+  // 1. Cold build with 2 waves (wave0 -> wave1) plus an independent dead_step.
+  plan1 = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[stepW0, stepW1, stepDead],
+    Array[],
+    Array[],
+  );
+  r1 = BuildRunner.runPlan(ctx, plan1, opts);
+  T.expectEq(r1.ranExternSteps, 3);
+  T.expectEq(r1.skippedExternSteps, 0);
+  T.expectEq(FileSystem.readTextFile(w1Out), "v1\n");
+  T.expectEq(FileSystem.readTextFile(orderLog), "w0\nw1\n");
+
+  // 2. Edit in.txt AND dead.in and remove dead_step from the plan: wave0 must
+  //    run BEFORE wave1 (never wave1 during wave0), and dead_step must NEVER
+  //    execute and must be pruned from externOutputs!
+  FileSystem.writeTextFile(orderLog, "");
+  _ = System.subprocess(Array["rm", "-f", "--", deadMarker]);
+  FileSystem.writeTextFile(inPath, "v2\n");
+  FileSystem.writeTextFile(deadIn, "d2\n");
+  plan2 = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[stepW0, stepW1],
+    Array[],
+    Array[],
+  );
+  r2 = BuildRunner.runPlan(ctx, plan2, opts);
+  T.expectFalse(FileSystem.exists(deadMarker));
+  T.expectEq(FileSystem.readTextFile(orderLog), "w0\nw1\n");
+  T.expectEq(FileSystem.readTextFile(w1Out), "v2\n");
+  T.expectEq(r2.ranExternSteps, 2);
+  T.expectEq(r2.skippedExternSteps, 0);
+
+  // 3. No-op re-run: both wave0 and wave1 hit SKStore cache (0 ran, 2 skipped).
+  r3 = BuildRunner.runPlan(ctx, plan2, opts);
+  T.expectEq(r3.ranExternSteps, 0);
+  T.expectEq(r3.skippedExternSteps, 2);
+
+  // 4. Shrink from 2 waves -> 1 wave (exercises trailing wave cleanup loop):
+  //    only wave0 remains (skipped), wave1 is cleanly pruned!
+  planShrink = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[stepW0],
+    Array[],
+    Array[],
+  );
+  r4 = BuildRunner.runPlan(ctx, planShrink, opts);
+  T.expectEq(r4.ranExternSteps, 0);
+  T.expectEq(r4.skippedExternSteps, 1);
+
+  // 5. Regrow 1 wave -> 2 waves with wave0 producing a `linkLib` consumed in
+  //    wave1's `.d` depfile in the same second (P4-1): wave1 must execute
+  //    EXACTLY ONCE (stamp sealed via `priorWaveOutputs` containing `linkLibs`).
+  linkLibPath = Path.join(tmpRoot, "libw0.a");
+  w1LinkOut = Path.join(tmpRoot, "w1_link.out");
+  w1DepPath = Path.join(tmpRoot, "w1_link.d");
+  w1LinkLog = Path.join(tmpRoot, "w1_link.log");
+  FileSystem.writeTextFile(inPath, "v3\n");
+  stepW0Link = BuildPlan.ExternStep(
+    "wave0_lib",
+    "app",
+    tmpRoot,
+    Array["sh", "-c", `cp '${inPath}' '${linkLibPath}'`],
+    Array[inPath],
+    Array[],
+    None(),
+    Array[],
+    false,
+    Array[linkLibPath],
+    Array[],
+    Array[],
+    Array[],
+  );
+  stepW1Link = BuildPlan.ExternStep(
+    "wave1_lib",
+    "app",
+    tmpRoot,
+    Array[
+      "sh",
+      "-c",
+      `echo run >> '${w1LinkLog}'; cp '${linkLibPath}' '${w1LinkOut}'; printf '%s: %s\n' '${w1LinkOut}' '${linkLibPath}' > '${w1DepPath}'`,
+    ],
+    Array[linkLibPath],
+    Array[w1LinkOut],
+    Some(w1DepPath),
+    Array[],
+    false,
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+  );
+  planRegrow = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[stepW0Link, stepW1Link],
+    Array[],
+    Array[],
+  );
+  r5 = BuildRunner.runPlan(ctx, planRegrow, opts);
+  T.expectEq(r5.ranExternSteps, 2);
+  T.expectEq(FileSystem.readTextFile(w1LinkOut), "v3\n");
+  T.expectEq(FileSystem.readTextFile(w1LinkLog), "run\n");
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
+fun testLlvmUnitDescriptorPlanAndHelpers(): void {
+  descSrc = `[module]
+name = "irmod"
+sources = ["src/**/*.sk"]
+
+[[llvm]]
+name = "lean_ir"
+target = "native"
+sources = ["ir/*.ll"]
+inline-bc = ["extra/helpers.bc"]
+inline-runtime-bc = true
+inline-skip-helpers = ["Wrappers.sk"]
+opt-flags = ["-O2"]
+cpu = "generic"
+depends-on-extern = ["gen_ir"]
+`;
+  desc = BuildDescriptor.parse(descSrc, "/tmp/irmod/build.toml");
+  T.expectEq(desc.llvmUnits.size(), 1);
+  lu = desc.llvmUnits[0];
+  T.expectEq(lu.name, "lean_ir");
+  T.expectEq(lu.sources, Array["ir/*.ll"]);
+  T.expectEq(lu.inlineBc, Array["extra/helpers.bc"]);
+  T.expectTrue(lu.inlineRuntimeBc);
+  T.expectEq(lu.inlineSkipHelpers, Array["Wrappers.sk"]);
+  T.expectEq(lu.optFlags, Array["-O2"]);
+  T.expectEq(lu.cpu, Some("generic"));
+  T.expectEq(lu.dependsOnExtern, Array["gen_ir"]);
+  T.expectEq(desc.activeLlvmUnits("x86_64-pc-linux-gnu").size(), 1);
+  T.expectEq(desc.activeLlvmUnits("wasm32-unknown-unknown").size(), 0);
+
+  planSrc = `[[module]]
+name = "irmod"
+base-dir = "/tmp/irmod"
+
+[[llvm]]
+module = "irmod"
+name = "lean_ir"
+base-dir = "/tmp/irmod"
+sources = ["ir/a.ll", "ir/b.bc"]
+inline-bc = ["extra/helpers.bc"]
+inline-runtime-bc = true
+inline-skip-helpers = ["Wrappers.sk"]
+opt-flags = ["-O2"]
+cpu = "generic"
+`;
+  plan = BuildPlan.parse(planSrc, "/tmp/irmod/plan.toml");
+  T.expectEq(plan.llvmUnits.size(), 2);
+  T.expectEq(plan.llvmUnits[0].source, "/tmp/irmod/ir/a.ll");
+  T.expectEq(plan.llvmUnits[1].source, "/tmp/irmod/ir/b.bc");
+  roundTripped = BuildPlan.parse(
+    BuildPlan.toToml(plan),
+    "/tmp/irmod/plan.toml",
+  );
+  T.expectEq(roundTripped, plan);
+
+  // Reject non-.ll/.bc extensions.
+  badExt = false;
+  try {
+    _ = BuildPlan.parse(
+      `[[module]]
+name = "irmod"
+base-dir = "/tmp/irmod"
+
+[[llvm]]
+module = "irmod"
+name = "bad"
+source = "/tmp/irmod/foo.c"
+`,
+      "/tmp/irmod/plan.toml",
+    )
+  } catch {
+  | BuildPlan.Error _ -> !badExt = true
+  | _ -> void
+  };
+  T.expectTrue(badExt);
+
+  // Verify available_externally rewriting and shard selector matching.
+  sampleIr = `define hidden i64 @sk_helper(i64 %x) {
+  ret i64 %x
+}
+define internal void @priv() {
+  ret void
+}
+@g = hidden constant i64 42
+`;
+  rewritten = BuildRunner.makeAvailableExternallyIr(sampleIr);
+  T.expectTrue(
+    rewritten.contains("define available_externally hidden i64 @sk_helper"),
+  );
+  T.expectTrue(rewritten.contains("define internal void @priv()"));
+  T.expectTrue(
+    rewritten.contains("@g = available_externally hidden constant i64 42"),
+  );
+  T.expectTrue(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Wrappers.sk\n#shard:0",
+      "Wrappers.sk",
+    ),
+  );
+  T.expectTrue(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Wrappers.sk",
+      "src/Wrappers.sk",
+    ),
+  );
+  T.expectFalse(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Other.sk",
+      "Wrappers.sk",
+    ),
+  )
+}
+
+fun testRunnerIncrementalLlvmUnitWithInlineBc(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_llvm_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  helperLl = Path.join(tmpRoot, "helper.ll");
+  unitLl = Path.join(tmpRoot, "unit.ll");
+  FileSystem.writeTextFile(
+    helperLl,
+    `define available_externally i64 @helper_add(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+`,
+  );
+  FileSystem.writeTextFile(
+    unitLl,
+    `declare i64 @helper_add(i64, i64)
+define i64 @llvm_entry(i64 %x) {
+  %r = call i64 @helper_add(i64 %x, i64 10)
+  ret i64 %r
+}
+`,
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[],
+    Array[],
+    Array[],
+    Array[
+      BuildPlan.LlvmTranslationUnit(
+        "app",
+        "ir_unit",
+        tmpRoot,
+        unitLl,
+        Array[helperLl],
+        false,
+        Array[],
+        Array["-O2"],
+        Some("generic"),
+      ),
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  opts = BuildRunner.BuildOptions(target, objDir);
+
+  // Cold build compiles the LLVM unit.
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r1.recompiledLlvmUnits, 1);
+  T.expectEq(r1.skippedLlvmUnits, 0);
+  T.expectEq(r1.objectFiles.size(), 1);
+  T.expectTrue(FileSystem.exists(r1.objectFiles[0]));
+
+  // No-op rerun is a pure cache hit.
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.recompiledLlvmUnits, 0);
+  T.expectEq(r2.skippedLlvmUnits, 1);
+
+  // Editing inline-bc invalidates and recompiles the LLVM unit.
+  FileSystem.writeTextFile(
+    helperLl,
+    `define available_externally i64 @helper_add(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  %r2 = add i64 %r, 1
+  ret i64 %r2
+}
+`,
+  );
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.recompiledLlvmUnits, 1);
+  T.expectEq(r3.skippedLlvmUnits, 0);
+
+  // Editing the .ll source invalidates and recompiles the LLVM unit.
+  FileSystem.writeTextFile(
+    unitLl,
+    `declare i64 @helper_add(i64, i64)
+define i64 @llvm_entry(i64 %x) {
+  %r = call i64 @helper_add(i64 %x, i64 20)
+  ret i64 %r
+}
+`,
+  );
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.recompiledLlvmUnits, 1);
+  T.expectEq(r4.skippedLlvmUnits, 0);
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
+fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
+  tests.set(
+    "build",
+    mutable Vector[
+      T.Test{
+        name => "descriptor_parsing_and_validation",
+        func => () ~> testDescriptorParsingAndValidation(),
+      },
+      T.Test{
+        name => "profiles_and_sdk_expansion",
+        func => () ~> testProfilesAndSdkExpansion(),
+      },
+      T.Test{
+        name => "graph_topo_order_cycles_and_export_includes",
+        func => () ~> testGraphTopoOrderCyclesAndExportIncludes(),
+      },
+      T.Test{name => "depfile_parser", func => () ~> testDepfileParser()},
+      T.Test{
+        name => "header_scan_directives_and_comments",
+        func => () ~> testHeaderScanDirectivesAndComments(),
+      },
+      T.Test{
+        name => "header_scan_transitive_cycles_macros_and_hybrid_union",
+        func => () ~> testHeaderScanTransitiveCyclesMacrosAndHybridUnion(),
+      },
+      T.Test{
+        name => "resource_llvm_ir_and_manifest_json",
+        func => () ~> testResourceLlvmIrAndManifestJson(),
+      },
+      T.Test{
+        name => "runner_incremental_c_and_resource_build",
+        func => () ~> testRunnerIncrementalCAndResourceBuild(),
+      },
+      T.Test{
+        name => "plan_toml_round_trip",
+        func => () ~> testPlanTomlRoundTrip(),
+      },
+      T.Test{
+        name => "extern_step_with_depfile_and_output_cutoff",
+        func => () ~> testExternStepWithDepfileAndOutputCutoff(),
+      },
+      T.Test{
+        name => "runner_multi_increment_deletion_and_cold_equivalence",
+        func => () ~> testRunnerMultiIncrementDeletionAndColdEquivalence(),
+      },
+      T.Test{
+        name => "extern_multi_wave_ordering_and_removed_step_never_runs",
+        func => () ~> testExternMultiWaveOrderingAndRemovedStepNeverRuns(),
+      },
+      T.Test{
+        name => "llvm_unit_descriptor_plan_and_helpers",
+        func => () ~> testLlvmUnitDescriptorPlanAndHelpers(),
+      },
+      T.Test{
+        name => "runner_incremental_llvm_unit_with_inline_bc",
+        func => () ~> testRunnerIncrementalLlvmUnitWithInlineBc(),
+      },
+    ],
+  )
+}
+
+module end;

@@ -84,7 +84,7 @@ mutable class .UnorderedMap<+K: Hashable & Equality, +V>(
   static fun mcreateFromIterator<I: mutable Iterator<(K, V)>>(
     iterator: I,
   ): mutable this {
-    map = static::mcreate(iterator.sizeHint().default(0));
+    map = static::mcreate(max(0, iterator.sizeHint().lower));
     for ((key, value) in iterator) {
       map.set(key, value)
     };

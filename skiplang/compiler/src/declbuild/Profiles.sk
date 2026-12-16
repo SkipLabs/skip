@@ -1,0 +1,435 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Toolchain, named flag groups, link groups, and SDK definitions (profiles.toml).
+// All raw C/C++ compiler and linker flags live here and never in build.toml.
+
+module BuildProfiles;
+
+class Error(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class FlagGroup(
+  name: String,
+  flags: Array<String> = Array[],
+  defines: Array<String> = Array[],
+) uses Equality
+
+class LinkGroup(name: String, flags: Array<String> = Array[]) uses Equality
+
+class SdkSpec(
+  name: String,
+  defaultPath: String,
+){
+  env: ?String = None(),
+  includeSubdir: ?String = None(),
+  libSubdir: ?String = None(),
+  libs: Array<String> = Array[],
+  rpath: Bool = false,
+} uses Equality {
+  fun resolveRoot(envLookup: String -> ?String): String {
+    this.env match {
+    | Some(varName) ->
+      envLookup(varName) match {
+      | Some(v) if (!v.isEmpty()) -> v
+      | _ -> this.defaultPath
+      }
+    | None() -> this.defaultPath
+    }
+  }
+
+  fun resolveIncludeDir(envLookup: String -> ?String): ?String {
+    root = this.resolveRoot(envLookup);
+    this.includeSubdir.map(sub -> Path.normalize(Path.join(root, sub)))
+  }
+
+  fun resolveLinkArgs(envLookup: String -> ?String): Array<String> {
+    args = mutable Vector<String>[];
+    root = this.resolveRoot(envLookup);
+    this.libSubdir.each(sub -> {
+      libDir = Path.normalize(Path.join(root, sub));
+      args.push(`-L${libDir}`);
+      if (this.rpath) {
+        args.push(`-Wl,-rpath,${libDir}`)
+      }
+    });
+    for (lib in this.libs) {
+      args.push(`-l${lib}`)
+    };
+    args.toArray()
+  }
+}
+
+class TargetProfile(
+  predicate: BuildDescriptor.TargetPredicate,
+  compiler: ?String = None(),
+  cppCompiler: ?String = None(),
+  sysroot: ?String = None(),
+  flags: Array<String> = Array[],
+  defines: Array<String> = Array[],
+  linkFlags: Array<String> = Array[],
+) uses Equality
+
+class ExpandedCConfig(
+  compiler: String,
+  flags: Array<String>,
+  defines: Array<String>,
+  includeDirs: Array<String>,
+  linkArgs: Array<String>,
+) uses Equality
+
+class Profiles(
+  flagGroups: Map<String, FlagGroup>,
+  linkGroups: Map<String, LinkGroup>,
+  sdks: Map<String, SdkSpec>,
+  targets: Array<TargetProfile>,
+) uses Equality {
+  static fun builtins(): Profiles {
+    flagGroups = Map[
+      "recommended-c" => FlagGroup(
+        "recommended-c",
+        Array[
+          "-Werror",
+          "-Wall",
+          "-Wextra",
+          "-Wno-sign-conversion",
+          "-Wno-sometimes-uninitialized",
+          "-Wno-c2x-extensions",
+          "-Wsign-compare",
+          "-Wextra-semi-stmt",
+          "-fstrict-flex-arrays=3",
+        ],
+      ),
+      "no-werror" => FlagGroup("no-werror", Array["-Wno-error"]),
+      "pic" => FlagGroup("pic", Array["-fPIC"]),
+      "skip64" => FlagGroup("skip64", Array[], Array["SKIP64"]),
+      "skip32-wasm" => FlagGroup(
+        "skip32-wasm",
+        Array["--target=wasm32", "-emit-llvm", "-nostdlibinc"],
+        Array["SKIP32"],
+      ),
+      "opt-size" => FlagGroup(
+        "opt-size",
+        Array["-Os", "-ffunction-sections", "-fdata-sections"],
+      ),
+    ];
+    linkGroups = Map["lld" => LinkGroup("lld", Array["-fuse-ld=lld"])];
+    targets = Array[
+      TargetProfile(
+        BuildDescriptor.TargetWasm32(),
+        Some("clang"),
+        Some("clang++"),
+        None(),
+        Array["--target=wasm32"],
+      ),
+      TargetProfile(
+        BuildDescriptor.TargetNative(),
+        Some("clang"),
+        Some("clang++"),
+      ),
+    ];
+    Profiles(flagGroups, linkGroups, Map[], targets)
+  }
+
+  fun merge(overlay: Profiles): Profiles {
+    fg = this.flagGroups.clone();
+    for (k => v in overlay.flagGroups) fg.set(k, v);
+    lg = this.linkGroups.clone();
+    for (k => v in overlay.linkGroups) lg.set(k, v);
+    sk = this.sdks.clone();
+    for (k => v in overlay.sdks) sk.set(k, v);
+    Profiles(
+      fg.chill(),
+      lg.chill(),
+      sk.chill(),
+      this.targets.concat(overlay.targets),
+    )
+  }
+
+  fun expandLinkGroups(groupNames: Array<String>): Array<String> {
+    out = mutable Vector<String>[];
+    for (name in groupNames) {
+      this.linkGroups.maybeGet(name) match {
+      | Some(group) -> out.extend(group.flags)
+      | None() -> throw Error(`Unknown link group '${name}'`)
+      }
+    };
+    out.toArray()
+  }
+
+  fun expandCUnit(
+    unit: BuildDescriptor.CUnitDescriptor,
+    targetTriple: String,
+    moduleIncludeDirs: Array<String>,
+  ){
+    release: Bool = false,
+    optLevel: Int = 0,
+    debugInfo: Bool = false,
+    envLookup: String -> ?String = Environ.varOpt,
+  }: ExpandedCConfig {
+    compiler = if (unit.cpp) "clang++" else "clang";
+    flags = mutable Vector<String>[];
+    defines = mutable Vector<String>[];
+    includeDirs = mutable Vector<String>[];
+    linkArgs = mutable Vector<String>[];
+
+    flags.push(`-O${optLevel}`);
+    if (debugInfo) {
+      flags.push("-g")
+    };
+    if (release) {
+      defines.push("SKIP_RELEASE")
+    };
+
+    for (tp in this.targets) {
+      if (tp.predicate.matches(targetTriple)) {
+        if (unit.cpp) {
+          tp.cppCompiler.each(c -> !compiler = c)
+        } else {
+          tp.compiler.each(c -> !compiler = c)
+        };
+        tp.sysroot.each(sr -> flags.push(`--sysroot=${sr}`));
+        flags.extend(tp.flags);
+        defines.extend(tp.defines);
+        linkArgs.extend(tp.linkFlags)
+      }
+    };
+
+    for (groupName in unit.flags) {
+      this.flagGroups.maybeGet(groupName) match {
+      | Some(group) ->
+        flags.extend(group.flags);
+        defines.extend(group.defines)
+      | None() ->
+        throw Error(`C unit '${unit.name}': unknown flag group '${groupName}'`)
+      }
+    };
+
+    defines.extend(unit.defines);
+    includeDirs.extend(moduleIncludeDirs);
+
+    for (sdkName in unit.sdks) {
+      this.sdks.maybeGet(sdkName) match {
+      | Some(sdk) ->
+        sdk.resolveIncludeDir(envLookup).each(includeDirs.push);
+        linkArgs.extend(sdk.resolveLinkArgs(envLookup))
+      | None() -> throw Error(`C unit '${unit.name}': unknown SDK '${sdkName}'`)
+      }
+    };
+
+    ExpandedCConfig(
+      compiler,
+      flags.toArray(),
+      defines.toArray(),
+      includeDirs.toArray(),
+      linkArgs.toArray(),
+    )
+  }
+}
+
+private fun expectAllowed(
+  table: TOML.Table,
+  allowed: Array<String>,
+  context: String,
+): void {
+  for (k => _ in table.rawMap()) {
+    if (!allowed.contains(k)) {
+      throw Error(`${context}: unknown field '${k}'`)
+    }
+  }
+}
+
+private fun strArray(
+  table: TOML.Table,
+  key: String,
+  context: String,
+): Array<String> {
+  table.maybeGet(key) match {
+  | None() -> Array[]
+  | Some(TOML.Array(items)) ->
+    items.map(item ->
+      item match {
+      | TOML.String(s) -> s
+      | _ -> throw Error(`${context}.${key}: expected array of strings`)
+      }
+    )
+  | Some(_) -> throw Error(`${context}.${key}: expected array of strings`)
+  }
+}
+
+private fun optStr(table: TOML.Table, key: String, context: String): ?String {
+  table.maybeGet(key) match {
+  | None() -> None()
+  | Some(TOML.String(s)) -> Some(s)
+  | Some(_) -> throw Error(`${context}.${key}: expected string`)
+  }
+}
+
+private fun optBool(
+  table: TOML.Table,
+  key: String,
+  context: String,
+  default: Bool = false,
+): Bool {
+  table.maybeGet(key) match {
+  | None() -> default
+  | Some(TOML.Bool(b)) -> b
+  | Some(_) -> throw Error(`${context}.${key}: expected boolean`)
+  }
+}
+
+fun parse(source: String, profilePath: String): Profiles {
+  root = try {
+    TOML.decode(source)
+  } catch {
+  | err @ TOML.TOMLError _ -> throw Error(`${profilePath}: ${err.getMessage()}`)
+  | exn -> throw exn
+  };
+  expectAllowed(
+    root,
+    Array["flaggroup", "linkgroup", "sdk", "target"],
+    profilePath,
+  );
+
+  flagGroups = mutable Map<String, FlagGroup>[];
+  root.maybeGet("flaggroup") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (name => val in t.rawMap()) {
+      ctx = `${profilePath}: [flaggroup.${name}]`;
+      val match {
+      | sub @ TOML.Table _ ->
+        expectAllowed(sub, Array["flags", "defines"], ctx);
+        flagGroups.set(
+          name,
+          FlagGroup(
+            name,
+            strArray(sub, "flags", ctx),
+            strArray(sub, "defines", ctx),
+          ),
+        )
+      | _ -> throw Error(`${ctx}: expected table`)
+      }
+    }
+  | Some(_) -> throw Error(`${profilePath}: [flaggroup] must be a table`)
+  };
+
+  linkGroups = mutable Map<String, LinkGroup>[];
+  root.maybeGet("linkgroup") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (name => val in t.rawMap()) {
+      ctx = `${profilePath}: [linkgroup.${name}]`;
+      val match {
+      | sub @ TOML.Table _ ->
+        expectAllowed(sub, Array["flags"], ctx);
+        linkGroups.set(name, LinkGroup(name, strArray(sub, "flags", ctx)))
+      | _ -> throw Error(`${ctx}: expected table`)
+      }
+    }
+  | Some(_) -> throw Error(`${profilePath}: [linkgroup] must be a table`)
+  };
+
+  profileDir = Path.dirname(Path.normalize(profilePath));
+  sdks = mutable Map<String, SdkSpec>[];
+  root.maybeGet("sdk") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (name => val in t.rawMap()) {
+      ctx = `${profilePath}: [sdk.${name}]`;
+      val match {
+      | sub @ TOML.Table _ ->
+        expectAllowed(
+          sub,
+          Array["env", "default", "include", "lib", "libs", "rpath"],
+          ctx,
+        );
+        rawDefault = optStr(sub, "default", ctx) match {
+        | Some(p) -> p
+        | None() -> throw Error(`${ctx}: missing required 'default' path`)
+        };
+        defaultPath = if (Path.isAbsolute(rawDefault)) {
+          Path.normalize(rawDefault)
+        } else {
+          Path.normalize(Path.join(profileDir, rawDefault))
+        };
+        sdks.set(
+          name,
+          SdkSpec(name, defaultPath){
+            env => optStr(sub, "env", ctx),
+            includeSubdir => optStr(sub, "include", ctx),
+            libSubdir => optStr(sub, "lib", ctx),
+            libs => strArray(sub, "libs", ctx),
+            rpath => optBool(sub, "rpath", ctx),
+          },
+        )
+      | _ -> throw Error(`${ctx}: expected table`)
+      }
+    }
+  | Some(_) -> throw Error(`${profilePath}: [sdk] must be a table`)
+  };
+
+  targets = mutable Vector<TargetProfile>[];
+  root.maybeGet("target") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (name => val in t.rawMap()) {
+      ctx = `${profilePath}: [target.${name}]`;
+      val match {
+      | sub @ TOML.Table _ ->
+        expectAllowed(
+          sub,
+          Array[
+            "compiler",
+            "cpp-compiler",
+            "sysroot",
+            "flags",
+            "defines",
+            "link-flags",
+          ],
+          ctx,
+        );
+        targets.push(
+          TargetProfile(
+            BuildDescriptor.TargetPredicate::parse(name),
+            optStr(sub, "compiler", ctx),
+            optStr(sub, "cpp-compiler", ctx),
+            optStr(sub, "sysroot", ctx),
+            strArray(sub, "flags", ctx),
+            strArray(sub, "defines", ctx),
+            strArray(sub, "link-flags", ctx),
+          ),
+        )
+      | _ -> throw Error(`${ctx}: expected table`)
+      }
+    }
+  | Some(_) -> throw Error(`${profilePath}: [target] must be a table`)
+  };
+
+  Profiles(
+    flagGroups.chill(),
+    linkGroups.chill(),
+    sdks.chill(),
+    targets.toArray(),
+  )
+}
+
+fun loadWithBuiltins(profilePaths: Array<String>): Profiles {
+  acc = Profiles::builtins();
+  for (path in profilePaths) {
+    if (!FileSystem.exists(path)) {
+      throw Error(`Profile file not found: '${path}'`)
+    };
+    !acc = acc.merge(parse(FileSystem.readTextFile(path), path))
+  };
+  acc
+}
+
+module end;

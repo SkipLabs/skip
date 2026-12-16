@@ -3,6 +3,7 @@ module SkipRuntime;
 const kSessionDir: SKStore.DirName = SKStore.DirName::create(
   "/sk_prv/sessions/",
 );
+
 const kTokenDir: SKStore.DirName = SKStore.DirName::create("/sk_prv/tokens/");
 const kGraphDir: SKStore.DirName = SKStore.DirName::create("/sk_prv/graph/");
 const kResourceSessionDir: SKStore.DirName = SKStore.DirName::create(
@@ -132,7 +133,18 @@ fun collectionForNameAndType(name: String, type: String): CollectionBase {
 }
 
 fun runWithResult<T>(f: mutable SKStore.Context ~> T): Result<T, .Exception> {
-  SKStore.runWithResult(f, None(), false, getFork())
+  SKStore.runWithResult(
+    context ~> {
+      res = f(context);
+      // Clear read paths accumulated at root level across top-level FFI calls;
+      // reactive mappers save/restore `context.reads` internally.
+      context.!reads = SortedSet[];
+      res
+    },
+    None(),
+    false,
+    getFork(),
+  )
 }
 
 private fun addSubscription(

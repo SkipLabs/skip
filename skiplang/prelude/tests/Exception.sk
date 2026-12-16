@@ -1,0 +1,203 @@
+module alias T = SKTest;
+
+module ExceptionTest;
+
+@no_inline
+private fun helperCaptureSite(): Backtrace {
+  bt = Backtrace::capture();
+  // Prevent -O2 tail-call elimination so helperCaptureSite stays on the stack.
+  T.expectFalse(bt.isEmpty());
+  bt
+}
+
+@no_inline
+private fun innerThrowSite(tag: Int): void {
+  throw RuntimeError(`boom-${tag}`)
+}
+
+@no_inline
+private fun middleRethrow(tag: Int): void {
+  try {
+    innerThrowSite(tag)
+  } catch {
+  | exn -> throw exn
+  }
+}
+
+@no_inline
+private fun firstStaticThrow(log: mutable Vector<String>): void {
+  log.push("first");
+  throw OutOfBounds()
+}
+
+@no_inline
+private fun secondStaticThrow(log: mutable Vector<String>): void {
+  log.push("second");
+  throw OutOfBounds()
+}
+
+@test
+fun testBacktraceCaptureAndFrames(): void {
+  bt = helperCaptureSite();
+  T.expectFalse(bt.isEmpty());
+  frames = bt.frames();
+  T.expectTrue(frames.size() > 0);
+  text = bt.format();
+  T.expectTrue(text.contains("helperCaptureSite"));
+  // StackFrame Show implementation
+  T.expectFalse(frames[0].toString().isEmpty());
+}
+
+private fun withBacktraceEnv(valOpt: ?String, f: () -> void): void {
+  prev = Environ.varOpt("SKIP_BACKTRACE");
+  try {
+    valOpt match {
+    | Some(v) -> Environ.set_var("SKIP_BACKTRACE", v)
+    | None() -> Environ.remove_var("SKIP_BACKTRACE")
+    };
+    f()
+  } finally {
+    prev match {
+    | Some(v) -> Environ.set_var("SKIP_BACKTRACE", v)
+    | None() -> Environ.remove_var("SKIP_BACKTRACE")
+    }
+  }
+}
+
+@test
+fun testExceptionThrowAndRethrowPreservesOrigin(): void {
+  withBacktraceEnv(Some("1"), () -> {
+    caught: ?Exception = None();
+    try {
+      middleRethrow(42)
+    } catch {
+    | exn -> !caught = Some(exn)
+    };
+    exn = caught.fromSome();
+    T.expectEq(exn.getMessage(), "boom-42");
+    btOpt = exceptionBacktrace(exn);
+    T.expectTrue(btOpt.isSome());
+    text = btOpt.fromSome().format();
+    T.expectTrue(text.contains("innerThrowSite"));
+  })
+}
+
+@test
+fun testStaticSingletonDoesNotReuseStaleTrace(): void {
+  withBacktraceEnv(Some("1"), () -> {
+    log = mutable Vector[];
+    try {
+      firstStaticThrow(log)
+    } catch {
+    | OutOfBounds() -> void
+    | exn -> throw exn
+    };
+    caught: ?Exception = None();
+    try {
+      secondStaticThrow(log)
+    } catch {
+    | exn -> !caught = Some(exn)
+    };
+    T.expectEq(log.size(), 2);
+    exn = caught.fromSome();
+    btOpt = exceptionBacktrace(exn);
+    T.expectTrue(btOpt.isSome());
+    text = btOpt.fromSome().format();
+    T.expectTrue(text.contains("secondStaticThrow"));
+    T.expectFalse(text.contains("firstStaticThrow"));
+  })
+}
+
+@test
+fun testWrappedExceptionCauseAndFormat(): void {
+  root = RuntimeError("disk full");
+  mid = WrappedException("write failed", root);
+  explicitBt = helperCaptureSite();
+  outer = WrappedException("commit aborted", mid, Some(explicitBt));
+
+  T.expectEq(outer.getMessage(), "commit aborted");
+  T.expectTrue(outer.cause().isSome());
+  T.expectTrue(outer.backtrace().isSome());
+  T.expectTrue(root.cause().isNone());
+  T.expectTrue(root.backtrace().isNone());
+
+  shortText = outer.format(false);
+  T.expectTrue(shortText.contains("WrappedException: commit aborted"));
+  T.expectTrue(shortText.contains("Caused by: WrappedException: write failed"));
+  T.expectTrue(shortText.contains("Caused by: RuntimeError: disk full"));
+  T.expectFalse(shortText.contains("helperCaptureSite"));
+
+  fullText = outer.format(true);
+  T.expectTrue(fullText.contains("WrappedException: commit aborted"));
+  T.expectTrue(fullText.contains("helperCaptureSite"));
+  T.expectTrue(fullText.contains("Caused by: RuntimeError: disk full"));
+}
+
+@test
+fun testCRuntimeErrorReadableMessages(): void {
+  oom = CRuntimeError(Int32::truncate(24)).getMessage();
+  T.expectTrue(oom.contains("24"));
+  T.expectTrue(oom.contains("Out of memory"));
+
+  ioErr = CRuntimeError(Int32::truncate(45)).getMessage();
+  T.expectTrue(ioErr.contains("45"));
+  T.expectTrue(ioErr.contains("File I/O error"));
+
+  unknown = CRuntimeError(Int32::truncate(999)).getMessage();
+  T.expectTrue(unknown.contains("999"));
+}
+
+@no_inline
+private fun throwInsideRegion(tag: Int): Int {
+  // Allocate padding inside the region so evacuation/copy relocates the
+  // exception (`exn != cexn`) before `replaceExn(exn, cexn)` runs.
+  _pad = Array::fillBy(64, i -> `region-pad-${i}`);
+  innerThrowSite(tag);
+  _pad.size()
+}
+
+@test
+fun testRegionRelocatedExceptionPreservesBacktrace(): void {
+  withBacktraceEnv(Some("1"), () -> {
+    ctx = SKStore.Context::create{}.mclone();
+    caught: ?Exception = None();
+    try {
+      SKStore.withRegion(ctx, (_obs, _rctx) ~> {
+        _ = throwInsideRegion(99)
+      })
+    } catch {
+    | exn -> !caught = Some(exn)
+    };
+    exn = caught.fromSome();
+    T.expectEq(exn.getMessage(), "boom-99");
+    btOpt = exceptionBacktrace(exn);
+    T.expectTrue(btOpt.isSome());
+    text = btOpt.fromSome().format();
+    T.expectTrue(text.contains("innerThrowSite"));
+    T.expectTrue(text.contains("throwInsideRegion"))
+  })
+}
+
+@test
+fun testSkipBacktraceEnvOverride(): void {
+  prev = Environ.varOpt("SKIP_BACKTRACE");
+  try {
+    Environ.set_var("SKIP_BACKTRACE", "0");
+    caught: ?Exception = None();
+    try {
+      innerThrowSite(7)
+    } catch {
+    | exn -> !caught = Some(exn)
+    };
+    T.expectTrue(exceptionBacktrace(caught.fromSome()).isNone());
+    // Explicit Backtrace::capture() still works when SKIP_BACKTRACE=0
+    T.expectFalse(helperCaptureSite().isEmpty());
+  } finally {
+    prev match {
+    | Some(v) -> Environ.set_var("SKIP_BACKTRACE", v)
+    | None() -> Environ.remove_var("SKIP_BACKTRACE")
+    }
+  }
+}
+
+module end;

@@ -56,7 +56,7 @@ static inline sk_value_t sk_eq_stack_pop(sk_stack_t* st) {
 
 static inline int sk_eq_is_sentinel(const void* p) {
   uintptr_t u = (uintptr_t)p;
-  return u < 64 || u >= (uintptr_t)-64;
+  return sk_is_tagged_int(p) || u < 64 || u >= (uintptr_t)-64;
 }
 
 static inline SkipInt sk_eq_strings(char* obj1, char* obj2) {
@@ -175,6 +175,15 @@ static int sk_gc_types_layout_compatible(const SKIP_gc_type_t* ty1,
 
 SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
   if (obj1 == obj2) return 0;
+  uintptr_t u1 = (uintptr_t)obj1;
+  uintptr_t u2 = (uintptr_t)obj2;
+  if (__builtin_expect(
+          sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
+              (uintptr_t)(u1 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND) ||
+              (uintptr_t)(u2 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND),
+          0)) {
+    return 1;
+  }
 
   SKIP_gc_type_t* ty1 = get_gc_type(obj1);
   SKIP_gc_type_t* ty2 = get_gc_type(obj2);
@@ -308,8 +317,13 @@ SkipInt SKIP_native_eq_helper(sk_stack_t* st, char* obj1, char* obj2) {
     return 0;
   }
 
-  if (obj1 == NULL || obj2 == NULL || sk_eq_is_sentinel(obj1) ||
-      sk_eq_is_sentinel(obj2)) {
+  uintptr_t u1 = (uintptr_t)obj1;
+  uintptr_t u2 = (uintptr_t)obj2;
+  if (__builtin_expect(
+          sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
+              (uintptr_t)(u1 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND) ||
+              (uintptr_t)(u2 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND),
+          0)) {
     return 1;
   }
 

@@ -232,9 +232,9 @@ SkipInt SKIP_estimate_bytes(char* root) {
 
   while (sp > 0 && seen < 512) {
     char* obj = work[--sp];
-    if (obj == NULL) continue;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
     uintptr_t key = (uintptr_t)obj;
-    // Ignore sentinel values (e.g. FastOption.SentinelOption = -1, -2, ...).
+    // Ignore sentinel values (e.g. FastOption.SentinelOption = -2, -4, ...).
     if (key < 64 || key >= (uintptr_t)-64) continue;
 
     // Open-addressed visited check (capacity 1024).
@@ -388,6 +388,14 @@ char* SKIP_canonical_blake3(char* root) {
         sk_blake3_stream_update(dst_st, &tag, 1);
         continue;
       }
+      if (sk_is_tagged_int(cur)) {
+        uint8_t buf[9];
+        buf[0] = 0x09;
+        uint64_t v = (uint64_t)(uintptr_t)cur;
+        memcpy(buf + 1, &v, 8);
+        sk_blake3_stream_update(dst_st, buf, 9);
+        continue;
+      }
       uintptr_t key = (uintptr_t)cur;
       if (key < 64 || key >= (uintptr_t)-64) {
         uint8_t buf[9];
@@ -424,8 +432,8 @@ char* SKIP_canonical_blake3(char* root) {
         char* ep_dtor = sk_get_external_pointer_destructor(cur);
         uint64_t dtor_tid = 0;
         uintptr_t du = (uintptr_t)ep_dtor;
-        if (ep_dtor != NULL && du >= 64 && du < (uintptr_t)-64 &&
-            !SKIP_is_string(ep_dtor)) {
+        if (ep_dtor != NULL && !sk_is_tagged_int(ep_dtor) && du >= 64 &&
+            du < (uintptr_t)-64 && !SKIP_is_string(ep_dtor)) {
           SKIP_gc_type_t* dty = get_gc_type(ep_dtor);
           if (dty != NULL) {
             dtor_tid = (uint64_t)dty->m_typeIdentity;

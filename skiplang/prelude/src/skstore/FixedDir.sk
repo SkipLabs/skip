@@ -210,11 +210,12 @@ class SingletonFixedDir protected {
   ): FixedData<Key, Array<File>> {
     if (vec.size() == 0) return SharedSingletonFixedDir::create(vec);
     first = vec[0];
+    firstId = first.source.dirId();
     for (row in vec) {
       // `get` rebuilds each source from the output key.
       if (
         row.value.size() != 1 ||
-        row.source.dirName != first.source.dirName ||
+        row.source.dirId() != firstId ||
         !isIdentityKey(row.source.baseName, row.key) ||
         row.tag.current != first.tag.current
       ) {
@@ -223,7 +224,7 @@ class SingletonFixedDir protected {
     };
     if (!vec.isSorted()) vec.sort();
     static{
-      sourceDir => first.source.dirName,
+      sourceDir => first.source.dirName(),
       tag => TickRange::create(first.tag.current),
       data => vec.mapToArray(row -> (row.key, row.value[0])),
     }
@@ -246,7 +247,7 @@ class SingletonFixedDir protected {
     rowKey = this.data.unsafe_get(i).i0;
     key.compare(rowKey) match {
     | EQ() ->
-      source.dirName.compare(this.sourceDir) match {
+      source.dirId().compare(this.sourceDir.id) match {
       | EQ() -> source.baseName.compare(rowKey)
       | order -> order
       }
@@ -271,9 +272,10 @@ class SharedSingletonFixedDir protected {
     vec: mutable Vector<FixedRow<Key, Array<File>>>,
   ): FixedData<Key, Array<File>> {
     if (vec.size() == 0) return FixedDir<Key, Array<File>>::create(vec);
-    dir = vec[0].source.dirName;
+    dir = vec[0].source.dirName();
+    dirId = dir.id;
     for (row in vec) {
-      if (row.value.size() != 1 || row.source.dirName != dir) {
+      if (row.value.size() != 1 || row.source.dirId() != dirId) {
         return FixedDir<Key, Array<File>>::create(vec)
       }
     };
@@ -309,7 +311,7 @@ class SharedSingletonFixedDir protected {
     row = this.data.unsafe_get(i);
     key.compare(row.key) match {
     | EQ() ->
-      source.dirName.compare(this.sourceDir) match {
+      source.dirId().compare(this.sourceDir.id) match {
       | EQ() -> source.baseName.compare(row.sourceKey)
       | order -> order
       }
@@ -360,10 +362,10 @@ class CompactFixedDir protected {
         possibleResult match {
         | None() ->
           !possibleResult = Some(
-            FixedDirMetadata{sourceDir => elt.source.dirName, kinds => k},
+            FixedDirMetadata{sourceDir => elt.source.dirName(), kinds => k},
           )
         | Some(FixedDirMetadata{sourceDir, kinds}) ->
-          if (k != kinds || elt.source.dirName != sourceDir) {
+          if (k != kinds || elt.source.dirId() != sourceDir.id) {
             return None()
           }
         };
@@ -703,8 +705,8 @@ base class FixedSourceMap {
 
     for ((path, minfo) in data) {
       !seenDirOpt = seenDirOpt match {
-      | None() -> Some(path.dirName)
-      | Some(seenDir) if (seenDir != path.dirName) -> return None()
+      | None() -> Some(path.dirName())
+      | Some(seenDir) if (seenDir.id != path.dirId()) -> return None()
       | _ -> seenDirOpt
       };
       path.baseName match {
@@ -793,9 +795,10 @@ private class IdentityFSMImpl(
     allowDuplicates: Bool = false,
   ): FixedSourceMap {
     if (data.size() == 0) return FSMImpl::create(data, allowDuplicates);
-    dir = data[0].i0.dirName;
+    dir = data[0].i0.dirName();
+    dirId = dir.id;
     for ((path, info) in data) {
-      if (path.dirName != dir) return FSMImpl::create(data, allowDuplicates);
+      if (path.dirId() != dirId) return FSMImpl::create(data, allowDuplicates);
       info match {
       // `get` rebuilds each forwarded key from the source key.
       | MInfoSingle(key) if (isIdentityKey(path.baseName, key)) -> void
@@ -808,7 +811,7 @@ private class IdentityFSMImpl(
   }
 
   fun maybeGet(path: Path): ?MInfo {
-    if (path.dirName != this.dir) return None();
+    if (path.dirId() != this.dir.id) return None();
     i = binSearch(i ~> this.keys[i], path.baseName, 0, this.size() - 1);
     if (i >= this.size() || this.keys[i] != path.baseName) return None();
     Some(MInfoSingle(this.keys[i]))

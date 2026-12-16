@@ -1,0 +1,146 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Parser for GNU Make dependency files (.d) emitted by clang/gcc `-MMD -MF`.
+
+module BuildDepfile;
+
+// Parses the prerequisites listed in a `.d` depfile into normalized, sorted,
+// deduplicated paths. Handles backslash-newline continuations, escaped spaces
+// (`\ `), escaped `#`, and `$$`.
+fun parse(text: String): Array<String> {
+  chars = text.chars();
+  n = chars.size();
+  deps = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  i = 0;
+
+  while (i < n) {
+    // Skip leading blank lines / whitespace.
+    while (i < n && isSpaceOrNewline(chars[i])) !i = i + 1;
+    if (i >= n) break void;
+
+    // Skip target name(s) up to an unescaped ':' (outside a Windows drive prefix).
+    foundColon = false;
+    targetTokLen = 0;
+    while (i < n) {
+      c = chars[i];
+      if (c == '\\') {
+        if (i + 2 < n && chars[i + 1] == '\r' && chars[i + 2] == '\n') {
+          !targetTokLen = 0;
+          !i = i + 3;
+          continue
+        };
+        if (i + 1 < n && chars[i + 1] == '\n') {
+          !targetTokLen = 0;
+          !i = i + 2;
+          continue
+        };
+        if (i + 1 < n) {
+          !targetTokLen = targetTokLen + 1;
+          !i = i + 2;
+          continue
+        }
+      };
+      if (c == '\n') {
+        !i = i + 1;
+        break void
+      };
+      if (c == ' ' || c == '\t' || c == '\r') {
+        !targetTokLen = 0;
+        !i = i + 1;
+        continue
+      };
+      if (c == ':') {
+        // Ignore Windows drive-letter colons (e.g. `C:\out\a.o:` or `C:/out/a.o:`).
+        if (
+          targetTokLen == 1 &&
+          i + 1 < n &&
+          (chars[i + 1] == '\\' || chars[i + 1] == '/')
+        ) {
+          !targetTokLen = targetTokLen + 1;
+          !i = i + 1;
+          continue
+        };
+        // Skip ':' and move to prerequisite list.
+        !i = i + 1;
+        !foundColon = true;
+        break void
+      };
+      !targetTokLen = targetTokLen + 1;
+      !i = i + 1
+    };
+    if (!foundColon) continue;
+
+    // Parse prerequisites for this rule until an unescaped newline.
+    token = mutable Vector<Char>[];
+    flushToken = () -> {
+      if (!token.isEmpty()) {
+        p = Path.normalize(String::fromChars(token.toArray()));
+        token.clear();
+        if (!p.isEmpty() && seen.maybeInsert(p)) {
+          deps.push(p)
+        }
+      }
+    };
+
+    while (i < n) {
+      c = chars[i];
+      if (c == '\\') {
+        if (i + 1 < n && chars[i + 1] == '\n') {
+          // Line continuation: acts as whitespace separator.
+          flushToken();
+          !i = i + 2;
+          continue
+        };
+        if (i + 2 < n && chars[i + 1] == '\r' && chars[i + 2] == '\n') {
+          flushToken();
+          !i = i + 3;
+          continue
+        };
+        if (i + 1 < n) {
+          next = chars[i + 1];
+          if (next == ' ' || next == '\t' || next == '#' || next == ':') {
+            token.push(next);
+            !i = i + 2;
+            continue
+          }
+        };
+        token.push(c);
+        !i = i + 1;
+        continue
+      };
+      if (c == '$' && i + 1 < n && chars[i + 1] == '$') {
+        token.push('$');
+        !i = i + 2;
+        continue
+      };
+      if (c == '\n') {
+        flushToken();
+        !i = i + 1;
+        break void
+      };
+      if (c == ' ' || c == '\t' || c == '\r') {
+        flushToken();
+        !i = i + 1;
+        continue
+      };
+      token.push(c);
+      !i = i + 1
+    };
+    flushToken()
+  };
+
+  deps.sort();
+  deps.toArray()
+}
+
+private fun isSpaceOrNewline(c: Char): Bool {
+  c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+module end;

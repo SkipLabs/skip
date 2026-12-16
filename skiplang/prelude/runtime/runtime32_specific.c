@@ -11,6 +11,12 @@ __attribute__((noreturn)) void SKIP_throw(void* exc) {
   __builtin_wasm_throw(0, exc);
 }
 
+__attribute__((noreturn)) void SKIP_rethrow(void* exc) {
+  exn = exc;
+  SKIP_gc_set_exn_root(exc);
+  __builtin_wasm_throw(0, exc);
+}
+
 void SKIP_saveExn(void* exc) {
   exn = exc;
   SKIP_gc_set_exn_root(exc);
@@ -21,6 +27,12 @@ void SKIP_replaceExn(void* exc) {
   SKIP_gc_set_exn_root(exc);
 }
 
+void SKIP_replaceExnWithOld(void* old_exc, void* new_exc) {
+  (void)old_exc;
+  exn = new_exc;
+  SKIP_gc_set_exn_root(new_exc);
+}
+
 void* SKIP_getExn() {
   return exn;
 }
@@ -28,6 +40,66 @@ void* SKIP_getExn() {
 void SKIP_clearExn(void) {
   exn = (void*)0;
   SKIP_gc_set_exn_root((void*)0);
+}
+
+int32_t SKIP_backtrace_capture(int32_t skip_frames) {
+  (void)skip_frames;
+  return 0;
+}
+
+int32_t SKIP_backtrace_load_exception(void* exc) {
+  (void)exc;
+  return -1;
+}
+
+int64_t SKIP_backtrace_get_pc(int32_t idx) {
+  (void)idx;
+  return 0;
+}
+
+int32_t SKIP_backtrace_is_truncated(void) {
+  return 0;
+}
+
+void SKIP_backtrace_sym_reset(void) {}
+
+void SKIP_backtrace_sym_push_pc(int64_t pc) {
+  (void)pc;
+}
+
+int32_t SKIP_backtrace_sym_run(int32_t full) {
+  (void)full;
+  return 0;
+}
+
+int64_t SKIP_backtrace_sym_address(int32_t idx) {
+  (void)idx;
+  return 0;
+}
+
+char* SKIP_backtrace_sym_symbol(int32_t idx) {
+  (void)idx;
+  return sk_string_create("", 0);
+}
+
+char* SKIP_backtrace_sym_file(int32_t idx) {
+  (void)idx;
+  return sk_string_create("", 0);
+}
+
+int32_t SKIP_backtrace_sym_line(int32_t idx) {
+  (void)idx;
+  return 0;
+}
+
+int32_t SKIP_backtrace_sym_inlined(int32_t idx) {
+  (void)idx;
+  return 0;
+}
+
+char* SKIP_backtrace_wasm_raw(void* exc) {
+  (void)exc;
+  return sk_string_create("", 0);
 }
 
 char* end_of_static;
@@ -185,6 +257,34 @@ SkipInt SKIP_genSym(SkipInt largerThan) {
 
 char* sk_new_const(char* cst) {
   return SKIP_intern_shared(cst);
+}
+
+void* SKIP_intern_const(void* obj, void** slot) {
+  (void)slot;
+  return sk_new_const((char*)obj);
+}
+
+void* SKIP_intern_named_const_slot(void* obj, void** slot,
+                                   uint64_t name_hash_lo,
+                                   uint64_t name_hash_hi) {
+  (void)slot;
+  return SKIP_intern_named_const(obj, name_hash_lo, name_hash_hi);
+}
+
+void SKIP_register_const_slot(void** slot) {
+  (void)slot;
+}
+
+uint32_t SKIP_is_nofile_mode(void) {
+  return 1;
+}
+
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity) {
+  (void)path_obj;
+  (void)is_create;
+  (void)capacity;
+  SKIP_throw_cruntime(ERROR_NOT_IMPLEMENTED);
 }
 
 void SKIP_throw_EndOfFile();

@@ -29,4 +29,44 @@ fun testWaitpidNohangTrueReturnsMinusOneWhileRunning(): void {
   T.expectTrue(status.success());
 }
 
+@test
+fun testPopenCwdChangesWorkingDirectory(): void {
+  p = Posix.Popen::create{
+    args => Array["/bin/sh", "-c", "pwd"],
+    cwd => Some("/tmp"),
+    stdout => true,
+    clear_env => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess().trim();
+  status = p.wait();
+  T.expectTrue(status.success());
+  T.expectTrue(out == "/tmp" || out == "/private/tmp");
+}
+
+@test
+fun testPopenNonexistentCwdReturnsFailure(): void {
+  res = Posix.Popen::create{
+    args => Array["/bin/sh", "-c", "pwd"],
+    cwd => Some("/nonexistent_skip_popen_cwd_233"),
+    stdin => true,
+    stdout => true,
+    stderr => true,
+  };
+  T.expectTrue(res.isFailure());
+}
+
+@test
+fun testPopenCwdWithRelativeExecutable(): void {
+  p = Posix.Popen::create{
+    args => Array["./sh", "-c", "pwd"],
+    cwd => Some("/bin"),
+    stdout => true,
+    clear_env => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess().trim();
+  status = p.wait();
+  T.expectTrue(status.success());
+  T.expectTrue(out == "/bin" || out == "/usr/bin");
+}
+
 module end;

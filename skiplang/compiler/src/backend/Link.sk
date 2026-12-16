@@ -1,0 +1,2564 @@
+/**
+ * Link: joins the chunks into LLVM modules, one per unit (source file of
+ * the functions, class tables, support code), numbers their metadata, and
+ * builds the executable with clang++ and the runtime.
+ *
+ * Each module is a pure function of its chunks (sorted by key) and of the
+ * preambles: an edit only changes the modules of the units it touches, and
+ * only those are compiled again (`link`). Symbols are hidden (visible to
+ * the other objects of the executable only); globals copied in several
+ * modules (class tables, strings, support code) are linkonce_odr.
+ */
+
+module alias T = ReactiveText;
+
+module ReactiveLink;
+
+// LLVM IR runtime helpers emitted as `linkonce_odr hidden` into units that
+// need them (64-bit native and 32-bit wasm layouts; see CODEGEN.md section 3):
+// - `@sk_backend_has_ancestor(obj, classHash)`: checks whether `obj`'s vtable
+//   ancestor table contains `classHash`, used for type switches on non-final
+//   base classes/traits without assigning global class tag IDs across units.
+// - `@sk_backend_array_clone(arr)`: allocates and copies an array including
+//   its header using the element size from its `gctype`.
+// Kept inline here rather than in `libskip_runtime` so the reactive backend's
+// vtable layout stays decoupled from the legacy backend while both coexist.
+const kSupport64: String = `
+; vtable = { ptr call, ptr gctype, ptr ancestors, i64 classHash, [N x ptr] methods }
+; ancestors = { i64 n, [n x i64] } sorted
+
+define linkonce_odr hidden i1 @sk_backend_has_ancestor(ptr %obj, i64 %h) nounwind readonly {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %obj, i64 -8
+  %vt = load ptr, ptr %vtp
+  %ap = getelementptr inbounds i8, ptr %vt, i64 16
+  %a = load ptr, ptr %ap
+  %n = load i64, ptr %a
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %no, label %body
+body:
+  %off = mul i64 %i, 8
+  %off8 = add i64 %off, 8
+  %ep = getelementptr inbounds i8, ptr %a, i64 %off8
+  %v = load i64, ptr %ep
+  %eq = icmp eq i64 %v, %h
+  br i1 %eq, label %yes, label %cont
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+; A copy of an array, header included.
+define linkonce_odr hidden ptr @sk_backend_array_clone(ptr %arr) {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %arr, i64 -8
+  %vt = load ptr, ptr %vtp
+  %gtp = getelementptr inbounds i8, ptr %vt, i64 8
+  %gt = load ptr, ptr %gtp
+  %esp = getelementptr inbounds i8, ptr %gt, i64 8
+  %es = load i64, ptr %esp
+  %lp = getelementptr inbounds i8, ptr %arr, i64 -12
+  %l32 = load i32, ptr %lp
+  %l = zext i32 %l32 to i64
+  %bytes = mul i64 %l, %es
+  %total = add i64 %bytes, 16
+  %mem = call ptr @SKIP_gc_alloc_scan(i64 %total)
+  %src = getelementptr inbounds i8, ptr %arr, i64 -16
+  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
+  %res = getelementptr inbounds i8, ptr %mem, i64 16
+  ret ptr %res
+}
+`;
+
+const kSupport32: String = `
+; wasm32 (4-byte pointers):
+; vtable = { ptr call @0, ptr gctype @4, ptr ancestors @8, (pad 4), i64 classHash @16, [N x ptr] @24 }
+; sk_array_t = { i32 length @-8, ptr vtable @-4, data @0 }
+
+define linkonce_odr hidden i1 @sk_backend_has_ancestor(ptr %obj, i64 %h) nounwind readonly {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %obj, i64 -4
+  %vt = load ptr, ptr %vtp, align 4
+  %ap = getelementptr inbounds i8, ptr %vt, i64 8
+  %a = load ptr, ptr %ap, align 4
+  %n = load i64, ptr %a, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %no, label %body
+body:
+  %off = mul i64 %i, 8
+  %off8 = add i64 %off, 8
+  %ep = getelementptr inbounds i8, ptr %a, i64 %off8
+  %v = load i64, ptr %ep, align 8
+  %eq = icmp eq i64 %v, %h
+  br i1 %eq, label %yes, label %cont
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define linkonce_odr hidden ptr @sk_backend_array_clone(ptr %arr) {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %arr, i64 -4
+  %vt = load ptr, ptr %vtp, align 4
+  %gtp = getelementptr inbounds i8, ptr %vt, i64 4
+  %gt = load ptr, ptr %gtp, align 4
+  %esp = getelementptr inbounds i8, ptr %gt, i64 8
+  %es = load i64, ptr %esp, align 8
+  %lp = getelementptr inbounds i8, ptr %arr, i64 -8
+  %l32 = load i32, ptr %lp, align 4
+  %l = zext i32 %l32 to i64
+  %bytes = mul i64 %l, %es
+  %total = add i64 %bytes, 8
+  %total32 = trunc i64 %total to i32
+  call void @SKIP_gc_pin_all_push()
+  %mem = call ptr @SKIP_gc_alloc_scan(i32 %total32)
+  %src = getelementptr inbounds i8, ptr %arr, i64 -8
+  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
+  call void @SKIP_gc_pin_all_pop()
+  %res = getelementptr inbounds i8, ptr %mem, i64 8
+  ret ptr %res
+}
+`;
+
+fun supportCode(isWasm: Bool): String {
+  if (isWasm) kSupport32 else kSupport64
+}
+
+// Symbols the preamble declares or defines (`declare ... @name(`,
+// `define ... @name(`, `@name = ...`).
+fun preambleSymbols(preamble: String): UnorderedSet<String> {
+  out = mutable UnorderedSet<String>[];
+  for (line in preamble.split("\n")) {
+    if (
+      line.startsWith("declare ") ||
+      line.startsWith("define ") ||
+      line.startsWith("@")
+    ) {
+      chars = line.chars();
+      i = 0;
+      while (i < chars.size() && chars[i] != '@') !i = i + 1;
+      j = i + 1;
+      while (
+        j < chars.size() &&
+        (Chars.isLetter(chars[j]) ||
+          Chars.isDigit(chars[j]) ||
+          chars[j] == '_' ||
+          chars[j] == '.' ||
+          chars[j] == '$')
+      ) !j = j + 1;
+      if (j > i + 1) {
+        out.insert(String::fromChars(chars.slice(i + 1, j).collect(Array)))
+      }
+    }
+  };
+  out.chill()
+}
+
+// Renders the pieces of a chunk, with metadata numbers.
+fun render(
+  out: mutable Vector<String>,
+  pieces: Array<T.Piece>,
+  localBase: Int,
+  shared: UnorderedMap<String, Int>,
+): void {
+  for (p in pieces) {
+    out.push(
+      p match {
+      | T.PText(s) -> s
+      | T.PLocal(n) -> "!" + (localBase + n)
+      | T.PShared(key) ->
+        shared.maybeGet(key) match {
+        | Some(n) -> "!" + n
+        | None() -> invariant_violation(`Undefined metadata ${key}`)
+        }
+      },
+    )
+  }
+}
+
+/*****************************************************************************/
+/* Units in the graph: one LLVM module and one object per unit. */
+/*****************************************************************************/
+
+// Key of a node in the incremental `link/kept` fixpoint:
+// - `LKRoot()` is the single root when linking is enabled; it points to every
+//   exported root chunk.
+// - `LKSymbol(name)` is a kept LLVM symbol; its step looks up its defining
+//   chunk in `bySymbol` and follows its `refs`.
+private base class LinkKeepKey extends SKStore.Key {
+  children =
+  | LKRoot()
+  | LKSymbol(name: String)
+
+  fun toString(): String
+  | LKRoot() -> "<root>"
+  | LKSymbol(s) -> s
+
+  fun compare(other: SKStore.Key): Order {
+    (this, other) match {
+    | (LKRoot(), LKRoot()) -> EQ()
+    | (LKRoot(), LKSymbol _) -> LT()
+    | (LKSymbol _, LKRoot()) -> GT()
+    | (LKSymbol(a), LKSymbol(b)) -> a.compare(b)
+    | _ -> invariant_violation("Heterogeneous LinkKeepKey")
+    }
+  }
+
+  static fun castKey(k: SKStore.Key): LinkKeepKey {
+    k match {
+    | x @ LinkKeepKey _ -> x
+    | _ -> invariant_violation("Expected LinkKeepKey")
+    }
+  }
+}
+
+// Payload stored in `link/kept-closure` for each kept chunk (keyed by its
+// primary defined symbol). Stores only order-independent reachability sets so
+// permuting calls or duplicating virtual calls inside a body never invalidates
+// `kept-closure` or rebuilds `codeSccGraph`.
+private class KeptChunkFile(
+  unit: String,
+  defines: Array<String>,
+  constInits: Array<String>,
+  typeCatalog: ?T.TypeCatalogEntry = None(),
+  codeRefs: Array<String> = Array[],
+  virtualCallSlots: Array<String> = Array[],
+  virtualImpls: Array<(String, String)> = Array[],
+  classAncestors: Array<String> = Array[],
+) extends SKStore.File {
+  static fun castFile(f: SKStore.File): KeptChunkFile {
+    f match {
+    | x @ KeptChunkFile _ -> x
+    | _ -> invariant_violation("Expected KeptChunkFile")
+    }
+  }
+}
+
+// Per-symbol ordered outgoing references isolated from `ChunkLinks`/
+// `kept-closure` so call-order edits only dirty the affected lazy SCC hash.
+private class CodeEdgesFile(orderedRefs: Array<String>) extends SKStore.File
+
+private class TypeCatalogEntryFile(
+  value: T.TypeCatalogEntry,
+) extends SKStore.File
+
+// Catalog flag mask selecting classes that need a transitive_code_hash:
+// SK_TYPE_FLAG_CLOSURE (1 << 1) | SK_TYPE_FLAG_STORAGE_INVARIANT (1 << 6)
+// | SK_TYPE_FLAG_REPLACEABLE (1 << 7).
+private const kFlagCodeHashed: Int = 194;
+
+private const kVSlotNodePrefix: String = "sk.vslot.";
+
+// Static SCC plan derived purely from structural link reachability (never from
+// function body text), keyed canonically by `"scc:<min-member>"` and
+// `"root:<vtable-sym>"`.
+private base class CodeSccGraphFile extends SKStore.File {
+  children =
+  | CodeSccPlan(
+    members: Array<String>,
+    // Per-member outgoing edges: (targetSym, isInternal ? 1 : 0, extSccKey, targetMemberIdx).
+    edges: Array<Array<(String, Int, String, Int)>>,
+  )
+  | CodeSccRoot(sccKey: String, memberIdx: Int)
+
+  static fun castFile(f: SKStore.File): CodeSccGraphFile {
+    f match {
+    | x @ CodeSccGraphFile _ -> x
+    | _ -> invariant_violation("Expected CodeSccGraphFile")
+    }
+  }
+}
+
+private class CodeSccResult(nodeHashes: Array<Int>) extends SKStore.File
+
+private fun fnvFeedString(h0: Int, s: String): Int {
+  h = h0;
+  for (b in s.utf8()) {
+    !h = h.xor(b.toInt().and(0xff)) * 1099511628211
+  };
+  h
+}
+
+private fun fnvFeedInt(h0: Int, v: Int): Int {
+  h = h0;
+  for (shift in Range(0, 8)) {
+    !h = h.xor(v.ushr(shift * 8).and(0xff)) * 1099511628211
+  };
+  h
+}
+
+private fun nonZeroHash(h: Int): Int {
+  if (h == 0) 1 else h
+}
+
+// Alpha-normalizes `::Closure<digits>` inside a single LLVM global symbol name
+// using `closureMap` (first-appearance ordinals #0, #1, ...). Strips leading
+// `sk.vtable.` / `sk.image.` when building the map key so vtable, singleton,
+// and call references to the same closure share one ordinal.
+private fun alphaNormalizeSymbol(
+  sym: String,
+  closureMap: mutable UnorderedMap<String, Int>,
+): String {
+  if (!sym.contains("::Closure")) return sym;
+  n = String.byteSize(sym).toInt();
+  byte = (k: Int) -> String.getByte(sym, k).toInt();
+  out = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  // "::Closure" = 9 ASCII bytes: 3a 3a 43 6c 6f 73 75 72 65
+  while (i + 9 <= n) {
+    if (
+      byte(i) == 0x3a &&
+      byte(i + 1) == 0x3a &&
+      byte(i + 2) == 0x43 &&
+      byte(i + 3) == 0x6c &&
+      byte(i + 4) == 0x6f &&
+      byte(i + 5) == 0x73 &&
+      byte(i + 6) == 0x75 &&
+      byte(i + 7) == 0x72 &&
+      byte(i + 8) == 0x65
+    ) {
+      j = i + 9;
+      while (j < n && byte(j) >= 0x30 && byte(j) <= 0x39) !j = j + 1;
+      if (j > i + 9) {
+        rawTok = String.unsafeSlice(sym, 0, j);
+        normKey = if (rawTok.startsWith("sk.vtable.")) {
+          rawTok.stripPrefix("sk.vtable.")
+        } else if (rawTok.startsWith("sk.image.")) {
+          rawTok.stripPrefix("sk.image.")
+        } else {
+          rawTok
+        };
+        ord = closureMap.maybeGet(normKey) match {
+        | Some(v) -> v
+        | None() ->
+          v = closureMap.size();
+          closureMap.set(normKey, v);
+          v
+        };
+        out.push(String.unsafeSlice(sym, start, i + 9));
+        out.push("#" + ord.toString());
+        !i = j;
+        !start = j
+      } else {
+        !i = i + 9
+      }
+    } else {
+      !i = i + 1
+    }
+  };
+  if (start == 0) return sym;
+  if (start < n) out.push(String.unsafeSlice(sym, start, n));
+  out.collect(Array).join("")
+}
+
+// Alpha-normalizes `::Closure<digits>` ONLY inside LLVM global symbol
+// references (`@"..."`), leaving string literals (`c"..."`) and all other text
+// verbatim.
+private fun alphaNormalizeClosureRefs(
+  s: String,
+  closureMap: mutable UnorderedMap<String, Int>,
+): String {
+  if (!s.contains("::Closure")) return s;
+  n = String.byteSize(s).toInt();
+  byte = (k: Int) -> String.getByte(s, k).toInt();
+  out = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  while (i < n) {
+    if (i + 1 < n && byte(i) == 0x40 && byte(i + 1) == 0x22) {
+      // Found `@"`: scan to closing `"` of the LLVM global symbol name.
+      symStart = i + 2;
+      j = symStart;
+      while (j < n && byte(j) != 0x22) !j = j + 1;
+      if (j < n) {
+        sym = String.unsafeSlice(s, symStart, j);
+        if (sym.contains("::Closure")) {
+          norm = alphaNormalizeSymbol(sym, closureMap);
+          if (norm != sym) {
+            if (symStart > start) {
+              out.push(String.unsafeSlice(s, start, symStart))
+            };
+            out.push(norm);
+            !start = j
+          }
+        };
+        !i = j + 1
+      } else {
+        !i = n
+      }
+    } else if (byte(i) == 0x22) {
+      // Skip any non-`@` quoted LLVM token/literal (`"..."`, `c"..."`,
+      // `%"..."`, `!"..."`) to its closing `"` so a string containing `@` or
+      // ending in `c` never desynchronizes quote parity.
+      j = i + 1;
+      while (j < n && byte(j) != 0x22) !j = j + 1;
+      !i = if (j < n) j + 1 else n
+    } else {
+      !i = i + 1
+    }
+  };
+  if (start == 0) return s;
+  if (start < n) out.push(String.unsafeSlice(s, start, n));
+  out.collect(Array).join("")
+}
+
+private fun computeChunkBodyHash(c: T.Chunk): Int {
+  c.typeCatalog match {
+  | Some(tc) -> tc.layoutHash
+  | None() ->
+    closureMap = mutable UnorderedMap<String, Int>[];
+    h = -3750763034362895579;
+    for (p in c.body) {
+      p match {
+      | T.PText(raw) ->
+        trimmed = if (raw.endsWith(", !dbg ")) {
+          raw.stripSuffix(", !dbg ")
+        } else {
+          raw
+        };
+        !h = fnvFeedString(h, alphaNormalizeClosureRefs(trimmed, closureMap));
+        !h = fnvFeedInt(h, 0x1f)
+      | T.PLocal _ -> void
+      | T.PShared _ -> void
+      }
+    };
+    sortedGlobals = c.globals.sortedBy(g ~> g.i0);
+    for ((sym, def) in sortedGlobals) {
+      !h = fnvFeedString(h, alphaNormalizeSymbol(sym, closureMap));
+      !h = fnvFeedInt(h, 0x1e);
+      !h = fnvFeedString(h, alphaNormalizeClosureRefs(def, closureMap));
+      !h = fnvFeedInt(h, 0x1d)
+    };
+    nonZeroHash(h)
+  }
+}
+
+// Builds the static Tarjan SCC DAG over symbols reachable from code-hashed
+// type catalog roots (closures and SKStore storage-invariant classes),
+// including virtual dispatch slot nodes (`sk.vslot.<recvBase>::<slotKey>`)
+// connected to all kept concrete implementations whose ancestor set contains
+// `<recvBase>`. Runs only when structural link reachability changes — never on
+// pure function body edits.
+//
+// Soundness vs. precision trade-off: `recvBase` is scoped by the receiver's
+// uninstantiated generic class/trait name (`generic.nameStr()`, matching
+// `ClassLayout.ancestors`) rather than per concrete type-argument instantiation
+// (e.g. `Iterator` rather than `Iterator<Int>`). This keeps `buildCodeSccGraph`
+// sound and incrementally cheap, at the cost of a conservative over-approximation
+// when a code-hashed root invokes a virtual method through a widely implemented
+// base class/trait such as `SKStore.Key` or `Iterator` (adding an unrelated
+// subclass of that base can change the `vslot` node's hash).
+@gc
+private fun buildCodeSccGraph(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, CodeSccGraphFile>,
+  keptClosure: SKStore.EHandle<LinkKeepKey, KeptChunkFile>,
+): void {
+  chunkBySym = mutable UnorderedMap<String, KeptChunkFile>[];
+  vslotImplSets = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
+  roots = mutable Vector<String>[];
+
+  for ((_, files) in keptClosure.items(context)) {
+    for (f in files) {
+      for (sym in f.defines) chunkBySym.set(sym, f);
+      for ((slotKey, implSym) in f.virtualImpls) {
+        for (anc in f.classAncestors) {
+          scopedKey = anc + "::" + slotKey;
+          vslotImplSets.maybeGet(scopedKey) match {
+          | Some(set) -> set.insert(implSym)
+          | None() ->
+            set = mutable UnorderedSet<String>[];
+            set.insert(implSym);
+            vslotImplSets.set(scopedKey, set)
+          }
+        }
+      };
+      f.typeCatalog match {
+      | Some(e) if (e.flags.and(kFlagCodeHashed) != 0) ->
+        roots.push(e.vtableSym)
+      | _ -> void
+      }
+    }
+  };
+  if (roots.isEmpty()) return void;
+  sortedRoots = roots.collect(Array).sorted();
+
+  vslotEdges = mutable UnorderedMap<String, Array<String>>[];
+  for (slotKey => implSet in vslotImplSets) {
+    vslotEdges.set(kVSlotNodePrefix + slotKey, implSet.collect(Array).sorted())
+  };
+
+  symToId = mutable UnorderedMap<String, Int>[];
+  idToSym = mutable Vector<String>[];
+  adj = mutable Vector<Array<Int>>[];
+
+  internNode = (sym: String) -> {
+    symToId.maybeGet(sym) match {
+    | Some(id) -> id
+    | None() ->
+      valid = chunkBySym.containsKey(sym) || vslotEdges.containsKey(sym);
+      if (!valid) return -1;
+      id = idToSym.size();
+      symToId.set(sym, id);
+      idToSym.push(sym);
+      adj.push(Array[]);
+      id
+    }
+  };
+
+  bfs = mutable Vector<Int>[];
+  for (r in sortedRoots) {
+    id = internNode(r);
+    if (id >= 0) bfs.push(id)
+  };
+  bfsHead = 0;
+  while (bfsHead < bfs.size()) {
+    u = bfs[bfsHead];
+    !bfsHead = bfsHead + 1;
+    sym = idToSym[u];
+    edges = mutable Vector<Int>[];
+    if (sym.startsWith(kVSlotNodePrefix)) {
+      for (implSym in vslotEdges.maybeGet(sym).default(Array[])) {
+        existed = symToId.containsKey(implSym);
+        v = internNode(implSym);
+        if (v >= 0) {
+          edges.push(v);
+          if (!existed) bfs.push(v)
+        }
+      }
+    } else {
+      chunkBySym.maybeGet(sym).each(f -> {
+        for (refSym in f.codeRefs) {
+          existed = symToId.containsKey(refSym);
+          v = internNode(refSym);
+          if (v >= 0) {
+            edges.push(v);
+            if (!existed) bfs.push(v)
+          }
+        };
+        for (slotKey in f.virtualCallSlots) {
+          vsym = kVSlotNodePrefix + slotKey;
+          existed = symToId.containsKey(vsym);
+          v = internNode(vsym);
+          if (v >= 0) {
+            edges.push(v);
+            if (!existed) bfs.push(v)
+          }
+        }
+      })
+    };
+    adj.set(u, edges.toArray())
+  };
+
+  n = idToSym.size();
+  index = Array::mfill(n, -1);
+  lowlink = Array::mfill(n, 0);
+  onStack = Array::mfill(n, false);
+  tarjanStack = mutable Vector<Int>[];
+  sccOf = Array::mfill(n, -1);
+  sccNodes = mutable Vector<Array<Int>>[];
+  nextIndex = 0;
+
+  dfsNode = mutable Vector<Int>[];
+  dfsEdge = mutable Vector<Int>[];
+
+  for (start in Range(0, n)) {
+    if (index[start] != -1) continue;
+    index.set(start, nextIndex);
+    lowlink.set(start, nextIndex);
+    !nextIndex = nextIndex + 1;
+    tarjanStack.push(start);
+    onStack.set(start, true);
+    dfsNode.push(start);
+    dfsEdge.push(0);
+
+    while (!dfsNode.isEmpty()) {
+      top = dfsNode.size() - 1;
+      u = dfsNode[top];
+      ei = dfsEdge[top];
+      neighbors = adj[u];
+      if (ei < neighbors.size()) {
+        dfsEdge.set(top, ei + 1);
+        w = neighbors[ei];
+        if (index[w] == -1) {
+          index.set(w, nextIndex);
+          lowlink.set(w, nextIndex);
+          !nextIndex = nextIndex + 1;
+          tarjanStack.push(w);
+          onStack.set(w, true);
+          dfsNode.push(w);
+          dfsEdge.push(0)
+        } else if (onStack[w] && index[w] < lowlink[u]) {
+          lowlink.set(u, index[w])
+        }
+      } else {
+        _ = dfsNode.pop();
+        _ = dfsEdge.pop();
+        if (!dfsNode.isEmpty()) {
+          parent = dfsNode[dfsNode.size() - 1];
+          if (lowlink[u] < lowlink[parent]) lowlink.set(parent, lowlink[u])
+        };
+        if (lowlink[u] == index[u]) {
+          sccId = sccNodes.size();
+          comp = mutable Vector<Int>[];
+          loop {
+            w = tarjanStack.pop();
+            onStack.set(w, false);
+            sccOf.set(w, sccId);
+            comp.push(w);
+            if (w == u) break void
+          };
+          sccNodes.push(comp.toArray())
+        }
+      }
+    }
+  };
+
+  // Assign each SCC a canonical structural key `"scc:" + minMemberSym` and
+  // deterministic member indices so unrelated edits never cascade renumbering.
+  idToSymFrozen = idToSym.toArray();
+  sccKeys = Array::mfill(sccNodes.size(), "");
+  sccSortedMembers = Array::mfill(sccNodes.size(), Array<Int>[]);
+  nodeMemberIdx = Array::mfill(n, 0);
+  for (sccId in Range(0, sccNodes.size())) {
+    sortedIds = sccNodes[sccId].sortedBy(w ~> idToSymFrozen[w]);
+    sccSortedMembers.set(sccId, sortedIds);
+    sccKeys.set(sccId, "scc:" + idToSymFrozen[sortedIds[0]]);
+    for ((mi, w) in sortedIds.items()) {
+      nodeMemberIdx.set(w, mi)
+    }
+  };
+
+  for (sccId in Range(0, sccNodes.size())) {
+    sortedIds = sccSortedMembers[sccId];
+    memberSyms = sortedIds.map(w -> idToSym[w]);
+    memberEdges = sortedIds.map(w ->
+      adj[w].map(nb -> {
+        nbScc = sccOf[nb];
+        if (nbScc == sccId) {
+          (idToSym[nb], 1, "", nodeMemberIdx[nb])
+        } else {
+          (idToSym[nb], 0, sccKeys[nbScc], nodeMemberIdx[nb])
+        }
+      })
+    );
+    writer.set(
+      SKStore.SID(sccKeys[sccId]),
+      CodeSccPlan(memberSyms, memberEdges),
+    )
+  };
+
+  for (r in sortedRoots) {
+    symToId.maybeGet(r) match {
+    | Some(id) ->
+      writer.set(
+        SKStore.SID("root:" + r),
+        CodeSccRoot(sccKeys[sccOf[id]], nodeMemberIdx[id]),
+      )
+    | None() -> void
+    }
+  }
+}
+
+// Evaluates per-node transitive_code_hashes for a single SCC lazily on demand.
+// Distinguishes distinct nodes inside the same recursive SCC via ordered-edge
+// Weisfeiler-Leman refinement (with unordered-multiset hashing for `sk.vslot.`
+// nodes so `::ClosureN` renumbering cannot alter lexicographic vslot order,
+// plus a post-WL invariant digest so distance >= 3 edge swaps in multi-node
+// SCCs are never missed by early partition convergence).
+private fun evalCodeSccHashes(
+  context: mutable SKStore.Context,
+  self: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+  key: SKStore.SID,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  codeBodyHashBySym: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  codeEdgesBySym: SKStore.EHandle<SKStore.SID, CodeEdgesFile>,
+): CodeSccResult {
+  plan = codeSccGraph.get(context, key) match {
+  | p @ CodeSccPlan _ -> p
+  | _ -> invariant_violation(`Expected CodeSccPlan for ${key}`)
+  };
+  m = plan.members.size();
+  isVSlot = Array::fillBy(m, i -> plan.members[i].startsWith(kVSlotNodePrefix));
+  bodyHashes = Array::fillBy(m, i -> {
+    sym = plan.members[i];
+    if (isVSlot[i]) {
+      nonZeroHash(T.fnv("vslot:" + sym))
+    } else {
+      codeBodyHashBySym
+        .maybeGet(context, SKStore.SID(sym))
+        .map(f -> f.value)
+        .default(0)
+    }
+  });
+  // Resolve outgoing edges per member in exact call order from `codeEdgesBySym`
+  // (followed by sorted vslot edges), keeping `CodeSccPlan` order-independent.
+  orderedEdges = Array::fillBy(m, i -> {
+    rawEdges = plan.edges[i];
+    if (isVSlot[i] || rawEdges.isEmpty()) {
+      rawEdges.map(e -> (e.i1, e.i2, e.i3))
+    } else {
+      edgeBySym = mutable UnorderedMap<String, (Int, String, Int)>[];
+      vslotList = mutable Vector<(Int, String, Int)>[];
+      for ((targetSym, isInt, extKey, targetIdx) in rawEdges) {
+        if (targetSym.startsWith(kVSlotNodePrefix)) {
+          vslotList.push((isInt, extKey, targetIdx))
+        } else {
+          edgeBySym.set(targetSym, (isInt, extKey, targetIdx))
+        }
+      };
+      out = mutable Vector<(Int, String, Int)>[];
+      seen = mutable UnorderedSet<String>[];
+      codeEdgesBySym.maybeGet(context, SKStore.SID(plan.members[i])).each(ef -> {
+        for (refSym in ef.orderedRefs) {
+          if (seen.maybeInsert(refSym)) {
+            edgeBySym.maybeGet(refSym).each(e -> out.push(e))
+          }
+        }
+      });
+      for ((targetSym, isInt, extKey, targetIdx) in rawEdges) {
+        if (
+          !targetSym.startsWith(kVSlotNodePrefix) &&
+          seen.maybeInsert(targetSym)
+        ) {
+          out.push((isInt, extKey, targetIdx))
+        }
+      };
+      for (ve in vslotList) out.push(ve);
+      out.toArray()
+    }
+  });
+
+  extCache = mutable UnorderedMap<String, Array<Int>>[];
+  resolveExt = (extSccKey: String, extIdx: Int) -> {
+    arr = extCache.maybeGet(extSccKey) match {
+    | Some(a) -> a
+    | None() ->
+      a = self.get(context, SKStore.SID(extSccKey)).nodeHashes;
+      extCache.set(extSccKey, a);
+      a
+    };
+    arr[extIdx]
+  };
+
+  feedEdges = (
+    h0: Int,
+    edges: Array<(Int, String, Int)>,
+    unordered: Bool,
+    internalVal: Int -> Int,
+  ) -> {
+    h = fnvFeedInt(h0, edges.size());
+    if (unordered) {
+      vals = edges
+        .map(e -> {
+          (isInternal, extSccKey, targetIdx) = e;
+          if (isInternal != 0) {
+            (1, internalVal(targetIdx))
+          } else {
+            (0, resolveExt(extSccKey, targetIdx))
+          }
+        })
+        .sorted();
+      for ((isInt, v) in vals) {
+        !h = fnvFeedInt(h, isInt);
+        !h = fnvFeedInt(h, v)
+      }
+    } else {
+      for ((isInternal, extSccKey, targetIdx) in edges) {
+        if (isInternal != 0) {
+          !h = fnvFeedInt(h, 1);
+          !h = fnvFeedInt(h, internalVal(targetIdx))
+        } else {
+          !h = fnvFeedInt(h, 0);
+          !h = fnvFeedInt(h, resolveExt(extSccKey, targetIdx))
+        }
+      }
+    };
+    h
+  };
+
+  if (m == 1) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, bodyHashes[0]);
+    !h = feedEdges(h, orderedEdges[0], isVSlot[0], _ -> 0);
+    return CodeSccResult(Array[nonZeroHash(h)])
+  };
+
+  // Multi-node recursive SCC: compute an order-invariant SCC summary first,
+  // then distinguish individual nodes with ordered-edge Weisfeiler-Leman
+  // refinement until the color partition stabilizes (at most `m` rounds).
+  sortedSelf = bodyHashes.sorted();
+  extSet = mutable UnorderedSet<Int>[];
+  for (mi in Range(0, m)) {
+    for ((isInternal, extSccKey, targetIdx) in orderedEdges[mi]) {
+      if (isInternal == 0) {
+        extSet.insert(resolveExt(extSccKey, targetIdx))
+      }
+    }
+  };
+  sortedExt = extSet.collect(Array).sorted();
+  sccSummary = -3750763034362895579;
+  !sccSummary = fnvFeedInt(sccSummary, sortedSelf.size());
+  for (sh in sortedSelf) !sccSummary = fnvFeedInt(sccSummary, sh);
+  !sccSummary = fnvFeedInt(sccSummary, sortedExt.size());
+  for (eh in sortedExt) !sccSummary = fnvFeedInt(sccSummary, eh);
+
+  cur = Array::mfill(m, 0);
+  initClasses = mutable UnorderedSet<Int>[];
+  for (mi in Range(0, m)) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, bodyHashes[mi]);
+    !h = fnvFeedInt(h, sccSummary);
+    !h = feedEdges(h, orderedEdges[mi], isVSlot[mi], idx -> bodyHashes[idx]);
+    nh = nonZeroHash(h);
+    cur.set(mi, nh);
+    initClasses.insert(nh)
+  };
+  prevClassCount = initClasses.size();
+  for (_round in Range(0, m)) {
+    next = Array::mfill(m, 0);
+    nextClasses = mutable UnorderedSet<Int>[];
+    for (mi in Range(0, m)) {
+      h = -3750763034362895579;
+      !h = fnvFeedInt(h, cur[mi]);
+      !h = feedEdges(h, orderedEdges[mi], isVSlot[mi], idx -> cur[idx]);
+      nh = nonZeroHash(h);
+      next.set(mi, nh);
+      nextClasses.insert(nh)
+    };
+    !cur = next;
+    newClassCount = nextClasses.size();
+    if (newClassCount <= prevClassCount) break void;
+    !prevClassCount = newClassCount
+  };
+
+  // Fold an order-invariant digest of the stabilized WL colors back into every
+  // member so edge rewirings at distance >= 3 within a multi-node SCC still
+  // propagate to all members even when the color partition converges early.
+  sortedPost = cur.chill().sorted();
+  postSummary = -3750763034362895579;
+  !postSummary = fnvFeedInt(postSummary, sortedPost.size());
+  for (ph in sortedPost) !postSummary = fnvFeedInt(postSummary, ph);
+  finalHashes = Array::mfill(m, 0);
+  for (mi in Range(0, m)) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, cur[mi]);
+    !h = fnvFeedInt(h, postSummary);
+    finalHashes.set(mi, nonZeroHash(h))
+  };
+  CodeSccResult(finalHashes.chill())
+}
+
+// One kept unit's symbol set + constant initializers, materialized per unit.
+private class UnitKeptItem(
+  defines: Array<String>,
+  constInits: Array<String>,
+) extends SKStore.File {
+  static fun castFile(f: SKStore.File): UnitKeptItem {
+    f match {
+    | x @ UnitKeptItem _ -> x
+    | _ -> invariant_violation("Expected UnitKeptItem")
+    }
+  }
+}
+
+// What the elimination of unused chunks reads from one chunk: order-independent
+// names only, unchanged by an edit inside a body (including permuting calls or
+// duplicating virtual call sites).
+class ChunkLinks(
+  defines: Array<String>,
+  refs: Array<String>,
+  root: Bool,
+  constInits: Array<String>,
+  unit: String,
+  wasmExport: Bool = false,
+  typeCatalog: ?T.TypeCatalogEntry = None(),
+  codeRefs: Array<String> = Array[],
+  virtualCallSlots: Array<String> = Array[],
+  virtualImpls: Array<(String, String)> = Array[],
+  classAncestors: Array<String> = Array[],
+) extends SKStore.File
+
+// The key of a chunk: a class or a function, never both. The two chunk
+// directories have different key types; an output directory needs one.
+// Classes come first, as in the assembled modules.
+class ChunkKey private (
+  classKey: ?ReactiveModel.ClassKey,
+  instanceKey: ?ReactiveModel.InstanceKey,
+) extends SKStore.Key {
+  static fun forClass(key: SKStore.Key): this {
+    static(Some(ReactiveModel.ClassKey::keyType(key)), None())
+  }
+
+  static fun forInstance(key: SKStore.Key): this {
+    static(None(), Some(ReactiveModel.InstanceKey::keyType(key)))
+  }
+
+  fun toString(): String {
+    (this.classKey, this.instanceKey) match {
+    | (Some(k), _) -> "class " + k.toString()
+    | (_, Some(k)) -> "function " + k.toString()
+    | _ -> invariant_violation("Empty chunk key")
+    }
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ ChunkKey _ ->
+      (this.classKey, k.classKey) match {
+      | (Some(a), Some(b)) -> a.compare(b)
+      | (Some _, None()) -> LT()
+      | (None(), Some _) -> GT()
+      | (None(), None()) ->
+        this.instanceKey.fromSome().compare(k.instanceKey.fromSome())
+      }
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+// A chunk of one unit, with its key: a unit assembles its chunks in key
+// order.
+class UnitChunkFile(key: ChunkKey, chunk: T.Chunk) extends SKStore.File
+
+// What the units read from the configuration.
+class LinkConfigFile(
+  enabled: Bool,
+  compileObjects: Bool,
+  isWasm: Bool,
+  debugInfo: Bool,
+  preamble: String,
+  cwd: String,
+  mainFile: String,
+  objectsDir: String,
+  compileArgs: Array<String>,
+) extends SKStore.File
+
+class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
+
+// The object of a unit, with a revision (so the link sees a change even when
+// the path does not) and a content+flags stamp matched against `<path>.stamp`
+// on disk so an uncommitted failed build cannot leave a stale `.o` behind.
+class ObjectFile(
+  path: String,
+  revision: Int,
+  stamp: String,
+  notes: Array<String> = Array[],
+) extends SKStore.File
+
+// Inputs needed by a compiling worker to assemble, write, and compile one
+// unit's `.ll` without materializing all unit texts in memory during prepare.
+class ObjectJobFile(
+  unitName: String,
+  chunks: Array<T.Chunk>,
+  link: LinkConfigFile,
+  base: String,
+  revision: Int,
+  notes: Array<String> = Array[],
+) extends SKStore.File
+
+fun unitStamp(text: String, compileArgs: Array<String>): String {
+  `${text.length()}:${T.fnv(text)}:${T.fnv(compileArgs.join("\n"))}`
+}
+
+fun objectStampPath(objectPath: String): String {
+  objectPath + ".stamp"
+}
+
+class Outputs(
+  config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
+  refresh: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  rootSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  exportSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  texts: SKStore.EHandle<SKStore.SID, UnitTextFile>,
+  objects: SKStore.EHandle<SKStore.SID, ObjectFile>,
+) {
+  static fun named(): Outputs {
+    Outputs(
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        LinkConfigFile::type,
+        kLinkConfigDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        kRefreshDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "rootSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "exportSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        UnitTextFile::type,
+        ReactiveModel.dirName("link", "texts"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        ObjectFile::type,
+        ReactiveModel.dirName("link", "objects"),
+      ),
+    )
+  }
+}
+
+const kLinkConfigDirName: SKStore.DirName = ReactiveModel.dirName(
+  "link",
+  "config",
+);
+
+// Units whose object went missing: written before the update, read by the
+// compilation of the unit, so it runs again (the objects are external side
+// effects, as in AsmOutput.refreshArtifactInputs).
+const kRefreshDirName: SKStore.DirName = ReactiveModel.dirName(
+  "link",
+  "refresh",
+);
+
+// The input directories of the link.
+fun createInputs(context: mutable SKStore.Context): void {
+  _ = context.mkdir(
+    SKStore.IID::keyType,
+    LinkConfigFile::type,
+    kLinkConfigDirName,
+  );
+  _ = context.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    kRefreshDirName,
+  )
+}
+
+fun linkConfig(config: Config.Config): LinkConfigFile {
+  debugInfo = ReactiveEmit.emitDebugInfo(config);
+  enabled =
+    !config.check &&
+    config.emit != "sklib" &&
+    !config.stopAfterSpecialization;
+  LinkConfigFile(
+    enabled,
+    enabled && config.emit != "llvm-ir",
+    config.isWasm(),
+    debugInfo,
+    preamble(config),
+    config.cwd.toString(),
+    config.input_files.maybeGet(0).default("<input>"),
+    config.output + ".objs",
+    Array[
+      "clang++",
+      `-O${config.optLevel}`,
+      `--target=${config.target}`,
+      "-Wno-override-module",
+      "-c",
+    ].concat(config.clangCpuArgs())
+      .concat(if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs)
+      .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
+      .concat(if (debugInfo) Array["-g"] else Array[])
+      .concat(if (config.optLevel > 0) kSectionArgs else Array[])
+      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
+  )
+}
+
+// Emit a trap (`ud2` / `brk`) for standalone `unreachable` terminators so
+// functions whose body folds to `entry: unreachable` (e.g. specialized on `_`)
+// have non-zero size and never emit 0-length `.eh_frame` FDEs that collide
+// with the following function's FDE in LLD's `.eh_frame_hdr`.
+const kTrapUnreachableArgs: Array<String> = Array[
+  "-mllvm",
+  "-trap-unreachable",
+  "-mllvm",
+  "-no-trap-after-noreturn",
+];
+
+// Standardized Wasm exception handling (try_table) flags for clang++ -c.
+const kWasmCompileEHArgs: Array<String> = Array[
+  "-fwasm-exceptions",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+];
+
+// Standardized Wasm exception handling flags for wasm-ld.
+const kWasmLinkEHArgs: Array<String> = Array[
+  "--export-if-defined=__cpp_exception",
+  "--export-if-defined=SKIP_clearExn",
+  "-mllvm",
+  "-wasm-enable-eh",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+  "-mllvm",
+  "-exception-model=wasm",
+  "-mllvm",
+  "-mattr=+exception-handling",
+];
+
+// One section per function and per global (-O1 and above), so the linker
+// can fold identical functions and drop unused ones (kFoldArgs).
+const kSectionArgs: Array<String> = Array[
+  "-ffunction-sections",
+  "-fdata-sections",
+];
+
+// Cross-unit optimization (ThinLTO), from -O2: each unit is compiled to
+// bitcode, and the link imports and inlines across units what LLVM finds
+// worth it (StringIterator::nextCode into every loop over a string, as the
+// existing backend gets from its single module). The link keeps a cache
+// of the optimized units next to the objects: after an edit, only the
+// units whose imports changed are optimized again. lld puts LTO code in
+// one section per function and global, for kFoldArgs.
+const kThinLTOLevel: Int = 2;
+
+// Optimization level of the ThinLTO link, which inlines across units and
+// generates the code of every unit: at least this one, whatever the level
+// requested from kThinLTOLevel on. On skargo, -O3 at the link gives the
+// cross-unit gain (19.39 ms of CPU time against 19.60 with -O2, 19.78
+// without ThinLTO; 19.00 with the existing backend at -O2) for 0.15 s more
+// at a cold link. 0: the requested level.
+const kThinLTOLinkLevel: Int = 3;
+
+// ThinLTO is disabled on Apple Mach-O targets: ld64.lld drops `__eh_frame`
+// FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
+// exceptions to abort at runtime.
+fun useThinLTO(config: Config.Config): Bool {
+  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+}
+
+// The -O level of the final link.
+fun linkOptLevel(config: Config.Config): Int {
+  if (useThinLTO(config)) {
+    max(config.optLevel, kThinLTOLinkLevel)
+  } else {
+    config.optLevel
+  }
+}
+
+const kThinLTOArgs: Array<String> = Array["-flto=thin"];
+
+// Identical code and data folding, as mergeIdenticalAsmDefs in the
+// existing backend: the specialization per type gives many functions and
+// class tables with the same contents, e.g. one Array::size per element
+// type. Data too (--ignore-data-address-equality): nothing compares the
+// addresses of tables, images or strings but native_eq and SKIP_hash,
+// which compare GC types, already shared per identity and shape
+// (ReactiveEmit.computeClassChunk). Not at -O0: folded functions share an
+// address, which makes backtraces in the debugger misleading.
+const kFoldArgs: Array<String> = Array[
+  "-Wl,--icf=all",
+  "-Wl,--ignore-data-address-equality",
+  "-Wl,--gc-sections",
+];
+
+// Mach-O equivalent for ld64.lld on Apple targets.
+const kMachOFoldArgs: Array<String> = Array["-Wl,--icf=all", "-Wl,-dead_strip"];
+
+// Writes the link inputs: the configuration, and a refresh of every unit
+// whose object is missing or whose on-disk stamp does not match the state DB.
+fun writeInputs(
+  context: mutable SKStore.Context,
+  outputs: Outputs,
+  config: Config.Config,
+): void {
+  link = linkConfig(config);
+  outputs.config.writeArray(context, SKStore.IID(0), Array[link]);
+  tick = SKStore.IntFile(context.getTick().value);
+  for ((key, values) in outputs.objects.items(context)) {
+    for (o in values) {
+      stampPath = objectStampPath(o.path);
+      if (
+        !FileSystem.exists(o.path) ||
+        !FileSystem.exists(stampPath) ||
+        FileSystem.readTextFile(stampPath) != o.stamp
+      ) {
+        outputs.refresh.writeArray(context, key, Array[tick])
+      }
+    }
+  }
+}
+
+// Collects the sorted kept chunks and emission notes of one unit from `byUnit`
+// (and `keptConstInits` for the support unit `""`).
+private fun collectUnitChunks(
+  context: mutable SKStore.Context,
+  key: SKStore.SID,
+  items: readonly Sequence<UnitKeptItem>,
+  link: LinkConfigFile,
+  byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
+  keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+): (Array<T.Chunk>, Array<String>) {
+  keptSymbols = mutable UnorderedSet<String>[];
+  for (item in items) {
+    for (s in item.defines) keptSymbols.insert(s)
+  };
+  chunks0 = byUnit
+    .getArray(context, key)
+    .filter(f -> f.chunk.defines.any(keptSymbols.contains))
+    .sortedBy(f ~> f.key)
+    .map(f -> f.chunk);
+  notes = chunks0.map(c -> c.notes).flatten().collect(Array);
+  chunks = if (key.value != "") {
+    chunks0
+  } else {
+    constInits = mutable Vector<String>[];
+    for ((_, files) in keptConstInits.items(context)) {
+      for (f in files) constInits.push(f.value)
+    };
+    initBody = mutable Vector<String>[];
+    // Runs every constant initializer (called by the runtime's sk_init), then
+    // marks all constants initialized so later GetConst reads skip the call.
+    initBody.push("define void @SKIP_initializeSkip() {\n");
+    for (name in constInits) {
+      initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
+    };
+    initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
+    initBody.push("  call void @SKIP_gc_enable()\n");
+    initBody.push("  ret void\n}\n\n");
+
+    initGlobals = mutable Vector<(String, String)>[
+      (
+        "sk.consts.initialized",
+        `@"sk.consts.initialized" = hidden global i1 false`,
+      ),
+    ];
+    initDecls = mutable Vector<(String, String)>[];
+    for (name in constInits) {
+      initDecls.push(
+        (
+          "sk.constinit." + name,
+          `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        ),
+      )
+    };
+    initDefines = mutable Vector<String>[
+      "SKIP_initializeSkip",
+      "sk.consts.initialized",
+    ];
+    if (!link.isWasm) {
+      catEntries = mutable Vector<T.TypeCatalogEntry>[];
+      for ((_, files) in keptTypeCatalog.items(context)) {
+        for (f in files) catEntries.push(f.value)
+      };
+      n = catEntries.size();
+      if (n > 0) {
+        entryTexts = mutable Vector<String>[];
+        for (e in catEntries) {
+          initDecls.push(
+            (
+              e.vtableSym,
+              `${T.sym(
+                e.vtableSym,
+              )} = external hidden constant {ptr, ptr, ptr, i64}`,
+            ),
+          );
+          singletonVal = if (e.singletonSym.isEmpty()) {
+            "ptr null"
+          } else {
+            initDecls.push(
+              (
+                e.singletonSym,
+                `${T.sym(e.singletonSym)} = external hidden constant i8`,
+              ),
+            );
+            `ptr getelementptr (i8, ptr ${T.sym(e.singletonSym)}, i64 ${
+              e.singletonHeaderBytes
+            })`
+          };
+          tcodeHash = if (e.flags.and(kFlagCodeHashed) != 0) {
+            codeSccGraph.maybeGet(
+              context,
+              SKStore.SID("root:" + e.vtableSym),
+            ) match {
+            | Some(CodeSccRoot(sccKey, memberIdx)) ->
+              sccCodeHashes.get(context, SKStore.SID(sccKey)).nodeHashes[
+                memberIdx,
+              ]
+            | _ -> 0
+            }
+          } else {
+            0
+          };
+          entryTexts.push(
+            `{i64, i64, i64, ptr, ptr, i32, i32} {i64 ${e.classHash}, i64 ${
+              e.layoutHash
+            }, i64 ${tcodeHash}, ptr ${T.sym(
+              e.vtableSym,
+            )}, ${singletonVal}, i32 ${e.flags}, i32 ${e.vtableSlots}}`,
+          )
+        };
+        initGlobals.push(
+          (
+            "sk.type_catalog.entries",
+            `@"sk.type_catalog.entries" = hidden constant [${n} x {i64, i64, i64, ptr, ptr, i32, i32}] [\n  ${entryTexts
+              .collect(Array)
+              .join(",\n  ")}\n], align 8`,
+          ),
+        );
+        initGlobals.push(
+          (
+            "SKIP_type_catalog_entries",
+            `@SKIP_type_catalog_entries = hidden constant ptr @"sk.type_catalog.entries", align 8`,
+          ),
+        );
+        initDefines.push("sk.type_catalog.entries")
+      } else {
+        initGlobals.push(
+          (
+            "SKIP_type_catalog_entries",
+            `@SKIP_type_catalog_entries = hidden constant ptr null, align 8`,
+          ),
+        )
+      };
+      initGlobals.push(
+        (
+          "SKIP_type_catalog_count",
+          `@SKIP_type_catalog_count = hidden constant i64 ${n}, align 8`,
+        ),
+      );
+      initDefines.push("SKIP_type_catalog_entries");
+      initDefines.push("SKIP_type_catalog_count")
+    };
+    initChunk = T.Chunk(
+      Array[T.PText(initBody.collect(Array).join(""))],
+      initGlobals.toArray(),
+      initDecls.toArray(),
+      initDefines.toArray(),
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+    );
+    chunks0.concat(Array[initChunk])
+  };
+  (chunks, notes)
+}
+
+private fun assembleUnitFromChunks(
+  unitName: String,
+  chunks: Array<T.Chunk>,
+  link: LinkConfigFile,
+): String {
+  isClassBucket = unitName.startsWith(kClassesUnitPrefix);
+  unitPre = if (isClassBucket) {
+    classUnitPreamble(link.preamble)
+  } else {
+    unitPreamble(link.preamble)
+  };
+  assembleUnit(
+    unitPre,
+    if (isClassBucket) UnorderedSet[] else preambleSymbols(link.preamble),
+    link.debugInfo,
+    link.cwd,
+    if (unitName == "" || isClassBucket) {
+      link.mainFile
+    } else {
+      sourceFileOfUnit(unitName)
+    },
+    chunks,
+    "",
+    !isClassBucket,
+    link.isWasm,
+  )
+}
+
+// Operation: assembles the module text and emission notes of one unit from its
+// kept chunks.
+fun assembleUnitText(
+  context: mutable SKStore.Context,
+  key: SKStore.SID,
+  items: readonly Sequence<UnitKeptItem>,
+  link: LinkConfigFile,
+  byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
+  keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+): (String, Array<String>) {
+  (chunks, notes) = collectUnitChunks(
+    context,
+    key,
+    items,
+    link,
+    byUnit,
+    keptConstInits,
+    keptTypeCatalog,
+    codeSccGraph,
+    sccCodeHashes,
+  );
+  text = assembleUnitFromChunks(key.value, chunks, link);
+  (text, notes)
+}
+
+// Operation: persists the module text of one unit only when `--emit=llvm-ir`
+// requests it (`!link.compileObjects`). Normal object builds assemble each
+// unit's text on demand inside the `objects` worker threads so `.ll` strings
+// are neither persisted in `state.db.blobs` nor retained together in memory.
+fun computeUnitText(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, UnitTextFile>,
+  key: SKStore.SID,
+  values: mutable SKStore.NonEmptyIterator<UnitKeptItem>,
+  config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
+  byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
+  keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+): void {
+  link = config.get(context, SKStore.IID(0));
+  if (!link.enabled || link.compileObjects) return void;
+  (text, notes) = assembleUnitText(
+    context,
+    key,
+    values.toArray(),
+    link,
+    byUnit,
+    keptConstInits,
+    keptTypeCatalog,
+    codeSccGraph,
+    sccCodeHashes,
+  );
+  writer.set(key, UnitTextFile(text, notes))
+}
+
+// Assembles one unit's `.ll`, writes it to disk when changed, and returns its
+// content+flags stamp. Marked `@gc` so the module text and temporary assembly
+// buffers are reclaimed by the region before `clang++` runs.
+@gc
+private fun writeUnitLlAndStamp(job: ObjectJobFile, ll: String): String {
+  text = assembleUnitFromChunks(job.unitName, job.chunks, job.link);
+  if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
+    FileSystem.writeTextFile(ll, text)
+  };
+  unitStamp(text, job.link.compileArgs)
+}
+
+// Worker: assembles and writes the text of a unit when it changed, compiles
+// it, and records the object. Runs on a parallelMap thread: no context.
+@gc
+fun compileUnit(job: ObjectJobFile): ObjectFile {
+  ll = job.base + ".ll";
+  object = job.base + ".o";
+  stampPath = objectStampPath(object);
+  stamp = writeUnitLlAndStamp(job, ll);
+  // Invalidate any previous stamp before overwriting `object` so a failed or
+  // interrupted build never leaves a matching stamp alongside a different `.o`.
+  if (FileSystem.exists(stampPath)) {
+    FileSystem.writeTextFile(stampPath, "")
+  };
+  args = job.link.compileArgs.concat(Array["-o", object, ll]);
+  output = mutable Vector<String>[];
+  p = System.subprocess(
+    args,
+    s -> output.push(s),
+    s -> output.push(s),
+  ).fromSuccess();
+  if (!p.success()) {
+    throw SkipError.CompileFailureException{
+      message => `Command failed: ${args.join(" ")}\n${output
+        .collect(Array)
+        .join("")}`,
+    }
+  };
+  FileSystem.writeTextFile(stampPath, stamp);
+  ObjectFile(object, job.revision, stamp, job.notes)
+}
+
+// Deterministic, low-blast-radius splitting of large `.ll` units:
+// - Root declarations (a function grouped with its nested `::Closure<N>` /
+//   `::Coroutine<N>` children via `rootDeclName`) whose combined IR reaches
+//   `kSoloUnitThresholdBytes` (500 KB) are promoted to dedicated solo units so
+//   heavy functions compile in parallel and edits to sibling functions never
+//   recompile them (regardless of total file size; a file with only one heavy
+//   function still emits a single unit).
+// - Remaining non-solo functions in a file stay in a single unit while their
+//   combined IR is below `kShardTier4Bytes` (2 MB), and otherwise split across
+//   power-of-2 hash shard counts (`K = 4` for 2-8 MB, `8` for 8-20 MB, `16` at
+//   >= 20 MB of non-solo IR). Within a tier, edits cut off without shifting
+//   unrelated functions; crossing a tier threshold re-shards that file, and
+//   crossing `kSoloUnitThresholdBytes` promotes/demotes only that root group.
+// - Note: cross-shard LLVM inlining relies on ThinLTO (`useThinLTO`); builds
+//   without ThinLTO (e.g. Apple Mach-O or `-O1`) trade cross-shard LLVM
+//   inlining for faster incremental compilation.
+const kShardTier4Bytes: Int = 2000000;
+const kShardTier8Bytes: Int = 8000000;
+const kShardTier16Bytes: Int = 20000000;
+const kSoloUnitThresholdBytes: Int = 500000;
+// Leading `\n` makes unit markers unambiguous against filesystem paths that
+// contain `#solo:` or `#shard:`.
+const kUnitSoloMarker: String = "\n#solo:";
+const kUnitShardMarker: String = "\n#shard:";
+
+private const kClosureMarkerChars: Array<Char> = Array[
+  ':',
+  ':',
+  'C',
+  'l',
+  'o',
+  's',
+  'u',
+  'r',
+  'e',
+];
+private const kCoroutineMarkerChars: Array<Char> = Array[
+  ':',
+  ':',
+  'C',
+  'o',
+  'r',
+  'o',
+  'u',
+  't',
+  'i',
+  'n',
+  'e',
+];
+
+private fun matchesIndexedMarker(
+  chars: readonly Vector<Char>,
+  start: Int,
+  marker: Array<Char>,
+): Bool {
+  n = marker.size();
+  if (start + n >= chars.size()) return false;
+  for (j in Range(0, n)) {
+    if (chars[start + j] != marker[j]) return false
+  };
+  Chars.isDigit(chars[start + n])
+}
+
+fun chunkBodyBytes(c: T.Chunk): Int {
+  n = 0;
+  for (p in c.body) {
+    p match {
+    | T.PText(s) -> !n = n + String.byteSize(s).toInt()
+    | T.PLocal _ -> !n = n + 4
+    | T.PShared(k) -> !n = n + String.byteSize(k).toInt() + 4
+    }
+  };
+  n
+}
+
+// Strip compiler-generated `::Closure<digits>` / `::Coroutine<digits>` suffixes
+// only at angle-bracket depth 0 so generic type arguments containing closures
+// (e.g. `sk.Array_map<Int, sk.Foo::Closure0>`) and user identifiers like
+// `::ClosureInfo` are never truncated.
+fun rootDeclName(primarySym: String): String {
+  if (
+    !primarySym.contains("::Closure") &&
+    !primarySym.contains("::Coroutine")
+  ) {
+    return primarySym
+  };
+  chars = primarySym.chars();
+  depth = 0;
+  for (i in Range(0, chars.size())) {
+    c = chars[i];
+    if (c == '<') {
+      !depth = depth + 1
+    } else if (c == '>') {
+      if (depth > 0) !depth = depth - 1
+    } else if (
+      depth == 0 &&
+      c == ':' &&
+      (matchesIndexedMarker(chars, i, kClosureMarkerChars) ||
+        matchesIndexedMarker(chars, i, kCoroutineMarkerChars))
+    ) {
+      return String::fromChars(chars.slice(0, i).toArray())
+    }
+  };
+  primarySym
+}
+
+fun chunkRootName(c: T.Chunk, fallbackKey: String): String {
+  primary = if (c.defines.isEmpty()) fallbackKey else c.defines[0];
+  rootDeclName(primary)
+}
+
+fun rootGroupKey(srcUnit: String, rootName: String): String {
+  `${srcUnit}\n${rootName}`
+}
+
+fun chooseShardCount(fileBytes: Int): Int {
+  if (fileBytes < kShardTier4Bytes) {
+    1
+  } else if (fileBytes < kShardTier8Bytes) {
+    4
+  } else if (fileBytes < kShardTier16Bytes) {
+    8
+  } else {
+    16
+  }
+}
+
+fun assignFunctionUnit(
+  srcUnit: String,
+  rootName: String,
+  shardCount: Int,
+  isSolo: Bool,
+): String {
+  if (srcUnit == "" || srcUnit.startsWith(kClassesUnitPrefix)) {
+    return srcUnit
+  };
+  if (isSolo) {
+    return `${srcUnit}${kUnitSoloMarker}${rootName}`
+  };
+  if (shardCount <= 1) {
+    return srcUnit
+  };
+  shard = (T.fnv(rootName).and(0x7fffffff)) % shardCount;
+  `${srcUnit}${kUnitShardMarker}${shard}`
+}
+
+fun sourceFileOfUnit(unitName: String): String {
+  if (unitName.contains(kUnitSoloMarker)) {
+    unitName.splitLast(kUnitSoloMarker).i0
+  } else if (unitName.contains(kUnitShardMarker)) {
+    unitName.splitLast(kUnitShardMarker).i0
+  } else {
+    unitName
+  }
+}
+
+private fun effectiveFunctionUnit(
+  context: mutable SKStore.Context,
+  c: T.Chunk,
+  fallbackKey: String,
+  eligibleFiles: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
+  fileShardCount: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  rootIsSolo: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
+): String {
+  if (c.unit == "" || c.unit.startsWith(kClassesUnitPrefix)) {
+    return c.unit
+  };
+  // Fast path for files whose total IR is below `kSoloUnitThresholdBytes`:
+  // neither solo promotion nor sharding can apply, avoiding per-function
+  // `chunkRootName` / `rootIsSolo` / `fileShardCount` work and SKStore edges.
+  if (eligibleFiles.maybeGet(context, SKStore.SID(c.unit)).isNone()) {
+    return c.unit
+  };
+  rName = chunkRootName(c, fallbackKey);
+  if (
+    rootIsSolo
+      .maybeGet(context, SKStore.SID(rootGroupKey(c.unit, rName)))
+      .isSome()
+  ) {
+    return assignFunctionUnit(c.unit, rName, 1, true)
+  };
+  shardCount = fileShardCount
+    .maybeGet(context, SKStore.SID(c.unit))
+    .map(f -> f.value)
+    .default(1);
+  assignFunctionUnit(c.unit, rName, shardCount, false)
+}
+
+fun linksOf(
+  chunkKey: SKStore.Key ~> ChunkKey,
+  eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+  fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
+  rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+): SKStore.TMapFun<SKStore.Key, SKStore.File, ChunkKey, ChunkLinks> {
+  (context, writer, key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    ck = chunkKey(key);
+    unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
+    | (Some(ef), Some(fsc), Some(ris)) ->
+      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+    | _ -> c.unit
+    };
+    writer.set(
+      ck,
+      ChunkLinks(
+        c.defines,
+        c.refs,
+        c.root,
+        c.constInits,
+        unit,
+        c.wasmExport,
+        c.typeCatalog,
+        c.orderedRefs.sorted(),
+        c.virtualCallSlots.sorted(),
+        c.virtualImpls,
+        c.classAncestors,
+      ),
+    )
+  }
+}
+
+fun byUnitOf(
+  chunkKey: SKStore.Key ~> ChunkKey,
+  eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+  fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
+  rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+): SKStore.TMapFun<SKStore.Key, SKStore.File, SKStore.SID, UnitChunkFile> {
+  (context, writer, key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    ck = chunkKey(key);
+    unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
+    | (Some(ef), Some(fsc), Some(ris)) ->
+      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+    | _ -> c.unit
+    };
+    writer.set(SKStore.SID(unit), UnitChunkFile(ck, c))
+  }
+}
+
+// Input: the chunks of classes and functions.
+// Output: the configuration, refresh and the text and object of each unit.
+fun graph(
+  context: mutable SKStore.Context,
+  classChunks: SKStore.EHandle<ReactiveModel.ClassKey, T.ChunkFile>,
+  functionChunks: SKStore.EHandle<ReactiveModel.InstanceKey, T.ChunkFile>,
+): Outputs {
+  createInputs(context);
+  names = Outputs::named();
+  config = names.config;
+  refresh = names.refresh;
+  untyped = (dirName: SKStore.DirName) ->
+    SKStore.EHandle((x: SKStore.Key) ~> x, (x: SKStore.File) ~> x, dirName);
+
+  // Coarse per-file total IR bytes (one row per source file) -> sparse gate of
+  // files that can possibly contain a solo root (>= 500 KB) or shard (>= 2 MB).
+  // Files below `kSoloUnitThresholdBytes` cut off here with zero per-root rows.
+  totalFileBytes = functionChunks.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "totalFileBytes"),
+    (_context, writer, _key, values) ~> {
+      c = values.first.value;
+      if (c.unit != "" && !c.unit.startsWith(kClassesUnitPrefix)) {
+        writer.set(SKStore.SID(c.unit), SKStore.IntFile(chunkBodyBytes(c)))
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  eligibleFiles = totalFileBytes.map(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    context,
+    ReactiveModel.dirName("link", "eligibleFiles"),
+    (_context, writer, key, values) ~> {
+      if (values.first.value >= kSoloUnitThresholdBytes) {
+        writer.set(key, SKStore.VoidFile())
+      }
+    },
+  );
+  // Per-root-declaration IR bytes (only for eligible >= 500 KB files) -> sparse
+  // solo unit promotion set.
+  rootGroupBytes = functionChunks.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootGroupBytes"),
+    (ctx, writer, key, values) ~> {
+      c = values.first.value;
+      if (
+        c.unit != "" &&
+        !c.unit.startsWith(kClassesUnitPrefix) &&
+        eligibleFiles.maybeGet(ctx, SKStore.SID(c.unit)).isSome()
+      ) {
+        rName = chunkRootName(c, key.toString());
+        writer.set(
+          SKStore.SID(rootGroupKey(c.unit, rName)),
+          SKStore.IntFile(chunkBodyBytes(c)),
+        )
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  rootIsSolo = rootGroupBytes.map(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootIsSolo"),
+    (_context, writer, key, values) ~> {
+      if (values.first.value >= kSoloUnitThresholdBytes) {
+        writer.set(key, SKStore.VoidFile())
+      }
+    },
+  );
+  // Per-file non-solo IR bytes (excludes solo-promoted roots so one giant solo
+  // function never forces tiny sibling functions into multiple shards) -> sparse
+  // shard count (only files with K > 1 emit a row).
+  fileBytes = rootGroupBytes.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "fileBytes"),
+    (_context, writer, key, values) ~> {
+      bytes = values.first.value;
+      if (bytes < kSoloUnitThresholdBytes) {
+        srcUnit = key.value.splitFirst("\n").i0;
+        writer.set(SKStore.SID(srcUnit), SKStore.IntFile(bytes))
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  fileShardCount = fileBytes.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "fileShardCount"),
+    (_context, writer, key, values) ~> {
+      k = chooseShardCount(values.first.value);
+      if (k > 1) {
+        writer.set(key, SKStore.IntFile(k))
+      }
+    },
+  );
+
+  links = SKStore.EHandle::multiMap(
+    ChunkKey::keyType,
+    ChunkLinks::type,
+    context,
+    Array[
+      (
+        untyped(classChunks.dirName),
+        (linksOf(k ~> ChunkKey::forClass(k)), None()),
+      ),
+      (
+        untyped(functionChunks.dirName),
+        (
+          linksOf(
+            k ~> ChunkKey::forInstance(k),
+            Some(eligibleFiles),
+            Some(fileShardCount),
+            Some(rootIsSolo),
+          ),
+          None(),
+        ),
+      ),
+    ],
+    ReactiveModel.dirName("link", "links"),
+  );
+  // Index every chunk by each symbol it defines (1-to-1 reactive map).
+  // When a chunk's body changes without changing its defines/refs, its
+  // `links` row is unchanged, so `bySymbol` and `keptClosure` never fire.
+  bySymbol = links.map(
+    SKStore.SID::keyType,
+    ChunkLinks::type,
+    context,
+    ReactiveModel.dirName("link", "bySymbol"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      for (s in c.defines) writer.set(SKStore.SID(s), c)
+    },
+  );
+  // Reachability root chunks (exports, disasm targets, non-trivial const inits).
+  rootSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.root && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // Explicitly exported symbols only (passed via `-export=` to `wasm-ld`).
+  exportSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "exportSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.wasmExport && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // The elimination of unused chunks: the chunks reachable from the
+  // exported functions through their references. Reachability compiles
+  // every method of a live class that a call on one of its supertypes may
+  // reach; the classes never allocated and the methods only listed in their
+  // tables are dropped here, as the existing backend drops them after its
+  // optimizer. On names only, and incremental: adding or removing a call
+  // touches only the newly reachable or evicted symbols.
+  keptClosure = SKStore.FixpointDir::create(
+    LinkKeepKey::castKey,
+    KeptChunkFile::castFile,
+    context,
+    config,
+    ReactiveModel.dirName("link", "kept-closure"),
+    (_rk, vals) ~>
+      if (vals.first.enabled) Array[(LKRoot() : LinkKeepKey)] else Array[],
+    (ctx, key) ~>
+      key match {
+      | LKRoot() ->
+        edges = mutable Vector<LinkKeepKey>[];
+        for ((sym, _) in rootSymbols.items(ctx)) {
+          edges.push(LKSymbol(sym.value))
+        };
+        // The support unit always exists (emits SKIP_initializeSkip).
+        SKStore.FixpointStep(
+          Array[KeptChunkFile("", Array[], Array[])],
+          edges.toArray(),
+        )
+      | LKSymbol(sym) ->
+        // Follow refs to other symbols, skipping external/runtime symbols not
+        // defined by any chunk so they do not become FixpointDir nodes.
+        bySymbol.maybeGet(ctx, SKStore.SID(sym)) match {
+        | None() -> SKStore.FixpointStep(Array[], Array[])
+        | Some(c) ->
+          edges = mutable Vector<LinkKeepKey>[];
+          for (r in c.refs) {
+            if (bySymbol.maybeGet(ctx, SKStore.SID(r)).isSome()) {
+              edges.push(LKSymbol(r))
+            }
+          };
+          vals = if (!c.defines.isEmpty() && c.defines[0] == sym) {
+            Array[
+              KeptChunkFile(
+                c.unit,
+                c.defines,
+                c.constInits,
+                c.typeCatalog,
+                c.codeRefs,
+                c.virtualCallSlots,
+                c.virtualImpls,
+                c.classAncestors,
+              ),
+            ]
+          } else {
+            // Secondary defined symbol: forward to the primary symbol so the
+            // chunk's payload is emitted once.
+            if (!c.defines.isEmpty()) {
+              edges.push(LKSymbol(c.defines[0]))
+            };
+            Array[]
+          };
+          SKStore.FixpointStep(vals, edges.toArray())
+        }
+      },
+    None(),
+    256 * 1024 * 1024,
+  );
+  // Group kept chunks by unit (O(Δ) per added/removed chunk: only affected
+  // unit rows dirty, so `texts` reassembles only the touched unit!).
+  keptByUnit = keptClosure.map(
+    SKStore.SID::keyType,
+    UnitKeptItem::type,
+    context,
+    ReactiveModel.dirName("link", "kept"),
+    (_context, writer, _key, values) ~> {
+      f = values.first;
+      writer.set(SKStore.SID(f.unit), UnitKeptItem(f.defines, f.constInits))
+    },
+  );
+  // Constant initializers of kept chunks (sorted by key; only read by the
+  // support unit `""`).
+  keptConstInits = keptClosure.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "constInits"),
+    (_context, writer, _key, values) ~> {
+      for (name in values.first.constInits) {
+        writer.set(SKStore.SID(name), SKStore.StringFile(name))
+      }
+    },
+  );
+  // Runtime type catalog entries of kept concrete class chunks (sorted by
+  // vtable symbol; only read by the support unit `""`).
+  keptTypeCatalog = keptClosure.map(
+    SKStore.SID::keyType,
+    TypeCatalogEntryFile::type,
+    context,
+    ReactiveModel.dirName("link", "typeCatalog"),
+    (_context, writer, _key, values) ~> {
+      values.first.typeCatalog match {
+      | Some(e) -> writer.set(SKStore.SID(e.vtableSym), TypeCatalogEntryFile(e))
+      | None() -> void
+      }
+    },
+  );
+  // Per-symbol body hash for incremental SCC transitive_code_hash (separate
+  // from `links`/`keptClosure` so body edits never re-trigger reachability or
+  // Tarjan SCC decomposition).
+  bodyHashOf: SKStore.TMapFun<
+    SKStore.Key,
+    SKStore.File,
+    SKStore.SID,
+    SKStore.IntFile,
+  > = (_context, writer, _key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    if (!c.defines.isEmpty()) {
+      bh = SKStore.IntFile(computeChunkBodyHash(c));
+      for (sym in c.defines) writer.set(SKStore.SID(sym), bh)
+    }
+  };
+  codeBodyHashBySym = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    Array[
+      (untyped(classChunks.dirName), (bodyHashOf, None())),
+      (untyped(functionChunks.dirName), (bodyHashOf, None())),
+    ],
+    ReactiveModel.dirName("link", "codeBodyHashBySym"),
+  );
+  // Per-symbol ordered outgoing references (separate from `links`/
+  // `keptClosure` so permuting calls in a body never triggers an O(N) rebuild
+  // of `codeSccGraph`).
+  codeEdgesOf: SKStore.TMapFun<
+    SKStore.Key,
+    SKStore.File,
+    SKStore.SID,
+    CodeEdgesFile,
+  > = (_context, writer, _key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    if (!c.defines.isEmpty()) {
+      ef = CodeEdgesFile(c.orderedRefs);
+      for (sym in c.defines) writer.set(SKStore.SID(sym), ef)
+    }
+  };
+  codeEdgesBySym = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    CodeEdgesFile::type,
+    context,
+    Array[
+      (untyped(classChunks.dirName), (codeEdgesOf, None())),
+      (untyped(functionChunks.dirName), (codeEdgesOf, None())),
+    ],
+    ReactiveModel.dirName("link", "codeEdgesBySym"),
+  );
+  // Static SCC plan gated by keptClosure's revision handle (zero BFS/Tarjan
+  // work on pure function body edits).
+  keptClosureRev = SKStore.FixpointDir::revisionHandle(
+    ReactiveModel.dirName("link", "kept-closure"),
+  );
+  codeSccGraph = keptClosureRev.map(
+    SKStore.SID::keyType,
+    CodeSccGraphFile::castFile,
+    context,
+    ReactiveModel.dirName("link", "codeSccGraph"),
+    (context, writer, _key, _values) ~>
+      buildCodeSccGraph(context, writer, keptClosure)
+    ,
+  );
+  // Lazy per-SCC transitive_code_hash cache: body edits invalidate only the
+  // O(|dirty|) SCCs on the reverse call path to affected closures/storage
+  // invariants, and never invalidate unit `""` for unrelated functions.
+  sccCodeHashes = SKStore.LHandle::create(
+    SKStore.SID::keyType,
+    CodeSccResult::type,
+    context,
+    ReactiveModel.dirName("link", "sccCodeHashes"),
+    (context, self, key) ~>
+      Array[
+        evalCodeSccHashes(
+          context,
+          self,
+          key,
+          codeSccGraph,
+          codeBodyHashBySym,
+          codeEdgesBySym,
+        ),
+      ]
+    ,
+  );
+  byUnit = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    UnitChunkFile::type,
+    context,
+    Array[
+      (
+        untyped(classChunks.dirName),
+        (byUnitOf(k ~> ChunkKey::forClass(k)), None()),
+      ),
+      (
+        untyped(functionChunks.dirName),
+        (
+          byUnitOf(
+            k ~> ChunkKey::forInstance(k),
+            Some(eligibleFiles),
+            Some(fileShardCount),
+            Some(rootIsSolo),
+          ),
+          None(),
+        ),
+      ),
+    ],
+    ReactiveModel.dirName("link", "byUnit"),
+  );
+  texts = keptByUnit.map(
+    SKStore.SID::keyType,
+    UnitTextFile::type,
+    context,
+    names.texts.dirName,
+    (context, writer, key, values) ~>
+      computeUnitText(
+        context,
+        writer,
+        key,
+        values,
+        config,
+        byUnit,
+        keptConstInits,
+        keptTypeCatalog,
+        codeSccGraph,
+        sccCodeHashes,
+      )
+    ,
+  );
+  // Compiles the units in parallel directly from `keptByUnit`. `prepare`
+  // collects only the chunk references and reads needed for incremental
+  // dependency tracking; each worker assembles and writes its `.ll` on demand
+  // so the full set of unit IR texts is never materialized in memory at once.
+  jobs: SKStore.EHandle<SKStore.SID, SKStore.File> = SKStore.EHandle(
+    SKStore.SID::keyType,
+    (f: SKStore.File) ~> f,
+    keptByUnit.dirName,
+  );
+  objects = jobs.parallelMap(
+    SKStore.SID::keyType,
+    ObjectFile::type,
+    context,
+    names.objects.dirName,
+    (_reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      writer.set(key, compileUnit(ObjectJobFile::type(values[0])))
+    },
+    None(),
+    kCompileWorkers,
+    _ ~> true,
+    None(),
+    Some((context, key, values) ~> {
+      link = config.get(context, SKStore.IID(0));
+      if (!link.enabled || !link.compileObjects) return Array[];
+      _ = refresh.getArray(context, key);
+      if (!FileSystem.exists(link.objectsDir)) {
+        run(Array["mkdir", "-p", link.objectsDir], false)
+      };
+      items = values.map(UnitKeptItem::type);
+      (chunks, notes) = collectUnitChunks(
+        context,
+        key,
+        items,
+        link,
+        byUnit,
+        keptConstInits,
+        keptTypeCatalog,
+        codeSccGraph,
+        sccCodeHashes,
+      );
+      Array[
+        ObjectJobFile(
+          key.value,
+          chunks,
+          link,
+          link.objectsDir + "/" + unitFileName(key.value),
+          context.timeStamp().value,
+          notes,
+        ),
+      ]
+    }),
+  );
+  Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)
+}
+
+// Cap parallel `clang++ -c` workers per `skc` invocation so large builds on
+// high-core container hosts (where `hardware_concurrency()` reports host cores
+// rather than cgroup/memory limits) do not spike RSS with dozens of concurrent
+// optimizing compilers.
+private const kCompileWorkers: Int = 8;
+
+// Must match ReactiveEmit.kClassesUnitPrefix.
+const kClassesUnitPrefix: String = "<classes-";
+
+@gc
+fun assembleUnit(
+  preamble: String,
+  inPreamble: UnorderedSet<String>,
+  debugInfo: Bool,
+  cwd: String,
+  unitFile: String,
+  chunks: Array<T.Chunk>,
+  extra: String,
+  includeSupport: Bool = true,
+  isWasm: Bool = false,
+): String {
+  globals = mutable Map<String, String>[];
+  decls = mutable Map<String, String>[];
+  defined = mutable UnorderedSet<String>[];
+  sharedText = mutable Map<String, Array<T.Piece>>[];
+  for (c in chunks) {
+    for ((k, v) in c.globals) globals.set(k, v);
+    for ((k, v) in c.decls) decls.set(k, v);
+    for (s in c.defines) defined.insert(s);
+    if (debugInfo) {
+      for ((k, v) in c.shared) sharedText.set(k, v)
+    }
+  };
+  // Shared nodes: the compile unit first, then sorted keys.
+  shared = mutable UnorderedMap<String, Int>[];
+  next = if (debugInfo) {
+    shared.set("cu", 0);
+    shared.set("cu.file", 1);
+    2
+  } else {
+    0
+  };
+  for (k in sharedText.keys()) {
+    shared.set(k, next);
+    !next = next + 1
+  };
+  sharedMap = shared.chill();
+
+  out = mutable Vector<String>[];
+  out.push(preamble);
+  out.push("\n");
+  if (includeSupport) {
+    out.push(supportCode(isWasm));
+    out.push("\n")
+  };
+  for (g in globals.values()) out.push(g + "\n");
+  for ((sym, d) in decls.items()) {
+    if (
+      !defined.contains(sym) &&
+      !globals.containsKey(sym) &&
+      !inPreamble.contains(sym)
+    ) {
+      out.push(d + "\n")
+    }
+  };
+  out.push("\n");
+  localBase = next;
+  for (c in chunks) {
+    render(out, c.body, localBase, sharedMap);
+    !localBase = localBase + c.locals.size()
+  };
+  out.push(extra);
+
+  // Metadata.
+  if (debugInfo) {
+    out.push("!llvm.dbg.cu = !{!0}\n");
+    out.push(
+      "!llvm.module.flags = !{!" + localBase + ", !" + (localBase + 1) + "}\n",
+    );
+    out.push(
+      `!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "skc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n`,
+    );
+    out.push(
+      `!1 = !DIFile(filename: ${T.quote(unitFile)}, directory: ${T.quote(
+        cwd,
+      )})\n`,
+    );
+    for ((k, pieces) in sharedText.items()) {
+      out.push("!" + sharedMap[k] + " = ");
+      render(out, pieces, 0, sharedMap);
+      out.push("\n")
+    };
+    !localBase = next;
+    for (c in chunks) {
+      for ((i, pieces) in c.locals.items()) {
+        out.push("!" + (localBase + i) + " = ");
+        render(out, pieces, localBase, sharedMap);
+        out.push("\n")
+      };
+      !localBase = localBase + c.locals.size()
+    };
+    out.push(`!${localBase} = !{i32 7, !"Dwarf Version", i32 5}\n`);
+    out.push(`!${localBase + 1} = !{i32 2, !"Debug Info Version", i32 3}\n`)
+  };
+  out.collect(Array).join("")
+}
+
+// The preamble of the runtime library (prelude/preamble), with target-accurate
+// datalayout/triple headers hoisted before definitions.
+fun preamble(config: Config.Config): String {
+  texts = mutable Vector<String>[];
+  for (p in config.preambles) texts.push(FileSystem.readTextFile(p));
+  for (dep in config.dependencies.values()) {
+    for (p in dep.i1.preambles) texts.push(p)
+  };
+  Preamble.rewritePreambleTarget(
+    texts.collect(Array).join("\n"),
+    config.target,
+  ){localExecTls => Preamble.useLocalExecTls(config)}
+}
+
+// Runs a command, failing the compilation with its output.
+fun run(args: Array<String>, verbose: Bool): void {
+  if (verbose) print_error(">> " + args.join(" ") + "\n");
+  output = mutable Vector<String>[];
+  p = System.subprocess(
+    args,
+    s -> output.push(s),
+    s -> output.push(s),
+  ).fromSuccess();
+  if (!p.success()) {
+    throw SkipError.CompileFailureException{
+      message => `Command failed: ${args.join(" ")}\n${output
+        .collect(Array)
+        .join("")}`,
+    }
+  }
+}
+
+// The object files of the executable live in `<output>.objs/`, one per
+// unit: `<n>.ll` (its text) and `<n>.o`. The graph compiles a unit again
+// only when its text or the configuration changed, or when its object went
+// missing (refresh).
+
+// File name of a unit: a readable stem and a hash of the full name, stable
+// across invocations.
+fun unitFileName(name: String): String {
+  stem = if (name == "") "support" else {
+    src = sourceFileOfUnit(name);
+    base = src.split("/").collect(Array);
+    base[base.size() - 1].replace(".sk", "").replace("<", "").replace(">", "")
+  };
+  stem + "-" + T.fnv(name).toStringHex()
+}
+
+// Class bucket units contain only constant data tables (no function bodies),
+// so they need only target datalayout/triple lines from the preamble — not the
+// linkonce_odr helper definitions, which would otherwise become prevailing
+// ThinLTO definitions imported by unrelated units.
+fun classUnitPreamble(preamble: String): String {
+  preamble
+    .split("\n")
+    .filter(line -> line.startsWith("target "))
+    .collect(Array)
+    .join("\n") + "\n\n"
+}
+
+// The preamble's function definitions are copied in every unit: they must
+// be linkonce_odr (merged at link). Most already are; plain `define`s
+// become linkonce_odr.
+fun unitPreamble(preamble: String): String {
+  preamble
+    .split("\n")
+    .map(line ->
+      if (line.startsWith("define ") && !line.startsWith("define linkonce")) {
+        "define linkonce_odr " + line.stripPrefix("define ")
+      } else {
+        line
+      }
+    )
+    .collect(Array)
+    .join("\n")
+}
+
+// Emits a single LLVM IR file (`--emit=llvm-ir`) by linking all unit `.ll`
+// modules with `llvm-link -S`. Preserves `;;; @disasm_*` markers when any
+// `--disasm-*` flag is active (`llvm-link -S` strips LLVM comments).
+fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
+  if (units.size() == 1) {
+    FileSystem.writeTextFile(config.output, units[0].i1);
+    return void
+  };
+  dir = config.output + ".objs";
+  if (!FileSystem.exists(dir)) {
+    run(Array["mkdir", "-p", dir], false)
+  };
+  llFiles = mutable Vector<String>[];
+  hasDisasm =
+    config.disasmAll ||
+    config.disasmAnnotated ||
+    !config.disasmFunctions.isEmpty() ||
+    !config.disasmFiles.isEmpty();
+  disasmBySym = mutable UnorderedMap<String, (String, String)>[];
+  for ((unitName, text) in units) {
+    ll = dir + "/" + unitFileName(unitName) + ".ll";
+    if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
+      FileSystem.writeTextFile(ll, text)
+    };
+    llFiles.push(ll);
+    if (hasDisasm) {
+      pendingHeader: ?String = None();
+      for (line in text.split("\n")) {
+        if (line.startsWith(";;; @disasm_function:")) {
+          !pendingHeader = Some(line)
+        } else if (line.startsWith(";;; @disasm_symbol:")) {
+          pendingHeader.each(hdr -> {
+            symQuoted = line.stripPrefix(";;; @disasm_symbol:").trim();
+            if (symQuoted.startsWith("\"") && symQuoted.endsWith("\"")) {
+              sym = symQuoted.stripPrefix("\"").stripSuffix("\"");
+              disasmBySym.set(sym, (hdr, line))
+            }
+          });
+          !pendingHeader = None()
+        }
+      }
+    }
+  };
+  run(
+    Array["llvm-link", "-S", "-o", config.output].concat(llFiles.toArray()),
+    config.verbose,
+  );
+  if (hasDisasm && !disasmBySym.isEmpty()) {
+    linked = FileSystem.readTextFile(config.output);
+    out = mutable Vector<String>[];
+    pendingEnd: ?String = None();
+    for (line in linked.split("\n")) {
+      if (line.startsWith("define ")) {
+        at = line.split("@");
+        if (at.size() >= 2) {
+          rawSym = at[1].split("(")[0].trim();
+          sym = if (rawSym.startsWith("\"") && rawSym.endsWith("\"")) {
+            rawSym.stripPrefix("\"").stripSuffix("\"")
+          } else {
+            rawSym
+          };
+          disasmBySym.maybeGet(sym).each(markers -> {
+            out.push(markers.i0);
+            !pendingEnd = Some(markers.i1)
+          })
+        }
+      };
+      out.push(line);
+      if (line == "}" && pendingEnd.isSome()) {
+        out.push(pendingEnd.fromSome());
+        !pendingEnd = None()
+      }
+    };
+    FileSystem.writeTextFile(config.output, out.toArray().join("\n"))
+  }
+}
+
+// Links the objects of the units into the executable (or wasm module).
+fun link(
+  config: Config.Config,
+  objects: Array<String>,
+  exports: Array<String> = Array[],
+): void {
+  staticLibs = config.static_libraries.concat(
+    config.dependencies
+      .values()
+      .filter(d -> d.i1.has_object_code)
+      .map(x -> x.i0)
+      .collect(Array),
+  );
+  // Put user link_args after dependency link flags and the default -fuse-ld=lld
+  // so callers can override the linker (e.g. --link-args -fuse-ld=mold).
+  linkArgs = config.dependencies
+    .values()
+    .collect(Array)
+    .flatMap(x -> x.i1.links)
+    .concat(config.link_args);
+  args = if (config.isWasm()) {
+    exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
+    // Strip DWARF unless debug info was explicitly requested (`-g`), while
+    // keeping the `name` section (`-S`, not `-s`) for JS stack traces.
+    stripArgs = if (ReactiveEmit.emitDebugInfo(config)) {
+      Array<String>[]
+    } else {
+      Array["-S"]
+    };
+    ltoArgs = if (useThinLTO(config)) {
+      Array[
+        `--lto-O${linkOptLevel(config)}`,
+        `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
+      ].concat(
+        config.mcpu match {
+        | Some(cpu) -> Array["-mllvm", `-mcpu=${cpu}`]
+        | None() -> Array<String>[]
+        },
+      )
+    } else {
+      Array<String>[]
+    };
+    Array[
+      "wasm-ld",
+      "--initial-memory=1073741824",
+      "-o",
+      config.output,
+      "--no-entry",
+      "-allow-undefined",
+      "--export-if-defined=SKIP_gc_get_frame",
+      "--export-if-defined=SKIP_gc_restore_frame",
+      "--export-if-defined=SKIP_gc_pin",
+      "--export-if-defined=SKIP_gc_clear_pins",
+    ].concat(kWasmLinkEHArgs)
+      .concat(stripArgs)
+      .concat(ltoArgs)
+      .concat(exportArgs)
+      .concat(objects)
+      .concat(linkArgs)
+      .concat(staticLibs)
+  } else {
+    isApple = config.target.contains("apple");
+    modeArgs = if (config.emit == "cdylib") {
+      Array["-fPIC", "-shared"]
+    } else if (isApple) {
+      Array<String>[]
+    } else {
+      Array["-no-pie"]
+    };
+    buildIdArgs = if (isApple) {
+      Array<String>[]
+    } else {
+      Array["-Wl,--build-id"]
+    };
+    foldArgs = if (config.optLevel > 0) {
+      if (isApple) kMachOFoldArgs else kFoldArgs
+    } else {
+      Array<String>[]
+    };
+    cacheDir = `${config.output}.objs/thinlto-cache`;
+    thinLtoArgs = if (useThinLTO(config)) {
+      kThinLTOArgs.concat(
+        Array[
+          `-Wl,--thinlto-cache-dir=${cacheDir}`,
+          "-Wl,-mllvm,-trap-unreachable",
+          "-Wl,-mllvm,-no-trap-after-noreturn",
+        ],
+      )
+    } else {
+      Array<String>[]
+    };
+    Array[
+      "clang++",
+      `-O${linkOptLevel(config)}`,
+      `--target=${config.target}`,
+      "-fuse-ld=lld",
+      "-o",
+      config.output,
+    ].concat(config.clangCpuArgs())
+      .concat(modeArgs)
+      .concat(buildIdArgs)
+      .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
+      .concat(foldArgs)
+      .concat(thinLtoArgs)
+      .concat(objects)
+      .concat(linkArgs)
+      .concat(staticLibs)
+  };
+  if (config.no_link) {
+    print_string("---LINK_ARGS_BEGIN---");
+    args.each(print_string);
+    print_string("---LINK_ARGS_END---")
+  } else {
+    run(args, config.verbose)
+  }
+}
+
+module end;

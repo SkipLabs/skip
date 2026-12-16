@@ -146,6 +146,7 @@ export interface FileSystem {
   appendToFile(filename: string, content: string): void;
   write(fd: int, content: string): int;
   read(fd: int, len: int): string | null;
+  readBytes?(fd: int, len: int): Uint8Array;
   exists(filename: string): boolean;
 }
 
@@ -221,13 +222,12 @@ interface Exported {
   SKIP_skstore_init: (size: int) => void;
   SKIP_initializeSkip: () => void;
   SKIP_skstore_end_of_init: () => void;
-  SKIP_callWithException: <Ret>(
-    fnc: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exc: int,
-  ) => ptr<Internal.T<Ret>>;
   SKIP_throwExternalException?: (exc: int) => void;
   SKIP_clearExn?: () => void;
   SKIP_getExceptionMessage: (
+    skExc: ptr<Internal.Exception>,
+  ) => ptr<Internal.String>;
+  SKIP_formatExceptionChain?: (
     skExc: ptr<Internal.Exception>,
   ) => ptr<Internal.String>;
   SKIP_get_persistent_size: () => int;
@@ -271,8 +271,7 @@ export class Utils {
   private stddebug: string[];
   private readonly mainFn?: string;
   private exception?: Error;
-  private stacks: Map<ptr<Internal.Exception>, string>;
-  private runWithGcDepth: number = 0;
+  private wasmCallDepth: number = 0;
 
   exit = (code: int) => {
     const message =
@@ -281,7 +280,6 @@ export class Utils {
   };
 
   constructor(exports: WebAssembly.Exports, env: Environment, mainFn?: string) {
-    this.stacks = new Map();
     this.states = new Map();
     this.args = [];
     this.current_stdin = 0;
@@ -320,10 +318,43 @@ export class Utils {
     this.log(str, kind, newLine);
   };
 
+  private saveMainEnvironment = () => ({
+    args: this.args,
+    exception: this.exception,
+    current_stdin: this.current_stdin,
+    stdin: this.stdin,
+    stdout: this.stdout,
+    stderr: this.stderr,
+    stddebug: this.stddebug,
+  });
+
+  private restoreMainEnvironment = (
+    saved: ReturnType<Utils["saveMainEnvironment"]>,
+  ) => {
+    this.args = saved.args;
+    this.exception = saved.exception;
+    this.current_stdin = saved.current_stdin;
+    this.stdin = saved.stdin;
+    this.stdout = saved.stdout;
+    this.stderr = saved.stderr;
+    this.stddebug = saved.stddebug;
+  };
+
+  private clearGcPins = (preservePrimaryError: boolean) => {
+    if (!preservePrimaryError) {
+      this.exports.SKIP_gc_clear_pins?.();
+      return;
+    }
+    try {
+      this.exports.SKIP_gc_clear_pins?.();
+    } catch {
+      // Do not mask the primary exception while unwinding.
+    }
+  };
+
   clearMainEnvironment = (new_args: string[] = [], new_stdin: string = "") => {
     this.args = [this.mainFn ?? "main"].concat(new_args);
     this.exception = undefined;
-    this.stacks = new Map();
     this.current_stdin = 0;
     this.stdin = utf8Encode(new_stdin);
     this.stdout = [];
@@ -331,107 +362,134 @@ export class Utils {
     this.stddebug = [];
   };
 
+  // Runs a Wasm entrypoint and checks for errors. Callers must not return an
+  // unimported Wasm GC pointer: outermost return clears all GC pins.
   runCheckError = <T>(fn: () => T) => {
+    const savedEnv =
+      this.wasmCallDepth > 0 ? this.saveMainEnvironment() : undefined;
     this.clearMainEnvironment();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    let res: T;
+    this.wasmCallDepth++;
+    let hasPrimaryError = false;
     try {
-      res = fn();
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      let res: T;
+      try {
+        res = fn();
+      } catch (exn) {
+        hasPrimaryError = true;
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        throw this.unwrapWasmException(exn);
+      } finally {
+        this.wasmCallDepth--;
+        if (this.wasmCallDepth === 0) {
+          this.clearGcPins(hasPrimaryError);
+        }
       }
-      throw this.unwrapWasmException(exn);
+      if (this.stddebug.length > 0) {
+        console.log(this.stddebug.join(""));
+      }
+      if (this.stderr.length > 0) {
+        const error = new Error(this.stderr.join(""));
+        (error as any).cause = this.exception;
+        throw error;
+      }
+      return res;
     } finally {
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
+      if (savedEnv !== undefined) {
+        this.restoreMainEnvironment(savedEnv);
       }
     }
-    if (this.stddebug.length > 0) {
-      console.log(this.stddebug.join(""));
-    }
-    if (this.stderr.length > 0) {
-      const error = new Error(this.stderr.join(""));
-      (error as any).cause = this.exception;
-      throw error;
-    }
-    return res;
   };
 
   main = (new_args: string[], new_stdin: string) => {
+    const savedEnv =
+      this.wasmCallDepth > 0 ? this.saveMainEnvironment() : undefined;
     let exitCode = 0;
     this.clearMainEnvironment(new_args, new_stdin);
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    this.wasmCallDepth++;
+    let hasPrimaryError = false;
     try {
-      if (!this.mainFn) {
-        this.exports.skip_main();
-      } else {
-        // @ts-expect-error: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'Exported'.
-        const mainFn = this.exports[this.mainFn];
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-        mainFn();
-      }
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      const unwrapped = this.unwrapWasmException(exn);
-      if (unwrapped instanceof SkRuntimeExit) {
-        exitCode = unwrapped.code;
-      } else {
-        if (
-          this.exception &&
-          this.exception != unwrapped &&
-          typeof unwrapped === "object" &&
-          unwrapped !== null
-        )
-          (unwrapped as any).cause = this.exception;
-        throw unwrapped;
-      }
-    } finally {
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
-      }
-    }
-    if (this.stddebug.length > 0) {
-      console.log(this.stddebug.join(""));
-    }
-    if (exitCode != 0 || this.stderr.length > 0) {
-      const message = this.stderr.length > 0 ? this.stderr.join("") : undefined;
-      let tmp = "";
-      const lines: string[] = [];
-      message?.split("\n").forEach((line) => {
-        const matches = [...line.matchAll(/external:([0-9]+)/g)].sort(
-          (v1: string[], v2: string[]) => {
-            const i1 = parseInt(v1[1]!); // matched regexp has a pair of parens
-            const i2 = parseInt(v2[1]!);
-            if (i2 < i1) {
-              return 1;
-            }
-            if (i2 > i1) {
-              return -1;
-            }
-            return 0;
-          },
-        );
-        if (matches.length > 0) {
-          matches.forEach((match) => {
-            line = line.replace(match[0], "");
-          });
-          tmp = line;
+      try {
+        if (!this.mainFn) {
+          this.exports.skip_main();
         } else {
-          lines.push(tmp + line);
-          tmp = "";
+          // @ts-expect-error: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'Exported'.
+          const mainFn = this.exports[this.mainFn];
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+          mainFn();
         }
-      });
-      if (tmp != "") {
-        lines.push(tmp);
+      } catch (exn) {
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        const unwrapped = this.unwrapWasmException(exn);
+        if (unwrapped instanceof SkRuntimeExit) {
+          exitCode = unwrapped.code;
+        } else {
+          hasPrimaryError = true;
+          if (
+            this.exception &&
+            this.exception != unwrapped &&
+            typeof unwrapped === "object" &&
+            unwrapped !== null
+          )
+            (unwrapped as any).cause = this.exception;
+          throw unwrapped;
+        }
+      } finally {
+        this.wasmCallDepth--;
+        if (this.wasmCallDepth === 0) {
+          this.clearGcPins(hasPrimaryError);
+        }
       }
-      const error = new SkRuntimeExit(exitCode, lines.join("\n").trim());
-      (error as any).cause = this.exception;
-      throw error;
+      if (this.stddebug.length > 0) {
+        console.log(this.stddebug.join(""));
+      }
+      if (exitCode != 0 || this.stderr.length > 0) {
+        const message =
+          this.stderr.length > 0 ? this.stderr.join("") : undefined;
+        let tmp = "";
+        const lines: string[] = [];
+        message?.split("\n").forEach((line) => {
+          const matches = [...line.matchAll(/external:([0-9]+)/g)].sort(
+            (v1: string[], v2: string[]) => {
+              const i1 = parseInt(v1[1]!); // matched regexp has a pair of parens
+              const i2 = parseInt(v2[1]!);
+              if (i2 < i1) {
+                return 1;
+              }
+              if (i2 > i1) {
+                return -1;
+              }
+              return 0;
+            },
+          );
+          if (matches.length > 0) {
+            matches.forEach((match) => {
+              line = line.replace(match[0], "");
+            });
+            tmp = line;
+          } else {
+            lines.push(tmp + line);
+            tmp = "";
+          }
+        });
+        if (tmp != "") {
+          lines.push(tmp);
+        }
+        const error = new SkRuntimeExit(exitCode, lines.join("\n").trim());
+        (error as any).cause = this.exception;
+        throw error;
+      }
+      return this.stdout.join("");
+    } finally {
+      if (savedEnv !== undefined) {
+        this.restoreMainEnvironment(savedEnv);
+      }
     }
-    return this.stdout.join("");
   };
 
   importOptString = (strPtr: ptr<Internal.String>) => {
@@ -577,23 +635,6 @@ export class Utils {
       throw exn;
     }
   };
-  callWithException = <Ret>(
-    fnId: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exception: Exception | null,
-  ): ptr<Internal.T<Ret>> => {
-    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    try {
-      return this.exports.SKIP_callWithException(
-        fnId,
-        exception ? exception.id : 0,
-      );
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      throw exn;
-    }
-  };
   getBytesFromBuffer = (dataPtr: ptr<Internal.T<any>>, length: int) => {
     return new Uint8ClampedArray(this.exports.memory.buffer, dataPtr, length);
   };
@@ -612,98 +653,95 @@ export class Utils {
       throw this.unwrapWasmException(exn);
     }
   };
-  etry = <Ret>(
-    f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-  ): ptr<Internal.T<Ret>> => {
-    const prevException = this.exception;
-    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    let err: Error | null = null;
-    try {
-      return this.call(f);
-    } catch (exn: any) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      if (this.exception && this.exception != exn) exn.cause = this.exception;
-      err = exn as Error;
-      this.exception = err;
-      let exception: Exception | null = null;
-      if (!(err instanceof SkError)) {
-        exception = new Exception(err, this.state);
-      }
-      return this.callWithException(exn_handler, exception);
-    } finally {
-      if (this.exception === err) {
-        this.exception = prevException;
-      }
-    }
-  };
-  ethrow = (skExc: ptr<Internal.Exception>, rethrow: boolean) => {
-    this.env.onException();
-    if (rethrow && this.exception) {
-      throw this.exception;
-    } else {
-      const skMessage =
-        skExc != 0 ? this.exports.SKIP_getExceptionMessage(skExc) : null;
-      let message =
-        skMessage != null && skMessage != 0
-          ? this.importString(skMessage)
-          : "SKStore Internal error";
-      const lines = message.split("\n");
-      if (lines[0]!.startsWith("external:")) {
-        // only "".split("") is the empty array
-        const external = lines.shift()!;
-        message = lines.join("\n");
-        const id = parseInt(external.substring(9));
-        if (this.state.exceptions.has(id)) {
-          throw this.state.exceptions.get(id)!.err;
-        } else if (message.trim() == "") {
-          message = "SKStore Internal error";
-        }
-      }
-      const err = new SkError(message);
-      if (skExc != 0) {
-        const savedStack = this.stacks.get(skExc);
-        if (savedStack) {
-          err.stack = savedStack;
-        } else if (err.stack) {
-          this.stacks.set(skExc, err.stack);
-        }
-      }
-      throw err;
-    }
-  };
-
-  replace_exn(oldex: ptr<Internal.Exception>, newex: ptr<Internal.Exception>) {
-    const stack = this.stacks.get(oldex);
-    if (stack) {
-      this.stacks.delete(oldex);
-      this.stacks.set(newex, stack);
-    }
-  }
   deleteException = (exc: int) => {
     this.state.exceptions.delete(exc);
   };
+
+  private static safeGetProp(obj: unknown, key: string): unknown {
+    if (typeof obj !== "object" || obj === null) {
+      return undefined;
+    }
+    try {
+      return (obj as Record<string, unknown>)[key];
+    } catch {
+      return undefined;
+    }
+  }
+
+  private static safeToString(val: unknown): string {
+    try {
+      return String(val);
+    } catch {
+      return "[unstringifiable value]";
+    }
+  }
+
+  private static safeIsError(val: unknown): boolean {
+    try {
+      return val instanceof Error;
+    } catch {
+      return false;
+    }
+  }
+
+  private static formatSingleJsError(err: unknown): string {
+    const msg = Utils.safeGetProp(err, "message");
+    if (typeof msg === "string") {
+      return msg;
+    }
+    return Utils.safeToString(err);
+  }
+
+  private static formatWasmStack(
+    name: string,
+    message: string,
+    wasmStack: string,
+  ): string | null {
+    const lines = wasmStack.split("\n");
+    const firstFrame = lines.findIndex(
+      (line) =>
+        /^\s+at\s/.test(line) ||
+        /^[^@\s]*@(?:\[(?:native|wasm) code\]|.+:(?:\d+(?::\d+)?|0x[0-9a-f]+))\s*$/i.test(
+          line,
+        ),
+    );
+    if (firstFrame < 0) {
+      return null;
+    }
+    return `${name}: ${message}\n${lines.slice(firstFrame).join("\n")}`;
+  }
 
   getExceptionMessage = (exc: int): string => {
     const entry = this.state.exceptions.get(exc);
     if (!entry) {
       return "Unknown";
     }
-    const err: unknown = entry.err;
-    if (err instanceof Error) {
-      return err.message;
+    const parts: string[] = [Utils.formatSingleJsError(entry.err)];
+    const seen = new Set<unknown>([entry.err]);
+    let cur: unknown = entry.err;
+    let depth = 0;
+    while (typeof cur === "object" && cur !== null && depth < 32) {
+      const cause = Utils.safeGetProp(cur, "cause");
+      if (cause === undefined || cause === null) {
+        break;
+      }
+      if (seen.has(cause)) {
+        parts.push("Caused by: ... (cyclic cause)");
+        break;
+      }
+      seen.add(cause);
+      const causeName = Utils.safeIsError(cause)
+        ? Utils.safeGetProp(cause, "name")
+        : undefined;
+      const name =
+        typeof causeName === "string" && causeName.length > 0
+          ? `${causeName}: `
+          : "";
+      parts.push(`Caused by: ${name}${Utils.formatSingleJsError(cause)}`);
+      cur = cause;
+      depth++;
     }
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "message" in err &&
-      typeof (err as { message: unknown }).message === "string"
-    ) {
-      return (err as { message: string }).message;
-    }
-    return String(err);
+    return parts.join("\n");
   };
 
   getExceptionStack = (exc: int): string => {
@@ -711,26 +749,39 @@ export class Utils {
     if (!entry) {
       return "";
     }
-    const err: unknown = entry.err;
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "stack" in err &&
-      typeof (err as { stack: unknown }).stack === "string"
-    ) {
-      return (err as { stack: string }).stack;
+    const parts: string[] = [];
+    const seen = new Set<unknown>();
+    let cur: unknown = entry.err;
+    let depth = 0;
+    while (cur !== undefined && cur !== null && depth < 32) {
+      if (seen.has(cur)) {
+        break;
+      }
+      seen.add(cur);
+      const stack = Utils.safeGetProp(cur, "stack");
+      if (typeof stack === "string" && stack.length > 0) {
+        parts.push(depth === 0 ? stack : `Caused by: ${stack}`);
+      }
+      const next = Utils.safeGetProp(cur, "cause");
+      if (next !== undefined && next !== null) {
+        cur = next;
+        depth++;
+      } else {
+        break;
+      }
     }
-    return "";
+    return parts.join("\n");
   };
 
   getErrorObject = (skExc: ptr<Internal.Exception>): Error => {
     if (skExc == 0) {
       return new Error("SKStore Internal error");
     }
+    this.exports.SKIP_gc_pin?.(skExc);
     let message = this.importString(
       this.exports.SKIP_getExceptionMessage(skExc),
     );
-    let errStack = this.stacks.get(skExc);
+    let errStack: string | undefined;
     const lines = message.split("\n");
     if (lines[0]!.startsWith("external:")) {
       // only "".split("") is the empty array
@@ -741,6 +792,20 @@ export class Utils {
         errStack = this.getExceptionStack(id) || undefined;
       } else if (message.trim() == "") {
         message = "SKStore Internal error";
+      }
+    } else if (this.exports.SKIP_formatExceptionChain) {
+      const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+      try {
+        const formatted = this.exports.SKIP_formatExceptionChain(skExc);
+        if (formatted != 0) {
+          message = this.importString(formatted);
+        }
+      } catch {
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        this.exports.SKIP_clearExn?.();
+        // Fall back to the already-extracted base message.
       }
     }
     const error = new Error(message);
@@ -761,34 +826,14 @@ export class Utils {
   getVersion = () => this.exports.SKIP_get_version();
   getMemoryBuffer = () => this.exports.memory.buffer;
 
-  readStdInLine = () => {
-    const lineBuffer = new Array<int>();
-    const endOfLine = 10;
-    if (this.current_stdin >= this.stdin.length) {
-      this.exports.SKIP_throw_EndOfFile();
+  readStdInBytes = (len: int): Uint8Array => {
+    if (len <= 0 || this.current_stdin >= this.stdin.length) {
+      return new Uint8Array(0);
     }
-    while (this.stdin[this.current_stdin] !== endOfLine) {
-      if (this.current_stdin >= this.stdin.length) {
-        if (lineBuffer.length == 0) {
-          this.exports.SKIP_throw_EndOfFile();
-        } else {
-          return lineBuffer;
-        }
-      }
-      lineBuffer.push(this.stdin[this.current_stdin]!); // checked by preceding if
-      this.current_stdin++;
-    }
-    this.current_stdin++;
-    return lineBuffer;
-  };
-
-  readStdInToEnd = () => {
-    const lineBuffer = new Array<int>();
-    while (this.current_stdin < this.stdin.length) {
-      lineBuffer.push(this.stdin[this.current_stdin]!); // checked by while condition
-      this.current_stdin++;
-    }
-    return lineBuffer;
+    const end = Math.min(this.current_stdin + len, this.stdin.length);
+    const slice = this.stdin.subarray(this.current_stdin, end);
+    this.current_stdin = end;
+    return slice;
   };
 
   unwrapWasmException = (exn: unknown): unknown => {
@@ -800,6 +845,7 @@ export class Utils {
         if (skExc == 0) {
           return new SkError("SKStore Internal error");
         }
+        this.exports.SKIP_gc_pin?.(skExc);
         const skMessage = this.exports.SKIP_getExceptionMessage(skExc);
         let message =
           skMessage != 0
@@ -815,10 +861,32 @@ export class Utils {
           } else if (message.trim() == "") {
             message = "SKStore Internal error";
           }
+        } else if (this.exports.SKIP_formatExceptionChain) {
+          const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+          try {
+            const formatted = this.exports.SKIP_formatExceptionChain(skExc);
+            if (formatted != 0) {
+              message = this.importString(formatted);
+            }
+          } catch {
+            if (savedGCFrame !== undefined) {
+              this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+            }
+            // Fall back to the already-extracted base message (finally clears exn).
+          }
         }
         const err = new SkError(message);
-        const savedStack = this.stacks.get(skExc);
-        if (savedStack) err.stack = savedStack;
+        const wasmStack = (exn as { stack?: string }).stack;
+        if (typeof wasmStack === "string" && wasmStack.length > 0) {
+          const formattedStack = Utils.formatWasmStack(
+            err.name,
+            message,
+            wasmStack,
+          );
+          if (formattedStack !== null) {
+            err.stack = formattedStack;
+          }
+        }
         return err;
       } finally {
         this.exports.SKIP_clearExn?.();
@@ -843,12 +911,12 @@ export class Utils {
     this.stddebug = [];
     const obsPos = this.exports.SKIP_new_Obstack();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    this.runWithGcDepth++;
+    this.wasmCallDepth++;
     try {
       // clone must be done before SKIP_destroy_Obstack
       const res = cloneIfProxy(fn());
-      if (this.runWithGcDepth === 1) {
-        this.exports.SKIP_gc_clear_pins?.();
+      if (this.wasmCallDepth === 1) {
+        this.clearGcPins(false);
       }
       this.exports.SKIP_destroy_Obstack(obsPos);
       return res;
@@ -862,13 +930,13 @@ export class Utils {
         const unwrapped = this.unwrapWasmException(ex);
         throw unwrapped;
       } finally {
-        if (this.runWithGcDepth === 1) {
-          this.exports.SKIP_gc_clear_pins?.();
+        if (this.wasmCallDepth === 1) {
+          this.clearGcPins(true);
         }
         this.exports.SKIP_destroy_Obstack(obsPos);
       }
     } finally {
-      this.runWithGcDepth--;
+      this.wasmCallDepth--;
       if (this.stddebug.length > 0) {
         console.log(this.stddebug.join(""));
       }

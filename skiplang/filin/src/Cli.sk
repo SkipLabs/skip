@@ -5,7 +5,7 @@
 module Filin;
 
 const kFilinVersion: String = "0.1.0";
-const kFilinCacheSchemaVersion: String = "filin-cache-v2";
+const kFilinCacheSchemaVersion: String = "filin-cache-v3";
 
 // Thrown when an input or option is outside filin's incremental fast path
 // and should be delegated transparently to lld / wasm-ld / ld.
@@ -499,12 +499,47 @@ fun resolveSelfExecutableRealPath(selfBin: String): ?String {
   }
 }
 
+// Quote a single argument for a GNU/lld `@response.rsp` file (matching
+// `parseResponseFileContent`). Leading `@` is also quoted so `ld.lld` /
+// `wasm-ld` do not re-expand literal arguments such as `@rpath/libfoo.dylib`.
+fun quoteResponseArg(arg: String): String {
+  if (arg.isEmpty()) return "\"\"";
+  needsQuote = arg.startsWith("@");
+  if (!needsQuote) {
+    for (c in arg.chars()) {
+      if (
+        c == ' ' ||
+        c == '\t' ||
+        c == '\n' ||
+        c == '\r' ||
+        c == '"' ||
+        c == '\'' ||
+        c == '\\'
+      ) {
+        !needsQuote = true;
+        break void
+      }
+    }
+  };
+  if (!needsQuote) return arg;
+  out = mutable Vector<Char>['"'];
+  for (c in arg.chars()) {
+    if (c == '"' || c == '\\') {
+      out.push('\\')
+    };
+    out.push(c)
+  };
+  out.push('"');
+  String::fromChars(out.toArray())
+}
+
 // Replace the current process with the fallback linker (`ld.lld` / `wasm-ld`),
-// guarding against self-exec loops and stripping filin-only flags from the
-// expanded argument list.
+// guarding against self-exec loops and stripping filin-only flags (including
+// flags nested inside `@response.rsp` files without flattening large link
+// commands into `argv` where they could exceed `ARG_MAX` / `E2BIG`).
 fun execFallbackLinker(
   fmt: TargetFormat,
-  expandedArgs: Array<String>,
+  rawArgs: Array<String>,
   reason: String,
   verbose: Bool,
   selfBin: String = "filin",
@@ -525,9 +560,89 @@ fun execFallbackLinker(
     print_error(`filin: delegating to ${linkerBin} (${reason})\n`)
   };
   Environ.set_var("FILIN_IN_FALLBACK", "1");
-  cleanArgs = stripFilinOnlyArgs(expandedArgs);
-  execArgs = Array[linkerBin].concat(cleanArgs);
-  Posix.execvp(execArgs)
+
+  hasRsp = rawArgs.any(a -> {
+    if (a.startsWith("@") && a.length() > 1) {
+      p = a.stripPrefix("@");
+      FileSystem.exists(p) && !FileSystem.isDirectory(p)
+    } else {
+      false
+    }
+  });
+  (expandedOk, flatArgs) = try {
+    (true, expandResponseArgs(rawArgs))
+  } catch {
+  | exn ->
+    print_error(
+      `filin: warning: failed to expand response file during fallback (${exn.getMessage()})\n`,
+    );
+    (false, rawArgs)
+  };
+  cleanFlat = stripFilinOnlyArgs(flatArgs);
+  cleanRaw = stripFilinOnlyArgs(rawArgs);
+  // If `@rsp` files were present and none contained filin-only flags, keep the
+  // original `@rsp` arguments verbatim (avoids temp files and E2BIG).
+  if (hasRsp && expandedOk && cleanFlat == flatArgs) {
+    Posix.execvp(Array[linkerBin].concat(cleanRaw))
+  };
+  totalBytes = cleanFlat.foldl((acc, s) -> acc + s.length() + 1, 0);
+  if ((hasRsp && expandedOk) || totalBytes > 65536) {
+    tmpDir = Environ.varOpt("TMPDIR") match {
+    | Some(d) if (!d.isEmpty()) -> d
+    | _ -> "/tmp"
+    };
+    rspPath = Path.join(tmpDir, `filin-fallback-${Ksuid::create()}.rsp`);
+    content = cleanFlat.map(quoteResponseArg).join("\n") + "\n";
+    wroteRsp = try {
+      file = IO.File::open(
+        rspPath,
+        IO.OpenOptions{
+          write => true,
+          create => true,
+          create_new => true,
+          mode => 0o600,
+        },
+      );
+      if (file.fileno < 0) {
+        false
+      } else {
+        writeRes = file.write_all(content.bytes());
+        file.close();
+        writeRes match {
+        | Success(_) -> true
+        | Failure(_) ->
+          _ = System.subprocess(Array["rm", "-f", "--", rspPath]);
+          false
+        }
+      }
+    } catch {
+    | _ ->
+      _ = System.subprocess(Array["rm", "-f", "--", rspPath]);
+      false
+    };
+    if (wroteRsp) {
+      Posix.Popen::create{args => Array[linkerBin, `@${rspPath}`]} match {
+      | Success(proc) ->
+        status = proc.wait();
+        _ = System.subprocess(Array["rm", "-f", "--", rspPath]);
+        status match {
+        | Posix.WExited(code) -> skipExit(code)
+        | Posix.WSignaled(sig) -> skipExit(128 + sig)
+        | Posix.WStopped(sig) -> skipExit(128 + sig)
+        }
+      | Failure(err) ->
+        _ = System.subprocess(Array["rm", "-f", "--", rspPath]);
+        print_error(
+          `filin: warning: failed to spawn ${linkerBin} (${err}); retrying direct exec\n`,
+        )
+      }
+    } else {
+      print_error(
+        `filin: warning: failed to write fallback response file '${rspPath}'; retrying direct exec\n`,
+      )
+    }
+  };
+  Posix.execvp(Array[linkerBin].concat(cleanFlat))
 }
 
 /*****************************************************************************/

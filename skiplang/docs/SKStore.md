@@ -30,10 +30,11 @@ Read these before writing any SKStore pipeline:
 
 ### `DirName`, `Key`, `File`, Multi-Value & Tombstone Semantics
 
-- **`DirName`** (`Path.sk`): created with `SKStore.DirName::create("/my/dir/")`.
-  - **Must start and end with `/`**; non-empty segments matching `[0-9-]+` or `[a-zA-Z_-][a-zA-Z0-9_-]*`. Automatically lowercased. Invalid names throw.
-  - Extend paths with `dirName.sub("child")` (validates and appends `"child/"`).
-  - Note: `DirName.compare` orders by cached 64-bit hash (fast $O(1)$) with `dirName` string tie-breaking on collision, not lexicographically.
+- **`DirId`, `DirName` & `DirMeta`** (`Path.sk`, `Context.sk`):
+  - **`DirId`** (`value class DirId(hi: UInt64, lo: UInt64)`): deterministic 128-bit `XXH3` directory identifier (125 bits of hash entropy + low 3 bits of `lo` encoding terminal dependency sub-roles `Data`, `Tag`, `Size`, `Files`, `Filters`) used internally across `Path` (`path.dirId()`, replacing `Path.dirName`; resolve via `path.resolveDirName(ctx)` or `ctx.resolveDirName(id)`), `Dirs` (`DMap<DirId, Dir>`), `Deps` (two-level `SortedMap<DirId, SortedMap<Path, DependencyReaders>>` and two-level `SortedMap<DirId, SortedMap<Key, SortedMap<Int, Array<ReadFilter>>>>`), `FixedDir`, `FilteredReadKey`, and `oneShot` read sets. Terminal role transitions (`.tag()` / `.size()` / `.files()` / `.filters()`, requiring `kRoleData`) and `.base()` normalization are bitwise ops with zero allocation. `.aggr()` and `.next()` are ordinary `kRoleData` subdirectories (`.sub_no_validate("aggr" | "next")`), not role bits.
+  - **`DirName`**: created with `SKStore.DirName::create("/my/dir/")` (must start and end with `/`, segments matching `[0-9-]+` or `[a-zA-Z_-][a-zA-Z0-9_-]*`, lowercased; extend via `dirName.sub("child")`), or without inventing a path via `DirName::derived(parent, opTag, salt?)`, `DirName::derivedKey(parent, opTag, key)`, `DirName::fresh()` (process-local on Wasm32; prefer `ctx.freshDirId()` for persisted Wasm32 contexts), or `DirName::fromId(id)`. Backed by `DirId`; `compare` orders by 128-bit `DirId` (not lexicographically). Named paths fold normalized segments from a root via `DirId.sub`, so `DirName::create("/a/").sub("b")`, `DirName::create("/a/b/")`, and `DirName::fromId(a.id).sub("b")` are substitutive (`==`). Canonical paths are tracked strictly separately from display labels (`DirMeta`), so `.sub()` on any nameless directory always derives from `this.id`.
+  - **`DirMeta(label: ?String, description: ?String)`**: out-of-band human labels/descriptions stored on `Context` (`setDirMeta`, `getDirMeta`, `describeDir`, `describeDirId`, cleaned up on `removeDir` and `dropDir`), never touched on read/invalidation hot paths.
+  - **Nameless directory helpers**: `ctx.createInput(..., label?, description?)`, `ctx.createNamedInput(..., path, ..., description?)`, `handle.mapUnnamed(..., opKey?, label?, description?)`, `handle.mapReduceUnnamed(..., opKey?, label?, description?)`, `handle.filterUnnamed(..., opKey?, label?, description?)`, and `LHandle::createUnnamed(..., opKey?, label?, description?)`. Omitting `opKey` allocates a unique `ctx.freshDirId()` (suitable for top-level / one-time pipeline construction; do not omit `opKey` inside a reactive mapper if you expect directory reuse across re-executions). Supplying `opKey => Some("...")` derives a deterministic build-stable `DirId::derivedKey` (scoped by the parent handle on `EHandle.*Unnamed`, and in the global `/lazy/` namespace on `LHandle::createUnnamed` — callers must choose globally unique `opKey`s for `LHandle::createUnnamed`).
 - **`Key`** (`base class SKStore.Key uses Orderable, Show`):
   - Every concrete subclass inherits `MyKey::keyType` (used when constructing typed handles).
   - Built-ins: `SKStore.IID(value: Int)`, `SKStore.SID(value: String)` (`SID::create`), `SKStore.UnitID::singleton`, `SKStore.DirName`.
@@ -54,6 +55,9 @@ Always use typed `Handle` subclasses rather than untyped `Dir`:
 | --- | --- | --- |
 | `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, `getArrayFilter`, and `FeedHandle` observation. |
 | `FeedHandle<K, V>` | `FeedHandle::create(ctx, feedName, target)` | Versioned observation port & bounded delta journal over an `EagerDir` (`changesAfter` -> `FeedDelta` / `FeedReset`, `rebind`, durable `watermarks`, `FeedDispatcher`). |
+| `MountHandle<K, V>` | `MountHandle::mount(targetCtx, mountName, sourceCtx, sourceFeed)` | Zero-copy read-only mount of another `Context`'s `FeedDir`: supports direct reads AND pushed reactive pipelines (`map`, `mapReduce`, `filter`) updated in `O(\|delta\|)` via `sync(...)`. |
+| `LazyMountHandle<K, V>` | `LazyMountHandle::mount(targetCtx, mountName, sourceCtx, sourceDir, ...)` | Zero-copy cross-`Context` mount of a producer `TLazyDir` (`LHandle`) with optional local `TLazyDir` overlay on miss (`sync`, `rebindSource`, `detach`, `unmount`, `unsafePeek`, `mergePureOverlay`). |
+| `ContextDir<K>` | `ContextDir::create(parentCtx, dirName, keyType)` | First-class directory of isolated child `Context`s with key-level native parallelism (`updateKeysParallel`), zero-copy `mountFeed`/`mountLazy`, `O(\|changedChildren\|)` `mapFeeds`, and `O(1)` teardown (`remove`). |
 | `LHandle<K, +V>` | `SKStore.LHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Pull-based demand cache with automatic invalidation. Supports recursion via `self`. Auto-evicts keys unread for >10 ticks (`lazyCapacity = 10`) unless `collect => false`. |
 | `MHandle<K, +V>` | `SKStore.MHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Memoizing lazy cache (`compareOnUpdate => true`). Lazy on first read; on dependency change, **eagerly recomputes** live cached entries during `update()` and cuts off downstream invalidation when `equalFileArrays(old, new)`. |
 
@@ -99,13 +103,21 @@ Key subtleties:
 | Need | Best Primitive | Incremental Cost |
 | --- | --- | --- |
 | Per-key transform, join via point lookup, inverted index | `EHandle.map` / `EHandle::multiMap` | $O(1)$ per dirty key + write-equality cutoff |
+| Single-pass fan-out into 2+ typed output dirs with independent invalidation | `EHandle.mapToDirs` / `mapToDirs2` / `mapToDirs3` | $O(1)$ per dirty key; shared `reads`/`newDirs` on primary + per-output write-equality cutoff |
 | Aggregation across many sources onto one output key (count, sum, min, max, grouping) | `EHandle.mapReduce` / `EHandle::multiMapReduce` | $O(\|\text{old}\| + \|\text{new}\|)$ delta via `EReducer.update` |
 | Interval query over ordered keys (`lo <= k <= hi`) | `EHandle.map(..., rangeOpt => Some(Array[KeyRange::create(lo, hi)]))` | Writes outside range don't schedule the child arrow |
 | Reactive top-K / `LIMIT N` over ordered keys | `EHandle.filter(..., capacity, ...)` | $O(1)$ no-op if changed key > current K-th key; $O(K)$ otherwise (do NOT use without a real capacity limit) |
-| CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on worker arenas (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
+| CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on a lazy bounded global thread pool with dynamic work stealing and nested parallelism up to depth 8 (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
 | Incremental graph reachability, bipartite joins, or monotone boolean fixpoints | `FixpointDir::create` / `FixpointDir::createWithJoinPayload` / `FixpointDir::createBool` | DRed (Delete-and-Rederive) / level-stratified incremental fixpoint: recomputes only affected subgraph on edits |
+
+### `mapToDirs` / `mapToDirs2` / `mapToDirs3` (Multi-Output Fan-Out)
+
+Use `EHandle.mapToDirs2`, `mapToDirs3`, or the general `mapToDirs` when a single per-key computation naturally produces multiple distinct outputs (for example, splitting parsed metadata and body into separate directories) and downstream consumers should only invalidate when their own output changes:
+
+- **Primary vs. co-dirs**: output index `0` is the **primary** directory; outputs `1..N-1` are **co-dirs** (`parents` empty, `coDirOwner = Some(primaryName)`). The primary owns the single parent arrow and records dynamic `reads` and `newDirs` once per source key, while each output maintains its own `old[path]` key set, write-equality cutoff, and tombstones independently.
+- **Lifecycle & reuse**: `dirNames` must contain at least 2 distinct names none of which collides with `parentName` or its `mapToDirs` group; `rangeOpt` ranges are normalized (sorted and merged when overlapping). Deleting the primary (`removeDir`) cascades to all its co-dirs, and deleting or overwriting a co-dir cascades through its `coDirOwner` so no primary ever holds a dangling co-dir reference. Under `CRIfMatch` and `CRAlways`, the group is reused only when the full `coDirs` list matches in order and no member is excluded by `CRAlways(except)`.
 
 ### `mapReduce` & `EReducer`
 
@@ -227,7 +239,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 ### Running & Updating a `Context`
 
 - **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}` and runs callback).
-- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$.
+- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$. Use `SKStore.runWithGcState(initCtx, initState, (ctx, state) ~> (nextState, op))` to carry ephemeral process-local frozen state across `CContinue` steps without persisting it in `context.globals`.
 - **Single-shot exclusive transaction**: `SKStore.runLocked` or `SKStore.runWithResult<T>` (commits on `Success`, rolls back on `Failure`).
 - **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary obstack allocations between phases.
 - **Read-only snapshot**: `SKStore.withContext(ctx -> ...)`; throwaway speculative clone: `SKStore.withForkedContext(ctx, forked ~> ...)`.
@@ -263,13 +275,14 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 
 ### Obstack Regions, Compact Storage & Large-Graph Tuning
 
-- **Inner obstack regions**: `EagerDir.map` already wraps row loops in `withRegionFold`. If a *single* mapper invocation performs heavy multi-step scratch work, wrap inner steps in `SKStore.withRegionValue(() ~> ...)`, `SKStore.withRegionVoid(() ~> ...)`, or `SKStore.withRegionPipeline(init, step)`. For multi-step loops that mutate a `Context` across iterations, `SKStore.withCollectedRegion(context, initial, (ctx, state) ~> (nextState, ?result))` reclaims dead pages in place after each step (`SKIP_collect_Obstack_with_value`) without copying the live context into the parent region until completion. Never let values allocated inside `withRegionLoop(() -> ?T)` escape into outer `mutable` containers (they dangle after region teardown).
+- **Inner GC / region scopes**: the hybrid generational GC is always enabled, so fine-grained row loops rely on the generational copying nursery directly (no manual `withRegionFold` or `withRegionValue` wrappers — those legacy compatibility shims live in `DeprecatedRegions.sk` marked `@deprecated` with migration notes for external callers). If a *single* pure helper performs heavy multi-megabyte transient scratch work, annotate it with `@gc` (or wrap void/pipeline work in `SKStore.withRegionVoid(() ~> ...)` / `SKStore.withRegionPipeline(init, step)`). For multi-step loops that mutate a `Context` across iterations, `SKStore.withCollectedRegion(context, initial, (ctx, state) ~> (nextState, ?result))` reclaims dead scratch after each step without committing mutations until completion. Never let values allocated inside `withRegionLoop(() -> ?T)` escape into outer `mutable` containers (they dangle after region teardown).
 - **Compact fixed storage** (`FixedDir.sk`): at init and `purge()`, SKStore automatically selects `SingletonFixedDir` (flat `Array<(Key, File)>`) and `IdentityFSMImpl` (`Array<Key>`) when every row emits 1 value, forwards the input key unchanged, and has no side reads/subdirs.
 - **High-fanout tuning flags** (set at `Context::create` time or via env vars — not retroactive on existing persisted DBs):
   - `SKSTORE_COMPACT_READERS=1` — flat array for `<= 8` readers per path.
   - `SKSTORE_BLOCK_READERS=1` — 64-entry sorted blocks for `> 8` readers.
   - `SKSTORE_CANONICAL_READ_PATHS=1` — deduplicates retained `Path` keys in `deps`.
   - `SKSTORE_DELTA_LAZY_RETENTION=1` — avoids full-map merge during lazy retention updates on large lazy dirs.
+  - `SKSTORE_WORKERS=<N>` — hard cap (`1..64`) on the lazy global `parallelMap` / `ContextDir.updateKeysParallel` worker thread pool (default `min(nproc, 8)` when `workers == 0`; initialized lazily on first parallel call so `Runtime.openPersistentHeap` sees a single-threaded process).
 
 ---
 

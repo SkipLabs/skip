@@ -18,7 +18,6 @@ SKARGO_ONE_SHOT?=
 skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 SKDB_WASM=sql/target/wasm32-unknown-unknown/$(SKARGO_PROFILE)/skdb.wasm
 SKDB_BIN=sql/target/host/$(SKARGO_PROFILE)/skdb
-SDKMAN_DIR?=$(HOME)/.sdkman
 # `**` is not a make globstar (`src/**/*.sk` would match one level only),
 # so enumerate the prelude sources explicitly (#1494).
 PRELUDE_SRCS=$(shell find skiplang/prelude/src -name '*.sk')
@@ -61,9 +60,6 @@ sql/target/wasm32-unknown-unknown/dev/skdb.wasm: sql/src/* $(SKDB_CROSS_SRCS)
 
 sql/target/wasm32-unknown-unknown/release/skdb.wasm: sql/src/* $(SKDB_CROSS_SRCS)
 	cd sql && skargo build --jobs $(SKARGO_JOBS) --release --target wasm32-unknown-unknown --bin skdb
-
-$(SDKMAN_DIR):
-	cd $(dir $(SDKMAN_DIR)) && sh -c 'wget -q -O- "https://get.sdkman.io?rcupdate=false" | bash'
 
 ################################################################################
 # skdb native binary
@@ -225,6 +221,13 @@ test-soak-priv: build/skdb build/init.sql npm
 .PHONY: test-soak
 test-soak:
 	$(MAKE) SKARGO_PROFILE=release test-soak-priv
+
+.PHONY: test-mem-stress
+test-mem-stress:
+	@$(MAKE) -C skipruntime-ts libskipruntime build-examples
+	LD_LIBRARY_PATH=$(CURDIR)/build/skipruntime:$$LD_LIBRARY_PATH \
+	SKIP_PLATFORM=native \
+	node $(CURDIR)/skipruntime-ts/examples/dist/stress-tests/gc-stress.js $(ARGS)
 
 # run targets
 

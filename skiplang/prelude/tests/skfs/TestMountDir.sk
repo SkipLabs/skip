@@ -1,0 +1,2032 @@
+/*****************************************************************************/
+/* Unit tests for MountDir (zero-copy cross-Context mount) & Contexts.named. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testMountDirReadsAndReactivePipelines(): void {
+  // Producer Context A
+  ctxA = SKStore.Context::mcreate{};
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a/src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/a/feeds/src/"),
+    srcA,
+    10,
+  );
+  ctxA.update();
+
+  // Consumer Context B mounts feedA with zero copying and builds BOTH:
+  // (a) direct reader `directReader` via `mount.get(ctx, k)`
+  // (b) pushed reactive `map` (`doubled`)
+  // (c) pushed reactive `mapReduce` (`sumDir`)
+  // (d) ranged `map` (`ranged` covering only keys [1, 2])
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/b/mounted_a/"),
+    ctxA,
+    feedA,
+  );
+
+  // Verify initial direct reads & size/isEmpty.
+  T.expectEq(3, mountB.size(ctxB));
+  T.expectEq(false, mountB.isEmpty(ctxB));
+  T.expectEq(Some(SKStore.IntFile(20)), mountB.maybeGet(ctxB, SKStore.IID(2)));
+
+  // Build reactive pipelines directly on top of `mountB`!
+  doubled = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/doubled/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  sumDir = mountB.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/sum/"),
+    (_ctx, writer, _k, vs) ~> writer.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  ranged = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/ranged/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value + 1)),
+    Some(Array[SKStore.KeyRange::create(SKStore.IID(1), SKStore.IID(2))]),
+  );
+  // Direct-read dependent mapper (reads key 2 via `mountB.maybeGet`).
+  triggerB = ctxB.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/b/trigger/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  readerDir = triggerB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/reader/"),
+    (ctx, writer, k, _) ~> {
+      v = mountB.maybeGet(ctx, SKStore.IID(2)).map(x -> x.value).default(-1);
+      writer.set(k, SKStore.IntFile(v))
+    },
+  );
+  ctxB.update();
+
+  T.expectEq(Some(SKStore.IntFile(20)), doubled.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(40)), doubled.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(
+    Some(SKStore.IntFile(60)),
+    sumDir.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  T.expectEq(Some(SKStore.IntFile(11)), ranged.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(3)));
+  T.expectEq(
+    Some(SKStore.IntFile(20)),
+    readerDir.maybeGet(ctxB, SKStore.IID(0)),
+  );
+
+  // Sync with no changes in A is a fast no-op.
+  T.expectEq(false, mountB.sync(ctxB, ctxA));
+
+  // Mutate A: update key 2 (20 -> 25), delete key 1, insert key 4 (40).
+  srcA.writeArray(ctxA, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  srcA.writeArray(ctxA, SKStore.IID(1), Array[]);
+  srcA.writeArray(ctxA, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  ctxA.update();
+
+  // Sync B incrementally (O(|delta|))!
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  T.expectEq(None(), doubled.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(50)), doubled.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(60)), doubled.maybeGet(ctxB, SKStore.IID(3)));
+  T.expectEq(Some(SKStore.IntFile(80)), doubled.maybeGet(ctxB, SKStore.IID(4)));
+  // Sum: 25 + 30 + 40 = 95
+  T.expectEq(
+    Some(SKStore.IntFile(95)),
+    sumDir.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  // Ranged [1, 2]: key 1 deleted, key 2 = 26, key 4 ignored
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(26)), ranged.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(4)));
+  // Direct reader invalidated automatically on key 2!
+  T.expectEq(
+    Some(SKStore.IntFile(25)),
+    readerDir.maybeGet(ctxB, SKStore.IID(0)),
+  );
+}
+
+@test
+fun testMountDirResetRebindReadOnlyGuardAndChain(): void {
+  // 3-context chain: A -> B -> C, plus FeedReset via rebind & read-only guard.
+  ctxA = SKStore.Context::mcreate{};
+  dirA1 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a1/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(5)),
+      (SKStore.IID(2), SKStore.IntFile(7)),
+    ],
+  );
+  dirA2 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a2/"),
+    Array[
+      (SKStore.IID(2), SKStore.IntFile(100)),
+      (SKStore.IID(9), SKStore.IntFile(200)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/a/feed/"),
+    dirA1,
+  );
+  ctxA.update();
+
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/b/from_a/"),
+    ctxA,
+    feedA,
+  );
+  // Re-export B's derived map via feedB into C!
+  plusOneB = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/plus1/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  feedB = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/b/feed/"),
+    plusOneB,
+  );
+  ctxB.update();
+
+  ctxC = SKStore.Context::mcreate{};
+  mountC = SKStore.MountHandle::mount(
+    ctxC,
+    SKStore.DirName::create("/c/from_b/"),
+    ctxB,
+    feedB,
+  );
+  ctxC.update();
+  T.expectEq(Some(SKStore.IntFile(6)), mountC.maybeGet(ctxC, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(8)), mountC.maybeGet(ctxC, SKStore.IID(2)));
+
+  // Read-only guard: writing to mounted dir or calling unsafeGetDataIterWithoutTombs
+  // in B must fail with InvariantViolation.
+  failedWrite = false;
+  try {
+    ctxB
+      .unsafeGetEagerDir(mountB.dirName)
+      .unsafeWriteArray(ctxB, SKStore.IID(1), Array[SKStore.IntFile(999)])
+  } catch {
+  | InvariantViolation _ -> !failedWrite = true
+  | exn -> throw exn
+  };
+  T.expectEq(true, failedWrite);
+
+  failedIter = false;
+  try {
+    _ = ctxB
+      .unsafeGetEagerDir(mountB.dirName)
+      .unsafeGetDataIterWithoutTombs(SKStore.IID(1))
+      .next()
+  } catch {
+  | InvariantViolation _ -> !failedIter = true
+  | exn -> throw exn
+  };
+  T.expectEq(true, failedIter);
+
+  // Rebind feedA from dirA1 -> dirA2 (triggers FeedReset in B -> delta in C!).
+  feedA.rebind(ctxA, dirA2);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(true, mountC.sync(ctxC, ctxB));
+  ctxC.update();
+
+  T.expectEq(None(), mountC.maybeGet(ctxC, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(101)), mountC.maybeGet(ctxC, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(201)), mountC.maybeGet(ctxC, SKStore.IID(9)));
+
+  // Unmount cleanly removes mount metadata and directory.
+  T.expectTrue(mountC.unmount(ctxC));
+  T.expectFalse(mountC.unmount(ctxC));
+  T.expectEq(true, ctxC.maybeGetMount(mountC.dirName).isNone());
+  T.expectEq(true, ctxC.unsafeMaybeGetDir(mountC.dirName).isNone());
+}
+
+@test
+fun testNamedContextsRegistryWithMountDir(): void {
+  // Initialize global `Contexts` if needed (avoid clobbering existing state).
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+
+  srcName = SKStore.DirName::create("/pkg_std/exports/");
+  feedName = SKStore.DirName::create("/pkg_std/feeds/exports/");
+  mountName = SKStore.DirName::create("/pkg_app/mounts/std/");
+  outName = SKStore.DirName::create("/pkg_app/out/");
+  srcHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+  );
+  feedHdl = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedName,
+  );
+  mountHdl = SKStore.MountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    mountName,
+  );
+  outHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    outName,
+  );
+
+  // Create producer context "std".
+  stdCtx = SKStore.Context::mcreate{};
+  s = stdCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  _ = SKStore.FeedHandle::create(stdCtx, feedName, s, 10);
+  stdCtx.update();
+  SKStore.registerNamedContext("std", stdCtx.clone());
+
+  // Create consumer context "app" mounting "std"'s feed with zero copy while
+  // pinning "std"'s backing `Contexts` root via `withNamedContext`.
+  SKStore.withNamedContext("std", stdSnapOpt -> {
+    stdSnap1 = stdSnapOpt.fromSome();
+    appCtx = SKStore.Context::mcreate{};
+    m = SKStore.MountHandle::mount(appCtx, mountName, stdSnap1, feedHdl);
+    _ = m.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      appCtx,
+      outName,
+      (_ctx, writer, k, vs) ~>
+        writer.set(k, SKStore.IntFile(vs.first.value * 10))
+      ,
+    );
+    appCtx.update();
+    SKStore.registerNamedContext("app", appCtx.clone());
+  });
+
+  T.expectEq(
+    Some(SKStore.IntFile(420)),
+    SKStore.runNamedContext("app", ctx -> outHdl.maybeGet(ctx, SKStore.IID(1))),
+  );
+
+  // Update "std" independently, then sync "app" using `runNamedContextWithView`
+  // so `"std"` stays pinned in the same `Contexts` root until after commit!
+  SKStore.runNamedContext("std", ctx -> {
+    srcHdl.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+    ctx.update();
+  });
+  synced = SKStore.runNamedContextWithView("app", (ctx, view) -> {
+    changed = mountHdl.sync(ctx, view.get("std"));
+    ctx.update();
+    changed
+  });
+  T.expectEq(true, synced);
+  T.expectEq(
+    Some(SKStore.IntFile(550)),
+    SKStore.runNamedContext("app", ctx -> outHdl.maybeGet(ctx, SKStore.IID(1))),
+  );
+
+  SKStore.removeNamedContext("app");
+  SKStore.removeNamedContext("std");
+  T.expectEq(true, SKStore.withNamedContext("app", opt -> opt.isNone()));
+  T.expectEq(true, SKStore.withNamedContext("std", opt -> opt.isNone()));
+}
+
+@test
+fun testMountDirIncrementalLazyMHandleFilterAndReadFilter(): void {
+  // Producer Context A with 50 keys: key i -> i * 10
+  ctxA = SKStore.Context::mcreate{};
+  initRows = Array::fillBy(50, i -> (SKStore.IID(i), SKStore.IntFile(i * 10)));
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inc_a/src/"),
+    initRows,
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/inc_a/feeds/src/"),
+    srcA,
+    20,
+  );
+  ctxA.update();
+
+  // Consumer Context B mounts feedA and wires:
+  // - doubled map (with a FeedDir on it to verify ONLY modified keys change)
+  // - LazyDir reading mountB.get(ctx, k)
+  // - MHandle computing (mountB.get(ctx, k).value / 100) -> cuts off changes within same century
+  // - getArrayFilter reader projecting (v.value % 2) -> cuts off same-parity changes
+  // - reactive top-3 filter (capacity = 3)
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/inc_b/mount/"),
+    ctxA,
+    feedA,
+  );
+  doubled = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/doubled/"),
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  doubledFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/doubled/"),
+    doubled,
+    10,
+  );
+  lazyB = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/lazy/"),
+    (ctx, _self, k) ~> Array[SKStore.IntFile(mountB.get(ctx, k).value + 5)],
+  );
+  memoB = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/memo/"),
+    (ctx, _self, k) ~> Array[SKStore.IntFile(mountB.get(ctx, k).value / 100)],
+  );
+  trigger = ctxB.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inc_b/trigger/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  memoOut = trigger.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/memo_out/"),
+    (ctx, w, k, _) ~> w.set(k, memoB.get(ctx, SKStore.IID(12))),
+  );
+  memoOutFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/memo_out/"),
+    memoOut,
+    10,
+  );
+  parityOut = trigger.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/parity_out/"),
+    (ctx, w, k, _) ~> {
+      arr = mountB.getArrayFilter(ctx, SKStore.IID(7), v ~>
+        SKStore.IntFile(v.value % 2)
+      );
+      if (!arr.isEmpty()) w.set(k, arr[0])
+    },
+  );
+  parityFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/parity/"),
+    parityOut,
+    10,
+  );
+  top3 = mountB.filter(
+    ctxB,
+    SKStore.DirName::create("/inc_b/top3/"),
+    3,
+    (_ctx, _k, _v) ~> true,
+    _v ~> 1,
+    (v, _n) ~> v,
+  );
+  ctxB.update();
+
+  // Warm LazyDir on keys 5 and 20
+  T.expectEq(SKStore.IntFile(55), lazyB.get(ctxB, SKStore.IID(5)));
+  T.expectEq(SKStore.IntFile(205), lazyB.get(ctxB, SKStore.IID(20)));
+  T.expectEq(Some(SKStore.IntFile(1)), memoOut.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(
+    Some(SKStore.IntFile(0)),
+    parityOut.maybeGet(ctxB, SKStore.IID(0)),
+  );
+  // Top-3 smallest keys are 0, 1, 2
+  T.expectEq(3, top3.size(ctxB));
+  T.expectEq(Some(SKStore.IntFile(0)), top3.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(Some(SKStore.IntFile(20)), top3.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(None(), top3.maybeGet(ctxB, SKStore.IID(3)));
+
+  // Edit ONLY 3 keys in A:
+  // - key 5: 50 -> 500 (invalidates lazy[5], doubled[5])
+  // - key 12: 120 -> 199 (same century 1 -> MHandle cuts off memoOut!)
+  // - key 7: 70 -> 72 (same parity 0 -> getArrayFilter cuts off parityOut!)
+  tB1 = ctxB.getTick();
+  srcA.writeArray(ctxA, SKStore.IID(5), Array[SKStore.IntFile(500)]);
+  srcA.writeArray(ctxA, SKStore.IID(12), Array[SKStore.IntFile(199)]);
+  srcA.writeArray(ctxA, SKStore.IID(7), Array[SKStore.IntFile(72)]);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  // Verify O(|delta|): doubledFeed reports ONLY keys {5, 7, 12} out of 50!
+  doubledFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.IID(5), SKStore.IID(7), SKStore.IID(12)],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on doubled")
+  };
+  // LazyDir reflects updated key 5 while untouched key 20 stays valid
+  T.expectEq(SKStore.IntFile(505), lazyB.get(ctxB, SKStore.IID(5)));
+  T.expectEq(SKStore.IntFile(205), lazyB.get(ctxB, SKStore.IID(20)));
+  // MHandle cut off propagation (century still 1)
+  memoOutFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array<SKStore.IID>[], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on memoOut")
+  };
+  // getArrayFilter cut off propagation (parity still 0)
+  parityFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array<SKStore.IID>[], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on parity")
+  };
+
+  // Now cross century on key 12 (199 -> 205), flip parity on key 7 (72 -> 73),
+  // and delete key 0 so top-3 shifts to {1, 2, 3}!
+  tB2 = ctxB.getTick();
+  srcA.writeArray(ctxA, SKStore.IID(12), Array[SKStore.IntFile(205)]);
+  srcA.writeArray(ctxA, SKStore.IID(7), Array[SKStore.IntFile(73)]);
+  srcA.writeArray(ctxA, SKStore.IID(0), Array[]);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  T.expectEq(Some(SKStore.IntFile(2)), memoOut.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(
+    Some(SKStore.IntFile(1)),
+    parityOut.maybeGet(ctxB, SKStore.IID(0)),
+  );
+  T.expectEq(None(), top3.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(Some(SKStore.IntFile(30)), top3.maybeGet(ctxB, SKStore.IID(3)));
+  memoOutFeed.changesAfter(ctxB, tB2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.IID(0)], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on memoOut")
+  };
+  parityFeed.changesAfter(ctxB, tB2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.IID(0)], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on parity")
+  };
+}
+
+@test
+fun testMountDirOverflowResetTargetRemovedAndFeedOnMount(): void {
+  // Small maxJournalKeys = 3 so writing 5 keys forces FeedReset!
+  ctxA = SKStore.Context::mcreate{};
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_a/src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/ov_a/feed/"),
+    srcA,
+    1,
+    3,
+  );
+  ctxA.update();
+
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/ov_b/mount/"),
+    ctxA,
+    feedA,
+  );
+  // Attach a FeedDir directly onto `mountB` to test re-publishing a mount!
+  mountFeedName = SKStore.FeedDir::bindForTarget(ctxB, mountB.dirName, 10);
+  sumB = mountB.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/ov_b/sum/"),
+    (_ctx, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  ctxB.update();
+  T.expectEq(
+    Some(SKStore.IntFile(30)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+
+  // Trigger overflow in A (> 3 keys across 2 ticks without syncing B)
+  srcA.writeArray(ctxA, SKStore.IID(1), Array[]);
+  srcA.writeArray(ctxA, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  ctxA.update();
+  srcA.writeArray(ctxA, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  srcA.writeArray(ctxA, SKStore.IID(5), Array[SKStore.IntFile(50)]);
+  ctxA.update();
+
+  // Sync B handles FeedReset cleanly and notifies feed attached directly to mountB!
+  tMount = ctxB.getTick();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  // Remaining keys in A: 2(20), 3(30), 4(40), 5(50) -> sum = 140
+  T.expectEq(
+    Some(SKStore.IntFile(140)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  T.expectEq(true, ctxB.getChangedFeeds().contains(mountFeedName));
+  (isR, ch) = ctxB.feedChangesAfter(mountB.dirName, tMount);
+  T.expectEq(false, isR);
+  T.expectEq(true, ch.contains(SKStore.IID(1)));
+  T.expectEq(true, ch.contains(SKStore.IID(5)));
+
+  // Remove target dir in A -> mountB empties cleanly on sync!
+  ctxA.removeDir(srcA.dirName);
+  ctxA.update();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(0, mountB.size(ctxB));
+  T.expectEq(true, mountB.isEmpty(ctxB));
+  T.expectEq(
+    Some(SKStore.IntFile(0)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+
+  // Rebind feedA to a fresh dir -> mountB recovers seamlessly!
+  srcA2 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_a/src2/"),
+    Array[(SKStore.IID(9), SKStore.IntFile(99))],
+  );
+  feedA.rebind(ctxA, srcA2);
+  ctxA.update();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(1, mountB.size(ctxB));
+  T.expectEq(
+    Some(SKStore.IntFile(99)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+}
+
+@test
+fun testMountDirMultiTargetCloneSwitchAndRebase(): void {
+  // Simulates declarative multi-target `skc` compilation:
+  // - `ParseCommon` context (100 shared files; only common_0 & common_1 depend on target code)
+  // - `ParseTarget[host]` and `ParseTarget[wasm32]` contexts (2 differing files + 1 identical file)
+  // - `Frontend[host]` cold-types everything, then `Frontend[wasm32]` clones `Frontend[host]`
+  //   in O(1) and calls `targetMount.rebindSource(...)` -> ONLY the 2 differing target files +
+  //   their 2 common dependents recompute (4 / 103 keys)!
+  // - After 15 edits on `host` while `wasm32` sleeps, rebasing `wasm32` from latest `host`
+  //   restores 96%+ structural sharing and matches a fresh cold build identically.
+  commonCtx = SKStore.Context::mcreate{};
+  commonSrc = commonCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/common/"),
+    Array::fillBy(100, i ->
+      (SKStore.SID(`common_${i}`), SKStore.StringFile(`body_${i}`))
+    ),
+  );
+  commonFeed = SKStore.FeedHandle::create(
+    commonCtx,
+    SKStore.DirName::create("/parse/feeds/common/"),
+    commonSrc,
+    30,
+  );
+  commonCtx.update();
+
+  hostTargetCtx = SKStore.Context::mcreate{};
+  hostTargetSrc = hostTargetCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/target_host/"),
+    Array[
+      (SKStore.SID("platform"), SKStore.StringFile("linux64")),
+      (SKStore.SID("runtime"), SKStore.StringFile("native_rt")),
+      (SKStore.SID("shared_stub"), SKStore.StringFile("same_on_all_targets")),
+    ],
+  );
+  hostTargetFeed = SKStore.FeedHandle::create(
+    hostTargetCtx,
+    SKStore.DirName::create("/parse/feeds/target_host/"),
+    hostTargetSrc,
+    10,
+  );
+  hostTargetCtx.update();
+
+  wasmTargetCtx = SKStore.Context::mcreate{};
+  wasmTargetSrc = wasmTargetCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/target_wasm/"),
+    Array[
+      (SKStore.SID("platform"), SKStore.StringFile("wasm32")),
+      (SKStore.SID("runtime"), SKStore.StringFile("wasm_rt")),
+      (SKStore.SID("shared_stub"), SKStore.StringFile("same_on_all_targets")),
+    ],
+  );
+  wasmTargetFeed = SKStore.FeedHandle::create(
+    wasmTargetCtx,
+    SKStore.DirName::create("/parse/feeds/target_wasm/"),
+    wasmTargetSrc,
+    10,
+  );
+  wasmTargetCtx.update();
+
+  commonMountName = SKStore.DirName::create("/fe/mounts/common/");
+  targetMountName = SKStore.DirName::create("/fe/mounts/target/");
+  typedCommonName = SKStore.DirName::create("/fe/typed_common/");
+  typedTargetName = SKStore.DirName::create("/fe/typed_target/");
+  typedCommonFeedName = SKStore.DirName::create("/fe/feeds/typed_common/");
+  typedTargetFeedName = SKStore.DirName::create("/fe/feeds/typed_target/");
+
+  // 1. Cold-type Frontend[host]
+  feHost = SKStore.Context::mcreate{};
+  commonMount = SKStore.MountHandle::mount(
+    feHost,
+    commonMountName,
+    commonCtx,
+    commonFeed,
+  );
+  targetMount = SKStore.MountHandle::mount(
+    feHost,
+    targetMountName,
+    hostTargetCtx,
+    hostTargetFeed,
+  );
+  typedCommon = commonMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    feHost,
+    typedCommonName,
+    (ctx, w, k, vs) ~> {
+      body = vs.first.value;
+      // Only common_0 & common_1 depend on target-specific definitions!
+      out = if (k == SKStore.SID("common_0")) {
+        `${body}@${targetMount.get(ctx, SKStore.SID("platform")).value}`
+      } else if (k == SKStore.SID("common_1")) {
+        `${body}@${targetMount.get(ctx, SKStore.SID("runtime")).value}`
+      } else {
+        `pure:${body}`
+      };
+      w.set(k, SKStore.StringFile(out))
+    },
+  );
+  typedTarget = targetMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    feHost,
+    typedTargetName,
+    (_ctx, w, k, vs) ~>
+      w.set(k, SKStore.StringFile(`target:${vs.first.value}`))
+    ,
+  );
+  typedCommonFeed = SKStore.FeedHandle::create(
+    feHost,
+    typedCommonFeedName,
+    typedCommon,
+    10,
+  );
+  typedTargetFeed = SKStore.FeedHandle::create(
+    feHost,
+    typedTargetFeedName,
+    typedTarget,
+    10,
+  );
+  feHost.update();
+
+  T.expectEq(
+    Some("body_0@linux64"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_0")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("pure:body_50"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_50")).map(x -> x.value),
+  );
+
+  // 2. Clone Frontend[host] -> Frontend[wasm32] in O(1) and switch ONLY targetMount!
+  feWasm = feHost.mclone();
+  tSwitch = feWasm.getTick();
+  T.expectEq(
+    true,
+    targetMount.rebindSource(feWasm, wasmTargetCtx, wasmTargetFeed),
+  );
+  feWasm.update();
+
+  // Verify ONLY 2 common dependents (common_0, common_1) + 2 differing target files
+  // (platform, runtime) recomputed — NOT common_2..99 and NOT shared_stub!
+  typedCommonFeed.changesAfter(feWasm, tSwitch) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("common_0"), SKStore.SID("common_1")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on typedCommon")
+  };
+  typedTargetFeed.changesAfter(feWasm, tSwitch) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("platform"), SKStore.SID("runtime")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on typedTarget")
+  };
+  T.expectEq(
+    Some("body_0@wasm32"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_0")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("body_1@wasm_rt"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_1")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("pure:body_50"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_50")).map(x -> x.value),
+  );
+  // Original Frontend[host] is completely untouched!
+  T.expectEq(
+    Some("body_0@linux64"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_0")).map(x -> x.value),
+  );
+
+  // 3. Simulate 15 commits on `common` + `Frontend[host]` while `wasm32` sleeps,
+  //    then rebase `Frontend[wasm32]` from the most recent `Frontend[host]`!
+  for (i in Range(0, 15)) {
+    commonSrc.writeArray(
+      commonCtx,
+      SKStore.SID(`common_${10 + i}`),
+      Array[SKStore.StringFile(`v2_body_${10 + i}`)],
+    );
+    commonCtx.update();
+    _ = commonMount.sync(feHost, commonCtx);
+    feHost.update();
+  };
+
+  // Rebase wasm32 onto latest feHost: O(1) clone + exact 2% target switch!
+  feWasmRebased = feHost.mclone();
+  tRebase = feWasmRebased.getTick();
+  T.expectEq(
+    true,
+    targetMount.rebindSource(feWasmRebased, wasmTargetCtx, wasmTargetFeed),
+  );
+  feWasmRebased.update();
+
+  // Again, ONLY the 2 target-dependent common files recomputed during rebase!
+  typedCommonFeed.changesAfter(feWasmRebased, tRebase) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("common_0"), SKStore.SID("common_1")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on rebase")
+  };
+  // All 15 edited common files are immediately present & shared with feHost!
+  T.expectEq(
+    Some("pure:v2_body_24"),
+    typedCommon.maybeGet(feWasmRebased, SKStore.SID("common_24")).map(x ->
+      x.value
+    ),
+  );
+  T.expectEq(
+    Some("body_0@wasm32"),
+    typedCommon.maybeGet(feWasmRebased, SKStore.SID("common_0")).map(x ->
+      x.value
+    ),
+  );
+  // Original sleeping `feWasm` stayed completely isolated from `feHost` edits!
+  T.expectEq(
+    Some("pure:body_24"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_24")).map(x -> x.value),
+  );
+
+  // Compare `feWasmRebased` key-for-key against a fresh cold wasm32 build!
+  coldWasm = SKStore.Context::mcreate{};
+  coldCommonMount = SKStore.MountHandle::mount(
+    coldWasm,
+    commonMount.dirName,
+    commonCtx,
+    commonFeed,
+  );
+  coldTargetMount = SKStore.MountHandle::mount(
+    coldWasm,
+    targetMount.dirName,
+    wasmTargetCtx,
+    wasmTargetFeed,
+  );
+  coldTypedTarget = coldTargetMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    coldWasm,
+    typedTarget.dirName,
+    (_ctx, writer, k, vs) ~>
+      writer.set(k, SKStore.StringFile(`target:${vs.first.value}`))
+    ,
+  );
+  coldTypedCommon = coldCommonMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    coldWasm,
+    typedCommon.dirName,
+    (ctx, writer, k, vs) ~> {
+      body = vs.first.value;
+      res = if (k.value == "common_0") {
+        plat = coldTargetMount.get(ctx, SKStore.SID("platform")).value;
+        `${body}@${plat}`
+      } else if (k.value == "common_1") {
+        rt = coldTargetMount.get(ctx, SKStore.SID("runtime")).value;
+        `${body}@${rt}`
+      } else {
+        `pure:${body}`
+      };
+      writer.set(k, SKStore.StringFile(res))
+    },
+  );
+  coldWasm.update();
+  for (i in Range(0, 100)) {
+    k = SKStore.SID(`common_${i}`);
+    T.expectEq(
+      coldTypedCommon.maybeGet(coldWasm, k).map(x -> x.value),
+      typedCommon.maybeGet(feWasmRebased, k).map(x -> x.value),
+    )
+  };
+  for (tk in Array["platform", "runtime", "shared_stub"]) {
+    k = SKStore.SID(tk);
+    T.expectEq(
+      coldTypedTarget.maybeGet(coldWasm, k).map(x -> x.value),
+      typedTarget.maybeGet(feWasmRebased, k).map(x -> x.value),
+    )
+  }
+}
+
+// Multi-increment vs cold oracle test across 60 steps combining single/batch
+// writes, deletes, no-ops, FeedReset overflows, multi-producer `rebindSource`,
+// `parallelMap`, `mapReduce`, `LazyDir`, `MHandle`, and consumer `purge`.
+@test
+fun testMountDirMultiIncrementVsColdOracle(): void {
+  keySpace = 16;
+  prodDataName = SKStore.DirName::create("/oracle/prod_data/");
+  prodFeedName = SKStore.DirName::create("/oracle/prod_feed/");
+  mountName = SKStore.DirName::create("/oracle/mount/");
+  mappedName = SKStore.DirName::create("/oracle/mapped/");
+  parMappedName = SKStore.DirName::create("/oracle/par_mapped/");
+  sumName = SKStore.DirName::create("/oracle/sum/");
+  lazyName = SKStore.DirName::create("/oracle/lazy/");
+  mhandleName = SKStore.DirName::create("/oracle/mhandle/");
+
+  // Build 3 independent producers sharing most keys with a few target-specific ones.
+  prods = Array::fillBy(3, p -> {
+    ctx = SKStore.Context::mcreate{};
+    d = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      prodDataName,
+      Array[],
+    );
+    // Keep a small journal window (maxJournalKeys => 8) so multi-key bursts
+    // exercise real FeedReset transitions as well as O(|delta|) FeedDeltas.
+    f = SKStore.FeedHandle::create(ctx, prodFeedName, d, 3, 8);
+    for (k in Range(0, keySpace)) {
+      v = if (k < 12) (k + 1) * 10 else (k + 1) * 10 + p + 1;
+      d.writeArray(ctx, SKStore.IID(k), Array[SKStore.IntFile(v)])
+    };
+    ctx.update();
+    (ctx, d, f)
+  });
+
+  // Ground-truth mirror per producer
+  truth = Array::fillBy(3, p -> {
+    m = mutable UnorderedMap<Int, Int>[];
+    for (k in Range(0, keySpace)) {
+      v = if (k < 12) (k + 1) * 10 else (k + 1) * 10 + p + 1;
+      m.set(k, v)
+    };
+    m
+  });
+
+  activeProd = 0;
+  consumer = SKStore.Context::mcreate{};
+  mount = SKStore.MountHandle::mount(
+    consumer,
+    mountName,
+    prods[0].i0,
+    prods[0].i2,
+  );
+  mapped = mount.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    mappedName,
+    (_ctx, writer, k, vs) ~>
+      writer.set(k, SKStore.IntFile(vs.first.value * 3 + 1))
+    ,
+  );
+  parMapped = mount.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    parMappedName,
+    (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs[0].value * 3 + 1)),
+    None(),
+    2,
+  );
+  sumDir = mapped.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    sumName,
+    (_ctx, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  lazyDir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    lazyName,
+    (ctx, _self, k) ~> {
+      Array[
+        SKStore.IntFile(
+          mapped.maybeGet(ctx, k).map(x -> x.value * 2).default(-1),
+        ),
+      ]
+    },
+  );
+  totalM = SKStore.MHandle::create(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    mhandleName,
+    (ctx, _self, _k) ~> {
+      Array[
+        SKStore.IntFile(
+          sumDir
+            .maybeGet(ctx, SKStore.UnitID::singleton)
+            .map(x -> x.value)
+            .default(0) + mount.size(ctx),
+        ),
+      ]
+    },
+  );
+  mappedFeed = SKStore.FeedHandle::create(
+    consumer,
+    SKStore.DirName::create("/oracle/mapped_feed/"),
+    mapped,
+    10,
+    32,
+  );
+  consumer.update();
+
+  // Helper: build a completely fresh cold consumer from the active producer and
+  // compare EVERY single output directory against the incremental consumer!
+  checkMatchesCold = () -> {
+    cold = SKStore.Context::mcreate{};
+    cMount = SKStore.MountHandle::mount(
+      cold,
+      mountName,
+      prods[activeProd].i0,
+      prods[activeProd].i2,
+    );
+    cMapped = cMount.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      cold,
+      mappedName,
+      (_ctx, writer, k, vs) ~>
+        writer.set(k, SKStore.IntFile(vs.first.value * 3 + 1))
+      ,
+    );
+    cParMapped = cMount.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      cold,
+      parMappedName,
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs[0].value * 3 + 1)),
+      None(),
+      2,
+    );
+    cSum = cMapped.mapReduce(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      cold,
+      sumName,
+      (_ctx, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+      SKStore.sumReducer(),
+    );
+    cLazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      cold,
+      lazyName,
+      (ctx, _self, k) ~> {
+        Array[
+          SKStore.IntFile(
+            cMapped.maybeGet(ctx, k).map(x -> x.value * 2).default(-1),
+          ),
+        ]
+      },
+    );
+    cTotalM = SKStore.MHandle::create(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      cold,
+      mhandleName,
+      (ctx, _self, _k) ~> {
+        Array[
+          SKStore.IntFile(
+            cSum
+              .maybeGet(ctx, SKStore.UnitID::singleton)
+              .map(x -> x.value)
+              .default(0) + cMount.size(ctx),
+          ),
+        ]
+      },
+    );
+    cold.update();
+
+    T.expectEq(cMount.size(cold), mount.size(consumer));
+    T.expectEq(cMount.isEmpty(cold), mount.isEmpty(consumer));
+    T.expectEq(
+      cSum.maybeGet(cold, SKStore.UnitID::singleton).map(x -> x.value),
+      sumDir.maybeGet(consumer, SKStore.UnitID::singleton).map(x -> x.value),
+    );
+    T.expectEq(
+      cTotalM.get(cold, SKStore.UnitID::singleton).value,
+      totalM.get(consumer, SKStore.UnitID::singleton).value,
+    );
+    for (k in Range(0, keySpace)) {
+      key = SKStore.IID(k);
+      T.expectEq(
+        cMapped.maybeGet(cold, key).map(x -> x.value),
+        mapped.maybeGet(consumer, key).map(x -> x.value),
+      );
+      T.expectEq(
+        cParMapped.maybeGet(cold, key).map(x -> x.value),
+        parMapped.maybeGet(consumer, key).map(x -> x.value),
+      );
+      T.expectEq(cLazy.get(cold, key).value, lazyDir.get(consumer, key).value)
+    }
+  };
+
+  checkMatchesCold();
+
+  rand = Random::mcreate(20261212);
+  for (step in Range(0, 60)) {
+    action = rand.random(0, 10);
+    if (action == 0) {
+      // Pure no-op sync: must produce 0 downstream delta!
+      tBefore = consumer.getTick();
+      T.expectFalse(mount.sync(consumer, prods[activeProd].i0));
+      consumer.update();
+      mappedFeed.changesAfter(consumer, tBefore) match {
+      | SKStore.FeedDelta(ks, _) -> T.expectEq(0, ks.collect(Array).size())
+      | SKStore.FeedReset _ ->
+        invariant_violation("Unexpected FeedReset on no-op sync")
+      }
+    } else if (action == 1 || action == 2) {
+      // Rebind to another producer: ONLY keys that actually differ recompute!
+      nextProd = (activeProd + 1 + rand.random(0, 2)) % 3;
+      expectedDiffs = mutable Vector<SKStore.IID>[];
+      for (k in Range(0, keySpace)) {
+        if (truth[activeProd].maybeGet(k) != truth[nextProd].maybeGet(k)) {
+          expectedDiffs.push(SKStore.IID(k))
+        }
+      };
+      tBefore = consumer.getTick();
+      changed = mount.rebindSource(
+        consumer,
+        prods[nextProd].i0,
+        prods[nextProd].i2,
+      );
+      T.expectEq(!expectedDiffs.isEmpty(), changed);
+      consumer.update();
+      mappedFeed.changesAfter(consumer, tBefore) match {
+      | SKStore.FeedDelta(ks, _) ->
+        T.expectEq(expectedDiffs.toArray(), ks.collect(Array))
+      | SKStore.FeedReset _ ->
+        invariant_violation("Expected exact key diff on rebindSource")
+      };
+      !activeProd = nextProd
+    } else if (action == 3) {
+      // Multi-key burst overflowing maxJournalKeys => triggers FeedReset!
+      (pCtx, pData, _) = prods[activeProd];
+      for (j in Range(0, 10)) {
+        k = (step + j) % keySpace;
+        v = rand.random(0, 50);
+        if (v == 0) {
+          pData.writeArray(pCtx, SKStore.IID(k), Array[]);
+          _ = truth[activeProd].maybeRemove(k)
+        } else {
+          pData.writeArray(pCtx, SKStore.IID(k), Array[SKStore.IntFile(v)]);
+          truth[activeProd].set(k, v)
+        };
+        pCtx.update()
+      };
+      _ = mount.sync(consumer, pCtx);
+      consumer.update()
+    } else if (action == 4) {
+      // Explicitly exercise consumer purge on the mounted readOnly dir!
+      view = consumer.unsafeGetEagerDir(mountName);
+      purged = view.purge(consumer.getTick().next());
+      consumer.setDir(purged);
+      consumer.update()
+    } else {
+      // Single-key incremental edit (or identical write cut-off!) on active producer.
+      (pCtx, pData, _) = prods[activeProd];
+      k = rand.random(0, keySpace);
+      oldOpt = truth[activeProd].maybeGet(k);
+      v = if (action == 5 && oldOpt.isSome()) {
+        oldOpt.fromSome() // identical write!
+      } else {
+        rand.random(0, 100)
+      };
+      actuallyChanged = if (v == 0) {
+        pData.writeArray(pCtx, SKStore.IID(k), Array[]);
+        _ = truth[activeProd].maybeRemove(k);
+        oldOpt.isSome()
+      } else {
+        pData.writeArray(pCtx, SKStore.IID(k), Array[SKStore.IntFile(v)]);
+        truth[activeProd].set(k, v);
+        oldOpt != Some(v)
+      };
+      pCtx.update();
+
+      tBefore = consumer.getTick();
+      synced = mount.sync(consumer, pCtx);
+      consumer.update();
+      if (!actuallyChanged) {
+        T.expectFalse(synced);
+        mappedFeed.changesAfter(consumer, tBefore) match {
+        | SKStore.FeedDelta(ks, _) -> T.expectEq(0, ks.collect(Array).size())
+        | SKStore.FeedReset _ ->
+          invariant_violation("Unexpected FeedReset on identical write")
+        }
+      } else {
+        T.expectTrue(synced);
+        mappedFeed.changesAfter(consumer, tBefore) match {
+        | SKStore.FeedDelta(ks, _) ->
+          T.expectEq(Array[SKStore.IID(k)], ks.collect(Array))
+        | SKStore.FeedReset _ ->
+          invariant_violation("Unexpected FeedReset on single-key write")
+        }
+      }
+    };
+    checkMatchesCold()
+  }
+}
+
+@test
+fun testMountDirUnmountInvalidationPurgeGuardAndNamedContextAntiCse(): void {
+  // 1. `unmount` invalidates downstream readers observing `dirTag` / `filesTag` / keys.
+  prod = SKStore.Context::mcreate{};
+  pData = prod.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/unmount_test/src/"),
+    Array[(SKStore.SID("a"), SKStore.IntFile(7))],
+  );
+  pFeed = SKStore.FeedHandle::create(
+    prod,
+    SKStore.DirName::create("/unmount_test/feed/"),
+    pData,
+    5,
+  );
+  prod.update();
+
+  cons = SKStore.Context::mcreate{};
+  mName = SKStore.DirName::create("/unmount_test/mount/");
+  mount = SKStore.MountHandle::mount(cons, mName, prod, pFeed);
+  probe = SKStore.MHandle::create(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    cons,
+    SKStore.DirName::create("/unmount_test/probe/"),
+    (ctx, _self, _k) ~> {
+      v = ctx.maybeGetDir(mName) match {
+      | None() -> -1
+      | Some(_) ->
+        mount.maybeGet(ctx, SKStore.SID("a")).map(x -> x.value).default(0)
+      };
+      Array[SKStore.IntFile(v)]
+    },
+  );
+  cons.update();
+  T.expectEq(7, probe.get(cons, SKStore.UnitID::singleton).value);
+
+  // Purging the readOnly mount view must leave its borrowed producer data intact!
+  viewBeforePurge = cons.unsafeGetEagerDir(mName);
+  cons.setDir(viewBeforePurge.purge(SKStore.Tick(999999)));
+  cons.update();
+  T.expectEq(7, probe.get(cons, SKStore.UnitID::singleton).value);
+
+  // Unmounting must invalidate `probe` so it observes `-1`!
+  T.expectTrue(mount.unmount(cons));
+  T.expectFalse(mount.unmount(cons));
+  cons.update();
+  T.expectEq(-1, probe.get(cons, SKStore.UnitID::singleton).value);
+
+  // 2. Named contexts registry: consecutive untracked lookups around mutations
+  //    must NEVER be merged by CSE, even under -O2!
+  keyName = "anti_cse_named_ctx_test";
+  // Idempotent remove/lookup when `keyName` is absent (also safe if global
+  // `Contexts` has not been initialized yet).
+  SKStore.removeNamedContext(keyName);
+  T.expectTrue(SKStore.withNamedContext(keyName, opt -> opt.isNone()));
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+
+  c0 = SKStore.Context::mcreate{};
+  c0Data = c0.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/named_cas/data/"),
+    Array[(SKStore.SID("x"), SKStore.IntFile(1))],
+  );
+  c0.update();
+  SKStore.registerNamedContext(keyName, c0.clone());
+  try {
+    T.expectEq(
+      1,
+      SKStore.withNamedContext(keyName, opt ->
+        c0Data.unsafeGetArray(opt.fromSome(), SKStore.SID("x"))[0].value
+      ),
+    );
+
+    outVal = SKStore.runNamedContext(keyName, ctx -> {
+      cur = c0Data.get(ctx, SKStore.SID("x")).value;
+      c0Data.writeArray(
+        ctx,
+        SKStore.SID("x"),
+        Array[SKStore.IntFile(cur + 41)],
+      );
+      ctx.update();
+      cur + 41
+    });
+    T.expectEq(42, outVal);
+
+    T.expectEq(
+      42,
+      SKStore.withNamedContext(keyName, opt ->
+        c0Data.unsafeGetArray(opt.fromSome(), SKStore.SID("x"))[0].value
+      ),
+    );
+
+    // P2: mutators like setMemoryStrategy must bump mutationSeq so
+    // runNamedContext commits the configuration change instead of skipping CAS.
+    SKStore.runNamedContext(keyName, ctx -> {
+      ctx.setMemoryStrategy(SKStore.MSEphemeral())
+    });
+    T.expectTrue(
+      SKStore.withNamedContext(keyName, opt ->
+        opt.fromSome().getMemoryStrategy() is SKStore.MSEphemeral _
+      ),
+    );
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(keyName);
+    throw exn
+  };
+
+  SKStore.removeNamedContext(keyName);
+  T.expectTrue(SKStore.withNamedContext(keyName, opt -> opt.isNone()));
+}
+
+@test
+fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
+  // 1. Producer lineage mismatch (same tick) and tick rewind (`srcTick < syncedTick`).
+  srcName = SKStore.DirName::create("/guard/src/");
+  feedName = SKStore.DirName::create("/guard/feed/");
+  mountName = SKStore.DirName::create("/guard/mount/");
+  outName = SKStore.DirName::create("/guard/out/");
+
+  prod1 = SKStore.Context::mcreate{};
+  d1 = prod1.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.SID("k"), SKStore.IntFile(10))],
+  );
+  f1 = SKStore.FeedHandle::create(prod1, feedName, d1, 5);
+  prod1.update();
+  prod1EarlySnap = prod1.clone();
+  // Advance prod1 to a higher tick.
+  d1.writeArray(prod1, SKStore.SID("k"), Array[SKStore.IntFile(20)]);
+  prod1.update();
+
+  // Independent producer `prod2` at the EXACT same tick as `prod1`!
+  prod2 = SKStore.Context::mcreate{};
+  d2 = prod2.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.SID("k"), SKStore.IntFile(10))],
+  );
+  _ = SKStore.FeedHandle::create(prod2, feedName, d2, 5);
+  prod2.update();
+  d2.writeArray(prod2, SKStore.SID("k"), Array[SKStore.IntFile(999)]);
+  prod2.update();
+  T.expectEq(prod1.getTick(), prod2.getTick());
+  T.expectTrue(prod1.getLineage() != prod2.getLineage());
+
+  cons = SKStore.Context::mcreate{};
+  mount = SKStore.MountHandle::mount(cons, mountName, prod1, f1);
+  mapped = mount.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    cons,
+    outName,
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(21)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // Syncing against `prod2` (same tick, different lineage) must detect lineage
+  // change and update via exact key diff!
+  T.expectTrue(mount.sync(cons, prod2));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(1000)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // Syncing back to `prod1` then rewinding to `prod1EarlySnap` (`srcTick < syncedTick`).
+  T.expectTrue(mount.sync(cons, prod1));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(21)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+  T.expectTrue(mount.sync(cons, prod1EarlySnap));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(11)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // 2. Empty-delta sync does NOT bump `mutationSeq`, and missing FeedDir on an
+  //    already-empty view returns `false` without looping `isReset`!
+  unrelated = prod1.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/guard/unrelated/"),
+    Array[(SKStore.SID("u"), SKStore.IntFile(1))],
+  );
+  prod1.update();
+  T.expectTrue(mount.sync(cons, prod1));
+  cons.update();
+  unrelated.writeArray(prod1, SKStore.SID("u"), Array[SKStore.IntFile(2)]);
+  prod1.update();
+  seqBeforeNoOp = cons.getMutationSeq();
+  T.expectFalse(mount.sync(cons, prod1));
+  T.expectEq(seqBeforeNoOp, cons.getMutationSeq());
+
+  // Missing FeedDir in source: first sync empties view (true), second returns false!
+  emptyProd = SKStore.Context::mcreate{};
+  emptyProd.update();
+  T.expectTrue(mount.sync(cons, emptyProd));
+  cons.update();
+  T.expectEq(0, mount.size(cons));
+  T.expectEq(None(), mapped.maybeGet(cons, SKStore.SID("k")));
+  _ = emptyProd.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/guard/bump/"),
+    Array[(SKStore.SID("b"), SKStore.IntFile(1))],
+  );
+  emptyProd.update();
+  seqBeforeMissing = cons.getMutationSeq();
+  T.expectFalse(mount.sync(cons, emptyProd));
+  T.expectEq(seqBeforeMissing, cons.getMutationSeq());
+
+  // 3. `unmount` rejects while live downstream `map` exists; `detach` works
+  //    and clears downstream dirs, and `removeDir` cleans up `this.mounts`.
+  T.expectTrue(mount.sync(cons, prod1));
+  cons.update();
+  unmountRejected = false;
+  try {
+    _ = mount.unmount(cons)
+  } catch {
+  | InvariantViolation _ -> !unmountRejected = true
+  | exn -> throw exn
+  };
+  T.expectTrue(unmountRejected);
+
+  T.expectTrue(mount.detach(cons));
+  T.expectFalse(mount.detach(cons));
+  cons.update();
+  T.expectEq(0, mount.size(cons));
+  T.expectEq(None(), mapped.maybeGet(cons, SKStore.SID("k")));
+
+  // Re-sync after `detach` restores downstream dir cleanly.
+  T.expectTrue(mount.sync(cons, prod1));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(21)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // Low-level tick iterators are forbidden on `readOnly` mount views!
+  mountView = cons.unsafeGetEagerDir(mountName);
+  iterAfterRejected = false;
+  try {
+    _ = mountView.unsafeGetAllDataIterAfter(SKStore.Tick(0), SKStore.SID("k"))
+  } catch {
+  | InvariantViolation _ -> !iterAfterRejected = true
+  | exn -> throw exn
+  };
+  T.expectTrue(iterAfterRejected);
+
+  iterTombsRejected = false;
+  try {
+    _ = mountView.getDataIterWithoutTombs(cons, SKStore.SID("k"))
+  } catch {
+  | InvariantViolation _ -> !iterTombsRejected = true
+  | exn -> throw exn
+  };
+  T.expectTrue(iterTombsRejected);
+
+  // Removing downstream dir then calling `cons.removeDir(mountName)` cleans up `mounts`!
+  cons.removeDir(outName);
+  cons.removeDir(mountName);
+  T.expectTrue(cons.maybeGetMount(mountName).isNone());
+  // Re-mounting at the same `mountName` succeeds immediately.
+  mount2 = SKStore.MountHandle::mount(cons, mountName, prod1, f1);
+  T.expectTrue(mount2.unmount(cons));
+
+  // 4. `MountHandle` operations inside `targetCtx.update()` are forbidden!
+  trigDir = cons.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/guard/trig/"),
+    Array[(SKStore.SID("t"), SKStore.IntFile(1))],
+  );
+  mDuring = SKStore.MountHandle::mount(
+    cons,
+    SKStore.DirName::create("/guard/during_mount/"),
+    prod1,
+    f1,
+  );
+  prod1Snap = prod1.clone();
+  badMapper = trigDir.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    cons,
+    SKStore.DirName::create("/guard/bad_mapper/"),
+    (ctx, w, k, _vs) ~> {
+      try {
+        _ = mDuring.sync(ctx, prod1Snap)
+      } catch {
+      | SKStore.InputDirCannotBeWrittenDuringUpdate _ ->
+        w.set(k, SKStore.IntFile(1))
+      | exn -> throw exn
+      }
+    },
+  );
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(1)),
+    badMapper.maybeGet(cons, SKStore.SID("t")),
+  );
+
+  // 4b. Mounting a non-persisted / transient `EagerDir` is forbidden!
+  trProd = SKStore.Context::mcreate{};
+  trIn = trProd.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/guard/tr_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  trMid = trIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trProd,
+    SKStore.DirName::create("/guard/tr_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  trFeed = SKStore.FeedHandle::create(
+    trProd,
+    SKStore.DirName::create("/guard/tr_feed/"),
+    trMid,
+  );
+  trProd.update();
+  transientRejected = false;
+  try {
+    _ = SKStore.MountHandle::mount(
+      cons,
+      SKStore.DirName::create("/guard/tr_mount/"),
+      trProd,
+      trFeed,
+    )
+  } catch {
+  | InvariantViolation _ -> !transientRejected = true
+  | exn -> throw exn
+  };
+  T.expectTrue(transientRejected);
+
+  // 5. `filterPersistents` and `replaceFromSaved` advance `mutationSeq`.
+  mCtx = SKStore.Context::mcreate{};
+  mCtx.setPersistent("p", SKStore.IntFile(1));
+  seqAfterSet = mCtx.getMutationSeq();
+  mCtx.filterPersistents(mCtx.clone(), (_k, _v) ~> None());
+  T.expectTrue(mCtx.getMutationSeq() > seqAfterSet);
+  snapForReplace = mCtx.clone();
+  seqBeforeReplace = mCtx.getMutationSeq();
+  mCtx.replaceFromSaved(snapForReplace);
+  T.expectTrue(mCtx.getMutationSeq() > seqBeforeReplace);
+
+  // 6. Named-context CAS: ABA (remove + re-register inside `f`) is detected by
+  //    monotonic `nextNamedVersion`, and `maxRetries` bounds contention!
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  abaName = "aba_and_bound_test";
+  abaDataName = SKStore.DirName::create("/guard/aba_data/");
+  abaHdl = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    abaDataName,
+  );
+  abaInit = SKStore.Context::mcreate{};
+  _ = abaInit.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    abaDataName,
+    Array[(SKStore.SID("v"), SKStore.IntFile(1))],
+  );
+  abaInit.update();
+  SKStore.registerNamedContext(abaName, abaInit.clone());
+
+  // Simulate ABA on attempt 1: remove + re-register `abaName` before CAS commit.
+  abaAttempts = 0;
+  SKStore.runNamedContext(abaName, ctx -> {
+    !abaAttempts = abaAttempts + 1;
+    if (abaAttempts == 1) {
+      SKStore.removeNamedContext(abaName);
+      SKStore.registerNamedContext(abaName, abaInit.clone())
+    };
+    abaHdl.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(77)]);
+    ctx.update()
+  });
+  T.expectEq(2, abaAttempts);
+  T.expectEq(
+    77,
+    SKStore.withNamedContext(abaName, opt ->
+      abaHdl.unsafeGetArray(opt.fromSome(), SKStore.SID("v"))[0].value
+    ),
+  );
+
+  // Read-only `runNamedContext` does not replace `Contexts` or bump `namedVersion`!
+  roOuterAttempts = 0;
+  SKStore.runNamedContext(abaName, ctx -> {
+    !roOuterAttempts = roOuterAttempts + 1;
+    // Nested read-only call on the SAME name must not conflict with outer CAS!
+    seen = SKStore.runNamedContext(abaName, rctx ->
+      abaHdl.get(rctx, SKStore.SID("v")).value
+    );
+    T.expectEq(77, seen);
+    abaHdl.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(79)]);
+    ctx.update()
+  });
+  T.expectEq(1, roOuterAttempts);
+  T.expectEq(
+    79,
+    SKStore.withNamedContext(abaName, opt ->
+      abaHdl.unsafeGetArray(opt.fromSome(), SKStore.SID("v"))[0].value
+    ),
+  );
+
+  // Bounded retries: perpetual conflict hits `NamedContextContentionError`!
+  contentionThrown = false;
+  try {
+    SKStore.runNamedContext(
+      abaName,
+      ctx -> {
+        SKStore.registerNamedContext(abaName, abaInit.clone());
+        abaHdl.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(88)]);
+        ctx.update()
+      },
+      false,
+      3,
+    )
+  } catch {
+  | SKStore.NamedContextContentionError(_, n) ->
+    T.expectEq(3, n);
+    !contentionThrown = true
+  | exn -> throw exn
+  };
+  T.expectTrue(contentionThrown);
+  SKStore.removeNamedContext(abaName);
+}
+
+@test
+fun testMountDirDivergentForksAndRollbackAdvanceVsColdOracle(): void {
+  srcName = SKStore.DirName::create("/fork/src/");
+  feedName = SKStore.DirName::create("/fork/feed/");
+  mountName = SKStore.DirName::create("/fork/mount/");
+  outName = SKStore.DirName::create("/fork/out/");
+
+  // Base snapshot S0 with key "base" -> 10.
+  base = SKStore.Context::mcreate{};
+  baseSrc = base.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.SID("base"), SKStore.IntFile(10))],
+  );
+  baseFeed = SKStore.FeedHandle::create(base, feedName, baseSrc, 16);
+  base.update();
+  s0 = base.clone();
+
+  // Two divergent forks of S0 at the EXACT same tick:
+  // forkA writes "k" -> 1, forkB writes "k" -> 2.
+  forkA = s0.mclone();
+  baseSrc.writeArray(forkA, SKStore.SID("k"), Array[SKStore.IntFile(1)]);
+  forkA.update();
+
+  forkB = s0.mclone();
+  baseSrc.writeArray(forkB, SKStore.SID("k"), Array[SKStore.IntFile(2)]);
+  forkB.update();
+  T.expectEq(forkA.getTick(), forkB.getTick());
+  T.expectTrue(forkA.getLineage() != forkB.getLineage());
+  T.expectFalse(
+    forkB.isLinearDescendantOf(forkA.getLineage(), forkA.getTick()),
+  );
+
+  // Linear descendant check: both forkA and forkB descend linearly from s0!
+  T.expectTrue(forkA.isLinearDescendantOf(s0.getLineage(), s0.getTick()));
+  T.expectTrue(forkB.isLinearDescendantOf(s0.getLineage(), s0.getTick()));
+
+  cons = SKStore.Context::mcreate{};
+  mount = SKStore.MountHandle::mount(cons, mountName, s0, baseFeed);
+  mapped = mount.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    cons,
+    outName,
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+  );
+  cons.update();
+
+  // 1. Syncing s0 -> forkA uses linear history and updates "k" -> 10.
+  T.expectTrue(mount.sync(cons, forkA));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(10)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // 2. Syncing forkA -> forkB (same tick, divergent fork of S0) must NOT return
+  //    false; it must detect the fork and update "k" -> 20!
+  T.expectTrue(mount.sync(cons, forkB));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(20)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+
+  // 3. Advance forkA by one more tick writing ONLY "extra" -> 7, then sync
+  //    cons (currently on forkB) -> forkA (higher tick!). Must NOT leave forkB's
+  //    "k"=20 behind; must match cold oracle {"base": 100, "k": 10, "extra": 70}!
+  baseSrc.writeArray(forkA, SKStore.SID("extra"), Array[SKStore.IntFile(7)]);
+  forkA.update();
+  T.expectTrue(mount.sync(cons, forkA));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(100)),
+    mapped.maybeGet(cons, SKStore.SID("base")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(10)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(70)),
+    mapped.maybeGet(cons, SKStore.SID("extra")),
+  );
+
+  // 4. Rollback-and-re-advance via `replaceFromSaved`: rollback `forkA` to `s0`,
+  //    write different keys ("k" -> 99, "alt" -> 5, "alt2" -> 6) and advance
+  //    strictly past `prevTick`! Consumer synced to old `forkA` must match
+  //    cold oracle!
+  prevTick = forkA.getTick();
+  forkA.replaceFromSaved(s0);
+  baseSrc.writeArray(forkA, SKStore.SID("k"), Array[SKStore.IntFile(99)]);
+  forkA.update();
+  baseSrc.writeArray(forkA, SKStore.SID("alt"), Array[SKStore.IntFile(5)]);
+  forkA.update();
+  baseSrc.writeArray(forkA, SKStore.SID("alt2"), Array[SKStore.IntFile(6)]);
+  forkA.update();
+  T.expectTrue(forkA.getTick() > prevTick);
+  T.expectTrue(mount.sync(cons, forkA));
+  cons.update();
+
+  // Compare against a fresh cold consumer built directly from `forkA`!
+  cold = SKStore.Context::mcreate{};
+  coldMount = SKStore.MountHandle::mount(cold, mountName, forkA, baseFeed);
+  coldMapped = coldMount.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    cold,
+    outName,
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+  );
+  cold.update();
+  for (k in Array["base", "k", "extra", "alt", "alt2"]) {
+    T.expectEq(
+      coldMapped.maybeGet(cold, SKStore.SID(k)),
+      mapped.maybeGet(cons, SKStore.SID(k)),
+    )
+  };
+  T.expectEq(None(), mapped.maybeGet(cons, SKStore.SID("extra")));
+  T.expectEq(
+    Some(SKStore.IntFile(990)),
+    mapped.maybeGet(cons, SKStore.SID("k")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(50)),
+    mapped.maybeGet(cons, SKStore.SID("alt")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(60)),
+    mapped.maybeGet(cons, SKStore.SID("alt2")),
+  );
+
+  // 5. P1: equal-tick mutation without `update()` followed by equal-tick
+  //    rollback via `replaceFromSaved` must NOT short-circuit `sync()`!
+  savedEq = forkA.clone();
+  baseSrc.writeArray(
+    forkA,
+    SKStore.SID("unupdated"),
+    Array[SKStore.IntFile(7)],
+  );
+  T.expectEq(savedEq.getTick(), forkA.getTick());
+  T.expectTrue(mount.sync(cons, forkA));
+  cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(70)),
+    mapped.maybeGet(cons, SKStore.SID("unupdated")),
+  );
+  forkA.replaceFromSaved(savedEq);
+  T.expectEq(savedEq.getTick(), forkA.getTick());
+  T.expectTrue(mount.sync(cons, forkA));
+  cons.update();
+  T.expectEq(None(), mapped.maybeGet(cons, SKStore.SID("unupdated")));
+
+  // 6. P3: 24 linear commits via mclone()+update() keep linear descendant
+  //    history intact beyond the old 16-entry cap (O(|delta|) preserved).
+  baseLin = forkA.getLineage();
+  baseTick = forkA.getTick();
+  cur = forkA.clone();
+  for (i in Range(0, 24)) {
+    mcur = cur.mclone();
+    baseSrc.writeArray(mcur, SKStore.SID("k"), Array[SKStore.IntFile(100 + i)]);
+    mcur.update();
+    !cur = mcur.clone()
+  };
+  T.expectTrue(cur.isLinearDescendantOf(baseLin, baseTick));
+
+  // 7. P2-1: un-updated mutation on `sourceCtx` after a tick advance must
+  //    fall back to `applyDiff` instead of missing the un-flushed key.
+  p21Prod = forkA.mclone();
+  p21Cons = SKStore.Context::mcreate{};
+  p21Mount = SKStore.MountHandle::mount(p21Cons, mountName, p21Prod, baseFeed);
+  p21Mapped = p21Mount.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    p21Cons,
+    outName,
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+  );
+  p21Cons.update();
+  baseSrc.writeArray(p21Prod, SKStore.SID("p21_a"), Array[SKStore.IntFile(3)]);
+  p21Prod.update();
+  // Write a second key WITHOUT calling `p21Prod.update()`.
+  baseSrc.writeArray(p21Prod, SKStore.SID("p21_b"), Array[SKStore.IntFile(4)]);
+  T.expectTrue(p21Prod.hasPendingUpdates());
+  T.expectTrue(p21Mount.sync(p21Cons, p21Prod));
+  p21Cons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(30)),
+    p21Mapped.maybeGet(p21Cons, SKStore.SID("p21_a")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(40)),
+    p21Mapped.maybeGet(p21Cons, SKStore.SID("p21_b")),
+  );
+
+  // 8. P2-2: two sibling clones each performing 1 un-updated write must NOT
+  //    share the same (lineage, tick, dataVersion) or short-circuit `sync`.
+  sibSnap = forkA.clone();
+  sibA = sibSnap.mclone();
+  sibB = sibSnap.mclone();
+  baseSrc.writeArray(sibA, SKStore.SID("sib_x"), Array[SKStore.IntFile(11)]);
+  baseSrc.writeArray(sibB, SKStore.SID("sib_y"), Array[SKStore.IntFile(22)]);
+  T.expectEq(sibA.getTick(), sibB.getTick());
+  T.expectTrue(sibA.getLineage() != sibB.getLineage());
+  T.expectTrue(sibA.getDataVersion() != sibB.getDataVersion());
+  sibCons = SKStore.Context::mcreate{};
+  sibMount = SKStore.MountHandle::mount(sibCons, mountName, sibSnap, baseFeed);
+  sibMapped = sibMount.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    sibCons,
+    outName,
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+  );
+  sibCons.update();
+  T.expectTrue(sibMount.sync(sibCons, sibA));
+  sibCons.update();
+  T.expectEq(
+    Some(SKStore.IntFile(110)),
+    sibMapped.maybeGet(sibCons, SKStore.SID("sib_x")),
+  );
+  T.expectTrue(sibMount.sync(sibCons, sibB));
+  sibCons.update();
+  T.expectEq(None(), sibMapped.maybeGet(sibCons, SKStore.SID("sib_x")));
+  T.expectEq(
+    Some(SKStore.IntFile(220)),
+    sibMapped.maybeGet(sibCons, SKStore.SID("sib_y")),
+  );
+
+  // 9. P2-3: `replaceFromSaved(saved, false)` after a region mutates/updates a
+  //    cloned context must restore `lineageNeedsFork = true` so subsequent
+  //    mutations fork cleanly away from the shared lineage.
+  regBase = forkA.clone();
+  regClone = regBase.mclone();
+  regSaved = regClone.clone();
+  baseSrc.writeArray(
+    regClone,
+    SKStore.SID("reg_tmp"),
+    Array[SKStore.IntFile(1)],
+  );
+  regClone.update();
+  T.expectTrue(regClone.getLineage() != regBase.getLineage());
+  regClone.replaceFromSaved(regSaved, false);
+  T.expectEq(regBase.getLineage(), regClone.getLineage());
+  baseSrc.writeArray(
+    regClone,
+    SKStore.SID("reg_after"),
+    Array[SKStore.IntFile(2)],
+  );
+  regClone.update();
+  T.expectTrue(regClone.getLineage() != regBase.getLineage());
+
+  // 10. P2-4(1): rollback via `replaceFromSaved(s0)` records `(s0.lineage, s0.tick)`
+  //     as an ancestor so a consumer synced at `s0` stays a linear descendant
+  //     on forward advance, while a consumer synced at a rolled-back future tick
+  //     is NOT considered a linear descendant.
+  rbBase = forkA.clone();
+  rbProd = rbBase.mclone();
+  baseSrc.writeArray(rbProd, SKStore.SID("rb_fut"), Array[SKStore.IntFile(8)]);
+  rbProd.update();
+  futLin = rbProd.getLineage();
+  futTick = rbProd.getTick();
+  rbProd.replaceFromSaved(rbBase);
+  baseSrc.writeArray(rbProd, SKStore.SID("rb_new"), Array[SKStore.IntFile(9)]);
+  rbProd.update();
+  T.expectTrue(
+    rbProd.isLinearDescendantOf(rbBase.getLineage(), rbBase.getTick()),
+  );
+  T.expectFalse(rbProd.isLinearDescendantOf(futLin, futTick));
+
+  // 11. P2-4(2): config-only mutation at constant tick does NOT bump
+  //     `dataVersion`, so `sync` short-circuits in O(1).
+  cfgProd = forkA.mclone();
+  cfgCons = SKStore.Context::mcreate{};
+  cfgMount = SKStore.MountHandle::mount(cfgCons, mountName, cfgProd, baseFeed);
+  cfgCons.update();
+  dvBefore = cfgProd.getDataVersion();
+  seqBefore = cfgProd.getMutationSeq();
+  cfgProd.setGlobal("cfg_only", SKStore.IntFile(42));
+  T.expectTrue(cfgProd.getMutationSeq() != seqBefore);
+  T.expectEq(dvBefore, cfgProd.getDataVersion());
+  T.expectFalse(cfgMount.sync(cfgCons, cfgProd));
+
+  // 12. P3-1: syncing against a producer with `hasPendingUpdates() == true`
+  //     and then rolling back via `replaceFromSaved(s0)` or branching via
+  //     `s0.mclone()` + `update()` must fall back to `applyDiff` (because
+  //     `syncedDirty` was recorded) so the un-flushed key `w` is removed from
+  //     downstream consumers instead of lingering stale!
+  for (useBranch in Array[false, true]) {
+    p3Prod = SKStore.Context::mcreate{};
+    p3Src = p3Prod.mkdir(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/p3/src/"),
+      Array[(SKStore.SID("init"), SKStore.IntFile(1))],
+    );
+    p3Feed = SKStore.FeedHandle::create(
+      p3Prod,
+      SKStore.DirName::create("/p3/feed/"),
+      p3Src,
+      16,
+    );
+    p3Prod.update();
+    // `p3Prod` has `lineageNeedsFork == false` at (L0, T1).
+    p3Snap = p3Prod.clone();
+
+    p3Cons = SKStore.Context::mcreate{};
+    p3Mount = SKStore.MountHandle::mount(p3Cons, mountName, p3Prod, p3Feed);
+    p3Mapped = p3Mount.map(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      p3Cons,
+      outName,
+      (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+    );
+    p3Cons.update();
+
+    // Write `w = 99` WITHOUT calling `p3Prod.update()`, and sync `p3Cons`.
+    p3Src.writeArray(p3Prod, SKStore.SID("w"), Array[SKStore.IntFile(99)]);
+    T.expectTrue(p3Prod.hasPendingUpdates());
+    T.expectTrue(p3Mount.sync(p3Cons, p3Prod));
+    p3Cons.update();
+    T.expectEq(
+      Some(SKStore.IntFile(990)),
+      p3Mapped.maybeGet(p3Cons, SKStore.SID("w")),
+    );
+    // Repeated sync on the exact same dirty state stays O(1) no-op.
+    T.expectFalse(p3Mount.sync(p3Cons, p3Prod));
+
+    // Roll back (`replaceFromSaved`) OR branch (`p3Snap.mclone()`), write
+    // `x = 2`, and `update()` so `T2 > T1` and `isLinearDescendantOf(L0, T1)`
+    // is true via ancestor `(L0, T1)`.
+    nextProd = if (useBranch) {
+      p3Snap.mclone()
+    } else {
+      p3Prod.replaceFromSaved(p3Snap);
+      p3Prod
+    };
+    p3Src.writeArray(nextProd, SKStore.SID("x"), Array[SKStore.IntFile(2)]);
+    nextProd.update();
+    T.expectFalse(nextProd.hasPendingUpdates());
+    T.expectTrue(p3Mount.sync(p3Cons, nextProd));
+    p3Cons.update();
+    T.expectEq(None(), p3Mapped.maybeGet(p3Cons, SKStore.SID("w")));
+    T.expectEq(
+      Some(SKStore.IntFile(20)),
+      p3Mapped.maybeGet(p3Cons, SKStore.SID("x")),
+    )
+  }
+}
+
+module end;

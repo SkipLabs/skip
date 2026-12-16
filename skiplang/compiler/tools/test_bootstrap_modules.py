@@ -386,6 +386,138 @@ class BootstrapModuleTests(unittest.TestCase):
         (objs / "vtables.ll").write_text("; vtables changed\n")
         self.assertNotEqual(run_check().returncode, 0)
 
+    @unittest.skipUnless(
+        shutil.which(os.environ.get("SKIP_LLVM_LINK", "llvm-link"))
+        and shutil.which(os.environ.get("SKIP_OPT", "opt")),
+        "llvm-link and opt are required",
+    )
+    def test_same_ir_with_promoted_supports_reactive_cgu_shards(self):
+        script = (
+            Path(__file__).resolve().parents[3] / "bin" / "bump_bootstrap.sh"
+        ).read_text()
+        match = re.search(
+            r"^same_ir_with_promoted\(\) \{\n.*?\n\}\n",
+            script,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        fn_def = match.group(0)
+
+        tools_dir = self.root / "tools"
+        tools_dir.mkdir(exist_ok=True)
+        shutil.copyfile(
+            Path(__file__).resolve().parent / "promote_cgus.py",
+            tools_dir / "promote_cgus.py",
+        )
+
+        # Replace monolithic skc IR with reactive .objs/*.ll shards (no vtables.ll).
+        for old in self.deps.glob("skc-*"):
+            old.unlink()
+        objs = self.deps / "skc-1.objs"
+        objs.mkdir()
+        (objs / "mod_a.ll").write_text(
+            "define i64 @skc_a() {\n  ret i64 1\n}\n"
+        )
+        (objs / "mod_b.ll").write_text(
+            "define i64 @skc_b() {\n  ret i64 2\n}\n"
+        )
+        (objs / "mod_c.ll").write_text(
+            "define i64 @skc_c() {\n  ret i64 3\n}\n"
+        )
+
+        # Seed a stale shard that promote must remove.
+        (self.bootstrap / "skc_cgu_9.ll.gz").write_bytes(
+            gzip.compress(b"; stale\n")
+        )
+        promoted = self.make(
+            "STAGE_DEPS=0",
+            "PROMOTE_BINS=skc",
+            "BOOTSTRAP_CGUS=2",
+            "promote",
+            "STAGE=1",
+        )
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertFalse((self.bootstrap / "skc_cgu_9.ll.gz").exists())
+        self.assertTrue((self.bootstrap / "skc_out64.ll.gz").exists())
+        self.assertTrue((self.bootstrap / "skc_cgu_1.ll.gz").exists())
+
+        build = self.root / "build"
+        build.mkdir()
+        for gz in self.bootstrap.glob("skc_*.ll.gz"):
+            (build / gz.name[:-3]).write_text(
+                gzip.decompress(gz.read_bytes()).decode()
+            )
+
+        def run_check(extra_env=None):
+            env = os.environ.copy()
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"shopt -s nullglob\n{fn_def}\nsame_ir_with_promoted stage1",
+                ],
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        res = run_check()
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Invalid TMPDIR must fail cleanly without writing into $PWD.
+        bad_tmp = run_check({"TMPDIR": str(self.root / "no-such-tmpdir")})
+        self.assertNotEqual(bad_tmp.returncode, 0)
+        self.assertFalse((self.root / "skc_out64.ll").exists())
+
+        # Unexpected bootstrap/skc_vtables64.ll.gz must fail the check.
+        vt_gz = self.bootstrap / "skc_vtables64.ll.gz"
+        vt_gz.write_bytes(gzip.compress(b"; stray vtables\n"))
+        self.assertNotEqual(run_check().returncode, 0)
+        vt_gz.unlink()
+
+        # Stray out-of-range build/skc_cgu_9.ll must fail the check.
+        (build / "skc_cgu_9.ll").write_text("; stray\n")
+        self.assertNotEqual(run_check().returncode, 0)
+        (build / "skc_cgu_9.ll").unlink()
+
+        # Simulate verify-fixpoint CI job where stage0-toolchain.tar only
+        # packages build/skc_out64.ll while bootstrap/skc_cgu_*.ll.gz comes
+        # from the bootstrap-ir-skc artifact.
+        (build / "skc_cgu_1.ll").unlink()
+        res_gz = run_check()
+        self.assertEqual(res_gz.returncode, 0, res_gz.stderr)
+
+        # Mutating one reactive module must fail the promoted check even when
+        # shard 1 is read from bootstrap/skc_cgu_1.ll.gz.
+        (objs / "mod_c.ll").write_text(
+            "define i64 @skc_c() {\n  ret i64 42\n}\n"
+        )
+        self.assertNotEqual(run_check().returncode, 0)
+
+        # Invalid BOOTSTRAP_CGUS must fail promote cleanly (once, before loop).
+        bad = self.make(
+            "STAGE_DEPS=0",
+            "PROMOTE_BINS=skc skargo",
+            "BOOTSTRAP_CGUS=0",
+            "promote",
+            "STAGE=1",
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(
+            bad.stderr.count("BOOTSTRAP_CGUS must be a positive"), 1
+        )
+
+    def test_monolithic_promotion_removes_stale_cgu_shards(self):
+        (self.bootstrap / "skc_cgu_1.ll.gz").write_bytes(
+            gzip.compress(b"; stale shard\n")
+        )
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.bootstrap / "skc_cgu_1.ll.gz").exists())
+
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class BootstrapCheckChangedTests(unittest.TestCase):

@@ -1,0 +1,141 @@
+/**
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Fixed C runtime and linker symbols exported from every linked wasm module
+// (see e.g. `sql/ts/src/skdb_skdb.ts`).
+const wasmRuntimeExports: Array<String> = Array[
+  // Linker-provided linear memory boundary
+  "__heap_base",
+  // Compiler-synthesized global constant initializer
+  "SKIP_initializeSkip",
+  // C runtime (skiplang/prelude/runtime/)
+  "SKIP_Obstack_alloc",
+  "SKIP_new_Obstack",
+  "SKIP_destroy_Obstack",
+  "sk_string_create",
+  "sk_string_alloc",
+  "sk_string_set_hash",
+  "SKIP_String_byteSize",
+  "SKIP_skstore_init",
+  "SKIP_skstore_end_of_init",
+  "SKIP_get_persistent_size",
+  "SKIP_get_version",
+  "sk_pop_dirty_page",
+];
+
+// Build deduplicated `-export=<sym>` flags for `wasm-ld`:
+// Skip functions annotated with `@wasm_export` / `@export` (`exports`),
+// `--export-function-as` targets (such as `main=skip_main` for `--emit=link`),
+// and the fixed C runtime / linker symbols (`wasmRuntimeExports`).
+fun wasmExportArgs(
+  exports: Array<String>,
+  exportedAsFunctions: UnorderedMap<String, String>,
+): Array<String> {
+  SortedSet::createFromItems(
+    exports
+      .concat(exportedAsFunctions.values().collect(Array))
+      .concat(wasmRuntimeExports),
+  )
+    .toArray()
+    .map(x -> `-export=${x}`)
+}
+
+fun ensureCompatibleLLVMVersion(): void {
+  kLLVMVersion = "20.";
+
+  p = System.subprocess(Array["llvm-config", "--version"]).fromSuccess();
+  if (!p.success()) {
+    print_error_raw(p.stderr);
+    skipExit(1)
+  } else if (!p.stdout.startsWith(kLLVMVersion)) {
+    print_error(
+      `Incompatible LLVM version ${p.stdout.trimRight()}, expected LLVM ${kLLVMVersion}`,
+    );
+    skipExit(1)
+  }
+}
+
+class ConfigFile(value: Config.Config) extends SKStore.File
+
+const allowModulePrivateAccessPolicyKey: String = "COMPILER_ALLOW_MODULE_PRIVATE_ACCESS_POLICY";
+
+fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
+  runCompilerPhase("native/write_sklib", () -> {
+    // Archive emission reads native files below. Track both the package file
+    // list and each source's cached contents so source edits rerun this mapper
+    // even when a file's recorded mtime stays kRacyMtime (-1).
+    pkgs = FileCache.packageDir.getArray(
+      context,
+      FileCache.InputPackageName(conf.lib_name),
+    );
+    for (pkg in pkgs) {
+      for ((src_path, _) in pkg.srcs) {
+        path = Path.join(pkg.base_dir, src_path);
+        if (conf.canonize_paths) {
+          !path = conf.cwd.makeRelative(path)
+        };
+        _ = FileCache.fileDir.getArray(
+          context,
+          FileCache.InputSource(conf.lib_name, path),
+        )
+      }
+    };
+    accessed_env_vars = SortedSet::createFromItems(
+      FileCache.packageEnvAccessDir.getArray(
+        context,
+        SKStore.SID(conf.lib_name.fromSome()),
+      ).map(v -> v.value),
+    );
+    env_dir = FileCache.packageEnvDir(conf.lib_name);
+    env_vars = SortedMap::createFromIterator(
+      accessed_env_vars
+        .map(v -> (v, env_dir.get(context, SKStore.SID(v)).value))
+        .iterator(),
+    );
+
+    // NOTE: Static libraries (`.a` archives) provided as input files are
+    // bundled into the `sklib`.
+    sklib = mutable SklibBuilder(
+      conf.lib_name.fromSome(),
+      conf.target,
+      getcwd(),
+    );
+    env_vars.each((k, v) -> sklib.add_env_var(k, v));
+    conf.direct_dependencies.each(dep_name ->
+      sklib.add_dependency(dep_name, conf.dependencies[dep_name].i1)
+    );
+    conf.static_libraries.each(sklib.add_static_library);
+    conf.link_args.each(sklib.add_link_arg);
+    conf.preambles.each(sklib.add_preamble);
+    conf.input_files.each(sklib.add_source);
+
+    ar_file = IO.File::open(
+      conf.output,
+      IO.OpenOptions{write => true, create => true, truncate => true},
+    );
+    written = if (Environ.varOpt("SKC_ARCHIVE_ENCODING_CACHE").isSome()) {
+      Sklib.withSourceEncodingCache(context, cache ->
+        sklib.write(ar_file, Some(cache))
+      )
+    } else {
+      sklib.write(ar_file)
+    };
+    written match {
+    | Success _ -> void
+    | Failure(err) ->
+      print_error(`Could not write ${conf.output}: ${err}`);
+      skipExit(3)
+    };
+    ar_file.close();
+
+    p = System.subprocess(Array["llvm-ar", "s", conf.output]).fromSuccess();
+    if (!p.success()) {
+      print_error(`ranlib failed: ${p.stdout} ${p.stderr}`);
+      skipExit(3)
+    }
+  })
+}

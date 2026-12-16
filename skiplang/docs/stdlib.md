@@ -54,8 +54,9 @@ Companion docs:
 - **`Order`** — `LT() | EQ() | GT()`, with `isLT`/`isLTE`/`isEQ`/`isGT`/`isGTE`.
 - **`InclusiveOr<+A, +B>`** — `Left(A) | Right(B) | Both(A, B)` (returned by `Iterator.zipSorted`).
 - **`Range(start: Int, end: Int)`** — half-open `[start, end)`, `extends Sequence<Int>`. `Range::create{start, length}`, `size()`, `inRange(i)`, `values()`, `reversedValues()`, `sumInt()`.
-- **`Exception`** — `base class Exception uses HasClassName { overridable fun getMessage(): String }`.
-  - Built-ins: `OutOfBounds()`, `Duplicate()`, `KeyNotFound()`, `ContainerChanged()`, `InvalidCast`, `RuntimeError(msg)`, `CRuntimeError(code)`, `EndOfFile()`, `DivisionByZeroException()`, `InvariantViolation(msg)`.
+- **`Exception`** — `base class Exception uses HasClassName` with overridable `getMessage(): String`, `cause(): ?Exception`, `backtrace(): ?Backtrace`, and `format(includeBacktrace: Bool = true): String` (renders `Type: message`, optional backtrace, and recursive `Caused by:` chain).
+  - Built-ins: `WrappedException(msg, inner, trace?)`, `OutOfBounds()`, `Duplicate()`, `KeyNotFound()`, `ContainerChanged()`, `InvalidCast`, `RuntimeError(msg)`, `CRuntimeError(code)` (human-readable runtime error descriptions), `EndOfFile()`, `DivisionByZeroException()`, `InvariantViolation(msg)`.
+  - **`Backtrace` & `StackFrame`**: `Backtrace::capture(skipFrames = 0)` captures raw PCs on native targets; `frames(full = false): Array<StackFrame>` and `format(full = false): String` symbolize via `libbacktrace` (`pcinfo` -> `syminfo` -> `dladdr`) with Skip/C++ demangling. `exceptionBacktrace(exn): ?Backtrace` returns `exn.backtrace()` or the runtime-captured throw-site trace (preserved across re-throws, `withRegion`, and `parallelMap`). Throw-site capture is on by default in `dev` and off in `release` (`-DSKIP_RELEASE`); override at runtime with `SKIP_BACKTRACE=0|1|full`.
 - **`Parallel`** — `Parallel.tabulate<T>(count: Int, f: Int ~> T): mutable Array<T>` (and `Array.parallelMap`).
 
 ```skip
@@ -109,7 +110,8 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 ### `Iterator<+T>` & `Sequence<+T>`
 
 - **`mutable base class Iterator<+T>`**:
-  - Core: `next(): ?T`, `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
+  - Core: `next(): ?T`, `sizeHint(): SizeHint`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
+  - `value class SizeHint(lower: Int, upper: ?Int)`: lower and optional upper bounds on remaining items (`SizeHint::exact(n)`, `atLeast(n)`, `atMost(n)`, `between(lower, upper)`, `unknown()`, and `exactSize(): ?Int`).
   - Lazy combinators: `map`, `flatMap`, `flatten`, `concat`, `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
   - Consumers: `each`, `eachWithIndex`, `find`, `findMap`, `all`, `any`, `reduce(f, init)`, `min{default}`.
 - **`mutable base class Sequence<+T> uses IntoIterator<T>`**:
@@ -156,7 +158,7 @@ fun topKeys(m: Map<String, Int>, minCount: Int): Array<String> {
 ### Global Functions (`System.sk`, `Debug.sk`, `Util.sk`)
 
 - **Assertions & exits**: `invariant(cond, msg = "assert")`, `invariant_violation(msg): never`, `assert(cond)`, `exit(code): never`, `skipExit(code): never`.
-- **Stdout / stderr / stdin**: `print_string(v)` (appends `\n`), `print_raw(s)`, `print_newline()`, `print_error(s)` (appends `\n`), `print_error_ln(v)` (appends `\n`), `print_error_raw(s)`, `flushStdout()`, `read_line(): ?String`, `read_to_end(): String`.
+- **Stdout / stderr**: `print_string(v)` (appends `\n`), `print_raw(s)`, `print_newline()`, `print_error(s)` (appends `\n`), `print_error_ln(v)` (appends `\n`), `print_error_raw(s)`, `flushStdout()`. For stdin, use `IO.stdin()` and `IO.BufferedReader(IO.stdin())` (`BufferedReader.read_line()` returns `Result<String, IO.Error>`, preserves the trailing `\n`, and returns `Success("")` on EOF).
 - **Debug**: `debug(x)`, `debug_json(x)`, `inspect(x): Inspect`, `print_stack_trace()`.
 - **Utilities**: `min(a, b)`, `max(a, b)`, `id(x)`, `ignore(x)`, `intern(x)`, `localGC()`.
 - **Low-level identity**: `Runtime.phys_eq(a, b): Bool`, `native_eq(a, b): Int` (`0` means equal).

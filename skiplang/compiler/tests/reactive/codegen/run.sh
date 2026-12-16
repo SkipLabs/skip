@@ -64,7 +64,6 @@ CLI_CASES=(
   disasm-all-generic
   stop-after-specialization
   gc-region-scope
-  no-gc
 )
 
 list_fixtures() {
@@ -264,7 +263,7 @@ run_fixture() {
     if ! diff -u "$here/$name.expected" "$out/$name.out"; then
       echo "FAIL $name: output"; return 1
     fi
-    # One LLVM module per unit (src/reactive/Link.sk). The LLVM verifier drops
+    # One LLVM module per unit (src/backend/Link.sk). The LLVM verifier drops
     # invalid debug info with only a warning: fail on it. Compiled at -O0, as
     # the verification always was: at -O2 and above, LLVM adds base types for
     # DW_OP_convert (DW_ATE_unsigned_N) that it leaves out of .debug_names,
@@ -291,7 +290,7 @@ run_fixture() {
     echo "ok   $name"
   fi
   [ "$mode" != "o0" ] || return 0
-  # Again at -O2, where the inliner runs (src/reactive/Inline.sk): same
+  # Again at -O2, where the inliner runs (src/backend/Inline.sk): same
   # output, every module valid. Not the DWARF (see above).
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --export-function-as main=skip_main -O2 \
@@ -590,7 +589,7 @@ run_cli_asan_rejected() {
       --asan --export-function-as main=skip_main -O0 -o "min-asan.bin" min.sk \
       > "min-asan.log" 2>&1); then
     echo "FAIL --asan: unexpectedly succeeded"; return 1
-  elif ! grep -q -- "--no-incremental-backend" "$out/min-asan.log"; then
+  elif ! grep -q -- "--asan is not supported" "$out/min-asan.log"; then
     echo "FAIL --asan: missing guidance in diagnostic"; return 1
   else
     echo "ok   --asan rejected"
@@ -835,39 +834,6 @@ EOF
   echo "ok   default @gc region scope"
 }
 
-run_cli_no_gc() {
-  ensure_fixture escape
-  # --no-gc falls back to classic obstack (coalesced SKIP_Obstack_alloc +
-  # SKIP_Obstack_collect without mixed null roots).
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
-      --export-function-as main=skip_main \
-      -O2 -o "escape-nogc.bin" escape.sk > "escape-nogc.log" 2>&1); then
-    echo "FAIL --no-gc escape: compilation (see $out/escape-nogc.log)"; return 1
-  elif ! "$out/escape-nogc.bin" > "$out/escape-nogc.out" 2>&1; then
-    echo "FAIL --no-gc escape: runtime exit status $? (see $out/escape-nogc.out)"; return 1
-  elif ! diff -u "$here/escape.expected" "$out/escape-nogc.out"; then
-    echo "FAIL --no-gc escape: output"; return 1
-  elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
-    echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; return 1
-  fi
-  ensure_fixture gc
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
-      --export-function-as main=skip_main \
-      -O2 -o "gc-nogc.bin" gc.sk > "gc-nogc.log" 2>&1); then
-    echo "FAIL --no-gc gc: compilation (see $out/gc-nogc.log)"; return 1
-  elif ! "$out/gc-nogc.bin" > "$out/gc-nogc.out" 2>&1; then
-    echo "FAIL --no-gc gc: runtime exit status $? (see $out/gc-nogc.out)"; return 1
-  elif ! diff -u "$here/gc.expected" "$out/gc-nogc.out"; then
-    echo "FAIL --no-gc gc: output"; return 1
-  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_calloc\(')" != "0" ]; then
-    echo "FAIL --no-gc gc: expected 0 SKIP_Obstack_calloc in sk.fillByScan"; return 1
-  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" = "0" ]; then
-    echo "FAIL --no-gc gc: expected SKIP_Obstack_alloc in sk.fillByScan"; return 1
-  else
-    echo "ok   --no-gc obstack fallback"
-  fi
-}
-
 run_cli_case() {
   case "$1" in
     debug-info) run_cli_debug_info ;;
@@ -885,7 +851,6 @@ run_cli_case() {
     disasm-all-generic) run_cli_disasm_all_generic ;;
     stop-after-specialization) run_cli_stop_after_specialization ;;
     gc-region-scope) run_cli_gc_region_scope ;;
-    no-gc) run_cli_no_gc ;;
     *)
       echo "Unhandled CLI test case: $1" >&2
       return 2

@@ -1,0 +1,18 @@
+// Regression test: cyclic conditional trait [T: CondBox<T>] without a concrete
+// CondTrait bound must reject cleanly instead of overflowing the stack.
+trait CondTrait
+class CondBox<+X>(x: X) uses CondTrait[X: CondTrait]
+
+fun takesCondTrait<X: CondTrait>(x: X): X {
+  x
+}
+
+class C<T>() {
+  fun badCyclicCondTrait[T: CondBox<T>](x: T): T {
+    takesCondTrait(x)
+  }
+}
+
+fun main(): void {
+  void
+}

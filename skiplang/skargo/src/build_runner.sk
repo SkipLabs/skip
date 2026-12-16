@@ -203,8 +203,8 @@ mutable class BuildRunner(
           // Default compiler flags can change without a source or profile edit.
           // Rebuild artifacts produced with the previous profile policy too.
           skc_profile_options(unit.profile),
-          // A one-shot build uses another backend: its artifacts are not
-          // interchangeable with the incremental ones.
+          // A one-shot build bypasses state.db: its artifacts are isolated from
+          // incremental ones.
           this.bctx.build_config.one_shot,
           // Explicit options must invalidate artifacts even when every source
           // timestamp is unchanged. They are applied to every compiler command.
@@ -279,6 +279,26 @@ mutable class BuildRunner(
                 .collect(Array),
               git_head,
             )
+          } else if (
+            unit.target.kind is LibTarget(LibraryTypeSklib _) &&
+            unit.pkg.manifest.build.present
+          ) {
+            target_triple = unit.arch match {
+            | TargetArchHost() -> this.bctx.target_data.host_target.toString()
+            | TargetArchTriple(t) -> t.toString()
+            };
+            inherited_inc = this.collect_inherited_export_includes(
+              unit,
+              target_triple,
+            );
+            decl_build_fingerprint(
+              unit.pkg,
+              target_triple,
+              this.bctx.ws.package.root(),
+              inherited_inc,
+              unit.profile,
+              unit.build_opts.relocation_model == "pic",
+            )
           } else {
             (Array[], None())
           },
@@ -290,12 +310,326 @@ mutable class BuildRunner(
   }
 
   mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
+    if (this.try_compile_declarative(check)) return void;
     this.!sklib_needed = this.compute_sklib_needed(check);
     if (jobs > 1) {
       this.compile_parallel(this.build_plan{check}, check, jobs)
     } else {
       this.compile_serial(this.build_plan{check}, check)
     }
+  }
+
+  // Collects packages reachable from `root_unit` in topological order
+  // (dependencies before dependents), so each root only sees its own closure
+  // (dev-dependencies never leak from test roots into bin/cdylib roots).
+  private readonly fun packages_for_root(root_unit: Unit): Array<Package> {
+    visited_units = mutable UnorderedSet<Unit>[];
+    other_depends_on_root = false;
+    root_name = root_unit.pkg.name();
+    scan = (_u: Unit) -> void;
+    !scan = (u: Unit) -> {
+      if (!visited_units.maybeInsert(u)) return void;
+      for (dep in this.bctx.unit_graph[u]) {
+        if (u.pkg.name() != root_name && dep.pkg.name() == root_name) {
+          !other_depends_on_root = true
+        };
+        scan(dep)
+      }
+    };
+    scan(root_unit);
+    visited_units.clear();
+    seen_pkgs = mutable UnorderedSet<String>[];
+    ordered = mutable Vector<Package>[];
+    dfs = (_u: Unit) -> void;
+    !dfs = (u: Unit) -> {
+      if (!visited_units.maybeInsert(u)) return void;
+      for (dep in this.bctx.unit_graph[u]) dfs(dep);
+      if (
+        (other_depends_on_root || u.pkg.name() != root_name) &&
+        seen_pkgs.maybeInsert(u.pkg.name())
+      ) {
+        ordered.push(u.pkg)
+      }
+    };
+    dfs(root_unit);
+    // Place root_unit.pkg last when no other visited package depends on it so
+    // dev-dependencies precede it even when TestTarget visits P.lib before a
+    // dev-dependency D.lib (P2-6, P3-4).
+    if (!other_depends_on_root && seen_pkgs.maybeInsert(root_name)) {
+      ordered.push(root_unit.pkg)
+    };
+    ordered.toArray()
+  }
+
+  // Collects transitive `export-include` directories from dependency packages
+  // of `unit` in topological order (for the hybrid `.sklib` bridge).
+  private readonly fun collect_inherited_export_includes(
+    unit: Unit,
+    target_triple: String,
+  ): Array<String> {
+    dep_pkgs = this.packages_for_root(unit);
+    out = mutable Vector<String>[];
+    seen = mutable UnorderedSet<String>[];
+    for (p in dep_pkgs) {
+      if (p == unit.pkg) continue;
+      for (cu in p.manifest.build.c_units) {
+        if (!target_matches(cu.target, target_triple)) continue;
+        for (ei in cu.export_include) {
+          abs = decl_resolve(p.root(), ei);
+          if (seen.maybeInsert(abs)) out.push(abs)
+        }
+      }
+    };
+    out.toArray()
+  }
+
+  private readonly fun skc_supports_plan(): Bool {
+    System.popen{
+      args => Array[this.bctx.target_data.skc.cmd, "--help"],
+      env => Map[],
+    } match {
+    | Success(p) -> p.success() && p.stdout.contains("--plan")
+    | Failure(_) -> false
+    }
+  }
+
+  // Stateless declarative build path: emits ONE flat `plan.toml` covering all
+  // packages in topological order and invokes `skc --plan` ONCE with a single
+  // `state.db` (zero per-module `.sklib`, zero incremental state in skargo).
+  private mutable fun try_compile_declarative(check: Bool): Bool {
+    plan_units = this.build_plan{check};
+    explicit_decl = Environ.varOpt("SKARGO_DECLARATIVE")
+      .map(v -> v == "1" || v == "true")
+      .default(false);
+    has_decl = explicit_decl;
+    for (u in plan_units) {
+      if (u.pkg.manifest.build_script_target().isSome()) {
+        if (explicit_decl) {
+          print_error(
+            `warning: SKARGO_DECLARATIVE requested but package '${u.pkg.name()}' has build.sk; falling back to hybrid .sklib path\n`,
+          )
+        };
+        return false
+      };
+      if (u.pkg.manifest.build.present) !has_decl = true
+    };
+    if (!has_decl) return false;
+
+    // Explicit `--lib`-only (.sklib) builds keep the standard sklib path.
+    if (
+      !check &&
+      this.bctx.roots.all(u -> u.target.kind is LibTarget(LibraryTypeSklib _))
+    ) {
+      return false
+    };
+
+    // Ensure the active `skc` supports `--plan` (older stage0 fallback).
+    if (!this.skc_supports_plan()) {
+      if (explicit_decl) {
+        print_error(
+          "warning: SKARGO_DECLARATIVE requested but active skc does not support --plan; falling back to legacy path\n",
+        )
+      };
+      return false
+    };
+
+    // In check mode, remember which packages have a non-bin root so we only
+    // skip redundant BinTargets when LibTarget/TestTarget already checks them.
+    checked_non_bin_pkgs = mutable UnorderedSet<String>[];
+    if (check) {
+      for (r in this.bctx.roots) {
+        r.target.kind match {
+        | LibTarget _
+        | TestTarget _ ->
+          _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name())
+        | _ -> void
+        }
+      }
+    };
+
+    hardlink_units = mutable Vector<Unit>[];
+    host_triple = this.bctx.target_data.host_target.toString();
+    ws_root = this.bctx.ws.package.root();
+
+    for (unit in this.bctx.roots) {
+      if (unit.target.kind is HardlinkTarget _) {
+        hardlink_units.push(unit);
+        continue
+      };
+      if (!check && unit.target.kind is LibTarget(LibraryTypeSklib _)) {
+        // No intermediate `.sklib` needed: the bin/test/cdylib root compiles
+        // every package's Skip sources directly via `--plan`.
+        continue
+      };
+      if (
+        check &&
+        unit.target.kind is BinTarget _ &&
+        checked_non_bin_pkgs.contains(unit.pkg.name()) &&
+        unit.target.srcs.isEmpty()
+      ) {
+        continue
+      };
+
+      root_pkg = unit.pkg;
+      pkgs = this.packages_for_root(unit);
+
+      layout = this.layout_for(unit);
+      this.create_dir(layout.dest);
+      this.create_dir(layout.deps);
+      this.create_dir(layout.build);
+      if (!check) {
+        this.prepare_unit(unit)
+      };
+
+      target_triple = unit.arch match {
+      | TargetArchHost() -> host_triple
+      | TargetArchTriple(t) -> t.toString()
+      };
+      is_cdylib = unit.target.kind is LibTarget(LibraryTypeCdylib _);
+      is_merged =
+        should_merge_unit(unit, root_pkg) &&
+        unit.target.name == "__merged";
+      include_dev_deps = (unit.target.kind is TestTarget _) || is_merged;
+
+      extra_root_srcs = mutable Vector<String>[];
+      unit.target.kind match {
+      | TestTarget _ -> extra_root_srcs.extend(unit.target.srcs)
+      | BinTarget _ -> extra_root_srcs.extend(unit.target.srcs)
+      | _ -> void
+      };
+      if (is_merged) {
+        root_pkg.manifest.test_target().each(t ->
+          extra_root_srcs.extend(t.srcs)
+        );
+        extra_root_srcs.push(this.generate_dispatcher(unit))
+      };
+
+      kind_prefix = unit.target.kind match {
+      | BinTarget _ -> "bin"
+      | LibTarget(LibraryTypeCdylib _) -> "cdylib"
+      | LibTarget _ -> "lib"
+      | TestTarget _ -> "test"
+      | _ -> "target"
+      };
+      target_tag = `${kind_prefix}-${unit.target.name}`;
+
+      plan_toml = emit_declarative_plan_toml(
+        pkgs,
+        root_pkg,
+        ws_root,
+        extra_root_srcs.toArray(),
+        target_triple,
+        host_triple,
+        unit.profile,
+        is_cdylib,
+        include_dev_deps,
+      );
+      plan_path = Path.join(layout.build, `plan-${target_tag}.toml`);
+      decl_write_atomic(plan_path, plan_toml);
+
+      one_shot = this.bctx.build_config.one_shot && !check;
+      profile_options = skc_profile_options(unit.profile).concat(
+        if (one_shot) skc_one_shot_options() else Array[],
+      );
+      skc = this.bctx.target_data.skc.process(profile_options);
+      skc.cwd(root_pkg.root());
+      unit.arch match {
+      | TargetArchHost() -> void
+      | TargetArchTriple(t) -> skc.arg(`--target=${t}`)
+      };
+      hasExplicitMcpu = this.bctx.build_config.skc_extra_options.any(o ->
+        o == "--mcpu" || o.startsWith("--mcpu=")
+      );
+      if (!hasExplicitMcpu) {
+        this.bctx.build_config.mcpu match {
+        | Some(cpu) -> skc.arg(`--mcpu=${cpu}`)
+        | None() ->
+          if (Environ.varOpt("SKC_MCPU").isSome()) {
+            skc.env("SKC_MCPU", "")
+          }
+        }
+      };
+      skc.args(Array["--plan", plan_path]);
+
+      state_db = Path.join(layout.dest, `state-${target_tag}.db`);
+      if (!one_shot) {
+        skc.args(
+          Array[
+            if (FileSystem.exists(state_db)) "--data" else "--init",
+            state_db,
+          ],
+        )
+      };
+      skc.args(
+        Array[
+          "--manifest",
+          Path.join(layout.dest, `external-${target_tag}.info`),
+          "--compile-commands",
+          Path.join(layout.dest, `compile_commands-${target_tag}.json`),
+        ],
+      );
+
+      unit.target.kind match {
+      | LibTarget(LibraryTypeCdylib()) -> skc.arg("--emit=cdylib")
+      | BinTarget(e)
+      | TestTarget(e) ->
+        skc.args(Array["--export-function-as", `${e}=skip_main`])
+      | _ -> void
+      };
+
+      if (check) {
+        skc.arg("--check")
+      } else {
+        outputs = this.outputs_for(unit);
+        assert(outputs.size() == 1);
+        skc.args(Array["-o", outputs[0].path])
+      };
+
+      unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
+        unit.target.name
+      }] (${unit.pkg.root()})`;
+      this.bctx.gctx.console.status(
+        if (check) "Checking" else "Compiling",
+        unit_name,
+      );
+      tagged_cc = Path.join(layout.dest, `compile_commands-${target_tag}.json`);
+      _ = System.subprocess(Array["rm", "-f", "--", tagged_cc]);
+      p = this.exec_cmd(skc);
+      if (
+        !one_shot &&
+        p.exitcode() == kSkcErrorMappingVersion &&
+        FileSystem.exists(state_db)
+      ) {
+        this.bctx.gctx.console.status(
+          "Discarding",
+          `${state_db}, written by a different skc`,
+        );
+        _ = System.subprocess(
+          Array["rm", "-f", "--", state_db, `${state_db}.blobs`],
+        );
+        skc.replace_arg("--data", "--init");
+        !p = this.exec_cmd(skc)
+      };
+      _ = this.check_cmd(p);
+      cc_dst = Path.join(layout.dest, "compile_commands.json");
+      if (FileSystem.exists(tagged_cc)) {
+        decl_write_atomic(cc_dst, FileSystem.readTextFile(tagged_cc))
+      } else if (FileSystem.exists(cc_dst)) {
+        _ = System.subprocess(Array["rm", "-f", "--", cc_dst])
+      };
+      if (!check) {
+        this.link_targets(unit)
+      }
+    };
+
+    // Link hardlink targets in a second pass after `__merged` has been built.
+    if (!check) {
+      for (unit in hardlink_units) {
+        this.prepare_unit(unit);
+        this.link_targets(unit)
+      }
+    };
+    true
   }
 
   private mutable fun compile_serial(plan: Array<Unit>, check: Bool): void {
@@ -948,6 +1282,38 @@ mutable class BuildRunner(
           skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
         };
         bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
+      | None() if (unit.pkg.manifest.build.present) ->
+        host_triple = this.bctx.target_data.host_target.toString();
+        target_triple = unit.arch match {
+        | TargetArchHost() -> host_triple
+        | TargetArchTriple(t) -> t.toString()
+        };
+        out_dir = Path.join(
+          this.layout_for(unit).build,
+          `decl-${unit.pkg.name()}-${unit.build_opts.relocation_model}`,
+        );
+        inherited_inc = this.collect_inherited_export_includes(
+          unit,
+          target_triple,
+        );
+        bs_out = evaluate_decl_build_for_sklib(
+          unit.pkg,
+          target_triple,
+          host_triple,
+          this.bctx.ws.package.root(),
+          inherited_inc,
+          unit.profile,
+          out_dir,
+        ){pic => unit.build_opts.relocation_model == "pic"};
+        if (!bs_out.preambles.isEmpty()) {
+          skc.env("SKC_PREAMBLE", bs_out.preambles.join(Path.listSeparator))
+        };
+        skc.args(bs_out.extra_sources);
+        skc.args(bs_out.libraries);
+        if (!bs_out.link_args.isEmpty()) {
+          skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
+        };
+        bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
       | None() -> void
       }
     };
@@ -1383,9 +1749,8 @@ private fun skc_profile_options(profile: String): Array<String> {
   }
 }
 
-// The skc options of a one-shot build: runs skc's reactive backend with a
-// disposable one-shot SKStore Context and hybrid local GC (--gc), keeping no
-// persistent state.db between runs.
+// The skc options of a one-shot build: runs skc with a disposable one-shot
+// SKStore Context, keeping no persistent state.db between runs.
 private fun skc_one_shot_options(): Array<String> {
   Array["--one-shot"]
 }
@@ -1416,7 +1781,7 @@ private fun hash_of(
 // NOTE: `merged` and `one_shot` are part of the artifact's identity, not just
 // of its freshness: a merged library additionally embeds the package's test
 // sources and the generated dispatcher, and a one-shot build bypasses
-// `state.db` and uses a different backend, so sharing artifact paths or
+// `state.db`, so sharing artifact paths or
 // `.fingerprints/<pkg>-<hash>/{link-args,link-status}` with incremental builds
 // would clobber incremental outputs and saved link plans behind `state.db`'s
 // back.

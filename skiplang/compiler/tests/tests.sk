@@ -155,11 +155,14 @@ private fun batchCompileInvalid(
   for ((si, shard) in shards.items()) {
     if (!shard.isEmpty()) {
       manifest = Path.join(outDir, `shard_${si}.manifest`);
+      logPath = Path.join(outDir, `shard_${si}.log`);
+      rcPath = Path.join(outDir, `shard_${si}.rc`);
       FileSystem.writeTextFile(manifest, shard.join("\n"));
       // `--batch` exits 2 when units fail (expected here) and prints their
-      // errors to stderr; we read results from the scratch dir, so discard it.
+      // errors to stderr; capture each shard's output and exit code so any
+      // premature shard crash/abort can be diagnosed immediately.
       cmds.push(
-        `env SKARGO_BIN=skc skc --batch '${manifest}' -O0 --no-inline >/dev/null 2>&1`,
+        `(env SKARGO_BIN=skc skc --batch '${manifest}' -O0 --no-inline >'${logPath}' 2>&1; echo $? >'${rcPath}')`,
       )
     }
   };
@@ -167,10 +170,8 @@ private fun batchCompileInvalid(
   if (!cmds.isEmpty()) {
     // Run the shards concurrently and wait for all of them.
     _ = System.subprocess(Array["sh", "-c", cmds.join(" & ") + " & wait"]);
-    // Diagnose a batch that produced no results at all (e.g. the `skc` on PATH
-    // got dispatched to the wrong entry and exited immediately): the shard
-    // stderr is discarded above, so without this the cause is invisible and
-    // every invalid test just reports a missing batch result (#1451).
+    // Diagnose any shard that failed to produce results for all of its units
+    // by reporting its exit code, first missing unit, and log tail (#1451).
     missing = 0;
     for (b in basenames) {
       (suite, name) = b.stripPrefix("invalid_tests/").splitLast("/");
@@ -189,7 +190,42 @@ private fun batchCompileInvalid(
             "shard_0.manifest",
           )}' -O0 --no-inline\` ` +
           `from the package directory to see the error\n`,
-      )
+      );
+      for ((si, shard) in shards.items()) {
+        if (shard.isEmpty()) continue;
+        shardMissing = 0;
+        firstMissing = "";
+        for (line in shard) {
+          parts = line.split(" ");
+          out = parts[0];
+          if (!FileSystem.exists(out) && !FileSystem.exists(out + ".err")) {
+            if (firstMissing.isEmpty() && parts.size() >= 3) {
+              !firstMissing = parts[2]
+            };
+            !shardMissing = shardMissing + 1
+          }
+        };
+        if (shardMissing > 0) {
+          rcPath = Path.join(outDir, `shard_${si}.rc`);
+          rcStr = if (FileSystem.exists(rcPath)) {
+            FileSystem.readTextFile(rcPath).trim()
+          } else {
+            "<missing>"
+          };
+          logPath = Path.join(outDir, `shard_${si}.log`);
+          print_error(
+            `  shard_${si}: rc=${rcStr}, missing=${shardMissing}/${shard.size()}, first_missing=${firstMissing}\n`,
+          );
+          if (FileSystem.exists(logPath)) {
+            logLines = FileSystem.readTextFile(logPath).split("\n");
+            startIdx = max(0, logLines.size() - 40);
+            print_error(`  --- tail of ${logPath} ---\n`);
+            for (li in Range(startIdx, logLines.size())) {
+              print_error(`  | ${logLines[li]}\n`)
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -341,13 +377,10 @@ private fun incrementalFrontendErrors(): void {
       System.subprocess(Array["test", "-f", output]).fromSuccess().success(),
       "Recovery compile did not create output",
     );
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // compile_cmd with SKC_STEP_SLICE_BYTES=1: every drain step of the reactive
@@ -433,454 +466,477 @@ private fun incrementalFailedSteps(): void {
     recovered = run(args.concat(Array["--data", data]));
     T.expectTrue(recovered.success(), "Recovery compile: " + recovered.stderr);
     T.expectEq(run(Array[output]).stdout, "3\n");
-  } catch {
-  | exn ->
-    _ = run(Array["rm", "-r", dir]);
-    throw exn
-  };
-  removed = run(Array["rm", "-r", dir]);
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = run(Array["rm", "-r", dir]);
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
-// The bounds pass (--bounds, default on) should remove provably redundant
-// array bounds checks (Range loops, unsigned guards, ZeroExtend indices,
-// while-increment loops) while preserving checks when safety is not proven
-// (signed negative indices, off-by-one increments, facts lost at joins).
-// Verify both per-function emitted LLVM IR (with --verify) and in-process
-// runtime behavior (zero extra subprocesses).
-private fun boundsPassEliminatesCheck(): void {
-  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
-  T.expectTrue(temp.success(), temp.stderr);
-  dir = temp.stdout.trim();
-  source = dir + "/input.sk";
-  onLl = dir + "/on.ll";
-  offLl = dir + "/off.ll";
-  FileSystem.writeTextFile(
-    source,
-    "@export(\"bounds_sum_range\")\n" +
-      "fun bounds_sum_range(arr: Array<Int>): Int {\n" +
-      "  s = 0;\n" +
-      "  for (i in Range(0, arr.size())) {\n" +
-      "    !s = s + arr.get(i)\n" +
-      "  };\n" +
-      "  s\n" +
-      "}\n" +
-      "@export(\"bounds_guarded_unsigned\")\n" +
-      "fun bounds_guarded_unsigned(arr: Array<Int>, i: Int): Int {\n" +
-      "  if (i.ult(arr.size())) arr.get(i) else -1\n" +
-      "}\n" +
-      "@export(\"bounds_guarded_u8\")\n" +
-      "fun bounds_guarded_u8(arr: Array<Int>, u: UInt8): Int {\n" +
-      "  idx = u.toInt();\n" +
-      "  if (idx < arr.size()) arr.get(idx) else -1\n" +
-      "}\n" +
-      "@export(\"bounds_while_inc\")\n" +
-      "fun bounds_while_inc(arr: Array<Int>): Int {\n" +
-      "  s = 0;\n" +
-      "  i = 0;\n" +
-      "  while (i < arr.size()) {\n" +
-      "    !s = s + arr.get(i);\n" +
-      "    !i = i + 1\n" +
-      "  };\n" +
-      "  s\n" +
-      "}\n" +
-      "@export(\"bounds_keep_neg_signed\")\n" +
-      "fun bounds_keep_neg_signed(arr: Array<Int>, i: Int): Int {\n" +
-      "  if (i < arr.size()) arr.get(i) else -1\n" +
-      "}\n" +
-      "@export(\"bounds_keep_off_by_one\")\n" +
-      "fun bounds_keep_off_by_one(arr: Array<Int>): Int {\n" +
-      "  s = 0;\n" +
-      "  for (i in Range(0, arr.size())) {\n" +
-      "    !s = s + arr.get(i + 1)\n" +
-      "  };\n" +
-      "  s\n" +
-      "}\n" +
-      "@export(\"bounds_keep_after_join\")\n" +
-      "fun bounds_keep_after_join(arr: Array<Int>, i: Int, cond: Bool): Int {\n" +
-      "  s = 0;\n" +
-      "  if (cond) {\n" +
-      "    if (i.ult(arr.size())) !s = s + 1\n" +
-      "  };\n" +
-      "  s + arr.get(i)\n" +
-      "}\n" +
-      "fun main(): void { void }\n",
-  );
+// Verify top-level block pre-splitting produces identical ASTs and resolved
+// source positions to whole-file `SkipParse.parseFile`, keeps unaffected block
+// texts/keys stable across edits, and falls back cleanly on unbalanced input.
+private fun incrementalBlockParseParityAndReuse(): void {
+  prevMin = Environ.varOpt("SKC_BLOCK_PARSE_MIN_BYTES");
+  Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", "0");
   try {
-    compile = (output, extra) ~>
-      System.subprocess(
-        kSkcDispatch
-          .concat(
-            Array[
-              "skc",
-              "--no-incremental-backend",
-              "--verify",
-              "-O0",
-              "--emit=llvm-ir",
-              "-o",
-              output,
-            ],
-          )
-          .concat(extra)
-          .concat(Array[source]),
-      ).fromSuccess();
-    on = compile(onLl, Array<String>[]);
-    T.expectTrue(on.success(), "compile with bounds: " + on.stderr);
-    off = compile(offLl, Array["--no-bounds"]);
-    T.expectTrue(off.success(), "compile with --no-bounds: " + off.stderr);
-    boundsSyms = Array[
-      "bounds_sum_range",
-      "bounds_guarded_unsigned",
-      "bounds_guarded_u8",
-      "bounds_while_inc",
-      "bounds_keep_neg_signed",
-      "bounds_keep_off_by_one",
-      "bounds_keep_after_join",
-    ];
-    onFns = extractLLVMFunctionsFromFile(onLl, boundsSyms).i0;
-    offFns = extractLLVMFunctionsFromFile(offLl, boundsSyms).i0;
-    countInFn = (fns: Map<String, String>, sym: String) -> {
-      fnBody = fns.maybeGet(sym).fromSome(`missing @${sym} in LLVM IR`);
-      fnBody.split("throwOutOfBounds").size() - 1
-    };
-    for (sym in Array[
-      "bounds_sum_range",
-      "bounds_guarded_unsigned",
-      "bounds_guarded_u8",
-      "bounds_while_inc",
-    ]) {
-      onRefs = countInFn(onFns, sym);
-      offRefs = countInFn(offFns, sym);
-      T.expectEq(
-        onRefs,
-        0,
-        `${sym} should eliminate bounds check, got ${onRefs} throwOutOfBounds refs`,
+    src1 =
+      "/* leading block comment\n" +
+      "   spanning lines */\n" +
+      "module DemoBlock;\n" +
+      "\n" +
+      "const kBase: Int = 10;\n" +
+      "\n" +
+      "class Pair(a: Int, b: Int)\n" +
+      "\n" +
+      "@no_inline\n" +
+      "fun first(x: Int): String {\n" +
+      "  // template with nested braces\n" +
+      "  `v=${x + kBase}`\n" +
+      "}\n" +
+      "\n" +
+      "fun second(p: Pair): Int {\n" +
+      "  p.a + p.b\n" +
+      "}\n" +
+      "\n" +
+      "module end;\n";
+    file = FileCache.InputSource(None(), "demo_block.sk");
+    whole = SkipParse.parseFile(file, src1);
+    blocksOpt = SkipBlockParse.splitTopLevelBlocks(
+      src1,
+      SkipBlockParse.minSplitBytes(),
+    );
+    T.expectTrue(blocksOpt.isSome(), "expected src1 to split into blocks");
+    blocks = blocksOpt.fromSome();
+    T.expectTrue(
+      blocks.size() >= 6,
+      `expected >=6 blocks, got ${blocks.size()}`,
+    );
+
+    allDefs = mutable Vector<SkipAst.Definition>[];
+    mergedSyms = mutable Map<SourcePositions.Symbol, Position>[];
+    for (b in blocks) {
+      ba = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(b.kind, b.moduleNameOpt, b.text),
       );
+      T.expectTrue(ba.ok, `block ${b.key} failed to parse`);
+      for (d in ba.defs) allDefs.push(d);
+      for (sym => pos in ba.symbols) {
+        T.expectFalse(
+          mergedSyms.containsKey(sym),
+          `duplicate symbol ${sym.join("/")}`,
+        );
+        mergedSyms.set(
+          sym,
+          Position.create(pos.line() + b.startLine, pos.column()),
+        )
+      }
+    };
+    T.expectEq(allDefs.size(), whole.defs.size(), "definition count parity");
+    for (sym => pos in whole.symbols) {
       T.expectTrue(
-        offRefs >= 1,
-        `${sym} with --no-bounds should keep check, got ${offRefs}`,
-      )
+        mergedSyms.containsKey(sym),
+        `missing symbol ${sym.join("/")}`,
+      );
+      T.expectEq(mergedSyms[sym], pos, `position parity for ${sym.join("/")}`)
     };
-    for (sym in Array[
-      "bounds_keep_neg_signed",
-      "bounds_keep_off_by_one",
-      "bounds_keep_after_join",
-    ]) {
-      onRefs = countInFn(onFns, sym);
-      T.expectTrue(
-        onRefs >= 1,
-        `${sym} must NOT eliminate bounds check, got ${onRefs}`,
-      )
-    };
-
-    // Runtime soundness check in-process (compiled by the tested skc with --bounds).
-    a = Array[10, 20, 30];
-    sumRange = (arr: Array<Int>) -> {
-      s = 0;
-      for (i in Range(0, arr.size())) !s = s + arr.get(i);
-      s
-    };
-    guardedUnsigned = (arr: Array<Int>, i: Int) ->
-      if (i.ult(arr.size())) arr.get(i) else -1;
-    guardedU8 = (arr: Array<Int>, u: UInt8) -> {
-      idx = u.toInt();
-      if (idx < arr.size()) arr.get(idx) else -1
-    };
-    whileInc = (arr: Array<Int>) -> {
-      s = 0;
-      i = 0;
-      while (i < arr.size()) {
-        !s = s + arr.get(i);
-        !i = i + 1
+    mergedSymsFrozen = mergedSyms.chill();
+    defRange = (d: SkipAst.Definition) ->
+      d match {
+      | SkipAst.DModule(fr, _) -> fr
+      | SkipAst.DModuleEnd(fr) -> fr
+      | SkipAst.DConst(c) -> c.name.i0
+      | SkipAst.DClass(c) -> c.range
+      | SkipAst.DFun(f) -> f.name.i0
+      | SkipAst.DType(t) -> t.name.i0
+      | SkipAst.DMalias(m) -> m.pos
       };
-      s
-    };
-    keepNegSigned = (arr: Array<Int>, i: Int) ->
-      if (i < arr.size()) arr.get(i) else -1;
-    keepOffByOne = (arr: Array<Int>) -> {
-      s = 0;
-      for (i in Range(0, arr.size())) !s = s + arr.get(i + 1);
-      s
-    };
-    keepAfterJoin = (arr: Array<Int>, i: Int, cond: Bool) -> {
-      s = 0;
-      if (cond) {
-        if (i.ult(arr.size())) !s = s + 1
-      };
-      s + arr.get(i)
-    };
-    T.expectEq(sumRange(a), 60);
-    T.expectEq(guardedUnsigned(a, 2), 30);
-    T.expectEq(guardedUnsigned(a, -1), -1);
-    T.expectEq(guardedU8(a, UInt8::truncate(1)), 20);
-    T.expectEq(whileInc(a), 60);
-    for ((label, thunk) in Array[
-      ("neg_signed", () -> keepNegSigned(a, -1)),
-      ("off_by_one", () -> keepOffByOne(a)),
-      ("after_join", () -> keepAfterJoin(a, 5, true)),
-    ]) {
-      threw = try {
-        _ = thunk();
-        false
-      } catch {
-      | OutOfBounds _ -> true
-      | _ -> false
-      };
-      T.expectTrue(threw, `${label} must throw OutOfBounds`)
-    };
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]);
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
-}
-
-// IR check for `tests/Native/BoundsSignedNonneg.sk` (whose runtime behavior
-// is exercised by the `@exptest` itself): signed non-negativity guards
-// (`i >= 0`, `0 <= i`, `!(i < 0)`, `i > -1`, `i == 0`, etc.) combined with
-// `i < arr.size()` must eliminate `throwOutOfBounds` in the sequential
-// optimizer with `--verify`, while unsound guards (`i >= -1`, `i > Int::min`,
-// `i <= arr.size()`, `i + 1 < arr.size()`, `||`, wrong array) must keep it.
-private fun boundsSignedNonnegElimination(): void {
-  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
-  T.expectTrue(temp.success(), temp.stderr);
-  dir = temp.stdout.trim();
-  output = dir + "/out.ll";
-  try {
-    compiled = System.subprocess(
-      kSkcDispatch.concat(
-        Array[
-          "skc",
-          "--no-incremental-backend",
-          "--verify",
-          "-O0",
-          "--emit=llvm-ir",
-          "--export-function-as",
-          "Native_BoundsSignedNonneg.main=skip_main",
-          "-o",
-          output,
-          "tests/Native/BoundsSignedNonneg.sk",
-        ],
-      ),
-    ).fromSuccess();
-    T.expectTrue(compiled.success(), compiled.stderr);
-
-    eliminated = Array[
-      "sktest_bounds_ge_zero",
-      "sktest_bounds_zero_le",
-      "sktest_bounds_not_lt_zero",
-      "sktest_bounds_gt_neg_one",
-      "sktest_bounds_reversed_and",
-      "sktest_bounds_nested_if",
-      "sktest_bounds_ge_pos_const",
-      "sktest_bounds_eq_zero",
-      "sktest_bounds_while_signed",
-    ];
-    retained = Array[
-      "sktest_bounds_keep_ge_neg_one",
-      "sktest_bounds_keep_gt_int_min",
-      "sktest_bounds_keep_le_size",
-      "sktest_bounds_keep_add_one",
-      "sktest_bounds_keep_off_by_one",
-      "sktest_bounds_keep_or_join",
-      "sktest_bounds_keep_other_array",
-    ];
-    fns = extractLLVMFunctionsFromFile(output, eliminated.concat(retained)).i0;
-    for (sym in eliminated) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectTrue(
-        !instrs.any(l -> l.contains("throwOutOfBounds")),
-        `expected bounds check eliminated in @${sym}, got:\n${instrs.join(
-          "\n",
-        )}`,
-      )
-    };
-
-    for (sym in retained) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectTrue(
-        instrs.any(l -> l.contains("throwOutOfBounds")),
-        `expected bounds check retained in @${sym}, got:\n${instrs.join("\n")}`,
-      )
-    }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
-}
-
-// IR check for `tests/Native/ControlBoolBranch.sk` (whose runtime behavior is
-// exercised by the `@exptest` itself): dominating boolean branch propagation,
-// same-target bool-arg `If` collapse, and `!!x -> x` peephole must simplify
-// redundant branches at `-O0` (before LLVM) with `--verify`, while keeping
-// non-dominated join-point and loop-varying branches intact.
-private fun controlDominatingBoolBranch(): void {
-  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
-  T.expectTrue(temp.success(), temp.stderr);
-  dir = temp.stdout.trim();
-  output = dir + "/out.ll";
-  try {
-    compiled = System.subprocess(
-      kSkcDispatch.concat(
-        Array[
-          "skc",
-          "--no-incremental-backend",
-          "--verify",
-          "-O0",
-          "--emit=llvm-ir",
-          "--export-function-as",
-          "Native_ControlBoolBranch.main=skip_main",
-          "-o",
-          output,
-          "tests/Native/ControlBoolBranch.sk",
-        ],
-      ),
-    ).fromSuccess();
-    T.expectTrue(compiled.success(), compiled.stderr);
-    zeroBranchSyms = Array[
-      "sktest_ctrl_redundant_expr",
-      "sktest_ctrl_double_not",
-      "sktest_ctrl_or_false",
-      "sktest_ctrl_and_true",
-      "sktest_ctrl_same_val_tautology",
-    ];
-    oneBranchSyms = Array["sktest_ctrl_nested_if", "sktest_ctrl_nested_not"];
-    extraCtrlSyms = Array[
-      "sktest_ctrl_dominated_after_diamond",
-      "sktest_ctrl_loop_invariant_guard",
-      "sktest_ctrl_triangle_join",
-      "sktest_ctrl_loop_changing_bool",
-    ];
-    fns = extractLLVMFunctionsFromFile(
-      output,
-      zeroBranchSyms.concat(oneBranchSyms).concat(extraCtrlSyms),
-    ).i0;
-
-    countCondBranches = (instrs: Array<String>) ->
-      instrs.filter(l -> l.startsWith("br i1 ")).collect(Array).size();
-
-    for (sym in zeroBranchSyms) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
+    wholeDefsArr = whole.defs.collect(Array);
+    for (idx in Range(0, wholeDefsArr.size())) {
+      gotRange = defRange(allDefs[idx]).range.resolve(mergedSymsFrozen);
+      expRange = defRange(wholeDefsArr[idx]).range.resolve(whole.symbols);
       T.expectEq(
-        countCondBranches(instrs),
-        0,
-        `expected 0 conditional branches in @${sym}, got:\n${instrs.join(
-          "\n",
-        )}`,
+        gotRange,
+        expRange,
+        `resolved FileRange parity for definition #${idx}`,
       )
     };
 
-    doubleNotInstrs = extractInstrsFromLLVMFunction(
-      fns,
-      "sktest_ctrl_double_not",
+    // Editing `first` by adding 3 lines must keep `second`'s key & text identical.
+    src2 = src1.replace(
+      "  `v=${x + kBase}`\n",
+      "  y = x + 1;\n  z = y + 2;\n  `v=${z + kBase}`\n",
     );
-    T.expectFalse(
-      doubleNotInstrs.any(l -> l.contains("icmp")),
-      `expected no icmp in @sktest_ctrl_double_not, got:\n${doubleNotInstrs.join(
-        "\n",
-      )}`,
+    blocks2 = SkipBlockParse.splitTopLevelBlocks(src2, 0).fromSome();
+    sec1 = blocks.find(b -> b.key == "fun:second#0").fromSome();
+    sec2 = blocks2.find(b -> b.key == "fun:second#0").fromSome();
+    T.expectEq(
+      sec1.text,
+      sec2.text,
+      "unaffected block text must stay identical",
+    );
+    T.expectEq(sec2.startLine, sec1.startLine + 2, "startLine shifted by +2");
+
+    // Unbalanced braces must return None() (sound whole-file fallback).
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "fun a(): void {\n  x = 1;\n",
+        0,
+      ).isNone(),
+      "unbalanced input must fall back",
     );
 
-    tautInstrs = extractInstrsFromLLVMFunction(
-      fns,
-      "sktest_ctrl_same_val_tautology",
+    // Trailing code after `module end;` or block comment after `module Foo;`
+    // must fall back to whole-file parsing rather than silently dropping code.
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo;\nfun a(): void {}\nmodule end; fun lost(): void {}\n",
+        0,
+      ).isNone(),
+      "trailing code after module end; must fall back",
     );
     T.expectTrue(
-      tautInstrs.any(l -> l == "ret i1 1" || l == "ret i1 true"),
-      `expected constant true return in @sktest_ctrl_same_val_tautology, got:\n${tautInstrs.join(
-        "\n",
-      )}`,
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo; /* multi-line\ncomment */\nfun a(): void {}\nmodule end;\n",
+        0,
+      ).isNone(),
+      "block comment after module Foo; must fall back",
     );
 
-    for (sym in oneBranchSyms) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectEq(
-        countCondBranches(instrs),
-        1,
-        `expected 1 conditional branch in @${sym}, got:\n${instrs.join("\n")}`,
-      )
+    // Unclosed `module Foo;` at EOF must fall back so SkipParse reports error.
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo;\nfun a(): void {}\nfun b(): void {}\n",
+        0,
+      ).isNone(),
+      "unclosed module must fall back",
+    );
+
+    // Multi-line continuation (`type T =\n  mutable ...;`) and char literal
+    // `')'` inside `@annot(')')` must not split mid-declaration.
+    multiSrc =
+      "type Alias =\n  mutable Vector<Int>;\n\n" +
+      "@annot(')')\nfun afterAnnot(): Int {\n  42\n}\n";
+    multiBlocks = SkipBlockParse.splitTopLevelBlocks(multiSrc, 0).fromSome();
+    T.expectEq(multiBlocks.size(), 2, "multi-line type + @annot(')') blocks");
+    T.expectEq(multiBlocks[0].key, "type:Alias#0", "multi-line type key");
+    T.expectEq(multiBlocks[1].key, "fun:afterAnnot#0", "@annot(')') fun key");
+
+    // `SKC_NO_BLOCK_PARSE=0` must not disable splitting; `=1` must disable it.
+    prevNo = Environ.varOpt("SKC_NO_BLOCK_PARSE");
+    try {
+      Environ.set_var("SKC_NO_BLOCK_PARSE", "0");
+      T.expectTrue(
+        SkipBlockParse.splitTopLevelBlocks(
+          src1,
+          SkipBlockParse.minSplitBytes(),
+        ).isSome(),
+        "SKC_NO_BLOCK_PARSE=0 must keep block parsing enabled",
+      );
+      Environ.set_var("SKC_NO_BLOCK_PARSE", "1");
+      T.expectTrue(
+        SkipBlockParse.splitTopLevelBlocks(
+          src1,
+          SkipBlockParse.minSplitBytes(),
+        ).isNone(),
+        "SKC_NO_BLOCK_PARSE=1 must disable block parsing",
+      );
+    } finally {
+      prevNo match {
+      | Some(v) -> Environ.set_var("SKC_NO_BLOCK_PARSE", v)
+      | None() -> Environ.remove_var("SKC_NO_BLOCK_PARSE")
+      }
     };
 
-    diamondInstrs = extractInstrsFromLLVMFunction(
-      fns,
-      "sktest_ctrl_dominated_after_diamond",
-    );
-    T.expectEq(
-      countCondBranches(diamondInstrs),
-      2,
-      `expected 2 conditional branches in @sktest_ctrl_dominated_after_diamond, got:\n${diamondInstrs.join(
-        "\n",
-      )}`,
-    );
+    // Read-only `.sklib` dependency packages must not be block-split, while
+    // root sources (`None()`) and the current library (`Some("mylib")`) must.
+    depCfg = SkipBlockParse.BlockParseConfigFile(16, SortedSet["std", "cli"]);
     T.expectFalse(
-      diamondInstrs.any(l -> l.contains("99")),
-      `expected dead branch value 99 eliminated in @sktest_ctrl_dominated_after_diamond, got:\n${diamondInstrs.join(
-        "\n",
-      )}`,
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(Some("std"), "Context.sk"),
+        src1,
+      ),
+      "sklib dependency package must skip block splitting",
+    );
+    T.expectTrue(
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(None(), "main.sk"),
+        src1,
+      ),
+      "root package file above threshold must be block-split",
+    );
+    T.expectTrue(
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(Some("mylib"), "big.sk"),
+        src1,
+      ),
+      "current library package above threshold must be block-split",
     );
 
-    loopGuardInstrs = extractInstrsFromLLVMFunction(
-      fns,
-      "sktest_ctrl_loop_invariant_guard",
-    );
-    T.expectEq(
-      countCondBranches(loopGuardInstrs),
-      2,
-      `expected 2 conditional branches in @sktest_ctrl_loop_invariant_guard, got:\n${loopGuardInstrs.join(
-        "\n",
-      )}`,
-    );
-    T.expectFalse(
-      loopGuardInstrs.any(l -> l.contains("999")),
-      `expected dead branch value 999 eliminated in @sktest_ctrl_loop_invariant_guard, got:\n${loopGuardInstrs.join(
-        "\n",
-      )}`,
-    );
+    // CST-to-AST conversion errors (`SkipError.error` inside `ConvertTree`)
+    // must be caught by `parseBlock` and surfaced as `ok == false` rather than
+    // escaping `blockAstDir` outside `SkipError.catchErrors`.
+    badConvertSrc = "fun bad(): void { #forEachConcreteChild(Foo<Int>, C) { void } }\n";
+    for (kind in Array[SkipBlockParse.BkWholeFile(), SkipBlockParse.BkDecl()]) {
+      badRes = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(kind, None(), badConvertSrc),
+        "bad#0",
+      );
+      T.expectFalse(
+        badRes.ok,
+        "ConvertTree SkipErrorException must return ok=false",
+      );
+    };
+  } finally {
+    prevMin match {
+    | Some(v) -> Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", v)
+    | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
+    }
+  }
+}
 
-    // Soundness: triangle join must retain both branches on `b`.
-    triInstrs = extractInstrsFromLLVMFunction(fns, "sktest_ctrl_triangle_join");
-    T.expectEq(
-      countCondBranches(triInstrs),
-      2,
-      `expected 2 conditional branches in @sktest_ctrl_triangle_join, got:\n${triInstrs.join(
-        "\n",
-      )}`,
-    );
+fun logMacroMetadata(): void {
+  src1 =
+    "module Logger;\n" +
+    "class Metadata(t: String, f: String, l: Int) {\n" +
+    "  static fun create(t: String, f: String, l: Int): Metadata {\n" +
+    "    Metadata(t, f, l)\n" +
+    "  }\n" +
+    "}\n" +
+    "module end;\n" +
+    "module MyMod;\n" +
+    "fun inMod(f: (String, Logger.Metadata) -> void): void {\n" +
+    "  #log(f, \"hello\")\n" +
+    "}\n" +
+    "module end;\n" +
+    "fun atRoot(f: (String, Logger.Metadata) -> void): void {\n" +
+    "  #log(\n" +
+    "    f,\n" +
+    "    \"world\",\n" +
+    "  )\n" +
+    "}\n";
+  file = FileCache.InputSource(Some("demo_pkg"), "demo/log_test.sk");
+  ctx = SKStore.Context::mcreate{};
+  parseDefs = (text: String) -> {
+    parsed = SkipParse.parseFile(file, text);
+    SkipParse.DefsFile(parsed.defs, parsed.symbols)
+  };
+  fileDir = ctx.mkdir(
+    FileCache.InputSource::keyType,
+    SKStore.StringFile::type,
+    FileCache.fileDirName,
+    Array[(file, SKStore.StringFile(src1))],
+  );
+  astDir = ctx.mkdir(
+    FileCache.InputSource::keyType,
+    SkipParse.DefsFile::type,
+    SkipParse.astDirName,
+    Array[(file, parseDefs(src1))],
+  );
+  SourcePositions.populate(ctx, astDir);
+  (defsDir, _) = SkipExpand.program(ctx, astDir, false);
+  ctx.update();
 
-    // Loop-varying flag: outer branch in loop remains (2 branches total:
-    // loop condition + outer `if (flag)`), while inner redundant arms (100/200)
-    // are eliminated.
-    loopVarInstrs = extractInstrsFromLLVMFunction(
-      fns,
-      "sktest_ctrl_loop_changing_bool",
-    );
-    T.expectEq(
-      countCondBranches(loopVarInstrs),
-      2,
-      `expected 2 conditional branches in @sktest_ctrl_loop_changing_bool, got:\n${loopVarInstrs.join(
-        "\n",
-      )}`,
-    );
-    T.expectFalse(
-      loopVarInstrs.any(l -> l.contains("100") || l.contains("200")),
-      `expected dead inner arm constants 100/200 eliminated in @sktest_ctrl_loop_changing_bool, got:\n${loopVarInstrs.join(
-        "\n",
-      )}`,
-    )
+  // Synthetic none range resolves to 0; missing non-empty anchor throws.
+  T.expectEq(SourcePositions.resolveLine(ctx, FileRange.builtin), 0);
+  threwMissing = false;
+  try {
+    badRange = FileRange{
+      file,
+      range => SourcePositions.Range{
+        start => SourcePositions.Point{
+          symbol => Array["NoSuchAnchor"],
+          line => 0,
+          column => 0,
+        },
+        end => SourcePositions.Point{
+          symbol => Array["NoSuchAnchor"],
+          line => 0,
+          column => 0,
+        },
+      },
+    };
+    _ = SourcePositions.resolveLine(ctx, badRange)
   } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
+  | _ -> !threwMissing = true
   };
   T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    threwMissing,
+    "resolveLine must throw when a non-empty anchor is missing",
   );
+
+  extractLogMeta = (funKey: String) -> {
+    df = defsDir.get(ctx, SKStore.SID(funKey));
+    body = df.value match {
+    | GlobalEnv.EFun(fd) ->
+      fd.body match {
+      | Some(bodyFn) -> bodyFn(ctx)
+      | None() -> invariant_violation(`expected body for ${funKey}`)
+      }
+    | _ -> invariant_violation(`expected DFun for ${funKey}`)
+    };
+    body.i1 match {
+    | SkipAst.Call(_, _, Positional(args)) ->
+      args[1].i1.i1 match {
+      | SkipAst.Call(
+        (
+          _,
+          SkipAst.StaticDot(
+            (_, SkipAst.Cstr((_, "Logger.Metadata"), _)),
+            (_, "create"),
+          ),
+        ),
+        _,
+        Positional(margs),
+      ) ->
+        modStr = margs[0].i1.i1 match {
+        | SkipAst.Literal(SkipAst.StringLiteral(s)) -> s
+        | _ -> invariant_violation("expected StringLiteral module name")
+        };
+        fileStr = margs[1].i1.i1 match {
+        | SkipAst.Literal(SkipAst.StringLiteral(s)) -> s
+        | _ -> invariant_violation("expected StringLiteral file path")
+        };
+        lineInt = margs[2].i1.i1 match {
+        | SkipAst.Literal(SkipAst.IntLiteral(n)) -> n
+        | _ -> invariant_violation("expected IntLiteral line number")
+        };
+        (modStr, fileStr, lineInt)
+      | _ ->
+        invariant_violation(
+          "expected qualified Logger.Metadata::create StaticDot call",
+        )
+      }
+    | _ -> invariant_violation("expected expanded #log Call")
+    }
+  };
+
+  (m1, f1, l1) = extractLogMeta("fun:MyMod.inMod");
+  T.expectEq(m1, "MyMod", "#log inside module must record module name");
+  T.expectEq(f1, "demo/log_test.sk", "#log must record clean file path");
+  T.expectEq(l1, 10, "#log inside module must record 1-based line number");
+
+  (m2, f2, l2) = extractLogMeta("fun:atRoot");
+  T.expectEq(m2, "", "#log outside module must record empty module name");
+  T.expectEq(
+    f2,
+    "demo/log_test.sk",
+    "#log at root must record clean file path",
+  );
+  T.expectEq(l2, 14, "multi-line #log at root must record 1-based start line");
+
+  // Incremental edit 1: prepend 3 blank lines above both functions; both
+  // resolved line numbers must invalidate and advance by +3.
+  src2 = "\n\n\n" + src1;
+  fileDir.writeArray(ctx, file, Array[SKStore.StringFile(src2)]);
+  astDir.writeArray(ctx, file, Array[parseDefs(src2)]);
+  ctx.update();
+
+  (_, _, l1Shifted) = extractLogMeta("fun:MyMod.inMod");
+  (_, _, l2Shifted) = extractLogMeta("fun:atRoot");
+  T.expectEq(l1Shifted, 13, "shifted #log inside module must update line");
+  T.expectEq(l2Shifted, 17, "shifted #log at root must update line");
+
+  // Incremental edit 2: append an unrelated function below; existing line
+  // numbers must stay unchanged.
+  src3 = src2 + "fun trailing(): Int { 1 }\n";
+  fileDir.writeArray(ctx, file, Array[SKStore.StringFile(src3)]);
+  astDir.writeArray(ctx, file, Array[parseDefs(src3)]);
+  ctx.update();
+
+  (_, _, l1After) = extractLogMeta("fun:MyMod.inMod");
+  (_, _, l2After) = extractLogMeta("fun:atRoot");
+  T.expectEq(l1After, 13);
+  T.expectEq(l2After, 17)
+}
+
+private fun logMacroEndToEnd(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/log_e2e.sk";
+  bin = dir + "/log_e2e.bin";
+  data = dir + "/state.db";
+
+  baseSrc =
+    "fun emit(msg: String, meta: Logger.Metadata): void {\n" +
+    "  print_string(`${meta.typename}|${meta.filename}|${meta.lineno}|${msg}`)\n" +
+    "}\n" +
+    "module MyMod;\n" +
+    "class Worker() {\n" +
+    "  fun run(): void {\n" +
+    "    #log(emit, \"in_method\")\n" +
+    "  }\n" +
+    "}\n" +
+    "fun inMod(): void {\n" +
+    "  #log(emit, \"in_mod\")\n" +
+    "}\n" +
+    "module end;\n" +
+    "module ShadowMod;\n" +
+    "class Logger()\n" +
+    "fun inShadow(): void {\n" +
+    "  #log(\n" +
+    "    emit,\n" +
+    "    \"shadow\",\n" +
+    "  )\n" +
+    "}\n" +
+    "module end;\n" +
+    "fun main(): void {\n" +
+    "  MyMod.Worker().run();\n" +
+    "  MyMod.inMod();\n" +
+    "  ShadowMod.inShadow();\n" +
+    "  #log(emit, \"at_root\")\n" +
+    "}\n";
+
+  args = compile_cmd(Array[source], bin);
+  writeSource = (contents: String, timestamp: String) -> {
+    FileSystem.writeTextFile(source, contents);
+    touched = System.subprocess(
+      Array["touch", "-t", timestamp, source],
+    ).fromSuccess();
+    T.expectTrue(touched.success(), touched.stderr)
+  };
+  try {
+    writeSource(baseSrc, "200001010000.01");
+    init = System.subprocess(args.concat(Array["--init", data])).fromSuccess();
+    T.expectTrue(
+      init.success(),
+      "Initial #log compile failed:\n" + init.stderr,
+    );
+    run1 = System.subprocess(Array[bin]).fromSuccess();
+    T.expectTrue(run1.success(), "Initial #log run failed:\n" + run1.stderr);
+    expected1 =
+      `MyMod|${source}|7|in_method\n` +
+      `MyMod|${source}|11|in_mod\n` +
+      `ShadowMod|${source}|17|shadow\n` +
+      `|${source}|27|at_root\n`;
+    T.expectEq(run1.stdout, expected1);
+
+    // Prepend 2 blank lines and recompile incrementally via --data.
+    writeSource("\n\n" + baseSrc, "200001010000.05");
+    inc = System.subprocess(args.concat(Array["--data", data])).fromSuccess();
+    T.expectTrue(
+      inc.success(),
+      "Incremental #log compile failed:\n" + inc.stderr,
+    );
+    run2 = System.subprocess(Array[bin]).fromSuccess();
+    T.expectTrue(
+      run2.success(),
+      "Incremental #log run failed:\n" + run2.stderr,
+    );
+    expected2 =
+      `MyMod|${source}|9|in_method\n` +
+      `MyMod|${source}|13|in_mod\n` +
+      `ShadowMod|${source}|19|shadow\n` +
+      `|${source}|29|at_root\n`;
+    T.expectEq(run2.stdout, expected2);
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", dir])
+  }
 }
 
 // End-to-end validation of `--local-gc` at both -O0 and -O2 under
@@ -1014,609 +1070,19 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
     for (opt in Array["-O0", "-O2"]) {
       bin = `${dir}/prog_${opt}`;
       compiled = System.subprocess(
-        kSkcDispatch.concat(Array["skc", "--local-gc", opt, "-o", bin, source]),
+        kSkcDispatch.concat(Array["skc", opt, "-o", bin, source]),
       ).fromSuccess();
-      T.expectTrue(
-        compiled.success(),
-        `compile --local-gc ${opt}: ${compiled.stderr}`,
-      );
+      T.expectTrue(compiled.success(), `compile ${opt}: ${compiled.stderr}`);
       ran = System.subprocess(
         Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
       ).fromSuccess();
-      T.expectTrue(ran.success(), `run --local-gc ${opt}: ${ran.stderr}`);
-      T.expectEq(ran.stdout, expected, `output --local-gc ${opt}`);
+      T.expectTrue(ran.success(), `run ${opt}: ${ran.stderr}`);
+      T.expectEq(ran.stdout, expected, `output ${opt}`);
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]);
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
-}
-
-// Single-pass @gc helper: reads an emitted .ll file, checks for an optional
-// forbidden substring, and extracts only the requested `@symbol(` definitions
-// into a compact Map<String, String>. Running inside `@gc` lets the obstack
-// reclaim the multi-MB .ll text and split vector immediately on return instead
-// of retaining gigabytes of intermediate strings in `--one-shot` test workers.
-@gc
-private fun extractLLVMFunctionsFromFile(
-  path: String,
-  symbols: Array<String>,
-  forbidden: String = "",
-): (Map<String, String>, Bool) {
-  llText = FileSystem.readTextFile(path);
-  hasForbidden = !forbidden.isEmpty() && llText.contains(forbidden);
-  wanted = Set::createFromItems(symbols);
-  result = mutable Map<String, String>[];
-  chunks = llText.split("\ndefine ");
-  for (i in Range(1, chunks.size())) {
-    chunk = chunks[i];
-    header = chunk.splitFirst("\n").i0;
-    if (header.contains("@")) {
-      afterAt = header.splitFirst("@").i1;
-      if (afterAt.contains("(")) {
-        sym = afterAt.splitFirst("(").i0;
-        if (wanted.contains(sym)) {
-          body = chunk.splitFirst("\n}\n").i0;
-          result.set(sym, "define " + body + "\n}\n");
-        }
-      }
-    }
-  };
-  (result.chill(), hasForbidden)
-}
-
-private fun extractInstrsFromLLVMFunction(
-  fns: Map<String, String>,
-  symbol: String,
-): Array<String> {
-  fnBody = fns
-    .maybeGet(symbol)
-    .fromSome(`Function @${symbol} not found in emitted LLVM IR`);
-  lines = fnBody.split("\n");
-  instrs = mutable Vector<String>[];
-  for (i in Range(1, lines.size())) {
-    raw = lines[i];
-    if (raw == "}") break void;
-    line = raw.trim();
-    if (!line.isEmpty() && !line.endsWith(":")) {
-      clean = line.split(", !dbg !")[0];
-      instrs.push(clean);
-    }
-  };
-  instrs.toArray()
-}
-
-// Bundled sequential optimizer, conversion-peephole, IR, and ABI invariant
-// probe: compiles ONE source file once with `--no-incremental-backend --verify
-// -O 0 --emit=llvm-ir` (isolating Skip's own optimizer passes before LLVM runs)
-// so all probes share a single `skc` subprocess with zero extra concurrent RSS.
-private fun conversionPeepholesEmitOptimizedIR(): void {
-  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
-  T.expectTrue(temp.success(), temp.stderr);
-  dir = temp.stdout.trim();
-  source = dir + "/conv.sk";
-  irPath = dir + "/conv.ll";
-  FileSystem.writeTextFile(
-    source,
-    "const kScalarInt: Int = 12345;\n" +
-      "const kScalarBool: Bool = true;\n" +
-      "class Pair(a: Int, b: Int)\n" +
-      "mutable class MutBox(mutable v: Int)\n" +
-      "base class Shape { fun area(): Int; }\n" +
-      "class Square(side: Int) extends Shape {\n" +
-      "  fun area(): Int { this.side * this.side }\n" +
-      "}\n" +
-      "class Rect(w: Int, h: Int) extends Shape {\n" +
-      "  fun area(): Int { this.w * this.h }\n" +
-      "}\n" +
-      "base class OnlyChild { fun tag(): Int; }\n" +
-      "class SoleImpl(k: Int) extends OnlyChild {\n" +
-      "  fun tag(): Int { this.k + 7 }\n" +
-      "}\n" +
-      "class BoomExn(msg: String) extends Exception {\n" +
-      "  fun getMessage(): String { this.msg }\n" +
-      "}\n" +
-      // 0. Conversion peepholes
-      "@export(\"conv_i128_from_int_to_int\")\n" +
-      "fun conv_i128_from_int_to_int(x: Int): Int {\n" +
-      "  Int128::fromInt(x).toInt()\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_int_hi\")\n" +
-      "fun conv_i128_from_int_hi(x: Int): Int {\n" +
-      "  Int128::fromInt(x).hi()\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_u64_to_u64\")\n" +
-      "fun conv_i128_from_u64_to_u64(u: UInt64): UInt64 {\n" +
-      "  Int128::fromUInt64(u).toUInt64()\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_u64_hi\")\n" +
-      "fun conv_i128_from_u64_hi(u: UInt64): Int {\n" +
-      "  Int128::fromUInt64(u).hi()\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_halves_lo\")\n" +
-      "fun conv_i128_from_halves_lo(lo: UInt64, hi: Int): UInt64 {\n" +
-      "  Int128::fromHalves(lo, hi).lo()\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_halves_hi\")\n" +
-      "fun conv_i128_from_halves_hi(lo: UInt64, hi: Int): Int {\n" +
-      "  Int128::fromHalves(lo, hi).hi()\n" +
-      "}\n" +
-      "@export(\"conv_u128_from_halves_lo\")\n" +
-      "fun conv_u128_from_halves_lo(lo: UInt64, hi: UInt64): UInt64 {\n" +
-      "  UInt128::fromHalves(lo, hi).lo()\n" +
-      "}\n" +
-      "@export(\"conv_u128_from_halves_hi\")\n" +
-      "fun conv_u128_from_halves_hi(lo: UInt64, hi: UInt64): UInt64 {\n" +
-      "  UInt128::fromHalves(lo, hi).hi()\n" +
-      "}\n" +
-      "@export(\"conv_u8_to_int\")\n" +
-      "fun conv_u8_to_int(u: UInt8): Int {\n" +
-      "  u.toInt()\n" +
-      "}\n" +
-      "@export(\"conv_u16_to_int\")\n" +
-      "fun conv_u16_to_int(u: UInt16): Int {\n" +
-      "  u.toInt()\n" +
-      "}\n" +
-      "@export(\"conv_u32_to_int\")\n" +
-      "fun conv_u32_to_int(u: UInt32): Int {\n" +
-      "  u.toInt()\n" +
-      "}\n" +
-      "@export(\"conv_i8_round_trip_create\")\n" +
-      "fun conv_i8_round_trip_create(x: Int8): Int8 {\n" +
-      "  Int8::create(x.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_u8_round_trip_create\")\n" +
-      "fun conv_u8_round_trip_create(u: UInt8): UInt8 {\n" +
-      "  UInt8::create(u.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_u32_round_trip_create\")\n" +
-      "fun conv_u32_round_trip_create(u: UInt32): UInt32 {\n" +
-      "  UInt32::create(u.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_u32_to_u64_create\")\n" +
-      "fun conv_u32_to_u64_create(u: UInt32): UInt64 {\n" +
-      "  UInt64::create(u.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_i32_to_i8_trunc\")\n" +
-      "fun conv_i32_to_i8_trunc(x: Int32): Int8 {\n" +
-      "  Int8::truncate(x.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_u8_via_int\")\n" +
-      "fun conv_i128_from_u8_via_int(u: UInt8): Int128 {\n" +
-      "  Int128::fromInt(u.toInt())\n" +
-      "}\n" +
-      "@export(\"conv_i128_from_i16_to_int\")\n" +
-      "fun conv_i128_from_i16_to_int(x: Int16): Int {\n" +
-      "  Int128::fromInt(x.toInt()).toInt()\n" +
-      "}\n" +
-      "@export(\"conv_u8_ushr8\")\n" +
-      "fun conv_u8_ushr8(u: UInt8): Int {\n" +
-      "  u.toInt().ushr(8)\n" +
-      "}\n" +
-      "@export(\"conv_u8_and_mask\")\n" +
-      "fun conv_u8_and_mask(u: UInt8): Int {\n" +
-      "  u.toInt().and(0xFF)\n" +
-      "}\n" +
-      "@export(\"conv_u8_range_checks\")\n" +
-      "fun conv_u8_range_checks(u: UInt8): Bool {\n" +
-      "  n = u.toInt();\n" +
-      "  !(n < 0) && n >= 0 && n <= 255 && n.ule(255) && n != -1 && n != 256\n" +
-      "}\n" +
-      // 1. Constant folding (Int, Float, String, Array, Global const)
-      "@export(\"opt_const_int\")\n" +
-      "fun opt_const_int(): Int {\n" +
-      "  ((10 + 25) * 3 - 5) / 2 + (0xFF.and(0x0F)).or(0x10).xor(0x03) +\n" +
-      "    (1.shl(4)) + (64.ushr(2)) + (16).clz() + (16).ctz() + (0xF5).popcount()\n" +
-      "}\n" +
-      "@export(\"opt_const_float\")\n" +
-      "fun opt_const_float(): Float {\n" +
-      "  (2.5 + 1.5) * 3.0 - 2.0 / 0.5\n" +
-      "}\n" +
-      "@export(\"opt_float_nan_eq\")\n" +
-      "fun opt_float_nan_eq(x: Float): Bool { x == Float::nan }\n" +
-      "@export(\"opt_float_nan_ne\")\n" +
-      "fun opt_float_nan_ne(x: Float): Bool { x != Float::nan }\n" +
-      "@export(\"opt_float_identities\")\n" +
-      "fun opt_float_identities(x: Float): Float {\n" +
-      "  -(-((x + (-0.0)) * 1.0 / 1.0))\n" +
-      "}\n" +
-      "@export(\"opt_float_lt_neg_inf\")\n" +
-      "fun opt_float_lt_neg_inf(x: Float): Bool { x < -Float::inf }\n" +
-      "@export(\"opt_const_string_cmp\")\n" +
-      "fun opt_const_string_cmp(): Bool {\n" +
-      "  (\"abc\" + \"def\") == \"abcdef\" && \"abc\" != \"xyz\"\n" +
-      "}\n" +
-      "@export(\"opt_const_array_size\")\n" +
-      "fun opt_const_array_size(): Int { Array[10, 20, 30, 40].size() }\n" +
-      "@export(\"opt_const_array_get\")\n" +
-      "fun opt_const_array_get(): Int { Array[10, 20, 30, 40][2] }\n" +
-      "@export(\"opt_const_global\")\n" +
-      "fun opt_const_global(): Int { if (kScalarBool) kScalarInt else 0 }\n" +
-      // 2. Algebraic, bitwise, comparison, BoolBinOp & Int128 peepholes
-      "@export(\"opt_int_identities\")\n" +
-      "fun opt_int_identities(x: Int): Int {\n" +
-      "  a = (((x + 0) - 0) * 1) / 1;\n" +
-      "  b = (x * 0) + (x % 1) + (x - x) + (x.xor(x)) + (x.and(0));\n" +
-      "  c = (a.or(0)).and(-1).xor(0).shl(0).shl(64);\n" +
-      "  c + b\n" +
-      "}\n" +
-      "@export(\"opt_int_cmp_identities\")\n" +
-      "fun opt_int_cmp_identities(x: Int): Bool {\n" +
-      "  (x == x) && !(x != x) && !(x < x) && (x <= x) && !(x < Int::min) &&\n" +
-      "    (x <= Int::max) && !x.ult(0) && x.ule(-1)\n" +
-      "}\n" +
-      "@export(\"opt_bool_identity\")\n" +
-      "fun opt_bool_identity(b: Bool): Bool { (b == true) != false }\n" +
-      "@export(\"opt_bool_same_eq\")\n" +
-      "fun opt_bool_same_eq(b: Bool): Bool { b == b }\n" +
-      "@export(\"opt_bool_same_ne\")\n" +
-      "fun opt_bool_same_ne(b: Bool): Bool { b != b }\n" +
-      "@export(\"opt_i128_identities\")\n" +
-      "fun opt_i128_identities(x: Int128): Int128 {\n" +
-      "  z = Int128::fromInt(0);\n" +
-      "  one = Int128::fromInt(1);\n" +
-      "  neg1 = Int128::fromInt(-1);\n" +
-      "  (((((x + z) - z) * one).or(z)).and(neg1)).xor(z).shl(0).shl(128)\n" +
-      "}\n" +
-      "@export(\"opt_i128_zero_shift\")\n" +
-      "fun opt_i128_zero_shift(n: Int): Int128 { Int128::fromInt(0).shl(n) }\n" +
-      // 3. Dead code & unreachable branch / constant switch elimination
-      "@no_inline\n" +
-      "fun deadCallee(x: Int): Int { x * 999 }\n" +
-      "@export(\"opt_dce_dead_branch\")\n" +
-      "fun opt_dce_dead_branch(x: Int): Int {\n" +
-      "  if (1 == 2) deadCallee(x) else x + 1\n" +
-      "}\n" +
-      "@export(\"opt_dce_unused_alloc\")\n" +
-      "fun opt_dce_unused_alloc(x: Int): Int {\n" +
-      "  _unused = Pair(x, x + 1);\n" +
-      "  _deadMath = (x * 17) + (x / 3);\n" +
-      "  x + 2\n" +
-      "}\n" +
-      "@export(\"opt_const_switch_int\")\n" +
-      "fun opt_const_switch_int(): Int {\n" +
-      "  2 match {\n" +
-      "  | 0 -> 10\n" +
-      "  | 1 -> 20\n" +
-      "  | 2 -> 30\n" +
-      "  | _ -> 40\n" +
-      "  }\n" +
-      "}\n" +
-      "@export(\"opt_const_switch_str\")\n" +
-      "fun opt_const_switch_str(): Int {\n" +
-      "  \"beta\" match {\n" +
-      "  | \"alpha\" -> 1\n" +
-      "  | \"beta\" -> 2\n" +
-      "  | \"gamma\" -> 3\n" +
-      "  | _ -> 0\n" +
-      "  }\n" +
-      "}\n" +
-      // 4. CSE (pure tracked vs @debug vs mutable)
-      "@no_inline\n" +
-      "fun pureSlow(x: Int): Int {\n" +
-      "  invariant(x < 1000000, \"too big\");\n" +
-      "  x * x + 1\n" +
-      "}\n" +
-      "@debug\n" +
-      "@no_inline\n" +
-      "fun debugTick(x: Int): Int { x + 1 }\n" +
-      "@no_inline\n" +
-      "fun mutBump(b: mutable MutBox): Int {\n" +
-      "  b.!v = b.v + 1;\n" +
-      "  b.v\n" +
-      "}\n" +
-      "@export(\"opt_cse_pure\")\n" +
-      "fun opt_cse_pure(x: Int): Int { pureSlow(x) + pureSlow(x) }\n" +
-      "@export(\"opt_cse_debug_kept\")\n" +
-      "fun opt_cse_debug_kept(x: Int): Int { debugTick(x) + debugTick(x) }\n" +
-      "@export(\"opt_cse_mut_kept\")\n" +
-      "fun opt_cse_mut_kept(b: mutable MutBox): Int {\n" +
-      "  mutBump(b) * 10 + mutBump(b)\n" +
-      "}\n" +
-      // 5. Inlining & IPA (noreturn, nounwind, unreachable tail)
-      "fun tinyHelper(x: Int): Int { x * 3 + 1 }\n" +
-      "@no_inline\n" +
-      "fun noInlineHelper(x: Int): Int { x * 3 + 1 }\n" +
-      "@export(\"opt_inline_small\")\n" +
-      "fun opt_inline_small(x: Int): Int { tinyHelper(x) }\n" +
-      "@export(\"opt_no_inline_kept\")\n" +
-      "fun opt_no_inline_kept(x: Int): Int { noInlineHelper(x) }\n" +
-      "@no_inline\n" +
-      "@export(\"opt_ipa_noreturn\")\n" +
-      "fun opt_ipa_noreturn(msg: String): Int { throw BoomExn(msg) }\n" +
-      "@no_inline\n" +
-      "@export(\"opt_ipa_nounwind\")\n" +
-      "fun opt_ipa_nounwind(x: Int): Int { x + 42 }\n" +
-      "@export(\"opt_ipa_after_noreturn\")\n" +
-      "fun opt_ipa_after_noreturn(x: Int): Int {\n" +
-      "  if (x < 0) {\n" +
-      "    _ = opt_ipa_noreturn(\"neg\");\n" +
-      "    deadCallee(x)\n" +
-      "  } else {\n" +
-      "    x + 5\n" +
-      "  }\n" +
-      "}\n" +
-      // 6. Devirtualization (known local receiver + single concrete child)
-      "@export(\"opt_devirt_known_local\")\n" +
-      "fun opt_devirt_known_local(x: Int): Int {\n" +
-      "  s: Shape = Square(x);\n" +
-      "  s.area()\n" +
-      "}\n" +
-      "@export(\"opt_devirt_single_child\")\n" +
-      "fun opt_devirt_single_child(o: OnlyChild): Int { o.tag() }\n" +
-      // 7. GC annotations (@gc vs @no_gc)
-      "@gc\n" +
-      "@export(\"opt_gc_region\")\n" +
-      "fun opt_gc_region(x: Int): String { \"g:\" + x.toString() }\n" +
-      "@no_gc\n" +
-      "@export(\"opt_no_gc_fn\")\n" +
-      "fun opt_no_gc_fn(n: Int): String {\n" +
-      "  s = \"\";\n" +
-      "  for (i in Range(0, n)) !s = s + i.toString();\n" +
-      "  s\n" +
-      "}\n" +
-      // 8. ABI invariants (narrow-int zeroext + i128 params/returns)
-      "@no_inline\n" +
-      "@export(\"abi_narrow_callee\")\n" +
-      "fun abi_narrow_callee(b: Bool, u8: UInt8, u16: UInt16): UInt16 {\n" +
-      "  UInt16::truncate((if (b) 1 else 0) + u8.toInt() + u16.toInt())\n" +
-      "}\n" +
-      "@export(\"abi_narrow_caller\")\n" +
-      "fun abi_narrow_caller(b: Bool, u8: UInt8, u16: UInt16): Int {\n" +
-      "  abi_narrow_callee(b, u8, u16).toInt()\n" +
-      "}\n" +
-      "@no_inline\n" +
-      "@export(\"abi_i128_add\")\n" +
-      "fun abi_i128_add(a: Int128, b: Int128): Int128 { a + b }\n" +
-      "fun main(): void {\n" +
-      "  r: Shape = Rect(2, 5);\n" +
-      "  _ = r.area();\n" +
-      "  _ = SoleImpl(5).tag();\n" +
-      "  void\n" +
-      "}\n",
-  );
-  try {
-    compiled = System.subprocess(
-      kSkcDispatch.concat(
-        Array[
-          "skc",
-          "--no-incremental-backend",
-          "--verify",
-          "-O",
-          "0",
-          "--emit=llvm-ir",
-          "--export-function-as",
-          "main=skip_main",
-          "-o",
-          irPath,
-          source,
-        ],
-      ),
-    ).fromSuccess();
-    T.expectTrue(compiled.success(), "compile conv.sk: " + compiled.stderr);
-    identitySyms = Array[
-      "conv_i128_from_int_to_int",
-      "conv_i128_from_u64_to_u64",
-      "conv_i128_from_halves_lo",
-      "conv_i128_from_halves_hi",
-      "conv_u128_from_halves_lo",
-      "conv_u128_from_halves_hi",
-      "conv_i8_round_trip_create",
-      "conv_u8_round_trip_create",
-      "conv_u32_round_trip_create",
-      "opt_float_identities",
-      "opt_int_identities",
-      "opt_bool_identity",
-      "opt_i128_identities",
-    ];
-    constFoldCases = Array[
-      ("conv_i128_from_u64_hi", "ret i64 0"),
-      ("conv_u8_ushr8", "ret i64 0"),
-      ("conv_u8_range_checks", "ret i1 1"),
-      ("opt_const_int", "ret i64 179"),
-      ("opt_const_float", "ret double 8.0"),
-      ("opt_float_nan_eq", "ret i1 0"),
-      ("opt_float_nan_ne", "ret i1 1"),
-      ("opt_float_lt_neg_inf", "ret i1 0"),
-      ("opt_const_string_cmp", "ret i1 1"),
-      ("opt_const_array_size", "ret i64 4"),
-      ("opt_const_array_get", "ret i64 30"),
-      ("opt_const_global", "ret i64 12345"),
-      ("opt_int_cmp_identities", "ret i1 1"),
-      ("opt_bool_same_eq", "ret i1 1"),
-      ("opt_bool_same_ne", "ret i1 0"),
-      ("opt_i128_zero_shift", "ret i128 0"),
-      ("opt_const_switch_int", "ret i64 30"),
-      ("opt_const_switch_str", "ret i64 2"),
-    ];
-    singleOpCases = Array[
-      ("conv_i128_from_int_hi", "ashr i64 "),
-      ("conv_u8_to_int", "zext i8 "),
-      ("conv_u16_to_int", "zext i16 "),
-      ("conv_u32_to_int", "zext i32 "),
-      ("conv_u32_to_u64_create", "zext i32 "),
-      ("conv_i32_to_i8_trunc", "trunc i32 "),
-      ("conv_i128_from_u8_via_int", "zext i8 "),
-      ("conv_i128_from_i16_to_int", "sext i16 "),
-      ("conv_u8_and_mask", "zext i8 "),
-    ];
-    extraSyms = Array[
-      "opt_dce_dead_branch",
-      "opt_dce_unused_alloc",
-      "opt_cse_pure",
-      "opt_cse_debug_kept",
-      "opt_cse_mut_kept",
-      "opt_inline_small",
-      "opt_no_inline_kept",
-      "opt_ipa_noreturn",
-      "opt_ipa_nounwind",
-      "opt_ipa_after_noreturn",
-      "opt_devirt_known_local",
-      "opt_devirt_single_child",
-      "opt_gc_region",
-      "opt_no_gc_fn",
-      "abi_narrow_callee",
-      "abi_narrow_caller",
-      "abi_i128_add",
-    ];
-    allSyms = identitySyms
-      .concat(constFoldCases.map(p -> p.i0))
-      .concat(singleOpCases.map(p -> p.i0))
-      .concat(extraSyms);
-    (fns, hasDupZeroext) = extractLLVMFunctionsFromFile(
-      irPath,
-      allSyms,
-      "zeroext zeroext",
-    );
-    T.expectFalse(
-      hasDupZeroext,
-      "duplicate zeroext attribute in sequential LLVM IR",
-    );
-
-    // Pure identity round-trips & algebraic identities: single `ret <type> %arg`.
-    for (sym in identitySyms) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectEq(
-        instrs.size(),
-        1,
-        `${sym} should collapse to a single ret, got: ${instrs.join("; ")}`,
-      );
-      T.expectTrue(
-        instrs[0].startsWith("ret ") && instrs[0].contains("%"),
-        `${sym} expected identity ret, got: ${instrs[0]}`,
-      );
-    };
-
-    // Constant-folded results: single `ret <type> <const>`.
-    for ((sym, expected) in constFoldCases) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectEq(
-        instrs.size(),
-        1,
-        `${sym} should fold to a constant ret, got: ${instrs.join("; ")}`,
-      );
-      T.expectEq(instrs[0], expected, sym);
-    };
-
-    // Single-instruction conversions (no redundant sext/and/throw/intermediate).
-    for ((sym, expectedOp) in singleOpCases) {
-      instrs = extractInstrsFromLLVMFunction(fns, sym);
-      T.expectEq(
-        instrs.size(),
-        2,
-        `${sym} should be 1 op + ret, got: ${instrs.join("; ")}`,
-      );
-      T.expectTrue(
-        instrs[0].contains(expectedOp),
-        `${sym} expected ${expectedOp}, got: ${instrs[0]}`,
-      );
-      T.expectTrue(
-        instrs[1].startsWith("ret "),
-        `${sym} expected ret, got: ${instrs[1]}`,
-      );
-    };
-
-    // DCE & unreachable branch elimination.
-    dceBranch = fns["opt_dce_dead_branch"];
-    T.expectFalse(dceBranch.contains("deadCallee"), dceBranch);
-    T.expectFalse(dceBranch.contains("br i1"), dceBranch);
-
-    dceAlloc = fns["opt_dce_unused_alloc"];
-    T.expectFalse(dceAlloc.contains("SKIP_Obstack_alloc"), dceAlloc);
-    T.expectEq(
-      extractInstrsFromLLVMFunction(fns, "opt_dce_unused_alloc").size(),
-      2,
-    );
-
-    // CSE: pure tracked call deduplicated to 1; @debug and mutable calls kept at 2.
-    csePure = fns["opt_cse_pure"];
-    T.expectEq(csePure.split("@sk.pureSlow(").size() - 1, 1, csePure);
-    cseDebug = fns["opt_cse_debug_kept"];
-    T.expectEq(cseDebug.split("@sk.debugTick(").size() - 1, 2, cseDebug);
-    cseMut = fns["opt_cse_mut_kept"];
-    T.expectEq(cseMut.split("@sk.mutBump(").size() - 1, 2, cseMut);
-
-    // Inlining & @no_inline.
-    inlSmall = fns["opt_inline_small"];
-    T.expectFalse(inlSmall.contains("tinyHelper"), inlSmall);
-    noInl = fns["opt_no_inline_kept"];
-    T.expectEq(noInl.split("@sk.noInlineHelper(").size() - 1, 1, noInl);
-
-    // IPA: noreturn, nounwind, and unreachable tail pruning.
-    ipaNoret = fns["opt_ipa_noreturn"];
-    T.expectTrue(ipaNoret.splitFirst("\n").i0.contains(" noreturn "), ipaNoret);
-    ipaNounw = fns["opt_ipa_nounwind"];
-    T.expectTrue(ipaNounw.splitFirst("\n").i0.contains(" nounwind "), ipaNounw);
-    ipaAfter = fns["opt_ipa_after_noreturn"];
-    T.expectFalse(ipaAfter.contains("deadCallee"), ipaAfter);
-    T.expectTrue(ipaAfter.contains(") noreturn"), ipaAfter);
-
-    // Devirtualization: known local receiver & single-concrete-child.
-    devirtLocal = fns["opt_devirt_known_local"];
-    T.expectFalse(devirtLocal.contains("call i64 %"), devirtLocal);
-    T.expectEq(
-      extractInstrsFromLLVMFunction(fns, "opt_devirt_known_local").size(),
-      2,
-    );
-    devirtSingle = fns["opt_devirt_single_child"];
-    T.expectFalse(devirtSingle.contains("call i64 %"), devirtSingle);
-
-    // GC annotations: @gc emits obstack note + collect; @no_gc emits neither.
-    gcRegion = fns["opt_gc_region"];
-    T.expectTrue(gcRegion.contains("@SKIP_Obstack_note_inl()"), gcRegion);
-    T.expectTrue(gcRegion.contains("@SKIP_Obstack_collect"), gcRegion);
-    noGcFn = fns["opt_no_gc_fn"];
-    T.expectFalse(noGcFn.contains("@SKIP_Obstack_note"), noGcFn);
-    T.expectFalse(noGcFn.contains("@SKIP_Obstack_collect"), noGcFn);
-
-    // ABI invariants: narrow-int zeroext on defs & direct calls, i128.
-    seqNarrowCallee = fns["abi_narrow_callee"];
-    seqCalleeHdr = seqNarrowCallee.splitFirst("\n").i0;
-    T.expectTrue(
-      seqCalleeHdr.contains("zeroext i16 @abi_narrow_callee("),
-      seqCalleeHdr,
-    );
-    T.expectTrue(seqCalleeHdr.contains("i1 zeroext "), seqCalleeHdr);
-    T.expectTrue(seqCalleeHdr.contains("i8 zeroext "), seqCalleeHdr);
-    T.expectTrue(seqCalleeHdr.contains("i16 zeroext "), seqCalleeHdr);
-    seqNarrowCaller = fns["abi_narrow_caller"];
-    T.expectTrue(
-      seqNarrowCaller.contains(
-        "call zeroext i16 @abi_narrow_callee(i1 zeroext ",
-      ),
-      seqNarrowCaller,
-    );
-    seqI128 = fns["abi_i128_add"];
-    T.expectTrue(seqI128.contains("i128 @abi_i128_add(i128 "), seqI128);
-    T.expectTrue(seqI128.contains("add i128 "), seqI128);
-
-    // In-process runtime sanity checks for folded/peepholed semantics.
-    T.expectEq(
-      ((10 + 25) * 3 - 5) / 2 +
-        (0xFF.and(0x0F)).or(0x10).xor(0x03) +
-        (1.shl(4)) +
-        (64.ushr(2)) +
-        (16).clz() +
-        (16).ctz() +
-        (0xF5).popcount(),
-      179,
-    );
-    T.expectEq((2.5 + 1.5) * 3.0 - 2.0 / 0.5, 8.0);
-    T.expectEq(Int128::fromInt(10) + Int128::fromInt(20), Int128::fromInt(30));
-    T.expectEq(Int128::fromInt(0).shl(5), Int128::fromInt(0));
-    T.expectFalse(1.0 == Float::nan);
-    T.expectTrue(1.0 != Float::nan);
-    T.expectFalse(0.0 < -Float::inf);
-  } catch {
-  | e ->
-    _ = System.subprocess(Array["rm", "-r", dir]);
-    throw e
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // Verify --allow-module-private-access bypasses module-level private
@@ -1704,13 +1170,10 @@ private fun allowModulePrivateAccess(): void {
       ),
       mismatch.stderr,
     );
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 private fun llvmTypeBytes(llvmType: String, ptrBytes: Int): Int {
@@ -2023,13 +1486,10 @@ private fun wasm32ObjectAllocSizes(): void {
         `LLVM -O2 deleted vtable store in ${sym}:\n${optFn}`,
       )
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // mtimes have a one-second granularity: a source edited again within the
@@ -2176,14 +1636,11 @@ private fun incrementalRacyMtime(): void {
     resApp2 = System.subprocess(Array[appOut]).fromSuccess();
     T.expectTrue(resApp2.success(), resApp2.stderr);
     T.expectEq(resApp2.stdout, "lib-third")
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  )
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // native_eq must distinguish nominal classes even when release omits names.
@@ -2235,14 +1692,11 @@ private fun nativeTypeIdentity(): void {
         T.expectEq(run.stdout, "pass");
       };
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // Architecture-independent IR check for `tests/Native/NarrowIntIndirectCalls.sk`
@@ -2307,14 +1761,11 @@ private fun narrowIntIndirectCalls(): void {
       "Fixture no longer passes narrow ints indirectly",
     );
     T.expectEq(missing.collect(Array).join("\n"), "");
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/FloatNegate.sk` (whose runtime behavior is
@@ -2360,14 +1811,11 @@ private fun floatNegateIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/StringByteSizeIntrinsic.sk` (whose runtime
@@ -2409,14 +1857,11 @@ private fun stringByteSizeIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/StringGetByte.sk` (whose runtime behavior is
@@ -2458,14 +1903,11 @@ private fun stringGetByteIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 private fun wasmExportArgsTest(): void {
@@ -2511,82 +1953,6 @@ private fun wasmExportArgsTest(): void {
   T.expectFalse(runtimeOnly.contains("-export=getCompositeName"));
   T.expectFalse(runtimeOnly.contains("-export=SKIP_init_jsroots"));
   T.expectFalse(runtimeOnly.contains("-export=SKIP_tracked_call"));
-}
-
-private fun wasmLinkArgsTest(): void {
-  release = wasmLinkArgs(
-    "out.wasm.bc",
-    "out.wasm",
-    3,
-    false,
-    Array["-export=skip_main"],
-    Array["--max-memory=2147483648"],
-    Array["libstd.sklib"],
-  );
-  T.expectEq(
-    release,
-    Array[
-      "wasm-ld",
-      "--initial-memory=1073741824",
-      "--lto-O3",
-      "--lto-CGO3",
-      "out.wasm.bc",
-      "-o",
-      "out.wasm",
-      "--no-entry",
-      "-allow-undefined",
-      "--export-if-defined=__cpp_exception",
-      "--export-if-defined=SKIP_clearExn",
-      "-mllvm",
-      "-wasm-enable-eh",
-      "-mllvm",
-      "-wasm-use-legacy-eh=false",
-      "-mllvm",
-      "-exception-model=wasm",
-      "-mllvm",
-      "-mattr=+exception-handling",
-      "-S",
-      "-export=skip_main",
-      "--max-memory=2147483648",
-      "libstd.sklib",
-    ],
-  );
-
-  debug = wasmLinkArgs(
-    "dev.wasm.bc",
-    "dev.wasm",
-    0,
-    true,
-    Array["-export=skip_main"],
-    Array[],
-    Array["libstd.sklib"],
-  );
-  T.expectEq(
-    debug,
-    Array[
-      "wasm-ld",
-      "--initial-memory=1073741824",
-      "--lto-O0",
-      "--lto-CGO0",
-      "dev.wasm.bc",
-      "-o",
-      "dev.wasm",
-      "--no-entry",
-      "-allow-undefined",
-      "--export-if-defined=__cpp_exception",
-      "--export-if-defined=SKIP_clearExn",
-      "-mllvm",
-      "-wasm-enable-eh",
-      "-mllvm",
-      "-wasm-use-legacy-eh=false",
-      "-mllvm",
-      "-exception-model=wasm",
-      "-mllvm",
-      "-mattr=+exception-handling",
-      "-export=skip_main",
-      "libstd.sklib",
-    ],
-  );
 }
 
 fun formatNestedOrPatternsTest(): void {
@@ -2818,10 +2184,7 @@ private fun rewritePreambleTargetTest(): void {
 
   // macOS arm64 replaces Linux x86_64 headers and hoists source_filename above
   // definitions while keeping leading comments intact.
-  arm64Mac = AsmOutput.rewritePreambleTarget(
-    sample,
-    "arm64-apple-darwin25.6.0",
-  );
+  arm64Mac = Preamble.rewritePreambleTarget(sample, "arm64-apple-darwin25.6.0");
   T.expectEq(
     arm64Mac,
     "; leading comment\n" +
@@ -2833,7 +2196,7 @@ private fun rewritePreambleTargetTest(): void {
   );
 
   // Linux aarch64 uses ELF datalayout with i8/i16 32-bit preferred alignment.
-  arm64Linux = AsmOutput.rewritePreambleTarget(
+  arm64Linux = Preamble.rewritePreambleTarget(
     sample,
     "aarch64-unknown-linux-gnu",
   );
@@ -2847,7 +2210,7 @@ private fun rewritePreambleTargetTest(): void {
   );
 
   // Wasm32 uses 32-bit pointer datalayout.
-  wasm = AsmOutput.rewritePreambleTarget(sample, "wasm32-unknown-unknown");
+  wasm = Preamble.rewritePreambleTarget(sample, "wasm32-unknown-unknown");
   T.expectTrue(
     wasm.contains(
       "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n",
@@ -2857,25 +2220,22 @@ private fun rewritePreambleTargetTest(): void {
 
   // Unrecognized targets omit `target datalayout` so LLVM derives its own
   // default from `target triple` without a mismatch.
-  unknown = AsmOutput.rewritePreambleTarget(
-    sample,
-    "riscv64-unknown-linux-gnu",
-  );
+  unknown = Preamble.rewritePreambleTarget(sample, "riscv64-unknown-linux-gnu");
   T.expectFalse(unknown.contains("target datalayout ="));
   T.expectTrue(
     unknown.contains("target triple = \"riscv64-unknown-linux-gnu\"\n"),
   );
 
   // ELF non-PIE localexec TLS rewriting: enabled only for Linux non-PIE executables.
-  T.expectTrue(AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "link"));
+  T.expectTrue(Preamble.isElfLocalExecTls("x86_64-unknown-linux-gnu", "link"));
   T.expectTrue(
-    AsmOutput.isElfLocalExecTls("aarch64-unknown-linux-gnu", "llvm-ir"),
+    Preamble.isElfLocalExecTls("aarch64-unknown-linux-gnu", "llvm-ir"),
   );
   T.expectFalse(
-    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "cdylib"),
+    Preamble.isElfLocalExecTls("x86_64-unknown-linux-gnu", "cdylib"),
   );
   T.expectFalse(
-    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "sklib"),
+    Preamble.isElfLocalExecTls("x86_64-unknown-linux-gnu", "sklib"),
   );
   for (flag in Array[
     "-pie",
@@ -2890,7 +2250,7 @@ private fun rewritePreambleTargetTest(): void {
     "-Wl,-z,relro,-shared",
   ]) {
     T.expectFalse(
-      AsmOutput.isElfLocalExecTls(
+      Preamble.isElfLocalExecTls(
         "x86_64-unknown-linux-gnu",
         "link",
         Array[flag],
@@ -2898,15 +2258,13 @@ private fun rewritePreambleTargetTest(): void {
       `expected ${flag} to disable localexec TLS`,
     )
   };
-  T.expectFalse(
-    AsmOutput.isElfLocalExecTls("arm64-apple-darwin25.6.0", "link"),
-  );
-  T.expectFalse(AsmOutput.isElfLocalExecTls("wasm32-unknown-unknown", "link"));
+  T.expectFalse(Preamble.isElfLocalExecTls("arm64-apple-darwin25.6.0", "link"));
+  T.expectFalse(Preamble.isElfLocalExecTls("wasm32-unknown-unknown", "link"));
   tlsSample =
     "@sk_gc_scan_ptr = external thread_local global ptr\n" +
     "; external thread_local global comment must stay untouched\n" +
     "declare void @foo()\n";
-  elfLocalExec = AsmOutput.rewritePreambleTarget(
+  elfLocalExec = Preamble.rewritePreambleTarget(
     tlsSample,
     "x86_64-unknown-linux-gnu",
   ){localExecTls => true};
@@ -2920,7 +2278,7 @@ private fun rewritePreambleTargetTest(): void {
       "; external thread_local global comment must stay untouched\n",
     ),
   );
-  elfCdylib = AsmOutput.rewritePreambleTarget(
+  elfCdylib = Preamble.rewritePreambleTarget(
     tlsSample,
     "x86_64-unknown-linux-gnu",
   ){localExecTls => false};
@@ -2928,7 +2286,7 @@ private fun rewritePreambleTargetTest(): void {
   T.expectTrue(
     elfCdylib.contains("@sk_gc_scan_ptr = external thread_local global ptr\n"),
   );
-  macTls = AsmOutput.rewritePreambleTarget(
+  macTls = Preamble.rewritePreambleTarget(
     tlsSample,
     "arm64-apple-darwin25.6.0",
   );
@@ -2969,16 +2327,14 @@ private fun rewritePreambleTargetTest(): void {
     Array["-mcpu=mvp"],
   );
 
-  // Coalesced allocation piece stride: under --gc every piece must be at least
+  // Coalesced allocation piece stride: every piece must be at least
   // SK_GC_MIN_ALLOC (24) bytes and 8-byte granule-aligned (including wasm32
   // 4-byte-rounded object sizes such as 28 -> 32).
-  T.expectEq(ReactiveEmit.coalescedPieceSize(12, false), 12);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(28, false), 28);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(12, true), 24);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(24, true), 24);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(28, true), 32);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(32, true), 32);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(36, true), 40);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(24), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(32), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(36), 40);
 
   // Batched alloc_bits 512-byte window grouping: offsets (24, 48, 72) share
   // window 0 with mask (1<<3)|(1<<6)|(1<<9) = 584; an offset at 520 starts a
@@ -3007,37 +2363,21 @@ private fun backendModeSelection(): void {
       "class ModeThing() { fun value(): Int { 41 } }\n" +
         "untracked fun main(): void { print_raw(ModeThing().value().toString()); }\n",
     );
-    // Default (reactive backend), both dev and release, persistent and non-persistent,
-    // plus --no-incremental-backend (sequential) and last-flag-wins precedence.
-    for ((tag, extra, expectReactive) in Array[
-      ("default", Array<String>[], true),
-      ("default-init", Array["--init", data], true),
-      ("default-release", Array["--release", "--init", data + "-rel"], true),
-      (
-        "last-flag-reactive",
-        Array["--no-incremental-backend", "--incremental-backend"],
-        true,
-      ),
-      (
-        "sequential",
-        Array["--no-incremental-backend", "--init", data + "-seq"],
-        false,
-      ),
-      (
-        "last-flag-sequential",
-        Array["--incremental-backend", "--no-incremental-backend"],
-        false,
-      ),
+    // Default (reactive backend), both dev and release, persistent and one-shot.
+    for ((tag, extra) in Array[
+      ("default", Array<String>[]),
+      ("default-init", Array["--init", data]),
+      ("default-release", Array["--release", "--init", data + "-rel"]),
+      ("one-shot", Array["--one-shot"]),
     ]) {
       outBin = output + "-" + tag;
       compiled = System.subprocess(
         compile_cmd(Array[source], outBin).concat(extra),
       ).fromSuccess();
       T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
-      T.expectEq(
+      T.expectTrue(
         FileSystem.exists(outBin + ".objs"),
-        expectReactive,
-        `${tag}: expected .objs=${expectReactive}`,
+        `${tag}: expected .objs`,
       );
       run = System.subprocess(Array[outBin]).fromSuccess();
       T.expectTrue(run.success(), run.stderr);
@@ -3060,14 +2400,755 @@ private fun backendModeSelection(): void {
     run2 = System.subprocess(Array[output]).fromSuccess();
     T.expectTrue(run2.success(), run2.stderr);
     T.expectEq(run2.stdout, "42");
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
+}
+
+fun reactiveInlineCallerGrowthCapTest(): void {
+  pos = FileRange.builtin;
+  makeBody = (
+    id: ReactiveIR.FunId,
+    instrs: Array<ReactiveIR.Instr>,
+    anns: SSet,
+  ) ->
+    ReactiveIR.Function(
+      id,
+      pos,
+      ReactiveIR.KNormal(),
+      Array[],
+      Array[],
+      false,
+      false,
+      anns,
+      Array[
+        ReactiveIR.Block(
+          ReactiveIR.BlockId(0),
+          "entry",
+          instrs,
+          Array::fill(instrs.size(), pos),
+          ReactiveIR.Return(Array[]),
+          pos,
+          Array::fill(instrs.size(), 0),
+          0,
+        ),
+      ],
+    );
+
+  // Non-trivial 40-instruction callee, trivial 1-real-instruction callee,
+  // and 10-instruction `@always_inline` callee.
+  normalId = ReactiveIR.FunId("normalCallee", Array[]);
+  trivialId = ReactiveIR.FunId("trivialCallee", Array[]);
+  alwaysId = ReactiveIR.FunId("alwaysCallee", Array[]);
+  normalCallee = makeBody(
+    normalId,
+    Array::fillBy(40, i ->
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(i + 1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      )
+    ),
+    SSet[],
   );
+  trivialCallee = makeBody(
+    trivialId,
+    Array[
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      ),
+    ],
+    SSet[],
+  );
+  alwaysCallee = makeBody(
+    alwaysId,
+    Array::fillBy(10, i ->
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(i + 1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      )
+    ),
+    SSet["@always_inline"],
+  );
+  T.expectEq(ReactiveInline.countRealInstrs(trivialCallee), 1);
+  T.expectEq(ReactiveInline.countRealInstrs(normalCallee), 40);
+
+  // Caller with 700 direct calls to `normalCallee` (40 instrs each -> 28,700
+  // instrs uncapped) followed by 1 call to `trivialCallee` and 1 to `alwaysCallee`.
+  callerInstrs = Array::fillBy(700, _ ->
+    (ReactiveIR.Call(
+      Array[],
+      ReactiveIR.Direct(normalId),
+      Array[],
+      true,
+    ) : ReactiveIR.Instr)
+  ).concat(
+    Array[
+      ReactiveIR.Call(Array[], ReactiveIR.Direct(trivialId), Array[], true),
+      ReactiveIR.Call(Array[], ReactiveIR.Direct(alwaysId), Array[], true),
+    ],
+  );
+  caller = makeBody(
+    ReactiveIR.FunId("bigCaller", Array[]),
+    callerInstrs,
+    SSet[],
+  );
+  budget = ReactiveInline.callerInlineBudget(
+    ReactiveInline.countFunctionInstrs(caller),
+  );
+  T.expectTrue(budget <= ReactiveInline.kCallerMaxInlinedInstrs);
+
+  inlined = ReactiveInline.inlineCalls(caller, id ->
+    if (id == normalId) {
+      Some(normalCallee)
+    } else if (id == trivialId) {
+      Some(trivialCallee)
+    } else if (id == alwaysId) {
+      Some(alwaysCallee)
+    } else {
+      None()
+    }
+  );
+  remNormal = 0;
+  remTrivial = 0;
+  remAlways = 0;
+  for (b in inlined.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == normalId) ->
+        !remNormal = remNormal + 1
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == trivialId) ->
+        !remTrivial = remTrivial + 1
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == alwaysId) ->
+        !remAlways = remAlways + 1
+      | _ -> void
+      }
+    }
+  };
+  // Normal inlining stopped at the caller growth cap (some calls remain direct),
+  // total size stayed bounded, while trivial leaf and `@always_inline` callees
+  // were still inlined.
+  T.expectTrue(remNormal > 0 && remNormal < 700);
+  T.expectEq(remTrivial, 0);
+  T.expectEq(remAlways, 0);
+  T.expectTrue(
+    ReactiveInline.countFunctionInstrs(inlined) <=
+      budget +
+        ReactiveInline.countFunctionInstrs(trivialCallee) +
+        ReactiveInline.countFunctionInstrs(alwaysCallee) +
+        16,
+  );
+
+  // Growth-relative limits (P1): a large pre-existing function (> 60k instrs)
+  // must still inline normal callees up to its growth cap, trivial wrappers,
+  // and `@always_inline` callees instead of being starved by an absolute cap.
+  hugePad = Array::fillBy(61000, i ->
+    (ReactiveIR.IntNe(
+      ReactiveIR.ValueId(i + 1),
+      ReactiveIR.ValueId(0),
+      ReactiveIR.ValueId(0),
+    ) : ReactiveIR.Instr)
+  );
+  hugeCaller = makeBody(
+    ReactiveIR.FunId("hugeCaller", Array[]),
+    hugePad.concat(
+      Array[
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(normalId), Array[], true),
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(trivialId), Array[], true),
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(alwaysId), Array[], true),
+      ],
+    ),
+    SSet[],
+  );
+  hugeInlined = ReactiveInline.inlineCalls(hugeCaller, id ->
+    if (id == normalId) {
+      Some(normalCallee)
+    } else if (id == trivialId) {
+      Some(trivialCallee)
+    } else if (id == alwaysId) {
+      Some(alwaysCallee)
+    } else {
+      None()
+    }
+  );
+  hugeRem = 0;
+  for (b in hugeInlined.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | ReactiveIR.Call _ -> !hugeRem = hugeRem + 1
+      | _ -> void
+      }
+    }
+  };
+  T.expectEq(hugeRem, 0)
+}
+
+fun reactiveLinkShardingAndSoloPromotionTest(): void {
+  // Pure helper invariants: tiers, root grouping, solo promotion, DWARF source path.
+  T.expectEq(ReactiveLink.chooseShardCount(500000), 1);
+  T.expectEq(ReactiveLink.chooseShardCount(2500000), 4);
+  T.expectEq(ReactiveLink.chooseShardCount(9000000), 8);
+  T.expectEq(ReactiveLink.chooseShardCount(25000000), 16);
+
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure13::call"),
+    "sk.Mod_run",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure13::Closure0::call"),
+    "sk.Mod_run",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_gen::Coroutine0::next"),
+    "sk.Mod_gen",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Array_map<Int>::Closure0::call"),
+    "sk.Array_map<Int>",
+  );
+  // Closures inside generic `<...>` arguments and user identifiers (`ClosureInfo`,
+  // `CoroutineState`) must NOT be truncated (P2).
+  T.expectEq(
+    ReactiveLink.rootDeclName(
+      "sk.Array_map<Int, String, sk.TypeChecker_check::Closure0>",
+    ),
+    "sk.Array_map<Int, String, sk.TypeChecker_check::Closure0>",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName(
+      "sk.Array_map<Int, sk.Foo::Closure0>::Closure2::call",
+    ),
+    "sk.Array_map<Int, sk.Foo::Closure0>",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.IR::ClosureInfo::dump"),
+    "sk.IR::ClosureInfo::dump",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Runtime::CoroutineState::run"),
+    "sk.Runtime::CoroutineState::run",
+  );
+
+  // Nested closure hashes to the exact same shard as its enclosing root decl.
+  rootU = ReactiveLink.assignFunctionUnit("src/Big.sk", "sk.Mod_run", 8, false);
+  closU = ReactiveLink.assignFunctionUnit(
+    "src/Big.sk",
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure4::call"),
+    8,
+    false,
+  );
+  T.expectEq(rootU, closU);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(rootU), "src/Big.sk");
+
+  soloU = ReactiveLink.assignFunctionUnit("src/Big.sk", "sk.Heavy", 16, true);
+  T.expectTrue(soloU.contains(ReactiveLink.kUnitSoloMarker));
+  T.expectEq(ReactiveLink.sourceFileOfUnit(soloU), "src/Big.sk");
+  T.expectFalse(ReactiveLink.unitFileName(soloU).contains("#"));
+  T.expectFalse(ReactiveLink.unitFileName(rootU).contains("#"));
+
+  // Paths containing `#shard:` / `#solo:` in parent dirs stay intact (P3).
+  trickyPath = "dir#shard:a/sub#solo:b/Big.sk";
+  trickyShard = ReactiveLink.assignFunctionUnit(trickyPath, "sk.Foo", 4, false);
+  trickySolo = ReactiveLink.assignFunctionUnit(trickyPath, "sk.Bar", 4, true);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickyShard), trickyPath);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickySolo), trickyPath);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickyPath), trickyPath);
+
+  // ReactiveLink.graph end-to-end test:
+  // - small file stays 1 unit;
+  // - file with 1 giant solo (> 2 MB) + 50 KB helpers keeps helpers in 1 unit (P4);
+  // - large file (>= 2 MB non-solo) splits into 4 shards + solo units (single >= 500 KB
+  //   AND combined root+closure >= 500 KB), preserves cross-shard reachability and
+  //   `declare hidden`, and size-changing edits inside a tier dirty ONLY that shard.
+  ctx = SKStore.Context::mcreate{};
+  classChunks = ctx.mkdir(
+    ReactiveModel.ClassKey::keyType,
+    ReactiveText.ChunkFile::type,
+    SKStore.DirName::create("/test_link_classes/"),
+    Array[],
+  );
+  makeFnChunkEx = (
+    sym: String,
+    unit: String,
+    padBytes: Int,
+    tag: String,
+    isRoot: Bool,
+    refs: Array<String>,
+    decls: Array<(String, String)>,
+  ) -> {
+    pad = String::fromChars(Array::fill(padBytes, 'x'));
+    callLine = if (refs.isEmpty()) "" else `  call void @"${refs[0]}"()\n`;
+    body = `define hidden void @"${sym}"() {\n; ${tag} ${pad}\n${callLine}  ret void\n}\n`;
+    ReactiveText.Chunk(
+      Array[ReactiveText.PText(body)],
+      Array[],
+      decls,
+      Array[sym],
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+      refs,
+      isRoot,
+      unit,
+      false,
+    )
+  };
+  makeFnChunk = (sym: String, unit: String, padBytes: Int, tag: String) ->
+    makeFnChunkEx(sym, unit, padBytes, tag, true, Array[], Array[]);
+
+  makeInstKey = (name: String) ->
+    ReactiveModel.InstanceKey::create(
+      ReactiveModel.Instance::create(
+        ReactiveGIR.FrontEndLazyGFun{frontEndName => name},
+        Array[],
+      ),
+    );
+  initFns = mutable Vector<
+    (ReactiveModel.InstanceKey, ReactiveText.ChunkFile),
+  >[];
+  initFns.push(
+    (
+      makeInstKey("small_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.small_fn", "src/Small.sk", 100, "v1"),
+      ),
+    ),
+  );
+  // P4 regression: 2.05 MB solo function + 50 KB sibling must NOT split the 50 KB into 4 shards!
+  initFns.push(
+    (
+      makeInstKey("giant_solo"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.giant_solo", "src/SoloPlusSmall.sk", 2050000, "v1"),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("tiny_sibling"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.tiny_sibling", "src/SoloPlusSmall.sk", 50000, "v1"),
+      ),
+    ),
+  );
+  // Single solo function >= 500 KB.
+  initFns.push(
+    (
+      makeInstKey("heavy_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.heavy_fn", "src/Large.sk", 520000, "v1"),
+      ),
+    ),
+  );
+  // Combined solo promotion: root (300 KB) + nested closure (250 KB) = 550 KB >= 500 KB!
+  initFns.push(
+    (
+      makeInstKey("combo_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.combo_fn", "src/Large.sk", 300000, "v1"),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("combo_fn_clos"),
+      ReactiveText.ChunkFile(
+        makeFnChunk(
+          "sk.combo_fn::Closure0::call",
+          "src/Large.sk",
+          250000,
+          "v1",
+        ),
+      ),
+    ),
+  );
+  // Find a non-root callee `crossSym` that hashes to a DIFFERENT shard than `sk.fn_0`!
+  fn0Shard = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.fn_0",
+    4,
+    false,
+  );
+  crossSym = "sk.cross_callee_0";
+  for (c in Range(0, 16)) {
+    cand = `sk.cross_callee_${c}`;
+    if (
+      ReactiveLink.assignFunctionUnit("src/Large.sk", cand, 4, false) !=
+      fn0Shard
+    ) {
+      !crossSym = cand;
+      break void
+    }
+  };
+  crossShard = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    crossSym,
+    4,
+    false,
+  );
+  T.expectNe(fn0Shard, crossShard);
+
+  // `sk.fn_0` calls non-root `crossSym` across shards (tests `keptClosure` + `declare hidden`).
+  initFns.push(
+    (
+      makeInstKey("fn_0"),
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          "sk.fn_0",
+          "src/Large.sk",
+          110000,
+          "v1",
+          true,
+          Array[crossSym],
+          Array[(crossSym, `declare hidden void @"${crossSym}"()`)],
+        ),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("cross_callee"),
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          crossSym,
+          "src/Large.sk",
+          1000,
+          "v1",
+          false,
+          Array[],
+          Array[],
+        ),
+      ),
+    ),
+  );
+  for (i in Range(1, 20)) {
+    nm = `fn_${i}`;
+    initFns.push(
+      (
+        makeInstKey(nm),
+        ReactiveText.ChunkFile(
+          makeFnChunk(`sk.${nm}`, "src/Large.sk", 110000, "v1"),
+        ),
+      ),
+    )
+  };
+  initFns.push(
+    (
+      makeInstKey("fn_0_clos"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.fn_0::Closure0::call", "src/Large.sk", 1000, "v1"),
+      ),
+    ),
+  );
+
+  fnChunks = ctx.mkdir(
+    ReactiveModel.InstanceKey::keyType,
+    ReactiveText.ChunkFile::type,
+    SKStore.DirName::create("/test_link_fns/"),
+    initFns.toArray(),
+  );
+  linkOut = ReactiveLink.graph(ctx, classChunks, fnChunks);
+  linkOut.config.writeArray(
+    ctx,
+    SKStore.IID(0),
+    Array[
+      ReactiveLink.LinkConfigFile(
+        true,
+        false, // emit texts (no clang invocation needed)
+        false,
+        false,
+        "",
+        "/tmp",
+        "src/Main.sk",
+        "",
+        Array[],
+      ),
+    ],
+  );
+  textFeed = SKStore.FeedHandle::create(
+    ctx,
+    SKStore.DirName::create("/test_link_texts_feed/"),
+    linkOut.texts,
+  );
+  ctx.update();
+
+  unitNames = mutable Vector<String>[];
+  for ((k, _) in linkOut.texts.items(ctx)) unitNames.push(k.value);
+  T.expectTrue(unitNames.contains("src/Small.sk"));
+  // P4: `src/SoloPlusSmall.sk` has 1 solo unit + 1 unsharded unit (NO `#shard:` units!).
+  T.expectTrue(
+    unitNames.contains(
+      ReactiveLink.assignFunctionUnit(
+        "src/SoloPlusSmall.sk",
+        "sk.giant_solo",
+        1,
+        true,
+      ),
+    ),
+  );
+  T.expectTrue(unitNames.contains("src/SoloPlusSmall.sk"));
+  T.expectEq(
+    unitNames
+      .filter(u ->
+        u.startsWith("src/SoloPlusSmall.sk" + ReactiveLink.kUnitShardMarker)
+      )
+      .size(),
+    0,
+  );
+
+  // Single and combined solo units in `src/Large.sk`.
+  heavySoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.heavy_fn",
+    1,
+    true,
+  );
+  comboSoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.combo_fn",
+    1,
+    true,
+  );
+  T.expectTrue(unitNames.contains(heavySoloUnit));
+  T.expectTrue(unitNames.contains(comboSoloUnit));
+  comboText = linkOut.texts.get(ctx, SKStore.SID(comboSoloUnit)).text;
+  T.expectTrue(comboText.contains("@\"sk.combo_fn\""));
+  T.expectTrue(comboText.contains("@\"sk.combo_fn::Closure0::call\""));
+
+  shardUnits = unitNames.filter(u ->
+    u.startsWith("src/Large.sk" + ReactiveLink.kUnitShardMarker)
+  );
+  T.expectTrue(shardUnits.size() >= 2 && shardUnits.size() <= 4);
+
+  // Cross-shard call: `fn0Shard` declares `crossSym`, and `crossShard` defines it!
+  fn0Text = linkOut.texts.get(ctx, SKStore.SID(fn0Shard)).text;
+  T.expectTrue(fn0Text.contains("@\"sk.fn_0\""));
+  T.expectTrue(fn0Text.contains("@\"sk.fn_0::Closure0::call\""));
+  T.expectTrue(fn0Text.contains(`declare hidden void @"${crossSym}"()`));
+  crossText = linkOut.texts.get(ctx, SKStore.SID(crossShard)).text;
+  T.expectTrue(crossText.contains(`define hidden void @"${crossSym}"()`));
+
+  // Size-changing edit ONLY on `fn_0` (+15 KB, still inside the same 2..8 MB tier):
+  // ONLY `fn0Shard` may be dirtied in `linkOut.texts` (ZERO domino on other
+  // shards, solo units, or other files).
+  tEdit = ctx.getTick();
+  fnChunks.writeArray(
+    ctx,
+    makeInstKey("fn_0"),
+    Array[
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          "sk.fn_0",
+          "src/Large.sk",
+          125000,
+          "v2",
+          true,
+          Array[crossSym],
+          Array[(crossSym, `declare hidden void @"${crossSym}"()`)],
+        ),
+      ),
+    ],
+  );
+  ctx.update();
+  textFeed.changesAfter(ctx, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(ks.collect(Array), Array[SKStore.SID(fn0Shard)])
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected single-shard FeedDelta on fn_0 edit")
+  };
+
+  // Dynamic transition across `eligibleFiles` (< 500 KB -> >= 500 KB):
+  // growing `sk.small_fn` in `src/Small.sk` past 500 KB promotes it to `#solo:`!
+  fnChunks.writeArray(
+    ctx,
+    makeInstKey("small_fn"),
+    Array[
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.small_fn", "src/Small.sk", 520000, "v2"),
+      ),
+    ],
+  );
+  ctx.update();
+  smallSoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Small.sk",
+    "sk.small_fn",
+    1,
+    true,
+  );
+  T.expectTrue(
+    linkOut.texts.maybeGet(ctx, SKStore.SID(smallSoloUnit)).isSome(),
+  );
+  T.expectTrue(
+    linkOut.texts.maybeGet(ctx, SKStore.SID("src/Small.sk")).isNone(),
+  )
+}
+
+private fun deferredPersistentHeap(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/deferred.sk";
+  try {
+    FileSystem.writeTextFile(
+      source,
+      "@export(\"SKIP_disable_runtime_cli_args\")\n" +
+        "fun disableRuntimeCliArgs(): Int32 {\n" +
+        "  Int32::truncate(1)\n" +
+        "}\n" +
+        "const kLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"];\n" +
+        "const kOuter: Array<Array<String>> = Array[kLabels, kLabels];\n" +
+        "const kPair: (Array<String>, Array<String>) = (Array[\"p1\"], Array[\"p2\"]);\n" +
+        "const kNums: Array<Int> = Array[10, 20, 30];\n" +
+        "// Runtime-computed constants that cannot be constant-folded to .rodata\n" +
+        "// on either backend (exercises SKIP_intern / SKIP_register_const_slot).\n" +
+        "const kDynLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"].map(x -> x + \"!\");\n" +
+        "const kDynOuter: Array<Array<String>> = Array[kDynLabels, kDynLabels];\n" +
+        "const kDynPair: (Array<String>, Array<String>) = (\n" +
+        "  Array[\"p1\"].map(x -> x + \"!\"),\n" +
+        "  Array[\"p2\"].map(x -> x + \"!\"),\n" +
+        ");\n" +
+        "const kDynSamePair: (Array<String>, Array<String>) = {\n" +
+        "  x = Array[\"s1\", \"s2\"].map(s -> s + \"!\");\n" +
+        "  (x, x)\n" +
+        "};\n" +
+        "const kDynNums: Array<Int> = Array[10, 20, 30].map(x -> x + 1);\n" +
+        "class StoredLabels(items: Array<String>) extends SKStore.File\n" +
+        "class StoredNums(items: Array<Int>) extends SKStore.File\n" +
+        "@no_inline\n" +
+        "fun doInit(preOpenLabels: Array<String>, preOpenNums: Array<Int>, preSameEq: Bool): void {\n" +
+        "  localGC();\n" +
+        "  invariant(Runtime.phys_eq(kOuter[0], kLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynOuter[0], kDynLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynSamePair.i0, kDynSamePair.i1) == preSameEq);\n" +
+        "  ctx = SKStore.run(context ~> {\n" +
+        "    _ = context.mkdir(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredLabels::type,\n" +
+        "      SKStore.DirName::create(\"/labels/\"),\n" +
+        "      Array[\n" +
+        "        (SKStore.SID(\"rebound\"), StoredLabels(kLabels)),\n" +
+        "        (SKStore.SID(\"preopen\"), StoredLabels(preOpenLabels)),\n" +
+        "        (SKStore.SID(\"pair0\"), StoredLabels(kPair.i0)),\n" +
+        "        (SKStore.SID(\"pair1\"), StoredLabels(kPair.i1)),\n" +
+        "        (SKStore.SID(\"dyn\"), StoredLabels(kDynLabels)),\n" +
+        "        (SKStore.SID(\"dyn0\"), StoredLabels(kDynPair.i0)),\n" +
+        "        (SKStore.SID(\"dyn1\"), StoredLabels(kDynPair.i1)),\n" +
+        "        (SKStore.SID(\"same0\"), StoredLabels(kDynSamePair.i0)),\n" +
+        "        (SKStore.SID(\"same1\"), StoredLabels(kDynSamePair.i1)),\n" +
+        "      ],\n" +
+        "    );\n" +
+        "    _ = context.mkdir(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredNums::type,\n" +
+        "      SKStore.DirName::create(\"/nums/\"),\n" +
+        "      Array[\n" +
+        "        (SKStore.SID(\"rebound\"), StoredNums(kNums)),\n" +
+        "        (SKStore.SID(\"preopen\"), StoredNums(preOpenNums)),\n" +
+        "        (SKStore.SID(\"dyn\"), StoredNums(kDynNums)),\n" +
+        "      ],\n" +
+        "    )\n" +
+        "  });\n" +
+        "  SKStore.gContextInit(ctx.clone());\n" +
+        "  print_raw(\"INIT:\" + kLabels.join(\",\") + \":\" + kDynLabels.join(\",\") + \":\" + preSameEq.toString())\n" +
+        "}\n" +
+        "@no_inline\n" +
+        "fun doLoad(preSameEq: Bool): void {\n" +
+        "  localGC();\n" +
+        "  invariant(Runtime.phys_eq(kOuter[0], kLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynOuter[0], kDynLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynSamePair.i0, kDynSamePair.i1) == preSameEq);\n" +
+        "  out = SKStore.runWithResult(ctx ~> {\n" +
+        "    dir = SKStore.EHandle(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredLabels::type,\n" +
+        "      SKStore.DirName::create(\"/labels/\"),\n" +
+        "    );\n" +
+        "    ndir = SKStore.EHandle(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredNums::type,\n" +
+        "      SKStore.DirName::create(\"/nums/\"),\n" +
+        "    );\n" +
+        "    r1 = dir.get(ctx, SKStore.SID(\"rebound\")).items;\n" +
+        "    r2 = dir.get(ctx, SKStore.SID(\"preopen\")).items;\n" +
+        "    p0 = dir.get(ctx, SKStore.SID(\"pair0\")).items;\n" +
+        "    p1 = dir.get(ctx, SKStore.SID(\"pair1\")).items;\n" +
+        "    d1 = dir.get(ctx, SKStore.SID(\"dyn\")).items;\n" +
+        "    dp0 = dir.get(ctx, SKStore.SID(\"dyn0\")).items;\n" +
+        "    dp1 = dir.get(ctx, SKStore.SID(\"dyn1\")).items;\n" +
+        "    sp0 = dir.get(ctx, SKStore.SID(\"same0\")).items;\n" +
+        "    sp1 = dir.get(ctx, SKStore.SID(\"same1\")).items;\n" +
+        "    n1 = ndir.get(ctx, SKStore.SID(\"rebound\")).items;\n" +
+        "    n2 = ndir.get(ctx, SKStore.SID(\"preopen\")).items;\n" +
+        "    dn1 = ndir.get(ctx, SKStore.SID(\"dyn\")).items;\n" +
+        "    sameAll =\n" +
+        "      Runtime.phys_eq(kLabels, r1) &&\n" +
+        "      Runtime.phys_eq(kPair.i0, p0) &&\n" +
+        "      Runtime.phys_eq(kPair.i1, p1) &&\n" +
+        "      Runtime.phys_eq(kNums, n1) &&\n" +
+        "      Runtime.phys_eq(kDynLabels, d1) &&\n" +
+        "      Runtime.phys_eq(kDynPair.i0, dp0) &&\n" +
+        "      Runtime.phys_eq(kDynPair.i1, dp1) &&\n" +
+        "      Runtime.phys_eq(kDynSamePair.i0, sp0) &&\n" +
+        "      Runtime.phys_eq(kDynSamePair.i1, sp1) &&\n" +
+        "      Runtime.phys_eq(kDynNums, dn1);\n" +
+        "    \"LOAD:\" + sameAll.toString() + \":\" + r1.join(\",\") + \":\" + r2.join(\",\") + \":\" + d1.join(\",\") + \":\" + n2.map(x -> x.toString()).join(\",\")\n" +
+        "  });\n" +
+        "  print_raw(out.fromSuccess())\n" +
+        "}\n" +
+        "untracked fun main(): void {\n" +
+        "  args = Environ.args().collect(Array);\n" +
+        "  mode = args[1];\n" +
+        "  dbPath = args[2];\n" +
+        "  preOpenLabels = kDynLabels;\n" +
+        "  preOpenNums = kDynNums;\n" +
+        "  preSameEq = Runtime.phys_eq(kDynSamePair.i0, kDynSamePair.i1);\n" +
+        "  preInterned = intern(Array[\"pre-open\"].map(s -> s + \"!\"));\n" +
+        "  invariant(preInterned[0] == \"pre-open!\");\n" +
+        "  // Even though --init/--data were passed on argv, SKIP_disable_runtime_cli_args\n" +
+        "  // kept the C runtime in anonymous mode so Skip handles them itself.\n" +
+        "  invariant(!Runtime.isPersistentHeapOpen());\n" +
+        "  if (mode == \"--init\") {\n" +
+        "    Runtime.openPersistentHeap(dbPath){create => true, capacity => Some(16 * 1024 * 1024)};\n" +
+        "    invariant(Runtime.isPersistentHeapOpen());\n" +
+        "    doInit(preOpenLabels, preOpenNums, preSameEq)\n" +
+        "  } else {\n" +
+        "    Runtime.openPersistentHeap(dbPath){create => false};\n" +
+        "    invariant(Runtime.isPersistentHeapOpen());\n" +
+        "    doLoad(preSameEq)\n" +
+        "  }\n" +
+        "}\n",
+    );
+    for ((tag, cmdFn, expectSameEq) in Array[
+      ("reactive", (b: String) -> compile_cmd(Array[source], b), "false"),
+    ]) {
+      bin = dir + "/prog-" + tag;
+      db = dir + "/state-" + tag + ".db";
+      compiled = System.subprocess(cmdFn(bin)).fromSuccess();
+      T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
+      r1 = System.subprocess(Array[bin, "--init", db]).fromSuccess();
+      T.expectTrue(r1.success(), `${tag} init: ${r1.stderr}`);
+      T.expectEq(
+        r1.stdout,
+        `INIT:alpha,beta,gamma:alpha!,beta!,gamma!:${expectSameEq}`,
+      );
+      r2 = System.subprocess(Array[bin, "--data", db]).fromSuccess();
+      T.expectTrue(r2.success(), `${tag} load: ${r2.stderr}`);
+      T.expectEq(
+        r2.stdout,
+        "LOAD:true:alpha,beta,gamma:alpha!,beta!,gamma!:alpha!,beta!,gamma!:11,21,31",
+      );
+    };
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 untracked fun main(): void {
@@ -3076,6 +3157,10 @@ untracked fun main(): void {
     "incremental",
     mutable Vector[
       T.Test{name => "mode_selection", func => () ~> backendModeSelection()},
+      T.Test{
+        name => "deferred_persistent_heap",
+        func => () ~> deferredPersistentHeap(),
+      },
       T.Test{name => "racy_mtime", func => () ~> incrementalRacyMtime()},
       T.Test{
         name => "native_type_identity",
@@ -3103,31 +3188,20 @@ untracked fun main(): void {
       },
       T.Test{name => "failed_steps", func => () ~> incrementalFailedSteps()},
       T.Test{
-        name => "bounds_pass_eliminates_check",
-        func => () ~> boundsPassEliminatesCheck(),
+        name => "block_parse_parity_and_reuse",
+        func => () ~> incrementalBlockParseParityAndReuse(),
       },
-      T.Test{
-        name => "bounds_signed_nonneg_elimination",
-        func => () ~> boundsSignedNonnegElimination(),
-      },
-      T.Test{
-        name => "control_dominating_bool_branch",
-        func => () ~> controlDominatingBoolBranch(),
-      },
+      T.Test{name => "log_macro_metadata", func => () ~> logMacroMetadata()},
+      T.Test{name => "log_macro_end_to_end", func => () ~> logMacroEndToEnd()},
       T.Test{
         name => "local_gc_cycles_and_exceptions",
         func => () ~> localGCReclaimsCyclesAndExceptions(),
-      },
-      T.Test{
-        name => "conversion_peepholes_emit_optimized_ir",
-        func => () ~> conversionPeepholesEmitOptimizedIR(),
       },
       T.Test{
         name => "allow_module_private_access",
         func => () ~> allowModulePrivateAccess(),
       },
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
-      T.Test{name => "wasm_link_args", func => () ~> wasmLinkArgsTest()},
       T.Test{
         name => "rewrite_preamble_target",
         func => () ~> rewritePreambleTargetTest(),
@@ -3144,8 +3218,17 @@ untracked fun main(): void {
         name => "skfmt_mixed_parameters",
         func => () ~> formatMixedParametersTest(),
       },
+      T.Test{
+        name => "reactive_inline_caller_growth_cap",
+        func => () ~> reactiveInlineCallerGrowthCapTest(),
+      },
+      T.Test{
+        name => "reactive_link_sharding_and_solo_promotion",
+        func => () ~> reactiveLinkShardingAndSoloPromotionTest(),
+      },
     ],
   );
+  SkcBuildTests.register(tests);
 
   // Escape hatches for the fast paths, both compiling one `skc` per test:
   //   SKC_SUBPROCESS=1 — force *all* tests to subprocess mode (no @exptest,

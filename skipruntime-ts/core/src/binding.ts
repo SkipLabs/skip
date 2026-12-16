@@ -1,10 +1,10 @@
 import type { Pointer, Nullable, Json } from "../skiplang-json/index.js";
 import type * as Internal from "./internal.js";
+import type { AnySkipService } from "./internal.js";
 
 import {
   type AllInputDefs,
   type AllSharedCollections,
-  type AnySkipService,
   type CollectionUpdate,
   type ExternalService,
   type LazyCompute,
@@ -225,6 +225,9 @@ export interface FromBinding {
   SkipRuntime_Runtime__closeResourceStreams(
     streams: Pointer<Internal.CJArray<Internal.CJString>>,
   ): Handle<Error>;
+
+  // Get internal palloc size, used in the stress-tester
+  SkipRuntime_getSkipPersistentSize(): bigint;
 
   // Reducer
 

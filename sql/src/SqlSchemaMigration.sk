@@ -407,18 +407,7 @@ fun alterTableExtractColumn(
     evaluator.stmt(context, queryParams, legacyView, false) match {
     | Some(op) ->
       op(context, delta, root);
-      getTableDir(context)
-        .maybeGet(context, SKStore.SID::create(legacyView.name.lower))
-        .each(legacyDescr -> {
-          legacyEdir = context.unsafeGetEagerDir(legacyDescr.dirName);
-          if (!legacyEdir.input) {
-            _ = SKStore.FeedDir::bindForTarget(
-              context,
-              legacyEdir.dirName,
-              1000,
-            )
-          }
-        })
+      bindLegacyViewFeedDir(context, sourceTable.name)
     | None() -> error(createStmt.pos, "")
     }
   })

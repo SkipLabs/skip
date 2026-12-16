@@ -19,8 +19,9 @@ list_files() {
       ../prelude/Makefile \
       ../prelude/runtime/Makefile \
       ../cli/Skargo.toml \
-      ../arparser/Skargo.toml
-    find src ../prelude/src ../cli/src ../arparser/src -type f -name '*.sk'
+      ../arparser/Skargo.toml \
+      ../toml/Skargo.toml
+    find src ../prelude/src ../cli/src ../arparser/src ../toml/src -type f -name '*.sk'
     find ../prelude/preamble -type f -name '*.ll'
     find ../prelude/runtime -path '../prelude/runtime/tests' -prune -o \
       -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \

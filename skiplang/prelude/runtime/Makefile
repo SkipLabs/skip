@@ -35,7 +35,8 @@ CFILES=\
 NATIVE_FILES=\
 	consts.c \
 	palloc.c \
-	posix.c
+	posix.c \
+	runtime_cli_default.c
 
 CFILES32=$(CFILES) runtime32_specific.c
 BCFILES32=magic.bc $(CFILES32:.c=.bc)
@@ -47,7 +48,8 @@ ONATIVE_FILES=$(NATIVE_FILES:.c=.o)
 # relinking stale ones (#1493). Kept out of CFLAGS because callers pass
 # CFLAGS on the command line, which would override a `CFLAGS +=` here.
 DEPFLAGS=-MMD -MP
-DEPFILES=$(OFILES:.o=.d) $(ONATIVE_FILES:.o=.d) runtime64_specific.d parallel_map.d $(BCFILES32:.bc=.d)
+DEPFILES=$(OFILES:.o=.d) $(ONATIVE_FILES:.o=.d) runtime64_specific.d stacktrace.d parallel_map.d $(BCFILES32:.bc=.d)
+LBT_CONFIG_DIR=$(if $(filter Darwin,$(shell uname -s)),libbacktrace_config/darwin,libbacktrace_config/linux)
 
 .PHONY: default
 default: libskip_runtime64.a libskip_runtime32.bc
@@ -72,17 +74,17 @@ palloc.o: alloc_size_classes.h rapidhash.h
 # build a GNU-format one on macOS. Use llvm-ar on all platforms so the symbol
 # index stays valid if objects contain LLVM bitcode (LTO).
 ifeq ($(shell uname -s),Darwin)
-libskip_runtime64.a: $(OFILES) runtime64_specific.o parallel_map.o $(ONATIVE_FILES)
+libskip_runtime64.a: $(OFILES) runtime64_specific.o stacktrace.o parallel_map.o $(ONATIVE_FILES)
 	rm -f $@
 	llvm-ar --format=gnu rcs $@ $^
 else
-libskip_runtime64.a: $(OFILES) runtime64_specific.o parallel_map.o $(ONATIVE_FILES)
+libskip_runtime64.a: $(OFILES) runtime64_specific.o stacktrace.o parallel_map.o $(ONATIVE_FILES)
 	rm -f $@
 	llvm-ar rcs $@ $^
 endif
 
-runtime64_specific.o parallel_map.o: %.o: %.cpp runtime64_support.h
-	clang++ -std=c++11 $(CC64FLAGS) $(DEPFLAGS) -o $@ -c $<
+runtime64_specific.o stacktrace.o parallel_map.o: %.o: %.cpp runtime64_support.h
+	clang++ -std=c++11 $(CC64FLAGS) -I$(LBT_CONFIG_DIR) -I../libbacktrace $(DEPFLAGS) -o $@ -c $<
 
 %.o: %.c
 	clang $(CC64FLAGS) $(DEPFLAGS) -o $@ -c $<

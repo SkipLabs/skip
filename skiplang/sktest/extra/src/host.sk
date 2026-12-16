@@ -78,7 +78,7 @@ untracked fun runTestReclaimingObstack(
     optSaved match {
     | Some(saved) ->
       cexn = destroyWorkerObstackWithValue(saved, Box(exn)).unbox();
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -364,17 +364,12 @@ untracked fun expectStdout(
     flushStdout();
     _ = Posix.lseek(tmp.fileno, 0, Posix.SeekSet());
     tmp.read_to_string().fromSuccess()
-  } catch {
-  | exn ->
+  } finally {
+    // Restore stdout and clean up before comparison (which may throw).
     Posix.dup2(saved, IO.stdout().fileno);
     Posix.close(saved);
-    tmp.close();
-    throw exn
+    tmp.close()
   };
-  // Restore stdout and clean up before comparison (which may throw).
-  Posix.dup2(saved, IO.stdout().fileno);
-  Posix.close(saved);
-  tmp.close();
   expected = FileSystem.readTextFile(expectedFile);
   expectEq(actual, expected)
 }

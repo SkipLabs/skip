@@ -7,19 +7,56 @@
 
 module Iterator;
 
+// Bounds on the remaining number of items an Iterator may yield.
+// - `lower` is a non-negative lower bound.
+// - `upper` is an optional upper bound (`None()` means unbounded/unknown).
+// An exact count `n` is represented as `SizeHint(n, Some(n))`.
+value class .SizeHint(lower: Int, upper: ?Int) uses Show, Equality {
+  static fun exact(n: Int): this {
+    SizeHint(n, Some(n))
+  }
+
+  static fun atLeast(n: Int): this {
+    SizeHint(n, None())
+  }
+
+  static fun atMost(n: Int): this {
+    SizeHint(0, Some(n))
+  }
+
+  static fun between(lower: Int, upper: Int): this {
+    SizeHint(lower, Some(upper))
+  }
+
+  static fun unknown(): this {
+    SizeHint(0, None())
+  }
+
+  fun exactSize(): ?Int {
+    this.upper match {
+    | Some(hi) if (hi == this.lower && this.lower >= 0) -> Some(this.lower)
+    | _ -> None()
+    }
+  }
+
+  fun toString(): String {
+    `SizeHint(${this.lower}, ${this.upper})`
+  }
+}
+
 // A stateful instance describing one iteration pass over a sequence of values.
 // Calling next() advances the iterator and returns Some(item) if there are
 // more items or None() when there are no more items. An iterator cannot be
 // reset: mutable methods will, in general, advance the iterator.
 mutable base class .Iterator<+T> {
-  // Returns a hint of the number of items that this Iterator may yield.
-  // This is used for capacity pre-allocation and is not guaranteed to be exact.
-  // - Returns Some(n) as an estimate. For concrete collections this is exact;
-  //   for transforms like filter() it may be an upper bound.
-  // - Returns None() if no useful estimate is available.
-  // Consumers must handle cases where the actual count differs from the hint.
-  overridable readonly fun sizeHint(): ?Int {
-    None()
+  // Returns lower and optional upper bounds on the number of remaining items
+  // that this Iterator may yield.
+  // - Exact `n`: `SizeHint::exact(n)` (`SizeHint(n, Some(n))`)
+  // - Unknown: `SizeHint::unknown()` (`SizeHint(0, None())`)
+  // Consumers should pre-allocate using `lower` and only take exact-size fast
+  // paths when `exactSize()` returns `Some(n)`.
+  overridable readonly fun sizeHint(): SizeHint {
+    SizeHint::unknown()
   }
 
   // Advance the Iterator's position and return Some() with the next item, or None()
@@ -322,8 +359,8 @@ mutable base class .Iterator<+T> {
 }
 
 mutable class .EmptyIterator<+T>() extends Iterator<T> {
-  readonly fun sizeHint(): ?Int {
-    Some(0)
+  readonly fun sizeHint(): SizeHint {
+    SizeHint::exact(0)
   }
   readonly fun next(): None<T> {
     None()
@@ -335,8 +372,10 @@ mutable class DropIterator<+T>(
   private base: mutable Iterator<T>,
   private mutable n: Int,
 ) extends Iterator<T> {
-  readonly fun sizeHint(): ?Int {
-    this.base.sizeHint().map(sizeHint -> max(0, sizeHint - this.n))
+  readonly fun sizeHint(): SizeHint {
+    h = this.base.sizeHint();
+    n = max(0, this.n);
+    SizeHint(max(0, h.lower - n), h.upper.map(hi -> max(0, hi - n)))
   }
 
   mutable fun next(): ?T {
@@ -355,11 +394,15 @@ mutable class TakeIterator<+T>(
   private base: mutable Iterator<T>,
   private mutable n: Int,
 ) extends Iterator<T> {
-  readonly fun sizeHint(): ?Int {
+  readonly fun sizeHint(): SizeHint {
     if (this.n > 0) {
-      this.base.sizeHint().map(base -> min(base, this.n))
+      h = this.base.sizeHint();
+      SizeHint(
+        min(h.lower, this.n),
+        Some(h.upper.map(hi -> min(hi, this.n)).default(this.n)),
+      )
     } else {
-      Some(0)
+      SizeHint::exact(0)
     }
   }
 
@@ -382,7 +425,7 @@ mutable class MapIterator<T, +U>(
   private base: mutable Iterator<T>,
   private f: T -> U,
 ) extends Iterator<U> {
-  readonly fun sizeHint(): ?Int {
+  readonly fun sizeHint(): SizeHint {
     this.base.sizeHint()
   }
 
@@ -399,13 +442,16 @@ mutable class ZipIterator<+T, +U>(
   private left: mutable Iterator<T>,
   private right: mutable Iterator<U>,
 ) extends Iterator<(T, U)> {
-  readonly fun sizeHint(): ?Int {
-    (this.left.sizeHint(), this.right.sizeHint()) match {
-    | (Some(left), Some(right)) -> Some(min(left, right))
-    | (Some(left), None()) -> Some(left)
-    | (None(), Some(right)) -> Some(right)
+  readonly fun sizeHint(): SizeHint {
+    l = this.left.sizeHint();
+    r = this.right.sizeHint();
+    upper = (l.upper, r.upper) match {
+    | (Some(lu), Some(ru)) -> Some(min(lu, ru))
+    | (Some(lu), None()) -> Some(lu)
+    | (None(), Some(ru)) -> Some(ru)
     | (None(), None()) -> None()
-    }
+    };
+    SizeHint(min(l.lower, r.lower), upper)
   }
 
   mutable fun next(): ?(T, U) {
@@ -422,13 +468,16 @@ mutable class ZipWithIterator<T, U, +V>(
   private right: mutable Iterator<U>,
   private f: (T, U) -> V,
 ) extends Iterator<V> {
-  readonly fun sizeHint(): ?Int {
-    (this.left.sizeHint(), this.right.sizeHint()) match {
-    | (Some(left), Some(right)) -> Some(min(left, right))
-    | (Some(left), None()) -> Some(left)
-    | (None(), Some(right)) -> Some(right)
+  readonly fun sizeHint(): SizeHint {
+    l = this.left.sizeHint();
+    r = this.right.sizeHint();
+    upper = (l.upper, r.upper) match {
+    | (Some(lu), Some(ru)) -> Some(min(lu, ru))
+    | (Some(lu), None()) -> Some(lu)
+    | (None(), Some(ru)) -> Some(ru)
     | (None(), None()) -> None()
-    }
+    };
+    SizeHint(min(l.lower, r.lower), upper)
   }
 
   mutable fun next(): ?V {
@@ -460,20 +509,28 @@ private mutable class ZipSortedIterator<K: Orderable, T> private (
     mutable static(head1, iter1, head2, iter2, project)
   }
 
-  readonly fun sizeHint(): ?Int {
-    size1 = this.tail1.sizeHint().map(n ->
-      if (this.head1.isSome()) n + 1 else n
+  readonly fun sizeHint(): SizeHint {
+    h1 = this.tail1.sizeHint();
+    extra1 = if (this.head1.isSome()) 1 else 0;
+    l1Base = max(0, h1.lower);
+    l1 = if (l1Base > Int::max - extra1) Int::max else l1Base + extra1;
+    u1 = h1.upper.flatMap(hi ->
+      if (hi < 0 || hi > Int::max - extra1) None() else Some(hi + extra1)
     );
-    size2 = this.tail2.sizeHint().map(n ->
-      if (this.head2.isSome()) n + 1 else n
+
+    h2 = this.tail2.sizeHint();
+    extra2 = if (this.head2.isSome()) 1 else 0;
+    l2Base = max(0, h2.lower);
+    l2 = if (l2Base > Int::max - extra2) Int::max else l2Base + extra2;
+    u2 = h2.upper.flatMap(hi ->
+      if (hi < 0 || hi > Int::max - extra2) None() else Some(hi + extra2)
     );
-    (size1, size2) match {
-    | (Some(s1), Some(s2)) -> Some(s1 + s2)
-    | (Some(s), None())
-    | (None(), Some(s)) ->
-      Some(s)
-    | (None(), None()) -> None()
-    }
+
+    upper = (u1, u2) match {
+    | (Some(a), Some(b)) if (a <= Int::max - b) -> Some(a + b)
+    | _ -> None()
+    };
+    SizeHint(max(l1, l2), upper)
   }
 
   mutable fun next(): ?InclusiveOr<T, T> {

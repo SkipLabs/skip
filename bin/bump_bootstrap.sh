@@ -111,16 +111,21 @@ same_ir() {
 }
 
 # Compare unpacked promoted stage0 IR (build/skc_out64.ll + optional
-# build/skc_vtables64.ll) against a freshly compiled stage's skc IR, supporting
-# both monolithic/split `.ll` outputs and multi-module `.objs/` shards.
+# build/skc_cgu_*.ll or bootstrap/skc_cgu_*.ll.gz / build/skc_vtables64.ll)
+# against a freshly compiled stage's skc IR, supporting monolithic/split `.ll`
+# outputs, vtables+cgu_0 `.objs/` dirs, and opt-O1 balanced CGU shards promoted
+# via promote_cgus.py.
 same_ir_with_promoted() {
     local stage="$1"
     [[ -f build/skc_out64.ll ]] || return 1
+    local promoted_cgus=(build/skc_cgu_*.ll)
+    local promoted_gz_cgus=(bootstrap/skc_cgu_*.ll.gz)
     local s=() ir
     for ir in "$stage"/target/host/release/deps/skc-*.ll; do
         [[ $ir == *.vtables.ll ]] || s+=("$ir")
     done
     if [[ ${#s[@]} -eq 1 ]]; then
+        [[ ${#promoted_cgus[@]} -eq 0 && ${#promoted_gz_cgus[@]} -eq 0 ]] || return 1
         diff -q build/skc_out64.ll "${s[0]}" >/dev/null || return 1
         local table_stage=${s[0]%.ll}.vtables.ll
         if [[ -f build/skc_vtables64.ll || -f $table_stage ]]; then
@@ -132,6 +137,7 @@ same_ir_with_promoted() {
     if [[ ${#d[@]} -eq 1 && -d "${d[0]}" ]]; then
         local linked="" rc=0
         if [[ -f "${d[0]}/vtables.ll" && -f "${d[0]}/cgu_0.ll" ]]; then
+            [[ ${#promoted_cgus[@]} -eq 0 && ${#promoted_gz_cgus[@]} -eq 0 ]] || return 1
             [[ -f build/skc_vtables64.ll ]] || return 1
             diff -q build/skc_vtables64.ll "${d[0]}/vtables.ll" >/dev/null || return 1
             linked=$(mktemp "${TMPDIR:-/tmp}/skip-fixpoint.XXXXXX.ll")
@@ -144,17 +150,67 @@ same_ir_with_promoted() {
             rm -f "$linked"
             return "$rc"
         fi
-        [[ ! -f build/skc_vtables64.ll ]] || return 1
+        [[ ! -f build/skc_vtables64.ll && ! -f bootstrap/skc_vtables64.ll.gz ]] || return 1
         local lls=("${d[0]}"/*.ll)
         [[ ${#lls[@]} -gt 0 ]] || return 1
-        linked=$(mktemp "${TMPDIR:-/tmp}/skip-fixpoint.XXXXXX.ll")
-        if llvm-link -S "${lls[@]}" -o "$linked" >/dev/null 2>&1 &&
-           diff -q build/skc_out64.ll "$linked" >/dev/null; then
-            rc=0
+        local ncgus use_bootstrap=0
+        if [[ -f bootstrap/skc_out64.ll.gz ]]; then
+            use_bootstrap=1
+            ncgus=$((1 + ${#promoted_gz_cgus[@]}))
+            # If unpacked build/skc_cgu_*.ll shards also exist, their set must
+            # match bootstrap/skc_cgu_*.ll.gz exactly (no stray/out-of-range files).
+            if [[ ${#promoted_cgus[@]} -gt 0 ]]; then
+                [[ ${#promoted_cgus[@]} -eq ${#promoted_gz_cgus[@]} ]] || return 1
+                local bf
+                for bf in "${promoted_cgus[@]}"; do
+                    [[ -f "bootstrap/$(basename "$bf").gz" ]] || return 1
+                done
+            fi
+        else
+            [[ ${#promoted_gz_cgus[@]} -eq 0 ]] || return 1
+            ncgus=$((1 + ${#promoted_cgus[@]}))
+        fi
+        local tmpdir
+        tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/skip-fixpoint.XXXXXX") || return 1
+        [[ -n "$tmpdir" && -d "$tmpdir" ]] || return 1
+        trap 'rm -rf -- "$tmpdir"; exit 130' INT TERM
+        if python3 tools/promote_cgus.py --out-dir "$tmpdir" --no-gzip \
+               "${d[0]}" skc "$ncgus" >/dev/null; then
+            local expected_files=("$tmpdir/skc_out64.ll" "$tmpdir"/skc_cgu_*.ll)
+            if [[ ${#expected_files[@]} -ne $ncgus ]]; then
+                rc=1
+            elif [[ $use_bootstrap -eq 1 ]]; then
+                local gz base
+                for gz in bootstrap/skc_out64.ll.gz "${promoted_gz_cgus[@]}"; do
+                    base=$(basename "$gz" .gz)
+                    if [[ ! -f "$tmpdir/$base" ]]; then
+                        rc=1
+                        break
+                    fi
+                    if ! gzip -dc "$gz" | diff -q - "$tmpdir/$base" >/dev/null; then
+                        rc=1
+                        break
+                    fi
+                    if [[ -f "build/$base" ]] && ! diff -q "build/$base" "$tmpdir/$base" >/dev/null; then
+                        rc=1
+                        break
+                    fi
+                done
+            else
+                local bf base
+                for bf in build/skc_out64.ll "${promoted_cgus[@]}"; do
+                    base=$(basename "$bf")
+                    if [[ ! -f "$tmpdir/$base" ]] || ! diff -q "$bf" "$tmpdir/$base" >/dev/null; then
+                        rc=1
+                        break
+                    fi
+                done
+            fi
         else
             rc=1
         fi
-        rm -f "$linked"
+        rm -rf -- "$tmpdir"
+        trap - INT TERM
         return "$rc"
     fi
     return 1
@@ -184,6 +240,7 @@ BOOTSTRAP_INPUT_PATHSPECS=(
     skiplang/compiler/Makefile
     skiplang/compiler/src
     skiplang/compiler/tools/compiler_inputs.sh
+    skiplang/compiler/tools/promote_cgus.py
     skiplang/skargo/Skargo.toml
     skiplang/skargo/build.sk
     skiplang/skargo/src
@@ -296,8 +353,23 @@ require_stage() {
     fi
 }
 
+ensure_python3() {
+    if command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
+        echo "==> Installing python3 (required by tools/promote_cgus.py)"
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+    else
+        echo "ERROR: python3 is required by make promote (tools/promote_cgus.py)" >&2
+        exit 1
+    fi
+}
+
 phase_promote_skc() {
     echo "==> Promoting skc bootstrap IR for source commit $commit"
+    ensure_python3
     ensure_old_stage0
     make STAGE_DEPS=0 stage1/bin/skc
     make STAGE_DEPS=0 PROMOTE_BINS=skc promote
@@ -305,6 +377,7 @@ phase_promote_skc() {
 
 phase_promote_aux() {
     echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
+    ensure_python3
     ensure_old_stage0
     make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
     make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
@@ -430,7 +503,7 @@ case "$phase" in
         phase_test
         echo ""
         echo "==> Bootstrap rebuilt and verified for $commit."
-        echo "    Promoted, ready to commit: bootstrap/*_out64.ll.gz and optional *_vtables64.ll.gz"
+        echo "    Promoted, ready to commit: bootstrap/*_{out64,cgu_*}.ll.gz and optional *_vtables64.ll.gz"
         ;;
     check-changed)
         phase_check_changed

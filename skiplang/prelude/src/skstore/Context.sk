@@ -181,13 +181,13 @@ fun run(f: (mutable Context) -> void): mutable Context {
 // keyed by Path would otherwise compare them with the collection's keys, whose
 // compare may reject other Key classes (#1622).
 class FilteredReadKey(
-  sourceDir: DirName,
+  sourceDir: DirId,
   source: Key,
   projectionHash: Int,
   id: Int,
 ) extends Key {
   fun sourcePath(): Path {
-    Path::create(this.sourceDir, this.source)
+    Path::createId(this.sourceDir, this.source)
   }
 }
 
@@ -198,10 +198,10 @@ class ReadFilter(
   value: Array<File>,
 ) {
   fun path(source: Path): Path {
-    Path::create(
-      source.dirName.filters(),
+    Path::createId(
+      source.dirId().filters(),
       FilteredReadKey(
-        source.dirName,
+        source.dirId(),
         source.baseName,
         this.projectionHash,
         this.id,
@@ -622,10 +622,21 @@ private base class DependencyReaders {
 }
 
 value class Deps private (
-  private data: SortedMap<Path, DependencyReaders> = SortedMap[],
+  // Two-level reverse index keyed by unboxed 128-bit `DirId` then `Path`:
+  // enables O(1) per-directory reader checks (`hasDirReaders`) and batched
+  // same-directory updates while preserving the live canonical `Path`
+  // representative (`canonicalReadPaths`) with zero extra allocation.
+  private data: SortedMap<
+    DirId,
+    SortedMap<Path, DependencyReaders>,
+  > = SortedMap[],
   // Directory cleanup needs ordered paths but no per-path tree metadata.
   private idata: SortedMap<DirName, DependencyBlockSet<Path>> = SortedMap[],
-  filters: SortedMap<Path, SortedMap<Int, Array<ReadFilter>>> = SortedMap[],
+  // Two-level per-directory filter index keyed by source `DirId` then `Key`.
+  filters: SortedMap<
+    DirId,
+    SortedMap<Key, SortedMap<Int, Array<ReadFilter>>>,
+  > = SortedMap[],
   nextFilterID: Int = 0,
   compactReaders: Bool = false,
   canonicalReadPaths: Bool = false,
@@ -643,22 +654,44 @@ value class Deps private (
     this.data.isEmpty() && this.filters.isEmpty()
   }
 
+  private fun maybeGetReaders(path: Path): ?DependencyReaders {
+    this.data.maybeGet(path.dirId()).flatMap(dirMap -> dirMap.maybeGet(path))
+  }
+
+  fun hasDirFilters(dirId: DirId): Bool {
+    this.filters.containsKey(dirId)
+  }
+
+  fun hasFilters(path: Path): Bool {
+    this.filters.maybeGet(path.dirId()) match {
+    | Some(dirFilters) -> dirFilters.containsKey(path.baseName)
+    | None() -> false
+    }
+  }
+
+  fun maybeGetFilters(path: Path): ?SortedMap<Int, Array<ReadFilter>> {
+    this.filters.maybeGet(path.dirId()).flatMap(m -> m.maybeGet(path.baseName))
+  }
+
   // Observational counts of physically retained dependency records. This
   // deliberately bypasses tracked reads and is only used by diagnostics.
-  fun retentionCounts(): SortedMap<DirName, (Int, Int, Int)> {
+  fun retentionCounts(
+    resolveName: DirId -> DirName = id -> DirName::fromId(id),
+  ): SortedMap<DirName, (Int, Int, Int)> {
     result = SortedMap<DirName, (Int, Int, Int)>[];
-    for ((path, readers) in this.data.items()) {
-      (paths, edges, filters) = result
-        .maybeGet(path.dirName)
-        .default((0, 0, 0));
-      !result[path.dirName] = (paths + 1, edges + readers.size(), filters)
+    for ((dirId, dirMap) in this.data.items()) {
+      dn = resolveName(dirId);
+      edges = 0;
+      for (readers in dirMap.values()) !edges = edges + readers.size();
+      !result[dn] = (dirMap.size(), edges, 0)
     };
-    for ((path, buckets) in this.filters.items()) {
-      (paths, edges, filters) = result
-        .maybeGet(path.dirName)
-        .default((0, 0, 0));
-      for (bucket in buckets.values()) !filters = filters + bucket.size();
-      !result[path.dirName] = (paths, edges, filters)
+    for ((dirId, dirFilters) in this.filters.items()) {
+      dn = resolveName(dirId);
+      (paths, edges, filters) = result.maybeGet(dn).default((0, 0, 0));
+      for (buckets in dirFilters.values()) {
+        for (bucket in buckets.values()) !filters = filters + bucket.size();
+      };
+      !result[dn] = (paths, edges, filters)
     };
     result
   }
@@ -666,7 +699,7 @@ value class Deps private (
   // Observational sizes of the reader blocks of `path`, empty unless its
   // readers are stored in blocks. Only used by diagnostics and tests.
   fun readerBlockSizes(path: Path): Array<Int> {
-    this.data.maybeGet(path) match {
+    this.maybeGetReaders(path) match {
     | Some(ReaderBlocks(blocks)) ->
       blocks.blocks.values().map(block -> block.size()).collect(Array)
     | _ -> Array[]
@@ -674,11 +707,18 @@ value class Deps private (
   }
 
   fun maybeGet(path: Path): ?SortedSet<ArrowKey> {
-    this.data.maybeGet(path).map(readers -> readers.toSet())
+    this.maybeGetReaders(path).map(readers -> readers.toSet())
   }
 
   fun hasReaders(path: Path): Bool {
-    this.data.containsKey(path)
+    this.data.maybeGet(path.dirId()) match {
+    | Some(dirMap) -> dirMap.containsKey(path)
+    | None() -> false
+    }
+  }
+
+  fun hasDirReaders(dirId: DirId): Bool {
+    this.data.containsKey(dirId)
   }
 
   // Reuse the reverse index's live representative, including its directory
@@ -687,7 +727,10 @@ value class Deps private (
   // keys. Absent paths remain ordinary reads and register normally afterward.
   fun maybeCanonicalPath(path: Path): ?Path {
     if (!this.canonicalReadPaths) return None();
-    this.data.maybeGetItem(path).map(entry -> entry.i0)
+    this.data.maybeGet(path.dirId()) match {
+    | Some(dirMap) -> dirMap.maybeGetItem(path).map(entry -> entry.i0)
+    | None() -> None()
+    }
   }
 
   fun canonicalPath(path: Path): Path {
@@ -696,7 +739,7 @@ value class Deps private (
 
   // Hot invalidation paths iterate without reconstructing a public SortedSet.
   fun readers(path: Path): mutable Iterator<ArrowKey> {
-    this.data.maybeGet(path) match {
+    this.maybeGetReaders(path) match {
     | Some(readers) -> readers.values()
     | None() -> Array<ArrowKey>[].values()
     }
@@ -704,20 +747,22 @@ value class Deps private (
 
   // Build target-dir -> reader-dirs adjacency from `idata` for dynamic reads
   // (`Handle.get`, `maybeGet`, `size`, `items`, etc.), normalizing synthetic
-  // tag/size/files/filters sub-dirs back to their owning `DirName`.
+  // tag/size/files/filters sub-dirs back to their owning `DirId` in O(1).
   fun dynamicReadersByTarget(
-    dirAlias: readonly UnorderedMap<DirName, DirName>,
+    resolveName: DirId -> DirName,
   ): mutable UnorderedMap<DirName, mutable Vector<DirName>> {
     adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
     for ((readerDir, pathSet) in this.idata.items()) {
-      lastRaw: ?DirName = None();
-      seenTargets = mutable UnorderedSet<DirName>[];
+      lastRaw: ?DirId = None();
+      seenTargets = mutable UnorderedSet<DirId>[];
+      readerId = readerDir.id.base();
       for (path in pathSet.values()) {
-        rawDir = path.dirName;
-        if (lastRaw == Some(rawDir)) continue;
-        !lastRaw = Some(rawDir);
-        targetDir = dirAlias.maybeGet(rawDir).default(rawDir);
-        if (targetDir != readerDir && seenTargets.maybeInsert(targetDir)) {
+        rawId = path.dirId();
+        if (lastRaw == Some(rawId)) continue;
+        !lastRaw = Some(rawId);
+        targetId = rawId.base();
+        if (targetId != readerId && seenTargets.maybeInsert(targetId)) {
+          targetDir = resolveName(targetId);
           adj.getOrAdd(targetDir, () -> mutable Vector[]).push(readerDir)
         }
       }
@@ -726,7 +771,19 @@ value class Deps private (
   }
 
   fun setFilters(path: Path, filters: SortedMap<Int, Array<ReadFilter>>): this {
-    !this.filters[path] = filters;
+    if (filters.isEmpty()) {
+      this.filters.maybeGet(path.dirId()).each(dirFilters -> {
+        dirFilters2 = dirFilters.remove(path.baseName);
+        !this.filters = if (dirFilters2.isEmpty()) {
+          this.filters.remove(path.dirId())
+        } else {
+          this.filters.set(path.dirId(), dirFilters2)
+        }
+      });
+      return this
+    };
+    dirFilters = this.filters.maybeGet(path.dirId()).default(SortedMap[]);
+    !this.filters[path.dirId()] = dirFilters.set(path.baseName, filters);
     this
   }
 
@@ -738,7 +795,7 @@ value class Deps private (
     // Captures can distinguish thousands of predicates on a single key.
     // Index by structural hash, then check equality inside the collision bucket.
     projectionHash = hash(project);
-    groups = this.filters.maybeGet(path).default(
+    groups = this.maybeGetFilters(path).default(
       SortedMap<Int, Array<ReadFilter>>[],
     );
     filters = groups.maybeGet(projectionHash).default(Array<ReadFilter>[]);
@@ -757,9 +814,9 @@ value class Deps private (
     id = genSym(this.nextFilterID + 1);
     filter = ReadFilter(id, projectionHash, project, value);
     !this.nextFilterID = id;
-    !this.filters[path] = groups.set(
-      projectionHash,
-      filters.concat(Array[filter]),
+    !this = this.setFilters(
+      path,
+      groups.set(projectionHash, filters.concat(Array[filter])),
     );
     (this, filter.path(path))
   }
@@ -768,14 +825,14 @@ value class Deps private (
     read.baseName match {
     | key @ FilteredReadKey(_, _, projectionHash, id) ->
       path = key.sourcePath();
-      bucket = from.filters.get(path).get(projectionHash);
+      bucket = from.maybeGetFilters(path).fromSome().get(projectionHash);
       filter = bucket.find(filter -> filter.id == id).fromSome();
-      groups = this.filters.maybeGet(path).default(SortedMap[]);
+      groups = this.maybeGetFilters(path).default(SortedMap[]);
       current = groups.maybeGet(projectionHash).default(Array[]);
       if (!current.any(filter -> filter.id == id)) {
-        !this.filters[path] = groups.set(
-          projectionHash,
-          current.concat(Array[filter]),
+        !this = this.setFilters(
+          path,
+          groups.set(projectionHash, current.concat(Array[filter])),
         );
       };
       !this.nextFilterID = max(this.nextFilterID, id)
@@ -785,13 +842,223 @@ value class Deps private (
   }
 
   fun set(path: Path, arrowKey: ArrowKey): this {
-    (canonicalPath, set) = this.data.maybeGetItem(path) match {
+    dirMap = this.data.maybeGet(path.dirId()).default(SortedMap[]);
+    (canonicalPath, set) = dirMap.maybeGetItem(path) match {
     | None() -> (path, DependencyReaders::empty())
     | Some((existingPath, x)) -> (existingPath, x)
     };
     !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
-    !this.data[canonicalPath] = set;
+    !this.data[path.dirId()] = dirMap.set(canonicalPath, set);
     !this = this.iset(arrowKey.childName, canonicalPath);
+    this
+  }
+
+  // Batched variant of `set` for paths already sorted by `(dirId, baseName)`:
+  // performs one outer `this.data` lookup/write per distinct `dirId` and one
+  // `this.idata` lookup/write for `arrowKey.childName`.
+  fun setSorted(paths: SortedSet<Path>, arrowKey: ArrowKey): this {
+    if (paths.isEmpty()) return this;
+    if (paths.size() == 1) {
+      return this.set(paths.min().fromSome(), arrowKey)
+    };
+    childName = arrowKey.childName;
+    iset = this.idata.maybeGet(childName).default(DependencyBlockSet::empty());
+    hasCurDir = false;
+    curDirId = DirId(UInt64::truncate(0), UInt64::truncate(0));
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    for (path in paths) {
+      if (!hasCurDir || curDirId != path.dirId()) {
+        if (hasCurDir) !this.data[curDirId] = curDirMap;
+        !hasCurDir = true;
+        !curDirId = path.dirId();
+        !curDirMap = this.data.maybeGet(path.dirId()).default(SortedMap[])
+      };
+      (canonicalPath, set) = curDirMap.maybeGetItem(path) match {
+      | None() -> (path, DependencyReaders::empty())
+      | Some((existingPath, x)) -> (existingPath, x)
+      };
+      !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
+      !curDirMap = curDirMap.set(canonicalPath, set);
+      !iset = iset.set(canonicalPath)
+    };
+    if (hasCurDir) !this.data[curDirId] = curDirMap;
+    !this.idata[childName] = iset;
+    this
+  }
+
+  // Batched variant of `replaceDeps` for sorted `oldReads` and `newReads`:
+  // groups consecutive same-`dirId` additions/removals into a single outer
+  // `this.data` update per directory and a single `this.idata` update.
+  fun replaceSorted(
+    oldReads: Array<Path>,
+    newReads: SortedSet<Path>,
+    arrowKey: ArrowKey,
+  ): this {
+    childName = arrowKey.childName;
+    isetOpt: ?DependencyBlockSet<Path> = None();
+    isetDirty = false;
+    curDirId: ?DirId = None();
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    curDirDirty = false;
+    flushDir = () -> {
+      if (curDirDirty) {
+        curDirId.each(prevId ->
+          if (curDirMap.isEmpty()) {
+            !this.data = this.data.remove(prevId)
+          } else {
+            !this.data[prevId] = curDirMap
+          }
+        );
+        !curDirDirty = false
+      }
+    };
+    ensureDir = (dirId: DirId) -> {
+      if (curDirId != Some(dirId)) {
+        flushDir();
+        !curDirId = Some(dirId);
+        !curDirMap = this.data.maybeGet(dirId).default(SortedMap[])
+      }
+    };
+    getIset = () ->
+      isetOpt match {
+      | Some(x) -> x
+      | None() ->
+        x = this.idata.maybeGet(childName).default(DependencyBlockSet::empty());
+        !isetOpt = Some(x);
+        x
+      };
+    doRemove = (path: Path) -> {
+      ensureDir(path.dirId());
+      curDirMap.maybeGetItem(path) match {
+      | None() -> void
+      | Some((canonicalPath, existing)) ->
+        set = existing.remove(arrowKey, this.compactReaders);
+        if (set.isEmpty()) {
+          !curDirMap = curDirMap.remove(canonicalPath);
+          canonicalPath.baseName match {
+          | key @ FilteredReadKey(_, _, projectionHash, id) ->
+            !this = this.removeFilter(key.sourcePath(), projectionHash, id)
+          | _ -> void
+          }
+        } else {
+          !curDirMap = curDirMap.set(canonicalPath, set)
+        };
+        !curDirDirty = true;
+        if (!set.hasSibling(arrowKey) && !set.hasChild(childName)) {
+          !isetOpt = Some(getIset().remove(canonicalPath));
+          !isetDirty = true
+        }
+      }
+    };
+    doAdd = (path: Path) -> {
+      ensureDir(path.dirId());
+      (canonicalPath, set) = curDirMap.maybeGetItem(path) match {
+      | None() -> (path, DependencyReaders::empty())
+      | Some((existingPath, x)) -> (existingPath, x)
+      };
+      !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
+      !curDirMap = curDirMap.set(canonicalPath, set);
+      !curDirDirty = true;
+      !isetOpt = Some(getIset().set(canonicalPath));
+      !isetDirty = true
+    };
+
+    oldIndex = 0;
+    for (path in newReads) {
+      while (
+        oldIndex < oldReads.size() &&
+        oldReads[oldIndex].compare(path) == LT()
+      ) {
+        doRemove(oldReads[oldIndex]);
+        !oldIndex = oldIndex + 1
+      };
+      if (
+        oldIndex < oldReads.size() &&
+        oldReads[oldIndex].compare(path) == EQ()
+      ) {
+        !oldIndex = oldIndex + 1
+      } else {
+        doAdd(path)
+      }
+    };
+    while (oldIndex < oldReads.size()) {
+      doRemove(oldReads[oldIndex]);
+      !oldIndex = oldIndex + 1
+    };
+    flushDir();
+    if (isetDirty) {
+      iset = isetOpt.fromSome();
+      if (iset.isEmpty()) {
+        !this.idata = this.idata.remove(childName)
+      } else {
+        !this.idata[childName] = iset
+      }
+    };
+    this
+  }
+
+  // Batched removal for paths (sorted or unsorted; consecutive same-dirId runs
+  // share a single outer `this.data` update and `this.idata` is written once).
+  fun removeMany(reads: mutable Iterator<Path>, arrowKey: ArrowKey): this {
+    childName = arrowKey.childName;
+    isetOpt: ?DependencyBlockSet<Path> = None();
+    isetDirty = false;
+    curDirId: ?DirId = None();
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    curDirDirty = false;
+    flushDir = () -> {
+      if (curDirDirty) {
+        curDirId.each(prevId ->
+          if (curDirMap.isEmpty()) {
+            !this.data = this.data.remove(prevId)
+          } else {
+            !this.data[prevId] = curDirMap
+          }
+        );
+        !curDirDirty = false
+      }
+    };
+    for (path in reads) {
+      if (curDirId != Some(path.dirId())) {
+        flushDir();
+        !curDirId = Some(path.dirId());
+        !curDirMap = this.data.maybeGet(path.dirId()).default(SortedMap[])
+      };
+      curDirMap.maybeGetItem(path) match {
+      | None() -> void
+      | Some((canonicalPath, existing)) ->
+        set = existing.remove(arrowKey, this.compactReaders);
+        if (set.isEmpty()) {
+          !curDirMap = curDirMap.remove(canonicalPath);
+          canonicalPath.baseName match {
+          | key @ FilteredReadKey(_, _, projectionHash, id) ->
+            !this = this.removeFilter(key.sourcePath(), projectionHash, id)
+          | _ -> void
+          }
+        } else {
+          !curDirMap = curDirMap.set(canonicalPath, set)
+        };
+        !curDirDirty = true;
+        if (!set.hasSibling(arrowKey) && !set.hasChild(childName)) {
+          curIset = isetOpt match {
+          | Some(x) -> x
+          | None() ->
+            this.idata.maybeGet(childName).default(DependencyBlockSet::empty())
+          };
+          !isetOpt = Some(curIset.remove(canonicalPath));
+          !isetDirty = true
+        }
+      }
+    };
+    flushDir();
+    if (isetDirty) {
+      iset = isetOpt.fromSome();
+      if (iset.isEmpty()) {
+        !this.idata = this.idata.remove(childName)
+      } else {
+        !this.idata[childName] = iset
+      }
+    };
     this
   }
 
@@ -809,12 +1076,16 @@ value class Deps private (
       for (path in paths) edges.push((path, reader))
     };
     // Sort the tuples themselves: a selector building (path, reader) keys
-    // would allocate on every comparison.
+    // would allocate on every comparison. Because Path compares dirId first,
+    // edges are grouped by dirId and sorted by Path within each dirId.
     edges.sortBy(edge ~> edge);
-    // At most one update per edge: reserving them avoids keeping each
-    // smaller copy of the vector until the end of the flush.
-    updates = mutable Vector<(Path, DependencyReaders)>[];
-    updates.ensureCapacity(edges.size());
+    outerUpdates = mutable Vector<
+      (DirId, SortedMap<Path, DependencyReaders>),
+    >[];
+    // At most one update per edge: reserving avoids retaining each smaller
+    // copy of the vector in Wasm32's bump-allocated obstack until flush end.
+    dirUpdates = mutable Vector<(Path, DependencyReaders)>[];
+    dirUpdates.ensureCapacity(edges.size());
     // The paths read through each child directory, in increasing order.
     childIndexes = SortedMap<DirName, Int>[];
     childNames = mutable Vector<DirName>[];
@@ -823,76 +1094,84 @@ value class Deps private (
     readers = mutable Vector<ArrowKey>[];
     i = 0;
     while (i < edges.size()) {
-      path = edges[i].i0;
-      // Keep the key already in the index, as set() does: it is the
-      // representative of canonical read paths in both data and idata.
-      existingItem = this.data.maybeGetItem(path);
-      canonicalPath = existingItem match {
-      | Some((existingPath, _)) -> existingPath
-      | None() -> path
-      };
-      readers.clear();
-      while (i < edges.size() && edges[i].i0.compare(path) == EQ()) {
-        reader = edges[i].i1;
-        if (
-          readers.isEmpty() ||
-          readers[readers.size() - 1].compare(reader) != EQ()
-        ) {
-          readers.push(reader);
-          child = reader.childName;
-          index = childIndexes.maybeGet(child) match {
-          | Some(index) -> index
-          | None() ->
-            !childIndexes[child] = childNames.size();
-            childNames.push(child);
-            childPaths.push(mutable Vector[]);
-            childNames.size() - 1
-          };
-          paths = childPaths[index];
-          if (
-            paths.isEmpty() ||
-            paths[paths.size() - 1].compare(canonicalPath) != EQ()
-          ) {
-            paths.push(canonicalPath)
-          }
+      dirId = edges[i].i0.dirId();
+      existingDirMap = this.data.maybeGet(dirId).default(SortedMap[]);
+      dirUpdates.clear();
+      while (i < edges.size() && edges[i].i0.dirId() == dirId) {
+        path = edges[i].i0;
+        existingItem = existingDirMap.maybeGetItem(path);
+        canonicalPath = existingItem match {
+        | Some((existingPath, _)) -> existingPath
+        | None() -> path
         };
-        !i = i + 1
-      };
-      update = existingItem match {
-      | None() ->
-        (
-          canonicalPath,
-          DependencyReaders::fromSorted(
-            readers,
-            this.compactReaders,
-            this.blockReaders,
-          ),
-        )
-      | Some((existingPath, existing)) ->
-        (
-          existingPath,
-          if (readers.size() * 4 >= existing.size()) {
-            // Many new readers: rebuild the set once rather than keep an
-            // intermediate version per added reader.
+        readers.clear();
+        while (
+          i < edges.size() &&
+          edges[i].i0.dirId() == dirId &&
+          edges[i].i0.baseName.compare(path.baseName) == EQ()
+        ) {
+          reader = edges[i].i1;
+          if (
+            readers.isEmpty() ||
+            readers[readers.size() - 1].compare(reader) != EQ()
+          ) {
+            readers.push(reader);
+            child = reader.childName;
+            index = childIndexes.maybeGet(child) match {
+            | Some(index) -> index
+            | None() ->
+              !childIndexes[child] = childNames.size();
+              childNames.push(child);
+              childPaths.push(mutable Vector[]);
+              childNames.size() - 1
+            };
+            paths = childPaths[index];
+            if (
+              paths.isEmpty() ||
+              paths[paths.size() - 1].compare(canonicalPath) != EQ()
+            ) {
+              paths.push(canonicalPath)
+            }
+          };
+          !i = i + 1
+        };
+        update = existingItem match {
+        | None() ->
+          (
+            canonicalPath,
             DependencyReaders::fromSorted(
-              mergeSortedUnique(existing.values(), existing.size(), readers),
+              readers,
               this.compactReaders,
               this.blockReaders,
-            )
-          } else {
-            readers.foldl(
-              (acc, reader) ->
-                acc.set(reader, this.compactReaders, this.blockReaders),
-              existing,
-            )
-          },
-        )
+            ),
+          )
+        | Some((existingPath, existing)) ->
+          (
+            existingPath,
+            if (readers.size() * 4 >= existing.size()) {
+              DependencyReaders::fromSorted(
+                mergeSortedUnique(existing.values(), existing.size(), readers),
+                this.compactReaders,
+                this.blockReaders,
+              )
+            } else {
+              readers.foldl(
+                (acc, reader) ->
+                  acc.set(reader, this.compactReaders, this.blockReaders),
+                existing,
+              )
+            },
+          )
+        };
+        dirUpdates.push(update)
       };
-      updates.push(update)
+      nextDirMap = existingDirMap.merge(
+        sortedMapFromSorted(dirUpdates.size(), j -> dirUpdates[j]),
+      );
+      outerUpdates.push((dirId, nextDirMap))
     };
-    // merge() keeps the second map's value for keys present in both.
     !this.data = this.data.merge(
-      sortedMapFromSorted(updates.size(), i -> updates[i]),
+      sortedMapFromSorted(outerUpdates.size(), j -> outerUpdates[j]),
     );
 
     for (index in Range(0, childNames.size())) {
@@ -918,8 +1197,7 @@ value class Deps private (
     reads = SortedMap<ArrowKey, SortedSet<Path>>[];
     this.idata.maybeGet(child).each(paths ->
       paths.values().each(path ->
-        this.data.get(path)
-          .values()
+        this.readers(path)
           .filter(ak -> ak.parentName == parent && ak.childName == child)
           .each(ak ->
             reads.maybeGet(ak) match {
@@ -957,15 +1235,26 @@ value class Deps private (
   }
 
   private fun removeFilter(path: Path, projectionHash: Int, id: Int): this {
-    this.filters.maybeGet(path).each(groups -> {
-      groups.maybeGet(projectionHash).each(bucket -> {
-        remaining = bucket.filter(filter -> filter.id != id);
-        groups2 = if (remaining.isEmpty()) groups.remove(projectionHash) else {
-          groups.set(projectionHash, remaining)
-        };
-        !this.filters = if (groups2.isEmpty()) this.filters.remove(path) else {
-          this.filters.set(path, groups2)
-        };
+    this.filters.maybeGet(path.dirId()).each(dirFilters -> {
+      dirFilters.maybeGet(path.baseName).each(groups -> {
+        groups.maybeGet(projectionHash).each(bucket -> {
+          remaining = bucket.filter(filter -> filter.id != id);
+          groups2 = if (remaining.isEmpty()) {
+            groups.remove(projectionHash)
+          } else {
+            groups.set(projectionHash, remaining)
+          };
+          dirFilters2 = if (groups2.isEmpty()) {
+            dirFilters.remove(path.baseName)
+          } else {
+            dirFilters.set(path.baseName, groups2)
+          };
+          !this.filters = if (dirFilters2.isEmpty()) {
+            this.filters.remove(path.dirId())
+          } else {
+            this.filters.set(path.dirId(), dirFilters2)
+          };
+        });
       });
     });
     this
@@ -976,20 +1265,23 @@ value class Deps private (
     arrowKey: ArrowKey,
     skipInverseRemoval: Bool,
   ): this {
-    set = this.data.maybeGet(path) match {
-    | None() -> DependencyReaders::empty()
-    | Some(x) -> x
-    };
+    dirMap = this.data.maybeGet(path.dirId()).default(SortedMap[]);
+    set = dirMap.maybeGet(path).default(DependencyReaders::empty());
     !set = set.remove(arrowKey, this.compactReaders);
     if (set.isEmpty()) {
-      !this.data = this.data.remove(path);
+      nextDirMap = dirMap.remove(path);
+      if (nextDirMap.isEmpty()) {
+        !this.data = this.data.remove(path.dirId())
+      } else {
+        !this.data[path.dirId()] = nextDirMap
+      };
       path.baseName match {
       | key @ FilteredReadKey(_, _, projectionHash, id) ->
         !this = this.removeFilter(key.sourcePath(), projectionHash, id)
       | _ -> void
       }
     } else {
-      !this.data[path] = set
+      !this.data[path.dirId()] = dirMap.set(path, set)
     };
     // Other rows from the same child may still read this path. Keep its
     // inverse-directory entry until the last such reader is removed.
@@ -1166,6 +1458,8 @@ base class MemoryStrategy uses Equality, Show {
   | MSPersistent{lazyByteBudget} -> lazyByteBudget
 }
 
+const kMaxLineageAncestors: Int = 512;
+
 mutable class Context private {
   private mutable parallelReadOnly: Bool = false,
   private mutable parallelFilters: List<ParallelContextFilter> = List[],
@@ -1178,8 +1472,8 @@ mutable class Context private {
   private mutable tick: Tick = Tick(1),
   private mutable memoryStrategy: MemoryStrategy = MSPersistent{},
   private oneShot: Bool = false,
-  private mutable oneShotReadDirs: SortedSet<DirName> = SortedSet[],
-  private mutable oneShotReleasedDirs: SortedSet<DirName> = SortedSet[],
+  private mutable oneShotReadDirs: SortedSet<DirId> = SortedSet[],
+  private mutable oneShotReleasedDirs: SortedSet<DirId> = SortedSet[],
   private mutable releaseTriggers: SortedMap<
     DirName,
     SortedSet<DirName>,
@@ -1258,6 +1552,13 @@ mutable class Context private {
     Tick,
     SortedSet<DirName>,
   > = SortedMap[],
+  private mutable mounts: SortedMap<DirName, MountInfo> = SortedMap[],
+  private mutable lazyMounts: SortedMap<DirName, LazyMountInfo> = SortedMap[],
+  private mutable mutationSeq: Int = 0,
+  private mutable dataVersion: Int = 0,
+  private mutable lineage: Int = 0,
+  private mutable lineageNeedsFork: Bool = false,
+  private mutable lineageAncestors: Array<(Int, Tick)> = Array[],
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1280,6 +1581,8 @@ mutable class Context private {
       oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      dataVersion => genSym(0),
+      lineage => genSym(0),
     }
   }
 
@@ -1302,6 +1605,8 @@ mutable class Context private {
       oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      dataVersion => genSym(0),
+      lineage => genSym(0),
     }
   }
 
@@ -1338,18 +1643,23 @@ mutable class Context private {
     this.!oneShotLastGcBytes = obstackAllocatedBytes()
   }
 
-  mutable fun recordOneShotReadDir(dirName: DirName): void {
-    if (this.oneShot && !this.oneShotReadDirs.contains(dirName)) {
-      this.!oneShotReadDirs = this.oneShotReadDirs.set(dirName)
+  mutable fun recordOneShotReadDirId(dirId: DirId): void {
+    if (this.oneShot && !this.oneShotReadDirs.contains(dirId)) {
+      this.!oneShotReadDirs = this.oneShotReadDirs.set(dirId)
     }
+  }
+
+  mutable fun recordOneShotReadDir(dirName: DirName): void {
+    this.recordOneShotReadDirId(dirName.id)
   }
 
   private mutable fun clearOneShotReadDir(dirName: DirName): void {
     if (!this.oneShot) return void;
-    this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName)
-      .remove(dirName.tag())
-      .remove(dirName.size())
-      .remove(dirName.files())
+    id = dirName.id;
+    this.!oneShotReadDirs = this.oneShotReadDirs.remove(id)
+      .remove(id.tag())
+      .remove(id.size())
+      .remove(id.files())
   }
 
   private mutable fun incQueuedArrow(arrow: Arrow): void {
@@ -1493,7 +1803,7 @@ mutable class Context private {
         for (parentName => _ in dir.parents) {
           if (
             ranDirs.contains(parentName) ||
-            this.oneShotReleasedDirs.contains(parentName)
+            this.oneShotReleasedDirs.contains(parentName.id)
           ) {
             return true
           };
@@ -1507,7 +1817,10 @@ mutable class Context private {
       this.releaseUpstream.maybeGet(cur) match {
       | Some(upstreams) ->
         for (up in upstreams) {
-          if (ranDirs.contains(up) || this.oneShotReleasedDirs.contains(up)) {
+          if (
+            ranDirs.contains(up) ||
+            this.oneShotReleasedDirs.contains(up.id)
+          ) {
             return true
           };
           if (!visited.contains(up)) {
@@ -1599,6 +1912,7 @@ mutable class Context private {
     this.!memoryStrategy = strategy;
     this.!lazyCapacity = strategy.defaultLazyCapacity();
     this.!lazyByteBudget = strategy.defaultLazyByteBudget();
+    this.!mutationSeq = this.mutationSeq + 1;
     if (this.lazyByteBudget.isNone()) {
       this.!lazyCachedBytes = 0;
       if (!wasNone) {
@@ -1617,6 +1931,7 @@ mutable class Context private {
     this.requireWritable();
     wasNone = this.lazyByteBudget.isNone();
     this.!lazyByteBudget = bytes;
+    this.!mutationSeq = this.mutationSeq + 1;
     if (bytes.isNone()) {
       this.!lazyCachedBytes = 0;
       if (!wasNone) {
@@ -1707,15 +2022,25 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
+      wasLazyMount = this.lazyMounts.containsKey(dirName);
+      this.!lazyMounts = this.lazyMounts.remove(dirName);
+      this.!dirs = this.dirs.removeMeta(dirName.id);
+      this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
         this.clearOneShotReadDir(dirName);
-        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName.id)
       } else {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName);
         this.updateDirtyReaders(Path::dirTag(dirName))
+      };
+      if (wasLazyMount) {
+        baseDirName = dirName.sub("lazy-mount-base");
+        if (this.unsafeMaybeGetDir(baseDirName).isSome()) {
+          this.removeDir(baseDirName)
+        }
       }
     | _ -> void
     }
@@ -1842,7 +2167,9 @@ mutable class Context private {
   }
 
   mutable fun setWithSharedSubDirs(dirName: DirName): void {
-    this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.set(dirName)
+    this.requireWritable();
+    this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.set(dirName);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun incrRefCount(dirName: DirName): void {
@@ -1995,16 +2322,26 @@ mutable class Context private {
       changedFeeds => this.changedFeeds,
       changedFeedsTick => this.changedFeedsTick,
       deletedDirs => this.deletedDirs,
+      mounts => this.mounts,
+      lazyMounts => this.lazyMounts,
+      mutationSeq => this.mutationSeq,
+      dataVersion => this.dataVersion,
+      lineage => this.lineage,
+      lineageNeedsFork => true,
+      lineageAncestors => this.lineageAncestors,
     }
   }
 
-  mutable fun replaceFromSaved(ctx: readonly Context): void {
+  mutable fun replaceFromSaved(
+    ctx: readonly Context,
+    bumpMutationSeq: Bool = true,
+  ): void {
     this.requireWritable();
     this.!parallelReadOnly = ctx.parallelReadOnly;
     this.!parallelFilters = ctx.parallelFilters;
     invariant(this.dependencyMode == ctx.dependencyMode);
     this.!toPurge = ctx.toPurge;
-    this.!dirs = ctx.dirs;
+    this.!dirs = ctx.dirs.withFreshDirSeqFloor(this.dirs.nextFreshDirSeq);
     this.!reads = ctx.reads;
     this.!time = ctx.time;
     this.!tick = ctx.tick;
@@ -2062,6 +2399,40 @@ mutable class Context private {
     this.!changedFeeds = ctx.changedFeeds;
     this.!changedFeedsTick = ctx.changedFeedsTick;
     this.!deletedDirs = ctx.deletedDirs;
+    this.!mounts = ctx.mounts;
+    this.!lazyMounts = ctx.lazyMounts;
+    this.!mutationSeq = if (bumpMutationSeq) {
+      max(this.mutationSeq, ctx.mutationSeq) + 1
+    } else {
+      ctx.mutationSeq
+    };
+    if (bumpMutationSeq) {
+      // A rollback/replacement breaks linear history immediately even before
+      // the next update() so equal-tick mount syncs cannot misidentify the
+      // rolled-back context as unchanged, while preserving `(ctx.lineage,
+      // ctx.tick)` as an ancestor so consumers already synced to `ctx` stay on
+      // the O(|delta|) FeedDelta path on subsequent forward advances.
+      this.!lineage = genSym(0);
+      this.!lineageNeedsFork = false;
+      this.!lineageAncestors = static::appendLineageAncestor(
+        ctx.lineageAncestors,
+        ctx.lineage,
+        ctx.tick,
+      );
+      this.!dataVersion = genSym(0);
+    } else {
+      sameLineage = this.lineage == ctx.lineage;
+      this.!lineage = ctx.lineage;
+      // Preserve this.lineageNeedsFork across region save/restore only when
+      // the lineage itself did not change; if the region forked via update()
+      // or a data write, restore ctx.lineageNeedsFork so the restored shared
+      // lineage still forks before mutating.
+      if (!sameLineage) {
+        this.!lineageNeedsFork = ctx.lineageNeedsFork
+      };
+      this.!lineageAncestors = ctx.lineageAncestors;
+      this.!dataVersion = ctx.dataVersion;
+    };
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -2114,7 +2485,7 @@ mutable class Context private {
   // depsWithPending), so pending reads behave exactly as recorded ones.
   mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
     if (this.oneShot) {
-      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      for (path in reads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     if (reads.isEmpty()) return void;
@@ -2168,15 +2539,12 @@ mutable class Context private {
     mutable Vector<DirName>,
   > {
     this.flushDeps();
-    dirAlias = mutable UnorderedMap<DirName, DirName>[];
-    for (dir in this.listDirs()) {
-      dn = dir.getDirName();
-      dirAlias.set(dn.tag(), dn);
-      dirAlias.set(dn.size(), dn);
-      dirAlias.set(dn.files(), dn);
-      dirAlias.set(dn.filters(), dn);
-    };
-    this.deps.dynamicReadersByTarget(dirAlias)
+    this.deps.dynamicReadersByTarget(id ->
+      this.dirs.maybeGetById(id) match {
+      | Some(dir) -> dir.getDirName()
+      | None() -> DirName::fromId(id)
+      }
+    )
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.
@@ -2200,7 +2568,7 @@ mutable class Context private {
 
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
     if (this.oneShot) {
-      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      for (path in reads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     if (reads.isEmpty()) return void;
@@ -2208,9 +2576,7 @@ mutable class Context private {
       this.deferNewDeps(reader, reads.toArray());
       return void
     };
-    for (path in reads) {
-      this.!deps = this.deps.set(path, reader);
-    };
+    this.!deps = this.deps.setSorted(reads, reader);
   }
 
   // MInfo read arrays are sorted by logical Path order. Compare them once
@@ -2222,7 +2588,7 @@ mutable class Context private {
     newReads: SortedSet<Path>,
   ): void {
     if (this.oneShot) {
-      for (path in newReads) this.recordOneShotReadDir(path.dirName);
+      for (path in newReads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     this.flushDeps();
@@ -2234,28 +2600,7 @@ mutable class Context private {
       );
       return void
     };
-    oldIndex = 0;
-    for (path in newReads) {
-      while (
-        oldIndex < oldReads.size() &&
-        oldReads[oldIndex].compare(path) == LT()
-      ) {
-        this.!deps = this.deps.remove(oldReads[oldIndex], reader);
-        !oldIndex = oldIndex + 1
-      };
-      if (
-        oldIndex < oldReads.size() &&
-        oldReads[oldIndex].compare(path) == EQ()
-      ) {
-        !oldIndex = oldIndex + 1
-      } else {
-        this.!deps = this.deps.set(path, reader)
-      }
-    };
-    while (oldIndex < oldReads.size()) {
-      this.!deps = this.deps.remove(oldReads[oldIndex], reader);
-      !oldIndex = oldIndex + 1
-    }
+    this.!deps = this.deps.replaceSorted(oldReads, newReads, reader);
   }
 
   mutable fun importDeps(
@@ -2265,8 +2610,9 @@ mutable class Context private {
   ): void {
     this.flushDeps();
     for (path in reads) {
-      this.!deps = this.deps.importFilter(from.deps, path).set(path, reader);
+      this.!deps = this.deps.importFilter(from.deps, path);
     };
+    this.!deps = this.deps.setSorted(reads, reader);
   }
 
   mutable fun removeDeps(
@@ -2274,9 +2620,7 @@ mutable class Context private {
     reads: mutable Iterator<Path>,
   ): void {
     this.flushDeps();
-    for (path in reads) {
-      this.!deps = this.deps.remove(path, reader);
-    }
+    this.!deps = this.deps.removeMany(reads, reader);
   }
 
   /*****************************************************************************/
@@ -2288,7 +2632,7 @@ mutable class Context private {
    */
   /*****************************************************************************/
   readonly fun hasReadFilters(path: Path): Bool {
-    this.deps.filters.containsKey(path)
+    this.deps.hasFilters(path)
   }
 
   mutable fun invalidateReader(reader: ArrowKey): void {
@@ -2320,14 +2664,32 @@ mutable class Context private {
     !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
   }
 
+  mutable fun hasDirFilters(dirId: DirId): Bool {
+    if (this.oneShot) {
+      return false
+    };
+    this.flushDeps();
+    this.deps.hasDirFilters(dirId)
+  }
+
+  mutable fun hasDirReaders(dirId: DirId): Bool {
+    if (this.oneShot) {
+      return this.oneShotReadDirs.contains(dirId)
+    };
+    this.flushDeps();
+    this.deps.hasDirReaders(dirId)
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
   ): void {
     if (this.oneShot) {
-      if (this.oneShotReadDirs.contains(path.dirName)) {
+      if (this.oneShotReadDirs.contains(path.dirId())) {
         invariant_violation(
-          `SKStore one-shot write after untracked read on ${path.dirName}`,
+          `SKStore one-shot write after untracked read on ${this.describeDirId(
+            path.dirId(),
+          )}`,
         )
       };
       return void
@@ -2344,7 +2706,7 @@ mutable class Context private {
     };
 
     if (!this.deps.filters.isEmpty()) {
-      this.deps.filters.maybeGet(path).each(filters -> {
+      this.deps.maybeGetFilters(path).each(filters -> {
         updated = filters.map((_, bucket) ->
           bucket.map(filter -> {
             values = newValues.map(values -> values.map(filter.project));
@@ -2613,6 +2975,7 @@ mutable class Context private {
             this.updateLazyGets()
           }
         };
+        this.forkLineageIfNeeded();
         this.!tick = this.tick.next();
         this.!fromContext = None();
         this.!updatePaused = false;
@@ -2760,16 +3123,13 @@ mutable class Context private {
     | Some(x @ ChangedDirs _) -> x.value
     | _ -> invariant_violation("Wrong type for CHANGED_DIRS")
     };
-    readOnlyWithRegionFold(
-      Some(this),
-      this.sessions.filter((k, _) -> !ignoredSessions.contains(k)).values(),
-      void,
-      (ctx, sub, _) ~> {
-        c = ctx.fromSome();
-        if (!sub.cmd.isAffected(c, start, changedDirNames)) return void;
-        c.notifySub(sub, start);
-      },
-    )
+    for (sub in this.sessions.filter((k, _) ->
+      !ignoredSessions.contains(k)
+    ).values()) {
+      if (sub.cmd.isAffected(this, start, changedDirNames)) {
+        this.notifySub(sub, start);
+      }
+    }
   }
 
   readonly fun getTick(): Tick {
@@ -2780,6 +3140,48 @@ mutable class Context private {
     this.requireWritable();
     this.!time = this.time.next();
     this.time
+  }
+
+  // Allocates a fresh DirId whose sequence counter is stored on Context and
+  // advances the runtime genSym floor, ensuring monotonicity across persisted
+  // reloads and forks on both SKIP64 and Wasm32.
+  mutable fun freshDirId(): DirId {
+    this.requireWritable();
+    seq = genSym(this.dirs.nextFreshDirSeq + 1);
+    this.!dirs = this.dirs.withFreshDirSeqFloor(seq);
+    DirId::freshCtxWithSeq(seq)
+  }
+
+  mutable fun createInput<K: Key, V: File>(
+    convKey: Key ~> K,
+    convValue: File ~> V,
+    content: Array<(K, V)> = Array[],
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K, V> {
+    dirName = DirName::fromId(this.freshDirId());
+    handle = this.mkdir(convKey, convValue, dirName, content);
+    if (label.isSome() || description.isSome()) {
+      this.setDirMeta(dirName, label, description)
+    };
+    handle
+  }
+
+  mutable fun createNamedInput<K: Key, V: File>(
+    convKey: Key ~> K,
+    convValue: File ~> V,
+    path: String,
+    content: Array<(K, V)> = Array[],
+    description: ?String = None(),
+    ignoreIfExists: Bool = false,
+  ): EHandle<K, V> {
+    dirName = DirName::create(path);
+    existed = this.unsafeMaybeGetDir(dirName).isSome();
+    handle = this.mkdir(convKey, convValue, dirName, content, ignoreIfExists);
+    if (!existed && description.isSome()) {
+      this.setDirMeta(dirName, Some(dirName.toString()), description)
+    };
+    handle
   }
 
   mutable fun mkdir<K: Key, V: File>(
@@ -2821,7 +3223,7 @@ mutable class Context private {
         // the delete could be called several time so the directory could exist
         throw DirAlreadyExists(dirName);
       } else if (ignoreIfExists) {
-        this.!newDirs = this.newDirs.add(dirName);
+        this.!newDirs = this.newDirs.set(dirName);
         return EHandle(convKey, convValue, dirName)
       };
       true
@@ -2884,14 +3286,28 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
-    if (this.oneShot) {
-      this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName)
+    dirName.canonicalPath() match {
+    | Some(newCanon) ->
+      this.dirs.maybeGetById(dirName.id).each(existing ->
+        existing.getDirName().canonicalPath().each(oldCanon ->
+          if (oldCanon != newCanon) {
+            invariant_violation(
+              `SKStore DirId collision between ${oldCanon} and ${newCanon}`,
+            )
+          }
+        )
+      )
+    | None() -> void
     };
-    newDir = if (this.feedsByTarget.isEmpty()) {
-      dir
-    } else {
-      dir match {
-      | eager @ EagerDir _ ->
+    if (this.oneShot) {
+      this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName.id)
+    };
+    newDir = dir match {
+    | lazy @ TLazyDir _ -> lazy.withDataRev(genSym(0))
+    | eager @ EagerDir _ ->
+      if (this.feedsByTarget.isEmpty()) {
+        dir
+      } else {
         this.feedsByTarget.maybeGet(dirName) match {
         | Some(attached) if (!attached.isEmpty()) ->
           replaced = this.unsafeMaybeGetEagerDir(dirName) match {
@@ -2914,10 +3330,10 @@ mutable class Context private {
           }
         | _ -> dir
         }
-      | _ -> dir
       }
     };
     this.!dirs = this.dirs.set(this.tick, dirName, newDir);
+    this.markDataMutated();
     if (!this.deletedDirs.isEmpty()) {
       this.unrecordDeletedDir(dirName)
     };
@@ -2927,6 +3343,7 @@ mutable class Context private {
     this.requireWritable();
     cur = this.feedsByTarget.maybeGet(targetName).default(SortedSet[]);
     this.!feedsByTarget = this.feedsByTarget.set(targetName, cur.set(feedName));
+    this.markDataMutated();
   }
 
   mutable fun detachFeedTarget(feedName: DirName, targetName: DirName): void {
@@ -2937,7 +3354,8 @@ mutable class Context private {
         this.feedsByTarget.remove(targetName)
       } else {
         this.feedsByTarget.set(targetName, next)
-      }
+      };
+      this.markDataMutated();
     })
   }
 
@@ -3010,6 +3428,246 @@ mutable class Context private {
     this.dirtyFeedResets.contains(feedName)
   }
 
+  mutable fun setDirMeta(
+    dirName: DirName,
+    label: ?String = None(),
+    description: ?String = None(),
+  ): void {
+    this.requireWritable();
+    this.!dirs = this.dirs.setMeta(
+      dirName.id.base(),
+      DirMeta(label, description),
+    );
+  }
+
+  readonly fun getDirMeta(dirName: DirName): ?DirMeta {
+    this.dirs.meta.maybeGet(dirName.id.base())
+  }
+
+  readonly fun resolveDirName(dirId: DirId): DirName {
+    baseId = dirId.base();
+    this.dirs.maybeGetById(baseId) match {
+    | Some(dir) ->
+      baseName = dir.getDirName();
+      dirId.role().toInt() match {
+      | 1 -> baseName.tag()
+      | 2 -> baseName.size()
+      | 3 -> baseName.files()
+      | 4 -> baseName.filters()
+      | _ -> baseName
+      }
+    | None() -> DirName::fromId(dirId)
+    }
+  }
+
+  readonly fun describeDirId(dirId: DirId): String {
+    this.describeDir(this.resolveDirName(dirId))
+  }
+
+  readonly fun describeDir(dirName: DirName): String {
+    this.dirs.meta.maybeGet(dirName.id.base()) match {
+    | Some(meta) ->
+      s = meta.toString();
+      suffix = dirName.id.roleSuffix();
+      if (!s.isEmpty()) {
+        if (suffix.isEmpty()) s else `${s}/${suffix}`
+      } else {
+        dirName.toString()
+      }
+    | None() -> dirName.toString()
+    }
+  }
+
+  readonly fun maybeGetMount(mountName: DirName): ?MountInfo {
+    this.mounts.maybeGet(mountName)
+  }
+
+  readonly fun getMount(mountName: DirName): MountInfo {
+    this.mounts.maybeGet(mountName) match {
+    | None() -> invariant_violation(`MountDir ${mountName} does not exist`)
+    | Some(info) -> info
+    }
+  }
+
+  readonly fun getMutationSeq(): Int {
+    this.mutationSeq
+  }
+
+  readonly fun getDataVersion(): Int {
+    this.dataVersion
+  }
+
+  readonly fun hasPendingUpdates(): Bool {
+    !this.toUpdate.isEmpty() ||
+      !this.dirty.isEmpty() ||
+      !this.dirtyReaders.isEmpty() ||
+      !this.dirtyFeeds.isEmpty() ||
+      !this.dirtyFeedResets.isEmpty() ||
+      !this.postponables.isEmpty() ||
+      !this.fpostponables.isEmpty()
+  }
+
+  readonly fun getLineage(): Int {
+    this.lineage
+  }
+
+  private static fun appendLineageAncestor(
+    ancestors: Array<(Int, Tick)>,
+    oldLineage: Int,
+    forkTick: Tick,
+  ): Array<(Int, Tick)> {
+    if (ancestors.size() >= kMaxLineageAncestors) {
+      ancestors.slice(1).concat(Array[(oldLineage, forkTick)])
+    } else {
+      ancestors.concat(Array[(oldLineage, forkTick)])
+    }
+  }
+
+  private mutable fun forkLineageIfNeeded(): void {
+    if (!this.lineageNeedsFork) return void;
+    this.!lineageAncestors = static::appendLineageAncestor(
+      this.lineageAncestors,
+      this.lineage,
+      this.tick,
+    );
+    this.!lineage = genSym(0);
+    this.!lineageNeedsFork = false;
+  }
+
+  // Record a directory/feed data mutation: advances `mutationSeq`, assigns a
+  // globally unique `dataVersion` token (so sibling clones never collide even
+  // before `update()`), and forks a cloned lineage immediately.
+  private mutable fun markDataMutated(): void {
+    this.!mutationSeq = this.mutationSeq + 1;
+    this.!dataVersion = genSym(0);
+    this.forkLineageIfNeeded();
+  }
+
+  // Returns `true` iff `(ancLineage, ancTick)` lies on the linear history of
+  // `this` (i.e. `this` either shares `ancLineage` at `tick >= ancTick`, or
+  // forked linearly from `ancLineage` at a `forkTick >= ancTick` without an
+  // intervening divergent branch or rollback).
+  readonly fun isLinearDescendantOf(ancLineage: Int, ancTick: Tick): Bool {
+    if (this.lineage == ancLineage) {
+      return this.tick >= ancTick
+    };
+    for ((lin, forkTick) in this.lineageAncestors) {
+      if (lin == ancLineage && forkTick >= ancTick) {
+        return true
+      }
+    };
+    false
+  }
+
+  mutable fun setMount(info: MountInfo): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.set(info.mountName, info);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  // Advance only the mount watermark (`sourceLineage`, `syncedTick`) after a
+  // no-op `MountHandle.sync` without incrementing `mutationSeq`, preserving
+  // `ContextDir` / `runNamedContext` no-op cutoffs. Note: because `mutationSeq`
+  // is intentionally not bumped, a `ContextDir` child or `runNamedContext`
+  // callback that only performs a no-op sync will not persist the advanced
+  // watermark until a real mutation commits (which is safe: if the producer's
+  // feed journal later wraps past the older watermark, `sync` falls back to
+  // exact key-level `applyDiff`).
+  mutable fun setMountSyncedTick(
+    mountName: DirName,
+    syncedTick: Tick,
+    sourceLineageOpt: ?Int = None(),
+    sourceDataVersionOpt: ?Int = None(),
+    syncedDirtyOpt: ?Bool = None(),
+  ): void {
+    this.requireWritable();
+    this.mounts.maybeGet(mountName).each(info -> {
+      nextLineage = sourceLineageOpt.default(info.sourceLineage);
+      nextDataVer = sourceDataVersionOpt.default(info.sourceDataVersion);
+      nextDirty = syncedDirtyOpt.default(info.syncedDirty);
+      if (
+        info.syncedTick != syncedTick ||
+        info.sourceLineage != nextLineage ||
+        info.sourceDataVersion != nextDataVer ||
+        info.syncedDirty != nextDirty
+      ) {
+        this.!mounts = this.mounts.set(
+          mountName,
+          info with {
+            sourceLineage => nextLineage,
+            syncedTick,
+            sourceDataVersion => nextDataVer,
+            syncedDirty => nextDirty,
+          },
+        );
+      }
+    });
+  }
+
+  mutable fun removeMount(mountName: DirName): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.remove(mountName);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  readonly fun maybeGetLazyMount(mountName: DirName): ?LazyMountInfo {
+    this.lazyMounts.maybeGet(mountName)
+  }
+
+  readonly fun getLazyMount(mountName: DirName): LazyMountInfo {
+    this.lazyMounts.maybeGet(mountName) match {
+    | None() -> invariant_violation(`LazyMountDir ${mountName} does not exist`)
+    | Some(info) -> info
+    }
+  }
+
+  mutable fun setLazyMount(info: LazyMountInfo): void {
+    this.requireWritable();
+    this.!lazyMounts = this.lazyMounts.set(info.mountName, info);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  mutable fun setLazyMountSyncedTick(
+    mountName: DirName,
+    syncedTick: Tick,
+    sourceLineageOpt: ?Int = None(),
+    sourceDataVersionOpt: ?Int = None(),
+    syncedDirtyOpt: ?Bool = None(),
+    sourceDataRevOpt: ?Int = None(),
+  ): void {
+    this.requireWritable();
+    this.lazyMounts.maybeGet(mountName).each(info -> {
+      nextLineage = sourceLineageOpt.default(info.sourceLineage);
+      nextDataVer = sourceDataVersionOpt.default(info.sourceDataVersion);
+      nextDirty = syncedDirtyOpt.default(info.syncedDirty);
+      nextDataRev = sourceDataRevOpt.default(info.sourceDataRev);
+      if (
+        info.syncedTick != syncedTick ||
+        info.sourceLineage != nextLineage ||
+        info.sourceDataVersion != nextDataVer ||
+        info.syncedDirty != nextDirty ||
+        info.sourceDataRev != nextDataRev
+      ) {
+        this.!lazyMounts = this.lazyMounts.set(
+          mountName,
+          info with {
+            sourceLineage => nextLineage,
+            syncedTick,
+            sourceDataVersion => nextDataVer,
+            syncedDirty => nextDirty,
+            sourceDataRev => nextDataRev,
+          },
+        );
+      }
+    });
+  }
+
+  mutable fun removeLazyMount(mountName: DirName): void {
+    this.requireWritable();
+    this.!lazyMounts = this.lazyMounts.remove(mountName);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
     this.feeds.maybeGet(feedName)
   }
@@ -3062,6 +3720,7 @@ mutable class Context private {
   mutable fun setFeedDir(feed: FeedDir): void {
     this.requireWritable();
     this.!feeds = this.feeds.set(feed.dirName, feed);
+    this.markDataMutated();
     (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
       this.feedNextPurge,
       this.feedPurgeQueue,
@@ -3082,6 +3741,7 @@ mutable class Context private {
   mutable fun removeFeedDir(feedName: DirName): void {
     this.requireWritable();
     this.!feeds = this.feeds.remove(feedName);
+    this.markDataMutated();
     (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
       this.feedNextPurge,
       this.feedPurgeQueue,
@@ -3268,7 +3928,7 @@ mutable class Context private {
   }
 
   private readonly fun checkNotReleasedInOneShot(dirName: DirName): void {
-    if (this.oneShot && this.oneShotReleasedDirs.contains(dirName)) {
+    if (this.oneShot && this.oneShotReleasedDirs.contains(dirName.id)) {
       invariant_violation(
         `SKStore one-shot read of released directory ${dirName}`,
       )
@@ -3310,7 +3970,7 @@ mutable class Context private {
     };
     ParallelSnapshot(
       dirName ~> {
-        if (oneShot && releasedDirs.contains(dirName)) {
+        if (oneShot && releasedDirs.contains(dirName.id)) {
           invariant_violation(
             `SKStore one-shot read of released directory ${dirName}`,
           )
@@ -3329,6 +3989,10 @@ mutable class Context private {
 
   readonly fun unsafeMaybeGetDir<T: File>(dirName: DirName): ?Dir {
     this.dirs.maybeGet(dirName);
+  }
+
+  readonly fun unsafeMaybeGetDirById(dirId: DirId): ?Dir {
+    this.dirs.maybeGetById(dirId);
   }
 
   readonly fun unsafeGetDir(dirName: DirName): Dir {
@@ -3451,6 +4115,12 @@ mutable class Context private {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
+      dir.coDirOwner match {
+      | Some(ownerName) if (this.unsafeMaybeGetEagerDir(ownerName).isSome()) ->
+        this.removeDir(ownerName);
+        return void
+      | _ -> void
+      };
       this.feedsByTarget.maybeGet(dirName).each(attached -> {
         for (feedName in attached) {
           this.maybeGetFeedDir(feedName).each(feed -> {
@@ -3479,14 +4149,30 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
+      this.!mounts = this.mounts.remove(dirName);
+      this.!dirs = this.dirs.removeMeta(dirName.id);
+      wasLazyMount = this.lazyMounts.containsKey(dirName);
+      this.!lazyMounts = this.lazyMounts.remove(dirName);
+      this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
         this.clearOneShotReadDir(dirName);
-        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName.id)
       } else {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName)
+      };
+      if (wasLazyMount) {
+        baseDirName = dirName.sub("lazy-mount-base");
+        if (this.unsafeMaybeGetDir(baseDirName).isSome()) {
+          this.removeDir(baseDirName)
+        }
+      };
+      for (coName in dir.coDirs) {
+        if (this.unsafeMaybeGetDir(coName).isSome()) {
+          this.removeDir(coName)
+        }
       }
     };
   }
@@ -3494,11 +4180,12 @@ mutable class Context private {
   readonly fun transitiveChildDirs(dirName: DirName): SortedSet<DirName> {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | Some(dir) ->
-      dir.childDirs.reduce(
+      direct = dir.coDirs.reduce((acc, co) -> acc.set(co), dir.childDirs);
+      direct.reduce(
         (accDeps, child) -> {
           accDeps.union(this.transitiveChildDirs(child))
         },
-        dir.childDirs,
+        direct,
       )
     | None() -> SortedSet::create()
     }
@@ -3507,11 +4194,13 @@ mutable class Context private {
   mutable fun addRead(path: Path): void {
     if (this.oneShot) {
       if (this.parallelReadOnly || this.currentArrow().isSome()) {
-        this.recordOneShotReadDir(path.dirName)
+        this.recordOneShotReadDirId(path.dirId())
       };
       return void
     };
-    if (!this.reads.contains(path)) {
+    if (this.reads.isEmpty()) {
+      this.!reads = SortedSet[this.canonicalPath(path)]
+    } else if (!this.reads.contains(path)) {
       this.!reads = this.reads.set(this.canonicalPath(path));
     };
   }
@@ -3556,18 +4245,22 @@ mutable class Context private {
   mutable fun setGlobal(name: String, file: File): void {
     this.requireWritable();
     this.!globals = this.globals.set(name, file);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removeGlobal(name: String): void {
     this.requireWritable();
     this.!globals = this.globals.remove(name);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun filterGlobals(
     context: readonly Context,
     filter: (String, File) ~> ?File,
   ): void {
-    this.!globals = context.globals.map(filter).filterNone()
+    this.requireWritable();
+    this.!globals = context.globals.map(filter).filterNone();
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   readonly fun getGlobal(name: String): ?File {
@@ -3577,18 +4270,22 @@ mutable class Context private {
   mutable fun setPersistent(name: String, file: File): void {
     this.requireWritable();
     this.!persistents = this.persistents.set(name, file);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removePersistent(name: String): void {
     this.requireWritable();
     this.!persistents = this.persistents.remove(name);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun filterPersistents(
     context: readonly Context,
     filter: (String, File) ~> ?File,
   ): void {
-    this.!persistents = context.persistents.map(filter).filterNone()
+    this.requireWritable();
+    this.!persistents = context.persistents.map(filter).filterNone();
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   readonly fun getPersistent(name: String): ?File {
@@ -3603,7 +4300,7 @@ mutable class Context private {
     DirName,
     (Int, Int, Int),
   > {
-    this.depsWithPending().retentionCounts()
+    this.depsWithPending().retentionCounts(id -> this.resolveDirName(id))
   }
 
   readonly fun dumpPersistentBreakdown(): void {
@@ -3624,7 +4321,13 @@ mutable class Context private {
   }
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
-    acc = this.dirs.getChangesAfter(start);
+    deletedById = mutable UnorderedMap<DirId, DirName>[];
+    for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
+      for (dn in names) deletedById.set(dn.id, dn)
+    };
+    acc = this.dirs.getChangesAfter(start, id ->
+      deletedById.maybeGet(id).default(DirName::fromId(id))
+    );
     for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
       !acc = acc.union(names)
     };
@@ -3682,17 +4385,40 @@ fun checkForkPostponables(
 // @cpp_extern("SKIP_print_backtrace")
 // native fun printBacktrace(): void;
 
-private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
+private class Dirs{
+  private state: DMap<DirId, Dir> = DMap::empty(),
+  meta: SortedMap<DirId, DirMeta> = SortedMap[],
+  nextFreshDirSeq: Int = 0,
+} {
+  fun setMeta(id: DirId, value: DirMeta): this {
+    !this.meta = this.meta.set(id, value);
+    this
+  }
+  fun removeMeta(id: DirId): this {
+    if (this.meta.containsKey(id)) {
+      !this.meta = this.meta.remove(id)
+    };
+    this
+  }
+  fun withFreshDirSeqFloor(seq: Int): this {
+    if (seq > this.nextFreshDirSeq) {
+      !this.nextFreshDirSeq = seq
+    };
+    this
+  }
   fun set<T: File>(tick: Tick, key: DirName, value: Dir): this {
-    !this.state = this.state.set(tick, key, value);
+    !this.state = this.state.set(tick, key.id, value);
     this
   }
   fun remove(key: DirName): this {
-    !this.state = this.state.remove(key);
+    !this.state = this.state.remove(key.id);
     this
   }
   fun maybeGet(key: DirName): ?Dir {
-    this.state.maybeGet(key)
+    this.state.maybeGet(key.id)
+  }
+  fun maybeGetById(id: DirId): ?Dir {
+    this.state.maybeGet(id)
   }
   fun get(key: DirName): Dir {
     this.maybeGet(key) match {
@@ -3705,8 +4431,18 @@ private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
   fun values(): mutable Iterator<Dir> {
     this.state.values()
   }
-  fun getChangesAfter(start: Tick): SortedSet<DirName> {
-    this.state.getChangesAfter(start)
+  fun getChangesAfter(
+    start: Tick,
+    resolveMissing: DirId -> DirName = id -> DirName::fromId(id),
+  ): SortedSet<DirName> {
+    acc = SortedSet<DirName>[];
+    for (id in this.state.getChangesAfter(start)) {
+      this.state.maybeGet(id) match {
+      | Some(dir) -> !acc = acc.set(dir.getDirName())
+      | None() -> !acc = acc.set(resolveMissing(id))
+      }
+    };
+    acc
   }
 }
 
@@ -3906,6 +4642,9 @@ class Contexts(
   main: Context,
   forks: SortedMap<String, Fork> = SortedMap[],
   snapshots: SortedMap<String, ContextSnapshot> = SortedMap[],
+  named: SortedMap<String, Context> = SortedMap[],
+  namedVersions: SortedMap<String, Int> = SortedMap[],
+  nextNamedVersion: Int = 0,
 ) {
   //
   fun get(optName: ?String): Context {
@@ -3920,6 +4659,32 @@ class Contexts(
     for (_ => fork in this.forks) !acc = min(acc, fork.from);
     for (_ => snap in this.snapshots) !acc = min(acc, snap.tick);
     acc
+  }
+
+  fun withNamed(name: String, ctx: Context): Contexts {
+    nextVer = this.nextNamedVersion + 1;
+    this with {
+      named => this.named.set(name, ctx),
+      namedVersions => this.namedVersions.set(name, nextVer),
+      nextNamedVersion => nextVer,
+    }
+  }
+
+  fun withoutNamed(name: String): Contexts {
+    this with {
+      named => this.named.remove(name),
+      namedVersions => this.namedVersions.remove(name),
+    }
+  }
+
+  fun maybeGetNamed(name: String): ?Context {
+    this.named.maybeGet(name)
+  }
+
+  fun maybeGetNamedWithVersion(name: String): ?(Context, Int) {
+    this.named.maybeGet(name).map(c ->
+      (c, this.namedVersions.maybeGet(name).default(0))
+    )
   }
 
   fun withSnapshot(
@@ -3999,13 +4764,10 @@ class Contexts(
 @cpp_extern
 private native base class Obstack
 
-@cpp_extern
-private native base class Page
-
 // The low-level region primitives, private because callers reach the region
-// through the public with* wrappers (withRegion, withRegionVoid,
-// withRegionValue, ...), which reclaim the region on both the normal and the
-// exception path. Reach for these directly only to build another such wrapper.
+// through the public with* wrappers (withRegion, withRegionVoid, ...), which
+// reclaim the region on both the normal and the exception path. Reach for
+// these directly only to build another such wrapper.
 @debug
 @cpp_extern("SKIP_new_Obstack")
 @alloc("bounded")
@@ -4030,16 +4792,6 @@ private native fun collectObstackWithValueRaw<T>(Obstack, Box<T>): Box<T>;
 fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
   destroyObstackWithValueRaw(obstack, Box(value)).unbox()
 }
-
-@debug
-@cpp_extern("SKIP_switch_to_parent")
-@no_alloc
-private native fun switchToParent(Obstack): Page;
-
-@debug
-@cpp_extern("SKIP_restore_from_parent")
-@no_alloc
-private native fun restoreFromParent(Obstack, Page): void;
 
 @debug
 @cpp_extern("SKIP_context_sync_v2")
@@ -4271,13 +5023,9 @@ untracked fun withContextSnapshot<T>(
 ): T {
   snap = acquireContextSnapshot(name, from);
   try {
-    res = f(snap);
-    releaseContextSnapshot(name);
-    res
-  } catch {
-  | exn ->
-    releaseContextSnapshot(name);
-    throw exn
+    f(snap)
+  } finally {
+    releaseContextSnapshot(name)
   }
 }
 
@@ -4289,6 +5037,210 @@ untracked fun getMinActiveTick(): Tick {
   gUnsafeFree(contexts);
   gGlobalUnlock();
   minTick
+}
+
+const kDefaultRunNamedContextMaxRetries: Int = 64;
+
+class NamedContextContentionError(
+  name: String,
+  attempts: Int,
+) extends Exception {
+  fun toString(): String {
+    `runNamedContext('${this.name}') exceeded ${
+      this.attempts
+    } optimistic CAS retries`
+  }
+}
+
+// Untracked because these read/mutate global `Contexts.named` state outside
+// tracked dependencies (preventing CSE from merging consecutive lookups).
+@allow_tracked_call
+untracked fun registerNamedContext(
+  name: String,
+  ctx: Context,
+  isSync: Bool = false,
+): void {
+  invariant(
+    gHasContext(),
+    "registerNamedContext requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    new_contexts = c.withNamed(name, ctx);
+    gContextsReplaceNoLock(new_contexts, sync);
+  } finally {
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
+}
+
+@allow_tracked_call
+untracked fun removeNamedContext(name: String, isSync: Bool = false): void {
+  if (!gHasContext()) return void;
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.named.containsKey(name)) {
+      new_contexts = c.withoutNamed(name);
+      gContextsReplaceNoLock(new_contexts, sync);
+    };
+  } finally {
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
+}
+
+// Pinned read-only view of all named contexts backed by the `Contexts` root
+// already held alive by `runNamedContextWithView`. Any `Context` borrowed via
+// `maybeGet`/`get` stays pinned in shared persistent memory until AFTER the
+// enclosing transaction commits (`gContextsReplaceNoLock`), making zero-copy
+// `MountHandle::mount` / `sync` / `rebindSource` from one or more named
+// producers completely UAF-free with no extra locks.
+//
+// Callers must NOT let borrowed `Context` snapshots or persistent `File`
+// values read from them escape the enclosing callback.
+class NamedContextsView(private contexts: Contexts) {
+  fun maybeGet(name: String): ?Context {
+    this.contexts.maybeGetNamed(name)
+  }
+
+  fun get(name: String): Context {
+    this.contexts.maybeGetNamed(name) match {
+    | None() -> invariant_violation(`Named context '${name}' does not exist`)
+    | Some(c) -> c
+    }
+  }
+}
+
+// Note on `gHasContext()` before `gGlobalLock()` below: `gContextInit` is a
+// monotonic one-time process initialization (`ginfo->contexts` transitions
+// `NULL -> non-NULL` once and is never reset back to `NULL`), and
+// `SKIP_has_context` itself acquires the non-recursive `sk_global_lock`.
+// Checking `gHasContext()` before locking is therefore both deadlock-free and
+// free of `non-NULL -> NULL` TOCTOU races.
+
+// Safely inspect a named context snapshot while pinning the backing `Contexts`
+// root in shared persistent memory for the entire duration of `f` (mirroring
+// `withContext`). Callers must NOT let the borrowed `Context` (or any
+// `MountHandle` view borrowing from it that outlives `f`, nor borrowed
+// persistent `File`s returned in `T`) escape `f` — to sync a named consumer
+// from named producers, use `runNamedContextWithView` instead.
+@allow_tracked_call
+untracked fun withNamedContext<T>(name: String, f: (?Context) -> T): T {
+  if (!gHasContext()) return f(None());
+  contexts = gUnsafeContextsGet();
+  try {
+    f(contexts.maybeGetNamed(name))
+  } finally {
+    gUnsafeFree(contexts)
+  }
+}
+
+// Run a mutation pass on an isolated named context outside the global lock
+// with a pinned `NamedContextsView` of all sibling named contexts (backed by
+// the same pinned `contexts0` root, kept alive until AFTER
+// `gContextsReplaceNoLock` commits). This makes zero-copy cross-context
+// `MountHandle::mount` / `sync` / `rebindSource` between named contexts safe
+// against concurrent commits.
+//
+// `f` runs optimistically with CAS on monotonic `namedVersions[name]`, so `f`
+// must be idempotent / free of irreversible external side effects on retry.
+// As with `withContext`/`withNamedContext`, `T` must not return references to
+// persistent-heap objects borrowed from `contexts0` without copying/extracting
+// plain values.
+//
+// If `f` does not mutate the context (`mutationSeq` unchanged), returns
+// immediately without acquiring the global lock or replacing `Contexts`.
+// On sustained contention beyond `maxRetries` attempts, throws
+// `NamedContextContentionError`.
+@allow_tracked_call
+untracked fun runNamedContextWithView<T>(
+  name: String,
+  f: (mutable Context, NamedContextsView) -> T,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): T {
+  invariant(
+    gHasContext(),
+    "runNamedContextWithView requires initialized global Contexts (call gContextInit first)",
+  );
+  invariant(
+    maxRetries >= 1,
+    "runNamedContextWithView requires maxRetries >= 1",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  attempts = 0;
+  loop {
+    !attempts = attempts + 1;
+    // Pin `contexts0` across `mclone()`, `f(mctx, view)`, `mctx.clone()`, AND
+    // the eventual `gContextsReplaceNoLock` so persistent subtrees borrowed by
+    // `mctx` / `committed` (including any zero-copy `MountHandle` synced from
+    // `view`) cannot be freed concurrently before being re-interned.
+    contexts0 = gUnsafeContextsGet();
+    (res, committedOk, stillExists) = try {
+      (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
+      | None() -> invariant_violation(`Named context '${name}' does not exist`)
+      | Some(pair) -> pair
+      };
+      baseSeq = base.getMutationSeq();
+      mctx = base.mclone();
+      r = f(mctx, NamedContextsView(contexts0));
+      if (mctx.getMutationSeq() == baseSeq) {
+        (r, true, true)
+      } else {
+        committed = mctx.clone();
+        gGlobalLock();
+        contexts1: ?Contexts = None();
+        (ok, exists) = try {
+          c1 = gContextsGetNoLock();
+          !contexts1 = Some(c1);
+          curVerOpt = c1.namedVersions.maybeGet(name);
+          if (curVerOpt == Some(ver)) {
+            new_contexts = c1.withNamed(name, committed);
+            gContextsReplaceNoLock(new_contexts, sync);
+            (true, true)
+          } else {
+            (false, curVerOpt.isSome())
+          }
+        } finally {
+          gGlobalUnlock();
+          contexts1.each(gUnsafeFree);
+        };
+        (r, ok, exists)
+      }
+    } finally {
+      gUnsafeFree(contexts0);
+    };
+    if (committedOk) {
+      return res
+    };
+    if (!stillExists) {
+      invariant_violation(`Named context '${name}' was removed during update`)
+    };
+    if (attempts >= maxRetries) {
+      throw NamedContextContentionError(name, attempts)
+    }
+  }
+}
+
+// Run a mutation pass on an isolated named context outside the global lock
+// (convenience wrapper over `runNamedContextWithView` when sibling named
+// contexts are not needed).
+@allow_tracked_call
+untracked fun runNamedContext<T>(
+  name: String,
+  f: mutable Context -> T,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): T {
+  runNamedContextWithView(name, (ctx, _view) -> f(ctx), isSync, maxRetries)
 }
 
 @debug
@@ -4344,14 +5296,9 @@ fun gHasContext(fork: ?String = None()): Bool {
 fun withContext<T>(f: Context -> T, fork: ?String = None()): T {
   contexts = gUnsafeContextsGet();
   try {
-    context = contexts.get(fork);
-    result = f(context);
-    gUnsafeFree(contexts);
-    result
-  } catch {
-  | exn ->
-    gUnsafeFree(contexts);
-    throw exn
+    f(contexts.get(fork))
+  } finally {
+    gUnsafeFree(contexts)
   }
 }
 
@@ -4362,9 +5309,11 @@ base class ContextOp {
 }
 
 @cpp_noinline
-fun runWithGcIntern(
+private fun runWithGcStateIntern<T: frozen>(
   initCtx: Context,
-  f: Context ~> (Context, ContextOp),
+  initState: T,
+  hasState: Bool,
+  f: (Context, T) ~> (Context, T, ContextOp),
   synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
@@ -4382,13 +5331,17 @@ fun runWithGcIntern(
   | Some _ -> gUnsafeContextsGet()
   };
   globals = initCtx.globals;
+  state = initState;
+  stateSaved = newObstack();
   loop {
     context = contexts.get(fork);
     startTick = context.getTick();
     stepStart = if (profile) Time.time_ns() else 0;
     pos = newObstack();
-    (newContext, newContextOp) = (try {
-      Success(f(context.withGlobals(globals)))
+    currentGlobals = globals;
+    currentState = state;
+    (newContext, nextState, newContextOp) = (try {
+      Success(f(context.withGlobals(currentGlobals), currentState))
     } catch {
     | exn -> Failure(exn)
     }) match {
@@ -4397,12 +5350,14 @@ fun runWithGcIntern(
       // The handler may exit the process. Release the borrowed persistent
       // snapshot first, or it remains live in the database across restarts.
       cexn = destroyObstackWithValue(pos, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
+      cexn2 = destroyObstackWithValue(stateSaved, cexn);
+      replaceExn(cexn, cexn2);
       if (synchronizer is None _) {
         gGlobalUnlock();
       };
       gUnsafeFree(contexts);
-      onError(cexn);
+      onError(cexn2);
       return contexts
     };
     if (profile) {
@@ -4411,9 +5366,9 @@ fun runWithGcIntern(
     syncStart = if (profile) Time.time_ns() else 0;
     newContextOp match {
     | CContinue(underLockF) ->
-      synchronizer match {
+      new = synchronizer match {
       | None() ->
-        new = gContextSyncNoLock(
+        gContextSyncNoLock(
           startTick,
           contexts,
           newContext,
@@ -4421,13 +5376,9 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        destroyObstack(pos)
+        )
       | Some _ ->
-        new = gContextSync(
+        gContextSync(
           startTick,
           contexts,
           newContext,
@@ -4435,10 +5386,15 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
+        )
+      };
+      new.contexts.get(fork).notifyAll(startTick);
+      new.actions.each(fn -> fn());
+      !contexts = new.contexts;
+      if (hasState) {
+        copied = destroyObstackWithValue(pos, nextState);
+        !state = collectObstackWithValueRaw(stateSaved, Box(copied)).unbox()
+      } else {
         destroyObstack(pos)
       }
     | CStop(underLockF) ->
@@ -4446,9 +5402,9 @@ fun runWithGcIntern(
       | MSPersistent{compactThreshold => t} -> t
       | _ -> 0.0
       };
-      synchronizer match {
+      new = synchronizer match {
       | None() ->
-        new = gContextSyncNoLock(
+        res = gContextSyncNoLock(
           startTick,
           contexts,
           newContext,
@@ -4458,23 +5414,9 @@ fun runWithGcIntern(
           fork,
         );
         gGlobalUnlock();
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        gUnsafeFree(contexts);
-        destroyObstack(pos);
-        if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
-            !contexts = gUnsafeContextsGet();
-            gUnsafeFree(contexts)
-          }
-        };
-        if (profile) {
-          print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-        };
-        return contexts
+        res
       | Some _ ->
-        new = gContextSync(
+        gContextSync(
           startTick,
           contexts,
           newContext,
@@ -4482,29 +5424,54 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        gUnsafeFree(contexts);
-        destroyObstack(pos);
-        if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
-            !contexts = gUnsafeContextsGet();
-            gUnsafeFree(contexts)
-          }
-        };
-        if (profile) {
-          print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-        };
-        return contexts
-      }
+        )
+      };
+      new.contexts.get(fork).notifyAll(startTick);
+      new.actions.each(fn -> fn());
+      !contexts = new.contexts;
+      gUnsafeFree(contexts);
+      destroyObstack(pos);
+      destroyObstack(stateSaved);
+      if (compactThreshold > 0.0) {
+        if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
+          !contexts = gUnsafeContextsGet();
+          gUnsafeFree(contexts)
+        }
+      };
+      if (profile) {
+        print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
+      };
+      return contexts
     };
     if (profile) {
       print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
     };
     !globals = contexts.get(fork).globals;
   }
+}
+
+@cpp_noinline
+fun runWithGcIntern(
+  initCtx: Context,
+  f: Context ~> (Context, ContextOp),
+  synchronizer: ?Synchronizer = None(),
+  isync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): Contexts {
+  runWithGcStateIntern(
+    initCtx,
+    void,
+    false,
+    (ctx, _) ~> {
+      (newCtx, cop) = f(ctx);
+      (newCtx, void, cop)
+    },
+    synchronizer,
+    isync,
+    fork,
+    onError,
+  )
 }
 
 @cpp_noinline
@@ -4553,6 +5520,32 @@ fun runWithGc(
       context = icontext.mclone();
       cop = f(context);
       (context.clone(), cop);
+    },
+    synchronizer,
+    sync,
+    fork,
+    onError,
+  )
+}
+
+@cpp_noinline
+fun runWithGcState<T: frozen>(
+  initCtx: Context,
+  initState: T,
+  f: (mutable Context, T) ~> (T, ContextOp),
+  synchronizer: ?Synchronizer = None(),
+  sync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): void {
+  _ = runWithGcStateIntern(
+    initCtx,
+    initState,
+    true,
+    (icontext, state) ~> {
+      context = icontext.mclone();
+      (nextState, cop) = f(context, state);
+      (context.clone(), nextState, cop)
     },
     synchronizer,
     sync,
@@ -4663,15 +5656,12 @@ private fun gcWithRegion<T>(
 ): (Context, T) {
   ctx = pre.mclone();
   obs = newObstack();
-  try {
-    res = f(obs, ctx);
-    destroyObstack(obs);
-    (ctx.clone(), res)
-  } catch {
-  | exn ->
-    destroyObstack(obs);
-    throw exn
-  }
+  res = try {
+    f(obs, ctx)
+  } finally {
+    destroyObstack(obs)
+  };
+  (ctx.clone(), res)
 }
 
 @no_inline
@@ -4707,6 +5697,11 @@ private fun gcWithForkedContext<T>(pre: Context, f: (mutable Context) ~> T): T {
   f(pre.mclone())
 }
 
+// Runs `f` inside a region boundary with transactional `Context` rollback on
+// exception, dispatching to a `@gc` helper (reclaiming multi-megabyte scratch
+// in O(1) on exit). For pure helpers that do not need `Context` rollback,
+// prefer annotating a function with `@gc` directly. See `DeprecatedRegions.sk`
+// for legacy API-compatibility shims (`withRegionValue`, `*RegionFold*`).
 fun withRegion<T>(
   context: mutable Context,
   f: (Obstack, mutable Context) ~> T,
@@ -4714,7 +5709,7 @@ fun withRegion<T>(
   context.requireWritable();
   if (isLocalGCEnabled()) {
     (icontext, copiedResult) = gcWithRegion(context.clone(), f);
-    context.replaceFromSaved(icontext);
+    context.replaceFromSaved(icontext, false);
     return copiedResult
   };
   // Snapshot the parent-obstack state before creating the child region so an
@@ -4728,21 +5723,24 @@ fun withRegion<T>(
     fresult = f(saved, context);
     copied = destroyObstackWithValue(saved, (context.clone(), fresult));
     (icontext, copiedResult) = copied;
-    context.replaceFromSaved(icontext);
+    context.replaceFromSaved(icontext, false);
     copiedResult
   } catch {
   | exn ->
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      context.replaceFromSaved(pre);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
+      context.replaceFromSaved(pre, false);
       throw cexn
     | None() -> throw exn
     }
   }
 }
 
+// Runs `f` inside a region boundary and discards scratch on exit by
+// dispatching to a `@gc` helper; prefer annotating a helper function with
+// `@gc` directly when a closure wrapper is unnecessary.
 fun withRegionVoid<T>(f: () ~> void): void {
   if (isLocalGCEnabled()) {
     gcWithRegionVoid(f);
@@ -4758,28 +5756,7 @@ fun withRegionVoid<T>(f: () ~> void): void {
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionValue<T>(f: () ~> T): T {
-  if (isLocalGCEnabled()) {
-    return f()
-  };
-  optSaved: ?Obstack = None();
-  try {
-    !optSaved = Some(newObstack());
-    fresult = f();
-    destroyObstackWithValue(optSaved.fromSome(), fresult)
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -4823,7 +5800,7 @@ fun withRegionPipeline<T: frozen>(initial: T, step: T ~> ?T): void {
       }
     | Failure(exn) ->
       copied = destroyObstackWithValue(saved, exn);
-      replaceExn(copied);
+      replaceExn(exn, copied);
       throw copied
     }
   }
@@ -4852,7 +5829,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       );
       done match {
       | Some(finalResult) ->
-        context.replaceFromSaved(nextCtx);
+        context.replaceFromSaved(nextCtx, false);
         return finalResult
       | None() ->
         !ctxSnap = nextCtx;
@@ -4877,7 +5854,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       // Keep only the final context and result (dropping scratch state T)
       // before copying into the parent obstack.
       copied = destroyObstackWithValue(saved, (icontext, finalResult));
-      context.replaceFromSaved(copied.i0);
+      context.replaceFromSaved(copied.i0, false);
       return copied.i1
     | Success((icontext, next, None())) ->
       start = if (profile) Time.time_ns() else 0;
@@ -4889,7 +5866,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       }
     | Failure(exn) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     }
   }
@@ -4899,7 +5876,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
 // before the next one — and before the loop returns or a throw propagates. `f`
 // returns None() to keep looping or Some(v) to stop the loop with v.
 //
-// Unlike withRegion/withRegionVoid/withRegionValue, `f` is a `->` lambda: it may
+// Unlike withRegion/withRegionVoid, `f` is a `->` lambda: it may
 // read and write outer state and block (e.g. on a lock or condition wait), which
 // a frozen `~>` lambda cannot. In exchange the caller takes the same
 // responsibility as calling newObstack/destroyObstack directly — no value
@@ -4922,7 +5899,7 @@ fun withRegionLoop<T>(f: () -> ?T): T {
     } catch {
     | exn ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     };
     destroyObstackWithValue(saved, step) match {
@@ -4956,235 +5933,7 @@ fun withForkedContext<T>(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-/*
-  Use with caution!!!
-  If f if a unnamed closure, It can only capture variables from ancestors obstack of saved.
-  If the this mechanism is duplicated with a closure the accept parameters,
-  the parameters must belong to the ancestors obstack of saved.
-  The f function can neither create nor delete obstacks.
-  The f function can't use callOnParentObstack.
- */
-@debug
-private fun callOnParentObstack<T>(saved: Obstack, f: () -> T): T {
-  page = switchToParent(saved);
-  res = f();
-  restoreFromParent(saved, page);
-  res
-}
-
-fun destroyObstackWithValueCheckContext<T>(
-  contextOpt: ?mutable Context,
-  value: T,
-  saved: Obstack,
-): T {
-  (icontextOpt, !value) = destroyObstackWithValue(
-    saved,
-    (contextOpt.map(ctx -> ctx.clone()), value),
-  );
-  icontextOpt.each(icontext ->
-    contextOpt.fromSome().replaceFromSaved(icontext)
-  );
-  value
-}
-
-fun readOnlyWithRegionFold<K, T>(
-  contextOpt: ?readonly Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?readonly Context, K, T) ~> T,
-): T {
-  if (isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(k) -> !result = fn(contextOpt, k, result)
-      | None() -> return result
-      }
-    }
-  };
-  optSaved: ?Obstack = None();
-  valueInRegion = value;
-  try {
-    !optSaved = Some(newObstack());
-    loop {
-      saved = optSaved.fromSome();
-      callOnParentObstack(saved, it.next) match {
-      | Some(k) ->
-        !valueInRegion = fn(contextOpt, k, valueInRegion);
-        if (shouldGC(saved) != 0) {
-          !valueInRegion = destroyObstackWithValue(saved, valueInRegion);
-          !optSaved = Some(newObstack());
-        }
-      | None() -> break void
-      }
-    };
-    optSaved match {
-    | Some(saved) -> destroyObstackWithValue(saved, valueInRegion)
-    | None() -> value
-    }
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionFold<K, T>(
-  contextOpt: ?mutable Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-  collect: Bool = true,
-): T {
-  // A mapper with its own regions can retain a large graph. Avoid putting
-  // that graph in another region just to copy it when this fold finishes.
-  // Under the local GC, generational collection handles loop scratch directly
-  // without per-item parent-obstack switching or `shouldGC` polling.
-  if (!collect || isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(key) -> !result = fn(contextOpt, key, result)
-      | None() -> return result
-      }
-    }
-  };
-
-  optSaved: ?Obstack = None();
-  valueInRegion = value;
-  try {
-    !optSaved = Some(newObstack());
-    loop {
-      saved = optSaved.fromSome();
-      callOnParentObstack(saved, it.next) match {
-      | Some(k) ->
-        !valueInRegion = fn(contextOpt, k, valueInRegion);
-        if (shouldGC(saved) != 0) {
-          !valueInRegion = destroyObstackWithValueCheckContext(
-            contextOpt,
-            valueInRegion,
-            saved,
-          );
-          !optSaved = Some(newObstack());
-        }
-      | None() -> break void
-      }
-    };
-    optSaved match {
-    | Some(saved) ->
-      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
-    | None() -> value
-    }
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionFoldRec<K, T>(
-  contextOpt: ?mutable Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-): T {
-  if (isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(k) -> !result = fn(contextOpt, k, result)
-      | None() -> return result
-      }
-    }
-  };
-  valueInRegion = value;
-  levels = 0;
-  loop {
-    it.next() match {
-    | Some(val) ->
-      !valueInRegion = withRegionFoldRecHelp(
-        contextOpt,
-        val,
-        it,
-        valueInRegion,
-        fn,
-        levels,
-      )
-    | None() -> break valueInRegion
-    };
-    !levels = levels + 1;
-  }
-}
-
-fun withRegionFoldRecHelp<K, T>(
-  contextOpt: ?mutable Context,
-  first: K,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-  level: Int,
-  optRoot: ?Obstack = None(),
-): T {
-  optSaved: ?Obstack = None();
-  try {
-    !optSaved = Some(newObstack());
-    root = optRoot.default(optSaved.fromSome());
-    valueInRegion = fn(contextOpt, first, value);
-    i = 0;
-    loop {
-      callOnParentObstack(root, it.next) match {
-      | Some(k) ->
-        if (level < 1) {
-          !valueInRegion = fn(contextOpt, k, valueInRegion);
-          if (i > 64) {
-            break void
-          }
-        } else {
-          !valueInRegion = withRegionFoldRecHelp(
-            contextOpt,
-            k,
-            it,
-            valueInRegion,
-            fn,
-            level - 1,
-            Some(root),
-          );
-          if (i > 8) {
-            break void
-          };
-        }
-      | None() -> break void
-      };
-      !i = i + 1;
-    };
-    optSaved match {
-    | Some(saved) ->
-      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
-    | None() -> value
-    }
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5493,7 +6242,7 @@ fun fork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5516,7 +6265,7 @@ fun synchronizeFork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5539,7 +6288,7 @@ fun mergeFork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5558,7 +6307,7 @@ fun removeFork(name: String, isSync: Bool = false): void {
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }

@@ -9,6 +9,9 @@ declare void @SKIP_unreachableMethodCall(ptr, ptr) noreturn cold
 declare void @SKIP_unreachableWithExplanation(ptr) noreturn cold
 declare ptr @SKIP_intern(ptr)
 declare ptr @SKIP_intern_named_const(ptr, i64, i64)
+declare ptr @SKIP_intern_named_const_slot(ptr, ptr, i64, i64)
+declare ptr @SKIP_intern_const(ptr, ptr)
+declare void @SKIP_register_const_slot(ptr)
 
 ; LLVM intrinsics
 
@@ -332,8 +335,12 @@ done:
 
 define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {
 entry:
-  %vnull = icmp eq ptr %val, null
-  br i1 %vnull, label %done, label %chk
+  %vi = ptrtoint ptr %val to i64
+  %vnull = icmp eq i64 %vi, 0
+  %vodd_bits = and i64 %vi, 1
+  %vodd = icmp ne i64 %vodd_bits, 0
+  %vskip = or i1 %vnull, %vodd
+  br i1 %vskip, label %done, label %chk
 chk:
   %oi = ptrtoint ptr %owner to i64
   %base = and i64 %oi, -65536

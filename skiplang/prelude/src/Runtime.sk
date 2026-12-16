@@ -17,3 +17,57 @@ fun createFloatArray(size: UInt32): mutable Array<Float> {
 fun createUInt32Array(size: UInt32): mutable Array<UInt32> {
   Array<UInt32>::mfill(size.toInt(), UInt32::truncate(0));
 }
+
+module Runtime;
+
+@debug
+@cpp_extern("SKIP_open_persistent_heap")
+@may_alloc
+private native fun openPersistentHeapRaw(
+  path: String,
+  isCreate: UInt32,
+  capacity: Int,
+): void;
+
+@debug
+@cpp_extern("SKIP_is_nofile_mode")
+@no_alloc
+private native fun isNoFileModeRaw(): UInt32;
+
+// Returns true when the process is backed by a persistent mmap file.
+untracked fun isPersistentHeapOpen(): Bool {
+  isNoFileModeRaw() == UInt32::truncate(0)
+}
+
+// One-way switch from the initial anonymous heap to a persistent mmap file at
+// `path`.
+//
+// Preconditions:
+// - Must be called while single-threaded (before spawning `parallel_map`
+//   workers or FFI threads) and before creating any `SKStore.Context` or
+//   `ExternalPointer`.
+// - `capacity` is only valid when `create => true` (when `None()`, falls back
+//   to `SKIP_CAPACITY`, then the runtime default of 64 GiB).
+// - On macOS (PIE/ASLR), opening a persistent heap from an ASLR-enabled
+//   process may re-exec the binary from `main()` with ASLR disabled; call
+//   `Runtime.openPersistentHeap` before any non-idempotent side effects.
+untracked fun openPersistentHeap(
+  path: String,
+){
+  create: Bool,
+  capacity: ?Int = None(),
+}: void {
+  cap = capacity match {
+  | Some(c) ->
+    invariant(
+      create,
+      "persistent heap capacity is only valid with create => true",
+    );
+    invariant(c > 0, "persistent heap capacity must be positive");
+    c
+  | None() -> 0
+  };
+  openPersistentHeapRaw(path, UInt32::truncate(if (create) 1 else 0), cap)
+}
+
+module end;

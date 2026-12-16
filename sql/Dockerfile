@@ -10,10 +10,6 @@ FROM ${SKIP_BASE_IMAGE} AS tools
 ARG TARGETARCH
 
 # Install system deps, Java 21 (Adoptium Temurin), and Gradle 9.6.1.
-# The .sdkman stub dirs below are a build-time sentinel that lets
-# sql/ts/tests/service_common.mk skip its SDKMAN install (Java here comes
-# from apt above). Its version string only has to match that Makefile — it
-# does not track the JDK version and is intentionally left at 20.0.2-tem.
 #
 # Gradle has no apt repository, so the distribution zip is downloaded over
 # the network: pin its SHA256 and verify before unpacking, so a compromised
@@ -48,11 +44,7 @@ RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=lo
     echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c -; \
     unzip -q /tmp/gradle.zip -d /opt; \
     rm /tmp/gradle.zip; \
-    ln -s /opt/gradle-9.6.1/bin/gradle /usr/local/bin/gradle; \
-    mkdir -p /root/.sdkman/bin \
-      /root/.sdkman/candidates/java/20.0.2-tem \
-      /root/.sdkman/candidates/gradle; \
-    touch /root/.sdkman/bin/sdkman-init.sh
+    ln -s /opt/gradle-9.6.1/bin/gradle /usr/local/bin/gradle
 
 ENV JAVA_HOME=/usr/lib/jvm/temurin-21-jdk-${TARGETARCH}
 

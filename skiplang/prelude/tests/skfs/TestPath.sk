@@ -15,6 +15,12 @@ fun testDirName(): void {
   _ = SKStore.DirName::create("/1223/");
   _ = SKStore.DirName::create("/dir/");
   _ = SKStore.DirName::create("/dir1/dir2/");
+
+  // sub() only accepts a single valid key segment (no '/', whitespace, or trailing junk)
+  T.expectThrow(() -> _ = SKStore.DirName::create("/a/").sub("b/c"));
+  T.expectThrow(() -> _ = SKStore.DirName::create("/a/").sub("b c"));
+  T.expectThrow(() -> _ = SKStore.DirName::create("/a/").sub("b$"));
+  T.expectThrow(() -> _ = SKStore.DirName::create("/a/").sub(""));
 }
 
 @test
@@ -43,15 +49,58 @@ fun testDirNameOrderingEqualityAndHash(): void {
   T.expectEq(viaSub.compare(lower), EQ());
   T.expectEq(viaSub.hash(), lower.hash());
 
-  // Hash consistency: hash() matches cached 64-bit hash(toString())
+  // Hash consistency: hash() matches DirId.hash() and is deterministic
   for (d in dirs) {
-    T.expectEq(d.hash(), hash(d.toString()));
+    T.expectEq(d.hash(), d.id.hash());
     T.expectEq(d, d);
     T.expectEq(d.compare(d), EQ());
+    T.expectEq(d.tag().base(), d);
+    T.expectEq(d.size().base(), d);
+    T.expectEq(d.files().base(), d);
+    T.expectEq(d.filters().base(), d);
+    T.expectNe(d.tag(), d);
+    T.expectNe(d.tag(), d.size());
+    // aggr() and next() are real independent kRoleData subdirectories
+    T.expectEq(d.aggr().base(), d.aggr());
+    T.expectNe(d.aggr().base(), d);
+    T.expectNe(d.aggr().tag(), d.tag());
+    T.expectNe(d.aggr().size(), d.size());
+    T.expectNe(d.aggr().files(), d.files());
+    T.expectNe(d.aggr().filters(), d.filters());
+    T.expectEq(d.next().base(), d.next());
+    T.expectNe(d.next().base(), d);
+    T.expectNe(d.next().next(), d.next());
+    T.expectNe(d.next().tag(), d.tag());
+    // Terminal role transitions reject non-data DirIds
+    T.expectThrow(() -> _ = d.tag().tag());
+    T.expectThrow(() -> _ = d.tag().size());
   };
 
+  // Nameless derived/fresh DirName, domain separation, and Context DirMeta
+  parent = SKStore.DirName::create("/orders/");
+  d1 = SKStore.DirName::derived(parent, "map", 1);
+  d1b = SKStore.DirName::derived(parent, "map", 1);
+  d2 = SKStore.DirName::derived(parent, "map", 2);
+  d0 = SKStore.DirName::derived(parent, "map", 0);
+  T.expectEq(d1, d1b);
+  T.expectNe(d1, d2);
+  T.expectNe(d0, parent.sub("map"));
+  T.expectNe(
+    SKStore.DirName::derivedKey(parent, "map", "k"),
+    parent.sub("map"),
+  );
+  T.expectEq(d1.tag().base(), d1);
+
+  ctx = SKStore.Context::mcreate{};
+  ctx.setDirMeta(d1, Some("active_orders"), Some("Open customer orders"));
+  T.expectEq(ctx.describeDir(d1), "active_orders (Open customer orders)");
+  T.expectEq(
+    ctx.describeDir(d1.tag()),
+    "active_orders (Open customer orders)/tag/",
+  );
+
   // Total order: reflexivity, antisymmetry, transitivity, and strict inequality
-  // for distinct directory names, plus consistency with hash() ordering.
+  // for distinct directory names, plus hash() equality for equal DirNames.
   for (i in Range(0, dirs.size())) {
     a = dirs[i];
     for (j in Range(0, dirs.size())) {
@@ -71,11 +120,9 @@ fun testDirNameOrderingEqualityAndHash(): void {
       | GT() -> LT()
       };
       T.expectEq(b.compare(a), expectedReverse);
-      // Order agrees with hash() whenever hashes differ
-      if (a.hash() < b.hash()) {
-        T.expectEq(cmp, LT());
-      } else if (a.hash() > b.hash()) {
-        T.expectEq(cmp, GT());
+      // Equal DirNames must have equal hashes
+      if (cmp == EQ()) {
+        T.expectEq(a.hash(), b.hash());
       };
       // Transitivity
       for (k in Range(0, dirs.size())) {
@@ -87,6 +134,45 @@ fun testDirNameOrderingEqualityAndHash(): void {
     };
   };
 
+  // Substitutivity of DirName::create vs DirName::fromId across .sub/.aggr/.next
+  namedA = SKStore.DirName::create("/a/");
+  fromIdA = SKStore.DirName::fromId(namedA.id);
+  T.expectEq(namedA, fromIdA);
+  T.expectEq(namedA.sub("b"), SKStore.DirName::create("/a/b/"));
+  T.expectEq(namedA.sub("b"), fromIdA.sub("b"));
+  T.expectEq(namedA.aggr(), fromIdA.aggr());
+  T.expectEq(namedA.next(), fromIdA.next());
+
+  // Sub-role hash distinctness and fixed 32-hex-digit zero-padded toString()
+  T.expectNe(namedA.hash(), namedA.tag().hash());
+  T.expectNe(namedA.tag().hash(), namedA.size().hash());
+  T.expectNe(namedA.size().hash(), namedA.files().hash());
+  T.expectNe(namedA.files().hash(), namedA.filters().hash());
+  smallId1 = SKStore.DirId(UInt64::truncate(0x1), UInt64::truncate(0x230));
+  smallId2 = SKStore.DirId(UInt64::truncate(0x12), UInt64::truncate(0x30));
+  T.expectNe(smallId1.toString(), smallId2.toString());
+  T.expectEq(smallId1.toString(), "#00000000000000010000000000000230");
+  T.expectEq(smallId2.toString(), "#00000000000000120000000000000030");
+  T.expectEq(
+    SKStore.Path::create(
+      SKStore.DirName::fromId(smallId1),
+      SKStore.IID(42),
+    ).toString(),
+    "#00000000000000010000000000000230/42",
+  );
+  T.expectEq(
+    SKStore.Path::create(
+      SKStore.DirName::fromId(smallId1.tag()),
+      SKStore.IID(42),
+    ).toString(),
+    "#00000000000000010000000000000231/tag/42",
+  );
+  T.expectEq(namedA.canonicalPath(), Some("/a/"));
+  T.expectEq(namedA.tag().canonicalPath(), None());
+  T.expectEq(namedA.size().canonicalPath(), None());
+  T.expectEq(namedA.files().canonicalPath(), None());
+  T.expectEq(namedA.filters().canonicalPath(), None());
+
   // SortedMap / SortedSet round-trip with DirName keys
   m = SortedMap<SKStore.DirName, Int>[];
   for (i in Range(0, dirs.size())) {
@@ -96,6 +182,296 @@ fun testDirNameOrderingEqualityAndHash(): void {
   for (i in Range(0, dirs.size())) {
     T.expectEq(m.maybeGet(dirs[i]), Some(i));
   };
+}
+
+@test
+fun testUnnamedDirectoriesAndDirMeta(): void {
+  ctx = SKStore.Context::mcreate{};
+
+  // 1. Nameless inputs with identical label must remain distinct, including .sub()
+  inDir = ctx.createInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+    Some("scores"),
+    Some("Raw player scores"),
+  );
+  inDir2 = ctx.createInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    Array[(SKStore.IID(1), SKStore.IntFile(99))],
+    Some("scores"),
+    Some("Other player scores"),
+  );
+  T.expectEq(ctx.describeDir(inDir.dirName), "scores (Raw player scores)");
+  T.expectNe(inDir.dirName, inDir2.dirName);
+  T.expectNe(inDir.dirName.sub("child"), inDir2.dirName.sub("child"));
+
+  // Removing d.aggr() must not delete d's DirMeta
+  _ = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir.dirName.aggr(),
+  );
+  ctx.removeDir(inDir.dirName.aggr());
+  T.expectEq(ctx.describeDir(inDir.dirName), "scores (Raw player scores)");
+
+  // 2. Named input with description normalizes path and preserves meta on ignoreIfExists
+  namedDir = ctx.createNamedInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    "/Named_Scores/",
+    Array[(SKStore.IID(1), SKStore.IntFile(5))],
+    Some("Named baseline scores"),
+  );
+  T.expectEq(
+    ctx.describeDir(namedDir.dirName),
+    "/named_scores/ (Named baseline scores)",
+  );
+  ctx.update();
+  _ = ctx.createNamedInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    "/Named_Scores/",
+    Array[],
+    Some("Should not overwrite"),
+    true,
+  );
+  T.expectEq(
+    ctx.describeDir(namedDir.dirName),
+    "/named_scores/ (Named baseline scores)",
+  );
+
+  // 3. Nameless mapUnnamed + mapReduceUnnamed reactive pipeline (no collisions)
+  doubled = inDir.mapUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    (_c, w, k, vs) ~> {
+      for (v in vs) w.set(k, SKStore.IntFile(v.value * 2))
+    },
+    None(),
+    true,
+    SKStore.DSPersisted(),
+    None(),
+    Some("doubled_scores"),
+    Some("2x score multiplier"),
+  );
+  T.expectEq(
+    ctx.describeDir(doubled.dirName),
+    "doubled_scores (2x score multiplier)",
+  );
+
+  // Two mapUnnamed calls with same f and different ranges must not collide
+  rangeMap1 = inDir.mapUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    (_c, w, k, vs) ~> {
+      for (v in vs) w.set(k, v)
+    },
+    Some(Array[SKStore.KeyRange::create(SKStore.IID(1), SKStore.IID(1))]),
+  );
+  rangeMap2 = inDir.mapUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    (_c, w, k, vs) ~> {
+      for (v in vs) w.set(k, v)
+    },
+    Some(Array[SKStore.KeyRange::create(SKStore.IID(2), SKStore.IID(2))]),
+  );
+  T.expectNe(rangeMap1.dirName, rangeMap2.dirName);
+
+  // Two mapReduceUnnamed calls with same f and different reducers must not collide
+  emitAll = (
+    _c: mutable SKStore.Context,
+    w: mutable SKStore.TWriter<SKStore.UnitID, SKStore.IntFile>,
+    _k: SKStore.IID,
+    vs: mutable SKStore.NonEmptyIterator<SKStore.IntFile>,
+  ) ~> {
+    for (v in vs) w.set(SKStore.UnitID::singleton, v)
+  };
+  total = doubled.mapReduceUnnamed(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    emitAll,
+    SKStore.sumReducer(),
+    None(),
+    None(),
+    Some("total_score"),
+  );
+  count = doubled.mapReduceUnnamed(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    emitAll,
+    SKStore.countReducer(),
+    None(),
+    None(),
+    Some("score_count"),
+  );
+  T.expectNe(total.dirName, count.dirName);
+  T.expectEq(ctx.describeDir(total.dirName), "total_score");
+
+  // 4. Nameless lazy directories with same closure must not collide, and dropDir cleans DirMeta
+  lazyFn = (
+    c: mutable SKStore.Context,
+    _self: SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
+    k: SKStore.IID,
+  ) ~> {
+    Array[
+      SKStore.IntFile(doubled.maybeGet(c, k).map(v -> v.value).default(0) + 1),
+    ]
+  };
+  lazyDouble = SKStore.LHandle::createUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    lazyFn,
+    true,
+    SKStore.DSPersisted(),
+    None(),
+    Some("lazy_plus_one"),
+  );
+  lazyDouble2 = SKStore.LHandle::createUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    lazyFn,
+    true,
+    SKStore.DSPersisted(),
+    None(),
+    Some("lazy_plus_one_copy"),
+  );
+  T.expectNe(lazyDouble.dirName, lazyDouble2.dirName);
+  T.expectEq(ctx.describeDir(lazyDouble.dirName), "lazy_plus_one");
+
+  // 5. mapToDirs2 on nameless directories with DirMeta cleanup and dynamic reader invalidation
+  coDir1 = SKStore.DirName::fromId(ctx.freshDirId());
+  coDir2 = SKStore.DirName::fromId(ctx.freshDirId());
+  (splitLow, splitHigh) = inDir.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    coDir1,
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    coDir2,
+    ctx,
+    (_c, w1, w2, k, vs) ~> {
+      for (v in vs) {
+        if (v.value < 25) w1.set(k, v) else w2.set(k, v)
+      }
+    },
+  );
+  ctx.setDirMeta(coDir1, Some("low_scores"));
+  ctx.setDirMeta(coDir2, Some("high_scores"));
+
+  // Dynamic reader on coDir2 to verify hasDirReaders invalidation
+  highReader = SKStore.LHandle::createUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    (c, _self, k) ~> {
+      Array[
+        SKStore.IntFile(splitHigh.maybeGet(c, k).map(v -> v.value).default(-1)),
+      ]
+    },
+  );
+
+  ctx.update();
+  T.expectEq(doubled.get(ctx, SKStore.IID(1)).value, 20);
+  T.expectEq(doubled.get(ctx, SKStore.IID(2)).value, 40);
+  T.expectEq(rangeMap1.get(ctx, SKStore.IID(1)).value, 10);
+  T.expectTrue(rangeMap1.maybeGet(ctx, SKStore.IID(2)).isNone());
+  T.expectEq(rangeMap2.get(ctx, SKStore.IID(2)).value, 20);
+  T.expectEq(total.get(ctx, SKStore.UnitID::singleton).value, 60);
+  T.expectEq(count.get(ctx, SKStore.UnitID::singleton).value, 2);
+  T.expectEq(lazyDouble.get(ctx, SKStore.IID(1)).value, 21);
+  T.expectEq(splitLow.get(ctx, SKStore.IID(1)).value, 10);
+  T.expectEq(highReader.get(ctx, SKStore.IID(1)).value, -1);
+
+  // Incremental update propagates through nameless pipeline & mapToDirs2 co-dir
+  inDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(50)]);
+  ctx.update();
+  T.expectEq(doubled.get(ctx, SKStore.IID(1)).value, 100);
+  T.expectEq(total.get(ctx, SKStore.UnitID::singleton).value, 140);
+  T.expectEq(count.get(ctx, SKStore.UnitID::singleton).value, 2);
+  T.expectEq(lazyDouble.get(ctx, SKStore.IID(1)).value, 101);
+  T.expectTrue(splitLow.maybeGet(ctx, SKStore.IID(1)).isNone());
+  T.expectEq(splitHigh.get(ctx, SKStore.IID(1)).value, 50);
+  T.expectEq(highReader.get(ctx, SKStore.IID(1)).value, 50);
+
+  // Removing primary cleans up DirMeta on both primary and co-dir
+  ctx.removeDir(coDir1);
+  T.expectTrue(ctx.getDirMeta(coDir1).isNone());
+  T.expectTrue(ctx.getDirMeta(coDir2).isNone());
+
+  // dropDir on LazyDir cleans up DirMeta
+  ctx.dropDir(lazyDouble2.dirName);
+  T.expectTrue(ctx.getDirMeta(lazyDouble2.dirName).isNone());
+
+  // getDirsChangesAfter preserves canonical path for deleted named directories
+  tickBeforeDel = ctx.getTick();
+  ctx.removeDir(namedDir.dirName);
+  changes = ctx.getDirsChangesAfter(tickBeforeDel);
+  foundNamed = false;
+  for (dn in changes) {
+    if (dn == namedDir.dirName) {
+      T.expectEq(dn.toString(), "/named_scores/");
+      !foundNamed = true
+    }
+  };
+  T.expectTrue(foundNamed);
+
+  // Removing directory cleans up DirMeta
+  ctx.removeDir(total.dirName);
+  T.expectTrue(ctx.getDirMeta(total.dirName).isNone());
+
+  // Context.freshDirId uses a disjoint seed from DirId::fresh (safe across Wasm32 reloads)
+  T.expectNe(SKStore.DirId::freshCtxWithSeq(1), SKStore.DirId::freshWithSeq(1));
+  f1 = ctx.freshDirId();
+  f2 = SKStore.DirId::fresh();
+  f3 = ctx.freshDirId();
+  T.expectNe(f1, f2);
+  T.expectNe(f2, f3);
+  T.expectNe(f1, f3);
+
+  // Batched Deps & per-DirId filter cleanup: removing reader/filter drops inner maps
+  filtSrc = ctx.createInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  filtReader = filtSrc.mapUnnamed(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    (c, w, k, _vs) ~> {
+      proj = filtSrc.getArrayFilter(c, k, f ~> SKStore.IntFile(f.value % 2));
+      for (v in proj) w.set(k, v)
+    },
+  );
+  ctx.update();
+  T.expectTrue(ctx.hasDirFilters(filtSrc.dirName.id));
+  T.expectFalse(ctx.hasDirFilters(inDir2.dirName.id));
+  T.expectEq(filtReader.get(ctx, SKStore.IID(1)).value, 0);
+  // Updating key 1 with same parity (10 -> 12) keeps filter active; removing reader cleans up
+  filtSrc.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(12)]);
+  ctx.update();
+  T.expectTrue(ctx.hasDirFilters(filtSrc.dirName.id));
+  T.expectEq(filtReader.get(ctx, SKStore.IID(1)).value, 0);
+  ctx.removeDir(filtReader.dirName);
+  ctx.update();
+  T.expectFalse(ctx.hasDirFilters(filtSrc.dirName.id));
+  T.expectFalse(ctx.hasDirReaders(filtSrc.dirName.id));
 }
 
 module end;

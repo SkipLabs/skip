@@ -745,6 +745,12 @@ fun testParallelContextPreservesDebugMode(): void {
   invariant(output.get(context, SKStore.IID(0)).value == 1)
 }
 
+@gc
+private fun parallelWorkerBuildString(v: Int): String {
+  _scratch = Array::fillBy(32, j -> `scratch-${v}-${j}`);
+  `worker-${v}-${v * 3}`
+}
+
 @test
 fun testParallelMapWorkerObstackGcHooks(): void {
   context = SKStore.Context::mcreate{};
@@ -764,13 +770,9 @@ fun testParallelMapWorkerObstackGcHooks(): void {
         invariant(parallelObstackGcEnabled() != 0);
       };
       // Exercise both string allocation (sk_string_alloc -> SKIP_Obstack_alloc)
-      // and region hooks (SKIP_new_Obstack / SKIP_destroy_Obstack_with_value)
-      // on worker threads.
+      // and a nested @gc region scope on worker threads.
       v = values[0].value;
-      built = SKStore.withRegionValue(() ~> {
-        _scratch = Array::fillBy(32, j -> `scratch-${v}-${j}`);
-        `worker-${v}-${v * 3}`
-      });
+      built = parallelWorkerBuildString(v);
       writer.set(key, SKStore.StringFile(built));
     },
     None(),
@@ -783,6 +785,204 @@ fun testParallelMapWorkerObstackGcHooks(): void {
       output.get(context, SKStore.IID(i)).value == `worker-${i}-${i * 3}`,
     );
   };
+}
+
+private class NestedParallelTestError(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@test
+fun testParallelMapNestedDepthTwoAndThreeWithGc(): void {
+  parentCtx = SKStore.Context::mcreate{};
+  grandparentTag = `gp-shared-${Array::fillBy(8, i -> i.toString()).join("-")}`;
+  outer = SKStore.ContextDir::create(
+    parentCtx,
+    parallelName("nested_outer"),
+    SKStore.IID::keyType,
+  );
+  midDirName = parallelName("nested_mid");
+  leafSrcName = parallelName("nested_leaf_src");
+  leafOutName = parallelName("nested_leaf_out");
+
+  outerUpdates = Array::fillBy(4, o ->
+    (
+      SKStore.IID(o),
+      (outerChild: mutable SKStore.Context) ~> {
+        parentTag = `p-${o}`;
+        mid = SKStore.ContextDir::create(
+          outerChild,
+          midDirName,
+          SKStore.IID::keyType,
+        );
+        midUpdates = Array::fillBy(4, m ->
+          (
+            SKStore.IID(m),
+            (leafCtx: mutable SKStore.Context) ~> {
+              src = leafCtx.mkdir(
+                SKStore.IID::keyType,
+                SKStore.IntFile::type,
+                leafSrcName,
+                Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+              );
+              _ = src.parallelMap(
+                SKStore.IID::keyType,
+                SKStore.StringFile::type,
+                leafCtx,
+                leafOutName,
+                (_, writer, key, values) ~> {
+                  v = values[0].value;
+                  _scratch = Array::fillBy(16, j -> `tmp-${v}-${j}`);
+                  if (v % 4 == 0) localGC();
+                  writer.set(
+                    key,
+                    SKStore.StringFile(
+                      `${grandparentTag}:${parentTag}:${m}:${v}`,
+                    ),
+                  )
+                },
+                None(),
+                4,
+              );
+              leafCtx.update()
+            },
+          )
+        );
+        mid.updateKeysParallel(outerChild, midUpdates, 4);
+        outerChild.update()
+      },
+    )
+  );
+
+  outer.updateKeysParallel(parentCtx, outerUpdates, 4);
+  parentCtx.update();
+  localGC();
+
+  leafOutHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    leafOutName,
+  );
+  for (o in Range(0, 4)) {
+    outerChild = outer.unsafeMaybeGet(parentCtx, SKStore.IID(o)).fromSome();
+    mid = SKStore.ContextDir(
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        SKStore.ContextFile::type,
+        midDirName,
+      ),
+    );
+    for (m in Range(0, 4)) {
+      leafCtx = mid.unsafeMaybeGet(outerChild, SKStore.IID(m)).fromSome();
+      for (i in Range(0, 16)) {
+        got = leafOutHandle.unsafeGet(leafCtx, SKStore.IID(i)).value;
+        expected = `${grandparentTag}:p-${o}:${m}:${i}`;
+        invariant(
+          got == expected,
+          `nested mismatch: got ${got}, want ${expected}`,
+        )
+      }
+    }
+  };
+  invariant(parentCtx.currentArrow().isNone())
+}
+
+@test
+fun testParallelMapNestedExceptionRollback(): void {
+  parentCtx = SKStore.Context::mcreate{};
+  outer = SKStore.ContextDir::create(
+    parentCtx,
+    parallelName("nested_exn_outer"),
+    SKStore.IID::keyType,
+  );
+  srcName = parallelName("nested_exn_src");
+  outName = parallelName("nested_exn_out");
+
+  caught = false;
+  try {
+    outer.updateKeysParallel(
+      parentCtx,
+      Array::fillBy(4, o ->
+        (
+          SKStore.IID(o),
+          (child: mutable SKStore.Context) ~> {
+            src = child.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              srcName,
+              Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+            );
+            _ = src.parallelMap(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              child,
+              outName,
+              (_, writer, key, values) ~> {
+                if (o == 2 && key.value == 7) {
+                  throw NestedParallelTestError("nested-boom")
+                };
+                writer.set(key, values[0])
+              },
+              None(),
+              4,
+            );
+            child.update()
+          },
+        )
+      ),
+      4,
+    )
+  } catch {
+  | NestedParallelTestError(msg) ->
+    invariant(msg == "nested-boom");
+    !caught = true
+  | exn -> throw exn
+  };
+  invariant(caught);
+  // Atomic rollback: no child snapshot was committed to `parentCtx`.
+  for (o in Range(0, 4)) {
+    invariant(outer.unsafeMaybeGet(parentCtx, SKStore.IID(o)).isNone())
+  };
+
+  // Subsequent nested parallel run on the same pool & context succeeds cleanly.
+  outer.updateKeysParallel(
+    parentCtx,
+    Array::fillBy(2, o ->
+      (
+        SKStore.IID(o),
+        (child: mutable SKStore.Context) ~> {
+          src = child.mkdir(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            srcName,
+            Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i + o))),
+          );
+          _ = src.parallelMap(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            child,
+            outName,
+            (_, writer, key, values) ~> writer.set(key, values[0]),
+            None(),
+            4,
+          );
+          child.update()
+        },
+      )
+    ),
+    2,
+  );
+  parentCtx.update();
+  outHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    outName,
+  );
+  for (o in Range(0, 2)) {
+    child = outer.unsafeMaybeGet(parentCtx, SKStore.IID(o)).fromSome();
+    invariant(outHandle.unsafeGet(child, SKStore.IID(5)).value == 5 + o)
+  }
 }
 
 module end;

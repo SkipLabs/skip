@@ -51,6 +51,24 @@ void sk_print_ctx_table(void);
   ((type*)((char*)ptr_is_a_type_member_array(ptr, type, member) - \
            offsetof(type, member)))
 
+/* Sentinel pointer window [-SK_SENTINEL_BOUND, SK_SENTINEL_BOUND - 1],
+ * matching `ReactiveTypes.kMinSentinelPtr` (-64) in backend/Types.sk. */
+#define SK_SENTINEL_BOUND 64
+
+/* Tagged immediate integer objects (@tagged_int) carry bit 0 = 1 in their
+ * pointer word on 64-bit native targets. Heap/static object pointers are
+ * aligned (>= 8 bytes) and FastOption.SentinelOption sentinels are even
+ * (0, -2, -4, ... >= -64), so bit 0 unambiguously identifies a tagged
+ * immediate. Tagging is disabled on 32-bit targets (Wasm32). */
+static inline int sk_is_tagged_int(const void* ptr) {
+#ifdef SKIP64
+  return (((uintptr_t)ptr) & (uintptr_t)1) != 0;
+#else
+  (void)ptr;
+  return 0;
+#endif
+}
+
 /*****************************************************************************/
 /* The error code thrown by the runtime. */
 /*****************************************************************************/
@@ -331,8 +349,13 @@ void sk_const_tab_put(uint64_t name_hash_lo, uint64_t name_hash_hi,
                       void* value);
 void* SKIP_intern_named_const(void* obj, uint64_t name_hash_lo,
                               uint64_t name_hash_hi);
+void* SKIP_intern_named_const_slot(void* obj, void** slot,
+                                   uint64_t name_hash_lo,
+                                   uint64_t name_hash_hi);
 char* sk_new_named_const(char* cst, uint64_t name_hash_lo,
                          uint64_t name_hash_hi);
+char* sk_new_named_const_slot(char* cst, void** slot, uint64_t name_hash_lo,
+                              uint64_t name_hash_hi);
 
 /*****************************************************************************/
 /* SKIP Class instance representation: */
@@ -467,14 +490,13 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages);
 uint32_t SKIP_getArraySize(char*);
 char* SKIP_get_free_slot(uint32_t);
 void* SKIP_intern(void* obj);
+void* SKIP_intern_const(void* obj, void** slot);
+void SKIP_register_const_slot(void** slot);
 void* SKIP_intern_shared(void* obj);
 void SKIP_invalid_utf8(void);
 SkipInt SKIP_isEq(char* obj1, char* obj2);
 uint32_t SKIP_is_string(char* obj);
 void SKIP_print_char(uint32_t);
-int32_t SKIP_read_line_fill(void);
-int32_t SKIP_read_to_end_fill(void);
-uint32_t SKIP_read_line_get(uint32_t);
 Context SKIP_resolve_context(uint64_t, Context context, Context obj,
                              char* synchronizer, char* lockedF);
 void SKIP_call_after_unlock(char*, Context);
@@ -534,6 +556,31 @@ uint32_t sk_get_external_pointer_value(char* obj);
 uint32_t sk_get_magic_number(char* obj);
 void sk_call_external_pointer_destructor(char*, uint32_t);
 int sk_is_nofile_mode(void);
+uint32_t SKIP_is_nofile_mode(void);
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity);
+int32_t SKIP_disable_runtime_cli_args(void);
+extern sk_list_t* sk_external_pointers;
+#ifdef SKIP64
+extern char* sk_bootstrap_heap_start;
+extern char* sk_bootstrap_heap_end;
+extern char* sk_bootstrap_blobs_start;
+extern char* sk_bootstrap_blobs_end;
+typedef struct {
+  void* src;
+  void* dst;
+} sk_ro_fwd_entry_t;
+typedef struct {
+  sk_ro_fwd_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_ro_fwd_t;
+void* sk_intern_shared_with_ro_fwd(void* obj, sk_ro_fwd_t* ro_fwd_ext);
+void sk_ro_fwd_free(sk_ro_fwd_t* m);
+void sk_rebind_consts_for_persistent_heap(int is_create);
+void sk_open_persistent_heap(const char* fileName, int is_create,
+                             size_t icapacity);
+#endif
 void sk_check_has_lock(void);
 void sk_free_obj(sk_stack_t* st, char* obj);
 void sk_free_external_pointers(void);
@@ -599,6 +646,11 @@ void sk_runtime_set_gc_frame_hooks(void (*push_fn)(sk_gc_frame_t*, uint32_t),
 void sk_runtime_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
 void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame);
 void sk_copy_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
+void sk_copy_set_on_move_hook(void (*hook)(void* old_obj, void* new_obj));
+void sk_gc_set_trace_hooks(void (*on_move)(void* old_obj, void* new_obj),
+                           void (*on_free_range)(const void* start,
+                                                 const void* end),
+                           void (*on_sweep_dead)(int (*is_live)(const void*)));
 void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 #ifdef SKIP32
@@ -606,18 +658,26 @@ void sk_memory_set_gc_oom_hook(void (*collect_hook)(void));
 void sk_memory_release_persistent_quarantine(void);
 #endif
 void sk_intern_set_gc_owns_hook(int (*hook)(const void*));
+int sk_gc_owns_ptr(const void* ptr);
 void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
                                       void (*resume_fn)(void));
 #ifdef SKIP32
 void sk_intern_abort_cleanup(void);
 #endif
+#define SK_GC_MAX_ANCESTOR_HEAPS 8
 const void* sk_gc_get_current_heap(void);
 void sk_gc_set_parent_heap(const void* parent);
+void sk_gc_set_ancestor_heaps(const void* const* heaps, int count);
+int sk_gc_get_ancestor_heaps(const void** out, int max_count);
 #ifdef SKIP64
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
 void SKIP_gc_worker_release(void* detached);
+void* SKIP_gc_worker_save(void);
+const void* SKIP_gc_worker_saved_heap(const void* saved);
+void SKIP_gc_worker_restore(void* saved);
+int sk_parallel_pool_is_started(void);
 #endif
 
 #ifdef SKIP32

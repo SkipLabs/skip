@@ -365,4 +365,60 @@ fun testEnvFlagCacheAcrossPersistedSessions(): void {
   }
 }
 
+@test
+fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
+  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop(None()));
+  references = pipelineRootReferences();
+  SKStore.runWithGcState(
+    SKStore.Context::create{},
+    (0, Array<String>[]),
+    (context, state) ~> {
+      (step, seen) = state;
+      tag = `step-${step}`;
+      nextSeen = seen.concat(Array[tag]);
+      if (step < 3) {
+        context.setGlobal("RUN_WITH_GC_STATE_LAST", SKStore.StringFile(tag));
+        ((step + 1, nextSeen), SKStore.CContinue(None()))
+      } else {
+        SKTest.expectEq(
+          nextSeen,
+          Array["step-0", "step-1", "step-2", "step-3"],
+        );
+        context.setGlobal(
+          "RUN_WITH_GC_STATE_FINAL",
+          SKStore.StringFile(nextSeen.join(",")),
+        );
+        ((step + 1, nextSeen), SKStore.CStop(None()))
+      }
+    },
+  );
+  SKTest.expectEq(pipelineRootReferences(), references);
+  SKStore.withContext(context -> {
+    SKTest.expectEq(
+      context.getGlobal("RUN_WITH_GC_STATE_FINAL").map(f ->
+        SKStore.StringFile::type(f).value
+      ),
+      Some("step-0,step-1,step-2,step-3"),
+    )
+  });
+
+  // Error path must unwind both regions, release the snapshot, and deliver the exception.
+  SKStore.runWithGcState(
+    SKStore.Context::create{},
+    Array["ephemeral"],
+    (_, state) ~> {
+      throw PipelineOwnershipError("state error " + state[0])
+    },
+    None(),
+    false,
+    None(),
+    exn ~> {
+      SKTest.expectEq(pipelineHasLock(), UInt32::truncate(0));
+      SKTest.expectEq(pipelineRootReferences(), references);
+      invariant(exn.getMessage().contains("state error ephemeral"))
+    },
+  );
+  SKTest.expectEq(pipelineRootReferences(), references)
+}
+
 module end;

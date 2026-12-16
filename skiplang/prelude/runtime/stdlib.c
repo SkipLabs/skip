@@ -124,37 +124,3 @@ void todo(char*, char*) {
   SKIP_throw_cruntime(ERROR_TODO);
 }
 #endif
-
-char* SKIP_read_line() {
-  int32_t size = SKIP_read_line_fill();
-
-  if (size < 0) {
-    return NULL;
-  }
-
-  char* result = sk_string_alloc((uint32_t)size);
-
-  for (int32_t i = 0; i < size; i++) {
-    result[i] = SKIP_read_line_get(i);
-  }
-
-  sk_string_set_hash(result);
-  return result;
-}
-
-char* SKIP_read_to_end() {
-  int32_t size = SKIP_read_to_end_fill();
-
-  if (size < 0) {
-    return NULL;
-  }
-
-  char* result = sk_string_alloc((uint32_t)size);
-
-  for (int32_t i = 0; i < size; i++) {
-    result[i] = SKIP_read_line_get(i);
-  }
-
-  sk_string_set_hash(result);
-  return result;
-}

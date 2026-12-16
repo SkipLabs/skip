@@ -1,3 +1,4 @@
+import type { AnySkipService } from "@skipruntime/core/internal.js";
 import { expect, isEqual } from "earl";
 import type {
   AbstractInputDefinition,
@@ -11,7 +12,6 @@ import type {
   LazyCompute,
   LazyCollection,
   Values,
-  AnySkipService,
   SkipService,
   Resource,
   Entry,

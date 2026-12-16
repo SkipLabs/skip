@@ -10,7 +10,7 @@ class ParallelContextFilter(
 class ParallelContextReads(
   reads: SortedSet<Path>,
   filters: List<ParallelContextFilter>,
-  oneShotReadDirs: SortedSet<DirName> = SortedSet[],
+  oneShotReadDirs: SortedSet<DirId> = SortedSet[],
 )
 
 // Only immutable directory/global state is shared. A compatibility Context is
@@ -34,7 +34,7 @@ mutable class ParallelReader private {
   private mutable requests: SortedSet<Path> = SortedSet[],
   private mutable contextRequests: SortedSet<Path> = SortedSet[],
   private mutable filters: List<ParallelContextFilter> = List[],
-  private mutable oneShotReadDirs: SortedSet<DirName> = SortedSet[],
+  private mutable oneShotReadDirs: SortedSet<DirId> = SortedSet[],
 } {
   static fun create(snapshot: ParallelSnapshot): mutable this {
     mutable static{snapshot}
@@ -78,7 +78,7 @@ mutable class ParallelReader private {
   readonly fun getFilters(): List<ParallelContextFilter> {
     this.filters
   }
-  readonly fun getOneShotReadDirs(): SortedSet<DirName> {
+  readonly fun getOneShotReadDirs(): SortedSet<DirId> {
     this.oneShotReadDirs
   }
 }
@@ -125,19 +125,23 @@ class ParallelRowResult(
   contextReads: SortedSet<Path> = SortedSet[],
   filters: List<ParallelContextFilter> = List[],
   reusedOutputs: Int = 0,
-  oneShotReadDirs: SortedSet<DirName> = SortedSet[],
+  oneShotReadDirs: SortedSet<DirId> = SortedSet[],
 )
 
 class ParallelOutcome(result: ?ParallelRowResult, exception: ?.Exception)
 
-class ParallelMapJob(
+base class ParallelMapJob {
+  fun evaluate(index: Int): ParallelOutcome;
+}
+
+class RowParallelMapJob(
   snapshot: ParallelSnapshot,
   parent: EagerDir,
   keys: Array<Key>,
   lambda: RawParallelMapFun,
   inputs: ?Array<Array<File>> = None(),
   previous: ?EagerDir = None(),
-) {
+) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
     try {
       reader = ParallelReader::create(this.snapshot);
@@ -290,7 +294,7 @@ class ParallelMapper(
         }
       })
     );
-    job = ParallelMapJob(
+    job = RowParallelMapJob(
       context.parallelSnapshot(),
       parent,
       selected,
@@ -411,17 +415,17 @@ class ParallelReplayMapper(
     result = prepared.result;
     context.!reads = context.reads.union(result.contextReads);
     if (context.isOneShot()) {
-      for (dirName in result.oneShotReadDirs) {
-        context.recordOneShotReadDir(dirName)
+      for (dirId in result.oneShotReadDirs) {
+        context.recordOneShotReadDirId(dirId)
       };
-      for (path in prepared.reads) context.recordOneShotReadDir(path.dirName);
+      for (path in prepared.reads) context.recordOneShotReadDirId(path.dirId());
       for (path in result.contextReads) {
-        context.recordOneShotReadDir(path.dirName)
+        context.recordOneShotReadDirId(path.dirId())
       }
     };
     for (path in result.contextReads) {
       // Preserve lazy-cache reference/retention bookkeeping on the main thread.
-      context.unsafeMaybeGetDir(path.dirName) match {
+      context.unsafeMaybeGetDirById(path.dirId()) match {
       | Some(lazy @ LazyDir _) ->
         _ = lazy.typed().getArray(context, path.baseName)
       | _ -> void
@@ -434,7 +438,7 @@ class ParallelReplayMapper(
       // Match Handle.getArray: track both directory replacement and row writes
       // without redundantly recomputing purged transient values on the main
       // thread.
-      context.addRead(Path::dirTag(path.dirName));
+      context.addRead(Path::dirTagId(path.dirId()));
       context.addRead(path);
     };
     writer.!writes = result.writes;
