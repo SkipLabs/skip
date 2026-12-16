@@ -70,13 +70,12 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 - **Keep unrelated docs or version bumps separate** when they are not strictly part of a single tiny fix, and keep every commit self-contained (compiles and passes formatting).
 - **Prefer multiple logical commits in one PR** over stacked PRs, unless a stack is genuinely warranted (e.g., independent merge order or cross-cutting size).
 
-## PRs and AI disclosure
+## PRs
 
 - **PR body**: include summary + motivation. For sensitive paths (`skiplang/compiler/`, `skiplang/prelude/runtime/`, `skiplang/skargo/`, `.buildkite/`), describe the validation you ran and note any CI critical-path impact.
 - **No push-and-merge onto another author's PR**: do not push semantic or API changes (including automated review rewrites) onto another author's PR and merge before they review; put review changes in a separate follow-up PR or wait for the author's explicit sign-off.
 - **No stale verification claims**: any edit to verified code or type declarations invalidates prior verification; never add, retain, or update "verified" or "refused" claims in docs or PR descriptions without re-running the verifier on the final commit (for `skipruntime-ts/typesafety/README.md`, `scripts/check.ts` and `scripts/check-tscert.ts` drift-check every row in CI).
 - **Semver bump required**: any PR changing a Skip package (`Skargo.toml` under `skiplang/`, `sql/`, or `skipruntime-ts/skiplang/`) must bump its `version` in that `Skargo.toml` in the same PR — minor for API/feature changes, patch for fixes.
-- **AI disclosure**: add a `Co-Authored-By` trailer with provider, model, and version (plus reasoning/effort only when actually known), and disclose AI assistance in the PR description.
 
 ## CI & deeper docs
 

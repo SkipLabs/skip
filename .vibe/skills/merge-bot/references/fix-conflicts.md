@@ -49,7 +49,6 @@ rebase conflicts. Read `AGENTS.md` at the repo root first and follow it.
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
   completely clean before writing the `OK` verdict.
 - Keep the original commits' authorship (rebase preserves it). If you make
-  substantive changes while resolving, amend the commit and add the
-  `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>` trailer per AGENTS.md.
+  substantive changes while resolving, amend the commit.
 - Do not modify `.github/`, `.buildkite/`, repo settings, `bin/merge-bot.sh`,
   or this file.
