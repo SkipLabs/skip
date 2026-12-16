@@ -267,6 +267,12 @@ fun testZipSortedAndNegativeSizeHintGuards(): void {
   T.expectEq(SizeHint(-1, Some(-1)).exactSize(), None());
   negIter = mutable CustomHintIter(Array[7, 8], SizeHint(-5, Some(-5)));
   T.expectEq(Vector::createFromIterator(negIter), Vector[7, 8]);
+
+  // DropIterator must not underflow signed Int when base hint is negative.
+  negDrop = (mutable CustomHintIter(Array[1, 2], SizeHint(-5, Some(-5)))).drop(
+    Int::max,
+  );
+  T.expectEq(negDrop.sizeHint(), SizeHint(0, Some(0)));
 }
 
 module end;
