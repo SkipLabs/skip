@@ -695,14 +695,11 @@ class TLazyDir{
               context.enter(arrowKey, this.timeStack);
               newResult = try {
                 this.doGet(context, key)
-              } catch {
-              | exn ->
+              } finally {
                 // Keep arrowStack balanced when compute throws (doGet has
                 // already cached LAbsent, so the entry recomputes on demand).
-                context.leave(arrowKey);
-                throw exn
+                context.leave(arrowKey)
               };
-              context.leave(arrowKey);
               !this = context.unsafeGetLazyDir(this.dirName).typed();
               (oldValue, oldDigest, newResult) match {
               | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
