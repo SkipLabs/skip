@@ -1,0 +1,14 @@
+// Regression test: pure cyclic bounds [T: U, U: T] must NOT prove nonNullable
+fun requireNonNullable<X: nonNullable>(x: X): X {
+  x
+}
+
+class C<T, U>() {
+  fun f[T: U, U: T](x: T): T {
+    requireNonNullable(x)
+  }
+}
+
+fun main(): void {
+  void
+}

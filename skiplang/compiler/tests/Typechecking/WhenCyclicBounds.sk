@@ -1,0 +1,202 @@
+module Typechecking_WhenCyclicBounds;
+base class K {
+  fun ok(): String {
+    "ok"
+  }
+}
+
+class K1() extends K
+class K2() extends K
+
+class Wrap<+X>(x: X) extends K
+class Node<+X>(x: X)
+
+trait CondTrait
+class CondBox<+X>(x: X) uses CondTrait[X: CondTrait]
+
+trait DiamondBaseTrait
+trait DiamondCondTrait extends DiamondBaseTrait
+class DiamondCondBox<+X>(
+  x: X,
+) uses DiamondBaseTrait, DiamondCondTrait[X: DiamondCondTrait]
+
+base class DCommon
+base class DOther extends DCommon
+base class DTarget extends DCommon
+base class DParent<+X>
+class DDiamond<+X: DCommon, +Y: DCommon>(
+  x: X,
+  y: Y,
+) extends DParent<X>, DParent<Y>, DTarget
+
+trait JoinCondTrait
+class JoinCondBox<T, U>(x: T) uses JoinCondTrait[T: U]
+
+fun takesJoinCondTrait<X: JoinCondTrait>(x: X): X {
+  x
+}
+
+base class ExBox<+T>
+class ExChild<+A, +B: K>(x: A, y: B) extends ExBox<A>
+
+fun takesCondTrait<X: CondTrait>(x: X): X {
+  x
+}
+
+fun takesDiamondCondTrait<X: DiamondCondTrait>(x: X): X {
+  x
+}
+
+fun takesFrozen<X: frozen>(x: X): X {
+  x
+}
+
+fun takesNonNullable<X: nonNullable>(x: X): X {
+  x
+}
+
+class C<T, U>() {
+  // 2-cycle direct
+  fun choose[T: U, U: T](b: Bool, x: T, y: U): T {
+    if (b) x else y
+  }
+
+  // Self-cycle
+  fun selfCycle[T: T](b: Bool, x: T, y: T): T {
+    if (b) x else y
+  }
+
+  // 2-cycle + concrete upper bound: method dispatch, match, nonNullable
+  fun callOk[T: U, U: T, U: K](x: T): String {
+    x.ok()
+  }
+
+  fun matchConcrete[T: K, T: U, U: T](x: T): Bool {
+    // Upcast to K: refining T directly to K1 requires K1 <: U.
+    (x : K) is K1()
+  }
+
+  fun nonNullBounded[T: U, U: T, U: K](x: T): T {
+    takesNonNullable(x)
+  }
+
+  // 2-cycle + frozen bound (including pure lambda capture)
+  fun freezeVal[T: U, U: T, U: frozen](x: T): T {
+    f = () ~> x;
+    takesFrozen(f())
+  }
+
+  // Structural cycles with companion concrete/frozen bounds:
+  // join and is_mutable/is_readonly must traverse without stack overflow
+  fun structuralJoin[T: Wrap<U>, U: Wrap<T>, T: K, U: K](
+    b: Bool,
+    x: T,
+    y: U,
+  ): K {
+    if (b) x else y
+  }
+
+  fun structuralCapture[T: Wrap<U>, U: Wrap<T>, U: frozen](x: T): () ~> T {
+    () ~> x
+  }
+
+  fun optStructuralJoin[T: ?U, U: ?T, T: K, U: K](b: Bool, x: T, y: U): K {
+    if (b) x else y
+  }
+
+  // Non-cyclic structural join revisiting T against a different target (B vs Wrap<T>)
+  fun nonCyclicWrap[T: Wrap<K>](b: Bool, x: T, y: Wrap<T>): Wrap<K> {
+    if (b) x else y
+  }
+
+  // Finite F-bounded widening: T <: Node<T> <: Node<Node<T>>
+  fun fBoundedWiden[T: Node<T>](x: T): Node<Node<T>> {
+    x
+  }
+
+  // Cyclic conditional trait bound: T <: CondBox<T> (uses CondTrait[T: CondTrait])
+  // with companion bound T: CondTrait must backtrack cleanly without stack overflow.
+  fun cyclicCondTrait[T: CondBox<T>, T: CondTrait](x: T): T {
+    takesCondTrait(x)
+  }
+
+  // Diamond multiple-inheritance conditional trait bound (triggers make_promoted
+  // -> uniq_join -> validConditions -> filter_condition): must propagate visited.
+  fun cyclicDiamondCondTrait[T: DiamondCondBox<T>, T: DiamondCondTrait](
+    x: T,
+  ): T {
+    takesDiamondCondTrait(x)
+  }
+
+  // Variance-sensitive F-bounded diamond: T+ vs DTarget- promotes DDiamond<T, DTarget>+
+  // whose uniq_join merges DParent<T+> and DParent<DTarget+> via join(T+, DTarget+).
+  fun diamondFBounded[T: DDiamond<T, DTarget>, T: DOther](x: T): DTarget {
+    x
+  }
+
+  // Conditional trait [T: U] checked via join(T+, U-) while join(T+, U+) is active.
+  fun joinCondTrait[T: U, T: JoinCondBox<T, U>, U: JoinCondTrait](
+    b: Bool,
+    x: T,
+    y: U,
+  ): void {
+    _ = takesJoinCondTrait(if (b) x else y)
+  }
+
+  // Existential pattern match with extra hidden type parameter B (creates
+  // unknown_prefix existential) alongside cyclic bounds in both orders.
+  fun exMutualOrder1[T: U, U: T, T: K](x: ExBox<T>): String {
+    x match {
+    | ExChild(v, _) -> v.ok()
+    }
+  }
+
+  fun exMutualOrder2[T: K, T: U, U: T](x: ExBox<T>): String {
+    x match {
+    | ExChild(v, _) -> v.ok()
+    }
+  }
+}
+
+class C3<T, U, V>() {
+  // 3-cycle
+  fun threeCycle[T: U, U: V, V: T](b: Bool, x: T, y: V): T {
+    if (b) x else y
+  }
+
+  fun threeCycleOk[T: U, U: V, V: T, V: K](x: T): String {
+    x.ok()
+  }
+
+  // Diamond DAG: neither branch may drop bounds due to visited set
+  fun diamond[T: U, T: V, U: K, V: K](b: Bool, x: T, y: V): K {
+    if (b) x else y
+  }
+
+  fun diamondOk[T: U, T: V, U: K, V: K](x: T): String {
+    x.ok()
+  }
+}
+
+@exptest
+fun main(): void {
+  c = C<K1, K1>();
+  k = K1();
+  _ = c.choose(true, k, k);
+  _ = c.selfCycle(true, k, k);
+  _ = c.freezeVal(k);
+  _ = c.nonNullBounded(k);
+  invariant(c.matchConcrete(k), "matchConcrete");
+  cw = C<Wrap<K>, K1>();
+  w = Wrap<K>(k);
+  _ = cw.nonCyclicWrap(true, w, Wrap(w));
+  c3 = C3<K1, K1, K1>();
+  _ = c3.threeCycle(true, k, k);
+  invariant(c3.threeCycleOk(k) == "ok", "threeCycleOk");
+  _ = c3.diamond(true, k, k);
+  invariant(c3.diamondOk(k) == "ok", "diamondOk");
+  invariant(c.exMutualOrder1(ExChild(k, k)) == "ok", "exMutualOrder1");
+  invariant(c.exMutualOrder2(ExChild(k, k)) == "ok", "exMutualOrder2");
+  print_raw(c.callOk(k) + "\n")
+}
+module end;

@@ -1,0 +1,22 @@
+// Regression test: diamond conditional trait [T: DiamondCondBox<T>] without a
+// concrete DiamondCondTrait bound (exercises make_promoted -> uniq_join ->
+// validConditions -> filter_condition) must reject cleanly without stack overflow.
+trait DiamondBaseTrait
+trait DiamondCondTrait extends DiamondBaseTrait
+class DiamondCondBox<+X>(
+  x: X,
+) uses DiamondBaseTrait, DiamondCondTrait[X: DiamondCondTrait]
+
+fun takesDiamondCondTrait<X: DiamondCondTrait>(x: X): X {
+  x
+}
+
+class C<T>() {
+  fun badDiamond[T: DiamondCondBox<T>](x: T): T {
+    takesDiamondCondTrait(x)
+  }
+}
+
+fun main(): void {
+  void
+}
