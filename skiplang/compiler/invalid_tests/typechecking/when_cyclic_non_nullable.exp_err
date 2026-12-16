@@ -1,0 +1,31 @@
+File "invalid_tests/typechecking/when_cyclic_non_nullable.sk", line 8, characters 5-22:
+Constraint not satisfied
+ 6 | class C<T, U>() {
+ 7 |   fun f[T: U, U: T](x: T): T {
+ 8 |     requireNonNullable(x)
+   |     ^^^^^^^^^^^^^^^^^^
+ 9 |   }
+
+File "invalid_tests/typechecking/when_cyclic_non_nullable.sk", line 7, characters 24-24:
+The type: T
+5 |
+6 | class C<T, U>() {
+7 |   fun f[T: U, U: T](x: T): T {
+  |                        ^
+8 |     requireNonNullable(x)
+
+File "invalid_tests/typechecking/when_cyclic_non_nullable.sk", line 2, characters 27-37:
+Is not a subtype of: nonNullable
+1 | // Regression test: pure cyclic bounds [T: U, U: T] must NOT prove nonNullable
+2 | fun requireNonNullable<X: nonNullable>(x: X): X {
+  |                           ^^^^^^^^^^^
+3 |   x
+
+File "invalid_tests/typechecking/when_cyclic_non_nullable.sk", line 2, characters 27-37:
+This type was found to be a fixed upper bound and could not be changed to a compatible type.
+To make these types compatible, annotate as this type: T
+1 | // Regression test: pure cyclic bounds [T: U, U: T] must NOT prove nonNullable
+2 | fun requireNonNullable<X: nonNullable>(x: X): X {
+  |                           ^^^^^^^^^^^
+3 |   x
+
