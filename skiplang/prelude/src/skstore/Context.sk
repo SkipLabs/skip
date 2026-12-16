@@ -181,13 +181,13 @@ fun run(f: (mutable Context) -> void): mutable Context {
 // keyed by Path would otherwise compare them with the collection's keys, whose
 // compare may reject other Key classes (#1622).
 class FilteredReadKey(
-  sourceDir: DirName,
+  sourceDir: DirId,
   source: Key,
   projectionHash: Int,
   id: Int,
 ) extends Key {
   fun sourcePath(): Path {
-    Path::create(this.sourceDir, this.source)
+    Path::createId(this.sourceDir, this.source)
   }
 }
 
@@ -198,10 +198,10 @@ class ReadFilter(
   value: Array<File>,
 ) {
   fun path(source: Path): Path {
-    Path::create(
-      source.dirName.filters(),
+    Path::createId(
+      source.dirId().filters(),
       FilteredReadKey(
-        source.dirName,
+        source.dirId(),
         source.baseName,
         this.projectionHash,
         this.id,
@@ -622,10 +622,21 @@ private base class DependencyReaders {
 }
 
 value class Deps private (
-  private data: SortedMap<Path, DependencyReaders> = SortedMap[],
+  // Two-level reverse index keyed by unboxed 128-bit `DirId` then `Path`:
+  // enables O(1) per-directory reader checks (`hasDirReaders`) and batched
+  // same-directory updates while preserving the live canonical `Path`
+  // representative (`canonicalReadPaths`) with zero extra allocation.
+  private data: SortedMap<
+    DirId,
+    SortedMap<Path, DependencyReaders>,
+  > = SortedMap[],
   // Directory cleanup needs ordered paths but no per-path tree metadata.
   private idata: SortedMap<DirName, DependencyBlockSet<Path>> = SortedMap[],
-  filters: SortedMap<Path, SortedMap<Int, Array<ReadFilter>>> = SortedMap[],
+  // Two-level per-directory filter index keyed by source `DirId` then `Key`.
+  filters: SortedMap<
+    DirId,
+    SortedMap<Key, SortedMap<Int, Array<ReadFilter>>>,
+  > = SortedMap[],
   nextFilterID: Int = 0,
   compactReaders: Bool = false,
   canonicalReadPaths: Bool = false,
@@ -643,22 +654,44 @@ value class Deps private (
     this.data.isEmpty() && this.filters.isEmpty()
   }
 
+  private fun maybeGetReaders(path: Path): ?DependencyReaders {
+    this.data.maybeGet(path.dirId()).flatMap(dirMap -> dirMap.maybeGet(path))
+  }
+
+  fun hasDirFilters(dirId: DirId): Bool {
+    this.filters.containsKey(dirId)
+  }
+
+  fun hasFilters(path: Path): Bool {
+    this.filters.maybeGet(path.dirId()) match {
+    | Some(dirFilters) -> dirFilters.containsKey(path.baseName)
+    | None() -> false
+    }
+  }
+
+  fun maybeGetFilters(path: Path): ?SortedMap<Int, Array<ReadFilter>> {
+    this.filters.maybeGet(path.dirId()).flatMap(m -> m.maybeGet(path.baseName))
+  }
+
   // Observational counts of physically retained dependency records. This
   // deliberately bypasses tracked reads and is only used by diagnostics.
-  fun retentionCounts(): SortedMap<DirName, (Int, Int, Int)> {
+  fun retentionCounts(
+    resolveName: DirId -> DirName = id -> DirName::fromId(id),
+  ): SortedMap<DirName, (Int, Int, Int)> {
     result = SortedMap<DirName, (Int, Int, Int)>[];
-    for ((path, readers) in this.data.items()) {
-      (paths, edges, filters) = result
-        .maybeGet(path.dirName)
-        .default((0, 0, 0));
-      !result[path.dirName] = (paths + 1, edges + readers.size(), filters)
+    for ((dirId, dirMap) in this.data.items()) {
+      dn = resolveName(dirId);
+      edges = 0;
+      for (readers in dirMap.values()) !edges = edges + readers.size();
+      !result[dn] = (dirMap.size(), edges, 0)
     };
-    for ((path, buckets) in this.filters.items()) {
-      (paths, edges, filters) = result
-        .maybeGet(path.dirName)
-        .default((0, 0, 0));
-      for (bucket in buckets.values()) !filters = filters + bucket.size();
-      !result[path.dirName] = (paths, edges, filters)
+    for ((dirId, dirFilters) in this.filters.items()) {
+      dn = resolveName(dirId);
+      (paths, edges, filters) = result.maybeGet(dn).default((0, 0, 0));
+      for (buckets in dirFilters.values()) {
+        for (bucket in buckets.values()) !filters = filters + bucket.size();
+      };
+      !result[dn] = (paths, edges, filters)
     };
     result
   }
@@ -666,7 +699,7 @@ value class Deps private (
   // Observational sizes of the reader blocks of `path`, empty unless its
   // readers are stored in blocks. Only used by diagnostics and tests.
   fun readerBlockSizes(path: Path): Array<Int> {
-    this.data.maybeGet(path) match {
+    this.maybeGetReaders(path) match {
     | Some(ReaderBlocks(blocks)) ->
       blocks.blocks.values().map(block -> block.size()).collect(Array)
     | _ -> Array[]
@@ -674,11 +707,18 @@ value class Deps private (
   }
 
   fun maybeGet(path: Path): ?SortedSet<ArrowKey> {
-    this.data.maybeGet(path).map(readers -> readers.toSet())
+    this.maybeGetReaders(path).map(readers -> readers.toSet())
   }
 
   fun hasReaders(path: Path): Bool {
-    this.data.containsKey(path)
+    this.data.maybeGet(path.dirId()) match {
+    | Some(dirMap) -> dirMap.containsKey(path)
+    | None() -> false
+    }
+  }
+
+  fun hasDirReaders(dirId: DirId): Bool {
+    this.data.containsKey(dirId)
   }
 
   // Reuse the reverse index's live representative, including its directory
@@ -687,7 +727,10 @@ value class Deps private (
   // keys. Absent paths remain ordinary reads and register normally afterward.
   fun maybeCanonicalPath(path: Path): ?Path {
     if (!this.canonicalReadPaths) return None();
-    this.data.maybeGetItem(path).map(entry -> entry.i0)
+    this.data.maybeGet(path.dirId()) match {
+    | Some(dirMap) -> dirMap.maybeGetItem(path).map(entry -> entry.i0)
+    | None() -> None()
+    }
   }
 
   fun canonicalPath(path: Path): Path {
@@ -696,7 +739,7 @@ value class Deps private (
 
   // Hot invalidation paths iterate without reconstructing a public SortedSet.
   fun readers(path: Path): mutable Iterator<ArrowKey> {
-    this.data.maybeGet(path) match {
+    this.maybeGetReaders(path) match {
     | Some(readers) -> readers.values()
     | None() -> Array<ArrowKey>[].values()
     }
@@ -704,20 +747,22 @@ value class Deps private (
 
   // Build target-dir -> reader-dirs adjacency from `idata` for dynamic reads
   // (`Handle.get`, `maybeGet`, `size`, `items`, etc.), normalizing synthetic
-  // tag/size/files/filters sub-dirs back to their owning `DirName`.
+  // tag/size/files/filters sub-dirs back to their owning `DirId` in O(1).
   fun dynamicReadersByTarget(
-    dirAlias: readonly UnorderedMap<DirName, DirName>,
+    resolveName: DirId -> DirName,
   ): mutable UnorderedMap<DirName, mutable Vector<DirName>> {
     adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
     for ((readerDir, pathSet) in this.idata.items()) {
-      lastRaw: ?DirName = None();
-      seenTargets = mutable UnorderedSet<DirName>[];
+      lastRaw: ?DirId = None();
+      seenTargets = mutable UnorderedSet<DirId>[];
+      readerId = readerDir.id.base();
       for (path in pathSet.values()) {
-        rawDir = path.dirName;
-        if (lastRaw == Some(rawDir)) continue;
-        !lastRaw = Some(rawDir);
-        targetDir = dirAlias.maybeGet(rawDir).default(rawDir);
-        if (targetDir != readerDir && seenTargets.maybeInsert(targetDir)) {
+        rawId = path.dirId();
+        if (lastRaw == Some(rawId)) continue;
+        !lastRaw = Some(rawId);
+        targetId = rawId.base();
+        if (targetId != readerId && seenTargets.maybeInsert(targetId)) {
+          targetDir = resolveName(targetId);
           adj.getOrAdd(targetDir, () -> mutable Vector[]).push(readerDir)
         }
       }
@@ -726,7 +771,19 @@ value class Deps private (
   }
 
   fun setFilters(path: Path, filters: SortedMap<Int, Array<ReadFilter>>): this {
-    !this.filters[path] = filters;
+    if (filters.isEmpty()) {
+      this.filters.maybeGet(path.dirId()).each(dirFilters -> {
+        dirFilters2 = dirFilters.remove(path.baseName);
+        !this.filters = if (dirFilters2.isEmpty()) {
+          this.filters.remove(path.dirId())
+        } else {
+          this.filters.set(path.dirId(), dirFilters2)
+        }
+      });
+      return this
+    };
+    dirFilters = this.filters.maybeGet(path.dirId()).default(SortedMap[]);
+    !this.filters[path.dirId()] = dirFilters.set(path.baseName, filters);
     this
   }
 
@@ -738,7 +795,7 @@ value class Deps private (
     // Captures can distinguish thousands of predicates on a single key.
     // Index by structural hash, then check equality inside the collision bucket.
     projectionHash = hash(project);
-    groups = this.filters.maybeGet(path).default(
+    groups = this.maybeGetFilters(path).default(
       SortedMap<Int, Array<ReadFilter>>[],
     );
     filters = groups.maybeGet(projectionHash).default(Array<ReadFilter>[]);
@@ -757,9 +814,9 @@ value class Deps private (
     id = genSym(this.nextFilterID + 1);
     filter = ReadFilter(id, projectionHash, project, value);
     !this.nextFilterID = id;
-    !this.filters[path] = groups.set(
-      projectionHash,
-      filters.concat(Array[filter]),
+    !this = this.setFilters(
+      path,
+      groups.set(projectionHash, filters.concat(Array[filter])),
     );
     (this, filter.path(path))
   }
@@ -768,14 +825,14 @@ value class Deps private (
     read.baseName match {
     | key @ FilteredReadKey(_, _, projectionHash, id) ->
       path = key.sourcePath();
-      bucket = from.filters.get(path).get(projectionHash);
+      bucket = from.maybeGetFilters(path).fromSome().get(projectionHash);
       filter = bucket.find(filter -> filter.id == id).fromSome();
-      groups = this.filters.maybeGet(path).default(SortedMap[]);
+      groups = this.maybeGetFilters(path).default(SortedMap[]);
       current = groups.maybeGet(projectionHash).default(Array[]);
       if (!current.any(filter -> filter.id == id)) {
-        !this.filters[path] = groups.set(
-          projectionHash,
-          current.concat(Array[filter]),
+        !this = this.setFilters(
+          path,
+          groups.set(projectionHash, current.concat(Array[filter])),
         );
       };
       !this.nextFilterID = max(this.nextFilterID, id)
@@ -785,13 +842,223 @@ value class Deps private (
   }
 
   fun set(path: Path, arrowKey: ArrowKey): this {
-    (canonicalPath, set) = this.data.maybeGetItem(path) match {
+    dirMap = this.data.maybeGet(path.dirId()).default(SortedMap[]);
+    (canonicalPath, set) = dirMap.maybeGetItem(path) match {
     | None() -> (path, DependencyReaders::empty())
     | Some((existingPath, x)) -> (existingPath, x)
     };
     !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
-    !this.data[canonicalPath] = set;
+    !this.data[path.dirId()] = dirMap.set(canonicalPath, set);
     !this = this.iset(arrowKey.childName, canonicalPath);
+    this
+  }
+
+  // Batched variant of `set` for paths already sorted by `(dirId, baseName)`:
+  // performs one outer `this.data` lookup/write per distinct `dirId` and one
+  // `this.idata` lookup/write for `arrowKey.childName`.
+  fun setSorted(paths: SortedSet<Path>, arrowKey: ArrowKey): this {
+    if (paths.isEmpty()) return this;
+    if (paths.size() == 1) {
+      return this.set(paths.min().fromSome(), arrowKey)
+    };
+    childName = arrowKey.childName;
+    iset = this.idata.maybeGet(childName).default(DependencyBlockSet::empty());
+    hasCurDir = false;
+    curDirId = DirId(UInt64::truncate(0), UInt64::truncate(0));
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    for (path in paths) {
+      if (!hasCurDir || curDirId != path.dirId()) {
+        if (hasCurDir) !this.data[curDirId] = curDirMap;
+        !hasCurDir = true;
+        !curDirId = path.dirId();
+        !curDirMap = this.data.maybeGet(path.dirId()).default(SortedMap[])
+      };
+      (canonicalPath, set) = curDirMap.maybeGetItem(path) match {
+      | None() -> (path, DependencyReaders::empty())
+      | Some((existingPath, x)) -> (existingPath, x)
+      };
+      !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
+      !curDirMap = curDirMap.set(canonicalPath, set);
+      !iset = iset.set(canonicalPath)
+    };
+    if (hasCurDir) !this.data[curDirId] = curDirMap;
+    !this.idata[childName] = iset;
+    this
+  }
+
+  // Batched variant of `replaceDeps` for sorted `oldReads` and `newReads`:
+  // groups consecutive same-`dirId` additions/removals into a single outer
+  // `this.data` update per directory and a single `this.idata` update.
+  fun replaceSorted(
+    oldReads: Array<Path>,
+    newReads: SortedSet<Path>,
+    arrowKey: ArrowKey,
+  ): this {
+    childName = arrowKey.childName;
+    isetOpt: ?DependencyBlockSet<Path> = None();
+    isetDirty = false;
+    curDirId: ?DirId = None();
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    curDirDirty = false;
+    flushDir = () -> {
+      if (curDirDirty) {
+        curDirId.each(prevId ->
+          if (curDirMap.isEmpty()) {
+            !this.data = this.data.remove(prevId)
+          } else {
+            !this.data[prevId] = curDirMap
+          }
+        );
+        !curDirDirty = false
+      }
+    };
+    ensureDir = (dirId: DirId) -> {
+      if (curDirId != Some(dirId)) {
+        flushDir();
+        !curDirId = Some(dirId);
+        !curDirMap = this.data.maybeGet(dirId).default(SortedMap[])
+      }
+    };
+    getIset = () ->
+      isetOpt match {
+      | Some(x) -> x
+      | None() ->
+        x = this.idata.maybeGet(childName).default(DependencyBlockSet::empty());
+        !isetOpt = Some(x);
+        x
+      };
+    doRemove = (path: Path) -> {
+      ensureDir(path.dirId());
+      curDirMap.maybeGetItem(path) match {
+      | None() -> void
+      | Some((canonicalPath, existing)) ->
+        set = existing.remove(arrowKey, this.compactReaders);
+        if (set.isEmpty()) {
+          !curDirMap = curDirMap.remove(canonicalPath);
+          canonicalPath.baseName match {
+          | key @ FilteredReadKey(_, _, projectionHash, id) ->
+            !this = this.removeFilter(key.sourcePath(), projectionHash, id)
+          | _ -> void
+          }
+        } else {
+          !curDirMap = curDirMap.set(canonicalPath, set)
+        };
+        !curDirDirty = true;
+        if (!set.hasSibling(arrowKey) && !set.hasChild(childName)) {
+          !isetOpt = Some(getIset().remove(canonicalPath));
+          !isetDirty = true
+        }
+      }
+    };
+    doAdd = (path: Path) -> {
+      ensureDir(path.dirId());
+      (canonicalPath, set) = curDirMap.maybeGetItem(path) match {
+      | None() -> (path, DependencyReaders::empty())
+      | Some((existingPath, x)) -> (existingPath, x)
+      };
+      !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
+      !curDirMap = curDirMap.set(canonicalPath, set);
+      !curDirDirty = true;
+      !isetOpt = Some(getIset().set(canonicalPath));
+      !isetDirty = true
+    };
+
+    oldIndex = 0;
+    for (path in newReads) {
+      while (
+        oldIndex < oldReads.size() &&
+        oldReads[oldIndex].compare(path) == LT()
+      ) {
+        doRemove(oldReads[oldIndex]);
+        !oldIndex = oldIndex + 1
+      };
+      if (
+        oldIndex < oldReads.size() &&
+        oldReads[oldIndex].compare(path) == EQ()
+      ) {
+        !oldIndex = oldIndex + 1
+      } else {
+        doAdd(path)
+      }
+    };
+    while (oldIndex < oldReads.size()) {
+      doRemove(oldReads[oldIndex]);
+      !oldIndex = oldIndex + 1
+    };
+    flushDir();
+    if (isetDirty) {
+      iset = isetOpt.fromSome();
+      if (iset.isEmpty()) {
+        !this.idata = this.idata.remove(childName)
+      } else {
+        !this.idata[childName] = iset
+      }
+    };
+    this
+  }
+
+  // Batched removal for paths (sorted or unsorted; consecutive same-dirId runs
+  // share a single outer `this.data` update and `this.idata` is written once).
+  fun removeMany(reads: mutable Iterator<Path>, arrowKey: ArrowKey): this {
+    childName = arrowKey.childName;
+    isetOpt: ?DependencyBlockSet<Path> = None();
+    isetDirty = false;
+    curDirId: ?DirId = None();
+    curDirMap = SortedMap<Path, DependencyReaders>[];
+    curDirDirty = false;
+    flushDir = () -> {
+      if (curDirDirty) {
+        curDirId.each(prevId ->
+          if (curDirMap.isEmpty()) {
+            !this.data = this.data.remove(prevId)
+          } else {
+            !this.data[prevId] = curDirMap
+          }
+        );
+        !curDirDirty = false
+      }
+    };
+    for (path in reads) {
+      if (curDirId != Some(path.dirId())) {
+        flushDir();
+        !curDirId = Some(path.dirId());
+        !curDirMap = this.data.maybeGet(path.dirId()).default(SortedMap[])
+      };
+      curDirMap.maybeGetItem(path) match {
+      | None() -> void
+      | Some((canonicalPath, existing)) ->
+        set = existing.remove(arrowKey, this.compactReaders);
+        if (set.isEmpty()) {
+          !curDirMap = curDirMap.remove(canonicalPath);
+          canonicalPath.baseName match {
+          | key @ FilteredReadKey(_, _, projectionHash, id) ->
+            !this = this.removeFilter(key.sourcePath(), projectionHash, id)
+          | _ -> void
+          }
+        } else {
+          !curDirMap = curDirMap.set(canonicalPath, set)
+        };
+        !curDirDirty = true;
+        if (!set.hasSibling(arrowKey) && !set.hasChild(childName)) {
+          curIset = isetOpt match {
+          | Some(x) -> x
+          | None() ->
+            this.idata.maybeGet(childName).default(DependencyBlockSet::empty())
+          };
+          !isetOpt = Some(curIset.remove(canonicalPath));
+          !isetDirty = true
+        }
+      }
+    };
+    flushDir();
+    if (isetDirty) {
+      iset = isetOpt.fromSome();
+      if (iset.isEmpty()) {
+        !this.idata = this.idata.remove(childName)
+      } else {
+        !this.idata[childName] = iset
+      }
+    };
     this
   }
 
@@ -809,12 +1076,16 @@ value class Deps private (
       for (path in paths) edges.push((path, reader))
     };
     // Sort the tuples themselves: a selector building (path, reader) keys
-    // would allocate on every comparison.
+    // would allocate on every comparison. Because Path compares dirId first,
+    // edges are grouped by dirId and sorted by Path within each dirId.
     edges.sortBy(edge ~> edge);
-    // At most one update per edge: reserving them avoids keeping each
-    // smaller copy of the vector until the end of the flush.
-    updates = mutable Vector<(Path, DependencyReaders)>[];
-    updates.ensureCapacity(edges.size());
+    outerUpdates = mutable Vector<
+      (DirId, SortedMap<Path, DependencyReaders>),
+    >[];
+    // At most one update per edge: reserving avoids retaining each smaller
+    // copy of the vector in Wasm32's bump-allocated obstack until flush end.
+    dirUpdates = mutable Vector<(Path, DependencyReaders)>[];
+    dirUpdates.ensureCapacity(edges.size());
     // The paths read through each child directory, in increasing order.
     childIndexes = SortedMap<DirName, Int>[];
     childNames = mutable Vector<DirName>[];
@@ -823,76 +1094,84 @@ value class Deps private (
     readers = mutable Vector<ArrowKey>[];
     i = 0;
     while (i < edges.size()) {
-      path = edges[i].i0;
-      // Keep the key already in the index, as set() does: it is the
-      // representative of canonical read paths in both data and idata.
-      existingItem = this.data.maybeGetItem(path);
-      canonicalPath = existingItem match {
-      | Some((existingPath, _)) -> existingPath
-      | None() -> path
-      };
-      readers.clear();
-      while (i < edges.size() && edges[i].i0.compare(path) == EQ()) {
-        reader = edges[i].i1;
-        if (
-          readers.isEmpty() ||
-          readers[readers.size() - 1].compare(reader) != EQ()
-        ) {
-          readers.push(reader);
-          child = reader.childName;
-          index = childIndexes.maybeGet(child) match {
-          | Some(index) -> index
-          | None() ->
-            !childIndexes[child] = childNames.size();
-            childNames.push(child);
-            childPaths.push(mutable Vector[]);
-            childNames.size() - 1
-          };
-          paths = childPaths[index];
-          if (
-            paths.isEmpty() ||
-            paths[paths.size() - 1].compare(canonicalPath) != EQ()
-          ) {
-            paths.push(canonicalPath)
-          }
+      dirId = edges[i].i0.dirId();
+      existingDirMap = this.data.maybeGet(dirId).default(SortedMap[]);
+      dirUpdates.clear();
+      while (i < edges.size() && edges[i].i0.dirId() == dirId) {
+        path = edges[i].i0;
+        existingItem = existingDirMap.maybeGetItem(path);
+        canonicalPath = existingItem match {
+        | Some((existingPath, _)) -> existingPath
+        | None() -> path
         };
-        !i = i + 1
-      };
-      update = existingItem match {
-      | None() ->
-        (
-          canonicalPath,
-          DependencyReaders::fromSorted(
-            readers,
-            this.compactReaders,
-            this.blockReaders,
-          ),
-        )
-      | Some((existingPath, existing)) ->
-        (
-          existingPath,
-          if (readers.size() * 4 >= existing.size()) {
-            // Many new readers: rebuild the set once rather than keep an
-            // intermediate version per added reader.
+        readers.clear();
+        while (
+          i < edges.size() &&
+          edges[i].i0.dirId() == dirId &&
+          edges[i].i0.baseName.compare(path.baseName) == EQ()
+        ) {
+          reader = edges[i].i1;
+          if (
+            readers.isEmpty() ||
+            readers[readers.size() - 1].compare(reader) != EQ()
+          ) {
+            readers.push(reader);
+            child = reader.childName;
+            index = childIndexes.maybeGet(child) match {
+            | Some(index) -> index
+            | None() ->
+              !childIndexes[child] = childNames.size();
+              childNames.push(child);
+              childPaths.push(mutable Vector[]);
+              childNames.size() - 1
+            };
+            paths = childPaths[index];
+            if (
+              paths.isEmpty() ||
+              paths[paths.size() - 1].compare(canonicalPath) != EQ()
+            ) {
+              paths.push(canonicalPath)
+            }
+          };
+          !i = i + 1
+        };
+        update = existingItem match {
+        | None() ->
+          (
+            canonicalPath,
             DependencyReaders::fromSorted(
-              mergeSortedUnique(existing.values(), existing.size(), readers),
+              readers,
               this.compactReaders,
               this.blockReaders,
-            )
-          } else {
-            readers.foldl(
-              (acc, reader) ->
-                acc.set(reader, this.compactReaders, this.blockReaders),
-              existing,
-            )
-          },
-        )
+            ),
+          )
+        | Some((existingPath, existing)) ->
+          (
+            existingPath,
+            if (readers.size() * 4 >= existing.size()) {
+              DependencyReaders::fromSorted(
+                mergeSortedUnique(existing.values(), existing.size(), readers),
+                this.compactReaders,
+                this.blockReaders,
+              )
+            } else {
+              readers.foldl(
+                (acc, reader) ->
+                  acc.set(reader, this.compactReaders, this.blockReaders),
+                existing,
+              )
+            },
+          )
+        };
+        dirUpdates.push(update)
       };
-      updates.push(update)
+      nextDirMap = existingDirMap.merge(
+        sortedMapFromSorted(dirUpdates.size(), j -> dirUpdates[j]),
+      );
+      outerUpdates.push((dirId, nextDirMap))
     };
-    // merge() keeps the second map's value for keys present in both.
     !this.data = this.data.merge(
-      sortedMapFromSorted(updates.size(), i -> updates[i]),
+      sortedMapFromSorted(outerUpdates.size(), j -> outerUpdates[j]),
     );
 
     for (index in Range(0, childNames.size())) {
@@ -918,8 +1197,7 @@ value class Deps private (
     reads = SortedMap<ArrowKey, SortedSet<Path>>[];
     this.idata.maybeGet(child).each(paths ->
       paths.values().each(path ->
-        this.data.get(path)
-          .values()
+        this.readers(path)
           .filter(ak -> ak.parentName == parent && ak.childName == child)
           .each(ak ->
             reads.maybeGet(ak) match {
@@ -957,15 +1235,26 @@ value class Deps private (
   }
 
   private fun removeFilter(path: Path, projectionHash: Int, id: Int): this {
-    this.filters.maybeGet(path).each(groups -> {
-      groups.maybeGet(projectionHash).each(bucket -> {
-        remaining = bucket.filter(filter -> filter.id != id);
-        groups2 = if (remaining.isEmpty()) groups.remove(projectionHash) else {
-          groups.set(projectionHash, remaining)
-        };
-        !this.filters = if (groups2.isEmpty()) this.filters.remove(path) else {
-          this.filters.set(path, groups2)
-        };
+    this.filters.maybeGet(path.dirId()).each(dirFilters -> {
+      dirFilters.maybeGet(path.baseName).each(groups -> {
+        groups.maybeGet(projectionHash).each(bucket -> {
+          remaining = bucket.filter(filter -> filter.id != id);
+          groups2 = if (remaining.isEmpty()) {
+            groups.remove(projectionHash)
+          } else {
+            groups.set(projectionHash, remaining)
+          };
+          dirFilters2 = if (groups2.isEmpty()) {
+            dirFilters.remove(path.baseName)
+          } else {
+            dirFilters.set(path.baseName, groups2)
+          };
+          !this.filters = if (dirFilters2.isEmpty()) {
+            this.filters.remove(path.dirId())
+          } else {
+            this.filters.set(path.dirId(), dirFilters2)
+          };
+        });
       });
     });
     this
@@ -976,20 +1265,23 @@ value class Deps private (
     arrowKey: ArrowKey,
     skipInverseRemoval: Bool,
   ): this {
-    set = this.data.maybeGet(path) match {
-    | None() -> DependencyReaders::empty()
-    | Some(x) -> x
-    };
+    dirMap = this.data.maybeGet(path.dirId()).default(SortedMap[]);
+    set = dirMap.maybeGet(path).default(DependencyReaders::empty());
     !set = set.remove(arrowKey, this.compactReaders);
     if (set.isEmpty()) {
-      !this.data = this.data.remove(path);
+      nextDirMap = dirMap.remove(path);
+      if (nextDirMap.isEmpty()) {
+        !this.data = this.data.remove(path.dirId())
+      } else {
+        !this.data[path.dirId()] = nextDirMap
+      };
       path.baseName match {
       | key @ FilteredReadKey(_, _, projectionHash, id) ->
         !this = this.removeFilter(key.sourcePath(), projectionHash, id)
       | _ -> void
       }
     } else {
-      !this.data[path] = set
+      !this.data[path.dirId()] = dirMap.set(path, set)
     };
     // Other rows from the same child may still read this path. Keep its
     // inverse-directory entry until the last such reader is removed.
@@ -1180,8 +1472,8 @@ mutable class Context private {
   private mutable tick: Tick = Tick(1),
   private mutable memoryStrategy: MemoryStrategy = MSPersistent{},
   private oneShot: Bool = false,
-  private mutable oneShotReadDirs: SortedSet<DirName> = SortedSet[],
-  private mutable oneShotReleasedDirs: SortedSet<DirName> = SortedSet[],
+  private mutable oneShotReadDirs: SortedSet<DirId> = SortedSet[],
+  private mutable oneShotReleasedDirs: SortedSet<DirId> = SortedSet[],
   private mutable releaseTriggers: SortedMap<
     DirName,
     SortedSet<DirName>,
@@ -1351,18 +1643,23 @@ mutable class Context private {
     this.!oneShotLastGcBytes = obstackAllocatedBytes()
   }
 
-  mutable fun recordOneShotReadDir(dirName: DirName): void {
-    if (this.oneShot && !this.oneShotReadDirs.contains(dirName)) {
-      this.!oneShotReadDirs = this.oneShotReadDirs.set(dirName)
+  mutable fun recordOneShotReadDirId(dirId: DirId): void {
+    if (this.oneShot && !this.oneShotReadDirs.contains(dirId)) {
+      this.!oneShotReadDirs = this.oneShotReadDirs.set(dirId)
     }
+  }
+
+  mutable fun recordOneShotReadDir(dirName: DirName): void {
+    this.recordOneShotReadDirId(dirName.id)
   }
 
   private mutable fun clearOneShotReadDir(dirName: DirName): void {
     if (!this.oneShot) return void;
-    this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName)
-      .remove(dirName.tag())
-      .remove(dirName.size())
-      .remove(dirName.files())
+    id = dirName.id;
+    this.!oneShotReadDirs = this.oneShotReadDirs.remove(id)
+      .remove(id.tag())
+      .remove(id.size())
+      .remove(id.files())
   }
 
   private mutable fun incQueuedArrow(arrow: Arrow): void {
@@ -1506,7 +1803,7 @@ mutable class Context private {
         for (parentName => _ in dir.parents) {
           if (
             ranDirs.contains(parentName) ||
-            this.oneShotReleasedDirs.contains(parentName)
+            this.oneShotReleasedDirs.contains(parentName.id)
           ) {
             return true
           };
@@ -1520,7 +1817,10 @@ mutable class Context private {
       this.releaseUpstream.maybeGet(cur) match {
       | Some(upstreams) ->
         for (up in upstreams) {
-          if (ranDirs.contains(up) || this.oneShotReleasedDirs.contains(up)) {
+          if (
+            ranDirs.contains(up) ||
+            this.oneShotReleasedDirs.contains(up.id)
+          ) {
             return true
           };
           if (!visited.contains(up)) {
@@ -1724,12 +2024,13 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       wasLazyMount = this.lazyMounts.containsKey(dirName);
       this.!lazyMounts = this.lazyMounts.remove(dirName);
+      this.!dirs = this.dirs.removeMeta(dirName.id);
       this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
         this.clearOneShotReadDir(dirName);
-        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName.id)
       } else {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName);
@@ -2040,7 +2341,7 @@ mutable class Context private {
     this.!parallelFilters = ctx.parallelFilters;
     invariant(this.dependencyMode == ctx.dependencyMode);
     this.!toPurge = ctx.toPurge;
-    this.!dirs = ctx.dirs;
+    this.!dirs = ctx.dirs.withFreshDirSeqFloor(this.dirs.nextFreshDirSeq);
     this.!reads = ctx.reads;
     this.!time = ctx.time;
     this.!tick = ctx.tick;
@@ -2184,7 +2485,7 @@ mutable class Context private {
   // depsWithPending), so pending reads behave exactly as recorded ones.
   mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
     if (this.oneShot) {
-      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      for (path in reads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     if (reads.isEmpty()) return void;
@@ -2238,15 +2539,12 @@ mutable class Context private {
     mutable Vector<DirName>,
   > {
     this.flushDeps();
-    dirAlias = mutable UnorderedMap<DirName, DirName>[];
-    for (dir in this.listDirs()) {
-      dn = dir.getDirName();
-      dirAlias.set(dn.tag(), dn);
-      dirAlias.set(dn.size(), dn);
-      dirAlias.set(dn.files(), dn);
-      dirAlias.set(dn.filters(), dn);
-    };
-    this.deps.dynamicReadersByTarget(dirAlias)
+    this.deps.dynamicReadersByTarget(id ->
+      this.dirs.maybeGetById(id) match {
+      | Some(dir) -> dir.getDirName()
+      | None() -> DirName::fromId(id)
+      }
+    )
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.
@@ -2270,7 +2568,7 @@ mutable class Context private {
 
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
     if (this.oneShot) {
-      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      for (path in reads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     if (reads.isEmpty()) return void;
@@ -2278,9 +2576,7 @@ mutable class Context private {
       this.deferNewDeps(reader, reads.toArray());
       return void
     };
-    for (path in reads) {
-      this.!deps = this.deps.set(path, reader);
-    };
+    this.!deps = this.deps.setSorted(reads, reader);
   }
 
   // MInfo read arrays are sorted by logical Path order. Compare them once
@@ -2292,7 +2588,7 @@ mutable class Context private {
     newReads: SortedSet<Path>,
   ): void {
     if (this.oneShot) {
-      for (path in newReads) this.recordOneShotReadDir(path.dirName);
+      for (path in newReads) this.recordOneShotReadDirId(path.dirId());
       return void
     };
     this.flushDeps();
@@ -2304,28 +2600,7 @@ mutable class Context private {
       );
       return void
     };
-    oldIndex = 0;
-    for (path in newReads) {
-      while (
-        oldIndex < oldReads.size() &&
-        oldReads[oldIndex].compare(path) == LT()
-      ) {
-        this.!deps = this.deps.remove(oldReads[oldIndex], reader);
-        !oldIndex = oldIndex + 1
-      };
-      if (
-        oldIndex < oldReads.size() &&
-        oldReads[oldIndex].compare(path) == EQ()
-      ) {
-        !oldIndex = oldIndex + 1
-      } else {
-        this.!deps = this.deps.set(path, reader)
-      }
-    };
-    while (oldIndex < oldReads.size()) {
-      this.!deps = this.deps.remove(oldReads[oldIndex], reader);
-      !oldIndex = oldIndex + 1
-    }
+    this.!deps = this.deps.replaceSorted(oldReads, newReads, reader);
   }
 
   mutable fun importDeps(
@@ -2335,8 +2610,9 @@ mutable class Context private {
   ): void {
     this.flushDeps();
     for (path in reads) {
-      this.!deps = this.deps.importFilter(from.deps, path).set(path, reader);
+      this.!deps = this.deps.importFilter(from.deps, path);
     };
+    this.!deps = this.deps.setSorted(reads, reader);
   }
 
   mutable fun removeDeps(
@@ -2344,9 +2620,7 @@ mutable class Context private {
     reads: mutable Iterator<Path>,
   ): void {
     this.flushDeps();
-    for (path in reads) {
-      this.!deps = this.deps.remove(path, reader);
-    }
+    this.!deps = this.deps.removeMany(reads, reader);
   }
 
   /*****************************************************************************/
@@ -2358,7 +2632,7 @@ mutable class Context private {
    */
   /*****************************************************************************/
   readonly fun hasReadFilters(path: Path): Bool {
-    this.deps.filters.containsKey(path)
+    this.deps.hasFilters(path)
   }
 
   mutable fun invalidateReader(reader: ArrowKey): void {
@@ -2390,14 +2664,32 @@ mutable class Context private {
     !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
   }
 
+  mutable fun hasDirFilters(dirId: DirId): Bool {
+    if (this.oneShot) {
+      return false
+    };
+    this.flushDeps();
+    this.deps.hasDirFilters(dirId)
+  }
+
+  mutable fun hasDirReaders(dirId: DirId): Bool {
+    if (this.oneShot) {
+      return this.oneShotReadDirs.contains(dirId)
+    };
+    this.flushDeps();
+    this.deps.hasDirReaders(dirId)
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
   ): void {
     if (this.oneShot) {
-      if (this.oneShotReadDirs.contains(path.dirName)) {
+      if (this.oneShotReadDirs.contains(path.dirId())) {
         invariant_violation(
-          `SKStore one-shot write after untracked read on ${path.dirName}`,
+          `SKStore one-shot write after untracked read on ${this.describeDirId(
+            path.dirId(),
+          )}`,
         )
       };
       return void
@@ -2414,7 +2706,7 @@ mutable class Context private {
     };
 
     if (!this.deps.filters.isEmpty()) {
-      this.deps.filters.maybeGet(path).each(filters -> {
+      this.deps.maybeGetFilters(path).each(filters -> {
         updated = filters.map((_, bucket) ->
           bucket.map(filter -> {
             values = newValues.map(values -> values.map(filter.project));
@@ -2850,6 +3142,48 @@ mutable class Context private {
     this.time
   }
 
+  // Allocates a fresh DirId whose sequence counter is stored on Context and
+  // advances the runtime genSym floor, ensuring monotonicity across persisted
+  // reloads and forks on both SKIP64 and Wasm32.
+  mutable fun freshDirId(): DirId {
+    this.requireWritable();
+    seq = genSym(this.dirs.nextFreshDirSeq + 1);
+    this.!dirs = this.dirs.withFreshDirSeqFloor(seq);
+    DirId::freshCtxWithSeq(seq)
+  }
+
+  mutable fun createInput<K: Key, V: File>(
+    convKey: Key ~> K,
+    convValue: File ~> V,
+    content: Array<(K, V)> = Array[],
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K, V> {
+    dirName = DirName::fromId(this.freshDirId());
+    handle = this.mkdir(convKey, convValue, dirName, content);
+    if (label.isSome() || description.isSome()) {
+      this.setDirMeta(dirName, label, description)
+    };
+    handle
+  }
+
+  mutable fun createNamedInput<K: Key, V: File>(
+    convKey: Key ~> K,
+    convValue: File ~> V,
+    path: String,
+    content: Array<(K, V)> = Array[],
+    description: ?String = None(),
+    ignoreIfExists: Bool = false,
+  ): EHandle<K, V> {
+    dirName = DirName::create(path);
+    existed = this.unsafeMaybeGetDir(dirName).isSome();
+    handle = this.mkdir(convKey, convValue, dirName, content, ignoreIfExists);
+    if (!existed && description.isSome()) {
+      this.setDirMeta(dirName, Some(dirName.toString()), description)
+    };
+    handle
+  }
+
   mutable fun mkdir<K: Key, V: File>(
     convKey: Key ~> K,
     convValue: File ~> V,
@@ -2889,7 +3223,7 @@ mutable class Context private {
         // the delete could be called several time so the directory could exist
         throw DirAlreadyExists(dirName);
       } else if (ignoreIfExists) {
-        this.!newDirs = this.newDirs.add(dirName);
+        this.!newDirs = this.newDirs.set(dirName);
         return EHandle(convKey, convValue, dirName)
       };
       true
@@ -2952,8 +3286,21 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
+    dirName.canonicalPath() match {
+    | Some(newCanon) ->
+      this.dirs.maybeGetById(dirName.id).each(existing ->
+        existing.getDirName().canonicalPath().each(oldCanon ->
+          if (oldCanon != newCanon) {
+            invariant_violation(
+              `SKStore DirId collision between ${oldCanon} and ${newCanon}`,
+            )
+          }
+        )
+      )
+    | None() -> void
+    };
     if (this.oneShot) {
-      this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName)
+      this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName.id)
     };
     newDir = dir match {
     | lazy @ TLazyDir _ -> lazy.withDataRev(genSym(0))
@@ -3079,6 +3426,56 @@ mutable class Context private {
 
   readonly fun isFeedDirtyReset(feedName: DirName): Bool {
     this.dirtyFeedResets.contains(feedName)
+  }
+
+  mutable fun setDirMeta(
+    dirName: DirName,
+    label: ?String = None(),
+    description: ?String = None(),
+  ): void {
+    this.requireWritable();
+    this.!dirs = this.dirs.setMeta(
+      dirName.id.base(),
+      DirMeta(label, description),
+    );
+  }
+
+  readonly fun getDirMeta(dirName: DirName): ?DirMeta {
+    this.dirs.meta.maybeGet(dirName.id.base())
+  }
+
+  readonly fun resolveDirName(dirId: DirId): DirName {
+    baseId = dirId.base();
+    this.dirs.maybeGetById(baseId) match {
+    | Some(dir) ->
+      baseName = dir.getDirName();
+      dirId.role().toInt() match {
+      | 1 -> baseName.tag()
+      | 2 -> baseName.size()
+      | 3 -> baseName.files()
+      | 4 -> baseName.filters()
+      | _ -> baseName
+      }
+    | None() -> DirName::fromId(dirId)
+    }
+  }
+
+  readonly fun describeDirId(dirId: DirId): String {
+    this.describeDir(this.resolveDirName(dirId))
+  }
+
+  readonly fun describeDir(dirName: DirName): String {
+    this.dirs.meta.maybeGet(dirName.id.base()) match {
+    | Some(meta) ->
+      s = meta.toString();
+      suffix = dirName.id.roleSuffix();
+      if (!s.isEmpty()) {
+        if (suffix.isEmpty()) s else `${s}/${suffix}`
+      } else {
+        dirName.toString()
+      }
+    | None() -> dirName.toString()
+    }
   }
 
   readonly fun maybeGetMount(mountName: DirName): ?MountInfo {
@@ -3531,7 +3928,7 @@ mutable class Context private {
   }
 
   private readonly fun checkNotReleasedInOneShot(dirName: DirName): void {
-    if (this.oneShot && this.oneShotReleasedDirs.contains(dirName)) {
+    if (this.oneShot && this.oneShotReleasedDirs.contains(dirName.id)) {
       invariant_violation(
         `SKStore one-shot read of released directory ${dirName}`,
       )
@@ -3573,7 +3970,7 @@ mutable class Context private {
     };
     ParallelSnapshot(
       dirName ~> {
-        if (oneShot && releasedDirs.contains(dirName)) {
+        if (oneShot && releasedDirs.contains(dirName.id)) {
           invariant_violation(
             `SKStore one-shot read of released directory ${dirName}`,
           )
@@ -3592,6 +3989,10 @@ mutable class Context private {
 
   readonly fun unsafeMaybeGetDir<T: File>(dirName: DirName): ?Dir {
     this.dirs.maybeGet(dirName);
+  }
+
+  readonly fun unsafeMaybeGetDirById(dirId: DirId): ?Dir {
+    this.dirs.maybeGetById(dirId);
   }
 
   readonly fun unsafeGetDir(dirName: DirName): Dir {
@@ -3749,6 +4150,7 @@ mutable class Context private {
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
       this.!mounts = this.mounts.remove(dirName);
+      this.!dirs = this.dirs.removeMeta(dirName.id);
       wasLazyMount = this.lazyMounts.containsKey(dirName);
       this.!lazyMounts = this.lazyMounts.remove(dirName);
       this.markDataMutated();
@@ -3756,7 +4158,7 @@ mutable class Context private {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
         this.clearOneShotReadDir(dirName);
-        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName.id)
       } else {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName)
@@ -3792,11 +4194,13 @@ mutable class Context private {
   mutable fun addRead(path: Path): void {
     if (this.oneShot) {
       if (this.parallelReadOnly || this.currentArrow().isSome()) {
-        this.recordOneShotReadDir(path.dirName)
+        this.recordOneShotReadDirId(path.dirId())
       };
       return void
     };
-    if (!this.reads.contains(path)) {
+    if (this.reads.isEmpty()) {
+      this.!reads = SortedSet[this.canonicalPath(path)]
+    } else if (!this.reads.contains(path)) {
       this.!reads = this.reads.set(this.canonicalPath(path));
     };
   }
@@ -3896,7 +4300,7 @@ mutable class Context private {
     DirName,
     (Int, Int, Int),
   > {
-    this.depsWithPending().retentionCounts()
+    this.depsWithPending().retentionCounts(id -> this.resolveDirName(id))
   }
 
   readonly fun dumpPersistentBreakdown(): void {
@@ -3917,7 +4321,13 @@ mutable class Context private {
   }
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
-    acc = this.dirs.getChangesAfter(start);
+    deletedById = mutable UnorderedMap<DirId, DirName>[];
+    for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
+      for (dn in names) deletedById.set(dn.id, dn)
+    };
+    acc = this.dirs.getChangesAfter(start, id ->
+      deletedById.maybeGet(id).default(DirName::fromId(id))
+    );
     for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
       !acc = acc.union(names)
     };
@@ -3975,17 +4385,40 @@ fun checkForkPostponables(
 // @cpp_extern("SKIP_print_backtrace")
 // native fun printBacktrace(): void;
 
-private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
+private class Dirs{
+  private state: DMap<DirId, Dir> = DMap::empty(),
+  meta: SortedMap<DirId, DirMeta> = SortedMap[],
+  nextFreshDirSeq: Int = 0,
+} {
+  fun setMeta(id: DirId, value: DirMeta): this {
+    !this.meta = this.meta.set(id, value);
+    this
+  }
+  fun removeMeta(id: DirId): this {
+    if (this.meta.containsKey(id)) {
+      !this.meta = this.meta.remove(id)
+    };
+    this
+  }
+  fun withFreshDirSeqFloor(seq: Int): this {
+    if (seq > this.nextFreshDirSeq) {
+      !this.nextFreshDirSeq = seq
+    };
+    this
+  }
   fun set<T: File>(tick: Tick, key: DirName, value: Dir): this {
-    !this.state = this.state.set(tick, key, value);
+    !this.state = this.state.set(tick, key.id, value);
     this
   }
   fun remove(key: DirName): this {
-    !this.state = this.state.remove(key);
+    !this.state = this.state.remove(key.id);
     this
   }
   fun maybeGet(key: DirName): ?Dir {
-    this.state.maybeGet(key)
+    this.state.maybeGet(key.id)
+  }
+  fun maybeGetById(id: DirId): ?Dir {
+    this.state.maybeGet(id)
   }
   fun get(key: DirName): Dir {
     this.maybeGet(key) match {
@@ -3998,8 +4431,18 @@ private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
   fun values(): mutable Iterator<Dir> {
     this.state.values()
   }
-  fun getChangesAfter(start: Tick): SortedSet<DirName> {
-    this.state.getChangesAfter(start)
+  fun getChangesAfter(
+    start: Tick,
+    resolveMissing: DirId -> DirName = id -> DirName::fromId(id),
+  ): SortedSet<DirName> {
+    acc = SortedSet<DirName>[];
+    for (id in this.state.getChangesAfter(start)) {
+      this.state.maybeGet(id) match {
+      | Some(dir) -> !acc = acc.set(dir.getDirName())
+      | None() -> !acc = acc.set(resolveMissing(id))
+      }
+    };
+    acc
   }
 }
 

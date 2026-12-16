@@ -1116,33 +1116,41 @@ base class EagerDir protected {
     if (changedKeys.isEmpty() && !isReset && oldTotalSize == this.totalSize) {
       return this
     };
-    if (isReset) {
+    dirId = this.dirName.id;
+    if (isReset && context.hasDirReaders(dirId.tag())) {
       context.updateDirtyReaders(Path::dirTag(this.dirName));
     };
-    if (oldTotalSize != this.totalSize) {
+    if (oldTotalSize != this.totalSize && context.hasDirReaders(dirId.size())) {
       context.updateDirtyReaders(Path::sizeTag(this.dirName));
       if ((oldTotalSize == 0) != (this.totalSize == 0)) {
         context.updateDirtyReaders(Path::isEmptyTag(this.dirName));
       }
     };
-    if (!changedKeys.isEmpty() || isReset) {
+    if (
+      (!changedKeys.isEmpty() || isReset) &&
+      context.hasDirReaders(dirId.files())
+    ) {
       context.updateDirtyReaders(Path::filesTag(this.dirName));
     };
     parentTime = this.getTime();
     childDirs = SortedSet[];
     scheduled = false;
+    hasFilters = context.hasDirFilters(dirId);
+    checkReaders = context.hasDirReaders(dirId) || hasFilters;
     for (k in changedKeys) {
       context.addDirty(this.typed(), k);
       if (!this.feeds.isEmpty()) {
         context.markFeedsDirty(this.feeds, k);
       };
-      path = Path::create(this.dirName, k);
-      projectedValues = if (context.hasReadFilters(path)) {
-        Some(this.getArrayRaw(k))
-      } else {
-        None()
+      if (checkReaders) {
+        path = Path::create(this.dirName, k);
+        projectedValues = if (hasFilters && context.hasReadFilters(path)) {
+          Some(this.getArrayRaw(k))
+        } else {
+          None()
+        };
+        context.updateDirtyReaders(path, projectedValues);
       };
-      context.updateDirtyReaders(path, projectedValues);
       for (childName in this.slices.get(k)) {
         context.unsafeMaybeGetEagerDir(childName) match {
         | None() -> continue
@@ -1234,14 +1242,19 @@ base class EagerDir protected {
         next.typed(),
         SortedSet::createFromSortedDistinct(sortedKeys),
       );
-      if (context.hasAnyReaders()) {
+      dirId = this.dirName.id;
+      if (context.hasDirReaders(dirId) || context.hasDirFilters(dirId)) {
         for (k in sortedKeys) {
           context.updateDirtyReaders(Path::create(this.dirName, k))
         }
       };
-      context.updateDirtyReaders(Path::sizeTag(this.dirName));
-      context.updateDirtyReaders(Path::isEmptyTag(this.dirName));
-      context.updateDirtyReaders(Path::filesTag(this.dirName));
+      if (context.hasDirReaders(dirId.size())) {
+        context.updateDirtyReaders(Path::sizeTag(this.dirName));
+        context.updateDirtyReaders(Path::isEmptyTag(this.dirName));
+      };
+      if (context.hasDirReaders(dirId.files())) {
+        context.updateDirtyReaders(Path::filesTag(this.dirName));
+      };
       parentTime = this.getTime();
       for (childName in this.childDirs) {
         context.unsafeMaybeGetEagerDir(childName).each(childDir ->
@@ -3307,9 +3320,8 @@ base class EagerDir protected {
     if (!this.feeds.isEmpty()) {
       context.markFeedsDirty(this.feeds, k);
     };
-    path = Path::create(this.dirName, k);
-
-    if (this.totalSize != totalSize) {
+    dirId = this.dirName.id;
+    if (this.totalSize != totalSize && context.hasDirReaders(dirId.size())) {
       sizePath = Path::sizeTag(this.dirName);
       context.updateDirtyReaders(sizePath);
       if ((this.totalSize == 0) != (totalSize == 0)) {
@@ -3317,17 +3329,23 @@ base class EagerDir protected {
       }
     };
 
-    filesPath = Path::filesTag(this.dirName);
-    context.updateDirtyReaders(filesPath);
+    if (context.hasDirReaders(dirId.files())) {
+      filesPath = Path::filesTag(this.dirName);
+      context.updateDirtyReaders(filesPath);
+    };
 
     !this = this with {totalSize, reducer};
 
-    projectedValues = if (context.hasReadFilters(path)) {
-      Some(this.getArrayRaw(k))
-    } else {
-      None()
+    hasFilters = context.hasDirFilters(dirId);
+    if (context.hasDirReaders(dirId) || hasFilters) {
+      path = Path::create(this.dirName, k);
+      projectedValues = if (hasFilters && context.hasReadFilters(path)) {
+        Some(this.getArrayRaw(k))
+      } else {
+        None()
+      };
+      context.updateDirtyReaders(path, projectedValues);
     };
-    context.updateDirtyReaders(path, projectedValues);
 
     parentTime = this.getTime();
     childDirs = SortedSet[];
