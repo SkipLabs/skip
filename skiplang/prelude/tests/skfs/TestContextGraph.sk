@@ -5246,4 +5246,94 @@ fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
 }
 
 
+@test
+fun testContextGraphCloneAutoRebasePreservesLocalInputs(): void {
+  inDir = SKStore.DirName::create("/cg_clone_rebase_in/");
+  outDir = SKStore.DirName::create("/cg_clone_rebase_out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  g = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  g.addStageFun{
+    id => "host",
+    build => (gc, _) ~> {
+      src = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+      _ = gc.map(
+        src,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+      )
+    },
+  };
+  g.addClonedStage{
+    id => "wasm",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "host",
+      rebaseAfterCommonEdits => 2,
+    },
+  };
+
+  // Initial run: host has IID(1)=10, IID(3)=99; wasm adds local IID(2)=32 and deletes IID(3).
+  r1 = g.run{
+    inputs => Map[
+      "host" => tx ~> {
+        tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10));
+        tx.set(inHdl, SKStore.IID(3), SKStore.IntFile(99))
+      },
+      "wasm" => tx ~> {
+        tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32));
+        tx.remove(inHdl, SKStore.IID(3))
+      },
+    ],
+  };
+  T.expectTrue(r1.stage("wasm").cloned);
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    20,
+  );
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(2)).value),
+    64,
+  );
+  T.expectTrue(
+    g.read("wasm", ctx -> outHdl.unsafeMaybeGet(ctx, SKStore.IID(3)).isNone()),
+  );
+
+  // Edit host twice to exceed rebaseAfterCommonEdits=2.
+  _ = g.run{
+    targets => Some(Array["host"]),
+    inputs => Map[
+      "host" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(11)),
+    ],
+  };
+  _ = g.run{
+    targets => Some(Array["host"]),
+    inputs => Map[
+      "host" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(12)),
+    ],
+  };
+
+  // Auto-rebase wasm with NO input writer: shared IID(1) updates from host,
+  // while wasm's local IID(2)=32 and local deletion of IID(3) are preserved.
+  rRebase = g.run{targets => Some(Array["wasm"])};
+  T.expectTrue(rRebase.stage("wasm").rebased);
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    24,
+    "rebased clone must pick up updated shared input from sourceStage",
+  );
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(2)).value),
+    64,
+    "rebased clone must preserve prior local input values",
+  );
+  T.expectTrue(
+    g.read("wasm", ctx -> outHdl.unsafeMaybeGet(ctx, SKStore.IID(3)).isNone()),
+    "rebased clone must preserve prior local input deletions",
+  )
+}
+
+
 module end;

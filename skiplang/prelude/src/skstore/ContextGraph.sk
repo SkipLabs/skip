@@ -678,6 +678,156 @@ private class StageWaveTask(
   freshLineageGen: Int,
 )
 
+private const kCloneOverridesDirName: DirName = DirName::create(
+  "/__cg_clone_overrides__/",
+);
+
+private class CloneOverrideKeysFile(
+  dirName: DirName,
+  keys: SortedSet<Key>,
+) extends File
+
+private fun cloneOverridesHandle(): EHandle<SID, CloneOverrideKeysFile> {
+  EHandle(SID::keyType, CloneOverrideKeysFile::type, kCloneOverridesDirName)
+}
+
+private fun ensureCloneOverridesDir(
+  ctx: mutable Context,
+): EHandle<SID, CloneOverrideKeysFile> {
+  ctx.unsafeMaybeGetEagerDir(kCloneOverridesDirName) match {
+  | Some _ -> cloneOverridesHandle()
+  | None() ->
+    ctx.mkdir(SID::keyType, CloneOverrideKeysFile::type, kCloneOverridesDirName)
+  }
+}
+
+private fun declaredMountSet(deps: Array<StageMountDep>): SortedSet<DirName> {
+  acc = SortedSet<DirName>[];
+  for (dep in deps) {
+    !acc = acc.set(dep.localMountName())
+  };
+  acc
+}
+
+private fun clearCloneOverridesDir(ctx: mutable Context): void {
+  ctx.unsafeMaybeGetEagerDir(kCloneOverridesDirName).each(ovDir -> {
+    ovHdl = cloneOverridesHandle();
+    for (rawKey in ovDir.keys()) {
+      ovHdl.writeArray(ctx, SID::keyType(rawKey), Array[])
+    }
+  })
+}
+
+private fun replayCloneLocalOverrides(
+  ctx: mutable Context,
+  existingSnap: Context,
+  deps: Array<StageMountDep>,
+): void {
+  // Drop any inherited override tracking from `peerSnap` before restoring
+  // this clone's own local input overrides from `existingSnap`.
+  clearCloneOverridesDir(ctx);
+  existingSnap.unsafeMaybeGetEagerDir(kCloneOverridesDirName) match {
+  | None() -> void
+  | Some(ovDir) ->
+    mounted = declaredMountSet(deps);
+    dstOv = ensureCloneOverridesDir(ctx);
+    for (rawKey in ovDir.keys()) {
+      files = ovDir.getArrayRaw(rawKey);
+      if (files.isEmpty()) continue;
+      entry = CloneOverrideKeysFile::type(files[0]);
+      if (mounted.contains(entry.dirName)) continue;
+      (
+        existingSnap.unsafeMaybeGetDir(entry.dirName),
+        ctx.unsafeMaybeGetDir(entry.dirName),
+      ) match {
+      | (
+        Some(srcDir @ EagerDir _),
+        Some(dstDir @ EagerDir _),
+      ) if (dstDir.input) ->
+        dstDir.writeArrayMany(
+          ctx,
+          entry.keys.iterator().map(k -> (k, srcDir.getArrayRaw(k))),
+        );
+        dstOv.writeArray(ctx, SID::keyType(rawKey), Array[entry])
+      | _ -> void
+      }
+    }
+  }
+}
+
+private fun recordCloneLocalOverrides(
+  ctx: mutable Context,
+  deps: Array<StageMountDep>,
+  tx: mutable TxContext,
+  preInputSnap: Context,
+): Bool {
+  mounted = declaredMountSet(deps);
+  touchedByDir = mutable Map<DirName, SortedSet<Key>>[];
+
+  for ((dirName, keys) in tx.drainTouchedKeys()) {
+    if (mounted.contains(dirName) || dirName == kCloneOverridesDirName) {
+      continue
+    };
+    cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+    for (k in keys) {
+      !cur = cur.set(k)
+    };
+    touchedByDir.set(dirName, cur)
+  };
+
+  // Also capture input-dir mutations performed via `tx.unsafeContext()` by
+  // diffing against the O(1) pre-input snapshot.
+  since = Tick(preInputSnap.getTick().value - 1);
+  for (dirName in ctx.getDirsChangesAfter(since)) {
+    if (mounted.contains(dirName) || dirName == kCloneOverridesDirName) {
+      continue
+    };
+    (
+      preInputSnap.unsafeMaybeGetDir(dirName),
+      ctx.unsafeMaybeGetDir(dirName),
+    ) match {
+    | (Some(preDir @ EagerDir _), Some(curDir @ EagerDir _)) ->
+      if (curDir.input && !Runtime.phys_eq(preDir, curDir)) {
+        for (k in curDir.data.getChangesAfter(since)) {
+          if (native_eq(preDir.getArrayRaw(k), curDir.getArrayRaw(k)) != 0) {
+            cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+            touchedByDir.set(dirName, cur.set(k))
+          }
+        }
+      }
+    | (_, Some(curDir @ EagerDir _)) if (curDir.input) ->
+      cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+      for (k in curDir.keys()) {
+        !cur = cur.set(k)
+      };
+      if (!cur.isEmpty()) {
+        touchedByDir.set(dirName, cur)
+      }
+    | _ -> void
+    }
+  };
+
+  if (touchedByDir.isEmpty()) return false;
+  ovHdl = ensureCloneOverridesDir(ctx);
+  addedAny = false;
+  for (dirName => newKeys in touchedByDir) {
+    sid = SID(dirName.toString());
+    merged = ovHdl.unsafeMaybeGet(ctx, sid) match {
+    | Some(prev) -> prev.keys.union(newKeys)
+    | None() -> newKeys
+    };
+    changed = ovHdl.unsafeMaybeGet(ctx, sid) match {
+    | Some(prev) -> merged.size() != prev.keys.size()
+    | None() -> true
+    };
+    if (changed) {
+      ovHdl.writeArray(ctx, sid, Array[CloneOverrideKeysFile(dirName, merged)]);
+      !addedAny = true
+    }
+  };
+  addedAny
+}
+
 private fun executeStageTask(
   task: StageWaveTask,
 ): (Context, StageRunStats, SysStageStateFile, Array<() ~> void>) {
@@ -709,10 +859,17 @@ private fun executeStageTask(
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, true)
     };
+    task.existingOpt match {
+    | Some(existingSnap) ->
+      replayCloneLocalOverrides(ctx, existingSnap, spec.deps)
+    | None() -> clearCloneOverridesDir(ctx)
+    };
     onCommit = task.inputWriterOpt match {
     | Some(fn) ->
+      preInputSnap = ctx.clone();
       tx = TxContext::create(ctx);
       fn(tx);
+      _ = recordCloneLocalOverrides(ctx, spec.deps, tx, preInputSnap);
       tx.drainOnCommit()
     | None() -> Array[]
     };
@@ -930,10 +1087,18 @@ private fun executeStageTask(
     onCommit = task.inputWriterOpt match {
     | Some(fn) ->
       preInputSeq = ctx.getMutationSeq();
+      preInputSnapOpt = if (spec.clonePolicy.isSome()) {
+        Some(ctx.clone())
+      } else {
+        None()
+      };
       tx = TxContext::create(ctx);
       fn(tx);
       if (ctx.getMutationSeq() != preInputSeq) {
-        !dirty = true
+        !dirty = true;
+        preInputSnapOpt.each(preInputSnap -> {
+          _ = recordCloneLocalOverrides(ctx, spec.deps, tx, preInputSnap)
+        })
       };
       tx.drainOnCommit()
     | None() -> Array[]
