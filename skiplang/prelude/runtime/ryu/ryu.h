@@ -46,6 +46,7 @@ extern "C" {
 #define RYU_D2EXP_BUFFER_SIZE(precision) ((size_t) (precision) + RYU_D2EXP_BASE_SIZE)
 
 int d2s_buffered_n(double f, char* result);
+int d2s_skip_buffered_n(double f, char* result);
 void d2s_buffered(double f, char* result);
 char* d2s(double f);
 

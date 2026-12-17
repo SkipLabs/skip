@@ -30,8 +30,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #ifdef SKIP32
-// WASM: no libc. memcpy is a compiler builtin; assert is a no-op.
+// WASM: no libc. memcpy/memmove are compiler builtins; assert is a no-op.
 void* memcpy(void*, const void*, unsigned long);
+void* memmove(void*, const void*, unsigned long);
 #define assert(x) ((void) 0)
 #else
 #include <assert.h>
@@ -499,6 +500,187 @@ int d2s_buffered_n(double f, char* result) {
   }
 
   return to_chars(v, ieeeSign, result);
+}
+
+static inline void write_digits(uint64_t output, const uint32_t olength, char* const dst) {
+  uint32_t i = 0;
+  if ((output >> 32) != 0) {
+    const uint64_t q = div1e8(output);
+    uint32_t output2 = ((uint32_t) output) - 100000000u * ((uint32_t) q);
+    output = q;
+
+    const uint32_t c = output2 % 10000;
+    output2 /= 10000;
+    const uint32_t d = output2 % 10000;
+    const uint32_t c0 = (c % 100) << 1;
+    const uint32_t c1 = (c / 100) << 1;
+    const uint32_t d0 = (d % 100) << 1;
+    const uint32_t d1 = (d / 100) << 1;
+    memcpy(dst + olength - 2, DIGIT_TABLE + c0, 2);
+    memcpy(dst + olength - 4, DIGIT_TABLE + c1, 2);
+    memcpy(dst + olength - 6, DIGIT_TABLE + d0, 2);
+    memcpy(dst + olength - 8, DIGIT_TABLE + d1, 2);
+    i += 8;
+  }
+  uint32_t output2 = (uint32_t) output;
+  while (output2 >= 10000) {
+#ifdef __clang__ // https://bugs.llvm.org/show_bug.cgi?id=38217
+    const uint32_t c = output2 - 10000 * (output2 / 10000);
+#else
+    const uint32_t c = output2 % 10000;
+#endif
+    output2 /= 10000;
+    const uint32_t c0 = (c % 100) << 1;
+    const uint32_t c1 = (c / 100) << 1;
+    memcpy(dst + olength - i - 2, DIGIT_TABLE + c0, 2);
+    memcpy(dst + olength - i - 4, DIGIT_TABLE + c1, 2);
+    i += 4;
+  }
+  if (output2 >= 100) {
+    const uint32_t c = (output2 % 100) << 1;
+    output2 /= 100;
+    memcpy(dst + olength - i - 2, DIGIT_TABLE + c, 2);
+  }
+  if (output2 >= 10) {
+    const uint32_t c = output2 << 1;
+    memcpy(dst, DIGIT_TABLE + c, 2);
+  } else {
+    dst[0] = (char) ('0' + output2);
+  }
+}
+
+// Format a double directly in Skip's Float.toString conventions without going
+// through Ryu's scientific ASCII intermediate buffer:
+//   - Special values: "nan" (sign dropped), "inf", "-inf", "0.0", "-0.0"
+//   - Fixed notation for decimal exponents in [-4, 14] (".0" for integers)
+//   - Scientific notation otherwise, with e+N, e-0N, or e-NN exponents.
+// Writes at most 24 bytes (fits in RYU_D2S_BUFFER_SIZE) and returns the length.
+int d2s_skip_buffered_n(double f, char* result) {
+  const uint64_t bits = double_to_bits(f);
+  const bool ieeeSign = ((bits >> (DOUBLE_MANTISSA_BITS + DOUBLE_EXPONENT_BITS)) & 1) != 0;
+  const uint64_t ieeeMantissa = bits & ((1ull << DOUBLE_MANTISSA_BITS) - 1);
+  const uint32_t ieeeExponent = (uint32_t) ((bits >> DOUBLE_MANTISSA_BITS) & ((1u << DOUBLE_EXPONENT_BITS) - 1));
+
+  if (RYU_UNLIKELY(ieeeExponent == ((1u << DOUBLE_EXPONENT_BITS) - 1u))) {
+    if (ieeeMantissa != 0) {
+      memcpy(result, "nan", 3);
+      return 3;
+    }
+    if (ieeeSign) {
+      memcpy(result, "-inf", 4);
+      return 4;
+    }
+    memcpy(result, "inf", 3);
+    return 3;
+  }
+  if (RYU_UNLIKELY(ieeeExponent == 0 && ieeeMantissa == 0)) {
+    if (ieeeSign) {
+      memcpy(result, "-0.0", 4);
+      return 4;
+    }
+    memcpy(result, "0.0", 3);
+    return 3;
+  }
+
+  int index = 0;
+  if (ieeeSign) {
+    result[index++] = '-';
+  }
+
+  floating_decimal_64 v;
+  const bool isSmallInt = d2d_small_int(ieeeMantissa, ieeeExponent, &v);
+  if (isSmallInt) {
+    // Small integers in [1, 10^15) are always fixed notation "<digits>.0":
+    // emit directly without stripping and re-appending trailing zeros.
+    if (v.mantissa < 1000000000000000ull) {
+      const uint32_t olength = decimalLength17(v.mantissa);
+      write_digits(v.mantissa, olength, result + index);
+      index += (int) olength;
+      result[index++] = '.';
+      result[index++] = '0';
+      return index;
+    }
+    for (;;) {
+      const uint64_t q = div10(v.mantissa);
+      const uint32_t r = ((uint32_t) v.mantissa) - 10 * ((uint32_t) q);
+      if (r != 0) {
+        break;
+      }
+      v.mantissa = q;
+      ++v.exponent;
+    }
+  } else {
+    v = d2d(ieeeMantissa, ieeeExponent);
+  }
+
+  const uint32_t olength = decimalLength17(v.mantissa);
+  const int32_t exp = v.exponent + (int32_t) olength - 1;
+
+  if (exp >= -4 && exp <= 14) {
+    if (exp < 0) {
+      result[index++] = '0';
+      result[index++] = '.';
+      for (int32_t z = -exp - 1; z > 0; z--) {
+        result[index++] = '0';
+      }
+      write_digits(v.mantissa, olength, result + index);
+      return index + (int) olength;
+    }
+    if (exp + 1 >= (int32_t) olength) {
+      write_digits(v.mantissa, olength, result + index);
+      index += (int) olength;
+      for (int32_t z = exp + 1 - (int32_t) olength; z > 0; z--) {
+        result[index++] = '0';
+      }
+      result[index++] = '.';
+      result[index++] = '0';
+      return index;
+    }
+    write_digits(v.mantissa, olength, result + index + 1);
+    memmove(result + index, result + index + 1, (size_t) (exp + 1));
+    result[index + exp + 1] = '.';
+    return index + (int) olength + 1;
+  }
+
+  if (olength == 1) {
+    result[index++] = (char) ('0' + v.mantissa);
+    result[index++] = '.';
+    result[index++] = '0';
+  } else {
+    write_digits(v.mantissa, olength, result + index + 1);
+    result[index] = result[index + 1];
+    result[index + 1] = '.';
+    index += (int) olength + 1;
+  }
+
+  result[index++] = 'e';
+  if (exp < 0) {
+    result[index++] = '-';
+    const int32_t e = -exp;
+    if (e >= 100) {
+      const int32_t c = e % 10;
+      memcpy(result + index, DIGIT_TABLE + 2 * (e / 10), 2);
+      result[index + 2] = (char) ('0' + c);
+      index += 3;
+    } else {
+      memcpy(result + index, DIGIT_TABLE + 2 * e, 2);
+      index += 2;
+    }
+  } else {
+    result[index++] = '+';
+    if (exp >= 100) {
+      const int32_t c = exp % 10;
+      memcpy(result + index, DIGIT_TABLE + 2 * (exp / 10), 2);
+      result[index + 2] = (char) ('0' + c);
+      index += 3;
+    } else if (exp >= 10) {
+      memcpy(result + index, DIGIT_TABLE + 2 * exp, 2);
+      index += 2;
+    } else {
+      result[index++] = (char) ('0' + exp);
+    }
+  }
+  return index;
 }
 
 void d2s_buffered(double f, char* result) {

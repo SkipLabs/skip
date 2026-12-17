@@ -60,7 +60,7 @@ char* SKIP_floatToString(double f) {
   __builtin_trap();
 }
 
-int d2s_buffered_n(double f, char* result) {
+int d2s_skip_buffered_n(double f, char* result) {
   (void)f;
   (void)result;
   __builtin_trap();
