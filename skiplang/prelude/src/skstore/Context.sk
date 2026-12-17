@@ -20,13 +20,22 @@ open base class UPostponable extends Postponable {
 open base class FPostponable(created: Tick) extends Postponable {
   protected fun perform(context: Context): void;
 
-  // Optional unambiguous identity key (independent of creation tick) for
-  // deduplicating postponables across fork replay. Returns `None()` by default;
-  // when both `fork.postponables` and a replayed `merged.update()` produce
-  // unkeyed postponables, `DefaultForkSynchronizer` conservatively returns
-  // `Failure(ConcurrentFork())` to prevent duplicate execution.
+  // Optional unambiguous identity key (independent of creation tick) used to
+  // match a pre-replay fork directory's `optOnDelete` against the post-replay
+  // context (`matchesLive`). Returns `None()` by default.
   overridable fun dedupKey(): ?String {
     None()
+  }
+
+  // Returns true when `other` (attached to the same directory in a replayed
+  // context) represents the same live resource as `this`, so `this` must not
+  // be rolled back as orphaned during fork replay.
+  overridable fun matchesLive(other: FPostponable): Bool {
+    (this.dedupKey(), other.dedupKey()) match {
+    | (Some(k1), Some(k2)) -> k1 == k2
+    | (None(), None()) -> native_eq(this, other) == 0
+    | _ -> false
+    }
   }
 
   fun check(context: Context, forkStart: ?Tick): ?(() ~> void) {
@@ -1600,6 +1609,10 @@ mutable class Context private {
   > = SortedMap[],
   mutable canReuse: CanReuse = CRIfMatch(),
   private mutable arrowStack: List<(ArrowKey, TimeStack)> = List[],
+  private mutable watchedArrows: ?(
+    SortedSet<ArrowKey>,
+    SortedSet<ArrowKey>,
+  ) = None(),
   private mutable lazyGets: SortedMap<DirName, KeySet> = SortedMap[],
   private mutable lazyGetsQueue: Queue<SortedMap<DirName, KeySet>> = Queue[],
   private mutable lazyGetsRefCount: SortedMap<
@@ -2656,6 +2669,27 @@ mutable class Context private {
 
   mutable fun enter(arrow: ArrowKey, timeStack: TimeStack): void {
     this.!arrowStack = List.Cons((arrow, timeStack), this.arrowStack);
+    this.watchedArrows match {
+    | Some((watchSet, hitSet)) if (watchSet.contains(arrow)) ->
+      this.!watchedArrows = Some((watchSet, hitSet.set(arrow)))
+    | _ -> void
+    }
+  }
+
+  mutable fun setWatchedArrows(watchSet: SortedSet<ArrowKey>): void {
+    this.!watchedArrows = Some((watchSet, SortedSet[]))
+  }
+
+  mutable fun takeWatchedArrows(): SortedSet<ArrowKey> {
+    res = this.watchedArrows.map(p -> p.i1).default(SortedSet[]);
+    this.!watchedArrows = None();
+    res
+  }
+
+  mutable fun ensureTickAfter(minTick: Tick): void {
+    if (this.tick <= minTick) {
+      this.!tick = minTick.next()
+    }
   }
 
   mutable fun leave(arrow: ArrowKey): void {
@@ -4645,14 +4679,92 @@ mutable class Context private {
     this.!toPurge = SortedSet[];
   }
 
-  fun rollback(from: Tick): Vector<() ~> void> {
+  fun rollback(
+    from: Tick,
+    survivingOpt: ?Context = None(),
+  ): Vector<() ~> void> {
+    target = survivingOpt.default(Context::create{});
     v = mutable Vector[];
     this.dirs.values().each(dir ->
       dir match {
       | eager @ EagerDir _ ->
         eager.optOnDelete.each(d ->
           d match {
-          | p @ FPostponable _ -> p.check(this, Some(from)).each(v.push)
+          | p @ FPostponable _ -> p.check(target, Some(from)).each(v.push)
+          | _ -> void
+          }
+        )
+      | _ -> void
+      }
+    );
+    unsafe_chill_trust_me(v)
+  }
+
+  // Collects `optOnDelete` callbacks for directories created in this context
+  // (`created >= from`) whose `optOnDelete` is not live in either `survivingA`
+  // or `survivingB` (used when rolling back a rejected replay without closing
+  // resources still owned by `origin` or the surviving `fork`).
+  fun rollbackNewlyAllocated(
+    from: Tick,
+    survivingA: Context,
+    survivingB: Context,
+  ): Vector<() ~> void> {
+    hasMatchingLive = (ctx: Context, dirName: DirName, p: FPostponable) ->
+      ctx.unsafeMaybeGetEagerDir(dirName) match {
+      | Some(existingDir) ->
+        existingDir.optOnDelete match {
+        | Some(ep @ FPostponable _) -> p.matchesLive(ep)
+        | _ -> false
+        }
+      | None() -> false
+      };
+    v = mutable Vector[];
+    this.dirs.values().each(dir ->
+      dir match {
+      | eager @ EagerDir _ if (eager.created >= from) ->
+        eager.optOnDelete.each(d ->
+          d match {
+          | p @ FPostponable _ ->
+            if (
+              !hasMatchingLive(survivingA, eager.dirName, p) &&
+              !hasMatchingLive(survivingB, eager.dirName, p)
+            ) {
+              p.check(survivingA, Some(from)).each(v.push)
+            }
+          | _ -> void
+          }
+        )
+      | _ -> void
+      }
+    );
+    unsafe_chill_trust_me(v)
+  }
+
+  // Collects `optOnDelete` callbacks for directories created in this pre-replay
+  // fork (`created >= from`) that did not survive with a matching `optOnDelete`
+  // into `target` after fork replay.
+  fun rollbackOrphanedOnReplay(
+    from: Tick,
+    target: Context,
+  ): Vector<() ~> void> {
+    v = mutable Vector[];
+    this.dirs.values().each(dir ->
+      dir match {
+      | eager @ EagerDir _ if (eager.created >= from) ->
+        eager.optOnDelete.each(d ->
+          d match {
+          | p @ FPostponable _ ->
+            stillLive = target.unsafeMaybeGetEagerDir(eager.dirName) match {
+            | Some(targetDir) ->
+              targetDir.optOnDelete match {
+              | Some(tp @ FPostponable _) -> p.matchesLive(tp)
+              | _ -> false
+              }
+            | None() -> false
+            };
+            if (!stillLive) {
+              p.check(target, Some(from)).each(v.push)
+            }
           | _ -> void
           }
         )
@@ -4951,7 +5063,7 @@ class Contexts(
     context: Context,
     postponables: Queue<FPostponable> = Queue[],
   ): ContextsWithActions {
-    startTick = optName.map(f -> this.forks[f].from);
+    startTick = optName.map(f -> this.forks[f].update);
     (!context, cpostponables) = context.clearForkPostponables();
     todo = mutable Vector[];
     remaining = checkForkPostponables(context, todo, startTick, postponables);
@@ -4994,11 +5106,17 @@ class Contexts(
     }
   }
 
-  fun update(name: String, context: Context, tick: Tick): Contexts {
+  fun update(
+    name: String,
+    context: Context,
+    tick: Tick,
+    postponables: ?Queue<FPostponable> = None(),
+  ): Contexts {
     fork = this.forks[name];
     invariant(tick >= fork.from, "Fork update tick cannot precede fork.from");
     !fork.context = context;
     !fork.update = tick;
+    postponables.each(p -> !fork.postponables = p);
     !fork.baseMeta = Some(context.forkMetaBaseline());
     !this.forks = this.forks.set(name, fork);
     this
@@ -6560,6 +6678,25 @@ fun forkNoGc(
 
 open base class ForkSynchronizer {
   fun sync(origin: Context, fork: Fork): Result<Context, .Exception>;
+
+  // Like `sync`, also returning any rollback actions for resources allocated
+  // during a rejected replay attempt so callers can run them outside
+  // `gGlobalLock()`.
+  overridable fun syncWithCleanup(
+    origin: Context,
+    fork: Fork,
+  ): (Result<Context, .Exception>, Vector<() ~> void>) {
+    (this.sync(origin, fork), Vector[])
+  }
+
+  // Whether `sync` replays the fork onto `origin` and emits the complete set
+  // of postponables for the resulting context (replacing the pre-replay
+  // `fork.postponables` and rolling back any orphaned pre-replay fork dirs).
+  // Custom synchronizers that do not regenerate deletion postponables keep the
+  // default `false` so `fork.postponables` are preserved.
+  overridable fun replacesForkPostponables(): Bool {
+    false
+  }
 }
 
 // Conflict resolution policy for `DefaultForkSynchronizer`.
@@ -6582,17 +6719,31 @@ class ForkConflict(dirName: DirName, key: Key) extends .Exception {
 class DefaultForkSynchronizer(
   conflictPolicy: ForkConflictPolicy = FCPReject(),
 ) extends ForkSynchronizer {
+  fun replacesForkPostponables(): Bool {
+    true
+  }
+
   fun sync(origin: Context, fork: Fork): Result<Context, .Exception> {
-    try {
-      this.syncImpl(origin, fork)
+    this.syncWithCleanup(origin, fork).i0
+  }
+
+  fun syncWithCleanup(
+    origin: Context,
+    fork: Fork,
+  ): (Result<Context, .Exception>, Vector<() ~> void>) {
+    cleanup = mutable Vector<() ~> void>[];
+    res = try {
+      this.syncImpl(origin, fork, cleanup)
     } catch {
     | exn -> Failure(exn)
-    }
+    };
+    (res, unsafe_chill_trust_me(cleanup))
   }
 
   private fun syncImpl(
     origin: Context,
     fork: Fork,
+    cleanupOut: mutable Vector<() ~> void>,
   ): Result<Context, .Exception> {
     since = fork.update;
     hasForkMetaChanges = fork.baseMeta match {
@@ -6607,25 +6758,23 @@ class DefaultForkSynchronizer(
       return Success(origin)
     };
     (originClean, origPostponables) = origin.clearForkPostponables();
+    originTick = originClean.getTick();
     merged = originClean.mclone();
     recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
-    deletedMapperDirs = mutable Vector<DirName>[];
+    deletedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
     changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
         // Directory deleted in the fork. Deletions of mapper-owned subdirs
-        // (`creator is Some _`) are recorded and verified absent after
-        // `merged.update()`; top-level / lazy dir deletions cannot be replayed.
+        // (`creator is Some _`) are recorded so `merged.update()` either
+        // deletes them again or re-runs their creator (legitimate reuse on
+        // the combined state); top-level / lazy dir deletions cannot be
+        // replayed.
         origin.unsafeMaybeGetDir(dirName) match {
-        | None() ->
-          if (
-            origin.hasDeletedDirAfter(dirName, since) &&
-            !fork.postponables.isEmpty()
-          ) {
-            return Failure(ConcurrentFork())
-          }
-        | Some(EagerDir{creator => Some _}) -> deletedMapperDirs.push(dirName)
+        | None() -> void
+        | Some(EagerDir{creator => Some(arrow)}) ->
+          deletedMapperDirs.push((dirName, arrow))
         | Some(_) -> return Failure(ConcurrentFork())
         }
       | Some(forkLazy @ LazyDir _) ->
@@ -6688,6 +6837,14 @@ class DefaultForkSynchronizer(
             origin.hasDeletedDirAfter(dirName, since)
           ) {
             return Failure(ConcurrentFork())
+          };
+          // A mapper-owned input subdir (`creator is Some _`) with no direct
+          // fork writes or new feeds is recreated freshly by `merged.update()`
+          // (with an up-to-date `created` / `optOnDelete` tick) if its creator
+          // still wants it on the combined state — or cleanly omitted (and
+          // rolled back as orphaned) if not.
+          if (forkDir.creator.isSome() && forkKeys.isEmpty() && !hasNewFeed) {
+            continue
           };
           time = merged.timeStamp();
           newDir = TEagerDir::create{
@@ -6793,7 +6950,21 @@ class DefaultForkSynchronizer(
         }
       }
     };
+    if (!deletedMapperDirs.isEmpty()) {
+      watchSet = SortedSet<ArrowKey>[];
+      for ((_, arrow) in deletedMapperDirs) {
+        !watchSet = watchSet.set(arrow)
+      };
+      merged.setWatchedArrows(watchSet)
+    };
     merged.update();
+    executedWatchedArrows = merged.takeWatchedArrows();
+    recordRejectedCleanup = () -> {
+      merged
+        .clone()
+        .rollbackNewlyAllocated(originTick, originClean, fork.context)
+        .each(cleanupOut.push)
+    };
     // Ensure every recreated mapper-owned dir was actually adopted by its
     // creator during `merged.update()`; otherwise reject instead of leaving
     // an orphaned directory behind.
@@ -6803,23 +6974,38 @@ class DefaultForkSynchronizer(
       | None() -> false
       };
       if (!adopted) {
+        recordRejectedCleanup();
         return Failure(ConcurrentFork())
       }
     };
-    // Ensure every deleted mapper-owned dir was actually deleted again by
-    // `merged.update()`; an explicit `removeDir` that did not invalidate its
-    // creator would otherwise be silently lost.
-    for (dirName in deletedMapperDirs) {
-      if (merged.unsafeMaybeGetDir(dirName).isSome()) {
-        return Failure(ConcurrentFork())
+    // Ensure every deleted mapper-owned dir was either deleted again by
+    // `merged.update()`, recreated after `originTick`, or kept because its
+    // specific creator `arrow` actually re-ran on the combined `origin + fork`
+    // state (reuse). An explicit `removeDir` that did not invalidate its
+    // creator arrow would otherwise be silently lost.
+    for ((dirName, arrow) in deletedMapperDirs) {
+      merged.unsafeMaybeGetDir(dirName) match {
+      | None() -> void
+      | Some(dir) ->
+        recreated = dir match {
+        | ed @ EagerDir _ -> ed.created > originTick
+        | _ -> false
+        };
+        if (!recreated && !executedWatchedArrows.contains(arrow)) {
+          recordRejectedCleanup();
+          return Failure(ConcurrentFork())
+        }
       }
     };
     for ((dirName, forkFeeds) in changedDerivedFeeds) {
       merged.unsafeMaybeGetEagerDir(dirName) match {
-      | None() -> return Failure(ConcurrentFork())
+      | None() ->
+        recordRejectedCleanup();
+        return Failure(ConcurrentFork())
       | Some(mergedDir) ->
         for (feedName in forkFeeds) {
           if (!mergedDir.feeds.contains(feedName)) {
+            recordRejectedCleanup();
             return Failure(ConcurrentFork())
           }
         };
@@ -6830,6 +7016,7 @@ class DefaultForkSynchronizer(
               f.created < since
             )
           ) {
+            recordRejectedCleanup();
             return Failure(ConcurrentFork())
           }
         }
@@ -6838,37 +7025,15 @@ class DefaultForkSynchronizer(
     (mergedSnap, newMergedPostponables) = merged
       .clone()
       .clearForkPostponables();
-    // Preserve origin's pre-existing postponables and deduplicate newly
-    // produced postponables against `fork.postponables` by unambiguous
-    // `dedupKey()`, so pre-existing dirs deleted only by the combined
-    // `origin + fork` state still run their `optOnDelete` callbacks.
-    // Because `FPostponable.created` differs between `fork` and `merged`
-    // timelines, unkeyed postponables (`dedupKey() == None()`) cannot be
-    // safely deduplicated with `native_eq`; reject conservatively if both
-    // sides carry unkeyed postponables to avoid duplicate execution.
-    forkPostponableKeys = mutable UnorderedSet<String>[];
-    hasForkUnkeyedPostponable = false;
-    fork.postponables.each(p ->
-      p.dedupKey() match {
-      | Some(k) -> _ = forkPostponableKeys.maybeInsert(k)
-      | None() -> !hasForkUnkeyedPostponable = true
-      }
-    );
+    // Preserve origin's pre-existing postponables plus the postponables
+    // emitted by replaying `fork`'s input changes onto `origin`. Stale
+    // `fork.postponables` from the pre-replay timeline are intentionally
+    // discarded by `mergeForkNoGc` / `synchronizeForkNoGc`, preventing both
+    // double execution (when `origin` already deleted the dir) and closing a
+    // dir that `origin` reused/kept alive.
     keptPostponables = mutable Vector[];
     origPostponables.each(p -> keptPostponables.push(p));
-    for (p in newMergedPostponables) {
-      p.dedupKey() match {
-      | Some(k) ->
-        if (!forkPostponableKeys.contains(k)) {
-          keptPostponables.push(p)
-        }
-      | None() ->
-        if (hasForkUnkeyedPostponable) {
-          return Failure(ConcurrentFork())
-        };
-        keptPostponables.push(p)
-      }
-    };
+    newMergedPostponables.each(p -> keptPostponables.push(p));
     if (!keptPostponables.isEmpty()) {
       m = mergedSnap.mclone();
       keptPostponables.each(m.postpone);
@@ -6878,6 +7043,21 @@ class DefaultForkSynchronizer(
   }
 }
 
+private fun runPostponedActions(actions: readonly Vector<() ~> void>): void {
+  firstExn: ?.Exception = None();
+  for (fn in actions) {
+    try {
+      fn()
+    } catch {
+    | exn ->
+      if (firstExn.isNone()) {
+        !firstExn = Some(exn)
+      }
+    }
+  };
+  firstExn.each(exn -> throw exn)
+}
+
 fun synchronizeForkNoGc(
   name: String,
   synchronizer: ForkSynchronizer,
@@ -6885,7 +7065,7 @@ fun synchronizeForkNoGc(
 ): void {
   gGlobalLock();
   contexts: ?Contexts = None();
-  try {
+  (syncOutcome, syncCleanup) = try {
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (!c.has(Some(name))) {
@@ -6897,18 +7077,63 @@ fun synchronizeForkNoGc(
     };
     origin = c.get(fork.fork);
     tick = origin.getTick();
-    if (fork.update != tick) {
-      synchronizer.sync(origin, fork) match {
+    if (fork.update == tick) {
+      (Success(Vector<() ~> void>[]), Vector<() ~> void>[])
+    } else {
+      (syncRes, cleanup) = synchronizer.syncWithCleanup(origin, fork);
+      syncRes match {
       | Success(synchronized) ->
-        new_contexts = c.update(name, synchronized, tick);
+        (syncClean, syncPostponables) = synchronized.clearForkPostponables();
+        // Ensure the synchronized fork's tick strictly exceeds both `origin`
+        // and the pre-sync `fork.context` so any nested child fork cannot
+        // observe an ABA tick collision (`start == child.update`).
+        minTick = max(tick, fork.context.getTick());
+        if (syncClean.getTick() <= minTick) {
+          m = syncClean.mclone();
+          m.ensureTickAfter(minTick);
+          !syncClean = m.clone()
+        };
+        todo = mutable Vector[];
+        remaining = if (synchronizer.replacesForkPostponables()) {
+          fork.context
+            .rollbackOrphanedOnReplay(fork.update, syncClean)
+            .each(todo.push);
+          checkForkPostponables(syncClean, todo, Some(tick), syncPostponables)
+        } else {
+          rem0 = checkForkPostponables(
+            syncClean,
+            todo,
+            Some(tick),
+            fork.postponables,
+          );
+          checkForkPostponables(
+            syncClean,
+            todo,
+            Some(tick),
+            syncPostponables,
+            rem0,
+          )
+        };
+        new_contexts = c.update(name, syncClean, tick, Some(remaining));
         sync = UInt32::truncate(if (isSync) 1 else 0);
-        gContextsReplaceNoLock(new_contexts, sync)
-      | Failure(ex) -> throw ex
+        gContextsReplaceNoLock(new_contexts, sync);
+        (Success(unsafe_chill_trust_me(todo)), cleanup)
+      | Failure(ex) -> (Failure(ex), cleanup)
       }
     }
   } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
+  };
+  syncOutcome match {
+  | Success(actions) -> runPostponedActions(actions)
+  | Failure(ex) ->
+    try {
+      runPostponedActions(syncCleanup)
+    } catch {
+    | _ -> void
+    };
+    throw ex
   }
 }
 
@@ -6925,7 +7150,7 @@ fun mergeForkNoGc(
 ): void {
   SKStore.gGlobalLock();
   contexts: ?Contexts = None();
-  (mergedContexts, actions, start, forkTarget) = try {
+  mergeOutcome = try {
     c = SKStore.gContextsGetNoLock();
     !contexts = Some(c);
     if (!c.has(Some(name))) {
@@ -6941,12 +7166,22 @@ fun mergeForkNoGc(
     );
     origin = c.get(fork.fork);
     start = origin.getTick();
-    result = if (start == fork.update) {
-      Success(fork.context)
+    (result, syncCleanup, pendingPostponables, replacedOnReplay) = if (
+      start == fork.update
+    ) {
+      (Success(fork.context), Vector<() ~> void>[], fork.postponables, false)
     } else {
       synchronizer match {
-      | Some(sync) -> sync.sync(origin, fork)
-      | _ -> Failure(ConcurrentFork())
+      | Some(sync) ->
+        replaces = sync.replacesForkPostponables();
+        (syncRes, cleanup) = sync.syncWithCleanup(origin, fork);
+        (
+          syncRes,
+          cleanup,
+          if (replaces) Queue[] else fork.postponables,
+          replaces,
+        )
+      | _ -> (Failure(ConcurrentFork()), Vector<() ~> void>[], Queue[], false)
       }
     };
     result match {
@@ -6955,19 +7190,46 @@ fun mergeForkNoGc(
       new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
       new_context.filterPersistents(origin, settings.persistentsFilter);
       new_context.filterGlobals(origin, settings.globalsFilter);
-      new = c.check(fork.fork, new_context.clone(), fork.postponables);
+      mergedSnap = new_context.clone();
+      new = c.check(fork.fork, mergedSnap, pendingPostponables);
+      allActions = if (replacedOnReplay) {
+        orphans = fork.context.rollbackOrphanedOnReplay(
+          fork.update,
+          mergedSnap,
+        );
+        if (orphans.isEmpty()) {
+          new.actions
+        } else {
+          combined = mutable Vector[];
+          new.actions.each(combined.push);
+          orphans.each(combined.push);
+          unsafe_chill_trust_me(combined)
+        }
+      } else {
+        new.actions
+      };
       !new.contexts = new.contexts.remove(name);
       sync = UInt32::truncate(if (settings.isSync) 1 else 0);
       SKStore.gContextsReplaceNoLock(new.contexts, sync);
-      (new.contexts, new.actions, start, fork.fork)
-    | Failure(ex) -> throw ex
+      Success((new.contexts, allActions, start, fork.fork))
+    | Failure(ex) -> Failure((ex, syncCleanup))
     }
   } finally {
     SKStore.gGlobalUnlock();
     contexts.each(SKStore.gUnsafeFree);
   };
-  mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
-  actions.each(fn -> fn())
+  mergeOutcome match {
+  | Success((mergedContexts, actions, start, forkTarget)) ->
+    mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
+    runPostponedActions(actions)
+  | Failure((ex, syncCleanup)) ->
+    try {
+      runPostponedActions(syncCleanup)
+    } catch {
+    | _ -> void
+    };
+    throw ex
+  }
 }
 
 fun removeForkNoGc(name: String, isSync: Bool = false): void {
@@ -6980,7 +7242,12 @@ fun removeForkNoGc(name: String, isSync: Bool = false): void {
       invariant_violation(`Fork with name '${name}' doesn't exist.`)
     };
     fork = c.forks[name];
-    actions = fork.context.rollback(fork.from);
+    survivingOpt = if (c.has(fork.fork)) {
+      Some(c.get(fork.fork))
+    } else {
+      None()
+    };
+    actions = fork.context.rollback(fork.update, survivingOpt);
     new_contexts = c.remove(name);
     sync = UInt32::truncate(if (isSync) 1 else 0);
     gContextsReplaceNoLock(new_contexts, sync);
@@ -6989,7 +7256,7 @@ fun removeForkNoGc(name: String, isSync: Bool = false): void {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
   };
-  todo.each(fn -> fn())
+  runPostponedActions(todo)
 }
 
 fun fork(
@@ -7156,7 +7423,19 @@ fun runForked<T: frozen>(
     startMutationSeq = originSnap.getMutationSeq();
     baseMeta = Some(originSnap.forkMetaBaseline());
     forkCtx = originSnap.mclone();
-    value = f(forkCtx);
+    value = try {
+      f(forkCtx)
+    } catch {
+    | exn ->
+      try {
+        runPostponedActions(
+          forkCtx.clone().rollback(startTick, Some(originSnap)),
+        )
+      } catch {
+      | _ -> void
+      };
+      throw exn
+    };
     (cleanForkSnap, forkPostponables) = forkCtx.clone().clearForkPostponables();
     localFork = Fork(
       cleanForkSnap,
@@ -7199,17 +7478,24 @@ fun runForked<T: frozen>(
 
   gGlobalLock();
   latestContexts = gContextsGetNoLock();
+  latestOriginOpt: ?Context = None();
   committed = try {
     latestOrigin = latestContexts.get(fork);
+    !latestOriginOpt = Some(latestOrigin);
     latestTick = latestOrigin.getTick();
-    syncResult = if (
+    (syncResult, syncCleanup, pendingPostponables, replacedOnReplay) = if (
       latestTick == startTick &&
       latestOrigin.getMutationSeq() == startMutationSeq &&
       Runtime.phys_eq(latestOrigin, originSnap)
     ) {
-      Success(cleanForkSnap)
+      (Success(cleanForkSnap), Vector<() ~> void>[], forkPostponables, false)
     } else {
-      synchronizer.sync(latestOrigin, localFork)
+      replaces = synchronizer.replacesForkPostponables();
+      (syncRes, cleanup) = synchronizer.syncWithCleanup(
+        latestOrigin,
+        localFork,
+      );
+      (syncRes, cleanup, if (replaces) Queue[] else forkPostponables, replaces)
     };
     syncResult match {
     | Success(merged) ->
@@ -7221,22 +7507,36 @@ fun runForked<T: frozen>(
       new_context.filterPersistents(latestOrigin, settings.persistentsFilter);
       new_context.filterGlobals(latestOrigin, settings.globalsFilter);
       new_context.purge();
-      new = latestContexts.check(fork, new_context.clone(), forkPostponables);
+      mergedSnap = new_context.clone();
+      new = latestContexts.check(fork, mergedSnap, pendingPostponables);
+      allActions = if (replacedOnReplay) {
+        orphans = cleanForkSnap.rollbackOrphanedOnReplay(startTick, mergedSnap);
+        if (orphans.isEmpty()) {
+          new.actions
+        } else {
+          combined = mutable Vector[];
+          new.actions.each(combined.push);
+          orphans.each(combined.push);
+          unsafe_chill_trust_me(combined)
+        }
+      } else {
+        new.actions
+      };
       sync = UInt32::truncate(if (settings.isSync) 1 else 0);
       gContextsReplaceNoLock(new.contexts, sync);
-      Success((latestTick, new))
-    | Failure(exn) -> Failure(exn)
+      Success((latestTick, new.contexts, allActions))
+    | Failure(exn) -> Failure((exn, syncCleanup))
     }
   } catch {
-  | exn -> Failure(exn)
+  | exn -> Failure((exn, Vector<() ~> void>[]))
   };
   gGlobalUnlock();
 
   committed match {
-  | Success((latestTick, new)) ->
+  | Success((latestTick, newContexts, allActions)) ->
     out = try {
-      new.contexts.get(fork).notifyAll(latestTick, settings.ignoredSessions);
-      new.actions.each(fn -> fn());
+      newContexts.get(fork).notifyAll(latestTick, settings.ignoredSessions);
+      runPostponedActions(allActions);
       destroyObstackWithValue(pos, value)
     } catch {
     | exn ->
@@ -7247,7 +7547,17 @@ fun runForked<T: frozen>(
     };
     gUnsafeFreeTwo(latestContexts, contexts);
     Success(out)
-  | Failure(exn) ->
+  | Failure((exn, syncCleanup)) ->
+    try {
+      rollbackActions = mutable Vector<() ~> void>[];
+      cleanForkSnap
+        .rollback(startTick, latestOriginOpt)
+        .each(rollbackActions.push);
+      syncCleanup.each(rollbackActions.push);
+      runPostponedActions(rollbackActions)
+    } catch {
+    | _ -> void
+    };
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
     gUnsafeFreeTwo(latestContexts, contexts);

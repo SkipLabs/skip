@@ -168,6 +168,11 @@ fun main(): void {
         "Unified persistent state.db shared across profiles, binaries, and declbuild via ContextGraph (auto-created or reopened).",
       ),
     )
+    .arg(
+      Cli.Arg::string("emit-abi").about(
+        "Write post-typing FFI ABI metadata JSON (abi.json) on success.",
+      ),
+    )
     .arg(Cli.Arg::string("files").positional().repeatable());
   argv = Environ.args().drop(1).collect(Array);
   results = Cli.parseArgsFrom(cmd, argv);
@@ -214,6 +219,13 @@ fun main(): void {
     print_error(
       "--state-db cannot be combined with --init, --data or --batch\n",
     );
+    skipExit(2)
+  };
+  if (
+    results.maybeGetString("batch").isSome() &&
+    results.maybeGetString("emit-abi").isSome()
+  ) {
+    print_error("--emit-abi cannot be combined with --batch\n");
     skipExit(2)
   };
   useContextGraph =

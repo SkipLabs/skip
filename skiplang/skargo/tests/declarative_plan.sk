@@ -178,6 +178,31 @@ files = ["res/greeting.bin"]
     `skargo check failed:\n${chk.stdout}\n${chk.stderr}`,
   );
 
+  // 5b. When active `skc` supports `--state-db`, `dev` + `--release` + `check`
+  //     all share ONE unified `target/state.db`.
+  if (help.stdout.contains("--state-db")) {
+    rel = System.popen{
+      args => Array[skargo, "build", "--release"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(app_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      rel.success(),
+      `skargo build --release failed:\n${rel.stdout}\n${rel.stderr}`,
+    );
+    rel_run = System.popen{
+      args => Array[Path.join(app_dir, "target/host/release/declapp")],
+      env => Map["SKARGO_BIN" => "declapp"],
+    }.fromSuccess();
+    T.expectTrue(rel_run.success(), rel_run.stderr);
+    T.expectEq(rel_run.stdout.trim(), "new=100:BYE");
+    T.expectTrue(FileSystem.exists(Path.join(app_dir, "target/state.db")));
+    all_dbs = FileSystem.readFilesRecursive(Path.join(app_dir, "target"), f ->
+      f.endsWith(".db")
+    );
+    T.expectEq(all_dbs.size(), 1)
+  };
+
   // 6. Declarative `skargo build --out-dir <fresh_dir>` creates export dir
   //    and writes the binary there.
   out_dir = Path.join(tmp, "exported/bin");
@@ -220,6 +245,7 @@ files = ["res/greeting.bin"]
   }.fromSuccess();
   T.expectTrue(os_run.success(), os_run.stderr);
   T.expectEq(os_run.stdout.trim(), "new=100:BYE");
+  T.expectFalse(FileSystem.exists(Path.join(one_shot_target, "state.db")));
 
   _ = System.subprocess(Array["rm", "-rf", tmp])
 }

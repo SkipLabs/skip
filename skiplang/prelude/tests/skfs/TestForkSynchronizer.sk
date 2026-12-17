@@ -1319,11 +1319,11 @@ fun testDefaultForkSynchronizerConflictAfterSynchronizeOnEarlierKey(): void {
   };
 }
 
-// 16. An unkeyed FPostponable (`dedupKey() == None()`) produced in both
-// `fork.postponables` and `merged.update()` must conservatively reject with
-// `ConcurrentFork` instead of executing twice due to differing `created` ticks.
+// 16. An unkeyed FPostponable (`dedupKey() == None()`) produced by replaying a
+// fork deletion onto an advanced origin must execute exactly once on merge
+// (stale `fork.postponables` from the pre-replay timeline are discarded).
 @test
-fun testDefaultForkSynchronizerUnkeyedPostponableReplayReturnsConcurrentFork(): void {
+fun testDefaultForkSynchronizerUnkeyedPostponableReplayRunsOnce(): void {
   logPath = `/tmp/skstore-sync-unkeyed-postp-${Time.time_ns()}.log`;
   if (FileSystem.exists(logPath)) {
     _ = System.subprocess(Array["rm", "-f", "--", logPath])
@@ -1392,19 +1392,1104 @@ fun testDefaultForkSynchronizerUnkeyedPostponableReplayReturnsConcurrentFork(): 
         false,
         Some(forkName),
       );
-      caught = try {
-        SKStore.mergeFork(
-          forkName,
-          SKStore.ForkSettings::keepall(),
-          Some(SKStore.DefaultForkSynchronizer()),
-        );
-        false
-      } catch {
-      | SKStore.ConcurrentFork() -> true
-      | exn -> throw exn
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "unkeyed-deleted\n")
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 17. Regression: dir deleted in fork but kept alive / reused by origin on the
+// combined state must survive the merge and NOT run its `optOnDelete`
+// FPostponable until it is actually deleted on main.
+@test
+fun testDefaultForkSynchronizerDeleteInForkReusedByOriginDoesNotRunPostponable(): void {
+  logPath = `/tmp/skstore-sync-reuse-postp-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-reuse/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-reuse/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-reuse/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          // Subdir exists whenever v1 == 0 OR v2 == 1.
+          if (v1 == 0 || v2 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("sub-reused", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "reuse-postp-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Fork sets key 1 = 1 -> in fork (v1=1, v2=0), subDirName is deleted
+      // and its FPostponable is queued in `fork.postponables`.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      T.expectFalse(FileSystem.exists(logPath));
+
+      // Origin sets key 2 = 1 -> in origin (v1=0, v2=1) and in combined
+      // state (v1=1, v2=1), subDirName stays alive (reused).
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+
+      // Merge must succeed, keep subDirName alive, and NOT fire optOnDelete.
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectFalse(FileSystem.exists(logPath));
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        T.expectTrue(c.unsafeMaybeGetDir(subDirName).isSome());
+        SKStore.CStop()
+      });
+
+      // Now actually delete subDirName on main (v1=1, v2=0) -> fires once.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(0)]);
+        c.update();
+        SKStore.CStop()
+      });
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "sub-reused\n")
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 18. Regression: dir deleted in BOTH origin (already fired optOnDelete) and
+// fork (queued in fork.postponables) must NOT fire optOnDelete a second time
+// on merge — tested for both keyed and unkeyed FPostponables.
+@test
+fun testDefaultForkSynchronizerAlreadyDeletedInOriginDoesNotDoubleRunPostponable(): void {
+  logPath = `/tmp/skstore-sync-double-del-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-dbl/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-dbl/sub/");
+    unkeyedSubDirName = SKStore.DirName::create("/fork-sync-dbl/sub-unkeyed/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-dbl/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          // Subdirs exist only while BOTH v1 == 0 AND v2 == 0.
+          if (v1 == 0 && v2 == 0) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("sub-once", logPath, c.getTick())),
+            );
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              unkeyedSubDirName,
+              Array[],
+              true,
+              None(),
+              Some(
+                UnkeyedSyncTestPostponable(
+                  "sub-unkeyed-once",
+                  logPath,
+                  c.getTick(),
+                ),
+              ),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "double-del-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Origin sets key 2 = 1 -> deletes both subdirs on main and runs optOnDelete once.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      T.expectTrue(FileSystem.exists(logPath));
+      afterOrigin = FileSystem.readTextFile(logPath);
+      T.expectTrue(afterOrigin.contains("sub-once\n"));
+      T.expectTrue(afterOrigin.contains("sub-unkeyed-once\n"));
+      T.expectEq(afterOrigin.trim().split("\n").size(), 2);
+
+      // Fork sets key 1 = 1 -> also deletes both subdirs in fork (queued in fork.postponables).
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      // Merge must NOT re-execute either stale fork postponable.
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectEq(FileSystem.readTextFile(logPath), afterOrigin)
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 19. Regression: after `synchronizeFork`, a dir created by origin between
+// `fork.from` and `fork.update` must NOT fire `optOnDelete` when deleted inside
+// the fork or when the fork is rolled back via `removeFork`, while a fork-local
+// dir created in the fork IS cleaned up on rollback, and merging the deletion
+// runs `optOnDelete` exactly once.
+@test
+fun testDefaultForkSynchronizerSynchronizeThenDeleteAndRollbackPreservesOriginDir(): void {
+  logPath = `/tmp/skstore-sync-rollback-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-rb/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-rb/sub/");
+    forkSubDirName = SKStore.DirName::create("/fork-sync-rb/fork-sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-rb/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          if (v1 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("origin-sub", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1))
+        } else if (key == SKStore.IID(2)) {
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          if (v2 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              forkSubDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("fork-sub", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v2))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "sync-rollback-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Fork creates its own fork-local subdir before sync.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      // Origin creates subDirName AFTER fork started (created >= fork.from).
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Synchronize fork so it now sees origin's subDirName (`fork.update` advances).
+      SKStore.synchronizeFork(forkName, SKStore.DefaultForkSynchronizer());
+      T.expectFalse(FileSystem.exists(logPath));
+
+      // Fork deletes origin's subDirName -> must be deferred, NOT fired!
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      T.expectFalse(FileSystem.exists(logPath));
+
+      // Rollback the fork -> cleans up fork-local subdir, preserves origin's subdir.
+      SKStore.removeFork(forkName);
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "fork-sub\n");
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        T.expectTrue(c.unsafeMaybeGetDir(subDirName).isSome());
+        T.expectTrue(c.unsafeMaybeGetDir(forkSubDirName).isNone());
+        SKStore.CStop()
+      })
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    };
+
+    // Now test the merge path with `forkMerge.from <= dir.created <= forkMerge.update`:
+    // clear key 1 on main (fires origin-sub once), create `forkMerge` BEFORE
+    // origin recreates `subDirName`, synchronize `forkMerge`, delete `subDirName`
+    // in `forkMerge` (deferred!), then merge (fires origin-sub once more).
+    SKStore.runWithGc(ctx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+      c.update();
+      SKStore.CStop()
+    });
+    T.expectEq(FileSystem.readTextFile(logPath), "fork-sub\norigin-sub\n");
+
+    forkMerge = "sync-merge-del-fork";
+    SKStore.fork(forkMerge, None());
+    try {
+      // Origin recreates subDirName AFTER forkMerge started (`created >= forkMerge.from`).
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Synchronize forkMerge so `forkMerge.update` advances past subDirName's creation.
+      SKStore.synchronizeFork(forkMerge, SKStore.DefaultForkSynchronizer());
+      T.expectEq(FileSystem.readTextFile(logPath), "fork-sub\norigin-sub\n");
+
+      // Deleting origin's subDirName inside synced forkMerge must be deferred, NOT fired yet.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkMerge),
+      );
+      T.expectEq(FileSystem.readTextFile(logPath), "fork-sub\norigin-sub\n");
+
+      // Merging forkMerge fires `origin-sub` exactly once.
+      SKStore.mergeFork(
+        forkMerge,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectEq(
+        FileSystem.readTextFile(logPath),
+        "fork-sub\norigin-sub\norigin-sub\n",
+      )
+    } finally {
+      if (SKStore.forkExists(forkMerge)) SKStore.removeFork(forkMerge)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 20. Regression: `synchronizeFork` when origin reuses a dir that the fork had
+// deleted must clear the stale postponable for the reused dir while preserving
+// still-valid deferred postponables for other deleted dirs, and keep the reused
+// dir's `optOnDelete` armed on main after fast-path `mergeFork`.
+@test
+fun testDefaultForkSynchronizerSynchronizeReusedDirThenMergeDoesNotRunPostponable(): void {
+  logPath = `/tmp/skstore-sync-reuse-merge-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-rm/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+        (SKStore.IID(3), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-rm/sub/");
+    deletedSubDirName = SKStore.DirName::create("/fork-sync-rm/deleted-sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-rm/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          if (v1 == 0 || v2 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("sub-rm", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        } else if (key == SKStore.IID(3)) {
+          v3 = inDir.get(c, SKStore.IID(3)).value;
+          if (v3 == 0) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              deletedSubDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("deleted-sub-rm", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v3))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "sync-reuse-merge-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Fork deletes BOTH subDirName and deletedSubDirName.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          inDir.writeArray(c, SKStore.IID(3), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      // Origin sets key 2 = 1 -> subDirName stays alive in combined state,
+      // while deletedSubDirName remains deleted.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Synchronize fork: neither postponable should have fired yet.
+      SKStore.synchronizeFork(forkName, SKStore.DefaultForkSynchronizer());
+      T.expectFalse(FileSystem.exists(logPath));
+
+      // Fast-path merge (`start == fork.update`): only `deleted-sub-rm` fires!
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "deleted-sub-rm\n");
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        T.expectTrue(c.unsafeMaybeGetDir(subDirName).isSome());
+        T.expectTrue(c.unsafeMaybeGetDir(deletedSubDirName).isNone());
+        SKStore.CStop()
+      });
+
+      // Finally delete subDirName on main -> proves optOnDelete is still armed.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(0)]);
+        c.update();
+        SKStore.CStop()
+      });
+      T.expectEq(FileSystem.readTextFile(logPath), "deleted-sub-rm\nsub-rm\n")
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 21. Negative test: explicit `removeDir` on a mapper-owned subdir of key 1
+// (without invalidating key 1's creator arrow) MUST be rejected with
+// `ConcurrentFork` even when a sibling key 2 in the same mapper changed.
+@test
+fun testDefaultForkSynchronizerExplicitRemoveDirRejectedEvenWhenSiblingKeyChanges(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-explicit-rm/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(10)),
+    ],
+  );
+  sub1Name = SKStore.DirName::create("/fork-sync-explicit-rm/sub1/");
+  _ = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-explicit-rm/watch/"),
+    (c, writer, key, values) ~> {
+      v = values.first.value;
+      if (key == SKStore.IID(1) && v == 1) {
+        _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, sub1Name)
       };
-      T.expectTrue(caught);
-      T.expectFalse(FileSystem.exists(logPath))
+      writer.set(key, SKStore.IntFile(v))
+    },
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Origin touches an unrelated key 3 so origin advances.
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  origin.update();
+
+  // Fork explicitly calls `removeDir(sub1Name)` (key 1 NOT invalidated) AND
+  // modifies sibling key 2 (so `arrow.childName` IS in `mergedChangedDirs`).
+  forkCtx = baseSnap.mclone();
+  forkCtx.removeDir(sub1Name);
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  forkCtx.update();
+
+  res = SKStore.DefaultForkSynchronizer().sync(
+    origin.clone(),
+    SKStore.Fork(forkCtx.clone(), baseTick, baseTick),
+  );
+  T.expectTrue(res is Failure(SKStore.ConcurrentFork()))
+}
+
+// 22. Regression: a dir created in the fork's pre-replay timeline (`created >=
+// fork.update`) that is NOT created on the combined `origin + fork` state must
+// have its `optOnDelete` rolled back during replay (`mergeFork` and
+// `synchronizeFork`), preventing permanent resource/subscription leaks.
+@test
+fun testDefaultForkSynchronizerReplayRollsBackOrphanedForkCreatedDir(): void {
+  logPath = `/tmp/skstore-sync-orphan-replay-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-orphan/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-orphan/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-orphan/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          // Subdir created ONLY when v1 == 1 AND v2 == 0.
+          if (v1 == 1 && v2 == 0) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("orphan-closed", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    // Case A: mergeFork replay closes orphaned fork-created dir.
+    forkA = "orphan-merge-fork";
+    SKStore.fork(forkA, None());
+    try {
+      // Fork sets key 1 = 1 -> creates subDirName in fork (v1=1, v2=0).
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkA),
+      );
+      // Origin sets key 2 = 1 -> combined (v1=1, v2=1) will NOT create subDirName.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      T.expectFalse(FileSystem.exists(logPath));
+      SKStore.mergeFork(
+        forkA,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "orphan-closed\n")
+    } finally {
+      if (SKStore.forkExists(forkA)) SKStore.removeFork(forkA)
+    };
+
+    // Reset main to (0, 0) and test Case B: synchronizeFork replay closes orphan.
+    SKStore.runWithGc(ctx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+      inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(0)]);
+      c.update();
+      SKStore.CStop()
+    });
+    forkB = "orphan-sync-fork";
+    SKStore.fork(forkB, None());
+    try {
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkB),
+      );
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      SKStore.synchronizeFork(forkB, SKStore.DefaultForkSynchronizer());
+      T.expectEq(
+        FileSystem.readTextFile(logPath),
+        "orphan-closed\norphan-closed\n",
+      );
+      SKStore.mergeFork(
+        forkB,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      // Fast-path merge must not double-close.
+      T.expectEq(
+        FileSystem.readTextFile(logPath),
+        "orphan-closed\norphan-closed\n",
+      )
+    } finally {
+      if (SKStore.forkExists(forkB)) SKStore.removeFork(forkB)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 23. Nested forks + parent `synchronizeFork` must not hit a tick ABA collision
+// when `child` later merges into `parent`, and double `synchronizeFork` must
+// remain consistent.
+@test
+fun testDefaultForkSynchronizerNestedForkNoTickAbaAndDoubleSync(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer();
+
+  parent = "nested-parent";
+  child = "nested-child";
+  SKStore.fork(parent, None());
+  try {
+    // Parent does 2 updates (advancing parent.tick by +2 above main).
+    for (v in Array[10, 11]) {
+      SKStore.runWithGc(
+        baseCtx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(v)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(parent),
+      )
+    };
+    // Child forks from parent at parent's tick (+2).
+    SKStore.fork(child, Some(parent));
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(200)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(child),
+    );
+    // Main advances by only +1 update; synchronizing parent onto main replays
+    // parent in 1 update (which would collide with child.update without the
+    // anti-ABA tick floor).
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(30), Array[SKStore.IntFile(300)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.synchronizeFork(parent, sync);
+
+    // Without synchronizer, merging child into parent MUST reject as ConcurrentFork
+    // (must NOT take the fast path and clobber main's key 30!).
+    rejected = try {
+      SKStore.mergeFork(child, SKStore.ForkSettings::keepall(), None());
+      false
+    } catch {
+    | SKStore.ConcurrentFork() -> true
+    | exn -> throw exn
+    };
+    T.expectTrue(rejected);
+
+    // With synchronizer, merging child preserves key 10, key 20, and key 30.
+    SKStore.mergeFork(child, SKStore.ForkSettings::keepall(), Some(sync));
+
+    // Double synchronizeFork onto another main advance, then merge parent.
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(40), Array[SKStore.IntFile(400)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.synchronizeFork(parent, sync);
+    SKStore.mergeFork(parent, SKStore.ForkSettings::keepall(), Some(sync));
+
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      T.expectEq(inDir.get(c, SKStore.IID(10)).value, 11);
+      T.expectEq(inDir.get(c, SKStore.IID(20)).value, 200);
+      T.expectEq(inDir.get(c, SKStore.IID(30)).value, 300);
+      T.expectEq(inDir.get(c, SKStore.IID(40)).value, 400);
+      SKStore.CStop()
+    })
+  } finally {
+    if (SKStore.forkExists(child)) SKStore.removeFork(child);
+    if (SKStore.forkExists(parent)) SKStore.removeFork(parent)
+  };
+}
+
+class LivenessGuardedTestPostponable(
+  tag: String,
+  dirName: SKStore.DirName,
+  logPath: String,
+) extends SKStore.FPostponable {
+  protected fun perform(context: readonly SKStore.Context): void {
+    stillAlive = context.unsafeMaybeGetEagerDir(this.dirName) match {
+    | Some(dir) ->
+      dir.optOnDelete match {
+      | Some(c @ LivenessGuardedTestPostponable _) -> c.tag == this.tag
+      | _ -> false
+      }
+    | None() -> false
+    };
+    if (!stillAlive) {
+      prev = if (FileSystem.exists(this.logPath)) {
+        FileSystem.readTextFile(this.logPath)
+      } else {
+        ""
+      };
+      FileSystem.writeTextFile(this.logPath, `${prev}${this.tag}\n`)
+    }
+  }
+}
+
+// 24. Regression: `removeFork` must pass the surviving `origin` context (NOT
+// the aborted `fork.context`) to `FPostponable.perform`, so liveness-guarded
+// callbacks like `CloseExternalService` still unsubscribe aborted fork dirs.
+@test
+fun testRemoveForkRunsLivenessGuardedPostponableAgainstSurvivingContext(): void {
+  logPath = `/tmp/skstore-remove-fork-guarded-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-rm-guarded/in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(0))],
+    );
+    subDirName = SKStore.DirName::create("/fork-rm-guarded/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-rm-guarded/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          if (v1 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(
+                LivenessGuardedTestPostponable(
+                  "aborted-sub",
+                  subDirName,
+                  logPath,
+                  c.getTick(),
+                ),
+              ),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "guarded-abort-fork";
+    SKStore.fork(forkName, None());
+    try {
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      T.expectFalse(FileSystem.exists(logPath));
+      SKStore.removeFork(forkName);
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "aborted-sub\n")
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 25. Regression: `runForked` replay must discard stale `forkPostponables`,
+// roll back orphaned pre-replay fork-created dirs, and roll back local fork
+// dirs on sync failure — matching `mergeForkNoGc`.
+@test
+fun testRunForkedReplayDiscardsStalePostponablesAndCleansOrphans(): void {
+  logPath = `/tmp/skstore-run-forked-replay-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/run-forked-replay/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+        (SKStore.IID(3), SKStore.IntFile(0)),
+        (SKStore.IID(4), SKStore.IntFile(0)),
+      ],
+    );
+    reuseDir = SKStore.DirName::create("/run-forked-replay/reuse/");
+    orphanDir = SKStore.DirName::create("/run-forked-replay/orphan/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/run-forked-replay/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          // Exists whenever v1 == 0 OR v2 == 1.
+          if (v1 == 0 || v2 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              reuseDir,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("rf-reuse", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        } else if (key == SKStore.IID(3)) {
+          v3 = inDir.get(c, SKStore.IID(3)).value;
+          v4 = inDir.get(c, SKStore.IID(4)).value;
+          // Exists ONLY when v3 == 1 AND v4 == 0.
+          if (v3 == 1 && v4 == 0) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              orphanDir,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("rf-orphan", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v3 + v4))
+        }
+      },
+    );
+    ctx.update();
+    baseSnap = ctx.clone();
+    SKStore.gContextInit(baseSnap);
+
+    // Inside `runForked`, before returning we advance `main` via `runWithGc` so
+    // `runForked` takes the replay path:
+    // - `forkCtx` sets key 1 = 1 (deletes reuseDir in fork -> stale postponable)
+    //   and key 3 = 1 (creates orphanDir in fork).
+    // - Meanwhile `main` sets key 2 = 1 (keeps reuseDir alive) and key 4 = 1
+    //   (causes orphanDir NOT to exist on combined state).
+    res = SKStore.runForked(forkCtx ~> {
+      inDir.writeArray(forkCtx, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+      inDir.writeArray(forkCtx, SKStore.IID(3), Array[SKStore.IntFile(1)]);
+      forkCtx.update();
+      // Advance main concurrently while runForked is outside gGlobalLock.
+      SKStore.runWithGc(baseSnap, mainCtx ~> {
+        inDir.writeArray(mainCtx, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+        inDir.writeArray(mainCtx, SKStore.IID(4), Array[SKStore.IntFile(1)]);
+        mainCtx.update();
+        SKStore.CStop()
+      });
+      42
+    });
+    T.expectEq(res.fromSuccess(), 42);
+    // `rf-reuse` must NOT have fired; `rf-orphan` MUST have been rolled back!
+    T.expectTrue(FileSystem.exists(logPath));
+    T.expectEq(FileSystem.readTextFile(logPath), "rf-orphan\n");
+    SKStore.runWithGc(baseSnap, mainCtx ~> {
+      T.expectTrue(mainCtx.unsafeMaybeGetDir(reuseDir).isSome());
+      T.expectTrue(mainCtx.unsafeMaybeGetDir(orphanDir).isNone());
+      SKStore.CStop()
+    });
+
+    // Now test `runForked` Failure path (ForkConflict): dir created in aborted
+    // local fork must still be rolled back!
+    SKStore.runWithGc(baseSnap, mainCtx ~> {
+      inDir.writeArray(mainCtx, SKStore.IID(3), Array[SKStore.IntFile(0)]);
+      inDir.writeArray(mainCtx, SKStore.IID(4), Array[SKStore.IntFile(0)]);
+      mainCtx.update();
+      SKStore.CStop()
+    });
+    conflictRes = SKStore.runForked(forkCtx ~> {
+      inDir.writeArray(forkCtx, SKStore.IID(3), Array[SKStore.IntFile(1)]);
+      inDir.writeArray(forkCtx, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+      forkCtx.update();
+      SKStore.runWithGc(baseSnap, mainCtx ~> {
+        inDir.writeArray(mainCtx, SKStore.IID(1), Array[SKStore.IntFile(200)]);
+        mainCtx.update();
+        SKStore.CStop()
+      });
+      0
+    });
+    T.expectTrue(conflictRes is Failure(SKStore.ForkConflict _));
+    T.expectEq(FileSystem.readTextFile(logPath), "rf-orphan\nrf-orphan\n")
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 26. Regression: an unkeyed FPostponable (`dedupKey() == None()`) allocated
+// for a mapper-owned dir in the pre-replay fork must be rolled back when
+// `merged.update()` recreates the dir with a new unkeyed FPostponable instance
+// (different `Tick` -> `matchesLive` is false).
+@test
+fun testDefaultForkSynchronizerUnkeyedResourceRecreatedOnReplayRollsBackOld(): void {
+  logPath = `/tmp/skstore-sync-unkeyed-recreate-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-unk-re/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-unk-re/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-unk-re/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          if (v1 == 1) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(
+                UnkeyedSyncTestPostponable(
+                  `alloc@${c.getTick().value}`,
+                  logPath,
+                  c.getTick(),
+                ),
+              ),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "unkeyed-recreate-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Fork creates subDirName -> allocates unkeyed resource A at fork tick.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      // Origin advances on disjoint key 2.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(9)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Merge replays onto origin, allocating a fresh unkeyed resource B at
+      // origin's tick -> old pre-replay resource A MUST be closed!
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      linesAfterMerge = FileSystem.readTextFile(logPath).trim().split("\n");
+      T.expectEq(linesAfterMerge.size(), 1);
+
+      // Now delete subDirName on main -> closes the surviving resource B!
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+        c.update();
+        SKStore.CStop()
+      });
+      linesAfterDelete = FileSystem.readTextFile(logPath).trim().split("\n");
+      T.expectEq(linesAfterDelete.size(), 2);
+      T.expectTrue(linesAfterDelete[0] != linesAfterDelete[1])
     } finally {
       if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
     }
@@ -1642,10 +2727,10 @@ fun testDefaultForkSynchronizerRejectsRedefinedLazyDir(): void {
 }
 
 @test
-fun testDefaultForkSynchronizerRejectsConcurrentDeleteWithPostponable(): void {
+fun testDefaultForkSynchronizerConcurrentDeleteDiscardsStalePostponable(): void {
   // When both origin and fork concurrently delete the same pre-existing dir
-  // with an `optOnDelete` callback, merging must reject with ConcurrentFork()
-  // instead of executing `optOnDelete` twice.
+  // with an `optOnDelete` callback, replay succeeds and discards the fork's
+  // stale postponable instead of executing `optOnDelete` twice.
   ctx = SKStore.Context::mcreate{};
   dirName = SKStore.DirName::create("/conc_del_postponable/");
   logPath = "/tmp/skstore_conc_del_unused.log";
@@ -1673,12 +2758,17 @@ fun testDefaultForkSynchronizerRejectsConcurrentDeleteWithPostponable(): void {
   forkCtx.removeDir(dirName);
   forkCtx.update();
   (forkSnap, forkPostponables) = forkCtx.clone().clearForkPostponables();
+  T.expectFalse(forkPostponables.isEmpty());
 
-  res = SKStore.DefaultForkSynchronizer().sync(
+  sync = SKStore.DefaultForkSynchronizer();
+  T.expectTrue(sync.replacesForkPostponables());
+  res = sync.sync(
     originSnap,
     SKStore.Fork(forkSnap, baseTick, baseTick, None(), forkPostponables),
   );
-  T.expectTrue(res is Failure(SKStore.ConcurrentFork _))
+  T.expectTrue(res is Success _);
+  (_, mergedPostponables) = res.fromSuccess().clearForkPostponables();
+  T.expectTrue(mergedPostponables.isEmpty())
 }
 
 @test
