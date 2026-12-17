@@ -31,7 +31,7 @@
 #include <stdint.h>
 #ifdef SKIP32
 // WASM: no libc. memcpy is a compiler builtin; assert is a no-op.
-void *memcpy(void *, const void *, unsigned long);
+void* memcpy(void*, const void*, unsigned long);
 #define assert(x) ((void) 0)
 #else
 #include <assert.h>
@@ -317,7 +317,7 @@ static inline floating_decimal_64 d2d(const uint64_t ieeeMantissa, const uint32_
   return fd;
 }
 
-static inline int to_chars(const floating_decimal_64 v, const bool sign, char *const result) {
+static inline int to_chars(const floating_decimal_64 v, const bool sign, char* const result) {
   // Step 5: Print the decimal representation.
   int index = 0;
   if (sign) {
@@ -426,7 +426,7 @@ static inline int to_chars(const floating_decimal_64 v, const bool sign, char *c
 }
 
 static inline bool d2d_small_int(const uint64_t ieeeMantissa, const uint32_t ieeeExponent,
-                                 floating_decimal_64 *const v) {
+                                 floating_decimal_64* const v) {
   const uint64_t m2 = (1ull << DOUBLE_MANTISSA_BITS) | ieeeMantissa;
   const int32_t e2 = (int32_t) ieeeExponent - DOUBLE_BIAS - DOUBLE_MANTISSA_BITS;
 
@@ -457,7 +457,7 @@ static inline bool d2d_small_int(const uint64_t ieeeMantissa, const uint32_t iee
   return true;
 }
 
-int d2s_buffered_n(double f, char *result) {
+int d2s_buffered_n(double f, char* result) {
   // Step 1: Decode the floating-point number, and unify normalized and subnormal cases.
   const uint64_t bits = double_to_bits(f);
 
@@ -501,7 +501,7 @@ int d2s_buffered_n(double f, char *result) {
   return to_chars(v, ieeeSign, result);
 }
 
-void d2s_buffered(double f, char *result) {
+void d2s_buffered(double f, char* result) {
   const int index = d2s_buffered_n(f, result);
 
   // Terminate the string.
@@ -509,8 +509,8 @@ void d2s_buffered(double f, char *result) {
 }
 
 #ifndef SKIP32
-char *d2s(double f) {
-  char *const result = (char *) malloc(25);
+char* d2s(double f) {
+  char* const result = (char*) malloc(25);
   d2s_buffered(f, result);
   return result;
 }

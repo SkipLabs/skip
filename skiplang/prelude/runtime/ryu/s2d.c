@@ -19,7 +19,7 @@
 #include <stdint.h>
 #ifdef SKIP32
 // WASM: no libc. memcpy is a compiler builtin; assert is a no-op.
-void *memcpy(void *, const void *, unsigned long);
+void* memcpy(void*, const void*, unsigned long);
 #define assert(x) ((void) 0)
 #else
 #include <assert.h>
@@ -74,7 +74,7 @@ static inline double int64Bits2Double(uint64_t bits) {
   return f;
 }
 
-enum Status s2d_n(const char *buffer, const int len, double *result) {
+enum Status s2d_n(const char* buffer, const int len, double* result) {
   if (len == 0) {
     return INPUT_TOO_SHORT;
   }
@@ -265,7 +265,7 @@ enum Status s2d_n(const char *buffer, const int len, double *result) {
 }
 
 #ifndef SKIP32
-enum Status s2d(const char *buffer, double *result) {
+enum Status s2d(const char* buffer, double* result) {
   return s2d_n(buffer, strlen(buffer), result);
 }
 #endif
