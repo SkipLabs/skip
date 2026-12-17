@@ -575,6 +575,16 @@ void SKIP_posix_close(int64_t fd) {
   SKIP_js_close((int32_t)fd);
 }
 
+int64_t SKIP_posix_file_lock_acquire(char* path, int64_t blocking) {
+  (void)path;
+  (void)blocking;
+  return 0;
+}
+
+void SKIP_posix_file_lock_release(int64_t fd) {
+  (void)fd;
+}
+
 uint32_t SKIP_js_write(uint32_t fd, char* buf, uint32_t len);
 
 int64_t SKIP_posix_write(int64_t fd, char* buf, int64_t len) {

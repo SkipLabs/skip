@@ -475,19 +475,44 @@ private fun runInner(
   ReactivePipeline.checkSupported(config);
   declOpt = resolveDeclPlan(config, stateDbOpt);
 
-  durability = stateDbOpt match {
+  (durability, lockFdOpt) = stateDbOpt match {
   | Some(path) ->
     parentDir = Path.dirname(path);
     if (!parentDir.isEmpty()) {
       BuildManifest.ensureDir(parentDir)
     };
-    SKStore.Persistent(path)
+    lockPath = `${path}.skc.lock`;
+    lockFd = Posix.tryLockFile(lockPath) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      throw SkipError.CompileFailureException{
+        message => `Failed to acquire state-db lock '${lockPath}': ${err}\n`,
+      }
+    };
+    (SKStore.Persistent(path), Some(lockFd))
   | None() ->
-    if (useExistingPersistentHeap) SKStore.Persistent("") else {
+    dur = if (useExistingPersistentHeap) SKStore.Persistent("") else {
       SKStore.InMemory()
-    }
+    };
+    (dur, None())
   };
 
+  try {
+    runWithDurability(config, debugStore, declOpt, durability)
+  } catch {
+  | exn ->
+    lockFdOpt.each(Posix.unlockFile);
+    throw exn
+  };
+  lockFdOpt.each(Posix.unlockFile)
+}
+
+private fun runWithDurability(
+  config: Config.Config,
+  debugStore: Bool,
+  declOpt: ?DeclPlanContext,
+  durability: SKStore.Durability,
+): void {
   graph = SKStore.ContextGraph::create{durability, sync => false};
   profile = ReactivePipeline.contextProfile();
   tgt = config.target;
