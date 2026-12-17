@@ -1647,4 +1647,110 @@ fun testContextGraphCloneInputWriterReopenAndRemoveReadd(): void {
   }
 }
 
+@test
+fun testContextGraphDetectsCycleBeforeExecutingUpstreamStages(): void {
+  logPath = `/tmp/skstore_cg_cycle_check_${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  cg = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  cg.addStage{
+    id => "root",
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      FileSystem.writeTextFile(logPath, "executed");
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_root_in/"),
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    }),
+  };
+  cg.addStage{
+    id => "a",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "root",
+        sourceDir => SKStore.DirName::create("/cg_root_in/"),
+        mountName => SKStore.DirName::create("/cg_a_from_root/"),
+      },
+      SKStore.StageLazyMount{
+        upstreamStage => "b",
+        sourceDir => SKStore.DirName::create("/cg_b_out/"),
+        mountName => SKStore.DirName::create("/cg_a_from_b/"),
+      },
+    ],
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_a_out/"),
+      )
+    }),
+  };
+  cg.addStage{
+    id => "b",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "a",
+        sourceDir => SKStore.DirName::create("/cg_a_out/"),
+        mountName => SKStore.DirName::create("/cg_b_from_a/"),
+      },
+    ],
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_b_out/"),
+      )
+    }),
+  };
+  threw = false;
+  try {
+    _ = cg.run{}
+  } catch {
+  | _ -> !threw = true
+  };
+  executedRoot = FileSystem.exists(logPath);
+  if (executedRoot) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  T.expectTrue(threw);
+  T.expectFalse(executedRoot)
+}
+
+@test
+fun testContextGraphRunsTxContextOnCommitCallbacks(): void {
+  logPath = `/tmp/skstore_cg_oncommit_${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  inName = SKStore.DirName::create("/cg_oncommit_in/");
+  cg = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  cg.addStage{
+    id => "s1",
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inName)
+    }),
+  };
+  inHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inName,
+  );
+  _ = cg.run{
+    inputs => Map[
+      "s1" => tx ~> {
+        tx.set(inHandle, SKStore.IID(1), SKStore.IntFile(7));
+        tx.onCommit(() ~> FileSystem.writeTextFile(logPath, "committed"))
+      },
+    ],
+  };
+  ran = FileSystem.exists(logPath);
+  if (ran) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  T.expectTrue(ran)
+}
+
 module end;
