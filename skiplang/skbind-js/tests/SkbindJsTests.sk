@@ -289,6 +289,15 @@ fun testReactiveGraphEmitsAllTargets(): void {
   T.expectTrue(tojs.contains("skbinding::NatTryCatch(env, [&](Napi::Env)"));
   T.expectTrue(tojs.contains("if (env.IsExceptionPending())"));
   T.expectTrue(tojs.contains("skbinding::ToSKString(v)"));
+  T.expectTrue(tojs.contains("binding_state_(CaptureToBindingState(env))"));
+  T.expectTrue(
+    tojs.contains("ScopedToBindingState sk_binding_scope(binding_state_);"),
+  );
+  T.expectTrue(
+    tojs.contains(
+      "ScopedToBindingState sk_binding_scope(CaptureToBindingState(env));",
+    ),
+  );
   T.expectTrue(
     tojs.contains(
       "skbinding::AddFunction(env, exports, \"greet\", Wrap_greet);",
@@ -296,7 +305,12 @@ fun testReactiveGraphEmitsAllTargets(): void {
   );
 
   fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
-  T.expectTrue(fromjs.contains("env.SetInstanceData("));
+  T.expectFalse(fromjs.contains("SetInstanceData"));
+  T.expectFalse(fromjs.contains("GetInstanceData"));
+  T.expectFalse(fromjs.contains("kAsyncToBindingState"));
+  T.expectTrue(fromjs.contains("napi_add_env_cleanup_hook("));
+  T.expectTrue(fromjs.contains("kEnvToBindingStates"));
+  T.expectTrue(fromjs.contains("CaptureToBindingState(Napi::Env env)"));
   T.expectTrue(fromjs.contains("ShutdownOnJsThread()"));
   T.expectTrue(fromjs.contains("sk_state->tsfn_host_notify.NonBlockingCall("));
   T.expectTrue(fromjs.contains("std::unique_ptr<SkPayload>"));
