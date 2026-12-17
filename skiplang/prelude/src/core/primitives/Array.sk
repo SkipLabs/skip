@@ -534,17 +534,41 @@ mutable native class .Array<+T>
     unsafe_chill_trust_me(result)
   }
 
-  readonly fun concat<T2>[T: T2](other: Array<T2>): Array<T2> {
+  readonly fun concat<U>[T: U](second: readonly Sequence<U>): Array<U> {
     n = this.size();
-    m = other.size();
-    if (n + m == 0) {
+    m = second.size();
+    total = n + m;
+    if (total == 0) {
       Array[]
     } else {
-      res = (static : Concrete<Array<T2>>)::unsafe_make_nozero(n + m);
-      self: readonly Array<T2> = this;
-      Unsafe.array_blit(res, 0, self, 0, n);
-      Unsafe.array_blit(res, n, other, 0, m);
-      unsafe_chill_trust_me(res)
+      self: readonly Array<U> = this;
+      second match {
+      | other @ Array _ ->
+        res = (static : Concrete<Array<U>>)::unsafe_make_nozero(total);
+        Unsafe.array_blit(res, 0, self, 0, n);
+        Unsafe.array_blit(res, n, other, 0, m);
+        unsafe_chill_trust_me(res)
+      | other @ IndexedSequence _ ->
+        res = (static : Concrete<Array<U>>)::unsafe_make(total);
+        Unsafe.array_blit(res, 0, self, 0, n);
+        for (i in Range(0, m)) {
+          res.unsafe_set(n + i, other[i])
+        };
+        unsafe_chill_trust_me(res)
+      | _ ->
+        res = (static : Concrete<Array<U>>)::unsafe_make(total);
+        Unsafe.array_blit(res, 0, self, 0, n);
+        iterator = second.values();
+        for (i in Range(0, m)) {
+          res.unsafe_set(
+            n + i,
+            iterator
+              .next()
+              .fromSome("Expected sequence values() to yield size() items"),
+          )
+        };
+        unsafe_chill_trust_me(res)
+      }
     }
   }
 
