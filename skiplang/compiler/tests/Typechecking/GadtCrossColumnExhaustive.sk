@@ -1,0 +1,51 @@
+module Typechecking_GadtCrossColumnExhaustive;
+
+base class Gadt<T>
+class GInt(n: Int) extends Gadt<Int>
+class GStr(s: String) extends Gadt<String>
+
+base class Tag<T>
+class TInt() extends Tag<Int>
+class TBool() extends Tag<Bool>
+
+// Pair of GADTs matched with diagonal arms using wildcard params and or-pattern.
+fun pairDiagonal<T>(a: Gadt<T>, b: Gadt<T>): Int {
+  (a, b) match {
+  | (GInt _, GInt _)
+  | (GStr _, GStr _) ->
+    1
+  }
+}
+
+// Cross-column wildcard splitting (Garrigue & Le Normand 2015):
+// If `a` is `GInt _`, `T` is refined to `Int`, so `b` must be `GInt _` (arm 1).
+// If `a` is `GStr _`, arm 2 catches it. So the match is exhaustive.
+fun pairCrossWildcard<T>(a: Gadt<T>, b: Gadt<T>): Int {
+  (a, b) match {
+  | (_, GInt(n)) -> n
+  | (GStr(s), _) -> s.length()
+  }
+}
+
+// Uninhabited second column after GADT refinement:
+// When `tag` is `TBool()`, `T = Bool`, so `Gadt<Bool>` has no inhabitants.
+fun uninhabitedSecondCol<T>(tag: Tag<T>, g: Gadt<T>): Int {
+  (tag, g) match {
+  | (TInt(), GInt(n)) -> n
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(
+    `${pairDiagonal(GInt(1), GInt(2))} ${pairDiagonal(
+      GStr("a"),
+      GStr("b"),
+    )} ${pairCrossWildcard(GInt(3), GInt(4))} ${pairCrossWildcard(
+      GStr("hi"),
+      GStr("there"),
+    )} ${uninhabitedSecondCol(TInt(), GInt(9))}`,
+  )
+}
+
+module end;
