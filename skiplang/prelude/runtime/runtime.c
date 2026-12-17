@@ -612,7 +612,7 @@ char* SKIP_canonical_blake3(char* root) {
 
   uint8_t digest[32];
   sk_blake3_stream_finalize256(&root_st, digest);
-  static const char hex_chars[16] = "0123456789abcdef";
+  static const char hex_chars[] = "0123456789abcdef";
   char hex[64];
   for (size_t i = 0; i < 32; i++) {
     hex[2 * i] = hex_chars[(digest[i] >> 4) & 0xF];
