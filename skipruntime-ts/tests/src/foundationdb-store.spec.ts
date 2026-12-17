@@ -79,7 +79,7 @@ class FakeFdbDatabase implements FdbDatabaseLike {
       clear: (key) => {
         staged.delete(toBuf(key).toString("hex"));
       },
-      getRangeAll: (start, end) => {
+      getRangeAll: (start, end, opts) => {
         const startBuf = toBuf(start);
         const endBuf = toBuf(end);
         const pairs: [Buffer, Buffer][] = [];
@@ -93,8 +93,12 @@ class FakeFdbDatabase implements FdbDatabaseLike {
           }
         }
         pairs.sort(([a], [b]) => Buffer.compare(a, b));
+        const limited =
+          opts?.limit !== undefined && opts.limit >= 0
+            ? pairs.slice(0, opts.limit)
+            : pairs;
         return Promise.resolve(
-          pairs.map(([k, v]) =>
+          limited.map(([k, v]) =>
             this.#binary ? [k, v] : [k.toString("utf8"), v.toString("utf8")],
           ),
         );
@@ -296,6 +300,56 @@ describe("@skip-adapter/foundationdb unit tests", () => {
       prepareAfterCommitErr = e;
     }
     expect(prepareAfterCommitErr).to.be.instanceOf(SkipPersistenceError);
+  });
+
+  it("prunes expired and excess finalized done markers in FoundationDBTwoPhaseStore", async () => {
+    const db = new FakeFdbDatabase(true);
+    let clock = 1_000;
+    const store = new FoundationDBTwoPhaseStore(db, {
+      prefix: "prune/",
+      collection: "orders",
+      finalizedTtlMs: 500,
+      maxFinalizedMarkers: 2,
+      now: () => clock,
+    });
+
+    await store.prepare("tx-1", [["k1", [1]]]);
+    await store.commit("tx-1");
+    clock = 1_200;
+    await store.abort("tx-2");
+    clock = 1_700;
+    await store.prepare("tx-3", [["k3", [3]]]);
+    await store.commit("tx-3");
+
+    // tx-1 (ts=1000) is older than cutoff (1700 - 500 = 1200) and should be pruned.
+    const pruned = await store.pruneFinalized();
+    expect(pruned).to.equal(1);
+
+    // tx-2 remains protected within TTL.
+    let errTx2: unknown = null;
+    try {
+      await store.prepare("tx-2", [["k2", [2]]]);
+    } catch (e: unknown) {
+      errTx2 = e;
+    }
+    expect(errTx2).to.be.instanceOf(SkipPersistenceError);
+
+    // Exceeding maxFinalizedMarkers=2 trims oldest markers while preserving newest ones.
+    clock = 1_750;
+    await store.prepare("tx-4", [["k4", [4]]]);
+    await store.commit("tx-4");
+    clock = 1_800;
+    await store.prepare("tx-5", [["k5", [5]]]);
+    await store.commit("tx-5");
+    await store.pruneFinalized();
+
+    let errTx5: unknown = null;
+    try {
+      await store.prepare("tx-5", [["k5", [9]]]);
+    } catch (e: unknown) {
+      errTx5 = e;
+    }
+    expect(errTx5).to.be.instanceOf(SkipPersistenceError);
   });
 });
 
