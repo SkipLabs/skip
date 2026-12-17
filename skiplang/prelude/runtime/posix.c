@@ -732,6 +732,12 @@ int64_t SKIP_posix_spawnp(char* skargv, char* skenvp, char* file_actionsp) {
 
 void SKIP_posix_execvp(char* skargv) {
   char** argv = create_argv(skargv);
+  if (argv[0] == NULL) {
+    free(argv);
+    errno = EINVAL;
+    perror("execvp");
+    exit(EXIT_FAILURE);
+  }
 
   // TODO: Optional envp with execvpe.
   execvp(argv[0], argv);
