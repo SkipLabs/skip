@@ -586,7 +586,7 @@ static void sk_gc_mark_stack_free(sk_gc_mark_stack_t* st) {
 #define SK_GC_BLOCK_POOL_HARD_MAX 65536U  // 4 GiB upper sanity bound
 #define SK_GC_BLOCK_POOL_IDLE_FLOOR 64U   // keep >= 4 MiB warm blocks
 #define SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES 4U
-#define SK_GC_BLOCK_POOL_REFILL_BATCH 8U
+#define SK_GC_BLOCK_POOL_REFILL_BATCH 4U
 
 static pthread_mutex_t g_gc_block_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_gc_block_t* g_gc_block_pool_head = NULL;
@@ -756,7 +756,12 @@ static sk_gc_block_t* sk_gc_alloc_block_os_batch(sk_gc_block_t** extra_head,
   if (blk != NULL) {
     g_gc_block_pool_head = blk->next;
     g_gc_block_pool_count--;
-    while (extra_n < max_extra && g_gc_block_pool_head != NULL) {
+    // Never hoard the last warm blocks into a single worker's TLS cache: leave
+    // at least half the pool for concurrent sibling workers so they hit the
+    // warm pool instead of falling back to OS allocation (inflating peak RSS).
+    size_t fair_extra = g_gc_block_pool_count / 2U;
+    if (fair_extra > max_extra) fair_extra = max_extra;
+    while (extra_n < fair_extra && g_gc_block_pool_head != NULL) {
       sk_gc_block_t* b = g_gc_block_pool_head;
       g_gc_block_pool_head = b->next;
       g_gc_block_pool_count--;
