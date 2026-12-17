@@ -42,6 +42,9 @@
   name: (type_identifier) @module
   target: (type_identifier) @module)
 
+(qualified_pattern
+  module: (type_identifier) @module)
+
 ; Declarations
 
 (class_declaration
