@@ -120,6 +120,10 @@ def test_dag_and_warden_step_keys() -> None:
         assert steps["promote-skc"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
         assert steps["promote-aux"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
 
+        # verify-tests saturates all 16 vCPUs of cpu-16x48gi during test runs
+        # (skargo test still caps --build-jobs at min(--jobs, 4)).
+        assert steps["verify-tests"]["env"]["SKARGO_JOBS"] == "16"
+
         # No apt-install.sh, no write scopes in read-only steps, no URL tokens,
         # and blobless checkout carries the Warden extraHeader for promisor fetches.
         for k, s in steps.items():

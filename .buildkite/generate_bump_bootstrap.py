@@ -283,7 +283,10 @@ def build_verify_and_publish_steps(
             "./bin/bump_bootstrap.sh --phase test",
         ],
         depends_on=["build-stage0"],
-        env={"SKIP_CAPACITY": "12G", "SKARGO_JOBS": "8"},
+        # `skargo test` caps `--build-jobs` at min(--jobs, 4) while running the
+        # test harness at `-j16`, saturating all 16 vCPUs of `cpu-16x48gi`
+        # (matching `compiler-tests`) without adding extra shard pods.
+        env={"SKIP_CAPACITY": "12G", "SKARGO_JOBS": "16"},
     )
 
     verify_skfmt = _step(
