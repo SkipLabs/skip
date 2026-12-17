@@ -38,7 +38,17 @@ RESOURCE_SMALL = "x86-2x4gi"
 RESOURCE_XLARGE = "cpu-16x48gi"
 
 IR_ARTIFACT_DIR = ".buildkite-artifacts/bootstrap-ir"
-STAGE0_TAR = ".buildkite-artifacts/stage0-toolchain.tar"
+STAGE0_TAR = ".buildkite-artifacts/stage0-toolchain.tar.gz"
+
+# Saturate all 16 vCPUs on `cpu-16x48gi` pods across make, skargo, and skc
+# clang++/lld workers (default Makefile JOBS/SKARGO_JOBS/kCompileWorkers are
+# conservatively capped for smaller machines).
+XLARGE_ENV: dict[str, str] = {
+    "SKIP_CAPACITY": "12G",
+    "JOBS": "16",
+    "SKARGO_JOBS": "16",
+    "SKC_COMPILE_WORKERS": "16",
+}
 
 RETRY: dict[str, Any] = {
     "automatic": [
@@ -116,7 +126,7 @@ def warden_bootstrap_submodule_lines(include_libbacktrace: bool) -> list[str]:
         '  GIT_CONFIG_VALUE_0="$_bhdr" \\',
         f"  GIT_CONFIG_KEY_1=http.{url_bare}.extraHeader \\",
         '  GIT_CONFIG_VALUE_1="$_bhdr" \\',
-        f"  git -c protocol.version=2 submodule update --init --depth 1 {joined}",
+        f"  git -c protocol.version=2 submodule update --init --depth 1 --jobs {len(paths)} {joined}",
         "unset _btok _bhdr",
     ]
 
@@ -190,7 +200,7 @@ def build_promote_steps(image: str) -> list[dict[str, Any]]:
                 f"{shlex.quote(IR_ARTIFACT_DIR)}/"
             ),
         ],
-        env={"SKIP_CAPACITY": "12G", "STAGE0_PREBUILT_PREFIX": "/usr"},
+        env={**XLARGE_ENV, "STAGE0_PREBUILT_PREFIX": "/usr"},
         artifact_paths=[f"{IR_ARTIFACT_DIR}/skc_*.ll.gz"],
     )
 
@@ -212,7 +222,7 @@ def build_promote_steps(image: str) -> list[dict[str, Any]]:
                 f"{shlex.quote(IR_ARTIFACT_DIR)}/"
             ),
         ],
-        env={"SKIP_CAPACITY": "12G", "STAGE0_PREBUILT_PREFIX": "/usr"},
+        env={**XLARGE_ENV, "STAGE0_PREBUILT_PREFIX": "/usr"},
         artifact_paths=[
             f"{IR_ARTIFACT_DIR}/skargo_*.ll.gz",
             f"{IR_ARTIFACT_DIR}/skfmt_*.ll.gz",
@@ -227,12 +237,15 @@ def build_promote_steps(image: str) -> list[dict[str, Any]]:
         60,
         [
             *warden_checkout_lines(),
+            f'buildkite-agent artifact download "{IR_ARTIFACT_DIR}/*.ll.gz" . &',
+            "_dl_ir_pid=$!",
             *warden_bootstrap_submodule_lines(include_libbacktrace=True),
-            f'buildkite-agent artifact download "{IR_ARTIFACT_DIR}/*.ll.gz" .',
+            'wait "$_dl_ir_pid"',
+            "unset _dl_ir_pid",
             "bin/ci_bump_bootstrap.sh stage0",
         ],
         depends_on=["promote-skc", "promote-aux"],
-        env={"SKIP_CAPACITY": "12G"},
+        env=XLARGE_ENV,
     )
 
     return [promote_skc, promote_aux, build_stage0]
@@ -241,15 +254,27 @@ def build_promote_steps(image: str) -> list[dict[str, Any]]:
 def build_verify_and_publish_steps(
     image: str, dry_run: bool = False
 ) -> list[dict[str, Any]]:
-    restore_skc_ir = [
-        f'buildkite-agent artifact download "{IR_ARTIFACT_DIR}/skc_*.ll.gz" .',
+    parallel_setup_with_skc_ir = [
+        f'buildkite-agent artifact download "{IR_ARTIFACT_DIR}/skc_*.ll.gz" . &',
+        "_dl_ir_pid=$!",
+        f'buildkite-agent artifact download "{STAGE0_TAR}" . &',
+        "_dl_s0_pid=$!",
+        *libbacktrace_submodule_lines(),
+        'wait "$_dl_ir_pid" && wait "$_dl_s0_pid"',
+        "unset _dl_ir_pid _dl_s0_pid",
         "mkdir -p skiplang/compiler/bootstrap",
         "shopt -s nullglob",
         f"cp -p {shlex.quote(IR_ARTIFACT_DIR)}/skc_*.ll.gz skiplang/compiler/bootstrap/",
+        f"tar -xzf {shlex.quote(STAGE0_TAR)}",
+        f"rm -f {shlex.quote(STAGE0_TAR)}",
     ]
-    restore_stage0 = [
-        f'buildkite-agent artifact download "{STAGE0_TAR}" .',
-        f"tar -xf {shlex.quote(STAGE0_TAR)}",
+    parallel_setup_stage0_only = [
+        f'buildkite-agent artifact download "{STAGE0_TAR}" . &',
+        "_dl_s0_pid=$!",
+        *libbacktrace_submodule_lines(),
+        'wait "$_dl_s0_pid"',
+        "unset _dl_s0_pid",
+        f"tar -xzf {shlex.quote(STAGE0_TAR)}",
         f"rm -f {shlex.quote(STAGE0_TAR)}",
     ]
 
@@ -261,13 +286,11 @@ def build_verify_and_publish_steps(
         60,
         [
             *warden_checkout_lines(),
-            *libbacktrace_submodule_lines(),
-            *restore_skc_ir,
-            *restore_stage0,
+            *parallel_setup_with_skc_ir,
             "./bin/bump_bootstrap.sh --phase fixpoint",
         ],
         depends_on=["build-stage0"],
-        env={"SKIP_CAPACITY": "12G"},
+        env=XLARGE_ENV,
     )
 
     verify_tests = _step(
@@ -278,15 +301,11 @@ def build_verify_and_publish_steps(
         60,
         [
             *warden_checkout_lines(),
-            *libbacktrace_submodule_lines(),
-            *restore_stage0,
+            *parallel_setup_stage0_only,
             "./bin/bump_bootstrap.sh --phase test",
         ],
         depends_on=["build-stage0"],
-        # `skargo test` caps `--build-jobs` at min(--jobs, 4) while running the
-        # test harness at `-j16`, saturating all 16 vCPUs of `cpu-16x48gi`
-        # (matching `compiler-tests`) without adding extra shard pods.
-        env={"SKIP_CAPACITY": "12G", "SKARGO_JOBS": "16"},
+        env={**XLARGE_ENV, "SKARGO_BUILD_JOBS": "16"},
     )
 
     verify_skfmt = _step(
@@ -297,13 +316,11 @@ def build_verify_and_publish_steps(
         45,
         [
             *warden_checkout_lines(),
-            *libbacktrace_submodule_lines(),
-            *restore_skc_ir,
-            *restore_stage0,
+            *parallel_setup_with_skc_ir,
             "./bin/bump_bootstrap.sh --phase skfmt",
         ],
         depends_on=["build-stage0"],
-        env={"SKIP_CAPACITY": "12G"},
+        env=XLARGE_ENV,
     )
 
     steps = [verify_fixpoint, verify_tests, verify_skfmt]

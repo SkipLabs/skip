@@ -27,7 +27,7 @@ SKIP_REMOTE_URL="${SKIP_REMOTE_URL:-https://github.com/${SKIP_REPO}.git}"
 BOOTSTRAP_REMOTE_URL="${BOOTSTRAP_REMOTE_URL:-https://github.com/${BOOTSTRAP_REPO}.git}"
 
 IR_ARTIFACT_DIR=".buildkite-artifacts/bootstrap-ir"
-STAGE0_TAR=".buildkite-artifacts/stage0-toolchain.tar"
+STAGE0_TAR=".buildkite-artifacts/stage0-toolchain.tar.gz"
 
 is_dry_run() {
   case "${1:-${DRY_RUN:-false}}" in
@@ -148,20 +148,27 @@ cmd_stage0() {
     echo "ERROR: skiplang/compiler/build/skc_out64.ll missing after stage0 build" >&2
     exit 1
   fi
-  local promoted=(skiplang/compiler/build/skc_out64.ll)
+  # Modern reactive CGU verification compares against bootstrap/skc_*.ll.gz
+  # directly (~17 MiB); only legacy monolithic/vtables bootstraps still need
+  # unpacked build/skc_{out,vtables}64.ll in the stage0 tarball.
+  local extra_promoted=()
   shopt -s nullglob
-  promoted+=(skiplang/compiler/build/skc_cgu_*.ll)
-  if [ -f skiplang/compiler/build/skc_vtables64.ll ]; then
-    promoted+=(skiplang/compiler/build/skc_vtables64.ll)
+  local cgu_gz=(skiplang/compiler/bootstrap/skc_cgu_*.ll.gz)
+  if [ "${#cgu_gz[@]}" -eq 0 ]; then
+    extra_promoted=(skiplang/compiler/build/skc_out64.ll)
+    if [ -f skiplang/compiler/build/skc_vtables64.ll ]; then
+      extra_promoted+=(skiplang/compiler/build/skc_vtables64.ll)
+    fi
   fi
 
   mkdir -p "$(dirname "$STAGE0_TAR")"
-  # Tar preserves executable bits on stage0/bin/* across artifact handoff.
-  tar -cf "$STAGE0_TAR" \
+  # Tar preserves executable bits on stage0/bin/* across artifact handoff;
+  # gzip -1 gives ~10x smaller transfers than raw tar with minimal CPU cost.
+  tar -cf - \
     skiplang/compiler/stage0/bin \
     skiplang/compiler/stage0/lib \
     skiplang/prelude/build/libbacktrace.a \
-    "${promoted[@]}"
+    "${extra_promoted[@]}" | gzip -1 > "$STAGE0_TAR"
   buildkite-agent artifact upload "$STAGE0_TAR"
 
   local dry_run gen_args=(--stage verify)
