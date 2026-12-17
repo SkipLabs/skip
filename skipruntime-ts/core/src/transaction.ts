@@ -340,7 +340,10 @@ export class TransactionImpl implements Transaction {
       this.#ensureOpen();
       this.#state = "committing";
       this.#clearTimer();
-      const writesObj: Record<string, Entry<Json, Json>[]> = {};
+      const writesObj = Object.create(null) as Record<
+        string,
+        Entry<Json, Json>[]
+      >;
       for (const [col, map] of this.#writes.entries()) {
         writesObj[col] = Array.from(map.values());
       }

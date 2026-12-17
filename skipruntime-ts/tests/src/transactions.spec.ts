@@ -279,6 +279,33 @@ function initTransactionTests(
       }
     });
 
+    it("handles prototype-named collections (__proto__, constructor) safely in transactions", async () => {
+      const inputs = Object.fromEntries([
+        ["__proto__", new InputDefinition<Json, Json>([])],
+        ["constructor", new InputDefinition<Json, Json>([])],
+      ]);
+      const svc = await initService({
+        inputs,
+        resources: { col: CollectionResource },
+        createGraph: (ins) => ins,
+      });
+      try {
+        const tx = svc.startTransaction();
+        await tx.update("__proto__", [["k1", ["v1"]]]);
+        await tx.update("constructor", [["k2", ["v2"]]]);
+        await tx.commit();
+
+        expect(await svc.getArray("col", "k1", "__proto__")).to.deep.equal([
+          "v1",
+        ]);
+        expect(await svc.getArray("col", "k2", "constructor")).to.deep.equal([
+          "v2",
+        ]);
+      } finally {
+        await svc.close();
+      }
+    });
+
     it("retries automatically in runTransaction under concurrent read-modify-write contention", async () => {
       const svc = await initService(
         makeCounterService() as unknown as SkipService<

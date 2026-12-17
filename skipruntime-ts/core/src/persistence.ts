@@ -461,7 +461,10 @@ export class PersistenceCoordinator {
       const effectiveCollections =
         (await this.#applyInFork(forkOps)) ?? collections;
 
-      const localWrites: Record<string, Entry<Json, Json>[]> = {};
+      const localWrites = Object.create(null) as Record<
+        string,
+        Entry<Json, Json>[]
+      >;
       let hasLocalWrites = false;
       const twoPhaseWrites: {
         store: TwoPhaseStore<Json, Json>;

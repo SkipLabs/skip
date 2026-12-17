@@ -238,6 +238,29 @@ describe("PersistenceCoordinator unit tests", () => {
     );
   });
 
+  it("handles prototype-named pivot collections without dropping writes", async () => {
+    const pivot = new MemoryPivotStore();
+    const service = {
+      pivotStore: pivot,
+      inputs: Object.fromEntries([
+        ["__proto__", new InputDefinition<Json, Json>([], "pivot")],
+      ]),
+      resources: {},
+      createGraph: (inputs: Record<string, EagerCollection<Json, Json>>) =>
+        inputs,
+    };
+    const coord = new PersistenceCoordinator(service);
+    const collections = Object.fromEntries([
+      ["__proto__", [["k1", ["v1"]]] as Entry<Json, Json>[]],
+    ]);
+    await coord.executeWrite(collections, {
+      apply: () => Promise.resolve(collections),
+      merge: () => {},
+      abort: () => {},
+    });
+    expect(await pivot.load("__proto__")).to.deep.equal([["k1", ["v1"]]]);
+  });
+
   it("rejects multiple TwoPhaseStore collections without pivotStore", () => {
     const service = {
       inputs: {
