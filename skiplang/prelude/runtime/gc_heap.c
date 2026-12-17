@@ -348,6 +348,7 @@ typedef struct {
   size_t peak_live_bytes;
   size_t peak_remset;
   uint64_t total_promoted_bytes;
+  uint64_t total_alloc_bytes;
   uint64_t total_evac_objs;
   uint64_t total_pinned_blocks;
   uint64_t total_nursery_blocks;
@@ -965,6 +966,10 @@ uint64_t SKIP_gc_collections(void) {
 
 uint64_t SKIP_gc_minor_collections(void) {
   return g_gc_heap.minor_collections;
+}
+
+uint64_t SKIP_gc_total_alloc_bytes(void) {
+  return g_gc_heap.total_alloc_bytes;
 }
 
 uint64_t SKIP_gc_major_collections(void) {
@@ -5336,7 +5341,9 @@ static void* sk_gc_alloc_slow_ex(size_t alloc_sz, uint8_t kind, int zeroed) {
     sk_gc_block_t* blk = sk_gc_obtain_fresh_block(kind);
     char* hole_ptr = (char*)blk + SK_GC_DATA_START;
     char* hole_end = (char*)blk + SK_GC_BLOCK_SIZE;
-    g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
+    size_t hole_bytes = (size_t)(hole_end - hole_ptr);
+    g_gc_heap.young_bytes += hole_bytes;
+    g_gc_heap.total_alloc_bytes += hole_bytes;
     g_gc_heap.cur_blk[kind] = blk;
     if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = (uintptr_t)blk;
     sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
@@ -5360,6 +5367,7 @@ static void* sk_gc_alloc_slow_ex(size_t alloc_sz, uint8_t kind, int zeroed) {
                            ? sk_gc_sys_calloc(sizeof(sk_gc_large_t) + alloc_sz)
                            : sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz));
   g_gc_heap.young_bytes += alloc_sz;
+  g_gc_heap.total_alloc_bytes += alloc_sz;
   g_gc_heap.cur_large_bytes += alloc_sz;
   if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
     g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;
