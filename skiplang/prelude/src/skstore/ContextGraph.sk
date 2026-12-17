@@ -1467,6 +1467,59 @@ mutable class ContextGraph private {
     }
   }
 
+  // Lock-free atomic read across multiple stages under a single pinned
+  // `Contexts` root so persistent-heap values from multiple stages come from
+  // one consistent snapshot and stay pinned for the entire duration of `f`.
+  readonly fun readMany<T>(
+    stageIds: Array<String>,
+    f: readonly Map<String, Context> -> T,
+  ): T {
+    for (stageId in stageIds) {
+      invariant(
+        this.stages.containsKey(stageId),
+        `Unknown ContextGraph stage '${stageId}'`,
+      )
+    };
+    if (this.durability.isPersistent()) {
+      if (!gHasContext()) {
+        if (stageIds.isEmpty()) {
+          return f(Map[])
+        };
+        invariant_violation(
+          `ContextGraph stage '${stageIds[0]}' has not been run yet`,
+        )
+      };
+      contexts = gUnsafeContextsGet();
+      try {
+        snaps = mutable Map<String, Context>[];
+        for (stageId in stageIds) {
+          contexts.maybeGetNamed(this.slotName(stageId)) match {
+          | Some(ctx) -> snaps.set(stageId, ctx)
+          | None() ->
+            invariant_violation(
+              `ContextGraph stage '${stageId}' has not been run yet`,
+            )
+          }
+        };
+        f(snaps)
+      } finally {
+        gUnsafeFree(contexts)
+      }
+    } else {
+      snaps = mutable Map<String, Context>[];
+      for (stageId in stageIds) {
+        this.localStages.maybeGet(stageId) match {
+        | Some(ctx) -> snaps.set(stageId, ctx)
+        | None() ->
+          invariant_violation(
+            `ContextGraph stage '${stageId}' has not been run yet`,
+          )
+        }
+      };
+      f(snaps)
+    }
+  }
+
   private readonly fun shouldCloneOrRebase(
     spec: StageSpec,
     existingOpt: ?Context,

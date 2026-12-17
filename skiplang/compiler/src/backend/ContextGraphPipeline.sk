@@ -1109,50 +1109,51 @@ private fun runInner(
     AbiEmit.writeIfChanged(abiPath, renderedAbiOpt.fromSome())
   });
 
-  // Emit atomic declarative build manifests after a fully successful build.
+  // Emit atomic declarative build manifests after a fully successful build,
+  // reading all active declbuild stages under a single pinned `Contexts` root.
   declOpt.each(dc -> {
     if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
-      extOuts = if (dc.hasExtern) {
-        graph.read(extId, s ->
+      readStageIds = mutable Vector<String>[];
+      if (dc.hasExtern) readStageIds.push(extId);
+      if (dc.hasC) readStageIds.push(cId);
+      if (dc.hasRes) readStageIds.push(resId);
+      graph.readMany(readStageIds.toArray(), snaps -> {
+        extOuts = if (dc.hasExtern) {
           readEagerValuesReadonly(
-            s,
+            snaps[extId],
             BuildRunner.kExternOutputsDir,
             BuildRunner.ExternOutputFile::type,
           )
-        )
-      } else {
-        Array<BuildRunner.ExternOutputFile>[]
-      };
-      cObjs = if (dc.hasC) {
-        graph.read(cId, s ->
+        } else {
+          Array<BuildRunner.ExternOutputFile>[]
+        };
+        cObjs = if (dc.hasC) {
           readEagerValuesReadonly(
-            s,
+            snaps[cId],
             BuildRunner.kCObjectsDir,
             BuildRunner.CompiledObjFile::type,
           )
-        )
-      } else {
-        Array<BuildRunner.CompiledObjFile>[]
-      };
-      resObjs = if (dc.hasRes) {
-        graph.read(resId, s ->
+        } else {
+          Array<BuildRunner.CompiledObjFile>[]
+        };
+        resObjs = if (dc.hasRes) {
           readEagerValuesReadonly(
-            s,
+            snaps[resId],
             BuildRunner.kResObjectsDir,
             BuildRunner.CompiledResourceFile::type,
           )
-        )
-      } else {
-        Array<BuildRunner.CompiledResourceFile>[]
-      };
-      br = BuildRunner.assembleFromStages(
-        dc.plan,
-        dc.prepared,
-        extOuts,
-        cObjs,
-        resObjs,
-      );
-      BuildDriver.writeManifests(config, Some(br))
+        } else {
+          Array<BuildRunner.CompiledResourceFile>[]
+        };
+        br = BuildRunner.assembleFromStages(
+          dc.plan,
+          dc.prepared,
+          extOuts,
+          cObjs,
+          resObjs,
+        );
+        BuildDriver.writeManifests(config, Some(br))
+      })
     }
   })
 }

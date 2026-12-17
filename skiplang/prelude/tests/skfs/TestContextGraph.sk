@@ -5336,4 +5336,59 @@ fun testContextGraphCloneAutoRebasePreservesLocalInputs(): void {
 }
 
 
+@test
+fun testContextGraphReadManyPinnedMultiStage(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  inA = SKStore.DirName::create("/cg_rm_a/");
+  inB = SKStore.DirName::create("/cg_rm_b/");
+  hdlA = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inA);
+  hdlB = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inB);
+
+  for (isPersist in Array[false, true]) {
+    prefix = `cg_rm_${Time.time_ns()}:`;
+    g = SKStore.ContextGraph::create{
+      durability => if (isPersist) SKStore.Persistent() else SKStore.InMemory(),
+      slotPrefix => prefix,
+    };
+    try {
+      g.addStageFun{
+        id => "A",
+        build => (gc, _) ~> {
+          _ = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inA)
+        },
+      };
+      g.addStageFun{
+        id => "B",
+        build => (gc, _) ~> {
+          _ = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inB)
+        },
+      };
+      // Reading before run fails.
+      T.expectThrow(() -> _ = g.readMany(Array["A", "B"], _ -> 0));
+      // Unknown stage fails.
+      T.expectThrow(() -> _ = g.readMany(Array["NOPE"], _ -> 0));
+
+      _ = g.run{
+        inputs => Map[
+          "A" => tx ~> tx.set(hdlA, SKStore.IID(1), SKStore.IntFile(11)),
+          "B" => tx ~> tx.set(hdlB, SKStore.IID(1), SKStore.IntFile(29)),
+        ],
+      };
+      sum = g.readMany(Array["A", "B"], snaps ->
+        hdlA.unsafeGet(snaps["A"], SKStore.IID(1)).value +
+          hdlB.unsafeGet(snaps["B"], SKStore.IID(1)).value
+      );
+      T.expectEq(sum, 40);
+      g.close()
+    } catch {
+    | exn ->
+      g.close();
+      throw exn
+    }
+  }
+}
+
+
 module end;
