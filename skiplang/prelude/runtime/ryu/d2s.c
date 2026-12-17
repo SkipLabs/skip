@@ -66,23 +66,23 @@ static inline uint32_t decimalLength17(const uint64_t v) {
   // The average output length is 16.38 digits, so we check high-to-low.
   // Function precondition: v is not an 18, 19, or 20-digit number.
   // (17 digits are sufficient for round-tripping.)
-  assert(v < 100000000000000000L);
-  if (v >= 10000000000000000L) { return 17; }
-  if (v >= 1000000000000000L) { return 16; }
-  if (v >= 100000000000000L) { return 15; }
-  if (v >= 10000000000000L) { return 14; }
-  if (v >= 1000000000000L) { return 13; }
-  if (v >= 100000000000L) { return 12; }
-  if (v >= 10000000000L) { return 11; }
-  if (v >= 1000000000L) { return 10; }
-  if (v >= 100000000L) { return 9; }
-  if (v >= 10000000L) { return 8; }
-  if (v >= 1000000L) { return 7; }
-  if (v >= 100000L) { return 6; }
-  if (v >= 10000L) { return 5; }
-  if (v >= 1000L) { return 4; }
-  if (v >= 100L) { return 3; }
-  if (v >= 10L) { return 2; }
+  assert(v < 100000000000000000ull);
+  if (v >= 10000000000000000ull) { return 17; }
+  if (v >= 1000000000000000ull) { return 16; }
+  if (v >= 100000000000000ull) { return 15; }
+  if (v >= 10000000000000ull) { return 14; }
+  if (v >= 1000000000000ull) { return 13; }
+  if (v >= 100000000000ull) { return 12; }
+  if (v >= 10000000000ull) { return 11; }
+  if (v >= 1000000000ull) { return 10; }
+  if (v >= 100000000ull) { return 9; }
+  if (v >= 10000000ull) { return 8; }
+  if (v >= 1000000ull) { return 7; }
+  if (v >= 100000ull) { return 6; }
+  if (v >= 10000ull) { return 5; }
+  if (v >= 1000ull) { return 4; }
+  if (v >= 100ull) { return 3; }
+  if (v >= 10ull) { return 2; }
   return 1;
 }
 
