@@ -1,0 +1,1692 @@
+/**
+ * Reactive SKStore FFI binding generator for TypeScript, Wasm, and N-API C++.
+ *
+ * Exposes `SkbindJs.graph(context, abiDirs, prefix)` returning a `ContextDir`
+ * (`EHandle<SKStore.SID, SKStore.StringFile>`) mapping output filenames
+ * (`binding.generated.ts`, `wasm.generated.ts`, `tojs.generated.cc`,
+ * `fromjs.generated.cc`) to their generated contents with per-symbol and
+ * per-file SKStore incrementality.
+ */
+
+module SkbindJs;
+
+private fun uniqueValue<T: SKStore.File>(
+  values: mutable SKStore.NonEmptyIterator<T>,
+  what: String,
+): T {
+  first = values.next().fromSome();
+  invariant(values.next().isNone(), `Expected unique value for ${what}`);
+  first
+}
+
+private fun isNullablePointerType(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("String") -> true
+  | Skbind.AbiApply(name, _) if (name != "Option") -> true
+  | _ -> false
+  }
+}
+
+private fun mapAbiTypeToTs(ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "never"
+  | Skbind.AbiPrim(name) ->
+    name match {
+    | "Void" -> "void"
+    | "Bool" -> "boolean"
+    | "Int" -> "bigint"
+    | "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" | "Float"
+    | "Char" ->
+      "number"
+    | "String" -> "string"
+    | _ -> "unknown"
+    }
+  | Skbind.AbiTparam(name) -> Skbind.sanitizeIdent(name)
+  | Skbind.AbiApply(name, args) ->
+    if (name == "Option" && args.size() == 1) {
+      inner = args[0].unwrapModifiers();
+      innerTs = mapAbiTypeToTs(inner);
+      inner match {
+      | Skbind.AbiFun _ -> `(${innerTs}) | null`
+      | _ -> `${innerTs} | null`
+      }
+    } else {
+      `OpaqueHandle<"${Skbind.escapeStringLiteral(name)}">`
+    }
+  | Skbind.AbiFun(params, ret) ->
+    ps = params
+      .mapWithIndex((i, p) -> `arg${i}: ${mapAbiTypeToTs(p)}`)
+      .join(", ");
+    `(${ps}) => ${mapAbiTypeToTs(ret)}`
+  | Skbind.AbiMutable(inner)
+  | Skbind.AbiReadonly(inner) ->
+    mapAbiTypeToTs(inner)
+  }
+}
+
+private fun paramName(p: Skbind.AbiParam, index: Int): String {
+  if (p.name.isEmpty()) `arg${index}` else Skbind.sanitizeIdent(p.name)
+}
+
+private fun renderTsMethodSig(f: Skbind.AbiFunction, isExport: Bool): String {
+  tparams = if (f.tparams.isEmpty()) {
+    ""
+  } else {
+    `<${f.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+  };
+  params = f.params
+    .mapWithIndex((i, p) -> `${paramName(p, i)}: ${mapAbiTypeToTs(p.type)}`)
+    .join(", ");
+  rawRet = mapAbiTypeToTs(f.returnType);
+  ret = if (isExport && f.executionMode == "async_worker") {
+    `Promise<${rawRet}>`
+  } else {
+    rawRet
+  };
+  `  ${Skbind.sanitizeIdent(f.symbol)}${tparams}(${params}): ${ret};`
+}
+
+private fun renderTsTypeDef(
+  context: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  t: Skbind.AbiTypeDef,
+): String {
+  tsName = Skbind.sanitizeIdent(t.name);
+  tparams = if (t.tparams.isEmpty()) {
+    ""
+  } else {
+    `<${t.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+  };
+  if (t.kind == "base" && !t.variants.isEmpty()) {
+    union = t.variants
+      .map(v -> {
+        vIdent = Skbind.sanitizeIdent(v);
+        typesDir.maybeGet(context, SKStore.SID(v)) match {
+        | Some(vDef) if (!vDef.tparams.isEmpty()) ->
+          if (vDef.tparams.size() == t.tparams.size()) {
+            `${vIdent}${tparams}`
+          } else {
+            args = vDef.tparams.map(_ -> "unknown").join(", ");
+            `${vIdent}<${args}>`
+          }
+        | _ -> vIdent
+        }
+      })
+      .join(" | ");
+    return `export type ${tsName}${tparams} = ${union};`
+  };
+  usedFields = mutable UnorderedSet<String>[];
+  for (f in t.fields) {
+    usedFields.insert(Skbind.sanitizeIdent(f.name))
+  };
+  discProp = "kind";
+  if (usedFields.contains(discProp)) {
+    !discProp = "__kind";
+    while (usedFields.contains(discProp)) {
+      !discProp = `_${discProp}`
+    }
+  };
+  lines = mutable Vector<String>[
+    `export interface ${tsName}${tparams} {`,
+    `  readonly ${discProp}: "${Skbind.escapeJsStringLiteral(t.name)}";`,
+  ];
+  for (f in t.fields) {
+    lines.push(
+      `  readonly ${Skbind.sanitizeIdent(f.name)}: ${mapAbiTypeToTs(f.type)};`,
+    )
+  };
+  lines.push("}");
+  lines.toArray().join("\n")
+}
+
+// --- Wasm helpers ---
+
+private fun isOpaqueHandleType(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    isOpaqueHandleType(args[0])
+  | Skbind.AbiApply(name, _) if (name != "Option") -> true
+  | _ -> false
+  }
+}
+
+private fun validateWasmType(ty: Skbind.AbiType, ctxLabel: String): void {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiTparam(name) ->
+    throw Skbind.AbiParseError(
+      `Unsupported unmonomorphized type parameter '${name}' in Wasm ABI (${ctxLabel})`,
+    )
+  | Skbind.AbiFun _ ->
+    throw Skbind.AbiParseError(
+      `Unsupported AbiFun type in Wasm ABI (${ctxLabel})`,
+    )
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    inner = args[0].unwrapModifiers();
+    if (!isNullablePointerType(inner)) {
+      throw Skbind.AbiParseError(
+        `Unsupported Option<non-pointer> type in Wasm ABI (${ctxLabel}): sentinel 0 is only valid for String or OpaqueHandle`,
+      )
+    }
+  | _ -> void
+  }
+}
+
+private fun wasmRawType(ty: Skbind.AbiType, ctxLabel: String): String {
+  validateWasmType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "never"
+  | Skbind.AbiPrim("Void") -> "void"
+  | Skbind.AbiPrim("Int") -> "bigint"
+  | _ -> "number"
+  }
+}
+
+private fun isVoid(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() is Skbind.AbiPrim("Void")
+}
+
+private fun isNever(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() is Skbind.AbiNever()
+}
+
+private fun marshalJsToWasm(
+  expr: String,
+  ty: Skbind.AbiType,
+  ctxLabel: String,
+): String {
+  validateWasmType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("String") -> `__helpers.exportString(${expr})`
+  | Skbind.AbiPrim("Bool") -> `${expr} ? 1 : 0`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    `${expr} === null ? 0 : ${marshalJsToWasm(expr, args[0], ctxLabel)}`
+  | _ -> expr
+  }
+}
+
+private fun marshalWasmToJs(
+  expr: String,
+  ty: Skbind.AbiType,
+  ctxLabel: String,
+): String {
+  validateWasmType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("String") -> `__helpers.importString(${expr})`
+  | Skbind.AbiPrim("Bool") -> `${expr} !== 0`
+  | Skbind.AbiPrim("UInt32") -> `(${expr} >>> 0)`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    `${expr} === 0 ? null : ${marshalWasmToJs(expr, args[0], ctxLabel)}`
+  | Skbind.AbiApply(name, _) ->
+    `(${expr} as OpaqueHandle<"${Skbind.escapeJsStringLiteral(name)}">)`
+  | _ -> expr
+  }
+}
+
+private fun renderWasmRawExportSig(f: Skbind.AbiFunction): String {
+  params = f.params
+    .mapWithIndex((i, p) ->
+      `_p_${i}_${paramName(p, i)}: ${wasmRawType(p.type, f.symbol)}`
+    )
+    .join(", ");
+  rawKey = Skbind.escapeJsStringLiteral(f.symbol);
+  `  ["${rawKey}"](${params}): ${wasmRawType(f.returnType, f.symbol)};`
+}
+
+private fun renderWasmExportWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  rawKey = Skbind.escapeJsStringLiteral(f.symbol);
+  pNames = f.params.mapWithIndex((i, p) -> `_p_${i}_${paramName(p, i)}`);
+  callArgs = f.params
+    .mapWithIndex((i, p) -> marshalJsToWasm(pNames[i], p.type, f.symbol))
+    .join(", ");
+  invoke = `__raw["${rawKey}"](${callArgs})`;
+  body = if (isNever(f.returnType)) {
+    `${invoke};\n        throw new Error("unreachable: ${rawKey}");`
+  } else if (isVoid(f.returnType)) {
+    `${invoke};`
+  } else {
+    `const __rawRes = ${invoke};\n        return ${marshalWasmToJs(
+      "__rawRes",
+      f.returnType,
+      f.symbol,
+    )};`
+  };
+  if (f.executionMode == "async_worker") {
+    Array[
+      `    ${sym}(${pNames.join(", ")}) {`,
+      `      return Promise.resolve().then(() =>`,
+      `        __helpers.runWithGC(() => {`,
+      `          ${body}`,
+      `        }),`,
+      `      );`,
+      `    },`,
+    ].join("\n")
+  } else {
+    Array[
+      `    ${sym}(${pNames.join(", ")}) {`,
+      `      return __helpers.runWithGC(() => {`,
+      `        ${body}`,
+      `      });`,
+      `    },`,
+    ].join("\n")
+  }
+}
+
+private fun renderWasmImportWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  rawKey = Skbind.escapeJsStringLiteral(f.symbol);
+  pDecls = f.params
+    .mapWithIndex((i, p) ->
+      `_p_${i}_${paramName(p, i)}: ${wasmRawType(p.type, f.symbol)}`
+    )
+    .join(", ");
+  jsArgs = f.params
+    .mapWithIndex((i, p) ->
+      marshalWasmToJs(`_p_${i}_${paramName(p, i)}`, p.type, f.symbol)
+    )
+    .join(", ");
+  call = `__toBinding.${sym}(${jsArgs})`;
+  if (isNever(f.returnType)) {
+    Array[
+      `    ["${rawKey}"](${pDecls}): never {`,
+      `      ${call};`,
+      `      throw new Error("unreachable: ${rawKey}");`,
+      `    },`,
+    ].join("\n")
+  } else if (isVoid(f.returnType)) {
+    Array[
+      `    ["${rawKey}"](${pDecls}): void {`,
+      `      ${call};`,
+      `    },`,
+    ].join("\n")
+  } else {
+    Array[
+      `    ["${rawKey}"](${pDecls}): ${wasmRawType(f.returnType, f.symbol)} {`,
+      `      const __res = ${call};`,
+      `      return ${marshalJsToWasm("__res", f.returnType, f.symbol)};`,
+      `    },`,
+    ].join("\n")
+  }
+}
+
+// --- N-API C++ helpers ---
+
+private fun validateNapiType(ty: Skbind.AbiType, ctxLabel: String): void {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiTparam(name) ->
+    throw Skbind.AbiParseError(
+      `Unsupported unmonomorphized type parameter '${name}' in N-API ABI (${ctxLabel})`,
+    )
+  | Skbind.AbiFun _ ->
+    throw Skbind.AbiParseError(
+      `Unsupported AbiFun type in N-API ABI (${ctxLabel})`,
+    )
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    inner = args[0].unwrapModifiers();
+    if (!isNullablePointerType(inner)) {
+      throw Skbind.AbiParseError(
+        `Unsupported Option<non-pointer> type in N-API ABI (${ctxLabel}): only Option<String> and Option<OpaqueHandle> are supported`,
+      )
+    }
+  | _ -> void
+  }
+}
+
+private fun mapAbiTypeToC(ty: Skbind.AbiType, ctxLabel: String): String {
+  validateNapiType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "void"
+  | Skbind.AbiPrim(name) ->
+    name match {
+    | "Void" -> "void"
+    | "Bool" -> "uint32_t"
+    | "Int" -> "int64_t"
+    | "Int8" -> "int8_t"
+    | "Int16" -> "int16_t"
+    | "Int32" | "Char" -> "int32_t"
+    | "UInt8" -> "uint8_t"
+    | "UInt16" -> "uint16_t"
+    | "UInt32" -> "uint32_t"
+    | "Float" -> "double"
+    | "String" -> "char*"
+    | _ -> "void*"
+    }
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    args[0].unwrapModifiers() match {
+    | Skbind.AbiPrim("String") -> "char*"
+    | _ -> "void*"
+    }
+  | _ -> "void*"
+  }
+}
+
+private fun jsToCArg(
+  infoExpr: String,
+  idx: Int,
+  ty: Skbind.AbiType,
+  ctxLabel: String,
+): String {
+  validateNapiType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("Bool") -> `RequireBool(env, ${infoExpr}, ${idx})`
+  | Skbind.AbiPrim("Int") -> `RequireInt64(env, ${infoExpr}, ${idx})`
+  | Skbind.AbiPrim("Int8") ->
+    `RequireIntInRange<int8_t>(env, ${infoExpr}, ${idx}, -128, 127)`
+  | Skbind.AbiPrim("Int16") ->
+    `RequireIntInRange<int16_t>(env, ${infoExpr}, ${idx}, -32768, 32767)`
+  | Skbind.AbiPrim("Int32" | "Char") ->
+    `RequireIntInRange<int32_t>(env, ${infoExpr}, ${idx}, -2147483648LL, 2147483647LL)`
+  | Skbind.AbiPrim("UInt8") ->
+    `RequireIntInRange<uint8_t>(env, ${infoExpr}, ${idx}, 0, 255)`
+  | Skbind.AbiPrim("UInt16") ->
+    `RequireIntInRange<uint16_t>(env, ${infoExpr}, ${idx}, 0, 65535)`
+  | Skbind.AbiPrim("UInt32") ->
+    `RequireIntInRange<uint32_t>(env, ${infoExpr}, ${idx}, 0, 4294967295LL)`
+  | Skbind.AbiPrim("Float") -> `RequireDouble(env, ${infoExpr}, ${idx})`
+  | Skbind.AbiPrim("String") -> `RequireSKString(env, ${infoExpr}, ${idx})`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    args[0].unwrapModifiers() match {
+    | Skbind.AbiPrim("String") ->
+      `RequireOptionalSKString(env, ${infoExpr}, ${idx})`
+    | _ -> `RequireOptionalExternal(env, ${infoExpr}, ${idx})`
+    }
+  | _ -> `RequireExternal(env, ${infoExpr}, ${idx})`
+  }
+}
+
+private fun cToJsVal(
+  envExpr: String,
+  valExpr: String,
+  ty: Skbind.AbiType,
+  ctxLabel: String,
+): String {
+  validateNapiType(ty, ctxLabel);
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("Void")
+  | Skbind.AbiNever() ->
+    `${envExpr}.Undefined()`
+  | Skbind.AbiPrim("Bool") -> `Napi::Boolean::New(${envExpr}, ${valExpr} != 0)`
+  | Skbind.AbiPrim("Int") -> `Napi::BigInt::New(${envExpr}, ${valExpr})`
+  | Skbind.AbiPrim(
+    "Int8"
+    | "Int16"
+    | "Int32"
+    | "UInt8"
+    | "UInt16"
+    | "UInt32"
+    | "Char"
+    | "Float",
+  ) ->
+    `Napi::Number::New(${envExpr}, static_cast<double>(${valExpr}))`
+  | Skbind.AbiPrim("String") -> `FromSKString(${envExpr}, ${valExpr})`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    args[0].unwrapModifiers() match {
+    | Skbind.AbiPrim("String") -> `FromSKString(${envExpr}, ${valExpr})`
+    | _ ->
+      `(${valExpr} == nullptr ? ${envExpr}.Null() : Napi::External<void>::New(${envExpr}, ${valExpr}))`
+    }
+  | _ ->
+    `(${valExpr} == nullptr ? ${envExpr}.Null() : Napi::External<void>::New(${envExpr}, ${valExpr}))`
+  }
+}
+
+private fun isStringType(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() is Skbind.AbiPrim("String")
+}
+
+private fun isOptionStringType(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    args[0].unwrapModifiers() is Skbind.AbiPrim("String")
+  | _ -> false
+  }
+}
+
+private fun asyncWorkerFieldType(ty: Skbind.AbiType, ctxLabel: String): String {
+  if (isStringType(ty)) {
+    "std::string"
+  } else if (isOptionStringType(ty)) {
+    "std::optional<std::string>"
+  } else {
+    mapAbiTypeToC(ty, ctxLabel)
+  }
+}
+
+private fun renderNapiDecl(f: Skbind.AbiFunction): String {
+  ret = mapAbiTypeToC(f.returnType, f.symbol);
+  params = f.params
+    .mapWithIndex((i, p) ->
+      `${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i}_${paramName(p, i)}`
+    )
+    .join(", ");
+  `  ${ret} ${f.symbol}(${params});`
+}
+
+private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  cRet = mapAbiTypeToC(f.returnType, f.symbol);
+  lines = mutable Vector<String>[];
+
+  if (f.executionMode == "async_worker") {
+    for (p in f.params) {
+      if (isOpaqueHandleType(p.type)) {
+        throw Skbind.AbiParseError(
+          `Unsupported OpaqueHandle parameter '${
+            p.name
+          }' in async_worker export '${
+            f.symbol
+          }': raw Skip handles cannot safely cross worker threads`,
+        )
+      }
+    };
+    if (isOpaqueHandleType(f.returnType)) {
+      throw Skbind.AbiParseError(
+        `Unsupported OpaqueHandle return type in async_worker export '${
+          f.symbol
+        }': raw Skip handles cannot outlive worker obstack`,
+      )
+    };
+    workerCls = `AsyncWorker_${sym}`;
+    retFieldTy = if (cRet == "void") "" else {
+      asyncWorkerFieldType(f.returnType, f.symbol)
+    };
+    ctorParams = f.params
+      .mapWithIndex((i, p) ->
+        `${asyncWorkerFieldType(p.type, f.symbol)} sk_arg_${i}`
+      )
+      .join(", ");
+    ctorInits = f.params
+      .mapWithIndex((i, p) ->
+        if (isStringType(p.type) || isOptionStringType(p.type)) {
+          `arg_${i}_(std::move(sk_arg_${i}))`
+        } else {
+          `arg_${i}_(sk_arg_${i})`
+        }
+      )
+      .join(", ");
+
+    lines.push(`class ${workerCls} final : public Napi::AsyncWorker {`);
+    lines.push(" public:");
+    ctorSep = if (ctorParams.isEmpty()) "" else `, ${ctorParams}`;
+    initSep = if (ctorInits.isEmpty()) "" else `, ${ctorInits}`;
+    lines.push(
+      `  ${workerCls}(Napi::Env env, Napi::Promise::Deferred deferred${ctorSep})`,
+    );
+    lines.push(
+      `      : Napi::AsyncWorker(env), deferred_(deferred)${initSep} {}`,
+    );
+    lines.push("  void Execute() override {");
+    lines.push("    try {");
+    lines.push(
+      "      std::lock_guard<std::recursive_mutex> lock(kSkipRuntimeMutex);",
+    );
+    lines.push("      ObstackGuard obstack;");
+    execArgs = mutable Vector<String>[];
+    for (i => p in f.params) {
+      if (isStringType(p.type)) {
+        lines.push(
+          `      char* sk_str_${i} = sk_string_create(arg_${i}_.data(), static_cast<uint32_t>(arg_${i}_.size()));`,
+        );
+        execArgs.push(`sk_str_${i}`)
+      } else if (isOptionStringType(p.type)) {
+        lines.push(
+          `      char* sk_str_${i} = arg_${i}_.has_value() ? sk_string_create(arg_${i}_->data(), static_cast<uint32_t>(arg_${i}_->size())) : nullptr;`,
+        );
+        execArgs.push(`sk_str_${i}`)
+      } else {
+        execArgs.push(`arg_${i}_`)
+      }
+    };
+    callExpr = `${f.symbol}(${execArgs.toArray().join(", ")})`;
+    if (cRet == "void") {
+      lines.push(`      ${callExpr};`)
+    } else if (isStringType(f.returnType)) {
+      lines.push(`      char* raw_res = ${callExpr};`);
+      lines.push("      result_ = SKStringToStdString(raw_res);")
+    } else if (isOptionStringType(f.returnType)) {
+      lines.push(`      char* raw_res = ${callExpr};`);
+      lines.push(
+        "      result_ = raw_res != nullptr ? std::optional<std::string>(SKStringToStdString(raw_res)) : std::nullopt;",
+      )
+    } else {
+      lines.push(`      result_ = ${callExpr};`)
+    };
+    lines.push("    } catch (const skbinding::SkipException& e) {");
+    lines.push("      SetError(std::string(e.name()) + \": \" + e.what());");
+    lines.push("    } catch (const std::exception& e) {");
+    lines.push("      SetError(e.what());");
+    lines.push("    } catch (...) {");
+    lines.push("      SetError(\"Unknown native exception\");");
+    lines.push("    }");
+    lines.push("  }");
+    lines.push("  void OnOK() override {");
+    lines.push("    Napi::Env env = Env();");
+    resolveVal = if (cRet == "void") {
+      "env.Undefined()"
+    } else if (isStringType(f.returnType)) {
+      "Napi::String::New(env, result_)"
+    } else if (isOptionStringType(f.returnType)) {
+      "(result_.has_value() ? Napi::String::New(env, *result_) : env.Null())"
+    } else {
+      cToJsVal("env", "result_", f.returnType, f.symbol)
+    };
+    lines.push(`    deferred_.Resolve(${resolveVal});`);
+    lines.push("  }");
+    lines.push("  void OnError(const Napi::Error& err) override {");
+    lines.push("    deferred_.Reject(err.Value());");
+    lines.push("  }");
+    lines.push(" private:");
+    lines.push("  Napi::Promise::Deferred deferred_;");
+    if (cRet != "void") {
+      lines.push(`  ${retFieldTy} result_{};`)
+    };
+    for (i => p in f.params) {
+      lines.push(`  ${asyncWorkerFieldType(p.type, f.symbol)} arg_${i}_;`)
+    };
+    lines.push("};");
+    lines.push("");
+    lines.push(`Napi::Value Wrap_${sym}(const Napi::CallbackInfo& info) {`);
+    lines.push("  Napi::Env env = info.Env();");
+    lines.push(`  if (info.Length() != ${f.params.size()}) {`);
+    lines.push(
+      `    throw Napi::TypeError::New(env, "Expected ${f.params.size()} argument(s) for ${Skbind.escapeStringLiteral(
+        f.symbol,
+      )}");`,
+    );
+    lines.push("  }");
+    argVars = mutable Vector<String>[];
+    for (i => p in f.params) {
+      if (isStringType(p.type)) {
+        argVars.push(`std::move(sk_arg_${i})`);
+        lines.push(
+          `  std::string sk_arg_${i} = RequireStdString(env, info[${i}], ${i});`,
+        )
+      } else if (isOptionStringType(p.type)) {
+        argVars.push(`std::move(sk_arg_${i})`);
+        lines.push(
+          `  std::optional<std::string> sk_arg_${i} = RequireOptionalStdString(env, info[${i}], ${i});`,
+        )
+      } else {
+        argVars.push(`sk_arg_${i}`);
+        lines.push(
+          `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+            `info[${i}]`,
+            i,
+            p.type,
+            f.symbol,
+          )};`,
+        )
+      }
+    };
+    lines.push("  auto deferred = Napi::Promise::Deferred::New(env);");
+    argsSep = if (argVars.isEmpty()) "" else {
+      `, ${argVars.toArray().join(", ")}`
+    };
+    lines.push(`  auto* worker = new ${workerCls}(env, deferred${argsSep});`);
+    lines.push("  worker->Queue();");
+    lines.push("  return deferred.Promise();");
+    lines.push("}")
+  } else {
+    lines.push(`Napi::Value Wrap_${sym}(const Napi::CallbackInfo& info) {`);
+    lines.push("  Napi::Env env = info.Env();");
+    lines.push(`  if (info.Length() != ${f.params.size()}) {`);
+    lines.push(
+      `    throw Napi::TypeError::New(env, "Expected ${f.params.size()} argument(s) for ${Skbind.escapeCppStringLiteral(
+        f.symbol,
+      )}");`,
+    );
+    lines.push("  }");
+    lines.push(
+      "  std::lock_guard<std::recursive_mutex> sk_lock(kSkipRuntimeMutex);",
+    );
+    if (!isOpaqueHandleType(f.returnType)) {
+      lines.push("  ObstackGuard sk_obstack;")
+    };
+    argVars = mutable Vector<String>[];
+    for (i => p in f.params) {
+      argVars.push(`sk_arg_${i}`);
+      lines.push(
+        `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+          `info[${i}]`,
+          i,
+          p.type,
+          f.symbol,
+        )};`,
+      )
+    };
+    callExpr = `${f.symbol}(${argVars.toArray().join(", ")})`;
+    if (cRet == "void") {
+      lines.push(
+        `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+      );
+      lines.push("  return env.Undefined();")
+    } else {
+      lines.push(`  ${cRet} sk_res = {};`);
+      lines.push(
+        `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
+      );
+      lines.push("  if (env.IsExceptionPending()) {");
+      lines.push("    return env.Undefined();");
+      lines.push("  }");
+      lines.push(
+        `  return ${cToJsVal("env", "sk_res", f.returnType, f.symbol)};`,
+      )
+    };
+    lines.push("}")
+  };
+  lines.toArray().join("\n")
+}
+
+private fun cDefaultReturnStmt(cRet: String): String {
+  if (cRet == "void") {
+    "return;"
+  } else if (cRet == "char*" || cRet == "void*") {
+    "return nullptr;"
+  } else {
+    "return {};"
+  }
+}
+
+private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  cRet = mapAbiTypeToC(f.returnType, f.symbol);
+  params = f.params
+    .mapWithIndex((i, p) ->
+      `${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i}_${paramName(p, i)}`
+    )
+    .join(", ");
+  lines = mutable Vector<String>[];
+
+  if (f.executionMode == "callback_async") {
+    if (cRet != "void") {
+      throw Skbind.AbiParseError(
+        `callback_async import '${f.symbol}' must have Void return type`,
+      )
+    };
+    for (p in f.params) {
+      if (isOpaqueHandleType(p.type)) {
+        throw Skbind.AbiParseError(
+          `Unsupported OpaqueHandle parameter '${
+            p.name
+          }' in callback_async import '${
+            f.symbol
+          }': raw Skip handles cannot safely cross worker threads`,
+        )
+      }
+    };
+    lines.push(`void ${f.symbol}(${params}) {`);
+    lines.push("  try {");
+    lines.push("    auto sk_state = GetAsyncToBindingState();");
+    lines.push("    if (!sk_state) { return; }");
+    fields = mutable Vector<String>[];
+    captures = mutable Vector<String>[];
+    jsArgs = mutable Vector<String>[];
+    for (i => p in f.params) {
+      pExpr = `sk_arg_${i}_${paramName(p, i)}`;
+      fName = `f_${i}`;
+      if (isStringType(p.type)) {
+        fields.push(`std::string ${fName};`);
+        captures.push(`SKStringToStdString(${pExpr})`);
+        jsArgs.push(`Napi::String::New(sk_env, sk_p->${fName})`)
+      } else if (isOptionStringType(p.type)) {
+        fields.push(`std::optional<std::string> ${fName};`);
+        captures.push(
+          `(${pExpr} != nullptr ? std::optional<std::string>(SKStringToStdString(${pExpr})) : std::nullopt)`,
+        );
+        jsArgs.push(
+          `(sk_p->${fName}.has_value() ? Napi::String::New(sk_env, *sk_p->${fName}) : sk_env.Null())`,
+        )
+      } else {
+        fields.push(`${mapAbiTypeToC(p.type, f.symbol)} ${fName};`);
+        captures.push(pExpr);
+        jsArgs.push(cToJsVal("sk_env", `sk_p->${fName}`, p.type, f.symbol))
+      }
+    };
+    lines.push(
+      "    std::lock_guard<std::mutex> sk_lock(sk_state->tsfn_mutex);",
+    );
+    lines.push(
+      `    if (sk_state->closed.load() || !sk_state->has_tsfn_${sym}) {`,
+    );
+    lines.push("      return;");
+    lines.push("    }");
+    lines.push(`    struct SkPayload { ${fields.toArray().join(" ")} };`);
+    lines.push(
+      `    auto* sk_data = new SkPayload{${captures.toArray().join(", ")}};`,
+    );
+    lines.push(
+      `    napi_status sk_status = sk_state->tsfn_${sym}.NonBlockingCall(`,
+    );
+    lines.push(
+      "      sk_data, [](Napi::Env sk_env, Napi::Function sk_jsFn, SkPayload* sk_raw) {",
+    );
+    lines.push("        std::unique_ptr<SkPayload> sk_p(sk_raw);");
+    lines.push(
+      "        if (sk_env == nullptr || sk_jsFn.IsEmpty()) { return; }",
+    );
+    lines.push("        try {");
+    lines.push(`          sk_jsFn.Call({${jsArgs.toArray().join(", ")}});`);
+    lines.push("        } catch (...) {");
+    lines.push("        }");
+    lines.push("      });");
+    lines.push("    if (sk_status != napi_ok) {");
+    lines.push("      delete sk_data;");
+    lines.push("    }");
+    lines.push("  } catch (...) {");
+    lines.push("  }");
+    lines.push("}")
+  } else {
+    rawSym = Skbind.escapeCppStringLiteral(f.symbol);
+    defaultRet = cDefaultReturnStmt(cRet);
+    lines.push(`${cRet} ${f.symbol}(${params}) {`);
+    lines.push("  try {");
+    lines.push("    auto sk_state = GetSyncToBindingState();");
+    lines.push(
+      "    if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
+    );
+    lines.push(`      ${defaultRet}`);
+    lines.push("    }");
+    lines.push("    Napi::Env sk_env = sk_state->callbacks.Env();");
+    lines.push("    Napi::HandleScope sk_scope(sk_env);");
+    lines.push("    Napi::Object sk_cb = sk_state->callbacks.Value();");
+    jsArgs = f.params
+      .mapWithIndex((i, p) ->
+        cToJsVal("sk_env", `sk_arg_${i}_${paramName(p, i)}`, p.type, f.symbol)
+      )
+      .join(", ");
+    lines.push(`    std::vector<napi_value> sk_args = {${jsArgs}};`);
+    if (cRet == "void") {
+      lines.push(
+        `    skbinding::CallJSVoidFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+      )
+    } else if (isOptionStringType(f.returnType)) {
+      lines.push(
+        `    return skbinding::CallJSNullableStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+      )
+    } else if (cRet == "char*") {
+      lines.push(
+        `    return skbinding::CallJSStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+      )
+    } else if (cRet == "void*") {
+      lines.push(
+        `    return skbinding::CallJSNullableFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int")) {
+      lines.push(
+        `    return CallJSBigInt64Function(sk_env, sk_cb, "${rawSym}", sk_args);`,
+      )
+    } else {
+      lines.push(
+        `    return static_cast<${cRet}>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${rawSym}", sk_args));`,
+      )
+    };
+    lines.push("  } catch (...) {");
+    lines.push(`    ${defaultRet}`);
+    lines.push("  }");
+    lines.push("}")
+  };
+  lines.toArray().join("\n")
+}
+
+private fun collectAllDir(
+  context: mutable SKStore.Context,
+  src: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  dirName: SKStore.DirName,
+): SKStore.EHandle<SKStore.UnitID, SKStore.StringFile> {
+  src.map(
+    SKStore.UnitID::keyType,
+    SKStore.StringFile::type,
+    context,
+    dirName,
+    (_ctx, writer, key, values) ~> {
+      val = uniqueValue(values, `${src.dirName}:${key.value}`);
+      writer.set(SKStore.UnitID::singleton, val)
+    },
+  )
+}
+
+private fun readCollected(
+  context: mutable SKStore.Context,
+  collected: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+): Array<String> {
+  collected.getArray(context, SKStore.UnitID::singleton).map(v -> v.value)
+}
+
+/**
+ * Build the reactive SKStore binding generator graph for TypeScript, Wasm,
+ * and N-API C++.
+ *
+ * Returns a `ContextDir` (`EHandle<SKStore.SID, SKStore.StringFile>`) keyed by
+ * output filename (`binding.generated.ts`, `wasm.generated.ts`,
+ * `tojs.generated.cc`, `fromjs.generated.cc`).
+ */
+fun graph(
+  context: mutable SKStore.Context,
+  abiDirs: Skbind.AbiDirs,
+  prefix: String = "/skbind-js",
+): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  base = Skbind.normalizePrefix(prefix);
+
+  // Per-symbol mappers (recompute only the changed symbol).
+  tsTypeDefDir = abiDirs.types.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/ts/type_def/`),
+    (ctx, writer, key, values) ~> {
+      td = uniqueValue(values, `types:${key.value}`);
+      writer.set(
+        key,
+        SKStore.StringFile(renderTsTypeDef(ctx, abiDirs.types, td)),
+      )
+    },
+  );
+  tsExportSigDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/ts/export_sig/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderTsMethodSig(f, true)))
+    },
+  );
+  tsImportSigDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/ts/import_sig/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderTsMethodSig(f, false)))
+    },
+  );
+
+  wasmExportRawDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/wasm/export_raw/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderWasmRawExportSig(f)))
+    },
+  );
+  wasmExportWrapDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/wasm/export_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderWasmExportWrap(f)))
+    },
+  );
+  wasmImportWrapDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/wasm/import_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderWasmImportWrap(f)))
+    },
+  );
+
+  napiToJsDeclDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/tojs_decl/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderNapiDecl(f)))
+    },
+  );
+  napiToJsWrapDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/tojs_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderNapiToJsWrap(f)))
+    },
+  );
+  napiToJsRegDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/tojs_reg/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      writer.set(
+        key,
+        SKStore.StringFile(
+          `  skbinding::AddFunction(env, exports, "${Skbind.escapeStringLiteral(
+            f.symbol,
+          )}", Wrap_${Skbind.sanitizeIdent(f.symbol)});`,
+        ),
+      )
+    },
+  );
+
+  napiFromJsTsfnFieldDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_field/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      if (f.executionMode == "callback_async") {
+        sym = Skbind.sanitizeIdent(f.symbol);
+        writer.set(
+          key,
+          SKStore.StringFile(
+            `  Napi::ThreadSafeFunction tsfn_${sym};\n  bool has_tsfn_${sym} = false;`,
+          ),
+        )
+      }
+    },
+  );
+  napiFromJsTsfnReleaseDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_release/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      if (f.executionMode == "callback_async") {
+        sym = Skbind.sanitizeIdent(f.symbol);
+        writer.set(
+          key,
+          SKStore.StringFile(
+            `    if (has_tsfn_${sym}) { has_tsfn_${sym} = false; tsfn_${sym}.Release(); }`,
+          ),
+        )
+      }
+    },
+  );
+  napiFromJsTsfnInitDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_init/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      if (f.executionMode == "callback_async") {
+        sym = Skbind.sanitizeIdent(f.symbol);
+        rawSym = Skbind.escapeCppStringLiteral(f.symbol);
+        writer.set(
+          key,
+          SKStore.StringFile(
+            Array[
+              `  if (callbacks.Has("${rawSym}") && callbacks.Get("${rawSym}").IsFunction()) {`,
+              `    state->tsfn_${sym} = Napi::ThreadSafeFunction::New(env, callbacks.Get("${rawSym}").As<Napi::Function>(), "${rawSym}", 0, 1);`,
+              `    state->has_tsfn_${sym} = true;`,
+              `    state->tsfn_${sym}.Unref(env);`,
+              `  }`,
+            ].join("\n"),
+          ),
+        )
+      }
+    },
+  );
+  napiFromJsImplDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/napi/fromjs_impl/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      writer.set(key, SKStore.StringFile(renderNapiFromJsImpl(f)))
+    },
+  );
+
+  wasmExportUsesOpaqueDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/wasm/export_uses_opaque/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `exports:${key.value}`);
+      if (isOpaqueHandleType(f.returnType)) {
+        writer.set(key, SKStore.StringFile("1"))
+      }
+    },
+  );
+  wasmImportUsesOpaqueDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/wasm/import_uses_opaque/`),
+    (_ctx, writer, key, values) ~> {
+      f = uniqueValue(values, `imports:${key.value}`);
+      if (f.params.any(p -> isOpaqueHandleType(p.type))) {
+        writer.set(key, SKStore.StringFile("1"))
+      }
+    },
+  );
+
+  // Reactive aggregations onto UnitID::singleton so additions, edits, and
+  // removals of any symbol key invalidate only the subscribing output files.
+  tsTypeDefAll = collectAllDir(
+    context,
+    tsTypeDefDir,
+    SKStore.DirName::create(`${base}/ts/type_def_all/`),
+  );
+  tsExportSigAll = collectAllDir(
+    context,
+    tsExportSigDir,
+    SKStore.DirName::create(`${base}/ts/export_sig_all/`),
+  );
+  tsImportSigAll = collectAllDir(
+    context,
+    tsImportSigDir,
+    SKStore.DirName::create(`${base}/ts/import_sig_all/`),
+  );
+
+  wasmExportRawAll = collectAllDir(
+    context,
+    wasmExportRawDir,
+    SKStore.DirName::create(`${base}/wasm/export_raw_all/`),
+  );
+  wasmExportWrapAll = collectAllDir(
+    context,
+    wasmExportWrapDir,
+    SKStore.DirName::create(`${base}/wasm/export_wrap_all/`),
+  );
+  wasmImportWrapAll = collectAllDir(
+    context,
+    wasmImportWrapDir,
+    SKStore.DirName::create(`${base}/wasm/import_wrap_all/`),
+  );
+  wasmExportUsesOpaqueAll = collectAllDir(
+    context,
+    wasmExportUsesOpaqueDir,
+    SKStore.DirName::create(`${base}/wasm/export_uses_opaque_all/`),
+  );
+  wasmImportUsesOpaqueAll = collectAllDir(
+    context,
+    wasmImportUsesOpaqueDir,
+    SKStore.DirName::create(`${base}/wasm/import_uses_opaque_all/`),
+  );
+
+  napiToJsDeclAll = collectAllDir(
+    context,
+    napiToJsDeclDir,
+    SKStore.DirName::create(`${base}/napi/tojs_decl_all/`),
+  );
+  napiToJsWrapAll = collectAllDir(
+    context,
+    napiToJsWrapDir,
+    SKStore.DirName::create(`${base}/napi/tojs_wrap_all/`),
+  );
+  napiToJsRegAll = collectAllDir(
+    context,
+    napiToJsRegDir,
+    SKStore.DirName::create(`${base}/napi/tojs_reg_all/`),
+  );
+
+  napiFromJsTsfnFieldAll = collectAllDir(
+    context,
+    napiFromJsTsfnFieldDir,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_field_all/`),
+  );
+  napiFromJsTsfnReleaseAll = collectAllDir(
+    context,
+    napiFromJsTsfnReleaseDir,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_release_all/`),
+  );
+  napiFromJsTsfnInitAll = collectAllDir(
+    context,
+    napiFromJsTsfnInitDir,
+    SKStore.DirName::create(`${base}/napi/fromjs_tsfn_init_all/`),
+  );
+  napiFromJsImplAll = collectAllDir(
+    context,
+    napiFromJsImplDir,
+    SKStore.DirName::create(`${base}/napi/fromjs_impl_all/`),
+  );
+
+  // Per-file assembly dirs (each subscribes ONLY to its own upstream dirs).
+  tsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/ts/`),
+    (ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "abi/meta");
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${Skbind.sanitizeCommentLine(meta.target)}`,
+        "",
+        "export type OpaqueHandle<Tag extends string = string> = number & {",
+        "  readonly __skipHandleTag?: Tag;",
+        "};",
+        "",
+      ];
+      for (td in readCollected(ctx, tsTypeDefAll)) {
+        lines.push(td);
+        lines.push("")
+      };
+      lines.push("export interface FromBinding {");
+      for (sig in readCollected(ctx, tsExportSigAll)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("export interface ToBinding {");
+      for (sig in readCollected(ctx, tsImportSigAll)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      writer.set(
+        SKStore.SID("binding.generated.ts"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  wasmFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/wasm/`),
+    (ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "abi/meta");
+      exportWraps = readCollected(ctx, wasmExportWrapAll);
+      importWraps = readCollected(ctx, wasmImportWrapAll);
+      usesOpaque =
+        !readCollected(ctx, wasmExportUsesOpaqueAll).isEmpty() ||
+        !readCollected(ctx, wasmImportUsesOpaqueAll).isEmpty();
+      tsImports = if (usesOpaque) {
+        "FromBinding, OpaqueHandle, ToBinding"
+      } else {
+        "FromBinding, ToBinding"
+      };
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${Skbind.sanitizeCommentLine(meta.target)}`,
+        "",
+        `import type { ${tsImports} } from "./binding.generated.js";`,
+        "",
+        "export interface WasmBridgeHelpers {",
+        "  exportString(str: string): number;",
+        "  importString(ptr: number): string;",
+        "  runWithGC<T>(fn: () => T): T;",
+        "}",
+        "",
+        "export interface WasmRawExports {",
+      ];
+      for (sig in readCollected(ctx, wasmExportRawAll)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("export function createWasmBinding(");
+      lines.push("  __raw: WasmRawExports,");
+      lines.push("  __helpers: WasmBridgeHelpers,");
+      lines.push("): FromBinding {");
+      if (exportWraps.isEmpty()) {
+        lines.push("  void __raw;");
+        lines.push("  void __helpers;")
+      };
+      lines.push("  return {");
+      for (w in exportWraps) {
+        lines.push(w)
+      };
+      lines.push("  };");
+      lines.push("}");
+      lines.push("");
+      lines.push("export function createWasmImports(");
+      lines.push("  __toBinding: ToBinding,");
+      lines.push("  __helpers: WasmBridgeHelpers,");
+      lines.push("): Record<string, (...args: never[]) => unknown> {");
+      lines.push("  void __toBinding;");
+      lines.push("  void __helpers;");
+      lines.push("  return {");
+      for (w in importWraps) {
+        lines.push(w)
+      };
+      lines.push(
+        "  } as unknown as Record<string, (...args: never[]) => unknown>;",
+      );
+      lines.push("}");
+      lines.push("");
+      writer.set(
+        SKStore.SID("wasm.generated.ts"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  napiToJsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/napi_tojs/`),
+    (ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "abi/meta");
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${Skbind.sanitizeCommentLine(meta.target)}`,
+        "",
+        "#include <cmath>",
+        "#include <cstdint>",
+        "#include <mutex>",
+        "#include <optional>",
+        "#include <string>",
+        "#include <utility>",
+        "#include \"common.h\"",
+        "",
+        "namespace skipruntime::generated {",
+        "",
+        "extern \"C\" {",
+        "  char* sk_string_create(const char* buffer, uint32_t size);",
+        "  uint32_t SKIP_String_byteSize(char* str);",
+        "  SKObstack SKIP_new_Obstack();",
+        "  void SKIP_destroy_Obstack(SKObstack obstack);",
+      ];
+      for (d in readCollected(ctx, napiToJsDeclAll)) {
+        lines.push(d)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("namespace {");
+      lines.push("");
+      lines.push("[[maybe_unused]] std::recursive_mutex kSkipRuntimeMutex;");
+      lines.push("");
+      lines.push("struct [[maybe_unused]] ObstackGuard {");
+      lines.push("  SKObstack obstack;");
+      lines.push("  ObstackGuard() : obstack(SKIP_new_Obstack()) {}");
+      lines.push("  ~ObstackGuard() { SKIP_destroy_Obstack(obstack); }");
+      lines.push("  ObstackGuard(const ObstackGuard&) = delete;");
+      lines.push("  ObstackGuard& operator=(const ObstackGuard&) = delete;");
+      lines.push("};");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline Napi::Value FromSKString(Napi::Env env, char* s) {",
+      );
+      lines.push("  if (s == nullptr) { return env.Null(); }");
+      lines.push(
+        "  return Napi::String::New(env, s, SKIP_String_byteSize(s));",
+      );
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::string SKStringToStdString(char* s) {",
+      );
+      lines.push("  if (s == nullptr) { return std::string(); }");
+      lines.push("  return std::string(s, SKIP_String_byteSize(s));");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline uint32_t RequireBool(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsBoolean()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a boolean\");",
+      );
+      lines.push("  }");
+      lines.push("  return v.As<Napi::Boolean>().Value() ? 1u : 0u;");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline int64_t RequireInt64(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsBigInt()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a BigInt\");",
+      );
+      lines.push("  }");
+      lines.push("  bool lossless = false;");
+      lines.push("  int64_t out = v.As<Napi::BigInt>().Int64Value(&lossless);");
+      lines.push("  if (!lossless) {");
+      lines.push(
+        "    throw Napi::RangeError::New(env, \"Argument \" + std::to_string(idx) + \" overflows int64\");",
+      );
+      lines.push("  }");
+      lines.push("  return out;");
+      lines.push("}");
+      lines.push("");
+      lines.push("template <typename T>");
+      lines.push(
+        "[[maybe_unused]] inline T RequireIntInRange(Napi::Env env, Napi::Value v, size_t idx, long long minVal, long long maxVal) {",
+      );
+      lines.push(
+        "  static_assert(sizeof(T) <= 4, \"RequireIntInRange supports at most 32-bit integers\");",
+      );
+      lines.push("  if (!v.IsNumber()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a number\");",
+      );
+      lines.push("  }");
+      lines.push("  double d = v.As<Napi::Number>().DoubleValue();");
+      lines.push(
+        "  if (!std::isfinite(d) || std::trunc(d) != d || d < static_cast<double>(minVal) || d > static_cast<double>(maxVal)) {",
+      );
+      lines.push(
+        "    throw Napi::RangeError::New(env, \"Argument \" + std::to_string(idx) + \" is out of integer range\");",
+      );
+      lines.push("  }");
+      lines.push("  return static_cast<T>(static_cast<long long>(d));");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline double RequireDouble(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsNumber()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a number\");",
+      );
+      lines.push("  }");
+      lines.push("  return v.As<Napi::Number>().DoubleValue();");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline char* RequireSKString(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsString()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a string\");",
+      );
+      lines.push("  }");
+      lines.push("  return skbinding::ToSKString(v);");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline char* RequireOptionalSKString(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (v.IsNull() || v.IsUndefined()) { return nullptr; }");
+      lines.push("  return RequireSKString(env, v, idx);");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::string RequireStdString(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsString()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a string\");",
+      );
+      lines.push("  }");
+      lines.push("  return v.As<Napi::String>().Utf8Value();");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::optional<std::string> RequireOptionalStdString(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push(
+        "  if (v.IsNull() || v.IsUndefined()) { return std::nullopt; }",
+      );
+      lines.push("  return RequireStdString(env, v, idx);");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline void* RequireExternal(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsExternal()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be an External handle\");",
+      );
+      lines.push("  }");
+      lines.push("  return v.As<Napi::External<void>>().Data();");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline void* RequireOptionalExternal(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (v.IsNull() || v.IsUndefined()) { return nullptr; }");
+      lines.push("  return RequireExternal(env, v, idx);");
+      lines.push("}");
+      lines.push("");
+      lines.push("}  // namespace");
+      lines.push("");
+      for (w in readCollected(ctx, napiToJsWrapAll)) {
+        lines.push(w);
+        lines.push("")
+      };
+      lines.push(
+        "void InitGeneratedFromBinding(Napi::Env env, Napi::Object exports) {",
+      );
+      lines.push("  (void)env;");
+      lines.push("  (void)exports;");
+      for (r in readCollected(ctx, napiToJsRegAll)) {
+        lines.push(r)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("}  // namespace skipruntime::generated");
+      lines.push("");
+      writer.set(
+        SKStore.SID("tojs.generated.cc"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  napiFromJsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/napi_fromjs/`),
+    (ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "abi/meta");
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${Skbind.sanitizeCommentLine(meta.target)}`,
+        "",
+        "#include <atomic>",
+        "#include <cstdint>",
+        "#include <memory>",
+        "#include <mutex>",
+        "#include <optional>",
+        "#include <string>",
+        "#include <vector>",
+        "#include \"common.h\"",
+        "",
+        "namespace skipruntime::generated {",
+        "",
+        "extern \"C\" {",
+        "  uint32_t SKIP_String_byteSize(char* str);",
+        "}",
+        "",
+        "namespace {",
+        "",
+        "struct GeneratedToBindingState {",
+        "  Napi::ObjectReference callbacks;",
+        "  std::atomic<bool> closed{false};",
+        "  std::mutex tsfn_mutex;",
+      ];
+      for (f in readCollected(ctx, napiFromJsTsfnFieldAll)) {
+        lines.push(f)
+      };
+      lines.push("");
+      lines.push("  // Must only be called on the JS thread owning `env`.");
+      lines.push("  void ShutdownOnJsThread() {");
+      lines.push("    std::lock_guard<std::mutex> lock(tsfn_mutex);");
+      lines.push("    if (closed.exchange(true)) { return; }");
+      for (rel in readCollected(ctx, napiFromJsTsfnReleaseAll)) {
+        lines.push(rel)
+      };
+      lines.push("    callbacks.Reset();");
+      lines.push("    callbacks.SuppressDestruct();");
+      lines.push("  }");
+      lines.push("  ~GeneratedToBindingState() = default;");
+      lines.push("};");
+      lines.push("");
+      lines.push("struct InstanceHolder {");
+      lines.push("  std::shared_ptr<GeneratedToBindingState> state;");
+      lines.push("  ~InstanceHolder();");
+      lines.push("};");
+      lines.push("");
+      lines.push(
+        "thread_local std::shared_ptr<GeneratedToBindingState> tCurrentToBindingState;",
+      );
+      lines.push("std::mutex kAsyncStateMutex;");
+      lines.push(
+        "std::weak_ptr<GeneratedToBindingState> kAsyncToBindingState;",
+      );
+      lines.push("");
+      lines.push("InstanceHolder::~InstanceHolder() {");
+      lines.push("  if (state) {");
+      lines.push("    if (tCurrentToBindingState.get() == state.get()) {");
+      lines.push("      tCurrentToBindingState.reset();");
+      lines.push("    }");
+      lines.push("    {");
+      lines.push("      std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
+      lines.push(
+        "      if (kAsyncToBindingState.lock().get() == state.get()) {",
+      );
+      lines.push("        kAsyncToBindingState.reset();");
+      lines.push("      }");
+      lines.push("    }");
+      lines.push("    state->ShutdownOnJsThread();");
+      lines.push("  }");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::shared_ptr<GeneratedToBindingState> GetSyncToBindingState() {",
+      );
+      lines.push("  return tCurrentToBindingState;");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::shared_ptr<GeneratedToBindingState> GetAsyncToBindingState() {",
+      );
+      lines.push("  if (tCurrentToBindingState) {");
+      lines.push("    return tCurrentToBindingState;");
+      lines.push("  }");
+      lines.push("  std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
+      lines.push("  return kAsyncToBindingState.lock();");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline Napi::Value FromSKString(Napi::Env env, char* s) {",
+      );
+      lines.push("  if (s == nullptr) { return env.Null(); }");
+      lines.push(
+        "  return Napi::String::New(env, s, SKIP_String_byteSize(s));",
+      );
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline std::string SKStringToStdString(char* s) {",
+      );
+      lines.push("  if (s == nullptr) { return std::string(); }");
+      lines.push("  return std::string(s, SKIP_String_byteSize(s));");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline int64_t CallJSBigInt64Function(Napi::Env env, Napi::Object binding, const char* name, const std::vector<napi_value>& args) {",
+      );
+      lines.push("  Napi::Value prop = binding.Get(name);");
+      lines.push("  if (!prop.IsFunction()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, std::string(\"Callback '\") + name + \"' is not a function\");",
+      );
+      lines.push("  }");
+      lines.push(
+        "  Napi::Value res = prop.As<Napi::Function>().Call(binding, args);",
+      );
+      lines.push("  if (!res.IsBigInt()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, std::string(\"Callback '\") + name + \"' must return a BigInt\");",
+      );
+      lines.push("  }");
+      lines.push("  bool lossless = false;");
+      lines.push(
+        "  int64_t out = res.As<Napi::BigInt>().Int64Value(&lossless);",
+      );
+      lines.push("  if (!lossless) {");
+      lines.push(
+        "    throw Napi::RangeError::New(env, std::string(\"Callback '\") + name + \"' return value overflows int64\");",
+      );
+      lines.push("  }");
+      lines.push("  return out;");
+      lines.push("}");
+      lines.push("");
+      lines.push("}  // namespace");
+      lines.push("");
+      lines.push(
+        "void InitGeneratedToBinding(Napi::Env env, Napi::Object callbacks) {",
+      );
+      lines.push("  (void)env;");
+      lines.push("  (void)callbacks;");
+      lines.push("  auto state = std::make_shared<GeneratedToBindingState>();");
+      lines.push("  struct InitGuard {");
+      lines.push("    std::shared_ptr<GeneratedToBindingState> state;");
+      lines.push("    bool committed = false;");
+      lines.push("    ~InitGuard() {");
+      lines.push(
+        "      if (!committed && state) { try { state->ShutdownOnJsThread(); } catch (...) {} }",
+      );
+      lines.push("    }");
+      lines.push("  } init_guard{state, false};");
+      lines.push("  state->callbacks = Napi::Persistent(callbacks);");
+      for (init in readCollected(ctx, napiFromJsTsfnInitAll)) {
+        lines.push(init)
+      };
+      lines.push("  if (auto* prev = env.GetInstanceData<InstanceHolder>()) {");
+      lines.push("    if (prev->state) {");
+      lines.push(
+        "      if (tCurrentToBindingState.get() == prev->state.get()) {",
+      );
+      lines.push("        tCurrentToBindingState.reset();");
+      lines.push("      }");
+      lines.push("      prev->state->ShutdownOnJsThread();");
+      lines.push("    }");
+      lines.push("    prev->state = state;");
+      lines.push("  } else {");
+      lines.push("    env.SetInstanceData(new InstanceHolder{state});");
+      lines.push("  }");
+      lines.push("  init_guard.committed = true;");
+      lines.push("  tCurrentToBindingState = state;");
+      lines.push("  {");
+      lines.push("    std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
+      lines.push("    kAsyncToBindingState = state;");
+      lines.push("  }");
+      lines.push("}");
+      lines.push("");
+      lines.push("extern \"C\" {");
+      lines.push("");
+      for (impl in readCollected(ctx, napiFromJsImplAll)) {
+        lines.push(impl);
+        lines.push("")
+      };
+      lines.push("}  // extern \"C\"");
+      lines.push("");
+      lines.push("}  // namespace skipruntime::generated");
+      lines.push("");
+      writer.set(
+        SKStore.SID("fromjs.generated.cc"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  // Merge all 4 independently reactive file dirs into a single output ContextDir.
+  passthrough = (
+    _ctx: mutable SKStore.Context,
+    writer: mutable SKStore.TWriter<SKStore.SID, SKStore.StringFile>,
+    key: SKStore.SID,
+    values: mutable SKStore.NonEmptyIterator<SKStore.StringFile>,
+  ) ~> {
+    writer.set(key, uniqueValue(values, `out:${key.value}`))
+  };
+  SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    Array[
+      (tsFileDir, (passthrough, None())),
+      (wasmFileDir, (passthrough, None())),
+      (napiToJsFileDir, (passthrough, None())),
+      (napiFromJsFileDir, (passthrough, None())),
+    ],
+    SKStore.DirName::create(`${base}/out/`),
+  )
+}
+
+module end;
