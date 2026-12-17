@@ -1344,6 +1344,8 @@ FAKENH
     c_rc=0; tui_dispatch_key "C" || c_rc=$?
     check "tui_dispatch_key C: clears main-broken gate" "0/null/1" \
         "$c_rc/$(main_broken_json)/$(grep -c 'Cleared main-broken gate' <<<"$UI_MSG")"
+    check "DEFAULT_AGENT_CMD: passes --approval-policy auto-approve and --trust for headless runs" "1/1" \
+        "$(grep -c -- '--approval-policy auto-approve' <<<"$DEFAULT_AGENT_CMD")/$(grep -c -- '--trust' <<<"$DEFAULT_AGENT_CMD")"
 
     STATE_DIR=$saved_sd_mb
     LOG_FILE=$saved_lf_mb
