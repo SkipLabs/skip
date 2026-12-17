@@ -246,7 +246,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 ### Running & Updating a `Context`
 
 - **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}` and runs callback).
-- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$. Use `SKStore.runWithGcState(initCtx, initState, (ctx, state) ~> (nextState, op))` to carry ephemeral process-local frozen state across `CContinue` steps without persisting it in `context.globals`.
+- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue() | CStop())` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$. Use `SKStore.runWithGcState(initCtx, initState, (ctx, state) ~> (nextState, op))` to carry ephemeral process-local frozen state across `CContinue` steps without persisting it in `context.globals`.
 - **Single-shot exclusive transaction**: `SKStore.runLocked` or `SKStore.runWithResult<T>` (commits on `Success`, rolls back on `Failure`).
 - **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary obstack allocations between phases.
 - **Read-only snapshot**: `SKStore.withContext(ctx -> ...)`; throwaway speculative clone: `SKStore.withForkedContext(ctx, forked ~> ...)`.

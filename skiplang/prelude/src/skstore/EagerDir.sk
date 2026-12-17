@@ -1469,13 +1469,21 @@ base class EagerDir protected {
     FixedDataMap::create(data, tombs)
   }
 
-  fun purge(limit: Tick): this {
+  fun maybePurge(limit: Tick): ?this {
     // Mounted views borrow frozen producer buffers whose ticks belong to the
     // producer context, not this consumer context — never purge them here.
-    if (this.readOnly) return this;
+    if (this.readOnly) return None();
     this.tombLimit match { // tombLimit must be monotonic
-    | Some(tombLimit) if (limit.value <= tombLimit.value) -> return this
+    | Some(tombLimit) if (limit.value <= tombLimit.value) -> return None()
     | _ -> void
+    };
+    if (
+      this.data.nbrEntries == 0 &&
+      this.old.isEmpty() &&
+      this.fixedData.tombs.size() == 0 &&
+      this.purgedTicks.isEmpty()
+    ) {
+      return None()
     };
     fixedOld = this.purgeOld();
     fixedData = this.flattenData(limit);
@@ -1490,14 +1498,20 @@ base class EagerDir protected {
       };
       kept
     };
-    this with {
-      tombLimit => Some(limit),
-      data => DataMap::empty(),
-      old => SortedMap[],
-      fixedData,
-      fixedOld,
-      purgedTicks,
-    }
+    Some(
+      this with {
+        tombLimit => Some(limit),
+        data => DataMap::empty(),
+        old => SortedMap[],
+        fixedData,
+        fixedOld,
+        purgedTicks,
+      },
+    )
+  }
+
+  fun purge(limit: Tick): this {
+    this.maybePurge(limit).default(this)
   }
 
   fun getAllKeysWithValues(): SortedSet<Key> {
@@ -4076,38 +4090,6 @@ base class EagerDir protected {
 
   fun unsafeRemove(context: mutable Context, baseName: Key): void {
     this.unsafeWriteArray(context, baseName, Array[]);
-  }
-
-  fun import{targetCtx: mutable Context, tick: Tick}: void {
-    if (!this.input || this.creator is Some _) {
-      return void
-    };
-
-    (isReset, changedKeys) = this.inputChangesAfter(tick);
-    targetCtx.unsafeMaybeGetDir(this.dirName) match {
-    | None() -> void
-    | Some(EagerDir{input => true}) ->
-      entries = mutable Vector[];
-      for (key in changedKeys) {
-        for (srcValue in this.unsafeGetAllDataIterAfter(tick, key)) {
-          (_, source, writer, values) = srcValue;
-          entries.push((key, (source, writer, values)));
-        }
-      };
-      targetCtx.unsafeMaybeGetEagerDir(this.dirName) match {
-      | None() ->
-        if (this.creator is None()) {
-          targetCtx.setDir(this);
-        }
-      | Some(inputDir) ->
-        inputDir.writeArraySourceMany(
-          targetCtx,
-          entries.iterator(),
-          if (isReset) Some((this.dirName, changedKeys)) else None(),
-        )
-      }
-    | Some(_) -> invariant_violation("Error import: incompatible dir types")
-    }
   }
 
   fun typed(): TEagerDir;

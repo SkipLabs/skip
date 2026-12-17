@@ -497,9 +497,6 @@ void SKIP_invalid_utf8(void);
 SkipInt SKIP_isEq(char* obj1, char* obj2);
 uint32_t SKIP_is_string(char* obj);
 void SKIP_print_char(uint32_t);
-Context SKIP_resolve_context(uint64_t, Context context, Context obj,
-                             char* synchronizer, char* lockedF);
-void SKIP_call_after_unlock(char*, Context);
 
 void SKIP_throw(void*);
 void SKIP_clearExn(void);
@@ -514,15 +511,12 @@ uintptr_t sk_decr_ref_count(void*);
 void sk_free_size(void*, size_t);
 void sk_free_root(Contexts);
 Context SKIP_get_fork_context(Contexts, Fork);
-ContextsWithActions SKIP_check_fork_context_v2(Contexts, Fork, Context);
-Contexts SKIP_contexts_with_actions_get_contexts(ContextsWithActions);
-ContextsWithActions SKIP_contexts_with_actions_with_contexts(
-    ContextsWithActions, Contexts);
-Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
-                                 Context delta, char* synchronizer, char* lockF,
-                                 Fork fork, char** out_rtmp);
+void SKIP_contexts_init_if_missing(Contexts obj);
+void SKIP_unsafe_free_two(Contexts a, Contexts b);
 Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,
                                 Contexts resolved_contexts, uint32_t sync);
+Contexts SKIP_context_commit_no_lock(Contexts old_contexts,
+                                     Contexts resolved_contexts, uint32_t sync);
 uint32_t SKIP_has_fork_context(Contexts, Fork);
 
 void sk_global_lock(void);

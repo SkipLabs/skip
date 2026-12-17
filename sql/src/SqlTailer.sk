@@ -340,13 +340,12 @@ fun tailSub(
 
     // we are now considered established, even if we're about to fail.
     if (init && sub.destinationSource is Some _) {
-      runSql(options, (ctx) ~> {
+      runLockedSql(options, (ctx) ~> {
         SKDB.setReplicationState(
           ctx,
           sub.destinationSource.fromSome(),
           RSEstablished(),
         );
-        SKStore.CStop(None())
       })
     };
     !init = false;

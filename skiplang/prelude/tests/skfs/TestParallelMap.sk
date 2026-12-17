@@ -299,14 +299,14 @@ fun parallelMapLargeAndBorrowedOutputs(retainWorkerArenas: Bool): void {
       if (context.getGlobal("PARALLEL_LARGE_SYNC").isNone()) {
         context.replaceFromSaved(captured);
         context.setGlobal("PARALLEL_LARGE_SYNC", SKStore.IntFile(1));
-        SKStore.CContinue(None())
+        SKStore.CContinue()
       } else {
         for (i in Range(0, 4)) {
           value = output.get(context, SKStore.IID(i));
           invariant(value.data[1099999].value == i);
           invariant(value.borrowed[199].value == 199);
         };
-        SKStore.CStop(None())
+        SKStore.CStop()
       }
     } catch {
     | exn ->
@@ -538,12 +538,12 @@ fun testParallelMapRetainedAcrossPhaseSynchronization(): void {
           context.update();
         };
       };
-      if (stage == 3) SKStore.CStop(None()) else {
+      if (stage == 3) SKStore.CStop() else {
         context.setGlobal(
           "PARALLEL_RETAINED_STAGE",
           SKStore.IntFile(stage + 1),
         );
-        SKStore.CContinue(None())
+        SKStore.CContinue()
       }
     } catch {
     | exn ->

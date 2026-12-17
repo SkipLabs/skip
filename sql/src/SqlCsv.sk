@@ -355,9 +355,10 @@ fun applyDiffStrategy(
   sourceOverride: ?SKStore.Path = None(),
 ): ((
   mutable SKStore.Context,
-  mutable SKStore.Context,
+  SKStore.Tick,
   SKStore.Context,
-) ~> void) {
+  ?SKDB.StdoutCheckpointAck,
+) ~> ?SKDB.StdoutCheckpointAck) {
   writer = SKStore.Path::iid(table.dirName, identity);
 
   shouldShortCircuitUpdate = (context) ~> {
@@ -372,7 +373,7 @@ fun applyDiffStrategy(
     };
   };
 
-  checkpointAndAck = (context, delta) ~> {
+  checkpointAndAck = (context, startTick, acks) ~> {
     // the feedback table tracks the local writes that have been
     // acknowledged - and as a result controls purging for clients.
     // seed this if it hasn't already been done. this prevents a large
@@ -388,7 +389,7 @@ fun applyDiffStrategy(
         context,
         SKDB.feedbackTable(table.name.lower),
         identity,
-        delta.getTick(),
+        startTick,
       )
     | _ -> void
     };
@@ -403,16 +404,13 @@ fun applyDiffStrategy(
       // if there is a sourceOverride, the client doesn't know about this table,
       // and we've already ack'ed the table they are aware of.
       if (sourceOverride.isNone()) {
-        delta.setGlobal(
-          "Ack",
-          SKDB.StdoutCheckpointAck(
-            table.name.origName,
-            checkpointTick,
-            delta.getGlobal("Ack").map(SKDB.StdoutCheckpointAck::type),
-          ),
+        Some(
+          SKDB.StdoutCheckpointAck(table.name.origName, checkpointTick, acks),
         )
+      } else {
+        acks
       }
-    | _ -> void
+    | _ -> acks
     }
   };
 
@@ -463,10 +461,9 @@ fun applyDiffStrategy(
   // assignRows - if there are no constraints on the table then we
   // treat the relations as a multiset CRDT. inserts beat deletes when
   // concurrent.
-  assignRows = (newRoot, delta, root) ~> {
+  assignRows = (newRoot, startTick, root, acks) ~> {
     if (shouldShortCircuitUpdate(root)) {
-      checkpointAndAck(newRoot, delta);
-      return void;
+      return checkpointAndAck(newRoot, startTick, acks);
     };
 
     if (!privacyIsOk(newRoot)) {
@@ -521,16 +518,15 @@ fun applyDiffStrategy(
     newRoot.setDir(dir);
     newRoot.update();
     newRoot.!sourceOverride = None();
-    checkpointAndAck(newRoot, delta)
+    checkpointAndAck(newRoot, startTick, acks)
   };
 
   // lwwRows - if there is a unique constraint on the table (e.g. a
   // PK) then we resolve this using LWW. the total order is formed
   // using the vector clock. concurrent tiebreaks use the row data.
-  lwwRows = (newRoot, delta, root) ~> {
+  lwwRows = (newRoot, startTick, root, acks) ~> {
     if (shouldShortCircuitUpdate(root)) {
-      checkpointAndAck(newRoot, delta);
-      return void;
+      return checkpointAndAck(newRoot, startTick, acks);
     };
 
     if (!privacyIsOk(newRoot)) {
@@ -589,12 +585,12 @@ fun applyDiffStrategy(
     newRoot.setDir(dir);
     newRoot.update();
     newRoot.!sourceOverride = None();
-    checkpointAndAck(newRoot, delta)
+    checkpointAndAck(newRoot, startTick, acks)
   };
 
   // rebuild - this peer fell off the lead 'tail caravan' and got too
   // far behind. we now need to cold start by rebuilding the table.
-  rebuildRows = (newRoot, _delta, _root) ~> {
+  rebuildRows = (newRoot, _startTick, _root, acks) ~> {
     dir = newRoot.unsafeGetEagerDir(table.dirName);
 
     // so we don't wipe out unsynced rows
@@ -607,6 +603,7 @@ fun applyDiffStrategy(
 
     newRoot.setDir(dir);
     newRoot.update(); // TODO: could we not do this so we don't get a blip?
+    acks
   };
 
   if (rebuild) {
@@ -750,11 +747,11 @@ fun buildDiffChain(
   tableDiffs: Array<FinalTableDiff>,
   identity: Int,
   checkpoint: Int,
-): ?((
+): ((
   mutable SKStore.Context,
-  mutable SKStore.Context,
+  SKStore.Tick,
   SKStore.Context,
-) ~> void) {
+) ~> ?SKDB.StdoutCheckpointAck) {
   strategies = Vector::mcreate();
 
   tableDiffs.each(td -> {
@@ -801,11 +798,13 @@ fun buildDiffChain(
 
   strategiesArray = strategies.toArray();
 
-  Some((newRoot, delta, root) ~> {
+  (newRoot, startTick, root) ~> {
     try {
+      acks: ?SKDB.StdoutCheckpointAck = None();
       for (strategy in strategiesArray) {
-        strategy(newRoot, delta, root)
-      }
+        !acks = strategy(newRoot, startTick, root, acks)
+      };
+      acks
     } catch {
     | exn ->
       writer = mutable Debug.BufferedWriter(print_raw, 4096);
@@ -815,7 +814,7 @@ fun buildDiffChain(
       writer.flush();
       throw exn
     }
-  })
+  }
 }
 
 mutable class DiffParsingState(
@@ -831,108 +830,177 @@ fun nack(writer: mutable Debug.BufferedWriter, diff: FinalTableDiff): void {
   }
 }
 
-fun replayDiff(
-  context: mutable SKStore.Context,
-  getLine: () -> ?String,
-  user: ?String,
-  identity: Int,
-  schemas: Map<String, Array<P.ColumnDefinition>>,
-  rebuildsEnabled: Bool,
-): SKStore.ContextOp {
-  SKDB.getReplicationState(context, Some(identity)) match {
-  | Some(SKDB.RSError()) ->
-    print_raw(":reboot\n");
-    return SKStore.CStop(None())
-  | _ -> void
-  };
+private class ReplayBatchResult(
+  rawOutput: ?String = None(),
+  acks: ?SKDB.StdoutCheckpointAck = None(),
+  shouldStop: Bool = false,
+  fatalError: ?String = None(),
+)
 
-  userFileOpt = user.map(x -> SKDB.UserFile::create(context, x));
-  immContext = context.clone();
-  state: ?(mutable DiffParsingState) = None();
+private fun readRawDiffBatch<S: frozen>(
+  initState: S,
+  getLine: S ~> (?String, S),
+): (?Array<String>, S) {
+  lines = mutable Vector<String>[];
+  inBatch = false;
+  state = initState;
   try {
     loop {
-      line = getLine() match {
+      (optLine, !state) = getLine(state);
+      line = optLine match {
       | Some(l) -> l
-      | None() -> break SKStore.CStop(None())
+      | None() -> break (None(), state)
       };
-      !state = state match {
-      | None() if (line == "") -> None()
-      | None() if (String.getByte(line, 0) != 94) -> // !startsWith("^")
-        None()
-
-      | None() ->
-        (table, snapshot) = parseHeader(context, line);
-        schema = schemas.maybeGet(table.name.toString());
-        Some(
-          mutable DiffParsingState(
-            mutable Vector[],
-            TableDiff::create(table, schema, snapshot),
-          ),
-        )
-
-      | Some(
-        DiffParsingState(tableDiffs, currentDiff),
-      ) if (String.getByte(line, 0) == 94) -> // startsWith("^")
-        (table, snapshot) = parseHeader(context, line);
-        schema = schemas.maybeGet(table.name.toString());
-        tableDiffs.push(currentDiff);
-        Some(
-          mutable DiffParsingState(
-            tableDiffs,
-            TableDiff::create(table, schema, snapshot),
-          ),
-        )
-
-      | Some(
-        DiffParsingState(tableDiffs, currentDiff),
-      ) if (String.getByte(line, 0) == 58) -> // startsWith(":")
-        currentDiff.lines.push(line);
-        tableDiffs.push(currentDiff);
-        checkpoint = parseCheckpoint(line);
-
-        break SKStore.CContinue(
-          buildDiffChain(
-            context,
-            userFileOpt,
-            tableDiffs.map(td -> td.freeze()).toArray(),
-            identity,
-            checkpoint,
-          ),
-        )
-
-      | current @ Some(DiffParsingState(_, currentDiff)) if (
-        line == "!rebuild"
-      ) ->
-        if (!rebuildsEnabled) {
-          SKDB.setReplicationState(context, identity, SKDB.RSError());
-          invariant_violation("Received rebuild when processing disabled.")
+      if (!inBatch) {
+        if (line == "" || String.getByte(line, 0) != 94) { // !startsWith("^")
+          continue
         };
-        currentDiff.!rebuild = true;
-        current
-
-      | current @ Some(DiffParsingState(_, currentDiff)) ->
-        currentDiff.lines.push(line); // capture the raw input for if we end up rejecting the txn
-        table = currentDiff.sourceSchema match {
-        | Some(schema) -> currentDiff.table with {schema}
-        | None() -> currentDiff.table
-        };
-        newRows = parseTableChange(immContext, table, line);
-        currentDiff.rows.extend(newRows);
-        current
-      };
+        !inBatch = true;
+        lines.push(line)
+      } else {
+        lines.push(line);
+        if (line != "" && String.getByte(line, 0) == 58) { // startsWith(":")
+          break (Some(lines.toArray()), state)
+        }
+      }
     }
   } catch {
   | EndOfFile _ ->
     // we expect streams to be cut, not an error. but let's not
     // apply changes that aren't guaranteed complete and consistent.
-    SKStore.CStop(None())
-  | SKDB.IgnoreAndContinue _ ->
-    flushStdout();
-    SKStore.CContinue(None())
-  | exn ->
-    print_error(exn.getMessage());
-    SKStore.CStop(None())
+    (None(), state)
+  | exn -> throw exn
   }
+}
+
+fun replayDiff<S: frozen>(
+  options: SKDB.Options,
+  initState: S,
+  getLine: S ~> (?String, S),
+  user: ?String,
+  identity: Int,
+  schemas: Map<String, Array<P.ColumnDefinition>>,
+  rebuildsEnabled: Bool,
+): void {
+  SKStore.gContextInitIfMissing(SKDB.makeSqlContext());
+  _ = SKStore.withObstackLoop(initState, curState ~> {
+    isReboot = SKDB.runSqlRead(context ~>
+      SKDB.getReplicationState(context, Some(identity)) is Some(SKDB.RSError())
+    );
+    if (isReboot) {
+      print_raw(":reboot\n");
+      flushStdout();
+      return (curState, false)
+    };
+
+    (rawLinesOpt, nextState) = readRawDiffBatch(curState, getLine);
+    rawLines = rawLinesOpt match {
+    | None() -> return (nextState, false)
+    | Some(ls) -> ls
+    };
+
+    keepGoing = SKDB.runLockedSqlWithResult(options, context ~> {
+      SKDB.getReplicationState(context, Some(identity)) match {
+      | Some(SKDB.RSError()) ->
+        return ReplayBatchResult(Some(":reboot\n"), None(), true)
+      | _ -> void
+      };
+
+      startTick = context.getTick();
+      root = context.clone();
+      userFileOpt = user.map(x -> SKDB.UserFile::create(context, x));
+      state: ?(mutable DiffParsingState) = None();
+
+      for (line in rawLines) {
+        !state = state match {
+        | None() if (line == "") -> None()
+        | None() if (String.getByte(line, 0) != 94) -> // !startsWith("^")
+          None()
+
+        | None() ->
+          (table, snapshot) = parseHeader(context, line);
+          schema = schemas.maybeGet(table.name.toString());
+          Some(
+            mutable DiffParsingState(
+              mutable Vector[],
+              TableDiff::create(table, schema, snapshot),
+            ),
+          )
+
+        | Some(
+          DiffParsingState(tableDiffs, currentDiff),
+        ) if (String.getByte(line, 0) == 94) -> // startsWith("^")
+          (table, snapshot) = parseHeader(context, line);
+          schema = schemas.maybeGet(table.name.toString());
+          tableDiffs.push(currentDiff);
+          Some(
+            mutable DiffParsingState(
+              tableDiffs,
+              TableDiff::create(table, schema, snapshot),
+            ),
+          )
+
+        | Some(
+          DiffParsingState(tableDiffs, currentDiff),
+        ) if (String.getByte(line, 0) == 58) -> // startsWith(":")
+          currentDiff.lines.push(line);
+          tableDiffs.push(currentDiff);
+          checkpoint = parseCheckpoint(line);
+          applyFn = buildDiffChain(
+            context,
+            userFileOpt,
+            tableDiffs.map(td -> td.freeze()).toArray(),
+            identity,
+            checkpoint,
+          );
+          acks = applyFn(context, startTick, root);
+          return ReplayBatchResult(None(), acks, false)
+
+        | current @ Some(DiffParsingState(_, currentDiff)) if (
+          line == "!rebuild"
+        ) ->
+          if (!rebuildsEnabled) {
+            SKDB.setReplicationState(context, identity, SKDB.RSError());
+            return ReplayBatchResult(
+              None(),
+              None(),
+              true,
+              Some("Received rebuild when processing disabled."),
+            )
+          };
+          currentDiff.!rebuild = true;
+          current
+
+        | current @ Some(DiffParsingState(_, currentDiff)) ->
+          currentDiff.lines.push(line); // capture the raw input for if we end up rejecting the txn
+          table = currentDiff.sourceSchema match {
+          | Some(schema) -> currentDiff.table with {schema}
+          | None() -> currentDiff.table
+          };
+          newRows = parseTableChange(root, table, line);
+          currentDiff.rows.extend(newRows);
+          current
+        }
+      };
+
+      ReplayBatchResult(None(), None(), false)
+    }) match {
+    | Success(ReplayBatchResult(rawOpt, acks, shouldStop, fatalErrOpt)) ->
+      rawOpt.each(print_raw);
+      SKDB.printConsumeDiffResponse(acks);
+      flushStdout();
+      fatalErrOpt.each(msg -> invariant_violation(msg));
+      !shouldStop
+    | Failure(SKDB.IgnoreAndContinue _) ->
+      flushStdout();
+      true
+    | Failure(exn) ->
+      print_error(exn.getMessage());
+      flushStdout();
+      false
+    };
+    (nextState, keepGoing)
+  })
 }
 
 fun replayStdin(): Map<String, (Int, Int)> {

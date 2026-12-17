@@ -222,7 +222,7 @@ fun main(): void {
           ":" +
           branchV.get(ctx, SKStore.SID("k7")).v.toString(),
       );
-      SKStore.CStop(None())
+      SKStore.CStop()
     },
   );
 }
@@ -385,7 +385,7 @@ fun main(): void {
           ":" +
           branchV.get(ctx, SKStore.SID("k7")).v.toString(),
       );
-      SKStore.CStop(None())
+      SKStore.CStop()
     },
   );
 }
@@ -642,7 +642,7 @@ fun main(): void {
       print_string(
         \`ADV GEN=${gen} TAG=\${tag} EXTRA=\${extra} ARR0=\${arr0} FA=\${fa} FDA=\${fda} FB=\${fb} FDB=\${fdb} VA0=\${vA0} VB7=\${vB7}\`,
       );
-      SKStore.CStop(None())
+      SKStore.CStop()
     },
   )
 }
