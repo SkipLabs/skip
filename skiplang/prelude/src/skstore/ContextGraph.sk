@@ -1034,6 +1034,7 @@ mutable class ContextGraph private {
   private stageOrder: mutable Vector<String>,
   private localStages: mutable Map<String, Context>,
   private mutable localSysCtx: ?Context,
+  private mutable localSeqFloor: Int,
   private reconciledInSession: mutable Map<
     String,
     (?StageBuilder, Array<StageMountDep>, Bool, Int, Tick),
@@ -1058,6 +1059,7 @@ mutable class ContextGraph private {
       stageOrder => mutable Vector[],
       localStages => mutable Map[],
       localSysCtx => None(),
+      localSeqFloor => 1,
       reconciledInSession => mutable Map[],
       forcedRebases => SortedSet[],
       pendingRemovals => SortedSet[],
@@ -1401,10 +1403,18 @@ mutable class ContextGraph private {
     stateDir = sysStateHandle();
     seqDir = sysSeqHandle();
 
-    baseSeq = seqDir
-      .unsafeMaybeGet(sysCtx, UnitID::singleton)
-      .map(f -> max(1, f.value))
-      .default(1);
+    seqFloor = if (this.durability.isPersistent()) {
+      pinnedContexts.map(c -> c.getSystemSeqFloor(this.slotPrefix)).default(1)
+    } else {
+      this.localSeqFloor
+    };
+    baseSeq = max(
+      seqFloor,
+      seqDir
+        .unsafeMaybeGet(sysCtx, UnitID::singleton)
+        .map(f -> max(1, f.value))
+        .default(1),
+    );
     nextSeq = baseSeq;
 
     // Collect persisted stage IDs before applying this invocation's mutations.
@@ -2026,6 +2036,21 @@ mutable class ContextGraph private {
                 }
               )
             );
+            prevSeq = pinned
+              .maybeGetSystem(this.slotPrefix)
+              .flatMap(sysCtx ->
+                sysCtx
+                  .unsafeMaybeGetEagerDir(kSysSeqDirName)
+                  .flatMap(dir ->
+                    dir.getArrayRaw(UnitID::singleton).maybeGet(0)
+                  )
+                  .map(f -> IntFile::type(f).value)
+              )
+              .default(1);
+            nextFloor = max(
+              pinned.getSystemSeqFloor(this.slotPrefix),
+              max(1, prevSeq),
+            );
             slots = toRemove.toArray();
             registerNamedContextsChecked(
               Some(pinned),
@@ -2036,6 +2061,7 @@ mutable class ContextGraph private {
               Array[this.slotPrefix],
               Array[],
               Array[this.slotPrefix],
+              Array[(this.slotPrefix, nextFloor)],
             )
           } finally {
             gUnsafeFree(pinned)
@@ -2048,6 +2074,13 @@ mutable class ContextGraph private {
         invariant(closed, "ContextGraph.close failed CAS after max retries")
       }
     } else {
+      prevSeq = this.localSysCtx.flatMap(sysCtx ->
+        sysCtx
+          .unsafeMaybeGetEagerDir(kSysSeqDirName)
+          .flatMap(dir -> dir.getArrayRaw(UnitID::singleton).maybeGet(0))
+          .map(f -> IntFile::type(f).value)
+      ).default(1);
+      this.!localSeqFloor = max(this.localSeqFloor, max(1, prevSeq));
       this.localStages.clear();
       this.!localSysCtx = None()
     };

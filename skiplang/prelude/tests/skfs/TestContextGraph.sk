@@ -5125,4 +5125,125 @@ fun testOverlayContextAdvanceBaseReseedsOnStatefulOnUpdateDir(): void {
   T.expectEq(stateDir.unsafeGet(merged, SKStore.IID(0)).value, 17)
 }
 
+@test
+fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  prefix = `cg_close_seq_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/cg_close_seq/in/");
+  outDir = SKStore.DirName::create("/cg_close_seq/out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  cleanup = () -> {
+    SKStore.removeNamedContext(prefix + "A");
+    SKStore.removeSystemContext(prefix)
+  };
+
+  try {
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "A",
+      build => (g, _) ~> {
+        src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+        _ = g.map(
+          src,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+        )
+      },
+    };
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "A",
+      build => (g, _) ~> {
+        src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+        _ = g.map(
+          src,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 7)),
+        )
+      },
+    };
+
+    // Run g1 (factor 3): populates g1.reconciledInSession for A.
+    _ = g1.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g1.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+    );
+    seqBeforeClose = SKStore.withSystemContext(prefix, opt ->
+      opt
+        .flatMap(sys ->
+          sys
+            .unsafeMaybeGetEagerDir(SKStore.DirName::create("/sys/seq/"))
+            .flatMap(d -> d.getArrayRaw(SKStore.UnitID::singleton).maybeGet(0))
+            .map(f -> SKStore.IntFile::type(f).value)
+        )
+        .default(0)
+    );
+    T.expectTrue(seqBeforeClose > 1);
+
+    // g2.close() tears down prefix, then g2 rebuilds A with factor 7.
+    g2.close();
+    _ = g2.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g2.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      70,
+    );
+    seqAfterReopen = SKStore.withSystemContext(prefix, opt ->
+      opt
+        .flatMap(sys ->
+          sys
+            .unsafeMaybeGetEagerDir(SKStore.DirName::create("/sys/seq/"))
+            .flatMap(d -> d.getArrayRaw(SKStore.UnitID::singleton).maybeGet(0))
+            .map(f -> SKStore.IntFile::type(f).value)
+        )
+        .default(0)
+    );
+    T.expectTrue(
+      seqAfterReopen > seqBeforeClose,
+      `seqDir must remain strictly monotonic across close(): before=${seqBeforeClose}, after=${seqAfterReopen}`,
+    );
+
+    // Re-running g1 must NOT falsely cut off using stale reconciledInSession;
+    // it must reconcile back to factor 3!
+    _ = g1.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g1.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+      "g1 must reconcile after g2.close()+run() instead of matching a reset commitId",
+    );
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+
 module end;
