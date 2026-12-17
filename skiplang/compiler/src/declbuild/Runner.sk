@@ -5169,6 +5169,8 @@ const kCFinalObjectsDir: SKStore.DirName = dirName("c/final_objects");
 const kCFinalObjectsFeed: SKStore.DirName = dirName("c/final_objects_feed");
 const kResObjectsDir: SKStore.DirName = dirName("res/objects");
 const kResObjectsFeed: SKStore.DirName = dirName("res/objects_feed");
+const kLlvmObjectsDir: SKStore.DirName = dirName("llvm/objects");
+const kLlvmObjectsFeed: SKStore.DirName = dirName("llvm/objects_feed");
 
 fun preparePlan(plan: BuildPlan.Plan, options: BuildOptions): PreparedPlan {
   now = Time.time();
@@ -5176,6 +5178,9 @@ fun preparePlan(plan: BuildPlan.Plan, options: BuildOptions): PreparedPlan {
   BuildManifest.ensureDir(Path.join(absObjDir, "extern"));
   BuildManifest.ensureDir(Path.join(absObjDir, "c"));
   BuildManifest.ensureDir(Path.join(absObjDir, "resources"));
+  if (!plan.llvmUnits.isEmpty()) {
+    BuildManifest.ensureDir(Path.join(absObjDir, "llvm"))
+  };
 
   resCompiler = "clang";
   compilerSet = mutable UnorderedSet<String>[resCompiler];
@@ -5680,7 +5685,140 @@ fun runCStage(
   syncSpecsDir(context, cFinalObjects, finalEntries.toArray())
 }
 
-// Stage 2b: runs Phase C (`[[resource]]` + wasm version symbols) in an isolated
+// Stage 2b: runs Phase B.5 (immediate `[[llvm]]` units without
+// `inline-skip-helpers`) in an isolated ContextGraph stage, exposing
+// `h.llvmObjects` directly through `kLlvmObjectsFeed`.
+fun runLlvmStage(
+  context: mutable SKStore.Context,
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+): void {
+  h = ensureGraph(context);
+  syncStageHeader(context, h, prepared);
+
+  now = prepared.now;
+  options = prepared.options;
+  absObjDir = prepared.absObjDir;
+
+  llvmEntries = mutable Vector<(SKStore.SID, LlvmUnitSpecFile)>[];
+  activeLlvmKeys = mutable UnorderedSet<String>[];
+  for (u in plan.llvmUnits) {
+    if (!u.inlineSkipHelpers.isEmpty()) {
+      continue
+    };
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    _ = activeLlvmKeys.maybeInsert(lKey.value);
+    _ = syncFile(context, h, u.source, false, now);
+    for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+    extras = if (u.inlineRuntimeBc) {
+      rtPath = resolveRuntimeBcPath(options, u);
+      helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
+      aePath = prepareRuntimeInlineIr(
+        context,
+        h,
+        rtPath,
+        helpersDir,
+        options.skcVersion,
+        now,
+      );
+      Array[aePath]
+    } else {
+      Array<String>[]
+    };
+    llvmEntries.push((lKey, LlvmUnitSpecFile(u, extras)))
+  };
+  syncSpecsDir(context, h.llvmSpecs, llvmEntries.toArray());
+  pruneStaleKeys(context, h.refresh, activeLlvmKeys);
+
+  for ((k, objs) in h.llvmObjects.items(context)) {
+    if (!activeLlvmKeys.contains(k.value)) continue;
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+
+  if (context.hasPendingUpdates()) {
+    sealStore = loadSealStore(absObjDir, options.targetTriple);
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/llvm/jobs/")
+    );
+    for ((k, jobs) in h.llvmJobs.items(context)) {
+      sKey = llvmSealKey(k.value);
+      for (job in jobs) {
+        sealStore.seals.maybeGet(sKey).each(sv ->
+          if (
+            sealInputHashPrefix(sv) != job.inputHash ||
+            !FileSystem.exists(job.objPath)
+          ) {
+            sealStore.clearSeal(sKey)
+          }
+        )
+      }
+    };
+    sealStore.save();
+
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/llvm/")
+    );
+    for ((k, objs) in h.llvmObjects.items(context)) {
+      sKey = llvmSealKey(k.value);
+      for (o in objs) {
+        if (FileSystem.exists(o.objPath)) {
+          sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+        }
+      }
+    };
+    sealStore.save()
+  }
+}
+
+// Computes deterministic input/config stamps for deferred `[[llvm]]` units
+// (`inline-skip-helpers` non-empty) so `ContextGraphPipeline`'s `link` stage
+// automatically re-runs `runDeferredLlvmUnits` and relinks when any `.ll`
+// source, `inline-bc`, `runtime.bc`, or unit config changes.
+fun deferredLlvmStamps(
+  plan: BuildPlan.Plan,
+  options: BuildOptions,
+): Array<(String, String)> {
+  out = mutable Vector<(String, String)>[];
+  hashOrMissing = (p: String) -> {
+    norm = Path.normalize(p);
+    if (FileSystem.exists(norm) && !FileSystem.isDirectory(norm)) {
+      BuildManifest.hashFileOnDisk(norm)
+    } else {
+      "missing"
+    }
+  };
+  for (u in plan.llvmUnits) {
+    if (u.inlineSkipHelpers.isEmpty()) continue;
+    normSrc = Path.normalize(u.source);
+    out.push((`deferred-llvm:${normSrc}`, hashOrMissing(normSrc)));
+    cfgHash = BuildManifest.hashTaggedList(
+      "deferred-llvm-cfg",
+      Array[
+        options.targetTriple,
+        if (options.pic) "pic" else "nopic",
+        if (options.debugInfo) "dbg" else "nodbg",
+        u.cpu.default(""),
+        if (u.inlineRuntimeBc) "rt" else "nort",
+        u.optFlags.join("\0"),
+        u.inlineSkipHelpers.join("\0"),
+      ],
+    );
+    out.push((`deferred-llvm-cfg:${normSrc}`, cfgHash));
+    if (u.inlineRuntimeBc) {
+      normRt = Path.normalize(resolveRuntimeBcPath(options, u));
+      out.push((`deferred-llvm-rt:${normRt}`, hashOrMissing(normRt)))
+    };
+    for (ip in u.inlineBc) {
+      normIp = Path.normalize(ip);
+      out.push((`deferred-llvm-inline:${normIp}`, hashOrMissing(normIp)))
+    }
+  };
+  out.toArray()
+}
+
+// Stage 2c: runs Phase C (`[[resource]]` + wasm version symbols) in an isolated
 // ContextGraph stage, exposing `h.resObjects` directly through `kResObjectsFeed`.
 fun runResStage(
   context: mutable SKStore.Context,
@@ -5688,6 +5826,7 @@ fun runResStage(
   prepared: PreparedPlan,
   externOutputs: Array<ExternOutputFile>,
   cObjects: Array<CompiledObjFile>,
+  llvmObjects: Array<CompiledLlvmObjFile> = Array[],
 ): void {
   h = ensureGraph(context);
   syncStageHeader(context, h, prepared);
@@ -5696,6 +5835,10 @@ fun runResStage(
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
   for (o in cObjects) {
     cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  llvmObjsByMod = mutable Map<String, mutable Vector<CompiledLlvmObjFile>>[];
+  for (o in llvmObjects) {
+    llvmObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
   };
   extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
   for (o in externOutputs) {
@@ -5763,6 +5906,13 @@ fun runResStage(
         for (o in objs.sortedBy(x ~> x.srcPath)) {
           seedParts.push(
             `c:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
+          )
+        }
+      );
+      llvmObjsByMod.maybeGet(m.name).each(objs ->
+        for (o in objs.sortedBy(x ~> x.srcPath)) {
+          seedParts.push(
+            `llvm:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
           )
         }
       );
@@ -5876,6 +6026,7 @@ fun assembleFromStages(
   externOutputs: Array<ExternOutputFile>,
   cObjects: Array<CompiledObjFile>,
   resObjects: Array<CompiledResourceFile>,
+  llvmObjects: Array<CompiledLlvmObjFile> = Array[],
 ): BuildResult {
   extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
   for (o in externOutputs) {
@@ -5884,6 +6035,10 @@ fun assembleFromStages(
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
   for (o in cObjects) {
     cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  llvmObjsByMod = mutable Map<String, mutable Vector<CompiledLlvmObjFile>>[];
+  for (o in llvmObjects) {
+    llvmObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
   };
   resObjsByMod = mutable Map<String, mutable Vector<CompiledResourceFile>>[];
   for (o in resObjects) {
@@ -6009,6 +6164,15 @@ fun assembleFromStages(
       }
     );
 
+    llvmObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
+        allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
+      }
+    );
+
     modResources = mutable Vector<String>[];
     resObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.objPath)) {
@@ -6041,6 +6205,13 @@ fun assembleFromStages(
 
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
 
+  deferredLlvmUnits = plan.llvmUnits.filter(u ->
+    !u.inlineSkipHelpers.isEmpty()
+  );
+  for (st in deferredLlvmStamps(plan, prepared.options)) {
+    allObjectHashes.push(st)
+  };
+
   toolchainInfo = BuildManifest.ToolchainInfo(
     prepared.options.skcVersion,
     prepared.resCompiler,
@@ -6068,6 +6239,10 @@ fun assembleFromStages(
     0,
     0,
     0,
+    0,
+    0,
+    deferredLlvmUnits,
+    Some(prepared.options),
   )
 }
 

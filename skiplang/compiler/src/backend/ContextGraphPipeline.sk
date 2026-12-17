@@ -36,6 +36,9 @@ private const kLinkMountCDir: SKStore.DirName = SKStore.DirName::create(
 private const kLinkMountResDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/res/",
 );
+private const kLinkMountLlvmDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvm/",
+);
 private const kFrontendMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/frontendExtern/",
 );
@@ -45,11 +48,20 @@ private const kBackendMountExternDir: SKStore.DirName = SKStore.DirName::create(
 private const kCMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/cExtern/",
 );
+private const kLlvmMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvmExtern/",
+);
+private const kLlvmMountCDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvmC/",
+);
 private const kResMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/resExtern/",
 );
 private const kResMountCDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/resC/",
+);
+private const kResMountLlvmDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/resLlvm/",
 );
 
 private class BackendArtifactsFile(
@@ -59,6 +71,7 @@ private class BackendArtifactsFile(
   texts: Array<(String, String)>,
   emit: String,
   stopAfterSpecialization: Bool,
+  objectKeys: Array<(String, String)> = Array[],
 ) extends SKStore.File
 
 private class LinkOutputStampFile(
@@ -72,6 +85,7 @@ private class LinkInputFile(
   staticLibHashes: Array<(String, String)>,
   forceRev: Int,
   declPlan: ?(BuildPlan.Plan, BuildRunner.PreparedPlan) = None(),
+  deferredLlvmStamps: Array<(String, String)> = Array[],
 ) extends SKStore.File
 
 private class DeclPlanContext(
@@ -79,8 +93,11 @@ private class DeclPlanContext(
   prepared: BuildRunner.PreparedPlan,
   hasExtern: Bool,
   hasC: Bool,
+  hasLlvm: Bool,
+  llvmNeedsC: Bool,
   hasRes: Bool,
   resNeedsC: Bool,
+  resNeedsLlvm: Bool,
 )
 
 private fun profileTag(config: Config.Config): String {
@@ -177,18 +194,27 @@ private fun resolveDeclPlan(
       }
     };
     prepared = BuildRunner.preparePlan(plan, opts);
-    if (!plan.llvmUnits.isEmpty()) {
-      throw SkipError.CompileFailureException{
-        message => "--state-db does not yet support [[llvm]] units; use --init/--data or --one-shot\n",
-      }
-    };
     hasExtern = !plan.externSteps.isEmpty();
     hasC = !plan.cUnits.isEmpty();
-    hasRes =
-      !plan.resources.isEmpty() ||
-      plan.modules.any(m -> m.wasmVersionSymbol.isSome());
-    resNeedsC = plan.modules.any(m -> m.wasmVersionSymbol.isSome()) && hasC;
-    Some(DeclPlanContext(plan, prepared, hasExtern, hasC, hasRes, resNeedsC))
+    hasLlvm = plan.llvmUnits.any(u -> u.inlineSkipHelpers.isEmpty());
+    llvmNeedsC = hasC && hasLlvm;
+    hasWasmVer = plan.modules.any(m -> m.wasmVersionSymbol.isSome());
+    hasRes = !plan.resources.isEmpty() || hasWasmVer;
+    resNeedsC = hasWasmVer && hasC;
+    resNeedsLlvm = hasWasmVer && hasLlvm;
+    Some(
+      DeclPlanContext(
+        plan,
+        prepared,
+        hasExtern,
+        hasC,
+        hasLlvm,
+        llvmNeedsC,
+        hasRes,
+        resNeedsC,
+        resNeedsLlvm,
+      ),
+    )
   } catch {
   | err @ BuildPlan.Error _ ->
     throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
@@ -293,10 +319,12 @@ private fun ensureBackendArtifactsFeed(
         return void
       };
       objs = mutable Vector<(String, Int, String)>[];
-      for ((_, files) in outputs.link.objects.items(ctx)) {
+      objKeys = mutable Vector<(String, String)>[];
+      for ((unitKey, files) in outputs.link.objects.items(ctx)) {
         for (f in files) {
           for (n in f.notes) notes.push(n);
-          objs.push((f.path, f.revision, f.stamp))
+          objs.push((f.path, f.revision, f.stamp));
+          objKeys.push((unitKey.value, f.path))
         }
       };
       exports = if (conf.isWasm()) {
@@ -317,6 +345,7 @@ private fun ensureBackendArtifactsFeed(
           Array[],
           conf.emit,
           false,
+          objKeys.toArray(),
         ),
       )
     },
@@ -367,7 +396,7 @@ private fun ensureLinkGraph(
         writer.set(key, LinkOutputStampFile(inp.forceRev, "", ""));
         return void
       };
-      // Register tracked reads on any mounted declbuild feeds so C/res/extern
+      // Register tracked reads on any mounted declbuild feeds so C/llvm/res/extern
       // changes automatically relink without re-running frontend or backend.
       externOuts = readEagerValuesTracked(
         ctx,
@@ -379,14 +408,19 @@ private fun ensureLinkGraph(
         kLinkMountCDir,
         BuildRunner.CompiledObjFile::type,
       );
+      llvmObjs = readEagerValuesTracked(
+        ctx,
+        kLinkMountLlvmDir,
+        BuildRunner.CompiledLlvmObjFile::type,
+      );
       resObjs = readEagerValuesTracked(
         ctx,
         kLinkMountResDir,
         BuildRunner.CompiledResourceFile::type,
       );
 
-      effectiveConfig = inp.declPlan match {
-      | None() -> conf
+      (effectiveConfig, declBrOpt) = inp.declPlan match {
+      | None() -> (conf, None())
       | Some((plan, prepared)) ->
         br = BuildRunner.assembleFromStages(
           plan,
@@ -394,12 +428,14 @@ private fun ensureLinkGraph(
           externOuts,
           cObjs,
           resObjs,
+          llvmObjs,
         );
-        conf with {
+        ec = conf with {
           preambles => conf.preambles.concat(br.preambles),
           static_libraries => conf.static_libraries.concat(br.objectFiles),
           link_args => conf.link_args.concat(br.linkArgs),
-        }
+        };
+        (ec, Some(br))
       };
 
       if (!art.notes.isEmpty()) {
@@ -413,9 +449,53 @@ private fun ensureLinkGraph(
       } else if (art.emit == "llvm-ir-units") {
         void
       } else {
-        objPaths = art.objects.map(o -> o.i0);
+        objPathsVec = mutable Vector<String>[];
+        for (o in art.objects) objPathsVec.push(o.i0);
+        declBrOpt.each(br ->
+          if (!br.deferredLlvmUnits.isEmpty()) {
+            br.options.each(opts -> {
+              selectors = mutable Vector<String>[];
+              for (du in br.deferredLlvmUnits) {
+                for (sel in du.inlineSkipHelpers) selectors.push(sel)
+              };
+              shardTexts = mutable Vector<(String, String)>[];
+              for ((unitKey, objPath) in art.objectKeys) {
+                if (
+                  selectors.any(sel ->
+                    BuildRunner.matchesSkipHelperSelector(unitKey, sel)
+                  )
+                ) {
+                  llPath = objPath.stripSuffix(".o") + ".ll";
+                  if (FileSystem.exists(llPath)) {
+                    shardTexts.push((unitKey, FileSystem.readTextFile(llPath)))
+                  }
+                }
+              };
+              deferredObjs = runCompilerPhase(
+                "next/declbuild_llvm_deferred",
+                () ->
+                  try {
+                    BuildRunner.runDeferredLlvmUnits(
+                      SKStore.Context::mcreate{},
+                      br.deferredLlvmUnits,
+                      shardTexts.toArray(),
+                      opts,
+                    )
+                  } catch {
+                  | err @ BuildRunner.Error _ ->
+                    throw SkipError.CompileFailureException{
+                      message => `${err.getMessage()}\n`,
+                    }
+                  | exn -> throw exn
+                  }
+                ,
+              );
+              for (dObj in deferredObjs) objPathsVec.push(dObj)
+            })
+          }
+        );
         runCompilerPhase("next/link", () ->
-          ReactiveLink.link(effectiveConfig, objPaths, art.exports)
+          ReactiveLink.link(effectiveConfig, objPathsVec.toArray(), art.exports)
         )
       };
       outHash = if (
@@ -529,6 +609,7 @@ private fun runWithDurability(
   linkId = `link/${tgt}/${prof}/${bin}`;
   extId = `declbuild/extern/${tgt}/${prof}/${bin}`;
   cId = `declbuild/c/${tgt}/${prof}/${bin}`;
+  llvmId = `declbuild/llvm/${tgt}/${prof}/${bin}`;
   resId = `declbuild/res/${tgt}/${prof}/${bin}`;
 
   activeInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
@@ -587,6 +668,62 @@ private fun runWithDurability(
       })
     };
 
+    if (dc.hasLlvm) {
+      llvmDepsVec = mutable Vector<SKStore.StageMountDep>[];
+      if (dc.hasExtern) {
+        llvmDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => extId,
+            sourceFeed => BuildRunner.kExternOutputsFeed,
+            mountName => kLlvmMountExternDir,
+          },
+        )
+      };
+      if (dc.llvmNeedsC) {
+        llvmDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => cId,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
+            mountName => kLlvmMountCDir,
+          },
+        )
+      };
+      graph.addStageFun{
+        id => llvmId,
+        build => (g, upstreams) ~> {
+          if (dc.hasExtern) {
+            _ = g.mountFeed(
+              kLlvmMountExternDir,
+              upstreams[extId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.ExternOutputFile::type,
+                BuildRunner.kExternOutputsFeed,
+              ),
+            )
+          };
+          if (dc.llvmNeedsC) {
+            _ = g.mountFeed(
+              kLlvmMountCDir,
+              upstreams[cId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledObjFile::type,
+                BuildRunner.kCFinalObjectsFeed,
+              ),
+            )
+          }
+        },
+        deps => llvmDepsVec.toArray(),
+        profile,
+      };
+      activeInputs.set(llvmId, tx ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        BuildRunner.runLlvmStage(ctx, dc.plan, dc.prepared)
+      })
+    };
+
     if (dc.hasRes) {
       resDepsVec = mutable Vector<SKStore.StageMountDep>[];
       if (dc.hasExtern) {
@@ -604,6 +741,15 @@ private fun runWithDurability(
             upstreamStage => cId,
             sourceFeed => BuildRunner.kCFinalObjectsFeed,
             mountName => kResMountCDir,
+          },
+        )
+      };
+      if (dc.resNeedsLlvm) {
+        resDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => llvmId,
+            sourceFeed => BuildRunner.kLlvmObjectsFeed,
+            mountName => kResMountLlvmDir,
           },
         )
       };
@@ -631,6 +777,17 @@ private fun runWithDurability(
                 BuildRunner.kCFinalObjectsFeed,
               ),
             )
+          };
+          if (dc.resNeedsLlvm) {
+            _ = g.mountFeed(
+              kResMountLlvmDir,
+              upstreams[llvmId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledLlvmObjFile::type,
+                BuildRunner.kLlvmObjectsFeed,
+              ),
+            )
           }
         },
         deps => resDepsVec.toArray(),
@@ -649,7 +806,19 @@ private fun runWithDurability(
           kResMountCDir,
           BuildRunner.CompiledObjFile::type,
         );
-        BuildRunner.runResStage(ctx, dc.plan, dc.prepared, extOuts, cObjs)
+        llvmObjs = readEagerValuesReadonly(
+          ctx,
+          kResMountLlvmDir,
+          BuildRunner.CompiledLlvmObjFile::type,
+        );
+        BuildRunner.runResStage(
+          ctx,
+          dc.plan,
+          dc.prepared,
+          extOuts,
+          cObjs,
+          llvmObjs,
+        )
       })
     }
   });
@@ -925,6 +1094,15 @@ private fun runWithDurability(
           },
         )
       };
+      if (dc.hasLlvm) {
+        linkDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => llvmId,
+            sourceFeed => BuildRunner.kLlvmObjectsFeed,
+            mountName => kLinkMountLlvmDir,
+          },
+        )
+      };
       if (dc.hasRes) {
         linkDepsVec.push(
           SKStore.StageFeedMount{
@@ -967,6 +1145,17 @@ private fun runWithDurability(
                 SKStore.SID::keyType,
                 BuildRunner.CompiledObjFile::type,
                 BuildRunner.kCFinalObjectsFeed,
+              ),
+            )
+          };
+          if (dc.hasLlvm) {
+            _ = g.mountFeed(
+              kLinkMountLlvmDir,
+              upstreams[llvmId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledLlvmObjFile::type,
+                BuildRunner.kLlvmObjectsFeed,
               ),
             )
           };
@@ -1024,7 +1213,16 @@ private fun runWithDurability(
         prevRev
       };
       declPlanOpt = declOpt.map(dc -> (dc.plan, dc.prepared with {now => 0}));
-      newInput = LinkInputFile(config, libHashes, nextRev, declPlanOpt);
+      defLlvmStamps = declOpt
+        .map(dc -> BuildRunner.deferredLlvmStamps(dc.plan, dc.prepared.options))
+        .default(Array[]);
+      newInput = LinkInputFile(
+        config,
+        libHashes,
+        nextRev,
+        declPlanOpt,
+        defLlvmStamps,
+      );
       linkCfgDir.writeArray(ctx, SKStore.IID(0), Array[newInput])
     })
   };
@@ -1035,6 +1233,7 @@ private fun runWithDurability(
     out = mutable Vector<String>[feId];
     declOpt.each(dc -> {
       if (dc.hasC) out.push(cId);
+      if (dc.hasLlvm) out.push(llvmId);
       if (dc.hasRes) out.push(resId)
     });
     out.toArray()
@@ -1144,6 +1343,7 @@ private fun runWithDurability(
       readStageIds = mutable Vector<String>[];
       if (dc.hasExtern) readStageIds.push(extId);
       if (dc.hasC) readStageIds.push(cId);
+      if (dc.hasLlvm) readStageIds.push(llvmId);
       if (dc.hasRes) readStageIds.push(resId);
       graph.readMany(readStageIds.toArray(), snaps -> {
         extOuts = if (dc.hasExtern) {
@@ -1164,6 +1364,15 @@ private fun runWithDurability(
         } else {
           Array<BuildRunner.CompiledObjFile>[]
         };
+        llvmObjs = if (dc.hasLlvm) {
+          readEagerValuesReadonly(
+            snaps[llvmId],
+            BuildRunner.kLlvmObjectsDir,
+            BuildRunner.CompiledLlvmObjFile::type,
+          )
+        } else {
+          Array<BuildRunner.CompiledLlvmObjFile>[]
+        };
         resObjs = if (dc.hasRes) {
           readEagerValuesReadonly(
             snaps[resId],
@@ -1179,6 +1388,7 @@ private fun runWithDurability(
           extOuts,
           cObjs,
           resObjs,
+          llvmObjs,
         );
         for (w in br.manifest.warnings) {
           print_error(`warning: ${w}\n`)
