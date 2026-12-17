@@ -36,7 +36,9 @@ private value class AbiFunEntry(
   direction: String,
   annotations: Array<String>,
   executionMode: String,
-  funDef: I.FunDef,
+  callable: I.CallableDef,
+  tparams: Array<I.TypeParameter>,
+  receiverParam: ?I.Parameter,
 ) uses Orderable {
   fun compare(other: AbiFunEntry): Order {
     this.symbol.compare(other.symbol) match {
@@ -46,7 +48,7 @@ private value class AbiFunEntry(
   }
 }
 
-private fun extractExecutionMode(f: I.FunDef): ?String {
+private fun extractExecutionMode(f: I.CallableDef): ?String {
   pos = f.name.pos;
   annotationsContainParam(f.annotations, "@ffi_mode", pos){
     requireParameters => true,
@@ -124,14 +126,20 @@ private fun findFfiAnnotation(
   }
 }
 
-private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
+private fun classifyCallable(
+  f: I.CallableDef,
+  skipName: String,
+  tparams: Array<I.TypeParameter>,
+  receiverParam: ?I.Parameter,
+  config: Config.Config,
+): ?AbiFunEntry {
   pos = f.name.pos;
   modeOpt = extractExecutionMode(f);
   if (hasAnyAnnotation(f.annotations, "@intrinsic")) {
     if (modeOpt.isSome()) {
       SkipError.error(
         pos,
-        `@ffi_mode cannot be used on @intrinsic function ${f.name.id}`,
+        `@ffi_mode cannot be used on @intrinsic function ${skipName}`,
       )
     };
     return None()
@@ -148,7 +156,7 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   directionAnnOpt: ?String = None();
 
   checkActiveAnn = (annName: String, dir: String, tier: Int) -> {
-    findFfiAnnotation(f.annotations, annName, f.name.id, pos) match {
+    findFfiAnnotation(f.annotations, annName, skipName, pos) match {
     | Some(paramOpt) ->
       matchedAnns.push((annName, dir));
       directionOpt match {
@@ -158,9 +166,7 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
       | Some(prevDir) if (prevDir != dir) ->
         SkipError.error(
           pos,
-          `Conflicting FFI directions on ${
-            f.name.id
-          }: ${directionAnnOpt.fromSome()} (${prevDir}) vs ${annName} (${dir})`,
+          `Conflicting FFI directions on ${skipName}: ${directionAnnOpt.fromSome()} (${prevDir}) vs ${annName} (${dir})`,
         )
       | _ -> void
       };
@@ -170,9 +176,7 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
         | Some((prevSym, prevAnn)) if (prevSym != param) ->
           SkipError.error(
             pos,
-            `Conflicting FFI symbol names on ${
-              f.name.id
-            }: ${prevAnn}("${prevSym}") vs ${annName}("${param}")`,
+            `Conflicting FFI symbol names on ${skipName}: ${prevAnn}("${prevSym}") vs ${annName}("${param}")`,
           )
         | _ -> void
         }
@@ -209,17 +213,13 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
       if (dir == "export" && isNative) {
         SkipError.error(
           pos,
-          `FFI export annotation ${annName} cannot be used on native function ${
-            f.name.id
-          }`,
+          `FFI export annotation ${annName} cannot be used on native function ${skipName}`,
         )
       };
       if (dir == "import" && !isNative) {
         SkipError.error(
           pos,
-          `FFI import annotation ${annName} can only be used on a native function (${
-            f.name.id
-          } is not native)`,
+          `FFI import annotation ${annName} can only be used on a native function (${skipName} is not native)`,
         )
       }
     }
@@ -237,17 +237,15 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
     if (modeOpt.isSome() && !hasInactiveAnn) {
       SkipError.error(
         pos,
-        `@ffi_mode on ${
-          f.name.id
-        } requires an FFI annotation (@export, @wasm_export, @cpp_export, @cpp_extern, @wasm_import, or @bind)`,
+        `@ffi_mode on ${skipName} requires an FFI annotation (@export, @wasm_export, @cpp_export, @cpp_extern, @wasm_import, or @bind)`,
       )
     };
     None()
   | Some(direction) ->
-    if (direction == "export" && !f.tparams.isEmpty()) {
+    if (direction == "export" && !tparams.isEmpty()) {
       SkipError.error(
         pos,
-        `Cannot export generic function ${f.name.id} across FFI boundary`,
+        `Cannot export generic function ${skipName} across FFI boundary`,
       )
     };
     mode = modeOpt.default("sync");
@@ -255,37 +253,31 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
     | "async_worker" if (direction != "export") ->
       SkipError.error(
         pos,
-        `@ffi_mode("async_worker") on ${
-          f.name.id
-        } is only valid for FFI exports`,
+        `@ffi_mode("async_worker") on ${skipName} is only valid for FFI exports`,
       )
     | "callback_async" ->
       if (direction != "import") {
         SkipError.error(
           pos,
-          `@ffi_mode("callback_async") on ${
-            f.name.id
-          } is only valid for FFI imports`,
+          `@ffi_mode("callback_async") on ${skipName} is only valid for FFI imports`,
         )
       };
       if (!isVoidType(f.return_)) {
         SkipError.error(
           pos,
-          `@ffi_mode("callback_async") on ${
-            f.name.id
-          } requires Void return type`,
+          `@ffi_mode("callback_async") on ${skipName} requires Void return type`,
         )
       }
     | _ -> void
     };
     anns = matchedAnns.toArray().map(p -> p.i0.stripPrefix("@"));
     defaultSymbol = if (anns.size() == 1 && anns[0] == "bind") {
-      f.name.id
+      skipName
     } else if (isNative) {
       "SKIP_" +
-        ReactiveEmit.mangle(f.name.id.replace("::.ConcreteMetaImpl::", "::"))
+        ReactiveEmit.mangle(skipName.replace("::.ConcreteMetaImpl::", "::"))
     } else {
-      "sk." + f.name.id
+      "sk." + skipName
     };
     symbol = tierSymbols[0] match {
     | Some((s, _)) -> s
@@ -299,7 +291,18 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
         }
       }
     };
-    Some(AbiFunEntry(symbol, f.name.id, direction, anns, mode, f))
+    Some(
+      AbiFunEntry(
+        symbol,
+        skipName,
+        direction,
+        anns,
+        mode,
+        f,
+        tparams,
+        receiverParam,
+      ),
+    )
   }
 }
 
@@ -313,7 +316,7 @@ private fun checkDuplicateSymbols(
     prevOpt match {
     | Some(prev) if (prev.symbol == entry.symbol) ->
       SkipError.error(
-        entry.funDef.name.pos,
+        entry.callable.name.pos,
         `Duplicate FFI export symbol "${entry.symbol}" on ${
           entry.skipName
         } (conflicts with ${prev.skipName})`,
@@ -328,7 +331,7 @@ private fun checkDuplicateSymbols(
   for (imp in imports) {
     exportBySym.maybeGet(imp.symbol).each(exp ->
       SkipError.error(
-        imp.funDef.name.pos,
+        imp.callable.name.pos,
         `FFI import symbol "${imp.symbol}" on ${
           imp.skipName
         } collides with FFI export on ${exp.skipName}`,
@@ -570,6 +573,7 @@ private fun typeToJson(
 private fun paramsToJson(
   params: Parameters<I.Parameter>,
   refs: mutable UnorderedSet<String>,
+  receiverParam: ?I.Parameter = None(),
 ): JSON.Array {
   arr = mutable Vector<JSON.Value>[];
   pushParam = (p: I.Parameter, isNamed: Bool) -> {
@@ -583,6 +587,7 @@ private fun paramsToJson(
       ],
     )
   };
+  receiverParam.each(recv -> pushParam(recv, false));
   pushNamed = (pm: UMap<I.Parameter>) -> {
     sorted = mutable Vector<(Int, I.Parameter)>[];
     for (_ => p in pm) {
@@ -649,7 +654,7 @@ private fun funEntryToJson(
   entry: AbiFunEntry,
   refs: mutable UnorderedSet<String>,
 ): JSON.Object {
-  f = entry.funDef;
+  f = entry.callable;
   JSON.Object[
     "symbol" => JSON.String(entry.symbol),
     "skip_name" => JSON.String(entry.skipName),
@@ -659,10 +664,10 @@ private fun funEntryToJson(
     ),
     "execution_mode" => JSON.String(entry.executionMode),
     "tparams" => JSON.Array(
-      Vector::createFromItems(f.tparams.map(tp -> JSON.String(tp.name.id))),
+      Vector::createFromItems(entry.tparams.map(tp -> JSON.String(tp.name.id))),
     ),
-    "tparam_constraints" => tparamConstraintsToJson(f.tparams, refs),
-    "params" => paramsToJson(f.params, refs),
+    "tparam_constraints" => tparamConstraintsToJson(entry.tparams, refs),
+    "params" => paramsToJson(f.params, refs, entry.receiverParam),
     "return_type" => typeToJson(f.return_, refs),
   ]
 }
@@ -746,10 +751,8 @@ fun render(
   scopePkgs = buildScopePackages(config, planModules);
   exportsVec = mutable Vector<AbiFunEntry>[];
   importsVec = mutable Vector<AbiFunEntry>[];
-  for (fFile in frontend.funs.getArray(context, SKStore.UnitID::singleton)) {
-    f = fFile.value;
-    if (!inAbiScope(f, config, scopePkgs)) continue;
-    classifyFun(f, config) match {
+  pushEntry = (entryOpt: ?AbiFunEntry) ->
+    entryOpt match {
     | None() -> void
     | Some(entry) ->
       if (entry.direction == "export") {
@@ -757,6 +760,55 @@ fun render(
       } else {
         importsVec.push(entry)
       }
+    };
+  for (fFile in frontend.funs.getArray(context, SKStore.UnitID::singleton)) {
+    f = fFile.value;
+    if (!inAbiScope(f, config, scopePkgs)) continue;
+    pushEntry(classifyCallable(f, f.name.id, f.tparams, None(), config))
+  };
+  declsDir = context.unsafeGetEagerDir(frontend.outerIst.declarations.dirName);
+  for (rawKey in declsDir.keys()) {
+    rawKey match {
+    | mk @ I.MethodDefKey _ ->
+      for (file in frontend.outerIst.declarations.getArray(context, mk)) {
+        file match {
+        | I.CallableDefFile(md @ I.MethodDef _) ->
+          if (md.source.id != md.met_class.id) continue;
+          if (!inAbiSourceScope(md.name.pos.file, config, scopePkgs)) continue;
+          clsTparams = frontend.outerIst
+            .maybeGetClass(context, md.met_class.id)
+            .map(c -> c.tparams)
+            .default(Array[]);
+          allTparams = clsTparams.concat(md.tparams);
+          isStatic = md.kind is SkipNamedAst.FKStatic _;
+          recvOpt = if (isStatic) {
+            None()
+          } else {
+            pos = md.name.pos;
+            mutOpt = if (md.implicit_param.ty.ty is I.Tmutable _) {
+              Some(pos)
+            } else {
+              None()
+            };
+            Some(
+              I.Parameter{
+                annotations => SSet[],
+                visibility => (pos, I.VPrivate()),
+                name => md.implicit_param.name,
+                type => md.implicit_param.ty,
+                value => None(),
+                frozen_ => md.implicit_param.info,
+                index => -1,
+                mutable_ => mutOpt,
+              },
+            )
+          };
+          skipName = md.met_class.id + "::" + md.name.id;
+          pushEntry(classifyCallable(md, skipName, allTparams, recvOpt, config))
+        | _ -> void
+        }
+      }
+    | _ -> void
     }
   };
   exportsVec.sort();

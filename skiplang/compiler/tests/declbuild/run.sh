@@ -1120,6 +1120,56 @@ assert td["is_value"] is True, td
 assert td["is_native"] is True, td
 assert td["extends"] == [] and td["uses"] == [] and td["children"] == [], td
 PY
+
+# 10o. FFI-annotated class methods (@cpp_extern, @wasm_import, @ffi_mode)
+#      appear in abi.json with static/instance signatures and no subclass duplication.
+cat > "$TMP/abi/methods.sk" << 'EOF'
+mutable base class BaseHandle {
+  @cpp_extern("base_close")
+  @ffi_mode("callback_async")
+  @no_alloc
+  native fun close(): void;
+}
+
+mutable class MyHandle(id: Int) extends BaseHandle {
+  @cpp_extern("handle_create")
+  @no_alloc
+  native static fun create(seed: Int): mutable MyHandle;
+
+  @cpp_extern("handle_step")
+  @no_alloc
+  mutable native fun step(delta: Int): Int;
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --emit-abi "$TMP/abi/methods_native.json" "$TMP/abi/methods.sk"
+cat > "$TMP/abi/methods_wasm.sk" << 'EOF'
+native value class Void
+native value class Int
+
+class WasmHandle(id: Int) {
+  @wasm_import("handle_wasm_ping")
+  @no_alloc
+  native fun wasmPing(x: Int): Int;
+}
+EOF
+"$SKC" --no-std --check --target=wasm32-unknown-unknown --emit-abi "$TMP/abi/methods_wasm.json" "$TMP/abi/methods_wasm.sk"
+python3 - "$TMP/abi/methods_native.json" "$TMP/abi/methods_wasm.json" << 'PY'
+import json, sys
+nat = json.load(open(sys.argv[1]))
+wasm = json.load(open(sys.argv[2]))
+nat_syms = [i["symbol"] for i in nat["imports"]]
+assert nat_syms == ["base_close", "handle_create", "handle_step"], nat_syms
+by_sym = {i["symbol"]: i for i in nat["imports"]}
+assert by_sym["base_close"]["skip_name"] == "BaseHandle::close"
+assert by_sym["base_close"]["execution_mode"] == "callback_async"
+assert [p["name"] for p in by_sym["base_close"]["params"]] == ["this"]
+assert [p["name"] for p in by_sym["handle_create"]["params"]] == ["seed"]
+assert [p["name"] for p in by_sym["handle_step"]["params"]] == ["this", "delta"]
+assert by_sym["handle_step"]["params"][0]["mutable"] is True
+assert by_sym["handle_step"]["params"][0]["type"]["kind"] == "mutable"
+assert [i["symbol"] for i in wasm["imports"]] == ["handle_wasm_ping"], wasm["imports"]
+assert [p["name"] for p in wasm["imports"][0]["params"]] == ["this", "x"]
+PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 
