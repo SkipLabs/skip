@@ -808,4 +808,80 @@ fun testSkcEmitAbiSchemaV1Parity(): void {
   )
 }
 
+@test
+fun testWriteGeneratedFilesPidTempAndStalePruning(): void {
+  tmpPath = Skbind.makeTempFilePath("/tmp/out/a.ts");
+  T.expectTrue(tmpPath.contains(`.tmp.${Posix.getpid()}.`));
+
+  outDir = `/tmp/skbind-write-test-${Posix.getpid()}-${Time.time_ns()}`;
+  try {
+    ctx1 = SKStore.Context::create{}.mclone();
+    dir1 = ctx1.mkdir(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/gen/"),
+      Array[
+        (SKStore.SID("a.ts"), SKStore.StringFile("export const a = 1;\n")),
+        (SKStore.SID("b.ts"), SKStore.StringFile("export const b = 2;\n")),
+      ],
+    );
+    ctx1.update();
+
+    written1 = Skbind.writeGeneratedFiles(ctx1, outDir, dir1);
+    T.expectEq(written1.size(), 2);
+    T.expectTrue(FileSystem.exists(Path.join(outDir, "a.ts")));
+    T.expectTrue(FileSystem.exists(Path.join(outDir, "b.ts")));
+    T.expectTrue(
+      FileSystem.exists(Path.join(outDir, Skbind.kManifestFilename)),
+    );
+
+    // Unrelated user file in outDir must not be pruned.
+    handwritten = Path.join(outDir, "handwritten.ts");
+    FileSystem.writeTextFile(handwritten, "// user file\n");
+
+    // Identical re-run writes nothing.
+    writtenNoop = Skbind.writeGeneratedFiles(ctx1, outDir, dir1);
+    T.expectEq(writtenNoop.size(), 0);
+
+    // Incremental deletion of b.ts prunes it from disk.
+    dir1.writeArray(ctx1, SKStore.SID("b.ts"), Array[]);
+    ctx1.update();
+    _ = Skbind.writeGeneratedFiles(ctx1, outDir, dir1);
+    T.expectTrue(FileSystem.exists(Path.join(outDir, "a.ts")));
+    T.expectFalse(FileSystem.exists(Path.join(outDir, "b.ts")));
+    T.expectTrue(FileSystem.exists(handwritten));
+
+    // Fresh context omitting a.ts prunes a.ts via manifest tracking.
+    ctx2 = SKStore.Context::create{}.mclone();
+    dir2 = ctx2.mkdir(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/gen2/"),
+      Array[(SKStore.SID("c.ts"), SKStore.StringFile("export const c = 3;\n"))],
+    );
+    ctx2.update();
+    _ = Skbind.writeGeneratedFiles(ctx2, outDir, dir2);
+    T.expectFalse(FileSystem.exists(Path.join(outDir, "a.ts")));
+    T.expectTrue(FileSystem.exists(Path.join(outDir, "c.ts")));
+    T.expectTrue(FileSystem.exists(handwritten));
+
+    // Reserved manifest filename must be rejected.
+    ctxBad = SKStore.Context::create{}.mclone();
+    dirBad = ctxBad.mkdir(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/gen_bad/"),
+      Array[(SKStore.SID(Skbind.kManifestFilename), SKStore.StringFile("x"))],
+    );
+    ctxBad.update();
+    T.expectThrow(() -> _ = Skbind.writeGeneratedFiles(ctxBad, outDir, dirBad));
+
+    _ = System.subprocess(Array["rm", "-rf", "--", outDir])
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", "--", outDir]);
+    throw exn
+  }
+}
+
 module end;

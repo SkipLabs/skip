@@ -829,11 +829,14 @@ fun parseAbiJson(raw: String): AbiDocument {
   AbiDocument(AbiMeta(version, target), exports, imports, typesVec.toArray())
 }
 
+const kManifestFilename: String = ".skbind-manifest";
+
 private fun validateGeneratedFilename(name: String): void {
   if (
     name.isEmpty() ||
     name == "." ||
     name == ".." ||
+    name == kManifestFilename ||
     name.contains("/") ||
     name.contains("\\") ||
     name.contains("\0") ||
@@ -843,10 +846,43 @@ private fun validateGeneratedFilename(name: String): void {
   }
 }
 
+fun makeTempFilePath(dest: String): String {
+  `${dest}.tmp.${Posix.getpid()}.${Time.time_ns()}.${SKStore.genSym(0)}`
+}
+
+private fun writeFileAtomicIfChanged(dest: String, content: String): Bool {
+  if (FileSystem.exists(dest)) {
+    if (FileSystem.isDirectory(dest)) {
+      invariant_violation(
+        `Destination '${dest}' is a directory, cannot write generated file`,
+      )
+    };
+    if (FileSystem.readTextFile(dest) == content) {
+      return false
+    }
+  };
+  tmp = makeTempFilePath(dest);
+  try {
+    FileSystem.writeTextFile(tmp, content);
+    p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
+    }
+  } catch {
+  | exn ->
+    if (FileSystem.exists(tmp)) {
+      _ = System.subprocess(Array["rm", "-f", "--", tmp])
+    };
+    throw exn
+  };
+  true
+}
+
 /**
  * Atomically write every `(filename -> content)` entry in `generatedDir` into
  * `outDir`, skipping any file whose on-disk contents are already byte-identical
- * so downstream `mtime` stays unchanged.
+ * so downstream `mtime` stays unchanged, and pruning stale generated files
+ * removed from `generatedDir` since the previous run.
  */
 fun writeGeneratedFiles(
   context: readonly SKStore.Context,
@@ -859,43 +895,60 @@ fun writeGeneratedFiles(
   };
   dir = context.unsafeGetEagerDir(generatedDir.dirName);
   written = mutable Vector<String>[];
+  activeNames = mutable UnorderedSet<String>[];
+  staleCandidates = mutable UnorderedSet<String>[];
+
+  manifestPath = Path.join(outDir, kManifestFilename);
+  if (
+    FileSystem.exists(manifestPath) &&
+    !FileSystem.isDirectory(manifestPath)
+  ) {
+    for (line in FileSystem.readTextFile(manifestPath).split("\n")) {
+      trimmed = line.trim();
+      if (!trimmed.isEmpty()) {
+        validateGeneratedFilename(trimmed);
+        staleCandidates.insert(trimmed)
+      }
+    }
+  };
+
   for (rawKey in dir.keys()) {
     name = SKStore.SID::keyType(rawKey).value;
     validateGeneratedFilename(name);
     files = dir.getArrayRaw(rawKey);
-    if (files.isEmpty()) continue;
+    if (files.isEmpty()) {
+      staleCandidates.insert(name);
+      continue
+    };
     invariant(
       files.size() == 1,
       `Expected unique generated file for '${name}', got ${files.size()}`,
     );
+    activeNames.insert(name);
     content = SKStore.StringFile::type(files[0]).value;
     dest = Path.join(outDir, name);
-    if (FileSystem.exists(dest)) {
-      if (FileSystem.isDirectory(dest)) {
-        invariant_violation(
-          `Destination '${dest}' is a directory, cannot write generated file`,
-        )
-      };
-      if (FileSystem.readTextFile(dest) == content) {
-        continue
-      }
-    };
-    tmp = `${dest}.tmp.${Time.time_ns()}.${SKStore.genSym(0)}`;
-    try {
-      FileSystem.writeTextFile(tmp, content);
-      p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
-      if (!p.success()) {
-        invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
-      }
-    } catch {
-    | exn ->
-      if (FileSystem.exists(tmp)) {
-        _ = System.subprocess(Array["rm", "-f", "--", tmp])
-      };
-      throw exn
-    };
-    written.push(name)
+    if (writeFileAtomicIfChanged(dest, content)) {
+      written.push(name)
+    }
   };
+
+  for (candidate in staleCandidates) {
+    if (!activeNames.contains(candidate)) {
+      stalePath = Path.join(outDir, candidate);
+      if (FileSystem.exists(stalePath) && !FileSystem.isDirectory(stalePath)) {
+        _ = System.subprocess(Array["rm", "-f", "--", stalePath])
+      }
+    }
+  };
+
+  sortedActive = activeNames.toArray().sorted();
+  manifestContent = if (sortedActive.isEmpty()) {
+    ""
+  } else {
+    `${sortedActive.join("\n")}\n`
+  };
+  _ = writeFileAtomicIfChanged(manifestPath, manifestContent);
+
   written.toArray()
 }
 
