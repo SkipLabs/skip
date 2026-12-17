@@ -2250,15 +2250,15 @@ __attribute__((noinline)) static void sk_gc_record_array_vtable_slow(
   uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(ncap * sizeof(uintptr_t));
   memset(nt, 0, ncap * sizeof(uintptr_t));
   size_t mask = ncap - 1;
-  for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
-    uintptr_t k = g_gc_heap.arr_vt_set[i];
-    if (k != 0) {
-      size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
-      while (nt[idx] != 0) idx = (idx + 1) & mask;
-      nt[idx] = k;
-    }
-  }
   if (g_gc_heap.arr_vt_set != NULL) {
+    for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
+      uintptr_t k = g_gc_heap.arr_vt_set[i];
+      if (k != 0) {
+        size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
+        while (nt[idx] != 0) idx = (idx + 1) & mask;
+        nt[idx] = k;
+      }
+    }
     sk_gc_sys_free(g_gc_heap.arr_vt_set,
                    g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
   }
@@ -2890,6 +2890,8 @@ static inline uintptr_t sk_gc_find_young_entry(sk_gc_minor_ctx_t* mctx,
     mctx->last_entry = e;
     return e;
   }
+#else
+  if (__builtin_expect(ys == NULL, 0)) return 0;
 #endif
   size_t mask = mctx->young_mask;
   size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
