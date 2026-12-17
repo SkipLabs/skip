@@ -541,6 +541,7 @@ void sk_staging(void);
 char* sk_string_alloc(uint32_t size);
 void sk_string_set_hash(char* obj);
 char* sk_string_create(const char* buffer, uint32_t size);
+char* sk_string_create_pinned(const char* buffer, uint32_t size);
 void sk_string_check_c_safe(char* str);
 void throw_Invalid_utf8(void);
 void todo(char* err, char* msg);

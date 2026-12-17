@@ -86,6 +86,13 @@ char* sk_string_create(const char* buffer, uint32_t size) {
   return result;
 }
 
+char* sk_string_create_pinned(const char* buffer, uint32_t size) {
+  sk_string_pin_push();
+  char* result = sk_string_create(buffer, size);
+  sk_string_pin_pop();
+  return result;
+}
+
 char* SKIP_String__fromUtf8(char* /* class */, char* array) {
   uint32_t size = SKIP_getArraySize(array);
   sk_string_pin_push();

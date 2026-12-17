@@ -68,13 +68,14 @@ __attribute__((noreturn)) void SKIP_unreachableMethodCall(const char* msg,
                                                           void* obj) {
   (void)obj;
   const char* s = msg != NULL ? msg : "";
-  SKIP_throw_UnreachableMethodCall(sk_string_create(s, sk_cstrlen(s)));
+  SKIP_throw_UnreachableMethodCall(sk_string_create_pinned(s, sk_cstrlen(s)));
 }
 
 __attribute__((noreturn)) void SKIP_unreachableWithExplanation(
     const char* explanation) {
   const char* s = explanation != NULL ? explanation : "";
-  SKIP_throw_UnreachableWithExplanation(sk_string_create(s, sk_cstrlen(s)));
+  SKIP_throw_UnreachableWithExplanation(
+      sk_string_create_pinned(s, sk_cstrlen(s)));
 }
 
 void SKIP_Obstack_vectorUnsafeSet(char** arr, char* x) {
