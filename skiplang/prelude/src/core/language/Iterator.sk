@@ -375,7 +375,10 @@ mutable class DropIterator<+T>(
   readonly fun sizeHint(): SizeHint {
     h = this.base.sizeHint();
     n = max(0, this.n);
-    SizeHint(max(0, h.lower - n), h.upper.map(hi -> max(0, hi - n)))
+    SizeHint(
+      if (h.lower > n) h.lower - n else 0,
+      h.upper.map(hi -> if (hi > n) hi - n else 0),
+    )
   }
 
   mutable fun next(): ?T {

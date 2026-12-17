@@ -912,9 +912,19 @@ export class Utils {
   };
 
   runWithGc = <T>(fn: () => T) => {
-    this.stddebug = [];
+    const isOutermost = this.wasmCallDepth === 0;
+    if (isOutermost) {
+      this.stddebug = [];
+    }
     const obsPos = this.exports.SKIP_new_Obstack();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    let obsDestroyed = false;
+    const destroyObstackOnce = () => {
+      if (!obsDestroyed) {
+        obsDestroyed = true;
+        this.exports.SKIP_destroy_Obstack(obsPos);
+      }
+    };
     this.wasmCallDepth++;
     try {
       // clone must be done before SKIP_destroy_Obstack
@@ -922,14 +932,14 @@ export class Utils {
       if (this.wasmCallDepth === 1) {
         this.clearGcPins(false);
       }
-      this.exports.SKIP_destroy_Obstack(obsPos);
+      destroyObstackOnce();
       return res;
     } catch (ex) {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
       // Unwrap before destroying the obstack while skExc is still live, and
-      // always clear pins + destroy obsPos even if unwrapping throws.
+      // always clear pins + destroy obsPos once even if unwrapping throws.
       try {
         const unwrapped = this.unwrapWasmException(ex);
         throw unwrapped;
@@ -937,12 +947,14 @@ export class Utils {
         if (this.wasmCallDepth === 1) {
           this.clearGcPins(true);
         }
-        this.exports.SKIP_destroy_Obstack(obsPos);
+        destroyObstackOnce();
       }
     } finally {
       this.wasmCallDepth--;
-      if (this.stddebug.length > 0) {
-        console.log(this.stddebug.join(""));
+      if (this.wasmCallDepth === 0 && this.stddebug.length > 0) {
+        const out = this.stddebug.join("");
+        this.stddebug = [];
+        console.log(out);
       }
     }
   };

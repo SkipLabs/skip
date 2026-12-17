@@ -240,6 +240,7 @@ class TLazyDir{
       };
       !dir.data = dir.data.set(key, LDefined(vals, Array[]));
       if (dir.collect) {
+        context.addLazyGet(dir, key);
         if (context.getLazyByteBudget().isSome()) {
           oldB = dir.entryBytes.maybeGet(key).default(0);
           newB = estimateArrayBytes(vals);

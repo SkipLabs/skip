@@ -2379,4 +2379,91 @@ fun testIncrementalPrimitivesPass1Regressions(): void {
   }
 }
 
+@test
+fun testInternalDirsCleanedUpWhenCreatorArrowDeleted(): void {
+  ctx = SKStore.Context::mcreate{};
+  gate = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/nd_gate/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/nd_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  win = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.SliceWindowFile::type,
+    SKStore.DirName::create("/nd_win/"),
+    Array[
+      (
+        SKStore.UnitID::singleton,
+        SKStore.SliceWindowFile::between(SKStore.IID(0), SKStore.IID(10)),
+      ),
+    ],
+  );
+
+  sliceTarget = SKStore.DirName::create("/nd_slice/");
+  scanBase = SKStore.DirName::create("/nd_scan/");
+  seqBase = SKStore.DirName::create("/nd_seq/");
+
+  _ = gate.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/nd_owner/"),
+    (c, w, k, _vs) ~> {
+      _ = SKStore.DynamicSlice::create(
+        c,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        src,
+        win,
+        sliceTarget,
+      );
+      _ = SKStore.PrefixScanDir::create(
+        c,
+        src,
+        scanBase,
+        SKStore.Monoid::intSum(),
+        (_k, v) ~> v.value,
+      );
+      _ = SKStore.SeqDir::create(
+        c,
+        SKStore.IntFile::type,
+        seqBase,
+        Array[SKStore.IntFile(1)],
+      );
+      w.set(k, SKStore.IntFile(1))
+    },
+  );
+  ctx.update();
+
+  internalDirs = Array[
+    sliceTarget,
+    sliceTarget.sub("slice-state"),
+    sliceTarget.sub("window-sink"),
+    sliceTarget.sub("source-sink"),
+    scanBase.sub("prefix-tree"),
+    scanBase.sub("prefix-deps"),
+    scanBase.sub("prefix-sink"),
+    seqBase,
+    seqBase.sub("seq-state"),
+    seqBase.sub("seq-deps"),
+  ];
+  for (d in internalDirs) {
+    T.expectTrue(ctx.unsafeMaybeGetDir(d).isSome())
+  };
+
+  // Removing the parent key must drop all internal dirs via updateNewDirs.
+  gate.writeArray(ctx, SKStore.IID(1), Array[]);
+  ctx.update();
+  for (d in internalDirs) {
+    T.expectTrue(ctx.unsafeMaybeGetDir(d).isNone())
+  }
+}
+
 module end;

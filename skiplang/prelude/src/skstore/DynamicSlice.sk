@@ -75,6 +75,7 @@ class DynamicSlice<K: Key, V: File> private {
       dirName => stateName,
       creator,
     };
+    context.!newDirs = context.newDirs.add(stateName);
     context.setDir(stateDir);
 
     slice = DynamicSlice{
@@ -131,6 +132,7 @@ class DynamicSlice<K: Key, V: File> private {
       windowSinkTs < targetDir.timeStack && sourceSinkTs < targetDir.timeStack,
       "DynamicSlice: targetDir TimeStack must be strictly after sink TimeStacks",
     );
+    context.!newDirs = context.newDirs.add(targetName);
     context.setDir(targetDir);
 
     // Populate initial window entries and persist initial state.
