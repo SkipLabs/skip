@@ -223,7 +223,7 @@ GIT_SIGN_OPTS=(-c commit.gpgsign=false -c tag.gpgsign=false)
 # non-git scratch dir) and the PR worktree added via --add-dir, so the fixer
 # session is grouped under its own folder in the Vibe sessions list instead of
 # the repo's project; the prompt tells the agent to `cd __WORKTREE__`.
-DEFAULT_AGENT_CMD='vibe --workdir __FIXER_HOME__ --add-dir __WORKTREE__ --prompt-file __PROMPT__ --output-dir __STATE_DIR__/agent-runs/pr-__PR__ --max-turns 120 --time-limit 3600'
+DEFAULT_AGENT_CMD='vibe --workdir __FIXER_HOME__ --add-dir __WORKTREE__ --prompt-file __PROMPT__ --output-dir __STATE_DIR__/agent-runs/pr-__PR__ --approval-policy auto-approve --trust --max-turns 120 --time-limit 3600'
 
 # ANSI palette for the TUI (`watch`); empty when NO_COLOR is set or stdout is
 # not a terminal, so plain `board` output stays clean.
