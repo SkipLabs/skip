@@ -3173,8 +3173,8 @@ fun testDefaultForkSynchronizerAllowsPass1RecreationByDifferentArrow(): void {
     origin.clone(),
     SKStore.Fork(forkCtx.clone(), baseTick, baseTick),
   );
-  // Pinned pre-fix behavior: ed.created > originTick falsely rejected pass-1 recreation.
-  T.expectTrue(res is Failure(SKStore.ConcurrentFork _))
+  T.expectTrue(res is Success _);
+  T.expectTrue(res.fromSuccess().unsafeMaybeGetDir(subDirName).isSome())
 }
 
 @test

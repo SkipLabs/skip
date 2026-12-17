@@ -6795,7 +6795,7 @@ class DefaultForkSynchronizer(
     originTick = originClean.getTick();
     merged = originClean.mclone();
     recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
-    deletedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
+    deletedMapperDirs = mutable Vector<(DirName, ArrowKey, Tick)>[];
     changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
       fork.context.unsafeMaybeGetDir(dirName) match {
@@ -6807,8 +6807,8 @@ class DefaultForkSynchronizer(
         // replayed.
         origin.unsafeMaybeGetDir(dirName) match {
         | None() -> void
-        | Some(EagerDir{creator => Some(arrow)}) ->
-          deletedMapperDirs.push((dirName, arrow))
+        | Some(ed @ EagerDir{creator => Some(arrow)}) ->
+          deletedMapperDirs.push((dirName, arrow, ed.created))
         | Some(_) -> return Failure(ConcurrentFork())
         }
       | Some(forkLazy @ LazyDir _) ->
@@ -6986,7 +6986,7 @@ class DefaultForkSynchronizer(
     };
     if (!deletedMapperDirs.isEmpty()) {
       watchSet = SortedSet<ArrowKey>[];
-      for ((_, arrow) in deletedMapperDirs) {
+      for ((_, arrow, _) in deletedMapperDirs) {
         !watchSet = watchSet.set(arrow)
       };
       merged.setWatchedArrows(watchSet)
@@ -7019,16 +7019,18 @@ class DefaultForkSynchronizer(
       }
     };
     // Ensure every deleted mapper-owned dir was either deleted again by
-    // `merged.update()`, recreated after `originTick`, or kept because its
-    // specific creator `arrow` actually re-ran on the combined `origin + fork`
-    // state (reuse). An explicit `removeDir` that did not invalidate its
-    // creator arrow would otherwise be silently lost.
-    for ((dirName, arrow) in deletedMapperDirs) {
+    // `merged.update()`, recreated during replay (`created >= originTick`), or
+    // kept because its specific creator `arrow` actually re-ran on the combined
+    // `origin + fork` state (reuse). An explicit `removeDir` that did not
+    // invalidate its creator arrow would otherwise be silently lost.
+    for ((dirName, arrow, origCreated) in deletedMapperDirs) {
       merged.unsafeMaybeGetDir(dirName) match {
       | None() -> void
       | Some(dir) ->
         recreated = dir match {
-        | ed @ EagerDir _ -> ed.created > originTick
+        | ed @ EagerDir _ ->
+          ed.created >= originTick &&
+            (ed.created > origCreated || ed.creator != Some(arrow))
         | _ -> false
         };
         if (!recreated && !executedWatchedArrows.contains(arrow)) {
