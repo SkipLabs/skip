@@ -1078,6 +1078,15 @@ FAKENH
     check "parse_fixer_verdict: missing file uses fallback" "1/nontrivial/agent exit=2" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
     rm -rf "$vf_td"
 
+    # comment_ci_failed & comment_nontrivial: fixer message in blockquote, not inside code fence
+    local cf_out cn_out
+    cf_out=$(comment_ci_failed 42 "abc1234" "buildkite/skip" "NONTRIVIAL: failing test needs human choice")
+    cn_out=$(comment_nontrivial 42 "src/foo.sk" "NONTRIVIAL: conflicting API signatures")
+    check "comment_ci_failed: renders fixer outcome in blockquote outside code fence" "1/0/1" \
+        "$(grep -c '^> NONTRIVIAL: failing test needs human choice$' <<<"$cf_out")/$(grep -c 'buildkite/skip.*NONTRIVIAL' <<<"$cf_out")/$(grep -c '^buildkite/skip$' <<<"$cf_out")"
+    check "comment_nontrivial: renders fixer reason in blockquote" "1" \
+        "$(grep -c '^> NONTRIVIAL: conflicting API signatures$' <<<"$cn_out")"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

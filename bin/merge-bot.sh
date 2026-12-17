@@ -4017,7 +4017,13 @@ run_fixer() { # $1=template $2=pr $3=info json; returns 0 on OK/RETRIED/RETRY (s
     return 1
 }
 
+md_blockquote() { # $1=text -> Markdown blockquote (each line prefixed with "> ")
+    printf '%s\n' "$1" | sed 's/^/> /'
+}
+
 comment_nontrivial() { # $1=pr $2=files $3=reason  (markdown on stdout)
+    local quoted_reason
+    quoted_reason=$(md_blockquote "$3")
     cat <<EOF
 🤖 **merge-bot**: I tried to rebase this PR onto \`$BASE_BRANCH\` to unblock
 auto-merge, but the rebase conflicts in:
@@ -4027,7 +4033,9 @@ $2
 \`\`\`
 
 The automated conflict resolution judged this **non-trivial** (needs a human
-decision): $3
+decision):
+
+$quoted_reason
 
 I've **disabled auto-merge** for now. Please rebase onto \`$BASE_BRANCH\`
 locally, resolve the conflicts, push, and re-enable auto-merge — the bot will
@@ -4035,7 +4043,8 @@ pick it up again once its CI is green.
 EOF
 }
 
-comment_ci_failed() { # $1=pr $2=head-sha $3=failed-contexts
+comment_ci_failed() { # $1=pr $2=head-sha $3=failed-contexts [$4=fixer-outcome]
+    local fixer_outcome=${4:-}
     cat <<EOF
 🤖 **merge-bot**: I rebased this PR onto \`$BASE_BRANCH\` (\`$2\`) and pushed
 to unblock auto-merge, but the required CI failed on the new head:
@@ -4043,6 +4052,11 @@ to unblock auto-merge, but the required CI failed on the new head:
 \`\`\`
 $3
 \`\`\`
+EOF
+    if [ -n "$fixer_outcome" ]; then
+        printf '\nFixer outcome:\n\n%s\n' "$(md_blockquote "$fixer_outcome")"
+    fi
+    cat <<EOF
 
 The automated fix attempts did not resolve it. I've **disabled auto-merge**.
 Please fix the failures, push, and re-enable auto-merge — the bot will pick it
@@ -4219,7 +4233,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 fi
                 body=$(mktemp)
                 comment_ci_failed "$n" "$(jq -r '.head // .new_head // "?"' <<<"$out")" \
-                    "$(jq -r .failed <<<"$wout") (fixer outcome: ${FIXER_REASON:-non-trivial})" >"$body"
+                    "$(jq -r .failed <<<"$wout")" "${FIXER_REASON:-non-trivial}" >"$body"
                 cmd_comment "$n" "$body"
                 cmd_unauto "$n"
                 rm -f "$body"
