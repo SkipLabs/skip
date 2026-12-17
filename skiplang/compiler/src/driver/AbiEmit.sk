@@ -283,7 +283,9 @@ fun scopeModulesFromBuildResult(
 ): Array<(String, Array<String>)> {
   collapseSkipScopeModules(
     plan.manifest.modules.map(mm -> (mm.name, mm.deps)),
-    plan.skipModules.map(sm -> sm.moduleName),
+    plan.skipModules
+      .filter(sm -> !sm.skipFiles.isEmpty())
+      .map(sm -> sm.moduleName),
   )
 }
 
@@ -305,7 +307,11 @@ private fun buildScopePackages(
 ): UnorderedSet<String> {
   pkgs = mutable UnorderedSet<String>[];
   config.buildRoot.each(r -> _ = pkgs.maybeInsert(r));
-  config.lib_name.each(l -> _ = pkgs.maybeInsert(l));
+  config.lib_name.each(l -> {
+    if (planModules.isEmpty() || planModules.any(m -> m.i0 == l)) {
+      _ = pkgs.maybeInsert(l)
+    }
+  });
   if (pkgs.isEmpty() && !planModules.isEmpty()) {
     // Restrict to root package(s) of the declarative Skip module subgraph
     // (modules not depended on by any other Skip module), even when extra

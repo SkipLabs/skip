@@ -958,4 +958,34 @@ grep -q "collides with FFI export" "$TMP/abi_trans/wasm_same_sym.err" || {
 }
 test ! -f "$TMP/abi_trans/wasm_same_sym.json"
 
+# 10j. Non-Skip root module depending on a Skip module must resolve the same
+#      Skip scope under --check --plan (Pipeline), --state-db --check --plan
+#      (ContextGraphPipeline), and --emit=sklib --plan -o libother.sklib.
+mkdir -p "$TMP/abi_nonskip_root/app" "$TMP/abi_nonskip_root/wrapper"
+cat > "$TMP/abi_nonskip_root/app/app.sk" << 'EOF'
+@export("nsr_app_fn")
+fun nsrAppFn(x: Int): Int { x + 1 }
+EOF
+cat > "$TMP/abi_nonskip_root/plan.toml" << EOF
+[[module]]
+name = "nsr_app"
+base-dir = "$TMP/abi_nonskip_root/app"
+skip-sources = ["$TMP/abi_nonskip_root/app/app.sk"]
+
+[[module]]
+name = "nsr_wrapper"
+base-dir = "$TMP/abi_nonskip_root/wrapper"
+deps = ["nsr_app"]
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_pipe.json"
+"$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_nonskip_root/state.db" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_cg.json"
+"$SKC" --sysroot "$SYSROOT" --emit=sklib --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_sklib.json" -o "$TMP/abi_nonskip_root/libother.sklib"
+cmp "$TMP/abi_nonskip_root/abi_pipe.json" "$TMP/abi_nonskip_root/abi_cg.json"
+cmp "$TMP/abi_nonskip_root/abi_pipe.json" "$TMP/abi_nonskip_root/abi_sklib.json"
+python3 - "$TMP/abi_nonskip_root/abi_pipe.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["nsr_app_fn"], abi["exports"]
+PY
+
 echo "ALL 10 DECLBUILD E2E CHECKS PASSED"
