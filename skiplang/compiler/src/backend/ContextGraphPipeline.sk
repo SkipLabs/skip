@@ -61,6 +61,12 @@ private class BackendArtifactsFile(
   stopAfterSpecialization: Bool,
 ) extends SKStore.File
 
+private class LinkOutputStampFile(
+  forceRev: Int,
+  outputPath: String,
+  outputHash: String,
+) extends SKStore.File
+
 private class LinkInputFile(
   config: Config.Config,
   staticLibStamps: Array<(String, Int)>,
@@ -108,7 +114,9 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
     }
   };
   try {
-    objDir = `${config.output}.declbuild`;
+    objDir = `${config.output}.declbuild/${config.target}/${profileTag(
+      config,
+    )}`;
     opts = BuildDriver.makeBuildOptions(config, objDir);
     plan = config.buildPlan match {
     | Some(planPath) -> BuildPlan.parseFile(planPath)
@@ -293,7 +301,7 @@ private fun ensureLinkGraph(
   );
   _ = linkCfg.map(
     SKStore.IID::keyType,
-    SKStore.IntFile::type,
+    LinkOutputStampFile::type,
     context,
     kLinkDoneDirName,
     (ctx, writer, key, values) ~> {
@@ -309,7 +317,7 @@ private fun ensureLinkGraph(
       | None() -> return void
       };
       if (art.stopAfterSpecialization) {
-        writer.set(key, SKStore.IntFile(inp.forceRev));
+        writer.set(key, LinkOutputStampFile(inp.forceRev, "", ""));
         return void
       };
       // Register tracked reads on any mounted declbuild feeds so C/res/extern
@@ -361,7 +369,18 @@ private fun ensureLinkGraph(
           ReactiveLink.link(effectiveConfig, objPaths, art.exports)
         )
       };
-      writer.set(key, SKStore.IntFile(inp.forceRev))
+      outHash = if (
+        effectiveConfig.output != "-" &&
+        FileSystem.exists(effectiveConfig.output)
+      ) {
+        BuildManifest.hashFileOnDisk(effectiveConfig.output)
+      } else {
+        ""
+      };
+      writer.set(
+        key,
+        LinkOutputStampFile(inp.forceRev, effectiveConfig.output, outHash),
+      )
     },
   );
   linkCfg
@@ -408,7 +427,12 @@ private fun runInner(
   declOpt = resolveDeclPlan(config);
 
   durability = stateDbOpt match {
-  | Some(path) -> SKStore.Persistent(path)
+  | Some(path) ->
+    parentDir = Path.dirname(path);
+    if (!parentDir.isEmpty()) {
+      BuildManifest.ensureDir(parentDir)
+    };
+    SKStore.Persistent(path)
   | None() ->
     if (useExistingPersistentHeap) SKStore.Persistent("") else {
       SKStore.InMemory()
@@ -880,7 +904,22 @@ private fun runInner(
       );
       prevOpt = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
       prevRev = prevOpt.map(p -> p.forceRev).default(0);
-      nextRev = if (ReactivePipeline.outputMissing(config)) {
+      doneDir = SKStore.EHandle(
+        SKStore.IID::keyType,
+        LinkOutputStampFile::type,
+        kLinkDoneDirName,
+      );
+      outputDrifted =
+        !config.stopAfterSpecialization &&
+        !(config.no_link && config.emit != "llvm-ir") &&
+        config.output != "-" &&
+        FileSystem.exists(config.output) &&
+        doneDir.unsafeMaybeGet(ctx, SKStore.IID(0)).maybe(false, d ->
+          d.outputPath == config.output &&
+            !d.outputHash.isEmpty() &&
+            BuildManifest.hashFileOnDisk(config.output) != d.outputHash
+        );
+      nextRev = if (ReactivePipeline.outputMissing(config) || outputDrifted) {
         prevRev + 1
       } else {
         prevRev

@@ -573,6 +573,41 @@ symbol = "res_msg_bin"
         )
         self.assertIn("StalePkg", bad.stderr)
 
+    def test_state_db_parent_dir_empty_flag_and_output_drift_relink(self):
+        src = self.write(
+            "drift_app.sk",
+            'fun main(): void { print_string("hello") }\n',
+        )
+        # Empty --state-db must be rejected cleanly with non-zero exit.
+        bad_empty = self.run_skc(
+            ["--state-db", "", "--check", str(src)],
+            expect_ok=False,
+        )
+        self.assertIn("--state-db requires a non-empty path", bad_empty.stderr)
+
+        # Missing parent directories for --state-db must be created automatically.
+        nested_db = self.root / "nested" / "sub" / "state.db"
+        out_bin = self.root / "target" / "shared_out"
+        self.run_skc(
+            ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
+        )
+        self.assertTrue(nested_db.exists())
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
+
+        # Overwrite the same -o path externally (e.g. another profile or stale
+        # artifact); rebuilding with -O0 must detect output drift and relink.
+        out_bin.write_bytes(b"corrupted-by-other-profile")
+        res = self.run_skc(
+            ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
+        )
+        st_relink = parse_cg_trace(res.stderr)
+        self.assertTrue(find_stage(st_relink, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
