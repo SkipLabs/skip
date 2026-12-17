@@ -11,7 +11,7 @@ Skip reactive runtime: TypeScript packages (`@skipruntime/*`, `@skip-adapter/*`,
 | `server/` | `@skipruntime/server` — HTTP/SSE streaming & control server |
 | `wasm/` | `@skipruntime/wasm` — Node/browser Wasm runtime loader (`libskipruntime.wasm`) |
 | `addon/` | `@skipruntime/native` — node-gyp C++ N-API binding (`src/*.cc`) linking `libskipruntime.so` |
-| `adapters/{postgres,kafka}/` | `@skip-adapter/postgres`, `@skip-adapter/kafka` |
+| `adapters/{foundationdb,kafka,postgres,rocksdb,sql}/` | `@skip-adapter/{foundationdb,kafka,postgres,rocksdb,sql}` |
 | `metapackage/` | `@skiplabs/skip` |
 | `skiplang/{core,ffi}/` | Skiplang reactive runtime (`Runtime.sk`) and C/Wasm FFI (`FFI.sk`) |
 | `tests/` | Mocha unit tests (`src/*.spec.ts`), Wasm/native example goldens (`tests/examples/`), `native_addon_unreleased/` Docker rehearsal |

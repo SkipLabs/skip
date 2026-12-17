@@ -1,0 +1,452 @@
+import { expect } from "chai";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  InputDefinition,
+  SkipPersistenceError,
+  type Context,
+  type EagerCollection,
+  type Json,
+  type Resource,
+  type ServiceInstance,
+  type SkipService,
+} from "@skipruntime/core";
+import { RocksDBPivotStore } from "@skip-adapter/rocksdb";
+import {
+  SqlStore,
+  SqlTwoPhaseStore,
+  fromNodeSqlite,
+  fromOracleConnection,
+  mysqlDialect,
+  oracleDialect,
+  postgresDialect,
+  sqliteDialect,
+  type NodeSqliteDatabaseLike,
+  type SqlDialect,
+  type SqlExecutor,
+} from "@skip-adapter/sql";
+import { initService as initNativeService } from "@skipruntime/native";
+import { initService as initWasmService } from "@skipruntime/wasm";
+
+type SqliteDb = NodeSqliteDatabaseLike & { close(): void };
+
+async function openSqlite(filePath: string): Promise<SqliteDb> {
+  try {
+    const mod = await import("node:sqlite");
+    return new mod.DatabaseSync(filePath);
+  } catch (_: unknown) {
+    const bunMod = (await import("bun:sqlite" as string)) as {
+      Database: new (p: string) => SqliteDb;
+    };
+    return new bunMod.Database(filePath);
+  }
+}
+
+function makeTempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "skip-sql-store-"));
+}
+
+class CollectionResource
+  implements Resource<Record<string, EagerCollection<Json, Json>>>
+{
+  readonly #name: string;
+
+  constructor(params: Json) {
+    this.#name = typeof params === "string" ? params : "";
+  }
+
+  instantiate(
+    collections: Record<string, EagerCollection<Json, Json>>,
+    _context: Context,
+  ): EagerCollection<Json, Json> {
+    return collections[this.#name]!;
+  }
+}
+
+describe("@skip-adapter/sql dialect & unit tests", () => {
+  it("generates dialect-appropriate SQL for SQLite, Postgres, MySQL, and Oracle", () => {
+    expect(sqliteDialect.placeholder(2)).to.equal("?");
+    expect(sqliteDialect.upsertDataSql('"t"')).to.include("ON CONFLICT(k)");
+
+    expect(postgresDialect.placeholder(2)).to.equal("$2");
+    expect(postgresDialect.upsertDataSql('"t"')).to.include("VALUES ($1, $2)");
+
+    expect(mysqlDialect.quoteIdent("orders")).to.equal("`orders`");
+    expect(mysqlDialect.createDataTableSql("`t`")).to.include("utf8mb4_bin");
+    expect(mysqlDialect.createDataTableSql("`t`")).to.include("ENGINE=InnoDB");
+    expect(mysqlDialect.upsertDataSql("`t`")).to.include("ON DUPLICATE KEY");
+
+    expect(postgresDialect.deletePreparedReturningSql?.('"t"')).to.include(
+      "RETURNING entries",
+    );
+
+    expect(oracleDialect.placeholder(1)).to.equal(":1");
+    expect(oracleDialect.createDataTableSql('"t"')).to.include("VARCHAR2");
+    expect(oracleDialect.upsertDataSql('"t"')).to.include("MERGE INTO");
+    expect(oracleDialect.upsertDataSql('"t"')).to.not.include(":2 AS entry");
+  });
+
+  it("rejects invalid SQL table names with SkipPersistenceError", async () => {
+    const db = await openSqlite(":memory:");
+    try {
+      const exec = fromNodeSqlite(db);
+      expect(
+        () => new SqlStore(exec, { tableName: "users; DROP TABLE x" }),
+      ).to.throw(SkipPersistenceError);
+      expect(
+        () =>
+          new SqlTwoPhaseStore(exec, {
+            tableName: "users",
+            preparedTableName: "bad-name",
+          }),
+      ).to.throw(SkipPersistenceError);
+      expect(
+        () =>
+          new SqlTwoPhaseStore(exec, {
+            tableName: "users",
+            preparedTableName: "USERS",
+          }),
+      ).to.throw(SkipPersistenceError);
+      expect(() => new SqlStore(exec, { tableName: "a".repeat(64) })).to.throw(
+        SkipPersistenceError,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("supports custom dialects with ANSI DELETE+INSERT fallback and autoCreateTables: false", async () => {
+    const executed: { sql: string; params: readonly unknown[] }[] = [];
+    const customDialect: SqlDialect = {
+      name: "custom-ansi",
+      placeholder: (i) => `@p${i}`,
+      quoteIdent: (id) => `[${id}]`,
+      createDataTableSql: (t) => `CREATE TABLE ${t} (k TEXT, entry TEXT)`,
+      createPreparedTableSql: (t) =>
+        `CREATE TABLE ${t} (tx_id TEXT, entries TEXT)`,
+      upsertDataSql: () => null,
+      upsertPreparedSql: () => null,
+    };
+
+    const mockExec: SqlExecutor = {
+      dialect: customDialect,
+      query<T = Record<string, unknown>>(
+        sql: string,
+        params: readonly unknown[] = [],
+      ): Promise<T[]> {
+        executed.push({ sql, params });
+        return Promise.resolve([]);
+      },
+      execute(sql: string, params: readonly unknown[] = []): Promise<void> {
+        executed.push({ sql, params });
+        return Promise.resolve();
+      },
+      transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+        return fn(mockExec);
+      },
+    };
+
+    const store = new SqlTwoPhaseStore(mockExec, {
+      tableName: "items",
+      autoCreateTables: false,
+    });
+    await store.prepare("tx-1", [["k1", [1]]]);
+
+    // No CREATE TABLE was executed because autoCreateTables is false.
+    expect(executed.some((e) => e.sql.startsWith("CREATE TABLE"))).to.equal(
+      false,
+    );
+    // prepare() checks for existing staging row then inserts using @p1/@p2 placeholders.
+    expect(executed.map((e) => e.sql)).to.deep.equal([
+      "SELECT entries FROM [items_prepared] WHERE tx_id = @p1",
+      "INSERT INTO [items_prepared] (tx_id, entries) VALUES (@p1, @p2)",
+    ]);
+  });
+
+  it("handles Oracle uppercase column names and 3-bind MERGE via fromOracleConnection", async () => {
+    const oracleCalls: { sql: string; binds?: readonly unknown[] }[] = [];
+    let committed = 0;
+    const mockOracle = {
+      execute(
+        sql: string,
+        binds?: readonly unknown[],
+      ): Promise<{ rows?: unknown[] }> {
+        oracleCalls.push({ sql, binds });
+        if (sql.startsWith("SELECT entry FROM")) {
+          return Promise.resolve({
+            rows: [{ ENTRY: JSON.stringify(["k1", [42]]) }],
+          });
+        }
+        if (sql.startsWith("SELECT tx_id FROM")) {
+          return Promise.resolve({
+            rows: [{ TX_ID: "tx-ora-1" }],
+          });
+        }
+        return Promise.resolve({ rows: [] });
+      },
+      commit(): Promise<void> {
+        committed++;
+        return Promise.resolve();
+      },
+      rollback(): Promise<void> {
+        return Promise.resolve();
+      },
+    };
+
+    const exec = fromOracleConnection(mockOracle);
+    const store = new SqlTwoPhaseStore(exec, {
+      tableName: "orders",
+      autoCreateTables: false,
+    });
+    expect(await store.load()).to.deep.equal([["k1", [42]]]);
+    expect(await store.listPrepared()).to.deep.equal(["tx-ora-1"]);
+    await store.prepare("tx-ora-2", [["k2", [99]]]);
+    expect(
+      oracleCalls.some(
+        (c) =>
+          c.sql.includes("SELECT entries FROM") && c.sql.includes("FOR UPDATE"),
+      ),
+    ).to.equal(true);
+    expect(committed).to.equal(1);
+
+    const kvStore = new SqlStore(exec, {
+      tableName: "orders",
+      autoCreateTables: false,
+    });
+    await kvStore.save([["k2", [99]]]);
+    const mergeCall = oracleCalls.find((c) => c.sql.includes("MERGE INTO"));
+    expect(mergeCall).to.not.equal(undefined);
+    expect(mergeCall!.sql).to.include(":3");
+    expect(mergeCall!.binds?.length).to.equal(3);
+  });
+});
+
+describe("@skip-adapter/sql on-disk node:sqlite tests", () => {
+  const dirsToClean: string[] = [];
+
+  afterEach(() => {
+    while (dirsToClean.length > 0) {
+      const dir = dirsToClean.pop()!;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists SqlStore upserts and deletions across SQLite close and reopen", async () => {
+    const dir = makeTempDir();
+    dirsToClean.push(dir);
+    const dbFile = path.join(dir, "simple.sqlite");
+
+    const db1 = await openSqlite(dbFile);
+    try {
+      const store1 = new SqlStore(fromNodeSqlite(db1), { tableName: "users" });
+      await store1.save([
+        ["u1", [{ name: "Alice" }]],
+        ["u2", [{ name: "Bob" }]],
+      ]);
+      await store1.save([["u2", []]]);
+    } finally {
+      db1.close();
+    }
+
+    const db2 = await openSqlite(dbFile);
+    try {
+      const store2 = new SqlStore(fromNodeSqlite(db2), { tableName: "users" });
+      expect(await store2.load()).to.deep.equal([["u1", [{ name: "Alice" }]]]);
+    } finally {
+      db2.close();
+    }
+  });
+
+  it("handles SqlTwoPhaseStore prepare/commit/abort idempotently across SQLite reopen", async () => {
+    const dir = makeTempDir();
+    dirsToClean.push(dir);
+    const dbFile = path.join(dir, "twophase.sqlite");
+
+    const db1 = await openSqlite(dbFile);
+    try {
+      const store1 = new SqlTwoPhaseStore(fromNodeSqlite(db1), {
+        tableName: "ledger",
+      });
+      await store1.prepare("tx-1", [["a", [100]]]);
+      await store1.prepare("tx-2", [["b", [200]]]);
+      expect(await store1.load()).to.deep.equal([]);
+      expect((await store1.listPrepared()).sort()).to.deep.equal([
+        "tx-1",
+        "tx-2",
+      ]);
+    } finally {
+      db1.close();
+    }
+
+    const db2 = await openSqlite(dbFile);
+    try {
+      const store2 = new SqlTwoPhaseStore(fromNodeSqlite(db2), {
+        tableName: "ledger",
+      });
+      expect((await store2.listPrepared()).sort()).to.deep.equal([
+        "tx-1",
+        "tx-2",
+      ]);
+      await store2.commit("tx-1");
+      await store2.commit("tx-1"); // idempotent
+      await store2.abort("tx-2");
+      await store2.abort("tx-2"); // idempotent
+      expect(await store2.listPrepared()).to.deep.equal([]);
+      expect(await store2.load()).to.deep.equal([["a", [100]]]);
+
+      // prepare() is idempotent for identical payload and rejects conflicting payload.
+      await store2.prepare("tx-conflict", [["x", [1]]]);
+      await store2.prepare("tx-conflict", [["x", [1]]]);
+      let conflictErr: unknown = null;
+      try {
+        await store2.prepare("tx-conflict", [["x", [2]]]);
+      } catch (e: unknown) {
+        conflictErr = e;
+      }
+      expect(conflictErr).to.be.instanceOf(SkipPersistenceError);
+      await store2.abort("tx-conflict");
+    } finally {
+      db2.close();
+    }
+  });
+});
+
+function initRocksDBPlusSqlite2PCTests(
+  name: string,
+  initService: (
+    service: SkipService<
+      Record<string, InputDefinition<Json, Json>>,
+      Record<string, EagerCollection<Json, Json>>
+    >,
+  ) => Promise<ServiceInstance>,
+): void {
+  describe(`${name} heterogeneous 2PC (RocksDBPivotStore + node:sqlite SqlTwoPhaseStore)`, () => {
+    const dirsToClean: string[] = [];
+
+    afterEach(() => {
+      while (dirsToClean.length > 0) {
+        const dir = dirsToClean.pop()!;
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("commits atomically across RocksDB pivot and SQLite secondary across restart", async () => {
+      const dir = makeTempDir();
+      dirsToClean.push(dir);
+      const pivotPath = path.join(dir, "pivot.rocksdb");
+      const sqlitePath = path.join(dir, "secondary.sqlite");
+
+      const pivot1 = new RocksDBPivotStore(pivotPath);
+      const db1 = await openSqlite(sqlitePath);
+      const sql1 = new SqlTwoPhaseStore(fromNodeSqlite(db1), {
+        tableName: "orders",
+      });
+      const svc1 = await initService({
+        pivotStore: pivot1,
+        inputs: {
+          local: new InputDefinition([], "pivot"),
+          orders: new InputDefinition([], sql1),
+        },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        await svc1.updateAll({
+          local: [["k1", ["from-rocksdb"]]],
+          orders: [["o1", [{ amount: 50 }]]],
+        });
+      } finally {
+        await svc1.close();
+        pivot1.close();
+        db1.close();
+      }
+
+      const pivot2 = new RocksDBPivotStore(pivotPath);
+      const db2 = await openSqlite(sqlitePath);
+      const sql2 = new SqlTwoPhaseStore(fromNodeSqlite(db2), {
+        tableName: "orders",
+      });
+      const svc2 = await initService({
+        pivotStore: pivot2,
+        inputs: {
+          local: new InputDefinition([], "pivot"),
+          orders: new InputDefinition([], sql2),
+        },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        expect(await svc2.getAll("col", "local")).to.deep.equal([
+          ["k1", ["from-rocksdb"]],
+        ]);
+        expect(await svc2.getAll("col", "orders")).to.deep.equal([
+          ["o1", [{ amount: 50 }]],
+        ]);
+      } finally {
+        await svc2.close();
+        pivot2.close();
+        db2.close();
+      }
+    });
+
+    it("recovers SQLite secondary after crash post-pivot commit and aborts orphaned prepared tx", async () => {
+      const dir = makeTempDir();
+      dirsToClean.push(dir);
+      const pivotPath = path.join(dir, "pivot.rocksdb");
+      const sqlitePath = path.join(dir, "secondary.sqlite");
+
+      // Simulate post-pivot crash state on disk:
+      // - tx-committed: committed on RocksDB pivot + prepared in SQLite -> must commit.
+      // - tx-orphan: NOT on RocksDB pivot + prepared in SQLite -> must abort.
+      const pivot1 = new RocksDBPivotStore(pivotPath);
+      const db1 = await openSqlite(sqlitePath);
+      const sql1 = new SqlTwoPhaseStore(fromNodeSqlite(db1), {
+        tableName: "orders",
+      });
+      try {
+        await sql1.prepare("tx-committed", [["o1", ["committed"]]]);
+        await pivot1.recordCommit("tx-committed", {
+          local: [["k1", ["committed"]]],
+        });
+        await sql1.prepare("tx-orphan", [["o2", ["should-abort"]]]);
+      } finally {
+        pivot1.close();
+        db1.close();
+      }
+
+      // Restart: initService runs startup recovery before loadAll().
+      const pivot2 = new RocksDBPivotStore(pivotPath);
+      const db2 = await openSqlite(sqlitePath);
+      const sql2 = new SqlTwoPhaseStore(fromNodeSqlite(db2), {
+        tableName: "orders",
+      });
+      const svc2 = await initService({
+        pivotStore: pivot2,
+        inputs: {
+          local: new InputDefinition([], "pivot"),
+          orders: new InputDefinition([], sql2),
+        },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        expect(await pivot2.pendingCommits()).to.deep.equal([]);
+        expect(await sql2.listPrepared()).to.deep.equal([]);
+        expect(await svc2.getAll("col", "local")).to.deep.equal([
+          ["k1", ["committed"]],
+        ]);
+        expect(await svc2.getAll("col", "orders")).to.deep.equal([
+          ["o1", ["committed"]],
+        ]);
+      } finally {
+        await svc2.close();
+        pivot2.close();
+        db2.close();
+      }
+    });
+  });
+}
+
+initRocksDBPlusSqlite2PCTests("Wasm", initWasmService);
+initRocksDBPlusSqlite2PCTests("Native", initNativeService);
