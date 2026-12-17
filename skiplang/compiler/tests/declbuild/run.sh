@@ -1001,4 +1001,34 @@ abi = json.load(open(sys.argv[1]))
 assert [e["symbol"] for e in abi["exports"]] == ["nsr_app_fn"], abi["exports"]
 PY
 
+# 10k. Under --state-db --check --plan with a [[c]] unit and an ABI error,
+#      ABI validation must fail fast BEFORE compiling C objects.
+mkdir -p "$TMP/abi_check_failfast/src" "$TMP/abi_check_failfast/csrc"
+cat > "$TMP/abi_check_failfast/src/app.sk" << 'EOF'
+@export("ff_bad")
+@ffi_mode("bogus")
+fun ffBad(): Int { 0 }
+EOF
+cat > "$TMP/abi_check_failfast/csrc/broken.c" << 'EOF'
+#error "C stage must not run when ABI validation fails"
+EOF
+cat > "$TMP/abi_check_failfast/plan.toml" << EOF
+[[module]]
+name = "ff_app"
+base-dir = "$TMP/abi_check_failfast"
+skip-sources = ["src/app.sk"]
+
+[[c]]
+module = "ff_app"
+name = "broken_c"
+source = "csrc/broken.c"
+EOF
+if "$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_check_failfast/state.db" --check --plan "$TMP/abi_check_failfast/plan.toml" --emit-abi "$TMP/abi_check_failfast/abi.json" >"$TMP/abi_check_failfast/err.log" 2>&1; then
+  echo "FAIL: expected --state-db --check --plan ABI error to fail" >&2
+  exit 1
+fi
+grep -F -q "Invalid @ffi_mode" "$TMP/abi_check_failfast/err.log"
+test ! -f "$TMP/abi_check_failfast/abi.json"
+test ! -d "$TMP/abi_check_failfast/state.db.declbuild"
+
 echo "ALL 10 DECLBUILD E2E CHECKS PASSED"

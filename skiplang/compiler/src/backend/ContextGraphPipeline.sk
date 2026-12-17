@@ -1035,12 +1035,13 @@ private fun runInner(
       })
     });
 
-  // When `--emit-abi` is requested alongside a backend/link build, drain and
-  // validate the frontend + ABI BEFORE running backend/link so ABI errors
-  // never leave a newly written binary or manifest behind (matching Pipeline.sk).
+  // When `--emit-abi` is requested alongside backend/link or C/resource
+  // stages, drain and validate the frontend + ABI BEFORE running downstream
+  // stages so ABI errors never leave newly compiled C/resource objects,
+  // binaries, or manifests behind (matching Pipeline.sk).
   (renderedAbiOpt, runResult) = if (
     config.emitAbiPath.isSome() &&
-    needBackend
+    (needBackend || targets.size() > 1)
   ) {
     feOnlyInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
     for (k => v in activeInputs) {
