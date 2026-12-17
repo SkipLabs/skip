@@ -129,6 +129,7 @@ void SKIP_contexts_replace_unsafe(Contexts new_contexts, uint32_t sync) {
   sk_free_root(contexts);
   // free global reference
   sk_free_root(contexts);
+  sk_free_external_pointers();
 }
 
 void SKIP_unsafe_contexts_incr_ref_count(Contexts obj) {
