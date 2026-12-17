@@ -1,0 +1,563 @@
+module alias T = SKTest;
+
+module SkbindJsTests;
+
+const kSampleAbiJson: String = `{
+  "version": 1,
+  "target": "x86_64-pc-linux-gnu",
+  "exports": [
+    {
+      "symbol": "compute_area",
+      "skip_name": "computeArea",
+      "direction": "export",
+      "annotations": ["export"],
+      "execution_mode": "async_worker",
+      "tparams": [],
+      "params": [
+        {"name": "radius", "type": {"kind": "primitive", "name": "Float"}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Float"}
+    },
+    {
+      "symbol": "measure_shape",
+      "skip_name": "measureShape",
+      "direction": "export",
+      "annotations": ["export"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        {"name": "shape", "type": {"kind": "apply", "name": "Shape", "args": []}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Float"}
+    },
+    {
+      "symbol": "greet",
+      "skip_name": "greet",
+      "direction": "export",
+      "annotations": ["bind"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        {"name": "name", "type": {"kind": "primitive", "name": "String"}, "mutable": false},
+        {"name": "loud", "type": {"kind": "primitive", "name": "Bool"}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "String"}
+    },
+    {
+      "symbol": "get_flags",
+      "skip_name": "getFlags",
+      "direction": "export",
+      "annotations": ["export"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        {"name": "raw", "type": {"kind": "apply", "name": "Option", "args": [{"kind": "primitive", "name": "String"}]}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "UInt32"}
+    }
+  ],
+  "imports": [
+    {
+      "symbol": "host_notify",
+      "skip_name": "hostNotify",
+      "direction": "import",
+      "annotations": ["cpp_extern"],
+      "execution_mode": "callback_async",
+      "tparams": [],
+      "params": [
+        {"name": "msg", "type": {"kind": "primitive", "name": "String"}, "mutable": false},
+        {"name": "opt_tag", "type": {"kind": "apply", "name": "Option", "args": [{"kind": "primitive", "name": "String"}]}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    },
+    {
+      "symbol": "host_get_id",
+      "skip_name": "hostGetId",
+      "direction": "import",
+      "annotations": ["cpp_extern"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Int"}
+    },
+    {
+      "symbol": "host_get_name",
+      "skip_name": "hostGetName",
+      "direction": "import",
+      "annotations": ["cpp_extern"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "String"}
+    }
+  ],
+  "types": {
+    "Circle": {
+      "kind": "class",
+      "is_value": false,
+      "is_mutable": false,
+      "is_native": false,
+      "tparams": [],
+      "fields": [
+        {"name": "radius", "type": {"kind": "primitive", "name": "Float"}, "mutable": false}
+      ],
+      "children": []
+    },
+    "Shape": {
+      "kind": "base",
+      "is_value": false,
+      "is_mutable": false,
+      "is_native": false,
+      "tparams": [],
+      "fields": [],
+      "children": ["Circle"]
+    },
+    "TaggedItem": {
+      "kind": "class",
+      "is_value": false,
+      "is_mutable": false,
+      "is_native": false,
+      "tparams": [],
+      "fields": [
+        {"name": "kind", "type": {"kind": "primitive", "name": "String"}, "mutable": false}
+      ],
+      "children": []
+    }
+  }
+}`;
+
+@test
+fun testParseAbiJsonValidation(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  T.expectEq(doc.meta.version, 1);
+  T.expectEq(doc.exports.size(), 4);
+  T.expectEq(doc.imports.size(), 3);
+  T.expectEq(doc.types.size(), 3);
+
+  // Version mismatch and missing fields throw AbiParseError
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(`{"version": 99}`));
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(`{"version": 1}`));
+
+  // Positive skeleton control and invalid symbol (valid JSON, rejected by symbol validator)
+  goodSym = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "valid_sym_1",
+      "skip_name": "foo",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    }],
+    "imports": [],
+    "types": {}
+  }`;
+  T.expectEq(Skbind.parseAbiJson(goodSym).exports.size(), 1);
+  badSym = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "foo(); system(0)",
+      "skip_name": "foo",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    }],
+    "imports": [],
+    "types": {}
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(badSym));
+
+  // Duplicate symbol
+  dupSym = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [
+      {"symbol": "dup", "skip_name": "dup", "direction": "export", "annotations": [], "execution_mode": "sync", "tparams": [], "params": [], "return_type": {"kind": "primitive", "name": "Void"}},
+      {"symbol": "dup", "skip_name": "dup", "direction": "export", "annotations": [], "execution_mode": "sync", "tparams": [], "params": [], "return_type": {"kind": "primitive", "name": "Void"}}
+    ],
+    "imports": [],
+    "types": {}
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(dupSym));
+
+  // Invalid direction / execution_mode / non-Void callback_async / invalid type kind
+  badCallbackAsync = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [],
+    "imports": [{
+      "symbol": "cb_ret_int",
+      "skip_name": "cbRetInt",
+      "direction": "import",
+      "annotations": [],
+      "execution_mode": "callback_async",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Int"}
+    }],
+    "types": {}
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(badCallbackAsync));
+
+  badMode = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "f",
+      "skip_name": "f",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "bogus",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    }],
+    "imports": [],
+    "types": {}
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(badMode));
+
+  badKind = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [],
+    "imports": [],
+    "types": {
+      "Bad": {"kind": "bogus", "is_value": false, "is_mutable": false, "is_native": false, "tparams": [], "fields": [], "children": []}
+    }
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(badKind));
+
+  // sanitizeIdent: empty, keywords, and non-collision between a.b and a_b
+  T.expectEq(Skbind.sanitizeIdent(""), "_");
+  T.expectEq(Skbind.sanitizeIdent("class"), "class_");
+  T.expectEq(Skbind.sanitizeIdent("delete"), "delete_");
+  T.expectEq(Skbind.sanitizeIdent("int"), "int_");
+  T.expectTrue(Skbind.sanitizeIdent("a.b") != Skbind.sanitizeIdent("a_b"));
+  T.expectEq(Skbind.normalizePrefix("/skbind///"), "/skbind");
+  T.expectEq(Skbind.escapeCppStringLiteral("\0" + "1"), "\\0001");
+  T.expectEq(Skbind.escapeJsStringLiteral("\0" + "1"), "\\u00001");
+  T.expectFalse(Skbind.sanitizeCommentLine("a*/b\\").contains("*/"));
+  T.expectFalse(Skbind.sanitizeCommentLine("a*/b\\").contains("\\"));
+  T.expectFalse(Skbind.sanitizeCommentLine("a*/b\\ ").contains("\\"));
+  T.expectFalse(Skbind.sanitizeCommentLine("a*\\b").contains("*/"))
+}
+
+@test
+fun testReactiveGraphEmitsAllTargets(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  ts = out.get(context, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(ts.contains("export type Shape = Circle;"));
+  T.expectTrue(ts.contains("readonly __kind: \"TaggedItem\";"));
+  T.expectTrue(ts.contains("compute_area(radius: number): Promise<number>;"));
+  T.expectTrue(
+    ts.contains("measure_shape(shape: OpaqueHandle<\"Shape\">): number;"),
+  );
+  T.expectTrue(ts.contains("greet(name: string, loud: boolean): string;"));
+  T.expectTrue(
+    ts.contains("host_notify(msg: string, opt_tag: string | null): void;"),
+  );
+
+  wasm = out.get(context, SKStore.SID("wasm.generated.ts")).value;
+  T.expectTrue(wasm.contains("export function createWasmBinding("));
+  T.expectTrue(wasm.contains("__raw[\"greet\"]"));
+  T.expectTrue(wasm.contains("__helpers.exportString(_p_0_name)"));
+  T.expectTrue(wasm.contains("(__rawRes >>> 0)"));
+  T.expectFalse(wasm.contains("as never"));
+  T.expectTrue(wasm.contains("export function createWasmImports("));
+
+  tojs = out.get(context, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(
+    tojs.contains(
+      "class AsyncWorker_compute_area final : public Napi::AsyncWorker",
+    ),
+  );
+  T.expectTrue(tojs.contains("std::recursive_mutex kSkipRuntimeMutex;"));
+  T.expectTrue(tojs.contains("skbinding::NatTryCatch(env, [&](Napi::Env)"));
+  T.expectTrue(tojs.contains("if (env.IsExceptionPending())"));
+  T.expectTrue(tojs.contains("skbinding::ToSKString(v)"));
+  T.expectTrue(
+    tojs.contains(
+      "skbinding::AddFunction(env, exports, \"greet\", Wrap_greet);",
+    ),
+  );
+
+  fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(fromjs.contains("env.SetInstanceData("));
+  T.expectTrue(fromjs.contains("ShutdownOnJsThread()"));
+  T.expectTrue(fromjs.contains("sk_state->tsfn_host_notify.NonBlockingCall("));
+  T.expectTrue(fromjs.contains("std::unique_ptr<SkPayload>"));
+  T.expectFalse(fromjs.contains("return char*{};"));
+  T.expectTrue(fromjs.contains("return nullptr;"));
+  T.expectTrue(
+    fromjs.contains(
+      "CallJSBigInt64Function(sk_env, sk_cb, \"host_get_id\", sk_args)",
+    ),
+  )
+}
+
+@test
+fun testReactiveIncrementalityAndKeyAddRemove(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  // 1. Mutate only an export -> ts, wasm, tojs change; fromjs untouched.
+  tick1 = context.getTick();
+  updatedGreet = Skbind.AbiFunction(
+    "greet",
+    "greet",
+    "export",
+    Array["bind"],
+    "sync",
+    Array[],
+    Array[Skbind.AbiParam("name", Skbind.AbiPrim("String"), false)],
+    Skbind.AbiPrim("String"),
+  );
+  abiDirs.exports.writeArray(
+    context,
+    SKStore.SID("greet"),
+    Array[updatedGreet],
+  );
+  context.update();
+
+  changedDirs1 = context.getDirsChangesAfter(tick1);
+  T.expectTrue(
+    changedDirs1.contains(SKStore.DirName::create("/skbind-js/file/ts/")),
+  );
+  T.expectTrue(
+    changedDirs1.contains(SKStore.DirName::create("/skbind-js/file/wasm/")),
+  );
+  T.expectTrue(
+    changedDirs1.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_tojs/"),
+    ),
+  );
+  T.expectFalse(
+    changedDirs1.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_fromjs/"),
+    ),
+  );
+  ts1 = out.get(context, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(ts1.contains("greet(name: string): string;"));
+  T.expectFalse(ts1.contains("loud: boolean"));
+
+  // 2. Mutate only an import -> ts, wasm, fromjs change; tojs untouched.
+  tick2 = context.getTick();
+  updatedNotify = Skbind.AbiFunction(
+    "host_notify",
+    "hostNotify",
+    "import",
+    Array["cpp_extern"],
+    "callback_async",
+    Array[],
+    Array[
+      Skbind.AbiParam("msg", Skbind.AbiPrim("String"), false),
+      Skbind.AbiParam("code", Skbind.AbiPrim("Int"), false),
+    ],
+    Skbind.AbiPrim("Void"),
+  );
+  abiDirs.imports.writeArray(
+    context,
+    SKStore.SID("host_notify"),
+    Array[updatedNotify],
+  );
+  context.update();
+
+  changedDirs2 = context.getDirsChangesAfter(tick2);
+  T.expectTrue(
+    changedDirs2.contains(SKStore.DirName::create("/skbind-js/file/ts/")),
+  );
+  T.expectTrue(
+    changedDirs2.contains(SKStore.DirName::create("/skbind-js/file/wasm/")),
+  );
+  T.expectTrue(
+    changedDirs2.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_fromjs/"),
+    ),
+  );
+  T.expectFalse(
+    changedDirs2.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_tojs/"),
+    ),
+  );
+
+  // 3. Add a brand new export key without touching abiDirs.meta -> must invalidate!
+  tick3 = context.getTick();
+  addedExport = Skbind.AbiFunction(
+    "added_fn",
+    "addedFn",
+    "export",
+    Array["export"],
+    "sync",
+    Array[],
+    Array[],
+    Skbind.AbiPrim("Int"),
+  );
+  abiDirs.exports.writeArray(
+    context,
+    SKStore.SID("added_fn"),
+    Array[addedExport],
+  );
+  context.update();
+
+  changedDirs3 = context.getDirsChangesAfter(tick3);
+  T.expectTrue(
+    changedDirs3.contains(SKStore.DirName::create("/skbind-js/file/ts/")),
+  );
+  T.expectTrue(
+    changedDirs3.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_tojs/"),
+    ),
+  );
+  T.expectFalse(
+    changedDirs3.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_fromjs/"),
+    ),
+  );
+  T.expectTrue(
+    out
+      .get(context, SKStore.SID("binding.generated.ts"))
+      .value.contains("added_fn(): bigint;"),
+  );
+
+  // 4. Remove the added export key without touching abiDirs.meta -> must invalidate!
+  abiDirs.exports.writeArray(context, SKStore.SID("added_fn"), Array[]);
+  context.update();
+  T.expectFalse(
+    out
+      .get(context, SKStore.SID("binding.generated.ts"))
+      .value.contains("added_fn"),
+  );
+
+  // 5. Add and remove a type key without touching abiDirs.meta -> ts invalidates!
+  addedType = Skbind.AbiTypeDef(
+    "Square",
+    "class",
+    false,
+    false,
+    false,
+    Array[],
+    Array[Skbind.AbiParam("side", Skbind.AbiPrim("Float"), false)],
+    Array[],
+  );
+  abiDirs.types.writeArray(context, SKStore.SID("Square"), Array[addedType]);
+  context.update();
+  T.expectTrue(
+    out
+      .get(context, SKStore.SID("binding.generated.ts"))
+      .value.contains("export interface Square"),
+  );
+  abiDirs.types.writeArray(context, SKStore.SID("Square"), Array[]);
+  context.update();
+  T.expectFalse(
+    out
+      .get(context, SKStore.SID("binding.generated.ts"))
+      .value.contains("export interface Square"),
+  )
+}
+
+@test
+fun testRejectsUnsupportedOptionScalarAndUnsafeFilename(): void {
+  // Option<Int> cannot use sentinel 0 in Wasm/N-API and must be rejected
+  optIntJson = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "bad_opt",
+      "skip_name": "badOpt",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        {"name": "x", "type": {"kind": "apply", "name": "Option", "args": [{"kind": "primitive", "name": "Int"}]}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    }],
+    "imports": [],
+    "types": {}
+  }`;
+  doc = Skbind.parseAbiJson(optIntJson);
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  _ = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  T.expectThrow(() -> context.update());
+
+  // async_worker with OpaqueHandle parameter must be rejected
+  asyncHandleJson = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "bad_async_handle",
+      "skip_name": "badAsyncHandle",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "async_worker",
+      "tparams": [],
+      "params": [
+        {"name": "h", "type": {"kind": "apply", "name": "Shape", "args": []}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Float"}
+    }],
+    "imports": [],
+    "types": {
+      "Shape": {
+        "kind": "class",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": [],
+        "fields": [],
+        "children": []
+      }
+    }
+  }`;
+  ctxAsync = SKStore.Context::create{}.mclone();
+  abiAsync = Skbind.AbiDirs::create(ctxAsync);
+  _ = SkbindJs.graph(ctxAsync, abiAsync);
+  abiAsync.writeDocument(ctxAsync, Skbind.parseAbiJson(asyncHandleJson));
+  asyncErr = "";
+  try {
+    ctxAsync.update()
+  } catch {
+  | exn -> !asyncErr = exn.getMessage()
+  };
+  T.expectTrue(asyncErr.contains("OpaqueHandle"));
+
+  // writeGeneratedFiles rejects path traversal filenames
+  ctx2 = SKStore.Context::create{}.mclone();
+  badDir = ctx2.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/bad_out/"),
+  );
+  badDir.writeArray(
+    ctx2,
+    SKStore.SID("../escape.txt"),
+    Array[SKStore.StringFile("pwned")],
+  );
+  ctx2.update();
+  T.expectThrow(() ->
+    _ = Skbind.writeGeneratedFiles(ctx2, "/tmp/skbind-bad-out", badDir)
+  )
+}
+
+module end;
