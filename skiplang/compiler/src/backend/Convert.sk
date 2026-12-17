@@ -2832,9 +2832,10 @@ class Converter private (
         annotationsContainParam(ann, "@cpp_extern", pos).isSome() ||
           annotationsContainParam(ann, "@cpp_runtime", pos).isSome() ||
           annotationsContainParam(ann, "@wasm_import", pos).isSome() ||
+          annotationsContainParam(ann, "@bind", pos).isSome() ||
           annotationsContainParam(ann, "@intrinsic", pos).isSome(),
         "Native functions must be declared with @cpp_extern, @cpp_runtime, " +
-          "@wasm_import, or @intrinsic",
+          "@wasm_import, @bind, or @intrinsic",
       );
     };
 
@@ -2967,9 +2968,10 @@ class Converter private (
         isCppExtern ||
           isCppRuntime ||
           isWasmImport ||
+          annotationsContainParam(ann, "@bind", pos).isSome() ||
           annotationsContainParam(ann, "@intrinsic", pos).isSome(),
         "Native methods must be declared with @cpp_extern, @cpp_runtime, " +
-          "@wasm_import, or @intrinsic",
+          "@wasm_import, @bind, or @intrinsic",
       );
     };
 
@@ -5303,6 +5305,7 @@ fun prepareCreateIR(
 
     if (
       (shouldRuntimeExport(funDef) &&
+        funDef.native_.isNone() &&
         annotationsContainParam(annotations, "@cpp_extern", pos).isNone() &&
         annotationsContainParam(annotations, "@cpp_runtime", pos).isNone() &&
         annotationsContainParam(annotations, "@wasm_import", pos).isNone())

@@ -1170,6 +1170,41 @@ assert by_sym["handle_step"]["params"][0]["type"]["kind"] == "mutable"
 assert [i["symbol"] for i in wasm["imports"]] == ["handle_wasm_ping"], wasm["imports"]
 assert [p["name"] for p in wasm["imports"][0]["params"]] == ["this", "x"]
 PY
+
+# 10p. @bind wired end-to-end across frontend (native + alloc contract),
+#      AbiEmit, Roots, and Emit (matching symbol names in LLVM IR & abi.json).
+run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare its allocation contract'
+run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
+
+cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
+@bind("host_mul")
+@no_alloc
+native fun hostMul(a: Int, b: Int): Int;
+
+@bind("guest_entry")
+fun guestEntry(x: Int): Int {
+  hostMul(x, 6)
+}
+
+@bind
+fun bareBindExp(x: Int): Int {
+  x + 1
+}
+
+fun main(): void {
+  void
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --emit=llvm-ir --emit-abi "$TMP/abi/bind_e2e.json" -o "$TMP/abi/bind_e2e.ll" "$TMP/abi/bind_e2e.sk"
+grep -F -q 'define i64 @guest_entry(' "$TMP/abi/bind_e2e.ll"
+grep -F -q 'define i64 @bareBindExp(' "$TMP/abi/bind_e2e.ll"
+grep -F -q 'declare i64 @host_mul(' "$TMP/abi/bind_e2e.ll"
+python3 - "$TMP/abi/bind_e2e.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["bareBindExp", "guest_entry"], abi["exports"]
+assert [i["symbol"] for i in abi["imports"]] == ["host_mul"], abi["imports"]
+PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 
