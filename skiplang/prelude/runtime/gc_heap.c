@@ -305,6 +305,16 @@ typedef struct {
   size_t remset_list_cap;
   int remset_overflow;  // set on remset alloc OOM -> escalate next minor GC to
                         // major
+  // Precomputed conservative bounds for active young blocks & young large
+  // objects (used by the write barrier to reject non-young values in O(1)).
+  uintptr_t young_min_addr;
+  uintptr_t young_max_addr;
+  uintptr_t young_span;
+  uintptr_t ylg_min_addr;
+  uintptr_t ylg_max_addr;
+  uintptr_t ylg_span;
+  // 256-entry L1 direct-mapped cache of owners already in `remset_set`.
+  uintptr_t wb_remset_owner[256];
   // Reusable mark stack (avoids leaking stack.data on recoverable SKIP32 OOM).
   sk_gc_mark_stack_t mark_stack;
   // Bounded ring of JS/host-exported objects kept rooted across multi-arg
@@ -1328,6 +1338,9 @@ static void sk_gc_remset_insert(void* owner) {
   g_gc_heap.remset_set[idx] = key;
   g_gc_heap.remset_list[g_gc_heap.remset_list_len++] = owner;
   g_gc_heap.remset_overflow = prev_overflow;
+  if (__builtin_expect(!prev_overflow, 1)) {
+    g_gc_heap.wb_remset_owner[((key >> 3) ^ (key >> 11)) & 255u] = key;
+  }
 }
 
 static void sk_gc_remset_clear(void) {
@@ -1340,6 +1353,7 @@ static void sk_gc_remset_clear(void) {
     memset(g_gc_heap.remset_set, 0,
            g_gc_heap.remset_set_cap * sizeof(uintptr_t));
   }
+  memset(g_gc_heap.wb_remset_owner, 0, sizeof(g_gc_heap.wb_remset_owner));
   g_gc_heap.remset_list_len = 0;
 }
 
@@ -1465,7 +1479,30 @@ __attribute__((noinline)) void SKIP_gc_write_barrier_slow(void* owner,
       sk_gc_young_scan_blk != 0) {
     return;
   }
-  // Fast filter #2: most recently allocated YOUNG large object (e.g.
+  // Fast filter #2: bounds-first reject & L1 remset cache short-circuit when
+  // no unescaped region requires cross-region escape tracking.
+  uint32_t depth = g_gc_heap.region_depth;
+  int has_unescaped_region = 0;
+  if (__builtin_expect(depth > 0, 0)) {
+    for (uint32_t d = 1; d <= depth; d++) {
+      if (!g_gc_heap.region_stack[d].escaped) {
+        has_unescaped_region = 1;
+        break;
+      }
+    }
+  }
+  uintptr_t vi = (uintptr_t)val;
+  if (__builtin_expect(!has_unescaped_region, 1)) {
+    if ((uintptr_t)(vi - g_gc_heap.young_min_addr) >= g_gc_heap.young_span &&
+        (uintptr_t)(vi - g_gc_heap.ylg_min_addr) >= g_gc_heap.ylg_span) {
+      return;
+    }
+    size_t rc = ((oi >> 3) ^ (oi >> 11)) & 255u;
+    if (g_gc_heap.wb_remset_owner[rc] == oi) {
+      return;
+    }
+  }
+  // Fast filter #3: most recently allocated YOUNG large object (e.g.
   // Array::mfillBy filling a freshly allocated large array).
   uintptr_t lmem = g_gc_heap.last_young_large_mem;
   if (lmem != 0 && oi >= lmem && (oi - lmem) <= sizeof(sk_array_t)) {
@@ -1489,15 +1526,11 @@ __attribute__((noinline)) void SKIP_gc_write_barrier_slow(void* owner,
     need_remset = (olg->gen == SK_GC_GEN_OLD && !olg->in_remset);
   }
 
-  uint32_t depth = g_gc_heap.region_depth;
   int need_escape = __builtin_expect(
-      depth > 0 && owner_rid != g_gc_heap.region_stack[depth].id &&
-          !(depth == 1 && g_gc_heap.region_stack[1].escaped),
-      0);
+      has_unescaped_region && owner_rid != g_gc_heap.region_stack[depth].id, 0);
   if (!need_remset && !need_escape) return;
 
   // Resolve `val` once for both region-escape and OLD->YOUNG remset checks.
-  uintptr_t vi = (uintptr_t)val;
   uint32_t vrid = 0;
   int val_is_young = 0;
   if (sk_gc_young_scan_blk != 0 &&
@@ -2147,6 +2180,14 @@ static uint64_t* sk_gc_young_bitmap_alloc(uintptr_t young_min,
 static inline void sk_gc_mark_block_young(sk_gc_block_t* blk) {
   if (!blk->has_young) {
     blk->has_young = 1;
+    uintptr_t base = (uintptr_t)blk;
+    if (g_gc_heap.young_min_addr == 0 || base < g_gc_heap.young_min_addr) {
+      g_gc_heap.young_min_addr = base;
+    }
+    if (base + SK_GC_BLOCK_SIZE > g_gc_heap.young_max_addr) {
+      g_gc_heap.young_max_addr = base + SK_GC_BLOCK_SIZE;
+    }
+    g_gc_heap.young_span = g_gc_heap.young_max_addr - g_gc_heap.young_min_addr;
 #ifdef SKIP64
     if (__builtin_expect(g_gc_heap.young_vec_len >= g_gc_heap.young_vec_cap,
                          0)) {
@@ -4059,6 +4100,12 @@ static void sk_gc_collect_minor_internal(void) {
   }
 
   sk_gc_remset_clear();
+  g_gc_heap.young_min_addr = 0;
+  g_gc_heap.young_max_addr = 0;
+  g_gc_heap.young_span = 0;
+  g_gc_heap.ylg_min_addr = 0;
+  g_gc_heap.ylg_max_addr = 0;
+  g_gc_heap.ylg_span = 0;
   void (*sweep_hook)(int (*)(const void*)) =
       __atomic_load_n(&sk_gc_trace_sweep_hook, __ATOMIC_RELAXED);
   if (__builtin_expect(sweep_hook != NULL, 0)) {
@@ -4739,6 +4786,12 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.young_vec_len = 0;
 #endif
   g_gc_heap.young_large = NULL;
+  g_gc_heap.young_min_addr = 0;
+  g_gc_heap.young_max_addr = 0;
+  g_gc_heap.young_span = 0;
+  g_gc_heap.ylg_min_addr = 0;
+  g_gc_heap.ylg_max_addr = 0;
+  g_gc_heap.ylg_span = 0;
 
   // 1. Clear all mark_bits and line_bits across the entire heap. On SKIP64
   //    with large heaps (>= 512 blocks = 32 MiB) and gc_threads > 1, build the
@@ -5222,18 +5275,21 @@ static inline void sk_gc_zero_small(void* ptr, size_t size, size_t alloc_sz) {
   // (`alloc_sz >= SK_GC_MIN_ALLOC == 24` and is 8-byte aligned.)
   if (__builtin_expect(alloc_sz <= 64, 1)) {
     uint64_t* w = (uint64_t*)ptr;
-    uint64_t* end = (uint64_t*)((char*)ptr + alloc_sz);
     w[0] = 0;
     w[1] = 0;
     w[2] = 0;
-    if (alloc_sz > 24) {
-      end[-2] = 0;
-      end[-1] = 0;
-      if (alloc_sz > 40) {
-        w[3] = 0;
-        w[4] = 0;
-        end[-3] = 0;
-      }
+    if (alloc_sz == 24) return;
+    if (alloc_sz == 32) {
+      w[3] = 0;
+      return;
+    }
+    uint64_t* end = (uint64_t*)((char*)ptr + alloc_sz);
+    end[-2] = 0;
+    end[-1] = 0;
+    if (alloc_sz > 40) {
+      w[3] = 0;
+      w[4] = 0;
+      end[-3] = 0;
     }
     return;
   }
@@ -5325,6 +5381,16 @@ static void* sk_gc_alloc_slow_ex(size_t alloc_sz, uint8_t kind, int zeroed) {
   g_gc_heap.large_list = lg;
   lg->young_next = g_gc_heap.young_large;
   g_gc_heap.young_large = lg;
+  {
+    uintptr_t lstart = (uintptr_t)(lg + 1);
+    if (g_gc_heap.ylg_min_addr == 0 || lstart < g_gc_heap.ylg_min_addr) {
+      g_gc_heap.ylg_min_addr = lstart;
+    }
+    if (lstart + alloc_sz > g_gc_heap.ylg_max_addr) {
+      g_gc_heap.ylg_max_addr = lstart + alloc_sz;
+    }
+    g_gc_heap.ylg_span = g_gc_heap.ylg_max_addr - g_gc_heap.ylg_min_addr;
+  }
   sk_gc_large_set_insert(lg);
 #ifdef SKIP64
   if (!zeroed) {
@@ -5358,7 +5424,7 @@ static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
   if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
   char* p = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_ptr : sk_gc_noscan_ptr;
   char* e = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_end : sk_gc_noscan_end;
-  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
+  if (__builtin_expect((uintptr_t)e - (uintptr_t)p >= alloc_sz, 1)) {
     if (kind == SK_GC_KIND_SCAN) {
       sk_gc_scan_ptr = p + alloc_sz;
     } else {
@@ -5378,7 +5444,7 @@ static inline void* sk_gc_calloc_kind(size_t size, uint8_t kind) {
   if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
   char* p = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_ptr : sk_gc_noscan_ptr;
   char* e = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_end : sk_gc_noscan_end;
-  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
+  if (__builtin_expect((uintptr_t)e - (uintptr_t)p >= alloc_sz, 1)) {
     if (kind == SK_GC_KIND_SCAN) {
       sk_gc_scan_ptr = p + alloc_sz;
     } else {
@@ -5515,6 +5581,7 @@ static void sk_gc_remset_prune_region(uint32_t rid) {
   }
   if (!dropped) return;
   g_gc_heap.remset_list_len = w;
+  memset(g_gc_heap.wb_remset_owner, 0, sizeof(g_gc_heap.wb_remset_owner));
   if (g_gc_heap.remset_set != NULL) {
     memset(g_gc_heap.remset_set, 0,
            g_gc_heap.remset_set_cap * sizeof(uintptr_t));
