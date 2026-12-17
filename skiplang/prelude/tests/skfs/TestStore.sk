@@ -838,4 +838,34 @@ fun testGraphContextLazyMemoReturnsLocalDirName(): void {
   T.expectTrue(Runtime.phys_eq(handles.memo.dirName, memoName2))
 }
 
+private class FailingStoreBuilder() extends SKStore.GraphBuilder<Int> {
+  fun build(_g: mutable SKStore.GraphContext): Int {
+    throw RuntimeError("intentional builder failure")
+  }
+}
+
+@test
+fun testStoreOpenPersistentForkCleansUpOnBuilderFailure(): void {
+  forkName = "test_store_open_fail_cleanup_fork";
+  if (SKStore.gHasContext() && SKStore.forkExists(forkName)) {
+    SKStore.removeFork(forkName)
+  };
+  threw = false;
+  try {
+    _ = SKStore.Store::open{
+      builder => FailingStoreBuilder(),
+      durability => SKStore.Persistent(),
+      fork => Some(forkName),
+    }
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
+  leaked = SKStore.forkExists(forkName);
+  if (leaked) {
+    SKStore.removeFork(forkName)
+  };
+  T.expectFalse(leaked)
+}
+
 module end;

@@ -780,34 +780,46 @@ mutable class Store<Handles: frozen> private {
         },
         sync,
       );
-      fork.each(forkName -> {
-        _ = ensureForkFromMain(forkName, sync)
-      });
-      existingReuse: ?Handles = withContext(
-        ctx ->
-          if (ctx.getProfile() == profile) {
-            GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
-          } else {
-            None()
-          },
-        fork,
-      );
-      handles = existingReuse match {
-      | Some(h) -> h
-      | None() ->
-        runWithResult(
-          ctx ~> {
-            if (ctx.getProfile() != profile) {
-              ctx.setProfile(profile)
-            };
-            GraphScope::reconcile(ctx, scopeName, builder){settle => true}
-          },
-          sync,
+      forkCreated = fork
+        .map(forkName -> ensureForkFromMain(forkName, sync))
+        .default(false);
+      handles = try {
+        existingReuse: ?Handles = withContext(
+          ctx ->
+            if (ctx.getProfile() == profile) {
+              GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+            } else {
+              None()
+            },
           fork,
-        ) match {
-        | Success(h) -> h
-        | Failure(exn) -> throw exn
+        );
+        existingReuse match {
+        | Some(h) -> h
+        | None() ->
+          runWithResult(
+            ctx ~> {
+              if (ctx.getProfile() != profile) {
+                ctx.setProfile(profile)
+              };
+              GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+            },
+            sync,
+            fork,
+          ) match {
+          | Success(h) -> h
+          | Failure(exn) -> throw exn
+          }
         }
+      } catch {
+      | exn ->
+        if (forkCreated) {
+          fork.each(forkName -> {
+            if (forkExists(forkName)) {
+              removeFork(forkName, sync)
+            }
+          })
+        };
+        throw exn
       };
       mutable static{
         durability,
