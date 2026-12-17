@@ -286,4 +286,84 @@ describe("loadWasmStreaming and run", () => {
     expect(overrideFetchCalls).toEqual(1);
     expect(env.fetchResponseCalls).toEqual(0);
   });
+
+  it("does not emit unhandledRejection when manager.prepare throws while responsePromise rejects", async () => {
+    let unhandled: unknown = undefined;
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason;
+    };
+    process.once("unhandledRejection", onUnhandled);
+    try {
+      const responsePromise = new Promise<Response>((_, reject) =>
+        setTimeout(() => reject(new Error("network down")), 10),
+      );
+      const badManager = {
+        prepare() {
+          throw new Error("prepare failed");
+        },
+      };
+      let caught: unknown = undefined;
+      try {
+        await loadWasmStreaming(
+          responsePromise,
+          [
+            badManager as unknown as Parameters<
+              typeof loadWasmStreaming
+            >[1][number],
+          ],
+          new StubEnv(),
+        );
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught instanceof Error).toEqual(true);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual(undefined);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("cancels Response.body on non-OK status and compileStreaming fallback, and accepts MIME parameters", async () => {
+    let cancelled = false;
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(MINIMAL_WASM);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const errRes = new Response(bodyStream, { status: 500, statusText: "Err" });
+    let err: unknown = undefined;
+    try {
+      await loadWasmStreaming(Promise.resolve(errRes), [], new StubEnv());
+    } catch (e: unknown) {
+      err = e;
+    }
+    expect(err instanceof Error).toEqual(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toEqual(true);
+
+    // MIME essence with parameters must still use compileStreaming.
+    const orig = WebAssembly.compileStreaming;
+    let streamingCalls = 0;
+    WebAssembly.compileStreaming = async (
+      src: Response | PromiseLike<Response>,
+    ) => {
+      streamingCalls++;
+      const r = await src;
+      return WebAssembly.compile(await r.arrayBuffer());
+    };
+    try {
+      const paramRes = makeWasmResponse(
+        MINIMAL_WASM,
+        "application/wasm; charset=binary",
+      );
+      await loadWasmStreaming(Promise.resolve(paramRes), [], new StubEnv());
+      expect(streamingCalls).toEqual(1);
+    } finally {
+      WebAssembly.compileStreaming = orig;
+    }
+  });
 });
