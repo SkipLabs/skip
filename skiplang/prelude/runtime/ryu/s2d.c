@@ -211,7 +211,22 @@ static uint64_t ryu_decimal_round_to_even(const ryu_decimal* a) {
   return m + (uint64_t) roundUp;
 }
 
-static uint64_t s2d_decimal_exact(const char* buffer, const size_t len, const bool signedM, const int64_t explicitExp) {
+// Exact powers of 10 representable with zero rounding error in IEEE-754 double
+// (5^22 < 2^53). Used by Clinger's fast path for significands <= 2^53.
+// clang-format off
+static const double POW10_EXACT[23] = {
+  1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+// clang-format on
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RYU_NOINLINE __attribute__((noinline))
+#else
+#define RYU_NOINLINE
+#endif
+
+static RYU_NOINLINE uint64_t s2d_decimal_exact(const char* buffer, const size_t len, const bool signedM, const int64_t explicitExp) {
   ryu_decimal a;
   a.nd = 0;
   a.dp = 0;
@@ -426,90 +441,195 @@ static uint64_t s2d_from_m10(const uint64_t m10, const int m10digits, const int3
   return (((((uint64_t) signedM) << DOUBLE_EXPONENT_BITS) | (uint64_t) ieee_e2) << DOUBLE_MANTISSA_BITS) | ieee_m2;
 }
 
+// Fast 61-bit conservative bracket for 18-19 digit significands (10^17 <= m10 < 10^19,
+// -341 <= e10 <= 308). Returns true and writes *outBits iff [m10, m10 + 1] * 10^e10
+// lies strictly inside a single IEEE-754 double rounding interval (no tie possible).
+static bool s2d_try_bracket_19(const uint64_t m10, const int32_t e10, const bool signedM, uint64_t* outBits) {
+  if (e10 < -(DOUBLE_POW5_INV_TABLE_SIZE - 1) || e10 >= DOUBLE_POW5_TABLE_SIZE) {
+    return false;
+  }
+  const int32_t p = (int32_t) floor_log2(m10); // 56 <= p <= 63
+  int32_t e2;
+  uint64_t m2_raw;
+  // Choose e2 so that 2^61 <= m2_raw < 2^63, which gives j - 64 = p - 1 in [55, 62] (< 64)
+  // and keeps m2_hi + half well below 2^64.
+  const int32_t j = p + 63;
+  if (e10 >= 0) {
+    e2 = p + e10 + log2pow5(e10) - 61;
+#if defined(RYU_OPTIMIZE_SIZE)
+    uint64_t pow5[2];
+    double_computePow5(e10, pow5);
+    m2_raw = mulShift64(m10, pow5, j);
+#else
+    m2_raw = mulShift64(m10, DOUBLE_POW5_SPLIT[e10], j);
+#endif
+  } else {
+    e2 = p + e10 - ceil_log2pow5(-e10) - 61;
+#if defined(RYU_OPTIMIZE_SIZE)
+    uint64_t pow5[2];
+    double_computeInvPow5(-e10, pow5);
+    m2_raw = mulShift64(m10, pow5, j);
+#else
+    m2_raw = mulShift64(m10, DOUBLE_POW5_INV_SPLIT[-e10], j);
+#endif
+  }
+
+  // Exact value V / 2^e2 lies in [m2_lo, m2_hi]:
+  // - m10 -> m10 + 1 adds at most (mul >> j) + 1 <= 2^(62 - p) + 1 <= 65.
+  // - Table rounding + shift truncation adds at most 1 in either direction.
+  const uint64_t delta = (1ull << (63 - p)) + 3;
+  const uint64_t m2_lo = (e10 < 0) ? (m2_raw - 1) : m2_raw;
+  const uint64_t m2_hi = m2_raw + delta;
+
+  const int32_t exp_lo = e2 + DOUBLE_EXPONENT_BIAS + (int32_t) floor_log2(m2_lo);
+  const int32_t exp_hi = e2 + DOUBLE_EXPONENT_BIAS + (int32_t) floor_log2(m2_hi);
+  if (exp_lo != exp_hi || exp_lo <= 0 || exp_lo > 0x7fe) {
+    return false;
+  }
+
+  uint32_t ieee_e2 = (uint32_t) exp_lo;
+  const int32_t shift = (int32_t) floor_log2(m2_lo) - DOUBLE_MANTISSA_BITS; // 9 or 10
+  const uint64_t half = 1ull << (shift - 1);
+  const uint64_t q = (m2_hi + half) >> shift;
+  if (((m2_lo + half - 1) >> shift) != q) {
+    return false;
+  }
+
+  uint64_t ieee_m2 = q;
+  if (ieee_m2 >= (1ull << (DOUBLE_MANTISSA_BITS + 1))) {
+    ieee_m2 >>= 1;
+    ieee_e2++;
+    if (ieee_e2 >= 0x7ff) {
+      *outBits = (((uint64_t) signedM) << (DOUBLE_EXPONENT_BITS + DOUBLE_MANTISSA_BITS)) | (0x7ffull << DOUBLE_MANTISSA_BITS);
+      return true;
+    }
+  }
+  ieee_m2 &= (1ull << DOUBLE_MANTISSA_BITS) - 1;
+  *outBits = (((((uint64_t) signedM) << DOUBLE_EXPONENT_BITS) | (uint64_t) ieee_e2) << DOUBLE_MANTISSA_BITS) | ieee_m2;
+  return true;
+}
+
 enum Status s2d_n_size(const char* buffer, const size_t len, double* result) {
-  if (len == 0) {
+  if (RYU_UNLIKELY(len == 0)) {
     return INPUT_TOO_SHORT;
   }
-  int m10digits = 0;
-  size_t dotIndex = len;
-  uint64_t m10 = 0;
-  int64_t m10Exp = 0;
-  int64_t explicitExp = 0;
-  bool signedM = false;
-  bool signedE = false;
-  bool hasMantissaDigit = false;
-  bool truncatedNonZero = false;
   size_t i = 0;
+  bool signedM = false;
   if (buffer[i] == '-') {
     signedM = true;
     i++;
   }
-  for (; i < len; i++) {
-    char c = buffer[i];
-    if (c == '.') {
-      if (dotIndex != len) {
-        return MALFORMED_INPUT;
-      }
-      dotIndex = i;
-      continue;
-    }
-    if ((c < '0') || (c > '9')) {
+
+  uint64_t m10 = 0;
+  int m10digits = 0;
+  int64_t m10Exp = 0;
+  bool hasMantissaDigit = false;
+  bool truncatedNonZero = false;
+
+  // Integer part: skip leading zeros, then parse digits in a tight loop.
+  while (i < len && buffer[i] == '0') {
+    hasMantissaDigit = true;
+    i++;
+  }
+  while (i < len) {
+    uint32_t d = (uint32_t) (unsigned char) (buffer[i] - '0');
+    if (d > 9) {
       break;
     }
     hasMantissaDigit = true;
-    uint32_t digit = (uint32_t) (c - '0');
-    if (m10 == 0) {
-      if (digit != 0) {
-        m10 = digit;
-        m10digits = 1;
-        if (dotIndex != len) {
-          m10Exp = -(int64_t) (i - dotIndex);
-        }
-      }
-    } else if (m10digits < 17) {
-      m10 = 10 * m10 + digit;
+    if (RYU_LIKELY(m10digits < 19)) {
+      m10 = 10 * m10 + d;
       m10digits++;
-      if (dotIndex != len) {
-        m10Exp--;
-      }
     } else {
-      if (digit != 0) {
+      if (d != 0) {
         truncatedNonZero = true;
       }
-      if (dotIndex == len) {
-        m10Exp++;
+      m10Exp++;
+    }
+    i++;
+  }
+
+  // Optional fractional part.
+  if (i < len && buffer[i] == '.') {
+    i++;
+    if (m10 == 0) {
+      size_t zeroStart = i;
+      while (i < len && buffer[i] == '0') {
+        hasMantissaDigit = true;
+        i++;
+      }
+      m10Exp -= (int64_t) (i - zeroStart);
+    }
+    size_t fracStart = i;
+    while (i < len) {
+      uint32_t d = (uint32_t) (unsigned char) (buffer[i] - '0');
+      if (d > 9) {
+        break;
+      }
+      hasMantissaDigit = true;
+      if (RYU_LIKELY(m10digits < 19)) {
+        m10 = 10 * m10 + d;
+        m10digits++;
+        i++;
+      } else {
+        m10Exp -= (int64_t) (i - fracStart);
+        fracStart = len;
+        if (d != 0) {
+          truncatedNonZero = true;
+        }
+        i++;
+        while (i < len) {
+          uint32_t d2 = (uint32_t) (unsigned char) (buffer[i] - '0');
+          if (d2 > 9) {
+            break;
+          }
+          if (d2 != 0) {
+            truncatedNonZero = true;
+          }
+          i++;
+        }
+        break;
       }
     }
+    if (fracStart != len) {
+      m10Exp -= (int64_t) (i - fracStart);
+    }
   }
-  if (!hasMantissaDigit) {
+
+  if (RYU_UNLIKELY(!hasMantissaDigit)) {
     return MALFORMED_INPUT;
   }
+
+  // Optional exponent part.
+  int64_t explicitExp = 0;
   if (i < len && ((buffer[i] == 'e') || (buffer[i] == 'E'))) {
     i++;
+    bool signedE = false;
     if (i < len && ((buffer[i] == '-') || (buffer[i] == '+'))) {
       signedE = buffer[i] == '-';
       i++;
     }
-    if (i == len) {
+    if (RYU_UNLIKELY(i == len)) {
       return MALFORMED_INPUT;
     }
     for (; i < len; i++) {
-      char c = buffer[i];
-      if ((c < '0') || (c > '9')) {
+      uint32_t d = (uint32_t) (unsigned char) (buffer[i] - '0');
+      if (RYU_UNLIKELY(d > 9)) {
         return MALFORMED_INPUT;
       }
-      if (explicitExp < RYU_MAX_EXPONENT) {
-        explicitExp = 10 * explicitExp + (c - '0');
+      if (RYU_LIKELY(explicitExp < RYU_MAX_EXPONENT)) {
+        explicitExp = 10 * explicitExp + d;
       }
     }
+    if (signedE) {
+      explicitExp = -explicitExp;
+    }
   }
-  if (i < len) {
+  if (RYU_UNLIKELY(i < len)) {
     return MALFORMED_INPUT;
   }
-  if (signedE) {
-    explicitExp = -explicitExp;
-  }
-  if (m10 == 0) {
+
+  if (RYU_UNLIKELY(m10 == 0)) {
     *result = signedM ? -0.0 : 0.0;
     return SUCCESS;
   }
@@ -521,36 +641,44 @@ enum Status s2d_n_size(const char* buffer, const size_t len, double* result) {
   printf("m10 * 10^e10 = %" PRIu64 " * 10^%" PRId64 "\n", m10, e10_64);
 #endif
 
-  if (m10digits + e10_64 <= -324) {
-    // Number is less than 1e-324, which should be rounded down to 0; return +/-0.0.
+  if (RYU_UNLIKELY(m10digits + e10_64 <= -324)) {
     uint64_t ieee = ((uint64_t) signedM) << (DOUBLE_EXPONENT_BITS + DOUBLE_MANTISSA_BITS);
     *result = int64Bits2Double(ieee);
     return SUCCESS;
   }
-  if (m10digits + e10_64 >= 310) {
-    // Number is larger than 1e+309, which should be rounded to +/-Infinity.
+  if (RYU_UNLIKELY(m10digits + e10_64 >= 310)) {
     uint64_t ieee = (((uint64_t) signedM) << (DOUBLE_EXPONENT_BITS + DOUBLE_MANTISSA_BITS)) | (0x7ffull << DOUBLE_MANTISSA_BITS);
     *result = int64Bits2Double(ieee);
     return SUCCESS;
   }
   int32_t e10 = (int32_t) e10_64;
 
-  if (RYU_UNLIKELY(truncatedNonZero)) {
-    // Fast monotonicity bracket: m10 * 10^e10 < V < (m10 + 1) * 10^e10.
-    // If both endpoints round to the exact same double, V must as well.
-    uint64_t lo = s2d_from_m10(m10, 17, e10, signedM);
-    uint64_t hi = (m10 == 99999999999999999ull)
-                      ? s2d_from_m10(10000000000000000ull, 17, e10 + 1, signedM)
-                      : s2d_from_m10(m10 + 1, 17, e10, signedM);
-    if (RYU_LIKELY(lo == hi)) {
-      *result = int64Bits2Double(lo);
-      return SUCCESS;
+  // Clinger's fast path: m10 <= 2^53 and |e10| <= 22 are both exact IEEE-754
+  // doubles, so one hardware multiply/divide is correctly rounded.
+  if (RYU_LIKELY(!truncatedNonZero && m10 <= (1ull << 53) && e10 >= -22 && e10 <= 22)) {
+    double val = (double) m10;
+    if (e10 > 0) {
+      val *= POW10_EXACT[e10];
+    } else if (e10 < 0) {
+      val /= POW10_EXACT[-e10];
     }
-    *result = int64Bits2Double(s2d_decimal_exact(buffer, len, signedM, explicitExp));
+    *result = signedM ? -val : val;
     return SUCCESS;
   }
 
-  *result = int64Bits2Double(s2d_from_m10(m10, m10digits, e10, signedM));
+  if (RYU_LIKELY(!truncatedNonZero && m10digits <= 17)) {
+    *result = int64Bits2Double(s2d_from_m10(m10, m10digits, e10, signedM));
+    return SUCCESS;
+  }
+
+  // 18-19 digits or truncated >19 digits: try fast 61-bit conservative bracket
+  // before falling back to the exact 800-digit decimal shifter.
+  uint64_t bits;
+  if (RYU_LIKELY(s2d_try_bracket_19(m10, e10, signedM, &bits))) {
+    *result = int64Bits2Double(bits);
+    return SUCCESS;
+  }
+  *result = int64Bits2Double(s2d_decimal_exact(buffer, len, signedM, explicitExp));
   return SUCCESS;
 }
 
