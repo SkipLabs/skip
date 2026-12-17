@@ -1270,6 +1270,71 @@ FAKENH
         "$(main_broken_json | jq -r '"\(.fix_pr)/\(.main_sha)/\(.scope)/\(.retry_prs | tojson)"')"
     clear_main_broken
     check "clear_main_broken: removes state file" "null" "$(main_broken_json)"
+
+    # main-broken gating in JQ_SCAN and JQ_DASH (fix_pr exempt, doc-only exempt under *, scoped prefixes)
+    local fx_mb mb_star mb_all mb_scoped
+    fx_mb='[
+      {"number":160,"title":"fix main CI","baseRefName":"main","headRefName":"fix-main","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h160","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"sql/src/foo.sk"}]},
+      {"number":161,"title":"doc tweak","baseRefName":"main","headRefName":"doc","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h161","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"README.md"}]},
+      {"number":162,"title":"sql feature","baseRefName":"main","headRefName":"sql","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h162","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"sql/src/bar.sk"}]},
+      {"number":163,"title":"bot script tweak","baseRefName":"main","headRefName":"bot","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h163","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"bin/merge-bot.sh"}]}
+    ]'
+    mb_star='{"fix_pr":160,"scope":"*","reason":"broken main"}'
+    mb_all='{"fix_pr":160,"scope":"all","reason":"setup broken"}'
+    mb_scoped='{"fix_pr":160,"scope":"sql/,skipruntime-ts/","reason":"skdb broken"}'
+    check "main-broken gate (scope=*): allows fix_pr (#160) and doc-only (#161), blocks code PRs (#162,#163)" \
+        "[161,160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_star" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken gate (scope=all): allows only fix_pr (#160), blocks doc-only too" \
+        "[160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_all" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken gate (scope=sql/): blocks #162, allows fix_pr (#160), doc (#161), unrelated code (#163)" \
+        "[161,163,160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_scoped" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken dash: places affected PRs in blocked-main bucket" \
+        "160:rebase,161:rebase,162:blocked-main,163:blocked-main" \
+        "$(jq --arg base main --arg qlabel merge-queue --argjson mb "$mb_star" "$JQ_DASH" <<<"$fx_mb" | jq -r '[.[] | "\(.number):\(.bucket)"] | sort | join(",")')"
+
+    # comment_main_broken renders blockquote, fix PR link, and preserves auto-merge
+    local cmb_out
+    cmb_out=$(comment_main_broken 155 "abc1234" "buildkite/skip" "skdb broken on main" "160" "sql/")
+    check "comment_main_broken: quotes reason, links fix PR #160, and notes auto-merge kept" "1/1/1" \
+        "$(grep -c '^> skdb broken on main$' <<<"$cmb_out")/$(grep -c '#160' <<<"$cmb_out")/$(grep -c '\*\*not\*\* been disabled' <<<"$cmb_out")"
+
+    # maybe_clear_main_broken: stays blocked while fix PR is OPEN, clears + re-queues held PR when MERGED
+    local mb_calls="$mb_dir/ghw.calls"
+    set_main_broken "160" "*" "broken main" "155" "aaa111"
+    # shellcheck disable=SC2329 # invoked by maybe_clear_main_broken below
+    ghw() {
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
+            echo "OPEN"
+            return 0
+        fi
+        printf '%s\n' "$*" >>"$mb_calls"
+        return 0
+    }
+    DRY_RUN=0 maybe_clear_main_broken
+    check "maybe_clear_main_broken: stays blocked while fix PR is OPEN" "160" \
+        "$(main_broken_json | jq -r '.fix_pr')"
+    # shellcheck disable=SC2329 # invoked by maybe_clear_main_broken below
+    ghw() {
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
+            echo "MERGED"
+            return 0
+        fi
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "155" ]; then
+            echo '{"state":"OPEN","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[]}'
+            return 0
+        fi
+        printf '%s\n' "$*" >>"$mb_calls"
+        return 0
+    }
+    DRY_RUN=0 maybe_clear_main_broken
+    unset -f ghw
+    check "maybe_clear_main_broken: clears gate and re-queues held PR #155 once fix PR merges" \
+        "null|pr edit 155 --add-label merge-queue" \
+        "$(main_broken_json)|$(cat "$mb_calls" 2>/dev/null || true)"
+
     STATE_DIR=$saved_sd_mb
     LOG_FILE=$saved_lf_mb
     rm -rf "$mb_dir"

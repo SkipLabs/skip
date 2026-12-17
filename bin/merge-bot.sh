@@ -212,6 +212,7 @@ EXIT_TIMEOUT=13
 EXIT_AUTO_OFF=14
 EXIT_STALE=15 # PR went BEHIND again while we waited (main moved) -> re-rebase
 EXIT_LEASE_LOST=16 # another merge-bot instance took over the remote lease -> yield to standby
+EXIT_MAIN_BROKEN=17 # CI fixer determined main CI is broken unrelated to the PR -> gate affected PRs
 
 # Rebase rewrites commits; signing may need a keyring/agent that is
 # unavailable headless, so never sign bot-created commits.
@@ -1047,6 +1048,24 @@ def is_queued($ql):
   (.autoMergeRequest != null) or has_queue_label($ql);
 def is_dependabot:
   ((.author.login // "") | IN("app/dependabot", "dependabot[bot]"));
+def is_doc_only:
+  ((.files // []) | length) > 0
+  and ((.files // []) | all((.path // "") | test("(\\.mdx?$|^\\.gitignore$)")));
+def is_blocked_by_main_broken($mb):
+  if $mb == null then false
+  elif ($mb.fix_pr != null and (.number == $mb.fix_pr)) then false
+  else
+    ($mb.scope // "*") as $sc |
+    if $sc == "all" then true
+    elif $sc == "*" then (is_doc_only | not)
+    else
+      ($sc | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $pats |
+      if ($pats | length) == 0 then (is_doc_only | not)
+      elif ((.files // []) | length) == 0 then true
+      else ([.files[]?.path // "" | . as $f | any($pats[]; . as $p | ($f | startswith($p)) or ($f == $p))] | any)
+      end
+    end
+  end;
 def stacked_info($by_num; $by_branch; $base):
   . as $pr |
   ($pr.baseRefName // $base) as $b |
@@ -1109,6 +1128,7 @@ JQ_SCAN="$JQ_DEFS"'
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
+  | select(is_blocked_by_main_broken($ARGS.named.mb // null) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
   | select($cs == "green" or ($cs == "red" and has_queue_label($qlabel)))
@@ -1318,7 +1338,7 @@ has_ci_context as $has_ci |
 
 # Input: array of PR objects (gh pr list); args: --arg base, --arg qlabel.
 # Output: dashboard rows for all queued PRs (auto-merge or queue label):
-# bucket = rebase | wait-merge | fix-red | ci-running | stacked | ignored-red.
+# bucket = rebase | wait-merge | fix-red | ci-running | stacked | blocked-main | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -1352,12 +1372,13 @@ JQ_DASH="$JQ_DEFS"'
       stackedOn: $st.parent,
       stackedReason: $st.reason,
       bucket: (if $st.stacked then "stacked"
+               elif is_blocked_by_main_broken($ARGS.named.mb // null) then "blocked-main"
                elif $cs == "red" then (if has_queue_label($qlabel) then "fix-red" else "ignored-red" end)
                elif $cs == "pending" then "ci-running"
                elif ($nr | not) then "wait-merge"
                else "rebase" end)
     }
-] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "fix-red": 2, "ci-running": 3, "stacked": 4, "ignored-red": 5}[$b]), .est, .number)'
+] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "fix-red": 2, "ci-running": 3, "stacked": 4, "blocked-main": 5, "ignored-red": 6}[$b]), .est, .number)'
 
 # Input: array of open PRs with comments; args: --arg qlabel.
 # Output: open un-queued PRs whose auto-merge was disabled by merge-bot.
@@ -1649,7 +1670,9 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
         return 1
     fi
     prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
-    printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
+    local mb_json
+    mb_json=$(main_broken_json)
+    printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" --argjson mb "$mb_json" "$jqprog"
 }
 
 cmd_scan() {
@@ -1793,8 +1816,10 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         return 1
     fi
     prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
+    local mb_json
+    mb_json=$(main_broken_json)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
-    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
+    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" --argjson mb "$mb_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     local act_pr=""
     if [ -n "$pid" ]; then
         tui_active_pr_phase "$cur_act"
@@ -1812,7 +1837,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         icount=$(jq 'length' <<<"$inflight_next")
         dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
-    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --arg act_pr "$act_pr" "$JQ_DASH"' | map(select(($act_pr == "") or ((.number | tostring) != $act_pr)))' 2>/dev/null || echo '[]')
+    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --arg act_pr "$act_pr" --argjson mb "$mb_json" "$JQ_DASH"' | map(select(($act_pr == "") or ((.number | tostring) != $act_pr)))' 2>/dev/null || echo '[]')
     local dep_open=0
     dep_open=$(printf '%s' "$prs" | jq '[.[] | select((.isDraft // false | not) and ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")))] | length' 2>/dev/null || echo 0)
     works='[]'
@@ -1858,8 +1883,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg lease_role "$lease_role" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, lease_role:$lease_role, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open}'
+        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" --argjson mb "$mb_json" \
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, lease_role:$lease_role, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open, main_broken:$mb}'
 }
 
 cmd_board() {
@@ -4536,14 +4561,11 @@ parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCO
             local re_url='/pull/([0-9]+)'
             local re_scope='(^|[[:space:](])scope=([^[:space:])]+)'
             if [[ "$FIXER_REASON" =~ $re_pr ]]; then
-                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
                 FIXER_FIX_PR="${BASH_REMATCH[2]}"
             elif [[ "$FIXER_REASON" =~ $re_url ]]; then
-                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
                 FIXER_FIX_PR="${BASH_REMATCH[1]}"
             fi
             if [[ "$FIXER_REASON" =~ $re_scope ]]; then
-                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
                 FIXER_SCOPE="${BASH_REMATCH[2]}"
             fi
             return 0
@@ -4639,6 +4661,29 @@ EOF
 The automated fix attempts did not resolve it. I've **disabled auto-merge**.
 Please fix the failures, push, and re-enable auto-merge — the bot will pick it
 up again once its CI is green.
+EOF
+}
+
+comment_main_broken() { # $1=pr $2=head-sha $3=failed-contexts $4=reason [$5=fix-pr] [$6=scope]
+    local n=$1 head=$2 failed=$3 reason=$4 fix_pr=${5:-} scope=${6:-*}
+    cat <<EOF
+🤖 **merge-bot**: CI failed on \`$head\`:
+
+\`\`\`
+$failed
+\`\`\`
+
+The CI fixer determined this failure is **pre-existing on \`$BASE_BRANCH\`** (unrelated to PR #$n):
+
+$(md_blockquote "$reason")
+EOF
+    if [ -n "$fix_pr" ]; then
+        # shellcheck disable=SC2016 # literal Markdown backticks
+        printf '\nA fix PR for `%s` has been opened: **#%s**.\n' "$BASE_BRANCH" "$fix_pr"
+    fi
+    cat <<EOF
+
+Auto-merge / queue state on this PR has **not** been disabled. Affected PRs (scope: \`$scope\`) are paused in the merge queue until the fix lands on \`$BASE_BRANCH\`, after which merge-bot will automatically re-rebase and retry this PR.
 EOF
 }
 
@@ -4793,6 +4838,20 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 set_bot_action "fixing CI on PR #$n (fixer agent, attempt $attempts/$CI_FIX_ATTEMPTS)"
                 cinfo=$(ci_fixer_info "$n")
                 if run_fixer fix-ci.md "$n" "$cinfo"; then
+                    if [ "$FIXER_OUTCOME" = "main-broken" ]; then
+                        local mb_sha mb_body
+                        mb_sha=$(git -C "$CLONE" rev-parse "origin/$BASE_BRANCH" 2>/dev/null || gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
+                        set_main_broken "$FIXER_FIX_PR" "$FIXER_SCOPE" "${FIXER_REASON:-main CI broken}" "$n" "$mb_sha"
+                        log "PR $n: CI failure is pre-existing on $BASE_BRANCH (fix_pr=${FIXER_FIX_PR:-none}, scope=$FIXER_SCOPE); holding affected PRs and keeping PR #$n queued"
+                        mb_body=$(mktemp)
+                        comment_main_broken "$n" "$(jq -r '.head // .new_head // "?"' <<<"$out")" \
+                            "$(jq -r .failed <<<"$wout")" "${FIXER_REASON:-main CI broken}" "$FIXER_FIX_PR" "$FIXER_SCOPE" >"$mb_body"
+                        cmd_comment "$n" "$mb_body" || log "PR $n: failed to post main-broken comment"
+                        rm -f "$mb_body"
+                        cmd_abort "$n" >/dev/null 2>&1 || true
+                        notify_human "merge-bot ($REPO)" "main CI broken (${FIXER_FIX_PR:+fix PR #$FIXER_FIX_PR, }scope=$FIXER_SCOPE) — affected PRs held"
+                        return "$EXIT_MAIN_BROKEN"
+                    fi
                     if [ "$FIXER_OUTCOME" = "retried" ]; then
                         log "PR $n: transient failure retried by fixer (${FIXER_REASON:-no detail}); waiting for retried CI"
                         settle_override=$RETRY_SETTLE_SECONDS
@@ -4998,6 +5057,7 @@ cmd_run() {
             sleep "$standby_s"
             continue
         fi
+        maybe_clear_main_broken || true
         maybe_run_dependabot_watch || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
@@ -5051,8 +5111,21 @@ cmd_run() {
         has_qlabel=$(jq -r '(.hasQueueLabel // .viaLabel // false)' <<<"$dec")
         case "$action" in
             idle)
-                log "nothing ready (no green+queued PRs); sleeping ${POLL_SECONDS}s"
-                set_bot_action "idle (sleeping ${POLL_SECONDS}s)"
+                local mb_now mb_fpr
+                mb_now=$(main_broken_json)
+                if [ "$mb_now" != "null" ]; then
+                    mb_fpr=$(jq -r '.fix_pr // ""' <<<"$mb_now" 2>/dev/null || true)
+                    if [ -n "$mb_fpr" ]; then
+                        log "main CI broken (waiting for fix PR #$mb_fpr to merge); sleeping ${POLL_SECONDS}s"
+                        set_bot_action "holding queue: main CI broken (waiting for fix PR #$mb_fpr)"
+                    else
+                        log "main CI broken (waiting for $BASE_BRANCH to advance); sleeping ${POLL_SECONDS}s"
+                        set_bot_action "holding queue: main CI broken (waiting for $BASE_BRANCH fix)"
+                    fi
+                else
+                    log "nothing ready (no green+queued PRs); sleeping ${POLL_SECONDS}s"
+                    set_bot_action "idle (sleeping ${POLL_SECONDS}s)"
+                fi
                 sleep "$POLL_SECONDS"
                 ;;
             wait)
@@ -5149,6 +5222,7 @@ cmd_run() {
                         ;;
                     "$EXIT_CONFLICT") record_history "$pr" "conflict-skipped" "non-trivial" "$pdur" ;;
                     "$EXIT_CI_FAILED") record_history "$pr" "ci-failed" "red-after-fix" "$pdur" ;;
+                    "$EXIT_MAIN_BROKEN") record_history "$pr" "main-broken" "${FIXER_FIX_PR:+fix=#$FIXER_FIX_PR}" "$pdur" ;;
                     "$EXIT_TIMEOUT") record_history "$pr" "timeout" "rebase/ci" "$pdur" ;;
                     "$EXIT_NOT_READY" | "$EXIT_AUTO_OFF") : ;;
                     *) record_history "$pr" "failed" "rc=$rc" "$pdur" ;;
