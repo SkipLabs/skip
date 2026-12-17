@@ -12,6 +12,8 @@ class MountInfo(
   detached: Bool = false,
   sourceDataVersion: Int = -1,
   syncedDirty: Bool = false,
+  sourceFeedCreated: ?Tick = None(),
+  sourceFeedTarget: ?DirName = None(),
 )
 
 // Typed handle to a read-only mounted `FeedDir` inside a consumer `Context`.
@@ -77,13 +79,18 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
     srcTick = sourceCtx.getTick();
     srcDataVer = sourceCtx.getDataVersion();
     srcDirty = sourceCtx.hasPendingUpdates();
+    srcFeedOpt = sourceCtx.maybeGetFeedDir(newFeedName);
+    srcFeedCreated = srcFeedOpt.map(f -> f.created);
+    srcFeedTarget = srcFeedOpt.flatMap(f -> f.target);
     hasDataChange =
       !changedKeys.isEmpty() ||
       oldTotalSize != newView.getTotalSize();
     metadataChanged =
       info.detached ||
       info.sourceFeedName != newFeedName ||
-      info.sourceLineage != srcLineage;
+      info.sourceLineage != srcLineage ||
+      info.sourceFeedCreated != srcFeedCreated ||
+      info.sourceFeedTarget != srcFeedTarget;
 
     if (!hasDataChange) {
       if (metadataChanged) {
@@ -97,6 +104,8 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
             false,
             srcDataVer,
             srcDirty,
+            srcFeedCreated,
+            srcFeedTarget,
           ),
         )
       } else {
@@ -127,6 +136,8 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
         false,
         srcDataVer,
         srcDirty,
+        srcFeedCreated,
+        srcFeedTarget,
       ),
     );
     true
@@ -163,6 +174,7 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
       dirName => mountName,
       sourceOpt,
     };
+    srcFeedOpt = sourceCtx.maybeGetFeedDir(sourceFeed.dirName);
     targetCtx.setDir(mountView);
     targetCtx.setMount(
       MountInfo(
@@ -173,6 +185,8 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
         false,
         sourceCtx.getDataVersion(),
         sourceCtx.hasPendingUpdates(),
+        srcFeedOpt.map(f -> f.created),
+        srcFeedOpt.flatMap(f -> f.target),
       ),
     );
     targetCtx.updateDirtyReaders(Path::dirTag(mountName));
@@ -224,6 +238,13 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
     feedOpt = sourceCtx.maybeGetFeedDir(info.sourceFeedName);
     (isReset, deltaKeys) = feedOpt match {
     | None() -> (true, SortedSet<Key>[])
+    | Some(
+      feed,
+    ) if (
+      Some(feed.created) != info.sourceFeedCreated ||
+      feed.target != info.sourceFeedTarget
+    ) ->
+      (true, SortedSet<Key>[])
     | Some(feed) -> feed.changesAfterRaw(srcTick, info.syncedTick)
     };
     if (!isReset && deltaKeys.isEmpty()) {
@@ -259,6 +280,9 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
         srcTick,
         false,
         srcDataVer,
+        false,
+        info.sourceFeedCreated,
+        info.sourceFeedTarget,
       ),
     );
     true
