@@ -115,6 +115,10 @@ check-tscert:
 check-sh:
 	bin/check-sh.sh
 
+.PHONY: check-c
+check-c:
+	bin/check-c.sh
+
 .PHONY: clean
 clean:
 	rm -Rf build
