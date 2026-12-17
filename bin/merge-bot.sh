@@ -1453,11 +1453,39 @@ record_ci_duration() { # $1 = pr, $2 = elapsed seconds
     fi
 }
 
-attach_observed_ci() { # stdin = PR array JSON; attaches .observedCiSeconds from $STATE_DIR/ci-observed.json
-    local obs
+seed_observed_ci_from_prs() { # $1 = PR array JSON — persist completed green pipeline_wall durations before rebase
+    local prs=$1 f="$STATE_DIR/ci-observed.json" updates cur merged tmp
+    [ -n "${STATE_DIR:-}" ] || return 0
+    updates=$(jq -c "$JQ_DEFS"'
+        [.[] | select(ci_state == "green")
+             | (pipeline_wall // 0 | floor) as $w
+             | select($w >= 15 and .number != null)
+             | {key: (.number | tostring), value: $w}]
+        | from_entries' <<<"$prs" 2>/dev/null || echo '{}')
+    [ "$updates" != '{}' ] && [ -n "$updates" ] || return 0
+    cur=$(read_ci_observed)
+    if jq -ne --argjson cur "$cur" --argjson upd "$updates" '($cur + $upd) == $cur' >/dev/null 2>&1; then
+        return 0
+    fi
+    merged=$(jq -cn --argjson cur "$cur" --argjson upd "$updates" \
+        '($cur + $upd) | if (keys | length) > 200 then (to_entries | .[-200:] | from_entries) else . end' 2>/dev/null || return 0)
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    tmp="$f.tmp.$$"
+    if printf '%s\n' "$merged" >"$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+attach_observed_ci() { # stdin = PR array JSON (or single PR JSON with $1="single" [$2=pr_num])
+    local mode=${1:-list} pr_num=${2:-} obs
     obs=$(read_ci_observed)
     if [ "$obs" = '{}' ]; then
         cat
+    elif [ "$mode" = "single" ]; then
+        jq --argjson obs "$obs" --arg n "$pr_num" \
+            '. + {observedCiSeconds: ($obs[(if (.number != null) then (.number | tostring) else $n end)] // null)}'
     else
         jq --argjson obs "$obs" '[.[] | . + {observedCiSeconds: ($obs[(.number | tostring)] // null)}]'
     fi
@@ -1669,7 +1697,9 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs)
+    seed_observed_ci_from_prs "$prs"
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     local mb_json
     mb_json=$(main_broken_json)
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" --argjson mb "$mb_json" "$jqprog"
@@ -1815,7 +1845,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs)
+    seed_observed_ci_from_prs "$prs"
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     local mb_json
     mb_json=$(main_broken_json)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
@@ -4216,7 +4248,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
             sleep 15
             continue
         fi
-        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single)
+        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single | attach_observed_ci single "$n")
         push_lag=0
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1

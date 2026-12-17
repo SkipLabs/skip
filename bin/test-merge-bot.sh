@@ -172,6 +172,22 @@ cmd_selftest() {
     record_ci_duration 43 245
     check "observed-ci: records >=15s durations and attaches observedCiSeconds" \
         "null/245" "$(printf '[{"number":42},{"number":43}]' | attach_observed_ci | jq -r '(.[0].observedCiSeconds|tostring) + "/" + (.[1].observedCiSeconds|tostring)')"
+    check "observed-ci: attach_observed_ci single works with explicit PR number (wait_phase shape)" \
+        "245/null" "$(
+            printf '%s/%s' \
+                "$(printf '{"state":"OPEN","statusCheckRollup":[]}' | attach_observed_ci single 43 | jq -r '.observedCiSeconds|tostring')" \
+                "$(printf '{"state":"OPEN","statusCheckRollup":[]}' | attach_observed_ci single 99 | jq -r '.observedCiSeconds|tostring')"
+        )"
+    seed_observed_ci_from_prs '[
+      {"number":44,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #343 passed (7 minutes, 48 seconds)"}]},
+      {"number":45,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE","description":"Build #344 failed (32 seconds)"}]},
+      {"number":46,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #345 started"}]},
+      {"number":47,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #346 passed (10 seconds)"}]}
+    ]'
+    check "observed-ci: seed_observed_ci_from_prs persists green >=15s runs and ignores red/pending/short" \
+        "245/468/null/null/null" "$(printf '[{"number":43},{"number":44},{"number":45},{"number":46},{"number":47}]' | attach_observed_ci | jq -r '[.[].observedCiSeconds | tostring] | join("/")')"
+    check "observed-ci: pending wait_phase eval reuses seeded pre-rebase green duration" \
+        "468" "$(printf '{"state":"OPEN","headRefOid":"newsha","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[],"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #352 started"}],"files":[{"path":"skiplang/compiler/src/x.sk"}]}' | attach_observed_ci single 44 | jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .est")"
     STATE_DIR=$obs_saved_state
     rm -rf "$obs_td"
 
