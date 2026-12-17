@@ -623,7 +623,10 @@ test_rebuild_behaviour_with_rebuilds_disabled() {
 !rebuild
 :400
 EOF
-    assert_line_count "$WRITE_OUTPUT" "Invariant violation" 2
+    rc=$?
+    assert_equal "$rc" 0
+    assert_line_count "$WRITE_OUTPUT" "Received rebuild when processing disabled." 1
+    assert_line_count "$WRITE_OUTPUT" "Uncaught exception" 0
 
     # crucially: the data is still there
     row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
@@ -631,6 +634,12 @@ EOF
 
     watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
+
+    # replication state was committed as RSError, so a subsequent write-csv requests :reboot
+    $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 < /dev/null > "$WRITE_OUTPUT" 2>&1
+    rc=$?
+    assert_equal "$rc" 0
+    assert_line_count "$WRITE_OUTPUT" "^:reboot$" 1
 }
 
 test_rebuild_watermark_behaviour_with_rebuilds_enabled() {
