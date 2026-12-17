@@ -662,6 +662,14 @@ run_abi_neg bind_dir_conflict '@bind @cpp_export("f") @cpp_runtime @no_alloc nat
 run_abi_neg dup_sym '@export("dup") fun dup1(): Int { 1 } @export("dup") fun dup2(): Int { 2 }' 'Duplicate FFI export symbol'
 run_abi_neg exp_imp_collision '@export("shared_sym") fun expFn(): Int { 1 } @cpp_extern("shared_sym") @no_alloc native fun impFn(): Int;' 'collides with FFI export'
 run_abi_neg generic_export '@export("gen_fn") fun genFn<T>(x: T): T { x }' 'Cannot export generic function'
+run_abi_neg empty_sym '@export("") fun emptySym(): Int { 0 }' 'requires a non-empty symbol name'
+run_abi_neg whitespace_sym '@export("   ") fun wsSym(): Int { 0 }' 'requires a non-empty symbol name'
+run_abi_neg dup_bare_param '@export @export("foo") fun dupAnn(): Int { 0 }' 'Duplicate FFI annotation @export'
+run_abi_neg dup_param_param '@export("a") @export("b") fun dupAnn2(): Int { 0 }' 'Duplicate FFI annotation @export'
+run_abi_neg async_worker_import '@cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
+run_abi_neg callback_async_export '@export("exp") @ffi_mode("callback_async") fun expCb(): void { void }' 'is only valid for FFI imports'
+run_abi_neg callback_async_nonvoid '@cpp_extern("cb") @ffi_mode("callback_async") @no_alloc native fun cbNonVoid(): Int;' 'requires Void return type'
+run_abi_neg intrinsic_ffi_mode '@intrinsic @cpp_extern("my_intr") @ffi_mode("sync") @no_alloc native fun intrMode(): Int;' '@ffi_mode cannot be used on @intrinsic'
 run_abi_neg wasm_import_no_alloc '@wasm_import("f") native fun f(): Int;' 'must declare its allocation contract' --target=wasm32-unknown-unknown
 run_abi_neg wasm_import_named_vc 'value class Named{a: Int} @wasm_import("f") @no_alloc native fun f(x: Named): Int;' 'with named fields' --target=wasm32-unknown-unknown
 run_abi_neg wasm_import_default '@wasm_import("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values' --target=wasm32-unknown-unknown
@@ -670,6 +678,11 @@ run_abi_neg wasm_import_default '@wasm_import("f") @no_alloc native fun f(x: Int
 cat > "$TMP/abi/tier_prec.sk" << 'EOF'
 native value class Void
 native value class Int
+
+@intrinsic
+@cpp_extern("intr_should_not_appear")
+@no_alloc
+native fun intrIgnored(): Int;
 
 @cpp_extern("c_imp_sym")
 @bind("js_imp_sym")

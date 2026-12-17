@@ -65,8 +65,78 @@ private fun extractExecutionMode(f: I.FunDef): ?String {
   }
 }
 
+private fun isVoidType(ty: I.Type): Bool {
+  ty.ty match {
+  | I.Tmutable(inner)
+  | I.Treadonly(inner)
+  | I.Tnamed(_, inner)
+  | I.Tdefault(inner) ->
+    isVoidType(inner)
+  | I.Tapply(name, args)
+  | I.TsetElt(_, name, args) ->
+    name.id == "Void" && args.isEmpty()
+  | _ -> false
+  }
+}
+
+private fun hasAnyAnnotation(annotations: SSet, annName: String): Bool {
+  open = annName + "(\"";
+  annotations.contains(annName) || annotations.any(a -> a.startsWith(open))
+}
+
+private fun findFfiAnnotation(
+  annotations: SSet,
+  annName: String,
+  fnName: String,
+  pos: Pos,
+): ?(?String) {
+  open = annName + "(\"";
+  hasBare = annotations.contains(annName);
+  params = mutable Vector<String>[];
+  for (ann in annotations) {
+    if (ann.startsWith(open)) {
+      if (!ann.endsWith("\")")) {
+        SkipError.error(
+          pos,
+          `Annotation ${annName} on ${fnName} missing closing parenthesis`,
+        )
+      };
+      sym = ann.stripPrefix(open).stripSuffix("\")");
+      if (sym.trim().isEmpty()) {
+        SkipError.error(
+          pos,
+          `Annotation ${annName} on ${fnName} requires a non-empty symbol name`,
+        )
+      };
+      params.push(sym)
+    }
+  };
+  total = (if (hasBare) 1 else 0) + params.size();
+  if (total > 1) {
+    SkipError.error(pos, `Duplicate FFI annotation ${annName} on ${fnName}`)
+  };
+  if (params.size() == 1) {
+    Some(Some(params[0]))
+  } else if (hasBare) {
+    Some(None())
+  } else {
+    None()
+  }
+}
+
 private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   pos = f.name.pos;
+  modeOpt = extractExecutionMode(f);
+  if (hasAnyAnnotation(f.annotations, "@intrinsic")) {
+    if (modeOpt.isSome()) {
+      SkipError.error(
+        pos,
+        `@ffi_mode cannot be used on @intrinsic function ${f.name.id}`,
+      )
+    };
+    return None()
+  };
+
   isNative = f.native_.isSome();
   matchedAnns = mutable Vector<(String, String)>[];
   // Three precedence tiers for FFI symbol names:
@@ -78,8 +148,8 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   directionAnnOpt: ?String = None();
 
   checkActiveAnn = (annName: String, dir: String, tier: Int) -> {
-    annotationsContainParam(f.annotations, annName, pos) match {
-    | Some(param) ->
+    findFfiAnnotation(f.annotations, annName, f.name.id, pos) match {
+    | Some(paramOpt) ->
       matchedAnns.push((annName, dir));
       directionOpt match {
       | None() ->
@@ -94,7 +164,7 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
         )
       | _ -> void
       };
-      if (!param.isEmpty()) {
+      paramOpt.each(param -> {
         tierSymbols[tier] match {
         | None() -> tierSymbols.set(tier, Some((param, annName)))
         | Some((prevSym, prevAnn)) if (prevSym != param) ->
@@ -106,7 +176,7 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
           )
         | _ -> void
         }
-      }
+      })
     | None() -> void
     }
   };
@@ -156,13 +226,11 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   };
 
   hasInactiveAnn = if (config.isWasm()) {
-    annotationsContainParam(f.annotations, "@cpp_export", pos).isSome()
+    hasAnyAnnotation(f.annotations, "@cpp_export")
   } else {
-    annotationsContainParam(f.annotations, "@wasm_export", pos).isSome() ||
-      annotationsContainParam(f.annotations, "@wasm_import", pos).isSome()
+    hasAnyAnnotation(f.annotations, "@wasm_export") ||
+      hasAnyAnnotation(f.annotations, "@wasm_import")
   };
-
-  modeOpt = extractExecutionMode(f);
 
   directionOpt match {
   | None() ->
@@ -181,6 +249,34 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
         pos,
         `Cannot export generic function ${f.name.id} across FFI boundary`,
       )
+    };
+    mode = modeOpt.default("sync");
+    mode match {
+    | "async_worker" if (direction != "export") ->
+      SkipError.error(
+        pos,
+        `@ffi_mode("async_worker") on ${
+          f.name.id
+        } is only valid for FFI exports`,
+      )
+    | "callback_async" ->
+      if (direction != "import") {
+        SkipError.error(
+          pos,
+          `@ffi_mode("callback_async") on ${
+            f.name.id
+          } is only valid for FFI imports`,
+        )
+      };
+      if (!isVoidType(f.return_)) {
+        SkipError.error(
+          pos,
+          `@ffi_mode("callback_async") on ${
+            f.name.id
+          } requires Void return type`,
+        )
+      }
+    | _ -> void
     };
     anns = matchedAnns.toArray().map(p -> p.i0.stripPrefix("@"));
     defaultSymbol = if (anns.size() == 1 && anns[0] == "bind") {
@@ -203,7 +299,6 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
         }
       }
     };
-    mode = modeOpt.default("sync");
     Some(AbiFunEntry(symbol, f.name.id, direction, anns, mode, f))
   }
 }
