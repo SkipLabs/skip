@@ -911,18 +911,23 @@ record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
 # CI seconds.
 default_path_est_body() {
     # Calibrated from live Buildkite wall-clock runs on mistralai/skip
-    # (with Azure Blob caches + ACR CI image + parallel shards):
-    # docs ~22-26s, bin/fast-checks ~49-64s, leaf skiplang/* ~90-180s,
-    # sql ~150-180s, skipruntime-ts/examples ~160-210s,
-    # compiler/prelude/skargo/pipeline ~575-770s (~10-13m).
+    # (builds #141-#350 with Azure Blob caches + ACR CI image + parallel shards)
+    # and aligned with bin/ci_select_jobs.sh:
+    # docs ~17-22s, fast-checks (bin/merge-bot.sh etc.) ~58-75s,
+    # leaf skiplang/* & prelude/tests ~158s, sql ~221s,
+    # skipruntime-ts/examples/prelude/ts/prelude/runtime/tests ~234-240s,
+    # compiler/prelude/skargo/pipeline plumbing ~428-553s (median ~470s / 8m).
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     printf '%s' 'if ($p | length) == 0 then 300
-   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 30
-   elif ($p | any(test("^skiplang/(compiler|prelude|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/generate_pipeline\\.|^bin/ci_select_jobs\\.sh$"))) then 660
-   elif ($p | any(test("^skipruntime-ts/|^examples/"))) then 210
-   elif ($p | any(test("^sql/"))) then 180
-   elif ($p | any(test("^skiplang/"))) then 150
-   else 60 end'
+   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 20
+   elif ($p | any(
+     test("^skiplang/(compiler|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/(pipeline\\.yml|generate_pipeline\\.)|^bin/(ci_select_jobs\\.sh|ci_bk_annotate\\.py|ci_bk_cache\\.sh|ci_compiler_|ci_backend_regressions\\.sh|ci_stage0_|ci_install_candidate_toolchain\\.sh|run-sktest\\.sh)$")
+     or (test("^skiplang/prelude/") and (test("^skiplang/prelude/(tests/|runtime/tests/|ts/)") | not))
+   )) then 480
+   elif ($p | any(test("^skipruntime-ts/|^examples/|^skiplang/prelude/(ts|runtime/tests)/|^(Makefile|package\\.json|package-lock\\.json|prebuild\\.mts)$"))) then 240
+   elif ($p | any(test("^sql/"))) then 220
+   elif ($p | any(test("^skiplang/"))) then 160
+   else 75 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -2859,7 +2864,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local q_hdr=" QUEUE "
         if [ "$UI_ROW_COUNT" -gt 0 ]; then
             local q_est_sum=0
-            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","fix-red","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            q_est_sum=$(jq -r --arg act_pr "$act_pr" --arg now "$now_iso" '
+                [(.dash // [])[]
+                 | select((($act_pr == "") or ((.number | tostring) != $act_pr))
+                          and (.bucket | IN("rebase","fix-red","ci-running")))
+                 | (.est // 0) as $e
+                 | if .bucket == "ci-running" and (.bkStartedAt // "") != "" and ($now != "") then
+                     ((try ($now | fromdateiso8601) catch null) as $nt
+                      | (try (.bkStartedAt | fromdateiso8601) catch null) as $st
+                      | if ($nt != null and $st != null and $nt > $st) then
+                          ($e - ($nt - $st)) | if . > 0 then . else 0 end
+                        else $e end)
+                   else $e end
+                ] | add // 0 | floor' <<<"$d" 2>/dev/null || echo 0)
             local q_plural="PRs"
             [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
             if [ "${q_est_sum:-0}" -gt 0 ]; then
