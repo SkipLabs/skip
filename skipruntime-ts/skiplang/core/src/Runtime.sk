@@ -459,8 +459,33 @@ class CloseExternalService(
     )
   }
 
-  protected fun perform(_context: readonly SKStore.Context): void {
-    this.service.unsubscribe(this.supplier, this.instance);
+  fun isSameService(other: CloseExternalService): Bool {
+    this.supplier == other.supplier &&
+      this.instance == other.instance &&
+      this.dirName == other.dirName &&
+      this.definition == other.definition &&
+      native_eq(this.service, other.service) == 0
+  }
+
+  fun matchesLive(other: SKStore.FPostponable): Bool {
+    other match {
+    | c @ CloseExternalService _ -> this.isSameService(c)
+    | _ -> false
+    }
+  }
+
+  protected fun perform(context: readonly SKStore.Context): void {
+    stillAlive = context.unsafeMaybeGetEagerDir(this.dirName) match {
+    | Some(dir) ->
+      dir.optOnDelete match {
+      | Some(c @ CloseExternalService _) -> this.isSameService(c)
+      | _ -> false
+      }
+    | None() -> false
+    };
+    if (!stillAlive) {
+      this.service.unsubscribe(this.supplier, this.instance);
+    }
   }
 }
 
