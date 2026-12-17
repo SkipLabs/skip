@@ -874,8 +874,16 @@ fun layoutHashIncludesTaggedInt(): void {
     baseLayout with {taggedSubclasses => Array[sub2]},
     false,
   );
+  hAllTagged = ReactiveEmit.computeLayoutHash(
+    baseLayout with {
+      taggedSubclasses => Array[sub1],
+      allTaggedNoOverflow => true,
+    },
+    false,
+  );
   T.expectNe(hNone, hSub1, "taggedSubclasses must affect layoutHash");
   T.expectNe(hSub1, hSub2, "taggedSubclasses encoding change must affect hash");
+  T.expectNe(hSub1, hAllTagged, "allTaggedNoOverflow must affect layoutHash")
 }
 
 fun logMacroMetadata(): void {

@@ -137,6 +137,10 @@ class ClassLayout(
   // Live @tagged_int concrete subclasses for an abstract base class (sorted by
   // subtag). Empty for non-abstract classes or bases without tagged children.
   taggedSubclasses: Array<TaggedIntSubclass> = Array[],
+  // True on 64-bit targets for an abstract base class whose live concrete
+  // subclasses are exclusively non-overflowing @tagged_int classes (no heap
+  // subclasses and no overflow fallback possible).
+  allTaggedNoOverflow: Bool = false,
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -195,6 +199,8 @@ class TaggedBaseCandidateFile(
   typ: O.GTapply,
   sub: TaggedIntSubclass,
 ) extends SKStore.File
+
+class TaggedHeapCandidateFile(typ: O.GTapply) extends SKStore.File
 
 /*****************************************************************************/
 /* Scalars. */
@@ -735,6 +741,7 @@ fun layoutOf(
   > = None(),
   taggedInt: ?TaggedIntInfo = None(),
   taggedSubclasses: Array<TaggedIntSubclass> = Array[],
+  allTaggedNoOverflow: Bool = false,
 ): ClassLayout {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   name = gclass.name.id;
@@ -859,6 +866,7 @@ fun layoutOf(
     keyInvariantMethodIds,
     taggedInt,
     taggedSubclasses,
+    allTaggedNoOverflow,
   )
 }
 
@@ -877,6 +885,7 @@ fun computeLayout(
   >,
   taggedByClass: SKStore.EHandle<SKStore.SID, TaggedIntInfoFile>,
   liveTaggedPerBase: SKStore.EHandle<SKStore.SID, TaggedBaseCandidateFile>,
+  liveHeapPerBase: SKStore.EHandle<SKStore.SID, TaggedHeapCandidateFile>,
 ): void {
   live = values.first;
   ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
@@ -901,6 +910,14 @@ fun computeLayout(
   } else {
     Array[]
   };
+  allTaggedNoOverflow =
+    ptrSize == 8 &&
+    !live.concrete &&
+    !taggedSubclasses.isEmpty() &&
+    taggedSubclasses.all(sub -> !sub.info.canOverflow) &&
+    !liveHeapPerBase
+      .getArray(context, SKStore.SID(live.typ.generic.nameStr()))
+      .any(c -> ReactiveTypes.isSubtype(context, converter, c.typ, live.typ));
   writer.set(
     key,
     LayoutFile(
@@ -914,6 +931,7 @@ fun computeLayout(
         Some(typeSwitchTargets),
         taggedInt,
         taggedSubclasses,
+        allTaggedNoOverflow,
       ),
     ),
   )
@@ -1169,6 +1187,49 @@ fun graph(
       )
     },
   );
+  // Track live concrete subclasses that can be heap-allocated (either
+  // non-@tagged_int or overflowing @tagged_int) per ancestor base class.
+  liveHeapPerBase = classes.map(
+    SKStore.SID::keyType,
+    TaggedHeapCandidateFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-heap-by-base"),
+    (context, writer, _key, values) ~> {
+      live = values.first;
+      if (!live.concrete) return void;
+      gclass = converter.getGClass(
+        context,
+        live.typ.generic,
+        FileRange.builtin,
+      );
+      name = gclass.name.id;
+      if (name == "String" || name == "Array" || gclass.kind.isValueClass()) {
+        return void
+      };
+      classId = ReactiveModel.classIdentity(live.typ);
+      isNoOverflowTagged = taggedByClass.maybeGet(
+        context,
+        SKStore.SID(classId),
+      ) match {
+      | Some(infoFile) -> !infoFile.info.canOverflow
+      | None() -> false
+      };
+      if (isNoOverflowTagged) return void;
+      for (anc in ReactiveTypes.extendsClosure(context, converter, live.typ)) {
+        if (
+          anc.generic.name() != live.typ.generic.name() &&
+          converter
+            .getGClass(context, anc.generic, FileRange.builtin)
+            .kind.isBaseClass()
+        ) {
+          writer.set(
+            SKStore.SID(anc.generic.nameStr()),
+            TaggedHeapCandidateFile(live.typ),
+          )
+        }
+      }
+    },
+  );
   classes.map(
     ReactiveModel.ClassKey::keyType,
     LayoutFile::type,
@@ -1186,6 +1247,7 @@ fun graph(
         typeSwitchTargets,
         taggedByClass,
         liveTaggedPerBase,
+        liveHeapPerBase,
       )
     ,
   )

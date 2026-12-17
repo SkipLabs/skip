@@ -2045,11 +2045,84 @@ fun testNarrowIntegerFields(): void {
   )
 }
 
+// Closed all-tagged base class (no heap subclasses, no overflow possible)
+base class ClosedAllTaggedBase{v: Int32} {
+  fun eval(): Int;
+  fun commonVal(): Int {
+    this.v.toInt() + 10
+  }
+}
+
+@tagged_int
+class ClosedTagA extends ClosedAllTaggedBase {
+  fun eval(): Int {
+    this.v.toInt() * 2
+  }
+}
+
+@tagged_int
+class ClosedTagB extends ClosedAllTaggedBase {
+  fun eval(): Int {
+    this.v.toInt() * 3
+  }
+}
+
+@no_inline
+fun matchClosedAllTagged(x: ClosedAllTaggedBase): Int {
+  x match {
+  | ClosedTagA{v} -> v.toInt() + 1
+  | ClosedTagB{v} -> v.toInt() - 1
+  }
+}
+
+@no_inline
+fun vcallClosedAllTagged(x: ClosedAllTaggedBase): Int {
+  x.eval()
+}
+
+@no_inline
+fun getFieldClosedAllTagged(x: ClosedAllTaggedBase): Int32 {
+  x.v
+}
+
+@no_inline
+fun withClosedAllTagged(
+  x: ClosedAllTaggedBase,
+  nv: Int32,
+): ClosedAllTaggedBase {
+  x with {v => nv}
+}
+
+@no_inline
+fun testClosedAllTaggedBase(): void {
+  a: ClosedAllTaggedBase = ClosedTagA{v => Int32::truncate(-10)};
+  b: ClosedAllTaggedBase = ClosedTagB{v => Int32::max};
+  invariant(matchClosedAllTagged(a) == -9, "closed match A");
+  invariant(matchClosedAllTagged(b) == 2147483646, "closed match B");
+  invariant(vcallClosedAllTagged(a) == -20, "closed vcall A");
+  invariant(vcallClosedAllTagged(b) == 2147483647 * 3, "closed vcall B");
+  invariant(a.commonVal() == 0 && b.commonVal() == 2147483657, "closed common");
+  invariant(getFieldClosedAllTagged(a).toInt() == -10, "closed getField A");
+  invariant(getFieldClosedAllTagged(b) == Int32::max, "closed getField B");
+  a2 = withClosedAllTagged(a, Int32::min);
+  b2 = withClosedAllTagged(b, Int32::truncate(5));
+  invariant(a2 is ClosedTagA _ && a2.v == Int32::min, "closed with A");
+  invariant(b2 is ClosedTagB _ && b2.v.toInt() == 5, "closed with B");
+  opt1: ?ClosedAllTaggedBase = Some(a2);
+  opt2: ??ClosedAllTaggedBase = Some(Some(b2));
+  optN: ?ClosedAllTaggedBase = None();
+  invariant(opt1.fromSome().v == Int32::min, "closed opt1");
+  invariant(opt2.fromSome().fromSome().v.toInt() == 5, "closed opt2");
+  invariant(optN.isNone(), "closed optN")
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
   localGC();
   testNarrowIntegerFields();
+  localGC();
+  testClosedAllTaggedBase();
   localGC();
   testSingle();
   localGC();

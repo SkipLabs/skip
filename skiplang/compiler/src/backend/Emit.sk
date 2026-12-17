@@ -1520,7 +1520,7 @@ mutable class FunEmitter(
               ) {
                 `T${objLayout.taggedSubclasses[0].info.shift}:${
                   objLayout.taggedSubclasses[0].info.fieldBits
-                }`
+                }:${objLayout.allTaggedNoOverflow}`
               } else {
                 "H"
               }
@@ -2660,6 +2660,38 @@ mutable class FunEmitter(
         v = this.fresh();
         this.line(`${v} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
         v
+      } else if (
+        recvLayout.allTaggedNoOverflow ||
+        (recvLayout.taggedInt match {
+        | Some(info) -> !info.canOverflow
+        | None() -> false
+        })
+      ) {
+        if (taggedSubs.size() == 1) {
+          this.vtable(taggedSubs[0].cls)
+        } else {
+          pi = this.fresh();
+          tag = this.fresh();
+          this.line(`${pi} = ptrtoint ptr ${recv} to i64`);
+          this.line(`${tag} = and i64 ${pi}, 7`);
+          cur = this.vtable(taggedSubs[taggedSubs.size() - 1].cls);
+          idx = taggedSubs.size() - 2;
+          while (idx >= 0) {
+            cmp = this.fresh();
+            sel = this.fresh();
+            this.line(
+              `${cmp} = icmp eq i64 ${tag}, ${taggedSubs[idx].info.tagBits}`,
+            );
+            this.line(
+              `${sel} = select i1 ${cmp}, ptr ${this.vtable(
+                taggedSubs[idx].cls,
+              )}, ptr ${cur}`,
+            );
+            !cur = sel;
+            !idx = idx - 1
+          };
+          cur
+        }
       } else {
         pi = this.fresh();
         bit0 = this.fresh();
@@ -2849,9 +2881,30 @@ mutable class FunEmitter(
     noreturn = if (returns) "" else " noreturn";
     hasRes = results.size() > 0;
 
-    // Exact concrete @tagged_int receiver: both immediate and overflowed heap
-    // instances have the same concrete class, so emit one direct call.
-    if (recvLayout.taggedInt is Some _) {
+    // Base class receiver with 1..4 @tagged_int subclasses: deduplicate
+    // subclasses that inherit the same concrete method implementation.
+    uniqueSyms = mutable Vector<String>[];
+    symToGroup = mutable UnorderedMap<String, Int>[];
+    subGroup = Array::mfill(taggedSubs.size(), 0);
+    for ((i, s) in resolved.items()) {
+      gid = symToGroup.maybeGet(s.symbol) match {
+      | Some(g) -> g
+      | None() ->
+        g = uniqueSyms.size();
+        uniqueSyms.push(s.symbol);
+        symToGroup.set(s.symbol, g);
+        g
+      };
+      subGroup.set(i, gid)
+    };
+
+    // Exact concrete @tagged_int receiver, or closed all-tagged base class
+    // whose subclasses all share one method implementation: emit one direct
+    // call with no bit-0 or vtable dispatch.
+    if (
+      recvLayout.taggedInt is Some _ ||
+      (recvLayout.allTaggedNoOverflow && uniqueSyms.size() == 1)
+    ) {
       target = T.sym(resolved[0].symbol);
       tmp = if (results.size() > 1) this.fresh() else "";
       extracts = results.mapWithIndex((i, r) ->
@@ -2898,33 +2951,9 @@ mutable class FunEmitter(
       return true
     };
 
-    // Base class receiver with 1..4 @tagged_int subclasses: deduplicate
-    // subclasses that inherit the same concrete method implementation.
-    uniqueSyms = mutable Vector<String>[];
-    symToGroup = mutable UnorderedMap<String, Int>[];
-    subGroup = Array::mfill(taggedSubs.size(), 0);
-    for ((i, s) in resolved.items()) {
-      gid = symToGroup.maybeGet(s.symbol) match {
-      | Some(g) -> g
-      | None() ->
-        g = uniqueSyms.size();
-        uniqueSyms.push(s.symbol);
-        symToGroup.set(s.symbol, g);
-        g
-      };
-      subGroup.set(i, gid)
-    };
-
     recv = this.v(args[0]);
     pi = this.fresh();
-    bit0 = this.fresh();
-    isImm = this.fresh();
     this.line(`${pi} = ptrtoint ptr ${recv} to i64`);
-    this.line(`${bit0} = and i64 ${pi}, 1`);
-    this.line(`${isImm} = icmp ne i64 ${bit0}, 0`);
-    isImmExp = this.expectTrue(isImm);
-    immLbl = this.freshLabel("ti_vc_imm");
-    heapLbl = this.freshLabel("ti_vc_heap");
     doneLbl = if (returns) this.freshLabel("ti_vc_done") else "";
     phiArms = mutable Vector<String>[];
 
@@ -2970,11 +2999,7 @@ mutable class FunEmitter(
       }
     };
 
-    this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
-    this.label(immLbl);
-    if (uniqueSyms.size() == 1) {
-      emitArmCall(immLbl, T.sym(uniqueSyms[0]))
-    } else {
+    if (recvLayout.allTaggedNoOverflow) {
       subShr = this.fresh();
       subTag = this.fresh();
       this.line(`${subShr} = lshr i64 ${pi}, 1`);
@@ -2993,27 +3018,59 @@ mutable class FunEmitter(
       };
       this.label(unreachLbl);
       this.line("unreachable")
+    } else {
+      bit0 = this.fresh();
+      isImm = this.fresh();
+      this.line(`${bit0} = and i64 ${pi}, 1`);
+      this.line(`${isImm} = icmp ne i64 ${bit0}, 0`);
+      isImmExp = this.expectTrue(isImm);
+      immLbl = this.freshLabel("ti_vc_imm");
+      heapLbl = this.freshLabel("ti_vc_heap");
+      this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
+      this.label(immLbl);
+      if (uniqueSyms.size() == 1) {
+        emitArmCall(immLbl, T.sym(uniqueSyms[0]))
+      } else {
+        subShr = this.fresh();
+        subTag = this.fresh();
+        this.line(`${subShr} = lshr i64 ${pi}, 1`);
+        this.line(`${subTag} = trunc i64 ${subShr} to i2`);
+        groupLbls = uniqueSyms.map(_ -> this.freshLabel("ti_vc_arm"));
+        unreachLbl = this.freshLabel("ti_vc_unreach");
+        arms = taggedSubs.mapWithIndex((i, sub) ->
+          `i2 ${sub.info.subtag}, label %${groupLbls[subGroup[i]]}`
+        );
+        this.line(
+          `switch i2 ${subTag}, label %${unreachLbl} [ ${arms.join(" ")} ]`,
+        );
+        for ((g, sym) in uniqueSyms.items()) {
+          this.label(groupLbls[g]);
+          emitArmCall(groupLbls[g], T.sym(sym))
+        };
+        this.label(unreachLbl);
+        this.line("unreachable")
+      };
+      this.label(heapLbl);
+      recvBase = this.irTy(args[0]).cls.typ.generic.nameStr();
+      scopedSlot = recvBase + "::" + slotKey;
+      if (this.virtualCallSlotSet.maybeInsert(scopedSlot)) {
+        this.virtualCallSlots.push(scopedSlot)
+      };
+      vtp = this.fresh();
+      this.line(
+        `${vtp} = getelementptr inbounds i8, ptr ${recv}, i64 ${-this.objHeaderSize()}`,
+      );
+      vt = this.fresh();
+      this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
+      fp = this.fresh();
+      this.line(
+        `${fp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableMethodsOffset() +
+          slot.value * this.ptrSize}`,
+      );
+      fnPtr = this.fresh();
+      this.line(`${fnPtr} = load ptr, ptr ${fp}, align ${this.ptrSize}`);
+      emitArmCall(heapLbl, fnPtr)
     };
-    this.label(heapLbl);
-    recvBase = this.irTy(args[0]).cls.typ.generic.nameStr();
-    scopedSlot = recvBase + "::" + slotKey;
-    if (this.virtualCallSlotSet.maybeInsert(scopedSlot)) {
-      this.virtualCallSlots.push(scopedSlot)
-    };
-    vtp = this.fresh();
-    this.line(
-      `${vtp} = getelementptr inbounds i8, ptr ${recv}, i64 ${-this.objHeaderSize()}`,
-    );
-    vt = this.fresh();
-    this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
-    fp = this.fresh();
-    this.line(
-      `${fp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableMethodsOffset() +
-        slot.value * this.ptrSize}`,
-    );
-    fnPtr = this.fresh();
-    this.line(`${fnPtr} = load ptr, ptr ${fp}, align ${this.ptrSize}`);
-    emitArmCall(heapLbl, fnPtr);
     if (returns) {
       this.label(doneLbl);
       if (results.size() == 1) {
@@ -3758,10 +3815,12 @@ mutable class FunEmitter(
         ReactiveModel.ClassKey::create(ty.cls.typ),
       ) match {
       | Some(lf) ->
-        lf.value.taggedInt match {
-        | Some(info) -> !info.canOverflow
-        | None() -> false
-        }
+        l = lf.value;
+        l.allTaggedNoOverflow ||
+          (l.taggedInt match {
+          | Some(info) -> !info.canOverflow
+          | None() -> false
+          })
       | None() -> false
       }
     | None() -> false
@@ -3884,6 +3943,59 @@ mutable class FunEmitter(
   ): void {
     subs = l.taggedSubclasses;
     vObj = this.v(obj);
+    if (l.allTaggedNoOverflow) {
+      fields.find(p -> p.i0 == subs[0].info.fieldPath) match {
+      | None() -> this.setAlias(r, ty, vObj)
+      | Some((_, newVal)) ->
+        newValStr = this.v(newVal);
+        if (subs.size() == 1) {
+          (subRes, _) = this.emitTaggedIntValue(
+            subs[0].cls,
+            subs[0].info,
+            newValStr,
+            -1,
+          ){constInt => this.constInts.maybeGet(newVal.id)};
+          this.setAlias(r, ty, subRes)
+        } else {
+          pi = this.fresh();
+          subShr = this.fresh();
+          subTag = this.fresh();
+          this.line(`${pi} = ptrtoint ptr ${vObj} to i64`);
+          this.line(`${subShr} = lshr i64 ${pi}, 1`);
+          this.line(`${subTag} = trunc i64 ${subShr} to i2`);
+          subLbls = subs.map(_ -> this.freshLabel("ti_with_sub"));
+          doneLbl = this.freshLabel("ti_with_done");
+          unreachLbl = this.freshLabel("ti_with_unreach");
+          arms = subs.mapWithIndex((i, sub) ->
+            `i2 ${sub.info.subtag}, label %${subLbls[i]}`
+          );
+          this.line(
+            `switch i2 ${subTag}, label %${unreachLbl} [ ${arms.join(" ")} ]`,
+          );
+          this.label(unreachLbl);
+          this.line("unreachable");
+          phiArms = mutable Vector<String>[];
+          for ((i, sub) in subs.items()) {
+            this.label(subLbls[i]);
+            (subRes, subEnd) = this.emitTaggedIntValue(
+              sub.cls,
+              sub.info,
+              newValStr,
+              -1,
+            ){
+              curLbl => subLbls[i],
+              constInt => this.constInts.maybeGet(newVal.id),
+            };
+            phiArms.push(`[ ${subRes}, %${subEnd} ]`);
+            this.line(`br label %${doneLbl}`)
+          };
+          this.label(doneLbl);
+          res = this.define(r, ty);
+          this.line(`${res} = phi ptr ${phiArms.toArray().join(", ")}`)
+        }
+      };
+      return void
+    };
     pi = this.fresh();
     bit0 = this.fresh();
     isImm = this.fresh();
@@ -4114,7 +4226,7 @@ mutable class FunEmitter(
             objLayout.taggedSubclasses[0].info.fieldPath == field
           ) {
             info0 = objLayout.taggedSubclasses[0].info;
-            Some((info0.shift, info0.fieldBits, false))
+            Some((info0.shift, info0.fieldBits, objLayout.allTaggedNoOverflow))
           } else {
             None()
           }
@@ -4614,6 +4726,100 @@ mutable class FunEmitter(
           targetOf(targetFor(sub)) != defBid
         );
         pi = this.fresh();
+        if (valLayout.allTaggedNoOverflow) {
+          if (matchedTagged.isEmpty()) {
+            this.line(`br label %b${defBid}`);
+            return void
+          };
+          this.line(`${pi} = ptrtoint ptr ${v} to i64`);
+          swBoxSrc = this.boxSourceOf.maybeGet(value.id);
+          if (matchedTagged.size() == 1) {
+            sub = matchedTagged[0];
+            armBid = targetOf(targetFor(sub));
+            if (taggedSubs.size() == 1) {
+              if (isFinal.all(x -> x)) {
+                valImm = this.fresh();
+                this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+                if (
+                  this.singlePredOf.maybeGet(armBid) == Some(this.curBlockId)
+                ) {
+                  this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, valImm))
+                }
+              };
+              this.line(`br label %b${armBid}`);
+              return void
+            };
+            tagMasked = this.fresh();
+            isMatchImm = this.fresh();
+            this.line(`${tagMasked} = and i64 ${pi}, ${sub.info.tagMask}`);
+            this.line(
+              `${isMatchImm} = icmp eq i64 ${tagMasked}, ${sub.info.tagBits}`,
+            );
+            if (isFinal.all(x -> x)) {
+              immLbl = this.freshLabel("ti_ts_imm");
+              this.line(
+                `br i1 ${isMatchImm}, label %${immLbl}, label %b${defBid}`,
+              );
+              this.label(immLbl);
+              valImm = this.fresh();
+              this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+              if (
+                armBid != defBid &&
+                this.singlePredOf.maybeGet(armBid) == Some(this.curBlockId)
+              ) {
+                this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, valImm))
+              };
+              this.line(`br label %b${armBid}`);
+              return void
+            };
+            this.line(
+              `br i1 ${isMatchImm}, label %b${armBid}, label %b${defBid}`,
+            );
+            return void
+          };
+          shift = matchedTagged[0].info.shift;
+          invariant(
+            matchedTagged.all(sub -> sub.info.shift == shift),
+            "Mismatched @tagged_int shifts in TypeSwitch",
+          );
+          if (isFinal.all(x -> x)) {
+            valImm = this.fresh();
+            this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
+            for (sub in matchedTagged) {
+              armBid = targetOf(targetFor(sub));
+              if (
+                armBid != defBid &&
+                this.singlePredOf.maybeGet(armBid) == Some(this.curBlockId)
+              ) {
+                this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, valImm))
+              }
+            }
+          };
+          subShr = this.fresh();
+          subMask = this.fresh();
+          subImm = this.fresh();
+          this.line(`${subShr} = lshr i64 ${pi}, 1`);
+          this.line(`${subMask} = and i64 ${subShr}, 3`);
+          this.line(`${subImm} = trunc i64 ${subMask} to i32`);
+          arms = matchedTagged.map(sub ->
+            `i32 ${sub.info.subtag}, label %b${targetOf(targetFor(sub))}`
+          );
+          if (matchedTagged.size() == taggedSubs.size()) {
+            unreachLbl = this.freshLabel("ti_ts_unreach");
+            this.line(
+              `switch i32 ${subImm}, label %${unreachLbl} [ ${arms.join(
+                " ",
+              )} ]`,
+            );
+            this.label(unreachLbl);
+            this.line("unreachable")
+          } else {
+            this.line(
+              `switch i32 ${subImm}, label %b${defBid} [ ${arms.join(" ")} ]`,
+            )
+          };
+          return void
+        };
         this.line(`${pi} = ptrtoint ptr ${v} to i64`);
         heapLbl = this.freshLabel("ti_ts_heap");
         if (matchedTagged.isEmpty()) {
@@ -5916,6 +6122,9 @@ fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
         ti.canOverflow
       }`,
     )
+  };
+  if (l.allTaggedNoOverflow) {
+    layoutParts.push("allTaggedNoOverflow")
   };
   T.fnv(layoutParts.collect(Array).join("|"))
 }
