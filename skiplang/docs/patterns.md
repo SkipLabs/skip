@@ -60,12 +60,13 @@ x match {
 }
 ```
 
-Inside `Module.(...)`, unqualified class and type-alias names are resolved in
-`Module` first (with normal visibility checks) and fall back to the current
-module and prelude (so e.g. `MyMod.(Foo(Some(x)) | Bar(None()))` works without
-re-qualifying `Some` or `None`). `Module.(...)` is an atomic pattern, so it
-works directly in `is`, `as`, `@`, nested patterns, and tuples
-(`TokenKind.(THIS(), STATIC())`), and respects `module alias` bindings.
+Inside `Module.(...)`, unqualified class, type-alias, and uppercase constant
+names are resolved in `Module` first (with normal visibility checks) and fall
+back to outer type parameters, the current module, and the prelude (so e.g.
+`MyMod.(Foo(Some(x)) | Bar(None()))` works without re-qualifying `Some` or
+`None`, and `.Name` still escapes to the global namespace). `Module.(...)` is an
+atomic pattern, so it works directly in `is`, `as`, `@`, nested patterns, and
+tuples (`TokenKind.(THIS(), STATIC())`), and respects `module alias` bindings.
 
 ### Variable bindings in or-patterns
 

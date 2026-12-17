@@ -3362,6 +3362,26 @@ fun formatModuleQualifiedPatternsTest(): void {
   out = fmt(src);
   T.expectEq(out, src, "module-qualified pattern formatting");
   T.expectEq(fmt(out), out, "module-qualified pattern formatting idempotent");
+
+  longSrc =
+    "fun g(x: Any): Bool {\n" +
+    "  x is ParseTree.(MemberSelectionExpressionTree _ | CallArrayExpressionTree _ | BinaryExpressionTree _)\n" +
+    "}\n";
+  longExpected =
+    "fun g(x: Any): Bool {\n" +
+    "  x is ParseTree.(\n" +
+    "    MemberSelectionExpressionTree _\n" +
+    "    | CallArrayExpressionTree _\n" +
+    "    | BinaryExpressionTree _\n" +
+    "  )\n" +
+    "}\n";
+  longOut = fmt(longSrc);
+  T.expectEq(longOut, longExpected, "long module-qualified pattern wrapping");
+  T.expectEq(
+    fmt(longOut),
+    longOut,
+    "long module-qualified pattern wrapping idempotent",
+  );
 }
 
 untracked fun main(): void {

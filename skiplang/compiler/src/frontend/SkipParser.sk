@@ -4540,6 +4540,7 @@ mutable class SkipParser{
   //    (  pattern-comma-list  ,  pattern  )
   mutable fun parseTuplePattern(): ParseTree {
     start = this.mark();
+    errorsBefore = this.getErrors().size();
     elements = this.parseDelimitedCommaSeparatedList(
       TokenKind.OPEN_PAREN(),
       parser -> parser.peekPattern(),
@@ -4555,7 +4556,18 @@ mutable class SkipParser{
         closeParen => elements.endDelimiter,
       };
     } else {
-      ParseTree.TuplePatternTree{range => this.createRange(start), elements};
+      tree = ParseTree.TuplePatternTree{
+        range => this.createRange(start),
+        elements,
+      };
+      if (listElements.isEmpty() && this.getErrors().size() == errorsBefore) {
+        this.addErrorAtTree(
+          tree,
+          errorEmptyTuplePattern,
+          "Tuple patterns may not be empty. Did you mean 'void'?",
+        );
+      };
+      tree
     }
   }
 
@@ -5882,5 +5894,6 @@ const errorIsAsOrPatternRequiresParens: Int = 197;
 const errorExpectedCatchOrFinally: Int = 198;
 const errorCatchAfterFinally: Int = 199;
 const errorDuplicateFinally: Int = 200;
+const errorEmptyTuplePattern: Int = 201;
 
 module end;

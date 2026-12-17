@@ -872,6 +872,22 @@ fun is_const_cstr(
   fr: FileRange,
   name: A.Name,
 ): Bool {
+  if (!name.i1.startsWith(".")) {
+    env.pattern_module match {
+    | Some(pm) ->
+      pm_mod = expand_module_name(env, pm);
+      if (has_module_name(context, pm_mod, "const:" + name.i1)) {
+        return true
+      };
+      if (
+        has_module_name(context, pm_mod, "class:" + name.i1) ||
+        has_module_name(context, pm_mod, "type:" + name.i1)
+      ) {
+        return false
+      }
+    | None() -> void
+    }
+  };
   env.current_module match {
   | Unqualified() -> is_const_name(context, env, (fr, ""), name)
   | Module(m) ->
@@ -1032,6 +1048,30 @@ fun current_defs_names(context: mutable SKStore.Context, env: Env): DefNames {
 /*****************************************************************************/
 /* Apply type names. */
 /*****************************************************************************/
+fun maybe_pattern_module_cstr(
+  context: mutable SKStore.Context,
+  env: Env,
+  name: (FileRange, String),
+): ?(FileRange, String) {
+  if (name.i1.startsWith(".")) {
+    return None()
+  };
+  env.pattern_module match {
+  | Some(pm) ->
+    pm_mod = expand_module_name(env, pm);
+    if (
+      has_module_name(context, pm_mod, "class:" + name.i1) ||
+      has_module_name(context, pm_mod, "type:" + name.i1)
+    ) {
+      check_module(context, env, pm, name);
+      Some(make_qualified_name(name.i0, pm_mod, name))
+    } else {
+      None()
+    }
+  | None() -> None()
+  }
+}
+
 fun cstr_name(
   context: mutable SKStore.Context,
   env: Env,
@@ -1042,16 +1082,8 @@ fun cstr_name(
     !nameStr = nameStr.getIter().forward(1).collectString();
     make_qualified_name(namePos, Unqualified(), (namePos, nameStr))
   } else {
-    env.pattern_module match {
-    | Some(pm) ->
-      pm_mod = expand_module_name(env, pm);
-      if (
-        has_module_name(context, pm_mod, "class:" + name.i1) ||
-        has_module_name(context, pm_mod, "type:" + name.i1)
-      ) {
-        check_module(context, env, pm, name);
-        return make_qualified_name(name.i0, pm_mod, name)
-      }
+    maybe_pattern_module_cstr(context, env, name) match {
+    | Some(res) -> return res
     | None() -> void
     };
     module_ = if (
@@ -1076,9 +1108,13 @@ fun type_name(
     report_macro_usage(env, n.i0);
     x
   | A.Tclass(name @ (_, n)) ->
-    env.tparams.maybeGet(n) match {
-    | Some((_, id, _, _)) -> A.Tparam(name, id)
-    | None() -> A.Tclass(cstr_name(context, env, name))
+    maybe_pattern_module_cstr(context, env, name) match {
+    | Some(res) -> A.Tclass(res)
+    | None() ->
+      env.tparams.maybeGet(n) match {
+      | Some((_, id, _, _)) -> A.Tparam(name, id)
+      | None() -> A.Tclass(cstr_name(context, env, name))
+      }
     }
   | A.Tmodule_class(pos, module_name, class_name) ->
     check_module(context, env, module_name, class_name);
@@ -3060,11 +3096,8 @@ fun check_valid_algebraic_branch(
       pos,
       "Nested or-patterns are not valid for Algebraic method branches",
     )
-  | (pos, A.Pat_module _) ->
-    SkipError.error(
-      pos,
-      "Module-qualified patterns are not valid for Algebraic method branches",
-    )
+  | (_, A.Pat_module _) ->
+    invariant_violation("ICE unexpanded algebraic branch")
   }
 }
 
