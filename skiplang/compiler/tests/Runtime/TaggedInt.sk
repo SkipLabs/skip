@@ -1732,9 +1732,324 @@ fun testConstantFolding(): void {
   )
 }
 
+// Narrow integer @tagged_int subclasses (automatically inferred bit width)
+base class NarrowBase uses Hashable {
+  fun toInt(): Int;
+  fun hash(): Int {
+    this.toInt().hash()
+  }
+}
+
+@tagged_int
+class NarrowI32(
+  v: Int32,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class NarrowU16(
+  v: UInt16,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class NarrowChar(
+  v: Char,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.code()
+  }
+}
+
+@tagged_int
+class NarrowBool(
+  v: Bool,
+) extends NarrowBase {
+  fun toInt(): Int {
+    if (this.v) 1 else 0
+  }
+}
+
+class NarrowHeap(s: String) extends NarrowBase {
+  fun toInt(): Int {
+    this.s.length()
+  }
+}
+
+// Mixed narrow (Int8, UInt8, Int16) + 64-bit (Int) under one base
+base class MixedWidthBase {
+  fun toInt(): Int;
+}
+
+@tagged_int
+class MixedI8(
+  v: Int8,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedU8(
+  v: UInt8,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedI16(
+  v: Int16,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedI64(
+  v: Int,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v
+  }
+}
+
+class MixedHeap(a: Int, b: Int) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.a + this.b
+  }
+}
+
+// Inherited narrow field (Int32) with `with` on base class
+base class InheritedI32Base{v: Int32} {
+  fun tag(): String;
+}
+
+@tagged_int
+class InheritedI32A extends InheritedI32Base {
+  fun tag(): String {
+    "A"
+  }
+}
+
+@tagged_int
+class InheritedI32B extends InheritedI32Base {
+  fun tag(): String {
+    "B"
+  }
+}
+
+class InheritedI32Heap{extra: String} extends InheritedI32Base {
+  fun tag(): String {
+    this.extra
+  }
+}
+
+// UInt32 and UInt64 @tagged_int subclasses
+base class UnsignedBase {
+  fun toInt(): Int;
+}
+
+@tagged_int
+class TagU32(
+  v: UInt32,
+) extends UnsignedBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class TagU64(
+  v: UInt64,
+) extends UnsignedBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+class UnsignedHeap(s: String) extends UnsignedBase {
+  fun toInt(): Int {
+    this.s.length()
+  }
+}
+
+@no_inline
+fun matchNarrow(x: NarrowBase): Int {
+  x match {
+  | NarrowI32(v) -> v.toInt()
+  | NarrowU16(v) -> v.toInt() + 100000
+  | NarrowChar(c) -> c.code() + 200000
+  | NarrowBool(b) -> if (b) 300001 else 300000
+  | NarrowHeap(s) -> s.length() + 400000
+  }
+}
+
+@no_inline
+fun matchMixedWidth(x: MixedWidthBase): Int {
+  x match {
+  | MixedI8(v) -> v.toInt()
+  | MixedU8(v) -> v.toInt() + 1000
+  | MixedI16(v) -> v.toInt() + 2000
+  | MixedI64(v) -> v
+  | MixedHeap(a, b) -> a + b
+  }
+}
+
+@no_inline
+fun withInheritedI32(x: InheritedI32Base, nv: Int32): InheritedI32Base {
+  x with {v => nv}
+}
+
+@no_inline
+fun testNarrowIntegerFields(): void {
+  // Int32, UInt16, Char, Bool boundaries
+  narrowItems: Array<NarrowBase> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::truncate(0)),
+    NarrowI32(Int32::max),
+    NarrowU16(UInt16::min),
+    NarrowU16(UInt16::truncate(42)),
+    NarrowU16(UInt16::max),
+    NarrowChar('\0'),
+    NarrowChar('A'),
+    NarrowChar(Char::fromCode(0x10FFFF)),
+    NarrowBool(false),
+    NarrowBool(true),
+    NarrowHeap("hello"),
+  ];
+  localGC();
+  expected = Array[
+    -2147483648,
+    -1,
+    0,
+    2147483647,
+    100000,
+    100042,
+    165535,
+    200000,
+    200065,
+    200000 + 0x10FFFF,
+    300000,
+    300001,
+    400005,
+  ];
+  for (i => item in narrowItems) {
+    invariant(matchNarrow(item) == expected[i], `matchNarrow[${i}]`);
+    opt: ?NarrowBase = Some(item);
+    invariant(opt.fromSome().toInt() == item.toInt(), `opt NarrowBase[${i}]`);
+    opt2: ??NarrowBase = Some(Some(item));
+    invariant(
+      opt2.fromSome().fromSome().toInt() == item.toInt(),
+      `opt2 NarrowBase[${i}]`,
+    )
+  };
+  narrowNone: ?NarrowBase = None();
+  invariant(narrowNone.isNone(), "NarrowBase None");
+
+  // Mixed narrow (Int8, UInt8, Int16) + overflowing 64-bit Int
+  mixedItems: Array<MixedWidthBase> = Array[
+    MixedI8(Int8::min),
+    MixedI8(Int8::truncate(-1)),
+    MixedI8(Int8::max),
+    MixedU8(UInt8::min),
+    MixedU8(UInt8::max),
+    MixedI16(Int16::min),
+    MixedI16(Int16::truncate(-1)),
+    MixedI16(Int16::max),
+    MixedI64(-1),
+    MixedI64(Int::min),
+    MixedI64(Int::max),
+    MixedHeap(10, 20),
+  ];
+  localGC();
+  mixedExp = Array[
+    -128,
+    -1,
+    127,
+    1000,
+    1255,
+    2000 - 32768,
+    1999,
+    2000 + 32767,
+    -1,
+    Int::min,
+    Int::max,
+    30,
+  ];
+  for (i => item in mixedItems) {
+    invariant(matchMixedWidth(item) == mixedExp[i], `matchMixedWidth[${i}]`);
+    invariant(item.toInt() == item.toInt(), `vcall MixedWidthBase[${i}]`)
+  };
+
+  // Inherited Int32 field & `with` on base class
+  ia: InheritedI32Base = InheritedI32A{v => Int32::truncate(-7)};
+  ib: InheritedI32Base = InheritedI32B{v => Int32::max};
+  ih: InheritedI32Base = InheritedI32Heap{v => Int32::min, extra => "H"};
+  ia2 = withInheritedI32(ia, Int32::truncate(123));
+  ib2 = withInheritedI32(ib, Int32::min);
+  ih2 = withInheritedI32(ih, Int32::truncate(99));
+  localGC();
+  invariant(ia2.tag() == "A" && ia2.v.toInt() == 123, "with InheritedI32A");
+  invariant(ib2.tag() == "B" && ib2.v == Int32::min, "with InheritedI32B");
+  invariant(ih2.tag() == "H" && ih2.v.toInt() == 99, "with InheritedI32Heap");
+
+  // UInt32 (no overflow) and UInt64 (overflows for >= 2^60 or negative bits)
+  uItems: Array<UnsignedBase> = Array[
+    TagU32(UInt32::min),
+    TagU32(UInt32::truncate(0x80000000)),
+    TagU32(UInt32::max),
+    TagU64(UInt64::zero),
+    TagU64(UInt64::truncate(42)),
+    TagU64(UInt64::max),
+    UnsignedHeap("xyz"),
+  ];
+  localGC();
+  invariant(uItems[0].toInt() == 0, "TagU32 min");
+  invariant(uItems[1].toInt() == 0x80000000, "TagU32 high bit");
+  invariant(uItems[2].toInt() == 0xFFFFFFFF, "TagU32 max");
+  invariant(uItems[3].toInt() == 0, "TagU64 zero");
+  invariant(uItems[4].toInt() == 42, "TagU64 42");
+  invariant(uItems[5].toInt() == -1, "TagU64 max");
+  invariant(uItems[6].toInt() == 3, "UnsignedHeap");
+
+  // native_eq and hash equality across Array<NarrowI32> upcast to Array<NarrowBase>
+  arrConcrete: Array<NarrowI32> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::max),
+  ];
+  arrUpcast: Array<NarrowBase> = arrConcrete;
+  arrPoly: Array<NarrowBase> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::max),
+  ];
+  invariant(
+    native_eq(arrUpcast, arrPoly) == 0,
+    "covariant Array<NarrowI32> native_eq",
+  );
+  invariant(
+    arrUpcast.hash() == arrPoly.hash(),
+    "covariant Array<NarrowI32> hash",
+  )
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
+  localGC();
+  testNarrowIntegerFields();
   localGC();
   testSingle();
   localGC();

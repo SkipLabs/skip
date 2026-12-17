@@ -720,13 +720,13 @@ fun check_const_private_abstract(con: N.Const_def): void {
   }
 }
 
-fun is_int_type(ty: N.Type_): Bool {
+fun tagged_int_field_spec(ty: N.Type_): ?TaggedIntFieldSpec {
   ty.i1 match {
   | N.Tnamed(_, inner)
   | N.Tdefault(inner) ->
-    is_int_type(inner)
-  | N.Tapply(_, (_, "Int"), tyl) -> tyl.isEmpty()
-  | _ -> false
+    tagged_int_field_spec(inner)
+  | N.Tapply(_, (_, name), tyl) if (tyl.isEmpty()) -> taggedIntFieldSpec(name)
+  | _ -> None()
   }
 }
 
@@ -873,16 +873,16 @@ fun check_class_rules(
         "@tagged_int classes cannot have type parameters",
       )
     };
-    isSingleInt = cla.params match {
+    fieldSpec = cla.params match {
     | N.HasParams(cp) if (cp.params.size() == 1) ->
       p = cp.params.values().next().fromSome();
-      p.mutable_.isNone() && is_int_type(p.type)
-    | _ -> false
+      if (p.mutable_.isNone()) tagged_int_field_spec(p.type) else None()
+    | _ -> None()
     };
-    if (!isSingleInt) {
+    if (fieldSpec.isNone()) {
       SkipError.error(
         cla.name.i0,
-        "@tagged_int requires a single immutable Int field",
+        "@tagged_int requires a single immutable integer field (Int, Int8/16/32, UInt8/16/32/64, Char, or Bool)",
       )
     };
     if (cla.kind is A.KClass() && cla.value.isNone()) {

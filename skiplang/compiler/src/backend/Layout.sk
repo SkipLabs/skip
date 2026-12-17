@@ -85,11 +85,15 @@ class TaggedIntInfo(
   tagBits: Int,
   tagMask: Int,
   fieldPath: String,
+  fieldBits: Int = 64,
+  canOverflow: Bool = true,
 ) uses Equality, Show {
   fun toString(): String {
     `tagged_int(shift=${this.shift}, subtag=${this.subtag}, tag=${
       this.tagBits
-    }, field=${this.fieldPath})`
+    }, field=${this.fieldPath}, bits=${this.fieldBits}, overflow=${
+      this.canOverflow
+    })`
   }
 }
 
@@ -179,6 +183,7 @@ class TaggedSeedFile(
   classId: String,
   genericName: String,
   fieldPath: String,
+  fieldBits: Int,
   // Generic names of all ancestor base classes (excluding the class itself).
   baseGenerics: Array<String>,
   pos: FileRange,
@@ -693,7 +698,21 @@ fun computeTaggedComponents(
     for (i => s in comp) {
       subtag = if (isMulti) i else 0;
       tagBits = subtag.shl(1).or(1);
-      out.push((s, TaggedIntInfo(shift, subtag, tagBits, tagMask, s.fieldPath)))
+      canOverflow = s.fieldBits > 64 - shift;
+      out.push(
+        (
+          s,
+          TaggedIntInfo(
+            shift,
+            subtag,
+            tagBits,
+            tagMask,
+            s.fieldPath,
+            s.fieldBits,
+            canOverflow,
+          ),
+        ),
+      )
     }
   };
   out.toArray()
@@ -1071,12 +1090,15 @@ fun graph(
           return void
         };
         leaves = fieldLeaves(context, converter, typ);
-        invariant(
-          leaves.size() == 1 && leaves[0].scalar == IR.SInt(64),
-          `@tagged_int class ${
-            gclass.name.id
-          } must lower to a single Int64 field`,
-        );
+        fieldBits = leaves[0].scalar match {
+        | IR.SInt(bits) if (leaves.size() == 1 && bits <= 64) -> bits
+        | _ ->
+          invariant_violation(
+            `@tagged_int class ${
+              gclass.name.id
+            } must lower to a single integer field (<= 64 bits)`,
+          )
+        };
         baseSet = mutable UnorderedSet<String>[];
         for (anc in ReactiveTypes.extendsClosure(context, converter, typ)) {
           if (
@@ -1097,6 +1119,7 @@ fun graph(
             classId,
             gclass.name.id,
             leaves[0].path,
+            fieldBits,
             baseSet.toArray().sorted(),
             gclass.pos,
           ),

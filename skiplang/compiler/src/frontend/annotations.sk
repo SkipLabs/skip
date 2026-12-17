@@ -93,3 +93,21 @@ fun hasTaggedIntAnnotation(annotations: SSet): Bool {
 fun taggedIntAnnotationParam(annotations: SSet, pos: Pos): ?String {
   annotationsContainParam(annotations, "@tagged_int", pos)
 }
+
+class TaggedIntFieldSpec(fieldBits: Int, inferredBits: Int, isUnsigned: Bool)
+
+fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
+  typeName match {
+  | "Int" -> Some(TaggedIntFieldSpec(64, 64, false))
+  | "UInt64" -> Some(TaggedIntFieldSpec(64, 64, true))
+  | "Int32" -> Some(TaggedIntFieldSpec(32, 32, false))
+  | "UInt32" -> Some(TaggedIntFieldSpec(32, 32, true))
+  | "Int16" -> Some(TaggedIntFieldSpec(16, 16, false))
+  | "UInt16" -> Some(TaggedIntFieldSpec(16, 16, true))
+  | "Int8" -> Some(TaggedIntFieldSpec(8, 8, false))
+  | "UInt8" -> Some(TaggedIntFieldSpec(8, 8, true))
+  | "Char" -> Some(TaggedIntFieldSpec(32, 21, true))
+  | "Bool" -> Some(TaggedIntFieldSpec(1, 1, true))
+  | _ -> None()
+  }
+}
