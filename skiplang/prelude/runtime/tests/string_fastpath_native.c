@@ -40,7 +40,7 @@ int d2s_buffered_n(double f, char* result) {
   (void)result;
   abort();
 }
-enum Status s2d_n(const char* buffer, const int len, double* result) {
+enum Status s2d_n_size(const char* buffer, const size_t len, double* result) {
   (void)buffer;
   (void)len;
   (void)result;

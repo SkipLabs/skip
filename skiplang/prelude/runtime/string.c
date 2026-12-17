@@ -4,8 +4,6 @@
 #include "ryu/ryu_parse.h"
 
 #ifdef SKIP64
-#include <locale.h>
-#include <stdlib.h>
 #include <string.h>
 #endif
 
@@ -379,50 +377,11 @@ double SKIP_Float_fromBits(int64_t bits) {
   return d;
 }
 
-#ifdef SKIP32
-// Implemented by the JS host (sk_runtime.ts) with Number(), which is correctly
-// rounded for every input.
-double SKIP_js_parse_float(char* str);
-#endif
-
 double SKIP_String__toFloat_raw(char* str) {
-  size_t size = SKIP_String_byteSize((char*)str);
-  if (size >= 255) {
-    SKIP_throw_cruntime(ERROR_FLOAT_TOO_LARGE);
-  }
-#ifdef SKIP32
-  // WASM has no libc strtod. Ryu's s2d is correctly rounded and avoids a call
-  // into JS, but only supports up to 17 significant digits; ask the host for
-  // the rest.
-  double parsed;
-  if (s2d_n(str, (int)size, &parsed) == SUCCESS) {
-    return parsed;
-  }
-  return SKIP_js_parse_float(str);
-#else
-  // Same primary path as Wasm: Ryu's s2d, which is correctly rounded and
-  // locale-independent. Inputs it rejects (more than 17 non-zero digits) go to
-  // strtod, which rounds identically, so native and Wasm agree bit for bit.
-  double parsed;
-  if (s2d_n(str, (int)size, &parsed) == SUCCESS) {
-    return parsed;
-  }
-  char cstr[256];
-  memcpy(cstr, str, size);
-  cstr[size] = 0;
-  // strtod is locale-dependent (a ',' locale would parse "1.5" as 1). The
-  // input grammar (validated in String.toFloatOption) uses '.' as the only
-  // decimal separator, so rewrite it to the locale's decimal point first.
-  char decimal_point = localeconv()->decimal_point[0];
-  if (decimal_point != '.') {
-    for (size_t i = 0; i < size; i++) {
-      if (cstr[i] == '.') {
-        cstr[i] = decimal_point;
-      }
-    }
-  }
-  return strtod(cstr, NULL);
-#endif
+  size_t size = SKIP_String_byteSize(str);
+  double parsed = 0.0;
+  s2d_n_size(str, size, &parsed);
+  return parsed;
 }
 
 void* SKIP_Unsafe_string_ptr(char* str, int64_t offset) {
