@@ -136,6 +136,7 @@ class CompiledObjFile(
   compileCommand: BuildManifest.CompileCommand,
   refreshRev: Int,
   skipped: Bool = false,
+  extraCompileCommands: Array<BuildManifest.CompileCommand> = Array[],
 ) extends SKStore.File
 
 base class ResourceKind uses Equality {
@@ -1663,6 +1664,10 @@ private fun extractPreLtoPlatformFlags(flags: Array<String>): Array<String> {
       fl.startsWith("-mtune=") ||
       fl == "-m32" ||
       fl == "-m64" ||
+      fl == "-fPIC" ||
+      fl == "-fpic" ||
+      fl == "-fPIE" ||
+      fl == "-fpie" ||
       fl.startsWith("-mabi=") ||
       fl.startsWith("-mfloat-abi=") ||
       fl.startsWith("-mfpu=")
@@ -1999,6 +2004,8 @@ private fun resolveRuntimeBcPath(
   } else {
     "libskip_runtime64.bc"
   };
+  objDirBc = Path.normalize(Path.join(options.objDir, bcName));
+  if (FileSystem.exists(objDirBc)) return objDirBc;
   for (dir in options.runtimeSearchDirs) {
     norm = Path.normalize(Path.join(dir, bcName));
     if (FileSystem.exists(norm)) return norm
@@ -4381,8 +4388,12 @@ fun runPlan(
     if (!options.targetTriple.isEmpty()) {
       ccArgs.push(`--target=${options.targetTriple}`)
     };
+    ccArgs.push("-fno-lto");
     ccArgs.push("-Wno-override-module");
+    ccArgs.push("-Wno-unused-command-line-argument");
     ccArgs.push(optFlag);
+    ccArgs.push("-ffunction-sections");
+    ccArgs.push("-fdata-sections");
     ccArgs.extend(platFlags);
     if (!hasExplicitCpu) {
       ccArgs.extend(llvmCpuArgs(options.targetTriple, options.mcpu))
@@ -4392,7 +4403,7 @@ fun runPlan(
     ccArgs.push("-trap-unreachable");
     ccArgs.push("-mllvm");
     ccArgs.push("-no-trap-after-noreturn");
-    if (options.pic) ccArgs.push("-fPIC");
+    if (options.pic && !platFlags.contains("-fPIC")) ccArgs.push("-fPIC");
     ccArgs.push("-c");
     ccArgs.push(optBc);
     ccArgs.push("-o");
@@ -4508,6 +4519,11 @@ fun runPlan(
       allWarns.extend(o.warnings)
     };
     ltoHash = BuildManifest.hashFileOnDisk(ltoObj);
+    extraCmds = if (sortedObjs.size() > 1) {
+      sortedObjs.slice(1, sortedObjs.size()).map(o -> o.compileCommand)
+    } else {
+      Array[]
+    };
     mergedObj = CompiledObjFile(
       modName,
       `${unitName}_lto`,
@@ -4519,6 +4535,8 @@ fun runPlan(
       allWarns.toArray(),
       sortedObjs[0].compileCommand,
       0,
+      false,
+      extraCmds,
     );
     preLtoMergedByMod.getOrAdd(modName, () -> mutable Vector[]).push(mergedObj)
   };
@@ -4950,6 +4968,9 @@ fun runPlan(
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         allCompileCommands.push(o.compileCommand);
+        for (extraCmd in o.extraCompileCommands) {
+          allCompileCommands.push(extraCmd)
+        };
         for (w in o.warnings) {
           print_error(`warning: ${w}\n`);
           allWarnings.push(w)
