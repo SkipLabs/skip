@@ -772,6 +772,7 @@ export default grammar({
     yield_expression: ($) =>
       choice(
         prec(PREC.RETURN + 1, seq("yield", "break")),
+        prec.right(PREC.RETURN, seq("yield", "*", $._expression)),
         prec.right(PREC.RETURN, seq("yield", $._expression)),
       ),
 
