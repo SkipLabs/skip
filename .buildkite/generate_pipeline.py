@@ -398,7 +398,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "size": "large",
         "submodules": False,
         "sidecars": "dockerd",
-        "shards": 4,
+        "shards": 2,
         "env": {"CURL_IMAGE": CURL_IMAGE},
         "timeout": 30,
         "commands": ["bin/ci_check_examples.sh"],

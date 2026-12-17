@@ -122,7 +122,7 @@ def test_sidecars_and_env_forwarding() -> None:
     ]
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
-    assert ex["parallelism"] == 4
+    assert ex["parallelism"] == 2
     assert ex["label"] == ":whale: check-examples (%n/%t)"
     ex_sc = ex["plugins"][0]["kubernetes"]["sidecars"]
     assert [c["name"] for c in ex_sc] == ["dockerd"]
