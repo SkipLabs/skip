@@ -124,6 +124,26 @@ untracked fun main(): void {
         subprocess.run(command, check=True, capture_output=True, timeout=180)
         self.assertEqual(subprocess.check_output([binary]), b"23")
 
+    def test_no_thinlto_skips_lto_flags_and_links(self):
+        binary, result = self.compile(
+            "no-thinlto-plan", "--one-shot", "--no-thinlto", "--no-link"
+        )
+        lines = result.stdout.splitlines()
+        command = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        self.assertNotIn("-flto=thin", command)
+        self.assertFalse(
+            any(
+                arg.startswith("-Wl,--thinlto") or arg.startswith("--thinlto")
+                for arg in command
+            ),
+            command,
+        )
+        subprocess.run(command, check=True, capture_output=True, timeout=180)
+        self.assertEqual(subprocess.check_output([binary]), b"23")
+
     def test_archive_handoff_preserves_package_environment(self):
         self.source.write_text(
             self.SOURCE.replace(

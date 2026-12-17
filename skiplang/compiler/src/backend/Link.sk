@@ -1141,7 +1141,9 @@ const kThinLTOLinkLevel: Int = 3;
 // FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
 // exceptions to abort at runtime.
 fun useThinLTO(config: Config.Config): Bool {
-  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+  config.thinLto &&
+    config.optLevel >= kThinLTOLevel &&
+    !config.target.contains("apple")
 }
 
 // The -O level of the final link.
