@@ -68,6 +68,13 @@ for (const str of [
   check(str);
 }
 
+// Malformed inputs and non-positive lengths are rejected.
+assert.equal(parse(0), 1); // INPUT_TOO_SHORT
+assert.equal(parse(-1), 1); // INPUT_TOO_SHORT
+for (const bad of ["-", ".", "-.", "e5", "1e", "1E", "1e+", "1e-", "1.2.3"]) {
+  assert.equal(s2d(bad).status, 3, `expected MALFORMED_INPUT for ${bad}`);
+}
+
 // More than 17 significant digits is unsupported; the runtime asks the host
 // (strtod with a locale-corrected '.' on native, JS Number() on Wasm) for those.
 assert.notEqual(s2d("123456789012345678").status, SUCCESS);

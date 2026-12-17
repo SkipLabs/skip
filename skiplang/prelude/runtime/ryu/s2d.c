@@ -88,7 +88,7 @@ static inline double int64Bits2Double(uint64_t bits) {
 }
 
 enum Status s2d_n(const char* buffer, const int len, double* result) {
-  if (len == 0) {
+  if (len <= 0) {
     return INPUT_TOO_SHORT;
   }
   int m10digits = 0;
@@ -99,6 +99,7 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
   int32_t e10 = 0;
   bool signedM = false;
   bool signedE = false;
+  bool hasMantissaDigit = false;
   int i = 0;
   if (buffer[i] == '-') {
     signedM = true;
@@ -116,6 +117,7 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
     if ((c < '0') || (c > '9')) {
       break;
     }
+    hasMantissaDigit = true;
     if (m10digits >= 17) {
       return INPUT_TOO_LONG;
     }
@@ -124,12 +126,18 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
       m10digits++;
     }
   }
+  if (!hasMantissaDigit) {
+    return MALFORMED_INPUT;
+  }
   if (i < len && ((buffer[i] == 'e') || (buffer[i] == 'E'))) {
     eIndex = i;
     i++;
     if (i < len && ((buffer[i] == '-') || (buffer[i] == '+'))) {
       signedE = buffer[i] == '-';
       i++;
+    }
+    if (i == len) {
+      return MALFORMED_INPUT;
     }
     for (; i < len; i++) {
       char c = buffer[i];
