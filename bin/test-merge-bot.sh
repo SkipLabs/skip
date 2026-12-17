@@ -410,7 +410,10 @@ cmd_selftest() {
         "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_stacked" | jq -r '[.[] | select(.number >= 20) | "\(.number):\(.bucket):\(.stackedReason // "")"] | sort | join(",")')"
 
     # MERGE_BOT_PATH_EST override: rebuild with a custom path_est body, check
-    # it is honored, then restore the environment-derived defs.
+    # it is honored, then restore the DEFAULT heuristic for all subsequent
+    # skip-layout fixtures ($saved_body is restored at the end of cmd_selftest
+    # so downstream wrappers exporting MERGE_BOT_PATH_EST never leak into later
+    # fixtures).
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     build_jq_defs 'if ($p | all(test("\\.md$"))) then 111 else 222 end'
     build_jq_programs
@@ -418,9 +421,11 @@ cmd_selftest() {
         "111" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
     check "est: MERGE_BOT_PATH_EST override honored (non-doc -> 222)" \
         "222" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
-    PATH_EST_BODY=$saved_body
+    PATH_EST_BODY=$(default_path_est_body)
     build_jq_defs "$PATH_EST_BODY"
     build_jq_programs
+    check "est: default heuristic restored after override check (compiler -> 660)" \
+        "660" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
 
     # Skargo.toml version fast-path: unit tests on synthetic conflicted files
     local tdir g
@@ -1239,6 +1244,9 @@ FAKENH
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+    PATH_EST_BODY=$saved_body
+    build_jq_defs "$PATH_EST_BODY"
+    build_jq_programs
 
     if [ "$fails" -gt 0 ]; then
         echo "selftest: $fails failure(s)"

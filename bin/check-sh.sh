@@ -40,7 +40,12 @@ run_shellcheck() {
 }
 
 run_merge_bot_selftest() {
-  bin/merge-bot.sh --selftest
+  # Run with a non-default MERGE_BOT_PATH_EST (mirroring downstream wrappers
+  # like skjs) so any fixture that leaks the caller's heuristic fails in skip
+  # CI instead of breaking downstream repos after merge.
+  # shellcheck disable=SC2016
+  MERGE_BOT_PATH_EST='if ($p | all(test("\\.md$"))) then 45 else 240 end' \
+    bin/merge-bot.sh --selftest
 }
 
 run_buildkite_test_generate_py() {
