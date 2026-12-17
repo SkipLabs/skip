@@ -3096,11 +3096,8 @@ fun check_valid_algebraic_branch(
       pos,
       "Nested or-patterns are not valid for Algebraic method branches",
     )
-  | (pos, A.Pat_module _) ->
-    SkipError.error(
-      pos,
-      "Module-qualified patterns are not valid for Algebraic method branches",
-    )
+  | (_, A.Pat_module _) ->
+    invariant_violation("ICE unexpanded algebraic branch")
   }
 }
 
