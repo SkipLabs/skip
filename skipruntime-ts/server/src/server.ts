@@ -129,7 +129,7 @@ export type SkipServer = {
  * @param options - Service configuration options.
  * @param options.control_port - Port on which control service will listen.
  * @param options.streaming_port - Port on which streaming service will listen.
- * @param options.platform - Skip runtime platform to be used to run the service: either `wasm` (the default) or `native`.
+ * @param options.platform - Skip runtime platform to be used to run the service: `"wasm"` (the default), `"native"`, or `"auto"` (native with automatic fallback to Wasm).
  * @param options.no_cors - Disable CORS for the streaming endpoint.
  * @returns Object to manage the running server.
  */
@@ -141,7 +141,7 @@ export async function runService<
   options: {
     streaming_port: number;
     control_port: number;
-    platform?: "wasm" | "native";
+    platform?: "auto" | "wasm" | "native";
     no_cors?: boolean;
   } = {
     streaming_port: 8080,
@@ -151,12 +151,49 @@ export async function runService<
   },
 ): Promise<SkipServer> {
   let runtime;
-  if (options.platform == "native") {
+  if (options.platform == "auto") {
+    try {
+      runtime = await import("@skipruntime/native");
+    } catch (nativeErr: unknown) {
+      const code =
+        typeof nativeErr === "object" &&
+        nativeErr !== null &&
+        "code" in nativeErr
+          ? (nativeErr as { code?: unknown }).code
+          : undefined;
+      const isMissing =
+        code === "ERR_MODULE_NOT_FOUND" ||
+        code === "MODULE_NOT_FOUND" ||
+        code === "ENOENT";
+      if (!isMissing) {
+        console.error(
+          'Error loading native Skip runtime for "auto" platform: ',
+          nativeErr,
+        );
+        throw nativeErr;
+      }
+      try {
+        runtime = await import("@skipruntime/wasm");
+      } catch (wasmErr: unknown) {
+        console.error(
+          'Error loading Skip runtime for "auto" platform (neither native nor wasm available): ',
+          nativeErr,
+          wasmErr,
+        );
+        // eslint-disable-next-line preserve-caught-error -- AggregateError preserves both errors in .errors
+        throw new AggregateError(
+          [nativeErr, wasmErr],
+          'Error loading Skip runtime for "auto" platform (neither native nor wasm available)',
+        );
+      }
+    }
+  } else if (options.platform == "native") {
     try {
       runtime = await import("@skipruntime/native");
     } catch (e) {
       console.error(
         'Error loading Skip runtime for specified "native" platform: ',
+        e,
       );
       throw e;
     }
@@ -166,6 +203,7 @@ export async function runService<
     } catch (e) {
       console.error(
         'Error loading Skip runtime for specified "wasm" platform: ',
+        e,
       );
       throw e;
     }

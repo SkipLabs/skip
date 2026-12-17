@@ -156,9 +156,12 @@ export interface System {
   unsetenv(name: string): void;
 }
 
+export type RuntimeTarget = "browser" | "node" | "bun";
+
 export interface Environment {
   shared: Map<string, Shared>;
   name: () => string;
+  target?: RuntimeTarget;
   disableWarnings: boolean;
   environment: string[];
   timestamp: () => float;
@@ -171,6 +174,7 @@ export interface Environment {
   sys: () => System;
   crypto: () => Crypto;
   fetch: (url: URL | string) => Promise<Uint8Array | ArrayBuffer>;
+  fetchResponse?: (url: URL | string) => Promise<Response>;
 }
 
 export interface Memory {
@@ -1008,6 +1012,23 @@ export function humanSize(bytes: int) {
   return `${bytes.toFixed(1)} ${units[u]}`;
 }
 
+function finishWasmInit(
+  instance: WebAssembly.Instance,
+  links: (Links | null)[],
+  environment: Environment,
+  main?: string,
+) {
+  const exports = instance.exports;
+  const utils = new Utils(exports, environment, main);
+  utils.init();
+  links.forEach((link) => {
+    if (link) {
+      link.complete(utils, exports);
+    }
+  });
+  return { environment: environment, main: utils.main };
+}
+
 export function loadWasm(
   buffer: ArrayBuffer | Uint8Array,
   managers: ToWasmManager[],
@@ -1017,18 +1038,57 @@ export function loadWasm(
   const wasm = {};
   const links = managers.map((manager) => manager.prepare(wasm));
   const bytes = buffer instanceof ArrayBuffer ? buffer : toArrayBuffer(buffer);
-  return WebAssembly.instantiate(bytes, { env: wasm }).then((result) => {
-    const instance = result.instance;
-    const exports = instance.exports;
-    const utils = new Utils(instance.exports, environment, main);
-    utils.init();
-    links.forEach((link) => {
-      if (link) {
-        link.complete(utils, exports);
+  return WebAssembly.instantiate(bytes, { env: wasm }).then((result) =>
+    finishWasmInit(result.instance, links, environment, main),
+  );
+}
+
+async function compileWasmFromResponse(
+  res: Response,
+): Promise<WebAssembly.Module> {
+  if (typeof WebAssembly.compileStreaming === "function") {
+    const contentType = (res.headers.get("content-type") ?? "")
+      .trim()
+      .toLowerCase();
+    if (contentType === "application/wasm") {
+      const fallbackRes = res.clone();
+      try {
+        const mod = await WebAssembly.compileStreaming(res);
+        void fallbackRes.body?.cancel().catch(() => {});
+        return mod;
+      } catch (err) {
+        if (err instanceof WebAssembly.CompileError) {
+          void fallbackRes.body?.cancel().catch(() => {});
+          throw err;
+        }
+        const bytes = await fallbackRes.arrayBuffer();
+        return await WebAssembly.compile(bytes);
       }
-    });
-    return { environment: environment, main: utils.main };
-  });
+    }
+  }
+  const bytes = await res.arrayBuffer();
+  return await WebAssembly.compile(bytes);
+}
+
+export async function loadWasmStreaming(
+  responsePromise: Promise<Response>,
+  managers: ToWasmManager[],
+  environment: Environment,
+  main?: string,
+  url?: URL | string,
+) {
+  const wasm = {};
+  const links = managers.map((manager) => manager.prepare(wasm));
+  const res = await responsePromise;
+  if (!res.ok) {
+    const label = res.url || (url !== undefined ? String(url) : "<unknown>");
+    throw new Error(
+      `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${label}`,
+    );
+  }
+  const mod = await compileWasmFromResponse(res);
+  const instance = await WebAssembly.instantiate(mod, { env: wasm });
+  return finishWasmInit(instance, links, environment, main);
 }
 
 async function start(
@@ -1042,8 +1102,35 @@ async function start(
   return await loadWasm(buffer, ms, environment, main);
 }
 
-export function isNode() {
-  return typeof process !== "undefined" && process.release.name == "node";
+async function startStreaming(
+  modules: ModuleInit[],
+  responsePromise: Promise<Response>,
+  environment: Environment,
+  main?: string,
+  url?: URL | string,
+) {
+  const [ms, res] = await Promise.all([
+    Promise.all(modules.map((fn) => fn(environment))),
+    responsePromise,
+  ]);
+  return await loadWasmStreaming(
+    Promise.resolve(res),
+    ms,
+    environment,
+    main,
+    url,
+  );
+}
+
+export function isBun(): boolean {
+  return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+}
+
+export function isNode(): boolean {
+  return (
+    typeof process !== "undefined" &&
+    (process.release as { name?: string } | undefined)?.name === "node"
+  );
 }
 
 export type EnvCreator = (environment?: string[]) => Environment;
@@ -1095,6 +1182,18 @@ export async function run(
 ) {
   const env = loadEnv(createEnvironment, extensions);
   const url = typeof wasmUrl === "function" ? await wasmUrl() : wasmUrl;
+  const fetchOverridden =
+    Object.prototype.hasOwnProperty.call(env, "fetch") &&
+    !Object.prototype.hasOwnProperty.call(env, "fetchResponse");
+  if (env.fetchResponse && !fetchOverridden) {
+    return await startStreaming(
+      modules,
+      env.fetchResponse(url),
+      env,
+      main,
+      url,
+    );
+  }
   const buffer = await env.fetch(url);
   return await start(modules, buffer, env, main);
 }
