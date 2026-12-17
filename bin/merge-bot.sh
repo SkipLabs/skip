@@ -1035,13 +1035,27 @@ def path_est:
   ([.files[]?.path // empty] as $p |
    '"$1"');
 def ci_est:
-  # Use pipeline_wall only once CI has finished (green or red); while pending,
-  # partial timestamps would under-estimate a running pipeline. Fall back to
-  # any previously observed completed CI duration for this PR, then path_est.
-  (if ci_state != "pending" then pipeline_wall else null end) as $w |
-  if ($w // 0) > 0 then (if $w < 15 then 15 else $w end)
-  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
-  else path_est end;
+  # For green CI, pipeline_wall is the exact completed build duration.
+  # For red CI, a fast-fail (e.g. 30s lint error on an 8m compiler PR) must not
+  # under-estimate future CI: prefer a prior green observedCiSeconds, otherwise
+  # take max(pipeline_wall, path_est). While pending, fall back to
+  # observedCiSeconds then path_est.
+  if ci_state == "green" then
+    (pipeline_wall // 0) as $w |
+    if $w > 0 then (if $w < 15 then 15 else $w end)
+    elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else path_est end
+  elif ci_state == "red" then
+    if (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else
+      (pipeline_wall // 0) as $w |
+      path_est as $pe |
+      (if $w > $pe then $w else $pe end) | if . < 15 then 15 else . end
+    end
+  else
+    if (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else path_est end
+  end;
 def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
 def is_queued($ql):
@@ -1433,6 +1447,19 @@ read_ci_observed() { # echoes JSON object {"<pr>": <seconds>, ...} from $STATE_D
         cat "$f"
     else
         printf '{}'
+    fi
+}
+
+# Choose the cleanest completed CI duration for a green PR: prefer Buildkite's
+# exact reported `pipeline_wall` over the bot's wait-loop wall-clock (which
+# includes push-lag, polling overshoot, auto-merge delay, and retries).
+resolve_observed_ci_seconds() { # $1 = pr JSON, [$2 = fallback wait elapsed seconds]
+    local pr_json=$1 fallback=${2:-} w=""
+    w=$(jq -r "$JQ_DEFS"'if ci_state == "green" then (pipeline_wall // empty | floor) else empty end' <<<"$pr_json" 2>/dev/null || true)
+    if [[ "$w" =~ ^[0-9]+$ ]] && [ "$w" -ge 15 ]; then
+        printf '%s' "$w"
+    elif [[ "$fallback" =~ ^[0-9]+$ ]] && [ "$fallback" -ge 15 ]; then
+        printf '%s' "$fallback"
     fi
 }
 
@@ -4277,14 +4304,11 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         if [ -n "$head" ] && [ "$head_matches" = "true" ]; then
             head_seen=1
         fi
-        local obs_s=""
+        local obs_s="" fallback_s=""
+        [ -n "$head" ] && fallback_s=$((SECONDS - start_s))
         case "$act" in
             merged)
-                if [ -n "$head" ]; then
-                    obs_s=$((SECONDS - start_s))
-                else
-                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                fi
+                obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                 [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 log "PR $n: MERGED"
                 jq -nc --argjson pr "$n" '{pr:$pr, result:"merged"}'
@@ -4301,23 +4325,16 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 return "$EXIT_AUTO_OFF"
                 ;;
             ci-failed)
-                if [ -n "$head" ]; then
-                    obs_s=$((SECONDS - start_s))
-                else
-                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                fi
-                [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
+                # Do not overwrite ci-observed.json with a failed build's
+                # duration: fast-fails (e.g. a 30s format/lint error on an 8m
+                # compiler PR) would otherwise poison future estimates.
                 log "PR $n: CI failed on head: $failed"
                 jq -nc --argjson pr "$n" --arg failed "$failed" '{pr:$pr, result:"ci-failed", failed:$failed}'
                 return "$EXIT_CI_FAILED"
                 ;;
             ready-to-merge)
                 if verify_queue_label_maintainer "$n"; then
-                    if [ -n "$head" ]; then
-                        obs_s=$((SECONDS - start_s))
-                    else
-                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                    fi
+                    obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                     [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                     if [ "$DRY_RUN" = "1" ]; then
                         log "DRY-RUN: would merge PR $n (up-to-date + green + '$QUEUE_LABEL')"
@@ -4336,12 +4353,8 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 fi
                 ;;
             stale)
-                if [ "$pending" = "0" ]; then
-                    if [ -n "$head" ]; then
-                        obs_s=$((SECONDS - start_s))
-                    else
-                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                    fi
+                if [ "$pending" = "0" ] && [ -z "$failed" ]; then
+                    obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                     [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 fi
                 log "PR $n: staled/dirty while waiting (mergeStateStatus=$mss mergeable=$mergeable pending=$pending)"

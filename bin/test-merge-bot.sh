@@ -188,6 +188,19 @@ cmd_selftest() {
         "245/468/null/null/null" "$(printf '[{"number":43},{"number":44},{"number":45},{"number":46},{"number":47}]' | attach_observed_ci | jq -r '[.[].observedCiSeconds | tostring] | join("/")')"
     check "observed-ci: pending wait_phase eval reuses seeded pre-rebase green duration" \
         "468" "$(printf '{"state":"OPEN","headRefOid":"newsha","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[],"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #352 started"}],"files":[{"path":"skiplang/compiler/src/x.sk"}]}' | attach_observed_ci single 44 | jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .est")"
+    check "observed-ci: resolve_observed_ci_seconds prefers exact Buildkite pipeline_wall over inflated wait elapsed" \
+        "75/245/" "$(
+            printf '%s/%s/%s' \
+                "$(resolve_observed_ci_seconds '{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #319 passed (1 minute, 15 seconds)"}]}' 112)" \
+                "$(resolve_observed_ci_seconds '{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}]}' 245)" \
+                "$(resolve_observed_ci_seconds '{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE","description":"Build #320 failed (32 seconds)"}]}' '')"
+        )"
+    check "est: red fast-fail does not under-estimate compiler PR (uses observedCiSeconds or max(wall, path_est))" \
+        "660/510" "$(
+            printf '%s/%s' \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE","description":"Build #320 failed (32 seconds)"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}')" \
+                "$(jq -r "$JQ_EST" <<<'{"observedCiSeconds":510,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE","description":"Build #320 failed (32 seconds)"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}')"
+        )"
     STATE_DIR=$obs_saved_state
     rm -rf "$obs_td"
 
