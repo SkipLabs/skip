@@ -1,5 +1,9 @@
 import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   InputDefinition,
   SkipError,
@@ -127,6 +131,39 @@ void describe("@skiplabs/skip unified runtime entry point", () => {
       resolveBrowserRuntime("bogus" as RuntimeBackend),
       SkipError,
     );
+  });
+
+  void it("exposes legacy browser entry and restricts publish files to dist/src", () => {
+    const pkgDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../..",
+    );
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"),
+    ) as {
+      main?: string;
+      browser?: string;
+      files?: string[];
+    };
+    assert.equal(pkg.main, "./dist/src/node.js");
+    assert.equal(pkg.browser, "./dist/src/browser.js");
+    assert.deepEqual(pkg.files, ["dist/src"]);
+
+    const packJson = JSON.parse(
+      execFileSync("npm", ["pack", "--dry-run", "--json"], {
+        cwd: pkgDir,
+        encoding: "utf8",
+      }),
+    ) as [{ files: { path: string }[] }];
+    const paths = packJson[0].files.map((f) => f.path);
+    assert.ok(paths.includes("dist/src/browser.js"));
+    assert.ok(paths.includes("dist/src/node.js"));
+    assert.ok(!paths.some((p) => p.startsWith("dist/test/")));
+    assert.ok(!paths.some((p) => p.startsWith("test/")));
+    assert.ok(!paths.some((p) => p.startsWith("src/")));
+    assert.ok(!paths.includes("tsconfig.json"));
+    assert.ok(!paths.includes("eslint.config.js"));
+    assert.ok(!paths.includes("tsconfig.tsbuildinfo"));
   });
 
   void it("runs a reactive service through unified initService on both auto and wasm", async () => {
