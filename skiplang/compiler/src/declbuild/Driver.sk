@@ -9,6 +9,66 @@
 
 module BuildDriver;
 
+fun makeBuildOptions(
+  config: Config.Config,
+  objDir: String,
+): BuildRunner.BuildOptions {
+  rtSearchDirs = mutable Vector<String>[];
+  seenRtDirs = mutable Set<String>[];
+  pushRtDir = (dir: String) -> {
+    norm = Path.normalize(dir);
+    if (!norm.isEmpty() && seenRtDirs.maybeInsert(norm)) {
+      rtSearchDirs.push(norm)
+    }
+  };
+  // 1. If an explicit `libskip_runtime*.a` archive path (with a directory)
+  // is linked, restrict `.bc` lookup strictly to its directory so a debug
+  // build never picks up a release `.bc` from another directory or sysroot.
+  hasExplicitRuntimeDir = false;
+  for (lib in config.static_libraries) {
+    base = Path.basename(lib);
+    if (
+      base == "libskip_runtime.a" ||
+      base == "libskip_runtime64.a" ||
+      base == "libskip_runtime32.a"
+    ) {
+      if (lib.contains("/")) {
+        !hasExplicitRuntimeDir = true;
+        pushRtDir(Path.dirname(lib))
+      }
+    }
+  };
+  if (!hasExplicitRuntimeDir) {
+    // 2. Otherwise prefer the directory of the active `libstd.sklib`.
+    config.dependencies.maybeGet("std").each(dep -> {
+      if (dep.i0.contains("/")) {
+        pushRtDir(Path.dirname(dep.i0))
+      }
+    });
+    // 3. Fall back to remaining static library directories and sklib paths.
+    for (lib in config.static_libraries) {
+      if (lib.contains("/")) {
+        pushRtDir(Path.dirname(lib))
+      }
+    };
+    for (sp in config.sklib_search_paths) {
+      pushRtDir(sp)
+    }
+  };
+  BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
+    release => config.release,
+    optLevel => config.optLevel,
+    debugInfo => config.debugInfo,
+    pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
+    verbose => config.verbose,
+    sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
+    runtimeSearchDirs => rtSearchDirs.toArray(),
+    runtimeSearchStrict => hasExplicitRuntimeDir,
+    skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
+    mcpu => config.mcpu,
+  }
+}
+
 fun prepareCompile(
   context: mutable SKStore.Context,
   config: Config.Config,
@@ -25,60 +85,7 @@ fun prepareCompile(
   };
   res = try {
     objDir = `${config.output}.declbuild`;
-    rtSearchDirs = mutable Vector<String>[];
-    seenRtDirs = mutable Set<String>[];
-    pushRtDir = (dir: String) -> {
-      norm = Path.normalize(dir);
-      if (!norm.isEmpty() && seenRtDirs.maybeInsert(norm)) {
-        rtSearchDirs.push(norm)
-      }
-    };
-    // 1. If an explicit `libskip_runtime*.a` archive path (with a directory)
-    // is linked, restrict `.bc` lookup strictly to its directory so a debug
-    // build never picks up a release `.bc` from another directory or sysroot.
-    hasExplicitRuntimeDir = false;
-    for (lib in config.static_libraries) {
-      base = Path.basename(lib);
-      if (
-        base == "libskip_runtime.a" ||
-        base == "libskip_runtime64.a" ||
-        base == "libskip_runtime32.a"
-      ) {
-        if (lib.contains("/")) {
-          !hasExplicitRuntimeDir = true;
-          pushRtDir(Path.dirname(lib))
-        }
-      }
-    };
-    if (!hasExplicitRuntimeDir) {
-      // 2. Otherwise prefer the directory of the active `libstd.sklib`.
-      config.dependencies.maybeGet("std").each(dep -> {
-        if (dep.i0.contains("/")) {
-          pushRtDir(Path.dirname(dep.i0))
-        }
-      });
-      // 3. Fall back to remaining static library directories and sklib paths.
-      for (lib in config.static_libraries) {
-        if (lib.contains("/")) {
-          pushRtDir(Path.dirname(lib))
-        }
-      };
-      for (sp in config.sklib_search_paths) {
-        pushRtDir(sp)
-      }
-    };
-    opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
-      release => config.release,
-      optLevel => config.optLevel,
-      debugInfo => config.debugInfo,
-      pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
-      verbose => config.verbose,
-      sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
-      runtimeSearchDirs => rtSearchDirs.toArray(),
-      runtimeSearchStrict => hasExplicitRuntimeDir,
-      skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
-      mcpu => config.mcpu,
-    };
+    opts = makeBuildOptions(config, objDir);
     // One-shot compiler contexts enforce write-after-read guardrails and never
     // persist state.db; run BuildRunner in an ephemeral incremental Context so
     // its multi-wave extern/depfile passes work and /declbuild/ scratch is

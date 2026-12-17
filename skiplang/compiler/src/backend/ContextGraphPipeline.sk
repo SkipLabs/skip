@@ -109,14 +109,7 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
   };
   try {
     objDir = `${config.output}.declbuild`;
-    opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
-      release => config.release,
-      optLevel => config.optLevel,
-      debugInfo => config.debugInfo,
-      pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
-      verbose => config.verbose,
-      skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
-    };
+    opts = BuildDriver.makeBuildOptions(config, objDir);
     plan = config.buildPlan match {
     | Some(planPath) -> BuildPlan.parseFile(planPath)
     | None() ->
