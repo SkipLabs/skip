@@ -468,11 +468,6 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
         "candidate_compiler": True,
         "timeout": 30,
     },
-    "skiplang/prelude": {
-        "size": "large",
-        "env": {"SKIP_CAPACITY": "6G"},
-        "test_jobs": 8,
-    },
 }
 
 
