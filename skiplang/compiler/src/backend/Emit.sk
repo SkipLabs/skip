@@ -3744,7 +3744,37 @@ mutable class FunEmitter(
     info: L.TaggedIntInfo,
     intVal: String,
     allocId: Int,
-  ): (String, String) {
+  ){
+    curLbl: String = "",
+    constInt: ?Int = None(),
+  }: (String, String) {
+    constInt match {
+    | Some(n) ->
+      shl = n.shl(info.shift);
+      if (shl.shr(info.shift) == n) {
+        tagged = shl.or(info.tagBits);
+        return (`inttoptr (i64 ${tagged} to ptr)`, curLbl)
+      } else {
+        hdr = this.objHeaderSize();
+        l = this.layout(cls);
+        mem = this.fresh();
+        this.allocObstack(
+          mem,
+          allocId,
+          L.roundUp(hdr + l.byteSize, this.ptrSize),
+          false,
+        );
+        this.store("ptr", this.vtable(cls), mem, 0);
+        this.zeroGaps(l, mem, hdr);
+        boxPtr = this.fresh();
+        this.line(
+          `${boxPtr} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`,
+        );
+        this.store("i64", intVal, boxPtr, l.slot(info.fieldPath).offset);
+        return (boxPtr, curLbl)
+      }
+    | None() -> void
+    };
     shl = this.fresh();
     chk = this.fresh();
     fits = this.fresh();
@@ -3883,7 +3913,7 @@ mutable class FunEmitter(
           sub.info,
           newValStr,
           -1,
-        );
+        ){curLbl => subLbls[i], constInt => this.constInts.maybeGet(newVal.id)};
         phiArms.push(`[ ${subRes}, %${subEnd} ]`);
         this.line(`br label %${doneLbl}`)
       };
@@ -3932,7 +3962,9 @@ mutable class FunEmitter(
           !onStack,
           `new ${ty}: @tagged_int class must not be stack-allocated`,
         );
-        (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(args[0]), r.id);
+        (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(args[0]), r.id){
+          constInt => this.constInts.maybeGet(args[0].id),
+        };
         this.setAlias(r, ty, res);
         return void
       | None() -> void
@@ -4097,7 +4129,9 @@ mutable class FunEmitter(
       | Some(info) ->
         fields.find(p -> p.i0 == info.fieldPath) match {
         | Some((_, newVal)) ->
-          (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(newVal), -1);
+          (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(newVal), -1){
+            constInt => this.constInts.maybeGet(newVal.id),
+          };
           this.setAlias(r, ty, res)
         | None() -> this.setAlias(r, ty, this.v(obj))
         }

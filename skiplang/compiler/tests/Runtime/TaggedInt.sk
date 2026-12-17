@@ -1674,8 +1674,68 @@ fun testNonEscapingOverflowAndNestedOption(): void {
   )
 }
 
+@no_inline
+fun makeConstSingleImm(): SingleBase {
+  SingleTag(4611686018427387903)
+}
+
+@no_inline
+fun makeConstSingleMinImm(): SingleBase {
+  SingleTag(-4611686018427387904)
+}
+
+@no_inline
+fun makeConstSingleOvf(): SingleBase {
+  SingleTag(4611686018427387904)
+}
+
+@no_inline
+fun makeConstFourImm(): FourBase {
+  FourC{v => -1152921504606846976}
+}
+
+@no_inline
+fun makeConstFourOvf(): FourBase {
+  FourD{v => 1152921504606846976}
+}
+
+@no_inline
+fun withConstFour(x: FourBase): FourBase {
+  x with {v => 42}
+}
+
+@no_inline
+fun withConstFourOvf(x: FourBase): FourBase {
+  x with {v => 1152921504606846976}
+}
+
+@no_inline
+fun testConstantFolding(): void {
+  invariant(
+    makeConstSingleImm().value() == 4611686018427387903,
+    "const single max imm",
+  );
+  invariant(
+    makeConstSingleMinImm().value() == -4611686018427387904,
+    "const single min imm",
+  );
+  invariant(
+    makeConstSingleOvf().value() == 4611686018427387904,
+    "const single ovf",
+  );
+  invariant(makeConstFourImm().v == -1152921504606846976, "const four min imm");
+  invariant(makeConstFourOvf().v == 1152921504606846976, "const four ovf");
+  invariant(withConstFour(makeConstFourOvf()).v == 42, "with const imm");
+  invariant(
+    withConstFourOvf(makeConstFourImm()).v == 1152921504606846976,
+    "with const ovf",
+  )
+}
+
 @exptest
 fun main(): void {
+  testConstantFolding();
+  localGC();
   testSingle();
   localGC();
   testTwoAndThree();
