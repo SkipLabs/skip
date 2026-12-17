@@ -1906,6 +1906,9 @@ fun eval(
   params: Map<String, P.Value>,
   requireFinalSemicolon: Bool = false,
 ): Result<void, Error> {
+  // Ensure the SQL context is initialized even on empty input (e.g. Wasm
+  // `handle.init()` invoking `main([], "")` before `replication-id`).
+  SKStore.gContextInitIfMissing(SKDB.makeSqlContext());
   parser = P.Parser::create(sql);
   loop {
     isTransaction = false;

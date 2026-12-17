@@ -88,23 +88,21 @@ private fun binaryTag(config: Config.Config): String {
   `${Path.basename(norm)}_${BuildManifest.shortHash(norm)}`
 }
 
-private const kDefaultRebaseAfterCommonEdits: Int = 64;
-
-private fun parseRebaseAfterEnv(): Int {
+private fun parseRebaseAfterEnv(): ?Int {
   Environ.varOpt("SKC_REBASE_AFTER") match {
-  | None() -> kDefaultRebaseAfterCommonEdits
+  | None() -> None()
   | Some(raw) ->
     trimmed = raw.trim();
     if (trimmed.isEmpty()) {
-      kDefaultRebaseAfterCommonEdits
+      None()
     } else {
       trimmed.toIntOption() match {
-      | Some(n) if (n >= 0) -> n
+      | Some(n) if (n >= 0) -> Some(n)
       | _ ->
         print_error(
-          `warning: ignoring invalid SKC_REBASE_AFTER='${raw}' (expected integer >= 0; using default ${kDefaultRebaseAfterCommonEdits})\n`,
+          `warning: ignoring invalid SKC_REBASE_AFTER='${raw}' (expected integer >= 0; using overlay default)\n`,
         );
-        kDefaultRebaseAfterCommonEdits
+        None()
       }
     }
   }
@@ -125,7 +123,6 @@ private fun parseForceRebaseEnv(): Bool {
     }
   }
 }
-
 private fun frontendStageId(config: Config.Config): String {
   if (config.allowModulePrivateAccess) {
     `frontend/${config.target}/mpa`
@@ -603,9 +600,10 @@ private fun runInner(
 
   // 2. Shared frontend stage (`frontend/<target>`): shared 100% zero-copy
   //    across `dev`/`release` and sibling binaries (`skc`/`skfmt`) when no
-  //    profile/binary-scoped `[[extern]]` upstream is attached, and cloned in
-  //    O(1) via `PeerCloneGroup` from an existing primary peer when compiling
-  //    a second target (e.g. host <-> wasm32) into the same `state.db`.
+  //    profile/binary-scoped `[[extern]]` upstream is attached, and layered as
+  //    a data-only `OverlayContext` (`PeerCloneGroup::overlay`) over an
+  //    existing primary peer when compiling a second target (e.g. host <->
+  //    wasm32) into the same `state.db` (zero periodic rebases).
   feDeps = if (feHasExtern) {
     Array<SKStore.StageMountDep>[
       SKStore.StageFeedMount{
@@ -617,18 +615,16 @@ private fun runInner(
   } else {
     Array<SKStore.StageMountDep>[]
   };
-  rebaseAfter = parseRebaseAfterEnv();
+  rebaseAfterOpt = parseRebaseAfterEnv();
   fePeerGroup = if (feHasExtern) {
     None()
   } else {
+    grp = if (config.allowModulePrivateAccess) "frontend/mpa" else "frontend";
     Some(
-      SKStore.PeerCloneGroup{
-        group => if (config.allowModulePrivateAccess) {
-          "frontend/mpa"
-        } else {
-          "frontend"
-        },
-        rebaseAfterCommonEdits => rebaseAfter,
+      rebaseAfterOpt match {
+      | Some(n) ->
+        SKStore.PeerCloneGroup{group => grp, rebaseAfterCommonEdits => n}
+      | None() -> SKStore.PeerCloneGroup::overlay(grp)
       },
     )
   };

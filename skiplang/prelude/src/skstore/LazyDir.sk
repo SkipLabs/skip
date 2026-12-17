@@ -96,7 +96,156 @@ class TLazyDir{
   // `TLazyDir` so `LazyMountHandle.sync` detects lazy evaluations, merges,
   // evictions, and purges in O(1) without traversing `data` (LM-1, LM-6).
   protected dataRev: Int = 0,
+  protected overlayBase: ?TLazyDir = None(),
+  protected overlayInvalidated: SortedSet<Key> = SortedSet[],
 } extends LazyDir, TDir {
+  fun asOverlayShell(): this {
+    this with {
+      data => SortedMap[],
+      entryBytes => SortedMap[],
+      cachedTotalBytes => 0,
+      definedKeys => SortedSet[],
+      digests => SortedMap[],
+      overlayBase => Some(this),
+      overlayInvalidated => SortedSet[],
+    }
+  }
+
+  fun withOverlayBase(newBase: TLazyDir): this {
+    // Evict locally cached entries computed against the previous base so they
+    // are lazily recomputed against `newBase` on next read, and bump `dataRev`
+    // so `LazyMountHandle.sync` sees the base transition in O(1).
+    this with {
+      data => SortedMap[],
+      entryBytes => SortedMap[],
+      cachedTotalBytes => 0,
+      definedKeys => SortedSet[],
+      digests => SortedMap[],
+      overlayBase => Some(newBase),
+      overlayInvalidated => SortedSet[],
+      dataRev => max(this.dataRev, newBase.dataRev) + 1,
+    }
+  }
+
+  fun hasOverlayBase(): Bool {
+    this.overlayBase.isSome()
+  }
+
+  fun hasOverlayDelta(): Bool {
+    !this.data.isEmpty() || !this.overlayInvalidated.isEmpty()
+  }
+
+  fun clearedCache(): this {
+    this with {
+      data => SortedMap[],
+      entryBytes => SortedMap[],
+      cachedTotalBytes => 0,
+      definedKeys => SortedSet[],
+      digests => SortedMap[],
+      overlayBase => None(),
+      overlayInvalidated => SortedSet[],
+      dataRev => this.dataRev + 1,
+    }
+  }
+
+  fun isOverlayKeyModified(key: Key): Bool {
+    this.data.containsKey(key) || this.overlayInvalidated.contains(key)
+  }
+
+  // Walks `this.overlayBase` recursively across multi-layer overlay stacks to
+  // find the nearest cached `LDefined(values, reads)` for `key` without
+  // crossing a local entry or `overlayInvalidated` tombstone.
+  fun maybeGetOverlayBaseDefined(key: Key): ?(Array<File>, Array<Path>) {
+    if (this.data.containsKey(key) || this.overlayInvalidated.contains(key)) {
+      return None()
+    };
+    this.overlayBase match {
+    | None() -> None()
+    | Some(baseLazy) ->
+      baseLazy.data.maybeGet(key) match {
+      | Some(LDefined(arr, reads)) -> Some((arr, reads))
+      | Some _ -> None()
+      | None() -> baseLazy.maybeGetOverlayBaseDefined(key)
+      }
+    }
+  }
+
+  fun squashToFlat(): this {
+    this.overlayBase match {
+    | None() -> this
+    | Some(baseLazy) ->
+      flatBase = baseLazy.squashToFlat();
+      nextData = flatBase.data;
+      nextDefined = flatBase.definedKeys;
+      nextDigests = flatBase.digests;
+      nextEntryBytes = flatBase.entryBytes;
+      nextTotalBytes = flatBase.cachedTotalBytes;
+      for (k in this.overlayInvalidated) {
+        !nextData = nextData.remove(k);
+        !nextDefined = nextDefined.remove(k);
+        !nextDigests = nextDigests.remove(k);
+        nextEntryBytes.maybeGet(k).each(oldB -> {
+          !nextEntryBytes = nextEntryBytes.remove(k);
+          !nextTotalBytes = max(0, nextTotalBytes - oldB)
+        })
+      };
+      for (k => v in this.data) {
+        !nextData = nextData.set(k, v);
+        oldB = nextEntryBytes.maybeGet(k).default(0);
+        hadOldB = nextEntryBytes.containsKey(k);
+        v match {
+        | LDefined(x, _) ->
+          if (this.storage != DSPersisted()) {
+            !nextDefined = nextDefined.set(k);
+            if (this.storage == DSTransientHashed()) {
+              !nextDigests = nextDigests.set(
+                k,
+                this.digests.maybeGet(k).default(canonicalBlake3(x)),
+              )
+            } else {
+              !nextDigests = nextDigests.remove(k)
+            }
+          } else {
+            !nextDefined = nextDefined.remove(k);
+            !nextDigests = nextDigests.remove(k)
+          };
+          if (this.collect) {
+            this.entryBytes.maybeGet(k) match {
+            | Some(newB) ->
+              !nextEntryBytes = nextEntryBytes.set(k, newB);
+              !nextTotalBytes = max(0, nextTotalBytes + (newB - oldB))
+            | None() ->
+              if (hadOldB) {
+                !nextEntryBytes = nextEntryBytes.remove(k);
+                !nextTotalBytes = max(0, nextTotalBytes - oldB)
+              }
+            }
+          } else if (hadOldB) {
+            !nextEntryBytes = nextEntryBytes.remove(k);
+            !nextTotalBytes = max(0, nextTotalBytes - oldB)
+          }
+        | _ ->
+          !nextDefined = nextDefined.remove(k);
+          !nextDigests = nextDigests.remove(k);
+          if (hadOldB) {
+            !nextEntryBytes = nextEntryBytes.remove(k);
+            !nextTotalBytes = max(0, nextTotalBytes - oldB)
+          }
+        }
+      };
+      flatBase with {
+        data => nextData,
+        definedKeys => nextDefined,
+        digests => nextDigests,
+        entryBytes => nextEntryBytes,
+        cachedTotalBytes => nextTotalBytes,
+        bytesTracked => flatBase.bytesTracked && this.bytesTracked,
+        dataRev => max(this.dataRev, flatBase.dataRev) + 1,
+        overlayBase => None(),
+        overlayInvalidated => SortedSet[],
+      }
+    }
+  }
   fun getDataRev(): Int {
     this.dataRev
   }
@@ -634,7 +783,13 @@ class TLazyDir{
   fun getArrayRaw(key: Key): Array<File> {
     this.data.maybeGet(key) match {
     | Some(LDefined(arr, _)) -> arr
-    | _ -> Array[]
+    | Some _ -> Array[]
+    | None() ->
+      this.overlayBase match {
+      | Some(baseLazy) if (!this.overlayInvalidated.contains(key)) ->
+        baseLazy.getArrayRaw(key)
+      | _ -> Array[]
+      }
     }
   }
 
@@ -648,6 +803,9 @@ class TLazyDir{
       for (dirtyReaderDirName => dirtyReaderKeys in dirtyReaders) {
         for (key in this.castKeySet(dirtyReaderKeys)) {
           oldValue = this.data.maybeGet(key);
+          if (this.overlayBase.isSome()) {
+            !this.overlayInvalidated = this.overlayInvalidated.set(key)
+          };
           if (context.debugMode && oldValue.isSome()) {
             path = Path::create(dirtyReaderDirName, key);
             print_string(`INVALIDATED LAZY: ${path} (dependency changed)`)
@@ -846,11 +1004,29 @@ class TLazyDir{
     if (context.isParallelReadOnly()) {
       return this.data.maybeGet(key) match {
       | Some(LDefined(values, _)) -> values
-      | _ -> throw ParallelContextUnavailable()
+      | Some _ -> throw ParallelContextUnavailable()
+      | None() ->
+        this.maybeGetOverlayBaseDefined(key) match {
+        | Some(
+          (values, reads),
+        ) if (!reads.any(p -> context.isOverlayPathModified(p))) ->
+          values
+        | _ -> throw ParallelContextUnavailable()
+        }
       }
     };
     if (this.collect) {
       context.addLazyGet(this, key)
+    };
+    // Zero-copy overlay hit against ancestor TLazyDir layer(s) when `key` was
+    // not locally overridden/invalidated and none of its recorded reads are
+    // modified (directly or transitively) in `context`.
+    this.maybeGetOverlayBaseDefined(key) match {
+    | Some(
+      (arr, reads),
+    ) if (!reads.any(p -> context.isOverlayPathModified(p))) ->
+      return arr
+    | _ -> void
     };
     lazyResult = this.data.maybeGet(key) match {
     | Some(LCycle()) -> throw CyclicExn(key)
