@@ -2644,6 +2644,21 @@ mutable class Context private {
     }
   }
 
+  mutable fun leaveUnwind(arrow: ArrowKey): void {
+    cur = this.arrowStack;
+    loop {
+      cur match {
+      | List.Nil() -> break void
+      | List.Cons(arr, rl) ->
+        if (arr.i0 == arrow) {
+          this.!arrowStack = rl;
+          break void
+        };
+        !cur = rl
+      }
+    }
+  }
+
   readonly fun currentEagerMapperInfo(): MInfo {
     arrow = this.currentArrow().fromSome();
     parent = this.unsafeGetDir(arrow.parentName).typed();

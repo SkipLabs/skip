@@ -839,4 +839,33 @@ fun testPurePipelineMultiEditMatchesCold(): void {
   checkMatchesCold();
 }
 
+@test
+fun testPureMapperExceptionLeavesArrowAndPureDepthClean(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_exn_in/"),
+  );
+  _ = inDir.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_exn_out/"),
+    (_r, _w, _k, _vs) ~> {
+      throw RuntimeError("boom in pure mapper")
+    },
+  );
+  inDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  threw = false;
+  try {
+    ctx.update()
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
+  T.expectTrue(ctx.currentArrow().isNone());
+  T.expectFalse(ctx.isInPureMapper())
+}
+
 module end;
