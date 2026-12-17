@@ -2029,4 +2029,44 @@ fun testMountDirDivergentForksAndRollbackAdvanceVsColdOracle(): void {
   }
 }
 
+@test
+fun testMountSyncAfterUnbindAndBindToFreshEmptyDir(): void {
+  prod = SKStore.Context::mcreate{};
+  dir1 = prod.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/rebind_src1/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  feedName = SKStore.DirName::create("/rebind_feed/");
+  feed = SKStore.FeedHandle::create(prod, feedName, dir1);
+  prod.update();
+
+  cons = SKStore.Context::mcreate{};
+  mount = SKStore.MountHandle::mount(
+    cons,
+    SKStore.DirName::create("/rebind_mount/"),
+    prod,
+    feed,
+  );
+  cons.update();
+  T.expectEq(Some(SKStore.IntFile(42)), mount.maybeGet(cons, SKStore.IID(1)));
+
+  // Unbind feed and rebind it to a fresh empty directory at a strictly newer tick.
+  SKStore.FeedDir::unbind(prod, feedName);
+  dir2 = prod.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/rebind_src2/"),
+    Array[],
+  );
+  SKStore.FeedDir::bind(prod, feedName, dir2.dirName);
+  prod.update();
+
+  // Sync must reset the mount and clear stale data from dir1.
+  T.expectTrue(mount.sync(cons, prod));
+  cons.update();
+  T.expectEq(None(), mount.maybeGet(cons, SKStore.IID(1)));
+}
+
 module end;

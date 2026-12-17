@@ -2140,6 +2140,10 @@ mutable class Context private {
       } else {
         this.setDir(if (lazy.isBytesTracked()) lazy.clearEntryBytes() else lazy)
       };
+      this.syncFreshDirSeqFrom(from);
+      from.getDirMeta(dirName).each(meta ->
+        this.setDirMeta(dirName, meta.label, meta.description)
+      );
       true
     | Some(eager @ EagerDir _) ->
       if (eager.input) {
@@ -2147,6 +2151,10 @@ mutable class Context private {
       } else {
         _ = EagerDir::importDir(this, from, dirName)
       };
+      this.syncFreshDirSeqFrom(from);
+      from.getDirMeta(dirName).each(meta ->
+        this.setDirMeta(dirName, meta.label, meta.description)
+      );
       true
     }
   }
@@ -3145,6 +3153,15 @@ mutable class Context private {
   // Allocates a fresh DirId whose sequence counter is stored on Context and
   // advances the runtime genSym floor, ensuring monotonicity across persisted
   // reloads and forks on both SKIP64 and Wasm32.
+  readonly fun freshDirSeqFloor(): Int {
+    this.dirs.nextFreshDirSeq
+  }
+
+  mutable fun syncFreshDirSeqFrom(source: readonly Context): void {
+    this.requireWritable();
+    this.!dirs = this.dirs.withFreshDirSeqFloor(source.dirs.nextFreshDirSeq);
+  }
+
   mutable fun freshDirId(): DirId {
     this.requireWritable();
     seq = genSym(this.dirs.nextFreshDirSeq + 1);
@@ -4460,11 +4477,16 @@ fun import(
   tick: Tick,
   sourceCtx: readonly Context,
 ): void {
+  targetCtx.syncFreshDirSeqFrom(sourceCtx);
   changedDirNames = sourceCtx.getDirsChangesAfter(tick);
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
     | None() -> targetCtx.removeDir(dirName)
-    | Some(dir @ EagerDir _) -> dir.import{targetCtx, tick}
+    | Some(dir @ EagerDir _) ->
+      dir.import{targetCtx, tick};
+      sourceCtx.getDirMeta(dirName).each(meta ->
+        targetCtx.setDirMeta(dirName, meta.label, meta.description)
+      )
     | _ -> void
     }
   };

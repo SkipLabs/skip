@@ -624,4 +624,65 @@ fun testMapToDirsExceptionSafety(): void {
   T.expectTrue(ctx.currentArrow().isNone())
 }
 
+@test
+fun testHotReloadRestampIncludesCoDirs(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_restamp_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  midName = SKStore.DirName::create("/mtd_restamp_mid/");
+  mid = src.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    midName,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  coAName = SKStore.DirName::create("/mtd_restamp_coa/");
+  coBName = SKStore.DirName::create("/mtd_restamp_cob/");
+  (_coA, coB) = mid.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    coAName,
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    coBName,
+    ctx,
+    (_c, w1, w2, k, vs) ~> {
+      w1.set(k, SKStore.IntFile(vs.first.value * 2));
+      w2.set(k, SKStore.IntFile(vs.first.value * 3))
+    },
+  );
+  afterBName = SKStore.DirName::create("/mtd_restamp_afterb/");
+  _afterB = coB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    afterBName,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 100)),
+  );
+  ctx.update();
+
+  // Replace mid's mapper in place; restampDescendantsIfNeeded must restamp
+  // coA, coB, and afterB so ts(mid) < ts(coB) < ts(afterB) holds.
+  ctx.!newDirs = SortedSet[];
+  _ = src.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    midName,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 5)),
+  );
+  midTs = ctx.unsafeGetEagerDir(midName).timeStack;
+  coATs = ctx.unsafeGetEagerDir(coAName).timeStack;
+  coBTs = ctx.unsafeGetEagerDir(coBName).timeStack;
+  afterBTs = ctx.unsafeGetEagerDir(afterBName).timeStack;
+  T.expectTrue(midTs < coATs, "ts(mid) < ts(coA)");
+  T.expectTrue(midTs < coBTs, "ts(mid) < ts(coB)");
+  T.expectTrue(coBTs < afterBTs, "ts(coB) < ts(afterB)");
+}
+
 module end;

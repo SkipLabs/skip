@@ -1080,4 +1080,23 @@ fun testFeedJournalAndDirtyFeedKeys(): void {
   T.expectEq(Array<SKStore.Key>[SKStore.IID(2)], kTrue.collect(Array));
 }
 
+@test
+fun testFeedDirBindForTargetNamelessDir(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.createInput(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  feedName = SKStore.FeedDir::bindForTarget(context, input.dirName);
+  context.update();
+  t1 = context.getTick();
+  input.writeArray(context, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  context.update();
+  (isReset, keys) = context.feedChangesAfter(input.dirName, t1);
+  T.expectFalse(isReset);
+  T.expectEq(Array<SKStore.Key>[SKStore.IID(2)], keys.collect(Array));
+  T.expectTrue(context.maybeGetFeedDir(feedName).isSome());
+}
+
 module end;
