@@ -375,8 +375,20 @@ base class ConcreteLazyGFun{
       blocks.push(block)
     };
 
+    funInfo = emitter.funInfo;
+    funInfo.generatorType match {
+    | Some(genType) ->
+      hasReturn = blocks.any(b -> b.instrs.any(i -> i is GReturn _));
+      if (!hasReturn) {
+        !funInfo = funInfo with {
+          funType => funInfo.funType with {returnType => genType},
+        }
+      }
+    | None() -> void
+    };
+
     GFunction{
-      funInfo => emitter.funInfo,
+      funInfo,
       params => emitter.params,
       blocks => blocks.toArray(),
       closureBodies => emitter.closureBodies.chill(),
@@ -965,7 +977,11 @@ fun gtypeContentHash(t: GType): Int {
 }
 
 private fun funInfoContentHash(info: GFunInfo): Int {
-  h = (hash(info), gtypeContentHash(info.funType.returnType)).hash();
+  h = (
+    hash(info),
+    gtypeContentHash(info.funType.returnType),
+    info.generatorType.map(gtypeContentHash).default(0),
+  ).hash();
   for (p in info.funType.params) {
     ph = gtypeContentHash(p);
     if (ph != 0) !h = (h, ph).hash()
@@ -3186,7 +3202,7 @@ mutable class OuterIstEmitter{
   ): mutable OuterIstEmitter {
     funInfo = lazy.funInfo;
     if (funInfo.isGenerator) {
-      // The body returns its generator class, computed from this body.
+      // The body has an associated generator class, computed from this body.
       yielded = funInfo.funType.returnType match {
       | GTapply(
         FrontEndLazyGClass("Iterator"),
@@ -3199,11 +3215,12 @@ mutable class OuterIstEmitter{
       | t if (t == gtAny) -> Array[gtAny]
       | bad -> funInfo.die(`Expected mutable Iterator return type, got ${bad}`)
       };
-      !funInfo.funType.returnType = GTapply(
+      genType = GTapply(
         GeneratorLazyGClass(bodyIdentity.default(lazy)),
         Mutable(),
         yielded.concat(funInfo.tparams),
-      )
+      );
+      !funInfo = funInfo with {generatorType => Some(genType)}
     } else if (funInfo.isAsync) {
       SkipError.error(
         funInfo.pos,
@@ -4871,7 +4888,7 @@ mutable class OuterIstEmitter{
     // The generator class is computed from this body: read the yielded type
     // from its type arguments, not from the class.
     _ = context;
-    ta = this.funInfo.funType.returnType.asGTapply(this.pos);
+    ta = this.funInfo.generatorType.fromSome().asGTapply(this.pos);
     GTapply(FrontEndLazyGClass(generic), mutability, Array[ta.targs[0]])
   }
 

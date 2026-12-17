@@ -281,9 +281,17 @@ fun classFields(gf: O.GFunction): Array<O.GField> {
   )
 }
 
-// The type yielded by a generator body (whose return type is its class).
+// The concrete generator class type for a generator body.
+fun generatorType(gf: O.GFunction): O.GType {
+  gf.funInfo.generatorType match {
+  | Some(t) -> t
+  | None() -> gf.funInfo.funType.returnType
+  }
+}
+
+// The type yielded by a generator body (from its generator class type).
 fun yieldedType(gf: O.GFunction): O.GType {
-  gf.funInfo.funType.returnType match {
+  generatorType(gf) match {
   | O.GTapply(O.GeneratorLazyGClass _, _, targs) if (!targs.isEmpty()) ->
     targs[0]
   | t -> gf.funInfo.die(`Expected a generator return type, got ${t}`)
@@ -292,7 +300,7 @@ fun yieldedType(gf: O.GFunction): O.GType {
 
 fun isGeneratorBody(gf: O.GFunction): Bool {
   gf.funInfo.isGenerator &&
-    (gf.funInfo.funType.returnType match {
+    (generatorType(gf) match {
     | O.GTapply(O.GeneratorLazyGClass _, _, _) -> true
     | _ -> false
     })
