@@ -1304,7 +1304,7 @@ FAKENH
     # maybe_clear_main_broken: stays blocked while fix PR is OPEN, clears + re-queues held PR when MERGED
     local mb_calls="$mb_dir/ghw.calls"
     set_main_broken "160" "*" "broken main" "155" "aaa111"
-    # shellcheck disable=SC2329 # invoked by maybe_clear_main_broken below
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
     ghw() {
         if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
             echo "OPEN"
@@ -1316,7 +1316,7 @@ FAKENH
     DRY_RUN=0 maybe_clear_main_broken
     check "maybe_clear_main_broken: stays blocked while fix PR is OPEN" "160" \
         "$(main_broken_json | jq -r '.fix_pr')"
-    # shellcheck disable=SC2329 # invoked by maybe_clear_main_broken below
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
     ghw() {
         if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
             echo "MERGED"
