@@ -177,6 +177,12 @@ class Config{
         print_error("--emit-abi requires a non-empty output path.\n");
         skipExit(2)
       };
+      if (trimmed == "-") {
+        print_error(
+          "--emit-abi does not support stdout ('-'); specify a file path.\n",
+        );
+        skipExit(2)
+      };
       if (
         trimmed.endsWith("/") ||
         trimmed == "." ||

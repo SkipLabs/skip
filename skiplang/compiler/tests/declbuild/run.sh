@@ -627,6 +627,13 @@ if "$SKC" --no-std --check --emit-abi "$TMP/abi/missing_dir/" "$TMP/abi/sample.s
 fi
 grep -F -q "is a directory" "$TMP/abi/err_slash.log"
 
+if (cd "$TMP/abi" && "$SKC" --no-std --check --emit-abi - "$TMP/abi/sample.sk") >"$TMP/abi/err_dash.log" 2>&1; then
+  echo "FAIL: expected --emit-abi - to fail" >&2
+  exit 1
+fi
+grep -F -q "does not support stdout" "$TMP/abi/err_dash.log"
+test ! -e "$TMP/abi/-"
+
 run_abi_neg() {
   local name="$1"
   local body="$2"
