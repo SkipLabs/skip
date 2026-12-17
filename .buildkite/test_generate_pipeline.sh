@@ -143,9 +143,13 @@ for p in skiplang/prelude/runtime/x.c examples/blogger/x.txt skiplang/tree-sitte
 done
 git add -A
 git commit -q -m "full candidate + examples + tree-sitter"
-BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 \
-  .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
-echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
+got=$(step_keys)
+if [[ " $got " != *" stage0 "* ]]; then
+  echo "FAIL full candidate build missing stage0 step (got: $got)"
+  failures=$((failures + 1))
+else
+  echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid (includes stage0)"
+fi
 
 # Main push emits no extra steps when weekly benchmarks are not due.
 git checkout -q -B main main

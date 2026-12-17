@@ -150,12 +150,18 @@ def test_workspace_and_candidate_modes() -> None:
     assert "if [ -d /tmp/skc-backend-checks/runs ]; then" in br["command"]
     assert "trap _bk_on_exit EXIT" in br["command"]
 
+    stage0 = gp.build_job_step("stage0", candidate=True, image=img)
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in stage0["artifact_paths"]
+    assert "bin/ci_stage0_build.sh" in stage0["command"]
+    assert "tar -czf" in stage0["command"]
+
     skdb_plain = gp.build_job_step("skdb", candidate=False, image=img)
     assert "depends_on" not in skdb_plain
     assert gp.CANDIDATE_INSTALL_CMD not in skdb_plain["command"]
 
     skdb_cand = gp.build_job_step("skdb", candidate=True, image=img)
-    assert skdb_cand["depends_on"] == ["compiler"]
+    assert skdb_cand["depends_on"] == ["stage0"]
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in skdb_cand["command"]
     assert gp.CANDIDATE_INSTALL_CMD in skdb_cand["command"]
 
     ts_js = gp.build_job_step("tree-sitter-skip", candidate=False, image=img)
@@ -209,7 +215,8 @@ def test_package_steps_and_skargo_override() -> None:
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img
     )
-    assert semver["depends_on"] == ["compiler"]
+    assert semver["depends_on"] == ["stage0"]
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in semver["command"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
     assert "--jobs 4 --junit-dir test-results" in semver["command"]
 

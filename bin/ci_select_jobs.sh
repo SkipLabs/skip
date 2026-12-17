@@ -251,16 +251,17 @@ fi
 # the prelude runtime. When this diff changes those inputs, jobs that compile
 # with the image's toolchain would still test the previously published one, so
 # a broken bootstrap or runtime only shows up after the next publish (#1602).
-# Instead, run every job that compiles Skip code, have each wait for `compiler`,
-# and install the stage0 it built. Marking the prelude changed reaches all of
-# them: every package depends on it, and it routes to the skdb and skipruntime
-# job sets below. check-ts and check-examples don't use the Skip toolchain and
-# are unaffected.
+# Instead, run every job that compiles Skip code, have each wait for the fast
+# `stage0` job (decoupled from the slower stage1 `compiler` build), and install
+# the stage0 it built. Marking the prelude changed reaches all of them: every
+# package depends on it, and it routes to the skdb and skipruntime job sets
+# below. check-ts and check-examples don't use the Skip toolchain and are
+# unaffected.
 candidate=false
 if ! changed skiplang/compiler/bootstrap skiplang/compiler/Makefile \
      skiplang/prelude/runtime ':^skiplang/prelude/runtime/tests' \
      skiplang/prelude/Makefile skiplang/prelude/libbacktrace \
-     bin/ci_install_candidate_toolchain.sh; then
+     bin/ci_install_candidate_toolchain.sh bin/ci_stage0_build.sh; then
   candidate=true
   SK_CHANGED[skiplang/compiler]=true
   SK_LIB_CHANGED[skiplang/compiler]=true
@@ -530,6 +531,7 @@ for dir in "${sorted_dirs[@]}"; do
   fi
 done
 
+$candidate && echo "JOB stage0"
 ${COMPILER_JOBS[compiler]} && echo "JOB compiler"
 ${COMPILER_JOBS[compiler-tests]} && echo "JOB compiler-tests"
 ${COMPILER_JOBS[backend-regressions]} && echo "JOB backend-regressions"
