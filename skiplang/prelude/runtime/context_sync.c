@@ -11,9 +11,10 @@
 #ifdef SKIP64
 #include <stdlib.h>
 
-__attribute__((weak)) Context SKIP_resolve_context(
-    uint64_t txTime, Context context, Context obj, char* synchronizer,
-    char* lockedF) {
+__attribute__((weak)) Context SKIP_resolve_context(uint64_t txTime,
+                                                   Context context, Context obj,
+                                                   char* synchronizer,
+                                                   char* lockedF) {
   (void)txTime;
   (void)context;
   (void)obj;

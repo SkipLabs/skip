@@ -878,7 +878,12 @@ private fun runInner(
       ctx.!debugMode = debugStore;
       linkCfgDir = ensureLinkGraph(ctx);
       stamps = config.static_libraries.map(p ->
-        (p, if (FileSystem.exists(p)) FileSystem.getLastModificationTime(p) else -1)
+        (
+          p,
+          if (FileSystem.exists(p)) FileSystem.getLastModificationTime(p) else {
+            -1
+          },
+        )
       );
       prevOpt = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
       prevRev = prevOpt.map(p -> p.forceRev).default(0);

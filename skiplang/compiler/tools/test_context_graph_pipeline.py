@@ -22,7 +22,6 @@ import subprocess
 import tempfile
 import unittest
 
-
 STAGE_RE = re.compile(
     r"^\[cg\] stage=(?P<id>\S+) executed=(?P<exec>true|false) "
     r"cloned=(?P<cloned>true|false) rebased=(?P<rebased>true|false) "
@@ -60,9 +59,7 @@ def find_stage(stages, prefix):
 )
 class ContextGraphPipelineTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(
-            prefix="skip-cg-pipeline-"
-        )
+        self.temporary = tempfile.TemporaryDirectory(prefix="skip-cg-pipeline-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
@@ -436,7 +433,7 @@ symbol = "res_msg_bin"
     def test_single_state_db_error_rollback_and_check_mode(self):
         src = self.write(
             "err_app.sk",
-            "fun main(): void { print_string(\"good\") }\n",
+            'fun main(): void { print_string("good") }\n',
         )
         out_bin = self.root / "target" / "err_app"
         args = [
@@ -463,7 +460,7 @@ symbol = "res_msg_bin"
         # Type error rolls back cleanly too.
         self.write(
             "err_app.sk",
-            "fun main(): void { x: Int = \"not-an-int\"; print_string(`${x}`) }\n",
+            'fun main(): void { x: Int = "not-an-int"; print_string(`${x}`) }\n',
         )
         bad2 = self.run_skc(args, expect_ok=False)
         self.assertIn("err_app.sk", bad2.stderr)
@@ -472,7 +469,7 @@ symbol = "res_msg_bin"
         # Recovery + --check reuse the healthy state.db.
         self.write(
             "err_app.sk",
-            "fun main(): void { print_string(\"recovered\") }\n",
+            'fun main(): void { print_string("recovered") }\n',
         )
         self.run_skc(["--state-db", str(self.db), "--check", str(src)])
         res_ok = self.run_skc(args)
