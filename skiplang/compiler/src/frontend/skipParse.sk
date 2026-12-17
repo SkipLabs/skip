@@ -306,6 +306,12 @@ fun writeDeclarativeModules(
     // Keep per-module env hermetic: only declared module env vars + SKC_VERSION
     // (never persist arbitrary host process secrets from Environ.vars()).
     modEnv = mod.envVars.clone();
+    if (!modEnv.containsKey("SKC_SRC_HASH")) {
+      modEnv.set("SKC_SRC_HASH", "unknown")
+    };
+    if (!modEnv.containsKey("GIT_COMMIT_HASH")) {
+      modEnv.set("GIT_COMMIT_HASH", "unknown")
+    };
     modEnv.set("SKC_VERSION", kSkcVersion);
     updatePackageEnv(
       context,
