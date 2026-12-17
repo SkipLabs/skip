@@ -582,6 +582,9 @@ void sk_free_size(void* ptr, size_t /* size */) {
 
 void SKIP_check_memory() {
 #ifdef MEMORY_CHECK
+#ifdef SKIP64
+  SKIP_Obstack_trim_pool();
+#endif
   size_t capacity = 1 << sk_malloc_table->bitcapacity;
   size_t i;
 
