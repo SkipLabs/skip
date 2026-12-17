@@ -559,14 +559,16 @@ mutable class BuildRunner(
       };
       skc.args(Array["--plan", plan_path]);
 
+      has_llvm_units = pkgs.any(p -> !p.manifest.build.llvm_units.isEmpty());
+      use_state_db = supports_state_db && !has_llvm_units;
       state_db_opt: ?String = if (!one_shot) {
-        db = if (supports_state_db) {
+        db = if (use_state_db) {
           this.create_dir(this.bctx.target_dir);
           Path.join(this.bctx.target_dir, "state.db")
         } else {
           Path.join(layout.dest, `state-${target_tag}.db`)
         };
-        if (supports_state_db) {
+        if (use_state_db) {
           skc.args(Array["--state-db", db])
         } else {
           skc.args(Array[if (FileSystem.exists(db)) "--data" else "--init", db])
@@ -615,7 +617,7 @@ mutable class BuildRunner(
           p.exitcode() == kSkcErrorMappingVersion &&
           FileSystem.exists(state_db)
         ) {
-          if (supports_state_db) {
+          if (use_state_db) {
             // Do not auto-delete the shared `target/state.db` without an
             // exclusive cross-process lease: another concurrent `skc`/`skargo`
             // process may be actively using it, and unlinking it would also

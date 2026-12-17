@@ -173,6 +173,11 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
       }
     };
     prepared = BuildRunner.preparePlan(plan, opts);
+    if (!plan.llvmUnits.isEmpty()) {
+      throw SkipError.CompileFailureException{
+        message => "--state-db does not yet support [[llvm]] units; use --init/--data or --one-shot\n",
+      }
+    };
     hasExtern = !plan.externSteps.isEmpty();
     hasC = !plan.cUnits.isEmpty();
     hasRes =
