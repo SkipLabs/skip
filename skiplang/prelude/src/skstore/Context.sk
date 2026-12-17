@@ -2644,6 +2644,21 @@ mutable class Context private {
     }
   }
 
+  mutable fun leaveUnwind(arrow: ArrowKey): void {
+    cur = this.arrowStack;
+    loop {
+      cur match {
+      | List.Nil() -> break void
+      | List.Cons(arr, rl) ->
+        if (arr.i0 == arrow) {
+          this.!arrowStack = rl;
+          break void
+        };
+        !cur = rl
+      }
+    }
+  }
+
   readonly fun currentEagerMapperInfo(): MInfo {
     arrow = this.currentArrow().fromSome();
     parent = this.unsafeGetDir(arrow.parentName).typed();
@@ -4303,6 +4318,14 @@ mutable class Context private {
     false
   }
 
+  readonly fun hasDeletedDirAfter(dirName: DirName, since: Tick): Bool {
+    if (this.unsafeMaybeGetDir(dirName).isSome()) return false;
+    for (tick => names in this.deletedDirs) {
+      if (tick >= since && names.contains(dirName)) return true
+    };
+    false
+  }
+
   private mutable fun recordDeletedDir(dirName: DirName): void {
     cur = this.deletedDirs.maybeGet(this.tick).default(SortedSet[]);
     this.!deletedDirs = this.deletedDirs.set(this.tick, cur.set(dirName));
@@ -5194,21 +5217,15 @@ untracked fun ensureNamedContext(
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.maybeGetNamed(name).isSome()) {
-      gUnsafeFree(c);
-      gGlobalUnlock();
       false
     } else {
       new_contexts = c.withNamed(name, context);
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
-    contexts.each(c -> gUnsafeFree(c));
+  } finally {
     gGlobalUnlock();
-    throw exn
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -5225,27 +5242,29 @@ untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.has(Some(name))) {
-      gUnsafeFree(c);
-      gGlobalUnlock();
       false
     } else {
       mainCtx = c.get(None());
       tick = mainCtx.getTick();
+      forked = mainCtx.mclone();
       new_contexts = c;
       !new_contexts.forks = c.forks.set(
         name,
-        Fork(mainCtx.mclone().clone(), tick, tick, None()),
+        Fork(
+          forked.clone(),
+          tick,
+          tick,
+          None(),
+          Queue[],
+          Some(forked.forkMetaBaseline()),
+        ),
       );
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
-    contexts.each(c -> gUnsafeFree(c));
+  } finally {
     gGlobalUnlock();
-    throw exn
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -5271,39 +5290,42 @@ untracked fun acquireContextSnapshot(
   isSync: Bool = false,
 ): ContextSnapshot {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.has(from)) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (!c.has(from)) {
+      invariant_violation(`Source context '${from}' doesn't exist.`)
+    };
+    if (c.snapshots.containsKey(name)) {
+      invariant_violation(`ContextSnapshot '${name}' is already active.`)
+    };
+    (new_contexts, snap) = c.withSnapshot(name, from);
+    sync = UInt32::truncate(if (isSync) 1 else 0);
+    gContextsReplaceNoLock(new_contexts, sync);
+    snap
+  } finally {
     gGlobalUnlock();
-    invariant_violation(`Source context '${from}' doesn't exist.`)
-  };
-  if (contexts.snapshots.containsKey(name)) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`ContextSnapshot '${name}' is already active.`)
-  };
-  (new_contexts, snap) = contexts.withSnapshot(name, from);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
-  snap
+    contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
 untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.snapshots.containsKey(name)) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.snapshots.containsKey(name)) {
+      new_contexts = c.withoutSnapshot(name);
+      sync = UInt32::truncate(if (isSync) 1 else 0);
+      gContextsReplaceNoLock(new_contexts, sync);
+    }
+  } finally {
     gGlobalUnlock();
-    return void
-  };
-  new_contexts = contexts.withoutSnapshot(name);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
@@ -5323,11 +5345,15 @@ untracked fun withContextSnapshot<T>(
 @allow_tracked_call
 untracked fun getMinActiveTick(): Tick {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  minTick = contexts.minActiveTick();
-  gUnsafeFree(contexts);
-  gGlobalUnlock();
-  minTick
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    c.minActiveTick()
+  } finally {
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 const kDefaultRunNamedContextMaxRetries: Int = 64;
@@ -5431,8 +5457,6 @@ untracked fun registerNamedContextsChecked(
     | None() -> false
     };
     if (namedConflict || sysConflict) {
-      gGlobalUnlock();
-      gUnsafeFree(c);
       false
     } else {
       new_contexts = c;
@@ -5449,15 +5473,11 @@ untracked fun registerNamedContextsChecked(
         !new_contexts = new_contexts.withSystem(name, ctx)
       };
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
   }
 }
 
@@ -5529,14 +5549,10 @@ untracked fun registerNamedContexts(
       !new_contexts = new_contexts.withNamed(name, ctx)
     };
     gContextsReplaceNoLock(new_contexts, sync);
-    gGlobalUnlock();
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
-  };
-  contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
@@ -5788,6 +5804,15 @@ private fun runWithGcStateIntern<T: frozen>(
   state = initState;
   stateSaved = newObstack();
   loop {
+    if (!contexts.has(fork)) {
+      exn = KeyNotFound();
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      gGlobalUnlock();
+      gUnsafeFree(contexts);
+      onError(cexn);
+      return contexts
+    };
     context = contexts.get(fork);
     startTick = context.getTick();
     stepStart = if (profile) Time.time_ns() else 0;
@@ -5903,6 +5928,15 @@ private fun runWithGcStateIntern<T: frozen>(
     };
     if (profile) {
       print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
+    };
+    if (!contexts.has(fork)) {
+      exn = KeyNotFound();
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      gGlobalUnlock();
+      gUnsafeFree(contexts);
+      onError(cexn);
+      return contexts
     };
     !globals = contexts.get(fork).globals;
   }
@@ -6465,39 +6499,40 @@ fun forkNoGc(
   settings: ForkSettings = ForkSettings(),
 ): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (contexts.has(Some(name))) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.has(Some(name))) {
+      invariant_violation(`Fork with name '${name}' already exists.`)
+    };
+    if (!c.has(from)) {
+      invariant_violation(`Fork with name '${from}' doesn't exist.`)
+    };
+    context = c.get(from);
+    forked = context.mclone();
+    forked.filterSubscriptions(context, settings.subscriptionsFilter);
+    forked.filterPersistents(context, settings.persistentsFilter);
+    forked.filterGlobals(context, settings.globalsFilter);
+    tick = context.getTick();
+    new_contexts = c;
+    !new_contexts.forks = c.forks.set(
+      name,
+      Fork(
+        forked.clone(),
+        tick,
+        tick,
+        from,
+        Queue[],
+        Some(forked.forkMetaBaseline()),
+      ),
+    );
+    sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+    gContextsReplaceNoLock(new_contexts, sync);
+  } finally {
     gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' already exists.`)
-  };
-  if (!contexts.has(from)) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`Fork with name '${from}' doesn't exist.`)
-  };
-  context = contexts.get(from);
-  forked = context.mclone();
-  forked.filterSubscriptions(context, settings.subscriptionsFilter);
-  forked.filterPersistents(context, settings.persistentsFilter);
-  forked.filterGlobals(context, settings.globalsFilter);
-  tick = context.getTick();
-  new_contexts = contexts;
-  !new_contexts.forks = contexts.forks.set(
-    name,
-    Fork(
-      forked.clone(),
-      tick,
-      tick,
-      from,
-      Queue[],
-      Some(forked.forkMetaBaseline()),
-    ),
-  );
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 open base class ForkSynchronizer {
@@ -6552,6 +6587,7 @@ class DefaultForkSynchronizer(
     merged = originClean.mclone();
     recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
     deletedMapperDirs = mutable Vector<DirName>[];
+    changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
@@ -6559,15 +6595,23 @@ class DefaultForkSynchronizer(
         // (`creator is Some _`) are recorded and verified absent after
         // `merged.update()`; top-level / lazy dir deletions cannot be replayed.
         origin.unsafeMaybeGetDir(dirName) match {
-        | None() -> void
+        | None() ->
+          if (
+            origin.hasDeletedDirAfter(dirName, since) &&
+            !fork.postponables.isEmpty()
+          ) {
+            return Failure(ConcurrentFork())
+          }
         | Some(EagerDir{creator => Some _}) -> deletedMapperDirs.push(dirName)
         | Some(_) -> return Failure(ConcurrentFork())
         }
-      | Some(LazyDir _) ->
+      | Some(forkLazy @ LazyDir _) ->
         // Existing LazyDirs only hold recomputable cache entries; newly
-        // created LazyDirs in the fork cannot be replayed by input-only sync.
+        // created or redefined LazyDirs in the fork cannot be replayed by
+        // input-only sync.
         origin.unsafeMaybeGetDir(dirName) match {
-        | Some(LazyDir _) -> void
+        | Some(origLazy @ LazyDir _) if (forkLazy.sameDefinition(origLazy)) ->
+          void
         | _ -> return Failure(ConcurrentFork())
         }
       | Some(forkDir @ EagerDir _) if (!forkDir.input) ->
@@ -6576,10 +6620,34 @@ class DefaultForkSynchronizer(
         // are recomputed by `merged.update()`.
         if (forkDir.created >= since && forkDir.creator is None()) {
           return Failure(ConcurrentFork())
+        };
+        // Record FeedDir::bind / FeedDir::unbind differences on existing
+        // derived dirs; verify after `merged.update()` so mapper-driven
+        // feed rebinds succeed while direct user mutations are rejected.
+        origin.unsafeMaybeGetEagerDir(dirName) match {
+        | Some(origDir) ->
+          if (forkDir.feeds != origDir.feeds) {
+            changedDerivedFeeds.push((dirName, forkDir.feeds))
+          }
+        | None() -> void
         }
       | Some(forkDir @ EagerDir _) ->
         (forkReset, forkKeys) = forkDir.inputChangesAfter(since, false);
         if (forkReset) {
+          return Failure(ConcurrentFork())
+        };
+        hasFeedConflict =
+          forkDir.creator is None() &&
+          forkDir.feeds.any(feedName ->
+            merged.maybeGetFeedDir(feedName).isSome() &&
+              (fork.context.maybeGetFeedDir(feedName).maybe(false, f ->
+                f.created >= since
+              ) ||
+                merged.unsafeMaybeGetEagerDir(dirName).maybe(true, d ->
+                  !d.feeds.contains(feedName)
+                ))
+          );
+        if (hasFeedConflict) {
           return Failure(ConcurrentFork())
         };
         hasNewFeed = forkDir.feeds.any(feedName ->
@@ -6592,7 +6660,10 @@ class DefaultForkSynchronizer(
         (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
         | None() ->
           // Never resurrect a pre-existing input dir that origin deleted after `since`.
-          if (forkDir.created < since || origin.hasDeletedDir(dirName)) {
+          if (
+            forkDir.created < since ||
+            origin.hasDeletedDirAfter(dirName, since)
+          ) {
             return Failure(ConcurrentFork())
           };
           time = merged.timeStamp();
@@ -6616,6 +6687,20 @@ class DefaultForkSynchronizer(
           // concurrently created input dir still rejects with ConcurrentFork().
           if (!d.input || d.created >= since || forkDir.created >= since) {
             return Failure(ConcurrentFork())
+          };
+          // Reject direct FeedDir::unbind of a pre-existing feed on top-level
+          // input dirs (mapper-owned dirs are reconciled by `merged.update()`).
+          if (d.creator is None()) {
+            for (feedName in d.feeds) {
+              if (
+                !forkDir.feeds.contains(feedName) &&
+                origin.maybeGetFeedDir(feedName).maybe(false, f ->
+                  f.created < since
+                )
+              ) {
+                return Failure(ConcurrentFork())
+              }
+            }
           };
           if (forkKeys.isEmpty() && !hasNewFeed) continue;
           (originReset, originKeys) = d.inputChangesAfter(since, false);
@@ -6706,6 +6791,27 @@ class DefaultForkSynchronizer(
         return Failure(ConcurrentFork())
       }
     };
+    for ((dirName, forkFeeds) in changedDerivedFeeds) {
+      merged.unsafeMaybeGetEagerDir(dirName) match {
+      | None() -> return Failure(ConcurrentFork())
+      | Some(mergedDir) ->
+        for (feedName in forkFeeds) {
+          if (!mergedDir.feeds.contains(feedName)) {
+            return Failure(ConcurrentFork())
+          }
+        };
+        for (feedName in mergedDir.feeds) {
+          if (
+            !forkFeeds.contains(feedName) &&
+            origin.maybeGetFeedDir(feedName).maybe(false, f ->
+              f.created < since
+            )
+          ) {
+            return Failure(ConcurrentFork())
+          }
+        }
+      }
+    };
     (mergedSnap, newMergedPostponables) = merged
       .clone()
       .clearForkPostponables();
@@ -6755,42 +6861,31 @@ fun synchronizeForkNoGc(
   isSync: Bool = false,
 ): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  freed = false;
-  unlocked = false;
+  contexts: ?Contexts = None();
   try {
-    if (!contexts.has(Some(name))) {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (!c.has(Some(name))) {
       invariant_violation(`Fork with name '${name}' doesn't exist.`)
     };
-    fork = contexts.forks[name];
-    if (!contexts.has(fork.fork)) {
+    fork = c.forks[name];
+    if (!c.has(fork.fork)) {
       invariant_violation(`Source of '${name}' fork doesn't exist.`)
     };
-    origin = contexts.get(fork.fork);
+    origin = c.get(fork.fork);
     tick = origin.getTick();
-    if (fork.update == tick) {
-      gUnsafeFree(contexts);
-      !freed = true;
-      gGlobalUnlock();
-      !unlocked = true
-    } else {
+    if (fork.update != tick) {
       synchronizer.sync(origin, fork) match {
       | Success(synchronized) ->
-        new_contexts = contexts.update(name, synchronized, tick);
-        gUnsafeFree(contexts);
-        !freed = true;
+        new_contexts = c.update(name, synchronized, tick);
         sync = UInt32::truncate(if (isSync) 1 else 0);
-        gContextsReplaceNoLock(new_contexts, sync);
-        gGlobalUnlock();
-        !unlocked = true
+        gContextsReplaceNoLock(new_contexts, sync)
       | Failure(ex) -> throw ex
       }
     }
-  } catch {
-  | ex ->
-    if (!freed) gUnsafeFree(contexts);
-    if (!unlocked) gGlobalUnlock();
-    throw ex
+  } finally {
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -6806,22 +6901,22 @@ fun mergeForkNoGc(
   synchronizer: ?ForkSynchronizer = None(),
 ): void {
   SKStore.gGlobalLock();
-  contexts = SKStore.gContextsGetNoLock();
-  freed = false;
-  unlocked = false;
+  contexts: ?Contexts = None();
   (mergedContexts, actions, start, forkTarget) = try {
-    if (!contexts.has(Some(name))) {
+    c = SKStore.gContextsGetNoLock();
+    !contexts = Some(c);
+    if (!c.has(Some(name))) {
       invariant_violation(`Fork with name '${name}' doesn't exist.`)
     };
-    fork = contexts.forks[name];
-    if (!contexts.has(fork.fork)) {
+    fork = c.forks[name];
+    if (!c.has(fork.fork)) {
       invariant_violation(`Source of '${name}' fork doesn't exist.`)
     };
     invariant(
       fork.update >= fork.from,
       "Fork update tick cannot precede fork.from",
     );
-    origin = contexts.get(fork.fork);
+    origin = c.get(fork.fork);
     start = origin.getTick();
     result = if (start == fork.update) {
       Success(fork.context)
@@ -6837,22 +6932,16 @@ fun mergeForkNoGc(
       new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
       new_context.filterPersistents(origin, settings.persistentsFilter);
       new_context.filterGlobals(origin, settings.globalsFilter);
-      new = contexts.check(fork.fork, new_context.clone(), fork.postponables);
+      new = c.check(fork.fork, new_context.clone(), fork.postponables);
       !new.contexts = new.contexts.remove(name);
-      SKStore.gUnsafeFree(contexts);
-      !freed = true;
       sync = UInt32::truncate(if (settings.isSync) 1 else 0);
       SKStore.gContextsReplaceNoLock(new.contexts, sync);
-      SKStore.gGlobalUnlock();
-      !unlocked = true;
       (new.contexts, new.actions, start, fork.fork)
     | Failure(ex) -> throw ex
     }
-  } catch {
-  | ex ->
-    if (!freed) SKStore.gUnsafeFree(contexts);
-    if (!unlocked) SKStore.gGlobalUnlock();
-    throw ex
+  } finally {
+    SKStore.gGlobalUnlock();
+    contexts.each(SKStore.gUnsafeFree);
   };
   mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
   actions.each(fn -> fn())
@@ -6860,19 +6949,23 @@ fun mergeForkNoGc(
 
 fun removeForkNoGc(name: String, isSync: Bool = false): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.has(Some(name))) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  todo = try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (!c.has(Some(name))) {
+      invariant_violation(`Fork with name '${name}' doesn't exist.`)
+    };
+    fork = c.forks[name];
+    actions = fork.context.rollback(fork.from);
+    new_contexts = c.remove(name);
+    sync = UInt32::truncate(if (isSync) 1 else 0);
+    gContextsReplaceNoLock(new_contexts, sync);
+    actions
+  } finally {
     gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' doesn't exist.`)
+    contexts.each(gUnsafeFree);
   };
-  fork = contexts.forks[name];
-  todo = fork.context.rollback(fork.from);
-  new_contexts = contexts.remove(name);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
   todo.each(fn -> fn())
 }
 
@@ -7052,6 +7145,7 @@ fun runForked<T: frozen>(
     );
     Success(
       (
+        originSnap,
         startTick,
         startMutationSeq,
         cleanForkSnap,
@@ -7064,6 +7158,7 @@ fun runForked<T: frozen>(
   | exn -> Failure(exn)
   };
   (
+    originSnap,
     startTick,
     startMutationSeq,
     cleanForkSnap,
@@ -7086,7 +7181,8 @@ fun runForked<T: frozen>(
     latestTick = latestOrigin.getTick();
     syncResult = if (
       latestTick == startTick &&
-      latestOrigin.getMutationSeq() == startMutationSeq
+      latestOrigin.getMutationSeq() == startMutationSeq &&
+      Runtime.phys_eq(latestOrigin, originSnap)
     ) {
       Success(cleanForkSnap)
     } else {

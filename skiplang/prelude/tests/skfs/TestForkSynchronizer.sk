@@ -1549,4 +1549,220 @@ fun testRunWithGcStateContinueAcrossSteps(): void {
   });
 }
 
+@test
+fun testDefaultForkSynchronizerAllowsRecreatingPreForkDeletedDir(): void {
+  // If a directory was deleted BEFORE the fork was created (`tick < since`),
+  // origin's historical `deletedDirs` entry must not block the fork from
+  // creating a fresh input dir at that path.
+  ctx = SKStore.Context::mcreate{};
+  dirName = SKStore.DirName::create("/pre_fork_deleted/");
+  d0 = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  ctx.update();
+  ctx.removeDir(dirName);
+  ctx.!newDirs = SortedSet[];
+  ctx.update();
+  _ = d0;
+
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Origin advances on an unrelated dir.
+  origin = baseSnap.mclone();
+  other = origin.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/other_origin_dir/"),
+  );
+  other.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  origin.update();
+
+  // Fork creates a brand-new input dir at `dirName` (deleted before `baseTick`).
+  forkCtx = baseSnap.mclone();
+  recreated = forkCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirName,
+    Array[(SKStore.IID(2), SKStore.IntFile(42))],
+  );
+  forkCtx.update();
+
+  res = SKStore.DefaultForkSynchronizer().sync(
+    origin.clone(),
+    SKStore.Fork(forkCtx.clone(), baseTick, baseTick),
+  );
+  T.expectTrue(res is Success _);
+  merged = res.fromSuccess().mclone();
+  T.expectEq(recreated.get(merged, SKStore.IID(2)).value, 42)
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsRedefinedLazyDir(): void {
+  ctx = SKStore.Context::mcreate{};
+  lazyName = SKStore.DirName::create("/lazy_redef/");
+  _ = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    lazyName,
+    (_c, _d, k) ~> Array[SKStore.IntFile(k.value)],
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  origin = baseSnap.mclone();
+  _ = origin.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lazy_redef_origin_tick/"),
+  );
+  origin.update();
+
+  // Fork replaces the LazyDir with a different compute function.
+  forkCtx = baseSnap.mclone();
+  _ = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    forkCtx,
+    lazyName,
+    (_c, _d, k) ~> Array[SKStore.IntFile(k.value * 99)],
+  );
+  forkCtx.update();
+
+  res = SKStore.DefaultForkSynchronizer().sync(
+    origin.clone(),
+    SKStore.Fork(forkCtx.clone(), baseTick, baseTick),
+  );
+  T.expectTrue(res is Failure(SKStore.ConcurrentFork _))
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsConcurrentDeleteWithPostponable(): void {
+  // When both origin and fork concurrently delete the same pre-existing dir
+  // with an `optOnDelete` callback, merging must reject with ConcurrentFork()
+  // instead of executing `optOnDelete` twice.
+  ctx = SKStore.Context::mcreate{};
+  dirName = SKStore.DirName::create("/conc_del_postponable/");
+  logPath = "/tmp/skstore_conc_del_unused.log";
+  _ = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    false,
+    None(),
+    Some(SyncTestPostponable("del", logPath, ctx.getTick())),
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Origin deletes the dir (and runs/consumes its postponable on commit).
+  origin = baseSnap.mclone();
+  origin.removeDir(dirName);
+  origin.update();
+  (originSnap, _) = origin.clone().clearForkPostponables();
+
+  // Fork also deletes the same dir, holding its own FPostponable.
+  forkCtx = baseSnap.mclone();
+  forkCtx.removeDir(dirName);
+  forkCtx.update();
+  (forkSnap, forkPostponables) = forkCtx.clone().clearForkPostponables();
+
+  res = SKStore.DefaultForkSynchronizer().sync(
+    originSnap,
+    SKStore.Fork(forkSnap, baseTick, baseTick, None(), forkPostponables),
+  );
+  T.expectTrue(res is Failure(SKStore.ConcurrentFork _))
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsFeedBindOnDerivedDir(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  inName = SKStore.DirName::create("/fs_feed_derived_in/");
+  outName = SKStore.DirName::create("/fs_feed_derived_out/");
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inName,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  _ = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    outName,
+    (_ctx, writer, k, it) ~> writer.set(k, it.first),
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  origin.update();
+  originSnap = origin.clone();
+
+  forkCtx = baseSnap.mclone();
+  SKStore.FeedDir::bind(
+    forkCtx,
+    SKStore.DirName::create("/fs_feed_derived_f/"),
+    outName,
+  );
+  forkCtx.update();
+  forkSnap = forkCtx.clone();
+
+  res = SKStore.DefaultForkSynchronizer().sync(
+    originSnap,
+    SKStore.Fork(forkSnap, baseTick, baseTick, None()),
+  );
+  T.expectTrue(res is Failure(SKStore.ConcurrentFork _))
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsConflictingFeedBindAndUnbind(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  dirA = SKStore.DirName::create("/fs_feed_conflict_a/");
+  dirB = SKStore.DirName::create("/fs_feed_conflict_b/");
+  preFeed = SKStore.DirName::create("/fs_feed_pre/");
+  sharedFeed = SKStore.DirName::create("/fs_feed_shared/");
+  hA = ctx.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, dirA);
+  _ = ctx.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, dirB);
+  SKStore.FeedDir::bind(ctx, preFeed, dirA);
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Case 1: both origin and fork concurrently bind `sharedFeed`.
+  origin1 = baseSnap.mclone();
+  SKStore.FeedDir::bind(origin1, sharedFeed, dirA);
+  origin1.update();
+  fork1 = baseSnap.mclone();
+  SKStore.FeedDir::bind(fork1, sharedFeed, dirB);
+  fork1.update();
+  res1 = SKStore.DefaultForkSynchronizer().sync(
+    origin1.clone(),
+    SKStore.Fork(fork1.clone(), baseTick, baseTick, None()),
+  );
+  T.expectTrue(res1 is Failure(SKStore.ConcurrentFork _));
+
+  // Case 2: fork unbinds `preFeed` while origin writes to `dirA`.
+  origin2 = baseSnap.mclone();
+  hA.writeArray(origin2, SKStore.IID(1), Array[SKStore.IntFile(99)]);
+  origin2.update();
+  fork2 = baseSnap.mclone();
+  SKStore.FeedDir::unbind(fork2, preFeed);
+  fork2.update();
+  res2 = SKStore.DefaultForkSynchronizer().sync(
+    origin2.clone(),
+    SKStore.Fork(fork2.clone(), baseTick, baseTick, None()),
+  );
+  T.expectTrue(res2 is Failure(SKStore.ConcurrentFork _))
+}
+
 module end;

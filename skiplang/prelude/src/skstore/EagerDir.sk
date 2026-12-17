@@ -2770,6 +2770,7 @@ base class EagerDir protected {
             ctx.!newDirs = SortedSet<DirName>[]
           };
           writer = mutable Writer{};
+          leftPure = false;
           if (isPureMapper) {
             ctx.enterPureMapper()
           };
@@ -2777,6 +2778,7 @@ base class EagerDir protected {
             p0.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
             if (isPureMapper) {
               ctx.leavePureMapper();
+              !leftPure = true;
               invariant(
                 native_eq(ctx.newDirs, savedNewDirs) == 0,
                 "Pure mapper must not create subdirectories",
@@ -2788,9 +2790,10 @@ base class EagerDir protected {
             }
           } catch {
           | exn ->
-            if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
+            if (isPureMapper && !leftPure) ctx.leavePureMapper();
             ctx.!reads = readsCopy;
             ctx.!newDirs = savedNewDirs;
+            ctx.leaveUnwind(arrow);
             throw exn
           };
           optNd: ?SortedSet<DirName> = if (isPureMapper) {
@@ -2862,6 +2865,7 @@ base class EagerDir protected {
           | exn ->
             ctx.!reads = readsCopy;
             ctx.!newDirs = savedNewDirs;
+            ctx.leaveUnwind(arrow);
             throw exn
           };
           optNd: ?SortedSet<DirName> = if (hasTrackedMapper) {

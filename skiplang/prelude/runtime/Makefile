@@ -71,7 +71,7 @@ libskip_runtime64.bc: $(BCFILES64)
 
 libskip_runtime64_c_lto.o: libskip_runtime64.bc
 	opt $(PRELTO_OPT_FLAG) $< -o libskip_runtime64.opt.bc
-	clang $(CC64FLAGS) -Wno-override-module -Wno-unused-command-line-argument -ffunction-sections -fdata-sections -mllvm -trap-unreachable -mllvm -no-trap-after-noreturn -c libskip_runtime64.opt.bc -o $@
+	clang $(CC64FLAGS) -fno-lto -Wno-override-module -Wno-unused-command-line-argument -ffunction-sections -fdata-sections -mllvm -trap-unreachable -mllvm -no-trap-after-noreturn -c libskip_runtime64.opt.bc -o $@
 
 memory.bc memory.bc64: alloc_size_classes.h
 palloc.o palloc.bc64: alloc_size_classes.h rapidhash.h

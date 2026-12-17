@@ -1320,7 +1320,7 @@ mutable class GraphContext private (
     this.claimPrimary(dirName);
     this.recordDir(dirName);
     this.dropIfEager(dirName);
-    dir = TLazyDir::createFor(
+    _ = TLazyDir::createFor(
       this.ctx,
       dirName,
       PureLazyCompute(f, keyType, fileType),
@@ -1328,7 +1328,7 @@ mutable class GraphContext private (
       false,
       storage,
     );
-    LHandle(keyType, fileType, dir.getDirName())
+    LHandle(keyType, fileType, dirName)
   }
 
   mutable fun memo<K: Key, V: File>(
@@ -1343,7 +1343,7 @@ mutable class GraphContext private (
     this.claimPrimary(dirName);
     this.recordDir(dirName);
     this.dropIfEager(dirName);
-    dir = TLazyDir::createFor(
+    _ = TLazyDir::createFor(
       this.ctx,
       dirName,
       PureMemoCompute(f, keyType, fileType),
@@ -1351,7 +1351,7 @@ mutable class GraphContext private (
       true,
       storage,
     );
-    MHandle(keyType, fileType, dir.getDirName())
+    MHandle(keyType, fileType, dirName)
   }
 
   // Checks whether all `dirs` already exist on `this.ctx` and their derived

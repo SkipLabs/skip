@@ -68,13 +68,14 @@ __attribute__((noreturn)) void SKIP_unreachableMethodCall(const char* msg,
                                                           void* obj) {
   (void)obj;
   const char* s = msg != NULL ? msg : "";
-  SKIP_throw_UnreachableMethodCall(sk_string_create(s, sk_cstrlen(s)));
+  SKIP_throw_UnreachableMethodCall(sk_string_create_pinned(s, sk_cstrlen(s)));
 }
 
 __attribute__((noreturn)) void SKIP_unreachableWithExplanation(
     const char* explanation) {
   const char* s = explanation != NULL ? explanation : "";
-  SKIP_throw_UnreachableWithExplanation(sk_string_create(s, sk_cstrlen(s)));
+  SKIP_throw_UnreachableWithExplanation(
+      sk_string_create_pinned(s, sk_cstrlen(s)));
 }
 
 void SKIP_Obstack_vectorUnsafeSet(char** arr, char* x) {
@@ -128,6 +129,7 @@ void SKIP_contexts_replace_unsafe(Contexts new_contexts, uint32_t sync) {
   sk_free_root(contexts);
   // free global reference
   sk_free_root(contexts);
+  sk_free_external_pointers();
 }
 
 void SKIP_unsafe_contexts_incr_ref_count(Contexts obj) {
@@ -612,7 +614,7 @@ char* SKIP_canonical_blake3(char* root) {
 
   uint8_t digest[32];
   sk_blake3_stream_finalize256(&root_st, digest);
-  static const char hex_chars[16] = "0123456789abcdef";
+  static const char hex_chars[] = "0123456789abcdef";
   char hex[64];
   for (size_t i = 0; i < 32; i++) {
     hex[2 * i] = hex_chars[(digest[i] >> 4) & 0xF];

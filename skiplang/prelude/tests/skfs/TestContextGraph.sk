@@ -1647,4 +1647,220 @@ fun testContextGraphCloneInputWriterReopenAndRemoveReadd(): void {
   }
 }
 
+@test
+fun testContextGraphDetectsCycleBeforeExecutingUpstreamStages(): void {
+  logPath = `/tmp/skstore_cg_cycle_check_${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  cg = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  cg.addStage{
+    id => "root",
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      FileSystem.writeTextFile(logPath, "executed");
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_root_in/"),
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    }),
+  };
+  cg.addStage{
+    id => "a",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "root",
+        sourceDir => SKStore.DirName::create("/cg_root_in/"),
+        mountName => SKStore.DirName::create("/cg_a_from_root/"),
+      },
+      SKStore.StageLazyMount{
+        upstreamStage => "b",
+        sourceDir => SKStore.DirName::create("/cg_b_out/"),
+        mountName => SKStore.DirName::create("/cg_a_from_b/"),
+      },
+    ],
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_a_out/"),
+      )
+    }),
+  };
+  cg.addStage{
+    id => "b",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "a",
+        sourceDir => SKStore.DirName::create("/cg_a_out/"),
+        mountName => SKStore.DirName::create("/cg_b_from_a/"),
+      },
+    ],
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_b_out/"),
+      )
+    }),
+  };
+  threw = false;
+  try {
+    _ = cg.run{}
+  } catch {
+  | _ -> !threw = true
+  };
+  executedRoot = FileSystem.exists(logPath);
+  if (executedRoot) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  T.expectTrue(threw);
+  T.expectFalse(executedRoot)
+}
+
+@test
+fun testContextGraphRunsTxContextOnCommitCallbacks(): void {
+  logPath = `/tmp/skstore_cg_oncommit_${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  inName = SKStore.DirName::create("/cg_oncommit_in/");
+  cg = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  cg.addStage{
+    id => "s1",
+    builder => SKStore.LambdaStageBuilder((g, _) ~> {
+      _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inName)
+    }),
+  };
+  inHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inName,
+  );
+  _ = cg.run{
+    inputs => Map[
+      "s1" => tx ~> {
+        tx.set(inHandle, SKStore.IID(1), SKStore.IntFile(7));
+        tx.onCommit(() ~> FileSystem.writeTextFile(logPath, "committed"))
+      },
+    ],
+  };
+  ran = FileSystem.exists(logPath);
+  if (ran) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  T.expectTrue(ran)
+}
+
+@test
+fun testContextGraphPersistsUnchangedStateAfterDepReordering(): void {
+  prefix = `cg_reord_${Time.time_ns()}/`;
+  logPath = `/tmp/skstore_cg_reord_${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  dA = SKStore.DirName::create("/cg_reord_a/");
+  dB = SKStore.DirName::create("/cg_reord_b/");
+  mA = SKStore.DirName::create("/cg_reord_ma/");
+  mB = SKStore.DirName::create("/cg_reord_mb/");
+  hA = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dA);
+  hB = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dB);
+  depA = SKStore.StageLazyMount{
+    upstreamStage => "a",
+    sourceDir => dA,
+    mountName => mA,
+  };
+  depB = SKStore.StageLazyMount{
+    upstreamStage => "b",
+    sourceDir => dB,
+    mountName => mB,
+  };
+  downBuilder = SKStore.LambdaStageBuilder((g, ups) ~> {
+    prev = if (FileSystem.exists(logPath)) {
+      FileSystem.readTextFile(logPath)
+    } else {
+      ""
+    };
+    FileSystem.writeTextFile(logPath, prev + "x");
+    _ = g.mountLazy(
+      mA,
+      ups["a"],
+      dA,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+    );
+    _ = g.mountLazy(
+      mB,
+      ups["b"],
+      dB,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+    )
+  });
+
+  makeGraph = (deps: Array<SKStore.StageMountDep>) -> {
+    cg = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    cg.addStage{
+      id => "a",
+      builder => SKStore.LambdaStageBuilder((g, _) ~> {
+        _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, dA)
+      }),
+    };
+    cg.addStage{
+      id => "b",
+      builder => SKStore.LambdaStageBuilder((g, _) ~> {
+        _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, dB)
+      }),
+    };
+    cg.addStage{id => "down", deps, builder => downBuilder};
+    cg
+  };
+
+  try {
+    g1 = makeGraph(Array[depA, depB]);
+    _ = g1.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(hA, SKStore.IID(1), SKStore.IntFile(1)),
+        "b" => tx ~> tx.set(hB, SKStore.IID(1), SKStore.IntFile(2)),
+      ],
+    };
+
+    // Reorder deps on reopen (same mounts, no dirtiness): first run reconciles
+    // once and persists the new appliedDeps order even though executed == false.
+    g2 = makeGraph(Array[depB, depA]);
+    res1 = g2.run{targets => Some(Array["down"])};
+    T.expectFalse(res1.stage("down").executed);
+    countAfterReorder = FileSystem.readTextFile(logPath).length();
+
+    // Subsequent run on the same instance must see appliedDeps == spec.deps and
+    // stay on the O(1) fast path without re-running reconcileTransient.
+    res2 = g2.run{targets => Some(Array["down"])};
+    T.expectFalse(res2.stage("down").executed);
+    countAfterSecondRun = FileSystem.readTextFile(logPath).length();
+    g2.close();
+    if (FileSystem.exists(logPath)) {
+      _ = System.subprocess(Array["rm", "-f", "--", logPath])
+    };
+    T.expectEq(
+      countAfterSecondRun,
+      countAfterReorder,
+      "subsequent run after dep reordering must not re-run reconcileTransient",
+    )
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(prefix + "a");
+    SKStore.removeNamedContext(prefix + "b");
+    SKStore.removeNamedContext(prefix + "down");
+    SKStore.removeSystemContext(prefix);
+    if (FileSystem.exists(logPath)) {
+      _ = System.subprocess(Array["rm", "-f", "--", logPath])
+    };
+    throw exn
+  }
+}
+
 module end;

@@ -252,6 +252,20 @@ void sk_check_has_lock() {
 
 static void sk_sync_vtable_arena_locked(void);
 
+static char* sk_open_heap_path = NULL;
+
+static void sk_set_open_heap_path(const char* fileName) {
+  free(sk_open_heap_path);
+  sk_open_heap_path = NULL;
+  if (fileName != NULL) {
+    size_t len = strlen(fileName) + 1;
+    sk_open_heap_path = (char*)malloc(len);
+    if (sk_open_heap_path != NULL) {
+      memcpy(sk_open_heap_path, fileName, len);
+    }
+  }
+}
+
 #ifdef __APPLE__
 // macOS has no robust process-shared mutexes: a process dying while holding
 // the global lock would block every other user of the file forever. Instead,
@@ -1837,6 +1851,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   ginfo->head = head;
   ginfo->end = end;
   ginfo->fileName = (fileName != NULL) ? persistent_fileName : NULL;
+  sk_set_open_heap_path(fileName);
   ginfo->contexts = NULL;
   *gid = 1;
   *capacity = icapacity;  // the upper bound; the mapping grows up to this
@@ -1996,6 +2011,7 @@ void sk_load_mapping(char* fileName) {
   gmutex = &mapping->gmutex;
   gmutex_attr = &mapping->gmutex_attr;
   ginfo = &mapping->ginfo_data;
+  sk_set_open_heap_path(fileName);
   gid = &mapping->gid;
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
@@ -2451,7 +2467,9 @@ char* SKIP_persistent_heap_path(void) {
   if (ginfo == NULL || ginfo->fileName == NULL) {
     return sk_string_create("", 0);
   }
-  return sk_string_create(ginfo->fileName, (uint32_t)strlen(ginfo->fileName));
+  const char* path =
+      sk_open_heap_path != NULL ? sk_open_heap_path : ginfo->fileName;
+  return sk_string_create(path, (uint32_t)strlen(path));
 }
 
 /*****************************************************************************/
@@ -2535,7 +2553,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     exit(ERROR_MAPPING_FAILED);
   }
 #endif
-  if (ginfo->contexts != NULL) {
+  if (ginfo != NULL && ginfo->contexts != NULL) {
     fprintf(
         stderr,
         "Error: cannot open persistent heap after SKStore context creation\n");
@@ -2557,7 +2575,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   void* old_base = sk_anon_mapping_base;
   size_t old_size = sk_anon_mapping_size;
   char* old_start = (char*)ginfo;
-  char* old_head = ginfo->head;
+  char* old_head = ginfo != NULL ? ginfo->head : NULL;
   void* old_blobs_base = sk_anon_blobs_base;
   size_t old_blobs_size = sk_anon_blobs_size;
   char* old_blobs_start = (char*)binfo;
@@ -2566,7 +2584,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   // Trim unused VA tails BEFORE mapping the file at fixed addresses so we
   // neither leak ~128 GiB of VA nor falsely collide with MAP_FIXED ranges.
   size_t old_kept = sk_trim_anon_tail(old_base, old_head, old_size);
-  if (old_kept > 0) {
+  if (old_kept > 0 && ginfo != NULL) {
     ginfo->end = (char*)old_base + old_kept;
     sk_bootstrap_va_start = (uintptr_t)old_base;
     sk_bootstrap_va_len = old_kept;

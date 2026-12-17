@@ -802,6 +802,10 @@ class MonoidSeqDir<V: File, M: Equality> private {
 
 // Convenience wrapper for sequences without custom monoid summaries.
 class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
+  private static fun unitMeasure(): V ~> UnitMonoid {
+    _ ~> UnitMonoid()
+  }
+
   static fun create(
     context: mutable Context,
     fileType: File ~> V,
@@ -814,7 +818,7 @@ class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
         fileType,
         dirName,
         Monoid::unit(),
-        _ ~> UnitMonoid(),
+        static::unitMeasure(),
         initial,
       ),
     )
@@ -830,7 +834,7 @@ class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
       fileType,
       dirName,
       Monoid::unit(),
-      _ ~> UnitMonoid(),
+      static::unitMeasure(),
     ).map(inner -> SeqDir(inner))
   }
 

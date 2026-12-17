@@ -47,6 +47,19 @@ void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
   (void)push_fn;
   (void)pop_fn;
 }
+char* sk_string_create(const char* buffer, uint32_t size) {
+  size_t total = sizeof(sk_string_t) + size + 1;
+  char* mem = SKIP_Obstack_alloc(total);
+  sk_string_t* str = (sk_string_t*)mem;
+  str->size = size;
+  str->hash = 0;
+  if (size > 0) memcpy(str->data, buffer, size);
+  str->data[size] = '\0';
+  return str->data;
+}
+char* sk_string_create_pinned(const char* buffer, uint32_t size) {
+  return sk_string_create(buffer, size);
+}
 void sk_string_check_c_safe(char* str) {
   (void)str;
 }
@@ -644,6 +657,31 @@ static void cleanup_paths(const char* path) {
   unlink(blobs);
 }
 
+static void child_moved_path_create(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_persist_consts();
+  sk_open_persistent_heap(path, 1, 2 * 1024 * 1024);
+  char* reported = SKIP_persistent_heap_path();
+  assert(SKIP_String_byteSize(reported) == strlen(path));
+  assert(memcmp(reported, path, strlen(path)) == 0);
+}
+
+static void child_moved_path_reload(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_persist_consts();
+  sk_open_persistent_heap(path, 0, 0);
+  char* reported = SKIP_persistent_heap_path();
+  assert(SKIP_String_byteSize(reported) == strlen(path));
+  assert(memcmp(reported, path, strlen(path)) == 0);
+}
+
+static void child_open_before_memory_init(const char* path) {
+  sk_open_persistent_heap(path, 1, 2 * 1024 * 1024);
+  char* reported = SKIP_persistent_heap_path();
+  assert(SKIP_String_byteSize(reported) == strlen(path));
+  assert(memcmp(reported, path, strlen(path)) == 0);
+}
+
 int main(void) {
   // Verify defensive checks before any mapping is initialized.
   assert(sk_is_nofile_mode() == 1);
@@ -782,6 +820,52 @@ int main(void) {
     cleanup_paths(col_path);
     return 24;
   }
+
+  // SKIP_persistent_heap_path() must report the reopened path after rename,
+  // and sk_open_persistent_heap() must handle ginfo == NULL cleanly.
+  char moved_a[] = "/tmp/test-deferred-moved-a-XXXXXX";
+  int mfd_a = mkstemp(moved_a);
+  if (mfd_a < 0) return 25;
+  close(mfd_a);
+  cleanup_paths(moved_a);
+  char moved_b[] = "/tmp/test-deferred-moved-b-XXXXXX";
+  int mfd_b = mkstemp(moved_b);
+  if (mfd_b < 0) return 26;
+  close(mfd_b);
+  cleanup_paths(moved_b);
+  if (run_in_child(child_moved_path_create, moved_a) != 0) {
+    cleanup_paths(moved_a);
+    cleanup_paths(moved_b);
+    return 27;
+  }
+  if (rename(moved_a, moved_b) != 0) {
+    cleanup_paths(moved_a);
+    cleanup_paths(moved_b);
+    return 28;
+  }
+  char blobs_a[512];
+  char blobs_b[512];
+  snprintf(blobs_a, sizeof(blobs_a), "%s.blobs", moved_a);
+  snprintf(blobs_b, sizeof(blobs_b), "%s.blobs", moved_b);
+  (void)rename(blobs_a, blobs_b);
+  if (run_in_child(child_moved_path_reload, moved_b) != 0) {
+    cleanup_paths(moved_a);
+    cleanup_paths(moved_b);
+    return 29;
+  }
+  cleanup_paths(moved_a);
+  cleanup_paths(moved_b);
+
+  char preinit_path[] = "/tmp/test-deferred-preinit-XXXXXX";
+  int pfd = mkstemp(preinit_path);
+  if (pfd < 0) return 30;
+  close(pfd);
+  cleanup_paths(preinit_path);
+  if (run_in_child(child_open_before_memory_init, preinit_path) != 0) {
+    cleanup_paths(preinit_path);
+    return 31;
+  }
+  cleanup_paths(preinit_path);
 
   printf("Deferred persistent heap checks: OK\n");
   return 0;

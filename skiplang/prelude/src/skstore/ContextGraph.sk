@@ -210,6 +210,7 @@ private class StageOutcomeFile(
   context: Context,
   stats: StageRunStats,
   nextState: SysStageStateFile,
+  onCommit: Array<() ~> void> = Array[],
 ) extends File
 
 private fun sysStagesHandle(): EHandle<SID, SysStageSpecFile> {
@@ -627,7 +628,7 @@ private class StageWaveTask(
 
 private fun executeStageTask(
   task: StageWaveTask,
-): (Context, StageRunStats, SysStageStateFile) {
+): (Context, StageRunStats, SysStageStateFile, Array<() ~> void>) {
   spec = task.spec;
   upstreams = task.upstreams;
   inv = task.invalidation;
@@ -646,7 +647,13 @@ private fun executeStageTask(
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, true)
     };
-    task.inputWriterOpt.each(fn -> fn(TxContext::create(ctx)));
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
+      tx = TxContext::create(ctx);
+      fn(tx);
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
     ctx.update();
     spec.postUpdate.each(fn -> fn(ctx));
     committed = ctx.clone();
@@ -671,6 +678,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
   };
 
@@ -688,7 +696,13 @@ private fun executeStageTask(
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, false)
     };
-    task.inputWriterOpt.each(fn -> fn(TxContext::create(ctx)));
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
+      tx = TxContext::create(ctx);
+      fn(tx);
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
     ctx.update();
     spec.postUpdate.each(fn -> fn(ctx));
     committed = ctx.clone();
@@ -710,6 +724,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
 
   // Path 3: Existing stage (O(1) cut-off, incremental sync, or hot-reload).
@@ -777,13 +792,17 @@ private fun executeStageTask(
       }
     };
 
-    task.inputWriterOpt.each(fn -> {
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
       preInputSeq = ctx.getMutationSeq();
-      fn(TxContext::create(ctx));
+      tx = TxContext::create(ctx);
+      fn(tx);
       if (ctx.getMutationSeq() != preInputSeq) {
         !dirty = true
-      }
-    });
+      };
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
 
     keptCloneSourceGen = spec.clonePolicy match {
     | Some(cp) ->
@@ -814,6 +833,7 @@ private fun executeStageTask(
           tick => existingSnap.getTick(),
         },
         unchangedState,
+        onCommit,
       )
     };
 
@@ -840,6 +860,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
   }
 }
@@ -850,13 +871,13 @@ private class ContextGraphWaveJob(
   fun evaluate(index: Int): ParallelOutcome {
     try {
       task = this.tasks[index];
-      (committed, stats, nextState) = executeStageTask(task);
+      (committed, stats, nextState, onCommit) = executeStageTask(task);
       ParallelOutcome(
         Some(
           ParallelRowResult(
             SortedMap[
               SID(task.spec.id) => Array[
-                StageOutcomeFile(committed, stats, nextState),
+                StageOutcomeFile(committed, stats, nextState, onCommit),
               ],
             ],
             SortedSet[],
@@ -896,9 +917,7 @@ mutable class ContextGraph private {
   }: mutable this {
     if (durability.isPersistent()) {
       Store::ensurePersistentHeap(durability);
-      if (!gHasContext()) {
-        gContextInit(Context::create{})
-      }
+      _ = gContextEnsureInit(Context::create{}, sync)
     };
     mutable static{
       durability,
@@ -1377,6 +1396,7 @@ mutable class ContextGraph private {
       if (inDegree[id] == 0) ready.push(id)
     };
 
+    allOnCommit = mutable Vector<() ~> void>[];
     while (!ready.isEmpty()) {
       wave = ready.toArray();
       ready.clear();
@@ -1445,11 +1465,11 @@ mutable class ContextGraph private {
       });
 
       waveResults: Array<
-        (String, Context, StageRunStats, SysStageStateFile),
+        (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
       > = if (tasks.size() == 1 || workers == 1) {
         tasks.map(t -> {
-          (ctx, st, nextState) = executeStageTask(t);
-          (t.spec.id, ctx, st, nextState)
+          (ctx, st, nextState, onCommit) = executeStageTask(t);
+          (t.spec.id, ctx, st, nextState, onCommit)
         })
       } else {
         outcomes = parallelMapRun(
@@ -1467,17 +1487,22 @@ mutable class ContextGraph private {
           id = tasks[i].spec.id;
           res = outcomes[i].result.fromSome();
           of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-          (id, of.context, of.stats, of.nextState)
+          (id, of.context, of.stats, of.nextState, of.onCommit)
         })
       };
 
-      for ((id, ctx, st, nextState) in waveResults) {
+      for ((id, ctx, st, nextState, onCommit) in waveResults) {
         workingSnaps.set(id, ctx);
         workingLineageGens.set(id, nextState.lineageGen);
         workingCommitIds.set(id, nextState.commitId);
         statsOut.set(id, st);
+        for (cb in onCommit) allOnCommit.push(cb);
         if (st.executed) {
           dirtyCommits.push((id, ctx));
+          stateDir.writeArray(sysCtx, SID(id), Array[nextState])
+        } else if (
+          stateDir.unsafeMaybeGet(sysCtx, SID(id)) != Some(nextState)
+        ) {
           stateDir.writeArray(sysCtx, SID(id), Array[nextState])
         };
         !processed = processed + 1;
@@ -1563,6 +1588,7 @@ mutable class ContextGraph private {
     };
     this.!pendingRemovals = SortedSet[];
 
+    for (cb in allOnCommit) cb();
     ContextGraphRunResult(statsOut.chill())
   }
 
