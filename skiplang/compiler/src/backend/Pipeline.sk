@@ -758,6 +758,7 @@ class DeclBuildStateFile(
 ) extends SKStore.File
 
 const kDeclStateKey: String = "REACTIVE_PIPELINE_DECLBUILD";
+const kAbiRenderedKey: String = "REACTIVE_PIPELINE_ABI_RENDERED";
 
 // Registers the frontend graph, runs any declarative --plan / --module build
 // steps inside the same SKStore Context, and writes the source inputs.
@@ -817,8 +818,27 @@ fun rendering<T>(context: mutable SKStore.Context, f: () -> T): T {
 fun frontendDone(
   context: mutable SKStore.Context,
   config: Config.Config,
+  planOpt: ?BuildRunner.BuildResult = None(),
 ): Bool {
   SkipError.throwContextErrors(context);
+  config.emitAbiPath match {
+  | Some _ ->
+    planModules = planOpt
+      .map(p -> AbiEmit.scopeModulesFromBuildResult(p))
+      .default(Array[]);
+    rendered = rendering(context, () ->
+      runCompilerPhase("next/emit_abi", () ->
+        AbiEmit.render(
+          context,
+          ensureFrontend(context, config.allowModulePrivateAccess),
+          config,
+          planModules,
+        )
+      )
+    );
+    context.setGlobal(kAbiRenderedKey, SKStore.StringFile(rendered))
+  | None() -> context.removeGlobal(kAbiRenderedKey)
+  };
   if (config.check) {
     false
   } else if (config.emit == "sklib") {
@@ -827,6 +847,23 @@ fun frontendDone(
   } else {
     true
   }
+}
+
+fun writePendingAbi(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): void {
+  renderedOpt = context.getGlobal(kAbiRenderedKey).map(f ->
+    SKStore.StringFile::type(f).value
+  );
+  context.removeGlobal(kAbiRenderedKey);
+  config.emitAbiPath.each(abiPath -> {
+    invariant(
+      renderedOpt.isSome(),
+      `Expected rendered ABI metadata before writing '${abiPath}'`,
+    );
+    AbiEmit.writeIfChanged(abiPath, renderedOpt.fromSome())
+  })
 }
 
 fun startBackend(
@@ -886,36 +923,43 @@ fun compile(
   config: Config.Config,
   debugStore: Bool,
 ): void {
-  start = Time.time_ns();
-  context.!debugMode = debugStore;
-  context.!newDirs = SortedSet[];
-  (effectiveConfig, planOpt) = begin(context, config);
-  trace(start, "frontend-graph");
-  rendering(context, () ->
-    runCompilerPhase("next/frontend", () ->
-      updateWithCollect(context, frontendEligible(context))
-    )
-  );
-  if (!frontendDone(context, effectiveConfig)) {
-    trace(start, "frontend");
-    BuildDriver.writeManifests(effectiveConfig, planOpt);
-    return void
-  };
-  declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
-  context.setGlobal(
-    kDeclStateKey,
-    DeclBuildStateFile(effectiveConfig, planOpt),
-  );
-  outputs = startBackend(context, effectiveConfig, declObjectHashes);
-  trace(start, "inputs");
-  rendering(context, () ->
-    runCompilerPhase("next/update", () -> updateWithCollect(context))
-  );
-  context.removeGlobal(kDeclStateKey);
-  trace(start, "update");
-  finish(context, outputs, start);
-  // Emit atomic manifests only after a fully successful build.
-  BuildDriver.writeManifests(effectiveConfig, planOpt)
+  try {
+    start = Time.time_ns();
+    context.!debugMode = debugStore;
+    context.!newDirs = SortedSet[];
+    (effectiveConfig, planOpt) = begin(context, config);
+    trace(start, "frontend-graph");
+    rendering(context, () ->
+      runCompilerPhase("next/frontend", () ->
+        updateWithCollect(context, frontendEligible(context))
+      )
+    );
+    if (!frontendDone(context, effectiveConfig, planOpt)) {
+      trace(start, "frontend");
+      writePendingAbi(context, effectiveConfig);
+      BuildDriver.writeManifests(effectiveConfig, planOpt)
+    } else {
+      declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
+      context.setGlobal(
+        kDeclStateKey,
+        DeclBuildStateFile(effectiveConfig, planOpt),
+      );
+      outputs = startBackend(context, effectiveConfig, declObjectHashes);
+      trace(start, "inputs");
+      rendering(context, () ->
+        runCompilerPhase("next/update", () -> updateWithCollect(context))
+      );
+      context.removeGlobal(kDeclStateKey);
+      trace(start, "update");
+      finish(context, outputs, start);
+      // Emit atomic manifests only after a fully successful build.
+      writePendingAbi(context, effectiveConfig);
+      BuildDriver.writeManifests(effectiveConfig, planOpt)
+    }
+  } finally {
+    context.removeGlobal(kDeclStateKey);
+    context.removeGlobal(kAbiRenderedKey)
+  }
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice
@@ -1191,8 +1235,8 @@ fun run(
           )
         );
         if (done) {
-          (effectiveConfig, _) = declState(context, config);
-          needBackend = frontendDone(context, effectiveConfig);
+          (effectiveConfig, planOpt) = declState(context, config);
+          needBackend = frontendDone(context, effectiveConfig, planOpt);
           context.setGlobal(kBackendKey, SKStore.BoolFile(needBackend));
           if (
             context.isOneShot() &&
@@ -1226,6 +1270,7 @@ fun run(
       context ~> {
         if (needsBackend(context)) finish(context, Outputs::named(), start);
         (effectiveConfig, planOpt) = declState(context, config);
+        writePendingAbi(context, effectiveConfig);
         BuildDriver.writeManifests(effectiveConfig, planOpt);
         true
       },
@@ -1237,6 +1282,7 @@ fun run(
     context ~> {
       context.removeGlobal(kBackendKey);
       context.removeGlobal(kDeclStateKey);
+      context.removeGlobal(kAbiRenderedKey);
       if (!context.isOneShot()) {
         applyCompactThreshold(context, compactState)
       }

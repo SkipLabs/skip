@@ -1,0 +1,695 @@
+/**
+ * Post-typing FFI ABI metadata extractor (`skc --emit-abi <path>`).
+ *
+ * Walks `ReactiveFrontend.Outputs` (`OuterIst` functions in the current
+ * compilation unit and the transitive closure of referenced class definitions)
+ * to render a deterministic, content-stable `abi.json` describing all FFI
+ * exports (`@export`, `@wasm_export`, `@cpp_export`, `@bind`), imports
+ * (`@cpp_extern`, `@wasm_import`, `@bind` on `native`), their execution modes,
+ * and referenced user-defined types.
+ */
+
+module alias I = OuterIst;
+
+module AbiEmit;
+
+const kAbiSchemaVersion: Int = 1;
+
+const kPrimitives: SSet = SSet[
+  "Void",
+  "Bool",
+  "Int",
+  "Int8",
+  "Int16",
+  "Int32",
+  "UInt8",
+  "UInt16",
+  "UInt32",
+  "Float",
+  "Char",
+  "String",
+];
+
+private value class AbiFunEntry(
+  symbol: String,
+  skipName: String,
+  direction: String,
+  annotations: Array<String>,
+  executionMode: String,
+  funDef: I.FunDef,
+) uses Orderable {
+  fun compare(other: AbiFunEntry): Order {
+    this.symbol.compare(other.symbol) match {
+    | EQ() -> this.skipName.compare(other.skipName)
+    | o -> o
+    }
+  }
+}
+
+private fun extractExecutionMode(f: I.FunDef): ?String {
+  pos = f.name.pos;
+  annotationsContainParam(f.annotations, "@ffi_mode", pos){
+    requireParameters => true,
+  } match {
+  | None() -> None()
+  | Some(mode) ->
+    mode match {
+    | "sync" | "sync_reentrant" | "async_worker" | "callback_async" ->
+      Some(mode)
+    | _ ->
+      SkipError.error(
+        pos,
+        `Invalid @ffi_mode("${mode}"): expected one of "sync", "sync_reentrant", "async_worker", "callback_async"`,
+      )
+    }
+  }
+}
+
+private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
+  pos = f.name.pos;
+  isNative = f.native_.isSome();
+  matchedAnns = mutable Vector<(String, String)>[];
+  // Three precedence tiers for FFI symbol names:
+  //   tier 0: target-specific (`@wasm_export`, `@wasm_import`, `@cpp_export`)
+  //   tier 1: generic C/Skip (`@export`, `@cpp_extern`)
+  //   tier 2: binding alias (`@bind`)
+  tierSymbols = mutable Vector<?(String, String)>[None(), None(), None()];
+  directionOpt: ?String = None();
+  directionAnnOpt: ?String = None();
+
+  checkActiveAnn = (annName: String, dir: String, tier: Int) -> {
+    annotationsContainParam(f.annotations, annName, pos) match {
+    | Some(param) ->
+      matchedAnns.push((annName, dir));
+      directionOpt match {
+      | None() ->
+        !directionOpt = Some(dir);
+        !directionAnnOpt = Some(annName)
+      | Some(prevDir) if (prevDir != dir) ->
+        SkipError.error(
+          pos,
+          `Conflicting FFI directions on ${
+            f.name.id
+          }: ${directionAnnOpt.fromSome()} (${prevDir}) vs ${annName} (${dir})`,
+        )
+      | _ -> void
+      };
+      if (!param.isEmpty()) {
+        tierSymbols[tier] match {
+        | None() -> tierSymbols.set(tier, Some((param, annName)))
+        | Some((prevSym, prevAnn)) if (prevSym != param) ->
+          SkipError.error(
+            pos,
+            `Conflicting FFI symbol names on ${
+              f.name.id
+            }: ${prevAnn}("${prevSym}") vs ${annName}("${param}")`,
+          )
+        | _ -> void
+        }
+      }
+    | None() -> void
+    }
+  };
+
+  // Only annotations applicable to the active target (`config.isWasm()`)
+  // contribute to this target's ABI, with 3-tier precedence:
+  //   @wasm_export / @wasm_import / @cpp_export (tier 0)
+  //   > @export / @cpp_extern (tier 1)
+  //   > @bind (tier 2)
+  // `@cpp_extern` is active on BOTH native and wasm32 (JS/Wasm host imports in
+  // Skip use `@cpp_extern`), and consistently takes precedence over `@bind` on
+  // both targets while yielding to `@wasm_import` on wasm32.
+  if (config.isWasm()) {
+    checkActiveAnn("@wasm_export", "export", 0);
+    checkActiveAnn("@wasm_import", "import", 0);
+    checkActiveAnn("@export", "export", 1);
+    checkActiveAnn("@cpp_extern", "import", 1);
+  } else {
+    checkActiveAnn("@cpp_export", "export", 0);
+    checkActiveAnn("@export", "export", 1);
+    checkActiveAnn("@cpp_extern", "import", 1);
+  };
+  checkActiveAnn("@bind", if (isNative) "import" else "export", 2);
+
+  // Validate native/non-native compatibility after direction conflicts have
+  // been checked so mixed export+import annotations always report
+  // `Conflicting FFI directions`.
+  for ((annName, dir) in matchedAnns) {
+    if (annName != "@bind") {
+      if (dir == "export" && isNative) {
+        SkipError.error(
+          pos,
+          `FFI export annotation ${annName} cannot be used on native function ${
+            f.name.id
+          }`,
+        )
+      };
+      if (dir == "import" && !isNative) {
+        SkipError.error(
+          pos,
+          `FFI import annotation ${annName} can only be used on a native function (${
+            f.name.id
+          } is not native)`,
+        )
+      }
+    }
+  };
+
+  hasInactiveAnn = if (config.isWasm()) {
+    annotationsContainParam(f.annotations, "@cpp_export", pos).isSome()
+  } else {
+    annotationsContainParam(f.annotations, "@wasm_export", pos).isSome() ||
+      annotationsContainParam(f.annotations, "@wasm_import", pos).isSome()
+  };
+
+  modeOpt = extractExecutionMode(f);
+
+  directionOpt match {
+  | None() ->
+    if (modeOpt.isSome() && !hasInactiveAnn) {
+      SkipError.error(
+        pos,
+        `@ffi_mode on ${
+          f.name.id
+        } requires an FFI annotation (@export, @wasm_export, @cpp_export, @cpp_extern, @wasm_import, or @bind)`,
+      )
+    };
+    None()
+  | Some(direction) ->
+    if (direction == "export" && !f.tparams.isEmpty()) {
+      SkipError.error(
+        pos,
+        `Cannot export generic function ${f.name.id} across FFI boundary`,
+      )
+    };
+    anns = matchedAnns.toArray().map(p -> p.i0.stripPrefix("@"));
+    defaultSymbol = if (anns.size() == 1 && anns[0] == "bind") {
+      f.name.id
+    } else if (isNative) {
+      "SKIP_" +
+        ReactiveEmit.mangle(f.name.id.replace("::.ConcreteMetaImpl::", "::"))
+    } else {
+      "sk." + f.name.id
+    };
+    symbol = tierSymbols[0] match {
+    | Some((s, _)) -> s
+    | None() ->
+      tierSymbols[1] match {
+      | Some((s, _)) -> s
+      | None() ->
+        tierSymbols[2] match {
+        | Some((s, _)) -> s
+        | None() -> defaultSymbol
+        }
+      }
+    };
+    mode = modeOpt.default("sync");
+    Some(AbiFunEntry(symbol, f.name.id, direction, anns, mode, f))
+  }
+}
+
+private fun checkDuplicateSymbols(
+  exports: readonly Vector<AbiFunEntry>,
+  imports: readonly Vector<AbiFunEntry>,
+): void {
+  exportBySym = mutable Map<String, AbiFunEntry>[];
+  prevOpt: ?AbiFunEntry = None();
+  for (entry in exports) {
+    prevOpt match {
+    | Some(prev) if (prev.symbol == entry.symbol) ->
+      SkipError.error(
+        entry.funDef.name.pos,
+        `Duplicate FFI export symbol "${entry.symbol}" on ${
+          entry.skipName
+        } (conflicts with ${prev.skipName})`,
+      )
+    | _ -> !prevOpt = Some(entry)
+    };
+    exportBySym.set(entry.symbol, entry)
+  };
+  // `skc` emits both FFI imports and FFI exports in the same raw LLVM IR
+  // global symbol namespace on all targets (including `wasm32`), so a matching
+  // import and export symbol name always collides.
+  for (imp in imports) {
+    exportBySym.maybeGet(imp.symbol).each(exp ->
+      SkipError.error(
+        imp.funDef.name.pos,
+        `FFI import symbol "${imp.symbol}" on ${
+          imp.skipName
+        } collides with FFI export on ${exp.skipName}`,
+      )
+    )
+  }
+}
+
+private fun collapseSkipScopeModules(
+  allModules: Array<(String, Array<String>)>,
+  skipNames: Array<String>,
+): Array<(String, Array<String>)> {
+  skipSet = UnorderedSet::createFromItems(skipNames);
+  allDeps = mutable Map<String, Array<String>>[];
+  for ((name, deps) in allModules) {
+    allDeps.set(name, deps)
+  };
+  skipNames.map(modName -> {
+    reachableSkip = mutable Vector<String>[];
+    visited = mutable UnorderedSet<String>[];
+    stack = mutable Vector<String>[];
+    for (d in allDeps.maybeGet(modName).default(Array[])) {
+      if (visited.maybeInsert(d)) {
+        stack.push(d)
+      }
+    };
+    while (!stack.isEmpty()) {
+      cur = stack.pop();
+      if (skipSet.contains(cur)) {
+        if (cur != modName) {
+          reachableSkip.push(cur)
+        }
+      } else {
+        for (nxt in allDeps.maybeGet(cur).default(Array[])) {
+          if (visited.maybeInsert(nxt)) {
+            stack.push(nxt)
+          }
+        }
+      }
+    };
+    (modName, reachableSkip.toArray())
+  })
+}
+
+fun scopeModulesFromBuildResult(
+  plan: BuildRunner.BuildResult,
+): Array<(String, Array<String>)> {
+  collapseSkipScopeModules(
+    plan.manifest.modules.map(mm -> (mm.name, mm.deps)),
+    plan.skipModules.map(sm -> sm.moduleName),
+  )
+}
+
+fun scopeModulesFromPlan(plan: BuildPlan.Plan): Array<(String, Array<String>)> {
+  skipNames = plan.modules
+    .filter(m ->
+      !m.skipSources.isEmpty() ||
+        plan.externSteps.any(s ->
+          s.moduleName == m.name && !s.generatedSources.isEmpty()
+        )
+    )
+    .map(m -> m.name);
+  collapseSkipScopeModules(plan.modules.map(m -> (m.name, m.deps)), skipNames)
+}
+
+private fun buildScopePackages(
+  config: Config.Config,
+  planModules: Array<(String, Array<String>)>,
+): UnorderedSet<String> {
+  pkgs = mutable UnorderedSet<String>[];
+  config.buildRoot.each(r -> _ = pkgs.maybeInsert(r));
+  config.lib_name.each(l -> _ = pkgs.maybeInsert(l));
+  if (pkgs.isEmpty() && !planModules.isEmpty()) {
+    // Restrict to root package(s) of the declarative Skip module subgraph
+    // (modules not depended on by any other Skip module), even when extra
+    // positional `input_files` are also supplied.
+    dependedOn = mutable UnorderedSet<String>[];
+    for ((_, deps) in planModules) {
+      for (d in deps) _ = dependedOn.maybeInsert(d)
+    };
+    for ((name, _) in planModules) {
+      if (!dependedOn.contains(name)) {
+        _ = pkgs.maybeInsert(name)
+      }
+    };
+    if (pkgs.isEmpty()) {
+      _ = pkgs.maybeInsert(planModules[planModules.size() - 1].i0)
+    }
+  };
+  pkgs.chill()
+}
+
+private fun inAbiSourceScope(
+  src: FileCache.InputSource,
+  config: Config.Config,
+  scopePkgs: readonly UnorderedSet<String>,
+): Bool {
+  if (src.path.isEmpty() || src.path == "<builtin>") {
+    return false
+  };
+  src.pkg_opt match {
+  | Some(pkg) -> scopePkgs.contains(pkg)
+  | None() -> !config.input_files.isEmpty() && config.lib_name.isNone()
+  }
+}
+
+private fun inAbiScope(
+  f: I.FunDef,
+  config: Config.Config,
+  scopePkgs: readonly UnorderedSet<String>,
+): Bool {
+  inAbiSourceScope(f.name.pos.file, config, scopePkgs)
+}
+
+private fun inAbiTypeScope(
+  src: FileCache.InputSource,
+  scopePkgs: readonly UnorderedSet<String>,
+): Bool {
+  if (src.path.isEmpty() || src.path == "<builtin>") {
+    return false
+  };
+  src.pkg_opt match {
+  | Some("std") -> scopePkgs.contains("std")
+  | _ -> true
+  }
+}
+
+private fun funParamTypesToJson(
+  params: Parameters<I.Type>,
+  refs: mutable UnorderedSet<String>,
+): JSON.Array {
+  arr = mutable Vector<JSON.Value>[];
+  pushSortedNamed = (pm: UMap<I.Type>) -> {
+    namedEntries = mutable Vector<(String, I.Type)>[];
+    for (k => p in pm) namedEntries.push((k.i1, p));
+    namedEntries.sortBy(x ~> x.i0);
+    for ((name, p) in namedEntries) {
+      arr.push(
+        JSON.Object[
+          "name" => JSON.String(name),
+          "type" => typeToJson(p, refs),
+          "named" => JSON.Bool(true),
+        ],
+      )
+    }
+  };
+  params match {
+  | Positional(ps) ->
+    for (p in ps) {
+      arr.push(
+        JSON.Object["type" => typeToJson(p, refs), "named" => JSON.Bool(false)],
+      )
+    }
+  | Named(pm) -> pushSortedNamed(pm)
+  | Mixed(ps, pm, _) ->
+    for (p in ps) {
+      arr.push(
+        JSON.Object["type" => typeToJson(p, refs), "named" => JSON.Bool(false)],
+      )
+    };
+    pushSortedNamed(pm)
+  };
+  JSON.Array(arr.chill())
+}
+
+private fun typeToJson(
+  ty: I.Type,
+  refs: mutable UnorderedSet<String>,
+): JSON.Value {
+  ty.ty match {
+  | I.Tany() -> JSON.Object["kind" => JSON.String("never")]
+  | I.Tapply(name, args)
+  | I.TsetElt(_, name, args) ->
+    if (kPrimitives.contains(name.id) && args.isEmpty()) {
+      JSON.Object[
+        "kind" => JSON.String("primitive"),
+        "name" => JSON.String(name.id),
+      ]
+    } else {
+      refs.insert(name.id);
+      JSON.Object[
+        "kind" => JSON.String("apply"),
+        "name" => JSON.String(name.id),
+        "args" => JSON.Array(
+          Vector::mcreateFromItems(args.map(a -> typeToJson(a, refs))).chill(),
+        ),
+      ]
+    }
+  | I.Tmutable(inner) ->
+    JSON.Object[
+      "kind" => JSON.String("mutable"),
+      "inner" => typeToJson(inner, refs),
+    ]
+  | I.Treadonly(inner) ->
+    JSON.Object[
+      "kind" => JSON.String("readonly"),
+      "inner" => typeToJson(inner, refs),
+    ]
+  | I.Tparam(_, _, name, _) ->
+    JSON.Object["kind" => JSON.String("tparam"), "name" => JSON.String(name.id)]
+  | I.Tfun(modifiers, params, ret) ->
+    purityStr = modifiers.purity match {
+    | I.Fpure() -> "pure"
+    | I.Fmutable() -> "mutable"
+    };
+    trackingStr = modifiers.tracking match {
+    | I.Ftracked() -> "tracked"
+    | I.Funtracked() -> "untracked"
+    };
+    JSON.Object[
+      "kind" => JSON.String("fun"),
+      "purity" => JSON.String(purityStr),
+      "tracking" => JSON.String(trackingStr),
+      "params" => funParamTypesToJson(params, refs),
+      "return_type" => typeToJson(ret, refs),
+    ]
+  | I.Tnamed(_, inner)
+  | I.Tdefault(inner) ->
+    typeToJson(inner, refs)
+  }
+}
+
+private fun paramsToJson(
+  params: Parameters<I.Parameter>,
+  refs: mutable UnorderedSet<String>,
+): JSON.Array {
+  arr = mutable Vector<JSON.Value>[];
+  pushParam = (p: I.Parameter, isNamed: Bool) -> {
+    arr.push(
+      JSON.Object[
+        "name" => JSON.String(p.name.id),
+        "type" => typeToJson(p.type, refs),
+        "mutable" => JSON.Bool(p.mutable_.isSome()),
+        "named" => JSON.Bool(isNamed),
+        "has_default" => JSON.Bool(p.value.isSome()),
+      ],
+    )
+  };
+  pushNamed = (pm: UMap<I.Parameter>) -> {
+    sorted = mutable Vector<(Int, I.Parameter)>[];
+    for (_ => p in pm) {
+      sorted.push((p.index, p))
+    };
+    sorted.sortBy(x ~> x.i0);
+    for ((_, p) in sorted) {
+      pushParam(p, true)
+    }
+  };
+  params match {
+  | Positional(ps) ->
+    for (p in ps) {
+      pushParam(p, false)
+    }
+  | Named(pm) -> pushNamed(pm)
+  | Mixed(ps, pm, _) ->
+    for (p in ps) {
+      pushParam(p, false)
+    };
+    pushNamed(pm)
+  };
+  JSON.Array(arr.chill())
+}
+
+private fun tparamConstraintsToJson(
+  tparams: Array<I.TypeParameter>,
+  refs: mutable UnorderedSet<String>,
+): JSON.Object {
+  constraintsMap = mutable Map<String, JSON.Value>[];
+  for (tp in tparams) {
+    if (!tp.constraints.isEmpty()) {
+      cs = mutable Vector<JSON.Value>[];
+      for (c in tp.constraints) {
+        cs.push(typeToJson(c, refs))
+      };
+      constraintsMap.set(tp.name.id, JSON.Array(cs.chill()))
+    }
+  };
+  JSON.Object(constraintsMap.chill())
+}
+
+private fun parentsToJson(
+  parents: UMap<I.Parent>,
+  refs: mutable UnorderedSet<String>,
+): JSON.Array {
+  arr = mutable Vector<JSON.Value>[];
+  for (parentName => parent in parents) {
+    refs.insert(parentName.i1);
+    targs = Vector::mcreateFromItems(
+      parent.targs.map(a -> typeToJson(a, refs)),
+    ).chill();
+    arr.push(
+      JSON.Object[
+        "name" => JSON.String(parentName.i1),
+        "args" => JSON.Array(targs),
+      ],
+    )
+  };
+  JSON.Array(arr.chill())
+}
+
+private fun funEntryToJson(
+  entry: AbiFunEntry,
+  refs: mutable UnorderedSet<String>,
+): JSON.Object {
+  f = entry.funDef;
+  JSON.Object[
+    "symbol" => JSON.String(entry.symbol),
+    "skip_name" => JSON.String(entry.skipName),
+    "direction" => JSON.String(entry.direction),
+    "annotations" => JSON.Array(
+      Vector::createFromItems(entry.annotations.map(a -> JSON.String(a))),
+    ),
+    "execution_mode" => JSON.String(entry.executionMode),
+    "tparams" => JSON.Array(
+      Vector::createFromItems(f.tparams.map(tp -> JSON.String(tp.name.id))),
+    ),
+    "tparam_constraints" => tparamConstraintsToJson(f.tparams, refs),
+    "params" => paramsToJson(f.params, refs),
+    "return_type" => typeToJson(f.return_, refs),
+  ]
+}
+
+private fun classDefToJson(
+  context: mutable SKStore.Context,
+  frontend: ReactiveFrontend.Outputs,
+  scopePkgs: readonly UnorderedSet<String>,
+  cls: I.ClassDef,
+  refs: mutable UnorderedSet<String>,
+): JSON.Object {
+  kindStr = cls.kind match {
+  | I.KClass() -> "class"
+  | I.KBase() -> "base"
+  | I.KTrait() -> "trait"
+  };
+  fields = cls.params match {
+  | None() -> JSON.Array(Vector[])
+  | Some(cp) -> paramsToJson(cp.params, refs)
+  };
+  childrenVec = mutable Vector<JSON.Value>[];
+  for (childName in cls.concrete_children) {
+    frontend.outerIst.maybeGetClass(context, childName) match {
+    | Some(childCls) if (inAbiTypeScope(childCls.name.pos.file, scopePkgs)) ->
+      refs.insert(childName);
+      childrenVec.push(JSON.String(childName))
+    | _ -> void
+    }
+  };
+  JSON.Object[
+    "kind" => JSON.String(kindStr),
+    "is_value" => JSON.Bool(cls.value.isSome()),
+    "is_mutable" => JSON.Bool(cls.mutable_.isSome()),
+    "is_native" => JSON.Bool(cls.native_.isSome()),
+    "tparams" => JSON.Array(
+      Vector::createFromItems(cls.tparams.map(tp -> JSON.String(tp.name.id))),
+    ),
+    "tparam_constraints" => tparamConstraintsToJson(cls.tparams, refs),
+    "extends" => parentsToJson(cls.extends_, refs),
+    "uses" => parentsToJson(cls.use, refs),
+    "fields" => fields,
+    "children" => JSON.Array(childrenVec.chill()),
+  ]
+}
+
+fun render(
+  context: mutable SKStore.Context,
+  frontend: ReactiveFrontend.Outputs,
+  config: Config.Config,
+  planModules: Array<(String, Array<String>)> = Array[],
+): String {
+  scopePkgs = buildScopePackages(config, planModules);
+  exportsVec = mutable Vector<AbiFunEntry>[];
+  importsVec = mutable Vector<AbiFunEntry>[];
+  for (fFile in frontend.funs.getArray(context, SKStore.UnitID::singleton)) {
+    f = fFile.value;
+    if (!inAbiScope(f, config, scopePkgs)) continue;
+    classifyFun(f, config) match {
+    | None() -> void
+    | Some(entry) ->
+      if (entry.direction == "export") {
+        exportsVec.push(entry)
+      } else {
+        importsVec.push(entry)
+      }
+    }
+  };
+  exportsVec.sort();
+  importsVec.sort();
+  checkDuplicateSymbols(exportsVec, importsVec);
+
+  refs = mutable UnorderedSet<String>[];
+  exportsJson = Vector::createFromItems(
+    exportsVec.toArray().map(e -> funEntryToJson(e, refs)),
+  );
+  importsJson = Vector::createFromItems(
+    importsVec.toArray().map(e -> funEntryToJson(e, refs)),
+  );
+
+  // Transitive closure of referenced user-defined types within ABI scope.
+  // Out-of-scope types (e.g. prelude `Array`/`Sequence`/`Option`/`Show`) stay
+  // as `{kind: "apply", name, args}` references without expanding prelude
+  // hierarchy/children into `abi["types"]`.
+  visited = mutable UnorderedSet<String>[];
+  typesMap = SortedMap<String, JSON.Value>[];
+  loop {
+    batch = mutable Vector<String>[];
+    for (name in refs) {
+      if (!visited.contains(name)) {
+        visited.insert(name);
+        batch.push(name)
+      }
+    };
+    if (batch.isEmpty()) break void;
+    for (name in batch) {
+      frontend.outerIst.maybeGetClass(context, name) match {
+      | Some(cls) if (inAbiTypeScope(cls.name.pos.file, scopePkgs)) ->
+        !typesMap = typesMap.set(
+          name,
+          classDefToJson(context, frontend, scopePkgs, cls, refs),
+        )
+      | _ -> void
+      }
+    }
+  };
+
+  orderedTypes = mutable Map<String, JSON.Value>[];
+  for (k => v in typesMap) {
+    orderedTypes.set(k, v)
+  };
+  root = JSON.Object[
+    "version" => JSON.IntNumber(kAbiSchemaVersion),
+    "target" => JSON.String(config.target),
+    "exports" => JSON.Array(exportsJson),
+    "imports" => JSON.Array(importsJson),
+    "types" => JSON.Object(orderedTypes.chill()),
+  ];
+
+  root.encode() + "\n"
+}
+
+fun writeIfChanged(abiPath: String, rendered: String): void {
+  if (FileSystem.isDirectory(abiPath)) {
+    throw SkipError.CompileFailureException{
+      message => `--emit-abi output path '${abiPath}' is a directory\n`,
+    }
+  };
+  same =
+    FileSystem.exists(abiPath) &&
+    (try {
+      FileSystem.readTextFile(abiPath) == rendered
+    } catch {
+    | _ -> false
+    });
+  if (same) {
+    return void
+  };
+  BuildManifest.writeAtomic(abiPath, rendered)
+}
+
+module end;

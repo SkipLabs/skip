@@ -152,9 +152,31 @@ fun computeSignature(
   f = values.first.value;
   conf = r.get(config, SKStore.IID(0)).value;
   isNative = f.kind == IR.KNative();
+  intrinsic = f.isIntrinsic();
+  if (
+    isNative &&
+    !conf.isWasm() &&
+    !intrinsic &&
+    annotationParam(f, "@wasm_import").isSome() &&
+    annotationParam(f, "@cpp_extern").isNone() &&
+    annotationParam(f, "@cpp_runtime").isNone()
+  ) {
+    SkipError.error(
+      f.pos,
+      `@wasm_import function '${
+        f.id.name
+      }' cannot be called on non-wasm target '${
+        conf.target
+      }' without a @cpp_extern or @cpp_runtime binding`,
+    )
+  };
   exportAnn = if (conf.isWasm()) "@wasm_export" else "@cpp_export";
   explicit = (if (isNative) {
-    Array["@cpp_extern", "@cpp_runtime"]
+    if (conf.isWasm()) {
+      Array["@wasm_import", "@cpp_extern", "@cpp_runtime"]
+    } else {
+      Array["@cpp_extern", "@cpp_runtime"]
+    }
   } else {
     Array[exportAnn, "@export"]
   }).foldl(
@@ -174,7 +196,6 @@ fun computeSignature(
       annotationParam(f, exportAnn).isSome() ||
       annotationParam(f, "@export").isSome());
   exported = wasmExport || (!isNative && isDisasm(f, conf));
-  intrinsic = f.isIntrinsic();
   // An intrinsic is expanded at call sites; its symbol names an internal
   // wrapper (used only by method tables), even when the declaration also
   // carries a @cpp_extern fallback for compilers without the intrinsic.

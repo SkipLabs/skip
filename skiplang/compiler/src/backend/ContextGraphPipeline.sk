@@ -1000,7 +1000,71 @@ private fun runInner(
     out.toArray()
   };
 
-  runResult = graph.run{targets => Some(targets), inputs => activeInputs};
+  renderAbi = () ->
+    config.emitAbiPath.map(_ -> {
+      planModules = declOpt
+        .map(dc -> AbiEmit.scopeModulesFromPlan(dc.plan))
+        .default(Array[]);
+      graph.read(feId, feSnap -> {
+        ctx = feSnap.mclone();
+        ctx.!debugMode = debugStore;
+        ReactivePipeline.rendering(ctx, () ->
+          runCompilerPhase("next/emit_abi", () ->
+            AbiEmit.render(
+              ctx,
+              ReactivePipeline.ensureFrontend(
+                ctx,
+                config.allowModulePrivateAccess,
+              ),
+              config,
+              planModules,
+            )
+          )
+        )
+      })
+    });
+
+  // When `--emit-abi` is requested alongside a backend/link build, drain and
+  // validate the frontend + ABI BEFORE running backend/link so ABI errors
+  // never leave a newly written binary or manifest behind (matching Pipeline.sk).
+  (renderedAbiOpt, runResult) = if (
+    config.emitAbiPath.isSome() &&
+    needBackend
+  ) {
+    feOnlyInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
+    for (k => v in activeInputs) {
+      if (
+        k == feId ||
+        (declOpt.map(d -> d.hasExtern).default(false) && k == extId)
+      ) {
+        feOnlyInputs.set(k, v)
+      }
+    };
+    feResult = graph.run{targets => Some(Array[feId]), inputs => feOnlyInputs};
+    if (Environ.varOpt("SKC_CG_TRACE").isSome()) {
+      for (id => st in feResult.stats) {
+        print_error(
+          `[cg] stage=${id} executed=${st.executed} cloned=${
+            st.cloned
+          } rebased=${st.rebased} tick=${st.tick}\n`,
+        )
+      }
+    };
+    abiOpt = renderAbi();
+    restInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
+    for (k => v in activeInputs) {
+      if (!feOnlyInputs.containsKey(k)) {
+        restInputs.set(k, v)
+      }
+    };
+    restResult = graph.run{targets => Some(targets), inputs => restInputs};
+    (abiOpt, restResult)
+  } else {
+    res = graph.run{targets => Some(targets), inputs => activeInputs};
+    // Validate and render ABI BEFORE `--emit=sklib` and `writeManifests`.
+    abiOpt = renderAbi();
+    (abiOpt, res)
+  };
 
   if (Environ.varOpt("SKC_CG_TRACE").isSome()) {
     for (id => st in runResult.stats) {
@@ -1016,9 +1080,20 @@ private fun runInner(
   if (!config.check && config.emit == "sklib") {
     graph.read(feId, feSnap -> {
       ctx = feSnap.mclone();
+      ctx.!debugMode = debugStore;
       ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, config))
     })
   };
+
+  // Write `--emit-abi` metadata after full build success and BEFORE atomic
+  // declarative build manifests (matching Pipeline.sk).
+  config.emitAbiPath.each(abiPath -> {
+    invariant(
+      renderedAbiOpt.isSome(),
+      `Expected rendered ABI metadata before writing '${abiPath}'`,
+    );
+    AbiEmit.writeIfChanged(abiPath, renderedAbiOpt.fromSome())
+  });
 
   // Emit atomic declarative build manifests after a fully successful build.
   declOpt.each(dc -> {
