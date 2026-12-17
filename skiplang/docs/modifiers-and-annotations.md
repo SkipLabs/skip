@@ -548,10 +548,12 @@ extend a base class — violating that is a compile error during naming (caught 
 
 ### Data representation
 
-**`@tagged_int`** opts an immutable, final, non-generic class with a single
-immutable `Int` field into a 1-word tagged immediate representation on 64-bit
-native targets, avoiding heap allocation when stored polymorphically (for
-example, under a `base class` or inside an `Option`/collection).
+**`@tagged_int`** (and **`@tagged_int("N")`**) opts an immutable, final,
+non-generic class with a single immutable integer-like field (`Int`, `UInt64`,
+`Int32`, `UInt32`, `Int16`, `UInt16`, `Int8`, `UInt8`, `Char`, or `Bool`) into
+an unboxed immediate representation, avoiding heap allocation when stored
+polymorphically under a `base class` or inside an `Option`, `value class`, or
+`Array`.
 
 ```skip
 base class Expr {
@@ -565,7 +567,7 @@ class Lit(n: Int) extends Expr {
   }
 }
 
-@tagged_int
+@tagged_int("31")
 class Var(id: Int) extends Expr {
   fun eval(): Int {
     this.id
@@ -584,29 +586,55 @@ class Add(lhs: Expr, rhs: Expr) extends Expr {
 - The class must be final, non-`value`, non-`mutable`, non-`native`, and
   non-generic (no type parameters).
 - It must declare (or inherit) exactly one field, and that field must be
-  immutable and of type `Int`.
-- It cannot take annotation arguments (`@tagged_int(...)`) and cannot be
-  combined with `@cpp_export`.
+  immutable and of type `Int`, `UInt64`, `Int32`, `UInt32`, `Int16`, `UInt16`,
+  `Int8`, `UInt8`, `Char`, or `Bool`.
+- It may take an optional single string argument **`@tagged_int("N")`** giving
+  an explicit positive integer bit width (`1 <= N <= min(inferredBits, 63)`,
+  or `<= 61` in a multi-subclass shared `base class` component), where
+  `inferredBits` is 21 for `Char`, 1 for `Bool`, and the type width for integer
+  types. Omit the argument for full 64-bit `Int`/`UInt64` values with heap
+  overflow.
+- It cannot be combined with `@cpp_export`.
 - At most 4 `@tagged_int` subclasses may share a `base class` (or a transitive
   connected component of shared `base class`es). Ordinary heap subclasses may
   freely coexist under the same `base class`.
 
-**Encoding and overflow semantics** (64-bit native targets):
+**Representation, bounds, and overflow semantics**:
 
-- **Single `@tagged_int` class** in its base-class component (or standalone):
-  signed 63-bit integers (`-(1 << 62)` .. `(1 << 62) - 1`) are encoded inline in
-  the pointer word as `(n << 1) | 1` and decoded with an arithmetic right shift
-  by 1.
-- **2–4 `@tagged_int` subclasses** sharing a `base class` component: classes are
-  assigned deterministic subtags `0..3` sorted by class name, and signed 61-bit
-  integers (`-(1 << 60)` .. `(1 << 60) - 1`) are encoded as
-  `(n << 3) | (subtag << 1) | 1` and decoded with an arithmetic right shift by 3.
-- **Overflow fallback:** values outside the inline range seamlessly allocate a
-  normal NOSCAN heap object of the same class; `with` updates re-encode back to
-  an immediate whenever the updated `Int` fits, preserving a canonical
-  representation.
-- **32-bit targets (e.g. `wasm32`):** `@tagged_int` transparently falls back to
-  normal heap allocation with identical semantics.
+- **Standalone non-overflowing classes (`KTaggedInt`):** a standalone
+  `@tagged_int` class (no `extends`) with a narrow field (`<= 32` bits, `Char`,
+  or `Bool`) or an explicit `@tagged_int("N")` bound is scalarized directly to
+  an `i8`, `i16`, `i32`, or `i64` integer on **both 64-bit native and 32-bit
+  `wasm32` targets** (1/2/4/8 bytes in `value class`es and NOSCAN `Array`s,
+  zero tagging shifts, zero heap allocation). Whenever `valueBits < storageBits`
+  (for example `Bool`, `Char`, `@tagged_int("7")`, `@tagged_int("15")`,
+  `@tagged_int("31")`, or `@tagged_int("63")`), `Option<T>` (and `Option` of
+  any `value class` containing `T`) packs `None` into unused negative integer
+  sentinels starting at `storageMin` with zero extra flag bytes.
+- **Polymorphic subclasses and standalone full 64-bit classes (64-bit native):**
+  subclasses of a `base class` stay 64-bit pointer-sized so covariant
+  `Array<+T>` layouts stay identical between `Array<Sub>` and `Array<Base>`:
+  - **Single `@tagged_int` class** in its component: 63-bit values are encoded
+    inline as `(n << 1) | 1` (signed `-(1 << 62) .. (1 << 62) - 1`, or unsigned
+    `0 .. (1 << 63) - 1` for `UInt64`).
+  - **2–4 `@tagged_int` subclasses** sharing a `base class` component: classes
+    are assigned deterministic subtags `0..3` sorted by class name, and 61-bit
+    values are encoded as `(n << 3) | (subtag << 1) | 1`.
+  - **Overflow vs. explicit bounds:** bare 64-bit `Int`/`UInt64` fields fall
+    back to a normal NOSCAN heap object when a value exceeds the inline range,
+    and `with` updates re-encode back to an immediate whenever the updated value
+    fits. Narrow fields (`<= 32` bits, `Char`, `Bool`) and explicitly bounded
+    `@tagged_int("N")` classes never overflow: construction and `with` emit a
+    cold runtime range check when `N < inferredBits` (constant-folded away for
+    in-range literals; traps via `UnreachableWithExplanation` on out-of-range
+    values), eliminating heap fallback, write barriers, and GC safepoints.
+    When every live subclass of a `base class` is a non-overflowing
+    `@tagged_int` class, virtual dispatch, `TypeSwitch`, `GetField`, and `with`
+    also omit bit-0 and heap-fallback checks completely.
+- **32-bit targets (e.g. `wasm32`):** standalone non-overflowing classes still
+  use compact `KTaggedInt` integer storage; polymorphic subclasses and full
+  64-bit `@tagged_int` classes transparently fall back to normal heap
+  allocation with identical semantics.
 - **Canonical BLAKE3 digests (`SKIP_canonical_blake3`):** `(shift, subtag)` is
   assigned deterministically over all declared `@tagged_int` classes in a
   hierarchy component (independent of dead-code elimination). Because tagged
