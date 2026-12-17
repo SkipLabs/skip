@@ -172,6 +172,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@alloc",
     "@allow_tracked_call",
     "@always_inline",
+    "@bind",
     "@cpp_extern",
     "@cpp_export",
     "@cpp_runtime",
@@ -179,6 +180,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@debug",
     "@disasm",
     "@export",
+    "@ffi_mode",
     "@gc",
     "@intrinsic",
     "@may_alloc",
@@ -189,6 +191,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@synonym",
     "@tagged_int",
     "@wasm_export",
+    "@wasm_import",
   ].map(name -> (name, name)).collect(Map);
   for (annotation in annotations) {
     base = if (annotation.contains("(")) {
@@ -242,6 +245,11 @@ base class Callable_def{
     ).isSome() ||
       annotationsContainParam(
         this.annotations,
+        "@wasm_import",
+        this.name.i0,
+      ).isSome() ||
+      annotationsContainParam(
+        this.annotations,
         "@cpp_runtime",
         this.name.i0,
       ).isSome() ||
@@ -266,10 +274,10 @@ base class Callable_def{
     if (this.native_.isSome() && !this.isLoweredNatively()) {
       SkipError.error(
         this.name.i0,
-        `Native ${this.what()} must be declared with @cpp_extern, @cpp_runtime, or @intrinsic`,
+        `Native ${this.what()} must be declared with @cpp_extern, @cpp_runtime, @wasm_import, or @intrinsic`,
       )
     };
-    if (
+    hasCppExtern =
       annotationsContainParam(
         this.annotations,
         "@cpp_extern",
@@ -279,13 +287,25 @@ base class Callable_def{
         this.annotations,
         "@cpp_runtime",
         this.name.i0,
-      ).isSome()
-    ) {
+      ).isSome();
+    hasWasmImport = annotationsContainParam(
+      this.annotations,
+      "@wasm_import",
+      this.name.i0,
+    ).isSome();
+    if (hasCppExtern || hasWasmImport) {
+      annLabel = if (hasCppExtern && hasWasmImport) {
+        "@cpp_extern/@cpp_runtime/@wasm_import"
+      } else if (hasCppExtern) {
+        "@cpp_extern/@cpp_runtime"
+      } else {
+        "@wasm_import"
+      };
       this.params.each(param -> {
         if (param.value.isSome()) {
           SkipError.error(
             param.name.i0,
-            `External native ${this.what()} (@cpp_extern/@cpp_runtime) cannot have default parameter values; wrap the native call in a regular Skip function instead`,
+            `External native ${this.what()} (${annLabel}) cannot have default parameter values; wrap the native call in a regular Skip function instead`,
           )
         }
       })
@@ -327,7 +347,8 @@ base class Callable_def{
       }
     } else if (
       annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
-      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome()
+      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome() ||
+      annotationsContainParam(annotations, "@wasm_import", pos).isSome()
     ) {
       if (noAlloc && mayAlloc) {
         SkipError.error(

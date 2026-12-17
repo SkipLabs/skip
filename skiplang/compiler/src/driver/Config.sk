@@ -89,6 +89,7 @@ class Config{
   buildRoot: ?String = None(),
   manifestPath: ?String = None(),
   compileCommandsPath: ?String = None(),
+  emitAbiPath: ?String = None(),
 } {
   static fun make(
     results: Cli.ParseResults,
@@ -169,6 +170,48 @@ class Config{
     buildRoot = results.maybeGetString("root");
     manifestPath = results.maybeGetString("manifest");
     compileCommandsPath = results.maybeGetString("compile-commands");
+    emitAbiPath = results.maybeGetString("emit-abi").map(raw -> {
+      trimmed = raw.trim();
+      if (trimmed.isEmpty()) {
+        print_error("--emit-abi requires a non-empty output path.\n");
+        skipExit(2)
+      };
+      if (
+        trimmed.endsWith("/") ||
+        trimmed == "." ||
+        trimmed == ".." ||
+        trimmed.endsWith("/.") ||
+        trimmed.endsWith("/..") ||
+        FileSystem.isDirectory(trimmed)
+      ) {
+        print_error(`--emit-abi output path '${trimmed}' is a directory.\n`);
+        skipExit(2)
+      };
+      trimmed
+    });
+    emitAbiPath.each(abiPath -> {
+      cwd = Environ.current_dir();
+      normPath = (p: String) ->
+        Path.normalize(if (Path.isAbsolute(p)) p else Path.join(cwd, p));
+      normAbi = normPath(abiPath);
+      checkCollision = (flagName: String, otherOpt: ?String) ->
+        otherOpt.each(other -> {
+          if (!other.isEmpty() && other != "-" && normPath(other) == normAbi) {
+            print_error(
+              `--emit-abi output path '${abiPath}' collides with ${flagName} '${other}'.\n`,
+            );
+            skipExit(2)
+          }
+        });
+      if (!results.getBool("check")) {
+        checkCollision("--output", Some(output))
+      };
+      checkCollision("--manifest", manifestPath);
+      checkCollision("--compile-commands", compileCommandsPath);
+      checkCollision("--state-db", results.maybeGetString("state-db"));
+      checkCollision("--init", results.maybeGetString("init"));
+      checkCollision("--data", results.maybeGetString("data"))
+    });
     if (buildPlan.isSome() && !buildModules.isEmpty()) {
       print_error("Cannot combine --plan with --module.\n");
       skipExit(2)
@@ -343,6 +386,7 @@ class Config{
       buildRoot,
       manifestPath,
       compileCommandsPath,
+      emitAbiPath,
     }
   }
 
@@ -402,6 +446,7 @@ class Config{
       no_link => false,
       stopAfterSpecialization => false,
       verbose => false,
+      emitAbiPath => None(),
     }
   }
 
