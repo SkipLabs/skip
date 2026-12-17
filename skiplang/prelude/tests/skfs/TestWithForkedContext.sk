@@ -174,4 +174,43 @@ fun testRunForkedReadsResultBeforeDestroyObstack(): void {
   )
 }
 
+@test
+fun testRunForkedDetectsConcurrentMetadataOnlyCommit(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  dirName = SKStore.DirName::create("/test_run_forked_meta_commit/");
+  _ = SKStore.runWithResult(ctx ~> {
+    _ = ctx.mkdir(SKStore.SID::keyType, SKStore.StringFile::type, dirName);
+    ctx.update()
+  });
+
+  // Inside runForked, concurrently commit a metadata-only change on origin
+  // (`purgeFrom`) that does not bump tick or mutationSeq. runForked must not
+  // take the uncontended fast-path and overwrite origin's `purgeFrom`.
+  res = SKStore.runForked(ctx ~> {
+    _ = SKStore.runWithResult(origCtx ~> {
+      origCtx.!purgeFrom = (_, _) ~> SKStore.Tick(99999)
+    });
+    dir = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      dirName,
+    );
+    dir.writeArray(ctx, SKStore.SID("k"), Array[SKStore.StringFile("v")]);
+    ctx.update();
+    void
+  });
+  T.expectTrue(res is Success _);
+  gotTick = SKStore.runRead(ctx ~> {
+    d = ctx.unsafeGetDir(dirName);
+    ctx.purgeFrom(ctx, d)
+  });
+  T.expectEq(
+    gotTick,
+    SKStore.Tick(99999),
+    "runForked must preserve concurrent purgeFrom committed without tick/mutationSeq bump",
+  )
+}
+
 module end;

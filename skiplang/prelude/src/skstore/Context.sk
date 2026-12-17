@@ -7067,6 +7067,7 @@ fun runForked<T: frozen>(
     );
     Success(
       (
+        originSnap,
         startTick,
         startMutationSeq,
         cleanForkSnap,
@@ -7079,6 +7080,7 @@ fun runForked<T: frozen>(
   | exn -> Failure(exn)
   };
   (
+    originSnap,
     startTick,
     startMutationSeq,
     cleanForkSnap,
@@ -7101,7 +7103,8 @@ fun runForked<T: frozen>(
     latestTick = latestOrigin.getTick();
     syncResult = if (
       latestTick == startTick &&
-      latestOrigin.getMutationSeq() == startMutationSeq
+      latestOrigin.getMutationSeq() == startMutationSeq &&
+      Runtime.phys_eq(latestOrigin, originSnap)
     ) {
       Success(cleanForkSnap)
     } else {
