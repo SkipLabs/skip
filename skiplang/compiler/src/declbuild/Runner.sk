@@ -3414,19 +3414,26 @@ fun runDeferredLlvmUnits(
   // `.ll` file with `available_externally` definitions. Unchanged helper sets
   // keep the exact same file and content hash so `.stamp` hits skip rebuilds.
   helperCache = mutable Map<String, Array<String>>[];
+  rtCache = mutable Map<String, String>[];
   extraByUnit = mutable Vector<Array<String>>[];
   for (u in units) {
     extras = mutable Vector<String>[];
     if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      aePath = prepareRuntimeInlineIr(
-        context,
-        h,
-        rtPath,
-        helpersDir,
-        options.skcVersion,
-        now,
-      );
+      aePath = rtCache.maybeGet(rtPath) match {
+      | Some(cached) -> cached
+      | None() ->
+        res = prepareRuntimeInlineIr(
+          context,
+          h,
+          rtPath,
+          helpersDir,
+          options.skcVersion,
+          now,
+        );
+        rtCache.set(rtPath, res);
+        res
+      };
       extras.push(aePath)
     };
     if (!u.inlineSkipHelpers.isEmpty()) {
@@ -4531,6 +4538,7 @@ fun runPlan(
   deferredLlvmUnits = mutable Vector<BuildPlan.LlvmTranslationUnit>[];
   llvmEntries = mutable Vector<(SKStore.SID, LlvmUnitSpecFile)>[];
   activeLlvmKeys = mutable UnorderedSet<String>[];
+  rtCache = mutable Map<String, String>[];
   for (u in plan.llvmUnits) {
     if (!u.inlineSkipHelpers.isEmpty()) {
       _ = syncFile(context, h, u.source, false, now);
@@ -4544,15 +4552,21 @@ fun runPlan(
     for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
     extras = if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
-      aePath = prepareRuntimeInlineIr(
-        context,
-        h,
-        rtPath,
-        helpersDir,
-        options.skcVersion,
-        now,
-      );
+      aePath = rtCache.maybeGet(rtPath) match {
+      | Some(cached) -> cached
+      | None() ->
+        helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
+        res = prepareRuntimeInlineIr(
+          context,
+          h,
+          rtPath,
+          helpersDir,
+          options.skcVersion,
+          now,
+        );
+        rtCache.set(rtPath, res);
+        res
+      };
       Array[aePath]
     } else {
       Array<String>[]
