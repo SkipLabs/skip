@@ -1,8 +1,7 @@
 #!/bin/bash
 
 # Print a content hash of the inputs that produce the native build artifacts
-# cached by the skipruntime CircleCI jobs (see the native-cache-restore/save
-# commands in ci/circleci_preamble.yml):
+# cached by the Buildkite skipruntime jobs via `bin/ci_bk_cache.sh`:
 #
 #   native     build/skipruntime/libskipruntime.so (host build),
 #              skipruntime-ts/wasm/dist/src/libskipruntime.wasm (wasm build) and
@@ -35,7 +34,7 @@ cd "$(dirname "$0")/.."
 kind="${1:?usage: native_artifacts_cache_key.sh <native|docker-so>}"
 
 # Transitive path-dependency closure of a Skargo.toml, printing package
-# directories. Same parsing as .circleci/generate_config.sh.
+# directories. Same parsing as bin/ci_select_jobs.sh.
 closure() {
   seen=""
   queue="$1"

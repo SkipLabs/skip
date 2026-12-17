@@ -11,7 +11,7 @@ import json
 import subprocess
 import sys
 
-REPO = "SkipLabs/skip"
+REPO = "mistralai/skip"
 SIGNATURE = (
     "-- AI-generated review by Mistral Vibe; "
     "model version not pinned in this session."

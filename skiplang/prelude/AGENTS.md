@@ -26,7 +26,7 @@ Standard library (`std`), SKStore reactive engine, C/C++ native + Wasm runtime, 
 ## Gotchas
 
 - **Every package depends on `std`**: changes to `src/` or `runtime/` (outside `tests/` and `runtime/tests/`) trigger nearly the full CI matrix, and runtime/Makefile/libbacktrace edits enable `candidate_toolchain: true` (waiting on `compiler`).
-- **CI Docker image input**: all of `skiplang/prelude/` (`src/`, `build.sk`, `Makefile`, `runtime/`, `libbacktrace/`) is baked into `skiplabs/*:latest` via `make STAGE=0`. Merging a change triggers `docker-publish` on `main`; also check downstream [skjs](../../HACKING.md#downstream-skjs).
+- **CI Docker image input**: all of `skiplang/prelude/` (`src/`, `build.sk`, `Makefile`, `runtime/`, `libbacktrace/`) is baked into `mistralaishared.azurecr.io/skip/ci:latest` via `make STAGE=0`. Merging a change triggers `skip-docker-publish` on `main`; also check downstream [skjs](../../HACKING.md#downstream-skjs).
 - **Dual build files for runtime C files**: when adding/removing runtime `.c` files, update **both** `build.sk` and `runtime/Makefile` (and `preamble/` if adding new `@cpp_extern` intrinsics).
 - **Wasm ABI**: match `@cpp_extern` return/argument types to the C ABI (e.g. `Int32` for `uint32_t`, never `Bool`); see [skiplang/docs/tooling-and-ffi.md](../docs/tooling-and-ffi.md).
 - **Incremental performance invariants (`FixpointDir.sk` / `src/skstore/` / `runtime/`)**:

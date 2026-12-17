@@ -116,7 +116,7 @@ def test_dag_and_warden_step_keys() -> None:
         for k in expected_keys[:-1]:
             assert steps[k]["agents"]["resource_class"] == "cpu-16x48gi"
 
-        # Promote steps reuse /usr stage0 in skiplabs/ci.
+        # Promote steps reuse /usr stage0 in the CI image.
         assert steps["promote-skc"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
         assert steps["promote-aux"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
 
@@ -182,6 +182,7 @@ def test_check_bootstrap_token_script() -> None:
             bin_dir,
             "curl",
             f"""#!/bin/bash
+cat >/dev/null
 url="${{@: -1}}"
 echo "$url" >> "{log_file}"
 case "${{TEST_MODE:-pat_ok}}:$url" in

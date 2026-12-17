@@ -5,7 +5,7 @@
 # read-only, or missing org approval otherwise fails only at the push step,
 # after the whole compiler has already been rebuilt and tested.
 #
-# Uses pure `curl` + `jq` (no `gh` CLI required) so it runs inside `skiplabs/ci`.
+# Uses pure `curl` + `jq` (no `gh` CLI required) so it runs inside the CI image.
 # For classic PATs, `GET /repos/<repo>` reports `.permissions.push == true`.
 # For GitHub App installation tokens (such as short-lived tokens minted by
 # Warden), `GET /repos/<repo>` either omits `.permissions` or reports

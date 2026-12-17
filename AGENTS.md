@@ -23,8 +23,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | `examples/` | End-to-end Docker apps (`hackernews`, `chatroom`, `blogger`, `cache_invalidation`) |
 | `benchmarks/` | Reproducible fine-grained performance/memory/size benchmarks (not run on CI) — see [benchmarks/README.md](benchmarks/README.md) |
 | `bin/` | CI, release, formatting, bootstrap-bump, and merge-bot scripts — see [bin/README.md](bin/README.md) |
-| `.buildkite/` | Buildkite CI entrypoint (`pipeline.yml`) and dynamic pipeline generator (`generate_pipeline.py`) |
-| `.github/workflows/` | Non-gating workflows (`actionlint`, `docs`, `docker-publish`, `bump-bootstrap`, `codeql`) |
+| `.buildkite/` | Buildkite CI entrypoints (`pipeline.yml`, `docker-publish.yml`, `bump-bootstrap.yml`) and dynamic pipeline generators |
 
 ## Commands (from repo root unless noted)
 
@@ -51,7 +50,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
   - `skiplang/prelude/src/{core,stdlib}/`, first-party `skiplang/*` packages -> `stdlib.md`
   - `skiplang/prelude/src/skstore/` -> `SKStore.md`
   - `skiplang/skargo/`, `skiplang/sktest/`, `skiplang/prelude/{runtime,preamble,ts}/` -> `tooling-and-ffi.md`
-- **Keep syntax grammars in sync**: whenever a PR changes Skiplang syntax, keywords, literals, operators, annotations, or parser rules (`skiplang/compiler/src/frontend/{SkipLexer,SkipParser,TokenKind,keywords}.sk`), update `skiplang/tree-sitter-skip/` (`grammar.js`, `queries/`, and tests; verify with `npx tree-sitter generate && npx tree-sitter test` and parsing all valid repo `.sk` files) in the same PR and open a matching PR on [SkipLabs/vscode-skip](https://github.com/SkipLabs/vscode-skip) (`syntaxes/skip.tmLanguage.json`).
+- **Keep syntax grammars in sync**: whenever a PR changes Skiplang syntax, keywords, literals, operators, annotations, or parser rules (`skiplang/compiler/src/frontend/{SkipLexer,SkipParser,TokenKind,keywords}.sk`), update `skiplang/tree-sitter-skip/` (`grammar.js`, `queries/`, and tests; verify with `npx tree-sitter generate && npx tree-sitter test` and parsing all valid repo `.sk` files) in the same PR.
 - **Keep `benchmarks/` in sync for perf, memory, or size work**: whenever a PR targets or claims a performance, memory/RSS, GC pause, binary/Wasm size, IR/vtable, or throughput improvement — or modifies a hot path — run the matching benchmarks (`./benchmarks/run.py for-diff` / `ab --base origin/main --for-diff --markdown`) and report the reproducible command and before/after numbers in the PR body. If no existing benchmark isolates the new measure you care about, add a fine-grained benchmark under `benchmarks/` in the same PR (following [benchmarks/README.md](benchmarks/README.md#adding-a-new-benchmark): register accurate `source_paths` globs + PR number in `benchmarks/lib/suite_*.py`, update `benchmarks/README.md`, and never commit a `Skargo.toml` under `benchmarks/`).
 - **Tests**: add or update tests with every code change. Run only the narrowest relevant suite locally; don't run full CI unless needed. Adding or editing benchmark workloads under `benchmarks/` (`suite_*.py`, `*.c`, `*.sk`, `*.mjs`) does not require unit tests (verify locally with `--quick` or via the `run-benchmarks` PR label; `make check-sh` smoke-checks catalog registration); changes to benchmark harness plumbing (`benchmarks/lib/{bench_harness,catalog}.py`, `benchmarks/run.py`, `bin/ci_benchmarks.py`) should update `benchmarks/test_harness.py` or `bin/ci_benchmarks.py selftest`.
 - **No non-trivial embedded code in strings or configs**: avoid embedding multi-line scripts or non-trivial code inside YAML workflows, Makefiles, shell heredocs, or source strings — place it in a dedicated source file (e.g. under `bin/` or the relevant module) so formatters (`make check-fmt`), linters (`make check-sh`), typecheckers, and tests cover it.
@@ -80,5 +79,5 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 
 ## CI & deeper docs
 
-- Buildkite gates PRs via the build-level `buildkite/skip` status. Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs. GitHub Actions `docker-publish` build/merge jobs are skipped on PRs by design.
+- Buildkite gates PRs via the build-level `buildkite/skip` status. Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs.
 - CI time budget (keep full pipeline < 15–20 min), CI Docker image publishing, downstream `skjs` impact, and merge-bot details: [HACKING.md](HACKING.md).

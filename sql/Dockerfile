@@ -1,9 +1,10 @@
-# Default to skiplabs/skip so standalone `docker build -f sql/Dockerfile .`
-# works without bake. docker-bake.hcl sets SKIP_BASE_IMAGE=skiplabs/skip-base
-# and overrides the skiplang-toolchain context with target:skiplang-toolchain
-# so the heavy Java/Bun/Playwright/Gradle layer sits BELOW the small
-# COPY --link toolchain layers and stays cached across prelude/bootstrap edits.
-ARG SKIP_BASE_IMAGE=skiplabs/skip
+# Default to the internal ACR CI image so standalone
+# `docker build -f sql/Dockerfile .` works without bake. docker-bake.hcl sets
+# SKIP_BASE_IMAGE=skiplabs/skip-base and overrides the skiplang-toolchain
+# context with target:skiplang-toolchain so the heavy Java/Bun/Playwright/Gradle
+# layer sits BELOW the small COPY --link toolchain layers and stays cached
+# across prelude/bootstrap edits.
+ARG SKIP_BASE_IMAGE=mistralaishared.azurecr.io/skip/ci:latest
 
 FROM ${SKIP_BASE_IMAGE} AS tools
 

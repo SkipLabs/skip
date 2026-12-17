@@ -438,7 +438,7 @@ def render_issue_markdown(
         f"## Confirmed Weekly Benchmark Regression ({date_utc})",
         "",
         f"- **Head commit**: `{head_sha[:9]}` (`main`)",
-        "- **Runner**: `ubuntu-24.04` (`skiplabs/skip:latest`), same-VM counterbalanced interleaved A/B (`--runs 5`)",
+        "- **Runner**: `mistralaishared.azurecr.io/skip/ci:latest`, same-VM counterbalanced interleaved A/B (`--runs 5`)",
         f"- **Workflow run**: [View logs & JSON artifacts]({run_url})",
         "",
         "### Confirmed regressions",
@@ -865,7 +865,7 @@ def cmd_run(_args: argparse.Namespace) -> int:
     )
     runner_label = (
         os.environ.get("BENCH_RUNNER_LABEL", "").strip()
-        or "`ubuntu-24.04` (`skiplabs/skip:latest`)"
+        or "`mistralaishared.azurecr.io/skip/ci:latest`"
     )
     date_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
@@ -1305,7 +1305,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         head_sha="999988887777",
         date_utc="2026-12-11",
         run_url="https://example.invalid/run/1",
-        repo="SkipLabs/skip",
+        repo="mistralai/skip",
     )
     assert ISSUE_MARKER in issue_md
     assert "abcdef123...999988887" in issue_md

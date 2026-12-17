@@ -61,8 +61,8 @@ NON_BUILD_EXCLUDES=(
 # runs (its steps, Makefiles, scripts, npm/skargo/gradle builds) reads it;
 # anything not listed keeps triggering.
 NO_CI_JOB_EXCLUDES=(
-  # Docker image build, publish and bootstrap-bump scripts, run by GHA /
-  # Buildkite docker-publish or by hand. Regular CI jobs use the
+  # Docker image build, publish and bootstrap-bump scripts, run by Buildkite
+  # skip-docker-publish / bump-bootstrap or by hand. Regular CI jobs use the
   # already-published images and never build these (HACKING.md, "Publishing CI
   # Docker images").
   ':(exclude)bin/apt-install.sh'
@@ -71,9 +71,7 @@ NO_CI_JOB_EXCLUDES=(
   ':(exclude)bin/bump_bootstrap.sh'
   ':(exclude)bin/check_bootstrap_token.sh'
   ':(exclude)bin/check_ci_images.sh'
-  ':(exclude)bin/check_push_access.sh'
   ':(exclude)bin/ci_docker_publish.sh'
-  ':(glob,exclude)bin/release_docker*.sh'
   ':(exclude)sql/Dockerfile'
   ':(exclude)sql/server/core/Dockerfile'
   ':(exclude)sql/server/dev/Dockerfile'

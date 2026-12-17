@@ -1,9 +1,9 @@
-Dependabot watch (SkipLabs/skip) — full run.
+Dependabot watch (mistralai/skip) — full run.
 
 Two jobs each run:
 
 A) NEW dependabot PRs: list open PRs authored by app/dependabot on
-SkipLabs/skip that do NOT yet have a comment containing "AI-generated review
+mistralai/skip that do NOT yet have a comment containing "AI-generated review
 by Mistral Vibe". For each new PR:
 1. Triage it (deps + from->to + semver class, changed files, lockfile delta:
    added/removed/changed packages, new install scripts, unexpected changes;

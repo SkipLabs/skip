@@ -1,78 +1,40 @@
-# Releasing Docker and NPM artifacts
+# Building Docker and NPM artifacts
 
-The scripts in this directory are used to build docker images for local
-development and to build and release our Docker Hub and NPM artifacts.
+The scripts in this directory build Docker images for local development, drive
+Buildkite CI pipelines, and package NPM/runtime artifacts.
 
 ## Build Docker images
 
-The unified `docker_build.sh` script handles both local builds and releases.
+The unified `docker_build.sh` script handles local Docker image builds.
 Image definitions and dependencies live in `docker-bake.hcl`; BuildKit
 automatically parallelizes independent targets.
 
 ```
-docker_build.sh [--push] [--prod] [IMAGE...]
+docker_build.sh [--prod] [IMAGE...]
 ```
 
 - **Local build** (default): `docker_build.sh` builds all images for the native architecture
 - **Production build**: `docker_build.sh --prod` forces `linux/amd64`
-- **Release to Docker Hub**: `docker_build.sh --push IMAGE...` builds multi-arch and pushes
 
-Convenience wrappers are provided for common workflows:
+Convenience wrappers and CI helpers:
 
 - `build_docker_images.sh` — local build of all images
 - `build_prod_skdb_images.sh` — local production build (`--prod`)
-- `release_docker_ci_images.sh` — push the published images to Docker Hub by hand
-- `release_docker_skdb.sh` — push skdb image
-- `release_docker_skdb_dev_server.sh` — interactive push of dev server
-- `check_ci_images.sh` — check that every image Buildkite CI pulls is one we publish
-- `check_push_access.sh` — check the Docker Hub credentials can push every published image
-- `ci_benchmarks.py` — driver for `.github/workflows/benchmarks.yml` (on-demand PR/dispatch runs, weekly same-VM A/B regression detection, and sticky comment/issue reporting)
-- `ci_docker_publish.sh` — multi-arch Docker Hub bake + imagetools merge helper used by `.github/workflows/docker-publish.yml`
+- `check_ci_images.sh` — check that every internal Skip image Buildkite CI pulls is in `docker-bake.hcl`'s `ci` group
+- `ci_benchmarks.py` — driver for Buildkite on-demand PR/dispatch A/B benchmarks (`_PIPELINE_RUNTYPE=benchmarks`)
+- `ci_docker_publish.sh` — multi-arch ACR bake + imagetools merge + rollback helper used by Buildkite `skip-docker-publish` (`.buildkite/generate_docker_publish.py`)
 - `ci_select_jobs.sh` — change-impact job selector used by `.buildkite/generate_pipeline.py`
 
-## Publish the CI images
+## Publish the CI image
 
-The images in the `ci` group of `docker-bake.hcl` are published to Docker Hub by
-`.github/workflows/docker-publish.yml` — on every push to `main` that touches an
-image input (see the `push.paths` filter in that workflow), and on demand
-(`workflow_dispatch`, or by labeling a PR `docker-publish`). See
-[HACKING.md](../HACKING.md#publishing-ci-docker-images) for the full input list
-and manual-trigger criteria.
-
-That group is the single source of truth: the workflow and
-`release_docker_ci_images.sh` both take their image list from it, and
-`check_ci_images.sh` asserts every image Buildkite CI pulls is in it. Most of it is
-toolchain images — their final stages contain compiled binaries and apt packages
-but no repo source, so republishing them is not a release.
-
-`skdb-dev-server` is the exception, and the one image here users actually run. It
-bakes in source, so publishing it from main **is** a release of main:
-`skdb-dev-server:latest` tracks main as of the last publish, not the last tagged
-release. That trade is deliberate — left manual it went a year without a rebuild
-and rotted to 1 critical / 18 high severity advisories, on the image users run.
-
-`skdb-dev-server:quickstart` still carries release semantics and stays manual, via
-`release_docker_skdb_dev_server.sh`. Do not reach for it as the "safe" alternative
-to `:latest`: nothing refreshes it either, and it has not been rebuilt since
-2024-01-30, so it is further behind on security fixes than the `:latest` this
-group now keeps current. A pinned tag is only safer than a moving one if somebody
-re-cuts it.
-
-`skdb` is not in the group, so `skiplabs/skdb` is still published by hand.
-`skdb-builder` (which compiles the `skdb` binary directly on `skiplabs/skiplang`)
-is rebuilt on every publish as a link-only dependency of `skdb-dev-server`:
-bake forces such targets to `output=cacheonly`, so the binary is built fresh
-and consumed without assembling or pushing `skiplabs/skdb`.
-
-Adding an image to that group also needs the Docker Hub credentials to be able
-to push it — an existing repository is not enough if the token is scoped to a
-list. The workflow checks this up front (`check_push_access.sh`) and fails in
-seconds rather than after building everything, because Docker Hub grants a token
-with the scopes you have instead of refusing the ones you don't, so a missing
-push right otherwise only surfaces at the final push.
-
-Use `release_docker_ci_images.sh` only when the workflow is unavailable. It
-publishes the same images from your machine, using your own credentials.
+The `ci` group of `docker-bake.hcl` (`ci-image`) is published multi-arch
+(`linux/amd64` + `linux/arm64`) to `mistralaishared.azurecr.io/skip/ci:latest`
+(and immutable `YYYYMMDD-<sha12>` tags) by the Buildkite `skip-docker-publish`
+pipeline on every push to `main` that touches an image input, or manually with
+`SKIP_DOCKER_PUBLISH_FORCE=1`. To roll back `:latest` without rebuilding, run
+`skip-docker-publish` on `main` with `RETAG_LATEST_SOURCE=<YYYYMMDD>-<sha>`.
+See [HACKING.md](../HACKING.md#publishing-ci-docker-images) for the full input
+list, manual-trigger criteria, and local/Blokhus usage.
 
 ## Release NPM packages
 
@@ -126,7 +88,7 @@ The release procedure for the runtime library binary is:
    was/will be used for version `M.N.O` of the NPM packages. This leaves
    `libskipruntime.so-<OS>-<ARCH>` files in the `build` directory.
 
-2. Visit https://github.com/skiplabs/skip/releases/new
+2. Visit https://github.com/mistralai/skip/releases/new
 
 3. Click "Choose a tag"
 

@@ -20,36 +20,12 @@ group "default" {
   ]
 }
 
-# The set of images published to Docker Hub, and the single source of truth for
-# what both bin/release_docker_ci_images.sh and .github/workflows/docker-publish.yml
-# publish. bin/check_ci_images.sh asserts that every skiplabs/ image Buildkite
-# CI pulls appears here.
-#
-# Mostly toolchain images: their final stages contain compiled binaries and apt
-# packages but no repo source, so any commit on main can rebuild them and
-# republishing is not a release.
-#
-# skdb-dev-server is the exception. It bakes in source, so publishing it from
-# main IS a release of main, and its :latest tracks main rather than the last
-# tagged release. That is deliberate: left manual it went a year without a
-# rebuild and rotted to 1 critical / 18 high (#1363), and it is the only one of
-# these images that users actually run. A stale :latest is the worse failure.
-# Release-semantic tags (e.g. skdb-dev-server:quickstart) stay manual, via
-# bin/release_docker_skdb_dev_server.sh.
-#
-# skdb-builder is absent from the group but still gets rebuilt here as a
-# link-only dependency of skdb-dev-server: bake forces such targets to
-# output=cacheonly, so the skdb binary is built fresh directly on skiplang and
-# consumed without assembling or pushing skiplabs/skdb. Publishing
-# skiplabs/skdb itself stays manual.
-#
-# skiplang-bin-builder is published but never pulled by CI, which is why this
-# list cannot be derived from .buildkite/ -- and why it went a year without a
-# rebuild (#1338).
+# The set of CI images published by Buildkite `skip-docker-publish`
+# (.buildkite/generate_docker_publish.py) to `mistralaishared.azurecr.io/skip/*`.
+# `bin/check_ci_images.sh` asserts that every internal CI image Buildkite pulls
+# appears here.
 group "ci" {
-  targets = [
-    "skiplang", "skiplang-bin-builder", "skip", "ci-image", "skdb-dev-server",
-  ]
+  targets = ["ci-image"]
 }
 
 group "local" {

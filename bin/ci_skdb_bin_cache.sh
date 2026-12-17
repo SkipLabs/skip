@@ -1,19 +1,16 @@
 #!/bin/bash
 
-# CircleCI cache for the skdb release binary, used by the skdb and skdb-wasm
-# jobs through the skdb-bin-cache-restore / skdb-bin-cache-save commands in
-# ci/circleci_preamble.yml:
+# Buildkite cache helper for the skdb release binary, used by the skdb and
+# skdb-wasm jobs via `bin/ci_bk_cache.sh` in `.buildkite/generate_pipeline.py`:
 #
 #   ci_skdb_bin_cache.sh key    print a fingerprint of the binary's build inputs
-#                               (ci/circleci_preamble.yml snapshots it to /tmp/skdb-bin-key and
-#                               uses it as the restore_cache/save_cache key)
 #   ci_skdb_bin_cache.sh touch  after a restore, bump the cached binary's mtime
 #                               so make skips the rebuild against the freshly
 #                               checked-out sources
 #
 # The fingerprint covers everything `cd sql && skargo build --release --bin
 # skdb` reads: the sources and Skargo.toml of sql and its transitive path
-# dependencies (derived from the path = "..." entries like generate_config.sh
+# dependencies (derived from the path = "..." entries like ci_select_jobs.sh
 # derives them), the toolchain in /usr/bin and /usr/lib -- the image's stage0,
 # or the candidate stage0 that use-candidate-toolchain installed (the key is
 # computed after that step, so the two never share an entry) -- the native

@@ -1,8 +1,7 @@
 #!/bin/bash
 #
 # ci_stage0_cache.sh — compute the stage0 cache key and refresh restored mtimes
-# so `make STAGE=1` skips rebuilding stage0 on a cache hit.
-# Shared by CircleCI and Buildkite.
+# so `make STAGE=1` skips rebuilding stage0 on a cache hit in Buildkite CI.
 #
 # Usage:
 #   bin/ci_stage0_cache.sh key

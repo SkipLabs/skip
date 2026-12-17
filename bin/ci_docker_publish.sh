@@ -1,8 +1,8 @@
 #!/bin/bash
 #
-# ci_docker_publish.sh — shared multi-arch CI Docker image publisher.
-# Runs the exact same buildx bake (push-by-digest) and imagetools merge +
-# attestation verification on both GitHub Actions and Buildkite.
+# ci_docker_publish.sh — multi-arch CI Docker image publisher for Buildkite
+# (`skip-docker-publish`). Runs buildx bake (push-by-digest), imagetools merge
+# + attestation verification, and `:latest` rollback retagging.
 #
 # Usage:
 #   bin/ci_docker_publish.sh build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>
@@ -94,8 +94,8 @@ cmd_build_arch() {
   #   on internal cacheonly helper targets (stage0-objs, skip-base,
   #   skiplang-toolchain, skdb-builder).
   # - Inline cache embeds cache metadata directly into each pushed image
-  #   config (no extra registry tags) so both GHA and Buildkite reuse
-  #   unchanged base/tool layers from :latest.
+  #   config (no extra registry tags) so Buildkite reuses unchanged base/tool
+  #   layers from :latest.
   local entry t repo
   for entry in "${target_repos[@]}"; do
     IFS=$'\t' read -r t repo <<< "$entry"
@@ -108,59 +108,13 @@ cmd_build_arch() {
     )
   done
 
-  # Seed internal cacheonly helper targets from the published :latest images
+  # Seed internal cacheonly helper targets from the published :latest image
   # whose final layers contain their base stages.
-  local -A helper_registry_cache=(
-    [stage0-objs]="docker.io/skiplabs/skiplang-bin-builder"
-    [skip-base]="docker.io/skiplabs/skip"
-    [skiplang-toolchain]="docker.io/skiplabs/skiplang"
-    [skdb-builder]="docker.io/skiplabs/skiplang"
-  )
-  for t in "${!helper_registry_cache[@]}"; do
-    if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
-      local helper_ref="${helper_registry_cache[$t]}:latest"
-      if [ -n "$single_image" ]; then
-        helper_ref="$single_image:latest"
-      fi
-      bake_args+=(
-        --set "$t.cache-from=type=registry,ref=$helper_ref"
-      )
-    fi
-  done
-
-  # On GitHub Actions (when the Actions cache runtime env vars are exposed),
-  # also cache expensive intermediate builder stages (stage0-objs, C runtime
-  # archives, skdb-builder, Gradle deps/jar) in per-target GHA cache scopes.
-  # Deliberately skip GHA cache-to for skip-base, skip, and skdb-base: their
-  # large (~705 MB) tool layers are already cached via type=inline on Docker
-  # Hub :latest, keeping GHA cache usage well within the 10 GiB repo quota.
-  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
-     { [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; }; then
-    local gha_prefix="docker-publish-${arch}"
-    local -A gha_cache_to=(
-      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
-      [skiplang]="${gha_prefix}-skiplang"
-      [skdb-builder]="${gha_prefix}-skdb-builder"
-      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
-    )
-    local -A gha_cache_from=(
-      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
-      [stage0-objs]="${gha_prefix}-skiplang-bin-builder"
-      [skiplang]="${gha_prefix}-skiplang"
-      [skiplang-toolchain]="${gha_prefix}-skiplang"
-      [skip]="${gha_prefix}-skiplang"
-      [skdb-builder]="${gha_prefix}-skdb-builder"
-      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
-    )
-    for t in "${!gha_cache_from[@]}"; do
-      if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
-        bake_args+=(--set "$t.cache-from=type=gha,scope=${gha_cache_from[$t]}")
-      fi
-    done
-    for t in "${!gha_cache_to[@]}"; do
+  if [ -n "$single_image" ]; then
+    for t in stage0-objs skip-base skiplang-toolchain skdb-builder; do
       if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
         bake_args+=(
-          --set "$t.cache-to=type=gha,mode=max,scope=${gha_cache_to[$t]},compression=zstd,ignore-error=true"
+          --set "$t.cache-from=type=registry,ref=$single_image:latest"
         )
       fi
     done

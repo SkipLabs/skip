@@ -33,7 +33,7 @@ BENCH_RESOURCE_TIER = "xlarge"
 BENCH_ARTIFACTS = ["bench-out/**/*"]
 BENCH_RUNNER_LABEL = (
     f"Buildkite (`{gp.QUEUE}`, "
-    f"`{gp.RESOURCE_CLASSES[BENCH_RESOURCE_TIER]}`, `skiplabs/ci`)"
+    f"`{gp.RESOURCE_CLASSES[BENCH_RESOURCE_TIER]}`, `mistralaishared.azurecr.io/skip/ci`)"
 )
 
 

@@ -56,7 +56,7 @@ report() {
 }
 
 cache_key() {
-  echo "${BUILDKITE_STEP_KEY:-${CIRCLE_JOB:-local}}-$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)"
+  echo "${BUILDKITE_STEP_KEY:-local}-$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)"
 }
 
 mark() {
