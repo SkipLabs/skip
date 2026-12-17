@@ -103,8 +103,9 @@
 #   MERGE_BOT_QUEUE_LABEL    Opt-in label that queues a PR without GitHub
 #                            auto-merge (default: merge-queue; maintainers only).
 #                            Green+up-to-date labeled PRs are merged directly;
-#                            behind labeled PRs are promoted to auto-merge and
-#                            unlabeled before rebasing.
+#                            behind labeled PRs are promoted to auto-merge before
+#                            rebasing; red-CI labeled PRs are also considered
+#                            (rebased and/or handed to the CI fixer).
 #   MERGE_BOT_PATH_EST       jq body overriding the changed-paths CI heuristic
 #                            (path_est; $p = changed file paths -> seconds),
 #                            for repos reusing this script
@@ -614,9 +615,10 @@ JQ_CLASSIFY="$JQ_DEFS"'
 JQ_EST="$JQ_DEFS"'ci_est'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
-# Output: ready PRs (auto-merge or queue label + green CI, not stacked on an
-# unmerged parent), up-to-date first, then fastest expected CI first, ties by
-# PR number.
+# Output: ready PRs (green CI + auto-merge/queue-label, OR red CI + queue-label,
+# not stacked on an unmerged parent), green up-to-date first, then green
+# needs-rebase (fastest expected CI first), then red queue-label PRs (fastest
+# expected CI first), ties by PR number.
 # shellcheck disable=SC2016
 JQ_SCAN="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -629,7 +631,7 @@ JQ_SCAN="$JQ_DEFS"'
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
-  | select($cs == "green")
+  | select($cs == "green" or ($cs == "red" and has_queue_label($qlabel)))
   | ($pr | needs_rebase) as $nr
   # Never hand-rebase / force-push Dependabot branches; @dependabot rebase handles them.
   | select((($pr | is_dependabot) and $nr) | not)
@@ -649,7 +651,7 @@ JQ_SCAN="$JQ_DEFS"'
       fork: ((.headRepositoryOwner.login // "") != $owner),
       headRepoUrl: ("https://github.com/" + (.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") + ".git")
     }
-] | sort_by(if .upToDate then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] else [1, 0, .expectedCiSeconds, .number] end)'
+] | sort_by(if (.ciState == "green" and .upToDate) then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] elif .ciState == "green" then [1, 0, .expectedCiSeconds, .number] else [2, 0, .expectedCiSeconds, .number] end)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
 # Output: red-CI queued PRs (retry-red candidates), fastest expected CI first.
@@ -740,15 +742,20 @@ JQ_INFLIGHT="$JQ_DEFS"'
 # Input: scan output array. Output: scheduling decision.
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
-if ([.[] | select(.upToDate)] | length) > 0 then
-  ([.[] | select(.upToDate)] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
+if ([.[] | select(.upToDate and ((.ciState // "green") == "green"))] | length) > 0 then
+  ([.[] | select(.upToDate and ((.ciState // "green") == "green"))] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
    elif ($p.hasQueueLabel // false) then {action: "wait", pr: $p.number, hasQueueLabel: true}
    else {action: "wait", pr: $p.number} end)
-elif ([.[] | select(.needsRebase)] | length) > 0 then
-  ([.[] | select(.needsRebase)] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
+elif ([.[] | select(.needsRebase and ((.ciState // "green") == "green"))] | length) > 0 then
+  ([.[] | select(.needsRebase and ((.ciState // "green") == "green"))] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds, viaLabel: true}
    else {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds} end)
+elif ([.[] | select((.ciState // "") == "red" and (.hasQueueLabel // false))] | length) > 0 then
+  ([.[] | select((.ciState // "") == "red" and (.hasQueueLabel // false))] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
+  ((if $p.needsRebase then {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds, hasQueueLabel: true, ciState: "red"}
+    else {action: "fix-ci", pr: $p.number, est: $p.expectedCiSeconds, hasQueueLabel: true, ciState: "red"} end)
+   + (if ($p.viaLabel // false) then {viaLabel: true} else {} end))
 else
   {action: "idle"}
 end'
@@ -830,7 +837,7 @@ has_ci_context as $has_ci |
 
 # Input: array of PR objects (gh pr list); args: --arg base, --arg qlabel.
 # Output: dashboard rows for all queued PRs (auto-merge or queue label):
-# bucket = rebase | wait-merge | ci-running | stacked | ignored-red.
+# bucket = rebase | wait-merge | fix-red | ci-running | stacked | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -864,12 +871,12 @@ JQ_DASH="$JQ_DEFS"'
       stackedOn: $st.parent,
       stackedReason: $st.reason,
       bucket: (if $st.stacked then "stacked"
-               elif $cs == "red" then "ignored-red"
+               elif $cs == "red" then (if has_queue_label($qlabel) then "fix-red" else "ignored-red" end)
                elif $cs == "pending" then "ci-running"
                elif ($nr | not) then "wait-merge"
                else "rebase" end)
     }
-] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "stacked": 3, "ignored-red": 4}[$b]), .est, .number)'
+] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "fix-red": 2, "ci-running": 3, "stacked": 4, "ignored-red": 5}[$b]), .est, .number)'
 
 # Input: array of open PRs with comments; args: --arg qlabel.
 # Output: open un-queued PRs whose auto-merge was disabled by merge-bot.
@@ -1389,7 +1396,7 @@ cmd_board() {
     else
         jq -r '(.dash // [])[] |
             "  #\(.number)  \(.bucket)\t" +
-            (if .bucket == "ignored-red" then "failed: \(.failed | join(","))"
+            (if .bucket == "ignored-red" or .bucket == "fix-red" then "failed: \(.failed | join(","))"
              elif .bucket == "stacked" then (.stackedReason // "stacked")
              elif .bucket == "ci-running" then
                (if (.checksKind // "") == "jobs" then "\(.checksDone)/\(.checksTotal) jobs (est=\(.est)s)"
@@ -1884,6 +1891,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             rebase)
                 [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="REBASE #$d_pr (est $(tui_fmt_dur "$d_est"))"
                 ;;
+            fix-ci)
+                [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="FIX CI #$d_pr (est $(tui_fmt_dur "$d_est"))"
+                ;;
             wait)
                 if [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ]; then
                     if [ "$d_via" = "true" ]; then
@@ -1926,6 +1936,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                         nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
                         next_str=" · then REBASE #$npr (est $(tui_fmt_dur "$nest"))"
                         ;;
+                    fix-ci)
+                        npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                        nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
+                        next_str=" · then FIX CI #$npr (est $(tui_fmt_dur "$nest"))"
+                        ;;
                     wait)
                         npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
                         next_str=" · then WAIT #$npr"
@@ -1939,6 +1954,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             rebase)
                 pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
                 tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
+            fix-ci)
+                pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
+                tui_push_wrapped "${C_RED}${C_BOLD}" "  next:    FIX CI #$pr (red + '$QUEUE_LABEL', est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
             wait)
                 pr=$(jq -r '.decision.pr // "?"' <<<"$d")
                 if [ "$(jq -r '(.decision.hasQueueLabel // .decision.viaLabel // false)' <<<"$d")" = "true" ]; then
@@ -1988,8 +2006,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    wait-merge   Green + up-to-date — GitHub auto-merge (or bot for label) lands it"
             "    ci-running   CI pending (bot waits if up-to-date + auto-merge before picking next)"
             "    rebase       Green + behind/conflicting — picked fastest expected CI first"
+            "    fix-red      Red CI + '${QUEUE_LABEL}' — bot will rebase and/or fix/retry CI"
             "    stacked      Deferred until parent PR merges (non-main base or Stacked on #N)"
-            "    ignored-red  Red CI — skipped until fixed or retried with R / U"
+            "    ignored-red  Red CI (auto-merge only) — skipped until fixed, '${QUEUE_LABEL}' added, or R / U"
         )
         for line in "${hlines[@]}"; do
             frame+=("│ $(tui_fit "$line" "$cw") │")
@@ -2241,7 +2260,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local q_hdr=" QUEUE "
         if [ "$UI_ROW_COUNT" -gt 0 ]; then
             local q_est_sum=0
-            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","fix-red","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
             local q_plural="PRs"
             [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
             if [ "${q_est_sum:-0}" -gt 0 ]; then
@@ -2270,7 +2289,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
                 [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
                 [ "${#via_s}" -gt "$w_via" ] && w_via=${#via_s}
-                if [ "$bucket" = "ignored-red" ]; then
+                if [ "$bucket" = "ignored-red" ] || [ "$bucket" = "fix-red" ]; then
                     if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
                         det="red: $failed_s"
                     else
@@ -2313,6 +2332,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 case "$bucket" in
                     rebase) col="$C_YELLOW" ;;
                     wait-merge) col="$C_GREEN" ;;
+                    fix-red) col="${C_RED}${C_BOLD}" ;;
                     ci-running) col="$C_BLUE" ;;
                     stacked) col="$C_CYAN" ;;
                     ignored-red) col="$C_RED" ;;
@@ -2322,7 +2342,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     prefix="▸ "
                     col="${col}${C_REV}"
                 fi
-                if [ "$bucket" = "ignored-red" ]; then
+                if [ "$bucket" = "ignored-red" ] || [ "$bucket" = "fix-red" ]; then
                     if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
                         det="red: $failed_s"
                     else
@@ -3591,6 +3611,8 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
     if [ -n "$settle_override" ] && [[ "$settle_override" =~ ^[0-9]+$ ]] && [ "$settle_override" -gt 0 ]; then
         settle_deadline=$((start_s + settle_override))
         retry_settle=1
+    elif [ "$settle_override" = "0" ]; then
+        settle_deadline=0
     elif [ -n "$head" ]; then
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
@@ -4166,6 +4188,9 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
 wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIMEOUT, AUTO_OFF, NOT_READY
     local n=$1 out=$2
     local attempts=0 wout wrc body cinfo settle_override=""
+    if [ "$(jq -r '.pushed // true' <<<"$out")" = "false" ]; then
+        settle_override=0
+    fi
     while :; do
         wrc=0
         local head
@@ -4475,19 +4500,32 @@ cmd_run() {
                     *) log "PR $pr: wait rc=$rc" ;;
                 esac
                 ;;
-            rebase)
+            rebase | fix-ci)
                 pr=$(jq -r .pr <<<"$dec")
-                if [ "$via_label" = "true" ]; then
+                local dec_ci
+                dec_ci=$(jq -r '.ciState // ""' <<<"$dec")
+                if [ "$via_label" = "true" ] || { [ "$dec_ci" = "red" ] && [ "$has_qlabel" = "true" ]; }; then
                     if ! verify_queue_label_maintainer "$pr"; then
                         continue
                     fi
-                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
+                fi
+                if [ "$via_label" = "true" ]; then
+                    log "PR $pr is queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
                     if ! enable_auto_merge "$pr"; then
-                        log "PR $pr: failed to enable auto-merge; skipping for now"
-                        continue
+                        if [ "$action" = "rebase" ]; then
+                            log "PR $pr: failed to enable auto-merge; skipping for now"
+                            continue
+                        fi
+                        log "PR $pr: auto-merge could not be enabled; proceeding via '$QUEUE_LABEL' label"
                     fi
                 fi
-                log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
+                if [ "$action" = "fix-ci" ]; then
+                    log "picked PR $pr (red CI + '$QUEUE_LABEL', up-to-date; invoking CI fixer)"
+                elif [ "$dec_ci" = "red" ]; then
+                    log "picked PR $pr (red CI + '$QUEUE_LABEL', needs rebase; fastest expected CI)"
+                else
+                    log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
+                fi
                 local pstart=$SECONDS
                 rc=0
                 cmd_process "$pr" || rc=$?
@@ -4496,7 +4534,7 @@ cmd_run() {
                 case $rc in
                     0)
                         remove_queue_label "$pr"
-                        record_history "$pr" "merged" "rebase" "$pdur"
+                        record_history "$pr" "merged" "$action" "$pdur"
                         ;;
                     "$EXIT_CONFLICT") record_history "$pr" "conflict-skipped" "non-trivial" "$pdur" ;;
                     "$EXIT_CI_FAILED") record_history "$pr" "ci-failed" "red-after-fix" "$pdur" ;;

@@ -1087,6 +1087,33 @@ FAKENH
     check "comment_nontrivial: renders fixer reason in blockquote" "1" \
         "$(grep -c '^> NONTRIVIAL: conflicting API signatures$' <<<"$cn_out")"
 
+    # merge-queue label + red CI: considered by scan/pick/dash while auto-merge-only red stays ignored
+    local fx_qred qred_scan qred_dash td_fixred_out
+    fx_qred='[
+      {"number":60,"title":"red auto-only","baseRefName":"main","headRefName":"b60","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h60","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"bin/merge-bot.sh"}]},
+      {"number":61,"title":"red label behind","baseRefName":"main","headRefName":"b61","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":null,"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h61","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"bin/merge-bot.sh"}]},
+      {"number":62,"title":"red label up-to-date","baseRefName":"main","headRefName":"b62","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h62","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"README.md"}]},
+      {"number":63,"title":"green auto behind","baseRefName":"main","headRefName":"b63","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h63","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}
+    ]'
+    qred_scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qred")
+    check "merge-queue red: scan includes labeled red PRs (#62, #61) after green (#63) and excludes auto-only red (#60)" \
+        "[63,62,61]" "$(jq -c '[.[].number]' <<<"$qred_scan")"
+    check "merge-queue red: pick prefers green rebase (#63) over red merge-queue PRs" \
+        '{"action":"rebase","pr":63,"est":660}' "$(jq -c "$JQ_PICK" <<<"$qred_scan")"
+    check "merge-queue red: pick chooses fix-ci for up-to-date red PR (#62) instead of wait" \
+        '{"action":"fix-ci","pr":62,"est":30,"hasQueueLabel":true,"ciState":"red"}' \
+        "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 63))' <<<"$qred_scan")")"
+    check "merge-queue red: pick chooses rebase with viaLabel for behind label-only red PR (#61)" \
+        '{"action":"rebase","pr":61,"est":60,"hasQueueLabel":true,"ciState":"red","viaLabel":true}' \
+        "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number == 61))' <<<"$qred_scan")")"
+    qred_dash=$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_qred")
+    check "merge-queue red: board puts labeled red in fix-red and auto-only red in ignored-red" \
+        "63:rebase,62:fix-red,61:fix-red,60:ignored-red" \
+        "$(jq -r '[.[] | "\(.number):\(.bucket)"] | join(",")' <<<"$qred_dash")"
+    td_fixred_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 1)","decision":{"action":"fix-ci","pr":62,"est":30,"hasQueueLabel":true,"ciState":"red"},"dash":[{"number":62,"bucket":"fix-red","est":30,"mss":"BLOCKED","hasAuto":true,"hasLabel":true,"failed":["buildkite/skip"],"title":"red label up-to-date"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders FIX CI decision and fix-red bucket with failing check" "1/1" \
+        "$(grep -c "next:    FIX CI #62 (red + 'merge-queue', est 30s)" <<<"$td_fixred_out")/$(grep -c '#62.*fix-red.*red: skip' <<<"$td_fixred_out")"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
