@@ -1100,6 +1100,26 @@ tc = td["tparam_constraints"]
 assert tc["T"] == [{"kind": "constraint", "name": "frozen"}], tc
 assert tc["U"] == [{"kind": "constraint", "name": "nonNullable"}], tc
 PY
+
+# 10n. Referenced stdlib value classes (e.g. Int128) are emitted as leaf
+#      is_value=true entries without expanding prelude hierarchies.
+cat > "$TMP/abi/std_vc.sk" << 'EOF'
+@export("echo_i128")
+fun echoI128(x: Int128): Int128 {
+  x
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --emit-abi "$TMP/abi/std_vc.json" "$TMP/abi/std_vc.sk"
+python3 - "$TMP/abi/std_vc.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert sorted(abi["types"].keys()) == ["Int128"], abi["types"]
+td = abi["types"]["Int128"]
+assert td["kind"] == "class", td
+assert td["is_value"] is True, td
+assert td["is_native"] is True, td
+assert td["extends"] == [] and td["uses"] == [] and td["children"] == [], td
+PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 

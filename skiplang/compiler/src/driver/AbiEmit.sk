@@ -708,6 +708,35 @@ private fun classDefToJson(
   ]
 }
 
+private fun outOfScopeValueClassToJson(cls: I.ClassDef): JSON.Object {
+  kindStr = cls.kind match {
+  | I.KClass() -> "class"
+  | I.KBase() -> "base"
+  | I.KTrait() -> "trait"
+  };
+  // Do not propagate field/parent/trait references into `refs` so out-of-scope
+  // stdlib hierarchies never leak into `abi["types"]`.
+  ignoredRefs = mutable UnorderedSet<String>[];
+  fields = cls.params match {
+  | None() -> JSON.Array(Vector[])
+  | Some(cp) -> paramsToJson(cp.params, ignoredRefs)
+  };
+  JSON.Object[
+    "kind" => JSON.String(kindStr),
+    "is_value" => JSON.Bool(true),
+    "is_mutable" => JSON.Bool(cls.mutable_.isSome()),
+    "is_native" => JSON.Bool(cls.native_.isSome()),
+    "tparams" => JSON.Array(
+      Vector::createFromItems(cls.tparams.map(tp -> JSON.String(tp.name.id))),
+    ),
+    "tparam_constraints" => JSON.Object[],
+    "extends" => JSON.Array(Vector[]),
+    "uses" => JSON.Array(Vector[]),
+    "fields" => fields,
+    "children" => JSON.Array(Vector[]),
+  ]
+}
+
 fun render(
   context: mutable SKStore.Context,
   frontend: ReactiveFrontend.Outputs,
@@ -764,6 +793,8 @@ fun render(
           name,
           classDefToJson(context, frontend, scopePkgs, cls, refs),
         )
+      | Some(cls) if (cls.value.isSome()) ->
+        !typesMap = typesMap.set(name, outOfScopeValueClassToJson(cls))
       | _ -> void
       }
     }
