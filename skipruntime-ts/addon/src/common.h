@@ -42,21 +42,19 @@ void Print(Napi::Env, const char*, Napi::Value);
 Napi::Value JSONStringify(Napi::Env, Napi::Value);
 bool JSCheckFunction(Napi::Object, const char*);
 
+}  // namespace skbinding
+
+namespace skip {
+
+// ABI-compatible declaration of skip::SkipException thrown by SKIP_throw in
+// skiplang/prelude/runtime/runtime64_support.h so NatTryCatch catches real
+// Skip exceptions across the DSO boundary.
 struct SkipException : std::exception {
-  explicit SkipException(void* exc);
-
-  virtual const char* what() const noexcept override;
-
-  const char* name() const noexcept;
-
+  // Offset +8: first data member per runtime64_support.h ABI.
   void* m_skipException;
-
- private:
-  std::string m_what;
-  std::string m_name;
 };
 
-}  // namespace skbinding
+}  // namespace skip
 
 #define SKError void*
 #define SKObstack void*
