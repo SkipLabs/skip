@@ -48,7 +48,7 @@ function makeBinding(overrides: Partial<FromBinding> = {}): {
   const baseBinding = {
     SkipRuntime_createService: () => 1 as unknown as Pointer<Internal.Service>,
     SkipRuntime_Runtime__fork: () => 0 as Handle<Error>,
-    SkipRuntime_Runtime__merge: () => 0 as Handle<Error>,
+    SkipRuntime_Runtime__merge: () => converter.exportJSON([]),
     SkipRuntime_Runtime__abortFork: () => 0 as Handle<Error>,
     SkipRuntime_Runtime__forkExists: () => true,
     ...overrides,
@@ -580,6 +580,93 @@ describe("ToBinding", () => {
 
       expect(instance.getSkipPersistentSize()).toEqual(4096);
       expect(runWithGCCalls).toEqual(0);
+    });
+  });
+
+  describe("multi-service close isolation", () => {
+    it("cancels only the closed service's in-flight async calls without disturbing another service on the same ToBinding", async () => {
+      const { toBinding } = makeBinding();
+      const svcA = "svc-A";
+      const svcB = "svc-B";
+      toBinding.markServiceOpen(svcA);
+      toBinding.markServiceOpen(svcB);
+
+      let releaseA!: () => void;
+      const inFlightA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      const inFlightB = new Promise<void>(() => {});
+
+      const stateA = {
+        results: new Map<string, unknown>(),
+        functions: new Map<
+          number,
+          { compute: (key: unknown) => Promise<unknown> }
+        >([
+          [
+            1,
+            {
+              compute: async () => {
+                await inFlightA;
+                return "A-ok";
+              },
+            },
+          ],
+        ]),
+      };
+      const stateB = {
+        results: new Map<string, unknown>(),
+        functions: new Map<
+          number,
+          { compute: (key: unknown) => Promise<unknown> }
+        >([
+          [
+            2,
+            {
+              compute: async () => {
+                await inFlightB;
+                return "B-should-not-run";
+              },
+            },
+          ],
+        ]),
+      };
+
+      const wA = toBinding.runPendingCalls(
+        [{ callId: "call-A", function: 1, input: 1 }],
+        stateA as never,
+        null,
+        svcA,
+      );
+      const wB = toBinding.runPendingCalls(
+        [{ callId: "call-B", function: 2, input: 2 }],
+        stateB as never,
+        null,
+        svcB,
+      );
+      const wBSettled = wB.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+
+      toBinding.markServiceClosed(svcB);
+      toBinding.cancelPendingAsyncWrites(
+        null,
+        new Error("Service closed while async calls were pending."),
+        svcB,
+      );
+
+      const bRes = await wBSettled;
+      expect(bRes.ok).toEqual(false);
+      if (!bRes.ok) {
+        expect((bRes.err as Error).message).toMatchRegex(/Service closed/);
+      }
+
+      // Service A still completes cleanly.
+      releaseA();
+      await wA;
+      expect(stateA.results.get("call-A")).toEqual({ ok: "A-ok" });
+      toBinding.markServiceClosed(svcA);
     });
   });
 });

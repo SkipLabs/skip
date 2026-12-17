@@ -1092,7 +1092,19 @@ class TLazyDir{
         key,
       };
       context.enter(arrow, this.timeStack);
-      res = this.doGet(context, key);
+      res = try {
+        this.doGet(context, key)
+      } catch {
+      | AsyncCallPending() ->
+        context.leave(arrow);
+        if (context.currentArrow().isNone()) {
+          context.throwIfAsyncCallsPending()
+        };
+        throw AsyncCallPending()
+      | exn ->
+        context.leave(arrow);
+        throw exn
+      };
       context.leave(arrow);
       res
     | Some(x) -> x

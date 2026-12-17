@@ -2325,23 +2325,37 @@ base class EagerDir protected {
     context.!reads = SortedSet<Path>[];
 
     writer = mutable Writer{};
-    if (isPureMapper) {
-      context.enterPureMapper()
+    /* Context.asyncCall recorded the call before throwing. Swallow it so the caller
+       carries on and collects the remaining calls. This row gets no output: an empty entry
+       is what a pending value looks like. Reads made before the call stay registered below. */
+    writes = if (context.hasPendingAsyncCalls(parentName)) {
+      context.markCurrentArrowPending();
+      SortedMap[]
+    } else {
+      if (isPureMapper) {
+        context.enterPureMapper()
+      };
+      try {
+        mapper.map(context, writer, key, valueIter);
+        if (isPureMapper) {
+          context.leavePureMapper()
+        };
+        writer.writes
+      } catch {
+      | AsyncCallPending() ->
+        if (isPureMapper) context.leavePureMapper();
+        for (nd in context.newDirs) {
+          context.markPendingDir(nd)
+        };
+        context.markCurrentArrowPending();
+        SortedMap[]
+      | exn ->
+        if (isPureMapper) context.leavePureMapper();
+        context.!reads = readsCopy;
+        newDirsCopy.each(saved -> context.!newDirs = saved);
+        throw exn
+      }
     };
-    try {
-      mapper.map(context, writer, key, valueIter)
-    } catch {
-    | exn ->
-      if (isPureMapper) context.leavePureMapper();
-      context.!reads = readsCopy;
-      newDirsCopy.each(saved -> context.!newDirs = saved);
-      throw exn
-    };
-    if (isPureMapper) {
-      context.leavePureMapper()
-    };
-
-    writes = writer.writes;
     reads = context.getReads().toArray();
     context.!reads = readsCopy;
     newDirsArr = newDirsCopy match {
@@ -3132,6 +3146,14 @@ base class EagerDir protected {
       }
     };
 
+    if (context.hasPendingAsyncCalls(parentName)) {
+      context.markPendingDir(childName);
+      for (coDir in childRef.coDirs) {
+        context.markPendingDir(coDir)
+      };
+      return void
+    };
+
     runRows = (
       ctx: mutable Context,
       rowIter: mutable Iterator<Key>,
@@ -3149,6 +3171,10 @@ base class EagerDir protected {
         readsCopy = ctx.reads;
         ctx.!reads = SortedSet<Path>[];
 
+        /* Context.asyncCall recorded the call before throwing. Swallow it so the
+           cascade carries on and collects the remaining calls instead of aborting on
+           the first. A suspended row gets no output: an empty entry is what a pending
+           value looks like. */
         (writes, optTrackedNewDirs) = if (preparedMaps.size() == 1) {
           // Fast path: a single map already groups its writes by output key.
           p0 = preparedMaps[0];
@@ -3161,7 +3187,8 @@ base class EagerDir protected {
           if (isPureMapper) {
             ctx.enterPureMapper()
           };
-          try {
+          suspended = false;
+          rowWrites = try {
             p0.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
             if (isPureMapper) {
               ctx.leavePureMapper();
@@ -3173,8 +3200,17 @@ base class EagerDir protected {
                 native_eq(ctx.globals, savedGlobals) == 0,
                 "Pure mapper must not mutate globals",
               )
-            }
+            };
+            writer.writes
           } catch {
+          | AsyncCallPending() ->
+            !suspended = true;
+            if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
+            for (nd in ctx.newDirs) {
+              ctx.markPendingDir(nd)
+            };
+            ctx.markCurrentArrowPending();
+            SortedMap[]
           | exn ->
             if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
             ctx.!reads = readsCopy;
@@ -3186,65 +3222,79 @@ base class EagerDir protected {
           } else {
             nd = ctx.newDirs;
             ctx.!newDirs = savedNewDirs;
-            if (ownsLifecycle) None() else Some(nd)
+            if (ownsLifecycle || suspended) None() else Some(nd)
           };
-          (writer.writes, optNd)
+          (rowWrites, optNd)
         } else {
           // Multiple maps from the same parent contribute in callback order,
           // each enforcing its own `isPure()` / `ownsSubDirLifecycle()` contract.
           mvalues = SortedMap<Key, mutable Vector<File>>[];
           trackedNewDirs = SortedSet<DirName>[];
           hasTrackedMapper = false;
+          suspended = false;
           try {
             for (p in preparedMaps) {
               pPure = p.mapper.isPure();
               pOwnsLifecycle = !pPure && p.mapper.ownsSubDirLifecycle();
               writer = mutable Writer{};
-              if (pPure) {
-                pSavedNewDirs = ctx.newDirs;
-                pSavedGlobals = ctx.globals;
-                ctx.enterPureMapper();
-                try {
+              try {
+                if (pPure) {
+                  pSavedNewDirs = ctx.newDirs;
+                  pSavedGlobals = ctx.globals;
+                  ctx.enterPureMapper();
+                  try {
+                    p.mapper.map(
+                      ctx,
+                      writer,
+                      key,
+                      parent.getIterForUpdate(ctx, key),
+                    )
+                  } catch {
+                  | exn ->
+                    ctx.leavePureMapper();
+                    throw exn
+                  };
+                  ctx.leavePureMapper();
+                  invariant(
+                    native_eq(ctx.newDirs, pSavedNewDirs) == 0,
+                    "Pure mapper must not create subdirectories",
+                  );
+                  invariant(
+                    native_eq(ctx.globals, pSavedGlobals) == 0,
+                    "Pure mapper must not mutate globals",
+                  )
+                } else {
+                  ctx.!newDirs = SortedSet<DirName>[];
                   p.mapper.map(
                     ctx,
                     writer,
                     key,
                     parent.getIterForUpdate(ctx, key),
-                  )
-                } catch {
-                | exn ->
-                  ctx.leavePureMapper();
-                  throw exn
+                  );
+                  if (!pOwnsLifecycle) {
+                    !hasTrackedMapper = true;
+                    !trackedNewDirs = trackedNewDirs.union(ctx.newDirs)
+                  };
+                  ctx.!newDirs = savedNewDirs
                 };
-                ctx.leavePureMapper();
-                invariant(
-                  native_eq(ctx.newDirs, pSavedNewDirs) == 0,
-                  "Pure mapper must not create subdirectories",
-                );
-                invariant(
-                  native_eq(ctx.globals, pSavedGlobals) == 0,
-                  "Pure mapper must not mutate globals",
-                )
-              } else {
-                ctx.!newDirs = SortedSet<DirName>[];
-                p.mapper.map(
-                  ctx,
-                  writer,
-                  key,
-                  parent.getIterForUpdate(ctx, key),
-                );
-                if (!pOwnsLifecycle) {
-                  !hasTrackedMapper = true;
-                  !trackedNewDirs = trackedNewDirs.union(ctx.newDirs)
+                if (!suspended) {
+                  for (k => rvalues in writer.writes) {
+                    if (!mvalues.containsKey(k)) {
+                      !mvalues = mvalues.set(k, mutable Vector[]);
+                    };
+                    mvalues[k].extend(rvalues);
+                  };
+                }
+              } catch {
+              | AsyncCallPending() ->
+                !suspended = true;
+                for (nd in ctx.newDirs) {
+                  ctx.markPendingDir(nd)
                 };
-                ctx.!newDirs = savedNewDirs
-              };
-              for (k => rvalues in writer.writes) {
-                if (!mvalues.containsKey(k)) {
-                  !mvalues = mvalues.set(k, mutable Vector[]);
-                };
-                mvalues[k].extend(rvalues);
-              };
+                ctx.!newDirs = savedNewDirs;
+                ctx.markCurrentArrowPending()
+              | exn -> throw exn
+              }
             }
           } catch {
           | exn ->
@@ -3252,12 +3302,17 @@ base class EagerDir protected {
             ctx.!newDirs = savedNewDirs;
             throw exn
           };
-          optNd: ?SortedSet<DirName> = if (hasTrackedMapper) {
+          optNd: ?SortedSet<DirName> = if (hasTrackedMapper && !suspended) {
             Some(trackedNewDirs)
           } else {
             None()
           };
-          (mvalues.map((_, values) -> values.toArray()), optNd)
+          outWrites = if (suspended) {
+            SortedMap[]
+          } else {
+            mvalues.map((_, values) -> values.toArray())
+          };
+          (outWrites, optNd)
         };
 
         reads = ctx.getReads();
@@ -3350,6 +3405,7 @@ base class EagerDir protected {
         context.!reads = SortedSet<Path>[];
 
         writers = Array::fillBy(dirs.size(), _ -> mutable Writer{});
+        suspended = false;
         try {
           multiMapper.mapToDirs(
             context,
@@ -3358,6 +3414,12 @@ base class EagerDir protected {
             parent.getIterForUpdate(context, key),
           );
         } catch {
+        | AsyncCallPending() ->
+          !suspended = true;
+          context.markCurrentArrowPending();
+          for (coDir in childRef.coDirs) {
+            context.markPendingDir(coDir)
+          }
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
@@ -3366,6 +3428,11 @@ base class EagerDir protected {
         };
 
         newDirs = context.newDirs;
+        if (suspended) {
+          for (nd in newDirs) {
+            context.markPendingDir(nd)
+          }
+        };
         reads = context.getReads();
         context.!newDirs = newDirsCopy;
         context.!reads = readsCopy;
@@ -3376,7 +3443,7 @@ base class EagerDir protected {
         !dirs = Array::fillBy(dirs.size(), i -> {
           dir = if (i == 0) primary else dirs[i];
           oldInfo = if (i == 0) oldInfo0 else dir.getOld(path);
-          writes = writers[i].writes;
+          writes = if (suspended) SortedMap[] else writers[i].writes;
           for (k => values in writes) {
             !dir = dir.writeEntry(context, path, path, k, values)
           };
@@ -3481,7 +3548,9 @@ base class EagerDir protected {
         if (
           !parentMaps.any(p ->
             p.mapper match {
-            | parallel @ ParallelMapper _ -> parallel.hasWork(replayKeys)
+            | parallel @ ParallelMapper _ ->
+              parallel.hasWork(replayKeys) &&
+                !(context.asyncCache.isSome() && parallel.serial.isSome())
             | _ -> false
             }
           )
@@ -5233,6 +5302,7 @@ class TEagerDir extends EagerDir, TDir {
         context.!reads = SortedSet<Path>[];
 
         writers = Array::fillBy(dirNames.size(), _ -> mutable Writer{});
+        suspended = false;
         try {
           mapper.mapToDirs(
             context,
@@ -5241,6 +5311,12 @@ class TEagerDir extends EagerDir, TDir {
             parent.getIterForUpdate(context, key),
           );
         } catch {
+        | AsyncCallPending() ->
+          !suspended = true;
+          context.markCurrentArrowPending();
+          for (co in coDirNames) {
+            context.markPendingDir(co)
+          }
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
@@ -5249,6 +5325,11 @@ class TEagerDir extends EagerDir, TDir {
         };
 
         newDirs = context.newDirs;
+        if (suspended) {
+          for (nd in newDirs) {
+            context.markPendingDir(nd)
+          }
+        };
         reads = context.getReads().toArray();
         context.!newDirs = newDirsCopy;
         context.!reads = readsCopy;
@@ -5257,7 +5338,7 @@ class TEagerDir extends EagerDir, TDir {
         source = Path::create(parentName, key);
         tickRange = TickRange::create(context.getTick());
         for (i in Range(0, dirNames.size())) {
-          writes = writers[i].writes;
+          writes = if (suspended) SortedMap[] else writers[i].writes;
           if (writes.size() == 1) {
             (k, v) = writes.minimum().fromSome();
             accs[i].push(FixedRow(k, v, source, tickRange));
@@ -5296,18 +5377,21 @@ class TEagerDir extends EagerDir, TDir {
       }
     };
 
-    try {
-      normalizedRangeOpt match {
-      | None() -> mapSingleRange(None())
-      | Some(ranges) ->
-        for (range in ranges) {
-          mapSingleRange(Some(range))
+    parentPending = context.hasPendingAsyncCalls(parentName);
+    if (!parentPending) {
+      try {
+        normalizedRangeOpt match {
+        | None() -> mapSingleRange(None())
+        | Some(ranges) ->
+          for (range in ranges) {
+            mapSingleRange(Some(range))
+          }
         }
+      } catch {
+      | exn ->
+        context.flushDeps();
+        throw exn
       }
-    } catch {
-    | exn ->
-      context.flushDeps();
-      throw exn
     };
     context.flushDepsAfterInitialization();
 
@@ -5335,6 +5419,12 @@ class TEagerDir extends EagerDir, TDir {
       };
       context.updateDirtyReaders(Path::dirTag(name));
       context.setDir(dir)
+    };
+    if (parentPending) {
+      context.markPendingDir(primaryName);
+      for (co in coDirNames) {
+        context.markPendingDir(co)
+      }
     };
     static::addChildToParent(
       context,

@@ -19,6 +19,7 @@ import type {
   HandlerInfo,
   ServiceDefinition,
   ChangeManager,
+  AsyncFunction,
 } from "@skipruntime/core";
 import {
   ToBinding,
@@ -195,7 +196,7 @@ export interface FromWasm {
   SkipRuntime_Runtime__merge(
     ignore: ptr<Internal.CJArray<Internal.CJString>>,
     allowSync: boolean,
-  ): Handle<Error>;
+  ): ptr<Internal.CJSON>;
   SkipRuntime_Runtime__abortFork(): Handle<Error>;
   SkipRuntime_Runtime__forkExists(name: ptr<Internal.String>): number;
   SkipRuntime_Runtime__reload(
@@ -234,6 +235,11 @@ export interface FromWasm {
     identifier: ptr<Internal.String>,
     params: ptr<Internal.CJSON>,
   ): ptr<Internal.String>;
+
+  SkipRuntime_Context__asyncCall(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    input: ptr<Internal.CJSON>,
+  ): ptr<Internal.CJObject>;
 }
 
 interface ToWasm {
@@ -414,6 +420,22 @@ interface ToWasm {
   SkipRuntime_deleteReducer(
     reducer: Handle<HandlerInfo<Reducer<Json, Json>>>,
   ): void;
+
+  // AsyncFunction
+
+  SkipRuntime_AsyncFunction__getInfo(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+  ): ptr<Internal.CJObject>;
+
+  SkipRuntime_deleteAsyncFunction(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+  ): void;
+
+  // AsyncCache
+
+  SkipRuntime_AsyncCache__get(
+    callId: ptr<Internal.String>,
+  ): Nullable<ptr<Internal.CJSON>>;
 }
 
 export class WasmFromBinding implements FromBinding {
@@ -697,7 +719,7 @@ export class WasmFromBinding implements FromBinding {
   SkipRuntime_Runtime__merge(
     ignore: ptr<Internal.CJArray<Internal.CJString>>,
     allowSync: boolean,
-  ): Handle<Error> {
+  ): Pointer<Internal.CJSON> {
     return this.fromWasm.SkipRuntime_Runtime__merge(toPtr(ignore), allowSync);
   }
 
@@ -769,6 +791,13 @@ export class WasmFromBinding implements FromBinding {
         toPtr(params),
       ),
     );
+  }
+
+  SkipRuntime_Context__asyncCall(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    input: Pointer<Internal.CJSON>,
+  ): Pointer<Internal.CJObject> {
+    return this.fromWasm.SkipRuntime_Context__asyncCall(fn, toPtr(input));
   }
 }
 
@@ -858,6 +887,28 @@ class LinksImpl implements Links {
 
   deleteMapper(mapper: Handle<HandlerInfo<JSONMapper>>) {
     this.tobinding.SkipRuntime_deleteMapper(mapper);
+  }
+
+  // AsyncFunction
+
+  getInfoOfAsyncFunction(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+  ): ptr<Internal.CJObject> {
+    return toPtr(this.tobinding.SkipRuntime_AsyncFunction__getInfo(fn));
+  }
+
+  deleteAsyncFunction(fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>) {
+    this.tobinding.SkipRuntime_deleteAsyncFunction(fn);
+  }
+
+  // AsyncCache
+
+  getOfAsyncCache(callId: ptr<Internal.String>): Nullable<ptr<Internal.CJSON>> {
+    if (callId === 0) return null;
+    const result = this.tobinding.SkipRuntime_AsyncCache__get(
+      this.utils.importString(callId),
+    );
+    return result === null ? null : toPtr(result);
   }
 
   // LazyCompute
@@ -1179,6 +1230,21 @@ class Manager implements ToWasmManager {
       links.isEqualsOfMapper.bind(links),
     );
     toWasm.SkipRuntime_deleteMapper = wrap(links.deleteMapper.bind(links));
+
+    // AsyncFunction
+
+    toWasm.SkipRuntime_AsyncFunction__getInfo = wrap(
+      links.getInfoOfAsyncFunction.bind(links),
+    );
+    toWasm.SkipRuntime_deleteAsyncFunction = wrap(
+      links.deleteAsyncFunction.bind(links),
+    );
+
+    // AsyncCache
+
+    toWasm.SkipRuntime_AsyncCache__get = wrap(
+      links.getOfAsyncCache.bind(links),
+    );
 
     // LazyCompute
 

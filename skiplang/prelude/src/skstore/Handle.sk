@@ -387,7 +387,21 @@ base class Handle<K: Key, +V: File>(
     !(this == other)
   }
 
+  protected fun checkPendingAsyncCalls(context: mutable Context): void {
+    // A pending async call on this dir means a mapper suspended and left this dir
+    // incomplete; unwind like that mapper did instead of exposing partial/empty data.
+    // Outside a mapper (root-level read), throw AsyncCallsCollected directly so
+    // AsyncCallPending does not escape and discard the collected calls.
+    if (context.hasPendingAsyncCalls(this.dirName)) {
+      if (context.currentArrow().isSome()) {
+        throw AsyncCallPending()
+      };
+      context.throwIfAsyncCallsPending();
+    }
+  }
+
   fun getArray(context: mutable Context, key: K): Array<V> {
+    this.checkPendingAsyncCalls(context);
     context.maybeGetDir(this.dirName) match {
     | None() -> Array[]
     | Some(dir) -> dir.typed().getArray(context, key).map(this.type)
@@ -395,6 +409,7 @@ base class Handle<K: Key, +V: File>(
   }
 
   fun getIter(context: mutable Context, key: K): mutable Iterator<V> {
+    this.checkPendingAsyncCalls(context);
     context.maybeGetDir(this.dirName) match {
     | None() -> Array[].iterator()
     | Some(dir) -> dir.typed().getIter(context, key).map(this.type)
@@ -1238,10 +1253,12 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
   }
 
   fun size(context: mutable Context): Int {
+    this.checkPendingAsyncCalls(context);
     context.getEagerDir(this.dirName).size(context)
   }
 
   fun isEmpty(context: mutable Context): Bool {
+    this.checkPendingAsyncCalls(context);
     context.getEagerDir(this.dirName).isEmpty(context)
   }
 
