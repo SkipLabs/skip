@@ -442,7 +442,7 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirA.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.withContextSnapshot("commit1", s -> dispatcher.onCommit(s.context));
 
@@ -450,7 +450,7 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirB.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.withContextSnapshot("commit2", s -> dispatcher.onCommit(s.context));
 
@@ -458,7 +458,7 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirA.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.withContextSnapshot("commit3", s -> dispatcher.onCommit(s.context));
 
@@ -526,7 +526,7 @@ fun testDeletedDirsJournalAndMinActiveTickPurge(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     ctx.removeDir(dirName);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
 
   // Directory is actually gone from `dirs` (no DeletedDir tombstone!), yet
@@ -542,7 +542,7 @@ fun testDeletedDirsJournalAndMinActiveTickPurge(): void {
   SKStore.releaseContextSnapshot("tx_reader");
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.withContextSnapshot("check_purged", s -> {
     T.expectEq(0, s.context.deletedDirsCount());
@@ -751,12 +751,12 @@ fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirPin.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirPin.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   // Both ticks must still be retained (FeedDelta, not FeedReset)!
   SKStore.withContextSnapshot("check_retained", s -> {
@@ -775,7 +775,7 @@ fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
   SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
     dirPin.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
     ctx.update();
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
   SKStore.withContextSnapshot("check_evicted", s -> {
     feedPin.changesAfter(s.context, tStart) match {

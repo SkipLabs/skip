@@ -550,7 +550,6 @@ private fun storeLocalStep<Handles: frozen>(
 private fun storePersistentStep<Handles: frozen>(
   named: ?String,
   fork: ?String,
-  synchronizer: ?Synchronizer,
   sync: Bool,
   handles: Handles,
   f: (mutable TxContext, Handles) ~> TxOp,
@@ -575,7 +574,6 @@ private fun storePersistentStep<Handles: frozen>(
         ctx.update();
         (r, ctx.getProfile(), tx.drainOnCommit())
       },
-      synchronizer,
       sync,
       fork,
     ) match {
@@ -592,7 +590,6 @@ mutable class Store<Handles: frozen> private {
   private scopeName: DirName,
   private named: ?String,
   private fork: ?String,
-  private synchronizer: ?Synchronizer,
   private mutable currentHandles: Handles,
   private mutable localCommitted: ?Context,
   private mutable closed: Bool = false,
@@ -604,7 +601,6 @@ mutable class Store<Handles: frozen> private {
   static fun runRawLoop(
     initCtx: Context,
     f: mutable Context ~> ContextOp,
-    synchronizer: ?Synchronizer = None(),
     sync: Bool = false,
     fork: ?String = None(),
     onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
@@ -616,7 +612,6 @@ mutable class Store<Handles: frozen> private {
         cop = f(context);
         (context.clone(), cop);
       },
-      synchronizer,
       sync,
       fork,
       onError,
@@ -685,7 +680,6 @@ mutable class Store<Handles: frozen> private {
     scopeName: DirName = kDefaultStoreScopeName,
     named: ?String = None(),
     fork: ?String = None(),
-    synchronizer: ?Synchronizer = None(),
   }: mutable this {
     invariant(
       named.isNone() || durability.isPersistent(),
@@ -698,10 +692,6 @@ mutable class Store<Handles: frozen> private {
     invariant(
       named.isNone() || fork.isNone(),
       "Store::open cannot combine `named` and `fork`",
-    );
-    invariant(
-      synchronizer.isNone() || (durability.isPersistent() && named.isNone()),
-      "Store::open `synchronizer` requires persistent non-named Durability",
     );
 
     if (!durability.isPersistent()) {
@@ -717,7 +707,6 @@ mutable class Store<Handles: frozen> private {
         scopeName,
         named => None(),
         fork => None(),
-        synchronizer => None(),
         currentHandles => handles,
         localCommitted => Some(ctx.clone()),
       }
@@ -780,7 +769,6 @@ mutable class Store<Handles: frozen> private {
         scopeName,
         named => Some(slotName),
         fork => None(),
-        synchronizer => None(),
         currentHandles => handles,
         localCommitted => None(),
       }
@@ -814,7 +802,6 @@ mutable class Store<Handles: frozen> private {
             };
             GraphScope::reconcile(ctx, scopeName, builder){settle => true}
           },
-          synchronizer,
           sync,
           fork,
         ) match {
@@ -829,7 +816,6 @@ mutable class Store<Handles: frozen> private {
         scopeName,
         named => None(),
         fork,
-        synchronizer,
         currentHandles => handles,
         localCommitted => None(),
       }
@@ -844,7 +830,6 @@ mutable class Store<Handles: frozen> private {
     scopeName: DirName = kDefaultStoreScopeName,
     named: ?String = None(),
     fork: ?String = None(),
-    synchronizer: ?Synchronizer = None(),
   }: mutable this {
     static::open{
       builder => LambdaGraphBuilder(build),
@@ -854,7 +839,6 @@ mutable class Store<Handles: frozen> private {
       scopeName,
       named,
       fork,
-      synchronizer,
     }
   }
 
@@ -958,7 +942,6 @@ mutable class Store<Handles: frozen> private {
             ctx.update();
             (r, ctx.getProfile(), tx.drainOnCommit())
           },
-          this.synchronizer,
           this.sync,
           this.fork,
         ) match {
@@ -1033,14 +1016,7 @@ mutable class Store<Handles: frozen> private {
         handles = this.currentHandles;
         stepRes = try {
           Success(
-            storePersistentStep(
-              this.named,
-              this.fork,
-              this.synchronizer,
-              this.sync,
-              handles,
-              f,
-            ),
+            storePersistentStep(this.named, this.fork, this.sync, handles, f),
           )
         } catch {
         | exn -> Failure(exn)
@@ -1151,7 +1127,6 @@ mutable class Store<Handles: frozen> private {
             ctx.update();
             (h, ctx.getProfile())
           },
-          this.synchronizer,
           this.sync,
           this.fork,
           Some(pair -> {

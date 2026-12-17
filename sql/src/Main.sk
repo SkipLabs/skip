@@ -484,15 +484,14 @@ private fun ensureContext(args: Cli.ParseResults): void {
   };
 }
 
-fun execSessions(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execSessions(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     for (id => sub in context.getSessions()) {
       print_string(
         id.toString() + "\t" + sub.dirSubs().map(d -> d.entity).join(","),
       );
     };
-    SKStore.CStop(None())
   })
 }
 
@@ -502,22 +501,23 @@ fun execCompact(args: Cli.ParseResults, options: SKDB.Options): void {
     for (dir in context.listDirs()) {
       dir match {
       | edir @ SKStore.EagerDir _ ->
-        !edir = edir.purge(context.getTick());
-        context.setDir(edir)
+        edir.maybePurge(context.getTick()) match {
+        | Some(purged) -> context.setDir(purged)
+        | None() -> void
+        }
       | _ -> void
       }
     }
   })
 }
 
-fun execDumpTable(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDumpTable(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   tableName = args.getString("table");
   suffix = args.maybeGetString("table-suffix");
   legacySchema = args.getBool("legacy-schema");
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpTable(context, tableName.lowercase(), suffix, legacySchema);
-    SKStore.CStop(None())
   })
 }
 
@@ -525,87 +525,73 @@ fun execSetClientContext(args: Cli.ParseResults, options: SKDB.Options): void {
   ensureContext(args);
   userId = args.getString("userId");
   replicationId = args.getString("replicationId").toInt();
-  SKDB.runSql(options, _ctx ~> {
-    SKStore.CStop(
-      Some((context, _, _) ~> {
-        context.!purgeFrom = SKDB.sqlPurgeFrom(replicationId);
-        context.!writeChecker = Some(
-          SKDB.AccessSolver::create(context, userId),
-        );
-      }),
-    )
+  SKDB.runLockedSql(options, context ~> {
+    context.!purgeFrom = SKDB.sqlPurgeFrom(replicationId);
+    context.!writeChecker = Some(SKDB.AccessSolver::create(context, userId));
   })
 }
 
-fun execDumpTables(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDumpTables(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   suffix = args.maybeGetString("table-suffix");
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpTables(context, suffix);
-    SKStore.CStop(None())
   })
 }
 
-fun execDumpInserts(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDumpInserts(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpInserts(context);
-    SKStore.CStop(None())
   })
 }
 
-fun execDumpView(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDumpView(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   viewName = args.getString("view");
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpView(context, viewName.lowercase());
-    SKStore.CStop(None())
   })
 }
 
-fun execDumpViews(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDumpViews(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpViews(context);
-    SKStore.CStop(None())
   })
 }
 
-fun execDump(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDump(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKDB.dumpTables(context, None());
     SKDB.dumpInserts(context);
     SKDB.dumpViews(context);
-    SKStore.CStop(None())
   })
 }
 
 fun execMigrate(args: Cli.ParseResults, options: SKDB.Options): void {
   ensureContext(args);
   stmts = SKDB.slurpStmts(options);
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     schema = SKDB.getTables(context);
     def = migrationDiff(stmts, schema);
     SKDB.dumpAdjustedInserts(context, def);
-    SKStore.CStop(None())
   })
 }
 
-fun execSize(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execSize(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
-  SKDB.runSql(options, _context ~> {
+  SKDB.runSqlRead(_context ~> {
     SKStore.printPersistentSize();
-    SKStore.CStop(None())
   })
 }
 
-fun execDiff(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execDiff(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   sessionID = args.getString("session-id");
   since = args.maybeGetString("since").map(v -> v.toInt());
-  SKDB.runSql(options, origContext ~> {
-    context = origContext.mclone();
+  SKDB.runSqlRead(context ~> {
     sub = context.getSession(sessionID) match {
     | None() ->
       print_error("Error: session not found");
@@ -633,8 +619,7 @@ fun execDiff(args: Cli.ParseResults, options: SKDB.Options): void {
       }
     };
 
-    origContext.setGlobal("Stdout", SKDB.StdoutDiff(diffSpec.collect(Array)));
-    SKStore.CStop(None())
+    SKDB.printDiff(context, diffSpec.collect(Array))
   })
 }
 
@@ -683,23 +668,22 @@ fun execTail(args: Cli.ParseResults, options: SKDB.Options): void {
   }
 }
 
-fun execWatermark(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execWatermark(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   tableName = args.getString("table").lowercase();
   source = args.getString("source").toIntOption();
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     print_string(
       SKDB.getWatermark(context, tableName, source).default(SKStore.Tick(0))
         .value,
     );
-    SKStore.CStop(None())
   });
 }
 
 fun execReplicationId(args: Cli.ParseResults, options: SKDB.Options): void {
   ensureContext(args);
   clientUuid = args.getString("client-uuid").lowercase();
-  SKDB.runSql(options, context ~> {
+  SKDB.runLockedSqlWithResult(options, context ~> {
     clientsDirname = SKStore.DirName::create(`/clients/`);
     clientsDir = context.maybeGetDir(clientsDirname) match {
     | None() ->
@@ -713,16 +697,17 @@ fun execReplicationId(args: Cli.ParseResults, options: SKDB.Options): void {
     };
     key = SKStore.SID::create(clientUuid);
     arr = clientsDir.unsafeGetArray(context, key);
-    replicationSource = if (arr.size() > 0) {
+    if (arr.size() > 0) {
       arr[0].value
     } else {
       source = SKStore.genSym(0);
       clientsDir.writeArray(context, key, Array[SKStore.IntFile(source)]);
       source
-    };
-    print_string(replicationSource);
-    SKStore.CStop(None())
-  });
+    }
+  }) match {
+  | Success(replicationSource) -> print_string(replicationSource)
+  | Failure(exn) -> throw exn
+  }
 }
 
 // Process-local buffered stdin line cursor (never persisted in SKDB).
@@ -803,21 +788,15 @@ fun execWriteCsv(args: Cli.ParseResults, options: SKDB.Options): void {
     Map::createFromItems(Array[])
   };
   rebuildsEnabled = args.getBool("enable-rebuilds");
-  SKDB.runSqlWithState(options, cursor, (context, cur) ~> {
-    nextCursor = cur;
-    op = SKCSV.replayDiff(
-      context,
-      () -> {
-        (optLine, !nextCursor) = nextCursor.readLine();
-        optLine
-      },
-      user,
-      source,
-      schemas,
-      rebuildsEnabled,
-    );
-    (nextCursor, op)
-  })
+  SKCSV.replayDiff(
+    options,
+    cursor,
+    c ~> c.readLine(),
+    user,
+    source,
+    schemas,
+    rebuildsEnabled,
+  )
 }
 
 fun execSubscribe(args: Cli.ParseResults, options: SKDB.Options): void {
@@ -860,16 +839,15 @@ fun execSubscribe(args: Cli.ParseResults, options: SKDB.Options): void {
   })
 }
 
-fun execCanMirror(args: Cli.ParseResults, options: SKDB.Options): void {
+fun execCanMirror(args: Cli.ParseResults, _options: SKDB.Options): void {
   ensureContext(args);
   table = args.getString("table");
   schema = args.getString("schema");
-  SKDB.runSql(options, context ~> {
+  SKDB.runSqlRead(context ~> {
     SKCSV.reasonSchemaUnsupported(context, table, schema.lowercase()) match {
     | None() -> void
     | Some(reason) -> print_string(reason)
     };
-    SKStore.CStop(None())
   })
 }
 
@@ -883,10 +861,10 @@ fun execReplay(_args: Cli.ParseResults, _options: SKDB.Options): void {
   })
 }
 
-fun execToggleView(args: Cli.ParseResults, _options: SKDB.Options): void {
+fun execToggleView(args: Cli.ParseResults, options: SKDB.Options): void {
   ensureContext(args);
   tableName = args.getString("table");
-  SKDB.runSql(_options, context ~> {
+  SKDB.runLockedSql(options, context ~> {
     tables = getTableDir(context);
     baseName = SKStore.SID::create(tableName.lowercase());
     tables.maybeGet(context, baseName) match {
@@ -898,7 +876,6 @@ fun execToggleView(args: Cli.ParseResults, _options: SKDB.Options): void {
         Array[dirDescr with {view => !dirDescr.view}],
       )
     };
-    SKStore.CStop(None())
   })
 }
 

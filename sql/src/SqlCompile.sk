@@ -282,11 +282,7 @@ mutable class Compiler{
     cselect = CSelect{
       id => P.Name::create(
         selectId.lower +
-          (if (this.options.reactive) "" else params.hash().toString()) +
-          context.getGlobal("TableMap") match {
-          | None() -> ""
-          | Some(file) -> "_V" + TableMap::type(file).version.value.toString()
-          },
+          (if (this.options.reactive) "" else params.hash().toString()),
       ),
       distinct => select.distinct,
       params,
@@ -2490,7 +2486,6 @@ mutable class Compiler{
         cols = SortedA[
           Col(lookUpColNbr, Array[(ColOp::create(op, value))], unique),
         ];
-        !index = getLatestIndexDescr(context, index);
         LookUp{index, tableNbr, cols}
       });
       LookUps::createFromItems(lookUps)
@@ -2526,7 +2521,6 @@ mutable class Compiler{
           invariant_violation("Could not find column: " + colNbr)
         };
         cols = SortedA[Col(lookUpColNbr, Array[(COLike(value.value))], unique)];
-        !index = getLatestIndexDescr(context, index);
         LookUp{index, tableNbr, cols}
       });
       LookUps::createFromItems(lookUps)

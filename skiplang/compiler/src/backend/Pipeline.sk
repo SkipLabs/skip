@@ -1278,22 +1278,18 @@ fun runBatch(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
     },
-    _context ~> {
-      SKStore.CStop(
-        Some((context, _, _) ~> {
-          context.!debugMode = debugStore;
-          context.!newDirs = SortedSet[];
-          try {
-            compileBatch(config, context, debugStore, manifestPath)
-          } catch {
-          | exn ->
-            printFailure(exn);
-            skipExit(2)
-          }
-        }),
-      )
+    context ~> {
+      context.!debugMode = debugStore;
+      context.!newDirs = SortedSet[];
+      try {
+        compileBatch(config, context, debugStore, manifestPath)
+      } catch {
+      | exn ->
+        printFailure(exn);
+        skipExit(2)
+      };
+      SKStore.CStop()
     },
-    Some(SKStore.Synchronizer(SKStore.import, SKStore.export, _ ~> void)),
   )
 }
 

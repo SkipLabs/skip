@@ -47,15 +47,6 @@ Context SKIP_get_fork_context(Contexts c, Fork f) {
   (void)f;
   return NULL;
 }
-Context SKIP_resolve_context(uint64_t t, Context r, Context d, char* s,
-                             char* l) {
-  (void)t;
-  (void)r;
-  (void)d;
-  (void)s;
-  (void)l;
-  return NULL;
-}
 uint32_t SKIP_has_fork_context(Contexts c, Fork f) {
   (void)c;
   (void)f;
