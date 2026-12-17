@@ -5570,4 +5570,23 @@ fun testContextGraphConcurrentCasRetry(): void {
   }
 }
 
+@test
+fun testContextGraphClonePolicyRejectsNegativeRebaseThreshold(): void {
+  g = SKStore.ContextGraph::create{};
+  g.addStageFun{id => "src", build => (_, _) ~> void};
+  rejected = try {
+    g.addClonedStage{
+      id => "dst",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "src",
+        rebaseAfterCommonEdits => -1,
+      },
+    };
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(rejected)
+}
+
 module end;

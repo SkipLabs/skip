@@ -96,7 +96,7 @@ class ClonePolicy{
   sourceStage: String,
   // Re-clone `sourceStage` and rebind mounts once this many shared-mount syncs
   // (`trackRebase => true`) have accumulated since the last clone/rebase.
-  // Set `<= 0` to disable automatic periodic rebase (still clones initially).
+  // Set `0` to disable automatic periodic rebase (still clones initially).
   rebaseAfterCommonEdits: Int = 64,
   // When true, maintain this stage as a data-only `OverlayContext` layered over
   // `sourceStage` (`Context::createOverlay` + incremental `advanceBase`),
@@ -1332,6 +1332,12 @@ mutable class ContextGraph private {
       invariant(
         cp.sourceStage != id,
         `ContextGraph stage '${id}' cannot clone from itself`,
+      );
+      invariant(
+        cp.rebaseAfterCommonEdits >= 0,
+        `ContextGraph stage '${id}' clonePolicy.rebaseAfterCommonEdits must be >= 0 (got ${
+          cp.rebaseAfterCommonEdits
+        })`,
       )
     });
     this.!pendingRemovals = this.pendingRemovals.remove(id);
