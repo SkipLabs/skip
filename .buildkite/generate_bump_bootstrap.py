@@ -152,6 +152,18 @@ def _step(
         "resource_class": resource_class,
     }
     step["image"] = image
+    if image.endswith(":latest"):
+        step["plugins"] = [
+            {
+                "kubernetes": {
+                    "podSpecPatch": {
+                        "containers": [
+                            {"name": "container-0", "imagePullPolicy": "Always"}
+                        ]
+                    }
+                }
+            }
+        ]
     step["secrets"] = {WARDEN_SECRET: WARDEN_SECRET}
     step["retry"] = RETRY
     if artifact_paths:

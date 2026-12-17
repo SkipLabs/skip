@@ -565,6 +565,29 @@ def _annotation_trap_lines(
     return lines
 
 
+def kubernetes_plugins(
+    image: str,
+    sidecars: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build the kubernetes plugin list for a Buildkite step.
+
+    `ci-swedencentral-canary` configures `default-image-pull-policy:
+    IfNotPresent` cluster-wide, so a mutable `:latest` CI image tag otherwise
+    stays pinned to whatever older digest a runner node happened to pull first.
+    Force `imagePullPolicy: Always` on `container-0` for `:latest` images so
+    every job picks up freshly published toolchains (a fast manifest HEAD when
+    the node already caches the current layers).
+    """
+    k8s: dict[str, Any] = {}
+    if image.endswith(":latest"):
+        k8s["podSpecPatch"] = {
+            "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
+        }
+    if sidecars:
+        k8s["sidecars"] = sidecars
+    return [{"kubernetes": k8s}] if k8s else []
+
+
 def _base_step(
     key: str,
     label: str,
@@ -592,12 +615,12 @@ def _base_step(
     step["timeout_in_minutes"] = timeout
 
     env_map = {k: str(v) for k, v in (env or {}).items()}
-    plugins: list[dict[str, Any]] = []
+    containers: list[dict[str, Any]] | None = None
     if sidecars:
         containers, forwarded = SIDECAR_SETS[sidecars]
-        plugins = [{"kubernetes": {"sidecars": containers}}]
         for k, v in forwarded.items():
             env_map.setdefault(k, v)
+    plugins = kubernetes_plugins(image, containers)
     env_map["BUILDKITE_SKIP_CHECKOUT"] = "true"
     step["env"] = env_map
 

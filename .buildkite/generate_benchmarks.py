@@ -148,12 +148,12 @@ def generate_benchmarks_pipeline(
         "BENCH_RUNNER_LABEL": BENCH_RUNNER_LABEL,
     }
 
-    plugins: list[dict[str, Any]] = []
+    containers: list[dict[str, Any]] | None = None
     if use_dockerd:
         containers, forwarded = gp.SIDECAR_SETS["dockerd"]
-        plugins = [{"kubernetes": {"sidecars": containers}}]
         for k, v in forwarded.items():
             step_env.setdefault(k, v)
+    plugins = gp.kubernetes_plugins(image, containers)
 
     label = ":stopwatch: benchmarks"
     if suite:
