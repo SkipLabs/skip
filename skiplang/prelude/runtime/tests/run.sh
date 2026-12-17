@@ -157,6 +157,15 @@ for pool_opt in -O0 -O2; do
   SKSTORE_WORKERS=2 "$runtime_test_dir/parallel-thread-pool-${pool_opt#-}"
 done
 
+for runtime_test_opt in -O0 -O2; do
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
+    "$runtime_test_sources/obstack_pool_native.c" \
+    -o "$runtime_test_dir/obstack-pool-native"
+  "$runtime_test_dir/obstack-pool-native"
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"

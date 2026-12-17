@@ -1,7 +1,10 @@
 #include "runtime.h"
 
-#if defined(SKIP64) && defined(__GLIBC__)
+#ifdef SKIP64
+#include <pthread.h>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #endif
 
 /*****************************************************************************/
@@ -56,6 +59,46 @@ static struct sk_obstack* free_list = NULL;
 
 unsigned char* decr_heap_end(size_t size);
 void reset_heap_end();
+#else
+// Bounded thread-safe warm pool of PAGE_SIZE obstack pages (2 * 8 MiB =
+// 16 MiB max) to avoid repeated page faults and allocator contention across
+// regions without inflating RSS across multi-process obstack workloads.
+// Large pages (> PAGE_SIZE) bypass the pool and are freed directly.
+#define SK_OBSTACK_POOL_CAP 2
+
+static pthread_mutex_t sk_page_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sk_obstack* sk_page_pool_head = NULL;
+static size_t sk_page_pool_count = 0;
+static pthread_once_t sk_page_pool_atfork_once = PTHREAD_ONCE_INIT;
+
+static void sk_page_pool_atfork_prepare(void) {
+  pthread_mutex_lock(&sk_page_pool_mu);
+}
+
+static void sk_page_pool_atfork_parent(void) {
+  pthread_mutex_unlock(&sk_page_pool_mu);
+}
+
+static void sk_page_pool_atfork_child(void) {
+  // The prepare handler held sk_page_pool_mu across fork(), so the pool list
+  // is consistent in the child; reinitialize the mutex so child threads never
+  // deadlock.
+  (void)pthread_mutex_init(&sk_page_pool_mu, NULL);
+}
+
+static void sk_page_pool_register_atfork(void) {
+  (void)pthread_atfork(sk_page_pool_atfork_prepare, sk_page_pool_atfork_parent,
+                       sk_page_pool_atfork_child);
+}
+
+static inline void sk_page_pool_acquire(void) {
+  (void)pthread_once(&sk_page_pool_atfork_once, sk_page_pool_register_atfork);
+  pthread_mutex_lock(&sk_page_pool_mu);
+}
+
+static inline void sk_page_pool_release(void) {
+  pthread_mutex_unlock(&sk_page_pool_mu);
+}
 #endif
 
 /*****************************************************************************/
@@ -148,6 +191,22 @@ int sk_is_large_page(sk_obstack_t* page) {
   return sk_page_size(page) > PAGE_SIZE;
 }
 
+#ifdef SKIP64
+void SKIP_Obstack_trim_pool(void) {
+  sk_page_pool_acquire();
+  sk_obstack_t* list = sk_page_pool_head;
+  sk_page_pool_head = NULL;
+  sk_page_pool_count = 0;
+  sk_page_pool_release();
+
+  while (list != NULL) {
+    sk_obstack_t* next = list->previous;
+    sk_free_size(list, list->size);
+    list = next;
+  }
+}
+#endif
+
 void sk_free_page(sk_obstack_t* page) {
 #ifdef SKIP32
   if (sk_is_large_page(page)) {
@@ -157,6 +216,17 @@ void sk_free_page(sk_obstack_t* page) {
     free_list = page;
   }
 #else
+  if (!sk_is_large_page(page) && page->size == PAGE_SIZE) {
+    sk_page_pool_acquire();
+    if (sk_page_pool_count < SK_OBSTACK_POOL_CAP) {
+      page->previous = sk_page_pool_head;
+      sk_page_pool_head = page;
+      sk_page_pool_count++;
+      sk_page_pool_release();
+      return;
+    }
+    sk_page_pool_release();
+  }
   sk_free_size(page, page->size);
 #endif
 }
@@ -170,6 +240,17 @@ sk_obstack_t* sk_malloc_page(size_t block_size) {
   }
   return (sk_obstack_t*)decr_heap_end(block_size);
 #else
+  if (block_size == PAGE_SIZE) {
+    sk_page_pool_acquire();
+    sk_obstack_t* newpage = sk_page_pool_head;
+    if (newpage != NULL) {
+      sk_page_pool_head = newpage->previous;
+      sk_page_pool_count--;
+      sk_page_pool_release();
+      return newpage;
+    }
+    sk_page_pool_release();
+  }
   return (sk_obstack_t*)sk_malloc(block_size);
 #endif
 }
@@ -177,6 +258,11 @@ sk_obstack_t* sk_malloc_page(size_t block_size) {
 void sk_obstack_attach_page(sk_obstack_t* lpage, sk_obstack_t* next) {
   if (next != NULL) {
     next->previous = lpage->previous;
+  }
+  if (page == NULL) {
+    lpage->previous = NULL;
+    page = lpage;
+    return;
   }
   lpage->previous = page->previous;
   page->previous = lpage;
@@ -729,10 +815,15 @@ void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
   sk_free_size(bitmap, bitmap_size);
   sk_free_size(stats, count * sizeof(sk_region_page_t));
   sk_free_size(pages, count * sizeof(sk_cell_t));
-#if defined(SKIP64) && defined(__GLIBC__)
+#ifdef SKIP64
+  // Phase checkpoints explicitly reclaim physical memory between compiler
+  // phases; release pooled obstack pages before trimming the malloc arena.
+  SKIP_Obstack_trim_pool();
+#if defined(__GLIBC__)
   // glibc may keep freed 8 MiB pages in its arena after adapting its mmap
   // threshold. Return that physical memory before the next compiler phase.
   malloc_trim(0);
+#endif
 #endif
   return root;
 }
