@@ -696,6 +696,78 @@ static void bench_major_parallel_pool(int quick) {
                     0.0);
 }
 
+// 19b. major-parallel-skewed-8t: 30 parallel Major GCs (8 threads) on a skewed
+// 1500-root array (1499 tiny leaves + 1 heavy ~43 MiB, 262K-node balanced
+// binary tree placed past the 1024-object BFS budget), isolating chunked
+// work-stealing + shallowest DFS donation (#2106).
+static void bench_major_parallel_skewed(int quick) {
+  const uint32_t n_roots = 1500;
+  const uint32_t n_leaves = 131072;  // 2^17 leaves -> 262,143 nodes (~43 MiB)
+  const int gcs = quick ? 8 : 30;
+
+  GC_FRAME_DECL(f, 2);
+  f.roots[0] = NULL;
+  f.roots[1] = NULL;
+  SKIP_gc_push_frame(GC_FRAME_PTR(f), 2);
+
+  void** roots = alloc_ptr_array(n_roots);
+  f.roots[0] = roots;
+  for (uint32_t i = 0; i < n_roots - 1; i++) {
+    node_t* tiny = alloc_node(NULL, NULL, (int64_t)(i + 1));
+    roots = (void**)f.roots[0];
+    SKIP_gc_write_barrier(roots, tiny);
+    roots[i] = tiny;
+  }
+
+  // Build the 262,143-node tree bottom-up inside a rooted level array so minor
+  // GCs during construction preserve every subtree safely.
+  void** level = alloc_ptr_array(n_leaves);
+  f.roots[1] = level;
+  for (uint32_t i = 0; i < n_leaves; i++) {
+    char* leaf = ((i & 15) == 0) ? alloc_large_u8_array(4000) : NULL;
+    if (leaf != NULL) leaf[0] = (char)i;
+    node_t* n = alloc_node(NULL, leaf, (int64_t)i);
+    level = (void**)f.roots[1];
+    SKIP_gc_write_barrier(level, n);
+    level[i] = n;
+  }
+  uint32_t len = n_leaves;
+  while (len > 1) {
+    uint32_t next_len = len >> 1;
+    for (uint32_t i = 0; i < next_len; i++) {
+      level = (void**)f.roots[1];
+      node_t* l = (node_t*)level[i * 2];
+      node_t* r = (node_t*)level[i * 2 + 1];
+      node_t* p = alloc_node(l, r, (int64_t)(next_len + i));
+      level = (void**)f.roots[1];
+      SKIP_gc_write_barrier(level, p);
+      level[i] = p;
+    }
+    len = next_len;
+  }
+  roots = (void**)f.roots[0];
+  level = (void**)f.roots[1];
+  SKIP_gc_write_barrier(roots, level[0]);
+  roots[n_roots - 1] = level[0];
+  f.roots[1] = NULL;
+
+  SKIP_gc_collect();  // promote to OLD and warm thread pool
+
+  uint64_t t0 = bench_now_ns();
+  for (int i = 0; i < gcs; i++) {
+    SKIP_gc_collect();
+  }
+  uint64_t t1 = bench_now_ns();
+  size_t live = SKIP_gc_live_bytes();
+  SKIP_gc_pop_frame(GC_FRAME_PTR(f));
+
+  double ms = bench_elapsed_ms(t0, t1);
+  bench_emit_metric("time_ms", ms, "ms", "lower", 5.0);
+  bench_emit_metric("ms_per_gc", ms / (double)gcs, "ms/op", "lower", 5.0);
+  bench_emit_metric("live_mb", (double)live / (1024.0 * 1024.0), "MB", "info",
+                    0.0);
+}
+
 // 20. block-pool-worker-batches: 40x 4-worker parallel_map batches where each
 // worker allocates ~2 MiB (~32 x 64 KiB blocks) before detaching and releasing,
 // exercising the global warm 64 KiB GC block pool (#2093).
@@ -766,7 +838,8 @@ int main(int argc, char** argv) {
       strcmp(name, "major-parallel-pool-4t") == 0) {
     setenv("SK_GC_THREADS", "4", 0);
   } else if (strcmp(name, "major-parallel-8t") == 0 ||
-             strcmp(name, "major-parallel-pool-8t") == 0) {
+             strcmp(name, "major-parallel-pool-8t") == 0 ||
+             strcmp(name, "major-parallel-skewed-8t") == 0) {
     setenv("SK_GC_THREADS", "8", 0);
   } else if (strcmp(name, "major-parallel-pool-12t") == 0) {
     setenv("SK_GC_THREADS", "12", 0);
@@ -796,6 +869,8 @@ int main(int argc, char** argv) {
              strcmp(name, "major-parallel-pool-8t") == 0 ||
              strcmp(name, "major-parallel-pool-12t") == 0) {
     bench_major_parallel_pool(quick);
+  } else if (strcmp(name, "major-parallel-skewed-8t") == 0) {
+    bench_major_parallel_skewed(quick);
   } else if (strcmp(name, "write-barrier-old") == 0) {
     bench_write_barrier_old(quick);
   } else if (strcmp(name, "gc-region-enter-exit") == 0) {

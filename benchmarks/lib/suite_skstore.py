@@ -140,8 +140,19 @@ _make_skstore_bench(
 _make_skstore_bench(
     "parallel-map",
     "EHandle.parallelMap (4 workers) vs serial map on 16k rows",
-    [2045, 2089, 2093, 2096],
+    [2045, 2089, 2093, 2096, 2106],
     ["parallel_4t_ms", "serial_ms"],
+    [
+        "skiplang/prelude/src/skstore/ParallelMap.sk",
+        "skiplang/prelude/runtime/parallel_map.cpp",
+        "skiplang/prelude/runtime/gc_heap.c",
+    ],
+)
+_make_skstore_bench(
+    "parallel-map-batches",
+    "Repeated EHandle.parallelMap batches (persistent worker pool + O(blocks) retainWorkerArenas adopt)",
+    [2106],
+    ["batches_pool_ms", "retain_adopt_ms"],
     [
         "skiplang/prelude/src/skstore/ParallelMap.sk",
         "skiplang/prelude/runtime/parallel_map.cpp",
