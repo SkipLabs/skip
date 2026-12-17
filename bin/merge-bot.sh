@@ -911,18 +911,23 @@ record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
 # CI seconds.
 default_path_est_body() {
     # Calibrated from live Buildkite wall-clock runs on mistralai/skip
-    # (with Azure Blob caches + ACR CI image + parallel shards):
-    # docs ~22-26s, bin/fast-checks ~49-64s, leaf skiplang/* ~90-180s,
-    # sql ~150-180s, skipruntime-ts/examples ~160-210s,
-    # compiler/prelude/skargo/pipeline ~575-770s (~10-13m).
+    # (builds #141-#350 with Azure Blob caches + ACR CI image + parallel shards)
+    # and aligned with bin/ci_select_jobs.sh:
+    # docs ~17-22s, fast-checks (bin/merge-bot.sh etc.) ~58-75s,
+    # leaf skiplang/* & prelude/tests ~158s, sql ~221s,
+    # skipruntime-ts/examples/prelude/ts/prelude/runtime/tests ~234-240s,
+    # compiler/prelude/skargo/pipeline plumbing ~428-553s (median ~470s / 8m).
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     printf '%s' 'if ($p | length) == 0 then 300
-   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 30
-   elif ($p | any(test("^skiplang/(compiler|prelude|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/generate_pipeline\\.|^bin/ci_select_jobs\\.sh$"))) then 660
-   elif ($p | any(test("^skipruntime-ts/|^examples/"))) then 210
-   elif ($p | any(test("^sql/"))) then 180
-   elif ($p | any(test("^skiplang/"))) then 150
-   else 60 end'
+   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 20
+   elif ($p | any(
+     test("^skiplang/(compiler|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/(pipeline\\.yml|generate_pipeline\\.)|^bin/(ci_select_jobs\\.sh|ci_bk_annotate\\.py|ci_bk_cache\\.sh|ci_compiler_|ci_backend_regressions\\.sh|ci_stage0_|ci_install_candidate_toolchain\\.sh|run-sktest\\.sh)$")
+     or (test("^skiplang/prelude/") and (test("^skiplang/prelude/(tests/|runtime/tests/|ts/)") | not))
+   )) then 480
+   elif ($p | any(test("^skipruntime-ts/|^examples/|^skiplang/prelude/(ts|runtime/tests)/|^(Makefile|package\\.json|package-lock\\.json|prebuild\\.mts)$"))) then 240
+   elif ($p | any(test("^sql/"))) then 220
+   elif ($p | any(test("^skiplang/"))) then 160
+   else 75 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -1035,13 +1040,27 @@ def path_est:
   ([.files[]?.path // empty] as $p |
    '"$1"');
 def ci_est:
-  # Use pipeline_wall only once CI has finished (green or red); while pending,
-  # partial timestamps would under-estimate a running pipeline. Fall back to
-  # any previously observed completed CI duration for this PR, then path_est.
-  (if ci_state != "pending" then pipeline_wall else null end) as $w |
-  if ($w // 0) > 0 then (if $w < 15 then 15 else $w end)
-  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
-  else path_est end;
+  # For green CI, pipeline_wall is the exact completed build duration.
+  # For red CI, a fast-fail (e.g. 30s lint error on an 8m compiler PR) must not
+  # under-estimate future CI: prefer a prior green observedCiSeconds, otherwise
+  # take max(pipeline_wall, path_est). While pending, fall back to
+  # observedCiSeconds then path_est.
+  if ci_state == "green" then
+    (pipeline_wall // 0) as $w |
+    if $w > 0 then (if $w < 15 then 15 else $w end)
+    elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else path_est end
+  elif ci_state == "red" then
+    if (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else
+      (pipeline_wall // 0) as $w |
+      path_est as $pe |
+      (if $w > $pe then $w else $pe end) | if . < 15 then 15 else . end
+    end
+  else
+    if (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
+    else path_est end
+  end;
 def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
 def is_queued($ql):
@@ -1436,6 +1455,19 @@ read_ci_observed() { # echoes JSON object {"<pr>": <seconds>, ...} from $STATE_D
     fi
 }
 
+# Choose the cleanest completed CI duration for a green PR: prefer Buildkite's
+# exact reported `pipeline_wall` over the bot's wait-loop wall-clock (which
+# includes push-lag, polling overshoot, auto-merge delay, and retries).
+resolve_observed_ci_seconds() { # $1 = pr JSON, [$2 = fallback wait elapsed seconds]
+    local pr_json=$1 fallback=${2:-} w=""
+    w=$(jq -r "$JQ_DEFS"'if ci_state == "green" then (pipeline_wall // empty | floor) else empty end' <<<"$pr_json" 2>/dev/null || true)
+    if [[ "$w" =~ ^[0-9]+$ ]] && [ "$w" -ge 15 ]; then
+        printf '%s' "$w"
+    elif [[ "$fallback" =~ ^[0-9]+$ ]] && [ "$fallback" -ge 15 ]; then
+        printf '%s' "$fallback"
+    fi
+}
+
 record_ci_duration() { # $1 = pr, $2 = elapsed seconds
     local n=$1 sec=$2 f="$STATE_DIR/ci-observed.json" cur tmp
     [[ "$n" =~ ^[0-9]+$ && "$sec" =~ ^[0-9]+$ ]] || return 0
@@ -1453,11 +1485,39 @@ record_ci_duration() { # $1 = pr, $2 = elapsed seconds
     fi
 }
 
-attach_observed_ci() { # stdin = PR array JSON; attaches .observedCiSeconds from $STATE_DIR/ci-observed.json
-    local obs
+seed_observed_ci_from_prs() { # $1 = PR array JSON — persist completed green pipeline_wall durations before rebase
+    local prs=$1 f="$STATE_DIR/ci-observed.json" updates cur merged tmp
+    [ -n "${STATE_DIR:-}" ] || return 0
+    updates=$(jq -c "$JQ_DEFS"'
+        [.[] | select(ci_state == "green")
+             | (pipeline_wall // 0 | floor) as $w
+             | select($w >= 15 and .number != null)
+             | {key: (.number | tostring), value: $w}]
+        | from_entries' <<<"$prs" 2>/dev/null || echo '{}')
+    [ "$updates" != '{}' ] && [ -n "$updates" ] || return 0
+    cur=$(read_ci_observed)
+    if jq -ne --argjson cur "$cur" --argjson upd "$updates" '($cur + $upd) == $cur' >/dev/null 2>&1; then
+        return 0
+    fi
+    merged=$(jq -cn --argjson cur "$cur" --argjson upd "$updates" \
+        '($cur + $upd) | if (keys | length) > 200 then (to_entries | .[-200:] | from_entries) else . end' 2>/dev/null || return 0)
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    tmp="$f.tmp.$$"
+    if printf '%s\n' "$merged" >"$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+attach_observed_ci() { # stdin = PR array JSON (or single PR JSON with $1="single" [$2=pr_num])
+    local mode=${1:-list} pr_num=${2:-} obs
     obs=$(read_ci_observed)
     if [ "$obs" = '{}' ]; then
         cat
+    elif [ "$mode" = "single" ]; then
+        jq --argjson obs "$obs" --arg n "$pr_num" \
+            '. + {observedCiSeconds: ($obs[(if (.number != null) then (.number | tostring) else $n end)] // null)}'
     else
         jq --argjson obs "$obs" '[.[] | . + {observedCiSeconds: ($obs[(.number | tostring)] // null)}]'
     fi
@@ -1669,7 +1729,9 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs)
+    seed_observed_ci_from_prs "$prs"
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     local mb_json
     mb_json=$(main_broken_json)
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" --argjson mb "$mb_json" "$jqprog"
@@ -1815,7 +1877,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs)
+    seed_observed_ci_from_prs "$prs"
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     local mb_json
     mb_json=$(main_broken_json)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
@@ -2800,7 +2864,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local q_hdr=" QUEUE "
         if [ "$UI_ROW_COUNT" -gt 0 ]; then
             local q_est_sum=0
-            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","fix-red","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            q_est_sum=$(jq -r --arg act_pr "$act_pr" --arg now "$now_iso" '
+                [(.dash // [])[]
+                 | select((($act_pr == "") or ((.number | tostring) != $act_pr))
+                          and (.bucket | IN("rebase","fix-red","ci-running")))
+                 | (.est // 0) as $e
+                 | if .bucket == "ci-running" and (.bkStartedAt // "") != "" and ($now != "") then
+                     ((try ($now | fromdateiso8601) catch null) as $nt
+                      | (try (.bkStartedAt | fromdateiso8601) catch null) as $st
+                      | if ($nt != null and $st != null and $nt > $st) then
+                          ($e - ($nt - $st)) | if . > 0 then . else 0 end
+                        else $e end)
+                   else $e end
+                ] | add // 0 | floor' <<<"$d" 2>/dev/null || echo 0)
             local q_plural="PRs"
             [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
             if [ "${q_est_sum:-0}" -gt 0 ]; then
@@ -4216,7 +4292,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
             sleep 15
             continue
         fi
-        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single)
+        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single | attach_observed_ci single "$n")
         push_lag=0
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1
@@ -4245,14 +4321,11 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         if [ -n "$head" ] && [ "$head_matches" = "true" ]; then
             head_seen=1
         fi
-        local obs_s=""
+        local obs_s="" fallback_s=""
+        [ -n "$head" ] && fallback_s=$((SECONDS - start_s))
         case "$act" in
             merged)
-                if [ -n "$head" ]; then
-                    obs_s=$((SECONDS - start_s))
-                else
-                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                fi
+                obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                 [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 log "PR $n: MERGED"
                 jq -nc --argjson pr "$n" '{pr:$pr, result:"merged"}'
@@ -4269,23 +4342,16 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 return "$EXIT_AUTO_OFF"
                 ;;
             ci-failed)
-                if [ -n "$head" ]; then
-                    obs_s=$((SECONDS - start_s))
-                else
-                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                fi
-                [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
+                # Do not overwrite ci-observed.json with a failed build's
+                # duration: fast-fails (e.g. a 30s format/lint error on an 8m
+                # compiler PR) would otherwise poison future estimates.
                 log "PR $n: CI failed on head: $failed"
                 jq -nc --argjson pr "$n" --arg failed "$failed" '{pr:$pr, result:"ci-failed", failed:$failed}'
                 return "$EXIT_CI_FAILED"
                 ;;
             ready-to-merge)
                 if verify_queue_label_maintainer "$n"; then
-                    if [ -n "$head" ]; then
-                        obs_s=$((SECONDS - start_s))
-                    else
-                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                    fi
+                    obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                     [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                     if [ "$DRY_RUN" = "1" ]; then
                         log "DRY-RUN: would merge PR $n (up-to-date + green + '$QUEUE_LABEL')"
@@ -4304,12 +4370,8 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 fi
                 ;;
             stale)
-                if [ "$pending" = "0" ]; then
-                    if [ -n "$head" ]; then
-                        obs_s=$((SECONDS - start_s))
-                    else
-                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
-                    fi
+                if [ "$pending" = "0" ] && [ -z "$failed" ]; then
+                    obs_s=$(resolve_observed_ci_seconds "$j" "$fallback_s")
                     [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 fi
                 log "PR $n: staled/dirty while waiting (mergeStateStatus=$mss mergeable=$mergeable pending=$pending)"
