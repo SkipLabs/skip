@@ -320,7 +320,7 @@ files = ["res/msg.txt"]
   run_build = () -> {
     p = System.popen{
       args => Array[skargo, "build"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
       cwd => Some(app_dir),
     }.fromSuccess();
     T.expectTrue(p.success(), `hybrid build failed:\n${p.stdout}\n${p.stderr}`)
@@ -390,6 +390,310 @@ files = ["res/msg.txt"]
   run_app("v2-88");
 
   _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+}
+
+// Default declarative build (no `SKARGO_DECLARATIVE` env var and no `[build]`
+// section in the root app!) with an external dependency that still uses a
+// `build.sk` producing a static `.a` library, `skc-env`, and `rerun-if-changed`.
+// Verifies that `skargo` runs only `build.sk` (zero `.sklib` files for normal
+// packages!), passes the `.a` to the declarative plan, and rebuilds cleanly on
+// both C and Skip edits.
+@test
+fun test_declarative_default_with_external_build_sk_static_lib(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_ext_bs_${Time.time_ns()}`;
+  ext_dir = Path.join(tmp, "extdep");
+  app_dir = Path.join(tmp, "app");
+
+  write_file(
+    Path.join(ext_dir, "Skargo.toml"),
+    `[package]
+name = "extdep"
+version = "0.1.0"
+`,
+  );
+  write_file(
+    Path.join(ext_dir, "csrc/ext.c"),
+    "#include <stdint.h>\nint64_t ext_bs_val(void) { return 40; }\n",
+  );
+  write_file(
+    Path.join(ext_dir, "build.sk"),
+    `fun main(): void {
+  out_dir = Environ.var("OUT_DIR");
+  _ = System.subprocess(Array["mkdir", "-p", out_dir]).fromSuccess();
+  obj = Path.join(out_dir, "ext.o");
+  lib = Path.join(out_dir, "libextdep.a");
+  p1 = System.subprocess(
+    Array["clang", "-c", "-O0", "csrc/ext.c", "-o", obj],
+  ).fromSuccess();
+  if (!p1.success()) {
+    print_error(p1.stderr);
+    skipExit(1)
+  };
+  p2 = System.subprocess(Array["ar", "rcs", lib, obj]).fromSuccess();
+  if (!p2.success()) {
+    print_error(p2.stderr);
+    skipExit(1)
+  };
+  print_string("skargo:rerun-if-changed=csrc/ext.c");
+  print_string(\`skargo:skc-link-lib=\${lib}\`);
+  print_string("skargo:skc-env=EXT_BS_TAG=ext")
+}
+`,
+  );
+  write_file(
+    Path.join(ext_dir, "src/lib.sk"),
+    `module ExtDep;
+@cpp_extern("ext_bs_val")
+@no_alloc
+native fun cVal(): Int;
+fun label(): String { \`\${#env("EXT_BS_TAG")}=\${cVal()}\` }
+module end;
+`,
+  );
+
+  // Pure Skip root app: NO `[build]` section at all!
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]
+name = "pureapp"
+version = "0.1.0"
+
+[dependencies]
+extdep = { path = "../extdep" }
+
+[[bin]]
+name = "pureapp"
+main = "main"
+`,
+  );
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "fun main(): void { print_string(`${ExtDep.label()}:v1`) }\n",
+  );
+
+  try {
+    run_skargo = (subargs: Array<String>) -> {
+      p = System.popen{
+        args => Array[skargo].concat(subargs),
+        env => Map["SKARGO_BIN" => "skargo"],
+        cwd => Some(app_dir),
+      }.fromSuccess();
+      T.expectTrue(
+        p.success(),
+        `skargo ${subargs.join(" ")} failed:\n${p.stdout}\n${p.stderr}`,
+      );
+      p
+    };
+    run_app = (bin_rel: String, expected: String) -> {
+      p = System.popen{
+        args => Array[Path.join(app_dir, bin_rel)],
+        env => Map["SKARGO_BIN" => "pureapp"],
+      }.fromSuccess();
+      T.expectTrue(p.success(), p.stderr);
+      T.expectEq(p.stdout.trim(), expected)
+    };
+
+    // 1. Cold `skargo check` on a bin-only package with a `build.sk` dependency
+    //    must still execute `extdep`'s `build.sk` so `#env("EXT_BS_TAG")` resolves.
+    p_check = run_skargo(Array["check"]);
+    T.expectTrue(
+      p_check.stderr.contains("Running: extdep"),
+      `expected extdep build.sk to run on cold check:\n${p_check.stderr}`,
+    );
+
+    // 2. Cold `skargo build` uses declarative plan by default, feeds libextdep.a
+    //    to skc, and emits ZERO `.sklib` files.
+    _ = run_skargo(Array["build"]);
+    run_app("target/host/dev/pureapp", "ext=40:v1");
+    sklibs = FileSystem.readFilesRecursive(Path.join(app_dir, "target"), f ->
+      f.endsWith(".sklib")
+    );
+    T.expectEq(sklibs.size(), 0);
+    dbs = FileSystem.readFilesRecursive(Path.join(app_dir, "target"), f ->
+      f.endsWith(".db")
+    );
+    T.expectEq(dbs.size(), 1);
+
+    // 3. Edit C source behind `extdep/build.sk` (with deterministic mtime bump):
+    //    build.sk reruns, regenerates libextdep.a, and declarative plan relinks!
+    c_src = Path.join(ext_dir, "csrc/ext.c");
+    write_file(
+      c_src,
+      "#include <stdint.h>\nint64_t ext_bs_val(void) { return 99; }\n",
+    );
+    T.expectTrue(
+      System.subprocess(Array["touch", "-t", "203001010000.01", "--", c_src])
+        .fromSuccess()
+        .success(),
+    );
+    p2 = run_skargo(Array["build"]);
+    T.expectTrue(
+      p2.stderr.contains("Running: extdep"),
+      `expected extdep build.sk to rerun after C edit:\n${p2.stderr}`,
+    );
+    run_app("target/host/dev/pureapp", "ext=99:v1");
+
+    // 4. Edit Skip source in pureapp: build.sk stays fresh and pureapp updates.
+    write_file(
+      Path.join(app_dir, "src/main.sk"),
+      "fun main(): void { print_string(`${ExtDep.label()}:v2`) }\n",
+    );
+    p3 = run_skargo(Array["build"]);
+    T.expectFalse(
+      p3.stderr.contains("Running: extdep"),
+      `expected extdep build.sk to stay fresh:\n${p3.stderr}`,
+    );
+    run_app("target/host/dev/pureapp", "ext=99:v2");
+
+    // 5. Release build on the default declarative path forwards profile options
+    //    and produces a working release binary with zero `.sklib` files.
+    _ = run_skargo(Array["build", "--release"]);
+    run_app("target/host/release/pureapp", "ext=99:v2");
+    sklibs_rel = FileSystem.readFilesRecursive(
+      Path.join(app_dir, "target"),
+      f -> f.endsWith(".sklib"),
+    );
+    T.expectEq(sklibs_rel.size(), 0)
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_split_root_tests_preambles_and_shared_bs_libs(): void {
+  // 1. Unit check: last-seen deduplication keeps shared archives after every
+  //    dependent archive for left-to-right GNU `ld` resolution.
+  T.expectEq(
+    Skargo.dedup_static_libs_last_seen(Array["libX.a", "libY.a", "libX.a"]),
+    Array["libY.a", "libX.a"],
+  );
+  T.expectEq(
+    Skargo.dedup_static_libs_last_seen(
+      Array["libP.a", "libX.a", "libY.a", "libX.a"],
+    ),
+    Array["libP.a", "libY.a", "libX.a"],
+  );
+  T.expectEq(
+    Skargo.dedup_static_libs_last_seen(Array["libA.a", "libB.a"]),
+    Array["libA.a", "libB.a"],
+  );
+
+  // 2. E2E check: root package with a non-trivial LLVM preamble and a dev-dep
+  //    cycle (`rootpkg -> devhelper -> rootpkg`, triggering `split_root_tests`)
+  //    must emit `pre.ll` only once (on `rootpkg`, NOT on `rootpkg__test`) so
+  //    `skargo test` compiles and links without duplicate LLVM definitions.
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_split_pre_${Time.time_ns()}`;
+  root_dir = Path.join(tmp, "rootpkg");
+  helper_dir = Path.join(tmp, "devhelper");
+
+  write_file(
+    Path.join(root_dir, "Skargo.toml"),
+    `[package]
+name = "rootpkg"
+version = "0.1.0"
+tests = ["tests/t.sk"]
+test-harness = "RootTest.main"
+
+[dev-dependencies]
+devhelper = { path = "../devhelper" }
+
+[build.target.all]
+preambles = ["pre.ll"]
+`,
+  );
+  write_file(
+    Path.join(root_dir, "pre.ll"),
+    `define i64 @root_pre_val() {
+  ret i64 42
+}
+`,
+  );
+  write_file(
+    Path.join(root_dir, "src/lib.sk"),
+    `module RootPkg;
+@cpp_extern("root_pre_val")
+@no_alloc
+native fun preVal(): Int;
+module end;
+`,
+  );
+  write_file(
+    Path.join(root_dir, "tests/t.sk"),
+    `module RootTest;
+fun main(): void {
+  if (RootPkg.preVal() != 42 || DevHelper.check() != 42) {
+    skipExit(1)
+  }
+}
+module end;
+`,
+  );
+
+  write_file(
+    Path.join(helper_dir, "Skargo.toml"),
+    `[package]
+name = "devhelper"
+version = "0.1.0"
+
+[dependencies]
+rootpkg = { path = "../rootpkg" }
+`,
+  );
+  write_file(
+    Path.join(helper_dir, "src/lib.sk"),
+    `module DevHelper;
+fun check(): Int { RootPkg.preVal() }
+module end;
+`,
+  );
+
+  try {
+    p_test = System.popen{
+      args => Array[skargo, "test"],
+      env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+      cwd => Some(root_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_test.success(),
+      `skargo test failed:\n${p_test.stdout}\n${p_test.stderr}`,
+    );
+
+    plans = FileSystem.readFilesRecursive(Path.join(root_dir, "target"), f ->
+      f.endsWith(".toml") && Path.basename(f).startsWith("plan-test-")
+    );
+    T.expectEq(plans.size(), 1);
+    plan_txt = FileSystem.readTextFile(plans[0]);
+    T.expectTrue(
+      plan_txt.contains("name = \"rootpkg__test\""),
+      `expected synthetic rootpkg__test module in plan:\n${plan_txt}`,
+    );
+    pre_count = plan_txt
+      .split("\n")
+      .filter(line -> line.contains("pre.ll"))
+      .collect(Array)
+      .size();
+    T.expectEq(pre_count, 1)
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
 }
 
 module end;
