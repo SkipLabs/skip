@@ -87,6 +87,19 @@ open base class Mapper<K: frozen, F: frozen> uses Equality {
   overridable fun collectsRows(): Bool {
     true
   }
+
+  // Value-only mappers never create subdirectories, letting EagerDir skip
+  // subDirs / sharedSubDirsRefCount bookkeeping on the hot path.
+  overridable fun isPure(): Bool {
+    false
+  }
+
+  // Non-pure mappers that manage their own subdirectory lifecycle (e.g.
+  // GraphScope-backed dynamic sub-graphs) opt out of EagerDir.updateNewDirs
+  // without claiming isPure().
+  overridable fun ownsSubDirLifecycle(): Bool {
+    false
+  }
 }
 
 /*****************************************************************************/
@@ -936,7 +949,29 @@ base class EagerDir protected {
   protected digests: SortedMap<Key, String> = SortedMap[],
   feeds: SortedSet<DirName> = SortedSet[],
   readOnly: Bool = false,
+  pure: Bool = false,
 } extends Dir {
+  fun isPure(): Bool {
+    this.pure
+  }
+
+  fun sameTopologyAs(other: EagerDir): Bool {
+    this.created == other.created &&
+      this.input == other.input &&
+      this.storage == other.storage &&
+      this.childDirs == other.childDirs &&
+      native_eq(this.parents, other.parents) == 0 &&
+      native_eq(this.reducer, other.reducer) == 0
+  }
+
+  fun sameShapeAs(other: EagerDir): Bool {
+    this.dirName == other.dirName &&
+      this.input == other.input &&
+      this.storage == other.storage &&
+      native_eq(this.parents, other.parents) == 0 &&
+      native_eq(this.reducer, other.reducer) == 0
+  }
+
   fun isPurgedTransient(): Bool {
     this.purged && this.storage != DSPersisted()
   }
@@ -1434,13 +1469,21 @@ base class EagerDir protected {
     FixedDataMap::create(data, tombs)
   }
 
-  fun purge(limit: Tick): this {
+  fun maybePurge(limit: Tick): ?this {
     // Mounted views borrow frozen producer buffers whose ticks belong to the
     // producer context, not this consumer context — never purge them here.
-    if (this.readOnly) return this;
+    if (this.readOnly) return None();
     this.tombLimit match { // tombLimit must be monotonic
-    | Some(tombLimit) if (limit.value <= tombLimit.value) -> return this
+    | Some(tombLimit) if (limit.value <= tombLimit.value) -> return None()
     | _ -> void
+    };
+    if (
+      this.data.nbrEntries == 0 &&
+      this.old.isEmpty() &&
+      this.fixedData.tombs.size() == 0 &&
+      this.purgedTicks.isEmpty()
+    ) {
+      return None()
     };
     fixedOld = this.purgeOld();
     fixedData = this.flattenData(limit);
@@ -1455,14 +1498,20 @@ base class EagerDir protected {
       };
       kept
     };
-    this with {
-      tombLimit => Some(limit),
-      data => DataMap::empty(),
-      old => SortedMap[],
-      fixedData,
-      fixedOld,
-      purgedTicks,
-    }
+    Some(
+      this with {
+        tombLimit => Some(limit),
+        data => DataMap::empty(),
+        old => SortedMap[],
+        fixedData,
+        fixedOld,
+        purgedTicks,
+      },
+    )
+  }
+
+  fun purge(limit: Tick): this {
+    this.maybePurge(limit).default(this)
   }
 
   fun getAllKeysWithValues(): SortedSet<Key> {
@@ -1719,7 +1768,8 @@ base class EagerDir protected {
         )
       });
       // Select before batching, so a sparse work set still fills worker jobs.
-      // Do not build another collection or index of the parent.
+      // Do not build another collection or index of the parent unless LPT
+      // weights were requested.
       selected = (if (parent.isPurgedTransient()) {
         startOpt = rangeOpt.map(range -> range.start);
         parent.keys().iterator().filter(key ->
@@ -1732,10 +1782,35 @@ base class EagerDir protected {
       })
         .takeWhile(key ~> rangeOpt.map(range -> key <= range.end).default(true))
         .filter(parallel.select);
+      useWeightSort =
+        parallel.weightRow.isSome() &&
+        !parent.isPurgedTransient();
+      orderedSelected: mutable Iterator<Key> = if (!useWeightSort) {
+        selected
+      } else {
+        weighted = mutable Vector<(Int, Int, Key)>[];
+        idx = 0;
+        for (key in selected) {
+          weighted.push((parallel.rowWeight(parent, key), idx, key));
+          !idx = idx + 1
+        };
+        if (weighted.size() > 1) {
+          weighted.sortBy(
+            x ~> x,
+            (a, b) ~>
+              b.i0.compare(a.i0) match {
+              | EQ() -> a.i1.compare(b.i1)
+              | c -> c
+              }
+            ,
+          )
+        };
+        weighted.values().map(x -> x.i2)
+      };
       loop {
         batch = mutable Vector<Key>[];
         for (_ in Range(0, 256)) {
-          selected.next() match {
+          orderedSelected.next() match {
           | None() -> break void
           | Some(key) -> batch.push(key)
           }
@@ -1749,10 +1824,18 @@ base class EagerDir protected {
             batchKeys,
             childName,
             timeStack,
+            useWeightSort,
           );
+          replayKeys = if (useWeightSort && batchKeys.size() > 1) {
+            sorted = Vector::mcreateFromItems(batchKeys);
+            sorted.sort();
+            sorted.toArray()
+          } else {
+            batchKeys
+          };
           rows = mutable Vector[];
           infos = mutable Vector[];
-          for (key in batchKeys) {
+          for (key in replayKeys) {
             static::mapRow(
               context,
               rows,
@@ -1866,20 +1949,55 @@ base class EagerDir protected {
       print_string(`MAP_ROW: ${parentName} ${key}`);
     };
 
-    newDirsCopy = context.newDirs;
+    savedNewDirs = context.newDirs;
+    savedGlobals = context.globals;
+    isPureMapper = mapper.isPure();
+    ownsLifecycle = !isPureMapper && mapper.ownsSubDirLifecycle();
+    newDirsCopy: ?SortedSet<DirName> = if (isPureMapper) {
+      None()
+    } else {
+      context.!newDirs = SortedSet<DirName>[];
+      Some(savedNewDirs)
+    };
     readsCopy = context.reads;
-
-    context.!newDirs = SortedSet<DirName>[];
     context.!reads = SortedSet<Path>[];
 
     writer = mutable Writer{};
-    mapper.map(context, writer, key, valueIter);
+    if (isPureMapper) {
+      context.enterPureMapper()
+    };
+    try {
+      mapper.map(context, writer, key, valueIter)
+    } catch {
+    | exn ->
+      if (isPureMapper) context.leavePureMapper();
+      context.!reads = readsCopy;
+      newDirsCopy.each(saved -> context.!newDirs = saved);
+      throw exn
+    };
+    if (isPureMapper) {
+      context.leavePureMapper()
+    };
 
     writes = writer.writes;
-    newDirs = context.newDirs;
     reads = context.getReads().toArray();
-    context.!newDirs = newDirsCopy;
     context.!reads = readsCopy;
+    newDirsArr = newDirsCopy match {
+    | None() ->
+      invariant(
+        native_eq(context.newDirs, savedNewDirs) == 0,
+        "Pure mapper must not create subdirectories",
+      );
+      invariant(
+        native_eq(context.globals, savedGlobals) == 0,
+        "Pure mapper must not mutate globals",
+      );
+      Array<DirName>[]
+    | Some(saved) ->
+      nd = context.newDirs;
+      context.!newDirs = saved;
+      if (ownsLifecycle) Array<DirName>[] else nd.toArray()
+    };
 
     // The row is new: its reads are added to the reverse index in batches.
     context.deferNewDeps(arrow, reads);
@@ -1891,25 +2009,21 @@ base class EagerDir protected {
       // writer as an array of pairs and then allocating another key array.
       (k, v) = writes.minimum().fromSome();
       acc.push(FixedRow(k, v, source, TickRange::create(context.getTick())));
-      minfo = if (newDirs.isEmpty() && reads.isEmpty()) {
+      minfo = if (newDirsArr.isEmpty() && reads.isEmpty()) {
         MInfoSingle(k)
       } else {
-        MInfo::create(Array[k], newDirs.toArray(), reads)
+        MInfo::create(Array[k], newDirsArr, reads)
       };
       oldVec.push((source, minfo));
     } else {
       for (k => v in writes) {
         acc.push(FixedRow(k, v, source, TickRange::create(context.getTick())))
       };
-      if (!writes.isEmpty() || !newDirs.isEmpty() || !reads.isEmpty()) {
+      if (!writes.isEmpty() || !newDirsArr.isEmpty() || !reads.isEmpty()) {
         oldVec.push(
           (
             source,
-            MInfo::create(
-              writes.keys().collect(Array),
-              newDirs.toArray(),
-              reads,
-            ),
+            MInfo::create(writes.keys().collect(Array), newDirsArr, reads),
           ),
         );
       };
@@ -1925,6 +2039,7 @@ base class EagerDir protected {
     reducerOpt: ?IReducer<File>,
     storage: DirStorage = DSPersisted(),
     coDirs: Array<DirName> = Array[],
+    pure: Bool = false,
   ): Bool {
     context.canReuse match {
     | CRAlways(except) ->
@@ -1944,7 +2059,8 @@ base class EagerDir protected {
         fsEquals(parents, child.parents) &&
         (reducerOpt == child.reducer.map(r -> r.reducer)) &&
         child.storage == storage &&
-        child.coDirs == coDirs;
+        child.coDirs == coDirs &&
+        child.pure == pure;
       parentItems = parents.items();
       tick = context.getTick();
       while (same) {
@@ -1998,13 +2114,15 @@ base class EagerDir protected {
     parents: FixedSingle<DirName, Array<Parent>>,
     reducerOpt: ?IReducer<File>,
     storage: DirStorage,
+    pure: Bool = false,
   ): Bool {
     if (!(context.canReuse is CRIfMatch())) return false;
     if (
       child.input ||
       child.storage != storage ||
       storage != DSPersisted() ||
-      !child.coDirs.isEmpty()
+      !child.coDirs.isEmpty() ||
+      child.pure != pure
     ) {
       return false
     };
@@ -2188,18 +2306,20 @@ base class EagerDir protected {
       )
     );
     // Import sub dir (shared sub dir)
-    withShared = from.isWithSharedSubDirs(childName);
-    if (withShared) {
-      context.setWithSharedSubDirs(childName)
+    if (!dir.pure) {
+      withShared = from.isWithSharedSubDirs(childName);
+      if (withShared) {
+        context.setWithSharedSubDirs(childName)
+      };
+      copyDir = v ->
+        v.getNewDirs().each(dirName ->
+          if (context.copyDir(from, dirName) && withShared) {
+            context.incrRefCount(dirName)
+          }
+        );
+      dir.old.each((_, v) -> copyDir(v));
+      dir.fixedOld.items().each(e -> copyDir(e.i1));
     };
-    copyDir = v ->
-      v.getNewDirs().each(dirName ->
-        if (context.copyDir(from, dirName) && withShared) {
-          context.incrRefCount(dirName)
-        }
-      );
-    dir.old.each((_, v) -> copyDir(v));
-    dir.fixedOld.items().each(e -> copyDir(e.i1));
     dir
   }
 
@@ -2237,6 +2357,7 @@ base class EagerDir protected {
     prepareRow: ?ParallelPrepareFun = None(),
     recoverRow: ?ParallelRecoverFun = None(),
     retainWorkerArenas: Bool = false,
+    weightRow: ?ParallelWeightFun = None(),
   ): void {
     invariant(
       workers >= 0 && workers <= 64,
@@ -2254,6 +2375,7 @@ base class EagerDir protected {
         prepareRow,
         recoverRow,
         retainWorkerArenas,
+        weightRow,
       ),
       None(),
       rangeOpt,
@@ -2634,44 +2756,130 @@ base class EagerDir protected {
         ctx.enter(arrow, timeStack);
         path = Path::create(parentName, key);
         oldInfo = child.getOld(path);
-        newDirsCopy = ctx.newDirs;
+        savedNewDirs = ctx.newDirs;
+        savedGlobals = ctx.globals;
         readsCopy = ctx.reads;
-        ctx.!newDirs = SortedSet<DirName>[];
         ctx.!reads = SortedSet<Path>[];
 
-        writes = if (preparedMaps.size() == 1) {
-          // A single map already groups its writes by output key. Reuse its
-          // arrays instead of collecting them into vectors and copying again.
-          writer = mutable Writer{};
-          preparedMaps[0].mapper.map(
-            ctx,
-            writer,
-            key,
-            parent.getIterForUpdate(ctx, key),
-          );
-          writer.writes
-        } else {
-          // Multiple maps from the same parent contribute in callback order.
-          mvalues = SortedMap<Key, mutable Vector<File>>[];
-          for (p in preparedMaps) {
-            writer = mutable Writer{};
-            p.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
-            for (k => rvalues in writer.writes) {
-              if (!mvalues.containsKey(k)) {
-                !mvalues = mvalues.set(k, mutable Vector[]);
-              };
-              mvalues[k].extend(rvalues);
-            };
+        (writes, optTrackedNewDirs) = if (preparedMaps.size() == 1) {
+          // Fast path: a single map already groups its writes by output key.
+          p0 = preparedMaps[0];
+          isPureMapper = p0.mapper.isPure();
+          ownsLifecycle = !isPureMapper && p0.mapper.ownsSubDirLifecycle();
+          if (!isPureMapper) {
+            ctx.!newDirs = SortedSet<DirName>[]
           };
-          mvalues.map((_, values) -> values.toArray())
+          writer = mutable Writer{};
+          if (isPureMapper) {
+            ctx.enterPureMapper()
+          };
+          try {
+            p0.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
+            if (isPureMapper) {
+              ctx.leavePureMapper();
+              invariant(
+                native_eq(ctx.newDirs, savedNewDirs) == 0,
+                "Pure mapper must not create subdirectories",
+              );
+              invariant(
+                native_eq(ctx.globals, savedGlobals) == 0,
+                "Pure mapper must not mutate globals",
+              )
+            }
+          } catch {
+          | exn ->
+            if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
+            ctx.!reads = readsCopy;
+            ctx.!newDirs = savedNewDirs;
+            throw exn
+          };
+          optNd: ?SortedSet<DirName> = if (isPureMapper) {
+            None()
+          } else {
+            nd = ctx.newDirs;
+            ctx.!newDirs = savedNewDirs;
+            if (ownsLifecycle) None() else Some(nd)
+          };
+          (writer.writes, optNd)
+        } else {
+          // Multiple maps from the same parent contribute in callback order,
+          // each enforcing its own `isPure()` / `ownsSubDirLifecycle()` contract.
+          mvalues = SortedMap<Key, mutable Vector<File>>[];
+          trackedNewDirs = SortedSet<DirName>[];
+          hasTrackedMapper = false;
+          try {
+            for (p in preparedMaps) {
+              pPure = p.mapper.isPure();
+              pOwnsLifecycle = !pPure && p.mapper.ownsSubDirLifecycle();
+              writer = mutable Writer{};
+              if (pPure) {
+                pSavedNewDirs = ctx.newDirs;
+                pSavedGlobals = ctx.globals;
+                ctx.enterPureMapper();
+                try {
+                  p.mapper.map(
+                    ctx,
+                    writer,
+                    key,
+                    parent.getIterForUpdate(ctx, key),
+                  )
+                } catch {
+                | exn ->
+                  ctx.leavePureMapper();
+                  throw exn
+                };
+                ctx.leavePureMapper();
+                invariant(
+                  native_eq(ctx.newDirs, pSavedNewDirs) == 0,
+                  "Pure mapper must not create subdirectories",
+                );
+                invariant(
+                  native_eq(ctx.globals, pSavedGlobals) == 0,
+                  "Pure mapper must not mutate globals",
+                )
+              } else {
+                ctx.!newDirs = SortedSet<DirName>[];
+                p.mapper.map(
+                  ctx,
+                  writer,
+                  key,
+                  parent.getIterForUpdate(ctx, key),
+                );
+                if (!pOwnsLifecycle) {
+                  !hasTrackedMapper = true;
+                  !trackedNewDirs = trackedNewDirs.union(ctx.newDirs)
+                };
+                ctx.!newDirs = savedNewDirs
+              };
+              for (k => rvalues in writer.writes) {
+                if (!mvalues.containsKey(k)) {
+                  !mvalues = mvalues.set(k, mutable Vector[]);
+                };
+                mvalues[k].extend(rvalues);
+              };
+            }
+          } catch {
+          | exn ->
+            ctx.!reads = readsCopy;
+            ctx.!newDirs = savedNewDirs;
+            throw exn
+          };
+          optNd: ?SortedSet<DirName> = if (hasTrackedMapper) {
+            Some(trackedNewDirs)
+          } else {
+            None()
+          };
+          (mvalues.map((_, values) -> values.toArray()), optNd)
         };
 
-        newDirs = ctx.newDirs;
         reads = ctx.getReads();
-        ctx.!newDirs = newDirsCopy;
         ctx.!reads = readsCopy;
-
-        !child = child.updateNewDirs(ctx, path, newDirs);
+        newDirsArr = optTrackedNewDirs match {
+        | None() -> Array<DirName>[]
+        | Some(nd) ->
+          !child = child.updateNewDirs(ctx, path, nd);
+          nd.toArray()
+        };
 
         ctx.replaceDeps(arrow, oldInfo.getReads(), reads);
 
@@ -2690,14 +2898,14 @@ base class EagerDir protected {
         // time around. Forwarding a single key needs no temporary key array.
         minfo = if (
           writes.size() == 1 &&
-          newDirs.isEmpty() &&
+          newDirsArr.isEmpty() &&
           reads.isEmpty()
         ) {
           MInfoSingle(writes.minimum().fromSome().i0)
         } else {
           MInfo::create(
             writes.keys().collect(Array),
-            newDirs.toArray(),
+            newDirsArr,
             reads.toArray(),
           )
         };
@@ -2799,7 +3007,51 @@ base class EagerDir protected {
       // Ordinary maps retain their original single-iterator serial loop.
       !childRef = runRows(context, dirty.iterator(), parentMaps, childRef);
     } else {
-      it = dirty.iterator();
+      weightedParallelCount = 0;
+      for (p in parentMaps) {
+        p.mapper match {
+        | parallel @ ParallelMapper _ if (parallel.weightRow.isSome()) ->
+          !weightedParallelCount = weightedParallelCount + 1
+        | _ -> void
+        }
+      };
+      doWeightSort =
+        weightedParallelCount > 0 &&
+        !parent.isPurgedTransient() &&
+        dirty.size() > 1;
+      singleWeightedParallel = doWeightSort && weightedParallelCount == 1;
+      it: mutable Iterator<Key> = if (!doWeightSort) {
+        dirty.iterator()
+      } else {
+        weighted = mutable Vector<(Int, Int, Key)>[];
+        idx = 0;
+        for (key in dirty) {
+          bestWeight = Int::min;
+          for (p in parentMaps) {
+            p.mapper match {
+            | parallel @ ParallelMapper _ if (
+              parallel.weightRow.isSome() &&
+              parallel.select(key)
+            ) ->
+              w = parallel.rowWeight(parent, key);
+              if (w > bestWeight) !bestWeight = w
+            | _ -> void
+            }
+          };
+          weighted.push((bestWeight, idx, key));
+          !idx = idx + 1
+        };
+        weighted.sortBy(
+          x ~> x,
+          (a, b) ~>
+            b.i0.compare(a.i0) match {
+            | EQ() -> a.i1.compare(b.i1)
+            | c -> c
+            }
+          ,
+        );
+        weighted.values().map(x -> x.i2)
+      };
       loop {
         batch = mutable Vector<Key>[];
         for (_ in Range(0, 256)) {
@@ -2810,11 +3062,18 @@ base class EagerDir protected {
         };
         if (batch.isEmpty()) break void;
         batchKeys = batch.toArray();
+        replayKeys = if (doWeightSort && batchKeys.size() > 1) {
+          sorted = Vector::mcreateFromItems(batchKeys);
+          sorted.sort();
+          sorted.toArray()
+        } else {
+          batchKeys
+        };
         childCopy = childRef;
         if (
           !parentMaps.any(p ->
             p.mapper match {
-            | parallel @ ParallelMapper _ -> parallel.hasWork(batchKeys)
+            | parallel @ ParallelMapper _ -> parallel.hasWork(replayKeys)
             | _ -> false
             }
           )
@@ -2828,7 +3087,7 @@ base class EagerDir protected {
           );
           !childRef = runRows(
             context,
-            batchKeys.iterator(),
+            replayKeys.iterator(),
             serialMaps,
             childCopy,
           );
@@ -2838,19 +3097,28 @@ base class EagerDir protected {
           preparedMaps = parentMaps.map(p -> {
             p.mapper match {
             | parallel @ ParallelMapper _ ->
+              // When there is a single weighted ParallelMapper, `batchKeys` is
+              // already in its exact LPT order (avoid re-evaluating rowWeight
+              // and re-sorting). Otherwise pass ascending `replayKeys` so
+              // unweighted mappers preserve ascending replay order and multi-
+              // weighted mappers break ties deterministically by ascending key.
+              usePreOrdered =
+                singleWeightedParallel &&
+                parallel.weightRow.isSome();
               p with {
                 mapper => parallel.prepare(
                   context,
                   parent,
-                  batchKeys,
+                  if (usePreOrdered) batchKeys else replayKeys,
                   childName,
                   timeStack,
+                  usePreOrdered,
                 ),
               }
             | _ -> p
             }
           });
-          runRows(context, batchKeys.iterator(), preparedMaps, childCopy)
+          runRows(context, replayKeys.iterator(), preparedMaps, childCopy)
         };
         retain = parentMaps.any(p ->
           p.mapper match {
@@ -2931,9 +3199,14 @@ base class EagerDir protected {
     if (!this.purgedKeys.contains(key)) return Array[];
     context.incTransientRecomputes();
     readsCopy = context.reads;
-    newDirsCopy = context.newDirs;
+    newDirsCopy: ?SortedSet<DirName> = if (this.pure) {
+      None()
+    } else {
+      saved = context.newDirs;
+      context.!newDirs = SortedSet<DirName>[];
+      Some(saved)
+    };
     context.!reads = SortedSet<Path>[];
-    context.!newDirs = SortedSet<DirName>[];
     out = mutable Vector<File>[];
     sources = this.purgedSources.maybeGet(key).default(SortedSet[key]);
     try {
@@ -2950,12 +3223,12 @@ base class EagerDir protected {
         }
       };
       context.!reads = readsCopy;
-      context.!newDirs = newDirsCopy;
+      newDirsCopy.each(saved -> context.!newDirs = saved);
       out.toArray()
     } catch {
     | exn ->
       context.!reads = readsCopy;
-      context.!newDirs = newDirsCopy;
+      newDirsCopy.each(saved -> context.!newDirs = saved);
       throw exn
     }
   }
@@ -3079,9 +3352,14 @@ base class EagerDir protected {
       };
       if (!otherSources.isEmpty()) {
         readsCopy = context.reads;
-        newDirsCopy = context.newDirs;
+        newDirsCopy: ?SortedSet<DirName> = if (this.pure) {
+          None()
+        } else {
+          saved = context.newDirs;
+          context.!newDirs = SortedSet<DirName>[];
+          Some(saved)
+        };
         context.!reads = SortedSet<Path>[];
-        context.!newDirs = SortedSet<DirName>[];
         try {
           for (parentName => parentArr in this.parents) {
             for (opk in otherSources) {
@@ -3110,11 +3388,11 @@ base class EagerDir protected {
             }
           };
           context.!reads = readsCopy;
-          context.!newDirs = newDirsCopy
+          newDirsCopy.each(saved -> context.!newDirs = saved)
         } catch {
         | exn ->
           context.!reads = readsCopy;
-          context.!newDirs = newDirsCopy;
+          newDirsCopy.each(saved -> context.!newDirs = saved);
           throw exn
         }
       }
@@ -3584,8 +3862,14 @@ base class EagerDir protected {
   }
 
   fun removeSubDirs(context: mutable Context): void {
+    if (this.pure) return void;
     this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
     this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+  }
+
+  fun ownsSubDir(dirName: DirName): Bool {
+    this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
+      this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
   }
 
   // Checkpointed coordinators must retain the previous invocation's owned
@@ -3808,38 +4092,6 @@ base class EagerDir protected {
     this.unsafeWriteArray(context, baseName, Array[]);
   }
 
-  fun import{targetCtx: mutable Context, tick: Tick}: void {
-    if (!this.input || this.creator is Some _) {
-      return void
-    };
-
-    (isReset, changedKeys) = this.inputChangesAfter(tick);
-    targetCtx.unsafeMaybeGetDir(this.dirName) match {
-    | None() -> void
-    | Some(EagerDir{input => true}) ->
-      entries = mutable Vector[];
-      for (key in changedKeys) {
-        for (srcValue in this.unsafeGetAllDataIterAfter(tick, key)) {
-          (_, source, writer, values) = srcValue;
-          entries.push((key, (source, writer, values)));
-        }
-      };
-      targetCtx.unsafeMaybeGetEagerDir(this.dirName) match {
-      | None() ->
-        if (this.creator is None()) {
-          targetCtx.setDir(this);
-        }
-      | Some(inputDir) ->
-        inputDir.writeArraySourceMany(
-          targetCtx,
-          entries.iterator(),
-          if (isReset) Some((this.dirName, changedKeys)) else None(),
-        )
-      }
-    | Some(_) -> invariant_violation("Error import: incompatible dir types")
-    }
-  }
-
   fun typed(): TEagerDir;
 
   private fun checkWritable(context: mutable Context): void {
@@ -3963,6 +4215,10 @@ class TEagerDir extends EagerDir, TDir {
         "Transient EagerDir storage is only supported for single-parent 1-mapper directories",
       )
     };
+    pure =
+      parents.size() > 0 &&
+      parents.items().any(kv -> !kv.i1.isEmpty()) &&
+      parents.items().all(kv -> kv.i1.all(p -> p.mapper.isPure()));
     (context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetEagerDir(childName)
     ) match {
@@ -3970,7 +4226,17 @@ class TEagerDir extends EagerDir, TDir {
     | _ -> context.unsafeMaybeGetEagerDir(childName)
     }) match {
     | Some(child) ->
-      if (static::isReusable(context, child, parents, reducerOpt, storage)) {
+      if (
+        static::isReusable(
+          context,
+          child,
+          parents,
+          reducerOpt,
+          storage,
+          Array[],
+          pure,
+        )
+      ) {
         static::reuseDir(context, childName);
         return void
       };
@@ -3983,6 +4249,7 @@ class TEagerDir extends EagerDir, TDir {
           parents,
           reducerOpt,
           storage,
+          pure,
         ) &&
         context.getGlobal("PRE_COMPUTED_" + childName).isNone()
       ) {
@@ -4124,6 +4391,7 @@ class TEagerDir extends EagerDir, TDir {
         childDirs => SortedSet[],
         reducer,
         storage,
+        pure,
       }
     };
     context.updateDirtyReaders(Path::dirTag(childName));

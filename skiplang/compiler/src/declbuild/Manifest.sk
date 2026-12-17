@@ -113,7 +113,8 @@ fun shortHash(data: String): String {
   XXH3.hash128String(data).toStringHex().take(8)
 }
 
-fun hashFileOnDisk(path: String): String {
+@allow_tracked_call
+untracked fun hashFileOnDisk(path: String): String {
   if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
     return "missing"
   };
@@ -125,7 +126,8 @@ fun hashFileOnDisk(path: String): String {
   hashBytes(buf)
 }
 
-fun readBytesOnDisk(path: String): Array<UInt8> {
+@allow_tracked_call
+untracked fun readBytesOnDisk(path: String): Array<UInt8> {
   f = IO.File::open(path, IO.OpenOptions{read => true});
   buf = mutable Vector<UInt8>[];
   res = f.read_to_end(buf);
@@ -134,7 +136,8 @@ fun readBytesOnDisk(path: String): Array<UInt8> {
   buf.toArray()
 }
 
-fun ensureDir(dir: String): void {
+@allow_tracked_call
+untracked fun ensureDir(dir: String): void {
   if (dir.isEmpty() || dir == "." || FileSystem.exists(dir)) return void;
   p = System.subprocess(Array["mkdir", "-p", "--", dir]).fromSuccess();
   if (!p.success()) {
@@ -144,7 +147,8 @@ fun ensureDir(dir: String): void {
 
 // Writes `content` to a sibling temp file then atomically renames it into place
 // so an interrupted build never leaves a half-written manifest.
-fun writeAtomic(path: String, content: String): void {
+@allow_tracked_call
+untracked fun writeAtomic(path: String, content: String): void {
   ensureDir(Path.dirname(path));
   tmpPath = `${path}.tmp.${Time.time_ns()}.${Ksuid::create()}`;
   try {

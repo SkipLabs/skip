@@ -119,16 +119,17 @@ fun graph(
   context: mutable SKStore.Context,
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   frontend: ReactiveFrontend.Outputs,
+  runLink: Bool = true,
 ): Outputs {
   // Narrow codegen-only config row: link-only changes (such as `.sklib`
   // dependency hashes for archives with native object code, static libraries,
   // link args, or output path) cut off here and only reach `kLinkedDirName`.
-  codegenConfig = config.map(
+  codegenConfig = config.mapPure(
     SKStore.IID::keyType,
     ConfigFile::type,
     context,
     kCodegenConfigDirName,
-    (_context, writer, key, values) ~>
+    (_r, writer, key, values) ~>
       writer.set(key, ConfigFile(values.first.value.codegenConfig()))
     ,
   );
@@ -162,12 +163,12 @@ fun graph(
     frontend.converter,
     devirtualized,
   );
-  selectorTargets = dispatch.map(
+  selectorTargets = dispatch.mapPure(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
     context,
     ReactiveModel.dirName("specialize", "selectorTargets"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       for (e in values.first.entries) {
         writer.set(
           SKStore.SID(e.selector),
@@ -223,22 +224,26 @@ fun graph(
   // /backendEmit/: a failed verification or link fails its step, which is
   // not committed, so the arrow stays pending for the next invocation.
   // The latest time stack runs it after every other arrow.
-  linked = config.map(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    context,
-    kLinkedDirName,
-    (context, _writer, _key, values) ~>
-      verifyAndLink(context, values.first.value, outputs)
-    ,
-  );
-  context.setDir(
-    context
-      .unsafeGetEagerDir(linked.dirName)
-      .withTimeStack(
-        SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
-      ),
-  );
+  // In ContextGraph mode (`runLink == false`), linking runs in the separate
+  // downstream `link/<target>/<profile>/<bin>` stage after merging C/res `.o`s.
+  if (runLink) {
+    linked = config.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      kLinkedDirName,
+      (context, _writer, _key, values) ~>
+        verifyAndLink(context, values.first.value, outputs)
+      ,
+    );
+    context.setDir(
+      context
+        .unsafeGetEagerDir(linked.dirName)
+        .withTimeStack(
+          SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
+        ),
+    )
+  };
   // In one-shot mode, release heavy intermediate directories as soon as their
   // downstream consumers drain (no-op in persistent/incremental contexts).
   dumpMode =
@@ -688,6 +693,7 @@ fun ensureFrontend(
 fun ensureBackend(
   context: mutable SKStore.Context,
   frontend: ReactiveFrontend.Outputs,
+  runLink: Bool = true,
 ): Outputs {
   context.unsafeMaybeGetEagerDir(kConfigDirName) match {
   | Some _ -> Outputs::named()
@@ -702,7 +708,7 @@ fun ensureBackend(
       StaticLibsFile::type,
       kStaticLibsDirName,
     );
-    graph(context, configDir, frontend)
+    graph(context, configDir, frontend, runLink)
   }
 }
 
@@ -1112,6 +1118,18 @@ fun declState(
   }
 }
 
+fun contextProfile(): SKStore.Profile {
+  Environ.varOpt("SKC_PROFILE") match {
+  | Some(raw) ->
+    raw.trim().lowercase() match {
+    | "memory-first" | "memory" -> SKStore.MemoryFirst()
+    | "speed-first" | "speed" -> SKStore.SpeedFirst()
+    | _ -> SKStore.Balanced()
+    }
+  | None() -> SKStore.Balanced()
+  }
+}
+
 // Runs the pipeline in the global context (or an ephemeral one-shot Context
 // when `config.oneShot` is set): each step is committed (and persisted with
 // --init/--data) before the next, so the heap only holds the live context and
@@ -1128,9 +1146,10 @@ fun run(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSEphemeral(),
       oneShot => true,
+      profile => contextProfile(),
     }
   } else {
-    SKStore.Context::create{}
+    SKStore.Context::create{profile => contextProfile()}
   };
   SKStore.runPipeline(
     initCtx,
@@ -1265,22 +1284,18 @@ fun runBatch(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
     },
-    _context ~> {
-      SKStore.CStop(
-        Some((context, _, _) ~> {
-          context.!debugMode = debugStore;
-          context.!newDirs = SortedSet[];
-          try {
-            compileBatch(config, context, debugStore, manifestPath)
-          } catch {
-          | exn ->
-            printFailure(exn);
-            skipExit(2)
-          }
-        }),
-      )
+    context ~> {
+      context.!debugMode = debugStore;
+      context.!newDirs = SortedSet[];
+      try {
+        compileBatch(config, context, debugStore, manifestPath)
+      } catch {
+      | exn ->
+        printFailure(exn);
+        skipExit(2)
+      };
+      SKStore.CStop()
     },
-    Some(SKStore.Synchronizer(SKStore.import, SKStore.export, _ ~> void)),
   )
 }
 

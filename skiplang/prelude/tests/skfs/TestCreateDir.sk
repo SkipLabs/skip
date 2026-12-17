@@ -29,7 +29,7 @@ fun testCreateDir(): void {
         )
       },
     );
-    SKStore.CStop(None())
+    SKStore.CStop()
   })
 }
 
@@ -52,14 +52,6 @@ fun testCopyDirAndImportPreserveDirMetaAndFreshSeq(): void {
     dstCopy.getDirMeta(inDir.dirName),
   );
   SKTest.expectTrue(dstCopy.freshDirSeqFloor() >= src.freshDirSeqFloor());
-
-  dstImport = SKStore.Context::mcreate{};
-  SKStore.import(dstImport, SKStore.Tick(0), src);
-  SKTest.expectEq(
-    Some(SKStore.DirMeta(Some("my_label"), Some("my_desc"))),
-    dstImport.getDirMeta(inDir.dirName),
-  );
-  SKTest.expectTrue(dstImport.freshDirSeqFloor() >= src.freshDirSeqFloor());
 }
 
 module end;

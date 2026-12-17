@@ -19,41 +19,24 @@ fun type_program(
   };
 
   // Strict linear DAG (no diamond, no LazyDir):
-  //   fileDir -> blockMetaDir (startLine order, populated only for split files)
-  //   fileDir -> blockTextDir ((file, blockKey) -> BlockTextFile; whole files
-  //                            are just a single `BkWholeFile()` block)
-  //           -> blockAstDir  (many-to-one: (file, blockKey) -> file, each block
-  //                            parsed independently as its own source)
-  //           -> parsed_program (1-to-1 on file, strictly downstream of both
-  //                              blockMetaDir and blockAstDir)
-  blockMetaDir = FileCache.fileDir.map(
-    FileCache.InputSource::keyType,
-    SkipBlockParse.BlockMetaFile::type,
-    context,
-    SKStore.DirName::create("/blockParseMeta/"),
-    (ctx, writer, key, sources) ~> {
+  //   fileDir -> mapToDirs(blockMetaDir, blockTextDir) (single split per file!)
+  //           -> blockAstDir  (many-to-one pure: (file, blockKey) -> file)
+  //           -> parsed_program (1-to-1 on file, downstream of both)
+  //           -> mapToDirs(packageEnvAccessDir, ast)
+  (blockMetaDir, blockTextDir) = mapToDirs(FileCache.fileDir, context, out -> {
+    meta = out.add(
+      FileCache.InputSource::keyType,
+      SkipBlockParse.BlockMetaFile::type,
+      SKStore.DirName::create("/blockParseMeta/"),
+    );
+    textOut = out.add(
+      SkipBlockParse.BlockSourceKey::keyType,
+      SkipBlockParse.BlockTextFile::type,
+      SKStore.DirName::create("/blockParseText/"),
+    );
+    out.map((r, w, key, sources) ~> {
       text = sources.first.value;
-      cfg = SkipBlockParse.configDir.get(ctx, SKStore.UnitID::singleton);
-      if (!SkipBlockParse.shouldSplitFile(cfg, key, text)) return void;
-      SkipBlockParse.splitTopLevelBlocks(text, cfg.minBytes).each(blocks -> {
-        writer.set(
-          key,
-          SkipBlockParse.BlockMetaFile(
-            blocks.map(b -> SkipBlockParse.BlockMetaEntry(b.key, b.startLine)),
-          ),
-        )
-      })
-    },
-  );
-
-  blockTextDir = FileCache.fileDir.map(
-    SkipBlockParse.BlockSourceKey::keyType,
-    SkipBlockParse.BlockTextFile::type,
-    context,
-    SKStore.DirName::create("/blockParseText/"),
-    (ctx, writer, key, sources) ~> {
-      text = sources.first.value;
-      cfg = SkipBlockParse.configDir.get(ctx, SKStore.UnitID::singleton);
+      cfg = r.get(SkipBlockParse.configDir, SKStore.UnitID::singleton);
       blocksOpt = if (SkipBlockParse.shouldSplitFile(cfg, key, text)) {
         SkipBlockParse.splitTopLevelBlocks(text, cfg.minBytes)
       } else {
@@ -61,7 +44,8 @@ fun type_program(
       };
       blocksOpt match {
       | None() ->
-        writer.set(
+        w.set(
+          textOut,
           SkipBlockParse.BlockSourceKey(key, SkipBlockParse.kWholeFileBlockKey),
           SkipBlockParse.BlockTextFile(
             SkipBlockParse.BkWholeFile(),
@@ -70,22 +54,31 @@ fun type_program(
           ),
         )
       | Some(blocks) ->
+        w.set(
+          meta,
+          key,
+          SkipBlockParse.BlockMetaFile(
+            blocks.map(b -> SkipBlockParse.BlockMetaEntry(b.key, b.startLine)),
+          ),
+        );
         for (b in blocks) {
-          writer.set(
+          w.set(
+            textOut,
             SkipBlockParse.BlockSourceKey(key, b.key),
             SkipBlockParse.BlockTextFile(b.kind, b.moduleNameOpt, b.text),
           )
         }
       }
-    },
-  );
+    });
+    (meta.handle, textOut.handle)
+  });
 
-  blockAstDir = blockTextDir.map(
+  blockAstDir = blockTextDir.mapPure(
     FileCache.InputSource::keyType,
     SkipBlockParse.BlockAstFile::type,
     context,
     SKStore.DirName::create("/blockParseAst/"),
-    (_ctx, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       writer.set(
         key.file,
         SkipBlockParse.parseBlock(key.file, values.first, key.blockKey),
@@ -176,34 +169,31 @@ fun type_program(
     },
   );
 
-  _ = parsed_program.map(
-    SKStore.SID::keyType,
-    SKStore.StringFile::type,
-    context,
-    FileCache.packageEnvAccessDirName,
-    (_context, writer, key, values) ~> {
-      writer.setArray(
+  (_, ast) = mapToDirs(parsed_program, context, out -> {
+    envSlot = out.add(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      FileCache.packageEnvAccessDirName,
+    );
+    astSlot = out.add(
+      FileCache.InputSource::keyType,
+      SkipParse.DefsFile::type,
+      SkipParse.astDirName,
+    );
+    out.map((_r, w, key, values) ~> {
+      parsed = values.getUnique().fromSome();
+      w.setArray(
+        envSlot,
         SKStore.SID(key.pkg_opt.default(FileCache.kAnonymousPackageName)),
-        values
-          .getUnique()
-          .fromSome()
-          .accessed_env_vars.values()
+        parsed.accessed_env_vars
+          .values()
           .map(v -> SKStore.StringFile(v))
           .collect(Array),
-      )
-    },
-  );
-
-  ast = parsed_program.map(
-    FileCache.InputSource::keyType,
-    SkipParse.DefsFile::type,
-    context,
-    SkipParse.astDirName,
-    (_context, writer, key, values) ~> {
-      parsed = values.getUnique().fromSome();
-      writer.set(key, SkipParse.DefsFile(parsed.defs, parsed.symbols))
-    },
-  );
+      );
+      w.set(astSlot, key, SkipParse.DefsFile(parsed.defs, parsed.symbols))
+    });
+    (envSlot.handle, astSlot.handle)
+  });
 
   SourcePositions.populate(context, ast);
   (defsDir, childDir) = SkipExpand.program(

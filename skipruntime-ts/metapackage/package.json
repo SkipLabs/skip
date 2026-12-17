@@ -1,6 +1,43 @@
 {
   "name": "@skiplabs/skip",
   "version": "0.0.23",
+  "type": "module",
+  "main": "./dist/src/node.js",
+  "types": "./dist/src/node.d.ts",
+  "exports": {
+    ".": {
+      "browser": {
+        "types": "./dist/src/browser.d.ts",
+        "default": "./dist/src/browser.js"
+      },
+      "bun": {
+        "types": "./dist/src/node.d.ts",
+        "default": "./dist/src/node.js"
+      },
+      "node": {
+        "types": "./dist/src/node.d.ts",
+        "default": "./dist/src/node.js"
+      },
+      "default": {
+        "types": "./dist/src/browser.d.ts",
+        "default": "./dist/src/browser.js"
+      }
+    },
+    "./browser": {
+      "types": "./dist/src/browser.d.ts",
+      "default": "./dist/src/browser.js"
+    },
+    "./node": {
+      "types": "./dist/src/node.d.ts",
+      "default": "./dist/src/node.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo",
+    "lint": "eslint",
+    "test": "node --test dist/test/*.test.js"
+  },
   "dependencies": {
     "@skipruntime/core": "0.0.23",
     "@skipruntime/server": "0.0.23",

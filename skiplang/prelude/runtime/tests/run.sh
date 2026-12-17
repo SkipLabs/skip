@@ -2,6 +2,7 @@
 set -euo pipefail
 
 runtime_test_sources=$(cd "$(dirname "$0")" && pwd)
+NODE_TS=(node --experimental-strip-types --disable-warning=ExperimentalWarning)
 runtime_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/skip-runtime-tests.XXXXXXXX")
 trap 'rm -rf "$runtime_test_dir"' EXIT
 
@@ -324,7 +325,7 @@ clang --target=wasm32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
 "$runtime_test_linker" --no-entry --initial-memory=16777216 \
   --export=check_regions "$runtime_test_dir/region-checkpoint.o" \
   -o "$runtime_test_dir/region-checkpoint.wasm"
-node "$runtime_test_sources/region_checkpoint_wasm.mjs" \
+"${NODE_TS[@]}" "$runtime_test_sources/region_checkpoint_wasm.mts" \
   "$runtime_test_dir/region-checkpoint.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
@@ -332,7 +333,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
 "$runtime_test_linker" --no-entry --initial-memory=16777216 \
   --export=check_size_classes --export=check_overflow \
   "$runtime_test_dir/size-classes.o" -o "$runtime_test_dir/size-classes.wasm"
-node "$runtime_test_sources/alloc_size_classes.mjs" "$runtime_test_dir/size-classes.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/alloc_size_classes.mts" "$runtime_test_dir/size-classes.wasm"
 
 clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
   -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
@@ -341,7 +342,7 @@ clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin 
 "$runtime_test_linker" --no-entry --initial-memory=16777216 \
   --export=check_wasm_segments_and_dedup \
   "$runtime_test_dir/wasm-seg-dedup.o" -o "$runtime_test_dir/wasm-seg-dedup.wasm"
-node "$runtime_test_sources/wasm_segments_and_dedup.mjs" "$runtime_test_dir/wasm-seg-dedup.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/wasm_segments_and_dedup.mts" "$runtime_test_dir/wasm-seg-dedup.wasm"
 
 printf 'js_throw_oom\n' > "$runtime_test_dir/gc-edge-cases-wasm.imports"
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
@@ -375,7 +376,7 @@ clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin 
   --export=test_w13_minor_gc_oom_safe_young_set \
   "$runtime_test_dir/gc-edge-cases-wasm.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/gc-edge-cases-wasm.wasm"
-node "$runtime_test_sources/gc_edge_cases_wasm.mjs" \
+"${NODE_TS[@]}" "$runtime_test_sources/gc_edge_cases_wasm.mts" \
   "$runtime_test_dir/gc-edge-cases-wasm.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
@@ -384,7 +385,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 "$runtime_test_linker" --no-entry \
   --export=input_buffer --export=parse --export=result \
   "$runtime_test_dir/string-to-float.o" -o "$runtime_test_dir/string-to-float.wasm"
-node "$runtime_test_sources/string_to_float.mjs" "$runtime_test_dir/string-to-float.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/string_to_float.mts" "$runtime_test_dir/string-to-float.wasm"
 
 printf 'SKIP_js_parse_float\n' > "$runtime_test_dir/to-float-raw.imports"
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
@@ -395,7 +396,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   --allow-undefined-file="$runtime_test_dir/to-float-raw.imports" \
   --export=input_string --export=SKIP_String__toFloat_raw \
   "$runtime_test_dir/to-float-raw.o" -o "$runtime_test_dir/to-float-raw.wasm"
-node "$runtime_test_sources/to_float_raw.mjs" "$runtime_test_dir/to-float-raw.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/to_float_raw.mts" "$runtime_test_dir/to-float-raw.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
@@ -404,7 +405,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 "$runtime_test_linker" --no-entry --export-memory \
   --export=SKIP_Float_toStringShortest \
   "$runtime_test_dir/float-to-string.o" -o "$runtime_test_dir/float-to-string.wasm"
-node "$runtime_test_sources/float_to_string.mjs" "$runtime_test_dir/float-to-string.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/float_to_string.mts" "$runtime_test_dir/float-to-string.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
@@ -413,7 +414,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 "$runtime_test_linker" --no-entry --export-memory \
   --export=run_hash_tests \
   "$runtime_test_dir/hash.o" -o "$runtime_test_dir/hash.wasm"
-node "$runtime_test_sources/hash.mjs" "$runtime_test_dir/hash.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/hash.mts" "$runtime_test_dir/hash.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
@@ -422,7 +423,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 "$runtime_test_linker" --no-entry --export-memory --gc-sections \
   --export=run_string_hash_tests \
   "$runtime_test_dir/string-hash.o" -o "$runtime_test_dir/string-hash.wasm"
-node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/string_hash.mts" "$runtime_test_dir/string-hash.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
@@ -434,7 +435,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   --export=test_udiv --export=test_umod --export=test_div --export=test_mod \
   "$runtime_test_dir/int128-helpers.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/int128-helpers.wasm"
-node "$runtime_test_sources/int128_helpers.mjs" "$runtime_test_dir/int128-helpers.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/int128_helpers.mts" "$runtime_test_dir/int128-helpers.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
@@ -444,7 +445,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   --export=test_gensym \
   "$runtime_test_dir/gensym.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/gensym.wasm"
-node "$runtime_test_sources/gensym.mjs" "$runtime_test_dir/gensym.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/gensym.mts" "$runtime_test_dir/gensym.wasm"
 
 runtime_test_llc=$(command -v llc || command -v llc-20 || true)
 if [ -z "$runtime_test_llc" ]; then
@@ -461,7 +462,7 @@ fi
   --export=wasm_eh_nested_rethrow --export-if-defined=__cpp_exception \
   "$runtime_test_dir/wasm-eh.o" \
   -o "$runtime_test_dir/wasm-eh.wasm"
-node "$runtime_test_sources/wasm_eh.mjs" "$runtime_test_dir/wasm-eh.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/wasm_eh.mts" "$runtime_test_dir/wasm-eh.wasm"
 
 "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
   -wasm-enable-eh -wasm-use-legacy-eh=false \
@@ -480,4 +481,4 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   "$runtime_test_dir/wasm-etry-gc.o" "$runtime_test_dir/preamble32.o" \
   "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/wasm-etry-gc.wasm"
-node "$runtime_test_sources/wasm_etry_gc.mjs" "$runtime_test_dir/wasm-etry-gc.wasm"
+"${NODE_TS[@]}" "$runtime_test_sources/wasm_etry_gc.mts" "$runtime_test_dir/wasm-etry-gc.wasm"

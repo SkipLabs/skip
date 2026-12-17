@@ -375,7 +375,18 @@ base class Handle<K: Key, +V: File>(
   keyType: Key ~> K,
   type: File ~> V,
   dirName: DirName,
-) {
+) uses Equality, HasClassName {
+  fun ==<V2: File>[V: V2](other: Handle<K, V2>): Bool {
+    this.getClassName() == other.getClassName() &&
+      this.dirName == other.dirName &&
+      native_eq(this.keyType, other.keyType) == 0 &&
+      native_eq(this.type, other.type) == 0
+  }
+
+  fun !=<V2: File>[V: V2](other: Handle<K, V2>): Bool {
+    !(this == other)
+  }
+
   fun getArray(context: mutable Context, key: K): Array<V> {
     context.maybeGetDir(this.dirName) match {
     | None() -> Array[]
@@ -669,6 +680,11 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     ) ~> Bool) = None(),
     // Keep whole worker heaps in the enclosing region until it is collected.
     retainWorkerArenas: Bool = false,
+    // Optional pure LPT scheduling weight (higher = heavier, dispatched first).
+    // Keys are globally sorted by weight before splitting into 256-key batches;
+    // prepare/recover/replay/exception ordering is deterministic (ascending
+    // key) within each 256-key batch, while batches themselves run in LPT order.
+    weight: ?((K, Array<V>) ~> Int) = None(),
   ): EHandle<K2, V2> {
     invariant(
       workers >= 0 && workers <= 64,
@@ -729,6 +745,9 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
         }
       ),
       retainWorkerArenas,
+      weight.map(w ->
+        (key, values) ~> w(inputKeyType(key), values.map(inputType))
+      ),
     );
     EHandle(typeKey, type, dirName)
   }
@@ -967,6 +986,184 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       context.setDirMeta(dirName, label, description)
     };
     handle
+  }
+
+  private static fun genMultiMapPureReduce<K2: Key, V2: File, V3: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V3,
+    context: mutable Context,
+    parents: Array<
+      (EHandle<K, V>, (PureMapper<K, V, K2, V2>, ?Array<KeyRange<K>>)),
+    >,
+    dirName: DirName,
+    reducerOpt: ?IReducer<File> = None(),
+    storage: ?DirStorage = None(),
+  ): EHandle<K2, V3> {
+    dynParents = mutable Map[];
+    parentSet = mutable Set[];
+    totalMappers = 0;
+    for (parent in parents) {
+      (parentHandle, parentData) = parent;
+      (pureMapper, rangeOpt) = parentData;
+      parentName = parentHandle.dirName;
+      adapted: Mapper<Key, File> = pureMapper match {
+      | LambdaPureMapper(f, collect) ->
+        PureLambdaMapper(f, parentHandle.keyType, parentHandle.type, collect)
+      | _ ->
+        PureMapperAdapter(pureMapper, parentHandle.keyType, parentHandle.type)
+      };
+      if (!parentSet.contains(parentName)) {
+        parentSet.add(parentName);
+        dynParents.set(parentName, mutable Vector[])
+      };
+      dynParents[parentName].push(Parent(adapted, rangeOpt, None()));
+      !totalMappers = totalMappers + 1
+    };
+    fixedParents = FixedSingle::createFromIterator(
+      dynParents.items().map(kv -> (kv.i0, kv.i1.toArray())),
+    );
+    effectiveStorage = storage match {
+    | Some(s) -> s
+    | None() ->
+      if (reducerOpt.isNone() && totalMappers == 1) {
+        context.defaultDerivedStorage()
+      } else {
+        DSPersisted()
+      }
+    };
+    TEagerDir::applyManyFor(
+      context,
+      fixedParents,
+      dirName,
+      reducerOpt,
+      false,
+      effectiveStorage,
+    );
+    EHandle(typeOutputKey, typeOutput, dirName)
+  }
+
+  fun mapPure<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: PureMapFun<K, V, K2, V2>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+    storage: ?DirStorage = None(),
+  }: EHandle<K2, V2> {
+    this.mapPureWith(
+      typeKey,
+      type,
+      context,
+      dirName,
+      LambdaPureMapper(f, collect),
+    ){rangeOpt, storage}
+  }
+
+  fun mapPureWith<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    mapper: PureMapper<K, V, K2, V2>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    storage: ?DirStorage = None(),
+  }: EHandle<K2, V2> {
+    static::genMultiMapPureReduce(
+      typeKey,
+      type,
+      context,
+      Array[(this, (mapper, rangeOpt))],
+      dirName,
+      None(),
+      storage,
+    )
+  }
+
+  fun mapPureReduce<K2: Key, V2: File, V3: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: PureMapFun<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  }: EHandle<K2, V3> {
+    this.mapPureReduceWith(
+      typeKey,
+      type,
+      context,
+      dirName,
+      LambdaPureMapper(f, collect),
+      reducer,
+    ){rangeOpt}
+  }
+
+  fun mapPureReduceWith<K2: Key, V2: File, V3: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    mapper: PureMapper<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+  }: EHandle<K2, V3> {
+    static::genMultiMapPureReduce(
+      typeKey,
+      reducer.type,
+      context,
+      Array[(this, (mapper, rangeOpt))],
+      dirName,
+      Some(IReducerBase(reducer, type)),
+      None(),
+    )
+  }
+
+  static fun multiMapPure<K2: Key, V2: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    parents: Array<
+      (EHandle<K, V>, (PureMapFun<K, V, K2, V2>, ?Array<KeyRange<K>>)),
+    >,
+    dirName: DirName,
+  ): EHandle<K2, V2> {
+    static::genMultiMapPureReduce(
+      typeOutputKey,
+      typeOutput,
+      context,
+      parents.map(p -> (p.i0, (LambdaPureMapper(p.i1.i0), p.i1.i1))),
+      dirName,
+      None(),
+      None(),
+    )
+  }
+
+  static fun multiMapPureReduce<K2: Key, V2: File, V3: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    parents: Array<
+      (EHandle<K, V>, (PureMapFun<K, V, K2, V2>, ?Array<KeyRange<K>>)),
+    >,
+    dirName: DirName,
+    reducer: ReducerBase<V2, V3>,
+  ): EHandle<K2, V3> {
+    static::genMultiMapPureReduce(
+      typeOutputKey,
+      reducer.type,
+      context,
+      parents.map(p -> (p.i0, (LambdaPureMapper(p.i1.i0), p.i1.i1))),
+      dirName,
+      Some(IReducerBase(reducer, typeOutput)),
+      None(),
+    )
   }
 
   fun filter(

@@ -1,0 +1,1552 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private fun makeForkTestGraph(): (
+  mutable SKStore.Context,
+  SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+) {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-test/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  outDir = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-test/out/"),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.IntFile(values.first.value * 2))
+    },
+  );
+  ctx.update();
+  (ctx, inDir, outDir)
+}
+
+@test
+fun testDefaultForkSynchronizerDisjointKeys(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Concurrent write on origin: key 1 -> 100, key 3 -> 30
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  inDir.writeArray(origin, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  origin.update();
+
+  // Concurrent write on fork: key 2 -> 200, key 4 -> 40
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+  inDir.writeArray(forkCtx, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  sync = SKStore.DefaultForkSynchronizer();
+  merged = sync.sync(origin.clone(), fork).fromSuccess().mclone();
+
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, 200);
+  T.expectEq(outDir.get(merged, SKStore.IID(2)).value, 400);
+  T.expectEq(outDir.get(merged, SKStore.IID(3)).value, 60);
+  T.expectEq(outDir.get(merged, SKStore.IID(4)).value, 80);
+}
+
+@test
+fun testDefaultForkSynchronizerDeletionAndDisjointWrite(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Origin updates key 1
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  origin.update();
+
+  // Fork deletes key 2
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, 22);
+  T.expectTrue(outDir.maybeGet(merged, SKStore.IID(2)).isNone());
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsConflictByDefault(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Both origin and fork modify key 1
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  origin.update();
+
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  res = SKStore.DefaultForkSynchronizer().sync(origin.clone(), fork);
+  res match {
+  | Failure(SKStore.ForkConflict(dirName, key)) ->
+    T.expectEq(dirName, inDir.dirName);
+    T.expectEq(key, SKStore.IID(1))
+  | Failure(other) -> T.fail(`Expected ForkConflict, got ${other.getMessage()}`)
+  | Success(_) -> T.fail("Expected ForkConflict failure on same-key write")
+  }
+}
+
+@test
+fun testDefaultForkSynchronizerLastWriteWinsPolicy(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  inDir.writeArray(origin, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  origin.update();
+
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins())
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  // Fork wins on key 1, origin's disjoint key 3 is preserved
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, 1998);
+  T.expectEq(outDir.get(merged, SKStore.IID(2)).value, 40);
+  T.expectEq(outDir.get(merged, SKStore.IID(3)).value, 60);
+}
+
+@test
+fun testDefaultForkSynchronizerNoForkWritesKeepsOrigin(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(77)]);
+  origin.update();
+
+  fork = SKStore.Fork(baseSnap, baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, 154);
+  T.expectEq(outDir.get(merged, SKStore.IID(2)).value, 40);
+}
+
+@test
+fun testDefaultForkSynchronizerEndToEndSynchronizeAndMerge(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+
+  forkName = "sync-e2e-fork";
+  SKStore.fork(forkName, None());
+
+  // Advance main while fork is open
+  SKStore.runWithGc(baseCtx.clone(), ctx ~> {
+    inDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(50)]);
+    ctx.update();
+    SKStore.CStop()
+  });
+
+  // Write disjoint key on fork
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    ctx ~> {
+      inDir.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(60)]);
+      ctx.update();
+      SKStore.CStop()
+    },
+    false,
+    Some(forkName),
+  );
+
+  // Synchronize fork, then merge directly (tests start == fork.update fast path)
+  sync = SKStore.DefaultForkSynchronizer();
+  SKStore.synchronizeFork(forkName, sync);
+  SKStore.mergeFork(forkName, SKStore.ForkSettings::keepall(), Some(sync));
+
+  (v1, v2) = SKStore.withContext(ctx -> {
+    mctx = ctx.mclone();
+    (
+      outDir.get(mctx, SKStore.IID(1)).value,
+      outDir.get(mctx, SKStore.IID(2)).value,
+    )
+  });
+  T.expectEq(v1, 100);
+  T.expectEq(v2, 120);
+}
+
+// 1. Multi-dir atomic conflict: fork writes disjoint key in dirA and conflicting
+// key in dirB. Merge must fail with ForkConflict on dirB and leave dirA untouched.
+@test
+fun testDefaultForkSynchronizerMultiDirConflictAtomic(): void {
+  ctx = SKStore.Context::mcreate{};
+  dirA = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-multi/a/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  dirB = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-multi/b/"),
+    Array[(SKStore.IID(2), SKStore.IntFile(20))],
+  );
+  ctx.update();
+  SKStore.gContextInit(ctx.clone());
+
+  forkName = "multi-dir-conflict";
+  SKStore.fork(forkName, None());
+
+  // Origin modifies dirB key 2
+  SKStore.runWithGc(ctx.clone(), c ~> {
+    dirB.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+    c.update();
+    SKStore.CStop()
+  });
+
+  // Fork modifies dirA key 1 (no conflict) AND dirB key 2 (conflict!)
+  SKStore.runWithGc(
+    ctx.clone(),
+    c ~> {
+      dirA.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(111)]);
+      dirB.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(222)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some(forkName),
+  );
+
+  try {
+    caughtConflict = try {
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      false
+    } catch {
+    | SKStore.ForkConflict(dn, k) ->
+      T.expectEq(dn, dirB.dirName);
+      T.expectEq(k, SKStore.IID(2));
+      true
+    | exn -> throw exn
+    };
+    T.expectTrue(caughtConflict);
+    // Fork itself must remain intact and readable after ForkConflict.
+    forkA1 = SKStore.withContext(
+      c -> {
+        mc = c.mclone();
+        dirA.get(mc, SKStore.IID(1)).value
+      },
+      Some(forkName),
+    );
+    T.expectEq(forkA1, 111)
+  } finally {
+    if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+  };
+
+  // Origin's dirA must NOT have been partially mutated to 111
+  (a1, b2) = SKStore.withContext(c -> {
+    mc = c.mclone();
+    (dirA.get(mc, SKStore.IID(1)).value, dirB.get(mc, SKStore.IID(2)).value)
+  });
+  T.expectEq(a1, 10);
+  T.expectEq(b2, 200);
+}
+
+// 2. Multi-tick write -> delete -> rewrite on the same key in fork, plus
+// phantom create -> delete of a brand new key.
+@test
+fun testDefaultForkSynchronizerMultiTickWriteDeleteRewriteAndPhantom(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(50)]);
+  origin.update();
+
+  forkCtx = baseSnap.mclone();
+  // Tick 1: overwrite key 2 and create phantom key 99
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(100)]);
+  inDir.writeArray(forkCtx, SKStore.IID(99), Array[SKStore.IntFile(999)]);
+  forkCtx.update();
+  // Tick 2: delete key 2 and delete phantom key 99
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[]);
+  inDir.writeArray(forkCtx, SKStore.IID(99), Array[]);
+  forkCtx.update();
+  // Tick 3: resurrect key 2 with final value 250
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(250)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, 100);
+  T.expectEq(outDir.get(merged, SKStore.IID(2)).value, 500);
+  T.expectTrue(outDir.maybeGet(merged, SKStore.IID(99)).isNone());
+  T.expectEq(inDir.getArray(merged, SKStore.IID(2)).size(), 1);
+}
+
+// 3. Asymmetric delete vs update conflicts (both directions) under Reject & LWW.
+@test
+fun testDefaultForkSynchronizerDeleteVsUpdateConflicts(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Case A: origin updates key 1, fork deletes key 1
+  originA = baseSnap.mclone();
+  inDir.writeArray(originA, SKStore.IID(1), Array[SKStore.IntFile(77)]);
+  originA.update();
+
+  forkA = baseSnap.mclone();
+  inDir.writeArray(forkA, SKStore.IID(1), Array[]);
+  forkA.update();
+
+  fA = SKStore.Fork(forkA.clone(), baseTick, baseTick);
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(originA.clone(), fA) is Failure(
+      SKStore.ForkConflict _,
+    ),
+  );
+  mergedA = SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins())
+    .sync(originA.clone(), fA)
+    .fromSuccess()
+    .mclone();
+  T.expectTrue(outDir.maybeGet(mergedA, SKStore.IID(1)).isNone());
+
+  // Case B: origin deletes key 1, fork updates key 1
+  originB = baseSnap.mclone();
+  inDir.writeArray(originB, SKStore.IID(1), Array[]);
+  originB.update();
+
+  forkB = baseSnap.mclone();
+  inDir.writeArray(forkB, SKStore.IID(1), Array[SKStore.IntFile(88)]);
+  forkB.update();
+
+  fB = SKStore.Fork(forkB.clone(), baseTick, baseTick);
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(originB.clone(), fB) is Failure(
+      SKStore.ForkConflict _,
+    ),
+  );
+  mergedB = SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins())
+    .sync(originB.clone(), fB)
+    .fromSuccess()
+    .mclone();
+  T.expectEq(outDir.get(mergedB, SKStore.IID(1)).value, 176);
+}
+
+// 4. Repeated interleaved synchronizeFork calls while BOTH origin and fork
+// keep mutating disjoint keys (including origin re-mutating keys inherited by
+// the fork in sync #1, which must NOT trigger a false conflict in sync #2).
+@test
+fun testDefaultForkSynchronizerChainedSynchronizeNoFalseConflicts(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+
+  forkName = "chained-sync-fork";
+  SKStore.fork(forkName, None());
+  sync = SKStore.DefaultForkSynchronizer();
+
+  // Wave 1: origin writes k1=100, fork writes k2=200
+  SKStore.runWithGc(baseCtx.clone(), c ~> {
+    inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+    c.update();
+    SKStore.CStop()
+  });
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some(forkName),
+  );
+  SKStore.synchronizeFork(forkName, sync);
+
+  // Wave 2: origin mutates k1 AGAIN (100 -> 101) & adds k3=300;
+  // fork adds k4=400. k1 was only inherited during sync #1, NOT written by fork!
+  SKStore.runWithGc(baseCtx.clone(), c ~> {
+    inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(101)]);
+    inDir.writeArray(c, SKStore.IID(3), Array[SKStore.IntFile(300)]);
+    c.update();
+    SKStore.CStop()
+  });
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(4), Array[SKStore.IntFile(400)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some(forkName),
+  );
+  SKStore.synchronizeFork(forkName, sync);
+
+  // Wave 3: origin mutates k3 (300 -> 301), fork mutates k2 (200 -> 201), then merge
+  SKStore.runWithGc(baseCtx.clone(), c ~> {
+    inDir.writeArray(c, SKStore.IID(3), Array[SKStore.IntFile(301)]);
+    c.update();
+    SKStore.CStop()
+  });
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(201)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some(forkName),
+  );
+  SKStore.mergeFork(forkName, SKStore.ForkSettings::keepall(), Some(sync));
+
+  (v1, v2, v3, v4) = SKStore.withContext(c -> {
+    mc = c.mclone();
+    (
+      outDir.get(mc, SKStore.IID(1)).value,
+      outDir.get(mc, SKStore.IID(2)).value,
+      outDir.get(mc, SKStore.IID(3)).value,
+      outDir.get(mc, SKStore.IID(4)).value,
+    )
+  });
+  T.expectEq(v1, 202);
+  T.expectEq(v2, 402);
+  T.expectEq(v3, 602);
+  T.expectEq(v4, 800);
+}
+
+// 5. Two concurrent forks (forkA & forkB) opened from the same base tick:
+// disjoint merges succeed; conflicting second merge fails without corrupting forkA's commit.
+@test
+fun testDefaultForkSynchronizerTwoConcurrentForks(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer();
+
+  SKStore.fork("forkA", None());
+  SKStore.fork("forkB", None());
+  SKStore.fork("forkC", None());
+
+  // forkA writes k1=100, k10=10
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+      inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some("forkA"),
+  );
+  // forkB writes k2=200, k20=20 (disjoint from forkA)
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+      inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some("forkB"),
+  );
+  // forkC writes k1=999 (conflicts with forkA!)
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some("forkC"),
+  );
+
+  try {
+    SKStore.mergeFork("forkA", SKStore.ForkSettings::keepall(), Some(sync));
+    SKStore.mergeFork("forkB", SKStore.ForkSettings::keepall(), Some(sync));
+
+    conflictOnC = try {
+      SKStore.mergeFork("forkC", SKStore.ForkSettings::keepall(), Some(sync));
+      false
+    } catch {
+    | SKStore.ForkConflict(_, k) -> k == SKStore.IID(1)
+    | exn -> throw exn
+    };
+    T.expectTrue(conflictOnC)
+  } finally {
+    for (fn in Array["forkA", "forkB", "forkC"]) {
+      if (SKStore.forkExists(fn)) SKStore.removeFork(fn)
+    }
+  };
+
+  (v1, v2, v10, v20) = SKStore.withContext(c -> {
+    mc = c.mclone();
+    (
+      outDir.get(mc, SKStore.IID(1)).value,
+      outDir.get(mc, SKStore.IID(2)).value,
+      outDir.get(mc, SKStore.IID(10)).value,
+      outDir.get(mc, SKStore.IID(20)).value,
+    )
+  });
+  T.expectEq(v1, 200);
+  T.expectEq(v2, 400);
+  T.expectEq(v10, 20);
+  T.expectEq(v20, 40);
+}
+
+// 6. Multi-stage reactive graph with a sum reducer + new input dir created inside fork.
+@test
+fun testDefaultForkSynchronizerMultiStageReducerAndNewInputDir(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-red/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  // Stage 1: double each value
+  doubled = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-red/doubled/"),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.IntFile(values.first.value * 2))
+    },
+  );
+  // Stage 2: reduce all doubled values into a single sum at key 0
+  sumDir = doubled.mapReduce(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-red/sum/"),
+    (_ctx, writer, _key, values) ~> {
+      writer.set(SKStore.IID(0), values.first)
+    },
+    SKStore.sumReducer(),
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+  T.expectEq(sumDir.get(ctx, SKStore.IID(0)).value, 120);
+
+  // Origin updates key 1 (10 -> 15) and inserts key 4 (40)
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  inDir.writeArray(origin, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  origin.update();
+
+  // Fork deletes key 2 (20), updates key 3 (30 -> 35), AND creates a brand-new input dir
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[]);
+  inDir.writeArray(forkCtx, SKStore.IID(3), Array[SKStore.IntFile(35)]);
+  extraDir = forkCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-red/extra/"),
+    Array[(SKStore.IID(7), SKStore.IntFile(777))],
+  );
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  // Expected keys in inDir: 1->15, 3->35, 4->40 => doubled sum = 30 + 70 + 80 = 180
+  T.expectEq(sumDir.get(merged, SKStore.IID(0)).value, 180);
+  T.expectEq(extraDir.get(merged, SKStore.IID(7)).value, 777);
+}
+
+// 7. Nested forks (main -> parentFork -> childFork) with concurrent writes at every level.
+@test
+fun testDefaultForkSynchronizerNestedForks(): void {
+  (baseCtx, inDir, outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer();
+
+  SKStore.fork("parentFork", None());
+  SKStore.fork("childFork", Some("parentFork"));
+
+  // main writes k10=10
+  SKStore.runWithGc(baseCtx.clone(), c ~> {
+    inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
+    c.update();
+    SKStore.CStop()
+  });
+  // parentFork writes k20=20
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some("parentFork"),
+  );
+  // childFork writes k30=30
+  SKStore.runWithGc(
+    baseCtx.clone(),
+    c ~> {
+      inDir.writeArray(c, SKStore.IID(30), Array[SKStore.IntFile(30)]);
+      c.update();
+      SKStore.CStop()
+    },
+    false,
+    Some("childFork"),
+  );
+
+  // Merge childFork -> parentFork, then parentFork -> main
+  SKStore.mergeFork("childFork", SKStore.ForkSettings::keepall(), Some(sync));
+  SKStore.mergeFork("parentFork", SKStore.ForkSettings::keepall(), Some(sync));
+
+  (v10, v20, v30) = SKStore.withContext(c -> {
+    mc = c.mclone();
+    (
+      outDir.get(mc, SKStore.IID(10)).value,
+      outDir.get(mc, SKStore.IID(20)).value,
+      outDir.get(mc, SKStore.IID(30)).value,
+    )
+  });
+  T.expectEq(v10, 20);
+  T.expectEq(v20, 40);
+  T.expectEq(v30, 60);
+}
+
+// 8. Tombstone reset (purge past fork.update) on origin or fork must fail with
+// ConcurrentFork under BOTH FCPReject and FCPLastWriteWins.
+@test
+fun testDefaultForkSynchronizerTombstoneResetReturnsConcurrentFork(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Case A: origin deletes a key and purges past baseTick
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[]);
+  origin.update();
+  origin.setDir(
+    origin.unsafeGetEagerDir(inDir.dirName).purge(origin.getTick()),
+  );
+
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(66)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(origin.clone(), fork) is Failure(
+      SKStore.ConcurrentFork _,
+    ),
+  );
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins()).sync(
+      origin.clone(),
+      fork,
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // Case B: fork deletes a key and purges past baseTick
+  origin2 = baseSnap.mclone();
+  inDir.writeArray(origin2, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+  origin2.update();
+
+  forkCtx2 = baseSnap.mclone();
+  inDir.writeArray(forkCtx2, SKStore.IID(2), Array[]);
+  forkCtx2.update();
+  forkCtx2.setDir(
+    forkCtx2.unsafeGetEagerDir(inDir.dirName).purge(forkCtx2.getTick()),
+  );
+
+  fork2 = SKStore.Fork(forkCtx2.clone(), baseTick, baseTick);
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(origin2.clone(), fork2) is Failure(
+      SKStore.ConcurrentFork _,
+    ),
+  );
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins()).sync(
+      origin2.clone(),
+      fork2,
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // Case C: purge at baseTick itself triggers reset (`tick <= limit`), while
+  // purge strictly before baseTick leaves changes after baseTick intact.
+  origin3 = baseSnap.mclone();
+  inDir.writeArray(origin3, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+  origin3.update();
+  origin3.setDir(origin3.unsafeGetEagerDir(inDir.dirName).purge(baseTick));
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(origin3.clone(), fork) is Failure(
+      SKStore.ConcurrentFork _,
+    ),
+  );
+  origin4 = baseSnap.mclone();
+  inDir.writeArray(origin4, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+  origin4.update();
+  origin4.setDir(
+    origin4
+      .unsafeGetEagerDir(inDir.dirName)
+      .purge(SKStore.Tick(baseTick.value - 1)),
+  );
+  T.expectTrue(
+    SKStore.DefaultForkSynchronizer().sync(origin4.clone(), fork) is Success _,
+  );
+}
+
+// 9. Verify that syncing replays only the fork's delta onto origin and reuses
+// origin's derived entries for untouched keys (no redundant recomputation).
+@test
+fun testDefaultForkSynchronizerReusesOriginDerivedEntries(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-reuse/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  // Derived dir records `(inputValue, computeTick)` cleanly without magic scale.
+  outDir = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-reuse/out/"),
+    (c, writer, key, values) ~> {
+      writer.set(
+        key,
+        SKStore.StringFile(`${values.first.value}:${c.getTick().value}`),
+      )
+    },
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+
+  // Advance origin by two ticks so origin.getTick() > forkCtx.getTick().
+  origin = baseSnap.mclone();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  origin.update();
+  inDir.writeArray(origin, SKStore.IID(1), Array[SKStore.IntFile(12)]);
+  origin.update();
+  originKey1Val = outDir.get(origin, SKStore.IID(1)).value;
+  originKey3Val = outDir.get(origin, SKStore.IID(3)).value;
+
+  // Fork updates only key 2
+  forkCtx = baseSnap.mclone();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(22)]);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  // Merged tick must strictly advance past both origin and fork ticks.
+  T.expectTrue(merged.getTick() > max(origin.getTick(), forkCtx.getTick()));
+  // Keys 1 and 3 must keep the exact tick-tagged values from origin (reused, not recomputed!)
+  T.expectEq(outDir.get(merged, SKStore.IID(1)).value, originKey1Val);
+  T.expectEq(outDir.get(merged, SKStore.IID(3)).value, originKey3Val);
+  // Key 2 was recomputed with the new value 22
+  T.expectTrue(outDir.get(merged, SKStore.IID(2)).value.startsWith("22:"));
+}
+
+// 10. Exception thrown inside merged.update() during mergeForkNoGc must not
+// leak gGlobalLock (subsequent context operations must succeed without deadlock).
+@test
+fun testDefaultForkSynchronizerExceptionInUpdateDoesNotDeadlockLock(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-exn/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(1)),
+    ],
+  );
+  _ = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-exn/out/"),
+    (c, writer, key, values) ~> {
+      v1 = inDir.get(c, SKStore.IID(1)).value;
+      v2 = inDir.get(c, SKStore.IID(2)).value;
+      if (v1 == 99 && v2 == 99) {
+        throw RuntimeError("combined-state-boom")
+      };
+      writer.set(key, values.first)
+    },
+  );
+  ctx.update();
+  SKStore.gContextInit(ctx.clone());
+
+  forkName = "exn-lock-fork";
+  SKStore.fork(forkName, None());
+  try {
+    // Origin sets key 1 = 99 (alone: OK)
+    SKStore.runWithGc(ctx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(99)]);
+      c.update();
+      SKStore.CStop()
+    });
+    // Fork sets key 2 = 99 (alone: OK)
+    SKStore.runWithGc(
+      ctx.clone(),
+      c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(99)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkName),
+    );
+    // Merging combines key 1 = 99 and key 2 = 99 -> mapper throws in merged.update()
+    caught = try {
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      ""
+    } catch {
+    | exn -> exn.getMessage()
+    };
+    T.expectEq(caught, "combined-state-boom");
+    // Lock must be released: subsequent reads/writes succeed immediately.
+    v1 = SKStore.withContext(c -> {
+      mc = c.mclone();
+      inDir.get(mc, SKStore.IID(1)).value
+    });
+    T.expectEq(v1, 99)
+  } finally {
+    if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+  };
+}
+
+// 11. Structural dir races: top-level removeDir, origin delete vs fork write
+// (no resurrection), LazyDir collision (no overwrite), cross-generation mkdir,
+// and empty new input dir preservation.
+@test
+fun testDefaultForkSynchronizerStructuralDirRaces(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-struct/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  otherDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-struct/other/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  ctx.update();
+  baseSnap = ctx.clone();
+  baseTick = baseSnap.getTick();
+  sync = SKStore.DefaultForkSynchronizer();
+
+  // (a) Top-level removeDir in fork -> ConcurrentFork
+  originA = baseSnap.mclone();
+  otherDir.writeArray(originA, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+  originA.update();
+  forkA = baseSnap.mclone();
+  forkA.removeDir(inDir.dirName);
+  forkA.update();
+  T.expectTrue(
+    sync.sync(
+      originA.clone(),
+      SKStore.Fork(forkA.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // (b) Origin deletes pre-existing input dir that fork modifies -> ConcurrentFork (no resurrection)
+  originB = baseSnap.mclone();
+  originB.removeDir(inDir.dirName);
+  originB.update();
+  forkB = baseSnap.mclone();
+  inDir.writeArray(forkB, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  forkB.update();
+  T.expectTrue(
+    sync.sync(
+      originB.clone(),
+      SKStore.Fork(forkB.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // (c) Origin creates LazyDir at same path fork creates input dir -> ConcurrentFork (no overwrite)
+  samePath = SKStore.DirName::create("/fork-sync-struct/collide/");
+  originC = baseSnap.mclone();
+  _ = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    originC,
+    samePath,
+    (_c, _s, _k) ~> Array[SKStore.IntFile(1)],
+  );
+  originC.update();
+  forkC = baseSnap.mclone();
+  _ = forkC.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    samePath,
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  forkC.update();
+  T.expectTrue(
+    sync.sync(
+      originC.clone(),
+      SKStore.Fork(forkC.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // (d) Both origin and fork concurrently create the same input DirName -> ConcurrentFork
+  originD = baseSnap.mclone();
+  _ = originD.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    samePath,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  originD.update();
+  T.expectTrue(
+    sync.sync(
+      originD.clone(),
+      SKStore.Fork(forkC.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+
+  // (e) Fork creates an empty brand-new input dir -> preserved on sync
+  emptyPath = SKStore.DirName::create("/fork-sync-struct/empty-new/");
+  forkE = baseSnap.mclone();
+  _ = forkE.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    emptyPath,
+    Array[],
+  );
+  forkE.update();
+  mergedE = sync
+    .sync(originA.clone(), SKStore.Fork(forkE.clone(), baseTick, baseTick))
+    .fromSuccess();
+  T.expectTrue(mergedE.unsafeMaybeGetEagerDir(emptyPath).isSome());
+
+  // (f) Empty new input dir in fork colliding with LazyDir or concurrent input
+  // in origin must still reject with ConcurrentFork (must not bypass validation)
+  forkEmptyCollide = baseSnap.mclone();
+  _ = forkEmptyCollide.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    samePath,
+    Array[],
+  );
+  forkEmptyCollide.update();
+  T.expectTrue(
+    sync.sync(
+      originC.clone(),
+      SKStore.Fork(forkEmptyCollide.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+  T.expectTrue(
+    sync.sync(
+      originD.clone(),
+      SKStore.Fork(forkEmptyCollide.clone(), baseTick, baseTick),
+    ) is Failure(SKStore.ConcurrentFork _),
+  );
+}
+
+// 12. Fork metadata mutations (globals / persistents) return ConcurrentFork,
+// while origin-only metadata mutations do not reject a clean fork.
+@test
+fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer();
+
+  forkGlobal = "meta-global-fork";
+  SKStore.fork(forkGlobal, None());
+  try {
+    // Advance origin with a disjoint write + global change
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
+      c.setGlobal("origin_g", SKStore.IntFile(1));
+      c.update();
+      SKStore.CStop()
+    });
+    // Fork mutates a global -> must fail with ConcurrentFork
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        c.setGlobal("fork_g", SKStore.IntFile(2));
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkGlobal),
+    );
+    caught = try {
+      SKStore.mergeFork(
+        forkGlobal,
+        SKStore.ForkSettings::keepall(),
+        Some(sync),
+      );
+      false
+    } catch {
+    | SKStore.ConcurrentFork _ -> true
+    | exn -> throw exn
+    };
+    T.expectTrue(caught)
+  } finally {
+    if (SKStore.forkExists(forkGlobal)) SKStore.removeFork(forkGlobal)
+  };
+
+  // Fork mutates a persistent -> must fail with ConcurrentFork
+  forkPers = "meta-persistent-fork";
+  SKStore.fork(forkPers, None());
+  try {
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(11), Array[SKStore.IntFile(11)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        c.setPersistent("fork_p", SKStore.IntFile(7));
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkPers),
+    );
+    caughtPers = try {
+      SKStore.mergeFork(forkPers, SKStore.ForkSettings::keepall(), Some(sync));
+      false
+    } catch {
+    | SKStore.ConcurrentFork _ -> true
+    | exn -> throw exn
+    };
+    T.expectTrue(caughtPers)
+  } finally {
+    if (SKStore.forkExists(forkPers)) SKStore.removeFork(forkPers)
+  };
+
+  // Origin-only global mutation must NOT reject a fork that only writes disjoint input keys
+  forkClean = "meta-clean-fork";
+  SKStore.fork(forkClean, None());
+  try {
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      c.setGlobal("origin_only_g", SKStore.IntFile(99));
+      inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        inDir.writeArray(c, SKStore.IID(21), Array[SKStore.IntFile(21)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkClean),
+    );
+    SKStore.mergeFork(forkClean, SKStore.ForkSettings::keepall(), Some(sync));
+    v21 = SKStore.withContext(c -> {
+      mc = c.mclone();
+      inDir.get(mc, SKStore.IID(21)).value
+    });
+    T.expectEq(v21, 21)
+  } finally {
+    if (SKStore.forkExists(forkClean)) SKStore.removeFork(forkClean)
+  };
+}
+
+class SyncTestPostponable(
+  tag: String,
+  logPath: String,
+) extends SKStore.FPostponable {
+  fun dedupKey(): ?String {
+    Some(
+      `SyncTestPostponable|${this.logPath.length()}:${
+        this.logPath
+      }|${this.tag.length()}:${this.tag}`,
+    )
+  }
+  protected fun perform(_context: readonly SKStore.Context): void {
+    prev = if (FileSystem.exists(this.logPath)) {
+      FileSystem.readTextFile(this.logPath)
+    } else {
+      ""
+    };
+    FileSystem.writeTextFile(this.logPath, `${prev}${this.tag}\n`)
+  }
+}
+
+class UnkeyedSyncTestPostponable(
+  tag: String,
+  logPath: String,
+) extends SKStore.FPostponable {
+  protected fun perform(_context: readonly SKStore.Context): void {
+    prev = if (FileSystem.exists(this.logPath)) {
+      FileSystem.readTextFile(this.logPath)
+    } else {
+      ""
+    };
+    FileSystem.writeTextFile(this.logPath, `${prev}${this.tag}\n`)
+  }
+}
+
+// 13. A pre-existing dir (created <= since) deleted ONLY by the combined
+// `origin + fork` state during `merged.update()` must still run its
+// `optOnDelete` FPostponable on merge (not dropped by `p.created > since`).
+@test
+fun testDefaultForkSynchronizerCombinedDeletionRunsPostponable(): void {
+  logPath = `/tmp/skstore-sync-postponable-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-postp/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-postp/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-postp/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          v2 = inDir.get(c, SKStore.IID(2)).value;
+          // Subdir exists unless BOTH key 1 == 1 AND key 2 == 1.
+          if (!(v1 == 1 && v2 == 1)) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("sub-deleted", logPath, c.getTick())),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1 + v2))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "combined-delete-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Origin sets key 1 = 1 (subdir still exists: v1=1, v2=0)
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Fork sets key 2 = 1 (subdir still exists in fork: v1=0, v2=1)
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      // Merge combines v1=1 and v2=1 -> subdir deleted for the FIRST time in merged.update()
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "sub-deleted\n")
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+// 14. FCPLastWriteWins with distinct sources on origin vs fork must replace
+// rather than accumulate entries across sources.
+@test
+fun testDefaultForkSynchronizerLWWMultiSourceOverwrites(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  baseSnap = baseCtx.clone();
+  baseTick = baseSnap.getTick();
+
+  dir = baseSnap.unsafeGetEagerDir(inDir.dirName);
+  srcA = SKStore.Path::create(inDir.dirName, SKStore.IID(101));
+  srcB = SKStore.Path::create(inDir.dirName, SKStore.IID(102));
+
+  origin = baseSnap.mclone();
+  k50: SKStore.Key = SKStore.IID(50);
+  v100: SKStore.File = SKStore.IntFile(100);
+  v200: SKStore.File = SKStore.IntFile(200);
+  dir.unsafeWriteArraySourceMany(
+    origin,
+    Array[(k50, (srcA, srcA, Array[v100]))].iterator(),
+  );
+  origin.update();
+
+  forkCtx = baseSnap.mclone();
+  dir.unsafeWriteArraySourceMany(
+    forkCtx,
+    Array[(k50, (srcB, srcB, Array[v200]))].iterator(),
+  );
+  forkCtx.update();
+
+  merged = SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins())
+    .sync(origin.clone(), SKStore.Fork(forkCtx.clone(), baseTick, baseTick))
+    .fromSuccess()
+    .mclone();
+  vals = inDir.getArray(merged, SKStore.IID(50));
+  T.expectEq(vals.size(), 1);
+  T.expectEq(vals[0].value, 200);
+}
+
+// 15. Key written in fork BEFORE synchronizeFork still conflicts if origin
+// modifies that same key AFTER synchronizeFork.
+@test
+fun testDefaultForkSynchronizerConflictAfterSynchronizeOnEarlierKey(): void {
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer();
+  forkName = "post-sync-conflict";
+  SKStore.fork(forkName, None());
+  try {
+    // Fork writes key 5 before first sync
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        inDir.writeArray(c, SKStore.IID(5), Array[SKStore.IntFile(50)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkName),
+    );
+    // Origin advances on disjoint key 6, then fork synchronizes
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(6), Array[SKStore.IntFile(60)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.synchronizeFork(forkName, sync);
+
+    // Origin now modifies key 5 -> fork's replayed write on key 5 has tick > fork.update
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(5), Array[SKStore.IntFile(555)]);
+      c.update();
+      SKStore.CStop()
+    });
+    caught = try {
+      SKStore.mergeFork(forkName, SKStore.ForkSettings::keepall(), Some(sync));
+      false
+    } catch {
+    | SKStore.ForkConflict(_, k) -> k == SKStore.IID(5)
+    | exn -> throw exn
+    };
+    T.expectTrue(caught)
+  } finally {
+    if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+  };
+}
+
+// 16. An unkeyed FPostponable (`dedupKey() == None()`) produced in both
+// `fork.postponables` and `merged.update()` must conservatively reject with
+// `ConcurrentFork` instead of executing twice due to differing `created` ticks.
+@test
+fun testDefaultForkSynchronizerUnkeyedPostponableReplayReturnsConcurrentFork(): void {
+  logPath = `/tmp/skstore-sync-unkeyed-postp-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-sync-unkeyed/in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    subDirName = SKStore.DirName::create("/fork-sync-unkeyed/sub/");
+    _ = inDir.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/fork-sync-unkeyed/watch/"),
+      (c, writer, key, _values) ~> {
+        if (key == SKStore.IID(1)) {
+          v1 = inDir.get(c, SKStore.IID(1)).value;
+          if (v1 == 0) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subDirName,
+              Array[],
+              true,
+              None(),
+              Some(
+                UnkeyedSyncTestPostponable(
+                  "unkeyed-deleted",
+                  logPath,
+                  c.getTick(),
+                ),
+              ),
+            )
+          };
+          writer.set(key, SKStore.IntFile(v1))
+        }
+      },
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "unkeyed-postp-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Advance origin on a disjoint key so replay runs on a different timeline.
+      SKStore.runWithGc(ctx.clone(), c ~> {
+        inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(10)]);
+        c.update();
+        SKStore.CStop()
+      });
+      // Fork triggers deletion of subDirName -> queues unkeyed postponable.
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      caught = try {
+        SKStore.mergeFork(
+          forkName,
+          SKStore.ForkSettings::keepall(),
+          Some(SKStore.DefaultForkSynchronizer()),
+        );
+        false
+      } catch {
+      | SKStore.ConcurrentFork() -> true
+      | exn -> throw exn
+      };
+      T.expectTrue(caught);
+      T.expectFalse(FileSystem.exists(logPath))
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
+@test
+fun testDefaultForkSynchronizerPreservesFeedDir(): void {
+  base = SKStore.Context::mcreate{};
+  existing = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-feed/existing/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  base.update();
+  baseSnap = base.clone();
+  baseTick = baseSnap.getTick();
+
+  // Origin writes an unrelated key so origin advances past baseTick.
+  origin = baseSnap.mclone();
+  existing.writeArray(origin, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  origin.update();
+  originTick = origin.getTick();
+
+  // Fork creates a brand-new input dir with a FeedDir and writes a key,
+  // and also binds a FeedDir on `existing` without writing conflicting keys.
+  forkCtx = baseSnap.mclone();
+  newDirName = SKStore.DirName::create("/fork-sync-feed/new/");
+  newDir = forkCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    newDirName,
+    Array[(SKStore.IID(100), SKStore.IntFile(999))],
+  );
+  newFeedName = SKStore.FeedDir::bindForTarget(forkCtx, newDirName, 500, 1234);
+  existingFeedName = SKStore.FeedDir::bindForTarget(
+    forkCtx,
+    existing.dirName,
+    750,
+    5678,
+  );
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), baseTick, baseTick);
+  merged = SKStore.DefaultForkSynchronizer()
+    .sync(origin.clone(), fork)
+    .fromSuccess()
+    .mclone();
+
+  // Both FeedDirs must exist in `merged` with their retention settings preserved.
+  mergedNewFeed = merged.maybeGetFeedDir(newFeedName).fromSome();
+  T.expectEq(mergedNewFeed.minRetainedTicks, 500);
+  T.expectEq(mergedNewFeed.maxJournalKeys, 1234);
+  mergedExistingFeed = merged.maybeGetFeedDir(existingFeedName).fromSome();
+  T.expectEq(mergedExistingFeed.minRetainedTicks, 750);
+  T.expectEq(mergedExistingFeed.maxJournalKeys, 5678);
+
+  // Replayed entry in newDir is visible and recorded in the new FeedDir.
+  T.expectEq(newDir.get(merged, SKStore.IID(100)).value, 999);
+  (_, changed) = merged.feedChangesAfter(newDirName, originTick);
+  T.expectTrue(changed.contains(SKStore.IID(100)));
+
+  // Origin's concurrent write on `existing` is preserved.
+  T.expectEq(existing.get(merged, SKStore.IID(2)).value, 20);
+}
+
+@test
+fun testDefaultForkSynchronizerRejectsFeedOnDerivedDir(): void {
+  base = SKStore.Context::mcreate{};
+  inDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-derived-feed/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  collidingName = SKStore.DirName::create("/fork-sync-derived-feed/target/");
+  base.update();
+  baseSnap = base.clone();
+
+  // Origin has a derived dir at `collidingName` created BEFORE `since`.
+  origin = baseSnap.mclone();
+  _ = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    origin,
+    collidingName,
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.IntFile(values.first.value + 1))
+    },
+  );
+  origin.update();
+
+  // Fork has an input dir at `collidingName` also created BEFORE `since`,
+  // then binds a new FeedDir AFTER `since` without writing any keys.
+  forkCtx = baseSnap.mclone();
+  _ = forkCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    collidingName,
+    Array[],
+  );
+  forkCtx.update();
+  since = max(origin.getTick(), forkCtx.getTick()).next();
+  inDir.writeArray(forkCtx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  forkCtx.update();
+  _ = SKStore.FeedDir::bindForTarget(forkCtx, collidingName, 100, 100);
+  forkCtx.update();
+
+  fork = SKStore.Fork(forkCtx.clone(), since, since);
+  res = SKStore.DefaultForkSynchronizer().sync(origin.clone(), fork);
+  T.expectTrue(res is Failure(SKStore.ConcurrentFork()));
+}
+
+@test
+fun testRunWithGcStateContinueAcrossSteps(): void {
+  base = SKStore.Context::mcreate{};
+  inDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/run-with-gc-state-continue/in/"),
+    Array[],
+  );
+  base.update();
+  SKStore.gContextInit(base.clone());
+
+  SKStore.runWithGcState(base.clone(), Array<Int>[0], (ctx, st) ~> {
+    step = st[0];
+    inDir.writeArray(ctx, SKStore.IID(step), Array[SKStore.IntFile(step * 10)]);
+    ctx.update();
+    next = Array[step + 1];
+    if (step < 4) (next, SKStore.CContinue()) else (next, SKStore.CStop())
+  });
+
+  SKStore.runWithGc(base.clone(), ctx ~> {
+    for (i in Range(0, 5)) {
+      T.expectEq(inDir.get(ctx, SKStore.IID(i)).value, i * 10);
+    };
+    SKStore.CStop()
+  });
+}
+
+module end;

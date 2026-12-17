@@ -1,0 +1,765 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class DynTestError(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+private class DynPanelRef(
+  mode: String,
+  output: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  extraDir: ?SKStore.DirName = None(),
+) extends SKStore.File
+
+private class DynModeSpec(mode: String, factor: Int) extends SKStore.Key {
+  fun toString(): String {
+    `${this.mode}:${this.factor}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ DynModeSpec _ -> (this.mode, this.factor).compare((o.mode, o.factor))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+private class DynTabSpecFile(
+  factor: Int,
+  shouldThrow: Bool = false,
+) extends SKStore.File
+
+private class DynTabRef(
+  output: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  scopeDir: SKStore.DirName,
+  innerRef: ?SKStore.EHandle<SKStore.UnitID, DynPanelRef> = None(),
+) extends SKStore.File
+
+private class DynBuildGraphHandles{
+  mode: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+  enabled: SKStore.SetDir<SKStore.IID>,
+  data: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  panel: SKStore.EHandle<SKStore.UnitID, DynPanelRef>,
+  panelFeed: SKStore.FeedHandle<SKStore.UnitID, DynPanelRef>,
+}
+
+private class DynTabsHandles{
+  data: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  tabs: SKStore.EHandle<SKStore.SID, DynTabSpecFile>,
+  activeTab: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+  tabGraphs: SKStore.EHandle<SKStore.SID, DynTabRef>,
+  tabFeed: SKStore.FeedHandle<SKStore.SID, DynTabRef>,
+  activeValue: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
+}
+
+private class DynNestedHandles{
+  outerTabs: SKStore.EHandle<SKStore.SID, DynTabSpecFile>,
+  innerMode: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+  data: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  tabGraphs: ?SKStore.EHandle<SKStore.SID, DynTabRef>,
+}
+
+private class DynNestedBuilder(
+  includeDynamic: Bool,
+) extends SKStore.GraphBuilder<DynNestedHandles> {
+  fun build(g: mutable SKStore.GraphContext): DynNestedHandles {
+    outerTabs = g.input(
+      SKStore.SID::keyType,
+      DynTabSpecFile::type,
+      g.dir("outer_tabs"),
+    );
+    innerMode = g.input(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      g.dir("inner_mode"),
+    );
+    data = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("data"));
+    tabGraphs = if (this.includeDynamic) {
+      Some(
+        g.mapGraph(
+          DynTabRef::type,
+          g.dir("nested_tabs"),
+          outerTabs,
+          (subG, tabId, tabSpec) ~> {
+            factor = tabSpec.factor;
+            scaled = subG.map(
+              data,
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subG.dir("scaled"),
+              (_r, w, k, vs) ~>
+                w.set(k, SKStore.IntFile(vs.assertUnique().value * factor))
+              ,
+            );
+            _ = subG.feed(scaled);
+            innerPanel = subG.buildGraph(
+              DynPanelRef::type,
+              subG.dir("inner_panel"),
+              r ~>
+                r.maybeGet(innerMode, SKStore.UnitID::singleton).map(m ->
+                  DynModeSpec(`${tabId.value}/${m.value}`, factor)
+                ),
+              (innerG, spec) ~> {
+                out = innerG.map(
+                  scaled,
+                  SKStore.IID::keyType,
+                  SKStore.IntFile::type,
+                  innerG.dir("inner_out"),
+                  (_r, w, k, vs) ~>
+                    w.set(k, SKStore.IntFile(vs.assertUnique().value + 1))
+                  ,
+                );
+                _ = innerG.feed(out);
+                DynPanelRef(spec.mode, out)
+              },
+            );
+            DynTabRef(scaled, subG.scopeName(), Some(innerPanel))
+          },
+        ),
+      )
+    } else {
+      None()
+    };
+    DynNestedHandles{outerTabs, innerMode, data, tabGraphs}
+  }
+
+  fun ==(other: SKStore.GraphBuilder<DynNestedHandles>): Bool {
+    other match {
+    | o @ DynNestedBuilder _ -> this.includeDynamic == o.includeDynamic
+    | _ -> false
+    }
+  }
+}
+
+private class DynChildRef(
+  summaryDir: SKStore.DirName,
+  feedName: SKStore.DirName,
+  factor: Int,
+) extends SKStore.File
+
+private class DynChildBuildHandles{
+  mode: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
+  panel: SKStore.EHandle<SKStore.UnitID, DynChildRef>,
+  panelFeed: SKStore.FeedHandle<SKStore.UnitID, DynChildRef>,
+}
+
+private class DynChildMapHandles{
+  docs: SKStore.EHandle<SKStore.SID, DynTabSpecFile>,
+  docGraphs: SKStore.EHandle<SKStore.SID, DynChildRef>,
+  docFeed: SKStore.FeedHandle<SKStore.SID, DynChildRef>,
+  aggregated: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+}
+
+@test
+fun testBuildGraphInlineConditionedOnMultipleInputsAndCutoff(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  counterSlot = "test_buildgraph_cutoff_counter";
+  SKStore.registerNamedContext(counterSlot, SKStore.Context::create{});
+
+  try {
+    store = SKStore.Store::openFun{
+      build => g ~> {
+        mode = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          g.dir("mode"),
+        );
+        enabled = g.setInput(SKStore.IID::keyType, g.dir("enabled"));
+        data = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          g.dir("data"),
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        panel = g.buildGraph(
+          DynPanelRef::type,
+          g.dir("panel"),
+          r ~> {
+            if (!r.contains(enabled, SKStore.IID(1))) return None();
+            r.maybeGet(mode, SKStore.UnitID::singleton).map(m ->
+              if (m.value == "double") {
+                DynModeSpec("double", 2)
+              } else {
+                DynModeSpec("triple", 3)
+              }
+            )
+          },
+          (subG, spec) ~> {
+            bumpNamedCounter(counterSlot, 1);
+            factor = spec.factor;
+            out = subG.map(
+              data,
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subG.dir("out"),
+              (_r, w, k, vs) ~>
+                w.set(k, SKStore.IntFile(vs.assertUnique().value * factor))
+              ,
+            );
+            extraDir = if (spec.mode == "double") {
+              extra = subG.map(
+                out,
+                SKStore.IID::keyType,
+                SKStore.IntFile::type,
+                subG.dir("double_only"),
+                (_r, w, k, vs) ~>
+                  w.set(k, SKStore.IntFile(vs.assertUnique().value + 100))
+                ,
+              );
+              Some(extra.dirName)
+            } else {
+              None()
+            };
+            DynPanelRef(spec.mode, out, extraDir)
+          },
+        );
+        panelFeed = g.feed(panel);
+        DynBuildGraphHandles{mode, enabled, data, panel, panelFeed}
+      },
+    };
+
+    // Initially None: no sub-graph built.
+    T.expectEq(readNamedCounter(counterSlot), 0);
+    T.expectTrue(
+      store.read((ctx, h) ->
+        h.panel.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).isNone()
+      ),
+    );
+
+    // Transition None -> Some("double"): builds sub-graph once.
+    store.transaction((tx, h) ~> {
+      tx.setAdd(h.enabled, SKStore.IID(1));
+      tx.set(h.mode, SKStore.UnitID::singleton, SKStore.StringFile("double"))
+    });
+    T.expectEq(readNamedCounter(counterSlot), 1);
+    (val1, created1, extraDir1) = store.read((ctx, h) -> {
+      ref = h.panel.unsafeGet(ctx, SKStore.UnitID::singleton);
+      v = ref.output.unsafeGet(ctx, SKStore.IID(1)).value;
+      c = ctx.unsafeGetEagerDir(ref.output.dirName).created;
+      (v, c, ref.extraDir.fromSome())
+    });
+    T.expectEq(val1, 20);
+    T.expectTrue(
+      store.read((ctx, _) -> ctx.unsafeMaybeGetDir(extraDir1).isSome()),
+    );
+
+    // Value edit on `data` + unrelated set key: spec(r) is unchanged => ZERO
+    // topology work (build counter stays 1, `created` unchanged), while output
+    // updates in O(|delta|)!
+    store.transaction((tx, h) ~> {
+      tx.set(h.data, SKStore.IID(1), SKStore.IntFile(25));
+      tx.setAdd(h.enabled, SKStore.IID(99))
+    });
+    T.expectEq(readNamedCounter(counterSlot), 1);
+    (val2, created2) = store.read((ctx, h) -> {
+      ref = h.panel.unsafeGet(ctx, SKStore.UnitID::singleton);
+      (
+        ref.output.unsafeGet(ctx, SKStore.IID(1)).value,
+        ctx.unsafeGetEagerDir(ref.output.dirName).created,
+      )
+    });
+    T.expectEq(val2, 50);
+    T.expectEq(created2, created1);
+
+    // Transition Some("double") -> Some("triple"): builds once, swaps `out` in
+    // place (preserving `created1`) and tears down `double_only`!
+    store.transaction((tx, h) ~>
+      tx.set(h.mode, SKStore.UnitID::singleton, SKStore.StringFile("triple"))
+    );
+    T.expectEq(readNamedCounter(counterSlot), 2);
+    (val3, created3, extraGone) = store.read((ctx, h) -> {
+      ref = h.panel.unsafeGet(ctx, SKStore.UnitID::singleton);
+      (
+        ref.output.unsafeGet(ctx, SKStore.IID(1)).value,
+        ctx.unsafeGetEagerDir(ref.output.dirName).created,
+        ctx.unsafeMaybeGetDir(extraDir1).isNone(),
+      )
+    });
+    T.expectEq(val3, 75);
+    T.expectEq(created3, created1);
+    T.expectTrue(extraGone);
+
+    // Transition Some("triple") -> None: tears down sub-graph & notifies feed!
+    tBefore = store.getTick();
+    outDirName = store.read((ctx, h) ->
+      h.panel.unsafeGet(ctx, SKStore.UnitID::singleton).output.dirName
+    );
+    store.transaction((tx, h) ~> tx.setRemove(h.enabled, SKStore.IID(1)));
+    T.expectEq(readNamedCounter(counterSlot), 2);
+    (panelGone, outGone, feedDeltaCount) = store.read((ctx, h) -> {
+      pg = h.panel.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).isNone();
+      og = ctx.unsafeMaybeGetDir(outDirName).isNone();
+      fd = h.panelFeed.changesAfter(ctx, tBefore) match {
+      | SKStore.FeedDelta(ks, _) -> ks.size()
+      | SKStore.FeedReset _ -> -1
+      };
+      (pg, og, fd)
+    });
+    T.expectTrue(panelGone);
+    T.expectTrue(outGone);
+    T.expectEq(feedDeltaCount, 1)
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(counterSlot);
+    throw exn
+  };
+  SKStore.removeNamedContext(counterSlot)
+}
+
+@test
+fun testMapGraphInlineReactiveRetentionAndObservableTeardown(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  counterSlot = "test_mapgraph_retention_counter";
+  SKStore.registerNamedContext(counterSlot, SKStore.Context::create{});
+
+  try {
+    store = SKStore.Store::openFun{
+      build => g ~> {
+        data = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          g.dir("data"),
+          Array[(SKStore.IID(0), SKStore.IntFile(10))],
+        );
+        tabs = g.input(
+          SKStore.SID::keyType,
+          DynTabSpecFile::type,
+          g.dir("tabs"),
+        );
+        activeTab = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          g.dir("active_tab"),
+        );
+        tabGraphs = g.mapGraph(
+          DynTabRef::type,
+          g.dir("tab_graphs"),
+          tabs,
+          (subG, _tabId, spec) ~> {
+            if (spec.shouldThrow) {
+              throw DynTestError("tab build failure")
+            };
+            bumpNamedCounter(counterSlot, 1);
+            factor = spec.factor;
+            out = subG.map(
+              data,
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              subG.dir("out"),
+              (_r, w, k, vs) ~>
+                w.set(k, SKStore.IntFile(vs.assertUnique().value * factor))
+              ,
+            );
+            DynTabRef(out, subG.scopeName())
+          },
+        );
+        tabFeed = g.feed(tabGraphs);
+        activeValue = g.map(
+          activeTab,
+          SKStore.UnitID::keyType,
+          SKStore.IntFile::type,
+          g.dir("active_val"),
+          (r, w, k, vs) ~> {
+            tabKey = SKStore.SID(vs.assertUnique().value);
+            r.maybeGet(tabGraphs, tabKey).each(tabRef -> {
+              r.maybeGet(tabRef.output, SKStore.IID(0)).each(v -> w.set(k, v))
+            })
+          },
+        );
+        DynTabsHandles{data, tabs, activeTab, tabGraphs, tabFeed, activeValue}
+      },
+    };
+
+    // Add 3 tabs including case-colliding ("TabA" vs "taba") and slash ("a/b").
+    store.transaction((tx, h) ~> {
+      tx.set(h.tabs, SKStore.SID("TabA"), DynTabSpecFile(2));
+      tx.set(h.tabs, SKStore.SID("taba"), DynTabSpecFile(3));
+      tx.set(h.tabs, SKStore.SID("a/b"), DynTabSpecFile(4));
+      tx.set(h.activeTab, SKStore.UnitID::singleton, SKStore.StringFile("TabA"))
+    });
+    T.expectEq(readNamedCounter(counterSlot), 3);
+    T.expectEq(
+      store.read((ctx, h) ->
+        h.activeValue.unsafeGet(ctx, SKStore.UnitID::singleton).value
+      ),
+      20,
+    );
+
+    // Switching activeTab between already-retained tabs does ZERO topology work.
+    store.run((tx, h) ~>
+      tx.set(h.activeTab, SKStore.UnitID::singleton, SKStore.StringFile("taba"))
+    );
+    T.expectEq(readNamedCounter(counterSlot), 3);
+    T.expectEq(
+      store.read((ctx, h) ->
+        h.activeValue.unsafeGet(ctx, SKStore.UnitID::singleton).value
+      ),
+      30,
+    );
+
+    store.run((tx, h) ~>
+      tx.set(h.activeTab, SKStore.UnitID::singleton, SKStore.StringFile("a/b"))
+    );
+    T.expectEq(readNamedCounter(counterSlot), 3);
+    T.expectEq(
+      store.read((ctx, h) ->
+        h.activeValue.unsafeGet(ctx, SKStore.UnitID::singleton).value
+      ),
+      40,
+    );
+
+    // Updating a single tab's spec only rebuilds THAT tab (swapping in place)
+    // and never touches sibling tabs.
+    createdA = store.read((ctx, h) ->
+      ctx.unsafeGetEagerDir(
+        h.tabGraphs.unsafeGet(ctx, SKStore.SID("TabA")).output.dirName,
+      ).created
+    );
+    store.run((tx, h) ~>
+      tx.set(h.tabs, SKStore.SID("TabA"), DynTabSpecFile(5))
+    );
+    T.expectEq(readNamedCounter(counterSlot), 4);
+    (valA, createdA2) = store.read((ctx, h) -> {
+      ref = h.tabGraphs.unsafeGet(ctx, SKStore.SID("TabA"));
+      (
+        ref.output.unsafeGet(ctx, SKStore.IID(0)).value,
+        ctx.unsafeGetEagerDir(ref.output.dirName).created,
+      )
+    });
+    T.expectEq(valA, 50);
+    T.expectEq(createdA2, createdA);
+
+    // Evicting "a/b" tears down its sub-graph and is observable via tabFeed!
+    tEvict = store.getTick();
+    evictedOutDir = store.read((ctx, h) ->
+      h.tabGraphs.unsafeGet(ctx, SKStore.SID("a/b")).output.dirName
+    );
+    store.run((tx, h) ~> tx.remove(h.tabs, SKStore.SID("a/b")));
+    (evictedGone, activeGone, feedRemoved) = store.read((ctx, h) -> {
+      eg = ctx.unsafeMaybeGetDir(evictedOutDir).isNone();
+      ag = h.activeValue
+        .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
+        .isNone();
+      fr = h.tabFeed.changesAfter(ctx, tEvict) match {
+      | SKStore.FeedDelta(ks, _) -> ks.contains(SKStore.SID("a/b"))
+      | SKStore.FeedReset _ -> false
+      };
+      (eg, ag, fr)
+    });
+    T.expectTrue(evictedGone);
+    T.expectTrue(activeGone);
+    T.expectTrue(feedRemoved);
+
+    // Atomic rollback if a tab's `build` throws during transaction.
+    failed = false;
+    try {
+      store.transaction((tx, h) ~> {
+        tx.set(h.tabs, SKStore.SID("bad"), DynTabSpecFile(1, true))
+      })
+    } catch {
+    | DynTestError _ -> !failed = true
+    | exn -> throw exn
+    };
+    T.expectTrue(failed);
+    T.expectTrue(
+      store.read((ctx, h) ->
+        h.tabGraphs.unsafeMaybeGet(ctx, SKStore.SID("bad")).isNone()
+      ),
+    );
+    T.expectEq(
+      store.read((ctx, h) ->
+        h.tabGraphs
+          .unsafeGet(ctx, SKStore.SID("TabA"))
+          .output.unsafeGet(ctx, SKStore.IID(0)).value
+      ),
+      50,
+    )
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(counterSlot);
+    throw exn
+  };
+  SKStore.removeNamedContext(counterSlot)
+}
+
+@test
+fun testDynamicGraphRecursiveNestingAndLeakFreeTeardown(): void {
+  store = SKStore.Store::open{builder => DynNestedBuilder(true)};
+  store.transaction((tx, h) ~> {
+    tx.set(h.data, SKStore.IID(1), SKStore.IntFile(10));
+    tx.set(h.innerMode, SKStore.UnitID::singleton, SKStore.StringFile("v1"));
+    tx.set(h.outerTabs, SKStore.SID("t1"), DynTabSpecFile(2));
+    tx.set(h.outerTabs, SKStore.SID("t2"), DynTabSpecFile(3))
+  });
+
+  // Verify nested inner buildGraph outputs for both outer tabs.
+  (
+    t1Val,
+    t1OutDir,
+    t1InnerOutDir,
+    t1Scope,
+    t2OutDir,
+    t2InnerOutDir,
+  ) = store.read((ctx, h) -> {
+    tg = h.tabGraphs.fromSome();
+    ref1 = tg.unsafeGet(ctx, SKStore.SID("t1"));
+    inner1 = ref1.innerRef.fromSome().unsafeGet(ctx, SKStore.UnitID::singleton);
+    ref2 = tg.unsafeGet(ctx, SKStore.SID("t2"));
+    inner2 = ref2.innerRef.fromSome().unsafeGet(ctx, SKStore.UnitID::singleton);
+    (
+      inner1.output.unsafeGet(ctx, SKStore.IID(1)).value,
+      ref1.output.dirName,
+      inner1.output.dirName,
+      ref1.scopeDir,
+      ref2.output.dirName,
+      inner2.output.dirName,
+    )
+  });
+  T.expectEq(t1Val, 21);
+
+  // Removing outer tab "t1" must recursively tear down its inner buildGraph
+  // dirs, feeds, and GraphScope globals without affecting "t2".
+  store.run((tx, h) ~> tx.remove(h.outerTabs, SKStore.SID("t1")));
+  (t1DirsGone, t1ScopeGone, t2StillAlive) = store.read((ctx, _) ->
+    (
+      ctx.unsafeMaybeGetDir(t1OutDir).isNone() &&
+        ctx.unsafeMaybeGetDir(t1InnerOutDir).isNone() &&
+        ctx
+          .maybeGetFeedDir(SKStore.FeedDir::feedNameForTarget(t1OutDir))
+          .isNone() &&
+        ctx
+          .maybeGetFeedDir(SKStore.FeedDir::feedNameForTarget(t1InnerOutDir))
+          .isNone(),
+      !SKStore.GraphScope::hasScope(ctx, t1Scope),
+      ctx.unsafeMaybeGetDir(t2OutDir).isSome() &&
+        ctx.unsafeMaybeGetDir(t2InnerOutDir).isSome(),
+    )
+  );
+  T.expectTrue(t1DirsGone);
+  T.expectTrue(t1ScopeGone);
+  T.expectTrue(t2StillAlive);
+
+  // Reconciling the outer Store to omit the entire `mapGraph` must tear down
+  // all remaining nested scopes ("t2"), dirs, feeds, and globals cleanly!
+  _ = store.reconcile(DynNestedBuilder(false));
+  allGone = store.read((ctx, _) ->
+    ctx.unsafeMaybeGetDir(t2OutDir).isNone() &&
+      ctx.unsafeMaybeGetDir(t2InnerOutDir).isNone() &&
+      ctx
+        .maybeGetFeedDir(SKStore.FeedDir::feedNameForTarget(t2OutDir))
+        .isNone() &&
+      ctx
+        .maybeGetFeedDir(SKStore.FeedDir::feedNameForTarget(t2InnerOutDir))
+        .isNone()
+  );
+  T.expectTrue(allGone)
+}
+
+@test
+fun testBuildGraphChildContextIsolationProfileAndMount(): void {
+  store = SKStore.Store::openFun{
+    profile => SKStore.SpeedFirst(),
+    build => g ~> {
+      mode = g.input(
+        SKStore.UnitID::keyType,
+        SKStore.IntFile::type,
+        g.dir("mode"),
+      );
+      panel = g.buildGraph(
+        DynChildRef::type,
+        g.dir("child_panel"),
+        r ~>
+          r.maybeGet(mode, SKStore.UnitID::singleton).map(f ->
+            SKStore.IID(f.value)
+          ),
+        (childG, specKey) ~> {
+          factor = specKey.value;
+          src = childG.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            childG.dir("src"),
+            Array[(SKStore.IID(1), SKStore.IntFile(10))],
+          );
+          out = childG.map(
+            src,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            childG.dir("out"),
+            (_r, w, k, vs) ~>
+              w.set(k, SKStore.IntFile(vs.assertUnique().value * factor))
+            ,
+          ){storage => Some(SKStore.DSPersisted())};
+          feed = childG.feed(out);
+          DynChildRef(out.dirName, feed.dirName, factor)
+        },
+        SKStore.ChildContext{profile => Some(SKStore.MemoryFirst())},
+      );
+      panelFeed = g.feed(panel);
+      DynChildBuildHandles{mode, panel, panelFeed}
+    },
+  };
+
+  // Start empty (None).
+  ctxDir = SKStore.GraphContext::singleChildContext(
+    store.handles().panel.dirName,
+  );
+  T.expectTrue(
+    store.read((ctx, _) ->
+      ctxDir.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).isNone()
+    ),
+  );
+
+  // None -> Some(2): child Context is created with independent MemoryFirst
+  // profile while parent keeps SpeedFirst.
+  store.run((tx, h) ~>
+    tx.set(h.mode, SKStore.UnitID::singleton, SKStore.IntFile(2))
+  );
+  (childProfile, val1, childCreated1) = store.read((ctx, h) -> {
+    ref = h.panel.unsafeGet(ctx, SKStore.UnitID::singleton);
+    childCtx = ctxDir.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).fromSome();
+    dir = childCtx.unsafeGetEagerDir(ref.summaryDir);
+    (
+      childCtx.getProfile(),
+      SKStore.IntFile::type(dir.getArrayRaw(SKStore.IID(1))[0]).value,
+      dir.created,
+    )
+  });
+  T.expectEq(store.getProfile(), SKStore.SpeedFirst());
+  T.expectEq(childProfile, SKStore.MemoryFirst());
+  T.expectEq(val1, 20);
+
+  // Some(2) -> Some(4): reconciles inside the existing child Context
+  // (preserving child's input rows & created tick).
+  store.run((tx, h) ~>
+    tx.set(h.mode, SKStore.UnitID::singleton, SKStore.IntFile(4))
+  );
+  (val2, childCreated2) = store.read((ctx, h) -> {
+    ref = h.panel.unsafeGet(ctx, SKStore.UnitID::singleton);
+    childCtx = ctxDir.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).fromSome();
+    dir = childCtx.unsafeGetEagerDir(ref.summaryDir);
+    (
+      SKStore.IntFile::type(dir.getArrayRaw(SKStore.IID(1))[0]).value,
+      dir.created,
+    )
+  });
+  T.expectEq(val2, 40);
+  T.expectEq(childCreated2, childCreated1);
+
+  // Some(4) -> None: O(1) child Context teardown!
+  store.run((tx, h) ~> tx.remove(h.mode, SKStore.UnitID::singleton));
+  T.expectTrue(
+    store.read((ctx, h) ->
+      h.panel.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).isNone() &&
+        ctxDir.unsafeMaybeGet(ctx, SKStore.UnitID::singleton).isNone()
+    ),
+  )
+}
+
+@test
+fun testMapGraphChildContextMultiKeyAndMapFeeds(): void {
+  childFeedName = SKStore.DirName::create("/doc_out_feed/");
+  store = SKStore.Store::openFun{
+    build => g ~> {
+      docs = g.input(SKStore.SID::keyType, DynTabSpecFile::type, g.dir("docs"));
+      docGraphs = g.mapGraph(
+        DynChildRef::type,
+        g.dir("doc_graphs"),
+        docs,
+        (childG, _docId, spec) ~> {
+          factor = spec.factor;
+          src = childG.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            childG.dir("src"),
+            Array[(SKStore.IID(0), SKStore.IntFile(10))],
+          );
+          out = childG.map(
+            src,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            childG.dir("out"),
+            (_r, w, k, vs) ~>
+              w.set(k, SKStore.IntFile(vs.assertUnique().value * factor))
+            ,
+          ){storage => Some(SKStore.DSPersisted())};
+          feed = childG.feed(out, Some(childFeedName));
+          DynChildRef(out.dirName, feed.dirName, factor)
+        },
+        SKStore.ChildContext{profile => Some(SKStore.Balanced())},
+      );
+      docFeed = g.feed(docGraphs);
+      ctxDir = SKStore.GraphContext::childContexts(
+        docGraphs.dirName,
+        SKStore.SID::keyType,
+      );
+      aggregated = g.mapChildFeeds(
+        ctxDir,
+        g.dir("aggregated"),
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        childFeedName,
+        (_r, w, docId, childSnap, feedOpt) ~> {
+          feedOpt.each(fd -> {
+            fd.target.each(targetDir -> {
+              v = SKStore.IntFile::type(
+                childSnap
+                  .unsafeGetEagerDir(targetDir)
+                  .getArrayRaw(SKStore.IID(0))[0],
+              );
+              w.set(docId, v)
+            })
+          })
+        },
+      );
+      DynChildMapHandles{docs, docGraphs, docFeed, aggregated}
+    },
+  };
+
+  store.transaction((tx, h) ~> {
+    tx.set(h.docs, SKStore.SID("doc-1"), DynTabSpecFile(3));
+    tx.set(h.docs, SKStore.SID("doc-2"), DynTabSpecFile(7))
+  });
+  (a1, a2) = store.read((ctx, h) ->
+    (
+      h.aggregated.unsafeGet(ctx, SKStore.SID("doc-1")).value,
+      h.aggregated.unsafeGet(ctx, SKStore.SID("doc-2")).value,
+    )
+  );
+  T.expectEq(a1, 30);
+  T.expectEq(a2, 70);
+
+  // Update doc-1 and remove doc-2: aggregated updates cleanly & docFeed sees delta.
+  t1 = store.getTick();
+  store.transaction((tx, h) ~> {
+    tx.set(h.docs, SKStore.SID("doc-1"), DynTabSpecFile(9));
+    tx.remove(h.docs, SKStore.SID("doc-2"))
+  });
+  (a1Next, a2Gone, deltaSize) = store.read((ctx, h) -> {
+    v1 = h.aggregated.unsafeGet(ctx, SKStore.SID("doc-1")).value;
+    v2g = h.aggregated.unsafeMaybeGet(ctx, SKStore.SID("doc-2")).isNone();
+    ds = h.docFeed.changesAfter(ctx, t1) match {
+    | SKStore.FeedDelta(ks, _) -> ks.size()
+    | SKStore.FeedReset _ -> -1
+    };
+    (v1, v2g, ds)
+  });
+  T.expectEq(a1Next, 90);
+  T.expectTrue(a2Gone);
+  T.expectEq(deltaSize, 2)
+}
+
+module end;

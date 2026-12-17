@@ -357,42 +357,42 @@ fun graph(
   pure: SKStore.EHandle<SKStore.SID, ReactiveCSE.PureFile>,
   layouts: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveLayout.LayoutFile>,
 ): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
-  enabled = config.map(
+  enabled = config.mapPure(
     SKStore.IID::keyType,
     EscapeConfig::type,
     context,
     ReactiveModel.dirName("escape", "enabled"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       c = values.first.value;
       writer.set(key, EscapeConfig(c.optLevel > 0, c.isWasm()))
     },
   );
-  taggedClasses = layouts.map(
+  taggedClasses = layouts.mapPure(
     ReactiveModel.ClassKey::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("escape", "taggedClasses"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       if (values.first.value.taggedInt.isSome()) {
         writer.set(key, SKStore.IntFile(1))
       }
     },
   );
-  functions.map(
+  functions.mapPure(
     ReactiveModel.InstanceKey::keyType,
     IR.FunctionFile::type,
     context,
     ReactiveModel.dirName("escape", "functions"),
-    (context, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       f = values.first.value;
-      cfg = enabled.get(context, SKStore.IID(0));
+      cfg = r.get(enabled, SKStore.IID(0));
       out = if (cfg.optStackAlloc) {
         reused = ReactiveCSE.eliminate(f, id ->
-          pure.maybeGet(context, SKStore.SID(id.toString())).isSome()
+          r.maybeGet(pure, SKStore.SID(id.toString())).isSome()
         );
         stackAllocate(reused, cfg.wasmLocalGC, cls ->
-          taggedClasses
-            .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
+          r
+            .maybeGet(taggedClasses, ReactiveModel.ClassKey::create(cls.typ))
             .isSome()
         )
       } else {

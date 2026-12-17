@@ -465,7 +465,7 @@ private fun computeChunkBodyHash(c: T.Chunk): Int {
 // subclass of that base can change the `vslot` node's hash).
 @gc
 private fun buildCodeSccGraph(
-  context: mutable SKStore.Context,
+  reader: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, CodeSccGraphFile>,
   keptClosure: SKStore.EHandle<LinkKeepKey, KeptChunkFile>,
 ): void {
@@ -473,7 +473,7 @@ private fun buildCodeSccGraph(
   vslotImplSets = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
   roots = mutable Vector<String>[];
 
-  for ((_, files) in keptClosure.items(context)) {
+  for ((_, files) in reader.items(keptClosure)) {
     for (f in files) {
       for (sym in f.defines) chunkBySym.set(sym, f);
       for ((slotKey, implSym) in f.virtualImpls) {
@@ -1643,7 +1643,7 @@ fun sourceFileOfUnit(unitName: String): String {
 }
 
 private fun effectiveFunctionUnit(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   c: T.Chunk,
   fallbackKey: String,
   eligibleFiles: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
@@ -1656,19 +1656,17 @@ private fun effectiveFunctionUnit(
   // Fast path for files whose total IR is below `kSoloUnitThresholdBytes`:
   // neither solo promotion nor sharding can apply, avoiding per-function
   // `chunkRootName` / `rootIsSolo` / `fileShardCount` work and SKStore edges.
-  if (eligibleFiles.maybeGet(context, SKStore.SID(c.unit)).isNone()) {
+  if (r.maybeGet(eligibleFiles, SKStore.SID(c.unit)).isNone()) {
     return c.unit
   };
   rName = chunkRootName(c, fallbackKey);
   if (
-    rootIsSolo
-      .maybeGet(context, SKStore.SID(rootGroupKey(c.unit, rName)))
-      .isSome()
+    r.maybeGet(rootIsSolo, SKStore.SID(rootGroupKey(c.unit, rName))).isSome()
   ) {
     return assignFunctionUnit(c.unit, rName, 1, true)
   };
-  shardCount = fileShardCount
-    .maybeGet(context, SKStore.SID(c.unit))
+  shardCount = r
+    .maybeGet(fileShardCount, SKStore.SID(c.unit))
     .map(f -> f.value)
     .default(1);
   assignFunctionUnit(c.unit, rName, shardCount, false)
@@ -1679,13 +1677,13 @@ fun linksOf(
   eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
   fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
   rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
-): SKStore.TMapFun<SKStore.Key, SKStore.File, ChunkKey, ChunkLinks> {
-  (context, writer, key, values) ~> {
+): SKStore.PureMapFun<SKStore.Key, SKStore.File, ChunkKey, ChunkLinks> {
+  (r, writer, key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
     ck = chunkKey(key);
     unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
     | (Some(ef), Some(fsc), Some(ris)) ->
-      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+      effectiveFunctionUnit(r, c, key.toString(), ef, fsc, ris)
     | _ -> c.unit
     };
     writer.set(
@@ -1712,13 +1710,13 @@ fun byUnitOf(
   eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
   fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
   rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
-): SKStore.TMapFun<SKStore.Key, SKStore.File, SKStore.SID, UnitChunkFile> {
-  (context, writer, key, values) ~> {
+): SKStore.PureMapFun<SKStore.Key, SKStore.File, SKStore.SID, UnitChunkFile> {
+  (r, writer, key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
     ck = chunkKey(key);
     unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
     | (Some(ef), Some(fsc), Some(ris)) ->
-      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+      effectiveFunctionUnit(r, c, key.toString(), ef, fsc, ris)
     | _ -> c.unit
     };
     writer.set(SKStore.SID(unit), UnitChunkFile(ck, c))
@@ -1742,12 +1740,12 @@ fun graph(
   // Coarse per-file total IR bytes (one row per source file) -> sparse gate of
   // files that can possibly contain a solo root (>= 500 KB) or shard (>= 2 MB).
   // Files below `kSoloUnitThresholdBytes` cut off here with zero per-root rows.
-  totalFileBytes = functionChunks.mapReduce(
+  totalFileBytes = functionChunks.mapPureReduce(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("link", "totalFileBytes"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       c = values.first.value;
       if (c.unit != "" && !c.unit.startsWith(kClassesUnitPrefix)) {
         writer.set(SKStore.SID(c.unit), SKStore.IntFile(chunkBodyBytes(c)))
@@ -1755,12 +1753,12 @@ fun graph(
     },
     SKStore.sumReducer(),
   );
-  eligibleFiles = totalFileBytes.map(
+  eligibleFiles = totalFileBytes.mapPure(
     SKStore.SID::keyType,
     SKStore.VoidFile::type,
     context,
     ReactiveModel.dirName("link", "eligibleFiles"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       if (values.first.value >= kSoloUnitThresholdBytes) {
         writer.set(key, SKStore.VoidFile())
       }
@@ -1768,17 +1766,17 @@ fun graph(
   );
   // Per-root-declaration IR bytes (only for eligible >= 500 KB files) -> sparse
   // solo unit promotion set.
-  rootGroupBytes = functionChunks.mapReduce(
+  rootGroupBytes = functionChunks.mapPureReduce(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("link", "rootGroupBytes"),
-    (ctx, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       c = values.first.value;
       if (
         c.unit != "" &&
         !c.unit.startsWith(kClassesUnitPrefix) &&
-        eligibleFiles.maybeGet(ctx, SKStore.SID(c.unit)).isSome()
+        r.maybeGet(eligibleFiles, SKStore.SID(c.unit)).isSome()
       ) {
         rName = chunkRootName(c, key.toString());
         writer.set(
@@ -1789,12 +1787,12 @@ fun graph(
     },
     SKStore.sumReducer(),
   );
-  rootIsSolo = rootGroupBytes.map(
+  rootIsSolo = rootGroupBytes.mapPure(
     SKStore.SID::keyType,
     SKStore.VoidFile::type,
     context,
     ReactiveModel.dirName("link", "rootIsSolo"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       if (values.first.value >= kSoloUnitThresholdBytes) {
         writer.set(key, SKStore.VoidFile())
       }
@@ -1803,12 +1801,12 @@ fun graph(
   // Per-file non-solo IR bytes (excludes solo-promoted roots so one giant solo
   // function never forces tiny sibling functions into multiple shards) -> sparse
   // shard count (only files with K > 1 emit a row).
-  fileBytes = rootGroupBytes.mapReduce(
+  fileBytes = rootGroupBytes.mapPureReduce(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("link", "fileBytes"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       bytes = values.first.value;
       if (bytes < kSoloUnitThresholdBytes) {
         srcUnit = key.value.splitFirst("\n").i0;
@@ -1817,12 +1815,12 @@ fun graph(
     },
     SKStore.sumReducer(),
   );
-  fileShardCount = fileBytes.map(
+  fileShardCount = fileBytes.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("link", "fileShardCount"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       k = chooseShardCount(values.first.value);
       if (k > 1) {
         writer.set(key, SKStore.IntFile(k))
@@ -1830,7 +1828,7 @@ fun graph(
     },
   );
 
-  links = SKStore.EHandle::multiMap(
+  links = SKStore.EHandle::multiMapPure(
     ChunkKey::keyType,
     ChunkLinks::type,
     context,
@@ -1854,39 +1852,41 @@ fun graph(
     ],
     ReactiveModel.dirName("link", "links"),
   );
-  // Index every chunk by each symbol it defines (1-to-1 reactive map).
-  // When a chunk's body changes without changing its defines/refs, its
-  // `links` row is unchanged, so `bySymbol` and `keptClosure` never fire.
-  bySymbol = links.map(
-    SKStore.SID::keyType,
-    ChunkLinks::type,
-    context,
-    ReactiveModel.dirName("link", "bySymbol"),
-    (_context, writer, _key, values) ~> {
+  // Single pure fan-out indexing every chunk by symbol (`bySymbol`) and
+  // extracting reachability root chunks (`rootSymbols`) in one pass.
+  // `exportSymbols` stays separate so `--one-shot` `releaseAfter(bySymbol, ...)`
+  // never drops Wasm exports before `emitAndLink` reads them.
+  (bySymbol, rootSymbols) = mapToDirs(links, context, out -> {
+    bySymSlot = out.add(
+      SKStore.SID::keyType,
+      ChunkLinks::type,
+      ReactiveModel.dirName("link", "bySymbol"),
+    );
+    rootSlot = out.add(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      ReactiveModel.dirName("link", "rootSymbols"),
+    );
+    out.map((_r, w, _key, values) ~> {
       c = values.first;
-      for (s in c.defines) writer.set(SKStore.SID(s), c)
-    },
-  );
-  // Reachability root chunks (exports, disasm targets, non-trivial const inits).
-  rootSymbols = links.map(
-    SKStore.SID::keyType,
-    SKStore.StringFile::type,
-    context,
-    ReactiveModel.dirName("link", "rootSymbols"),
-    (_context, writer, _key, values) ~> {
-      c = values.first;
+      for (s in c.defines) w.set(bySymSlot, SKStore.SID(s), c);
       if (c.root && !c.defines.isEmpty()) {
-        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+        w.set(
+          rootSlot,
+          SKStore.SID(c.defines[0]),
+          SKStore.StringFile(c.defines[0]),
+        )
       }
-    },
-  );
+    });
+    (bySymSlot.handle, rootSlot.handle)
+  });
   // Explicitly exported symbols only (passed via `-export=` to `wasm-ld`).
-  exportSymbols = links.map(
+  exportSymbols = links.mapPure(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
     context,
     ReactiveModel.dirName("link", "exportSymbols"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       c = values.first;
       if (c.wasmExport && !c.defines.isEmpty()) {
         writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
@@ -1959,61 +1959,63 @@ fun graph(
     None(),
     256 * 1024 * 1024,
   );
-  // Group kept chunks by unit (O(Δ) per added/removed chunk: only affected
-  // unit rows dirty, so `texts` reassembles only the touched unit!).
-  keptByUnit = keptClosure.map(
-    SKStore.SID::keyType,
-    UnitKeptItem::type,
+  // Single 3-output pure fan-out from `keptClosure`: groups kept chunks by unit,
+  // collects kept constant initializers, and extracts runtime type catalog
+  // entries in one pass instead of 3 sibling scans.
+  (keptByUnit, keptConstInits, keptTypeCatalog) = mapToDirs(
+    keptClosure,
     context,
-    ReactiveModel.dirName("link", "kept"),
-    (_context, writer, _key, values) ~> {
-      f = values.first;
-      writer.set(SKStore.SID(f.unit), UnitKeptItem(f.defines, f.constInits))
-    },
-  );
-  // Constant initializers of kept chunks (sorted by key; only read by the
-  // support unit `""`).
-  keptConstInits = keptClosure.map(
-    SKStore.SID::keyType,
-    SKStore.StringFile::type,
-    context,
-    ReactiveModel.dirName("link", "constInits"),
-    (_context, writer, _key, values) ~> {
-      for (name in values.first.constInits) {
-        writer.set(SKStore.SID(name), SKStore.StringFile(name))
-      }
-    },
-  );
-  // Runtime type catalog entries of kept concrete class chunks (sorted by
-  // vtable symbol; only read by the support unit `""`).
-  keptTypeCatalog = keptClosure.map(
-    SKStore.SID::keyType,
-    TypeCatalogEntryFile::type,
-    context,
-    ReactiveModel.dirName("link", "typeCatalog"),
-    (_context, writer, _key, values) ~> {
-      values.first.typeCatalog match {
-      | Some(e) -> writer.set(SKStore.SID(e.vtableSym), TypeCatalogEntryFile(e))
-      | None() -> void
-      }
+    out -> {
+      keptSlot = out.add(
+        SKStore.SID::keyType,
+        UnitKeptItem::type,
+        ReactiveModel.dirName("link", "kept"),
+      );
+      constSlot = out.add(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "constInits"),
+      );
+      catSlot = out.add(
+        SKStore.SID::keyType,
+        TypeCatalogEntryFile::type,
+        ReactiveModel.dirName("link", "typeCatalog"),
+      );
+      out.map((_r, w, _key, values) ~> {
+        f = values.first;
+        w.set(
+          keptSlot,
+          SKStore.SID(f.unit),
+          UnitKeptItem(f.defines, f.constInits),
+        );
+        for (name in f.constInits) {
+          w.set(constSlot, SKStore.SID(name), SKStore.StringFile(name))
+        };
+        f.typeCatalog match {
+        | Some(e) ->
+          w.set(catSlot, SKStore.SID(e.vtableSym), TypeCatalogEntryFile(e))
+        | None() -> void
+        }
+      });
+      (keptSlot.handle, constSlot.handle, catSlot.handle)
     },
   );
   // Per-symbol body hash for incremental SCC transitive_code_hash (separate
   // from `links`/`keptClosure` so body edits never re-trigger reachability or
   // Tarjan SCC decomposition).
-  bodyHashOf: SKStore.TMapFun<
+  bodyHashOf: SKStore.PureMapFun<
     SKStore.Key,
     SKStore.File,
     SKStore.SID,
     SKStore.IntFile,
-  > = (_context, writer, _key, values) ~> {
+  > = (_r, writer, _key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
     if (!c.defines.isEmpty()) {
       bh = SKStore.IntFile(computeChunkBodyHash(c));
       for (sym in c.defines) writer.set(SKStore.SID(sym), bh)
     }
   };
-  codeBodyHashBySym = SKStore.EHandle::multiMap(
+  codeBodyHashBySym = SKStore.EHandle::multiMapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
@@ -2026,19 +2028,19 @@ fun graph(
   // Per-symbol ordered outgoing references (separate from `links`/
   // `keptClosure` so permuting calls in a body never triggers an O(N) rebuild
   // of `codeSccGraph`).
-  codeEdgesOf: SKStore.TMapFun<
+  codeEdgesOf: SKStore.PureMapFun<
     SKStore.Key,
     SKStore.File,
     SKStore.SID,
     CodeEdgesFile,
-  > = (_context, writer, _key, values) ~> {
+  > = (_r, writer, _key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
     if (!c.defines.isEmpty()) {
       ef = CodeEdgesFile(c.orderedRefs);
       for (sym in c.defines) writer.set(SKStore.SID(sym), ef)
     }
   };
-  codeEdgesBySym = SKStore.EHandle::multiMap(
+  codeEdgesBySym = SKStore.EHandle::multiMapPure(
     SKStore.SID::keyType,
     CodeEdgesFile::type,
     context,
@@ -2053,14 +2055,12 @@ fun graph(
   keptClosureRev = SKStore.FixpointDir::revisionHandle(
     ReactiveModel.dirName("link", "kept-closure"),
   );
-  codeSccGraph = keptClosureRev.map(
+  codeSccGraph = keptClosureRev.mapPure(
     SKStore.SID::keyType,
     CodeSccGraphFile::castFile,
     context,
     ReactiveModel.dirName("link", "codeSccGraph"),
-    (context, writer, _key, _values) ~>
-      buildCodeSccGraph(context, writer, keptClosure)
-    ,
+    (r, writer, _key, _values) ~> buildCodeSccGraph(r, writer, keptClosure),
   );
   // Lazy per-SCC transitive_code_hash cache: body edits invalidate only the
   // O(|dirty|) SCCs on the reverse call path to affected closures/storage
@@ -2083,7 +2083,7 @@ fun graph(
       ]
     ,
   );
-  byUnit = SKStore.EHandle::multiMap(
+  byUnit = SKStore.EHandle::multiMapPure(
     SKStore.SID::keyType,
     UnitChunkFile::type,
     context,
@@ -2178,6 +2178,14 @@ fun graph(
           notes,
         ),
       ]
+    }),
+    None(),
+    false,
+    Some((key, values) ~> {
+      // Solo-promoted units hold >= 500 KB of LLVM IR in a single root group;
+      // dispatch them alongside the largest multi-chunk units first (LPT).
+      base = if (key.value.contains(kUnitSoloMarker)) 100000 else 0;
+      base + values.size()
     }),
   );
   Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)

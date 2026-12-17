@@ -299,14 +299,14 @@ fun parallelMapLargeAndBorrowedOutputs(retainWorkerArenas: Bool): void {
       if (context.getGlobal("PARALLEL_LARGE_SYNC").isNone()) {
         context.replaceFromSaved(captured);
         context.setGlobal("PARALLEL_LARGE_SYNC", SKStore.IntFile(1));
-        SKStore.CContinue(None())
+        SKStore.CContinue()
       } else {
         for (i in Range(0, 4)) {
           value = output.get(context, SKStore.IID(i));
           invariant(value.data[1099999].value == i);
           invariant(value.borrowed[199].value == 199);
         };
-        SKStore.CStop(None())
+        SKStore.CStop()
       }
     } catch {
     | exn ->
@@ -538,12 +538,12 @@ fun testParallelMapRetainedAcrossPhaseSynchronization(): void {
           context.update();
         };
       };
-      if (stage == 3) SKStore.CStop(None()) else {
+      if (stage == 3) SKStore.CStop() else {
         context.setGlobal(
           "PARALLEL_RETAINED_STAGE",
           SKStore.IntFile(stage + 1),
         );
-        SKStore.CContinue(None())
+        SKStore.CContinue()
       }
     } catch {
     | exn ->
@@ -983,6 +983,382 @@ fun testParallelMapNestedExceptionRollback(): void {
     child = outer.unsafeMaybeGet(parentCtx, SKStore.IID(o)).fromSome();
     invariant(outHandle.unsafeGet(child, SKStore.IID(5)).value == 5 + o)
   }
+}
+
+@test
+fun testParallelMapWeightLptBatchingAndReplayOrder(): void {
+  context = SKStore.Context::mcreate{};
+  // 300 keys (> 256 batch size). Place heavy items at high key IDs (295..299
+  // and 150..154) and a negative weight on key 0 to exercise cross-batch LPT
+  // placement, ascending replay order within each batch, and signed weights.
+  source = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("lpt-source"),
+    Array::fillBy(300, i -> {
+      w = if (i >= 295) {
+        10000 + i
+      } else if (i >= 150 && i < 155) {
+        5000 + i
+      } else if (i == 0) {
+        -100
+      } else {
+        i % 7
+      };
+      (SKStore.IID(i), SKStore.IntFile(w))
+    }),
+  );
+  logKey = "LPT_PREPARE_LOG";
+  output = source.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    parallelName("lpt-output"),
+    (_, writer, key, values) ~>
+      writer.set(key, SKStore.IntFile(values[0].value * 2)),
+    None(),
+    4,
+    _ ~> true,
+    None(),
+    Some((ctx, key, values) ~> {
+      prev = ctx
+        .getGlobal(logKey)
+        .map(f -> SKStore.StringFile::type(f).value)
+        .default("");
+      next = if (prev == "") `${key.value}` else `${prev},${key.value}`;
+      ctx.setGlobal(logKey, SKStore.StringFile(next));
+      values
+    }),
+    None(),
+    false,
+    Some((_, values) ~> values[0].value),
+  );
+  for (i in Range(0, 300)) {
+    expected =
+      (if (i >= 295) {
+        10000 + i
+      } else if (i >= 150 && i < 155) {
+        5000 + i
+      } else if (i == 0) {
+        -100
+      } else {
+        i % 7
+      }) * 2;
+    invariant(output.get(context, SKStore.IID(i)).value == expected)
+  };
+  logged = SKStore.StringFile::type(context.getGlobal(logKey).fromSome())
+    .value.split(",")
+    .map(s -> s.toInt());
+  invariant(logged.size() == 300);
+  // Batch 1 (first 256 prepared keys) must include all heavy keys (295..299,
+  // 150..154) and exclude the negative-weight key 0 (which lands in Batch 2).
+  batch1 = logged.slice(0, 256);
+  batch2 = logged.slice(256, 300);
+  for (k in Array[150, 151, 152, 153, 154, 295, 296, 297, 298, 299]) {
+    invariant(batch1.contains(k))
+  };
+  invariant(batch2.contains(0));
+  // Within each batch, `prepare` must still execute in ascending key order.
+  for (i in Range(1, batch1.size())) {
+    invariant(batch1[i - 1] < batch1[i])
+  };
+  for (i in Range(1, batch2.size())) {
+    invariant(batch2[i - 1] < batch2[i])
+  };
+
+  // Incremental update spanning > 256 dirty keys + deletions: promote key 0 to
+  // heaviest and delete key 299. Use values strictly distinct from cold build
+  // (`100 + (i % 5)`) so every key is genuinely dirty (no write-equality cutoff).
+  context.setGlobal(logKey, SKStore.StringFile(""));
+  for (i in Range(0, 299)) {
+    newW = if (i == 0) 999999 else if (i == 1) -500 else 100 + (i % 5);
+    source.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(newW)])
+  };
+  source.writeArray(context, SKStore.IID(299), Array[]);
+  context.update();
+  invariant(output.getArray(context, SKStore.IID(299)).isEmpty());
+  invariant(output.get(context, SKStore.IID(0)).value == 1999998);
+  invariant(output.get(context, SKStore.IID(1)).value == -1000);
+  incLogged = SKStore.StringFile::type(context.getGlobal(logKey).fromSome())
+    .value.split(",")
+    .map(s -> s.toInt());
+  // Deleted key 299 has empty values (weight Int::min, sorted below all live
+  // keys into Batch 2 and skipped by Handle.prepare); the 299 live dirty keys
+  // split 256 + 43. Key 0 (heaviest) is in Batch 1, key 1 (lightest) in Batch 2.
+  invariant(incLogged.size() == 299);
+  incBatch1 = incLogged.slice(0, 256);
+  incBatch2 = incLogged.slice(256, 299);
+  invariant(incBatch1.contains(0));
+  invariant(incBatch2.contains(1));
+  for (i in Range(1, incBatch1.size())) {
+    invariant(incBatch1[i - 1] < incBatch1[i])
+  };
+  for (i in Range(1, incBatch2.size())) {
+    invariant(incBatch2[i - 1] < incBatch2[i])
+  }
+}
+
+@test
+fun testParallelMapWeightOrderAndDeterministicError(): void {
+  context = SKStore.Context::mcreate{};
+  source = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("lpt-order-source"),
+    Array::fillBy(300, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  // All keys write to the same output key IID(0) with reverse weights and
+  // mixed serial/parallel selection: output order must match ascending keys.
+  output = source.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    parallelName("lpt-order-output"),
+    (_, writer, _, values) ~> writer.set(SKStore.IID(0), values[0]),
+    None(),
+    4,
+    key ~> key.value % 2 == 1,
+    Some((_, writer, _, values) ~> writer.set(SKStore.IID(0), values.first)),
+    None(),
+    None(),
+    false,
+    Some((key, _) ~> key.value * 10),
+  );
+  invariant(
+    output.getArray(context, SKStore.IID(0)).map(v -> v.value) ==
+      Array::fillBy(300, i -> i),
+  );
+  source.writeArray(context, SKStore.IID(299), Array[SKStore.IntFile(2990)]);
+  source.writeArray(context, SKStore.IID(3), Array[]);
+  context.update();
+  expected = Range(0, 300).filter(i -> i != 3)
+    .map(i -> if (i == 299) 2990 else i)
+    .collect(Array);
+  invariant(
+    output.getArray(context, SKStore.IID(0)).map(v -> v.value) == expected,
+  );
+
+  // Deterministic lowest-key exception propagation within a weighted batch:
+  // key 5 (weight 1) and key 200 (weight 10000) both throw; key 5 must win.
+  errCtx = SKStore.Context::mcreate{};
+  errSrc = errCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("lpt-err-source"),
+    Array::fillBy(210, i ->
+      (SKStore.IID(i), SKStore.IntFile(if (i == 200) 10000 else 1))
+    ),
+  );
+  caughtKey = -1;
+  try {
+    _ = errSrc.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      errCtx,
+      parallelName("lpt-err-output"),
+      (_, writer, key, values) ~> {
+        if (key.value == 5 || key.value == 200) {
+          throw ParallelTestFailure(key.value)
+        };
+        writer.set(key, values[0])
+      },
+      None(),
+      4,
+      _ ~> true,
+      None(),
+      None(),
+      None(),
+      false,
+      Some((_, values) ~> values[0].value),
+    )
+  } catch {
+  | ParallelTestFailure(k) -> !caughtKey = k
+  | exn -> throw exn
+  };
+  invariant(caughtKey == 5)
+}
+
+@test
+fun testParallelMapWeightExtremeBoundsAndInterBatchException(): void {
+  // 1. Extreme weights (Int::min, negative, Int::max) + deleted rows:
+  // deleted rows get weight Int::min so they never sort ahead of live rows
+  // with negative weights, and Int::max/Int::min compare without overflow.
+  ctx = SKStore.Context::mcreate{};
+  logKey = "parallel-lpt-extreme-log";
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("lpt-extreme-src"),
+    Array::fillBy(260, i ->
+      (
+        SKStore.IID(i),
+        SKStore.IntFile(
+          if (i == 0) Int::max else if (i == 1) Int::min + 1 else -10,
+        ),
+      )
+    ),
+  );
+  _ = src.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    parallelName("lpt-extreme-out"),
+    (_, writer, key, values) ~> writer.set(key, values[0]),
+    None(),
+    4,
+    _ ~> true,
+    None(),
+    Some((context, key, values) ~> {
+      prev = context
+        .getGlobal(logKey)
+        .map(f -> SKStore.StringFile::type(f).value)
+        .default("");
+      next = if (prev.isEmpty()) `${key.value}` else `${prev},${key.value}`;
+      context.setGlobal(logKey, SKStore.StringFile(next));
+      values
+    }),
+    None(),
+    false,
+    Some((_, values) ~> values[0].value),
+  );
+  logged = SKStore.StringFile::type(ctx.getGlobal(logKey).fromSome())
+    .value.split(",")
+    .map(s -> s.toInt());
+  invariant(logged.size() == 260);
+  // Key 0 (Int::max) must be in Batch 1; key 1 (Int::min + 1) must be in Batch 2.
+  invariant(logged.slice(0, 256).contains(0));
+  invariant(logged.slice(256, 260).contains(1));
+
+  // 2. Inter-batch (> 256 keys) exception contract: Batch 1 runs in LPT order,
+  // so a heavy throwing key in Batch 1 aborts before a light throwing key in Batch 2.
+  errCtx = SKStore.Context::mcreate{};
+  errSrc = errCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("lpt-interbatch-err-src"),
+    Array::fillBy(300, i ->
+      (
+        SKStore.IID(i),
+        SKStore.IntFile(if (i == 280) 10000 else if (i == 5) -100 else 10),
+      )
+    ),
+  );
+  caughtKey = -1;
+  try {
+    _ = errSrc.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      errCtx,
+      parallelName("lpt-interbatch-err-out"),
+      (_, writer, key, values) ~> {
+        if (key.value == 5 || key.value == 280) {
+          throw ParallelTestFailure(key.value)
+        };
+        writer.set(key, values[0])
+      },
+      None(),
+      4,
+      _ ~> true,
+      None(),
+      None(),
+      None(),
+      false,
+      Some((_, values) ~> values[0].value),
+    )
+  } catch {
+  | ParallelTestFailure(k) -> !caughtKey = k
+  | exn -> throw exn
+  };
+  // Key 280 is in Batch 1 (weight 10000), key 5 is in Batch 2 (weight -100).
+  invariant(caughtKey == 280)
+}
+
+@test
+fun testParallelMapMixedWeightedAndUnweightedParentMaps(): void {
+  // When a single child directory has BOTH a weighted ParallelMapper and an
+  // unweighted ParallelMapper from the same parent, the unweighted mapper must
+  // still run prepareRow in ascending key order (not the weighted mapper's order).
+  ctx = SKStore.Context::mcreate{};
+  parentName = parallelName("lpt-mixed-parent");
+  childName = parallelName("lpt-mixed-child");
+  unweightedLogKey = "parallel-lpt-mixed-unweighted-log";
+
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parentName,
+    Array::fillBy(20, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  // Two parallel mappers targeting the same child directory via genMultiMapReduce:
+  // mapper A is weighted (reverse order: higher key = heavier),
+  // mapper B is unweighted (must still prepare in ascending key order).
+  weightedMapper = SKStore.ParallelMapper(
+    (_, writer, key, values) ~> {
+      k = SKStore.IID::keyType(key);
+      if (!values.isEmpty()) {
+        writer.set(SKStore.IID(k.value), values[0])
+      }
+    },
+    4,
+    _ ~> true,
+    None(),
+    None(),
+    None(),
+    false,
+    Some((key, _) ~> SKStore.IID::keyType(key).value * 100),
+  );
+  unweightedMapper = SKStore.ParallelMapper(
+    (_, writer, key, values) ~> {
+      k = SKStore.IID::keyType(key);
+      if (!values.isEmpty()) {
+        writer.set(SKStore.IID(1000 + k.value), values[0])
+      }
+    },
+    4,
+    _ ~> true,
+    None(),
+    Some((context, key, values) ~> {
+      k = SKStore.IID::keyType(key);
+      prev = context
+        .getGlobal(unweightedLogKey)
+        .map(f -> SKStore.StringFile::type(f).value)
+        .default("");
+      next = if (prev.isEmpty()) `${k.value}` else `${prev},${k.value}`;
+      context.setGlobal(unweightedLogKey, SKStore.StringFile(next));
+      values
+    }),
+    None(),
+    false,
+    None(),
+  );
+  SKStore.TEagerDir::applyManyFor(
+    ctx,
+    SKStore.FixedSingle::create(
+      mutable Vector[
+        (
+          parentName,
+          Array[
+            SKStore.Parent(weightedMapper, None(), None()),
+            SKStore.Parent(unweightedMapper, None(), None()),
+          ],
+        ),
+      ],
+    ),
+    childName,
+  );
+  // Trigger incremental update across all 20 keys (exercises EagerDir.sk update path).
+  ctx.setGlobal(unweightedLogKey, SKStore.StringFile(""));
+  for (i in Range(0, 20)) {
+    src.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i + 100)])
+  };
+  ctx.update();
+
+  unweightedLogged = SKStore.StringFile::type(
+    ctx.getGlobal(unweightedLogKey).fromSome(),
+  )
+    .value.split(",")
+    .map(s -> s.toInt());
+  invariant(unweightedLogged.toArray() == Array::fillBy(20, i -> i))
 }
 
 module end;

@@ -266,12 +266,12 @@ class OrderFile(value: Map<Symbol, Int>) extends SKStore.File
 
 // Coordinate readers depend on individual anchors, not every declaration in a
 // file. Adding an unrelated symbol must not revalidate all optimizer readers.
-private class AnchorKey(
+class AnchorKey(
   file: FileCache.InputSource,
   symbol: Symbol,
 ) extends SKStore.Key
-private class AnchorFile(value: Position) extends SKStore.File
-private const anchors: SKStore.EHandle<AnchorKey, AnchorFile> = SKStore.EHandle(
+class AnchorFile(value: Position) extends SKStore.File
+const anchors: SKStore.EHandle<AnchorKey, AnchorFile> = SKStore.EHandle(
   AnchorKey::keyType,
   AnchorFile::type,
   SKStore.DirName::create("/sourcePositionAnchors/"),
@@ -324,12 +324,18 @@ fun populate(
   context: mutable SKStore.Context,
   parsed: SKStore.EHandle<FileCache.InputSource, SkipParse.DefsFile>,
 ): void {
-  _ = parsed.map(
-    FileCache.InputSource::keyType,
-    SymbolsFile::type,
-    context,
-    dir.dirName,
-    (_context, writer, key, values) ~> {
+  _ = mapToDirs(parsed, context, out -> {
+    symsSlot = out.add(
+      FileCache.InputSource::keyType,
+      SymbolsFile::type,
+      dir.dirName,
+    );
+    anchorsSlot = out.add(
+      AnchorKey::keyType,
+      AnchorFile::type,
+      anchors.dirName,
+    );
+    out.map((_r, w, key, values) ~> {
       symbols = values.first.symbols;
       order = symbols
         .items()
@@ -337,20 +343,13 @@ fun populate(
         .sortedBy(entry ~> (entry.i1, entry.i0))
         .mapWithIndex((i, entry) -> (entry.i0, i))
         .collect(Map);
-      writer.set(key, SymbolsFile(symbols, order))
-    },
-  );
-  _ = dir.map(
-    AnchorKey::keyType,
-    AnchorFile::type,
-    context,
-    anchors.dirName,
-    (_context, writer, file, values) ~> {
-      for ((symbol, position) in values.first.value.items()) {
-        writer.set(AnchorKey(file, symbol), AnchorFile(position))
+      w.set(symsSlot, key, SymbolsFile(symbols, order));
+      for ((symbol, position) in symbols.items()) {
+        w.set(anchorsSlot, AnchorKey(key, symbol), AnchorFile(position))
       }
-    },
-  );
+    });
+    (symsSlot.handle, anchorsSlot.handle)
+  })
 }
 
 class Table{files: Map<FileCache.InputSource, Map<Symbol, Position>> = Map[]} {
@@ -372,6 +371,21 @@ class Table{files: Map<FileCache.InputSource, Map<Symbol, Position>> = Map[]} {
         names
           .map(name ->
             (name, anchors.getArray(context, AnchorKey(file, name))[0].value)
+          )
+          .collect(Map)
+      ),
+    }
+  }
+
+  static fun readSymbolsPure(
+    r: mutable SKStore.ReadContext,
+    symbols: Map<FileCache.InputSource, UnorderedSet<Symbol>>,
+  ): Table {
+    Table{
+      files => symbols.map((file, names) ->
+        names
+          .map(name ->
+            (name, r.getArray(anchors, AnchorKey(file, name))[0].value)
           )
           .collect(Map)
       ),

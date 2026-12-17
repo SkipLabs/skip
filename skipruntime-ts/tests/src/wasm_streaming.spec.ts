@@ -1,0 +1,289 @@
+import { expect } from "earl";
+import { SkipError } from "@skipruntime/core";
+import {
+  BaseEnvironment,
+  loadWasmStreaming,
+  run,
+  type Environment,
+  type ToWasmManager,
+} from "@skip-wasm/std";
+
+function encodeSection(id: number, payload: number[]): number[] {
+  return [id, payload.length, ...payload];
+}
+
+function encodeString(s: string): number[] {
+  const bytes = Array.from(new TextEncoder().encode(s));
+  return [bytes.length, ...bytes];
+}
+
+function makeMinimalSkipWasm(): Uint8Array {
+  const typeSection = encodeSection(1, [
+    2,
+    0x60,
+    0x00,
+    0x00, // type 0: () -> ()
+    0x60,
+    0x01,
+    0x7f,
+    0x00, // type 1: (i32) -> ()
+  ]);
+  const funcSection = encodeSection(3, [3, 1, 0, 0]);
+  const memSection = encodeSection(5, [1, 0x00, 1]);
+  const globalSection = encodeSection(6, [1, 0x7f, 0x00, 0x41, 0x00, 0x0b]);
+  const exportSection = encodeSection(7, [
+    5,
+    ...encodeString("memory"),
+    0x02,
+    0,
+    ...encodeString("__heap_base"),
+    0x03,
+    0,
+    ...encodeString("SKIP_skstore_init"),
+    0x00,
+    0,
+    ...encodeString("SKIP_initializeSkip"),
+    0x00,
+    1,
+    ...encodeString("SKIP_skstore_end_of_init"),
+    0x00,
+    2,
+  ]);
+  const emptyBody = [2, 0, 0x0b];
+  const codeSection = encodeSection(10, [
+    3,
+    ...emptyBody,
+    ...emptyBody,
+    ...emptyBody,
+  ]);
+  return new Uint8Array([
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...typeSection,
+    ...funcSection,
+    ...memSection,
+    ...globalSection,
+    ...exportSection,
+    ...codeSection,
+  ]);
+}
+
+const MINIMAL_WASM = makeMinimalSkipWasm();
+
+function makeWasmResponse(
+  bytes: Uint8Array,
+  contentType = "application/wasm",
+): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": contentType },
+  });
+}
+
+class StubEnv extends BaseEnvironment {
+  readonly target = "browser" as const;
+  fetchCalls = 0;
+  fetchResponseCalls = 0;
+
+  name(): string {
+    return "stub";
+  }
+
+  fetch(): Promise<ArrayBuffer> {
+    this.fetchCalls++;
+    return Promise.resolve(MINIMAL_WASM.slice().buffer);
+  }
+
+  fetchResponse(): Promise<Response> {
+    this.fetchResponseCalls++;
+    return Promise.resolve(makeWasmResponse(MINIMAL_WASM));
+  }
+}
+
+describe("loadWasmStreaming and run", () => {
+  it("does not re-instantiate or re-run finishWasmInit when link.complete throws", async () => {
+    let completeCalls = 0;
+    const manager: ToWasmManager = {
+      prepare: () => ({
+        complete: () => {
+          completeCalls++;
+          throw new SkipError("init boom");
+        },
+      }),
+    };
+
+    const res = makeWasmResponse(MINIMAL_WASM);
+    let caught: unknown;
+    try {
+      await loadWasmStreaming(Promise.resolve(res), [manager], new StubEnv());
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeA(SkipError);
+    expect((caught as Error).message).toEqual("init boom");
+    expect(completeCalls).toEqual(1);
+  });
+
+  it("cancels the cloned fallback body on streaming compile success", async () => {
+    const res = makeWasmResponse(MINIMAL_WASM);
+    const origClone = res.clone.bind(res);
+    let cancelled = false;
+    res.clone = () => {
+      const cloned = origClone();
+      const body = cloned.body;
+      if (body) {
+        const origCancel = body.cancel.bind(body);
+        body.cancel = (...args: Parameters<typeof body.cancel>) => {
+          cancelled = true;
+          return origCancel(...args);
+        };
+      }
+      return cloned;
+    };
+
+    let completeCalls = 0;
+    const manager: ToWasmManager = {
+      prepare: () => ({
+        complete: () => {
+          completeCalls++;
+        },
+      }),
+    };
+
+    await loadWasmStreaming(Promise.resolve(res), [manager], new StubEnv());
+    expect(completeCalls).toEqual(1);
+    expect(cancelled).toEqual(true);
+  });
+
+  it("cancels cloned fallback body and does not re-compile on WebAssembly.CompileError", async () => {
+    const res = makeWasmResponse(new Uint8Array([0, 1, 2, 3]));
+    const origClone = res.clone.bind(res);
+    let cancelled = false;
+    let fallbackRead = false;
+    res.clone = () => {
+      const cloned = origClone();
+      const body = cloned.body;
+      if (body) {
+        const origCancel = body.cancel.bind(body);
+        body.cancel = (...args: Parameters<typeof body.cancel>) => {
+          cancelled = true;
+          return origCancel(...args);
+        };
+      }
+      const origArrayBuffer = cloned.arrayBuffer.bind(cloned);
+      cloned.arrayBuffer = () => {
+        fallbackRead = true;
+        return origArrayBuffer();
+      };
+      return cloned;
+    };
+
+    let caught: unknown;
+    try {
+      await loadWasmStreaming(Promise.resolve(res), [], new StubEnv());
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeA(WebAssembly.CompileError);
+    expect(cancelled).toEqual(true);
+    expect(fallbackRead).toEqual(false);
+  });
+
+  it("falls back to arrayBuffer compile on non-CompileError from compileStreaming", async () => {
+    const origCompileStreaming = WebAssembly.compileStreaming;
+    WebAssembly.compileStreaming = () =>
+      Promise.reject(new TypeError("streaming disabled"));
+    try {
+      let completeCalls = 0;
+      const manager: ToWasmManager = {
+        prepare: () => ({
+          complete: () => {
+            completeCalls++;
+          },
+        }),
+      };
+
+      await loadWasmStreaming(
+        Promise.resolve(makeWasmResponse(MINIMAL_WASM)),
+        [manager],
+        new StubEnv(),
+      );
+      expect(completeCalls).toEqual(1);
+    } finally {
+      WebAssembly.compileStreaming = origCompileStreaming;
+    }
+  });
+
+  it("uses fetchResponse for object-literal environments defining both fetch and fetchResponse", async () => {
+    let fetchCalls = 0;
+    let fetchResponseCalls = 0;
+    const base = new StubEnv();
+    const literalEnv: Environment = {
+      shared: base.shared,
+      disableWarnings: false,
+      environment: [],
+      target: "browser",
+      name: () => "literal",
+      fs: () => base.fileSystem,
+      sys: () => base.system,
+      timestamp: base.timestamp,
+      decodeUTF8: base.decodeUTF8,
+      encodeUTF8: base.encodeUTF8,
+      base64Decode: base.base64Decode,
+      base64Encode: base.base64Encode,
+      crypto: base.crypto,
+      onException: () => {},
+      fetch: () => {
+        fetchCalls++;
+        return Promise.resolve(MINIMAL_WASM.slice().buffer);
+      },
+      fetchResponse: () => {
+        fetchResponseCalls++;
+        return Promise.resolve(makeWasmResponse(MINIMAL_WASM));
+      },
+    };
+
+    await run(
+      new URL("https://example.invalid/mod.wasm"),
+      [],
+      [],
+      () => literalEnv,
+    );
+    expect(fetchResponseCalls).toEqual(1);
+    expect(fetchCalls).toEqual(0);
+  });
+
+  it("honors an instance override of env.fetch over prototype fetchResponse", async () => {
+    let overrideFetchCalls = 0;
+    const env = new StubEnv();
+    await run(
+      new URL("https://example.invalid/mod.wasm"),
+      [],
+      [
+        (e) => {
+          e.fetch = () => {
+            overrideFetchCalls++;
+            return Promise.resolve(MINIMAL_WASM.slice().buffer);
+          };
+        },
+      ],
+      () => env,
+    );
+    expect(overrideFetchCalls).toEqual(1);
+    expect(env.fetchResponseCalls).toEqual(0);
+  });
+});

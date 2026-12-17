@@ -32,11 +32,49 @@ void SKIP_print_stack_trace() {
 void SKIP_print_last_exception_stack_trace_and_exit(void*) {
   todo("Not implemented", "SKIP_print_last_exception_stack_trace_and_exit");
 }
-void SKIP_unreachableMethodCall(void* msg, void*) {
-  todo("Unreachable method call", msg);
+static size_t sk_cstrlen(const char* s) {
+  if (s == NULL) return 0;
+  size_t len = 0;
+  while (s[len] != '\0') {
+    len++;
+  }
+  return len;
 }
-void SKIP_unreachableWithExplanation(void* explanation) {
-  todo("Unreachable", explanation);
+
+// Weak fallbacks for stage0 bootstrap binaries and standalone C runtime tests
+// that do not link Exception.sk's strong `@cpp_export` definitions.
+__attribute__((weak, noreturn)) void SKIP_throw_UnreachableMethodCall(
+    char* msg) {
+#ifdef SKIP64
+  fprintf(stderr, "Unreachable method call: %.*s\n",
+          (int)SKIP_String_byteSize(msg), msg);
+#else
+  (void)msg;
+#endif
+  SKIP_throw_cruntime(ERROR_TODO);
+}
+
+__attribute__((weak, noreturn)) void SKIP_throw_UnreachableWithExplanation(
+    char* why) {
+#ifdef SKIP64
+  fprintf(stderr, "Unreachable: %.*s\n", (int)SKIP_String_byteSize(why), why);
+#else
+  (void)why;
+#endif
+  SKIP_throw_cruntime(ERROR_TODO);
+}
+
+__attribute__((noreturn)) void SKIP_unreachableMethodCall(const char* msg,
+                                                          void* obj) {
+  (void)obj;
+  const char* s = msg != NULL ? msg : "";
+  SKIP_throw_UnreachableMethodCall(sk_string_create(s, sk_cstrlen(s)));
+}
+
+__attribute__((noreturn)) void SKIP_unreachableWithExplanation(
+    const char* explanation) {
+  const char* s = explanation != NULL ? explanation : "";
+  SKIP_throw_UnreachableWithExplanation(sk_string_create(s, sk_cstrlen(s)));
 }
 
 void SKIP_Obstack_vectorUnsafeSet(char** arr, char* x) {
@@ -56,6 +94,33 @@ void SKIP_contexts_init(Contexts obj) {
   sk_global_unlock();
 }
 
+uint32_t SKIP_contexts_ensure_init(Contexts obj, uint32_t sync) {
+  sk_global_lock();
+  Contexts existing = SKIP_contexts_get_unsafe();
+  uint32_t initialized = 0;
+  if (existing == NULL) {
+    Contexts contexts = SKIP_intern_shared(obj);
+    sk_commit(contexts, sync);
+    initialized = 1;
+  } else {
+    sk_free_root(existing);
+  }
+  sk_global_unlock();
+  return initialized;
+}
+
+void SKIP_contexts_init_if_missing(Contexts obj) {
+  sk_global_lock();
+  Contexts existing = SKIP_contexts_get_unsafe();
+  if (existing == NULL) {
+    Contexts contexts = SKIP_intern_shared(obj);
+    sk_contexts_set_unsafe(contexts);
+  } else {
+    sk_free_root(existing);
+  }
+  sk_global_unlock();
+}
+
 void SKIP_contexts_replace_unsafe(Contexts new_contexts, uint32_t sync) {
   Contexts contexts = SKIP_contexts_get_unsafe();
   sk_commit(SKIP_intern_shared(new_contexts), sync);
@@ -72,6 +137,13 @@ void SKIP_unsafe_contexts_incr_ref_count(Contexts obj) {
 void SKIP_unsafe_free(Contexts contexts) {
   sk_global_lock();
   sk_free_root(contexts);
+  sk_global_unlock();
+}
+
+void SKIP_unsafe_free_two(Contexts a, Contexts b) {
+  sk_global_lock();
+  sk_free_root(a);
+  sk_free_root(b);
   sk_global_unlock();
 }
 
@@ -121,58 +193,18 @@ void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame) {
   }
 }
 
-Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
-                                 Context delta, char* synchronizer, char* lockF,
-                                 Fork fork, char** out_rtmp) {
-#ifdef SKIP32
-  union {
-    sk_gc_frame_t hdr;
-    struct {
-      sk_gc_frame_t* prev;
-      uint32_t count;
-      uint32_t reserved;
-      void* roots[6];
-    } body;
-  } gcf;
-  gcf.body.roots[0] = old_contexts;
-  gcf.body.roots[1] = delta;
-  gcf.body.roots[2] = synchronizer;
-  gcf.body.roots[3] = lockF;
-  gcf.body.roots[4] = fork;
-  gcf.body.roots[5] = NULL;
-  sk_runtime_gc_push_frame(&gcf.hdr, 6);
-#endif
+Contexts SKIP_context_commit_no_lock(Contexts old_contexts,
+                                     Contexts resolved_contexts,
+                                     uint32_t sync) {
   Contexts contexts = SKIP_contexts_get_unsafe();
   if (contexts == NULL) {
-#ifdef SKIP32
-    sk_runtime_gc_pop_frame(&gcf.hdr);
-#endif
 #ifdef SKIP64
-    fprintf(stderr, "Internal error: you forgot to initialize the context");
+    fprintf(stderr, "Internal error: you forgot to initialize the context\n");
 #endif
     SKIP_throw_cruntime(ERROR_CONTEXT_NOT_INITIALIZED);
   }
-  Context root = SKIP_get_fork_context(contexts, fork);
-#ifdef SKIP32
-  gcf.body.roots[5] = root;
-#endif
-  Context old_root = SKIP_get_fork_context(old_contexts, fork);
-
-  if (root == delta || old_root == delta) {
-#ifdef SKIP32
-    sk_runtime_gc_pop_frame(&gcf.hdr);
-#endif
-// INVALID use of sync, the root should be different
-#ifdef SKIP64
-    fprintf(stderr, "Internal error: tried to sync with the same context");
-#endif
-    SKIP_throw_cruntime(ERROR_SYNC_SAME_CONTEXT);
-  }
-  *out_rtmp = SKIP_resolve_context(txTime, root, delta, synchronizer, lockF);
-#ifdef SKIP32
-  sk_runtime_gc_pop_frame(&gcf.hdr);
-#endif
-  return contexts;
+  return sk_context_sync_commit(contexts, old_contexts, resolved_contexts,
+                                sync);
 }
 
 Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,

@@ -1427,7 +1427,8 @@ static void sk_gc_mark_region_escape(uint32_t owner_rid, uint32_t vrid) {
   }
 }
 
-void SKIP_gc_write_barrier_slow(void* owner, void* val) {
+__attribute__((noinline)) void SKIP_gc_write_barrier_slow(void* owner,
+                                                          void* val) {
   if (__builtin_expect(!sk_gc_is_active() || owner == NULL || val == NULL ||
                            sk_is_tagged_int(owner) || sk_is_tagged_int(val),
                        0)) {
@@ -4035,14 +4036,14 @@ static void sk_gc_collect_major_internal(void) {
   sk_gc_in_collect = 1;
 }
 
-void SKIP_gc_collect_minor(void) {
+__attribute__((noinline)) void SKIP_gc_collect_minor(void) {
   if (sk_gc_in_collect || !g_gc_heap.initialized) return;
   sk_gc_in_collect = 1;
   sk_gc_collect_minor_internal();
   sk_gc_in_collect = 0;
 }
 
-void SKIP_gc_collect(void) {
+__attribute__((noinline)) void SKIP_gc_collect(void) {
   if (sk_gc_in_collect || !g_gc_heap.initialized) return;
   sk_gc_in_collect = 1;
   sk_gc_collect_major_internal();
@@ -4263,11 +4264,11 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   return sk_gc_alloc_slow_ex(alloc_sz, kind, 0);
 }
 
-char* SKIP_gc_alloc_scan_slow(size_t alloc_sz) {
+__attribute__((noinline)) char* SKIP_gc_alloc_scan_slow(size_t alloc_sz) {
   return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_SCAN);
 }
 
-char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
+__attribute__((noinline)) char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
   return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_NOSCAN);
 }
 

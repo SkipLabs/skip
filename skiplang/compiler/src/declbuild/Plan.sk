@@ -68,6 +68,11 @@ class CTranslationUnit(
   generatedIncludeOwners: Map<String, String> = Map[],
   linkArgs: Array<String> = Array[],
   dependsOnExtern: Array<String> = Array[],
+  picDefines: Array<String> = Array[],
+  nonPicDefines: Array<String> = Array[],
+  nonPicFlags: Array<String> = Array[],
+  preLto: Bool = false,
+  emitBitcode: ?String = None(),
 ) uses Equality
 
 class LlvmTranslationUnit(
@@ -362,11 +367,16 @@ fun parse(source: String, planPath: String): Plan {
           "compiler",
           "flags",
           "defines",
+          "pic-defines",
+          "non-pic-defines",
+          "non-pic-flags",
           "include-dirs",
           "own-include-dirs",
           "generated-include-owners",
           "link-args",
           "depends-on-extern",
+          "pre-lto",
+          "emit-bitcode",
         ],
         ctx,
       );
@@ -401,6 +411,9 @@ fun parse(source: String, planPath: String): Plan {
       for (dir => owner in strMap(t, "generated-include-owners", ctx)) {
         genOwners.set(resolvePath(baseDir, dir), owner)
       };
+      preLto = optBool(t, "pre-lto", ctx);
+      emitBitcode = optString(t, "emit-bitcode", ctx).map(s -> s.trim());
+      validateEmitBitcode(emitBitcode, preLto, ctx);
       cUnits.push(
         CTranslationUnit(
           modName,
@@ -415,11 +428,17 @@ fun parse(source: String, planPath: String): Plan {
           genOwners.chill(),
           strArray(t, "link-args", ctx),
           strArray(t, "depends-on-extern", ctx),
+          strArray(t, "pic-defines", ctx),
+          strArray(t, "non-pic-defines", ctx),
+          strArray(t, "non-pic-flags", ctx),
+          preLto,
+          emitBitcode,
         ),
       )
     })
   | Some(_) -> throw Error(`${planPath}: 'c' must be an array of tables`)
   };
+  validateUniqueEmitBitcodes(cUnits.toArray());
 
   llvmUnits = mutable Vector<LlvmTranslationUnit>[];
   seenLlvmUnits = mutable UnorderedSet<String>[];
@@ -733,6 +752,26 @@ fun fromModules(
     if (desc.env.gitCommitHash) {
       envMap.set("GIT_COMMIT_HASH", detectGitCommitHash(desc.baseDir))
     };
+    if (desc.env.srcHash) {
+      hashInputs = mutable Vector<(String, String)>[];
+      normBase = Path.normalize(Path.resolve(desc.baseDir));
+      addSrcHashInput = (absPath: String) -> {
+        normAbs = Path.normalize(Path.resolve(absPath));
+        rel = Path.relativeTo{path => normAbs, base => normBase};
+        hashInputs.push((rel, normAbs))
+      };
+      addSrcHashInput(desc.descriptorPath);
+      for (sf in skipFiles) addSrcHashInput(sf);
+      hashInputs.sortBy(x ~> x.i0);
+      srcDigest = XXH3.hash128String("skc-src-hash");
+      for ((rel, absP) in hashInputs) {
+        !srcDigest = XXH3.combine128(
+          srcDigest,
+          XXH3.hash128String(`${rel}=${BuildManifest.hashFileOnDisk(absP)}`),
+        )
+      };
+      envMap.set("SKC_SRC_HASH", srcDigest.toStringHex().take(8))
+    };
     modules.push(
       ModuleEntry(
         desc.name,
@@ -763,6 +802,21 @@ fun fromModules(
       };
       (pkgCflags, pkgLibs) = resolvePkgConfig(unit.pkgConfig, targetTriple);
       unitFlags = expanded.flags.concat(pkgCflags);
+      unitDefines = if (release) {
+        expanded.defines.concat(unit.releaseDefines)
+      } else {
+        expanded.defines
+      };
+      unitNonPicFlags = if (unit.nonPicFlags.isEmpty()) {
+        Array[]
+      } else {
+        profiles.expandFlagGroups(unit.name, unit.nonPicFlags)
+      };
+      validateEmitBitcode(
+        unit.emitBitcode,
+        unit.preLto,
+        `C unit '${unit.name}' (${desc.name})`,
+      );
       unitLinks = expanded.linkArgs.concat(pkgLibs);
       cFiles = BuildGraph.expandPatternsOnDisk(
         desc.baseDir,
@@ -778,11 +832,17 @@ fun fromModules(
             srcPath,
             expanded.compiler,
             unitFlags,
-            expanded.defines,
+            unitDefines,
             expanded.includeDirs,
             ownIncludeDirs,
             rm.generatedIncludeOwners,
             unitLinks,
+            Array[],
+            unit.picDefines,
+            unit.nonPicDefines,
+            unitNonPicFlags,
+            unit.preLto,
+            unit.emitBitcode,
           ),
         )
       }
@@ -848,6 +908,7 @@ fun fromModules(
     }
   };
 
+  validateUniqueEmitBitcodes(cUnits.toArray());
   Plan(
     modules.toArray(),
     Array[],
@@ -855,6 +916,50 @@ fun fromModules(
     resources.toArray(),
     llvmUnits.toArray(),
   )
+}
+
+fun validateEmitBitcode(emitBitcode: ?String, preLto: Bool, ctx: String): void {
+  emitBitcode.each(bc -> {
+    trimmed = bc.trim();
+    if (
+      trimmed.isEmpty() ||
+      trimmed.endsWith("/") ||
+      Path.normalize(trimmed) == "."
+    ) {
+      throw Error(`${ctx}.emit-bitcode: must be a non-empty relative file path`)
+    };
+    if (Path.isAbsolute(trimmed) || trimmed.startsWith("/")) {
+      throw Error(
+        `${ctx}.emit-bitcode: '${bc}' must be a relative path (not absolute)`,
+      )
+    };
+    if (trimmed.split("/").any(seg -> seg == "..")) {
+      throw Error(`${ctx}.emit-bitcode: '${bc}' must not contain '..'`)
+    };
+    if (!preLto) {
+      throw Error(`${ctx}.emit-bitcode: requires 'pre-lto = true'`)
+    }
+  })
+}
+
+fun validateUniqueEmitBitcodes(cUnits: Array<CTranslationUnit>): void {
+  seenBc = mutable Map<String, String>[];
+  for (u in cUnits) {
+    u.emitBitcode.each(bc -> {
+      normBc = Path.normalize(bc.trim());
+      gKey = `${u.moduleName}\0${u.unitName}`;
+      seenBc.maybeGet(normBc) match {
+      | Some(prevKey) if (prevKey != gKey) ->
+        throw Error(
+          `Duplicate emit-bitcode '${bc}' claimed by multiple C units ('${prevKey.replace(
+            "\0",
+            ":",
+          )}' and '${u.moduleName}:${u.unitName}')`,
+        )
+      | _ -> seenBc.set(normBc, gKey)
+      }
+    })
+  }
 }
 
 // Serializes a `Plan` to canonical `plan.toml` text (for upstream drivers such
@@ -922,6 +1027,15 @@ fun toToml(plan: Plan): String {
     sb.push(`compiler = ${tomlString(c.compiler)}\n`);
     if (!c.flags.isEmpty()) sb.push(`flags = ${tomlArray(c.flags)}\n`);
     if (!c.defines.isEmpty()) sb.push(`defines = ${tomlArray(c.defines)}\n`);
+    if (!c.picDefines.isEmpty()) {
+      sb.push(`pic-defines = ${tomlArray(c.picDefines)}\n`)
+    };
+    if (!c.nonPicDefines.isEmpty()) {
+      sb.push(`non-pic-defines = ${tomlArray(c.nonPicDefines)}\n`)
+    };
+    if (!c.nonPicFlags.isEmpty()) {
+      sb.push(`non-pic-flags = ${tomlArray(c.nonPicFlags)}\n`)
+    };
     if (!c.includeDirs.isEmpty()) {
       sb.push(`include-dirs = ${tomlArray(c.includeDirs)}\n`)
     };
@@ -942,6 +1056,8 @@ fun toToml(plan: Plan): String {
     if (!c.dependsOnExtern.isEmpty()) {
       sb.push(`depends-on-extern = ${tomlArray(c.dependsOnExtern)}\n`)
     };
+    if (c.preLto) sb.push("pre-lto = true\n");
+    c.emitBitcode.each(bc -> sb.push(`emit-bitcode = ${tomlString(bc)}\n`));
     sb.push("\n")
   };
   for (l in plan.llvmUnits) {

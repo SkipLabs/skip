@@ -257,6 +257,10 @@ bool isThrowMarker(const std::string& sym) {
   return symbolMatches(sym, "SKIP_throw") ||
          symbolMatches(sym, "SKIP_rethrow") ||
          symbolMatches(sym, "SKIP_throw_cruntime") ||
+         symbolMatches(sym, "SKIP_throw_UnreachableMethodCall") ||
+         symbolMatches(sym, "SKIP_throw_UnreachableWithExplanation") ||
+         symbolMatches(sym, "SKIP_unreachableMethodCall") ||
+         symbolMatches(sym, "SKIP_unreachableWithExplanation") ||
          symbolMatches(sym, "SKIP_backtrace_capture") ||
          symbolMatches(sym, "skip::stacktrace::captureRawBacktrace");
 }

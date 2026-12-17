@@ -32,6 +32,8 @@ class Build(
   static_flag_: ?Bool = None(),
   skargo_metadata_: Bool = true,
   skargo_warnings_: Bool = true,
+  pre_lto_: Bool = false,
+  emit_bitcode_: ?String = None(),
   // warnings: ?Bool = None(),
   // extra_warnings: ?Bool = None(),
 ) {
@@ -115,6 +117,14 @@ class Build(
     this with {pic_ => Some(pic)}
   }
 
+  fun pre_lto(value: Bool = true): this {
+    this with {pre_lto_ => value}
+  }
+
+  fun emit_bitcode(path: String): this {
+    this with {emit_bitcode_ => Some(path)}
+  }
+
   fun compile(output: String): void {
     this.try_compile(output) match {
     | Success _ -> void
@@ -124,10 +134,74 @@ class Build(
     }
   }
 
+  private fun get_compiler_name(): String {
+    this.compiler_ match {
+    | Some(cc) -> cc
+    | None() ->
+      envKey = if (this.cpp_) "CXX" else "CC";
+      Environ.varOpt(envKey) match {
+      | Some(raw) ->
+        trimmed = raw.trim();
+        // Only adopt CC/CXX automatically when it is a single clang binary
+        // (skip gcc or multi-word wrappers like "ccache clang" which fail on
+        // clang-only flags or direct exec).
+        if (
+          !trimmed.isEmpty() &&
+          !trimmed.contains(" ") &&
+          !trimmed.contains("\t") &&
+          Path.basename(trimmed).startsWith("clang")
+        ) {
+          trimmed
+        } else {
+          if (this.cpp_) "clang++" else "clang"
+        }
+      | None() -> if (this.cpp_) "clang++" else "clang"
+      }
+    }
+  }
+
+  private fun resolve_llvm_tool(tool: String): String {
+    cc = this.get_compiler_name();
+    base = Path.basename(cc);
+    isLlvmFamily = base.startsWith("clang") || base.startsWith("llvm-");
+    verSuffix = if (isLlvmFamily && base.contains("-")) {
+      (_, suf) = base.splitLast("-");
+      if (!suf.isEmpty() && suf.chars().all(c -> c >= '0' && c <= '9')) {
+        `-${suf}`
+      } else {
+        ""
+      }
+    } else {
+      ""
+    };
+    if (cc.contains("/")) {
+      dir = Path.dirname(cc);
+      if (!verSuffix.isEmpty()) {
+        vCand = Path.join(dir, `${tool}${verSuffix}`);
+        if (FileSystem.exists(vCand)) return vCand
+      };
+      cand = Path.join(dir, tool);
+      if (FileSystem.exists(cand)) return cand
+    };
+    if (!verSuffix.isEmpty()) {
+      vTool = `${tool}${verSuffix}`;
+      for (pdir in Environ.varOpt("PATH").default("").split(":")) {
+        if (!pdir.isEmpty() && FileSystem.exists(Path.join(pdir, vTool))) {
+          return vTool
+        }
+      }
+    };
+    tool
+  }
+
+  private fun apply_pic_flag(cmd: mutable ProcessBuilder): void {
+    this.pic_.each(pic -> if (pic) cmd.arg("-fPIC"))
+  }
+
   private fun get_ar(): Result<mutable ProcessBuilder, Error> {
     // Always use llvm-ar so archive symbol indices stay valid when objects
     // contain LLVM bitcode (e.g., wasm32 runtime or native LTO).
-    cmd = mutable ProcessBuilder("llvm-ar");
+    cmd = mutable ProcessBuilder(this.resolve_llvm_tool("llvm-ar"));
     if (this.get_target()?.contains("apple")) {
       // skc bundles these archives into .sklib files, and skc builds that
       // predate the arparser fix for BSD-format member names (such as the
@@ -174,7 +248,7 @@ class Build(
   }
 
   private fun get_compiler(): Result<mutable ProcessBuilder, Error> {
-    compiler = this.compiler_.default(if (this.cpp_) "clang++" else "clang");
+    compiler = this.get_compiler_name();
     cmd = mutable ProcessBuilder(compiler);
     opt_level = this.get_opt_level()?;
     cmd.arg(`-O${opt_level}`);
@@ -192,7 +266,7 @@ class Build(
     );
     this.std_.each(std -> cmd.arg(`-std=${std}`));
     this.flags_.each(flag -> cmd.arg(flag));
-    this.pic_.each(pic -> if (pic) cmd.arg(`-fPIC`));
+    this.apply_pic_flag(cmd);
     this.shared_flag_.each(f -> if (f) cmd.arg(`-shared`));
     this.static_flag_.each(f -> if (f) cmd.arg(`-static`));
 
@@ -201,15 +275,133 @@ class Build(
 
   private fun try_compile(output: String): Result<void, Error> {
     dst = this.get_out_dir()?;
-    objects = objects_from_files(this.files_, dst)?;
-    this.compile_objects(objects)?;
     lib_name = if (output.startsWith("lib") && output.endsWith(".a")) {
       output
     } else {
       `lib${output}.a`
     };
     out_file = Path.join(dst, lib_name);
-    this.assemble(out_file, objects)?;
+    if (this.files_.isEmpty()) {
+      return Failure(
+        Error(
+          InvalidConfig(),
+          "Cc.Build.compile() requires at least one source file",
+        ),
+      )
+    };
+    if (!this.pre_lto_ && this.emit_bitcode_.isSome()) {
+      return Failure(
+        Error(
+          InvalidConfig(),
+          "Cc.Build.emit_bitcode() requires pre_lto(true)",
+        ),
+      )
+    };
+    if (this.pre_lto_) {
+      lib_stem = lib_name.stripSuffix(".a");
+      bc_objs = bitcode_objects_from_files(this.files_, dst)?;
+      this.compile_bitcode_objects(bc_objs)?;
+      linked_bc = this.emit_bitcode_.default(Path.join(dst, `${lib_stem}.bc`));
+      linked_bc_tmp = `${linked_bc}.tmp.${Time.time_ns()}`;
+      opt_bc = Path.join(dst, `${lib_stem}.opt.bc`);
+      lto_obj = Path.join(dst, `${lib_stem}_lto.o`);
+      link_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("llvm-link"));
+      link_cmd.args(bc_objs.map(o -> o.dst));
+      link_cmd.args(Array["-o", linked_bc_tmp]);
+      this.run_cmd(link_cmd)?;
+      opt_level = this.get_opt_level()?;
+      opt_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("opt"));
+      opt_cmd.arg(`-O${opt_level}`);
+      opt_cmd.args(Array[linked_bc_tmp, "-o", opt_bc]);
+      this.run_cmd(opt_cmd, Some(linked_bc_tmp))?;
+      target = this.get_target()?;
+      is_wasm = target.startsWith("wasm");
+      cc_name = this.get_compiler_name();
+      cg = mutable ProcessBuilder(cc_name);
+      cg.arg(`-O${opt_level}`);
+      cg.arg(`--target=${target}`);
+      cg.arg("-fno-lto");
+      cg.arg("-Wno-override-module");
+      cg.arg("-Wno-unused-command-line-argument");
+      if (this.get_debug()?) cg.arg("-g3");
+      forward_next = false;
+      drop_next = false;
+      for (fl in this.flags_) {
+        if (forward_next) {
+          cg.arg(fl);
+          !forward_next = false
+        } else if (drop_next) {
+          !drop_next = false
+        } else if (fl == "-mllvm") {
+          cg.arg(fl);
+          !forward_next = true
+        } else if (
+          fl == "-I" ||
+          fl == "-D" ||
+          fl == "-U" ||
+          fl == "-isystem" ||
+          fl == "-iquote" ||
+          fl == "-include" ||
+          fl == "-imacros" ||
+          fl == "-idirafter" ||
+          fl == "-MF" ||
+          fl == "-MT" ||
+          fl == "-MQ" ||
+          fl == "-MJ" ||
+          fl == "-Xclang" ||
+          fl == "-Xpreprocessor" ||
+          fl == "-x"
+        ) {
+          !drop_next = true
+        } else if (
+          fl != "-emit-llvm" &&
+          fl != "-flto" &&
+          fl != "-E" &&
+          fl != "-S" &&
+          fl != "-fsyntax-only" &&
+          !fl.startsWith("-flto=") &&
+          !(fl.startsWith("-W") && !fl.startsWith("-Wa,")) &&
+          !fl.startsWith("-D") &&
+          !fl.startsWith("-U") &&
+          !fl.startsWith("-I") &&
+          !fl.startsWith("-M") &&
+          !fl.startsWith("-x") &&
+          !fl.startsWith("-std=")
+        ) {
+          cg.arg(fl)
+        }
+      };
+      // Apply PIC after user flags, matching `get_compiler()` precedence.
+      this.apply_pic_flag(cg);
+      if (!is_wasm) {
+        cg.args(
+          Array[
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-mllvm",
+            "-trap-unreachable",
+            "-mllvm",
+            "-no-trap-after-noreturn",
+          ],
+        )
+      };
+      cg.args(Array["-c", opt_bc, "-o", lto_obj]);
+      this.run_cmd(cg, Some(linked_bc_tmp))?;
+      this.assemble(
+        out_file,
+        Array[Object(opt_bc, lto_obj)],
+        Some(linked_bc_tmp),
+      )?;
+      // Publish linked_bc only after the archive succeeds so `.bc` and `.a`
+      // never become desynchronized on build failure.
+      mv_cmd = mutable ProcessBuilder("mv");
+      mv_cmd.args(Array["-f", "--", linked_bc_tmp, linked_bc]);
+      this.run_cmd(mv_cmd, Some(linked_bc_tmp))?
+    } else {
+      objects = objects_from_files(this.files_, dst)?;
+      this.compile_objects(objects)?;
+      this.assemble(out_file, objects)?
+    };
 
     if (this.skargo_metadata_) {
       print_string(`skargo:skc-link-lib=${out_file}`)
@@ -218,22 +410,48 @@ class Build(
     Success(void)
   }
 
-  private fun assemble(dst: String, objs: Array<Object>): Result<void, Error> {
-    // FIXME:
-    // FileSystem.remove_file(dst)
+  private fun run_cmd(
+    cmd: mutable ProcessBuilder,
+    cleanup_file: ?String = None(),
+  ): Result<void, Error> {
+    print_error(cmd.get_argv().join(" "));
+    p = cmd.run(print_raw, print_error_raw);
+    if (!p.success()) {
+      cleanup_file.each(f -> {
+        if (FileSystem.exists(f)) {
+          _ = System.subprocess(Array["rm", "-f", "--", f])
+        }
+      });
+      skipExit(2)
+    };
+    Success(void)
+  }
+
+  private fun assemble(
+    dst: String,
+    objs: Array<Object>,
+    cleanup_file: ?String = None(),
+  ): Result<void, Error> {
+    if (FileSystem.exists(dst)) {
+      _ = System.subprocess(Array["rm", "-f", "--", dst])
+    };
 
     cmd = this.get_ar()?;
     cmd.arg("crs");
     cmd.arg(dst);
     cmd.args(objs.map(o -> o.dst));
-    // TODO: Only print logs if required.
-    print_error(cmd.get_argv().join(" "));
-    // TODO: Properly handle error.
-    p = cmd.run(print_raw, print_error_raw);
-    if (!p.success()) {
-      skipExit(2)
-    };
+    this.run_cmd(cmd, cleanup_file)
+  }
 
+  private fun compile_bitcode_objects(
+    objects: Array<Object>,
+  ): Result<void, Error> {
+    for (obj in objects) {
+      cmd = this.get_compiler()?;
+      cmd.args(Array["-emit-llvm", "-c", obj.src]);
+      cmd.args(Array["-o", obj.dst]);
+      this.run_cmd(cmd)?
+    };
     Success(void)
   }
 
@@ -266,6 +484,7 @@ class Error(kind: ErrorKind, message: String) {
 base class ErrorKind {
   children =
   | EnvVarNotFound()
+  | InvalidConfig()
 }
 
 private fun objects_from_files(
@@ -276,9 +495,20 @@ private fun objects_from_files(
   for (file in files) {
     (dirname, basename) = Path.split(file);
     hash = dirname.hash().toStringHex();
-    res.push(
-      Object(file, Path.join(dst, `${hash}-${basename.splitLast(".").i0}.o`)),
-    )
+    res.push(Object(file, Path.join(dst, `${hash}-${basename}.o`)))
+  };
+  Success(res.collect(Array))
+}
+
+private fun bitcode_objects_from_files(
+  files: Array<String>,
+  dst: String,
+): Result<Array<Object>, Error> {
+  res = mutable Vector[];
+  for (file in files) {
+    (dirname, basename) = Path.split(file);
+    hash = dirname.hash().toStringHex();
+    res.push(Object(file, Path.join(dst, `${hash}-${basename}.bc`)))
   };
   Success(res.collect(Array))
 }

@@ -107,7 +107,7 @@ Key subtleties:
 | Aggregation across many sources onto one output key (count, sum, min, max, grouping) | `EHandle.mapReduce` / `EHandle::multiMapReduce` | $O(\|\text{old}\| + \|\text{new}\|)$ delta via `EReducer.update` |
 | Interval query over ordered keys (`lo <= k <= hi`) | `EHandle.map(..., rangeOpt => Some(Array[KeyRange::create(lo, hi)]))` | Writes outside range don't schedule the child arrow |
 | Reactive top-K / `LIMIT N` over ordered keys | `EHandle.filter(..., capacity, ...)` | $O(1)$ no-op if changed key > current K-th key; $O(K)$ otherwise (do NOT use without a real capacity limit) |
-| CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on a lazy bounded global thread pool with dynamic work stealing and nested parallelism up to depth 8 (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
+| CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on a lazy bounded global thread pool with 1-item dynamic work stealing, optional `weight` LPT heaviest-first ordering (preserving replay order), and nested parallelism up to depth 8 (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
 | Incremental graph reachability, bipartite joins, or monotone boolean fixpoints | `FixpointDir::create` / `FixpointDir::createWithJoinPayload` / `FixpointDir::createBool` | DRed (Delete-and-Rederive) / level-stratified incremental fixpoint: recomputes only affected subgraph on edits |
@@ -166,6 +166,13 @@ fun buildPipeline(context: mutable SKStore.Context): (
   (scores, totals, overThreshold)
 }
 ```
+
+### Pure Value-Only Mappers (`PureMapper` & `ReadContext`), `GraphBuilder`, `buildGraph`/`mapGraph`, and `ContextGraph`
+
+- **`PureMapper` & `ReadContext`** (`PureMapper.sk`, `Handle.sk`): `EHandle.mapPure*` / `multiMapPure*` restrict mappers to tracked reads via `ReadContext` and enable the `EagerDir` `pure` fast path (skipping per-row `subDirs` bookkeeping, `O(1)` teardown, and `Profile`-aware `defaultDerivedStorage`).
+- **`GraphBuilder` / `GraphContext` / `GraphScope`** (`GraphBuilder.sk`): declarative graph topology and scoped reconciliation (`O(1)` builder-equality cut-off, input preservation, `Mapper`/`LazyCompute` reuse, reverse-topological teardown, atomic rollback). Includes pure-by-default combinators: `input*`, `setInput`, `seq`, `monoidSeq`, `map*`, `multiMap*`, typed **`g.mapToDirs`** (2..N outputs via `OutputSlot<K, V>` with zero numeric suffixes), **`g.parallelMap`**, **`g.mountFeed`**, **`g.mountLazy`**, `lazy`, `memo`, `filter`, `setProject`, `dynamicSlice`, `prefixScan*`, `spatial`, `fixpoint*`, `feed`, `nestedScope`, plus reactive dynamic sub-graphs **`g.buildGraph`** and **`g.mapGraph`** (`DynamicGraph.sk`, `InlineScope()` or `ChildContext{profile}`).
+- **`Store<Handles>` & `Durability`** (`Store.sk`): separates durability (`Ephemeral()`, `InMemory()`, `Persistent(path, create, capacity)` wired to `Runtime.openPersistentHeap`), atomic transactions (`TxContext`), lock-free `read`, event loops (`run`/`runLoop`), and hot-reload (`reconcile`); legacy `SKStore.runWithGc` delegates to `Store::runRawLoop`.
+- **`ContextGraph`** (`ContextGraph.sk`): heterogeneous parallel reactive DAG of isolated `Context` stages sharing one persistent `state.db` via `Contexts.named` (or isolated in-memory). Stages declare zero-copy `StageFeedMount` / `StageLazyMount` edges and optional `ClonePolicy{sourceStage, rebaseAfterCommonEdits}` (`O(1)` `mclone()` + `rebindSource` + automatic/forced anti-divergence rebase). Ready topological waves execute concurrently on the global bounded thread pool (`parallelMapRun`, supporting nested `parallelMap` inside stages), unchanged stages skip in `O(1)`, and all dirty stages commit atomically in one `registerNamedContexts` transaction (full rollback on any stage exception).
 
 ### Field-Level Cutoff with `getArrayFilter` & Multiplicity Normalization
 
@@ -239,7 +246,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 ### Running & Updating a `Context`
 
 - **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}` and runs callback).
-- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$. Use `SKStore.runWithGcState(initCtx, initState, (ctx, state) ~> (nextState, op))` to carry ephemeral process-local frozen state across `CContinue` steps without persisting it in `context.globals`.
+- **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue() | CStop())` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$. Use `SKStore.runWithGcState(initCtx, initState, (ctx, state) ~> (nextState, op))` to carry ephemeral process-local frozen state across `CContinue` steps without persisting it in `context.globals`.
 - **Single-shot exclusive transaction**: `SKStore.runLocked` or `SKStore.runWithResult<T>` (commits on `Success`, rolls back on `Failure`).
 - **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary obstack allocations between phases.
 - **Read-only snapshot**: `SKStore.withContext(ctx -> ...)`; throwaway speculative clone: `SKStore.withForkedContext(ctx, forked ~> ...)`.

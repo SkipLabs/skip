@@ -138,40 +138,39 @@ fun testSortedCreateFromSortedDistinct(): void {
 }
 
 @test
-fun testSyncContextsReadsResultBeforeDestroyObstack(): void {
+fun testRunForkedReadsResultBeforeDestroyObstack(): void {
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})
   };
-  synchronizer = SKStore.Synchronizer(
-    (_, _, _) ~> void,
-    (_, _, _) ~> false,
-    _ ~> void,
+  dirName = SKStore.DirName::create("/test_run_forked_obstack/");
+  res = SKStore.runForked(ctx ~> {
+    // Allocate > 8 MiB inside runForked's obstack so `destroyObstack`
+    // unmaps the chunk holding temporary allocations.
+    for (i in Range(0, 200)) {
+      _ = "x".repeat(65536) + i.toString()
+    };
+    dir = ctx.mkdir(SKStore.SID::keyType, SKStore.StringFile::type, dirName);
+    dir.writeArray(ctx, SKStore.SID("k"), Array[SKStore.StringFile("ok")]);
+    ctx.update();
+    "returned_ok"
+  });
+  T.expectEq(
+    res.fromSuccess(),
+    "returned_ok",
+    "runForked must return a live result after destroyObstack",
   );
-  contexts = SKStore.gUnsafeContextsGet();
-  updated = SKStore.syncContexts(
-    contexts,
-    None(),
-    synchronizer,
-    UInt32::truncate(0),
-    icontext ~> {
-      // Allocate > 8 MiB inside syncContexts's obstack so `destroyObstack`
-      // unmaps the chunk holding the returned `ContextsWithActions` wrapper.
-      for (i in Range(0, 200)) {
-        _ = "x".repeat(65536) + i.toString()
-      };
-      ctx = icontext.mclone();
-      ctx.setGlobal("sync_contexts_key", SKStore.StringFile("ok"));
-      (ctx.clone(), None())
-    },
-  );
-  got = SKStore.StringFile::type(
-    updated.get(None()).getGlobal("sync_contexts_key").fromSome(),
-  ).value;
-  SKStore.gUnsafeFree(updated);
+  got = SKStore.runRead(ctx ~> {
+    dir = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      dirName,
+    );
+    dir.get(ctx, SKStore.SID("k")).value
+  });
   T.expectEq(
     got,
     "ok",
-    "syncContexts must return a live Contexts after destroyObstack",
+    "runForked must commit input dir state before destroyObstack",
   )
 }
 

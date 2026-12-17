@@ -20,6 +20,15 @@ open base class UPostponable extends Postponable {
 open base class FPostponable(created: Tick) extends Postponable {
   protected fun perform(context: Context): void;
 
+  // Optional unambiguous identity key (independent of creation tick) for
+  // deduplicating postponables across fork replay. Returns `None()` by default;
+  // when both `fork.postponables` and a replayed `merged.update()` produce
+  // unkeyed postponables, `DefaultForkSynchronizer` conservatively returns
+  // `Failure(ConcurrentFork())` to prevent duplicate execution.
+  overridable fun dedupKey(): ?String {
+    None()
+  }
+
   fun check(context: Context, forkStart: ?Tick): ?(() ~> void) {
     forkStart match {
     | Some(start) if (start <= this.created) ->
@@ -1460,6 +1469,77 @@ base class MemoryStrategy uses Equality, Show {
 
 const kMaxLineageAncestors: Int = 512;
 
+base class Profile uses Equality, Show {
+  children =
+  | MemoryFirst()
+  | Balanced()
+  | SpeedFirst()
+  | Custom{
+    compactThreshold: Float = 0.5,
+    lazyCapacity: Int = 10,
+    lazyByteBudget: ?Int = None(),
+    defaultDerivedStorage: DirStorage = DSPersisted(),
+  }
+
+  fun toString(): String
+  | MemoryFirst() -> "MemoryFirst"
+  | Balanced() -> "Balanced"
+  | SpeedFirst() -> "SpeedFirst"
+  | Custom{
+    compactThreshold,
+    lazyCapacity,
+    lazyByteBudget,
+    defaultDerivedStorage,
+  } ->
+    `Custom(compactThreshold=${compactThreshold}, lazyCapacity=${lazyCapacity}, lazyByteBudget=${lazyByteBudget}, defaultDerivedStorage=${defaultDerivedStorage})`
+
+  fun getCompactThreshold(): Float
+  | MemoryFirst() -> 0.7
+  | Balanced() -> 0.5
+  | SpeedFirst() -> 0.3
+  | Custom{compactThreshold} ->
+    invariant(
+      !compactThreshold.isNaN(),
+      "Profile compactThreshold must not be NaN",
+    );
+    compactThreshold
+
+  fun getLazyCapacity(): Int
+  | MemoryFirst() -> 4
+  | Balanced() -> 10
+  | SpeedFirst() -> 32
+  | Custom{lazyCapacity} -> lazyCapacity
+
+  fun getLazyByteBudget(): ?Int
+  | MemoryFirst() -> Some(16 * 1024 * 1024)
+  | Balanced() -> None()
+  | SpeedFirst() -> None()
+  | Custom{lazyByteBudget} -> lazyByteBudget
+
+  fun getDefaultDerivedStorage(): DirStorage
+  | MemoryFirst() -> DSTransient()
+  | Balanced() -> DSPersisted()
+  | SpeedFirst() -> DSPersisted()
+  | Custom{defaultDerivedStorage} -> defaultDerivedStorage
+
+  fun applyToStrategy(strategy: MemoryStrategy): MemoryStrategy {
+    strategy match {
+    | MSEphemeral() -> MSEphemeral()
+    | MSInMemory _ ->
+      MSInMemory{
+        lazyCapacity => this.getLazyCapacity(),
+        lazyByteBudget => this.getLazyByteBudget(),
+      }
+    | MSPersistent _ ->
+      MSPersistent{
+        lazyCapacity => this.getLazyCapacity(),
+        lazyByteBudget => this.getLazyByteBudget(),
+        compactThreshold => this.getCompactThreshold(),
+      }
+    }
+  }
+}
+
 mutable class Context private {
   private mutable parallelReadOnly: Bool = false,
   private mutable parallelFilters: List<ParallelContextFilter> = List[],
@@ -1470,6 +1550,7 @@ mutable class Context private {
   private mutable time: Time = Time(0),
   /* Invariant: tick is only updated at the end of updateWithStatus */
   private mutable tick: Tick = Tick(1),
+  private mutable profile: Profile = Balanced(),
   private mutable memoryStrategy: MemoryStrategy = MSPersistent{},
   private oneShot: Bool = false,
   private mutable oneShotReadDirs: SortedSet<DirId> = SortedSet[],
@@ -1508,8 +1589,10 @@ mutable class Context private {
   mutable debugMode: Bool = debugMode,
   mutable checkReducers: Bool = false,
   mutable newDirs: SortedSet<DirName> = SortedSet[],
+  private mutable pureMapperDepth: Int = 0,
   mutable globals: SortedMap<String, File> = SortedMap[],
   private mutable persistents: SortedMap<String, File> = SortedMap[],
+  private mutable sessionMutationSeq: Int = 0,
   private mutable dirty: SortedMap<DirName, KeySet> = SortedMap[],
   private mutable dirtyReaders: /* parentName => childName => keys */ SortedMap<
     DirName,
@@ -1560,6 +1643,17 @@ mutable class Context private {
   private mutable lineageNeedsFork: Bool = false,
   private mutable lineageAncestors: Array<(Int, Tick)> = Array[],
 } {
+  private static fun resolveMemoryStrategy(
+    memoryStrategy: MemoryStrategy,
+    profile: Profile,
+  ): MemoryStrategy {
+    if (profile == Balanced() && memoryStrategy != MSPersistent{}) {
+      memoryStrategy
+    } else {
+      profile.applyToStrategy(memoryStrategy)
+    }
+  }
+
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
     dependencyMode: Int = defaultDependencyMode(),
@@ -1571,16 +1665,19 @@ mutable class Context private {
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
     oneShot: Bool = false,
+    profile: Profile = Balanced(),
   }: this {
+    effectiveStrategy = static::resolveMemoryStrategy(memoryStrategy, profile);
     static{
       canReuse,
       dependencyMode,
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
-      memoryStrategy,
+      profile,
+      memoryStrategy => effectiveStrategy,
       oneShot,
-      lazyCapacity => memoryStrategy.defaultLazyCapacity(),
-      lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      lazyCapacity => effectiveStrategy.defaultLazyCapacity(),
+      lazyByteBudget => effectiveStrategy.defaultLazyByteBudget(),
       dataVersion => genSym(0),
       lineage => genSym(0),
     }
@@ -1596,15 +1693,18 @@ mutable class Context private {
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
     oneShot: Bool = false,
+    profile: Profile = Balanced(),
   }: mutable this {
+    effectiveStrategy = static::resolveMemoryStrategy(memoryStrategy, profile);
     mutable static{
       dependencyMode,
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
-      memoryStrategy,
+      profile,
+      memoryStrategy => effectiveStrategy,
       oneShot,
-      lazyCapacity => memoryStrategy.defaultLazyCapacity(),
-      lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      lazyCapacity => effectiveStrategy.defaultLazyCapacity(),
+      lazyByteBudget => effectiveStrategy.defaultLazyByteBudget(),
       dataVersion => genSym(0),
       lineage => genSym(0),
     }
@@ -1900,6 +2000,59 @@ mutable class Context private {
         this.!oneShotLastGcBytes = obstackAllocatedBytes()
       }
     }
+  }
+
+  readonly fun getProfile(): Profile {
+    this.profile
+  }
+
+  readonly fun hasSameTopologyAs(
+    other: readonly Context,
+    dirNames: SortedSet<DirName>,
+  ): Bool {
+    if (
+      native_eq(this.feeds, other.feeds) != 0 ||
+      native_eq(this.mounts, other.mounts) != 0 ||
+      native_eq(this.lazyMounts, other.lazyMounts) != 0
+    ) {
+      return false
+    };
+    for (dirName in dirNames) {
+      (
+        this.unsafeMaybeGetDir(dirName),
+        other.unsafeMaybeGetDir(dirName),
+      ) match {
+      | (Some(d1 @ EagerDir _), Some(d2 @ EagerDir _)) ->
+        if (!d1.sameTopologyAs(d2)) {
+          return false
+        }
+      | (Some(d1 @ TLazyDir _), Some(d2 @ TLazyDir _)) ->
+        if (!d1.sameTopologyAs(d2)) {
+          return false
+        }
+      | (Some(d1), Some(d2)) -> if (native_eq(d1, d2) != 0) return false
+      | (None(), None()) -> void
+      | _ -> return false
+      }
+    };
+    true
+  }
+
+  readonly fun defaultDerivedStorage(): DirStorage {
+    this.memoryStrategy match {
+    | MSEphemeral() -> DSTransient()
+    | _ -> this.profile.getDefaultDerivedStorage()
+    }
+  }
+
+  readonly fun getLazyCapacity(): Int {
+    this.lazyCapacity
+  }
+
+  mutable fun setProfile(profile: Profile): void {
+    this.requireWritable();
+    this.!profile = profile;
+    this.setMemoryStrategy(profile.applyToStrategy(this.memoryStrategy));
   }
 
   readonly fun getMemoryStrategy(): MemoryStrategy {
@@ -2246,10 +2399,14 @@ mutable class Context private {
     sub = Sub(mutexCreate(), condCreate(), cmd, destinationSource);
     init.each(tick -> this.notifySub(sub, tick));
     this.!sessions[sessionId] = sub;
+    this.!sessionMutationSeq = this.sessionMutationSeq + 1;
   }
 
   mutable fun unsubscribe(sessionId: String): void {
-    this.!sessions = this.sessions.remove(sessionId)
+    if (this.sessions.containsKey(sessionId)) {
+      this.!sessions = this.sessions.remove(sessionId);
+      this.!sessionMutationSeq = this.sessionMutationSeq + 1;
+    }
   }
 
   mutable fun filterSubscriptions(
@@ -2260,6 +2417,29 @@ mutable class Context private {
     this.!sessions = context.sessions
       .map((id, sub) -> filter(id, sub, tick))
       .filterNone()
+  }
+
+  readonly fun forkMetaBaseline(): ForkMetaBaseline {
+    ForkMetaBaseline(
+      this.globals,
+      this.persistents,
+      this.sessions.keys().collect(SortedSet),
+      this.sessionMutationSeq,
+    )
+  }
+
+  readonly fun hasMetaChangesSince(baseline: ForkMetaBaseline): Bool {
+    !fileMapsEqual(this.globals, baseline.globals) ||
+      !fileMapsEqual(this.persistents, baseline.persistents) ||
+      this.sessionMutationSeq != baseline.sessionMutationSeq ||
+      this.sessions.keys().collect(SortedSet) != baseline.sessionKeys
+  }
+
+  readonly fun hasMetaDiffAgainst(other: readonly Context): Bool {
+    !fileMapsEqual(this.globals, other.globals) ||
+      !fileMapsEqual(this.persistents, other.persistents) ||
+      this.sessionMutationSeq != other.sessionMutationSeq ||
+      !sessionsEqual(this.sessions, other.sessions)
   }
 
   readonly fun clone(): this {
@@ -2276,6 +2456,7 @@ mutable class Context private {
       dependencyMode => this.dependencyMode,
       time => this.time,
       tick => this.tick,
+      profile => this.profile,
       memoryStrategy => this.memoryStrategy,
       oneShot => this.oneShot,
       oneShotReadDirs => this.oneShotReadDirs,
@@ -2304,6 +2485,7 @@ mutable class Context private {
       newDirs => this.newDirs,
       globals => this.globals,
       persistents => this.persistents,
+      sessionMutationSeq => this.sessionMutationSeq,
       dirty => this.dirty,
       dirtyReaders => this.dirtyReaders,
       canReuse => this.canReuse,
@@ -2353,6 +2535,7 @@ mutable class Context private {
     this.!reads = ctx.reads;
     this.!time = ctx.time;
     this.!tick = ctx.tick;
+    this.!profile = ctx.profile;
     this.!memoryStrategy = ctx.memoryStrategy;
     invariant(this.oneShot == ctx.oneShot);
     this.!oneShotReadDirs = ctx.oneShotReadDirs;
@@ -2381,6 +2564,7 @@ mutable class Context private {
     this.!newDirs = ctx.newDirs;
     this.!globals = ctx.globals;
     this.!persistents = ctx.persistents;
+    this.!sessionMutationSeq = ctx.sessionMutationSeq;
     this.!dirty = ctx.dirty;
     this.!dirtyReaders = ctx.dirtyReaders;
     this.!canReuse = ctx.canReuse;
@@ -3126,11 +3310,7 @@ mutable class Context private {
     ignoredSessions: Set<String> = Set[],
   ): void {
     if (this.tick == start || this.sessions.isEmpty()) return void;
-    changedDirNames = this.getGlobal("CHANGED_DIRS") match {
-    | None() -> this.getDirsChangesAfter(start)
-    | Some(x @ ChangedDirs _) -> x.value
-    | _ -> invariant_violation("Wrong type for CHANGED_DIRS")
-    };
+    changedDirNames = this.getDirsChangesAfter(start);
     for (sub in this.sessions.filter((k, _) ->
       !ignoredSessions.contains(k)
     ).values()) {
@@ -3300,6 +3480,18 @@ mutable class Context private {
     EHandle(convKey, convValue, dirName)
   }
 
+  mutable fun enterPureMapper(): void {
+    this.!pureMapperDepth = this.pureMapperDepth + 1
+  }
+
+  mutable fun leavePureMapper(): void {
+    this.!pureMapperDepth = max(0, this.pureMapperDepth - 1)
+  }
+
+  readonly fun isInPureMapper(): Bool {
+    this.pureMapperDepth > 0
+  }
+
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
@@ -3315,6 +3507,22 @@ mutable class Context private {
         )
       )
     | None() -> void
+    };
+    if (this.pureMapperDepth > 0) {
+      // Allow LazyDir self-memoization and in-place interval-dep updates on
+      // existing EagerDirs (e.g. PrefixScanDir/SeqDir `*-deps` directories),
+      // while forbidding creating new directories or replacing topology.
+      allowed = (this.unsafeMaybeGetDir(dirName), dir) match {
+      | (Some(oldLazy @ TLazyDir _), newLazy @ TLazyDir _) ->
+        oldLazy.sameTopologyAs(newLazy)
+      | (Some(oldEager @ EagerDir _), newEager @ EagerDir _) ->
+        oldEager.created == newEager.created && oldEager.sameShapeAs(newEager)
+      | _ -> false
+      };
+      invariant(
+        allowed,
+        `Pure mapper must not mutate directory topology (${dirName})`,
+      )
     };
     if (this.oneShot) {
       this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName.id)
@@ -3685,6 +3893,14 @@ mutable class Context private {
     this.!mutationSeq = this.mutationSeq + 1;
   }
 
+  readonly fun mountNames(): Array<DirName> {
+    this.mounts.keys().collect(Array)
+  }
+
+  readonly fun lazyMountNames(): Array<DirName> {
+    this.lazyMounts.keys().collect(Array)
+  }
+
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
     this.feeds.maybeGet(feedName)
   }
@@ -3973,6 +4189,7 @@ mutable class Context private {
       tick => this.tick,
       globals => this.globals,
       persistents => this.persistents,
+      sessionMutationSeq => this.sessionMutationSeq,
       parallelReadOnly => true,
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
@@ -4126,6 +4343,10 @@ mutable class Context private {
   }
 
   mutable fun removeDir(dirName: DirName): void {
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not remove directory (${dirName})`,
+    );
     if (this.debugMode) {
       print_debug(`REMOVED: ${dirName}`);
     };
@@ -4164,7 +4385,11 @@ mutable class Context private {
 
       this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
-      this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
+      if (!dir.isPure()) {
+        this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(
+          dirName,
+        );
+      };
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
       this.!mounts = this.mounts.remove(dirName);
       this.!dirs = this.dirs.removeMeta(dirName.id);
@@ -4261,12 +4486,20 @@ mutable class Context private {
 
   mutable fun setGlobal(name: String, file: File): void {
     this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not mutate global '${name}'`,
+    );
     this.!globals = this.globals.set(name, file);
     this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removeGlobal(name: String): void {
     this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not remove global '${name}'`,
+    );
     this.!globals = this.globals.remove(name);
     this.!mutationSeq = this.mutationSeq + 1;
   }
@@ -4276,6 +4509,7 @@ mutable class Context private {
     filter: (String, File) ~> ?File,
   ): void {
     this.requireWritable();
+    invariant(this.pureMapperDepth == 0, "Pure mapper must not mutate globals");
     this.!globals = context.globals.map(filter).filterNone();
     this.!mutationSeq = this.mutationSeq + 1;
   }
@@ -4463,126 +4697,6 @@ private class Dirs{
   }
 }
 
-fun export(
-  targetCtx: mutable Context,
-  tick: Tick,
-  sourceCtx: readonly Context,
-): Bool {
-  import(targetCtx, tick, sourceCtx);
-  false
-}
-
-fun import(
-  targetCtx: mutable Context,
-  tick: Tick,
-  sourceCtx: readonly Context,
-): void {
-  targetCtx.syncFreshDirSeqFrom(sourceCtx);
-  changedDirNames = sourceCtx.getDirsChangesAfter(tick);
-  for (dirName in changedDirNames) {
-    sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | None() -> targetCtx.removeDir(dirName)
-    | Some(dir @ EagerDir _) ->
-      dir.import{targetCtx, tick};
-      sourceCtx.getDirMeta(dirName).each(meta ->
-        targetCtx.setDirMeta(dirName, meta.label, meta.description)
-      )
-    | _ -> void
-    }
-  };
-}
-
-class Synchronizer(
-  importFromRoot: ((mutable Context, Tick, readonly Context) ~> void),
-  exportToRoot: ((mutable Context, Tick, readonly Context) ~> Bool),
-  afterUnlock: (mutable Context ~> void),
-)
-
-class ChangedDirs(value: SortedSet<DirName>) extends File
-
-fun cloneContextWithError(
-  context: Context,
-  error: .Exception,
-): readonly Context {
-  newContext = context.mclone();
-  newContext.setGlobal("Error", ErrorFile(error));
-  newContext
-}
-
-@export("SKIP_resolve_context")
-fun resolveContext(
-  tick: Tick,
-  root: Context,
-  delta: mutable Context,
-  synchronizer: ?Synchronizer,
-  lockF: ?((mutable Context, mutable Context, Context) ~> void),
-): readonly Context {
-  context = synchronizer match {
-  | None() if (tick == root.getTick()) -> delta
-  | None() -> invariant_violation("Concurrent access without synchronizer")
-  | Some(sync) ->
-    changedDirs = delta.getDirsChangesAfter(tick);
-    try {
-      sync.importFromRoot(delta, tick, root);
-      None()
-    } catch {
-    | exn -> Some(exn)
-    } match {
-    | Some(exn) -> return cloneContextWithError(root, exn)
-    | None() -> void
-    };
-
-    newRoot = root.mclone();
-    newRoot.!globals = delta.globals;
-    hasVersioning = false;
-
-    try {
-      !hasVersioning = sync.exportToRoot(newRoot, tick, delta);
-      None()
-    } catch {
-    | exn -> Some(exn)
-    } match {
-    | Some(exn) -> return cloneContextWithError(root, exn)
-    | None() -> void
-    };
-
-    lockF match {
-    | None() -> void
-    | Some(f) ->
-      try {
-        newRootTick = newRoot.getTick();
-        f(newRoot, delta, root);
-        !changedDirs = changedDirs.union(
-          newRoot.getDirsChangesAfter(newRootTick),
-        );
-        None()
-      } catch {
-      | exn -> Some(exn)
-      } match {
-      | Some(exn) -> return cloneContextWithError(root, exn)
-      | None() -> void
-      }
-    };
-    if (!hasVersioning) {
-      newRoot.setGlobal("CHANGED_DIRS", ChangedDirs(changedDirs));
-    };
-    newRoot
-  };
-  context.purge();
-  context
-}
-
-@export("SKIP_call_after_unlock")
-fun callAfterUnlock(
-  synchronizer: ?Synchronizer,
-  context: mutable Context,
-): void {
-  synchronizer match {
-  | None() -> void
-  | Some(sync) -> sync.afterUnlock(context)
-  }
-}
-
 /*****************************************************************************/
 /* Locks/Conditions. */
 /*****************************************************************************/
@@ -4650,12 +4764,56 @@ native fun unfreezeCond(cond: Condition): mutable Condition;
 /* Runtime primitives. */
 /*****************************************************************************/
 
+private fun fileMapsEqual(
+  a: SortedMap<String, File>,
+  b: SortedMap<String, File>,
+): Bool {
+  if (a.size() != b.size()) return false;
+  for (k => v in a) {
+    b.maybeGet(k) match {
+    | Some(bv) if (native_eq(v, bv) == 0) -> void
+    | _ -> return false
+    }
+  };
+  true
+}
+
+private fun sessionsEqual(
+  a: SortedMap<String, Sub>,
+  b: SortedMap<String, Sub>,
+): Bool {
+  if (a.size() != b.size()) return false;
+  for (k => v in a) {
+    b.maybeGet(k) match {
+    | Some(
+      bv,
+    ) if (
+      native_eq(v.lock, bv.lock) == 0 &&
+      native_eq(v.cond, bv.cond) == 0 &&
+      native_eq(v.cmd, bv.cmd) == 0 &&
+      v.destinationSource == bv.destinationSource
+    ) ->
+      void
+    | _ -> return false
+    }
+  };
+  true
+}
+
+class ForkMetaBaseline(
+  globals: SortedMap<String, File>,
+  persistents: SortedMap<String, File>,
+  sessionKeys: SortedSet<String>,
+  sessionMutationSeq: Int,
+)
+
 class Fork(
   context: Context,
   from: Tick,
   update: Tick,
   fork: ?String = None(),
   postponables: Queue<FPostponable> = Queue[],
+  baseMeta: ?ForkMetaBaseline = None(),
 )
 
 class ContextSnapshot(context: Context, tick: Tick)
@@ -4667,6 +4825,10 @@ class Contexts(
   named: SortedMap<String, Context> = SortedMap[],
   namedVersions: SortedMap<String, Int> = SortedMap[],
   nextNamedVersion: Int = 0,
+  // Dedicated SKStore system contexts (e.g. ContextGraph topology/validation/
+  // invalidation state), isolated from application `named` slots with zero
+  // naming conventions or collision risk.
+  system: SortedMap<String, Context> = SortedMap[],
 ) {
   //
   fun get(optName: ?String): Context {
@@ -4707,6 +4869,18 @@ class Contexts(
     this.named.maybeGet(name).map(c ->
       (c, this.namedVersions.maybeGet(name).default(0))
     )
+  }
+
+  fun withSystem(name: String, ctx: Context): Contexts {
+    this with {system => this.system.set(name, ctx)}
+  }
+
+  fun withoutSystem(name: String): Contexts {
+    this with {system => this.system.remove(name)}
+  }
+
+  fun maybeGetSystem(name: String): ?Context {
+    this.system.maybeGet(name)
   }
 
   fun withSnapshot(
@@ -4776,8 +4950,10 @@ class Contexts(
 
   fun update(name: String, context: Context, tick: Tick): Contexts {
     fork = this.forks[name];
+    invariant(tick >= fork.from, "Fork update tick cannot precede fork.from");
     !fork.context = context;
     !fork.update = tick;
+    !fork.baseMeta = Some(context.forkMetaBaseline());
     !this.forks = this.forks.set(name, fork);
     this
   }
@@ -4816,30 +4992,22 @@ fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
 }
 
 @debug
-@cpp_extern("SKIP_context_sync_v2")
+@cpp_extern("SKIP_context_commit_no_lock")
 @may_alloc
-private native fun gContextSync(
-  Tick,
-  Contexts,
-  Context,
-  ?Synchronizer,
-  UInt32,
-  ?((mutable Context, mutable Context, Context) ~> void),
-  fork: ?String,
-): ContextsWithActions;
+private native fun gContextCommitNoLock(Contexts, Contexts, UInt32): Contexts;
 
-@debug
-@cpp_extern("SKIP_context_sync_no_lock_v2")
-@may_alloc
-private native fun gContextSyncNoLock(
-  Tick,
-  Contexts,
-  Context,
-  ?Synchronizer,
-  UInt32,
-  ?((mutable Context, mutable Context, Context) ~> void),
+private fun commitContextNoLock(
+  contexts: Contexts,
+  newContext: Context,
+  sync: UInt32,
   fork: ?String,
-): ContextsWithActions;
+): ContextsWithActions {
+  purged = newContext.mclone();
+  purged.purge();
+  res = contexts.check(fork, purged.clone());
+  newContexts = gContextCommitNoLock(contexts, res.contexts, sync);
+  ContextsWithActions(newContexts, res.actions)
+}
 
 @debug
 @cpp_extern("SKIP_global_unlock")
@@ -4860,6 +5028,21 @@ private native fun gGlobalHasLock(): UInt32;
 @cpp_extern("SKIP_contexts_init")
 @may_alloc
 private native fun gContextsInit(Contexts): void;
+
+@debug
+@cpp_extern("SKIP_contexts_ensure_init")
+@may_alloc
+private native fun gContextsEnsureInit(Contexts, sync: UInt32): UInt32;
+
+@debug
+@cpp_extern("SKIP_contexts_init_if_missing")
+@may_alloc
+private native fun gContextsInitIfMissing(Contexts): void;
+
+@debug
+@cpp_extern("SKIP_unsafe_free_two")
+@no_alloc
+private native fun gUnsafeFreeTwo(Contexts, Contexts): void;
 
 @debug
 @cpp_extern("SKIP_contexts_get")
@@ -4988,6 +5171,92 @@ fun gContextInit(context: Context, fork: ?String = None()): void {
   gContextsInit(Contexts(context))
 }
 
+@allow_tracked_call
+untracked fun gContextEnsureInit(context: Context, isSync: Bool = false): Bool {
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsEnsureInit(Contexts(context), sync) != UInt32::truncate(0)
+}
+
+@allow_tracked_call
+untracked fun ensureNamedContext(
+  name: String,
+  context: Context,
+  isSync: Bool = false,
+): Bool {
+  invariant(
+    gHasContext(),
+    "ensureNamedContext requires initialized global Contexts",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.maybeGetNamed(name).isSome()) {
+      gUnsafeFree(c);
+      gGlobalUnlock();
+      false
+    } else {
+      new_contexts = c.withNamed(name, context);
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    contexts.each(c -> gUnsafeFree(c));
+    gGlobalUnlock();
+    throw exn
+  }
+}
+
+@allow_tracked_call
+untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
+  invariant(
+    gHasContext(),
+    "ensureForkFromMain requires initialized global Contexts",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.has(Some(name))) {
+      gUnsafeFree(c);
+      gGlobalUnlock();
+      false
+    } else {
+      mainCtx = c.get(None());
+      tick = mainCtx.getTick();
+      new_contexts = c;
+      !new_contexts.forks = c.forks.set(
+        name,
+        Fork(mainCtx.mclone().clone(), tick, tick, None()),
+      );
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    contexts.each(c -> gUnsafeFree(c));
+    gGlobalUnlock();
+    throw exn
+  }
+}
+
+fun gContextInitIfMissing(context: Context, fork: ?String = None()): void {
+  if (fork.isNone()) {
+    gContextsInitIfMissing(Contexts(context))
+  } else {
+    invariant(gHasContext(fork), `Fork '${fork.fromSome()}' does not exist`)
+  }
+}
+
 // Borrow an immutable snapshot of `from` (default: main) by registering it in
 // `Contexts.snapshots`. While registered, `sk_context_sync_commit` preserves
 // the snapshot in shared memory with zero copying and `minActiveTick()` stays
@@ -5098,6 +5367,176 @@ untracked fun registerNamedContext(
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
   }
+}
+
+// Atomically registers/replaces and/or removes multiple named and/or system
+// contexts iff every slot in `checkedSlots` (named) and `checkedSystemSlots`
+// (system) still matches `expectedContexts` (preventing lost updates from
+// concurrent commits). Returns `true` on commit, `false` on CAS conflict.
+@allow_tracked_call
+untracked fun registerNamedContextsChecked(
+  expectedContexts: ?Contexts,
+  checkedSlots: readonly Sequence<String>,
+  entries: readonly Sequence<(String, Context)>,
+  isSync: Bool = false,
+  removals: readonly Sequence<String> = Array[],
+  checkedSystemSlots: readonly Sequence<String> = Array[],
+  systemEntries: readonly Sequence<(String, Context)> = Array[],
+  systemRemovals: readonly Sequence<String> = Array[],
+): Bool {
+  items = entries.collect(Array);
+  toRemove = removals.collect(Array);
+  sysItems = systemEntries.collect(Array);
+  sysToRemove = systemRemovals.collect(Array);
+  if (
+    items.isEmpty() &&
+    toRemove.isEmpty() &&
+    sysItems.isEmpty() &&
+    sysToRemove.isEmpty()
+  ) {
+    return true
+  };
+  slots = checkedSlots.collect(Array);
+  sysSlots = checkedSystemSlots.collect(Array);
+  invariant(
+    gHasContext(),
+    "registerNamedContextsChecked requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    namedConflict = expectedContexts match {
+    | Some(exp) ->
+      slots.any(slot ->
+        (c.maybeGetNamed(slot), exp.maybeGetNamed(slot)) match {
+        | (None(), None()) -> false
+        | (Some(curCtx), Some(expCtx)) -> !Runtime.phys_eq(curCtx, expCtx)
+        | _ -> true
+        }
+      )
+    | None() -> false
+    };
+    sysConflict = expectedContexts match {
+    | Some(exp) ->
+      sysSlots.any(slot ->
+        (c.maybeGetSystem(slot), exp.maybeGetSystem(slot)) match {
+        | (None(), None()) -> false
+        | (Some(curCtx), Some(expCtx)) -> !Runtime.phys_eq(curCtx, expCtx)
+        | _ -> true
+        }
+      )
+    | None() -> false
+    };
+    if (namedConflict || sysConflict) {
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      false
+    } else {
+      new_contexts = c;
+      for (name in toRemove) {
+        !new_contexts = new_contexts.withoutNamed(name)
+      };
+      for ((name, ctx) in items) {
+        !new_contexts = new_contexts.withNamed(name, ctx)
+      };
+      for (name in sysToRemove) {
+        !new_contexts = new_contexts.withoutSystem(name)
+      };
+      for ((name, ctx) in sysItems) {
+        !new_contexts = new_contexts.withSystem(name, ctx)
+      };
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  }
+}
+
+// Reads a dedicated system context snapshot from `Contexts.system` (pinned for
+// the duration of `f`, isolated from `Contexts.named`).
+// As with `withContext`/`withNamedContext`, `T` must not return references to
+// persistent-heap objects borrowed from the pinned root without copying into
+// fresh obstack values.
+@allow_tracked_call
+untracked fun withSystemContext<T>(name: String, f: (?Context) -> T): T {
+  if (!gHasContext()) return f(None());
+  contexts = gUnsafeContextsGet();
+  try {
+    f(contexts.maybeGetSystem(name))
+  } finally {
+    gUnsafeFree(contexts)
+  }
+}
+
+@allow_tracked_call
+untracked fun removeSystemContext(name: String, isSync: Bool = false): void {
+  if (!gHasContext()) return void;
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.system.containsKey(name)) {
+      new_contexts = c.withoutSystem(name);
+      gContextsReplaceNoLock(new_contexts, sync);
+    };
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
+}
+
+// Atomically registers/replaces and/or removes multiple named contexts in a
+// single `gGlobalLock()` / `gContextsReplaceNoLock` transaction (one commit/sync).
+@allow_tracked_call
+untracked fun registerNamedContexts(
+  entries: readonly Sequence<(String, Context)>,
+  isSync: Bool = false,
+  removals: readonly Sequence<String> = Array[],
+): void {
+  items = entries.collect(Array);
+  toRemove = removals.collect(Array);
+  if (items.isEmpty() && toRemove.isEmpty()) return void;
+  invariant(
+    gHasContext(),
+    "registerNamedContexts requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    new_contexts = c;
+    for (name in toRemove) {
+      !new_contexts = new_contexts.withoutNamed(name)
+    };
+    for ((name, ctx) in items) {
+      !new_contexts = new_contexts.withNamed(name, ctx)
+    };
+    gContextsReplaceNoLock(new_contexts, sync);
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
 }
 
 @allow_tracked_call
@@ -5326,8 +5765,8 @@ fun withContext<T>(f: Context -> T, fork: ?String = None()): T {
 
 base class ContextOp {
   children =
-  | CContinue(?((mutable Context, mutable Context, Context) ~> void))
-  | CStop(?((mutable Context, mutable Context, Context) ~> void))
+  | CContinue()
+  | CStop()
 }
 
 @cpp_noinline
@@ -5336,22 +5775,15 @@ private fun runWithGcStateIntern<T: frozen>(
   initState: T,
   hasState: Bool,
   f: (Context, T) ~> (Context, T, ContextOp),
-  synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): Contexts {
   profile = skstoreProfileEnabled();
   sync = UInt32::truncate(if (isync) 1 else 0);
-  if (!gHasContext(fork)) {
-    gContextInit(initCtx, fork);
-  };
-  contexts = synchronizer match {
-  | None() ->
-    gGlobalLock();
-    gContextsGetNoLock()
-  | Some _ -> gUnsafeContextsGet()
-  };
+  gContextInitIfMissing(initCtx, fork);
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
   globals = initCtx.globals;
   state = initState;
   stateSaved = newObstack();
@@ -5375,9 +5807,7 @@ private fun runWithGcStateIntern<T: frozen>(
       replaceExn(exn, cexn);
       cexn2 = destroyObstackWithValue(stateSaved, cexn);
       replaceExn(cexn, cexn2);
-      if (synchronizer is None _) {
-        gGlobalUnlock();
-      };
+      gGlobalUnlock();
       gUnsafeFree(contexts);
       onError(cexn2);
       return contexts
@@ -5387,70 +5817,76 @@ private fun runWithGcStateIntern<T: frozen>(
     };
     syncStart = if (profile) Time.time_ns() else 0;
     newContextOp match {
-    | CContinue(underLockF) ->
-      new = synchronizer match {
-      | None() ->
-        gContextSyncNoLock(
-          startTick,
-          contexts,
-          newContext,
-          synchronizer,
-          sync,
-          underLockF,
-          fork,
-        )
-      | Some _ ->
-        gContextSync(
-          startTick,
-          contexts,
-          newContext,
-          synchronizer,
-          sync,
-          underLockF,
-          fork,
-        )
+    | CContinue() ->
+      new = try {
+        commitContextNoLock(contexts, newContext, sync, fork)
+      } catch {
+      | exn ->
+        cexn = destroyObstackWithValue(pos, exn);
+        replaceExn(exn, cexn);
+        cexn2 = destroyObstackWithValue(stateSaved, cexn);
+        replaceExn(cexn, cexn2);
+        gGlobalUnlock();
+        gUnsafeFree(contexts);
+        throw cexn2
       };
-      new.contexts.get(fork).notifyAll(startTick);
-      new.actions.each(fn -> fn());
-      !contexts = new.contexts;
+      // Unlock before notifying/running actions so postponed actions can
+      // re-enter SKStore without self-deadlocking, then re-acquire the lock
+      // and refresh `contexts` for the next step.
+      gGlobalUnlock();
+      newContexts = new.contexts;
+      try {
+        newContexts.get(fork).notifyAll(startTick);
+        new.actions.each(fn -> fn());
+      } catch {
+      | exn ->
+        gUnsafeFree(newContexts);
+        cexn = destroyObstackWithValue(pos, exn);
+        replaceExn(exn, cexn);
+        cexn2 = destroyObstackWithValue(stateSaved, cexn);
+        replaceExn(cexn, cexn2);
+        throw cexn2
+      };
+      gUnsafeFree(newContexts);
       if (hasState) {
         copied = destroyObstackWithValue(pos, nextState);
         !state = collectObstackWithValueRaw(stateSaved, Box(copied)).unbox()
       } else {
         destroyObstack(pos)
-      }
-    | CStop(underLockF) ->
+      };
+      gGlobalLock();
+      !contexts = gContextsGetNoLock()
+    | CStop() ->
       compactThreshold = newContext.getMemoryStrategy() match {
       | MSPersistent{compactThreshold => t} -> t
       | _ -> 0.0
       };
-      new = synchronizer match {
-      | None() ->
-        res = gContextSyncNoLock(
-          startTick,
-          contexts,
-          newContext,
-          synchronizer,
-          sync,
-          underLockF,
-          fork,
-        );
+      new = try {
+        commitContextNoLock(contexts, newContext, sync, fork)
+      } catch {
+      | exn ->
+        cexn = destroyObstackWithValue(pos, exn);
+        replaceExn(exn, cexn);
+        cexn2 = destroyObstackWithValue(stateSaved, cexn);
+        replaceExn(cexn, cexn2);
         gGlobalUnlock();
-        res
-      | Some _ ->
-        gContextSync(
-          startTick,
-          contexts,
-          newContext,
-          synchronizer,
-          sync,
-          underLockF,
-          fork,
-        )
+        gUnsafeFree(contexts);
+        throw cexn2
       };
-      new.contexts.get(fork).notifyAll(startTick);
-      new.actions.each(fn -> fn());
+      gGlobalUnlock();
       !contexts = new.contexts;
+      try {
+        new.contexts.get(fork).notifyAll(startTick);
+        new.actions.each(fn -> fn());
+      } catch {
+      | exn ->
+        cexn = destroyObstackWithValue(pos, exn);
+        replaceExn(exn, cexn);
+        cexn2 = destroyObstackWithValue(stateSaved, cexn);
+        replaceExn(cexn, cexn2);
+        gUnsafeFree(contexts);
+        throw cexn2
+      };
       gUnsafeFree(contexts);
       destroyObstack(pos);
       destroyObstack(stateSaved);
@@ -5476,7 +5912,6 @@ private fun runWithGcStateIntern<T: frozen>(
 fun runWithGcIntern(
   initCtx: Context,
   f: Context ~> (Context, ContextOp),
-  synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
@@ -5489,7 +5924,6 @@ fun runWithGcIntern(
       (newCtx, cop) = f(ctx);
       (newCtx, void, cop)
     },
-    synchronizer,
     isync,
     fork,
     onError,
@@ -5503,51 +5937,45 @@ fun runLocked(
   sync: Bool = false,
   fork: ?String = None(),
 ): void {
-  if (!gHasContext(fork)) {
-    gContextInit(initCtx, fork);
-  };
+  gContextInitIfMissing(initCtx, fork);
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  root = contexts.get(fork);
-  start = root.getTick();
-  context = root.mclone();
-  f(context);
-  new = gContextSyncNoLock(
-    start,
-    contexts,
-    context.clone(),
-    None(),
-    if (sync) UInt32::truncate(1) else UInt32::truncate(0),
-    None(),
-    fork,
-  );
+  (start, new) = try {
+    root = contexts.get(fork);
+    start = root.getTick();
+    context = root.mclone();
+    f(context);
+    new = commitContextNoLock(
+      contexts,
+      context.clone(),
+      if (sync) UInt32::truncate(1) else UInt32::truncate(0),
+      fork,
+    );
+    (start, new)
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    gUnsafeFree(contexts);
+    throw exn
+  };
   gGlobalUnlock();
-  new.contexts.get(fork).notifyAll(start);
-  new.actions.each(fn -> fn());
-  gUnsafeFree(new.contexts);
+  try {
+    new.contexts.get(fork).notifyAll(start);
+    new.actions.each(fn -> fn());
+  } finally {
+    gUnsafeFree(new.contexts);
+  }
 }
 
 @cpp_noinline
 fun runWithGc(
   initCtx: Context,
   f: mutable Context ~> ContextOp,
-  synchronizer: ?Synchronizer = None(),
   sync: Bool = false,
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
-  _ = runWithGcIntern(
-    initCtx,
-    icontext ~> {
-      context = icontext.mclone();
-      cop = f(context);
-      (context.clone(), cop);
-    },
-    synchronizer,
-    sync,
-    fork,
-    onError,
-  )
+  Store::runRawLoop(initCtx, f, sync, fork, onError)
 }
 
 @cpp_noinline
@@ -5555,7 +5983,6 @@ fun runWithGcState<T: frozen>(
   initCtx: Context,
   initState: T,
   f: (mutable Context, T) ~> (T, ContextOp),
-  synchronizer: ?Synchronizer = None(),
   sync: Bool = false,
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
@@ -5569,7 +5996,6 @@ fun runWithGcState<T: frozen>(
       (nextState, cop) = f(context, state);
       (context.clone(), nextState, cop)
     },
-    synchronizer,
     sync,
     fork,
     onError,
@@ -5657,13 +6083,12 @@ fun runPipeline(
       if (step == steps.size()) {
         context.removeGlobal(progressKey);
         onComplete(context);
-        CStop(None())
+        CStop()
       } else {
         context.setGlobal(progressKey, IntFile(step));
-        CContinue(None())
+        CContinue()
       }
     },
-    None(),
     false,
     None(),
     onError,
@@ -5964,17 +6389,13 @@ fun withForkedContext<T>(
 
 fun runWithResult<T>(
   f: mutable Context ~> T,
-  synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
+  beforeNotify: ?(T -> void) = None(),
 ): Result<T, .Exception> {
   sync = UInt32::truncate(if (isync) 1 else 0);
-  contexts = synchronizer match {
-  | None() ->
-    gGlobalLock();
-    gContextsGetNoLock()
-  | Some _ -> gUnsafeContextsGet()
-  };
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
   prepared = try {
     current = contexts.get(fork);
     context = current.mclone();
@@ -5986,91 +6407,31 @@ fun runWithResult<T>(
   (startTick, newContext, res) = prepared match {
   | Success(value) -> value
   | Failure(exn) ->
-    if (synchronizer.isNone()) gGlobalUnlock();
+    gGlobalUnlock();
     gUnsafeFree(contexts);
     return Failure(exn)
   };
+  committed = try {
+    Success(commitContextNoLock(contexts, newContext, sync, fork))
+  } catch {
+  | exn -> Failure(exn)
+  };
+  new = committed match {
+  | Success(v) -> v
+  | Failure(exn) ->
+    gGlobalUnlock();
+    gUnsafeFree(contexts);
+    return Failure(exn)
+  };
+  gGlobalUnlock();
   try {
-    new = synchronizer match {
-    | None() ->
-      new = gContextSyncNoLock(
-        startTick,
-        contexts,
-        newContext,
-        synchronizer,
-        sync,
-        None(),
-        fork,
-      );
-      gGlobalUnlock();
-      new
-    | Some _ ->
-      gContextSync(
-        startTick,
-        contexts,
-        newContext,
-        synchronizer,
-        sync,
-        None(),
-        fork,
-      )
-    };
+    beforeNotify.each(fn -> fn(res));
     new.contexts.get(fork).notifyAll(startTick);
     new.actions.each(fn -> fn());
+  } finally {
     gUnsafeFree(new.contexts);
-    Success(res)
-  } catch {
-  | exn ->
-    if (synchronizer.isNone()) gGlobalUnlock();
-    Failure(exn)
-  }
-}
-
-// Commit the context produced by `f` into `contexts`, inside a fresh region.
-//
-// `f` receives the current context for `fork` and returns the context to
-// commit, plus an optional callback for the synchronizer to run while it
-// holds the lock. Once the sync returns, readers are notified and the
-// actions it produced are run. The region is reclaimed on both the normal
-// and the exception path, and the returned `Contexts` outlives it.
-//
-// This is the counterpart of `runWithResult` for callers that own a
-// `Contexts` themselves (e.g. from `gUnsafeContextsGet`) rather than going
-// through the global registry and its lock. It exists so that such callers
-// do not need `newObstack`/`destroyObstack`/`gContextSync` directly.
-fun syncContexts(
-  contexts: Contexts,
-  fork: ?String,
-  synchronizer: Synchronizer,
-  sync: UInt32,
-  f: Context ~> (
-    Context,
-    ?((mutable Context, mutable Context, Context) ~> void),
-  ),
-): Contexts {
-  startTick = contexts.get(fork).getTick();
-  pos = newObstack();
-  (newContext, underLockF) = try {
-    f(contexts.get(fork))
-  } catch {
-  | exn ->
-    cexn = destroyObstackWithValue(pos, exn);
-    throw cexn
   };
-  new = gContextSync(
-    startTick,
-    contexts,
-    newContext,
-    Some(synchronizer),
-    sync,
-    underLockF,
-    fork,
-  );
-  newContexts = new.contexts;
-  newContexts.get(fork).notifyAll(startTick);
-  new.actions.each(fn -> fn());
-  destroyObstack(pos);
-  newContexts
+  Success(res)
 }
 
 /*****************************************************************************/
@@ -6124,7 +6485,14 @@ fun forkNoGc(
   new_contexts = contexts;
   !new_contexts.forks = contexts.forks.set(
     name,
-    Fork(forked.clone(), tick, tick, from),
+    Fork(
+      forked.clone(),
+      tick,
+      tick,
+      from,
+      Queue[],
+      Some(forked.forkMetaBaseline()),
+    ),
   );
   gUnsafeFree(contexts);
   sync = UInt32::truncate(if (settings.isSync) 1 else 0);
@@ -6136,6 +6504,251 @@ open base class ForkSynchronizer {
   fun sync(origin: Context, fork: Fork): Result<Context, .Exception>;
 }
 
+// Conflict resolution policy for `DefaultForkSynchronizer`.
+// - `FCPReject()`: rejects with `ForkConflict` when both `origin` and `fork`
+//   modified the same key in the same input directory after `fork.update`.
+// - `FCPLastWriteWins()`: the fork being merged wins on conflicting keys,
+//   replacing concurrent `origin` writes (including from distinct sources).
+base class ForkConflictPolicy {
+  children =
+  | FCPReject()
+  | FCPLastWriteWins()
+}
+
+class ForkConflict(dirName: DirName, key: Key) extends .Exception {
+  fun getMessage(): String {
+    `Fork conflict on ${this.dirName} key ${this.key}`
+  }
+}
+
+class DefaultForkSynchronizer(
+  conflictPolicy: ForkConflictPolicy = FCPReject(),
+) extends ForkSynchronizer {
+  fun sync(origin: Context, fork: Fork): Result<Context, .Exception> {
+    try {
+      this.syncImpl(origin, fork)
+    } catch {
+    | exn -> Failure(exn)
+    }
+  }
+
+  private fun syncImpl(
+    origin: Context,
+    fork: Fork,
+  ): Result<Context, .Exception> {
+    since = fork.update;
+    hasForkMetaChanges = fork.baseMeta match {
+    | Some(baseline) -> fork.context.hasMetaChangesSince(baseline)
+    | None() -> fork.context.hasMetaDiffAgainst(origin)
+    };
+    if (hasForkMetaChanges) {
+      return Failure(ConcurrentFork())
+    };
+    forkChangedDirs = fork.context.getDirsChangesAfter(since);
+    if (forkChangedDirs.isEmpty()) {
+      return Success(origin)
+    };
+    (originClean, origPostponables) = origin.clearForkPostponables();
+    merged = originClean.mclone();
+    recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
+    deletedMapperDirs = mutable Vector<DirName>[];
+    for (dirName in forkChangedDirs) {
+      fork.context.unsafeMaybeGetDir(dirName) match {
+      | None() ->
+        // Directory deleted in the fork. Deletions of mapper-owned subdirs
+        // (`creator is Some _`) are recorded and verified absent after
+        // `merged.update()`; top-level / lazy dir deletions cannot be replayed.
+        origin.unsafeMaybeGetDir(dirName) match {
+        | None() -> void
+        | Some(EagerDir{creator => Some _}) -> deletedMapperDirs.push(dirName)
+        | Some(_) -> return Failure(ConcurrentFork())
+        }
+      | Some(LazyDir _) ->
+        // Existing LazyDirs only hold recomputable cache entries; newly
+        // created LazyDirs in the fork cannot be replayed by input-only sync.
+        origin.unsafeMaybeGetDir(dirName) match {
+        | Some(LazyDir _) -> void
+        | _ -> return Failure(ConcurrentFork())
+        }
+      | Some(forkDir @ EagerDir _) if (!forkDir.input) ->
+        // Top-level derived dirs created in the fork cannot be recreated by
+        // replaying input writes alone; mapper-owned or existing derived dirs
+        // are recomputed by `merged.update()`.
+        if (forkDir.created >= since && forkDir.creator is None()) {
+          return Failure(ConcurrentFork())
+        }
+      | Some(forkDir @ EagerDir _) ->
+        (forkReset, forkKeys) = forkDir.inputChangesAfter(since, false);
+        if (forkReset) {
+          return Failure(ConcurrentFork())
+        };
+        hasNewFeed = forkDir.feeds.any(feedName ->
+          merged.maybeGetFeedDir(feedName).isNone() &&
+            fork.context.maybeGetFeedDir(feedName).maybe(false, f ->
+              f.created >= since
+            )
+        );
+
+        (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
+        | None() ->
+          // Never resurrect a pre-existing input dir that origin deleted after `since`.
+          if (forkDir.created < since || origin.hasDeletedDir(dirName)) {
+            return Failure(ConcurrentFork())
+          };
+          time = merged.timeStamp();
+          newDir = TEagerDir::create{
+            timeStack => TimeStack::create(merged, time),
+            created => merged.getTick(),
+            input => true,
+            dirName,
+            creator => forkDir.creator,
+            optOnDelete => forkDir.optOnDelete,
+          };
+          merged.setDir(newDir);
+          forkDir.creator.each(arrow ->
+            recreatedMapperDirs.push((dirName, arrow))
+          );
+          (merged.unsafeGetEagerDir(dirName), None())
+        | Some(LazyDir _) -> return Failure(ConcurrentFork())
+        | Some(d @ EagerDir _) ->
+          // Validate type and generation BEFORE skipping empty `forkKeys`, so
+          // an empty new input dir colliding with a LazyDir, derived dir, or
+          // concurrently created input dir still rejects with ConcurrentFork().
+          if (!d.input || d.created >= since || forkDir.created >= since) {
+            return Failure(ConcurrentFork())
+          };
+          if (forkKeys.isEmpty() && !hasNewFeed) continue;
+          (originReset, originKeys) = d.inputChangesAfter(since, false);
+          if (originReset) {
+            return Failure(ConcurrentFork())
+          };
+          if (!forkKeys.isEmpty()) {
+            this.conflictPolicy match {
+            | FCPReject() ->
+              for (k in forkKeys) {
+                if (originKeys.contains(k)) {
+                  return Failure(ForkConflict(dirName, k))
+                }
+              }
+            | FCPLastWriteWins() -> void
+            }
+          };
+          (d, Some(originKeys))
+        };
+
+        if (hasNewFeed) {
+          for (feedName in forkDir.feeds) {
+            if (merged.maybeGetFeedDir(feedName).isNone()) {
+              fork.context.maybeGetFeedDir(feedName).each(forkFeed -> {
+                if (forkFeed.created >= since) {
+                  FeedDir::bind(
+                    merged,
+                    feedName,
+                    dirName,
+                    forkFeed.minRetainedTicks,
+                    forkFeed.maxJournalKeys,
+                  );
+                  !originDir = merged.unsafeGetEagerDir(dirName)
+                }
+              })
+            }
+          }
+        };
+
+        entries = mutable Vector[];
+        for (key in forkKeys) {
+          keyEntries = mutable Vector<(Path, Path, Array<File>)>[];
+          for (srcValue in forkDir.unsafeGetAllDataIterAfter(since, key)) {
+            (_, source, writer, values) = srcValue;
+            keyEntries.push((source, writer, values))
+          };
+          // Under FCPLastWriteWins, clear any distinct (source, writer) written
+          // concurrently by origin on the same key so fork replaces rather than
+          // accumulating values across sources.
+          if (
+            this.conflictPolicy is FCPLastWriteWins() &&
+            originKeysOpt.map(ks -> ks.contains(key)).default(false)
+          ) {
+            for (origVal in originDir.unsafeGetAllDataIterAfter(since, key)) {
+              (_, oSource, oWriter, _) = origVal;
+              if (!keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter)) {
+                entries.push((key, (oSource, oWriter, Array[])))
+              }
+            }
+          };
+          for (ke in keyEntries) {
+            entries.push((key, ke))
+          }
+        };
+        if (!entries.isEmpty()) {
+          originDir.unsafeWriteArraySourceMany(merged, entries.iterator())
+        }
+      }
+    };
+    merged.update();
+    // Ensure every recreated mapper-owned dir was actually adopted by its
+    // creator during `merged.update()`; otherwise reject instead of leaving
+    // an orphaned directory behind.
+    for ((dirName, arrow) in recreatedMapperDirs) {
+      adopted = merged.unsafeMaybeGetEagerDir(arrow.childName) match {
+      | Some(creatorDir) -> creatorDir.ownsSubDir(dirName)
+      | None() -> false
+      };
+      if (!adopted) {
+        return Failure(ConcurrentFork())
+      }
+    };
+    // Ensure every deleted mapper-owned dir was actually deleted again by
+    // `merged.update()`; an explicit `removeDir` that did not invalidate its
+    // creator would otherwise be silently lost.
+    for (dirName in deletedMapperDirs) {
+      if (merged.unsafeMaybeGetDir(dirName).isSome()) {
+        return Failure(ConcurrentFork())
+      }
+    };
+    (mergedSnap, newMergedPostponables) = merged
+      .clone()
+      .clearForkPostponables();
+    // Preserve origin's pre-existing postponables and deduplicate newly
+    // produced postponables against `fork.postponables` by unambiguous
+    // `dedupKey()`, so pre-existing dirs deleted only by the combined
+    // `origin + fork` state still run their `optOnDelete` callbacks.
+    // Because `FPostponable.created` differs between `fork` and `merged`
+    // timelines, unkeyed postponables (`dedupKey() == None()`) cannot be
+    // safely deduplicated with `native_eq`; reject conservatively if both
+    // sides carry unkeyed postponables to avoid duplicate execution.
+    forkPostponableKeys = mutable UnorderedSet<String>[];
+    hasForkUnkeyedPostponable = false;
+    fork.postponables.each(p ->
+      p.dedupKey() match {
+      | Some(k) -> _ = forkPostponableKeys.maybeInsert(k)
+      | None() -> !hasForkUnkeyedPostponable = true
+      }
+    );
+    keptPostponables = mutable Vector[];
+    origPostponables.each(p -> keptPostponables.push(p));
+    for (p in newMergedPostponables) {
+      p.dedupKey() match {
+      | Some(k) ->
+        if (!forkPostponableKeys.contains(k)) {
+          keptPostponables.push(p)
+        }
+      | None() ->
+        if (hasForkUnkeyedPostponable) {
+          return Failure(ConcurrentFork())
+        };
+        keptPostponables.push(p)
+      }
+    };
+    if (!keptPostponables.isEmpty()) {
+      m = mergedSnap.mclone();
+      keptPostponables.each(m.postpone);
+      !mergedSnap = m.clone()
+    };
+    Success(mergedSnap)
+  }
+}
+
 fun synchronizeForkNoGc(
   name: String,
   synchronizer: ForkSynchronizer,
@@ -6143,34 +6756,40 @@ fun synchronizeForkNoGc(
 ): void {
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  if (!contexts.has(Some(name))) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' doesn't exist.`)
-  };
-  fork = contexts.forks[name];
-  if (!contexts.has(fork.fork)) {
-    SKStore.gUnsafeFree(contexts);
-    SKStore.gGlobalUnlock();
-    invariant_violation(`Source of '${name}' fork doesn't exist.`)
-  };
-  origin = contexts.get(fork.fork);
-  tick = origin.getTick();
-  if (fork.update == tick) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    return void
-  };
-  synchronizer.sync(origin, fork) match {
-  | Success(synchronized) ->
-    new_contexts = contexts.update(name, synchronized, tick);
-    gUnsafeFree(contexts);
-    sync = UInt32::truncate(if (isSync) 1 else 0);
-    gContextsReplaceNoLock(new_contexts, sync);
-    gGlobalUnlock()
-  | Failure(ex) ->
-    SKStore.gUnsafeFree(contexts);
-    SKStore.gGlobalUnlock();
+  freed = false;
+  unlocked = false;
+  try {
+    if (!contexts.has(Some(name))) {
+      invariant_violation(`Fork with name '${name}' doesn't exist.`)
+    };
+    fork = contexts.forks[name];
+    if (!contexts.has(fork.fork)) {
+      invariant_violation(`Source of '${name}' fork doesn't exist.`)
+    };
+    origin = contexts.get(fork.fork);
+    tick = origin.getTick();
+    if (fork.update == tick) {
+      gUnsafeFree(contexts);
+      !freed = true;
+      gGlobalUnlock();
+      !unlocked = true
+    } else {
+      synchronizer.sync(origin, fork) match {
+      | Success(synchronized) ->
+        new_contexts = contexts.update(name, synchronized, tick);
+        gUnsafeFree(contexts);
+        !freed = true;
+        sync = UInt32::truncate(if (isSync) 1 else 0);
+        gContextsReplaceNoLock(new_contexts, sync);
+        gGlobalUnlock();
+        !unlocked = true
+      | Failure(ex) -> throw ex
+      }
+    }
+  } catch {
+  | ex ->
+    if (!freed) gUnsafeFree(contexts);
+    if (!unlocked) gGlobalUnlock();
     throw ex
   }
 }
@@ -6188,46 +6807,55 @@ fun mergeForkNoGc(
 ): void {
   SKStore.gGlobalLock();
   contexts = SKStore.gContextsGetNoLock();
-  if (!contexts.has(Some(name))) {
-    SKStore.gUnsafeFree(contexts);
-    SKStore.gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' doesn't exist.`)
-  };
-  fork = contexts.forks[name];
-  if (!contexts.has(fork.fork)) {
-    SKStore.gUnsafeFree(contexts);
-    SKStore.gGlobalUnlock();
-    invariant_violation(`Source of '${name}' fork doesn't exist.`)
-  };
-  origin = contexts.get(fork.fork);
-  start = origin.getTick();
-  result = if (start == fork.from) {
-    Success(fork.context)
-  } else {
-    synchronizer match {
-    | Some(sync) -> sync.sync(origin, fork)
-    | _ -> Failure(ConcurrentFork())
+  freed = false;
+  unlocked = false;
+  (mergedContexts, actions, start, forkTarget) = try {
+    if (!contexts.has(Some(name))) {
+      invariant_violation(`Fork with name '${name}' doesn't exist.`)
+    };
+    fork = contexts.forks[name];
+    if (!contexts.has(fork.fork)) {
+      invariant_violation(`Source of '${name}' fork doesn't exist.`)
+    };
+    invariant(
+      fork.update >= fork.from,
+      "Fork update tick cannot precede fork.from",
+    );
+    origin = contexts.get(fork.fork);
+    start = origin.getTick();
+    result = if (start == fork.update) {
+      Success(fork.context)
+    } else {
+      synchronizer match {
+      | Some(sync) -> sync.sync(origin, fork)
+      | _ -> Failure(ConcurrentFork())
+      }
+    };
+    result match {
+    | Success(merged) ->
+      new_context = merged.mclone();
+      new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
+      new_context.filterPersistents(origin, settings.persistentsFilter);
+      new_context.filterGlobals(origin, settings.globalsFilter);
+      new = contexts.check(fork.fork, new_context.clone(), fork.postponables);
+      !new.contexts = new.contexts.remove(name);
+      SKStore.gUnsafeFree(contexts);
+      !freed = true;
+      sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+      SKStore.gContextsReplaceNoLock(new.contexts, sync);
+      SKStore.gGlobalUnlock();
+      !unlocked = true;
+      (new.contexts, new.actions, start, fork.fork)
+    | Failure(ex) -> throw ex
     }
-  };
-  result match {
-  | Success(merged) ->
-    new_context = merged.mclone();
-    new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
-    new_context.filterPersistents(origin, settings.persistentsFilter);
-    new_context.filterGlobals(origin, settings.globalsFilter);
-    new = contexts.check(fork.fork, new_context.clone(), fork.postponables);
-    !new.contexts = new.contexts.remove(name);
-    SKStore.gUnsafeFree(contexts);
-    sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-    SKStore.gContextsReplaceNoLock(new.contexts, sync);
-    SKStore.gGlobalUnlock();
-    new.contexts.get(fork.fork).notifyAll(start, settings.ignoredSessions);
-    new.actions.each(fn -> fn())
-  | Failure(ex) ->
-    SKStore.gUnsafeFree(contexts);
-    SKStore.gGlobalUnlock();
+  } catch {
+  | ex ->
+    if (!freed) SKStore.gUnsafeFree(contexts);
+    if (!unlocked) SKStore.gGlobalUnlock();
     throw ex
-  }
+  };
+  mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
+  actions.each(fn -> fn())
 }
 
 fun removeForkNoGc(name: String, isSync: Bool = false): void {
@@ -6338,6 +6966,174 @@ fun removeFork(name: String, isSync: Bool = false): void {
 
 fun forkExists(name: String): Bool {
   gUnsafeContextsGet().forks.containsKey(name)
+}
+
+fun withObstack<T: frozen>(f: () ~> T): T {
+  pos = newObstack();
+  try {
+    res = f();
+    destroyObstackWithValue(pos, res)
+  } catch {
+  | exn ->
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
+  }
+}
+
+fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
+  stateSaved = newObstack();
+  state = initState;
+  loop {
+    pos = newObstack();
+    (nextState, keepGoing) = try {
+      res = f(state);
+      copied = destroyObstackWithValue(pos, res);
+      !state = collectObstackWithValueRaw(stateSaved, Box(copied.i0)).unbox();
+      (state, copied.i1)
+    } catch {
+    | exn ->
+      cexn = destroyObstackWithValue(pos, exn);
+      replaceExn(exn, cexn);
+      cexn2 = destroyObstackWithValue(stateSaved, cexn);
+      replaceExn(cexn, cexn2);
+      throw cexn2
+    };
+    if (!keepGoing) {
+      return destroyObstackWithValue(stateSaved, nextState)
+    }
+  }
+}
+
+fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
+  contexts = gUnsafeContextsGet();
+  pos = newObstack();
+  try {
+    context = contexts.get(fork).mclone();
+    res = f(context);
+    out = destroyObstackWithValue(pos, res);
+    gUnsafeFree(contexts);
+    out
+  } catch {
+  | exn ->
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    gUnsafeFree(contexts);
+    throw cexn
+  }
+}
+
+// Run `f` on an ephemeral fork of `fork` outside the global lock, then merge
+// its changes back via `synchronizer` under a single lock acquisition.
+// On error (from `f` or from `synchronizer`), nothing is committed.
+fun runForked<T: frozen>(
+  f: mutable Context ~> T,
+  synchronizer: ForkSynchronizer = DefaultForkSynchronizer(),
+  settings: ForkSettings = ForkSettings::keepall(),
+  fork: ?String = None(),
+): Result<T, .Exception> {
+  contexts = gUnsafeContextsGet();
+  pos = newObstack();
+  prepared = try {
+    originSnap = contexts.get(fork);
+    startTick = originSnap.getTick();
+    startMutationSeq = originSnap.getMutationSeq();
+    baseMeta = Some(originSnap.forkMetaBaseline());
+    forkCtx = originSnap.mclone();
+    value = f(forkCtx);
+    (cleanForkSnap, forkPostponables) = forkCtx.clone().clearForkPostponables();
+    localFork = Fork(
+      cleanForkSnap,
+      startTick,
+      startTick,
+      fork,
+      forkPostponables,
+      baseMeta,
+    );
+    Success(
+      (
+        startTick,
+        startMutationSeq,
+        cleanForkSnap,
+        forkPostponables,
+        localFork,
+        value,
+      ),
+    )
+  } catch {
+  | exn -> Failure(exn)
+  };
+  (
+    startTick,
+    startMutationSeq,
+    cleanForkSnap,
+    forkPostponables,
+    localFork,
+    value,
+  ) = prepared match {
+  | Success(v) -> v
+  | Failure(exn) ->
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    gUnsafeFree(contexts);
+    return Failure(cexn)
+  };
+
+  gGlobalLock();
+  latestContexts = gContextsGetNoLock();
+  committed = try {
+    latestOrigin = latestContexts.get(fork);
+    latestTick = latestOrigin.getTick();
+    syncResult = if (
+      latestTick == startTick &&
+      latestOrigin.getMutationSeq() == startMutationSeq
+    ) {
+      Success(cleanForkSnap)
+    } else {
+      synchronizer.sync(latestOrigin, localFork)
+    };
+    syncResult match {
+    | Success(merged) ->
+      new_context = merged.mclone();
+      new_context.filterSubscriptions(
+        latestOrigin,
+        settings.subscriptionsFilter,
+      );
+      new_context.filterPersistents(latestOrigin, settings.persistentsFilter);
+      new_context.filterGlobals(latestOrigin, settings.globalsFilter);
+      new_context.purge();
+      new = latestContexts.check(fork, new_context.clone(), forkPostponables);
+      sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+      gContextsReplaceNoLock(new.contexts, sync);
+      Success((latestTick, new))
+    | Failure(exn) -> Failure(exn)
+    }
+  } catch {
+  | exn -> Failure(exn)
+  };
+  gGlobalUnlock();
+
+  committed match {
+  | Success((latestTick, new)) ->
+    out = try {
+      new.contexts.get(fork).notifyAll(latestTick, settings.ignoredSessions);
+      new.actions.each(fn -> fn());
+      destroyObstackWithValue(pos, value)
+    } catch {
+    | exn ->
+      cexn = destroyObstackWithValue(pos, exn);
+      replaceExn(exn, cexn);
+      gUnsafeFreeTwo(latestContexts, contexts);
+      throw cexn
+    };
+    gUnsafeFreeTwo(latestContexts, contexts);
+    Success(out)
+  | Failure(exn) ->
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    gUnsafeFreeTwo(latestContexts, contexts);
+    Failure(cexn)
+  }
 }
 
 module end;

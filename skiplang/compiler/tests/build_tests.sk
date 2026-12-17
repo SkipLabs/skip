@@ -1298,6 +1298,7 @@ define external i64 @sk_ext(i64 %x) {
 @g = hidden constant i64 42
 @pub_g = local_unnamed_addr constant i64 99
 @ext_decl = external global i64
+@__ehdr_start = extern_weak hidden constant i64, align 8
 `;
   rewritten = BuildRunner.makeAvailableExternallyIr(sampleIr);
   T.expectTrue(
@@ -1317,6 +1318,231 @@ define external i64 @sk_ext(i64 %x) {
     ),
   );
   T.expectTrue(rewritten.contains("@ext_decl = external global i64"));
+  T.expectTrue(
+    rewritten.contains(
+      "@__ehdr_start = extern_weak hidden constant i64, align 8",
+    ),
+  );
+
+  // Runtime pre-LTO safety: mutable internal/private globals, TLS/addrspace/
+  // visibility preservation, appending ctors/dtors, modifier-prefixed and
+  // internal aliases/ifuncs, address-significant local constants, linkonce_odr
+  // taint, quoted/spaced comdat clauses, `define external`, backslash strings,
+  // and `!callees` metadata sanitization — verified end-to-end by llvm-as +
+  // opt -passes=verify (two separate subprocesses without POSIX pipe masking).
+  runtimeIr = `
+$"a)b" = comdat any
+$comdat_fn = comdat any
+@g_mut_state = internal global i64 0, align 8
+@g_priv_state = private thread_local global ptr null, align 8
+@k_sentinel = internal constant i64 7, align 8
+@.str.ok = private unnamed_addr constant [3 x i8] c"ok\\00", align 1
+@.str.bs = private unnamed_addr constant [5 x i8] c"foo\\5c\\00", align 1
+@g_tls_ref = dso_local hidden thread_local(localexec) global ptr @g_mut_state, align 8
+@g_as = dso_local addrspace(1) global ptr addrspace(1) null, align 8
+@g_as_tainted = dso_local addrspace(1) global ptr addrspace(1) addrspacecast (ptr @g_mut_state to ptr addrspace(1)), align 8
+@g_def = dso_local global i64 42, align 8
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init_rt, ptr null }]
+@llvm.used = appending global [1 x ptr] [ptr @pure_fast], section "llvm.metadata"
+@fn_alias = dso_local hidden alias i32 (i32), ptr @pure_fast
+@var_alias = dso_local unnamed_addr alias i64, ptr @g_def
+@as_alias = dso_local hidden alias ptr addrspace(1), ptr addrspace(1) @g_as
+@priv_ext_alias = internal alias i32 (i32), ptr @pure_fast
+@lo_ext_alias = linkonce_odr alias i32 (i32), ptr @pure_fast
+@my_ifunc = dso_local ifunc i64 (ptr), ptr @resolver
+@g_comdat = dso_local constant i64 99, comdat($"a)b"), align 8
+@g_linkonce_tainted = linkonce_odr global ptr @g_mut_state, comdat($comdat_fn), align 8
+@g_linkonce_clean = linkonce_odr constant i64 5, comdat($comdat_fn), align 8
+
+declare void @init_rt()
+
+define ptr @resolver() {
+  ret ptr null
+}
+
+define internal void @touch_state() {
+  store i64 1, ptr @g_mut_state, align 8
+  ret void
+}
+
+define linkonce_odr void @lo_touch() comdat($comdat_fn) {
+  call void @touch_state()
+  ret void
+}
+
+define dso_local void @slow_path() {
+  call void @touch_state()
+  ret void
+}
+
+define dso_local ptr @get_sentinel() {
+  ret ptr @k_sentinel
+}
+
+define dso_local i32 @call_priv_alias(i32 %x) {
+  %r = call i32 @priv_ext_alias(i32 %x)
+  ret i32 %r
+}
+
+define dso_local i32 @call_lo_alias(i32 %x) {
+  %r = call i32 @lo_ext_alias(i32 %x)
+  ret i32 %r
+}
+
+define dso_local i32 @pure_fast(i32 %x) comdat ($comdat_fn) {
+  call void @slow_path()
+  ret i32 %x
+}
+
+define external dso_local i32 @ext_explicit(i32 %x) {
+  ret i32 %x
+}
+
+define dso_local void @indirect_calls(ptr %fp1, ptr %fp2, ptr %fp3) {
+  call void %fp1(), !callees !0
+  call void %fp2(), !callees !1
+  call void %fp3(), !callees !12
+  ret void
+}
+
+define dso_local ptr @get_str() {
+  ret ptr @.str.ok
+}
+
+!0 = !{ptr @touch_state, ptr @pure_fast}
+!1 = !{ptr @touch_state}
+!12 = !{ptr @pure_fast}
+`;
+  rtOut = BuildRunner.makeAvailableExternallyIr(runtimeIr);
+  T.expectFalse(rtOut.contains("@g_mut_state ="));
+  T.expectFalse(rtOut.contains("@g_priv_state ="));
+  T.expectFalse(rtOut.contains("@k_sentinel ="));
+  T.expectFalse(rtOut.contains("@llvm.global_ctors"));
+  T.expectFalse(rtOut.contains("@llvm.used"));
+  T.expectFalse(rtOut.contains("@priv_ext_alias ="));
+  T.expectFalse(rtOut.contains("@lo_ext_alias ="));
+  T.expectFalse(rtOut.contains("@g_linkonce_tainted ="));
+  T.expectFalse(rtOut.contains("define internal void @touch_state"));
+  T.expectFalse(rtOut.contains("define linkonce_odr void @lo_touch"));
+  T.expectFalse(rtOut.contains("declare void @lo_touch"));
+  T.expectTrue(rtOut.contains("declare dso_local void @slow_path()"));
+  T.expectTrue(rtOut.contains("declare dso_local ptr @get_sentinel()"));
+  T.expectTrue(
+    rtOut.contains("declare dso_local i32 @call_priv_alias(i32 %x)"),
+  );
+  T.expectTrue(rtOut.contains("declare dso_local i32 @call_lo_alias(i32 %x)"));
+  T.expectFalse(
+    rtOut.contains("define available_externally dso_local void @slow_path"),
+  );
+  // External fast path calling demoted external slow_path stays available_externally!
+  T.expectTrue(
+    rtOut.contains(
+      "define available_externally dso_local i32 @pure_fast(i32 %x)",
+    ),
+  );
+  T.expectTrue(
+    rtOut.contains(
+      "define available_externally dso_local i32 @ext_explicit(i32 %x)",
+    ),
+  );
+  T.expectFalse(rtOut.contains("available_externally external"));
+  T.expectFalse(rtOut.contains("comdat($comdat_fn)"));
+  T.expectFalse(rtOut.contains("comdat($\"a)b\")"));
+  // Immutable private unnamed_addr constant and its caller remain available_externally.
+  T.expectTrue(rtOut.contains("@.str.ok = private unnamed_addr constant"));
+  T.expectTrue(
+    rtOut.contains("define available_externally dso_local ptr @get_str()"),
+  );
+  // Demoted globals preserve TLS, addrspace, visibility, and DSO modifiers.
+  T.expectTrue(
+    rtOut.contains(
+      "@g_tls_ref = external dso_local hidden thread_local(localexec) global ptr",
+    ),
+  );
+  T.expectTrue(
+    rtOut.contains(
+      "@g_as_tainted = external dso_local addrspace(1) global ptr addrspace(1)",
+    ),
+  );
+  // Modifier-prefixed alias/ifunc preserve modifiers, aliasee addrspace, and distinguish data types with `(`.
+  T.expectTrue(rtOut.contains("declare dso_local hidden i32 @fn_alias(i32)"));
+  T.expectTrue(
+    rtOut.contains("@var_alias = external dso_local unnamed_addr global i64"),
+  );
+  T.expectTrue(
+    rtOut.contains(
+      "@as_alias = external dso_local hidden addrspace(1) global ptr addrspace(1)",
+    ),
+  );
+  T.expectTrue(rtOut.contains("declare dso_local i64 @my_ifunc(ptr)"));
+  T.expectFalse(rtOut.contains("available_externally dso_local hidden alias"));
+  T.expectTrue(
+    rtOut.contains(
+      "@g_comdat = available_externally dso_local constant i64 99, align 8",
+    ),
+  );
+  T.expectTrue(
+    rtOut.contains("@g_linkonce_clean = linkonce_odr constant i64 5, align 8"),
+  );
+  // `!callees` attachments whose MDNode contains any tainted callee are
+  // dropped completely (never shrunk!) without colliding `!1` against `!12`,
+  // while the MDNodes themselves remain defined (sanitized) for any shared use.
+  T.expectFalse(rtOut.contains("!callees !0"));
+  T.expectFalse(rtOut.contains("!callees !1\n"));
+  T.expectTrue(rtOut.contains("call void %fp3(), !callees !12"));
+  T.expectTrue(rtOut.contains("!0 = !{ptr null, ptr @pure_fast}"));
+  T.expectTrue(rtOut.contains("!1 = !{ptr null}"));
+  T.expectTrue(rtOut.contains("!12 = !{ptr @pure_fast}"));
+
+  // Verify backslash-terminated LLVM string literals do not desync lexing.
+  bsIr = `@.bs = private unnamed_addr constant [4 x i8] c"foo\\"
+@mut_after_bs = internal global i64 0
+define dso_local void @after_bs() {
+  store i64 1, ptr @mut_after_bs
+  ret void
+}
+`;
+  bsOut = BuildRunner.makeAvailableExternallyIr(bsIr);
+  T.expectTrue(bsOut.contains("declare dso_local void @after_bs()"));
+
+  // End-to-end LLVM IR verification of BOTH input fixture and rewritten output
+  // via separate `llvm-link` (parse + bitcode encode) and `opt -passes=verify`
+  // invocations (no POSIX shell pipe).
+  verifyIr = (label: String, irText: String) -> {
+    base = Path.join(
+      "/tmp",
+      `skc_verify_${label}_${Time.time_ns()}_${SKStore.genSym(0)}`,
+    );
+    llPath = `${base}.ll`;
+    bcPath = `${base}.bc`;
+    try {
+      FileSystem.writeTextFile(llPath, irText);
+      System.subprocess(Array["llvm-link", llPath, "-o", bcPath]) match {
+      | Success(ap) ->
+        T.expectTrue(
+          ap.success(),
+          `llvm-link failed on ${label}:\n${ap.stderr}\n--- IR ---\n${irText}`,
+        )
+      | Failure(err) -> T.fail(`failed to run llvm-link: ${err.getMessage()}`)
+      };
+      System.subprocess(
+        Array["opt", "-passes=verify", "-disable-output", bcPath],
+      ) match {
+      | Success(vp) ->
+        T.expectTrue(
+          vp.success(),
+          `opt -passes=verify failed on ${label}:\n${
+            vp.stderr
+          }\n--- IR ---\n${irText}`,
+        )
+      | Failure(err) -> T.fail(`failed to run opt: ${err.getMessage()}`)
+      }
+    } finally {
+      _ = System.subprocess(Array["rm", "-f", "--", llPath, bcPath])
+    }
+  };
+  verifyIr("input", runtimeIr);
+  verifyIr("output", rtOut);
   T.expectTrue(
     BuildRunner.matchesSkipHelperSelector(
       "/work/app/src/Wrappers.sk\n#shard:0",
@@ -1431,6 +1657,149 @@ define i64 @llvm_entry(i64 %x) {
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
+fun testRunnerPreLtoCUnitAndNoStamps(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_prelto_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  aC = Path.join(tmpRoot, "a.c");
+  bC = Path.join(tmpRoot, "b.c");
+  FileSystem.writeTextFile(
+    aC,
+    `int helper_val(void) { return 40 + EXTRA_VAL; }\n`,
+  );
+  FileSystem.writeTextFile(
+    bC,
+    `extern int helper_val(void);
+int combined_val(void) { return helper_val() + 2; }
+`,
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("rt", tmpRoot)],
+    Array[],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "rt",
+        "rt_c",
+        tmpRoot,
+        aC,
+        "clang",
+        Array["-O2"],
+        Array[],
+        Array[tmpRoot],
+        Array[tmpRoot],
+        Map[],
+        Array[],
+        Array[],
+        Array["EXTRA_VAL=1"],
+        Array["EXTRA_VAL=0"],
+        Array[],
+        true,
+        Some("libtest_rt.bc"),
+      ),
+      BuildPlan.CTranslationUnit(
+        "rt",
+        "rt_c",
+        tmpRoot,
+        bC,
+        "clang",
+        Array["-O2"],
+        Array[],
+        Array[tmpRoot],
+        Array[tmpRoot],
+        Map[],
+        Array[],
+        Array[],
+        Array["EXTRA_VAL=1"],
+        Array["EXTRA_VAL=0"],
+        Array[],
+        true,
+        Some("libtest_rt.bc"),
+      ),
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  opts = BuildRunner.BuildOptions(target, objDir){optLevel => 2, pic => false};
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  // Two C files merged into ONE pre-LTO native object + libtest_rt.bc emitted.
+  T.expectEq(r1.objectFiles.size(), 1);
+  T.expectTrue(r1.objectFiles[0].endsWith("_lto.o"));
+  T.expectTrue(FileSystem.exists(r1.objectFiles[0]));
+  bcPath = Path.join(objDir, "libtest_rt.bc");
+  T.expectTrue(FileSystem.exists(bcPath));
+
+  // Verify ZERO .stamp files were written anywhere under tmpRoot.
+  stamps = FileSystem.readFilesRecursive(tmpRoot, fn -> fn.endsWith(".stamp"));
+  T.expectEq(stamps.size(), 0);
+
+  // Verify merged bitcode contains both helper_val and combined_val.
+  disRes = System.subprocess(
+    Array["llvm-link", "-S", bcPath, "-o", "-"],
+  ).fromSuccess();
+  T.expectTrue(disRes.success());
+  T.expectTrue(disRes.stdout.contains("helper_val"));
+  T.expectTrue(disRes.stdout.contains("combined_val"));
+
+  // Incremental no-op rebuild skips all C compiles and keeps exact objects & bitcode.
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.recompiledCUnits, 0);
+  T.expectEq(r2.skippedCUnits, 2);
+  T.expectEq(r2.objectFiles, r1.objectFiles);
+
+  // Cross-process --one-shot reuse via declbuild-seals.json (fresh Context).
+  freshCtx = SKStore.Context::mcreate{};
+  rOneShot = BuildRunner.runPlan(freshCtx, plan, opts);
+  T.expectEq(rOneShot.objectFiles, r1.objectFiles);
+  T.expectEq(rOneShot.recompiledCUnits, 0);
+  T.expectEq(rOneShot.skippedCUnits, 2);
+
+  // Deleting libtest_rt.bc and _lto.o must regenerate both on rebuild.
+  _ = System.subprocess(Array["rm", "-f", "--", bcPath, r1.objectFiles[0]]);
+  T.expectFalse(FileSystem.exists(bcPath));
+  T.expectFalse(FileSystem.exists(r1.objectFiles[0]));
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.objectFiles, r1.objectFiles);
+  T.expectTrue(FileSystem.exists(bcPath));
+  T.expectTrue(FileSystem.exists(r3.objectFiles[0]));
+
+  // Editing a.c invalidates only a.c and updates the merged bitcode/object.
+  oldObjHash = BuildManifest.hashFileOnDisk(r3.objectFiles[0]);
+  oldBcHash = BuildManifest.hashFileOnDisk(bcPath);
+  FileSystem.writeTextFile(
+    aC,
+    `int helper_val(void) { return 100 + EXTRA_VAL; }\n`,
+  );
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.recompiledCUnits, 1);
+  T.expectEq(r4.skippedCUnits, 1);
+  T.expectTrue(BuildManifest.hashFileOnDisk(r4.objectFiles[0]) != oldObjHash);
+  T.expectTrue(BuildManifest.hashFileOnDisk(bcPath) != oldBcHash);
+
+  // Disabling pre-lto removes orphan emitted bitcode and falls back to 2 .o files.
+  noLtoPlan = BuildPlan.Plan(
+    plan.modules,
+    Array[],
+    plan.cUnits.map(u -> u with {preLto => false, emitBitcode => None()}),
+  );
+  r5 = BuildRunner.runPlan(ctx, noLtoPlan, opts);
+  T.expectEq(r5.objectFiles.size(), 2);
+  T.expectFalse(FileSystem.exists(bcPath));
+
+  // Still zero .stamp files anywhere under tmpRoot.
+  stampsEnd = FileSystem.readFilesRecursive(tmpRoot, fn ->
+    fn.endsWith(".stamp")
+  );
+  T.expectEq(stampsEnd.size(), 0);
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1487,6 +1856,10 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "runner_incremental_llvm_unit_with_inline_bc",
         func => () ~> testRunnerIncrementalLlvmUnitWithInlineBc(),
+      },
+      T.Test{
+        name => "runner_pre_lto_c_unit_and_no_stamps",
+        func => () ~> testRunnerPreLtoCUnitAndNoStamps(),
       },
     ],
   )

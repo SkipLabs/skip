@@ -97,7 +97,7 @@ fun alterTable(
 
   oldDescr = tableDir.maybeGet(context, sid) match {
   | None() -> error(pos, "Table '" + name + "' does not exist")
-  | Some(descr) -> getLatestDirDescr(context, descr)
+  | Some(descr) -> descr
   };
   dirName = oldDescr.dirName;
   dir = context.unsafeGetEagerDir(dirName);
@@ -221,11 +221,7 @@ fun alterTableExtractColumn(
   stmts: Array<P.Stmt>,
   queryParams: Map<String, P.Value>,
   options: Options,
-): ?(
-  mutable SKStore.Context,
-  mutable SKStore.Context,
-  SKStore.Context,
-) ~> void {
+): void {
   // First, validate that the transaction has the expected form:
   // (1) CREATE TABLE t_c AS SELECT c, id, skdb_access, true AS skdb_original FROM t;
   //   i.e. create-table-as-select from some table `t` with selected columns (in any order)
@@ -363,54 +359,37 @@ fun alterTableExtractColumn(
 
   user = context.getGlobal("USER").map(UserFile::type);
   evaluator = Evaluator{options, user};
-  Some((context, delta, root) ~> {
-    // NB: lie about being inTransaction, since we're under lock here
-    evaluator.stmt(context, queryParams, createStmt, false) match {
-    | Some(op) -> op(context, delta, root)
-    | None() ->
-      error(
-        stmts[0].pos,
-        "Failed to create table for extract-column transaction",
-      )
-    };
-    evaluator.stmt(
-      context,
-      queryParams,
-      originalUniqueConstraint,
-      false,
-    ) match {
-    | Some(op) -> op(context, delta, root)
-    | None() ->
-      error(
-        stmts[0].pos,
-        "Unique skdb_original constraint failed for extract-column transaction",
-      )
-    };
+  outputs = mutable Vector<SelectOutput>[];
+  // NB: lie about being inTransaction, since we're under lock here
+  evaluator.stmt(context, queryParams, createStmt, false, outputs);
+  evaluator.stmt(
+    context,
+    queryParams,
+    originalUniqueConstraint,
+    false,
+    outputs,
+  );
+  context.update();
 
-    alterTableDropColumn(
-      context,
-      stmts[1].pos,
-      sourceTable.name,
-      colIdx,
-      options,
-    );
+  alterTableDropColumn(
+    context,
+    stmts[1].pos,
+    sourceTable.name,
+    colIdx,
+    options,
+  );
 
-    resetIndexes(context, sourceTable.name);
-    legacyView = createLegacyView(
-      context,
-      sourceTable.name,
-      dataCol,
-      pkCol,
-      createStmt,
-    );
+  resetIndexes(context, sourceTable.name);
+  legacyView = createLegacyView(
+    context,
+    sourceTable.name,
+    dataCol,
+    pkCol,
+    createStmt,
+  );
 
-    evaluator.stmt(context, queryParams, legacyView, false) match {
-    | Some(op) ->
-      op(context, delta, root);
-      bindLegacyViewFeedDir(context, sourceTable.name)
-    | None() -> error(createStmt.pos, "")
-    }
-  })
+  evaluator.stmt(context, queryParams, legacyView, false, outputs);
+  bindLegacyViewFeedDir(context, sourceTable.name);
 }
 
 // Re-create indexes on changed table, in case they reference a column whose index has changed

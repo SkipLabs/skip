@@ -4,13 +4,15 @@
   "type": "module",
   "exports": {
     ".": {
+      "browser": "./dist/src/browser.js",
+      "bun": "./dist/src/node.js",
       "node": "./dist/src/node.js",
       "default": "./dist/src/browser.js"
     }
   },
   "scripts": {
     "build": "npm run typecheck && if [ -z \"$SKIP_NATIVE_BUILDS_IF_PRESENT\" ] || [ ! -f dist/src/libskipruntime.wasm ]; then skargo build -r --jobs \"${SKARGO_JOBS:-4}\" --target wasm32-unknown-unknown --lib --manifest-path=../skiplang/ffi/Skargo.toml --target-dir=../skiplang/ffi/target/wasm --out-dir=./dist/src/; else echo \"dist/src/libskipruntime.wasm present; skipping skargo build (SKIP_NATIVE_BUILDS_IF_PRESENT)\"; fi",
-    "typecheck": "node ../../prebuild.mjs skipwasm-std skipwasm-json && tsc",
+    "typecheck": "node --experimental-strip-types --disable-warning=ExperimentalWarning ../../prebuild.mts skipwasm-std skipwasm-json && tsc",
     "clean": "rm -rf dist tsconfig.tsbuildinfo skipwasm-std skipwasm-json",
     "lint": "eslint"
   },

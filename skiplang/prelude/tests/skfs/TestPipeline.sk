@@ -18,7 +18,7 @@ class PipelineOwnershipError(message: String) extends Exception {
 
 @test
 fun testPipelineErrorReleasesSnapshotBeforeHandler(): void {
-  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop(None()));
+  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop());
   references = pipelineRootReferences();
   SKStore.runPipeline(
     SKStore.Context::create{},
@@ -47,7 +47,7 @@ fun testPipelineErrorReleasesSnapshotBeforeHandler(): void {
 
 @test
 fun testRunWithResultErrorReleasesSnapshot(): void {
-  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop(None()));
+  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop());
   references = pipelineRootReferences();
   for (_ in Range(0, 5)) {
     result: Result<Int, Exception> = SKStore.runWithResult(context ~> {
@@ -212,7 +212,7 @@ fun testContextSyncRunsPostponedActions(): void {
   // Exercise both SKIP_context_sync_no_lock (synchronizer = None) and
   // SKIP_context_sync (synchronizer = Some) returning ContextsWithActions
   // with a non-empty actions queue and updated interned Contexts.
-  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop(None()));
+  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop());
 
   SKStore.runWithGc(SKStore.Context::create{}, context ~> {
     context.setGlobal("SYNC_ACTION_NO_LOCK", SKStore.IntFile(7));
@@ -231,38 +231,28 @@ fun testContextSyncRunsPostponedActions(): void {
         context.getTick(),
       ),
     );
-    SKStore.CStop(None())
+    SKStore.CStop()
   });
 
-  synchronizer = SKStore.Synchronizer(
-    (_, _, _) ~> void,
-    (newRoot, _, _) ~> {
-      newRoot.postpone(
-        RecordingFPostponable(
-          ctx ~> {
-            v = SKStore.IntFile::type(
-              ctx.getGlobal("SYNC_ACTION_WITH_LOCK").fromSome(),
-            ).value;
-            SKTest.expectEq(v, 11);
-            _ = SKStore.runWithResult(c ~> {
-              c.setGlobal("SYNC_ACTION_WITH_LOCK_RAN", SKStore.IntFile(v * 2));
-              void
-            })
-          },
-          newRoot.getTick(),
-        ),
-      );
-      false
-    },
-    _ ~> void,
-  );
-  res = SKStore.runWithResult(
-    context ~> {
-      context.setGlobal("SYNC_ACTION_WITH_LOCK", SKStore.IntFile(11));
-      11
-    },
-    Some(synchronizer),
-  );
+  res = SKStore.runWithResult(context ~> {
+    context.setGlobal("SYNC_ACTION_WITH_LOCK", SKStore.IntFile(11));
+    context.postpone(
+      RecordingFPostponable(
+        ctx ~> {
+          v = SKStore.IntFile::type(
+            ctx.getGlobal("SYNC_ACTION_WITH_LOCK").fromSome(),
+          ).value;
+          SKTest.expectEq(v, 11);
+          _ = SKStore.runWithResult(c ~> {
+            c.setGlobal("SYNC_ACTION_WITH_LOCK_RAN", SKStore.IntFile(v * 2));
+            void
+          })
+        },
+        context.getTick(),
+      ),
+    );
+    11
+  });
   SKTest.expectEq(res.fromSuccess(), 11);
   SKStore.withContext(context -> {
     SKTest.expectEq(
@@ -367,7 +357,7 @@ fun testEnvFlagCacheAcrossPersistedSessions(): void {
 
 @test
 fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
-  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop(None()));
+  SKStore.runWithGc(SKStore.Context::create{}, _ ~> SKStore.CStop());
   references = pipelineRootReferences();
   SKStore.runWithGcState(
     SKStore.Context::create{},
@@ -378,7 +368,7 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
       nextSeen = seen.concat(Array[tag]);
       if (step < 3) {
         context.setGlobal("RUN_WITH_GC_STATE_LAST", SKStore.StringFile(tag));
-        ((step + 1, nextSeen), SKStore.CContinue(None()))
+        ((step + 1, nextSeen), SKStore.CContinue())
       } else {
         SKTest.expectEq(
           nextSeen,
@@ -388,7 +378,7 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
           "RUN_WITH_GC_STATE_FINAL",
           SKStore.StringFile(nextSeen.join(",")),
         );
-        ((step + 1, nextSeen), SKStore.CStop(None()))
+        ((step + 1, nextSeen), SKStore.CStop())
       }
     },
   );
@@ -409,7 +399,6 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
     (_, state) ~> {
       throw PipelineOwnershipError("state error " + state[0])
     },
-    None(),
     false,
     None(),
     exn ~> {

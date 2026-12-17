@@ -141,10 +141,8 @@ fun updatePackageFiles(
   get_file_contents: String ~> String,
   make_input_source_path: (String, String) ~> String,
 ): void {
-  (modified_files, removed_files) = packageDir.unsafeMaybeGet(
-    context,
-    InputPackageName(name),
-  ) match {
+  oldPkgOpt = packageDir.unsafeMaybeGet(context, InputPackageName(name));
+  (modified_files, removed_files) = oldPkgOpt match {
   | Some(old_pkg) -> pkgDelta(old_pkg, pkg)
   | None() -> (pkg.srcs.map(s -> (pkg.base_dir, s.i0)), Array[])
   };
@@ -200,11 +198,24 @@ fun writeFiles(
       },
       make_input_source_path,
     );
-    updatePackageEnv(
-      context,
-      lib_name_opt,
-      Environ.vars().collect(Array).concat(Array[("SKC_VERSION", kSkcVersion)]),
-    );
+    envEntries = mutable Vector<(String, String)>[];
+    hasSrcHash = false;
+    hasGitHash = false;
+    for ((k, v) in Environ.vars()) {
+      if (k == "SKC_SRC_HASH") {
+        if (v.isEmpty()) continue;
+        !hasSrcHash = true
+      };
+      if (k == "GIT_COMMIT_HASH") {
+        if (v.isEmpty()) continue;
+        !hasGitHash = true
+      };
+      envEntries.push((k, v))
+    };
+    if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
+    if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
+    envEntries.push(("SKC_VERSION", kSkcVersion));
+    updatePackageEnv(context, lib_name_opt, envEntries.toArray());
   };
 
   // For each (transitive) dependency, invalidate files that were
@@ -318,10 +329,17 @@ fun writeDeclarativeModules(
       }
     }
   });
-  context.setPersistent(
-    kDeclarativeModulesKey,
-    DeclarativeModuleListFile(modules.map(m -> m.moduleName)),
-  )
+  prevNames = context
+    .getPersistent(kDeclarativeModulesKey)
+    .map(f -> DeclarativeModuleListFile::type(f).names)
+    .default(Array[]);
+  curNames = modules.map(m -> m.moduleName);
+  if (curNames != prevNames) {
+    context.setPersistent(
+      kDeclarativeModulesKey,
+      DeclarativeModuleListFile(curNames),
+    )
+  }
 }
 
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.
@@ -348,7 +366,10 @@ fun registerPackageEnvDir(
   pkg_opt: ?String,
 ): void {
   envDirName = packageEnvDirName(pkg_opt);
-  if (!context.newDirs.contains(envDirName)) {
+  if (
+    !context.newDirs.contains(envDirName) &&
+    context.unsafeMaybeGetEagerDir(envDirName).isNone()
+  ) {
     _ = context.mkdir(
       SKStore.SID::keyType,
       SKStore.StringFile::type,

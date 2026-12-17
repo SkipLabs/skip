@@ -143,14 +143,14 @@ fun isDisasm(f: IR.Function, conf: Config.Config): Bool {
 }
 
 fun computeSignature(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SignatureFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
 ): void {
   f = values.first.value;
-  conf = config.get(context, SKStore.IID(0)).value;
+  conf = r.get(config, SKStore.IID(0)).value;
   isNative = f.kind == IR.KNative();
   exportAnn = if (conf.isWasm()) "@wasm_export" else "@cpp_export";
   explicit = (if (isNative) {
@@ -500,7 +500,7 @@ fun tryEvalConst(f: IR.Function): ?Array<IR.Constant> {
 }
 
 fun computeConstValues(
-  _context: mutable SKStore.Context,
+  _r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, ConstValuesFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
@@ -590,7 +590,7 @@ const kPureTypeSwitchIntrinsics: SSet = SSet[
 ];
 
 mutable class FunEmitter(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   f: IR.Function,
   sig: Signature,
   sigs: SKStore.EHandle<SKStore.SID, SignatureFile>,
@@ -837,8 +837,8 @@ mutable class FunEmitter(
     this.layoutCache.maybeGet(cls.value) match {
     | Some(l) -> l
     | None() ->
-      l = this.layouts.maybeGet(
-        this.context,
+      l = this.context.maybeGet(
+        this.layouts,
         ReactiveModel.ClassKey::create(cls.typ),
       ) match {
       | Some(file) -> file.value
@@ -853,7 +853,7 @@ mutable class FunEmitter(
     this.sigCache.maybeGet(id) match {
     | Some(s) -> s
     | None() ->
-      s = this.sigs.maybeGet(this.context, SKStore.SID(id.toString())) match {
+      s = this.context.maybeGet(this.sigs, SKStore.SID(id.toString())) match {
       | Some(file) -> file.value
       | None() -> invariant_violation(`No signature for ${id}`)
       };
@@ -1109,7 +1109,7 @@ mutable class FunEmitter(
           flush()
         | IR.GetConst(_, _, name, _) ->
           if (
-            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+            this.context.maybeGet(this.constValues, SKStore.SID(name)).isNone()
           ) {
             flush()
           }
@@ -1786,7 +1786,7 @@ mutable class FunEmitter(
           }
         | IR.GetConst(_, _, name, _) ->
           if (
-            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+            this.context.maybeGet(this.constValues, SKStore.SID(name)).isNone()
           ) {
             killAll()
           }
@@ -2010,7 +2010,7 @@ mutable class FunEmitter(
       for (p in b.positions) keep(p);
       keep(b.terminatorPos)
     };
-    this.!positions = SourcePositions.Table::readSymbols(
+    this.!positions = SourcePositions.Table::readSymbolsPure(
       this.context,
       symbols.map((_, s) -> s.chill()).chill(),
     )
@@ -2047,8 +2047,8 @@ mutable class FunEmitter(
   // The debug type of a source variable of canonical type `t`, and how its
   // scalar values map to it. Returns None() when the type is not described.
   mutable fun varType(t: O.GTapply, name: String): ?VarType {
-    layout = this.layouts.maybeGet(
-      this.context,
+    layout = this.context.maybeGet(
+      this.layouts,
       ReactiveModel.ClassKey::create(t),
     ).map(f -> f.value);
     layout match {
@@ -2702,7 +2702,7 @@ mutable class FunEmitter(
         // is unreachable at runtime (no instance of any receiver subtype can
         // exist).
         slotKey = vtableSlotKey(selector, resultTypes);
-        this.vtableSlots.maybeGet(this.context, SKStore.SID(slotKey)) match {
+        this.context.maybeGet(this.vtableSlots, SKStore.SID(slotKey)) match {
         | Some(slot) ->
           recvBase = this.irTy(args[0]).cls.typ.generic.nameStr();
           scopedSlot = recvBase + "::" + slotKey;
@@ -2770,15 +2770,15 @@ mutable class FunEmitter(
     };
     if (taggedSubs.isEmpty()) return false;
     slotKey = vtableSlotKey(selector, resultTypes);
-    slot = this.vtableSlots.maybeGet(this.context, SKStore.SID(slotKey)) match {
+    slot = this.context.maybeGet(this.vtableSlots, SKStore.SID(slotKey)) match {
     | Some(s) -> s
     | None() -> return false
     };
     argParamTypes = args.map(a -> paramType(this.ty(a)));
     resolved = mutable Vector<Signature>[];
     for (sub in taggedSubs) {
-      entries = this.dispatch.maybeGet(
-        this.context,
+      entries = this.context.maybeGet(
+        this.dispatch,
         ReactiveModel.ClassKey::create(sub.cls.typ),
       ) match {
       | Some(d) -> d.entries
@@ -4092,7 +4092,7 @@ mutable class FunEmitter(
       // If the constant's computeConst body reduces directly to a compile-time
       // literal, emit the literal in place without calling sk.constinit or
       // loading a global (mirrors src/inline.sk GetConst inlining).
-      this.constValues.maybeGet(this.context, SKStore.SID(name)) match {
+      this.context.maybeGet(this.constValues, SKStore.SID(name)) match {
       | Some(cv) ->
         c = cv.values[if (index < 0) 0 else index];
         this.constant(r, c);
@@ -5289,7 +5289,7 @@ mutable class FunEmitter(
     // prints or throws at startup), matching src/const.sk.
     isConstRoot =
       isConst &&
-      this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone();
+      this.context.maybeGet(this.constValues, SKStore.SID(name)).isNone();
     T.Chunk(
       this.out.done(),
       this.globals.items().collect(Array),
@@ -5368,7 +5368,7 @@ fun emitDebugInfo(conf: Config.Config): Bool {
 // verification inline before emission so the GC-lowered IR does not need to be
 // persisted in its own SKStore directory).
 fun computeFunctionChunk(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, T.ChunkFile>,
   key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
@@ -5382,13 +5382,13 @@ fun computeFunctionChunk(
   amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
 ): void {
   rawF = values.first.value;
-  sig = sigs.get(context, SKStore.SID(rawF.id.toString())).value;
+  sig = r.get(sigs, SKStore.SID(rawF.id.toString())).value;
   if (sig.kind == SExtern()) return void;
-  conf = config.get(context, SKStore.IID(0)).value;
+  conf = r.get(config, SKStore.IID(0)).value;
   f = if (conf.isWasm()) {
     ReactiveGC.transformLocalGC(rawF, callee ->
-      amounts
-        .maybeGet(context, SKStore.SID(callee.toString()))
+      r
+        .maybeGet(amounts, SKStore.SID(callee.toString()))
         .map(a -> a.value == ReactiveAlloc.Nothing())
         .default(false)
     )
@@ -5397,7 +5397,7 @@ fun computeFunctionChunk(
   };
   if (conf.optConfig.verify) {
     problems = ReactiveVerify.checkWithLookup(f, callee ->
-      sigs.maybeGet(context, SKStore.SID(callee.toString())).isSome()
+      r.maybeGet(sigs, SKStore.SID(callee.toString())).isSome()
     );
     if (!problems.isEmpty()) {
       shown = problems.slice(0, 30).join("\n  ");
@@ -5407,7 +5407,7 @@ fun computeFunctionChunk(
     }
   };
   e = mutable FunEmitter(
-    context,
+    r,
     f,
     sig,
     sigs,
@@ -5423,7 +5423,7 @@ fun computeFunctionChunk(
   e.!ptrSize = conf.ptrByteSize;
   e.!isWasm = conf.isWasm();
   e.!disasm = isDisasm(f, conf);
-  e.!effect = ReactiveEffects.effectOf(context, effects, f.id.toString());
+  e.!effect = ReactiveEffects.effectOf(r, effects, f.id.toString());
   try {
     e.emitFunction()
   } catch {
@@ -5453,7 +5453,7 @@ fun vtableSlotKey(selector: String, returns: Array<String>): String {
 }
 
 fun computeVTableSlots(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SKStore.IntFile>,
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
 ): void {
@@ -5462,7 +5462,7 @@ fun computeVTableSlots(
   // None()`, which live at offset 0 of the vtable).
   selClasses = mutable UnorderedMap<String, mutable Vector<String>>[];
   clsSels = mutable UnorderedMap<String, mutable Vector<String>>[];
-  for ((_, files) in dispatch.items(context)) {
+  for ((_, files) in r.items(dispatch)) {
     for (df in files) {
       for (e in df.entries) {
         e.expectedReturns match {
@@ -5575,7 +5575,7 @@ private const kKeyInvariantSelectors: Array<String> = Array[
 // Operation: the runtime data of one concrete class: GC type, ancestors
 // and vtable (header + direct method slots).
 fun computeClassChunk(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<ReactiveModel.ClassKey, T.ChunkFile>,
   key: ReactiveModel.ClassKey,
   values: mutable SKStore.NonEmptyIterator<L.LayoutFile>,
@@ -5629,7 +5629,7 @@ fun computeClassChunk(
   );
 
   // Method pointers placed directly in the vtable at their colored slot.
-  entries = dispatch.maybeGet(context, key) match {
+  entries = r.maybeGet(dispatch, key) match {
   | Some(d) -> d.entries
   | None() -> Array[]
   };
@@ -5639,9 +5639,7 @@ fun computeClassChunk(
     l.ancestors.contains("Hashable") ||
     l.ancestors.contains("Orderable");
   isReducerClass = l.ancestors.contains("SKStore.IReducer");
-  isCustomMapperClass =
-    l.ancestors.contains("SKStore.Mapper") &&
-    l.typeIdentity != "SKStore.LambdaMapper";
+  isCustomMapperClass = L.isCustomCodeRoot(l.ancestors, l.typeIdentity);
   callSym = "null";
   maxSlot = -1;
   slotted = mutable Vector<(Int, String)>[];
@@ -5651,8 +5649,8 @@ fun computeClassChunk(
   virtualImpls = mutable Vector<(String, String)>[];
   thunkBodies = mutable Vector<T.Piece>[];
   for (e in entries) {
-    sig = sigs.get(
-      context,
+    sig = r.get(
+      sigs,
       SKStore.SID(IR.FunId::fromInstance(e.target).toString()),
     ).value;
     decls.push(
@@ -5676,7 +5674,11 @@ fun computeClassChunk(
       // .getClass) must not cause unrelated edits to invalidate persisted keys.
       kKeyInvariantSelectors.contains(e.selector)
     } else {
-      true
+      // Plain data / meta classes are not code-hashed roots; calls on them are
+      // already tracked via direct `codeRefs` or `virtualCallSlots` -> `vslot`
+      // -> `virtualImpls`. Only slot-0 closure `call` entries (invoked without
+      // a `vslot`) belong in a non-root class vtable's `codeRefs`.
+      e.expectedReturns.isNone()
     };
     if (includeInCodeHash && !codeRefSet.contains(sig.symbol)) {
       codeRefSet.insert(sig.symbol);
@@ -5718,7 +5720,7 @@ fun computeClassChunk(
       !callSym = fnSym
     } else {
       slotKey = vtableSlotKey(e.selector, wantReturns);
-      slot = vtableSlots.get(context, SKStore.SID(slotKey)).value;
+      slot = r.get(vtableSlots, SKStore.SID(slotKey)).value;
       if (slot > maxSlot) !maxSlot = slot;
       slotted.push((slot, fnSym));
       virtualImpls.push((slotKey, sig.symbol))
@@ -5818,7 +5820,7 @@ fun computeClassChunk(
   // into LLVM `refs`).
   if (!isClosure && isHashOrOrderClass && !isCustomMapperClass) {
     for (fid in l.keyInvariantMethodIds) {
-      sigs.maybeGet(context, SKStore.SID(fid)).each(sf -> {
+      r.maybeGet(sigs, SKStore.SID(fid)).each(sf -> {
         sym = sf.value.symbol;
         if (!codeRefSet.contains(sym)) {
           codeRefSet.insert(sym);
@@ -5972,39 +5974,37 @@ fun graph(
   effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
   amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
 ): Outputs {
-  sigs = functions.map(
+  sigs = functions.mapPure(
     SKStore.SID::keyType,
     SignatureFile::type,
     context,
     ReactiveModel.dirName("emit", "signatures"),
-    (context, writer, key, values) ~>
-      computeSignature(context, writer, key, values, config)
+    (r, writer, key, values) ~>
+      computeSignature(r, writer, key, values, config)
     ,
   );
-  vtableSlots = reachRev.map(
+  vtableSlots = reachRev.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("emit", "vtableSlots"),
-    (context, writer, _key, _values) ~>
-      computeVTableSlots(context, writer, dispatch)
-    ,
+    (r, writer, _key, _values) ~> computeVTableSlots(r, writer, dispatch),
   );
-  constValues = functions.map(
+  constValues = functions.mapPure(
     SKStore.SID::keyType,
     ConstValuesFile::type,
     context,
     ReactiveModel.dirName("emit", "constValues"),
     computeConstValues,
   );
-  functionChunks = functions.map(
+  functionChunks = functions.mapPure(
     ReactiveModel.InstanceKey::keyType,
     T.ChunkFile::type,
     context,
     ReactiveModel.dirName("emit", "functions"),
-    (context, writer, key, values) ~>
+    (r, writer, key, values) ~>
       computeFunctionChunk(
-        context,
+        r,
         writer,
         key,
         values,
@@ -6019,21 +6019,13 @@ fun graph(
       )
     ,
   );
-  classChunks = layouts.map(
+  classChunks = layouts.mapPure(
     ReactiveModel.ClassKey::keyType,
     T.ChunkFile::type,
     context,
     ReactiveModel.dirName("emit", "classes"),
-    (context, writer, key, values) ~>
-      computeClassChunk(
-        context,
-        writer,
-        key,
-        values,
-        sigs,
-        dispatch,
-        vtableSlots,
-      )
+    (r, writer, key, values) ~>
+      computeClassChunk(r, writer, key, values, sigs, dispatch, vtableSlots)
     ,
   );
   Outputs(sigs, functionChunks, classChunks)

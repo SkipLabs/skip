@@ -31,3 +31,19 @@ do
 done
 
 "$SCRIPT_DIR"/cd_sh "skipruntime-ts/typesafety" "npm run typecheck$LINT"
+
+TSC="$REPO/node_modules/.bin/tsc"
+ESLINT="$REPO/node_modules/.bin/eslint"
+
+"$TSC" -p tsconfig.prebuild.json --incremental false
+if [ -z "${SKIP_LINT:-}" ]; then
+    "$ESLINT" -c eslint.prebuild.config.mjs prebuild.mts
+fi
+
+for script_dir in skiplang/prelude/runtime/tests sql/server/test
+do
+    "$SCRIPT_DIR"/cd_sh "$script_dir" "\"$TSC\" -p tsconfig.json --incremental false"
+    if [ -z "${SKIP_LINT:-}" ]; then
+        "$SCRIPT_DIR"/cd_sh "$script_dir" "\"$ESLINT\" -c eslint.config.mjs ./*.mts"
+    fi
+done

@@ -7,6 +7,8 @@
   ],
   "exports": {
     ".": {
+      "browser": "./dist/src/browser.js",
+      "bun": "./dist/src/node.js",
       "node": "./dist/src/node.js",
       "default": "./dist/src/browser.js"
     },
@@ -15,7 +17,7 @@
   "scripts": {
     "build": "npm run typecheck && skargo build -r --jobs \"${SKARGO_JOBS:-4}\" --target wasm32-unknown-unknown --lib --manifest-path=../Skargo.toml --target-dir=../target/wasm-lib --out-dir=./dist/src/",
     "prepack": "rm -f dist/tsconfig.tsbuildinfo",
-    "typecheck": "node ../../prebuild.mjs skiplang-std skiplang-json skipwasm-std skipwasm-json skipwasm-date skipwasm-worker && tsc",
+    "typecheck": "node --experimental-strip-types --disable-warning=ExperimentalWarning ../../prebuild.mts skiplang-std skiplang-json skipwasm-std skipwasm-json skipwasm-date skipwasm-worker && tsc",
     "clean": "rm -rf dist tsconfig.tsbuildinfo skiplang-std skiplang-json skipwasm-std skipwasm-json skipwasm-date skipwasm-worker",
     "lint": "eslint",
     "cli": "node ./dist/src/skdb-cli.js"

@@ -1,0 +1,733 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class StoreTestError(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+private class StoreBasicHandles{
+  items: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  doubled: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  extra: ?SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  feed: SKStore.FeedHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private class StoreScaleBuilder(
+  factor: Int,
+  includeExtra: Bool = true,
+  shouldThrow: Bool = false,
+) extends SKStore.GraphBuilder<StoreBasicHandles> {
+  fun build(g: mutable SKStore.GraphContext): StoreBasicHandles {
+    items = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/st_items/"),
+    );
+    f = this.factor;
+    doubled = g.map(
+      items,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/st_doubled/"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * f)),
+    );
+    if (this.shouldThrow) {
+      throw StoreTestError("intentional builder failure")
+    };
+    extra = if (this.includeExtra) {
+      Some(
+        g.map(
+          doubled,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/st_extra/"),
+          (_r, w, k, vs) ~>
+            w.set(k, SKStore.IntFile(vs.assertUnique().value + 1))
+          ,
+        ),
+      )
+    } else {
+      None()
+    };
+    feed = g.feed(doubled);
+    StoreBasicHandles{items, doubled, extra, feed}
+  }
+
+  fun ==(other: SKStore.GraphBuilder<StoreBasicHandles>): Bool {
+    other match {
+    | o @ StoreScaleBuilder _ ->
+      this.factor == o.factor &&
+        this.includeExtra == o.includeExtra &&
+        this.shouldThrow == o.shouldThrow
+    | _ -> false
+    }
+  }
+}
+
+private class StorePrimitivesHandles{
+  items: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  active: SKStore.SetDir<SKStore.IID>,
+  scan: SKStore.PrefixScanDir<SKStore.IID, SKStore.IntFile, Int>,
+  seq: SKStore.SeqDir<SKStore.StringFile>,
+  mseq: SKStore.MonoidSeqDir<SKStore.IntFile, Int>,
+  rects: SKStore.EHandle<SKStore.IID, SKStore.SpatialEntry<SKStore.StringFile>>,
+  spatial: SKStore.SpatialDir<SKStore.IID, SKStore.StringFile>,
+  feed: SKStore.FeedHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private fun bumpNamedCounter(slot: String, delta: Int): void {
+  SKStore.runNamedContext(slot, ctx -> {
+    prev = ctx.getGlobal("N") match {
+    | Some(f @ SKStore.IntFile _) -> f.value
+    | _ -> 0
+    };
+    ctx.setGlobal("N", SKStore.IntFile(prev + delta))
+  })
+}
+
+private fun readNamedCounter(slot: String): Int {
+  SKStore.withNamedContext(slot, opt ->
+    opt.flatMap(ctx -> ctx.getGlobal("N")) match {
+    | Some(f @ SKStore.IntFile _) -> f.value
+    | _ -> 0
+    }
+  )
+}
+
+@test
+fun testStoreInMemoryBasicTransactionsAndReads(): void {
+  store = SKStore.Store::openFun{
+    build => g ~> {
+      items = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/st_basic_in/"),
+      );
+      doubled = g.map(
+        items,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/st_basic_out/"),
+        (_r, w, k, vs) ~>
+          w.set(k, SKStore.IntFile(vs.assertUnique().value * 2))
+        ,
+      );
+      feed = g.feed(doubled);
+      StoreBasicHandles{items, doubled, extra => None(), feed}
+    },
+  };
+
+  T.expectEq(store.getDurability(), SKStore.InMemory());
+  T.expectEq(store.getProfile(), SKStore.Balanced());
+  t0 = store.getTick();
+
+  // Transaction with mid-tx update + return value + auto-update on commit.
+  sum = store.transaction((tx, h) ~> {
+    tx.set(h.items, SKStore.IID(1), SKStore.IntFile(10));
+    tx.setMany(h.items, Array[(SKStore.IID(2), Array[SKStore.IntFile(20)])]);
+    tx.update();
+    a = tx.get(h.doubled, SKStore.IID(1)).value;
+    b = tx.get(h.doubled, SKStore.IID(2)).value;
+    // Write one more key after mid-tx update: commit settles it automatically.
+    tx.set(h.items, SKStore.IID(3), SKStore.IntFile(5));
+    a + b
+  });
+  T.expectEq(sum, 60);
+
+  // Lock-free read observes all 3 derived values and feed delta since t0.
+  (v1, v2, v3, diffCount) = store.read((ctx, h) -> {
+    d1 = h.doubled.unsafeGet(ctx, SKStore.IID(1)).value;
+    d2 = h.doubled.unsafeGet(ctx, SKStore.IID(2)).value;
+    d3 = h.doubled.unsafeGet(ctx, SKStore.IID(3)).value;
+    cnt = h.feed.changesAfter(ctx, t0) match {
+    | SKStore.FeedDelta(ks, _) -> ks.size()
+    | SKStore.FeedReset _ -> -1
+    };
+    (d1, d2, d3, cnt)
+  });
+  T.expectEq(v1, 20);
+  T.expectEq(v2, 40);
+  T.expectEq(v3, 10);
+  T.expectEq(diffCount, 3);
+
+  // Store.run single-step removal.
+  store.run((tx, h) ~> tx.remove(h.items, SKStore.IID(2)));
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeMaybeGet(ctx, SKStore.IID(2))),
+    None(),
+  );
+
+  // Direct write to a derived handle must throw and leave state intact.
+  threw = false;
+  try {
+    store.transaction((tx, h) ~>
+      tx.set(h.doubled, SKStore.IID(1), SKStore.IntFile(999))
+    )
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+    20,
+  )
+}
+
+@test
+fun testStoreTransactionRollbackAndOnCommit(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  counterSlot = "test_store_oncommit_counter";
+  SKStore.registerNamedContext(counterSlot, SKStore.Context::create{});
+
+  try {
+    store = SKStore.Store::open{builder => StoreScaleBuilder(2)};
+    store.transaction((tx, h) ~> {
+      tx.set(h.items, SKStore.IID(1), SKStore.IntFile(10));
+      tx.onCommit(() ~> bumpNamedCounter(counterSlot, 1))
+    });
+    T.expectEq(readNamedCounter(counterSlot), 1);
+    tickBefore = store.getTick();
+
+    // Failing transaction mutates input, changes profile, and registers
+    // onCommit before throwing: everything must roll back cleanly.
+    caught = false;
+    try {
+      store.transaction((tx, h) ~> {
+        tx.set(h.items, SKStore.IID(1), SKStore.IntFile(999));
+        tx.setProfile(SKStore.MemoryFirst());
+        tx.onCommit(() ~> bumpNamedCounter(counterSlot, 100));
+        throw StoreTestError("abort tx")
+      })
+    } catch {
+    | StoreTestError(msg) ->
+      T.expectEq(msg, "abort tx");
+      !caught = true
+    | exn -> throw exn
+    };
+    T.expectTrue(caught);
+    T.expectEq(readNamedCounter(counterSlot), 1);
+    T.expectEq(store.getTick(), tickBefore);
+    T.expectEq(store.getProfile(), SKStore.Balanced());
+    T.expectEq(
+      store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+      20,
+    )
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(counterSlot);
+    throw exn
+  };
+  SKStore.removeNamedContext(counterSlot)
+}
+
+@test
+fun testStoreEphemeralIsolationAndProfiles(): void {
+  storeA = SKStore.Store::open{
+    builder => StoreScaleBuilder(2),
+    durability => SKStore.Ephemeral(),
+    profile => SKStore.MemoryFirst(),
+  };
+  storeB = SKStore.Store::open{
+    builder => StoreScaleBuilder(10),
+    durability => SKStore.InMemory(),
+    profile => SKStore.SpeedFirst(),
+  };
+
+  T.expectEq(storeA.getDurability(), SKStore.Ephemeral());
+  T.expectEq(storeA.getProfile(), SKStore.MemoryFirst());
+  T.expectEq(storeB.getProfile(), SKStore.SpeedFirst());
+
+  // Ephemeral store uses MSEphemeral and MemoryFirst defaults derived dirs to
+  // DSTransient.
+  (stratA, storageA) = storeA.read((ctx, h) ->
+    (ctx.getMemoryStrategy(), ctx.unsafeGetEagerDir(h.doubled.dirName).storage)
+  );
+  T.expectEq(stratA, SKStore.MSEphemeral());
+  T.expectEq(storageA, SKStore.DSTransient());
+
+  // Both stores use the exact same directory names (/st_items/, /st_doubled/)
+  // yet remain 100% isolated. Under MemoryFirst (DSTransient), storeA's
+  // derived dir recomputes on demand inside a transaction while storeB
+  // (SpeedFirst / DSPersisted) serves lock-free reads directly.
+  storeA.run((tx, h) ~> tx.set(h.items, SKStore.IID(1), SKStore.IntFile(7)));
+  storeB.run((tx, h) ~> tx.set(h.items, SKStore.IID(1), SKStore.IntFile(3)));
+  T.expectEq(
+    storeA.transaction((tx, h) ~> tx.get(h.doubled, SKStore.IID(1)).value),
+    14,
+  );
+  T.expectEq(
+    storeB.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+    30,
+  );
+
+  // Dynamic profile update via store.setProfile and tx.setProfile.
+  storeB.setProfile(SKStore.Balanced());
+  T.expectEq(storeB.getProfile(), SKStore.Balanced());
+  storeB.run((tx, _) ~> tx.setProfile(SKStore.MemoryFirst()));
+  T.expectEq(storeB.getProfile(), SKStore.MemoryFirst())
+}
+
+@test
+fun testStorePrimitivesViaTxContext(): void {
+  store = SKStore.Store::openFun{
+    build => g ~> {
+      items = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/stp_items/"),
+      );
+      active = g.setInput(
+        SKStore.IID::keyType,
+        SKStore.DirName::create("/stp_active/"),
+      );
+      scan = g.prefixScan(
+        items,
+        SKStore.DirName::create("/stp_scan/"),
+        SKStore.Monoid::intSum(),
+        (_k, f) ~> f.value,
+      );
+      seq = g.seq(
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/stp_seq/"),
+      );
+      mseq = g.monoidSeq(
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/stp_mseq/"),
+        SKStore.Monoid::intSum(),
+        f ~> f.value,
+      );
+      rects: SKStore.EHandle<
+        SKStore.IID,
+        SKStore.SpatialEntry<SKStore.StringFile>,
+      > = g.input(
+        SKStore.IID::keyType,
+        SKStore.SpatialEntry::fileType(),
+        SKStore.DirName::create("/stp_rects/"),
+      );
+      spatial = g.spatial(
+        rects,
+        SKStore.DirName::create("/stp_spatial/"),
+        10.0,
+      );
+      feed = g.feed(items);
+      StorePrimitivesHandles{
+        items,
+        active,
+        scan,
+        seq,
+        mseq,
+        rects,
+        spatial,
+        feed,
+      }
+    },
+  };
+
+  t0 = store.getTick();
+  (idA, idB, midTotal, seqTotal, hits) = store.transaction((tx, h) ~> {
+    tx.set(h.items, SKStore.IID(1), SKStore.IntFile(10));
+    tx.set(h.items, SKStore.IID(2), SKStore.IntFile(25));
+    tx.set(h.items, SKStore.IID(3), SKStore.IntFile(15));
+    tx.setAdd(h.active, SKStore.IID(1));
+    tx.setAdd(h.active, SKStore.IID(3));
+    a = tx.seqPushBack(h.seq, SKStore.StringFile("alpha"));
+    b = tx.seqPushBack(h.seq, SKStore.StringFile("beta"));
+    _ = tx.monoidSeqPushBack(h.mseq, SKStore.IntFile(4));
+    _ = tx.monoidSeqPushBack(h.mseq, SKStore.IntFile(6));
+    tx.set(
+      h.rects,
+      SKStore.IID(1),
+      SKStore.SpatialEntry(
+        SKStore.Rect(0.0, 0.0, 10.0, 10.0),
+        SKStore.StringFile("box"),
+      ),
+    );
+    tx.update();
+    T.expectTrue(tx.contains(h.active, SKStore.IID(1)));
+    T.expectFalse(tx.contains(h.active, SKStore.IID(2)));
+    T.expectEq(tx.setSize(h.active), 2);
+    T.expectEq(tx.prefixBefore(h.scan, SKStore.IID(3)), 35);
+    T.expectEq(tx.seqGetById(h.seq, a).map(f -> f.value), Some("alpha"));
+    T.expectEq(tx.monoidSeqSize(h.mseq), 2);
+    tx.feedSetWatermark(h.feed, "consumer-1", tx.getTick());
+    (
+      a,
+      b,
+      tx.prefixTotal(h.scan),
+      tx.monoidSeqTotal(h.mseq),
+      tx.atPoint(h.spatial, 5.0, 5.0).size(),
+    )
+  });
+
+  T.expectEq(midTotal, 50);
+  T.expectEq(seqTotal, 10);
+  T.expectEq(hits, 1);
+
+  // Move seq item and toggle set membership in a second transaction.
+  store.transaction((tx, h) ~> {
+    _ = tx.seqMoveById(h.seq, idB, 0);
+    _ = tx.setToggle(h.active, SKStore.IID(1));
+    tx.feedRemoveWatermark(h.feed, "consumer-1")
+  });
+  (firstSeq, has1, feedKeys) = store.read((ctx, h) -> {
+    first = h.seq.unsafeGetAt(ctx, 0).map(p -> (p.i0, p.i1.value));
+    inSet = h.active.unsafeContains(ctx, SKStore.IID(1));
+    fk = h.feed.changesAfter(ctx, t0) match {
+    | SKStore.FeedDelta(ks, _) -> ks.size()
+    | SKStore.FeedReset _ -> -1
+    };
+    (first, inSet, fk)
+  });
+  T.expectEq(firstSeq, Some((idB, "beta")));
+  T.expectFalse(has1);
+  T.expectEq(feedKeys, 3);
+  _ = idA
+}
+
+@test
+fun testStoreRunLoopContinueStopAndOnError(): void {
+  store = SKStore.Store::open{builder => StoreScaleBuilder(2)};
+
+  // 3 iterations committing 1, 2, 3, then stopping.
+  store.runLoop((tx, h) ~> {
+    nextKey = tx.size(h.items) + 1;
+    tx.set(h.items, SKStore.IID(nextKey), SKStore.IntFile(nextKey * 10));
+    if (nextKey < 3) SKStore.TxContinue() else SKStore.TxStop()
+  });
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(3)).value),
+    60,
+  );
+
+  // Failing on step 2 rolls back step 2 while preserving step 1, and invokes
+  // onError instead of throwing.
+  store.runLoop(
+    (tx, h) ~> {
+      cur = tx.size(h.items);
+      if (cur == 3) {
+        tx.set(h.items, SKStore.IID(4), SKStore.IntFile(40));
+        SKStore.TxContinue()
+      } else {
+        tx.set(h.items, SKStore.IID(5), SKStore.IntFile(50));
+        throw StoreTestError("boom on step 2")
+      }
+    },
+    Some(exn ~> T.expectEq(exn.getMessage(), "boom on step 2")),
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(4)).value),
+    80,
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeMaybeGet(ctx, SKStore.IID(5))),
+    None(),
+  );
+
+  // With onError => None(), exception propagates and rolls back.
+  rethrowCaught = false;
+  try {
+    store.runLoop((tx, h) ~> {
+      tx.set(h.items, SKStore.IID(6), SKStore.IntFile(60));
+      throw StoreTestError("propagate")
+    })
+  } catch {
+  | StoreTestError(msg) ->
+    T.expectEq(msg, "propagate");
+    !rethrowCaught = true
+  | exn -> throw exn
+  };
+  T.expectTrue(rethrowCaught);
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeMaybeGet(ctx, SKStore.IID(6))),
+    None(),
+  )
+}
+
+@test
+fun testStoreReconcileHotReloadAndRollback(): void {
+  store = SKStore.Store::open{builder => StoreScaleBuilder(2, true)};
+  store.transaction((tx, h) ~> {
+    tx.set(h.items, SKStore.IID(1), SKStore.IntFile(10));
+    tx.set(h.items, SKStore.IID(2), SKStore.IntFile(20))
+  });
+
+  tick0 = store.getTick();
+  created0 = store.read((ctx, h) ->
+    ctx.unsafeGetEagerDir(h.doubled.dirName).created
+  );
+  T.expectEq(
+    store.read((ctx, h) ->
+      h.extra.fromSome().unsafeGet(ctx, SKStore.IID(1)).value
+    ),
+    21,
+  );
+
+  // 1) Equal builder => O(1) cut-off, zero tick bump, zero recreation.
+  _ = store.reconcile(StoreScaleBuilder(2, true));
+  T.expectEq(store.getTick(), tick0);
+  T.expectEq(
+    store.read((ctx, h) -> ctx.unsafeGetEagerDir(h.doubled.dirName).created),
+    created0,
+  );
+
+  // 2) Changed mapper + drop `extra` dir: keeps persisted input rows, swaps
+  // `doubled` mapper in place (preserving `created0`), tears down `/st_extra/`.
+  _ = store.reconcile(StoreScaleBuilder(3, false));
+  T.expectEq(
+    store.read((ctx, h) -> ctx.unsafeGetEagerDir(h.doubled.dirName).created),
+    created0,
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+    30,
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(2)).value),
+    60,
+  );
+  T.expectTrue(
+    store.read((ctx, _) ->
+      ctx.unsafeMaybeGetDir(SKStore.DirName::create("/st_extra/")).isNone()
+    ),
+  );
+
+  // 3) Failing reconcile rolls back atomically.
+  failed = false;
+  try {
+    _ = store.reconcile(StoreScaleBuilder(99, true, true))
+  } catch {
+  | StoreTestError _ -> !failed = true
+  | exn -> throw exn
+  };
+  T.expectTrue(failed);
+  T.expectEq(
+    store.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+    30,
+  );
+  T.expectTrue(store.handles().extra.isNone());
+
+  // 4) close() tears down the scope and rejects subsequent reads/transactions/reconcile.
+  store.close();
+  readAfterCloseThrew = false;
+  try {
+    _ = store.read((ctx, _) -> ctx.getTick())
+  } catch {
+  | _ -> !readAfterCloseThrew = true
+  };
+  T.expectTrue(readAfterCloseThrew);
+  txAfterCloseThrew = false;
+  try {
+    store.transaction((_, _) ~> void)
+  } catch {
+  | _ -> !txAfterCloseThrew = true
+  };
+  T.expectTrue(txAfterCloseThrew);
+  reconcileAfterCloseThrew = false;
+  try {
+    _ = store.reconcile(StoreScaleBuilder(2, true))
+  } catch {
+  | _ -> !reconcileAfterCloseThrew = true
+  };
+  T.expectTrue(reconcileAfterCloseThrew);
+
+  // 5) Persistent fork close() verifies actual teardown via SKStore.withContext.
+  closeFork = "test_store_close_teardown_fork";
+  pStore = SKStore.Store::open{
+    builder => StoreScaleBuilder(2, true),
+    durability => SKStore.Persistent(),
+    fork => Some(closeFork),
+  };
+  T.expectTrue(
+    SKStore.withContext(
+      ctx ->
+        ctx.unsafeMaybeGetDir(SKStore.DirName::create("/st_items/")).isSome(),
+      Some(closeFork),
+    ),
+  );
+  pStore.close();
+  T.expectTrue(
+    SKStore.withContext(
+      ctx ->
+        ctx.unsafeMaybeGetDir(SKStore.DirName::create("/st_items/")).isNone() &&
+          ctx
+            .unsafeMaybeGetDir(SKStore.DirName::create("/st_doubled/"))
+            .isNone(),
+      Some(closeFork),
+    ),
+  )
+}
+
+@test
+fun testStorePersistentNamedReopenHotReloadAndClose(): void {
+  slot = "test_store_persistent_hot_reload";
+  SKStore.removeNamedContext(slot);
+
+  try {
+    // Open #1: fresh persistent named store (empty path attaches to the
+    // process's existing global Contexts).
+    store1 = SKStore.Store::open{
+      builder => StoreScaleBuilder(2, true),
+      durability => SKStore.Persistent(),
+      profile => SKStore.Balanced(),
+      named => Some(slot),
+    };
+    T.expectEq(store1.getDurability(), SKStore.Persistent());
+    T.expectEq(SKStore.Persistent().toString(), "Persistent");
+    T.expectEq(
+      SKStore.Persistent("virtual-state.db").toString(),
+      "Persistent(virtual-state.db)",
+    );
+
+    // Reject `create`/`capacity` with empty path.
+    emptyOptsThrew = false;
+    try {
+      _ = SKStore.Store::open{
+        builder => StoreScaleBuilder(2, true),
+        durability => SKStore.Persistent("", Some(true)),
+        named => Some(slot),
+      }
+    } catch {
+    | _ -> !emptyOptsThrew = true
+    };
+    T.expectTrue(emptyOptsThrew);
+
+    // Reject deferred file open once an anonymous global Context exists.
+    deferredAfterCtxThrew = false;
+    try {
+      _ = SKStore.Store::open{
+        builder => StoreScaleBuilder(2, true),
+        durability => SKStore.Persistent("/tmp/should-not-open.db"),
+        named => Some(slot),
+      }
+    } catch {
+    | _ -> !deferredAfterCtxThrew = true
+    };
+    T.expectTrue(deferredAfterCtxThrew);
+
+    store1.transaction((tx, h) ~> {
+      tx.set(h.items, SKStore.IID(1), SKStore.IntFile(10));
+      tx.set(h.items, SKStore.IID(2), SKStore.IntFile(20))
+    });
+    tick1 = store1.getTick();
+    created1 = store1.read((ctx, h) ->
+      ctx.unsafeGetEagerDir(h.doubled.dirName).created
+    );
+    T.expectEq(
+      store1.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+      20,
+    );
+
+    // Open #2: reopen with equal builder & profile => O(1) lock-free cut-off,
+    // zero tick bump, persisted rows intact.
+    store2 = SKStore.Store::open{
+      builder => StoreScaleBuilder(2, true),
+      durability => SKStore.Persistent(),
+      profile => SKStore.Balanced(),
+      named => Some(slot),
+    };
+    T.expectEq(store2.getTick(), tick1);
+    T.expectEq(
+      store2.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(2)).value),
+      40,
+    );
+
+    // Open #3: hot-reload with changed builder (factor 5, drop `extra`) and
+    // new profile (`SpeedFirst`): preserves inputs, swaps mapper in place,
+    // updates outputs to 5x, tears down `/st_extra/`.
+    store3 = SKStore.Store::open{
+      builder => StoreScaleBuilder(5, false),
+      durability => SKStore.Persistent(),
+      profile => SKStore.SpeedFirst(),
+      named => Some(slot),
+    };
+    T.expectEq(store3.getProfile(), SKStore.SpeedFirst());
+    T.expectEq(
+      store3.read((ctx, h) -> ctx.unsafeGetEagerDir(h.doubled.dirName).created),
+      created1,
+    );
+    T.expectEq(
+      store3.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+      50,
+    );
+    T.expectEq(
+      store3.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(2)).value),
+      100,
+    );
+    T.expectTrue(
+      store3.read((ctx, _) ->
+        ctx.unsafeMaybeGetDir(SKStore.DirName::create("/st_extra/")).isNone()
+      ),
+    );
+
+    // Rollback on persistent named store leaves persisted state untouched.
+    threw = false;
+    try {
+      store3.transaction((tx, h) ~> {
+        tx.set(h.items, SKStore.IID(1), SKStore.IntFile(999));
+        throw StoreTestError("persistent rollback")
+      })
+    } catch {
+    | StoreTestError _ -> !threw = true
+    | exn -> throw exn
+    };
+    T.expectTrue(threw);
+    T.expectEq(
+      store3.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(1)).value),
+      50,
+    );
+
+    // runLoop on persistent named store.
+    store3.runLoop((tx, h) ~> {
+      sz = tx.size(h.items);
+      if (sz < 4) {
+        tx.set(h.items, SKStore.IID(sz + 1), SKStore.IntFile(10));
+        SKStore.TxContinue()
+      } else {
+        SKStore.TxStop()
+      }
+    });
+    T.expectEq(
+      store3.read((ctx, h) -> h.doubled.unsafeGet(ctx, SKStore.IID(4)).value),
+      50,
+    );
+
+    // close() removes the named slot from Contexts.named.
+    store3.close();
+    T.expectTrue(SKStore.withNamedContext(slot, opt -> opt.isNone()));
+
+    // Failed initial open on a brand-new named slot cleans up the slot.
+    failSlot = "test_store_persistent_open_fail_cleanup";
+    SKStore.removeNamedContext(failSlot);
+    openFailThrew = false;
+    try {
+      _ = SKStore.Store::open{
+        builder => StoreScaleBuilder(2, true, true),
+        durability => SKStore.Persistent(),
+        named => Some(failSlot),
+      }
+    } catch {
+    | StoreTestError _ -> !openFailThrew = true
+    | exn -> throw exn
+    };
+    T.expectTrue(openFailThrew);
+    T.expectTrue(SKStore.withNamedContext(failSlot, opt -> opt.isNone()))
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(slot);
+    throw exn
+  }
+}
+
+module end;

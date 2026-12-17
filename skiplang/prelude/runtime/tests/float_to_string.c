@@ -1,5 +1,5 @@
 // Build the Wasm runtime's SKIP_Float_toStringShortest (string.c with Ryu's
-// d2s) so that float_to_string.mjs can check its output against JS. Stubs
+// d2s) so that float_to_string.mts can check its output against JS. Stubs
 // stand in for the runtime pieces string.c needs.
 #define SKIP32 1
 #include "../ryu/d2s.c"

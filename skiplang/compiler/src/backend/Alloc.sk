@@ -226,7 +226,7 @@ fun summarize(f: IR.Function): Summary {
 
 // Operation: the summary of one function, keyed by FunId.
 fun computeSummary(
-  _context: mutable SKStore.Context,
+  _r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
@@ -315,28 +315,28 @@ fun graph(
   selectorTargets: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
 ): SKStore.EHandle<SKStore.SID, AmountFile> {
-  summaries = functions.map(
+  summaries = functions.mapPure(
     SKStore.SID::keyType,
     SummaryFile::type,
     context,
     ReactiveModel.dirName("alloc", "summaries"),
     computeSummary,
   );
-  funExists = summaries.map(
+  funExists = summaries.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("alloc", "funExists"),
-    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
+    (_r, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
   );
-  selExists = selectorTargets.map(
+  selExists = selectorTargets.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("alloc", "selExists"),
-    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
+    (_r, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
   );
-  domain = SKStore.EHandle::multiMap(
+  domain = SKStore.EHandle::multiMapPure(
     AllocNodeKey::castKey,
     SKStore.IntFile::type,
     context,
@@ -344,7 +344,7 @@ fun graph(
       (
         funExists,
         (
-          (_context, writer, key, _values) ~>
+          (_r, writer, key, _values) ~>
             writer.set(AKFun(key.value), SKStore.IntFile(0)),
           None(),
         ),
@@ -352,7 +352,7 @@ fun graph(
       (
         selExists,
         (
-          (_context, writer, key, _values) ~>
+          (_r, writer, key, _values) ~>
             writer.set(AKSel(key.value), SKStore.IntFile(1)),
           None(),
         ),
@@ -432,16 +432,16 @@ fun graph(
       },
     true,
   );
-  funExists.map(
+  funExists.mapPure(
     SKStore.SID::keyType,
     AmountFile::type,
     context,
     ReactiveModel.dirName("alloc", "byFunction"),
-    (ctx, writer, key, _values) ~> {
+    (r, writer, key, _values) ~> {
       k: AllocNodeKey = AKFun(key.value);
-      amount = if (allocates.maybeGet(ctx, k).isNone()) {
+      amount = if (r.maybeGet(allocates, k).isNone()) {
         Nothing()
-      } else if (bounded.maybeGet(ctx, k).isSome()) {
+      } else if (r.maybeGet(bounded, k).isSome()) {
         Bounded()
       } else {
         Unbounded()

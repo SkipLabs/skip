@@ -34,9 +34,20 @@ private native fun openPersistentHeapRaw(
 @no_alloc
 private native fun isNoFileModeRaw(): UInt32;
 
+@debug
+@cpp_extern("SKIP_persistent_heap_path")
+@may_alloc
+private native fun persistentHeapPathRaw(): String;
+
 // Returns true when the process is backed by a persistent mmap file.
 untracked fun isPersistentHeapOpen(): Bool {
   isNoFileModeRaw() == UInt32::truncate(0)
+}
+
+// Returns the open persistent heap file path, or None() in no-file mode.
+untracked fun persistentHeapPath(): ?String {
+  p = persistentHeapPathRaw();
+  if (p.isEmpty()) None() else Some(p)
 }
 
 // One-way switch from the initial anonymous heap to a persistent mmap file at

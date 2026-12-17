@@ -1,5 +1,5 @@
 // Unit tests for SKIP_genSym in runtime32_specific.c (wasm32) and palloc.c
-// (64-bit native). Compiled for wasm32 (driven by gensym.mjs) or natively.
+// (64-bit native). Compiled for wasm32 (driven by gensym.mts) or natively.
 #ifdef SKIP32
 
 #include "../runtime.h"

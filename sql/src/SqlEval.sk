@@ -521,11 +521,8 @@ class Evaluator{options: Options, user: ?UserFile} {
     params: Map<String, P.Value>,
     stmt: P.Stmt,
     inTransaction: Bool,
-  ): ?((
-    mutable SKStore.Context,
-    mutable SKStore.Context,
-    SKStore.Context,
-  ) ~> void) {
+    outputs: mutable Vector<SelectOutput>,
+  ): void {
     stmt match {
     | P.Pragma _ -> invariant_violation("PRAGMA should be handled at top level")
     | P.BeginTransaction _
@@ -537,10 +534,8 @@ class Evaluator{options: Options, user: ?UserFile} {
       if (inTransaction) {
         error(pos, "Cannot create a table in a transaction");
       };
-      Some((context, _, _) ~> {
-        dirDescr = computeTableDescr(name, schema.columns);
-        this.createTable(context, pos, name, dirDescr, ifNotExists);
-      })
+      dirDescr = computeTableDescr(name, schema.columns);
+      this.createTable(context, pos, name, dirDescr, ifNotExists)
     | P.CreateTableAs{pos, name, select, ifNotExists} ->
       core: P.SelectCoreQuery = select.core match {
       | P.SelectCoreValues _ ->
@@ -551,15 +546,16 @@ class Evaluator{options: Options, user: ?UserFile} {
       | core @ P.SelectCoreQuery _ -> core
       };
 
+      scratch = context.mclone();
       compiler = SKDB.Compiler::create(false, this.options, select.pos, params);
       cselect = compiler.compileSelect(
-        context,
+        scratch,
         select,
         genSelectId(select),
         true,
       );
 
-      (_, cols) = SKDB.Compiler::getCols(context, core.params, cselect.from);
+      (_, cols) = SKDB.Compiler::getCols(scratch, core.params, cselect.from);
 
       schema = cselect.params.mapWithIndex((idx, param) -> {
         P.ColumnDefinition{
@@ -577,21 +573,24 @@ class Evaluator{options: Options, user: ?UserFile} {
 
       dirDescr = computeTableDescr(name, schema);
       dirName = dirDescr.dirName;
-
-      Some((context, _, _) ~> {
+      alreadyExists = context.unsafeMaybeGetEagerDir(dirName) is Some _;
+      if (ifNotExists && alreadyExists) {
         this.createTable(context, pos, name, dirDescr, ifNotExists);
-        tableDir = context.unsafeGetEagerDir(dirName);
+        return void
+      };
 
-        selectDir = evalSelect(context, cselect, None());
-        content = context
-          .unsafeGetEagerDir(selectDir.dirName)
-          .getIterator(context)
-          .map(kv -> (kv.i0, kv.i1.collect(Array)));
+      selectDir = evalSelect(scratch, cselect, None());
+      scratch.update();
+      content = scratch
+        .unsafeGetEagerDir(selectDir.dirName)
+        .getIterator(scratch)
+        .map(kv -> (kv.i0, kv.i1.collect(Array)))
+        .collect(Array);
 
-        context.removeDir(selectDir.dirName);
-
-        tableDir.writeArrayMany(context, content);
-      })
+      this.createTable(context, pos, name, dirDescr, ifNotExists);
+      tableDir = context.unsafeGetEagerDir(dirName);
+      tableDir.writeArrayMany(context, content.iterator());
+      context.update()
     | P.Insert{pos, onConflict, name, alias, paramsOpt, values} ->
       if (alias is Some _) {
         error(pos, "INSERT INTO table AS not implemented")
@@ -612,6 +611,7 @@ class Evaluator{options: Options, user: ?UserFile} {
         if (onConflict is Some _) {
           error(pos, "Can only use OR IGNORE/REPLACE with values");
         };
+        scratch = context.mclone();
         compiler = SKDB.Compiler::create(
           false,
           this.options,
@@ -619,19 +619,16 @@ class Evaluator{options: Options, user: ?UserFile} {
           params,
         );
         select = compiler.compileSelect(
-          context,
+          scratch,
           selectAst,
           P.Name::create(
             genSelectId(selectAst).origName + "_" + SKStore.genSym(0),
           ),
           true,
         );
-        selectDir = evalSelect(context, select, None());
-        updateTableMap(context);
+        selectDir = evalSelect(scratch, select, None());
+        scratch.update();
         table = getTable(context, pos, name);
-        dir = getDir(table);
-        sinkName = "/sinks/sink" + SKStore.genSym(0) + "/";
-        sinkDirName = SKStore.DirName::create(sinkName);
         paramsOpt match {
         | None() ->
           if (select.params.size() != table.schema.size()) {
@@ -676,34 +673,38 @@ class Evaluator{options: Options, user: ?UserFile} {
             }
           }
         };
-        _ = SKStore.EagerDir::apply(
-          context,
-          selectDir.dirName,
-          sinkDirName,
-          (context, _writer, key, valueIter) ~> {
-            src = SKStore.Path::create(selectDir.dirName, key);
-            rows: Array<SKStore.File> = valueIter
-              .map(row -> {
-                row match {
-                | RowValues(cvalues, repeat) ->
-                  computeInsertRow(
-                    context,
-                    pos,
-                    paramsOpt,
-                    cvalues,
-                    table,
-                    repeat,
-                  )
-                | _ -> invariant_violation("Invalid row kind")
-                }
-              })
-              .collect(Array);
-            entries = Vector[(key, (src, src, rows))];
-            inputDir = context.unsafeGetEagerDir(dir.dirName);
-            inputDir.unsafeWriteArraySourceMany(context, entries.iterator());
-          },
-        );
-        None()
+        computedRows = mutable Vector<RowValues>[];
+        for (kv in scratch
+          .unsafeGetEagerDir(selectDir.dirName)
+          .unsafeGetFileIter()) {
+          (_key, valueIter) = kv;
+          for (row in valueIter) {
+            row match {
+            | RowValues(cvalues, repeat) ->
+              computedRows.push(
+                computeInsertRow(
+                  context,
+                  pos,
+                  paramsOpt,
+                  cvalues,
+                  table,
+                  repeat,
+                ),
+              )
+            | _ -> invariant_violation("Invalid row kind")
+            }
+          }
+        };
+        copy = context.clone();
+        try {
+          this.insertTable(context, table, computedRows.toArray());
+          context.update();
+        } catch {
+        | Conflict(posError, msg, _, _) ->
+          context.replaceFromSaved(copy);
+          error(posError, msg)
+        | exn -> throw exn
+        }
 
       | P.IValues(vals) ->
         table = getTable(context, pos, name);
@@ -716,9 +717,11 @@ class Evaluator{options: Options, user: ?UserFile} {
           table,
           paramsOpt,
           vals,
+          outputs,
         )
       }
     | selectAst @ P.Select{} ->
+      scratch = context.mclone();
       compiler = SKDB.Compiler::create(
         !inTransaction,
         this.options,
@@ -726,20 +729,14 @@ class Evaluator{options: Options, user: ?UserFile} {
         params,
       );
       select = compiler.compileSelect(
-        context,
+        scratch,
         selectAst,
         genSelectId(selectAst),
         true,
       );
-      selectDir = evalSelect(context, select, None());
-      stdout = context.getGlobal("Stdout") match {
-      | Some(StdoutFile(_, l)) -> l
-      | Some(_) -> invariant_violation("Wrong type for global stdout")
-      | None() -> List[]
-      };
-      !stdout = List.Cons(selectDir, stdout);
-      context.setGlobal("Stdout", StdoutFile(select.format, stdout));
-      None()
+      selectDir = evalSelect(scratch, select, None());
+      scratch.update();
+      outputs.push(collectSelectOutput(scratch, select.format, selectDir))
 
     | index @ P.CreateIndex{pos, where, name} ->
       if (where is Some _) {
@@ -751,10 +748,8 @@ class Evaluator{options: Options, user: ?UserFile} {
           "Indices cannot begin with reserved prefix: " + systemIndexPrefix,
         );
       };
-      Some((context, _, _) ~> {
-        this.makeIndex(context, index);
-        context.update()
-      })
+      this.makeIndex(context, index);
+      context.update()
     | P.CreateView{
       pos,
       name => viewName,
@@ -787,7 +782,7 @@ class Evaluator{options: Options, user: ?UserFile} {
         viewsDir = context.unsafeGetEagerDir(views.dirName);
         viewNameKey = SKStore.SID(viewName.lower);
         if (viewsDir.getArrayRaw(viewNameKey).size() != 0) {
-          if (ifNotExists) return None();
+          if (ifNotExists) return void;
           error(pos, "VIEW " + viewName + " already exists");
         } else {
           tables = getTableDir(context);
@@ -797,175 +792,173 @@ class Evaluator{options: Options, user: ?UserFile} {
           };
         };
 
-        Some((context, _, _) ~> {
-          tableDescr = getTable(context, pos, P.Name::create(tableName));
-          dir = SKStore.EHandle(
-            RowKey::keyType,
-            RowValues::type,
-            tableDescr.dirName,
-          );
-          if (!tableDescr.cols.containsKey(colName)) {
-            error(pos, "Column " + colName + " not found")
-          };
-          colNbr = tableDescr.cols[colName];
-          if (!(tableDescr.schema[colNbr].ty is (P.TEXT() | P.JSON()))) {
-            error(pos, "Column " + colName + " is not of type JSON or TEXT")
-          };
-          newSchemaAcc = mutable Vector[];
-          patTypes = pat.types();
-          varMapAcc = mutable Map[];
-          for (i => pty in patTypes) {
-            varMapAcc![pty.i0] = i;
-          };
-          varMap = varMapAcc.chill();
-          for (i => ty in tableDescr.schema) {
-            if (i == colNbr) {
-              for (pty in patTypes) {
-                (patNameOrig, patTypeOpt) = pty;
-                patName = P.Name::create(patNameOrig);
-                patTypeOpt match {
-                | Some(patType) if (patType.isInt()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{
-                      name => patName,
-                      ty => P.INTEGER(),
-                      notNull => Some(P.CCNotNull{}),
-                    },
-                  )
-                | Some(patType) if (patType.isIntOrNull()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{name => patName, ty => P.INTEGER()},
-                  )
+        tableDescr = getTable(context, pos, P.Name::create(tableName));
+        dir = SKStore.EHandle(
+          RowKey::keyType,
+          RowValues::type,
+          tableDescr.dirName,
+        );
+        if (!tableDescr.cols.containsKey(colName)) {
+          error(pos, "Column " + colName + " not found")
+        };
+        colNbr = tableDescr.cols[colName];
+        if (!(tableDescr.schema[colNbr].ty is (P.TEXT() | P.JSON()))) {
+          error(pos, "Column " + colName + " is not of type JSON or TEXT")
+        };
+        newSchemaAcc = mutable Vector[];
+        patTypes = pat.types();
+        varMapAcc = mutable Map[];
+        for (i => pty in patTypes) {
+          varMapAcc![pty.i0] = i;
+        };
+        varMap = varMapAcc.chill();
+        for (i => ty in tableDescr.schema) {
+          if (i == colNbr) {
+            for (pty in patTypes) {
+              (patNameOrig, patTypeOpt) = pty;
+              patName = P.Name::create(patNameOrig);
+              patTypeOpt match {
+              | Some(patType) if (patType.isInt()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{
+                    name => patName,
+                    ty => P.INTEGER(),
+                    notNull => Some(P.CCNotNull{}),
+                  },
+                )
+              | Some(patType) if (patType.isIntOrNull()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{name => patName, ty => P.INTEGER()},
+                )
 
-                | Some(patType) if (patType.isBool()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{
-                      name => patName,
-                      ty => P.INTEGER(),
-                      notNull => Some(P.CCNotNull{}),
-                    },
-                  )
-                | Some(patType) if (patType.isBoolOrNull()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{name => patName, ty => P.INTEGER()},
-                  )
+              | Some(patType) if (patType.isBool()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{
+                    name => patName,
+                    ty => P.INTEGER(),
+                    notNull => Some(P.CCNotNull{}),
+                  },
+                )
+              | Some(patType) if (patType.isBoolOrNull()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{name => patName, ty => P.INTEGER()},
+                )
 
-                | Some(patType) if (patType.isNumAndNotNull()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{
-                      name => patName,
-                      ty => P.FLOAT(),
-                      notNull => Some(P.CCNotNull{}),
-                    },
-                  )
-                | Some(patType) if (patType.isNum()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{name => patName, ty => P.FLOAT()},
-                  )
+              | Some(patType) if (patType.isNumAndNotNull()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{
+                    name => patName,
+                    ty => P.FLOAT(),
+                    notNull => Some(P.CCNotNull{}),
+                  },
+                )
+              | Some(patType) if (patType.isNum()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{name => patName, ty => P.FLOAT()},
+                )
 
-                | Some(patType) if (patType.isString()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{
-                      name => patName,
-                      ty => P.TEXT(),
-                      notNull => Some(P.CCNotNull{}),
-                    },
-                  )
-                | Some(patType) if (patType.isStringOrNull()) ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{name => patName, ty => P.TEXT()},
-                  )
-                | _ ->
-                  newSchemaAcc.push(
-                    P.ColumnDefinition{name => patName, ty => P.JSON()},
-                  )
-                }
+              | Some(patType) if (patType.isString()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{
+                    name => patName,
+                    ty => P.TEXT(),
+                    notNull => Some(P.CCNotNull{}),
+                  },
+                )
+              | Some(patType) if (patType.isStringOrNull()) ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{name => patName, ty => P.TEXT()},
+                )
+              | _ ->
+                newSchemaAcc.push(
+                  P.ColumnDefinition{name => patName, ty => P.JSON()},
+                )
               }
-            } else {
-              newSchemaAcc.push(ty);
             }
+          } else {
+            newSchemaAcc.push(ty);
+          }
+        };
+        newSchema = newSchemaAcc.toArray();
+        colNames = mutable Set[];
+        for (col in newSchema) {
+          if (colNames.contains(col.name)) {
+            error(pos, "The column name " + col.name + " is already bound");
           };
-          newSchema = newSchemaAcc.toArray();
-          colNames = mutable Set[];
-          for (col in newSchema) {
-            if (colNames.contains(col.name)) {
-              error(pos, "The column name " + col.name + " is already bound");
-            };
-            colNames.insert(col.name);
-          };
-          dirName = SKStore.DirName::create("/" + viewName + "/");
-          viewDescr = DirDescr::create{
-            name => viewName,
-            dirName => dirName,
-            schema => newSchema,
-            alias => Some(viewName),
-            isInput => false,
-          };
-          kinds = viewDescr.kinds;
-          _ = dir.map(
-            RowKey::keyType,
-            RowValues::type,
-            context,
-            dirName,
-            (context, writer, _key, rowIter) ~> {
-              for (row in rowIter) {
-                row match {
-                | RowValues(values, repeat) ->
-                  if (repeat == 0) continue;
-                  json = row.getValue(colNbr) match {
-                  | None() -> continue
-                  | Some(CString(jsonStr)) -> decodeJSON(context, jsonStr)
-                  | Some(CJSON(json)) -> json
-                  | _ -> invariant_violation("Unexpected type")
-                  };
-                  for (entry in pat.pmatch(json)) {
-                    newValues = mutable Vector<?CValue>[];
-                    for (i => value in values) {
-                      if (i == colNbr) {
-                        arr = Array::mfillBy(patTypes.size(), _ ->
-                          (SKJSON.CJNull() : SKJSON.CJSON)
-                        );
-                        for (kv in entry) {
-                          (varName, matchedValue) = kv;
-                          arr![varMap[varName]] = matchedValue;
-                        };
-                        for (matchedValue in arr) {
-                          (matchedValue, newSchema[newValues.size()].ty) match {
-                          | (SKJSON.CJNull(), _) -> newValues.push(None())
-                          | (_, P.JSON()) ->
-                            newValues.push(Some(CJSON(matchedValue)))
-                          | (SKJSON.CJInt(n), P.INTEGER()) ->
-                            newValues.push(Some(CInt(n)))
-                          | (SKJSON.CJBool(true), P.INTEGER()) ->
-                            newValues.push(Some(CInt(1)))
-                          | (SKJSON.CJBool(false), P.INTEGER()) ->
-                            newValues.push(Some(CInt(0)))
-                          | (SKJSON.CJFloat(n), P.FLOAT()) ->
-                            newValues.push(Some(CFloat(n)))
-                          | (SKJSON.CJString(n), P.TEXT()) ->
-                            newValues.push(Some(CString(n)))
-                          | x ->
-                            debug(x);
-                            error(pos, "Internal error")
-                          }
+          colNames.insert(col.name);
+        };
+        dirName = SKStore.DirName::create("/" + viewName + "/");
+        viewDescr = DirDescr::create{
+          name => viewName,
+          dirName => dirName,
+          schema => newSchema,
+          alias => Some(viewName),
+          isInput => false,
+        };
+        kinds = viewDescr.kinds;
+        _ = dir.map(
+          RowKey::keyType,
+          RowValues::type,
+          context,
+          dirName,
+          (context, writer, _key, rowIter) ~> {
+            for (row in rowIter) {
+              row match {
+              | RowValues(values, repeat) ->
+                if (repeat == 0) continue;
+                json = row.getValue(colNbr) match {
+                | None() -> continue
+                | Some(CString(jsonStr)) -> decodeJSON(context, jsonStr)
+                | Some(CJSON(json)) -> json
+                | _ -> invariant_violation("Unexpected type")
+                };
+                for (entry in pat.pmatch(json)) {
+                  newValues = mutable Vector<?CValue>[];
+                  for (i => value in values) {
+                    if (i == colNbr) {
+                      arr = Array::mfillBy(patTypes.size(), _ ->
+                        (SKJSON.CJNull() : SKJSON.CJSON)
+                      );
+                      for (kv in entry) {
+                        (varName, matchedValue) = kv;
+                        arr![varMap[varName]] = matchedValue;
+                      };
+                      for (matchedValue in arr) {
+                        (matchedValue, newSchema[newValues.size()].ty) match {
+                        | (SKJSON.CJNull(), _) -> newValues.push(None())
+                        | (_, P.JSON()) ->
+                          newValues.push(Some(CJSON(matchedValue)))
+                        | (SKJSON.CJInt(n), P.INTEGER()) ->
+                          newValues.push(Some(CInt(n)))
+                        | (SKJSON.CJBool(true), P.INTEGER()) ->
+                          newValues.push(Some(CInt(1)))
+                        | (SKJSON.CJBool(false), P.INTEGER()) ->
+                          newValues.push(Some(CInt(0)))
+                        | (SKJSON.CJFloat(n), P.FLOAT()) ->
+                          newValues.push(Some(CFloat(n)))
+                        | (SKJSON.CJString(n), P.TEXT()) ->
+                          newValues.push(Some(CString(n)))
+                        | x ->
+                          debug(x);
+                          error(pos, "Internal error")
                         }
-                      } else {
-                        newValues.push(value)
                       }
-                    };
-                    rowValues = RowValues::create(newValues.toArray(), repeat);
-                    rowKey = RowKey(rowValues, kinds);
-                    writer.set(rowKey, rowValues)
-                  }
+                    } else {
+                      newValues.push(value)
+                    }
+                  };
+                  rowValues = RowValues::create(newValues.toArray(), repeat);
+                  rowKey = RowKey(rowValues, kinds);
+                  writer.set(rowKey, rowValues)
                 }
               }
-            },
-          );
-          tableDir = getTableDir(context);
-          viewKey = SKStore.SID::create(viewName.lower);
-          tableDir.writeArray(context, viewKey, Array[viewDescr]);
-          _ = tableDir
-        })
+            }
+          },
+        );
+        tableDir = getTableDir(context);
+        viewKey = SKStore.SID::create(viewName.lower);
+        tableDir.writeArray(context, viewKey, Array[viewDescr]);
+        context.update()
       | "json_split" ->
         if (args.size() == 0) {
           error(pos, "Missing argument for json_split");
@@ -980,7 +973,7 @@ class Evaluator{options: Options, user: ?UserFile} {
           viewsDir = context.unsafeGetEagerDir(views.dirName);
           viewNameKey = SKStore.SID(viewName.lower);
           if (viewsDir.getArrayRaw(viewNameKey).size() != 0) {
-            if (ifNotExists) return None();
+            if (ifNotExists) return void;
             error(pos, "VIEW " + viewName + " already exists");
           } else {
             tables = getTableDir(context);
@@ -989,130 +982,128 @@ class Evaluator{options: Options, user: ?UserFile} {
               error(pos, "Table " + viewName + " exists");
             };
           };
-          Some((context, _, _) ~> {
-            tableDescr = getTable(context, pos, P.Name::create(tableName));
-            dir = SKStore.EHandle(
-              RowKey::keyType,
-              RowValues::type,
-              tableDescr.dirName,
+          tableDescr = getTable(context, pos, P.Name::create(tableName));
+          dir = SKStore.EHandle(
+            RowKey::keyType,
+            RowValues::type,
+            tableDescr.dirName,
+          );
+          if (tableDescr.schema.size() < 2) {
+            error(
+              pos,
+              "json_split can only be applied to a table with at least 2 columns",
             );
-            if (tableDescr.schema.size() < 2) {
-              error(
-                pos,
-                "json_split can only be applied to a table with at least 2 columns",
-              );
-            };
-            if (
-              tableDescr.schema[0].primary is None() ||
-              tableDescr.schema[0].ty != P.TEXT()
-            ) {
-              error(
-                pos,
-                "json_split can only be applied to a table " +
-                  "where the first column is a TEXT primary key",
-              );
-            };
-            if (
-              tableDescr.schema[1].ty != P.TEXT() &&
-              tableDescr.schema[1].ty != P.JSON()
-            ) {
-              error(
-                pos,
-                "json_split can only be applied to a table " +
-                  "where the second column is TEXT or JSON",
-              );
-            };
-            dirName = SKStore.DirName::create("/" + viewName + "/");
-            viewDescr = DirDescr::create{
-              name => viewName,
-              dirName => dirName,
-              schema => Array[
-                P.ColumnDefinition{
-                  name => P.Name::create("id"),
-                  ty => P.TEXT(),
-                  primary => Some(
-                    P.CCPrimaryKey{
-                      order => P.IASC(),
-                      autoincrement => false,
-                      onConflict => None(),
-                    },
-                  ),
-                },
-                P.ColumnDefinition{
-                  name => P.Name::create("path"),
-                  ty => P.TEXT(),
-                },
-                P.ColumnDefinition{
-                  name => P.Name::create("type"),
-                  ty => P.TEXT(),
-                },
-                P.ColumnDefinition{
-                  name => P.Name::create("ivalue"),
-                  ty => P.INTEGER(),
-                },
-                P.ColumnDefinition{
-                  name => P.Name::create("fvalue"),
-                  ty => P.FLOAT(),
-                },
-                P.ColumnDefinition{
-                  name => P.Name::create("svalue"),
-                  ty => P.TEXT(),
-                },
-              ],
-              alias => Some(viewName),
-              isInput => false,
-            };
-            kinds = viewDescr.kinds;
-            _ = dir.map(
-              RowKey::keyType,
-              RowValues::type,
-              context,
-              dirName,
-              (context, writer, _key, valueIter) ~> {
-                for (value in valueIter) {
-                  value match {
-                  | row @ RowValues(_, repeat) ->
-                    if (repeat == 0) continue;
-                    invariant(repeat <= 1);
-                    pk = row.getString(0) match {
-                    | None() -> continue
-                    | Some(x) -> x
-                    };
-                    json = row.getValue(1) match {
-                    | None() -> continue
-                    | Some(CString(jsonStr)) -> decodeJSON(context, jsonStr)
-                    | Some(CJSON(json)) -> json
-                    | _ -> invariant_violation("Unexpected type")
-                    };
-                    pathIter = SKJSON.flatten(Array[(pk, json)].iterator());
-                    for (elt in pathIter) {
-                      (id, path, ty, ivalue, fvalue, svalue) = elt;
-                      rowValues = RowValues::create(
-                        Array[
-                          Some(CString(id)),
-                          internCString(context, path),
-                          ty match {
-                          | None() -> None()
-                          | Some(x) -> internCString(context, x.toString())
-                          },
-                          ivalue.map(x -> CInt(x)),
-                          fvalue.map(x -> CFloat(x)),
-                          svalue.map(s -> CString(s)),
-                        ],
-                        1,
-                      );
-                      rowKey = RowKey(rowValues, kinds);
-                      writer.set(rowKey, rowValues);
-                    }
+          };
+          if (
+            tableDescr.schema[0].primary is None() ||
+            tableDescr.schema[0].ty != P.TEXT()
+          ) {
+            error(
+              pos,
+              "json_split can only be applied to a table " +
+                "where the first column is a TEXT primary key",
+            );
+          };
+          if (
+            tableDescr.schema[1].ty != P.TEXT() &&
+            tableDescr.schema[1].ty != P.JSON()
+          ) {
+            error(
+              pos,
+              "json_split can only be applied to a table " +
+                "where the second column is TEXT or JSON",
+            );
+          };
+          dirName = SKStore.DirName::create("/" + viewName + "/");
+          viewDescr = DirDescr::create{
+            name => viewName,
+            dirName => dirName,
+            schema => Array[
+              P.ColumnDefinition{
+                name => P.Name::create("id"),
+                ty => P.TEXT(),
+                primary => Some(
+                  P.CCPrimaryKey{
+                    order => P.IASC(),
+                    autoincrement => false,
+                    onConflict => None(),
+                  },
+                ),
+              },
+              P.ColumnDefinition{
+                name => P.Name::create("path"),
+                ty => P.TEXT(),
+              },
+              P.ColumnDefinition{
+                name => P.Name::create("type"),
+                ty => P.TEXT(),
+              },
+              P.ColumnDefinition{
+                name => P.Name::create("ivalue"),
+                ty => P.INTEGER(),
+              },
+              P.ColumnDefinition{
+                name => P.Name::create("fvalue"),
+                ty => P.FLOAT(),
+              },
+              P.ColumnDefinition{
+                name => P.Name::create("svalue"),
+                ty => P.TEXT(),
+              },
+            ],
+            alias => Some(viewName),
+            isInput => false,
+          };
+          kinds = viewDescr.kinds;
+          _ = dir.map(
+            RowKey::keyType,
+            RowValues::type,
+            context,
+            dirName,
+            (context, writer, _key, valueIter) ~> {
+              for (value in valueIter) {
+                value match {
+                | row @ RowValues(_, repeat) ->
+                  if (repeat == 0) continue;
+                  invariant(repeat <= 1);
+                  pk = row.getString(0) match {
+                  | None() -> continue
+                  | Some(x) -> x
+                  };
+                  json = row.getValue(1) match {
+                  | None() -> continue
+                  | Some(CString(jsonStr)) -> decodeJSON(context, jsonStr)
+                  | Some(CJSON(json)) -> json
+                  | _ -> invariant_violation("Unexpected type")
+                  };
+                  pathIter = SKJSON.flatten(Array[(pk, json)].iterator());
+                  for (elt in pathIter) {
+                    (id, path, ty, ivalue, fvalue, svalue) = elt;
+                    rowValues = RowValues::create(
+                      Array[
+                        Some(CString(id)),
+                        internCString(context, path),
+                        ty match {
+                        | None() -> None()
+                        | Some(x) -> internCString(context, x.toString())
+                        },
+                        ivalue.map(x -> CInt(x)),
+                        fvalue.map(x -> CFloat(x)),
+                        svalue.map(s -> CString(s)),
+                      ],
+                      1,
+                    );
+                    rowKey = RowKey(rowValues, kinds);
+                    writer.set(rowKey, rowValues);
                   }
                 }
-              },
-            );
-            tableDir = getTableDir(context);
-            viewKey = SKStore.SID::create(viewName.lower);
-            tableDir.writeArray(context, viewKey, Array[viewDescr]);
-            _ = tableDir
-          })
+              }
+            },
+          );
+          tableDir = getTableDir(context);
+          viewKey = SKStore.SID::create(viewName.lower);
+          tableDir.writeArray(context, viewKey, Array[viewDescr]);
+          context.update()
         | _ -> error(pos, "json_split expects a tableName as parameter")
         }
       | _ -> error(pos, "Unknown function: " + funName.origName)
@@ -1149,7 +1140,7 @@ class Evaluator{options: Options, user: ?UserFile} {
             pos,
             "VIEW " + viewName + " already exists with a different query",
           )
-        | _ -> return None()
+        | _ -> return void
         }
       } else {
         tables = getTableDir(context);
@@ -1176,49 +1167,31 @@ class Evaluator{options: Options, user: ?UserFile} {
         if (inTransaction) {
           error(pos, "Cannot create a reactive view in a transaction");
         };
-        startTick = context.getTick();
-        // This phase just populates the data.
-        _ = SKDB.evalSelect(context, cselect1, None());
-        Some((context, delta, _) ~> {
-          sameDeps = SKStore.Context::unsafeCompareDeps(context, delta);
-          // If the deps haven't changed, that means we can reuse
-          // the pre-computed data.
-          if (sameDeps) {
-            changedDirNames = delta.getDirsChangesAfter(startTick);
-            for (changedDirName in changedDirNames) {
-              if (context.unsafeMaybeGetDir(changedDirName).isNone()) {
-                context.setGlobal(
-                  "PRE_COMPUTED_" + changedDirName,
-                  SKStore.EagerDirFile(delta.unsafeGetEagerDir(changedDirName)),
-                );
-              }
-            }
-          };
-          compiler = SKDB.Compiler::create(
-            false,
-            this.options with {reactive => true},
-            selectAst.pos,
-            params,
-          );
-          cselect = compiler.compileSelect(context, selectAst, viewName, true);
-          dirName = SKStore.DirName::create("/" + viewName + "/");
-          context.setWithSharedSubDirs(dirName);
-          dirDescr = SKDB.Compiler::getDirDescr(
-            context,
-            (selectAst.core as P.SelectCoreQuery _).params,
-            cselect.from,
-            cselect.params,
-            cselect.id,
-            dirName,
-            true,
-          );
-          _selectDir = SKDB.evalSelect(context, cselect, None());
-          tableDir = getTableDir(context);
-          fileName = SKStore.SID::create(viewName.lower);
-          tableDir.writeArray(context, fileName, Array[dirDescr]);
-        })
+        compiler = SKDB.Compiler::create(
+          false,
+          this.options with {reactive => true},
+          selectAst.pos,
+          params,
+        );
+        cselect = compiler.compileSelect(context, selectAst, viewName, true);
+        dirName = SKStore.DirName::create("/" + viewName + "/");
+        context.setWithSharedSubDirs(dirName);
+        dirDescr = SKDB.Compiler::getDirDescr(
+          context,
+          (selectAst.core as P.SelectCoreQuery _).params,
+          cselect.from,
+          cselect.params,
+          cselect.id,
+          dirName,
+          true,
+        );
+        _selectDir = SKDB.evalSelect(context, cselect, None());
+        tableDir = getTableDir(context);
+        fileName = SKStore.SID::create(viewName.lower);
+        tableDir.writeArray(context, fileName, Array[dirDescr]);
+        context.update()
       } else {
-        None()
+        context.update()
       }
     | P.DropView{pos, name => viewName, ifExists} ->
       if (ifExists) {
@@ -1227,33 +1200,31 @@ class Evaluator{options: Options, user: ?UserFile} {
       if (inTransaction) {
         error(pos, "Cannot drop a view in a transaction");
       };
-      Some((context, _, _) ~> {
-        views = getViewsDir(context);
-        viewsDir = context.unsafeGetEagerDir(views.dirName);
-        key = SKStore.SID(viewName.lower);
-        files = viewsDir.getArrayRaw(key);
-        if (files.size() == 0) {
-          error(pos, "VIEW " + viewName + " does not exist");
-        };
-        selectFile = SelectFile::type(files[0]);
-        if (selectFile.reactive) {
-          error(pos, "Cannot drop a reactive view");
-        } else {
-          viewsDir.writeArray(context, key, Array[]);
-        }
-      })
+      views = getViewsDir(context);
+      viewsDir = context.unsafeGetEagerDir(views.dirName);
+      key = SKStore.SID(viewName.lower);
+      files = viewsDir.getArrayRaw(key);
+      if (files.size() == 0) {
+        error(pos, "VIEW " + viewName + " does not exist");
+      };
+      selectFile = SelectFile::type(files[0]);
+      if (selectFile.reactive) {
+        error(pos, "Cannot drop a reactive view");
+      } else {
+        viewsDir.writeArray(context, key, Array[]);
+        context.update()
+      }
 
     | P.DropIndex{pos} -> error(pos, "Drop index not supported")
     | P.DropTable{pos, name, ifExists} ->
       if (ifExists) {
         error(pos, "DROP TABLE IF EXISTS not implemented")
       };
-      Some((context, _, _) ~> {
-        dirNameStr = "/" + name + "/";
-        dirName = SKStore.DirName::create(dirNameStr);
-        context.removeDir(dirName);
-        errorAllExistingSubs(context, dirName)
-      })
+      dirNameStr = "/" + name + "/";
+      dirName = SKStore.DirName::create(dirNameStr);
+      context.removeDir(dirName);
+      errorAllExistingSubs(context, dirName);
+      context.update()
     | P.Delete{pos, name, where, alias, indexed} ->
       if (alias is Some _) {
         error(pos, "DELETE FROM table AS not implemented")
@@ -1261,8 +1232,7 @@ class Evaluator{options: Options, user: ?UserFile} {
       if (indexed is Some _) {
         error(pos, "DELETE FROM table INDEXED BY not implemented")
       };
-      _ = this.delete(context, params, pos, name, where, Array[]);
-      None()
+      this.deleteOrUpdate(context, params, pos, name, where, Array[])
 
     | P.Update{pos, name, alias, indexed, sets, where, from, onConflict} ->
       if (alias is Some _) {
@@ -1281,28 +1251,10 @@ class Evaluator{options: Options, user: ?UserFile} {
       if (getTableDir(context).maybeGet(context, baseName) is None()) {
         error(pos, "Table not found: " + name.origName);
       };
-      deleteDir = this.delete(context, params, pos, name, where, sets);
-      updateTableMap(context);
-      table = getTable(context, pos, name);
-      dir = getDir(table);
-      sinkName = "/sinks/sink" + SKStore.genSym(0) + "/";
-      sinkDirName = SKStore.DirName::create(sinkName);
-      _ = SKStore.EagerDir::apply(
-        context,
-        deleteDir,
-        sinkDirName,
-        (context, _writer, key, valueIter) ~> {
-          src = SKStore.Path::create(deleteDir, key);
-          entries = Vector[(key, (src, src, valueIter.collect(Array)))];
-          inputDir = context.unsafeGetEagerDir(dir.dirName);
-          inputDir.unsafeWriteArraySourceMany(context, entries.iterator());
-        },
-      );
-      None()
+      this.deleteOrUpdate(context, params, pos, name, where, sets)
     | P.AlterTableAddCol{pos, name, colDef} ->
-      Some((context, _, _) ~>
-        alterTableAddColumn(context, pos, name, colDef, this.options)
-      )
+      alterTableAddColumn(context, pos, name, colDef, this.options);
+      context.update()
     | P.AlterTableDropCol _ ->
       invariant_violation(
         "DROP COLUMN not allowed outside of extract-column transaction",
@@ -1338,16 +1290,15 @@ class Evaluator{options: Options, user: ?UserFile} {
     _ = getIndexOutputDir(context);
   }
 
-  fun delete(
+  fun deleteOrUpdate(
     context: mutable SKStore.Context,
     params: Map<String, P.Value>,
     pos: Int,
     name: P.Name,
     where: ?P.Expr,
     sets: Array<P.UpdateSet>,
-  ): SKStore.DirName {
-    sinkName = "/sinks/sink" + SKStore.genSym(0) + "/";
-    sinkDirName = SKStore.DirName::create(sinkName);
+  ): void {
+    scratch = context.mclone();
     from = Some(P.FromTable{name, asName => None(), indexed => false});
     selectAst = P.Select{
       pos => pos,
@@ -1370,76 +1321,80 @@ class Evaluator{options: Options, user: ?UserFile} {
       params,
     );
     select = compiler.compileSelect(
-      context,
+      scratch,
       selectAst,
       P.Name::create("SELECT_" + SKStore.genSym(pos)),
       true,
       sets,
     );
-    selectHandle = evalSelect(context, select, None());
-    selectDir = context.unsafeGetEagerDir(selectHandle.dirName);
-    updateTableMap(context);
+    selectHandle = evalSelect(scratch, select, None());
+    scratch.update();
+    selectDir = scratch.unsafeGetEagerDir(selectHandle.dirName);
+
     table = getTable(context, pos, name);
-    inputDir = getDir(table);
-    SKStore.EagerDir::apply(
-      context,
-      selectDir.dirName,
-      sinkDirName,
-      (context, writer, key, rowIter) ~> {
-        entries = mutable Vector[];
-        dir = context.unsafeGetEagerDir(inputDir.dirName);
-        writerPath = SKStore.Path::gen(selectDir.dirName);
-        for ((_, source, _) in dir.getDataIterWithoutTombs(context, key)) {
-          entries.push((key, (source, writerPath, Array<SKStore.File>[])));
+    dir = context.unsafeGetEagerDir(table.dirName);
+    entries = mutable Vector[];
+    writerPath = SKStore.Path::gen(table.dirName);
+
+    for (kv in selectDir.unsafeGetFileIter()) {
+      (key, rowIter) = kv;
+      for ((_, source, _) in dir.unsafeGetDataIterWithoutTombs(key)) {
+        entries.push((key, (source, writerPath, Array<SKStore.File>[])));
+      };
+      if (select.sets.isEmpty()) continue;
+
+      row = rowIter.next() match {
+      | None() -> continue
+      | Some(x @ RowValues _) -> x
+      | Some(_) -> invariant_violation("Unexpected row type")
+      };
+
+      repeat = row.repeat;
+      for (ir in rowIter) {
+        ir match {
+        | RowValues(_, r) -> !repeat = repeat + r
+        | _ -> invariant_violation("Unexpected Row type")
+        }
+      };
+
+      if (repeat != row.repeat) {
+        !row = row.setRepeat(repeat);
+      };
+
+      evaluator = ExprEvaluator(Array[row], Array[], None());
+      values = Array::mcreateFromItems(row.values);
+
+      for (set in select.sets) {
+        (idx, e) = set;
+        values![idx] = evaluator.evalCGExpr(scratch, e) match {
+        | ADef(x) -> Some(x)
+        | ANull() -> None()
+        | AUndef _ -> invariant_violation("Undefined set value")
+        | ASuccess() -> unexpectedSideEffect()
         };
+      };
+      !row = RowValues::create(values.chill(), row.repeat);
+      kinds = key match {
+      | rowKey @ RowKey _ -> rowKey.getKinds()
+      | _ -> invariant_violation("Unexpected row kind")
+      };
+      newKey = RowKey::create(row, kinds);
+      newSrc = SKStore.Path::gen(table.dirName);
+      entries.push((newKey, (newSrc, newSrc, Array<SKStore.File>[row])));
+    };
+
+    if (!entries.isEmpty()) {
+      copy = context.clone();
+      try {
         dir.unsafeWriteArraySourceMany(context, entries.iterator());
-        if (select.sets.isEmpty()) return void;
-
-        row = rowIter.next() match {
-        | None() -> return void
-        | Some(x @ RowValues _) -> x
-        | Some(_) -> invariant_violation("Unexpected row type")
-        };
-
-        repeat = row.repeat;
-
-        for (ir in rowIter) {
-          ir match {
-          | RowValues(_, r) -> !repeat = repeat + r
-          | _ -> invariant_violation("Unexpected Row type")
-          }
-        };
-
-        if (repeat != row.repeat) {
-          !row = row.setRepeat(repeat);
-        };
-
-        evaluator = ExprEvaluator(Array[row], Array[], None());
-
-        values = Array::mcreateFromItems(row.values);
-
-        for (set in select.sets) {
-          (idx, e) = set;
-          values![idx] = evaluator.evalCGExpr(context, e) match {
-          | ADef(x) -> Some(x)
-          | ANull() -> None()
-          | AUndef _ -> invariant_violation("Undefined set value")
-          | ASuccess() -> unexpectedSideEffect()
-          };
-        };
-        !row = RowValues::create(values.chill(), row.repeat);
-        kinds = key match {
-        | rowKey @ RowKey _ -> rowKey.getKinds()
-        | _ -> invariant_violation("Unexpected row kind")
-        };
-
-        writer.set(RowKey::create(row, kinds), row);
-      },
-    );
-    sinkDir = context.unsafeGetEagerDir(sinkDirName);
-    context.setDir(sinkDir.timeMaxMinus());
-    updateTableMap(context);
-    sinkDirName
+        context.update();
+      } catch {
+      | Conflict(posError, msg, _, _) ->
+        context.replaceFromSaved(copy);
+        error(posError, msg)
+      | exn -> throw exn
+      }
+    }
   }
 
   fun insert(
@@ -1451,11 +1406,8 @@ class Evaluator{options: Options, user: ?UserFile} {
     table: DirDescr,
     paramsOpt: ?Array<P.Name>,
     values: Array<Array<P.Expr>>,
-  ): ?((
-    mutable SKStore.Context,
-    mutable SKStore.Context,
-    SKStore.Context,
-  ) ~> void) {
+    outputs: mutable Vector<SelectOutput>,
+  ): void {
     rows = computeInsert(
       context,
       params,
@@ -1470,9 +1422,16 @@ class Evaluator{options: Options, user: ?UserFile} {
     } else if (inTransaction && onConflict is Some(P.OCReplace())) {
       error(pos, "OR REPLACE not supported in transactions")
     } else if (inTransaction) {
-      this.insertTable(context, table, rows);
-      context.update();
-      None()
+      copy = context.clone();
+      try {
+        this.insertTable(context, table, rows);
+        context.update();
+      } catch {
+      | Conflict(posError, msg, _, _) ->
+        context.replaceFromSaved(copy);
+        error(posError, msg)
+      | exn -> throw exn
+      }
     } else if (onConflict is Some(P.OCUpdate(_))) {
       onConflict match {
       | Some(P.OCUpdate(update)) ->
@@ -1488,80 +1447,83 @@ class Evaluator{options: Options, user: ?UserFile} {
         | exn -> throw exn
         };
         if (hasConflict) {
-          this.stmt(context, params, update with {name => table.name}, false)
-        } else {
-          None()
+          this.stmt(
+            context,
+            params,
+            update with {name => table.name},
+            false,
+            outputs,
+          )
         }
-      | _ -> None()
+      | _ -> void
+      }
+    } else if (onConflict is Some(P.OCIgnore())) {
+      copy = context.clone();
+      try {
+        this.insertTable(context, table, rows);
+        context.update();
+      } catch {
+      | Conflict _ -> context.replaceFromSaved(copy)
+      | exn -> throw exn
+      }
+    } else if (onConflict is Some(P.OCReplace())) {
+      loop {
+        copy = context.clone();
+        shouldContinue = try {
+          this.insertTable(context, table, rows);
+          context.update();
+          false
+        } catch {
+        | Conflict(_pos, _msg, _conflictingValues, rowValues) ->
+          context.replaceFromSaved(copy);
+          isDifferent = false;
+          for (row in rows) {
+            for (row2 in rowValues) {
+              if (row2.getRepeat() != 0 && row != row2) {
+                !isDifferent = true
+              }
+            }
+          };
+          if (!isDifferent) {
+            false
+          } else {
+            kinds = table.schema.mapWithIndex((idx, x) ->
+              (idx, P.IASC(), x.ty)
+            );
+            entries = mutable Vector[];
+            dir = context.unsafeGetEagerDir(table.dirName);
+            for (row in rowValues) {
+              writerPath = SKStore.Path::gen(table.dirName);
+
+              key: SKStore.Key = RowKey::create(row, kinds);
+              for ((_, source, _) in dir.getDataIterWithoutTombs(
+                context,
+                key,
+              )) {
+                entries.push(
+                  (key, (source, writerPath, Array<SKStore.File>[])),
+                );
+              };
+            };
+            dir.unsafeWriteArraySourceMany(context, entries.iterator());
+            context.update();
+            true
+          }
+        | exn -> throw exn
+        };
+        if (!shouldContinue) break void
       }
     } else {
-      Some((context, _, _) ~> {
-        if (onConflict is Some(P.OCIgnore())) {
-          copy = context.clone();
-          try {
-            this.insertTable(context, table, rows);
-            context.update();
-          } catch {
-          | Conflict _ -> context.replaceFromSaved(copy)
-          | exn -> throw exn
-          }
-        } else if (onConflict is Some(P.OCReplace())) {
-          loop {
-            copy = context.clone();
-            shouldContinue = try {
-              this.insertTable(context, table, rows);
-              context.update();
-              false
-            } catch {
-            | Conflict(_pos, _msg, _conflictingValues, rowValues) ->
-              context.replaceFromSaved(copy);
-              isDifferent = false;
-              for (row in rows) {
-                for (row2 in rowValues) {
-                  if (row2.getRepeat() != 0 && row != row2) {
-                    !isDifferent = true
-                  }
-                }
-              };
-              if (!isDifferent) {
-                false
-              } else {
-                kinds = table.schema.mapWithIndex((idx, x) ->
-                  (idx, P.IASC(), x.ty)
-                );
-                entries = mutable Vector[];
-                dir = context.unsafeGetEagerDir(table.dirName);
-                for (row in rowValues) {
-                  writerPath = SKStore.Path::gen(table.dirName);
-
-                  key: SKStore.Key = RowKey::create(row, kinds);
-                  for ((_, source, _) in dir.getDataIterWithoutTombs(
-                    context,
-                    key,
-                  )) {
-                    entries.push(
-                      (key, (source, writerPath, Array<SKStore.File>[])),
-                    );
-                  };
-                };
-                dir.unsafeWriteArraySourceMany(context, entries.iterator());
-                context.update();
-                true
-              }
-            | exn -> throw exn
-            };
-            if (!shouldContinue) break void
-          }
-        } else {
-          try {
-            this.insertTable(context, table, rows);
-            context.update();
-          } catch {
-          | Conflict(posError, msg, _, _) -> error(posError, msg)
-          | exn -> throw exn
-          }
-        }
-      })
+      copy = context.clone();
+      try {
+        this.insertTable(context, table, rows);
+        context.update();
+      } catch {
+      | Conflict(posError, msg, _, _) ->
+        context.replaceFromSaved(copy);
+        error(posError, msg)
+      | exn -> throw exn
+      }
     }
   }
 
@@ -1654,6 +1616,7 @@ class Evaluator{options: Options, user: ?UserFile} {
       }
     };
 
+    context.update();
     if (context.debugMode) {
       print_string("CREATED: " + name.origName);
     };
@@ -1717,14 +1680,11 @@ fun evalWithContext(
   params: Map<String, P.Value>,
   stmt: P.Stmt,
   inTransaction: Bool,
-): ?((
-  mutable SKStore.Context,
-  mutable SKStore.Context,
-  SKStore.Context,
-) ~> void) {
+  outputs: mutable Vector<SelectOutput>,
+): void {
   user = context.getGlobal("USER").map(UserFile::type);
   evaluator = Evaluator{options, user};
-  evaluator.stmt(context, params, stmt, inTransaction);
+  evaluator.stmt(context, params, stmt, inTransaction, outputs);
 }
 
 fun sqlPurgeFrom(
@@ -1768,123 +1728,175 @@ class Options{
   expectQueryParams: Bool = false,
 } extends SKStore.File
 
-private mutable class SQLContext(
-  synchronizer: SKStore.Synchronizer,
-  sync: UInt32,
-  mutable globals: SortedMap<String, SKStore.File>,
-  mutable contexts: SKStore.Contexts,
-  fork: ?String,
-) {
-  static fun withContext<T>(
-    sync: Bool,
-    f: (mutable SQLContext) ~> T,
-    fork: ?String = None(),
-  ): T {
-    initCtx = SKDB.makeSqlContext();
-    if (!SKStore.gHasContext()) {
-      SKStore.gContextInit(initCtx)
-    };
-    ctx = mutable SQLContext(
-      SKStore.Synchronizer(importFromRoot, exportToRoot, printContext),
-      UInt32::truncate(if (sync) 1 else 0),
-      initCtx.globals,
-      SKStore.gUnsafeContextsGet(),
-      fork,
-    );
-    res = f(ctx);
-    SKStore.gUnsafeFree(ctx.contexts);
-    res
+private fun isReadOnlyBatch(statements: Array<P.Stmt>): Bool {
+  statements.all(stmt -> stmt is P.Select _)
+}
+
+private class RejectConcurrentForkSynchronizer() extends
+  SKStore.ForkSynchronizer,
+{
+  fun sync(
+    _origin: SKStore.Context,
+    _fork: SKStore.Fork,
+  ): Result<SKStore.Context, .Exception> {
+    Failure(SKStore.ConcurrentFork())
   }
+}
 
-  private mutable fun _exec(
-    f: SKStore.Context ~> (
-      SKStore.Context,
-      ?(
-        mutable SKStore.Context,
-        mutable SKStore.Context,
-        SKStore.Context,
-      ) ~> void,
-    ),
-  ): void {
-    // Read the globals into a local: `~>` is a frozen lambda and cannot
-    // capture `this` (a mutable SQLContext).
-    globals = this.globals;
-    this.!contexts = SKStore.syncContexts(
-      this.contexts,
-      this.fork,
-      this.synchronizer,
-      this.sync,
-      context ~> f(context.withGlobals(globals)),
-    );
-    this.!globals = this.contexts.get(this.fork).globals;
-  }
-
-  mutable fun exec(
-    f: mutable SKStore.Context ~> ?(
-      mutable SKStore.Context,
-      mutable SKStore.Context,
-      SKStore.Context,
-    ) ~> void,
-  ): Result<void, Error> {
-    this._exec(icontext ~> {
-      context = icontext.mclone();
-      underLockF = f(context);
-      (context.clone(), underLockF);
-    });
-
-    this.globals.maybeGet("Error").map(f ->
-      SKStore.ErrorFile::type(f).value
-    ) match {
-    | Some(err @ Error _) -> Failure(err)
-    | Some(exn) ->
-      print_error(exn.getMessage());
-      skipExit(1)
-    | None() -> Success(void)
+private fun needsExclusiveLock(
+  statements: Array<P.Stmt>,
+  isTransaction: Bool,
+): Bool {
+  if (isTransaction && statements.any(stmt -> stmt is P.AlterTableDropCol _)) {
+    return true
+  };
+  if (!isTransaction && statements.size() == 1) {
+    statements[0] match {
+    | P.Insert{values => P.IValues _} -> return true
+    | _ -> void
     }
-  }
+  };
+  statements.any(stmt ->
+    stmt match {
+    | P.CreateTable _
+    | P.CreateIndex _
+    | P.CreateView _
+    | P.DropView _
+    | P.DropTable _
+    | P.DropIndex _
+    | P.AlterTable _
+    | P.Insert{onConflict => Some _} ->
+      true
+    | _ -> false
+    }
+  )
+}
 
-  mutable fun eval(
-    statements: Array<P.Stmt>,
-    options: Options,
-    params: Map<String, P.Value>,
-    isTransaction: Bool,
-  ): Result<void, Error> {
-    this.exec(context ~> {
-      context.!globals = SortedMap[];
+private fun clearEphemeralSqlGlobals(context: mutable SKStore.Context): void {
+  context.removeGlobal(GLOBALS);
+  context.removeGlobal(NAMEDIDS);
+  context.removeGlobal("Now");
+  context.removeGlobal("NowForbidden");
+  context.!reads = SortedSet[];
+}
 
-      underLockF: ?((
-        mutable SKStore.Context,
-        mutable SKStore.Context,
-        SKStore.Context,
-      ) ~> void) = None();
+private fun evalStatementsOnContext(
+  context: mutable SKStore.Context,
+  statements: Array<P.Stmt>,
+  options: Options,
+  params: Map<String, P.Value>,
+  isTransaction: Bool,
+): Array<SelectOutput> {
+  clearEphemeralSqlGlobals(context);
+  outputs = mutable Vector<SelectOutput>[];
 
-      if (
-        isTransaction &&
-        statements.any((stmt) -> stmt is P.AlterTableDropCol _)
-      ) {
-        return alterTableExtractColumn(context, statements, params, options)
-      };
+  if (isTransaction && statements.any(stmt -> stmt is P.AlterTableDropCol _)) {
+    alterTableExtractColumn(context, statements, params, options);
+    context.update();
+    clearEphemeralSqlGlobals(context);
+    return outputs.toArray()
+  };
 
-      for (stmt in statements) {
-        markIfRead(context, stmt);
+  for (stmt in statements) {
+    try {
+      evalWithContext(options, context, params, stmt, isTransaction, outputs);
+    } catch {
+    | IgnoreAndContinue() -> void
+    | SqlError(_, msg) -> throw SqlError(stmt.pos, msg)
+    | exn -> throw exn
+    };
+  };
 
-        try {
-          !underLockF = evalWithContext(
-            options,
+  clearEphemeralSqlGlobals(context);
+  outputs.toArray()
+}
+
+private fun evalBatch(
+  statements: Array<P.Stmt>,
+  options: Options,
+  params: Map<String, P.Value>,
+  isTransaction: Bool,
+  fork: ?String = None(),
+): Result<void, Error> {
+  SKStore.gContextInitIfMissing(SKDB.makeSqlContext(), fork);
+  res: Result<Array<SelectOutput>, .Exception> = if (
+    isReadOnlyBatch(statements)
+  ) {
+    try {
+      Success(
+        runSqlRead(
+          context ~>
+            evalStatementsOnContext(
+              context,
+              statements,
+              options,
+              params,
+              isTransaction,
+            ),
+          fork,
+        ),
+      )
+    } catch {
+    | exn -> Failure(exn)
+    }
+  } else if (needsExclusiveLock(statements, isTransaction)) {
+    runLockedSqlWithResult(
+      options,
+      context ~>
+        evalStatementsOnContext(
+          context,
+          statements,
+          options,
+          params,
+          isTransaction,
+        ),
+      fork,
+    )
+  } else {
+    settings = SKStore.ForkSettings::keepall(Set[], options.sync);
+    // Optimistically run outside the global lock; if a concurrent writer
+    // advanced origin, fall back once to exclusive execution for strict
+    // serializability without livelock.
+    SKStore.runForked(
+      context ~>
+        evalStatementsOnContext(
+          context,
+          statements,
+          options,
+          params,
+          isTransaction,
+        ),
+      RejectConcurrentForkSynchronizer(),
+      settings,
+      fork,
+    ) match {
+    | Failure(SKStore.ConcurrentFork _) ->
+      runLockedSqlWithResult(
+        options,
+        context ~>
+          evalStatementsOnContext(
             context,
+            statements,
+            options,
             params,
-            stmt,
             isTransaction,
-          );
-        } catch {
-        | IgnoreAndContinue() -> void
-        | SqlError(_, msg) -> throw SqlError(stmt.pos, msg)
-        | exn -> throw exn
-        };
-      };
+          ),
+        fork,
+      )
+    | other -> other
+    }
+  };
 
-      underLockF
-    })
+  res match {
+  | Success(outputs) ->
+    for (output in outputs) {
+      printSelectOutput(output)
+    };
+    flushStdout();
+    Success(void)
+  | Failure(Conflict(posError, msg, _, _)) -> Failure(SqlError(posError, msg))
+  | Failure(err @ Error _) -> Failure(err)
+  | Failure(exn) -> throw exn
   }
 }
 
@@ -1894,58 +1906,56 @@ fun eval(
   params: Map<String, P.Value>,
   requireFinalSemicolon: Bool = false,
 ): Result<void, Error> {
-  SQLContext::withContext(options.sync, (ctx) ~> {
-    parser = P.Parser::create(sql);
+  SKStore.gContextInitIfMissing(makeSqlContext().clone());
+  parser = P.Parser::create(sql);
+  loop {
+    isTransaction = false;
+    statements = mutable Vector[];
     loop {
-      isTransaction = false;
-      statements = mutable Vector[];
-      loop {
-        parser.next_stmt(requireFinalSemicolon) match {
-        | Failure(err) ->
-          return (Failure(ParserError(err)) : Result<void, Error>)
-        | Success(None()) ->
+      parser.next_stmt(requireFinalSemicolon) match {
+      | Failure(err) -> return (Failure(ParserError(err)) : Result<void, Error>)
+      | Success(None()) ->
+        if (isTransaction) {
+          return Failure(UnfinishedTransactionError(sql.length()))
+        };
+        if (statements.isEmpty()) {
+          return (Success(void) : Result<void, Error>)
+        }
+      | Success(Some(stmt)) ->
+        stmt match {
+        | P.BeginTransaction{pos} ->
           if (isTransaction) {
-            return Failure(UnfinishedTransactionError(sql.length()))
+            return Failure(SqlError(pos, "Nested transaction"))
           };
-          if (statements.isEmpty()) {
-            return (Success(void) : Result<void, Error>)
-          }
-        | Success(Some(stmt)) ->
-          stmt match {
-          | P.BeginTransaction{pos} ->
-            if (isTransaction) {
-              return Failure(SqlError(pos, "Nested transaction"))
-            };
-            !isTransaction = true
-          | P.EndTransaction{pos} ->
-            if (!isTransaction) {
-              return (Failure(
-                SqlError(pos, "Unexpected COMMIT/END TRANSACTION"),
-              ) : Result<void, Error>)
-            };
+          !isTransaction = true
+        | P.EndTransaction{pos} ->
+          if (!isTransaction) {
+            return (Failure(
+              SqlError(pos, "Unexpected COMMIT/END TRANSACTION"),
+            ) : Result<void, Error>)
+          };
+          break void
+        | _ ->
+          statements.push(stmt);
+          if (!isTransaction) {
             break void
-          | _ ->
-            statements.push(stmt);
-            if (!isTransaction) {
-              break void
-            }
           }
         }
-      };
-
-      result = try {
-        ctx.eval(statements.toArray(), options, params, isTransaction)
-      } catch {
-      | err @ Error _ -> Failure(err)
-      | ex -> throw ex
-      };
-
-      result match {
-      | res @ Failure _ -> break res
-      | Success _ -> void
       }
+    };
+
+    result = try {
+      evalBatch(statements.toArray(), options, params, isTransaction)
+    } catch {
+    | err @ Error _ -> Failure(err)
+    | ex -> throw ex
+    };
+
+    result match {
+    | res @ Failure _ -> break res
+    | Success _ -> void
     }
-  })
+  }
 }
 
 fun slurpStmts(_options: Options): Array<P.Stmt> {
@@ -1970,140 +1980,32 @@ fun slurpStmts(_options: Options): Array<P.Stmt> {
   stmts.collect(Array)
 }
 
-fun runSql(
+fun runSqlRead<T: frozen>(
+  f: mutable SKStore.Context ~> T,
+  fork: ?String = None(),
+): T {
+  SKStore.gContextInitIfMissing(SKDB.makeSqlContext(), fork);
+  SKStore.runRead(f, fork)
+}
+
+fun runLockedSql(
   options: Options,
-  f: mutable SKStore.Context ~> SKStore.ContextOp,
+  f: mutable SKStore.Context ~> void,
+  fork: ?String = None(),
 ): void {
-  SKStore.runWithGc(
-    SKDB.makeSqlContext(),
-    f,
-    Some(SKStore.Synchronizer(importFromRoot, exportToRoot, printContext)),
-    options.sync,
-  )
+  SKStore.runLocked(SKDB.makeSqlContext(), f, options.sync, fork)
 }
 
-fun runSqlWithState<T: frozen>(
+fun runLockedSqlWithResult<T: frozen>(
   options: Options,
-  initState: T,
-  f: (mutable SKStore.Context, T) ~> (T, SKStore.ContextOp),
-): void {
-  SKStore.runWithGcState(
-    SKDB.makeSqlContext(),
-    initState,
-    f,
-    Some(SKStore.Synchronizer(importFromRoot, exportToRoot, printContext)),
-    options.sync,
-  )
+  f: mutable SKStore.Context ~> T,
+  fork: ?String = None(),
+): Result<T, .Exception> {
+  SKStore.gContextInitIfMissing(SKDB.makeSqlContext(), fork);
+  SKStore.withObstack(() ~> SKStore.runWithResult(f, options.sync, fork))
 }
 
-fun runLockedSql(options: Options, f: mutable SKStore.Context ~> void): void {
-  SKStore.runLocked(SKDB.makeSqlContext(), f, options.sync)
-}
-
-fun importFromRoot(
-  delta: mutable SKStore.Context,
-  tick: SKStore.Tick,
-  root: readonly SKStore.Context,
-): void {
-  shouldImport = delta.getGlobal("TableMap") match {
-  | None() ->
-    delta.getGlobal("IsRead") match {
-    | None() -> false
-    | Some(_) -> true
-    }
-  | Some(_tableMapFile) -> true
-  };
-  if (shouldImport) {
-    SKStore.import(delta, tick, root);
-    delta.update();
-  }
-}
-
-fun makeInputDirName(dirName: SKStore.DirName): (SKStore.DirName, Int) {
-  dirNameStr = dirName.toString();
-  if (dirNameStr.startsWith("/next/")) {
-    !dirNameStr = dirNameStr.stripPrefix("/next/");
-    iter = dirNameStr.getIter();
-    i = 0;
-    for (c in iter) {
-      if (c == '/') break void;
-      !i = i + 1;
-    };
-    nbr = mutable Vector[];
-    for (c in iter) {
-      if (c == '/') break void;
-      nbr.push(c);
-    };
-    !dirNameStr = "/" + dirNameStr.sub(dirNameStr.getIter(), i) + "/";
-    (
-      SKStore.DirName::create(dirNameStr),
-      String::fromChars(nbr.toArray()).toInt(),
-    )
-  } else {
-    (dirName, 0)
-  }
-}
-
-fun importNext(
-  targetCtx: mutable SKStore.Context,
-  tick: SKStore.Tick,
-  sourceCtx: readonly SKStore.Context,
-): Bool {
-  changedDirNames = sourceCtx.getDirsChangesAfter(tick);
-  updates = mutable Map[];
-  hasMultipleVersions = false;
-  for (dirName in changedDirNames) {
-    sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | None() -> targetCtx.removeDir(dirName)
-    | Some(dir @ SKStore.EagerDir{input => true}) ->
-      (targetDirName, version) = makeInputDirName(dirName);
-      !hasMultipleVersions = hasMultipleVersions || version != 0;
-      updates.maybeGet(targetDirName) match {
-      | Some((iversion, _)) if (iversion > version) -> void
-      | _ -> updates![targetDirName] = (version, dir)
-      }
-    | _ -> void
-    }
-  };
-  for (targetDirName => src in updates) {
-    (_version, dir) = src;
-    dir.importNext{sourceCtx, targetCtx, tick, targetDirName}
-  };
-  hasMultipleVersions
-}
-
-fun exportToRoot(
-  root: mutable SKStore.Context,
-  tick: SKStore.Tick,
-  delta: readonly SKStore.Context,
-): Bool {
-  hasVersioning = importNext(root, tick, delta);
-  root.update();
-  hasVersioning
-}
-
-fun updateTableMap(context: mutable SKStore.Context): void {
-  tableMap = context.getGlobal("TableMap") match {
-  | None() ->
-    TableMap{
-      version => Version(SKStore.genSym(0)),
-      startTick => context.getTick(),
-      map => SortedMap[],
-    }
-  | Some(file) -> TableMap::type(file)
-  };
-  !tableMap.version.value = SKStore.genSym(tableMap.version.value);
-  context.setGlobal("TableMap", tableMap)
-}
-
-class StdoutFile(
-  format: SKStore.OutputFormat,
-  value: List<SelectDir>,
-) extends SKStore.File
-
-class StdoutDiff(
-  diffSpec: Array<(SKStore.DirSub, SKStore.Tick)>,
-) extends SKStore.File
+class SelectOutput(format: SKStore.OutputFormat, rows: Array<RowValues>)
 
 class StdoutCheckpointAck(
   table: String,
@@ -2113,51 +2015,55 @@ class StdoutCheckpointAck(
 
 const kMaxOutputRowsTable: Int = 1024;
 
-fun showSelect(
-  context: mutable SKStore.Context,
+fun collectSelectOutput(
+  context: readonly SKStore.Context,
   format: SKStore.OutputFormat,
   sdir: SelectDir,
-): void {
-  dirName = sdir.dirName;
-  dir = context.unsafeGetEagerDir(dirName);
-  // TODO: Unify handling of the various output formats.
-  format match {
+): SelectOutput {
+  dir = context.unsafeGetEagerDir(sdir.dirName);
+  rows = mutable Vector<RowValues>[];
+  isTable = format is SKStore.OTable _;
+  totalRows = 0;
+  for (kv in dir.unsafeGetFileIter()) {
+    (_key, iter) = kv;
+    for (row in iter) {
+      row match {
+      | rvalues @ RowValues _ ->
+        rows.push(rvalues);
+        if (isTable) {
+          !totalRows = totalRows + rvalues.repeat;
+          if (totalRows > kMaxOutputRowsTable) {
+            return SelectOutput(format, rows.toArray())
+          }
+        }
+      | _ -> invariant_violation("Invalid row kind")
+      }
+    }
+  };
+  SelectOutput(format, rows.toArray())
+}
+
+fun printSelectOutput(output: SelectOutput): void {
+  output.format match {
   | SKStore.OTable(fieldNames) ->
     data = mutable Vector[];
     trailing = false;
-    for (kv in dir.unsafeGetFileIter()) {
-      (_key, rows) = kv;
-      rowArray = rows.collect(Array); // TODO: remove this collect once #769 is fixed
-      for (row in rowArray) {
-        row match {
-        | RowValues(values, r) ->
-          for (_ in Range(0, r)) {
-            if (data.size() > kMaxOutputRowsTable) {
-              !trailing = true;
-              return void
-            };
-            data.push(values)
-          }
-        | _ -> invariant_violation("Invalid row kind")
-        }
-      }
+    for (row in output.rows) {
+      for (_ in Range(0, row.repeat)) {
+        if (data.size() >= kMaxOutputRowsTable) {
+          !trailing = true;
+          break void
+        };
+        data.push(row.values)
+      };
+      if (trailing) break void
     };
-
     printTable(fieldNames, data.toArray(), trailing)
-
-  | _ ->
+  | format ->
     RowValues::printHeader(format);
-    for (kv in dir.unsafeGetFileIter()) {
-      (_key, rows) = kv;
-      rowArray = rows.collect(Array); // TODO: remove this collect once #769 is fixed
-      for (row in rowArray) {
-        row match {
-        | rvalues @ RowValues(_, r) ->
-          for (_ in Range(0, r)) {
-            RowValues::printItem(format, rvalues)
-          }
-        | _ -> invariant_violation("Invalid row kind")
-        }
+    for (rvalues in output.rows) {
+      for (_ in Range(0, rvalues.repeat)) {
+        RowValues::printItem(format, rvalues)
       }
     }
   }
@@ -2173,55 +2079,22 @@ fun printConsumeDiffResponse(acks: ?StdoutCheckpointAck): void {
   }
 }
 
-fun printContext(context: mutable SKStore.Context): void {
-  context.getGlobal("Stdout") match {
-  | None() -> void
-  | Some(StdoutFile(format, stdout)) ->
-    for (selectDir in stdout.toArray().reversed()) {
-      showSelect(context, format, selectDir)
-    }
-  | Some(StdoutDiff(spec)) ->
-    writer = mutable Debug.BufferedWriter(print_raw, 4096);
-    producedAnyOutput = false;
-    for ((dirsub, tick) in spec) {
-      edir = context.unsafeGetEagerDir(dirsub.dirName);
-      producedOutput = edir.writeChangesAfter(context, dirsub, tick, writer);
-      !producedAnyOutput = producedAnyOutput || producedOutput
-    };
-    if (producedAnyOutput) {
-      writer.write(`:${context.getTick().value.toString()}\n`);
-      writer.flush()
-    }
-  | Some _ -> invariant_violation("Unexpected Stdout type")
+fun printDiff(
+  context: readonly SKStore.Context,
+  spec: Array<(SKStore.DirSub, SKStore.Tick)>,
+): void {
+  writer = mutable Debug.BufferedWriter(print_raw, 4096);
+  producedAnyOutput = false;
+  for ((dirsub, tick) in spec) {
+    edir = context.unsafeGetEagerDir(dirsub.dirName);
+    producedOutput = edir.writeChangesAfter(context, dirsub, tick, writer);
+    !producedAnyOutput = producedAnyOutput || producedOutput
   };
-  context.getGlobal("Ack") match {
-  | None() -> void
-  | Some(acks @ StdoutCheckpointAck _) -> printConsumeDiffResponse(Some(acks))
-  | Some _ -> invariant_violation("Unexpected Ack type")
+  if (producedAnyOutput) {
+    writer.write(`:${context.getTick().value.toString()}\n`);
+    writer.flush()
   };
-  flushStdout();
-}
-
-fun markIfRead(context: mutable SKStore.Context, stmt: P.Stmt): void {
-  stmt match {
-  | P.Insert{values => P.IQuery _}
-  | P.Update _
-  | P.Select _ ->
-    context.setGlobal("IsRead", SKStore.BoolFile(true))
-  | P.BeginTransaction _
-  | P.EndTransaction _
-  | P.Pragma _
-  | P.CreateTable _
-  | P.CreateView _
-  | P.CreateIndex _
-  | P.DropTable _
-  | P.DropView _
-  | P.DropIndex _
-  | P.Delete _
-  | P.Insert _
-  | P.AlterTable _ ->
-    void
-  }
+  flushStdout()
 }
 
 /*****************************************************************************/
@@ -2468,7 +2341,7 @@ fun manageReactiveQuery(
         ],
       );
       context.update();
-      SKStore.CStop(None())
+      SKStore.CStop()
     })
   } catch {
   | exn -> print_error(exn.getMessage())
@@ -2496,7 +2369,7 @@ fun printReactiveQuery(queryID32: Int32): void {
               )
             )
           );
-        SKStore.CStop(None())
+        SKStore.CStop()
       })
     } catch {
     | exn -> print_error(exn.getMessage())
@@ -2516,7 +2389,7 @@ fun deleteReactiveQuery(queryID32: Int32): void {
           Array[QueryInfoFile(None())],
         );
         context.update();
-        SKStore.CStop(None())
+        SKStore.CStop()
       })
     } catch {
     | exn -> print_error(exn.getMessage())
@@ -2642,66 +2515,7 @@ module end;
 
 module SKStore;
 
-extension class TimeStack {
-  fun maxMinus(): this {
-    !this.values = this.values.map(x -> Time(Int::max - x.value));
-    this
-  }
-}
-
 extension base class EagerDir {
-  fun timeMaxMinus(): this {
-    !this.timeStack = this.timeStack.maxMinus();
-    this
-  }
-
-  fun importNext{
-    sourceCtx: readonly Context,
-    targetCtx: mutable Context,
-    tick: Tick,
-    targetDirName: DirName,
-  }: void {
-    (isReset, changedKeys) = this.inputChangesAfter(tick);
-    hasSourceFeed = sourceCtx
-      .maybeGetFeedDir(FeedDir::feedNameForTarget(this.dirName))
-      .isSome();
-    inputDir = targetCtx.unsafeMaybeGetEagerDir(targetDirName) match {
-    | None() ->
-      time = targetCtx.timeStamp();
-      targetDir = TEagerDir::create{
-        timeStack => TimeStack::createInput(time),
-        created => targetCtx.getTick(),
-        input => true,
-        dirName => targetDirName,
-        creator => None(),
-      };
-      targetCtx.setDir(targetDir);
-      targetCtx.unsafeGetEagerDir(targetDirName)
-    | Some(d) -> d
-    };
-    if (
-      hasSourceFeed &&
-      targetCtx
-        .maybeGetFeedDir(FeedDir::feedNameForTarget(targetDirName))
-        .isNone()
-    ) {
-      _ = FeedDir::bindForTarget(targetCtx, targetDirName, 1000);
-      !inputDir = targetCtx.unsafeGetEagerDir(targetDirName)
-    };
-    entries = mutable Vector[];
-    for (key in changedKeys) {
-      for (srcValue in this.unsafeGetAllDataIterAfter(tick, key)) {
-        (_, source, writer, values) = srcValue;
-        entries.push((key, (source, writer, values)));
-      }
-    };
-    inputDir.unsafeWriteArraySourceMany(
-      targetCtx,
-      entries.iterator(),
-      if (isReset) Some((this.dirName, changedKeys)) else None(),
-    )
-  }
-
   fun writeChangesAfter(
     context: readonly Context,
     dirsub: DirSub,
@@ -2719,30 +2533,6 @@ extension base class EagerDir {
       dirsub.getDestinationWatermark(context),
     );
     producedOutput
-  }
-}
-
-@cpp_extern("SKIP_physEq")
-@no_alloc
-native fun unsafeCompareSets(
-  SortedMap<SKStore.DirId, SortedMap<SKStore.Path, SKStore.DependencyReaders>>,
-  SortedMap<SKStore.DirId, SortedMap<SKStore.Path, SKStore.DependencyReaders>>,
-): Int32;
-
-extension class Context {
-  static fun unsafeCompareDeps(
-    c1: readonly SKStore.Context,
-    c2: readonly SKStore.Context,
-  ): Bool {
-    c1.pendingDeps.isEmpty() &&
-      c2.pendingDeps.isEmpty() &&
-      Deps::unsafeCompare(c1.deps, c2.deps)
-  }
-}
-
-extension class Deps {
-  static fun unsafeCompare(d1: Deps, d2: Deps): Bool {
-    unsafeCompareSets(d1.data, d2.data) != 0
   }
 }
 

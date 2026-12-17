@@ -461,6 +461,7 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
       .Exception,
     ) ~> Bool) = None(),
     retainWorkerArenas: Bool = false,
+    weight: ?((K, Array<V>) ~> Int) = None(),
   ): EHandle<K2, V2> {
     this.readOnlyView().parallelMap(
       typeKey,
@@ -475,6 +476,7 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
       prepare,
       recover,
       retainWorkerArenas,
+      weight,
     )
   }
 

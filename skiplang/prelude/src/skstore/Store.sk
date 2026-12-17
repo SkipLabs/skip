@@ -1,0 +1,1190 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*****************************************************************************/
+/* High-level SKStore durability, transactions, and hot-reload facade:
+ * Durability, TxOp, TxContext, and Store<Handles>.
+ *
+ * Separates durability/transactions/hot-reload (Store) from graph topology
+ * declaration (GraphBuilder / GraphContext) and pure value computation
+ * (PureMapper / ReadContext).
+ *
+ * Three durability modes:
+ *   - Ephemeral():  Disposable in-process store (MSEphemeral), isolated per
+ *                   Store instance.
+ *   - InMemory():   RAM-only in-process store (MSInMemory, default), isolated
+ *                   per Store instance.
+ *   - Persistent(): Shared persistent store backed by SKStore's global
+ *                   `Contexts` registry / `state.db` (either main/fork or an
+ *                   isolated `Contexts.named` slot). When `path` is non-empty
+ *                   and no persistent heap is open yet, `Store::open` switches
+ *                   the process onto `path` (and `path.blobs`) via
+ *                   `Runtime.openPersistentHeap` (auto-creating when the file
+ *                   does not exist unless `create` is set explicitly). When
+ *                   `path` is empty, attaches to the process's existing global
+ *                   `Contexts` (CLI `--init`/`--data` or anonymous shared
+ *                   memory). When reopened with an equal GraphBuilder and
+ *                   Profile, `Store::open` reattaches `Handles` in O(1)
+ *                   without mutating or bumping ticks; when the GraphBuilder
+ *                   changes, it reconciles incrementally (keeping inputs,
+ *                   reusing unchanged dirs, swapping changed mappers in place,
+ *                   tearing down omitted dirs in reverse topological order).
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+const kDefaultStoreScopeName: DirName = DirName::create("/__store__/");
+
+/*****************************************************************************/
+/* Durability & event-loop control. */
+/*****************************************************************************/
+
+base class Durability uses Equality, Show {
+  children =
+  | Ephemeral()
+  | InMemory()
+  | Persistent(
+    path: String = "",
+    create: ?Bool = None(),
+    capacity: ?Int = None(),
+  )
+
+  fun toString(): String
+  | Ephemeral() -> "Ephemeral"
+  | InMemory() -> "InMemory"
+  | Persistent(path, _, _) ->
+    if (path.isEmpty()) "Persistent" else `Persistent(${path})`
+
+  fun defaultMemoryStrategy(): MemoryStrategy
+  | Ephemeral() -> MSEphemeral()
+  | InMemory() -> MSInMemory{}
+  | Persistent _ -> MSPersistent{}
+
+  fun isPersistent(): Bool
+  | Persistent _ -> true
+  | _ -> false
+}
+
+base class TxOp uses Equality {
+  children =
+  | TxContinue()
+  | TxStop()
+}
+
+/*****************************************************************************/
+/* TxContext: typed transactional input mutations and reads. */
+/*****************************************************************************/
+
+mutable class TxContext private (
+  private ctx: mutable Context,
+  private onCommitActions: mutable Vector<() ~> void>,
+) {
+  static fun create(ctx: mutable Context): mutable this {
+    mutable static(ctx, mutable Vector[])
+  }
+
+  private readonly fun requireInputDir(dirName: DirName): void {
+    dir = this.ctx.unsafeGetEagerDir(dirName);
+    invariant(
+      dir.input,
+      `TxContext cannot write directly to derived directory ${dirName}`,
+    )
+  }
+
+  // ---- Input EHandle writes (enforces writable input dir) ----
+
+  mutable fun set<K: Key, V: File>(
+    handle: EHandle<K, V>,
+    key: K,
+    value: V,
+  ): void {
+    this.requireInputDir(handle.dirName);
+    handle.writeArray(this.ctx, key, Array[value])
+  }
+
+  mutable fun setArray<K: Key, V: File>(
+    handle: EHandle<K, V>,
+    key: K,
+    values: Array<V>,
+  ): void {
+    this.requireInputDir(handle.dirName);
+    handle.writeArray(this.ctx, key, values)
+  }
+
+  mutable fun remove<K: Key, V: File>(handle: EHandle<K, V>, key: K): void {
+    this.requireInputDir(handle.dirName);
+    handle.writeArray(this.ctx, key, Array[])
+  }
+
+  mutable fun setMany<K: Key, V: File>(
+    handle: EHandle<K, V>,
+    entries: readonly Sequence<(K, Array<V>)>,
+  ): void {
+    this.requireInputDir(handle.dirName);
+    for ((k, vs) in entries) {
+      handle.writeArray(this.ctx, k, vs)
+    }
+  }
+
+  // ---- SetDir<K> input mutations ----
+
+  mutable fun setAdd<K: Key>(set: SetDir<K>, key: K): void {
+    this.requireInputDir(set.getDirName());
+    set.add(this.ctx, key)
+  }
+
+  mutable fun setRemove<K: Key>(set: SetDir<K>, key: K): void {
+    this.requireInputDir(set.getDirName());
+    set.remove(this.ctx, key)
+  }
+
+  mutable fun setPresent<K: Key>(set: SetDir<K>, key: K, present: Bool): void {
+    this.requireInputDir(set.getDirName());
+    set.setPresent(this.ctx, key, present)
+  }
+
+  mutable fun setToggle<K: Key>(set: SetDir<K>, key: K): Bool {
+    this.requireInputDir(set.getDirName());
+    set.toggle(this.ctx, key)
+  }
+
+  mutable fun setReplace<K: Key>(
+    set: SetDir<K>,
+    added: readonly Sequence<K>,
+    removed: readonly Sequence<K>,
+  ): void {
+    this.requireInputDir(set.getDirName());
+    set.replace(this.ctx, added, removed)
+  }
+
+  mutable fun setSetAll<K: Key>(
+    set: SetDir<K>,
+    keys: readonly Sequence<K>,
+  ): void {
+    this.requireInputDir(set.getDirName());
+    set.setAll(this.ctx, keys)
+  }
+
+  mutable fun setClear<K: Key>(set: SetDir<K>): void {
+    this.requireInputDir(set.getDirName());
+    set.clear(this.ctx)
+  }
+
+  // ---- SeqDir<V> input mutations ----
+
+  mutable fun seqInsertAt<V: File>(seq: SeqDir<V>, index: Int, value: V): IID {
+    seq.insertAt(this.ctx, index, value)
+  }
+
+  mutable fun seqPushBack<V: File>(seq: SeqDir<V>, value: V): IID {
+    seq.pushBack(this.ctx, value)
+  }
+
+  mutable fun seqRemoveById<V: File>(seq: SeqDir<V>, id: IID): Bool {
+    seq.removeById(this.ctx, id)
+  }
+
+  mutable fun seqRemoveAt<V: File>(seq: SeqDir<V>, index: Int): ?IID {
+    seq.removeAt(this.ctx, index)
+  }
+
+  mutable fun seqMoveById<V: File>(
+    seq: SeqDir<V>,
+    id: IID,
+    newIndex: Int,
+  ): Bool {
+    seq.moveById(this.ctx, id, newIndex)
+  }
+
+  mutable fun seqUpdateById<V: File>(seq: SeqDir<V>, id: IID, value: V): Bool {
+    seq.updateById(this.ctx, id, value)
+  }
+
+  // ---- MonoidSeqDir<V, M> input mutations ----
+
+  mutable fun monoidSeqInsertAt<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+    value: V,
+  ): IID {
+    seq.insertAt(this.ctx, index, value)
+  }
+
+  mutable fun monoidSeqPushBack<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    value: V,
+  ): IID {
+    seq.pushBack(this.ctx, value)
+  }
+
+  mutable fun monoidSeqRemoveById<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): Bool {
+    seq.removeById(this.ctx, id)
+  }
+
+  mutable fun monoidSeqRemoveAt<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+  ): ?IID {
+    seq.removeAt(this.ctx, index)
+  }
+
+  mutable fun monoidSeqMoveById<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+    newIndex: Int,
+  ): Bool {
+    seq.moveById(this.ctx, id, newIndex)
+  }
+
+  mutable fun monoidSeqUpdateById<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+    value: V,
+  ): Bool {
+    seq.updateById(this.ctx, id, value)
+  }
+
+  // ---- Reads (call `tx.update()` first to observe mid-tx derived changes) ----
+
+  mutable fun readContext(): mutable ReadContext {
+    ReadContext::create(this.ctx)
+  }
+
+  mutable fun get<K: Key, V: File>(handle: Handle<K, V>, key: K): V {
+    handle.get(this.ctx, key)
+  }
+
+  mutable fun maybeGet<K: Key, V: File>(handle: Handle<K, V>, key: K): ?V {
+    handle.maybeGet(this.ctx, key)
+  }
+
+  mutable fun getArray<K: Key, V: File>(
+    handle: Handle<K, V>,
+    key: K,
+  ): Array<V> {
+    handle.getArray(this.ctx, key)
+  }
+
+  mutable fun getIter<K: Key, V: File>(
+    handle: Handle<K, V>,
+    key: K,
+  ): mutable Iterator<V> {
+    handle.getIter(this.ctx, key)
+  }
+
+  mutable fun containsKey<K: Key, V: File>(
+    handle: EHandle<K, V>,
+    key: K,
+  ): Bool {
+    handle.containsKey(this.ctx, key)
+  }
+
+  mutable fun size<K: Key, V: File>(handle: EHandle<K, V>): Int {
+    handle.size(this.ctx)
+  }
+
+  mutable fun isEmpty<K: Key, V: File>(handle: EHandle<K, V>): Bool {
+    handle.isEmpty(this.ctx)
+  }
+
+  mutable fun contains<K: Key>(set: SetDir<K>, key: K): Bool {
+    set.contains(this.ctx, key)
+  }
+
+  mutable fun setSize<K: Key>(set: SetDir<K>): Int {
+    set.size(this.ctx)
+  }
+
+  mutable fun setIsEmpty<K: Key>(set: SetDir<K>): Bool {
+    set.isEmpty(this.ctx)
+  }
+
+  mutable fun prefixTotal<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+  ): M {
+    scan.total(this.ctx)
+  }
+
+  mutable fun prefixBefore<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    key: K,
+  ): M {
+    scan.prefixBefore(this.ctx, key)
+  }
+
+  mutable fun prefixThrough<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    key: K,
+  ): M {
+    scan.prefixThrough(this.ctx, key)
+  }
+
+  mutable fun prefixRange<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    lo: K,
+    hi: K,
+  ): M {
+    scan.rangeAggregate(this.ctx, lo, hi)
+  }
+
+  mutable fun prefixLowerBound<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    pred: M ~> Bool,
+  ): ?(K, M) {
+    scan.lowerBound(this.ctx, pred)
+  }
+
+  mutable fun seqGetById<V: File>(seq: SeqDir<V>, id: IID): ?V {
+    seq.getById(this.ctx, id)
+  }
+
+  mutable fun seqRankOf<V: File>(seq: SeqDir<V>, id: IID): ?Int {
+    seq.rankOf(this.ctx, id)
+  }
+
+  mutable fun seqGetAt<V: File>(seq: SeqDir<V>, index: Int): ?(IID, V) {
+    seq.getAt(this.ctx, index)
+  }
+
+  mutable fun seqSlice<V: File>(
+    seq: SeqDir<V>,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    seq.slice(this.ctx, start, end)
+  }
+
+  mutable fun seqSize<V: File>(seq: SeqDir<V>): Int {
+    seq.size(this.ctx)
+  }
+
+  mutable fun seqIsEmpty<V: File>(seq: SeqDir<V>): Bool {
+    seq.isEmpty(this.ctx)
+  }
+
+  mutable fun monoidSeqGetById<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?V {
+    seq.getById(this.ctx, id)
+  }
+
+  mutable fun monoidSeqRankOf<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?Int {
+    seq.rankOf(this.ctx, id)
+  }
+
+  mutable fun monoidSeqGetAt<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+  ): ?(IID, V) {
+    seq.getAt(this.ctx, index)
+  }
+
+  mutable fun monoidSeqSlice<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    seq.slice(this.ctx, start, end)
+  }
+
+  mutable fun monoidSeqSize<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+  ): Int {
+    seq.size(this.ctx)
+  }
+
+  mutable fun monoidSeqIsEmpty<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+  ): Bool {
+    seq.isEmpty(this.ctx)
+  }
+
+  mutable fun monoidSeqTotal<V: File, M: Equality>(seq: MonoidSeqDir<V, M>): M {
+    seq.total(this.ctx)
+  }
+
+  mutable fun monoidSeqPrefixBeforeIndex<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+  ): M {
+    seq.prefixBeforeIndex(this.ctx, index)
+  }
+
+  mutable fun monoidSeqPrefixBeforeId<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?M {
+    seq.prefixBeforeId(this.ctx, id)
+  }
+
+  mutable fun monoidSeqRangeAggregate<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    lo: Int,
+    hi: Int,
+  ): M {
+    seq.rangeAggregateIndex(this.ctx, lo, hi)
+  }
+
+  mutable fun monoidSeqLowerBound<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    pred: M ~> Bool,
+  ): ?(Int, IID, V, M) {
+    seq.lowerBound(this.ctx, pred)
+  }
+
+  mutable fun atPoint<K: Key, V: File>(
+    spatial: SpatialDir<K, V>,
+    px: Float,
+    py: Float,
+  ): Array<(K, Rect, V)> {
+    spatial.atPoint(this.ctx, px, py)
+  }
+
+  mutable fun inRect<K: Key, V: File>(
+    spatial: SpatialDir<K, V>,
+    query: Rect,
+  ): Array<(K, Rect, V)> {
+    spatial.inRect(this.ctx, query)
+  }
+
+  // ---- Feed observation & watermark management ----
+
+  readonly fun feedChangesAfter<K: Key, V: File>(
+    feed: FeedHandle<K, V>,
+    since: Tick,
+  ): FeedDiff<K> {
+    feed.changesAfter(this.ctx, since)
+  }
+
+  mutable fun feedSetWatermark<K: Key, V: File>(
+    feed: FeedHandle<K, V>,
+    sessionId: String,
+    tick: Tick,
+  ): void {
+    feed.setWatermark(this.ctx, sessionId, tick)
+  }
+
+  mutable fun feedRemoveWatermark<K: Key, V: File>(
+    feed: FeedHandle<K, V>,
+    sessionId: String,
+  ): void {
+    feed.removeWatermark(this.ctx, sessionId)
+  }
+
+  // ---- Transaction lifecycle & profile ----
+
+  // Settles pending reactive updates mid-transaction so subsequent reads see
+  // up-to-date derived values. Also called automatically before commit.
+  mutable fun update(): void {
+    this.ctx.update()
+  }
+
+  readonly fun getTick(): Tick {
+    this.ctx.getTick()
+  }
+
+  readonly fun getProfile(): Profile {
+    this.ctx.getProfile()
+  }
+
+  mutable fun setProfile(profile: Profile): void {
+    this.ctx.setProfile(profile)
+  }
+
+  // Registers a callback executed after the transaction commits cleanly.
+  // Discarded automatically if the transaction rolls back on exception.
+  mutable fun onCommit(action: () ~> void): void {
+    this.onCommitActions.push(action)
+  }
+
+  // Escape hatch for interop with low-level SKStore APIs (ContextDir,
+  // MountHandle, FeedDispatcher, etc.).
+  mutable fun unsafeContext(): mutable Context {
+    this.ctx
+  }
+
+  mutable fun drainOnCommit(): Array<() ~> void> {
+    out = this.onCommitActions.toArray();
+    this.onCommitActions.clear();
+    out
+  }
+}
+
+/*****************************************************************************/
+/* Store<Handles>: durability, atomic transactions, snapshots, hot-reload. */
+/*****************************************************************************/
+
+// Dedicated `@no_inline @gc` step boundary for local `Store.runLoop` so
+// transient per-iteration scratch is reclaimed in O(1) on exit.
+@no_inline
+@gc
+private fun storeLocalStep<Handles: frozen>(
+  base: Context,
+  handles: Handles,
+  f: (mutable TxContext, Handles) ~> TxOp,
+): (Context, TxOp, Array<() ~> void>, Array<() ~> void>) {
+  txCtx = base.mclone();
+  tx = TxContext::create(txCtx);
+  op = f(tx, handles);
+  txCtx.update();
+  (committed, forkPostponables) = txCtx.clone().clearForkPostponables();
+  todo = mutable Vector<() ~> void>[];
+  _ = checkForkPostponables(committed, todo, None(), forkPostponables);
+  (committed, op, todo.toArray(), tx.drainOnCommit())
+}
+
+@no_inline
+@gc
+private fun storePersistentStep<Handles: frozen>(
+  named: ?String,
+  fork: ?String,
+  sync: Bool,
+  handles: Handles,
+  f: (mutable TxContext, Handles) ~> TxOp,
+): (TxOp, Profile, Array<() ~> void>) {
+  named match {
+  | Some(slotName) ->
+    runNamedContext(
+      slotName,
+      ctx -> {
+        tx = TxContext::create(ctx);
+        r = f(tx, handles);
+        ctx.update();
+        (r, ctx.getProfile(), tx.drainOnCommit())
+      },
+      sync,
+    )
+  | None() ->
+    runWithResult(
+      ctx ~> {
+        tx = TxContext::create(ctx);
+        r = f(tx, handles);
+        ctx.update();
+        (r, ctx.getProfile(), tx.drainOnCommit())
+      },
+      sync,
+      fork,
+    ) match {
+    | Success(v) -> v
+    | Failure(exn) -> throw exn
+    }
+  }
+}
+
+mutable class Store<Handles: frozen> private {
+  private durability: Durability,
+  private mutable currentProfile: Profile,
+  private sync: Bool,
+  private scopeName: DirName,
+  private named: ?String,
+  private fork: ?String,
+  private mutable currentHandles: Handles,
+  private mutable localCommitted: ?Context,
+  private mutable closed: Bool = false,
+  private mutable inLocalTx: Bool = false,
+} {
+  // Shared persistent event-loop driver backing both `Store.runLoop` and
+  // backwards-compatible `SKStore.runWithGc`.
+  @cpp_noinline
+  static fun runRawLoop(
+    initCtx: Context,
+    f: mutable Context ~> ContextOp,
+    sync: Bool = false,
+    fork: ?String = None(),
+    onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+  ): void {
+    _ = runWithGcIntern(
+      initCtx,
+      icontext ~> {
+        context = icontext.mclone();
+        cop = f(context);
+        (context.clone(), cop);
+      },
+      sync,
+      fork,
+      onError,
+    )
+  }
+
+  @allow_tracked_call
+  static untracked fun ensurePersistentHeap(durability: Durability): void {
+    durability match {
+    | Persistent(path, createOpt, capacityOpt) ->
+      if (path.isEmpty()) {
+        invariant(
+          createOpt.isNone() && capacityOpt.isNone(),
+          "Durability::Persistent `create` and `capacity` options require a non-empty path",
+        );
+        return void
+      };
+      if (Runtime.isPersistentHeapOpen()) {
+        invariant(
+          createOpt != Some(true),
+          `Store::open cannot create persistent heap at ${path}: a persistent heap is already open in this process`,
+        );
+        Runtime.persistentHeapPath().each(openPath -> {
+          samePath =
+            openPath == path ||
+            (FileSystem.realpath(openPath), FileSystem.realpath(path)) match {
+            | (Some(r1), Some(r2)) -> r1 == r2
+            | _ -> Path.normalize(openPath) == Path.normalize(path)
+            };
+          invariant(
+            samePath,
+            `Store::open cannot open persistent heap at '${path}': persistent heap '${openPath}' is already open in this process`,
+          )
+        });
+        return void
+      };
+      invariant(
+        !gHasContext(),
+        `Store::open with Durability::Persistent(${path}) must be called before any persistent SKStore.Context is initialized`,
+      );
+      shouldCreate = createOpt match {
+      | Some(c) -> c
+      | None() -> !FileSystem.exists(path)
+      };
+      effectiveCapacity = if (shouldCreate || createOpt.isSome()) {
+        capacityOpt
+      } else {
+        // Auto-reopening an existing file: omit `capacity` so callers can pass
+        // the same `Persistent(path, None(), Some(cap))` on both initial
+        // creation and subsequent restarts.
+        None()
+      };
+      Runtime.openPersistentHeap(path){
+        create => shouldCreate,
+        capacity => effectiveCapacity,
+      }
+    | _ -> void
+    }
+  }
+
+  static fun open{
+    builder: GraphBuilder<Handles>,
+    durability: Durability = InMemory(),
+    profile: Profile = Balanced(),
+    sync: Bool = false,
+    scopeName: DirName = kDefaultStoreScopeName,
+    named: ?String = None(),
+    fork: ?String = None(),
+  }: mutable this {
+    invariant(
+      named.isNone() || durability.isPersistent(),
+      "Store::open `named` slot requires Durability = Persistent(...)",
+    );
+    invariant(
+      fork.isNone() || durability.isPersistent(),
+      "Store::open `fork` requires Durability = Persistent(...)",
+    );
+    invariant(
+      named.isNone() || fork.isNone(),
+      "Store::open cannot combine `named` and `fork`",
+    );
+
+    if (!durability.isPersistent()) {
+      ctx = Context::mcreate{
+        memoryStrategy => durability.defaultMemoryStrategy(),
+        profile,
+      };
+      handles = GraphScope::reconcile(ctx, scopeName, builder){settle => true};
+      return mutable static{
+        durability,
+        currentProfile => ctx.getProfile(),
+        sync,
+        scopeName,
+        named => None(),
+        fork => None(),
+        currentHandles => handles,
+        localCommitted => Some(ctx.clone()),
+      }
+    };
+
+    static::ensurePersistentHeap(durability);
+
+    named match {
+    | Some(slotName) ->
+      _ = gContextEnsureInit(
+        Context::create{
+          memoryStrategy => durability.defaultMemoryStrategy(),
+          profile,
+        },
+        sync,
+      );
+      createdSlot = ensureNamedContext(
+        slotName,
+        Context::create{
+          memoryStrategy => durability.defaultMemoryStrategy(),
+          profile,
+        },
+        sync,
+      );
+      handles = try {
+        existingReuse: ?Handles = withNamedContext(slotName, optCtx ->
+          optCtx.flatMap(ctx ->
+            if (ctx.getProfile() == profile) {
+              GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+            } else {
+              None()
+            }
+          )
+        );
+        existingReuse match {
+        | Some(h) -> h
+        | None() ->
+          runNamedContext(
+            slotName,
+            ctx -> {
+              if (ctx.getProfile() != profile) {
+                ctx.setProfile(profile)
+              };
+              GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+            },
+            sync,
+          )
+        }
+      } catch {
+      | exn ->
+        if (createdSlot) {
+          removeNamedContext(slotName, sync)
+        };
+        throw exn
+      };
+      mutable static{
+        durability,
+        currentProfile => profile,
+        sync,
+        scopeName,
+        named => Some(slotName),
+        fork => None(),
+        currentHandles => handles,
+        localCommitted => None(),
+      }
+    | None() ->
+      _ = gContextEnsureInit(
+        Context::create{
+          memoryStrategy => durability.defaultMemoryStrategy(),
+          profile,
+        },
+        sync,
+      );
+      fork.each(forkName -> {
+        _ = ensureForkFromMain(forkName, sync)
+      });
+      existingReuse: ?Handles = withContext(
+        ctx ->
+          if (ctx.getProfile() == profile) {
+            GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+          } else {
+            None()
+          },
+        fork,
+      );
+      handles = existingReuse match {
+      | Some(h) -> h
+      | None() ->
+        runWithResult(
+          ctx ~> {
+            if (ctx.getProfile() != profile) {
+              ctx.setProfile(profile)
+            };
+            GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+          },
+          sync,
+          fork,
+        ) match {
+        | Success(h) -> h
+        | Failure(exn) -> throw exn
+        }
+      };
+      mutable static{
+        durability,
+        currentProfile => profile,
+        sync,
+        scopeName,
+        named => None(),
+        fork,
+        currentHandles => handles,
+        localCommitted => None(),
+      }
+    }
+  }
+
+  static fun openFun{
+    build: mutable GraphContext ~> Handles,
+    durability: Durability = InMemory(),
+    profile: Profile = Balanced(),
+    sync: Bool = false,
+    scopeName: DirName = kDefaultStoreScopeName,
+    named: ?String = None(),
+    fork: ?String = None(),
+  }: mutable this {
+    static::open{
+      builder => LambdaGraphBuilder(build),
+      durability,
+      profile,
+      sync,
+      scopeName,
+      named,
+      fork,
+    }
+  }
+
+  readonly fun handles(): Handles {
+    this.currentHandles
+  }
+
+  readonly fun getDurability(): Durability {
+    this.durability
+  }
+
+  readonly fun getProfile(): Profile {
+    this.currentProfile
+  }
+
+  readonly fun getScopeName(): DirName {
+    this.scopeName
+  }
+
+  readonly fun getTick(): Tick {
+    this.read((ctx, _) -> ctx.getTick())
+  }
+
+  // Lock-free read against the latest committed snapshot.
+  readonly fun read<T>(f: (readonly Context, Handles) -> T): T {
+    invariant(!this.closed, "Store is closed");
+    handles = this.currentHandles;
+    this.localCommitted match {
+    | Some(committed) -> f(committed, handles)
+    | None() ->
+      this.named match {
+      | Some(slotName) ->
+        withNamedContext(slotName, optCtx ->
+          optCtx match {
+          | Some(ctx) -> f(ctx, handles)
+          | None() ->
+            invariant_violation(
+              `Persistent named Store '${slotName}' is closed or missing`,
+            )
+          }
+        )
+      | None() -> withContext(ctx -> f(ctx, handles), this.fork)
+      }
+    }
+  }
+
+  // Atomic transaction: runs `f`, settles dirty derived directories via
+  // `update()`, commits, notifies subscribers, and executes `onCommit`
+  // callbacks. Any thrown exception rolls back atomically and propagates.
+  mutable fun transaction<T>(f: (mutable TxContext, Handles) ~> T): T {
+    invariant(!this.closed, "Store is closed");
+    handles = this.currentHandles;
+    this.localCommitted match {
+    | Some(base) ->
+      invariant(!this.inLocalTx, "Re-entrant Store.transaction is not allowed");
+      startTick = base.getTick();
+      txCtx = base.mclone();
+      tx = TxContext::create(txCtx);
+      this.!inLocalTx = true;
+      (res, committed, todo, onCommitActions) = try {
+        r = f(tx, handles);
+        txCtx.update();
+        (c, forkPostponables) = txCtx.clone().clearForkPostponables();
+        actions = mutable Vector<() ~> void>[];
+        _ = checkForkPostponables(c, actions, None(), forkPostponables);
+        this.!localCommitted = Some(c);
+        this.!currentProfile = c.getProfile();
+        this.!inLocalTx = false;
+        (r, c, actions, tx.drainOnCommit())
+      } catch {
+      | exn ->
+        this.!inLocalTx = false;
+        throw exn
+      };
+      committed.notifyAll(startTick);
+      for (action in todo) action();
+      for (action in onCommitActions) action();
+      res
+    | None() ->
+      this.named match {
+      | Some(slotName) ->
+        (res, nextProfile, onCommitActions) = runNamedContext(
+          slotName,
+          ctx -> {
+            tx = TxContext::create(ctx);
+            r = f(tx, handles);
+            ctx.update();
+            (r, ctx.getProfile(), tx.drainOnCommit())
+          },
+          this.sync,
+        );
+        this.!currentProfile = nextProfile;
+        for (action in onCommitActions) action();
+        if (!this.closed) this.maybeCompactPersistent();
+        res
+      | None() ->
+        runWithResult(
+          ctx ~> {
+            tx = TxContext::create(ctx);
+            r = f(tx, handles);
+            ctx.update();
+            (r, ctx.getProfile(), tx.drainOnCommit())
+          },
+          this.sync,
+          this.fork,
+        ) match {
+        | Success((res, nextProfile, onCommitActions)) ->
+          this.!currentProfile = nextProfile;
+          for (action in onCommitActions) action();
+          if (!this.closed) this.maybeCompactPersistent();
+          res
+        | Failure(exn) -> throw exn
+        }
+      }
+    }
+  }
+
+  // Single transactional step (matches `Store.run` in the public spec).
+  mutable fun run(f: (mutable TxContext, Handles) ~> void): void {
+    this.transaction(f)
+  }
+
+  // Multi-step transactional event loop (clean replacement for `runWithGc`):
+  // commits, notifies, and reclaims per-iteration scratch on each `TxContinue()`,
+  // stops on `TxStop()`, and rolls back atomically on exception.
+  mutable fun runLoop(
+    f: (mutable TxContext, Handles) ~> TxOp,
+    onError: ?(.Exception ~> void) = None(),
+  ): void {
+    invariant(!this.closed, "Store is closed");
+    this.localCommitted match {
+    | Some _ ->
+      loop {
+        invariant(!this.closed, "Store is closed");
+        invariant(
+          !this.inLocalTx,
+          "Re-entrant Store.transaction is not allowed",
+        );
+        handles = this.currentHandles;
+        base = this.localCommitted.fromSome();
+        startTick = base.getTick();
+        this.!inLocalTx = true;
+        stepRes = try {
+          r = storeLocalStep(base, handles, f);
+          this.!inLocalTx = false;
+          Success(r)
+        } catch {
+        | exn ->
+          this.!inLocalTx = false;
+          Failure(exn)
+        };
+        stepRes match {
+        | Failure(exn) ->
+          onError match {
+          | Some(handler) ->
+            handler(exn);
+            return void
+          | None() -> throw exn
+          }
+        | Success((committed, op, forkActions, onCommitActions)) ->
+          this.!localCommitted = Some(committed);
+          this.!currentProfile = committed.getProfile();
+          committed.notifyAll(startTick);
+          for (action in forkActions) action();
+          for (action in onCommitActions) action();
+          op match {
+          | TxContinue() -> void
+          | TxStop() -> return void
+          }
+        }
+      }
+    | None() ->
+      loop {
+        invariant(!this.closed, "Store is closed");
+        handles = this.currentHandles;
+        stepRes = try {
+          Success(
+            storePersistentStep(this.named, this.fork, this.sync, handles, f),
+          )
+        } catch {
+        | exn -> Failure(exn)
+        };
+        stepRes match {
+        | Failure(exn) ->
+          onError match {
+          | Some(handler) ->
+            handler(exn);
+            return void
+          | None() -> throw exn
+          }
+        | Success((op, nextProfile, onCommitActions)) ->
+          this.!currentProfile = nextProfile;
+          for (action in onCommitActions) action();
+          if (!this.closed) this.maybeCompactPersistent();
+          op match {
+          | TxContinue() -> void
+          | TxStop() -> return void
+          }
+        }
+      }
+    }
+  }
+
+  mutable fun setProfile(profile: Profile): void {
+    invariant(!this.closed, "Store is closed");
+    if (this.localCommitted.isSome() && this.currentProfile == profile) {
+      return void
+    };
+    this.transaction((tx, _) ~> tx.setProfile(profile))
+  }
+
+  // Reconciles the Store's graph topology atomically against a new
+  // `GraphBuilder<Handles>` (hot-reload / live schema evolution).
+  mutable fun reconcile(
+    builder: GraphBuilder<Handles>,
+  ){
+    force: Bool = false,
+  }: Handles {
+    invariant(!this.closed, "Store is closed");
+    if (!force) {
+      unchanged: ?Handles = this.read((ctx, _) ->
+        GraphScope::tryReuseUnchanged(ctx, this.scopeName, builder)
+      );
+      unchanged match {
+      | Some(h) ->
+        this.!currentHandles = h;
+        return h
+      | None() -> void
+      }
+    };
+    scopeName = this.scopeName;
+    this.localCommitted match {
+    | Some(base) ->
+      invariant(!this.inLocalTx, "Re-entrant Store.transaction is not allowed");
+      startTick = base.getTick();
+      txCtx = base.mclone();
+      this.!inLocalTx = true;
+      newHandles = try {
+        h = GraphScope::reconcile(txCtx, scopeName, builder){
+          settle => true,
+          force,
+        };
+        txCtx.update();
+        this.!inLocalTx = false;
+        h
+      } catch {
+      | exn ->
+        this.!inLocalTx = false;
+        throw exn
+      };
+      (committed, forkPostponables) = txCtx.clone().clearForkPostponables();
+      todo = mutable Vector<() ~> void>[];
+      _ = checkForkPostponables(committed, todo, None(), forkPostponables);
+      this.!localCommitted = Some(committed);
+      this.!currentProfile = committed.getProfile();
+      this.!currentHandles = newHandles;
+      committed.notifyAll(startTick);
+      for (action in todo) action();
+      newHandles
+    | None() ->
+      this.named match {
+      | Some(slotName) ->
+        (newHandles, nextProfile) = runNamedContext(
+          slotName,
+          ctx -> {
+            h = GraphScope::reconcile(ctx, scopeName, builder){
+              settle => true,
+              force,
+            };
+            ctx.update();
+            (h, ctx.getProfile())
+          },
+          this.sync,
+        );
+        this.!currentHandles = newHandles;
+        this.!currentProfile = nextProfile;
+        if (!this.closed) this.maybeCompactPersistent();
+        newHandles
+      | None() ->
+        runWithResult(
+          ctx ~> {
+            h = GraphScope::reconcile(ctx, scopeName, builder){
+              settle => true,
+              force,
+            };
+            ctx.update();
+            (h, ctx.getProfile())
+          },
+          this.sync,
+          this.fork,
+          Some(pair -> {
+            this.!currentHandles = pair.i0;
+            this.!currentProfile = pair.i1
+          }),
+        ) match {
+        | Success((newHandles, _)) ->
+          if (!this.closed) this.maybeCompactPersistent();
+          newHandles
+        | Failure(exn) -> throw exn
+        }
+      }
+    }
+  }
+
+  mutable fun reconcileFun(
+    build: mutable GraphContext ~> Handles,
+  ){
+    force: Bool = false,
+  }: Handles {
+    this.reconcile(LambdaGraphBuilder(build)){force}
+  }
+
+  // Tears down the Store's graph scope (and removes the named persistent slot
+  // when opened with `named => Some(...)`).
+  mutable fun close(): void {
+    if (this.closed) return void;
+    invariant(
+      !this.inLocalTx,
+      "Cannot close Store during an active local transaction",
+    );
+    this.named match {
+    | Some(slotName) -> removeNamedContext(slotName, this.sync)
+    | None() ->
+      scopeName = this.scopeName;
+      this.transaction((tx, _) ~>
+        GraphScope::teardown(tx.unsafeContext(), scopeName)
+      )
+    };
+    this.!closed = true
+  }
+
+  private readonly fun maybeCompactPersistent(): void {
+    if (!this.durability.isPersistent()) return void;
+    threshold = this.read((ctx, _) ->
+      ctx.getMemoryStrategy() match {
+      | MSPersistent{compactThreshold => t} -> t
+      | _ -> 0.0
+      }
+    );
+    if (threshold > 0.0) {
+      if (Context::compactPersistentHeap(threshold){sync => this.sync}) {
+        contexts = gUnsafeContextsGet();
+        gUnsafeFree(contexts)
+      }
+    }
+  }
+}
+
+module end;

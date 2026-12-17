@@ -1,0 +1,379 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*****************************************************************************/
+/* Reactive dynamic sub-graphs: GraphIsolation, buildGraph, and mapGraph.
+ *
+ * Two orthogonal primitives on `GraphContext` express dynamic topology
+ * conditioned on reactive values with zero imperative caching:
+ *
+ *   1. `g.buildGraph`: single dynamic sub-graph conditioned on N reactive
+ *      values read via `spec(r: mutable ReadContext) ~> ?Spec`. Exact equality
+ *      cut-off on `Spec` guarantees zero topology work across value edits that
+ *      leave `spec(r)` unchanged.
+ *
+ *   2. `g.mapGraph`: reactive collection of sub-graphs driven by
+ *      `keys: EHandle<K, Spec>`. Sub-graph retention is 100% reactive (driven
+ *      by `keys`, no hidden `keepAlive` cache) and teardown is observable via
+ *      `FeedHandle` on the returned nomenclature `EHandle<K, Ref>`.
+ *
+ * Two isolation modes behind the exact same API:
+ *   - `InlineScope()` (default): sub-graph directories live under `dirName`
+ *     in the same `Context`, sharing parent handles at zero cost with
+ *     recursive leak-free teardown (including nested `buildGraph`/`mapGraph`,
+ *     feeds, and scope globals).
+ *   - `ChildContext{profile}`: backed by `ContextDir<K>` (`dirName/__contexts`);
+ *     each sub-graph owns an isolated child `Context`, independent `Profile`,
+ *     and O(1) teardown on key removal.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kDynGraphActivePrefix: String = "__skstore_dyn_graph_active__";
+
+private fun dynGraphActiveKey(rootDirName: DirName): String {
+  kDynGraphActivePrefix + rootDirName.toString()
+}
+
+/*****************************************************************************/
+/* Public isolation mode. */
+/*****************************************************************************/
+
+base class GraphIsolation uses Equality, Show {
+  children =
+  | InlineScope()
+  | ChildContext{profile: ?Profile = None()}
+
+  fun toString(): String
+  | InlineScope() -> "InlineScope"
+  | ChildContext{profile} ->
+    profile match {
+    | Some(p) -> `ChildContext(profile=${p})`
+    | None() -> "ChildContext"
+    }
+}
+
+/*****************************************************************************/
+/* Internal persisted files and deterministic key-to-DirName encoding. */
+/*****************************************************************************/
+
+private class DynGraphSpecFile<+Spec: Key>(spec: Spec) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ DynGraphSpecFile<Spec> _ -> x
+    | _ -> invariant_violation("Expected DynGraphSpecFile")
+    }
+  }
+
+  static fun fileType(): File ~> DynGraphSpecFile<Spec> {
+    f ~> DynGraphSpecFile::type(f)
+  }
+}
+
+// `version` comes FIRST so `native_eq` in `EagerDir.writeEntry` short-circuits
+// in O(1) without traversing `context.dirs`.
+private class ChildGraphEntryFile(
+  version: Int,
+  context: Context,
+  ref: File,
+) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ ChildGraphEntryFile _ -> x
+    | _ -> invariant_violation("Expected ChildGraphEntryFile")
+    }
+  }
+}
+
+private class DynGraphActiveScopesFile(
+  scopes: SortedSet<DirName>,
+) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ DynGraphActiveScopesFile _ -> x
+    | _ -> invariant_violation("Expected DynGraphActiveScopesFile")
+    }
+  }
+}
+
+// Encodes any `Key` into a lowercase-safe, collision-free `DirName` segment
+// accepted by `NameValidator.mustBeKey()` (always starts with `k_` followed by
+// lowercase hex UTF-8 bytes of `k.toString()`).
+private const kDynGraphHexDigits: Array<Char> = Array[
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  'a',
+  'b',
+  'c',
+  'd',
+  'e',
+  'f',
+];
+
+private fun dynamicKeySegment(k: Key): String {
+  bytes = inspect(k).toString().utf8();
+  buf = Vector::mcreate(2 + bytes.size() * 2);
+  buf.push('k');
+  buf.push('_');
+  for (u in bytes) {
+    b = u.toInt();
+    buf.push(kDynGraphHexDigits[b.ushr(4)]);
+    buf.push(kDynGraphHexDigits[b.and(0xf)])
+  };
+  String::fromChars(buf.toArray())
+}
+
+// Returns the scope names owned by an `InlineScope()` `buildGraph` / `mapGraph`
+// rooted at `rootDirName` by deriving sub-scope names directly from the
+// nomenclature directory's keys (avoiding any shared global read-modify-write
+// inside mappers).
+fun collectDynamicGraphRootScopes(
+  context: readonly Context,
+  rootDirName: DirName,
+): Array<DirName> {
+  out = mutable Vector<DirName>[rootDirName.sub("scope")];
+  context.unsafeMaybeGetEagerDir(rootDirName).each(dir -> {
+    dir.unsafeIterKeys(k -> out.push(rootDirName.sub(dynamicKeySegment(k))))
+  });
+  out.toArray()
+}
+
+// Recursively tears down every active dynamic sub-scope created by an
+// `InlineScope()` `buildGraph` / `mapGraph` rooted at `rootDirName`.
+fun teardownDynamicGraphRoot(
+  context: mutable Context,
+  rootDirName: DirName,
+): void {
+  for (subScope in collectDynamicGraphRootScopes(context, rootDirName)) {
+    GraphScope::teardown(context, subScope)
+  }
+}
+
+/*****************************************************************************/
+/* Structural GraphBuilder wrapper for dynamic sub-graphs. */
+/*****************************************************************************/
+
+private class DynamicSubGraphBuilder<K: Key, Spec: File, Ref: File>(
+  buildFn: (mutable GraphContext, K, Spec) ~> Ref,
+  key: K,
+  spec: Spec,
+) extends GraphBuilder<Ref> {
+  fun build(g: mutable GraphContext): Ref {
+    this.buildFn(g, this.key, this.spec)
+  }
+
+  fun ==(other: GraphBuilder<Ref>): Bool {
+    other match {
+    | o @ DynamicSubGraphBuilder<K, Spec, Ref> _ ->
+      native_eq(this.buildFn, o.buildFn) == 0 &&
+        this.key == o.key &&
+        native_eq(this.spec, o.spec) == 0
+    | _ -> false
+    }
+  }
+}
+
+/*****************************************************************************/
+/* InlineScope dynamic graph mapper. */
+/*****************************************************************************/
+
+private class InlineDynamicGraphMapper<K: Key, Spec: File, Ref: File>(
+  rootDirName: DirName,
+  keyType: Key ~> K,
+  specType: File ~> Spec,
+  buildFn: (mutable GraphContext, K, Spec) ~> Ref,
+  singleScope: Bool,
+) extends Mapper<Key, File> {
+  // Sub-graph lifecycles are owned exclusively by GraphScope::reconcile /
+  // GraphScope::teardown (never by EagerDir.updateNewDirs), while remaining
+  // non-pure because map() creates/removes directories and updates scope globals.
+  fun isPure(): Bool {
+    false
+  }
+
+  fun ownsSubDirLifecycle(): Bool {
+    true
+  }
+
+  private fun subScopeFor(key: Key): DirName {
+    if (this.singleScope) {
+      this.rootDirName.sub("scope")
+    } else {
+      this.rootDirName.sub(dynamicKeySegment(key))
+    }
+  }
+
+  fun map(
+    context: mutable Context,
+    writer: mutable Writer,
+    key: Key,
+    values: mutable Iterator<File>,
+  ): void {
+    subScopeName = this.subScopeFor(key);
+    FileIterator::create(values) match {
+    | EmptyFileIterator _ ->
+      // Key removed (or buildGraph spec became None): recursively tear down
+      // the scoped sub-graph (including any nested dynamic scopes & feeds)
+      // and leave `writer` empty so `key` is deleted from the nomenclature.
+      GraphScope::teardown(context, subScopeName)
+    | iter @ NonEmptyIterator _ ->
+      rawSpec = iter.next().fromSome();
+      invariant(
+        iter.next().isNone(),
+        `Dynamic graph at ${
+          this.rootDirName
+        } expected a single Spec value for key '${key}'`,
+      );
+      typedKey = this.keyType(key);
+      typedSpec = this.specType(rawSpec);
+      subBuilder = DynamicSubGraphBuilder(this.buildFn, typedKey, typedSpec);
+      ref = GraphScope::reconcile(context, subScopeName, subBuilder){
+        settle => false,
+      };
+      writer.set(key, ref)
+    }
+  }
+
+  fun ==(other: Mapper<Key, File>): Bool {
+    other match {
+    | o @ InlineDynamicGraphMapper<K, Spec, Ref> _ ->
+      this.rootDirName == o.rootDirName &&
+        this.singleScope == o.singleScope &&
+        native_eq(this.keyType, o.keyType) == 0 &&
+        native_eq(this.specType, o.specType) == 0 &&
+        native_eq(this.buildFn, o.buildFn) == 0
+    | _ -> false
+    }
+  }
+}
+
+/*****************************************************************************/
+/* ChildContext dynamic graph mapper (backed by ContextDir<K>). */
+/*****************************************************************************/
+
+private class ChildContextGraphMapper<K: Key, Spec: File, Ref: File>(
+  rootDirName: DirName,
+  internalDir: DirName,
+  keyType: Key ~> K,
+  specType: File ~> Spec,
+  buildFn: (mutable GraphContext, K, Spec) ~> Ref,
+  childProfile: ?Profile,
+  singleScope: Bool,
+) extends Mapper<Key, File> {
+  // Child graphs live inside isolated child `Context` values rather than
+  // creating subdirectories in the parent `Context`.
+  fun isPure(): Bool {
+    true
+  }
+
+  private fun subScopeFor(key: Key): DirName {
+    if (this.singleScope) {
+      this.rootDirName.sub("scope")
+    } else {
+      this.rootDirName.sub(dynamicKeySegment(key))
+    }
+  }
+
+  fun map(
+    context: mutable Context,
+    writer: mutable Writer,
+    key: Key,
+    values: mutable Iterator<File>,
+  ): void {
+    FileIterator::create(values) match {
+    | EmptyFileIterator _ ->
+      // O(1) teardown: emitting nothing removes `key` from `__child_entries`,
+      // `__contexts`, and the nomenclature directory automatically.
+      void
+    | iter @ NonEmptyIterator _ ->
+      rawSpec = iter.next().fromSome();
+      invariant(
+        iter.next().isNone(),
+        `Dynamic graph at ${
+          this.rootDirName
+        } expected a single Spec value for key '${key}'`,
+      );
+      typedKey = this.keyType(key);
+      typedSpec = this.specType(rawSpec);
+      subScopeName = this.subScopeFor(key);
+
+      // Untracked lookup of the previous child entry (if any) so
+      // `spec1 -> spec2` transitions reconcile incrementally inside the child
+      // and version numbers advance deterministically without genSym(0).
+      prevEntryOpt: ?ChildGraphEntryFile = context
+        .unsafeMaybeGetEagerDir(this.internalDir)
+        .flatMap(dir -> {
+          arr = dir.getArrayRaw(key);
+          if (arr.isEmpty()) {
+            None()
+          } else {
+            Some(ChildGraphEntryFile::type(arr[0]))
+          }
+        });
+
+      mchild = prevEntryOpt match {
+      | Some(prev) ->
+        c = prev.context.mclone();
+        this.childProfile.each(p -> {
+          if (c.getProfile() != p) c.setProfile(p)
+        });
+        c
+      | None() ->
+        Context::mcreate{
+          profile => this.childProfile.default(context.getProfile()),
+          memoryStrategy => context.getMemoryStrategy(),
+        }
+      };
+
+      subBuilder = DynamicSubGraphBuilder(this.buildFn, typedKey, typedSpec);
+      (ref, changed) = GraphScope::reconcileWithChanged(
+        mchild,
+        subScopeName,
+        subBuilder,
+      ){settle => true};
+      nextEntry = prevEntryOpt match {
+      | Some(
+        prev,
+      ) if (
+        !changed &&
+        mchild.getTick() == prev.context.getTick() &&
+        native_eq(ref, prev.ref) == 0 &&
+        mchild.getProfile() == prev.context.getProfile()
+      ) ->
+        prev
+      | Some(prev) -> ChildGraphEntryFile(prev.version + 1, mchild.clone(), ref)
+      | None() -> ChildGraphEntryFile(1, mchild.clone(), ref)
+      };
+      writer.set(key, nextEntry)
+    }
+  }
+
+  fun ==(other: Mapper<Key, File>): Bool {
+    other match {
+    | o @ ChildContextGraphMapper<K, Spec, Ref> _ ->
+      this.rootDirName == o.rootDirName &&
+        this.internalDir == o.internalDir &&
+        this.childProfile == o.childProfile &&
+        this.singleScope == o.singleScope &&
+        native_eq(this.keyType, o.keyType) == 0 &&
+        native_eq(this.specType, o.specType) == 0 &&
+        native_eq(this.buildFn, o.buildFn) == 0
+    | _ -> false
+    }
+  }
+}
+
+module end;
