@@ -2,16 +2,28 @@ module alias T = SKTest;
 
 module SkcTests;
 
-// Commands that invoke `skc` are prefixed with `env SKARGO_BIN=skc` (see
-// kSkcDispatch): in merged dev builds the `skc` on PATH is a hardlink to the
-// package's merged binary, whose generated dispatcher prefers SKARGO_BIN over
-// argv[0]. `skargo test` sets SKARGO_BIN=test in this process's environment, so
-// a bare `skc` subprocess would inherit it and be dispatched to the *test*
-// harness instead of the compiler — `skc --batch` then fails with "Invalid
-// argument --batch", writes no `.err` sidecars, and the workers reading them
-// crash (exit 45, surfaced as SubprocessCrash, #1451). Standalone binaries
-// (release profile, freshly compiled test bins) ignore the variable.
-const kSkcDispatch: Array<String> = Array["env", "SKARGO_BIN=skc"];
+// Commands that invoke `skc` are prefixed with `env SKARGO_BIN=skc
+// SKC_COMPILE_WORKERS=2` (see kSkcDispatch):
+// - In merged dev builds the `skc` on PATH is a hardlink to the package's
+//   merged binary, whose generated dispatcher prefers SKARGO_BIN over argv[0].
+//   `skargo test` sets SKARGO_BIN=test in this process's environment, so a
+//   bare `skc` subprocess would inherit it and be dispatched to the *test*
+//   harness instead of the compiler — `skc --batch` then fails with "Invalid
+//   argument --batch", writes no `.err` sidecars, and the workers reading them
+//   crash (exit 45, surfaced as SubprocessCrash, #1451). Standalone binaries
+//   (release profile, freshly compiled test bins) ignore the variable.
+// - CI runs `compiler-tests` with pod-level `SKC_COMPILE_WORKERS=16` so
+//   compiling `skc [test]` uses all 16 cores, and `SKTEST_JOBS=16` during test
+//   execution. Inheriting `SKC_COMPILE_WORKERS=16` across 16 parallel test
+//   workers spawns up to 256 concurrent `clang++`/`ld.lld` threads, thrashing
+//   CPUs and spiking peak RSS above 20 GB. Bounding each test subprocess to 2
+//   workers keeps concurrent `clang++` fan-out bounded while avoiding single-
+//   threaded serialization of each test's ~15-20 `.ll` units and `-O2` links.
+const kSkcDispatch: Array<String> = Array[
+  "env",
+  "SKARGO_BIN=skc",
+  "SKC_COMPILE_WORKERS=2",
+];
 
 private fun compile_cmd(
   files: readonly Sequence<String>,
@@ -165,7 +177,7 @@ private fun batchCompileInvalid(
       // errors to stderr; capture each shard's output and exit code so any
       // premature shard crash/abort can be diagnosed immediately.
       cmds.push(
-        `(env SKARGO_BIN=skc skc --batch '${manifest}' -O0 --no-inline >'${logPath}' 2>&1; echo $? >'${rcPath}')`,
+        `(env SKARGO_BIN=skc SKC_COMPILE_WORKERS=1 skc --batch '${manifest}' -O0 --no-inline >'${logPath}' 2>&1; echo $? >'${rcPath}')`,
       )
     }
   };
@@ -448,9 +460,9 @@ private fun slicedCompileCmd(
   files: readonly Sequence<String>,
   output: String,
 ): Array<String> {
-  Array["env", "SKARGO_BIN=skc", "SKC_STEP_SLICE_BYTES=1"].concat(
-    compile_cmd(files, output).drop(kSkcDispatch.size()),
-  )
+  kSkcDispatch
+    .concat(Array["SKC_STEP_SLICE_BYTES=1"])
+    .concat(compile_cmd(files, output).drop(kSkcDispatch.size()))
 }
 
 // A failed invocation can commit some steps of the reactive pipeline to its
@@ -1538,23 +1550,26 @@ private fun wasm32ObjectAllocSizes(): void {
       .sorted()
       .collect(Array);
     compiled = System.subprocess(
-      Array[
-        "env",
-        "SKARGO_BIN=skc",
-        "SKC_PREAMBLE=../prelude/preamble/preamble32.ll",
-        "skc",
-        "--no-std",
-        "--target=wasm32-unknown-unknown",
-        "--emit=llvm-ir",
-        "--one-shot",
-        "--no-inline",
-        "--no-ipa",
-        "-O0",
-        "--export-function-as",
-        "main=skip_main",
-        "-o",
-        llPath,
-      ].concat(preludeFiles).concat(Array[source]),
+      kSkcDispatch
+        .concat(
+          Array[
+            "SKC_PREAMBLE=../prelude/preamble/preamble32.ll",
+            "skc",
+            "--no-std",
+            "--target=wasm32-unknown-unknown",
+            "--emit=llvm-ir",
+            "--one-shot",
+            "--no-inline",
+            "--no-ipa",
+            "-O0",
+            "--export-function-as",
+            "main=skip_main",
+            "-o",
+            llPath,
+          ],
+        )
+        .concat(preludeFiles)
+        .concat(Array[source]),
     ).fromSuccess();
     T.expectTrue(
       compiled.success(),
