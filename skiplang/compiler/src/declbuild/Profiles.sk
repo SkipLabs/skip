@@ -240,7 +240,9 @@ class Profiles(
     flags = mutable Vector<String>[];
     for (groupName in groupNames) {
       this.flagGroups.maybeGet(groupName) match {
-      | Some(group) -> flags.extend(group.flags)
+      | Some(group) ->
+        flags.extend(group.flags);
+        for (def in group.defines) flags.push(`-D${def}`)
       | None() ->
         throw Error(`C unit '${unitName}': unknown flag group '${groupName}'`)
       }

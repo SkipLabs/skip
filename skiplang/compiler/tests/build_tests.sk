@@ -1800,6 +1800,24 @@ int combined_val(void) { return helper_val() + 2; }
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
+fun testExpandFlagGroupsPreservesDefines(): void {
+  prof = BuildProfiles.Profiles(
+    Map[
+      "nonpic" => BuildProfiles.FlagGroup(
+        "nonpic",
+        Array["-fno-pie"],
+        Array["STATIC_MODE=1"],
+      ),
+    ],
+    Map[],
+    Map[],
+    Array[],
+  );
+  expanded = prof.expandFlagGroups("u", Array["nonpic"]);
+  T.expectTrue(expanded.contains("-fno-pie"));
+  T.expectTrue(expanded.contains("-DSTATIC_MODE=1"))
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1860,6 +1878,10 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "runner_pre_lto_c_unit_and_no_stamps",
         func => () ~> testRunnerPreLtoCUnitAndNoStamps(),
+      },
+      T.Test{
+        name => "expand_flag_groups_preserves_defines",
+        func => () ~> testExpandFlagGroupsPreservesDefines(),
       },
     ],
   )
