@@ -6587,6 +6587,7 @@ class DefaultForkSynchronizer(
     merged = originClean.mclone();
     recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
     deletedMapperDirs = mutable Vector<DirName>[];
+    changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
@@ -6619,10 +6620,34 @@ class DefaultForkSynchronizer(
         // are recomputed by `merged.update()`.
         if (forkDir.created >= since && forkDir.creator is None()) {
           return Failure(ConcurrentFork())
+        };
+        // Record FeedDir::bind / FeedDir::unbind differences on existing
+        // derived dirs; verify after `merged.update()` so mapper-driven
+        // feed rebinds succeed while direct user mutations are rejected.
+        origin.unsafeMaybeGetEagerDir(dirName) match {
+        | Some(origDir) ->
+          if (forkDir.feeds != origDir.feeds) {
+            changedDerivedFeeds.push((dirName, forkDir.feeds))
+          }
+        | None() -> void
         }
       | Some(forkDir @ EagerDir _) ->
         (forkReset, forkKeys) = forkDir.inputChangesAfter(since, false);
         if (forkReset) {
+          return Failure(ConcurrentFork())
+        };
+        hasFeedConflict =
+          forkDir.creator is None() &&
+          forkDir.feeds.any(feedName ->
+            merged.maybeGetFeedDir(feedName).isSome() &&
+              (fork.context.maybeGetFeedDir(feedName).maybe(false, f ->
+                f.created >= since
+              ) ||
+                merged.unsafeMaybeGetEagerDir(dirName).maybe(true, d ->
+                  !d.feeds.contains(feedName)
+                ))
+          );
+        if (hasFeedConflict) {
           return Failure(ConcurrentFork())
         };
         hasNewFeed = forkDir.feeds.any(feedName ->
@@ -6662,6 +6687,20 @@ class DefaultForkSynchronizer(
           // concurrently created input dir still rejects with ConcurrentFork().
           if (!d.input || d.created >= since || forkDir.created >= since) {
             return Failure(ConcurrentFork())
+          };
+          // Reject direct FeedDir::unbind of a pre-existing feed on top-level
+          // input dirs (mapper-owned dirs are reconciled by `merged.update()`).
+          if (d.creator is None()) {
+            for (feedName in d.feeds) {
+              if (
+                !forkDir.feeds.contains(feedName) &&
+                origin.maybeGetFeedDir(feedName).maybe(false, f ->
+                  f.created < since
+                )
+              ) {
+                return Failure(ConcurrentFork())
+              }
+            }
           };
           if (forkKeys.isEmpty() && !hasNewFeed) continue;
           (originReset, originKeys) = d.inputChangesAfter(since, false);
@@ -6750,6 +6789,27 @@ class DefaultForkSynchronizer(
     for (dirName in deletedMapperDirs) {
       if (merged.unsafeMaybeGetDir(dirName).isSome()) {
         return Failure(ConcurrentFork())
+      }
+    };
+    for ((dirName, forkFeeds) in changedDerivedFeeds) {
+      merged.unsafeMaybeGetEagerDir(dirName) match {
+      | None() -> return Failure(ConcurrentFork())
+      | Some(mergedDir) ->
+        for (feedName in forkFeeds) {
+          if (!mergedDir.feeds.contains(feedName)) {
+            return Failure(ConcurrentFork())
+          }
+        };
+        for (feedName in mergedDir.feeds) {
+          if (
+            !forkFeeds.contains(feedName) &&
+            origin.maybeGetFeedDir(feedName).maybe(false, f ->
+              f.created < since
+            )
+          ) {
+            return Failure(ConcurrentFork())
+          }
+        }
       }
     };
     (mergedSnap, newMergedPostponables) = merged
