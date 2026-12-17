@@ -1044,6 +1044,40 @@ if grep -F -q "C stage must not run" "$TMP/abi_check_failfast/err.log"; then
   echo "FAIL: C stage ran despite ABI error" >&2
   exit 1
 fi
+
+# 10l. --emit-abi path collision with input files and --plan, and toggling
+#      --emit-abi under --state-db does not invalidate backend/link stages.
+if "$SKC" --no-std --check --emit-abi "$TMP/abi/sample.sk" "$TMP/abi/sample.sk" >"$TMP/abi/err_coll_in.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with input file to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with input file" "$TMP/abi/err_coll_in.log"
+
+if "$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/plan.toml" >"$TMP/abi/err_coll_plan.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with --plan to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with --plan" "$TMP/abi/err_coll_plan.log"
+
+mkdir -p "$TMP/abi_relink"
+cat > "$TMP/abi_relink/main.sk" << 'EOF'
+@export("relink_fn")
+fun relinkFn(x: Int): Int { x + 1 }
+fun main(): void { _ = relinkFn(1) }
+EOF
+"$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_relink/state.db" -o "$TMP/abi_relink/app" "$TMP/abi_relink/main.sk"
+SKC_CG_TRACE=1 "$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_relink/state.db" --emit-abi "$TMP/abi_relink/abi.json" -o "$TMP/abi_relink/app" "$TMP/abi_relink/main.sk" >"$TMP/abi_relink/trace.log" 2>&1
+test -f "$TMP/abi_relink/abi.json"
+grep -E -q '^\[cg\] stage=backend/\S+ executed=false ' "$TMP/abi_relink/trace.log" || {
+  echo "FAIL: toggling --emit-abi re-executed backend stage:" >&2
+  cat "$TMP/abi_relink/trace.log" >&2
+  exit 1
+}
+grep -E -q '^\[cg\] stage=link/\S+ executed=false ' "$TMP/abi_relink/trace.log" || {
+  echo "FAIL: toggling --emit-abi re-executed link stage:" >&2
+  cat "$TMP/abi_relink/trace.log" >&2
+  exit 1
+}
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 
