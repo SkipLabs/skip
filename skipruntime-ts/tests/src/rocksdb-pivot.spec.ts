@@ -316,6 +316,61 @@ describe("RocksDBPivotStore on-disk durability tests", () => {
       s2.close();
     }
   });
+
+  it("prunes expired and excess finalized done: markers in RocksDBTwoPhaseStore", async () => {
+    const dir = makeTempDir();
+    dirsToClean.push(dir);
+    const dbPath = path.join(dir, "prune.rocksdb");
+
+    let clock = 1_000;
+    const store = new RocksDBTwoPhaseStore(dbPath, {
+      collection: "orders",
+      finalizedTtlMs: 500,
+      maxFinalizedMarkers: 2,
+      now: () => clock,
+    });
+    try {
+      await store.prepare("tx-1", [["k1", [1]]]);
+      await store.commit("tx-1");
+      clock = 1_200;
+      await store.abort("tx-2");
+      clock = 1_700;
+      await store.prepare("tx-3", [["k3", [3]]]);
+      await store.commit("tx-3");
+
+      // tx-1 (ts=1000) is older than cutoff (1700 - 500 = 1200) and should be pruned.
+      const pruned = await store.pruneFinalized();
+      expect(pruned).to.equal(1);
+
+      // tx-2 and tx-3 are still within TTL and retain duplicate-prepare protection.
+      let errTx2: unknown = null;
+      try {
+        await store.prepare("tx-2", [["k2", [2]]]);
+      } catch (e: unknown) {
+        errTx2 = e;
+      }
+      expect(errTx2).to.be.instanceOf(Error);
+
+      // Writing two more markers within TTL triggers maxFinalizedMarkers=2 cap on prune.
+      clock = 1_750;
+      await store.prepare("tx-4", [["k4", [4]]]);
+      await store.commit("tx-4");
+      clock = 1_800;
+      await store.prepare("tx-5", [["k5", [5]]]);
+      await store.commit("tx-5");
+      // After auto-prune or explicit pruneFinalized, only the newest 2 markers remain.
+      await store.pruneFinalized();
+      let errTx5: unknown = null;
+      try {
+        await store.prepare("tx-5", [["k5", [9]]]);
+      } catch (e: unknown) {
+        errTx5 = e;
+      }
+      expect(errTx5).to.be.instanceOf(Error);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 function initRocksDBCrashRecoveryTests(
