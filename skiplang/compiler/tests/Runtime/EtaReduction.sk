@@ -1,0 +1,97 @@
+module Runtime_EtaReduction;
+
+class EtaExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@no_inline
+fun eta0(f: () -> Int): () -> Int {
+  () -> f()
+}
+
+@no_inline
+fun eta1(f: Int -> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+fun eta2(f: (Int, String) -> String): (Int, String) -> String {
+  (a, b) -> f(a, b)
+}
+
+@no_inline
+fun etaNamed(f: {a: Int, b: String} -> String): {a: Int, b: String} -> String {
+  {a, b} -> f{b => b, a => a}
+}
+
+@no_inline
+fun etaMixed(f: (Int){b: String} -> String): (Int){b: String} -> String {
+  (a){b} -> f(a){b => b}
+}
+
+@no_inline
+fun etaPureToImpure(f: Int ~> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+untracked fun etaTrackedToUntracked(f: Int -> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
+@no_inline
+fun etaSwapped(f: (Int, Int) -> Int): (Int, Int) -> Int {
+  (a, b) -> f(b, a)
+}
+
+@no_inline
+fun etaMutated(): Int {
+  f = (x: Int) -> x + 1;
+  w = x -> f(x);
+  !f = (x: Int) -> x + 100;
+  w(5)
+}
+
+@no_inline
+fun etaNeverSame(f: () -> never): () -> never {
+  () -> f()
+}
+
+@no_inline
+fun etaNeverToInt(f: () -> never): () -> Int {
+  () -> f()
+}
+
+@exptest
+fun main(): void {
+  print_string(eta0(() -> 42)().toString());
+  print_string(eta1(x -> x * 3)(7).toString());
+  print_string(eta2((a, b) -> `${a}:${b}`)(1, "hi"));
+  print_string(etaNamed({a, b} -> `${a}:${b}`){a => 2, b => "nm"});
+  print_string(etaMixed((a){b} -> `${a}:${b}`)(3){b => "mx"});
+  print_string(etaPureToImpure(x ~> x + 10)(5).toString());
+  print_string(etaSwapped((a, b) -> a - b)(10, 3).toString());
+  print_string(etaMutated().toString());
+  _ = etaTrackedToUntracked;
+
+  nf: () -> never = () -> throw EtaExn("eta-never");
+  c1 = try {
+    etaNeverSame(nf)()
+  } catch {
+  | EtaExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c1);
+
+  c2 = try {
+    _ = etaNeverToInt(nf)();
+    "no"
+  } catch {
+  | EtaExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c2);
+}
+module end;

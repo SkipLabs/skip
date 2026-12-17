@@ -821,12 +821,16 @@ fun expr_(
     (acc1, el1) = el.mapAcc(((acc, e) -> bind_expr(new_id, env, acc, e)), acc);
     (acc1, O.Expr(ty, pos, O.EArray(el1)))
   | TAst.Lambda(np, fvs, ebody, yields) ->
-    (acc2, eret) = expr(new_id, EMPTY_ENV, List[], ebody);
-    ret_ty = eret.ty;
-    stbody = make_seq(List.Cons(O.Return(eret), acc2));
-    np1 = np.map(binding);
-    fvs1 = fvs.map((_, x) -> binding(x));
-    (acc, O.Expr(ty, pos, O.Lambda(np1, ret_ty, fvs1, stbody, yields)))
+    try_eta_reduce_lambda(ty, pos, np, fvs, ebody, yields) match {
+    | Some(reduced) -> (acc, reduced)
+    | None() ->
+      (acc2, eret) = expr(new_id, EMPTY_ENV, List[], ebody);
+      ret_ty = eret.ty;
+      stbody = make_seq(List.Cons(O.Return(eret), acc2));
+      np1 = np.map(binding);
+      fvs1 = fvs.map((_, x) -> binding(x));
+      (acc, O.Expr(ty, pos, O.Lambda(np1, ret_ty, fvs1, stbody, yields)))
+    }
   | TAst.Await(e1) ->
     (acc1, e2) = expr(new_id, env, acc, e1);
     (acc1, O.Expr(ty, pos, O.Await(e2)))
@@ -1555,6 +1559,209 @@ fun uncast(x: O.Expr): O.Expr {
   x match {
   | O.Expr(_, _, O.Cast(_, e)) -> uncast(e)
   | e -> e
+  }
+}
+
+fun unwrap_named(ty: O.Type): O.Type {
+  ty match {
+  | O.Type(_, O.Tnamed(_, inner)) -> unwrap_named(inner)
+  | _ -> ty
+  }
+}
+
+fun abi_types_equal(t1: O.Type, t2: O.Type): Bool {
+  (unwrap_named(t1).ty, unwrap_named(t2).ty) match {
+  | (O.Tany(), O.Tany()) -> true
+  | (O.Tapply(n1, a1), O.Tapply(n2, a2)) ->
+    n1 == n2 &&
+      a1.size() == a2.size() &&
+      Range(0, a1.size()).all(i -> abi_types_equal(a1[i], a2[i]))
+  | (O.TsetElt(s1, n1, a1), O.TsetElt(s2, n2, a2)) ->
+    s1 == s2 &&
+      n1 == n2 &&
+      a1.size() == a2.size() &&
+      Range(0, a1.size()).all(i -> abi_types_equal(a1[i], a2[i]))
+  | (O.Tfun(m1, p1, r1), O.Tfun(m2, p2, r2)) ->
+    m1 == m2 && abi_params_equal(p1, p2) && abi_types_equal(r1, r2)
+  | (O.Tparam(_, id1, _, _), O.Tparam(_, id2, _, _)) -> id1 == id2
+  | (O.Tmutable(i1), O.Tmutable(i2))
+  | (O.Treadonly(i1), O.Treadonly(i2))
+  | (O.Tdefault(i1), O.Tdefault(i2)) ->
+    abi_types_equal(i1, i2)
+  | (O.Tany(), _)
+  | (O.Tapply _, _)
+  | (O.TsetElt _, _)
+  | (O.Tfun _, _)
+  | (O.Tparam _, _)
+  | (O.Tmutable _, _)
+  | (O.Treadonly _, _)
+  | (O.Tdefault _, _)
+  | (O.Tnamed _, _) ->
+    false
+  }
+}
+
+fun abi_params_equal(p1: Parameters<O.Type>, p2: Parameters<O.Type>): Bool {
+  (p1, p2) match {
+  | (Positional(a1), Positional(a2)) ->
+    a1.size() == a2.size() &&
+      Range(0, a1.size()).all(i -> abi_types_equal(a1[i], a2[i]))
+  | (Named(m1), Named(m2)) ->
+    m1.size() == m2.size() &&
+      m1.items().all(kv ->
+        m2.maybeGet(kv.i0) match {
+        | Some(t2) -> abi_types_equal(kv.i1, t2)
+        | None() -> false
+        }
+      )
+  | (Mixed(pos1, nam1, _), Mixed(pos2, nam2, _)) ->
+    pos1.size() == pos2.size() &&
+      Range(0, pos1.size()).all(i -> abi_types_equal(pos1[i], pos2[i])) &&
+      nam1.size() == nam2.size() &&
+      nam1.items().all(kv ->
+        nam2.maybeGet(kv.i0) match {
+        | Some(t2) -> abi_types_equal(kv.i1, t2)
+        | None() -> false
+        }
+      )
+  | (Positional _, Named _ | Mixed _)
+  | (Named _, Positional _ | Mixed _)
+  | (Mixed _, Positional _ | Named _) ->
+    false
+  }
+}
+
+fun tfun_mods_subtype(sub: O.TfunModifiers, sup: O.TfunModifiers): Bool {
+  purity_ok = (sub.purity, sup.purity) match {
+  | (O.Fpure(), O.Fpure() | O.Fmutable())
+  | (O.Fmutable(), O.Fmutable()) ->
+    true
+  | (O.Fmutable(), O.Fpure()) -> false
+  };
+  tracking_ok = (sub.tracking, sup.tracking) match {
+  | (O.Ftracked(), O.Ftracked() | O.Funtracked())
+  | (O.Funtracked(), O.Funtracked()) ->
+    true
+  | (O.Funtracked(), O.Ftracked()) -> false
+  };
+  purity_ok && tracking_ok
+}
+
+fun can_eta_reduce_fun_type(callee_ty: O.Type, lam_ty: O.Type): Bool {
+  (unwrap_type(callee_ty).ty, unwrap_type(lam_ty).ty) match {
+  | (
+    O.Tfun(cal_mods, cal_params, cal_ret),
+    O.Tfun(lam_mods, lam_params, lam_ret),
+  ) ->
+    tfun_mods_subtype(cal_mods, lam_mods) &&
+      abi_params_equal(cal_params, lam_params) &&
+      abi_types_equal(cal_ret, lam_ret)
+  | _ -> false
+  }
+}
+
+fun strip_noop_tast_annotated(e: TAst.Expr): TAst.Expr {
+  e match {
+  | (
+    outer_ty,
+    (_, TAst.Annotated(inner, _)),
+  ) if (abi_types_equal(expr_type_(outer_ty), expr_type_(inner.i0))) ->
+    strip_noop_tast_annotated(inner)
+  | _ -> e
+  }
+}
+
+fun strip_callee_tast_annotated(e: TAst.Expr): TAst.Expr {
+  e match {
+  | (
+    outer_ty,
+    (_, TAst.Annotated(inner, _)),
+  ) if (can_eta_reduce_fun_type(expr_type_(inner.i0), expr_type_(outer_ty))) ->
+    strip_callee_tast_annotated(inner)
+  | _ -> e
+  }
+}
+
+fun is_tast_local_name(e: TAst.Expr, name: String): Bool {
+  strip_noop_tast_annotated(e) match {
+  | (_, (_, TAst.Local(n))) -> n.i1 == name
+  | _ -> false
+  }
+}
+
+fun tast_params_match_call_args(
+  params: Parameters<TAst.Binding>,
+  args: TAst.Call_args,
+): Bool {
+  (params, args) match {
+  | (Positional(ps), Positional(as_)) ->
+    ps.size() == as_.size() &&
+      Range(0, ps.size()).all(i -> is_tast_local_name(as_[i].i1, ps[i].i1.i1))
+  | (Named(pm), Named(am)) ->
+    pm.size() == am.size() &&
+      pm.items().all(kv ->
+        am.maybeGet(kv.i0) match {
+        | Some(arg) -> is_tast_local_name(arg.i1, kv.i1.i1.i1)
+        | None() -> false
+        }
+      )
+  | (Mixed(p_pos, p_nam, _), Mixed(a_pos, a_nam, _)) ->
+    p_pos.size() == a_pos.size() &&
+      Range(0, p_pos.size()).all(i ->
+        is_tast_local_name(a_pos[i].i1, p_pos[i].i1.i1)
+      ) &&
+      p_nam.size() == a_nam.size() &&
+      p_nam.items().all(kv ->
+        a_nam.maybeGet(kv.i0) match {
+        | Some(arg) -> is_tast_local_name(arg.i1, kv.i1.i1.i1)
+        | None() -> false
+        }
+      )
+  | (Positional _, Named _ | Mixed _)
+  | (Named _, Positional _ | Mixed _)
+  | (Mixed _, Positional _ | Named _) ->
+    false
+  }
+}
+
+fun try_eta_reduce_lambda(
+  ty: O.Type,
+  pos: FileRange,
+  np: Parameters<TAst.Binding>,
+  fvs: SMap<TAst.Binding>,
+  ebody: TAst.Expr,
+  yields: ?FileRange,
+): ?O.Expr {
+  if (yields.isSome()) return None();
+  strip_noop_tast_annotated(ebody) match {
+  | (_, (_, TAst.Call(callee_expr, call_args))) ->
+    if (!tast_params_match_call_args(np, call_args)) return None();
+    strip_callee_tast_annotated(callee_expr) match {
+    | (callee_ty_, (_, TAst.Local(fn_name))) ->
+      fvs.maybeGet(fn_name.i1) match {
+      | Some((_, _, binfo)) if (!binfo.updated) ->
+        callee_ty = expr_type_(callee_ty_);
+        if (can_eta_reduce_fun_type(callee_ty, ty)) {
+          local_name = O.localName(fn_name);
+          if (abi_types_equal(callee_ty, ty)) {
+            Some(O.Expr(ty, pos, O.Local(local_name)))
+          } else {
+            Some(
+              O.Expr(
+                ty,
+                pos,
+                O.Cast(ty, O.Expr(callee_ty, pos, O.Local(local_name))),
+              ),
+            )
+          }
+        } else {
+          None()
+        }
+      | _ -> None()
+      }
+    | _ -> None()
+    }
+  | _ -> None()
   }
 }
 

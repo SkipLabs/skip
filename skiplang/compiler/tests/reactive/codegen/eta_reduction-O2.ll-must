@@ -1,0 +1,15 @@
+# Eta-reduced wrappers emit zero Closure classes.
+! sk\.etaWrap0::Closure
+! sk\.etaWrap1::Closure
+! sk\.etaWrapNamed::Closure
+! sk\.etaWrapMixed::Closure
+! sk\.etaWrapPureToImpure::Closure
+! sk\.etaWrapNeverSame::Closure
+! sk\.neverPassThrough::Closure
+
+# Non-eta-reducible wrappers and (-> never) -> (-> Int) thunks emit one closure.
+= 1 ^define .*@"sk\.swappedWrap::Closure0::call"\(
+= 1 ^define .*@"sk\.neverCoerceToInt::Closure0::call"\(
+= 1 ^define .*@"sk\.boundMethodNeverToInt::Closure0::call"\(
+! sk\.boundMethodNeverToInt::Closure1
+! sk\.neverCoerceToInt::Closure1
