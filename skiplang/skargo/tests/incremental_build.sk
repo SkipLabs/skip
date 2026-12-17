@@ -68,16 +68,8 @@ untracked fun skargo_under_test(): ?String {
   }
 }
 
-// Cover per-unit database isolation, compiler-policy invalidation, foreign
-// state.db recovery, missing primary artifacts, and replay of a cached
-// --no-link command in the dev incremental backend.
-@test
-fun test_incremental_build_inputs_and_cached_link(): void {
-  skargo = skargo_under_test() match {
-  | Some(executable) -> executable
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-incremental-build");
+@allow_tracked_call
+untracked fun setup_incremental_probe(root: String): (String, String) {
   T.expectTrue(
     System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
   );
@@ -92,9 +84,16 @@ fun test_incremental_build_inputs_and_cached_link(): void {
     source,
     "module IncrementalProbe; fun value(): Int { 1 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
   );
+  (pure, source)
+}
+
+@allow_tracked_call
+untracked fun init_incremental_probe(
+  skargo: String,
+  root: String,
+): (String, String, System.CompletedProcess, UnorderedSet<String>) {
+  (pure, source) = setup_incremental_probe(root);
   initial = build(skargo, pure);
-  T.expectTrue(initial.stderr.contains("--no-inline"), initial.stderr);
-  T.expectTrue(initial.stderr.contains("--no-ipa"), initial.stderr);
   run_probe(pure, "1");
   databases = initial.stderr
     .split("\n")
@@ -108,6 +107,48 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   for (database in databases) {
     T.expectTrue(FileSystem.exists(database), database)
   };
+  (pure, source, initial, databases)
+}
+
+@allow_tracked_call
+untracked fun merged_ll_modules(dir: String): Array<String> {
+  FileSystem.readFilesRecursive(dir + "/target/host/dev/deps", path ->
+    path.endsWith(".ll") &&
+      (Path.basename(path).startsWith("__merged-") ||
+        path.contains(".llvm/") ||
+        path.contains(".objs/"))
+  ).toArray()
+}
+
+@allow_tracked_call
+untracked fun flip_state_db_build_id(database: String): void {
+  T.expectTrue(
+    System.subprocess(
+      Array[
+        "sh",
+        "-c",
+        "if [ \"$(od -An -tu1 -j20 -N1 \"$0\" | tr -d ' \\n')\" = 255 ]; then printf '\\000'; else printf '\\377'; fi | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
+        database,
+      ],
+    )
+      .fromSuccess()
+      .success(),
+  )
+}
+
+// Cover per-unit database isolation, source edits, and compiler-policy
+// invalidation in the dev incremental backend.
+@test
+fun test_incremental_build_edit_and_policy_invalidation(): void {
+  skargo = skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-incremental-build-edit-policy");
+  (pure, source, initial, _databases) = init_incremental_probe(skargo, root);
+  T.expectTrue(initial.stderr.contains("--no-inline"), initial.stderr);
+  T.expectTrue(initial.stderr.contains("--no-ipa"), initial.stderr);
+
   write_file(
     source,
     "module IncrementalProbe; fun value(): Int { 2 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
@@ -135,7 +176,19 @@ fun test_incremental_build_inputs_and_cached_link(): void {
     restoredPolicy.stderr.contains("--data "),
     restoredPolicy.stderr,
   );
-  run_probe(pure, "2");
+  run_probe(pure, "2")
+}
+
+// Cover foreign state.db recovery (#1500, #1606) and missing primary artifact
+// rebuilds in the dev incremental backend.
+@test
+fun test_incremental_build_foreign_state_db_and_missing_artifact(): void {
+  skargo = skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-incremental-build-foreign-missing");
+  (pure, source, _initial, databases) = init_incremental_probe(skargo, root);
 
   // A database written by another skc executable (e.g. a rebuilt compiler
   // pointed at the same target dir) fails skc's build-id check with exit 43.
@@ -144,18 +197,7 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   // 0xff and 0x00 so the mutation cannot be a no-op if byte 20 is already
   // 0xff).
   for (database in databases) {
-    T.expectTrue(
-      System.subprocess(
-        Array[
-          "sh",
-          "-c",
-          "if [ \"$(od -An -tu1 -j20 -N1 \"$0\" | tr -d ' \\n')\" = 255 ]; then printf '\\000'; else printf '\\377'; fi | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
-          database,
-        ],
-      )
-        .fromSuccess()
-        .success(),
-    )
+    flip_state_db_build_id(database)
   };
   T.expectTrue(
     System.subprocess(Array["touch", "-t", "200001010000.02", source])
@@ -165,7 +207,7 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   foreign = build(skargo, pure);
   T.expectTrue(foreign.stderr.contains("Discarding"), foreign.stderr);
   T.expectTrue(foreign.stderr.contains("--init "), foreign.stderr);
-  run_probe(pure, "2");
+  run_probe(pure, "1");
 
   // A fingerprint cannot make a missing primary artifact fresh.
   artifacts = FileSystem.readFilesRecursive(
@@ -182,19 +224,23 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   );
   _ = build(skargo, pure);
   T.expectTrue(FileSystem.exists(artifacts[0]));
-  run_probe(pure, "2");
+  run_probe(pure, "1")
+}
+
+// Cover cached --no-link replay on manifest-only touch, interrupted external
+// link recovery, and unused declarations leaving native output untouched.
+@test
+fun test_incremental_build_cached_link_replay_and_unused_decl(): void {
+  skargo = skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-incremental-build-cached-link");
+  (pure, source, _initial, _databases) = init_incremental_probe(skargo, root);
 
   // A manifest-only timestamp change dirties skargo's merged unit without
   // changing compiler inputs. Prolix output exposes any new skc link plan.
-  pureModules = FileSystem.readFilesRecursive(
-    pure + "/target/host/dev/deps",
-    path ->
-      path.endsWith(".ll") &&
-        (Path.basename(path).startsWith("__merged-") ||
-          path.contains(".llvm/") ||
-          path.contains(".objs/"))
-    ,
-  ).toArray();
+  pureModules = merged_ll_modules(pure);
   T.expectTrue(!pureModules.isEmpty());
   T.expectTrue(
     System.subprocess(
@@ -216,7 +262,7 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   T.expectTrue(!replay.stdout.contains("---LINK_ARGS_BEGIN---"), replay.stdout);
   T.expectTrue(!replay.stderr.contains("Running: `clang"), replay.stderr);
   T.expectEq(pureModules.map(mtime), pureTimes);
-  run_probe(pure, "2");
+  run_probe(pure, "1");
 
   // Model an interrupted external link after skc committed its clean cache.
   // The older executable still exists, but the saved plan must run again.
@@ -246,7 +292,7 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   );
   T.expectTrue(recovered.stderr.contains("Running: `clang"), recovered.stderr);
   T.expectEq(FileSystem.readTextFile(linkStatuses[0]), "complete");
-  run_probe(pure, "2");
+  run_probe(pure, "1");
 
   // An unused declaration changes frontend inputs but leaves native output
   // current. It must not trigger LLVM materialization or external linking.
@@ -264,7 +310,7 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   T.expectTrue(!unused.stdout.contains("---LINK_ARGS_BEGIN---"), unused.stdout);
   T.expectTrue(!unused.stderr.contains("Running: `clang"), unused.stderr);
   T.expectEq(pureModules.map(mtime), pureTimes);
-  run_probe(pure, "2");
+  run_probe(pure, "1")
 }
 
 // Release builds default to the reactive incremental backend with `-O2` and
@@ -363,15 +409,7 @@ fun test_incremental_native_archive_repackaging(): void {
   );
   _ = build(skargo, consumer);
   run_probe(consumer, "1");
-  modules = FileSystem.readFilesRecursive(
-    consumer + "/target/host/dev/deps",
-    path ->
-      path.endsWith(".ll") &&
-        (Path.basename(path).startsWith("__merged-") ||
-          path.contains(".llvm/") ||
-          path.contains(".objs/"))
-    ,
-  ).toArray();
+  modules = merged_ll_modules(consumer);
   T.expectTrue(!modules.isEmpty());
   oldContents = modules.map(contents);
   T.expectTrue(
