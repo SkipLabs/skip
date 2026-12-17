@@ -196,7 +196,7 @@ if [ -f skiplang/prelude/libbacktrace/backtrace.h ]; then
   fi
   add_target "runtime64/stacktrace.cpp" \
     "$CLANGXX" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
-    -DSKIP64 -I"$RUNTIME_DIR" -I"$lbt_cfg" -Iskiplang/prelude/libbacktrace \
+    -DSKIP64 -I"$RUNTIME_DIR" -I"$lbt_cfg" -isystem skiplang/prelude/libbacktrace \
     "${RUNTIME_CPP_WARN_FLAGS[@]}" \
     "$RUNTIME_DIR/stacktrace.cpp"
 fi
@@ -240,7 +240,7 @@ if [ -n "$napi_inc" ] && [ -n "$node_inc" ]; then
     add_target "$f" \
       "$CLANGXX" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
       -std=c++17 -DNAPI_VERSION=8 -DNAPI_CPP_EXCEPTIONS \
-      -I"$napi_inc" -I"$node_inc" -Iskipruntime-ts/addon/src \
+      -isystem "$napi_inc" -isystem "$node_inc" -Iskipruntime-ts/addon/src \
       "${STRICT_WARN_FLAGS[@]}" "$f"
   done
 fi
