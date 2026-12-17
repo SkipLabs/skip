@@ -225,8 +225,9 @@ fun add(
   obj match {
   | SKJSON.CJObject(fields) ->
     SKJSON.CJObject(
-      SKJSON.CJFields::create(fields.items().collect(Array).concat(toAdd), x ->
-        x
+      SKJSON.CJFields::create(
+        fields.items().concat(toAdd.values()).collect(Array),
+        x -> x,
       ),
     )
   }
