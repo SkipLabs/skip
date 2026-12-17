@@ -1519,11 +1519,7 @@ class Converter private (
       "@cpp_export",
       gclass.pos,
     ).isSome();
-    isTaggedInt = annotationsContainParam(
-      orig.annotations,
-      "@tagged_int",
-      gclass.pos,
-    ).isSome();
+    isTaggedInt = hasTaggedIntAnnotation(orig.annotations);
 
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
@@ -3049,11 +3045,7 @@ class Converter private (
               "@cpp_export",
               cls.name.pos,
             ).isSome();
-            isTaggedInt = annotationsContainParam(
-              cls.annotations,
-              "@tagged_int",
-              cls.name.pos,
-            ).isSome();
+            isTaggedInt = hasTaggedIntAnnotation(cls.annotations);
             if (
               cls.native_.isSome() ||
               isCppExport ||
