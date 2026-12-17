@@ -56,25 +56,65 @@ follow it.
    - `tree-sitter-skip-rust` → `bin/ci_tree_sitter.sh --rust-only`
    - `check-ci-images` → `./bin/check_ci_images.sh`
    Do not run the full CI matrix locally; fix the failing jobs only.
-3. Fix the root cause with the smallest change that keeps the PR's intent.
-   The rebase itself may have introduced a semantic clash with `__BASE__` —
-   prefer adapting the PR's change to the new `__BASE__` over reverting it.
-4. Commit the fix.
+3. Decide whether the failure is **transient / flaky** or a **real failure in
+   PR #__PR__**:
+   - **Transient / flaky failure** (clearly unrelated to PR #__PR__'s diff —
+     e.g. Buildkite agent preemption, network/registry/Docker pull timeout,
+     or an unrelated flaky test race):
+     1. Retry ONLY the failed Buildkite job(s) first — via Buildkite MCP
+        `retry_failed_jobs` or `retry_job` on
+        `org_slug: mistralai, pipeline_slug: skip` (for the build URL in
+        `__FAILED_CHECKS__`) — so PR #__PR__'s CI starts re-running right
+        away. Leave `__WORKTREE__` clean at the pushed head (never commit
+        dummy commits or unrelated fixes onto PR #__PR__).
+     2. If the root cause of the flake is fixable in the repo (e.g. a test
+        race, tight timeout, port collision, missing cleanup/retry — not pure
+        external infra):
+        - Create a **separate temporary git worktree** off `origin/__BASE__`,
+          e.g. `git worktree add /tmp/mergebot-flake-pr-__PR__ -b vibe/fix-flake-<slug> origin/__BASE__`.
+        - Implement the minimal fix and verify it locally with the narrowest
+          relevant test.
+        - Push that branch and open a **follow-up PR** via
+          `gh pr create --base __BASE__` linking PR #__PR__ and the failing
+          Buildkite job URL. Never merge or enable auto-merge on the
+          follow-up PR.
+        - Clean up the temporary worktree
+          (`git worktree remove --force /tmp/mergebot-flake-pr-__PR__`).
+     3. Write `RETRIED: <job + short reason>` (including
+        `(follow-up PR: <url>)` if you opened one) to `__VERDICT_FILE__` —
+        or `RETRY: <job + short reason>` if you could not invoke Buildkite
+        retry directly so the merge bot retries via `BUILDKITE_API_TOKEN`.
+        Do **not** sleep waiting for Buildkite yourself; the merge bot waits
+        for the retried job(s) and completes the merge automatically.
+   - **Real failure in PR #__PR__**: fix the root cause with the smallest
+     change that keeps the PR's intent. The rebase itself may have introduced
+     a semantic clash with `__BASE__` — prefer adapting the PR's change to
+     the new `__BASE__` over reverting it.
+4. For a real failure in PR #__PR__, commit the fix on top of the pushed head.
 5. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
    of:
    - `OK` — CI failures fixed, fix committed on top of the pushed head,
      worktree clean.
+   - `RETRIED: <reason>` — transient failure; failed Buildkite job(s) already
+     retried, `__WORKTREE__` left clean at the pushed head (include any
+     follow-up flake-fix PR URL). The bot will wait for the retried CI.
+   - `RETRY: <reason>` — transient failure; ask the bot to retry the failed
+     Buildkite job(s) via `BUILDKITE_API_TOKEN` and wait for CI, with
+     `__WORKTREE__` left clean.
    - `NONTRIVIAL: <one-paragraph reason a human must decide>` — in this case
      leave the worktree clean (commit nothing or reset back to the pushed
      head).
 
 ## Hard rules
 
-- Never push, never force-push, never touch `__BASE__`/main. The bot pushes
-  your committed HEAD back to `__BRANCH__` if the verdict is `OK`.
+- Never push to `__BRANCH__`, never force-push, never touch `__BASE__`/main.
+  The bot pushes your committed HEAD back to `__BRANCH__` if the verdict is
+  `OK`. (Pushing a *new* dedicated branch like `vibe/fix-flake-<slug>` from
+  a separate temporary worktree to open a follow-up PR for an unrelated
+  flake is allowed — never merge or enable auto-merge on it.)
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
-  completely clean before writing the `OK` verdict.
+  completely clean before writing the verdict.
 - Do not modify `.github/`, `.buildkite/`, branch protection, `bin/merge-bot.sh`,
   or this file.
 - Do not "fix" CI by weakening tests, deleting assertions, or editing CI
