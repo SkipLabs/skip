@@ -730,9 +730,55 @@ fun testStorePersistentNamedReopenHotReloadAndClose(): void {
   }
 }
 
+private class StoreSeqAndLazyHandles{
+  seq: SKStore.SeqDir<SKStore.IntFile>,
+  lazy: SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
+  memo: SKStore.MHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private class StoreSeqAndLazyBuilder() extends
+  SKStore.GraphBuilder<StoreSeqAndLazyHandles>,
+{
+  fun build(g: mutable SKStore.GraphContext): StoreSeqAndLazyHandles {
+    seq = g.seq(
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/st_seq_reuse/"),
+      Array[SKStore.IntFile(10), SKStore.IntFile(20)],
+    );
+    lazy = g.lazy(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/st_lazy_reuse/"),
+      (_r, _h, k) ~> Array[SKStore.IntFile(k.value * 2)],
+    );
+    memo = g.memo(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/st_memo_reuse/"),
+      (_r, _h, k) ~> Array[SKStore.IntFile(k.value * 3)],
+    );
+    StoreSeqAndLazyHandles{seq, lazy, memo}
+  }
+}
+
 private class LazyMemoPairHandles{
   lazy: SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
   memo: SKStore.MHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+@test
+fun testStoreSeqDirReconcileUnchangedDoesNotRebuild(): void {
+  store = SKStore.Store::open{
+    builder => StoreSeqAndLazyBuilder(),
+    durability => SKStore.InMemory(),
+  };
+  tick1 = store.getTick();
+  // Reconciling with an equal GraphBuilder containing g.seq(...) must reuse
+  // the existing SeqDir via tryReuseUnchanged without bumping the tick.
+  _ = store.reconcile(StoreSeqAndLazyBuilder());
+  T.expectEq(store.getTick(), tick1);
+  vals = store.read((ctx, h) -> h.seq.unsafeToArray(ctx).map(p -> p.i1.value));
+  T.expectEq(vals, Array[10, 20]);
 }
 
 @test
