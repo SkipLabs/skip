@@ -236,6 +236,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @remarks
    * The reason `map` accepts the `Mapper` class constructor and `params` separately and instantiates the class internally is to avoid the resulting `mapEntry` functions from being able to access other objects that the Skip Runtime is not aware of, and hence cannot track updates to.
    * This is also the reason the `params` need to have type `readonly DepSafe[]`, as this requires them to be either constant or tracked by the Skip Runtime.
+   * Pass non-Skip objects and arrays (including JSON parameters forwarded from a {@link Resource} constructor) to {@link deepFreeze} before passing them to `map`.
    * It is a **bad idea** to attempt to circumvent the spirit of the constraints this interface imposes.
    *
    * @typeParam K2 - Type of keys of the new collection.
@@ -266,6 +267,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @remarks
    * The reason `reduce` accepts the `Reducer` class constructor and `params` separately and instantiates the class internally is to avoid the resulting `add` and `remove` functions from being able to access other objects that the Skip Runtime is not aware of, and hence cannot track updates to.
    * This is also the reason the `params` need to have type `readonly DepSafe[]`, as this requires them to be either constant values or tracked by the Skip Runtime.
+   * Pass non-Skip objects and arrays (including JSON parameters forwarded from a {@link Resource} constructor) to {@link deepFreeze} before passing them to `reduce`.
    * It is a **bad idea** to attempt to circumvent the spirit of the constraints this interface imposes.
    *
    * @typeParam Accum - Type of accumulated values.
@@ -389,6 +391,9 @@ export interface LazyCompute<K extends Json, V extends Json> {
 export interface Context {
   /**
    * Create a lazy reactive collection.
+   *
+   * @remarks
+   * As with {@link EagerCollection.map} and {@link EagerCollection.reduce}, `params` must be {@link DepSafe}: primitive values, Skip-managed collections/values, or objects frozen with {@link deepFreeze}.
    *
    * @typeParam K - Type of keys / inputs.
    * @typeParam V - Type of values / outputs.
@@ -635,6 +640,9 @@ export interface Resource<
  * request parameters and validate them at runtime before narrowing. Constructors
  * that require a narrower parameter type (such as `JsonObject`) are rejected by
  * `SkipService.resources` unless they accept `Json` and narrow at runtime.
+ * If validated non-primitive fields extracted from `params` are forwarded to
+ * {@link EagerCollection.map}, {@link EagerCollection.reduce}, or
+ * {@link Context.createLazyCollection}, wrap them with {@link deepFreeze}.
  *
  * @typeParam Collections - Collections provided to the resource computation.
  * @typeParam Params - Type of the constructor parameter.
