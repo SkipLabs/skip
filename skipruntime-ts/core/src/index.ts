@@ -53,6 +53,7 @@ import {
   SkipClassNameError,
   SkipError,
   SkipNonUniqueValueError,
+  SkipPersistenceError,
   SkipResourceInstanceInUseError,
   SkipTransactionConflictError,
   SkipUnknownCollectionError,
@@ -1066,6 +1067,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
     }
     return this.#txCommitMutex.runShared(async () => {
+      if (this.#persistence?.hasPendingCommits()) {
+        throw new SkipPersistenceError(
+          "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+        );
+      }
       this.#refs.setFork(this.forkName);
       const uuid = crypto.randomUUID();
       const fork = this.fork(uuid);
@@ -1169,6 +1175,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
     }
     return this.#txCommitMutex.runShared(async () => {
+      if (this.#persistence?.hasPendingCommits()) {
+        throw new SkipPersistenceError(
+          "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+        );
+      }
       this.#refs.setFork(this.forkName);
       const uuid = crypto.randomUUID();
       const fork = this.fork(uuid);
@@ -1476,6 +1487,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
           },
         });
       } else {
+        if (this.#persistence?.hasPendingCommits()) {
+          throw new SkipPersistenceError(
+            "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+          );
+        }
         this.#refs.setFork(this.forkName);
         const commitFork = this.fork(crypto.randomUUID());
         try {
@@ -1545,6 +1561,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
     if (this.forkName) {
       throw new SkipError("Reload cannot be called in transaction.");
     }
+    if (this.#persistence?.hasPendingCommits()) {
+      throw new SkipPersistenceError(
+        "Reload blocked while pending 2PC commits are awaiting reconciliation.",
+      );
+    }
     const definition = this.#definition.derive(eraseService(service));
     const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     this.#refs.setFork(this.forkName);
@@ -1554,7 +1575,15 @@ export class ServiceInstanceImpl implements ServiceInstance {
     let merged = false;
     try {
       const streamsToClose = await fork._reload(definition, changes);
-      fork.merge(streamsToClose, false);
+      await this.#txCommitMutex.runShared(() => {
+        if (this.#persistence?.hasPendingCommits()) {
+          throw new SkipPersistenceError(
+            "Reload blocked while pending 2PC commits are awaiting reconciliation.",
+          );
+        }
+        fork.merge(streamsToClose, false);
+        return Promise.resolve();
+      });
       merged = true;
       this.#refs.setGCConfigProvider(this.forkName, provider);
       this.closeResourceStreams(streamsToClose);
