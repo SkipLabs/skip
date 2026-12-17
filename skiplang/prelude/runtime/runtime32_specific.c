@@ -291,6 +291,8 @@ void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
   SKIP_throw_cruntime(ERROR_NOT_IMPLEMENTED);
 }
 
+void SKIP_ensure_no_aslr(void) {}
+
 void SKIP_throw_EndOfFile();
 
 int64_t SKIP_posix_isatty(int64_t /* fd */) {
