@@ -10,6 +10,7 @@ import type {
   Json,
   JsonConverter,
   JsonObject,
+  Managed,
 } from "../skiplang-json/index.js";
 import {
   deepFreeze,
@@ -334,7 +335,7 @@ class LazyCollectionImpl<K extends Json, V extends Json>
     Object.freeze(this);
   }
 
-  getArray(key: K): (V & DepSafe)[] {
+  getArray(key: K): readonly (V & DepSafe)[] & Managed {
     return this.#refs
       .json()
       .importJSON(
@@ -342,7 +343,7 @@ class LazyCollectionImpl<K extends Json, V extends Json>
           this.lazyCollection,
           this.#refs.json().exportJSON(key),
         ),
-      ) as (V & DepSafe)[];
+      ) as readonly (V & DepSafe)[] & Managed;
   }
 
   getUnique(key: K, _default?: { ifNone?: V; ifMany?: V }): V & DepSafe {
@@ -385,7 +386,7 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
     Object.freeze(this);
   }
 
-  getArray(key: K): (V & DepSafe)[] {
+  getArray(key: K): readonly (V & DepSafe)[] & Managed {
     return this.#refs
       .json()
       .importJSON(
@@ -393,7 +394,7 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
           this.collection,
           this.#refs.json().exportJSON(key),
         ),
-      ) as (V & DepSafe)[];
+      ) as readonly (V & DepSafe)[] & Managed;
   }
 
   getUnique(key: K, _default?: { ifNone?: V; ifMany?: V }): V & DepSafe {

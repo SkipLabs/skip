@@ -1316,7 +1316,7 @@ const resourceNotificationsService = {
 
 // testResourceRecomputeNotifications
 class Filter implements Mapper<number, number, number, number> {
-  constructor(private readonly values: number[]) {}
+  constructor(private readonly values: readonly number[]) {}
 
   mapEntry(id: number, values: Values<number>): Iterable<[number, number]> {
     return values
@@ -1336,7 +1336,7 @@ class ValuesResource implements Resource<Input_NN_NN> {
 
   instantiate(inputs: Input_NN_NN): EagerCollection<number, number> {
     const ids = inputs.input1.getArray(this.id);
-    return inputs.input2.map(Filter, ids as any);
+    return inputs.input2.map(Filter, ids);
   }
 }
 

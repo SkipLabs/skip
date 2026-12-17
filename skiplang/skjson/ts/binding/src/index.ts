@@ -331,7 +331,7 @@ function interpretPointer<T extends Internal.CJSON>(
       const array = Array.from({ length }, (_, idx) =>
         interpretPointer(binding, binding.SKIP_SKJSON_at(aPtr, idx)),
       );
-      return tagSkManaged(array);
+      return freezeSkManaged(tagSkManaged(array));
     }
     case Type.Object: {
       const oPtr = binding.SKIP_SKJSON_asObject(pointer);

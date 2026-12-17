@@ -172,7 +172,7 @@ export interface LazyCollection<K extends Json, V extends Json>
    * @param key - The key to query.
    * @returns The values associated to `key`.
    */
-  getArray(key: K): (V & DepSafe)[];
+  getArray(key: K): readonly (V & DepSafe)[] & Managed;
 
   /**
    * Get (and potentially compute) the single value associated to `key`.
@@ -206,7 +206,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @param key - The key to query.
    * @returns The values associated to `key`.
    */
-  getArray(key: K): (V & DepSafe)[];
+  getArray(key: K): readonly (V & DepSafe)[] & Managed;
 
   /**
    * Get the single value associated to a key.
