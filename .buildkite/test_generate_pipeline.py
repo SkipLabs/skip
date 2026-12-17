@@ -301,6 +301,7 @@ def test_job_scoped_annotations() -> None:
         "python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml"
         in setup_cmd
     )
+    assert "bin/ci_check_semi_linear.sh --pr" in setup_cmd
     assert "trap _setup_on_exit EXIT" in setup_cmd
 
 
