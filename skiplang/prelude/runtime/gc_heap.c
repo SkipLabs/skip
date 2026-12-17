@@ -3346,10 +3346,15 @@ typedef struct {
   sk_gc_par_chunk_t* head;
   sk_gc_par_chunk_t* free_list;
   uint32_t total_workers;
+  uint32_t spin_iters;
   // Packed atomic state: (avail_chunks << 32) | active_workers.
   // Marking terminates iff state == 0 (no active workers and no queued chunks),
   // avoiding any mutex/condvar traffic on the balanced completion path.
   __attribute__((aligned(64))) uint64_t state;
+  // Set once any worker observes a deep subtree worth stealing; when
+  // spin_iters == 0 (nt >= cpus) and deep_seen == 0, early finishers skip the
+  // sched_yield() barrier loop instead of thrashing the kernel scheduler.
+  __attribute__((aligned(64))) uint32_t deep_seen;
 } sk_gc_par_steal_t;
 
 typedef struct {
@@ -3470,6 +3475,24 @@ static int sk_gc_par_steal_take(sk_gc_par_steal_t* steal,
                                 sk_gc_mark_stack_t* stack) {
   void* tmp[SK_GC_PAR_CHUNK_SIZE];
   uint64_t st = __atomic_sub_fetch(&steal->state, 1ULL, __ATOMIC_ACQ_REL);
+  uint32_t spin_limit = steal->spin_iters;
+  if (st == 0) {
+    return 0;
+  }
+  // When `spin_limit == 0` (`nt >= cpus`), workers will park after Mark anyway
+  // rather than phase-spinning. Yield once to let any skewed deep root raise
+  // `deep_seen`, then exit immediately on balanced shallow forests instead of
+  // thrashing `sched_yield()` in a second barrier.
+  if (spin_limit == 0 && (st >> 32) == 0 &&
+      __atomic_load_n(&steal->deep_seen, __ATOMIC_ACQUIRE) == 0) {
+    sched_yield();
+    st = __atomic_load_n(&steal->state, __ATOMIC_ACQUIRE);
+    if (st == 0 ||
+        ((st >> 32) == 0 &&
+         __atomic_load_n(&steal->deep_seen, __ATOMIC_ACQUIRE) == 0)) {
+      return 0;
+    }
+  }
   uint32_t spins = 0;
   for (;;) {
     if (st == 0) {
@@ -3496,7 +3519,8 @@ static int sk_gc_par_steal_take(sk_gc_par_steal_t* steal,
       }
       pthread_mutex_unlock(&steal->mu);
     }
-    if (++spins < 1024U) {
+    if (spins < spin_limit) {
+      spins++;
       sk_gc_cpu_relax();
     } else {
       sched_yield();
@@ -3536,6 +3560,8 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
   size_t chunk_size = job->chunk_size;
   uint32_t pops = 0;
   int frontier_done = 0;
+  int local_deep = 0;
+  size_t deep_threshold = chunk_size + SK_GC_PAR_DONATE_THRESHOLD;
   for (;;) {
     if (!frontier_done) {
       size_t start =
@@ -3563,12 +3589,20 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
           __builtin_expect(
               (++pops & 31U) == 0 && stack.head >= SK_GC_PAR_DONATE_THRESHOLD,
               0)) {
+        if (!local_deep && (frontier_done || stack.head >= deep_threshold)) {
+          local_deep = 1;
+          __atomic_store_n(&steal->deep_seen, 1U, __ATOMIC_RELEASE);
+        }
         uint64_t st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
         uint32_t active = (uint32_t)st;
         uint32_t avail = (uint32_t)(st >> 32);
         if (__builtin_expect(active < steal->total_workers &&
                                  avail < (steal->total_workers - active),
                              0)) {
+          if (!local_deep) {
+            local_deep = 1;
+            __atomic_store_n(&steal->deep_seen, 1U, __ATOMIC_RELEASE);
+          }
           sk_gc_par_steal_donate(steal, &stack);
         }
       }
@@ -3696,11 +3730,14 @@ typedef struct {
   pthread_t threads[SK_GC_POOL_MAX_WORKERS];
   uint64_t worker_init_gen[SK_GC_POOL_MAX_WORKERS];
   uint32_t worker_count;
-  uint32_t parked_workers;
+  uint32_t cpu_count;
+  uint32_t phase_spin_iters;
   uint64_t generation;
   // Packed atomic dispatch metadata: (generation << 16) | (kind << 8) | active.
   __attribute__((aligned(64))) uint64_t atomic_meta;
   __attribute__((aligned(64))) uint32_t atomic_remaining;
+  __attribute__((aligned(64))) uint32_t atomic_main_waiting;
+  __attribute__((aligned(64))) uint32_t atomic_parked;
   int atomic_shutdown;
   sk_gc_par_mark_job_t* mark_jobs;
   sk_gc_par_sweep_job_t* sweep_jobs;
@@ -3718,6 +3755,28 @@ static sk_gc_pool_t g_gc_pool = {
     .steal = {.mu = PTHREAD_MUTEX_INITIALIZER},
 };
 
+static uint32_t sk_gc_pool_cpu_count(void) {
+  uint32_t c = __atomic_load_n(&g_gc_pool.cpu_count, __ATOMIC_RELAXED);
+  if (c == 0) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    c = (n > 0 && n <= 1024) ? (uint32_t)n : 1U;
+    __atomic_store_n(&g_gc_pool.cpu_count, c, __ATOMIC_RELAXED);
+  }
+  return c;
+}
+
+static uint32_t sk_gc_pool_compute_phase_spin(uint32_t nt) {
+  uint32_t cpus = sk_gc_pool_cpu_count();
+  // Only busy-spin when spare cores exist; at or above hardware concurrency
+  // spinning risks preempting active peers or the main thread.
+  return (nt < cpus) ? SK_GC_POOL_PHASE_SPIN_ITERS : 0U;
+}
+
+static uint32_t sk_gc_pool_compute_steal_spin(uint32_t nt) {
+  uint32_t cpus = sk_gc_pool_cpu_count();
+  return (nt < cpus) ? 256U : 0U;
+}
+
 static void* sk_gc_pool_worker_main(void* arg) {
   uint32_t id = (uint32_t)(uintptr_t)arg;
   sk_gc_mark_stack_t mark_stack = {NULL, 0, 0};
@@ -3725,17 +3784,23 @@ static void* sk_gc_pool_worker_main(void* arg) {
   pthread_mutex_lock(&g_gc_pool.mu);
   uint64_t seen_gen = g_gc_pool.worker_init_gen[id];
   for (;;) {
-    while (!g_gc_pool.shutting_down && g_gc_pool.generation == seen_gen) {
-      g_gc_pool.parked_workers++;
+    uint64_t meta = 0;
+    for (;;) {
+      __atomic_fetch_add(&g_gc_pool.atomic_parked, 1U, __ATOMIC_SEQ_CST);
+      meta = __atomic_load_n(&g_gc_pool.atomic_meta, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&g_gc_pool.atomic_shutdown, __ATOMIC_SEQ_CST) ||
+          (meta >> 16) != seen_gen) {
+        __atomic_fetch_sub(&g_gc_pool.atomic_parked, 1U, __ATOMIC_RELAXED);
+        break;
+      }
       pthread_cond_wait(&g_gc_pool.work_cv, &g_gc_pool.mu);
-      g_gc_pool.parked_workers--;
+      __atomic_fetch_sub(&g_gc_pool.atomic_parked, 1U, __ATOMIC_RELAXED);
     }
-    if (g_gc_pool.shutting_down) {
-      pthread_mutex_unlock(&g_gc_pool.mu);
+    int stop = __atomic_load_n(&g_gc_pool.atomic_shutdown, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+    if (stop) {
       break;
     }
-    uint64_t meta = __atomic_load_n(&g_gc_pool.atomic_meta, __ATOMIC_ACQUIRE);
-    pthread_mutex_unlock(&g_gc_pool.mu);
 
     for (;;) {
       seen_gen = meta >> 16;
@@ -3745,6 +3810,8 @@ static void* sk_gc_pool_worker_main(void* arg) {
       }
       sk_gc_pool_task_kind_t kind =
           (sk_gc_pool_task_kind_t)((meta >> 8) & 0xFFU);
+      uint32_t spin_limit =
+          __atomic_load_n(&g_gc_pool.phase_spin_iters, __ATOMIC_RELAXED);
       if (kind == SK_GC_POOL_TASK_CLEAR) {
         sk_gc_par_clear_run(&g_gc_pool.sweep_jobs[id]);
       } else if (kind == SK_GC_POOL_TASK_MARK) {
@@ -3756,22 +3823,27 @@ static void* sk_gc_pool_worker_main(void* arg) {
         sk_gc_par_sweep_run(&g_gc_pool.sweep_jobs[id]);
       }
 
-      // Decrement remaining lock-free; only the last worker signals done_cv.
+      // Decrement remaining lock-free; only lock/signal done_cv if main parked.
       if (__atomic_sub_fetch(&g_gc_pool.atomic_remaining, 1U,
-                             __ATOMIC_ACQ_REL) == 0) {
-        pthread_mutex_lock(&g_gc_pool.mu);
-        pthread_cond_signal(&g_gc_pool.done_cv);
-        pthread_mutex_unlock(&g_gc_pool.mu);
+                             __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&g_gc_pool.atomic_main_waiting, __ATOMIC_SEQ_CST) !=
+            0) {
+          pthread_mutex_lock(&g_gc_pool.mu);
+          pthread_cond_signal(&g_gc_pool.done_cv);
+          pthread_mutex_unlock(&g_gc_pool.mu);
+        }
       }
 
-      // Between Clear -> Mark -> Sweep, spin briefly watching atomic_meta so
-      // back-to-back phases dispatch directly without mutex/futex traffic
-      // while keeping 0% CPU usage between GC pauses (after Sweep).
-      if (kind != SK_GC_POOL_TASK_CLEAR && kind != SK_GC_POOL_TASK_MARK) {
+      // Between Mark -> Sweep (separated only by <1 us vtable merging), spin
+      // briefly (when not oversubscribed) watching atomic_meta so Sweep
+      // dispatches directly without mutex/futex traffic. After Clear (followed
+      // by serial root scanning + BFS) and after Sweep (between GC pauses),
+      // park immediately so workers never starve the main thread or burn CPU.
+      if (kind != SK_GC_POOL_TASK_MARK || spin_limit == 0) {
         break;
       }
       int got_next = 0;
-      for (uint32_t s = 0; s < SK_GC_POOL_PHASE_SPIN_ITERS; s++) {
+      for (uint32_t s = 0; s < spin_limit; s++) {
         meta = __atomic_load_n(&g_gc_pool.atomic_meta, __ATOMIC_ACQUIRE);
         if ((meta >> 16) != seen_gen) {
           got_next = 1;
@@ -3793,17 +3865,22 @@ static void* sk_gc_pool_worker_main(void* arg) {
   return NULL;
 }
 
-static void sk_gc_pool_wait_done(void) {
-  for (uint32_t s = 0; s < SK_GC_POOL_PHASE_SPIN_ITERS; s++) {
+static void sk_gc_pool_wait_done(uint32_t spin_limit) {
+  for (uint32_t s = 0; s < spin_limit; s++) {
     if (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_ACQUIRE) == 0) {
       return;
     }
     sk_gc_cpu_relax();
   }
+  if (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_ACQUIRE) == 0) {
+    return;
+  }
   pthread_mutex_lock(&g_gc_pool.mu);
-  while (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_ACQUIRE) > 0) {
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 1U, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_SEQ_CST) > 0) {
     pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
   }
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 0U, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_gc_pool.mu);
 }
 
@@ -3824,10 +3901,12 @@ static void sk_gc_pool_atfork_child(void) {
   (void)pthread_cond_init(&g_gc_pool.work_cv, NULL);
   (void)pthread_cond_init(&g_gc_pool.done_cv, NULL);
   g_gc_pool.worker_count = 0;
-  g_gc_pool.parked_workers = 0;
+  g_gc_pool.phase_spin_iters = 0;
   g_gc_pool.generation = 0;
   __atomic_store_n(&g_gc_pool.atomic_meta, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_gc_pool.atomic_remaining, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_parked, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_gc_pool.atomic_shutdown, 0, __ATOMIC_RELAXED);
   g_gc_pool.mark_jobs = NULL;
   g_gc_pool.sweep_jobs = NULL;
@@ -3836,7 +3915,9 @@ static void sk_gc_pool_atfork_child(void) {
   (void)pthread_mutex_init(&g_gc_pool.steal.mu, NULL);
   g_gc_pool.steal.head = NULL;
   g_gc_pool.steal.total_workers = 0;
+  g_gc_pool.steal.spin_iters = 0;
   __atomic_store_n(&g_gc_pool.steal.state, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.steal.deep_seen, 0U, __ATOMIC_RELAXED);
   (void)pthread_mutex_init(&g_gc_pool.dispatch_mu, NULL);
 }
 
@@ -3849,7 +3930,7 @@ static void sk_gc_pool_shutdown(void) {
   pthread_mutex_lock(&g_gc_pool.mu);
   g_gc_pool.atexit_done = 1;
   g_gc_pool.shutting_down = 1;
-  __atomic_store_n(&g_gc_pool.atomic_shutdown, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_gc_pool.atomic_shutdown, 1, __ATOMIC_SEQ_CST);
   uint32_t n = g_gc_pool.worker_count;
   if (n > 0) {
     pthread_cond_broadcast(&g_gc_pool.work_cv);
@@ -3927,9 +4008,7 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
     return;
   }
 
-  pthread_mutex_lock(&g_gc_pool.mu);
   if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
-    pthread_mutex_unlock(&g_gc_pool.mu);
     pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
     sk_gc_mark_stack_t local = {NULL, 0, 0};
     sk_gc_par_mark_run(&jobs[0], &local);
@@ -3937,14 +4016,28 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
     return;
   }
 
-  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  uint32_t needed = nt - 1;
+  if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
+  uint32_t run_workers = g_gc_pool.worker_count;
+  if (run_workers < needed) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    run_workers = sk_gc_pool_ensure_workers_locked(needed);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  } else {
+    run_workers = needed;
+  }
+
+  uint32_t phase_spin = sk_gc_pool_compute_phase_spin(1 + run_workers);
   if (run_workers > 0) {
     g_gc_pool.steal.total_workers = 1 + run_workers;
+    g_gc_pool.steal.spin_iters = sk_gc_pool_compute_steal_spin(1 + run_workers);
+    __atomic_store_n(&g_gc_pool.steal.deep_seen, 0U, __ATOMIC_RELAXED);
     __atomic_store_n(&g_gc_pool.steal.state, (uint64_t)(1 + run_workers),
                      __ATOMIC_RELEASE);
     for (uint32_t t = 0; t <= run_workers; t++) {
       jobs[t].steal = &g_gc_pool.steal;
     }
+    __atomic_store_n(&g_gc_pool.phase_spin_iters, phase_spin, __ATOMIC_RELAXED);
     g_gc_pool.mark_jobs = &jobs[1];
     g_gc_pool.sweep_jobs = NULL;
     g_gc_pool.generation++;
@@ -3953,12 +4046,13 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
                     (uint64_t)run_workers;
     __atomic_store_n(&g_gc_pool.atomic_remaining, run_workers,
                      __ATOMIC_RELAXED);
-    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_RELEASE);
-    if (g_gc_pool.parked_workers > 0) {
+    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_gc_pool.atomic_parked, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&g_gc_pool.mu);
       pthread_cond_broadcast(&g_gc_pool.work_cv);
+      pthread_mutex_unlock(&g_gc_pool.mu);
     }
   }
-  pthread_mutex_unlock(&g_gc_pool.mu);
 
   sk_gc_par_mark_run(&jobs[0], &g_gc_pool.main_mark_stack);
   if (g_gc_pool.main_mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
@@ -3966,7 +4060,7 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
   }
 
   if (run_workers > 0) {
-    sk_gc_pool_wait_done();
+    sk_gc_pool_wait_done(phase_spin);
     g_gc_pool.mark_jobs = NULL;
   }
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
@@ -3991,9 +4085,7 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
     return;
   }
 
-  pthread_mutex_lock(&g_gc_pool.mu);
   if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
-    pthread_mutex_unlock(&g_gc_pool.mu);
     pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
     for (uint32_t t = 0; t < nt; t++) {
       run_fn(&jobs[t]);
@@ -4001,8 +4093,20 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
     return;
   }
 
-  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  uint32_t needed = nt - 1;
+  if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
+  uint32_t run_workers = g_gc_pool.worker_count;
+  if (run_workers < needed) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    run_workers = sk_gc_pool_ensure_workers_locked(needed);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  } else {
+    run_workers = needed;
+  }
+
+  uint32_t phase_spin = sk_gc_pool_compute_phase_spin(1 + run_workers);
   if (run_workers > 0) {
+    __atomic_store_n(&g_gc_pool.phase_spin_iters, phase_spin, __ATOMIC_RELAXED);
     g_gc_pool.mark_jobs = NULL;
     g_gc_pool.sweep_jobs = &jobs[1];
     g_gc_pool.generation++;
@@ -4010,12 +4114,13 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
                     (uint64_t)run_workers;
     __atomic_store_n(&g_gc_pool.atomic_remaining, run_workers,
                      __ATOMIC_RELAXED);
-    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_RELEASE);
-    if (g_gc_pool.parked_workers > 0) {
+    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_gc_pool.atomic_parked, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&g_gc_pool.mu);
       pthread_cond_broadcast(&g_gc_pool.work_cv);
+      pthread_mutex_unlock(&g_gc_pool.mu);
     }
   }
-  pthread_mutex_unlock(&g_gc_pool.mu);
 
   run_fn(&jobs[0]);
   for (uint32_t t = run_workers + 1; t < nt; t++) {
@@ -4023,7 +4128,7 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
   }
 
   if (run_workers > 0) {
-    sk_gc_pool_wait_done();
+    sk_gc_pool_wait_done(phase_spin);
     g_gc_pool.sweep_jobs = NULL;
   }
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
