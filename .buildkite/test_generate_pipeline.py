@@ -216,16 +216,12 @@ def test_package_steps_and_skargo_override() -> None:
     assert "--jobs 16 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
 
-    for pkg_dir, pkg_name in (
-        ("skiplang/prelude", "prelude"),
-        ("skiplang/filin", "filin"),
-    ):
-        step = gp.build_pkg_step(
-            pkg_dir, pkg_name, "tests", candidate=True, image=img
-        )
-        assert step["agents"]["resource_class"] == "cpu-8x32gi"
-        assert step["env"]["SKIP_CAPACITY"] == "6G"
-        assert "--jobs 8 --junit-dir test-results" in step["command"]
+    prelude = gp.build_pkg_step(
+        "skiplang/prelude", "prelude", "tests", candidate=True, image=img
+    )
+    assert prelude["agents"]["resource_class"] == "cpu-8x32gi"
+    assert prelude["env"]["SKIP_CAPACITY"] == "6G"
+    assert "--jobs 8 --junit-dir test-results" in prelude["command"]
 
     for job_name in ("compiler", "compiler-tests", "skdb"):
         st = gp.build_job_step(job_name, candidate=True, image=img)
@@ -238,15 +234,19 @@ def test_package_steps_and_skargo_override() -> None:
     assert wasm["env"]["SKC_COMPILE_WORKERS"] == "8"
     assert wasm["env"]["PLAYWRIGHT_WORKERS"] == "8"
 
-    semver = gp.build_pkg_step(
-        "skiplang/semver", "semver", "tests", candidate=True, image=img
-    )
-    assert semver["agents"]["resource_class"] == "x86-4x8gi"
-    assert semver["env"]["SKIP_CAPACITY"] == "3G"
-    assert semver["depends_on"] == ["stage0"]
-    assert gp.STAGE0_WORKSPACE_ARCHIVE in semver["command"]
-    assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
-    assert "--jobs 4 --junit-dir test-results" in semver["command"]
+    for pkg_dir, pkg_name in (
+        ("skiplang/semver", "semver"),
+        ("skiplang/filin", "filin"),
+    ):
+        step = gp.build_pkg_step(
+            pkg_dir, pkg_name, "tests", candidate=True, image=img
+        )
+        assert step["agents"]["resource_class"] == "x86-4x8gi"
+        assert step["env"]["SKIP_CAPACITY"] == "3G"
+        assert step["depends_on"] == ["stage0"]
+        assert gp.STAGE0_WORKSPACE_ARCHIVE in step["command"]
+        assert gp.CANDIDATE_INSTALL_CMD in step["command"]
+        assert "--jobs 4 --junit-dir test-results" in step["command"]
 
     cc = gp.build_pkg_step(
         "skiplang/cc", "cc", "build", candidate=False, image=img
