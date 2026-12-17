@@ -1127,7 +1127,7 @@ FAKENH
     check "ui_run_bg: refuses without --allow-running when daemon is alive" "1/1" \
         "$rr_rc/$(grep -c 'Bot is running' <<<"$UI_MSG")"
     local rr_nohup_log="$rr_dir/nohup.calls"
-    # shellcheck disable=SC2329 # invoked by ui_run_bg below
+    # shellcheck disable=SC2317,SC2329 # invoked by ui_run_bg below
     nohup() { printf '%s\n' "$*" >>"$rr_nohup_log"; }
     rr_rc=0; ui_run_bg --allow-running "retry-red" retry-red || rr_rc=$?
     wait "$!" 2>/dev/null || true
@@ -1135,7 +1135,7 @@ FAKENH
     check "ui_run_bg: --allow-running queues while daemon is alive" "0/1/1" \
         "$rr_rc/$(grep -c 'Queuing retry-red for running bot' <<<"$UI_MSG")/$(grep -c 'retry-red' "$rr_nohup_log")"
     rr_calls="$rr_dir/ghw.calls"
-    # shellcheck disable=SC2329 # invoked by retry_red_enqueue_for_daemon below
+    # shellcheck disable=SC2317,SC2329 # invoked by retry_red_enqueue_for_daemon below
     ghw() { printf '%s\n' "$*" >>"$rr_calls"; return 0; }
     DRY_RUN=0 retry_red_enqueue_for_daemon "$$" \
         '[{"number":71,"hasQueueLabel":false},{"number":72,"hasQueueLabel":true},{"number":73,"hasQueueLabel":false}]'
