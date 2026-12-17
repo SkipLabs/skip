@@ -15,6 +15,36 @@
 #    all directories.
 set -euo pipefail
 
+SCENARIO="all"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --scenario)
+      if [ "$#" -lt 2 ]; then
+        echo "error: --scenario requires a value (all|core|adv-o0|adv-o2)" >&2
+        exit 2
+      fi
+      SCENARIO="$2"
+      shift 2
+      ;;
+    --scenario=*)
+      SCENARIO="${1#*=}"
+      shift
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$SCENARIO" in
+  all|core|adv-o0|adv-o2) ;;
+  *)
+    echo "error: invalid --scenario '$SCENARIO' (expected all|core|adv-o0|adv-o2)" >&2
+    exit 2
+    ;;
+esac
+
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$script_dir/../../../../.." && pwd)
 SKC=${SKC:-"$repo_root/skiplang/compiler/target/host/release/skc"}
@@ -53,6 +83,7 @@ file_sha256() {
   fi
 }
 
+run_core() {
 cat > "$TMP/b1.sk" <<'EOF'
 const kTag: String = "v1";
 const kNums: Array<Int> = Array[1, 2];
@@ -454,9 +485,10 @@ test "$(grep -c '^RUN_DOWNA:' "$TMP/out_b1_rollback.txt" || true)" -eq 0
 test "$(grep -c '^RUN_B:' "$TMP/out_b1_rollback.txt" || true)" -eq 50
 test "$(grep -c '^RUN_DOWNB:' "$TMP/out_b1_rollback.txt" || true)" -eq 1
 test "$(grep -c '^RUN_V:' "$TMP/out_b1_rollback.txt" || true)" -eq 50
+}
 
 # ---------------------------------------------------------------------------
-# Advanced E2E scenarios (compiled at -O2):
+# Advanced E2E scenarios:
 # 5. Multi-generation upgrade chain (G1 -> G2 -> G3 -> G4 -> rollback G1)
 #    verifying O(|delta|) propagation and bounded state.db / .blobs size.
 # 6. Concurrent multi-process storm (1 holder G1 holding LOCK_SH + 4 parallel
@@ -464,7 +496,7 @@ test "$(grep -c '^RUN_V:' "$TMP/out_b1_rollback.txt" || true)" -eq 50
 # 7. Mutually recursive SCC (`ping <-> pong`) transitive invalidation and
 #    STORAGE_INVARIANT rejection (exit 46, unmutated state.db) on
 #    `CustomKey.compare` code change.
-# 8. Hot-reload immediately after `compactPersistentHeap()`.
+# 8. Hot-reload immediately after `compactPersistentHeap()` (at -O2 ThinLTO).
 # ---------------------------------------------------------------------------
 gen_adv_app() {
   local dst="$1"
@@ -649,127 +681,159 @@ fun main(): void {
 EOF
 }
 
-for g in 1 2 3 4; do
-  gen_adv_app "$TMP/adv_g${g}.sk" "$g" $((g % 2)) 0 0
-done
-gen_adv_app "$TMP/adv_scc.sk" 1 0 7 0
-gen_adv_app "$TMP/adv_badkey.sk" 1 0 7 1
+run_adv_o0() {
+  for g in 1 2 3 4; do
+    gen_adv_app "$TMP/adv_g${g}.sk" "$g" $((g % 2)) 0 0
+  done
+  gen_adv_app "$TMP/adv_scc.sk" 1 0 7 0
+  gen_adv_app "$TMP/adv_badkey.sk" 1 0 7 1
 
-# Compile adv_g1..g4, adv_scc, adv_badkey at -O0 on the shared incremental
-# build.db (fast CI), plus adv_g1_o2 & adv_g2_o2 at -O2 (ThinLTO) for the
-# concurrent storm and post-compaction hot-reload scenarios.
-for name in adv_g1 adv_g2 adv_g3 adv_g4 adv_scc adv_badkey; do
-  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/${name}" "$TMP/${name}.sk" --data "$TMP/build.db"
-done
-"$SKC" --no-std -L "$TMP" -l std -O2 -o "$TMP/adv_g1_o2" "$TMP/adv_g1.sk" --init "$TMP/build_adv_o2.db"
-"$SKC" --no-std -L "$TMP" -l std -O2 -o "$TMP/adv_g2_o2" "$TMP/adv_g2.sk" --data "$TMP/build_adv_o2.db"
+  # Reuse core's incremental build.db when running `all`; otherwise initialize
+  # a fresh build DB for this standalone scenario.
+  local build_db="$TMP/build_adv_o0.db"
+  local first_flag="--init"
+  if [ -f "$TMP/build.db" ]; then
+    build_db="$TMP/build.db"
+    first_flag="--data"
+  fi
 
-# Scenario 5: Multi-generation chain G1 -> G2 -> G3 -> G4 -> rollback G1
-"$TMP/adv_g1" --init "$TMP/adv_chain.db" > "$TMP/adv_out1.txt"
-grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=RESET FDA=RESET FB=RESET FDB=RESET VA0=11 VB7=1140$" "$TMP/adv_out1.txt"
-CHAIN_BLOBS_INIT=$(wc -c < "$TMP/adv_chain.db.blobs")
+  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_g1" "$TMP/adv_g1.sk" "$first_flag" "$build_db"
+  for name in adv_g2 adv_g3 adv_g4 adv_scc adv_badkey; do
+    "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/${name}" "$TMP/${name}.sk" --data "$build_db"
+  done
 
-for g in 2 3 4; do
-  "$TMP/adv_g${g}" --data "$TMP/adv_chain.db" > "$TMP/adv_out${g}.txt"
-  expected_vb7=$(( (7 + 7 + g * 100) * 10 ))
-  grep -q "^ADV GEN=${g} TAG=gen_${g} EXTRA=extra_${g} ARR0=${g} FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=${expected_vb7}$" "$TMP/adv_out${g}.txt"
-  test "$(grep -c '^RUN_A$' "$TMP/adv_out${g}.txt" || true)" -eq 0
-  test "$(grep -c '^RUN_DA$' "$TMP/adv_out${g}.txt" || true)" -eq 0
-  test "$(grep -c '^RUN_B$' "$TMP/adv_out${g}.txt" || true)" -eq 50
-  test "$(grep -c '^RUN_DB$' "$TMP/adv_out${g}.txt" || true)" -eq 1
-done
+  # Scenario 5: Multi-generation chain G1 -> G2 -> G3 -> G4 -> rollback G1
+  "$TMP/adv_g1" --init "$TMP/adv_chain.db" > "$TMP/adv_out1.txt"
+  grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=RESET FDA=RESET FB=RESET FDB=RESET VA0=11 VB7=1140$" "$TMP/adv_out1.txt"
+  CHAIN_BLOBS_INIT=$(wc -c < "$TMP/adv_chain.db.blobs")
 
-"$TMP/adv_g1" --data "$TMP/adv_chain.db" > "$TMP/adv_out_rb.txt"
-grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=1140$" "$TMP/adv_out_rb.txt"
-test "$(grep -c '^RUN_A$' "$TMP/adv_out_rb.txt" || true)" -eq 0
-test "$(grep -c '^RUN_DA$' "$TMP/adv_out_rb.txt" || true)" -eq 0
-test "$(grep -c '^RUN_B$' "$TMP/adv_out_rb.txt" || true)" -eq 50
-test "$(grep -c '^RUN_DB$' "$TMP/adv_out_rb.txt" || true)" -eq 1
-CHAIN_BLOBS_AFTER=$(wc -c < "$TMP/adv_chain.db.blobs")
-test "$CHAIN_BLOBS_AFTER" -le $((CHAIN_BLOBS_INIT + 65536))
+  for g in 2 3 4; do
+    "$TMP/adv_g${g}" --data "$TMP/adv_chain.db" > "$TMP/adv_out${g}.txt"
+    expected_vb7=$(( (7 + 7 + g * 100) * 10 ))
+    grep -q "^ADV GEN=${g} TAG=gen_${g} EXTRA=extra_${g} ARR0=${g} FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=${expected_vb7}$" "$TMP/adv_out${g}.txt"
+    test "$(grep -c '^RUN_A$' "$TMP/adv_out${g}.txt" || true)" -eq 0
+    test "$(grep -c '^RUN_DA$' "$TMP/adv_out${g}.txt" || true)" -eq 0
+    test "$(grep -c '^RUN_B$' "$TMP/adv_out${g}.txt" || true)" -eq 50
+    test "$(grep -c '^RUN_DB$' "$TMP/adv_out${g}.txt" || true)" -eq 1
+  done
 
-# Scenario 6 (-O0): Concurrent multi-process storm:
-# - While holder G1 holds LOCK_SH, G2 (which introduces a modified closure
-#   requiring a type-registry append) must be rejected cleanly with exit 46 so
-#   G1 is never exposed to sentinel traps (P5.1).
-# - Four parallel cross-binary variants with identical type/closure catalogs
-#   but genuinely divergent named constants (`kGenTag`, `kGenArr`) run
-#   concurrently with holder G1, followed by an exclusive G2 reload after G1
-#   exits.
-sed 's/"gen_1"/"div_A"/; s/Array\[1, 2, 3\]/Array[11, 2, 3]/' \
-  "$TMP/adv_g1.sk" > "$TMP/adv_divA.sk"
-sed 's/"gen_1"/"div_B"/; s/Array\[1, 2, 3\]/Array[22, 2, 3]/' \
-  "$TMP/adv_g1.sk" > "$TMP/adv_divB.sk"
-"$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divA" "$TMP/adv_divA.sk" --data "$TMP/build.db"
-"$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divB" "$TMP/adv_divB.sk" --data "$TMP/build.db"
+  "$TMP/adv_g1" --data "$TMP/adv_chain.db" > "$TMP/adv_out_rb.txt"
+  grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=1140$" "$TMP/adv_out_rb.txt"
+  test "$(grep -c '^RUN_A$' "$TMP/adv_out_rb.txt" || true)" -eq 0
+  test "$(grep -c '^RUN_DA$' "$TMP/adv_out_rb.txt" || true)" -eq 0
+  test "$(grep -c '^RUN_B$' "$TMP/adv_out_rb.txt" || true)" -eq 50
+  test "$(grep -c '^RUN_DB$' "$TMP/adv_out_rb.txt" || true)" -eq 1
+  CHAIN_BLOBS_AFTER=$(wc -c < "$TMP/adv_chain.db.blobs")
+  test "$CHAIN_BLOBS_AFTER" -le $((CHAIN_BLOBS_INIT + 65536))
 
-"$TMP/adv_g1" --init "$TMP/adv_conc.db" > /dev/null
-READY="$TMP/adv_holder.ready"
-READY_FILE="$READY" "$TMP/adv_g1" --data "$TMP/adv_conc.db" --hold > "$TMP/adv_holder.out" &
-HOLDER_PID=$!
-for _ in $(seq 1 100); do
-  [ -f "$READY" ] && break
-  sleep 0.05
-done
-test -f "$READY"
+  # Scenario 6 (-O0): Concurrent multi-process storm:
+  # - While holder G1 holds LOCK_SH, G2 (which introduces a modified closure
+  #   requiring a type-registry append) must be rejected cleanly with exit 46 so
+  #   G1 is never exposed to sentinel traps (P5.1).
+  # - Four parallel cross-binary variants with identical type/closure catalogs
+  #   but genuinely divergent named constants (`kGenTag`, `kGenArr`) run
+  #   concurrently with holder G1, followed by an exclusive G2 reload after G1
+  #   exits.
+  sed 's/"gen_1"/"div_A"/; s/Array\[1, 2, 3\]/Array[11, 2, 3]/' \
+    "$TMP/adv_g1.sk" > "$TMP/adv_divA.sk"
+  sed 's/"gen_1"/"div_B"/; s/Array\[1, 2, 3\]/Array[22, 2, 3]/' \
+    "$TMP/adv_g1.sk" > "$TMP/adv_divB.sk"
+  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divA" "$TMP/adv_divA.sk" --data "$build_db"
+  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divB" "$TMP/adv_divB.sk" --data "$build_db"
 
-set +e
-"$TMP/adv_g2" --data "$TMP/adv_conc.db" 2> "$TMP/adv_conc_reject.err"
-CONC_G2_RC=$?
-set -e
-test "$CONC_G2_RC" -eq 46
-grep -q "LOCK_SH" "$TMP/adv_conc_reject.err"
+  "$TMP/adv_g1" --init "$TMP/adv_conc.db" > /dev/null
+  READY="$TMP/adv_holder.ready"
+  READY_FILE="$READY" "$TMP/adv_g1" --data "$TMP/adv_conc.db" --hold > "$TMP/adv_holder.out" &
+  HOLDER_PID=$!
+  for _ in $(seq 1 100); do
+    [ -f "$READY" ] && break
+    sleep 0.05
+  done
+  test -f "$READY"
 
-CONC_PIDS=()
-"$TMP/adv_divA" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_1.out" &
-CONC_PIDS+=($!)
-"$TMP/adv_divB" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_2.out" &
-CONC_PIDS+=($!)
-"$TMP/adv_divA" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_3.out" &
-CONC_PIDS+=($!)
-"$TMP/adv_divB" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_4.out" &
-CONC_PIDS+=($!)
-for idx in 1 2 3 4; do
-  wait "${CONC_PIDS[$((idx - 1))]}"
-  test "$(grep -c '^RUN_A$' "$TMP/adv_conc_${idx}.out" || true)" -eq 0
-  test "$(grep -c '^RUN_DB$' "$TMP/adv_conc_${idx}.out" || true)" -eq 0
-done
-CONC_PIDS=()
-grep -q "^ADV GEN=1 TAG=div_A EXTRA=extra_1 ARR0=11 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_1.out"
-grep -q "^ADV GEN=1 TAG=div_B EXTRA=extra_1 ARR0=22 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_2.out"
-grep -q "^ADV GEN=1 TAG=div_A EXTRA=extra_1 ARR0=11 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_3.out"
-grep -q "^ADV GEN=1 TAG=div_B EXTRA=extra_1 ARR0=22 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_4.out"
+  set +e
+  "$TMP/adv_g2" --data "$TMP/adv_conc.db" 2> "$TMP/adv_conc_reject.err"
+  CONC_G2_RC=$?
+  set -e
+  test "$CONC_G2_RC" -eq 46
+  grep -q "LOCK_SH" "$TMP/adv_conc_reject.err"
 
-wait "$HOLDER_PID"
-HOLDER_PID=""
-grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_holder.out"
+  CONC_PIDS=()
+  "$TMP/adv_divA" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_1.out" &
+  CONC_PIDS+=($!)
+  "$TMP/adv_divB" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_2.out" &
+  CONC_PIDS+=($!)
+  "$TMP/adv_divA" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_3.out" &
+  CONC_PIDS+=($!)
+  "$TMP/adv_divB" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_4.out" &
+  CONC_PIDS+=($!)
+  for idx in 1 2 3 4; do
+    wait "${CONC_PIDS[$((idx - 1))]}"
+    test "$(grep -c '^RUN_A$' "$TMP/adv_conc_${idx}.out" || true)" -eq 0
+    test "$(grep -c '^RUN_DB$' "$TMP/adv_conc_${idx}.out" || true)" -eq 0
+  done
+  CONC_PIDS=()
+  grep -q "^ADV GEN=1 TAG=div_A EXTRA=extra_1 ARR0=11 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_1.out"
+  grep -q "^ADV GEN=1 TAG=div_B EXTRA=extra_1 ARR0=22 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_2.out"
+  grep -q "^ADV GEN=1 TAG=div_A EXTRA=extra_1 ARR0=11 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_3.out"
+  grep -q "^ADV GEN=1 TAG=div_B EXTRA=extra_1 ARR0=22 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_conc_4.out"
 
-"$TMP/adv_g2" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_ex.out"
-grep -q "^ADV GEN=2 TAG=gen_2 EXTRA=extra_2 ARR0=2 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=2140$" "$TMP/adv_conc_ex.out"
+  wait "$HOLDER_PID"
+  HOLDER_PID=""
+  grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:0 FDB=DELTA:0 VA0=11 VB7=1140$" "$TMP/adv_holder.out"
 
-# Scenario 7: Mutual SCC (`pong`) invalidation + Key.compare STORAGE_INVARIANT rejection
-"$TMP/adv_g1" --init "$TMP/adv_scc.db" > /dev/null
-"$TMP/adv_scc" --data "$TMP/adv_scc.db" > "$TMP/adv_scc.out"
-grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:50 FDB=DELTA:50 VA0=11 VB7=1210$" "$TMP/adv_scc.out"
-test "$(grep -c '^RUN_A$' "$TMP/adv_scc.out" || true)" -eq 0
-test "$(grep -c '^RUN_DB$' "$TMP/adv_scc.out" || true)" -eq 50
+  "$TMP/adv_g2" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_ex.out"
+  grep -q "^ADV GEN=2 TAG=gen_2 EXTRA=extra_2 ARR0=2 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=2140$" "$TMP/adv_conc_ex.out"
 
-SCC_DB_SHA=$(file_sha256 "$TMP/adv_scc.db")
-SCC_BLOBS_SHA=$(file_sha256 "$TMP/adv_scc.db.blobs")
-set +e
-"$TMP/adv_badkey" --data "$TMP/adv_scc.db" 2> "$TMP/adv_badkey.err"
-BADKEY_RC=$?
-set -e
-test "$BADKEY_RC" -eq 46
-grep -q "storage-invariant" "$TMP/adv_badkey.err"
-test "$(file_sha256 "$TMP/adv_scc.db")" = "$SCC_DB_SHA"
-test "$(file_sha256 "$TMP/adv_scc.db.blobs")" = "$SCC_BLOBS_SHA"
+  # Scenario 7: Mutual SCC (`pong`) invalidation + Key.compare STORAGE_INVARIANT rejection
+  "$TMP/adv_g1" --init "$TMP/adv_scc.db" > /dev/null
+  "$TMP/adv_scc" --data "$TMP/adv_scc.db" > "$TMP/adv_scc.out"
+  grep -q "^ADV GEN=1 TAG=gen_1 EXTRA=extra_1 ARR0=1 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:50 FDB=DELTA:50 VA0=11 VB7=1210$" "$TMP/adv_scc.out"
+  test "$(grep -c '^RUN_A$' "$TMP/adv_scc.out" || true)" -eq 0
+  test "$(grep -c '^RUN_DB$' "$TMP/adv_scc.out" || true)" -eq 50
 
-# Scenario 8 (-O2): Hot-reload immediately after persistent compaction
-"$TMP/adv_g1_o2" --init "$TMP/adv_compact.db" --compact > "$TMP/adv_compact1.out"
-"$TMP/adv_g2_o2" --data "$TMP/adv_compact.db" > "$TMP/adv_compact2.out"
-grep -q "^ADV GEN=2 TAG=gen_2 EXTRA=extra_2 ARR0=2 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=2011 VB7=12140$" "$TMP/adv_compact2.out"
-test "$(grep -c '^RUN_A$' "$TMP/adv_compact2.out" || true)" -eq 0
-test "$(grep -c '^RUN_DB$' "$TMP/adv_compact2.out" || true)" -eq 1
+  SCC_DB_SHA=$(file_sha256 "$TMP/adv_scc.db")
+  SCC_BLOBS_SHA=$(file_sha256 "$TMP/adv_scc.db.blobs")
+  set +e
+  "$TMP/adv_badkey" --data "$TMP/adv_scc.db" 2> "$TMP/adv_badkey.err"
+  BADKEY_RC=$?
+  set -e
+  test "$BADKEY_RC" -eq 46
+  grep -q "storage-invariant" "$TMP/adv_badkey.err"
+  test "$(file_sha256 "$TMP/adv_scc.db")" = "$SCC_DB_SHA"
+  test "$(file_sha256 "$TMP/adv_scc.db.blobs")" = "$SCC_BLOBS_SHA"
+}
+
+run_adv_o2() {
+  gen_adv_app "$TMP/adv_g1.sk" 1 1 0 0
+  gen_adv_app "$TMP/adv_g2.sk" 2 0 0 0
+
+  # Scenario 8 (-O2 ThinLTO): Hot-reload immediately after persistent compaction
+  "$SKC" --no-std -L "$TMP" -l std -O2 -o "$TMP/adv_g1_o2" "$TMP/adv_g1.sk" --init "$TMP/build_adv_o2.db"
+  "$SKC" --no-std -L "$TMP" -l std -O2 -o "$TMP/adv_g2_o2" "$TMP/adv_g2.sk" --data "$TMP/build_adv_o2.db"
+
+  "$TMP/adv_g1_o2" --init "$TMP/adv_compact.db" --compact > "$TMP/adv_compact1.out"
+  "$TMP/adv_g2_o2" --data "$TMP/adv_compact.db" > "$TMP/adv_compact2.out"
+  grep -q "^ADV GEN=2 TAG=gen_2 EXTRA=extra_2 ARR0=2 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=2011 VB7=12140$" "$TMP/adv_compact2.out"
+  test "$(grep -c '^RUN_A$' "$TMP/adv_compact2.out" || true)" -eq 0
+  test "$(grep -c '^RUN_DB$' "$TMP/adv_compact2.out" || true)" -eq 1
+}
+
+case "$SCENARIO" in
+  all)
+    run_core
+    run_adv_o0
+    run_adv_o2
+    ;;
+  core)
+    run_core
+    ;;
+  adv-o0)
+    run_adv_o0
+    ;;
+  adv-o2)
+    run_adv_o2
+    ;;
+esac
 
 echo "state-db hot reload E2E: OK"

@@ -16,7 +16,7 @@ python3 tools/incremental_profile.py run \
   --root /tmp/skc-backend-checks \
   --label "regressions-${node_index}" \
   --disk-gib 40 --reserve-gib 8 --rss-gib 14 --timeout 2400 \
-  -- python3 tools/run_backend_tests.py --jobs 12 \
+  -- python3 tools/run_backend_tests.py --jobs 16 \
   --shard "${node_index}/${node_total}" \
   --compiler stage1/bin/skc \
   --sysroot stage1/target/host/release/deps \
