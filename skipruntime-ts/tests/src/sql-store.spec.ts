@@ -178,9 +178,12 @@ describe("@skip-adapter/sql dialect & unit tests", () => {
             rows: [{ ENTRY: JSON.stringify(["k1", [42]]) }],
           });
         }
-        if (sql.startsWith("SELECT tx_id FROM")) {
+        if (sql.startsWith("SELECT tx_id, entries FROM")) {
           return Promise.resolve({
-            rows: [{ TX_ID: "tx-ora-1" }],
+            rows: [
+              { TX_ID: "tx-ora-1", ENTRIES: '[["k1",[1]]]' },
+              { TX_ID: "tx-ora-done", ENTRIES: "COMMITTED" },
+            ],
           });
         }
         return Promise.resolve({ rows: [] });
@@ -256,6 +259,83 @@ describe("@skip-adapter/sql on-disk node:sqlite tests", () => {
     } finally {
       db2.close();
     }
+  });
+
+  it("rejects late prepare after abort/commit and commit after abort in SqlTwoPhaseStore", async () => {
+    const db = await openSqlite(":memory:");
+    try {
+      const store = new SqlTwoPhaseStore(fromNodeSqlite(db), {
+        tableName: "finalized_orders",
+      });
+      // Abort before prepare (e.g. timed-out prepare) must block a delayed prepare.
+      await store.abort("tx-late");
+      let latePrepErr: unknown = null;
+      try {
+        await store.prepare("tx-late", [["k", [1]]]);
+      } catch (ex: unknown) {
+        latePrepErr = ex;
+      }
+      expect(latePrepErr).to.be.instanceOf(SkipPersistenceError);
+      expect(await store.listPrepared()).to.deep.equal([]);
+
+      // Commit after abort must fail with SkipPersistenceError.
+      let commitAbortedErr: unknown = null;
+      try {
+        await store.commit("tx-late");
+      } catch (ex: unknown) {
+        commitAbortedErr = ex;
+      }
+      expect(commitAbortedErr).to.be.instanceOf(SkipPersistenceError);
+
+      // Commit tx-1, overwrite with tx-2, then re-preparing tx-1 must fail (no resurrection).
+      await store.prepare("tx-1", [["k", [1]]]);
+      await store.commit("tx-1");
+      await store.prepare("tx-2", [["k", [2]]]);
+      await store.commit("tx-2");
+      let resurrErr: unknown = null;
+      try {
+        await store.prepare("tx-1", [["k", [1]]]);
+      } catch (ex: unknown) {
+        resurrErr = ex;
+      }
+      expect(resurrErr).to.be.instanceOf(SkipPersistenceError);
+      expect(await store.load()).to.deep.equal([["k", [2]]]);
+      expect(await store.listPrepared()).to.deep.equal([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("validates dialect primary-key size limits in prepare() and save() for MySQL and Oracle", async () => {
+    const noopExec = (dialect: SqlDialect): SqlExecutor => ({
+      dialect,
+      query: () => Promise.resolve([]),
+      execute: () => Promise.resolve(),
+      transaction: (fn) => fn(noopExec(dialect)),
+    });
+    const mysqlStore = new SqlTwoPhaseStore(noopExec(mysqlDialect), {
+      tableName: "mysql_items",
+      autoCreateTables: false,
+    });
+    let mysqlErr: unknown = null;
+    try {
+      await mysqlStore.prepare("tx-mysql", [["k".repeat(600), [1]]]);
+    } catch (ex: unknown) {
+      mysqlErr = ex;
+    }
+    expect(mysqlErr).to.be.instanceOf(SkipPersistenceError);
+
+    const oracleStore = new SqlStore(noopExec(oracleDialect), {
+      tableName: "oracle_items",
+      autoCreateTables: false,
+    });
+    let oracleErr: unknown = null;
+    try {
+      await oracleStore.save([["k".repeat(4100), [1]]]);
+    } catch (ex: unknown) {
+      oracleErr = ex;
+    }
+    expect(oracleErr).to.be.instanceOf(SkipPersistenceError);
   });
 
   it("handles SqlTwoPhaseStore prepare/commit/abort idempotently across SQLite reopen", async () => {
