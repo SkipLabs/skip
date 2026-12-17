@@ -313,6 +313,65 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
 
+    def test_skargo_no_link_and_no_thinlto_probes(self):
+        stage0_bin = self.root / "stage0/bin"
+        stage0_bin.mkdir(parents=True)
+        log = self.root / "skargo.log"
+
+        def write_stubs(*, supports_no_link, supports_no_thinlto):
+            skc_help = "--thinlto" if supports_no_thinlto else "--release"
+            skargo_help = (
+                "--link  Link final binaries (use --no-link)"
+                if supports_no_link
+                else "--one-shot"
+            )
+            skc_stub = stage0_bin / "skc"
+            skc_stub.write_text(f"#!/bin/sh\necho '{skc_help}'\n")
+            skc_stub.chmod(0o755)
+            skargo_stub = stage0_bin / "skargo"
+            skargo_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "$2" = "--help" ]; then\n'
+                f"  echo '{skargo_help}'\n"
+                "  exit 0\n"
+                "fi\n"
+                f'printf "%s\\n" "$*" > "{log}"\n'
+            )
+            skargo_stub.chmod(0o755)
+
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertIn("--no-link", args)
+        self.assertIn("--no-thinlto", args)
+
+        # Older stage0 without either flag omits both cleanly.
+        write_stubs(supports_no_link=False, supports_no_thinlto=False)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
+
+        # Default (flags = 0) never passes either even when stubs support them.
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make("STAGE_DEPS=0", "stage1/bin/skc")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
+
     def test_selective_promote_bins(self):
         result = self.make(
             "STAGE_DEPS=0", "PROMOTE_BINS=skc", "promote", "STAGE=1"
