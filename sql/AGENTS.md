@@ -27,7 +27,7 @@ SKDB: reactive SQL database implemented in Skiplang (`src/`), compiled to native
 ## Gotchas
 
 - **Test-only CI narrowing**: changes confined to `sql/test/`, `sql/tpch/`, `sql/test_*.{sh,sql}`, `sql/unit.sql`, `sql/unit_tests.sh`, or `sql/init_test_privacy.sql` trigger only the `skdb` job in CI (not `skdb-wasm` or dependents).
-- **`skdb` binary cache in CI**: `skdb` and `skdb-wasm` cache `sql/target/host/release/skdb` via `bin/ci_skdb_bin_cache.sh`; test-script or TS-only PRs skip the multi-minute release compile.
+- **`skdb` binary caches in CI**: `skdb` and `skdb-wasm` cache `sql/target/host/release/skdb` via `bin/ci_skdb_bin_cache.sh`, and `skdb-wasm` caches `sql/ts/dist/src/libskdb.wasm` via `bin/ci_skdb_wasm_cache.sh`; test-script or TS-only PRs skip the multi-minute release compiles.
 - **Prettier exception**: `*_args.json` test files are excluded in `.prettierignore` (must stay single-line without spaces between braces).
 - **Wasm ABI**: `sql/Skargo.toml` compiles to `wasm32-unknown-unknown` (`cdylib`), so any `@cpp_extern` used by SKDB must match C/Wasm ABI types strictly (see [docs/skip-code-notes.md](../docs/skip-code-notes.md)).
 - **Semver**: bump `version` in `sql/Skargo.toml` in the same PR when changing `sql/` Skip sources.

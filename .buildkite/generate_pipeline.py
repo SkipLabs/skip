@@ -214,7 +214,10 @@ JOBS: dict[str, dict[str, Any]] = {
         "label": ":hammer: compiler (stage1 + runtime regressions)",
         "size": "xlarge",
         "submodules": "bootstrap",
-        "env": {"SKIP_CAPACITY": "12G"},
+        "env": {
+            "SKIP_CAPACITY": "12G",
+            "SKC_COMPILE_WORKERS": "16",
+        },
         "caches": ["stage0"],
         "timeout": 90,
         "produces_workspace": True,
@@ -229,7 +232,10 @@ JOBS: dict[str, dict[str, Any]] = {
         "label": ":test_tube: compiler-tests",
         "size": "xlarge",
         "submodules": "libbacktrace",
-        "env": {"SKIP_CAPACITY": "12G"},
+        "env": {
+            "SKIP_CAPACITY": "12G",
+            "SKC_COMPILE_WORKERS": "16",
+        },
         "depends_on": ["compiler"],
         "consumes_workspace": True,
         "timeout": 60,
@@ -263,7 +269,8 @@ JOBS: dict[str, dict[str, Any]] = {
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKARGO_ONE_SHOT": "1",
-            "SKARGO_JOBS": "8",
+            "SKARGO_JOBS": "16",
+            "SKC_COMPILE_WORKERS": "16",
             "SKDB_DIFF_JOBS": "16",
         },
         "candidate_toolchain": True,
@@ -278,12 +285,14 @@ JOBS: dict[str, dict[str, Any]] = {
         "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
+            "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
-            "SKARGO_JOBS": "8",
+            "SKARGO_JOBS": "16",
+            "SKC_COMPILE_WORKERS": "16",
             "PLAYWRIGHT_WORKERS": "12",
         },
         "candidate_toolchain": True,
-        "caches": ["skdb-bin", "npm", "playwright"],
+        "caches": ["skdb-bin", "skdb-wasm-bin", "npm", "playwright"],
         "timeout": 30,
         "test_results": True,
         "junit_env": {"PLAYWRIGHT_JUNIT_OUTPUT_NAME": "skdb-wasm.xml"},
@@ -398,9 +407,19 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
         "size": "xlarge",
         "env": {"SKIP_CAPACITY": "12G"},
         "shards": 3,
-        "test_jobs": 14,
+        "test_jobs": 16,
         "candidate_compiler": True,
         "timeout": 30,
+    },
+    "skiplang/prelude": {
+        "size": "large",
+        "env": {"SKIP_CAPACITY": "6G"},
+        "test_jobs": 8,
+    },
+    "skiplang/filin": {
+        "size": "large",
+        "env": {"SKIP_CAPACITY": "6G"},
+        "test_jobs": 8,
     },
 }
 
@@ -695,6 +714,17 @@ def cache_commands(
             [
                 'bin/ci_bk_cache.sh save "$_skdb_bin_key" '
                 "sql/target/host/release/skdb",
+            ],
+        )
+    if cache_name == "skdb-wasm-bin":
+        return (
+            [
+                '_skdb_wasm_key="skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_skdb_wasm_key" .',
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_skdb_wasm_key" '
+                "sql/ts/dist/src/libskdb.wasm",
             ],
         )
     if cache_name == "playwright":

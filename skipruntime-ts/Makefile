@@ -17,6 +17,7 @@ INSTALL_TARGET?=$(if $(filter test-all install-all,$(MAKECMDGOALS)),install-all,
 PARALLEL_J2=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j2)
 PARALLEL_J3=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j3)
 PARALLEL_J4=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j4)
+PARALLEL_J6=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j6)
 
 .PHONY: default
 default: install
@@ -239,14 +240,21 @@ test-error-types: # Best-effort check that we don't throw generic JS errors; pre
 	--exclude-dir examples \
 	--exclude-dir tests
 
-# After `build`, run Mocha unit tests, example TypeScript compilation, and the
-# error-type check concurrently (no shared files or ports), then run the
-# parallelized Wasm and Native example suites.
-.PHONY: test-all
-test-all: build
-	$(MAKE) --no-print-directory $(PARALLEL_J3) run-test run-build-examples test-error-types
+.PHONY: run-all-examples
+run-all-examples:
+	$(MAKE) --no-print-directory run-build-examples
 	$(MAKE) --no-print-directory test-wasm-examples
 	$(MAKE) --no-print-directory test-native-examples
+
+# After `build`, run Mocha unit tests (Postgres 5432 / Kafka 9092), the
+# error-type check, and the example build + Wasm/Native example suites (local
+# ports 3587-3591, 8080-8082, 9998-9999 and examples/db.sqlite) concurrently.
+# The three lanes share no files, ports, or services (same isolation as
+# `test-skipruntime-ts-bun`); `-j6` leaves enough jobserver slots for the
+# parallel example port lanes inside `run-all-examples`.
+.PHONY: test-all
+test-all: build
+	$(MAKE) --no-print-directory $(PARALLEL_J6) run-test test-error-types run-all-examples
 
 regen-%:
 	cd tests/examples && ./$*.sh ../tests/examples/$*.exp.out ../tests/examples/$*.exp.err

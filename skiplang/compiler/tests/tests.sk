@@ -2589,7 +2589,17 @@ fun reactiveInlineCallerGrowthCapTest(): void {
 }
 
 fun reactiveLinkShardingAndSoloPromotionTest(): void {
-  // Pure helper invariants: tiers, root grouping, solo promotion, DWARF source path.
+  // Pure helper invariants: compile-worker parsing, tiers, root grouping,
+  // solo promotion, DWARF source path.
+  T.expectEq(ReactiveLink.parseCompileWorkers(None()), 8);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("")), 8);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("abc")), 8);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("0")), 8);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("-4")), 8);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("1")), 1);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some(" 16 ")), 16);
+  T.expectEq(ReactiveLink.parseCompileWorkers(Some("128")), 64);
+
   T.expectEq(ReactiveLink.chooseShardCount(500000), 1);
   T.expectEq(ReactiveLink.chooseShardCount(2500000), 4);
   T.expectEq(ReactiveLink.chooseShardCount(9000000), 8);

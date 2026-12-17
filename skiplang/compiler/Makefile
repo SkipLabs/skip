@@ -184,34 +184,33 @@ stage0/bin/skfmt: $(call bootstrap_objs,skfmt) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
-# `stageN/bin/skc`, `stageN/lib/libstd.sklib`, and `stageN/bin/skfmt` are
-# serialized in `stageN/target` so they never race on `state.db` (#1581):
-# `libstd.sklib` hits `Fresh` on `std [lib]` (#1985) and exports in <0.2s, then
-# `skfmt` reuses the already-built dependencies. `stageN/bin/skargo` gets its
-# own `stageN/target-skargo` so it runs concurrently with `skc` (finishing in
-# ~45s, well before `skc` peaks near CI's 14 GiB RSS guard). Setting
-# `STAGE_DEPS=0` removes the inter-stage and `skc`->`skfmt` serialization so CI
-# can build `skc` and `skfmt`+`skargo` on separate runners in parallel.
+# `stageN/bin/skc` and `stageN/lib/libstd.sklib` are serialized in
+# `stageN/target` so they never race on `state.db` (#1581): `libstd.sklib`
+# hits `Fresh` on `std [lib]` (#1985) and exports in <0.2s. `stageN/bin/skfmt`
+# and `stageN/bin/skargo` each get their own target dir (`stageN/target-skfmt`,
+# `stageN/target-skargo`) so both build concurrently with `skc` under `-j`
+# (finishing in ~35-50s, well before `skc` peaks near CI's 14 GiB RSS guard),
+# removing ~24s of serial `skfmt` tail from the `make STAGE=1` critical path.
 stage1/bin/skc: $(call stage_dep,0)
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
 stage1/lib/libstd.sklib: $(call stage_dep,0) stage1/bin/skc
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
-stage1/bin/skfmt: $(call stage_dep,0) $(if $(filter 1,$(STAGE_DEPS)),stage1/lib/libstd.sklib)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
+stage1/bin/skfmt: $(call stage_dep,0)
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target-skfmt
 stage1/bin/skargo: $(call stage_dep,0)
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
-# Stage 2 and stage 3 build `skc` and `skfmt` as separate targets (serialized
-# in `stageN/target` through `stageN/lib/libstd.sklib` so they never race on
-# `state.db`, #1581). That keeps `make stage2` / `make stage3` building all
-# four outputs while allowing fixpoint checks (`bin/bump_bootstrap.sh`) to
-# build only `stageN/bin/skc` without paying ~90s of serial `skfmt` build time.
+# Stage 2 and stage 3 build `skc`, `skfmt`, and `skargo` as separate targets
+# with isolated target dirs (`target`, `target-skfmt`, `target-skargo`) so
+# `make stage2` / `make stage3` build all four outputs concurrently without
+# `state.db` races (#1581), while fixpoint checks (`bin/bump_bootstrap.sh`) can
+# build only `stageN/bin/skc`.
 stage2/bin/skc: $(call stage_dep,1)
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
 stage2/lib/libstd.sklib: $(call stage_dep,1) stage2/bin/skc
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
-stage2/bin/skfmt: $(call stage_dep,1) stage2/lib/libstd.sklib
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
+stage2/bin/skfmt: $(call stage_dep,1)
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target-skfmt
 stage2/bin/skargo: $(call stage_dep,1)
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
 
@@ -237,8 +236,8 @@ stage3/bin/skc: $(call stage_dep,2)
 	 fi
 stage3/lib/libstd.sklib: $(call stage_dep,2) stage3/bin/skc
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
-stage3/bin/skfmt: $(call stage_dep,2) stage3/lib/libstd.sklib
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target
+stage3/bin/skfmt: $(call stage_dep,2)
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target-skfmt
 stage3/bin/skargo: $(call stage_dep,2)
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
 
@@ -292,6 +291,7 @@ promote: $(call stage_dep,$(STAGE))
 	    set -eu; \
 	    target_dir=target; \
 	    if [ "$$name" = skargo ] && [ -d "stage$(STAGE)/target-skargo" ]; then target_dir=target-skargo; fi; \
+	    if [ "$$name" = skfmt ] && [ -d "stage$(STAGE)/target-skfmt" ]; then target_dir=target-skfmt; fi; \
 	    deps="stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps"; \
 	    main=; for file in "$$deps"/$$name-*.ll; do \
 	      case "$$file" in *.vtables.ll) continue;; esac; \

@@ -11,7 +11,7 @@ import unittest
     "Set SKC_COMPILER_BIN and SKC_SYSROOT_DIR (via run_backend_tests.py)",
 )
 class HotReloadE2ETests(unittest.TestCase):
-    def test_state_db_hot_reload_e2e(self):
+    def _run_scenario(self, scenario: str) -> None:
         tools_dir = Path(__file__).resolve().parent
         script = (
             tools_dir.parent
@@ -36,7 +36,7 @@ class HotReloadE2ETests(unittest.TestCase):
             STD_SKLIB=str(std_sklib),
         )
         result = subprocess.run(
-            ["bash", str(script)],
+            ["bash", str(script), "--scenario", scenario],
             env=env,
             capture_output=True,
             text=True,
@@ -46,8 +46,18 @@ class HotReloadE2ETests(unittest.TestCase):
             result.returncode,
             0,
             msg=(
-                f"test-hot-reload.sh failed (rc={result.returncode}):\n"
+                f"test-hot-reload.sh --scenario {scenario} failed "
+                f"(rc={result.returncode}):\n"
                 f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
             ),
         )
         self.assertIn("state-db hot reload E2E: OK", result.stdout)
+
+    def test_hot_reload_core(self):
+        self._run_scenario("core")
+
+    def test_hot_reload_advanced_o0(self):
+        self._run_scenario("adv-o0")
+
+    def test_hot_reload_advanced_o2(self):
+        self._run_scenario("adv-o2")

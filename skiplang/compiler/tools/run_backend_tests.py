@@ -188,9 +188,8 @@ def order_units_lpt(module_units, expected=None):
     """Order discovered `(module, target)` units longest-unit-first (LPT).
 
     Estimates each unit's wall time as `expected_seconds(module) / len(units)`
-    so a single-unit heavy module (e.g. `test_hot_reload`, 165s in 1 unit)
-    launches at t=0 rather than trailing behind multi-unit modules whose
-    individual methods are much shorter.
+    so heavy units (e.g. `test_hot_reload` scenarios) launch at t=0 rather than
+    trailing behind multi-unit modules whose individual methods are shorter.
     """
     ordered_groups = sorted(
         module_units.items(),
