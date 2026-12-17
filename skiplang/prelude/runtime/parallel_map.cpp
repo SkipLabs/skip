@@ -861,8 +861,12 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
     void* transferred = slot.merged_results;
     if (use_worker_gc) {
       if (slot.gc_heap != nullptr) {
-        transferred =
-            SKIP_gc_worker_transfer(slot.gc_heap, slot.merged_results);
+        if (retain_arenas && SKIP_gc_worker_should_adopt(slot.gc_heap)) {
+          SKIP_gc_worker_adopt(slot.gc_heap);
+        } else {
+          transferred =
+              SKIP_gc_worker_transfer(slot.gc_heap, slot.merged_results);
+        }
         SKIP_gc_worker_release(slot.gc_heap);
         slot.gc_heap = nullptr;
       }
