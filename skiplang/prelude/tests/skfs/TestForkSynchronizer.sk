@@ -3585,4 +3585,137 @@ fun testDefaultForkSynchronizerNestedForkTimelineInversionLastWriteWins(): void 
   }
 }
 
+@test
+fun testDefaultForkSynchronizerPostSyncFilterThrowCleansUpMergedDirs(): void {
+  // M6 residual: when a ForkSettings filter throws AFTER syncWithCleanup
+  // succeeds in `mergeFork` or `runForked`, newly allocated directories in
+  // `merged` (created only by the combined origin+fork state) must have their
+  // `optOnDelete` FPostponable rolled back instead of leaking.
+  tmpDir = FileSystem.mkdtemp(
+    Path.join(Environ.temp_dir(), "fork_filter_throw_"),
+  ).fromSuccess();
+  logPath = Path.join(tmpDir, "cleanup.log");
+
+  inDirName = SKStore.DirName::create("/fft_in/");
+  triggerDirName = SKStore.DirName::create("/fft_trigger/");
+  combinedSubDir = SKStore.DirName::create("/fft_combined_sub/");
+
+  buildBase = () -> {
+    ctx = SKStore.Context::create{}.mclone();
+    inHdl = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      inDirName,
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(0)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    _ = inHdl.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      triggerDirName,
+      (c, w, k, _vs) ~> {
+        if (k == SKStore.IID(1)) {
+          v1 = inHdl.get(c, SKStore.IID(1)).value;
+          v2 = inHdl.get(c, SKStore.IID(2)).value;
+          if (v1 == 10 && v2 == 20) {
+            _ = c.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              combinedSubDir,
+              Array[],
+              true,
+              None(),
+              Some(SyncTestPostponable("merged_alloc", logPath, c.getTick())),
+            );
+            w.set(k, SKStore.IntFile(1))
+          }
+        }
+      },
+    );
+    ctx.setPersistent("P", SKStore.IntFile(1));
+    ctx.update();
+    (ctx, inHdl)
+  };
+
+  throwingSettings = SKStore.ForkSettings::keepall() with {
+    persistentsFilter => (_, _) ~> throw RuntimeError("filter boom"),
+  };
+
+  try {
+    // Part 1: mergeForkNoGc filter throw cleans up `merged` dir.
+    (baseCtx1, inHdl1) = buildBase();
+    SKStore.gContextInit(baseCtx1.clone());
+    forkName = "fft-merge-fork";
+    SKStore.fork(forkName, None());
+    try {
+      // Origin writes key 1; fork writes key 2 + sets a global so globalsFilter runs.
+      SKStore.runWithGc(baseCtx1.clone(), c ~> {
+        inHdl1.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+        c.update();
+        SKStore.CStop()
+      });
+      SKStore.runWithGc(
+        baseCtx1.clone(),
+        c ~> {
+          inHdl1.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      threw = try {
+        SKStore.mergeFork(
+          forkName,
+          throwingSettings,
+          Some(SKStore.DefaultForkSynchronizer()),
+        );
+        false
+      } catch {
+      | RuntimeError _ -> true
+      | exn -> throw exn
+      };
+      T.expectTrue(threw);
+      T.expectTrue(
+        FileSystem.exists(logPath) &&
+          FileSystem.readTextFile(logPath).contains("merged_alloc"),
+      )
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    };
+
+    // Part 2: runForked filter throw cleans up `merged` dir.
+    if (FileSystem.exists(logPath)) _ = FileSystem.removeFile(logPath);
+    (baseCtx2, inHdl2) = buildBase();
+    baseSnap2 = baseCtx2.clone();
+    SKStore.gContextInit(baseSnap2);
+    res = SKStore.runForked(
+      c ~> {
+        // Advance main concurrently while runForked executes so syncWithCleanup runs.
+        SKStore.runWithGc(baseSnap2, mc ~> {
+          inHdl2.writeArray(mc, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+          mc.update();
+          SKStore.CStop()
+        });
+        inHdl2.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+        c.update();
+        1
+      },
+      SKStore.DefaultForkSynchronizer(),
+      throwingSettings,
+    );
+    T.expectTrue(res is Failure _);
+    T.expectTrue(
+      FileSystem.exists(logPath) &&
+        FileSystem.readTextFile(logPath).contains("merged_alloc"),
+    )
+  } finally {
+    if (FileSystem.exists(logPath)) _ = FileSystem.removeFile(logPath);
+    if (FileSystem.exists(tmpDir)) _ = FileSystem.removeDir(tmpDir)
+  }
+}
+
 module end;

@@ -8437,10 +8437,20 @@ fun mergeForkNoGc(
       );
       origin = c.get(fork.fork);
       start = origin.getTick();
-      (result, syncCleanup, pendingPostponables, replacedOnReplay) = if (
-        start == fork.update
-      ) {
-        (Success(fork.context), Vector<() ~> void>[], fork.postponables, false)
+      (
+        result,
+        syncCleanup,
+        pendingPostponables,
+        replacedOnReplay,
+        didSync,
+      ) = if (start == fork.update) {
+        (
+          Success(fork.context),
+          Vector<() ~> void>[],
+          fork.postponables,
+          false,
+          false,
+        )
       } else {
         synchronizer match {
         | Some(sync) ->
@@ -8451,38 +8461,56 @@ fun mergeForkNoGc(
             cleanup,
             if (replaces) Queue[] else fork.postponables,
             replaces,
+            true,
           )
-        | _ -> (Failure(ConcurrentFork()), Vector<() ~> void>[], Queue[], false)
+        | _ ->
+          (
+            Failure(ConcurrentFork()),
+            Vector<() ~> void>[],
+            Queue[],
+            false,
+            false,
+          )
         }
       };
       result match {
       | Success(merged) ->
-        new_context = merged.mclone();
-        new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
-        new_context.filterPersistents(origin, settings.persistentsFilter);
-        new_context.filterGlobals(origin, settings.globalsFilter);
-        mergedSnap = new_context.clone();
-        new = c.check(fork.fork, mergedSnap, pendingPostponables);
-        allActions = if (replacedOnReplay) {
-          orphans = fork.context.rollbackOrphanedOnReplay(
-            fork.update,
-            mergedSnap,
-          );
-          if (orphans.isEmpty()) {
-            new.actions
+        try {
+          new_context = merged.mclone();
+          new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
+          new_context.filterPersistents(origin, settings.persistentsFilter);
+          new_context.filterGlobals(origin, settings.globalsFilter);
+          mergedSnap = new_context.clone();
+          new = c.check(fork.fork, mergedSnap, pendingPostponables);
+          allActions = if (replacedOnReplay) {
+            orphans = fork.context.rollbackOrphanedOnReplay(
+              fork.update,
+              mergedSnap,
+            );
+            if (orphans.isEmpty()) {
+              new.actions
+            } else {
+              combined = mutable Vector[];
+              new.actions.each(combined.push);
+              orphans.each(combined.push);
+              unsafe_chill_trust_me(combined)
+            }
           } else {
-            combined = mutable Vector[];
-            new.actions.each(combined.push);
-            orphans.each(combined.push);
-            unsafe_chill_trust_me(combined)
-          }
-        } else {
-          new.actions
-        };
-        !new.contexts = new.contexts.remove(name);
-        sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-        SKStore.gContextsReplaceNoLock(new.contexts, sync);
-        Success((new.contexts, allActions, start, fork.fork))
+            new.actions
+          };
+          !new.contexts = new.contexts.remove(name);
+          sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+          SKStore.gContextsReplaceNoLock(new.contexts, sync);
+          Success((new.contexts, allActions, start, fork.fork))
+        } catch {
+        | ex ->
+          postSyncCleanup = if (didSync) {
+            merged.rollbackNewlyAllocated(start, origin, fork.context)
+          } else {
+            Vector<() ~> void>[]
+          };
+          Failure((ex, postSyncCleanup))
+        }
       | Failure(ex) -> Failure((ex, syncCleanup))
       }
     } finally {
@@ -8769,53 +8797,84 @@ fun runForked<T: frozen>(
     latestOrigin = latestContexts.get(fork);
     !latestOriginOpt = Some(latestOrigin);
     latestTick = latestOrigin.getTick();
-    (syncResult, syncCleanup, pendingPostponables, replacedOnReplay) = if (
+    (
+      syncResult,
+      syncCleanup,
+      pendingPostponables,
+      replacedOnReplay,
+      didSync,
+    ) = if (
       latestTick == startTick &&
       latestOrigin.getMutationSeq() == startMutationSeq &&
       Runtime.phys_eq(latestOrigin, originSnap)
     ) {
-      (Success(cleanForkSnap), Vector<() ~> void>[], forkPostponables, false)
+      (
+        Success(cleanForkSnap),
+        Vector<() ~> void>[],
+        forkPostponables,
+        false,
+        false,
+      )
     } else {
       replaces = synchronizer.replacesForkPostponables();
       (syncRes, cleanup) = synchronizer.syncWithCleanup(
         latestOrigin,
         localFork,
       );
-      (syncRes, cleanup, if (replaces) Queue[] else forkPostponables, replaces)
+      (
+        syncRes,
+        cleanup,
+        if (replaces) Queue[] else forkPostponables,
+        replaces,
+        true,
+      )
     };
     syncResult match {
     | Success(merged) ->
-      new_context = merged.mclone();
-      new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
-      new_context.filterPersistents(merged, settings.persistentsFilter);
-      new_context.filterGlobals(merged, settings.globalsFilter);
-      new_context.purge();
-      mergedSnap = new_context.clone();
-      new = latestContexts.check(fork, mergedSnap, pendingPostponables);
-      allActions = if (replacedOnReplay) {
-        orphans = cleanForkSnap.rollbackOrphanedOnReplay(startTick, mergedSnap);
-        forkLocalDeleted = mutable Vector<() ~> void>[];
-        _ = checkForkPostponables(
-          mergedSnap,
-          forkLocalDeleted,
-          Some(startTick),
-          forkPostponables,
-        );
-        if (orphans.isEmpty() && forkLocalDeleted.isEmpty()) {
-          new.actions
+      try {
+        new_context = merged.mclone();
+        new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
+        new_context.filterPersistents(merged, settings.persistentsFilter);
+        new_context.filterGlobals(merged, settings.globalsFilter);
+        new_context.purge();
+        mergedSnap = new_context.clone();
+        new = latestContexts.check(fork, mergedSnap, pendingPostponables);
+        allActions = if (replacedOnReplay) {
+          orphans = cleanForkSnap.rollbackOrphanedOnReplay(
+            startTick,
+            mergedSnap,
+          );
+          forkLocalDeleted = mutable Vector<() ~> void>[];
+          _ = checkForkPostponables(
+            mergedSnap,
+            forkLocalDeleted,
+            Some(startTick),
+            forkPostponables,
+          );
+          if (orphans.isEmpty() && forkLocalDeleted.isEmpty()) {
+            new.actions
+          } else {
+            combined = mutable Vector[];
+            new.actions.each(combined.push);
+            orphans.each(combined.push);
+            forkLocalDeleted.each(combined.push);
+            unsafe_chill_trust_me(combined)
+          }
         } else {
-          combined = mutable Vector[];
-          new.actions.each(combined.push);
-          orphans.each(combined.push);
-          forkLocalDeleted.each(combined.push);
-          unsafe_chill_trust_me(combined)
-        }
-      } else {
-        new.actions
-      };
-      sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-      gContextsReplaceNoLock(new.contexts, sync);
-      Success((latestTick, new.contexts, allActions))
+          new.actions
+        };
+        sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+        gContextsReplaceNoLock(new.contexts, sync);
+        Success((latestTick, new.contexts, allActions))
+      } catch {
+      | exn ->
+        postSyncCleanup = if (didSync) {
+          merged.rollbackNewlyAllocated(latestTick, latestOrigin, cleanForkSnap)
+        } else {
+          Vector<() ~> void>[]
+        };
+        Failure((exn, postSyncCleanup))
+      }
     | Failure(exn) -> Failure((exn, syncCleanup))
     }
   } catch {
