@@ -5505,6 +5505,8 @@ typedef struct {
   size_t arr_vt_cap;
 } sk_gc_detached_heap_t;
 
+static __thread sk_gc_mark_stack_t g_gc_transfer_q = {NULL, 0, 0};
+
 void SKIP_gc_worker_enable(void) {
   sk_gc_init_heap_internal(1);
   sk_gc_enabled = 1;
@@ -5569,6 +5571,7 @@ void* SKIP_gc_worker_detach(void) {
                    g_gc_heap.pin_extra_cap * sizeof(void*));
   }
   sk_gc_mark_stack_free(&g_gc_heap.mark_stack);
+  sk_gc_mark_stack_free(&g_gc_transfer_q);
 
   memset(&g_gc_heap, 0, sizeof(g_gc_heap));
   return det;
@@ -5654,7 +5657,8 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   if (det->all_blocks == NULL && det->large_list == NULL) return root;
 
   SKIP_gc_pin_all_push();
-  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_t scan_q = g_gc_transfer_q;
+  scan_q.head = 0;
   sk_gc_mark_stack_init(&scan_q, STACK_INIT_CAPACITY);
 
   // If a shadow-stack frame is active (`sk_gc_stack_top != NULL`), native C
@@ -5710,9 +5714,58 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   if (pushed_frame) {
     SKIP_gc_pop_frame((sk_gc_frame_t*)&frame);
   }
-  sk_gc_mark_stack_free(&scan_q);
+  if (scan_q.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
+    sk_gc_mark_stack_free(&scan_q);
+    g_gc_transfer_q.data = NULL;
+    g_gc_transfer_q.head = 0;
+    g_gc_transfer_q.cap = 0;
+  } else {
+    scan_q.head = 0;
+    g_gc_transfer_q = scan_q;
+  }
   SKIP_gc_pin_all_pop();
   return new_root;
+}
+
+static size_t sk_gc_block_used_bytes(const sk_gc_block_t* blk) {
+  for (size_t w = sizeof(blk->alloc_bits) / sizeof(blk->alloc_bits[0]);
+       w-- > 0;) {
+    uint64_t word = blk->alloc_bits[w];
+    if (word != 0) {
+      size_t highest_bit = 63U - (size_t)__builtin_clzll(word);
+      size_t end_off = ((w << 6) + highest_bit + 1U) << 3;
+      end_off =
+          (end_off + SK_GC_LINE_SIZE - 1U) & ~(size_t)(SK_GC_LINE_SIZE - 1U);
+      if (end_off > SK_GC_BLOCK_SIZE) end_off = SK_GC_BLOCK_SIZE;
+      return end_off > SK_GC_DATA_START ? (end_off - SK_GC_DATA_START) : 0;
+    }
+  }
+  return 0;
+}
+
+// Adopt in O(blocks) when the detached worker holds large allocations or at
+// least 4 populated blocks at >= 50% average fill (>= 128 KiB of data). For
+// tiny sparse sub-batches (e.g. 64 rows split across 2-3 mostly-empty 64 KiB
+// blocks), compacting via transfer packs live objects tightly into the
+// parent's active nursery block and immediately returns the worker blocks to
+// the warm pool.
+int SKIP_gc_worker_should_adopt(const void* detached) {
+  if (detached == NULL) return 0;
+  const sk_gc_detached_heap_t* det = (const sk_gc_detached_heap_t*)detached;
+  if (det->large_list != NULL) return 1;
+  size_t populated_blocks = 0;
+  size_t total_used = 0;
+  for (const sk_gc_block_t* blk = det->all_blocks; blk != NULL;
+       blk = blk->all_next) {
+    size_t u = sk_gc_block_used_bytes(blk);
+    if (u > 0) {
+      populated_blocks++;
+      total_used += u;
+    }
+  }
+  return populated_blocks >= 4U &&
+         total_used * 2U >=
+             populated_blocks * (SK_GC_BLOCK_SIZE - SK_GC_DATA_START);
 }
 
 void SKIP_gc_worker_adopt(void* detached) {
@@ -5743,16 +5796,28 @@ void SKIP_gc_worker_adopt(void* detached) {
   sk_gc_region_t* cur_reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
   uint32_t rid = cur_reg->id;
 
-  // Splice every 64 KiB block from the detached worker directly into the
-  // parent's current region as a YOUNG block (`old_line_bits` cleared to the
-  // header mask, `alloc_bits` preserved). Because workers never mutate parent
-  // objects and all adopted objects enter YOUNG together, no remembered-set
-  // entries are needed and the next parent minor GC compacts/evacuates only
-  // live survivors.
+  // Splice populated 64 KiB blocks from the detached worker directly into the
+  // parent's current region:
+  // - `NOSCAN` blocks contain no object references, so they enter directly as
+  //   `OLD` without any write-barrier / remembered-set tracking and avoid
+  //   redundant copying on subsequent parent minor GCs.
+  // - `SCAN` blocks enter as `YOUNG` (so any reference to a pre-existing
+  //   parent `YOUNG` object needs no remembered-set entry) and charge only
+  //   their populated span to `young_bytes`.
+  // - Completely empty blocks are returned immediately to the warm pool.
   sk_gc_block_t* blk = det->all_blocks;
   det->all_blocks = NULL;
   while (blk != NULL) {
     sk_gc_block_t* next = blk->all_next;
+    size_t used = sk_gc_block_used_bytes(blk);
+    if (used == 0) {
+      sk_gc_recycle_or_free_block(blk);
+      blk = next;
+      continue;
+    }
+    int worker_old_noscan =
+        (blk->kind == SK_GC_KIND_NOSCAN && !blk->has_young &&
+         sk_gc_count_lines(blk->old_line_bits) > SK_GC_FIRST_DATA_LINE);
     sk_gc_block_set_ensure_capacity();
     blk->has_young = 0;
     blk->in_recyclable = 0;
@@ -5770,13 +5835,26 @@ void SKIP_gc_worker_adopt(void* detached) {
     blk->reg_next = NULL;
     blk->young_prev = NULL;
     blk->young_next = NULL;
-    memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
-    blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
     memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
-    sk_gc_mark_block_young(blk);
+    if (worker_old_noscan) {
+      // Already promoted/compacted inside the worker and holds no pointers:
+      // keep it OLD directly without re-evacuating in the parent's minor GC.
+      size_t old_occ = sk_gc_count_lines(blk->old_line_bits);
+      size_t old_bytes =
+          (old_occ > SK_GC_FIRST_DATA_LINE)
+              ? (old_occ - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE
+              : used;
+      cur_reg->old_bytes += old_bytes;
+      g_gc_heap.old_live_bytes += old_bytes;
+      g_gc_heap.old_bytes_since_major += old_bytes;
+    } else {
+      memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
+      blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
+      sk_gc_mark_block_young(blk);
+      g_gc_heap.young_bytes += used;
+    }
     sk_gc_reg_link_block(cur_reg, blk);
     sk_gc_block_set_insert(blk);
-    g_gc_heap.young_bytes += SK_GC_BLOCK_SIZE - SK_GC_DATA_START;
     blk = next;
   }
 
@@ -5785,7 +5863,8 @@ void SKIP_gc_worker_adopt(void* detached) {
   while (lg != NULL) {
     sk_gc_large_t* next = lg->next;
     sk_gc_large_set_ensure_capacity();
-    lg->gen = SK_GC_GEN_YOUNG;
+    int worker_old_noscan_lg =
+        (lg->kind == SK_GC_KIND_NOSCAN && lg->gen == SK_GC_GEN_OLD);
     lg->marked = 0;
     lg->in_remset = 0;
     lg->region_id = rid;
@@ -5797,10 +5876,19 @@ void SKIP_gc_worker_adopt(void* detached) {
     lg->next = g_gc_heap.large_list;
     if (g_gc_heap.large_list != NULL) g_gc_heap.large_list->prev = lg;
     g_gc_heap.large_list = lg;
-    lg->young_next = g_gc_heap.young_large;
-    g_gc_heap.young_large = lg;
+    if (worker_old_noscan_lg) {
+      lg->gen = SK_GC_GEN_OLD;
+      lg->young_next = NULL;
+      cur_reg->old_bytes += lg->payload_size;
+      g_gc_heap.old_live_bytes += lg->payload_size;
+      g_gc_heap.old_bytes_since_major += lg->payload_size;
+    } else {
+      lg->gen = SK_GC_GEN_YOUNG;
+      lg->young_next = g_gc_heap.young_large;
+      g_gc_heap.young_large = lg;
+      g_gc_heap.young_bytes += lg->payload_size;
+    }
     sk_gc_large_set_insert(lg);
-    g_gc_heap.young_bytes += lg->payload_size;
     g_gc_heap.cur_large_bytes += lg->payload_size;
     if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
       g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;

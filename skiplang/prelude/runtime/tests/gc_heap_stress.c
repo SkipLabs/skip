@@ -1375,6 +1375,7 @@ int main(void) {
     int saved_verify = g_gc_heap.verify_wb;
     g_gc_heap.verify_wb = 1;
 
+    assert(SKIP_gc_worker_should_adopt(NULL) == 0);
     SKIP_gc_worker_adopt(warg.detached);
     aframe.f.roots[1] = warg.root;
     // Releasing after adopt must free only residual metadata, not adopted data.
