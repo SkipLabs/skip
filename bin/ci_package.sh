@@ -74,7 +74,9 @@ case "$mode" in
     fi
     junit_file="$junit_dir/${junit_name}.xml"
     cd "$dir"
-    SKTEST_ONE_SHOT=1 SKTEST_JOBS="$test_jobs" SKTEST_JUNIT="$junit_file" \
+    SKTEST_ONE_SHOT=1 SKTEST_JOBS="$test_jobs" \
+      SKTEST_BUILD_JOBS="${SKTEST_BUILD_JOBS:-$test_jobs}" \
+      SKTEST_JUNIT="$junit_file" \
       "$root/bin/run-sktest.sh"
     ;;
 
