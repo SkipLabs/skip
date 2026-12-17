@@ -340,6 +340,36 @@ class NativeLazyGFun{} extends FunInfoLazyGFun {
   }
 }
 
+private fun hasReachableReturn(blocks: readonly Vector<GBlock>): Bool {
+  if (blocks.isEmpty()) return false;
+  byId = mutable UnorderedMap<Int, GBlock>[];
+  for (blk in blocks) byId.set(blk.id.id, blk);
+  seen = mutable UnorderedSet<Int>[];
+  entryId = blocks[0].id.id;
+  work = mutable Vector<Int>[entryId];
+  seen.insert(entryId);
+  while (!work.isEmpty()) {
+    cur = work.pop();
+    byId.maybeGet(cur) match {
+    | Some(blk) ->
+      if (blk.instrs.any(i -> i is GReturn _)) return true;
+      if (!blk.instrs.isEmpty()) {
+        blk.instrs[blk.instrs.size() - 1].getSuccessors() match {
+        | Some(succs) ->
+          for (s in succs) {
+            if (byId.containsKey(s.id) && seen.maybeInsert(s.id)) {
+              work.push(s.id)
+            }
+          }
+        | None() -> void
+        }
+      }
+    | None() -> void
+    }
+  };
+  false
+}
+
 base class ConcreteLazyGFun{
   useOptionalMask: Bool = true,
   captured: Array<GField> = Array[],
@@ -378,8 +408,7 @@ base class ConcreteLazyGFun{
     funInfo = emitter.funInfo;
     funInfo.generatorType match {
     | Some(genType) ->
-      hasReturn = blocks.any(b -> b.instrs.any(i -> i is GReturn _));
-      if (!hasReturn) {
+      if (!hasReachableReturn(blocks)) {
         !funInfo = funInfo with {
           funType => funInfo.funType with {returnType => genType},
         }

@@ -604,7 +604,27 @@ fun ramp(gf: O.GFunction): O.GFunction {
   analysis = analyzeHybrid(gf);
   genType = generatorType(gf);
   retType = gf.funInfo.funType.returnType;
-  needsCast = retType != genType && retType != O.gtAny;
+  if (retType == O.gtAny) {
+    return O.GFunction{
+      funInfo => gf.funInfo with {isGenerator => false},
+      params => gf.params,
+      blocks => Array[
+        O.GBlock{
+          id => O.GBlockID(0),
+          pos,
+          instrs => Vector[
+            O.GUnreachable{
+              id => O.GInstrID(gf.params.size()),
+              pos,
+              why => "Uncallable hybrid generator returning _",
+            },
+          ],
+          prettyName => "entry",
+        },
+      ],
+    }
+  };
+  needsCast = retType != genType;
 
   analysis match {
   | Some(HybridDeadYield(reachableBlocks)) ->
