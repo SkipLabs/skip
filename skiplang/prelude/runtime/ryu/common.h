@@ -17,6 +17,7 @@
 #ifndef RYU_COMMON_H
 #define RYU_COMMON_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef SKIP32
 #define assert(x) ((void) 0)
