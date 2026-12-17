@@ -196,6 +196,7 @@ stage1/bin/skc: $(call stage_dep,0)
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
 stage1/lib/libstd.sklib: $(call stage_dep,0) stage1/bin/skc
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
+	@bc=$$(ls stage1/target/host/$(SKARGO_PROFILE)/build/std-*/out/libskip_runtime64.bc 2>/dev/null | head -n 1); if [ -n "$$bc" ]; then cp "$$bc" stage1/lib/libskip_runtime64.bc; fi
 stage1/bin/skfmt: $(call stage_dep,0) $(if $(filter 1,$(STAGE_DEPS)),stage1/lib/libstd.sklib)
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
 stage1/bin/skargo: $(call stage_dep,0)
@@ -210,6 +211,7 @@ stage2/bin/skc: $(call stage_dep,1)
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
 stage2/lib/libstd.sklib: $(call stage_dep,1) stage2/bin/skc
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
+	@bc=$$(ls stage2/target/host/$(SKARGO_PROFILE)/build/std-*/out/libskip_runtime64.bc 2>/dev/null | head -n 1); if [ -n "$$bc" ]; then cp "$$bc" stage2/lib/libskip_runtime64.bc; fi
 stage2/bin/skfmt: $(call stage_dep,1) stage2/lib/libstd.sklib
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
 stage2/bin/skargo: $(call stage_dep,1)
