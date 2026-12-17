@@ -6994,10 +6994,16 @@ class DefaultForkSynchronizer(
     merged.update();
     executedWatchedArrows = merged.takeWatchedArrows();
     recordRejectedCleanup = () -> {
-      merged
-        .clone()
+      (mergedSnap, mergedPostponables) = merged.clone().clearForkPostponables();
+      mergedSnap
         .rollbackNewlyAllocated(originTick, originClean, fork.context)
-        .each(cleanupOut.push)
+        .each(cleanupOut.push);
+      _ = checkForkPostponables(
+        originClean,
+        cleanupOut,
+        Some(originTick),
+        mergedPostponables,
+      )
     };
     // Ensure every recreated mapper-owned dir was actually adopted by its
     // creator during `merged.update()`; otherwise reject instead of leaving
@@ -7471,9 +7477,18 @@ fun runForked<T: frozen>(
     } catch {
     | exn ->
       try {
-        runPostponedActions(
-          forkCtx.clone().rollback(startTick, Some(originSnap)),
-        )
+        (abortedSnap, abortedPostponables) = forkCtx
+          .clone()
+          .clearForkPostponables();
+        actions = mutable Vector<() ~> void>[];
+        abortedSnap.rollback(startTick, Some(originSnap)).each(actions.push);
+        _ = checkForkPostponables(
+          originSnap,
+          actions,
+          Some(startTick),
+          abortedPostponables,
+        );
+        runPostponedActions(unsafe_chill_trust_me(actions))
       } catch {
       | _ -> void
       };
@@ -7554,12 +7569,20 @@ fun runForked<T: frozen>(
       new = latestContexts.check(fork, mergedSnap, pendingPostponables);
       allActions = if (replacedOnReplay) {
         orphans = cleanForkSnap.rollbackOrphanedOnReplay(startTick, mergedSnap);
-        if (orphans.isEmpty()) {
+        forkLocalDeleted = mutable Vector<() ~> void>[];
+        _ = checkForkPostponables(
+          mergedSnap,
+          forkLocalDeleted,
+          Some(startTick),
+          forkPostponables,
+        );
+        if (orphans.isEmpty() && forkLocalDeleted.isEmpty()) {
           new.actions
         } else {
           combined = mutable Vector[];
           new.actions.each(combined.push);
           orphans.each(combined.push);
+          forkLocalDeleted.each(combined.push);
           unsafe_chill_trust_me(combined)
         }
       } else {
@@ -7596,6 +7619,12 @@ fun runForked<T: frozen>(
       cleanForkSnap
         .rollback(startTick, latestOriginOpt)
         .each(rollbackActions.push);
+      _ = checkForkPostponables(
+        latestOriginOpt.default(Context::create{}),
+        rollbackActions,
+        Some(startTick),
+        forkPostponables,
+      );
       syncCleanup.each(rollbackActions.push);
       runPostponedActions(rollbackActions)
     } catch {

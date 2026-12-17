@@ -3078,8 +3078,8 @@ fun testRunForkedCleansUpPostponablesCreatedAndDeletedInsideClosure(): void {
     });
     T.expectTrue(res3 is Failure(SKStore.ForkConflict _));
 
-    // Pinned pre-fix behavior: all 3 cases leaked cd-sub's FPostponable.
-    T.expectFalse(FileSystem.exists(logPath))
+    T.expectTrue(FileSystem.exists(logPath));
+    T.expectEq(FileSystem.readTextFile(logPath), "cd-sub\ncd-sub\ncd-sub\n")
   } finally {
     _ = System.subprocess(Array["rm", "-f", "--", logPath])
   };
