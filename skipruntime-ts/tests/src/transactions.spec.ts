@@ -77,6 +77,26 @@ class CollectionResource
   }
 }
 
+class ZeroParamResource
+  implements Resource<Record<string, EagerCollection<Json, Json>>>
+{
+  readonly #ok: boolean;
+
+  constructor(params: Json) {
+    this.#ok = params === 0;
+  }
+
+  instantiate(
+    collections: Record<string, EagerCollection<Json, Json>>,
+    _context: Context,
+  ): EagerCollection<Json, Json> {
+    if (!this.#ok) {
+      throw new Error("Expected falsy numeric param 0");
+    }
+    return collections["counters"]!;
+  }
+}
+
 function makeCounterService() {
   return {
     inputs: {
@@ -87,6 +107,7 @@ function makeCounterService() {
     },
     resources: {
       col: CollectionResource,
+      zeroParam: ZeroParamResource,
     },
     createGraph: (inputs: { counters: EagerCollection<string, number> }) => ({
       counters: inputs.counters as unknown as EagerCollection<Json, Json>,
@@ -468,6 +489,16 @@ describe("HTTP Server + SkipServiceBroker OCC transactions", () => {
         { method: "POST" },
       );
       expect(replayRes.status).to.equal(200);
+
+      // BrokerTransaction forwards falsy JSON params (0, false, "") and invokes onClose.
+      const closedStates: [string, string][] = [];
+      const t5 = await broker.startTransaction({
+        onClose: (txId, finalState) => closedStates.push([txId, finalState]),
+      });
+      await t5.update("counters", []);
+      expect(await t5.getAll("zeroParam", 0)).to.be.an("array");
+      await t5.commit();
+      expect(closedStates).to.deep.equal([[t5.id, "committed"]]);
     } finally {
       await server.close();
     }

@@ -626,7 +626,15 @@ export class PersistenceCoordinator {
         // Ignore reconciliation error during shutdown.
       }
     }
-    await this.#writeMutex.runExclusive(() => Promise.resolve());
+    await this.#writeMutex.runExclusive(() => {
+      for (const pending of this.#pendingCommits) {
+        if (!pending.merged) {
+          safeAbort(() => pending.abort());
+        }
+      }
+      this.#pendingCommits.length = 0;
+      return Promise.resolve();
+    });
   }
 
   async #applyInFork(

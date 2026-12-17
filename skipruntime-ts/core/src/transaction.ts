@@ -243,7 +243,11 @@ export class TransactionImpl implements Transaction {
         clonedParams,
       );
       this.#ensureOpen();
-      const readKey = `all:${resource}:${canonicalJsonStringify(clonedParams)}`;
+      const readKey = JSON.stringify([
+        "all",
+        resource,
+        canonicalJsonStringify(clonedParams),
+      ]);
       if (!this.#reads.has(readKey)) {
         this.#reads.set(readKey, {
           kind: "getAll",
@@ -270,7 +274,12 @@ export class TransactionImpl implements Transaction {
         clonedParams,
       );
       this.#ensureOpen();
-      const readKey = `arr:${resource}:${canonicalJsonStringify(clonedParams)}:${canonicalJsonStringify(clonedKey)}`;
+      const readKey = JSON.stringify([
+        "arr",
+        resource,
+        canonicalJsonStringify(clonedParams),
+        canonicalJsonStringify(clonedKey),
+      ]);
       if (!this.#reads.has(readKey)) {
         this.#reads.set(readKey, {
           kind: "getArray",
@@ -402,6 +411,7 @@ export class TransactionImpl implements Transaction {
   }
 
   #recordWrites(collection: string, entries: Entry<Json, Json>[]): void {
+    if (entries.length === 0) return;
     let colMap = this.#writes.get(collection);
     if (!colMap) {
       colMap = new Map();

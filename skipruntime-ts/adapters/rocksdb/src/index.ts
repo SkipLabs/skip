@@ -113,10 +113,16 @@ export class RocksDBPivotStore implements PivotStore {
    * @param txId - Transaction identifier to check.
    * @returns `true` if `txId` is recorded as committed, `false` otherwise.
    */
-  isCommitted(txId: string): Promise<boolean> {
+  async isCommitted(txId: string): Promise<boolean> {
     this.#ensureOpen();
     const val: unknown = this.#db.getSync(`${TX_PREFIX}${txId}`);
-    return Promise.resolve(val === COMMITTED_VALUE);
+    if (val !== COMMITTED_VALUE) {
+      return false;
+    }
+    if (this.#sync) {
+      await this.#db.syncWal();
+    }
+    return true;
   }
 
   /**

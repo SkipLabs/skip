@@ -1060,6 +1060,7 @@ async function compileWasmFromResponse(
 ): Promise<WebAssembly.Module> {
   if (typeof WebAssembly.compileStreaming === "function") {
     const contentType = (res.headers.get("content-type") ?? "")
+      .split(";", 1)[0]!
       .trim()
       .toLowerCase();
     if (contentType === "application/wasm") {
@@ -1072,6 +1073,9 @@ async function compileWasmFromResponse(
         if (err instanceof WebAssembly.CompileError) {
           void fallbackRes.body?.cancel().catch(() => {});
           throw err;
+        }
+        if (res.body && !res.body.locked) {
+          void res.body.cancel().catch(() => {});
         }
         const bytes = await fallbackRes.arrayBuffer();
         return await WebAssembly.compile(bytes);
@@ -1089,14 +1093,21 @@ export async function loadWasmStreaming(
   main?: string,
   url?: URL | string,
 ) {
-  const wasm = {};
-  const links = managers.map((manager) => manager.prepare(wasm));
   const res = await responsePromise;
   if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
     const label = res.url || (url !== undefined ? String(url) : "<unknown>");
     throw new Error(
       `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${label}`,
     );
+  }
+  const wasm = {};
+  let links: (Links | null)[];
+  try {
+    links = managers.map((manager) => manager.prepare(wasm));
+  } catch (err) {
+    void res.body?.cancel().catch(() => {});
+    throw err;
   }
   const mod = await compileWasmFromResponse(res);
   const instance = await WebAssembly.instantiate(mod, { env: wasm });
@@ -1121,13 +1132,25 @@ async function startStreaming(
   main?: string,
   url?: URL | string,
 ) {
-  const [ms, res] = await Promise.all([
-    Promise.all(modules.map((fn) => fn(environment))),
+  const modulesPromise = Promise.all(
+    modules.map((fn) => Promise.resolve().then(() => fn(environment))),
+  );
+  const [msOutcome, resOutcome] = await Promise.allSettled([
+    modulesPromise,
     responsePromise,
   ]);
+  if (msOutcome.status === "rejected") {
+    if (resOutcome.status === "fulfilled") {
+      void resOutcome.value.body?.cancel().catch(() => {});
+    }
+    throw msOutcome.reason;
+  }
+  if (resOutcome.status === "rejected") {
+    throw resOutcome.reason;
+  }
   return await loadWasmStreaming(
-    Promise.resolve(res),
-    ms,
+    Promise.resolve(resOutcome.value),
+    msOutcome.value,
     environment,
     main,
     url,
@@ -1192,11 +1215,13 @@ export async function run(
   createEnvironment: EnvCreator,
   main?: string,
 ) {
-  const env = loadEnv(createEnvironment, extensions);
+  const env = createEnvironment();
+  const origFetch = env.fetch;
+  const origFetchResponse = env.fetchResponse;
+  extensions.forEach((fn) => fn(env));
   const url = typeof wasmUrl === "function" ? await wasmUrl() : wasmUrl;
   const fetchOverridden =
-    Object.prototype.hasOwnProperty.call(env, "fetch") &&
-    !Object.prototype.hasOwnProperty.call(env, "fetchResponse");
+    env.fetch !== origFetch && env.fetchResponse === origFetchResponse;
   if (env.fetchResponse && !fetchOverridden) {
     return await startStreaming(
       modules,

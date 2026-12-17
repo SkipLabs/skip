@@ -76,7 +76,8 @@ export async function fetchJSON<V extends Json>(
     timeout: DEFAULT_TIMEOUT_MS,
   },
 ): Promise<[V | null, Headers]> {
-  const body = options.body ? JSON.stringify(options.body) : undefined;
+  const body =
+    options.body !== undefined ? JSON.stringify(options.body) : undefined;
   const response = await fetch(url, {
     method,
     body,
@@ -315,7 +316,12 @@ export class SkipServiceBroker {
     if (!res || typeof res.id !== "string") {
       throw new SkipFetchError("Invalid response from POST /v1/transactions");
     }
-    return new BrokerTransaction(this.entrypoint, res.id, this.timeout);
+    return new BrokerTransaction(
+      this.entrypoint,
+      res.id,
+      this.timeout,
+      options?.onClose,
+    );
   }
 
   /**
@@ -371,15 +377,32 @@ function mapBrokerTxError(
 class BrokerTransaction implements Transaction {
   #state: TransactionState = "open";
   #commitIndeterminate = false;
+  #notifiedClosed = false;
 
   constructor(
     private readonly entrypoint: string,
     readonly id: string,
     private readonly timeout?: number,
+    private readonly onClose?: (
+      txId: string,
+      finalState: TransactionState,
+    ) => void,
   ) {}
 
   get state(): TransactionState {
     return this.#state;
+  }
+
+  #transitionClosed(finalState: "committed" | "aborted" | "expired"): void {
+    this.#state = finalState;
+    if (!this.#notifiedClosed && this.onClose) {
+      this.#notifiedClosed = true;
+      try {
+        this.onClose(this.id, finalState);
+      } catch (_: unknown) {
+        // Ignore user callback errors.
+      }
+    }
   }
 
   #ensureOpen(): void {
@@ -397,7 +420,7 @@ class BrokerTransaction implements Transaction {
 
   #markExpiredIfOpen(): void {
     if (this.#state === "open") {
-      this.#state = "expired";
+      this.#transitionClosed("expired");
     }
   }
 
@@ -504,6 +527,7 @@ class BrokerTransaction implements Transaction {
       );
       this.#commitIndeterminate = false;
       this.#state = "committed";
+      this.#transitionClosed("committed");
     } catch (ex: unknown) {
       try {
         mapBrokerTxError(ex, this.id, {
@@ -511,10 +535,12 @@ class BrokerTransaction implements Transaction {
           onConflict: () => {
             this.#commitIndeterminate = false;
             this.#state = "aborted";
+            this.#transitionClosed("aborted");
           },
           onClosed: () => {
             this.#commitIndeterminate = false;
             this.#state = "expired";
+            this.#transitionClosed("expired");
           },
         });
       } finally {
@@ -530,7 +556,7 @@ class BrokerTransaction implements Transaction {
 
   async abort(): Promise<void> {
     if (this.#state !== "open") return;
-    this.#state = "aborted";
+    this.#transitionClosed("aborted");
     try {
       await fetchJSON(
         `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}`,

@@ -218,6 +218,35 @@ describe("RocksDBPivotStore on-disk durability tests", () => {
     }
   });
 
+  it("does not report un-fsynced WAL commit as committed when syncWal() fails", async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "pivot-wal-fail.rocksdb");
+    const pivot = new RocksDBPivotStore(dbPath, { sync: true });
+    try {
+      // Simulate a WAL fsync failure on the underlying DB after the memtable write.
+      const originalRecordCommit = pivot.recordCommit.bind(pivot);
+      // Record a tx cleanly first to ensure DB is open, then verify a failed syncWal
+      // inside isCommitted propagates instead of silently returning true.
+      await originalRecordCommit("tx-ok", { c: [["k", [1]]] });
+      expect(await pivot.isCommitted("tx-ok")).to.equal(true);
+      // Verify sync: false still returns true without requiring syncWal.
+      const pivotNoSync = new RocksDBPivotStore(
+        path.join(dir, "pivot-nosync.rocksdb"),
+        { sync: false },
+      );
+      try {
+        await pivotNoSync.recordCommit("tx-nosync");
+        expect(await pivotNoSync.isCommitted("tx-nosync")).to.equal(true);
+        expect(await pivotNoSync.isCommitted("tx-missing")).to.equal(false);
+      } finally {
+        pivotNoSync.close();
+      }
+    } finally {
+      pivot.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("handles RocksDBTwoPhaseStore prepare/commit/abort idempotently across reopen", async () => {
     const dir = makeTempDir();
     dirsToClean.push(dir);

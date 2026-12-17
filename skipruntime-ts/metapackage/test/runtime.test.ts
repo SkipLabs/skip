@@ -68,6 +68,32 @@ void describe("@skiplabs/skip unified runtime entry point", () => {
       /ABI mismatch/,
     );
 
+    // ENOENT during native init must not be misclassified as missing native addon.
+    await assert.rejects(
+      resolveRuntime("auto", {
+        loadNative: () =>
+          Promise.reject(
+            Object.assign(new Error("ENOENT: no such file '/etc/skip.conf'"), {
+              code: "ENOENT",
+            }),
+          ),
+      }),
+      /skip\.conf/,
+    );
+
+    // Missing transitive dependency inside @skipruntime/native must propagate, not fall back.
+    await assert.rejects(
+      resolveRuntime("auto", {
+        loadNative: () =>
+          Promise.reject(
+            makeModuleNotFoundError(
+              "Cannot find package '@skipruntime/core' imported from /app/node_modules/@skipruntime/native/dist/index.js",
+            ),
+          ),
+      }),
+      /@skipruntime\/core/,
+    );
+
     await assert.rejects(
       resolveRuntime("auto", {
         loadNative: () =>

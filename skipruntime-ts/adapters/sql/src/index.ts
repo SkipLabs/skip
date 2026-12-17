@@ -48,6 +48,14 @@ export interface SqlDialect {
    * `SqlTwoPhaseStore.commit()` when `deletePreparedReturningSql` is not used.
    */
   selectPreparedForUpdateSql?(quotedTable: string): string;
+  /** Maximum character length of the primary key column `k` (e.g., 512 for MySQL VARCHAR(512)). */
+  readonly maxKeyChars?: number;
+  /** Maximum UTF-8 byte length of the primary key column `k` (e.g., 4000 for Oracle VARCHAR2(4000)). */
+  readonly maxKeyBytes?: number;
+  /** Maximum character length of `tx_id` (e.g., 255 for MySQL VARCHAR(255)). */
+  readonly maxTxIdChars?: number;
+  /** Maximum UTF-8 byte length of `tx_id` (e.g., 255 for Oracle VARCHAR2(255)). */
+  readonly maxTxIdBytes?: number;
 }
 
 function quoteDouble(ident: string): string {
@@ -88,6 +96,8 @@ export const postgresDialect: SqlDialect = {
     `INSERT INTO ${t} (tx_id, entries) VALUES ($1, $2) ON CONFLICT (tx_id) DO UPDATE SET entries = EXCLUDED.entries`,
   deletePreparedReturningSql: (t) =>
     `DELETE FROM ${t} WHERE tx_id = $1 RETURNING entries`,
+  selectPreparedForUpdateSql: (t) =>
+    `SELECT entries FROM ${t} WHERE tx_id = $1 FOR UPDATE`,
 };
 
 /** MySQL / MariaDB dialect preset (compatible with `mysql2/promise`). */
@@ -105,6 +115,8 @@ export const mysqlDialect: SqlDialect = {
     `INSERT INTO ${t} (tx_id, entries) VALUES (?, ?) ON DUPLICATE KEY UPDATE entries = VALUES(entries)`,
   selectPreparedForUpdateSql: (t) =>
     `SELECT entries FROM ${t} WHERE tx_id = ? FOR UPDATE`,
+  maxKeyChars: 512,
+  maxTxIdChars: 255,
 };
 
 /**
@@ -130,6 +142,8 @@ export const oracleDialect: SqlDialect = {
     `MERGE INTO ${t} dst USING (SELECT :1 AS tx_id FROM dual) src ON (dst.tx_id = src.tx_id) WHEN MATCHED THEN UPDATE SET dst.entries = :2 WHEN NOT MATCHED THEN INSERT (tx_id, entries) VALUES (src.tx_id, :3)`,
   selectPreparedForUpdateSql: (t) =>
     `SELECT entries FROM ${t} WHERE tx_id = :1 FOR UPDATE`,
+  maxKeyBytes: 4000,
+  maxTxIdBytes: 255,
 };
 
 /**
@@ -646,6 +660,58 @@ async function readRowString(
   );
 }
 
+const SQL_TX_COMMITTED = "COMMITTED";
+const SQL_TX_ABORTED = "ABORTED";
+
+const utf8Encoder = new TextEncoder();
+
+function validateDialectTxId(dialect: SqlDialect, txId: string): void {
+  if (
+    dialect.maxTxIdChars !== undefined &&
+    txId.length > dialect.maxTxIdChars
+  ) {
+    throw new SkipPersistenceError(
+      `Transaction ID length (${txId.length} chars) exceeds ${dialect.name} limit of ${dialect.maxTxIdChars} chars.`,
+    );
+  }
+  if (dialect.maxTxIdBytes !== undefined) {
+    const bytes = utf8Encoder.encode(txId).byteLength;
+    if (bytes > dialect.maxTxIdBytes) {
+      throw new SkipPersistenceError(
+        `Transaction ID size (${bytes} bytes) exceeds ${dialect.name} limit of ${dialect.maxTxIdBytes} bytes.`,
+      );
+    }
+  }
+}
+
+function validateDialectEntryKeys<K extends Json, V extends Json>(
+  dialect: SqlDialect,
+  entries: Entry<K, V>[],
+): void {
+  if (dialect.maxKeyChars === undefined && dialect.maxKeyBytes === undefined) {
+    return;
+  }
+  for (const [key] of entries) {
+    const keyStr = canonicalJsonStringify(key);
+    if (
+      dialect.maxKeyChars !== undefined &&
+      keyStr.length > dialect.maxKeyChars
+    ) {
+      throw new SkipPersistenceError(
+        `Serialized key length (${keyStr.length} chars) exceeds ${dialect.name} limit of ${dialect.maxKeyChars} chars.`,
+      );
+    }
+    if (dialect.maxKeyBytes !== undefined) {
+      const bytes = utf8Encoder.encode(keyStr).byteLength;
+      if (bytes > dialect.maxKeyBytes) {
+        throw new SkipPersistenceError(
+          `Serialized key size (${bytes} bytes) exceeds ${dialect.name} limit of ${dialect.maxKeyBytes} bytes.`,
+        );
+      }
+    }
+  }
+}
+
 async function applyDataEntries<K extends Json, V extends Json>(
   tx: SqlExecutor,
   quotedDataTable: string,
@@ -762,6 +828,7 @@ export class SqlStore<K extends Json = Json, V extends Json = Json>
    * @returns A promise that resolves once the SQL transaction commits.
    */
   async save(entries: Entry<K, V>[]): Promise<void> {
+    validateDialectEntryKeys(this.#executor.dialect, entries);
     await this.#ensureSchema();
     await this.#executor.transaction((tx) =>
       applyDataEntries(tx, this.#quotedDataTable, entries),
@@ -855,8 +922,10 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
    */
   async prepare(txId: string, entries: Entry<K, V>[]): Promise<void> {
     validateTxId(txId);
-    await this.#ensureSchema();
     const d = this.#executor.dialect;
+    validateDialectTxId(d, txId);
+    validateDialectEntryKeys(d, entries);
+    await this.#ensureSchema();
     const payload = JSON.stringify(entries);
     await this.#executor.transaction(async (tx) => {
       const selectSql =
@@ -869,6 +938,11 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
           "entries",
           `SqlTwoPhaseStore.prepare('${txId}')`,
         );
+        if (existing === SQL_TX_COMMITTED || existing === SQL_TX_ABORTED) {
+          throw new SkipPersistenceError(
+            `Cannot prepare transaction '${txId}': already finalized (${existing}).`,
+          );
+        }
         if (existing === payload) {
           return;
         }
@@ -885,33 +959,17 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
 
   /**
    * Atomically apply the prepared entries for `txId` into the data table and
-   * remove the staging row inside a single SQL transaction. Idempotent.
+   * record a durable finalization marker inside a single SQL transaction. Idempotent.
    *
    * @param txId - Transaction identifier to commit.
    * @returns A promise that resolves once the SQL transaction commits.
    */
   async commit(txId: string): Promise<void> {
     validateTxId(txId);
-    await this.#ensureSchema();
     const d = this.#executor.dialect;
+    validateDialectTxId(d, txId);
+    await this.#ensureSchema();
     await this.#executor.transaction(async (tx) => {
-      const returningSql =
-        d.deletePreparedReturningSql?.(this.#quotedPrepTable) ?? null;
-      if (returningSql !== null) {
-        const rows = await tx.query(returningSql, [txId]);
-        if (rows.length === 0) {
-          return;
-        }
-        const raw = await readRowString(
-          rows[0]!,
-          "entries",
-          `SqlTwoPhaseStore.commit('${txId}')`,
-        );
-        const entries = JSON.parse(raw) as Entry<K, V>[];
-        await applyDataEntries(tx, this.#quotedDataTable, entries);
-        return;
-      }
-
       const selectSql =
         d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
         `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
@@ -924,49 +982,88 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
         "entries",
         `SqlTwoPhaseStore.commit('${txId}')`,
       );
+      if (raw === SQL_TX_COMMITTED) {
+        return;
+      }
+      if (raw === SQL_TX_ABORTED) {
+        throw new SkipPersistenceError(
+          `Cannot commit transaction '${txId}': already aborted.`,
+        );
+      }
       const entries = JSON.parse(raw) as Entry<K, V>[];
       await applyDataEntries(tx, this.#quotedDataTable, entries);
       await tx.execute(
-        `DELETE FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`,
-        [txId],
+        `UPDATE ${this.#quotedPrepTable} SET entries = ${d.placeholder(1)} WHERE tx_id = ${d.placeholder(2)}`,
+        [SQL_TX_COMMITTED, txId],
       );
     });
   }
 
   /**
-   * Discard the prepared staging row for `txId`. Idempotent.
+   * Discard the prepared staging payload for `txId` and record a durable
+   * aborted marker so a delayed `prepare(txId)` cannot resurrect it. Idempotent.
    *
    * @param txId - Transaction identifier to abort.
-   * @returns A promise that resolves once the staging row is deleted.
+   * @returns A promise that resolves once the abort marker is persisted.
    */
   async abort(txId: string): Promise<void> {
     validateTxId(txId);
-    await this.#ensureSchema();
     const d = this.#executor.dialect;
-    await this.#executor.execute(
-      `DELETE FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`,
-      [txId],
-    );
+    validateDialectTxId(d, txId);
+    await this.#ensureSchema();
+    await this.#executor.transaction(async (tx) => {
+      const selectSql =
+        d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
+        `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
+      const rows = await tx.query(selectSql, [txId]);
+      if (rows.length > 0) {
+        const raw = await readRowString(
+          rows[0]!,
+          "entries",
+          `SqlTwoPhaseStore.abort('${txId}')`,
+        );
+        if (raw === SQL_TX_COMMITTED || raw === SQL_TX_ABORTED) {
+          return;
+        }
+        await tx.execute(
+          `UPDATE ${this.#quotedPrepTable} SET entries = ${d.placeholder(1)} WHERE tx_id = ${d.placeholder(2)}`,
+          [SQL_TX_ABORTED, txId],
+        );
+      } else {
+        await tx.execute(
+          `INSERT INTO ${this.#quotedPrepTable} (tx_id, entries) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
+          [txId, SQL_TX_ABORTED],
+        );
+      }
+    });
   }
 
   /**
-   * List all transaction IDs currently in the prepared staging table.
+   * List all transaction IDs currently staged in the prepared state.
    *
    * @returns Array of prepared transaction IDs.
    */
   async listPrepared(): Promise<string[]> {
     await this.#ensureSchema();
     const rows = await this.#executor.query(
-      `SELECT tx_id FROM ${this.#quotedPrepTable}`,
+      `SELECT tx_id, entries FROM ${this.#quotedPrepTable}`,
     );
     const txIds: string[] = [];
     for (const row of rows) {
-      const raw = await readRowString(
+      const rawEntries = await readRowString(
+        row,
+        "entries",
+        "SqlTwoPhaseStore.listPrepared()",
+      );
+      if (rawEntries === SQL_TX_COMMITTED || rawEntries === SQL_TX_ABORTED) {
+        continue;
+      }
+      const rawTxId = await readRowString(
         row,
         "tx_id",
         "SqlTwoPhaseStore.listPrepared()",
       );
-      txIds.push(raw);
+      txIds.push(rawTxId);
     }
     return txIds;
   }

@@ -18,33 +18,41 @@ class ServerEnv extends BaseEnvironment {
     return "node";
   }
 
+  private async fetchUrl(parsed: URL): Promise<Uint8Array | ArrayBuffer> {
+    if (
+      parsed.protocol === "http:" ||
+      parsed.protocol === "https:" ||
+      parsed.protocol === "data:"
+    ) {
+      const res = await globalThis.fetch(parsed);
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(
+          `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${res.url || String(parsed)}`,
+        );
+      }
+      return res.arrayBuffer();
+    }
+    if (parsed.protocol === "file:") {
+      return fsPromises.readFile(fileURLToPath(parsed));
+    }
+    throw new Error(
+      `Unsupported URL protocol for Wasm module: ${parsed.protocol}`,
+    );
+  }
+
   async fetch(url: URL | string): Promise<Uint8Array | ArrayBuffer> {
     if (url instanceof URL) {
-      if (url.protocol === "http:" || url.protocol === "https:") {
-        const res = await globalThis.fetch(url);
-        if (!res.ok) {
-          throw new Error(
-            `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${res.url || String(url)}`,
-          );
-        }
-        return res.arrayBuffer();
-      }
-      if (url.protocol === "file:") {
-        return fsPromises.readFile(fileURLToPath(url));
-      }
-      throw new Error(
-        `Unsupported URL protocol for Wasm module: ${url.protocol}`,
-      );
+      return this.fetchUrl(url);
     }
     if (typeof url === "string") {
-      if (url.startsWith("http://") || url.startsWith("https://")) {
-        const res = await globalThis.fetch(url);
-        if (!res.ok) {
-          throw new Error(
-            `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${res.url || url}`,
-          );
-        }
-        return res.arrayBuffer();
+      // Treat scheme-prefixed strings (file:, http:, https:, data:) as URLs,
+      // while leaving Windows drive paths like C:\... as filesystem paths.
+      if (
+        /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(url) &&
+        !/^[a-zA-Z]:[\\/]/.test(url)
+      ) {
+        return this.fetchUrl(new URL(url));
       }
       return fsPromises.readFile(url);
     }

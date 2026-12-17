@@ -150,6 +150,71 @@ private fun isOpaqueHandleType(ty: Skbind.AbiType): Bool {
   }
 }
 
+private fun isSupportedFfiPrim(name: String): Bool {
+  name match {
+  | "Void" | "Bool" | "Int" | "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16"
+  | "UInt32" | "Char" | "Float" | "String" ->
+    true
+  | _ -> false
+  }
+}
+
+private fun validateNotValueClass(
+  ctx: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  typeName: String,
+  targetLabel: String,
+  ctxLabel: String,
+): void {
+  typesDir.maybeGet(ctx, SKStore.SID(typeName)) match {
+  | Some(td) if (td.isValue) ->
+    throw Skbind.AbiParseError(
+      `Unsupported value class '${typeName}' in ${targetLabel} ABI (${ctxLabel}): value classes are scalarized and cannot be passed as OpaqueHandle`,
+    )
+  | _ -> void
+  }
+}
+
+private fun validateFunctionTypes(
+  ctx: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  f: Skbind.AbiFunction,
+  targetLabel: String,
+): void {
+  for (p in f.params) {
+    u = p.type.unwrapModifiers();
+    u match {
+    | Skbind.AbiPrim("Void")
+    | Skbind.AbiNever() ->
+      throw Skbind.AbiParseError(
+        `Unsupported Void/Never parameter '${p.name}' in ${targetLabel} ABI (${
+          f.symbol
+        })`,
+      )
+    | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+      args[0].unwrapModifiers() match {
+      | Skbind.AbiApply(name, _) ->
+        validateNotValueClass(ctx, typesDir, name, targetLabel, f.symbol)
+      | _ -> void
+      }
+    | Skbind.AbiApply(name, _) ->
+      validateNotValueClass(ctx, typesDir, name, targetLabel, f.symbol)
+    | _ -> void
+    }
+  };
+  f.returnType.unwrapModifiers() match {
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    args[0].unwrapModifiers() match {
+    | Skbind.AbiApply(name, _) ->
+      validateNotValueClass(ctx, typesDir, name, targetLabel, f.symbol)
+    | _ -> void
+    }
+  | Skbind.AbiApply(name, _) ->
+    validateNotValueClass(ctx, typesDir, name, targetLabel, f.symbol)
+  | _ -> void
+  }
+}
+
 private fun validateWasmType(ty: Skbind.AbiType, ctxLabel: String): void {
   ty.unwrapModifiers() match {
   | Skbind.AbiTparam(name) ->
@@ -159,6 +224,10 @@ private fun validateWasmType(ty: Skbind.AbiType, ctxLabel: String): void {
   | Skbind.AbiFun _ ->
     throw Skbind.AbiParseError(
       `Unsupported AbiFun type in Wasm ABI (${ctxLabel})`,
+    )
+  | Skbind.AbiPrim(name) if (!isSupportedFfiPrim(name)) ->
+    throw Skbind.AbiParseError(
+      `Unsupported primitive type '${name}' in Wasm ABI (${ctxLabel})`,
     )
   | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
     inner = args[0].unwrapModifiers();
@@ -199,7 +268,7 @@ private fun marshalJsToWasm(
   | Skbind.AbiPrim("String") -> `__helpers.exportString(${expr})`
   | Skbind.AbiPrim("Bool") -> `${expr} ? 1 : 0`
   | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
-    `${expr} === null ? 0 : ${marshalJsToWasm(expr, args[0], ctxLabel)}`
+    `${expr} == null ? 0 : ${marshalJsToWasm(expr, args[0], ctxLabel)}`
   | _ -> expr
   }
 }
@@ -213,6 +282,8 @@ private fun marshalWasmToJs(
   ty.unwrapModifiers() match {
   | Skbind.AbiPrim("String") -> `__helpers.importString(${expr})`
   | Skbind.AbiPrim("Bool") -> `${expr} !== 0`
+  | Skbind.AbiPrim("Int8") -> `((${expr} << 24) >> 24)`
+  | Skbind.AbiPrim("Int16") -> `((${expr} << 16) >> 16)`
   | Skbind.AbiPrim("UInt32") -> `(${expr} >>> 0)`
   | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
     `${expr} === 0 ? null : ${marshalWasmToJs(expr, args[0], ctxLabel)}`
@@ -261,6 +332,10 @@ private fun renderWasmExportWrap(f: Skbind.AbiFunction): String {
       `      );`,
       `    },`,
     ].join("\n")
+  } else if (isOpaqueHandleType(f.returnType)) {
+    Array[`    ${sym}(${pNames.join(", ")}) {`, `      ${body}`, `    },`].join(
+      "\n",
+    )
   } else {
     Array[
       `    ${sym}(${pNames.join(", ")}) {`,
@@ -321,6 +396,10 @@ private fun validateNapiType(ty: Skbind.AbiType, ctxLabel: String): void {
     throw Skbind.AbiParseError(
       `Unsupported AbiFun type in N-API ABI (${ctxLabel})`,
     )
+  | Skbind.AbiPrim(name) if (!isSupportedFfiPrim(name)) ->
+    throw Skbind.AbiParseError(
+      `Unsupported primitive type '${name}' in N-API ABI (${ctxLabel})`,
+    )
   | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
     inner = args[0].unwrapModifiers();
     if (!isNullablePointerType(inner)) {
@@ -339,17 +418,20 @@ private fun mapAbiTypeToC(ty: Skbind.AbiType, ctxLabel: String): String {
   | Skbind.AbiPrim(name) ->
     name match {
     | "Void" -> "void"
-    | "Bool" -> "uint32_t"
+    | "Bool" -> "bool"
     | "Int" -> "int64_t"
-    | "Int8" -> "int8_t"
-    | "Int16" -> "int16_t"
-    | "Int32" | "Char" -> "int32_t"
-    | "UInt8" -> "uint8_t"
-    | "UInt16" -> "uint16_t"
-    | "UInt32" -> "uint32_t"
+    // Skip's LLVM backend emits `zeroext i8` / `zeroext i16` for Int8/Int16;
+    // declare the C ABI boundary as unsigned and cast explicitly.
+    | "Int8" | "UInt8" -> "uint8_t"
+    | "Int16" | "UInt16" -> "uint16_t"
+    | "Int32" -> "int32_t"
+    | "UInt32" | "Char" -> "uint32_t"
     | "Float" -> "double"
     | "String" -> "char*"
-    | _ -> "void*"
+    | other ->
+      throw Skbind.AbiParseError(
+        `Unsupported primitive type '${other}' in N-API ABI (${ctxLabel})`,
+      )
     }
   | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
     args[0].unwrapModifiers() match {
@@ -371,11 +453,12 @@ private fun jsToCArg(
   | Skbind.AbiPrim("Bool") -> `RequireBool(env, ${infoExpr}, ${idx})`
   | Skbind.AbiPrim("Int") -> `RequireInt64(env, ${infoExpr}, ${idx})`
   | Skbind.AbiPrim("Int8") ->
-    `RequireIntInRange<int8_t>(env, ${infoExpr}, ${idx}, -128, 127)`
+    `static_cast<uint8_t>(RequireIntInRange<int8_t>(env, ${infoExpr}, ${idx}, -128, 127))`
   | Skbind.AbiPrim("Int16") ->
-    `RequireIntInRange<int16_t>(env, ${infoExpr}, ${idx}, -32768, 32767)`
-  | Skbind.AbiPrim("Int32" | "Char") ->
+    `static_cast<uint16_t>(RequireIntInRange<int16_t>(env, ${infoExpr}, ${idx}, -32768, 32767))`
+  | Skbind.AbiPrim("Int32") ->
     `RequireIntInRange<int32_t>(env, ${infoExpr}, ${idx}, -2147483648LL, 2147483647LL)`
+  | Skbind.AbiPrim("Char") -> `RequireChar(env, ${infoExpr}, ${idx})`
   | Skbind.AbiPrim("UInt8") ->
     `RequireIntInRange<uint8_t>(env, ${infoExpr}, ${idx}, 0, 255)`
   | Skbind.AbiPrim("UInt16") ->
@@ -405,17 +488,14 @@ private fun cToJsVal(
   | Skbind.AbiPrim("Void")
   | Skbind.AbiNever() ->
     `${envExpr}.Undefined()`
-  | Skbind.AbiPrim("Bool") -> `Napi::Boolean::New(${envExpr}, ${valExpr} != 0)`
+  | Skbind.AbiPrim("Bool") -> `Napi::Boolean::New(${envExpr}, ${valExpr})`
   | Skbind.AbiPrim("Int") -> `Napi::BigInt::New(${envExpr}, ${valExpr})`
+  | Skbind.AbiPrim("Int8") ->
+    `Napi::Number::New(${envExpr}, static_cast<double>(static_cast<int8_t>(${valExpr})))`
+  | Skbind.AbiPrim("Int16") ->
+    `Napi::Number::New(${envExpr}, static_cast<double>(static_cast<int16_t>(${valExpr})))`
   | Skbind.AbiPrim(
-    "Int8"
-    | "Int16"
-    | "Int32"
-    | "UInt8"
-    | "UInt16"
-    | "UInt32"
-    | "Char"
-    | "Float",
+    "Int32" | "UInt8" | "UInt16" | "UInt32" | "Char" | "Float",
   ) ->
     `Napi::Number::New(${envExpr}, static_cast<double>(${valExpr}))`
   | Skbind.AbiPrim("String") -> `FromSKString(${envExpr}, ${valExpr})`
@@ -516,21 +596,24 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
       `      : Napi::AsyncWorker(env), deferred_(deferred)${initSep} {}`,
     );
     lines.push("  void Execute() override {");
-    lines.push("    try {");
+    lines.push("    std::string err_msg;");
+    lines.push("    bool has_error = false;");
+    lines.push("    {");
     lines.push(
       "      std::lock_guard<std::recursive_mutex> lock(kSkipRuntimeMutex);",
     );
     lines.push("      ObstackGuard obstack;");
+    lines.push("      try {");
     execArgs = mutable Vector<String>[];
     for (i => p in f.params) {
       if (isStringType(p.type)) {
         lines.push(
-          `      char* sk_str_${i} = sk_string_create(arg_${i}_.data(), static_cast<uint32_t>(arg_${i}_.size()));`,
+          `        char* sk_str_${i} = sk_string_create(arg_${i}_.data(), static_cast<uint32_t>(arg_${i}_.size()));`,
         );
         execArgs.push(`sk_str_${i}`)
       } else if (isOptionStringType(p.type)) {
         lines.push(
-          `      char* sk_str_${i} = arg_${i}_.has_value() ? sk_string_create(arg_${i}_->data(), static_cast<uint32_t>(arg_${i}_->size())) : nullptr;`,
+          `        char* sk_str_${i} = arg_${i}_.has_value() ? sk_string_create(arg_${i}_->data(), static_cast<uint32_t>(arg_${i}_->size())) : nullptr;`,
         );
         execArgs.push(`sk_str_${i}`)
       } else {
@@ -539,24 +622,31 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     };
     callExpr = `${f.symbol}(${execArgs.toArray().join(", ")})`;
     if (cRet == "void") {
-      lines.push(`      ${callExpr};`)
+      lines.push(`        ${callExpr};`)
     } else if (isStringType(f.returnType)) {
-      lines.push(`      char* raw_res = ${callExpr};`);
-      lines.push("      result_ = SKStringToStdString(raw_res);")
+      lines.push(`        char* raw_res = ${callExpr};`);
+      lines.push("        result_ = SKStringToStdString(raw_res);")
     } else if (isOptionStringType(f.returnType)) {
-      lines.push(`      char* raw_res = ${callExpr};`);
+      lines.push(`        char* raw_res = ${callExpr};`);
       lines.push(
-        "      result_ = raw_res != nullptr ? std::optional<std::string>(SKStringToStdString(raw_res)) : std::nullopt;",
+        "        result_ = raw_res != nullptr ? std::optional<std::string>(SKStringToStdString(raw_res)) : std::nullopt;",
       )
     } else {
-      lines.push(`      result_ = ${callExpr};`)
+      lines.push(`        result_ = ${callExpr};`)
     };
-    lines.push("    } catch (const skbinding::SkipException& e) {");
-    lines.push("      SetError(std::string(e.name()) + \": \" + e.what());");
-    lines.push("    } catch (const std::exception& e) {");
-    lines.push("      SetError(e.what());");
-    lines.push("    } catch (...) {");
-    lines.push("      SetError(\"Unknown native exception\");");
+    lines.push("      } catch (const skbinding::SkipException& e) {");
+    lines.push("        err_msg = std::string(e.name()) + \": \" + e.what();");
+    lines.push("        has_error = true;");
+    lines.push("      } catch (const std::exception& e) {");
+    lines.push("        err_msg = e.what();");
+    lines.push("        has_error = true;");
+    lines.push("      } catch (...) {");
+    lines.push("        err_msg = \"Unknown native exception\";");
+    lines.push("        has_error = true;");
+    lines.push("      }");
+    lines.push("    }");
+    lines.push("    if (has_error) {");
+    lines.push("      SetError(err_msg);");
     lines.push("    }");
     lines.push("  }");
     lines.push("  void OnOK() override {");
@@ -776,53 +866,68 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push("  }");
     lines.push("}")
   } else {
-    rawSym = Skbind.escapeCppStringLiteral(f.symbol);
-    defaultRet = cDefaultReturnStmt(cRet);
+    jsProp = Skbind.escapeCppStringLiteral(Skbind.sanitizeIdent(f.symbol));
     lines.push(`${cRet} ${f.symbol}(${params}) {`);
-    lines.push("  try {");
-    lines.push("    auto sk_state = GetSyncToBindingState();");
+    lines.push("  auto sk_state = GetSyncToBindingState();");
     lines.push(
-      "    if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
+      "  if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
     );
-    lines.push(`      ${defaultRet}`);
-    lines.push("    }");
-    lines.push("    Napi::Env sk_env = sk_state->callbacks.Env();");
-    lines.push("    Napi::HandleScope sk_scope(sk_env);");
-    lines.push("    Napi::Object sk_cb = sk_state->callbacks.Value();");
+    lines.push(
+      `    ThrowExternalError("ToBinding callback '${jsProp}' called without active JS binding");`,
+    );
+    lines.push("  }");
+    lines.push("  Napi::Env sk_env = sk_state->callbacks.Env();");
+    lines.push("  Napi::HandleScope sk_scope(sk_env);");
+    lines.push("  Napi::Object sk_cb = sk_state->callbacks.Value();");
     jsArgs = f.params
       .mapWithIndex((i, p) ->
         cToJsVal("sk_env", `sk_arg_${i}_${paramName(p, i)}`, p.type, f.symbol)
       )
       .join(", ");
-    lines.push(`    std::vector<napi_value> sk_args = {${jsArgs}};`);
+    lines.push(`  std::vector<napi_value> sk_args = {${jsArgs}};`);
     if (cRet == "void") {
       lines.push(
-        `    skbinding::CallJSVoidFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `  skbinding::CallJSVoidFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (isOptionStringType(f.returnType)) {
       lines.push(
-        `    return skbinding::CallJSNullableStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `  return skbinding::CallJSNullableStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (cRet == "char*") {
       lines.push(
-        `    return skbinding::CallJSStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `  return skbinding::CallJSStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (cRet == "void*") {
+      if (f.returnType.unwrapModifiers() is Skbind.AbiApply("Option", _)) {
+        lines.push(
+          `  return skbinding::CallJSNullableFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+        )
+      } else {
+        lines.push(
+          `  return skbinding::CallJSFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+        )
+      }
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Bool")) {
       lines.push(
-        `    return skbinding::CallJSNullableFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `  return CallJSBoolFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int")) {
       lines.push(
-        `    return CallJSBigInt64Function(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `  return CallJSBigInt64Function(sk_env, sk_cb, "${jsProp}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int8")) {
+      lines.push(
+        `  return static_cast<uint8_t>(static_cast<int8_t>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args)));`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int16")) {
+      lines.push(
+        `  return static_cast<uint16_t>(static_cast<int16_t>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args)));`,
       )
     } else {
       lines.push(
-        `    return static_cast<${cRet}>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${rawSym}", sk_args));`,
+        `  return static_cast<${cRet}>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args));`,
       )
     };
-    lines.push("  } catch (...) {");
-    lines.push(`    ${defaultRet}`);
-    lines.push("  }");
     lines.push("}")
   };
   lines.toArray().join("\n")
@@ -907,8 +1012,9 @@ fun graph(
     SKStore.StringFile::type,
     context,
     SKStore.DirName::create(`${base}/wasm/export_raw/`),
-    (_ctx, writer, key, values) ~> {
+    (ctx, writer, key, values) ~> {
       f = uniqueValue(values, `exports:${key.value}`);
+      validateFunctionTypes(ctx, abiDirs.types, f, "Wasm");
       writer.set(key, SKStore.StringFile(renderWasmRawExportSig(f)))
     },
   );
@@ -927,8 +1033,9 @@ fun graph(
     SKStore.StringFile::type,
     context,
     SKStore.DirName::create(`${base}/wasm/import_wrap/`),
-    (_ctx, writer, key, values) ~> {
+    (ctx, writer, key, values) ~> {
       f = uniqueValue(values, `imports:${key.value}`);
+      validateFunctionTypes(ctx, abiDirs.types, f, "Wasm");
       writer.set(key, SKStore.StringFile(renderWasmImportWrap(f)))
     },
   );
@@ -938,8 +1045,9 @@ fun graph(
     SKStore.StringFile::type,
     context,
     SKStore.DirName::create(`${base}/napi/tojs_decl/`),
-    (_ctx, writer, key, values) ~> {
+    (ctx, writer, key, values) ~> {
       f = uniqueValue(values, `exports:${key.value}`);
+      validateFunctionTypes(ctx, abiDirs.types, f, "N-API");
       writer.set(key, SKStore.StringFile(renderNapiDecl(f)))
     },
   );
@@ -963,8 +1071,8 @@ fun graph(
       writer.set(
         key,
         SKStore.StringFile(
-          `  skbinding::AddFunction(env, exports, "${Skbind.escapeStringLiteral(
-            f.symbol,
+          `  skbinding::AddFunction(env, exports, "${Skbind.escapeCppStringLiteral(
+            Skbind.sanitizeIdent(f.symbol),
           )}", Wrap_${Skbind.sanitizeIdent(f.symbol)});`,
         ),
       )
@@ -1016,7 +1124,7 @@ fun graph(
       f = uniqueValue(values, `imports:${key.value}`);
       if (f.executionMode == "callback_async") {
         sym = Skbind.sanitizeIdent(f.symbol);
-        rawSym = Skbind.escapeCppStringLiteral(f.symbol);
+        rawSym = Skbind.escapeCppStringLiteral(sym);
         writer.set(
           key,
           SKStore.StringFile(
@@ -1037,8 +1145,9 @@ fun graph(
     SKStore.StringFile::type,
     context,
     SKStore.DirName::create(`${base}/napi/fromjs_impl/`),
-    (_ctx, writer, key, values) ~> {
+    (ctx, writer, key, values) ~> {
       f = uniqueValue(values, `imports:${key.value}`);
+      validateFunctionTypes(ctx, abiDirs.types, f, "N-API");
       writer.set(key, SKStore.StringFile(renderNapiFromJsImpl(f)))
     },
   );
@@ -1323,14 +1432,33 @@ fun graph(
       lines.push("}");
       lines.push("");
       lines.push(
-        "[[maybe_unused]] inline uint32_t RequireBool(Napi::Env env, Napi::Value v, size_t idx) {",
+        "[[maybe_unused]] inline bool RequireBool(Napi::Env env, Napi::Value v, size_t idx) {",
       );
       lines.push("  if (!v.IsBoolean()) {");
       lines.push(
         "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a boolean\");",
       );
       lines.push("  }");
-      lines.push("  return v.As<Napi::Boolean>().Value() ? 1u : 0u;");
+      lines.push("  return v.As<Napi::Boolean>().Value();");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline uint32_t RequireChar(Napi::Env env, Napi::Value v, size_t idx) {",
+      );
+      lines.push("  if (!v.IsNumber()) {");
+      lines.push(
+        "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a number\");",
+      );
+      lines.push("  }");
+      lines.push("  double d = v.As<Napi::Number>().DoubleValue();");
+      lines.push(
+        "  if (!std::isfinite(d) || std::trunc(d) != d || d < 0.0 || d > 1114111.0 || (d >= 55296.0 && d <= 57343.0)) {",
+      );
+      lines.push(
+        "    throw Napi::RangeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a valid Unicode scalar value\");",
+      );
+      lines.push("  }");
+      lines.push("  return static_cast<uint32_t>(d);");
       lines.push("}");
       lines.push("");
       lines.push(
@@ -1479,6 +1607,7 @@ fun graph(
         "",
         "#include <atomic>",
         "#include <cstdint>",
+        "#include <cstring>",
         "#include <memory>",
         "#include <mutex>",
         "#include <optional>",
@@ -1490,6 +1619,8 @@ fun graph(
         "",
         "extern \"C\" {",
         "  uint32_t SKIP_String_byteSize(char* str);",
+        "  char* sk_string_create(const char* buffer, uint32_t size);",
+        "  [[noreturn]] void SkipRuntime_throwExternalException(char*, char*, char*);",
         "}",
         "",
         "namespace {",
@@ -1504,14 +1635,18 @@ fun graph(
       };
       lines.push("");
       lines.push("  // Must only be called on the JS thread owning `env`.");
-      lines.push("  void ShutdownOnJsThread() {");
+      lines.push("  void ShutdownOnJsThread(bool on_env_teardown = false) {");
       lines.push("    std::lock_guard<std::mutex> lock(tsfn_mutex);");
       lines.push("    if (closed.exchange(true)) { return; }");
       for (rel in readCollected(ctx, napiFromJsTsfnReleaseAll)) {
         lines.push(rel)
       };
-      lines.push("    callbacks.Reset();");
-      lines.push("    callbacks.SuppressDestruct();");
+      lines.push("    if (on_env_teardown) {");
+      lines.push("      callbacks.SuppressDestruct();");
+      lines.push("    } else {");
+      lines.push("      callbacks.Reset();");
+      lines.push("      callbacks.SuppressDestruct();");
+      lines.push("    }");
       lines.push("  }");
       lines.push("  ~GeneratedToBindingState() = default;");
       lines.push("};");
@@ -1542,7 +1677,9 @@ fun graph(
       lines.push("        kAsyncToBindingState.reset();");
       lines.push("      }");
       lines.push("    }");
-      lines.push("    state->ShutdownOnJsThread();");
+      lines.push("    try {");
+      lines.push("      state->ShutdownOnJsThread(true);");
+      lines.push("    } catch (...) {}");
       lines.push("  }");
       lines.push("}");
       lines.push("");
@@ -1579,31 +1716,64 @@ fun graph(
       lines.push("}");
       lines.push("");
       lines.push(
+        "[[noreturn, maybe_unused]] inline void ThrowExternalError(const char* msg) {",
+      );
+      lines.push("  char* sk_empty = sk_string_create(\"\", 0);");
+      lines.push(
+        "  char* sk_msg = sk_string_create(msg, static_cast<uint32_t>(std::strlen(msg)));",
+      );
+      lines.push(
+        "  SkipRuntime_throwExternalException(sk_empty, sk_msg, sk_empty);",
+      );
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline bool CallJSBoolFunction(Napi::Env env, Napi::Object binding, const char* name, const std::vector<napi_value>& args) {",
+      );
+      lines.push("  if (!skbinding::JSCheckFunction(binding, name)) {");
+      lines.push("    ThrowExternalError(\"Invalid function callback\");");
+      lines.push("  }");
+      lines.push(
+        "  Napi::Function fn = binding.Get(name).As<Napi::Function>();",
+      );
+      lines.push("  bool out = false;");
+      lines.push(
+        "  skbinding::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+      );
+      lines.push("    if (!res.IsBoolean()) {");
+      lines.push("      ThrowExternalError(\"Invalid function return type\");");
+      lines.push("    }");
+      lines.push("    out = res.As<Napi::Boolean>().Value();");
+      lines.push("    return nullptr;");
+      lines.push("  }, [](Napi::Env) {});");
+      lines.push("  return out;");
+      lines.push("}");
+      lines.push("");
+      lines.push(
         "[[maybe_unused]] inline int64_t CallJSBigInt64Function(Napi::Env env, Napi::Object binding, const char* name, const std::vector<napi_value>& args) {",
       );
-      lines.push("  Napi::Value prop = binding.Get(name);");
-      lines.push("  if (!prop.IsFunction()) {");
-      lines.push(
-        "    throw Napi::TypeError::New(env, std::string(\"Callback '\") + name + \"' is not a function\");",
-      );
+      lines.push("  if (!skbinding::JSCheckFunction(binding, name)) {");
+      lines.push("    ThrowExternalError(\"Invalid function callback\");");
       lines.push("  }");
       lines.push(
-        "  Napi::Value res = prop.As<Napi::Function>().Call(binding, args);",
+        "  Napi::Function fn = binding.Get(name).As<Napi::Function>();",
       );
-      lines.push("  if (!res.IsBigInt()) {");
+      lines.push("  int64_t out = 0;");
       lines.push(
-        "    throw Napi::TypeError::New(env, std::string(\"Callback '\") + name + \"' must return a BigInt\");",
+        "  skbinding::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
       );
-      lines.push("  }");
-      lines.push("  bool lossless = false;");
+      lines.push("    if (!res.IsBigInt()) {");
+      lines.push("      ThrowExternalError(\"Invalid function return type\");");
+      lines.push("    }");
+      lines.push("    bool lossless = false;");
+      lines.push("    out = res.As<Napi::BigInt>().Int64Value(&lossless);");
+      lines.push("    if (!lossless) {");
       lines.push(
-        "  int64_t out = res.As<Napi::BigInt>().Int64Value(&lossless);",
+        "      ThrowExternalError(\"Callback return value overflows int64\");",
       );
-      lines.push("  if (!lossless) {");
-      lines.push(
-        "    throw Napi::RangeError::New(env, std::string(\"Callback '\") + name + \"' return value overflows int64\");",
-      );
-      lines.push("  }");
+      lines.push("    }");
+      lines.push("    return nullptr;");
+      lines.push("  }, [](Napi::Env) {});");
       lines.push("  return out;");
       lines.push("}");
       lines.push("");

@@ -732,6 +732,53 @@ function initPersistenceIntegrationTests(
         await service.close();
       }
     });
+    it("blocks non-persisted writes during degraded mode so pending mixed 2PC fork can still drain", async () => {
+      const pivot = new MemoryPivotStore();
+      const s1 = new MemoryTwoPhaseStore();
+      const service = await initService({
+        pivotStore: pivot,
+        inputs: {
+          persisted: new InputDefinition([], s1),
+          ephemeral: new InputDefinition([]),
+        },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        s1.failCommitAlways = true;
+        let mixedErr: unknown = null;
+        try {
+          await service.updateAll({
+            persisted: [["p1", [1]]],
+            ephemeral: [["e1", [1]]],
+          });
+        } catch (ex: unknown) {
+          mixedErr = ex;
+        }
+        expect(mixedErr).to.be.instanceOf(SkipPersistenceError);
+
+        // Non-persisted writes must also be blocked while the mixed 2PC fork is pending.
+        let ephErr: unknown = null;
+        try {
+          await service.update("ephemeral", [["e1", [2]]]);
+        } catch (ex: unknown) {
+          ephErr = ex;
+        }
+        expect(ephErr).to.be.instanceOf(SkipPersistenceError);
+
+        // Once the secondary store recovers, drainPendingCommits() merges cleanly.
+        s1.failCommitAlways = false;
+        await service.drainPendingCommits();
+        expect(await service.getAll("col", "persisted")).to.deep.equal([
+          ["p1", [1]],
+        ]);
+        expect(await service.getAll("col", "ephemeral")).to.deep.equal([
+          ["e1", [1]],
+        ]);
+      } finally {
+        await service.close();
+      }
+    });
   });
 }
 

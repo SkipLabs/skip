@@ -301,7 +301,8 @@ fun testReactiveGraphEmitsAllTargets(): void {
   T.expectTrue(fromjs.contains("sk_state->tsfn_host_notify.NonBlockingCall("));
   T.expectTrue(fromjs.contains("std::unique_ptr<SkPayload>"));
   T.expectFalse(fromjs.contains("return char*{};"));
-  T.expectTrue(fromjs.contains("return nullptr;"));
+  T.expectTrue(fromjs.contains("ThrowExternalError("));
+  T.expectTrue(fromjs.contains("ShutdownOnJsThread(true)"));
   T.expectTrue(
     fromjs.contains(
       "CallJSBigInt64Function(sk_env, sk_cb, \"host_get_id\", sk_args)",
@@ -558,6 +559,160 @@ fun testRejectsUnsupportedOptionScalarAndUnsafeFilename(): void {
   T.expectThrow(() ->
     _ = Skbind.writeGeneratedFiles(ctx2, "/tmp/skbind-bad-out", badDir)
   )
+}
+
+@test
+fun testSkbindJsAbiSafetyAndEdgeCases(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "x86_64-pc-linux-gnu",
+    "exports": [
+      {
+        "symbol": "make_shape",
+        "skip_name": "makeShape",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [
+          {"name": "c", "type": {"kind": "primitive", "name": "Char"}, "mutable": false},
+          {"name": "b", "type": {"kind": "primitive", "name": "Bool"}, "mutable": false}
+        ],
+        "return_type": {"kind": "apply", "name": "Shape", "args": []}
+      },
+      {
+        "symbol": "neg_i8",
+        "skip_name": "negI8",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Int8"}
+      },
+      {
+        "symbol": "get",
+        "skip_name": "get",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Int16"}
+      }
+    ],
+    "imports": [
+      {
+        "symbol": "host_is_enabled",
+        "skip_name": "hostIsEnabled",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Bool"}
+      },
+      {
+        "symbol": "host_get_shape",
+        "skip_name": "hostGetShape",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "apply", "name": "Shape", "args": []}
+      }
+    ],
+    "types": {
+      "Shape": {
+        "kind": "class",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": [],
+        "fields": [],
+        "children": []
+      }
+    }
+  }`;
+  doc = Skbind.parseAbiJson(abiJson);
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, doc);
+  ctx.update();
+
+  wasm = out.get(ctx, SKStore.SID("wasm.generated.ts")).value;
+  // Int8/Int16 sign-extension in Wasm
+  T.expectTrue(wasm.contains("((__rawRes << 24) >> 24)"));
+  T.expectTrue(wasm.contains("((__rawRes << 16) >> 16)"));
+  // Wasm export returning OpaqueHandle must not destroy obstack via runWithGC
+  T.expectTrue(
+    wasm.contains("make_shape(_p_0_c, _p_1_b) {\n      const __rawRes ="),
+  );
+
+  tojs = out.get(ctx, SKStore.SID("tojs.generated.cc")).value;
+  // Char scalar validation + bool ABI + sanitized JS property name for reserved word 'get'
+  T.expectTrue(tojs.contains("RequireChar(env, info[0], 0)"));
+  T.expectTrue(tojs.contains("bool sk_arg_1 = RequireBool(env, info[1], 1);"));
+  T.expectTrue(
+    tojs.contains("skbinding::AddFunction(env, exports, \"get_\", Wrap_get_);"),
+  );
+
+  fromjs = out.get(ctx, SKStore.SID("fromjs.generated.cc")).value;
+  // Bool sync import uses CallJSBoolFunction; non-optional OpaqueHandle uses CallJSFunction
+  T.expectTrue(
+    fromjs.contains("CallJSBoolFunction(sk_env, sk_cb, \"host_is_enabled\""),
+  );
+  T.expectTrue(
+    fromjs.contains(
+      "skbinding::CallJSFunction(sk_env, sk_cb, \"host_get_shape\"",
+    ),
+  );
+
+  // Value class in ABI must be rejected
+  valClassJson = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "norm",
+      "skip_name": "norm",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [{"name": "p", "type": {"kind": "apply", "name": "Point", "args": []}, "mutable": false}],
+      "return_type": {"kind": "primitive", "name": "Float"}
+    }],
+    "imports": [],
+    "types": {
+      "Point": {"kind": "class", "is_value": true, "is_mutable": false, "is_native": false, "tparams": [], "fields": [], "children": []}
+    }
+  }`;
+  ctxVal = SKStore.Context::create{}.mclone();
+  abiVal = Skbind.AbiDirs::create(ctxVal);
+  _ = SkbindJs.graph(ctxVal, abiVal);
+  abiVal.writeDocument(ctxVal, Skbind.parseAbiJson(valClassJson));
+  T.expectThrow(() -> ctxVal.update());
+
+  // Malformed Option arity must be rejected at parse time
+  badOptArity = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [{
+      "symbol": "bad_opt_arity",
+      "skip_name": "badOptArity",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "apply", "name": "Option", "args": []}
+    }],
+    "imports": [],
+    "types": {}
+  }`;
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(badOptArity))
 }
 
 module end;
