@@ -1109,8 +1109,9 @@ private fun runInner(
     AbiEmit.writeIfChanged(abiPath, renderedAbiOpt.fromSome())
   });
 
-  // Emit atomic declarative build manifests after a fully successful build,
-  // reading all active declbuild stages under a single pinned `Contexts` root.
+  // Emit C compiler/header-scan warnings once and write atomic declarative
+  // build manifests after a fully successful build, reading all active
+  // declbuild stages under a single pinned `Contexts` root.
   declOpt.each(dc -> {
     if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
       readStageIds = mutable Vector<String>[];
@@ -1152,7 +1153,23 @@ private fun runInner(
           cObjs,
           resObjs,
         );
+        for (w in br.manifest.warnings) {
+          print_error(`warning: ${w}\n`)
+        };
         BuildDriver.writeManifests(config, Some(br))
+      })
+    } else if (dc.hasC) {
+      graph.read(cId, s -> {
+        cObjs = readEagerValuesReadonly(
+          s,
+          BuildRunner.kCObjectsDir,
+          BuildRunner.CompiledObjFile::type,
+        );
+        for (o in cObjs.sortedBy(x ~> x.srcPath)) {
+          for (w in o.warnings) {
+            print_error(`warning: ${w}\n`)
+          }
+        }
       })
     }
   })
