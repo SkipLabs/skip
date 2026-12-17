@@ -2855,4 +2855,80 @@ fun testDefaultForkSynchronizerRejectsConflictingFeedBindAndUnbind(): void {
   T.expectTrue(res2 is Failure(SKStore.ConcurrentFork _))
 }
 
+class ReallocCheckingPostponable(
+  tag: String,
+  logPath: String,
+  inDir: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+) extends SKStore.FPostponable {
+  protected fun perform(_context: readonly SKStore.Context): void {
+    // Re-enter SKStore and churn persistent-heap allocations to ensure any
+    // prematurely freed `contexts` slot would be clobbered before reading `this`.
+    SKStore.runWithGc(SKStore.Context::create{}, c ~> {
+      for (i in Range(0, 32)) {
+        this.inDir.writeArray(c, SKStore.IID(1000 + i), Array[SKStore.IntFile(i)])
+      };
+      c.update();
+      SKStore.CStop()
+    });
+    prev = if (FileSystem.exists(this.logPath)) {
+      FileSystem.readTextFile(this.logPath)
+    } else {
+      ""
+    };
+    FileSystem.writeTextFile(this.logPath, `${prev}${this.tag}\n`)
+  }
+}
+
+@test
+fun testForkOpsPinContextsUntilPostponedActionsComplete(): void {
+  logPath = `/tmp/skstore-fork-pin-${Time.time_ns()}.log`;
+  if (FileSystem.exists(logPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+  try {
+    ctx = SKStore.Context::mcreate{};
+    inDir = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/fork-pin/in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(0))],
+    );
+    ctx.update();
+    SKStore.gContextInit(ctx.clone());
+
+    forkName = "pin-remove-fork";
+    SKStore.fork(forkName, None());
+    try {
+      dynamicTag = `pin-tag-${Time.time_ns()}-payload`;
+      SKStore.runWithGc(
+        ctx.clone(),
+        c ~> {
+          _ = c.mkdir(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/fork-pin/local/"),
+            Array[],
+            true,
+            None(),
+            Some(
+              ReallocCheckingPostponable(dynamicTag, logPath, inDir, c.getTick()),
+            ),
+          );
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(forkName),
+      );
+      SKStore.removeFork(forkName);
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), `${dynamicTag}\n`)
+    } finally {
+      if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", logPath])
+  };
+}
+
 module end;
