@@ -622,6 +622,48 @@ private fun incrementalBlockParseParityAndReuse(): void {
     T.expectEq(multiBlocks[0].key, "type:Alias#0", "multi-line type key");
     T.expectEq(multiBlocks[1].key, "fun:afterAnnot#0", "@annot(')') fun key");
 
+    // Multi-line block comment followed by a declaration on its closing line
+    // must not split inside the comment.
+    commentSrc =
+      "class Bare(x: Int)\n" +
+      "/* line 1\n" +
+      "   line 2 */ fun afterComment(): Int {\n" +
+      "  1\n" +
+      "}\n" +
+      "fun tail(): Int {\n" +
+      "  2\n" +
+      "}\n";
+    commentBlocks = SkipBlockParse.splitTopLevelBlocks(
+      commentSrc,
+      0,
+    ).fromSome();
+    for (cb in commentBlocks) {
+      res = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(cb.kind, cb.moduleNameOpt, cb.text),
+        cb.key,
+      );
+      T.expectTrue(res.ok, `comment block ${cb.key} must parse cleanly`);
+    };
+
+    // Named-parameter classes (`class Foo {\n  x: Int,\n} extends Bar { ... }`)
+    // must not split after the closing `}` of the parameter list.
+    namedClsSrc =
+      "base class Bar {\n  fun f(): Int;\n}\n" +
+      "class Named1 {\n  x: Int,\n} extends Bar {\n  fun f(): Int {\n    this.x\n  }\n}\n" +
+      "class Named2 {\n  x: Int,\n}\nextends Bar {\n  fun f(): Int {\n    this.x\n  }\n}\n" +
+      "class Named3 {\n  x: Int,\n} extends Bar\n{\n  fun f(): Int {\n    this.x\n  }\n}\n";
+    namedBlocks = SkipBlockParse.splitTopLevelBlocks(namedClsSrc, 0).fromSome();
+    T.expectEq(namedBlocks.size(), 4, "named-parameter classes stay intact");
+    for (nb in namedBlocks) {
+      res = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(nb.kind, nb.moduleNameOpt, nb.text),
+        nb.key,
+      );
+      T.expectTrue(res.ok, `named class block ${nb.key} must parse cleanly`);
+    };
+
     // `SKC_NO_BLOCK_PARSE=0` must not disable splitting; `=1` must disable it.
     prevNo = Environ.varOpt("SKC_NO_BLOCK_PARSE");
     try {
@@ -697,6 +739,63 @@ private fun incrementalBlockParseParityAndReuse(): void {
     | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
     }
   }
+}
+
+fun layoutHashIncludesTaggedInt(): void {
+  clsTyp = ReactiveGIR.GTapply(
+    ReactiveGIR.FrontEndLazyGClass("MyTag"),
+    DeepFrozen(),
+    Array[],
+  );
+  cls = ReactiveIR.ClassId("MyTag", clsTyp);
+  intCls = ReactiveIR.ClassId("Int", ReactiveGIR.gtInt);
+  intSlot = ReactiveLayout.Slot(
+    "x",
+    ReactiveIR.Ty(intCls, DeepFrozen()),
+    ReactiveIR.SInt(64),
+    0,
+  );
+  baseLayout = ReactiveLayout.ClassLayout(
+    cls,
+    ReactiveLayout.LObject(),
+    Array[intSlot],
+    8,
+    Array[0],
+    Array["MyBase", "MyTag"],
+    "MyTag",
+  );
+  ti1 = ReactiveLayout.TaggedIntInfo(1, 0, 1, 1, "x");
+  ti2 = ReactiveLayout.TaggedIntInfo(3, 1, 3, 7, "x");
+  ti3 = ReactiveLayout.TaggedIntInfo(3, 2, 5, 7, "x");
+  hNone = ReactiveEmit.computeLayoutHash(baseLayout, false);
+  hSingle = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedInt => Some(ti1)},
+    false,
+  );
+  hMulti1 = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedInt => Some(ti2)},
+    false,
+  );
+  hMulti2 = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedInt => Some(ti3)},
+    false,
+  );
+  T.expectNe(hNone, hSingle, "taggedInt must affect layoutHash");
+  T.expectNe(hSingle, hMulti1, "shift/subtag change must affect layoutHash");
+  T.expectNe(hMulti1, hMulti2, "subtag change must affect layoutHash");
+
+  sub1 = ReactiveLayout.TaggedIntSubclass(cls, "MyTag", ti1);
+  sub2 = ReactiveLayout.TaggedIntSubclass(cls, "MyTag", ti2);
+  hSub1 = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedSubclasses => Array[sub1]},
+    false,
+  );
+  hSub2 = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedSubclasses => Array[sub2]},
+    false,
+  );
+  T.expectNe(hNone, hSub1, "taggedSubclasses must affect layoutHash");
+  T.expectNe(hSub1, hSub2, "taggedSubclasses encoding change must affect hash");
 }
 
 fun logMacroMetadata(): void {
@@ -3200,6 +3299,10 @@ untracked fun main(): void {
       T.Test{
         name => "block_parse_parity_and_reuse",
         func => () ~> incrementalBlockParseParityAndReuse(),
+      },
+      T.Test{
+        name => "layout_hash_includes_tagged_int",
+        func => () ~> layoutHashIncludesTaggedInt(),
       },
       T.Test{name => "log_macro_metadata", func => () ~> logMacroMetadata()},
       T.Test{name => "log_macro_end_to_end", func => () ~> logMacroEndToEnd()},
