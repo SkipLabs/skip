@@ -1,0 +1,385 @@
+// Licensed under the MIT License.
+//
+// Microbenchmarks comparing boxed classes, 64-bit @tagged_int classes, and
+// narrow KTaggedInt / closed all-tagged base classes (issue #154):
+//   - compact i8/i16/i32 NOSCAN array & Option<T> sentinel footprint/scan
+//   - value class containing KTaggedInt fields + Option<ValueClass>
+//   - closed all-tagged base-class TypeSwitch & virtual dispatch
+//
+// Invoked as: bench_tagged_int_narrow <boxed|tagged64|narrow> [--quick]
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+  regPct: Float = 5.0,
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":${regPct}}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+// ---------------------------------------------------------------------------
+// 1. Standalone small integer wrapper: Boxed vs 64-bit @tagged_int vs KTaggedInt
+// ---------------------------------------------------------------------------
+
+class BoxedSmall(v: Int)
+
+@tagged_int
+class Tagged64Small(
+  v: Int,
+)
+
+@tagged_int("7")
+class NarrowSmall7(
+  v: Int,
+)
+
+@tagged_int("12")
+class NarrowPort12(
+  v: Int,
+)
+
+value class BoxedPair(a: BoxedSmall, b: BoxedSmall)
+value class Tagged64Pair(a: Tagged64Small, b: Tagged64Small)
+value class NarrowPair(a: NarrowSmall7, b: NarrowPort12)
+
+// ---------------------------------------------------------------------------
+// 2. Closed 2-variant hierarchy: Boxed vs 64-bit @tagged_int vs Closed Narrow
+// ---------------------------------------------------------------------------
+
+base class BoxedClosedBase {
+  fun eval(): Int;
+}
+
+class BoxedClosedA(v: Int) extends BoxedClosedBase {
+  fun eval(): Int {
+    this.v * 2 + 1
+  }
+}
+
+class BoxedClosedB(v: Int) extends BoxedClosedBase {
+  fun eval(): Int {
+    this.v * 3 - 1
+  }
+}
+
+base class Tagged64ClosedBase {
+  fun eval(): Int;
+}
+
+@tagged_int
+class Tagged64ClosedA(
+  v: Int,
+) extends Tagged64ClosedBase {
+  fun eval(): Int {
+    this.v * 2 + 1
+  }
+}
+
+@tagged_int
+class Tagged64ClosedB(
+  v: Int,
+) extends Tagged64ClosedBase {
+  fun eval(): Int {
+    this.v * 3 - 1
+  }
+}
+
+base class NarrowClosedBase {
+  fun eval(): Int;
+}
+
+@tagged_int
+class NarrowClosedA(
+  v: Int32,
+) extends NarrowClosedBase {
+  fun eval(): Int {
+    this.v.toInt() * 2 + 1
+  }
+}
+
+@tagged_int
+class NarrowClosedB(
+  v: Int32,
+) extends NarrowClosedBase {
+  fun eval(): Int {
+    this.v.toInt() * 3 - 1
+  }
+}
+
+@no_inline
+fun sink(x: Int): void {
+  if (x == -123456789123456789) {
+    print_string("sink")
+  }
+}
+
+@no_inline
+fun runBoxed(n: Int, reps: Int): void {
+  // 1. Array<?BoxedSmall> fill + scan
+  t0 = Time.time_ns();
+  optArr = Array::fillBy(n, i ->
+    if (i.and(3) == 0) None() else Some(BoxedSmall(i.and(63)))
+  );
+  t1 = Time.time_ns();
+  emitMetric("opt_array_alloc_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = Time.time_ns();
+  sum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in optArr) {
+      o match {
+      | None() -> void
+      | Some(BoxedSmall(v)) -> !sum = sum + v
+      }
+    }
+  };
+  t3 = Time.time_ns();
+  sink(sum);
+  emitMetric("opt_array_scan_ms", elapsedMs(t2, t3), "ms");
+
+  // 2. Array<?BoxedPair> fill + scan
+  t4 = Time.time_ns();
+  pairArr = Array::fillBy(n / 2, i ->
+    if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(BoxedPair(BoxedSmall(i.and(63)), BoxedSmall(i.and(2047))))
+    }
+  );
+  t5 = Time.time_ns();
+  emitMetric("pair_opt_alloc_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = Time.time_ns();
+  pSum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in pairArr) {
+      o match {
+      | None() -> void
+      | Some(BoxedPair(a, b)) -> !pSum = pSum + a.v + b.v
+      }
+    }
+  };
+  t7 = Time.time_ns();
+  sink(pSum);
+  emitMetric("pair_opt_scan_ms", elapsedMs(t6, t7), "ms");
+
+  // 3. Closed base TypeSwitch + virtual dispatch
+  baseArr: Array<BoxedClosedBase> = Array::fillBy(n / 2, i ->
+    if (i.and(1) == 0) BoxedClosedA(i) else BoxedClosedB(i)
+  );
+  t8 = Time.time_ns();
+  mSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !mSum =
+        mSum +
+        (x match {
+        | BoxedClosedA(v) -> v + 1
+        | BoxedClosedB(v) -> v - 1
+        })
+    }
+  };
+  t9 = Time.time_ns();
+  sink(mSum);
+  emitMetric("closed_match_ms", elapsedMs(t8, t9), "ms");
+
+  t10 = Time.time_ns();
+  vSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !vSum = vSum + x.eval()
+    }
+  };
+  t11 = Time.time_ns();
+  sink(vSum);
+  emitMetric("closed_vcall_ms", elapsedMs(t10, t11), "ms");
+  localGC();
+  sink(optArr.size() + pairArr.size() + baseArr.size())
+}
+
+@no_inline
+fun runTagged64(n: Int, reps: Int): void {
+  t0 = Time.time_ns();
+  optArr = Array::fillBy(n, i ->
+    if (i.and(3) == 0) None() else Some(Tagged64Small(i.and(63)))
+  );
+  t1 = Time.time_ns();
+  emitMetric("opt_array_alloc_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = Time.time_ns();
+  sum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in optArr) {
+      o match {
+      | None() -> void
+      | Some(Tagged64Small(v)) -> !sum = sum + v
+      }
+    }
+  };
+  t3 = Time.time_ns();
+  sink(sum);
+  emitMetric("opt_array_scan_ms", elapsedMs(t2, t3), "ms");
+
+  t4 = Time.time_ns();
+  pairArr = Array::fillBy(n / 2, i ->
+    if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(Tagged64Pair(Tagged64Small(i.and(63)), Tagged64Small(i.and(2047))))
+    }
+  );
+  t5 = Time.time_ns();
+  emitMetric("pair_opt_alloc_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = Time.time_ns();
+  pSum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in pairArr) {
+      o match {
+      | None() -> void
+      | Some(Tagged64Pair(a, b)) -> !pSum = pSum + a.v + b.v
+      }
+    }
+  };
+  t7 = Time.time_ns();
+  sink(pSum);
+  emitMetric("pair_opt_scan_ms", elapsedMs(t6, t7), "ms");
+
+  baseArr: Array<Tagged64ClosedBase> = Array::fillBy(n / 2, i ->
+    if (i.and(1) == 0) Tagged64ClosedA(i) else Tagged64ClosedB(i)
+  );
+  t8 = Time.time_ns();
+  mSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !mSum =
+        mSum +
+        (x match {
+        | Tagged64ClosedA(v) -> v + 1
+        | Tagged64ClosedB(v) -> v - 1
+        })
+    }
+  };
+  t9 = Time.time_ns();
+  sink(mSum);
+  emitMetric("closed_match_ms", elapsedMs(t8, t9), "ms");
+
+  t10 = Time.time_ns();
+  vSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !vSum = vSum + x.eval()
+    }
+  };
+  t11 = Time.time_ns();
+  sink(vSum);
+  emitMetric("closed_vcall_ms", elapsedMs(t10, t11), "ms");
+  localGC();
+  sink(optArr.size() + pairArr.size() + baseArr.size())
+}
+
+@no_inline
+fun runNarrow(n: Int, reps: Int): void {
+  t0 = Time.time_ns();
+  optArr = Array::fillBy(n, i ->
+    if (i.and(3) == 0) None() else Some(NarrowSmall7(i.and(63)))
+  );
+  t1 = Time.time_ns();
+  emitMetric("opt_array_alloc_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = Time.time_ns();
+  sum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in optArr) {
+      o match {
+      | None() -> void
+      | Some(NarrowSmall7(v)) -> !sum = sum + v
+      }
+    }
+  };
+  t3 = Time.time_ns();
+  sink(sum);
+  emitMetric("opt_array_scan_ms", elapsedMs(t2, t3), "ms");
+
+  t4 = Time.time_ns();
+  pairArr = Array::fillBy(n / 2, i ->
+    if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(NarrowPair(NarrowSmall7(i.and(63)), NarrowPort12(i.and(2047))))
+    }
+  );
+  t5 = Time.time_ns();
+  emitMetric("pair_opt_alloc_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = Time.time_ns();
+  pSum = 0;
+  for (_ in Range(0, reps)) {
+    for (o in pairArr) {
+      o match {
+      | None() -> void
+      | Some(NarrowPair(a, b)) -> !pSum = pSum + a.v + b.v
+      }
+    }
+  };
+  t7 = Time.time_ns();
+  sink(pSum);
+  emitMetric("pair_opt_scan_ms", elapsedMs(t6, t7), "ms");
+
+  baseArr: Array<NarrowClosedBase> = Array::fillBy(n / 2, i ->
+    if (i.and(1) == 0) {
+      NarrowClosedA(Int32::truncate(i))
+    } else {
+      NarrowClosedB(Int32::truncate(i))
+    }
+  );
+  t8 = Time.time_ns();
+  mSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !mSum =
+        mSum +
+        (x match {
+        | NarrowClosedA(v) -> v.toInt() + 1
+        | NarrowClosedB(v) -> v.toInt() - 1
+        })
+    }
+  };
+  t9 = Time.time_ns();
+  sink(mSum);
+  emitMetric("closed_match_ms", elapsedMs(t8, t9), "ms");
+
+  t10 = Time.time_ns();
+  vSum = 0;
+  for (_ in Range(0, reps)) {
+    for (x in baseArr) {
+      !vSum = vSum + x.eval()
+    }
+  };
+  t11 = Time.time_ns();
+  sink(vSum);
+  emitMetric("closed_vcall_ms", elapsedMs(t10, t11), "ms");
+  localGC();
+  sink(optArr.size() + pairArr.size() + baseArr.size())
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  mode = if (args.size() >= 2) args[1] else "narrow";
+  quick = args.any(a -> a == "--quick");
+  n = if (quick) 500000 else 4000000;
+  reps = if (quick) 4 else 16;
+  mode match {
+  | "boxed" -> runBoxed(n, reps)
+  | "tagged64" -> runTagged64(n, reps)
+  | "narrow" -> runNarrow(n, reps)
+  | _ -> invariant_violation(`Unknown mode: ${mode}`)
+  }
+}
