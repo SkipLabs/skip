@@ -116,6 +116,7 @@ BIN_SKDB_SCRIPTS=(
 # CI step helpers called by Buildkite jobs.
 BIN_COMPILER_SCRIPTS=(
   bin/ci_compiler_build.sh
+  bin/ci_compiler_aux.sh
   bin/ci_stage0_cache.sh
 )
 BIN_COMPILER_TEST_SCRIPTS=(
@@ -165,9 +166,9 @@ shopt -s globstar nullglob
 # Skargo package directory stands for that package's job, and the compiler
 # package's three jobs (COMPILER_JOBS below) are named individually.
 declare -A TEST_ONLY_PATHS=(
-  # C regression tests run by the compiler job's "Run runtime regressions"
-  # step only; prelude's build.sk and runtime/Makefile do not compile them.
-  [skiplang/prelude/runtime/tests]=compiler
+  # C/Wasm regression tests run by compiler-aux only; prelude's build.sk and
+  # runtime/Makefile do not compile them.
+  [skiplang/prelude/runtime/tests]=compiler-aux
   # The language suite: tests/tests.sk also reads invalid_tests/, and only the
   # compiler-tests job runs it. `make STAGE=1` builds the binaries alone.
   # Reactive backend codegen/DWARF tests under tests/reactive/ are run by
@@ -178,9 +179,9 @@ declare -A TEST_ONLY_PATHS=(
   # The backend regression runner, its test modules and the helpers they
   # import or compile, run only by backend-regressions -- except
   # incremental_profile.py, which wraps the build, language-suite and backend
-  # steps of all three compiler jobs (and is self-contained).
+  # steps of all compiler jobs (and is self-contained).
   [skiplang/compiler/tools]=backend-regressions
-  [skiplang/compiler/tools/incremental_profile.py]="compiler compiler-tests backend-regressions"
+  [skiplang/compiler/tools/incremental_profile.py]="compiler compiler-aux compiler-tests backend-regressions"
   # skdb's native test driver and data, read only by the skdb job's
   # `make test-native` (test_sql.sh and the scripts/SQL it runs) and by the
   # local-only `make test-replication`/`test-tpc` targets. The skdb binary
@@ -203,13 +204,13 @@ grep -qE '^tests *=' -- **/Skargo.toml && narrow_tests=false
 # dependents and the TS jobs see. SK_CHANGED: the package's own job must run;
 # for skiplang/compiler, all three of its jobs.
 declare -A SK_CHANGED SK_LIB_CHANGED
-# The compiler package is the one package with several jobs: `compiler` builds
-# stage0/stage1 (and runs the runtime regressions), and compiler-tests and
-# backend-regressions test that build. Every job that needs the build (those
-# two, skargo's, and candidate-toolchain jobs) requires `compiler`, so a job
-# that only consumes the build schedules `compiler` alone, not the compiler's
-# own test jobs.
-declare -A COMPILER_JOBS=([compiler]=false [compiler-tests]=false [backend-regressions]=false)
+# The compiler package has four jobs: `compiler` builds stage1/bin/skc +
+# libstd.sklib, `compiler-aux` builds stage1/bin/{skfmt,skargo} and runs the
+# prelude C/Wasm runtime regressions in parallel, and `compiler-tests` /
+# `backend-regressions` test that build. Consumers schedule only the producer
+# jobs they need: backend-regressions needs `compiler`, while compiler-tests
+# and skargo need both `compiler` and `compiler-aux`.
+declare -A COMPILER_JOBS=([compiler]=false [compiler-aux]=false [compiler-tests]=false [backend-regressions]=false)
 # Schedule the jobs named by a TEST_ONLY_PATHS value.
 schedule() {
   local job
@@ -251,16 +252,17 @@ fi
 # the prelude runtime. When this diff changes those inputs, jobs that compile
 # with the image's toolchain would still test the previously published one, so
 # a broken bootstrap or runtime only shows up after the next publish (#1602).
-# Instead, run every job that compiles Skip code, have each wait for `compiler`,
-# and install the stage0 it built. Marking the prelude changed reaches all of
-# them: every package depends on it, and it routes to the skdb and skipruntime
-# job sets below. check-ts and check-examples don't use the Skip toolchain and
-# are unaffected.
+# Instead, run every job that compiles Skip code, have each wait for the fast
+# `stage0` job (decoupled from the slower stage1 `compiler` build), and install
+# the stage0 it built. Marking the prelude changed reaches all of them: every
+# package depends on it, and it routes to the skdb and skipruntime job sets
+# below. check-ts and check-examples don't use the Skip toolchain and are
+# unaffected.
 candidate=false
 if ! changed skiplang/compiler/bootstrap skiplang/compiler/Makefile \
      skiplang/prelude/runtime ':^skiplang/prelude/runtime/tests' \
      skiplang/prelude/Makefile skiplang/prelude/libbacktrace \
-     bin/ci_install_candidate_toolchain.sh; then
+     bin/ci_install_candidate_toolchain.sh bin/ci_stage0_build.sh; then
   candidate=true
   SK_CHANGED[skiplang/compiler]=true
   SK_LIB_CHANGED[skiplang/compiler]=true
@@ -466,15 +468,18 @@ if ! changed .buildkite/pipeline.yml .buildkite/generate_pipeline.sh \
 fi
 
 # Resolve the compiler's jobs: a change to the package (or its library) runs all
-# of them, and every job that consumes the compiler job's workspace needs that
-# job: its own two test jobs, skargo's job (candidate_compiler) and, under a
-# candidate toolchain, every image-toolchain job.
+# of them, and every job that consumes a stage1 workspace needs its producer(s):
+# backend-regressions needs `compiler`, while compiler-tests and skargo need
+# both `compiler` and `compiler-aux`.
 if ${SK_CHANGED[skiplang/compiler]:-false}; then
   for job in "${!COMPILER_JOBS[@]}"; do COMPILER_JOBS["$job"]=true; done
 fi
 if ${COMPILER_JOBS[compiler-tests]} || ${COMPILER_JOBS[backend-regressions]} \
-   || ${SK_CHANGED[skiplang/skargo]:-false} || $candidate; then
+   || ${SK_CHANGED[skiplang/skargo]:-false}; then
   COMPILER_JOBS[compiler]=true
+fi
+if ${COMPILER_JOBS[compiler-tests]} || ${SK_CHANGED[skiplang/skargo]:-false}; then
+  COMPILER_JOBS[compiler-aux]=true
 fi
 
 tree_sitter=false
@@ -530,7 +535,9 @@ for dir in "${sorted_dirs[@]}"; do
   fi
 done
 
+$candidate && echo "JOB stage0"
 ${COMPILER_JOBS[compiler]} && echo "JOB compiler"
+${COMPILER_JOBS[compiler-aux]} && echo "JOB compiler-aux"
 ${COMPILER_JOBS[compiler-tests]} && echo "JOB compiler-tests"
 ${COMPILER_JOBS[backend-regressions]} && echo "JOB backend-regressions"
 ${TS_CHANGED[sql]} && echo "JOB skdb-wasm"

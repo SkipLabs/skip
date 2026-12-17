@@ -76,10 +76,13 @@ check() {
 
 check "docs only" "" skiplang/skargo/tests/README.md
 check "leaf package tests only" "fast-checks semver" skiplang/semver/tests/case.sk
-check "skargo tests only" "compiler fast-checks skargo" skiplang/skargo/tests/case.sk
+check "skargo tests only" "compiler compiler-aux fast-checks skargo" skiplang/skargo/tests/case.sk
 check "compiler source" \
-  "backend-regressions compiler compiler-tests fast-checks skargo" \
+  "backend-regressions compiler compiler-aux compiler-tests fast-checks skargo" \
   skiplang/compiler/src/case.sk
+check "backend regression test only" \
+  "backend-regressions compiler fast-checks" \
+  skiplang/compiler/tests/reactive/case.sk
 check "tree-sitter grammar change" \
   "fast-checks tree-sitter-skip tree-sitter-skip-rust" \
   skiplang/tree-sitter-skip/grammar.js
@@ -99,7 +102,7 @@ check "tsconfig.prebuild.json only" \
   "check-ts fast-checks" \
   tsconfig.prebuild.json
 check "runtime test .mts script" \
-  "check-ts compiler fast-checks" \
+  "check-ts compiler-aux fast-checks" \
   skiplang/prelude/runtime/tests/case.mts
 check "sql server test .mts script" \
   "check-ts fast-checks skdb skdb-wasm" \
@@ -111,8 +114,8 @@ echo "# touch" >> .buildkite/generate_pipeline.py
 git commit -q -am "edit generate_pipeline.py"
 got=$(step_keys)
 for expected_key in backend-regressions check-ci-images check-examples check-ts \
-  compiler compiler-tests fast-checks native-addon-unreleased skargo skdb \
-  skdb-wasm skipruntime skipruntime-bun; do
+  compiler compiler-aux compiler-tests fast-checks native-addon-unreleased \
+  skargo skdb skdb-wasm skipruntime skipruntime-bun; do
   if [[ " $got " != *" $expected_key "* ]]; then
     echo "FAIL generate_pipeline.py change missing expected key: $expected_key (got: $got)"
     failures=$((failures + 1))
@@ -143,9 +146,13 @@ for p in skiplang/prelude/runtime/x.c examples/blogger/x.txt skiplang/tree-sitte
 done
 git add -A
 git commit -q -m "full candidate + examples + tree-sitter"
-BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 \
-  .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
-echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
+got=$(step_keys)
+if [[ " $got " != *" stage0 "* ]]; then
+  echo "FAIL full candidate build missing stage0 step (got: $got)"
+  failures=$((failures + 1))
+else
+  echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid (includes stage0)"
+fi
 
 # Main push emits no extra steps when weekly benchmarks are not due.
 git checkout -q -B main main

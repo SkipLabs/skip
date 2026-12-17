@@ -142,20 +142,37 @@ def test_workspace_and_candidate_modes() -> None:
     assert gp.WORKSPACE_ARCHIVE in comp["artifact_paths"]
     assert "tar -czf" in comp["command"]
 
+    aux = gp.build_job_step("compiler-aux", candidate=False, image=img)
+    assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in aux["artifact_paths"]
+    assert "bin/ci_compiler_aux.sh" in aux["command"]
+    assert "tar -czf" in aux["command"]
+
+    ct = gp.build_job_step("compiler-tests", candidate=False, image=img)
+    assert ct["depends_on"] == ["compiler", "compiler-aux"]
+    assert gp.WORKSPACE_ARCHIVE in ct["command"]
+    assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in ct["command"]
+
     br = gp.build_job_step("backend-regressions", candidate=False, image=img)
     assert br["depends_on"] == ["compiler"]
+    assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE not in br["command"]
     assert br["parallelism"] == 2
     assert "buildkite-agent artifact download" in br["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in br["command"]
     assert "if [ -d /tmp/skc-backend-checks/runs ]; then" in br["command"]
     assert "trap _bk_on_exit EXIT" in br["command"]
 
+    stage0 = gp.build_job_step("stage0", candidate=True, image=img)
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in stage0["artifact_paths"]
+    assert "bin/ci_stage0_build.sh" in stage0["command"]
+    assert "tar -czf" in stage0["command"]
+
     skdb_plain = gp.build_job_step("skdb", candidate=False, image=img)
     assert "depends_on" not in skdb_plain
     assert gp.CANDIDATE_INSTALL_CMD not in skdb_plain["command"]
 
     skdb_cand = gp.build_job_step("skdb", candidate=True, image=img)
-    assert skdb_cand["depends_on"] == ["compiler"]
+    assert skdb_cand["depends_on"] == ["stage0"]
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in skdb_cand["command"]
     assert gp.CANDIDATE_INSTALL_CMD in skdb_cand["command"]
 
     ts_js = gp.build_job_step("tree-sitter-skip", candidate=False, image=img)
@@ -185,7 +202,9 @@ def test_package_steps_and_skargo_override() -> None:
     )
     assert skargo["label"] == ":package: skargo (%n/%t)"
     assert skargo["parallelism"] == 3
-    assert skargo["depends_on"] == ["compiler"]
+    assert skargo["depends_on"] == ["compiler", "compiler-aux"]
+    assert gp.WORKSPACE_ARCHIVE in skargo["command"]
+    assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in skargo["command"]
     assert skargo["agents"]["resource_class"] == "cpu-16x48gi"
     assert skargo["env"]["SKIP_CAPACITY"] == "12G"
     assert "--jobs 16 --candidate-compiler" in skargo["command"]
@@ -209,7 +228,8 @@ def test_package_steps_and_skargo_override() -> None:
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img
     )
-    assert semver["depends_on"] == ["compiler"]
+    assert semver["depends_on"] == ["stage0"]
+    assert gp.STAGE0_WORKSPACE_ARCHIVE in semver["command"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
     assert "--jobs 4 --junit-dir test-results" in semver["command"]
 
@@ -246,11 +266,17 @@ def test_job_scoped_annotations() -> None:
         "--log-file skiplang/compiler/runs/ci-compiler-build/command.log"
         in comp["command"]
     )
-    assert "--log-file /tmp/runtime-regressions.log" in comp["command"]
     assert (
         gp.WORKSPACE_ARCHIVE
         not in comp["command"].split("trap _bk_on_exit EXIT", 1)[0]
     )
+
+    aux = gp.build_job_step("compiler-aux", candidate=False, image=img)
+    assert (
+        "--log-file skiplang/compiler/runs/ci-compiler-aux/command.log"
+        in aux["command"]
+    )
+    assert "--log-file /tmp/runtime-regressions.log" in aux["command"]
 
     skdb = gp.build_job_step("skdb", candidate=False, image=img)
     assert "--log-file /tmp/native-test.out" in skdb["command"]

@@ -253,7 +253,7 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
   - `skargo:skc-env=<KEY>=<VALUE>` — expose compile-time value readable via `#env ("KEY")`.
   - `skargo:rerun-if-changed=<PATH>` — override default build-script invalidation tracking.
 - **Helper crates**:
-  - `skiplang/cc` (`Cc.Build()`): compiles C/C++ sources with `clang`/`clang++`, archives them, and emits `skargo:skc-link-lib=...`.
+  - `skiplang/cc` (`Cc.Build()`): compiles C/C++ sources in parallel with `clang`/`clang++` (concurrency controlled via `.jobs(n)`, `CC_JOBS`, or `SKARGO_JOBS`, default `8`, max `16`), archives them, and emits `skargo:skc-link-lib=...`.
   - `skiplang/pkg-config` (`PkgConfig.Config().probe(...)`): queries `pkg-config` and emits `-L`/`-l`/link-lib directives.
 - **Prelude runtime note**: adding/removing C files under `skiplang/prelude/runtime/` requires updating **both** `skiplang/prelude/build.sk` and `skiplang/prelude/runtime/Makefile` (plus `preamble/` for new `@cpp_extern` intrinsics).
 
