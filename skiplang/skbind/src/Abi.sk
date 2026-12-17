@@ -536,7 +536,14 @@ private fun parseStringArray(v: JSON.Value, what: String): Array<String> {
   arr.value.toArray().map(x -> expectString(x, what))
 }
 
-private fun parseAbiType(v: JSON.Value): AbiType {
+private const kMaxAbiTypeDepth: Int = 64;
+
+private fun parseAbiType(v: JSON.Value, depth: Int = 0): AbiType {
+  if (depth > kMaxAbiTypeDepth) {
+    throw AbiParseError(
+      `AbiType nesting depth exceeds maximum (${kMaxAbiTypeDepth})`,
+    )
+  };
   o = expectObject(v, "AbiType");
   expectString(getField(o, "kind", "AbiType"), "AbiType.kind") match {
   | "primitive" ->
@@ -546,10 +553,17 @@ private fun parseAbiType(v: JSON.Value): AbiType {
     name = expectString(getField(o, "name", "AbiType"), "AbiType.name");
     args = expectArray(getField(o, "args", "AbiType"), "AbiType.args").value
       .toArray()
-      .map(parseAbiType);
+      .map(a -> parseAbiType(a, depth + 1));
+    if (name == "Option" && args.size() != 1) {
+      throw AbiParseError(
+        `Option type must have exactly 1 type argument, got ${args.size()}`,
+      )
+    };
     AbiApply(name, args)
-  | "mutable" -> AbiMutable(parseAbiType(getField(o, "inner", "AbiType")))
-  | "readonly" -> AbiReadonly(parseAbiType(getField(o, "inner", "AbiType")))
+  | "mutable" ->
+    AbiMutable(parseAbiType(getField(o, "inner", "AbiType"), depth + 1))
+  | "readonly" ->
+    AbiReadonly(parseAbiType(getField(o, "inner", "AbiType"), depth + 1))
   | "tparam" ->
     AbiTparam(expectString(getField(o, "name", "AbiType"), "AbiType.name"))
   | "fun" ->
@@ -558,8 +572,8 @@ private fun parseAbiType(v: JSON.Value): AbiType {
       "AbiType.params",
     ).value
       .toArray()
-      .map(parseAbiType);
-    ret = parseAbiType(getField(o, "return_type", "AbiType"));
+      .map(a -> parseAbiType(a, depth + 1));
+    ret = parseAbiType(getField(o, "return_type", "AbiType"), depth + 1);
     AbiFun(params, ret)
   | other -> throw AbiParseError(`Unknown AbiType.kind '${other}'`)
   }
