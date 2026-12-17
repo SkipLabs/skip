@@ -1241,6 +1241,114 @@ FAKENH
     td_leader_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","lease_role":"leader","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: shows [leader] tag when holding remote lease" "1" "$(grep -c 'DAEMON RUNNING (pid 42) \[leader\]' <<<"$td_leader_out")"
 
+    # MAIN_BROKEN verdict parsing and main-broken.json state helpers
+    local mb_dir mb_rc
+    mb_dir=$(mktemp -d)
+    local saved_sd_mb=$STATE_DIR saved_lf_mb=$LOG_FILE
+    STATE_DIR=$mb_dir
+    LOG_FILE="$mb_dir/bot.log"
+    printf 'MAIN_BROKEN: pr=#160 scope=sql/,skipruntime-ts/ broken skdb build on main\n' >"$mb_dir/v1"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v1" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN with pr=#N and scope=..." \
+        "0/main-broken/160/sql/,skipruntime-ts/" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'MAIN_BROKEN: https://github.com/mistralai/skip/pull/161 — fast-checks broken on main\n' >"$mb_dir/v2"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v2" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN extracts PR number from URL and defaults scope=*" \
+        "0/main-broken/161/*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'MAIN_BROKEN: docker base image missing llvm-20 (no fix PR yet)\n' >"$mb_dir/v3"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v3" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN without PR leaves FIXER_FIX_PR empty" \
+        "0/main-broken//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    check "main_broken_json: null when absent" "null" "$(main_broken_json)"
+    set_main_broken "160" "sql/" "skdb broken on main" "155" "aaa111"
+    set_main_broken "" "sql/" "skdb still broken" "156" ""
+    check "set_main_broken: persists fix_pr, main_sha, scope, and merges retry_prs" \
+        "160/aaa111/sql//[155,156]" \
+        "$(main_broken_json | jq -r '"\(.fix_pr)/\(.main_sha)/\(.scope)/\(.retry_prs | tojson)"')"
+    clear_main_broken
+    check "clear_main_broken: removes state file" "null" "$(main_broken_json)"
+
+    # main-broken gating in JQ_SCAN and JQ_DASH (fix_pr exempt, doc-only exempt under *, scoped prefixes)
+    local fx_mb mb_star mb_all mb_scoped
+    fx_mb='[
+      {"number":160,"title":"fix main CI","baseRefName":"main","headRefName":"fix-main","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h160","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"sql/src/foo.sk"}]},
+      {"number":161,"title":"doc tweak","baseRefName":"main","headRefName":"doc","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h161","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"README.md"}]},
+      {"number":162,"title":"sql feature","baseRefName":"main","headRefName":"sql","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h162","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"sql/src/bar.sk"}]},
+      {"number":163,"title":"bot script tweak","baseRefName":"main","headRefName":"bot","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h163","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"bin/merge-bot.sh"}]}
+    ]'
+    mb_star='{"fix_pr":160,"scope":"*","reason":"broken main"}'
+    mb_all='{"fix_pr":160,"scope":"all","reason":"setup broken"}'
+    mb_scoped='{"fix_pr":160,"scope":"sql/,skipruntime-ts/","reason":"skdb broken"}'
+    check "main-broken gate (scope=*): allows fix_pr (#160) and doc-only (#161), blocks code PRs (#162,#163)" \
+        "[161,160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_star" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken gate (scope=all): allows only fix_pr (#160), blocks doc-only too" \
+        "[160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_all" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken gate (scope=sql/): blocks #162, allows fix_pr (#160), doc (#161), unrelated code (#163)" \
+        "[161,163,160]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' --argjson mb "$mb_scoped" "$JQ_SCAN" <<<"$fx_mb" | jq -c '[.[].number]')"
+    check "main-broken dash: places affected PRs in blocked-main bucket" \
+        "160:rebase,161:rebase,162:blocked-main,163:blocked-main" \
+        "$(jq --arg base main --arg qlabel merge-queue --argjson mb "$mb_star" "$JQ_DASH" <<<"$fx_mb" | jq -r '[.[] | "\(.number):\(.bucket)"] | sort | join(",")')"
+
+    # comment_main_broken renders blockquote, fix PR link, and preserves auto-merge
+    local cmb_out
+    cmb_out=$(comment_main_broken 155 "abc1234" "buildkite/skip" "skdb broken on main" "160" "sql/")
+    check "comment_main_broken: quotes reason, links fix PR #160, and notes auto-merge kept" "1/1/1" \
+        "$(grep -c '^> skdb broken on main$' <<<"$cmb_out")/$(grep -c '#160' <<<"$cmb_out")/$(grep -c '\*\*not\*\* been disabled' <<<"$cmb_out")"
+
+    # maybe_clear_main_broken: stays blocked while fix PR is OPEN, clears + re-queues held PR when MERGED
+    local mb_calls="$mb_dir/ghw.calls"
+    set_main_broken "160" "*" "broken main" "155" "aaa111"
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
+    ghw() {
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
+            echo "OPEN"
+            return 0
+        fi
+        printf '%s\n' "$*" >>"$mb_calls"
+        return 0
+    }
+    DRY_RUN=0 maybe_clear_main_broken
+    check "maybe_clear_main_broken: stays blocked while fix PR is OPEN" "160" \
+        "$(main_broken_json | jq -r '.fix_pr')"
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
+    ghw() {
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "160" ]; then
+            echo "MERGED"
+            return 0
+        fi
+        if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "155" ]; then
+            echo '{"state":"OPEN","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[]}'
+            return 0
+        fi
+        printf '%s\n' "$*" >>"$mb_calls"
+        return 0
+    }
+    DRY_RUN=0 maybe_clear_main_broken
+    unset -f ghw
+    check "maybe_clear_main_broken: clears gate and re-queues held PR #155 once fix PR merges" \
+        "null|pr edit 155 --add-label merge-queue" \
+        "$(main_broken_json)|$(cat "$mb_calls" 2>/dev/null || true)"
+
+    # TUI main-broken banner, blocked-main row, and C keybinding
+    local td_mb_out c_rc
+    td_mb_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-17T14:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","main_broken":{"fix_pr":160,"scope":"sql/","reason":"skdb build broken on main"},"decision":{"action":"idle"},"dash":[{"number":162,"bucket":"blocked-main","est":300,"mss":"BEHIND","hasAuto":true,"hasLabel":false,"title":"sql feature"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders MAIN CI BROKEN banner and blocked-main row with wait #160" "1/1" \
+        "$(grep -c 'MAIN CI BROKEN (scope=sql/ · fix PR #160 · C:clear): skdb build broken on main' <<<"$td_mb_out")/$(grep -c '#162.*blocked-main.*wait #160' <<<"$td_mb_out")"
+    set_main_broken "160" "*" "broken main" "" "aaa111"
+    c_rc=0; tui_dispatch_key "C" || c_rc=$?
+    check "tui_dispatch_key C: clears main-broken gate" "0/null/1" \
+        "$c_rc/$(main_broken_json)/$(grep -c 'Cleared main-broken gate' <<<"$UI_MSG")"
+
+    STATE_DIR=$saved_sd_mb
+    LOG_FILE=$saved_lf_mb
+    rm -rf "$mb_dir"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
