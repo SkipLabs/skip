@@ -49,6 +49,12 @@ value class .SizeHint(lower: Int, upper: ?Int) uses Show, Equality {
 // more items or None() when there are no more items. An iterator cannot be
 // reset: mutable methods will, in general, advance the iterator.
 mutable base class .Iterator<+T> {
+  static fun concatAll(
+    iters: readonly Array<mutable Iterator<T>>,
+  ): mutable Iterator<T> {
+    mutable ConcatAllIterator(iters)
+  }
+
   // Returns lower and optional upper bounds on the number of remaining items
   // that this Iterator may yield.
   // - Exact `n`: `SizeHint::exact(n)` (`SizeHint(n, Some(n))`)
@@ -421,6 +427,42 @@ mutable class ConcatIterator<+T>(
       empty = mutable EmptyIterator();
       this.!first = empty;
       this.!second = empty
+    }
+  }
+}
+
+// See Iterator::concatAll()
+//
+// State machine: `idx` indexes the current iterator in `iters` (or
+// `iters.size()` once all iterators are exhausted). Whenever `iters[idx]`
+// yields `None()`, `idx` advances until an element is produced or all
+// iterators are exhausted.
+mutable class ConcatAllIterator<+T>(
+  private iters: readonly Array<mutable Iterator<T>>,
+  private mutable idx: Int = 0,
+) extends Iterator<T> {
+  readonly fun sizeHint(): SizeHint {
+    acc = SizeHint::exact(0);
+    for (i in Range(this.idx, this.iters.size())) {
+      !acc = addSizeHints(acc, this.iters[i].sizeHint());
+    };
+    acc
+  }
+
+  mutable fun next(): ?T {
+    while (this.idx < this.iters.size()) {
+      this.iters[this.idx].next() match {
+      | s @ Some _ -> return s
+      | None() -> this.!idx = this.idx + 1
+      }
+    };
+    None()
+  }
+
+  mutable fun each(f: T -> void): void {
+    while (this.idx < this.iters.size()) {
+      this.iters[this.idx].each(f);
+      this.!idx = this.idx + 1
     }
   }
 }
