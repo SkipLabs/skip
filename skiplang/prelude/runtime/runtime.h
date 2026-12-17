@@ -675,6 +675,7 @@ int sk_gc_get_ancestor_heaps(const void** out, int max_count);
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
+void SKIP_gc_worker_adopt(void* detached);
 void SKIP_gc_worker_release(void* detached);
 void* SKIP_gc_worker_save(void);
 const void* SKIP_gc_worker_saved_heap(const void* saved);
