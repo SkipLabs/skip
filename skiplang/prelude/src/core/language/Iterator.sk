@@ -135,12 +135,7 @@ mutable base class .Iterator<+T> {
   overridable mutable fun concat(
     tail: mutable Iterator<T>,
   ): mutable Iterator<T> {
-    for (x in this) {
-      yield x;
-    };
-    for (x in tail) {
-      yield x;
-    };
+    mutable ConcatIterator(this, tail)
   }
 
   // Returns a new iterator representing all the elements of this iterator
@@ -364,6 +359,69 @@ mutable class .EmptyIterator<+T>() extends Iterator<T> {
   }
   readonly fun next(): None<T> {
     None()
+  }
+}
+
+private fun addSizeHints(a: SizeHint, b: SizeHint): SizeHint {
+  al = max(0, a.lower);
+  bl = max(0, b.lower);
+  lower = if (al > Int::max - bl) Int::max else al + bl;
+  upper = (a.upper, b.upper) match {
+  | (Some(au), Some(bu)) if (au >= 0 && bu >= 0 && au <= Int::max - bu) ->
+    Some(au + bu)
+  | _ -> None()
+  };
+  SizeHint(lower, upper)
+}
+
+// See Iterator#concat()
+//
+// Two-state machine without an extra tag field:
+// - Initially: `first` is the active iterator being drained and `second` is
+//   the tail iterator waiting to run.
+// - Transition: once `first` yields `None()`, `second` is promoted into
+//   `first` and `second` is replaced with `EmptyIterator` (dropping the
+//   exhausted iterator). From then on, `next()` polls `second` directly with
+//   no extra branch, and `sizeHint()` naturally computes `h2 + exact(0) = h2`.
+// - Done: once the promoted `first` yields `None()` while `second` is already
+//   `EmptyIterator`, `first` is also replaced with `second` and `None()` is
+//   returned.
+// (Note: `?mutable Iterator<T>` cannot be used as a field read in `readonly
+// fun sizeHint()` because `Option` is an immutable class and `Iterator` has
+// subtypes holding mutable lambdas such as `MapIterator`.)
+mutable class ConcatIterator<+T>(
+  private mutable first: mutable Iterator<T>,
+  private mutable second: mutable Iterator<T>,
+) extends Iterator<T> {
+  readonly fun sizeHint(): SizeHint {
+    addSizeHints(this.first.sizeHint(), this.second.sizeHint())
+  }
+
+  mutable fun next(): ?T {
+    this.first.next() match {
+    | s @ Some _ -> s
+    | None() ->
+      if (this.second is EmptyIterator _) {
+        this.!first = this.second;
+        None()
+      } else {
+        this.!first = this.second;
+        this.!second = mutable EmptyIterator();
+        this.first.next()
+      }
+    }
+  }
+
+  mutable fun each(f: T -> void): void {
+    this.first.each(f);
+    if (this.second is EmptyIterator _) {
+      this.!first = this.second
+    } else {
+      this.second.each(f);
+      empty = mutable EmptyIterator();
+      this.!first = empty;
+      this.!second = empty
+    }
   }
 }
 
