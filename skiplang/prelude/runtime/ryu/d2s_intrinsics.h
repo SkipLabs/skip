@@ -300,7 +300,7 @@ static inline uint64_t mulShift64(const uint64_t m, const uint64_t* const mul, c
   if (sum < high0) {
     ++high1; // overflow into high1
   }
-  return shiftright128(sum, high1, j - 64);
+  return shiftright128(sum, high1, (uint32_t) (j - 64));
 }
 
 static inline uint64_t mulShiftAll64(const uint64_t m, const uint64_t* const mul, const int32_t j,
@@ -322,7 +322,7 @@ static inline uint64_t mulShift64(const uint64_t m, const uint64_t* const mul, c
   if (sum < high0) {
     ++high1; // overflow into high1
   }
-  return shiftright128(sum, high1, j - 64);
+  return shiftright128(sum, high1, (uint32_t) (j - 64));
 }
 
 // This is faster if we don't have a 64x64->128-bit multiplication.
