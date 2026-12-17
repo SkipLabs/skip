@@ -167,7 +167,7 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
   }
 
 #ifdef RYU_DEBUG
-  printf("Input=%s\n", buffer);
+  printf("Input=%.*s\n", len, buffer);
   printf("m10digits = %d\n", m10digits);
   printf("e10digits = %d\n", e10digits);
   printf("m10 * 10^e10 = %" PRIu64 " * 10^%d\n", m10, e10);
