@@ -53,7 +53,7 @@ def test_warden_checkout() -> None:
         in comp["command"]
     )
     assert (
-        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        "git submodule update --init --depth=1 --jobs 2 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
         in comp["command"]
     )
     assert "docs_site" not in comp["command"]
@@ -151,6 +151,10 @@ def test_workspace_and_candidate_modes() -> None:
     assert ct["depends_on"] == ["compiler", "compiler-aux"]
     assert gp.WORKSPACE_ARCHIVE in ct["command"]
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in ct["command"]
+    assert "skiplang/prelude/libbacktrace &" in ct["command"]
+    assert 'wait "$_p_sub"' in ct["command"]
+    assert 'wait "$_p_dl_0"' in ct["command"]
+    assert 'wait "$_p_dl_1"' in ct["command"]
 
     br = gp.build_job_step("backend-regressions", candidate=False, image=img)
     assert br["depends_on"] == ["compiler"]
@@ -321,7 +325,14 @@ def test_azure_blob_caches() -> None:
     assert comp["env"]["BK_AZURE_CLIENT_ID"] == gp.BK_AZURE_CLIENT_ID
     cmd = comp["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
     assert "stage0-v2-$(bin/ci_stage0_cache.sh key)" in cmd
-    assert 'bin/ci_bk_cache.sh restore "$_stage0_key" .' in cmd
+    assert 'bin/ci_bk_cache.sh restore "$_stage0_key" . &' in cmd
+    assert 'wait "$_p_stage0"' in cmd
+    assert cmd.index(
+        'bin/ci_bk_cache.sh restore "$_stage0_key" . &'
+    ) < cmd.index("git submodule update --init --depth=1 --jobs 2")
+    assert cmd.index('wait "$_p_stage0"') < cmd.index(
+        "bin/ci_stage0_cache.sh refresh"
+    )
     assert "bin/ci_stage0_cache.sh refresh" in cmd
     assert (
         'bin/ci_bk_cache.sh save "$_stage0_key" skiplang/compiler/build '

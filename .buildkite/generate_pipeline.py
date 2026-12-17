@@ -556,7 +556,7 @@ def warden_submodule_lines() -> list[str]:
         '  GIT_CONFIG_VALUE_0="$_bhdr" \\',
         f"  GIT_CONFIG_KEY_1=http.{url_bare}.extraHeader \\",
         '  GIT_CONFIG_VALUE_1="$_bhdr" \\',
-        "  git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace",
+        "  git submodule update --init --depth=1 --jobs 2 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace",
         "unset _btok _bhdr",
     ]
 
@@ -569,6 +569,40 @@ def submodule_lines(mode: str | bool | None) -> list[str]:
     if mode in ("bootstrap", True):
         return warden_submodule_lines()
     raise ValueError(f"Unknown submodule mode: {mode!r}")
+
+
+def parallel_workspace_fetch_lines(
+    submodules_mode: str | bool | None, archives: list[str]
+) -> list[str]:
+    """Fetch libbacktrace submodule and Buildkite workspace archive(s) concurrently."""
+    if not archives:
+        return submodule_lines(submodules_mode)
+    if submodules_mode != "libbacktrace" and len(archives) == 1:
+        archive = archives[0]
+        return [
+            *submodule_lines(submodules_mode),
+            f'buildkite-agent artifact download "{archive}" .',
+            f"tar -xzf {shlex.quote(archive)}",
+        ]
+    lines: list[str] = []
+    pids: list[str] = []
+    if submodules_mode == "libbacktrace":
+        lines.append(
+            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace &"
+        )
+        lines.append("_p_sub=$!")
+        pids.append("$_p_sub")
+    else:
+        lines.extend(submodule_lines(submodules_mode))
+    for i, archive in enumerate(archives):
+        lines.append(f'buildkite-agent artifact download "{archive}" . &')
+        lines.append(f"_p_dl_{i}=$!")
+        pids.append(f"$_p_dl_{i}")
+    for pid in pids:
+        lines.append(f'wait "{pid}"')
+    for archive in archives:
+        lines.append(f"tar -xzf {shlex.quote(archive)}")
+    return lines
 
 
 def _annotation_trap_lines(
@@ -847,22 +881,46 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
             env_map.setdefault(k, v)
 
     cmds: list[str] = []
-    cmds.extend(submodule_lines(job.get("submodules")))
+    archives: list[str] = []
     if job.get("consumes_workspace"):
-        cmds.append(
-            f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
-        )
-        cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
+        archives.append(WORKSPACE_ARCHIVE)
     if job.get("consumes_aux_workspace"):
-        cmds.append(
-            f'buildkite-agent artifact download "{COMPILER_AUX_WORKSPACE_ARCHIVE}" .'
-        )
-        cmds.append(f"tar -xzf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}")
+        archives.append(COMPILER_AUX_WORKSPACE_ARCHIVE)
     if use_candidate:
-        cmds.append(
-            f'buildkite-agent artifact download "{STAGE0_WORKSPACE_ARCHIVE}" .'
+        archives.append(STAGE0_WORKSPACE_ARCHIVE)
+
+    # On stage0-cached bootstrap jobs (`compiler`, `compiler-aux`, `stage0`),
+    # `ci_stage0_cache.sh key` reads only the parent git index and `clang++`,
+    # and the cache extracts disjoint paths (`compiler/{build,stage0}`), so
+    # restore it concurrently with the bootstrap/libbacktrace submodule clones.
+    overlap_stage0 = (
+        "stage0" in caches
+        and job.get("submodules") in ("bootstrap", True)
+        and not archives
+    )
+    if overlap_stage0:
+        cmds.extend(
+            [
+                '_stage0_key="stage0-v2-$(bin/ci_stage0_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_stage0_key" . &',
+                "_p_stage0=$!",
+            ]
         )
-        cmds.append(f"tar -xzf {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}")
+        cmds.extend(submodule_lines(job.get("submodules")))
+        cmds.extend(
+            [
+                'wait "$_p_stage0"',
+                "if [ -d .stage0-runtime ]; then "
+                "rm -rf /tmp/stage0-runtime && "
+                "mv .stage0-runtime /tmp/stage0-runtime; fi",
+                "bin/ci_stage0_cache.sh refresh",
+            ]
+        )
+    else:
+        cmds.extend(
+            parallel_workspace_fetch_lines(job.get("submodules"), archives)
+        )
+    if use_candidate:
         cmds.append(CANDIDATE_INSTALL_CMD)
     if job.get("junit_env"):
         cmds.append(f"mkdir -p {shlex.quote(JUNIT_DIR)}")
@@ -872,7 +930,8 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     save_cmds: list[str] = []
     for cache_name in caches:
         restore_lines, save_lines = cache_commands(cache_name, key)
-        cmds.extend(restore_lines)
+        if not (overlap_stage0 and cache_name == "stage0"):
+            cmds.extend(restore_lines)
         save_cmds.extend(save_lines)
 
     cmds.extend(job["commands"])
@@ -950,21 +1009,13 @@ def build_pkg_step(
         if candidate_compiler
         else (["stage0"] if use_candidate else [])
     )
-    cmds = libbacktrace_submodule_lines()
+    pkg_archives: list[str] = []
     if candidate_compiler:
-        cmds.append(
-            f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
-        )
-        cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
-        cmds.append(
-            f'buildkite-agent artifact download "{COMPILER_AUX_WORKSPACE_ARCHIVE}" .'
-        )
-        cmds.append(f"tar -xzf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}")
+        pkg_archives.extend([WORKSPACE_ARCHIVE, COMPILER_AUX_WORKSPACE_ARCHIVE])
     elif use_candidate:
-        cmds.append(
-            f'buildkite-agent artifact download "{STAGE0_WORKSPACE_ARCHIVE}" .'
-        )
-        cmds.append(f"tar -xzf {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}")
+        pkg_archives.append(STAGE0_WORKSPACE_ARCHIVE)
+    cmds = parallel_workspace_fetch_lines("libbacktrace", pkg_archives)
+    if use_candidate:
         cmds.append(CANDIDATE_INSTALL_CMD)
 
     if mode == "tests":

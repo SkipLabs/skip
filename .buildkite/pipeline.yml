@@ -120,9 +120,9 @@ steps:
         exit 0
       fi
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
-      python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
       if grep -qE '^[[:space:]]*- ' /tmp/buildkite-pipeline.yml; then
         buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
       else
         echo "No CI steps needed for this change."
       fi
+      python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
