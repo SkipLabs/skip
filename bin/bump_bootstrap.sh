@@ -117,7 +117,7 @@ same_ir() {
 # via promote_cgus.py.
 same_ir_with_promoted() {
     local stage="$1"
-    [[ -f build/skc_out64.ll ]] || return 1
+    [[ -f build/skc_out64.ll || -f bootstrap/skc_out64.ll.gz ]] || return 1
     local promoted_cgus=(build/skc_cgu_*.ll)
     local promoted_gz_cgus=(bootstrap/skc_cgu_*.ll.gz)
     local s=() ir
@@ -125,6 +125,7 @@ same_ir_with_promoted() {
         [[ $ir == *.vtables.ll ]] || s+=("$ir")
     done
     if [[ ${#s[@]} -eq 1 ]]; then
+        [[ -f build/skc_out64.ll ]] || return 1
         [[ ${#promoted_cgus[@]} -eq 0 && ${#promoted_gz_cgus[@]} -eq 0 ]] || return 1
         diff -q build/skc_out64.ll "${s[0]}" >/dev/null || return 1
         local table_stage=${s[0]%.ll}.vtables.ll
@@ -137,6 +138,7 @@ same_ir_with_promoted() {
     if [[ ${#d[@]} -eq 1 && -d "${d[0]}" ]]; then
         local linked="" rc=0
         if [[ -f "${d[0]}/vtables.ll" && -f "${d[0]}/cgu_0.ll" ]]; then
+            [[ -f build/skc_out64.ll ]] || return 1
             [[ ${#promoted_cgus[@]} -eq 0 && ${#promoted_gz_cgus[@]} -eq 0 ]] || return 1
             [[ -f build/skc_vtables64.ll ]] || return 1
             diff -q build/skc_vtables64.ll "${d[0]}/vtables.ll" >/dev/null || return 1
@@ -370,7 +372,7 @@ phase_promote_skc() {
     echo "==> Promoting skc bootstrap IR for source commit $commit"
     ensure_python3
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skc
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage1/bin/skc
     make STAGE_DEPS=0 PROMOTE_BINS=skc promote
 }
 
@@ -378,7 +380,7 @@ phase_promote_aux() {
     echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
     ensure_python3
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage1/bin/skfmt stage1/bin/skargo
     make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
 }
 
@@ -407,25 +409,23 @@ phase_build() {
     ensure_python3
     make clean
     if seed_prebuilt_stage0; then
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
-        make STAGE_DEPS=0 stage1/bin/skfmt
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage1/bin/skc stage1/bin/skargo stage1/bin/skfmt
         make STAGE_DEPS=0 promote
     else
-        make promote
+        make SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 promote
     fi
     phase_stage0
-    make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-    make STAGE_DEPS=0 stage1/lib/libstd.sklib
-    make STAGE_DEPS=0 stage1/bin/skfmt
+    make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/bin/skc stage1/bin/skargo
+    make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/lib/libstd.sklib
+    make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/bin/skfmt
 }
 
 phase_fixpoint() {
     ensure_python3
     if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
         require_stage stage0
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+        make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/lib/libstd.sklib
     fi
 
     # Fast path: if new stage1's IR is byte-identical to the promoted stage0 IR
@@ -436,21 +436,23 @@ phase_fixpoint() {
         return 0
     fi
 
-    # Codegen changed since the previous bootstrap: build stage2/bin/skc alone
-    # (skipping skfmt, skargo, libstd.sklib) and check stage1 == stage2 first;
-    # only fall back to stage3 when they differ.
+    # Codegen changed since the previous bootstrap: build stage2/bin/skc IR
+    # only (skipping clang++ object codegen, linking, skfmt, skargo, and
+    # libstd.sklib) and check stage1 == stage2 first; only link stage2 and fall
+    # back to stage3 when they differ.
     #
     # Reported, not enforced -- matching the Makefile's deliberately-ignored
     # `-diff`. A byte difference here has not been shown to mean a miscompile
     # (it can be benign codegen non-determinism), and the full test suite
     # is the gate that actually blocks a bad bootstrap.
-    make STAGE_DEPS=0 stage2/bin/skc
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage2/bin/skc
     if same_ir stage1 stage2; then
         echo "==> Fixpoint OK: stage1 and stage2 skc IR are identical (skipping stage3)"
     else
         echo "==> Fixpoint NOTE: stage1 and stage2 skc IR differ ($(ir_counts stage1 stage2)); building stage3 to check stage2 vs stage3" >&2
-        make STAGE_DEPS=0 stage2/bin/skargo stage2/lib/libstd.sklib
-        make STAGE_DEPS=0 stage3/bin/skc
+        make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage2/bin/skc stage2/bin/skargo
+        make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage2/lib/libstd.sklib
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage3/bin/skc
         if same_ir stage2 stage3; then
             echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
         else
@@ -462,7 +464,7 @@ phase_fixpoint() {
 
 phase_skfmt() {
     require_stage stage0
-    make STAGE_DEPS=0 stage1/bin/skfmt
+    make STAGE_DEPS=0 SKC_NO_THINLTO=1 stage1/bin/skfmt
 }
 
 phase_test() {
@@ -475,6 +477,18 @@ phase_test() {
         echo "ERROR: neither stage1/bin/{skc,skargo} nor stage0/bin/{skc,skargo} present" >&2
         exit 1
     fi
+    local abs_bin_dir
+    abs_bin_dir=$(realpath "$bin_dir")
+
+    local jobs="${SKARGO_JOBS:-4}"
+    local test_args=(--profile release --one-shot --jobs "$jobs")
+    if "$abs_bin_dir/skargo" test --help 2>&1 | grep -q -- --build-jobs; then
+        test_args+=(--build-jobs "${SKARGO_BUILD_JOBS:-$jobs}")
+    fi
+    if "$abs_bin_dir/skc" --help 2>&1 | grep -q -- --no-thinlto; then
+        test_args+=(--skcopt=--no-thinlto)
+    fi
+
     # Full compiler test suite against the newly bootstrapped compiler.
     # Use the release profile with --one-shot (matching CI's compiler-tests):
     # the dev profile merges skc, skfmt, and every test into one incremental binary
@@ -482,8 +496,31 @@ phase_test() {
     # and --one-shot avoids keeping persistent state.db overhead for a disposable
     # verification build.
     echo "==> Running full compiler test suite with $bin_dir"
-    PATH="$(realpath "$bin_dir"):$PATH" \
-        skargo test --profile release --one-shot --jobs "${SKARGO_JOBS:-4}"
+    if command -v python3 >/dev/null 2>&1 && [[ -f tools/prebatch_invalid_tests.py ]]; then
+        local batch_dir prebatch_pid=""
+        batch_dir=$(mktemp -d "${TMPDIR:-/tmp}/skc_test_batch.XXXXXX")
+        cleanup_prebatch() {
+            if [[ -n "${prebatch_pid:-}" ]] && kill -0 "$prebatch_pid" 2>/dev/null; then
+                kill "$prebatch_pid" 2>/dev/null || true
+                wait "$prebatch_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$batch_dir"
+        }
+        trap cleanup_prebatch EXIT INT TERM
+        # Overlap the ~1,000 invalid_tests `skc --batch` compiles with the
+        # mostly single-threaded `skc [test]` build on the pod's idle cores.
+        PATH="$abs_bin_dir:$PATH" python3 tools/prebatch_invalid_tests.py \
+            --out-dir "$batch_dir" --jobs "${SKC_PREBATCH_JOBS:-8}" &
+        prebatch_pid=$!
+        local rc=0
+        PATH="$abs_bin_dir:$PATH" \
+            SKC_TEST_BATCH_DIR="$batch_dir" SKC_TEST_BATCH_PREBUILT=1 \
+            skargo test "${test_args[@]}" || rc=$?
+        cleanup_prebatch
+        trap - EXIT INT TERM
+        return "$rc"
+    fi
+    PATH="$abs_bin_dir:$PATH" skargo test "${test_args[@]}"
 }
 
 case "$phase" in
@@ -491,12 +528,10 @@ case "$phase" in
         echo "==> Rebuilding bootstrap for source commit $commit"
         make clean
         if seed_prebuilt_stage0; then
-            make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-            make STAGE_DEPS=0 stage1/lib/libstd.sklib
-            make STAGE_DEPS=0 stage1/bin/skfmt
+            make STAGE_DEPS=0 SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 stage1/bin/skc stage1/bin/skargo stage1/bin/skfmt
             make STAGE_DEPS=0 promote
         else
-            make promote
+            make SKARGO_NO_LINK=1 SKC_NO_THINLTO=1 promote
         fi
         phase_stage0
         phase_fixpoint

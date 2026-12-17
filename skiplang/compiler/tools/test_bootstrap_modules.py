@@ -565,15 +565,16 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertNotEqual(run_check().returncode, 0)
         (build / "skc_cgu_9.ll").unlink()
 
-        # Simulate verify-fixpoint CI job where stage0-toolchain.tar only
-        # packages build/skc_out64.ll while bootstrap/skc_cgu_*.ll.gz comes
-        # from the bootstrap-ir-skc artifact.
+        # Simulate verify-fixpoint CI job where stage0-toolchain.tar.gz omits
+        # unpacked build/skc_*.ll files and bootstrap/skc_*.ll.gz comes solely
+        # from the bootstrap-ir artifact.
         (build / "skc_cgu_1.ll").unlink()
+        (build / "skc_out64.ll").unlink()
         res_gz = run_check()
         self.assertEqual(res_gz.returncode, 0, res_gz.stderr)
 
         # Mutating one reactive module must fail the promoted check even when
-        # shard 1 is read from bootstrap/skc_cgu_1.ll.gz.
+        # all shards are read from bootstrap/skc_*.ll.gz.
         (objs / "mod_c.ll").write_text(
             "define i64 @skc_c() {\n  ret i64 42\n}\n"
         )
