@@ -188,8 +188,23 @@ def test_package_steps_and_skargo_override() -> None:
     assert skargo["depends_on"] == ["compiler"]
     assert skargo["agents"]["resource_class"] == "cpu-16x48gi"
     assert skargo["env"]["SKIP_CAPACITY"] == "12G"
-    assert "--jobs 14 --candidate-compiler" in skargo["command"]
+    assert "--jobs 16 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
+
+    for pkg_dir, pkg_name in (
+        ("skiplang/prelude", "prelude"),
+        ("skiplang/filin", "filin"),
+    ):
+        step = gp.build_pkg_step(
+            pkg_dir, pkg_name, "tests", candidate=True, image=img
+        )
+        assert step["agents"]["resource_class"] == "cpu-8x32gi"
+        assert step["env"]["SKIP_CAPACITY"] == "6G"
+        assert "--jobs 8 --junit-dir test-results" in step["command"]
+
+    for job_name in ("compiler", "compiler-tests", "skdb", "skdb-wasm"):
+        st = gp.build_job_step(job_name, candidate=True, image=img)
+        assert st["env"]["SKC_COMPILE_WORKERS"] == "16", job_name
 
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img

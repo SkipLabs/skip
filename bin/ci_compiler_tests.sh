@@ -34,7 +34,8 @@ python3 tools/incremental_profile.py run \
   --disk-gib 20 --reserve-gib 8 --rss-gib 32 --timeout 5400 \
   -- env PATH="$(realpath ./stage1/bin):$PATH" \
   SKTEST_PROFILE=release \
-  SKTEST_ONE_SHOT=1 SKTEST_JOBS=16 SKTEST_JUNIT="$JUNIT_DIR/skc.xml" \
+  SKTEST_ONE_SHOT=1 SKTEST_JOBS=16 SKTEST_BUILD_JOBS=8 \
+  SKTEST_JUNIT="$JUNIT_DIR/skc.xml" \
   "$root/bin/run-sktest.sh" || {
   tail -n 100 runs/ci-compiler-tests/command.log
   exit 1
