@@ -45,6 +45,9 @@ ANALYZE_FLAGS=(
   --analyze
   -Xanalyzer -analyzer-werror
   -Xanalyzer -analyzer-output=text
+  # Persistent-heap code intentionally performs file I/O under process-shared
+  # mutexes, and the analyzer loses track of unlock across EINTR retry loops.
+  -Xanalyzer -analyzer-disable-checker -Xanalyzer unix.BlockInCriticalSection
   -o /dev/null
 )
 
