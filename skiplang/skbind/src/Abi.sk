@@ -572,7 +572,14 @@ private fun parseAbiType(v: JSON.Value, depth: Int = 0): AbiType {
       "AbiType.params",
     ).value
       .toArray()
-      .map(a -> parseAbiType(a, depth + 1));
+      .map(a -> {
+        po = expectObject(a, "AbiType.params[]");
+        po.maybeGet("kind") match {
+        | Some(_) -> parseAbiType(a, depth + 1)
+        | None() ->
+          parseAbiType(getField(po, "type", "AbiType.params[]"), depth + 1)
+        }
+      });
     ret = parseAbiType(getField(o, "return_type", "AbiType"), depth + 1);
     AbiFun(params, ret)
   | other -> throw AbiParseError(`Unknown AbiType.kind '${other}'`)
@@ -627,7 +634,7 @@ private fun parseAbiFunction(
     "AbiFunction.execution_mode",
   );
   executionMode match {
-  | "sync" -> void
+  | "sync" | "sync_reentrant" -> void
   | "async_worker" ->
     if (direction != "export") {
       throw AbiParseError(
@@ -685,7 +692,7 @@ private fun parseAbiTypeDef(name: String, v: JSON.Value): AbiTypeDef {
     getField(o, "kind", `AbiTypeDef(${name})`),
     `AbiTypeDef(${name}).kind`,
   );
-  if (kind != "class" && kind != "base") {
+  if (kind != "class" && kind != "base" && kind != "trait") {
     throw AbiParseError(`Invalid AbiTypeDef(${name}).kind '${kind}'`)
   };
   AbiTypeDef(

@@ -715,4 +715,97 @@ fun testSkbindJsAbiSafetyAndEdgeCases(): void {
   T.expectThrow(() -> _ = Skbind.parseAbiJson(badOptArity))
 }
 
+@test
+fun testSkcEmitAbiSchemaV1Parity(): void {
+  // Schema v1 shapes emitted by `skc --emit-abi`:
+  // - `"execution_mode": "sync_reentrant"`
+  // - `"kind": "trait"` in `types`
+  // - wrapped parameter entries `{"name": ..., "type": ..., "named": ...}` inside `"kind": "fun"`
+  skcStyleJson = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [
+      {
+        "symbol": "reentrant_fn",
+        "skip_name": "reentrantFn",
+        "direction": "export",
+        "annotations": ["wasm_export"],
+        "execution_mode": "sync_reentrant",
+        "tparams": [],
+        "params": [
+          {
+            "name": "item",
+            "type": {"kind": "apply", "name": "Measurable", "args": []},
+            "mutable": false,
+            "named": false,
+            "has_default": false
+          }
+        ],
+        "return_type": {"kind": "primitive", "name": "Int"}
+      }
+    ],
+    "imports": [],
+    "types": {
+      "Measurable": {
+        "kind": "trait",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": [],
+        "fields": [
+          {
+            "name": "cb",
+            "type": {
+              "kind": "fun",
+              "purity": "pure",
+              "tracking": "tracked",
+              "params": [
+                {
+                  "type": {"kind": "primitive", "name": "Int"},
+                  "named": false
+                },
+                {
+                  "name": "scale",
+                  "type": {"kind": "primitive", "name": "Float"},
+                  "named": true
+                }
+              ],
+              "return_type": {"kind": "primitive", "name": "Bool"}
+            },
+            "mutable": false
+          }
+        ],
+        "children": []
+      }
+    }
+  }`;
+  doc = Skbind.parseAbiJson(skcStyleJson);
+  T.expectEq(doc.exports.size(), 1);
+  T.expectEq(doc.exports[0].executionMode, "sync_reentrant");
+  T.expectEq(doc.types.size(), 1);
+  T.expectEq(doc.types[0].kind, "trait");
+  doc.types[0].fields[0].type match {
+  | Skbind.AbiFun(params, ret) ->
+    T.expectEq(params.size(), 2);
+    T.expectTrue(params[0] == Skbind.AbiPrim("Int"));
+    T.expectTrue(params[1] == Skbind.AbiPrim("Float"));
+    T.expectTrue(ret == Skbind.AbiPrim("Bool"))
+  | _ -> T.fail("expected AbiFun")
+  };
+
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, doc);
+  ctx.update();
+  ts = out.get(ctx, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(ts.contains("export interface Measurable"));
+  T.expectTrue(
+    ts.contains("readonly cb: (arg0: bigint, arg1: number) => boolean;"),
+  );
+  T.expectTrue(
+    ts.contains("reentrant_fn(item: OpaqueHandle<\"Measurable\">): bigint;"),
+  )
+}
+
 module end;
