@@ -14,6 +14,13 @@ cd "$REPO"
 CLANG="${CLANG:-clang}"
 CLANGXX="${CLANGXX:-clang++}"
 
+for tool in "$CLANG" "$CLANGXX"; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "check-c.sh: required compiler '$tool' not found in PATH" >&2
+    exit 1
+  fi
+done
+
 detect_jobs() {
   local cpus=""
   if command -v nproc >/dev/null 2>&1; then
@@ -147,31 +154,31 @@ elif [ "$OS" != Darwin ]; then
   exit 1
 fi
 
+RUNTIME32_CFILES=(
+  hash.c
+  runtime.c
+  obstack.c
+  native_eq.c
+  intern.c
+  copy.c
+  hashtable.c
+  free.c
+  string.c
+  runtime32_specific.c
+  gc_heap.c
+  xxh3.c
+  blake3.c
+  xxhash64.c
+  stdlib.c
+  stack.c
+  xoroshiro128plus.c
+  context_sync.c
+  memory.c
+  splitmix64.c
+  ryu/d2s.c
+  ryu/s2d.c
+)
 if [ "$has_wasm32" = true ]; then
-  RUNTIME32_CFILES=(
-    hash.c
-    runtime.c
-    obstack.c
-    native_eq.c
-    intern.c
-    copy.c
-    hashtable.c
-    free.c
-    string.c
-    runtime32_specific.c
-    gc_heap.c
-    xxh3.c
-    blake3.c
-    xxhash64.c
-    stdlib.c
-    stack.c
-    xoroshiro128plus.c
-    context_sync.c
-    memory.c
-    splitmix64.c
-    ryu/d2s.c
-    ryu/s2d.c
-  )
   for f in "${RUNTIME32_CFILES[@]}"; do
     add_target "runtime32/$f" \
       "$CLANG" "${ANALYZE_FLAGS[@]}" \
@@ -182,6 +189,11 @@ if [ "$has_wasm32" = true ]; then
 fi
 
 # 3. Native 64-bit runtime C++ sources.
+RUNTIME64_CPPFILES=(
+  runtime64_specific.cpp
+  parallel_map.cpp
+  stacktrace.cpp
+)
 for f in runtime64_specific.cpp parallel_map.cpp; do
   add_target "runtime64/$f" \
     "$CLANGXX" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
@@ -201,8 +213,40 @@ if [ -f skiplang/prelude/libbacktrace/backtrace.h ]; then
     "$RUNTIME_DIR/stacktrace.cpp"
 fi
 
-# 4. First-party extern C sources.
-for f in skiplang/skdate/extern/src/date.c skiplang/tui/extern/src/tui.c; do
+# Verify every C/C++ source under skiplang/prelude/runtime/ (excluding generated
+# magic.c and standalone tests/) is listed above so new files cannot silently
+# bypass static analysis.
+in_list() {
+  local needle="$1" item
+  shift
+  for item in "$@"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+unlisted_runtime=()
+for f in "$RUNTIME_DIR"/*.c "$RUNTIME_DIR"/*.cpp "$RUNTIME_DIR"/ryu/*.c; do
+  [ -f "$f" ] || continue
+  rel="${f#"$RUNTIME_DIR"/}"
+  [ "$rel" = "magic.c" ] && continue
+  if ! in_list "$rel" "${RUNTIME64_CFILES[@]}" "${RUNTIME32_CFILES[@]}" "${RUNTIME64_CPPFILES[@]}"; then
+    unlisted_runtime+=("$rel")
+  fi
+done
+if [ "${#unlisted_runtime[@]}" -gt 0 ]; then
+  echo "check-c.sh: unlisted runtime source(s) in $RUNTIME_DIR: ${unlisted_runtime[*]}" >&2
+  echo "Add each file to RUNTIME64_CFILES, RUNTIME32_CFILES, or RUNTIME64_CPPFILES in bin/check-c.sh." >&2
+  exit 1
+fi
+
+# 4. First-party extern C sources and standalone C utilities.
+for f in \
+  skiplang/skdate/extern/src/*.c \
+  skiplang/tui/extern/src/*.c \
+  sql/test/unit/utf8_string/make_utf8_insert_select.c; do
   add_target "$f" \
     "$CLANG" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
     "${STRICT_WARN_FLAGS[@]}" "$f"
