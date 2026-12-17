@@ -676,7 +676,88 @@ export abstract class AbstractInputDefinition {
 }
 
 /**
- * Definition of an input collection, including its initial data.
+ * Simple single-collection persistent store (non-2PC).
+ *
+ * @typeParam K - Type of keys.
+ * @typeParam V - Type of values.
+ */
+export interface Store<K extends Json, V extends Json> {
+  load(): Promise<Entry<K, V>[]>;
+  save(entries: Entry<K, V>[]): Promise<void>;
+}
+
+/**
+ * Two-phase commit (2PC) capable persistent store for an input collection.
+ *
+ * @typeParam K - Type of keys.
+ * @typeParam V - Type of values.
+ */
+export interface TwoPhaseStore<K extends Json, V extends Json> {
+  load(): Promise<Entry<K, V>[]>;
+  /** Persist entries durably in a prepared state (not yet visible to readers). */
+  prepare(txId: string, entries: Entry<K, V>[]): Promise<void>;
+  /** Make a previously prepared transaction visible. Must be idempotent. */
+  commit(txId: string): Promise<void>;
+  /** Discard a previously prepared transaction. Must be idempotent. */
+  abort(txId: string): Promise<void>;
+  /** List transaction IDs currently in the prepared state (for startup recovery). */
+  listPrepared?(): Promise<string[]>;
+}
+
+/**
+ * Type guard checking whether a store supports two-phase commit (`TwoPhaseStore`).
+ *
+ * @param store - The store instance to inspect.
+ * @returns `true` when `store` implements `prepare`, `commit`, and `abort`.
+ */
+export function isTwoPhaseStore<K extends Json, V extends Json>(
+  store: Store<K, V> | TwoPhaseStore<K, V>,
+): store is TwoPhaseStore<K, V> {
+  const candidate = store as Partial<TwoPhaseStore<K, V>>;
+  return (
+    typeof candidate.prepare === "function" &&
+    typeof candidate.commit === "function" &&
+    typeof candidate.abort === "function"
+  );
+}
+
+/**
+ * Durable pivot store (e.g. RocksDB) acting as the atomic 2PC commit log and
+ * optional storage for locally hosted collections.
+ */
+export interface PivotStore {
+  /**
+   * Atomically persist `txId` as committed together with any locally hosted
+   * collection writes (`localWrites`). Once this resolves, the transaction is
+   * irreversible.
+   */
+  recordCommit(
+    txId: string,
+    localWrites?: Record<string, Entry<Json, Json>[]>,
+  ): Promise<void>;
+  /** Return whether `txId` was durably recorded as committed. */
+  isCommitted(txId: string): Promise<boolean>;
+  /** Mark `txId` as fully reconciled across all secondary stores. */
+  markDone(txId: string): Promise<void>;
+  /** Return transaction IDs that are committed on the pivot but not yet marked done. */
+  pendingCommits(): Promise<string[]>;
+  /** Load all persisted entries for a locally hosted collection. */
+  load?(collection: string): Promise<Entry<Json, Json>[]>;
+}
+
+/**
+ * Persistence backing for an `InputDefinition`: a simple `Store`, a
+ * `TwoPhaseStore`, or `"pivot"` to host the collection directly in the
+ * service's `PivotStore`.
+ */
+export type InputStore<K extends Json, V extends Json> =
+  | Store<K, V>
+  | TwoPhaseStore<K, V>
+  | "pivot";
+
+/**
+ * Definition of an input collection, including its initial data and optional
+ * persistence store.
  *
  * @typeParam K - Type of keys.
  * @typeParam V - Type of values.
@@ -686,10 +767,14 @@ export class InputDefinition<
   V extends Json,
 > extends AbstractInputDefinition {
   readonly initial: readonly Entry<K, V>[];
+  readonly store?: InputStore<K, V>;
 
-  constructor(initial: readonly Entry<K, V>[] = []) {
+  constructor(initial: readonly Entry<K, V>[] = [], store?: InputStore<K, V>) {
     super(inputDefinitionBrand);
     this.initial = initial;
+    if (store !== undefined) {
+      this.store = store;
+    }
   }
 }
 
@@ -794,6 +879,12 @@ export interface SkipService<
     inputs: InputCollections<InputDefs>,
     context: Context,
   ) => ResourceInputs;
+
+  /**
+   * Optional durable pivot store (e.g. RocksDB) used as the atomic commit log
+   * for 2PC writes and optional storage for `"pivot"` input collections.
+   */
+  readonly pivotStore?: PivotStore;
 
   /**
    * Optional garbage-collection configuration provider.

@@ -58,3 +58,24 @@ export class SkipNonUniqueValueError extends SkipError {}
  * @hideconstructor
  */
 export class SkipResourceInstanceInUseError extends SkipError {}
+
+/**
+ * Exception indicating a persistence configuration, transaction, or recovery error.
+ * @hideconstructor
+ */
+export class SkipPersistenceError extends SkipError {}
+
+/**
+ * Exception indicating an optimistic concurrency conflict during transaction commit
+ * (either a read-set entry changed since the transaction started, or a concurrent
+ * write modified the same key).
+ * @hideconstructor
+ */
+export class SkipTransactionConflictError extends SkipError {}
+
+/**
+ * Exception indicating an operation was attempted on a transaction that has
+ * already been committed, aborted, or expired.
+ * @hideconstructor
+ */
+export class SkipTransactionClosedError extends SkipError {}
