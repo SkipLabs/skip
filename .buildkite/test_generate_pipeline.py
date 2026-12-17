@@ -159,7 +159,9 @@ def test_workspace_and_candidate_modes() -> None:
     br = gp.build_job_step("backend-regressions", candidate=False, image=img)
     assert br["depends_on"] == ["compiler"]
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE not in br["command"]
-    assert br["parallelism"] == 2
+    assert br["label"] == ":microscope: backend-regressions"
+    assert "parallelism" not in br
+    assert br["agents"]["resource_class"] == "cpu-16x48gi"
     assert "buildkite-agent artifact download" in br["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in br["command"]
     assert "if [ -d /tmp/skc-backend-checks/runs ]; then" in br["command"]

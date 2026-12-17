@@ -287,13 +287,12 @@ JOBS: dict[str, dict[str, Any]] = {
         "commands": [f"bin/ci_compiler_tests.sh --junit-dir {JUNIT_DIR}"],
     },
     "backend-regressions": {
-        "label": ":microscope: backend-regressions (%n/%t)",
+        "label": ":microscope: backend-regressions",
         "size": "xlarge",
         "submodules": "libbacktrace",
         "env": {"SKIP_CAPACITY": "12G"},
         "depends_on": ["compiler"],
         "consumes_workspace": True,
-        "shards": 2,
         "timeout": 45,
         "abs_artifacts": [
             (
