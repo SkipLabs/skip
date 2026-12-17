@@ -304,7 +304,7 @@ char* SKIP_Float_toStringShortest(double value) {
 
   /* Split it into its significant digits (at most 17) and decimal exponent:
    * value = 0.d1d2... * 10^(exp + 1). */
-  char digits[20];
+  char digits[20] = {0};
   int nd = 0;
   int pos = 0;
   for (; ryu[pos] != 'E'; pos++) {
