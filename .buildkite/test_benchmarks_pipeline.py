@@ -124,6 +124,67 @@ def test_pipeline_yml_dispatches_benchmarks_runtype() -> None:
     assert "python3 .buildkite/generate_benchmarks.py" in setup_cmd
 
 
+def test_weekly_and_pr_label_steps() -> None:
+    import subprocess
+    import yaml
+
+    weekly = gb.build_weekly_benchmarks_step(gp.load_ci_image())
+    assert weekly["key"] == "benchmarks-weekly"
+    assert weekly["soft_fail"] is True
+    assert weekly["env"]["INPUT_BASE_REF"] == ""
+    assert weekly["env"]["INPUT_QUICK"] == "false"
+    assert weekly["env"]["BK_CACHE_CONTAINER_URL"] == gp.BK_CACHE_CONTAINER_URL
+    assert (
+        'bin/ci_bk_cache.sh save "benchmarks-week-${_bench_week}"'
+        in weekly["command"]
+    )
+    assert (
+        'bin/ci_bk_cache.sh save "benchmarks-snapshot-${_bench_week}" bench-out'
+        in weekly["command"]
+    )
+    subprocess.run(
+        ["bash", "-n"], input=weekly["command"], text=True, check=True
+    )
+
+    pr_step = gb.build_pr_benchmarks_step(
+        gp.load_ci_image(),
+        {"BUILDKITE_PULL_REQUEST_BASE_BRANCH": "release-1"},
+    )
+    assert pr_step["key"] == "benchmarks"
+    assert pr_step["soft_fail"] is True
+    assert pr_step["env"]["INPUT_BASE_REF"] == "origin/release-1"
+    assert pr_step["env"]["INPUT_QUICK"] == "false"
+    subprocess.run(
+        ["bash", "-n"], input=pr_step["command"], text=True, check=True
+    )
+
+    # Label parsing & weekly gate override helpers
+    assert gp.pr_has_run_benchmarks_label(
+        {"BUILDKITE_PULL_REQUEST_LABELS": "bug,run-benchmarks,enhancement"}
+    )
+    assert not gp.pr_has_run_benchmarks_label(
+        {"BUILDKITE_PULL_REQUEST_LABELS": "bug,documentation"}
+    )
+    assert gp.pr_has_run_benchmarks_label({"SKIP_PR_RUN_BENCHMARKS": "1"})
+    assert not gp.pr_has_run_benchmarks_label(
+        {
+            "SKIP_PR_RUN_BENCHMARKS": "0",
+            "BUILDKITE_PULL_REQUEST_LABELS": "run-benchmarks",
+        }
+    )
+    assert gp.is_weekly_benchmarks_due(environ={"SKIP_BENCHMARKS_DUE": "1"})
+    assert not gp.is_weekly_benchmarks_due(environ={"SKIP_BENCHMARKS_DUE": "0"})
+    assert not gp.is_weekly_benchmarks_due(environ={})
+
+    # Verify YAML round-trip
+    rendered = gp.dump_yaml({"steps": [weekly, pr_step]})
+    parsed = yaml.safe_load(rendered)
+    assert [s["key"] for s in parsed["steps"]] == [
+        "benchmarks-weekly",
+        "benchmarks",
+    ]
+
+
 def main() -> int:
     tests = [
         test_default_pr_diff_ab_pipeline,
@@ -131,6 +192,7 @@ def main() -> int:
         test_input_env_fallback_and_custom_base_ref,
         test_dockerd_sidecar_activation,
         test_pipeline_yml_dispatches_benchmarks_runtype,
+        test_weekly_and_pr_label_steps,
     ]
     for fn in tests:
         fn()

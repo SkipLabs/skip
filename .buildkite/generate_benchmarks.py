@@ -198,6 +198,90 @@ def generate_benchmarks_pipeline(
     return {"steps": [step]}
 
 
+def build_pr_benchmarks_step(
+    image: str, environ: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Build a non-blocking PR opt-in A/B benchmark step (`run-benchmarks` label)."""
+    env_src = os.environ if environ is None else environ
+    base_branch = env_src.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "").strip()
+    base_ref = f"origin/{base_branch}" if base_branch else "origin/main"
+    step = generate_benchmarks_pipeline(
+        environ={
+            "BENCH_BASE_REF": base_ref,
+            "BENCH_QUICK": env_src.get("BENCH_QUICK", "false"),
+            "BENCH_RUNS": env_src.get("BENCH_RUNS", "3"),
+        }
+    )["steps"][0]
+    step["image"] = image
+    step["label"] = ":stopwatch: benchmarks (PR A/B)"
+    step["soft_fail"] = True
+    return step
+
+
+def build_weekly_benchmarks_step(image: str) -> dict[str, Any]:
+    """Build the weekly post-merge `main` baseline benchmark step (`soft_fail`).
+
+    Records an ISO-week marker (`benchmarks-week-<YYYY>-W<WW>`) in the Azure
+    Blob cache so subsequent `main` pushes in the same week skip re-running,
+    and archives the weekly JSON/Markdown outputs both as Buildkite artifacts
+    and under `benchmarks-snapshot-<YYYY>-W<WW>` in Azure Blob storage.
+    """
+    label = ":stopwatch: benchmarks (weekly baseline)"
+    step_env: dict[str, str] = {
+        "BUILDKITE_SKIP_CHECKOUT": "true",
+        **gp.CACHE_ENV,
+        "EVENT_NAME": "workflow_dispatch",
+        "INPUT_SUITE": "",
+        "INPUT_BENCHMARKS": "",
+        "INPUT_BASE_REF": "",
+        "INPUT_QUICK": "false",
+        "INPUT_RUNS": "3",
+        "BENCH_BUILD_SKDB_WASM": "1",
+        "BENCH_BUILD_SKIPRUNTIME": "1",
+        "BENCH_RUNNER_LABEL": BENCH_RUNNER_LABEL,
+    }
+    trap_lines = gp._annotation_trap_lines(
+        "benchmarks-weekly",
+        label,
+        command_summary="python3 bin/ci_benchmarks.py run",
+        artifact_hints=BENCH_ARTIFACTS,
+    )
+    cmd_lines = [
+        "set -euo pipefail",
+        *_benchmark_checkout_lines(""),
+        *gp.warden_submodule_lines(),
+        *trap_lines,
+        "_bench_week=$(date -u +%G-W%V)",
+        "mkdir -p /tmp/bench-stamp",
+        'printf \'%s %s\\n\' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(git rev-parse HEAD)" > /tmp/bench-stamp/last-run.txt',
+        'bin/ci_bk_cache.sh save "benchmarks-week-${_bench_week}" -C /tmp/bench-stamp last-run.txt',
+        "rm -rf /tmp/bench-stamp",
+        'RUN_URL="${BUILDKITE_BUILD_URL:-}" python3 bin/ci_benchmarks.py run',
+        "if [ -d bench-out ]; then",
+        '  bin/ci_bk_cache.sh save "benchmarks-snapshot-${_bench_week}" bench-out || true',
+        "fi",
+        "if [ -s bench-out/summary.md ] && command -v buildkite-agent >/dev/null 2>&1; then",
+        "  buildkite-agent annotate --style info --context benchmarks-weekly < bench-out/summary.md || true",
+        "fi",
+    ]
+    return {
+        "label": label,
+        "key": "benchmarks-weekly",
+        "soft_fail": True,
+        "timeout_in_minutes": BENCH_TIMEOUT_MINUTES,
+        "env": step_env,
+        "agents": {
+            "queue": gp.QUEUE,
+            "resource_class": gp.RESOURCE_CLASSES[BENCH_RESOURCE_TIER],
+        },
+        "image": image,
+        "secrets": {gp.WARDEN_SECRET: gp.WARDEN_SECRET},
+        "retry": gp.RETRY,
+        "artifact_paths": BENCH_ARTIFACTS,
+        "command": "\n".join(cmd_lines) + "\n",
+    }
+
+
 def main() -> int:
     doc = generate_benchmarks_pipeline(gp.REPO_ROOT)
     sys.stdout.write(gp.dump_yaml(doc))

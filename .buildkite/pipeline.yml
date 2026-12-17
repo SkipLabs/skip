@@ -86,6 +86,28 @@ steps:
       buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
 
       unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
+      # Best-effort PR label lookup so the `run-benchmarks` label works even
+      # when Buildkite does not populate BUILDKITE_PULL_REQUEST_LABELS.
+      if [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ] && [ -z "${BUILDKITE_PULL_REQUEST_LABELS:-}" ]; then
+        if /opt/ci-tools/bin/warden-cli github \
+            --private-access-token "$X_PRIVATE_ACCESS_STAGING" \
+            --url https://warden.globalaegis.net \
+            --repository skip --perm pull_requests:read \
+            --retries 2 --retry-delay-ms 1000 \
+            -o /tmp/gh-token 2>/dev/null && [ -s /tmp/gh-token ]; then
+          _pr_labels=$(curl -fsS --connect-timeout 5 --max-time 10 \
+            -H "Authorization: Bearer $(cat /tmp/gh-token)" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/mistralai/skip/issues/${BUILDKITE_PULL_REQUEST}/labels" \
+            2>/dev/null | jq -r '[.[].name] | join(",")' 2>/dev/null || true)
+          rm -f /tmp/gh-token
+          if [ -n "$_pr_labels" ]; then
+            export BUILDKITE_PULL_REQUEST_LABELS="$_pr_labels"
+          fi
+        else
+          rm -f /tmp/gh-token
+        fi
+      fi
       if [ "${_PIPELINE_RUNTYPE:-}" = "benchmarks" ]; then
         python3 .buildkite/generate_benchmarks.py > /tmp/buildkite-pipeline.yml
         python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
