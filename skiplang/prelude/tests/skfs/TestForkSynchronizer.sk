@@ -2981,8 +2981,8 @@ fun testSynchronizeForkPreservesOptOnDeleteForForkCreatedInputDir(): void {
 
       // Aborting the fork must still run optOnDelete for /fork-sync-optdel/top/.
       SKStore.removeFork(forkName);
-      // Pinned pre-fix behavior: stale optOnDelete.created < fork.update skipped cleanup.
-      T.expectFalse(FileSystem.exists(logPath))
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "fork-top\n")
     } finally {
       if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
     }

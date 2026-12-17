@@ -48,6 +48,28 @@ open base class FPostponable(created: Tick) extends Postponable {
   }
 }
 
+// Re-stamps a deleted directory's `FPostponable` with `dir.created` when
+// `DefaultForkSynchronizer` adopted a fork-created input dir onto a newer
+// replay tick (`dir.created > p.created`) without mutating live `optOnDelete`.
+private class RestampedFPostponable(
+  inner: FPostponable,
+) extends FPostponable {
+  protected fun perform(context: Context): void {
+    this.inner.perform(context)
+  }
+
+  fun dedupKey(): ?String {
+    this.inner.dedupKey()
+  }
+
+  fun matchesLive(other: FPostponable): Bool {
+    other match {
+    | r @ RestampedFPostponable _ -> this.inner.matchesLive(r.inner)
+    | _ -> this.inner.matchesLive(other)
+    }
+  }
+}
+
 /*****************************************************************************/
 /* Sessions. */
 /*****************************************************************************/
@@ -4461,7 +4483,17 @@ mutable class Context private {
         | Some(from) -> !from.hasDeletedDir(dirName)
         | _ -> true
         }
-      ) dir.optOnDelete.each(this.postpone);
+      ) {
+        dir.optOnDelete.each(d ->
+          this.postpone(
+            d match {
+            | p @ FPostponable _ if (dir.created > p.created) ->
+              RestampedFPostponable(p, dir.created)
+            | _ -> d
+            },
+          )
+        )
+      };
 
       this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
@@ -4690,7 +4722,9 @@ mutable class Context private {
       | eager @ EagerDir _ ->
         eager.optOnDelete.each(d ->
           d match {
-          | p @ FPostponable _ -> p.check(target, Some(from)).each(v.push)
+          | p @ FPostponable _ ->
+            checkFrom = if (eager.created >= from) None() else Some(from);
+            p.check(target, checkFrom).each(v.push)
           | _ -> void
           }
         )
@@ -4729,7 +4763,7 @@ mutable class Context private {
               !hasMatchingLive(survivingA, eager.dirName, p) &&
               !hasMatchingLive(survivingB, eager.dirName, p)
             ) {
-              p.check(survivingA, Some(from)).each(v.push)
+              p.check(survivingA, None()).each(v.push)
             }
           | _ -> void
           }
@@ -4763,7 +4797,7 @@ mutable class Context private {
             | None() -> false
             };
             if (!stillLive) {
-              p.check(target, Some(from)).each(v.push)
+              p.check(target, None()).each(v.push)
             }
           | _ -> void
           }
