@@ -4484,19 +4484,40 @@ dependabot_post_review() { # $1=pr $2=body-file-or-dash — backtick-safe JSON c
     log "dependabot: posted review comment on PR $n: $url"
 }
 
-dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by repo, else --merge; fallback $QUEUE_LABEL if clean)
-    local n=$1 rebase_ok method errfile errtxt
+dependabot_merge_method_from_rules() { # $1=rebase_allowed(true|false) $2=branch_rules_json -> echoes --rebase|--merge|--squash
+    local rebase_ok=${1:-false} rules=${2:-'[]'} allowed=""
+    if [ -n "$rules" ] && jq -e 'type == "array"' <<<"$rules" >/dev/null 2>&1; then
+        allowed=$(jq -r '[.[] | select(.type == "pull_request") | .parameters.allowed_merge_methods[]?] | unique | join(",")' <<<"$rules" 2>/dev/null || true)
+    fi
+    if [ -n "$allowed" ]; then
+        if [ "$rebase_ok" = "true" ] && [[ ",$allowed," == *",rebase,"* ]]; then
+            printf '%s' "--rebase"
+        elif [[ ",$allowed," == *",merge,"* ]]; then
+            printf '%s' "--merge"
+        elif [[ ",$allowed," == *",squash,"* ]]; then
+            printf '%s' "--squash"
+        else
+            printf '%s' "--merge"
+        fi
+        return 0
+    fi
+    if [ "$rebase_ok" = "true" ]; then
+        printf '%s' "--rebase"
+    else
+        printf '%s' "--merge"
+    fi
+}
+
+dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (respecting repo & branch ruleset merge methods; fallback $QUEUE_LABEL if clean)
+    local n=$1 rebase_ok rules method errfile errtxt
     resolve_repo
     if [ "$DRY_RUN" = "1" ]; then
         log "DRY-RUN: would arm auto-merge on Dependabot PR $n ($REPO)"
         return 0
     fi
     rebase_ok=$(gh_retry repo view "$REPO" --json rebaseMergeAllowed --jq .rebaseMergeAllowed 2>>"$LOG_FILE" || echo "false")
-    if [ "$rebase_ok" = "true" ]; then
-        method="--rebase"
-    else
-        method="--merge"
-    fi
+    rules=$(gha "repos/$REPO/rules/branches/$BASE_BRANCH" 2>/dev/null || echo '[]')
+    method=$(dependabot_merge_method_from_rules "$rebase_ok" "$rules")
     errfile=$(mktemp)
     if ghw pr merge "$n" --auto "$method" >"$errfile" 2>&1; then
         rm -f "$errfile"
@@ -4504,6 +4525,15 @@ dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by
         return 0
     fi
     errtxt=$(cat "$errfile" 2>/dev/null || true)
+    # If --rebase was rejected by a ruleset/setting we couldn't read, retry --merge.
+    if [ "$method" = "--rebase" ] && ! grep -qiE 'clean status' <<<"$errtxt"; then
+        if ghw pr merge "$n" --auto --merge >"$errfile" 2>&1; then
+            rm -f "$errfile"
+            log "dependabot: armed auto-merge (--merge fallback) on PR $n ($REPO)"
+            return 0
+        fi
+        errtxt=$(cat "$errfile" 2>/dev/null || true)
+    fi
     rm -f "$errfile"
     if [ -n "$QUEUE_LABEL" ] && grep -qiE 'clean status|auto-merge is not allowed|enableAutoMerge' <<<"$errtxt"; then
         if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then

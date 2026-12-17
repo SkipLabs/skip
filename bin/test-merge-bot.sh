@@ -1047,6 +1047,15 @@ FAKENH
     h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
     check "tui_dispatch_key ESC: closes Dependabot overlay" "0/3" "$UI_DEPENDABOT/$h_rc"
     UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+    check "dependabot: merge method respects branch ruleset allowed_merge_methods over repo rebaseMergeAllowed" \
+        "--merge/--rebase/--squash/--rebase/--merge" "$(
+            printf '%s/%s/%s/%s/%s' \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["merge"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["merge","rebase"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["squash"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[]')" \
+                "$(dependabot_merge_method_from_rules false '[]')"
+        )"
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
