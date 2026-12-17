@@ -299,7 +299,7 @@ char* SKIP_Float_toStringShortest(double value) {
   if (value == 0.0) return sk_string_create("0.0", 3);
 
   /* Ryu writes d[.ddd]E[-]x, at most 24 characters, e.g. "1E20", "1.5E-7". */
-  char ryu[32];
+  char ryu[RYU_D2S_BUFFER_SIZE];
   int ryu_len = d2s_buffered_n(value, ryu);
 
   /* Split it into its significant digits (at most 17) and decimal exponent:
