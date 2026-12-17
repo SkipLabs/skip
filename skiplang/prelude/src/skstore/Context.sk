@@ -51,9 +51,7 @@ open base class FPostponable(created: Tick) extends Postponable {
 // Re-stamps a deleted directory's `FPostponable` with `dir.created` when
 // `DefaultForkSynchronizer` adopted a fork-created input dir onto a newer
 // replay tick (`dir.created > p.created`) without mutating live `optOnDelete`.
-private class RestampedFPostponable(
-  inner: FPostponable,
-) extends FPostponable {
+private class RestampedFPostponable(inner: FPostponable) extends FPostponable {
   protected fun perform(context: Context): void {
     this.inner.perform(context)
   }

@@ -2865,7 +2865,11 @@ class ReallocCheckingPostponable(
     // prematurely freed `contexts` slot would be clobbered before reading `this`.
     SKStore.runWithGc(SKStore.Context::create{}, c ~> {
       for (i in Range(0, 32)) {
-        this.inDir.writeArray(c, SKStore.IID(1000 + i), Array[SKStore.IntFile(i)])
+        this.inDir.writeArray(
+          c,
+          SKStore.IID(1000 + i),
+          Array[SKStore.IntFile(i)],
+        )
       };
       c.update();
       SKStore.CStop()
@@ -2911,7 +2915,12 @@ fun testForkOpsPinContextsUntilPostponedActionsComplete(): void {
             true,
             None(),
             Some(
-              ReallocCheckingPostponable(dynamicTag, logPath, inDir, c.getTick()),
+              ReallocCheckingPostponable(
+                dynamicTag,
+                logPath,
+                inDir,
+                c.getTick(),
+              ),
             ),
           );
           c.update();
@@ -3212,7 +3221,9 @@ fun testDefaultForkSynchronizerCleansUpOnUpdateException(): void {
               Array[],
               true,
               None(),
-              Some(SyncTestPostponable("alloc-before-throw", logPath, c.getTick())),
+              Some(
+                SyncTestPostponable("alloc-before-throw", logPath, c.getTick()),
+              ),
             )
           };
           writer.set(key, SKStore.IntFile(v1 + v2))
