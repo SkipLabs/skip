@@ -2545,10 +2545,6 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     fprintf(stderr, "Error: persistent heap is already open\n");
     exit(ERROR_MAPPING_FAILED);
   }
-  if (ginfo == NULL) {
-    fprintf(stderr, "Error: runtime heap is not initialized\n");
-    exit(ERROR_MAPPING_FAILED);
-  }
 #ifdef SKIP64
   if (sk_parallel_pool_is_started()) {
     fprintf(stderr,
