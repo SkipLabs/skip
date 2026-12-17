@@ -460,7 +460,9 @@ private fun ensureSystemGraph(sysCtx: mutable Context): void {
 
         needsRebase = spec.clonePolicy match {
         | Some(cp) ->
-          policyChanged = st.appliedClonePolicy != spec.clonePolicy;
+          policyChanged =
+            st.appliedClonePolicy.map(c -> c.sourceStage) !=
+            Some(cp.sourceStage);
           sourceDiverged = sourceStateOpt match {
           | Some(srcSt) ->
             (srcSt.lineageGen != st.sourceLineageGen) ||

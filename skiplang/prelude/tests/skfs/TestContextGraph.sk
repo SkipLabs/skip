@@ -3005,8 +3005,8 @@ fun testContextGraphRaisingOrDisablingRebaseThresholdDoesNotRebase(): void {
       ),
     };
     r2 = g2.run{targets => Some(Array["B"])};
-    // Pinned pre-fix behavior: full ClonePolicy equality caused unnecessary rebase.
-    T.expectTrue(r2.stage("B").rebased);
+    T.expectFalse(r2.stage("B").rebased);
+    T.expectFalse(r2.stage("B").executed);
     cleanup()
   } catch {
   | exn ->
