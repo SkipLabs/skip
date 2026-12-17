@@ -53,6 +53,7 @@ export default grammar({
     [$.child_class],
     [$.class_body, $.named_parameters],
     [$.global_type_name, $.qualified_type_name],
+    [$.global_type_name, $.qualified_type_name, $.qualified_pattern],
     [$.global_type_name],
     [$.expression_sequence],
     [$.lambda_parameter, $._expression],
@@ -1074,6 +1075,7 @@ export default grammar({
         $.or_pattern,
         $.as_pattern,
         $.typed_pattern,
+        $.qualified_pattern,
         $.tuple_pattern,
         $.class_pattern,
         $.const_pattern,
@@ -1106,6 +1108,13 @@ export default grammar({
           ":",
           field("type", $._type),
         ),
+      ),
+
+    qualified_pattern: ($) =>
+      seq(
+        field("module", $.type_identifier),
+        ".",
+        field("pattern", $.tuple_pattern),
       ),
 
     tuple_pattern: ($) => seq("(", commaSep($._pattern), ")"),
@@ -1226,12 +1235,14 @@ export default grammar({
             $.template_substitution,
           ),
         ),
-        "`",
+        token.immediate("`"),
       ),
 
-    template_content: ($) => token.immediate(prec(1, /([^`\\$]|\$[^{])+/)),
+    template_content: ($) =>
+      choice(token.immediate(prec(1, /[^`\\$]+/)), token.immediate("$")),
 
-    template_substitution: ($) => seq("${", $.expression_sequence, "}"),
+    template_substitution: ($) =>
+      seq(token.immediate("${"), $.expression_sequence, "}"),
 
     escape_sequence: ($) =>
       token.immediate(

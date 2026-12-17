@@ -3260,6 +3260,28 @@ private fun deferredPersistentHeap(): void {
   }
 }
 
+fun formatModuleQualifiedPatternsTest(): void {
+  fmt = (src: String) ~> {
+    (parsed, _) = SkipParser.parseSource(src, false);
+    T.expectEq(parsed.errors.size(), 0, "parse errors in skfmt test");
+    SkipPrinter.printTreeToString(parsed.tree, src) + "\n"
+  };
+
+  src =
+    "fun f(x: Any): Bool {\n" +
+    "  _ = x match {\n" +
+    "  | M.(A(v) | B(v)) -> true\n" +
+    "  | w @ M.(A _ | B _) -> false\n" +
+    "  | M.(A(), B()) -> true\n" +
+    "  | _ -> false\n" +
+    "  };\n" +
+    "  x is ParseTree.(A _ | B _)\n" +
+    "}\n";
+  out = fmt(src);
+  T.expectEq(out, src, "module-qualified pattern formatting");
+  T.expectEq(fmt(out), out, "module-qualified pattern formatting idempotent");
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -3326,6 +3348,10 @@ untracked fun main(): void {
       T.Test{
         name => "skfmt_nested_or_patterns",
         func => () ~> formatNestedOrPatternsTest(),
+      },
+      T.Test{
+        name => "skfmt_module_qualified_patterns",
+        func => () ~> formatModuleQualifiedPatternsTest(),
       },
       T.Test{
         name => "skfmt_mixed_parameters",

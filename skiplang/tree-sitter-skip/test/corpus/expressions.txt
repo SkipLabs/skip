@@ -265,3 +265,153 @@ macro fun listChildren(): void {
                 function: (identifier)
                 arguments: (arguments
                   (macro_identifier))))))))))
+
+================================================================================
+Module-qualified grouped patterns
+================================================================================
+
+fun check(x: Any, p: Any): Bool {
+  _ = x match {
+  | M.(A(v) | B(v)) -> v > 0
+  | w @ M.(A _ | B _) -> false
+  | _ -> false
+  };
+  _ = p match {
+  | TokenKind.(THIS(), STATIC()) -> true
+  | _ -> false
+  };
+  x is ParseTree.(A _ | B _)
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (binding_expression
+          right: (match_expression
+            value: (identifier)
+            body: (pattern_branch_block
+              (pattern_branch_list
+                (pattern_branch
+                  pattern: (qualified_pattern
+                    module: (type_identifier)
+                    pattern: (tuple_pattern
+                      (or_pattern
+                        (class_pattern
+                          type: (qualified_type_name
+                            (type_identifier))
+                          (positional_arguments_pattern
+                            (name_pattern
+                              (identifier))))
+                        (class_pattern
+                          type: (qualified_type_name
+                            (type_identifier))
+                          (positional_arguments_pattern
+                            (name_pattern
+                              (identifier)))))))
+                  body: (expression_sequence
+                    (binary_expression
+                      left: (identifier)
+                      right: (literal
+                        (integer_literal)))))
+                (pattern_branch
+                  pattern: (as_pattern
+                    name: (identifier)
+                    pattern: (qualified_pattern
+                      module: (type_identifier)
+                      pattern: (tuple_pattern
+                        (or_pattern
+                          (class_pattern
+                            type: (qualified_type_name
+                              (type_identifier)))
+                          (class_pattern
+                            type: (qualified_type_name
+                              (type_identifier)))))))
+                  body: (expression_sequence
+                    (literal
+                      (boolean_literal))))
+                (pattern_branch
+                  pattern: (name_pattern)
+                  body: (expression_sequence
+                    (literal
+                      (boolean_literal))))))))
+        (binding_expression
+          right: (match_expression
+            value: (identifier)
+            body: (pattern_branch_block
+              (pattern_branch_list
+                (pattern_branch
+                  pattern: (qualified_pattern
+                    module: (type_identifier)
+                    pattern: (tuple_pattern
+                      (class_pattern
+                        type: (qualified_type_name
+                          (type_identifier)))
+                      (class_pattern
+                        type: (qualified_type_name
+                          (type_identifier)))))
+                  body: (expression_sequence
+                    (literal
+                      (boolean_literal))))
+                (pattern_branch
+                  pattern: (name_pattern)
+                  body: (expression_sequence
+                    (literal
+                      (boolean_literal))))))))
+        (is_expression
+          value: (identifier)
+          pattern: (qualified_pattern
+            module: (type_identifier)
+            pattern: (tuple_pattern
+              (or_pattern
+                (class_pattern
+                  type: (qualified_type_name
+                    (type_identifier)))
+                (class_pattern
+                  type: (qualified_type_name
+                    (type_identifier)))))))))))
+
+================================================================================
+Template literal starting with comment slashes before substitution
+================================================================================
+
+fun render(x: String): String {
+  `// Source: ${x}`
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (literal
+          (template_literal
+            (template_content)
+            (template_substitution
+              (expression_sequence
+                (identifier)))))))))
