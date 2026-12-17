@@ -23,6 +23,7 @@ void* memcpy(void*, const void*, unsigned long);
 #define assert(x) ((void) 0)
 #else
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #endif
@@ -287,6 +288,10 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
 
 #ifndef SKIP32
 enum Status s2d(const char* buffer, double* result) {
-  return s2d_n(buffer, strlen(buffer), result);
+  const size_t len = strlen(buffer);
+  if (len > (size_t) INT_MAX) {
+    return INPUT_TOO_LONG;
+  }
+  return s2d_n(buffer, (int) len, result);
 }
 #endif
