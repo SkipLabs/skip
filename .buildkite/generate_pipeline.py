@@ -449,7 +449,7 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
     "skiplang/skargo": {
         "size": "xlarge",
         "env": {"SKIP_CAPACITY": "12G"},
-        "shards": 3,
+        "shards": 2,
         "test_jobs": 16,
         "candidate_compiler": True,
         "timeout": 30,
