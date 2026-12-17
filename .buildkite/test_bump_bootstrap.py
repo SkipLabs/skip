@@ -182,6 +182,7 @@ def test_check_bootstrap_token_script() -> None:
             bin_dir,
             "curl",
             f"""#!/bin/bash
+cat >/dev/null
 url="${{@: -1}}"
 echo "$url" >> "{log_file}"
 case "${{TEST_MODE:-pat_ok}}:$url" in
