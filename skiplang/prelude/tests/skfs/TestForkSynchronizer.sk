@@ -3432,4 +3432,157 @@ fun testDefaultForkSynchronizerPreservesPurgedPostCreateWritesOnMapperSubdir(): 
   };
 }
 
+@test
+fun testDefaultForkSynchronizerNestedForkTimelineInversionReject(): void {
+  // H4: `parent` advances +2 ticks above `main`, `child` forks from `parent`
+  // (`child.update = 3`), then `main` writes key 50 at tick `2 < child.update`.
+  // `synchronizeFork(parent)` pulls `main`'s write into `parent` and bumps
+  // `parent.tick` via `ensureTickAfter` while key 50 retains tick `2 < 3`.
+  // When `child` also writes key 50, merging `child` into `parent` under
+  // `FCPReject` MUST detect the conflict instead of silently overwriting.
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  sync = SKStore.DefaultForkSynchronizer(SKStore.FCPReject());
+
+  parent = "inv-reject-parent";
+  child = "inv-reject-child";
+  SKStore.fork(parent, None());
+  try {
+    for (v in Array[10, 11]) {
+      SKStore.runWithGc(
+        baseCtx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(v)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(parent),
+      )
+    };
+    SKStore.fork(child, Some(parent));
+    // Child writes key 50.
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        inDir.writeArray(c, SKStore.IID(50), Array[SKStore.IntFile(500)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(child),
+    );
+    // Main also writes key 50 at a tick strictly smaller than `child.update`.
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      inDir.writeArray(c, SKStore.IID(50), Array[SKStore.IntFile(999)]);
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.synchronizeFork(parent, sync);
+
+    conflict = try {
+      SKStore.mergeFork(child, SKStore.ForkSettings::keepall(), Some(sync));
+      false
+    } catch {
+    | SKStore.ForkConflict _ -> true
+    | exn -> throw exn
+    };
+    T.expectTrue(conflict);
+
+    // Parent must retain main's value (999) untouched.
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        T.expectEq(inDir.get(c, SKStore.IID(50)).value, 999);
+        SKStore.CStop()
+      },
+      false,
+      Some(parent),
+    )
+  } finally {
+    if (SKStore.forkExists(child)) SKStore.removeFork(child);
+    if (SKStore.forkExists(parent)) SKStore.removeFork(parent)
+  }
+}
+
+@test
+fun testDefaultForkSynchronizerNestedForkTimelineInversionLastWriteWins(): void {
+  // H4 under FCPLastWriteWins: when `main` writes key 50 from source A at a
+  // tick < `child.update`, `synchronizeFork(parent)` pulls it into `parent`,
+  // and `child` writes key 50 from source B, merging `child` into `parent`
+  // under `FCPLastWriteWins` must clear source A so values do NOT accumulate.
+  (baseCtx, inDir, _outDir) = makeForkTestGraph();
+  SKStore.gContextInit(baseCtx.clone());
+  lww = SKStore.DefaultForkSynchronizer(SKStore.FCPLastWriteWins());
+
+  parent = "inv-lww-parent";
+  child = "inv-lww-child";
+  srcA = SKStore.Path::create(inDir.dirName, SKStore.IID(1001));
+  srcB = SKStore.Path::create(inDir.dirName, SKStore.IID(1002));
+  SKStore.fork(parent, None());
+  try {
+    for (v in Array[10, 11]) {
+      SKStore.runWithGc(
+        baseCtx.clone(),
+        c ~> {
+          inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(v)]);
+          c.update();
+          SKStore.CStop()
+        },
+        false,
+        Some(parent),
+      )
+    };
+    SKStore.fork(child, Some(parent));
+    // Child writes key 50 under source B.
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        dir = c.unsafeGetEagerDir(inDir.dirName);
+        dir.unsafeWriteArraySourceMany(
+          c,
+          Array<
+            (SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>)),
+          >[
+            (SKStore.IID(50), (srcB, srcB, Array[SKStore.IntFile(500)])),
+          ].iterator(),
+        );
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(child),
+    );
+    // Main writes key 50 under source A at tick < `child.update`.
+    SKStore.runWithGc(baseCtx.clone(), c ~> {
+      dir = c.unsafeGetEagerDir(inDir.dirName);
+      dir.unsafeWriteArraySourceMany(
+        c,
+        Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+          (SKStore.IID(50), (srcA, srcA, Array[SKStore.IntFile(999)])),
+        ].iterator(),
+      );
+      c.update();
+      SKStore.CStop()
+    });
+    SKStore.synchronizeFork(parent, lww);
+    SKStore.mergeFork(child, SKStore.ForkSettings::keepall(), Some(lww));
+
+    SKStore.runWithGc(
+      baseCtx.clone(),
+      c ~> {
+        vals = inDir.getArray(c, SKStore.IID(50));
+        T.expectEq(vals.size(), 1);
+        T.expectEq(vals[0].value, 500);
+        SKStore.CStop()
+      },
+      false,
+      Some(parent),
+    )
+  } finally {
+    if (SKStore.forkExists(child)) SKStore.removeFork(child);
+    if (SKStore.forkExists(parent)) SKStore.removeFork(parent)
+  }
+}
+
 module end;

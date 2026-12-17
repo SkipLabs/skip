@@ -6290,6 +6290,7 @@ class Fork(
   fork: ?String = None(),
   postponables: Queue<FPostponable> = Queue[],
   baseMeta: ?ForkMetaBaseline = None(),
+  baseContext: ?Context = None(),
 )
 
 class ContextSnapshot(context: Context, tick: Tick)
@@ -6444,12 +6445,14 @@ class Contexts(
     context: Context,
     tick: Tick,
     postponables: ?Queue<FPostponable> = None(),
+    baseContext: ?Context = None(),
   ): Contexts {
     fork = this.forks[name];
     invariant(tick >= fork.from, "Fork update tick cannot precede fork.from");
     !fork.context = context;
     !fork.update = tick;
     postponables.each(p -> !fork.postponables = p);
+    baseContext.each(bc -> !fork.baseContext = Some(bc));
     !fork.baseMeta = Some(context.forkMetaBaseline());
     !this.forks = this.forks.set(name, fork);
     this
@@ -7826,6 +7829,7 @@ fun forkNoGc(
         from,
         Queue[],
         Some(forked.forkMetaBaseline()),
+        Some(context),
       ),
     );
     sync = UInt32::truncate(if (settings.isSync) 1 else 0);
@@ -7874,6 +7878,38 @@ class ForkConflict(dirName: DirName, key: Key) extends .Exception {
   fun getMessage(): String {
     `Fork conflict on ${this.dirName} key ${this.key}`
   }
+}
+
+private fun fileArraysEqual(a: Array<File>, b: Array<File>): Bool {
+  a.size() == b.size() &&
+    Range(0, a.size()).all(i -> native_eq(a[i], b[i]) == 0)
+}
+
+private fun dirKeyEntries(
+  dir: EagerDir,
+  key: Key,
+): SortedMap<(Path, Path), Array<File>> {
+  out = SortedMap<(Path, Path), Array<File>>[];
+  for ((_, source, writer, values) in dir.unsafeGetAllDataIter(key)) {
+    if (!values.isEmpty()) {
+      !out = out.set((source, writer), values)
+    }
+  };
+  out
+}
+
+private fun dirKeyEntriesEqual(
+  a: SortedMap<(Path, Path), Array<File>>,
+  b: SortedMap<(Path, Path), Array<File>>,
+): Bool {
+  if (a.size() != b.size()) return false;
+  for (k => av in a) {
+    b.maybeGet(k) match {
+    | Some(bv) if (fileArraysEqual(av, bv)) -> void
+    | _ -> return false
+    }
+  };
+  true
 }
 
 class DefaultForkSynchronizer(
@@ -8056,8 +8092,22 @@ class DefaultForkSynchronizer(
           if (!forkKeys.isEmpty()) {
             this.conflictPolicy match {
             | FCPReject() ->
+              baseDirOpt = fork.baseContext.flatMap(bc ->
+                bc.unsafeMaybeGetEagerDir(dirName)
+              );
               for (k in forkKeys) {
-                if (originKeys.contains(k)) {
+                originModified =
+                  originKeys.contains(k) ||
+                  (fork.baseContext.isSome() &&
+                    (baseDirOpt match {
+                    | Some(baseDir) ->
+                      !dirKeyEntriesEqual(
+                        dirKeyEntries(d, k),
+                        dirKeyEntries(baseDir, k),
+                      )
+                    | None() -> !dirKeyEntries(d, k).isEmpty()
+                    }));
+                if (originModified) {
                   return Failure(ForkConflict(dirName, k))
                 }
               }
@@ -8087,6 +8137,9 @@ class DefaultForkSynchronizer(
         };
 
         entries = mutable Vector[];
+        baseDirOptForLww = fork.baseContext.flatMap(bc ->
+          bc.unsafeMaybeGetEagerDir(dirName)
+        );
         for (key in forkKeys) {
           keyEntries = mutable Vector<(Path, Path, Array<File>)>[];
           for (srcValue in forkDir.unsafeGetAllDataIterAfter(since, key)) {
@@ -8094,16 +8147,43 @@ class DefaultForkSynchronizer(
             keyEntries.push((source, writer, values))
           };
           // Under FCPLastWriteWins, clear any distinct (source, writer) written
-          // concurrently by origin on the same key so fork replaces rather than
-          // accumulating values across sources.
-          if (
-            this.conflictPolicy is FCPLastWriteWins() &&
-            originKeysOpt.map(ks -> ks.contains(key)).default(false)
-          ) {
-            for (origVal in originDir.unsafeGetAllDataIterAfter(since, key)) {
-              (_, oSource, oWriter, _) = origVal;
-              if (!keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter)) {
-                entries.push((key, (oSource, oWriter, Array[])))
+          // concurrently by origin on the same key (including writes pulled in
+          // from an ancestor at ticks < `since` during a nested-fork
+          // synchronizeFork) so fork replaces rather than accumulating values.
+          if (this.conflictPolicy is FCPLastWriteWins()) {
+            cleared = SortedSet<(Path, Path)>[];
+            if (originKeysOpt.map(ks -> ks.contains(key)).default(false)) {
+              for (origVal in originDir.unsafeGetAllDataIterAfter(since, key)) {
+                (_, oSource, oWriter, _) = origVal;
+                if (
+                  !keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter) &&
+                  !cleared.contains((oSource, oWriter))
+                ) {
+                  !cleared = cleared.set((oSource, oWriter));
+                  entries.push((key, (oSource, oWriter, Array[])))
+                }
+              }
+            };
+            if (fork.baseContext.isSome()) {
+              origMap = dirKeyEntries(originDir, key);
+              baseMap = baseDirOptForLww match {
+              | Some(baseDir) -> dirKeyEntries(baseDir, key)
+              | None() -> SortedMap<(Path, Path), Array<File>>[]
+              };
+              for (sw => oVals in origMap) {
+                (oSource, oWriter) = sw;
+                sameAsBase = baseMap.maybeGet(sw) match {
+                | Some(bVals) -> fileArraysEqual(oVals, bVals)
+                | None() -> false
+                };
+                if (
+                  !sameAsBase &&
+                  !keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter) &&
+                  !cleared.contains(sw)
+                ) {
+                  !cleared = cleared.set(sw);
+                  entries.push((key, (oSource, oWriter, Array[])))
+                }
               }
             }
           };
@@ -8296,7 +8376,13 @@ fun synchronizeForkNoGc(
               rem0,
             )
           };
-          new_contexts = c.update(name, syncClean, tick, Some(remaining));
+          new_contexts = c.update(
+            name,
+            syncClean,
+            tick,
+            Some(remaining),
+            Some(origin),
+          );
           sync = UInt32::truncate(if (isSync) 1 else 0);
           gContextsReplaceNoLock(new_contexts, sync);
           (Success(unsafe_chill_trust_me(todo)), cleanup)
@@ -8643,6 +8729,7 @@ fun runForked<T: frozen>(
       fork,
       forkPostponables,
       baseMeta,
+      Some(originSnap),
     );
     Success(
       (
