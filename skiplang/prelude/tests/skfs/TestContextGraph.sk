@@ -5644,4 +5644,127 @@ fun testContextGraphNoOpInputDoesNotIncrementEditCount(): void {
   T.expectFalse(rPeer.stage("peer").rebased)
 }
 
+@test
+fun testContextGraphPeerRehomingAvoidsMountCycle(): void {
+  // Primary `p0` has two PeerCloneGroup siblings `a` and `b`, where `a`
+  // lexicographically precedes `b` AND mounts a feed from `b`. Removing `p0`
+  // from a partial builder that omits both `a` and `b` must elect `b`
+  // (ancestor-free) as the new primary rather than `a`, avoiding an `a <-> b`
+  // cycle during `/sys/validation/`.
+  prefix = `test_cg_rehome_cycle_${Time.time_ns()}:`;
+  bInDir = SKStore.DirName::create("/rehome/b_in/");
+  bFeed = SKStore.DirName::create("/rehome/b_feed/");
+  aMount = SKStore.DirName::create("/rehome/a_mount/");
+  otherInDir = SKStore.DirName::create("/rehome/other_in/");
+
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+
+  try {
+    gSetup = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gSetup.addStageFun{
+      id => "p0",
+      build => (gc, _) ~> {
+        d = gc.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          bInDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(1))],
+        );
+        _ = gc.feed(d, Some(bFeed))
+      },
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gSetup.addStageFun{
+      id => "b",
+      build => (gc, _) ~> {
+        d = gc.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          bInDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(2))],
+        );
+        _ = gc.feed(d, Some(bFeed))
+      },
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gSetup.addStageFun{
+      id => "a",
+      build => (gc, ups) ~> {
+        _ = gc.mountFeed(
+          aMount,
+          ups["b"],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            bFeed,
+          ),
+        )
+      },
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "b",
+          sourceFeed => bFeed,
+          mountName => aMount,
+        },
+      ],
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gSetup.addStageFun{
+      id => "other",
+      build => (gc, _) ~> {
+        _ = gc.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          otherInDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(9))],
+        )
+      },
+    };
+    _ = gSetup.run{targets => Some(Array["a", "b", "p0", "other"])};
+
+    // Partial builder omits both `a` and `b` and removes primary `p0`:
+    // must re-home `a` onto `b` (promoting `b` to primary) without cycle error.
+    gRemove = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gRemove.removeStage("p0");
+    gRemove.addStageFun{
+      id => "other",
+      build => (gc, _) ~> {
+        _ = gc.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          otherInDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(9))],
+        )
+      },
+    };
+    _ = gRemove.run{targets => Some(Array["other"])};
+    T.expectFalse(gRemove.knownStages().contains("p0"));
+    T.expectTrue(gRemove.knownStages().contains("a"));
+    T.expectTrue(gRemove.knownStages().contains("b"));
+
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
 module end;
