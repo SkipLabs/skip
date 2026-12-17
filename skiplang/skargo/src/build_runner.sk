@@ -311,13 +311,17 @@ mutable class BuildRunner(
   }
 
   mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
-    if (this.try_compile_declarative(check)) return void;
+    if (this.try_compile_declarative(check)) {
+      if (!check) this.prune_stale_fingerprints();
+      return void
+    };
     this.!sklib_needed = this.compute_sklib_needed(check);
     if (jobs > 1) {
       this.compile_parallel(this.build_plan{check}, check, jobs)
     } else {
       this.compile_serial(this.build_plan{check}, check)
-    }
+    };
+    if (!check) this.prune_stale_fingerprints()
   }
 
   // Collects packages reachable from `root_unit` in topological order
@@ -619,7 +623,8 @@ mutable class BuildRunner(
         _ = System.subprocess(Array["rm", "-f", "--", cc_dst])
       };
       if (!check) {
-        this.link_targets(unit)
+        this.link_targets(unit);
+        this.record_fingerprint_usage(unit)
       }
     };
 
@@ -627,7 +632,8 @@ mutable class BuildRunner(
     if (!check) {
       for (unit in hardlink_units) {
         this.prepare_unit(unit);
-        this.link_targets(unit)
+        this.link_targets(unit);
+        this.record_fingerprint_usage(unit)
       }
     };
     true
@@ -643,7 +649,8 @@ mutable class BuildRunner(
       if (unit.target.kind is HardlinkTarget _) {
         if (!check) {
           this.prepare_unit(unit);
-          this.link_targets(unit)
+          this.link_targets(unit);
+          this.record_fingerprint_usage(unit)
         };
         continue
       };
@@ -684,7 +691,8 @@ mutable class BuildRunner(
           FileSystem.writeTextFile(
             this.fingerprint_file_for(unit),
             this.fingerprint_for(unit).toStringHex(),
-          )
+          );
+          this.record_fingerprint_usage(unit)
         }
       } else {
         this.complete_fresh_unit(unit, unit_name)
@@ -751,7 +759,8 @@ mutable class BuildRunner(
           if (!earlier_done) break void;
           if (!check) {
             this.prepare_unit(unit);
-            this.link_targets(unit)
+            this.link_targets(unit);
+            this.record_fingerprint_usage(unit)
           };
           completed.set(unit, true);
           !next = next + 1
@@ -898,11 +907,13 @@ mutable class BuildRunner(
       this.build_script_outputs![unit] = BuildScriptOutput::create(
         FileSystem.readTextFile(Path.join(this.build_dir_for(unit), "stdout")),
       );
+      this.record_fingerprint_usage(unit)
     } else {
       // NOTE: While the unit is fresh, `skargo` may have been invoked with a
       // custom `--out-dir`, where we should still copy final artifacts.
       this.prepare_unit(unit);
       this.link_targets(unit);
+      this.record_fingerprint_usage(unit);
       this.bctx.gctx.console.status("Fresh", unit_name)
     }
   }
@@ -1028,7 +1039,8 @@ mutable class BuildRunner(
     FileSystem.writeTextFile(
       this.fingerprint_file_for(unit),
       this.fingerprint_for(unit).toStringHex(),
-    )
+    );
+    this.record_fingerprint_usage(unit)
   }
 
   // Starts `cmd` as `inf`'s next process, reusing its log files.
@@ -1692,6 +1704,200 @@ mutable class BuildRunner(
 
     Path.join(this.fingerprint_dir, `${name}-${hash}`)
   }
+
+  private readonly fun unit_key_for(unit: Unit): String {
+    kind = unit.target.kind match {
+    | LibTarget(LibraryTypeSklib()) -> "lib-sklib"
+    | LibTarget(LibraryTypeCdylib()) -> "lib-cdylib"
+    | BinTarget(_) -> "bin"
+    | TestTarget(_) -> "test"
+    | CustomBuildTarget() -> "build-script"
+    | HardlinkTarget(_) -> "hardlink"
+    };
+    mode = unit.mode match {
+    | CompileModeBuild() -> "build"
+    | CompileModeRunBuildScript() -> "run-build-script"
+    };
+    merged = should_merge_unit(unit, this.bctx.ws.package);
+    one_shot = this.bctx.build_config.one_shot;
+    `${unit.pkg.name()}|${kind}|${unit.target.name}|${unit.arch}|${
+      unit.profile
+    }|${mode}|${unit.build_opts.relocation_model}|${merged}|${one_shot}`
+  }
+
+  private mutable fun record_fingerprint_usage(unit: Unit): void {
+    dir = this.fingerprint_dir_for(unit);
+    if (!FileSystem.exists(dir)) this.create_dir(dir);
+    FileSystem.writeTextFile(
+      Path.join(dir, "unit-key"),
+      this.unit_key_for(unit),
+    );
+    FileSystem.writeTextFile(
+      Path.join(dir, "last-used"),
+      Time.time_ns().toString(),
+    )
+  }
+
+  // Evict stale `.fingerprints/` directories using two complementary LRU
+  // bounds so switching branches, versions, or build flags keeps recent
+  // incremental `state.db` caches warm without unbounded disk growth:
+  //   1. Per-`unit-key` cap (`SKARGO_FINGERPRINT_LRU_KEEP`, default 3; 0 off):
+  //      retain at most `keep_limit` most-recently-used directories per active
+  //      logical unit key.
+  //   2. Global size budget (`SKARGO_FINGERPRINT_MAX_MB`, default 8192 MiB;
+  //      0 off): if total `.fingerprints/` size still exceeds the budget, evict
+  //      the globally least-recently-used inactive directories (including
+  //      legacy dirs without a `unit-key`) until within budget. Active units
+  //      from the current build are never evicted.
+  private mutable fun prune_stale_fingerprints(): void {
+    keep_limit = fingerprint_env_int(
+      "SKARGO_FINGERPRINT_LRU_KEEP",
+      kDefaultFingerprintLruKeep,
+    );
+    max_mb = fingerprint_env_int(
+      "SKARGO_FINGERPRINT_MAX_MB",
+      kDefaultFingerprintMaxMb,
+    );
+    if (keep_limit == 0 && max_mb == 0) return void;
+    if (!FileSystem.exists(this.fingerprint_dir)) return void;
+
+    active_dirs = mutable Set[];
+    active_unit_keys = mutable Map<String, Int>[];
+    for (u => h in this.hashes) {
+      name = `${u.pkg.name()}-${h.toStringHex()}`;
+      active_dirs.insert(name);
+      if (FileSystem.exists(Path.join(this.fingerprint_dir, name))) {
+        uk = this.unit_key_for(u);
+        active_unit_keys![uk] = active_unit_keys.maybeGet(uk).default(0) + 1
+      }
+    };
+
+    entries = mutable Vector<FingerprintEntry>[];
+    for (entry in FileSystem.readDirectory(this.fingerprint_dir)) {
+      dir = Path.join(this.fingerprint_dir, entry);
+      if (!FileSystem.isDirectory(dir)) continue;
+      key_path = Path.join(dir, "unit-key");
+      unit_key = if (FileSystem.exists(key_path)) {
+        Some(FileSystem.readTextFile(key_path).trim())
+      } else {
+        None()
+      };
+      entries.push(
+        FingerprintEntry(
+          entry,
+          dir,
+          unit_key,
+          fingerprint_entry_last_used(dir),
+          active_dirs.contains(entry),
+        ),
+      )
+    };
+
+    deleted = mutable Set<String>[];
+
+    // Pass 1: per-unit-key LRU cap.
+    if (keep_limit > 0) {
+      by_key = mutable Map<String, mutable Vector<FingerprintEntry>>[];
+      for (e in entries) {
+        if (e.is_active) continue;
+        e.unit_key match {
+        | Some(uk) if (active_unit_keys.containsKey(uk)) ->
+          by_key.getOrAdd(uk, () -> mutable Vector[]).push(e)
+        | _ -> void
+        }
+      };
+      for (uk => group in by_key) {
+        active_count = active_unit_keys[uk];
+        max_inactive = if (keep_limit > active_count) {
+          keep_limit - active_count
+        } else {
+          0
+        };
+        // Sort newest first; evict everything past `max_inactive`.
+        group.sortBy(e ~> (-e.last_used, e.name));
+        for (i in Range(max_inactive, group.size())) {
+          evict = group[i];
+          _ = System.subprocess(Array["rm", "-rf", "--", evict.dir]);
+          deleted.insert(evict.name)
+        }
+      }
+    };
+
+    // Pass 2: global `.fingerprints/` byte budget across all remaining dirs.
+    if (max_mb > 0 && max_mb <= kMaxFingerprintBudgetMb) {
+      max_bytes = max_mb * 1024 * 1024;
+      total_bytes = 0;
+      inactive_sized = mutable Vector<(FingerprintEntry, Int)>[];
+      for (e in entries) {
+        if (deleted.contains(e.name)) continue;
+        sz = fingerprint_dir_bytes(e.dir);
+        !total_bytes = total_bytes + sz;
+        if (!e.is_active) {
+          inactive_sized.push((e, sz))
+        }
+      };
+      if (total_bytes > max_bytes) {
+        // Evict oldest inactive directories first until under budget.
+        inactive_sized.sortBy(pair ~> (pair.i0.last_used, pair.i0.name));
+        for (pair in inactive_sized) {
+          if (total_bytes <= max_bytes) break void;
+          _ = System.subprocess(Array["rm", "-rf", "--", pair.i0.dir]);
+          !total_bytes = total_bytes - pair.i1
+        }
+      }
+    }
+  }
+}
+
+const kDefaultFingerprintLruKeep: Int = 3;
+const kDefaultFingerprintMaxMb: Int = 8192;
+const kMaxFingerprintBudgetMb: Int = 1024 * 1024 * 1024;
+
+private value class FingerprintEntry(
+  name: String,
+  dir: String,
+  unit_key: ?String,
+  last_used: Int,
+  is_active: Bool,
+)
+
+private fun fingerprint_env_int(name: String, default_val: Int): Int {
+  Environ.varOpt(name).map(s -> s.trim().toIntOption()) match {
+  | Some(Some(v)) if (v >= 0) -> v
+  | _ -> default_val
+  }
+}
+
+private fun fingerprint_entry_last_used(dir: String): Int {
+  last_used_path = Path.join(dir, "last-used");
+  if (FileSystem.exists(last_used_path)) {
+    FileSystem.readTextFile(last_used_path).trim().toIntOption() match {
+    | Some(ts) -> return ts
+    | None() -> void
+    }
+  };
+  best = FileSystem.getLastModificationTime(dir);
+  for (child in FileSystem.readDirectory(dir)) {
+    t = FileSystem.getLastModificationTime(Path.join(dir, child));
+    if (t > best) !best = t
+  };
+  best * 1000000000
+}
+
+private fun fingerprint_dir_bytes(dir: String): Int {
+  total = 0;
+  for (entry in FileSystem.readDirectory(dir)) {
+    p = Path.join(dir, entry);
+    if (FileSystem.isDirectory(p)) {
+      !total = total + fingerprint_dir_bytes(p)
+    } else {
+      FileSystem.stat(p) match {
+      | Some(st) -> !total = total + st.size
+      | None() -> void
+      }
+    }
+  };
+  total
 }
 
 // Identity of the `skc` executable actually used (version string, canonical
