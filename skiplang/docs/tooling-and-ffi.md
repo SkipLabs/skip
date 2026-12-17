@@ -32,7 +32,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 | Command | Alias | Key Flags & Behavior |
 | --- | --- | --- |
 | `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable), `--mcpu <CPU>`. Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
-| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--mcpu <CPU>`, `--one-shot` (see below). |
+| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--mcpu <CPU>`, `--one-shot`, `--no-link` (emit LLVM IR only for root binary/cdylib/test targets without linking or copying to `--out-dir`; passes `--emit=llvm-ir-units` when `skc` supports it). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
 | `skargo fmt` | — | Runs `skfmt -i` on all `*.sk` under package root (skips `target/` and `node_modules/`). |

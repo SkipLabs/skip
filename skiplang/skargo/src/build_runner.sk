@@ -115,6 +115,7 @@ mutable class BuildRunner(
   // must still emit its .sklib, so it compiles fully instead of `--check`.
   mutable sklib_needed: mutable Map<Unit, Bool> = mutable Map[],
   warned_build_scripts: mutable Set<String> = mutable Set[],
+  mutable skc_emit_ir_units: ?Bool = None(),
 ) {
   static fun create(bctx: BuildContext): mutable BuildRunner {
     host_layout = Layout::create(bctx, "host", "dev");
@@ -172,8 +173,51 @@ mutable class BuildRunner(
     res.collect(Array)
   }
 
+  private readonly fun skip_link_for(unit: Unit): Bool {
+    this.bctx.build_config.no_link &&
+      unit.target.kind is (
+        BinTarget _
+        | TestTarget _
+        | LibTarget(LibraryTypeCdylib())
+        | HardlinkTarget _
+      )
+  }
+
+  private readonly fun has_explicit_emit(): Bool {
+    this.bctx.build_config.skc_extra_options.any(o ->
+      o == "--emit" || o.startsWith("--emit=")
+    )
+  }
+
+  private mutable fun skc_supports_emit_llvm_ir_units(): Bool {
+    this.skc_emit_ir_units match {
+    | Some(v) -> v
+    | None() ->
+      v = System.popen{
+        args => Array[this.bctx.target_data.skc.cmd, "--help"],
+        env => Map[],
+      } match {
+      | Success(p) if (p.success()) -> p.stdout.contains("llvm-ir-units")
+      | _ -> false
+      };
+      this.!skc_emit_ir_units = Some(v);
+      v
+    }
+  }
+
   private mutable fun unit_is_dirty(unit: Unit): Bool {
-    if (this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))) {
+    if (this.skip_link_for(unit)) {
+      if (
+        this.outputs_for(unit).any(output ->
+          !FileSystem.exists(output.path + ".objs") &&
+            !FileSystem.exists(output.path + ".ll")
+        )
+      ) {
+        return true
+      }
+    } else if (
+      this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))
+    ) {
       return true
     };
     fingerprint_file = this.fingerprint_file_for(unit);
@@ -207,6 +251,9 @@ mutable class BuildRunner(
           // A one-shot build bypasses state.db: its artifacts are isolated from
           // incremental ones.
           this.bctx.build_config.one_shot,
+          // A --no-link build skips linking final binaries so it must not share
+          // fingerprints with linked builds.
+          this.skip_link_for(unit),
           // Explicit options must invalidate artifacts even when every source
           // timestamp is unchanged. They are applied to every compiler command.
           this.bctx.build_config.skc_extra_options,
@@ -692,7 +739,20 @@ mutable class BuildRunner(
       } else {
         outputs = this.outputs_for(unit);
         assert(outputs.size() == 1);
-        skc.args(Array["-o", outputs[0].path])
+        skc.args(Array["-o", outputs[0].path]);
+        if (this.skip_link_for(unit)) {
+          if (unit.target.kind is LibTarget(LibraryTypeCdylib())) {
+            skc.arg("--no-link")
+          } else if (!this.has_explicit_emit()) {
+            skc.arg(
+              if (this.skc_supports_emit_llvm_ir_units()) {
+                "--emit=llvm-ir-units"
+              } else {
+                "--no-link"
+              },
+            )
+          }
+        }
       };
 
       unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
@@ -1185,6 +1245,7 @@ mutable class BuildRunner(
   }
 
   private mutable fun link_targets(unit: Unit): void {
+    if (this.skip_link_for(unit)) return void;
     for (output in this.outputs_for(unit)) {
       for (dst_opt in Array[output.hardlink, output.export_path]) {
         dst_opt match {
@@ -1510,14 +1571,29 @@ mutable class BuildRunner(
       assert(outputs.size() == 1);
       output_file = outputs[0].path;
       skc.args(Array["-o", output_file]);
-      is_wasm = unit.arch match {
-      | TargetArchTriple(t) -> t.isWasm32()
-      | _ -> false
-      };
-      !is_wasm &&
-        unit.target.kind is (
-          BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
-        )
+      if (this.skip_link_for(unit)) {
+        if (unit.target.kind is LibTarget(LibraryTypeCdylib())) {
+          skc.arg("--no-link")
+        } else if (!this.has_explicit_emit()) {
+          skc.arg(
+            if (this.skc_supports_emit_llvm_ir_units()) {
+              "--emit=llvm-ir-units"
+            } else {
+              "--no-link"
+            },
+          )
+        };
+        false
+      } else {
+        is_wasm = unit.arch match {
+        | TargetArchTriple(t) -> t.isWasm32()
+        | _ -> false
+        };
+        !is_wasm &&
+          unit.target.kind is (
+            BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
+          )
+      }
     };
 
     if (separate_link) {
