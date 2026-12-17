@@ -1,0 +1,56 @@
+module SkbindJsCli;
+
+fun main(): void {
+  cmd = Cli.Command("skbind-js")
+    .about("Generate TS, Wasm, and N-API C++ FFI bridges from skc abi.json")
+    .help()
+    .arg(
+      Cli.Arg::string("abi").about(
+        "Path to abi.json emitted by skc --emit-abi",
+      ),
+    )
+    .arg(Cli.Arg::string("out").about("Output directory for generated files"));
+
+  results = Cli.parseArgs(cmd);
+  if (results.error.isNone() && results.getBool("help")) {
+    print_string(Cli.usage(cmd, true));
+    skipExit(0)
+  };
+  results.error match {
+  | Some(exn) ->
+    print_error_ln(exn.getMessage().trim());
+    print_error(Cli.usage(results.cmd, false));
+    skipExit(1)
+  | None() -> void
+  };
+
+  abiPath = results.maybeGetString("abi") match {
+  | Some(p) -> p
+  | None() ->
+    print_error_ln("Missing required --abi <path>");
+    skipExit(1)
+  };
+  outDir = results.maybeGetString("out") match {
+  | Some(p) -> p
+  | None() ->
+    print_error_ln("Missing required --out <dir>");
+    skipExit(1)
+  };
+
+  try {
+    doc = Skbind.parseAbiJson(FileSystem.readTextFile(abiPath));
+    context = SKStore.Context::create{}.mclone();
+    abiDirs = Skbind.AbiDirs::create(context);
+    out = SkbindJs.graph(context, abiDirs);
+    abiDirs.writeDocument(context, doc);
+    context.update();
+    _ = Skbind.writeGeneratedFiles(context, outDir, out)
+  } catch {
+  | exn ->
+    print_error_ln(`skbind-js: ${exn.getMessage()}`);
+    skipExit(1)
+  };
+  void
+}
+
+module end;
