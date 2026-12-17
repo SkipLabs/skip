@@ -1,5 +1,19 @@
-import type { Json, Entry } from "@skipruntime/core";
-import { SkipNonUniqueValueError, SkipFetchError } from "@skipruntime/core";
+import type {
+  Json,
+  Entry,
+  RunTransactionOptions,
+  Transaction,
+  TransactionOptions,
+  TransactionState,
+} from "@skipruntime/core";
+import {
+  SkipNonUniqueValueError,
+  SkipFetchError,
+  SkipTransactionClosedError,
+  SkipTransactionConflictError,
+  SkipUnknownCollectionError,
+  executeWithRetry,
+} from "@skipruntime/core";
 
 /**
  * An entry point of a Skip reactive service.
@@ -281,5 +295,250 @@ export class SkipServiceBroker {
     await fetchJSON(`${this.entrypoint}/v1/streams/${uuid}`, "DELETE", {
       timeout: this.timeout,
     });
+  }
+
+  /**
+   * Start an optimistic concurrency control (OCC) transaction on the remote service.
+   *
+   * @param options - Optional transaction options (e.g. `ttlMs`).
+   * @returns A {@link Transaction} handle backed by the remote HTTP control API.
+   */
+  async startTransaction(options?: TransactionOptions): Promise<Transaction> {
+    const [res] = await fetchJSON<{ id: string }>(
+      `${this.entrypoint}/v1/transactions`,
+      "POST",
+      {
+        body: options?.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {},
+        timeout: this.timeout,
+      },
+    );
+    if (!res || typeof res.id !== "string") {
+      throw new SkipFetchError("Invalid response from POST /v1/transactions");
+    }
+    return new BrokerTransaction(this.entrypoint, res.id, this.timeout);
+  }
+
+  /**
+   * Execute `fn` inside a remote OCC transaction, automatically committing and
+   * retrying on {@link SkipTransactionConflictError} (HTTP 409).
+   *
+   * @param fn - Transactional callback receiving the {@link Transaction} handle.
+   * @param options - Retry and TTL options.
+   * @returns The value returned by `fn` on the committed attempt.
+   */
+  runTransaction<T>(
+    fn: (tx: Transaction) => Promise<T>,
+    options?: RunTransactionOptions,
+  ): Promise<T> {
+    return executeWithRetry((opts) => this.startTransaction(opts), fn, options);
+  }
+}
+
+function mapBrokerTxError(
+  ex: unknown,
+  txId: string,
+  options: {
+    onClosed?: () => void;
+    onConflict?: () => void;
+    map404AsUnknownCollection?: boolean;
+  } = {},
+): never {
+  if (ex instanceof SkipFetchError) {
+    if (ex.message.startsWith("409:")) {
+      options.onConflict?.();
+      throw new SkipTransactionConflictError(
+        `Transaction '${txId}' conflicted on commit.`,
+      );
+    }
+    if (ex.message.startsWith("410:")) {
+      options.onClosed?.();
+      throw new SkipTransactionClosedError(
+        `Transaction '${txId}' is closed or expired.`,
+      );
+    }
+    if (
+      options.map404AsUnknownCollection !== false &&
+      ex.message.startsWith("404:")
+    ) {
+      throw new SkipUnknownCollectionError(
+        `Unknown collection or resource for transaction '${txId}'.`,
+      );
+    }
+  }
+  throw ex;
+}
+
+class BrokerTransaction implements Transaction {
+  #state: TransactionState = "open";
+  #commitIndeterminate = false;
+
+  constructor(
+    private readonly entrypoint: string,
+    readonly id: string,
+    private readonly timeout?: number,
+  ) {}
+
+  get state(): TransactionState {
+    return this.#state;
+  }
+
+  #ensureOpen(): void {
+    if (this.#state !== "open") {
+      throw new SkipTransactionClosedError(
+        `Transaction '${this.id}' is already closed (${this.#state}).`,
+      );
+    }
+    if (this.#commitIndeterminate) {
+      throw new SkipTransactionClosedError(
+        `Transaction '${this.id}' has an indeterminate commit outcome; retry commit() or call abort().`,
+      );
+    }
+  }
+
+  #markExpiredIfOpen(): void {
+    if (this.#state === "open") {
+      this.#state = "expired";
+    }
+  }
+
+  async getAll<K extends Json, V extends Json>(
+    resource: string,
+    params: Json = {},
+  ): Promise<Entry<K, V>[]> {
+    this.#ensureOpen();
+    try {
+      const [res] = await fetchJSON<Entry<K, V>[]>(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}/snapshot/${encodeURIComponent(resource)}`,
+        "POST",
+        { body: params, timeout: this.timeout },
+      );
+      return res ?? [];
+    } catch (ex: unknown) {
+      mapBrokerTxError(ex, this.id, {
+        onClosed: () => this.#markExpiredIfOpen(),
+      });
+    }
+  }
+
+  async getArray<K extends Json, V extends Json>(
+    resource: string,
+    key: K,
+    params: Json = {},
+  ): Promise<V[]> {
+    this.#ensureOpen();
+    try {
+      const [res] = await fetchJSON<V[]>(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}/snapshot/${encodeURIComponent(resource)}/lookup`,
+        "POST",
+        { body: { key, params }, timeout: this.timeout },
+      );
+      return res ?? [];
+    } catch (ex: unknown) {
+      mapBrokerTxError(ex, this.id, {
+        onClosed: () => this.#markExpiredIfOpen(),
+      });
+    }
+  }
+
+  async getUnique<K extends Json, V extends Json>(
+    resource: string,
+    key: K,
+    params: Json = {},
+  ): Promise<V> {
+    const values = await this.getArray<K, V>(resource, key, params);
+    if (values.length !== 1) {
+      throw new SkipNonUniqueValueError(
+        `Expected unique value for key ${JSON.stringify(key)} in resource '${resource}', found ${values.length}.`,
+      );
+    }
+    return values[0]!;
+  }
+
+  async update<K extends Json, V extends Json>(
+    collection: string,
+    entries: Entry<K, V>[],
+  ): Promise<void> {
+    this.#ensureOpen();
+    try {
+      await fetchJSON(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}/inputs/${encodeURIComponent(collection)}`,
+        "PATCH",
+        { body: entries, timeout: this.timeout },
+      );
+    } catch (ex: unknown) {
+      mapBrokerTxError(ex, this.id, {
+        onClosed: () => this.#markExpiredIfOpen(),
+      });
+    }
+  }
+
+  async updateAll(collections: {
+    [name: string]: Entry<Json, Json>[];
+  }): Promise<void> {
+    this.#ensureOpen();
+    try {
+      await fetchJSON(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}/inputs`,
+        "PATCH",
+        { body: collections, timeout: this.timeout },
+      );
+    } catch (ex: unknown) {
+      mapBrokerTxError(ex, this.id, {
+        onClosed: () => this.#markExpiredIfOpen(),
+      });
+    }
+  }
+
+  async commit(): Promise<void> {
+    if (this.#state !== "open") {
+      throw new SkipTransactionClosedError(
+        `Transaction '${this.id}' is already closed (${this.#state}).`,
+      );
+    }
+    this.#state = "committing";
+    try {
+      await fetchJSON(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}/commit`,
+        "POST",
+        { timeout: this.timeout },
+      );
+      this.#commitIndeterminate = false;
+      this.#state = "committed";
+    } catch (ex: unknown) {
+      try {
+        mapBrokerTxError(ex, this.id, {
+          map404AsUnknownCollection: false,
+          onConflict: () => {
+            this.#commitIndeterminate = false;
+            this.#state = "aborted";
+          },
+          onClosed: () => {
+            this.#commitIndeterminate = false;
+            this.#state = "expired";
+          },
+        });
+      } finally {
+        // On indeterminate network/timeout/5xx failure, keep the transaction
+        // retryable for commit() / abort() while blocking reads/writes.
+        if (this.#state === "committing") {
+          this.#commitIndeterminate = true;
+          this.#state = "open";
+        }
+      }
+    }
+  }
+
+  async abort(): Promise<void> {
+    if (this.#state !== "open") return;
+    this.#state = "aborted";
+    try {
+      await fetchJSON(
+        `${this.entrypoint}/v1/transactions/${encodeURIComponent(this.id)}`,
+        "DELETE",
+        { timeout: this.timeout },
+      );
+    } catch (_: unknown) {
+      // Idempotent abort: ignore if already closed/expired on server.
+    }
   }
 }

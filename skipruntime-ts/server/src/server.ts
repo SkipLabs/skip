@@ -60,6 +60,33 @@ export type SkipServer = {
  *   The body of the request must be a JSON-encoded value of type `CollectionUpdate.values`, that is `[Json, Json[]][]`: an array of entries each of which associates a key to an array of its new values.
  *   Updates the named `collection` with the key-values entries in the request body.
  *
+ * - `PATCH /v1/inputs`:
+ *   Atomic partial write across multiple input collections.
+ *
+ *   The body must be a JSON object mapping collection names to `[Json, Json[]][]` entry arrays.
+ *
+ * - `POST /v1/transactions`:
+ *   Start an optimistic concurrency control (OCC) transaction.
+ *
+ *   Optional JSON body `{ ttlMs?: number }` controls idle auto-abort (default 30000 ms).
+ *   Responds with HTTP 201 and `{ id: string }`.
+ *
+ * - `POST /v1/transactions/:txId/snapshot/:resource`:
+ *   Transactional snapshot read of an entire resource (reflecting the transaction's own writes and recording the read in the transaction's read-set).
+ *
+ * - `POST /v1/transactions/:txId/snapshot/:resource/lookup`:
+ *   Transactional snapshot lookup of a single key (`{ key, params }`) in a resource.
+ *
+ * - `PATCH /v1/transactions/:txId/inputs/:collection` and `PATCH /v1/transactions/:txId/inputs`:
+ *   Stage writes inside the transaction without making them visible to other clients until commit.
+ *
+ * - `POST /v1/transactions/:txId/commit`:
+ *   Validate the transaction's read-set and write-set and atomically commit (via 2PC when persisted).
+ *   Returns HTTP 200 on success, HTTP 409 on optimistic concurrency conflict, or HTTP 404/410 if unknown or already closed.
+ *
+ * - `DELETE /v1/transactions/:txId`:
+ *   Abort the transaction and discard all staged writes.
+ *
  * - `POST /v1/streams/:resource`:
  *   Instantiate a resource and return a UUID to subscribe to updates.
  *
@@ -150,7 +177,7 @@ export async function runService<
 
   const controlApp = express();
   controlApp.use(logger_middleware);
-  registerControlServiceRoutes(controlApp, instance);
+  const controlRoutes = registerControlServiceRoutes(controlApp, instance);
   const controlHttpServer = controlApp.listen(options.control_port, () => {
     console.log(
       `Skip control service listening on port ${options.control_port.toString()}`,
@@ -173,11 +200,41 @@ export async function runService<
     },
   );
 
+  const closeHttpServer = (
+    srv: ReturnType<typeof controlApp.listen>,
+    graceMs = 1000,
+  ): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const maybeClose = srv as {
+        closeIdleConnections?: () => void;
+        closeAllConnections?: () => void;
+      };
+      maybeClose.closeIdleConnections?.();
+      const timer = setTimeout(() => {
+        maybeClose.closeAllConnections?.();
+      }, graceMs);
+      timer.unref();
+      srv.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
   return {
     close: async () => {
-      controlHttpServer.close();
-      await instance.close();
-      streamingHttpServer.close();
+      try {
+        await closeHttpServer(controlHttpServer);
+      } finally {
+        try {
+          await controlRoutes.close();
+        } finally {
+          try {
+            await instance.close();
+          } finally {
+            await closeHttpServer(streamingHttpServer);
+          }
+        }
+      }
     },
   };
 }

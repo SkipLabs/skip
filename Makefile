@@ -344,6 +344,18 @@ publish-postgres-adapter: build-all
 publish-kafka-adapter: build-all
 	bin/release_npm.sh @skip-adapter/kafka skipruntime-ts/adapters/kafka/package.json $(OTP)
 
+.PHONY: publish-rocksdb-adapter
+publish-rocksdb-adapter: build-all
+	bin/release_npm.sh @skip-adapter/rocksdb skipruntime-ts/adapters/rocksdb/package.json $(OTP)
+
+.PHONY: publish-sql-adapter
+publish-sql-adapter: build-all
+	bin/release_npm.sh @skip-adapter/sql skipruntime-ts/adapters/sql/package.json $(OTP)
+
+.PHONY: publish-foundationdb-adapter
+publish-foundationdb-adapter: build-all
+	bin/release_npm.sh @skip-adapter/foundationdb skipruntime-ts/adapters/foundationdb/package.json $(OTP)
+
 .PHONY: publish-metapackage
 publish-metapackage: build-all
 	bin/release_npm.sh @skiplabs/skip skipruntime-ts/metapackage/package.json $(OTP)
@@ -365,6 +377,9 @@ publish-all: clean \
 	publish-server \
 	publish-postgres-adapter \
 	publish-kafka-adapter \
+	publish-rocksdb-adapter \
+	publish-sql-adapter \
+	publish-foundationdb-adapter \
 	publish-metapackage
 
 # skdb / skdb-dev / skdb-react all use release_npm.sh with STRICT_BUMP

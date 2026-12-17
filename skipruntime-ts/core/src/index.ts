@@ -54,6 +54,7 @@ import {
   SkipError,
   SkipNonUniqueValueError,
   SkipResourceInstanceInUseError,
+  SkipTransactionConflictError,
   SkipUnknownCollectionError,
 } from "./errors.js";
 import {
@@ -65,6 +66,24 @@ import {
 
 export * from "./api.js";
 export * from "./errors.js";
+export * from "./persistence.js";
+export * from "./transaction.js";
+
+import {
+  AsyncRWLock,
+  PersistenceCoordinator,
+  canonicalJsonStringify,
+} from "./persistence.js";
+import {
+  TransactionImpl,
+  executeWithRetry,
+  validateTransactionTtlMs,
+  type RunTransactionOptions,
+  type Transaction,
+  type TransactionForkTarget,
+  type TransactionOptions,
+  type TransactionReadRecord,
+} from "./transaction.js";
 
 export type JSONMapper = Mapper<Json, Json, Json, Json>;
 export type JSONLazyCompute = LazyCompute<Json, Json>;
@@ -118,6 +137,7 @@ export class ServiceDefinition {
   constructor(
     private service: AnySkipService,
     private readonly externals: Map<string, ExternalService> = new Map(),
+    private readonly loadedInitialData?: Map<string, Entry<Json, Json>[]>,
   ) {
     // Untyped (plain JavaScript) consumers get no compile-time check that the
     // service has the required shape; fail fast with an actionable message
@@ -157,6 +177,10 @@ export class ServiceDefinition {
   initialData(name: string): Entry<Json, Json>[] {
     const inputDef = this.service.inputs[name];
     if (!inputDef) throw new Error(`Input definition '${name}' not exist.`);
+    const loaded = this.loadedInitialData?.get(name);
+    if (loaded !== undefined) {
+      return loaded.slice();
+    }
     // Duck-typed rather than `instanceof InputDefinition`: the service may
     // have been built against another copy of @skipruntime/core than the one
     // running the service, in which case `instanceof` would spuriously fail.
@@ -825,19 +849,53 @@ export interface ServiceInstance {
     service: SkipService<InputDefs, ResourceInputs>,
     changes: ChangeManager,
   ): Promise<void>;
+
+  /**
+   * Attempt to complete any secondary 2PC commits that previously failed after
+   * the pivot committed. Resolves immediately if no commits are pending.
+   */
+  drainPendingCommits(): Promise<void>;
+
+  /**
+   * Start an optimistic concurrency control (OCC) transaction with snapshot
+   * reads, read-your-own-writes, and read-set / write-write validation on commit.
+   */
+  startTransaction(options?: TransactionOptions): Transaction;
+
+  /**
+   * Execute `fn` inside an OCC transaction, automatically committing and
+   * retrying on {@link SkipTransactionConflictError}.
+   */
+  runTransaction<T>(
+    fn: (tx: Transaction) => Promise<T>,
+    options?: RunTransactionOptions,
+  ): Promise<T>;
 }
 
 export class ServiceInstanceImpl implements ServiceInstance {
   readonly #refs: ToBinding;
   #definition: ServiceDefinition;
+  #persistence?: PersistenceCoordinator;
+  readonly #txCommitMutex = new AsyncRWLock();
+  readonly #activeTransactions = new Map<string, TransactionImpl>();
+  readonly #keyVersions = new Map<string, Map<string, number>>();
+  #writeSeq = 0;
+  #closed = false;
 
   constructor(
     refs: ToBinding,
     readonly forkName: Nullable<string>,
     definition: ServiceDefinition,
+    persistence?: PersistenceCoordinator,
   ) {
     this.#refs = refs;
     this.#definition = definition;
+    this.#persistence = persistence;
+    if (!this.forkName) {
+      this.#persistence?.setReconcileLock((fn) =>
+        this.#txCommitMutex.runExclusive(fn),
+      );
+    }
   }
 
   instantiateResource(
@@ -972,37 +1030,92 @@ export class ServiceInstanceImpl implements ServiceInstance {
     collection: string,
     entries: Entry<K, V>[],
   ): Promise<void> {
-    this.#refs.setFork(this.forkName);
-    const uuid = crypto.randomUUID();
-    const fork = this.fork(uuid);
-    try {
-      await fork.update_(collection, entries);
-      fork.merge([]);
-    } catch (ex: unknown) {
-      try {
-        fork.abortFork();
-      } catch (_: unknown) {
-        // Ignore cleanup failure so the original exception propagates.
-      }
-      throw ex;
+    if (!this.#definition.hasInput(collection)) {
+      throw new SkipUnknownCollectionError(`Unknown input '${collection}'`);
     }
+    if (this.#persistence?.isPersisted(collection)) {
+      return this.#txCommitMutex.runExclusive(async () => {
+        let fork: ServiceInstanceImpl | null = null;
+        let committedEntries: Entry<Json, Json>[] = entries as Entry<
+          Json,
+          Json
+        >[];
+        await this.#persistence!.executeWrite(
+          { [collection]: entries as Entry<Json, Json>[] },
+          {
+            apply: async () => {
+              this.#refs.setFork(this.forkName);
+              fork = this.fork(crypto.randomUUID());
+              const normalized = await fork.update_(collection, entries, true);
+              committedEntries = (normalized ?? entries) as Entry<Json, Json>[];
+              return { [collection]: committedEntries };
+            },
+            merge: () => {
+              fork!.merge([]);
+              this.#recordCommittedKeys({ [collection]: committedEntries });
+            },
+            abort: () => {
+              try {
+                fork?.abortFork();
+              } catch (_: unknown) {
+                // Ignore cleanup failure so the original exception propagates.
+              }
+            },
+          },
+        );
+      });
+    }
+    return this.#txCommitMutex.runShared(async () => {
+      this.#refs.setFork(this.forkName);
+      const uuid = crypto.randomUUID();
+      const fork = this.fork(uuid);
+      try {
+        const normalized = await fork.update_(
+          collection,
+          entries,
+          this.#activeTransactions.size > 0,
+        );
+        fork.merge([]);
+        if (this.#activeTransactions.size > 0) {
+          const finalEntries =
+            normalized ?? this.#normalizeJson(entries as Entry<Json, Json>[]);
+          this.#recordCommittedKeys({
+            [collection]: finalEntries,
+          });
+        } else {
+          this.#recordCommittedKeys({
+            [collection]: entries as Entry<Json, Json>[],
+          });
+        }
+      } catch (ex: unknown) {
+        try {
+          fork.abortFork();
+        } catch (_: unknown) {
+          // Ignore cleanup failure so the original exception propagates.
+        }
+        throw ex;
+      }
+    });
   }
 
   private async update_<K extends Json, V extends Json>(
     collection: string,
     entries: Entry<K, V>[],
-  ): Promise<void> {
+    normalize: boolean = false,
+  ): Promise<Entry<K, V>[] | undefined> {
     if (!this.#definition.hasInput(collection)) {
       throw new SkipUnknownCollectionError(`Unknown input '${collection}'`);
     }
     this.#refs.setFork(this.forkName);
+    let normalized: Entry<K, V>[] | undefined;
     const result = this.#refs.runWithGC(() => {
       const json = this.#refs.json();
+      const exported = json.exportJSON(entries);
+      if (normalize) {
+        normalized = json.importJSON(exported, true) as Entry<K, V>[];
+      }
       return json.importJSON(
-        this.#refs.binding.SkipRuntime_Runtime__update(
-          collection,
-          this.#refs.json().exportJSON(entries),
-        ),
+        this.#refs.binding.SkipRuntime_Runtime__update(collection, exported),
         true,
       );
     });
@@ -1010,6 +1123,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
       const handles = result as Handle<Promise<void>>[];
       const promises = handles.map((h) => this.#refs.handles.deleteHandle(h));
       await Promise.all(promises);
+      return normalized;
     } else {
       const errorHdl = result as Handle<Error>;
       throw this.#refs.handles.deleteHandle(errorHdl);
@@ -1024,41 +1138,94 @@ export class ServiceInstanceImpl implements ServiceInstance {
         throw new SkipUnknownCollectionError(`Unknown input '${input}'`);
       }
     }
-    this.#refs.setFork(this.forkName);
-    const uuid = crypto.randomUUID();
-    const fork = this.fork(uuid);
-    try {
-      await fork.updateAll_(collections);
-      fork.merge([]);
-    } catch (ex: unknown) {
-      try {
-        fork.abortFork();
-      } catch (_: unknown) {
-        // Preserve the original updateAll error if fork cleanup also fails.
-      }
-      if (ex instanceof Error) {
-        const matches =
-          /^(?:InvariantViolation: )?Invariant violation: Directory not found: \/([^/]+)\/$/.exec(
-            ex.message,
-          );
-        if (matches?.length === 2) {
-          throw new SkipUnknownCollectionError(`Unknown input '${matches[1]}'`);
-        }
-      }
-      throw ex;
+    if (
+      this.#persistence &&
+      Object.keys(collections).some((c) => this.#persistence!.isPersisted(c))
+    ) {
+      return this.#txCommitMutex.runExclusive(async () => {
+        let fork: ServiceInstanceImpl | null = null;
+        let committedCollections: Record<string, Entry<Json, Json>[]> =
+          collections;
+        await this.#persistence!.executeWrite(collections, {
+          apply: async () => {
+            this.#refs.setFork(this.forkName);
+            fork = this.fork(crypto.randomUUID());
+            const normalized = await fork.updateAll_(collections, true);
+            committedCollections = normalized ?? collections;
+            return committedCollections;
+          },
+          merge: () => {
+            fork!.merge([]);
+            this.#recordCommittedKeys(committedCollections);
+          },
+          abort: () => {
+            try {
+              fork?.abortFork();
+            } catch (_: unknown) {
+              // Ignore cleanup failure so the original exception propagates.
+            }
+          },
+        });
+      });
     }
+    return this.#txCommitMutex.runShared(async () => {
+      this.#refs.setFork(this.forkName);
+      const uuid = crypto.randomUUID();
+      const fork = this.fork(uuid);
+      try {
+        const normalized = await fork.updateAll_(
+          collections,
+          this.#activeTransactions.size > 0,
+        );
+        fork.merge([]);
+        if (this.#activeTransactions.size > 0) {
+          const finalCollections =
+            normalized ?? this.#normalizeJson(collections);
+          this.#recordCommittedKeys(finalCollections);
+        } else {
+          this.#recordCommittedKeys(collections);
+        }
+      } catch (ex: unknown) {
+        try {
+          fork.abortFork();
+        } catch (_: unknown) {
+          // Ignore cleanup failure so the original exception propagates.
+        }
+        if (ex instanceof Error) {
+          const matches =
+            /^(?:InvariantViolation: )?Invariant violation: Directory not found: \/([^/]+)\/$/.exec(
+              ex.message,
+            );
+          if (matches?.length === 2) {
+            throw new SkipUnknownCollectionError(
+              `Unknown input '${matches[1]}'`,
+            );
+          }
+        }
+        throw ex;
+      }
+    });
   }
 
-  private async updateAll_(collections: {
-    [name: string]: Entry<Json, Json>[];
-  }): Promise<void> {
+  private async updateAll_(
+    collections: {
+      [name: string]: Entry<Json, Json>[];
+    },
+    normalize: boolean = false,
+  ): Promise<Record<string, Entry<Json, Json>[]> | undefined> {
     this.#refs.setFork(this.forkName);
+    let normalized: Record<string, Entry<Json, Json>[]> | undefined;
     const result = this.#refs.runWithGC(() => {
       const json = this.#refs.json();
+      const exported = json.exportJSON(collections);
+      if (normalize) {
+        normalized = json.importJSON(exported, true) as Record<
+          string,
+          Entry<Json, Json>[]
+        >;
+      }
       return json.importJSON(
-        this.#refs.binding.SkipRuntime_Runtime__updateAll(
-          this.#refs.json().exportJSON(collections),
-        ),
+        this.#refs.binding.SkipRuntime_Runtime__updateAll(exported),
         true,
       );
     });
@@ -1066,15 +1233,295 @@ export class ServiceInstanceImpl implements ServiceInstance {
       const handles = result as Handle<Promise<void>>[];
       const promises = handles.map((h) => this.#refs.handles.deleteHandle(h));
       await Promise.all(promises);
+      return normalized;
     } else {
       const errorHdl = result as Handle<Error>;
       throw this.#refs.handles.deleteHandle(errorHdl);
     }
   }
 
-  close(): Promise<unknown> {
+  drainPendingCommits(): Promise<void> {
+    if (!this.#persistence) return Promise.resolve();
+    return this.#persistence.drainPendingCommits();
+  }
+
+  startTransaction(options?: TransactionOptions): Transaction {
+    if (this.#closed) {
+      throw new SkipError("Cannot start a transaction on a closed service.");
+    }
+    if (this.forkName) {
+      throw new SkipError("Transactions cannot be started inside a fork.");
+    }
+    if (options?.ttlMs !== undefined) {
+      validateTransactionTtlMs(options.ttlMs);
+    }
+    const txId = crypto.randomUUID();
+    const startSeq = this.#writeSeq;
+    const baseForkImpl = this.fork(`tx-base-${txId}`);
+    let workForkImpl: ServiceInstanceImpl;
+    try {
+      workForkImpl = this.fork(`tx-work-${txId}`);
+    } catch (ex: unknown) {
+      try {
+        baseForkImpl.abortFork();
+      } catch (_: unknown) {
+        // Ignore cleanup failure.
+      }
+      throw ex;
+    }
+
+    const wrapFork = (f: ServiceInstanceImpl): TransactionForkTarget => ({
+      getAll: <K extends Json, V extends Json>(
+        resource: string,
+        params: Json = {},
+      ) => f.getAll<K, V>(resource, params),
+      getArray: <K extends Json, V extends Json>(
+        resource: string,
+        key: K,
+        params: Json = {},
+      ) => f.getArray<K, V>(resource, key, params),
+      applyUpdate: async (collection: string, entries: Entry<Json, Json>[]) => {
+        if (!this.#definition.hasInput(collection)) {
+          throw new SkipUnknownCollectionError(`Unknown input '${collection}'`);
+        }
+        const normalized = await f.update_(collection, entries, true);
+        return normalized ?? entries;
+      },
+      applyUpdateAll: async (
+        collections: Record<string, Entry<Json, Json>[]>,
+      ) => {
+        for (const input of Object.keys(collections)) {
+          if (!this.#definition.hasInput(input)) {
+            throw new SkipUnknownCollectionError(`Unknown input '${input}'`);
+          }
+        }
+        const normalized = await f.updateAll_(collections, true);
+        return normalized ?? collections;
+      },
+      abortFork: () => f.abortFork(),
+    });
+
+    let tx: TransactionImpl;
+    try {
+      tx = new TransactionImpl(
+        txId,
+        {
+          startSeq,
+          baseFork: wrapFork(baseForkImpl),
+          workFork: wrapFork(workForkImpl),
+          validateAndCommit: (seq, baseFork, reads, writes) =>
+            this.#validateAndCommitTransaction(seq, baseFork, reads, writes),
+          onClosed: (id) => {
+            this.#activeTransactions.delete(id);
+            this.#pruneKeyVersions();
+          },
+        },
+        options,
+      );
+    } catch (ex: unknown) {
+      try {
+        baseForkImpl.abortFork();
+      } catch (_: unknown) {
+        // Ignore cleanup failure.
+      }
+      try {
+        workForkImpl.abortFork();
+      } catch (_: unknown) {
+        // Ignore cleanup failure.
+      }
+      throw ex;
+    }
+    this.#activeTransactions.set(txId, tx);
+    return tx;
+  }
+
+  runTransaction<T>(
+    fn: (tx: Transaction) => Promise<T>,
+    options?: RunTransactionOptions,
+  ): Promise<T> {
+    return executeWithRetry((opts) => this.startTransaction(opts), fn, options);
+  }
+
+  #normalizeJson<T extends Json>(value: T): T {
     this.#refs.setFork(this.forkName);
-    this.#refs.deleteGCConfigProvider(this.forkName);
+    return this.#refs.runWithGC(() => {
+      const json = this.#refs.json();
+      return json.importJSON(json.exportJSON(value), true) as T;
+    });
+  }
+
+  #recordCommittedKeys(collections: Record<string, Entry<Json, Json>[]>): void {
+    const seq = ++this.#writeSeq;
+    if (this.#activeTransactions.size === 0) {
+      this.#keyVersions.clear();
+      return;
+    }
+    for (const [col, entries] of Object.entries(collections)) {
+      let colMap = this.#keyVersions.get(col);
+      if (!colMap) {
+        colMap = new Map();
+        this.#keyVersions.set(col, colMap);
+      }
+      for (const entry of entries) {
+        colMap.set(canonicalJsonStringify(entry[0]), seq);
+      }
+    }
+  }
+
+  #pruneKeyVersions(): void {
+    if (this.#activeTransactions.size === 0) {
+      this.#keyVersions.clear();
+      return;
+    }
+    let minStartSeq = Infinity;
+    for (const tx of this.#activeTransactions.values()) {
+      if (tx.startSeq < minStartSeq) {
+        minStartSeq = tx.startSeq;
+      }
+    }
+    for (const [col, colMap] of this.#keyVersions.entries()) {
+      for (const [k, ver] of colMap.entries()) {
+        if (ver <= minStartSeq) {
+          colMap.delete(k);
+        }
+      }
+      if (colMap.size === 0) {
+        this.#keyVersions.delete(col);
+      }
+    }
+  }
+
+  async #validateAndCommitTransaction(
+    startSeq: number,
+    baseFork: TransactionForkTarget,
+    reads: readonly TransactionReadRecord[],
+    writes: Record<string, Entry<Json, Json>[]>,
+  ): Promise<void> {
+    return this.#txCommitMutex.runExclusive(async () => {
+      // 1. Check write-write conflicts against keys committed after startSeq.
+      for (const [col, entries] of Object.entries(writes)) {
+        const colVersions = this.#keyVersions.get(col);
+        if (!colVersions) continue;
+        for (const entry of entries) {
+          const keyStr = canonicalJsonStringify(entry[0]);
+          const ver = colVersions.get(keyStr);
+          if (ver !== undefined && ver > startSeq) {
+            throw new SkipTransactionConflictError(
+              `Transaction write-write conflict on collection '${col}' key ${keyStr}.`,
+            );
+          }
+        }
+      }
+
+      // 2. Validate read-set against latest committed state on main.
+      for (const r of reads) {
+        if (r.kind === "getAll") {
+          const expected = await baseFork.getAll(r.resource, r.params);
+          const actual = await this.getAll(r.resource, r.params);
+          if (
+            canonicalJsonStringify(expected) !== canonicalJsonStringify(actual)
+          ) {
+            throw new SkipTransactionConflictError(
+              `Transaction read-set conflict on resource '${r.resource}'.`,
+            );
+          }
+        } else {
+          const expected = await baseFork.getArray(
+            r.resource,
+            r.key!,
+            r.params,
+          );
+          const actual = await this.getArray(r.resource, r.key!, r.params);
+          if (
+            canonicalJsonStringify(expected) !== canonicalJsonStringify(actual)
+          ) {
+            throw new SkipTransactionConflictError(
+              `Transaction read-set conflict on resource '${r.resource}' key ${JSON.stringify(r.key)}.`,
+            );
+          }
+        }
+      }
+
+      // 3. Apply writes (no-op if read-only transaction).
+      const touchedCols = Object.keys(writes);
+      if (touchedCols.length === 0) {
+        return;
+      }
+
+      const hasPersisted =
+        this.#persistence !== undefined &&
+        touchedCols.some((c) => this.#persistence!.isPersisted(c));
+
+      if (hasPersisted) {
+        let commitFork: ServiceInstanceImpl | null = null;
+        let committedWrites: Record<string, Entry<Json, Json>[]> = writes;
+        await this.#persistence!.executeWrite(writes, {
+          apply: async () => {
+            this.#refs.setFork(this.forkName);
+            commitFork = this.fork(crypto.randomUUID());
+            const normalized = await commitFork.updateAll_(writes, true);
+            committedWrites = normalized ?? writes;
+            return committedWrites;
+          },
+          merge: () => {
+            commitFork!.merge([]);
+            this.#recordCommittedKeys(committedWrites);
+          },
+          abort: () => {
+            try {
+              commitFork?.abortFork();
+            } catch (_: unknown) {
+              // Ignore cleanup failure.
+            }
+          },
+        });
+      } else {
+        this.#refs.setFork(this.forkName);
+        const commitFork = this.fork(crypto.randomUUID());
+        try {
+          await commitFork.updateAll_(writes);
+          commitFork.merge([]);
+          this.#recordCommittedKeys(writes);
+        } catch (ex: unknown) {
+          try {
+            commitFork.abortFork();
+          } catch (_: unknown) {
+            // Ignore cleanup failure.
+          }
+          if (
+            ex instanceof Error &&
+            (ex.message.includes("Fork conflict") ||
+              ex.message.includes("ConcurrentFork"))
+          ) {
+            throw new SkipTransactionConflictError(ex.message);
+          }
+          throw ex;
+        }
+      }
+    });
+  }
+
+  async close(): Promise<unknown> {
+    this.#closed = true;
+    try {
+      const active = Array.from(this.#activeTransactions.values());
+      await Promise.allSettled(active.map((tx) => tx.abort()));
+      this.#activeTransactions.clear();
+      this.#keyVersions.clear();
+      if (this.#persistence) {
+        try {
+          await this.#persistence.drainPendingCommits();
+        } catch (_: unknown) {
+          // Best-effort drain on shutdown; startup recovery handles remaining commits.
+        }
+        // Close outside #txCommitMutex so any in-flight reconciliation loop
+        // waiting on #txCommitMutex can finish without deadlocking shutdown.
+        await this.#persistence.close();
+      }
+    } finally {
+      this.#refs.setFork(this.forkName);
+      this.#refs.deleteGCConfigProvider(this.forkName);
+    }
     const result = this.#refs.runWithGC(() => {
       return this.#refs.binding.SkipRuntime_closeService();
     });
@@ -1756,10 +2203,25 @@ export class ToBinding {
   }
 
   async initService(service: AnySkipService): Promise<ServiceInstance> {
+    const persistence = new PersistenceCoordinator(service);
+    let loadedData: Map<string, Entry<Json, Json>[]> | undefined;
+    if (persistence.hasPersistedStores()) {
+      try {
+        await persistence.recover();
+        loadedData = await persistence.loadAll();
+      } catch (ex: unknown) {
+        try {
+          await persistence.close();
+        } catch (_: unknown) {
+          // Preserve original error.
+        }
+        throw ex;
+      }
+    }
     this.setFork(null);
     const uuid = crypto.randomUUID();
     this.fork(uuid);
-    const definition = new ServiceDefinition(service);
+    const definition = new ServiceDefinition(service, new Map(), loadedData);
     const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     this.setGCConfigProvider(uuid, provider);
     const skservicehHdl = this.handles.register(definition);
@@ -1773,8 +2235,13 @@ export class ToBinding {
       this.setFork(uuid);
       this.merge([], false);
       this.setGCConfigProvider(null, provider);
-      return new ServiceInstanceImpl(this, null, definition);
+      return new ServiceInstanceImpl(this, null, definition, persistence);
     } catch (ex: unknown) {
+      try {
+        await persistence.close();
+      } catch (_: unknown) {
+        // Ignore cleanup failure so the original exception propagates.
+      }
       this.setFork(uuid);
       try {
         this.abortFork();
