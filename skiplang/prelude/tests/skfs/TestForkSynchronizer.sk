@@ -3268,8 +3268,8 @@ fun testDefaultForkSynchronizerCleansUpOnUpdateException(): void {
       | exn -> throw exn
       };
       T.expectTrue(threw);
-      // Pinned pre-fix behavior: exception during merged.update() skipped recordRejectedCleanup.
-      T.expectFalse(FileSystem.exists(logPath))
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "alloc-before-throw\n")
     } finally {
       if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
     }

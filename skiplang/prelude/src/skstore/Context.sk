@@ -6984,15 +6984,6 @@ class DefaultForkSynchronizer(
         }
       }
     };
-    if (!deletedMapperDirs.isEmpty()) {
-      watchSet = SortedSet<ArrowKey>[];
-      for ((_, arrow, _) in deletedMapperDirs) {
-        !watchSet = watchSet.set(arrow)
-      };
-      merged.setWatchedArrows(watchSet)
-    };
-    merged.update();
-    executedWatchedArrows = merged.takeWatchedArrows();
     recordRejectedCleanup = () -> {
       (mergedSnap, mergedPostponables) = merged.clone().clearForkPostponables();
       mergedSnap
@@ -7005,6 +6996,22 @@ class DefaultForkSynchronizer(
         mergedPostponables,
       )
     };
+    if (!deletedMapperDirs.isEmpty()) {
+      watchSet = SortedSet<ArrowKey>[];
+      for ((_, arrow, _) in deletedMapperDirs) {
+        !watchSet = watchSet.set(arrow)
+      };
+      merged.setWatchedArrows(watchSet)
+    };
+    try {
+      merged.update()
+    } catch {
+    | exn ->
+      _ = merged.takeWatchedArrows();
+      recordRejectedCleanup();
+      throw exn
+    };
+    executedWatchedArrows = merged.takeWatchedArrows();
     // Ensure every recreated mapper-owned dir was actually adopted by its
     // creator during `merged.update()`; otherwise reject instead of leaving
     // an orphaned directory behind.
