@@ -33,4 +33,106 @@ fun graph(
   Outputs(outerIst, funs, consts, converter)
 }
 
+const kOuterDefsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/outerDefs/",
+);
+const kOuterDeclarationsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/outerDeclarations/",
+);
+const kFunsProjDirName: SKStore.DirName = SKStore.DirName::create(
+  "/funsDefsProj/",
+);
+const kConstsProjDirName: SKStore.DirName = SKStore.DirName::create(
+  "/constsDefsProj/",
+);
+
+const kOuterDefsFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/outerDefs/",
+);
+const kOuterDeclarationsFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/outerDeclarations/",
+);
+const kFunsProjFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/funsDefsProj/",
+);
+const kConstsProjFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/constsDefsProj/",
+);
+const kSourcePositionsFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/sourcePositions/",
+);
+const kSourceAnchorsFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/sourcePositionAnchors/",
+);
+const kFileCacheFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/fileCache/",
+);
+
+private fun ensureFeed<K: SKStore.Key, V: SKStore.File>(
+  context: mutable SKStore.Context,
+  feedName: SKStore.DirName,
+  source: SKStore.EHandle<K, V>,
+): void {
+  if (context.maybeGetFeedDir(feedName).isNone()) {
+    _ = SKStore.FeedHandle::create(context, feedName, source)
+  }
+}
+
+// Exports the frontend output directories as Feeds so downstream `ContextGraph`
+// stages (`backend/<target>/<profile>/<bin>`) mount them zero-copy.
+fun ensureFeeds(context: mutable SKStore.Context, outputs: Outputs): void {
+  invariant(
+    outputs.funs.dirName == kFunsProjDirName,
+    `Expected funs projection at ${kFunsProjDirName}, got ${outputs.funs.dirName}`,
+  );
+  invariant(
+    outputs.consts.dirName == kConstsProjDirName,
+    `Expected consts projection at ${kConstsProjDirName}, got ${outputs.consts.dirName}`,
+  );
+  ensureFeed(
+    context,
+    kOuterDefsFeedName,
+    SKStore.EHandle(SKStore.SID::keyType, I.DefFile::type, kOuterDefsDirName),
+  );
+  ensureFeed(
+    context,
+    kOuterDeclarationsFeedName,
+    SKStore.EHandle(x ~> x, x ~> x, kOuterDeclarationsDirName),
+  );
+  ensureFeed(context, kFunsProjFeedName, outputs.funs);
+  ensureFeed(context, kConstsProjFeedName, outputs.consts);
+  ensureFeed(context, kSourcePositionsFeedName, SourcePositions.dir);
+  ensureFeed(context, kSourceAnchorsFeedName, SourcePositions.anchors);
+  ensureFeed(context, kFileCacheFeedName, FileCache.fileDir)
+}
+
+// Reconstructs `Outputs` inside an isolated `backend` Context whose canonical
+// frontend directory names are zero-copy `MountHandle`s from `frontend/<target>`.
+fun fromMounted(context: mutable SKStore.Context): Outputs {
+  outerDefs = SKStore.EHandle(
+    SKStore.SID::keyType,
+    I.DefFile::type,
+    kOuterDefsDirName,
+  );
+  outerDecls = SKStore.EHandle(x ~> x, x ~> x, kOuterDeclarationsDirName);
+  outerIst = I.Program::fromHandles(outerDefs, outerDecls);
+  funs = SKStore.EHandle(
+    SKStore.UnitID::keyType,
+    I.FunDefFile::type,
+    kFunsProjDirName,
+  );
+  consts = SKStore.EHandle(
+    SKStore.UnitID::keyType,
+    I.ConstDefFile::type,
+    kConstsProjDirName,
+  );
+  converter = O.Converter::openOrCreate(
+    context,
+    ReactiveModel.dirName("frontend", "converter"),
+    outerIst,
+    true,
+  );
+  Outputs(outerIst, funs, consts, converter)
+}
+
 module end;

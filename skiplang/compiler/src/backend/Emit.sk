@@ -5453,7 +5453,7 @@ fun vtableSlotKey(selector: String, returns: Array<String>): String {
 }
 
 fun computeVTableSlots(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SKStore.IntFile>,
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
 ): void {
@@ -5462,7 +5462,7 @@ fun computeVTableSlots(
   // None()`, which live at offset 0 of the vtable).
   selClasses = mutable UnorderedMap<String, mutable Vector<String>>[];
   clsSels = mutable UnorderedMap<String, mutable Vector<String>>[];
-  for ((_, files) in dispatch.items(context)) {
+  for ((_, files) in r.items(dispatch)) {
     for (df in files) {
       for (e in df.entries) {
         e.expectedReturns match {
@@ -5983,14 +5983,12 @@ fun graph(
       computeSignature(r, writer, key, values, config)
     ,
   );
-  vtableSlots = reachRev.map(
+  vtableSlots = reachRev.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("emit", "vtableSlots"),
-    (context, writer, _key, _values) ~>
-      computeVTableSlots(context, writer, dispatch)
-    ,
+    (r, writer, _key, _values) ~> computeVTableSlots(r, writer, dispatch),
   );
   constValues = functions.mapPure(
     SKStore.SID::keyType,

@@ -1,0 +1,546 @@
+"""End-to-end tests for Phase 5.3 single-state.db ContextGraph pipeline in skc.
+
+Verifies:
+1. Shared `frontend/<target>` across `dev` / `release` profiles and sibling
+   binaries (`skc` / `skfmt` pattern) inside ONE `--state-db state.db`, with
+   exact O(1) `executed=false` cut-off on unchanged stages and preservation of
+   sibling stage slots across CLI invocations.
+2. Declarative build (`--plan`) multi-stage DAG inside the same `--state-db`
+   (`declbuild/extern`, `declbuild/c`, `declbuild/res` overlapped with Skip
+   `frontend` -> `backend` -> `link`), strict per-stage incremental isolation
+   (C edit skips frontend+backend; resource edit skips frontend+backend+C;
+   Skip edit skips extern+C+res), and atomic manifest / compile_commands output.
+3. Error rollback & recovery (syntax/type errors do not corrupt `state.db`),
+   plus `--check` and `--emit=sklib` sharing the same `--state-db`.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+STAGE_RE = re.compile(
+    r"^\[cg\] stage=(?P<id>\S+) executed=(?P<exec>true|false) "
+    r"cloned=(?P<cloned>true|false) rebased=(?P<rebased>true|false) "
+    r"tick=(?P<tick>\d+)$"
+)
+
+
+def parse_cg_trace(stderr):
+    stages = {}
+    for line in stderr.splitlines():
+        m = STAGE_RE.match(line.strip())
+        if m:
+            stages[m.group("id")] = {
+                "executed": m.group("exec") == "true",
+                "cloned": m.group("cloned") == "true",
+                "rebased": m.group("rebased") == "true",
+                "tick": int(m.group("tick")),
+            }
+    return stages
+
+
+def find_stage(stages, prefix):
+    matches = [sid for sid in stages if sid.startswith(prefix)]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"Expected 1 stage starting with {prefix!r}, found {matches!r} "
+            f"in {sorted(stages.keys())}"
+        )
+    return stages[matches[0]]
+
+
+@unittest.skipUnless(
+    os.environ.get("SKC_FUNCTION_TEST_COMPILER"),
+    "Set SKC_FUNCTION_TEST_COMPILER to a compiler wrapper",
+)
+class ContextGraphPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="skip-cg-pipeline-"
+        )
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
+        self.db = self.root / "target" / "state.db"
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        self.tick = 1
+
+    def write(self, relpath, content):
+        path = self.root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
+        stamp = 946684800 + self.tick
+        self.tick += 1
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def run_skc(self, args, expect_ok=True):
+        env = dict(os.environ)
+        env["SKC_CG_TRACE"] = "1"
+        res = subprocess.run(
+            [self.compiler, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=300,
+        )
+        if expect_ok:
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"skc failed (args={args})\nstdout:\n{res.stdout}\n"
+                f"stderr:\n{res.stderr}",
+            )
+        else:
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"expected skc failure (args={args})\nstdout:\n{res.stdout}",
+            )
+        return res
+
+    def test_single_state_db_shared_frontend_dev_release_and_sibling_binaries(
+        self,
+    ):
+        lib = self.write(
+            "lib.sk",
+            "module Shared;\n"
+            "fun value(): Int { 40 }\n"
+            "fun altMain(): void { print_string(`alt:${value() + 2}`) }\n"
+            "module end;\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun appEntry(): void { print_string(`main:${Shared.value() + 1}`) }\n",
+        )
+        sources = [str(lib), str(app)]
+        app_dev = self.root / "target" / "app_dev"
+        app_rel = self.root / "target" / "app_rel"
+        alt_dev = self.root / "target" / "alt_dev"
+
+        # 1. Cold dev build creates unified state.db.
+        res1 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "--export-function-as",
+                "appEntry=skip_main",
+                "-o",
+                str(app_dev),
+                *sources,
+            ]
+        )
+        st1 = parse_cg_trace(res1.stderr)
+        self.assertTrue(find_stage(st1, "frontend/")["executed"])
+        self.assertTrue(find_stage(st1, "backend/")["executed"])
+        self.assertTrue(find_stage(st1, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([app_dev], text=True).strip(), "main:41"
+        )
+
+        # 2. Exact no-op rerun: O(1) cut-off across every stage.
+        res2 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "--export-function-as",
+                "appEntry=skip_main",
+                "-o",
+                str(app_dev),
+                *sources,
+            ]
+        )
+        st2 = parse_cg_trace(res2.stderr)
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertFalse(find_stage(st2, "backend/")["executed"])
+        self.assertFalse(find_stage(st2, "link/")["executed"])
+
+        # 3. Release build into the SAME state.db: frontend MUST skip in O(1)!
+        res3 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--release",
+                "-O2",
+                "--export-function-as",
+                "appEntry=skip_main",
+                "-o",
+                str(app_rel),
+                *sources,
+            ]
+        )
+        st3 = parse_cg_trace(res3.stderr)
+        self.assertFalse(find_stage(st3, "frontend/")["executed"])
+        self.assertTrue(find_stage(st3, "backend/")["executed"])
+        self.assertTrue(find_stage(st3, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([app_rel], text=True).strip(), "main:41"
+        )
+
+        # 4. Sibling binary (skc/skfmt pattern) sharing sources: frontend skips!
+        res4 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "--export-function-as",
+                "Shared.altMain=skip_main",
+                "-o",
+                str(alt_dev),
+                *sources,
+            ]
+        )
+        st4 = parse_cg_trace(res4.stderr)
+        self.assertFalse(find_stage(st4, "frontend/")["executed"])
+        self.assertTrue(find_stage(st4, "backend/")["executed"])
+        self.assertTrue(find_stage(st4, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([alt_dev], text=True).strip(), "alt:42"
+        )
+
+        # 5. Switch back to dev: all dev stages were preserved -> full O(1) skip!
+        res5 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "--export-function-as",
+                "appEntry=skip_main",
+                "-o",
+                str(app_dev),
+                *sources,
+            ]
+        )
+        st5 = parse_cg_trace(res5.stderr)
+        self.assertFalse(find_stage(st5, "frontend/")["executed"])
+        self.assertFalse(find_stage(st5, "backend/")["executed"])
+        self.assertFalse(find_stage(st5, "link/")["executed"])
+
+        # 6. Deleting output binary triggers ONLY link stage (frontend+backend skip).
+        app_dev.unlink()
+        res6 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "--export-function-as",
+                "appEntry=skip_main",
+                "-o",
+                str(app_dev),
+                *sources,
+            ]
+        )
+        st6 = parse_cg_trace(res6.stderr)
+        self.assertFalse(find_stage(st6, "frontend/")["executed"])
+        self.assertFalse(find_stage(st6, "backend/")["executed"])
+        self.assertTrue(find_stage(st6, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([app_dev], text=True).strip(), "main:41"
+        )
+
+    def test_single_state_db_declbuild_overlap_and_incremental_isolation(self):
+        # Set up a declarative build plan with [[extern]], [[c]], [[resource]],
+        # and Skip sources sharing one --state-db.
+        self.write("ext/src/val.txt", "10\n")
+        ext_script = self.write(
+            "ext/gen.sh",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "v=$(head -n 1 src/val.txt)\n"
+            "mkdir -p out\n"
+            'printf "#define EXT_CONST %s\\n" "$v" > out/ext_gen.h\n'
+            'printf "module Gen; fun extTag(): Int { %s } module end;\\n" "$v" '
+            "> out/Gen.sk\n"
+            "printf 'out/ext_gen.h: src/val.txt\\n' > out/gen.d\n"
+            'touch -d "2000-01-01" out/ext_gen.h out/Gen.sk out/gen.d\n',
+        )
+        os.chmod(ext_script, 0o755)
+
+        self.write(
+            "app/csrc/bridge.c",
+            "#include <stdint.h>\n"
+            '#include "ext_gen.h"\n'
+            "extern const unsigned char res_msg_bin[];\n"
+            "extern const uint32_t res_msg_bin_len;\n"
+            "int64_t cg_c_val(void) { return (int64_t)(EXT_CONST + 5); }\n"
+            "int64_t cg_res_len(void) { return (int64_t)res_msg_bin_len; }\n"
+            "int64_t cg_res_byte(int64_t i) { return (int64_t)res_msg_bin[i]; }\n",
+        )
+        self.write("app/res/msg.bin", b"HI")
+        self.write(
+            "app/src/Main.sk",
+            '@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
+            '@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
+            '@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
+            "fun readRes(): String {\n"
+            "  n = resLen();\n"
+            "  String::fromChars(Array::fillBy(n, i -> Char::fromCode(resByte(i))))\n"
+            "}\n"
+            "fun main(): void {\n"
+            "  print_string(`ext=${Gen.extTag()},c=${cVal()},res=${readRes()},sk=1`)\n"
+            "}\n",
+        )
+
+        plan_path = self.write(
+            "plan.toml",
+            f"""[[module]]
+name = "app"
+base-dir = "{self.root / 'app'}"
+skip-sources = ["{self.root / 'app/src/Main.sk'}"]
+
+[[extern]]
+name = "gen"
+module = "app"
+cwd = "{self.root / 'ext'}"
+command = ["bash", "{ext_script}"]
+inputs = ["{ext_script}"]
+outputs = ["{self.root / 'ext/out/ext_gen.h'}", "{self.root / 'ext/out/Gen.sk'}"]
+depfile = "{self.root / 'ext/out/gen.d'}"
+generated-headers = ["{self.root / 'ext/out/ext_gen.h'}"]
+generated-sources = ["{self.root / 'ext/out/Gen.sk'}"]
+
+[[c]]
+name = "bridge"
+module = "app"
+base-dir = "{self.root / 'app'}"
+compiler = "clang"
+source = "{self.root / 'app/csrc/bridge.c'}"
+include-dirs = ["{self.root / 'ext/out'}"]
+flags = ["-O0"]
+
+[[resource]]
+module = "app"
+abs-path = "{self.root / 'app/res/msg.bin'}"
+rel-path = "msg.bin"
+symbol = "res_msg_bin"
+""",
+        )
+
+        out_bin = self.root / "target" / "decl_app"
+        manifest_path = self.root / "target" / "external.info"
+        cc_path = self.root / "target" / "compile_commands.json"
+        base_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan_path),
+            "--manifest",
+            str(manifest_path),
+            "--compile-commands",
+            str(cc_path),
+            "-O0",
+            "--no-inline",
+            "-o",
+            str(out_bin),
+        ]
+
+        # 1. Cold build runs extern -> (c || res || frontend) -> backend -> link.
+        res1 = self.run_skc(base_args)
+        st1 = parse_cg_trace(res1.stderr)
+        self.assertTrue(find_stage(st1, "declbuild/extern/")["executed"])
+        self.assertTrue(find_stage(st1, "declbuild/c/")["executed"])
+        self.assertTrue(find_stage(st1, "declbuild/res/")["executed"])
+        self.assertTrue(find_stage(st1, "frontend/")["executed"])
+        self.assertTrue(find_stage(st1, "backend/")["executed"])
+        self.assertTrue(find_stage(st1, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(),
+            "ext=10,c=15,res=HI,sk=1",
+        )
+        manifest_json = json.loads(manifest_path.read_text())
+        self.assertIn("modules", manifest_json)
+        cc_json = json.loads(cc_path.read_text())
+        self.assertEqual(len(cc_json), 1)
+
+        # 2. Edit ONLY C source -> frontend & backend & res & extern MUST skip!
+        self.write(
+            "app/csrc/bridge.c",
+            "#include <stdint.h>\n"
+            '#include "ext_gen.h"\n'
+            "extern const unsigned char res_msg_bin[];\n"
+            "extern const uint32_t res_msg_bin_len;\n"
+            "int64_t cg_c_val(void) { return (int64_t)(EXT_CONST + 25); }\n"
+            "int64_t cg_res_len(void) { return (int64_t)res_msg_bin_len; }\n"
+            "int64_t cg_res_byte(int64_t i) { return (int64_t)res_msg_bin[i]; }\n",
+        )
+        res2 = self.run_skc(base_args)
+        st2 = parse_cg_trace(res2.stderr)
+        self.assertFalse(find_stage(st2, "declbuild/extern/")["executed"])
+        self.assertTrue(find_stage(st2, "declbuild/c/")["executed"])
+        self.assertFalse(find_stage(st2, "declbuild/res/")["executed"])
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertFalse(find_stage(st2, "backend/")["executed"])
+        self.assertTrue(find_stage(st2, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(),
+            "ext=10,c=35,res=HI,sk=1",
+        )
+
+        # 3. Edit ONLY binary resource -> frontend, backend, extern, C skip!
+        self.write("app/res/msg.bin", b"OK!")
+        res3 = self.run_skc(base_args)
+        st3 = parse_cg_trace(res3.stderr)
+        self.assertFalse(find_stage(st3, "declbuild/extern/")["executed"])
+        self.assertFalse(find_stage(st3, "declbuild/c/")["executed"])
+        self.assertTrue(find_stage(st3, "declbuild/res/")["executed"])
+        self.assertFalse(find_stage(st3, "frontend/")["executed"])
+        self.assertFalse(find_stage(st3, "backend/")["executed"])
+        self.assertTrue(find_stage(st3, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(),
+            "ext=10,c=35,res=OK!,sk=1",
+        )
+
+        # 4. Edit ONLY Skip source -> extern, C, res skip!
+        self.write(
+            "app/src/Main.sk",
+            '@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
+            '@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
+            '@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
+            "fun readRes(): String {\n"
+            "  n = resLen();\n"
+            "  String::fromChars(Array::fillBy(n, i -> Char::fromCode(resByte(i))))\n"
+            "}\n"
+            "fun main(): void {\n"
+            "  print_string(`ext=${Gen.extTag()},c=${cVal()},res=${readRes()},sk=2`)\n"
+            "}\n",
+        )
+        res4 = self.run_skc(base_args)
+        st4 = parse_cg_trace(res4.stderr)
+        self.assertFalse(find_stage(st4, "declbuild/extern/")["executed"])
+        self.assertFalse(find_stage(st4, "declbuild/c/")["executed"])
+        self.assertFalse(find_stage(st4, "declbuild/res/")["executed"])
+        self.assertTrue(find_stage(st4, "frontend/")["executed"])
+        self.assertTrue(find_stage(st4, "backend/")["executed"])
+        self.assertTrue(find_stage(st4, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(),
+            "ext=10,c=35,res=OK!,sk=2",
+        )
+
+    def test_single_state_db_error_rollback_and_check_mode(self):
+        src = self.write(
+            "err_app.sk",
+            "fun main(): void { print_string(\"good\") }\n",
+        )
+        out_bin = self.root / "target" / "err_app"
+        args = [
+            "--state-db",
+            str(self.db),
+            "-O0",
+            "--no-inline",
+            "-o",
+            str(out_bin),
+            str(src),
+        ]
+
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "good"
+        )
+
+        # Syntax error rolls back cleanly with readable diagnostic.
+        self.write("err_app.sk", "fun main(): void { print_string(\n")
+        bad1 = self.run_skc(args, expect_ok=False)
+        self.assertIn("err_app.sk", bad1.stderr)
+        self.assertNotIn("Invariant violation", bad1.stderr)
+
+        # Type error rolls back cleanly too.
+        self.write(
+            "err_app.sk",
+            "fun main(): void { x: Int = \"not-an-int\"; print_string(`${x}`) }\n",
+        )
+        bad2 = self.run_skc(args, expect_ok=False)
+        self.assertIn("err_app.sk", bad2.stderr)
+        self.assertNotIn("Invariant violation", bad2.stderr)
+
+        # Recovery + --check reuse the healthy state.db.
+        self.write(
+            "err_app.sk",
+            "fun main(): void { print_string(\"recovered\") }\n",
+        )
+        self.run_skc(["--state-db", str(self.db), "--check", str(src)])
+        res_ok = self.run_skc(args)
+        st_ok = parse_cg_trace(res_ok.stderr)
+        # --check already updated frontend, so full build skips frontend!
+        self.assertFalse(find_stage(st_ok, "frontend/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "recovered"
+        )
+
+    def test_opt_level_toggle_inline_byid_and_cli_flags(self):
+        src = self.write(
+            "opt_toggle.sk",
+            "fun helper(x: Int): Int { x * 3 + 1 }\n"
+            "fun main(): void { print_string(`${helper(10)}`) }\n",
+        )
+        out_o0 = self.root / "target" / "opt_o0"
+        out_o2 = self.root / "target" / "opt_o2"
+
+        # -O0 -> -O2 -> -O0 on shared --state-db exercises persisted Inline.byId
+        # toggling between disabled and enabled across process reopens.
+        self.run_skc(
+            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o0], text=True).strip(), "31"
+        )
+
+        self.run_skc(
+            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o2], text=True).strip(), "31"
+        )
+
+        self.write(
+            "opt_toggle.sk",
+            "fun helper(x: Int): Int { x * 4 + 2 }\n"
+            "fun main(): void { print_string(`${helper(10)}`) }\n",
+        )
+        st = src.stat()
+        os.utime(src, (st.st_atime, st.st_mtime + 2))
+        self.run_skc(
+            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o0], text=True).strip(), "42"
+        )
+        self.run_skc(
+            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o2], text=True).strip(), "42"
+        )
+
+        # --one-shot --check --state-db must be rejected.
+        bad = self.run_skc(
+            [
+                "--one-shot",
+                "--check",
+                "--state-db",
+                str(self.db),
+                str(src),
+            ],
+            expect_ok=False,
+        )
+        self.assertIn("--one-shot cannot be combined", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

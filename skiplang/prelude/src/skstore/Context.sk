@@ -3893,6 +3893,14 @@ mutable class Context private {
     this.!mutationSeq = this.mutationSeq + 1;
   }
 
+  readonly fun mountNames(): Array<DirName> {
+    this.mounts.keys().collect(Array)
+  }
+
+  readonly fun lazyMountNames(): Array<DirName> {
+    this.lazyMounts.keys().collect(Array)
+  }
+
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
     this.feeds.maybeGet(feedName)
   }
@@ -4817,6 +4825,10 @@ class Contexts(
   named: SortedMap<String, Context> = SortedMap[],
   namedVersions: SortedMap<String, Int> = SortedMap[],
   nextNamedVersion: Int = 0,
+  // Dedicated SKStore system contexts (e.g. ContextGraph topology/validation/
+  // invalidation state), isolated from application `named` slots with zero
+  // naming conventions or collision risk.
+  system: SortedMap<String, Context> = SortedMap[],
 ) {
   //
   fun get(optName: ?String): Context {
@@ -4857,6 +4869,18 @@ class Contexts(
     this.named.maybeGet(name).map(c ->
       (c, this.namedVersions.maybeGet(name).default(0))
     )
+  }
+
+  fun withSystem(name: String, ctx: Context): Contexts {
+    this with {system => this.system.set(name, ctx)}
+  }
+
+  fun withoutSystem(name: String): Contexts {
+    this with {system => this.system.remove(name)}
+  }
+
+  fun maybeGetSystem(name: String): ?Context {
+    this.system.maybeGet(name)
   }
 
   fun withSnapshot(
@@ -5345,10 +5369,10 @@ untracked fun registerNamedContext(
   }
 }
 
-// Atomically registers/replaces and/or removes multiple named contexts iff
-// every slot in `checkedSlots` still matches `expectedContexts` (preventing
-// lost updates from concurrent commits). Returns `true` on commit, `false` on
-// CAS conflict.
+// Atomically registers/replaces and/or removes multiple named and/or system
+// contexts iff every slot in `checkedSlots` (named) and `checkedSystemSlots`
+// (system) still matches `expectedContexts` (preventing lost updates from
+// concurrent commits). Returns `true` on commit, `false` on CAS conflict.
 @allow_tracked_call
 untracked fun registerNamedContextsChecked(
   expectedContexts: ?Contexts,
@@ -5356,11 +5380,24 @@ untracked fun registerNamedContextsChecked(
   entries: readonly Sequence<(String, Context)>,
   isSync: Bool = false,
   removals: readonly Sequence<String> = Array[],
+  checkedSystemSlots: readonly Sequence<String> = Array[],
+  systemEntries: readonly Sequence<(String, Context)> = Array[],
+  systemRemovals: readonly Sequence<String> = Array[],
 ): Bool {
   items = entries.collect(Array);
   toRemove = removals.collect(Array);
-  if (items.isEmpty() && toRemove.isEmpty()) return true;
+  sysItems = systemEntries.collect(Array);
+  sysToRemove = systemRemovals.collect(Array);
+  if (
+    items.isEmpty() &&
+    toRemove.isEmpty() &&
+    sysItems.isEmpty() &&
+    sysToRemove.isEmpty()
+  ) {
+    return true
+  };
   slots = checkedSlots.collect(Array);
+  sysSlots = checkedSystemSlots.collect(Array);
   invariant(
     gHasContext(),
     "registerNamedContextsChecked requires initialized global Contexts (call gContextInit first)",
@@ -5371,7 +5408,7 @@ untracked fun registerNamedContextsChecked(
   try {
     c = gContextsGetNoLock();
     !contexts = Some(c);
-    conflict = expectedContexts match {
+    namedConflict = expectedContexts match {
     | Some(exp) ->
       slots.any(slot ->
         (c.maybeGetNamed(slot), exp.maybeGetNamed(slot)) match {
@@ -5382,9 +5419,20 @@ untracked fun registerNamedContextsChecked(
       )
     | None() -> false
     };
-    if (conflict) {
-      gUnsafeFree(c);
+    sysConflict = expectedContexts match {
+    | Some(exp) ->
+      sysSlots.any(slot ->
+        (c.maybeGetSystem(slot), exp.maybeGetSystem(slot)) match {
+        | (None(), None()) -> false
+        | (Some(curCtx), Some(expCtx)) -> !Runtime.phys_eq(curCtx, expCtx)
+        | _ -> true
+        }
+      )
+    | None() -> false
+    };
+    if (namedConflict || sysConflict) {
       gGlobalUnlock();
+      gUnsafeFree(c);
       false
     } else {
       new_contexts = c;
@@ -5394,6 +5442,12 @@ untracked fun registerNamedContextsChecked(
       for ((name, ctx) in items) {
         !new_contexts = new_contexts.withNamed(name, ctx)
       };
+      for (name in sysToRemove) {
+        !new_contexts = new_contexts.withoutSystem(name)
+      };
+      for ((name, ctx) in sysItems) {
+        !new_contexts = new_contexts.withSystem(name, ctx)
+      };
       gContextsReplaceNoLock(new_contexts, sync);
       gGlobalUnlock();
       gUnsafeFree(c);
@@ -5401,10 +5455,49 @@ untracked fun registerNamedContextsChecked(
     }
   } catch {
   | exn ->
-    contexts.each(c -> gUnsafeFree(c));
     gGlobalUnlock();
+    contexts.each(gUnsafeFree);
     throw exn
   }
+}
+
+// Reads a dedicated system context snapshot from `Contexts.system` (pinned for
+// the duration of `f`, isolated from `Contexts.named`).
+// As with `withContext`/`withNamedContext`, `T` must not return references to
+// persistent-heap objects borrowed from the pinned root without copying into
+// fresh obstack values.
+@allow_tracked_call
+untracked fun withSystemContext<T>(name: String, f: (?Context) -> T): T {
+  if (!gHasContext()) return f(None());
+  contexts = gUnsafeContextsGet();
+  try {
+    f(contexts.maybeGetSystem(name))
+  } finally {
+    gUnsafeFree(contexts)
+  }
+}
+
+@allow_tracked_call
+untracked fun removeSystemContext(name: String, isSync: Bool = false): void {
+  if (!gHasContext()) return void;
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.system.containsKey(name)) {
+      new_contexts = c.withoutSystem(name);
+      gContextsReplaceNoLock(new_contexts, sync);
+    };
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
 }
 
 // Atomically registers/replaces and/or removes multiple named contexts in a
@@ -5418,14 +5511,14 @@ untracked fun registerNamedContexts(
   items = entries.collect(Array);
   toRemove = removals.collect(Array);
   if (items.isEmpty() && toRemove.isEmpty()) return void;
+  invariant(
+    gHasContext(),
+    "registerNamedContexts requires initialized global Contexts (call gContextInit first)",
+  );
   sync = UInt32::truncate(if (isSync) 1 else 0);
   gGlobalLock();
   contexts: ?Contexts = None();
   try {
-    invariant(
-      gHasContext(),
-      "registerNamedContexts requires initialized global Contexts (call gContextInit first)",
-    );
     c = gContextsGetNoLock();
     !contexts = Some(c);
     new_contexts = c;

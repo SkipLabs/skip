@@ -53,6 +53,7 @@ EXPECTED_SECONDS = {
     "test_archive_index": 150.7,
     "test_ffi_value_class_returns": 123.6,
     "test_final_base_devirt": 78.2,
+    "test_context_graph_pipeline": 60.0,
     "test_reactive_mode_parity": 48.7,
     "test_subprocess_capture_pipes": 26.6,
     "test_reactive_sklib_incremental": 23.7,

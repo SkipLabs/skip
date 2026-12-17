@@ -119,6 +119,7 @@ fun graph(
   context: mutable SKStore.Context,
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   frontend: ReactiveFrontend.Outputs,
+  runLink: Bool = true,
 ): Outputs {
   // Narrow codegen-only config row: link-only changes (such as `.sklib`
   // dependency hashes for archives with native object code, static libraries,
@@ -223,22 +224,26 @@ fun graph(
   // /backendEmit/: a failed verification or link fails its step, which is
   // not committed, so the arrow stays pending for the next invocation.
   // The latest time stack runs it after every other arrow.
-  linked = config.map(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    context,
-    kLinkedDirName,
-    (context, _writer, _key, values) ~>
-      verifyAndLink(context, values.first.value, outputs)
-    ,
-  );
-  context.setDir(
-    context
-      .unsafeGetEagerDir(linked.dirName)
-      .withTimeStack(
-        SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
-      ),
-  );
+  // In ContextGraph mode (`runLink == false`), linking runs in the separate
+  // downstream `link/<target>/<profile>/<bin>` stage after merging C/res `.o`s.
+  if (runLink) {
+    linked = config.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      kLinkedDirName,
+      (context, _writer, _key, values) ~>
+        verifyAndLink(context, values.first.value, outputs)
+      ,
+    );
+    context.setDir(
+      context
+        .unsafeGetEagerDir(linked.dirName)
+        .withTimeStack(
+          SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
+        ),
+    )
+  };
   // In one-shot mode, release heavy intermediate directories as soon as their
   // downstream consumers drain (no-op in persistent/incremental contexts).
   dumpMode =
@@ -688,6 +693,7 @@ fun ensureFrontend(
 fun ensureBackend(
   context: mutable SKStore.Context,
   frontend: ReactiveFrontend.Outputs,
+  runLink: Bool = true,
 ): Outputs {
   context.unsafeMaybeGetEagerDir(kConfigDirName) match {
   | Some _ -> Outputs::named()
@@ -702,7 +708,7 @@ fun ensureBackend(
       StaticLibsFile::type,
       kStaticLibsDirName,
     );
-    graph(context, configDir, frontend)
+    graph(context, configDir, frontend, runLink)
   }
 }
 

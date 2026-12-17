@@ -88,6 +88,7 @@ class ExternOutputFile(
   name: String,
   moduleName: String,
   inputHash: String,
+  outputsDigest: String,
   depfilePaths: Array<String>,
   linkLibs: Array<(String, String)>, // (path, contentHash)
   linkArgs: Array<String>,
@@ -1384,7 +1385,10 @@ private fun externOutputsDigest(step: BuildPlan.ExternStep): String {
 
 private fun parseSealManifestFile(
   path: String,
-): (mutable Map<String, String>, mutable Map<String, mutable UnorderedSet<String>>) {
+): (
+  mutable Map<String, String>,
+  mutable Map<String, mutable UnorderedSet<String>>,
+) {
   seals = mutable Map<String, String>[];
   emittedBcByTarget = mutable Map<String, mutable UnorderedSet<String>>[];
   if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
@@ -1510,7 +1514,9 @@ private mutable class SealStore(
     sealsSorted.eachWithIndex((idx, kv) -> {
       comma = if (idx + 1 < sealsSorted.size()) "," else "";
       sb.push(
-        `    ${JSON.String(kv.i0).encode()}: ${JSON.String(kv.i1).encode()}${comma}\n`,
+        `    ${JSON.String(kv.i0).encode()}: ${JSON.String(
+          kv.i1,
+        ).encode()}${comma}\n`,
       )
     });
     sb.push("  },\n  \"emitted_bc_by_target\": {\n");
@@ -1680,7 +1686,8 @@ private fun atomicCopyFile(srcPath: String, destPath: String): void {
   if (
     FileSystem.exists(destPath) &&
     !FileSystem.isDirectory(destPath) &&
-    BuildManifest.hashFileOnDisk(destPath) == BuildManifest.hashFileOnDisk(srcPath)
+    BuildManifest.hashFileOnDisk(destPath) ==
+      BuildManifest.hashFileOnDisk(srcPath)
   ) {
     return void
   };
@@ -1698,7 +1705,9 @@ private fun atomicCopyFile(srcPath: String, destPath: String): void {
   | Success(p) -> p
   | Failure(err) ->
     _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
-    throw Error(`Failed to atomically publish '${destPath}': ${err.getMessage()}`)
+    throw Error(
+      `Failed to atomically publish '${destPath}': ${err.getMessage()}`,
+    )
   };
   if (!pMv.success()) {
     _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
@@ -1719,11 +1728,17 @@ private fun allExternOutputsExist(step: BuildPlan.ExternStep): Bool {
 
 private fun executeExternJob(job: ExternJobFile): ExternOutputFile {
   step = job.step;
-  canSkip =
-    !job.alwaysRun &&
-    allExternOutputsExist(step) &&
+  preDigest = if (!job.alwaysRun && allExternOutputsExist(step)) {
+    Some(externOutputsDigest(step))
+  } else {
+    None()
+  };
+  canSkip = preDigest match {
+  | Some(d) ->
     readSealFromDisk(job.sealPath, job.sealKey) ==
-      Some(makeSealValue(job.inputHash, externOutputsDigest(step)));
+      Some(makeSealValue(job.inputHash, d))
+  | None() -> false
+  };
   if (!canSkip) {
     if (job.verbose) {
       print_error(
@@ -1782,11 +1797,19 @@ private fun executeExternJob(job: ExternJobFile): ExternOutputFile {
     )
   | _ -> Array[]
   };
+  outputsDigest = if (canSkip) {
+    preDigest.fromSome()
+  } else if (allExternOutputsExist(step)) {
+    externOutputsDigest(step)
+  } else {
+    ""
+  };
   linkLibs = step.linkLibs.map(lib -> (lib, BuildManifest.hashFileOnDisk(lib)));
   ExternOutputFile(
     step.name,
     step.moduleName,
     job.inputHash,
+    outputsDigest,
     depPaths,
     linkLibs,
     step.linkArgs,
@@ -3922,37 +3945,40 @@ fun runPlan(
     // Persist fresh extern depfiles (`.d`) and update seal manifest BEFORE
     // syncing wave outputs into `h.files` for downstream waves (P3-1).
     extDepChangedKeys = mutable UnorderedSet<String>[];
-    for (step in wave) {
-      k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
-      sKey = externSealKey(k.value);
-      wh.outputs.unsafeMaybeGet(context, k).each(o -> {
-        if (!step.alwaysRun && allExternOutputsExist(step)) {
-          sealStore.setSeal(
-            sKey,
-            makeSealValue(o.inputHash, externOutputsDigest(step)),
-          )
-        } else {
-          sealStore.clearSeal(sKey)
-        };
-        prev = h.externDepfiles.unsafeMaybeGet(context, k);
-        depChanged = prev match {
-        | Some(p) -> p.paths != o.depfilePaths
-        | None() -> !o.depfilePaths.isEmpty()
-        };
-        if (depChanged) {
-          h.externDepfiles.writeArray(
-            context,
-            k,
-            Array[DepfilePathsFile(o.depfilePaths)],
-          );
-          _ = extDepChangedKeys.maybeInsert(k.value)
-        };
-        for (dp in o.depfilePaths) {
-          if (FileSystem.exists(dp)) _ = syncFile(context, h, dp, false, now)
-        }
-      })
+    if (waveRan > 0) {
+      for (step in wave) {
+        k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+        sKey = externSealKey(k.value);
+        wh.outputs.unsafeMaybeGet(context, k).each(o -> {
+          if (
+            !step.alwaysRun &&
+            !o.outputsDigest.isEmpty() &&
+            allExternOutputsExist(step)
+          ) {
+            sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.outputsDigest))
+          } else {
+            sealStore.clearSeal(sKey)
+          };
+          prev = h.externDepfiles.unsafeMaybeGet(context, k);
+          depChanged = prev match {
+          | Some(p) -> p.paths != o.depfilePaths
+          | None() -> !o.depfilePaths.isEmpty()
+          };
+          if (depChanged) {
+            h.externDepfiles.writeArray(
+              context,
+              k,
+              Array[DepfilePathsFile(o.depfilePaths)],
+            );
+            _ = extDepChangedKeys.maybeInsert(k.value)
+          };
+          for (dp in o.depfilePaths) {
+            if (FileSystem.exists(dp)) _ = syncFile(context, h, dp, false, now)
+          }
+        })
+      };
+      sealStore.save();
     };
-    sealStore.save();
     if (!extDepChangedKeys.isEmpty()) {
       updateDeclBuild(context, dirName ~> {
         s = dirName.toString();
@@ -3977,11 +4003,17 @@ fun runPlan(
               })
             )
             .default(true);
-          if (!job.alwaysRun && safeToSeal && allExternOutputsExist(job.step)) {
-            sealStore.setSeal(
-              sKey,
-              makeSealValue(job.inputHash, externOutputsDigest(job.step)),
-            )
+          outDigest = wh.outputs
+            .unsafeMaybeGet(context, k)
+            .map(o -> o.outputsDigest)
+            .default("");
+          if (
+            !job.alwaysRun &&
+            safeToSeal &&
+            !outDigest.isEmpty() &&
+            allExternOutputsExist(job.step)
+          ) {
+            sealStore.setSeal(sKey, makeSealValue(job.inputHash, outDigest))
           } else {
             sealStore.clearSeal(sKey)
           }
@@ -4273,7 +4305,9 @@ fun runPlan(
     | Some(o) -> o
     | None() ->
       throw Error(
-        `Pre-LTO C unit '${u.unitName}' (${u.moduleName}) produced no bitcode object for '${u.source}'`,
+        `Pre-LTO C unit '${u.unitName}' (${
+          u.moduleName
+        }) produced no bitcode object for '${u.source}'`,
       )
     };
     effFlags = if (options.pic) u.flags else u.flags.concat(u.nonPicFlags);
@@ -4290,17 +4324,23 @@ fun runPlan(
     );
     if (grp.i2 != u.compiler) {
       throw Error(
-        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent compilers: '${grp.i2}' vs '${u.compiler}'`,
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent compilers: '${grp.i2}' vs '${u.compiler}'`,
       )
     };
     if (grp.i3 != u.emitBitcode) {
       throw Error(
-        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent emit-bitcode settings`,
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent emit-bitcode settings`,
       )
     };
     if (grp.i4 != platFlags) {
       throw Error(
-        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent platform flags`,
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent platform flags`,
       )
     };
     grp.i5.push(obj)
@@ -4408,11 +4448,15 @@ fun runPlan(
       };
       if (!pLink.success()) {
         throw Error(
-          `Pre-LTO llvm-link failed for '${unitName}' (${modName}):\n${pLink.stderr}`,
+          `Pre-LTO llvm-link failed for '${unitName}' (${modName}):\n${
+            pLink.stderr
+          }`,
         )
       };
 
-      pOpt = System.subprocess(Array[optTool, optFlag, linkedBc, "-o", optBc]) match {
+      pOpt = System.subprocess(
+        Array[optTool, optFlag, linkedBc, "-o", optBc],
+      ) match {
       | Success(p) -> p
       | Failure(err) ->
         throw Error(
@@ -4434,7 +4478,9 @@ fun runPlan(
       };
       if (!pCc.success()) {
         throw Error(
-          `Pre-LTO clang -c failed for '${unitName}' (${modName}):\n${pCc.stderr}`,
+          `Pre-LTO clang -c failed for '${unitName}' (${modName}):\n${
+            pCc.stderr
+          }`,
         )
       };
 
@@ -5048,6 +5094,871 @@ fun runFromPaths(
     debugInfo => options.debugInfo,
   };
   runPlan(context, plan, options)
+}
+
+// ---------------------------------------------------------------------------
+// ContextGraph isolated stage entry points (Phase 5.3)
+// ---------------------------------------------------------------------------
+
+class PreparedPlan(
+  absObjDir: String,
+  resCompiler: String,
+  ccVersion: String,
+  toolchainHash: String,
+  now: Int,
+  options: BuildOptions,
+)
+
+const kExternOutputsDir: SKStore.DirName = dirName("extern/outputs");
+const kExternOutputsFeed: SKStore.DirName = dirName("extern/outputs_feed");
+const kCObjectsDir: SKStore.DirName = dirName("c/objects");
+const kCObjectsFeed: SKStore.DirName = dirName("c/objects_feed");
+const kResObjectsDir: SKStore.DirName = dirName("res/objects");
+const kResObjectsFeed: SKStore.DirName = dirName("res/objects_feed");
+
+fun preparePlan(plan: BuildPlan.Plan, options: BuildOptions): PreparedPlan {
+  now = Time.time();
+  absObjDir = Path.normalize(Path.resolve(options.objDir));
+  BuildManifest.ensureDir(Path.join(absObjDir, "extern"));
+  BuildManifest.ensureDir(Path.join(absObjDir, "c"));
+  BuildManifest.ensureDir(Path.join(absObjDir, "resources"));
+
+  resCompiler = "clang";
+  compilerSet = mutable UnorderedSet<String>[resCompiler];
+  for (u in plan.cUnits) {
+    _ = compilerSet.maybeInsert(u.compiler);
+    ccBase = Path.basename(u.compiler);
+    if (
+      resCompiler == "clang" &&
+      (ccBase == "clang" || ccBase.startsWith("clang-")) &&
+      !ccBase.contains("++")
+    ) {
+      !resCompiler = u.compiler
+    }
+  };
+  compilerList = compilerSet.collect(Array).sorted();
+  compilerVersions = compilerList.map(cc ->
+    `${cc}=${detectCompilerVersion(cc)}`
+  );
+  ccVersion = detectCompilerVersion(resCompiler);
+  toolchainHash = BuildManifest.hashTaggedList(
+    "toolchain",
+    Array[options.skcVersion, options.targetTriple].concat(compilerVersions),
+  );
+  PreparedPlan(absObjDir, resCompiler, ccVersion, toolchainHash, now, options)
+}
+
+private fun syncStageHeader(
+  context: mutable SKStore.Context,
+  h: Handles,
+  prepared: PreparedPlan,
+): void {
+  opts = prepared.options;
+  h.config.writeArray(
+    context,
+    SKStore.IID(0),
+    Array[
+      BuildConfigFile(
+        opts.targetTriple,
+        prepared.absObjDir,
+        opts.pic,
+        opts.debugInfo,
+        opts.verbose,
+        opts.skcVersion,
+        prepared.resCompiler,
+        prepared.ccVersion,
+        prepared.toolchainHash,
+      ),
+    ],
+  );
+  trackedFiles = mutable Vector<(String, Bool)>[];
+  for ((k, blobs) in h.files.items(context)) {
+    for (b in blobs) trackedFiles.push((k.value, b.text.isSome()))
+  };
+  for ((path, keepText) in trackedFiles) {
+    _ = syncFile(context, h, path, keepText, prepared.now)
+  }
+}
+
+// Stage 1: runs Phase A (`[[extern]]` waves) in an isolated ContextGraph stage,
+// exposing `h.externOutputs` directly through `kExternOutputsFeed`.
+fun runExternStage(
+  context: mutable SKStore.Context,
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+): void {
+  h = ensureGraph(context);
+  if (context.maybeGetFeedDir(kExternOutputsFeed).isNone()) {
+    _ = SKStore.FeedHandle::create(context, kExternOutputsFeed, h.externOutputs)
+  };
+  syncStageHeader(context, h, prepared);
+
+  extWaves = partitionExternWaves(plan.externSteps);
+  activeExtKeys = mutable UnorderedSet<String>[];
+  for (step in plan.externSteps) {
+    _ = activeExtKeys.maybeInsert(`ext:${step.moduleName}:${step.name}`)
+  };
+  pruneStaleKeys(context, h.externDepfiles, activeExtKeys);
+  pruneStaleKeys(context, h.externOutputs, activeExtKeys);
+
+  priorWaveOutputs = mutable UnorderedSet<String>[];
+  now = prepared.now;
+  sealStore = loadSealStore(prepared.absObjDir, prepared.options.targetTriple);
+
+  for ((waveIdx, wave) in extWaves.items()) {
+    wh = ensureExternWaveHandles(context, h, waveIdx);
+    waveEntries = mutable Vector<(SKStore.SID, ExternSpecFile)>[];
+    for (step in wave) {
+      extKey = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+      envPairs = step.envInputs.sorted().map(name ->
+        (name, Environ.varOpt(name))
+      );
+      waveEntries.push((extKey, ExternSpecFile(step, envPairs)));
+      for (inp in step.inputs) {
+        if (FileSystem.exists(inp)) {
+          _ = syncFile(context, h, inp, false, now)
+        }
+      };
+      h.externDepfiles.unsafeMaybeGet(context, extKey).each(df ->
+        for (dp in df.paths) {
+          if (FileSystem.exists(dp)) _ = syncFile(context, h, dp, false, now)
+        }
+      );
+      if (step.alwaysRun || !allExternOutputsExist(step)) {
+        bumpRefresh(context, h.refresh, extKey)
+      }
+    };
+    syncSpecsDir(context, wh.specs, waveEntries.toArray());
+
+    waveStartSec = Time.time();
+    waveRan = false;
+    if (context.hasPendingUpdates()) {
+      !waveRan = true;
+      updateDeclBuild(context, dirName ~> {
+        s = dirName.toString();
+        s.startsWith(wh.prefix) && !s.startsWith(wh.outputsPrefix)
+      });
+      for (step in wave) {
+        k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+        sKey = externSealKey(k.value);
+        wh.jobs.unsafeMaybeGet(context, k).each(job -> {
+          if (job.alwaysRun) {
+            sealStore.clearSeal(sKey)
+          } else {
+            sealStore.seals.maybeGet(sKey).each(sv ->
+              if (
+                sealInputHashPrefix(sv) != job.inputHash ||
+                !allExternOutputsExist(job.step)
+              ) {
+                sealStore.clearSeal(sKey)
+              }
+            )
+          }
+        })
+      };
+      sealStore.save();
+      updateDeclBuild(context, dirName ~>
+        dirName.toString().startsWith(wh.prefix)
+      )
+    };
+
+    if (waveRan) {
+      extDepChangedKeys = mutable UnorderedSet<String>[];
+      for (step in wave) {
+        k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+        sKey = externSealKey(k.value);
+        wh.outputs.unsafeMaybeGet(context, k).each(o -> {
+          if (
+            !step.alwaysRun &&
+            !o.outputsDigest.isEmpty() &&
+            allExternOutputsExist(step)
+          ) {
+            sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.outputsDigest))
+          } else {
+            sealStore.clearSeal(sKey)
+          };
+          prev = h.externDepfiles.unsafeMaybeGet(context, k);
+          depChanged = prev match {
+          | Some(p) -> p.paths != o.depfilePaths
+          | None() -> !o.depfilePaths.isEmpty()
+          };
+          if (depChanged) {
+            h.externDepfiles.writeArray(
+              context,
+              k,
+              Array[DepfilePathsFile(o.depfilePaths)],
+            );
+            _ = extDepChangedKeys.maybeInsert(k.value)
+          };
+          for (dp in o.depfilePaths) {
+            if (FileSystem.exists(dp)) _ = syncFile(context, h, dp, false, now)
+          }
+        })
+      };
+      sealStore.save();
+      if (!extDepChangedKeys.isEmpty()) {
+        updateDeclBuild(context, dirName ~> {
+          s = dirName.toString();
+          s.startsWith(wh.prefix) && !s.startsWith(wh.outputsPrefix)
+        });
+        for (ekStr in extDepChangedKeys) {
+          k = SKStore.SID(ekStr);
+          sKey = externSealKey(k.value);
+          wh.jobs.unsafeMaybeGet(context, k).each(job -> {
+            safeToSeal = h.externDepfiles
+              .unsafeMaybeGet(context, k)
+              .map(df ->
+                df.paths.all(dp -> {
+                  normDp = Path.normalize(dp);
+                  priorWaveOutputs.contains(normDp) ||
+                    FileSystem.stat(normDp)
+                      .map(st -> st.mtime < waveStartSec)
+                      .default(false)
+                })
+              )
+              .default(true);
+            outDigest = wh.outputs
+              .unsafeMaybeGet(context, k)
+              .map(o -> o.outputsDigest)
+              .default("");
+            if (
+              !job.alwaysRun &&
+              safeToSeal &&
+              !outDigest.isEmpty() &&
+              allExternOutputsExist(job.step)
+            ) {
+              sealStore.setSeal(sKey, makeSealValue(job.inputHash, outDigest))
+            } else {
+              sealStore.clearSeal(sKey)
+            }
+          })
+        };
+        sealStore.save();
+        updateDeclBuild(context, dirName ~>
+          dirName.toString().startsWith(wh.prefix)
+        )
+      }
+    };
+
+    for (step in wave) {
+      k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+      for (op in step.outputs) {
+        if (FileSystem.exists(op)) _ = syncFile(context, h, op, false, now);
+        _ = priorWaveOutputs.maybeInsert(Path.normalize(op))
+      };
+      for (lp in step.linkLibs) {
+        if (FileSystem.exists(lp)) _ = syncFile(context, h, lp, false, now);
+        _ = priorWaveOutputs.maybeInsert(Path.normalize(lp))
+      };
+      wh.outputs.unsafeMaybeGet(context, k) match {
+      | Some(o) ->
+        for (gh in o.generatedHeaders) {
+          if (FileSystem.exists(gh)) _ = syncFile(context, h, gh, true, now);
+          _ = priorWaveOutputs.maybeInsert(Path.normalize(gh))
+        };
+        for (gs in o.generatedSources) {
+          if (FileSystem.exists(gs)) _ = syncFile(context, h, gs, false, now);
+          _ = priorWaveOutputs.maybeInsert(Path.normalize(gs))
+        };
+        h.externOutputs.writeArray(context, k, Array[o])
+      | None() -> h.externOutputs.writeArray(context, k, Array[])
+      }
+    }
+  };
+
+  staleWaveIdx = extWaves.size();
+  while (
+    context.maybeGetDir(dirName(`extern/w${staleWaveIdx}/specs`)).isSome()
+  ) {
+    staleWh = ExternWaveHandles::named(staleWaveIdx);
+    syncSpecsDir(context, staleWh.specs, Array[]);
+    if (context.hasPendingUpdates()) {
+      updateDeclBuild(context, dirName ~>
+        dirName.toString().startsWith(staleWh.prefix)
+      )
+    };
+    !staleWaveIdx = staleWaveIdx + 1
+  };
+  pruneStaleKeys(context, h.refresh, activeExtKeys)
+}
+
+// Stage 2a: runs Phase B (`[[c]]` header scan + `parallelMap` clang++) in an
+// isolated ContextGraph stage (overlapped with Skip compilation on the global
+// thread pool), exposing `h.cObjects` directly through `kCObjectsFeed`.
+fun runCStage(
+  context: mutable SKStore.Context,
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+  generatedHeaders: Array<String>,
+): void {
+  h = ensureGraph(context);
+  syncStageHeader(context, h, prepared);
+
+  now = prepared.now;
+  genHeaderSet = mutable UnorderedSet<String>[];
+  for (gh in generatedHeaders) {
+    normGh = Path.normalize(gh);
+    _ = genHeaderSet.maybeInsert(normGh);
+    if (FileSystem.exists(normGh)) _ = syncFile(context, h, normGh, true, now)
+  };
+
+  cEntries = mutable Vector<(SKStore.SID, CUnitSpecFile)>[];
+  activeCKeys = mutable UnorderedSet<String>[];
+  for (unit in plan.cUnits) {
+    normSrc = Path.normalize(unit.source);
+    cKey = SKStore.SID(`${unit.moduleName}:${unit.unitName}:${normSrc}`);
+    _ = activeCKeys.maybeInsert(cKey.value);
+    cEntries.push((cKey, CUnitSpecFile(unit)));
+    _ = syncFile(context, h, normSrc, true, now)
+  };
+  syncSpecsDir(context, h.cSpecs, cEntries.toArray());
+  pruneStaleKeys(context, h.cDepfiles, activeCKeys);
+  pruneStaleKeys(context, h.refresh, activeCKeys);
+
+  for ((k, objs) in h.cObjects.items(context)) {
+    if (!activeCKeys.contains(k.value)) continue;
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+
+  if (context.hasPendingUpdates()) {
+    sealStore = loadSealStore(
+      prepared.absObjDir,
+      prepared.options.targetTriple,
+    );
+    for (_pass in Range(0, 16)) {
+      updateDeclBuild(context, dirName ~> {
+        s = dirName.toString();
+        (s.startsWith("/declbuild/directIncludes/") ||
+          s.startsWith("/declbuild/c/headers/") ||
+          s.startsWith("/declbuild/c/jobs/"))
+      });
+      syncedAny = false;
+      for ((_, hdrs) in h.cHeaders.items(context)) {
+        for (hf in hdrs) {
+          for (u in hf.missingFiles) {
+            if (syncFile(context, h, u, true, now)) !syncedAny = true
+          };
+          for (hp in hf.headers) {
+            normHp = Path.normalize(hp);
+            needsSync = h.files
+              .unsafeMaybeGet(context, SKStore.SID(normHp))
+              .map(b -> b.text.isNone() && !b.textUnreadable)
+              .default(true);
+            if (
+              needsSync &&
+              FileSystem.exists(normHp) &&
+              !FileSystem.isDirectory(normHp)
+            ) {
+              if (syncFile(context, h, normHp, true, now)) !syncedAny = true
+            }
+          }
+        }
+      };
+      if (!syncedAny) break void
+    };
+
+    for ((k, jobs) in h.cJobs.items(context)) {
+      sKey = cSealKey(k.value);
+      for (job in jobs) {
+        sealStore.seals.maybeGet(sKey).each(sv ->
+          if (
+            sealInputHashPrefix(sv) != job.inputHash ||
+            !FileSystem.exists(job.objPath) ||
+            !FileSystem.exists(job.depPath)
+          ) {
+            sealStore.clearSeal(sKey)
+          }
+        )
+      }
+    };
+    sealStore.save();
+
+    cCompileStartSec = Time.time();
+    updateDeclBuild(context, dirName ~> {
+      s = dirName.toString();
+      s.startsWith("/declbuild/directIncludes/") ||
+        s.startsWith("/declbuild/c/")
+    });
+
+    cDepChangedKeys = mutable UnorderedSet<String>[];
+    for ((k, objs) in h.cObjects.items(context)) {
+      sKey = cSealKey(k.value);
+      for (o in objs) {
+        jobDepExists = h.cJobs
+          .unsafeMaybeGet(context, k)
+          .map(j -> FileSystem.exists(j.depPath))
+          .default(false);
+        if (FileSystem.exists(o.objPath) && jobDepExists) {
+          sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+        } else {
+          sealStore.clearSeal(sKey)
+        };
+        prev = h.cDepfiles.unsafeMaybeGet(context, k);
+        changed = prev match {
+        | Some(p) -> p.paths != o.depfilePaths
+        | None() -> !o.depfilePaths.isEmpty()
+        };
+        if (changed) {
+          h.cDepfiles.writeArray(
+            context,
+            k,
+            Array[DepfilePathsFile(o.depfilePaths)],
+          );
+          _ = cDepChangedKeys.maybeInsert(k.value)
+        };
+        for (dp in o.depfilePaths) {
+          normDp = Path.normalize(dp);
+          needsSync = h.files
+            .unsafeMaybeGet(context, SKStore.SID(normDp))
+            .map(b -> b.text.isNone())
+            .default(true);
+          if (
+            needsSync &&
+            FileSystem.exists(normDp) &&
+            !FileSystem.isDirectory(normDp)
+          ) {
+            if (syncFile(context, h, normDp, true, now)) void
+          }
+        }
+      }
+    };
+    sealStore.save();
+    if (!cDepChangedKeys.isEmpty()) {
+      updateDeclBuild(context, dirName ~> {
+        s = dirName.toString();
+        s.startsWith("/declbuild/directIncludes/") ||
+          s.startsWith("/declbuild/c/headers/") ||
+          s.startsWith("/declbuild/c/jobs/")
+      });
+      for (ckStr in cDepChangedKeys) {
+        k = SKStore.SID(ckStr);
+        sKey = cSealKey(k.value);
+        h.cJobs.unsafeMaybeGet(context, k).each(job -> {
+          safeToSeal = h.cDepfiles
+            .unsafeMaybeGet(context, k)
+            .map(df ->
+              df.paths.all(dp -> {
+                normDp = Path.normalize(dp);
+                genHeaderSet.contains(normDp) ||
+                  FileSystem.stat(normDp)
+                    .map(st -> st.mtime < cCompileStartSec)
+                    .default(false)
+              })
+            )
+            .default(true);
+          if (
+            safeToSeal &&
+            FileSystem.exists(job.objPath) &&
+            FileSystem.exists(job.depPath)
+          ) {
+            sealStore.setSeal(
+              sKey,
+              makeSealValue(
+                job.inputHash,
+                BuildManifest.hashFileOnDisk(job.objPath),
+              ),
+            )
+          } else {
+            sealStore.clearSeal(sKey)
+          }
+        })
+      };
+      sealStore.save();
+      updateDeclBuild(context, dirName ~> {
+        s = dirName.toString();
+        s.startsWith("/declbuild/directIncludes/") ||
+          s.startsWith("/declbuild/c/")
+      })
+    }
+  }
+}
+
+// Stage 2b: runs Phase C (`[[resource]]` + wasm version symbols) in an isolated
+// ContextGraph stage, exposing `h.resObjects` directly through `kResObjectsFeed`.
+fun runResStage(
+  context: mutable SKStore.Context,
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+  externOutputs: Array<ExternOutputFile>,
+  cObjects: Array<CompiledObjFile>,
+): void {
+  h = ensureGraph(context);
+  syncStageHeader(context, h, prepared);
+
+  now = prepared.now;
+  cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
+  for (o in cObjects) {
+    cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
+  for (o in externOutputs) {
+    extOutsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  resByMod = mutable Map<String, mutable Vector<BuildPlan.ResourceEntry>>[];
+  for (res in plan.resources) {
+    resByMod.getOrAdd(res.moduleName, () -> mutable Vector[]).push(res)
+  };
+
+  resEntries = mutable Vector<(SKStore.SID, ResourceSpecFile)>[];
+  activeResKeys = mutable UnorderedSet<String>[];
+  for (res in plan.resources) {
+    rKey = SKStore.SID(`res:${res.moduleName}:${res.relPath}`);
+    _ = activeResKeys.maybeInsert(rKey.value);
+    resEntries.push(
+      (
+        rKey,
+        ResourceSpecFile(
+          res.moduleName,
+          ResBinaryFile(res.absPath, res.relPath, res.symbol),
+        ),
+      ),
+    );
+    _ = syncFile(context, h, res.absPath, false, now)
+  };
+
+  hasWasmVer = plan.modules.any(m -> m.wasmVersionSymbol.isSome());
+  if (hasWasmVer) {
+    modSeeds = mutable Map<String, String>[];
+    for (m in plan.modules) {
+      seedParts = mutable Vector<String>[prepared.toolchainHash, m.name];
+      for (dep in m.deps.sorted()) {
+        modSeeds.maybeGet(dep).each(ds -> seedParts.push(`dep:${dep}:${ds}`))
+      };
+      for (sf in m.skipSources.sorted()) {
+        normSf = Path.normalize(sf);
+        if (FileSystem.exists(normSf)) {
+          _ = syncFile(context, h, normSf, false, now);
+          h.files.unsafeMaybeGet(context, SKStore.SID(normSf)).each(b ->
+            seedParts.push(
+              `sk:${relativeToBase(normSf, m.baseDir)}:${b.contentHash}`,
+            )
+          )
+        }
+      };
+      for (ek in m.env.keys().collect(Array).sorted()) {
+        seedParts.push(`env:${ek}=${m.env[ek]}`)
+      };
+      for (la in m.linkArgs) {
+        seedParts.push(`m-link:${la}`)
+      };
+      for (pre in m.preambles) {
+        normPre = Path.normalize(pre);
+        if (FileSystem.exists(normPre)) {
+          _ = syncFile(context, h, normPre, false, now);
+          h.files.unsafeMaybeGet(context, SKStore.SID(normPre)).each(b ->
+            seedParts.push(
+              `pre:${relativeToBase(normPre, m.baseDir)}:${b.contentHash}`,
+            )
+          )
+        }
+      };
+      cObjsByMod.maybeGet(m.name).each(objs ->
+        for (o in objs.sortedBy(x ~> x.srcPath)) {
+          seedParts.push(
+            `c:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
+          )
+        }
+      );
+      extOutsByMod.maybeGet(m.name).each(outs ->
+        for (o in outs.sortedBy(x ~> x.name)) {
+          for ((lp, lh) in o.linkLibs) {
+            seedParts.push(`ext:${relativeToBase(lp, m.baseDir)}:${lh}`)
+          };
+          for (la in o.linkArgs) {
+            seedParts.push(`ext-link:${la}`)
+          };
+          for (gs in o.generatedSources.sorted()) {
+            normGs = Path.normalize(gs);
+            if (FileSystem.exists(normGs)) {
+              _ = syncFile(context, h, normGs, false, now);
+              h.files.unsafeMaybeGet(context, SKStore.SID(normGs)).each(b ->
+                seedParts.push(
+                  `ext-sk:${relativeToBase(normGs, m.baseDir)}:${
+                    b.contentHash
+                  }`,
+                )
+              )
+            }
+          }
+        }
+      );
+      resByMod.maybeGet(m.name).each(rs ->
+        for (r in rs.sortedBy(x ~> x.relPath)) {
+          normAbs = Path.normalize(r.absPath);
+          h.files.unsafeMaybeGet(context, SKStore.SID(normAbs)).each(b ->
+            seedParts.push(`res:${r.relPath}:${r.symbol}:${b.contentHash}`)
+          )
+        }
+      );
+      seedHash = BuildManifest.hashTaggedList("wasm-ver", seedParts.toArray());
+      modSeeds.set(m.name, seedHash);
+      m.wasmVersionSymbol.each(sym -> {
+        vKey = SKStore.SID(`ver:${m.name}:${sym}`);
+        _ = activeResKeys.maybeInsert(vKey.value);
+        resEntries.push(
+          (vKey, ResourceSpecFile(m.name, ResWasmVersion(sym, seedHash))),
+        )
+      })
+    }
+  };
+
+  syncSpecsDir(context, h.resSpecs, resEntries.toArray());
+  pruneStaleKeys(context, h.refresh, activeResKeys);
+  for ((k, objs) in h.resObjects.items(context)) {
+    if (!activeResKeys.contains(k.value)) continue;
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+  if (context.hasPendingUpdates()) {
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/")
+    )
+  }
+}
+
+fun collectGeneratedHeaders(
+  externOutputs: Array<ExternOutputFile>,
+): Array<String> {
+  genHeaders = mutable Vector<String>[];
+  seenHdr = mutable UnorderedSet<String>[];
+  for (o in externOutputs) {
+    for (gh in o.generatedHeaders) {
+      if (seenHdr.maybeInsert(gh)) genHeaders.push(gh)
+    }
+  };
+  genHeaders.sort();
+  genHeaders.toArray()
+}
+
+// Extracts Skip module inputs & preambles from `plan` + `externOutputs` so the
+// `frontend/<target>` stage can launch immediately after `declbuild/extern`
+// (concurrently with `declbuild/c` and `declbuild/res`).
+fun collectSkipInputs(
+  plan: BuildPlan.Plan,
+  externOutputs: Array<ExternOutputFile>,
+): (Array<ModuleSkipInputs>, Array<String>) {
+  extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
+  for (o in externOutputs) {
+    extOutsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  skipModules = mutable Vector<ModuleSkipInputs>[];
+  allPreambles = mutable Vector<String>[];
+  for (m in plan.modules) {
+    for (pre in m.preambles) allPreambles.push(Path.normalize(pre));
+    modSkip = mutable Vector<String>[];
+    modSkip.extend(m.skipSources);
+    extOutsByMod.maybeGet(m.name).each(outs ->
+      for (o in outs.sortedBy(x ~> x.name)) {
+        for (gs in o.generatedSources) modSkip.push(gs)
+      }
+    );
+    modSkip.sort();
+    skipModules.push(
+      ModuleSkipInputs(m.name, m.baseDir, modSkip.toArray(), m.env),
+    )
+  };
+  (skipModules.toArray(), allPreambles.toArray())
+}
+
+// Assembles a deterministic `BuildResult` from the completed `ContextGraph`
+// declbuild stages (used by the `link` stage and manifest emission).
+fun assembleFromStages(
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+  externOutputs: Array<ExternOutputFile>,
+  cObjects: Array<CompiledObjFile>,
+  resObjects: Array<CompiledResourceFile>,
+): BuildResult {
+  extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
+  for (o in externOutputs) {
+    extOutsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
+  for (o in cObjects) {
+    cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  resObjsByMod = mutable Map<String, mutable Vector<CompiledResourceFile>>[];
+  for (o in resObjects) {
+    resObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+
+  skipModules = mutable Vector<ModuleSkipInputs>[];
+  allPreambles = mutable Vector<String>[];
+  allObjects = mutable Vector<String>[];
+  allObjectHashes = mutable Vector<(String, String)>[];
+  allLinkArgs = mutable Vector<String>[];
+  allWarnings = mutable Vector<String>[];
+  allCompileCommands = mutable Vector<BuildManifest.CompileCommand>[];
+  moduleManifests = mutable Vector<BuildManifest.ModuleManifest>[];
+  moduleHashes = mutable Map<String, String>[];
+
+  planModNames = mutable UnorderedSet<String>[];
+  for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
+
+  for (m in plan.modules) {
+    modHashInputs = mutable Vector<String>[prepared.toolchainHash];
+    for (dep in m.deps.sorted()) {
+      moduleHashes.maybeGet(dep) match {
+      | Some(dh) -> modHashInputs.push(`dep:${dep}:${dh}`)
+      | None() ->
+        if (planModNames.contains(dep)) {
+          throw Error(
+            `Module '${
+              m.name
+            }' depends on '${dep}' which was not ordered before it in plan`,
+          )
+        } else {
+          modHashInputs.push(`dep-ext:${dep}`)
+        }
+      }
+    };
+    for (pre in m.preambles) {
+      normPre = Path.normalize(pre);
+      allPreambles.push(normPre);
+      preHash = if (FileSystem.exists(normPre)) {
+        BuildManifest.hashFileOnDisk(normPre)
+      } else {
+        "missing"
+      };
+      modHashInputs.push(`pre:${relativeToBase(normPre, m.baseDir)}:${preHash}`)
+    };
+    for (la in m.linkArgs) {
+      allLinkArgs.push(la);
+      modHashInputs.push(`link:${la}`)
+    };
+    envKeys = mutable Vector<String>[];
+    for (ek => _ in m.env) envKeys.push(ek);
+    envKeys.sort();
+    for (ek in envKeys) {
+      modHashInputs.push(`env:${ek}=${m.env[ek]}`)
+    };
+
+    modSkip = mutable Vector<String>[];
+    modSkip.extend(m.skipSources);
+
+    modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
+    modHeaders = mutable Vector<String>[];
+    modHeaderSet = mutable UnorderedSet<String>[];
+
+    extOutsByMod.maybeGet(m.name).each(outs ->
+      for (o in outs.sortedBy(x ~> x.name)) {
+        for (la in o.linkArgs) {
+          allLinkArgs.push(la);
+          modHashInputs.push(`ext-link:${la}`)
+        };
+        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gh in o.generatedHeaders) {
+          if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
+        };
+        for ((libPath, cachedLibHash) in o.linkLibs) {
+          normLib = Path.normalize(libPath);
+          libHash = if (FileSystem.exists(normLib)) {
+            BuildManifest.hashFileOnDisk(normLib)
+          } else {
+            cachedLibHash
+          };
+          allObjects.push(libPath);
+          allObjectHashes.push((libPath, libHash));
+          modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
+          modHashInputs.push(`ext:${libPath}:${libHash}`)
+        }
+      }
+    );
+
+    modSkip.sort();
+    skipModules.push(
+      ModuleSkipInputs(m.name, m.baseDir, modSkip.toArray(), m.env),
+    );
+    for (sf in modSkip) {
+      normSf = Path.normalize(sf);
+      sfHash = if (FileSystem.exists(normSf)) {
+        BuildManifest.hashFileOnDisk(normSf)
+      } else {
+        "missing"
+      };
+      modHashInputs.push(`sk:${relativeToBase(normSf, m.baseDir)}:${sfHash}`)
+    };
+
+    cObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
+        allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        allCompileCommands.push(o.compileCommand);
+        for (w in o.warnings) {
+          print_error(`warning: ${w}\n`);
+          allWarnings.push(w)
+        };
+        for (hp in o.headers) {
+          if (modHeaderSet.maybeInsert(hp)) modHeaders.push(hp)
+        };
+        modHashInputs.push(`c:${o.srcPath}:${o.objHash}`)
+      }
+    );
+
+    modResources = mutable Vector<String>[];
+    resObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.objPath)) {
+        allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        o.relPath.each(rel -> modResources.push(rel));
+        modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
+      }
+    );
+
+    modHash = BuildManifest.hashTaggedList(
+      `module:${m.name}`,
+      modHashInputs.toArray(),
+    );
+    moduleHashes.set(m.name, modHash);
+    modHeaders.sort();
+    modResources.sort();
+    moduleManifests.push(
+      BuildManifest.ModuleManifest(
+        m.name,
+        modHash,
+        m.deps,
+        modArtifacts.toArray(),
+        modHeaders.toArray(),
+        modResources.toArray(),
+      ),
+    )
+  };
+
+  for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
+
+  toolchainInfo = BuildManifest.ToolchainInfo(
+    prepared.options.skcVersion,
+    prepared.resCompiler,
+    prepared.ccVersion,
+    prepared.options.targetTriple,
+    prepared.toolchainHash,
+  );
+  manifest = BuildManifest.Manifest(
+    toolchainInfo,
+    moduleManifests.toArray(),
+    allWarnings.toArray(),
+  );
+
+  BuildResult(
+    skipModules.toArray(),
+    allPreambles.toArray(),
+    allObjects.toArray(),
+    allObjectHashes.toArray(),
+    allLinkArgs.toArray(),
+    manifest,
+    allCompileCommands.toArray(),
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  )
 }
 
 module end;

@@ -982,7 +982,7 @@ fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
   SKStore.removeNamedContext(prefix + "src");
   SKStore.removeNamedContext(prefix + "dst");
   SKStore.removeNamedContext(prefix + "legacy");
-  SKStore.removeNamedContext(prefix + "__manifest__");
+  SKStore.removeSystemContext(prefix);
 
   try {
     // 1. Open & run persistent ContextGraph #1 (with an extra `legacy` stage).
@@ -1018,6 +1018,11 @@ fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
     T.expectTrue(r1.stage("dst").executed);
     T.expectTrue(r1.stage("legacy").executed);
     T.expectTrue(SKStore.withNamedContext(prefix + "legacy", o -> o.isSome()));
+    // Topology lives in dedicated Contexts.system, never as a magic named slot.
+    T.expectTrue(SKStore.withSystemContext(prefix, o -> o.isSome()));
+    T.expectTrue(
+      SKStore.withNamedContext(prefix + "__manifest__", o -> o.isNone()),
+    );
     T.expectEq(
       g1.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
       18,
@@ -1061,8 +1066,8 @@ fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
     );
 
     // 3. Reopen #3 with changed `dst` builder (factor 7) AND `legacy` stage
-    //    removed from the topology => hot-reloads `dst`, skips `src`, and
-    //    automatically drops `legacy` from Contexts.named via the manifest!
+    //    removed from the whole-graph topology => hot-reloads `dst`, skips
+    //    `src`, and drops `legacy` from both Contexts.system and Contexts.named!
     g3 = SKStore.ContextGraph::create{
       durability => SKStore.Persistent(),
       slotPrefix => prefix,
@@ -1083,24 +1088,147 @@ fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
     T.expectFalse(r3.stage("src").executed);
     T.expectTrue(r3.stage("dst").executed);
     T.expectTrue(SKStore.withNamedContext(prefix + "legacy", o -> o.isNone()));
+    T.expectEq(g3.knownStages(), Array["dst", "src"]);
     T.expectEq(
       g3.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
       42,
     );
 
-    // 4. close() removes all owned named slots and the manifest.
+    // 4. close() removes all owned named slots and the system context.
     g3.close();
     T.expectTrue(SKStore.withNamedContext(prefix + "src", o -> o.isNone()));
     T.expectTrue(SKStore.withNamedContext(prefix + "dst", o -> o.isNone()));
-    T.expectTrue(
-      SKStore.withNamedContext(prefix + "__manifest__", o -> o.isNone()),
-    )
+    T.expectTrue(SKStore.withSystemContext(prefix, o -> o.isNone()))
   } catch {
   | exn ->
     SKStore.removeNamedContext(prefix + "src");
     SKStore.removeNamedContext(prefix + "dst");
     SKStore.removeNamedContext(prefix + "legacy");
-    SKStore.removeNamedContext(prefix + "__manifest__");
+    SKStore.removeSystemContext(prefix);
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphSystemContextPartialPreservationAndRemoveStage(): void {
+  prefix = "test_cg_sys_partial:";
+  inDir = SKStore.DirName::create("/cgsp/in/");
+  feedDir = SKStore.DirName::create("/cgsp/feed/");
+  mountDir = SKStore.DirName::create("/cgsp/m/");
+  outDir = SKStore.DirName::create("/cgsp/out/");
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  SKStore.removeNamedContext(prefix + "src");
+  SKStore.removeNamedContext(prefix + "dev");
+  SKStore.removeNamedContext(prefix + "rel");
+  SKStore.removeSystemContext(prefix);
+
+  try {
+    // 1. Partial run #1 builds `src -> dev`.
+    gDev = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gDev.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    gDev.addStage{
+      id => "dev",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(2, mountDir, feedDir, outDir),
+    };
+    rDev = gDev.run{targets => Some(Array["dev"])};
+    T.expectTrue(rDev.stage("src").executed);
+    T.expectTrue(rDev.stage("dev").executed);
+    T.expectEq(
+      gDev.read("dev", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      12,
+    );
+
+    // 2. Partial run #2 declares ONLY `src -> rel` (does NOT declare `dev`):
+    //    `src` skips in O(1), `rel` runs, AND `dev` stays preserved in both
+    //    Contexts.system and Contexts.named!
+    gRel = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gRel.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    gRel.addStage{
+      id => "rel",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(5, mountDir, feedDir, outDir),
+    };
+    rRel = gRel.run{targets => Some(Array["rel"])};
+    T.expectFalse(rRel.stage("src").executed);
+    T.expectTrue(rRel.stage("rel").executed);
+    T.expectTrue(SKStore.withNamedContext(prefix + "dev", o -> o.isSome()));
+    T.expectEq(gRel.knownStages(), Array["dev", "rel", "src"]);
+    T.expectEq(
+      gRel.read("rel", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+    );
+
+    // 3. Reactive validation rejects removing `src` while `dev`/`rel` depend on it.
+    gBad = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gBad.removeStage("src");
+    rejected = false;
+    try {
+      _ = gBad.run{targets => Some(Array[])}
+    } catch {
+    | _ -> !rejected = true
+    };
+    T.expectTrue(rejected);
+    // Failed validation left persisted Contexts.system and Contexts.named intact.
+    T.expectTrue(SKStore.withNamedContext(prefix + "src", o -> o.isSome()));
+    T.expectEq(gBad.knownStages(), Array["dev", "rel", "src"]);
+
+    // 4. Explicit removeStage("dev") succeeds cleanly while keeping `src` + `rel`.
+    gRem = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gRem.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    gRem.addStage{
+      id => "rel",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(5, mountDir, feedDir, outDir),
+    };
+    gRem.removeStage("dev");
+    rRem = gRem.run{targets => Some(Array["rel"])};
+    T.expectFalse(rRem.stage("src").executed);
+    T.expectFalse(rRem.stage("rel").executed);
+    T.expectTrue(SKStore.withNamedContext(prefix + "dev", o -> o.isNone()));
+    T.expectEq(gRem.knownStages(), Array["rel", "src"]);
+
+    gRem.close();
+    T.expectTrue(SKStore.withNamedContext(prefix + "src", o -> o.isNone()));
+    T.expectTrue(SKStore.withNamedContext(prefix + "rel", o -> o.isNone()));
+    T.expectTrue(SKStore.withSystemContext(prefix, o -> o.isNone()))
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(prefix + "src");
+    SKStore.removeNamedContext(prefix + "dev");
+    SKStore.removeNamedContext(prefix + "rel");
+    SKStore.removeSystemContext(prefix);
     throw exn
   }
 }
@@ -1377,6 +1505,140 @@ fun testContextGraphPersistentSessionIdentityAndMonotonicLineage(): void {
     SKStore.removeNamedContext(prefix + "wasm");
     SKStore.removeNamedContext(prefix + "down");
     SKStore.removeNamedContext(prefix + "__manifest__");
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphCloneInputWriterReopenAndRemoveReadd(): void {
+  prefix = "cg_test_clone_reopen/";
+  srcIn = SKStore.DirName::create("/cr/src/in/");
+  srcOut = SKStore.DirName::create("/cr/src/out/");
+  srcInHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, srcIn);
+  srcOutHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcOut,
+  );
+
+  makeGraph = () -> {
+    g = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g.addStageFun{
+      id => "src",
+      build => (gb, _ups) ~> {
+        d = gb.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          srcIn,
+          Array[(SKStore.IID(1), SKStore.IntFile(5))],
+        );
+        _ = gb.map(
+          d,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          srcOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+        )
+      },
+    };
+    g.addClonedStage{
+      id => "peer",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "src",
+        rebaseAfterCommonEdits => 0,
+      },
+    };
+    g
+  };
+
+  try {
+    // 1) Initial clone applies `inputs` writer on the cloned stage.
+    g1 = makeGraph();
+    r1 = g1.run{
+      inputs => Map[
+        "peer" => tx ~> tx.set(srcInHdl, SKStore.IID(1), SKStore.IntFile(7)),
+      ],
+    };
+    T.expectTrue(r1.stage("peer").cloned);
+    T.expectEq(
+      g1.read("peer", ctx -> srcOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      21,
+    );
+
+    // 2) Reopening in a brand-new ContextGraph instance (empty in-memory
+    //    `reconciledInSession`) must NOT force a re-clone when persisted state
+    //    already matches `ClonePolicy` and `sourceStage` lineage.
+    g2 = makeGraph();
+    r2 = g2.run{};
+    T.expectFalse(r2.stage("peer").cloned);
+    T.expectFalse(r2.stage("peer").rebased);
+    T.expectEq(
+      g2.read("peer", ctx -> srcOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      21,
+    );
+
+    // 3) Forced rebase also applies `inputs` writer.
+    g2.forceRebase("peer");
+    r3 = g2.run{
+      inputs => Map[
+        "peer" => tx ~> tx.set(srcInHdl, SKStore.IID(1), SKStore.IntFile(9)),
+      ],
+    };
+    T.expectTrue(r3.stage("peer").rebased);
+    T.expectEq(
+      g2.read("peer", ctx -> srcOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      27,
+    );
+
+    // 4) On a fresh graph builder, removeStage("peer") followed by
+    //    re-registering "peer" before run() keeps "peer" intact in System
+    //    Context and named slots.
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStageFun{
+      id => "src",
+      build => (gb, _ups) ~> {
+        d = gb.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          srcIn,
+          Array[(SKStore.IID(1), SKStore.IntFile(5))],
+        );
+        _ = gb.map(
+          d,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          srcOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+        )
+      },
+    };
+    g3.removeStage("peer");
+    g3.addClonedStage{
+      id => "peer",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "src",
+        rebaseAfterCommonEdits => 0,
+      },
+    };
+    _ = g3.run{};
+    T.expectTrue(g3.knownStages().contains("peer"));
+    T.expectEq(
+      g3.read("peer", ctx -> srcOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      27,
+    );
+
+    g3.close()
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(prefix + "src");
+    SKStore.removeNamedContext(prefix + "peer");
+    SKStore.removeSystemContext(prefix);
     throw exn
   }
 }
