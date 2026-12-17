@@ -38,6 +38,33 @@ base class MaybeBox<+T> {
 const KOne: Int = 1;
 const KTwo: Int = 2;
 
+base class Err extends Exception {
+  children =
+  | ErrA(code: Int)
+  | ErrB(code: Int)
+}
+
+base class AlgNode {
+  children =
+  | AlgA()
+  | AlgB()
+  | AlgC()
+
+  fun tag(): Int
+  | PMQMod.(AlgA() | AlgB()) -> 1
+  | AlgC() -> 2
+}
+
+module end;
+
+module PMQShadow;
+
+base class Item {
+  children =
+  | Some(v: Int)
+  | WrapOpt(opt: .Option<Int>)
+}
+
 module end;
 
 module Runtime_PatternMatchModuleQualified;
@@ -94,6 +121,44 @@ fun testConsts(n: Int): String {
   }
 }
 
+fun testNestedRestore(p: (PMQMod.Node, PMQMod.Node)): Int {
+  p match {
+  | PMQMod.(Wrap(PMQInner.(X(n) | Y(n))), A(m)) -> n + m
+  | _ -> -1
+  }
+}
+
+fun testGlobalEscape(item: PMQShadow.Item): Int {
+  item match {
+  | PMQShadow.(Some(v)) -> v
+  | PMQShadow.(WrapOpt(.Some(v))) -> v + 100
+  | PMQShadow.(WrapOpt(.None())) -> -1
+  }
+}
+
+fun testCatch(which: Int): Int {
+  try {
+    if (which == 0) throw PMQMod.ErrA(11) else throw PMQMod.ErrB(22)
+  } catch {
+  | PMQMod.(ErrA(c) | ErrB(c)) -> c
+  | _ -> -1
+  }
+}
+
+fun testGuardScope(x: PMQMod.Node): Int {
+  x match {
+  | PMQMod.(A(v) | B(v)) if (v == KOne) -> v
+  | PMQMod.(A(v) | B(v)) -> -v
+  | _ -> 0
+  }
+}
+
+class AliasChecker() {
+  fun check(x: PMQMod.Node): Bool {
+    x is M.(A _ | B _)
+  }
+}
+
 @exptest
 fun main(): void {
   print_string(
@@ -123,7 +188,17 @@ fun main(): void {
       PMQMod.NoBox(),
     )} ${testConsts(1)} ${testConsts(2)} ${testConsts(99)} ${testConsts(
       7,
-    )} ${testConsts(0)}`,
+    )} ${testConsts(0)} ${testNestedRestore(
+      (PMQMod.Wrap(PMQInner.X(10)), PMQMod.A(5)),
+    )} ${testGlobalEscape(PMQShadow.Some(4))} ${testGlobalEscape(
+      PMQShadow.WrapOpt(Some(4)),
+    )} ${testCatch(0)} ${testCatch(1)} ${testGuardScope(
+      PMQMod.A(99),
+    )} ${testGuardScope(
+      PMQMod.A(1),
+    )} ${PMQMod.AlgA().tag()} ${PMQMod.AlgC().tag()} ${AliasChecker().check(
+      PMQMod.B(0),
+    )}`,
   )
 }
 
