@@ -414,10 +414,11 @@ JOBS: dict[str, dict[str, Any]] = {
             "bin/ci_tree_sitter.sh",
             f"mkdir -p {shlex.quote(str(Path(TREE_SITTER_CRATE_ARCHIVE).parent))}",
             (
-                f"tar -czf {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)} "
+                "tar -cf - "
                 "--exclude=skiplang/tree-sitter-skip/node_modules "
                 "--exclude=skiplang/tree-sitter-skip/target "
-                "skiplang/tree-sitter-skip bin/ci_tree_sitter.sh"
+                "skiplang/tree-sitter-skip bin/ci_tree_sitter.sh "
+                f"| gzip -1 > {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)}"
             ),
         ],
     },
@@ -883,7 +884,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(WORKSPACE_PATHS)
         cmds.append(
-            f"tar -czf {shlex.quote(WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
+            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(WORKSPACE_ARCHIVE)}"
         )
     if job.get("produces_aux_workspace"):
         archive_parent = str(Path(COMPILER_AUX_WORKSPACE_ARCHIVE).parent)
@@ -891,7 +892,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(COMPILER_AUX_WORKSPACE_PATHS)
         cmds.append(
-            f"tar -czf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
+            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}"
         )
     if job.get("produces_stage0_workspace"):
         archive_parent = str(Path(STAGE0_WORKSPACE_ARCHIVE).parent)
@@ -899,7 +900,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(STAGE0_WORKSPACE_PATHS)
         cmds.append(
-            f"tar -czf {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
+            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}"
         )
 
     return _base_step(
