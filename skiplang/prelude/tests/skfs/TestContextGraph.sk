@@ -5446,4 +5446,128 @@ fun testContextGraphWrapUpdateInterceptsLiveContextErrors(): void {
   T.expectEq(caught, "rendered:raw:src.sk:boom")
 }
 
+@test
+fun testContextGraphConcurrentCasRetry(): void {
+  // Simulate a concurrent persistent commit modifying the same ContextGraph
+  // stage slot between `run()` pinning `Contexts` and its CAS commit:
+  // `run()` must automatically re-pin and retry instead of crashing.
+  baseCtx = SKStore.Context::create{};
+  SKStore.gContextInit(baseCtx);
+
+  inDirName = SKStore.DirName::create("/cg_cas_in/");
+  inHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDirName,
+  );
+
+  g = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(""),
+    slotPrefix => "cg_cas_retry:",
+  };
+  g.addStageFun{
+    id => "s",
+    build => (gc, _) ~> {
+      _ = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inDirName)
+    },
+  };
+  _ = g.run{
+    inputs => Map[
+      "s" => tx ~> {
+        inHdl.writeArray(
+          tx.unsafeContext(),
+          SKStore.IID(1),
+          Array[SKStore.IntFile(10)],
+        )
+      },
+    ],
+  };
+
+  tmpDir = FileSystem.mkdtemp(
+    Path.join(Environ.temp_dir(), "cg_cas_retry_"),
+  ).fromSuccess();
+  logPath = Path.join(tmpDir, "commit.log");
+  attemptPath = Path.join(tmpDir, "attempts.log");
+  try {
+    res = g.run{
+      inputs => Map[
+        "s" => tx ~> {
+          prevAttempts = if (FileSystem.exists(attemptPath)) {
+            FileSystem.readTextFile(attemptPath).trim().toInt()
+          } else {
+            0
+          };
+          attemptNum = prevAttempts + 1;
+          FileSystem.writeTextFile(attemptPath, attemptNum.toString());
+          if (attemptNum == 1) {
+            // Commit a concurrent update to the same named slot while `g.run`
+            // holds its pinned snapshot so the first CAS attempt fails.
+            other = SKStore.ContextGraph::create{
+              durability => SKStore.Persistent(""),
+              slotPrefix => "cg_cas_retry:",
+            };
+            other.addStageFun{
+              id => "s",
+              build => (gc, _) ~> {
+                _ = gc.input(
+                  SKStore.IID::keyType,
+                  SKStore.IntFile::type,
+                  inDirName,
+                )
+              },
+            };
+            _ = other.run{
+              inputs => Map[
+                "s" => otx ~> {
+                  inHdl.writeArray(
+                    otx.unsafeContext(),
+                    SKStore.IID(2),
+                    Array[SKStore.IntFile(20)],
+                  )
+                },
+              ],
+            }
+          };
+          inHdl.writeArray(
+            tx.unsafeContext(),
+            SKStore.IID(3),
+            Array[SKStore.IntFile(30)],
+          );
+          tx.onCommit(() ~> {
+            prev = if (FileSystem.exists(logPath)) {
+              FileSystem.readTextFile(logPath)
+            } else {
+              ""
+            };
+            FileSystem.writeTextFile(logPath, `${prev}${attemptNum},`)
+          })
+        },
+      ],
+    };
+    T.expectTrue(res.stage("s").executed);
+    T.expectEq(FileSystem.readTextFile(attemptPath).trim(), "2");
+    // `onCommit` must run only once (on the winning CAS attempt, attempt #2).
+    T.expectEq(FileSystem.readTextFile(logPath), "2,");
+    // Both the concurrent writer's key (2) and the retried writer's key (3)
+    // must be present in the committed snapshot.
+    T.expectEq(
+      g.read("s", ctx -> inHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      10,
+    );
+    T.expectEq(
+      g.read("s", ctx -> inHdl.unsafeGet(ctx, SKStore.IID(2)).value),
+      20,
+    );
+    T.expectEq(
+      g.read("s", ctx -> inHdl.unsafeGet(ctx, SKStore.IID(3)).value),
+      30,
+    );
+    g.close()
+  } finally {
+    if (FileSystem.exists(logPath)) _ = FileSystem.removeFile(logPath);
+    if (FileSystem.exists(attemptPath)) _ = FileSystem.removeFile(attemptPath);
+    if (FileSystem.exists(tmpDir)) _ = FileSystem.removeDir(tmpDir)
+  }
+}
+
 module end;

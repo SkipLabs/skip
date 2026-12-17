@@ -1587,30 +1587,48 @@ mutable class ContextGraph private {
 
     // 1. Pin a single global `Contexts` root for the entire run so the System
     //    Context and every stage snapshot are read consistently and stay pinned
-    //    across `parallelMapRun` until after the CAS commit in Step 4.
-    pinnedContexts: ?Contexts = if (
-      this.durability.isPersistent() &&
-      gHasContext()
-    ) {
-      Some(gUnsafeContextsGet())
-    } else {
-      None()
-    };
-    try {
-      res = this.runWithPinnedContexts(
-        pinnedContexts,
+    //    across `parallelMapRun` until after the CAS commit in Step 4. On a
+    //    concurrent persistent commit conflict, re-pin the latest root and
+    //    retry up to `kMaxCasAttempts` times before failing.
+    if (!this.durability.isPersistent()) {
+      return this.runWithPinnedContexts(
+        None(),
         requested,
         inputs,
         workers,
         effectivePrune,
-      );
-      pinnedContexts.each(c -> gUnsafeFree(c));
-      res
-    } catch {
-    | exn ->
-      pinnedContexts.each(c -> gUnsafeFree(c));
-      throw exn
-    }
+      ).fromSome("In-memory ContextGraph run cannot conflict")
+    };
+    maxAttempts = 16;
+    for (_attempt in Range(0, maxAttempts)) {
+      pinnedContexts: ?Contexts = if (gHasContext()) {
+        Some(gUnsafeContextsGet())
+      } else {
+        None()
+      };
+      resOpt = try {
+        r = this.runWithPinnedContexts(
+          pinnedContexts,
+          requested,
+          inputs,
+          workers,
+          effectivePrune,
+        );
+        pinnedContexts.each(c -> gUnsafeFree(c));
+        r
+      } catch {
+      | exn ->
+        pinnedContexts.each(c -> gUnsafeFree(c));
+        throw exn
+      };
+      resOpt match {
+      | Some(res) -> return res
+      | None() -> void
+      }
+    };
+    invariant_violation(
+      `ContextGraph concurrent commit conflict persisted after ${maxAttempts} attempts`,
+    )
   }
 
   private mutable fun runWithPinnedContexts(
@@ -1619,7 +1637,7 @@ mutable class ContextGraph private {
     inputs: readonly Map<String, mutable TxContext ~> void>,
     workers: Int,
     pruneOmitted: Bool,
-  ): ContextGraphRunResult {
+  ): ?ContextGraphRunResult {
     memStrategy = this.durability.defaultMemoryStrategy();
 
     // 1a. Load (or create) the reactive System Context from `Contexts.system`.
@@ -2203,7 +2221,7 @@ mutable class ContextGraph private {
           Array[this.slotPrefix],
           sysEntries,
         );
-        invariant(committed, "ContextGraph concurrent commit conflict detected")
+        if (!committed) return None()
       }
     } else {
       for ((id, ctx) in dirtyCommits) {
@@ -2239,7 +2257,7 @@ mutable class ContextGraph private {
     this.!pendingRemovals = SortedSet[];
 
     for (cb in allOnCommit) cb();
-    ContextGraphRunResult(statsOut.chill())
+    Some(ContextGraphRunResult(statsOut.chill()))
   }
 
   // Removes all stage snapshots (from `Contexts.named`) and the reactive System
