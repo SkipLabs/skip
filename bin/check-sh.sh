@@ -88,6 +88,10 @@ run_bk_cache_selftest() {
   bin/ci_bk_cache.sh --selftest
 }
 
+run_stage1_deps_cache_selftest() {
+  bin/ci_stage1_deps_cache.sh --selftest
+}
+
 run_ci_check_semi_linear_selftest() {
   bin/ci_check_semi_linear.sh --selftest
 }
@@ -113,6 +117,7 @@ CHECK_NAMES=(
   ".buildkite/test_bump_bootstrap.py"
   ".buildkite/test_docker_publish.py"
   "bin/ci_bk_cache.sh --selftest"
+  "bin/ci_stage1_deps_cache.sh --selftest"
   "bin/ci_check_semi_linear.sh --selftest"
   "bin/check-c.sh --selftest"
   "skiplang/compiler/tools/test_prebatch_invalid_tests.py"
@@ -130,6 +135,7 @@ CHECK_FUNCS=(
   run_buildkite_test_bump_bootstrap
   run_buildkite_test_docker_publish
   run_bk_cache_selftest
+  run_stage1_deps_cache_selftest
   run_ci_check_semi_linear_selftest
   run_check_c_selftest
   run_compiler_test_prebatch
