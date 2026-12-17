@@ -25,15 +25,16 @@ base class FileKind uses Orderable {
   | FKUnknown()
 }
 
-// Layout must match sk_file_stat_t in runtime64_specific.cpp.
+// Layout must match sk_file_stat_ex_t in runtime64_specific.cpp.
 // mode is the full st_mode (file type + permissions).
-// Could be extended with: dev, ino, nlink, uid, gid, rdev, blksize, blocks.
 mutable class FileStat(
   mutable mode: Int,
   mutable size: Int,
   mutable mtime: Int,
   mutable atime: Int,
   mutable ctime: Int,
+  mutable dev: Int = 0,
+  mutable ino: Int = 0,
 ) {
   // Extract file type from mode.
   fun kind(): FileKind {
@@ -84,7 +85,8 @@ untracked native fun appendTextFile(filename: String, contents: String): void;
 @no_alloc
 untracked native fun exists(filename: String): Bool;
 
-fun isDirectory(filename: String): Bool {
+@allow_tracked_call
+untracked fun isDirectory(filename: String): Bool {
   is_directory(filename);
 }
 
@@ -149,18 +151,241 @@ fun readFilesRecursive(
   result.chill();
 }
 
-fun stat(path: String): ?FileStat {
-  result = mutable FileStat(0, 0, 0, 0, 0);
-  rc = fillStat(result, path);
+@allow_tracked_call
+untracked fun stat(path: String): ?FileStat {
+  result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
+  rc = fillStatEx(result, path);
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
 @allow_tracked_call
-@cpp_extern("SKIP_file_stat")
+untracked fun lstat(path: String): ?FileStat {
+  result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
+  rc = fillLstatEx(result, path);
+  if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
+}
+
+@allow_tracked_call
+untracked fun fstat(fd: Int): ?FileStat {
+  result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
+  rc = fillFstatEx(result, fd);
+  if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
+}
+
+private mutable class DirHandleOut(mutable handle: Int = 0)
+
+@allow_tracked_call
+untracked fun tryReadDirectory(
+  dirname: String,
+): Result<Array<String>, IO.Error> {
+  out = mutable DirHandleOut(0);
+  rc = tryOpendir(out, dirname);
+  if (rc != 0) {
+    return Failure(IO.Error(-rc))
+  };
+  dh = out.handle;
+  res = mutable Vector[];
+  try {
+    loop {
+      fn = readdir(dh);
+      if (fn == "") {
+        break void
+      } else if (fn == "." || fn == "..") {
+        continue
+      };
+      res.push(fn)
+    };
+  } catch {
+  | exn ->
+    closedir(dh);
+    throw exn
+  };
+  closedir(dh);
+  Success(res.toArray().sorted())
+}
+
+@allow_tracked_call
+untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
+  Posix.mkdir(path, mode)
+}
+
+@allow_tracked_call
+untracked fun mkdirAll(
+  path: String,
+  mode: Int = 0o777,
+): Result<void, IO.Error> {
+  if (path == "") {
+    return Posix.mkdir("", mode)
+  };
+  normalized = Path.normalize(path);
+  if (normalized == "" || isDirectory(normalized)) {
+    return Success(void)
+  };
+  missing = mutable Vector<String>[];
+  cur = normalized;
+  while (cur != "" && !isDirectory(cur)) {
+    missing.push(cur);
+    if (Path.isRoot(cur)) break void;
+    parent = Path.dirname(cur);
+    if (parent == cur) break void;
+    !cur = parent;
+  };
+  i = missing.size() - 1;
+  while (i >= 0) {
+    dir = missing[i];
+    Posix.mkdir(dir, mode) match {
+    | Success _ -> void
+    | Failure(err) ->
+      if (!isDirectory(dir)) {
+        return Failure(err)
+      }
+    };
+    !i = i - 1;
+  };
+  Success(void)
+}
+
+@allow_tracked_call
+untracked fun rename{from: String, to: String}: Result<void, IO.Error> {
+  Posix.rename{from, to}
+}
+
+@allow_tracked_call
+untracked fun removeFile(path: String): Result<void, IO.Error> {
+  Posix.unlink(path)
+}
+
+@allow_tracked_call
+untracked fun removeDir(path: String): Result<void, IO.Error> {
+  Posix.rmdir(path)
+}
+
+@allow_tracked_call
+untracked fun removeDirAll(path: String): Result<void, IO.Error> {
+  // Trim trailing slashes (preserving "/") before lstat so a symlink to a
+  // directory passed as "link/" is unlinked rather than dereferenced.
+  clean = Path.trimTrailingSeparators(path);
+  lstat(clean) match {
+  | None() -> Posix.unlink(clean)
+  | Some(st) ->
+    st.kind() match {
+    | FKDirectory() ->
+      entries = tryReadDirectory(clean)?;
+      for (entry in entries) {
+        child = if (clean == "/") `/${entry}` else `${clean}/${entry}`;
+        removeDirAll(child)?;
+      };
+      Posix.rmdir(clean)
+    | FKRegular()
+    | FKSymlink()
+    | FKCharDevice()
+    | FKBlockDevice()
+    | FKFifo()
+    | FKSocket()
+    | FKUnknown() ->
+      Posix.unlink(clean)
+    }
+  }
+}
+
+@allow_tracked_call
+untracked fun mkdtemp(prefix: String = "skip-"): Result<String, IO.Error> {
+  template = if (prefix.contains("/")) {
+    `${prefix}XXXXXX`
+  } else {
+    tmp = Environ.temp_dir();
+    baseDir = if (tmp == "") "/tmp" else tmp;
+    Path.join(baseDir, `${prefix}XXXXXX`)
+  };
+  Posix.tryMkdtemp(template)
+}
+
+@allow_tracked_call
+untracked fun tryReadTextFile(path: String): Result<String, IO.Error> {
+  file = IO.File::tryOpen(path, IO.OpenOptions{read => true})?;
+  try {
+    res = file.read_to_string();
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
+}
+
+@allow_tracked_call
+untracked fun tryWriteTextFile(
+  path: String,
+  contents: String,
+): Result<void, IO.Error> {
+  file = IO.File::tryOpen(
+    path,
+    IO.OpenOptions{
+      write => true,
+      create => true,
+      truncate => true,
+      mode => 0o644,
+    },
+  )?;
+  try {
+    res = file.write_all(contents.bytes());
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
+}
+
+@allow_tracked_call
+untracked fun tryAppendTextFile(
+  path: String,
+  contents: String,
+): Result<void, IO.Error> {
+  file = IO.File::tryOpen(
+    path,
+    IO.OpenOptions{
+      write => true,
+      create => true,
+      append => true,
+      mode => 0o644,
+    },
+  )?;
+  try {
+    res = file.write_all(contents.bytes());
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_file_stat_ex")
 @no_alloc
-private untracked native fun fillStat(
+private untracked native fun fillStatEx(
   result: mutable FileStat,
   path: String,
+): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_file_lstat_ex")
+@no_alloc
+private untracked native fun fillLstatEx(
+  result: mutable FileStat,
+  path: String,
+): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_file_fstat_ex")
+@no_alloc
+private untracked native fun fillFstatEx(
+  result: mutable FileStat,
+  fd: Int,
 ): Int;
 
 // TODO: Rename the C++ entrypoints and merge these into the
@@ -184,6 +409,14 @@ private untracked native fun is_directory(filename: String): Bool;
 @cpp_extern("SKIP_opendir")
 @no_alloc
 private untracked native fun opendir(dirname: String): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_try_opendir")
+@no_alloc
+private untracked native fun tryOpendir(
+  handleOut: mutable DirHandleOut,
+  dirname: String,
+): Int;
 
 @allow_tracked_call
 @cpp_extern("SKIP_readdir")
