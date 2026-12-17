@@ -1335,6 +1335,16 @@ FAKENH
         "null|pr edit 155 --add-label merge-queue" \
         "$(main_broken_json)|$(cat "$mb_calls" 2>/dev/null || true)"
 
+    # TUI main-broken banner, blocked-main row, and C keybinding
+    local td_mb_out c_rc
+    td_mb_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-17T14:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","main_broken":{"fix_pr":160,"scope":"sql/","reason":"skdb build broken on main"},"decision":{"action":"idle"},"dash":[{"number":162,"bucket":"blocked-main","est":300,"mss":"BEHIND","hasAuto":true,"hasLabel":false,"title":"sql feature"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders MAIN CI BROKEN banner and blocked-main row with wait #160" "1/1" \
+        "$(grep -c 'MAIN CI BROKEN (scope=sql/ · fix PR #160 · C:clear): skdb build broken on main' <<<"$td_mb_out")/$(grep -c '#162.*blocked-main.*wait #160' <<<"$td_mb_out")"
+    set_main_broken "160" "*" "broken main" "" "aaa111"
+    c_rc=0; tui_dispatch_key "C" || c_rc=$?
+    check "tui_dispatch_key C: clears main-broken gate" "0/null/1" \
+        "$c_rc/$(main_broken_json)/$(grep -c 'Cleared main-broken gate' <<<"$UI_MSG")"
+
     STATE_DIR=$saved_sd_mb
     LOG_FILE=$saved_lf_mb
     rm -rf "$mb_dir"

@@ -1892,10 +1892,14 @@ cmd_board() {
     d=$(board_data)
     echo "merge-bot board — $(jq -r '.now // ""' <<<"$d")  repo=$(jq -r '.repo // "?"' <<<"$d")"
     echo "bot: $(jq -r '.alive // "?"' <<<"$d")   state-dir: $(jq -r .state_dir <<<"$d")"
-    local cur
+    local cur mb_line
     cur=$(jq -r '.current_action // ""' <<<"$d")
     if [ -n "$cur" ]; then
         echo "current: $cur"
+    fi
+    mb_line=$(jq -r 'if .main_broken != null then "MAIN CI BROKEN (scope=\(.main_broken.scope // "*")\(if .main_broken.fix_pr != null then ", waiting for fix PR #\(.main_broken.fix_pr)" else "" end)): \(.main_broken.reason // "")" else "" end' <<<"$d")
+    if [ -n "$mb_line" ]; then
+        echo "gate: $mb_line"
     fi
     echo "next: $(jq -c .decision <<<"$d")"
     if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 1 ]; then
@@ -1911,6 +1915,7 @@ cmd_board() {
         jq -r '(.dash // [])[] |
             "  #\(.number)  \(.bucket)\t" +
             (if .bucket == "ignored-red" or .bucket == "fix-red" then "failed: \(.failed | join(","))"
+             elif .bucket == "blocked-main" then "main CI broken"
              elif .bucket == "stacked" then (.stackedReason // "stacked")
              elif .bucket == "ci-running" then
                (if (.checksKind // "") == "jobs" then "\(.checksDone)/\(.checksTotal) jobs (est=\(.est)s)"
@@ -2374,6 +2379,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         daemon_line="${daemon_line}${today_str}"
         tui_push_wrapped "${C_RED}${C_BOLD}" "$daemon_line" "$cw" "  "
     fi
+    local mb_active mb_fpr mb_scope mb_reason mb_banner
+    mb_active=$(jq -r 'if .main_broken != null then "1" else "0" end' <<<"$d")
+    if [ "$mb_active" = "1" ]; then
+        mb_fpr=$(jq -r '.main_broken.fix_pr // ""' <<<"$d")
+        mb_scope=$(jq -r '.main_broken.scope // "*"' <<<"$d")
+        mb_reason=$(jq -r '.main_broken.reason // "main CI broken"' <<<"$d")
+        if [ -n "$mb_fpr" ]; then
+            mb_banner="⚠ MAIN CI BROKEN (scope=${mb_scope} · fix PR #${mb_fpr} · C:clear): ${mb_reason}"
+        else
+            mb_banner="⚠ MAIN CI BROKEN (scope=${mb_scope} · C:clear): ${mb_reason}"
+        fi
+        tui_push_wrapped "${C_RED}${C_BOLD}" "$mb_banner" "$cw" "  "
+    fi
     # next action line (phase-aware when a PR is actively in progress; otherwise scheduler decision)
     local act_pr="" act_phase=""
     if [[ "$alive_str" == RUNNING* ]]; then
@@ -2501,6 +2519,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "  Bot & Queue:"
             "    s            Start or stop the background merge-bot daemon"
             "    p            Pause or resume daemon gracefully (finishes current PR)"
+            "    C            Clear main-broken CI gate and re-queue held PRs"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
             "    D            Inspect & review/nudge open Dependabot PRs"
@@ -2528,6 +2547,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    rebase       Green + behind/conflicting — picked fastest expected CI first"
             "    fix-red      Red CI + '${QUEUE_LABEL}' — bot will rebase and/or fix/retry CI"
             "    stacked      Deferred until parent PR merges (non-main base or Stacked on #N)"
+            "    blocked-main Held while main CI is broken (auto-resumes when fix PR merges; C:clear)"
             "    ignored-red  Red CI (auto-merge only) — skipped until fixed, '${QUEUE_LABEL}' added, or R / U"
         )
         for line in "${hlines[@]}"; do
@@ -2815,6 +2835,12 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     else
                         det="red"
                     fi
+                elif [ "$bucket" = "blocked-main" ]; then
+                    if [ -n "${mb_fpr:-}" ]; then
+                        det="wait #$mb_fpr"
+                    else
+                        det="main broken"
+                    fi
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
@@ -2855,6 +2881,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     fix-red) col="${C_RED}${C_BOLD}" ;;
                     ci-running) col="$C_BLUE" ;;
                     stacked) col="$C_CYAN" ;;
+                    blocked-main) col="$C_YELLOW" ;;
                     ignored-red) col="$C_RED" ;;
                 esac
                 if [ "$idx" -eq "$UI_SEL_IDX" ]; then
@@ -2867,6 +2894,12 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                         det="red: $failed_s"
                     else
                         det="red"
+                    fi
+                elif [ "$bucket" = "blocked-main" ]; then
+                    if [ -n "${mb_fpr:-}" ]; then
+                        det="wait #$mb_fpr"
+                    else
+                        det="main broken"
                     fi
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
@@ -3381,6 +3414,15 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             ;;
         U)
             ui_run_bg --allow-running "retry-red --include-unautod" retry-red --include-unautod || true
+            return 0
+            ;;
+        C)
+            if [ "$(main_broken_json)" = "null" ]; then
+                UI_MSG="No main-broken gate active"
+                return 3
+            fi
+            clear_main_broken --requeue >>"$LOG_FILE" 2>&1 || true
+            UI_MSG="✓ Cleared main-broken gate (held PRs re-queued)"
             return 0
             ;;
         *) return 0 ;;
