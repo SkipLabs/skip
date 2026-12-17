@@ -79,9 +79,13 @@ class ContextGraphPipelineTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def run_skc(self, args, expect_ok=True):
+    def run_skc(self, args, expect_ok=True, extra_env=None):
         env = dict(os.environ)
+        env.pop("SKC_FORCE_REBASE", None)
+        env.pop("SKC_REBASE_AFTER", None)
         env["SKC_CG_TRACE"] = "1"
+        if extra_env:
+            env.update(extra_env)
         res = subprocess.run(
             [self.compiler, *args],
             capture_output=True,
@@ -607,6 +611,205 @@ symbol = "res_msg_bin"
         self.assertEqual(
             subprocess.check_output([out_bin], text=True).strip(), "hello"
         )
+
+    def test_multi_target_host_and_wasm32_clone_policy_and_rebase(self):
+        prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
+        std_srcs = sorted(str(p) for p in (prelude_dir / "src").rglob("*.sk"))
+        shared = self.write(
+            "shared.sk",
+            "module Shared;\nfun base(): Int { 10 }\nmodule end;\n",
+        )
+        host_only = self.write(
+            "target_host.sk",
+            "module Target;\nfun tag(): String { \"target-host-tag\" }\nmodule end;\n",
+        )
+        wasm_only = self.write(
+            "target_wasm.sk",
+            "module Target;\nfun tag(): String { \"target-wasm32-tag\" }\nmodule end;\n",
+        )
+        app = self.write(
+            "app.sk",
+            "fun main(): void { print_string(`${Target.tag()}:${Shared.base()}`) }\n",
+        )
+        plan_host = self.write(
+            "plan_host.toml",
+            f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble64.ll"))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = {json.dumps([str(shared), str(host_only), str(app)])}
+""",
+        )
+        plan_wasm = self.write(
+            "plan_wasm.toml",
+            f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble32.ll"))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
+""",
+        )
+        out_host_ll = self.root / "target" / "app_host.ll"
+        out_wasm_ll = self.root / "target" / "app_wasm.ll"
+
+        host_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan_host),
+            "--export-function-as",
+            "main=skip_main",
+            "-O0",
+            "--no-inline",
+            "--emit=llvm-ir",
+            "-o",
+            str(out_host_ll),
+        ]
+        wasm_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan_wasm),
+            "--target=wasm32-unknown-unknown",
+            "--export-function-as",
+            "main=skip_main",
+            "-O0",
+            "--no-inline",
+            "--emit=llvm-ir",
+            "-o",
+            str(out_wasm_ll),
+        ]
+        rebase_env = {"SKC_REBASE_AFTER": "2"}
+
+        # 1. Cold host build creates primary `frontend/<host>`.
+        r1 = self.run_skc(host_args, extra_env=rebase_env)
+        st1 = parse_cg_trace(r1.stderr)
+        fe1 = find_stage(st1, "frontend/")
+        self.assertTrue(fe1["executed"])
+        self.assertFalse(fe1["cloned"])
+        self.assertTrue(out_host_ll.exists())
+
+        # 2. First wasm32 build into the SAME state.db clones `frontend/<host>`
+        #    in O(1) via ClonePolicy and applies only the wasm32 target delta.
+        r2 = self.run_skc(wasm_args, extra_env=rebase_env)
+        st2 = parse_cg_trace(r2.stderr)
+        fe2 = find_stage(st2, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe2["executed"])
+        self.assertTrue(fe2["cloned"])
+        self.assertFalse(fe2["rebased"])
+        self.assertTrue(out_wasm_ll.exists())
+        wasm_ir2 = out_wasm_ll.read_text()
+        self.assertIn("wasm32-unknown-unknown", wasm_ir2)
+        self.assertIn("target-wasm32-tag", wasm_ir2)
+        self.assertNotIn("target-host-tag", wasm_ir2)
+
+        # 3. Exact no-op wasm32 rerun hits O(1) cut-off (zero re-clone!).
+        r3 = self.run_skc(wasm_args, extra_env=rebase_env)
+        st3 = parse_cg_trace(r3.stderr)
+        fe3 = find_stage(st3, "frontend/wasm32-unknown-unknown")
+        self.assertFalse(fe3["executed"])
+        self.assertFalse(fe3["cloned"])
+        self.assertFalse(fe3["rebased"])
+        self.assertFalse(find_stage(st3, "backend/")["executed"])
+        self.assertFalse(find_stage(st3, "link/")["executed"])
+
+        # 3b. Case-insensitive falsy SKC_FORCE_REBASE must NOT trigger rebase.
+        r3b = self.run_skc(
+            wasm_args,
+            extra_env={"SKC_REBASE_AFTER": "2", "SKC_FORCE_REBASE": " FALSE "},
+        )
+        st3b = parse_cg_trace(r3b.stderr)
+        fe3b = find_stage(st3b, "frontend/wasm32-unknown-unknown")
+        self.assertFalse(fe3b["cloned"])
+        self.assertFalse(fe3b["rebased"])
+        self.assertFalse(find_stage(st3b, "backend/")["executed"])
+        self.assertFalse(find_stage(st3b, "link/")["executed"])
+
+        # 4. Exact no-op host rerun stays primary (no cycle, O(1) cut-off).
+        r4 = self.run_skc(host_args, extra_env=rebase_env)
+        st4 = parse_cg_trace(r4.stderr)
+        fe4 = find_stage(st4, "frontend/")
+        self.assertFalse(fe4["executed"])
+        self.assertFalse(fe4["cloned"])
+        self.assertFalse(fe4["rebased"])
+        self.assertFalse(find_stage(st4, "backend/")["executed"])
+        self.assertFalse(find_stage(st4, "link/")["executed"])
+
+        # 5. Two shared edits compiled on host advance primary editCount by 2.
+        for val in (20, 30):
+            self.write(
+                "shared.sk",
+                f"module Shared;\nfun base(): Int {{ {val} }}\nmodule end;\n",
+            )
+            rh = self.run_skc(host_args, extra_env=rebase_env)
+            sth = parse_cg_trace(rh.stderr)
+            self.assertTrue(find_stage(sth, "frontend/")["executed"])
+
+        # 6. Next wasm32 build hits anti-divergence threshold (2) -> auto-rebases!
+        r6 = self.run_skc(wasm_args, extra_env=rebase_env)
+        st6 = parse_cg_trace(r6.stderr)
+        fe6 = find_stage(st6, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe6["executed"])
+        self.assertFalse(fe6["cloned"])
+        self.assertTrue(fe6["rebased"])
+        wasm_ir6 = out_wasm_ll.read_text()
+        self.assertIn("target-wasm32-tag", wasm_ir6)
+        self.assertNotIn("target-host-tag", wasm_ir6)
+        shared_base_fn = re.search(
+            r"define[^\n]*Shared\.base[^\n]*\n.*?\n\}", wasm_ir6, re.S
+        )
+        self.assertIsNotNone(shared_base_fn)
+        self.assertRegex(shared_base_fn.group(0), r"\bi64 30\b")
+        self.assertNotRegex(shared_base_fn.group(0), r"\bi64 10\b")
+
+        # 7. Explicit SKC_FORCE_REBASE=1 forces rebase on demand.
+        r7 = self.run_skc(
+            wasm_args,
+            extra_env={"SKC_REBASE_AFTER": "2", "SKC_FORCE_REBASE": "1"},
+        )
+        st7 = parse_cg_trace(r7.stderr)
+        fe7 = find_stage(st7, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe7["executed"])
+        self.assertTrue(fe7["rebased"])
+
+        # 8. `--allow-module-private-access` isolates into its own `frontend/mpa`
+        #    PeerCloneGroup (becomes primary, does NOT clone non-mpa peer), and
+        #    invalid SKC_REBASE_AFTER warns and falls back cleanly.
+        out_wasm_mpa_ll = self.root / "target" / "app_wasm_mpa.ll"
+        r8 = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan_wasm),
+                "--target=wasm32-unknown-unknown",
+                "--export-function-as",
+                "main=skip_main",
+                "--allow-module-private-access",
+                "-O0",
+                "--no-inline",
+                "--emit=llvm-ir",
+                "-o",
+                str(out_wasm_mpa_ll),
+            ],
+            extra_env={"SKC_REBASE_AFTER": "-1"},
+        )
+        st8 = parse_cg_trace(r8.stderr)
+        fe8 = find_stage(st8, "frontend/wasm32-unknown-unknown/mpa")
+        self.assertTrue(fe8["executed"])
+        self.assertFalse(fe8["cloned"])
+        self.assertFalse(fe8["rebased"])
+        self.assertIn("ignoring invalid SKC_REBASE_AFTER", r8.stderr)
 
 
 if __name__ == "__main__":

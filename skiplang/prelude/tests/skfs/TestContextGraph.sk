@@ -725,8 +725,7 @@ fun testContextGraphMultiTargetCloneAndAntiDivergenceRebase(): void {
   );
   T.expectEq(hostCreated, wasmCreated);
 
-  // 2. Two shared edits accumulate `commonEdits` to 2 (running both targets in
-  //    parallel without rebasing yet).
+  // 2. First shared edit stays below threshold (2) without rebasing.
   commonInHdl = SKStore.EHandle(
     SKStore.IID::keyType,
     SKStore.IntFile::type,
@@ -739,23 +738,26 @@ fun testContextGraphMultiTargetCloneAndAntiDivergenceRebase(): void {
     ],
   };
   T.expectFalse(r2.stage("frontend/wasm32").rebased);
+
+  // 3. Second shared edit hits threshold (2) => `frontend/host` runs first in
+  //    this run and `frontend/wasm32` automatically rebases in the SAME run!
   r3 = graph.run{
     inputs => Map[
       "parse/common" => tx ~>
         tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(12)),
     ],
   };
-  T.expectFalse(r3.stage("frontend/wasm32").rebased);
+  T.expectTrue(r3.stage("frontend/wasm32").rebased);
 
-  // 3. Threshold (2) reached => next run automatically performs anti-divergence
-  //    rebase from `frontend/host` and restores exact target outputs!
+  // 4. Next edit (delta 1 < 2) runs incrementally without rebasing and keeps
+  //    exact target outputs!
   r4 = graph.run{
     inputs => Map[
       "parse/common" => tx ~>
         tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(15)),
     ],
   };
-  T.expectTrue(r4.stage("frontend/wasm32").rebased);
+  T.expectFalse(r4.stage("frontend/wasm32").rebased);
   T.expectEq(
     graph.read("frontend/host", ctx ->
       targetOut.unsafeGet(ctx, SKStore.IID(0)).value
@@ -1378,7 +1380,8 @@ fun testContextGraphPersistentSessionIdentityAndMonotonicLineage(): void {
     T.expectFalse(rNoop.stage("wasm").rebased);
     T.expectFalse(rNoop.stage("down").executed);
 
-    // Two edits accumulate `commonEdits` to 2 without prematurely rebasing.
+    // First edit stays below threshold (2); second edit reaches threshold (2)
+    // and rebases `wasm` in the same `run()`; third edit (delta 1) does not.
     r2 = g1.run{
       inputs => Map[
         "common" => tx ~>
@@ -1396,15 +1399,18 @@ fun testContextGraphPersistentSessionIdentityAndMonotonicLineage(): void {
           tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(12)),
       ],
     };
-    T.expectFalse(r3.stage("wasm").rebased);
-    // Third edit reaches threshold (2) => rebases.
+    T.expectTrue(r3.stage("wasm").rebased);
+    T.expectEq(
+      g1.read("wasm", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      24,
+    );
     r4 = g1.run{
       inputs => Map[
         "common" => tx ~>
           tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(15)),
       ],
     };
-    T.expectTrue(r4.stage("wasm").rebased);
+    T.expectFalse(r4.stage("wasm").rebased);
     T.expectEq(
       g1.read("wasm", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
       30,
@@ -1859,6 +1865,1008 @@ fun testContextGraphPersistsUnchangedStateAfterDepReordering(): void {
     if (FileSystem.exists(logPath)) {
       _ = System.subprocess(Array["rm", "-f", "--", logPath])
     };
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphPersistentExternalCloneInputsAndRebase(): void {
+  // Multi-process `skc` pattern:
+  //   Proc 1 builds primary `frontend/host` in persistent `state.db`.
+  //   Proc 2 opens a fresh `ContextGraph`, registers ONLY `frontend/wasm32`
+  //   with `ClonePolicy{sourceStage => "frontend/host", rebaseAfterCommonEdits => 2}`
+  //   and local `inputs` (without re-registering/mutating `frontend/host`!).
+  //   Proc 3 reopens fresh and hits O(1) `executed=false` on no-op `wasm32`.
+  //   Proc 4..5 perform 2 edits on `frontend/host`.
+  //   Proc 6 reopens fresh for `frontend/wasm32` -> auto-rebases from latest
+  //   `frontend/host` and re-applies `wasm32` local delta.
+  prefix = `test_cg_ext_clone_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/ext_clone/in/");
+  outDir = SKStore.DirName::create("/ext_clone/out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+
+  try {
+    // Proc 1: primary `frontend/host` (key 1 = shared=10, key 2 = target=64).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "frontend/host",
+      build => (g, _ups) ~> {
+        d = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          inDir,
+          Array[
+            (SKStore.IID(1), SKStore.IntFile(10)),
+            (SKStore.IID(2), SKStore.IntFile(64)),
+          ],
+        );
+        _ = g.map(
+          d,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+        )
+      },
+    };
+    r1 = g1.run{targets => Some(Array["frontend/host"])};
+    T.expectTrue(r1.stage("frontend/host").executed);
+
+    // Proc 2: fresh ContextGraph registers ONLY `frontend/wasm32` cloning from
+    // persisted external `frontend/host` + applying local target delta (key 2 -> 32).
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addClonedStage{
+      id => "frontend/wasm32",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "frontend/host",
+        rebaseAfterCommonEdits => 2,
+      },
+    };
+    r2 = g2.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r2.stage("frontend/wasm32").cloned);
+    T.expectFalse(r2.stage("frontend/wasm32").rebased);
+    T.expectEq(
+      g2.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      20,
+    );
+    T.expectEq(
+      g2.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      64,
+    );
+
+    // Proc 3: fresh ContextGraph no-op on `frontend/wasm32` hits O(1) cut-off!
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addClonedStage{
+      id => "frontend/wasm32",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "frontend/host",
+        rebaseAfterCommonEdits => 2,
+      },
+    };
+    r3 = g3.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectFalse(r3.stage("frontend/wasm32").executed);
+    T.expectFalse(r3.stage("frontend/wasm32").cloned);
+    T.expectFalse(r3.stage("frontend/wasm32").rebased);
+
+    // Proc 4 & 5: two edits to primary `frontend/host` advance its editCount by 2.
+    for (sharedVal in Array[15, 25]) {
+      gh = SKStore.ContextGraph::create{
+        durability => SKStore.Persistent(),
+        slotPrefix => prefix,
+      };
+      gh.addStageFun{
+        id => "frontend/host",
+        build => (g, _ups) ~> {
+          d = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            inDir,
+            Array[
+              (SKStore.IID(1), SKStore.IntFile(10)),
+              (SKStore.IID(2), SKStore.IntFile(64)),
+            ],
+          );
+          _ = g.map(
+            d,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            outDir,
+            (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+          )
+        },
+      };
+      rh = gh.run{
+        targets => Some(Array["frontend/host"]),
+        inputs => Map[
+          "frontend/host" => tx ~>
+            tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(sharedVal)),
+        ],
+      };
+      T.expectTrue(rh.stage("frontend/host").executed)
+    };
+
+    // Proc 6: fresh ContextGraph for `frontend/wasm32` detects 2 edits on
+    // `frontend/host` (>= threshold 2) -> automatically rebases!
+    g6 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g6.addClonedStage{
+      id => "frontend/wasm32",
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "frontend/host",
+        rebaseAfterCommonEdits => 2,
+      },
+    };
+    r6 = g6.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r6.stage("frontend/wasm32").rebased);
+    T.expectFalse(r6.stage("frontend/wasm32").cloned);
+    T.expectEq(
+      g6.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      50,
+    );
+    T.expectEq(
+      g6.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      64,
+    );
+
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphPeerCloneGroupResolutionAndIsolation(): void {
+  // Verifies first-class `PeerCloneGroup` star-topology resolution across
+  // reopened persistent `ContextGraph` instances:
+  //   1) Non-grouped stage (`peerGroup => None()`) never acts as a peer source.
+  //   2) First stage in group `"fe"` becomes primary (`cloned=false`).
+  //   3) Second stage in group `"fe"` auto-clones from primary (`cloned=true`).
+  //   4) Third stage in a different group `"fe/mpa"` becomes its own primary.
+  //   5) Reopening the second stage hits O(1) `executed=false` cut-off.
+  //   6) Re-running the primary keeps it primary (zero cycles) and `forceRebase`
+  //      on primary is a clean no-op.
+  //   7) Exceeding `rebaseAfterCommonEdits` on primary triggers auto-rebase on
+  //      the peer, and `forceRebase` on the peer triggers an on-demand rebase.
+  prefix = `test_cg_peer_group_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/pg/in/");
+  outDir = SKStore.DirName::create("/pg/out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+
+  makeBuild = (defaultTargetVal: Int) ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      d = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[
+          (SKStore.IID(1), SKStore.IntFile(10)),
+          (SKStore.IID(2), SKStore.IntFile(defaultTargetVal)),
+        ],
+      );
+      _ = g.map(
+        d,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+      )
+    };
+
+  try {
+    // 1) Non-grouped stage (e.g. extern-scoped frontend) is excluded from peer cloning.
+    g0 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g0.addStageFun{
+      id => "frontend/host/dev/app",
+      build => makeBuild(99),
+      peerGroup => None(),
+    };
+    r0 = g0.run{targets => Some(Array["frontend/host/dev/app"])};
+    T.expectTrue(r0.stage("frontend/host/dev/app").executed);
+    T.expectFalse(r0.stage("frontend/host/dev/app").cloned);
+
+    // 2) First grouped stage in `"fe"` becomes primary (does NOT clone non-grouped stage).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "frontend/host",
+      build => makeBuild(64),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r1 = g1.run{targets => Some(Array["frontend/host"])};
+    T.expectTrue(r1.stage("frontend/host").executed);
+    T.expectFalse(r1.stage("frontend/host").cloned);
+    T.expectEq(
+      g1.read("frontend/host", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      128,
+    );
+
+    // 3) Second stage in `"fe"` automatically clones from `"frontend/host"`.
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r2 = g2.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r2.stage("frontend/wasm32").cloned);
+    T.expectFalse(r2.stage("frontend/wasm32").rebased);
+    T.expectEq(
+      g2.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      20,
+    );
+    T.expectEq(
+      g2.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      64,
+    );
+
+    // 3b) Third stage in `"fe"` also clones primary `"frontend/host"` directly
+    //     (star topology, NOT a chain through `"frontend/wasm32"`): key 2 is
+    //     inherited as 64 from `"frontend/host"` (not 32 from `"frontend/wasm32"`).
+    g2b = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2b.addStageFun{
+      id => "frontend/aarch64",
+      build => makeBuild(8),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r2b = g2b.run{targets => Some(Array["frontend/aarch64"])};
+    T.expectTrue(r2b.stage("frontend/aarch64").cloned);
+    T.expectFalse(r2b.stage("frontend/aarch64").rebased);
+    T.expectEq(
+      g2b.read("frontend/aarch64", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      128,
+    );
+
+    // 4) Distinct group `"fe/mpa"` does NOT clone from `"fe"`.
+    gMpa = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gMpa.addStageFun{
+      id => "frontend/wasm32/mpa",
+      build => makeBuild(16),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe/mpa", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rMpa = gMpa.run{targets => Some(Array["frontend/wasm32/mpa"])};
+    T.expectTrue(rMpa.stage("frontend/wasm32/mpa").executed);
+    T.expectFalse(rMpa.stage("frontend/wasm32/mpa").cloned);
+
+    // 5) Reopening `"frontend/wasm32"` with unchanged inputs hits O(1) cut-off.
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r3 = g3.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectFalse(r3.stage("frontend/wasm32").executed);
+    T.expectFalse(r3.stage("frontend/wasm32").cloned);
+    T.expectFalse(r3.stage("frontend/wasm32").rebased);
+
+    // 6a) `forceRebase` on primary during a no-op run is a clean O(1) no-op
+    //     (does NOT execute, clone, rebase, or advance primary editCount).
+    ghNoop = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    ghNoop.addStageFun{
+      id => "frontend/host",
+      build => makeBuild(64),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    ghNoop.forceRebase("frontend/host");
+    rhNoop = ghNoop.run{targets => Some(Array["frontend/host"])};
+    T.expectFalse(rhNoop.stage("frontend/host").executed);
+    T.expectFalse(rhNoop.stage("frontend/host").cloned);
+    T.expectFalse(rhNoop.stage("frontend/host").rebased);
+
+    // 6b) 1 edit on primary (delta == 1 < threshold 2) + another primary no-op
+    //     must NOT trigger rebase on peer yet.
+    gh1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gh1.addStageFun{
+      id => "frontend/host",
+      build => makeBuild(64),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rh1 = gh1.run{
+      targets => Some(Array["frontend/host"]),
+      inputs => Map[
+        "frontend/host" => tx ~>
+          tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(15)),
+      ],
+    };
+    T.expectTrue(rh1.stage("frontend/host").executed);
+    T.expectFalse(rh1.stage("frontend/host").cloned);
+    T.expectFalse(rh1.stage("frontend/host").rebased);
+
+    gh1Noop = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gh1Noop.addStageFun{
+      id => "frontend/host",
+      build => makeBuild(64),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rh1Noop = gh1Noop.run{
+      targets => Some(Array["frontend/host"]),
+      inputs => Map[
+        "frontend/host" => tx ~>
+          tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(15)),
+      ],
+    };
+    T.expectFalse(rh1Noop.stage("frontend/host").executed);
+
+    gSub = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gSub.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rSub = gSub.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectFalse(rSub.stage("frontend/wasm32").executed);
+    T.expectFalse(rSub.stage("frontend/wasm32").cloned);
+    T.expectFalse(rSub.stage("frontend/wasm32").rebased);
+
+    // 6c) Second edit on primary reaches threshold 2.
+    gh2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gh2.addStageFun{
+      id => "frontend/host",
+      build => makeBuild(64),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rh2 = gh2.run{
+      targets => Some(Array["frontend/host"]),
+      inputs => Map[
+        "frontend/host" => tx ~>
+          tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(25)),
+      ],
+    };
+    T.expectTrue(rh2.stage("frontend/host").executed);
+    T.expectFalse(rh2.stage("frontend/host").cloned);
+    T.expectFalse(rh2.stage("frontend/host").rebased);
+
+    // 7) Peer auto-rebases from primary after 2 edits, and a subsequent no-op
+    //    run hits O(1) cut-off (confirming sourceEditCount was updated).
+    g6 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g6.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r6 = g6.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r6.stage("frontend/wasm32").rebased);
+    T.expectFalse(r6.stage("frontend/wasm32").cloned);
+    T.expectEq(
+      g6.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      50,
+    );
+    T.expectEq(
+      g6.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      64,
+    );
+
+    g6Noop = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g6Noop.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r6Noop = g6Noop.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectFalse(r6Noop.stage("frontend/wasm32").executed);
+    T.expectFalse(r6Noop.stage("frontend/wasm32").cloned);
+    T.expectFalse(r6Noop.stage("frontend/wasm32").rebased);
+
+    // 7b) Explicit `forceRebase` on peer (keeping identical threshold 2) forces
+    //     on-demand rebase and preserves output values.
+    g7 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g7.addStageFun{
+      id => "frontend/wasm32",
+      build => makeBuild(32),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    g7.forceRebase("frontend/wasm32");
+    r7 = g7.run{
+      targets => Some(Array["frontend/wasm32"]),
+      inputs => Map[
+        "frontend/wasm32" => tx ~>
+          tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r7.stage("frontend/wasm32").rebased);
+    T.expectFalse(r7.stage("frontend/wasm32").cloned);
+    T.expectEq(
+      g7.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      50,
+    );
+    T.expectEq(
+      g7.read("frontend/wasm32", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(2)).value
+      ),
+      64,
+    );
+
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphPeerCloneGroupEdgeCasesAndSameRunRebase(): void {
+  // Covers:
+  //   1) Negative `PeerCloneGroup.rebaseAfterCommonEdits` rejected; 0 disables auto-rebase.
+  //   2) Persisted primary without committed snapshot is ignored during election.
+  //   3) Moving a former primary or clone into another group resolves against
+  //      the destination group's primary (no duplicate primaries, no cross-group clone).
+  //   4) Removing primary, promoting clone B, re-adding A, then running C keeps
+  //      star topology (A -> B, C -> B; no chain C -> A -> B, no cycle).
+  //   5) Same-run source+clone execution rebases clone immediately in the same
+  //      `run()` when source crosses `rebaseAfterCommonEdits`.
+  //   6) Clone/rebase path does NOT destroy an internal directory of `sourceStage`
+  //      whose name matched a mount previously held and dropped by the clone.
+  prefix = `test_cg_peer_edge_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/pge/in/");
+  outDir = SKStore.DirName::create("/pge/out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+
+  makeBuild = (defaultVal: Int) ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      d = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(defaultVal))],
+      );
+      _ = g.map(
+        d,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+      )
+    };
+
+  try {
+    // 1) Negative rebaseAfterCommonEdits rejected by invariant.
+    gNeg = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+    negRejected = try {
+      gNeg.addStageFun{
+        id => "bad",
+        build => makeBuild(1),
+        peerGroup => Some(
+          SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => -1},
+        ),
+      };
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(negRejected);
+
+    // 2) Uncommitted primary in `/sys/stages/` (registered but never executed
+    //    because `targets` only requested `"other"`) must NOT break a later
+    //    grouped stage in another builder.
+    gUncommitted = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gUncommitted.addStageFun{
+      id => "ghost_primary",
+      build => makeBuild(1),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g_ghost", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    gUncommitted.addStageFun{id => "other", build => makeBuild(2)};
+    _ = gUncommitted.run{targets => Some(Array["other"])};
+
+    gGhostPeer = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gGhostPeer.addStageFun{
+      id => "real_primary",
+      build => makeBuild(7),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g_ghost", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rGhost = gGhostPeer.run{targets => Some(Array["real_primary"])};
+    T.expectTrue(rGhost.stage("real_primary").executed);
+    T.expectFalse(rGhost.stage("real_primary").cloned);
+    T.expectEq(
+      gGhostPeer.read("real_primary", ctx ->
+        outHdl.unsafeGet(ctx, SKStore.IID(1)).value
+      ),
+      70,
+    );
+
+    // 3) Group membership change: A (primary of g1) and B (clone of A in g1)
+    //    move into g2 (whose primary is C) -> both must clone C, not stay
+    //    dual primary or cross-group clone A.
+    gSetup = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gSetup.addStageFun{
+      id => "A",
+      build => makeBuild(1),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g1", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gSetup.addStageFun{
+      id => "B",
+      build => makeBuild(2),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g1", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gSetup.addStageFun{
+      id => "C",
+      build => makeBuild(9),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    rSetup = gSetup.run{targets => Some(Array["A", "B", "C"])};
+    T.expectFalse(rSetup.stage("A").cloned);
+    T.expectTrue(rSetup.stage("B").cloned);
+    T.expectFalse(rSetup.stage("C").cloned);
+
+    // With rebaseAfterCommonEdits => 0, edits on A must NOT auto-rebase B.
+    gZero = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gZero.addStageFun{
+      id => "A",
+      build => makeBuild(1),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g1", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    gZero.addStageFun{
+      id => "B",
+      build => makeBuild(2),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g1", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    rZero = gZero.run{
+      targets => Some(Array["A", "B"]),
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(3)),
+      ],
+    };
+    T.expectTrue(rZero.stage("A").executed);
+    T.expectFalse(rZero.stage("B").rebased);
+
+    // Move A (former g1 primary) and B (former g1 clone) into g2 (primary C).
+    gMove = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gMove.addStageFun{
+      id => "A",
+      build => makeBuild(1),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    gMove.addStageFun{
+      id => "B",
+      build => makeBuild(2),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rMove = gMove.run{targets => Some(Array["A", "B"])};
+    T.expectTrue(rMove.stage("A").rebased);
+    T.expectTrue(rMove.stage("B").rebased);
+    // Both inherited C's value (9 * 10 = 90).
+    T.expectEq(
+      gMove.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      90,
+    );
+    T.expectEq(
+      gMove.read("B", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      90,
+    );
+
+    // 4) Remove primary C, promote A, re-register C (C -> A), then run B:
+    //    B must re-point directly to A (star topology, NOT B -> C -> A).
+    gProm = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gProm.removeStage("C");
+    gProm.addStageFun{
+      id => "A",
+      build => makeBuild(11),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rProm = gProm.run{
+      targets => Some(Array["A"]),
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(11)),
+      ],
+    };
+    T.expectTrue(rProm.stage("A").executed);
+    T.expectFalse(rProm.stage("A").cloned);
+    T.expectFalse(rProm.stage("A").rebased);
+
+    gReadd = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gReadd.addStageFun{
+      id => "C",
+      build => makeBuild(99),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rReadd = gReadd.run{
+      targets => Some(Array["C"]),
+      inputs => Map[
+        "C" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(44)),
+      ],
+    };
+    T.expectTrue(rReadd.stage("C").cloned);
+
+    gStar = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    gStar.addStageFun{
+      id => "B",
+      build => makeBuild(2),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g2", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    rStar = gStar.run{targets => Some(Array["B"])};
+    T.expectTrue(rStar.stage("B").rebased);
+    // B cloned from primary A (11 * 10 = 110), NOT from clone C (44 * 10 = 440).
+    T.expectEq(
+      gStar.read("B", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      110,
+    );
+
+    // 5) Same-run source+clone execution: editing primary `src` to cross
+    //    `rebaseAfterCommonEdits => 1` rebases `dst` in the SAME `run()`.
+    gSame = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+    gSame.addStageFun{
+      id => "src",
+      build => makeBuild(5),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "same", rebaseAfterCommonEdits => 1},
+      ),
+    };
+    gSame.addStageFun{
+      id => "dst",
+      build => makeBuild(6),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "same", rebaseAfterCommonEdits => 1},
+      ),
+    };
+    rSame1 = gSame.run{};
+    T.expectTrue(rSame1.stage("src").executed);
+    T.expectTrue(rSame1.stage("dst").cloned);
+    T.expectEq(
+      gSame.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      50,
+    );
+    rSame2 = gSame.run{
+      inputs => Map[
+        "src" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(8)),
+      ],
+    };
+    T.expectTrue(rSame2.stage("src").executed);
+    T.expectTrue(rSame2.stage("dst").rebased);
+    T.expectEq(
+      gSame.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      80,
+    );
+
+    // 6) Clone/rebase path preserves an internal directory of `sourceStage`
+    //    whose DirName previously matched a mount dropped by the clone.
+    sharedDir = SKStore.DirName::create("/pge/shared_dir/");
+    sharedHdl = SKStore.EHandle(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      sharedDir,
+    );
+    feedName = SKStore.DirName::create("/pge/up_feed/");
+    gMnt2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => `${prefix}mnt:`,
+    };
+    try {
+      gMnt2.addStageFun{
+        id => "up",
+        build => (g, _ups) ~> {
+          d = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/pge/up_in/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(77))],
+          );
+          _ = g.feed(d, Some(feedName))
+        },
+      };
+      gMnt2.addStageFun{
+        id => "primary",
+        build => (g, _ups) ~> {
+          _ = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/pge/primary_base/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(1))],
+          )
+        },
+      };
+      gMnt2.addClonedStage{
+        id => "peer",
+        clonePolicy => SKStore.ClonePolicy{
+          sourceStage => "primary",
+          rebaseAfterCommonEdits => 0,
+        },
+        deps => Array[
+          SKStore.StageFeedMount{
+            upstreamStage => "up",
+            sourceFeed => feedName,
+            mountName => sharedDir,
+          },
+        ],
+      };
+      _ = gMnt2.run{};
+      T.expectEq(
+        gMnt2.read("peer", ctx ->
+          sharedHdl.unsafeGet(ctx, SKStore.IID(1)).value
+        ),
+        77,
+      );
+
+      // Primary now owns `sharedDir` as an internal directory, while `peer`
+      // drops its old mount on `sharedDir` and rebases from `primary`.
+      gMnt3 = SKStore.ContextGraph::create{
+        durability => SKStore.Persistent(),
+        slotPrefix => `${prefix}mnt:`,
+      };
+      gMnt3.addStageFun{
+        id => "up",
+        build => (g, _ups) ~> {
+          d = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/pge/up_in/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(77))],
+          );
+          _ = g.feed(d, Some(feedName))
+        },
+      };
+      gMnt3.addStageFun{
+        id => "primary",
+        build => (g, _ups) ~> {
+          _ = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/pge/primary_base/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(1))],
+          );
+          _ = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            sharedDir,
+            Array[(SKStore.IID(1), SKStore.IntFile(123))],
+          )
+        },
+      };
+      gMnt3.addClonedStage{
+        id => "peer",
+        clonePolicy => SKStore.ClonePolicy{
+          sourceStage => "primary",
+          rebaseAfterCommonEdits => 0,
+        },
+        deps => Array[],
+      };
+      gMnt3.forceRebase("peer");
+      rMnt3 = gMnt3.run{};
+      T.expectTrue(rMnt3.stage("peer").rebased);
+      T.expectEq(
+        gMnt3.read("peer", ctx ->
+          sharedHdl.unsafeGet(ctx, SKStore.IID(1)).value
+        ),
+        123,
+      );
+      gMnt3.close()
+    } catch {
+    | exn ->
+      gMnt2.close();
+      throw exn
+    };
+
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
     throw exn
   }
 }
