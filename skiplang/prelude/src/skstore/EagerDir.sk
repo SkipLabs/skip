@@ -1557,6 +1557,14 @@ base class EagerDir protected {
     )
   }
 
+  // True when direct writes were applied to this input directory after
+  // creation (either still in `data` or flattened into `fixedData` by `purge`
+  // with a tick strictly greater than `this.created`).
+  fun hasPostCreateWrites(since: Tick): Bool {
+    !this.data.getChangesAfter(since).isEmpty() ||
+      !this.fixedData.getChangesAfter(this.created.next()).isEmpty()
+  }
+
   protected static fun fixedMapData(
     context: mutable Context,
     oldVec: mutable Vector<(Path, MInfo)>,

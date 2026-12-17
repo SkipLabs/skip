@@ -3367,4 +3367,100 @@ fun testDefaultForkSynchronizerOrphanedMapperSubdirWithInitialContent(): void {
   };
 }
 
+@test
+fun testDefaultForkSynchronizerPreservesPurgedPostCreateWritesOnMapperSubdir(): void {
+  ctx = SKStore.Context::mcreate{};
+  triggerDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-purged-sub/trigger/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  localDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fork-sync-purged-sub/local/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  sub2Name = SKStore.DirName::create("/fork-sync-purged-sub/ext/2/");
+  _ = triggerDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fork-sync-purged-sub/ext-mapper/"),
+    (c, writer, key, values) ~> {
+      v = values.first.value;
+      subName = SKStore.DirName::create(`/fork-sync-purged-sub/ext/${v}/`);
+      if (c.unsafeMaybeGetEagerDir(subName).isNone()) {
+        _ = c.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          subName,
+          Array[],
+          false,
+        )
+      } else {
+        c.!newDirs = c.newDirs.add(subName)
+      };
+      writer.set(key, SKStore.IntFile(v))
+    },
+  );
+  ctx.update();
+  SKStore.gContextInit(ctx.clone());
+
+  forkName = "purged-mapper-sub-fork";
+  SKStore.fork(forkName, None());
+  try {
+    // 1. Fork updates triggerDir -> mapper creates sub2Name (empty).
+    SKStore.runWithGc(
+      ctx.clone(),
+      c ~> {
+        triggerDir.writeArray(c, SKStore.IID(0), Array[SKStore.IntFile(2)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkName),
+    );
+    // 2. External callback writes into sub2Name on the fork; commitContextNoLock
+    //    calls `purge()`, flattening `data` into `fixedData`.
+    SKStore.runWithGc(
+      ctx.clone(),
+      c ~> {
+        SKStore.EHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          sub2Name,
+        ).writeArray(c, SKStore.IID(0), Array[SKStore.IntFile(20)]);
+        c.update();
+        SKStore.CStop()
+      },
+      false,
+      Some(forkName),
+    );
+    // 3. Disjoint write on main advances main's tick.
+    SKStore.runWithGc(ctx.clone(), c ~> {
+      localDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(99)]);
+      c.update();
+      SKStore.CStop()
+    });
+    // 4. Merge fork via DefaultForkSynchronizer -> purged post-create write 20
+    //    must survive in sub2Name on main!
+    SKStore.mergeFork(
+      forkName,
+      SKStore.ForkSettings::keepall(),
+      Some(SKStore.DefaultForkSynchronizer()),
+    );
+    SKStore.runWithGc(ctx.clone(), c ~> {
+      sub2 = c.unsafeGetEagerDir(sub2Name);
+      vals = sub2.getArrayRaw(SKStore.IID(0)).map(SKStore.IntFile::type);
+      T.expectEq(vals.size(), 1);
+      T.expectEq(vals[0].value, 20);
+      SKStore.CStop()
+    })
+  } finally {
+    if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
+  };
+}
+
 module end;

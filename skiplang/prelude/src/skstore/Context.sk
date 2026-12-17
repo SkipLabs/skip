@@ -6871,14 +6871,15 @@ class DefaultForkSynchronizer(
             return Failure(ConcurrentFork())
           };
           // A mapper-owned input subdir (`creator is Some _`) with no direct
-          // post-creation fork writes (`data`) or new feeds is recreated
-          // freshly by `merged.update()` (with up-to-date `fixedData` content
-          // and `created` / `optOnDelete` tick) if its creator still wants it
-          // on the combined state — or cleanly omitted (and rolled back as
-          // orphaned) if not.
+          // post-creation fork writes (`data`, or `fixedData` entries written
+          // strictly after `forkDir.created` and later flattened by `purge`)
+          // or new feeds is recreated freshly by `merged.update()` (with
+          // up-to-date `fixedData` content and `created` / `optOnDelete` tick)
+          // if its creator still wants it on the combined state — or cleanly
+          // omitted (and rolled back as orphaned) if not.
           if (
             forkDir.creator.isSome() &&
-            forkDir.data.getChangesAfter(since).isEmpty() &&
+            !forkDir.hasPostCreateWrites(since) &&
             !hasNewFeed
           ) {
             continue
