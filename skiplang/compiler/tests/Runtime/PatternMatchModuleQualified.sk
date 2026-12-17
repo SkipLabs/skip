@@ -1,5 +1,8 @@
 module alias M = PMQMod;
 
+const KOne: Int = 99;
+const GlobalK: Int = 7;
+
 module PMQInner;
 
 base class Leaf {
@@ -31,6 +34,9 @@ base class MaybeBox<+T> {
   | SomeBox(v: T)
   | NoBox()
 }
+
+const KOne: Int = 1;
+const KTwo: Int = 2;
 
 module end;
 
@@ -79,6 +85,15 @@ fun testGenericPatterns<T>(b: PMQMod.AnyBox, typed: PMQMod.MaybeBox<T>): Bool {
   (b is PMQMod.(Box<Elem> _)) && (typed is PMQMod.(SomeBox<T> _))
 }
 
+fun testConsts(n: Int): String {
+  n match {
+  | PMQMod.(KOne | KTwo) -> "mod"
+  | PMQMod.(.KOne) -> "global"
+  | PMQMod.(GlobalK) -> "fallback"
+  | _ -> "other"
+  }
+}
+
 @exptest
 fun main(): void {
   print_string(
@@ -103,7 +118,12 @@ fun main(): void {
     )} ${testGenericPatterns(
       PMQMod.Box(42),
       PMQMod.SomeBox(1),
-    )} ${testGenericPatterns(PMQMod.Box(PMQMod.Elem()), PMQMod.NoBox())}`,
+    )} ${testGenericPatterns(
+      PMQMod.Box(PMQMod.Elem()),
+      PMQMod.NoBox(),
+    )} ${testConsts(1)} ${testConsts(2)} ${testConsts(99)} ${testConsts(
+      7,
+    )} ${testConsts(0)}`,
   )
 }
 

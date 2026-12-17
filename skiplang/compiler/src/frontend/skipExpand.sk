@@ -872,6 +872,22 @@ fun is_const_cstr(
   fr: FileRange,
   name: A.Name,
 ): Bool {
+  if (!name.i1.startsWith(".")) {
+    env.pattern_module match {
+    | Some(pm) ->
+      pm_mod = expand_module_name(env, pm);
+      if (has_module_name(context, pm_mod, "const:" + name.i1)) {
+        return true
+      };
+      if (
+        has_module_name(context, pm_mod, "class:" + name.i1) ||
+        has_module_name(context, pm_mod, "type:" + name.i1)
+      ) {
+        return false
+      }
+    | None() -> void
+    }
+  };
   env.current_module match {
   | Unqualified() -> is_const_name(context, env, (fr, ""), name)
   | Module(m) ->
