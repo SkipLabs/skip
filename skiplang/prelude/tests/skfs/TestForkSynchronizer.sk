@@ -3341,19 +3341,13 @@ fun testDefaultForkSynchronizerOrphanedMapperSubdirWithInitialContent(): void {
         c.update();
         SKStore.CStop()
       });
-      // Pinned pre-fix behavior: fixedData made forkKeys non-empty, causing false ConcurrentFork.
-      caught = try {
-        SKStore.mergeFork(
-          forkName,
-          SKStore.ForkSettings::keepall(),
-          Some(SKStore.DefaultForkSynchronizer()),
-        );
-        false
-      } catch {
-      | SKStore.ConcurrentFork _ -> true
-      | exn -> throw exn
-      };
-      T.expectTrue(caught)
+      SKStore.mergeFork(
+        forkName,
+        SKStore.ForkSettings::keepall(),
+        Some(SKStore.DefaultForkSynchronizer()),
+      );
+      T.expectTrue(FileSystem.exists(logPath));
+      T.expectEq(FileSystem.readTextFile(logPath), "initc-orphan\n")
     } finally {
       if (SKStore.forkExists(forkName)) SKStore.removeFork(forkName)
     }
