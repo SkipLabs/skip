@@ -4866,6 +4866,7 @@ fun runPlan(
 
   skipModules = mutable Vector<ModuleSkipInputs>[];
   allPreambles = mutable Vector<String>[];
+  seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
@@ -4896,7 +4897,9 @@ fun runPlan(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      allPreambles.push(normPre);
+      if (seenPreambles.maybeInsert(normPre)) {
+        allPreambles.push(normPre)
+      };
       _ = syncFile(context, h, normPre, false, now);
       preHash = h.files
         .unsafeMaybeGet(context, SKStore.SID(normPre))
@@ -5809,6 +5812,7 @@ fun assembleFromStages(
 
   skipModules = mutable Vector<ModuleSkipInputs>[];
   allPreambles = mutable Vector<String>[];
+  seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
@@ -5839,7 +5843,9 @@ fun assembleFromStages(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      allPreambles.push(normPre);
+      if (seenPreambles.maybeInsert(normPre)) {
+        allPreambles.push(normPre)
+      };
       preHash = if (FileSystem.exists(normPre)) {
         BuildManifest.hashFileOnDisk(normPre)
       } else {

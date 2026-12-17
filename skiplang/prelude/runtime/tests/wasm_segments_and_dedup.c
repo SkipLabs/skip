@@ -91,6 +91,18 @@ static void free_temp_string(char* obj) {
   sk_free_size(obj - sk_string_header_size, sk_string_header_size + len + 1);
 }
 
+static void* oom_release_segs[4] = {0};
+static int oom_hook_called = 0;
+static void release_segs_oom_hook(void) {
+  oom_hook_called++;
+  for (int i = 0; i < 4; i++) {
+    if (oom_release_segs[i] != NULL) {
+      sk_free_size(oom_release_segs[i], SK32_SEG_SIZE);
+      oom_release_segs[i] = NULL;
+    }
+  }
+}
+
 static void dummy_gc_oom_hook(void) {}
 
 int check_wasm_segments_and_dedup(void) {
@@ -150,6 +162,7 @@ int check_wasm_segments_and_dedup(void) {
   free_temp_string(c2);
   free_temp_string(c3);
   if (sk32_str_tab_len != 0) return 11;
+  size_t baseline_total_size = total_size;
 
   // 4. Persistent segment quarantine when local GC is enabled: segments freed
   //    by `sk_pfree_size` are immediately reusable by `sk_palloc*`, never
@@ -163,6 +176,7 @@ int check_wasm_segments_and_dedup(void) {
   while (sk32_free_segs != NULL && held_n < 64) {
     held[held_n++] = sk_malloc(SK32_SEG_SIZE);
   }
+  if (sk32_free_segs != NULL) return 37;
   void* qp = sk_palloc(64);
   sk32_seg_t* qseg = (sk32_seg_t*)((uintptr_t)qp & ~SK32_SEG_MASK);
   sk_pfree_size(qp, 64);
@@ -198,5 +212,182 @@ int check_wasm_segments_and_dedup(void) {
   if (bump_pointer != bump_after_pages) return 18;
   for (int i = 0; i < 4; i++) sk_free_size(pages[i], 1024 * 1024);
 
+  // 6. Draining large blocks for a 64 KiB segment at OOM must only split ONE
+  //    (smallest) large block, leaving larger blocks intact on sk32_large_free.
+  //    Trigger via a small allocation (`sk_malloc(64)`) with an empty partial
+  //    list and empty `sk32_free_segs` so `sk32_alloc_pool` directly calls
+  //    `sk32_bump_segs(SK32_SEG_SIZE)` -> `sk32_drain_one_large_block`.
+  {
+    void* drain_held[128];
+    size_t drain_n = 0;
+    while (sk32_free_segs != NULL && drain_n < 128) {
+      drain_held[drain_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 19;
+    if (sk32_partial_table(0, 0)[sk_slot_of_size(64)] != NULL) return 20;
+    void* small_large = sk_malloc(256 * 1024);
+    void* big_large = sk_malloc(2 * 1024 * 1024);
+    sk_free_size(small_large, 256 * 1024);
+    sk_free_size(big_large, 2 * 1024 * 1024);
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* small_obj = sk_malloc(64);
+    if (small_obj == NULL) return 21;
+    // Splitting the single 256 KiB block yields 4 segments: 1 used for
+    // `small_obj`, 3 remaining in `sk32_free_segs`.
+    if (sk32_free_seg_count != 3) return 22;
+    // The 2 MiB block must still be intact and reusable without OOM.
+    void* big_again = sk_malloc(2 * 1024 * 1024);
+    heap_end = saved_end;
+    if (big_again != big_large) return 23;
+    sk_free_size(big_again, 2 * 1024 * 1024);
+    sk_free_size(small_obj, 64);
+    for (size_t i = 0; i < drain_n; i++) {
+      sk_free_size(drain_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  // 7. Coalescing contiguous 64 KiB segments in sk32_free_segs into a > 64 KiB
+  //    block on the OOM slow path (even when freed out of order).
+  {
+    // Drain free_segs and bump 8 physically contiguous 64 KiB segments.
+    void* drain_held[128];
+    size_t drain_n = 0;
+    while (sk32_free_segs != NULL && drain_n < 128) {
+      drain_held[drain_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 24;
+    // Also drain any large free blocks so only free_segs can satisfy 256 KiB,
+    // recording every pointer so nothing is leaked.
+    void* large_held[64];
+    size_t large_held_sz[64];
+    size_t large_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+      while (sk32_large_free[s] != NULL) {
+        if (large_n >= 64) return 25;
+        size_t sz = sk_size_of_slot((slot_t)s);
+        large_held[large_n] = sk_malloc(sz);
+        large_held_sz[large_n] = sz;
+        large_n++;
+      }
+    }
+    void* contig[8];
+    for (int i = 0; i < 8; i++) contig[i] = sk_malloc(SK32_SEG_SIZE);
+    // Free in scrambled order into sk32_free_segs.
+    int order[8] = {5, 1, 7, 3, 0, 6, 2, 4};
+    for (int i = 0; i < 8; i++) {
+      sk_free_size(contig[order[i]], SK32_SEG_SIZE);
+    }
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* coalesced = sk_malloc(256 * 1024);
+    heap_end = saved_end;
+    if (coalesced == NULL) return 26;
+    // Verify the coalesced block lies within the 8-segment contiguous range.
+    if ((uintptr_t)coalesced < (uintptr_t)contig[0] ||
+        (uintptr_t)coalesced + 256 * 1024 >
+            (uintptr_t)contig[7] + SK32_SEG_SIZE) {
+      return 27;
+    }
+    sk_free_size(coalesced, 256 * 1024);
+    for (size_t i = 0; i < large_n; i++) {
+      sk_free_size(large_held[i], large_held_sz[i]);
+    }
+    for (size_t i = 0; i < drain_n; i++) {
+      sk_free_size(drain_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  // 8. OOM GC hook releasing 64 KiB segments followed by coalescing satisfies
+  //    a > 64 KiB allocation at the Wasm linear memory limit.
+  {
+    void* drain_held[128];
+    size_t drain_n = 0;
+    while (sk32_free_segs != NULL && drain_n < 128) {
+      drain_held[drain_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 28;
+    void* large_held[64];
+    size_t large_held_sz[64];
+    size_t large_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+      while (sk32_large_free[s] != NULL) {
+        if (large_n >= 64) return 29;
+        size_t sz = sk_size_of_slot((slot_t)s);
+        large_held[large_n] = sk_malloc(sz);
+        large_held_sz[large_n] = sz;
+        large_n++;
+      }
+    }
+    for (int i = 0; i < 4; i++) oom_release_segs[i] = sk_malloc(SK32_SEG_SIZE);
+    oom_hook_called = 0;
+    sk_memory_set_gc_oom_hook(release_segs_oom_hook);
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* after_gc = sk_malloc(256 * 1024);
+    heap_end = saved_end;
+    sk_memory_set_gc_oom_hook(NULL);
+    if (after_gc == NULL || oom_hook_called != 1) return 30;
+    sk_free_size(after_gc, 256 * 1024);
+    for (size_t i = 0; i < large_n; i++) {
+      sk_free_size(large_held[i], large_held_sz[i]);
+    }
+    for (size_t i = 0; i < drain_n; i++) {
+      sk_free_size(drain_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  // 9. Cross-list coalescing for persistent allocations: a contiguous 256 KiB
+  //    run split across `sk32_quarantine_p_segs` and `sk32_free_segs` coalesces
+  //    for `sk_palloc` while accounting `sk32_free_seg_count` accurately.
+  {
+    void* drain_held[128];
+    size_t drain_n = 0;
+    while (sk32_free_segs != NULL && drain_n < 128) {
+      drain_held[drain_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 31;
+    void* large_held[64];
+    size_t large_held_sz[64];
+    size_t large_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+      while (sk32_large_free[s] != NULL) {
+        if (large_n >= 64) return 32;
+        size_t sz = sk_size_of_slot((slot_t)s);
+        large_held[large_n] = sk_malloc(sz);
+        large_held_sz[large_n] = sz;
+        large_n++;
+      }
+    }
+    sk_memory_set_gc_oom_hook(dummy_gc_oom_hook);
+    // Bump 4 physically contiguous 64 KiB segments, interleaving persistent
+    // (quarantined on free) and non-persistent (`sk32_free_segs` on free).
+    void* m0 = sk_palloc(SK32_SEG_SIZE);
+    void* m1 = sk_malloc(SK32_SEG_SIZE);
+    void* m2 = sk_palloc(SK32_SEG_SIZE);
+    void* m3 = sk_malloc(SK32_SEG_SIZE);
+    sk_pfree_size(m0, SK32_SEG_SIZE);
+    sk_free_size(m1, SK32_SEG_SIZE);
+    sk_pfree_size(m2, SK32_SEG_SIZE);
+    sk_free_size(m3, SK32_SEG_SIZE);
+    if (sk32_free_seg_count != 2 || sk32_quarantine_p_segs == NULL) return 33;
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* p_merged = sk_palloc(256 * 1024);
+    heap_end = saved_end;
+    if (p_merged != m0) return 34;
+    if (sk32_free_seg_count != 0 || sk32_quarantine_p_segs != NULL) return 35;
+    sk_pfree_size(p_merged, 256 * 1024);
+    sk_memory_release_persistent_quarantine();
+    sk_memory_set_gc_oom_hook(NULL);
+    for (size_t i = 0; i < large_n; i++) {
+      sk_free_size(large_held[i], large_held_sz[i]);
+    }
+    for (size_t i = 0; i < drain_n; i++) {
+      sk_free_size(drain_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  if (total_size != baseline_total_size) return 36;
   return 0;
 }

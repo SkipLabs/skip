@@ -326,7 +326,8 @@ mutable class BuildRunner(
 
   // Collects packages reachable from `root_unit` in topological order
   // (dependencies before dependents), so each root only sees its own closure
-  // (dev-dependencies never leak from test roots into bin/cdylib roots).
+  // (dev-dependencies never leak from test roots into bin/cdylib roots, and
+  // build-script dependencies like `cc` never leak into normal targets).
   private readonly fun packages_for_root(root_unit: Unit): Array<Package> {
     visited_units = mutable UnorderedSet<Unit>[];
     other_depends_on_root = false;
@@ -335,6 +336,7 @@ mutable class BuildRunner(
     !scan = (u: Unit) -> {
       if (!visited_units.maybeInsert(u)) return void;
       for (dep in this.bctx.unit_graph[u]) {
+        if (dep.target.is_build_script()) continue;
         if (u.pkg.name() != root_name && dep.pkg.name() == root_name) {
           !other_depends_on_root = true
         };
@@ -348,7 +350,10 @@ mutable class BuildRunner(
     dfs = (_u: Unit) -> void;
     !dfs = (u: Unit) -> {
       if (!visited_units.maybeInsert(u)) return void;
-      for (dep in this.bctx.unit_graph[u]) dfs(dep);
+      for (dep in this.bctx.unit_graph[u]) {
+        if (dep.target.is_build_script()) continue;
+        dfs(dep)
+      };
       if (
         (other_depends_on_root || u.pkg.name() != root_name) &&
         seen_pkgs.maybeInsert(u.pkg.name())
@@ -364,6 +369,49 @@ mutable class BuildRunner(
       ordered.push(root_unit.pkg)
     };
     ordered.toArray()
+  }
+
+  // Extracts the minimal topological subplan needed to build and run any
+  // residual `build.sk` scripts (plus their host build-dependencies such as
+  // `cc`), without compiling normal `.sklib` targets.
+  private readonly fun build_script_subplan(
+    plan_units: Array<Unit>,
+  ): Array<Unit> {
+    needed = mutable UnorderedSet<Unit>[];
+    mark = (_u: Unit) -> void;
+    !mark = (u: Unit) -> {
+      if (!needed.maybeInsert(u)) return void;
+      for (dep in this.bctx.unit_graph[u]) mark(dep)
+    };
+    for (u in plan_units) {
+      if (u.target.is_build_script()) mark(u)
+    };
+    if (needed.isEmpty()) return Array[];
+    plan_units.filter(u -> needed.contains(u))
+  }
+
+  // Collects `BuildScriptOutput` per package name reachable from `root_unit`
+  // (matching `root_unit`'s arch, profile, and relocation model).
+  private readonly fun build_script_outputs_for_root(
+    root_unit: Unit,
+  ): Map<String, BuildScriptOutput> {
+    visited = mutable UnorderedSet<Unit>[];
+    out = mutable Map<String, BuildScriptOutput>[];
+    dfs = (_u: Unit) -> void;
+    !dfs = (u: Unit) -> {
+      if (!visited.maybeInsert(u)) return void;
+      this.build_script_unit_for(u).each(bs_unit ->
+        this.build_script_outputs.maybeGet(bs_unit).each(bs_out ->
+          out.set(u.pkg.name(), bs_out)
+        )
+      );
+      for (dep in this.bctx.unit_graph[u]) {
+        if (dep.target.is_build_script()) continue;
+        dfs(dep)
+      }
+    };
+    dfs(root_unit);
+    out.chill()
   }
 
   // Collects transitive `export-include` directories from dependency packages
@@ -399,33 +447,38 @@ mutable class BuildRunner(
     }
   }
 
-  // Stateless declarative build path: emits ONE flat `plan.toml` covering all
+  // Declarative build path (default): emits ONE flat `plan.toml` covering all
   // packages in topological order and invokes `skc --plan` ONCE with a single
   // `target/state.db` shared across targets, profiles, and binaries (zero
-  // per-module `.sklib`, zero incremental state in skargo).
+  // per-module `.sklib`). Any residual `build.sk` scripts (e.g. external
+  // packages) are run up-front and their `.a` / preamble / extra-source / env /
+  // link-arg outputs are fed directly into the plan.
   private mutable fun try_compile_declarative(check: Bool): Bool {
-    plan_units = this.build_plan{check};
-    explicit_decl = Environ.varOpt("SKARGO_DECLARATIVE")
-      .map(v -> v == "1" || v == "true")
+    decl_env = Environ.varOpt("SKARGO_DECLARATIVE").map(v ->
+      v.trim().lowercase()
+    );
+    opt_out = decl_env
+      .map(v -> v == "0" || v == "false" || v == "no" || v == "off")
       .default(false);
-    has_decl = explicit_decl;
-    for (u in plan_units) {
-      if (u.pkg.manifest.build_script_target().isSome()) {
-        if (explicit_decl) {
-          print_error(
-            `warning: SKARGO_DECLARATIVE requested but package '${u.pkg.name()}' has build.sk; falling back to hybrid .sklib path\n`,
-          )
-        };
-        return false
-      };
-      if (u.pkg.manifest.build.present) !has_decl = true
-    };
-    if (!has_decl) return false;
+    if (opt_out) return false;
+    explicit_decl = decl_env
+      .map(v -> v == "1" || v == "true" || v == "yes" || v == "on")
+      .default(false);
 
-    // Explicit `--lib`-only (.sklib) builds keep the standard sklib path.
+    // Explicit `.sklib` root targets (e.g. `skargo build --lib`, a lib-only
+    // package with no bins/tests/cdylib, or `[lib] type = ["sklib", "cdylib"]`)
+    // keep the `.sklib` emission path.
     if (
       !check &&
-      this.bctx.roots.all(u -> u.target.kind is LibTarget(LibraryTypeSklib _))
+      (this.bctx.roots.all(u ->
+        u.target.kind is LibTarget(LibraryTypeSklib _)
+      ) ||
+        (this.bctx.roots.any(u ->
+          u.target.kind is LibTarget(LibraryTypeSklib _)
+        ) &&
+          this.bctx.roots.any(u ->
+            u.target.kind is LibTarget(LibraryTypeCdylib _)
+          )))
     ) {
       return false
     };
@@ -439,6 +492,17 @@ mutable class BuildRunner(
         )
       };
       return false
+    };
+
+    // Compile and run only residual `build.sk` units (and their host
+    // build-dependencies) so their `.a` / preamble / extra-source / env /
+    // link-arg outputs can be fed into `plan.toml` without generating normal
+    // `.sklib` archives. Pass `check => false` so bin-only roots (skipped by
+    // `build_plan{check => true}`) still execute their `build.sk` dependencies.
+    plan_units = this.build_plan{check => false};
+    bs_plan = this.build_script_subplan(plan_units);
+    if (!bs_plan.isEmpty()) {
+      this.compile_serial(bs_plan, false)
     };
 
     // In check mode, remember which packages have a non-bin root so we only
@@ -521,6 +585,24 @@ mutable class BuildRunner(
       };
       target_tag = `${kind_prefix}-${unit.target.name}`;
 
+      bs_outputs = this.build_script_outputs_for_root(unit);
+      raw_bs_libs = mutable Vector<String>[];
+      // `pkgs` is ordered dependencies-before-dependents; emit static archives
+      // in reverse (dependents before dependencies) for left-to-right GNU `ld`.
+      pkg_idx = pkgs.size() - 1;
+      while (pkg_idx >= 0) {
+        pkg = pkgs[pkg_idx];
+        bs_outputs.maybeGet(pkg.name()).each(bs_out ->
+          for (lib in bs_out.libraries) {
+            raw_bs_libs.push(decl_resolve(pkg.root(), lib))
+          }
+        );
+        !pkg_idx = pkg_idx - 1
+      };
+      // Deduplicate keeping the *last* occurrence of each archive so shared
+      // archives remain after every library that may reference their symbols.
+      bs_static_libs = dedup_static_libs_last_seen(raw_bs_libs.toArray());
+
       plan_toml = emit_declarative_plan_toml(
         pkgs,
         root_pkg,
@@ -531,6 +613,7 @@ mutable class BuildRunner(
         unit.profile,
         is_cdylib,
         include_dev_deps,
+        bs_outputs,
       );
       plan_path = Path.join(layout.build, `plan-${target_tag}.toml`);
       decl_write_atomic(plan_path, plan_toml);
@@ -558,6 +641,10 @@ mutable class BuildRunner(
         }
       };
       skc.args(Array["--plan", plan_path]);
+      skc.args(profile_options);
+      if (!check && !bs_static_libs.isEmpty()) {
+        skc.args(bs_static_libs)
+      };
 
       has_llvm_units = pkgs.any(p -> !p.manifest.build.llvm_units.isEmpty());
       use_state_db = supports_state_db && !has_llvm_units;
@@ -2083,6 +2170,24 @@ private fun parse_link_args(
     }
   };
   Success((cmd, args.toArray()))
+}
+
+fun dedup_static_libs_last_seen(raw: Array<String>): Array<String> {
+  seen = mutable UnorderedSet<String>[];
+  rev = mutable Vector<String>[];
+  idx = raw.size() - 1;
+  while (idx >= 0) {
+    lib = raw[idx];
+    if (seen.maybeInsert(lib)) rev.push(lib);
+    !idx = idx - 1
+  };
+  out = mutable Vector<String>[];
+  ridx = rev.size() - 1;
+  while (ridx >= 0) {
+    out.push(rev[ridx]);
+    !ridx = ridx - 1
+  };
+  out.toArray()
 }
 
 module end;

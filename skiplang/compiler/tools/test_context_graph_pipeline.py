@@ -849,6 +849,178 @@ sources = [{json.dumps(str(ir_file))}]
         )
         self.assertIn("does not yet support [[llvm]] units", bad.stderr)
 
+    def test_multi_target_host_and_wasm32_overlay_zero_rebase(self):
+        prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
+        std_srcs = sorted(str(p) for p in (prelude_dir / "src").rglob("*.sk"))
+        shared = self.write(
+            "shared.sk",
+            "module Shared;\nfun base(): Int { 10 }\nmodule end;\n",
+        )
+        host_only = self.write(
+            "target_host.sk",
+            'module Target;\nfun tag(): String { "target-host-tag" }\nmodule end;\n',
+        )
+        wasm_only = self.write(
+            "target_wasm.sk",
+            'module Target;\nfun tag(): String { "target-wasm32-tag" }\nmodule end;\n',
+        )
+        app = self.write(
+            "app.sk",
+            "fun main(): void { print_string(`${Target.tag()}:${Shared.base()}`) }\n",
+        )
+        plan_host = self.write(
+            "plan_host.toml",
+            f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble64.ll"))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = {json.dumps([str(shared), str(host_only), str(app)])}
+""",
+        )
+        plan_wasm = self.write(
+            "plan_wasm.toml",
+            f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble32.ll"))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
+""",
+        )
+        out_host_ll = self.root / "target" / "app_host.ll"
+        out_wasm_ll = self.root / "target" / "app_wasm.ll"
+
+        host_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan_host),
+            "--export-function-as",
+            "main=skip_main",
+            "-O0",
+            "--no-inline",
+            "--emit=llvm-ir",
+            "-o",
+            str(out_host_ll),
+        ]
+        wasm_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan_wasm),
+            "--target=wasm32-unknown-unknown",
+            "--export-function-as",
+            "main=skip_main",
+            "-O0",
+            "--no-inline",
+            "--emit=llvm-ir",
+            "-o",
+            str(out_wasm_ll),
+        ]
+
+        # 1. Cold host build creates primary `frontend/<host>`.
+        r1 = self.run_skc(host_args)
+        st1 = parse_cg_trace(r1.stderr)
+        self.assertTrue(find_stage(st1, "frontend/")["executed"])
+
+        # 2. First wasm32 build (default mode, NO SKC_REBASE_AFTER) initializes
+        #    a data-only OverlayContext over `frontend/<host>` in O(1).
+        r2 = self.run_skc(wasm_args)
+        st2 = parse_cg_trace(r2.stderr)
+        fe2 = find_stage(st2, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe2["executed"])
+        self.assertTrue(fe2["cloned"])
+        self.assertFalse(fe2["rebased"])
+        wasm_ir2 = out_wasm_ll.read_text()
+        self.assertIn("wasm32-unknown-unknown", wasm_ir2)
+        self.assertIn("target-wasm32-tag", wasm_ir2)
+        self.assertNotIn("target-host-tag", wasm_ir2)
+
+        # 3. No-op wasm32 rerun hits O(1) cut-off!
+        r3 = self.run_skc(wasm_args)
+        st3 = parse_cg_trace(r3.stderr)
+        self.assertFalse(
+            find_stage(st3, "frontend/wasm32-unknown-unknown")["executed"]
+        )
+        self.assertFalse(find_stage(st3, "backend/")["executed"])
+        self.assertFalse(find_stage(st3, "link/")["executed"])
+
+        # 4. Three shared edits + an edit to the masked host-only file compiled
+        #    on host advance primary without needing periodic rebases on wasm32.
+        self.write(
+            "target_host.sk",
+            'module Target;\nfun tag(): String { "target-host-tag-v2" }\nmodule end;\n',
+        )
+        for val in (20, 30, 4242):
+            self.write(
+                "shared.sk",
+                f"module Shared;\nfun base(): Int {{ {val} }}\nmodule end;\n",
+            )
+            rh = self.run_skc(host_args)
+            sth = parse_cg_trace(rh.stderr)
+            self.assertTrue(find_stage(sth, "frontend/")["executed"])
+
+        # 5. Next wasm32 build advances base incrementally (`rebased=false`!)
+        #    and emits the updated shared constant while keeping wasm32 tag.
+        r5 = self.run_skc(wasm_args)
+        st5 = parse_cg_trace(r5.stderr)
+        fe5 = find_stage(st5, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe5["executed"])
+        self.assertFalse(fe5["cloned"])
+        self.assertFalse(fe5["rebased"])
+        self.assertTrue(find_stage(st5, "backend/")["executed"])
+        wasm_ir5 = out_wasm_ll.read_text()
+        self.assertIn("target-wasm32-tag", wasm_ir5)
+        self.assertNotIn("target-host-tag", wasm_ir5)
+        shared_base_fn = re.search(
+            r"define[^\n]*Shared\.base[^\n]*\n.*?\n\}", wasm_ir5, re.S
+        )
+        self.assertIsNotNone(shared_base_fn)
+        self.assertRegex(shared_base_fn.group(0), r"\bi64 4242\b")
+
+        # 6. Explicit SKC_FORCE_REBASE=1 re-seeds the overlay cleanly, and the
+        #    following no-op rerun hits O(1) cut-off with valid IR.
+        r6 = self.run_skc(wasm_args, extra_env={"SKC_FORCE_REBASE": "1"})
+        st6 = parse_cg_trace(r6.stderr)
+        fe6 = find_stage(st6, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe6["executed"])
+        self.assertTrue(fe6["rebased"])
+        wasm_ir6 = out_wasm_ll.read_text()
+        self.assertIn("target-wasm32-tag", wasm_ir6)
+        self.assertNotIn("target-host-tag", wasm_ir6)
+
+        r6_noop = self.run_skc(wasm_args)
+        st6_noop = parse_cg_trace(r6_noop.stderr)
+        self.assertFalse(
+            find_stage(st6_noop, "frontend/wasm32-unknown-unknown")["rebased"]
+        )
+        self.assertFalse(find_stage(st6_noop, "backend/")["executed"])
+        self.assertFalse(find_stage(st6_noop, "link/")["executed"])
+
+        # 7. Switching overlay -> clone (SKC_REBASE_AFTER=0) -> overlay on the
+        #    same state.db cleanly transitions both ways.
+        r7 = self.run_skc(wasm_args, extra_env={"SKC_REBASE_AFTER": "0"})
+        st7 = parse_cg_trace(r7.stderr)
+        fe7 = find_stage(st7, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe7["executed"])
+        self.assertTrue(fe7["rebased"])
+
+        r8 = self.run_skc(wasm_args)
+        st8 = parse_cg_trace(r8.stderr)
+        fe8 = find_stage(st8, "frontend/wasm32-unknown-unknown")
+        self.assertTrue(fe8["executed"])
+        self.assertTrue(fe8["rebased"])
+        self.assertIn("target-wasm32-tag", out_wasm_ll.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
