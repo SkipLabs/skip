@@ -71,8 +71,11 @@ untracked fun dir_bytes(dir: String): Int {
   total
 }
 
-@test
-fun test_lru_keeps_recent_and_refreshes_on_fresh_hit(): void {
+@allow_tracked_call
+untracked fun check_lru_keeps_recent_and_refreshes(
+  extra: Array<String>,
+  label: String,
+): void {
   skargo = skargo_exe() match {
   | Some(s) -> s
   | None() -> return void
@@ -80,7 +83,7 @@ fun test_lru_keeps_recent_and_refreshes_on_fresh_hit(): void {
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
   tmp_root = Path.join(
     Environ.varOpt("TMPDIR").default("/tmp"),
-    `skargo_prune_fp_lru_test_${Time.time_ns()}`,
+    `skargo_prune_fp_lru_${label}_test_${Time.time_ns()}`,
   );
   _ = system(`rm -rf ${tmp_root}`);
   try {
@@ -94,68 +97,48 @@ fun test_lru_keeps_recent_and_refreshes_on_fresh_hit(): void {
       "SKARGO_FINGERPRINT_MAX_MB" => "0",
     ];
 
-    // Verify both `--lib` (`.sklib` / compile_serial path) and default bin
-    // build (declarative or `.sklib` path depending on `skc`).
-    for (extra in Array[Array["--lib"], Array[]]) {
-      _ = system(`rm -rf ${Path.join(tmp_root, "target")}`);
-      fp_dir = Path.join(tmp_root, "target/.fingerprints");
+    fp_dir = Path.join(tmp_root, "target/.fingerprints");
 
-      // Build 0.1.0 -> retained.
-      write_file(
-        Path.join(tmp_root, "Skargo.toml"),
-        app_toml(prelude, "0.1.0"),
-      );
-      (ok1, err1) = run_build(skargo, tmp_root, extra, lru_env);
-      T.expectTrue(ok1, `build 0.1.0 failed:\n${err1}`);
-      dirs1 = list_app_fingerprint_dirs(fp_dir);
+    // Build 0.1.0 -> retained.
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.1.0"));
+    (ok1, err1) = run_build(skargo, tmp_root, extra, lru_env);
+    T.expectTrue(ok1, `build 0.1.0 failed:\n${err1}`);
+    dirs1 = list_app_fingerprint_dirs(fp_dir);
+    T.expectTrue(dirs1.size() > 0, "expected app fingerprint dir after 0.1.0");
+
+    // Build 0.2.0 -> both 0.1.0 and 0.2.0 retained (keep=2).
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.2.0"));
+    (ok2, err2) = run_build(skargo, tmp_root, extra, lru_env);
+    T.expectTrue(ok2, `build 0.2.0 failed:\n${err2}`);
+    dirs12 = list_app_fingerprint_dirs(fp_dir);
+    T.expectEq(dirs12.size(), dirs1.size() * 2);
+    dirs2 = dirs12.filter(d -> !dirs1.contains(d));
+    T.expectEq(dirs2.size(), dirs1.size());
+
+    // Re-build 0.1.0 (fresh hit) -> refreshes 0.1.0's `last-used` so it
+    // becomes newer than 0.2.0.
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.1.0"));
+    (ok1b, err1b) = run_build(skargo, tmp_root, extra, lru_env);
+    T.expectTrue(ok1b, `fresh rebuild 0.1.0 failed:\n${err1b}`);
+    T.expectEq(list_app_fingerprint_dirs(fp_dir).size(), dirs1.size() * 2);
+
+    // Build 0.3.0 -> LRU cap=2 evicts 0.2.0 (oldest) and keeps 0.1.0 + 0.3.0.
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.3.0"));
+    (ok3, err3) = run_build(skargo, tmp_root, extra, lru_env);
+    T.expectTrue(ok3, `build 0.3.0 failed:\n${err3}`);
+    dirs_after = list_app_fingerprint_dirs(fp_dir);
+    T.expectEq(dirs_after.size(), dirs1.size() * 2);
+    for (d in dirs1) {
       T.expectTrue(
-        dirs1.size() > 0,
-        "expected app fingerprint dir after 0.1.0",
-      );
-
-      // Build 0.2.0 -> both 0.1.0 and 0.2.0 retained (keep=2).
-      write_file(
-        Path.join(tmp_root, "Skargo.toml"),
-        app_toml(prelude, "0.2.0"),
-      );
-      (ok2, err2) = run_build(skargo, tmp_root, extra, lru_env);
-      T.expectTrue(ok2, `build 0.2.0 failed:\n${err2}`);
-      dirs12 = list_app_fingerprint_dirs(fp_dir);
-      T.expectEq(dirs12.size(), dirs1.size() * 2);
-      dirs2 = dirs12.filter(d -> !dirs1.contains(d));
-      T.expectEq(dirs2.size(), dirs1.size());
-
-      // Re-build 0.1.0 (fresh hit) -> refreshes 0.1.0's `last-used` so it
-      // becomes newer than 0.2.0.
-      write_file(
-        Path.join(tmp_root, "Skargo.toml"),
-        app_toml(prelude, "0.1.0"),
-      );
-      (ok1b, err1b) = run_build(skargo, tmp_root, extra, lru_env);
-      T.expectTrue(ok1b, `fresh rebuild 0.1.0 failed:\n${err1b}`);
-      T.expectEq(list_app_fingerprint_dirs(fp_dir).size(), dirs1.size() * 2);
-
-      // Build 0.3.0 -> LRU cap=2 evicts 0.2.0 (oldest) and keeps 0.1.0 + 0.3.0.
-      write_file(
-        Path.join(tmp_root, "Skargo.toml"),
-        app_toml(prelude, "0.3.0"),
-      );
-      (ok3, err3) = run_build(skargo, tmp_root, extra, lru_env);
-      T.expectTrue(ok3, `build 0.3.0 failed:\n${err3}`);
-      dirs_after = list_app_fingerprint_dirs(fp_dir);
-      T.expectEq(dirs_after.size(), dirs1.size() * 2);
-      for (d in dirs1) {
-        T.expectTrue(
-          dirs_after.contains(d),
-          `recently refreshed 0.1.0 dir ${d} should have been kept`,
-        )
-      };
-      for (d in dirs2) {
-        T.expectFalse(
-          dirs_after.contains(d),
-          `least-recently-used 0.2.0 dir ${d} should have been evicted`,
-        )
-      }
+        dirs_after.contains(d),
+        `recently refreshed 0.1.0 dir ${d} should have been kept`,
+      )
+    };
+    for (d in dirs2) {
+      T.expectFalse(
+        dirs_after.contains(d),
+        `least-recently-used 0.2.0 dir ${d} should have been evicted`,
+      )
     };
     _ = system(`rm -rf ${tmp_root}`)
   } catch {
@@ -163,6 +146,19 @@ fun test_lru_keeps_recent_and_refreshes_on_fresh_hit(): void {
     _ = system(`rm -rf ${tmp_root}`);
     throw e
   }
+}
+
+// Verify `--lib` (`.sklib` / compile_serial path) LRU fingerprint pruning.
+@test
+fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_lib(): void {
+  check_lru_keeps_recent_and_refreshes(Array["--lib"], "lib")
+}
+
+// Verify default bin build (declarative or `.sklib` path depending on `skc`)
+// LRU fingerprint pruning.
+@test
+fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_bin(): void {
+  check_lru_keeps_recent_and_refreshes(Array[], "bin")
 }
 
 @test
