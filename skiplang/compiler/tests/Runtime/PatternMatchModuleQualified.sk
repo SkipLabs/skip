@@ -22,6 +22,16 @@ base class Node {
   | Other()
 }
 
+class Elem()
+base class AnyBox
+class Box<+T>(v: T) extends AnyBox
+class EmptyBox() extends AnyBox
+base class MaybeBox<+T> {
+  children =
+  | SomeBox(v: T)
+  | NoBox()
+}
+
 module end;
 
 module Runtime_PatternMatchModuleQualified;
@@ -61,6 +71,14 @@ fun testTuple(p: (PMQMod.Node, PMQMod.Node)): Bool {
   }
 }
 
+fun testTparamShadow<A>(x: PMQMod.Node, _unused: A): Bool {
+  x is PMQMod.(A _ | B _)
+}
+
+fun testGenericPatterns<T>(b: PMQMod.AnyBox, typed: PMQMod.MaybeBox<T>): Bool {
+  (b is PMQMod.(Box<Elem> _)) && (typed is PMQMod.(SomeBox<T> _))
+}
+
 @exptest
 fun main(): void {
   print_string(
@@ -76,7 +94,16 @@ fun main(): void {
       PMQMod.A(1),
     )} ${testTuple((PMQMod.A(1), PMQMod.B(2)))} ${testTuple(
       (PMQMod.B(2), PMQMod.A(1)),
-    )}`,
+    )} ${testTparamShadow(PMQMod.A(1), 0)} ${testTparamShadow(
+      PMQMod.Other(),
+      0,
+    )} ${testGenericPatterns(
+      PMQMod.Box(PMQMod.Elem()),
+      PMQMod.SomeBox(1),
+    )} ${testGenericPatterns(
+      PMQMod.Box(42),
+      PMQMod.SomeBox(1),
+    )} ${testGenericPatterns(PMQMod.Box(PMQMod.Elem()), PMQMod.NoBox())}`,
   )
 }
 
