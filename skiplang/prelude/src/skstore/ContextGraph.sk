@@ -460,7 +460,9 @@ private fun ensureSystemGraph(sysCtx: mutable Context): void {
 
         needsRebase = spec.clonePolicy match {
         | Some(cp) ->
-          policyChanged = st.appliedClonePolicy != spec.clonePolicy;
+          policyChanged =
+            st.appliedClonePolicy.map(c -> c.sourceStage) !=
+            Some(cp.sourceStage);
           sourceDiverged = sourceStateOpt match {
           | Some(srcSt) ->
             (srcSt.lineageGen != st.sourceLineageGen) ||
@@ -948,7 +950,7 @@ mutable class ContextGraph private {
   private mutable localSysCtx: ?Context,
   private reconciledInSession: mutable Map<
     String,
-    (?StageBuilder, Array<StageMountDep>, Int, Tick),
+    (?StageBuilder, Array<StageMountDep>, Bool, Int, Tick),
   >,
   private mutable forcedRebases: SortedSet<String>,
   private mutable pendingRemovals: SortedSet<String>,
@@ -1434,6 +1436,32 @@ mutable class ContextGraph private {
     // builder whose `clonePolicy.sourceStage` was removed or demoted so
     // `/sys/stages/` remains valid and keeps star topology across partial
     // `removeStage(primary)` calls.
+    // Pass 1: Prefer electing an unregistered peer that already has a
+    // committed snapshot before falling back to uncommitted specs.
+    for (existingId in prevStageIds) {
+      if (
+        !removedIdSet.contains(existingId) &&
+        !this.stages.containsKey(existingId) &&
+        hasCommittedSnap(existingId)
+      ) {
+        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
+          ps.peerGroup.each(g -> {
+            if (!groupPrimaries.containsKey(g)) {
+              groupPrimaries.set(g, existingId);
+              if (ps.clonePolicy.isSome()) {
+                stagesDir.writeArray(
+                  sysCtx,
+                  SID(existingId),
+                  Array[ps with {clonePolicy => None()}],
+                )
+              }
+            }
+          })
+        )
+      }
+    };
+    // Pass 2: Re-point all remaining unregistered peers to their group's
+    // primary (or elect a fallback primary if none had a committed snapshot).
     for (existingId in prevStageIds) {
       if (
         !removedIdSet.contains(existingId) &&
@@ -1441,7 +1469,8 @@ mutable class ContextGraph private {
       ) {
         stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
           ps.peerGroup.each(g ->
-            ps.clonePolicy.each(cp -> {
+            ps.clonePolicy match {
+            | Some(cp) ->
               if (
                 removedIdSet.contains(cp.sourceStage) ||
                 groupPrimaries.maybeGet(g) != Some(cp.sourceStage)
@@ -1459,7 +1488,23 @@ mutable class ContextGraph private {
                   Array[ps with {clonePolicy => nextPolicy}],
                 )
               }
-            })
+            | None() ->
+              groupPrimaries.maybeGet(g).each(primaryId -> {
+                if (primaryId != existingId) {
+                  stagesDir.writeArray(
+                    sysCtx,
+                    SID(existingId),
+                    Array[
+                      ps with {
+                        clonePolicy => Some(
+                          ClonePolicy{sourceStage => primaryId},
+                        ),
+                      },
+                    ],
+                  )
+                }
+              })
+            }
           )
         )
       }
@@ -1653,9 +1698,13 @@ mutable class ContextGraph private {
         isReconciled =
           !doCloneOrRebase &&
           (existingOpt, this.reconciledInSession.maybeGet(id)) match {
-          | (Some(curSnap), Some((prevB, prevD, prevCommitId, prevTick))) ->
+          | (
+            Some(curSnap),
+            Some((prevB, prevD, prevWasCloned, prevCommitId, prevTick)),
+          ) ->
             prevB == spec.builder &&
               prevD == spec.deps &&
+              prevWasCloned == spec.clonePolicy.isSome() &&
               prevCommitId > 0 &&
               inv.commitId == prevCommitId &&
               curSnap.getTick() == prevTick
@@ -1802,6 +1851,7 @@ mutable class ContextGraph private {
         (
           spec.builder,
           spec.deps,
+          spec.clonePolicy.isSome(),
           workingCommitIds.maybeGet(id).default(0),
           snap.getTick(),
         ),

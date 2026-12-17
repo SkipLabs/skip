@@ -2871,4 +2871,232 @@ fun testContextGraphPeerCloneGroupEdgeCasesAndSameRunRebase(): void {
   }
 }
 
+@test
+fun testContextGraphSameSessionClonePromotionRunsBuilder(): void {
+  prefix = `test_cg_promo_${Time.time_ns()}:`;
+  aDir = SKStore.DirName::create("/promo/a/");
+  bDir = SKStore.DirName::create("/promo/b/");
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+  try {
+    g0 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g0.addStageFun{
+      id => "A",
+      build => (g, _ups) ~> {
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          aDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(1))],
+        )
+      },
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    _ = g0.run{targets => Some(Array["A"])};
+
+    // Same ContextGraph instance g1 first runs B as a clone of A, then removes A
+    // and promotes B to primary.
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "B",
+      build => (g, _ups) ~> {
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          aDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(1))],
+        );
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          bDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(2))],
+        )
+      },
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    r1 = g1.run{targets => Some(Array["B"])};
+    T.expectTrue(r1.stage("B").cloned);
+    T.expectFalse(
+      g1.read("B", ctx -> ctx.unsafeMaybeGetEagerDir(bDir).isSome()),
+    );
+
+    g1.removeStage("A");
+    _ = g1.run{targets => Some(Array["B"])};
+    T.expectTrue(
+      g1.read("B", ctx -> ctx.unsafeMaybeGetEagerDir(bDir).isSome()),
+    );
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphRaisingOrDisablingRebaseThresholdDoesNotRebase(): void {
+  prefix = `test_cg_thresh_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/thresh/in/");
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+  makeBuild = () ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    };
+  try {
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "A",
+      build => makeBuild(),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    g1.addStageFun{
+      id => "B",
+      build => makeBuild(),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 2},
+      ),
+    };
+    r1 = g1.run{};
+    T.expectTrue(r1.stage("B").cloned);
+
+    // Reopen with rebaseAfterCommonEdits disabled (0) and no edits -> must not rebase.
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "B",
+      build => makeBuild(),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    r2 = g2.run{targets => Some(Array["B"])};
+    T.expectFalse(r2.stage("B").rebased);
+    T.expectFalse(r2.stage("B").executed);
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphUnregisteredRehomingPrefersCommittedPeer(): void {
+  prefix = `test_cg_rehome_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/rehome/in/");
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+  makeBuild = (v: Int) ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(v))],
+      )
+    };
+  try {
+    // Persist P (primary, committed), A (clone of P, uncommitted), B (clone of P, committed).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "P",
+      build => makeBuild(1),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    g1.addStageFun{
+      id => "A",
+      build => makeBuild(2),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    g1.addStageFun{
+      id => "B",
+      build => makeBuild(3),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    r1 = g1.run{targets => Some(Array["P", "B"])};
+    T.expectFalse(r1.stage("P").cloned);
+    T.expectTrue(r1.stage("B").cloned);
+
+    // Partial builder removes primary P while A and B are unregistered.
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.removeStage("P");
+    g2.addStageFun{id => "X", build => makeBuild(9)};
+    _ = g2.run{targets => Some(Array["X"])};
+
+    // New peer C in group "g" should clone from committed B (not find no primary!).
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStageFun{
+      id => "C",
+      build => makeBuild(4),
+      peerGroup => Some(
+        SKStore.PeerCloneGroup{group => "g", rebaseAfterCommonEdits => 0},
+      ),
+    };
+    r3 = g3.run{targets => Some(Array["C"])};
+    T.expectTrue(r3.stage("C").cloned);
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
 module end;
