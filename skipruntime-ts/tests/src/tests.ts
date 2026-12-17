@@ -603,6 +603,28 @@ const booleanRoundtripService = {
   createGraph: (ic: Input_BS) => ic,
 };
 
+// JS↔Skip numeric bridge edge-case service (see BRIDGE_EDGE_CASES.md)
+
+class IdentityMapper implements Mapper<Json, Json, Json, Json> {
+  mapEntry(key: Json, values: Values<Json>): Iterable<[Json, Json]> {
+    return values.toArray().map((v) => [key, v]);
+  }
+}
+
+type Input_JJ = { readonly input: EagerCollection<Json, Json> };
+
+class IdentityResource implements Resource<Input_JJ> {
+  instantiate(cs: Input_JJ): EagerCollection<Json, Json> {
+    return cs.input.map(IdentityMapper);
+  }
+}
+
+const identityService = {
+  inputs: { input: new InputDefinition<Json, Json>() },
+  resources: { identity: IdentityResource },
+  createGraph: (ic: Input_JJ) => ic,
+};
+
 // testBooleanValueInObjectRoundtrip (#1540) - a boolean computed inside a
 // mapper and nested in an object value must stay a JSON boolean on both the
 // getAll read path and the subscription/notify (SSE) path, not become 0/1.
@@ -3345,6 +3367,60 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
     } finally {
       gate.release?.();
       await reloadP?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  // JS↔Skip numeric bridge edge-case tests (see BRIDGE_EDGE_CASES.md)
+
+  it("testNumericBridgeRejectsNonFinite", async () => {
+    const service = await initService(identityService);
+    try {
+      for (const [key, bad] of [
+        ["nan_val", Number.NaN],
+        ["pos_inf", Number.POSITIVE_INFINITY],
+        ["neg_inf", Number.NEGATIVE_INFINITY],
+      ] as const) {
+        await expect(() =>
+          service.update("input", [[key, [bad]]]),
+        ).toBeRejectedWith(RangeError, /non-finite/i);
+      }
+      // Service remains healthy after rejected updates.
+      await service.update("input", [["ok", [42]]]);
+      expect(await service.getAll("identity")).toEqual([["ok", [42]]]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testNumericBridgeBoundaryRoundtrip", async () => {
+    const service = await initService(identityService);
+    try {
+      // Safe integers, signed Int64 boundaries, and finite integer-valued
+      // doubles outside signed Int64 range (which must route to CJFloat rather
+      // than overflowing createCJInt).
+      const entries: [string, number][] = [
+        ["zero", 0],
+        ["max_safe_int", Number.MAX_SAFE_INTEGER],
+        ["min_safe_int", Number.MIN_SAFE_INTEGER],
+        ["int64_min", -9223372036854775808],
+        ["max_double_below_int64_max", 9223372036854774784],
+        ["int64_upper_bound", 9223372036854775808],
+        ["below_int64_min", -9223372036854777856],
+        ["large_pos_float", 1e20],
+        ["large_neg_float", -1e20],
+        ["max_value", Number.MAX_VALUE],
+        ["neg_max_value", -Number.MAX_VALUE],
+      ];
+      await service.update(
+        "input",
+        entries.map(([k, v]) => [k, [v]]),
+      );
+      const result = new Map(await service.getAll("identity"));
+      for (const [k, expected] of entries) {
+        expect(result.get(k)).toEqual([expected]);
+      }
+    } finally {
       await service.close();
     }
   });

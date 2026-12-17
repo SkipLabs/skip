@@ -414,6 +414,14 @@ class ObjectHandle<T extends Internal.CJSON> {
   }
 }
 
+// Signed 64-bit integer bounds representable as IEEE-754 double:
+// -(2^63) is exact in both IEEE-754 double and int64; +(2^63) is the smallest
+// double strictly above INT64_MAX (2^63 - 1), so finite integers in
+// [INT64_MIN_FLOAT, INT64_UPPER_BOUND_FLOAT) convert cleanly to int64 without
+// UB or Wasm trap.
+const INT64_MIN_FLOAT = -9223372036854775808;
+const INT64_UPPER_BOUND_FLOAT = 9223372036854775808;
+
 export function exportJSON(
   binding: Binding,
   value: Exportable,
@@ -423,7 +431,16 @@ export function exportJSON(
   } else if (typeof value == "boolean") {
     return binding.SKIP_SKJSON_createCJBool(value);
   } else if (typeof value == "number") {
-    if (value === Math.trunc(value)) {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${value}' to JSON.`,
+      );
+    }
+    if (
+      value === Math.trunc(value) &&
+      value >= INT64_MIN_FLOAT &&
+      value < INT64_UPPER_BOUND_FLOAT
+    ) {
       return binding.SKIP_SKJSON_createCJInt(value);
     } else {
       return binding.SKIP_SKJSON_createCJFloat(value);
