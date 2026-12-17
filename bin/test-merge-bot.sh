@@ -1056,6 +1056,28 @@ FAKENH
                 "$(dependabot_merge_method_from_rules true '[]')" \
                 "$(dependabot_merge_method_from_rules false '[]')"
         )"
+
+    # parse_fixer_verdict: OK, RETRIED, RETRY, NONTRIVIAL, and missing file
+    local vf_td vf_rc
+    vf_td=$(mktemp -d)
+    printf 'OK\n' >"$vf_td/ok"
+    vf_rc=0; parse_fixer_verdict "$vf_td/ok" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: OK" "0/ok/" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'RETRIED: skdb runner preemption (follow-up PR: https://github.com/mistralai/skip/pull/999)\n' >"$vf_td/retried"
+    vf_rc=0; parse_fixer_verdict "$vf_td/retried" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: RETRIED with reason and follow-up PR" \
+        "0/retried/skdb runner preemption (follow-up PR: https://github.com/mistralai/skip/pull/999)" \
+        "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'RETRY: transient npm ETIMEDOUT\n' >"$vf_td/retry"
+    vf_rc=0; parse_fixer_verdict "$vf_td/retry" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: RETRY" "0/retry/transient npm ETIMEDOUT" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'NONTRIVIAL: needs design choice\n' >"$vf_td/nt"
+    vf_rc=0; parse_fixer_verdict "$vf_td/nt" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: NONTRIVIAL" "1/nontrivial/NONTRIVIAL: needs design choice" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    vf_rc=0; parse_fixer_verdict "$vf_td/missing" "agent exit=2" || vf_rc=$?
+    check "parse_fixer_verdict: missing file uses fallback" "1/nontrivial/agent exit=2" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    rm -rf "$vf_td"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

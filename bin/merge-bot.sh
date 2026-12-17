@@ -66,6 +66,7 @@
 #   retry-red [--include-unautod] [pr]
 #                        Rebase & re-trigger CI on red-CI queued PRs (optional
 #                        single PR #; --include-unautod also retries bot-disabled)
+#   retry-ci <pr>        Retry failed Buildkite job(s) on a PR via Buildkite API
 #   dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
 #                        Integrated Dependabot security-PR watch for this repo
 #   pause | resume       Gracefully pause/resume the running daemon
@@ -188,6 +189,7 @@ DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
+RETRY_SETTLE_SECONDS=${MERGE_BOT_RETRY_SETTLE_SECONDS:-60} # grace window after retrying failed Buildkite jobs before status flips PENDING
 # Branch protection on main requires the Buildkite commit status context
 # (`buildkite/skip` on mistralai/skip, `buildkite/skjs` on mistralai/skjs).
 # Red-CI detection inspects all `buildkite/*` StatusContexts (plus legacy
@@ -1088,6 +1090,63 @@ enrich_buildkite_jobs() { # stdin = PR array JSON (or single PR JSON with $1="si
         printf '%s' "$input" | jq --argjson jm "$job_map" '[.[] | if $jm[(.number|tostring)] != null then . + {bkJobs: $jm[(.number|tostring)]} else . end]'
     fi
 }
+
+retry_buildkite_failed_jobs() { # $1=pr — retries failed/timed-out Buildkite script jobs via API; rc 0 if retried or already running/passed
+    local n=$1 tok pj url org pipe bnum resp state retried=0 jid jname
+    resolve_repo
+    tok=$(read_buildkite_token)
+    if [ -z "$tok" ]; then
+        log "PR $n: cannot retry Buildkite jobs via API (no BUILDKITE_API_TOKEN / MERGE_BOT_BUILDKITE_TOKEN / bk.yaml)"
+        return 1
+    fi
+    command -v curl >/dev/null 2>&1 || { log "PR $n: curl not found"; return 1; }
+    pj=$(ghw pr view "$n" --json statusCheckRollup 2>>"$LOG_FILE") || return 1
+    url=$(jq -r '[.statusCheckRollup[]? | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and (.targetUrl != null)) | .targetUrl] | first // empty' <<<"$pj" 2>/dev/null || true)
+    if [[ ! "$url" =~ ^https://buildkite\.com/([^/]+)/([^/]+)/builds/([0-9]+) ]]; then
+        log "PR $n: no Buildkite build URL found in statusCheckRollup"
+        return 1
+    fi
+    org="${BASH_REMATCH[1]}" pipe="${BASH_REMATCH[2]}" bnum="${BASH_REMATCH[3]}"
+    resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $tok" \
+        "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum" 2>>"$LOG_FILE") || {
+        log "PR $n: failed to fetch Buildkite build $org/$pipe#$bnum"
+        return 1
+    }
+    state=$(jq -r '.state // ""' <<<"$resp" 2>/dev/null || true)
+    case "$state" in
+        running | scheduled | passed)
+            log "PR $n: Buildkite build $org/$pipe#$bnum is already $state"
+            return 0
+            ;;
+    esac
+    while IFS=$'\t' read -r jid jname; do
+        [ -n "$jid" ] || continue
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY-RUN: would retry Buildkite job $jid ($jname) on $org/$pipe#$bnum"
+            retried=$((retried + 1))
+            continue
+        fi
+        if curl -fsS --max-time 15 -X PUT -H "Authorization: Bearer $tok" \
+            "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum/jobs/$jid/retry" >/dev/null 2>>"$LOG_FILE"; then
+            log "PR $n: retried Buildkite job '$jname' ($jid) on $org/$pipe#$bnum"
+            retried=$((retried + 1))
+        else
+            log "PR $n: failed to retry Buildkite job '$jname' ($jid) on $org/$pipe#$bnum (token needs write_builds scope)"
+        fi
+    done < <(jq -r '.jobs[]? | select(.type == "script" and ((.state // "") | IN("failed", "timed_out")) and (.id != null)) | [.id, (.name // .step_key // .id)] | @tsv' <<<"$resp" 2>/dev/null || true)
+    if [ "$retried" -gt 0 ]; then
+        return 0
+    fi
+    log "PR $n: no retryable failed Buildkite script jobs found on $org/$pipe#$bnum (state=$state)"
+    return 1
+}
+
+cmd_retry_ci() { # $1=pr — CLI helper to retry failed Buildkite jobs on a PR
+    local n=${1:-}
+    [ -n "$n" ] || die "retry-ci: PR number required"
+    retry_buildkite_failed_jobs "$n"
+}
+
 scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes the selected PR array
     local jqprog=$1 owner skip_json prs
     owner=${REPO%%/*}
@@ -3519,16 +3578,20 @@ prune_orphaned_worktrees() { # cleans up pr-* worktrees and mergebot/pr-* refs f
 # GitHub side: wait / comment / unauto
 # ---------------------------------------------------------------------------
 
-cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head sha]
+cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head sha] [$4=settle-seconds]
     local n=$1
     local timeout=${2:-$CI_TIMEOUT}
     local head=${3:-}
+    local settle_override=${4:-}
     resolve_repo
     local start_s=$SECONDS
     local deadline=$((SECONDS + timeout))
     local head_seen=0
-    local settle_deadline=0 last_wait_sig="" last_wait_log_s=-300 last_dedup_s=$SECONDS
-    if [ -n "$head" ]; then
+    local settle_deadline=0 retry_settle=0 last_wait_sig="" last_wait_log_s=-300 last_dedup_s=$SECONDS
+    if [ -n "$settle_override" ] && [[ "$settle_override" =~ ^[0-9]+$ ]] && [ "$settle_override" -gt 0 ]; then
+        settle_deadline=$((start_s + settle_override))
+        retry_settle=1
+    elif [ -n "$head" ]; then
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
     while :; do
@@ -3548,6 +3611,12 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         mss=$(jq -r .mss <<<"$ev")
         mergeable=$(jq -r .mergeable <<<"$ev")
         pending=$(jq -r .pending <<<"$ev")
+        # Once a retried build flips back to PENDING on GitHub, stop suppressing
+        # failures so any genuine failure on the retried run is caught promptly.
+        if [ "$retry_settle" = "1" ] && [ "${pending:-0}" -gt 0 ]; then
+            settle_deadline=0
+            retry_settle=0
+        fi
         checks_done=$(jq -r '.checks_done // 0' <<<"$ev")
         checks_total=$(jq -r '.checks_total // 0' <<<"$ev")
         checks_kind=$(jq -r '.checks_kind // "checks"' <<<"$ev")
@@ -3872,8 +3941,44 @@ EOF
     echo "$out"
 }
 
+FIXER_OUTCOME=""
 FIXER_REASON=""
-run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
+parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|nontrivial) & FIXER_REASON
+    local vfile=$1 fallback=${2:-"no verdict"} line=""
+    FIXER_OUTCOME="nontrivial"
+    FIXER_REASON=$fallback
+    if [ -f "$vfile" ]; then
+        line=$(head -n 1 "$vfile" 2>/dev/null | tr -d '\r' || true)
+    fi
+    case "$line" in
+        OK | OK[[:space:]:-]*)
+            FIXER_OUTCOME="ok"
+            FIXER_REASON=""
+            return 0
+            ;;
+        RETRIED | RETRIED[[:space:]:-]*)
+            FIXER_OUTCOME="retried"
+            FIXER_REASON=${line#RETRIED}
+            FIXER_REASON=${FIXER_REASON#*:}
+            FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            return 0
+            ;;
+        RETRY | RETRY[[:space:]:-]*)
+            FIXER_OUTCOME="retry"
+            FIXER_REASON=${line#RETRY}
+            FIXER_REASON=${FIXER_REASON#*:}
+            FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            return 0
+            ;;
+        *)
+            FIXER_OUTCOME="nontrivial"
+            [ -n "$line" ] && FIXER_REASON=$line
+            return 1
+            ;;
+    esac
+}
+
+run_fixer() { # $1=template $2=pr $3=info json; returns 0 on OK/RETRIED/RETRY (sets FIXER_OUTCOME & FIXER_REASON)
     local template=$1 n=$2 info=$3
     local work verdict prompt cmd arc
     work=$(jq -r .worktree <<<"$info")
@@ -3882,6 +3987,7 @@ run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
     cmd="$AGENT_CMD"
     if [ -z "$cmd" ]; then
         command -v vibe >/dev/null 2>&1 || {
+            FIXER_OUTCOME="nontrivial"
             FIXER_REASON="no fixer agent available (vibe not on PATH; set MERGE_BOT_AGENT_CMD)"
             return 1
         }
@@ -3899,12 +4005,14 @@ run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
     log "PR $n: spawning fixer ($template): $cmd"
     arc=0
     bash -c "$cmd" >>"$LOG_FILE" 2>&1 || arc=$?
-    if [ -f "$verdict" ] && head -n 1 "$verdict" | grep -q '^OK'; then
-        log "PR $n: fixer verdict OK"
+    if parse_fixer_verdict "$verdict" "agent exit=$arc"; then
+        if [ "$FIXER_OUTCOME" = "ok" ]; then
+            log "PR $n: fixer verdict OK"
+        else
+            log "PR $n: fixer verdict ${FIXER_OUTCOME} (${FIXER_REASON:-transient CI failure})"
+        fi
         return 0
     fi
-    FIXER_REASON="agent exit=$arc"
-    if [ -f "$verdict" ]; then FIXER_REASON=$(head -n 1 "$verdict"); fi
     log "PR $n: fixer verdict NONTRIVIAL: $FIXER_REASON"
     return 1
 }
@@ -4043,13 +4151,14 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
 
 wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIMEOUT, AUTO_OFF, NOT_READY
     local n=$1 out=$2
-    local attempts=0 wout wrc body cinfo
+    local attempts=0 wout wrc body cinfo settle_override=""
     while :; do
         wrc=0
         local head
         head=$(jq -r '.head // .new_head // ""' <<<"$out")
         set_bot_action "waiting for CI on PR #$n"
-        wout=$(cmd_wait "$n" "" "$head") || wrc=$?
+        wout=$(cmd_wait "$n" "" "$head" "$settle_override") || wrc=$?
+        settle_override=""
         case $wrc in
             0)
                 log "PR $n: merged"
@@ -4077,22 +4186,36 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 set_bot_action "fixing CI on PR #$n (fixer agent, attempt $attempts/$CI_FIX_ATTEMPTS)"
                 cinfo=$(ci_fixer_info "$n")
                 if run_fixer fix-ci.md "$n" "$cinfo"; then
-                    do_push "$n" 1 || return 1
-                    out=$PUSH_OUT
-                    # If the fixer made no new commit (e.g. PR already merged or
-                    # already green on the same head, or nothing left to fix),
-                    # check if it merged/closed, otherwise re-evaluate wait.
-                    if [ "$(jq -r '.state // ""' <<<"$out")" = "MERGED" ]; then
-                        log "PR $n: merged while fixer ran"
-                        cmd_abort "$n" >/dev/null 2>&1 || true
-                        return 0
+                    if [ "$FIXER_OUTCOME" = "retried" ]; then
+                        log "PR $n: transient failure retried by fixer (${FIXER_REASON:-no detail}); waiting for retried CI"
+                        settle_override=$RETRY_SETTLE_SECONDS
+                        continue
                     fi
-                    if [ "$(jq -r '.state // ""' <<<"$out")" = "CLOSED" ]; then
-                        log "PR $n: closed while fixer ran"
-                        cmd_abort "$n" >/dev/null 2>&1 || true
-                        return "$EXIT_NOT_READY"
+                    if [ "$FIXER_OUTCOME" = "retry" ]; then
+                        log "PR $n: fixer requested Buildkite job retry (${FIXER_REASON:-transient failure})"
+                        if retry_buildkite_failed_jobs "$n"; then
+                            settle_override=$RETRY_SETTLE_SECONDS
+                            continue
+                        fi
+                        FIXER_REASON="transient failure (${FIXER_REASON:-retry requested}), but automatic Buildkite job retry failed (configure BUILDKITE_API_TOKEN with write_builds scope or Buildkite MCP)"
+                    else
+                        do_push "$n" 1 || return 1
+                        out=$PUSH_OUT
+                        # If the fixer made no new commit (e.g. PR already merged or
+                        # already green on the same head, or nothing left to fix),
+                        # check if it merged/closed, otherwise re-evaluate wait.
+                        if [ "$(jq -r '.state // ""' <<<"$out")" = "MERGED" ]; then
+                            log "PR $n: merged while fixer ran"
+                            cmd_abort "$n" >/dev/null 2>&1 || true
+                            return 0
+                        fi
+                        if [ "$(jq -r '.state // ""' <<<"$out")" = "CLOSED" ]; then
+                            log "PR $n: closed while fixer ran"
+                            cmd_abort "$n" >/dev/null 2>&1 || true
+                            return "$EXIT_NOT_READY"
+                        fi
+                        continue
                     fi
-                    continue
                 fi
                 body=$(mktemp)
                 comment_ci_failed "$n" "$(jq -r '.head // .new_head // "?"' <<<"$out")" \
@@ -4814,6 +4937,7 @@ main() {
         resume) cmd_resume "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
+        retry-ci) cmd_retry_ci "$@" ;;
         dependabot) cmd_dependabot "$@" ;;
         run)
             local headless=0 arg
