@@ -8526,12 +8526,9 @@ fun runForked<T: frozen>(
     syncResult match {
     | Success(merged) ->
       new_context = merged.mclone();
-      new_context.filterSubscriptions(
-        latestOrigin,
-        settings.subscriptionsFilter,
-      );
-      new_context.filterPersistents(latestOrigin, settings.persistentsFilter);
-      new_context.filterGlobals(latestOrigin, settings.globalsFilter);
+      new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
+      new_context.filterPersistents(merged, settings.persistentsFilter);
+      new_context.filterGlobals(merged, settings.globalsFilter);
       new_context.purge();
       mergedSnap = new_context.clone();
       new = latestContexts.check(fork, mergedSnap, pendingPostponables);

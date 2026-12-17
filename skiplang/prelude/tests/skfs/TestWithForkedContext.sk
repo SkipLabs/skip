@@ -272,4 +272,147 @@ fun testRunWithGcStateReleasesLockWhenForkRemovedOnContinue(): void {
   )
 }
 
+private class NoopCmd() extends SKStore.CmdKind {
+  fun isAffected(
+    _context: readonly SKStore.Context,
+    _start: SKStore.Tick,
+    _changedDirNames: SortedSet<SKStore.DirName>,
+  ): Bool {
+    false
+  }
+
+  fun notify(
+    _context: readonly SKStore.Context,
+    _sub: SKStore.Sub,
+    _start: SKStore.Tick,
+  ): void {
+    void
+  }
+}
+
+private class MetaMergingSynchronizer(
+  pKey: String,
+) extends SKStore.ForkSynchronizer {
+  fun sync(
+    origin: SKStore.Context,
+    fork: SKStore.Fork,
+  ): Result<SKStore.Context, Exception> {
+    merged = origin.mclone();
+    for (k => v in fork.context.globals) {
+      merged.setGlobal(k, v)
+    };
+    fork.context.getPersistent(this.pKey).each(v ->
+      merged.setPersistent(this.pKey, v)
+    );
+    Success(merged.clone())
+  }
+}
+
+@test
+fun testRunForkedPreservesGlobalsPersistentsAndSessions(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  gKey = "test_run_forked_global";
+  pKey = "test_run_forked_persistent";
+  sKey = "test_run_forked_session";
+
+  // 1. Uncontended fast-path preserves globals, persistents, and sessions.
+  res1 = SKStore.runForked(ctx ~> {
+    ctx.setGlobal(gKey, SKStore.StringFile("g1"));
+    ctx.setPersistent(pKey, SKStore.StringFile("p1"));
+    ctx.subscribe(sKey, NoopCmd(), None());
+    void
+  });
+  T.expectTrue(res1 is Success _);
+  (gotG, gotP, hasS) = SKStore.runRead(ctx ~> {
+    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
+    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
+    s = ctx.getSession(sKey).isSome();
+    (g, p, s)
+  });
+  T.expectEq(gotG, Some("g1"), "uncontended runForked must commit globals");
+  T.expectEq(gotP, Some("p1"), "uncontended runForked must commit persistents");
+  T.expectTrue(hasS, "uncontended runForked must commit sessions");
+
+  // 2. Contended DefaultForkSynchronizer rejects fork metadata changes cleanly.
+  dirName = SKStore.DirName::create("/test_run_forked_meta_contended/");
+  _ = SKStore.runWithResult(ctx ~> {
+    _ = ctx.mkdir(SKStore.SID::keyType, SKStore.StringFile::type, dirName);
+    ctx.update()
+  });
+  res2 = SKStore.runForked(ctx ~> {
+    _ = SKStore.runWithResult(origCtx ~> {
+      d = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        dirName,
+      );
+      d.writeArray(
+        origCtx,
+        SKStore.SID("orig"),
+        Array[SKStore.StringFile("o")],
+      );
+      origCtx.update()
+    });
+    ctx.setGlobal(gKey, SKStore.StringFile("g2_conflict"));
+    void
+  });
+  T.expectTrue(res2 is Failure(SKStore.ConcurrentFork _));
+  gotG2 = SKStore.runRead(ctx ~>
+    ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value)
+  );
+  T.expectEq(
+    gotG2,
+    Some("g1"),
+    "rejected contended runForked must not alter global",
+  );
+
+  // 3. Contended custom ForkSynchronizer's merged metadata is preserved (not clobbered).
+  res3 = SKStore.runForked(
+    ctx ~> {
+      _ = SKStore.runWithResult(origCtx ~> {
+        d = SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          dirName,
+        );
+        d.writeArray(
+          origCtx,
+          SKStore.SID("orig2"),
+          Array[SKStore.StringFile("o2")],
+        );
+        origCtx.update()
+      });
+      ctx.setGlobal(gKey, SKStore.StringFile("g3_merged"));
+      ctx.setPersistent(pKey, SKStore.StringFile("p3_merged"));
+      void
+    },
+    MetaMergingSynchronizer(pKey),
+  );
+  T.expectTrue(res3 is Success _);
+  (gotG3, gotP3) = SKStore.runRead(ctx ~> {
+    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
+    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
+    (g, p)
+  });
+  T.expectEq(
+    gotG3,
+    Some("g3_merged"),
+    "custom synchronizer merged global must persist",
+  );
+  T.expectEq(
+    gotP3,
+    Some("p3_merged"),
+    "custom synchronizer merged persistent must persist",
+  );
+
+  // Clean up test session/globals.
+  _ = SKStore.runWithResult(ctx ~> {
+    ctx.removeGlobal(gKey);
+    ctx.removePersistent(pKey);
+    ctx.unsubscribe(sKey)
+  })
+}
+
 module end;
