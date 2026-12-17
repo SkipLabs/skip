@@ -285,8 +285,9 @@ SkipInt SKIP_Sequence_unsafeCopyStringBytesTo(char* str, char* dest,
 }
 
 /**
- * Format a non-negative, finite double using Ryu shortest representation
- * with Skip's formatting conventions:
+ * Format any double (including negative values, -0.0, inf, -inf, and nan)
+ * using Ryu shortest representation with Skip's formatting conventions:
+ *   - Special values: "nan" (sign dropped), "inf", "-inf", "0.0", "-0.0"
  *   - Fixed notation for exponents in [-4, 14]
  *   - Scientific notation otherwise
  *   - Integer-valued floats get ".0" suffix
@@ -296,28 +297,49 @@ SkipInt SKIP_Sequence_unsafeCopyStringBytesTo(char* str, char* dest,
  * works in both SKIP64 (native) and SKIP32 (WASM).
  */
 char* SKIP_Float_toStringShortest(double value) {
-  if (value == 0.0) return sk_string_create("0.0", 3);
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  uint64_t abs_bits = bits & 0x7fffffffffffffffULL;
+  int neg = (bits >> 63) != 0;
 
-  /* Ryu writes d[.ddd]E[-]x, at most 24 characters, e.g. "1E20", "1.5E-7". */
+  if (__builtin_expect(abs_bits >= 0x7ff0000000000000ULL, 0)) {
+    if (abs_bits > 0x7ff0000000000000ULL) {
+      return sk_string_create("nan", 3);
+    }
+    return neg ? sk_string_create("-inf", 4) : sk_string_create("inf", 3);
+  }
+  if (__builtin_expect(abs_bits == 0, 0)) {
+    return neg ? sk_string_create("-0.0", 4) : sk_string_create("0.0", 3);
+  }
+
+  double abs_val;
+  memcpy(&abs_val, &abs_bits, sizeof(abs_val));
+
+  /* Ryu writes d[.ddd]E[-]x, at most 23 characters for positive finite values.
+   */
   char ryu[RYU_D2S_BUFFER_SIZE];
-  int ryu_len = d2s_buffered_n(value, ryu);
+  int ryu_len = d2s_buffered_n(abs_val, ryu);
 
   /* Split it into its significant digits (at most 17) and decimal exponent:
-   * value = 0.d1d2... * 10^(exp + 1). */
+   * abs_val = 0.d1d2... * 10^(exp + 1). */
   char digits[20] = {0};
   int nd = 0;
   int pos = 0;
-  for (; ryu[pos] != 'E'; pos++) {
+  for (; pos < ryu_len && ryu[pos] != 'E'; pos++) {
     if (ryu[pos] != '.') digits[nd++] = ryu[pos];
   }
-  int exp_neg = ryu[++pos] == '-';
+  if (__builtin_expect(nd == 0, 0)) {
+    return neg ? sk_string_create("-0.0", 4) : sk_string_create("0.0", 3);
+  }
+  int exp_neg = (pos + 1 < ryu_len) && (ryu[++pos] == '-');
   int exp = 0;
   for (pos += exp_neg; pos < ryu_len; pos++) exp = exp * 10 + ryu[pos] - '0';
   if (exp_neg) exp = -exp;
 
-  /* At most 23 characters: 17 digits, "." and "e-308" (scientific). */
+  /* At most 24 characters: "-", 17 digits, "." and "e-308" (scientific). */
   char out[64];
   int len = 0;
+  if (neg) out[len++] = '-';
   if (exp >= -4 && exp <= 14) {
     /* Fixed notation: emit the digit of weight 10^w for w from the highest
      * (at least 10^0) down to the lowest (at least 10^-1), zero-padded. */
@@ -340,13 +362,11 @@ char* SKIP_Float_toStringShortest(double value) {
     if (e >= 10 || exp < 0) out[len++] = (char)('0' + e / 10 % 10);
     out[len++] = (char)('0' + e % 10);
   }
-  return sk_string_create(out, len);
+  return sk_string_create(out, (uint32_t)len);
 }
 
-extern char* SKIP_floatToString(double origf);
-
 char* SKIP_Float_toString(double origf) {
-  return SKIP_floatToString(origf);
+  return SKIP_Float_toStringShortest(origf);
 }
 
 double SKIP_Float_negate(double x) {
