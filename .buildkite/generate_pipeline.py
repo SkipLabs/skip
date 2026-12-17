@@ -278,12 +278,13 @@ JOBS: dict[str, dict[str, Any]] = {
         "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
+            "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
             "SKARGO_JOBS": "8",
             "PLAYWRIGHT_WORKERS": "12",
         },
         "candidate_toolchain": True,
-        "caches": ["skdb-bin", "npm", "playwright"],
+        "caches": ["skdb-bin", "skdb-wasm-bin", "npm", "playwright"],
         "timeout": 30,
         "test_results": True,
         "junit_env": {"PLAYWRIGHT_JUNIT_OUTPUT_NAME": "skdb-wasm.xml"},
@@ -695,6 +696,17 @@ def cache_commands(
             [
                 'bin/ci_bk_cache.sh save "$_skdb_bin_key" '
                 "sql/target/host/release/skdb",
+            ],
+        )
+    if cache_name == "skdb-wasm-bin":
+        return (
+            [
+                '_skdb_wasm_key="skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_skdb_wasm_key" .',
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_skdb_wasm_key" '
+                "sql/ts/dist/src/libskdb.wasm",
             ],
         )
     if cache_name == "playwright":

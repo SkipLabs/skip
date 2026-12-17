@@ -108,9 +108,10 @@ BIN_TS_JOB_SCRIPTS=(
 BIN_PACKAGE_TEST_SCRIPTS=(
   bin/run-sktest.sh
 )
-# Cache key helper for the skdb release binary.
+# Cache key helpers for the skdb release binaries (native and wasm).
 BIN_SKDB_SCRIPTS=(
   bin/ci_skdb_bin_cache.sh
+  bin/ci_skdb_wasm_cache.sh
 )
 # CI step helpers called by Buildkite jobs.
 BIN_COMPILER_SCRIPTS=(
