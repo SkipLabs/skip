@@ -1842,7 +1842,8 @@ static void sk_gc_push_obj_children_ex(const sk_gc_heap_t* h,
   uintptr_t lspan = h->large_set_len > 0 ? (h->large_max_addr - lmin) : 0;
 #ifdef SKIP64
   if ((size_t)ty->m_userByteSize == sizeof(void*)) {
-    if ((ty->m_refMask[0] & 1) == 0) return;
+    const SkipInt* ref_mask = ty->m_refMask;
+    if ((ref_mask[0] & 1) == 0) return;
     void** slots = (void**)obj;
     size_t len = skip_object_len(ty, obj);
     size_t i = 0;
@@ -3666,7 +3667,8 @@ static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
   uintptr_t lmin = mctx->ylg_min;
   uintptr_t lspan = mctx->ylg_span;
   if ((size_t)ty->m_userByteSize == sizeof(void*)) {
-    if ((ty->m_refMask[0] & 1) == 0) return;
+    const SkipInt* ref_mask = ty->m_refMask;
+    if ((ref_mask[0] & 1) == 0) return;
     void** slots = (void**)obj;
     size_t len = skip_object_len(ty, obj);
     size_t i = 0;
