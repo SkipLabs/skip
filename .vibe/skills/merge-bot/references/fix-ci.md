@@ -69,49 +69,59 @@ follow it.
         dummy commits or unrelated fixes onto PR #__PR__).
      2. If the root cause of the flake is fixable in the repo (e.g. a test
         race, tight timeout, port collision, missing cleanup/retry — not pure
-        external infra):
-        - Create a **separate temporary git worktree** off `origin/__BASE__`,
-          e.g. `git worktree add /tmp/mergebot-flake-pr-__PR__ -b vibe/fix-flake-<slug> origin/__BASE__`.
-        - Implement the minimal fix and verify it locally with the narrowest
-          relevant test.
-        - Push that branch and open a **follow-up PR** via
-          `gh pr create --base __BASE__` linking PR #__PR__ and the failing
-          Buildkite job URL. Never merge or enable auto-merge on the
-          follow-up PR.
-        - Clean up the temporary worktree
-          (`git worktree remove --force /tmp/mergebot-flake-pr-__PR__`).
-     3. Write `RETRIED: <job + short reason>` (including
-        `(follow-up PR: <url>)` if you opened one) to `__VERDICT_FILE__` —
-        or `RETRY: <job + short reason>` if you could not invoke Buildkite
-        retry directly so the merge bot retries via `BUILDKITE_API_TOKEN`.
-        Do **not** sleep waiting for Buildkite yourself; the merge bot waits
-        for the retried job(s) and completes the merge automatically.
+        external infra), open a **follow-up PR** (or a **follow-up issue** if
+        it needs human triage or design input — see step 5).
+     3. Write `RETRIED: <job + short reason>` (including any follow-up PR or
+        issue URL) to `__VERDICT_FILE__` — or `RETRY: <job + short reason>` if
+        you could not invoke Buildkite retry directly so the merge bot retries
+        via `BUILDKITE_API_TOKEN`. Do **not** sleep waiting for Buildkite
+        yourself; the merge bot waits for the retried job(s) and completes the
+        merge automatically.
    - **Real failure in PR #__PR__**: fix the root cause with the smallest
      change that keeps the PR's intent. The rebase itself may have introduced
-     a semantic clash with `__BASE__` — prefer adapting the PR's change to
-     the new `__BASE__` over reverting it.
+     a semantic clash with `__BASE__` — prefer adapting the PR's change to the
+     new `__BASE__` over reverting it.
 4. For a real failure in PR #__PR__, commit the fix on top of the pushed head.
-5. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
-   of:
-   - `OK` — CI failures fixed, fix committed on top of the pushed head,
-     worktree clean.
+5. **Follow-up issues or PRs (optional, when deemed necessary)**: whenever
+   investigating or fixing CI reveals an unrelated bug, pre-existing defect,
+   flaky test, tooling/infra problem, or out-of-scope cleanup that should not
+   be bundled into PR #__PR__:
+   - **Follow-up issue**: check open issues first
+     (`gh issue list --repo __REPO__ --search ...`) to avoid duplicates, then
+     file via `gh issue create --repo __REPO__` linking PR #__PR__ and the
+     relevant failing Buildkite job URL.
+   - **Follow-up PR**: create a **separate temporary git worktree** off
+     `origin/__BASE__` (e.g.
+     `git worktree add /tmp/mergebot-followup-pr-__PR__ -b vibe/followup-<slug> origin/__BASE__`),
+     implement the minimal fix and verify it locally with the narrowest
+     relevant test, push that new dedicated branch, open a PR via
+     `gh pr create --repo __REPO__ --base __BASE__` linking PR #__PR__ (and
+     any failing Buildkite job URL), and remove the temporary worktree
+     (`git worktree remove --force /tmp/mergebot-followup-pr-__PR__`). Never
+     merge or enable auto-merge on a follow-up PR, and never bundle unrelated
+     follow-up changes into `__WORKTREE__`.
+6. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
+   of (include any created follow-up issue/PR URL if applicable):
+   - `OK` (or `OK (follow-up: <url>)`) — CI failures fixed, fix committed on
+     top of the pushed head, worktree clean.
    - `RETRIED: <reason>` — transient failure; failed Buildkite job(s) already
      retried, `__WORKTREE__` left clean at the pushed head (include any
-     follow-up flake-fix PR URL). The bot will wait for the retried CI.
+     follow-up PR/issue URL). The bot will wait for the retried CI.
    - `RETRY: <reason>` — transient failure; ask the bot to retry the failed
      Buildkite job(s) via `BUILDKITE_API_TOKEN` and wait for CI, with
-     `__WORKTREE__` left clean.
+     `__WORKTREE__` left clean (include any follow-up PR/issue URL).
    - `NONTRIVIAL: <one-paragraph reason a human must decide>` — in this case
      leave the worktree clean (commit nothing or reset back to the pushed
-     head).
+     head; include any follow-up issue/PR URL if filed).
 
 ## Hard rules
 
 - Never push to `__BRANCH__`, never force-push, never touch `__BASE__`/main.
   The bot pushes your committed HEAD back to `__BRANCH__` if the verdict is
-  `OK`. (Pushing a *new* dedicated branch like `vibe/fix-flake-<slug>` from
-  a separate temporary worktree to open a follow-up PR for an unrelated
-  flake is allowed — never merge or enable auto-merge on it.)
+  `OK`. (Pushing a *new* dedicated branch like `vibe/followup-<slug>` from a
+  separate temporary worktree to open a follow-up PR, or filing a follow-up
+  issue via `gh issue create`, is allowed — never merge or enable auto-merge
+  on a follow-up PR.)
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
   completely clean before writing the verdict.
