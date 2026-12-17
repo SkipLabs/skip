@@ -37,7 +37,7 @@ const COMMITTED_VALUE = "COMMITTED";
 
 // FoundationDB hard protocol limits (10 KB key, 100 KB value, 10 MB tx budget
 // with a conservative safety margin for conflict ranges and mutation framing).
-const FDB_MAX_KEY_BYTES = 10_000;
+const FDB_MAX_KEY_BYTES = 9_999;
 const FDB_MAX_VALUE_BYTES = 100_000;
 const FDB_STAGING_CHUNK_BYTES = 90_000;
 const FDB_STAGING_CHUNK_BYTES_BASE64 = 70_000;
