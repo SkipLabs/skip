@@ -2713,7 +2713,12 @@ class Converter private (
     isNative = (
       (in_.native_.isSome() ||
         annotationsContainParam(in_.annotations, "@cpp_extern", pos).isSome() ||
-        annotationsContainParam(in_.annotations, "@cpp_runtime", pos).isSome())
+        annotationsContainParam(
+          in_.annotations,
+          "@cpp_runtime",
+          pos,
+        ).isSome() ||
+        annotationsContainParam(in_.annotations, "@wasm_import", pos).isSome())
     );
 
     if (isNative) {
@@ -2721,9 +2726,10 @@ class Converter private (
       pos.invariant(
         annotationsContainParam(ann, "@cpp_extern", pos).isSome() ||
           annotationsContainParam(ann, "@cpp_runtime", pos).isSome() ||
+          annotationsContainParam(ann, "@wasm_import", pos).isSome() ||
           annotationsContainParam(ann, "@intrinsic", pos).isSome(),
         "Native functions must be declared with @cpp_extern, @cpp_runtime, " +
-          "or @intrinsic",
+          "@wasm_import, or @intrinsic",
       );
     };
 
@@ -2840,17 +2846,25 @@ class Converter private (
       "@cpp_runtime",
       pos,
     ).isSome();
+    isWasmImport = annotationsContainParam(
+      in_.annotations,
+      "@wasm_import",
+      pos,
+    ).isSome();
 
-    isNative = ((in_.native_.isSome() || isCppExtern || isCppRuntime));
+    isNative = (
+      (in_.native_.isSome() || isCppExtern || isCppRuntime || isWasmImport)
+    );
 
     if (isNative) {
       ann = in_.annotations;
       pos.invariant(
         isCppExtern ||
           isCppRuntime ||
+          isWasmImport ||
           annotationsContainParam(ann, "@intrinsic", pos).isSome(),
         "Native methods must be declared with @cpp_extern, @cpp_runtime, " +
-          "or @intrinsic",
+          "@wasm_import, or @intrinsic",
       );
     };
 
@@ -5163,7 +5177,8 @@ fun prepareCreateIR(
     if (
       (shouldRuntimeExport(funDef) &&
         annotationsContainParam(annotations, "@cpp_extern", pos).isNone() &&
-        annotationsContainParam(annotations, "@cpp_runtime", pos).isNone())
+        annotationsContainParam(annotations, "@cpp_runtime", pos).isNone() &&
+        annotationsContainParam(annotations, "@wasm_import", pos).isNone())
     ) {
       if (isParametric) {
         pos.die(

@@ -320,4 +320,642 @@ EOF
 "$SKC" --data "$TMP/out/llvm.db" --sysroot "$SYSROOT" --plan "$TMP/llvm_plan.toml" -O0 --no-inline -o "$TMP/out/lapp"
 test "$("$TMP/out/lapp")" = "llvm=30"
 
-echo "ALL 9 DECLBUILD E2E CHECKS PASSED"
+# 10. --emit-abi: post-typing FFI ABI metadata JSON, scoping, validation & content-stable inode
+mkdir -p "$TMP/abi"
+cat > "$TMP/abi/sample.sk" << 'EOF'
+native value class Void
+native value class Bool
+native value class Int
+native value class Float
+native value class String
+
+trait Printable
+
+base class BaseTag
+base class NamedTag extends BaseTag uses Printable
+class LeafTag(label: String) extends NamedTag
+
+value class Point(x: Float, y: Float)
+
+base class Shape {
+  children =
+  | Circle(center: Point, radius: Float)
+  | Rect{width: Float, height: Float = 1.0}
+}
+
+class Box<T: BaseTag>(item: T)
+
+@cpp_extern("host_notify")
+@ffi_mode("callback_async")
+@no_alloc
+native fun hostNotify(msg: String): Void;
+
+@cpp_extern("shared_ext")
+@no_alloc
+native fun sharedExt1(): Int;
+
+@cpp_extern("shared_ext")
+@no_alloc
+native fun sharedExt2(): Int;
+
+@export("compute_area")
+@ffi_mode("async_worker")
+fun computeArea(_shape: Shape, _cb: (x: Int) ~> Float): Float {
+  0.0
+}
+
+@cpp_export("make_point")
+@wasm_export("make_point_wasm")
+fun makePoint(x: Float, y: Float = 0.0): Point {
+  Point(x, y)
+}
+
+@wasm_export("wasm_only_fn")
+@ffi_mode("sync_reentrant")
+fun wasmOnlyFn(): Int {
+  1
+}
+
+@wasm_import("wasm_host_log")
+@no_alloc
+native fun wasmHostLog(code: Int): Void;
+
+module ModA;
+@export
+fun init(): Int {
+  1
+}
+module end;
+
+module ModB;
+@export
+fun init(): Int {
+  2
+}
+module end;
+
+@bind
+fun greet{name: String, excited: Bool = false}: String {
+  if (excited) name else name
+}
+
+@export("inspect_leaf")
+fun inspectLeaf(b: Box<LeafTag>): LeafTag {
+  b.item
+}
+
+fun internalHelper(x: Int): Int { x }
+EOF
+
+"$SKC" --no-std --check --emit-abi "$TMP/abi/abi.json" "$TMP/abi/sample.sk"
+test -f "$TMP/abi/abi.json"
+python3 - "$TMP/abi/abi.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert abi["version"] == 1
+assert [e["symbol"] for e in abi["exports"]] == [
+    "compute_area",
+    "greet",
+    "inspect_leaf",
+    "make_point",
+    "sk.ModA.init",
+    "sk.ModB.init",
+], abi["exports"]
+compute_area = abi["exports"][0]
+greet = abi["exports"][1]
+make_point = abi["exports"][3]
+assert compute_area["execution_mode"] == "async_worker"
+cb_ty = compute_area["params"][1]["type"]
+assert cb_ty["kind"] == "fun"
+assert cb_ty["purity"] == "pure"
+assert cb_ty["tracking"] == "tracked"
+assert cb_ty["params"][0]["named"] is False
+assert greet["annotations"] == ["bind"]
+assert greet["params"][0]["named"] is True
+assert greet["params"][0]["has_default"] is False
+assert greet["params"][1]["named"] is True
+assert greet["params"][1]["has_default"] is True
+assert make_point["annotations"] == ["cpp_export"]
+assert make_point["params"][0]["named"] is False
+assert make_point["params"][0]["has_default"] is False
+assert make_point["params"][1]["named"] is False
+assert make_point["params"][1]["has_default"] is True
+assert [i["symbol"] for i in abi["imports"]] == [
+    "host_notify",
+    "shared_ext",
+    "shared_ext",
+], abi["imports"]
+assert abi["imports"][0]["execution_mode"] == "callback_async"
+assert sorted(abi["types"].keys()) == [
+    "BaseTag",
+    "Box",
+    "Circle",
+    "LeafTag",
+    "NamedTag",
+    "Point",
+    "Printable",
+    "Rect",
+    "Shape",
+]
+assert abi["types"]["Point"]["is_value"] is True
+assert abi["types"]["Shape"]["children"] == ["Circle", "Rect"]
+assert abi["types"]["Rect"]["fields"][0]["named"] is True
+assert abi["types"]["Rect"]["fields"][1]["has_default"] is True
+assert [p["name"] for p in abi["types"]["LeafTag"]["extends"]] == [
+    "BaseTag",
+    "NamedTag",
+]
+assert [u["name"] for u in abi["types"]["NamedTag"]["uses"]] == ["Printable"]
+assert abi["types"]["Box"]["tparam_constraints"]["T"][0]["name"] == "BaseTag"
+PY
+
+# Multi-target check: --target=wasm32-unknown-unknown selects @wasm_export + @wasm_import AND keeps @cpp_extern imports
+"$SKC" --target=wasm32-unknown-unknown --no-std --check --emit-abi "$TMP/abi/abi_wasm.json" "$TMP/abi/sample.sk"
+python3 - "$TMP/abi/abi_wasm.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == [
+    "compute_area",
+    "greet",
+    "inspect_leaf",
+    "make_point_wasm",
+    "sk.ModA.init",
+    "sk.ModB.init",
+    "wasm_only_fn",
+], abi["exports"]
+assert abi["exports"][3]["annotations"] == ["wasm_export"]
+assert abi["exports"][6]["execution_mode"] == "sync_reentrant"
+assert [i["symbol"] for i in abi["imports"]] == [
+    "host_notify",
+    "shared_ext",
+    "shared_ext",
+    "wasm_host_log",
+], abi["imports"]
+PY
+
+# Content-stability check: set a past mtime and verify BOTH inode AND mtime_ns stay unchanged.
+python3 - "$TMP/abi/abi.json" << 'PY'
+import os, sys
+os.utime(sys.argv[1], (1700000000, 1700000000))
+PY
+stat1=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(st.st_ino, st.st_mtime_ns)' "$TMP/abi/abi.json")
+"$SKC" --no-std --check --emit-abi "$TMP/abi/abi.json" "$TMP/abi/sample.sk"
+stat2=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(st.st_ino, st.st_mtime_ns)' "$TMP/abi/abi.json")
+test "$stat1" = "$stat2"
+"$SKC" --no-std --check --emit-abi "$TMP/abi/abi2.json" "$TMP/abi/sample.sk"
+cmp -s "$TMP/abi/abi.json" "$TMP/abi/abi2.json"
+
+# 10b. --emit-abi WITH stdlib (no --no-std): must not leak stdlib/runtime internals or prelude type closure
+cat > "$TMP/abi/with_std.sk" << 'EOF'
+class UserItem(label: String) uses Show {
+  fun toString(): String {
+    this.label
+  }
+}
+
+class UnrelatedSeq() extends Sequence<Int> {
+  fun size(): Int {
+    0
+  }
+  fun values(): mutable Iterator<Int> {
+    yield break
+  }
+}
+
+@export("user_add")
+fun userAdd(a: Int, b: Int): Int {
+  a + b
+}
+
+@export("process_items")
+fun processItems(xs: Array<Int>, opt: ?String, item: UserItem): Int {
+  xs.size() + opt.maybe(0, s -> s.length()) + item.toString().length()
+}
+
+fun main(): void {
+  _ = UnrelatedSeq();
+  print_string(userAdd(1, 2).toString())
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --emit-abi "$TMP/abi/with_std.json" "$TMP/abi/with_std.sk"
+python3 - "$TMP/abi/with_std.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == [
+    "process_items",
+    "user_add",
+], abi["exports"]
+assert abi["imports"] == [], abi["imports"]
+assert sorted(abi["types"].keys()) == ["UserItem"], abi["types"]
+for forbidden in ("Array", "ArrayBytes", "Option", "Queue", "Sequence", "Show", "UnrelatedSeq", "Vector"):
+    assert forbidden not in abi["types"], f"prelude/non-FFI type leaked: {forbidden}"
+PY
+
+# 10e. Positive deferred-write test: full --one-shot backend + link produces both binary and abi.json
+"$SKC" --sysroot "$SYSROOT" --one-shot --emit-abi "$TMP/abi/full_link.json" -o "$TMP/abi/full_link_bin" "$TMP/abi/with_std.sk"
+test -f "$TMP/abi/full_link.json"
+test "$("$TMP/abi/full_link_bin")" = "3"
+cmp -s "$TMP/abi/with_std.json" "$TMP/abi/full_link.json"
+
+# 10f. Positive --plan --emit-abi scoping test: only root package functions are emitted,
+#      while user-defined types from dependency packages referenced by root exports ARE included
+mkdir -p "$TMP/abi_plan/dep/src" "$TMP/abi_plan/app/src"
+cat > "$TMP/abi_plan/dep/src/Dep.sk" << 'EOF'
+class DepPoint(x: Int, y: Int)
+
+@export("dep_only_fn")
+fun depOnlyFn(): Int {
+  40
+}
+EOF
+cat > "$TMP/abi_plan/app/src/App.sk" << 'EOF'
+@export("app_root_fn")
+fun appRootFn(): Int {
+  depOnlyFn() + 2
+}
+
+@export("make_point")
+fun makePoint(x: Int, y: Int): DepPoint {
+  DepPoint(x, y)
+}
+
+fun main(): void {
+  p = makePoint(appRootFn(), 0);
+  print_string(p.x.toString())
+}
+EOF
+cat > "$TMP/abi_plan/plan.toml" << EOF
+[[module]]
+name = "abi_dep"
+base-dir = "$TMP/abi_plan/dep"
+skip-sources = ["src/Dep.sk"]
+
+[[module]]
+name = "abi_app"
+base-dir = "$TMP/abi_plan/app"
+deps = ["abi_dep"]
+skip-sources = ["src/App.sk"]
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --plan "$TMP/abi_plan/plan.toml" --emit-abi "$TMP/abi/plan_abi.json" -o "$TMP/abi/plan_bin"
+test -f "$TMP/abi/plan_abi.json"
+test "$("$TMP/abi/plan_bin")" = "42"
+python3 - "$TMP/abi/plan_abi.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["app_root_fn", "make_point"], abi["exports"]
+assert abi["imports"] == [], abi["imports"]
+assert sorted(abi["types"].keys()) == ["DepPoint"], abi["types"]
+assert [f["name"] for f in abi["types"]["DepPoint"]["fields"]] == ["x", "y"], abi["types"]["DepPoint"]
+PY
+
+# 10c. --emit-abi negative checks: empty path, directory path, trailing slash, invalid annotations, conflicts & duplicates
+if "$SKC" --no-std --check --emit-abi "" "$TMP/abi/sample.sk" >"$TMP/abi/err_empty.log" 2>&1; then
+  echo "FAIL: expected --emit-abi '' to fail" >&2
+  exit 1
+fi
+grep -F -q "non-empty" "$TMP/abi/err_empty.log"
+
+if "$SKC" --no-std --check --emit-abi "$TMP/abi" "$TMP/abi/sample.sk" >"$TMP/abi/err_dir.log" 2>&1; then
+  echo "FAIL: expected --emit-abi <dir> to fail" >&2
+  exit 1
+fi
+grep -F -q "is a directory" "$TMP/abi/err_dir.log"
+
+if "$SKC" --no-std --check --emit-abi "$TMP/abi/missing_dir/" "$TMP/abi/sample.sk" >"$TMP/abi/err_slash.log" 2>&1; then
+  echo "FAIL: expected --emit-abi <path/> to fail" >&2
+  exit 1
+fi
+grep -F -q "is a directory" "$TMP/abi/err_slash.log"
+
+run_abi_neg() {
+  local name="$1"
+  local body="$2"
+  local expected_pat="$3"
+  shift 3
+  local src="$TMP/abi/neg_${name}.sk"
+  local out="$TMP/abi/neg_${name}.json"
+  local err="$TMP/abi/neg_${name}.err"
+  cat > "$src" << EOF
+native value class Void
+native value class Int
+$body
+EOF
+  if "$SKC" --no-std --check "$@" --emit-abi "$out" "$src" >"$err" 2>&1; then
+    echo "FAIL: expected --emit-abi to reject case '$name'" >&2
+    exit 1
+  fi
+  if ! grep -F -q "$expected_pat" "$err"; then
+    echo "FAIL: case '$name' did not match expected diagnostic '$expected_pat'; got:" >&2
+    cat "$err" >&2
+    exit 1
+  fi
+  test ! -f "$out"
+}
+
+run_abi_neg empty_mode '@export("f") @ffi_mode("") fun f(): Int { 0 }' 'requires parameters'
+run_abi_neg bad_mode '@export("f") @ffi_mode("bogus") fun f(): Int { 0 }' 'Invalid @ffi_mode'
+run_abi_neg orphan_mode '@ffi_mode("sync") fun f(): Int { 0 }' 'requires an FFI annotation'
+run_abi_neg export_native '@export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'cannot be used on native function'
+run_abi_neg import_non_native '@cpp_extern("f") @no_alloc fun f(): Int { 0 }' 'can only be used on a native function'
+run_abi_neg dir_conflict '@export("f") @cpp_extern("f") @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
+run_abi_neg bind_dir_conflict '@bind @cpp_export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
+run_abi_neg dup_sym '@export("dup") fun dup1(): Int { 1 } @export("dup") fun dup2(): Int { 2 }' 'Duplicate FFI export symbol'
+run_abi_neg exp_imp_collision '@export("shared_sym") fun expFn(): Int { 1 } @cpp_extern("shared_sym") @no_alloc native fun impFn(): Int;' 'collides with FFI export'
+run_abi_neg generic_export '@export("gen_fn") fun genFn<T>(x: T): T { x }' 'Cannot export generic function'
+run_abi_neg wasm_import_no_alloc '@wasm_import("f") native fun f(): Int;' 'must declare its allocation contract' --target=wasm32-unknown-unknown
+run_abi_neg wasm_import_named_vc 'value class Named{a: Int} @wasm_import("f") @no_alloc native fun f(x: Named): Int;' 'with named fields' --target=wasm32-unknown-unknown
+run_abi_neg wasm_import_default '@wasm_import("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values' --target=wasm32-unknown-unknown
+
+# 10c2. Precedence symmetry across native and wasm32 for @cpp_extern + @bind and @export + @bind
+cat > "$TMP/abi/tier_prec.sk" << 'EOF'
+native value class Void
+native value class Int
+
+@cpp_extern("c_imp_sym")
+@bind("js_imp_sym")
+@no_alloc
+native fun tierImp(): Int;
+
+@export("c_exp_sym")
+@bind("js_exp_sym")
+fun tierExp(): Int {
+  0
+}
+EOF
+"$SKC" --no-std --check --emit-abi "$TMP/abi/tier_native.json" "$TMP/abi/tier_prec.sk"
+"$SKC" --no-std --check --target=wasm32-unknown-unknown --emit-abi "$TMP/abi/tier_wasm.json" "$TMP/abi/tier_prec.sk"
+python3 - "$TMP/abi/tier_native.json" "$TMP/abi/tier_wasm.json" << 'PY'
+import json, sys
+for path in sys.argv[1:]:
+    abi = json.load(open(path))
+    assert [e["symbol"] for e in abi["exports"]] == ["c_exp_sym"], (path, abi["exports"])
+    assert [i["symbol"] for i in abi["imports"]] == ["c_imp_sym"], (path, abi["imports"])
+PY
+
+# 10c3. Backend codegen of @wasm_import-only function:
+#       - succeeds on wasm32 (--plan with std + --no-link object emission + --emit-abi)
+#       - fails with explicit diagnostic on native target when called
+PRELUDE_DIR="$(realpath "$(dirname "$0")/../../../prelude")"
+cat > "$TMP/abi/wasm_call.sk" << 'EOF'
+@wasm_import("host_add")
+@no_alloc
+native fun hostAdd(a: Int, b: Int): Int;
+
+@wasm_export("run_add")
+@cpp_export("run_add")
+fun runAdd(x: Int): Int {
+  hostAdd(x, x)
+}
+
+fun main(): void {
+  _ = runAdd(21)
+}
+EOF
+python3 - "$PRELUDE_DIR" "$TMP/abi" << 'PY'
+import glob, json, os, sys
+prelude_dir, out_dir = sys.argv[1], sys.argv[2]
+srcs = sorted(
+    os.path.relpath(p, prelude_dir)
+    for p in glob.glob(os.path.join(prelude_dir, "src", "**", "*.sk"), recursive=True)
+)
+with open(os.path.join(out_dir, "wasm_plan.toml"), "w") as f:
+    f.write("[[module]]\n")
+    f.write('name = "std"\n')
+    f.write(f"base-dir = {json.dumps(prelude_dir)}\n")
+    f.write('preambles = ["preamble/preamble32.ll"]\n')
+    f.write(f"skip-sources = {json.dumps(srcs)}\n\n")
+    f.write("[[module]]\n")
+    f.write('name = "wasm_app"\n')
+    f.write(f"base-dir = {json.dumps(out_dir)}\n")
+    f.write('deps = ["std"]\n')
+    f.write('skip-sources = ["wasm_call.sk"]\n')
+PY
+"$SKC" --one-shot --target=wasm32-unknown-unknown -O0 --no-inline --no-ipa --no-link --plan "$TMP/abi/wasm_plan.toml" --emit-abi "$TMP/abi/wasm_call.json" -o "$TMP/abi/wasm_call.wasm" >"$TMP/abi/wasm_call.link"
+test -f "$TMP/abi/wasm_call.json"
+grep -F -q -- "-export=run_add" "$TMP/abi/wasm_call.link"
+grep -F -q "host_add" "$TMP/abi/wasm_call.wasm.objs"/wasm_call-*.ll
+python3 - "$TMP/abi/wasm_call.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["run_add"], abi["exports"]
+assert [i["symbol"] for i in abi["imports"]] == ["host_add"], abi["imports"]
+PY
+if "$SKC" --sysroot "$SYSROOT" --one-shot --no-link -o "$TMP/abi/wasm_call_native.o" "$TMP/abi/wasm_call.sk" >"$TMP/abi/wasm_call_native.err" 2>&1; then
+  echo "FAIL: expected @wasm_import-only call on native target to fail" >&2
+  exit 1
+fi
+grep -F -q "cannot be called on non-wasm target" "$TMP/abi/wasm_call_native.err"
+
+# 10c4. --batch rejection and output path collisions
+touch "$TMP/abi/batch.manifest"
+if "$SKC" --no-std --batch "$TMP/abi/batch.manifest" --emit-abi "$TMP/abi/batch.json" >"$TMP/abi/err_batch.log" 2>&1; then
+  echo "FAIL: expected --batch --emit-abi to fail" >&2
+  exit 1
+fi
+grep -F -q -- "--emit-abi cannot be combined with --batch" "$TMP/abi/err_batch.log"
+
+if "$SKC" --no-std --emit-abi "$TMP/abi/collide.out" -o "$TMP/abi/collide.out" "$TMP/abi/sample.sk" >"$TMP/abi/err_col_out.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with -o to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with --output" "$TMP/abi/err_col_out.log"
+
+if "$SKC" --no-std --check --state-db "$TMP/abi/col.db" --emit-abi "$TMP/abi/col.db" "$TMP/abi/sample.sk" >"$TMP/abi/err_col_db.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with --state-db to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with --state-db" "$TMP/abi/err_col_db.log"
+
+if "$SKC" --no-std --check --manifest "$TMP/abi/col.info" --emit-abi "$TMP/abi/col.info" "$TMP/abi/sample.sk" >"$TMP/abi/err_col_man.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with --manifest to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with --manifest" "$TMP/abi/err_col_man.log"
+
+# 10d. Deferred write on backend/link failure: abi.json must not be created (and pre-existing abi.json must remain intact)
+cat > "$TMP/abi/link_fail.sk" << 'EOF'
+@cpp_extern("nonexistent_abi_test_symbol_xyz")
+@no_alloc
+native fun missingSym(): Int;
+
+fun main(): void {
+  print_string(missingSym().toString())
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check "$TMP/abi/link_fail.sk"
+printf '{"sentinel":true}\n' > "$TMP/abi/link_fail_existing.json"
+if "$SKC" --sysroot "$SYSROOT" --one-shot --emit-abi "$TMP/abi/link_fail.json" -o "$TMP/abi/link_fail_bin" "$TMP/abi/link_fail.sk" >"$TMP/abi/link_fail.err" 2>&1; then
+  echo "FAIL: expected link_fail.sk to fail linking" >&2
+  exit 1
+fi
+grep -F -q "nonexistent_abi_test_symbol_xyz" "$TMP/abi/link_fail.err"
+test ! -f "$TMP/abi/link_fail.json"
+if "$SKC" --sysroot "$SYSROOT" --one-shot --emit-abi "$TMP/abi/link_fail_existing.json" -o "$TMP/abi/link_fail_bin2" "$TMP/abi/link_fail.sk" >"$TMP/abi/link_fail2.err" 2>&1; then
+  echo "FAIL: expected link_fail.sk to fail linking (existing abi)" >&2
+  exit 1
+fi
+test "$(cat "$TMP/abi/link_fail_existing.json")" = '{"sentinel":true}'
+
+# 10g. --emit sklib --emit-abi
+cat > "$TMP/abi/lib_mod.sk" << 'EOF'
+@export("lib_add")
+fun libAdd(a: Int, b: Int): Int {
+  a + b
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --sklib-name abilib --emit sklib --emit-abi "$TMP/abi/lib_abi.json" -o "$TMP/abi/libabilib.sklib" "$TMP/abi/lib_mod.sk"
+test -s "$TMP/abi/libabilib.sklib"
+test -f "$TMP/abi/lib_abi.json"
+python3 - "$TMP/abi/lib_abi.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["lib_add"], abi["exports"]
+PY
+
+# 10h. --state-db (ContextGraphPipeline) incremental ABI: initial, no-op stability, content update,
+#      regeneration after deletion, and ABI error blocking binary/manifest writes
+mkdir -p "$TMP/abi_cg"
+cat > "$TMP/abi_cg/app.sk" << 'EOF'
+@export("cg_v1")
+fun cgV1(x: Int): Int {
+  x + 1
+}
+
+fun main(): void {
+  print_string(cgV1(41).toString())
+}
+EOF
+CG_DB="$TMP/abi_cg/state.db"
+CG_ABI="$TMP/abi_cg/abi.json"
+CG_BIN="$TMP/abi_cg/app_bin"
+"$SKC" --sysroot "$SYSROOT" --state-db "$CG_DB" --emit-abi "$CG_ABI" -o "$CG_BIN" "$TMP/abi_cg/app.sk"
+test "$("$CG_BIN")" = "42"
+python3 - "$CG_ABI" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["cg_v1"], abi["exports"]
+PY
+python3 - "$CG_ABI" << 'PY'
+import os, sys
+os.utime(sys.argv[1], (1700000000, 1700000000))
+PY
+CG_STAT1=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(st.st_ino, st.st_mtime_ns)' "$CG_ABI")
+"$SKC" --sysroot "$SYSROOT" --state-db "$CG_DB" --emit-abi "$CG_ABI" -o "$CG_BIN" "$TMP/abi_cg/app.sk"
+CG_STAT2=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(st.st_ino, st.st_mtime_ns)' "$CG_ABI")
+test "$CG_STAT1" = "$CG_STAT2"
+
+# Edit source to change ABI symbol and verify existing abi.json IS updated
+sleep 1
+cat > "$TMP/abi_cg/app.sk" << 'EOF'
+@export("cg_v2")
+fun cgV2(x: Int): Int {
+  // updated symbol
+  x + 2
+}
+
+fun main(): void {
+  print_string(cgV2(40).toString())
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --state-db "$CG_DB" --emit-abi "$CG_ABI" -o "$CG_BIN" "$TMP/abi_cg/app.sk"
+test "$("$CG_BIN")" = "42"
+python3 - "$CG_ABI" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["cg_v2"], abi["exports"]
+PY
+
+# Delete abi.json and verify it is regenerated with valid content on no-op --state-db rebuild
+rm -f "$CG_ABI"
+"$SKC" --sysroot "$SYSROOT" --state-db "$CG_DB" --emit-abi "$CG_ABI" -o "$CG_BIN" "$TMP/abi_cg/app.sk"
+test -f "$CG_ABI"
+python3 - "$CG_ABI" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["cg_v2"], abi["exports"]
+PY
+
+# ABI error under --state-db must fail BEFORE writing binary, manifest, or mutating pre-existing abi.json
+cat > "$TMP/abi_cg/bad_abi.sk" << 'EOF'
+@export("cg_bad")
+@ffi_mode("bogus")
+fun cgBad(): Int {
+  0
+}
+EOF
+cat > "$TMP/abi_cg/bad_plan.toml" << EOF
+[[module]]
+name = "badapp"
+base-dir = "$TMP/abi_cg"
+skip-sources = ["$TMP/abi_cg/bad_abi.sk"]
+EOF
+printf '{"keep":1}\n' > "$TMP/abi_cg/keep.json"
+if "$SKC" --sysroot "$SYSROOT" --plan "$TMP/abi_cg/bad_plan.toml" --state-db "$TMP/abi_cg/bad.db" --manifest "$TMP/abi_cg/bad.manifest" --emit-abi "$TMP/abi_cg/keep.json" -o "$TMP/abi_cg/bad_bin" >"$TMP/abi_cg/bad.err" 2>&1; then
+  echo "FAIL: expected bad_abi.sk under --state-db to fail" >&2
+  exit 1
+fi
+grep -F -q "Invalid @ffi_mode" "$TMP/abi_cg/bad.err"
+test ! -f "$TMP/abi_cg/bad_bin"
+test ! -f "$TMP/abi_cg/bad.manifest"
+test "$(cat "$TMP/abi_cg/keep.json")" = '{"keep":1}'
+
+# 10i. Transitive Skip dependency through non-Skip module must NOT become a false root,
+#      and wasm32 allows matching import/export symbol names (distinct namespaces).
+mkdir -p "$TMP/abi_trans/core" "$TMP/abi_trans/cshim" "$TMP/abi_trans/app"
+cat > "$TMP/abi_trans/core/core.sk" << 'EOF'
+module CoreLib;
+@export("core_internal")
+fun coreInternal(x: Int): Int { x }
+module end;
+EOF
+cat > "$TMP/abi_trans/app/app.sk" << 'EOF'
+@export("app_pub")
+fun appPub(x: Int): Int { CoreLib.coreInternal(x) }
+EOF
+cat > "$TMP/abi_trans/plan.toml" << EOF
+[[module]]
+name = "core"
+base-dir = "$TMP/abi_trans/core"
+skip-sources = ["$TMP/abi_trans/core/core.sk"]
+
+[[module]]
+name = "cshim"
+base-dir = "$TMP/abi_trans/cshim"
+deps = ["core"]
+
+[[module]]
+name = "app"
+base-dir = "$TMP/abi_trans/app"
+deps = ["cshim"]
+skip-sources = ["$TMP/abi_trans/app/app.sk"]
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/abi_trans/plan.toml" --emit-abi "$TMP/abi_trans/abi.json"
+python3 - "$TMP/abi_trans/abi.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["app_pub"], abi["exports"]
+PY
+
+cat > "$TMP/abi_trans/wasm_same_sym.sk" << 'EOF'
+native value class Int
+
+@wasm_import("ping")
+@no_alloc
+native fun hostPing(x: Int): Int;
+
+@wasm_export("ping")
+fun guestPing(x: Int): Int {
+  hostPing(x)
+}
+EOF
+if "$SKC" --no-std --target=wasm32-unknown-unknown --check --emit-abi "$TMP/abi_trans/wasm_same_sym.json" "$TMP/abi_trans/wasm_same_sym.sk" > "$TMP/abi_trans/wasm_same_sym.err" 2>&1; then
+  echo "expected wasm32 import/export symbol collision to fail" >&2
+  exit 1
+fi
+grep -q "collides with FFI export" "$TMP/abi_trans/wasm_same_sym.err" || {
+  cat "$TMP/abi_trans/wasm_same_sym.err" >&2
+  exit 1
+}
+test ! -f "$TMP/abi_trans/wasm_same_sym.json"
+
+echo "ALL 10 DECLBUILD E2E CHECKS PASSED"
