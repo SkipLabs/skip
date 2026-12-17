@@ -266,12 +266,12 @@ class OrderFile(value: Map<Symbol, Int>) extends SKStore.File
 
 // Coordinate readers depend on individual anchors, not every declaration in a
 // file. Adding an unrelated symbol must not revalidate all optimizer readers.
-private class AnchorKey(
+class AnchorKey(
   file: FileCache.InputSource,
   symbol: Symbol,
 ) extends SKStore.Key
-private class AnchorFile(value: Position) extends SKStore.File
-private const anchors: SKStore.EHandle<AnchorKey, AnchorFile> = SKStore.EHandle(
+class AnchorFile(value: Position) extends SKStore.File
+const anchors: SKStore.EHandle<AnchorKey, AnchorFile> = SKStore.EHandle(
   AnchorKey::keyType,
   AnchorFile::type,
   SKStore.DirName::create("/sourcePositionAnchors/"),

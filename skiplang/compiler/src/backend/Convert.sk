@@ -1109,6 +1109,41 @@ class Converter private (
     consts.map(cst -> this.convertConstDef(context, cst))
   }
 
+  static fun openOrCreate(
+    context: mutable SKStore.Context,
+    name: SKStore.DirName,
+    program: I.Program,
+    trackedClosureBodies: Bool,
+  ): this {
+    classDirName = name.sub("classes");
+    lowerDirName = name.sub("lower-defs");
+    functionDirName = name.sub("closure-functions");
+    if (
+      context.maybeGetLazyDir(classDirName).isSome() &&
+      context.maybeGetLazyDir(lowerDirName).isSome() &&
+      context.maybeGetLazyDir(functionDirName).isSome()
+    ) {
+      classes = SKStore.LHandle(
+        LazyGClassKey::keyType,
+        GClassFile::type,
+        classDirName,
+      );
+      lower = SKStore.LHandle(
+        CallableDefRef::callableKeyType,
+        I.CallableDefFile::type,
+        lowerDirName,
+      );
+      functions = SKStore.LHandle(
+        LazyGFunKey::keyType,
+        GFunctionFile::type,
+        functionDirName,
+      );
+      static(program, classes, lower, functions, trackedClosureBodies)
+    } else {
+      static::create(context, name, program, trackedClosureBodies)
+    }
+  }
+
   static fun create(
     context: mutable SKStore.Context,
     name: SKStore.DirName,

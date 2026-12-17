@@ -163,6 +163,11 @@ fun main(): void {
         "Write compile_commands.json for C/C++ units on success.",
       ),
     )
+    .arg(
+      Cli.Arg::string("state-db").about(
+        "Unified persistent state.db shared across profiles, binaries, and declbuild via ContextGraph (auto-created or reopened).",
+      ),
+    )
     .arg(Cli.Arg::string("files").positional().repeatable());
   argv = Environ.args().drop(1).collect(Array);
   results = Cli.parseArgsFrom(cmd, argv);
@@ -186,17 +191,37 @@ fun main(): void {
 
   isInit = results.maybeGetString("init").isSome();
   isData = results.maybeGetString("data").isSome();
-  oneShot = results.getBool("one-shot") && !results.getBool("check");
+  stateDbOpt = results.maybeGetString("state-db");
+  rawOneShot = results.getBool("one-shot");
+  oneShot = rawOneShot && !results.getBool("check");
   if (
-    oneShot &&
-    (isInit || isData || results.maybeGetString("batch").isSome())
+    (rawOneShot && stateDbOpt.isSome()) ||
+    (oneShot &&
+      (isInit || isData || results.maybeGetString("batch").isSome()))
   ) {
     print_error(
-      "--one-shot cannot be combined with --init, --data or --batch\n",
+      "--one-shot cannot be combined with --init, --data, --state-db or --batch\n",
     );
     skipExit(2)
   };
+  if (
+    stateDbOpt.isSome() &&
+    (isInit || isData || results.maybeGetString("batch").isSome())
+  ) {
+    print_error(
+      "--state-db cannot be combined with --init, --data or --batch\n",
+    );
+    skipExit(2)
+  };
+  useContextGraph =
+    stateDbOpt.isSome() ||
+    (Environ.varOpt("SKC_CONTEXT_GRAPH").isSome() &&
+      !oneShot &&
+      !isInit &&
+      !isData &&
+      results.maybeGetString("batch").isNone());
   cacheMetadata =
+    !useContextGraph &&
     Environ.varOpt("SKC_ARCHIVE_METADATA_CACHE").isSome() &&
     (isInit || isData);
   config = runCompilerPhase("frontend/config_and_archives", () -> {
@@ -221,6 +246,16 @@ fun main(): void {
   debugSKStore = results.getBool("debug-skstore");
 
   batchManifest = results.maybeGetString("batch");
+
+  if (useContextGraph) {
+    ContextGraphPipeline.run(
+      config,
+      debugSKStore,
+      stateDbOpt,
+      isInit || isData,
+    );
+    return void
+  };
 
   if (isInit && !cacheMetadata) {
     _ = SKStore.gContextInit(

@@ -1,0 +1,975 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Phase 5.3: Multi-stage parallel `ContextGraph` driver for `skc` sharing one
+// persistent `state.db` across profiles (`dev`/`release`), sibling binaries
+// (`skc`/`skfmt`), and declarative build phases (`[[extern]]`, `[[c]]`,
+// `[[resource]]`, Skip `frontend` -> `backend` -> `link`).
+
+module ContextGraphPipeline;
+
+private const kBackendArtifactsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/backend/artifacts/",
+);
+private const kBackendArtifactsFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/feed/backendArtifacts/",
+);
+private const kLinkConfigDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/config/",
+);
+private const kLinkDoneDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/done/",
+);
+private const kLinkMountBackendDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/backend/",
+);
+private const kLinkMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/extern/",
+);
+private const kLinkMountCDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/c/",
+);
+private const kLinkMountResDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/res/",
+);
+private const kFrontendMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/frontendExtern/",
+);
+private const kBackendMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/backendExtern/",
+);
+private const kCMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/cExtern/",
+);
+private const kResMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/resExtern/",
+);
+private const kResMountCDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/resC/",
+);
+
+private class BackendArtifactsFile(
+  objects: Array<(String, Int, String)>,
+  exports: Array<String>,
+  notes: Array<String>,
+  texts: Array<(String, String)>,
+  emit: String,
+  stopAfterSpecialization: Bool,
+) extends SKStore.File
+
+private class LinkInputFile(
+  config: Config.Config,
+  staticLibStamps: Array<(String, Int)>,
+  forceRev: Int,
+  declPlan: ?(BuildPlan.Plan, BuildRunner.PreparedPlan) = None(),
+) extends SKStore.File
+
+private class DeclPlanContext(
+  plan: BuildPlan.Plan,
+  prepared: BuildRunner.PreparedPlan,
+  hasExtern: Bool,
+  hasC: Bool,
+  hasRes: Bool,
+  resNeedsC: Bool,
+)
+
+private fun profileTag(config: Config.Config): String {
+  base = if (config.release) "release" else "dev";
+  dbg = if (config.debugInfo) "-g" else "";
+  `${base}-O${config.optLevel}${dbg}`
+}
+
+private fun binaryTag(config: Config.Config): String {
+  norm = Path.normalize(Path.resolve(config.output));
+  `${Path.basename(norm)}_${BuildManifest.shortHash(norm)}`
+}
+
+private fun frontendStageId(config: Config.Config): String {
+  if (config.allowModulePrivateAccess) {
+    `frontend/${config.target}/mpa`
+  } else {
+    `frontend/${config.target}`
+  }
+}
+
+private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
+  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
+  if (!hasDeclBuild) return None();
+  if (
+    config.buildPlan.isSome() &&
+    (!config.buildModules.isEmpty() || !config.buildProfiles.isEmpty())
+  ) {
+    throw SkipError.CompileFailureException{
+      message => "Cannot combine --plan with --module or --profiles\n",
+    }
+  };
+  try {
+    objDir = `${config.output}.declbuild`;
+    opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
+      release => config.release,
+      optLevel => config.optLevel,
+      debugInfo => config.debugInfo,
+      pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
+      verbose => config.verbose,
+      skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
+    };
+    plan = config.buildPlan match {
+    | Some(planPath) -> BuildPlan.parseFile(planPath)
+    | None() ->
+      for (pp in config.buildProfiles) {
+        if (!FileSystem.exists(pp)) {
+          throw BuildProfiles.Error(`Profile file not found: '${pp}'`)
+        }
+      };
+      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
+      BuildPlan.fromModules(config.buildModules, profiles, opts.targetTriple){
+        rootModule => opts.rootModule,
+        release => opts.release,
+        optLevel => opts.optLevel,
+        debugInfo => opts.debugInfo,
+      }
+    };
+    prepared = BuildRunner.preparePlan(plan, opts);
+    hasExtern = !plan.externSteps.isEmpty();
+    hasC = !plan.cUnits.isEmpty();
+    hasRes =
+      !plan.resources.isEmpty() ||
+      plan.modules.any(m -> m.wasmVersionSymbol.isSome());
+    resNeedsC = plan.modules.any(m -> m.wasmVersionSymbol.isSome()) && hasC;
+    Some(DeclPlanContext(plan, prepared, hasExtern, hasC, hasRes, resNeedsC))
+  } catch {
+  | err @ BuildPlan.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildDescriptor.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildProfiles.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildGraph.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildRunner.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | exn -> throw exn
+  }
+}
+
+private fun readEagerValuesReadonly<V: SKStore.File>(
+  context: readonly SKStore.Context,
+  dirName: SKStore.DirName,
+  vType: SKStore.File ~> V,
+): Array<V> {
+  context.unsafeMaybeGetEagerDir(dirName) match {
+  | None() -> Array[]
+  | Some(dir) ->
+    out = mutable Vector<V>[];
+    for ((_, files) in dir.unsafeGetFileIter()) {
+      for (f in files) out.push(vType(f))
+    };
+    out.toArray()
+  }
+}
+
+private fun readEagerValuesTracked<V: SKStore.File>(
+  context: mutable SKStore.Context,
+  dirName: SKStore.DirName,
+  vType: SKStore.File ~> V,
+): Array<V> {
+  if (context.maybeGetDir(dirName).isNone()) return Array[];
+  out = mutable Vector<V>[];
+  for ((_, files) in SKStore.EHandle(
+    SKStore.SID::keyType,
+    vType,
+    dirName,
+  ).items(context)) {
+    for (f in files) out.push(f)
+  };
+  out.toArray()
+}
+
+private fun ensureBackendArtifactsFeed(
+  context: mutable SKStore.Context,
+  outputs: ReactivePipeline.Outputs,
+): void {
+  if (context.maybeGetFeedDir(kBackendArtifactsFeedName).isSome()) {
+    return void
+  };
+  cfgDir = SKStore.EHandle(
+    SKStore.IID::keyType,
+    ConfigFile::type,
+    ReactivePipeline.kConfigDirName,
+  );
+  artifacts = cfgDir.map(
+    SKStore.IID::keyType,
+    BackendArtifactsFile::type,
+    context,
+    kBackendArtifactsDirName,
+    (ctx, writer, key, values) ~> {
+      conf = values.first.value;
+      if (conf.stopAfterSpecialization) {
+        writer.set(
+          key,
+          BackendArtifactsFile(
+            Array[],
+            Array[],
+            Array[],
+            Array[],
+            conf.emit,
+            true,
+          ),
+        );
+        return void
+      };
+      notes = mutable Vector<String>[];
+      if (conf.emit == "llvm-ir") {
+        texts = mutable Vector<(String, String)>[];
+        for ((unitKey, files) in outputs.link.texts.items(ctx)) {
+          for (f in files) {
+            for (n in f.notes) notes.push(n);
+            texts.push((unitKey.value, f.text))
+          }
+        };
+        writer.set(
+          key,
+          BackendArtifactsFile(
+            Array[],
+            Array[],
+            notes.toArray(),
+            texts.toArray(),
+            conf.emit,
+            false,
+          ),
+        );
+        return void
+      };
+      objs = mutable Vector<(String, Int, String)>[];
+      for ((_, files) in outputs.link.objects.items(ctx)) {
+        for (f in files) {
+          for (n in f.notes) notes.push(n);
+          objs.push((f.path, f.revision, f.stamp))
+        }
+      };
+      exports = if (conf.isWasm()) {
+        out = mutable Vector<String>[];
+        for ((_, files) in outputs.link.exportSymbols.items(ctx)) {
+          for (f in files) out.push(f.value)
+        };
+        out.toArray()
+      } else {
+        Array<String>[]
+      };
+      writer.set(
+        key,
+        BackendArtifactsFile(
+          objs.toArray(),
+          exports,
+          notes.toArray(),
+          Array[],
+          conf.emit,
+          false,
+        ),
+      )
+    },
+  );
+  context.setDir(
+    context
+      .unsafeGetEagerDir(artifacts.dirName)
+      .withTimeStack(
+        SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
+      ),
+  );
+  _ = SKStore.FeedHandle::create(context, kBackendArtifactsFeedName, artifacts)
+}
+
+private fun ensureLinkGraph(
+  context: mutable SKStore.Context,
+): SKStore.EHandle<SKStore.IID, LinkInputFile> {
+  if (context.unsafeMaybeGetEagerDir(kLinkConfigDirName).isSome()) {
+    return SKStore.EHandle(
+      SKStore.IID::keyType,
+      LinkInputFile::type,
+      kLinkConfigDirName,
+    )
+  };
+  linkCfg = context.mkdir(
+    SKStore.IID::keyType,
+    LinkInputFile::type,
+    kLinkConfigDirName,
+  );
+  _ = linkCfg.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    kLinkDoneDirName,
+    (ctx, writer, key, values) ~> {
+      inp = values.first;
+      conf = inp.config;
+      artHandle = SKStore.EHandle(
+        SKStore.IID::keyType,
+        BackendArtifactsFile::type,
+        kLinkMountBackendDir,
+      );
+      art = artHandle.maybeGet(ctx, SKStore.IID(0)) match {
+      | Some(a) -> a
+      | None() -> return void
+      };
+      if (art.stopAfterSpecialization) {
+        writer.set(key, SKStore.IntFile(inp.forceRev));
+        return void
+      };
+      // Register tracked reads on any mounted declbuild feeds so C/res/extern
+      // changes automatically relink without re-running frontend or backend.
+      externOuts = readEagerValuesTracked(
+        ctx,
+        kLinkMountExternDir,
+        BuildRunner.ExternOutputFile::type,
+      );
+      cObjs = readEagerValuesTracked(
+        ctx,
+        kLinkMountCDir,
+        BuildRunner.CompiledObjFile::type,
+      );
+      resObjs = readEagerValuesTracked(
+        ctx,
+        kLinkMountResDir,
+        BuildRunner.CompiledResourceFile::type,
+      );
+
+      effectiveConfig = inp.declPlan match {
+      | None() -> conf
+      | Some((plan, prepared)) ->
+        br = BuildRunner.assembleFromStages(
+          plan,
+          prepared,
+          externOuts,
+          cObjs,
+          resObjs,
+        );
+        conf with {
+          preambles => conf.preambles.concat(br.preambles),
+          static_libraries => conf.static_libraries.concat(br.objectFiles),
+          link_args => conf.link_args.concat(br.linkArgs),
+        }
+      };
+
+      if (!art.notes.isEmpty()) {
+        print_error(`[new-backend] emission notes: ${art.notes.size()}\n`);
+        for (n in art.notes.slice(0, 20)) print_error(`  ${n}\n`)
+      };
+      if (art.emit == "llvm-ir") {
+        runCompilerPhase("next/emit_llvm_ir", () ->
+          ReactiveLink.emitLlvmIr(effectiveConfig, art.texts)
+        )
+      } else {
+        objPaths = art.objects.map(o -> o.i0);
+        runCompilerPhase("next/link", () ->
+          ReactiveLink.link(effectiveConfig, objPaths, art.exports)
+        )
+      };
+      writer.set(key, SKStore.IntFile(inp.forceRev))
+    },
+  );
+  linkCfg
+}
+
+fun run(
+  config: Config.Config,
+  debugStore: Bool,
+  stateDbOpt: ?String,
+  useExistingPersistentHeap: Bool,
+): void {
+  ensureCompatibleLLVMVersion();
+  try {
+    runInner(config, debugStore, stateDbOpt, useExistingPersistentHeap)
+  } catch {
+  | err @ SkipError.SkipErrorException _ ->
+    msg = SkipError.errorsToString(err.errors, file -> {
+      if (FileSystem.exists(file.path)) {
+        FileSystem.readTextFile(file.path)
+      } else {
+        ""
+      }
+    });
+    ReactivePipeline.printFailure(
+      SkipError.CompileFailureException{message => msg},
+    );
+    skipExit(2)
+  | err @ SkipError.CompileFailureException _ ->
+    ReactivePipeline.printFailure(err);
+    skipExit(2)
+  | exn ->
+    ReactivePipeline.printFailure(exn);
+    skipExit(2)
+  }
+}
+
+private fun runInner(
+  config: Config.Config,
+  debugStore: Bool,
+  stateDbOpt: ?String,
+  useExistingPersistentHeap: Bool,
+): void {
+  ReactivePipeline.checkSupported(config);
+  declOpt = resolveDeclPlan(config);
+
+  durability = stateDbOpt match {
+  | Some(path) -> SKStore.Persistent(path)
+  | None() ->
+    if (useExistingPersistentHeap) SKStore.Persistent("") else {
+      SKStore.InMemory()
+    }
+  };
+
+  graph = SKStore.ContextGraph::create{durability, sync => false};
+  profile = ReactivePipeline.contextProfile();
+  tgt = config.target;
+  prof = profileTag(config);
+  bin = binaryTag(config);
+
+  feHasExtern = declOpt.map(d -> d.hasExtern).default(false);
+  feId = if (feHasExtern) {
+    `${frontendStageId(config)}/${prof}/${bin}`
+  } else {
+    frontendStageId(config)
+  };
+  beId = `backend/${tgt}/${prof}/${bin}`;
+  linkId = `link/${tgt}/${prof}/${bin}`;
+  extId = `declbuild/extern/${tgt}/${prof}/${bin}`;
+  cId = `declbuild/c/${tgt}/${prof}/${bin}`;
+  resId = `declbuild/res/${tgt}/${prof}/${bin}`;
+
+  activeInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
+
+  // 1. Declarative build stages (when `--plan` or `--module` is provided).
+  declOpt.each(dc -> {
+    if (dc.hasExtern) {
+      graph.addStageFun{id => extId, build => (_, _) ~> void, profile};
+      activeInputs.set(extId, tx ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        BuildRunner.runExternStage(ctx, dc.plan, dc.prepared)
+      })
+    };
+
+    if (dc.hasC) {
+      cDeps = if (dc.hasExtern) {
+        Array<SKStore.StageMountDep>[
+          SKStore.StageFeedMount{
+            upstreamStage => extId,
+            sourceFeed => BuildRunner.kExternOutputsFeed,
+            mountName => kCMountExternDir,
+          },
+        ]
+      } else {
+        Array<SKStore.StageMountDep>[]
+      };
+      graph.addStageFun{
+        id => cId,
+        build => (g, upstreams) ~> {
+          if (dc.hasExtern) {
+            _ = g.mountFeed(
+              kCMountExternDir,
+              upstreams[extId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.ExternOutputFile::type,
+                BuildRunner.kExternOutputsFeed,
+              ),
+            )
+          }
+        },
+        deps => cDeps,
+        profile,
+      };
+      activeInputs.set(cId, tx ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        extOuts = readEagerValuesReadonly(
+          ctx,
+          kCMountExternDir,
+          BuildRunner.ExternOutputFile::type,
+        );
+        genHdrs = BuildRunner.collectGeneratedHeaders(extOuts);
+        BuildRunner.runCStage(ctx, dc.plan, dc.prepared, genHdrs)
+      })
+    };
+
+    if (dc.hasRes) {
+      resDepsVec = mutable Vector<SKStore.StageMountDep>[];
+      if (dc.hasExtern) {
+        resDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => extId,
+            sourceFeed => BuildRunner.kExternOutputsFeed,
+            mountName => kResMountExternDir,
+          },
+        )
+      };
+      if (dc.resNeedsC) {
+        resDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => cId,
+            sourceFeed => BuildRunner.kCObjectsFeed,
+            mountName => kResMountCDir,
+          },
+        )
+      };
+      graph.addStageFun{
+        id => resId,
+        build => (g, upstreams) ~> {
+          if (dc.hasExtern) {
+            _ = g.mountFeed(
+              kResMountExternDir,
+              upstreams[extId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.ExternOutputFile::type,
+                BuildRunner.kExternOutputsFeed,
+              ),
+            )
+          };
+          if (dc.resNeedsC) {
+            _ = g.mountFeed(
+              kResMountCDir,
+              upstreams[cId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledObjFile::type,
+                BuildRunner.kCObjectsFeed,
+              ),
+            )
+          }
+        },
+        deps => resDepsVec.toArray(),
+        profile,
+      };
+      activeInputs.set(resId, tx ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        extOuts = readEagerValuesReadonly(
+          ctx,
+          kResMountExternDir,
+          BuildRunner.ExternOutputFile::type,
+        );
+        cObjs = readEagerValuesReadonly(
+          ctx,
+          kResMountCDir,
+          BuildRunner.CompiledObjFile::type,
+        );
+        BuildRunner.runResStage(ctx, dc.plan, dc.prepared, extOuts, cObjs)
+      })
+    }
+  });
+
+  // 2. Shared frontend stage (`frontend/<target>`): shared 100% zero-copy
+  //    across `dev`/`release` and sibling binaries (`skc`/`skfmt`) when no
+  //    profile/binary-scoped `[[extern]]` upstream is attached.
+  feDeps = if (feHasExtern) {
+    Array<SKStore.StageMountDep>[
+      SKStore.StageFeedMount{
+        upstreamStage => extId,
+        sourceFeed => BuildRunner.kExternOutputsFeed,
+        mountName => kFrontendMountExternDir,
+      },
+    ]
+  } else {
+    Array<SKStore.StageMountDep>[]
+  };
+  graph.addStageFun{
+    id => feId,
+    build => (g, upstreams) ~> {
+      if (feHasExtern) {
+        _ = g.mountFeed(
+          kFrontendMountExternDir,
+          upstreams[extId],
+          SKStore.FeedHandle(
+            SKStore.SID::keyType,
+            BuildRunner.ExternOutputFile::type,
+            BuildRunner.kExternOutputsFeed,
+          ),
+        )
+      }
+    },
+    deps => feDeps,
+    profile,
+    postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+  };
+  activeInputs.set(feId, tx ~> {
+    ctx = tx.unsafeContext();
+    ctx.!debugMode = debugStore;
+    if (ctx.getGlobal("ERRORS").isSome()) {
+      ctx.removeGlobal("ERRORS")
+    };
+    feOutputs = ReactivePipeline.ensureFrontend(
+      ctx,
+      config.allowModulePrivateAccess,
+    );
+    ReactiveFrontend.ensureFeeds(ctx, feOutputs);
+    declModules = declOpt match {
+    | None() -> Array<BuildRunner.ModuleSkipInputs>[]
+    | Some(dc) ->
+      extOuts = readEagerValuesReadonly(
+        ctx,
+        kFrontendMountExternDir,
+        BuildRunner.ExternOutputFile::type,
+      );
+      BuildRunner.collectSkipInputs(dc.plan, extOuts).i0
+    };
+    ReactivePipeline.writeSourceInputs(ctx, config, declModules)
+  });
+
+  // 3. Backend stage (`backend/<target>/<profile>/<bin>`): mounts the 7
+  //    frontend feeds zero-copy and compiles Skip CGUs to `.o` on the global
+  //    thread pool (without running final link).
+  needBackend = !config.check && config.emit != "sklib";
+  if (needBackend) {
+    beDepsVec = mutable Vector<SKStore.StageMountDep>[
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kOuterDefsFeedName,
+        mountName => ReactiveFrontend.kOuterDefsDirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kOuterDeclarationsFeedName,
+        mountName => ReactiveFrontend.kOuterDeclarationsDirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kFunsProjFeedName,
+        mountName => ReactiveFrontend.kFunsProjDirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kConstsProjFeedName,
+        mountName => ReactiveFrontend.kConstsProjDirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kSourcePositionsFeedName,
+        mountName => SourcePositions.dir.dirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kSourceAnchorsFeedName,
+        mountName => SourcePositions.anchors.dirName,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => feId,
+        sourceFeed => ReactiveFrontend.kFileCacheFeedName,
+        mountName => FileCache.fileDirName,
+      },
+    ];
+    if (feHasExtern) {
+      beDepsVec.push(
+        SKStore.StageFeedMount{
+          upstreamStage => extId,
+          sourceFeed => BuildRunner.kExternOutputsFeed,
+          mountName => kBackendMountExternDir,
+        },
+      )
+    };
+    graph.addStageFun{
+      id => beId,
+      build => (g, upstreams) ~> {
+        feSnap = upstreams[feId];
+        _ = g.mountFeed(
+          ReactiveFrontend.kOuterDefsDirName,
+          feSnap,
+          SKStore.FeedHandle(
+            SKStore.SID::keyType,
+            OuterIst.DefFile::type,
+            ReactiveFrontend.kOuterDefsFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          ReactiveFrontend.kOuterDeclarationsDirName,
+          feSnap,
+          SKStore.FeedHandle(
+            x ~> x,
+            x ~> x,
+            ReactiveFrontend.kOuterDeclarationsFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          ReactiveFrontend.kFunsProjDirName,
+          feSnap,
+          SKStore.FeedHandle(
+            SKStore.UnitID::keyType,
+            OuterIst.FunDefFile::type,
+            ReactiveFrontend.kFunsProjFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          ReactiveFrontend.kConstsProjDirName,
+          feSnap,
+          SKStore.FeedHandle(
+            SKStore.UnitID::keyType,
+            OuterIst.ConstDefFile::type,
+            ReactiveFrontend.kConstsProjFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          SourcePositions.dir.dirName,
+          feSnap,
+          SKStore.FeedHandle(
+            FileCache.InputSource::keyType,
+            SourcePositions.SymbolsFile::type,
+            ReactiveFrontend.kSourcePositionsFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          SourcePositions.anchors.dirName,
+          feSnap,
+          SKStore.FeedHandle(
+            SourcePositions.AnchorKey::keyType,
+            SourcePositions.AnchorFile::type,
+            ReactiveFrontend.kSourceAnchorsFeedName,
+          ),
+        );
+        _ = g.mountFeed(
+          FileCache.fileDirName,
+          feSnap,
+          SKStore.FeedHandle(
+            FileCache.InputSource::keyType,
+            SKStore.StringFile::type,
+            ReactiveFrontend.kFileCacheFeedName,
+          ),
+        );
+        if (feHasExtern) {
+          _ = g.mountFeed(
+            kBackendMountExternDir,
+            upstreams[extId],
+            SKStore.FeedHandle(
+              SKStore.SID::keyType,
+              BuildRunner.ExternOutputFile::type,
+              BuildRunner.kExternOutputsFeed,
+            ),
+          )
+        }
+      },
+      deps => beDepsVec.toArray(),
+      profile,
+      postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+    };
+    activeInputs.set(beId, tx ~> {
+      ctx = tx.unsafeContext();
+      ctx.!debugMode = debugStore;
+      if (ctx.getGlobal("ERRORS").isSome()) {
+        ctx.removeGlobal("ERRORS")
+      };
+      beConfig = declOpt match {
+      | None() -> config
+      | Some(dc) ->
+        extOuts = readEagerValuesReadonly(
+          ctx,
+          kBackendMountExternDir,
+          BuildRunner.ExternOutputFile::type,
+        );
+        preambles = BuildRunner.collectSkipInputs(dc.plan, extOuts).i1;
+        config with {preambles => config.preambles.concat(preambles)}
+      };
+      outputs = if (
+        ctx.unsafeMaybeGetEagerDir(ReactivePipeline.kConfigDirName).isSome()
+      ) {
+        ReactivePipeline.Outputs::named()
+      } else {
+        mountedFe = ReactiveFrontend.fromMounted(ctx);
+        ReactivePipeline.ensureBackend(ctx, mountedFe, false)
+      };
+      ensureBackendArtifactsFeed(ctx, outputs);
+      ReactivePipeline.writeBackendInputs(ctx, beConfig);
+      ReactiveLink.writeInputs(ctx, outputs.link, beConfig)
+    });
+
+    // 4. Link stage (`link/<target>/<profile>/<bin>`): combines Skip `.o` +
+    //    C `.o` + resource `.o` + extern libs and runs `ReactiveLink.link`.
+    linkDepsVec = mutable Vector<SKStore.StageMountDep>[
+      SKStore.StageFeedMount{
+        upstreamStage => beId,
+        sourceFeed => kBackendArtifactsFeedName,
+        mountName => kLinkMountBackendDir,
+      },
+    ];
+    declOpt.each(dc -> {
+      if (dc.hasExtern) {
+        linkDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => extId,
+            sourceFeed => BuildRunner.kExternOutputsFeed,
+            mountName => kLinkMountExternDir,
+          },
+        )
+      };
+      if (dc.hasC) {
+        linkDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => cId,
+            sourceFeed => BuildRunner.kCObjectsFeed,
+            mountName => kLinkMountCDir,
+          },
+        )
+      };
+      if (dc.hasRes) {
+        linkDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => resId,
+            sourceFeed => BuildRunner.kResObjectsFeed,
+            mountName => kLinkMountResDir,
+          },
+        )
+      }
+    });
+    graph.addStageFun{
+      id => linkId,
+      build => (g, upstreams) ~> {
+        _ = g.mountFeed(
+          kLinkMountBackendDir,
+          upstreams[beId],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            BackendArtifactsFile::type,
+            kBackendArtifactsFeedName,
+          ),
+        );
+        declOpt.each(dc -> {
+          if (dc.hasExtern) {
+            _ = g.mountFeed(
+              kLinkMountExternDir,
+              upstreams[extId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.ExternOutputFile::type,
+                BuildRunner.kExternOutputsFeed,
+              ),
+            )
+          };
+          if (dc.hasC) {
+            _ = g.mountFeed(
+              kLinkMountCDir,
+              upstreams[cId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledObjFile::type,
+                BuildRunner.kCObjectsFeed,
+              ),
+            )
+          };
+          if (dc.hasRes) {
+            _ = g.mountFeed(
+              kLinkMountResDir,
+              upstreams[resId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledResourceFile::type,
+                BuildRunner.kResObjectsFeed,
+              ),
+            )
+          }
+        })
+      },
+      deps => linkDepsVec.toArray(),
+      profile,
+    };
+    activeInputs.set(linkId, tx ~> {
+      ctx = tx.unsafeContext();
+      ctx.!debugMode = debugStore;
+      linkCfgDir = ensureLinkGraph(ctx);
+      stamps = config.static_libraries.map(p ->
+        (p, if (FileSystem.exists(p)) FileSystem.getLastModificationTime(p) else -1)
+      );
+      prevOpt = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
+      prevRev = prevOpt.map(p -> p.forceRev).default(0);
+      nextRev = if (ReactivePipeline.outputMissing(config)) {
+        prevRev + 1
+      } else {
+        prevRev
+      };
+      declPlanOpt = declOpt.map(dc -> (dc.plan, dc.prepared with {now => 0}));
+      newInput = LinkInputFile(config, stamps, nextRev, declPlanOpt);
+      linkCfgDir.writeArray(ctx, SKStore.IID(0), Array[newInput])
+    })
+  };
+
+  targets = if (needBackend) {
+    Array[linkId]
+  } else {
+    out = mutable Vector<String>[feId];
+    declOpt.each(dc -> {
+      if (dc.hasC) out.push(cId);
+      if (dc.hasRes) out.push(resId)
+    });
+    out.toArray()
+  };
+
+  runResult = graph.run{targets => Some(targets), inputs => activeInputs};
+
+  if (Environ.varOpt("SKC_CG_TRACE").isSome()) {
+    for (id => st in runResult.stats) {
+      print_error(
+        `[cg] stage=${id} executed=${st.executed} cloned=${st.cloned} rebased=${
+          st.rebased
+        } tick=${st.tick}\n`,
+      )
+    }
+  };
+
+  // Post-frontend `--emit=sklib` archive emission.
+  if (!config.check && config.emit == "sklib") {
+    graph.read(feId, feSnap -> {
+      ctx = feSnap.mclone();
+      ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, config))
+    })
+  };
+
+  // Emit atomic declarative build manifests after a fully successful build.
+  declOpt.each(dc -> {
+    if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
+      extOuts = if (dc.hasExtern) {
+        graph.read(extId, s ->
+          readEagerValuesReadonly(
+            s,
+            BuildRunner.kExternOutputsDir,
+            BuildRunner.ExternOutputFile::type,
+          )
+        )
+      } else {
+        Array<BuildRunner.ExternOutputFile>[]
+      };
+      cObjs = if (dc.hasC) {
+        graph.read(cId, s ->
+          readEagerValuesReadonly(
+            s,
+            BuildRunner.kCObjectsDir,
+            BuildRunner.CompiledObjFile::type,
+          )
+        )
+      } else {
+        Array<BuildRunner.CompiledObjFile>[]
+      };
+      resObjs = if (dc.hasRes) {
+        graph.read(resId, s ->
+          readEagerValuesReadonly(
+            s,
+            BuildRunner.kResObjectsDir,
+            BuildRunner.CompiledResourceFile::type,
+          )
+        )
+      } else {
+        Array<BuildRunner.CompiledResourceFile>[]
+      };
+      br = BuildRunner.assembleFromStages(
+        dc.plan,
+        dc.prepared,
+        extOuts,
+        cObjs,
+        resObjs,
+      );
+      BuildDriver.writeManifests(config, Some(br))
+    }
+  })
+}
+
+module end;
