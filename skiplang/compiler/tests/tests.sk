@@ -81,10 +81,13 @@ private fun genInvalidTest(basename: String): void {
 
 // Deterministic scratch dir for batch-compiled test outputs, shared between
 // the parent (which runs the batches) and the re-exec'd workers (which read
-// the results). The parent recreates it each run, so there are no stale
-// artifacts, and both derive the same path from `Environ.temp_dir()`.
+// the results). Callers can override the location with `SKC_TEST_BATCH_DIR`
+// (e.g. when CI pre-batches invalid tests while `skc [test]` is compiling).
 private fun batchOutDir(): String {
-  Path.join(Environ.temp_dir(), "skc_test_batch")
+  Environ.varOpt("SKC_TEST_BATCH_DIR") match {
+  | Some(dir) if (!dir.isEmpty()) -> dir
+  | _ -> Path.join(Environ.temp_dir(), "skc_test_batch")
+  }
 }
 
 // Path a batch unit writes for `basename`: its binary on success, or
@@ -225,6 +228,61 @@ private fun batchCompileInvalid(
             }
           }
         }
+      }
+    }
+  }
+}
+
+// Wait for a background `tools/prebatch_invalid_tests.py` invocation (when
+// `SKC_TEST_BATCH_PREBUILT=1`) to finish writing `<batchOutDir>/.ready`, then
+// diagnose any missing units using the shard logs it recorded.
+private fun waitForPrebatchedInvalid(
+  basenames: readonly Sequence<String>,
+  shouldRun: (String, String) ~> Bool,
+): void {
+  outDir = batchOutDir();
+  readyFile = Path.join(outDir, ".ready");
+  // Wait up to 600s in 100ms increments; in CI pre-batching normally finishes
+  // ~100s before `skc [test]` completes compilation so the first check hits.
+  waited = 0;
+  while (!FileSystem.exists(readyFile) && waited < 6000) {
+    Time.sleep_ms(100);
+    !waited = waited + 1
+  };
+  if (!FileSystem.exists(readyFile)) {
+    print_error(
+      `waitForPrebatchedInvalid: timed out waiting for ${readyFile}\n`,
+    );
+    return void
+  };
+  missing = 0;
+  for (b in basenames) {
+    (suite, name) = b.stripPrefix("invalid_tests/").splitLast("/");
+    if (!shouldRun(suite, name)) continue;
+    out = batchOutput(b);
+    if (!FileSystem.exists(out) && !FileSystem.exists(out + ".err")) {
+      !missing = missing + 1
+    }
+  };
+  if (missing > 0) {
+    print_error(
+      `waitForPrebatchedInvalid: ${missing} unit(s) missing in ${outDir} ` +
+        `after prebatch completed\n`,
+    );
+    for (entry in FileSystem.readDirectory(outDir)) {
+      if (!entry.endsWith(".log")) continue;
+      logPath = Path.join(outDir, entry);
+      rcPath = Path.join(outDir, entry.stripSuffix(".log") + ".rc");
+      rcStr = if (FileSystem.exists(rcPath)) {
+        FileSystem.readTextFile(rcPath).trim()
+      } else {
+        "<missing>"
+      };
+      logLines = FileSystem.readTextFile(logPath).split("\n");
+      startIdx = max(0, logLines.size() - 40);
+      print_error(`  --- tail of ${logPath} (rc=${rcStr}) ---\n`);
+      for (li in Range(startIdx, logLines.size())) {
+        print_error(`  | ${logLines[li]}\n`)
       }
     }
   }
@@ -3502,7 +3560,11 @@ untracked fun main(): void {
   // unit's result from the scratch dir.
   T.test_harness(tests, (njobs, shouldRun) ~> {
     if (!batchDisabled && !invalidUnits.isEmpty()) {
-      batchCompileInvalid(invalidUnits, njobs, shouldRun)
+      if (Environ.varOpt("SKC_TEST_BATCH_PREBUILT") == Some("1")) {
+        waitForPrebatchedInvalid(invalidUnits, shouldRun)
+      } else {
+        batchCompileInvalid(invalidUnits, njobs, shouldRun)
+      }
     }
   })
 }

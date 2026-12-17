@@ -26,16 +26,35 @@ JUNIT_DIR=$(cd "$JUNIT_DIR" && pwd)
 root=$(pwd)
 
 cd skiplang/compiler
+stage1_bin=$(realpath ./stage1/bin)
+batch_dir=$(mktemp -d "${TMPDIR:-/tmp}/skc_test_batch.XXXXXX")
+prebatch_pid=""
+cleanup_prebatch() {
+  if [ -n "$prebatch_pid" ] && kill -0 "$prebatch_pid" 2>/dev/null; then
+    kill "$prebatch_pid" 2>/dev/null || true
+    wait "$prebatch_pid" 2>/dev/null || true
+  fi
+  rm -rf "$batch_dir"
+}
+trap cleanup_prebatch EXIT
+
+# Overlap the ~1,000 invalid_tests `skc --batch` compiles with the mostly
+# single-threaded `skc [test]` Skip compilation on the pod's idle cores.
+PATH="$stage1_bin:$PATH" python3 tools/prebatch_invalid_tests.py \
+  --out-dir "$batch_dir" --jobs 8 &
+prebatch_pid=$!
+
 # The dev profile merges skc, skfmt and every test into one binary;
 # incremental specialization of that combined graph exceeds this job's memory
 # budget. Release builds the same tests separately.
 python3 tools/incremental_profile.py run \
   --root "$PWD" --label ci-compiler-tests \
   --disk-gib 20 --reserve-gib 8 --rss-gib 32 --timeout 5400 \
-  -- env PATH="$(realpath ./stage1/bin):$PATH" \
+  -- env PATH="$stage1_bin:$PATH" \
   SKTEST_PROFILE=release \
   SKTEST_SKCOPT=--no-thinlto \
   SKTEST_ONE_SHOT=1 SKTEST_JOBS=16 SKTEST_BUILD_JOBS=16 \
+  SKC_TEST_BATCH_DIR="$batch_dir" SKC_TEST_BATCH_PREBUILT=1 \
   SKTEST_JUNIT="$JUNIT_DIR/skc.xml" \
   "$root/bin/run-sktest.sh" || {
   tail -n 100 runs/ci-compiler-tests/command.log
