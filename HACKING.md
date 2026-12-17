@@ -38,11 +38,20 @@ Keep a full Buildkite pipeline (first job start to last job end, for a PR that
 triggers every job) **under 15-20 minutes**. Slow CI delays every merge and
 encourages batching unrelated changes.
 
-- When a PR adds tests or CI steps, check the job durations on its Buildkite
-  run against a recent run on `main`, and say in the PR description how much
-  the critical path moves. The critical path today is `compiler` (the stage1
-  build) followed by the jobs that wait for it (`compiler-tests`, `skargo`,
-  `backend-regressions`).
+- When a PR adds tests or changes CI steps, sharding, caches, or resource
+  classes (`.buildkite/`, `bin/ci_*.sh`, `bin/bump_bootstrap.sh`), measure
+  **both wall-clock / critical-path time and compute resource usage** (pod
+  count, resource class, vCPU-min, GiB-min, and artifact/cache transfer
+  overhead) against recent Buildkite runs on `main` (plus the PR's own
+  Buildkite run; for scheduled/manual pipelines such as `bump-bootstrap`,
+  baseline against recent scheduled/manual Buildkite logs), and include a
+  **before/after Markdown table** in the PR description. Verify that any
+  wall-clock reduction justifies added compute/pod overhead (for example,
+  avoid fanning out to extra pods when serial compile or checkout/artifact
+  setup dominates and raising in-pod parallelism on one runner wins on both
+  wall time and vCPU-min). The PR CI critical path today is `compiler` (the
+  stage1 build) followed by the jobs that wait for it (`compiler-tests`,
+  `skargo`, `backend-regressions`).
 - If a change pushes the pipeline past the budget, fix that in the same PR:
   run the work concurrently, split it into a job that runs in parallel, or move
   checks that don't need to gate every PR (e.g. for disabled experimental
