@@ -68,6 +68,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 - **Separate distinct fixes, guardrails, and sub-features**: each independent fix, validation, or sub-feature gets its own commit.
 - **Keep unrelated docs or version bumps separate** when they are not strictly part of a single tiny fix, and keep every commit self-contained (compiles and passes formatting).
 - **Prefer multiple logical commits in one PR** over stacked PRs, unless a stack is genuinely warranted (e.g., independent merge order or cross-cutting size).
+- **Skip commit signing when unavailable**: if the SSH/GPG signing agent is unavailable or refuses to sign (e.g. locked screen, Touch ID timeout, or headless environment), fall back to `git commit --no-gpg-sign` instead of blocking on signing.
 
 ## PRs
 
