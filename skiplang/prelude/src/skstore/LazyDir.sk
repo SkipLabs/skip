@@ -76,6 +76,8 @@ base class LazyDir protected {
   ): void;
 
   fun typed(): TLazyDir;
+
+  fun sameDefinition(other: LazyDir): Bool;
 }
 
 class TLazyDir{
@@ -103,6 +105,14 @@ class TLazyDir{
 
   fun withDataRev(dataRev: Int): this {
     this with {dataRev}
+  }
+
+  fun sameDefinition(other: LazyDir): Bool {
+    o = other.typed();
+    this.compute == o.compute &&
+      this.collect == o.collect &&
+      this.compareOnUpdate == o.compareOnUpdate &&
+      this.storage == o.storage
   }
 
   fun sameTopologyAs(other: TLazyDir): Bool {

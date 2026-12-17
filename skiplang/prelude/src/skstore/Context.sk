@@ -4303,6 +4303,14 @@ mutable class Context private {
     false
   }
 
+  readonly fun hasDeletedDirAfter(dirName: DirName, since: Tick): Bool {
+    if (this.unsafeMaybeGetDir(dirName).isSome()) return false;
+    for (tick => names in this.deletedDirs) {
+      if (tick >= since && names.contains(dirName)) return true
+    };
+    false
+  }
+
   private mutable fun recordDeletedDir(dirName: DirName): void {
     cur = this.deletedDirs.maybeGet(this.tick).default(SortedSet[]);
     this.!deletedDirs = this.deletedDirs.set(this.tick, cur.set(dirName));
@@ -6553,15 +6561,23 @@ class DefaultForkSynchronizer(
         // (`creator is Some _`) are recorded and verified absent after
         // `merged.update()`; top-level / lazy dir deletions cannot be replayed.
         origin.unsafeMaybeGetDir(dirName) match {
-        | None() -> void
+        | None() ->
+          if (
+            origin.hasDeletedDirAfter(dirName, since) &&
+            !fork.postponables.isEmpty()
+          ) {
+            return Failure(ConcurrentFork())
+          }
         | Some(EagerDir{creator => Some _}) -> deletedMapperDirs.push(dirName)
         | Some(_) -> return Failure(ConcurrentFork())
         }
-      | Some(LazyDir _) ->
+      | Some(forkLazy @ LazyDir _) ->
         // Existing LazyDirs only hold recomputable cache entries; newly
-        // created LazyDirs in the fork cannot be replayed by input-only sync.
+        // created or redefined LazyDirs in the fork cannot be replayed by
+        // input-only sync.
         origin.unsafeMaybeGetDir(dirName) match {
-        | Some(LazyDir _) -> void
+        | Some(origLazy @ LazyDir _) if (forkLazy.sameDefinition(origLazy)) ->
+          void
         | _ -> return Failure(ConcurrentFork())
         }
       | Some(forkDir @ EagerDir _) if (!forkDir.input) ->
@@ -6586,7 +6602,10 @@ class DefaultForkSynchronizer(
         (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
         | None() ->
           // Never resurrect a pre-existing input dir that origin deleted after `since`.
-          if (forkDir.created < since || origin.hasDeletedDir(dirName)) {
+          if (
+            forkDir.created < since ||
+            origin.hasDeletedDirAfter(dirName, since)
+          ) {
             return Failure(ConcurrentFork())
           };
           time = merged.timeStamp();
