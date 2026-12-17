@@ -22,6 +22,12 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
  * @returns Canonical JSON string representation.
  */
 export function canonicalJsonStringify(value: Json | null): string {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+  }
+  if ((value as unknown) === undefined) {
+    return "null";
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }

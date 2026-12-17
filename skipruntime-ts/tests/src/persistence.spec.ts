@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import {
   AsyncMutex,
+  canonicalJsonStringify,
   InputDefinition,
   PersistenceCoordinator,
   SkipPersistenceError,
@@ -189,6 +190,28 @@ class CollectionResource
 }
 
 describe("PersistenceCoordinator unit tests", () => {
+  it("distinguishes NaN, Infinity, -Infinity, null, and string tokens in canonicalJsonStringify", () => {
+    const tokens = [
+      canonicalJsonStringify(Number.NaN),
+      canonicalJsonStringify(Number.POSITIVE_INFINITY),
+      canonicalJsonStringify(Number.NEGATIVE_INFINITY),
+      canonicalJsonStringify(null),
+      canonicalJsonStringify("NaN"),
+      canonicalJsonStringify("Infinity"),
+      canonicalJsonStringify("-Infinity"),
+    ];
+    expect(new Set(tokens).size).to.equal(tokens.length);
+    expect(canonicalJsonStringify([Number.NaN])).to.not.equal(
+      canonicalJsonStringify([null]),
+    );
+    expect(canonicalJsonStringify({ a: Number.NaN })).to.not.equal(
+      canonicalJsonStringify({ a: null }),
+    );
+    expect(
+      canonicalJsonStringify({ b: 2, a: Number.POSITIVE_INFINITY }),
+    ).to.equal(canonicalJsonStringify({ a: Number.POSITIVE_INFINITY, b: 2 }));
+  });
+
   it("serializes AsyncMutex tasks in FIFO order", async () => {
     const mutex = new AsyncMutex();
     const order: number[] = [];
