@@ -1047,6 +1047,109 @@ FAKENH
     h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
     check "tui_dispatch_key ESC: closes Dependabot overlay" "0/3" "$UI_DEPENDABOT/$h_rc"
     UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+    check "dependabot: merge method respects branch ruleset allowed_merge_methods over repo rebaseMergeAllowed" \
+        "--merge/--rebase/--squash/--rebase/--merge" "$(
+            printf '%s/%s/%s/%s/%s' \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["merge"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["merge","rebase"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[{"type":"pull_request","parameters":{"allowed_merge_methods":["squash"]}}]')" \
+                "$(dependabot_merge_method_from_rules true '[]')" \
+                "$(dependabot_merge_method_from_rules false '[]')"
+        )"
+
+    # parse_fixer_verdict: OK, RETRIED, RETRY, NONTRIVIAL, and missing file
+    local vf_td vf_rc
+    vf_td=$(mktemp -d)
+    printf 'OK\n' >"$vf_td/ok"
+    vf_rc=0; parse_fixer_verdict "$vf_td/ok" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: OK" "0/ok/" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'RETRIED: skdb runner preemption (follow-up PR: https://github.com/mistralai/skip/pull/999)\n' >"$vf_td/retried"
+    vf_rc=0; parse_fixer_verdict "$vf_td/retried" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: RETRIED with reason and follow-up PR" \
+        "0/retried/skdb runner preemption (follow-up PR: https://github.com/mistralai/skip/pull/999)" \
+        "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'RETRY: transient npm ETIMEDOUT\n' >"$vf_td/retry"
+    vf_rc=0; parse_fixer_verdict "$vf_td/retry" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: RETRY" "0/retry/transient npm ETIMEDOUT" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    printf 'NONTRIVIAL: needs design choice\n' >"$vf_td/nt"
+    vf_rc=0; parse_fixer_verdict "$vf_td/nt" "fallback" || vf_rc=$?
+    check "parse_fixer_verdict: NONTRIVIAL" "1/nontrivial/NONTRIVIAL: needs design choice" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    vf_rc=0; parse_fixer_verdict "$vf_td/missing" "agent exit=2" || vf_rc=$?
+    check "parse_fixer_verdict: missing file uses fallback" "1/nontrivial/agent exit=2" "$vf_rc/$FIXER_OUTCOME/$FIXER_REASON"
+    rm -rf "$vf_td"
+
+    # comment_ci_failed & comment_nontrivial: fixer message in blockquote, not inside code fence
+    local cf_out cn_out
+    cf_out=$(comment_ci_failed 42 "abc1234" "buildkite/skip" "NONTRIVIAL: failing test needs human choice")
+    cn_out=$(comment_nontrivial 42 "src/foo.sk" "NONTRIVIAL: conflicting API signatures")
+    check "comment_ci_failed: renders fixer outcome in blockquote outside code fence" "1/0/1" \
+        "$(grep -c '^> NONTRIVIAL: failing test needs human choice$' <<<"$cf_out")/$(grep -c 'buildkite/skip.*NONTRIVIAL' <<<"$cf_out")/$(grep -c '^buildkite/skip$' <<<"$cf_out")"
+    check "comment_nontrivial: renders fixer reason in blockquote" "1" \
+        "$(grep -c '^> NONTRIVIAL: conflicting API signatures$' <<<"$cn_out")"
+
+    # merge-queue label + red CI: considered by scan/pick/dash while auto-merge-only red stays ignored
+    local fx_qred qred_scan qred_dash td_fixred_out
+    fx_qred='[
+      {"number":60,"title":"red auto-only","baseRefName":"main","headRefName":"b60","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h60","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"bin/merge-bot.sh"}]},
+      {"number":61,"title":"red label behind","baseRefName":"main","headRefName":"b61","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":null,"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h61","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"bin/merge-bot.sh"}]},
+      {"number":62,"title":"red label up-to-date","baseRefName":"main","headRefName":"b62","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h62","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}],"files":[{"path":"README.md"}]},
+      {"number":63,"title":"green auto behind","baseRefName":"main","headRefName":"b63","author":{"login":"a"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h63","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}
+    ]'
+    qred_scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qred")
+    check "merge-queue red: scan includes labeled red PRs (#62, #61) after green (#63) and excludes auto-only red (#60)" \
+        "[63,62,61]" "$(jq -c '[.[].number]' <<<"$qred_scan")"
+    check "merge-queue red: pick prefers green rebase (#63) over red merge-queue PRs" \
+        '{"action":"rebase","pr":63,"est":660}' "$(jq -c "$JQ_PICK" <<<"$qred_scan")"
+    check "merge-queue red: pick chooses fix-ci for up-to-date red PR (#62) instead of wait" \
+        '{"action":"fix-ci","pr":62,"est":30,"hasQueueLabel":true,"ciState":"red"}' \
+        "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 63))' <<<"$qred_scan")")"
+    check "merge-queue red: pick chooses rebase with viaLabel for behind label-only red PR (#61)" \
+        '{"action":"rebase","pr":61,"est":60,"hasQueueLabel":true,"ciState":"red","viaLabel":true}' \
+        "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number == 61))' <<<"$qred_scan")")"
+    qred_dash=$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_qred")
+    check "merge-queue red: board puts labeled red in fix-red and auto-only red in ignored-red" \
+        "63:rebase,62:fix-red,61:fix-red,60:ignored-red" \
+        "$(jq -r '[.[] | "\(.number):\(.bucket)"] | join(",")' <<<"$qred_dash")"
+    td_fixred_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 1)","decision":{"action":"fix-ci","pr":62,"est":30,"hasQueueLabel":true,"ciState":"red"},"dash":[{"number":62,"bucket":"fix-red","est":30,"mss":"BLOCKED","hasAuto":true,"hasLabel":true,"failed":["buildkite/skip"],"title":"red label up-to-date"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders FIX CI decision and fix-red bucket with failing check" "1/1" \
+        "$(grep -c "next:    FIX CI #62 (red + 'merge-queue', est 30s)" <<<"$td_fixred_out")/$(grep -c '#62.*fix-red.*red: skip' <<<"$td_fixred_out")"
+
+    # retry-red while daemon is running: ui_run_bg --allow-running + retry_red_enqueue_for_daemon
+    local rr_dir rr_rc rr_calls
+    rr_dir=$(mktemp -d)
+    mkdir -p "$rr_dir/lock.d"
+    echo "$$" >"$rr_dir/lock.d/pid"
+    local saved_sd_rr=$STATE_DIR saved_lf_rr=$LOG_FILE
+    STATE_DIR=$rr_dir
+    LOG_FILE="$rr_dir/bot.log"
+    UI_MSG=""
+    rr_rc=0; ui_run_bg "process #1" process 1 || rr_rc=$?
+    check "ui_run_bg: refuses without --allow-running when daemon is alive" "1/1" \
+        "$rr_rc/$(grep -c 'Bot is running' <<<"$UI_MSG")"
+    local rr_nohup_log="$rr_dir/nohup.calls"
+    # shellcheck disable=SC2317,SC2329 # invoked by ui_run_bg below
+    nohup() { printf '%s\n' "$*" >>"$rr_nohup_log"; }
+    rr_rc=0; ui_run_bg --allow-running "retry-red" retry-red || rr_rc=$?
+    wait "$!" 2>/dev/null || true
+    unset -f nohup
+    check "ui_run_bg: --allow-running queues while daemon is alive" "0/1/1" \
+        "$rr_rc/$(grep -c 'Queuing retry-red for running bot' <<<"$UI_MSG")/$(grep -c 'retry-red' "$rr_nohup_log")"
+    rr_calls="$rr_dir/ghw.calls"
+    # shellcheck disable=SC2317,SC2329 # invoked by retry_red_enqueue_for_daemon below
+    ghw() { printf '%s\n' "$*" >>"$rr_calls"; return 0; }
+    DRY_RUN=0 retry_red_enqueue_for_daemon "$$" \
+        '[{"number":71,"hasQueueLabel":false},{"number":72,"hasQueueLabel":true},{"number":73,"hasQueueLabel":false}]'
+    unset -f ghw
+    # Restore ghw from merge-bot.sh by checking call log (ghw is not used after this in selftest)
+    check "retry_red_enqueue_for_daemon: adds merge-queue only to unlabeled red PRs" \
+        "pr edit 71 --add-label merge-queue|pr edit 73 --add-label merge-queue" \
+        "$(paste -sd '|' "$rr_calls")"
+    check "retry_red_enqueue_for_daemon: logs both newly queued and already labeled PRs" "1/1" \
+        "$(grep -c 'queued red PR(s).*#71 #73' "$LOG_FILE")/$(grep -c 'already carrying.*#72' "$LOG_FILE")"
+    STATE_DIR=$saved_sd_rr
+    LOG_FILE=$saved_lf_rr
+    rm -rf "$rr_dir"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

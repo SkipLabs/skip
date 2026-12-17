@@ -84,6 +84,7 @@ steps:
       git checkout -qf "$resolved_commit"
       _fetch "+refs/heads/main:refs/remotes/origin/main"
       buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
+      bin/ci_check_semi_linear.sh --pr
 
       unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
       # Best-effort PR label lookup so the `run-benchmarks` label works even

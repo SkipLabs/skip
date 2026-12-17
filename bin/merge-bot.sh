@@ -66,6 +66,7 @@
 #   retry-red [--include-unautod] [pr]
 #                        Rebase & re-trigger CI on red-CI queued PRs (optional
 #                        single PR #; --include-unautod also retries bot-disabled)
+#   retry-ci <pr>        Retry failed Buildkite job(s) on a PR via Buildkite API
 #   dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
 #                        Integrated Dependabot security-PR watch for this repo
 #   pause | resume       Gracefully pause/resume the running daemon
@@ -102,8 +103,9 @@
 #   MERGE_BOT_QUEUE_LABEL    Opt-in label that queues a PR without GitHub
 #                            auto-merge (default: merge-queue; maintainers only).
 #                            Green+up-to-date labeled PRs are merged directly;
-#                            behind labeled PRs are promoted to auto-merge and
-#                            unlabeled before rebasing.
+#                            behind labeled PRs are promoted to auto-merge before
+#                            rebasing; red-CI labeled PRs are also considered
+#                            (rebased and/or handed to the CI fixer).
 #   MERGE_BOT_PATH_EST       jq body overriding the changed-paths CI heuristic
 #                            (path_est; $p = changed file paths -> seconds),
 #                            for repos reusing this script
@@ -188,6 +190,7 @@ DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
+RETRY_SETTLE_SECONDS=${MERGE_BOT_RETRY_SETTLE_SECONDS:-60} # grace window after retrying failed Buildkite jobs before status flips PENDING
 # Branch protection on main requires the Buildkite commit status context
 # (`buildkite/skip` on mistralai/skip, `buildkite/skjs` on mistralai/skjs).
 # Red-CI detection inspects all `buildkite/*` StatusContexts (plus legacy
@@ -612,9 +615,10 @@ JQ_CLASSIFY="$JQ_DEFS"'
 JQ_EST="$JQ_DEFS"'ci_est'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
-# Output: ready PRs (auto-merge or queue label + green CI, not stacked on an
-# unmerged parent), up-to-date first, then fastest expected CI first, ties by
-# PR number.
+# Output: ready PRs (green CI + auto-merge/queue-label, OR red CI + queue-label,
+# not stacked on an unmerged parent), green up-to-date first, then green
+# needs-rebase (fastest expected CI first), then red queue-label PRs (fastest
+# expected CI first), ties by PR number.
 # shellcheck disable=SC2016
 JQ_SCAN="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -627,7 +631,7 @@ JQ_SCAN="$JQ_DEFS"'
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
-  | select($cs == "green")
+  | select($cs == "green" or ($cs == "red" and has_queue_label($qlabel)))
   | ($pr | needs_rebase) as $nr
   # Never hand-rebase / force-push Dependabot branches; @dependabot rebase handles them.
   | select((($pr | is_dependabot) and $nr) | not)
@@ -647,7 +651,7 @@ JQ_SCAN="$JQ_DEFS"'
       fork: ((.headRepositoryOwner.login // "") != $owner),
       headRepoUrl: ("https://github.com/" + (.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") + ".git")
     }
-] | sort_by(if .upToDate then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] else [1, 0, .expectedCiSeconds, .number] end)'
+] | sort_by(if (.ciState == "green" and .upToDate) then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] elif .ciState == "green" then [1, 0, .expectedCiSeconds, .number] else [2, 0, .expectedCiSeconds, .number] end)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
 # Output: red-CI queued PRs (retry-red candidates), fastest expected CI first.
@@ -674,6 +678,7 @@ JQ_SCAN_RED="$JQ_DEFS"'
       ciState: $cs,
       needsRebase: $nr,
       upToDate: ($nr | not),
+      hasQueueLabel: has_queue_label($qlabel),
       failed_checks: ($pr | failed_checks),
       expectedCiSeconds: ($pr | ci_est),
       fork: ((.headRepositoryOwner.login // "") != $owner)
@@ -700,7 +705,7 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
   | select($cs == "red")
   | ($pr | needs_rebase) as $nr
   | { number, title, branch: .headRefName, mergeStateStatus, mergeable, ciState: $cs,
-      needsRebase: $nr, upToDate: ($nr | not),
+      needsRebase: $nr, upToDate: ($nr | not), hasQueueLabel: false,
       failed_checks: ($pr | failed_checks), expectedCiSeconds: ($pr | ci_est) }
 ] | sort_by(.expectedCiSeconds, .number)'
 
@@ -738,15 +743,20 @@ JQ_INFLIGHT="$JQ_DEFS"'
 # Input: scan output array. Output: scheduling decision.
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
-if ([.[] | select(.upToDate)] | length) > 0 then
-  ([.[] | select(.upToDate)] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
+if ([.[] | select(.upToDate and ((.ciState // "green") == "green"))] | length) > 0 then
+  ([.[] | select(.upToDate and ((.ciState // "green") == "green"))] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
    elif ($p.hasQueueLabel // false) then {action: "wait", pr: $p.number, hasQueueLabel: true}
    else {action: "wait", pr: $p.number} end)
-elif ([.[] | select(.needsRebase)] | length) > 0 then
-  ([.[] | select(.needsRebase)] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
+elif ([.[] | select(.needsRebase and ((.ciState // "green") == "green"))] | length) > 0 then
+  ([.[] | select(.needsRebase and ((.ciState // "green") == "green"))] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds, viaLabel: true}
    else {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds} end)
+elif ([.[] | select((.ciState // "") == "red" and (.hasQueueLabel // false))] | length) > 0 then
+  ([.[] | select((.ciState // "") == "red" and (.hasQueueLabel // false))] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
+  ((if $p.needsRebase then {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds, hasQueueLabel: true, ciState: "red"}
+    else {action: "fix-ci", pr: $p.number, est: $p.expectedCiSeconds, hasQueueLabel: true, ciState: "red"} end)
+   + (if ($p.viaLabel // false) then {viaLabel: true} else {} end))
 else
   {action: "idle"}
 end'
@@ -828,7 +838,7 @@ has_ci_context as $has_ci |
 
 # Input: array of PR objects (gh pr list); args: --arg base, --arg qlabel.
 # Output: dashboard rows for all queued PRs (auto-merge or queue label):
-# bucket = rebase | wait-merge | ci-running | stacked | ignored-red.
+# bucket = rebase | wait-merge | fix-red | ci-running | stacked | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -862,12 +872,12 @@ JQ_DASH="$JQ_DEFS"'
       stackedOn: $st.parent,
       stackedReason: $st.reason,
       bucket: (if $st.stacked then "stacked"
-               elif $cs == "red" then "ignored-red"
+               elif $cs == "red" then (if has_queue_label($qlabel) then "fix-red" else "ignored-red" end)
                elif $cs == "pending" then "ci-running"
                elif ($nr | not) then "wait-merge"
                else "rebase" end)
     }
-] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "stacked": 3, "ignored-red": 4}[$b]), .est, .number)'
+] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "fix-red": 2, "ci-running": 3, "stacked": 4, "ignored-red": 5}[$b]), .est, .number)'
 
 # Input: array of open PRs with comments; args: --arg qlabel.
 # Output: open un-queued PRs whose auto-merge was disabled by merge-bot.
@@ -1088,6 +1098,63 @@ enrich_buildkite_jobs() { # stdin = PR array JSON (or single PR JSON with $1="si
         printf '%s' "$input" | jq --argjson jm "$job_map" '[.[] | if $jm[(.number|tostring)] != null then . + {bkJobs: $jm[(.number|tostring)]} else . end]'
     fi
 }
+
+retry_buildkite_failed_jobs() { # $1=pr — retries failed/timed-out Buildkite script jobs via API; rc 0 if retried or already running/passed
+    local n=$1 tok pj url org pipe bnum resp state retried=0 jid jname
+    resolve_repo
+    tok=$(read_buildkite_token)
+    if [ -z "$tok" ]; then
+        log "PR $n: cannot retry Buildkite jobs via API (no BUILDKITE_API_TOKEN / MERGE_BOT_BUILDKITE_TOKEN / bk.yaml)"
+        return 1
+    fi
+    command -v curl >/dev/null 2>&1 || { log "PR $n: curl not found"; return 1; }
+    pj=$(ghw pr view "$n" --json statusCheckRollup 2>>"$LOG_FILE") || return 1
+    url=$(jq -r '[.statusCheckRollup[]? | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and (.targetUrl != null)) | .targetUrl] | first // empty' <<<"$pj" 2>/dev/null || true)
+    if [[ ! "$url" =~ ^https://buildkite\.com/([^/]+)/([^/]+)/builds/([0-9]+) ]]; then
+        log "PR $n: no Buildkite build URL found in statusCheckRollup"
+        return 1
+    fi
+    org="${BASH_REMATCH[1]}" pipe="${BASH_REMATCH[2]}" bnum="${BASH_REMATCH[3]}"
+    resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $tok" \
+        "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum" 2>>"$LOG_FILE") || {
+        log "PR $n: failed to fetch Buildkite build $org/$pipe#$bnum"
+        return 1
+    }
+    state=$(jq -r '.state // ""' <<<"$resp" 2>/dev/null || true)
+    case "$state" in
+        running | scheduled | passed)
+            log "PR $n: Buildkite build $org/$pipe#$bnum is already $state"
+            return 0
+            ;;
+    esac
+    while IFS=$'\t' read -r jid jname; do
+        [ -n "$jid" ] || continue
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY-RUN: would retry Buildkite job $jid ($jname) on $org/$pipe#$bnum"
+            retried=$((retried + 1))
+            continue
+        fi
+        if curl -fsS --max-time 15 -X PUT -H "Authorization: Bearer $tok" \
+            "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum/jobs/$jid/retry" >/dev/null 2>>"$LOG_FILE"; then
+            log "PR $n: retried Buildkite job '$jname' ($jid) on $org/$pipe#$bnum"
+            retried=$((retried + 1))
+        else
+            log "PR $n: failed to retry Buildkite job '$jname' ($jid) on $org/$pipe#$bnum (token needs write_builds scope)"
+        fi
+    done < <(jq -r '.jobs[]? | select(.type == "script" and ((.state // "") | IN("failed", "timed_out")) and (.id != null)) | [.id, (.name // .step_key // .id)] | @tsv' <<<"$resp" 2>/dev/null || true)
+    if [ "$retried" -gt 0 ]; then
+        return 0
+    fi
+    log "PR $n: no retryable failed Buildkite script jobs found on $org/$pipe#$bnum (state=$state)"
+    return 1
+}
+
+cmd_retry_ci() { # $1=pr — CLI helper to retry failed Buildkite jobs on a PR
+    local n=${1:-}
+    [ -n "$n" ] || die "retry-ci: PR number required"
+    retry_buildkite_failed_jobs "$n"
+}
+
 scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes the selected PR array
     local jqprog=$1 owner skip_json prs
     owner=${REPO%%/*}
@@ -1330,7 +1397,7 @@ cmd_board() {
     else
         jq -r '(.dash // [])[] |
             "  #\(.number)  \(.bucket)\t" +
-            (if .bucket == "ignored-red" then "failed: \(.failed | join(","))"
+            (if .bucket == "ignored-red" or .bucket == "fix-red" then "failed: \(.failed | join(","))"
              elif .bucket == "stacked" then (.stackedReason // "stacked")
              elif .bucket == "ci-running" then
                (if (.checksKind // "") == "jobs" then "\(.checksDone)/\(.checksTotal) jobs (est=\(.est)s)"
@@ -1825,6 +1892,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             rebase)
                 [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="REBASE #$d_pr (est $(tui_fmt_dur "$d_est"))"
                 ;;
+            fix-ci)
+                [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="FIX CI #$d_pr (est $(tui_fmt_dur "$d_est"))"
+                ;;
             wait)
                 if [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ]; then
                     if [ "$d_via" = "true" ]; then
@@ -1867,6 +1937,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                         nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
                         next_str=" · then REBASE #$npr (est $(tui_fmt_dur "$nest"))"
                         ;;
+                    fix-ci)
+                        npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                        nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
+                        next_str=" · then FIX CI #$npr (est $(tui_fmt_dur "$nest"))"
+                        ;;
                     wait)
                         npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
                         next_str=" · then WAIT #$npr"
@@ -1880,6 +1955,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             rebase)
                 pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
                 tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
+            fix-ci)
+                pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
+                tui_push_wrapped "${C_RED}${C_BOLD}" "  next:    FIX CI #$pr (red + '$QUEUE_LABEL', est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
             wait)
                 pr=$(jq -r '.decision.pr // "?"' <<<"$d")
                 if [ "$(jq -r '(.decision.hasQueueLabel // .decision.viaLabel // false)' <<<"$d")" = "true" ]; then
@@ -1908,14 +1986,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
             "    D            Inspect & review/nudge open Dependabot PRs"
             "    r            Refresh dashboard immediately"
-            "    R            Run retry-red in background (stop bot first)"
-            "    U            Run retry-red --include-unautod in background (stop bot first)"
+            "    R            Retry red-CI queued PRs (queues for running bot, or runs in bg)"
+            "    U            Retry red-CI PRs incl. bot-disabled (queues for bot, or runs in bg)"
             "  Selected PR:"
             "    i / Enter    Toggle inline detail view for selected PR"
             "    o            Open selected PR in browser"
             "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
-            "    f            Retry selected red-CI PR in background (stop bot first)"
+            "    f            Retry selected red-CI PR (queues for running bot, or runs in bg)"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle scrollable full-screen LOG view (j/k/b/f/g/G)"
@@ -1929,8 +2007,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    wait-merge   Green + up-to-date — GitHub auto-merge (or bot for label) lands it"
             "    ci-running   CI pending (bot waits if up-to-date + auto-merge before picking next)"
             "    rebase       Green + behind/conflicting — picked fastest expected CI first"
+            "    fix-red      Red CI + '${QUEUE_LABEL}' — bot will rebase and/or fix/retry CI"
             "    stacked      Deferred until parent PR merges (non-main base or Stacked on #N)"
-            "    ignored-red  Red CI — skipped until fixed or retried with R / U"
+            "    ignored-red  Red CI (auto-merge only) — skipped until fixed, '${QUEUE_LABEL}' added, or R / U"
         )
         for line in "${hlines[@]}"; do
             frame+=("│ $(tui_fit "$line" "$cw") │")
@@ -2182,7 +2261,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local q_hdr=" QUEUE "
         if [ "$UI_ROW_COUNT" -gt 0 ]; then
             local q_est_sum=0
-            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","fix-red","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
             local q_plural="PRs"
             [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
             if [ "${q_est_sum:-0}" -gt 0 ]; then
@@ -2211,7 +2290,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
                 [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
                 [ "${#via_s}" -gt "$w_via" ] && w_via=${#via_s}
-                if [ "$bucket" = "ignored-red" ]; then
+                if [ "$bucket" = "ignored-red" ] || [ "$bucket" = "fix-red" ]; then
                     if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
                         det="red: $failed_s"
                     else
@@ -2254,6 +2333,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 case "$bucket" in
                     rebase) col="$C_YELLOW" ;;
                     wait-merge) col="$C_GREEN" ;;
+                    fix-red) col="${C_RED}${C_BOLD}" ;;
                     ci-running) col="$C_BLUE" ;;
                     stacked) col="$C_CYAN" ;;
                     ignored-red) col="$C_RED" ;;
@@ -2263,7 +2343,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     prefix="▸ "
                     col="${col}${C_REV}"
                 fi
-                if [ "$bucket" = "ignored-red" ]; then
+                if [ "$bucket" = "ignored-red" ] || [ "$bucket" = "fix-red" ]; then
                     if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
                         det="red: $failed_s"
                     else
@@ -2392,16 +2472,25 @@ tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
     fi
 }
 
-ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is stopped
+ui_run_bg() { # [--allow-running] $1=label $2...=subcommand + args
+    local allow_running=0
+    if [ "${1:-}" = "--allow-running" ]; then
+        allow_running=1
+        shift
+    fi
     local label=$1; shift
     local pid
     pid=$(bot_pid)
-    if [ -n "$pid" ]; then
+    if [ -n "$pid" ] && [ "$allow_running" = "0" ]; then
         UI_MSG="⚠ Bot is running (pid $pid) — press s to stop it before running $label"
         return 1
     fi
     MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
-    UI_MSG="✓ Started $label (pid $!) — watch LOG"
+    if [ -n "$pid" ]; then
+        UI_MSG="✓ Queuing $label for running bot (pid $pid) — watch LOG"
+    else
+        UI_MSG="✓ Started $label (pid $!) — watch LOG"
+    fi
     return 0
 }
 
@@ -2764,15 +2853,15 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_MSG="No PR selected"
                 return 3
             fi
-            ui_run_bg "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
+            ui_run_bg --allow-running "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
             return 0
             ;;
         R)
-            ui_run_bg "retry-red" retry-red || true
+            ui_run_bg --allow-running "retry-red" retry-red || true
             return 0
             ;;
         U)
-            ui_run_bg "retry-red --include-unautod" retry-red --include-unautod || true
+            ui_run_bg --allow-running "retry-red --include-unautod" retry-red --include-unautod || true
             return 0
             ;;
         *) return 0 ;;
@@ -3519,16 +3608,22 @@ prune_orphaned_worktrees() { # cleans up pr-* worktrees and mergebot/pr-* refs f
 # GitHub side: wait / comment / unauto
 # ---------------------------------------------------------------------------
 
-cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head sha]
+cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head sha] [$4=settle-seconds]
     local n=$1
     local timeout=${2:-$CI_TIMEOUT}
     local head=${3:-}
+    local settle_override=${4:-}
     resolve_repo
     local start_s=$SECONDS
     local deadline=$((SECONDS + timeout))
     local head_seen=0
-    local settle_deadline=0 last_wait_sig="" last_wait_log_s=-300 last_dedup_s=$SECONDS
-    if [ -n "$head" ]; then
+    local settle_deadline=0 retry_settle=0 last_wait_sig="" last_wait_log_s=-300 last_dedup_s=$SECONDS
+    if [ -n "$settle_override" ] && [[ "$settle_override" =~ ^[0-9]+$ ]] && [ "$settle_override" -gt 0 ]; then
+        settle_deadline=$((start_s + settle_override))
+        retry_settle=1
+    elif [ "$settle_override" = "0" ]; then
+        settle_deadline=0
+    elif [ -n "$head" ]; then
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
     while :; do
@@ -3548,6 +3643,12 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         mss=$(jq -r .mss <<<"$ev")
         mergeable=$(jq -r .mergeable <<<"$ev")
         pending=$(jq -r .pending <<<"$ev")
+        # Once a retried build flips back to PENDING on GitHub, stop suppressing
+        # failures so any genuine failure on the retried run is caught promptly.
+        if [ "$retry_settle" = "1" ] && [ "${pending:-0}" -gt 0 ]; then
+            settle_deadline=0
+            retry_settle=0
+        fi
         checks_done=$(jq -r '.checks_done // 0' <<<"$ev")
         checks_total=$(jq -r '.checks_total // 0' <<<"$ev")
         checks_kind=$(jq -r '.checks_kind // "checks"' <<<"$ev")
@@ -3872,8 +3973,44 @@ EOF
     echo "$out"
 }
 
+FIXER_OUTCOME=""
 FIXER_REASON=""
-run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
+parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|nontrivial) & FIXER_REASON
+    local vfile=$1 fallback=${2:-"no verdict"} line=""
+    FIXER_OUTCOME="nontrivial"
+    FIXER_REASON=$fallback
+    if [ -f "$vfile" ]; then
+        line=$(head -n 1 "$vfile" 2>/dev/null | tr -d '\r' || true)
+    fi
+    case "$line" in
+        OK | OK[[:space:]:-]*)
+            FIXER_OUTCOME="ok"
+            FIXER_REASON=""
+            return 0
+            ;;
+        RETRIED | RETRIED[[:space:]:-]*)
+            FIXER_OUTCOME="retried"
+            FIXER_REASON=${line#RETRIED}
+            FIXER_REASON=${FIXER_REASON#*:}
+            FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            return 0
+            ;;
+        RETRY | RETRY[[:space:]:-]*)
+            FIXER_OUTCOME="retry"
+            FIXER_REASON=${line#RETRY}
+            FIXER_REASON=${FIXER_REASON#*:}
+            FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            return 0
+            ;;
+        *)
+            FIXER_OUTCOME="nontrivial"
+            [ -n "$line" ] && FIXER_REASON=$line
+            return 1
+            ;;
+    esac
+}
+
+run_fixer() { # $1=template $2=pr $3=info json; returns 0 on OK/RETRIED/RETRY (sets FIXER_OUTCOME & FIXER_REASON)
     local template=$1 n=$2 info=$3
     local work verdict prompt cmd arc
     work=$(jq -r .worktree <<<"$info")
@@ -3882,6 +4019,7 @@ run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
     cmd="$AGENT_CMD"
     if [ -z "$cmd" ]; then
         command -v vibe >/dev/null 2>&1 || {
+            FIXER_OUTCOME="nontrivial"
             FIXER_REASON="no fixer agent available (vibe not on PATH; set MERGE_BOT_AGENT_CMD)"
             return 1
         }
@@ -3899,17 +4037,25 @@ run_fixer() { # $1=template $2=pr $3=info json; returns 0 when verdict OK
     log "PR $n: spawning fixer ($template): $cmd"
     arc=0
     bash -c "$cmd" >>"$LOG_FILE" 2>&1 || arc=$?
-    if [ -f "$verdict" ] && head -n 1 "$verdict" | grep -q '^OK'; then
-        log "PR $n: fixer verdict OK"
+    if parse_fixer_verdict "$verdict" "agent exit=$arc"; then
+        if [ "$FIXER_OUTCOME" = "ok" ]; then
+            log "PR $n: fixer verdict OK"
+        else
+            log "PR $n: fixer verdict ${FIXER_OUTCOME} (${FIXER_REASON:-transient CI failure})"
+        fi
         return 0
     fi
-    FIXER_REASON="agent exit=$arc"
-    if [ -f "$verdict" ]; then FIXER_REASON=$(head -n 1 "$verdict"); fi
     log "PR $n: fixer verdict NONTRIVIAL: $FIXER_REASON"
     return 1
 }
 
+md_blockquote() { # $1=text -> Markdown blockquote (each line prefixed with "> ")
+    printf '%s\n' "$1" | sed 's/^/> /'
+}
+
 comment_nontrivial() { # $1=pr $2=files $3=reason  (markdown on stdout)
+    local quoted_reason
+    quoted_reason=$(md_blockquote "$3")
     cat <<EOF
 🤖 **merge-bot**: I tried to rebase this PR onto \`$BASE_BRANCH\` to unblock
 auto-merge, but the rebase conflicts in:
@@ -3919,7 +4065,9 @@ $2
 \`\`\`
 
 The automated conflict resolution judged this **non-trivial** (needs a human
-decision): $3
+decision):
+
+$quoted_reason
 
 I've **disabled auto-merge** for now. Please rebase onto \`$BASE_BRANCH\`
 locally, resolve the conflicts, push, and re-enable auto-merge — the bot will
@@ -3927,7 +4075,8 @@ pick it up again once its CI is green.
 EOF
 }
 
-comment_ci_failed() { # $1=pr $2=head-sha $3=failed-contexts
+comment_ci_failed() { # $1=pr $2=head-sha $3=failed-contexts [$4=fixer-outcome]
+    local fixer_outcome=${4:-}
     cat <<EOF
 🤖 **merge-bot**: I rebased this PR onto \`$BASE_BRANCH\` (\`$2\`) and pushed
 to unblock auto-merge, but the required CI failed on the new head:
@@ -3935,6 +4084,11 @@ to unblock auto-merge, but the required CI failed on the new head:
 \`\`\`
 $3
 \`\`\`
+EOF
+    if [ -n "$fixer_outcome" ]; then
+        printf '\nFixer outcome:\n\n%s\n' "$(md_blockquote "$fixer_outcome")"
+    fi
+    cat <<EOF
 
 The automated fix attempts did not resolve it. I've **disabled auto-merge**.
 Please fix the failures, push, and re-enable auto-merge — the bot will pick it
@@ -4043,13 +4197,17 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
 
 wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIMEOUT, AUTO_OFF, NOT_READY
     local n=$1 out=$2
-    local attempts=0 wout wrc body cinfo
+    local attempts=0 wout wrc body cinfo settle_override=""
+    if [ "$(jq -r '.pushed // true' <<<"$out")" = "false" ]; then
+        settle_override=0
+    fi
     while :; do
         wrc=0
         local head
         head=$(jq -r '.head // .new_head // ""' <<<"$out")
         set_bot_action "waiting for CI on PR #$n"
-        wout=$(cmd_wait "$n" "" "$head") || wrc=$?
+        wout=$(cmd_wait "$n" "" "$head" "$settle_override") || wrc=$?
+        settle_override=""
         case $wrc in
             0)
                 log "PR $n: merged"
@@ -4077,26 +4235,40 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 set_bot_action "fixing CI on PR #$n (fixer agent, attempt $attempts/$CI_FIX_ATTEMPTS)"
                 cinfo=$(ci_fixer_info "$n")
                 if run_fixer fix-ci.md "$n" "$cinfo"; then
-                    do_push "$n" 1 || return 1
-                    out=$PUSH_OUT
-                    # If the fixer made no new commit (e.g. PR already merged or
-                    # already green on the same head, or nothing left to fix),
-                    # check if it merged/closed, otherwise re-evaluate wait.
-                    if [ "$(jq -r '.state // ""' <<<"$out")" = "MERGED" ]; then
-                        log "PR $n: merged while fixer ran"
-                        cmd_abort "$n" >/dev/null 2>&1 || true
-                        return 0
+                    if [ "$FIXER_OUTCOME" = "retried" ]; then
+                        log "PR $n: transient failure retried by fixer (${FIXER_REASON:-no detail}); waiting for retried CI"
+                        settle_override=$RETRY_SETTLE_SECONDS
+                        continue
                     fi
-                    if [ "$(jq -r '.state // ""' <<<"$out")" = "CLOSED" ]; then
-                        log "PR $n: closed while fixer ran"
-                        cmd_abort "$n" >/dev/null 2>&1 || true
-                        return "$EXIT_NOT_READY"
+                    if [ "$FIXER_OUTCOME" = "retry" ]; then
+                        log "PR $n: fixer requested Buildkite job retry (${FIXER_REASON:-transient failure})"
+                        if retry_buildkite_failed_jobs "$n"; then
+                            settle_override=$RETRY_SETTLE_SECONDS
+                            continue
+                        fi
+                        FIXER_REASON="transient failure (${FIXER_REASON:-retry requested}), but automatic Buildkite job retry failed (configure BUILDKITE_API_TOKEN with write_builds scope or Buildkite MCP)"
+                    else
+                        do_push "$n" 1 || return 1
+                        out=$PUSH_OUT
+                        # If the fixer made no new commit (e.g. PR already merged or
+                        # already green on the same head, or nothing left to fix),
+                        # check if it merged/closed, otherwise re-evaluate wait.
+                        if [ "$(jq -r '.state // ""' <<<"$out")" = "MERGED" ]; then
+                            log "PR $n: merged while fixer ran"
+                            cmd_abort "$n" >/dev/null 2>&1 || true
+                            return 0
+                        fi
+                        if [ "$(jq -r '.state // ""' <<<"$out")" = "CLOSED" ]; then
+                            log "PR $n: closed while fixer ran"
+                            cmd_abort "$n" >/dev/null 2>&1 || true
+                            return "$EXIT_NOT_READY"
+                        fi
+                        continue
                     fi
-                    continue
                 fi
                 body=$(mktemp)
                 comment_ci_failed "$n" "$(jq -r '.head // .new_head // "?"' <<<"$out")" \
-                    "$(jq -r .failed <<<"$wout") (fixer outcome: ${FIXER_REASON:-non-trivial})" >"$body"
+                    "$(jq -r .failed <<<"$wout")" "${FIXER_REASON:-non-trivial}" >"$body"
                 cmd_comment "$n" "$body"
                 cmd_unauto "$n"
                 rm -f "$body"
@@ -4338,19 +4510,32 @@ cmd_run() {
                     *) log "PR $pr: wait rc=$rc" ;;
                 esac
                 ;;
-            rebase)
+            rebase | fix-ci)
                 pr=$(jq -r .pr <<<"$dec")
-                if [ "$via_label" = "true" ]; then
+                local dec_ci
+                dec_ci=$(jq -r '.ciState // ""' <<<"$dec")
+                if [ "$via_label" = "true" ] || { [ "$dec_ci" = "red" ] && [ "$has_qlabel" = "true" ]; }; then
                     if ! verify_queue_label_maintainer "$pr"; then
                         continue
                     fi
-                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
+                fi
+                if [ "$via_label" = "true" ]; then
+                    log "PR $pr is queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
                     if ! enable_auto_merge "$pr"; then
-                        log "PR $pr: failed to enable auto-merge; skipping for now"
-                        continue
+                        if [ "$action" = "rebase" ]; then
+                            log "PR $pr: failed to enable auto-merge; skipping for now"
+                            continue
+                        fi
+                        log "PR $pr: auto-merge could not be enabled; proceeding via '$QUEUE_LABEL' label"
                     fi
                 fi
-                log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
+                if [ "$action" = "fix-ci" ]; then
+                    log "picked PR $pr (red CI + '$QUEUE_LABEL', up-to-date; invoking CI fixer)"
+                elif [ "$dec_ci" = "red" ]; then
+                    log "picked PR $pr (red CI + '$QUEUE_LABEL', needs rebase; fastest expected CI)"
+                else
+                    log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
+                fi
                 local pstart=$SECONDS
                 rc=0
                 cmd_process "$pr" || rc=$?
@@ -4359,7 +4544,7 @@ cmd_run() {
                 case $rc in
                     0)
                         remove_queue_label "$pr"
-                        record_history "$pr" "merged" "rebase" "$pdur"
+                        record_history "$pr" "merged" "$action" "$pdur"
                         ;;
                     "$EXIT_CONFLICT") record_history "$pr" "conflict-skipped" "non-trivial" "$pdur" ;;
                     "$EXIT_CI_FAILED") record_history "$pr" "ci-failed" "red-after-fix" "$pdur" ;;
@@ -4391,10 +4576,36 @@ enable_auto_merge() { # $1=pr — re-enable auto-merge (MERGE); respects DRY_RUN
     log "PR $n: auto-merge re-enabled"
 }
 
+retry_red_enqueue_for_daemon() { # $1=daemon_pid $2=prs_json — add $QUEUE_LABEL so the running daemon picks them up
+    local dpid=$1 prs=$2 n has_ql added="" already=""
+    [ -n "$QUEUE_LABEL" ] || die "retry-red: daemon is running (pid $dpid) and MERGE_BOT_QUEUE_LABEL is empty; stop the bot first or set MERGE_BOT_QUEUE_LABEL"
+    while IFS=$'\t' read -r n has_ql; do
+        [ -n "$n" ] || continue
+        if [ "$has_ql" = "true" ]; then
+            already="$already #$n"
+            continue
+        fi
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY-RUN: would add '$QUEUE_LABEL' to red PR $n for running daemon (pid $dpid)"
+            added="$added #$n"
+            continue
+        fi
+        if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+            added="$added #$n"
+        else
+            log "retry-red: failed to add '$QUEUE_LABEL' to PR $n"
+        fi
+    done < <(jq -r '.[] | [(.number | tostring), ((.hasQueueLabel // false) | tostring)] | @tsv' <<<"$prs")
+    if [ -n "$added" ]; then
+        log "retry-red: daemon is running (pid $dpid); queued red PR(s) via '$QUEUE_LABEL':$added"
+    fi
+    if [ -n "$already" ]; then
+        log "retry-red: red PR(s) already carrying '$QUEUE_LABEL' (daemon pid $dpid will process):$already"
+    fi
+}
+
 cmd_retry_red() { # [--include-unautod] [pr]
     resolve_repo
-    acquire_lock
-    ensure_clone
     local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0} target_pr=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -4405,7 +4616,13 @@ cmd_retry_red() { # [--include-unautod] [pr]
             *) die "retry-red: unknown argument: $1" ;;
         esac
     done
-    local prs noauto item n rc unautod="" to_retry up_to_date
+    local dpid
+    dpid=$(bot_pid)
+    if [ -z "$dpid" ]; then
+        acquire_lock
+        ensure_clone
+    fi
+    local prs noauto item n rc unautod=""
     prs=$(scan_json "$JQ_SCAN_RED")
     if [ -n "$target_pr" ]; then
         prs=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$prs")
@@ -4427,18 +4644,17 @@ cmd_retry_red() { # [--include-unautod] [pr]
             fi
         done < <(jq -c '.[]' <<<"$noauto")
     fi
-    up_to_date=$(jq '[.[] | select(.upToDate)]' <<<"$prs")
-    if [ "$(jq length <<<"$up_to_date")" != "0" ]; then
-        log "retry-red: already up-to-date red-CI PR(s) need manual CI re-run (skipping): $(jq -r '[.[].number] | join(",")' <<<"$up_to_date")"
-    fi
-    to_retry=$(jq '[.[] | select(.needsRebase)]' <<<"$prs")
-    if [ "$(jq length <<<"$to_retry")" = "0" ]; then
-        log "retry-red: nothing to retry (no behind red-CI PRs)"
+    if [ "$(jq length <<<"$prs")" = "0" ]; then
+        log "retry-red: nothing to retry (no matching red-CI PRs)"
         return 0
     fi
-    log "retry-red: retrying $(jq length <<<"$to_retry") red-CI PR(s): $(jq -r '[.[].number] | join(",")' <<<"$to_retry") — each rebase+push re-triggers CI on the new head"
-    for n in $(jq -r '.[].number' <<<"$to_retry"); do
-        case " $unautod " in *" $n "*) enable_auto_merge "$n" ;; esac
+    if [ -n "$dpid" ]; then
+        retry_red_enqueue_for_daemon "$dpid" "$prs"
+        return 0
+    fi
+    log "retry-red: retrying $(jq length <<<"$prs") red-CI PR(s): $(jq -r '[.[].number] | join(",")' <<<"$prs")"
+    for n in $(jq -r '.[].number' <<<"$prs"); do
+        case " $unautod " in *" $n "*) enable_auto_merge "$n" || true ;; esac
         rc=0
         cmd_process "$n" || rc=$?
         log "PR $n: retry process rc=$rc"
@@ -4484,19 +4700,40 @@ dependabot_post_review() { # $1=pr $2=body-file-or-dash — backtick-safe JSON c
     log "dependabot: posted review comment on PR $n: $url"
 }
 
-dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by repo, else --merge; fallback $QUEUE_LABEL if clean)
-    local n=$1 rebase_ok method errfile errtxt
+dependabot_merge_method_from_rules() { # $1=rebase_allowed(true|false) $2=branch_rules_json -> echoes --rebase|--merge|--squash
+    local rebase_ok=${1:-false} rules=${2:-'[]'} allowed=""
+    if [ -n "$rules" ] && jq -e 'type == "array"' <<<"$rules" >/dev/null 2>&1; then
+        allowed=$(jq -r '[.[] | select(.type == "pull_request") | .parameters.allowed_merge_methods[]?] | unique | join(",")' <<<"$rules" 2>/dev/null || true)
+    fi
+    if [ -n "$allowed" ]; then
+        if [ "$rebase_ok" = "true" ] && [[ ",$allowed," == *",rebase,"* ]]; then
+            printf '%s' "--rebase"
+        elif [[ ",$allowed," == *",merge,"* ]]; then
+            printf '%s' "--merge"
+        elif [[ ",$allowed," == *",squash,"* ]]; then
+            printf '%s' "--squash"
+        else
+            printf '%s' "--merge"
+        fi
+        return 0
+    fi
+    if [ "$rebase_ok" = "true" ]; then
+        printf '%s' "--rebase"
+    else
+        printf '%s' "--merge"
+    fi
+}
+
+dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (respecting repo & branch ruleset merge methods; fallback $QUEUE_LABEL if clean)
+    local n=$1 rebase_ok rules method errfile errtxt
     resolve_repo
     if [ "$DRY_RUN" = "1" ]; then
         log "DRY-RUN: would arm auto-merge on Dependabot PR $n ($REPO)"
         return 0
     fi
     rebase_ok=$(gh_retry repo view "$REPO" --json rebaseMergeAllowed --jq .rebaseMergeAllowed 2>>"$LOG_FILE" || echo "false")
-    if [ "$rebase_ok" = "true" ]; then
-        method="--rebase"
-    else
-        method="--merge"
-    fi
+    rules=$(gha "repos/$REPO/rules/branches/$BASE_BRANCH" 2>/dev/null || echo '[]')
+    method=$(dependabot_merge_method_from_rules "$rebase_ok" "$rules")
     errfile=$(mktemp)
     if ghw pr merge "$n" --auto "$method" >"$errfile" 2>&1; then
         rm -f "$errfile"
@@ -4504,6 +4741,15 @@ dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by
         return 0
     fi
     errtxt=$(cat "$errfile" 2>/dev/null || true)
+    # If --rebase was rejected by a ruleset/setting we couldn't read, retry --merge.
+    if [ "$method" = "--rebase" ] && ! grep -qiE 'clean status' <<<"$errtxt"; then
+        if ghw pr merge "$n" --auto --merge >"$errfile" 2>&1; then
+            rm -f "$errfile"
+            log "dependabot: armed auto-merge (--merge fallback) on PR $n ($REPO)"
+            return 0
+        fi
+        errtxt=$(cat "$errfile" 2>/dev/null || true)
+    fi
     rm -f "$errfile"
     if [ -n "$QUEUE_LABEL" ] && grep -qiE 'clean status|auto-merge is not allowed|enableAutoMerge' <<<"$errtxt"; then
         if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
@@ -4784,6 +5030,7 @@ main() {
         resume) cmd_resume "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
+        retry-ci) cmd_retry_ci "$@" ;;
         dependabot) cmd_dependabot "$@" ;;
         run)
             local headless=0 arg

@@ -83,6 +83,10 @@ run_bk_cache_selftest() {
   bin/ci_bk_cache.sh --selftest
 }
 
+run_ci_check_semi_linear_selftest() {
+  bin/ci_check_semi_linear.sh --selftest
+}
+
 # Ordered longest-first (LPT) so slower selftests start immediately and overlap
 # with shorter checks. All checks are read-only on the repository and isolate
 # temporary files in their own temp directories.
@@ -96,6 +100,7 @@ CHECK_NAMES=(
   ".buildkite/test_bump_bootstrap.py"
   ".buildkite/test_docker_publish.py"
   "bin/ci_bk_cache.sh --selftest"
+  "bin/ci_check_semi_linear.sh --selftest"
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
   "benchmarks/run.py list"
@@ -110,6 +115,7 @@ CHECK_FUNCS=(
   run_buildkite_test_bump_bootstrap
   run_buildkite_test_docker_publish
   run_bk_cache_selftest
+  run_ci_check_semi_linear_selftest
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
   run_benchmarks_list
