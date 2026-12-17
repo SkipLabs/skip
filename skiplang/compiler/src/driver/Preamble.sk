@@ -136,12 +136,10 @@ fun rewritePreambleTarget(
     targetHeaders.push(`target datalayout = "${layout}"`)
   );
   targetHeaders.push(`target triple = "${target}"`);
-  prefix
-    .toArray()
-    .concat(headers.toArray())
-    .concat(targetHeaders.toArray())
-    .concat(body.toArray())
-    .join("\n")
+  prefix.extend(headers);
+  prefix.extend(targetHeaders);
+  prefix.extend(body);
+  prefix.join("\n")
 }
 
 module end;

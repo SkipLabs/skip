@@ -35,13 +35,10 @@ fun wasmExportArgs(
   exports: Array<String>,
   exportedAsFunctions: UnorderedMap<String, String>,
 ): Array<String> {
-  SortedSet::createFromItems(
-    exports
-      .concat(exportedAsFunctions.values().collect(Array))
-      .concat(wasmRuntimeExports),
-  )
-    .toArray()
-    .map(x -> `-export=${x}`)
+  set = SortedSet::createFromItems(exports);
+  for (x in exportedAsFunctions.values()) !set = set.set(x);
+  for (x in wasmRuntimeExports) !set = set.set(x);
+  set.toArray().map(x -> `-export=${x}`)
 }
 
 fun ensureCompatibleLLVMVersion(): void {
