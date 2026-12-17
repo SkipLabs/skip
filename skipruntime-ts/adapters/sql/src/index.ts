@@ -662,6 +662,49 @@ async function readRowString(
 
 const SQL_TX_COMMITTED = "COMMITTED";
 const SQL_TX_ABORTED = "ABORTED";
+const SQL_INSERT_RETRY_MAX_ATTEMPTS = 3;
+
+function isUniqueConstraintError(err: unknown, depth: number = 0): boolean {
+  if (depth > 3 || err === null || typeof err !== "object") {
+    return false;
+  }
+  const rec = err as Record<string, unknown>;
+  const code = typeof rec["code"] === "string" ? rec["code"] : undefined;
+  if (
+    code === "23505" ||
+    code === "ER_DUP_ENTRY" ||
+    code === "ORA-00001" ||
+    code === "SQLITE_CONSTRAINT_PRIMARYKEY" ||
+    code === "SQLITE_CONSTRAINT_UNIQUE"
+  ) {
+    return true;
+  }
+  const errno = rec["errno"];
+  const errcode = rec["errcode"];
+  const errorNum = rec["errorNum"];
+  const sqlState = rec["sqlState"];
+  if (
+    errno === 1062 ||
+    errcode === 1555 ||
+    errcode === 2067 ||
+    errorNum === 1 ||
+    sqlState === "23000"
+  ) {
+    return true;
+  }
+  const msg = typeof rec["message"] === "string" ? rec["message"] : "";
+  if (
+    /ORA-00001|unique constraint failed|primary key constraint failed|duplicate key|unique constraint/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  if ("cause" in rec && rec["cause"] !== undefined) {
+    return isUniqueConstraintError(rec["cause"], depth + 1);
+  }
+  return false;
+}
 
 const utf8Encoder = new TextEncoder();
 
@@ -927,34 +970,51 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
     validateDialectEntryKeys(d, entries);
     await this.#ensureSchema();
     const payload = JSON.stringify(entries);
-    await this.#executor.transaction(async (tx) => {
-      const selectSql =
-        d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
-        `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
-      const rows = await tx.query(selectSql, [txId]);
-      if (rows.length > 0) {
-        const existing = await readRowString(
-          rows[0]!,
-          "entries",
-          `SqlTwoPhaseStore.prepare('${txId}')`,
-        );
-        if (existing === SQL_TX_COMMITTED || existing === SQL_TX_ABORTED) {
-          throw new SkipPersistenceError(
-            `Cannot prepare transaction '${txId}': already finalized (${existing}).`,
+    for (let attempt = 0; attempt < SQL_INSERT_RETRY_MAX_ATTEMPTS; attempt++) {
+      const state = { inInsert: false };
+      try {
+        await this.#executor.transaction(async (tx) => {
+          const selectSql =
+            d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
+            `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
+          const rows = await tx.query(selectSql, [txId]);
+          if (rows.length > 0) {
+            const existing = await readRowString(
+              rows[0]!,
+              "entries",
+              `SqlTwoPhaseStore.prepare('${txId}')`,
+            );
+            if (existing === SQL_TX_COMMITTED || existing === SQL_TX_ABORTED) {
+              throw new SkipPersistenceError(
+                `Cannot prepare transaction '${txId}': already finalized (${existing}).`,
+              );
+            }
+            if (existing === payload) {
+              return;
+            }
+            throw new SkipPersistenceError(
+              `Conflicting prepare() payload for already-prepared transaction '${txId}'.`,
+            );
+          }
+          state.inInsert = true;
+          await tx.execute(
+            `INSERT INTO ${this.#quotedPrepTable} (tx_id, entries) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
+            [txId, payload],
           );
+          state.inInsert = false;
+        });
+        return;
+      } catch (err: unknown) {
+        if (
+          state.inInsert &&
+          attempt + 1 < SQL_INSERT_RETRY_MAX_ATTEMPTS &&
+          isUniqueConstraintError(err)
+        ) {
+          continue;
         }
-        if (existing === payload) {
-          return;
-        }
-        throw new SkipPersistenceError(
-          `Conflicting prepare() payload for already-prepared transaction '${txId}'.`,
-        );
+        throw err;
       }
-      await tx.execute(
-        `INSERT INTO ${this.#quotedPrepTable} (tx_id, entries) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
-        [txId, payload],
-      );
-    });
+    }
   }
 
   /**
@@ -1011,31 +1071,48 @@ export class SqlTwoPhaseStore<K extends Json = Json, V extends Json = Json>
     const d = this.#executor.dialect;
     validateDialectTxId(d, txId);
     await this.#ensureSchema();
-    await this.#executor.transaction(async (tx) => {
-      const selectSql =
-        d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
-        `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
-      const rows = await tx.query(selectSql, [txId]);
-      if (rows.length > 0) {
-        const raw = await readRowString(
-          rows[0]!,
-          "entries",
-          `SqlTwoPhaseStore.abort('${txId}')`,
-        );
-        if (raw === SQL_TX_COMMITTED || raw === SQL_TX_ABORTED) {
-          return;
+    for (let attempt = 0; attempt < SQL_INSERT_RETRY_MAX_ATTEMPTS; attempt++) {
+      const state = { inInsert: false };
+      try {
+        await this.#executor.transaction(async (tx) => {
+          const selectSql =
+            d.selectPreparedForUpdateSql?.(this.#quotedPrepTable) ??
+            `SELECT entries FROM ${this.#quotedPrepTable} WHERE tx_id = ${d.placeholder(1)}`;
+          const rows = await tx.query(selectSql, [txId]);
+          if (rows.length > 0) {
+            const raw = await readRowString(
+              rows[0]!,
+              "entries",
+              `SqlTwoPhaseStore.abort('${txId}')`,
+            );
+            if (raw === SQL_TX_COMMITTED || raw === SQL_TX_ABORTED) {
+              return;
+            }
+            await tx.execute(
+              `UPDATE ${this.#quotedPrepTable} SET entries = ${d.placeholder(1)} WHERE tx_id = ${d.placeholder(2)}`,
+              [SQL_TX_ABORTED, txId],
+            );
+          } else {
+            state.inInsert = true;
+            await tx.execute(
+              `INSERT INTO ${this.#quotedPrepTable} (tx_id, entries) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
+              [txId, SQL_TX_ABORTED],
+            );
+            state.inInsert = false;
+          }
+        });
+        return;
+      } catch (err: unknown) {
+        if (
+          state.inInsert &&
+          attempt + 1 < SQL_INSERT_RETRY_MAX_ATTEMPTS &&
+          isUniqueConstraintError(err)
+        ) {
+          continue;
         }
-        await tx.execute(
-          `UPDATE ${this.#quotedPrepTable} SET entries = ${d.placeholder(1)} WHERE tx_id = ${d.placeholder(2)}`,
-          [SQL_TX_ABORTED, txId],
-        );
-      } else {
-        await tx.execute(
-          `INSERT INTO ${this.#quotedPrepTable} (tx_id, entries) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
-          [txId, SQL_TX_ABORTED],
-        );
+        throw err;
       }
-    });
+    }
   }
 
   /**

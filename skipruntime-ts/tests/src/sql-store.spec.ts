@@ -338,6 +338,139 @@ describe("@skip-adapter/sql on-disk node:sqlite tests", () => {
     expect(oracleErr).to.be.instanceOf(SkipPersistenceError);
   });
 
+  it("retries unique-constraint races on concurrent direct SqlTwoPhaseStore.prepare() calls", async () => {
+    const cases: {
+      name: string;
+      dialect: SqlDialect;
+      makeDupErr: () => Error;
+    }[] = [
+      {
+        name: "postgres",
+        dialect: postgresDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("duplicate key value"), { code: "23505" }),
+      },
+      {
+        name: "mysql",
+        dialect: mysqlDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("Duplicate entry"), {
+            code: "ER_DUP_ENTRY",
+            errno: 1062,
+          }),
+      },
+      {
+        name: "oracle",
+        dialect: oracleDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("ORA-00001: unique constraint violated"), {
+            errorNum: 1,
+          }),
+      },
+      {
+        name: "sqlite",
+        dialect: sqliteDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("UNIQUE constraint failed: tx_id"), {
+            errcode: 1555,
+          }),
+      },
+    ];
+
+    for (const tc of cases) {
+      const makeRacyExecutor = (
+        winningPayload: string,
+      ): { executor: SqlExecutor; txCount: () => number } => {
+        let attempts = 0;
+        let committed = false;
+        const exec: SqlExecutor = {
+          dialect: tc.dialect,
+          query: <T>() =>
+            Promise.resolve(
+              (committed ? [{ entries: winningPayload }] : []) as T[],
+            ),
+          execute: (sql) => {
+            if (sql.includes("INSERT INTO")) {
+              if (!committed) {
+                committed = true;
+                return Promise.reject(tc.makeDupErr());
+              }
+            }
+            return Promise.resolve();
+          },
+          transaction: async (fn) => {
+            attempts++;
+            return fn(exec);
+          },
+        };
+        return { executor: exec, txCount: () => attempts };
+      };
+
+      // 1. Identical payload: loser retries and succeeds idempotently.
+      const sameRace = makeRacyExecutor(JSON.stringify([["k1", [1]]]));
+      const sameStore = new SqlTwoPhaseStore(sameRace.executor, {
+        tableName: "race_same",
+        autoCreateTables: false,
+      });
+      await sameStore.prepare("tx-race", [["k1", [1]]]);
+      expect(sameRace.txCount()).to.equal(2);
+
+      // 2. Divergent payload: loser retries and throws SkipPersistenceError.
+      const diffRace = makeRacyExecutor(JSON.stringify([["k1", [999]]]));
+      const diffStore = new SqlTwoPhaseStore(diffRace.executor, {
+        tableName: "race_diff",
+        autoCreateTables: false,
+      });
+      let diffErr: unknown = null;
+      try {
+        await diffStore.prepare("tx-race", [["k1", [1]]]);
+      } catch (ex: unknown) {
+        diffErr = ex;
+      }
+      expect(diffErr).to.be.instanceOf(SkipPersistenceError);
+      expect(diffRace.txCount()).to.equal(2);
+
+      // 3. Concurrent abort won the insert: loser retries and sees ABORTED.
+      const abortRace = makeRacyExecutor("ABORTED");
+      const abortStore = new SqlTwoPhaseStore(abortRace.executor, {
+        tableName: "race_abort",
+        autoCreateTables: false,
+      });
+      let abortErr: unknown = null;
+      try {
+        await abortStore.prepare("tx-race", [["k1", [1]]]);
+      } catch (ex: unknown) {
+        abortErr = ex;
+      }
+      expect(abortErr).to.be.instanceOf(SkipPersistenceError);
+      expect(abortRace.txCount()).to.equal(2);
+    }
+
+    // 4. Non-unique-constraint errors must not retry.
+    let nonUniqueAttempts = 0;
+    const failingExec: SqlExecutor = {
+      dialect: postgresDialect,
+      query: () => Promise.resolve([]),
+      execute: () => Promise.reject(new Error("connection reset")),
+      transaction: async (fn) => {
+        nonUniqueAttempts++;
+        return fn(failingExec);
+      },
+    };
+    const failingStore = new SqlTwoPhaseStore(failingExec, {
+      tableName: "race_fail",
+      autoCreateTables: false,
+    });
+    let nonUniqueErr: unknown = null;
+    try {
+      await failingStore.prepare("tx-fail", [["k1", [1]]]);
+    } catch (ex: unknown) {
+      nonUniqueErr = ex;
+    }
+    expect(nonUniqueErr).to.be.instanceOf(Error);
+    expect(nonUniqueAttempts).to.equal(1);
+  });
+
   it("handles SqlTwoPhaseStore prepare/commit/abort idempotently across SQLite reopen", async () => {
     const dir = makeTempDir();
     dirsToClean.push(dir);
