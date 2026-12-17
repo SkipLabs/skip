@@ -658,6 +658,11 @@ fun testSkbindJsAbiSafetyAndEdgeCases(): void {
   T.expectTrue(
     tojs.contains("skbinding::AddFunction(env, exports, \"get_\", Wrap_get_);"),
   );
+  // Sync OpaqueHandle return uses ObstackGuard + persistent interning + sk_free_root finalizer
+  T.expectTrue(tojs.contains("PersistOpaqueHandle(sk_res)"));
+  T.expectTrue(tojs.contains("SKIP_intern_shared(ptr)"));
+  T.expectTrue(tojs.contains("WrapPersistedExternal(env, sk_persisted)"));
+  T.expectTrue(tojs.contains("sk_free_root(p)"));
 
   fromjs = out.get(ctx, SKStore.SID("fromjs.generated.cc")).value;
   // Bool sync import uses CallJSBoolFunction; non-optional OpaqueHandle uses CallJSFunction

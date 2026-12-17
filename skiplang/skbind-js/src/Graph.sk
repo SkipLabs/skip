@@ -787,38 +787,68 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     lines.push(
       "  std::lock_guard<std::recursive_mutex> sk_lock(kSkipRuntimeMutex);",
     );
-    if (!isOpaqueHandleType(f.returnType)) {
-      lines.push("  ObstackGuard sk_obstack;")
-    };
-    argVars = mutable Vector<String>[];
-    for (i => p in f.params) {
-      argVars.push(`sk_arg_${i}`);
+    if (isOpaqueHandleType(f.returnType)) {
+      lines.push("  void* sk_persisted = nullptr;");
+      lines.push("  {");
+      lines.push("    ObstackGuard sk_obstack;");
+      argVars = mutable Vector<String>[];
+      for (i => p in f.params) {
+        argVars.push(`sk_arg_${i}`);
+        lines.push(
+          `    ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+            `info[${i}]`,
+            i,
+            p.type,
+            f.symbol,
+          )};`,
+        )
+      };
+      callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
+      lines.push("    void* sk_res = nullptr;");
       lines.push(
-        `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
-          `info[${i}]`,
-          i,
-          p.type,
-          f.symbol,
-        )};`,
-      )
-    };
-    callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
-    if (cRet == "void") {
-      lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+        `    skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; if (sk_res != nullptr) { sk_persisted = PersistOpaqueHandle(sk_res); } });`,
       );
-      lines.push("  return env.Undefined();")
-    } else {
-      lines.push(`  ${cRet} sk_res = {};`);
-      lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
-      );
+      lines.push("  }");
       lines.push("  if (env.IsExceptionPending()) {");
+      lines.push("    if (sk_persisted != nullptr) {");
+      lines.push("      GlobalLockGuard glock;");
+      lines.push("      sk_free_root(sk_persisted);");
+      lines.push("    }");
       lines.push("    return env.Undefined();");
       lines.push("  }");
-      lines.push(
-        `  return ${cToJsVal("env", "sk_res", f.returnType, f.symbol)};`,
-      )
+      lines.push("  return WrapPersistedExternal(env, sk_persisted);")
+    } else {
+      lines.push("  ObstackGuard sk_obstack;");
+      argVars = mutable Vector<String>[];
+      for (i => p in f.params) {
+        argVars.push(`sk_arg_${i}`);
+        lines.push(
+          `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+            `info[${i}]`,
+            i,
+            p.type,
+            f.symbol,
+          )};`,
+        )
+      };
+      callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
+      if (cRet == "void") {
+        lines.push(
+          `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+        );
+        lines.push("  return env.Undefined();")
+      } else {
+        lines.push(`  ${cRet} sk_res = {};`);
+        lines.push(
+          `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
+        );
+        lines.push("  if (env.IsExceptionPending()) {");
+        lines.push("    return env.Undefined();");
+        lines.push("  }");
+        lines.push(
+          `  return ${cToJsVal("env", "sk_res", f.returnType, f.symbol)};`,
+        )
+      }
     };
     lines.push("}")
   };
@@ -1467,6 +1497,10 @@ fun graph(
         "  uint32_t SKIP_String_byteSize(char* str);",
         "  SKObstack SKIP_new_Obstack();",
         "  void SKIP_destroy_Obstack(SKObstack obstack);",
+        "  void* SKIP_intern_shared(void* obj);",
+        "  void sk_free_root(void* obj);",
+        "  void sk_global_lock();",
+        "  void sk_global_unlock();",
       ];
       for (d in readCollected(ctx, napiToJsDeclAll)) {
         lines.push(d)
@@ -1484,6 +1518,50 @@ fun graph(
       lines.push("  ObstackGuard(const ObstackGuard&) = delete;");
       lines.push("  ObstackGuard& operator=(const ObstackGuard&) = delete;");
       lines.push("};");
+      lines.push("");
+      lines.push("struct [[maybe_unused]] GlobalLockGuard {");
+      lines.push("  GlobalLockGuard() { sk_global_lock(); }");
+      lines.push("  ~GlobalLockGuard() { sk_global_unlock(); }");
+      lines.push("  GlobalLockGuard(const GlobalLockGuard&) = delete;");
+      lines.push(
+        "  GlobalLockGuard& operator=(const GlobalLockGuard&) = delete;",
+      );
+      lines.push("};");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline void* PersistOpaqueHandle(void* ptr) {",
+      );
+      lines.push("  if (ptr == nullptr) { return nullptr; }");
+      lines.push("  GlobalLockGuard glock;");
+      lines.push("  return SKIP_intern_shared(ptr);");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline Napi::Value WrapPersistedExternal(Napi::Env env, void* persisted) {",
+      );
+      lines.push("  if (persisted == nullptr) { return env.Null(); }");
+      lines.push("  struct RootGuard {");
+      lines.push("    void* ptr;");
+      lines.push("    ~RootGuard() {");
+      lines.push("      if (ptr != nullptr) {");
+      lines.push("        GlobalLockGuard glock;");
+      lines.push("        sk_free_root(ptr);");
+      lines.push("      }");
+      lines.push("    }");
+      lines.push("  } guard{persisted};");
+      lines.push("  auto ext = Napi::External<void>::New(");
+      lines.push("      env, persisted, [](Napi::Env, void* p) {");
+      lines.push("        if (p != nullptr) {");
+      lines.push(
+        "          std::lock_guard<std::recursive_mutex> lock(kSkipRuntimeMutex);",
+      );
+      lines.push("          GlobalLockGuard glock;");
+      lines.push("          sk_free_root(p);");
+      lines.push("        }");
+      lines.push("      });");
+      lines.push("  guard.ptr = nullptr;");
+      lines.push("  return ext;");
+      lines.push("}");
       lines.push("");
       lines.push(
         "[[maybe_unused]] inline Napi::Value FromSKString(Napi::Env env, char* s) {",
