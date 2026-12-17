@@ -44,16 +44,29 @@ before/after snippet when it helps.
 
 ### Prefer nested or-patterns in `is`/`as` and heavy repetition, not stacked `match` arms
 
-Use nested or-patterns (`(...)`) to replace repeated `x is A _ || x is B _` chains and non-exhaustive wildcard boolean matches (`x match { | A _ | B _ -> true | _ -> false }`), and inside `match` arms only when factoring removes heavy repetition (e.g. duplicated match bodies or long repeated sibling fields/tuple elements). Keep stacked top-level `|` arms in `match` when the shared wrapper is trivial (`Some(' ')` / `Some('\t')`, `(_, P1)` / `(_, P2)`), and keep exhaustive `match` expressions (no `_` wildcard) as `match` so adding a new variant stays a compile error.
+Use nested or-patterns (`(...)`) to replace repeated `x is A _ || x is B _` chains and non-exhaustive wildcard boolean matches (`x match { | A _ | B _ -> true | _ -> false }`), and inside `match` arms only when factoring removes heavy repetition (e.g. duplicated match bodies or long repeated sibling fields/tuple elements) and stays compact. Keep stacked top-level `|` arms in `match` when the shared wrapper is trivial (`Some(' ')` / `Some('\t')`, `(_, P1)` / `(_, P2)`) **or** when nesting would force `skfmt` to break a long alternative list across multiple indented lines (e.g. `Some(c @ ('\t' | ...))` or `TWord(_, _, Some(TIs() | ...))`), which adds wrapper noise, deepens indentation, and loses per-arm comments. Keep exhaustive `match` expressions (no `_` wildcard) as `match` so adding a new variant stays a compile error.
 
     // better: collapse repeated `is` chains and wildcard boolean `match`es
     kind is (KClass _ | KValue _)
     isExit = t -> t is (IR.Return _ | IR.Throw _)
 
-    // better: keep trivial stacked `match` arms vertical for readability
-    | (_, N.Tapply(_, n, tyl))
-    | (_, N.Tpromoted(_, _, _, _, n, tyl)) ->
-      ...
+    // worse: multi-line nested or-pattern adds wrapper lines and indentation
+    | TWord(
+      _,
+      _,
+      Some(
+        TIs()
+        | TBetween()
+        | TIn()
+        | TNot(),
+      ),
+    ) ->
+
+    // better: keep trivial or long vertical `match` arms stacked at top level
+    | TWord(_, _, Some(TIs()))
+    | TWord(_, _, Some(TBetween()))
+    | TWord(_, _, Some(TIn()))
+    | TWord(_, _, Some(TNot())) ->
 
     // better: keep exhaustive boolean `match`es so new variants fail to compile
     v match {
