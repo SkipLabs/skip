@@ -834,6 +834,21 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
     }
   }
 
+  // Keep caller nursery blocks pinned (in-place promotion) from before
+  // sk_parallel_map_results_create until every detached worker heap has been
+  // transferred: detached worker heaps may hold raw pointers into the caller's
+  // nursery (unreachable via caller stack roots) that would dangle if minor GC
+  // evacuated them before SKIP_gc_worker_transfer completes.
+  struct PinAllGuard {
+    bool active;
+    explicit PinAllGuard(bool enable) : active(enable) {
+      if (active) SKIP_gc_pin_all_push();
+    }
+    ~PinAllGuard() {
+      if (active) SKIP_gc_pin_all_pop();
+    }
+  } pin_guard(use_worker_gc);
+
   RootFrameGuard root_guard;
   void* results = sk_parallel_map_results_create(count);
   root_guard.frame.roots[0] = results;
