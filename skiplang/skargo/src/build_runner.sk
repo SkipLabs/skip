@@ -69,6 +69,7 @@ mutable class BuildRunner(
   build_script_outputs: mutable Map<Unit, BuildScriptOutput> = mutable Map[],
   warned_build_scripts: mutable Set<String> = mutable Set[],
   mutable skc_emit_ir_units: ?Bool = None(),
+  private mutable skc_capabilities_cache: ?(Bool, Bool) = None(),
 ) {
   static fun create(bctx: BuildContext): mutable BuildRunner {
     host_layout = Layout::create(bctx, "host", "dev");
@@ -393,14 +394,20 @@ mutable class BuildRunner(
     out.chill()
   }
 
-  private readonly fun skc_capabilities(): (Bool, Bool) {
-    System.popen{
-      args => Array[this.bctx.target_data.skc.cmd, "--help"],
-      env => Map[],
-    } match {
-    | Success(p) if (p.success()) ->
-      (p.stdout.contains("--plan"), p.stdout.contains("--state-db"))
-    | _ -> (false, false)
+  private mutable fun skc_capabilities(): (Bool, Bool) {
+    this.skc_capabilities_cache match {
+    | Some(cached) -> cached
+    | None() ->
+      caps = System.popen{
+        args => Array[this.bctx.target_data.skc.cmd, "--help"],
+        env => Map[],
+      } match {
+      | Success(p) if (p.success()) ->
+        (p.stdout.contains("--plan"), p.stdout.contains("--state-db"))
+      | _ -> (false, false)
+      };
+      this.!skc_capabilities_cache = Some(caps);
+      caps
     }
   }
 
