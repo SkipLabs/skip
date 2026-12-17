@@ -98,18 +98,27 @@ class ClonePolicy{
   // (`trackRebase => true`) have accumulated since the last clone/rebase.
   // Set `<= 0` to disable automatic periodic rebase (still clones initially).
   rebaseAfterCommonEdits: Int = 64,
+  // When true, maintain this stage as a data-only `OverlayContext` layered over
+  // `sourceStage` (`Context::createOverlay` + incremental `advanceBase`),
+  // eliminating periodic rebases while keeping O(|delta|) storage and work.
+  overlay: Bool = false,
 } uses Equality
 
-// First-class star-topology peer cloning group. Stages registered with the
-// same `PeerCloneGroup.group` automatically resolve against `/sys/stages/`:
+// First-class star-topology peer cloning/overlay group. Stages registered with
+// the same `PeerCloneGroup.group` automatically resolve against `/sys/stages/`:
 // the first stage becomes primary (runs its `builder`), and later distinct
-// stages in the same group automatically clone from that primary via
-// `ClonePolicy`. Stages with `peerGroup => None()` never participate in peer
-// cloning (neither as source nor as target).
+// stages in the same group automatically clone or overlay from that primary.
+// Stages with `peerGroup => None()` never participate in peer sharing (neither
+// as source nor as target).
 class PeerCloneGroup{
   group: String,
   rebaseAfterCommonEdits: Int = 64,
-} uses Equality
+  useOverlay: Bool = false,
+} uses Equality {
+  static fun overlay(group: String): this {
+    static{group, rebaseAfterCommonEdits => 0, useOverlay => true}
+  }
+}
 
 open base class StageBuilder uses Equality {
   fun build(
@@ -674,11 +683,19 @@ private fun executeStageTask(
   inv = task.invalidation;
   curDepGens = buildDepGensFromMap(spec.deps, task.upstreamLineageGens);
 
-  // Path 1: Initial O(1) mclone + rebindSource, or anti-divergence rebase.
+  // Path 1: Initial O(1) mclone / OverlayContext creation + rebindSource, or
+  // anti-divergence rebase / re-seed.
   if (task.doCloneOrRebase) {
     cp = spec.clonePolicy.fromSome("Expected ClonePolicy for clone/rebase");
     peerSnap = upstreams[cp.sourceStage];
-    ctx = peerSnap.mclone();
+    srcLineageGen = task.upstreamLineageGens
+      .maybeGet(cp.sourceStage)
+      .default(0);
+    ctx = if (cp.overlay) {
+      Context::createOverlay(peerSnap, srcLineageGen)
+    } else {
+      peerSnap.mclone()
+    };
     if (ctx.getProfile() != spec.profile) {
       ctx.setProfile(spec.profile)
     };
@@ -702,7 +719,7 @@ private fun executeStageTask(
       spec.clonePolicy,
       inv.editCount + 1,
       task.upstreamEditCounts.maybeGet(cp.sourceStage).default(0),
-      task.upstreamLineageGens.maybeGet(cp.sourceStage).default(0),
+      srcLineageGen,
     );
     return (
       committed,
@@ -759,11 +776,67 @@ private fun executeStageTask(
       nextState,
     )
 
-  // Path 3: Existing stage (O(1) cut-off, incremental sync, or hot-reload).
+  // Path 3: Existing stage (O(1) cut-off, incremental sync, overlay base
+  // advancement, or hot-reload).
   | Some(existingSnap) ->
     ctx = existingSnap.mclone();
     dirty = false;
     commonEdits = inv.rebaseCounter;
+
+    // For data-only OverlayContext stages, advance the live base snapshot
+    // incrementally without rebasing (re-seeding only if topology/lineage broke).
+    spec.clonePolicy match {
+    | Some(cp) if (cp.overlay) ->
+      baseSnap = upstreams[cp.sourceStage];
+      baseGen = task.upstreamLineageGens.maybeGet(cp.sourceStage).default(0);
+      if (!ctx.isOverlay()) {
+        !ctx = Context::createOverlay(baseSnap, baseGen);
+        !dirty = true
+      } else {
+        ctx.advanceBase(baseSnap, baseGen) match {
+        | AdvanceNoop() -> void
+        | AdvanceSynced() -> !dirty = true
+        | AdvanceNeedsReseed() ->
+          reseeded = Context::createOverlay(baseSnap, baseGen);
+          if (reseeded.getProfile() != spec.profile) {
+            reseeded.setProfile(spec.profile)
+          };
+          _ = unmountRemovedMountList(reseeded, inv.cloneRemovedMounts);
+          _ = unmountUndeclaredMounts(reseeded, spec.deps);
+          for (dep in spec.deps) {
+            _ = syncOrRebindDep(reseeded, dep, upstreams, true)
+          };
+          task.inputWriterOpt.each(fn -> fn(TxContext::create(reseeded)));
+          reseeded.update();
+          spec.postUpdate.each(fn -> fn(reseeded));
+          committed = reseeded.clone();
+          nextState = SysStageStateFile(
+            spec.deps,
+            curDepGens,
+            task.freshLineageGen,
+            0,
+            committed.getTick(),
+            task.commitId,
+            spec.clonePolicy,
+            inv.editCount + 1,
+            task.upstreamEditCounts.maybeGet(cp.sourceStage).default(0),
+            baseGen,
+          );
+          return (
+            committed,
+            StageRunStats{
+              stageId => spec.id,
+              executed => true,
+              cloned => false,
+              rebased => true,
+              tick => committed.getTick(),
+            },
+            nextState,
+          )
+        }
+      }
+    | _ -> void
+    };
 
     if (ctx.getProfile() != spec.profile) {
       ctx.setProfile(spec.profile);
@@ -1115,6 +1188,30 @@ mutable class ContextGraph private {
     )
   }
 
+  // Registers a data-only `OverlayContext` stage layered over `baseStage`:
+  // shares 100% of `baseStage`'s mapper topology and untouched key data
+  // zero-copy, advancing incrementally via `Context.advanceBase` without
+  // periodic rebases.
+  mutable fun addOverlayStage{
+    id: String,
+    baseStage: String,
+    deps: Array<StageMountDep> = Array[],
+    profile: Profile = Balanced(),
+    postUpdate: ?(mutable Context ~> void) = None(),
+  }: void {
+    this.addClonedStage{
+      id,
+      clonePolicy => ClonePolicy{
+        sourceStage => baseStage,
+        rebaseAfterCommonEdits => 0,
+        overlay => true,
+      },
+      deps,
+      profile,
+      postUpdate,
+    }
+  }
+
   // Schedules explicit removal of `id` from the reactive System Context and
   // `Contexts.named` on the next `run(...)` (validated against remaining stage
   // dependencies in `/sys/validation/` before committing).
@@ -1176,10 +1273,13 @@ mutable class ContextGraph private {
   ): Bool {
     spec.clonePolicy match {
     | None() -> false
-    | Some _ ->
+    | Some(cp) ->
       existingOpt match {
       | None() -> true
-      | Some _ -> this.forcedRebases.contains(spec.id) || inv.needsRebase
+      | Some(existingCtx) ->
+        (existingCtx.isOverlay() != cp.overlay) ||
+          this.forcedRebases.contains(spec.id) ||
+          inv.needsRebase
       }
     }
   }
@@ -1370,7 +1470,10 @@ mutable class ContextGraph private {
           prevCp = ps.clonePolicy.fromSome();
           rawSpec with {
             clonePolicy => Some(
-              prevCp with {rebaseAfterCommonEdits => pg.rebaseAfterCommonEdits},
+              prevCp with {
+                rebaseAfterCommonEdits => pg.rebaseAfterCommonEdits,
+                overlay => pg.useOverlay,
+              },
             ),
           }
         | _ ->
@@ -1381,6 +1484,7 @@ mutable class ContextGraph private {
                 ClonePolicy{
                   sourceStage => primaryId,
                   rebaseAfterCommonEdits => pg.rebaseAfterCommonEdits,
+                  overlay => pg.useOverlay,
                 },
               ),
             }
@@ -1502,11 +1606,18 @@ mutable class ContextGraph private {
         committedSnaps.maybeGet(id),
         inv,
       );
+      needsOverlayBase = spec.clonePolicy.maybe(false, cp -> cp.overlay);
       if (needsCloneOrRebase) {
-        !cloneRebaseSet = cloneRebaseSet.set(id);
+        !cloneRebaseSet = cloneRebaseSet.set(id)
+      };
+      if (needsCloneOrRebase || needsOverlayBase) {
         cp = spec.clonePolicy.fromSome();
         if (this.stages.containsKey(cp.sourceStage)) {
-          if (!activeSet.contains(cp.sourceStage)) {
+          if (
+            (needsCloneOrRebase ||
+              !committedSnaps.containsKey(cp.sourceStage)) &&
+            !activeSet.contains(cp.sourceStage)
+          ) {
             !activeSet = activeSet.set(cp.sourceStage);
             stack.push(cp.sourceStage)
           }
@@ -1624,7 +1735,10 @@ mutable class ContextGraph private {
           upGens.set(up, workingLineageGens.maybeGet(up).default(0));
           upEdits.set(up, workingEditCounts.maybeGet(up).default(0))
         };
-        if (doCloneOrRebase) {
+        if (
+          doCloneOrRebase ||
+          spec.clonePolicy.maybe(false, cp -> cp.overlay)
+        ) {
           src = spec.clonePolicy.fromSome().sourceStage;
           upMap.set(src, workingSnaps[src]);
           upGens.set(src, workingLineageGens.maybeGet(src).default(0));
@@ -1643,7 +1757,11 @@ mutable class ContextGraph private {
           };
         commitId = nextSeq;
         !nextSeq = nextSeq + 1;
-        freshLineageGen = if (doCloneOrRebase || existingOpt.isNone()) {
+        freshLineageGen = if (
+          doCloneOrRebase ||
+          existingOpt.isNone() ||
+          spec.clonePolicy.maybe(false, cp -> cp.overlay)
+        ) {
           g = nextSeq;
           !nextSeq = nextSeq + 1;
           g
