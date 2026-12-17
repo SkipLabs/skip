@@ -1078,6 +1078,28 @@ grep -E -q '^\[cg\] stage=link/\S+ executed=false ' "$TMP/abi_relink/trace.log" 
   cat "$TMP/abi_relink/trace.log" >&2
   exit 1
 }
+
+# 10m. frozen and nonNullable type parameter constraints emit kind="constraint"
+cat > "$TMP/abi/constraints.sk" << 'EOF'
+native value class Void
+native value class Int
+
+class ConstrainedBox<T: frozen, U: nonNullable>(t: T, u: U)
+
+@export("make_box")
+fun makeBox(x: Int): ConstrainedBox<Int, Int> {
+  ConstrainedBox(x, x)
+}
+EOF
+"$SKC" --no-std --check --emit-abi "$TMP/abi/constraints.json" "$TMP/abi/constraints.sk"
+python3 - "$TMP/abi/constraints.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+td = abi["types"]["ConstrainedBox"]
+tc = td["tparam_constraints"]
+assert tc["T"] == [{"kind": "constraint", "name": "frozen"}], tc
+assert tc["U"] == [{"kind": "constraint", "name": "nonNullable"}], tc
+PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 

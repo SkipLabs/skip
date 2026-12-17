@@ -427,8 +427,8 @@ fun type(remove_aliases: Bool, pty: NAst.Type_): O.Type {
 
 fun type__(remove_aliases: Bool, pos: FileRange, x: NAst.Type__): O.Type {
   x match {
-  | NAst.Tfrozen _
-  | NAst.TnonNullable _
+  | NAst.Tfrozen _ -> O.Type(pos, O.Tfrozen())
+  | NAst.TnonNullable _ -> O.Type(pos, O.TnonNullable())
   | NAst.Tnever _
   | NAst.Tanything() ->
     O.Type(pos, O.Tany())

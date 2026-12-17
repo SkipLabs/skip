@@ -506,6 +506,16 @@ private fun typeToJson(
 ): JSON.Value {
   ty.ty match {
   | I.Tany() -> JSON.Object["kind" => JSON.String("never")]
+  | I.Tfrozen() ->
+    JSON.Object[
+      "kind" => JSON.String("constraint"),
+      "name" => JSON.String("frozen"),
+    ]
+  | I.TnonNullable() ->
+    JSON.Object[
+      "kind" => JSON.String("constraint"),
+      "name" => JSON.String("nonNullable"),
+    ]
   | I.Tapply(name, args)
   | I.TsetElt(_, name, args) ->
     if (kPrimitives.contains(name.id) && args.isEmpty()) {
