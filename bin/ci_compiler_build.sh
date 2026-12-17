@@ -17,7 +17,7 @@ cd skiplang/compiler
 python3 tools/incremental_profile.py run \
   --root "$PWD" --label ci-compiler-build \
   --disk-gib 20 --reserve-gib 8 --rss-gib 14 --timeout 5400 \
-  -- make STAGE=1 JOBS=16 SKARGO_JOBS=8 || {
+  -- make STAGE=1 JOBS=16 SKARGO_JOBS=16 || {
   tail -n 100 runs/ci-compiler-build/command.log
   kill "$runtime_pid" 2>/dev/null || true
   exit 1
