@@ -538,6 +538,41 @@ symbol = "res_msg_bin"
         )
         self.assertIn("--one-shot cannot be combined", bad.stderr)
 
+    def test_stale_sklib_package_pruned_on_shared_state_db(self):
+        # Build a named sklib package (`pkg_stale`) into shared --state-db,
+        # then build an unrelated anonymous program sharing the same --state-db
+        # that does NOT link `pkg_stale`. Stale definitions from `pkg_stale`
+        # must be pruned so they cannot leak into the second build.
+        lib_src = self.write(
+            "stale_pkg.sk",
+            "module StalePkg; fun secret(): Int { 123 } module end;\n",
+        )
+        lib_out = self.root / "target" / "libpkg_stale.sklib"
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--emit=sklib",
+                "--sklib-name",
+                "pkg_stale",
+                "-o",
+                str(lib_out),
+                str(lib_src),
+            ]
+        )
+
+        # Now compile an anonymous program that tries to call StalePkg.secret()
+        # without passing libpkg_stale.sklib; it MUST fail with unbound name.
+        app_src = self.write(
+            "uses_stale.sk",
+            "fun main(): void { print_string(`${StalePkg.secret()}`) }\n",
+        )
+        bad = self.run_skc(
+            ["--state-db", str(self.db), "--check", str(app_src)],
+            expect_ok=False,
+        )
+        self.assertIn("StalePkg", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
