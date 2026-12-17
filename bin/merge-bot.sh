@@ -678,6 +678,7 @@ JQ_SCAN_RED="$JQ_DEFS"'
       ciState: $cs,
       needsRebase: $nr,
       upToDate: ($nr | not),
+      hasQueueLabel: has_queue_label($qlabel),
       failed_checks: ($pr | failed_checks),
       expectedCiSeconds: ($pr | ci_est),
       fork: ((.headRepositoryOwner.login // "") != $owner)
@@ -704,7 +705,7 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
   | select($cs == "red")
   | ($pr | needs_rebase) as $nr
   | { number, title, branch: .headRefName, mergeStateStatus, mergeable, ciState: $cs,
-      needsRebase: $nr, upToDate: ($nr | not),
+      needsRebase: $nr, upToDate: ($nr | not), hasQueueLabel: false,
       failed_checks: ($pr | failed_checks), expectedCiSeconds: ($pr | ci_est) }
 ] | sort_by(.expectedCiSeconds, .number)'
 
@@ -1985,14 +1986,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
             "    D            Inspect & review/nudge open Dependabot PRs"
             "    r            Refresh dashboard immediately"
-            "    R            Run retry-red in background (stop bot first)"
-            "    U            Run retry-red --include-unautod in background (stop bot first)"
+            "    R            Retry red-CI queued PRs (queues for running bot, or runs in bg)"
+            "    U            Retry red-CI PRs incl. bot-disabled (queues for bot, or runs in bg)"
             "  Selected PR:"
             "    i / Enter    Toggle inline detail view for selected PR"
             "    o            Open selected PR in browser"
             "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
-            "    f            Retry selected red-CI PR in background (stop bot first)"
+            "    f            Retry selected red-CI PR (queues for running bot, or runs in bg)"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle scrollable full-screen LOG view (j/k/b/f/g/G)"
@@ -2471,16 +2472,25 @@ tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
     fi
 }
 
-ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is stopped
+ui_run_bg() { # [--allow-running] $1=label $2...=subcommand + args
+    local allow_running=0
+    if [ "${1:-}" = "--allow-running" ]; then
+        allow_running=1
+        shift
+    fi
     local label=$1; shift
     local pid
     pid=$(bot_pid)
-    if [ -n "$pid" ]; then
+    if [ -n "$pid" ] && [ "$allow_running" = "0" ]; then
         UI_MSG="⚠ Bot is running (pid $pid) — press s to stop it before running $label"
         return 1
     fi
     MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
-    UI_MSG="✓ Started $label (pid $!) — watch LOG"
+    if [ -n "$pid" ]; then
+        UI_MSG="✓ Queuing $label for running bot (pid $pid) — watch LOG"
+    else
+        UI_MSG="✓ Started $label (pid $!) — watch LOG"
+    fi
     return 0
 }
 
@@ -2843,15 +2853,15 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_MSG="No PR selected"
                 return 3
             fi
-            ui_run_bg "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
+            ui_run_bg --allow-running "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
             return 0
             ;;
         R)
-            ui_run_bg "retry-red" retry-red || true
+            ui_run_bg --allow-running "retry-red" retry-red || true
             return 0
             ;;
         U)
-            ui_run_bg "retry-red --include-unautod" retry-red --include-unautod || true
+            ui_run_bg --allow-running "retry-red --include-unautod" retry-red --include-unautod || true
             return 0
             ;;
         *) return 0 ;;
@@ -4566,10 +4576,36 @@ enable_auto_merge() { # $1=pr — re-enable auto-merge (MERGE); respects DRY_RUN
     log "PR $n: auto-merge re-enabled"
 }
 
+retry_red_enqueue_for_daemon() { # $1=daemon_pid $2=prs_json — add $QUEUE_LABEL so the running daemon picks them up
+    local dpid=$1 prs=$2 n has_ql added="" already=""
+    [ -n "$QUEUE_LABEL" ] || die "retry-red: daemon is running (pid $dpid) and MERGE_BOT_QUEUE_LABEL is empty; stop the bot first or set MERGE_BOT_QUEUE_LABEL"
+    while IFS=$'\t' read -r n has_ql; do
+        [ -n "$n" ] || continue
+        if [ "$has_ql" = "true" ]; then
+            already="$already #$n"
+            continue
+        fi
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY-RUN: would add '$QUEUE_LABEL' to red PR $n for running daemon (pid $dpid)"
+            added="$added #$n"
+            continue
+        fi
+        if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+            added="$added #$n"
+        else
+            log "retry-red: failed to add '$QUEUE_LABEL' to PR $n"
+        fi
+    done < <(jq -r '.[] | [(.number | tostring), ((.hasQueueLabel // false) | tostring)] | @tsv' <<<"$prs")
+    if [ -n "$added" ]; then
+        log "retry-red: daemon is running (pid $dpid); queued red PR(s) via '$QUEUE_LABEL':$added"
+    fi
+    if [ -n "$already" ]; then
+        log "retry-red: red PR(s) already carrying '$QUEUE_LABEL' (daemon pid $dpid will process):$already"
+    fi
+}
+
 cmd_retry_red() { # [--include-unautod] [pr]
     resolve_repo
-    acquire_lock
-    ensure_clone
     local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0} target_pr=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -4580,7 +4616,13 @@ cmd_retry_red() { # [--include-unautod] [pr]
             *) die "retry-red: unknown argument: $1" ;;
         esac
     done
-    local prs noauto item n rc unautod="" to_retry up_to_date
+    local dpid
+    dpid=$(bot_pid)
+    if [ -z "$dpid" ]; then
+        acquire_lock
+        ensure_clone
+    fi
+    local prs noauto item n rc unautod=""
     prs=$(scan_json "$JQ_SCAN_RED")
     if [ -n "$target_pr" ]; then
         prs=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$prs")
@@ -4602,18 +4644,17 @@ cmd_retry_red() { # [--include-unautod] [pr]
             fi
         done < <(jq -c '.[]' <<<"$noauto")
     fi
-    up_to_date=$(jq '[.[] | select(.upToDate)]' <<<"$prs")
-    if [ "$(jq length <<<"$up_to_date")" != "0" ]; then
-        log "retry-red: already up-to-date red-CI PR(s) need manual CI re-run (skipping): $(jq -r '[.[].number] | join(",")' <<<"$up_to_date")"
-    fi
-    to_retry=$(jq '[.[] | select(.needsRebase)]' <<<"$prs")
-    if [ "$(jq length <<<"$to_retry")" = "0" ]; then
-        log "retry-red: nothing to retry (no behind red-CI PRs)"
+    if [ "$(jq length <<<"$prs")" = "0" ]; then
+        log "retry-red: nothing to retry (no matching red-CI PRs)"
         return 0
     fi
-    log "retry-red: retrying $(jq length <<<"$to_retry") red-CI PR(s): $(jq -r '[.[].number] | join(",")' <<<"$to_retry") — each rebase+push re-triggers CI on the new head"
-    for n in $(jq -r '.[].number' <<<"$to_retry"); do
-        case " $unautod " in *" $n "*) enable_auto_merge "$n" ;; esac
+    if [ -n "$dpid" ]; then
+        retry_red_enqueue_for_daemon "$dpid" "$prs"
+        return 0
+    fi
+    log "retry-red: retrying $(jq length <<<"$prs") red-CI PR(s): $(jq -r '[.[].number] | join(",")' <<<"$prs")"
+    for n in $(jq -r '.[].number' <<<"$prs"); do
+        case " $unautod " in *" $n "*) enable_auto_merge "$n" || true ;; esac
         rc=0
         cmd_process "$n" || rc=$?
         log "PR $n: retry process rc=$rc"

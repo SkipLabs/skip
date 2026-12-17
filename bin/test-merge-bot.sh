@@ -1114,6 +1114,42 @@ FAKENH
     check "tui_draw: renders FIX CI decision and fix-red bucket with failing check" "1/1" \
         "$(grep -c "next:    FIX CI #62 (red + 'merge-queue', est 30s)" <<<"$td_fixred_out")/$(grep -c '#62.*fix-red.*red: skip' <<<"$td_fixred_out")"
 
+    # retry-red while daemon is running: ui_run_bg --allow-running + retry_red_enqueue_for_daemon
+    local rr_dir rr_rc rr_calls
+    rr_dir=$(mktemp -d)
+    mkdir -p "$rr_dir/lock.d"
+    echo "$$" >"$rr_dir/lock.d/pid"
+    local saved_sd_rr=$STATE_DIR saved_lf_rr=$LOG_FILE
+    STATE_DIR=$rr_dir
+    LOG_FILE="$rr_dir/bot.log"
+    UI_MSG=""
+    rr_rc=0; ui_run_bg "process #1" process 1 || rr_rc=$?
+    check "ui_run_bg: refuses without --allow-running when daemon is alive" "1/1" \
+        "$rr_rc/$(grep -c 'Bot is running' <<<"$UI_MSG")"
+    local rr_nohup_log="$rr_dir/nohup.calls"
+    # shellcheck disable=SC2329 # invoked by ui_run_bg below
+    nohup() { printf '%s\n' "$*" >>"$rr_nohup_log"; }
+    rr_rc=0; ui_run_bg --allow-running "retry-red" retry-red || rr_rc=$?
+    wait "$!" 2>/dev/null || true
+    unset -f nohup
+    check "ui_run_bg: --allow-running queues while daemon is alive" "0/1/1" \
+        "$rr_rc/$(grep -c 'Queuing retry-red for running bot' <<<"$UI_MSG")/$(grep -c 'retry-red' "$rr_nohup_log")"
+    rr_calls="$rr_dir/ghw.calls"
+    # shellcheck disable=SC2329 # invoked by retry_red_enqueue_for_daemon below
+    ghw() { printf '%s\n' "$*" >>"$rr_calls"; return 0; }
+    DRY_RUN=0 retry_red_enqueue_for_daemon "$$" \
+        '[{"number":71,"hasQueueLabel":false},{"number":72,"hasQueueLabel":true},{"number":73,"hasQueueLabel":false}]'
+    unset -f ghw
+    # Restore ghw from merge-bot.sh by checking call log (ghw is not used after this in selftest)
+    check "retry_red_enqueue_for_daemon: adds merge-queue only to unlabeled red PRs" \
+        "pr edit 71 --add-label merge-queue|pr edit 73 --add-label merge-queue" \
+        "$(paste -sd '|' "$rr_calls")"
+    check "retry_red_enqueue_for_daemon: logs both newly queued and already labeled PRs" "1/1" \
+        "$(grep -c 'queued red PR(s).*#71 #73' "$LOG_FILE")/$(grep -c 'already carrying.*#72' "$LOG_FILE")"
+    STATE_DIR=$saved_sd_rr
+    LOG_FILE=$saved_lf_rr
+    rm -rf "$rr_dir"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
