@@ -1747,11 +1747,12 @@ size_t sk_get_pconsts_len(void) {
   return m->pconsts_len;
 }
 
-void sk_create_mapping(char* fileName, size_t icapacity) {
+static void sk_create_mapping_with_fd(char* fileName, size_t icapacity,
+                                      int existing_fd) {
   file_mapping_t* mapping;
   file_mapping_header_t identity;
   memset(&identity, 0, sizeof(identity));
-  int fd = -1;
+  int fd = existing_fd;
   int prot = PROT_READ | PROT_WRITE;
   // The capacity is the upper bound. A persistent file is truncated to
   // INITIAL_CAPACITY (or icapacity when smaller) and grown on demand via
@@ -1779,19 +1780,22 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
               "Error: requested persistent capacity (%zu) exceeds maximum "
               "non-overlapping range (%zu)\n",
               icapacity, max_file_cap);
+      if (fd >= 0) close(fd);
       exit(ERROR_MAPPING_MEMORY);
     }
     sk_mapping_identity(&identity);
-    fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd == -1) {
-      // perror may change errno (glibc sets EINVAL when stderr is not a tty).
-      int open_errno = errno;
-      perror("ERROR: could not create persistent mapping");
-      exit(open_errno == EEXIST ? ERROR_MAPPING_EXISTS : ERROR_FILE_IO);
-    }
-    if (sk_flock(fd, LOCK_EX) != 0) {
-      perror("ERROR: could not lock persistent mapping");
-      exit(ERROR_LOCKING);
+    if (fd < 0) {
+      fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (fd == -1) {
+        // perror may change errno (glibc sets EINVAL when stderr is not a tty).
+        int open_errno = errno;
+        perror("ERROR: could not create persistent mapping");
+        exit(open_errno == EEXIST ? ERROR_MAPPING_EXISTS : ERROR_FILE_IO);
+      }
+      if (sk_flock(fd, LOCK_EX) != 0) {
+        perror("ERROR: could not lock persistent mapping");
+        exit(ERROR_LOCKING);
+      }
     }
     if (ftruncate(fd, (off_t)initial + 1) != 0) {
       perror("ERROR: could not size persistent mapping");
@@ -1895,6 +1899,60 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
     sk_reload_tx_open = 0;
     sk_vtable_arena_init_nofile();
   }
+}
+
+void sk_create_mapping(char* fileName, size_t icapacity) {
+  sk_create_mapping_with_fd(fileName, icapacity, -1);
+}
+
+void sk_load_mapping(char* fileName);
+
+static int sk_open_or_create_mapping(char* fileName, size_t icapacity) {
+  for (int attempt = 0; attempt < 64; attempt++) {
+    int fd = open(fileName, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd == -1) {
+      perror("ERROR: could not open or create persistent mapping");
+      exit(ERROR_FILE_IO);
+    }
+    if (sk_flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      off_t sz = lseek(fd, 0, SEEK_END);
+      if (sz == 0) {
+        sk_create_mapping_with_fd(fileName, icapacity, fd);
+        return 1;
+      }
+      if (sz < 0) {
+        perror("ERROR: could not stat persistent mapping");
+        close(fd);
+        exit(ERROR_FILE_IO);
+      }
+      close(fd);
+      sk_load_mapping(fileName);
+      return 0;
+    }
+    if (errno != EWOULDBLOCK) {
+      perror("ERROR: could not lock persistent mapping");
+      close(fd);
+      exit(ERROR_LOCKING);
+    }
+    if (sk_flock(fd, LOCK_SH) != 0) {
+      perror("ERROR: could not lock persistent mapping");
+      close(fd);
+      exit(ERROR_LOCKING);
+    }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    close(fd);
+    if (sz > 0) {
+      sk_load_mapping(fileName);
+      return 0;
+    }
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000;
+    nanosleep(&ts, NULL);
+  }
+  fprintf(stderr, "Error: timed out waiting for persistent mapping %s\n",
+          fileName);
+  exit(ERROR_LOCKING);
 }
 
 /*****************************************************************************/
@@ -2609,9 +2667,14 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   // cross-binary reload can update const_tab / *pconsts atomically before
   // committing the reload journal and downgrading to LOCK_SH.
   sk_defer_shared_lock_downgrade(1);
-  if (is_create) {
+  int did_create = 0;
+  if (is_create == 2) {
+    size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
+    did_create = sk_open_or_create_mapping((char*)fileName, cap);
+  } else if (is_create) {
     size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
     sk_create_mapping((char*)fileName, cap);
+    did_create = 1;
   } else {
     sk_load_mapping((char*)fileName);
   }
@@ -2634,7 +2697,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     (void)mprotect(old_blobs_base, old_blobs_kept, PROT_READ);
   }
 
-  sk_rebind_consts_for_persistent_heap(is_create);
+  sk_rebind_consts_for_persistent_heap(did_create);
   sk_finish_persistent_init();
 }
 
@@ -2645,14 +2708,14 @@ void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
     fprintf(stderr, "Error: persistent heap capacity must be non-negative\n");
     exit(ERROR_ARG_PARSE);
   }
-  if (capacity > 0 && !is_create) {
+  if (capacity > 0 && is_create == 0) {
     fprintf(stderr,
             "Error: persistent heap capacity is only valid when creating a "
             "new file\n");
     exit(ERROR_ARG_PARSE);
   }
   size_t cap = capacity > 0 ? (size_t)capacity : 0;
-  sk_open_persistent_heap(path_obj, is_create != 0, cap);
+  sk_open_persistent_heap(path_obj, (int)is_create, cap);
 }
 
 /*****************************************************************************/

@@ -702,21 +702,11 @@ mutable class Store<Handles: frozen> private {
         !gHasContext(),
         `Store::open with Durability::Persistent(${path}) must be called before any persistent SKStore.Context is initialized`,
       );
-      shouldCreate = createOpt match {
-      | Some(c) -> c
-      | None() -> !FileSystem.exists(path)
-      };
-      effectiveCapacity = if (shouldCreate || createOpt.isSome()) {
-        capacityOpt
-      } else {
-        // Auto-reopening an existing file: omit `capacity` so callers can pass
-        // the same `Persistent(path, None(), Some(cap))` on both initial
-        // creation and subsequent restarts.
-        None()
-      };
-      Runtime.openPersistentHeap(path){
-        create => shouldCreate,
-        capacity => effectiveCapacity,
+      createOpt match {
+      | Some(c) ->
+        Runtime.openPersistentHeap(path){create => c, capacity => capacityOpt}
+      | None() ->
+        Runtime.openOrCreatePersistentHeap(path){capacity => capacityOpt}
       }
     | _ -> void
     }
