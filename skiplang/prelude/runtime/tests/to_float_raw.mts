@@ -65,8 +65,8 @@ for (const str of [
   check(str, false);
 }
 
-// More than 17 significant digits: parsed by the host. The previous in-tree
-// atof returned 0 for negative ones and was a few ulps off for the others.
+// More than 17 significant digits: also parsed in Wasm by s2d without calling
+// the host fallback.
 for (const str of [
   "-123456789012345678",
   "-0.30000000000000000001",
@@ -76,7 +76,7 @@ for (const str of [
   "0.1000000000000000055511151231257827",
   `-1.${"7".repeat(200)}e-300`,
 ]) {
-  check(str, true);
+  check(str, false);
 }
 
 console.log("Wasm String.toFloat matches Number() on s2d and fallback inputs.");
