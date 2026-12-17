@@ -64,6 +64,15 @@ for (const str of [
   "1e0",
   "10e-1",
   "-0.0e0",
+  // Trailing zeros and large exponents handled directly by s2d_n.
+  "0.300000000000000000",
+  "100000000000000000000",
+  "1e10000",
+  "1e-10000",
+  "-1e99999999999999999999",
+  "-1e-99999999999999999999",
+  "0e99999999999999999999",
+  "-0e99999999999999999999",
 ]) {
   check(str);
 }
@@ -71,7 +80,19 @@ for (const str of [
 // Malformed inputs and non-positive lengths are rejected.
 assert.equal(parse(0), 1); // INPUT_TOO_SHORT
 assert.equal(parse(-1), 1); // INPUT_TOO_SHORT
-for (const bad of ["-", ".", "-.", "e5", "1e", "1E", "1e+", "1e-", "1.2.3"]) {
+for (const bad of [
+  "-",
+  ".",
+  "-.",
+  "e5",
+  "1e",
+  "1E",
+  "1e+",
+  "1e-",
+  "1.2.3",
+  "1\0",
+  "123456789012345678x",
+]) {
   assert.equal(s2d(bad).status, 3, `expected MALFORMED_INPUT for ${bad}`);
 }
 

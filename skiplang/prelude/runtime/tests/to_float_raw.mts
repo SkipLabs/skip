@@ -52,12 +52,20 @@ function check(str: string, expectFallback: boolean): void {
   assert.equal(fallbacks - before, expectFallback ? 1 : 0, `path for ${str}`);
 }
 
-// Up to 17 significant digits: parsed in Wasm by s2d.
-for (const str of ["-1.5", "0.3", "-0", "3.141592653589793", "-1e-7"]) {
+// Up to 17 significant digits (plus trailing zeros): parsed in Wasm by s2d.
+for (const str of [
+  "-1.5",
+  "0.3",
+  "-0",
+  "3.141592653589793",
+  "-1e-7",
+  "0.300000000000000000",
+  "100000000000000000000",
+]) {
   check(str, false);
 }
 
-// More digits than s2d supports: parsed by the host. The previous in-tree
+// More than 17 significant digits: parsed by the host. The previous in-tree
 // atof returned 0 for negative ones and was a few ulps off for the others.
 for (const str of [
   "-123456789012345678",
@@ -66,8 +74,6 @@ for (const str of [
   "2.718281828459045235360287",
   "123456789.123456789",
   "0.1000000000000000055511151231257827",
-  "0.300000000000000000",
-  "100000000000000000000",
   `-1.${"7".repeat(200)}e-300`,
 ]) {
   check(str, true);

@@ -88,19 +88,24 @@ static inline double int64Bits2Double(uint64_t bits) {
   return f;
 }
 
+// Cap explicit exponent magnitude well above INT_MAX so adding/subtracting
+// fractional or integer digit counts never overflows int64_t while preserving
+// exact overflow/underflow classification.
+#define RYU_MAX_EXPONENT 10000000000LL
+
 enum Status s2d_n(const char* buffer, const int len, double* result) {
   if (len <= 0) {
     return INPUT_TOO_SHORT;
   }
   int m10digits = 0;
-  int e10digits = 0;
   int dotIndex = len;
-  int eIndex = len;
   uint64_t m10 = 0;
-  int32_t e10 = 0;
+  int64_t m10Exp = 0;
+  int64_t explicitExp = 0;
   bool signedM = false;
   bool signedE = false;
   bool hasMantissaDigit = false;
+  bool truncatedNonZero = false;
   int i = 0;
   if (buffer[i] == '-') {
     signedM = true;
@@ -119,19 +124,34 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
       break;
     }
     hasMantissaDigit = true;
-    if (m10digits >= 17) {
-      return INPUT_TOO_LONG;
-    }
-    m10 = 10 * m10 + (uint64_t) (c - '0');
-    if (m10 != 0) {
+    uint32_t digit = (uint32_t) (c - '0');
+    if (m10 == 0) {
+      if (digit != 0) {
+        m10 = digit;
+        m10digits = 1;
+        if (dotIndex != len) {
+          m10Exp = -(int64_t) (i - dotIndex);
+        }
+      }
+    } else if (m10digits < 17) {
+      m10 = 10 * m10 + digit;
       m10digits++;
+      if (dotIndex != len) {
+        m10Exp--;
+      }
+    } else {
+      if (digit != 0) {
+        truncatedNonZero = true;
+      }
+      if (dotIndex == len) {
+        m10Exp++;
+      }
     }
   }
   if (!hasMantissaDigit) {
     return MALFORMED_INPUT;
   }
   if (i < len && ((buffer[i] == 'e') || (buffer[i] == 'E'))) {
-    eIndex = i;
     i++;
     if (i < len && ((buffer[i] == '-') || (buffer[i] == '+'))) {
       signedE = buffer[i] == '-';
@@ -145,13 +165,8 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
       if ((c < '0') || (c > '9')) {
         return MALFORMED_INPUT;
       }
-      if (e10digits > 3) {
-        // TODO: Be more lenient. Return +/-Infinity or +/-0 instead.
-        return INPUT_TOO_LONG;
-      }
-      e10 = 10 * e10 + (c - '0');
-      if (e10 != 0) {
-        e10digits++;
+      if (explicitExp < RYU_MAX_EXPONENT) {
+        explicitExp = 10 * explicitExp + (c - '0');
       }
     }
   }
@@ -159,33 +174,36 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
     return MALFORMED_INPUT;
   }
   if (signedE) {
-    e10 = -e10;
+    explicitExp = -explicitExp;
   }
-  e10 -= dotIndex < eIndex ? eIndex - dotIndex - 1 : 0;
   if (m10 == 0) {
     *result = signedM ? -0.0 : 0.0;
     return SUCCESS;
   }
+  int64_t e10_64 = m10Exp + explicitExp;
 
 #ifdef RYU_DEBUG
   printf("Input=%.*s\n", len, buffer);
   printf("m10digits = %d\n", m10digits);
-  printf("e10digits = %d\n", e10digits);
-  printf("m10 * 10^e10 = %" PRIu64 " * 10^%d\n", m10, e10);
+  printf("m10 * 10^e10 = %" PRIu64 " * 10^%" PRId64 "\n", m10, e10_64);
 #endif
 
-  if ((m10digits + e10 <= -324) || (m10 == 0)) {
+  if (m10digits + e10_64 <= -324) {
     // Number is less than 1e-324, which should be rounded down to 0; return +/-0.0.
     uint64_t ieee = ((uint64_t) signedM) << (DOUBLE_EXPONENT_BITS + DOUBLE_MANTISSA_BITS);
     *result = int64Bits2Double(ieee);
     return SUCCESS;
   }
-  if (m10digits + e10 >= 310) {
+  if (m10digits + e10_64 >= 310) {
     // Number is larger than 1e+309, which should be rounded to +/-Infinity.
     uint64_t ieee = (((uint64_t) signedM) << (DOUBLE_EXPONENT_BITS + DOUBLE_MANTISSA_BITS)) | (0x7ffull << DOUBLE_MANTISSA_BITS);
     *result = int64Bits2Double(ieee);
     return SUCCESS;
   }
+  if (truncatedNonZero) {
+    return INPUT_TOO_LONG;
+  }
+  int32_t e10 = (int32_t) e10_64;
 
   // Convert to binary float m2 * 2^e2, while retaining information about whether the conversion
   // was exact (trailingZeros).
