@@ -232,6 +232,8 @@ def test_package_steps_and_skargo_override() -> None:
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img
     )
+    assert semver["agents"]["resource_class"] == "x86-4x8gi"
+    assert semver["env"]["SKIP_CAPACITY"] == "3G"
     assert semver["depends_on"] == ["stage0"]
     assert gp.STAGE0_WORKSPACE_ARCHIVE in semver["command"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
@@ -241,6 +243,10 @@ def test_package_steps_and_skargo_override() -> None:
         "skiplang/cc", "cc", "build", candidate=False, image=img
     )
     assert cc["label"] == ":package: cc (build)"
+    assert cc["agents"]["resource_class"] == "x86-2x4gi"
+    assert cc["env"]["SKIP_CAPACITY"] == "2G"
+    assert cc["env"]["SKARGO_JOBS"] == "2"
+    assert cc["env"]["SKC_COMPILE_WORKERS"] == "2"
     assert "depends_on" not in cc
     assert "artifact_paths" not in cc
     assert "bin/ci_package.sh build skiplang/cc" in cc["command"]
