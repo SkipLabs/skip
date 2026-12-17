@@ -213,4 +213,63 @@ fun testRunForkedDetectsConcurrentMetadataOnlyCommit(): void {
   )
 }
 
+private class RemoveForkOnCommit(
+  forkName: String,
+) extends SKStore.FPostponable {
+  protected fun perform(_ctx: SKStore.Context): void {
+    SKStore.removeFork(this.forkName)
+  }
+}
+
+@test
+fun testRunWithGcStateReleasesLockWhenForkRemovedOnContinue(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  flagPath = `/tmp/skstore_gc_state_err_${Time.time_ns()}.flag`;
+  if (FileSystem.exists(flagPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", flagPath])
+  };
+  rawForkName = "gc_state_removed_fork";
+  if (SKStore.forkExists(rawForkName)) {
+    SKStore.removeFork(rawForkName)
+  };
+  SKStore.fork(rawForkName, None());
+  forkName = Some(rawForkName);
+  dirName = SKStore.DirName::create("/test_gc_state_removed_fork_dir/");
+  _ = SKStore.runWithGcIntern(
+    SKStore.Context::create{},
+    ctx ~> {
+      mctx = ctx.mclone();
+      _ = mctx.mkdir(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        dirName,
+        Array[],
+        false,
+        None(),
+        Some(RemoveForkOnCommit(rawForkName, mctx.getTick())),
+      );
+      mctx.update();
+      mctx.removeDir(dirName);
+      mctx.update();
+      (mctx.clone(), SKStore.CContinue())
+    },
+    false,
+    forkName,
+    _ ~> FileSystem.writeTextFile(flagPath, "err"),
+  );
+  sawError = FileSystem.exists(flagPath);
+  if (sawError) {
+    _ = System.subprocess(Array["rm", "-f", "--", flagPath])
+  };
+  T.expectTrue(sawError, "onError must run when fork vanishes");
+  // Verify gGlobalLock was cleanly released by acquiring it via runWithResult.
+  T.expectEq(
+    SKStore.runWithResult(_ctx ~> 42).fromSuccess(),
+    42,
+    "gGlobalLock must be released when fork vanishes in runWithGcStateIntern",
+  )
+}
+
 module end;

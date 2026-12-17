@@ -5804,6 +5804,15 @@ private fun runWithGcStateIntern<T: frozen>(
   state = initState;
   stateSaved = newObstack();
   loop {
+    if (!contexts.has(fork)) {
+      exn = KeyNotFound();
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      gGlobalUnlock();
+      gUnsafeFree(contexts);
+      onError(cexn);
+      return contexts
+    };
     context = contexts.get(fork);
     startTick = context.getTick();
     stepStart = if (profile) Time.time_ns() else 0;
@@ -5919,6 +5928,15 @@ private fun runWithGcStateIntern<T: frozen>(
     };
     if (profile) {
       print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
+    };
+    if (!contexts.has(fork)) {
+      exn = KeyNotFound();
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      gGlobalUnlock();
+      gUnsafeFree(contexts);
+      onError(cexn);
+      return contexts
     };
     !globals = contexts.get(fork).globals;
   }
