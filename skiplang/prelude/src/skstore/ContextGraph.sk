@@ -1500,6 +1500,10 @@ mutable class ContextGraph private {
         if (st.executed) {
           dirtyCommits.push((id, ctx));
           stateDir.writeArray(sysCtx, SID(id), Array[nextState])
+        } else if (
+          stateDir.unsafeMaybeGet(sysCtx, SID(id)) != Some(nextState)
+        ) {
+          stateDir.writeArray(sysCtx, SID(id), Array[nextState])
         };
         !processed = processed + 1;
         for (child in dependents[id]) {
