@@ -4839,7 +4839,7 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
 wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIMEOUT, AUTO_OFF, NOT_READY
     local n=$1 out=$2
     local attempts=0 wout wrc body cinfo settle_override=""
-    if [ "$(jq -r '.pushed // true' <<<"$out")" = "false" ]; then
+    if [ "$(jq -r 'if .pushed == false then "false" else "true" end' <<<"$out")" = "false" ]; then
         settle_override=0
     fi
     while :; do
