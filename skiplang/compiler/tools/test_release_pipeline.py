@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -35,11 +36,14 @@ untracked fun main(): void {
         self.source.write_text(self.SOURCE)
         self.iteration = 0
 
-    def compile(self, name, *flags, success=True):
+    def compile(self, name, *flags, success=True, extra_env=None):
         stamp = 946684800 + self.iteration
         os.utime(self.source, (stamp, stamp))
         self.iteration += 1
         binary = self.root / name
+        env = dict(os.environ, SKC_TIME_PHASES="1", SKSTORE_PROFILE="1")
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
             [
                 os.environ["SKC_FUNCTION_TEST_COMPILER"],
@@ -55,7 +59,7 @@ untracked fun main(): void {
             text=True,
             capture_output=True,
             timeout=180,
-            env=dict(os.environ, SKC_TIME_PHASES="1", SKSTORE_PROFILE="1"),
+            env=env,
         )
         if success:
             self.assertEqual(result.returncode, 0, result.stderr[-16000:])
@@ -98,6 +102,25 @@ untracked fun main(): void {
             + 1 : lines.index("---LINK_ARGS_END---")
         ]
         self.assertFalse(binary.exists())
+        subprocess.run(command, check=True, capture_output=True, timeout=180)
+        self.assertEqual(subprocess.check_output([binary]), b"23")
+
+    def test_compile_workers_bounds_lld_threads_and_thinlto(self):
+        if sys.platform == "darwin":
+            self.skipTest("ELF ld.lld thread/ThinLTO flags are Linux-only")
+        binary, result = self.compile(
+            "workers-plan",
+            "--one-shot",
+            "--no-link",
+            extra_env={"SKC_COMPILE_WORKERS": "4"},
+        )
+        lines = result.stdout.splitlines()
+        command = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        self.assertIn("-Wl,--threads=4", command)
+        self.assertIn("-Wl,--thinlto-jobs=4", command)
         subprocess.run(command, check=True, capture_output=True, timeout=180)
         self.assertEqual(subprocess.check_output([binary]), b"23")
 
