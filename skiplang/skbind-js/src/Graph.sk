@@ -64,15 +64,50 @@ private fun mapAbiTypeToTs(ty: Skbind.AbiType): String {
   }
 }
 
+private const kReservedTsTypeNames: UnorderedSet<String> = UnorderedSet[
+  "OpaqueHandle",
+  "FromBinding",
+  "ToBinding",
+  "Promise",
+];
+
+private fun validateTsTparams(
+  tparams: Array<String>,
+  what: String,
+): Array<String> {
+  seen = mutable UnorderedSet<String>[];
+  sanitized = mutable Vector<String>[];
+  for (tp in tparams) {
+    if (tp.isEmpty()) {
+      throw Skbind.AbiParseError(`Empty type parameter name in ${what}`)
+    };
+    ident = Skbind.sanitizeIdent(tp);
+    if (kReservedTsTypeNames.contains(ident)) {
+      throw Skbind.AbiParseError(
+        `Type parameter '${tp}' in ${what} collides with reserved TypeScript name '${ident}'`,
+      )
+    };
+    if (seen.contains(ident)) {
+      throw Skbind.AbiParseError(
+        `Duplicate sanitized type parameter '${ident}' in ${what}`,
+      )
+    };
+    seen.insert(ident);
+    sanitized.push(ident)
+  };
+  sanitized.toArray()
+}
+
 private fun paramName(p: Skbind.AbiParam, index: Int): String {
   if (p.name.isEmpty()) `arg${index}` else Skbind.sanitizeIdent(p.name)
 }
 
 private fun renderTsMethodSig(f: Skbind.AbiFunction, isExport: Bool): String {
-  tparams = if (f.tparams.isEmpty()) {
+  sanitizedTparams = validateTsTparams(f.tparams, `function '${f.symbol}'`);
+  tparams = if (sanitizedTparams.isEmpty()) {
     ""
   } else {
-    `<${f.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+    `<${sanitizedTparams.join(", ")}>`
   };
   params = f.params
     .mapWithIndex((i, p) -> `${paramName(p, i)}: ${mapAbiTypeToTs(p.type)}`)
@@ -92,15 +127,30 @@ private fun renderTsTypeDef(
   t: Skbind.AbiTypeDef,
 ): String {
   tsName = Skbind.sanitizeIdent(t.name);
-  tparams = if (t.tparams.isEmpty()) {
+  if (kReservedTsTypeNames.contains(tsName)) {
+    throw Skbind.AbiParseError(
+      `Type '${
+        t.name
+      }' collides with reserved generated TypeScript name '${tsName}'`,
+    )
+  };
+  sanitizedTparams = validateTsTparams(t.tparams, `type '${t.name}'`);
+  tparams = if (sanitizedTparams.isEmpty()) {
     ""
   } else {
-    `<${t.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+    `<${sanitizedTparams.join(", ")}>`
   };
   if (t.kind == "base" && !t.variants.isEmpty()) {
     union = t.variants
       .map(v -> {
         vIdent = Skbind.sanitizeIdent(v);
+        if (kReservedTsTypeNames.contains(vIdent)) {
+          throw Skbind.AbiParseError(
+            `Variant '${v}' of type '${
+              t.name
+            }' collides with reserved generated TypeScript name '${vIdent}'`,
+          )
+        };
         typesDir.maybeGet(context, SKStore.SID(v)) match {
         | Some(vDef) if (!vDef.tparams.isEmpty()) ->
           if (vDef.tparams.size() == t.tparams.size()) {

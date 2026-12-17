@@ -727,6 +727,22 @@ private fun parseAbiTypeDef(name: String, v: JSON.Value): AbiTypeDef {
   )
 }
 
+private fun checkUniqueTparams(tparams: Array<String>, what: String): void {
+  seenTparams = mutable UnorderedSet<String>[];
+  for (tp in tparams) {
+    if (tp.isEmpty()) {
+      throw AbiParseError(`Empty type parameter name in ${what}`)
+    };
+    tpIdent = sanitizeIdent(tp);
+    if (seenTparams.contains(tpIdent)) {
+      throw AbiParseError(
+        `Duplicate sanitized type parameter '${tpIdent}' in ${what}`,
+      )
+    };
+    seenTparams.insert(tpIdent)
+  }
+}
+
 private fun checkUniqueFunctions(
   fns: Array<AbiFunction>,
   section: String,
@@ -751,6 +767,7 @@ private fun checkUniqueFunctions(
     };
     seenIdents.insert(ident);
     globalIdents.insert(ident);
+    checkUniqueTparams(f.tparams, `function '${f.symbol}'`);
     seenParams = mutable UnorderedSet<String>[];
     for (i => p in f.params) {
       pIdent = if (p.name.isEmpty()) `arg${i}` else sanitizeIdent(p.name);
@@ -814,6 +831,7 @@ fun parseAbiJson(raw: String): AbiDocument {
     };
     seenTypeIdents.insert(ident);
     td = parseAbiTypeDef(name, defVal);
+    checkUniqueTparams(td.tparams, `type '${name}'`);
     seenFields = mutable UnorderedSet<String>[];
     for (f in td.fields) {
       fIdent = sanitizeIdent(f.name);
