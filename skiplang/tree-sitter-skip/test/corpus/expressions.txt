@@ -385,3 +385,33 @@ fun check(x: Any, p: Any): Bool {
                 (class_pattern
                   type: (qualified_type_name
                     (type_identifier)))))))))))
+
+================================================================================
+Template literal starting with comment slashes before substitution
+================================================================================
+
+fun render(x: String): String {
+  `// Source: ${x}`
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (literal
+          (template_literal
+            (template_content)
+            (template_substitution
+              (expression_sequence
+                (identifier)))))))))

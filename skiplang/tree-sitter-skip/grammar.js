@@ -1235,12 +1235,14 @@ export default grammar({
             $.template_substitution,
           ),
         ),
-        "`",
+        token.immediate("`"),
       ),
 
-    template_content: ($) => token.immediate(prec(1, /([^`\\$]|\$[^{])+/)),
+    template_content: ($) =>
+      choice(token.immediate(prec(1, /[^`\\$]+/)), token.immediate("$")),
 
-    template_substitution: ($) => seq("${", $.expression_sequence, "}"),
+    template_substitution: ($) =>
+      seq(token.immediate("${"), $.expression_sequence, "}"),
 
     escape_sequence: ($) =>
       token.immediate(
