@@ -5589,4 +5589,59 @@ fun testContextGraphClonePolicyRejectsNegativeRebaseThreshold(): void {
   T.expectTrue(rejected)
 }
 
+@test
+fun testContextGraphNoOpInputDoesNotIncrementEditCount(): void {
+  inDir = SKStore.DirName::create("/cg_noop_edit_in/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  g = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  g.addStageFun{
+    id => "primary",
+    build => (gc, _) ~> {
+      _ = gc.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(42))],
+      )
+    },
+    peerGroup => Some(
+      SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+    ),
+  };
+  g.addStageFun{
+    id => "peer",
+    build => (gc, _) ~> {
+      _ = gc.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(42))],
+      )
+    },
+    peerGroup => Some(
+      SKStore.PeerCloneGroup{group => "fe", rebaseAfterCommonEdits => 2},
+    ),
+  };
+  _ = g.run{};
+
+  // Repeated no-op input writers (writing the identical value / touching a
+  // transient global) must NOT advance tick or increment `editCount` to hit
+  // `rebaseAfterCommonEdits => 2`.
+  for (_ in Range(0, 5)) {
+    _ = g.run{
+      targets => Some(Array["primary"]),
+      inputs => Map[
+        "primary" => tx ~> {
+          ctx = tx.unsafeContext();
+          ctx.setGlobal("TRANSIENT", SKStore.IntFile(1));
+          ctx.removeGlobal("TRANSIENT");
+          inHdl.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(42)])
+        },
+      ],
+    }
+  };
+  rPeer = g.run{targets => Some(Array["peer"])};
+  T.expectFalse(rPeer.stage("peer").rebased)
+}
+
 module end;

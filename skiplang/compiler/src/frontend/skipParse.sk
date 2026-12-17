@@ -147,20 +147,35 @@ fun updatePackageFiles(
   | None() -> (pkg.srcs.map(s -> (pkg.base_dir, s.i0)), Array[])
   };
   for ((pkg_base_dir, src_path) in modified_files) {
-    fileDir.writeArray(
-      context,
-      InputSource(name, make_input_source_path(pkg_base_dir, src_path)),
-      Array[SKStore.StringFile(get_file_contents(src_path))],
-    )
+    inputSrc = InputSource(
+      name,
+      make_input_source_path(pkg_base_dir, src_path),
+    );
+    text = get_file_contents(src_path);
+    if (
+      fileDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) != Some(text)
+    ) {
+      fileDir.writeArray(context, inputSrc, Array[SKStore.StringFile(text)])
+    }
   };
   for ((pkg_base_dir, src_path) in removed_files) {
-    fileDir.writeArray(
-      context,
-      InputSource(name, make_input_source_path(pkg_base_dir, src_path)),
-      Array[SKStore.StringFile("")],
-    )
+    inputSrc = InputSource(
+      name,
+      make_input_source_path(pkg_base_dir, src_path),
+    );
+    if (
+      fileDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) != Some("")
+    ) {
+      fileDir.writeArray(context, inputSrc, Array[SKStore.StringFile("")])
+    }
   };
-  packageDir.writeArray(context, InputPackageName(name), Array[pkg])
+  pkgUnchanged = oldPkgOpt match {
+  | Some(oldPkg) -> oldPkg.base_dir == pkg.base_dir && oldPkg.srcs == pkg.srcs
+  | None() -> false
+  };
+  if (!pkgUnchanged) {
+    packageDir.writeArray(context, InputPackageName(name), Array[pkg])
+  }
 }
 
 fun writeFiles(
@@ -198,24 +213,28 @@ fun writeFiles(
       },
       make_input_source_path,
     );
-    envEntries = mutable Vector<(String, String)>[];
-    hasSrcHash = false;
-    hasGitHash = false;
-    for ((k, v) in Environ.vars()) {
-      if (k == "SKC_SRC_HASH") {
-        if (v.isEmpty()) continue;
-        !hasSrcHash = true
+    if (!file_names.isEmpty() || lib_name_opt.isSome()) {
+      envEntries = mutable Vector<(String, String)>[];
+      hasSrcHash = false;
+      hasGitHash = false;
+      for ((k, v) in Environ.vars()) {
+        if (k == "SKC_SRC_HASH") {
+          if (v.isEmpty()) continue;
+          !hasSrcHash = true
+        };
+        if (k == "GIT_COMMIT_HASH") {
+          if (v.isEmpty()) continue;
+          !hasGitHash = true
+        };
+        envEntries.push((k, v))
       };
-      if (k == "GIT_COMMIT_HASH") {
-        if (v.isEmpty()) continue;
-        !hasGitHash = true
-      };
-      envEntries.push((k, v))
-    };
-    if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
-    if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
-    envEntries.push(("SKC_VERSION", kSkcVersion));
-    updatePackageEnv(context, lib_name_opt, envEntries.toArray());
+      if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
+      if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
+      envEntries.push(("SKC_VERSION", kSkcVersion));
+      updatePackageEnv(context, lib_name_opt, envEntries.toArray())
+    } else {
+      updatePackageEnv(context, None(), Array[])
+    }
   };
 
   // For each (transitive) dependency, invalidate files that were
@@ -442,11 +461,10 @@ fun updatePackageEnv(
   );
   seenEnvKeys = SortedSet[];
   for ((key, value) in env) {
-    envDir.writeArray(
-      context,
-      SKStore.SID(key),
-      Array[SKStore.StringFile(value)],
-    );
+    sid = SKStore.SID(key);
+    if (envDir.unsafeMaybeGet(context, sid).map(f -> f.value) != Some(value)) {
+      envDir.writeArray(context, sid, Array[SKStore.StringFile(value)])
+    };
     !seenEnvKeys = seenEnvKeys.set(key);
   };
   for (key in previousEnvKeys.difference(seenEnvKeys)) {

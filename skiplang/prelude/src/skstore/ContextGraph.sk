@@ -1145,6 +1145,14 @@ private fun executeStageTask(
 
     runStageUpdate(spec, ctx);
     committed = ctx.clone();
+    hasRealEdit = !committed
+      .getDirsChangesAfter(existingSnap.getTick())
+      .isEmpty();
+    nextEditCount = if (hasRealEdit) {
+      inv.editCount + 1
+    } else {
+      inv.editCount
+    };
     nextState = SysStageStateFile(
       spec.deps,
       curDepGens,
@@ -1153,7 +1161,7 @@ private fun executeStageTask(
       committed.getTick(),
       task.commitId,
       spec.clonePolicy,
-      inv.editCount + 1,
+      nextEditCount,
       inv.sourceEditCount,
       inv.sourceLineageGen,
     );
