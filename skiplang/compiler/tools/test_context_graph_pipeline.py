@@ -811,6 +811,44 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         self.assertFalse(fe8["rebased"])
         self.assertIn("ignoring invalid SKC_REBASE_AFTER", r8.stderr)
 
+    def test_state_db_rejects_unsupported_llvm_units(self):
+        ir_file = self.write(
+            "helper.ll",
+            "define i64 @cg_llvm_magic() {\n  ret i64 7\n}\n",
+        )
+        src = self.write(
+            "llvm_app.sk",
+            '@cpp_extern("cg_llvm_magic")\n@no_alloc\n'
+            "native fun cgLlvmMagic(): Int;\n"
+            "fun main(): void { print_string(`${cgLlvmMagic()}`) }\n",
+        )
+        plan = self.write(
+            "plan_llvm.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(src))}]
+
+[[llvm]]
+module = "app"
+name = "helper"
+sources = [{json.dumps(str(ir_file))}]
+""",
+        )
+        out_bin = self.root / "target" / "llvm_app"
+        bad = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                "-o",
+                str(out_bin),
+            ],
+            expect_ok=False,
+        )
+        self.assertIn("does not yet support [[llvm]] units", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

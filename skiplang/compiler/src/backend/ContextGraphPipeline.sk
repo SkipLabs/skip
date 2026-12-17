@@ -140,7 +140,10 @@ private fun frontendStageId(config: Config.Config): String {
   }
 }
 
-private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
+private fun resolveDeclPlan(
+  config: Config.Config,
+  stateDbOpt: ?String,
+): ?DeclPlanContext {
   hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
   if (!hasDeclBuild) return None();
   if (
@@ -152,9 +155,12 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
     }
   };
   try {
-    objDir = `${config.output}.declbuild/${config.target}/${profileTag(
-      config,
-    )}`;
+    objBase = if (config.check && config.output == "a.out") {
+      stateDbOpt.default(config.output)
+    } else {
+      config.output
+    };
+    objDir = `${objBase}.declbuild/${config.target}/${profileTag(config)}`;
     opts = BuildDriver.makeBuildOptions(config, objDir);
     plan = config.buildPlan match {
     | Some(planPath) -> BuildPlan.parseFile(planPath)
@@ -173,6 +179,11 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
       }
     };
     prepared = BuildRunner.preparePlan(plan, opts);
+    if (!plan.llvmUnits.isEmpty()) {
+      throw SkipError.CompileFailureException{
+        message => "--state-db does not yet support [[llvm]] units; use --init/--data or --one-shot\n",
+      }
+    };
     hasExtern = !plan.externSteps.isEmpty();
     hasC = !plan.cUnits.isEmpty();
     hasRes =
@@ -462,7 +473,7 @@ private fun runInner(
   useExistingPersistentHeap: Bool,
 ): void {
   ReactivePipeline.checkSupported(config);
-  declOpt = resolveDeclPlan(config);
+  declOpt = resolveDeclPlan(config, stateDbOpt);
 
   durability = stateDbOpt match {
   | Some(path) ->
@@ -1024,12 +1035,13 @@ private fun runInner(
       })
     });
 
-  // When `--emit-abi` is requested alongside a backend/link build, drain and
-  // validate the frontend + ABI BEFORE running backend/link so ABI errors
-  // never leave a newly written binary or manifest behind (matching Pipeline.sk).
+  // When `--emit-abi` is requested alongside backend/link or C/resource
+  // stages, drain and validate the frontend + ABI BEFORE running downstream
+  // stages so ABI errors never leave newly compiled C/resource objects,
+  // binaries, or manifests behind (matching Pipeline.sk).
   (renderedAbiOpt, runResult) = if (
     config.emitAbiPath.isSome() &&
-    needBackend
+    (needBackend || targets.size() > 1)
   ) {
     feOnlyInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
     for (k => v in activeInputs) {

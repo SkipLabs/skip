@@ -167,7 +167,7 @@ files = ["res/greeting.bin"]
   run_build();
   run_app("new=100:BYE");
 
-  // 5. Declarative `skargo check` succeeds.
+  // 5. Declarative `skargo check` succeeds and keeps declbuild outputs inside target/.
   chk = System.popen{
     args => Array[skargo, "check"],
     env => Map["SKARGO_BIN" => "skargo"],
@@ -176,6 +176,10 @@ files = ["res/greeting.bin"]
   T.expectTrue(
     chk.success(),
     `skargo check failed:\n${chk.stdout}\n${chk.stderr}`,
+  );
+  T.expectFalse(
+    FileSystem.exists(Path.join(app_dir, "a.out.declbuild")),
+    "skargo check must not create a.out.declbuild in the package root",
   );
 
   // 5b. When active `skc` supports `--state-db`, `dev` + `--release` + `check`
@@ -481,6 +485,67 @@ opt-flags = ["-O2"]
   run_build();
   run_app("leg:42");
 
+  _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+}
+
+@test
+fun test_declarative_plan_pure_llvm_unit(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map[],
+  }.fromSuccess();
+  if (!help.success() || !help.stdout.contains("--plan")) {
+    return void
+  };
+  skargo = Environ.args().next().fromSome();
+  tmp = `/tmp/skargo_decl_pure_llvm_${Time.time_ns()}`;
+  app_dir = Path.join(tmp, "app");
+  _ = System.subprocess(
+    Array["mkdir", "-p", Path.join(app_dir, "src"), Path.join(app_dir, "ir")],
+  );
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]
+name = "llvmpure"
+version = "0.1.0"
+
+[[bin]]
+name = "llvmpure"
+main = "main"
+
+[build]
+
+[[build.llvm]]
+name = "irhelper"
+sources = ["ir/*.ll"]
+opt-flags = ["-O2"]
+`,
+  );
+  ir_path = Path.join(app_dir, "ir/helper.ll");
+  write_file(
+    ir_path,
+    "define i64 @decl_pure_llvm_magic() {\n  ret i64 77\n}\n",
+  );
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "@cpp_extern(\"decl_pure_llvm_magic\")\n@no_alloc\nnative fun declPureLlvmMagic(): Int;\n" +
+      "fun main(): void { print_string(`${declPureLlvmMagic()}`) }\n",
+  );
+  p = System.popen{
+    args => Array[skargo, "build"],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(app_dir),
+  }.fromSuccess();
+  T.expectTrue(
+    p.success(),
+    `pure declarative [[build.llvm]] build failed:\n${p.stdout}\n${p.stderr}`,
+  );
+  run = System.popen{
+    args => Array[Path.join(app_dir, "target/host/dev/llvmpure")],
+    env => Map["SKARGO_BIN" => "llvmpure"],
+  }.fromSuccess();
+  T.expectTrue(run.success(), run.stderr);
+  T.expectEq(run.stdout.trim(), "77");
   _ = System.subprocess(Array["rm", "-rf", "--", tmp])
 }
 
