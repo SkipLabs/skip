@@ -120,7 +120,7 @@ class PostsResource implements Resource<PostsResourceInputs> {
     else this.limit = params.limit;
     if (params.session_id === undefined)
       throw new Error("Missing required session_id.");
-    else this.session_id = params.session_id as string;
+    else this.session_id = params.session_id;
   }
 
   instantiate(
@@ -165,7 +165,7 @@ class SessionsResource implements Resource<SessionsResourceInputs> {
     const params = jsonParams as PostsResourceParams;
     if (params.session_id === undefined)
       throw new Error("Missing required session_id.");
-    else this.session_id = params.session_id as string;
+    else this.session_id = params.session_id;
   }
 
   instantiate(

@@ -2,7 +2,7 @@ FROM python:3.10.16-bookworm
 WORKDIR /app
 COPY requirements.txt requirements.txt
 RUN pip install -r requirements.txt
-RUN pip install uwsgi
+RUN CPUCOUNT=1 pip install uwsgi
 RUN adduser --system --no-create-home uwsgi
 USER uwsgi
 COPY . .
