@@ -230,6 +230,15 @@ base class DMap<K: Orderable, +V> {
     | GT() -> right.maybeGet(k)
     }
 
+  fun maybeGetTick(k: K): ?Tick
+  | Nil() -> None()
+  | Node{tick, key, left, right} ->
+    k.compare(key) match {
+    | LT() -> left.maybeGetTick(k)
+    | EQ() -> Some(tick.current)
+    | GT() -> right.maybeGetTick(k)
+    }
+
   fun get(k: K): V {
     this.maybeGet(k).fromSome()
   }
