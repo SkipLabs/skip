@@ -136,6 +136,8 @@ export function checkOrCloneParam<T>(value: T): T {
  * @param value - The object to deep-freeze.
  * @returns The same object that was passed in.
  */
+export function deepFreeze<T extends object>(value: T): T & Managed;
+export function deepFreeze<T>(value: T): T & DepSafe;
 export function deepFreeze<T>(value: T): T & DepSafe {
   if (
     typeof value == "boolean" ||

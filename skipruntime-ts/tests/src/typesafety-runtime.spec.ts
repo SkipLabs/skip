@@ -5,6 +5,7 @@ import {
   InputDefinition,
   ServiceDefinition,
   ToBinding,
+  deepFreeze,
   type AbstractEagerCollection,
   type AbstractLazyCollection,
   type Context,
@@ -15,6 +16,7 @@ import {
   type JSONMapper,
   type LazyCollection,
   type LazyCompute,
+  type Managed,
   type Mapper,
   type Reducer,
   type Resource,
@@ -308,6 +310,34 @@ describe("JS runtime semantics of type-level encodings", () => {
         }) as unknown as Pointer<Internal.CJObject>,
       );
       expect(collName).toEqual("names_eager_1");
+    });
+  });
+
+  describe("deepFreeze object overload", () => {
+    it("returns T & Managed for objects so they spread without casts while primitives stay DepSafe", () => {
+      const frozen = deepFreeze({ a: 1, b: "hello" });
+      // Assignable to both Managed and DepSafe, and directly spreadable without a cast.
+      const asManaged: Managed = frozen;
+      const asDepSafe: DepSafe = asManaged;
+      expect(asDepSafe).toEqual(frozen);
+
+      // Destructuring works without a cast.
+      const { a, b } = frozen;
+      expect([a, b]).toEqual([1, "hello"]);
+
+      // Spreading works in TypeScript without a cast (drops Managed at both
+      // type and runtime level).
+      // eslint-disable-next-line @typescript-eslint/no-misused-spread
+      const copy = { ...frozen, b: "world" };
+      expect(copy).toEqual({ a: 1, b: "world" });
+      expect(Object.isFrozen(frozen)).toEqual(true);
+      expect(Object.isFrozen(copy)).toEqual(false);
+
+      // Primitives still return T & DepSafe cleanly.
+      const n: number & DepSafe = deepFreeze(42);
+      const s: string & DepSafe = deepFreeze("ok");
+      expect(n).toEqual(42);
+      expect(s).toEqual("ok");
     });
   });
 });
