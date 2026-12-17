@@ -153,6 +153,7 @@ class StageSpec{
   clonePolicy: ?ClonePolicy = None(),
   peerGroup: ?PeerCloneGroup = None(),
   postUpdate: ?(mutable Context ~> void) = None(),
+  wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
 }
 
 class StageRunStats{
@@ -828,6 +829,19 @@ private fun recordCloneLocalOverrides(
   addedAny
 }
 
+private fun runStageUpdate(spec: StageSpec, ctx: mutable Context): void {
+  spec.wrapUpdate match {
+  | Some(wrap) ->
+    wrap(ctx, () -> {
+      ctx.update();
+      spec.postUpdate.each(fn -> fn(ctx))
+    })
+  | None() ->
+    ctx.update();
+    spec.postUpdate.each(fn -> fn(ctx))
+  }
+}
+
 private fun executeStageTask(
   task: StageWaveTask,
 ): (Context, StageRunStats, SysStageStateFile, Array<() ~> void>) {
@@ -873,8 +887,7 @@ private fun executeStageTask(
       tx.drainOnCommit()
     | None() -> Array[]
     };
-    ctx.update();
-    spec.postUpdate.each(fn -> fn(ctx));
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
     isRebase = task.existingOpt.isSome();
     nextState = SysStageStateFile(
@@ -924,8 +937,7 @@ private fun executeStageTask(
       tx.drainOnCommit()
     | None() -> Array[]
     };
-    ctx.update();
-    spec.postUpdate.each(fn -> fn(ctx));
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
     nextState = SysStageStateFile(
       spec.deps,
@@ -1131,8 +1143,7 @@ private fun executeStageTask(
       )
     };
 
-    ctx.update();
-    spec.postUpdate.each(fn -> fn(ctx));
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
     nextState = SysStageStateFile(
       spec.deps,
@@ -1335,6 +1346,7 @@ mutable class ContextGraph private {
     profile: Profile = Balanced(),
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.registerStage(
       StageSpec{
@@ -1345,6 +1357,7 @@ mutable class ContextGraph private {
         clonePolicy => None(),
         peerGroup,
         postUpdate,
+        wrapUpdate,
       },
     )
   }
@@ -1356,6 +1369,7 @@ mutable class ContextGraph private {
     profile: Profile = Balanced(),
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.addStage{
       id,
@@ -1364,6 +1378,7 @@ mutable class ContextGraph private {
       profile,
       peerGroup,
       postUpdate,
+      wrapUpdate,
     }
   }
 
@@ -1376,6 +1391,7 @@ mutable class ContextGraph private {
     deps: Array<StageMountDep> = Array[],
     profile: Profile = Balanced(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.registerStage(
       StageSpec{
@@ -1385,6 +1401,7 @@ mutable class ContextGraph private {
         profile,
         clonePolicy => Some(clonePolicy),
         postUpdate,
+        wrapUpdate,
       },
     )
   }

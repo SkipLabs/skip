@@ -678,6 +678,7 @@ private fun runInner(
     profile,
     peerGroup => fePeerGroup,
     postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+    wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
   };
   if (fePeerGroup.isSome() && parseForceRebaseEnv()) {
     graph.forceRebase(feId)
@@ -839,6 +840,7 @@ private fun runInner(
       deps => beDepsVec.toArray(),
       profile,
       postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+      wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
     };
     activeInputs.set(beId, tx ~> {
       ctx = tx.unsafeContext();

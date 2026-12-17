@@ -5245,7 +5245,6 @@ fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
   }
 }
 
-
 @test
 fun testContextGraphCloneAutoRebasePreservesLocalInputs(): void {
   inDir = SKStore.DirName::create("/cg_clone_rebase_in/");
@@ -5335,7 +5334,6 @@ fun testContextGraphCloneAutoRebasePreservesLocalInputs(): void {
   )
 }
 
-
 @test
 fun testContextGraphReadManyPinnedMultiStage(): void {
   if (!SKStore.gHasContext()) {
@@ -5390,5 +5388,62 @@ fun testContextGraphReadManyPinnedMultiStage(): void {
   }
 }
 
+private class WrapTestBoom(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@test
+fun testContextGraphWrapUpdateInterceptsLiveContextErrors(): void {
+  inDir = SKStore.DirName::create("/cg_wrap_in/");
+  outDir = SKStore.DirName::create("/cg_wrap_out/");
+  inHdl = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    inDir,
+  );
+  g = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  g.addStageFun{
+    id => "fe",
+    build => (gc, _) ~> {
+      src = gc.input(SKStore.SID::keyType, SKStore.StringFile::type, inDir);
+      _ = gc.map(
+        src,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        outDir,
+        (_, _, k, vs) ~> {
+          if (vs.first.value == "boom") {
+            throw WrapTestBoom(`raw:${k.value}`)
+          }
+        },
+      )
+    },
+    wrapUpdate => Some((ctx, f) ~> {
+      try {
+        f()
+      } catch {
+      | WrapTestBoom(msg) ->
+        snippet = inHdl.unsafeGet(ctx, SKStore.SID("src.sk")).value;
+        throw WrapTestBoom(`rendered:${msg}:${snippet}`)
+      | exn -> throw exn
+      }
+    }),
+  };
+  caught = try {
+    _ = g.run{
+      inputs => Map[
+        "fe" => tx ~>
+          tx.set(inHdl, SKStore.SID("src.sk"), SKStore.StringFile("boom")),
+      ],
+    };
+    ""
+  } catch {
+  | WrapTestBoom(m) -> m
+  | exn -> throw exn
+  };
+  T.expectEq(caught, "rendered:raw:src.sk:boom")
+}
 
 module end;
