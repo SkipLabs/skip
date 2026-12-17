@@ -415,3 +415,85 @@ fun render(x: String): String {
             (template_substitution
               (expression_sequence
                 (identifier)))))))))
+
+==================
+Yield expressions
+==================
+
+fun gen(xs: Array<Int>): mutable Iterator<Int> {
+  yield 1;
+  yield* xs;
+  yield break
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)
+            type_arguments: (type_arguments
+              (qualified_type_name
+                (type_identifier)))))))
+    return_type: (mutable_type
+      (qualified_type_name
+        (type_identifier)
+        type_arguments: (type_arguments
+          (qualified_type_name
+            (type_identifier)))))
+    body: (block
+      (expression_sequence
+        (yield_expression
+          (literal
+            (integer_literal)))
+        (yield_expression
+          (identifier))
+        (yield_expression)))))
+
+========================================
+Template literals with comment prefixes
+========================================
+
+fun commentTemplates(x: String): (String, String) {
+  (`// target: ${x} $5`, `/* block */ ${x}`)
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (tuple_type
+      (qualified_type_name
+        (type_identifier))
+      (qualified_type_name
+        (type_identifier)))
+    body: (block
+      (expression_sequence
+        (tuple_expression
+          (literal
+            (template_literal
+              (template_content)
+              (template_substitution
+                (expression_sequence
+                  (identifier)))
+              (template_content)
+              (template_content)
+              (template_content)))
+          (literal
+            (template_literal
+              (template_content)
+              (template_substitution
+                (expression_sequence
+                  (identifier))))))))))
