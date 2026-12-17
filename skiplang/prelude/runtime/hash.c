@@ -252,20 +252,28 @@ static inline void sk_hash128_chunk(sk_stack_t* st, sk_hash128_t* h,
   }
 }
 
+static inline sk_hash128_t sk_hash_imm_128(uintptr_t u) {
+  sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
+  sk_hash128_mix_u64(&h, (uint64_t)u);
+  return h;
+}
+
+static inline sk_hash128_t sk_hash_string_128(char* obj) {
+  size_t size = get_sk_string(obj)->size;
+  sk_hash128_t h;
+  h.lo = sk_rapidhash_bytes(obj, size, SK_HASH_SEED);
+  h.hi = sk_rapidhash_bytes(obj, size, SK_HASH_SEED ^ sk_rapid_secret[2]);
+  return h;
+}
+
 static sk_hash128_t sk_hash_obj_128(sk_stack_t* st, char* obj) {
   uintptr_t u = (uintptr_t)obj;
   if (sk_is_tagged_int(obj) || u < 64 || u >= (uintptr_t)-64) {
-    sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
-    sk_hash128_mix_u64(&h, (uint64_t)u);
-    return h;
+    return sk_hash_imm_128(u);
   }
 
   if (SKIP_is_string(obj)) {
-    size_t size = get_sk_string(obj)->size;
-    sk_hash128_t h;
-    h.lo = sk_rapidhash_bytes(obj, size, SK_HASH_SEED);
-    h.hi = sk_rapidhash_bytes(obj, size, SK_HASH_SEED ^ sk_rapid_secret[2]);
-    return h;
+    return sk_hash_string_128(obj);
   }
 
   sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
@@ -324,9 +332,12 @@ SkipUInt128 SKIP_hash128(void* obj) {
   char* root = (char*)obj;
 
   uintptr_t ru = (uintptr_t)root;
-  if (sk_is_tagged_int(root) || ru < 64 || ru >= (uintptr_t)-64 ||
-      SKIP_is_string(root)) {
-    sk_hash128_t obj_hash = sk_hash_obj_128(NULL, root);
+  if (sk_is_tagged_int(root) || ru < 64 || ru >= (uintptr_t)-64) {
+    sk_hash128_t obj_hash = sk_hash_imm_128(ru);
+    sk_hash128_mix_u64(&h, obj_hash.lo);
+    sk_hash128_mix_u64(&h, obj_hash.hi);
+  } else if (SKIP_is_string(root)) {
+    sk_hash128_t obj_hash = sk_hash_string_128(root);
     sk_hash128_mix_u64(&h, obj_hash.lo);
     sk_hash128_mix_u64(&h, obj_hash.hi);
   } else {
