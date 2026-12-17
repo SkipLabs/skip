@@ -565,16 +565,18 @@ export type SharedCollections = {
  * Map a record of `InputDefinition`s to the corresponding record of
  * `EagerCollection`s passed to `SkipService.createGraph`.
  */
-// INVARIANT: The fallback branch must be `AbstractEagerCollection` (never
-// `never`), so unknown or erased `AbstractInputDefinition` values do not
-// unsafely fabricate `never` inside `createGraph`.
+// INVARIANT: Guard `[Defs[K]] extends [never]` so `Record<string, never>`
+// preserves `never` instead of vacuously matching `InputDefinition` and
+// fabricating `EagerCollection<Json, Json>`; the non-`never` fallback branch
+// must stay `AbstractEagerCollection` (never `never`), so unknown or erased
+// `AbstractInputDefinition` values do not unsafely fabricate `never` inside
+// `createGraph`.
 export type InputCollections<Defs> = {
-  readonly [K in keyof Defs]: Defs[K] extends InputDefinition<
-    infer Key,
-    infer Val
-  >
-    ? EagerCollection<Key, Val>
-    : AbstractEagerCollection;
+  readonly [K in keyof Defs]: [Defs[K]] extends [never]
+    ? never
+    : Defs[K] extends InputDefinition<infer Key, infer Val>
+      ? EagerCollection<Key, Val>
+      : AbstractEagerCollection;
 };
 
 /**
