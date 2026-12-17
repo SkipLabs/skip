@@ -31,7 +31,7 @@ cd skiplang/compiler
 # budget. Release builds the same tests separately.
 python3 tools/incremental_profile.py run \
   --root "$PWD" --label ci-compiler-tests \
-  --disk-gib 20 --reserve-gib 8 --rss-gib 14 --timeout 5400 \
+  --disk-gib 20 --reserve-gib 8 --rss-gib 32 --timeout 5400 \
   -- env PATH="$(realpath ./stage1/bin):$PATH" \
   SKTEST_PROFILE=release \
   SKTEST_ONE_SHOT=1 SKTEST_JOBS=16 SKTEST_JUNIT="$JUNIT_DIR/skc.xml" \
