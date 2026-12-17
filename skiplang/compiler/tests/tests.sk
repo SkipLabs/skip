@@ -1113,7 +1113,7 @@ private fun logMacroEndToEnd(): void {
 // slots/blocks): exercises cyclic mutable-of-mutable graphs, NOSCAN strings
 // and scalar arrays, large SCAN/NOSCAN objects, value classes containing GC
 // pointers, TCO, nested try/catch + rethrow, and SKStore region interop.
-private fun localGCReclaimsCyclesAndExceptions(): void {
+private fun localGCReclaimsCyclesAndExceptions(opt: String): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
@@ -1236,18 +1236,16 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
   );
   expected = "ok:mark-200:42:42:large-wb-39:kept-2499:27993:left-42|right-42:100:100:atgc-19\n";
   try {
-    for (opt in Array["-O0", "-O2"]) {
-      bin = `${dir}/prog_${opt}`;
-      compiled = System.subprocess(
-        kSkcDispatch.concat(Array["skc", opt, "-o", bin, source]),
-      ).fromSuccess();
-      T.expectTrue(compiled.success(), `compile ${opt}: ${compiled.stderr}`);
-      ran = System.subprocess(
-        Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
-      ).fromSuccess();
-      T.expectTrue(ran.success(), `run ${opt}: ${ran.stderr}`);
-      T.expectEq(ran.stdout, expected, `output ${opt}`);
-    }
+    bin = `${dir}/prog_${opt}`;
+    compiled = System.subprocess(
+      kSkcDispatch.concat(Array["skc", opt, "-o", bin, source]),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), `compile ${opt}: ${compiled.stderr}`);
+    ran = System.subprocess(
+      Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
+    ).fromSuccess();
+    T.expectTrue(ran.success(), `run ${opt}: ${ran.stderr}`);
+    T.expectEq(ran.stdout, expected, `output ${opt}`);
   } finally {
     removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
     T.expectTrue(removed.success(), removed.stderr)
@@ -1257,14 +1255,13 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
 // Verify --allow-module-private-access bypasses module-level private
 // enforcement (functions, classes, consts, type aliases) while keeping default
 // enforcement intact when the flag is omitted.
-private fun allowModulePrivateAccess(): void {
+private fun withAllowModulePrivateAccessFixture(
+  body: (String, String) -> void,
+): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   source = dir + "/input.sk";
-  bin = dir + "/program";
-  oneShotBin = dir + "/program_oneshot";
-  data = dir + "/data";
   FileSystem.writeTextFile(
     source,
     "module Secret;\n" +
@@ -1284,15 +1281,30 @@ private fun allowModulePrivateAccess(): void {
       "}\n",
   );
   try {
-    // 1. Without the flag, compiling must fail with the privacy error.
+    body(dir, source)
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
+}
+
+private fun allowModulePrivateAccessDenied(): void {
+  withAllowModulePrivateAccessFixture((dir, source) -> {
+    bin = dir + "/program";
+    // Without the flag, compiling must fail with the privacy error.
     denied = System.subprocess(compile_cmd(Array[source], bin)).fromSuccess();
     T.expectFalse(denied.success(), "Expected compile error without flag");
     T.expectTrue(
       denied.stderr.contains("Cannot access a private module element"),
       denied.stderr,
     );
+  })
+}
 
-    // 2. With --allow-module-private-access, compiling succeeds and runs cleanly.
+private fun allowModulePrivateAccessAllowed(): void {
+  withAllowModulePrivateAccessFixture((dir, source) -> {
+    bin = dir + "/program";
+    // With --allow-module-private-access, compiling succeeds and runs cleanly.
     allowed = System.subprocess(
       compile_cmd(Array[source], bin).concat(
         Array["--allow-module-private-access"],
@@ -1305,8 +1317,13 @@ private fun allowModulePrivateAccess(): void {
     ran = System.subprocess(Array[bin]).fromSuccess();
     T.expectTrue(ran.success(), ran.stderr);
     T.expectEq(ran.stdout, "52");
+  })
+}
 
-    // 3. Also works under --one-shot (ReleaseBuild path).
+private fun allowModulePrivateAccessOneShot(): void {
+  withAllowModulePrivateAccessFixture((dir, source) -> {
+    oneShotBin = dir + "/program_oneshot";
+    // Also works under --one-shot (ReleaseBuild path).
     oneShot = System.subprocess(
       compile_cmd(Array[source], oneShotBin).concat(
         Array["--one-shot", "--allow-module-private-access"],
@@ -1320,8 +1337,14 @@ private fun allowModulePrivateAccess(): void {
     ranOneShot = System.subprocess(Array[oneShotBin]).fromSuccess();
     T.expectTrue(ranOneShot.success(), ranOneShot.stderr);
     T.expectEq(ranOneShot.stdout, "52");
+  })
+}
 
-    // 4. Changing --allow-module-private-access across persistent --init/--data
+private fun allowModulePrivateAccessCacheMismatch(): void {
+  withAllowModulePrivateAccessFixture((dir, source) -> {
+    bin = dir + "/program";
+    data = dir + "/data";
+    // Changing --allow-module-private-access across persistent --init/--data
     // invocations must fail loudly rather than reuse stale privacy decisions.
     initRun = System.subprocess(
       compile_cmd(Array[source], bin).concat(
@@ -1339,10 +1362,7 @@ private fun allowModulePrivateAccess(): void {
       ),
       mismatch.stderr,
     );
-  } finally {
-    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    T.expectTrue(removed.success(), removed.stderr)
-  }
+  })
 }
 
 private fun llvmTypeBytes(llvmType: String, ptrBytes: Int): Int {
@@ -1668,7 +1688,7 @@ private fun wasm32ObjectAllocSizes(): void {
 // second its mtime was recorded keeps the same mtime. The incremental frontend
 // must not keep the previous contents of such a recently modified file, both
 // for direct builds and for `--emit=sklib` archives plus their dependents.
-private fun incrementalRacyMtime(): void {
+private fun incrementalRacyMtimeBinary(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
@@ -1676,17 +1696,8 @@ private fun incrementalRacyMtime(): void {
   ref = dir + "/ref";
   output = dir + "/program";
   data = dir + "/data";
-  libSrc = dir + "/lib.sk";
-  libRef = dir + "/lib.ref";
-  libOut = dir + "/libracy_lib.sklib";
-  libData = dir + "/lib.data";
-  appSrc = dir + "/app.sk";
-  appOut = dir + "/app";
-  appData = dir + "/app.data";
   program = (text: String) ->
     `untracked fun main(): void { print_raw("${text}") }\n`;
-  libProgram = (text: String) ->
-    `module RacyLib; fun label(): String { "${text}" } module end;\n`;
   try {
     // A freshly written file: its mtime is the current second.
     FileSystem.writeTextFile(source, program("first"));
@@ -1718,7 +1729,27 @@ private fun incrementalRacyMtime(): void {
       T.expectTrue(result.success(), result.stderr);
       T.expectEq(result.stdout, text)
     };
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
+}
 
+private fun incrementalRacyMtimeSklib(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  libSrc = dir + "/lib.sk";
+  libRef = dir + "/lib.ref";
+  libOut = dir + "/libracy_lib.sklib";
+  libData = dir + "/lib.data";
+  appSrc = dir + "/app.sk";
+  appOut = dir + "/app";
+  appData = dir + "/app.data";
+  libProgram = (text: String) ->
+    `module RacyLib; fun label(): String { "${text}" } module end;\n`;
+  try {
     // Exercise incremental `--emit=sklib` across two back-to-back racy edits
     // (where `packageDir` stays at `kRacyMtime`, requiring `compile_sklib` to
     // track `FileCache.fileDir`), plus a same-mtime edit read by a dependent.
@@ -1815,55 +1846,49 @@ private fun incrementalRacyMtime(): void {
   }
 }
 
+const kNativeTypeIdentityNominal: String = "base class Kind { children = | A(n: Int) | B(n: Int) }\n" +
+  "@no_inline fun differs(a: Kind, b: Kind): Bool { native_eq(a, b) != 0 }\n" +
+  "untracked fun main(): void { print_raw(if (differs(A(1), B(1))) \"pass\" else \"fail\") }\n";
+
+// Aa and BB collide under the runtime's polynomial string hash. Collapsed
+// names/layouts must stay nominal.
+const kNativeTypeIdentityCollision: String = "base class Kind() {}\n" +
+  "class Aa() extends Kind\nclass BB() extends Kind\n" +
+  "@no_inline fun differs(a: Kind, b: Kind): Bool { native_eq(a, b) != 0 && hash(a) != hash(b) }\n" +
+  "untracked fun main(): void { print_raw(if (differs(Aa(), BB())) \"pass\" else \"fail\") }\n";
+
+// Identity is per class, not per specialization: covariance lets equal
+// values reach the runtime as Array<IASC> and Array<IKind>, or Some<IASC>
+// and Some<IKind>, and native_eq and hash must agree on them (#1602).
+const kNativeTypeIdentitySpecializations: String = "base class IKind uses Orderable { children = | IASC() | INONE() }\n" +
+  "class Pair<+T: frozen>(value: T, n: Int)\n" +
+  "@no_inline fun narrowArray(): Array<(Int, IKind)> { Array<(Int, IASC)>[(0, IASC())] }\n" +
+  "@no_inline fun wideArray(): Array<(Int, IKind)> { Array<(Int, IKind)>[(0, IASC())] }\n" +
+  "@no_inline fun narrowOption(): ?IKind { Some<IASC>(IASC()) }\n" +
+  "@no_inline fun wideOption(): ?IKind { Some<IKind>(IASC()) }\n" +
+  "@no_inline fun narrowPair(): Pair<IKind> { Pair<IASC>(IASC(), 1) }\n" +
+  "@no_inline fun widePair(): Pair<IKind> { Pair<IKind>(IASC(), 1) }\n" +
+  "@no_inline fun same<T: frozen>(a: T, b: T): Bool { native_eq(a, b) == 0 && hash(a) == hash(b) }\n" +
+  "untracked fun main(): void { print_raw(if (same(narrowArray(), wideArray()) && same(narrowOption(), wideOption()) && same(narrowPair(), widePair())) \"pass\" else \"fail\") }\n";
+
 // native_eq must distinguish nominal classes even when release omits names.
-private fun nativeTypeIdentity(): void {
+private fun nativeTypeIdentity(program: String, release: Bool): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   source = dir + "/main.sk";
   output = dir + "/program";
   try {
-    FileSystem.writeTextFile(
-      source,
-      "base class Kind { children = | A(n: Int) | B(n: Int) }\n" +
-        "@no_inline fun differs(a: Kind, b: Kind): Bool { native_eq(a, b) != 0 }\n" +
-        "untracked fun main(): void { print_raw(if (differs(A(1), B(1))) \"pass\" else \"fail\") }\n",
-    );
-    // Aa and BB collide under the runtime's polynomial string hash. Collapsed
-    // names/layouts must stay nominal.
-    collision =
-      "base class Kind() {}\n" +
-      "class Aa() extends Kind\nclass BB() extends Kind\n" +
-      "@no_inline fun differs(a: Kind, b: Kind): Bool { native_eq(a, b) != 0 && hash(a) != hash(b) }\n" +
-      "untracked fun main(): void { print_raw(if (differs(Aa(), BB())) \"pass\" else \"fail\") }\n";
-    // Identity is per class, not per specialization: covariance lets equal
-    // values reach the runtime as Array<IASC> and Array<IKind>, or Some<IASC>
-    // and Some<IKind>, and native_eq and hash must agree on them (#1602).
-    specializations =
-      "base class IKind uses Orderable { children = | IASC() | INONE() }\n" +
-      "class Pair<+T: frozen>(value: T, n: Int)\n" +
-      "@no_inline fun narrowArray(): Array<(Int, IKind)> { Array<(Int, IASC)>[(0, IASC())] }\n" +
-      "@no_inline fun wideArray(): Array<(Int, IKind)> { Array<(Int, IKind)>[(0, IASC())] }\n" +
-      "@no_inline fun narrowOption(): ?IKind { Some<IASC>(IASC()) }\n" +
-      "@no_inline fun wideOption(): ?IKind { Some<IKind>(IASC()) }\n" +
-      "@no_inline fun narrowPair(): Pair<IKind> { Pair<IASC>(IASC(), 1) }\n" +
-      "@no_inline fun widePair(): Pair<IKind> { Pair<IKind>(IASC(), 1) }\n" +
-      "@no_inline fun same<T: frozen>(a: T, b: T): Bool { native_eq(a, b) == 0 && hash(a) == hash(b) }\n" +
-      "untracked fun main(): void { print_raw(if (same(narrowArray(), wideArray()) && same(narrowOption(), wideOption()) && same(narrowPair(), widePair())) \"pass\" else \"fail\") }\n";
-    for (program in Array[None(), Some(collision), Some(specializations)]) {
-      program.each(text -> FileSystem.writeTextFile(source, text));
-      for (release in Array[false, true]) {
-        compiled = System.subprocess(
-          compile_cmd(Array[source], output).concat(
-            if (release) Array["--release"] else Array[],
-          ),
-        ).fromSuccess();
-        T.expectTrue(compiled.success(), compiled.stderr);
-        run = System.subprocess(Array[output]).fromSuccess();
-        T.expectTrue(run.success(), run.stderr);
-        T.expectEq(run.stdout, "pass");
-      };
-    }
+    FileSystem.writeTextFile(source, program);
+    compiled = System.subprocess(
+      compile_cmd(Array[source], output).concat(
+        if (release) Array["--release"] else Array[],
+      ),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    run = System.subprocess(Array[output]).fromSuccess();
+    T.expectTrue(run.success(), run.stderr);
+    T.expectEq(run.stdout, "pass");
   } finally {
     T.expectTrue(
       System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
@@ -1944,45 +1969,43 @@ private fun narrowIntIndirectCalls(): void {
 // exercised by the `@exptest` itself): both unoptimized (`-O0 --no-inline`)
 // and optimized (`--release`) builds must emit `fneg double` and never call
 // or invoke the C fallback `SKIP_Float_negate`.
-private fun floatNegateIntrinsic(): void {
+private fun floatNegateIntrinsic(flags: Array<String>): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   output = dir + "/out.ll";
   try {
-    for (flags in Array[Array["-O0", "--no-inline"], Array["--release"]]) {
-      compiled = System.subprocess(
-        kSkcDispatch
-          .concat(
-            Array[
-              "skc",
-              "--emit=llvm-ir",
-              "--export-function-as",
-              "Native_FloatNegate.main=skip_main",
-              "-o",
-              output,
-            ],
-          )
-          .concat(flags)
-          .concat(Array["tests/Native/FloatNegate.sk"]),
-      ).fromSuccess();
-      T.expectTrue(compiled.success(), compiled.stderr);
-      ir = FileSystem.readTextFile(output).split("\n");
-      T.expectTrue(
-        ir.any(line -> line.contains("fneg double")),
-        "expected an fneg instruction",
-      );
-      T.expectEq(
-        ir
-          .filter(line ->
-            (line.contains("call") || line.contains("invoke")) &&
-              line.contains("@SKIP_Float_negate(")
-          )
-          .collect(Array)
-          .join("\n"),
-        "",
-      );
-    }
+    compiled = System.subprocess(
+      kSkcDispatch
+        .concat(
+          Array[
+            "skc",
+            "--emit=llvm-ir",
+            "--export-function-as",
+            "Native_FloatNegate.main=skip_main",
+            "-o",
+            output,
+          ],
+        )
+        .concat(flags)
+        .concat(Array["tests/Native/FloatNegate.sk"]),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    ir = FileSystem.readTextFile(output).split("\n");
+    T.expectTrue(
+      ir.any(line -> line.contains("fneg double")),
+      "expected an fneg instruction",
+    );
+    T.expectEq(
+      ir
+        .filter(line ->
+          (line.contains("call") || line.contains("invoke")) &&
+            line.contains("@SKIP_Float_negate(")
+        )
+        .collect(Array)
+        .join("\n"),
+      "",
+    );
   } finally {
     T.expectTrue(
       System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
@@ -1994,41 +2017,39 @@ private fun floatNegateIntrinsic(): void {
 // behavior is exercised by the `@exptest` itself): neither unoptimized
 // (`-O0 --no-inline`) nor optimized (`--release`) builds may call or invoke
 // the C fallback `SKIP_String_byteSize`.
-private fun stringByteSizeIntrinsic(): void {
+private fun stringByteSizeIntrinsic(flags: Array<String>): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   output = dir + "/out.ll";
   try {
-    for (flags in Array[Array["-O0", "--no-inline"], Array["--release"]]) {
-      compiled = System.subprocess(
-        kSkcDispatch
-          .concat(
-            Array[
-              "skc",
-              "--emit=llvm-ir",
-              "--export-function-as",
-              "Native_StringByteSizeIntrinsic.main=skip_main",
-              "-o",
-              output,
-            ],
-          )
-          .concat(flags)
-          .concat(Array["tests/Native/StringByteSizeIntrinsic.sk"]),
-      ).fromSuccess();
-      T.expectTrue(compiled.success(), compiled.stderr);
-      T.expectEq(
-        FileSystem.readTextFile(output)
-          .split("\n")
-          .filter(line ->
-            (line.contains("call") || line.contains("invoke")) &&
-              line.contains("@SKIP_String_byteSize(")
-          )
-          .collect(Array)
-          .join("\n"),
-        "",
-      );
-    }
+    compiled = System.subprocess(
+      kSkcDispatch
+        .concat(
+          Array[
+            "skc",
+            "--emit=llvm-ir",
+            "--export-function-as",
+            "Native_StringByteSizeIntrinsic.main=skip_main",
+            "-o",
+            output,
+          ],
+        )
+        .concat(flags)
+        .concat(Array["tests/Native/StringByteSizeIntrinsic.sk"]),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    T.expectEq(
+      FileSystem.readTextFile(output)
+        .split("\n")
+        .filter(line ->
+          (line.contains("call") || line.contains("invoke")) &&
+            line.contains("@SKIP_String_byteSize(")
+        )
+        .collect(Array)
+        .join("\n"),
+      "",
+    );
   } finally {
     T.expectTrue(
       System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
@@ -2040,41 +2061,39 @@ private fun stringByteSizeIntrinsic(): void {
 // exercised by the `@exptest` itself): neither unoptimized (`-O0 --no-inline`)
 // nor optimized (`--release`) builds may call or invoke the C fallback
 // `SKIP_String_getByte`.
-private fun stringGetByteIntrinsic(): void {
+private fun stringGetByteIntrinsic(flags: Array<String>): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   output = dir + "/out.ll";
   try {
-    for (flags in Array[Array["-O0", "--no-inline"], Array["--release"]]) {
-      compiled = System.subprocess(
-        kSkcDispatch
-          .concat(
-            Array[
-              "skc",
-              "--emit=llvm-ir",
-              "--export-function-as",
-              "Native_StringGetByte.main=skip_main",
-              "-o",
-              output,
-            ],
-          )
-          .concat(flags)
-          .concat(Array["tests/Native/StringGetByte.sk"]),
-      ).fromSuccess();
-      T.expectTrue(compiled.success(), compiled.stderr);
-      T.expectEq(
-        FileSystem.readTextFile(output)
-          .split("\n")
-          .filter(line ->
-            (line.contains("call") || line.contains("invoke")) &&
-              line.contains("@SKIP_String_getByte(")
-          )
-          .collect(Array)
-          .join("\n"),
-        "",
-      );
-    }
+    compiled = System.subprocess(
+      kSkcDispatch
+        .concat(
+          Array[
+            "skc",
+            "--emit=llvm-ir",
+            "--export-function-as",
+            "Native_StringGetByte.main=skip_main",
+            "-o",
+            output,
+          ],
+        )
+        .concat(flags)
+        .concat(Array["tests/Native/StringGetByte.sk"]),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    T.expectEq(
+      FileSystem.readTextFile(output)
+        .split("\n")
+        .filter(line ->
+          (line.contains("call") || line.contains("invoke")) &&
+            line.contains("@SKIP_String_getByte(")
+        )
+        .collect(Array)
+        .join("\n"),
+      "",
+    );
   } finally {
     T.expectTrue(
       System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
@@ -2545,46 +2564,76 @@ private fun rewritePreambleTargetTest(): void {
   );
 }
 
-private fun backendModeSelection(): void {
+private fun modeSelectionSource(value: Int): String {
+  `class ModeThing() { fun value(): Int { ${value} } }\n` +
+    "untracked fun main(): void { print_raw(ModeThing().value().toString()); }\n"
+}
+
+private fun runBackendModeCase(
+  tag: String,
+  extraFn: String -> Array<String>,
+): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  outBin = dir + "/program-" + tag;
+  try {
+    FileSystem.writeTextFile(source, modeSelectionSource(41));
+    compiled = System.subprocess(
+      compile_cmd(Array[source], outBin).concat(extraFn(dir)),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
+    T.expectTrue(FileSystem.exists(outBin + ".objs"), `${tag}: expected .objs`);
+    run = System.subprocess(Array[outBin]).fromSuccess();
+    T.expectTrue(run.success(), run.stderr);
+    T.expectEq(run.stdout, "41");
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
+}
+
+private fun backendModeSelectionDefault(): void {
+  runBackendModeCase("default", _ -> Array[])
+}
+
+private fun backendModeSelectionRelease(): void {
+  runBackendModeCase("default-release", dir ->
+    Array["--release", "--init", dir + "/data-rel"]
+  )
+}
+
+private fun backendModeSelectionOneShot(): void {
+  runBackendModeCase("one-shot", _ -> Array["--one-shot"])
+}
+
+private fun backendModeSelectionPersistentIncremental(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
   source = dir + "/input.sk";
   output = dir + "/program";
+  outBin = output + "-default-init";
   data = dir + "/data";
   args = compile_cmd(Array[source], output);
   try {
-    FileSystem.writeTextFile(
-      source,
-      "class ModeThing() { fun value(): Int { 41 } }\n" +
-        "untracked fun main(): void { print_raw(ModeThing().value().toString()); }\n",
+    FileSystem.writeTextFile(source, modeSelectionSource(41));
+    compiled = System.subprocess(
+      compile_cmd(Array[source], outBin).concat(Array["--init", data]),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), `default-init: ${compiled.stderr}`);
+    T.expectTrue(
+      FileSystem.exists(outBin + ".objs"),
+      "default-init: expected .objs",
     );
-    // Default (reactive backend), both dev and release, persistent and one-shot.
-    for ((tag, extra) in Array[
-      ("default", Array<String>[]),
-      ("default-init", Array["--init", data]),
-      ("default-release", Array["--release", "--init", data + "-rel"]),
-      ("one-shot", Array["--one-shot"]),
-    ]) {
-      outBin = output + "-" + tag;
-      compiled = System.subprocess(
-        compile_cmd(Array[source], outBin).concat(extra),
-      ).fromSuccess();
-      T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
-      T.expectTrue(
-        FileSystem.exists(outBin + ".objs"),
-        `${tag}: expected .objs`,
-      );
-      run = System.subprocess(Array[outBin]).fromSuccess();
-      T.expectTrue(run.success(), run.stderr);
-      T.expectEq(run.stdout, "41");
-    };
+    run = System.subprocess(Array[outBin]).fromSuccess();
+    T.expectTrue(run.success(), run.stderr);
+    T.expectEq(run.stdout, "41");
+
     // Incremental update on the reactive backend's persisted database.
-    FileSystem.writeTextFile(
-      source,
-      "class ModeThing() { fun value(): Int { 42 } }\n" +
-        "untracked fun main(): void { print_raw(ModeThing().value().toString()); }\n",
-    );
+    FileSystem.writeTextFile(source, modeSelectionSource(42));
     touched = System.subprocess(
       Array["touch", "-t", "200001010000.02", source],
     ).fromSuccess();
@@ -3401,40 +3450,128 @@ fun formatModuleQualifiedPatternsTest(): void {
 
 untracked fun main(): void {
   tests = mutable Map[];
+  // Ordered roughly longest-first (LPT) so the 16 parallel sktest workers
+  // dispatch the heaviest multi-compile / -O2 subprocess tests immediately and
+  // fill the tail with shorter single-compile and pure unit tests.
   tests.set(
     "incremental",
     mutable Vector[
-      T.Test{name => "mode_selection", func => () ~> backendModeSelection()},
+      T.Test{
+        name => "racy_mtime_sklib",
+        func => () ~> incrementalRacyMtimeSklib(),
+      },
+      T.Test{
+        name => "local_gc_cycles_and_exceptions_o2",
+        func => () ~> localGCReclaimsCyclesAndExceptions("-O2"),
+      },
+      T.Test{name => "failed_steps", func => () ~> incrementalFailedSteps()},
+      T.Test{
+        name => "frontend_errors",
+        func => () ~> incrementalFrontendErrors(),
+      },
+      T.Test{
+        name => "wasm32_object_alloc_sizes",
+        func => () ~> wasm32ObjectAllocSizes(),
+      },
+      T.Test{
+        name => "mode_selection_persistent_incremental",
+        func => () ~> backendModeSelectionPersistentIncremental(),
+      },
+      T.Test{
+        name => "racy_mtime_binary",
+        func => () ~> incrementalRacyMtimeBinary(),
+      },
+      T.Test{name => "log_macro_end_to_end", func => () ~> logMacroEndToEnd()},
+      T.Test{
+        name => "local_gc_cycles_and_exceptions_o0",
+        func => () ~> localGCReclaimsCyclesAndExceptions("-O0"),
+      },
       T.Test{
         name => "deferred_persistent_heap",
         func => () ~> deferredPersistentHeap(),
       },
-      T.Test{name => "racy_mtime", func => () ~> incrementalRacyMtime()},
       T.Test{
-        name => "native_type_identity",
-        func => () ~> nativeTypeIdentity(),
+        name => "mode_selection_release",
+        func => () ~> backendModeSelectionRelease(),
+      },
+      T.Test{
+        name => "native_type_identity_nominal_release",
+        func => () ~> nativeTypeIdentity(kNativeTypeIdentityNominal, true),
+      },
+      T.Test{
+        name => "native_type_identity_hash_collision_release",
+        func => () ~> nativeTypeIdentity(kNativeTypeIdentityCollision, true),
+      },
+      T.Test{
+        name => "native_type_identity_specializations_release",
+        func => () ~>
+          nativeTypeIdentity(kNativeTypeIdentitySpecializations, true),
+      },
+      T.Test{
+        name => "allow_module_private_access_allowed",
+        func => () ~> allowModulePrivateAccessAllowed(),
+      },
+      T.Test{
+        name => "allow_module_private_access_one_shot",
+        func => () ~> allowModulePrivateAccessOneShot(),
+      },
+      T.Test{
+        name => "mode_selection_default",
+        func => () ~> backendModeSelectionDefault(),
+      },
+      T.Test{
+        name => "mode_selection_one_shot",
+        func => () ~> backendModeSelectionOneShot(),
+      },
+      T.Test{
+        name => "native_type_identity_nominal_dev",
+        func => () ~> nativeTypeIdentity(kNativeTypeIdentityNominal, false),
+      },
+      T.Test{
+        name => "native_type_identity_hash_collision_dev",
+        func => () ~> nativeTypeIdentity(kNativeTypeIdentityCollision, false),
+      },
+      T.Test{
+        name => "native_type_identity_specializations_dev",
+        func => () ~>
+          nativeTypeIdentity(kNativeTypeIdentitySpecializations, false),
+      },
+      T.Test{
+        name => "allow_module_private_access_cache_mismatch",
+        func => () ~> allowModulePrivateAccessCacheMismatch(),
       },
       T.Test{
         name => "narrow_int_indirect_calls",
         func => () ~> narrowIntIndirectCalls(),
       },
       T.Test{
-        name => "float_negate_intrinsic",
-        func => () ~> floatNegateIntrinsic(),
+        name => "float_negate_intrinsic_release",
+        func => () ~> floatNegateIntrinsic(Array["--release"]),
       },
       T.Test{
-        name => "string_bytesize_intrinsic",
-        func => () ~> stringByteSizeIntrinsic(),
+        name => "string_bytesize_intrinsic_release",
+        func => () ~> stringByteSizeIntrinsic(Array["--release"]),
       },
       T.Test{
-        name => "string_getbyte_intrinsic",
-        func => () ~> stringGetByteIntrinsic(),
+        name => "string_getbyte_intrinsic_release",
+        func => () ~> stringGetByteIntrinsic(Array["--release"]),
       },
       T.Test{
-        name => "frontend_errors",
-        func => () ~> incrementalFrontendErrors(),
+        name => "float_negate_intrinsic_o0",
+        func => () ~> floatNegateIntrinsic(Array["-O0", "--no-inline"]),
       },
-      T.Test{name => "failed_steps", func => () ~> incrementalFailedSteps()},
+      T.Test{
+        name => "string_bytesize_intrinsic_o0",
+        func => () ~> stringByteSizeIntrinsic(Array["-O0", "--no-inline"]),
+      },
+      T.Test{
+        name => "string_getbyte_intrinsic_o0",
+        func => () ~> stringGetByteIntrinsic(Array["-O0", "--no-inline"]),
+      },
+      T.Test{
+        name => "allow_module_private_access_denied",
+        func => () ~> allowModulePrivateAccessDenied(),
+      },
       T.Test{
         name => "block_parse_parity_and_reuse",
         func => () ~> incrementalBlockParseParityAndReuse(),
@@ -3444,23 +3581,10 @@ untracked fun main(): void {
         func => () ~> layoutHashIncludesTaggedInt(),
       },
       T.Test{name => "log_macro_metadata", func => () ~> logMacroMetadata()},
-      T.Test{name => "log_macro_end_to_end", func => () ~> logMacroEndToEnd()},
-      T.Test{
-        name => "local_gc_cycles_and_exceptions",
-        func => () ~> localGCReclaimsCyclesAndExceptions(),
-      },
-      T.Test{
-        name => "allow_module_private_access",
-        func => () ~> allowModulePrivateAccess(),
-      },
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
       T.Test{
         name => "rewrite_preamble_target",
         func => () ~> rewritePreambleTargetTest(),
-      },
-      T.Test{
-        name => "wasm32_object_alloc_sizes",
-        func => () ~> wasm32ObjectAllocSizes(),
       },
       T.Test{
         name => "skfmt_nested_or_patterns",
