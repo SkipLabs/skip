@@ -2652,10 +2652,15 @@ value class TparamConstraints private {
     }
   }
 
+  fun isPhysEq(other: TparamConstraints): Bool {
+    Runtime.phys_eq(this.uppers, other.uppers)
+  }
+
   fun ==(other: TparamConstraints): Bool {
-    this.uppers.eqBy(other.uppers, (l1, l2) ->
-      l1.eqBy(l2, (t1, t2) -> t1.i1 == t2.i1)
-    )
+    this.isPhysEq(other) ||
+      this.uppers.eqBy(other.uppers, (l1, l2) ->
+        l1.eqBy(l2, (t1, t2) -> t1.i1 == t2.i1)
+      )
   }
 
   fun hash(): Int {
@@ -4653,17 +4658,96 @@ fun open_witnesses_of_base(
   } else {
     SSet[]
   };
+  if (cd.children_.size() == cd.concrete_children.size()) {
+    return res
+  };
   cd.children_.reduce(
     (acc, childName) -> {
-      childCd = SkipNaming.getClass(context, (cd.name.i0, childName));
-      if (is_open_base_class(childCd)) {
-        acc.set(open_witness_name(childName))
-      } else {
+      if (cd.concrete_children.contains(childName)) {
         acc
+      } else {
+        childCd = SkipNaming.getClass(context, (cd.name.i0, childName));
+        if (is_open_base_class(childCd)) {
+          acc.set(open_witness_name(childName))
+        } else {
+          acc
+        }
       }
     },
     res,
   )
+}
+
+/* True if @child_cd (a concrete child of @parent_name) has type-parameter
+ * constraints, conditional extends clauses, or non-distinct / concrete parent
+ * type arguments that can refine type-parameter constraints during pattern
+ * matching (i.e. a GADT or constrained child). */
+fun child_can_refine_tparams(parent_name: N.Name, child_cd: N.Class_def): Bool {
+  if (child_cd.tparams.any(tp -> !tp.i3.isEmpty())) return true;
+  child_cd.extends_.maybeGetName(parent_name) match {
+  | None() -> false
+  | Some(tm) ->
+    for (tk => par in tm) {
+      if (!par.conditions.isEmpty()) break true;
+      targs = tk.targs;
+      n = targs.size();
+      refined = if (n == 0) {
+        false
+      } else if (n == 1) {
+        !(targs[0].i1 match {
+        | N.Tanything()
+        | N.Tparam(None(), _, _, _) ->
+          true
+        | _ -> false
+        })
+      } else if (n == 2) {
+        (targs[0].i1, targs[1].i1) match {
+        | (N.Tanything(), N.Tanything())
+        | (N.Tanything(), N.Tparam(None(), _, _, _))
+        | (N.Tparam(None(), _, _, _), N.Tanything()) ->
+          false
+        | (N.Tparam(None(), _, id0, _), N.Tparam(None(), _, id1, _)) ->
+          id0 == id1
+        | _ -> true
+        }
+      } else {
+        seen_tparams = mutable UnorderedSet[];
+        targs.any(ext_arg ->
+          ext_arg.i1 match {
+          | N.Tanything() -> false
+          | N.Tparam(None(), _, tp_id, _) -> !seen_tparams.maybeInsert(tp_id)
+          | _ -> true
+          }
+        )
+      };
+      if (refined) break true
+    } else {
+      false
+    }
+  }
+}
+
+/* True if @child_cd is an immutable, unconstrained polymorphic child of the
+ * immutable base class @parent_cd (such as Option::Some/None or List::Cons/Nil)
+ * so every chilled instantiation of @parent_cd admits @child_cd without running
+ * full pattern-type unification. */
+fun is_unconstrained_adt_child(
+  parent_cd: N.Class_def,
+  child_cd: N.Class_def,
+): Bool {
+  if (
+    parent_cd.mutable_.isSome() ||
+    child_cd.mutable_.isSome() ||
+    !child_cd.tparam_mismatched.isEmpty() ||
+    child_cd.tparams.any(tp -> !tp.i3.isEmpty())
+  ) {
+    return false
+  };
+  child_cd.extends_.maybeGetName(parent_cd.name) match {
+  | Some(tm) if (tm.size() == 1) ->
+    !child_can_refine_tparams(parent_cd.name, child_cd)
+  | _ -> false
+  }
 }
 
 fun build_match_class_set(
@@ -4711,12 +4795,31 @@ private fun build_match_class_set_(
     tapply_children(cd)
   };
 
+  unconstrained_parent: ?N.Class_def = None();
   sk_children = unfolded_ty match {
   | (_, N.Tdefault(ty1)) ->
     build_match_class_set_(context, next_id, env, acc, ty1, visited)
-  | (_, N.Tapply(_, n, tyl))
-  | (_, N.Tpromoted(_, _, _, _, n, tyl)) ->
-    handle_tapply(n, tyl)
+  | (_, N.Tapply(mode, n, tyl))
+  | (_, N.Tpromoted(_, mode, _, _, n, tyl)) ->
+    cd = SkipNaming.getClass(context, n);
+    cd.kind match {
+    | Ast.KTrait() -> return SSet[]
+    | Ast.KClass() -> return SSet[cd.name.i1]
+    | Ast.KBase() ->
+      open_w = open_witnesses_of_base(context, cd);
+      all_children = if (open_w.isEmpty()) {
+        cd.concrete_children
+      } else {
+        cd.concrete_children.union(open_w)
+      };
+      if (tyl.isEmpty()) {
+        return all_children
+      };
+      if ((mode is N.Mchilled()) && cd.mutable_.isNone()) {
+        !unconstrained_parent = Some(cd)
+      };
+      all_children
+    }
   | (_, N.Tset(_, _, _, elts)) ->
     parents = SSet[];
     boundary_elts = elts.filter(elt -> {
@@ -4754,6 +4857,14 @@ private fun build_match_class_set_(
   };
   sk_children.filter(s ->
     known_valid_members.contains(s) ||
+      (unconstrained_parent match {
+      | Some(pcd) if (!is_open_witness(s)) ->
+        is_unconstrained_adt_child(
+          pcd,
+          SkipNaming.getClass(context, (pcd.name.i0, s)),
+        )
+      | _ -> false
+      }) ||
       valid_child_for_match(context, next_id, env, acc, ty, s)
   )
 }
