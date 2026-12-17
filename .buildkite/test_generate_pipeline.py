@@ -122,7 +122,7 @@ def test_sidecars_and_env_forwarding() -> None:
     ]
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
-    assert ex["parallelism"] == 4
+    assert ex["parallelism"] == 2
     assert ex["label"] == ":whale: check-examples (%n/%t)"
     ex_sc = ex["plugins"][0]["kubernetes"]["sidecars"]
     assert [c["name"] for c in ex_sc] == ["dockerd"]
@@ -159,7 +159,9 @@ def test_workspace_and_candidate_modes() -> None:
     br = gp.build_job_step("backend-regressions", candidate=False, image=img)
     assert br["depends_on"] == ["compiler"]
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE not in br["command"]
-    assert br["parallelism"] == 2
+    assert br["label"] == ":microscope: backend-regressions"
+    assert "parallelism" not in br
+    assert br["agents"]["resource_class"] == "cpu-16x48gi"
     assert "buildkite-agent artifact download" in br["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in br["command"]
     assert "if [ -d /tmp/skc-backend-checks/runs ]; then" in br["command"]
@@ -225,13 +227,22 @@ def test_package_steps_and_skargo_override() -> None:
         assert step["env"]["SKIP_CAPACITY"] == "6G"
         assert "--jobs 8 --junit-dir test-results" in step["command"]
 
-    for job_name in ("compiler", "compiler-tests", "skdb", "skdb-wasm"):
+    for job_name in ("compiler", "compiler-tests", "skdb"):
         st = gp.build_job_step(job_name, candidate=True, image=img)
+        assert st["agents"]["resource_class"] == "cpu-16x48gi", job_name
         assert st["env"]["SKC_COMPILE_WORKERS"] == "16", job_name
+
+    wasm = gp.build_job_step("skdb-wasm", candidate=True, image=img)
+    assert wasm["agents"]["resource_class"] == "cpu-8x32gi"
+    assert wasm["env"]["SKARGO_JOBS"] == "8"
+    assert wasm["env"]["SKC_COMPILE_WORKERS"] == "8"
+    assert wasm["env"]["PLAYWRIGHT_WORKERS"] == "8"
 
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img
     )
+    assert semver["agents"]["resource_class"] == "x86-4x8gi"
+    assert semver["env"]["SKIP_CAPACITY"] == "3G"
     assert semver["depends_on"] == ["stage0"]
     assert gp.STAGE0_WORKSPACE_ARCHIVE in semver["command"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
@@ -241,6 +252,10 @@ def test_package_steps_and_skargo_override() -> None:
         "skiplang/cc", "cc", "build", candidate=False, image=img
     )
     assert cc["label"] == ":package: cc (build)"
+    assert cc["agents"]["resource_class"] == "x86-2x4gi"
+    assert cc["env"]["SKIP_CAPACITY"] == "2G"
+    assert cc["env"]["SKARGO_JOBS"] == "2"
+    assert cc["env"]["SKC_COMPILE_WORKERS"] == "2"
     assert "depends_on" not in cc
     assert "artifact_paths" not in cc
     assert "bin/ci_package.sh build skiplang/cc" in cc["command"]

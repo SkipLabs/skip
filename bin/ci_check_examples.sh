@@ -29,10 +29,13 @@ check_example() {
   )
 }
 
+# Ordered so mod-2 sharding balances runtime and reuses pulled Docker base
+# layers within each pod: shard 0 runs blogger + chatroom, shard 1 runs
+# hackernews + cache_invalidation.
 EXAMPLES=(
+  "blogger|blogger_default|5|https://blogger_haproxy/api/posts|event:"
   "hackernews|hackernews_default|5|https://haproxy/api/posts|data:"
   "chatroom|chatroom_default|5|https://haproxy/api/messages|data:"
-  "blogger|blogger_default|5|https://blogger_haproxy/api/posts|event:"
   "cache_invalidation|cache_invalidation_default|5|https://invalidation_proxy/api/posts|event:"
 )
 

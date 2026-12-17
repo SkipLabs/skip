@@ -287,13 +287,12 @@ JOBS: dict[str, dict[str, Any]] = {
         "commands": [f"bin/ci_compiler_tests.sh --junit-dir {JUNIT_DIR}"],
     },
     "backend-regressions": {
-        "label": ":microscope: backend-regressions (%n/%t)",
+        "label": ":microscope: backend-regressions",
         "size": "xlarge",
         "submodules": "libbacktrace",
         "env": {"SKIP_CAPACITY": "12G"},
         "depends_on": ["compiler"],
         "consumes_workspace": True,
-        "shards": 2,
         "timeout": 45,
         "abs_artifacts": [
             (
@@ -323,15 +322,15 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
-        "size": "xlarge",
+        "size": "large",
         "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
-            "SKARGO_JOBS": "16",
-            "SKC_COMPILE_WORKERS": "16",
-            "PLAYWRIGHT_WORKERS": "12",
+            "SKARGO_JOBS": "8",
+            "SKC_COMPILE_WORKERS": "8",
+            "PLAYWRIGHT_WORKERS": "8",
         },
         "candidate_toolchain": True,
         "caches": ["skdb-bin", "skdb-wasm-bin", "npm", "playwright"],
@@ -399,7 +398,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "size": "large",
         "submodules": False,
         "sidecars": "dockerd",
-        "shards": 4,
+        "shards": 2,
         "env": {"CURL_IMAGE": CURL_IMAGE},
         "timeout": 30,
         "commands": ["bin/ci_check_examples.sh"],
@@ -442,6 +441,21 @@ JOBS: dict[str, dict[str, Any]] = {
         "submodules": False,
         "timeout": 10,
         "commands": ["./bin/check_ci_images.sh"],
+    },
+}
+
+PACKAGE_MODES: dict[str, dict[str, Any]] = {
+    "build": {
+        "size": "small",
+        "env": {
+            "SKIP_CAPACITY": "2G",
+            "SKARGO_JOBS": "2",
+            "SKC_COMPILE_WORKERS": "2",
+        },
+    },
+    "tests": {
+        "size": "medium",
+        "env": {"SKIP_CAPACITY": "3G"},
     },
 }
 
@@ -985,16 +999,17 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
 def build_pkg_step(
     pkg_dir: str, pkg_name: str, mode: str, candidate: bool, image: str
 ) -> dict[str, Any]:
-    if mode not in ("tests", "build"):
+    if mode not in PACKAGE_MODES:
         raise ValueError(f"Unknown package mode: {mode}")
+    mode_defaults = PACKAGE_MODES[mode]
     override = PKG_TEST_OVERRIDES.get(pkg_dir, {}) if mode == "tests" else {}
     candidate_compiler = bool(override.get("candidate_compiler"))
     use_candidate = (not candidate_compiler) and candidate
-    size = override.get("size", "medium")
+    size = override.get("size", mode_defaults["size"])
     timeout = override.get("timeout", 20)
     shards = override.get("shards", 1)
     test_jobs = override.get("test_jobs", 4)
-    env = {"SKIP_CAPACITY": "3G", **override.get("env", {})}
+    env = {**mode_defaults["env"], **override.get("env", {})}
 
     label = (
         f":package: {pkg_name}"
