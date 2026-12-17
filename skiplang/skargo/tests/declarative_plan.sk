@@ -167,7 +167,7 @@ files = ["res/greeting.bin"]
   run_build();
   run_app("new=100:BYE");
 
-  // 5. Declarative `skargo check` succeeds.
+  // 5. Declarative `skargo check` succeeds and keeps declbuild outputs inside target/.
   chk = System.popen{
     args => Array[skargo, "check"],
     env => Map["SKARGO_BIN" => "skargo"],
@@ -176,6 +176,10 @@ files = ["res/greeting.bin"]
   T.expectTrue(
     chk.success(),
     `skargo check failed:\n${chk.stdout}\n${chk.stderr}`,
+  );
+  T.expectFalse(
+    FileSystem.exists(Path.join(app_dir, "a.out.declbuild")),
+    "skargo check must not create a.out.declbuild in the package root",
   );
 
   // 5b. When active `skc` supports `--state-db`, `dev` + `--release` + `check`

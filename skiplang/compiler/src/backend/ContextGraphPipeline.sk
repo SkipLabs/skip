@@ -140,7 +140,10 @@ private fun frontendStageId(config: Config.Config): String {
   }
 }
 
-private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
+private fun resolveDeclPlan(
+  config: Config.Config,
+  stateDbOpt: ?String,
+): ?DeclPlanContext {
   hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
   if (!hasDeclBuild) return None();
   if (
@@ -152,9 +155,12 @@ private fun resolveDeclPlan(config: Config.Config): ?DeclPlanContext {
     }
   };
   try {
-    objDir = `${config.output}.declbuild/${config.target}/${profileTag(
-      config,
-    )}`;
+    objBase = if (config.check && config.output == "a.out") {
+      stateDbOpt.default(config.output)
+    } else {
+      config.output
+    };
+    objDir = `${objBase}.declbuild/${config.target}/${profileTag(config)}`;
     opts = BuildDriver.makeBuildOptions(config, objDir);
     plan = config.buildPlan match {
     | Some(planPath) -> BuildPlan.parseFile(planPath)
@@ -467,7 +473,7 @@ private fun runInner(
   useExistingPersistentHeap: Bool,
 ): void {
   ReactivePipeline.checkSupported(config);
-  declOpt = resolveDeclPlan(config);
+  declOpt = resolveDeclPlan(config, stateDbOpt);
 
   durability = stateDbOpt match {
   | Some(path) ->
