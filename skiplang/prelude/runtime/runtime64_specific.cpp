@@ -26,6 +26,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <exception>
 #include <iostream>
