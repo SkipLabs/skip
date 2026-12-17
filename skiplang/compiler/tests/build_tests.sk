@@ -1727,8 +1727,10 @@ int combined_val(void) { return helper_val() + 2; }
   ctx = SKStore.Context::mcreate{};
   opts = BuildRunner.BuildOptions(target, objDir){optLevel => 2, pic => false};
   r1 = BuildRunner.runPlan(ctx, plan, opts);
-  // Two C files merged into ONE pre-LTO native object + libtest_rt.bc emitted.
+  // Two C files merged into ONE pre-LTO native object + libtest_rt.bc emitted,
+  // while compile_commands.json preserves entries for BOTH C source files.
   T.expectEq(r1.objectFiles.size(), 1);
+  T.expectEq(r1.compileCommands.size(), 2);
   T.expectTrue(r1.objectFiles[0].endsWith("_lto.o"));
   T.expectTrue(FileSystem.exists(r1.objectFiles[0]));
   bcPath = Path.join(objDir, "libtest_rt.bc");
@@ -1800,6 +1802,88 @@ int combined_val(void) { return helper_val() + 2; }
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
+fun testSamePlanEmitBitcodeAndInlineRuntimeBc(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_sameplan_bc_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  rtC = Path.join(tmpRoot, "rt.c");
+  FileSystem.writeTextFile(rtC, "int rt_helper(void) { return 7; }\n");
+  llFile = Path.join(tmpRoot, "caller.ll");
+  FileSystem.writeTextFile(
+    llFile,
+    "declare i32 @rt_helper()\ndefine i32 @call_rt() {\n  %r = call i32 @rt_helper()\n  ret i32 %r\n}\n",
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("rt", tmpRoot)],
+    Array[],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "rt",
+        "rt_c",
+        tmpRoot,
+        rtC,
+        "clang",
+        Array["-O2"],
+        Array[],
+        Array[tmpRoot],
+        Array[tmpRoot],
+        Map[],
+        Array[],
+        Array[],
+        Array[],
+        Array[],
+        Array[],
+        true,
+        Some("libskip_runtime64.bc"),
+      ),
+    ],
+    Array[],
+    Array[
+      BuildPlan.LlvmTranslationUnit(
+        "rt",
+        "caller_ll",
+        tmpRoot,
+        llFile,
+        Array[],
+        true,
+      ),
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  opts = BuildRunner.BuildOptions(target, objDir){
+    optLevel => 2,
+    pic => false,
+    runtimeSearchStrict => true,
+  };
+  res = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(res.objectFiles.size(), 2);
+  _ = System.subprocess(Array["rm", "-rf", "--", tmpRoot])
+}
+
+fun testExpandFlagGroupsPreservesDefines(): void {
+  prof = BuildProfiles.Profiles(
+    Map[
+      "nonpic" => BuildProfiles.FlagGroup(
+        "nonpic",
+        Array["-fno-pie"],
+        Array["STATIC_MODE=1"],
+      ),
+    ],
+    Map[],
+    Map[],
+    Array[],
+  );
+  expanded = prof.expandFlagGroups("u", Array["nonpic"]);
+  T.expectTrue(expanded.contains("-fno-pie"));
+  T.expectTrue(expanded.contains("-DSTATIC_MODE=1"))
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1860,6 +1944,14 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "runner_pre_lto_c_unit_and_no_stamps",
         func => () ~> testRunnerPreLtoCUnitAndNoStamps(),
+      },
+      T.Test{
+        name => "same_plan_emit_bitcode_and_inline_runtime_bc",
+        func => () ~> testSamePlanEmitBitcodeAndInlineRuntimeBc(),
+      },
+      T.Test{
+        name => "expand_flag_groups_preserves_defines",
+        func => () ~> testExpandFlagGroupsPreservesDefines(),
       },
     ],
   )

@@ -302,16 +302,31 @@ class Build(
       bc_objs = bitcode_objects_from_files(this.files_, dst)?;
       this.compile_bitcode_objects(bc_objs)?;
       linked_bc = this.emit_bitcode_.default(Path.join(dst, `${lib_stem}.bc`));
+      linked_bc_dir = Path.dirname(linked_bc);
+      if (
+        !linked_bc_dir.isEmpty() &&
+        linked_bc_dir != "." &&
+        !FileSystem.exists(linked_bc_dir)
+      ) {
+        mkdir_cmd = mutable ProcessBuilder("mkdir");
+        mkdir_cmd.args(Array["-p", "--", linked_bc_dir]);
+        this.run_cmd(mkdir_cmd)?
+      };
       linked_bc_tmp = `${linked_bc}.tmp.${Time.time_ns()}`;
       opt_bc = Path.join(dst, `${lib_stem}.opt.bc`);
       lto_obj = Path.join(dst, `${lib_stem}_lto.o`);
       link_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("llvm-link"));
       link_cmd.args(bc_objs.map(o -> o.dst));
       link_cmd.args(Array["-o", linked_bc_tmp]);
-      this.run_cmd(link_cmd)?;
+      this.run_cmd(link_cmd, Some(linked_bc_tmp))?;
       opt_level = this.get_opt_level()?;
+      llvm_opt_level = opt_level match {
+      | "g" -> "1"
+      | "fast" -> "3"
+      | other -> other
+      };
       opt_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("opt"));
-      opt_cmd.arg(`-O${opt_level}`);
+      opt_cmd.arg(`-O${llvm_opt_level}`);
       opt_cmd.args(Array[linked_bc_tmp, "-o", opt_bc]);
       this.run_cmd(opt_cmd, Some(linked_bc_tmp))?;
       target = this.get_target()?;

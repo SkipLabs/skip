@@ -203,6 +203,10 @@ fun main(): void {
     );
     skipExit(2)
   };
+  if (stateDbOpt == Some("")) {
+    print_error("--state-db requires a non-empty path\n");
+    skipExit(2)
+  };
   if (
     stateDbOpt.isSome() &&
     (isInit || isData || results.maybeGetString("batch").isSome())
@@ -215,7 +219,7 @@ fun main(): void {
   useContextGraph =
     stateDbOpt.isSome() ||
     (Environ.varOpt("SKC_CONTEXT_GRAPH").isSome() &&
-      !oneShot &&
+      !rawOneShot &&
       !isInit &&
       !isData &&
       results.maybeGetString("batch").isNone());

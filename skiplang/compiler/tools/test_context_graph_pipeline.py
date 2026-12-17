@@ -538,6 +538,76 @@ symbol = "res_msg_bin"
         )
         self.assertIn("--one-shot cannot be combined", bad.stderr)
 
+    def test_stale_sklib_package_pruned_on_shared_state_db(self):
+        # Build a named sklib package (`pkg_stale`) into shared --state-db,
+        # then build an unrelated anonymous program sharing the same --state-db
+        # that does NOT link `pkg_stale`. Stale definitions from `pkg_stale`
+        # must be pruned so they cannot leak into the second build.
+        lib_src = self.write(
+            "stale_pkg.sk",
+            "module StalePkg; fun secret(): Int { 123 } module end;\n",
+        )
+        lib_out = self.root / "target" / "libpkg_stale.sklib"
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--emit=sklib",
+                "--sklib-name",
+                "pkg_stale",
+                "-o",
+                str(lib_out),
+                str(lib_src),
+            ]
+        )
+
+        # Now compile an anonymous program that tries to call StalePkg.secret()
+        # without passing libpkg_stale.sklib; it MUST fail with unbound name.
+        app_src = self.write(
+            "uses_stale.sk",
+            "fun main(): void { print_string(`${StalePkg.secret()}`) }\n",
+        )
+        bad = self.run_skc(
+            ["--state-db", str(self.db), "--check", str(app_src)],
+            expect_ok=False,
+        )
+        self.assertIn("StalePkg", bad.stderr)
+
+    def test_state_db_parent_dir_empty_flag_and_output_drift_relink(self):
+        src = self.write(
+            "drift_app.sk",
+            'fun main(): void { print_string("hello") }\n',
+        )
+        # Empty --state-db must be rejected cleanly with non-zero exit.
+        bad_empty = self.run_skc(
+            ["--state-db", "", "--check", str(src)],
+            expect_ok=False,
+        )
+        self.assertIn("--state-db requires a non-empty path", bad_empty.stderr)
+
+        # Missing parent directories for --state-db must be created automatically.
+        nested_db = self.root / "nested" / "sub" / "state.db"
+        out_bin = self.root / "target" / "shared_out"
+        self.run_skc(
+            ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
+        )
+        self.assertTrue(nested_db.exists())
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
+
+        # Overwrite the same -o path externally (e.g. another profile or stale
+        # artifact); rebuilding with -O0 must detect output drift and relink.
+        out_bin.write_bytes(b"corrupted-by-other-profile")
+        res = self.run_skc(
+            ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
+        )
+        st_relink = parse_cg_trace(res.stderr)
+        self.assertTrue(find_stage(st_relink, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

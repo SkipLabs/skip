@@ -260,9 +260,44 @@ fun writeFiles(
       _ ~> "",
       make_input_source_path,
     )
+  };
+
+  // Retire any named package written by a previous `writeFiles` invocation
+  // (e.g. a dropped `.sklib` dependency or previous `--sklib-name` build)
+  // that is no longer active on this shared `--state-db` / `--data` context.
+  activePackages = mutable UnorderedSet<String>[];
+  lib_name_opt.each(name -> _ = activePackages.maybeInsert(name));
+  for (dep_name => _ in dependencies) {
+    _ = activePackages.maybeInsert(dep_name)
+  };
+  context.getPersistent(kWriteFilesPackagesKey).each(prevFile -> {
+    for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
+      if (!activePackages.contains(oldName)) {
+        updatePackageFiles(
+          context,
+          Some(oldName),
+          InputPackageFiles("", Array[]),
+          _ ~> "",
+          make_input_source_path,
+        );
+        updatePackageEnv(context, Some(oldName), Array[])
+      }
+    }
+  });
+  prevPackages = context
+    .getPersistent(kWriteFilesPackagesKey)
+    .map(f -> DeclarativeModuleListFile::type(f).names)
+    .default(Array[]);
+  curPackages = activePackages.collect(Array).sorted();
+  if (curPackages != prevPackages) {
+    context.setPersistent(
+      kWriteFilesPackagesKey,
+      DeclarativeModuleListFile(curPackages),
+    )
   }
 }
 
+const kWriteFilesPackagesKey: String = "FILECACHE_WRITE_FILES_PACKAGES";
 const kDeclarativeModulesKey: String = "FILECACHE_DECLARATIVE_MODULES";
 
 private class DeclarativeModuleListFile(
@@ -306,6 +341,12 @@ fun writeDeclarativeModules(
     // Keep per-module env hermetic: only declared module env vars + SKC_VERSION
     // (never persist arbitrary host process secrets from Environ.vars()).
     modEnv = mod.envVars.clone();
+    if (!modEnv.containsKey("SKC_SRC_HASH")) {
+      modEnv.set("SKC_SRC_HASH", "unknown")
+    };
+    if (!modEnv.containsKey("GIT_COMMIT_HASH")) {
+      modEnv.set("GIT_COMMIT_HASH", "unknown")
+    };
     modEnv.set("SKC_VERSION", kSkcVersion);
     updatePackageEnv(
       context,

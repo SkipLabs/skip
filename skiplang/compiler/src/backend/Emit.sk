@@ -2808,7 +2808,7 @@ mutable class FunEmitter(
     };
     for (s in resolved) {
       this.useDecl(s);
-      this.refs.insert(s.symbol)
+      this.addRef(s.symbol)
     };
     ret = returnType(resultTypes);
     rawRet = if (results.size() == 1) {
@@ -2966,6 +2966,11 @@ mutable class FunEmitter(
       this.line("unreachable")
     };
     this.label(heapLbl);
+    recvBase = this.irTy(args[0]).cls.typ.generic.nameStr();
+    scopedSlot = recvBase + "::" + slotKey;
+    if (this.virtualCallSlotSet.maybeInsert(scopedSlot)) {
+      this.virtualCallSlots.push(scopedSlot)
+    };
     vtp = this.fresh();
     this.line(
       `${vtp} = getelementptr inbounds i8, ptr ${recv}, i64 ${-this.objHeaderSize()}`,
@@ -4876,7 +4881,7 @@ mutable class FunEmitter(
       // LLVM can fold exhaustive TypeSwitch/IntSwitch defaults away instead of
       // keeping a branch to SKIP_unreachableWithExplanation.
       this.line("unreachable")
-    | IR.Unreachable(why) -> this.abort(`Unreachable: ${why}`)
+    | IR.Unreachable(why) -> this.abort(why)
     | IR.YieldBreak() -> invariant_violation(`${t} outside of a coroutine body`)
     }
   }
