@@ -296,6 +296,43 @@ private fun collect_or_alt_keys(
   }
 }
 
+mutable class ClassSetCache{
+  mutable active_constraints: TUtils.TparamConstraints,
+  mutable active_map: mutable UnorderedMap<N.Type__, ClassSet>,
+  mutable overflow: ?mutable UnorderedMap<
+    TUtils.TparamConstraints,
+    mutable UnorderedMap<N.Type__, ClassSet>,
+  > = None(),
+} {
+  readonly fun chill(): ClassSetCache {
+    static{
+      active_constraints => this.active_constraints,
+      active_map => this.active_map.chill(),
+      overflow => this.overflow.map(m -> m.map((_, y) -> y.chill())),
+    }
+  }
+
+  mutable fun getMap(
+    constraints: TUtils.TparamConstraints,
+  ): mutable UnorderedMap<N.Type__, ClassSet> {
+    if (this.active_constraints.isPhysEq(constraints)) {
+      return this.active_map
+    };
+    ov = this.overflow match {
+    | Some(m) -> m
+    | None() ->
+      m = mutable UnorderedMap[];
+      m.set(this.active_constraints, this.active_map);
+      this.!overflow = Some(m);
+      m
+    };
+    next_map = ov.getOrAdd(constraints, () -> mutable UnorderedMap[]);
+    this.!active_constraints = constraints;
+    this.!active_map = next_map;
+    next_map
+  }
+}
+
 mutable class Env{
   /* Don't try and simplify the class map (etc.) when we're not in
    * counterexample generation mode. */
@@ -303,10 +340,7 @@ mutable class Env{
   /* We memoize class maps, and index them by the type we're generating the
    * class map for. This way we can handle GADTs too (since we specialize the
    * type based on the constructor). */
-  class_sets: mutable UnorderedMap<
-    TUtils.TparamConstraints,
-    mutable UnorderedMap<N.Type__, ClassSet>,
-  >,
+  class_sets: mutable ClassSetCache,
   // How many, and how deeply should we generate counterexamples?
   counterexample_depth: Int,
   // Single-pass reachability tracker for Pat_or alternatives in the arm
@@ -327,10 +361,9 @@ mutable class Env{
   typing_env: SkipTypingUtils.Env,
 } {
   readonly fun chill(): Env {
-    class_sets = this.class_sets.map((_, y) -> y.chill());
     static{
       generating_counterexamples => this.generating_counterexamples,
-      class_sets,
+      class_sets => this.class_sets.chill(),
       counterexample_depth => this.counterexample_depth,
       or_reach => None(),
       gadt_refined => this.gadt_refined,
@@ -363,7 +396,11 @@ class Non_exhaustive_match(
 /*             Class Set                                                   */
 /***************************************************************************/
 
-value class ClassSet(private inner: SSet) {
+value class ClassSet(private inner: SSet, private has_any_open: Bool = false) {
+  static fun fromSet(inner: SSet): this {
+    static(inner, inner.any(TUtils.is_open_witness))
+  }
+
   // true iff we contain the given class or base class, or any concrete children
   fun contains(context: mutable SKStore.Context, n: N.Name): Bool {
     this.inner.contains(n.i1) ||
@@ -381,17 +418,23 @@ value class ClassSet(private inner: SSet) {
     | A.KClass() -> this.inner.contains(cd.name.i1)
     | A.KBase() ->
       cd.concrete_children.any(this.inner.contains) ||
-        TUtils.open_witnesses_of_base(context, cd).any(this.inner.contains)
+        (this.has_any_open &&
+          TUtils.open_witnesses_of_base(context, cd).any(this.inner.contains))
     }
   }
 
   fun hasOpenWitness(context: mutable SKStore.Context, cd: N.Class_def): Bool {
-    (cd.kind is A.KBase()) &&
+    this.has_any_open &&
+      (cd.kind is A.KBase()) &&
       TUtils.open_witnesses_of_base(context, cd).any(this.inner.contains)
   }
 
   fun isEmpty(): Bool {
     this.inner.isEmpty()
+  }
+
+  fun any(f: String -> Bool): Bool {
+    this.inner.any(f)
   }
 
   fun validChildren(cd: N.Class_def): SSet {
@@ -410,7 +453,11 @@ value class ClassSet(private inner: SSet) {
   // Assumes that the inbound predicate knows that the ClassSet only contains
   // KClasses
   fun filterRaw(p: String -> Bool): this {
-    ClassSet(this.inner.filter(p))
+    filtered = this.inner.filter(p);
+    ClassSet(
+      filtered,
+      this.has_any_open && filtered.any(TUtils.is_open_witness),
+    )
   }
 
   fun first(): String {
@@ -1191,13 +1238,32 @@ fun build_class_set(
   env: mutable Env,
   ty: TAst.Type_,
 ): ClassSet {
-  prom_ty = promote(context, env, ty);
-  unfolded = Types.fill_vars(env.typing_acc.subst, prom_ty);
-  inner_map = env.class_sets.getOrAdd(env.typing_acc.tparam_constraints, () -> {
-    mutable UnorderedMap[]
-  });
+  direct = Types.unfold_type(env.typing_acc.subst, ty);
+  unfolded = direct.i1 match {
+  | N.Tanything()
+  | N.Tnever _
+  | N.Tfrozen _
+  | N.TnonNullable _
+  | N.Tawaitable _
+  | N.Tfun _ ->
+    return ClassSet(SSet[], false)
+  | N.Tapply(_, _, targs)
+  | N.Tpromoted(
+    _,
+    _,
+    _,
+    _,
+    _,
+    targs,
+  ) if (targs.isEmpty()) ->
+    direct
+  | _ ->
+    prom_ty = promote(context, env, ty);
+    Types.fill_vars(env.typing_acc.subst, prom_ty)
+  };
+  inner_map = env.class_sets.getMap(env.typing_acc.tparam_constraints);
   inner_map.getOrAdd(unfolded.i1, () -> {
-    ClassSet(
+    ClassSet::fromSet(
       SkipTypingUtils.build_match_class_set(
         context,
         next_id,
@@ -1415,7 +1481,13 @@ private fun is_parameterized_base_class(
   env: mutable Env,
   ty: TAst.Type_,
 ): Bool {
-  unfolded = Types.unfold_type(env.typing_acc.subst, promote(context, env, ty));
+  direct = Types.unfold_type(env.typing_acc.subst, ty);
+  unfolded = direct.i1 match {
+  | N.Tapply _
+  | N.Tpromoted _ ->
+    direct
+  | _ -> Types.unfold_type(env.typing_acc.subst, promote(context, env, ty))
+  };
   unfolded.i1 match {
   | N.Tapply(_, name, targs)
   | N.Tpromoted(_, _, _, _, name, targs) ->
@@ -1439,7 +1511,20 @@ private fun should_split_gadt_wildcard(
   if (env.gadt_split_budget <= 0 || rest_tys.isEmpty() || class_set.isEmpty()) {
     return false
   };
-  unfolded = Types.unfold_type(env.typing_acc.subst, promote(context, env, ty));
+  subst = env.typing_acc.subst;
+  direct = Types.unfold_type(subst, ty);
+  unfolded = direct.i1 match {
+  | N.Tapply(_, _, targs)
+  | N.Tpromoted(_, _, _, _, _, targs) ->
+    if (targs.isEmpty()) return false;
+    direct
+  | N.Tnamed _
+  | N.Tdefault _
+  | N.Tparam _
+  | N.Tvar _ ->
+    Types.unfold_type(subst, promote(context, env, ty))
+  | _ -> return false
+  };
   unfolded.i1 match {
   | N.Tapply(_, name, targs)
   | N.Tpromoted(
@@ -1450,29 +1535,15 @@ private fun should_split_gadt_wildcard(
     name,
     targs,
   ) if (!targs.isEmpty()) ->
-    cd = SkipNaming.getClass(context, name);
-    if (cd.kind != A.KBase()) return false;
-    if (!targs.any(ta -> type_contains_tparam(env.typing_acc.subst, ta))) {
+    if (!targs.any(ta -> type_contains_tparam(subst, ta))) {
       return false
     };
-    class_set.toList().any(child_name -> {
+    cd = SkipNaming.getClass(context, name);
+    if (cd.kind != A.KBase()) return false;
+    class_set.any(child_name -> {
       if (TUtils.is_open_witness(child_name)) return false;
       child_cd = SkipNaming.getClass(context, (ty.i0, child_name));
-      child_cd.tparams.any(tp -> !tp.i3.isEmpty()) ||
-        child_cd.extends_.any((par_name, ext_targs, par) ->
-          par_name.i1 == name.i1 &&
-            (!par.conditions.isEmpty() ||
-              {
-                seen_tparams = mutable UnorderedSet[];
-                ext_targs.any(ext_arg ->
-                  ext_arg.i1 match {
-                  | N.Tanything() -> false
-                  | N.Tparam(_, _, tp_id, _) -> !seen_tparams.maybeInsert(tp_id)
-                  | _ -> true
-                  }
-                )
-              })
-        )
+      TUtils.child_can_refine_tparams(name, child_cd)
     })
   | _ -> false
   }
@@ -1490,8 +1561,6 @@ fun specialize_type(
 ): (List<TAst.Type_>, mutable Env) {
   pos = TAstUtils.pattern_pos(pat);
   (ty, rest_tys) = ty_pop(tys);
-  ty1 = Types.fill_vars(env.typing_acc.subst, ty);
-  prom_ty = promote(context, env, N.unfold_tnamed(ty1));
   TAstUtils.pattern_of__(pat) match {
   | TAst.Pat_type(tid, castType, Some _) ->
     name = resolve_tid(tid);
@@ -1502,7 +1571,12 @@ fun specialize_type(
         env,
         N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, castType)),
       )
-    | _ -> prom_ty
+    | _ ->
+      promote(
+        context,
+        env,
+        N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, ty)),
+      )
     };
     (ty_env, ty_acc, (param_tys, _, _)) = TUtils.instantiate_pattern_object(
       context,
@@ -1536,14 +1610,25 @@ fun specialize_type(
     }
   | TAst.Pat_type(TAst.Tid_tparam _, _, None()) -> (rest_tys, env)
   | TAst.Pat_type(tid, _castType, None()) ->
-    (is_abstract_ty, _) = class_def_of_tid(context, env, tid);
-    name = resolve_tid(tid);
-    if (
-      is_abstract_ty ||
-      SkipNaming.getClass(context, name).kind == A.KTrait()
-    ) {
+    if (rest_tys.isEmpty() || !type_contains_tparam(env.typing_acc.subst, ty)) {
+      return (rest_tys, env)
+    };
+    (skip, name) = tid match {
+    | TAst.Tid_object(n, _) ->
+      (SkipNaming.getClass(context, n).kind == A.KTrait(), n)
+    | _ ->
+      (is_abstract_ty, _) = class_def_of_tid(context, env, tid);
+      n = resolve_tid(tid);
+      (is_abstract_ty || SkipNaming.getClass(context, n).kind == A.KTrait(), n)
+    };
+    if (skip) {
       (rest_tys, env)
     } else {
+      prom_ty = promote(
+        context,
+        env,
+        N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, ty)),
+      );
       try {
         (
           ty_env,
@@ -2307,6 +2392,9 @@ fun is_useful_helper(
       pos = TAstUtils.pattern_pos(pat);
       /* Grab the type for this column in our pattern match */
       (top_ty, rest_tys) = ty_pop(curr_ty);
+      if (p.isEmpty() && !env.gadt_refined && rest_tys.isEmpty()) {
+        return (true, env)
+      };
       class_set = build_class_set(context, next_id, env, top_ty);
       if (
         env.gadt_refined &&
@@ -2345,18 +2433,16 @@ fun is_useful_helper(
       | _ ->
         /* Case: the ctors that we've found _aren't_ complete */
         dflt_matrix = default_matrix(p);
-        will_split = should_split_gadt_wildcard(
-          context,
-          env,
-          top_ty,
-          rest_tys,
-          class_set,
-        );
-        /* When we will split a GADT wildcard on demand, run the unrefined
-         * default-matrix check without `or_reach` so uninhabited Pat_or
-         * alternatives in `qs` are not prematurely marked reached before
-         * per-constructor GADT constraints are applied. */
-        dflt_check_env = if (will_split) {
+        /* When `or_reach` is active and we will split a GADT wildcard on
+         * demand, run the unrefined default-matrix check without `or_reach` so
+         * uninhabited Pat_or alternatives in `qs` are not prematurely marked
+         * reached before per-constructor GADT constraints are applied. When
+         * `or_reach` is None (common case), defer `should_split_gadt_wildcard`
+         * until `dflt_useful` is actually true. */
+        prechecked_split =
+          env.or_reach.isSome() &&
+          should_split_gadt_wildcard(context, env, top_ty, rest_tys, class_set);
+        dflt_check_env = if (prechecked_split) {
           env with {or_reach => None()}
         } else {
           env
@@ -2373,7 +2459,18 @@ fun is_useful_helper(
           dflt_matrix,
           qs,
         );
-        if (dflt_useful && will_split) {
+        if (
+          dflt_useful &&
+          (prechecked_split ||
+            (env.or_reach.isNone() &&
+              should_split_gadt_wildcard(
+                context,
+                env,
+                top_ty,
+                rest_tys,
+                class_set,
+              )))
+        ) {
           /* On-demand GADT wildcard splitting (Garrigue & Le Normand 2015):
            * check whether any concrete constructor of this GADT actually
            * admits a useful completion once its type constraints are applied

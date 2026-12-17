@@ -52,7 +52,10 @@ fun make_exhaustive_pattern_env(
   typing_env = env;
   typing_acc = acc;
   counterexample_depth = 5;
-  class_sets = mutable UnorderedMap[];
+  class_sets = mutable Exhaustive.ClassSetCache{
+    active_constraints => acc.tparam_constraints,
+    active_map => mutable UnorderedMap[],
+  };
   ex_env = mutable Exhaustive.Env{
     generating_counterexamples,
     sort_named_params,
