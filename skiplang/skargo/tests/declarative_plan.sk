@@ -490,7 +490,10 @@ opt-flags = ["-O2"]
 
 @test
 fun test_declarative_plan_pure_llvm_unit(): void {
-  help = System.popen{args => Array["skc", "--help"], env => Map[]}.fromSuccess();
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map[],
+  }.fromSuccess();
   if (!help.success() || !help.stdout.contains("--plan")) {
     return void
   };
@@ -519,7 +522,10 @@ opt-flags = ["-O2"]
 `,
   );
   ir_path = Path.join(app_dir, "ir/helper.ll");
-  write_file(ir_path, "define i64 @decl_pure_llvm_magic() {\n  ret i64 77\n}\n");
+  write_file(
+    ir_path,
+    "define i64 @decl_pure_llvm_magic() {\n  ret i64 77\n}\n",
+  );
   write_file(
     Path.join(app_dir, "src/main.sk"),
     "@cpp_extern(\"decl_pure_llvm_magic\")\n@no_alloc\nnative fun declPureLlvmMagic(): Int;\n" +
