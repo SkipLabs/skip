@@ -55,16 +55,23 @@ RUST_IMAGE = "mistralaibase.azurecr.io/rust:1.99"
 CURL_IMAGE = "curlimages/curl:8.11.1"
 
 WORKSPACE_ARCHIVE = ".buildkite-artifacts/compiler-workspace.tar.gz"
+COMPILER_AUX_WORKSPACE_ARCHIVE = (
+    ".buildkite-artifacts/compiler-aux-workspace.tar.gz"
+)
 STAGE0_WORKSPACE_ARCHIVE = ".buildkite-artifacts/stage0-workspace.tar.gz"
 TREE_SITTER_CRATE_ARCHIVE = ".buildkite-artifacts/tree-sitter-skip-crate.tar.gz"
 WORKSPACE_PATHS = [
-    "skiplang/compiler/stage1/bin",
+    "skiplang/compiler/stage1/bin/skc",
     "skiplang/compiler/stage1/lib",
     "skiplang/compiler/stage1/target/host/release/deps/*.sklib",
     "skiplang/compiler/stage0/bin",
     "skiplang/compiler/stage0/lib/*.a",
     "skiplang/compiler/stage0/lib/*.sklib",
     "skiplang/prelude/build/libbacktrace.a",
+]
+COMPILER_AUX_WORKSPACE_PATHS = [
+    "skiplang/compiler/stage1/bin/skfmt",
+    "skiplang/compiler/stage1/bin/skargo",
 ]
 STAGE0_WORKSPACE_PATHS = [
     "skiplang/compiler/stage0/bin",
@@ -228,7 +235,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "commands": ["bin/ci_stage0_build.sh"],
     },
     "compiler": {
-        "label": ":hammer: compiler (stage1 + runtime regressions)",
+        "label": ":hammer: compiler (stage1 skc)",
         "size": "xlarge",
         "submodules": "bootstrap",
         "env": {
@@ -241,9 +248,26 @@ JOBS: dict[str, dict[str, Any]] = {
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
         "log_files": [
             "skiplang/compiler/runs/ci-compiler-build/command.log",
-            "/tmp/runtime-regressions.log",
         ],
         "commands": ["bin/ci_compiler_build.sh"],
+    },
+    "compiler-aux": {
+        "label": ":wrench: compiler-aux (skfmt + skargo + runtime tests)",
+        "size": "large",
+        "submodules": "bootstrap",
+        "env": {
+            "SKIP_CAPACITY": "12G",
+            "SKC_COMPILE_WORKERS": "8",
+        },
+        "caches": ["stage0"],
+        "timeout": 90,
+        "produces_aux_workspace": True,
+        "artifact_paths": ["skiplang/compiler/runs/**/*"],
+        "log_files": [
+            "skiplang/compiler/runs/ci-compiler-aux/command.log",
+            "/tmp/runtime-regressions.log",
+        ],
+        "commands": ["bin/ci_compiler_aux.sh"],
     },
     "compiler-tests": {
         "label": ":test_tube: compiler-tests",
@@ -253,8 +277,9 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "12G",
             "SKC_COMPILE_WORKERS": "16",
         },
-        "depends_on": ["compiler"],
+        "depends_on": ["compiler", "compiler-aux"],
         "consumes_workspace": True,
+        "consumes_aux_workspace": True,
         "timeout": 60,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
         "log_files": ["skiplang/compiler/runs/ci-compiler-tests/command.log"],
@@ -803,6 +828,8 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     artifact_paths: list[str] = []
     if job.get("produces_workspace"):
         artifact_paths.append(WORKSPACE_ARCHIVE)
+    if job.get("produces_aux_workspace"):
+        artifact_paths.append(COMPILER_AUX_WORKSPACE_ARCHIVE)
     if job.get("produces_stage0_workspace"):
         artifact_paths.append(STAGE0_WORKSPACE_ARCHIVE)
     artifact_paths.extend(job.get("artifact_paths", []))
@@ -825,6 +852,11 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
         )
         cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
+    if job.get("consumes_aux_workspace"):
+        cmds.append(
+            f'buildkite-agent artifact download "{COMPILER_AUX_WORKSPACE_ARCHIVE}" .'
+        )
+        cmds.append(f"tar -xzf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}")
     if use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{STAGE0_WORKSPACE_ARCHIVE}" .'
@@ -852,6 +884,14 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         tar_paths = " \\\n  ".join(WORKSPACE_PATHS)
         cmds.append(
             f"tar -czf {shlex.quote(WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
+        )
+    if job.get("produces_aux_workspace"):
+        archive_parent = str(Path(COMPILER_AUX_WORKSPACE_ARCHIVE).parent)
+        cmds.append(f"mkdir -p {shlex.quote(archive_parent)}")
+        cmds.append("shopt -s nullglob")
+        tar_paths = " \\\n  ".join(COMPILER_AUX_WORKSPACE_PATHS)
+        cmds.append(
+            f"tar -czf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
         )
     if job.get("produces_stage0_workspace"):
         archive_parent = str(Path(STAGE0_WORKSPACE_ARCHIVE).parent)
@@ -905,7 +945,7 @@ def build_pkg_step(
         label = f"{label} (%n/%t)"
 
     deps = (
-        ["compiler"]
+        ["compiler", "compiler-aux"]
         if candidate_compiler
         else (["stage0"] if use_candidate else [])
     )
@@ -915,6 +955,10 @@ def build_pkg_step(
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
         )
         cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
+        cmds.append(
+            f'buildkite-agent artifact download "{COMPILER_AUX_WORKSPACE_ARCHIVE}" .'
+        )
+        cmds.append(f"tar -xzf {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}")
     elif use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{STAGE0_WORKSPACE_ARCHIVE}" .'
