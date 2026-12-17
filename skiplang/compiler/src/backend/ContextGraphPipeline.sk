@@ -63,7 +63,7 @@ private class BackendArtifactsFile(
 
 private class LinkInputFile(
   config: Config.Config,
-  staticLibStamps: Array<(String, Int)>,
+  staticLibHashes: Array<(String, String)>,
   forceRev: Int,
   declPlan: ?(BuildPlan.Plan, BuildRunner.PreparedPlan) = None(),
 ) extends SKStore.File
@@ -932,11 +932,13 @@ private fun runInner(
       ctx = tx.unsafeContext();
       ctx.!debugMode = debugStore;
       linkCfgDir = ensureLinkGraph(ctx);
-      stamps = config.static_libraries.map(p ->
+      libHashes = config.static_libraries.map(p ->
         (
           p,
-          if (FileSystem.exists(p)) FileSystem.getLastModificationTime(p) else {
-            -1
+          if (FileSystem.exists(p)) {
+            BuildManifest.hashFileOnDisk(p)
+          } else {
+            "missing"
           },
         )
       );
@@ -948,7 +950,7 @@ private fun runInner(
         prevRev
       };
       declPlanOpt = declOpt.map(dc -> (dc.plan, dc.prepared with {now => 0}));
-      newInput = LinkInputFile(config, stamps, nextRev, declPlanOpt);
+      newInput = LinkInputFile(config, libHashes, nextRev, declPlanOpt);
       linkCfgDir.writeArray(ctx, SKStore.IID(0), Array[newInput])
     })
   };

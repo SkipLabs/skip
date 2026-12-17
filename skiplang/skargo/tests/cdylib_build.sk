@@ -89,12 +89,12 @@ fun test_cdylib_lib_build_compiles_once(): void {
   T.expectTrue(build.success(), build.stderr);
   T.expectEq(
     count_lines_containing(build.stderr, "Compiling: depffi v0.1.0 [lib]"),
-    1,
+    0,
     build.stderr,
   );
   T.expectEq(
     count_lines_containing(build.stderr, "Compiling: cdylibffi v0.1.0 [lib]"),
-    1,
+    0,
     build.stderr,
   );
   T.expectEq(
@@ -157,12 +157,12 @@ fun test_cdylib_with_bin_lib_build_compiles_once(): void {
   T.expectTrue(build.success(), build.stderr);
   T.expectEq(
     count_lines_containing(build.stderr, "Compiling: depapp v0.1.0 [lib]"),
-    1,
+    0,
     build.stderr,
   );
   T.expectEq(
     count_lines_containing(build.stderr, "Compiling: cdylibapp v0.1.0 [lib]"),
-    1,
+    0,
     build.stderr,
   );
   T.expectEq(
@@ -223,6 +223,14 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
   T.expectTrue(check.success(), check.stderr);
   T.expectEq(
     count_lines_containing(check.stderr, "Compiling: depcheck v0.1.0 [lib]"),
+    0,
+    check.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(
+      check.stderr,
+      "Checking: cdylibcheck v0.1.0 [cdylib]",
+    ),
     1,
     check.stderr,
   )
@@ -271,6 +279,14 @@ fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
   T.expectTrue(app_test.stdout.contains("test_exported"), app_test.stdout);
   T.expectEq(
     count_lines_containing(app_test.stderr, "Compiling: deptest v0.1.0 [lib]"),
+    0,
+    app_test.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(
+      app_test.stderr,
+      "Compiling: cdylibtest v0.1.0 [__merged]",
+    ),
     1,
     app_test.stderr,
   );

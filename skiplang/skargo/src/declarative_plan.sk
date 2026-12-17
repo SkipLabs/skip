@@ -916,6 +916,7 @@ private fun emit_declarative_plan_toml(
   profile: String,
   is_cdylib: Bool,
   include_dev_deps: Bool,
+  build_script_outputs: readonly Map<String, BuildScriptOutput> = Map[],
 ): String {
   is_release = (profile == "release");
   opt_level = if (is_release) 2 else 0;
@@ -933,6 +934,23 @@ private fun emit_declarative_plan_toml(
   pkg_set = mutable UnorderedSet<String>[];
   for (pkg in ordered_pkgs) _ = pkg_set.maybeInsert(pkg.name());
 
+  // When a dev-dependency (e.g. `sktest` or `cli` when testing `std`) depends
+  // on `root_pkg`, emitting `root_pkg`'s dev-deps on the `root_pkg` module
+  // itself would create a module cycle (`std -> sktest -> std`). Split the
+  // root's extra test sources into a separate leaf `[[module]]` depending on
+  // `root_pkg` + its dev-deps, matching the DAG used by the `.sklib` path.
+  split_root_tests =
+    include_dev_deps &&
+    !extra_root_skip_srcs.isEmpty() &&
+    ordered_pkgs.any(p ->
+      p != root_pkg &&
+        p.manifest.dependencies.any(d ->
+          d.kind is NormalDep _ && d.name == root_pkg.name()
+        )
+    );
+  root_test_mod_env: ?Map<String, String> = None();
+  root_test_dev_deps = mutable Vector<String>[];
+
   for (pkg in ordered_pkgs) {
     spec = pkg.manifest.build;
     profiles = decl_load_pkg_profiles(pkg, ws_root);
@@ -943,11 +961,23 @@ private fun emit_declarative_plan_toml(
     dep_names = mutable Vector<String>[];
     dep_seen = mutable UnorderedSet<String>[];
     for (d in pkg.manifest.dependencies) {
-      if (
-        d.kind is NormalDep _ ||
-        (pkg == root_pkg && include_dev_deps && d.kind is DevelopmentDep _)
-      ) {
+      if (d.kind is NormalDep _) {
         if (pkg_set.contains(d.name) && dep_seen.maybeInsert(d.name)) {
+          dep_names.push(d.name)
+        }
+      } else if (
+        pkg == root_pkg &&
+        include_dev_deps &&
+        d.kind is DevelopmentDep _
+      ) {
+        if (split_root_tests) {
+          if (
+            pkg_set.contains(d.name) &&
+            !root_test_dev_deps.contains(d.name)
+          ) {
+            root_test_dev_deps.push(d.name)
+          }
+        } else if (pkg_set.contains(d.name) && dep_seen.maybeInsert(d.name)) {
           dep_names.push(d.name)
         }
       }
@@ -987,7 +1017,7 @@ private fun emit_declarative_plan_toml(
         if (skip_seen.maybeInsert(abs)) skip_srcs.push(abs)
       }
     );
-    if (pkg == root_pkg) {
+    if (pkg == root_pkg && !split_root_tests) {
       for (s in extra_root_skip_srcs) {
         abs = decl_resolve(root, s);
         if (skip_seen.maybeInsert(abs)) skip_srcs.push(abs)
@@ -995,6 +1025,7 @@ private fun emit_declarative_plan_toml(
     };
 
     preambles = mutable Vector<String>[];
+    preamble_seen = mutable UnorderedSet<String>[];
     mod_link_args = mutable Vector<String>[];
     wasm_ver_sym: ?String = None();
     for (to in spec.targets) {
@@ -1002,7 +1033,10 @@ private fun emit_declarative_plan_toml(
       for (es in decl_expand_globs(root, to.extra_sources, Array[])) {
         if (skip_seen.maybeInsert(es)) skip_srcs.push(es)
       };
-      for (pre in to.preambles) preambles.push(decl_resolve(root, pre));
+      for (pre in to.preambles) {
+        abs = decl_resolve(root, pre);
+        if (preamble_seen.maybeInsert(abs)) preambles.push(abs)
+      };
       for (lg in to.link_groups) {
         profiles.link_groups.maybeGet(lg) match {
         | Some(flags) -> mod_link_args.extend(flags)
@@ -1011,6 +1045,16 @@ private fun emit_declarative_plan_toml(
       };
       to.wasm_version_symbol.each(s -> !wasm_ver_sym = Some(s))
     };
+
+    // Merge generated Skip sources from any residual `build.sk` before
+    // computing `SKC_SRC_HASH` so generated sources are included in the digest.
+    bs_out_opt = build_script_outputs.maybeGet(pkg.name());
+    bs_out_opt.each(bs_out -> {
+      for (es in bs_out.extra_sources) {
+        abs = decl_resolve(root, es);
+        if (skip_seen.maybeInsert(abs)) skip_srcs.push(abs)
+      }
+    });
 
     // Per-package env vars (SKARGO_MANIFEST_DIR + SKARGO_PKG_NAME/VERSION + [build.env]).
     env_map = mutable Map<String, String>[
@@ -1052,6 +1096,21 @@ private fun emit_declarative_plan_toml(
       env_map.set("SKC_SRC_HASH", src_digest.toStringHex().take(8))
     };
 
+    // Merge remaining outputs from any residual `build.sk` run for this package.
+    bs_out_opt.each(bs_out -> {
+      for (pre in bs_out.preambles) {
+        abs = decl_resolve(root, pre);
+        if (preamble_seen.maybeInsert(abs)) preambles.push(abs)
+      };
+      for (la in bs_out.link_args) {
+        if (!la.isEmpty()) mod_link_args.push(la)
+      };
+      for ((k, v) in bs_out.env) env_map.set(k, v)
+    });
+
+    if (pkg == root_pkg && split_root_tests) {
+      !root_test_mod_env = Some(env_map.chill())
+    };
     sb.push("[[module]]\n");
     sb.push(`name = ${decl_toml_str(pkg.name())}\n`);
     sb.push(`base-dir = ${decl_toml_str(norm_root)}\n`);
@@ -1214,9 +1273,7 @@ private fun emit_declarative_plan_toml(
           cb.push(`non-pic-defines = ${decl_toml_arr(cu.non_pic_defines)}\n`)
         };
         if (!non_pic_flags.isEmpty()) {
-          cb.push(
-            `non-pic-flags = ${decl_toml_arr(non_pic_flags.toArray())}\n`,
-          )
+          cb.push(`non-pic-flags = ${decl_toml_arr(non_pic_flags.toArray())}\n`)
         };
         if (!all_inc_arr.isEmpty()) {
           cb.push(`include-dirs = ${decl_toml_arr(all_inc_arr)}\n`)
@@ -1300,6 +1357,45 @@ private fun emit_declarative_plan_toml(
         res_blocks.push(rb.join(""))
       }
     }
+  };
+
+  if (split_root_tests) {
+    root_norm = Path.normalize(root_pkg.root());
+    test_srcs = mutable Vector<String>[];
+    test_seen = mutable UnorderedSet<String>[];
+    for (s in extra_root_skip_srcs) {
+      abs = decl_resolve(root_pkg.root(), s);
+      if (test_seen.maybeInsert(abs)) test_srcs.push(abs)
+    };
+    test_deps = mutable Vector<String>[root_pkg.name()];
+    for (dn in root_test_dev_deps) {
+      if (dn != root_pkg.name() && !test_deps.contains(dn)) {
+        test_deps.push(dn)
+      }
+    };
+    test_mod_name = `${root_pkg.name()}__test`;
+    test_mod_suffix = 1;
+    while (pkg_set.contains(test_mod_name)) {
+      !test_mod_name = `${root_pkg.name()}__test_${test_mod_suffix}`;
+      !test_mod_suffix = test_mod_suffix + 1
+    };
+    sb.push("[[module]]\n");
+    sb.push(`name = ${decl_toml_str(test_mod_name)}\n`);
+    sb.push(`base-dir = ${decl_toml_str(root_norm)}\n`);
+    sb.push(`deps = ${decl_toml_arr(test_deps.toArray())}\n`);
+    if (!test_srcs.isEmpty()) {
+      sb.push(`skip-sources = ${decl_toml_arr(test_srcs.toArray())}\n`)
+    };
+    root_test_mod_env.each(env_map -> {
+      if (!env_map.isEmpty()) {
+        env_keys = env_map.keys().collect(Array).sorted();
+        sb.push("[module.env]\n");
+        for (ek in env_keys) {
+          sb.push(`${decl_toml_key(ek)} = ${decl_toml_str(env_map[ek])}\n`)
+        }
+      }
+    });
+    sb.push("\n")
   };
 
   sb

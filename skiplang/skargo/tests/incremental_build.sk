@@ -21,7 +21,7 @@ untracked fun build(
   extra: Array<String> = Array[],
   extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  env = mutable Map["SKARGO_BIN" => "skargo"];
+  env = mutable Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"];
   for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
@@ -290,7 +290,7 @@ fun test_release_incremental_build(): void {
   );
   release = System.popen{
     args => Array[skargo, "build", "--release", "-v"],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
     cwd => Some(root),
   }.fromSuccess();
   T.expectTrue(release.success(), release.stderr);
@@ -441,7 +441,7 @@ fun test_release_check_cache_shared_with_incremental_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);
@@ -752,7 +752,7 @@ fun test_release_check_state_survives_one_shot_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);

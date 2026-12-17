@@ -21,7 +21,9 @@ untracked fun build(
   extra: Array<String> = Array[],
   env: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  full_env = Map::mcreateFromItems(Array[("SKARGO_BIN", "skargo")]);
+  full_env = Map::mcreateFromItems(
+    Array[("SKARGO_BIN", "skargo"), ("SKARGO_DECLARATIVE", "0")],
+  );
   full_env.extend(env);
   System.popen{
     args => Array[skargo, "build", "-v", "--jobs", "4"].concat(extra),
@@ -374,6 +376,7 @@ untracked fun skargo_test_pa_pb_overlapped(
   );
   env = Map[
     "SKARGO_BIN" => "skargo",
+    "SKARGO_DECLARATIVE" => "0",
     "SKTEST_FILTERS" => "",
     "SKC" => tools + "/skc",
   ];
