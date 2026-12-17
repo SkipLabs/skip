@@ -51,6 +51,7 @@ class JoinUniqueLikers
   implements Mapper<number, Message, number, LikedMessage>
 {
   constructor(private likersByMessage: EagerCollection<number, string>) {}
+
   mapEntry(
     id: number,
     messages: Values<Message>,
@@ -78,11 +79,13 @@ class MessagesResource implements Resource<ResourceInputs> {
   }
 }
 
-export const service: SkipService<{}, ResourceInputs> = {
+type ChatServiceInputs = Record<string, never>;
+
+export const service: SkipService<ChatServiceInputs, ResourceInputs> = {
   initialData: {},
   resources: { messages: MessagesResource },
   externalServices: { kafka },
-  createGraph(_: {}, context: Context): ResourceInputs {
+  createGraph(_: ChatServiceInputs, context: Context): ResourceInputs {
     const messages = context.useExternalResource<number, Message>({
       service: "kafka",
       identifier: "skip-chatroom-messages",
