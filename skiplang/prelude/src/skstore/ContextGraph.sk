@@ -948,7 +948,7 @@ mutable class ContextGraph private {
   private mutable localSysCtx: ?Context,
   private reconciledInSession: mutable Map<
     String,
-    (?StageBuilder, Array<StageMountDep>, Int, Tick),
+    (?StageBuilder, Array<StageMountDep>, Bool, Int, Tick),
   >,
   private mutable forcedRebases: SortedSet<String>,
   private mutable pendingRemovals: SortedSet<String>,
@@ -1653,9 +1653,13 @@ mutable class ContextGraph private {
         isReconciled =
           !doCloneOrRebase &&
           (existingOpt, this.reconciledInSession.maybeGet(id)) match {
-          | (Some(curSnap), Some((prevB, prevD, prevCommitId, prevTick))) ->
+          | (
+            Some(curSnap),
+            Some((prevB, prevD, prevWasCloned, prevCommitId, prevTick)),
+          ) ->
             prevB == spec.builder &&
               prevD == spec.deps &&
+              prevWasCloned == spec.clonePolicy.isSome() &&
               prevCommitId > 0 &&
               inv.commitId == prevCommitId &&
               curSnap.getTick() == prevTick
@@ -1802,6 +1806,7 @@ mutable class ContextGraph private {
         (
           spec.builder,
           spec.deps,
+          spec.clonePolicy.isSome(),
           workingCommitIds.maybeGet(id).default(0),
           snap.getTick(),
         ),

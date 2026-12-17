@@ -2937,8 +2937,7 @@ fun testContextGraphSameSessionClonePromotionRunsBuilder(): void {
 
     g1.removeStage("A");
     _ = g1.run{targets => Some(Array["B"])};
-    // Pinned pre-fix behavior: isReconciled skipped B's StageBuilder on promotion.
-    T.expectFalse(
+    T.expectTrue(
       g1.read("B", ctx -> ctx.unsafeMaybeGetEagerDir(bDir).isSome()),
     );
     cleanup()
