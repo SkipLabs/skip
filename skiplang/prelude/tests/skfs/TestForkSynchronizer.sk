@@ -166,19 +166,17 @@ fun testDefaultForkSynchronizerEndToEndSynchronizeAndMerge(): void {
   SKStore.fork(forkName, None());
 
   // Advance main while fork is open
-  SKStore.runWithGc(baseCtx.clone(), ctx ~> {
+  SKStore.runLocked(baseCtx.clone(), ctx ~> {
     inDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(50)]);
     ctx.update();
-    SKStore.CStop()
   });
 
   // Write disjoint key on fork
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     ctx ~> {
       inDir.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(60)]);
       ctx.update();
-      SKStore.CStop()
     },
     false,
     Some(forkName),
@@ -224,20 +222,18 @@ fun testDefaultForkSynchronizerMultiDirConflictAtomic(): void {
   SKStore.fork(forkName, None());
 
   // Origin modifies dirB key 2
-  SKStore.runWithGc(ctx.clone(), c ~> {
+  SKStore.runLocked(ctx.clone(), c ~> {
     dirB.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
     c.update();
-    SKStore.CStop()
   });
 
   // Fork modifies dirA key 1 (no conflict) AND dirB key 2 (conflict!)
-  SKStore.runWithGc(
+  SKStore.runLocked(
     ctx.clone(),
     c ~> {
       dirA.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(111)]);
       dirB.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(222)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some(forkName),
@@ -381,17 +377,15 @@ fun testDefaultForkSynchronizerChainedSynchronizeNoFalseConflicts(): void {
   sync = SKStore.DefaultForkSynchronizer();
 
   // Wave 1: origin writes k1=100, fork writes k2=200
-  SKStore.runWithGc(baseCtx.clone(), c ~> {
+  SKStore.runLocked(baseCtx.clone(), c ~> {
     inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(100)]);
     c.update();
-    SKStore.CStop()
   });
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some(forkName),
@@ -400,18 +394,16 @@ fun testDefaultForkSynchronizerChainedSynchronizeNoFalseConflicts(): void {
 
   // Wave 2: origin mutates k1 AGAIN (100 -> 101) & adds k3=300;
   // fork adds k4=400. k1 was only inherited during sync #1, NOT written by fork!
-  SKStore.runWithGc(baseCtx.clone(), c ~> {
+  SKStore.runLocked(baseCtx.clone(), c ~> {
     inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(101)]);
     inDir.writeArray(c, SKStore.IID(3), Array[SKStore.IntFile(300)]);
     c.update();
-    SKStore.CStop()
   });
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(4), Array[SKStore.IntFile(400)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some(forkName),
@@ -419,17 +411,15 @@ fun testDefaultForkSynchronizerChainedSynchronizeNoFalseConflicts(): void {
   SKStore.synchronizeFork(forkName, sync);
 
   // Wave 3: origin mutates k3 (300 -> 301), fork mutates k2 (200 -> 201), then merge
-  SKStore.runWithGc(baseCtx.clone(), c ~> {
+  SKStore.runLocked(baseCtx.clone(), c ~> {
     inDir.writeArray(c, SKStore.IID(3), Array[SKStore.IntFile(301)]);
     c.update();
-    SKStore.CStop()
   });
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(201)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some(forkName),
@@ -464,36 +454,33 @@ fun testDefaultForkSynchronizerTwoConcurrentForks(): void {
   SKStore.fork("forkC", None());
 
   // forkA writes k1=100, k10=10
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(100)]);
       inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some("forkA"),
   );
   // forkB writes k2=200, k20=20 (disjoint from forkA)
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(200)]);
       inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some("forkB"),
   );
   // forkC writes k1=999 (conflicts with forkA!)
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(999)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some("forkC"),
@@ -612,29 +599,26 @@ fun testDefaultForkSynchronizerNestedForks(): void {
   SKStore.fork("childFork", Some("parentFork"));
 
   // main writes k10=10
-  SKStore.runWithGc(baseCtx.clone(), c ~> {
+  SKStore.runLocked(baseCtx.clone(), c ~> {
     inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
     c.update();
-    SKStore.CStop()
   });
   // parentFork writes k20=20
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some("parentFork"),
   );
   // childFork writes k30=30
-  SKStore.runWithGc(
+  SKStore.runLocked(
     baseCtx.clone(),
     c ~> {
       inDir.writeArray(c, SKStore.IID(30), Array[SKStore.IntFile(30)]);
       c.update();
-      SKStore.CStop()
     },
     false,
     Some("childFork"),
@@ -835,18 +819,16 @@ fun testDefaultForkSynchronizerExceptionInUpdateDoesNotDeadlockLock(): void {
   SKStore.fork(forkName, None());
   try {
     // Origin sets key 1 = 99 (alone: OK)
-    SKStore.runWithGc(ctx.clone(), c ~> {
+    SKStore.runLocked(ctx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(99)]);
       c.update();
-      SKStore.CStop()
     });
     // Fork sets key 2 = 99 (alone: OK)
-    SKStore.runWithGc(
+    SKStore.runLocked(
       ctx.clone(),
       c ~> {
         inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(99)]);
         c.update();
-        SKStore.CStop()
       },
       false,
       Some(forkName),
@@ -1018,19 +1000,17 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
   SKStore.fork(forkGlobal, None());
   try {
     // Advance origin with a disjoint write + global change
-    SKStore.runWithGc(baseCtx.clone(), c ~> {
+    SKStore.runLocked(baseCtx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
       c.setGlobal("origin_g", SKStore.IntFile(1));
       c.update();
-      SKStore.CStop()
     });
     // Fork mutates a global -> must fail with ConcurrentFork
-    SKStore.runWithGc(
+    SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
         c.setGlobal("fork_g", SKStore.IntFile(2));
         c.update();
-        SKStore.CStop()
       },
       false,
       Some(forkGlobal),
@@ -1055,17 +1035,15 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
   forkPers = "meta-persistent-fork";
   SKStore.fork(forkPers, None());
   try {
-    SKStore.runWithGc(baseCtx.clone(), c ~> {
+    SKStore.runLocked(baseCtx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(11), Array[SKStore.IntFile(11)]);
       c.update();
-      SKStore.CStop()
     });
-    SKStore.runWithGc(
+    SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
         c.setPersistent("fork_p", SKStore.IntFile(7));
         c.update();
-        SKStore.CStop()
       },
       false,
       Some(forkPers),
@@ -1086,18 +1064,16 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
   forkClean = "meta-clean-fork";
   SKStore.fork(forkClean, None());
   try {
-    SKStore.runWithGc(baseCtx.clone(), c ~> {
+    SKStore.runLocked(baseCtx.clone(), c ~> {
       c.setGlobal("origin_only_g", SKStore.IntFile(99));
       inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
       c.update();
-      SKStore.CStop()
     });
-    SKStore.runWithGc(
+    SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
         inDir.writeArray(c, SKStore.IID(21), Array[SKStore.IntFile(21)]);
         c.update();
-        SKStore.CStop()
       },
       false,
       Some(forkClean),
@@ -1201,18 +1177,16 @@ fun testDefaultForkSynchronizerCombinedDeletionRunsPostponable(): void {
     SKStore.fork(forkName, None());
     try {
       // Origin sets key 1 = 1 (subdir still exists: v1=1, v2=0)
-      SKStore.runWithGc(ctx.clone(), c ~> {
+      SKStore.runLocked(ctx.clone(), c ~> {
         inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
         c.update();
-        SKStore.CStop()
       });
       // Fork sets key 2 = 1 (subdir still exists in fork: v1=0, v2=1)
-      SKStore.runWithGc(
+      SKStore.runLocked(
         ctx.clone(),
         c ~> {
           inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(1)]);
           c.update();
-          SKStore.CStop()
         },
         false,
         Some(forkName),
@@ -1282,29 +1256,26 @@ fun testDefaultForkSynchronizerConflictAfterSynchronizeOnEarlierKey(): void {
   SKStore.fork(forkName, None());
   try {
     // Fork writes key 5 before first sync
-    SKStore.runWithGc(
+    SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
         inDir.writeArray(c, SKStore.IID(5), Array[SKStore.IntFile(50)]);
         c.update();
-        SKStore.CStop()
       },
       false,
       Some(forkName),
     );
     // Origin advances on disjoint key 6, then fork synchronizes
-    SKStore.runWithGc(baseCtx.clone(), c ~> {
+    SKStore.runLocked(baseCtx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(6), Array[SKStore.IntFile(60)]);
       c.update();
-      SKStore.CStop()
     });
     SKStore.synchronizeFork(forkName, sync);
 
     // Origin now modifies key 5 -> fork's replayed write on key 5 has tick > fork.update
-    SKStore.runWithGc(baseCtx.clone(), c ~> {
+    SKStore.runLocked(baseCtx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(5), Array[SKStore.IntFile(555)]);
       c.update();
-      SKStore.CStop()
     });
     caught = try {
       SKStore.mergeFork(forkName, SKStore.ForkSettings::keepall(), Some(sync));
@@ -1376,18 +1347,16 @@ fun testDefaultForkSynchronizerUnkeyedPostponableReplayRunsOnce(): void {
     SKStore.fork(forkName, None());
     try {
       // Advance origin on a disjoint key so replay runs on a different timeline.
-      SKStore.runWithGc(ctx.clone(), c ~> {
+      SKStore.runLocked(ctx.clone(), c ~> {
         inDir.writeArray(c, SKStore.IID(2), Array[SKStore.IntFile(10)]);
         c.update();
-        SKStore.CStop()
       });
       // Fork triggers deletion of subDirName -> queues unkeyed postponable.
-      SKStore.runWithGc(
+      SKStore.runLocked(
         ctx.clone(),
         c ~> {
           inDir.writeArray(c, SKStore.IID(1), Array[SKStore.IntFile(1)]);
           c.update();
-          SKStore.CStop()
         },
         false,
         Some(forkName),

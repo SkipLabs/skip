@@ -326,4 +326,111 @@ fun withRegionFoldRecHelp<K, T>(
   }
 }
 
+// Deprecated: use `SKStore.runLocked` for single-step transactions or
+// `Store.runLoop` / a `while` loop calling `SKStore.runWithResult` for
+// multi-step event loops.
+base class ContextOp {
+  children =
+  | CContinue()
+  | CStop()
+}
+
+@deprecated(
+  "Use SKStore.runLocked for single-step transactions, or Store.runLoop / a direct loop calling SKStore.runWithResult for multi-step event loops.",
+)
+@cpp_noinline
+fun runWithGc(
+  initCtx: Context,
+  f: mutable Context ~> ContextOp,
+  sync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): void {
+  gContextInitIfMissing(initCtx, fork);
+  done = false;
+  while (!done) {
+    stepRes = withObstack(() ~>
+      runWithResult(
+        context ~> {
+          op = f(context);
+          threshold = op match {
+          | CContinue() -> 0.0
+          | CStop() ->
+            context.getMemoryStrategy() match {
+            | MSPersistent{compactThreshold => t} -> t
+            | _ -> 0.0
+            }
+          };
+          (op, threshold)
+        },
+        sync,
+        fork,
+      )
+    );
+    stepRes match {
+    | Failure(exn) ->
+      onError(exn);
+      return void
+    | Success((CContinue(), _)) -> void
+    | Success((CStop(), compactThreshold)) ->
+      if (compactThreshold > 0.0) {
+        _ = Context::compactPersistentHeap(compactThreshold){sync}
+      };
+      !done = true
+    }
+  }
+}
+
+@deprecated(
+  "Use SKStore.runLocked or Store.runLoop / a direct loop calling SKStore.runWithResult with local state instead.",
+)
+@cpp_noinline
+fun runWithGcState<T: frozen>(
+  initCtx: Context,
+  initState: T,
+  f: (mutable Context, T) ~> (T, ContextOp),
+  sync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): void {
+  gContextInitIfMissing(initCtx, fork);
+  (_, outcomeOpt) = withObstackLoop(
+    ((Some(initState) : ?T), (None() : ?Result<Float, .Exception>)),
+    pair ~> {
+      currentState = pair.i0.fromSome();
+      stepRes = runWithResult(
+        context ~> {
+          (nextState, op) = f(context, currentState);
+          threshold = op match {
+          | CContinue() -> 0.0
+          | CStop() ->
+            context.getMemoryStrategy() match {
+            | MSPersistent{compactThreshold => t} -> t
+            | _ -> 0.0
+            }
+          };
+          (nextState, op, threshold)
+        },
+        sync,
+        fork,
+      );
+      stepRes match {
+      | Failure(exn) -> ((None(), Some(Failure(exn))), false)
+      | Success((nextState, CContinue(), _)) ->
+        ((Some(nextState), None()), true)
+      | Success((_, CStop(), compactThreshold)) ->
+        ((None(), Some(Success(compactThreshold))), false)
+      }
+    },
+  );
+  outcomeOpt match {
+  | Some(Failure(exn)) -> onError(exn)
+  | Some(Success(compactThreshold)) ->
+    if (compactThreshold > 0.0) {
+      _ = Context::compactPersistentHeap(compactThreshold){sync}
+    }
+  | None() -> void
+  }
+}
+
 module end;
