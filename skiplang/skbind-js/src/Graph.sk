@@ -582,6 +582,14 @@ private fun asyncWorkerFieldType(ty: Skbind.AbiType, ctxLabel: String): String {
   }
 }
 
+private fun cppFfiIdent(symbol: String): String {
+  `sk_ffi_${Skbind.sanitizeIdent(symbol)}`
+}
+
+private fun cppAsmLabel(symbol: String): String {
+  `SK_ASM_LABEL("${Skbind.escapeCppStringLiteral(symbol)}")`
+}
+
 private fun renderNapiDecl(f: Skbind.AbiFunction): String {
   ret = mapAbiTypeToC(f.returnType, f.symbol);
   params = f.params
@@ -589,7 +597,7 @@ private fun renderNapiDecl(f: Skbind.AbiFunction): String {
       `${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i}_${paramName(p, i)}`
     )
     .join(", ");
-  `  ${ret} ${f.symbol}(${params});`
+  `  ${ret} ${cppFfiIdent(f.symbol)}(${params}) ${cppAsmLabel(f.symbol)};`
 }
 
 private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
@@ -670,7 +678,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
         execArgs.push(`arg_${i}_`)
       }
     };
-    callExpr = `${f.symbol}(${execArgs.toArray().join(", ")})`;
+    callExpr = `${cppFfiIdent(f.symbol)}(${execArgs.toArray().join(", ")})`;
     if (cRet == "void") {
       lines.push(`        ${callExpr};`)
     } else if (isStringType(f.returnType)) {
@@ -794,7 +802,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
         )};`,
       )
     };
-    callExpr = `${f.symbol}(${argVars.toArray().join(", ")})`;
+    callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
     if (cRet == "void") {
       lines.push(
         `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
@@ -854,7 +862,9 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
         )
       }
     };
-    lines.push(`void ${f.symbol}(${params}) {`);
+    ffiIdent = cppFfiIdent(f.symbol);
+    lines.push(`void ${ffiIdent}(${params}) ${cppAsmLabel(f.symbol)};`);
+    lines.push(`void ${ffiIdent}(${params}) {`);
     lines.push("  try {");
     lines.push("    auto sk_state = GetAsyncToBindingState();");
     lines.push("    if (!sk_state) { return; }");
@@ -917,7 +927,9 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push("}")
   } else {
     jsProp = Skbind.escapeCppStringLiteral(Skbind.sanitizeIdent(f.symbol));
-    lines.push(`${cRet} ${f.symbol}(${params}) {`);
+    ffiIdent = cppFfiIdent(f.symbol);
+    lines.push(`${cRet} ${ffiIdent}(${params}) ${cppAsmLabel(f.symbol)};`);
+    lines.push(`${cRet} ${ffiIdent}(${params}) {`);
     lines.push("  auto sk_state = GetSyncToBindingState();");
     lines.push(
       "  if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
@@ -1440,6 +1452,14 @@ fun graph(
         "#include <utility>",
         "#include \"common.h\"",
         "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define SK_ASM_STR2(x) #x",
+        "#define SK_ASM_STR(x) SK_ASM_STR2(x)",
+        "#define SK_ASM_LABEL(name) __asm__(SK_ASM_STR(__USER_LABEL_PREFIX__) name)",
+        "#else",
+        "#define SK_ASM_LABEL(name)",
+        "#endif",
+        "",
         "namespace skipruntime::generated {",
         "",
         "extern \"C\" {",
@@ -1664,6 +1684,14 @@ fun graph(
         "#include <string>",
         "#include <vector>",
         "#include \"common.h\"",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define SK_ASM_STR2(x) #x",
+        "#define SK_ASM_STR(x) SK_ASM_STR2(x)",
+        "#define SK_ASM_LABEL(name) __asm__(SK_ASM_STR(__USER_LABEL_PREFIX__) name)",
+        "#else",
+        "#define SK_ASM_LABEL(name)",
+        "#endif",
         "",
         "namespace skipruntime::generated {",
         "",

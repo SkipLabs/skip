@@ -1012,4 +1012,71 @@ fun testRejectsDuplicateTparamsAndReservedTsTypeNames(): void {
   }
 }
 
+@test
+fun testCppKeywordSymbolsUseSafeAsmLabels(): void {
+  kwJson = `{
+    "version": 1,
+    "target": "x86_64",
+    "exports": [
+      {
+        "symbol": "delete",
+        "skip_name": "deleteItem",
+        "direction": "export",
+        "annotations": [],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [{"name": "id", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      }
+    ],
+    "imports": [
+      {
+        "symbol": "int",
+        "skip_name": "hostInt",
+        "direction": "import",
+        "annotations": [],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Int"}
+      },
+      {
+        "symbol": "class",
+        "skip_name": "hostClassAsync",
+        "direction": "import",
+        "annotations": [],
+        "execution_mode": "callback_async",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      }
+    ],
+    "types": {}
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(kwJson));
+  ctx.update();
+
+  tojs = out.get(ctx, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(
+    tojs.contains(
+      "void sk_ffi_delete_(int64_t sk_arg_0_id) SK_ASM_LABEL(\"delete\");",
+    ),
+  );
+  T.expectTrue(tojs.contains("sk_ffi_delete_(sk_arg_0)"));
+  T.expectFalse(tojs.contains("  void delete("));
+
+  fromjs = out.get(ctx, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(fromjs.contains("int64_t sk_ffi_int_() SK_ASM_LABEL(\"int\");"));
+  T.expectTrue(fromjs.contains("int64_t sk_ffi_int_() {"));
+  T.expectFalse(fromjs.contains("int64_t int("));
+  T.expectTrue(
+    fromjs.contains("void sk_ffi_class_() SK_ASM_LABEL(\"class\");"),
+  );
+  T.expectTrue(fromjs.contains("void sk_ffi_class_() {"));
+  T.expectFalse(fromjs.contains("void class("))
+}
+
 module end;
