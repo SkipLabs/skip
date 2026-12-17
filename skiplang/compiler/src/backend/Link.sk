@@ -947,6 +947,7 @@ class LinkConfigFile(
   mainFile: String,
   objectsDir: String,
   compileArgs: Array<String>,
+  emitIrUnits: Bool = false,
 ) extends SKStore.File
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
@@ -1057,6 +1058,7 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
     !config.check &&
     config.emit != "sklib" &&
     !config.stopAfterSpecialization;
+  emitIrUnits = config.emit == "llvm-ir-units";
   LinkConfigFile(
     enabled,
     enabled && config.emit != "llvm-ir",
@@ -1066,18 +1068,25 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
     config.cwd.toString(),
     config.input_files.maybeGet(0).default("<input>"),
     config.output + ".objs",
-    Array[
-      "clang++",
-      `-O${config.optLevel}`,
-      `--target=${config.target}`,
-      "-Wno-override-module",
-      "-c",
-    ].concat(config.clangCpuArgs())
-      .concat(if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs)
-      .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
-      .concat(if (debugInfo) Array["-g"] else Array[])
-      .concat(if (config.optLevel > 0) kSectionArgs else Array[])
-      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
+    if (emitIrUnits) {
+      Array["llvm-ir-units"]
+    } else {
+      Array[
+        "clang++",
+        `-O${config.optLevel}`,
+        `--target=${config.target}`,
+        "-Wno-override-module",
+        "-c",
+      ].concat(config.clangCpuArgs())
+        .concat(
+          if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs,
+        )
+        .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
+        .concat(if (debugInfo) Array["-g"] else Array[])
+        .concat(if (config.optLevel > 0) kSectionArgs else Array[])
+        .concat(if (useThinLTO(config)) kThinLTOArgs else Array[])
+    },
+    emitIrUnits,
   )
 }
 
@@ -1462,6 +1471,12 @@ private fun writeUnitLlAndStamp(job: ObjectJobFile, ll: String): String {
 @gc
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
+  if (job.link.emitIrUnits) {
+    stampPath = objectStampPath(ll);
+    stamp = writeUnitLlAndStamp(job, ll);
+    FileSystem.writeTextFile(stampPath, stamp);
+    return ObjectFile(ll, job.revision, stamp, job.notes)
+  };
   object = job.base + ".o";
   stampPath = objectStampPath(object);
   stamp = writeUnitLlAndStamp(job, ll);

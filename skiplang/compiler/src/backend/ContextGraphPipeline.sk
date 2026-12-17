@@ -410,6 +410,8 @@ private fun ensureLinkGraph(
         runCompilerPhase("next/emit_llvm_ir", () ->
           ReactiveLink.emitLlvmIr(effectiveConfig, art.texts)
         )
+      } else if (art.emit == "llvm-ir-units") {
+        void
       } else {
         objPaths = art.objects.map(o -> o.i0);
         runCompilerPhase("next/link", () ->
@@ -980,6 +982,7 @@ private fun runInner(
       );
       outputDrifted =
         !config.stopAfterSpecialization &&
+        config.emit != "llvm-ir-units" &&
         !(config.no_link && config.emit != "llvm-ir") &&
         config.output != "-" &&
         FileSystem.exists(config.output) &&

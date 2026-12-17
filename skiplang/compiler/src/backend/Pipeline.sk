@@ -572,6 +572,9 @@ fun emitAndLink(
     print_error(`[new-backend] emission notes: ${notes.size()}\n`);
     for (n in notes.slice(0, 20)) print_error(`  ${n}\n`)
   };
+  if (config.emit == "llvm-ir-units") {
+    return void
+  };
   exports = if (config.isWasm()) {
     out = mutable Vector<String>[];
     for ((_, files) in outputs.link.exportSymbols.items(context)) {
@@ -894,8 +897,14 @@ fun startBackend(
 
 fun outputMissing(config: Config.Config): Bool {
   !config.stopAfterSpecialization &&
-    !(config.no_link && config.emit != "llvm-ir") &&
-    !FileSystem.exists(config.output)
+    !(config.no_link &&
+      config.emit != "llvm-ir" &&
+      config.emit != "llvm-ir-units") &&
+    if (config.emit == "llvm-ir-units") {
+      !FileSystem.exists(config.output + ".objs")
+    } else {
+      !FileSystem.exists(config.output)
+    }
 }
 
 // After the backend drain, which verified and linked.

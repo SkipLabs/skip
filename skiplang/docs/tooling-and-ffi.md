@@ -123,7 +123,7 @@ module end;
 
 | Category | Flags | Notes |
 | --- | --- | --- |
-| Emission | `--emit <link\|sklib\|cdylib\|llvm-ir>`, `-o <PATH>`, `--sklib-name <N>`, `--[no-]link` | `--no-link` prints `---LINK_ARGS_BEGIN---`..`---LINK_ARGS_END---` on native. |
+| Emission | `--emit <link\|sklib\|cdylib\|llvm-ir\|llvm-ir-units>`, `-o <PATH>`, `--sklib-name <N>`, `--[no-]link` | `--no-link` prints `---LINK_ARGS_BEGIN---`..`---LINK_ARGS_END---` on native. `--emit=llvm-ir-units` writes per-unit `<output>.objs/*.ll` IR files in parallel (byte-identical to a normal link build) while skipping `clang++ -c` object compilation, `llvm-link`, and linking. |
 | Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. |
 | Target & libs | `--target <TRIPLE>`, `--mcpu <CPU>`, `--sysroot <DIR>`, `-l <name[=path]>`, `-L <DIR>`, `--[no-]std`, `--link-args "<ARGS>"` | `wasm32*` => 4-byte pointers, 8-byte stack align. `--mcpu <CPU>` (also readable from `SKC_MCPU`, omitted by default for portability) forwards `-march=<CPU>` on x86/x86_64 or `-mcpu=<CPU>` on aarch64/arm64/wasm32 (and `-mllvm -mcpu=<CPU>` to `wasm-ld` ThinLTO). |
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |

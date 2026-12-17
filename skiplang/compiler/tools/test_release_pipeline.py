@@ -326,6 +326,52 @@ untracked fun main(): void {
         self.assertEqual(outputs["oneshot"], b"skip:1.2.3:true:false:true")
         self.assertEqual(outputs["oneshot"], outputs["persistent"])
 
+    def test_emit_llvm_ir_units_matches_full_build_and_skips_objects(self):
+        full_bin, _ = self.compile("ir-units-full", "--one-shot")
+        self.assertEqual(subprocess.check_output([full_bin]), b"23")
+
+        ir_out, _ = self.compile(
+            "ir-units-only", "--one-shot", "--emit=llvm-ir-units"
+        )
+        self.assertFalse(
+            ir_out.exists(),
+            "--emit=llvm-ir-units must not produce a linked binary",
+        )
+        full_objs = Path(f"{full_bin}.objs")
+        ir_objs = Path(f"{ir_out}.objs")
+        self.assertTrue(ir_objs.is_dir())
+        self.assertEqual(
+            list(ir_objs.glob("*.o")),
+            [],
+            "--emit=llvm-ir-units must skip clang++ object compilation",
+        )
+        full_lls = sorted(p.name for p in full_objs.glob("*.ll"))
+        ir_lls = sorted(p.name for p in ir_objs.glob("*.ll"))
+        self.assertGreater(len(ir_lls), 0)
+        self.assertEqual(ir_lls, full_lls)
+        for name in ir_lls:
+            self.assertEqual(
+                (ir_objs / name).read_bytes(),
+                (full_objs / name).read_bytes(),
+                f"IR unit mismatch for {name}",
+            )
+
+        # Incremental --init/--data with --emit=llvm-ir-units refreshes a
+        # deleted .ll unit without invoking clang++ or the linker.
+        db = self.root / "ir-units.db"
+        inc_out, _ = self.compile(
+            "ir-units-inc", "--init", str(db), "--emit=llvm-ir-units"
+        )
+        inc_objs = Path(f"{inc_out}.objs")
+        first_ll = sorted(inc_objs.glob("*.ll"))[0]
+        expected_bytes = first_ll.read_bytes()
+        first_ll.unlink()
+        self.compile("ir-units-inc", "--data", str(db), "--emit=llvm-ir-units")
+        self.assertTrue(first_ll.is_file())
+        self.assertEqual(first_ll.read_bytes(), expected_bytes)
+        self.assertEqual(list(inc_objs.glob("*.o")), [])
+        self.assertFalse(inc_out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
