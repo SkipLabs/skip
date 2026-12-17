@@ -730,4 +730,66 @@ fun testStorePersistentNamedReopenHotReloadAndClose(): void {
   }
 }
 
+private class LazyMemoPairHandles{
+  lazy: SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
+  memo: SKStore.MHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+@test
+fun testGraphContextLazyMemoReturnsLocalDirName(): void {
+  // Verify GraphContext.lazy / GraphContext.memo return the caller's local
+  // dirName rather than a cached dir.getDirName() from an earlier reconcile
+  // (which lives on the persistent heap and causes UAF when stored outside
+  // the persistent heap in Store.currentHandles).
+  ctx = SKStore.Context::mcreate{};
+  lazyName1 = SKStore.DirName::create("/st_lazy_phys/");
+  memoName1 = SKStore.DirName::create("/st_memo_phys/");
+  b1 = SKStore.LambdaGraphBuilder<LazyMemoPairHandles>(g ~>
+    LazyMemoPairHandles{
+      lazy => g.lazy(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        lazyName1,
+        (_r, _h, k) ~> Array[SKStore.IntFile(k.value)],
+      ),
+      memo => g.memo(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        memoName1,
+        (_r, _h, k) ~> Array[SKStore.IntFile(k.value)],
+      ),
+    }
+  );
+  _ = SKStore.GraphScope::reconcile(
+    ctx,
+    SKStore.DirName::create("/phys_scope/"),
+    b1,
+  );
+  lazyName2 = SKStore.DirName::create("/st_lazy_phys/");
+  memoName2 = SKStore.DirName::create("/st_memo_phys/");
+  b2 = SKStore.LambdaGraphBuilder<LazyMemoPairHandles>(g ~>
+    LazyMemoPairHandles{
+      lazy => g.lazy(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        lazyName2,
+        (_r, _h, k) ~> Array[SKStore.IntFile(k.value)],
+      ),
+      memo => g.memo(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        memoName2,
+        (_r, _h, k) ~> Array[SKStore.IntFile(k.value)],
+      ),
+    }
+  );
+  handles = SKStore.GraphScope::reconcile(
+    ctx,
+    SKStore.DirName::create("/phys_scope/"),
+    b2,
+  );
+  T.expectTrue(Runtime.phys_eq(handles.lazy.dirName, lazyName2));
+  T.expectTrue(Runtime.phys_eq(handles.memo.dirName, memoName2))
+}
+
 module end;
