@@ -2458,6 +2458,13 @@ fun coerce_never_expr(
   | (_, N.Tnever _) ->
     (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
     (acc, (dty, (pos, TAst.Annotated(e, dty))))
+  | (
+    fpos,
+    N.Tfun(variance, mods, targs, params_ty, rty),
+  ) if (Types.unfold_type(acc.subst, rty).i1 is N.Tnever _) ->
+    (!acc, dty) = make_diverging_tvar(next_id, acc, rty.i0);
+    coerced_ty = (fpos, N.Tfun(variance, mods, targs, params_ty, dty));
+    (acc, (coerced_ty, (pos, TAst.Annotated(e, coerced_ty))))
   | _ -> (acc, e)
   }
 }
@@ -3560,6 +3567,23 @@ fun expr_(
   | N.Pipe(e1, e2) ->
     (acc1, e11) = expr(context, next_id, env, acc, e1);
     (acc2, e21) = expr(context, next_id, env, acc1, e2);
+    // Unwrap an implicit `(Args) -> never` coercion wrapper on the pipe
+    // target so direct calls stay direct and `never` return divergence
+    // propagates through the pipe call.
+    !e21 = e21 match {
+    | (
+      _,
+      (_, TAst.Annotated(inner, _)),
+    ) if (
+      Types.unfold_type(acc2.subst, inner.i0) match {
+      | (_, N.Tfun(_, _, _, _, rty)) ->
+        Types.unfold_type(acc2.subst, rty).i1 is N.Tnever _
+      | _ -> false
+      }
+    ) ->
+      inner
+    | _ -> e21
+    };
     ty1 = TAstUtils.get_type(e11);
     ty2 = TAstUtils.get_type(e21);
     ret_ty = TUtils.fresh(next_id, (pos, void));

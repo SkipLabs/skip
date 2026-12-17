@@ -267,6 +267,105 @@ fun callNativeExit(): Int {
   nativeExit(0)
 }
 
+fun polyDie<T>(_x: T): never {
+  die("poly-die")
+}
+
+fun dieNamed{a: Int, b: String}: never {
+  die(`named:${a}:${b}`)
+}
+
+fun dieMixed(a: Int){b: String}: never {
+  die(`mixed:${a}:${b}`)
+}
+
+mutable class NeverMethodHost(tag: String, mutable calls: Int = 0) {
+  mutable fun ok(): Int {
+    this.!calls = this.calls + 1;
+    77
+  }
+  mutable fun fail(): never {
+    this.!calls = this.calls + 1;
+    die("method:" + this.tag)
+  }
+  readonly fun dispatch(key: Int, handlers: Map<Int, () -> Int>): Int {
+    handlers[key]()
+  }
+  static fun staticFail(): never {
+    die("static-fail")
+  }
+  readonly fun genericFail<T>(_x: T): never {
+    die("generic-method:" + this.tag)
+  }
+}
+
+@no_inline
+fun coerceNeverFunToInt(g: () -> never): () -> Int {
+  g
+}
+
+@no_inline
+fun coerceNeverFunToTuple(g: () -> never): () -> (Int, String) {
+  g
+}
+
+@no_inline
+fun coerceNeverFunToOptInt(g: () -> never): () -> ?Int {
+  g
+}
+
+@no_inline
+fun coerceNeverFunToOptStr(g: () -> never): () -> ?String {
+  g
+}
+
+@no_inline
+fun coerceNeverFunToVP(g: () -> never): () -> NeverVP {
+  g
+}
+
+@no_inline
+fun coerceNeverFunToVoid(g: () -> never): () -> void {
+  g
+}
+
+@no_inline
+fun keepNeverFun(g: () -> never): () -> never {
+  g
+}
+
+@no_inline
+fun coercePureNeverToPure(g: () ~> never): () ~> Int {
+  g
+}
+
+@no_inline
+fun coercePureNeverToImpure(g: () ~> never): () -> Int {
+  g
+}
+
+@no_inline
+fun coerceNamedNever(
+  g: {a: Int, b: String} -> never,
+): {a: Int, b: String} -> Int {
+  g
+}
+
+@no_inline
+fun coerceMixedNever(g: (Int){b: String} -> never): (Int){b: String} -> Int {
+  g
+}
+
+untracked fun coerceUntrackedNever(
+  g: untracked () -> never,
+): untracked () -> Int {
+  g
+}
+
+fun pipeDieToInt(msg: String): Int {
+  msg |> die
+}
+
 @exptest
 fun main(): void {
   print_string(choose(true).toString());
@@ -478,5 +577,67 @@ fun main(): void {
   print_string(Map<never, Int>[].size().toString());
   nb = NeverBox<never>(None());
   print_string(nb.onlyNever().toString());
+
+  // Implicit coercion of (-> never) function, method, and closure values
+  catchMsg = (f: () -> void) ->
+    try {
+      f();
+      "no"
+    } catch {
+    | MyExn(m) -> m
+    | _ -> "other"
+    };
+
+  // Top-level function ref coerced to various return ABIs
+  fStrToInt: (String) ~> Int = die;
+  print_string(catchMsg(() -> _ = fStrToInt("top-int")));
+  print_string(catchMsg(() -> Array["each-die"].each(die)));
+  print_string(catchMsg(() -> _ = Array[1].map(polyDie)));
+  print_string(catchMsg(() -> _ = pipeDieToInt("pipe-die")));
+
+  // Bound instance method, static method, and generic method refs (Map dispatch)
+  host = mutable NeverMethodHost("h1");
+  handlers = Map[
+    1 => host.ok,
+    2 => host.fail,
+    3 => NeverMethodHost::staticFail,
+  ];
+  print_string(host.dispatch(1, handlers).toString());
+  print_string(catchMsg(() -> _ = host.dispatch(2, handlers)));
+  print_string(catchMsg(() -> _ = host.dispatch(3, handlers)));
+  print_string(host.calls.toString());
+  genFailFn: (Int) -> String = host.genericFail;
+  print_string(catchMsg(() -> _ = genFailFn(5)));
+
+  // Closure value (() -> never) coerced across distinct return ABIs
+  g: () -> never = () -> die("closure-var");
+  print_string(catchMsg(() -> _ = coerceNeverFunToInt(g)()));
+  print_string(catchMsg(() -> _ = coerceNeverFunToTuple(g)()));
+  print_string(catchMsg(() -> _ = coerceNeverFunToOptInt(g)()));
+  print_string(catchMsg(() -> _ = coerceNeverFunToOptStr(g)()));
+  print_string(catchMsg(() -> _ = coerceNeverFunToVP(g)()));
+  print_string(catchMsg(() -> coerceNeverFunToVoid(g)()));
+  print_string(catchMsg(() -> keepNeverFun(g)()));
+
+  // Pure / impure, named, and mixed parameters
+  pg: () ~> never = () ~> die("pure-var");
+  print_string(catchMsg(() -> _ = coercePureNeverToPure(pg)()));
+  print_string(catchMsg(() -> _ = coercePureNeverToImpure(pg)()));
+  print_string(
+    catchMsg(() -> _ = coerceNamedNever(dieNamed){a => 1, b => "x"}),
+  );
+  print_string(catchMsg(() -> _ = coerceMixedNever(dieMixed)(2){b => "y"}));
+  _ = coerceUntrackedNever;
+
+  // Receiver / producer expression evaluated once at coercion time, not per call
+  produced = 0;
+  makeNever = () -> {
+    !produced = produced + 1;
+    () -> die("once")
+  };
+  coercedOnce: () -> Int = makeNever();
+  print_string(produced.toString());
+  print_string(catchMsg(() -> _ = coercedOnce()));
+  print_string(produced.toString());
 }
 module end;

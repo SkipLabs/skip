@@ -748,9 +748,21 @@ fun expr_(
       (old_ty, (pos, TAst.If(e1, e2, make_bool(pos, false)))),
     )
   | TAst.Annotated(e1, ty_) ->
-    (acc1, e2) = bind_expr(new_id, env, acc, e1);
     ty_1 = expr_type_(ty_);
-    (acc1, O.Expr(ty, pos, O.Cast(ty_1, e2)))
+    e1_ty = expr_type_(e1.i0);
+    (unwrap_type(e1_ty), unwrap_type(ty_1)) match {
+    | (
+      O.Type(_, O.Tfun(_, _, e1_ret)),
+      O.Type(_, O.Tfun(_, _, target_ret)),
+    ) if (
+      unwrap_type(e1_ret).ty is O.Tany() &&
+      !(unwrap_type(target_ret).ty is O.Tany())
+    ) ->
+      coerce_never_fun(new_id, env, acc, e1, e1_ty, e1_ret, ty_1, pos)
+    | _ ->
+      (acc1, e2) = bind_expr(new_id, env, acc, e1);
+      (acc1, O.Expr(ty, pos, O.Cast(ty_1, e2)))
+    }
   | TAst.Call(
     (elt_ty, (_, TAst.Dot(di))),
     args,
@@ -1176,7 +1188,21 @@ fun wrap_method(
   pos: FileRange,
   di: TAst.Dot_info,
 ): (List<O.Stmt>, O.Expr) {
-  (acc1, di1) = dot_info(new_id, env, acc, ty, di);
+  wrap_method_with_type(new_id, env, acc, sk_static, ty, None(), ty, pos, di)
+}
+
+fun wrap_method_with_type(
+  new_id: () -> Int,
+  env: Env,
+  acc: List<O.Stmt>,
+  sk_static: Bool,
+  field_ty: O.Type,
+  cast_from_ret: ?O.Type,
+  lambda_ty: O.Type,
+  pos: FileRange,
+  di: TAst.Dot_info,
+): (List<O.Stmt>, O.Expr) {
+  (acc1, di1) = dot_info(new_id, env, acc, field_ty, di);
   (acc2, di2, frozens) = {
     uncast(di1.obj_expr) match {
     | O.Expr(_, _, O.Classname _) -> (acc1, di1, SortedMap[])
@@ -1187,14 +1213,81 @@ fun wrap_method(
       (acc2, di2, SortedMap[var.name.id => O.Binding(var.ty, var.name, info)])
     }
   };
-  f_call = {
-    if (sk_static) {
-      (ty_ret, vars) -> O.Expr(ty_ret, pos, O.StaticCall(di2, vars))
+  f_call = (ty_ret, vars) -> {
+    call_ret = cast_from_ret.default(ty_ret);
+    raw_call = if (sk_static) {
+      O.Expr(call_ret, pos, O.StaticCall(di2, vars))
     } else {
-      (ty_ret, vars) -> O.Expr(ty_ret, pos, O.MethodCall(di2, vars))
+      O.Expr(call_ret, pos, O.MethodCall(di2, vars))
+    };
+    cast_from_ret match {
+    | Some _ -> O.Expr(ty_ret, pos, O.Cast(ty_ret, raw_call))
+    | None() -> raw_call
     }
   };
-  wrap_fun(new_id, acc2, ty, pos, frozens, f_call)
+  wrap_fun(new_id, acc2, lambda_ty, pos, frozens, f_call)
+}
+
+fun coerce_never_fun(
+  new_id: () -> Int,
+  env: Env,
+  acc: List<O.Stmt>,
+  e1: TAst.Expr,
+  e1_ty: O.Type,
+  e1_ret: O.Type,
+  target_ty: O.Type,
+  pos: FileRange,
+): (List<O.Stmt>, O.Expr) {
+  e1.i1.i1 match {
+  | TAst.Fun(n, targs) ->
+    targs1 = targs.map(expr_type_);
+    f_call = (ty_ret, vars) ->
+      O.Expr(
+        ty_ret,
+        pos,
+        O.Cast(
+          ty_ret,
+          O.Expr(e1_ret, pos, O.FunCall(O.funName(n), targs1, vars)),
+        ),
+      );
+    wrap_fun(new_id, acc, target_ty, pos, SortedMap[], f_call)
+  | TAst.StaticDot(di) if (di.elt_kind is NAst.EMethod()) ->
+    wrap_method_with_type(
+      new_id,
+      env,
+      acc,
+      true,
+      e1_ty,
+      Some(e1_ret),
+      target_ty,
+      pos,
+      di,
+    )
+  | TAst.Dot(di) if (di.elt_kind is NAst.EMethod()) ->
+    wrap_method_with_type(
+      new_id,
+      env,
+      acc,
+      false,
+      e1_ty,
+      Some(e1_ret),
+      target_ty,
+      pos,
+      di,
+    )
+  | _ ->
+    (acc1, e2) = bind_expr(new_id, env, acc, e1);
+    info = OU.const_binding_info;
+    (acc2, var) = make_var_assign(new_id, acc1, e2, pos, info);
+    frozens = SortedMap[var.name.id => O.Binding(var.ty, var.name, info)];
+    f_call = (ty_ret, vars) ->
+      O.Expr(
+        ty_ret,
+        pos,
+        O.Cast(ty_ret, O.Expr(e1_ret, pos, O.Call(expr_of_var(var), vars))),
+      );
+    wrap_fun(new_id, acc2, target_ty, pos, frozens, f_call)
+  }
 }
 
 fun strip_tdefault_from_type_(ty: O.Type): O.Type {
