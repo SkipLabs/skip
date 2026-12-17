@@ -621,11 +621,11 @@ symbol = "res_msg_bin"
         )
         host_only = self.write(
             "target_host.sk",
-            "module Target;\nfun tag(): String { \"target-host-tag\" }\nmodule end;\n",
+            'module Target;\nfun tag(): String { "target-host-tag" }\nmodule end;\n',
         )
         wasm_only = self.write(
             "target_wasm.sk",
-            "module Target;\nfun tag(): String { \"target-wasm32-tag\" }\nmodule end;\n",
+            'module Target;\nfun tag(): String { "target-wasm32-tag" }\nmodule end;\n',
         )
         app = self.write(
             "app.sk",
