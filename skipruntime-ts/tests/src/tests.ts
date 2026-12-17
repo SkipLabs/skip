@@ -25,6 +25,7 @@ import type {
   ChangeManager,
 } from "@skipruntime/core";
 import {
+  deepFreeze,
   LoadStatus,
   InputDefinition,
   SkipUnknownCollectionError,
@@ -3420,6 +3421,85 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       for (const [k, expected] of entries) {
         expect(result.get(k)).toEqual([expected]);
       }
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testFrozenGetArrayAndDeepFreezeParams", async () => {
+    type Photo = { readonly id: string; readonly groupId: string };
+    type PhotoInputs = {
+      readonly photos: EagerCollection<string, Photo>;
+      readonly allowedGroups: EagerCollection<string, string>;
+    };
+
+    class GroupFilterMapper implements Mapper<string, Photo, string, Photo> {
+      constructor(private readonly allowed: readonly string[]) {}
+
+      mapEntry(key: string, values: Values<Photo>): Iterable<[string, Photo]> {
+        const photo = values.getUnique();
+        return this.allowed.includes(photo.groupId) ? [[key, photo]] : [];
+      }
+    }
+
+    class GetArrayFilterResource implements Resource<PhotoInputs> {
+      instantiate(inputs: PhotoInputs): EagerCollection<string, Photo> {
+        const allowed = inputs.allowedGroups.getArray("active");
+        expect(Object.isFrozen(allowed)).toEqual(true);
+        return inputs.photos.map(GroupFilterMapper, allowed);
+      }
+    }
+
+    class DeepFreezeFilterResource implements Resource<PhotoInputs> {
+      private readonly groups: readonly string[];
+
+      constructor(params: Json) {
+        if (!Array.isArray(params)) {
+          throw new Error("Expected string[] params");
+        }
+        this.groups = params as string[];
+      }
+
+      instantiate(inputs: PhotoInputs): EagerCollection<string, Photo> {
+        return inputs.photos.map(
+          GroupFilterMapper,
+          deepFreeze(Object.freeze([...this.groups])),
+        );
+      }
+    }
+
+    const service = await initService({
+      inputs: {
+        photos: new InputDefinition<string, Photo>([
+          ["p1", [{ id: "p1", groupId: "g1" }]],
+          ["p2", [{ id: "p2", groupId: "g2" }]],
+          ["p3", [{ id: "p3", groupId: "g3" }]],
+        ]),
+        allowedGroups: new InputDefinition<string, string>([
+          ["active", ["g1", "g2"]],
+        ]),
+      },
+      resources: {
+        byGetArray: GetArrayFilterResource,
+        byDeepFreeze: DeepFreezeFilterResource,
+      },
+      createGraph: (ic: PhotoInputs) => ic,
+    });
+
+    try {
+      expect(await service.getAll("byGetArray", {})).toEqual([
+        ["p1", [{ id: "p1", groupId: "g1" }]],
+        ["p2", [{ id: "p2", groupId: "g2" }]],
+      ]);
+      expect(await service.getAll("byDeepFreeze", ["g2", "g3"])).toEqual([
+        ["p2", [{ id: "p2", groupId: "g2" }]],
+        ["p3", [{ id: "p3", groupId: "g3" }]],
+      ]);
+
+      await service.update("allowedGroups", [["active", ["g3"]]]);
+      expect(await service.getAll("byGetArray", {})).toEqual([
+        ["p3", [{ id: "p3", groupId: "g3" }]],
+      ]);
     } finally {
       await service.close();
     }
