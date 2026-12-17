@@ -91,6 +91,45 @@ if [ "$OS" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
   fi
 fi
 
+run_selftest() {
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+
+  cat <<'EOF' >"$tmp/clean.c"
+int add_one(int x) { return x + 1; }
+EOF
+  if ! "$CLANG" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
+    "${STRICT_WARN_FLAGS[@]}" "$tmp/clean.c" >/dev/null 2>&1; then
+    echo "check-c.sh --selftest: clean C file unexpectedly failed" >&2
+    return 1
+  fi
+
+  cat <<'EOF' >"$tmp/null_deref.c"
+int bad_deref(int flag) {
+  int* p = 0;
+  if (flag) return *p;
+  return 0;
+}
+EOF
+  if "$CLANG" "${ANALYZE_FLAGS[@]}" "${MACOS_SYSROOT_FLAGS[@]}" \
+    "${STRICT_WARN_FLAGS[@]}" "$tmp/null_deref.c" >/dev/null 2>&1; then
+    echo "check-c.sh --selftest: null dereference unexpectedly passed" >&2
+    return 1
+  fi
+
+  echo "check-c.sh: selftest passed"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+  exit $?
+fi
+if [ "$#" -gt 0 ]; then
+  echo "usage: $0 [--selftest]" >&2
+  exit 2
+fi
+
 # Targets are queued longest-first (LPT) so slow path-sensitive analyses
 # (palloc.c, gc_heap.c) start immediately and overlap with smaller files.
 TARGET_NAMES=()

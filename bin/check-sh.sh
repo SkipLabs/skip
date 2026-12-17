@@ -92,6 +92,10 @@ run_ci_check_semi_linear_selftest() {
   bin/ci_check_semi_linear.sh --selftest
 }
 
+run_check_c_selftest() {
+  bin/check-c.sh --selftest
+}
+
 run_compiler_test_prebatch() {
   PYTHONDONTWRITEBYTECODE=1 python3 skiplang/compiler/tools/test_prebatch_invalid_tests.py
 }
@@ -110,6 +114,7 @@ CHECK_NAMES=(
   ".buildkite/test_docker_publish.py"
   "bin/ci_bk_cache.sh --selftest"
   "bin/ci_check_semi_linear.sh --selftest"
+  "bin/check-c.sh --selftest"
   "skiplang/compiler/tools/test_prebatch_invalid_tests.py"
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
@@ -126,6 +131,7 @@ CHECK_FUNCS=(
   run_buildkite_test_docker_publish
   run_bk_cache_selftest
   run_ci_check_semi_linear_selftest
+  run_check_c_selftest
   run_compiler_test_prebatch
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
