@@ -227,9 +227,16 @@ def test_package_steps_and_skargo_override() -> None:
         assert step["env"]["SKIP_CAPACITY"] == "6G"
         assert "--jobs 8 --junit-dir test-results" in step["command"]
 
-    for job_name in ("compiler", "compiler-tests", "skdb", "skdb-wasm"):
+    for job_name in ("compiler", "compiler-tests", "skdb"):
         st = gp.build_job_step(job_name, candidate=True, image=img)
+        assert st["agents"]["resource_class"] == "cpu-16x48gi", job_name
         assert st["env"]["SKC_COMPILE_WORKERS"] == "16", job_name
+
+    wasm = gp.build_job_step("skdb-wasm", candidate=True, image=img)
+    assert wasm["agents"]["resource_class"] == "cpu-8x32gi"
+    assert wasm["env"]["SKARGO_JOBS"] == "8"
+    assert wasm["env"]["SKC_COMPILE_WORKERS"] == "8"
+    assert wasm["env"]["PLAYWRIGHT_WORKERS"] == "8"
 
     semver = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=True, image=img
