@@ -602,7 +602,7 @@ private fun runWithDurability(
         resDepsVec.push(
           SKStore.StageFeedMount{
             upstreamStage => cId,
-            sourceFeed => BuildRunner.kCObjectsFeed,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
             mountName => kResMountCDir,
           },
         )
@@ -628,7 +628,7 @@ private fun runWithDurability(
               SKStore.FeedHandle(
                 SKStore.SID::keyType,
                 BuildRunner.CompiledObjFile::type,
-                BuildRunner.kCObjectsFeed,
+                BuildRunner.kCFinalObjectsFeed,
               ),
             )
           }
@@ -920,7 +920,7 @@ private fun runWithDurability(
         linkDepsVec.push(
           SKStore.StageFeedMount{
             upstreamStage => cId,
-            sourceFeed => BuildRunner.kCObjectsFeed,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
             mountName => kLinkMountCDir,
           },
         )
@@ -966,7 +966,7 @@ private fun runWithDurability(
               SKStore.FeedHandle(
                 SKStore.SID::keyType,
                 BuildRunner.CompiledObjFile::type,
-                BuildRunner.kCObjectsFeed,
+                BuildRunner.kCFinalObjectsFeed,
               ),
             )
           };
@@ -1158,7 +1158,7 @@ private fun runWithDurability(
         cObjs = if (dc.hasC) {
           readEagerValuesReadonly(
             snaps[cId],
-            BuildRunner.kCObjectsDir,
+            BuildRunner.kCFinalObjectsDir,
             BuildRunner.CompiledObjFile::type,
           )
         } else {
@@ -1189,7 +1189,7 @@ private fun runWithDurability(
       graph.read(cId, s -> {
         cObjs = readEagerValuesReadonly(
           s,
-          BuildRunner.kCObjectsDir,
+          BuildRunner.kCFinalObjectsDir,
           BuildRunner.CompiledObjFile::type,
         );
         for (o in cObjs.sortedBy(x ~> x.srcPath)) {
