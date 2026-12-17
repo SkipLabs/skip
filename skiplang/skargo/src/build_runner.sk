@@ -929,7 +929,7 @@ mutable class BuildRunner(
   }
 
   private readonly fun create_dir(path: String): void {
-    _ = system(`mkdir -p ${path}`)
+    _ = System.subprocess(Array["mkdir", "-p", "--", path])
   }
 
   private mutable fun skc(unit: Unit): void {
@@ -957,7 +957,9 @@ mutable class BuildRunner(
       "Discarding",
       `${state_db_path}, written by a different skc`,
     );
-    _ = system(`rm -f ${state_db_path} ${state_db_path}.blobs`);
+    _ = System.subprocess(
+      Array["rm", "-f", "--", state_db_path, `${state_db_path}.blobs`],
+    );
     skc.replace_arg("--data", "--init")
   }
 
