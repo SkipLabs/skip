@@ -3090,8 +3090,7 @@ fun testContextGraphUnregisteredRehomingPrefersCommittedPeer(): void {
       ),
     };
     r3 = g3.run{targets => Some(Array["C"])};
-    // Pinned pre-fix behavior: lexicographical re-homing promoted uncommitted A, so C could not clone.
-    T.expectFalse(r3.stage("C").cloned);
+    T.expectTrue(r3.stage("C").cloned);
     cleanup()
   } catch {
   | exn ->
