@@ -1241,6 +1241,39 @@ FAKENH
     td_leader_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","lease_role":"leader","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: shows [leader] tag when holding remote lease" "1" "$(grep -c 'DAEMON RUNNING (pid 42) \[leader\]' <<<"$td_leader_out")"
 
+    # MAIN_BROKEN verdict parsing and main-broken.json state helpers
+    local mb_dir mb_rc
+    mb_dir=$(mktemp -d)
+    local saved_sd_mb=$STATE_DIR saved_lf_mb=$LOG_FILE
+    STATE_DIR=$mb_dir
+    LOG_FILE="$mb_dir/bot.log"
+    printf 'MAIN_BROKEN: pr=#160 scope=sql/,skipruntime-ts/ broken skdb build on main\n' >"$mb_dir/v1"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v1" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN with pr=#N and scope=..." \
+        "0/main-broken/160/sql/,skipruntime-ts/" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'MAIN_BROKEN: https://github.com/mistralai/skip/pull/161 — fast-checks broken on main\n' >"$mb_dir/v2"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v2" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN extracts PR number from URL and defaults scope=*" \
+        "0/main-broken/161/*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'MAIN_BROKEN: docker base image missing llvm-20 (no fix PR yet)\n' >"$mb_dir/v3"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v3" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: MAIN_BROKEN without PR leaves FIXER_FIX_PR empty" \
+        "0/main-broken//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    check "main_broken_json: null when absent" "null" "$(main_broken_json)"
+    set_main_broken "160" "sql/" "skdb broken on main" "155" "aaa111"
+    set_main_broken "" "sql/" "skdb still broken" "156" ""
+    check "set_main_broken: persists fix_pr, main_sha, scope, and merges retry_prs" \
+        "160/aaa111/sql//[155,156]" \
+        "$(main_broken_json | jq -r '"\(.fix_pr)/\(.main_sha)/\(.scope)/\(.retry_prs | tojson)"')"
+    clear_main_broken
+    check "clear_main_broken: removes state file" "null" "$(main_broken_json)"
+    STATE_DIR=$saved_sd_mb
+    LOG_FILE=$saved_lf_mb
+    rm -rf "$mb_dir"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

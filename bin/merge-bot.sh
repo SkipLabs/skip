@@ -70,6 +70,9 @@
 #   dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
 #                        Integrated Dependabot security-PR watch for this repo
 #   pause | resume       Gracefully pause/resume the running daemon
+#   mark-main-broken [--fix-pr N] [--scope SCOPE] <reason>
+#                        Gate affected PRs while main CI is broken (until fix lands)
+#   clear-main-broken    Clear the main-broken gate and re-queue held PRs
 #   --selftest           Run built-in jq, fast-path, and TUI unit tests and exit
 #
 # Options (also settable via env vars):
@@ -397,6 +400,154 @@ cmd_resume() {
     resolve_repo
     rm -f "$STATE_DIR/paused"
     log "merge-bot resumed"
+}
+
+main_broken_json() { # echoes JSON object from $STATE_DIR/main-broken.json, or "null"
+    local f="${STATE_DIR:-}/main-broken.json"
+    if [ -n "${STATE_DIR:-}" ] && [ -f "$f" ]; then
+        jq -ce 'if type == "object" then . else error end' "$f" 2>/dev/null && return 0
+    fi
+    printf 'null\n'
+}
+
+set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$4=trigger_pr] [$5=main_sha]
+    local fix_pr=${1:-} scope=${2:-*} reason=${3:-"main CI broken"} trigger_pr=${4:-} main_sha=${5:-}
+    [ -n "${STATE_DIR:-}" ] || return 0
+    mkdir -p "$STATE_DIR"
+    [ -n "$scope" ] || scope="*"
+    local prev retry_json="[]" fix_pr_json="null" trig_json="null" now_iso
+    prev=$(main_broken_json)
+    if [ "$prev" != "null" ]; then
+        retry_json=$(jq -c '.retry_prs // []' <<<"$prev" 2>/dev/null || echo '[]')
+        if [ -z "$fix_pr" ]; then
+            fix_pr=$(jq -r '.fix_pr // ""' <<<"$prev" 2>/dev/null || true)
+        fi
+        if [ -z "$main_sha" ]; then
+            main_sha=$(jq -r '.main_sha // ""' <<<"$prev" 2>/dev/null || true)
+        fi
+    fi
+    if [[ "$fix_pr" =~ ^[0-9]+$ ]]; then fix_pr_json=$fix_pr; fi
+    if [[ "$trigger_pr" =~ ^[0-9]+$ ]]; then
+        trig_json=$trigger_pr
+        retry_json=$(jq -c --argjson n "$trigger_pr" '(. + [$n]) | unique | sort' <<<"$retry_json" 2>/dev/null || echo "[$trigger_pr]")
+    fi
+    now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    local tmpf="$STATE_DIR/main-broken.json.tmp.$$"
+    if jq -nc \
+        --arg since "$now_iso" \
+        --arg main_sha "$main_sha" \
+        --argjson fix_pr "$fix_pr_json" \
+        --arg scope "$scope" \
+        --arg reason "$reason" \
+        --argjson trigger_pr "$trig_json" \
+        --argjson retry_prs "$retry_json" \
+        '{since:$since, main_sha:$main_sha, fix_pr:$fix_pr, scope:$scope, reason:$reason, trigger_pr:$trigger_pr, retry_prs:$retry_prs}' \
+        >"$tmpf" 2>/dev/null; then
+        mv -f "$tmpf" "$STATE_DIR/main-broken.json" 2>/dev/null || rm -f "$tmpf"
+    else
+        rm -f "$tmpf"
+    fi
+}
+
+requeue_main_broken_prs() { # $1=json array of PR numbers held during main-broken
+    local prs_json=${1:-'[]'} n pj st is_q has_ql
+    [ -n "$QUEUE_LABEL" ] || return 0
+    while IFS= read -r n; do
+        [[ "$n" =~ ^[0-9]+$ ]] || continue
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY-RUN: would re-queue PR #$n via '$QUEUE_LABEL' after main-broken cleared"
+            continue
+        fi
+        pj=$(ghw pr view "$n" --json state,autoMergeRequest,labels,statusCheckRollup 2>>"$LOG_FILE" || true)
+        [ -n "$pj" ] || continue
+        st=$(jq -r '.state // ""' <<<"$pj" 2>/dev/null || true)
+        [ "$st" = "OPEN" ] || continue
+        is_q=$(jq -r --arg ql "$QUEUE_LABEL" '(.autoMergeRequest != null) or (([.labels[]?.name // ""] | index($ql)) != null)' <<<"$pj" 2>/dev/null || echo false)
+        [ "$is_q" = "true" ] || continue
+        has_ql=$(jq -r --arg ql "$QUEUE_LABEL" '([.labels[]?.name // ""] | index($ql)) != null' <<<"$pj" 2>/dev/null || echo false)
+        if [ "$has_ql" != "true" ]; then
+            if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+                log "main-broken cleared: re-queued PR #$n via '$QUEUE_LABEL'"
+            else
+                log "main-broken cleared: failed to re-queue PR #$n via '$QUEUE_LABEL'"
+            fi
+        fi
+    done < <(jq -r '.[]' <<<"$prs_json" 2>/dev/null)
+}
+
+clear_main_broken() { # [--requeue]
+    local requeue=0
+    [ "${1:-}" = "--requeue" ] && requeue=1
+    local prev retry_json="[]"
+    prev=$(main_broken_json)
+    if [ "$prev" != "null" ]; then
+        retry_json=$(jq -c '.retry_prs // []' <<<"$prev" 2>/dev/null || echo '[]')
+    fi
+    rm -f "${STATE_DIR:-}/main-broken.json"
+    if [ "$requeue" = "1" ] && [ "$retry_json" != "[]" ]; then
+        requeue_main_broken_prs "$retry_json"
+    fi
+}
+
+maybe_clear_main_broken() { # check if the main-broken fix PR merged (or main advanced) and clear gate
+    local mb fix_pr main_sha st cur_sha
+    mb=$(main_broken_json)
+    [ "$mb" != "null" ] || return 0
+    fix_pr=$(jq -r '.fix_pr // ""' <<<"$mb" 2>/dev/null || true)
+    main_sha=$(jq -r '.main_sha // ""' <<<"$mb" 2>/dev/null || true)
+    if [ -n "$fix_pr" ]; then
+        st=$(ghw pr view "$fix_pr" --json state --jq .state 2>>"$LOG_FILE" || true)
+        if [ "$st" = "MERGED" ]; then
+            log "main-broken gate cleared: fix PR #$fix_pr merged into $BASE_BRANCH"
+            clear_main_broken --requeue
+            return 0
+        fi
+        if [ "$st" = "CLOSED" ] && [ -n "$main_sha" ]; then
+            cur_sha=$(gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
+            if [ -n "$cur_sha" ] && [ "$cur_sha" != "$main_sha" ]; then
+                log "main-broken gate cleared: fix PR #$fix_pr closed and $BASE_BRANCH advanced ($main_sha -> $cur_sha)"
+                clear_main_broken --requeue
+                return 0
+            fi
+        fi
+        return 0
+    fi
+    if [ -n "$main_sha" ]; then
+        cur_sha=$(gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
+        if [ -n "$cur_sha" ] && [ "$cur_sha" != "$main_sha" ]; then
+            log "main-broken gate cleared: $BASE_BRANCH advanced ($main_sha -> $cur_sha)"
+            clear_main_broken --requeue
+            return 0
+        fi
+    fi
+}
+
+cmd_mark_main_broken() { # [--fix-pr N] [--scope SCOPE] [--trigger-pr N] <reason...>
+    resolve_repo
+    local fix_pr="" scope="*" trigger_pr="" main_sha=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fix-pr) [ $# -ge 2 ] || die "mark-main-broken: --fix-pr requires a PR number"; fix_pr=${2#\#}; shift 2 ;;
+            --scope) [ $# -ge 2 ] || die "mark-main-broken: --scope requires a value"; scope=$2; shift 2 ;;
+            --trigger-pr) [ $# -ge 2 ] || die "mark-main-broken: --trigger-pr requires a PR number"; trigger_pr=${2#\#}; shift 2 ;;
+            *) break ;;
+        esac
+    done
+    local reason="$*"
+    [ -n "$reason" ] || reason="main CI broken"
+    main_sha=$(gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
+    set_main_broken "$fix_pr" "$scope" "$reason" "$trigger_pr" "$main_sha"
+    log "main-broken gate set: fix_pr=${fix_pr:-<none>} scope=$scope reason=$reason"
+}
+
+cmd_clear_main_broken() { # [--no-requeue]
+    resolve_repo
+    if [ "${1:-}" = "--no-requeue" ]; then
+        clear_main_broken
+    else
+        clear_main_broken --requeue
+    fi
+    log "main-broken gate cleared manually"
 }
 
 # ---------------------------------------------------------------------------
@@ -4344,10 +4495,15 @@ EOF
 
 FIXER_OUTCOME=""
 FIXER_REASON=""
-parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|nontrivial) & FIXER_REASON
+FIXER_FIX_PR=""
+FIXER_SCOPE="*"
+
+parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|main-broken|nontrivial), FIXER_REASON, FIXER_FIX_PR, FIXER_SCOPE
     local vfile=$1 fallback=${2:-"no verdict"} line=""
     FIXER_OUTCOME="nontrivial"
     FIXER_REASON=$fallback
+    FIXER_FIX_PR=""
+    FIXER_SCOPE="*"
     if [ -f "$vfile" ]; then
         line=$(head -n 1 "$vfile" 2>/dev/null | tr -d '\r' || true)
     fi
@@ -4369,6 +4525,27 @@ parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCO
             FIXER_REASON=${line#RETRY}
             FIXER_REASON=${FIXER_REASON#*:}
             FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            return 0
+            ;;
+        MAIN_BROKEN | MAIN_BROKEN[[:space:]:-]*)
+            FIXER_OUTCOME="main-broken"
+            FIXER_REASON=${line#MAIN_BROKEN}
+            FIXER_REASON=${FIXER_REASON#*:}
+            FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+            local re_pr='(^|[[:space:](])pr=#?([0-9]+)'
+            local re_url='/pull/([0-9]+)'
+            local re_scope='(^|[[:space:](])scope=([^[:space:])]+)'
+            if [[ "$FIXER_REASON" =~ $re_pr ]]; then
+                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
+                FIXER_FIX_PR="${BASH_REMATCH[2]}"
+            elif [[ "$FIXER_REASON" =~ $re_url ]]; then
+                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
+                FIXER_FIX_PR="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$FIXER_REASON" =~ $re_scope ]]; then
+                # shellcheck disable=SC2034 # consumed by wait_phase & selftest
+                FIXER_SCOPE="${BASH_REMATCH[2]}"
+            fi
             return 0
             ;;
         *)
@@ -5480,6 +5657,8 @@ main() {
         unauto) cmd_unauto "$@" ;;
         pause) cmd_pause "$@" ;;
         resume) cmd_resume "$@" ;;
+        mark-main-broken) cmd_mark_main_broken "$@" ;;
+        clear-main-broken) cmd_clear_main_broken "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
         retry-ci) cmd_retry_ci "$@" ;;
