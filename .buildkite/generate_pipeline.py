@@ -214,7 +214,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "submodules": False,
         "env": {"SKIP_CAPACITY": "3G"},
         "timeout": 15,
-        "commands": ["make check-fmt", "make check-sh"],
+        "commands": ["make check-fmt", "make check-sh", "make check-c"],
     },
     "check-ts": {
         "label": ":typescript: check-ts",
