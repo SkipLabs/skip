@@ -130,7 +130,11 @@ class ParallelRowResult(
   oneShotReadDirs: SortedSet<DirId> = SortedSet[],
 )
 
-class ParallelOutcome(result: ?ParallelRowResult, exception: ?.Exception)
+class ParallelOutcome(
+  result: ?ParallelRowResult,
+  exception: ?.Exception,
+  telemetryHandle: Int = 0,
+)
 
 base class ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome;
@@ -143,8 +147,24 @@ class RowParallelMapJob(
   lambda: RawParallelMapFun,
   inputs: ?Array<Array<File>> = None(),
   previous: ?EagerDir = None(),
+  telemetryParentId: Int = 0,
+  telemetryTick: Int = 0,
+  telemetryDirHi: Int = 0,
+  telemetryDirLo: Int = 0,
 ) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
+    telemActive =
+      this.telemetryParentId != 0 ||
+      Telemetry.isEnabled() ||
+      Telemetry.logEnabled(Logger.Error());
+    if (telemActive) {
+      Telemetry.workerSetParent(
+        this.telemetryParentId,
+        this.telemetryTick,
+        this.telemetryDirHi,
+        this.telemetryDirLo,
+      )
+    };
     try {
       reader = ParallelReader::create(this.snapshot);
       writer = mutable Writer{};
@@ -165,6 +185,7 @@ class RowParallelMapJob(
           writer.writes,
         )
       ).default((writer.writes, 0));
+      handle = if (telemActive) Telemetry.workerTake() else 0;
       ParallelOutcome(
         Some(
           ParallelRowResult(
@@ -177,9 +198,16 @@ class RowParallelMapJob(
           ),
         ),
         None(),
+        handle,
       )
     } catch {
-    | exn -> ParallelOutcome(None(), Some(exn))
+    | exn ->
+      // Do not emit `Telemetry.crash` here: `ParallelContextUnavailable` and
+      // exceptions handled by `recoverRow` are normal control-flow retries,
+      // while unrecovered exceptions propagate to `Context.updateWithBoundary`,
+      // which emits a single `crash` event after merging worker logs.
+      handle = if (telemActive) Telemetry.workerTake() else 0;
+      ParallelOutcome(None(), Some(exn), handle)
     }
   }
 }
@@ -343,6 +371,7 @@ class ParallelMapper(
       };
       Array::fillBy(selected.size(), i -> rows[i])
     });
+    cBase = childName.id.base();
     job = RowParallelMapJob(
       context.parallelSnapshot(),
       parent,
@@ -350,6 +379,10 @@ class ParallelMapper(
       this.lambda,
       preparations.map(rows -> rows.map(row -> row.inputs)),
       context.unsafeMaybeGetEagerDir(childName),
+      Telemetry.activeId(),
+      context.getTick().value,
+      cBase.hi.toInt(),
+      cBase.lo.toInt(),
     );
     outcomes = parallelMapRun(
       job,
@@ -357,6 +390,10 @@ class ParallelMapper(
       this.workers,
       this.retainWorkerArenas,
     );
+    for (i in replayOrder) {
+      h = outcomes[i].telemetryHandle;
+      if (h != 0) Telemetry.workerMerge(h)
+    };
     results = SortedMap[];
     retries = 0;
     reused = 0;
