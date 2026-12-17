@@ -575,6 +575,33 @@ EOF
     assert_line_count "$perms_stdout" "skdb_group_permissions__skdb_mirror_feedback" 1
 }
 
+test_replication_privacy_rejection_continues_stream() {
+    setup_server
+    setup_local test_without_pk
+
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO skdb_group_permissions VALUES ('read-write', 'test_user', 4, 'root');"
+
+    # Send a rejected privacy-violating transaction BEFORE a valid transaction
+    # on the same write-csv stream; the stream must stay open and commit the valid row.
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(42, 'bad', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(37, 'good', 'test_user');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "CREATE TABLE test_without_pk__skdb_mirror_feedback (id INTEGER, note TEXT, skdb_access TEXT);"
+
+    cat "$UPDATES" \
+        | $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user 2>/dev/null \
+        | $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 >/dev/null
+
+    server_rows=$(mktemp)
+    local_feedback_rows=$(mktemp)
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$server_rows"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk__skdb_mirror_feedback;' > "$local_feedback_rows"
+
+    assert_line_count "$server_rows" good 1
+    assert_line_count "$server_rows" bad 0
+    assert_line_count "$local_feedback_rows" bad 1
+    rm -f "$server_rows" "$local_feedback_rows"
+}
+
 test_rebuild_behaviour_with_rebuilds_disabled() {
     setup_server
     setup_local test_without_pk
@@ -1008,6 +1035,7 @@ TESTS=(
     test_tailing_dups_uses_repeat
 
     test_replication_privacy_rejection_and_feedback
+    test_replication_privacy_rejection_continues_stream
 
     test_rebuild_behaviour_with_rebuilds_disabled
     test_rebuild_watermark_behaviour_with_rebuilds_enabled
