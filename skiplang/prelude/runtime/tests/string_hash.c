@@ -28,11 +28,6 @@ void* memset(void* b, int c, size_t len) {
   for (size_t i = 0; i < len; i++) d[i] = (unsigned char)c;
   return b;
 }
-
-double SKIP_js_parse_float(char* str) {
-  (void)str;
-  __builtin_trap();
-}
 #else
 #define check(cond) assert(cond)
 #endif
