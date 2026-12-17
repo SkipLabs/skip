@@ -19,6 +19,12 @@ steps:
       queue: ci-swedencentral-canary
       resource_class: x86-1x2gi
     image: mistralaishared.azurecr.io/skip/ci:latest
+    plugins:
+      - kubernetes:
+          podSpecPatch:
+            containers:
+              - name: container-0
+                imagePullPolicy: Always
     env:
       BUILDKITE_SKIP_CHECKOUT: "true"
     secrets:

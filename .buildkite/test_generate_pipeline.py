@@ -87,8 +87,12 @@ def test_warden_checkout() -> None:
 def test_sidecars_and_env_forwarding() -> None:
     img = gp.load_ci_image()
     sr = gp.build_job_step("skipruntime", candidate=False, image=img)
-    sidecars = sr["plugins"][0]["kubernetes"]["sidecars"]
+    k8s = sr["plugins"][0]["kubernetes"]
+    sidecars = k8s["sidecars"]
     assert [c["name"] for c in sidecars] == ["postgres", "kafka"]
+    assert k8s["podSpecPatch"] == {
+        "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
+    }
     assert sidecars[0]["image"] == gp.POSTGRES_IMAGE
     assert sidecars[1]["image"] == gp.KAFKA_IMAGE
     assert sr["env"]["PGHOST"] == "localhost"
@@ -96,6 +100,26 @@ def test_sidecars_and_env_forwarding() -> None:
     assert (
         'export MOCHA_FILE="$PWD/test-results/skipruntime.xml"' in sr["command"]
     )
+
+    # Non-:latest images (e.g. pinned Rust image) keep cluster default pull policy.
+    ts_rust = gp.build_job_step(
+        "tree-sitter-skip-rust", candidate=False, image=img
+    )
+    assert "plugins" not in ts_rust
+
+    # Plain :latest job without sidecars still sets imagePullPolicy: Always.
+    fc = gp.build_job_step("fast-checks", candidate=False, image=img)
+    assert fc["plugins"] == [
+        {
+            "kubernetes": {
+                "podSpecPatch": {
+                    "containers": [
+                        {"name": "container-0", "imagePullPolicy": "Always"}
+                    ]
+                }
+            }
+        }
+    ]
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
     assert ex["parallelism"] == 4

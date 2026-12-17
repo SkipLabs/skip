@@ -28,7 +28,17 @@ def test_default_pr_diff_ab_pipeline() -> None:
     }
     assert step["secrets"] == {gp.WARDEN_SECRET: gp.WARDEN_SECRET}
     assert step["artifact_paths"] == ["bench-out/**/*"]
-    assert "plugins" not in step
+    assert step["plugins"] == [
+        {
+            "kubernetes": {
+                "podSpecPatch": {
+                    "containers": [
+                        {"name": "container-0", "imagePullPolicy": "Always"}
+                    ]
+                }
+            }
+        }
+    ]
 
     env = step["env"]
     assert env["BUILDKITE_SKIP_CHECKOUT"] == "true"
@@ -74,7 +84,7 @@ def test_custom_options_and_single_commit_mode() -> None:
     assert step["env"]["INPUT_BASE_REF"] == ""
     assert step["env"]["INPUT_QUICK"] == "false"
     assert step["env"]["INPUT_RUNS"] == "5"
-    assert "plugins" not in step
+    assert "sidecars" not in step["plugins"][0]["kubernetes"]
 
 
 def test_input_env_fallback_and_custom_base_ref() -> None:

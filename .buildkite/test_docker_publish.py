@@ -182,7 +182,10 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
     merge = steps["merge"]
     assert merge["depends_on"] == ["build-amd64", "build-arm64"]
     assert merge["agents"]["resource_class"] == "x86-2x4gi"
-    assert "plugins" not in merge
+    assert "sidecars" not in merge["plugins"][0]["kubernetes"]
+    assert merge["plugins"][0]["kubernetes"]["podSpecPatch"] == {
+        "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
+    }
     mcmd = merge["command"]
     assert "DOCKER_CONFIG=$(mktemp -d)" in mcmd
     assert "trap 'rm -rf \"$DOCKER_CONFIG\"' EXIT" in mcmd
@@ -309,7 +312,10 @@ def test_retag_latest_mode_and_script() -> None:
     assert [s["key"] for s in parsed["steps"]] == ["retag-latest"]
     step = parsed["steps"][0]
     assert step["agents"]["resource_class"] == "x86-2x4gi"
-    assert "plugins" not in step
+    assert "sidecars" not in step["plugins"][0]["kubernetes"]
+    assert step["plugins"][0]["kubernetes"]["podSpecPatch"] == {
+        "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
+    }
     assert (
         "bin/ci_docker_publish.sh retag-latest --expected-platforms 2 "
         "mistralaishared.azurecr.io/skip/ci 20261216-fb94a27c94df"

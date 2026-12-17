@@ -277,6 +277,20 @@ def _azure_env() -> dict[str, str]:
     }
 
 
+def _kubernetes_plugins(
+    image: str,
+    sidecars: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    k8s: dict[str, Any] = {}
+    if image.endswith(":latest"):
+        k8s["podSpecPatch"] = {
+            "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
+        }
+    if sidecars:
+        k8s["sidecars"] = sidecars
+    return [{"kubernetes": k8s}] if k8s else []
+
+
 def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
     arch = spec["arch"]
     platform = spec["platform"]
@@ -315,16 +329,13 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
         },
         "image": image,
         "secrets": {WARDEN_SECRET: WARDEN_SECRET},
-        "plugins": [
-            {
-                "kubernetes": {
-                    "sidecars": buildkitd_sidecar(
-                        spec["buildkitd_cpu_limit"],
-                        spec["buildkitd_memory_limit"],
-                    )
-                }
-            }
-        ],
+        "plugins": _kubernetes_plugins(
+            image,
+            buildkitd_sidecar(
+                spec["buildkitd_cpu_limit"],
+                spec["buildkitd_memory_limit"],
+            ),
+        ),
         "retry": RETRY,
         "artifact_paths": [meta_out],
         "command": "\n".join(cmd_lines) + "\n",
@@ -348,7 +359,7 @@ def build_merge_step(image: str) -> dict[str, Any]:
         ),
     ]
 
-    return {
+    step: dict[str, Any] = {
         "label": ":docker: Merge multi-arch ci-image manifest",
         "key": "merge",
         "depends_on": deps,
@@ -366,6 +377,10 @@ def build_merge_step(image: str) -> dict[str, Any]:
         "retry": RETRY,
         "command": "\n".join(cmd_lines) + "\n",
     }
+    plugins = _kubernetes_plugins(image)
+    if plugins:
+        step["plugins"] = plugins
+    return step
 
 
 def dump_yaml(doc: dict[str, Any]) -> str:
@@ -422,7 +437,7 @@ def build_retag_latest_step(image: str, source: str) -> dict[str, Any]:
             f"{shlex.quote(validated)}"
         ),
     ]
-    return {
+    step: dict[str, Any] = {
         "label": f":rewind: Retag ci-image :latest -> {validated}",
         "key": "retag-latest",
         "timeout_in_minutes": 10,
@@ -439,6 +454,10 @@ def build_retag_latest_step(image: str, source: str) -> dict[str, Any]:
         "retry": RETRY,
         "command": "\n".join(cmd_lines) + "\n",
     }
+    plugins = _kubernetes_plugins(image)
+    if plugins:
+        step["plugins"] = plugins
+    return step
 
 
 def generate_pipeline(
