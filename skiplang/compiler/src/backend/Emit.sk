@@ -3827,10 +3827,98 @@ mutable class FunEmitter(
     }
   }
 
+  // Emits a cold range check verifying that `val` fits in `bits` bits
+  // (unsigned `[0, 2^bits - 1]` when `isUnsigned`, signed
+  // `[-2^(bits-1), 2^(bits-1)-1]` otherwise), trapping via
+  // `SKIP_unreachableWithExplanation` on failure. Constant values known to be
+  // in range elide the check completely. Returns the active block label.
+  mutable fun emitIntRangeCheck(
+    val: IR.ValueId,
+    bits: Int,
+    isUnsigned: Bool,
+    className: String,
+    curLbl: String = "",
+    landing: ?IR.BlockId = None(),
+  ): String {
+    valTy = this.ty(val);
+    fieldBits = valTy match {
+    | "i64" -> 64
+    | "i32" -> 32
+    | "i16" -> 16
+    | "i8" -> 8
+    | "i1" -> 1
+    | _ -> invariant_violation(`IntRangeCheck on non-int type ${valTy}`)
+    };
+    if (bits >= fieldBits) return curLbl;
+    this.constInts.maybeGet(val.id) match {
+    | Some(n) ->
+      inRange = if (isUnsigned) {
+        maxVal = if (bits == 63) Int::max else (1).shl(bits) - 1;
+        if (fieldBits == 64) {
+          n >= 0 && n <= maxVal
+        } else {
+          u = n.and((1).shl(fieldBits) - 1);
+          u <= maxVal
+        }
+      } else {
+        minVal = -(1).shl(bits - 1);
+        maxVal = (1).shl(bits - 1) - 1;
+        s = truncSigned(n, fieldBits);
+        s >= minVal && s <= maxVal
+      };
+      if (inRange) return curLbl
+    | None() -> void
+    };
+    valStr = this.v(val);
+    ok = this.fresh();
+    if (isUnsigned) {
+      maxVal = if (bits == 63) Int::max else (1).shl(bits) - 1;
+      this.line(`${ok} = icmp ule ${valTy} ${valStr}, ${maxVal}`)
+    } else {
+      shiftAmt = fieldBits - bits;
+      shl = this.fresh();
+      ashr = this.fresh();
+      this.line(`${shl} = shl ${valTy} ${valStr}, ${shiftAmt}`);
+      this.line(`${ashr} = ashr ${valTy} ${shl}, ${shiftAmt}`);
+      this.line(`${ok} = icmp eq ${valTy} ${ashr}, ${valStr}`)
+    };
+    okExp = this.expectTrue(ok);
+    okLbl = this.freshLabel("ti_rc_ok");
+    trapLbl = this.freshLabel("ti_rc_trap");
+    this.line(`br i1 ${okExp}, label %${okLbl}, label %${trapLbl}`);
+    this.label(trapLbl);
+    kind = if (isUnsigned) "unsigned" else "signed";
+    msg = `@tagged_int("${bits}") range check failed for ${className} (${kind} ${bits}-bit)`;
+    landing match {
+    | Some(lp) ->
+      deadLbl = this.freshLabel("ti_rc_dead");
+      this.line(
+        `invoke void @SKIP_unreachableWithExplanation(ptr ${this.stringLiteral(
+          msg,
+        )}) to label %${deadLbl} unwind label %b${lp.id}`,
+      );
+      this.label(deadLbl);
+      this.line("unreachable")
+    | None() if (this.hasGCRegion) ->
+      deadLbl = this.freshLabel("ti_rc_dead");
+      this.!emittedGCRegionUnwind = true;
+      this.line(
+        `invoke void @SKIP_unreachableWithExplanation(ptr ${this.stringLiteral(
+          msg,
+        )}) to label %${deadLbl} unwind label %gcregion.unwind`,
+      );
+      this.label(deadLbl);
+      this.line("unreachable")
+    | None() -> this.abort(msg)
+    };
+    this.label(okLbl);
+    okLbl
+  }
+
   // Encodes `intVal` (LLVM `i<info.fieldBits>`) as a @tagged_int immediate
-  // when it fits in signed (64 - info.shift) bits, otherwise allocates a
-  // NOSCAN heap instance of `cls`. Narrow fields (`info.fieldBits <= 64 - shift`)
-  // never overflow and encode branchlessly via zero-extension.
+  // when it fits in (64 - info.shift) bits, otherwise allocates a
+  // NOSCAN heap instance of `cls`. Narrow or explicitly bounded fields
+  // (`!info.canOverflow`) encode branchlessly.
   // Returns `(resultReg, endBlockLabel)`.
   mutable fun emitTaggedIntValue(
     cls: IR.ClassId,
@@ -3849,7 +3937,12 @@ mutable class FunEmitter(
         return (`inttoptr (i64 ${tagged} to ptr)`, curLbl)
       };
       shl = n.shl(info.shift);
-      if (!info.canOverflow || shl.shr(info.shift) == n) {
+      fitsConst = if (info.isUnsigned) {
+        shl.ushr(info.shift) == n
+      } else {
+        shl.shr(info.shift) == n
+      };
+      if (!info.canOverflow || fitsConst) {
         tagged = shl.or(info.tagBits);
         return (`inttoptr (i64 ${tagged} to ptr)`, curLbl)
       } else {
@@ -3892,8 +3985,9 @@ mutable class FunEmitter(
     shl = this.fresh();
     chk = this.fresh();
     fits = this.fresh();
+    shrOp = if (info.isUnsigned) "lshr" else "ashr";
     this.line(`${shl} = shl i64 ${intVal}, ${info.shift}`);
-    this.line(`${chk} = ashr i64 ${shl}, ${info.shift}`);
+    this.line(`${chk} = ${shrOp} i64 ${shl}, ${info.shift}`);
     this.line(`${fits} = icmp eq i64 ${chk}, ${intVal}`);
     fitsExp = this.expectTrue(fits);
     immLbl = this.freshLabel("ti_imm");
@@ -3940,6 +4034,7 @@ mutable class FunEmitter(
     obj: IR.ValueId,
     l: L.ClassLayout,
     fields: Array<(String, IR.ValueId)>,
+    landing: ?IR.BlockId = None(),
   ): void {
     subs = l.taggedSubclasses;
     vObj = this.v(obj);
@@ -3949,6 +4044,16 @@ mutable class FunEmitter(
       | Some((_, newVal)) ->
         newValStr = this.v(newVal);
         if (subs.size() == 1) {
+          if (subs[0].info.needsRangeCheck) {
+            _ = this.emitIntRangeCheck(
+              newVal,
+              subs[0].info.valueBits,
+              subs[0].info.isUnsigned,
+              subs[0].genericName,
+              "",
+              landing,
+            )
+          };
           (subRes, _) = this.emitTaggedIntValue(
             subs[0].cls,
             subs[0].info,
@@ -3977,13 +4082,25 @@ mutable class FunEmitter(
           phiArms = mutable Vector<String>[];
           for ((i, sub) in subs.items()) {
             this.label(subLbls[i]);
+            afterRc = if (sub.info.needsRangeCheck) {
+              this.emitIntRangeCheck(
+                newVal,
+                sub.info.valueBits,
+                sub.info.isUnsigned,
+                sub.genericName,
+                subLbls[i],
+                landing,
+              )
+            } else {
+              subLbls[i]
+            };
             (subRes, subEnd) = this.emitTaggedIntValue(
               sub.cls,
               sub.info,
               newValStr,
               -1,
             ){
-              curLbl => subLbls[i],
+              curLbl => afterRc,
               constInt => this.constInts.maybeGet(newVal.id),
             };
             phiArms.push(`[ ${subRes}, %${subEnd} ]`);
@@ -4084,12 +4201,24 @@ mutable class FunEmitter(
       phiArms = mutable Vector<String>[];
       for ((i, sub) in subs.items()) {
         this.label(subLbls[i]);
+        afterRc = if (sub.info.needsRangeCheck) {
+          this.emitIntRangeCheck(
+            newVal,
+            sub.info.valueBits,
+            sub.info.isUnsigned,
+            sub.genericName,
+            subLbls[i],
+            landing,
+          )
+        } else {
+          subLbls[i]
+        };
         (subRes, subEnd) = this.emitTaggedIntValue(
           sub.cls,
           sub.info,
           newValStr,
           -1,
-        ){curLbl => subLbls[i], constInt => this.constInts.maybeGet(newVal.id)};
+        ){curLbl => afterRc, constInt => this.constInts.maybeGet(newVal.id)};
         phiArms.push(`[ ${subRes}, %${subEnd} ]`);
         this.line(`br label %${doneLbl}`)
       };
@@ -4109,9 +4238,44 @@ mutable class FunEmitter(
     }
   }
 
+  mutable fun emitWithInstr(
+    r: IR.ValueId,
+    ty: IR.Ty,
+    obj: IR.ValueId,
+    fields: Array<(String, IR.ValueId)>,
+    landing: ?IR.BlockId = None(),
+  ): void {
+    l = this.layout(this.irTy(obj).cls);
+    l.taggedInt match {
+    | Some(info) ->
+      fields.find(p -> p.i0 == info.fieldPath) match {
+      | Some((_, newVal)) ->
+        (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(newVal), -1){
+          constInt => this.constInts.maybeGet(newVal.id),
+        };
+        this.setAlias(r, ty, res)
+      | None() -> this.setAlias(r, ty, this.v(obj))
+      }
+    | None() if (!l.taggedSubclasses.isEmpty()) ->
+      this.emitTaggedBaseWith(r, ty, obj, l, fields, landing)
+    | None() ->
+      copy = this.define(r, ty);
+      this.line(
+        `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
+          obj,
+        )})`,
+      );
+      for ((name, value) in fields) {
+        this.store(this.ty(value), this.v(value), copy, l.slot(name).offset)
+      }
+    }
+  }
+
   mutable fun emitInstr(instr: IR.Instr): void {
     instr match {
     | IR.Const(r, c) -> this.constant(r, c)
+    | IR.IntRangeCheck(val, bits, isUnsigned, clsName) ->
+      _ = this.emitIntRangeCheck(val, bits, isUnsigned, clsName)
     | IR.Call(results, callee, args, returns) ->
       this.boxSourceOf.clear();
       _ = this.taggedSwitchFieldVal.maybeRemove(this.curBlockId);
@@ -4213,12 +4377,14 @@ mutable class FunEmitter(
     | IR.GetField(r, ty, obj, field) ->
       objLayout = this.layout(this.irTy(obj).cls);
       s = objLayout.slot(field);
-      taggedGet: ?(Int, Int, Bool) = if (this.stackBoxes.containsKey(obj.id)) {
+      taggedGet: ?(Int, Int, Bool, Bool) = if (
+        this.stackBoxes.containsKey(obj.id)
+      ) {
         None()
       } else {
         objLayout.taggedInt match {
         | Some(info) if (info.fieldPath == field) ->
-          Some((info.shift, info.fieldBits, !info.canOverflow))
+          Some((info.shift, info.fieldBits, !info.canOverflow, info.isUnsigned))
         | _ ->
           if (
             !objLayout.taggedSubclasses.isEmpty() &&
@@ -4226,14 +4392,21 @@ mutable class FunEmitter(
             objLayout.taggedSubclasses[0].info.fieldPath == field
           ) {
             info0 = objLayout.taggedSubclasses[0].info;
-            Some((info0.shift, info0.fieldBits, objLayout.allTaggedNoOverflow))
+            Some(
+              (
+                info0.shift,
+                info0.fieldBits,
+                objLayout.allTaggedNoOverflow,
+                info0.isUnsigned,
+              ),
+            )
           } else {
             None()
           }
         }
       };
       taggedGet match {
-      | Some((shift, fieldBits, alwaysImm)) ->
+      | Some((shift, fieldBits, alwaysImm, isUnsigned)) ->
         objVal = this.v(obj);
         objBoxSrc = this.boxSourceOf.maybeGet(obj.id);
         this.taggedSwitchFieldVal.maybeGet(this.curBlockId) match {
@@ -4263,7 +4436,8 @@ mutable class FunEmitter(
               `${this.define(r, ty)} = trunc i64 ${shr} to i${fieldBits}`,
             )
           } else {
-            this.line(`${this.define(r, ty)} = ashr i64 ${pi}, ${shift}`)
+            shrOp = if (isUnsigned) "lshr" else "ashr";
+            this.line(`${this.define(r, ty)} = ${shrOp} i64 ${pi}, ${shift}`)
           }
         | _ ->
           pi = this.fresh();
@@ -4284,7 +4458,8 @@ mutable class FunEmitter(
             this.line(`${shr} = lshr i64 ${pi}, ${shift}`);
             this.line(`${immVal} = trunc i64 ${shr} to i${fieldBits}`)
           } else {
-            this.line(`${immVal} = ashr i64 ${pi}, ${shift}`)
+            shrOp = if (isUnsigned) "lshr" else "ashr";
+            this.line(`${immVal} = ${shrOp} i64 ${pi}, ${shift}`)
           };
           this.line(`br label %${doneLbl}`);
           this.label(boxLbl);
@@ -4330,31 +4505,7 @@ mutable class FunEmitter(
           `call void @SKIP_gc_write_barrier_inl(ptr ${this.v(obj)}, ptr ${v})`,
         )
       }
-    | IR.With(r, ty, obj, fields) ->
-      l = this.layout(this.irTy(obj).cls);
-      l.taggedInt match {
-      | Some(info) ->
-        fields.find(p -> p.i0 == info.fieldPath) match {
-        | Some((_, newVal)) ->
-          (res, _) = this.emitTaggedIntValue(l.cls, info, this.v(newVal), -1){
-            constInt => this.constInts.maybeGet(newVal.id),
-          };
-          this.setAlias(r, ty, res)
-        | None() -> this.setAlias(r, ty, this.v(obj))
-        }
-      | None() if (!l.taggedSubclasses.isEmpty()) ->
-        this.emitTaggedBaseWith(r, ty, obj, l, fields)
-      | None() ->
-        copy = this.define(r, ty);
-        this.line(
-          `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
-            obj,
-          )})`,
-        );
-        for ((name, value) in fields) {
-          this.store(this.ty(value), this.v(value), copy, l.slot(name).offset)
-        }
-      }
+    | IR.With(r, ty, obj, fields) -> this.emitWithInstr(r, ty, obj, fields)
     | IR.GetConst(r, ty, name, index) ->
       // If the constant's computeConst body reduces directly to a compile-time
       // literal, emit the literal in place without calling sk.constinit or
@@ -4736,10 +4887,11 @@ mutable class FunEmitter(
           if (matchedTagged.size() == 1) {
             sub = matchedTagged[0];
             armBid = targetOf(targetFor(sub));
+            shrOp = if (sub.info.isUnsigned) "lshr" else "ashr";
             if (taggedSubs.size() == 1) {
               if (isFinal.all(x -> x)) {
                 valImm = this.fresh();
-                this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+                this.line(`${valImm} = ${shrOp} i64 ${pi}, ${sub.info.shift}`);
                 if (
                   this.singlePredOf.maybeGet(armBid) == Some(this.curBlockId)
                 ) {
@@ -4762,7 +4914,7 @@ mutable class FunEmitter(
               );
               this.label(immLbl);
               valImm = this.fresh();
-              this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+              this.line(`${valImm} = ${shrOp} i64 ${pi}, ${sub.info.shift}`);
               if (
                 armBid != defBid &&
                 this.singlePredOf.maybeGet(armBid) == Some(this.curBlockId)
@@ -4782,9 +4934,13 @@ mutable class FunEmitter(
             matchedTagged.all(sub -> sub.info.shift == shift),
             "Mismatched @tagged_int shifts in TypeSwitch",
           );
-          if (isFinal.all(x -> x)) {
+          allSameSign = matchedTagged.all(s ->
+            s.info.isUnsigned == matchedTagged[0].info.isUnsigned
+          );
+          if (isFinal.all(x -> x) && allSameSign) {
+            shrOp = if (matchedTagged[0].info.isUnsigned) "lshr" else "ashr";
             valImm = this.fresh();
-            this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
+            this.line(`${valImm} = ${shrOp} i64 ${pi}, ${shift}`);
             for (sub in matchedTagged) {
               armBid = targetOf(targetFor(sub));
               if (
@@ -4868,10 +5024,11 @@ mutable class FunEmitter(
             )
           };
           if (isFinal.all(x -> x)) {
+            shrOp = if (sub.info.isUnsigned) "lshr" else "ashr";
             if (!sub.info.canOverflow) {
               this.label(immLbl);
               valImm = this.fresh();
-              this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+              this.line(`${valImm} = ${shrOp} i64 ${pi}, ${sub.info.shift}`);
               seenHashes = mutable UnorderedSet<Int>[];
               heapArms = mutable Vector<String>[];
               heapSharedTargets = mutable UnorderedSet<Int>[];
@@ -4926,7 +5083,7 @@ mutable class FunEmitter(
             fieldOff = this.layout(sub.cls).slot(sub.info.fieldPath).offset;
             this.label(immLbl);
             valImm = this.fresh();
-            this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+            this.line(`${valImm} = ${shrOp} i64 ${pi}, ${sub.info.shift}`);
             this.line(`br label %${dispLbl}`);
             this.label(heapLbl);
             vtp = this.fresh();
@@ -5003,8 +5160,12 @@ mutable class FunEmitter(
                   overflowTagged[0].info.fieldPath,
                 ).offset
             );
-          if (isFinal.all(x -> x) && allOverflowSameOff) {
+          allSameSign = matchedTagged.all(s ->
+            s.info.isUnsigned == matchedTagged[0].info.isUnsigned
+          );
+          if (isFinal.all(x -> x) && allOverflowSameOff && allSameSign) {
             shift = matchedTagged[0].info.shift;
+            shrOp = if (matchedTagged[0].info.isUnsigned) "lshr" else "ashr";
             invariant(
               matchedTagged.all(sub -> sub.info.shift == shift),
               "Mismatched @tagged_int shifts in TypeSwitch",
@@ -5015,7 +5176,7 @@ mutable class FunEmitter(
               );
               this.label(immLbl);
               valImm = this.fresh();
-              this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
+              this.line(`${valImm} = ${shrOp} i64 ${pi}, ${shift}`);
               subShr = this.fresh();
               subMask = this.fresh();
               subImm = this.fresh();
@@ -5110,7 +5271,7 @@ mutable class FunEmitter(
             this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
             this.label(immLbl);
             valImm = this.fresh();
-            this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
+            this.line(`${valImm} = ${shrOp} i64 ${pi}, ${shift}`);
             subShr = this.fresh();
             subMask = this.fresh();
             subImm = this.fresh();
@@ -5354,6 +5515,23 @@ mutable class FunEmitter(
       if (n == 0) this.line(`br label %b${targetOf(targets[0])}`)
     | IR.Invoke(IR.Call(results, callee, args, returns), normal, landing) ->
       this.emitCall(results, callee, args, Some((normal, landing)), returns)
+    | IR.Invoke(
+      IR.IntRangeCheck(val, bits, isUnsigned, clsName),
+      normal,
+      landing,
+    ) ->
+      _ = this.emitIntRangeCheck(
+        val,
+        bits,
+        isUnsigned,
+        clsName,
+        "",
+        Some(landing),
+      );
+      this.line(`br label %b${normal.id}`)
+    | IR.Invoke(IR.With(r, ty, obj, fields), normal, landing) ->
+      this.emitWithInstr(r, ty, obj, fields, Some(landing));
+      this.line(`br label %b${normal.id}`)
     | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
     | IR.Throw(e) ->
       if (this.hasGCFrame) {
@@ -6110,7 +6288,9 @@ fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
     layoutParts.push(
       `tagged:${ti.shift}:${ti.subtag}:${ti.tagBits}:${ti.tagMask}:${
         ti.fieldPath
-      }:${ti.fieldBits}:${ti.canOverflow}`,
+      }:${ti.fieldBits}:${ti.canOverflow}:${ti.valueBits}:${ti.isUnsigned}:${
+        ti.needsRangeCheck
+      }`,
     )
   );
   for (sub in l.taggedSubclasses) {
@@ -6120,7 +6300,7 @@ fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
         ti.subtag
       }:${ti.tagBits}:${ti.tagMask}:${ti.fieldPath}:${ti.fieldBits}:${
         ti.canOverflow
-      }`,
+      }:${ti.valueBits}:${ti.isUnsigned}:${ti.needsRangeCheck}`,
     )
   };
   if (l.allTaggedNoOverflow) {

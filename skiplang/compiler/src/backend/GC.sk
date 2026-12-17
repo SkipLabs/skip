@@ -61,6 +61,7 @@ fun definitions(i: IR.Instr): Array<(IR.ValueId, IR.Ty)> {
   | IR.IntNe(r, _, _) -> Array[(r, ReactiveShapes.ty(ReactiveGIR.gtBool))]
   | IR.Const _
   | IR.SetField _
+  | IR.IntRangeCheck _
   | IR.Yield _
   | IR.DebugValue _
   | IR.GcCollect _
@@ -89,6 +90,8 @@ fun mapInstr(i: IR.Instr, f: IR.ValueId -> IR.ValueId): IR.Instr {
   | IR.Cast(r, ty, v) -> IR.Cast(r, ty, f(v))
   | IR.Freeze(r, ty, v) -> IR.Freeze(r, ty, f(v))
   | IR.ZeroExtend(r, ty, v) -> IR.ZeroExtend(r, ty, f(v))
+  | IR.IntRangeCheck(v, bits, isUnsigned, cls) ->
+    IR.IntRangeCheck(f(v), bits, isUnsigned, cls)
   | IR.Reinterpret(r, ty, v) -> IR.Reinterpret(r, ty, f(v))
   | IR.IntNe(r, a, b) -> IR.IntNe(r, f(a), f(b))
   | IR.Yield(vs) -> IR.Yield(vs.map(f))

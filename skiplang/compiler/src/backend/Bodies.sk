@@ -526,6 +526,42 @@ fun emitCallInstr(
 /* Objects and fields. */
 /*****************************************************************************/
 
+fun taggedIntRangeCheckSpec(gclass: O.GClass): ?(Int, Bool, String) {
+  if (
+    !hasTaggedIntAnnotation(gclass.annotations) ||
+    gclass.fields.size() != 1
+  ) {
+    return None()
+  };
+  parseTaggedIntExplicitBits(gclass.annotations, gclass.pos) match {
+  | None() -> None()
+  | Some(bits) ->
+    spec = gclass.fields[0].typ match {
+    | O.GTapply(gen, _, _) -> taggedIntFieldSpec(gen.nameStr())
+    | _ -> None()
+    };
+    spec match {
+    | Some(s) if (bits < s.inferredBits) ->
+      Some((bits, s.isUnsigned, gclass.name.id))
+    | _ -> None()
+    }
+  }
+}
+
+fun emitMaybeInvoke(
+  b: mutable Builder,
+  instr: IR.Instr,
+  landingPad: ?O.GBlockID,
+): void {
+  landingPad match {
+  | None() -> b.emit(instr)
+  | Some(lp) ->
+    contId = b.newBlockId();
+    b.terminate(IR.Invoke(instr, contId, IR.BlockId(lp.id)));
+    b.startBlock(contId, "rc_ok")
+  }
+}
+
 fun emitObject(b: mutable Builder, o: O.GObject): void {
   t = b.canonical(o.getType(), true);
   args = o.args.map(a -> b.get(a));
@@ -545,15 +581,16 @@ fun emitObject(b: mutable Builder, o: O.GObject): void {
   } else if (gclass.kind.isValueClass()) {
     TInner(gclass.fields.mapWithIndex((i, f) -> (f.name, args[i])))
   } else {
-    v = b.newValue();
-    b.emit(
-      IR.NewObject(
-        v,
-        ReactiveShapes.ty(t),
-        args.map(a -> a.flattened()).flatten().collect(Array),
-        o.onStack,
-      ),
+    flatArgs = args.map(a -> a.flattened()).flatten().collect(Array);
+    taggedIntRangeCheckSpec(gclass).each(rc ->
+      emitMaybeInvoke(
+        b,
+        IR.IntRangeCheck(flatArgs[0], rc.i0, rc.i1, rc.i2),
+        o.landingPad,
+      )
     );
+    v = b.newValue();
+    b.emit(IR.NewObject(v, ReactiveShapes.ty(t), flatArgs, o.onStack));
     TLeaf(v, ReactiveShapes.ty(t))
   };
   b.set(o, tree)
@@ -678,8 +715,23 @@ fun emitWith(b: mutable Builder, w: O.GWith): void {
         fields.push((ReactiveTypes.dotJoin(p.i0, leaf.path), values[i]))
       )
     };
+    gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
+    if (gclass.kind.isKClass() && !fields.isEmpty()) {
+      taggedIntRangeCheckSpec(gclass).each(rc ->
+        emitMaybeInvoke(
+          b,
+          IR.IntRangeCheck(fields[0].i1, rc.i0, rc.i1, rc.i2),
+          w.landingPad,
+        )
+      )
+    };
     r = b.newValue();
-    b.emit(IR.With(r, ReactiveShapes.ty(t), v, fields.toArray()));
+    withInstr = IR.With(r, ReactiveShapes.ty(t), v, fields.toArray());
+    if (gclass.kind.isBaseClass() && w.landingPad.isSome()) {
+      emitMaybeInvoke(b, withInstr, w.landingPad)
+    } else {
+      b.emit(withInstr)
+    };
     TLeaf(r, ReactiveShapes.ty(t))
   | TInner(fields) ->
     TInner(

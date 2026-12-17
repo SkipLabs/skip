@@ -2116,6 +2116,217 @@ fun testClosedAllTaggedBase(): void {
   invariant(optN.isNone(), "closed optN")
 }
 
+// Explicit @tagged_int("bits") width bounds + unsigned 64-bit decoding
+@tagged_int("31")
+class BoundedInt31(
+  v: Int,
+)
+
+@tagged_int("63")
+class BoundedInt63(
+  v: Int,
+)
+
+@tagged_int("63")
+class BoundedUInt63(
+  v: UInt64,
+)
+
+@tagged_int("12")
+class BoundedUInt12(
+  v: UInt16,
+)
+
+@tagged_int
+class BareUInt64(
+  v: UInt64,
+)
+
+base class BoundedBase{v: Int} {
+  fun kind(): String;
+}
+
+@tagged_int("61")
+class BoundedSubA extends BoundedBase {
+  fun kind(): String {
+    "A"
+  }
+}
+
+@tagged_int("16")
+class BoundedSubB extends BoundedBase {
+  fun kind(): String {
+    "B"
+  }
+}
+
+base class BoundedU64Base{v: UInt64}
+
+@tagged_int("61")
+class BoundedU64SubA extends BoundedU64Base
+
+@tagged_int("61")
+class BoundedU64SubB extends BoundedU64Base
+
+@no_inline
+fun makeBounded31(x: Int): BoundedInt31 {
+  BoundedInt31(x)
+}
+
+@no_inline
+fun makeBounded63(x: Int): BoundedInt63 {
+  BoundedInt63(x)
+}
+
+@no_inline
+fun makeBoundedU63(x: UInt64): BoundedUInt63 {
+  BoundedUInt63(x)
+}
+
+@no_inline
+fun makeBoundedU12(x: UInt16): BoundedUInt12 {
+  BoundedUInt12(x)
+}
+
+@no_inline
+fun makeBareU64(x: UInt64): BareUInt64 {
+  BareUInt64(x)
+}
+
+@no_inline
+fun readBoundedU63(x: BoundedUInt63): UInt64 {
+  x.v
+}
+
+@no_inline
+fun readBareU64(x: BareUInt64): UInt64 {
+  x.v
+}
+
+@no_inline
+fun withBoundedBase(x: BoundedBase, nv: Int): BoundedBase {
+  x with {v => nv}
+}
+
+@no_inline
+fun matchBoundedU64Base(x: BoundedU64Base): UInt64 {
+  x match {
+  | BoundedU64SubA{v} -> v
+  | BoundedU64SubB{v} -> v
+  }
+}
+
+@no_inline
+fun expectRangeFail(f: () -> void, label: String): void {
+  caught = try {
+    f();
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caught, label)
+}
+
+@no_inline
+fun testExplicitBitWidthBounds(): void {
+  // Constant-folded in-range values
+  c31 = BoundedInt31(12345);
+  invariant(c31.v == 12345, "const bounded31");
+  max31 = (1).shl(30) - 1;
+  min31 = -(1).shl(30);
+  invariant(makeBounded31(0).v == 0, "b31 0");
+  invariant(makeBounded31(max31).v == max31, "b31 max");
+  invariant(makeBounded31(min31).v == min31, "b31 min");
+  expectRangeFail(() -> _ = makeBounded31(max31 + 1), "b31 max+1");
+  expectRangeFail(() -> _ = makeBounded31(min31 - 1), "b31 min-1");
+
+  // Direct try/catch around constructor without helper call
+  directCaught = try {
+    _ = BoundedInt31(max31 + 1);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(directCaught, "b31 direct try");
+
+  // Concrete `with` in-range and out-of-range (direct try)
+  b31w = makeBounded31(10) with {v => min31};
+  invariant(b31w.v == min31, "b31 with min");
+  withCaught = try {
+    _ = b31w with {v => max31 + 1};
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(withCaught, "b31 concrete with direct try");
+
+  // Signed 63-bit boundary
+  max63 = (1).shl(62) - 1;
+  min63 = -(1).shl(62);
+  invariant(makeBounded63(max63).v == max63, "b63 max");
+  invariant(makeBounded63(min63).v == min63, "b63 min");
+  expectRangeFail(() -> _ = makeBounded63(max63 + 1), "b63 max+1");
+  expectRangeFail(() -> _ = makeBounded63(min63 - 1), "b63 min-1");
+
+  // Unsigned 63-bit boundary: bit 62 set MUST decode via lshr without sign extension
+  bit62 = UInt64::truncate((1).shl(62));
+  maxU63 = UInt64::truncate(Int::max);
+  bit63 = UInt64::truncate(Int::min);
+  invariant(
+    readBoundedU63(makeBoundedU63(UInt64::truncate(0))) == UInt64::truncate(0),
+    "u63 0",
+  );
+  invariant(readBoundedU63(makeBoundedU63(bit62)) == bit62, "u63 bit62");
+  invariant(readBoundedU63(makeBoundedU63(maxU63)) == maxU63, "u63 max");
+  expectRangeFail(() -> _ = makeBoundedU63(bit63), "u63 bit63 overflow");
+
+  // Bare @tagged_int on UInt64 (63-bit immediate + 64-bit heap overflow)
+  invariant(readBareU64(makeBareU64(bit62)) == bit62, "bare u64 bit62 imm");
+  invariant(readBareU64(makeBareU64(maxU63)) == maxU63, "bare u64 max63 imm");
+  invariant(readBareU64(makeBareU64(bit63)) == bit63, "bare u64 bit63 heap");
+
+  // Tighter bound on narrow UInt16 (12 bits: 0..4095)
+  invariant(makeBoundedU12(UInt16::truncate(0)).v.toInt() == 0, "u12 0");
+  invariant(
+    makeBoundedU12(UInt16::truncate(4095)).v.toInt() == 4095,
+    "u12 max",
+  );
+  expectRangeFail(() -> _ = makeBoundedU12(UInt16::truncate(4096)), "u12 4096");
+
+  // Closed all-tagged multi-subclass base with mixed explicit bounds (61 & 16)
+  max61 = (1).shl(60) - 1;
+  min61 = -(1).shl(60);
+  sa: BoundedBase = BoundedSubA{v => max61};
+  sb: BoundedBase = BoundedSubB{v => -32768};
+  invariant(sa.kind() == "A" && sa.v == max61, "bounded base A");
+  invariant(sb.kind() == "B" && sb.v == -32768, "bounded base B");
+  sa2 = withBoundedBase(sa, min61);
+  sb2 = withBoundedBase(sb, 32767);
+  invariant(sa2.v == min61 && sb2.v == 32767, "bounded base with ok");
+  // Out-of-range base `with` via helper AND directly inside try
+  expectRangeFail(() -> _ = withBoundedBase(sa, max61 + 1), "base with A fail");
+  expectRangeFail(() -> _ = withBoundedBase(sb, 32768), "base with B fail");
+  baseWithDirect = try {
+    _ = sb with {v => -32769};
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(baseWithDirect, "base with B direct try");
+
+  // Multi-subclass UInt64 base TypeSwitch (bit 60 set -> lshr decode)
+  bit60 = UInt64::truncate((1).shl(60));
+  maxU61 = UInt64::truncate((1).shl(61) - 1);
+  ua: BoundedU64Base = BoundedU64SubA{v => bit60};
+  ub: BoundedU64Base = BoundedU64SubB{v => maxU61};
+  invariant(matchBoundedU64Base(ua) == bit60, "u64 base match A");
+  invariant(matchBoundedU64Base(ub) == maxU61, "u64 base match B");
+  expectRangeFail(
+    () -> _ = BoundedU64SubA{v => UInt64::truncate((1).shl(61))},
+    "u64 base 1<<61 fail",
+  )
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2123,6 +2334,8 @@ fun main(): void {
   testNarrowIntegerFields();
   localGC();
   testClosedAllTaggedBase();
+  localGC();
+  testExplicitBitWidthBounds();
   localGC();
   testSingle();
   localGC();

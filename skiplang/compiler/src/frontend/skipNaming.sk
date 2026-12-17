@@ -734,6 +734,7 @@ private fun check_tagged_int_component(
   context: mutable SKStore.Context,
   childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   cla: N.Class_def,
+  explicitBits: ?Int = None(),
 ): void {
   // Walk shared ancestor base classes to find the transitive connected
   // component of @tagged_int classes (matching backend/Layout.sk).
@@ -805,6 +806,15 @@ private fun check_tagged_int_component(
           `subclasses (${sorted.join(", ")}); at most 4 are supported`,
       )
     }
+  } else if (visitedTagged.size() > 1) {
+    explicitBits match {
+    | Some(n) if (n > 61) ->
+      SkipError.error(
+        cla.name.i0,
+        `@tagged_int("${n}") exceeds the maximum inline width of 61 bits for a shared base-class hierarchy`,
+      )
+    | _ -> void
+    }
   }
 }
 
@@ -836,7 +846,8 @@ fun check_class_rules(
       "@cpp_export classes must be final and may not extend any base classes",
     )
   };
-  if (annotationsContain(cla.annotations, "@tagged_int", cla.name.i0)) {
+  if (hasTaggedIntAnnotation(cla.annotations)) {
+    explicitBits = parseTaggedIntExplicitBits(cla.annotations, cla.name.i0);
     if (!(cla.kind is A.KClass()) || cla.value.isSome()) {
       SkipError.error(
         cla.name.i0,
@@ -879,14 +890,32 @@ fun check_class_rules(
       if (p.mutable_.isNone()) tagged_int_field_spec(p.type) else None()
     | _ -> None()
     };
-    if (fieldSpec.isNone()) {
+    fieldSpec match {
+    | None() ->
       SkipError.error(
         cla.name.i0,
         "@tagged_int requires a single immutable integer field (Int, Int8/16/32, UInt8/16/32/64, Char, or Bool)",
       )
+    | Some(spec) ->
+      explicitBits match {
+      | Some(n) ->
+        maxBits = min(spec.inferredBits, 63);
+        if (n > maxBits) {
+          hint = if (spec.fieldBits == 64) {
+            " (omit the argument for full 64-bit values with heap overflow)"
+          } else {
+            ""
+          };
+          SkipError.error(
+            cla.name.i0,
+            `@tagged_int("${n}") exceeds the maximum bit width of ${maxBits} for this field type${hint}`,
+          )
+        }
+      | None() -> void
+      }
     };
     if (cla.kind is A.KClass() && cla.value.isNone()) {
-      check_tagged_int_component(context, childDir, cla)
+      check_tagged_int_component(context, childDir, cla, explicitBits)
     }
   };
   if (cla.kind is A.KBase()) {

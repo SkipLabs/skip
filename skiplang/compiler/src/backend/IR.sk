@@ -184,6 +184,12 @@ base class Instr uses Show {
   | Cast(result: ValueId, ty: Ty, value: ValueId)
   | Freeze(result: ValueId, ty: Ty, value: ValueId)
   | ZeroExtend(result: ValueId, ty: Ty, value: ValueId)
+  | IntRangeCheck(
+    value: ValueId,
+    bits: Int,
+    isUnsigned: Bool,
+    className: String,
+  )
   // Raw bits of a pointer, as an integer (Option sentinels).
   | Reinterpret(result: ValueId, ty: Ty, value: ValueId)
   | IntNe(result: ValueId, lhs: ValueId, rhs: ValueId)
@@ -237,6 +243,8 @@ base class Instr uses Show {
   | Cast(r, ty, v) -> `${r} = cast ${v} to ${ty}`
   | Freeze(r, ty, v) -> `${r} = freeze ${v} to ${ty}`
   | ZeroExtend(r, ty, v) -> `${r} = zext ${v} to ${ty}`
+  | IntRangeCheck(v, bits, isUnsigned, cls) ->
+    `range_check ${v} (${if (isUnsigned) "u" else "i"}${bits}, ${cls})`
   | Reinterpret(r, ty, v) -> `${r} = bits ${v} as ${ty}`
   | IntNe(r, a, b) -> `${r} = ${a} != ${b}`
   | LandingPad(r) -> `${r} = landingpad`

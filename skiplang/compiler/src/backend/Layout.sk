@@ -87,12 +87,17 @@ class TaggedIntInfo(
   fieldPath: String,
   fieldBits: Int = 64,
   canOverflow: Bool = true,
+  valueBits: Int = 64,
+  isUnsigned: Bool = false,
+  needsRangeCheck: Bool = false,
 ) uses Equality, Show {
   fun toString(): String {
     `tagged_int(shift=${this.shift}, subtag=${this.subtag}, tag=${
       this.tagBits
-    }, field=${this.fieldPath}, bits=${this.fieldBits}, overflow=${
-      this.canOverflow
+    }, field=${this.fieldPath}, bits=${this.fieldBits}, valueBits=${
+      this.valueBits
+    }, unsigned=${this.isUnsigned}, overflow=${this.canOverflow}, rc=${
+      this.needsRangeCheck
     })`
   }
 }
@@ -188,6 +193,9 @@ class TaggedSeedFile(
   genericName: String,
   fieldPath: String,
   fieldBits: Int,
+  inferredBits: Int,
+  isUnsigned: Bool,
+  explicitBits: ?Int,
   // Generic names of all ancestor base classes (excluding the class itself).
   baseGenerics: Array<String>,
   pos: FileRange,
@@ -704,7 +712,18 @@ fun computeTaggedComponents(
     for (i => s in comp) {
       subtag = if (isMulti) i else 0;
       tagBits = subtag.shl(1).or(1);
-      canOverflow = s.fieldBits > 64 - shift;
+      maxInline = 64 - shift;
+      (valueBits, canOverflow, needsRangeCheck) = s.explicitBits match {
+      | Some(n) ->
+        if (n > maxInline) {
+          SkipError.error(
+            s.pos,
+            `@tagged_int("${n}") exceeds the maximum inline width of ${maxInline} bits for a shared base-class hierarchy`,
+          )
+        };
+        (n, false, n < s.inferredBits)
+      | None() -> (s.inferredBits, s.fieldBits > maxInline, false)
+      };
       out.push(
         (
           s,
@@ -716,6 +735,9 @@ fun computeTaggedComponents(
             s.fieldPath,
             s.fieldBits,
             canOverflow,
+            valueBits,
+            s.isUnsigned,
+            needsRangeCheck,
           ),
         ),
       )
@@ -1117,6 +1139,21 @@ fun graph(
             } must lower to a single integer field (<= 64 bits)`,
           )
         };
+        spec = if (gclass.fields.size() == 1) {
+          gclass.fields[0].typ match {
+          | O.GTapply(gen, _, _) ->
+            taggedIntFieldSpec(gen.nameStr()).default(
+              TaggedIntFieldSpec(fieldBits, fieldBits, false),
+            )
+          | _ -> TaggedIntFieldSpec(fieldBits, fieldBits, false)
+          }
+        } else {
+          TaggedIntFieldSpec(fieldBits, fieldBits, false)
+        };
+        explicitBits = parseTaggedIntExplicitBits(
+          gclass.annotations,
+          gclass.pos,
+        );
         baseSet = mutable UnorderedSet<String>[];
         for (anc in ReactiveTypes.extendsClosure(context, converter, typ)) {
           if (
@@ -1138,6 +1175,9 @@ fun graph(
             gclass.name.id,
             leaves[0].path,
             fieldBits,
+            spec.inferredBits,
+            spec.isUnsigned,
+            explicitBits,
             baseSet.toArray().sorted(),
             gclass.pos,
           ),

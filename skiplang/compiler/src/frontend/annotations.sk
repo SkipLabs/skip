@@ -111,3 +111,22 @@ fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
   | _ -> None()
   }
 }
+
+fun parseTaggedIntExplicitBits(annotations: SSet, pos: FileRange): ?Int {
+  taggedIntAnnotationParam(annotations, pos) match {
+  | None()
+  | Some("") ->
+    None()
+  | Some(raw) ->
+    validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
+    parsed = if (validDigits) raw.toIntOption() else None();
+    parsed match {
+    | Some(n) if (n > 0) -> Some(n)
+    | _ ->
+      SkipError.error(
+        pos,
+        `@tagged_int bit width '${raw}' must be a positive integer`,
+      )
+    }
+  }
+}

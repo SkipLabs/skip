@@ -4024,7 +4024,13 @@ mutable class OuterIstEmitter{
     });
 
     this.emitInstr(
-      GWith{typ, pos, obj, fieldAssignments => assignments.toArray()},
+      GWith{
+        typ,
+        pos,
+        obj,
+        fieldAssignments => assignments.toArray(),
+        landingPad => this.tryInfo.map(ti -> ti.llvmLandingPad),
+      },
     )
   }
 
@@ -4192,7 +4198,15 @@ mutable class OuterIstEmitter{
           true,
         );
 
-        this.emitInstr(GObject{typ, pos, prettyName, args})
+        this.emitInstr(
+          GObject{
+            typ,
+            pos,
+            prettyName,
+            args,
+            landingPad => this.tryInfo.map(ti -> ti.llvmLandingPad),
+          },
+        )
       }
     | I.Call(funcExpr, params) ->
       this.emitClosureCall(context, funcExpr, params, pos)

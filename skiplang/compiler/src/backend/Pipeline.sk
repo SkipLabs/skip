@@ -179,7 +179,12 @@ fun graph(
       }
     },
   );
-  (effects, cut) = ReactiveEffects.graph(context, selectorTargets, bodies);
+  (effects, cut) = ReactiveEffects.graph(
+    context,
+    selectorTargets,
+    bodies,
+    layouts,
+  );
   functions = ReactiveInline.graph(
     context,
     codegenConfig,
@@ -295,6 +300,7 @@ fun graph(
     afterEffects = Array[effects.dirName, cut.dirName];
     context.releaseAfter(bodies.dirName, afterEffects);
     for (dir in Array[
+      d("effects", "rangeCheckWith"),
       d("effects", "summaries"),
       d("effects", "funExists"),
       d("effects", "selExists"),
