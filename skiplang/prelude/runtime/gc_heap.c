@@ -270,6 +270,9 @@ typedef struct {
   // (0 = non-young, 1 = unpinned young, 3 = pinned young).
   uint64_t* young_bitmap;
   size_t young_bitmap_cap;
+  // Reusable 1-bit-per-block major bitmap for O(1) major GC block lookup.
+  uint64_t* major_bitmap;
+  size_t major_bitmap_cap;
   // Reusable compact open-addressed set of active young 64 KiB blocks for
   // minor GC when `young_bitmap` cannot cover a sparse VA span.
   uintptr_t* young_set;
@@ -1795,14 +1798,47 @@ static __attribute__((always_inline)) inline int sk_gc_slots8_skip_hi32(
 }
 #endif
 
-static void sk_gc_push_obj_children(const sk_gc_heap_t* h,
-                                    sk_gc_mark_stack_t* st, char* obj,
-                                    SKIP_gc_type_t* ty) {
+static void sk_gc_push_obj_children_ex(const sk_gc_heap_t* h,
+                                       sk_gc_mark_stack_t* st, char* obj,
+                                       SKIP_gc_type_t* ty, uint32_t heap_hi32,
+                                       int heap_has_hi32) {
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
   uintptr_t bmin = h->block_min_addr;
   uintptr_t bspan = h->block_set_len > 0 ? (h->block_max_addr - bmin) : 0;
   uintptr_t lmin = h->large_min_addr;
   uintptr_t lspan = h->large_set_len > 0 ? (h->large_max_addr - lmin) : 0;
+#ifdef SKIP64
+  if ((size_t)ty->m_userByteSize == sizeof(void*)) {
+    if ((ty->m_refMask[0] & 1) == 0) return;
+    void** slots = (void**)obj;
+    size_t len = skip_object_len(ty, obj);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+      if (i + 32 < len) {
+        __builtin_prefetch(&slots[i + 32], 0, 1);
+      }
+      if (sk_gc_slots8_skip_hi32(&slots[i], heap_hi32, heap_has_hi32)) continue;
+      for (size_t k = 0; k < 8; k++) {
+        void* child = slots[i + k];
+        uintptr_t p = (uintptr_t)child;
+        if ((uintptr_t)(p - bmin) < bspan || (uintptr_t)(p - lmin) < lspan) {
+          sk_gc_mark_stack_push(st, child);
+        }
+      }
+    }
+    for (; i < len; i++) {
+      void* child = slots[i];
+      uintptr_t p = (uintptr_t)child;
+      if ((uintptr_t)(p - bmin) < bspan || (uintptr_t)(p - lmin) < lspan) {
+        sk_gc_mark_stack_push(st, child);
+      }
+    }
+    return;
+  }
+#else
+  (void)heap_hi32;
+  (void)heap_has_hi32;
+#endif
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
     uintptr_t p = (uintptr_t)child;
@@ -2269,10 +2305,14 @@ static inline void sk_gc_prune_alloc_bits(sk_gc_block_t* blk) {
     uint64_t next_m = blk->mark_bits[w + 1];
     uint64_t m_shr1 = (m >> 1) | (next_m << 63);
     uint64_t m_shr2 = (m >> 2) | (next_m << 62);
-    blk->alloc_bits[w] &= (m_shr1 | m_shr2);
+    uint64_t cur = blk->alloc_bits[w];
+    uint64_t kept = cur & (m_shr1 | m_shr2);
+    if (kept != cur) blk->alloc_bits[w] = kept;
   }
   uint64_t m_last = blk->mark_bits[127];
-  blk->alloc_bits[127] &= ((m_last >> 1) | (m_last >> 2));
+  uint64_t cur_last = blk->alloc_bits[127];
+  uint64_t kept_last = cur_last & ((m_last >> 1) | (m_last >> 2));
+  if (kept_last != cur_last) blk->alloc_bits[127] = kept_last;
 #else
   (void)blk;
 #endif
@@ -2660,6 +2700,11 @@ static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
   volatile uintptr_t lo_var = (uintptr_t)&_sk_regs
 #endif
 
+static inline int sk_gc_hi32_mode(uintptr_t lo, uintptr_t hi_excl,
+                                  uint32_t* out_hi32);
+static __attribute__((always_inline)) inline int sk_gc_slots8_skip_hi32_anybit(
+    uintptr_t p, uint32_t hi32, int mode);
+
 __attribute__((noinline)) static void sk_gc_push_native_stack_roots(
     sk_gc_mark_stack_t* stack) {
   SK_GC_SPILL_CALLEE_SAVED_REGS(lo_val);
@@ -2668,9 +2713,56 @@ __attribute__((noinline)) static void sk_gc_push_native_stack_roots(
   if (hi <= lo) return;
   lo = (lo + 7) & ~(uintptr_t)7;
   hi = hi & ~(uintptr_t)7;
-  for (uintptr_t p = lo; p < hi; p += sizeof(uintptr_t)) {
+  uintptr_t bmin = g_gc_heap.block_min_addr;
+  uintptr_t bmax = g_gc_heap.block_max_addr;
+  int has_blk = (g_gc_heap.block_set_len > 0 && bmax > bmin);
+  uintptr_t lmin = g_gc_heap.large_min_addr;
+  uintptr_t lmax = g_gc_heap.large_max_addr;
+  int has_lg = (g_gc_heap.large_set_len > 0 && lmax > lmin);
+  if (!has_blk && !has_lg) return;
+  uintptr_t llo = lmin > SK_GC_LSR_LOOKAHEAD_BYTES
+                      ? lmin - SK_GC_LSR_LOOKAHEAD_BYTES
+                      : 0;
+  uintptr_t all_lo = has_blk ? bmin : llo;
+  uintptr_t all_hi = has_blk ? bmax : lmax;
+  if (has_lg) {
+    if (llo < all_lo) all_lo = llo;
+    if (lmax > all_hi) all_hi = lmax;
+  }
+  uint32_t h_hi32 = 0;
+  int h_has_hi32 = sk_gc_hi32_mode(all_lo, all_hi, &h_hi32);
+  uintptr_t bspan = has_blk ? (bmax - bmin) : 0;
+  uintptr_t lspan = has_lg ? (lmax - llo) : 0;
+  uintptr_t seen_w[128];
+  memset(seen_w, 0, sizeof(seen_w));
+  uintptr_t p = lo;
+  if (__builtin_expect(h_has_hi32 != 0, 1)) {
+    for (; p + 8 * sizeof(uintptr_t) <= hi; p += 8 * sizeof(uintptr_t)) {
+      if (sk_gc_slots8_skip_hi32_anybit(p, h_hi32, h_has_hi32)) continue;
+      for (size_t k = 0; k < 8; k++) {
+        uintptr_t w;
+        memcpy(&w, (const void*)(p + k * sizeof(uintptr_t)), sizeof(w));
+        if (w < SK_GC_BLOCK_SIZE) continue;
+        if ((uintptr_t)(w - bmin) >= bspan && (uintptr_t)(w - llo) >= lspan) {
+          continue;
+        }
+        size_t wh = ((w >> 3) ^ (w >> 11)) & 127u;
+        if (seen_w[wh] == w) continue;
+        seen_w[wh] = w;
+        sk_gc_try_push_stack_word(stack, w);
+      }
+    }
+  }
+  for (; p < hi; p += sizeof(uintptr_t)) {
     uintptr_t w;
     memcpy(&w, (const void*)p, sizeof(w));
+    if (w < SK_GC_BLOCK_SIZE) continue;
+    if ((uintptr_t)(w - bmin) >= bspan && (uintptr_t)(w - llo) >= lspan) {
+      continue;
+    }
+    size_t wh = ((w >> 3) ^ (w >> 11)) & 127u;
+    if (seen_w[wh] == w) continue;
+    seen_w[wh] = w;
     sk_gc_try_push_stack_word(stack, w);
   }
 }
@@ -4001,8 +4093,116 @@ static void sk_gc_collect_minor_internal(void) {
 }
 
 #ifdef SKIP64
+// Cap `major_bitmap` at 32 GiB VA span (524,288 blocks * 1 bit = 64 KiB).
+#define SK_GC_MAJOR_BMAP_MAX_SPAN ((size_t)32ULL * 1024 * 1024 * 1024)
+
+static uint64_t* sk_gc_major_bitmap_alloc(uintptr_t bmin, uintptr_t bmax) {
+  if (bmax <= bmin) return NULL;
+  size_t span = (size_t)(bmax - bmin);
+  if (span > SK_GC_MAJOR_BMAP_MAX_SPAN) return NULL;
+  size_t n_blocks = span >> 16;
+  size_t n_words = (n_blocks + 63) >> 6;
+  if (n_words == 0) return NULL;
+  if (n_words > g_gc_heap.major_bitmap_cap) {
+    size_t cap =
+        g_gc_heap.major_bitmap_cap > 0 ? g_gc_heap.major_bitmap_cap : 64;
+    while (cap < n_words) cap <<= 1;
+    uint64_t* nb = (uint64_t*)sk_gc_sys_alloc(cap * sizeof(uint64_t));
+    if (g_gc_heap.major_bitmap != NULL) {
+      sk_gc_sys_free(g_gc_heap.major_bitmap,
+                     g_gc_heap.major_bitmap_cap * sizeof(uint64_t));
+    }
+    g_gc_heap.major_bitmap = nb;
+    g_gc_heap.major_bitmap_cap = cap;
+  }
+  memset(g_gc_heap.major_bitmap, 0, n_words * sizeof(uint64_t));
+  return g_gc_heap.major_bitmap;
+}
+
+static inline sk_gc_block_t* sk_gc_find_block_major(const sk_gc_heap_t* h,
+                                                    const void* ptr,
+                                                    const uint64_t* bmap,
+                                                    uintptr_t bmin,
+                                                    uintptr_t bspan,
+                                                    sk_gc_block_t** last_blk) {
+  if (__builtin_expect(bmap != NULL, 1)) {
+    uintptr_t p = (uintptr_t)ptr;
+    if ((uintptr_t)(p - bmin) >= bspan) return NULL;
+    size_t bidx = (p - bmin) >> 16;
+    if (((bmap[bidx >> 6] >> (bidx & 63)) & 1u) == 0) return NULL;
+    return (sk_gc_block_t*)(p & ~SK_GC_BLOCK_MASK);
+  }
+  return sk_gc_find_block_cached(h, ptr, last_blk);
+}
+
+typedef struct {
+  uint64_t* words[16];
+  uint64_t masks[16];
+} sk_gc_line_cache_t;
+
+static inline void sk_gc_line_cache_mark(sk_gc_line_cache_t* lc,
+                                         uint64_t bits[SK_GC_LINE_WORDS],
+                                         uintptr_t base, uintptr_t start,
+                                         size_t total_bytes, int is_atomic) {
+  size_t l0 = (start - base) >> SK_GC_LINE_SHIFT;
+  size_t l1 = (start + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
+  size_t w0 = l0 >> 6;
+  size_t w1 = l1 >> 6;
+  if (__builtin_expect(w0 == w1, 1)) {
+    uint64_t m = (~0ULL << (l0 & 63)) & (~0ULL >> (63 - (l1 & 63)));
+    uint64_t* wptr = &bits[w0];
+    size_t slot = (((uintptr_t)wptr >> 3) ^ ((uintptr_t)wptr >> 16)) & 15u;
+    if (lc->words[slot] == wptr) {
+      lc->masks[slot] |= m;
+      return;
+    }
+    if (lc->words[slot] != NULL) {
+      if (is_atomic) {
+        if ((__atomic_load_n(lc->words[slot], __ATOMIC_RELAXED) &
+             lc->masks[slot]) != lc->masks[slot]) {
+          __atomic_fetch_or(lc->words[slot], lc->masks[slot], __ATOMIC_RELAXED);
+        }
+      } else {
+        *lc->words[slot] |= lc->masks[slot];
+      }
+    }
+    lc->words[slot] = wptr;
+    lc->masks[slot] = m;
+    return;
+  }
+  if (is_atomic) {
+    sk_gc_mark_line_span_atomic(bits, base, start, total_bytes);
+  } else {
+    sk_gc_mark_line_span(bits, base, start, total_bytes);
+  }
+}
+
+static inline void sk_gc_line_cache_flush(sk_gc_line_cache_t* lc,
+                                          int is_atomic) {
+  for (size_t i = 0; i < 16; i++) {
+    uint64_t* wptr = lc->words[i];
+    if (wptr != NULL) {
+      uint64_t m = lc->masks[i];
+      if (is_atomic) {
+        if ((__atomic_load_n(wptr, __ATOMIC_RELAXED) & m) != m) {
+          __atomic_fetch_or(wptr, m, __ATOMIC_RELAXED);
+        }
+      } else {
+        *wptr |= m;
+      }
+      lc->words[i] = NULL;
+      lc->masks[i] = 0;
+    }
+  }
+}
+
 typedef struct {
   const sk_gc_heap_t* heap;
+  const uint64_t* major_bitmap;
+  uintptr_t block_min;
+  uintptr_t block_span;
+  uint32_t heap_hi32;
+  int heap_has_hi32;
   void** roots;
   size_t* shared_idx;
   size_t frontier_end;
@@ -4055,12 +4255,19 @@ __attribute__((noinline)) static void sk_gc_par_record_vtable(
 static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
                                sk_gc_mark_stack_t* persistent_stack) {
   const sk_gc_heap_t* h = job->heap;
+  const uint64_t* bmap = job->major_bitmap;
+  uintptr_t bmin = job->block_min;
+  uintptr_t bspan = job->block_span;
+  uint32_t heap_hi32 = job->heap_hi32;
+  int heap_has_hi32 = job->heap_has_hi32;
   // Copy the persistent mark-stack header into a local variable so its
   // `data`/`head`/`cap` fields stay in registers and never false-share with
   // `g_gc_pool` state during parallel marking.
   sk_gc_mark_stack_t stack = *persistent_stack;
   sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
+  sk_gc_line_cache_t lc;
+  memset(&lc, 0, sizeof(lc));
   size_t chunk_size = job->chunk_size;
   for (;;) {
     size_t start =
@@ -4074,9 +4281,14 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
       }
     }
     while (stack.head > 0) {
+      if (stack.head >= 4) {
+        const char* po = (const char*)stack.data[stack.head - 4];
+        __builtin_prefetch(po - 8, 0, 1);
+      }
       char* obj = (char*)sk_gc_mark_stack_pop(&stack);
       if (__builtin_expect(obj == NULL || sk_is_tagged_int(obj), 0)) continue;
-      sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
+      sk_gc_block_t* blk =
+          sk_gc_find_block_major(h, obj, bmap, bmin, bspan, &last_blk);
       if (blk != NULL) {
         uintptr_t base = (uintptr_t)blk;
         uintptr_t off = (uintptr_t)obj - base;
@@ -4106,10 +4318,11 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
             sk_gc_par_record_vtable(job, vt, is_arr);
           }
         }
-        sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
-                                    total_bytes);
+        sk_gc_line_cache_mark(&lc, blk->old_line_bits, base, (uintptr_t)mem,
+                              total_bytes, 1);
         if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(h, &stack, obj, ty);
+          sk_gc_push_obj_children_ex(h, &stack, obj, ty, heap_hi32,
+                                     heap_has_hi32);
         }
         continue;
       }
@@ -4131,12 +4344,14 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
             }
           }
           if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-            sk_gc_push_obj_children(h, &stack, obj, ty);
+            sk_gc_push_obj_children_ex(h, &stack, obj, ty, heap_hi32,
+                                       heap_has_hi32);
           }
         }
       }
     }
   }
+  sk_gc_line_cache_flush(&lc, 1);
   *persistent_stack = stack;
 }
 
@@ -4148,8 +4363,16 @@ typedef struct {
 } sk_gc_par_sweep_job_t;
 
 static void sk_gc_par_clear_run(sk_gc_par_sweep_job_t* job) {
-  for (size_t i = job->start; i < job->end; i++) {
-    sk_gc_block_t* blk = job->blocks[i];
+  sk_gc_block_t** blocks = job->blocks;
+  size_t end = job->end;
+  for (size_t i = job->start; i < end; i++) {
+    if (i + 4 < end) {
+      sk_gc_block_t* nb = blocks[i + 4];
+      __builtin_prefetch(nb, 1, 1);
+      __builtin_prefetch(nb->old_line_bits, 1, 1);
+      __builtin_prefetch(nb->mark_bits, 1, 1);
+    }
+    sk_gc_block_t* blk = blocks[i];
     blk->live_count = 0;
     blk->has_young = 0;
     blk->young_prev = NULL;
@@ -4165,8 +4388,16 @@ static void sk_gc_par_clear_run(sk_gc_par_sweep_job_t* job) {
 }
 
 static void sk_gc_par_sweep_run(sk_gc_par_sweep_job_t* job) {
-  for (size_t i = job->start; i < job->end; i++) {
-    sk_gc_block_t* blk = job->blocks[i];
+  sk_gc_block_t** blocks = job->blocks;
+  size_t end = job->end;
+  for (size_t i = job->start; i < end; i++) {
+    if (i + 4 < end) {
+      sk_gc_block_t* nb = blocks[i + 4];
+      __builtin_prefetch(nb->old_line_bits, 0, 1);
+      __builtin_prefetch(nb->mark_bits, 0, 1);
+      __builtin_prefetch(nb->alloc_bits, 1, 1);
+    }
+    sk_gc_block_t* blk = blocks[i];
     size_t occupied = sk_gc_count_lines(blk->old_line_bits);
     blk->live_count = (uint32_t)occupied;
     if (occupied > SK_GC_FIRST_DATA_LINE) {
@@ -4514,6 +4745,27 @@ static void sk_gc_collect_major_internal(void) {
   //    flat block array once and reuse it for both parallel clear and parallel
   //    sweep.
 #ifdef SKIP64
+  uintptr_t bmin = g_gc_heap.block_min_addr;
+  uintptr_t bmax = g_gc_heap.block_max_addr;
+  uintptr_t bspan = g_gc_heap.block_set_len > 0 ? (bmax - bmin) : 0;
+  uint64_t* major_bmap =
+      g_gc_heap.block_set_len > 0 ? sk_gc_major_bitmap_alloc(bmin, bmax) : NULL;
+  uint32_t heap_hi32 = 0;
+  int heap_has_hi32 = 0;
+  {
+    int has_blk = (g_gc_heap.block_set_len > 0 && bmax > bmin);
+    int has_lg = (g_gc_heap.large_set_len > 0 &&
+                  g_gc_heap.large_max_addr > g_gc_heap.large_min_addr);
+    uintptr_t all_lo = has_blk ? bmin : g_gc_heap.large_min_addr;
+    uintptr_t all_hi = has_blk ? bmax : g_gc_heap.large_max_addr;
+    if (has_lg) {
+      if (g_gc_heap.large_min_addr < all_lo) all_lo = g_gc_heap.large_min_addr;
+      if (g_gc_heap.large_max_addr > all_hi) all_hi = g_gc_heap.large_max_addr;
+    }
+    if (has_blk || has_lg) {
+      heap_has_hi32 = sk_gc_hi32_mode(all_lo, all_hi, &heap_hi32);
+    }
+  }
   int use_parallel = g_gc_heap.gc_threads > 1 && g_gc_heap.block_set_len >= 512;
   sk_gc_block_t** par_blocks = NULL;
   size_t par_nblk = 0;
@@ -4525,6 +4777,10 @@ static void sk_gc_collect_major_internal(void) {
     for (sk_gc_block_t* blk = g_gc_heap.all_blocks;
          blk != NULL && par_k < par_nblk; blk = blk->all_next) {
       par_blocks[par_k++] = blk;
+      if (major_bmap != NULL) {
+        size_t bidx = ((uintptr_t)blk - bmin) >> 16;
+        major_bmap[bidx >> 6] |= (uint64_t)1 << (bidx & 63);
+      }
     }
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > par_k) nt = (uint32_t)par_k;
@@ -4542,6 +4798,12 @@ static void sk_gc_collect_major_internal(void) {
   {
     for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;
          blk = blk->all_next) {
+#ifdef SKIP64
+      if (major_bmap != NULL) {
+        size_t bidx = ((uintptr_t)blk - bmin) >> 16;
+        major_bmap[bidx >> 6] |= (uint64_t)1 << (bidx & 63);
+      }
+#endif
       blk->live_count = 0;
       blk->has_young = 0;
       blk->young_prev = NULL;
@@ -4568,6 +4830,8 @@ static void sk_gc_collect_major_internal(void) {
 
   sk_gc_block_t* last_blk = NULL;
 #ifdef SKIP64
+  sk_gc_line_cache_t serial_lc;
+  memset(&serial_lc, 0, sizeof(serial_lc));
   size_t bfs_idx = 0;
   const size_t bfs_budget = 1024;
   int use_bfs = use_parallel;
@@ -4588,6 +4852,10 @@ static void sk_gc_collect_major_internal(void) {
       }
     } else {
       if (stack->head == 0) break;
+      if (stack->head >= 4) {
+        const char* po = (const char*)stack->data[stack->head - 4];
+        __builtin_prefetch(po - 8, 0, 1);
+      }
       obj = (char*)sk_gc_mark_stack_pop(stack);
     }
 #else
@@ -4596,7 +4864,12 @@ static void sk_gc_collect_major_internal(void) {
 #endif
     if (__builtin_expect(obj == NULL || sk_is_tagged_int(obj), 0)) continue;
 
+#ifdef SKIP64
+    sk_gc_block_t* blk = sk_gc_find_block_major(
+        &g_gc_heap, obj, major_bmap, bmin, bspan, &last_blk);
+#else
     sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
+#endif
     if (blk != NULL) {
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = (uintptr_t)obj - base;
@@ -4624,11 +4897,21 @@ static void sk_gc_collect_major_internal(void) {
       if (sk_bit_test(blk->mark_bits, g)) continue;
 #endif
       sk_bit_set(blk->mark_bits, g);
+#ifdef SKIP64
+      sk_gc_line_cache_mark(&serial_lc, blk->old_line_bits, base,
+                            (uintptr_t)mem, total_bytes, 0);
+#else
       sk_gc_mark_line_span(blk->old_line_bits, base, (uintptr_t)mem,
                            total_bytes);
+#endif
       blk->live_count++;
       if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_push_obj_children(&g_gc_heap, stack, obj, ty);
+#ifdef SKIP64
+        sk_gc_push_obj_children_ex(&g_gc_heap, stack, obj, ty, heap_hi32,
+                                   heap_has_hi32);
+#else
+        sk_gc_push_obj_children_ex(&g_gc_heap, stack, obj, ty, 0, 0);
+#endif
       }
       continue;
     }
@@ -4650,13 +4933,19 @@ static void sk_gc_collect_major_internal(void) {
         }
 #endif
         if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(&g_gc_heap, stack, obj, ty);
+#ifdef SKIP64
+          sk_gc_push_obj_children_ex(&g_gc_heap, stack, obj, ty, heap_hi32,
+                                     heap_has_hi32);
+#else
+          sk_gc_push_obj_children_ex(&g_gc_heap, stack, obj, ty, 0, 0);
+#endif
         }
       }
     }
   }
 
 #ifdef SKIP64
+  sk_gc_line_cache_flush(&serial_lc, 0);
   if (use_bfs && bfs_idx < stack->head) {
     size_t frontier_end = stack->head;
     size_t frontier_n = frontier_end - bfs_idx;
@@ -4671,6 +4960,11 @@ static void sk_gc_collect_major_internal(void) {
     memset(jobs, 0, sizeof(jobs));
     for (uint32_t t = 0; t < nt; t++) {
       jobs[t].heap = &g_gc_heap;
+      jobs[t].major_bitmap = major_bmap;
+      jobs[t].block_min = bmin;
+      jobs[t].block_span = bspan;
+      jobs[t].heap_hi32 = heap_hi32;
+      jobs[t].heap_has_hi32 = heap_has_hi32;
       jobs[t].roots = stack->data;
       jobs[t].shared_idx = &shared_idx;
       jobs[t].frontier_end = frontier_end;
@@ -4693,7 +4987,7 @@ static void sk_gc_collect_major_internal(void) {
   stack->head = 0;
 
   // 3. Sweep all blocks (parallel line-counting/poisoning on SKIP64 for large
-  //    heaps, then fast O(N) list maintenance).
+  //    heaps, then fast O(N) list maintenance + sequential block_set rebuild).
   size_t live_bytes = 0;
 #ifdef SKIP64
   if (use_parallel) {
@@ -4708,13 +5002,14 @@ static void sk_gc_collect_major_internal(void) {
       sjobs[t].stress_mode = g_gc_heap.stress_mode;
     }
     sk_gc_pool_dispatch_blocks(sjobs, nt, SK_GC_POOL_TASK_SWEEP);
+    size_t freed_in_sweep = 0;
     for (size_t i = 0; i < par_k; i++) {
       sk_gc_block_t* blk = par_blocks[i];
       size_t occupied = blk->live_count;
       if (occupied <= SK_GC_FIRST_DATA_LINE) {
         sk_gc_unlink_all_block(blk);
-        sk_gc_block_set_remove(blk);
         sk_gc_recycle_or_free_block(blk);
+        freed_in_sweep++;
       } else {
         size_t bbytes = (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
         live_bytes += bbytes;
@@ -4725,6 +5020,12 @@ static void sk_gc_collect_major_internal(void) {
                                     blk->kind, blk);
         }
       }
+    }
+    if (freed_in_sweep > 0) {
+      size_t live_blocks = par_k - freed_in_sweep;
+      size_t cap = 256;
+      while (cap * 7 <= (live_blocks + 1) * 10) cap <<= 1;
+      sk_gc_block_set_rebuild(cap);
     }
     sk_gc_sys_free(par_blocks, par_nblk * sizeof(sk_gc_block_t*));
   } else
@@ -5860,6 +6161,10 @@ void* SKIP_gc_worker_detach(void) {
   if (g_gc_heap.young_bitmap != NULL) {
     sk_gc_sys_free(g_gc_heap.young_bitmap,
                    g_gc_heap.young_bitmap_cap * sizeof(uint64_t));
+  }
+  if (g_gc_heap.major_bitmap != NULL) {
+    sk_gc_sys_free(g_gc_heap.major_bitmap,
+                   g_gc_heap.major_bitmap_cap * sizeof(uint64_t));
   }
   if (g_gc_heap.young_set != NULL) {
     sk_gc_sys_free(g_gc_heap.young_set,
