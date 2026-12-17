@@ -806,14 +806,21 @@ fun buildDiffChain(
       };
       acks
     } catch {
-    | exn ->
-      writer = mutable Debug.BufferedWriter(print_raw, 4096);
-      for (tdiff in tableDiffs) {
-        nack(writer, tdiff)
-      };
-      writer.flush();
-      throw exn
+    | exn -> throw DiffNacked(tableDiffs, exn)
     }
+  }
+}
+
+private class DiffNacked(
+  tableDiffs: Array<FinalTableDiff>,
+  err: Exception,
+) extends Exception {
+  fun getMessage(): String {
+    this.err.getMessage()
+  }
+
+  fun cause(): ?Exception {
+    Some(this.err)
   }
 }
 
@@ -992,6 +999,15 @@ fun replayDiff<S: frozen>(
       fatalErrOpt.each(msg -> invariant_violation(msg));
       !shouldStop
     | Failure(SKDB.IgnoreAndContinue _) ->
+      flushStdout();
+      true
+    | Failure(DiffNacked(tableDiffs, err)) ->
+      writer = mutable Debug.BufferedWriter(print_raw, 4096);
+      for (tdiff in tableDiffs) {
+        nack(writer, tdiff)
+      };
+      writer.flush();
+      print_error(err.getMessage());
       flushStdout();
       true
     | Failure(exn) ->
