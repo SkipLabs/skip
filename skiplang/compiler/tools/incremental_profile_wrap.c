@@ -58,8 +58,9 @@ static void replay(const char* path, FILE* output) {
   if (!input) die("capture read");
   char buffer[65536];
   size_t length;
-  while ((length = fread(buffer, 1, sizeof(buffer), input))) {
+  while ((length = fread(buffer, 1, sizeof(buffer), input)) > 0) {
     if (fwrite(buffer, 1, length, output) != length) die("capture replay");
+    if (length < sizeof(buffer)) break;
   }
   if (ferror(input)) die("capture read");
   fclose(input);
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
           !strncmp(argv[i], "--ld-path", 9)) {
         fputs("Explicit linker selection conflicts with profiling wrapper\n",
               stderr);
+        free(command);
         return 125;
       }
     }
@@ -151,8 +153,10 @@ int main(int argc, char** argv) {
   }
   int64_t end = now_ns();
   int result = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
-  char *path = NULL, *cwd = getcwd(NULL, 0);
-  if (!cwd || asprintf(&path, "%s/processes.jsonl", directory) < 0)
+  char* path = NULL;
+  char cwd[4096];
+  if (!getcwd(cwd, sizeof(cwd)) ||
+      asprintf(&path, "%s/processes.jsonl", directory) < 0)
     die("event path");
   int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0 || flock(fd, LOCK_EX)) die("event lock");
@@ -188,7 +192,6 @@ int main(int argc, char** argv) {
   // consumes without echoing. This wrapper is for batch compiler invocations.
   replay(stdout_path, stdout);
   free(path);
-  free(cwd);
   free(stderr_path);
   free(stdout_path);
   if (linker) free(command[1]);

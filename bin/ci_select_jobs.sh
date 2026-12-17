@@ -438,16 +438,17 @@ then
   TS_CHANGED[skipruntime-ts]=true
 fi
 
-# fast-checks (`make check-fmt` + `make check-sh`) is scheduled only when the
-# diff touches a file those targets cover: the fmt-sk/fmt-c/fmt-js/fmt-py
-# formatters' extensions (see the Makefile and .prettierignore) or a shell
-# script (check-sh). NON_BUILD_EXCLUDES (docs, .gitignore) are covered by
-# neither, so e.g. a doc-only change runs no job beyond setup.
+# fast-checks (`make check-fmt` + `make check-sh` + `make check-c`) is scheduled
+# only when the diff touches a file those targets cover: the
+# fmt-sk/fmt-c/fmt-js/fmt-py formatters' extensions (see the Makefile and
+# .prettierignore), C/C++ lint config, or a shell script (check-sh).
+# NON_BUILD_EXCLUDES (docs, .gitignore) are covered by neither, so e.g. a
+# doc-only change runs no job beyond setup.
 # NO_CI_JOB_EXCLUDES is deliberately not applied here: `make check-sh` lints
 # every *.sh, including the excluded bin/ scripts.
 fast_checks=false
 if git diff --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUDES[@]}" \
-     | grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|mts|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$'; then
+     | grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|mts|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$|(^|/)\.clang-tidy$'; then
   fast_checks=true
 fi
 

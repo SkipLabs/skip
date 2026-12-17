@@ -346,13 +346,15 @@ static void sk32_str_tab_grow(void) {
   char** new_tab = (char**)sk_palloc_noscan(new_cap * sizeof(char*));
   memset(new_tab, 0, new_cap * sizeof(char*));
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    char* entry = old_tab[i];
-    if (entry == NULL) continue;
-    sk_string_t* es = get_sk_string(entry);
-    size_t idx = sk32_str_tab_hash(es->hash, es->size) & mask;
-    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
-    new_tab[idx] = entry;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      char* entry = old_tab[i];
+      if (entry == NULL) continue;
+      sk_string_t* es = get_sk_string(entry);
+      size_t idx = sk32_str_tab_hash(es->hash, es->size) & mask;
+      while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+      new_tab[idx] = entry;
+    }
   }
   sk_persistent_write((char*)new_tab, new_cap * sizeof(char*));
   sk32_str_tab = new_tab;

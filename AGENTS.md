@@ -31,6 +31,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | --- | --- |
 | Format / verify format | `make fmt` / `make check-fmt` (`skfmt`, `clang-format`, `prettier`, `black`) |
 | Lint shell + merge-bot tests | `make check-sh` |
+| Lint & static-analyze C/C++ | `make check-c` |
 | Typecheck & lint all TS | `make check-ts` (no native build needed) |
 | Build stage1 compiler | `cd skiplang/compiler && make STAGE=1` (`JOBS=1` for serial) |
 | Test a Skiplang package | `cd <pkg> && SKTEST_JOBS=8 ../../bin/run-sktest.sh` (filter one suite: `skargo test <filter>`) |

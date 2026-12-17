@@ -98,6 +98,9 @@ check "merge-bot change triggers fast-checks only" \
 check "pipeline test edit triggers fast-checks only" \
   "fast-checks" \
   .buildkite/test_generate_pipeline.py
+check ".clang-tidy edit triggers fast-checks only" \
+  "fast-checks" \
+  .clang-tidy
 check "tsconfig.prebuild.json only" \
   "check-ts fast-checks" \
   tsconfig.prebuild.json

@@ -2904,15 +2904,17 @@ static void sk_singleton_map_put(void* rodata_singleton,
       exit(ERROR_OUT_OF_MEMORY);
     }
     size_t mask = ncap - 1;
-    for (size_t i = 0; i < sk_singleton_map_cap; i++) {
-      if (sk_singleton_map[i].rodata_singleton != NULL) {
-        size_t idx =
-            sk_vt_ptr_hash(sk_singleton_map[i].rodata_singleton) & mask;
-        while (nt[idx].rodata_singleton != NULL) idx = (idx + 1) & mask;
-        nt[idx] = sk_singleton_map[i];
+    if (sk_singleton_map != NULL) {
+      for (size_t i = 0; i < sk_singleton_map_cap; i++) {
+        if (sk_singleton_map[i].rodata_singleton != NULL) {
+          size_t idx =
+              sk_vt_ptr_hash(sk_singleton_map[i].rodata_singleton) & mask;
+          while (nt[idx].rodata_singleton != NULL) idx = (idx + 1) & mask;
+          nt[idx] = sk_singleton_map[i];
+        }
       }
+      free(sk_singleton_map);
     }
-    free(sk_singleton_map);
     sk_singleton_map = nt;
     sk_singleton_map_cap = ncap;
   }
@@ -2975,14 +2977,16 @@ static void sk_vt_map_put(void** rodata_vt, void** arena_vt) {
       exit(ERROR_OUT_OF_MEMORY);
     }
     size_t mask = ncap - 1;
-    for (size_t i = 0; i < sk_vt_map_cap; i++) {
-      if (sk_vt_map[i].rodata_vt != NULL) {
-        size_t idx = sk_vt_ptr_hash(sk_vt_map[i].rodata_vt) & mask;
-        while (nt[idx].rodata_vt != NULL) idx = (idx + 1) & mask;
-        nt[idx] = sk_vt_map[i];
+    if (sk_vt_map != NULL) {
+      for (size_t i = 0; i < sk_vt_map_cap; i++) {
+        if (sk_vt_map[i].rodata_vt != NULL) {
+          size_t idx = sk_vt_ptr_hash(sk_vt_map[i].rodata_vt) & mask;
+          while (nt[idx].rodata_vt != NULL) idx = (idx + 1) & mask;
+          nt[idx] = sk_vt_map[i];
+        }
       }
+      free(sk_vt_map);
     }
-    free(sk_vt_map);
     sk_vt_map = nt;
     sk_vt_map_cap = ncap;
   }
@@ -3246,7 +3250,7 @@ static uint32_t sk_type_registry_append(file_mapping_t* m,
   uint32_t arena_off = 0;
   uint32_t slot_cap = cap;
   int reused = 0;
-  if (allow_arena_reuse && m->type_entries != NULL) {
+  if (allow_arena_reuse) {
     for (uint32_t i = 0; i < m->type_count; i++) {
       sk_persisted_type_desc_t* old = &m->type_entries[i];
       if ((old->reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
@@ -4419,15 +4423,17 @@ static void sk_const_tab_grow(file_mapping_t* m) {
   sk_const_entry_t* ntab = (sk_const_entry_t*)sk_alloc_blob_extent(nbytes);
   memset(ntab, 0, nbytes);
   size_t mask = ncap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    if (old_tab[i].name_hash_lo != 0 || old_tab[i].name_hash_hi != 0) {
-      size_t idx =
-          sk_u64_pair_mix(old_tab[i].name_hash_lo, old_tab[i].name_hash_hi) &
-          mask;
-      while (ntab[idx].name_hash_lo != 0 || ntab[idx].name_hash_hi != 0) {
-        idx = (idx + 1) & mask;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      if (old_tab[i].name_hash_lo != 0 || old_tab[i].name_hash_hi != 0) {
+        size_t idx =
+            sk_u64_pair_mix(old_tab[i].name_hash_lo, old_tab[i].name_hash_hi) &
+            mask;
+        while (ntab[idx].name_hash_lo != 0 || ntab[idx].name_hash_hi != 0) {
+          idx = (idx + 1) & mask;
+        }
+        ntab[idx] = old_tab[i];
       }
-      ntab[idx] = old_tab[i];
     }
   }
   m->const_tab = ntab;
@@ -4579,13 +4585,15 @@ static void sk_str_tab_grow(void) {
       (char**)sk_palloc_blob_raw(new_cap * sizeof(char*), &new_bytes);
   memset(new_tab, 0, new_cap * sizeof(char*));
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    char* entry = old_tab[i];
-    if (entry == NULL) continue;
-    sk_string_t* es = get_sk_string(entry);
-    size_t idx = sk_str_tab_hash(es->hash, es->size) & mask;
-    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
-    new_tab[idx] = entry;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      char* entry = old_tab[i];
+      if (entry == NULL) continue;
+      sk_string_t* es = get_sk_string(entry);
+      size_t idx = sk_str_tab_hash(es->hash, es->size) & mask;
+      while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+      new_tab[idx] = entry;
+    }
   }
   binfo->str_tab = new_tab;
   binfo->str_tab_cap = new_cap;
@@ -4741,14 +4749,16 @@ static void sk_pstats_dedup_grow(void) {
       (sk_str_dedup_entry_t*)calloc(new_cap, sizeof(sk_str_dedup_entry_t));
   if (nt == NULL) return;
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < g_pstats.dedup_cap; i++) {
-    sk_str_dedup_entry_t e = g_pstats.dedup[i];
-    if (e.str == NULL) continue;
-    size_t idx = ((size_t)e.hash ^ ((size_t)e.size * 2654435761u)) & mask;
-    while (nt[idx].str != NULL) idx = (idx + 1) & mask;
-    nt[idx] = e;
+  if (g_pstats.dedup != NULL) {
+    for (size_t i = 0; i < g_pstats.dedup_cap; i++) {
+      sk_str_dedup_entry_t e = g_pstats.dedup[i];
+      if (e.str == NULL) continue;
+      size_t idx = ((size_t)e.hash ^ ((size_t)e.size * 2654435761u)) & mask;
+      while (nt[idx].str != NULL) idx = (idx + 1) & mask;
+      nt[idx] = e;
+    }
+    free(g_pstats.dedup);
   }
-  free(g_pstats.dedup);
   g_pstats.dedup = nt;
   g_pstats.dedup_cap = new_cap;
 }
