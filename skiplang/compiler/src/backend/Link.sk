@@ -465,7 +465,7 @@ private fun computeChunkBodyHash(c: T.Chunk): Int {
 // subclass of that base can change the `vslot` node's hash).
 @gc
 private fun buildCodeSccGraph(
-  context: mutable SKStore.Context,
+  reader: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, CodeSccGraphFile>,
   keptClosure: SKStore.EHandle<LinkKeepKey, KeptChunkFile>,
 ): void {
@@ -473,7 +473,7 @@ private fun buildCodeSccGraph(
   vslotImplSets = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
   roots = mutable Vector<String>[];
 
-  for ((_, files) in keptClosure.items(context)) {
+  for ((_, files) in reader.items(keptClosure)) {
     for (f in files) {
       for (sym in f.defines) chunkBySym.set(sym, f);
       for ((slotKey, implSym) in f.virtualImpls) {
@@ -2055,14 +2055,12 @@ fun graph(
   keptClosureRev = SKStore.FixpointDir::revisionHandle(
     ReactiveModel.dirName("link", "kept-closure"),
   );
-  codeSccGraph = keptClosureRev.map(
+  codeSccGraph = keptClosureRev.mapPure(
     SKStore.SID::keyType,
     CodeSccGraphFile::castFile,
     context,
     ReactiveModel.dirName("link", "codeSccGraph"),
-    (context, writer, _key, _values) ~>
-      buildCodeSccGraph(context, writer, keptClosure)
-    ,
+    (r, writer, _key, _values) ~> buildCodeSccGraph(r, writer, keptClosure),
   );
   // Lazy per-SCC transitive_code_hash cache: body edits invalidate only the
   // O(|dirty|) SCCs on the reverse call path to affected closures/storage

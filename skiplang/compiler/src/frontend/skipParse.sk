@@ -141,10 +141,8 @@ fun updatePackageFiles(
   get_file_contents: String ~> String,
   make_input_source_path: (String, String) ~> String,
 ): void {
-  (modified_files, removed_files) = packageDir.unsafeMaybeGet(
-    context,
-    InputPackageName(name),
-  ) match {
+  oldPkgOpt = packageDir.unsafeMaybeGet(context, InputPackageName(name));
+  (modified_files, removed_files) = oldPkgOpt match {
   | Some(old_pkg) -> pkgDelta(old_pkg, pkg)
   | None() -> (pkg.srcs.map(s -> (pkg.base_dir, s.i0)), Array[])
   };
@@ -331,10 +329,17 @@ fun writeDeclarativeModules(
       }
     }
   });
-  context.setPersistent(
-    kDeclarativeModulesKey,
-    DeclarativeModuleListFile(modules.map(m -> m.moduleName)),
-  )
+  prevNames = context
+    .getPersistent(kDeclarativeModulesKey)
+    .map(f -> DeclarativeModuleListFile::type(f).names)
+    .default(Array[]);
+  curNames = modules.map(m -> m.moduleName);
+  if (curNames != prevNames) {
+    context.setPersistent(
+      kDeclarativeModulesKey,
+      DeclarativeModuleListFile(curNames),
+    )
+  }
 }
 
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.
@@ -361,7 +366,10 @@ fun registerPackageEnvDir(
   pkg_opt: ?String,
 ): void {
   envDirName = packageEnvDirName(pkg_opt);
-  if (!context.newDirs.contains(envDirName)) {
+  if (
+    !context.newDirs.contains(envDirName) &&
+    context.unsafeMaybeGetEagerDir(envDirName).isNone()
+  ) {
     _ = context.mkdir(
       SKStore.SID::keyType,
       SKStore.StringFile::type,

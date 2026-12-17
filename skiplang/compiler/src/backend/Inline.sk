@@ -928,62 +928,64 @@ fun graph(
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
 ): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
   dir = ReactiveModel.dirName;
-  enabled = config.map(
+  enabled = config.mapPure(
     SKStore.IID::keyType,
     EnabledFile::type,
     context,
     dir("inline", "enabled"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       c = values.first.value;
       writer.set(key, EnabledFile(c.optLevel > 0 && c.optConfig.inline != 0))
     },
   );
-  isEnabled = (context: mutable SKStore.Context) ~>
-    enabled.maybeGet(context, SKStore.IID(0)).map(e -> e.value).default(false);
+  isEnabled = (r: mutable SKStore.ReadContext) ~>
+    r.maybeGet(enabled, SKStore.IID(0)).map(e -> e.value).default(false);
   // Skip indexing bodies, calls, costs, and SCCs when inlining is disabled
-  // (e.g. `-O0`): saves both edit time and persistent state.
-  byId = functions.map(
+  // (e.g. `-O0`): saves both edit time and persistent state. Keep `byId`
+  // persisted so incremental callee lookups stay O(1) without recomputing
+  // untouched functions from `Bodies`/`Effects`.
+  byId = functions.mapPure(
     BodyKey::keyType,
     IR.FunctionFile::type,
     context,
     dir("inline", "byId"),
-    (context, writer, _key, values) ~> {
-      if (!isEnabled(context)) return void;
+    (r, writer, _key, values) ~> {
+      if (!isEnabled(r)) return void;
       f = values.first.value;
       writer.set(BodyKey(f.id.toString()), IR.FunctionFile(f))
     },
-  );
-  calls = byId.map(
+  ){storage => Some(SKStore.DSPersisted())};
+  calls = byId.mapPure(
     BodyKey::keyType,
     CallsFile::type,
     context,
     dir("inline", "calls"),
-    (_context, writer, key, values) ~>
+    (_r, writer, key, values) ~>
       writer.set(key, CallsFile(directCallees(values.first.value)))
     ,
   );
   // One node reads every callee list; its rows only change when the
   // recursive components do.
-  all = reachRev.map(
+  all = reachRev.mapPure(
     SKStore.IID::keyType,
     ComponentsFile::type,
     context,
     dir("inline", "components"),
-    (context, writer, key, _values) ~> {
-      if (!isEnabled(context)) return void;
+    (r, writer, key, _values) ~> {
+      if (!isEnabled(r)) return void;
       edges = mutable Vector<(String, Array<String>)>[];
-      for ((k, files) in calls.items(context)) {
+      for ((k, files) in r.items(calls)) {
         for (f in files) edges.push((k.value, f.callees))
       };
       writer.set(key, ComponentsFile(components(edges.toArray())))
     },
   );
-  component = all.map(
+  component = all.mapPure(
     BodyKey::keyType,
     ComponentFile::type,
     context,
     dir("inline", "component"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       for ((f, rep) in values.first.values) {
         writer.set(BodyKey(f), ComponentFile(rep))
       }
@@ -993,12 +995,12 @@ fun graph(
   // dirties its readers when its value changes, a lazy one always does.
   // intrinsics: natives expanded in place; an edit of a body never changes
   // it.
-  intrinsics = byId.map(
+  intrinsics = byId.mapPure(
     BodyKey::keyType,
     IntrinsicFile::type,
     context,
     dir("inline", "intrinsics"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       f = values.first.value;
       if (f.isIntrinsic()) {
         writer.set(key, IntrinsicFile())
@@ -1007,15 +1009,15 @@ fun graph(
   );
   // costs: what each body contributes to the decisions, reading only which
   // callees are intrinsics. An edit that keeps it changes no decision.
-  costs = byId.map(
+  costs = byId.mapPure(
     BodyKey::keyType,
     CostSummaryFile::type,
     context,
     dir("inline", "costs"),
-    (context, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       f = values.first.value;
       expanded = directCallees(f)
-        .filter(name -> intrinsics.maybeGet(context, BodyKey(name)).isSome())
+        .filter(name -> r.maybeGet(intrinsics, BodyKey(name)).isSome())
         .collect(Set);
       writer.set(
         key,
@@ -1027,51 +1029,51 @@ fun graph(
   );
   // One node decides for every function, on its body after its own
   // inlining (inlinables); its rows only change when a decision does.
-  decisions = reachRev.map(
+  decisions = reachRev.mapPure(
     SKStore.IID::keyType,
     InlinablesFile::type,
     context,
     dir("inline", "decisions"),
-    (context, writer, key, _values) ~> {
-      if (!isEnabled(context)) return void;
+    (r, writer, key, _values) ~> {
+      if (!isEnabled(r)) return void;
       summaries = mutable Vector<CostSummary>[];
-      for ((_, files) in costs.items(context)) {
+      for ((_, files) in r.items(costs)) {
         for (f in files) summaries.push(f.value)
       };
       writer.set(key, InlinablesFile(inlinables(summaries.toArray())))
     },
   );
-  inlinable = decisions.map(
+  inlinable = decisions.mapPure(
     BodyKey::keyType,
     InlinableFile::type,
     context,
     dir("inline", "inlinable"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       for (name in values.first.values) {
         writer.set(BodyKey(name), InlinableFile())
       }
     },
   );
   inlineBody = (
-    context: mutable SKStore.Context,
+    r: mutable SKStore.ReadContext,
     f: IR.Function,
     inlined: SKStore.LHandle<BodyKey, IR.FunctionFile>,
   ) ~> {
     if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
     key = BodyKey(f.id.toString());
-    own = component.maybeGet(context, key).map(c -> c.value);
+    own = r.maybeGet(component, key).map(c -> c.value);
     callee = (id: IR.FunId) -> {
       name = id.toString();
       if (name == key.value) return None();
       calleeKey = BodyKey(name);
       if (
         own.isSome() &&
-        component.maybeGet(context, calleeKey).map(c -> c.value) == own
+        r.maybeGet(component, calleeKey).map(c -> c.value) == own
       ) {
         return None()
       };
-      if (inlinable.maybeGet(context, calleeKey).isNone()) return None();
-      Some(inlined.get(context, calleeKey).value)
+      if (r.maybeGet(inlinable, calleeKey).isNone()) return None();
+      Some(r.get(inlined, calleeKey).value)
     };
     inlineCalls(f, callee)
   };
@@ -1083,31 +1085,28 @@ fun graph(
     IR.FunctionFile::type,
     context,
     dir("inline", "inlined"),
-    (context, self, key) ~>
-      Array[
-        IR.FunctionFile(
-          inlineBody(context, byId.get(context, key).value, self),
-        ),
-      ]
-    ,
+    (context, self, key) ~> {
+      r = SKStore.ReadContext::create(context);
+      Array[IR.FunctionFile(inlineBody(r, r.get(byId, key).value, self))]
+    },
   );
-  functions.map(
+  functions.mapPure(
     ReactiveModel.InstanceKey::keyType,
     IR.FunctionFile::type,
     context,
     dir("inline", "functions"),
-    (context, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       f = values.first.value;
-      if (!enabled.get(context, SKStore.IID(0)).value) {
+      if (!r.get(enabled, SKStore.IID(0)).value) {
         writer.set(key, IR.FunctionFile(f))
       } else {
         origLimits = InlineLimits::forCaller(countFunctionInstrs(f));
-        body = inlineBody(context, f, inlined);
+        body = inlineBody(r, f, inlined);
         writer.set(
           key,
           IR.FunctionFile(
             computeDevirtualized(
-              context,
+              r,
               body,
               origLimits,
               byId,
@@ -1132,7 +1131,7 @@ const kDevirtualizationRounds: Int = 2;
 // inlined bodies of the first level only, never this one: no cycle, even
 // when a devirtualized call closes a recursion.
 fun computeDevirtualized(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   f: IR.Function,
   limits: InlineLimits,
   byId: SKStore.EHandle<BodyKey, IR.FunctionFile>,
@@ -1143,14 +1142,12 @@ fun computeDevirtualized(
 ): IR.Function {
   if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
   key = BodyKey(f.id.toString());
-  own = component.maybeGet(context, key).map(c -> c.value);
+  own = r.maybeGet(component, key).map(c -> c.value);
   tables = mutable UnorderedMap<String, UnorderedMap<String, IR.FunId>>[];
   concreteCache = mutable UnorderedMap<String, Bool>[];
   isConcrete = (cls: IR.ClassId) ->
     concreteCache.getOrAdd(cls.value, () ->
-      dispatch
-        .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
-        .isSome()
+      r.maybeGet(dispatch, ReactiveModel.ClassKey::create(cls.typ)).isSome()
     );
   target = (
     cls: IR.ClassId,
@@ -1161,19 +1158,17 @@ fun computeDevirtualized(
     | Some(t) -> t
     | None() ->
       t = mutable UnorderedMap<String, IR.FunId>[];
-      dispatch
-        .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
-        .each(d ->
-          for (e in d.entries) {
-            t.set(e.selector, IR.FunId::fromInstance(e.target))
-          }
-        );
+      r.maybeGet(dispatch, ReactiveModel.ClassKey::create(cls.typ)).each(d ->
+        for (e in d.entries) {
+          t.set(e.selector, IR.FunId::fromInstance(e.target))
+        }
+      );
       tables.set(cls.value, t.chill());
       t.chill()
     };
     table.maybeGet(selector) match {
     | Some(id) ->
-      callee = byId.get(context, BodyKey(id.toString())).value;
+      callee = r.get(byId, BodyKey(id.toString())).value;
       if (callee.returnType.map(ReactiveLayout.scalarOf) == expectedReturns) {
         Some(id)
       } else {
@@ -1195,13 +1190,13 @@ fun computeDevirtualized(
         if (
           !targets.contains(name) ||
           name == key.value ||
-          inlinable.maybeGet(context, calleeKey).isNone() ||
+          r.maybeGet(inlinable, calleeKey).isNone() ||
           (own.isSome() &&
-            component.maybeGet(context, calleeKey).map(c -> c.value) == own)
+            r.maybeGet(component, calleeKey).map(c -> c.value) == own)
         ) {
           None()
         } else {
-          Some(inlined.get(context, calleeKey).value)
+          Some(r.get(inlined, calleeKey).value)
         }
       },
       Some(limits),
