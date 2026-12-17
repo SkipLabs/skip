@@ -1478,6 +1478,10 @@ mutable class FunEmitter(
           sym.set(r.id, `$STATIC(${l.cls.value})`)
         | IR.ZeroExtend(r, ty, x) ->
           sym.set(r.id, `$ZEXT(${llvmType(ty)},${resolve(x)})`)
+        | IR.SignExtend(r, ty, x) ->
+          sym.set(r.id, `$SEXT(${llvmType(ty)},${resolve(x)})`)
+        | IR.Trunc(r, ty, x) ->
+          sym.set(r.id, `$TRUNC(${llvmType(ty)},${resolve(x)})`)
         | IR.Reinterpret(r, ty, x) ->
           sym.set(r.id, `$REINT(${llvmType(ty)},${resolve(x)})`)
         | IR.IntNe(r, lhs, rhs) ->
@@ -1740,6 +1744,9 @@ mutable class FunEmitter(
         instr match {
         | IR.Const _
         | IR.ZeroExtend _
+        | IR.SignExtend _
+        | IR.Trunc _
+        | IR.IntRangeCheck _
         | IR.Reinterpret _
         | IR.IntNe _
         | IR.DebugValue _ ->
@@ -4566,6 +4573,14 @@ mutable class FunEmitter(
     | IR.ZeroExtend(r, ty, value) ->
       this.line(
         `${this.define(r, ty)} = zext ${this.typed(value)} to ${llvmType(ty)}`,
+      )
+    | IR.SignExtend(r, ty, value) ->
+      this.line(
+        `${this.define(r, ty)} = sext ${this.typed(value)} to ${llvmType(ty)}`,
+      )
+    | IR.Trunc(r, ty, value) ->
+      this.line(
+        `${this.define(r, ty)} = trunc ${this.typed(value)} to ${llvmType(ty)}`,
       )
     | IR.Reinterpret(r, ty, value) ->
       if (this.ty(value) == "ptr") {

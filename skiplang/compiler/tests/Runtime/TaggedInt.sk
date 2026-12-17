@@ -2327,6 +2327,209 @@ fun testExplicitBitWidthBounds(): void {
   )
 }
 
+// KTaggedInt scalarized storage + integer Option sentinels
+@tagged_int("7")
+class Small7(
+  v: Int,
+)
+
+@tagged_int("1")
+class FlagBit(
+  v: Bool,
+)
+
+@tagged_int("12")
+class Port12(
+  v: Int,
+)
+
+@tagged_int("12")
+class UPort12(
+  v: UInt64,
+)
+
+@tagged_int
+class TagChar(
+  v: Char,
+)
+
+@tagged_int
+class FullI8(
+  v: Int8,
+)
+
+@tagged_int
+class FullU16(
+  v: UInt16,
+)
+
+value class SmallPair(a: Small7, b: Port12)
+
+value class MixedWithPtr(s: String, id: Small7)
+
+class AutoWrapSmall(x: Small7)
+
+@no_inline
+fun optSmall7Val(o: ?Small7): Int {
+  o match {
+  | None() -> -999
+  | Some(Small7(v)) -> v
+  }
+}
+
+@no_inline
+fun opt3Small7(o: ???Small7): String {
+  o match {
+  | None() -> "N0"
+  | Some(None()) -> "N1"
+  | Some(Some(None())) -> "N2"
+  | Some(Some(Some(Small7(v)))) -> `V(${v})`
+  }
+}
+
+@no_inline
+fun testKTaggedIntStorageAndSentinels(): void {
+  // 7-bit signed in i8 + 1-byte Option sentinel
+  invariant(Small7(-64).v == -64 && Small7(63).v == 63, "small7 bounds");
+  expectRangeFail(() -> _ = Small7(64), "small7 64");
+  expectRangeFail(() -> _ = Small7(-65), "small7 -65");
+  invariant(optSmall7Val(None()) == -999, "opt small7 none");
+  invariant(optSmall7Val(Some(Small7(-64))) == -64, "opt small7 min");
+  invariant(optSmall7Val(Some(Small7(63))) == 63, "opt small7 max");
+  invariant(optSmall7Val(Some(Small7(0))) == 0, "opt small7 0");
+
+  // 3-level nested Option<Option<Option<Small7>>>
+  invariant(opt3Small7(None()) == "N0", "opt3 N0");
+  invariant(opt3Small7(Some(None())) == "N1", "opt3 N1");
+  invariant(opt3Small7(Some(Some(None()))) == "N2", "opt3 N2");
+  invariant(opt3Small7(Some(Some(Some(Small7(-64))))) == "V(-64)", "opt3 min");
+  invariant(opt3Small7(Some(Some(Some(Small7(63))))) == "V(63)", "opt3 max");
+
+  // 1-bit Bool in i8 + Option sentinel
+  fb0: ?FlagBit = Some(FlagBit(false));
+  fb1: ?FlagBit = Some(FlagBit(true));
+  fbn: ?FlagBit = None();
+  invariant(fb0.isSome() && !fb0.fromSome().v, "flagbit false");
+  invariant(fb1.isSome() && fb1.fromSome().v, "flagbit true");
+  invariant(fbn.isNone(), "flagbit none");
+
+  // 12-bit signed & unsigned in i16 + 2-byte Option sentinel
+  pMin = Port12(-2048);
+  pMax = Port12(2047);
+  invariant(pMin.v == -2048 && pMax.v == 2047, "port12 bounds");
+  expectRangeFail(() -> _ = Port12(2048), "port12 2048");
+  expectRangeFail(() -> _ = Port12(-2049), "port12 -2049");
+  up = UPort12(UInt64::truncate(4095));
+  invariant(up.v == UInt64::truncate(4095), "uport12 max");
+  expectRangeFail(() -> _ = UPort12(UInt64::truncate(4096)), "uport12 4096");
+  opMin: ?Port12 = Some(pMin);
+  opNone: ?Port12 = None();
+  invariant(opMin.isSome() && opMin.fromSome().v == -2048, "opt port12 min");
+  invariant(opNone.isNone(), "opt port12 none");
+
+  // Char (21-bit unsigned) in i32 + 4-byte Option sentinel
+  tc0 = TagChar('\0');
+  tcMax = TagChar(Char::fromCode(0x10FFFF));
+  otc0: ?TagChar = Some(tc0);
+  otcMax: ?TagChar = Some(tcMax);
+  otcNone: ?TagChar = None();
+  invariant(otc0.fromSome().v == '\0', "tagchar 0");
+  invariant(otcMax.fromSome().v.code() == 0x10FFFF, "tagchar max");
+  invariant(otcNone.isNone(), "tagchar none");
+
+  // Full-width narrow types (valueBits == storageBits) use FlagOption so all
+  // bit patterns including storageMin remain valid Some values
+  fiMin: ?FullI8 = Some(FullI8(Int8::min));
+  fiNone: ?FullI8 = None();
+  invariant(fiMin.isSome() && fiMin.fromSome().v == Int8::min, "fullI8 min");
+  invariant(fiNone.isNone(), "fullI8 none");
+  fuMid: ?FullU16 = Some(FullU16(UInt16::truncate(32768)));
+  fuNone: ?FullU16 = None();
+  invariant(
+    fuMid.isSome() && fuMid.fromSome().v.toInt() == 32768,
+    "fullU16 32768",
+  );
+  invariant(fuNone.isNone(), "fullU16 none");
+
+  // Value class containing KTaggedInt inherits IntSentinelStyle
+  sp = SmallPair(Small7(-64), Port12(-2048));
+  osp: ?SmallPair = Some(sp);
+  ospN: ?SmallPair = None();
+  osp2: ??SmallPair = Some(None());
+  invariant(
+    osp.isSome() && osp.fromSome().a.v == -64 && osp.fromSome().b.v == -2048,
+    "smallpair some",
+  );
+  invariant(ospN.isNone(), "smallpair none");
+  invariant(osp2.isSome() && osp2.fromSome().isNone(), "smallpair some(none)");
+
+  // Value class mixing pointer + KTaggedInt keeps null pointer sentinel
+  mp = MixedWithPtr("hi", Small7(42));
+  omp: ?MixedWithPtr = Some(mp);
+  ompN: ?MixedWithPtr = None();
+  invariant(
+    omp.isSome() && omp.fromSome().s == "hi" && omp.fromSome().id.v == 42,
+    "mixedWithPtr some",
+  );
+  invariant(ompN.isNone(), "mixedWithPtr none");
+
+  // Auto-promoted wrapper class around KTaggedInt
+  aw: ?AutoWrapSmall = Some(AutoWrapSmall(Small7(-1)));
+  awn: ?AutoWrapSmall = None();
+  invariant(aw.isSome() && aw.fromSome().x.v == -1, "autowrap some");
+  invariant(awn.isNone(), "autowrap none");
+
+  // Compact NOSCAN Arrays + native_eq + hash + inspect + localGC
+  arrS7a: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+  arrS7b: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+  arrS7c: Array<Small7> = Array[Small7(-64), Small7(1), Small7(63)];
+  invariant(native_eq(arrS7a, arrS7b) == 0, "arr Small7 native_eq");
+  invariant(native_eq(arrS7a, arrS7c) != 0, "arr Small7 native_eq diff");
+  arrOptS7a: Array<?Small7> = Array[
+    None(),
+    Some(Small7(-64)),
+    Some(Small7(63)),
+  ];
+  arrOptS7b: Array<?Small7> = Array[
+    None(),
+    Some(Small7(-64)),
+    Some(Small7(63)),
+  ];
+  arrOptP12: Array<?Port12> = Array[
+    None(),
+    Some(Port12(-2048)),
+    Some(Port12(2047)),
+  ];
+  arrOptChar: Array<?TagChar> = Array[None(), Some(tcMax)];
+  arrOptPair: Array<?SmallPair> = Array[None(), Some(sp)];
+  localGC();
+  invariant(native_eq(arrOptS7a, arrOptS7b) == 0, "arr ?Small7 native_eq");
+  invariant(
+    arrOptP12[0].isNone() && arrOptP12[1].fromSome().v == -2048,
+    "arr ?Port12",
+  );
+  invariant(
+    arrOptChar[0].isNone() && arrOptChar[1].fromSome().v.code() == 0x10FFFF,
+    "arr ?TagChar",
+  );
+  invariant(
+    arrOptPair[0].isNone() && arrOptPair[1].fromSome().b.v == -2048,
+    "arr ?SmallPair",
+  );
+  invariant(
+    inspect(Small7(-64)).toString() == "Runtime_TaggedInt.Small7(-64)",
+    "inspect Small7",
+  );
+  invariant(
+    inspect(Some(Small7(5))).toString() == "Some(Runtime_TaggedInt.Small7(5))",
+    "inspect Some(Small7)",
+  );
+  invariant(
+    inspect((None() : ?Small7)).toString() == "None()",
+    "inspect None(?Small7)",
+  );
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2336,6 +2539,8 @@ fun main(): void {
   testClosedAllTaggedBase();
   localGC();
   testExplicitBitWidthBounds();
+  localGC();
+  testKTaggedIntStorageAndSentinels();
   localGC();
   testSingle();
   localGC();

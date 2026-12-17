@@ -59,6 +59,17 @@ base class Shape {
   }
 }
 
+fun taggedIntStorageType(storageBits: Int): O.GTapply {
+  storageBits match {
+  | 8 -> O.gtInt8
+  | 16 -> O.gtInt16
+  | 32 -> O.gtInt32
+  | 64 -> O.gtInt
+  | _ ->
+    invariant_violation(`Unsupported KTaggedInt storageBits ${storageBits}`)
+  }
+}
+
 // The shape of a value of canonical type `t` (Specializer::scalarize).
 fun shape(
   context: mutable SKStore.Context,
@@ -68,25 +79,32 @@ fun shape(
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   builtinScalar(gclass.name.id) match {
   | Some(scalar) -> ShapeLeaf(ty(t), scalar)
-  | None() if (!gclass.kind.isValueClass()) ->
-    ShapeLeaf(ty(t), ReactiveIR.SGCPointer())
   | None() ->
-    ShapeInner(
-      gclass.fields.map(field -> {
-        fieldType = ReactiveTypes.canonical(
-          context,
-          converter,
-          ReactiveTypes.asApply(
-            ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
-          ),
-        );
-        // A frozen value class makes its fields frozen.
-        if (t.mutability == DeepFrozen()) {
-          !fieldType = fieldType with {mutability => DeepFrozen()}
-        };
-        (field.name, shape(context, converter, fieldType))
-      }),
-    )
+    gclass.kind match {
+    | O.KTaggedInt(storageBits, _, _, _, _) ->
+      ShapeLeaf(
+        ty(taggedIntStorageType(storageBits)),
+        ReactiveIR.SInt(storageBits),
+      )
+    | k if (!k.isValueClass()) -> ShapeLeaf(ty(t), ReactiveIR.SGCPointer())
+    | _ ->
+      ShapeInner(
+        gclass.fields.map(field -> {
+          fieldType = ReactiveTypes.canonical(
+            context,
+            converter,
+            ReactiveTypes.asApply(
+              ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+            ),
+          );
+          // A frozen value class makes its fields frozen.
+          if (t.mutability == DeepFrozen()) {
+            !fieldType = fieldType with {mutability => DeepFrozen()}
+          };
+          (field.name, shape(context, converter, fieldType))
+        }),
+      )
+    }
   }
 }
 

@@ -184,6 +184,8 @@ base class Instr uses Show {
   | Cast(result: ValueId, ty: Ty, value: ValueId)
   | Freeze(result: ValueId, ty: Ty, value: ValueId)
   | ZeroExtend(result: ValueId, ty: Ty, value: ValueId)
+  | SignExtend(result: ValueId, ty: Ty, value: ValueId)
+  | Trunc(result: ValueId, ty: Ty, value: ValueId)
   | IntRangeCheck(
     value: ValueId,
     bits: Int,
@@ -243,6 +245,8 @@ base class Instr uses Show {
   | Cast(r, ty, v) -> `${r} = cast ${v} to ${ty}`
   | Freeze(r, ty, v) -> `${r} = freeze ${v} to ${ty}`
   | ZeroExtend(r, ty, v) -> `${r} = zext ${v} to ${ty}`
+  | SignExtend(r, ty, v) -> `${r} = sext ${v} to ${ty}`
+  | Trunc(r, ty, v) -> `${r} = trunc ${v} to ${ty}`
   | IntRangeCheck(v, bits, isUnsigned, cls) ->
     `range_check ${v} (${if (isUnsigned) "u" else "i"}${bits}, ${cls})`
   | Reinterpret(r, ty, v) -> `${r} = bits ${v} as ${ty}`

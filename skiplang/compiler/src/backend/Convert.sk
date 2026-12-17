@@ -1521,6 +1521,59 @@ class Converter private (
     ).isSome();
     isTaggedInt = hasTaggedIntAnnotation(orig.annotations);
 
+    // Promote standalone non-overflowing @tagged_int classes to KTaggedInt so
+    // they store directly in narrow integer slots (i8/i16/i32/i64) in value
+    // classes and arrays, and unlock integer Option sentinels when
+    // valueBits < storageBits. Classes extending a base class stay KClass
+    // (64-bit pointer representation) to preserve covariant Array<+T> layout.
+    if (
+      gclass.kind.isKClass() &&
+      isTaggedInt &&
+      gclass.extends_.isEmpty() &&
+      gclass.tparams.isEmpty() &&
+      !gclass.isNative &&
+      !isCppExport &&
+      gclass.fields.size() == 1 &&
+      !gclass.fields[0].isAssignable
+    ) {
+      fieldSpec = gclass.fields[0].typ match {
+      | GTapply(gen, _, _) -> taggedIntFieldSpec(gen.nameStr())
+      | _ -> None()
+      };
+      fieldSpec.each(spec -> {
+        explicitBits = parseTaggedIntExplicitBits(
+          gclass.annotations,
+          gclass.pos,
+        );
+        boundsOpt: ?(Int, Bool) = explicitBits match {
+        | Some(n) -> Some((n, n < spec.inferredBits))
+        | None() if (spec.fieldBits <= 63) -> Some((spec.inferredBits, false))
+        | None() -> None()
+        };
+        boundsOpt.each(b -> {
+          (valueBits, needsRangeCheck) = b;
+          storageBits = if (valueBits <= 8) {
+            8
+          } else if (valueBits <= 16) {
+            16
+          } else if (valueBits <= 32) {
+            32
+          } else {
+            64
+          };
+          !gclass = gclass with {
+            kind => KTaggedInt(
+              storageBits,
+              spec.fieldBits,
+              valueBits,
+              spec.isUnsigned,
+              needsRangeCheck,
+            ),
+          }
+        })
+      })
+    };
+
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
     // to another class might as well just be a value class, to save one
@@ -3091,6 +3144,7 @@ class Converter private (
           }
         | _ -> return true
         }
+      | KTaggedInt _ -> return true
       | KValue() ->
         gclass = this.getGClass(context, gid, pos);
         if (gclass.fields.isEmpty()) {

@@ -244,6 +244,10 @@ fun fieldLeaves(
   t: O.GTapply,
 ): Array<IR.Leaf> {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  gclass.kind match {
+  | O.KTaggedInt _ -> return ReactiveShapes.leaves(context, converter, t)
+  | _ -> void
+  };
   isCppExport = annotationsContainParam(
     gclass.annotations,
     "@cpp_export",

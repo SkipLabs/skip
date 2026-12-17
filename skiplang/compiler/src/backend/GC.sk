@@ -54,6 +54,8 @@ fun definitions(i: IR.Instr): Array<(IR.ValueId, IR.Ty)> {
   | IR.Cast(r, ty, _)
   | IR.Freeze(r, ty, _)
   | IR.ZeroExtend(r, ty, _)
+  | IR.SignExtend(r, ty, _)
+  | IR.Trunc(r, ty, _)
   | IR.Reinterpret(r, ty, _)
   | IR.Reload(r, ty, _) ->
     Array[(r, ty)]
@@ -90,6 +92,8 @@ fun mapInstr(i: IR.Instr, f: IR.ValueId -> IR.ValueId): IR.Instr {
   | IR.Cast(r, ty, v) -> IR.Cast(r, ty, f(v))
   | IR.Freeze(r, ty, v) -> IR.Freeze(r, ty, f(v))
   | IR.ZeroExtend(r, ty, v) -> IR.ZeroExtend(r, ty, f(v))
+  | IR.SignExtend(r, ty, v) -> IR.SignExtend(r, ty, f(v))
+  | IR.Trunc(r, ty, v) -> IR.Trunc(r, ty, f(v))
   | IR.IntRangeCheck(v, bits, isUnsigned, cls) ->
     IR.IntRangeCheck(f(v), bits, isUnsigned, cls)
   | IR.Reinterpret(r, ty, v) -> IR.Reinterpret(r, ty, f(v))

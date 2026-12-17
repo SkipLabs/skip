@@ -321,6 +321,50 @@ fun finalMethod(
   ).map(instance -> IR.Direct(IR.FunId::fromInstance(instance)))
 }
 
+// Helper: emits the `isSome` boolean comparison for a SentinelStyle or
+// IntSentinelStyle field.
+fun emitSentinelCompare(
+  b: mutable Builder,
+  optTree: Tree,
+  optType: O.GTapply,
+  style: ReactiveTypes.OptionStyle,
+): ?IR.ValueId {
+  path = style match {
+  | ReactiveTypes.SentinelStyle(p, _) -> p
+  | ReactiveTypes.IntSentinelStyle(p, _, _, _) -> p
+  | ReactiveTypes.FlagStyle() ->
+    invariant_violation(`Expected a sentinel option for ${optType}`)
+  };
+  field = optTree;
+  for (name in ReactiveTypes.dotJoin("valueIfSome.value", path).split(".")) {
+    !field = field.field(name)
+  };
+  field.missing() match {
+  | Some(why) ->
+    _ = b.unreachable(why);
+    None()
+  | None() ->
+    style match {
+    | ReactiveTypes.SentinelStyle(_, ptr) ->
+      intPtr = ReactiveShapes.ty(O.gtInt);
+      bits = b.newValue();
+      b.emit(IR.Reinterpret(bits, intPtr, field.flattened()[0]));
+      sentinel = b.constant(IR.CInt(intPtr, ptr));
+      result = b.newValue();
+      b.emit(IR.IntNe(result, bits, sentinel));
+      Some(result)
+    | ReactiveTypes.IntSentinelStyle(_, sentinelVal, _, _) ->
+      (valId, valTy) = field.flattenedTyped()[0];
+      sentinel = b.constant(IR.CInt(valTy, sentinelVal));
+      result = b.newValue();
+      b.emit(IR.IntNe(result, valId, sentinel));
+      Some(result)
+    | ReactiveTypes.FlagStyle() ->
+      invariant_violation(`Expected a sentinel option for ${optType}`)
+    }
+  }
+}
+
 // isSome() on a SentinelOption: compare the sentinel field's bits.
 fun emitSentinelIsSome(
   b: mutable Builder,
@@ -333,31 +377,13 @@ fun emitSentinelIsSome(
     b.context,
     b.converter,
     ReactiveTypes.asApply(optType.targs[0]),
-  ) match {
-  | s @ ReactiveTypes.SentinelStyle _ -> s
-  | ReactiveTypes.FlagStyle() ->
-    invariant_violation(`Expected a sentinel option for ${optType}`)
-  };
-  field = b.get(arg);
-  for (name in ReactiveTypes.dotJoin("valueIfSome.value", style.path).split(
-    ".",
-  )) {
-    !field = field.field(name)
-  };
-  field.missing() match {
-  | Some(why) ->
-    b.set(gcall, b.unreachable(why));
-    return void
-  | None() -> void
-  };
-  intPtr = ReactiveShapes.ty(O.gtInt);
-  bits = b.newValue();
-  b.emit(IR.Reinterpret(bits, intPtr, field.flattened()[0]));
-  sentinel = b.constant(IR.CInt(intPtr, style.pointer));
-  result = b.newValue();
-  b.emit(IR.IntNe(result, bits, sentinel));
-  b.set(gcall, TLeaf(result, ReactiveShapes.ty(O.gtBool)));
-  invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
+  );
+  emitSentinelCompare(b, b.get(arg), optType, style) match {
+  | Some(result) ->
+    b.set(gcall, TLeaf(result, ReactiveShapes.ty(O.gtBool)));
+    invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
+  | None() -> b.set(gcall, TMissing("missing sentinel option"))
+  }
 }
 
 fun formatCanonicalType(t: O.GTapply): String {
@@ -562,6 +588,53 @@ fun emitMaybeInvoke(
   }
 }
 
+// Encodes a field scalar of width `fieldBits` into a KTaggedInt storage scalar
+// of width `storageBits`.
+fun encodeTaggedIntScalar(
+  b: mutable Builder,
+  rawVal: IR.ValueId,
+  storageBits: Int,
+  fieldBits: Int,
+): Tree {
+  storageTy = ReactiveShapes.ty(
+    ReactiveShapes.taggedIntStorageType(storageBits),
+  );
+  res = b.newValue();
+  if (storageBits == fieldBits) {
+    b.emit(IR.Cast(res, storageTy, rawVal))
+  } else if (storageBits < fieldBits) {
+    b.emit(IR.Trunc(res, storageTy, rawVal))
+  } else {
+    b.emit(IR.ZeroExtend(res, storageTy, rawVal))
+  };
+  TLeaf(res, storageTy)
+}
+
+// Decodes a KTaggedInt storage scalar of width `storageBits` back into its
+// declared field scalar of width `fieldBits`.
+fun decodeTaggedIntScalar(
+  b: mutable Builder,
+  stored: IR.ValueId,
+  dstTy: IR.Ty,
+  storageBits: Int,
+  fieldBits: Int,
+  isUnsigned: Bool,
+): IR.ValueId {
+  res = b.newValue();
+  if (storageBits == fieldBits) {
+    b.emit(IR.Cast(res, dstTy, stored))
+  } else if (storageBits < fieldBits) {
+    if (isUnsigned) {
+      b.emit(IR.ZeroExtend(res, dstTy, stored))
+    } else {
+      b.emit(IR.SignExtend(res, dstTy, stored))
+    }
+  } else {
+    b.emit(IR.Trunc(res, dstTy, stored))
+  };
+  res
+}
+
 fun emitObject(b: mutable Builder, o: O.GObject): void {
   t = b.canonical(o.getType(), true);
   args = o.args.map(a -> b.get(a));
@@ -578,20 +651,39 @@ fun emitObject(b: mutable Builder, o: O.GObject): void {
   gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
   tree = if (ReactiveTypes.isFastOption(t.generic)) {
     optionObject(b, t, args)
-  } else if (gclass.kind.isValueClass()) {
-    TInner(gclass.fields.mapWithIndex((i, f) -> (f.name, args[i])))
   } else {
-    flatArgs = args.map(a -> a.flattened()).flatten().collect(Array);
-    taggedIntRangeCheckSpec(gclass).each(rc ->
-      emitMaybeInvoke(
-        b,
-        IR.IntRangeCheck(flatArgs[0], rc.i0, rc.i1, rc.i2),
-        o.landingPad,
-      )
-    );
-    v = b.newValue();
-    b.emit(IR.NewObject(v, ReactiveShapes.ty(t), flatArgs, o.onStack));
-    TLeaf(v, ReactiveShapes.ty(t))
+    gclass.kind match {
+    | O.KTaggedInt(
+      storageBits,
+      fieldBits,
+      valueBits,
+      isUnsigned,
+      needsRangeCheck,
+    ) ->
+      rawVal = args[0].flattened()[0];
+      if (needsRangeCheck) {
+        emitMaybeInvoke(
+          b,
+          IR.IntRangeCheck(rawVal, valueBits, isUnsigned, gclass.name.id),
+          o.landingPad,
+        )
+      };
+      encodeTaggedIntScalar(b, rawVal, storageBits, fieldBits)
+    | k if (k.isValueClass()) ->
+      TInner(gclass.fields.mapWithIndex((i, f) -> (f.name, args[i])))
+    | _ ->
+      flatArgs = args.map(a -> a.flattened()).flatten().collect(Array);
+      taggedIntRangeCheckSpec(gclass).each(rc ->
+        emitMaybeInvoke(
+          b,
+          IR.IntRangeCheck(flatArgs[0], rc.i0, rc.i1, rc.i2),
+          o.landingPad,
+        )
+      );
+      v = b.newValue();
+      b.emit(IR.NewObject(v, ReactiveShapes.ty(t), flatArgs, o.onStack));
+      TLeaf(v, ReactiveShapes.ty(t))
+    }
   };
   b.set(o, tree)
 }
@@ -623,15 +715,21 @@ fun optionObject(b: mutable Builder, t: O.GTapply, args: Array<Tree>): Tree {
     );
     sentinel = style match {
     | ReactiveTypes.SentinelStyle(path, ptr) if (ptr != 0) ->
-      Some((ReactiveTypes.dotJoin("valueIfSome.value", path), ptr))
+      Some((ReactiveTypes.dotJoin("valueIfSome.value", path), ptr, true))
+    | ReactiveTypes.IntSentinelStyle(path, sval, _, _) ->
+      Some((ReactiveTypes.dotJoin("valueIfSome.value", path), sval, false))
     | _ -> None()
     };
     found = false;
     tree = treeOf(b.shape(t), leaf ->
       sentinel match {
-      | Some((path, ptr)) if (leaf.path == path) ->
+      | Some((path, val, isPtr)) if (leaf.path == path) ->
         !found = true;
-        b.constant(IR.CPointer(leaf.ty, ptr))
+        if (isPtr) {
+          b.constant(IR.CPointer(leaf.ty, val))
+        } else {
+          b.constant(IR.CInt(leaf.ty, val))
+        }
       | _ -> b.constant(IR.CZero(leaf.ty))
       }
     );
@@ -649,13 +747,38 @@ fun emitGetField(b: mutable Builder, g: O.GGetField): void {
     if (!b.canInstantiate(t)) {
       b.unreachable(`Field ${g.field} of non-instantiatable type ${t}`)
     } else {
-      treeOf(b.shape(t), leaf -> {
-        r = b.newValue();
-        b.emit(
-          IR.GetField(r, leaf.ty, v, ReactiveTypes.dotJoin(g.field, leaf.path)),
-        );
-        r
-      })
+      objType = b.canonical(g.obj.getType());
+      objGClass = b.converter.getGClass(
+        b.context,
+        objType.generic,
+        FileRange.builtin,
+      );
+      objGClass.kind match {
+      | O.KTaggedInt(storageBits, fieldBits, _, isUnsigned, _) ->
+        treeOf(b.shape(t), leaf ->
+          decodeTaggedIntScalar(
+            b,
+            v,
+            leaf.ty,
+            storageBits,
+            fieldBits,
+            isUnsigned,
+          )
+        )
+      | _ ->
+        treeOf(b.shape(t), leaf -> {
+          r = b.newValue();
+          b.emit(
+            IR.GetField(
+              r,
+              leaf.ty,
+              v,
+              ReactiveTypes.dotJoin(g.field, leaf.path),
+            ),
+          );
+          r
+        })
+      }
     }
   | TInner _ ->
     // Some.value is stored at valueIfSome.value in the fast option.
@@ -705,34 +828,57 @@ fun emitWith(b: mutable Builder, w: O.GWith): void {
   tree = obj match {
   | TMissing _ -> obj
   | TLeaf(v, _) ->
-    fields = mutable Vector<(String, IR.ValueId)>[];
-    for (p in assigned) {
-      fieldType = b.canonical(
-        w.fieldAssignments.find(q -> q.i0 == p.i0).fromSome().i1.getType(),
-      );
-      values = p.i1.flattened();
-      b.leaves(fieldType).eachWithIndex((i, leaf) ->
-        fields.push((ReactiveTypes.dotJoin(p.i0, leaf.path), values[i]))
-      )
-    };
     gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
-    if (gclass.kind.isKClass() && !fields.isEmpty()) {
-      taggedIntRangeCheckSpec(gclass).each(rc ->
-        emitMaybeInvoke(
-          b,
-          IR.IntRangeCheck(fields[0].i1, rc.i0, rc.i1, rc.i2),
-          w.landingPad,
+    gclass.kind match {
+    | O.KTaggedInt(
+      storageBits,
+      fieldBits,
+      valueBits,
+      isUnsigned,
+      needsRangeCheck,
+    ) ->
+      if (assigned.isEmpty()) {
+        obj
+      } else {
+        newVal = assigned[0].i1.flattened()[0];
+        if (needsRangeCheck) {
+          emitMaybeInvoke(
+            b,
+            IR.IntRangeCheck(newVal, valueBits, isUnsigned, gclass.name.id),
+            w.landingPad,
+          )
+        };
+        encodeTaggedIntScalar(b, newVal, storageBits, fieldBits)
+      }
+    | _ ->
+      fields = mutable Vector<(String, IR.ValueId)>[];
+      for (p in assigned) {
+        fieldType = b.canonical(
+          w.fieldAssignments.find(q -> q.i0 == p.i0).fromSome().i1.getType(),
+        );
+        values = p.i1.flattened();
+        b.leaves(fieldType).eachWithIndex((i, leaf) ->
+          fields.push((ReactiveTypes.dotJoin(p.i0, leaf.path), values[i]))
         )
-      )
-    };
-    r = b.newValue();
-    withInstr = IR.With(r, ReactiveShapes.ty(t), v, fields.toArray());
-    if (gclass.kind.isBaseClass() && w.landingPad.isSome()) {
-      emitMaybeInvoke(b, withInstr, w.landingPad)
-    } else {
-      b.emit(withInstr)
-    };
-    TLeaf(r, ReactiveShapes.ty(t))
+      };
+      if (gclass.kind.isKClass() && !fields.isEmpty()) {
+        taggedIntRangeCheckSpec(gclass).each(rc ->
+          emitMaybeInvoke(
+            b,
+            IR.IntRangeCheck(fields[0].i1, rc.i0, rc.i1, rc.i2),
+            w.landingPad,
+          )
+        )
+      };
+      r = b.newValue();
+      withInstr = IR.With(r, ReactiveShapes.ty(t), v, fields.toArray());
+      if (gclass.kind.isBaseClass() && w.landingPad.isSome()) {
+        emitMaybeInvoke(b, withInstr, w.landingPad)
+      } else {
+        b.emit(withInstr)
+      };
+      TLeaf(r, ReactiveShapes.ty(t))
+    }
   | TInner(fields) ->
     TInner(
       fields.map(f ->
@@ -934,30 +1080,8 @@ fun emitFastOptionIsSome(
         b.context,
         b.converter,
         ReactiveTypes.asApply(optType.targs[0]),
-      ) match {
-      | s @ ReactiveTypes.SentinelStyle _ -> s
-      | ReactiveTypes.FlagStyle() ->
-        invariant_violation(`Expected a sentinel option for ${optType}`)
-      };
-      field = optTree;
-      for (name in ReactiveTypes.dotJoin("valueIfSome.value", style.path).split(
-        ".",
-      )) {
-        !field = field.field(name)
-      };
-      field.missing() match {
-      | Some(why) ->
-        _ = b.unreachable(why);
-        None()
-      | None() ->
-        intPtr = ReactiveShapes.ty(O.gtInt);
-        bits = b.newValue();
-        b.emit(IR.Reinterpret(bits, intPtr, field.flattened()[0]));
-        sentinel = b.constant(IR.CInt(intPtr, style.pointer));
-        result = b.newValue();
-        b.emit(IR.IntNe(result, bits, sentinel));
-        Some(result)
-      }
+      );
+      emitSentinelCompare(b, optTree, optType, style)
     }
   }
 }
