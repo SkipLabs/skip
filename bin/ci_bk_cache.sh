@@ -381,7 +381,7 @@ cmd_save() {
   archive="${tmp_dir}/cache.tar.gz"
   resp_file="${tmp_dir}/resp"
 
-  if ! tar -czf "$archive" -C "$base_dir" -- "${existing[@]}" 2>/dev/null; then
+  if ! (tar -cf - -C "$base_dir" -- "${existing[@]}" 2>/dev/null | gzip -1 >"$archive"); then
     log "WARNING: failed to pack archive for ${key}; skipping upload"
     return 0
   fi

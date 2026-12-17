@@ -53,7 +53,7 @@ def test_warden_checkout() -> None:
         in comp["command"]
     )
     assert (
-        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        "git submodule update --init --depth=1 --jobs 2 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
         in comp["command"]
     )
     assert "docs_site" not in comp["command"]
@@ -140,17 +140,21 @@ def test_workspace_and_candidate_modes() -> None:
     img = gp.load_ci_image()
     comp = gp.build_job_step("compiler", candidate=False, image=img)
     assert gp.WORKSPACE_ARCHIVE in comp["artifact_paths"]
-    assert "tar -czf" in comp["command"]
+    assert "gzip -1" in comp["command"]
 
     aux = gp.build_job_step("compiler-aux", candidate=False, image=img)
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in aux["artifact_paths"]
     assert "bin/ci_compiler_aux.sh" in aux["command"]
-    assert "tar -czf" in aux["command"]
+    assert "gzip -1" in aux["command"]
 
     ct = gp.build_job_step("compiler-tests", candidate=False, image=img)
     assert ct["depends_on"] == ["compiler", "compiler-aux"]
     assert gp.WORKSPACE_ARCHIVE in ct["command"]
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in ct["command"]
+    assert "skiplang/prelude/libbacktrace &" in ct["command"]
+    assert 'wait "$_p_sub"' in ct["command"]
+    assert 'wait "$_p_dl_0"' in ct["command"]
+    assert 'wait "$_p_dl_1"' in ct["command"]
 
     br = gp.build_job_step("backend-regressions", candidate=False, image=img)
     assert br["depends_on"] == ["compiler"]
@@ -164,7 +168,7 @@ def test_workspace_and_candidate_modes() -> None:
     stage0 = gp.build_job_step("stage0", candidate=True, image=img)
     assert gp.STAGE0_WORKSPACE_ARCHIVE in stage0["artifact_paths"]
     assert "bin/ci_stage0_build.sh" in stage0["command"]
-    assert "tar -czf" in stage0["command"]
+    assert "gzip -1" in stage0["command"]
 
     skdb_plain = gp.build_job_step("skdb", candidate=False, image=img)
     assert "depends_on" not in skdb_plain
@@ -179,7 +183,7 @@ def test_workspace_and_candidate_modes() -> None:
     assert ts_js["image"] == img
     assert gp.TREE_SITTER_CRATE_ARCHIVE in ts_js["artifact_paths"]
     assert "bin/ci_tree_sitter.sh" in ts_js["command"]
-    assert "tar -czf" in ts_js["command"]
+    assert "gzip -1" in ts_js["command"]
 
     ts_rust = gp.build_job_step(
         "tree-sitter-skip-rust", candidate=False, image=img
@@ -321,7 +325,14 @@ def test_azure_blob_caches() -> None:
     assert comp["env"]["BK_AZURE_CLIENT_ID"] == gp.BK_AZURE_CLIENT_ID
     cmd = comp["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
     assert "stage0-v2-$(bin/ci_stage0_cache.sh key)" in cmd
-    assert 'bin/ci_bk_cache.sh restore "$_stage0_key" .' in cmd
+    assert 'bin/ci_bk_cache.sh restore "$_stage0_key" . &' in cmd
+    assert 'wait "$_p_stage0"' in cmd
+    assert cmd.index(
+        'bin/ci_bk_cache.sh restore "$_stage0_key" . &'
+    ) < cmd.index("git submodule update --init --depth=1 --jobs 2")
+    assert cmd.index('wait "$_p_stage0"') < cmd.index(
+        "bin/ci_stage0_cache.sh refresh"
+    )
     assert "bin/ci_stage0_cache.sh refresh" in cmd
     assert (
         'bin/ci_bk_cache.sh save "$_stage0_key" skiplang/compiler/build '

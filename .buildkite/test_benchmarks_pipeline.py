@@ -57,7 +57,7 @@ def test_default_pr_diff_ab_pipeline() -> None:
     assert "--filter=blob:none" not in cmd
     assert "+refs/heads/main:refs/remotes/origin/main" in cmd
     assert (
-        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        "git submodule update --init --depth=1 --jobs 2 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
         in cmd
     )
     assert "python3 bin/ci_benchmarks.py run" in cmd

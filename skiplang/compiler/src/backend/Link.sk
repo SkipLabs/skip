@@ -1141,7 +1141,9 @@ const kThinLTOLinkLevel: Int = 3;
 // FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
 // exceptions to abort at runtime.
 fun useThinLTO(config: Config.Config): Bool {
-  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+  config.thinLto &&
+    config.optLevel >= kThinLTOLevel &&
+    !config.target.contains("apple")
 }
 
 // The -O level of the final link.
@@ -2485,6 +2487,7 @@ fun link(
     .collect(Array)
     .flatMap(x -> x.i1.links)
     .concat(config.link_args);
+  workers = compileWorkers();
   args = if (config.isWasm()) {
     exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
     // Strip DWARF unless debug info was explicitly requested (`-g`), while
@@ -2498,6 +2501,7 @@ fun link(
       Array[
         `--lto-O${linkOptLevel(config)}`,
         `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
+        `--thinlto-jobs=${workers}`,
       ].concat(
         config.mcpu match {
         | Some(cpu) -> Array["-mllvm", `-mcpu=${cpu}`]
@@ -2509,6 +2513,7 @@ fun link(
     };
     Array[
       "wasm-ld",
+      `--threads=${workers}`,
       "--initial-memory=1073741824",
       "-o",
       config.output,
@@ -2539,6 +2544,11 @@ fun link(
     } else {
       Array["-Wl,--build-id"]
     };
+    threadArgs = if (isApple) {
+      Array<String>[]
+    } else {
+      Array[`-Wl,--threads=${workers}`]
+    };
     foldArgs = if (config.optLevel > 0) {
       if (isApple) kMachOFoldArgs else kFoldArgs
     } else {
@@ -2549,6 +2559,7 @@ fun link(
       kThinLTOArgs.concat(
         Array[
           `-Wl,--thinlto-cache-dir=${cacheDir}`,
+          `-Wl,--thinlto-jobs=${workers}`,
           "-Wl,-mllvm,-trap-unreachable",
           "-Wl,-mllvm,-no-trap-after-noreturn",
         ],
@@ -2566,6 +2577,7 @@ fun link(
     ].concat(config.clangCpuArgs())
       .concat(modeArgs)
       .concat(buildIdArgs)
+      .concat(threadArgs)
       .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
       .concat(foldArgs)
       .concat(thinLtoArgs)
