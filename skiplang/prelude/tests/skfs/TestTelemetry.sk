@@ -508,4 +508,56 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
   }
 }
 
+@test
+fun testTelemetryMidRowDynamicEnableInParallelMap(): void {
+  try {
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    ctx = SKStore.Context::mcreate{};
+    pIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_mid_enable_in/"),
+      Array::fillBy(4, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = pIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_mid_enable_out/"),
+      (_r, writer, key, values) ~> {
+        // Enable telemetry dynamically mid-row while already inside evaluate().
+        Telemetry.configure{
+          enabled => true,
+          minLevel => Some(Logger.Info()),
+          sink => Telemetry.BufferSink(),
+        };
+        Telemetry.info(() -> `mid_enable_key=${key.value}`);
+        for (v in values) writer.set(key, v)
+      },
+      None(),
+      2,
+    );
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    for (i in Range(0, 4)) {
+      pIn.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i + 10)])
+    };
+    ctx.update();
+    lines = parseNonEmptyLines(Telemetry.drain());
+    prev = -1;
+    for (i in Range(0, 4)) {
+      idx = findLineIndex(lines, `"msg":"mid_enable_key=${i}"`);
+      T.expectTrue(
+        idx > prev,
+        `Missing or out-of-order mid-row enabled log for key=${i}`,
+      );
+      !prev = idx
+    }
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
 module end;
