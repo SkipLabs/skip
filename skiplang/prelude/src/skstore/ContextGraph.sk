@@ -3570,6 +3570,7 @@ mutable class ContextGraphFork private {
   private mutable runSeqCounter: Int,
   private mutable mutatedStages: SortedSet<String>,
   private mutable nextLocalSeq: Int,
+  private pendingOnCommit: mutable Vector<() ~> void>,
   private memoryStrategy: MemoryStrategy,
   private mutable pinnedBaseContexts: ?Contexts,
   private mutable state: GraphForkState,
@@ -3632,6 +3633,7 @@ mutable class ContextGraphFork private {
       runSeqCounter => 0,
       mutatedStages => SortedSet[],
       nextLocalSeq => maxCommitId,
+      pendingOnCommit => mutable Vector[],
       memoryStrategy,
       pinnedBaseContexts,
       state => GraphForkOpen(),
@@ -3831,6 +3833,15 @@ mutable class ContextGraphFork private {
     };
 
     statsOut = mutable Map<String, StageRunStats>[];
+    nextSnaps = mutable Map<String, Context>[];
+    nextGens = mutable Map<String, Int>[];
+    nextEdits = mutable Map<String, Int>[];
+    nextCommitIds = mutable Map<String, Int>[];
+    nextRunSeqs = mutable Map<String, Int>[];
+    nextMutated = this.mutatedStages;
+    nextRunSeqCounter = this.runSeqCounter;
+    nextLocalSeq = this.nextLocalSeq;
+    runOnCommit = mutable Vector<() ~> void>[];
     ready = mutable Vector<String>[];
     for (id in activeOrdered) {
       if (inDegree[id] == 0) ready.push(id)
@@ -3848,9 +3859,15 @@ mutable class ContextGraphFork private {
         upEdits = mutable Map<String, Int>[];
         addUp = (u: String) -> {
           if (this.stageSet.contains(u)) {
-            upMap.set(u, this.workingSnaps[u]);
-            upGens.set(u, this.workingLineageGens[u]);
-            upEdits.set(u, this.workingEditCounts[u])
+            upMap.set(u, nextSnaps.maybeGet(u).default(this.workingSnaps[u]));
+            upGens.set(
+              u,
+              nextGens.maybeGet(u).default(this.workingLineageGens[u]),
+            );
+            upEdits.set(
+              u,
+              nextEdits.maybeGet(u).default(this.workingEditCounts[u]),
+            )
           } else {
             upMap.set(u, this.boundarySnaps[u]);
             upGens.set(u, this.boundaryLineageGens[u]);
@@ -3860,8 +3877,12 @@ mutable class ContextGraphFork private {
         for (dep in spec.deps) addUp(dep.upstream());
         spec.clonePolicy.each(cp -> addUp(cp.sourceStage));
 
-        commitId = this.nextLocalSeq;
-        this.!nextLocalSeq = commitId + 1;
+        commitId = nextLocalSeq;
+        !nextLocalSeq = commitId + 1;
+        curSnap = nextSnaps.maybeGet(id).default(this.workingSnaps[id]);
+        curGen = nextGens.maybeGet(id).default(this.workingLineageGens[id]);
+        curCid = nextCommitIds.maybeGet(id).default(this.workingCommitIds[id]);
+        curEdit = nextEdits.maybeGet(id).default(this.workingEditCounts[id]);
         inv = SysStageInvalidationFile(
           false,
           false,
@@ -3871,9 +3892,9 @@ mutable class ContextGraphFork private {
           SortedSet[],
           false,
           0,
-          this.workingLineageGens[id],
-          this.workingCommitIds[id],
-          this.workingEditCounts[id],
+          curGen,
+          curCid,
+          curEdit,
           spec.clonePolicy.maybe(0, cp ->
             upEdits.maybeGet(cp.sourceStage).default(0)
           ),
@@ -3883,7 +3904,7 @@ mutable class ContextGraphFork private {
         );
         StageWaveTask(
           spec,
-          Some(this.workingSnaps[id]),
+          Some(curSnap),
           upMap.chill(),
           upGens.chill(),
           upEdits.chill(),
@@ -3898,11 +3919,11 @@ mutable class ContextGraphFork private {
       });
 
       waveResults: Array<
-        (String, Context, StageRunStats, SysStageStateFile),
+        (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
       > = if (tasks.size() == 1 || workers == 1) {
         tasks.map(t -> {
-          (ctx, st, nextState, _onCommit) = executeStageTask(t);
-          (t.spec.id, ctx, st, nextState)
+          (ctx, st, nextState, onCommit) = executeStageTask(t);
+          (t.spec.id, ctx, st, nextState, onCommit)
         })
       } else {
         outcomes = parallelMapRun(
@@ -3918,21 +3939,21 @@ mutable class ContextGraphFork private {
           id = tasks[i].spec.id;
           res = outcomes[i].result.fromSome();
           of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-          (id, of.context, of.stats, of.nextState)
+          (id, of.context, of.stats, of.nextState, of.onCommit)
         })
       };
 
-      for ((id, ctx, st, nextState) in waveResults) {
-        this.workingSnaps.set(id, ctx);
-        this.workingLineageGens.set(id, nextState.lineageGen);
-        this.workingEditCounts.set(id, nextState.editCount);
-        this.workingCommitIds.set(id, nextState.commitId);
+      for ((id, ctx, st, nextState, onCommit) in waveResults) {
+        nextSnaps.set(id, ctx);
+        nextGens.set(id, nextState.lineageGen);
+        nextEdits.set(id, nextState.editCount);
+        nextCommitIds.set(id, nextState.commitId);
         statsOut.set(id, st);
+        for (cb in onCommit) runOnCommit.push(cb);
         if (st.executed) {
-          this.!mutatedStages = this.mutatedStages.set(id);
-          seq = this.runSeqCounter + 1;
-          this.!runSeqCounter = seq;
-          this.stageRunSeqs.set(id, seq)
+          !nextMutated = nextMutated.set(id);
+          !nextRunSeqCounter = nextRunSeqCounter + 1;
+          nextRunSeqs.set(id, nextRunSeqCounter)
         };
         !processed = processed + 1;
         for (child in dependents[id]) {
@@ -3947,6 +3968,16 @@ mutable class ContextGraphFork private {
       processed == activeOrdered.size(),
       "ContextGraphFork contains a cycle among stage dependencies",
     );
+    // Commit all wave updates atomically to this fork only after every wave succeeds.
+    for (id => ctx in nextSnaps) this.workingSnaps.set(id, ctx);
+    for (id => gen in nextGens) this.workingLineageGens.set(id, gen);
+    for (id => ed in nextEdits) this.workingEditCounts.set(id, ed);
+    for (id => cid in nextCommitIds) this.workingCommitIds.set(id, cid);
+    for (id => seq in nextRunSeqs) this.stageRunSeqs.set(id, seq);
+    this.!mutatedStages = nextMutated;
+    this.!runSeqCounter = nextRunSeqCounter;
+    this.!nextLocalSeq = nextLocalSeq;
+    for (cb in runOnCommit) this.pendingOnCommit.push(cb);
     ContextGraphRunResult(statsOut.chill())
   }
 
@@ -3964,6 +3995,7 @@ mutable class ContextGraphFork private {
     this.requireOpen("discard");
     this.!state = GraphForkDiscarded();
     this.!mutatedStages = SortedSet[];
+    this.pendingOnCommit.clear();
     this.releasePinnedBase()
   }
 
@@ -3985,8 +4017,11 @@ mutable class ContextGraphFork private {
       `ContextGraphFork.merge workers must be >= 0 (got ${workers})`,
     );
     if (this.mutatedStages.isEmpty()) {
+      callbacks = this.pendingOnCommit.toArray();
+      this.pendingOnCommit.clear();
       this.!state = GraphForkMerged();
       this.releasePinnedBase();
+      for (cb in callbacks) cb();
       return Success(
         GraphMergeResult{mergedStages => Map[], downstreamRun => None()},
       )
@@ -3994,8 +4029,11 @@ mutable class ContextGraphFork private {
     this.parent.commitForkAtomic(this, synchronizer) match {
     | Failure(exn) -> Failure(exn)
     | Success((mergedStats, mergedIds)) ->
+      callbacks = this.pendingOnCommit.toArray();
+      this.pendingOnCommit.clear();
       this.!state = GraphForkMerged();
       this.releasePinnedBase();
+      for (cb in callbacks) cb();
       (downstreamRun, downstreamError) = if (
         propagateDownstream &&
         !mergedIds.isEmpty()

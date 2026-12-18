@@ -2985,4 +2985,165 @@ fun testContextGraphForkPreservesCloneRebaseTracking(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphForkOnCommitAndWaveAtomicity(): void {
+  aInDir = SKStore.DirName::create("/cgf_wa/a/in/");
+  aFeedDir = SKStore.DirName::create("/cgf_wa/a/feed/");
+  bMntDir = SKStore.DirName::create("/cgf_wa/b/mnt/");
+  bOutDir = SKStore.DirName::create("/cgf_wa/b/out/");
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aInDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      aIn = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.feed(aIn, Some(aFeedDir))
+    },
+  };
+  graph.addStageFun{
+    id => "b",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "a",
+        sourceFeed => aFeedDir,
+        mountName => bMntDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      mA = g.mountFeed(
+        bMntDir,
+        ups["a"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          aFeedDir,
+        ),
+      );
+      _ = g.map(
+        mA,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bOutDir,
+        (_r, w, k, vs) ~> {
+          v = vs.next().fromSome().value;
+          if (v < 0) throw CgfTestBoom("negative value rejected in wave 2");
+          w.set(k, SKStore.IntFile(v * 3))
+        },
+      )
+    },
+  };
+  _ = graph.run{};
+
+  // 1. Wave 2 throws -> Wave 1 mutation on `a` MUST NOT persist inside `fk`,
+  //    and Wave 1's `onCommit` callback MUST NOT be buffered!
+  markerPath = `/tmp/skip_cgf_oncommit_${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(markerPath, "");
+  try {
+    fk = graph.fork{};
+    threw = false;
+    try {
+      _ = fk.run{
+        inputs => Map[
+          "a" => tx ~> {
+            tx.set(aH, SKStore.IID(1), SKStore.IntFile(-5));
+            tx.onCommit(() ~> {
+              prev = FileSystem.readTextFile(markerPath);
+              FileSystem.writeTextFile(markerPath, prev + "boom,")
+            })
+          },
+        ],
+      }
+    } catch {
+    | CgfTestBoom _ -> !threw = true
+    | exn -> throw exn
+    };
+    T.expectTrue(threw, "wave 2 must throw CgfTestBoom");
+    T.expectEq(
+      fk.read("a", ctx -> cgfReadInt(ctx, aInDir, 1)),
+      Some(1),
+      "wave 1 mutation must be rolled back on wave 2 failure",
+    );
+    T.expectTrue(
+      fk.mutatedStageIds().isEmpty(),
+      "failed fork.run must leave mutatedStageIds empty",
+    );
+
+    // 2. Discarded fork MUST NOT run buffered onCommit callbacks.
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> {
+          tx.set(aH, SKStore.IID(1), SKStore.IntFile(7));
+          tx.onCommit(() ~> {
+            prev = FileSystem.readTextFile(markerPath);
+            FileSystem.writeTextFile(markerPath, prev + "disc,")
+          })
+        },
+      ],
+    };
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire before merge",
+    );
+    fk.discard();
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire on discard",
+    );
+
+    // 3. Successful merge MUST fire buffered onCommit callbacks once (and only
+    //    after merge succeeds, not on a failed conflicting merge).
+    fk2 = graph.fork{};
+    _ = fk2.run{
+      inputs => Map[
+        "a" => tx ~> {
+          tx.set(aH, SKStore.IID(1), SKStore.IntFile(8));
+          tx.onCommit(() ~> {
+            prev = FileSystem.readTextFile(markerPath);
+            FileSystem.writeTextFile(markerPath, prev + "ok,")
+          })
+        },
+      ],
+    };
+    T.expectEq(FileSystem.readTextFile(markerPath), "");
+    // Conflicting parent write causes StrictGraphForkSynchronizer merge to fail ->
+    // onCommit must NOT fire yet.
+    _ = graph.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(aH, SKStore.IID(2), SKStore.IntFile(99)),
+      ],
+    };
+    T.expectTrue(
+      fk2
+        .merge{synchronizer => SKStore.StrictGraphForkSynchronizer()}
+        .isFailure(),
+    );
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire on failed merge",
+    );
+
+    // Default 3-way merge succeeds (disjoint keys 1 vs 2) -> onCommit fires now!
+    T.expectTrue(fk2.merge{}.isSuccess());
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "ok,",
+      "onCommit must fire once on successful merge",
+    );
+    T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 1)), Some(24));
+    T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 2)), Some(297))
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", markerPath]);
+    graph.close()
+  }
+}
+
 module end;
