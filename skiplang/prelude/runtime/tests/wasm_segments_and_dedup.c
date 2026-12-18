@@ -462,6 +462,13 @@ int check_wasm_segments_and_dedup(void) {
     }
   }
 
+  // 10. 4 GiB wraparound guard: 65536 Wasm pages must clamp to UINTPTR_MAX
+  //     instead of wrapping to 0 in 32-bit arithmetic.
+  if (sk32_limit_from_pages(65535) != (uintptr_t)0xFFFF0000U) return 43;
+  if (sk32_limit_from_pages(65536) != UINTPTR_MAX) return 44;
+  if (sk32_limit_from_pages(65537) != UINTPTR_MAX) return 45;
+  if (sk32_coalesce_free_segs_for(0, 0) != NULL) return 46;
+
   if (total_size != baseline_total_size) return 36;
   return 0;
 }

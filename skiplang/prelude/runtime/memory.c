@@ -173,7 +173,7 @@ static void sk32_reclaim_large_block_to(void* ptr, size_t ext_bytes,
 
 static int sk32_drain_one_large_block(void** table, sk32_seg_t** dst_list,
                                       uint32_t* dst_count) {
-  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
     void** blk = (void**)table[s];
     if (blk == NULL) continue;
     size_t chunk_sz = sk_size_of_slot((slot_t)s);
@@ -189,7 +189,7 @@ static int sk32_drain_smaller_large_blocks(void** table, size_t limit_ext_bytes,
                                            sk32_seg_t** dst_list,
                                            uint32_t* dst_count) {
   int reclaimed = 0;
-  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
     void** blk = (void**)table[s];
     if (blk == NULL) continue;
     size_t chunk_sz = sk_size_of_slot((slot_t)s);
@@ -208,8 +208,14 @@ static int sk32_drain_smaller_large_blocks(void** table, size_t limit_ext_bytes,
 
 // 4 GiB / 64 KiB = 65536 segments -> 1024 x 64-bit words = 8 KiB static bitmap.
 #define SK32_BITMAP_WORDS 1024U
+#define SK32_MAX_SEGS ((size_t)SK32_BITMAP_WORDS * 64U)
 static uint64_t sk32_coalesce_bitmap[SK32_BITMAP_WORDS];
 static uint32_t sk32_coalesce_bitmap_scans = 0;
+
+static inline uintptr_t sk32_limit_from_pages(size_t pages) {
+  if (pages >= SK32_MAX_SEGS) return UINTPTR_MAX;
+  return (uintptr_t)pages * (uintptr_t)SK32_SEG_SIZE;
+}
 
 static void sk32_mark_segs_bitmap(sk32_seg_t* head, size_t* min_word,
                                   size_t* max_word, size_t* seen) {
@@ -250,7 +256,7 @@ static void sk32_unlink_seg_range(sk32_seg_t** list, uint32_t* count,
 // strictly excluded from non-persistent (GC) allocations.
 static void* sk32_coalesce_free_segs_for(int is_persistent, size_t ext_bytes) {
   size_t need = ext_bytes / SK32_SEG_SIZE;
-  if (need == 0) return NULL;
+  if (need == 0 || need > SK32_MAX_SEGS) return NULL;
   size_t avail = (size_t)sk32_free_seg_count +
                  (is_persistent ? (size_t)sk32_quarantine_p_seg_count : 0);
   if (avail < need) return NULL;
@@ -332,7 +338,7 @@ void sk_memory_release_persistent_quarantine(void) {
 static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
                                    sk32_seg_t** rem_segs, uint32_t* rem_count) {
   (void)slot;
-  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
     void** blk = (void**)table[s];
     if (blk == NULL) continue;
     size_t big_chunk = sk_size_of_slot((slot_t)s);
@@ -357,7 +363,7 @@ static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc) {
   uintptr_t limit = (uintptr_t)heap_end;
 #ifdef __wasm__
   if (limit == 0) {
-    limit = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+    limit = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
   }
 #endif
   if (bytes > UINTPTR_MAX - aligned ||
@@ -511,7 +517,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
   uintptr_t lim = (uintptr_t)heap_end;
 #ifdef __wasm__
   if (lim == 0) {
-    lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+    lim = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
   }
 #endif
   int oom_would_hit = cur_bp > UINTPTR_MAX - SK32_SEG_MASK;
