@@ -3430,157 +3430,208 @@ mutable class Context private {
     };
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
     ranDirs = SortedSet<DirName>[];
+    telem = Telemetry.isEnabled();
+    prevTelemId = if (telem) Telemetry.activeId() else 0;
+    prevTelemTick = if (telem) Telemetry.activeTick() else 0;
+    tickTelemId = if (telem) {
+      Telemetry.setTick(this.tick.value);
+      Telemetry.start("tick", 0, 0, prevTelemId)
+    } else {
+      0
+    };
+    currentArrowTelemId = 0;
 
-    loop {
-      this.toUpdate.removeMin() match {
-      | None() ->
-        if (!heldUpdates.isEmpty()) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.!updatePaused = true;
-          break (false, true, true)
-        };
-        this.!dirty = SortedMap[];
-        this.!dirtyReaders = SortedMap[];
-        withChanges = this.checkPostponables();
-        this.flushFeeds();
-        if (!withChanges) {
-          if (this.oneShot) {
-            if (!ranDirs.isEmpty()) {
-              for (triggerDir => _ in this.releaseTriggers) {
-                if (this.hasRanUpstream(triggerDir, ranDirs)) {
-                  this.!releaseTriggered = this.releaseTriggered.set(triggerDir)
+    res = try {
+      loop {
+        this.toUpdate.removeMin() match {
+        | None() ->
+          if (!heldUpdates.isEmpty()) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.!updatePaused = true;
+            break (false, true, true)
+          };
+          this.!dirty = SortedMap[];
+          this.!dirtyReaders = SortedMap[];
+          withChanges = this.checkPostponables();
+          this.flushFeeds();
+          if (!withChanges) {
+            if (this.oneShot) {
+              if (!ranDirs.isEmpty()) {
+                for (triggerDir => _ in this.releaseTriggers) {
+                  if (this.hasRanUpstream(triggerDir, ranDirs)) {
+                    this.!releaseTriggered = this.releaseTriggered.set(
+                      triggerDir,
+                    )
+                  }
                 }
-              }
+              };
+              this.drainReadyReleases()
             };
-            this.drainReadyReleases()
+            this.purgeTransientDirs();
+            if (
+              (this.lazyCapacity <= 0 ||
+                this.lazyByteBudget.maybe(false, limit -> limit <= 0)) &&
+              !this.lazyGets.isEmpty()
+            ) {
+              this.updateLazyGets()
+            }
           };
-          this.purgeTransientDirs();
-          if (
-            (this.lazyCapacity <= 0 ||
-              this.lazyByteBudget.maybe(false, limit -> limit <= 0)) &&
-            !this.lazyGets.isEmpty()
-          ) {
-            this.updateLazyGets()
-          }
-        };
-        this.forkLineageIfNeeded();
-        this.!tick = this.tick.next();
-        this.!fromContext = None();
-        this.!updatePaused = false;
-        break (withChanges, false, false)
-      | Some((queuedTime, arrow @ Arrow(parentName, childName), toUpdate)) ->
-        this.!toUpdate = toUpdate;
-        this.decQueuedArrow(arrow);
-        // The child may have been deleted or recreated after this edge was
-        // queued (including while an update was paused). Validate membership
-        // before reprioritizing: its name alone does not identify the old map.
-        valid = this.unsafeMaybeGetDir(childName) match {
-        | Some(child @ EagerDir _) ->
-          child.parents.maybeGet(parentName).isSome() &&
-            this.unsafeMaybeGetEagerDir(parentName).isSome()
-        | Some(LazyDir _) -> parentName == childName
-        | _ -> false
-        };
-        if (!valid) {
-          if (this.debugMode) {
-            print_debug(`OBSOLETE UPDATE: ${parentName} => ${childName}`)
+          this.forkLineageIfNeeded();
+          this.!tick = this.tick.next();
+          this.!fromContext = None();
+          this.!updatePaused = false;
+          break (withChanges, false, false)
+        | Some((queuedTime, arrow @ Arrow(parentName, childName), toUpdate)) ->
+          this.!toUpdate = toUpdate;
+          this.decQueuedArrow(arrow);
+          // The child may have been deleted or recreated after this edge was
+          // queued (including while an update was paused). Validate membership
+          // before reprioritizing: its name alone does not identify the old map.
+          valid = this.unsafeMaybeGetDir(childName) match {
+          | Some(child @ EagerDir _) ->
+            child.parents.maybeGet(parentName).isSome() &&
+              this.unsafeMaybeGetEagerDir(parentName).isSome()
+          | Some(LazyDir _) -> parentName == childName
+          | _ -> false
           };
-          continue
-        };
-        // Reusing a nested directory gives it a new TimeStack. Updates that
-        // were queued before reuse must follow the directory's current order.
-        currentTimeOpt = this.unsafeMaybeGetDir(childName).map(child -> {
-          parent = this.unsafeGetDir(parentName);
-          time = if (parentName == childName) {
-            -child.getTimeStack()
-          } else {
-            child.getTimeStack()
+          if (!valid) {
+            if (this.debugMode) {
+              print_debug(`OBSOLETE UPDATE: ${parentName} => ${childName}`)
+            };
+            continue
           };
-          (time, parent.getTime())
-        });
-        currentTimeOpt match {
-        | Some((time, parentTime)) if (queuedTime != (time, parentTime)) ->
-          this.addToUpdate(time, parentTime, arrow);
-          continue
-        | _ -> void
-        };
-        if (!eligible(childName)) {
-          heldUpdates.maybeGet(queuedTime) match {
-          | Some(prev) if (prev == arrow) -> void
-          | Some(prev) ->
-            this.decQueuedArrow(prev);
-            !heldUpdates = heldUpdates.set(queuedTime, arrow);
-            this.incQueuedArrow(arrow)
-          | None() ->
-            !heldUpdates = heldUpdates.set(queuedTime, arrow);
-            this.incQueuedArrow(arrow)
+          // Reusing a nested directory gives it a new TimeStack. Updates that
+          // were queued before reuse must follow the directory's current order.
+          currentTimeOpt = this.unsafeMaybeGetDir(childName).map(child -> {
+            parent = this.unsafeGetDir(parentName);
+            time = if (parentName == childName) {
+              -child.getTimeStack()
+            } else {
+              child.getTimeStack()
+            };
+            (time, parent.getTime())
+          });
+          currentTimeOpt match {
+          | Some((time, parentTime)) if (queuedTime != (time, parentTime)) ->
+            this.addToUpdate(time, parentTime, arrow);
+            continue
+          | _ -> void
           };
-          continue
-        };
-        if (before(childName)) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.addToUpdate(queuedTime.i0, queuedTime.i1, arrow);
-          this.!updatePaused = true;
-          break (false, true, true)
-        };
-        arrowStart = if (profile) Time.time_ns() else 0;
-        this.unsafeMaybeGetDir(childName) match {
-        | None() -> void
-        | Some(dir @ LazyDir _) ->
-          invariant(parentName == childName);
-          // This lazy directory may be invalidated several times before the
-          // tick drains. Consume its pending batch before notifying readers:
-          // retaining it would invalidate already recomputed keys again when
-          // an unrelated later key becomes dirty. New invalidations (including
-          // dependencies between keys in this directory) enter a fresh batch.
-          pendingReaders = this.dirtyReaders.maybeGet(dir.dirName);
-          this.!dirtyReaders = this.dirtyReaders.remove(dir.dirName);
-          dir.update(this, pendingReaders)
-        | Some(child @ EagerDir _) ->
-          parentMaps = child.parents.maybeGet(parentName) match {
-          | None() ->
-            invariant_violation(
-              `Could not find parent: queued ${parentName} => ${childName}; current parents: ${child.parents
-                .items()
-                .map(kv -> kv.i0)
-                .collect(Array)}`,
+          if (!eligible(childName)) {
+            heldUpdates.maybeGet(queuedTime) match {
+            | Some(prev) if (prev == arrow) -> void
+            | Some(prev) ->
+              this.decQueuedArrow(prev);
+              !heldUpdates = heldUpdates.set(queuedTime, arrow);
+              this.incQueuedArrow(arrow)
+            | None() ->
+              !heldUpdates = heldUpdates.set(queuedTime, arrow);
+              this.incQueuedArrow(arrow)
+            };
+            continue
+          };
+          if (before(childName)) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.addToUpdate(queuedTime.i0, queuedTime.i1, arrow);
+            this.!updatePaused = true;
+            break (false, true, true)
+          };
+          arrowStart = if (profile) Time.time_ns() else 0;
+          arrowTelemId = if (tickTelemId != 0 && Telemetry.isEnabled()) {
+            cBase = childName.id.base();
+            Telemetry.start(
+              "dir_update",
+              cBase.hi.toInt(),
+              cBase.lo.toInt(),
+              tickTelemId,
             )
-          | Some(f) -> f
+          } else {
+            0
           };
-          parent = this.unsafeGetEagerDir(parentName);
-          parent.update(
-            this,
-            this.dirty.maybeGet(parentName),
-            this.dirtyReaders.maybeGet(parentName),
-            parentMaps,
-            child,
-          )
-        };
-        if (profile) {
-          print_error(
-            `##SPAN## ${arrowStart} ${Time.time_ns()} arrow ${childName}\n`,
-          )
-        };
-        if (this.oneShot) {
-          !ranDirs = ranDirs.set(parentName).set(childName);
-          if (this.releaseTriggers.containsKey(childName)) {
-            this.!releaseTriggered = this.releaseTriggered.set(childName)
+          !currentArrowTelemId = arrowTelemId;
+          this.unsafeMaybeGetDir(childName) match {
+          | None() -> void
+          | Some(dir @ LazyDir _) ->
+            invariant(parentName == childName);
+            // This lazy directory may be invalidated several times before the
+            // tick drains. Consume its pending batch before notifying readers:
+            // retaining it would invalidate already recomputed keys again when
+            // an unrelated later key becomes dirty. New invalidations (including
+            // dependencies between keys in this directory) enter a fresh batch.
+            pendingReaders = this.dirtyReaders.maybeGet(dir.dirName);
+            this.!dirtyReaders = this.dirtyReaders.remove(dir.dirName);
+            dir.update(this, pendingReaders)
+          | Some(child @ EagerDir _) ->
+            parentMaps = child.parents.maybeGet(parentName) match {
+            | None() ->
+              invariant_violation(
+                `Could not find parent: queued ${parentName} => ${childName}; current parents: ${child.parents
+                  .items()
+                  .map(kv -> kv.i0)
+                  .collect(Array)}`,
+              )
+            | Some(f) -> f
+            };
+            parent = this.unsafeGetEagerDir(parentName);
+            parent.update(
+              this,
+              this.dirty.maybeGet(parentName),
+              this.dirtyReaders.maybeGet(parentName),
+              parentMaps,
+              child,
+            )
           };
-          if (
-            !this.queuedChildCounts.containsKey(childName) &&
-            (!this.releaseTriggered.isEmpty() ||
-              !this.releaseReadyTargets.isEmpty())
-          ) {
-            this.drainReadyReleases()
+          if (arrowTelemId != 0) {
+            !currentArrowTelemId = 0;
+            Telemetry.end(arrowTelemId, tickTelemId)
+          };
+          if (profile) {
+            print_error(
+              `##SPAN## ${arrowStart} ${Time.time_ns()} arrow ${childName}\n`,
+            )
+          };
+          if (this.oneShot) {
+            !ranDirs = ranDirs.set(parentName).set(childName);
+            if (this.releaseTriggers.containsKey(childName)) {
+              this.!releaseTriggered = this.releaseTriggered.set(childName)
+            };
+            if (
+              !this.queuedChildCounts.containsKey(childName) &&
+              (!this.releaseTriggered.isEmpty() ||
+                !this.releaseReadyTargets.isEmpty())
+            ) {
+              this.drainReadyReleases()
+            }
+          };
+          if (after(childName)) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.!updatePaused = true;
+            break (false, true, false)
           }
-        };
-        if (after(childName)) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.!updatePaused = true;
-          break (false, true, false)
         }
       }
-    }
+    } catch {
+    | exn ->
+      if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
+        Telemetry.crash(exn.getMessage())
+      };
+      if (currentArrowTelemId != 0) {
+        Telemetry.end(currentArrowTelemId, tickTelemId);
+        !currentArrowTelemId = 0
+      };
+      if (tickTelemId != 0) {
+        Telemetry.end(tickTelemId, prevTelemId);
+        Telemetry.setTick(prevTelemTick);
+        Telemetry.flush()
+      };
+      throw exn
+    };
+    if (tickTelemId != 0) {
+      Telemetry.end(tickTelemId, prevTelemId);
+      Telemetry.setTick(prevTelemTick);
+      Telemetry.flush()
+    };
+    res
   }
 
   private mutable fun restoreDeferredUpdates(
@@ -3955,10 +4006,16 @@ mutable class Context private {
     description: ?String = None(),
   ): void {
     this.requireWritable();
-    this.!dirs = this.dirs.setMeta(
-      dirName.id.base(),
-      DirMeta(label, description),
-    );
+    baseId = dirName.id.base();
+    this.!dirs = this.dirs.setMeta(baseId, DirMeta(label, description));
+    if (Telemetry.isEnabled()) {
+      Telemetry.emitDirMeta(
+        baseId.hi.toInt(),
+        baseId.lo.toInt(),
+        label.default(dirName.toString()),
+        description.default(""),
+      )
+    }
   }
 
   readonly fun getDirMeta(dirName: DirName): ?DirMeta {
