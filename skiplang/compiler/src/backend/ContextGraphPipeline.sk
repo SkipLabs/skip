@@ -1715,7 +1715,19 @@ private fun runWithDurability(
     frontendStageId(config)
   };
   beId = `backend/${tgt}/${prof}/${bin}`;
-  linkId = `link/${tgt}/${prof}/${bin}`;
+  linkDeclMask = declOpt
+    .map(dc ->
+      (if (dc.hasExtern) 1 else 0) +
+        (if (dc.hasC) 2 else 0) +
+        (if (dc.hasLlvm) 4 else 0) +
+        (if (dc.hasRes) 8 else 0)
+    )
+    .default(0);
+  linkId = if (linkDeclMask == 0) {
+    `link/${tgt}/${prof}/${bin}`
+  } else {
+    `link/${tgt}/${prof}/${bin}/d${linkDeclMask}`
+  };
   extId = `declbuild/extern/${tgt}/${prof}/${bin}`;
   cId = declOpt match {
   | Some(dc) if (!dc.hasExtern) -> `declbuild/c/${tgt}/${prof}/${dc.cPlanTag}`
