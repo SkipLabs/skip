@@ -180,18 +180,26 @@ int check_wasm_segments_and_dedup(void) {
   void* qp = sk_palloc(64);
   sk32_seg_t* qseg = (sk32_seg_t*)((uintptr_t)qp & ~SK32_SEG_MASK);
   sk_pfree_size(qp, 64);
-  if (sk32_quarantine_p_segs != qseg || sk32_free_segs != NULL) return 12;
+  if (sk32_quarantine_p_segs != qseg || sk32_quarantine_p_seg_count != 1 ||
+      sk32_free_segs != NULL) {
+    return 12;
+  }
   // GC block allocation (`sk_malloc(65536)`) must NOT reuse `qseg`.
   void* gc_blk = sk_malloc(SK32_SEG_SIZE);
   if ((sk32_seg_t*)gc_blk == qseg) return 13;
   // Persistent allocation (`sk_palloc`) DOES immediately reuse `qseg`.
   void* qp2 = sk_palloc(64);
   if ((sk32_seg_t*)((uintptr_t)qp2 & ~SK32_SEG_MASK) != qseg) return 14;
+  if (sk32_quarantine_p_seg_count != 0) return 42;
   sk_pfree_size(qp2, 64);
-  if (sk32_quarantine_p_segs != qseg) return 15;
+  if (sk32_quarantine_p_segs != qseg || sk32_quarantine_p_seg_count != 1) {
+    return 15;
+  }
   // After major GC releases quarantine, `sk_malloc(65536)` can reuse `qseg`.
   sk_memory_release_persistent_quarantine();
-  if (sk32_quarantine_p_segs != NULL) return 16;
+  if (sk32_quarantine_p_segs != NULL || sk32_quarantine_p_seg_count != 0) {
+    return 16;
+  }
   void* gc_blk2 = sk_malloc(SK32_SEG_SIZE);
   if ((sk32_seg_t*)gc_blk2 != qseg) return 17;
   sk_free_size(gc_blk2, SK32_SEG_SIZE);
@@ -370,7 +378,14 @@ int check_wasm_segments_and_dedup(void) {
     sk_free_size(m1, SK32_SEG_SIZE);
     sk_pfree_size(m2, SK32_SEG_SIZE);
     sk_free_size(m3, SK32_SEG_SIZE);
-    if (sk32_free_seg_count != 2 || sk32_quarantine_p_segs == NULL) return 33;
+    if (sk32_free_seg_count != 2 || sk32_quarantine_p_seg_count != 2 ||
+        sk32_quarantine_p_segs == NULL) {
+      return 33;
+    }
+    // O(1) short-circuit when free + quarantined count < requested segments.
+    sk32_coalesce_bitmap_scans = 0;
+    if (sk32_coalesce_free_segs_for(1, 512 * 1024) != NULL) return 40;
+    if (sk32_coalesce_bitmap_scans != 0) return 41;
     // Non-persistent coalescing must NOT touch quarantined persistent segments.
     if (sk32_coalesce_free_segs_for(0, 256 * 1024) != NULL) return 37;
     unsigned char* saved_end = heap_end;
@@ -378,7 +393,10 @@ int check_wasm_segments_and_dedup(void) {
     void* p_merged = sk_palloc(256 * 1024);
     heap_end = saved_end;
     if (p_merged != m0) return 34;
-    if (sk32_free_seg_count != 0 || sk32_quarantine_p_segs != NULL) return 35;
+    if (sk32_free_seg_count != 0 || sk32_quarantine_p_seg_count != 0 ||
+        sk32_quarantine_p_segs != NULL) {
+      return 35;
+    }
     sk_pfree_size(p_merged, 256 * 1024);
     sk_memory_release_persistent_quarantine();
     sk_memory_set_gc_oom_hook(NULL);
