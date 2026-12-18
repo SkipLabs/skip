@@ -629,4 +629,36 @@ fun testSkapiIdentifierLeadingDashAndDotRejected(): void {
   _ = okBuilder.build()
 }
 
+@test
+fun testSkapiMalformedPercentEncodingRejected(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    // Truncated and non-hex percent-escapes in path and query must return 400.
+    for (badPath in Array[
+      "/query/get%",
+      "/query/get%2",
+      "/query/get%ZZ",
+      "/query/get%2G",
+      "/mutation/set%2",
+      "/stream/watch%ZZ",
+      "/query/getItem?key=100%",
+      "/query/getItem?key=%2",
+      "/query/getItem?key=%ZZ",
+      "/query/getItem?%2=a",
+      "/query/getItem?%GG=a",
+    ]) {
+      r = rt.dispatchHttp("GET", badPath);
+      T.expectEq(r.status, 400, badPath)
+    };
+    // Valid percent-encoding (`%25` -> literal `%`) still succeeds.
+    _ = rt.callJson("setItem", `{"key":"100%","value":3}`);
+    ok = rt.dispatchHttp("GET", "/query/getItem?key=100%25");
+    T.expectEq(ok.status, 200);
+    T.expectEq(ok.body, `{"key": "100%", "doubled": 6}`)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
