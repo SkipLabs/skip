@@ -179,6 +179,7 @@ export interface Environment {
 
 export interface Memory {
   buffer: ArrayBuffer;
+  grow?: (delta: number) => number;
 }
 
 interface WasmTag {
@@ -236,6 +237,7 @@ interface Exported {
   ) => ptr<Internal.String>;
   SKIP_get_persistent_size: () => int;
   SKIP_get_version: () => number;
+  SKIP_reanchor_heap_end?: () => void;
   SKIP_gc_get_frame?: () => int;
   SKIP_gc_restore_frame?: (frame: int) => void;
   SKIP_gc_pin?: (ptr: int) => void;
@@ -829,6 +831,15 @@ export class Utils {
   getPersistentSize = () => this.exports.SKIP_get_persistent_size();
   getVersion = () => this.exports.SKIP_get_version();
   getMemoryBuffer = () => this.exports.memory.buffer;
+  growMemory = (delta: number): number => {
+    if (!this.exports.memory.grow) {
+      throw new Error("Wasm memory does not support grow");
+    }
+    return this.exports.memory.grow(delta);
+  };
+  reanchorHeapEnd = () => {
+    this.exports.SKIP_reanchor_heap_end?.();
+  };
 
   readStdInBytes = (len: int): Uint8Array => {
     if (len <= 0 || this.current_stdin >= this.stdin.length) {

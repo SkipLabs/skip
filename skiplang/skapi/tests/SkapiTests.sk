@@ -1673,8 +1673,8 @@ fun testSkapiLiveReactiveSseDeliveryBackpressureAndCancellation(): void {
     T.expectTrue(chunks[1].contains(`"key": "b"`), chunks[1]);
     T.expectTrue(chunks[1].contains(`"doubled": 10`), chunks[1]);
 
-    // Direct store.transaction commit is picked up by pollStreams().
-    rt.store.transaction((tx, h) ~>
+    // Direct transaction commit is picked up by pollStreams().
+    rt.transaction((tx, h) ~>
       tx.set(h.items, SKStore.SID("c"), SKStore.IntFile(8))
     );
     T.expectEq(chunks.size(), 2);
@@ -1777,7 +1777,7 @@ fun testSkapiLiveReactiveSseDeliveryBackpressureAndCancellation(): void {
         ){emitInitialSnapshot => false}
         .isSuccess(),
     );
-    rt.store.transaction((tx, h) ~>
+    rt.transaction((tx, h) ~>
       tx.set(h.items, SKStore.SID("g"), SKStore.IntFile(20))
     );
     rt.unsubscribeStreamCmd("cmd-sess-1")
@@ -1928,6 +1928,1009 @@ fun testSkapiEmbeddedCAbiHandleRegistryAndErrorMarshaling(): void {
     unreg = JSON.decode(Skapi.abiUnregisterService(svcAlias)).expectObject();
     T.expectTrue(unreg["ok"].expectBool());
     T.expectTrue(unreg["result"].expectObject()["removed"].expectBool())
+  }
+}
+
+private fun buildWave8DemoService(): Skapi.ReactiveService<DemoHandles> {
+  b = Skapi.ServiceBuilder::create(
+    "demo-service",
+    "1.0.0",
+    "Demo reactive service",
+    g ~> {
+      items = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/demo/items/"),
+      );
+      doubled = g.map(
+        items,
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/demo/doubled/"),
+        (_r, writer, key, values) ~> {
+          for (v in values) {
+            writer.set(key, SKStore.IntFile(v.value * 2))
+          }
+        },
+      );
+      DemoHandles(items, doubled)
+    },
+  );
+  _ = b
+    .withAuth(hdrs ~> {
+      // Normalized lowercase headers from dispatchHttp.
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer admin-token") ->
+        Success(Skapi.Principal("alice", Array["admin"]))
+      | Some("Bearer user-token") ->
+        Success(Skapi.Principal("bob", Array["reader"]))
+      | Some("Bearer other-token") ->
+        Success(Skapi.Principal("carol", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .mutationResponse(
+      "createItem",
+      "Create an item and return 201 Created",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+          description => "Item integer value",
+        },
+        Skapi.ParamSpec{
+          name => "failAfterWrite",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+          description => "If true, abort after writing to test rollback",
+        },
+      ],
+      (tx, h, p) ~> {
+        k = p.getString("key");
+        v = p.getInt("value");
+        tx.set(h.items, SKStore.SID(k), SKStore.IntFile(v));
+        if (p.getBool("failAfterWrite")) {
+          return Failure(Skapi.ServiceError::conflict("aborted after write"))
+        };
+        Success(
+          Skapi.OpResponse::created(
+            JSON.Object(
+              Map["key" => JSON.String(k), "stored" => JSON.IntNumber(v)],
+            ),
+            Some(`/items/${Skapi.percentEncodePathSegment(k)}`),
+          ),
+        )
+      },
+    ){httpMethod => "POST", httpPath => Some("/items"), defaultStatus => 201}
+    .mutation(
+      "pingOptional",
+      "Mutation with only optional parameters",
+      Array[
+        Skapi.ParamSpec{
+          name => "enabled",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(true)),
+          description => "Enabled toggle",
+        },
+        Skapi.ParamSpec{
+          name => "label",
+          kind => Skapi.PString(),
+          required => true,
+          defaultValue => Some(JSON.String("def")),
+          description => "Label with default",
+        },
+      ],
+      (_tx, _h, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "enabled" => JSON.Bool(p.getBool("enabled")),
+              "label" => JSON.String(p.getString("label")),
+            ],
+          ),
+        )
+      ,
+    )
+    .mutationResponse(
+      "deleteItem",
+      "Delete an item by path param and return 204 No Content",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.remove(h.items, SKStore.SID(p.getString("key")));
+        Success(Skapi.OpResponse::noContent())
+      },
+    ){
+      httpMethod => "DELETE",
+      httpPath => Some("/items/{key}"),
+      defaultStatus => 204,
+      requiredRoles => Array["admin"],
+    }
+    .query(
+      "getItem",
+      "Read the reactive doubled value for a key (by path param)",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+      ],
+      (ctx, h, p) ~> {
+        k = p.getString("key");
+        who = p.principal.map(pr -> pr.subject).default("anon");
+        h.doubled.unsafeMaybeGet(ctx, SKStore.SID(k)) match {
+        | None() ->
+          Failure(Skapi.ServiceError::notFound(`Item '${k}' not found`))
+        | Some(v) ->
+          Success(
+            JSON.Object(
+              Map[
+                "key" => JSON.String(k),
+                "doubled" => JSON.IntNumber(v.value),
+                "who" => JSON.String(who),
+              ],
+            ),
+          )
+        }
+      },
+    ){httpPath => Some("/items/{key}")}
+    .query(
+      "echoTags",
+      "Echo string array tags and optional note",
+      Array[
+        Skapi.ParamSpec{
+          name => "tags",
+          kind => Skapi.PStringArray(),
+          description => "Tag list",
+        },
+        Skapi.ParamSpec{
+          name => "note",
+          kind => Skapi.PString(),
+          description => "Optional note",
+        },
+      ],
+      (_ctx, _h, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "tags" => JSON.Array(
+                Vector::createFromItems(
+                  p.getStringArray("tags").map(s ->
+                    (JSON.String(s) : JSON.Value)
+                  ),
+                ),
+              ),
+              "note" => JSON.String(p.maybeGetString("note").default("none")),
+            ],
+          ),
+        )
+      ,
+    )
+    .query(
+      "boomQuery",
+      "Throws an internal exception",
+      Array[],
+      (_ctx, _h, _p) ~> {
+        invariant_violation("secret:/internal/path/boom")
+      },
+    )
+    .queryResponse(
+      "exportCsv",
+      "Export doubled items as text/csv",
+      Array[],
+      (ctx, h, _p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        lines = mutable Vector<String>["key,doubled"];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            lines.push(`${sid.value},${v.value}`)
+          )
+        };
+        Success(Skapi.OpResponse::raw(lines.toArray().join("\n"), "text/csv"))
+      },
+    ){httpPath => Some("/export.csv")}
+    .asyncMutation(
+      "reindex",
+      "Kick off an asynchronous reindex job returning 202 Accepted",
+      Array[
+        Skapi.ParamSpec{
+          name => "scope",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("all")),
+          description => "Reindex scope",
+        },
+      ],
+      (_tx, _h, _p, jobId) ~> Success(Skapi.OpResponse::accepted(jobId)),
+    ){requireAuth => true}
+    .stream(
+      "watchItems",
+      "Stream current doubled items (honoring Last-Event-ID cursor)",
+      Array[],
+      (ctx, h, p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        cursor = p.lastEventId;
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          if (cursor.isNone() || sid.value > cursor.fromSome()) {
+            h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+              out.push(
+                JSON.Object(
+                  Map[
+                    "key" => JSON.String(sid.value),
+                    "doubled" => JSON.IntNumber(v.value),
+                  ],
+                ),
+              )
+            )
+          }
+        };
+        Success(out.toArray())
+      },
+    )
+    .stream(
+      "watchPrefix",
+      "Stream items whose key starts with prefix",
+      Array[
+        Skapi.ParamSpec{
+          name => "prefix",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Key prefix",
+        },
+      ],
+      (ctx, h, p) ~> {
+        prefix = p.getString("prefix");
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          if (sid.value.startsWith(prefix)) {
+            h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+              out.push(
+                JSON.Object(
+                  Map[
+                    "key" => JSON.String(sid.value),
+                    "doubled" => JSON.IntNumber(v.value),
+                  ],
+                ),
+              )
+            )
+          }
+        };
+        Success(out.toArray())
+      },
+    );
+  b.build()
+}
+
+@test
+fun testSkapiRichHttpAuthSseAndAsyncJobs(): void {
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    // 1. Built-in GET /health + OpenAPI 3.1 (including path params & security).
+    health = rt.dispatchHttp("GET", "/health");
+    T.expectEq(health.status, 200);
+    T.expectTrue(health.body.contains(`"status": "ok"`));
+
+    specResp = rt.dispatchHttp("get", "/openapi.json");
+    T.expectEq(specResp.status, 200);
+    T.expectEq(specResp.contentType, "application/json");
+    specDoc = JSON.decode(specResp.body).expectObject();
+    T.expectEq(specDoc["openapi"].expectString(), "3.1.0");
+    T.expectTrue(specResp.body.contains(`"bearerAuth"`));
+    T.expectTrue(specResp.body.contains(`"security"`));
+    T.expectTrue(specResp.body.contains(`"/items/{key}"`));
+    T.expectTrue(specResp.body.contains(`"in": "path"`));
+
+    // Rollback atomicity.
+    aborted = rt.callJson(
+      "createItem",
+      `{"key":"rolled_back","value":99,"failAfterWrite":true}`,
+    );
+    T.expectTrue(aborted.isFailure());
+    T.expectEq(aborted.fromFailure().status, 409);
+    rbCheck = rt.callJson("getItem", `{"key":"rolled_back"}`);
+    T.expectTrue(rbCheck.isFailure());
+    T.expectEq(rbCheck.fromFailure().status, 404);
+
+    // 2. 201 Created + Location + 415 Unsupported Media Type + 405 Method Not Allowed.
+    badCt = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"a","value":21}`,
+      "text/plain",
+    );
+    T.expectEq(badCt.status, 415);
+
+    badMethod = rt.dispatchHttp("PATCH", "/items");
+    T.expectEq(badMethod.status, 405);
+    T.expectTrue(badMethod.headers.containsKey("Allow"));
+
+    created = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"a","value":21}`,
+    );
+    T.expectEq(created.status, 201);
+    T.expectEq(created.headers.maybeGet("Location"), Some("/items/a"));
+
+    // 3. Path param routing + Principal propagation + case-insensitive headers.
+    gotAnon = rt.dispatchHttp("GET", "/items/a");
+    T.expectEq(gotAnon.status, 200);
+    T.expectEq(gotAnon.body, `{"key": "a", "doubled": 42, "who": "anon"}`);
+
+    gotAuth = rt.dispatchHttp(
+      "GET",
+      "/items/a",
+      Map[],
+      "",
+      "application/json",
+      Map["aUtHoRiZaTiOn" => "Bearer user-token"],
+    );
+    T.expectEq(gotAuth.status, 200);
+    T.expectEq(gotAuth.body, `{"key": "a", "doubled": 42, "who": "bob"}`);
+
+    (code1, out1) = rt.runCliArgs(
+      Array["createItem", "--key", "b", "--value", "7"],
+    );
+    T.expectEq(code1, 0);
+    T.expectTrue(out1.contains(`"stored": 7`));
+
+    // 4. Custom Content-Type (text/csv) & SSE stream with Last-Event-ID cursor.
+    csvResp = rt.dispatchHttp("GET", "/export.csv");
+    T.expectEq(csvResp.status, 200);
+    T.expectEq(csvResp.contentType, "text/csv");
+    T.expectTrue(csvResp.body.contains("a,42"));
+
+    streamResumed = rt.dispatchHttp(
+      "GET",
+      "/stream/watchItems",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "a"],
+    );
+    T.expectEq(streamResumed.status, 200);
+    T.expectEq(streamResumed.contentType, "text/event-stream");
+    T.expectFalse(streamResumed.body.contains(`"key": "a"`));
+    T.expectTrue(streamResumed.body.contains(`"key": "b"`));
+
+    // 5. Auth (401 / 403) + 204 No Content via DELETE /items/{key}.
+    unauth = rt.dispatchHttp("DELETE", "/items/b");
+    T.expectEq(unauth.status, 401);
+    T.expectEq(unauth.headers.maybeGet("WWW-Authenticate"), Some("Bearer"));
+
+    forbid = rt.dispatchHttp(
+      "DELETE",
+      "/items/b",
+      Map[],
+      "",
+      "application/json",
+      Map["authorization" => "Bearer user-token"],
+    );
+    T.expectEq(forbid.status, 403);
+
+    delResp = rt.dispatchHttp(
+      "DELETE",
+      "/items/b",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(delResp.status, 204);
+    T.expectEq(delResp.body, "");
+    T.expectEq(delResp.contentType, "");
+    T.expectEq(rt.dispatchHttp("GET", "/items/b").status, 404);
+
+    // 405 Allow header on multi-method path /items/{key}.
+    r405Items = rt.dispatchHttp("POST", "/items/a");
+    T.expectEq(r405Items.status, 405);
+    allowItems = r405Items.headers.maybeGet("Allow").default("");
+    T.expectTrue(allowItems.contains("GET"));
+    T.expectTrue(allowItems.contains("DELETE"));
+
+    // 6. Async mutation -> Ksuid jobId, 202 Accepted, owner-protected GET /jobs/<id>.
+    acc = rt.dispatchHttp(
+      "POST",
+      "/mutation/reindex",
+      Map[],
+      `{"scope":"full"}`,
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(acc.status, 202);
+    loc = acc.headers.maybeGet("Location").fromSome();
+    T.expectTrue(loc.startsWith("/jobs/"));
+    jobId = loc.stripPrefix("/jobs/");
+    T.expectTrue(jobId.length() > 10);
+
+    T.expectEq(rt.dispatchHttp("GET", loc).status, 401);
+    T.expectEq(
+      rt.dispatchHttp(
+        "GET",
+        loc,
+        Map[],
+        "",
+        "application/json",
+        Map["Authorization" => "Bearer other-token"],
+      ).status,
+      403,
+    );
+    ownerResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(ownerResp.status, 200);
+    T.expectTrue(ownerResp.body.contains(`"owner": "bob"`));
+
+    T.expectTrue(
+      rt.completeJob(jobId, JSON.Object(Map["indexed" => JSON.IntNumber(12)])),
+    );
+    adminResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(adminResp.status, 200);
+    T.expectTrue(adminResp.body.contains(`"status": "done"`));
+    T.expectTrue(adminResp.body.contains(`"indexed": 12`))
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiHttpAsyncReviewEdgeCases(): void {
+  // 1. Builder validation edge cases: undeclared/partial/duplicate/array path
+  //    params, reserved operationId/routes, duplicate routes, auth without provider.
+  expectBuildFails = (setup: mutable Skapi.ServiceBuilder<Int> -> void) -> {
+    failed = false;
+    try {
+      b = Skapi.ServiceBuilder::create("bad", "1.0.0", "bad", _ ~> 0);
+      setup(b);
+      _ = b.build()
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed)
+  };
+
+  // Undeclared path parameter `{id}`.
+  expectBuildFails(b -> {
+    _ = b.query("getIt", "d", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpPath => Some("/items/{id}"),
+    }
+  });
+  // Partial path placeholder `/files/{id}.json`.
+  expectBuildFails(b -> {
+    _ = b.query(
+      "getFile",
+      "d",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    ){httpPath => Some("/files/{id}.json")}
+  });
+  // Duplicate path parameter `/a/{id}/{id}`.
+  expectBuildFails(b -> {
+    _ = b.query(
+      "dupSeg",
+      "d",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    ){httpPath => Some("/a/{id}/{id}")}
+  });
+  // Non-scalar (array) path parameter.
+  expectBuildFails(b -> {
+    _ = b.query(
+      "arrSeg",
+      "d",
+      Array[Skapi.ParamSpec{name => "tags", kind => Skapi.PStringArray()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    ){httpPath => Some("/tags/{tags}")}
+  });
+  // Built-in operationId collisions (`health`, `getJob`).
+  expectBuildFails(b -> {
+    _ = b.query("health", "d", Array[], (_, _, _) ~> Success(JSON.Null()))
+  });
+  expectBuildFails(b -> {
+    _ = b.query("getJob", "d", Array[], (_, _, _) ~> Success(JSON.Null()))
+  });
+  // Built-in route collisions (`GET /health`, `GET /jobs/{id}`).
+  expectBuildFails(b -> {
+    _ = b.query("myHealth", "d", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpPath => Some("/health"),
+    }
+  });
+  expectBuildFails(b -> {
+    _ = b.query(
+      "myJob",
+      "d",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    ){httpPath => Some("/jobs/{id}")}
+  });
+  // Duplicate normalized route `(method, path)`.
+  expectBuildFails(b -> {
+    _ = b
+      .query(
+        "byA",
+        "d",
+        Array[Skapi.ParamSpec{name => "a", kind => Skapi.PString()}],
+        (_, _, _) ~> Success(JSON.Null()),
+      ){httpPath => Some("/dup/{a}")}
+      .query(
+        "byB",
+        "d",
+        Array[Skapi.ParamSpec{name => "b", kind => Skapi.PString()}],
+        (_, _, _) ~> Success(JSON.Null()),
+      ){httpPath => Some("/dup/{b}")}
+  });
+  // Auth required without `withAuth`.
+  expectBuildFails(b -> {
+    _ = b.query("sec", "d", Array[], (_, _, _) ~> Success(JSON.Null())){
+      requireAuth => true,
+    }
+  });
+  expectBuildFails(b -> {
+    _ = b.query("secRole", "d", Array[], (_, _, _) ~> Success(JSON.Null())){
+      requiredRoles => Array["admin"],
+    }
+  });
+
+  // 2. Demo service restored regressions + OpenAPI structure + Ksuid + job terminals.
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    // OpenAPI structure: `/items/{key}` merges `get` & `delete`, and 204 omits `content`.
+    specDoc = JSON.decode(svc.openApiJson()).expectObject();
+    paths = specDoc["paths"].expectObject();
+    itemsPath = paths["/items/{key}"].expectObject();
+    T.expectTrue(itemsPath.value.containsKey("get"));
+    T.expectTrue(itemsPath.value.containsKey("delete"));
+    del204 = itemsPath["delete"]
+      .expectObject()
+      ["responses"].expectObject()
+      ["204"].expectObject();
+    T.expectFalse(del204.value.containsKey("content"));
+    T.expectEq(del204["description"].expectString(), "No Content");
+
+    // Successful `callJson` on mutation + percent-decoding on literal & path param.
+    okMut = rt.callJson("createItem", `{"key":"a b","value":11}`);
+    T.expectTrue(okMut.isSuccess());
+    T.expectTrue(okMut.fromSuccess().contains(`"stored": 11`));
+    gotEncoded = rt.dispatchHttp("GET", "/items/a%20b");
+    T.expectEq(gotEncoded.status, 200);
+    T.expectEq(gotEncoded.body, `{"key": "a b", "doubled": 22, "who": "anon"}`);
+
+    // Percent-decoded literal route segment (`echo%54ags` -> `echoTags`).
+    litDec = rt.dispatchHttp("GET", "/query/echo%54ags?note=ok");
+    T.expectEq(litDec.status, 200);
+    T.expectEq(litDec.body, `{"tags": [], "note": "ok"}`);
+
+    // Unknown route -> 404.
+    T.expectEq(rt.dispatchHttp("GET", "/unknown").status, 404);
+
+    // `template == actual` must NOT bypass `{key}` extraction when path is literally `/items/{key}`.
+    _ = rt.callJson("createItem", `{"key":"victim","value":99}`);
+    litBrace = rt.dispatchHttp("GET", "/items/{key}?key=victim");
+    T.expectEq(litBrace.status, 404);
+
+    // Full SSE stream without `Last-Event-ID`, plus empty `Last-Event-ID` falling back to `?since=`.
+    fullSse = rt.dispatchHttp("GET", "/stream/watchItems");
+    T.expectEq(fullSse.status, 200);
+    T.expectEq(fullSse.contentType, "text/event-stream");
+    T.expectTrue(fullSse.body.contains(`"key": "a b"`));
+    T.expectTrue(fullSse.body.contains(`"key": "victim"`));
+
+    emptyHdrSse = rt.dispatchHttp(
+      "GET",
+      "/stream/watchItems?since=a%20b",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => ""],
+    );
+    T.expectEq(emptyHdrSse.status, 200);
+    T.expectFalse(emptyHdrSse.body.contains(`"key": "a b"`));
+    T.expectTrue(emptyHdrSse.body.contains(`"key": "victim"`));
+
+    // Content-Type with space before `;` and `+json` subtype accepted (not 415).
+    spCt = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"ct1","value":3}`,
+      "application/json ; charset=utf-8",
+    );
+    T.expectEq(spCt.status, 201);
+    plusJson = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"ct2","value":4}`,
+      "application/merge-patch+json; charset=utf-8",
+    );
+    T.expectEq(plusJson.status, 201);
+
+    // Ksuid roundtrip validity, uniqueness, and monotonic timestamp ordering.
+    j1 = rt.dispatchHttp(
+      "POST",
+      "/mutation/reindex",
+      Map[],
+      `{}`,
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    j2 = rt.dispatchHttp(
+      "POST",
+      "/mutation/reindex",
+      Map[],
+      `{}`,
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(j1.status, 202);
+    T.expectEq(j2.status, 202);
+    id1 = j1.headers.maybeGet("Location").fromSome().stripPrefix("/jobs/");
+    id2 = j2.headers.maybeGet("Location").fromSome().stripPrefix("/jobs/");
+    T.expectTrue(id1.length() > 0 && id1.length() <= 27);
+    T.expectTrue(id2.length() > 0 && id2.length() <= 27);
+    T.expectTrue(id1 != id2);
+    k1 = Ksuid::fromString(id1);
+    k2 = Ksuid::fromString(id2);
+    T.expectEq(k1.toString(), id1);
+    T.expectEq(k2.toString(), id2);
+    T.expectTrue(k1.timestamp() <= k2.timestamp());
+
+    // Unknown job -> 404.
+    T.expectEq(
+      rt.dispatchHttp(
+        "GET",
+        "/jobs/nonexistent",
+        Map[],
+        "",
+        "application/json",
+        Map["Authorization" => "Bearer admin-token"],
+      ).status,
+      404,
+    );
+
+    // Terminal states `JobDone` and `JobFailed` cannot be overwritten.
+    T.expectTrue(rt.completeJob(id1, JSON.String("first")));
+    T.expectFalse(rt.completeJob(id1, JSON.String("second")));
+    T.expectFalse(rt.failJob(id1, Skapi.ServiceError::internal("late")));
+    T.expectEq(
+      rt.getJob(id1).fromSome().toJson()["result"].expectString(),
+      "first",
+    );
+
+    T.expectTrue(rt.failJob(id2, Skapi.ServiceError::conflict("failed")));
+    T.expectFalse(rt.completeJob(id2, JSON.String("late")));
+    T.expectFalse(rt.failJob(id2, Skapi.ServiceError::internal("again")));
+    T.expectEq(
+      rt.getJob(id2).fromSome().toJson()["status"].expectString(),
+      "failed",
+    )
+  } finally {
+    rt.close()
+  };
+
+  // 3. Dedicated edge-case service.
+  bEdge = Skapi.ServiceBuilder::create("edge-svc", "1.0.0", "Edge cases", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/edge/data/"),
+    )
+  );
+  _ = bEdge
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("x-api-key") match {
+      | Some("key-123") -> Success(Skapi.Principal("api-user", Array["user"]))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing API key"))
+      }
+    })
+    // Register parameterized route BEFORE static route to test precedence.
+    .query(
+      "getParam",
+      "Param route",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(`param:${p.getString("id")}`)),
+    ){httpPath => Some("/things/{id}")}
+    .query("getSpecial", "Static route", Array[], (_, _, _) ~>
+      Success(JSON.String("static:special"))
+    ){httpPath => Some("/things/special")}
+    .query("whoApiKey", "Optional API-key auth", Array[], (_, _, p) ~>
+      Success(JSON.String(p.principal.map(pr -> pr.subject).default("anon")))
+    )
+    .mutation(
+      "cancelJob",
+      "User subroute under /jobs/{id}/cancel",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(`cancelled:${p.getString("id")}`)),
+    ){httpPath => Some("/jobs/{id}/cancel")}
+    .mutation(
+      "empty204",
+      "Mutation with defaultStatus 204",
+      Array[],
+      (_, _, _) ~> Success(JSON.Object(Map["ignored" => JSON.Bool(true)])),
+    ){defaultStatus => 204}
+    .mutationResponse(
+      "badHeader",
+      "Injects CRLF Location",
+      Array[],
+      (_, _, _) ~>
+        Success(Skapi.OpResponse::created(JSON.Null(), Some("/ok\r\nX-Bad: 1")))
+      ,
+    )
+    .mutationResponse(
+      "badHeaderName",
+      "Injects non-tchar header name",
+      Array[],
+      (_, _, _) ~>
+        Success(Skapi.JsonResponse(JSON.Null(), 200, Map["X/Bad" => "ok"]))
+      ,
+    )
+    .mutationResponse(
+      "badHeaderCtrl",
+      "Injects DEL control char in header value",
+      Array[],
+      (_, _, _) ~>
+        Success(
+          Skapi.JsonResponse(
+            JSON.Null(),
+            200,
+            Map[
+              "X-Test" => `ok${String::fromChars(Array[Char::fromCode(127)])}`,
+            ],
+          ),
+        )
+      ,
+    )
+    .mutationResponse(
+      "noContentFraming",
+      "204 strips Content-Length and Transfer-Encoding",
+      Array[],
+      (_, _, _) ~>
+        Success(
+          Skapi.OpResponse::noContent(
+            Map[
+              "Content-Length" => "10",
+              "Transfer-Encoding" => "chunked",
+              "X-Keep" => "yes",
+            ],
+          ),
+        )
+      ,
+    )
+    .mutationResponse(
+      "notModified304",
+      "304 preserves Content-Length",
+      Array[],
+      (_, _, _) ~>
+        Success(
+          Skapi.JsonResponse(
+            JSON.Null(),
+            304,
+            Map["Content-Length" => "42", "ETag" => "\"v1\""],
+          ),
+        )
+      ,
+    )
+    .stream(
+      "echoLastEvent",
+      "Stream without explicit since parameter",
+      Array[],
+      (_, _, p) ~> Success(Array[JSON.String(p.lastEventId.default("none"))]),
+    )
+    .query(
+      "hasEdgeData",
+      "Check if key exists in /edge/data/",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (ctx, h, p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.dirName);
+        present = !dir.getArrayRaw(SKStore.SID(p.getString("id"))).isEmpty();
+        Success(JSON.Bool(present))
+      },
+    )
+    .asyncMutation(
+      "failingAsync",
+      "Writes then fails to test atomic job rollback",
+      Array[],
+      (tx, h, _, jobId) ~> {
+        tx.set(h, SKStore.SID(jobId), SKStore.IntFile(1));
+        Failure(Skapi.ServiceError::conflict(`aborted:${jobId}`))
+      },
+    );
+
+  edgeRt = bEdge.build().open{};
+  try {
+    // Static `/things/special` wins over earlier parameterized `/things/{id}`.
+    T.expectEq(
+      edgeRt.dispatchHttp("GET", "/things/special").body,
+      `"static:special"`,
+    );
+    T.expectEq(edgeRt.dispatchHttp("GET", "/things/42").body, `"param:42"`);
+
+    // API-key AuthProvider works on optional-auth route without Authorization header.
+    T.expectEq(
+      edgeRt.dispatchHttp(
+        "GET",
+        "/query/whoApiKey",
+        Map[],
+        "",
+        "application/json",
+        Map["X-API-Key" => "key-123"],
+      ).body,
+      `"api-user"`,
+    );
+
+    // User subroute `POST /jobs/{id}/cancel` is NOT hijacked by `/jobs/<id>`.
+    cancelResp = edgeRt.dispatchHttp("POST", "/jobs/abc/cancel");
+    T.expectEq(cancelResp.status, 200);
+    T.expectEq(cancelResp.body, `"cancelled:abc"`);
+
+    // `defaultStatus => 204` produces empty body and empty Content-Type.
+    r204 = edgeRt.dispatchHttp("POST", "/mutation/empty204");
+    T.expectEq(r204.status, 204);
+    T.expectEq(r204.body, "");
+    T.expectEq(r204.contentType, "");
+
+    // CRLF, non-tchar header names, and control chars in header values are rejected as 500.
+    rBadHdr = edgeRt.dispatchHttp("POST", "/mutation/badHeader");
+    T.expectEq(rBadHdr.status, 500);
+    T.expectFalse(rBadHdr.headers.containsKey("Location"));
+    T.expectTrue(rBadHdr.body.contains("Internal server error"));
+    T.expectEq(
+      edgeRt.dispatchHttp("POST", "/mutation/badHeaderName").status,
+      500,
+    );
+    T.expectEq(
+      edgeRt.dispatchHttp("POST", "/mutation/badHeaderCtrl").status,
+      500,
+    );
+
+    // 204 strips Content-Length and Transfer-Encoding, while 304 keeps Content-Length.
+    r204Frame = edgeRt.dispatchHttp("POST", "/mutation/noContentFraming");
+    T.expectEq(r204Frame.status, 204);
+    T.expectFalse(r204Frame.headers.containsKey("Content-Length"));
+    T.expectFalse(r204Frame.headers.containsKey("Transfer-Encoding"));
+    T.expectEq(r204Frame.headers.maybeGet("X-Keep"), Some("yes"));
+    r304Frame = edgeRt.dispatchHttp("POST", "/mutation/notModified304");
+    T.expectEq(r304Frame.status, 304);
+    T.expectEq(r304Frame.body, "");
+    T.expectEq(r304Frame.headers.maybeGet("Content-Length"), Some("42"));
+    T.expectEq(r304Frame.headers.maybeGet("ETag"), Some("\"v1\""));
+
+    // StreamOp filters `since` even when both `Last-Event-ID` and `?since=` are sent.
+    rStreamBoth = edgeRt.dispatchHttp(
+      "GET",
+      "/stream/echoLastEvent?since=abc",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "ev-hdr"],
+    );
+    T.expectEq(rStreamBoth.status, 200);
+    T.expectTrue(rStreamBoth.body.contains(`data: "ev-hdr"`));
+    rStreamEmptySince = edgeRt.dispatchHttp(
+      "GET",
+      "/stream/echoLastEvent?since=",
+    );
+    T.expectEq(rStreamEmptySince.status, 200);
+    T.expectTrue(rStreamEmptySince.body.contains(`data: "none"`));
+
+    // AsyncMutation returning Failure rolls back both `/skapi/jobs/<id>` and app writes.
+    rFailAsync = edgeRt.dispatchHttp("POST", "/mutation/failingAsync");
+    T.expectEq(rFailAsync.status, 409);
+    abortedMsg = JSON.decode(rFailAsync.body)
+      .expectObject()
+      ["error"].expectObject()
+      ["message"].expectString();
+    T.expectTrue(abortedMsg.startsWith("aborted:"), abortedMsg);
+    abortedJobId = abortedMsg.stripPrefix("aborted:");
+    T.expectTrue(edgeRt.getJob(abortedJobId).isNone());
+    rHasData = edgeRt.dispatchHttp(
+      "GET",
+      `/query/hasEdgeData?id=${abortedJobId}`,
+    );
+    T.expectEq(rHasData.status, 200);
+    T.expectEq(rHasData.body, "false")
+  } finally {
+    edgeRt.close()
+  };
+
+  // Reserved built-in routes are rejected for ALL HTTP methods and single-segment `/jobs/<seg>`.
+  expectBuildFails(b -> {
+    _ = b.mutation(
+      "postJob",
+      "collides with /jobs/<seg>",
+      Array[Skapi.ParamSpec{name => "id", kind => Skapi.PString()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    ){httpMethod => "POST", httpPath => Some("/jobs/{id}")}
+  });
+  expectBuildFails(b -> {
+    _ = b.query("latestJob", "collides with /jobs/<seg>", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){httpPath => Some("/jobs/latest")}
+  });
+  expectBuildFails(b -> {
+    _ = b.mutation("postHealth", "collides with /health", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){httpMethod => "POST", httpPath => Some("/health")}
+  });
+
+  // `POST /items` percent-encodes spaces in the Location header.
+  demoRt = buildWave8DemoService().open{};
+  try {
+    rLoc = demoRt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"a b","value":7}`,
+    );
+    T.expectEq(rLoc.status, 201);
+    T.expectEq(rLoc.headers.maybeGet("Location"), Some("/items/a%20b"))
+  } finally {
+    demoRt.close()
+  };
+
+  // Fail-closed `GET /jobs/<id>`: job created with an owner via FFI `callResponse`
+  // on a service with NO `authProvider` must return 401 (never 200 anonymously).
+  bNoAuth = Skapi.ServiceBuilder::create("noauth", "1.0.0", "noauth", _ ~> 0);
+  _ = bNoAuth.asyncMutation("bg", "bg job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  noAuthRt = bNoAuth.build().open{};
+  try {
+    ffiResp = noAuthRt
+      .callResponse(
+        "bg",
+        Skapi.Params::empty().withContext(
+          Some(Skapi.Principal("alice")),
+          None(),
+        ),
+      )
+      .fromSuccess();
+    ownedJobId = ffiResp
+      .toHttpResponse()
+      .headers.maybeGet("Location")
+      .fromSome()
+      .stripPrefix("/jobs/");
+    anonJobResp = noAuthRt.dispatchHttp("GET", `/jobs/${ownedJobId}`);
+    T.expectEq(anonJobResp.status, 401);
+    T.expectEq(anonJobResp.headers.maybeGet("WWW-Authenticate"), Some("Bearer"))
+  } finally {
+    noAuthRt.close()
   }
 }
 
