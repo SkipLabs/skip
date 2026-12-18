@@ -973,7 +973,7 @@ fun replayDiff<S: frozen>(
 
         | Some(
           DiffParsingState(tableDiffs, currentDiff),
-        ) if (String.getByte(line, 0) == 94) -> // startsWith("^")
+        ) if (line != "" && String.getByte(line, 0) == 94) -> // startsWith("^")
           (table, snapshot) = parseHeader(context, line);
           schema = schemas.maybeGet(table.name.toString());
           currentDiff.!lineEnd = lineIdx;
@@ -987,7 +987,7 @@ fun replayDiff<S: frozen>(
 
         | Some(
           DiffParsingState(tableDiffs, currentDiff),
-        ) if (String.getByte(line, 0) == 58) -> // startsWith(":")
+        ) if (line != "" && String.getByte(line, 0) == 58) -> // startsWith(":")
           currentDiff.!lineEnd = lineIdx + 1;
           tableDiffs.push(currentDiff);
           checkpoint = parseCheckpoint(line);

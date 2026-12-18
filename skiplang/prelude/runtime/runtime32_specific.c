@@ -127,17 +127,27 @@ unsigned char* decr_heap_end(size_t size) {
 }
 
 #ifdef __wasm__
+static inline uintptr_t sk32_wasm_pages_limit(size_t pages) {
+  if (pages >= 65536U) return UINTPTR_MAX;
+  return (uintptr_t)pages * 65536U;
+}
+
+static inline size_t sk32_wasm_bytes_to_pages(uintptr_t bytes) {
+  if (bytes == 0) return 0;
+  return (size_t)(((bytes - 1U) / 65536U) + 1U);
+}
+
 void SKIP_reanchor_heap_end() {
   size_t cur_pages = __builtin_wasm_memory_size(0);
-  uintptr_t wasm_end = (uintptr_t)cur_pages * 65536U;
+  uintptr_t wasm_end = sk32_wasm_pages_limit(cur_pages);
   if ((uintptr_t)bump_pointer > wasm_end) {
     uintptr_t need_bytes = (uintptr_t)bump_pointer - wasm_end;
-    size_t need_pages = (size_t)((need_bytes + 65535U) / 65536U);
+    size_t need_pages = sk32_wasm_bytes_to_pages(need_bytes);
     if (cur_pages >= 65535U || need_pages > 65535U - cur_pages ||
         __builtin_wasm_memory_grow(0, need_pages) == (size_t)-1) {
       SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
     }
-    wasm_end = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+    wasm_end = sk32_wasm_pages_limit(__builtin_wasm_memory_size(0));
   }
   real_heap_end = (unsigned char*)wasm_end;
   heap_end = real_heap_end;
@@ -153,7 +163,7 @@ void SKIP_skstore_init(uint32_t size) {
   // `size` hint passed by the host.
   (void)size;
   real_heap_end =
-      (unsigned char*)((uintptr_t)__builtin_wasm_memory_size(0) * 65536U);
+      (unsigned char*)sk32_wasm_pages_limit(__builtin_wasm_memory_size(0));
   heap_end = real_heap_end;
   sk_memory_set_grow_hook(sk32_on_memory_grow);
 #else

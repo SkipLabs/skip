@@ -779,6 +779,29 @@ int check_wasm_segments_and_dedup(void) {
     if ((uintptr_t)heap_end != (uintptr_t)pages_after * 65536U) return 70;
     sk_free_size(grown, req);
     heap_end = (unsigned char*)((uintptr_t)pages_after * 65536U);
+
+    // 15. Overflow-free page ceiling near UINTPTR_MAX: previously
+    //     ((diff + 65535U) / 65536U) wrapped to 0 for diff > 0xFFFF0000U.
+    if (sk32_bytes_to_wasm_pages(0) != 0) return 71;
+    if (sk32_bytes_to_wasm_pages(1) != 1) return 72;
+    if (sk32_bytes_to_wasm_pages(65536U) != 1) return 73;
+    if (sk32_bytes_to_wasm_pages(65537U) != 2) return 74;
+    if (sk32_bytes_to_wasm_pages(0xFFFF0000U) != 65535U) return 75;
+    if (sk32_bytes_to_wasm_pages(0xFFFF0001U) != 65536U) return 76;
+    if (sk32_bytes_to_wasm_pages(UINTPTR_MAX) != 65536U) return 77;
+    // Also verify sk32_try_wasm_grow refuses requests whose diff exceeds
+    // 0xFFFF0000U without wrapping need_pages to 0 and growing.
+    uintptr_t cur_end = sk32_limit_from_pages(pages_after);
+    if (cur_end <= 65535U) return 78;
+    // aligned = 0, bytes = UINTPTR_MAX => needed_end - cur_end can exceed
+    // 0xFFFF0000U when cur_end <= 0xFFFEU, or test aligned = 65536U with
+    // bytes = UINTPTR_MAX - 65536U (needed_end = UINTPTR_MAX -> exceeds
+    // SK32_WASM_MAX_PAGES cleanly without wrapping).
+    if (sk32_try_wasm_grow(65536U, (size_t)(UINTPTR_MAX - 65536U), cur_end) !=
+        0) {
+      return 79;
+    }
+    if (__builtin_wasm_memory_size(0) != pages_after) return 80;
   }
 
   if (total_size != baseline_total_size) return 36;
