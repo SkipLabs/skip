@@ -279,6 +279,14 @@ class ServiceError(
     ServiceError(400, "bad_request", message)
   }
 
+  static fun unauthorized(message: String): ServiceError {
+    ServiceError(401, "unauthorized", message)
+  }
+
+  static fun forbidden(message: String): ServiceError {
+    ServiceError(403, "forbidden", message)
+  }
+
   static fun notFound(message: String): ServiceError {
     ServiceError(404, "not_found", message)
   }
@@ -297,6 +305,10 @@ class ServiceError(
 
   static fun uriTooLong(message: String): ServiceError {
     ServiceError(414, "uri_too_long", message)
+  }
+
+  static fun unsupportedMediaType(message: String): ServiceError {
+    ServiceError(415, "unsupported_media_type", message)
   }
 
   static fun internal(message: String): ServiceError {
@@ -329,6 +341,264 @@ class ServiceError(
     } else {
       this
     }
+  }
+}
+
+private fun isBodylessStatus(status: Int): Bool {
+  status == 204 || status == 304 || (status >= 100 && status < 200)
+}
+
+private fun isHeaderTokenChar(c: Char): Bool {
+  code = c.code();
+  (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    c == '!' ||
+    c == '#' ||
+    c == '$' ||
+    c == '%' ||
+    c == '&' ||
+    c == '\'' ||
+    c == '*' ||
+    c == '+' ||
+    c == '-' ||
+    c == '.' ||
+    c == '^' ||
+    c == '_' ||
+    c == '`' ||
+    c == '|' ||
+    c == '~'
+}
+
+private fun validateHeaderName(name: String): void {
+  invariant(!name.isEmpty(), "HTTP header name cannot be empty");
+  for (c in name.chars()) {
+    invariant(
+      isHeaderTokenChar(c),
+      `Invalid character in HTTP header name '${name}'`,
+    )
+  }
+}
+
+private fun validateHeaderValue(name: String, value: String): void {
+  for (c in value.chars()) {
+    code = c.code();
+    invariant(
+      (code >= 32 && code != 127) || code == 9,
+      `Invalid control character in HTTP header '${name}'`,
+    )
+  }
+}
+
+private fun cleanResponseHeaders(
+  headers: Map<String, String>,
+  defaultContentType: String,
+  status: Int,
+): (String, Map<String, String>) {
+  bodyless = isBodylessStatus(status);
+  stripFraming = status == 204 || (status >= 100 && status < 200);
+  byLower = mutable Map<String, (String, String)>[];
+  for (k => v in headers) {
+    validateHeaderName(k);
+    validateHeaderValue(k, v);
+    byLower.set(k.lowercase(), (k, v))
+  };
+  effectiveCt = if (bodyless) {
+    ""
+  } else {
+    byLower.maybeGet("content-type") match {
+    | Some((_, ctVal)) -> ctVal
+    | None() ->
+      if (!defaultContentType.isEmpty()) {
+        validateHeaderValue("Content-Type", defaultContentType)
+      };
+      defaultContentType
+    }
+  };
+  out = mutable Map<String, String>[];
+  for (lower => kv in byLower) {
+    if (lower == "content-type") continue;
+    if (
+      stripFraming &&
+      (lower == "content-length" || lower == "transfer-encoding")
+    ) {
+      continue
+    };
+    out.set(kv.i0, kv.i1)
+  };
+  (effectiveCt, out.chill())
+}
+
+private fun isUnreservedUriByte(b: Int): Bool {
+  (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 ||
+    b == 46 ||
+    b == 95 ||
+    b == 126
+}
+
+private fun hexDigitUpper(n: Int): Char {
+  if (n < 10) Char::fromCode(48 + n) else Char::fromCode(55 + n)
+}
+
+fun percentEncodePathSegment(s: String): String {
+  out = mutable Vector<Char>[];
+  for (b in s.utf8()) {
+    bi = b.toInt();
+    if (isUnreservedUriByte(bi)) {
+      out.push(Char::fromCode(bi))
+    } else {
+      out.push('%');
+      out.push(hexDigitUpper(bi.ushr(4)));
+      out.push(hexDigitUpper(bi.and(15)))
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+base class OpResponse {
+  children =
+  | JsonResponse(
+    body: JSON.Value,
+    status: Int = 200,
+    headers: Map<String, String> = Map[],
+  )
+  | RawResponse(
+    body: String,
+    contentType: String,
+    status: Int = 200,
+    headers: Map<String, String> = Map[],
+  )
+  | NoContentResponse(headers: Map<String, String> = Map[])
+
+  static fun ok(
+    body: JSON.Value,
+    headers: Map<String, String> = Map[],
+  ): OpResponse {
+    JsonResponse(body, 200, headers)
+  }
+
+  static fun created(body: JSON.Value, location: ?String = None()): OpResponse {
+    headers = location match {
+    | Some(loc) -> Map["Location" => loc]
+    | None() -> Map[]
+    };
+    JsonResponse(body, 201, headers)
+  }
+
+  static fun accepted(jobId: String, statusUrl: ?String = None()): OpResponse {
+    url = statusUrl.default(`/jobs/${percentEncodePathSegment(jobId)}`);
+    JsonResponse(
+      JSON.Object(
+        Map[
+          "jobId" => JSON.String(jobId),
+          "status" => JSON.String("pending"),
+          "statusUrl" => JSON.String(url),
+        ],
+      ),
+      202,
+      Map["Location" => url],
+    )
+  }
+
+  static fun noContent(headers: Map<String, String> = Map[]): OpResponse {
+    NoContentResponse(headers)
+  }
+
+  static fun raw(
+    body: String,
+    contentType: String,
+    status: Int = 200,
+    headers: Map<String, String> = Map[],
+  ): OpResponse {
+    RawResponse(body, contentType, status, headers)
+  }
+
+  fun toHttpResponse(): HttpResponse {
+    this match {
+    | JsonResponse(body, status, headers) ->
+      bodyless = isBodylessStatus(status);
+      (ct, cleanHdrs) = cleanResponseHeaders(
+        headers,
+        "application/json",
+        status,
+      );
+      HttpResponse(status, ct, if (bodyless) "" else body.encode(), cleanHdrs)
+    | RawResponse(body, contentType, status, headers) ->
+      bodyless = isBodylessStatus(status);
+      (ct, cleanHdrs) = cleanResponseHeaders(headers, contentType, status);
+      HttpResponse(status, ct, if (bodyless) "" else body, cleanHdrs)
+    | NoContentResponse(headers) ->
+      (_, cleanHdrs) = cleanResponseHeaders(headers, "", 204);
+      HttpResponse(204, "", "", cleanHdrs)
+    }
+  }
+
+  fun encodeText(): String {
+    this match {
+    | JsonResponse(body, _, _) -> body.encode()
+    | RawResponse(body, _, _, _) -> body
+    | NoContentResponse _ -> ""
+    }
+  }
+}
+
+private fun validateOpResponse(
+  resp: OpResponse,
+): Result<OpResponse, ServiceError> {
+  resp match {
+  | JsonResponse(body, _, _) -> validateFiniteJson(body).map(_ -> resp)
+  | RawResponse _
+  | NoContentResponse _ ->
+    Success(resp)
+  }
+}
+
+base class JobStatus {
+  children =
+  | JobPending()
+  | JobRunning()
+  | JobDone(result: JSON.Value)
+  | JobFailed(status: Int, code: String, message: String)
+
+  fun statusName(): String
+  | JobPending() -> "pending"
+  | JobRunning() -> "running"
+  | JobDone _ -> "done"
+  | JobFailed _ -> "failed"
+}
+
+class JobRecord(
+  jobId: String,
+  operation: String,
+  status: JobStatus,
+  owner: ?String = None(),
+) extends SKStore.File {
+  fun toJson(): JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      "jobId" => JSON.String(this.jobId),
+      "operation" => JSON.String(this.operation),
+      "status" => JSON.String(this.status.statusName()),
+    ];
+    this.owner.each(o -> fields.set("owner", JSON.String(o)));
+    this.status match {
+    | JobDone(res) -> fields.set("result", res)
+    | JobFailed(status, code, msg) ->
+      fields.set(
+        "error",
+        JSON.Object(
+          Map[
+            "status" => JSON.IntNumber(status),
+            "code" => JSON.String(code),
+            "message" => JSON.String(msg),
+          ],
+        ),
+      )
+    | _ -> void
+    };
+    JSON.Object(fields.chill())
   }
 }
 
@@ -498,9 +768,20 @@ class ParamSpec{
   }
 }
 
-class Params(values: Map<String, JSON.Value>) {
+class Params(
+  values: Map<String, JSON.Value>,
+  principal: ?Principal = None(),
+  lastEventId: ?String = None(),
+) {
   static fun empty(): Params {
     Params(Map[])
+  }
+
+  fun withContext(
+    principal: ?Principal = None(),
+    lastEventId: ?String = None(),
+  ): Params {
+    Params(this.values, principal, lastEventId)
   }
 
   fun maybeGetString(name: String): ?String {
@@ -838,9 +1119,10 @@ class Params(values: Map<String, JSON.Value>) {
     static::fromMultiQueryStrings(specs, multi.chill()){strict}
   }
 
-  static fun fromJsonString(
+  static fun fromJsonWithPathParams(
     specs: Array<ParamSpec>,
     jsonStr: String,
+    pathParams: Map<String, String>,
   ){
     strict: Bool = false,
     maxBodyBytes: ?Int = None(),
@@ -855,23 +1137,90 @@ class Params(values: Map<String, JSON.Value>) {
     | _ -> void
     };
     trimmed = jsonStr.trim();
-    if (trimmed.isEmpty()) {
-      return static::validate(specs, Map[]){strict}
+    rawMap = if (trimmed.isEmpty()) {
+      mutable Map<String, JSON.Value>[]
+    } else {
+      decoded = try {
+        Success(JSON.decode(trimmed))
+      } catch {
+      | exn ->
+        Failure(ServiceError::badRequest(`Invalid JSON: ${exn.getMessage()}`))
+      };
+      decoded match {
+      | Failure(err) -> return Failure(err)
+      | Success(JSON.Object(map)) ->
+        m = mutable Map<String, JSON.Value>[];
+        for (k => v in map) m.set(k, v);
+        m
+      | Success(_) ->
+        return Failure(
+          ServiceError::badRequest("Request payload must be a JSON object"),
+        )
+      }
     };
-    decoded = try {
-      Success(JSON.decode(trimmed))
-    } catch {
-    | exn ->
-      Failure(ServiceError::badRequest(`Invalid JSON: ${exn.getMessage()}`))
+    if (!pathParams.isEmpty()) {
+      for (spec in specs) {
+        pathParams.maybeGet(spec.name) match {
+        | None() -> void
+        | Some(s) ->
+          spec.kind match {
+          | PString() -> rawMap.set(spec.name, JSON.String(s))
+          | PInt() ->
+            s.toIntOption() match {
+            | Some(n) -> rawMap.set(spec.name, JSON.IntNumber(n))
+            | None() ->
+              return Failure(
+                ServiceError::badRequest(
+                  `Parameter '${spec.name}' must be an integer`,
+                ),
+              )
+            }
+          | PBool() ->
+            if (s == "true" || s == "1") {
+              rawMap.set(spec.name, JSON.Bool(true))
+            } else if (s == "false" || s == "0") {
+              rawMap.set(spec.name, JSON.Bool(false))
+            } else {
+              return Failure(
+                ServiceError::badRequest(
+                  `Parameter '${spec.name}' must be a boolean`,
+                ),
+              )
+            }
+          | PStringArray() ->
+            rawMap.set(
+              spec.name,
+              JSON.Array(Vector[(JSON.String(s) : JSON.Value)]),
+            )
+          }
+        }
+      }
     };
-    decoded match {
-    | Failure(err) -> Failure(err)
-    | Success(JSON.Object(map)) -> static::validate(specs, map){strict}
-    | Success(_) ->
-      Failure(ServiceError::badRequest("Request payload must be a JSON object"))
-    }
+    static::validate(specs, rawMap.chill()){strict}
+  }
+
+  static fun fromJsonString(
+    specs: Array<ParamSpec>,
+    jsonStr: String,
+  ){
+    strict: Bool = false,
+    maxBodyBytes: ?Int = None(),
+  }: Result<Params, ServiceError> {
+    static::fromJsonWithPathParams(specs, jsonStr, Map[]){strict, maxBodyBytes}
   }
 }
+
+class Principal(
+  subject: String,
+  roles: Array<String> = Array[],
+  claims: Map<String, String> = Map[],
+) {
+  fun hasRole(role: String): Bool {
+    this.roles.contains(role)
+  }
+}
+
+type AuthProvider = (Map<String, String>) ~> Result<Principal, ServiceError>;
 
 class ReactiveStreamSpec<Handles: frozen>{
   watchDirs: (Handles, Params) ~> Array<SKStore.DirName>,
@@ -1136,17 +1485,28 @@ base class Operation<Handles: frozen>{
   name: String,
   description: String,
   params: Array<ParamSpec>,
+  httpMethod: String,
+  httpPath: String,
+  defaultStatus: Int,
+  requireAuth: Bool = false,
+  requiredRoles: Array<String> = Array[],
 } {
   children =
   | QueryOp{
     handler: (readonly SKStore.Context, Handles, Params) ~> Result<
-      JSON.Value,
+      OpResponse,
       ServiceError,
     >,
   }
   | MutationOp{
     handler: (mutable SKStore.TxContext, Handles, Params) ~> Result<
-      JSON.Value,
+      OpResponse,
+      ServiceError,
+    >,
+  }
+  | AsyncMutationOp{
+    handler: (mutable SKStore.TxContext, Handles, Params, String) ~> Result<
+      OpResponse,
       ServiceError,
     >,
   }
@@ -1166,6 +1526,11 @@ class HttpResponse(
   headers: Map<String, String> = Map[],
 )
 
+private class RuntimeHandles<Handles: frozen>(
+  jobs: SKStore.EHandle<SKStore.SID, JobRecord>,
+  app: Handles,
+)
+
 mutable class ServiceBuilder<Handles: frozen> private (
   name: String,
   version: String,
@@ -1174,6 +1539,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
   private ops: mutable Vector<Operation<Handles>>,
   private mutable strictParamsEnabled: Bool = false,
   private mutable requestLimits: RequestLimits = RequestLimits::unlimited(),
+  private mutable authProvider: ?AuthProvider = None(),
 ) {
   static fun create(
     name: String,
@@ -1192,6 +1558,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
       mutable Vector[],
       strictParams,
       limits,
+      None(),
     )
   }
 
@@ -1205,6 +1572,11 @@ mutable class ServiceBuilder<Handles: frozen> private (
     this
   }
 
+  mutable fun withAuth(provider: AuthProvider): mutable this {
+    this.!authProvider = Some(provider);
+    this
+  }
+
   mutable fun query(
     name: String,
     description: String,
@@ -1213,8 +1585,45 @@ mutable class ServiceBuilder<Handles: frozen> private (
       JSON.Value,
       ServiceError,
     >,
-  ): mutable this {
-    this.ops.push(QueryOp{name, description, params, handler});
+  ){
+    httpMethod: String = "GET",
+    httpPath: ?String = None(),
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.queryResponse(name, description, params, (ctx, h, p) ~>
+      handler(ctx, h, p).map(v -> OpResponse::ok(v))
+    ){httpMethod, httpPath, requireAuth, requiredRoles}
+  }
+
+  mutable fun queryResponse(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    handler: (readonly SKStore.Context, Handles, Params) ~> Result<
+      OpResponse,
+      ServiceError,
+    >,
+  ){
+    httpMethod: String = "GET",
+    httpPath: ?String = None(),
+    defaultStatus: Int = 200,
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.ops.push(
+      QueryOp{
+        name,
+        description,
+        params,
+        httpMethod => httpMethod.uppercase(),
+        httpPath => httpPath.default(`/query/${name}`),
+        defaultStatus,
+        requireAuth,
+        requiredRoles,
+        handler,
+      },
+    );
     this
   }
 
@@ -1226,8 +1635,78 @@ mutable class ServiceBuilder<Handles: frozen> private (
       JSON.Value,
       ServiceError,
     >,
-  ): mutable this {
-    this.ops.push(MutationOp{name, description, params, handler});
+  ){
+    httpMethod: String = "POST",
+    httpPath: ?String = None(),
+    defaultStatus: Int = 200,
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.mutationResponse(name, description, params, (tx, h, p) ~>
+      handler(tx, h, p).map(v -> JsonResponse(v, defaultStatus))
+    ){httpMethod, httpPath, defaultStatus, requireAuth, requiredRoles}
+  }
+
+  mutable fun mutationResponse(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    handler: (mutable SKStore.TxContext, Handles, Params) ~> Result<
+      OpResponse,
+      ServiceError,
+    >,
+  ){
+    httpMethod: String = "POST",
+    httpPath: ?String = None(),
+    defaultStatus: Int = 200,
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.ops.push(
+      MutationOp{
+        name,
+        description,
+        params,
+        httpMethod => httpMethod.uppercase(),
+        httpPath => httpPath.default(`/mutation/${name}`),
+        defaultStatus,
+        requireAuth,
+        requiredRoles,
+        handler,
+      },
+    );
+    this
+  }
+
+  // Register an asynchronous mutation that records a pending job in
+  // `/skapi/jobs/<jobId>` and returns `202 Accepted` with `Location: /jobs/<id>`.
+  mutable fun asyncMutation(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    handler: (mutable SKStore.TxContext, Handles, Params, String) ~> Result<
+      OpResponse,
+      ServiceError,
+    >,
+  ){
+    httpMethod: String = "POST",
+    httpPath: ?String = None(),
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.ops.push(
+      AsyncMutationOp{
+        name,
+        description,
+        params,
+        httpMethod => httpMethod.uppercase(),
+        httpPath => httpPath.default(`/mutation/${name}`),
+        defaultStatus => 202,
+        requireAuth,
+        requiredRoles,
+        handler,
+      },
+    );
     this
   }
 
@@ -1239,8 +1718,24 @@ mutable class ServiceBuilder<Handles: frozen> private (
       Array<JSON.Value>,
       ServiceError,
     >,
-  ): mutable this {
-    this.ops.push(StreamOp{name, description, params, handler});
+  ){
+    httpPath: ?String = None(),
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
+    this.ops.push(
+      StreamOp{
+        name,
+        description,
+        params,
+        httpMethod => "GET",
+        httpPath => httpPath.default(`/stream/${name}`),
+        defaultStatus => 200,
+        requireAuth,
+        requiredRoles,
+        handler,
+      },
+    );
     this
   }
 
@@ -1257,12 +1752,21 @@ mutable class ServiceBuilder<Handles: frozen> private (
       Array<JSON.Value>,
       ServiceError,
     >,
-  ): mutable this {
+  ){
+    httpPath: ?String = None(),
+    requireAuth: Bool = false,
+    requiredRoles: Array<String> = Array[],
+  }: mutable this {
     this.ops.push(
       StreamOp{
         name,
         description,
         params,
+        httpMethod => "GET",
+        httpPath => httpPath.default(`/stream/${name}`),
+        defaultStatus => 200,
+        requireAuth,
+        requiredRoles,
         handler => snapshot,
         reactive => Some(ReactiveStreamSpec{watchDirs, delta}),
       },
@@ -1273,7 +1777,21 @@ mutable class ServiceBuilder<Handles: frozen> private (
   readonly fun build(): ReactiveService<Handles> {
     this.requestLimits.validate();
     byName = mutable Map<String, Operation<Handles>>[];
-    ordered = this.ops.toArray();
+    routeSeen = mutable UnorderedSet<String>[];
+    ordered = this.ops.toArray().map(rawOp -> {
+      normAuth = rawOp.requireAuth || !rawOp.requiredRoles.isEmpty();
+      normMethod = rawOp.httpMethod.uppercase();
+      rawOp match {
+      | o @ QueryOp _ ->
+        o with {requireAuth => normAuth, httpMethod => normMethod}
+      | o @ MutationOp _ ->
+        o with {requireAuth => normAuth, httpMethod => normMethod}
+      | o @ AsyncMutationOp _ ->
+        o with {requireAuth => normAuth, httpMethod => normMethod}
+      | o @ StreamOp _ ->
+        o with {requireAuth => normAuth, httpMethod => normMethod}
+      }
+    });
     for (op in ordered) {
       invariant(
         isValidIdentifier(op.name),
@@ -1282,9 +1800,28 @@ mutable class ServiceBuilder<Handles: frozen> private (
         }' (must match [A-Za-z0-9_][A-Za-z0-9._-]*)`,
       );
       invariant(
+        op.name != "health" && op.name != "getJob",
+        `Skapi operation name '${
+          op.name
+        }' collides with a built-in OpenAPI operationId`,
+      );
+      invariant(
         !byName.containsKey(op.name),
         `Duplicate Skapi operation '${op.name}'`,
       );
+      invariant(
+        !op.requireAuth || this.authProvider.isSome(),
+        `Skapi operation '${
+          op.name
+        }' requires authentication/roles but no AuthProvider was configured via withAuth()`,
+      );
+      invariant(
+        op.httpPath.startsWith("/"),
+        `Skapi operation '${op.name}' httpPath '${
+          op.httpPath
+        }' must start with '/'`,
+      );
+      paramSpecsByName = mutable Map<String, ParamSpec>[];
       paramSeen = mutable UnorderedSet<String>[];
       cliFlagSeen = mutable UnorderedSet<String>[];
       for (p in op.params) {
@@ -1332,8 +1869,70 @@ mutable class ServiceBuilder<Handles: frozen> private (
               op.name
             }' (expected ${p.kind})`,
           )
-        )
+        );
+        paramSpecsByName.set(p.name, p)
       };
+      // Validate path template placeholders & detect route collisions.
+      pathParamSeen = mutable UnorderedSet<String>[];
+      normSegs = mutable Vector<String>[];
+      for (seg in op.httpPath.split("/")) {
+        hasOpen = seg.contains("{");
+        hasClose = seg.contains("}");
+        if (hasOpen || hasClose) {
+          invariant(
+            seg.startsWith("{") && seg.endsWith("}") && seg.length() > 2,
+            `Invalid path placeholder '${seg}' in operation '${
+              op.name
+            }' (must occupy a full segment '{name}')`,
+          );
+          pname = seg.stripPrefix("{").stripSuffix("}");
+          invariant(
+            !pname.contains("{") &&
+              !pname.contains("}") &&
+              isValidIdentifier(pname),
+            `Invalid path parameter name '${pname}' in operation '${op.name}'`,
+          );
+          invariant(
+            pathParamSeen.maybeInsert(pname),
+            `Duplicate path parameter '{${pname}}' in operation '${op.name}'`,
+          );
+          spec = paramSpecsByName.maybeGet(pname) match {
+          | Some(s) -> s
+          | None() ->
+            invariant_violation(
+              `Path parameter '{${pname}}' in operation '${
+                op.name
+              }' is not declared in params`,
+            )
+          };
+          invariant(
+            !(spec.kind is PStringArray()),
+            `Path parameter '{${pname}}' in operation '${
+              op.name
+            }' must be scalar (got array)`,
+          );
+          normSegs.push("{}")
+        } else {
+          normSegs.push(seg)
+        }
+      };
+      normArr = normSegs.toArray();
+      normPath = normArr.join("/");
+      isReserved =
+        normPath == "/health" ||
+        normPath == "/openapi.json" ||
+        (normArr.size() == 3 && normArr[1] == "jobs");
+      routeKey = `${op.httpMethod} ${normPath}`;
+      invariant(
+        !isReserved,
+        `Skapi route '${routeKey}' in operation '${
+          op.name
+        }' collides with a built-in route`,
+      );
+      invariant(
+        routeSeen.maybeInsert(routeKey),
+        `Duplicate Skapi route '${routeKey}' in operation '${op.name}'`,
+      );
       byName.set(op.name, op)
     };
     ReactiveService(
@@ -1343,6 +1942,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
       this.buildGraph,
       ordered,
       byName.chill(),
+      this.authProvider,
     ){strictParams => this.strictParamsEnabled, limits => this.requestLimits}
   }
 }
@@ -1354,6 +1954,7 @@ class ReactiveService<Handles: frozen>(
   buildGraph: mutable SKStore.GraphContext ~> Handles,
   operations: Array<Operation<Handles>>,
   byName: Map<String, Operation<Handles>>,
+  authProvider: ?AuthProvider = None(),
 ){
   strictParams: Bool = false,
   limits: RequestLimits = RequestLimits::unlimited(),
@@ -1481,8 +2082,8 @@ class ReactiveService<Handles: frozen>(
     | Success(opened) -> opened
     };
     try {
-      rt.call(subName, params) match {
-      | Success(val) -> (0, val.encode())
+      rt.callResponse(subName, params) match {
+      | Success(resp) -> (0, resp.encodeText())
       | Failure(err) -> (1, err.toJson().encode())
       }
     } finally {
@@ -1570,10 +2171,13 @@ class ReactiveService<Handles: frozen>(
     JSON.Object(fields.chill())
   }
 
-  private static fun openApiResponses(okResponse: JSON.Object): JSON.Object {
+  private static fun openApiResponses(
+    statusStr: String,
+    okResponse: JSON.Object,
+  ): JSON.Object {
     JSON.Object(
       Map[
-        "200" => okResponse,
+        statusStr => okResponse,
         "400" => static::openApiErrorResponse("Bad Request"),
         "404" => static::openApiErrorResponse("Not Found"),
         "405" => static::openApiErrorResponse("Method Not Allowed", true),
@@ -1582,24 +2186,28 @@ class ReactiveService<Handles: frozen>(
     )
   }
 
-  private static fun openApiQueryParameters(
+  private static fun openApiQueryOrPathParameters(
     params: Array<ParamSpec>,
+    pathParamNames: Set<String>,
   ): Vector<JSON.Value> {
     Vector::createFromItems(
       params.map(p -> {
         schemaMap = mutable Map<String, JSON.Value>[];
         for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
         p.defaultValue.each(dv -> schemaMap.set("default", dv));
+        inLoc = if (pathParamNames.contains(p.name)) "path" else "query";
         paramMap = mutable Map<String, JSON.Value>[
           "name" => JSON.String(p.name),
-          "in" => JSON.String("query"),
-          "required" => JSON.Bool(p.isEffectivelyRequired()),
-          "style" => JSON.String("form"),
-          "explode" => JSON.Bool(true),
+          "in" => JSON.String(inLoc),
+          "required" => JSON.Bool(p.isEffectivelyRequired() || inLoc == "path"),
           "schema" => JSON.Object(schemaMap.chill()),
         ];
         if (!p.description.isEmpty()) {
           paramMap.set("description", JSON.String(p.description))
+        };
+        if (inLoc == "query") {
+          paramMap.set("style", JSON.String("form"));
+          paramMap.set("explode", JSON.Bool(true))
         };
         (JSON.Object(paramMap.chill()) : JSON.Value)
       }),
@@ -1608,40 +2216,140 @@ class ReactiveService<Handles: frozen>(
 
   // Generate an OpenAPI 3.1.0 JSON specification from the declared operations.
   fun openApiJson(): String {
-    paths = mutable Map<String, JSON.Value>[];
-    for (op in this.operations) {
-      op match {
-      | QueryOp _ ->
-        parameters = static::openApiQueryParameters(op.params);
-        paths.set(
-          `/query/${op.name}`,
+    pathMethods = mutable Map<String, mutable Map<String, JSON.Value>>[];
+    addMethod = (p: String, method: String, obj: JSON.Value) -> {
+      key = method.lowercase();
+      if (!pathMethods.containsKey(p)) {
+        pathMethods.set(p, mutable Map[])
+      };
+      pathMethods[p].set(key, obj)
+    };
+
+    // Built-in /health and /jobs/{id} endpoints.
+    addMethod(
+      "/health",
+      "GET",
+      JSON.Object(
+        Map[
+          "operationId" => JSON.String("health"),
+          "summary" => JSON.String("Service health check"),
+          "responses" => JSON.Object(
+            Map["200" => JSON.Object(Map["description" => JSON.String("OK")])],
+          ),
+        ],
+      ),
+    );
+    jobOpFields = mutable Map<String, JSON.Value>[
+      "operationId" => JSON.String("getJob"),
+      "summary" => JSON.String("Inspect asynchronous job status"),
+      "parameters" => JSON.Array(
+        Vector[
           JSON.Object(
             Map[
-              "get" => JSON.Object(
-                Map[
-                  "operationId" => JSON.String(op.name),
-                  "summary" => JSON.String(op.description),
-                  "parameters" => JSON.Array(parameters),
-                  "responses" => static::openApiResponses(
-                    JSON.Object(
+              "name" => JSON.String("id"),
+              "in" => JSON.String("path"),
+              "required" => JSON.Bool(true),
+              "schema" => JSON.Object(Map["type" => JSON.String("string")]),
+            ],
+          ),
+        ],
+      ),
+      "responses" => JSON.Object(
+        Map[
+          "200" => JSON.Object(Map["description" => JSON.String("OK")]),
+          "404" => JSON.Object(
+            Map["description" => JSON.String("Job not found")],
+          ),
+        ],
+      ),
+    ];
+    if (this.authProvider.isSome()) {
+      jobOpFields.set(
+        "security",
+        JSON.Array(
+          Vector[JSON.Object(Map["bearerAuth" => JSON.Array(Vector[])])],
+        ),
+      )
+    };
+    addMethod("/jobs/{id}", "GET", JSON.Object(jobOpFields.chill()));
+
+    for (op in this.operations) {
+      statusStr = op.defaultStatus.toString();
+      needsSec = op.requireAuth || !op.requiredRoles.isEmpty();
+      pathParamNames = mutable Set<String>[];
+      for (seg in op.httpPath.split("/")) {
+        if (seg.startsWith("{") && seg.endsWith("}") && seg.length() > 2) {
+          pathParamNames.insert(seg.stripPrefix("{").stripSuffix("}"))
+        }
+      };
+      frozenPathParams = pathParamNames.chill();
+      op match {
+      | QueryOp _
+      | StreamOp _ ->
+        parameters = static::openApiQueryOrPathParameters(
+          op.params,
+          frozenPathParams,
+        );
+        respObj = if (isBodylessStatus(op.defaultStatus)) {
+          JSON.Object(
+            Map[
+              "description" => JSON.String(
+                if (op.defaultStatus == 204) "No Content" else "OK",
+              ),
+            ],
+          )
+        } else {
+          op match {
+          | StreamOp _ ->
+            JSON.Object(
+              Map[
+                "description" => JSON.String("SSE / JSON stream"),
+                "content" => JSON.Object(
+                  Map[
+                    "text/event-stream" => JSON.Object(
                       Map[
-                        "description" => JSON.String("OK"),
-                        "content" => JSON.Object(
-                          Map[
-                            "application/json" => JSON.Object(
-                              Map["schema" => JSON.Object(Map[])],
-                            ),
-                          ],
+                        "schema" => JSON.Object(
+                          Map["type" => JSON.String("string")],
                         ),
                       ],
                     ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        )
-      | MutationOp _ ->
+                  ],
+                ),
+              ],
+            )
+          | _ ->
+            JSON.Object(
+              Map[
+                "description" => JSON.String("OK"),
+                "content" => JSON.Object(
+                  Map[
+                    "application/json" => JSON.Object(
+                      Map["schema" => JSON.Object(Map[])],
+                    ),
+                  ],
+                ),
+              ],
+            )
+          }
+        };
+        opFields = mutable Map<String, JSON.Value>[
+          "operationId" => JSON.String(op.name),
+          "summary" => JSON.String(op.description),
+          "parameters" => JSON.Array(parameters),
+          "responses" => static::openApiResponses(statusStr, respObj),
+        ];
+        if (needsSec) {
+          opFields.set(
+            "security",
+            JSON.Array(
+              Vector[JSON.Object(Map["bearerAuth" => JSON.Array(Vector[])])],
+            ),
+          )
+        };
+        addMethod(op.httpPath, op.httpMethod, JSON.Object(opFields.chill()))
+      | MutationOp _
+      | AsyncMutationOp _ ->
+        pathParams = mutable Vector<JSON.Value>[];
         props = mutable Map<String, JSON.Value>[];
         req = mutable Vector<JSON.Value>[];
         for (p in op.params) {
@@ -1651,8 +2359,21 @@ class ReactiveService<Handles: frozen>(
             propMap.set("description", JSON.String(p.description))
           };
           p.defaultValue.each(dv -> propMap.set("default", dv));
-          props.set(p.name, JSON.Object(propMap.chill()));
-          if (p.isEffectivelyRequired()) req.push(JSON.String(p.name))
+          if (frozenPathParams.contains(p.name)) {
+            pathParamFields = mutable Map<String, JSON.Value>[
+              "name" => JSON.String(p.name),
+              "in" => JSON.String("path"),
+              "required" => JSON.Bool(true),
+              "schema" => JSON.Object(propMap.chill()),
+            ];
+            if (!p.description.isEmpty()) {
+              pathParamFields.set("description", JSON.String(p.description))
+            };
+            pathParams.push(JSON.Object(pathParamFields.chill()))
+          } else {
+            props.set(p.name, JSON.Object(propMap.chill()));
+            if (p.isEffectivelyRequired()) req.push(JSON.String(p.name))
+          }
         };
         schemaFields = mutable Map<String, JSON.Value>[
           "type" => JSON.String("object"),
@@ -1662,80 +2383,90 @@ class ReactiveService<Handles: frozen>(
         if (!req.isEmpty()) {
           schemaFields.set("required", JSON.Array(req.chill()))
         };
-        paths.set(
-          `/mutation/${op.name}`,
+        mutRespObj = if (isBodylessStatus(op.defaultStatus)) {
           JSON.Object(
             Map[
-              "post" => JSON.Object(
+              "description" => JSON.String(
+                if (op.defaultStatus == 204) "No Content" else "OK",
+              ),
+            ],
+          )
+        } else {
+          JSON.Object(
+            Map[
+              "description" => JSON.String("OK"),
+              "content" => JSON.Object(
                 Map[
-                  "operationId" => JSON.String(op.name),
-                  "summary" => JSON.String(op.description),
-                  "requestBody" => JSON.Object(
-                    Map[
-                      "required" => JSON.Bool(!req.isEmpty()),
-                      "content" => JSON.Object(
-                        Map[
-                          "application/json" => JSON.Object(
-                            Map["schema" => JSON.Object(schemaFields.chill())],
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  "responses" => static::openApiResponses(
-                    JSON.Object(
-                      Map[
-                        "description" => JSON.String("OK"),
-                        "content" => JSON.Object(
-                          Map[
-                            "application/json" => JSON.Object(
-                              Map["schema" => JSON.Object(Map[])],
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
+                  "application/json" => JSON.Object(
+                    Map["schema" => JSON.Object(Map[])],
                   ),
                 ],
               ),
             ],
-          ),
-        )
-      | StreamOp _ ->
-        parameters = static::openApiQueryParameters(op.params);
-        paths.set(
-          `/stream/${op.name}`,
-          JSON.Object(
-            Map[
-              "get" => JSON.Object(
-                Map[
-                  "operationId" => JSON.String(op.name),
-                  "summary" => JSON.String(op.description),
-                  "parameters" => JSON.Array(parameters),
-                  "responses" => static::openApiResponses(
-                    JSON.Object(
-                      Map[
-                        "description" => JSON.String("SSE / JSON stream"),
-                        "content" => JSON.Object(
-                          Map[
-                            "text/event-stream" => JSON.Object(
-                              Map[
-                                "schema" => JSON.Object(
-                                  Map["type" => JSON.String("string")],
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ],
+          )
+        };
+        opFields = mutable Map<String, JSON.Value>[
+          "operationId" => JSON.String(op.name),
+          "summary" => JSON.String(op.description),
+          "responses" => static::openApiResponses(statusStr, mutRespObj),
+        ];
+        if (!pathParams.isEmpty()) {
+          opFields.set("parameters", JSON.Array(pathParams.chill()))
+        };
+        if (!props.isEmpty()) {
+          opFields.set(
+            "requestBody",
+            JSON.Object(
+              Map[
+                "required" => JSON.Bool(!req.isEmpty()),
+                "content" => JSON.Object(
+                  Map[
+                    "application/json" => JSON.Object(
+                      Map["schema" => JSON.Object(schemaFields.chill())],
                     ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        )
+                  ],
+                ),
+              ],
+            ),
+          )
+        };
+        if (needsSec) {
+          opFields.set(
+            "security",
+            JSON.Array(
+              Vector[JSON.Object(Map["bearerAuth" => JSON.Array(Vector[])])],
+            ),
+          )
+        };
+        addMethod(op.httpPath, op.httpMethod, JSON.Object(opFields.chill()))
       }
+    };
+    paths = mutable Map<String, JSON.Value>[];
+    for (p => methods in pathMethods) {
+      paths.set(p, JSON.Object(methods.chill()))
+    };
+    componentsMap = mutable Map<String, JSON.Value>[
+      "schemas" => JSON.Object(
+        Map["ServiceError" => static::openApiServiceErrorSchema()],
+      ),
+    ];
+    if (
+      this.authProvider.isSome() ||
+      this.operations.any(op -> op.requireAuth || !op.requiredRoles.isEmpty())
+    ) {
+      componentsMap.set(
+        "securitySchemes",
+        JSON.Object(
+          Map[
+            "bearerAuth" => JSON.Object(
+              Map[
+                "type" => JSON.String("http"),
+                "scheme" => JSON.String("bearer"),
+              ],
+            ),
+          ],
+        ),
+      )
     };
     doc = JSON.Object(
       Map[
@@ -1748,13 +2479,7 @@ class ReactiveService<Handles: frozen>(
           ],
         ),
         "paths" => JSON.Object(paths.chill()),
-        "components" => JSON.Object(
-          Map[
-            "schemas" => JSON.Object(
-              Map["ServiceError" => static::openApiServiceErrorSchema()],
-            ),
-          ],
-        ),
+        "components" => JSON.Object(componentsMap.chill()),
       ],
     );
     doc.encode()
@@ -1769,8 +2494,17 @@ class ReactiveService<Handles: frozen>(
     sync: Bool = false,
     scopeName: SKStore.DirName = SKStore.DirName::create("/skapi/app/"),
   }: mutable ServiceRuntime<Handles> {
+    bg = this.buildGraph;
     store = SKStore.Store::openFun{
-      build => this.buildGraph,
+      build => g ~> {
+        jobs = g.input(
+          SKStore.SID::keyType,
+          JobRecord::type,
+          SKStore.DirName::create("/skapi/jobs/"),
+        );
+        app = bg(g);
+        RuntimeHandles(jobs, app)
+      },
       durability,
       profile,
       sync,
@@ -1794,12 +2528,16 @@ mutable base class AnyServiceRuntime {
     path: String,
     queryParams: Map<String, Array<String>> = Map[],
     bodyJson: String = "",
+    contentType: String = "application/json",
+    headers: Map<String, String> = Map[],
   ): HttpResponse;
   mutable fun dispatchHttp(
     method: String,
     path: String,
     queryParams: Map<String, String> = Map[],
     bodyJson: String = "",
+    contentType: String = "application/json",
+    headers: Map<String, String> = Map[],
   ): HttpResponse;
   mutable fun runCliArgs(argv: Array<String>): (Int, String);
   mutable fun close(): void;
@@ -1807,13 +2545,17 @@ mutable base class AnyServiceRuntime {
 
 mutable class ServiceRuntime<Handles: frozen>(
   service: ReactiveService<Handles>,
-  store: mutable SKStore.Store<Handles>,
+  private store: mutable SKStore.Store<RuntimeHandles<Handles>>,
   private activeStreams: mutable Map<
     String,
     mutable SseSubscription<Handles>,
   > = mutable Map[],
   private mutable nextStreamSeq: Int = 0,
 ) extends AnyServiceRuntime {
+  private static fun allocJobId(): String {
+    Ksuid::create().toString()
+  }
+
   readonly fun serviceName(): String {
     this.service.name
   }
@@ -1830,30 +2572,40 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.activeStreams.size()
   }
 
+  readonly fun read<T>(f: (readonly SKStore.Context, Handles) -> T): T {
+    this.store.read((ctx, rh) -> f(ctx, rh.app))
+  }
+
+  mutable fun transaction<T: frozen>(
+    f: (mutable SKStore.TxContext, Handles) ~> T,
+  ): T {
+    this.store.transaction((tx, rh) ~> f(tx, rh.app))
+  }
+
   private mutable fun notifyStreamsSince(startTick: SKStore.Tick): void {
     if (this.activeStreams.isEmpty()) return void;
     subs = this.activeStreams.values().collect(Array);
-    this.store.read((ctx, handles) -> {
+    this.store.read((ctx, rh) -> {
       if (ctx.getTick() <= startTick) return void;
       changedDirs = ctx.getDirsChangesAfter(startTick);
       for (sub in subs) {
-        sub.notifyChanges(ctx, handles, changedDirs)
+        sub.notifyChanges(ctx, rh.app, changedDirs)
       }
     })
   }
 
   // Poll `SKStore` for incremental changes since each active subscription's
-  // last delivered tick (useful after direct `store.transaction` calls or
+  // last delivered tick (useful after direct `transaction` calls or
   // cross-process commits on a shared persistent `state.db`).
   mutable fun pollStreams(): void {
     if (this.activeStreams.isEmpty()) return void;
     subs = this.activeStreams.values().collect(Array);
-    this.store.read((ctx, handles) -> {
+    this.store.read((ctx, rh) -> {
       curTick = ctx.getTick();
       for (sub in subs) {
         if (!sub.isClosed() && curTick > sub.lastTick()) {
           changedDirs = ctx.getDirsChangesAfter(sub.lastTick());
-          sub.notifyChanges(ctx, handles, changedDirs)
+          sub.notifyChanges(ctx, rh.app, changedDirs)
         }
       }
     })
@@ -1894,15 +2646,19 @@ mutable class ServiceRuntime<Handles: frozen>(
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(err)
-      | Success(validated) ->
+      | Success(validatedRaw) ->
+        validated = validatedRaw.withContext(
+          params.principal,
+          params.lastEventId,
+        );
         initRes = try {
-          this.store.read((ctx, h) -> {
+          this.store.read((ctx, rh) -> {
             tick = ctx.getTick();
             watched = reactive.map(spec ->
-              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+              SortedSet::createFromItems((spec.watchDirs)(rh.app, validated))
             );
             eventsRes = if (options.emitInitialSnapshot) {
-              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+              handler(ctx, rh.app, validated).flatMap(validateFiniteJsonArray)
             } else {
               Success(Array[])
             };
@@ -1925,7 +2681,7 @@ mutable class ServiceRuntime<Handles: frozen>(
             watchedDirs => watched,
             onChunk,
             options,
-            readLatest => f -> this.store.read(f),
+            readLatest => f -> this.store.read((ctx, rh) -> f(ctx, rh.app)),
             onCancel => () -> _ = this.activeStreams.maybeRemove(subId),
             currentTick => initTick,
           };
@@ -1944,7 +2700,7 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   // Register a frozen (`~>`) `SKStore.CmdKind` subscription directly on the
   // underlying `SKStore.Context` so `Context.notifyAll` pushes SSE chunks on
-  // every committed transaction (including direct `store.transaction` calls).
+  // every committed transaction (including direct `transaction` calls).
   mutable fun subscribeStreamCmd(
     sessionId: String,
     opName: String,
@@ -1959,18 +2715,22 @@ mutable class ServiceRuntime<Handles: frozen>(
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(err)
-      | Success(validated) ->
+      | Success(validatedRaw) ->
+        validated = validatedRaw.withContext(
+          params.principal,
+          params.lastEventId,
+        );
         initRes = try {
-          this.store.read((ctx, h) -> {
+          this.store.read((ctx, rh) -> {
             watched = reactive.map(spec ->
-              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+              SortedSet::createFromItems((spec.watchDirs)(rh.app, validated))
             );
             eventsRes = if (emitInitialSnapshot) {
-              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+              handler(ctx, rh.app, validated).flatMap(validateFiniteJsonArray)
             } else {
               Success(Array[])
             };
-            eventsRes.map(events -> (h, watched, events))
+            eventsRes.map(events -> (rh.app, watched, events))
           })
         } catch {
         | err @ ServiceError _ -> Failure(err)
@@ -2142,9 +2902,13 @@ mutable class ServiceRuntime<Handles: frozen>(
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(err)
-      | Success(validated) ->
+      | Success(validatedRaw) ->
+        validated = validatedRaw.withContext(
+          params.principal,
+          params.lastEventId,
+        );
         try {
-          this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+          this.store.read((ctx, rh) -> handler(ctx, rh.app, validated)) match {
           | Failure(err) -> Failure(err)
           | Success(events) -> validateFiniteJsonArray(events)
           }
@@ -2157,10 +2921,10 @@ mutable class ServiceRuntime<Handles: frozen>(
     }
   }
 
-  mutable fun call(
+  mutable fun callResponse(
     opName: String,
     params: Params,
-  ): Result<JSON.Value, ServiceError> {
+  ): Result<OpResponse, ServiceError> {
     this.service.byName.maybeGet(opName) match {
     | None() -> Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
     | Some(op) ->
@@ -2168,17 +2932,19 @@ mutable class ServiceRuntime<Handles: frozen>(
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(err)
-      | Success(validated) ->
+      | Success(validatedRaw) ->
+        validated = validatedRaw.withContext(
+          params.principal,
+          params.lastEventId,
+        );
         op match {
         | QueryOp{handler} ->
           try {
-            this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+            this.store.read((ctx, rh) ->
+              handler(ctx, rh.app, validated)
+            ) match {
             | Failure(err) -> Failure(err)
-            | Success(val) ->
-              validateFiniteJson(val) match {
-              | Failure(err) -> Failure(err)
-              | Success _ -> Success(val)
-              }
+            | Success(resp) -> validateOpResponse(resp)
             }
           } catch {
           | err @ ServiceError _ -> Failure(err)
@@ -2193,12 +2959,12 @@ mutable class ServiceRuntime<Handles: frozen>(
             Some(this.store.getTick())
           };
           try {
-            val = this.store.transaction((tx, h) ~>
-              handler(tx, h, validated) match {
+            val = this.store.transaction((tx, rh) ~>
+              handler(tx, rh.app, validated) match {
               | Success(v) ->
-                validateFiniteJson(v) match {
+                validateOpResponse(v) match {
                 | Failure(err) -> throw AbortMutation(err)
-                | Success _ -> v
+                | Success(ok) -> ok
                 }
               | Failure(err) -> throw AbortMutation(err)
               }
@@ -2210,13 +2976,57 @@ mutable class ServiceRuntime<Handles: frozen>(
           | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
+        | AsyncMutationOp{handler} ->
+          jobId = static::allocJobId();
+          owner = validated.principal.map(p -> p.subject);
+          startTickOpt = if (this.activeStreams.isEmpty()) {
+            None()
+          } else {
+            Some(this.store.getTick())
+          };
+          try {
+            val = this.store.transaction((tx, rh) ~> {
+              tx.set(
+                rh.jobs,
+                SKStore.SID(jobId),
+                JobRecord(jobId, opName, JobPending(), owner),
+              );
+              handler(tx, rh.app, validated, jobId) match {
+              | Success(v) ->
+                validateOpResponse(v) match {
+                | Failure(err) -> throw AbortMutation(err)
+                | Success(ok) -> ok
+                }
+              | Failure(err) -> throw AbortMutation(err)
+              }
+            });
+            startTickOpt.each(st -> this.notifyStreamsSince(st));
+            Success(val)
+          } catch {
+          | AbortMutation(err) -> Failure(err)
+          | err @ ServiceError _ -> Failure(err)
+          | exn -> Failure(ServiceError::internal(exn.getMessage()))
+          }
         | StreamOp _ ->
           this.callStream(opName, validated).map(items ->
-            JSON.Array(Vector::createFromItems(items))
+            OpResponse::ok(JSON.Array(Vector::createFromItems(items)))
           )
         }
       }
     }
+  }
+
+  mutable fun call(
+    opName: String,
+    params: Params,
+  ): Result<JSON.Value, ServiceError> {
+    this.callResponse(opName, params).map(resp ->
+      resp match {
+      | JsonResponse(body, _, _) -> body
+      | RawResponse(body, _, _, _) -> JSON.String(body)
+      | NoContentResponse _ -> JSON.Null()
+      }
+    )
   }
 
   // Direct JSON-in / JSON-out FFI entry point (for DLL / Wasm / N-API).
@@ -2232,9 +3042,60 @@ mutable class ServiceRuntime<Handles: frozen>(
         maxBodyBytes => this.service.limits.maxBodyBytes,
       } match {
       | Failure(err) -> Failure(err)
-      | Success(params) -> this.call(opName, params).map(v -> v.encode())
+      | Success(params) ->
+        this.callResponse(opName, params).map(resp -> resp.encodeText())
       }
     }
+  }
+
+  // Update an async job's reactive state (e.g. from a background worker).
+  // Terminal states (`JobDone`, `JobFailed`) are immutable.
+  mutable fun completeJob(jobId: String, result: JSON.Value): Bool {
+    this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending()
+        | JobRunning() ->
+          tx.set(rh.jobs, sid, rec with {status => JobDone(result)});
+          true
+        | JobDone _
+        | JobFailed _ ->
+          false
+        }
+      }
+    })
+  }
+
+  mutable fun failJob(jobId: String, err: ServiceError): Bool {
+    this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending()
+        | JobRunning() ->
+          tx.set(
+            rh.jobs,
+            sid,
+            rec with {status => JobFailed(err.status, err.code, err.message)},
+          );
+          true
+        | JobDone _
+        | JobFailed _ ->
+          false
+        }
+      }
+    })
+  }
+
+  readonly fun getJob(jobId: String): ?JobRecord {
+    this.store.read((ctx, rh) ->
+      rh.jobs.unsafeMaybeGet(ctx, SKStore.SID(jobId))
+    )
   }
 
   mutable fun executeParsedCli(
@@ -2250,8 +3111,8 @@ mutable class ServiceRuntime<Handles: frozen>(
         Params::fromCli(op.params, parsed, Some(rawArgv)) match {
         | Failure(err) -> (1, err.toJson().encode())
         | Success(params) ->
-          this.call(subName, params) match {
-          | Success(val) -> (0, val.encode())
+          this.callResponse(subName, params) match {
+          | Success(resp) -> (0, resp.encodeText())
           | Failure(err) -> (1, err.toJson().encode())
           }
         }
@@ -2296,16 +3157,128 @@ mutable class ServiceRuntime<Handles: frozen>(
     )
   }
 
+  private static fun safeToHttpResponse(resp: OpResponse): HttpResponse {
+    try {
+      resp.toHttpResponse()
+    } catch {
+    | exn -> static::errorHttpResponse(ServiceError::internal(exn.getMessage()))
+    }
+  }
+
+  private static fun isJsonContentType(contentType: String): Bool {
+    mediaType = contentType.splitFirst(";").i0.trim().lowercase();
+    mediaType.isEmpty() ||
+      mediaType == "application/json" ||
+      (mediaType.startsWith("application/") && mediaType.endsWith("+json"))
+  }
+
+  private static fun normalizeHeaders(
+    headers: Map<String, String>,
+  ): Map<String, String> {
+    out = mutable Map<String, String>[];
+    for (k => v in headers) {
+      out.set(k.lowercase(), v)
+    };
+    out.chill()
+  }
+
+  private static fun matchPathTemplate(
+    template: String,
+    actual: String,
+  ): ?Result<Map<String, String>, ServiceError> {
+    if (template == actual && !template.contains("{")) {
+      return Some(Success(Map[]))
+    };
+    tSegs = template.split("/");
+    aSegs = actual.split("/");
+    if (tSegs.size() != aSegs.size()) return None();
+    extracted = mutable Map<String, String>[];
+    for (i in Range(0, tSegs.size())) {
+      ts = tSegs[i];
+      actualSeg = aSegs[i];
+      decoded = percentDecode(actualSeg) match {
+      | Some(d) -> d
+      | None() ->
+        return Some(
+          Failure(ServiceError::badRequest("Invalid UTF-8 in request path")),
+        )
+      };
+      if (ts.startsWith("{") && ts.endsWith("}") && ts.length() > 2) {
+        if (actualSeg.isEmpty()) return None();
+        name = ts.stripPrefix("{").stripSuffix("}");
+        extracted.set(name, decoded)
+      } else if (ts != decoded) {
+        return None()
+      }
+    };
+    Some(Success(extracted.chill()))
+  }
+
+  private static fun mergeMultiQueryWithPath(
+    base: Map<String, Array<String>>,
+    pathParams: Map<String, String>,
+  ): Map<String, Array<String>> {
+    if (pathParams.isEmpty()) return base;
+    out = mutable Map<String, Array<String>>[];
+    for (k => v in base) out.set(k, v);
+    for (k => v in pathParams) out.set(k, Array[v]);
+    out.chill()
+  }
+
+  private readonly fun authorize(
+    op: Operation<Handles>,
+    normHeaders: Map<String, String>,
+  ): Result<?Principal, HttpResponse> {
+    needsAuth = op.requireAuth || !op.requiredRoles.isEmpty();
+    this.service.authProvider match {
+    | None() ->
+      if (!needsAuth) return Success(None());
+      Failure(
+        static::errorHttpResponse(
+          ServiceError::unauthorized("Authentication required"),
+          Map["WWW-Authenticate" => "Bearer"],
+        ),
+      )
+    | Some(provider) ->
+      provider(normHeaders) match {
+      | Failure(err) ->
+        if (!needsAuth) return Success(None());
+        hdrs = if (err.status == 401) {
+          Map["WWW-Authenticate" => "Bearer"]
+        } else {
+          Map[]
+        };
+        Failure(static::errorHttpResponse(err, hdrs))
+      | Success(principal) ->
+        for (role in op.requiredRoles) {
+          if (!principal.hasRole(role)) {
+            return Failure(
+              static::errorHttpResponse(
+                ServiceError::forbidden(`Missing required role '${role}'`),
+              ),
+            )
+          }
+        };
+        Success(Some(principal))
+      }
+    }
+  }
+
   // Transport-agnostic HTTP/JSON dispatcher accepting multi-value query params:
-  //   GET  /openapi.json     -> OpenAPI 3.1.0 schema
-  //   GET  /query/<name>     -> query operation
-  //   POST /mutation/<name>  -> mutation operation
-  //   GET  /stream/<name>    -> stream operation (SSE `data: ...\n\n` payload)
+  // - GET /health, GET /openapi.json, GET /jobs/<id> (with auth & owner check)
+  // - Custom HTTP methods & path templates (/items/{key})
+  // - Case-insensitive HTTP headers
+  // - 201 Created, 202 Accepted, 204 No Content, custom Content-Type & headers
+  // - 401 Unauthorized / 403 Forbidden via AuthProvider & requiredRoles
+  // - 405 Method Not Allowed (with Allow header) & 415 Unsupported Media Type
+  // - SSE Last-Event-ID / `since` cursor propagated into Params.lastEventId
   mutable fun dispatchHttpMulti(
     method: String,
     path: String,
     queryParams: Map<String, Array<String>> = Map[],
     bodyJson: String = "",
+    contentType: String = "application/json",
+    headers: Map<String, String> = Map[],
   ): HttpResponse {
     meth = method.uppercase();
     limits = this.service.limits;
@@ -2318,6 +3291,11 @@ mutable class ServiceRuntime<Handles: frozen>(
         ),
       )
     | _ -> void
+    };
+    if (percentDecode(rawPath, false, limits.maxPathBytes).isNone()) {
+      return static::errorHttpResponse(
+        ServiceError::badRequest("Invalid UTF-8 in request path"),
+      )
     };
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
@@ -2355,122 +3333,176 @@ mutable class ServiceRuntime<Handles: frozen>(
     | None() -> void
     };
 
+    normHeaders = static::normalizeHeaders(headers);
+    effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
+    headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+      t = v.trim();
+      if (t.isEmpty()) None() else Some(t)
+    });
+    queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
+      if (vs.isEmpty()) {
+        None()
+      } else {
+        t = vs[vs.size() - 1].trim();
+        if (t.isEmpty()) None() else Some(t)
+      }
+    );
+    lastEventId = headerEventId match {
+    | s @ Some _ -> s
+    | None() -> queryEventId
+    };
+
+    if (rawPath == "/health") {
+      if (meth != "GET") {
+        return static::errorHttpResponse(
+          ServiceError::methodNotAllowed("Use GET for /health"),
+          Map["Allow" => "GET"],
+        )
+      };
+      tickVal = this.store.read((ctx, _) -> ctx.getTick().value);
+      body = JSON.Object(
+        Map[
+          "status" => JSON.String("ok"),
+          "service" => JSON.String(this.service.name),
+          "version" => JSON.String(this.service.version),
+          "tick" => JSON.IntNumber(tickVal),
+        ],
+      );
+      return HttpResponse(200, "application/json", body.encode())
+    };
     if (rawPath == "/openapi.json") {
       if (meth != "GET") {
         return static::errorHttpResponse(
-          ServiceError::methodNotAllowed(
-            `Method ${meth} not allowed for /openapi.json (expected GET)`,
-          ),
+          ServiceError::methodNotAllowed("Use GET for /openapi.json"),
           Map["Allow" => "GET"],
         )
       };
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
-    if (rawPath.startsWith("/query/")) {
-      name = percentDecode(
-        rawPath.stripPrefix("/query/"),
-        false,
-        limits.maxPathBytes,
-      ) match {
-      | Some(decoded) -> decoded
-      | None() ->
-        return static::errorHttpResponse(
-          ServiceError::badRequest("Invalid UTF-8 in query path"),
-        )
-      };
-      return this.service.byName.maybeGet(name) match {
-      | Some(op @ QueryOp _) ->
+    if (rawPath.startsWith("/jobs/")) {
+      rawJobSeg = rawPath.stripPrefix("/jobs/");
+      if (!rawJobSeg.isEmpty() && !rawJobSeg.contains("/")) {
         if (meth != "GET") {
           return static::errorHttpResponse(
-            ServiceError::methodNotAllowed(
-              `Method ${meth} not allowed for /query/${name} (expected GET)`,
-            ),
+            ServiceError::methodNotAllowed("Use GET for /jobs/<id>"),
             Map["Allow" => "GET"],
           )
         };
-        Params::fromMultiQueryStrings(op.params, effectiveQuery){
-          strict => this.service.strictParams,
-        } match {
-        | Failure(err) -> static::errorHttpResponse(err)
-        | Success(params) ->
-          this.call(name, params) match {
-          | Success(val) -> HttpResponse(200, "application/json", val.encode())
-          | Failure(err) -> static::errorHttpResponse(err)
+        callerOpt: ?Principal = this.service.authProvider match {
+        | None() -> None()
+        | Some(provider) ->
+          provider(normHeaders) match {
+          | Failure(err) ->
+            hdrs = if (err.status == 401) {
+              Map["WWW-Authenticate" => "Bearer"]
+            } else {
+              Map[]
+            };
+            return static::errorHttpResponse(err, hdrs)
+          | Success(p) -> Some(p)
           }
-        }
-      | _ ->
-        static::errorHttpResponse(
-          ServiceError::notFound(`Unknown query '${name}'`),
-        )
-      }
-    };
-    if (rawPath.startsWith("/mutation/")) {
-      name = percentDecode(
-        rawPath.stripPrefix("/mutation/"),
-        false,
-        limits.maxPathBytes,
-      ) match {
-      | Some(decoded) -> decoded
-      | None() ->
-        return static::errorHttpResponse(
-          ServiceError::badRequest("Invalid UTF-8 in mutation path"),
-        )
-      };
-      return this.service.byName.maybeGet(name) match {
-      | Some(op @ MutationOp _) ->
-        if (meth != "POST") {
+        };
+        jobId = percentDecode(rawJobSeg, false, limits.maxPathBytes) match {
+        | Some(decoded) -> decoded
+        | None() ->
           return static::errorHttpResponse(
-            ServiceError::methodNotAllowed(
-              `Method ${meth} not allowed for /mutation/${name} (expected POST)`,
-            ),
-            Map["Allow" => "POST"],
+            ServiceError::badRequest("Invalid UTF-8 in job id"),
           )
         };
-        Params::fromJsonString(op.params, bodyJson){
-          strict => this.service.strictParams,
-          maxBodyBytes => limits.maxBodyBytes,
-        } match {
-        | Failure(err) -> static::errorHttpResponse(err)
-        | Success(params) ->
-          this.call(name, params) match {
-          | Success(val) -> HttpResponse(200, "application/json", val.encode())
-          | Failure(err) -> static::errorHttpResponse(err)
+        return this.getJob(jobId) match {
+        | None() ->
+          static::errorHttpResponse(
+            ServiceError::notFound(`Job '${jobId}' not found`),
+          )
+        | Some(rec) ->
+          (rec.owner, callerOpt) match {
+          | (Some(_), None()) ->
+            static::errorHttpResponse(
+              ServiceError::unauthorized("Authentication required"),
+              Map["WWW-Authenticate" => "Bearer"],
+            )
+          | (
+            Some(owner),
+            Some(caller),
+          ) if (caller.subject != owner && !caller.hasRole("admin")) ->
+            static::errorHttpResponse(
+              ServiceError::forbidden("Cannot inspect another user's job"),
+            )
+          | _ -> HttpResponse(200, "application/json", rec.toJson().encode())
           }
         }
-      | _ ->
-        static::errorHttpResponse(
-          ServiceError::notFound(`Unknown mutation '${name}'`),
-        )
       }
     };
-    if (rawPath.startsWith("/stream/")) {
-      name = percentDecode(
-        rawPath.stripPrefix("/stream/"),
-        false,
-        limits.maxPathBytes,
-      ) match {
-      | Some(decoded) -> decoded
-      | None() ->
+
+    // Match declared operations by path template: prefer fewer path parameters
+    // (static routes beat parameterized routes), breaking ties by first
+    // registered, and deduplicate `Allow` methods for 405 responses.
+    allowedMethods = mutable Vector<String>[];
+    allowedSeen = mutable UnorderedSet<String>[];
+    matched: ?(Operation<Handles>, Map<String, String>, Int) = None();
+    for (op in this.service.operations) {
+      static::matchPathTemplate(op.httpPath, rawPath) match {
+      | None() -> void
+      | Some(Failure(err)) -> return static::errorHttpResponse(err)
+      | Some(Success(pathParams)) ->
+        opMethod = op.httpMethod.uppercase();
+        if (allowedSeen.maybeInsert(opMethod)) {
+          allowedMethods.push(opMethod)
+        };
+        if (opMethod == meth) {
+          paramCount = pathParams.size();
+          better = matched match {
+          | None() -> true
+          | Some((_, _, bestCount)) -> paramCount < bestCount
+          };
+          if (better) {
+            !matched = Some((op, pathParams, paramCount))
+          }
+        }
+      }
+    };
+    matched match {
+    | None() ->
+      if (!allowedMethods.isEmpty()) {
         return static::errorHttpResponse(
-          ServiceError::badRequest("Invalid UTF-8 in stream path"),
+          ServiceError::methodNotAllowed(
+            `Method ${meth} not allowed on ${rawPath}`,
+          ),
+          Map["Allow" => allowedMethods.toArray().join(", ")],
         )
       };
-      return this.service.byName.maybeGet(name) match {
-      | Some(op @ StreamOp _) ->
-        if (meth != "GET") {
-          return static::errorHttpResponse(
-            ServiceError::methodNotAllowed(
-              `Method ${meth} not allowed for /stream/${name} (expected GET)`,
-            ),
-            Map["Allow" => "GET"],
-          )
+      static::errorHttpResponse(
+        ServiceError::notFound(`No route for ${meth} ${rawPath}`),
+      )
+    | Some((op, pathParams, _)) ->
+      principal = this.authorize(op, normHeaders) match {
+      | Failure(resp) -> return resp
+      | Success(p) -> p
+      };
+      queryForOp = if (
+        op is StreamOp _ &&
+        !op.params.any(p -> p.name == "since")
+      ) {
+        filtered = mutable Map<String, Array<String>>[];
+        for (k => vs in effectiveQuery) {
+          if (k != "since") filtered.set(k, vs)
         };
-        Params::fromMultiQueryStrings(op.params, effectiveQuery){
+        filtered.chill()
+      } else {
+        effectiveQuery
+      };
+      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+      op match {
+      | StreamOp _ ->
+        Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
         | Failure(err) -> static::errorHttpResponse(err)
         | Success(params) ->
-          this.callStream(name, params) match {
+          this.callStream(
+            op.name,
+            params.withContext(principal, lastEventId),
+          ) match {
           | Failure(err) -> static::errorHttpResponse(err)
           | Success(events) ->
             limits.maxSseEvents match {
@@ -2488,15 +3520,64 @@ mutable class ServiceRuntime<Handles: frozen>(
             }
           }
         }
-      | _ ->
-        static::errorHttpResponse(
-          ServiceError::notFound(`Unknown stream '${name}'`),
-        )
+      | QueryOp _ ->
+        Params::fromMultiQueryStrings(op.params, mergedQuery){
+          strict => this.service.strictParams,
+        } match {
+        | Failure(err) -> static::errorHttpResponse(err)
+        | Success(params) ->
+          this.callResponse(
+            op.name,
+            params.withContext(principal, lastEventId),
+          ) match {
+          | Success(resp) -> static::safeToHttpResponse(resp)
+          | Failure(err) -> static::errorHttpResponse(err)
+          }
+        }
+      | MutationOp _
+      | AsyncMutationOp _ ->
+        if (
+          !bodyJson.trim().isEmpty() &&
+          !static::isJsonContentType(effectiveCt)
+        ) {
+          return static::errorHttpResponse(
+            ServiceError::unsupportedMediaType(
+              `Expected Content-Type application/json, got '${effectiveCt}'`,
+            ),
+          )
+        };
+        paramsRes = if (bodyJson.trim().isEmpty()) {
+          limits.maxBodyBytes match {
+          | Some(limit) if (String.byteSize(bodyJson).toInt() > limit) ->
+            Failure(
+              ServiceError::payloadTooLarge(
+                `Request body exceeds limit of ${limit} bytes`,
+              ),
+            )
+          | _ ->
+            Params::fromMultiQueryStrings(op.params, mergedQuery){
+              strict => this.service.strictParams,
+            }
+          }
+        } else {
+          Params::fromJsonWithPathParams(op.params, bodyJson, pathParams){
+            strict => this.service.strictParams,
+            maxBodyBytes => limits.maxBodyBytes,
+          }
+        };
+        paramsRes match {
+        | Failure(err) -> static::errorHttpResponse(err)
+        | Success(params) ->
+          this.callResponse(
+            op.name,
+            params.withContext(principal, lastEventId),
+          ) match {
+          | Success(resp) -> static::safeToHttpResponse(resp)
+          | Failure(err) -> static::errorHttpResponse(err)
+          }
+        }
       }
-    };
-    static::errorHttpResponse(
-      ServiceError::notFound(`No route for ${meth} ${rawPath}`),
-    )
+    }
   }
 
   mutable fun dispatchHttp(
@@ -2504,10 +3585,19 @@ mutable class ServiceRuntime<Handles: frozen>(
     path: String,
     queryParams: Map<String, String> = Map[],
     bodyJson: String = "",
+    contentType: String = "application/json",
+    headers: Map<String, String> = Map[],
   ): HttpResponse {
     multi = mutable Map<String, Array<String>>[];
     for (k => v in queryParams) multi.set(k, Array[v]);
-    this.dispatchHttpMulti(method, path, multi.chill(), bodyJson)
+    this.dispatchHttpMulti(
+      method,
+      path,
+      multi.chill(),
+      bodyJson,
+      contentType,
+      headers,
+    )
   }
 
   mutable fun close(): void {
