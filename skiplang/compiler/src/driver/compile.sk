@@ -105,7 +105,18 @@ fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
     conf.direct_dependencies.each(dep_name ->
       sklib.add_dependency(dep_name, conf.dependencies[dep_name].i1)
     );
-    conf.static_libraries.each(sklib.add_static_library);
+    conf.static_libraries.each(path ->
+      if (path.endsWith(".a")) {
+        sklib.add_static_library(path)
+      } else if (path.endsWith(".o") || path.endsWith(".obj")) {
+        sklib.add_object_file(path)
+      } else {
+        print_error(
+          `Unsupported library/object format for sklib bundling: ${path}`,
+        );
+        skipExit(3)
+      }
+    );
     conf.link_args.each(sklib.add_link_arg);
     conf.preambles.each(sklib.add_preamble);
     conf.input_files.each(sklib.add_source);

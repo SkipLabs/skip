@@ -408,22 +408,33 @@ fun writeSourceInputs(
   config: Config.Config,
   declarativeModules: Array<BuildRunner.ModuleSkipInputs> = Array[],
 ): void {
+  declOwnsLib = config.lib_name match {
+  | Some(ln) -> declarativeModules.any(m -> m.moduleName == ln)
+  | None() -> false
+  };
+  if (declOwnsLib && !config.input_files.isEmpty()) {
+    throw SkipError.CompileFailureException{
+      message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
+    }
+  };
   makePath = (base: String, path: String) ~> {
     full = Path.join(base, path);
     if (config.canonize_paths) config.cwd.makeRelative(full) else full
   };
   FileCache.writeFiles(
     context,
-    config.input_files,
+    if (declOwnsLib) Array[] else config.input_files,
     config.dependencies,
-    config.lib_name,
+    if (declOwnsLib) None() else config.lib_name,
     makePath,
   );
   protectedMods = mutable UnorderedSet<String>[];
   for (depName => _ in config.dependencies) {
     _ = protectedMods.maybeInsert(depName)
   };
-  config.lib_name.each(ln -> _ = protectedMods.maybeInsert(ln));
+  if (!declOwnsLib) {
+    config.lib_name.each(ln -> _ = protectedMods.maybeInsert(ln))
+  };
   FileCache.writeDeclarativeModules(
     context,
     declarativeModules,
@@ -787,7 +798,7 @@ fun begin(
   // As getOrInitializeBackend: package environment directories may be new.
   FileCache.scaffoldPackageEnvDirs(context);
   runCompilerPhase("next/read_files", () ->
-    writeSourceInputs(context, effectiveConfig, declarativeModules)
+    writeSourceInputs(context, config, declarativeModules)
   );
   (effectiveConfig, planOpt)
 }

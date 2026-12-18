@@ -161,24 +161,30 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
     "module FpProbe;\nfun value(): Int { 42 }\nmodule end;\n",
   );
 
-  // 1. Initial build with compiler A compiles the package.
+  // 1. Initial build with compiler A compiles cc and fp-probe.
   first = build_with_skc(skargo, app_dir, target_dir, skc_a);
   T.expectTrue(first.success(), first.stderr);
+  T.expectTrue(
+    first.stderr.contains("Compiling: cc"),
+    `expected initial build to compile cc:\n${first.stderr}`,
+  );
   T.expectTrue(
     first.stderr.contains("Compiling: fp-probe"),
     `expected initial build to compile fp-probe:\n${first.stderr}`,
   );
 
-  // 2. Repeating with the same compiler A stays Fresh (no spurious rebuild).
+  // 2. Repeating with the same compiler A keeps fingerprinted units Fresh.
   same = build_with_skc(skargo, app_dir, target_dir, skc_a);
   T.expectTrue(same.success(), same.stderr);
   T.expectTrue(
-    same.stderr.contains("Fresh: fp-probe"),
-    `expected repeat build with same compiler to be Fresh:\n${same.stderr}`,
+    same.stderr.contains("Fresh: cc"),
+    `expected repeat build with same compiler to keep cc Fresh:\n${
+      same.stderr
+    }`,
   );
   T.expectTrue(
-    !same.stderr.contains("Compiling: fp-probe"),
-    `unexpected rebuild with unchanged compiler:\n${same.stderr}`,
+    !same.stderr.contains("Compiling: cc"),
+    `unexpected cc rebuild with unchanged compiler:\n${same.stderr}`,
   );
 
   // 3. Simulate a foreign state.db written by compiler A (different build-id
@@ -187,9 +193,9 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
   //    invalidate the fingerprint, discard the foreign state.db, and rebuild.
   databases = FileSystem.readFilesRecursive(
     Path.join(target_dir, ".fingerprints"),
-    f -> Path.basename(f) == "state.db" && f.contains("/fp-probe-"),
+    f -> Path.basename(f) == "state.db" && f.contains("/cc-"),
   ).toArray();
-  T.expectTrue(!databases.isEmpty(), "expected fp-probe state.db to exist");
+  T.expectTrue(!databases.isEmpty(), "expected cc state.db to exist");
   for (db in databases) {
     T.expectTrue(
       System.subprocess(
@@ -208,26 +214,26 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
   switched = build_with_skc(skargo, app_dir, target_dir, skc_b);
   T.expectTrue(switched.success(), switched.stderr);
   T.expectTrue(
-    switched.stderr.contains("Compiling: fp-probe"),
-    `switching compilers must rebuild instead of reporting Fresh:\n${
+    switched.stderr.contains("Compiling: cc"),
+    `switching compilers must rebuild cc instead of reporting Fresh:\n${
       switched.stderr
     }`,
   );
   T.expectTrue(
-    !switched.stderr.contains("Fresh: fp-probe"),
-    `switching compilers must not report fp-probe Fresh:\n${switched.stderr}`,
+    !switched.stderr.contains("Fresh: cc"),
+    `switching compilers must not report cc Fresh:\n${switched.stderr}`,
   );
   T.expectTrue(
     switched.stderr.contains("Discarding:"),
     `switching compilers must discard foreign state.db:\n${switched.stderr}`,
   );
 
-  // 4. Repeating with compiler B is now Fresh again.
+  // 4. Repeating with compiler B keeps fingerprinted units Fresh again.
   after = build_with_skc(skargo, app_dir, target_dir, skc_b);
   T.expectTrue(after.success(), after.stderr);
   T.expectTrue(
-    after.stderr.contains("Fresh: fp-probe"),
-    `expected repeat build with compiler B to be Fresh:\n${after.stderr}`,
+    after.stderr.contains("Fresh: cc"),
+    `expected repeat build with compiler B to keep cc Fresh:\n${after.stderr}`,
   )
 }
 

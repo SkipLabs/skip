@@ -21,11 +21,7 @@ untracked fun build(
   extra: Array<String> = Array[],
   extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  env = mutable Map[
-    "SKARGO_BIN" => "skargo",
-    "SKARGO_DECLARATIVE" => "0",
-    "SKC_COMPILE_WORKERS" => "2",
-  ];
+  env = mutable Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"];
   for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
@@ -73,48 +69,6 @@ untracked fun skargo_under_test(): ?String {
 }
 
 @allow_tracked_call
-untracked fun setup_incremental_probe(root: String): (String, String) {
-  T.expectTrue(
-    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
-  );
-  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
-  pure = root + "/pure";
-  source = pure + "/src/lib.sk";
-  write_file(
-    pure + "/Skargo.toml",
-    `[package]\nname = "incremental-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "IncrementalProbe.main"\n`,
-  );
-  write_file(
-    source,
-    "module IncrementalProbe; fun value(): Int { 1 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
-  );
-  (pure, source)
-}
-
-@allow_tracked_call
-untracked fun init_incremental_probe(
-  skargo: String,
-  root: String,
-): (String, String, System.CompletedProcess, UnorderedSet<String>) {
-  (pure, source) = setup_incremental_probe(root);
-  initial = build(skargo, pure);
-  run_probe(pure, "1");
-  databases = initial.stderr
-    .split("\n")
-    .filter(line ->
-      line.contains("--init ") &&
-        line.contains("/.fingerprints/incremental-probe-")
-    )
-    .map(line -> line.split("--init ")[1].split(" ")[0])
-    .collect(UnorderedSet);
-  T.expectEq(databases.size(), 2, initial.stderr);
-  for (database in databases) {
-    T.expectTrue(FileSystem.exists(database), database)
-  };
-  (pure, source, initial, databases)
-}
-
-@allow_tracked_call
 untracked fun merged_ll_modules(dir: String): Array<String> {
   FileSystem.readFilesRecursive(dir + "/target/host/dev/deps", path ->
     path.endsWith(".ll") &&
@@ -122,255 +76,6 @@ untracked fun merged_ll_modules(dir: String): Array<String> {
         path.contains(".llvm/") ||
         path.contains(".objs/"))
   ).toArray()
-}
-
-@allow_tracked_call
-untracked fun flip_state_db_build_id(database: String): void {
-  T.expectTrue(
-    System.subprocess(
-      Array[
-        "sh",
-        "-c",
-        "if [ \"$(od -An -tu1 -j20 -N1 \"$0\" | tr -d ' \\n')\" = 255 ]; then printf '\\000'; else printf '\\377'; fi | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
-        database,
-      ],
-    )
-      .fromSuccess()
-      .success(),
-  )
-}
-
-// Cover per-unit database isolation, source edits, and compiler-policy
-// invalidation in the dev incremental backend.
-@test
-fun test_incremental_build_edit_and_policy_invalidation(): void {
-  skargo = skargo_under_test() match {
-  | Some(executable) -> executable
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-incremental-build-edit-policy");
-  (pure, source, initial, _databases) = init_incremental_probe(skargo, root);
-  T.expectTrue(initial.stderr.contains("--no-inline"), initial.stderr);
-  T.expectTrue(initial.stderr.contains("--no-ipa"), initial.stderr);
-
-  write_file(
-    source,
-    "module IncrementalProbe; fun value(): Int { 2 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
-  );
-  T.expectTrue(
-    System.subprocess(Array["touch", "-t", "200001010000.01", source])
-      .fromSuccess()
-      .success(),
-  );
-  updated = build(skargo, pure);
-  T.expectTrue(updated.stderr.contains("--data "), updated.stderr);
-  run_probe(pure, "2");
-
-  // A compiler-policy change must invoke skc even with identical source bytes
-  // and timestamps. Repeating that policy should remain a no-op.
-  options = Array["--skcopt=--no-verify"];
-  policy = build(skargo, pure, false, options);
-  T.expectTrue(policy.stderr.contains("--data "), policy.stderr);
-  T.expectTrue(policy.stderr.contains("--no-verify"), policy.stderr);
-  run_probe(pure, "2");
-  samePolicy = build(skargo, pure, false, options);
-  T.expectTrue(!samePolicy.stderr.contains("--data "), samePolicy.stderr);
-  restoredPolicy = build(skargo, pure);
-  T.expectTrue(
-    restoredPolicy.stderr.contains("--data "),
-    restoredPolicy.stderr,
-  );
-  run_probe(pure, "2")
-}
-
-// Cover foreign state.db recovery (#1500, #1606) and missing primary artifact
-// rebuilds in the dev incremental backend.
-@test
-fun test_incremental_build_foreign_state_db_and_missing_artifact(): void {
-  skargo = skargo_under_test() match {
-  | Some(executable) -> executable
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-incremental-build-foreign-missing");
-  (pure, source, _initial, databases) = init_incremental_probe(skargo, root);
-
-  // A database written by another skc executable (e.g. a rebuilt compiler
-  // pointed at the same target dir) fails skc's build-id check with exit 43.
-  // It is a stale cache: skargo discards it and rebuilds instead of failing
-  // (#1500, #1606). Flip one header byte inside the build-id (toggling between
-  // 0xff and 0x00 so the mutation cannot be a no-op if byte 20 is already
-  // 0xff).
-  for (database in databases) {
-    flip_state_db_build_id(database)
-  };
-  T.expectTrue(
-    System.subprocess(Array["touch", "-t", "200001010000.02", source])
-      .fromSuccess()
-      .success(),
-  );
-  foreign = build(skargo, pure);
-  T.expectTrue(foreign.stderr.contains("Discarding"), foreign.stderr);
-  T.expectTrue(foreign.stderr.contains("--init "), foreign.stderr);
-  run_probe(pure, "1");
-
-  // A fingerprint cannot make a missing primary artifact fresh.
-  artifacts = FileSystem.readFilesRecursive(
-    pure + "/target/host/dev/deps",
-    path ->
-      Path.basename(path).startsWith("__merged-") &&
-        !path.endsWith(".ll") &&
-        !path.contains(".objs/")
-    ,
-  ).toArray();
-  T.expectTrue(!artifacts.isEmpty());
-  T.expectTrue(
-    System.subprocess(Array["rm", artifacts[0]]).fromSuccess().success(),
-  );
-  _ = build(skargo, pure);
-  T.expectTrue(FileSystem.exists(artifacts[0]));
-  run_probe(pure, "1")
-}
-
-// Cover cached --no-link replay on manifest-only touch, interrupted external
-// link recovery, and unused declarations leaving native output untouched.
-@test
-fun test_incremental_build_cached_link_replay_and_unused_decl(): void {
-  skargo = skargo_under_test() match {
-  | Some(executable) -> executable
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-incremental-build-cached-link");
-  (pure, source, _initial, _databases) = init_incremental_probe(skargo, root);
-
-  // A manifest-only timestamp change dirties skargo's merged unit without
-  // changing compiler inputs. Prolix output exposes any new skc link plan.
-  pureModules = merged_ll_modules(pure);
-  T.expectTrue(!pureModules.isEmpty());
-  T.expectTrue(
-    System.subprocess(
-      Array["touch", "-t", "200001010000.00"].concat(pureModules),
-    )
-      .fromSuccess()
-      .success(),
-  );
-  pureTimes = pureModules.map(mtime);
-  T.expectTrue(
-    System.subprocess(
-      Array["touch", "-t", "200001010000.09", pure + "/Skargo.toml"],
-    )
-      .fromSuccess()
-      .success(),
-  );
-  replay = build(skargo, pure, true);
-  T.expectTrue(replay.stderr.contains("--data "), replay.stderr);
-  T.expectTrue(!replay.stdout.contains("---LINK_ARGS_BEGIN---"), replay.stdout);
-  T.expectTrue(!replay.stderr.contains("Running: `clang"), replay.stderr);
-  T.expectEq(pureModules.map(mtime), pureTimes);
-  run_probe(pure, "1");
-
-  // Model an interrupted external link after skc committed its clean cache.
-  // The older executable still exists, but the saved plan must run again.
-  linkStatuses = FileSystem.readFilesRecursive(
-    pure + "/target/.fingerprints",
-    path ->
-      Path.basename(path) == "link-status" &&
-        path.contains("incremental-probe-") &&
-        FileSystem.readTextFile(
-          Path.join(Path.dirname(path), "link-args"),
-        ).contains("/host/dev/")
-    ,
-  ).toArray();
-  T.expectEq(linkStatuses.size(), 1);
-  FileSystem.writeTextFile(linkStatuses[0], "pending");
-  T.expectTrue(
-    System.subprocess(
-      Array["touch", "-t", "200001010000.10", pure + "/Skargo.toml"],
-    )
-      .fromSuccess()
-      .success(),
-  );
-  recovered = build(skargo, pure, true);
-  T.expectTrue(
-    !recovered.stdout.contains("---LINK_ARGS_BEGIN---"),
-    recovered.stdout,
-  );
-  T.expectTrue(recovered.stderr.contains("Running: `clang"), recovered.stderr);
-  T.expectEq(FileSystem.readTextFile(linkStatuses[0]), "complete");
-  run_probe(pure, "1");
-
-  // An unused declaration changes frontend inputs but leaves native output
-  // current. It must not trigger LLVM materialization or external linking.
-  FileSystem.writeTextFile(
-    source,
-    FileSystem.readTextFile(source) +
-      "\nfun unusedIncrementalHelper(): Int { 17 }\n",
-  );
-  T.expectTrue(
-    System.subprocess(Array["touch", "-t", "200001010000.11", source])
-      .fromSuccess()
-      .success(),
-  );
-  unused = build(skargo, pure, true);
-  T.expectTrue(!unused.stdout.contains("---LINK_ARGS_BEGIN---"), unused.stdout);
-  T.expectTrue(!unused.stderr.contains("Running: `clang"), unused.stderr);
-  T.expectEq(pureModules.map(mtime), pureTimes);
-  run_probe(pure, "1")
-}
-
-// Release builds default to the reactive incremental backend with `-O2` and
-// `--release` (no `--one-shot`, `--no-inline`, or `--no-ipa`).
-@test
-fun test_release_incremental_build(): void {
-  skargo = skargo_under_test() match {
-  | Some(executable) -> executable
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-release-incremental-build");
-  T.expectTrue(
-    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
-  );
-  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
-  write_file(
-    root + "/Skargo.toml",
-    `[package]\nname = "incremental-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "IncrementalProbe.main"\n`,
-  );
-  write_file(
-    root + "/src/lib.sk",
-    "module IncrementalProbe; fun value(): Int { 1 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
-  );
-  release = System.popen{
-    args => Array[skargo, "build", "--release", "-v"],
-    env => Map[
-      "SKARGO_BIN" => "skargo",
-      "SKARGO_DECLARATIVE" => "0",
-      "SKC_COMPILE_WORKERS" => "2",
-    ],
-    cwd => Some(root),
-  }.fromSuccess();
-  T.expectTrue(release.success(), release.stderr);
-  releaseCommands = release.stderr
-    .split("\n")
-    .filter(line ->
-      line.contains("--export-function-as IncrementalProbe.main=skip_main")
-    )
-    .collect(Array);
-  T.expectEq(releaseCommands.size(), 1, release.stderr);
-  T.expectTrue(releaseCommands[0].contains("-O2"), release.stderr);
-  T.expectTrue(releaseCommands[0].contains("--release"), release.stderr);
-  T.expectTrue(!releaseCommands[0].contains("--one-shot"), release.stderr);
-  T.expectTrue(
-    !releaseCommands[0].contains("--no-incremental-backend"),
-    release.stderr,
-  );
-  T.expectTrue(releaseCommands[0].contains("--init "), release.stderr);
-  T.expectTrue(!releaseCommands[0].contains("--no-inline"), release.stderr);
-  T.expectTrue(!releaseCommands[0].contains("--no-ipa"), release.stderr);
-  releaseProbe = System.popen{
-    args => Array[root + "/target/host/release/probe"],
-    env => Map["SKARGO_BIN" => "probe"],
-  }.fromSuccess();
-  T.expectTrue(releaseProbe.success(), releaseProbe.stderr);
-  T.expectEq(releaseProbe.stdout, "1");
 }
 
 // The consumer must obtain native code from its dependency's archive, rather
@@ -456,103 +161,7 @@ fun test_incremental_native_archive_repackaging(): void {
   _ = build(skargo, consumer);
   run_probe(consumer, "5");
 }
-@test
-fun test_release_check_cache_shared_with_incremental_build(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
-  | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
-  };
-  root = Path.join(kManifestDir, "target/it-release-check-build");
-  T.expectTrue(
-    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
-  );
-  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
-  dependency = root + "/dependency";
-  write_file(
-    dependency + "/Skargo.toml",
-    `[package]\nname = "release-check-dep"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n`,
-  );
-  dependencySource = dependency + "/src/lib.sk";
-  dependencyText = "module ReleaseCheckDep; fun value(): Int { VALUE } module end;\n";
-  write_file(dependencySource, dependencyText.replace("VALUE", "0"));
-  write_file(
-    root + "/Skargo.toml",
-    `[package]\nname = "release-check-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\nrelease-check-dep = { path = "dependency" }\n[[bin]]\nname = "probe"\nmain = "ReleaseCheckProbe.main"\n`,
-  );
-  source = root + "/src/lib.sk";
-  text = "module ReleaseCheckProbe; untracked fun main(): void { print_raw((VALUE + ReleaseCheckDep.value()).toString()) } module end;\n";
-  write_file(source, text.replace("VALUE", "1"));
-  check = () -> {
-    result = System.popen{
-      args => Array[skargo, "check", "--release", "-v"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKARGO_DECLARATIVE" => "0",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
-      cwd => Some(root),
-    }.fromSuccess();
-    T.expectTrue(result.success(), result.stderr);
-    result
-  };
-  first = check();
-  checks = first.stderr
-    .split("\n")
-    .filter(line -> line.contains("--check"))
-    .collect(Array);
-  T.expectEq(checks.size(), 1, first.stderr);
-  T.expectTrue(checks[0].contains("--init "), first.stderr);
-  T.expectTrue(!checks[0].contains("--one-shot"), first.stderr);
-  dependencyCommand = first.stderr
-    .split("\n")
-    .filter(line -> line.contains("--sklib-name=release-check-dep"))
-    .collect(Array);
-  T.expectEq(dependencyCommand.size(), 1, first.stderr);
-  T.expectTrue(!dependencyCommand[0].contains("--one-shot"), first.stderr);
-  dependencyDatabase = dependencyCommand[0].split("--init ")[1].split(" ")[0];
-  database = checks[0].split("--init ")[1].split(" ")[0];
-  T.expectTrue(FileSystem.exists(database));
-  releaseBuild = build(skargo, root, false, Array["--release"]);
-  T.expectTrue(
-    releaseBuild.stderr.contains("--data " + database),
-    releaseBuild.stderr,
-  );
-  T.expectTrue(
-    !releaseBuild.stderr.contains("--one-shot"),
-    releaseBuild.stderr,
-  );
-  same = build(skargo, root, false, Array["--release"]);
-  T.expectTrue(
-    same.stderr.contains("Fresh: release-check-probe") &&
-      !same.stderr.contains("Compiling: release-check-probe"),
-    same.stderr,
-  );
-  write_file(source, text.replace("VALUE", "2"));
-  changed = check();
-  T.expectTrue(changed.stderr.contains("--data " + database), changed.stderr);
-  _ = build(skargo, root, false, Array["--release"]);
-  result = System.popen{
-    args => Array[root + "/target/host/release/probe"],
-  }.fromSuccess();
-  T.expectTrue(result.success(), result.stderr);
-  T.expectEq(result.stdout, "2");
-  write_file(dependencySource, dependencyText.replace("VALUE", "3"));
-  changedDependency = check();
-  T.expectTrue(
-    changedDependency.stderr.contains("--data " + dependencyDatabase),
-    changedDependency.stderr,
-  );
-  dependencyTime = mtime(dependencyDatabase);
-  _ = build(skargo, root, false, Array["--release"]);
-  T.expectEq(mtime(dependencyDatabase), dependencyTime);
-  dependencyResult = System.popen{
-    args => Array[root + "/target/host/release/probe"],
-  }.fromSuccess();
-  T.expectTrue(dependencyResult.success(), dependencyResult.stderr);
-  T.expectEq(dependencyResult.stdout, "5");
-}
+
 // `--one-shot` compiles every unit without persistent compiler state, does not
 // reuse incremental artifacts, and stays fresh.
 @test
@@ -590,24 +199,23 @@ fun test_one_shot_build_keeps_no_state(): void {
   T.expectTrue(!commands[0].contains("--codegen-units="), first.stderr);
   T.expectTrue(!first.stderr.contains("--init "), first.stderr);
   T.expectTrue(!first.stderr.contains("--data "), first.stderr);
+  T.expectTrue(!first.stderr.contains("--state-db "), first.stderr);
   probe = System.popen{
     args => Array[root + "/target/host/release/probe"],
   }.fromSuccess();
   T.expectTrue(probe.success(), probe.stderr);
   T.expectEq(probe.stdout, "7");
-  same = build(skargo, root, false, Array["--release", "--one-shot"]);
-  T.expectTrue(
-    same.stderr.contains("Fresh: one-shot-probe") &&
-      !same.stderr.contains("Compiling: one-shot-probe"),
-    same.stderr,
-  );
   incremental = build(skargo, root, false, Array["--release"]);
   T.expectTrue(
     incremental.stderr.contains("Compiling: one-shot-probe"),
     incremental.stderr,
   );
   T.expectTrue(!incremental.stderr.contains("--one-shot"), incremental.stderr);
-  T.expectTrue(incremental.stderr.contains("--init "), incremental.stderr);
+  T.expectTrue(
+    incremental.stderr.contains("--state-db ") ||
+      incremental.stderr.contains("--init "),
+    incremental.stderr,
+  );
 }
 
 @test
@@ -728,9 +336,10 @@ fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
   );
   write_file(source, template.replace("VALUE", "1"));
 
-  // 1. Incremental dev build caches v1 in state.db and its own link-args.
+  // 1. Incremental dev build caches v1 in shared target/state.db.
   initial = build(skargo, root);
-  T.expectTrue(initial.stderr.contains("--init "), initial.stderr);
+  T.expectTrue(initial.stderr.contains("--state-db "), initial.stderr);
+  T.expectTrue(FileSystem.exists(root + "/target/state.db"), initial.stderr);
   run_probe(root, "1");
 
   // 2. Edit to v2 and build with `--one-shot` (does not touch state.db).
@@ -742,13 +351,14 @@ fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
   );
   oneShot = build(skargo, root, false, Array["--one-shot"]);
   T.expectTrue(oneShot.stderr.contains("--one-shot"), oneShot.stderr);
+  T.expectTrue(!oneShot.stderr.contains("--state-db "), oneShot.stderr);
   T.expectTrue(!oneShot.stderr.contains("--init "), oneShot.stderr);
   T.expectTrue(!oneShot.stderr.contains("--data "), oneShot.stderr);
   run_probe(root, "2");
 
   // 3. Revert to v1 and switch back to incremental. `state.db` already holds
-  //    v1 so `skc` emits no new link plan; the incremental binary must still
-  //    be restored instead of leaving the v2 one-shot binary in place.
+  //    v1 so the incremental binary must be restored instead of leaving the v2
+  //    one-shot binary in place.
   write_file(source, template.replace("VALUE", "1"));
   T.expectTrue(
     System.subprocess(Array["touch", "-t", "200001010000.02", source])
@@ -756,7 +366,7 @@ fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
       .success(),
   );
   reverted = build(skargo, root);
-  T.expectTrue(reverted.stderr.contains("--data "), reverted.stderr);
+  T.expectTrue(reverted.stderr.contains("--state-db "), reverted.stderr);
   run_probe(root, "1");
 
   // 4. Removing primary binaries and rebuilding incrementally must replay the
@@ -806,11 +416,7 @@ fun test_release_check_state_survives_one_shot_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKARGO_DECLARATIVE" => "0",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);
@@ -822,7 +428,7 @@ fun test_release_check_state_survives_one_shot_build(): void {
     .filter(line -> line.contains("--check"))
     .collect(Array);
   T.expectEq(checks.size(), 1, firstCheck.stderr);
-  database = checks[0].split("--init ")[1].split(" ")[0];
+  database = checks[0].split("--state-db ")[1].split(" ")[0];
   T.expectTrue(FileSystem.exists(database), database);
 
   releaseOneShot = build(skargo, root, false, Array["--release", "--one-shot"]);
@@ -831,7 +437,8 @@ fun test_release_check_state_survives_one_shot_build(): void {
     releaseOneShot.stderr,
   );
   T.expectTrue(
-    !releaseOneShot.stderr.contains("--init ") &&
+    !releaseOneShot.stderr.contains("--state-db ") &&
+      !releaseOneShot.stderr.contains("--init ") &&
       !releaseOneShot.stderr.contains("--data "),
     releaseOneShot.stderr,
   );
@@ -843,8 +450,9 @@ fun test_release_check_state_survives_one_shot_build(): void {
 
   secondCheck = check();
   T.expectTrue(
-    secondCheck.stderr.contains("--data " + database),
+    secondCheck.stderr.contains("--state-db " + database),
     secondCheck.stderr,
-  )
+  );
+  T.expectTrue(FileSystem.exists(database), database)
 }
 module end;

@@ -144,6 +144,9 @@ fun create_bctx(
       ws.package.manifest.profile_mcpu(opts.build_config.requested_profile),
     )
   };
+  explicit_lib =
+    opts.explicit_lib ||
+    opts.filter is CompileFilterOnly{lib => LibRuleTrue _};
   BuildContext{
     ws,
     gctx,
@@ -152,8 +155,7 @@ fun create_bctx(
     unit_graph,
     target_dir,
     target_data,
-    explicit_lib => opts.explicit_lib ||
-      opts.filter is CompileFilterOnly{lib => LibRuleTrue _},
+    explicit_lib,
   }
 }
 
