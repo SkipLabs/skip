@@ -1,0 +1,530 @@
+module Skapi;
+
+// Typed in-memory Skip-to-Skip RPC dispatch (zero JSON parsing on the hot path).
+class RpcRequest(
+  id: String,
+  opName: String,
+  params: Params = Params::empty(),
+  headers: Map<String, String> = Map[],
+)
+
+class RpcResponse(
+  id: String,
+  status: Int,
+  result: Result<OpResponse, ServiceError>,
+)
+
+private fun isProtoIdentStart(c: Char): Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+private fun isProtoIdentChar(c: Char): Bool {
+  isProtoIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+private fun isValidProtoIdent(s: String): Bool {
+  chars = s.chars();
+  !chars.isEmpty() && isProtoIdentStart(chars[0]) && chars.all(isProtoIdentChar)
+}
+
+private fun validateProtoPackage(pkg: String): void {
+  invariant(!pkg.isEmpty(), "Protobuf package name cannot be empty");
+  for (seg in pkg.split(".")) {
+    invariant(
+      isValidProtoIdent(seg),
+      `Invalid Protobuf package name '${pkg}' (segment '${seg}' must match [A-Za-z_][A-Za-z0-9_]*)`,
+    )
+  }
+}
+
+private fun sanitizeProtoIdent(s: String, fallback: String): String {
+  out = mutable Vector<Char>[];
+  for (c in s.chars()) {
+    if (isProtoIdentChar(c)) {
+      out.push(c)
+    } else {
+      out.push('_')
+    }
+  };
+  res = String::fromChars(out.toArray());
+  if (res.isEmpty()) {
+    fallback
+  } else if (!isProtoIdentStart(res.chars()[0])) {
+    `f_${res}`
+  } else {
+    res
+  }
+}
+
+private fun toProtoPascalCase(s: String, fallback: String = "Service"): String {
+  out = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  flush = () -> {
+    if (!cur.isEmpty()) {
+      first = cur[0].capitalize();
+      rest = if (cur.size() > 1) {
+        String::fromChars(cur.slice(1, cur.size()).toArray())
+      } else {
+        ""
+      };
+      out.push(`${first}${rest}`);
+      cur.clear()
+    }
+  };
+  for (c in s.chars()) {
+    if (
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9')
+    ) {
+      cur.push(c)
+    } else {
+      flush()
+    }
+  };
+  flush();
+  joined = out.toArray().join("");
+  if (joined.isEmpty()) {
+    fallback
+  } else if (!isProtoIdentStart(joined.chars()[0])) {
+    `N${joined}`
+  } else {
+    joined
+  }
+}
+
+private fun paramTypeToProto(kind: ParamType): String {
+  kind match {
+  | PString() -> "string"
+  | PInt() -> "int64"
+  | PBool() -> "bool"
+  | PStringArray() -> "repeated string"
+  }
+}
+
+private fun isValidJsonRpcId(v: JSON.Value): Bool {
+  v match {
+  | JSON.Null()
+  | JSON.String _
+  | JSON.IntNumber _
+  | JSON.FloatNumber _ ->
+    true
+  | _ -> false
+  }
+}
+
+private fun jsonRpcErrorObj(
+  id: JSON.Value,
+  code: Int,
+  message: String,
+  data: ?JSON.Value = None(),
+): JSON.Object {
+  errFields = mutable Map<String, JSON.Value>[
+    "code" => JSON.IntNumber(code),
+    "message" => JSON.String(message),
+  ];
+  data.each(d -> errFields.set("data", d));
+  JSON.Object(
+    Map[
+      "jsonrpc" => JSON.String("2.0"),
+      "id" => id,
+      "error" => JSON.Object(errFields.chill()),
+    ],
+  )
+}
+
+// Maps application-level ServiceErrors from handlers/auth to JSON-RPC server
+// error codes, keeping -32601/-32602 strictly reserved for protocol-level
+// method lookup and parameter validation failures.
+private fun appErrorToJsonRpcCode(err: ServiceError): Int {
+  err.status match {
+  | 400 -> -32000
+  | 401 -> -32001
+  | 403 -> -32003
+  | 404 -> -32004
+  | 405 -> -32005
+  | 409 -> -32009
+  | 415 -> -32015
+  | 429 -> -32029
+  | s if (s >= 400 && s < 500) -> -32000
+  | _ -> -32603
+  }
+}
+
+private fun serviceErrorFromHttpResponse(httpErr: HttpResponse): ServiceError {
+  fallbackCode = httpErr.status match {
+  | 401 -> "unauthorized"
+  | 403 -> "forbidden"
+  | s if (s >= 500) -> "internal_error"
+  | _ -> "auth_error"
+  };
+  fallbackMsg = httpErr.status match {
+  | 401 -> "Unauthorized"
+  | 403 -> "Forbidden"
+  | s if (s >= 500) -> "Internal server error"
+  | _ -> `HTTP ${httpErr.status}`
+  };
+  try {
+    obj = JSON.decode(httpErr.body).expectObject();
+    errObj = obj["error"].expectObject();
+    code = errObj["code"].expectString();
+    msg = errObj["message"].expectString();
+    ServiceError(httpErr.status, code, msg)
+  } catch {
+  | _ -> ServiceError(httpErr.status, fallbackCode, fallbackMsg)
+  }
+}
+
+// Compute proto3 default JSON camelCase field name (`page_size` -> `pageSize`).
+private fun protoFieldJsonName(fieldName: String): String {
+  out = mutable Vector<Char>[];
+  capNext = false;
+  for (c in fieldName.chars()) {
+    if (c == '_') {
+      !capNext = true
+    } else if (capNext && c >= 'a' && c <= 'z') {
+      out.push(Char::fromCode(c.code() - 32));
+      !capNext = false
+    } else {
+      out.push(c);
+      !capNext = false
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+extension class ReactiveService {
+  // Generate a Protobuf 3 / gRPC service specification from declared operations.
+  fun protoSpec(packageName: ?String = None()): String {
+    pkg = packageName match {
+    | Some(p) ->
+      validateProtoPackage(p);
+      p
+    | None() ->
+      sanitized = sanitizeProtoIdent(this.name.lowercase(), "skapi_service");
+      validateProtoPackage(sanitized);
+      sanitized
+    };
+    svcName = toProtoPascalCase(this.name, "Service");
+    seenTopLevel = mutable UnorderedSet<String>[svcName];
+    seenOps = mutable UnorderedSet<String>[];
+    opNames = mutable Vector<String>[];
+    for (op in this.operations) {
+      opPascal = toProtoPascalCase(op.name, "Operation");
+      invariant(
+        seenOps.maybeInsert(opPascal),
+        `Protobuf RPC name collision: operation '${
+          op.name
+        }' maps to duplicate PascalCase identifier '${opPascal}'`,
+      );
+      reqMsg = `${opPascal}Request`;
+      invariant(
+        seenTopLevel.maybeInsert(reqMsg),
+        `Protobuf top-level name collision: message '${reqMsg}' for operation '${
+          op.name
+        }' collides with another package-level symbol`,
+      );
+      respMsg = op match {
+      | StreamOp _ -> `${opPascal}Event`
+      | _ -> `${opPascal}Response`
+      };
+      invariant(
+        seenTopLevel.maybeInsert(respMsg),
+        `Protobuf top-level name collision: message '${respMsg}' for operation '${
+          op.name
+        }' collides with another package-level symbol`,
+      );
+      opNames.push(opPascal)
+    };
+    lines = mutable Vector<String>[
+      `syntax = "proto3";`,
+      `package ${pkg};`,
+      "",
+      `service ${svcName} {`,
+    ];
+    for (i in Range(0, this.operations.size())) {
+      op = this.operations[i];
+      opPascal = opNames[i];
+      retType = op match {
+      | StreamOp _ -> `stream ${opPascal}Event`
+      | _ -> `${opPascal}Response`
+      };
+      lines.push(`  rpc ${opPascal}(${opPascal}Request) returns (${retType});`)
+    };
+    lines.push("}");
+    lines.push("");
+    for (i in Range(0, this.operations.size())) {
+      op = this.operations[i];
+      opPascal = opNames[i];
+      lines.push(`message ${opPascal}Request {`);
+      seenFields = mutable UnorderedSet<String>[];
+      seenJsonFields = mutable UnorderedSet<String>[];
+      for ((idx, p) in op.params.items()) {
+        fieldName = sanitizeProtoIdent(p.name, `field_${idx + 1}`);
+        invariant(
+          seenFields.maybeInsert(fieldName),
+          `Protobuf field name collision in '${op.name}': parameter '${
+            p.name
+          }' maps to duplicate identifier '${fieldName}'`,
+        );
+        jsonName = protoFieldJsonName(fieldName);
+        invariant(
+          seenJsonFields.maybeInsert(jsonName),
+          `Protobuf JSON field name collision in '${op.name}': parameter '${
+            p.name
+          }' maps to duplicate proto3 JSON camelCase name '${jsonName}'`,
+        );
+        fieldDecl = p.kind match {
+        | PStringArray() -> `${paramTypeToProto(p.kind)} ${fieldName}`
+        | _ ->
+          if (!p.isEffectivelyRequired()) {
+            `optional ${paramTypeToProto(p.kind)} ${fieldName}`
+          } else {
+            `${paramTypeToProto(p.kind)} ${fieldName}`
+          }
+        };
+        lines.push(`  ${fieldDecl} = ${idx + 1};`)
+      };
+      lines.push("}");
+      op match {
+      | StreamOp _ ->
+        lines.push(`message ${opPascal}Event {`);
+        lines.push("  string json_payload = 1;");
+        lines.push("}")
+      | _ ->
+        lines.push(`message ${opPascal}Response {`);
+        lines.push("  int32 status = 1;");
+        lines.push("  string json_payload = 2;");
+        lines.push("}")
+      };
+      lines.push("")
+    };
+    lines.toArray().join("\n")
+  }
+}
+
+extension mutable class ServiceRuntime {
+  // Typed in-memory Skip-to-Skip RPC dispatch (zero JSON parsing on the hot path).
+  mutable fun dispatchRpc(req: RpcRequest): RpcResponse {
+    this.service.byName.maybeGet(req.opName) match {
+    | None() ->
+      err = ServiceError::notFound(`Unknown operation '${req.opName}'`);
+      RpcResponse(req.id, 404, Failure(err))
+    | Some(op) ->
+      normHeaders = static::normalizeHeaders(req.headers) match {
+      | Failure(err) -> return RpcResponse(req.id, err.status, Failure(err))
+      | Success(h) -> h
+      };
+      this.authorize(op, normHeaders) match {
+      | Failure(httpErr) ->
+        err = serviceErrorFromHttpResponse(httpErr);
+        RpcResponse(req.id, err.status, Failure(err))
+      | Success(principal) ->
+        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+          t = v.trim();
+          if (t.isEmpty()) None() else Some(t)
+        });
+        enriched = req.params.withContext(principal, lastEventId);
+        this.callResponse(req.opName, enriched) match {
+        | Success(resp) ->
+          status = resp match {
+          | JsonResponse(_, s, _) -> s
+          | RawResponse(_, _, s, _) -> s
+          | NoContentResponse _ -> 204
+          };
+          RpcResponse(req.id, status, Success(resp))
+        | Failure(err) -> RpcResponse(req.id, err.status, Failure(err))
+        }
+      }
+    }
+  }
+
+  private mutable fun dispatchSingleJsonRpc(
+    item: JSON.Value,
+    normHeaders: Map<String, String>,
+  ): ?JSON.Value {
+    item match {
+    | JSON.Object(obj) ->
+      hasId = obj.containsKey("id");
+      idVal: JSON.Value = obj.maybeGet("id") match {
+      | None() -> JSON.Null()
+      | Some(v) ->
+        if (!isValidJsonRpcId(v)) {
+          return Some(
+            jsonRpcErrorObj(JSON.Null(), -32600, "Invalid Request: invalid id"),
+          )
+        };
+        v
+      };
+      obj.maybeGet("jsonrpc") match {
+      | Some(JSON.String("2.0")) -> void
+      | _ ->
+        return Some(
+          jsonRpcErrorObj(
+            idVal,
+            -32600,
+            "Invalid Request: jsonrpc must be 2.0",
+          ),
+        )
+      };
+      methodName = obj.maybeGet("method") match {
+      | Some(JSON.String(m)) if (!m.isEmpty()) -> m
+      | _ ->
+        return Some(
+          jsonRpcErrorObj(idVal, -32600, "Invalid Request: missing method"),
+        )
+      };
+      op = this.service.byName.maybeGet(methodName) match {
+      | Some(o) -> o
+      | None() ->
+        if (!hasId) return None();
+        return Some(
+          jsonRpcErrorObj(idVal, -32601, `Method not found: '${methodName}'`),
+        )
+      };
+      principal = this.authorize(op, normHeaders) match {
+      | Failure(httpErr) ->
+        if (!hasId) return None();
+        err = serviceErrorFromHttpResponse(httpErr);
+        safe = err.sanitizedForHttp();
+        return Some(
+          jsonRpcErrorObj(
+            idVal,
+            appErrorToJsonRpcCode(safe),
+            safe.message,
+            Some(safe.toJson()),
+          ),
+        )
+      | Success(p) -> p
+      };
+      rawParams = obj.maybeGet("params") match {
+      | None() -> Map<String, JSON.Value>[]
+      | Some(JSON.Object(pm)) -> pm
+      | Some(JSON.Array(arr)) ->
+        if (arr.size() > op.params.size()) {
+          if (!hasId) return None();
+          return Some(
+            jsonRpcErrorObj(
+              idVal,
+              -32602,
+              `Invalid params: expected at most ${op.params.size()} positional arguments, got ${arr.size()}`,
+            ),
+          )
+        };
+        m = mutable Map<String, JSON.Value>[];
+        for (i in Range(0, arr.size())) {
+          m.set(op.params[i].name, arr[i])
+        };
+        m.chill()
+      | Some(_) ->
+        if (!hasId) return None();
+        return Some(
+          jsonRpcErrorObj(
+            idVal,
+            -32602,
+            "Invalid params: expected JSON object or array",
+          ),
+        )
+      };
+      Params::validate(op.params, rawParams) match {
+      | Failure(err) ->
+        if (!hasId) return None();
+        safe = err.sanitizedForHttp();
+        code = if (safe.status == 400) -32602 else -32603;
+        Some(jsonRpcErrorObj(idVal, code, safe.message, Some(safe.toJson())))
+      | Success(validated) ->
+        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+          t = v.trim();
+          if (t.isEmpty()) None() else Some(t)
+        });
+        enriched = validated.withContext(principal, lastEventId);
+        this.callResponse(methodName, enriched) match {
+        | Failure(err) ->
+          if (!hasId) return None();
+          safe = err.sanitizedForHttp();
+          Some(
+            jsonRpcErrorObj(
+              idVal,
+              appErrorToJsonRpcCode(safe),
+              safe.message,
+              Some(safe.toJson()),
+            ),
+          )
+        | Success(resp) ->
+          if (!hasId) return None();
+          resJson: JSON.Value = resp match {
+          | JsonResponse(body, _, _) -> body
+          | RawResponse(body, _, _, _) -> JSON.String(body)
+          | NoContentResponse _ -> JSON.Null()
+          };
+          Some(
+            JSON.Object(
+              Map[
+                "jsonrpc" => JSON.String("2.0"),
+                "id" => idVal,
+                "result" => resJson,
+              ],
+            ),
+          )
+        }
+      }
+    | _ -> Some(jsonRpcErrorObj(JSON.Null(), -32600, "Invalid Request"))
+    }
+  }
+
+  // Full JSON-RPC 2.0 dispatcher (single requests, bounded batches,
+  // positional & named params, notifications, auth).
+  mutable fun dispatchJsonRpc(
+    payload: String,
+    headers: Map<String, String> = Map[],
+    maxBatchSize: Int = 100,
+  ): String {
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      return jsonRpcErrorObj(
+        JSON.Null(),
+        -32600,
+        safe.message,
+        Some(safe.toJson()),
+      ).encode()
+    | Success(h) -> h
+    };
+    decoded = try {
+      Success(JSON.decode(payload.trim()))
+    } catch {
+    | exn -> Failure(exn.getMessage())
+    };
+    decoded match {
+    | Failure(msg) ->
+      jsonRpcErrorObj(JSON.Null(), -32700, `Parse error: ${msg}`).encode()
+    | Success(JSON.Array(items)) ->
+      if (items.isEmpty()) {
+        return jsonRpcErrorObj(
+          JSON.Null(),
+          -32600,
+          "Invalid Request: empty batch",
+        ).encode()
+      };
+      if (maxBatchSize < 1 || items.size() > maxBatchSize) {
+        return jsonRpcErrorObj(
+          JSON.Null(),
+          -32600,
+          `Invalid Request: batch size ${items.size()} exceeds limit ${maxBatchSize}`,
+        ).encode()
+      };
+      responses = mutable Vector<JSON.Value>[];
+      for (it in items) {
+        this.dispatchSingleJsonRpc(it, normHeaders).each(r -> responses.push(r))
+      };
+      if (responses.isEmpty()) "" else JSON.Array(responses.chill()).encode()
+    | Success(single) ->
+      this.dispatchSingleJsonRpc(single, normHeaders) match {
+      | None() -> ""
+      | Some(resp) -> resp.encode()
+      }
+    }
+  }
+}
+
+module end;

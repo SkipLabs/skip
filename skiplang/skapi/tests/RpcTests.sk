@@ -1,0 +1,385 @@
+module alias T = SKTest;
+
+module SkapiTests;
+
+@test
+fun testSkapiJsonRpcTypedRpcAndProtoSpec(): void {
+  svc = buildWave8DemoService();
+
+  // 1. Auto-generated Protobuf 3 / gRPC spec (including optional scalars).
+  proto = svc.protoSpec();
+  T.expectTrue(proto.contains(`syntax = "proto3";`));
+  T.expectTrue(proto.contains(`package demo_service;`));
+  T.expectTrue(proto.contains(`service DemoService {`));
+  T.expectTrue(
+    proto.contains(
+      `rpc CreateItem(CreateItemRequest) returns (CreateItemResponse);`,
+    ),
+  );
+  T.expectTrue(
+    proto.contains(
+      `rpc WatchItems(WatchItemsRequest) returns (stream WatchItemsEvent);`,
+    ),
+  );
+  T.expectTrue(proto.contains(`  string key = 1;`));
+  T.expectTrue(proto.contains(`  int64 value = 2;`));
+  T.expectTrue(proto.contains(`  optional bool failAfterWrite = 3;`));
+  T.expectTrue(proto.contains(`  repeated string tags = 1;`));
+  T.expectTrue(proto.contains(`  optional string note = 2;`));
+
+  // Custom valid package name.
+  customProto = svc.protoSpec(Some("acme.v1.demo"));
+  T.expectTrue(customProto.contains(`package acme.v1.demo;`));
+
+  rt = svc.open{};
+  try {
+    // 2. JSON-RPC 2.0 parse error (-32700), method not found (-32601),
+    //    invalid version / missing method (-32600).
+    parseErr = JSON.decode(rt.dispatchJsonRpc("{not-json")).expectObject();
+    T.expectEq(parseErr["error"].expectObject()["code"].expectInt(), -32700);
+    T.expectTrue(parseErr["id"] is JSON.Null());
+
+    badVer = JSON.decode(
+      rt.dispatchJsonRpc(`{"jsonrpc":"1.0","method":"getItem","id":2}`),
+    ).expectObject();
+    T.expectEq(badVer["error"].expectObject()["code"].expectInt(), -32600);
+    T.expectEq(badVer["id"].expectInt(), 2);
+
+    unknown = JSON.decode(
+      rt.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"doesNotExist","id":1}`),
+    ).expectObject();
+    T.expectEq(unknown["error"].expectObject()["code"].expectInt(), -32601);
+    T.expectEq(unknown["id"].expectInt(), 1);
+
+    // Invalid JSON-RPC id types (object, array, boolean) MUST fail with -32600,
+    // echo id=null, and NOT execute the mutation!
+    for (badId in Array[`{}`, `[]`, `true`]) {
+      resp = JSON.decode(
+        rt.dispatchJsonRpc(
+          `{"jsonrpc":"2.0","method":"createItem","params":{"key":"bad_id","value":99},"id":${badId}}`,
+        ),
+      ).expectObject();
+      T.expectEq(resp["error"].expectObject()["code"].expectInt(), -32600);
+      T.expectTrue(resp["id"] is JSON.Null())
+    };
+    // Verify no side effect occurred from invalid-id mutations, AND verify
+    // handler-level 404 maps to -32004 (NOT protocol -32601 Method not found!).
+    notFoundResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"bad_id"},"id":"nf-1"}`,
+      ),
+    ).expectObject();
+    T.expectEq(
+      notFoundResp["error"].expectObject()["code"].expectInt(),
+      -32004,
+    );
+    T.expectEq(notFoundResp["id"].expectString(), "nf-1");
+
+    // Named params call.
+    r1 = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"x","value":11},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(r1["jsonrpc"].expectString(), "2.0");
+    T.expectEq(r1["id"].expectInt(), 1);
+    T.expectEq(r1["result"].expectObject()["stored"].expectInt(), 11);
+
+    // Positional params call (JSON-RPC 2.0 §4.2) & too-many positional args (-32602).
+    rPos = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":["pos",15],"id":"p1"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rPos["result"].expectObject()["key"].expectString(), "pos");
+    T.expectEq(rPos["result"].expectObject()["stored"].expectInt(), 15);
+
+    rTooMany = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":["pos","extra"],"id":"p2"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rTooMany["error"].expectObject()["code"].expectInt(), -32602);
+
+    // Missing required param -> -32602 Invalid params.
+    rMissing = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"only"},"id":"p3"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rMissing["error"].expectObject()["code"].expectInt(), -32602);
+
+    // 3. JSON-RPC 2.0 notification (no id -> empty response, side effect applied).
+    notif = rt.dispatchJsonRpc(
+      `{"jsonrpc":"2.0","method":"createItem","params":{"key":"y","value":20}}`,
+    );
+    T.expectEq(notif, "");
+
+    // 4. Empty batch -> -32600; oversized batch -> -32600; all-notification batch -> "".
+    emptyBatch = JSON.decode(rt.dispatchJsonRpc("[]")).expectObject();
+    T.expectEq(emptyBatch["error"].expectObject()["code"].expectInt(), -32600);
+
+    overBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":1},{"jsonrpc":"2.0","method":"getItem","params":{"key":"y"},"id":2}]`,
+        Map[],
+        1,
+      ),
+    ).expectObject();
+    T.expectEq(overBatch["error"].expectObject()["code"].expectInt(), -32600);
+
+    allNotifs = rt.dispatchJsonRpc(
+      `[{"jsonrpc":"2.0","method":"createItem","params":{"key":"n1","value":3}},{"jsonrpc":"2.0","method":"createItem","params":{"key":"n2","value":4}}]`,
+    );
+    T.expectEq(allNotifs, "");
+
+    // 5. JSON-RPC 2.0 batch with 2 queries + 1 real notification (no id) + 1 auth error -> 3 responses.
+    batchRaw = rt.dispatchJsonRpc(
+      `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":10},{"jsonrpc":"2.0","method":"createItem","params":{"key":"z","value":5}},{"jsonrpc":"2.0","method":"getItem","params":{"key":"y"},"id":11},{"jsonrpc":"2.0","method":"deleteItem","params":{"key":"x"},"id":12}]`,
+      Map["Authorization" => "Bearer user-token"],
+    );
+    batchArr = JSON.decode(batchRaw).expectArray().value;
+    T.expectEq(batchArr.size(), 3);
+    b0 = batchArr[0].expectObject();
+    T.expectEq(b0["id"].expectInt(), 10);
+    T.expectEq(b0["result"].expectObject()["doubled"].expectInt(), 22);
+    T.expectEq(b0["result"].expectObject()["who"].expectString(), "bob");
+    b1 = batchArr[1].expectObject();
+    T.expectEq(b1["id"].expectInt(), 11);
+    T.expectEq(b1["result"].expectObject()["doubled"].expectInt(), 40);
+    b2 = batchArr[2].expectObject();
+    T.expectEq(b2["id"].expectInt(), 12);
+    T.expectEq(b2["error"].expectObject()["code"].expectInt(), -32003);
+
+    // Notification inside batch applied side effect (`z` -> doubled 10).
+    zResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"z"},"id":13}`,
+      ),
+    ).expectObject();
+    T.expectEq(zResp["result"].expectObject()["doubled"].expectInt(), 10);
+
+    // 401 Unauthorized -> -32001.
+    unauthRpc = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"deleteItem","params":{"key":"x"},"id":14}`,
+      ),
+    ).expectObject();
+    T.expectEq(unauthRpc["error"].expectObject()["code"].expectInt(), -32001);
+
+    // 6. Typed in-memory Skip-to-Skip RPC (success + 404/401/403/400).
+    binRes = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "req-1",
+        "getItem",
+        Skapi.Params(Map["key" => JSON.String("x")]),
+        Map["Authorization" => "Bearer admin-token"],
+      ),
+    );
+    T.expectEq(binRes.status, 200);
+    T.expectEq(
+      JSON.decode(binRes.result.fromSuccess().encodeText())
+        .expectObject()
+        ["who"].expectString(),
+      "alice",
+    );
+
+    T.expectEq(
+      rt.dispatchRpc(Skapi.RpcRequest("req-404", "noSuchOp")).status,
+      404,
+    );
+    T.expectEq(
+      rt.dispatchRpc(
+        Skapi.RpcRequest(
+          "req-401",
+          "deleteItem",
+          Skapi.Params(Map["key" => JSON.String("x")]),
+        ),
+      ).status,
+      401,
+    );
+    T.expectEq(
+      rt.dispatchRpc(
+        Skapi.RpcRequest(
+          "req-403",
+          "deleteItem",
+          Skapi.Params(Map["key" => JSON.String("x")]),
+          Map["Authorization" => "Bearer user-token"],
+        ),
+      ).status,
+      403,
+    );
+    T.expectEq(
+      rt.dispatchRpc(
+        Skapi.RpcRequest(
+          "req-400",
+          "createItem",
+          Skapi.Params(Map["key" => JSON.String("only")]),
+        ),
+      ).status,
+      400,
+    );
+
+    binDel = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "req-2",
+        "deleteItem",
+        Skapi.Params(Map["key" => JSON.String("x")]),
+        Map["Authorization" => "Bearer admin-token"],
+      ),
+    );
+    T.expectEq(binDel.status, 204)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiRpcEdgeCasesProtoValidationAndErrorCodes(): void {
+  // 1. Handler 400 -> -32000 (not -32602), and non-401/403 auth errors (e.g. 429)
+  //    propagate their true HTTP status in both dispatchRpc and dispatchJsonRpc.
+  b = Skapi.ServiceBuilder::create("rpc-edge", "1.0.0", "RPC edge", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer rate-limited") ->
+        Failure(Skapi.ServiceError(429, "rate_limited", "Too many requests"))
+      | Some("Bearer ok") -> Success(Skapi.Principal("u", Array[]))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .query(
+      "check-biz",
+      "Returns handler-level 400 and uses hyphenated param",
+      Array[
+        Skapi.ParamSpec{
+          name => "page-size",
+          kind => Skapi.PInt(),
+          required => false,
+          defaultValue => Some(JSON.IntNumber(10)),
+        },
+      ],
+      (_, _, p) ~> {
+        if (p.getInt("page-size") < 0) {
+          Failure(Skapi.ServiceError::badRequest("page-size must be >= 0"))
+        } else {
+          Success(JSON.IntNumber(p.getInt("page-size")))
+        }
+      },
+    ){requireAuth => true};
+
+  svc = b.build();
+
+  // Hyphenated param sanitized to `page_size` and marked `optional`.
+  spec = svc.protoSpec();
+  T.expectTrue(spec.contains(`  optional int64 page_size = 1;`));
+
+  // Invalid package names rejected (injection / hyphen / empty segment).
+  for (badPkg in Array["bad-pkg", "a..b", "foo;\nservice Evil {}", "1abc"]) {
+    failed = false;
+    try {
+      _ = svc.protoSpec(Some(badPkg))
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed, `expected protoSpec to reject package '${badPkg}'`)
+  };
+
+  rt = svc.open{};
+  try {
+    // Handler-level 400 maps to -32000 (application error, not -32602).
+    biz400 = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"check-biz","params":{"page-size":-5},"id":1}`,
+        Map["Authorization" => "Bearer ok"],
+      ),
+    ).expectObject();
+    T.expectEq(biz400["error"].expectObject()["code"].expectInt(), -32000);
+
+    // AuthProvider 429 propagates as 429 in dispatchRpc and -32029 in JSON-RPC.
+    rpc429 = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "rl-1",
+        "check-biz",
+        Skapi.Params::empty(),
+        Map["Authorization" => "Bearer rate-limited"],
+      ),
+    );
+    T.expectEq(rpc429.status, 429);
+    T.expectEq(rpc429.result.fromFailure().code, "rate_limited");
+
+    jrpc429 = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"check-biz","id":2}`,
+        Map["Authorization" => "Bearer rate-limited"],
+      ),
+    ).expectObject();
+    T.expectEq(jrpc429["error"].expectObject()["code"].expectInt(), -32029)
+  } finally {
+    rt.close()
+  };
+
+  // 2. Protobuf PascalCase RPC name collision detection (`getItem` vs `get_item`).
+  bOpCol = Skapi.ServiceBuilder::create("opcol", "1.0.0", "col", _ ~> 0);
+  _ = bOpCol
+    .query("getItem", "a", Array[], (_, _, _) ~> Success(JSON.Null()))
+    .query("get_item", "b", Array[], (_, _, _) ~> Success(JSON.Null()));
+  opColFailed = false;
+  try {
+    _ = bOpCol.build().protoSpec()
+  } catch {
+  | _ -> !opColFailed = true
+  };
+  T.expectTrue(opColFailed);
+
+  // 3. Protobuf field name collision detection (`page-size` vs `page_size`).
+  bFldCol = Skapi.ServiceBuilder::create("fldcol", "1.0.0", "col", _ ~> 0);
+  _ = bFldCol.query(
+    "list",
+    "a",
+    Array[
+      Skapi.ParamSpec{name => "page-size", kind => Skapi.PInt()},
+      Skapi.ParamSpec{name => "page_size", kind => Skapi.PInt()},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  fldColFailed = false;
+  try {
+    _ = bFldCol.build().protoSpec()
+  } catch {
+  | _ -> !fldColFailed = true
+  };
+  T.expectTrue(fldColFailed);
+
+  // 4. Protobuf top-level service vs generated message collision (`foo-request` + op `foo`).
+  bSvcCol = Skapi.ServiceBuilder::create("foo-request", "1.0.0", "col", _ ~> 0);
+  _ = bSvcCol.query("foo", "a", Array[], (_, _, _) ~> Success(JSON.Null()));
+  svcColFailed = false;
+  try {
+    _ = bSvcCol.build().protoSpec()
+  } catch {
+  | _ -> !svcColFailed = true
+  };
+  T.expectTrue(svcColFailed);
+
+  // 5. Protobuf proto3 JSON camelCase field collision (`page_size` vs `pageSize`).
+  bJsonCol = Skapi.ServiceBuilder::create("jsoncol", "1.0.0", "col", _ ~> 0);
+  _ = bJsonCol.query(
+    "list",
+    "a",
+    Array[
+      Skapi.ParamSpec{name => "page_size", kind => Skapi.PInt()},
+      Skapi.ParamSpec{name => "pageSize", kind => Skapi.PInt()},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  jsonColFailed = false;
+  try {
+    _ = bJsonCol.build().protoSpec()
+  } catch {
+  | _ -> !jsonColFailed = true
+  };
+  T.expectTrue(jsonColFailed)
+}
+
+module end;
