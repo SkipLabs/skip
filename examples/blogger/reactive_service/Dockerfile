@@ -1,7 +1,7 @@
 FROM node:22.13.1-alpine3.21
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 EXPOSE 8080 8081
