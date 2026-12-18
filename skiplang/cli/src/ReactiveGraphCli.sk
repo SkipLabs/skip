@@ -1,0 +1,366 @@
+module Cli;
+
+const kCliInputsStage: String = "cli_inputs";
+const kCliEnvDir: SKStore.DirName = SKStore.DirName::create("/cli/env/");
+const kCliEnvFeed: SKStore.DirName = SKStore.DirName::create("/cli/env/feed/");
+const kCliFlagsDir: SKStore.DirName = SKStore.DirName::create("/cli/flags/");
+const kCliFlagsFeed: SKStore.DirName = SKStore.DirName::create(
+  "/cli/flags/feed/",
+);
+const kCliExtraDir: SKStore.DirName = SKStore.DirName::create("/cli/extra/");
+const kCliExtraFeed: SKStore.DirName = SKStore.DirName::create(
+  "/cli/extra/feed/",
+);
+const kCliMetaDir: SKStore.DirName = SKStore.DirName::create("/cli/meta/");
+const kCliMetaFeed: SKStore.DirName = SKStore.DirName::create(
+  "/cli/meta/feed/",
+);
+const kCliFsDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/");
+const kCliFsPathsDir: SKStore.DirName = SKStore.DirName::create(
+  "/cli/fs/paths/",
+);
+const kCliFsWarmDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/warm/");
+
+// Multi-context reactive CLI session backed by `SKStore.ContextGraph`.
+//
+// Automatically registers a root `"cli_inputs"` stage owning `EnvHandle`,
+// `FlagsHandle`, and `FsHandle` (over `LazyDir`) and exporting their feeds for
+// zero-copy mounting into downstream parallel stages. Supports unified
+// `--state-db`, multi-process `--slot` prefixes, `PeerCloneGroup` stages, and
+// cross-binary hot-reload via `GraphBuilder` reconciliation.
+mutable class ReactiveGraphCliSession(
+  graph: mutable SKStore.ContextGraph,
+  config: ReactiveCliConfig,
+  env: EnvHandle,
+  flags: FlagsHandle,
+  fs: FsHandle,
+) {
+  mutable fun addStage{
+    id: String,
+    build: (
+      mutable SKStore.GraphContext,
+      readonly Map<String, SKStore.Context>,
+    ) ~> void,
+    deps: Array<SKStore.StageMountDep> = Array[],
+    profile: SKStore.Profile = SKStore.Balanced(),
+    peerGroup: ?SKStore.PeerCloneGroup = None(),
+    postUpdate: ?(mutable SKStore.Context ~> void) = None(),
+  }: void {
+    invariant(
+      id != kCliInputsStage,
+      `Stage id '${kCliInputsStage}' is reserved by ReactiveGraphCli`,
+    );
+    this.graph.addStageFun{id, build, deps, profile, peerGroup, postUpdate}
+  }
+
+  mutable fun addClonedStage{
+    id: String,
+    clonePolicy: SKStore.ClonePolicy,
+    deps: Array<SKStore.StageMountDep> = Array[],
+    profile: SKStore.Profile = SKStore.Balanced(),
+    postUpdate: ?(mutable SKStore.Context ~> void) = None(),
+  }: void {
+    invariant(
+      id != kCliInputsStage,
+      `Stage id '${kCliInputsStage}' is reserved by ReactiveGraphCli`,
+    );
+    this.graph.addClonedStage{id, clonePolicy, deps, profile, postUpdate}
+  }
+
+  mutable fun run{
+    args: ParseResults,
+    targets: ?Array<String> = None(),
+    watchedPaths: ?Array<String> = None(),
+    extraInputs: readonly Map<
+      String,
+      mutable SKStore.TxContext ~> void,
+    > = Map[],
+    workers: Int = 0,
+    envOverride: ?Map<String, String> = None(),
+  }: SKStore.ContextGraphRunResult {
+    allowlist = this.config.envAllowlist;
+    envH = this.env;
+    flagsH = this.flags;
+    fsH = this.fs;
+    pathsH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.BoolFile::type,
+      kCliFsPathsDir,
+    );
+    inputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
+    for (k => fn in extraInputs) {
+      inputs.set(k, fn)
+    };
+    userCliInput = inputs.maybeGet(kCliInputsStage);
+    inputs.set(kCliInputsStage, tx ~> {
+      envOverride match {
+      | Some(envMap) -> envH.syncMap(tx, envMap)
+      | None() -> envH.sync(tx, allowlist)
+      };
+      flagsH.sync(tx, args);
+      watchedPaths.each(paths -> {
+        want = mutable Set<String>[];
+        for (p in paths) want.insert(FsHandle::normalizePath(p));
+        for (k in tx.keys(pathsH)) {
+          if (!want.contains(k.value)) tx.remove(pathsH, k)
+        };
+        for (norm in want) {
+          sid = SKStore.SID(norm);
+          if (tx.maybeGet(pathsH, sid).isNone()) {
+            tx.set(pathsH, sid, SKStore.BoolFile(true))
+          }
+        }
+      });
+      _ = fsH.refresh(tx, false);
+      userCliInput.each(fn -> fn(tx))
+    });
+    this.graph.run{targets, inputs => inputs.chill(), workers}
+  }
+
+  readonly fun read<T>(stageId: String, f: readonly SKStore.Context -> T): T {
+    this.graph.read(stageId, f)
+  }
+
+  // Closes the underlying `ContextGraph`.
+  //
+  // WARNING: matching `SKStore.ContextGraph.close()` / `SKStore.Store.close()`,
+  // in `Persistent` mode this deletes the session's named slots and System
+  // Context from `state.db`. CLI binaries that intend to preserve `--state-db`
+  // state across invocations must NOT call `close()`.
+  mutable fun close(): void {
+    this.graph.close()
+  }
+}
+
+class MountedFsHandle(handle: SKStore.LazyMountHandle<SKStore.SID, FsEntry>) {
+  fun read(r: mutable SKStore.ReadContext, path: String): ?String {
+    r.maybeGet(this.handle, SKStore.SID(FsHandle::normalizePath(path))) match {
+    | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, _, _, content))) ->
+      Some(content)
+    | _ -> None()
+    }
+  }
+}
+
+class ReactiveGraphCli private () {
+  static fun mountEnv(
+    mountName: SKStore.DirName = kCliEnvDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliEnvFeed,
+      mountName,
+    }
+  }
+
+  static fun mountFlags(
+    mountName: SKStore.DirName = kCliFlagsDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliFlagsFeed,
+      mountName,
+    }
+  }
+
+  static fun mountExtra(
+    mountName: SKStore.DirName = kCliExtraDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliExtraFeed,
+      mountName,
+    }
+  }
+
+  static fun mountMeta(
+    mountName: SKStore.DirName = kCliMetaDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliMetaFeed,
+      mountName,
+    }
+  }
+
+  static fun mountFs(
+    mountName: SKStore.DirName = kCliFsDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageLazyMount{
+      upstreamStage => kCliInputsStage,
+      sourceDir => kCliFsDir,
+      mountName,
+    }
+  }
+
+  static fun bindEnv(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+    mountName: SKStore.DirName = kCliEnvDir,
+  ): EnvHandle {
+    mf = g.mountFeed(
+      mountName,
+      upstreams[kCliInputsStage],
+      SKStore.FeedHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kCliEnvFeed,
+      ),
+    );
+    EnvHandle(mf)
+  }
+
+  static fun bindFlags(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+    mountName: SKStore.DirName = kCliFlagsDir,
+  ): SKStore.EHandle<SKStore.SID, ValueFile> {
+    g.mountFeed(
+      mountName,
+      upstreams[kCliInputsStage],
+      SKStore.FeedHandle(SKStore.SID::keyType, ValueFile::type, kCliFlagsFeed),
+    )
+  }
+
+  static fun bindExtra(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+    mountName: SKStore.DirName = kCliExtraDir,
+  ): SKStore.EHandle<SKStore.IID, SKStore.StringFile> {
+    g.mountFeed(
+      mountName,
+      upstreams[kCliInputsStage],
+      SKStore.FeedHandle(
+        SKStore.IID::keyType,
+        SKStore.StringFile::type,
+        kCliExtraFeed,
+      ),
+    )
+  }
+
+  static fun bindMeta(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+    mountName: SKStore.DirName = kCliMetaDir,
+  ): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+    g.mountFeed(
+      mountName,
+      upstreams[kCliInputsStage],
+      SKStore.FeedHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kCliMetaFeed,
+      ),
+    )
+  }
+
+  static fun bindFs(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+    mountName: SKStore.DirName = kCliFsDir,
+  ): MountedFsHandle {
+    ml = g.mountLazy(
+      mountName,
+      upstreams[kCliInputsStage],
+      kCliFsDir,
+      SKStore.SID::keyType,
+      FsEntry::type,
+    );
+    MountedFsHandle(ml)
+  }
+
+  static fun open(
+    args: ParseResults,
+    config: ReactiveCliConfig = ReactiveCliConfig{},
+  ): mutable ReactiveGraphCliSession {
+    (durability, slotOpt) = ReactiveCli::durabilityFromArgs(args);
+    slotOpt.each(s ->
+      invariant(
+        !s.contains(":"),
+        `ReactiveGraphCli --slot '${s}' must not contain ':'`,
+      )
+    );
+    graph = slotOpt match {
+    | Some(s) ->
+      SKStore.ContextGraph::create{
+        durability,
+        sync => config.sync,
+        slotPrefix => `rcli:${s}:`,
+      }
+    | None() -> SKStore.ContextGraph::create{durability, sync => config.sync}
+    };
+    envH = EnvHandle(
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kCliEnvDir,
+      ),
+    );
+    flagsH = FlagsHandle(
+      SKStore.EHandle(SKStore.SID::keyType, ValueFile::type, kCliFlagsDir),
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        SKStore.StringFile::type,
+        kCliExtraDir,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kCliMetaDir,
+      ),
+    );
+    fsH = FsHandle(
+      SKStore.LHandle(SKStore.SID::keyType, FsEntry::type, kCliFsDir),
+      SKStore.EHandle(
+        SKStore.UnitID::keyType,
+        SKStore.StringFile::type,
+        kCliFsDir.sub("cwd"),
+      ),
+    );
+    try {
+      graph.addStageFun{
+        id => kCliInputsStage,
+        build => (g, _) ~> {
+          e = EnvHandle::create(g, kCliEnvDir);
+          f = FlagsHandle::create(g, kCliFlagsDir, kCliExtraDir, kCliMetaDir);
+          fs = FsHandle::create(g, kCliFsDir);
+          paths = g.input(
+            SKStore.SID::keyType,
+            SKStore.BoolFile::type,
+            kCliFsPathsDir,
+          );
+          // Warm watched paths in `cli_inputs` so downstream stages get zero-copy
+          // `LazyMountDir` hits and automatic invalidation on `fs.refresh(tx)`.
+          _ = g.map(
+            paths,
+            SKStore.SID::keyType,
+            SKStore.BoolFile::type,
+            kCliFsWarmDir,
+            (r, w, k, _) ~> {
+              _ = fs.read(r, k.value);
+              w.set(k, SKStore.BoolFile(true))
+            },
+          );
+          _ = g.feed(e.handle, Some(kCliEnvFeed));
+          _ = g.feed(f.flags, Some(kCliFlagsFeed));
+          _ = g.feed(f.extra, Some(kCliExtraFeed));
+          _ = g.feed(f.meta, Some(kCliMetaFeed))
+        },
+        profile => config.profile,
+      }
+    } catch {
+    | exn ->
+      if (!durability.isPersistent()) {
+        try {
+          graph.close()
+        } catch {
+        | _ -> void
+        }
+      };
+      throw exn
+    };
+    mutable ReactiveGraphCliSession(graph, config, envH, flagsH, fsH)
+  }
+}
+
+module end;
