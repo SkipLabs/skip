@@ -98,17 +98,23 @@ class ReactiveCli private () {
         throw InvalidArgumentError("--state-db (empty path)")
       }
     });
+    slotOpt = args.maybeGetString("slot", false);
+    slotOpt.each(rawSlot -> {
+      if (rawSlot.trim().isEmpty()) {
+        throw InvalidArgumentError("--slot (empty slot name)")
+      }
+    });
     oneShot = args.maybeGetBool("one-shot", false).default(false);
     if (oneShot) {
       return (SKStore.InMemory(), None())
     };
     stateDbOpt match {
-    | None() -> (SKStore.InMemory(), None())
-    | Some(path) ->
-      slot = args.maybeGetString("slot", false).flatMap(s ->
-        if (s.isEmpty()) None() else Some(s)
-      );
-      (SKStore.Persistent(path, None(), capOpt), slot)
+    | None() ->
+      if (slotOpt.isSome()) {
+        throw InvalidArgumentError("--slot requires --state-db")
+      };
+      (SKStore.InMemory(), None())
+    | Some(path) -> (SKStore.Persistent(path, None(), capOpt), slotOpt)
     }
   }
 

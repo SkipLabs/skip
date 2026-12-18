@@ -84,7 +84,38 @@ fun testReactiveCliDurabilityAndCapacityParsing(): void {
   | Cli.InvalidArgumentError _ -> !badDb = true
   | exn -> throw exn
   };
-  T.expectTrue(badDb, "empty --state-db must throw InvalidArgumentError")
+  T.expectTrue(badDb, "empty --state-db must throw InvalidArgumentError");
+
+  slotNoDb = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(cmd, Array["--slot", "worker1"]),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !slotNoDb = true
+  | exn -> throw exn
+  };
+  T.expectTrue(
+    slotNoDb,
+    "--slot without --state-db must throw InvalidArgumentError",
+  );
+
+  blankSlot = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(
+        cmd,
+        Array["--state-db", "/tmp/demo.db", "--slot", "   "],
+      ),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !blankSlot = true
+  | exn -> throw exn
+  };
+  T.expectTrue(
+    blankSlot,
+    "whitespace-only --slot must throw InvalidArgumentError",
+  )
 }
 
 @test
