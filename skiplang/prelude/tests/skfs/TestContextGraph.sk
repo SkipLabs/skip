@@ -5002,4 +5002,72 @@ fun testOverlayContextLazyDirWithOverlayBaseAndSquashPreservesInvalidation(): vo
   T.expectEq(lzy.get(flat, SKStore.SID("b")).value, "wasm:b")
 }
 
+@test
+fun testOverlayContextPurgeGuardAndMapToDirsAndTopologyChecks(): void {
+  // 1) Explicit purge() on an overlay EagerDir must be a no-op and preserve
+  //    all untouched base keys.
+  base = SKStore.Context::mcreate{};
+  inDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_pg/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  inDir.writeArray(ov, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  ov.update();
+  ov.addToPurge(inDir.dirName);
+  ov.purge();
+  T.expectEq(inDir.unsafeGet(ov, SKStore.IID(1)).value, 10);
+  T.expectEq(inDir.unsafeGet(ov, SKStore.IID(2)).value, 20);
+  T.expectEq(inDir.unsafeGet(ov, SKStore.IID(3)).value, 30);
+
+  // 2) mapToDirs (`applyToDirs`) over an overlaid parent must see untouched
+  //    base keys (not just local overlay deltas).
+  outA = SKStore.DirName::create("/ov_pg/out_a/");
+  outB = SKStore.DirName::create("/ov_pg/out_b/");
+  SKStore.TEagerDir::applyToDirs(
+    ov,
+    inDir.dirName,
+    Array[outA, outB],
+    (_ctx, writers, k, vs) ~> {
+      v = SKStore.IntFile::type(vs.next().fromSome()).value;
+      writers[0].set(k, SKStore.IntFile(v + 1));
+      writers[1].set(k, SKStore.IntFile(v + 2))
+    },
+  );
+  ov.update();
+  aHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outA);
+  bHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outB);
+  T.expectEq(aHdl.unsafeGet(ov, SKStore.IID(1)).value, 11);
+  T.expectEq(bHdl.unsafeGet(ov, SKStore.IID(2)).value, 22);
+  T.expectEq(aHdl.unsafeGet(ov, SKStore.IID(3)).value, 31);
+
+  // 3) sameOverlayTopologyAs detects new ranged slices added in base.
+  b2 = SKStore.Context::mcreate{};
+  in2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_pg2/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  b2.update();
+  ov2 = SKStore.Context::createOverlay(b2.clone());
+  _ = in2.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    b2,
+    SKStore.DirName::create("/ov_pg2/sliced/"),
+    (_c, w, k, vs) ~> w.set(k, vs.first),
+    Some(Array[SKStore.KeyRange::create(SKStore.IID(0), SKStore.IID(5))]),
+  );
+  b2.update();
+  T.expectEq(ov2.advanceBase(b2.clone()), SKStore.AdvanceNeedsReseed())
+}
+
 module end;
