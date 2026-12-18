@@ -127,7 +127,15 @@ private fun isValidUtf8(bytes: Array<UInt8>): Bool {
   true
 }
 
-private fun percentDecode(s: String, plusAsSpace: Bool = false): ?String {
+private fun percentDecode(
+  s: String,
+  plusAsSpace: Bool = false,
+  maxBytes: ?Int = None(),
+): ?String {
+  maxBytes match {
+  | Some(limit) if (String.byteSize(s).toInt() > limit) -> return None()
+  | _ -> void
+  };
   bytes = s.bytes();
   out = mutable Vector<UInt8>[];
   i = 0;
@@ -158,20 +166,40 @@ private fun percentDecode(s: String, plusAsSpace: Bool = false): ?String {
 
 private fun parseRawQueryString(
   rawQuery: String,
+  maxQueryBytes: ?Int = None(),
+  maxQueryParams: ?Int = None(),
 ): Result<Map<String, Array<String>>, ServiceError> {
+  maxQueryBytes match {
+  | Some(limit) if (String.byteSize(rawQuery).toInt() > limit) ->
+    return Failure(
+      ServiceError::uriTooLong(`Query string exceeds limit of ${limit} bytes`),
+    )
+  | _ -> void
+  };
   if (rawQuery.isEmpty()) return Success(Map[]);
   acc = mutable Map<String, mutable Vector<String>>[];
+  paramCount = 0;
   for (part in rawQuery.split("&")) {
     if (part.isEmpty()) continue;
+    !paramCount = paramCount + 1;
+    maxQueryParams match {
+    | Some(limit) if (paramCount > limit) ->
+      return Failure(
+        ServiceError::badRequest(
+          `Too many query parameters (maximum ${limit})`,
+        ),
+      )
+    | _ -> void
+    };
     (rawKey, rawVal) = part.splitFirst("=");
-    k = percentDecode(rawKey, true) match {
+    k = percentDecode(rawKey, true, maxQueryBytes) match {
     | Some(decoded) -> decoded
     | None() ->
       return Failure(
         ServiceError::badRequest("Invalid UTF-8 in query string key"),
       )
     };
-    v = percentDecode(rawVal, true) match {
+    v = percentDecode(rawVal, true, maxQueryBytes) match {
     | Some(decoded) -> decoded
     | None() ->
       return Failure(
@@ -185,10 +213,61 @@ private fun parseRawQueryString(
   Success(res.chill())
 }
 
-private fun formatSseEvent(ev: JSON.Value): String {
+private fun validateFiniteJson(v: JSON.Value): Result<void, ServiceError> {
+  v match {
+  | JSON.FloatNumber(f) if (f.isNaN() || f == Float::inf || f == -Float::inf) ->
+    Failure(
+      ServiceError::internal(
+        "JSON response contains non-finite float value (NaN or Infinity)",
+      ),
+    )
+  | JSON.Array(items) ->
+    for (it in items) {
+      validateFiniteJson(it) match {
+      | Failure(err) -> return Failure(err)
+      | Success _ -> void
+      }
+    };
+    Success(void)
+  | JSON.Object(fields) ->
+    for (_ => fv in fields) {
+      validateFiniteJson(fv) match {
+      | Failure(err) -> return Failure(err)
+      | Success _ -> void
+      }
+    };
+    Success(void)
+  | _ -> Success(void)
+  }
+}
+
+private fun validateFiniteJsonArray(
+  events: Array<JSON.Value>,
+): Result<Array<JSON.Value>, ServiceError> {
+  for (ev in events) {
+    validateFiniteJson(ev) match {
+    | Failure(err) -> return Failure(err)
+    | Success _ -> void
+    }
+  };
+  Success(events)
+}
+
+const kSseResponseHeaders: Map<String, String> = Map[
+  "Cache-Control" => "no-cache",
+  "X-Accel-Buffering" => "no",
+];
+
+fun formatSseEvent(ev: JSON.Value): String {
   normalized = ev.encode().replace("\r\n", "\n").replace("\r", "\n");
   lines = normalized.split("\n");
   lines.map(l -> `data: ${l}\n`).join("") + "\n"
+}
+
+fun formatSseKeepAlive(comment: String = "keep-alive"): String {
+  normalized = comment.replace("\r\n", "\n").replace("\r", "\n");
+  lines = normalized.split("\n");
+  lines.map(l -> `: ${l}\n`).join("") + "\n"
 }
 
 class ServiceError(
@@ -210,6 +289,14 @@ class ServiceError(
 
   static fun conflict(message: String): ServiceError {
     ServiceError(409, "conflict", message)
+  }
+
+  static fun payloadTooLarge(message: String): ServiceError {
+    ServiceError(413, "payload_too_large", message)
+  }
+
+  static fun uriTooLong(message: String): ServiceError {
+    ServiceError(414, "uri_too_long", message)
   }
 
   static fun internal(message: String): ServiceError {
@@ -245,6 +332,46 @@ class ServiceError(
   }
 }
 
+class RequestLimits{
+  maxPathBytes: ?Int = None(),
+  maxQueryBytes: ?Int = None(),
+  maxQueryParams: ?Int = None(),
+  maxBodyBytes: ?Int = None(),
+  maxSseEvents: ?Int = None(),
+} {
+  static fun unlimited(): RequestLimits {
+    RequestLimits{}
+  }
+
+  static fun defaultHttp(): RequestLimits {
+    RequestLimits{
+      maxPathBytes => Some(8192),
+      maxQueryBytes => Some(8192),
+      maxQueryParams => Some(128),
+      maxBodyBytes => Some(1048576),
+      maxSseEvents => Some(10000),
+    }
+  }
+
+  fun validate(): void {
+    this.maxPathBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxPathBytes must be non-negative")
+    );
+    this.maxQueryBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxQueryBytes must be non-negative")
+    );
+    this.maxQueryParams.each(n ->
+      invariant(n >= 0, "RequestLimits.maxQueryParams must be non-negative")
+    );
+    this.maxBodyBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxBodyBytes must be non-negative")
+    );
+    this.maxSseEvents.each(n ->
+      invariant(n >= 0, "RequestLimits.maxSseEvents must be non-negative")
+    )
+  }
+}
+
 base class ParamType uses Equality, Show {
   children =
   | PString()
@@ -266,6 +393,23 @@ base class ParamType uses Equality, Show {
     | (PStringArray(), JSON.Array(items)) ->
       items.all(it -> it is JSON.String _)
     | _ -> false
+    }
+  }
+
+  fun coerce(v: JSON.Value): ?JSON.Value {
+    (this, v) match {
+    | (PString(), JSON.String _) -> Some(v)
+    | (PInt(), JSON.IntNumber _) -> Some(v)
+    | (PInt(), JSON.FloatNumber(f)) if (f.isEqual(-0.0)) ->
+      // `std`'s `JSON.decode` parses `-0` as `JSON.FloatNumber(-0.0)`.
+      Some(JSON.IntNumber(0))
+    | (PBool(), JSON.Bool _) -> Some(v)
+    | (
+      PStringArray(),
+      JSON.Array(items),
+    ) if (items.all(it -> it is JSON.String _)) ->
+      Some(v)
+    | _ -> None()
     }
   }
 
@@ -410,7 +554,18 @@ class Params(values: Map<String, JSON.Value>) {
   static fun validate(
     specs: Array<ParamSpec>,
     raw: Map<String, JSON.Value>,
-  ): Result<Params, ServiceError> {
+  ){
+    strict: Bool = false,
+  }: Result<Params, ServiceError> {
+    if (strict) {
+      known = mutable UnorderedSet<String>[];
+      for (spec in specs) _ = known.maybeInsert(spec.name);
+      for (k => _ in raw) {
+        if (!known.contains(k)) {
+          return Failure(ServiceError::badRequest(`Unknown parameter '${k}'`))
+        }
+      }
+    };
     out = mutable Map<String, JSON.Value>[];
     for (spec in specs) {
       raw.maybeGet(spec.name) match {
@@ -438,14 +593,15 @@ class Params(values: Map<String, JSON.Value>) {
           }
         }
       | Some(v) ->
-        if (!spec.kind.accepts(v)) {
+        spec.kind.coerce(v) match {
+        | None() ->
           return Failure(
             ServiceError::badRequest(
               `Parameter '${spec.name}' expects type ${spec.kind}`,
             ),
           )
-        };
-        out.set(spec.name, v)
+        | Some(coerced) -> out.set(spec.name, coerced)
+        }
       }
     };
     Success(Params(out.chill()))
@@ -590,7 +746,18 @@ class Params(values: Map<String, JSON.Value>) {
   static fun fromMultiQueryStrings(
     specs: Array<ParamSpec>,
     query: Map<String, Array<String>>,
-  ): Result<Params, ServiceError> {
+  ){
+    strict: Bool = false,
+  }: Result<Params, ServiceError> {
+    if (strict) {
+      known = mutable UnorderedSet<String>[];
+      for (spec in specs) _ = known.maybeInsert(spec.name);
+      for (k => _ in query) {
+        if (!known.contains(k)) {
+          return Failure(ServiceError::badRequest(`Unknown parameter '${k}'`))
+        }
+      }
+    };
     raw = mutable Map<String, JSON.Value>[];
     for (spec in specs) {
       query.maybeGet(spec.name) match {
@@ -655,27 +822,41 @@ class Params(values: Map<String, JSON.Value>) {
         }
       }
     };
-    static::validate(specs, raw.chill())
+    static::validate(specs, raw.chill()){strict}
   }
 
   static fun fromQueryStrings(
     specs: Array<ParamSpec>,
     query: Map<String, String>,
-  ): Result<Params, ServiceError> {
+  ){
+    strict: Bool = false,
+  }: Result<Params, ServiceError> {
     multi = mutable Map<String, Array<String>>[];
     for (k => v in query) {
       multi.set(k, Array[v])
     };
-    static::fromMultiQueryStrings(specs, multi.chill())
+    static::fromMultiQueryStrings(specs, multi.chill()){strict}
   }
 
   static fun fromJsonString(
     specs: Array<ParamSpec>,
     jsonStr: String,
-  ): Result<Params, ServiceError> {
+  ){
+    strict: Bool = false,
+    maxBodyBytes: ?Int = None(),
+  }: Result<Params, ServiceError> {
+    maxBodyBytes match {
+    | Some(limit) if (String.byteSize(jsonStr).toInt() > limit) ->
+      return Failure(
+        ServiceError::payloadTooLarge(
+          `Request body exceeds limit of ${limit} bytes`,
+        ),
+      )
+    | _ -> void
+    };
     trimmed = jsonStr.trim();
     if (trimmed.isEmpty()) {
-      return static::validate(specs, Map[])
+      return static::validate(specs, Map[]){strict}
     };
     decoded = try {
       Success(JSON.decode(trimmed))
@@ -685,10 +866,269 @@ class Params(values: Map<String, JSON.Value>) {
     };
     decoded match {
     | Failure(err) -> Failure(err)
-    | Success(JSON.Object(map)) -> static::validate(specs, map)
+    | Success(JSON.Object(map)) -> static::validate(specs, map){strict}
     | Success(_) ->
       Failure(ServiceError::badRequest("Request payload must be a JSON object"))
     }
+  }
+}
+
+class ReactiveStreamSpec<Handles: frozen>{
+  watchDirs: (Handles, Params) ~> Array<SKStore.DirName>,
+  delta: (readonly SKStore.Context, Handles, Params, SKStore.Tick) ~> Result<
+    Array<JSON.Value>,
+    ServiceError,
+  >,
+}
+
+base class StreamWriteStatus uses Equality {
+  children =
+  | StreamContinue()
+  | StreamBackpressure()
+  | StreamClosed()
+}
+
+class SseSubscriptionOptions{
+  maxPendingChunks: Int = 256,
+  keepAliveComment: ?String = None(),
+  emitInitialSnapshot: Bool = true,
+} {
+  fun validate(): void {
+    invariant(
+      this.maxPendingChunks >= 0,
+      "SseSubscriptionOptions.maxPendingChunks must be non-negative",
+    )
+  }
+}
+
+mutable class SseStreamStart<Handles: frozen>(
+  status: Int,
+  contentType: String,
+  headers: Map<String, String>,
+  subscription: mutable SseSubscription<Handles>,
+)
+
+// `SKStore.CmdKind` adapter delivering incremental SSE frames directly from
+// `SKStore.Context.notifyAll` for frozen (`~>`) observers (e.g. C/Wasm FFI).
+class SkapiStreamCmd<Handles: frozen>{
+  handles: Handles,
+  params: Params,
+  op: StreamOp<Handles>,
+  watchedDirs: ?SortedSet<SKStore.DirName>,
+  onChunk: String ~> StreamWriteStatus,
+} extends SKStore.CmdKind {
+  fun isAffected(
+    _context: readonly SKStore.Context,
+    _start: SKStore.Tick,
+    changedDirNames: SortedSet<SKStore.DirName>,
+  ): Bool {
+    if (changedDirNames.isEmpty()) return false;
+    this.watchedDirs match {
+    | None() -> true
+    | Some(watched) -> watched.any(d -> changedDirNames.contains(d))
+    }
+  }
+
+  fun notify(
+    context: readonly SKStore.Context,
+    _sub: SKStore.Sub,
+    start: SKStore.Tick,
+  ): void {
+    res = try {
+      this.op.reactive match {
+      | Some(spec) -> (spec.delta)(context, this.handles, this.params, start)
+      | None() -> (this.op.handler)(context, this.handles, this.params)
+      }
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    };
+    res.flatMap(validateFiniteJsonArray) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      _ = (this.onChunk)(`event: error\n${formatSseEvent(safe.toJson())}`)
+    | Success(events) ->
+      for (ev in events) {
+        (this.onChunk)(formatSseEvent(ev)) match {
+        | StreamContinue() -> void
+        | StreamBackpressure()
+        | StreamClosed() ->
+          break void
+        }
+      }
+    }
+  }
+}
+
+mutable class SseSubscription<Handles: frozen>{
+  id: String,
+  opName: String,
+  private op: StreamOp<Handles>,
+  private params: Params,
+  private watchedDirs: ?SortedSet<SKStore.DirName>,
+  private onChunk: String -> StreamWriteStatus,
+  options: SseSubscriptionOptions,
+  private readLatest: ((readonly SKStore.Context, Handles) -> void) -> void,
+  private onCancel: () -> void,
+  private mutable currentTick: SKStore.Tick,
+  private mutable paused: Bool = false,
+  private mutable closed: Bool = false,
+  private mutable hasCoalescedUpdate: Bool = false,
+  private pending: mutable Vector<String> = mutable Vector[],
+  private mutable pendingHead: Int = 0,
+} {
+  readonly fun isClosed(): Bool {
+    this.closed
+  }
+
+  readonly fun isPaused(): Bool {
+    this.paused
+  }
+
+  readonly fun pendingCount(): Int {
+    this.pending.size() - this.pendingHead
+  }
+
+  readonly fun lastTick(): SKStore.Tick {
+    this.currentTick
+  }
+
+  mutable fun cancel(): void {
+    if (this.closed) return void;
+    this.!closed = true;
+    this.!paused = false;
+    this.!hasCoalescedUpdate = false;
+    this.pending.clear();
+    this.!pendingHead = 0;
+    (this.onCancel)()
+  }
+
+  private mutable fun enqueuePending(chunk: String): Bool {
+    if (this.pendingCount() >= this.options.maxPendingChunks) {
+      this.cancel();
+      return false
+    };
+    this.pending.push(chunk);
+    true
+  }
+
+  mutable fun deliverChunk(chunk: String): Bool {
+    if (this.closed) return false;
+    if (this.paused) {
+      return this.enqueuePending(chunk)
+    };
+    (this.onChunk)(chunk) match {
+    | StreamContinue() -> true
+    | StreamBackpressure() ->
+      this.!paused = true;
+      true
+    | StreamClosed() ->
+      this.cancel();
+      false
+    }
+  }
+
+  mutable fun sendKeepAlive(comment: ?String = None()): Bool {
+    if (this.closed) return false;
+    text = comment.default(this.options.keepAliveComment.default("keep-alive"));
+    this.deliverChunk(formatSseKeepAlive(text))
+  }
+
+  private mutable fun deliverEvents(events: Array<JSON.Value>): Bool {
+    for (ev in events) {
+      if (!this.deliverChunk(formatSseEvent(ev))) {
+        return false
+      }
+    };
+    true
+  }
+
+  private mutable fun evaluateDelta(
+    ctx: readonly SKStore.Context,
+    handles: Handles,
+    sinceTick: SKStore.Tick,
+  ): Result<Array<JSON.Value>, ServiceError> {
+    try {
+      res = this.op.reactive match {
+      | Some(spec) -> (spec.delta)(ctx, handles, this.params, sinceTick)
+      | None() -> (this.op.handler)(ctx, handles, this.params)
+      };
+      res.flatMap(validateFiniteJsonArray)
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    }
+  }
+
+  private readonly fun matchesChangedDirs(
+    changedDirs: SortedSet<SKStore.DirName>,
+  ): Bool {
+    if (changedDirs.isEmpty()) return false;
+    this.watchedDirs match {
+    | None() -> true
+    | Some(watched) -> watched.any(d -> changedDirs.contains(d))
+    }
+  }
+
+  mutable fun notifyChanges(
+    ctx: readonly SKStore.Context,
+    handles: Handles,
+    changedDirs: SortedSet<SKStore.DirName>,
+  ): void {
+    if (this.closed) return void;
+    nextTick = ctx.getTick();
+    if (nextTick <= this.currentTick) return void;
+    if (!this.matchesChangedDirs(changedDirs)) {
+      if (!this.paused) {
+        this.!currentTick = nextTick
+      };
+      return void
+    };
+    if (this.paused) {
+      this.!hasCoalescedUpdate = true;
+      return void
+    };
+    sinceTick = this.currentTick;
+    this.!currentTick = nextTick;
+    this.evaluateDelta(ctx, handles, sinceTick) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      _ = this.deliverChunk(`event: error\n${formatSseEvent(safe.toJson())}`);
+      this.cancel()
+    | Success(events) -> _ = this.deliverEvents(events)
+    }
+  }
+
+  mutable fun resume(): Bool {
+    if (this.closed) return false;
+    this.!paused = false;
+    while (
+      !this.closed &&
+      !this.paused &&
+      this.pendingHead < this.pending.size()
+    ) {
+      chunk = this.pending[this.pendingHead];
+      this.!pendingHead = this.pendingHead + 1;
+      (this.onChunk)(chunk) match {
+      | StreamContinue() -> void
+      | StreamBackpressure() -> this.!paused = true
+      | StreamClosed() ->
+        this.cancel();
+        return false
+      }
+    };
+    if (this.pendingHead >= this.pending.size()) {
+      this.pending.clear();
+      this.!pendingHead = 0
+    };
+    if (!this.closed && !this.paused && this.hasCoalescedUpdate) {
+      this.!hasCoalescedUpdate = false;
+      (this.readLatest)((ctx, handles) -> {
+        changed = ctx.getDirsChangesAfter(this.currentTick);
+        this.notifyChanges(ctx, handles, changed)
+      })
+    };
+    !this.closed
   }
 }
 
@@ -715,6 +1155,7 @@ base class Operation<Handles: frozen>{
       Array<JSON.Value>,
       ServiceError,
     >,
+    reactive: ?ReactiveStreamSpec<Handles> = None(),
   }
 }
 
@@ -731,20 +1172,37 @@ mutable class ServiceBuilder<Handles: frozen> private (
   description: String,
   buildGraph: mutable SKStore.GraphContext ~> Handles,
   private ops: mutable Vector<Operation<Handles>>,
+  private mutable strictParamsEnabled: Bool = false,
+  private mutable requestLimits: RequestLimits = RequestLimits::unlimited(),
 ) {
   static fun create(
     name: String,
     version: String,
     description: String,
     buildGraph: mutable SKStore.GraphContext ~> Handles,
-  ): mutable ServiceBuilder<Handles> {
+  ){
+    strictParams: Bool = false,
+    limits: RequestLimits = RequestLimits::unlimited(),
+  }: mutable ServiceBuilder<Handles> {
     mutable ServiceBuilder(
       name,
       version,
       description,
       buildGraph,
       mutable Vector[],
+      strictParams,
+      limits,
     )
+  }
+
+  mutable fun strictParams(enabled: Bool = true): mutable this {
+    this.!strictParamsEnabled = enabled;
+    this
+  }
+
+  mutable fun limits(limits: RequestLimits): mutable this {
+    this.!requestLimits = limits;
+    this
   }
 
   mutable fun query(
@@ -786,7 +1244,34 @@ mutable class ServiceBuilder<Handles: frozen> private (
     this
   }
 
+  mutable fun reactiveStream(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    watchDirs: (Handles, Params) ~> Array<SKStore.DirName>,
+    snapshot: (readonly SKStore.Context, Handles, Params) ~> Result<
+      Array<JSON.Value>,
+      ServiceError,
+    >,
+    delta: (readonly SKStore.Context, Handles, Params, SKStore.Tick) ~> Result<
+      Array<JSON.Value>,
+      ServiceError,
+    >,
+  ): mutable this {
+    this.ops.push(
+      StreamOp{
+        name,
+        description,
+        params,
+        handler => snapshot,
+        reactive => Some(ReactiveStreamSpec{watchDirs, delta}),
+      },
+    );
+    this
+  }
+
   readonly fun build(): ReactiveService<Handles> {
+    this.requestLimits.validate();
     byName = mutable Map<String, Operation<Handles>>[];
     ordered = this.ops.toArray();
     for (op in ordered) {
@@ -858,7 +1343,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
       this.buildGraph,
       ordered,
       byName.chill(),
-    )
+    ){strictParams => this.strictParamsEnabled, limits => this.requestLimits}
   }
 }
 
@@ -869,7 +1354,10 @@ class ReactiveService<Handles: frozen>(
   buildGraph: mutable SKStore.GraphContext ~> Handles,
   operations: Array<Operation<Handles>>,
   byName: Map<String, Operation<Handles>>,
-) {
+){
+  strictParams: Bool = false,
+  limits: RequestLimits = RequestLimits::unlimited(),
+} {
   // Derive a full Cli.Command with subcommands and typed flags directly from
   // the declared service operations. Pass `includeStoreArgs => false` when
   // dispatching against an already-opened `ServiceRuntime`.
@@ -1006,30 +1494,125 @@ class ReactiveService<Handles: frozen>(
     }
   }
 
+  private static fun openApiServiceErrorSchema(): JSON.Object {
+    JSON.Object(
+      Map[
+        "type" => JSON.String("object"),
+        "required" => JSON.Array(Vector[JSON.String("error")]),
+        "additionalProperties" => JSON.Bool(false),
+        "properties" => JSON.Object(
+          Map[
+            "error" => JSON.Object(
+              Map[
+                "type" => JSON.String("object"),
+                "required" => JSON.Array(
+                  Vector[
+                    JSON.String("status"),
+                    JSON.String("code"),
+                    JSON.String("message"),
+                  ],
+                ),
+                "additionalProperties" => JSON.Bool(false),
+                "properties" => JSON.Object(
+                  Map[
+                    "status" => JSON.Object(
+                      Map["type" => JSON.String("integer")],
+                    ),
+                    "code" => JSON.Object(Map["type" => JSON.String("string")]),
+                    "message" => JSON.Object(
+                      Map["type" => JSON.String("string")],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ],
+    )
+  }
+
+  private static fun openApiErrorResponse(
+    description: String,
+    includeAllowHeader: Bool = false,
+  ): JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      "description" => JSON.String(description),
+      "content" => JSON.Object(
+        Map[
+          "application/json" => JSON.Object(
+            Map[
+              "schema" => JSON.Object(
+                Map["$ref" => JSON.String("#/components/schemas/ServiceError")],
+              ),
+            ],
+          ),
+        ],
+      ),
+    ];
+    if (includeAllowHeader) {
+      fields.set(
+        "headers",
+        JSON.Object(
+          Map[
+            "Allow" => JSON.Object(
+              Map[
+                "description" => JSON.String(
+                  "Allowed HTTP methods for this route",
+                ),
+                "schema" => JSON.Object(Map["type" => JSON.String("string")]),
+              ],
+            ),
+          ],
+        ),
+      )
+    };
+    JSON.Object(fields.chill())
+  }
+
+  private static fun openApiResponses(okResponse: JSON.Object): JSON.Object {
+    JSON.Object(
+      Map[
+        "200" => okResponse,
+        "400" => static::openApiErrorResponse("Bad Request"),
+        "404" => static::openApiErrorResponse("Not Found"),
+        "405" => static::openApiErrorResponse("Method Not Allowed", true),
+        "500" => static::openApiErrorResponse("Internal Server Error"),
+      ],
+    )
+  }
+
+  private static fun openApiQueryParameters(
+    params: Array<ParamSpec>,
+  ): Vector<JSON.Value> {
+    Vector::createFromItems(
+      params.map(p -> {
+        schemaMap = mutable Map<String, JSON.Value>[];
+        for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
+        p.defaultValue.each(dv -> schemaMap.set("default", dv));
+        paramMap = mutable Map<String, JSON.Value>[
+          "name" => JSON.String(p.name),
+          "in" => JSON.String("query"),
+          "required" => JSON.Bool(p.isEffectivelyRequired()),
+          "style" => JSON.String("form"),
+          "explode" => JSON.Bool(true),
+          "schema" => JSON.Object(schemaMap.chill()),
+        ];
+        if (!p.description.isEmpty()) {
+          paramMap.set("description", JSON.String(p.description))
+        };
+        (JSON.Object(paramMap.chill()) : JSON.Value)
+      }),
+    )
+  }
+
   // Generate an OpenAPI 3.1.0 JSON specification from the declared operations.
   fun openApiJson(): String {
     paths = mutable Map<String, JSON.Value>[];
     for (op in this.operations) {
       op match {
       | QueryOp _ ->
-        parameters = Vector::createFromItems(
-          op.params.map(p -> {
-            schemaMap = mutable Map<String, JSON.Value>[];
-            for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
-            p.defaultValue.each(dv -> schemaMap.set("default", dv));
-            (JSON.Object(
-              Map[
-                "name" => JSON.String(p.name),
-                "in" => JSON.String("query"),
-                "required" => JSON.Bool(p.isEffectivelyRequired()),
-                "description" => JSON.String(p.description),
-                "style" => JSON.String("form"),
-                "explode" => JSON.Bool(true),
-                "schema" => JSON.Object(schemaMap.chill()),
-              ],
-            ) : JSON.Value)
-          }),
-        );
+        parameters = static::openApiQueryParameters(op.params);
         paths.set(
           `/query/${op.name}`,
           JSON.Object(
@@ -1039,21 +1622,19 @@ class ReactiveService<Handles: frozen>(
                   "operationId" => JSON.String(op.name),
                   "summary" => JSON.String(op.description),
                   "parameters" => JSON.Array(parameters),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("OK"),
-                          "content" => JSON.Object(
-                            Map[
-                              "application/json" => JSON.Object(
-                                Map["schema" => JSON.Object(Map[])],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("OK"),
+                        "content" => JSON.Object(
+                          Map[
+                            "application/json" => JSON.Object(
+                              Map["schema" => JSON.Object(Map[])],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1075,6 +1656,7 @@ class ReactiveService<Handles: frozen>(
         };
         schemaFields = mutable Map<String, JSON.Value>[
           "type" => JSON.String("object"),
+          "additionalProperties" => JSON.Bool(!this.strictParams),
           "properties" => JSON.Object(props.chill()),
         ];
         if (!req.isEmpty()) {
@@ -1100,21 +1682,19 @@ class ReactiveService<Handles: frozen>(
                       ),
                     ],
                   ),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("OK"),
-                          "content" => JSON.Object(
-                            Map[
-                              "application/json" => JSON.Object(
-                                Map["schema" => JSON.Object(Map[])],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("OK"),
+                        "content" => JSON.Object(
+                          Map[
+                            "application/json" => JSON.Object(
+                              Map["schema" => JSON.Object(Map[])],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1122,24 +1702,7 @@ class ReactiveService<Handles: frozen>(
           ),
         )
       | StreamOp _ ->
-        parameters = Vector::createFromItems(
-          op.params.map(p -> {
-            schemaMap = mutable Map<String, JSON.Value>[];
-            for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
-            p.defaultValue.each(dv -> schemaMap.set("default", dv));
-            (JSON.Object(
-              Map[
-                "name" => JSON.String(p.name),
-                "in" => JSON.String("query"),
-                "required" => JSON.Bool(p.isEffectivelyRequired()),
-                "description" => JSON.String(p.description),
-                "style" => JSON.String("form"),
-                "explode" => JSON.Bool(true),
-                "schema" => JSON.Object(schemaMap.chill()),
-              ],
-            ) : JSON.Value)
-          }),
-        );
+        parameters = static::openApiQueryParameters(op.params);
         paths.set(
           `/stream/${op.name}`,
           JSON.Object(
@@ -1149,25 +1712,23 @@ class ReactiveService<Handles: frozen>(
                   "operationId" => JSON.String(op.name),
                   "summary" => JSON.String(op.description),
                   "parameters" => JSON.Array(parameters),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("SSE / JSON stream"),
-                          "content" => JSON.Object(
-                            Map[
-                              "text/event-stream" => JSON.Object(
-                                Map[
-                                  "schema" => JSON.Object(
-                                    Map["type" => JSON.String("string")],
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("SSE / JSON stream"),
+                        "content" => JSON.Object(
+                          Map[
+                            "text/event-stream" => JSON.Object(
+                              Map[
+                                "schema" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1187,6 +1748,13 @@ class ReactiveService<Handles: frozen>(
           ],
         ),
         "paths" => JSON.Object(paths.chill()),
+        "components" => JSON.Object(
+          Map[
+            "schemas" => JSON.Object(
+              Map["ServiceError" => static::openApiServiceErrorSchema()],
+            ),
+          ],
+        ),
       ],
     );
     doc.encode()
@@ -1213,21 +1781,373 @@ class ReactiveService<Handles: frozen>(
   }
 }
 
+mutable base class AnyServiceRuntime {
+  readonly fun serviceName(): String;
+  readonly fun serviceVersion(): String;
+  readonly fun openApiJson(): String;
+  mutable fun callJson(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<String, ServiceError>;
+  mutable fun dispatchHttpMulti(
+    method: String,
+    path: String,
+    queryParams: Map<String, Array<String>> = Map[],
+    bodyJson: String = "",
+  ): HttpResponse;
+  mutable fun dispatchHttp(
+    method: String,
+    path: String,
+    queryParams: Map<String, String> = Map[],
+    bodyJson: String = "",
+  ): HttpResponse;
+  mutable fun runCliArgs(argv: Array<String>): (Int, String);
+  mutable fun close(): void;
+}
+
 mutable class ServiceRuntime<Handles: frozen>(
   service: ReactiveService<Handles>,
   store: mutable SKStore.Store<Handles>,
-) {
+  private activeStreams: mutable Map<
+    String,
+    mutable SseSubscription<Handles>,
+  > = mutable Map[],
+  private mutable nextStreamSeq: Int = 0,
+) extends AnyServiceRuntime {
+  readonly fun serviceName(): String {
+    this.service.name
+  }
+
+  readonly fun serviceVersion(): String {
+    this.service.version
+  }
+
+  readonly fun openApiJson(): String {
+    this.service.openApiJson()
+  }
+
+  readonly fun activeStreamCount(): Int {
+    this.activeStreams.size()
+  }
+
+  private mutable fun notifyStreamsSince(startTick: SKStore.Tick): void {
+    if (this.activeStreams.isEmpty()) return void;
+    subs = this.activeStreams.values().collect(Array);
+    this.store.read((ctx, handles) -> {
+      if (ctx.getTick() <= startTick) return void;
+      changedDirs = ctx.getDirsChangesAfter(startTick);
+      for (sub in subs) {
+        sub.notifyChanges(ctx, handles, changedDirs)
+      }
+    })
+  }
+
+  // Poll `SKStore` for incremental changes since each active subscription's
+  // last delivered tick (useful after direct `store.transaction` calls or
+  // cross-process commits on a shared persistent `state.db`).
+  mutable fun pollStreams(): void {
+    if (this.activeStreams.isEmpty()) return void;
+    subs = this.activeStreams.values().collect(Array);
+    this.store.read((ctx, handles) -> {
+      curTick = ctx.getTick();
+      for (sub in subs) {
+        if (!sub.isClosed() && curTick > sub.lastTick()) {
+          changedDirs = ctx.getDirsChangesAfter(sub.lastTick());
+          sub.notifyChanges(ctx, handles, changedDirs)
+        }
+      }
+    })
+  }
+
+  // Send a keep-alive comment to every active subscription configured with
+  // `keepAliveComment`. Returns the count of subscriptions still active.
+  mutable fun sendStreamKeepAlives(): Int {
+    if (this.activeStreams.isEmpty()) return 0;
+    subs = this.activeStreams.values().collect(Array);
+    sent = 0;
+    for (sub in subs) {
+      sub.options.keepAliveComment match {
+      | Some(comment) ->
+        if (sub.sendKeepAlive(Some(comment))) {
+          !sent = sent + 1
+        }
+      | None() -> void
+      }
+    };
+    sent
+  }
+
+  // Open a live incremental SSE subscription backed by `SKStore` directory
+  // change notifications. Initial snapshot events are delivered chunk-by-chunk
+  // via `onChunk` without materializing a single combined string.
+  mutable fun subscribeStream(
+    opName: String,
+    params: Params,
+    onChunk: String -> StreamWriteStatus,
+  ){
+    options: SseSubscriptionOptions = SseSubscriptionOptions{},
+  }: Result<mutable SseSubscription<Handles>, ServiceError> {
+    options.validate();
+    this.service.byName.maybeGet(opName) match {
+    | Some(op @ StreamOp{handler, reactive}) ->
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(validated) ->
+        initRes = try {
+          this.store.read((ctx, h) -> {
+            tick = ctx.getTick();
+            watched = reactive.map(spec ->
+              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+            );
+            eventsRes = if (options.emitInitialSnapshot) {
+              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+            } else {
+              Success(Array[])
+            };
+            eventsRes.map(events -> (tick, watched, events))
+          })
+        } catch {
+        | err @ ServiceError _ -> Failure(err)
+        | exn -> Failure(ServiceError::internal(exn.getMessage()))
+        };
+        initRes match {
+        | Failure(err) -> Failure(err)
+        | Success((initTick, watched, initialEvents)) ->
+          this.!nextStreamSeq = this.nextStreamSeq + 1;
+          subId = `skapi-sse-${this.nextStreamSeq}`;
+          sub = mutable SseSubscription{
+            id => subId,
+            opName,
+            op,
+            params => validated,
+            watchedDirs => watched,
+            onChunk,
+            options,
+            readLatest => f -> this.store.read(f),
+            onCancel => () -> _ = this.activeStreams.maybeRemove(subId),
+            currentTick => initTick,
+          };
+          this.activeStreams.set(subId, sub);
+          for (ev in initialEvents) {
+            if (!sub.deliverChunk(formatSseEvent(ev))) {
+              break void
+            }
+          };
+          Success(sub)
+        }
+      }
+    | _ -> Failure(ServiceError::notFound(`Unknown stream '${opName}'`))
+    }
+  }
+
+  // Register a frozen (`~>`) `SKStore.CmdKind` subscription directly on the
+  // underlying `SKStore.Context` so `Context.notifyAll` pushes SSE chunks on
+  // every committed transaction (including direct `store.transaction` calls).
+  mutable fun subscribeStreamCmd(
+    sessionId: String,
+    opName: String,
+    params: Params,
+    onChunk: String ~> StreamWriteStatus,
+  ){
+    emitInitialSnapshot: Bool = true,
+  }: Result<void, ServiceError> {
+    this.service.byName.maybeGet(opName) match {
+    | Some(op @ StreamOp{handler, reactive}) ->
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(validated) ->
+        initRes = try {
+          this.store.read((ctx, h) -> {
+            watched = reactive.map(spec ->
+              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+            );
+            eventsRes = if (emitInitialSnapshot) {
+              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+            } else {
+              Success(Array[])
+            };
+            eventsRes.map(events -> (h, watched, events))
+          })
+        } catch {
+        | err @ ServiceError _ -> Failure(err)
+        | exn -> Failure(ServiceError::internal(exn.getMessage()))
+        };
+        initRes match {
+        | Failure(err) -> Failure(err)
+        | Success((handles, watched, initialEvents)) ->
+          closed = false;
+          for (ev in initialEvents) {
+            onChunk(formatSseEvent(ev)) match {
+            | StreamContinue() -> void
+            | StreamBackpressure() -> break void
+            | StreamClosed() ->
+              !closed = true;
+              break void
+            }
+          };
+          if (!closed) {
+            cmd = SkapiStreamCmd{
+              handles,
+              params => validated,
+              op,
+              watchedDirs => watched,
+              onChunk,
+            };
+            this.store.transaction((tx, _) ~>
+              tx.unsafeContext().subscribe(sessionId, cmd, None())
+            )
+          };
+          Success(void)
+        }
+      }
+    | _ -> Failure(ServiceError::notFound(`Unknown stream '${opName}'`))
+    }
+  }
+
+  mutable fun unsubscribeStreamCmd(sessionId: String): void {
+    this.store.transaction((tx, _) ~> tx.unsafeContext().unsubscribe(sessionId))
+  }
+
+  // Streaming HTTP entrypoint for `GET /stream/<name>`: validates request
+  // limits, routing, method, and parameters, then opens a live incremental
+  // SSE subscription delivering events chunk-by-chunk with standard SSE headers.
+  mutable fun dispatchHttpStream(
+    method: String,
+    path: String,
+    onChunk: String -> StreamWriteStatus,
+  ){
+    queryParams: Map<String, Array<String>> = Map[],
+    options: SseSubscriptionOptions = SseSubscriptionOptions{},
+  }: Result<mutable SseStreamStart<Handles>, HttpResponse> {
+    meth = method.uppercase();
+    limits = this.service.limits;
+    (rawPath, rawQuery) = path.splitFirst("?");
+    limits.maxPathBytes match {
+    | Some(limit) if (String.byteSize(rawPath).toInt() > limit) ->
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::uriTooLong(
+            `Request path exceeds limit of ${limit} bytes`,
+          ),
+        ),
+      )
+    | _ -> void
+    };
+    effectiveQuery = if (rawQuery.isEmpty()) {
+      queryParams
+    } else {
+      parsedQ = parseRawQueryString(
+        rawQuery,
+        limits.maxQueryBytes,
+        limits.maxQueryParams,
+      ) match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(q) -> q
+      };
+      if (queryParams.isEmpty()) {
+        parsedQ
+      } else {
+        merged = mutable Map<String, Array<String>>[];
+        for (k => vs in parsedQ) merged.set(k, vs);
+        for (k => vs in queryParams) merged.set(k, vs);
+        merged.chill()
+      }
+    };
+    limits.maxQueryParams match {
+    | Some(limit) ->
+      totalParams = 0;
+      for (_ => vs in effectiveQuery) {
+        !totalParams = totalParams + vs.size();
+        if (totalParams > limit) {
+          return Failure(
+            static::errorHttpResponse(
+              ServiceError::badRequest(
+                `Too many query parameters (maximum ${limit})`,
+              ),
+            ),
+          )
+        }
+      }
+    | None() -> void
+    };
+    if (!rawPath.startsWith("/stream/")) {
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::notFound(`No stream route for ${meth} ${rawPath}`),
+        ),
+      )
+    };
+    name = percentDecode(
+      rawPath.stripPrefix("/stream/"),
+      false,
+      limits.maxPathBytes,
+    ) match {
+    | Some(decoded) -> decoded
+    | None() ->
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in stream path"),
+        ),
+      )
+    };
+    this.service.byName.maybeGet(name) match {
+    | Some(op @ StreamOp _) ->
+      if (meth != "GET") {
+        return Failure(
+          static::errorHttpResponse(
+            ServiceError::methodNotAllowed(
+              `Method ${meth} not allowed for /stream/${name} (expected GET)`,
+            ),
+            Map["Allow" => "GET"],
+          ),
+        )
+      };
+      Params::fromMultiQueryStrings(op.params, effectiveQuery){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(static::errorHttpResponse(err))
+      | Success(params) ->
+        this.subscribeStream(name, params, onChunk){options} match {
+        | Failure(err) -> Failure(static::errorHttpResponse(err))
+        | Success(sub) ->
+          Success(
+            mutable SseStreamStart(
+              200,
+              "text/event-stream",
+              kSseResponseHeaders,
+              sub,
+            ),
+          )
+        }
+      }
+    | _ ->
+      Failure(
+        static::errorHttpResponse(
+          ServiceError::notFound(`Unknown stream '${name}'`),
+        ),
+      )
+    }
+  }
   mutable fun callStream(
     opName: String,
     params: Params,
   ): Result<Array<JSON.Value>, ServiceError> {
     this.service.byName.maybeGet(opName) match {
     | Some(op @ StreamOp{handler}) ->
-      Params::validate(op.params, params.values) match {
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
       | Failure(err) -> Failure(err)
       | Success(validated) ->
         try {
-          this.store.read((ctx, h) -> handler(ctx, h, validated))
+          this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+          | Failure(err) -> Failure(err)
+          | Success(events) -> validateFiniteJsonArray(events)
+          }
         } catch {
         | err @ ServiceError _ -> Failure(err)
         | exn -> Failure(ServiceError::internal(exn.getMessage()))
@@ -1244,13 +2164,22 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.service.byName.maybeGet(opName) match {
     | None() -> Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
     | Some(op) ->
-      Params::validate(op.params, params.values) match {
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
       | Failure(err) -> Failure(err)
       | Success(validated) ->
         op match {
         | QueryOp{handler} ->
           try {
-            this.store.read((ctx, h) -> handler(ctx, h, validated))
+            this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+            | Failure(err) -> Failure(err)
+            | Success(val) ->
+              validateFiniteJson(val) match {
+              | Failure(err) -> Failure(err)
+              | Success _ -> Success(val)
+              }
+            }
           } catch {
           | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
@@ -1258,13 +2187,23 @@ mutable class ServiceRuntime<Handles: frozen>(
         | MutationOp{handler} ->
           // Abort the SKStore transaction on `Failure(ServiceError)` so
           // partial `tx.set(...)` writes roll back atomically.
+          startTickOpt = if (this.activeStreams.isEmpty()) {
+            None()
+          } else {
+            Some(this.store.getTick())
+          };
           try {
             val = this.store.transaction((tx, h) ~>
               handler(tx, h, validated) match {
-              | Success(v) -> v
+              | Success(v) ->
+                validateFiniteJson(v) match {
+                | Failure(err) -> throw AbortMutation(err)
+                | Success _ -> v
+                }
               | Failure(err) -> throw AbortMutation(err)
               }
             );
+            startTickOpt.each(st -> this.notifyStreamsSince(st));
             Success(val)
           } catch {
           | AbortMutation(err) -> Failure(err)
@@ -1288,7 +2227,10 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.service.byName.maybeGet(opName) match {
     | None() -> Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
     | Some(op) ->
-      Params::fromJsonString(op.params, jsonBody) match {
+      Params::fromJsonString(op.params, jsonBody){
+        strict => this.service.strictParams,
+        maxBodyBytes => this.service.limits.maxBodyBytes,
+      } match {
       | Failure(err) -> Failure(err)
       | Success(params) -> this.call(opName, params).map(v -> v.encode())
       }
@@ -1366,11 +2308,25 @@ mutable class ServiceRuntime<Handles: frozen>(
     bodyJson: String = "",
   ): HttpResponse {
     meth = method.uppercase();
+    limits = this.service.limits;
     (rawPath, rawQuery) = path.splitFirst("?");
+    limits.maxPathBytes match {
+    | Some(limit) if (String.byteSize(rawPath).toInt() > limit) ->
+      return static::errorHttpResponse(
+        ServiceError::uriTooLong(
+          `Request path exceeds limit of ${limit} bytes`,
+        ),
+      )
+    | _ -> void
+    };
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
     } else {
-      parsedQ = parseRawQueryString(rawQuery) match {
+      parsedQ = parseRawQueryString(
+        rawQuery,
+        limits.maxQueryBytes,
+        limits.maxQueryParams,
+      ) match {
       | Failure(err) -> return static::errorHttpResponse(err)
       | Success(q) -> q
       };
@@ -1382,6 +2338,21 @@ mutable class ServiceRuntime<Handles: frozen>(
         for (k => vs in queryParams) merged.set(k, vs);
         merged.chill()
       }
+    };
+    limits.maxQueryParams match {
+    | Some(limit) ->
+      totalParams = 0;
+      for (_ => vs in effectiveQuery) {
+        !totalParams = totalParams + vs.size();
+        if (totalParams > limit) {
+          return static::errorHttpResponse(
+            ServiceError::badRequest(
+              `Too many query parameters (maximum ${limit})`,
+            ),
+          )
+        }
+      }
+    | None() -> void
     };
 
     if (rawPath == "/openapi.json") {
@@ -1396,7 +2367,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
     if (rawPath.startsWith("/query/")) {
-      name = percentDecode(rawPath.stripPrefix("/query/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/query/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1413,7 +2388,9 @@ mutable class ServiceRuntime<Handles: frozen>(
             Map["Allow" => "GET"],
           )
         };
-        Params::fromMultiQueryStrings(op.params, effectiveQuery) match {
+        Params::fromMultiQueryStrings(op.params, effectiveQuery){
+          strict => this.service.strictParams,
+        } match {
         | Failure(err) -> static::errorHttpResponse(err)
         | Success(params) ->
           this.call(name, params) match {
@@ -1428,7 +2405,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     };
     if (rawPath.startsWith("/mutation/")) {
-      name = percentDecode(rawPath.stripPrefix("/mutation/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/mutation/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1445,7 +2426,10 @@ mutable class ServiceRuntime<Handles: frozen>(
             Map["Allow" => "POST"],
           )
         };
-        Params::fromJsonString(op.params, bodyJson) match {
+        Params::fromJsonString(op.params, bodyJson){
+          strict => this.service.strictParams,
+          maxBodyBytes => limits.maxBodyBytes,
+        } match {
         | Failure(err) -> static::errorHttpResponse(err)
         | Success(params) ->
           this.call(name, params) match {
@@ -1460,7 +2444,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     };
     if (rawPath.startsWith("/stream/")) {
-      name = percentDecode(rawPath.stripPrefix("/stream/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/stream/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1477,14 +2465,27 @@ mutable class ServiceRuntime<Handles: frozen>(
             Map["Allow" => "GET"],
           )
         };
-        Params::fromMultiQueryStrings(op.params, effectiveQuery) match {
+        Params::fromMultiQueryStrings(op.params, effectiveQuery){
+          strict => this.service.strictParams,
+        } match {
         | Failure(err) -> static::errorHttpResponse(err)
         | Success(params) ->
           this.callStream(name, params) match {
           | Failure(err) -> static::errorHttpResponse(err)
           | Success(events) ->
-            sse = events.map(formatSseEvent).join("");
-            HttpResponse(200, "text/event-stream", sse)
+            limits.maxSseEvents match {
+            | Some(limit) if (events.size() > limit) ->
+              static::errorHttpResponse(
+                ServiceError(
+                  500,
+                  "stream_limit_exceeded",
+                  `SSE stream exceeded maximum of ${limit} events`,
+                ),
+              )
+            | _ ->
+              sse = events.map(formatSseEvent).join("");
+              HttpResponse(200, "text/event-stream", sse, kSseResponseHeaders)
+            }
           }
         }
       | _ ->
@@ -1510,6 +2511,8 @@ mutable class ServiceRuntime<Handles: frozen>(
   }
 
   mutable fun close(): void {
+    subs = this.activeStreams.values().collect(Array);
+    for (sub in subs) sub.cancel();
     this.store.close()
   }
 }
