@@ -922,8 +922,18 @@ mutable class FunEmitter(
     }
   }
 
-  mutable fun load(dst: String, t: String, base: String, offset: Int): void {
+  mutable fun load(
+    dst: String,
+    t: String,
+    base: String,
+    offset: Int,
+    valueRange: ?(Int, Int) = None(),
+  ): void {
     p = this.addr(base, offset);
+    rangeMd = valueRange match {
+    | Some((lo, hi)) -> `, !range !{${t} ${lo}, ${t} ${hi}}`
+    | None() -> ""
+    };
     if (t == "i1") {
       b = this.fresh();
       this.line(`${b} = load i8, ptr ${p}`);
@@ -934,9 +944,9 @@ mutable class FunEmitter(
     ) {
       // Heap objects are ptrSize-aligned, not 16-byte (or 8-byte on wasm32)
       // aligned.
-      this.line(`${dst} = load ${t}, ptr ${p}, align ${this.ptrSize}`)
+      this.line(`${dst} = load ${t}, ptr ${p}, align ${this.ptrSize}${rangeMd}`)
     } else {
-      this.line(`${dst} = load ${t}, ptr ${p}`)
+      this.line(`${dst} = load ${t}, ptr ${p}${rangeMd}`)
     }
   }
 
@@ -3527,11 +3537,13 @@ mutable class FunEmitter(
         }: ${l.slots.size()} slots, ${results.size()} results`,
       );
       for ((i, r) in results.items()) {
+        slot = l.slots[i];
         this.load(
           this.define(r.i0, r.i1),
           llvmType(r.i1),
           elem,
-          l.slots[i].offset,
+          slot.offset,
+          slot.valueRange,
         )
       }
     | "Unsafe.array_set" | "Array::unsafe_set" ->
@@ -4533,7 +4545,13 @@ mutable class FunEmitter(
         if (this.stackBoxes.containsKey(obj.id)) {
           this.boxSourceOf.set(r.id, (obj.id, field))
         };
-        this.load(this.define(r, ty), llvmType(ty), this.v(obj), s.offset)
+        this.load(
+          this.define(r, ty),
+          llvmType(ty),
+          this.v(obj),
+          s.offset,
+          s.valueRange,
+        )
       }
     | IR.SetField(obj, field, value) ->
       if (this.stackBoxes.containsKey(obj.id)) {
@@ -6343,7 +6361,11 @@ fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
   ];
   for (s in l.slots) {
     slotTy = normalizeClosureTypeName(s.ty.cls.value);
-    layoutParts.push(`${s.path}@${s.offset}:${s.scalar}:${slotTy}`)
+    rangeStr = s.valueRange match {
+    | Some((lo, hi)) -> `[${lo},${hi})`
+    | None() -> ""
+    };
+    layoutParts.push(`${s.path}@${s.offset}:${s.scalar}:${slotTy}${rangeStr}`)
   };
   if (isArray && l.slots.isEmpty()) {
     layoutParts.push(`elem:${normalizeClosureTypeName(l.cls.value)}`)

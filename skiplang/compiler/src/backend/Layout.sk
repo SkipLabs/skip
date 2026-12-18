@@ -67,7 +67,13 @@ base class LayoutKind uses Equality, Show {
 }
 
 // One scalar stored in an object (or in an array element).
-class Slot(path: String, ty: IR.Ty, scalar: IR.Scalar, offset: Int) {
+class Slot(
+  path: String,
+  ty: IR.Ty,
+  scalar: IR.Scalar,
+  offset: Int,
+  valueRange: ?(Int, Int) = None(),
+) {
   fun size(ptrSize: Int = 8): Int {
     scalarSize(this.scalar, ptrSize)
   }
@@ -311,7 +317,7 @@ fun pack(
         size = scalarSize(leaf.scalar, ptrSize);
         offset = roundUp(end, size);
         !end = offset + size;
-        Slot(leaf.path, leaf.ty, leaf.scalar, offset)
+        Slot(leaf.path, leaf.ty, leaf.scalar, offset, leaf.valueRange)
       }
     )
   };
@@ -331,7 +337,10 @@ fun pack(
     size = scalarSize(leaf.scalar, ptrSize);
     offset = mask.findOffset(0, size);
     mask.reserve(offset, size);
-    placed.set(leaf.path, Slot(leaf.path, leaf.ty, leaf.scalar, offset))
+    placed.set(
+      leaf.path,
+      Slot(leaf.path, leaf.ty, leaf.scalar, offset, leaf.valueRange),
+    )
   };
   leaves.map(leaf -> placed[leaf.path])
 }
@@ -407,7 +416,7 @@ fun arraySlots(
     !end = offset + size
   };
   leaves.mapWithIndex((i, leaf) ->
-    Slot(leaf.path, leaf.ty, leaf.scalar, offsets[i])
+    Slot(leaf.path, leaf.ty, leaf.scalar, offsets[i], leaf.valueRange)
   )
 }
 
@@ -834,7 +843,7 @@ fun layoutOf(
   | Some(offsets) ->
     byPath = UnorderedMap::createFromItems(offsets);
     fieldLeaves(context, converter, t).map(leaf ->
-      Slot(leaf.path, leaf.ty, leaf.scalar, byPath[leaf.path])
+      Slot(leaf.path, leaf.ty, leaf.scalar, byPath[leaf.path], leaf.valueRange)
     )
   | None() -> objectSlots(context, converter, t, ptrSize)
   };
