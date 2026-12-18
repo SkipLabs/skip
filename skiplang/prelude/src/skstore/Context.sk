@@ -1655,14 +1655,19 @@ base class AsyncResult<F> {
 /* Identity of an async call's function. skstore only ever needs the name: it records
    calls, it never runs them. Whoever runs a call reaches the recipe on its own side.
    The TS runtime holds the function itself, the tests dispatch on the name. */
-open base class AsyncFunction<K: frozen, F: frozen> uses Equality {
+open base class AsyncFunction<K: frozen, F: frozen> uses Equality, HasTypeName {
   /* Structural identity of this function, used to build a stable CallId across replays.
-     The default derives it from the class name and its fields via `inspect(this)`, so
-     two rebuilt instances with identical value fields agree. Implementations holding
-     closures, opaque handles, or other fields whose `inspect` representation is not
-     unique/stable across replays must override this. */
+     The default derives a canonical length-prefixed encoding from the full type name
+     (including module and generic type arguments) and its inspected fields, so two
+     rebuilt instances with identical value fields agree without ambiguity or 80-column
+     formatting shifts. Implementations holding closures, opaque handles, or other
+     fields that produce `InspectSpecial` must override this (the default throws
+     `SKStore.Error` instead of silently colliding). */
   overridable fun getName(): String {
-    inspect(this).toString()
+    typeStr = this.getTypeName();
+    parts = mutable Vector<String>[`T${typeStr.length()}:${typeStr};`];
+    inspect(this).encodeCanonical(s -> parts.push(s));
+    "".join(parts)
   }
 }
 

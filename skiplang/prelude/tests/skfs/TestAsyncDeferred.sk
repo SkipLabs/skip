@@ -578,4 +578,79 @@ fun testAsyncLeaveUnwindConsistencyOnRealExceptions(): void {
   T.expectTrue(ctx4.reads.isEmpty(), "prepareRow restored reads")
 }
 
+private class PairStringAsyncFn(
+  a: String,
+  b: String,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+private class GenericTagAsyncFn<K: SK.Key, F: SK.File>() extends
+  SK.AsyncFunction<K, F>,
+
+
+private class OpaqueHandle(id: Int) uses Equality {
+  fun inspect(): Inspect {
+    InspectSpecial("opaque")
+  }
+}
+
+private class OpaqueFieldAsyncFn(
+  h: OpaqueHandle,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+private class LargeArrayAsyncFn(
+  items: Array<Int>,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+@test
+fun testAsyncFunctionDefaultGetNameCanonicalAndRejectsSpecial(): void {
+  // 1. Delimiter injection / length-prefix collision resistance.
+  p1 = PairStringAsyncFn("a, b", "c");
+  p2 = PairStringAsyncFn("a", "b, c");
+  T.expectTrue(
+    p1.getName() != p2.getName(),
+    "distinct string splits must produce distinct getName()",
+  );
+  T.expectEq(
+    p1.getName(),
+    PairStringAsyncFn("a, b", "c").getName(),
+    "rebuilt equal AsyncFunction must produce identical getName()",
+  );
+
+  // 2. Full type identity distinguishes different generic instantiations.
+  gInt = GenericTagAsyncFn<SK.IID, SK.IntFile>();
+  gStr = GenericTagAsyncFn<SK.SID, SK.StringFile>();
+  T.expectTrue(
+    gInt.getName() != gStr.getName(),
+    "distinct generic instantiations must produce distinct getName()",
+  );
+
+  // 3. Large payload (> 1000 inspect nodes) stays canonical with no newline wrap cliff.
+  big = LargeArrayAsyncFn(Array::fillBy(1100, i -> i));
+  bigName = big.getName();
+  T.expectFalse(
+    bigName.contains("\n"),
+    "canonical getName() must not contain 80-col formatting newlines",
+  );
+  T.expectEq(
+    bigName,
+    LargeArrayAsyncFn(Array::fillBy(1100, i -> i)).getName(),
+    "large AsyncFunction getName() is deterministic",
+  );
+
+  // 4. Non-inspectable field (InspectSpecial, e.g. opaque handles / unprintable Char)
+  // must reject rather than silently colliding.
+  opaqueFn = OpaqueFieldAsyncFn(OpaqueHandle(1));
+  rejected = false;
+  try {
+    _ = opaqueFn.getName()
+  } catch {
+  | SK.Error _ -> !rejected = true
+  | exn -> T.fail(`expected SKStore.Error, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    rejected,
+    "default getName() must reject InspectSpecial (opaque handles / unprintable chars)",
+  )
+}
+
 module end;
