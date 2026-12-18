@@ -512,9 +512,9 @@ mutable class BuildRunner(
       .map(v -> v == "1" || v == "true" || v == "yes" || v == "on")
       .default(false);
 
-    // Explicit `.sklib` root targets (e.g. `skargo build --lib`, a lib-only
-    // package with no bins/tests/cdylib, or `[lib] type = ["sklib", "cdylib"]`)
-    // keep the `.sklib` emission path.
+    // Explicit `.sklib` root targets (e.g. `skargo build --lib`, `--lib --bin`,
+    // a lib-only package with no bins/tests/cdylib, or
+    // `[lib] type = ["sklib", "cdylib"]`) keep the `.sklib` emission path.
     if (
       !check &&
       (this.bctx.roots.all(u ->
@@ -523,9 +523,10 @@ mutable class BuildRunner(
         (this.bctx.roots.any(u ->
           u.target.kind is LibTarget(LibraryTypeSklib _)
         ) &&
-          this.bctx.roots.any(u ->
-            u.target.kind is LibTarget(LibraryTypeCdylib _)
-          )))
+          (this.bctx.explicit_lib ||
+            this.bctx.roots.any(u ->
+              u.target.kind is LibTarget(LibraryTypeCdylib _)
+            ))))
     ) {
       return false
     };

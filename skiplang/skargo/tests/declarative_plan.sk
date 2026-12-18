@@ -1013,4 +1013,59 @@ main = "main"
   }
 }
 
+@test
+fun test_explicit_lib_with_bin_emits_sklib_and_binary(): void {
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_explicit_lib_bin_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "libandbin"
+version = "0.1.0"
+
+[lib]
+
+[[bin]]
+name = "libandbin"
+main = "LibAndBin.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module LibAndBin;\nfun main(): void { print_string(\"both-ok\") }\nmodule end;\n",
+  );
+
+  try {
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib", "--bin", "libandbin"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `skargo build --lib --bin failed:\n${p_build.stdout}\n${p_build.stderr}`,
+    );
+
+    sklibs = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith("liblibandbin.sklib")
+    );
+    T.expectTrue(
+      !sklibs.isEmpty(),
+      "expected liblibandbin.sklib to be emitted when --lib is explicitly passed",
+    );
+
+    p_run = System.popen{
+      args => Array[Path.join(pkg_dir, "target/host/dev/libandbin")],
+      env => Map["SKARGO_BIN" => "libandbin"],
+    }.fromSuccess();
+    T.expectTrue(p_run.success(), p_run.stderr);
+    T.expectEq(p_run.stdout.trim(), "both-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
