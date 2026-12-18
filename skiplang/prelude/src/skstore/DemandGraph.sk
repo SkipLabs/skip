@@ -1,0 +1,615 @@
+module SKStore;
+
+/*****************************************************************************/
+/* Lazy Shared Output Graph (`DemandGraph`).                                 */
+/*                                                                           */
+/* Unifies demand-driven reactive output graphs (e.g. SkipRuntime Resources  */
+/* and SKDB watch/views) with automatic structural sharing of intermediate   */
+/* subgraphs across lazy leaves, transactional fork-safe state inside        */
+/* `SKStore.Context`, optional `FeedDir` delta delivery, and SkipRuntime-    */
+/* compatible `DemandGCConfig` (`ttlMillis` + `maxGarbageSize`) warm caching.*/
+/*****************************************************************************/
+
+class DemandGraphCycleError(key: DemandKey) extends .Exception {
+  fun getMessage(): String {
+    `Cycle detected in DemandGraph while acquiring ${this.key.toString()}`
+  }
+
+  fun toString(): String {
+    this.getMessage()
+  }
+}
+
+class DemandLeaseConflictError(
+  leaseId: String,
+  existingKey: DemandKey,
+  requestedKey: DemandKey,
+) extends .Exception {
+  fun getMessage(): String {
+    `DemandLease '${
+      this.leaseId
+    }' already bound to ${this.existingKey.toString()}, cannot rebind to ${this.requestedKey.toString()}`
+  }
+
+  fun toString(): String {
+    this.getMessage()
+  }
+}
+
+// Canonical structural identity of a reactive output node (hash-consing key).
+// Independent of creation order or memory addresses so independent leaves
+// building the same sub-expression automatically share one materialized dir.
+class DemandKey(
+  opKind: String,
+  params: String = "",
+  upstreams: Array<DemandKey> = Array[],
+) extends Key, File {
+  fun canonicalId(): String {
+    upStr = this.upstreams.map(u -> {
+      id = u.canonicalId();
+      `${id.length()}:${id}`
+    }).join(",");
+    `${this.opKind.length()}:${this.opKind}|${this.params.length()}:${
+      this.params
+    }|[${upStr}]`
+  }
+
+  fun toString(): String {
+    this.canonicalId()
+  }
+}
+
+// Garbage-collection policy for released leaves, matching SkipRuntime's
+// `GCConfig` semantics:
+// - `enabled`: when false, `sweep` is a no-op and `release` keeps entries warm.
+// - `ttlMillis`: max warm retention time in milliseconds (default 30s).
+//   `0` evicts immediately on release/sweep; negative disables TTL eviction.
+// - `maxGarbageSize`: optional cap on the number of warm/garbage leases.
+//   When exceeded, oldest entries are evicted first on sweep; `Some(0)` evicts
+//   immediately on release / clears the queue on every sweep.
+class DemandGCConfig{
+  enabled: Bool = true,
+  ttlMillis: Int = 30000,
+  maxGarbageSize: ?Int = None(),
+} extends File {
+  fun normalized(): DemandGCConfig {
+    normCap = this.maxGarbageSize match {
+    | Some(n) if (n < 0) -> None()
+    | other -> other
+    };
+    this with {maxGarbageSize => normCap}
+  }
+
+  fun evictsImmediately(): Bool {
+    this.enabled && (this.ttlMillis == 0 || this.maxGarbageSize == Some(0))
+  }
+}
+
+class DemandLease(id: String, key: DemandKey, gen: Int = 0) extends File
+
+private class DemandLeaseRecord(key: DemandKey, gen: Int) extends File
+
+class DemandNodeInfo(
+  key: DemandKey,
+  dirName: DirName,
+  feedName: ?DirName = None(),
+) extends File
+
+// Logical recipe for a lazy output node. `materialize` is invoked at most once
+// when the node transitions from unmaterialized to materialized (refCount 0 -> 1)
+// and receives the already-materialized `DirName`s of `upstreams` in order.
+// `materialize` must return a newly owned directory (distinct from `upstreams`
+// and from any directory owned by another active node in the same DemandGraph).
+class DemandRecipe(
+  key: DemandKey,
+  upstreams: Array<DemandRecipe>,
+  materialize: (mutable Context, Array<DirName>) ~> DirName,
+  feedMinRetainedTicks: ?Int = None(),
+)
+
+private class DemandEntry(
+  dirName: DirName,
+  feedName: ?DirName,
+  refCount: Int,
+  upstreams: Array<DemandKey>,
+  auxDirs: Array<DirName> = Array[],
+) extends File
+
+private class DemandGarbageEntry(
+  key: DemandKey,
+  suppressedAtMs: Int,
+  seq: Int,
+) extends File
+
+private class DemandMeta(
+  nextLeaseSeq: Int,
+  nextLeaseGen: Int,
+  nextGarbageSeq: Int,
+  nextFeedSeq: Int,
+  gcConfig: DemandGCConfig,
+) extends File
+
+class DemandGraph private (
+  root: DirName,
+  private entriesHdl: EHandle<DemandKey, DemandEntry>,
+  private leasesHdl: EHandle<SID, DemandLeaseRecord>,
+  private garbageHdl: EHandle<SID, DemandGarbageEntry>,
+  private dirOwnersHdl: EHandle<SID, DemandKey>,
+  private metaHdl: EHandle<UnitID, DemandMeta>,
+) {
+  static fun create(
+    context: mutable Context,
+    root: DirName,
+    gcConfig: DemandGCConfig = DemandGCConfig{},
+  ): DemandGraph {
+    entriesHdl = context.mkdir(
+      DemandKey::keyType,
+      DemandEntry::type,
+      root.sub("entries"),
+    );
+    leasesHdl = context.mkdir(
+      SID::keyType,
+      DemandLeaseRecord::type,
+      root.sub("leases"),
+    );
+    garbageHdl = context.mkdir(
+      SID::keyType,
+      DemandGarbageEntry::type,
+      root.sub("garbage"),
+    );
+    dirOwnersHdl = context.mkdir(
+      SID::keyType,
+      DemandKey::type,
+      root.sub("dir_owners"),
+    );
+    metaHdl = context.mkdir(
+      UnitID::keyType,
+      DemandMeta::type,
+      root.sub("meta"),
+      Array[
+        (UnitID::singleton, DemandMeta(0, 0, 0, 0, gcConfig.normalized())),
+      ],
+    );
+    DemandGraph(root, entriesHdl, leasesHdl, garbageHdl, dirOwnersHdl, metaHdl)
+  }
+
+  private fun maybeGetEntry(
+    context: readonly Context,
+    key: DemandKey,
+  ): ?DemandEntry {
+    dir = context.unsafeGetEagerDir(this.entriesHdl.dirName);
+    arr = dir.getArrayRaw(key);
+    if (arr.isEmpty()) None() else Some(DemandEntry::type(arr[0]))
+  }
+
+  private fun getMeta(context: readonly Context): DemandMeta {
+    dir = context.unsafeGetEagerDir(this.metaHdl.dirName);
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      DemandMeta(0, 0, 0, 0, DemandGCConfig{})
+    } else {
+      DemandMeta::type(arr[0])
+    }
+  }
+
+  private fun setMeta(context: mutable Context, meta: DemandMeta): void {
+    this.metaHdl.writeArray(context, UnitID::singleton, Array[meta])
+  }
+
+  fun getGCConfig(context: readonly Context): DemandGCConfig {
+    this.getMeta(context).gcConfig
+  }
+
+  fun setGCConfig(context: mutable Context, config: DemandGCConfig): void {
+    meta = this.getMeta(context);
+    this.setMeta(context, meta with {gcConfig => config.normalized()})
+  }
+
+  private fun allocFeedName(context: mutable Context): DirName {
+    meta = this.getMeta(context);
+    seq = meta.nextFeedSeq + 1;
+    this.setMeta(context, meta with {nextFeedSeq => seq});
+    this.root.sub("feeds").sub(`f${seq}`)
+  }
+
+  private fun dirOwnerKey(dirName: DirName): SID {
+    SID(dirName.id.toString())
+  }
+
+  // Acquire a leaf lease on `recipe`. Materializes any unmaterialized nodes in
+  // topological order (upstreams before downstream), sharing any already-live
+  // or warm nodes with matching `DemandKey` in O(1).
+  // Auto-generated lease IDs (`optLeaseId == None()`) skip any IDs already
+  // bound by explicit `optLeaseId` callers.
+  fun acquire(
+    context: mutable Context,
+    recipe: DemandRecipe,
+    optLeaseId: ?String = None(),
+  ): DemandLease {
+    optLeaseId match {
+    | Some(id) ->
+      sid = SID(id);
+      this.leasesHdl.maybeGet(context, sid) match {
+      | Some(existing) ->
+        if (existing.key != recipe.key) {
+          throw DemandLeaseConflictError(id, existing.key, recipe.key)
+        };
+        if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+          this.garbageHdl.writeArray(context, sid, Array[])
+        };
+        return DemandLease(id, recipe.key, existing.gen)
+      | None() -> void
+      }
+    | None() -> void
+    };
+    visiting = mutable UnorderedSet<String>[];
+    _ = this.acquireNode(context, recipe, visiting);
+    // Re-check explicit `optLeaseId` after `acquireNode` in case a reentrant
+    // `materialize` callback bound the same lease ID.
+    optLeaseId match {
+    | Some(id) ->
+      sid = SID(id);
+      this.leasesHdl.maybeGet(context, sid) match {
+      | Some(existing) ->
+        this.decrementNode(context, recipe.key);
+        if (existing.key != recipe.key) {
+          throw DemandLeaseConflictError(id, existing.key, recipe.key)
+        };
+        if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+          this.garbageHdl.writeArray(context, sid, Array[])
+        };
+        return DemandLease(id, recipe.key, existing.gen)
+      | None() -> void
+      }
+    | None() -> void
+    };
+    meta = this.getMeta(context);
+    gen = meta.nextLeaseGen + 1;
+    leaseId = optLeaseId match {
+    | Some(id) ->
+      this.setMeta(context, meta with {nextLeaseGen => gen});
+      id
+    | None() ->
+      seq = meta.nextLeaseSeq;
+      cand = loop {
+        !seq = seq + 1;
+        nextId = `lease_${seq}`;
+        if (this.leasesHdl.maybeGet(context, SID(nextId)).isNone()) {
+          break nextId
+        }
+      };
+      this.setMeta(context, meta with {nextLeaseSeq => seq, nextLeaseGen => gen});
+      cand
+    };
+    this.leasesHdl.writeArray(
+      context,
+      SID(leaseId),
+      Array[DemandLeaseRecord(recipe.key, gen)],
+    );
+    DemandLease(leaseId, recipe.key, gen)
+  }
+
+  private fun removeMaterializedDir(
+    context: mutable Context,
+    dirName: DirName,
+  ): void {
+    coDirs = context.unsafeMaybeGetEagerDir(dirName) match {
+    | Some(d) -> d.coDirs
+    | None() -> Array<DirName>[]
+    };
+    if (context.unsafeMaybeGetDir(dirName).isSome()) {
+      context.removeDir(dirName)
+    };
+    context.!newDirs = context.newDirs
+      .remove(dirName)
+      .remove(dirName.sub("lazy-mount-base"));
+    for (co in coDirs) {
+      context.!newDirs = context.newDirs.remove(co)
+    }
+  }
+
+  private fun acquireNode(
+    context: mutable Context,
+    recipe: DemandRecipe,
+    visiting: mutable UnorderedSet<String>,
+  ): DirName {
+    key = recipe.key;
+    keyId = key.canonicalId();
+    if (visiting.contains(keyId)) {
+      throw DemandGraphCycleError(key)
+    };
+    // Check upstream keys against `visiting` before validating `key.upstreams`
+    // so both direct (`A -> A`) and indirect (`A -> B -> A`) recipe cycles
+    // raise `DemandGraphCycleError` cleanly.
+    for (up in recipe.upstreams) {
+      upId = up.key.canonicalId();
+      if (upId == keyId || visiting.contains(upId)) {
+        throw DemandGraphCycleError(up.key)
+      }
+    };
+    expectedUpstreams = recipe.upstreams.map(up -> up.key);
+    invariant(
+      key.upstreams == expectedUpstreams,
+      `DemandRecipe key upstreams mismatch for ${key}`,
+    );
+
+    this.entriesHdl.maybeGet(context, key) match {
+    | Some(entry) ->
+      // Already materialized (Active or Warm): reuse in O(1).
+      this.entriesHdl.writeArray(
+        context,
+        key,
+        Array[entry with {refCount => entry.refCount + 1}],
+      );
+      entry.dirName
+    | None() ->
+      _ = visiting.maybeInsert(keyId);
+      acquiredUpstreams = mutable Vector<DemandKey>[];
+      createdDirOpt: ?DirName = None();
+      createdFeedOpt: ?DirName = None();
+      materializeCreated: SortedSet<DirName> = SortedSet[];
+      try {
+        upstreamDirs = mutable Vector<DirName>[];
+        for (up in recipe.upstreams) {
+          upDir = this.acquireNode(context, up, visiting);
+          upstreamDirs.push(upDir);
+          acquiredUpstreams.push(up.key)
+        };
+        upstreamDirsArr = upstreamDirs.toArray();
+        savedNewDirs = context.newDirs;
+        context.!newDirs = SortedSet[];
+        dirName = try {
+          dn = recipe.materialize(context, upstreamDirsArr);
+          !materializeCreated = context.newDirs;
+          context.!newDirs = if (context.currentArrow().isSome()) {
+            savedNewDirs.union(materializeCreated)
+          } else {
+            savedNewDirs
+          };
+          dn
+        } catch {
+        | exn ->
+          !materializeCreated = context.newDirs;
+          context.!newDirs = savedNewDirs;
+          throw exn
+        };
+        invariant(
+          !upstreamDirsArr.contains(dirName),
+          `DemandRecipe for ${key} returned upstream directory ${dirName} instead of a newly owned directory`,
+        );
+        ownerSid = this.dirOwnerKey(dirName);
+        invariant(
+          this.dirOwnersHdl.maybeGet(context, ownerSid).isNone(),
+          `DemandRecipe for ${key} returned directory ${dirName} already owned by another DemandGraph node`,
+        );
+        !createdDirOpt = Some(dirName);
+        feedName = recipe.feedMinRetainedTicks.map(minTicks -> {
+          fn = this.allocFeedName(context);
+          !createdFeedOpt = Some(fn);
+          FeedDir::bind(context, fn, dirName, minTicks);
+          fn
+        });
+        auxDirs = materializeCreated.toArray().filter(d -> d != dirName);
+        this.entriesHdl.writeArray(
+          context,
+          key,
+          Array[DemandEntry(dirName, feedName, 1, expectedUpstreams, auxDirs)],
+        );
+        this.dirOwnersHdl.writeArray(context, ownerSid, Array[key]);
+        visiting.remove(keyId);
+        dirName
+      } catch {
+      | exn ->
+        createdFeedOpt.each(fn -> {
+          if (context.maybeGetFeedDir(fn).isSome()) {
+            FeedDir::unbind(context, fn)
+          }
+        });
+        createdDirOpt.each(d -> this.removeMaterializedDir(context, d));
+        for (d in materializeCreated) {
+          this.removeMaterializedDir(context, d)
+        };
+        i = acquiredUpstreams.size() - 1;
+        while (i >= 0) {
+          this.decrementNode(context, acquiredUpstreams[i]);
+          !i = i - 1
+        };
+        visiting.remove(keyId);
+        throw exn
+      }
+    }
+  }
+
+  // Release a client lease handle (`nowMs` must use the same monotonic
+  // millisecond clock as `sweep`). Verifies `(lease.key, lease.gen)` still
+  // matches the currently bound lease so stale handles cannot release a
+  // re-bound lease even when re-acquired for the same key.
+  // Returns `false` if the lease is unknown, stale, or already warm.
+  fun release(context: mutable Context, lease: DemandLease, nowMs: Int): Bool {
+    this.leasesHdl.maybeGet(context, SID(lease.id)) match {
+    | Some(bound) if (bound.key == lease.key && bound.gen == lease.gen) ->
+      this.releaseById(context, lease.id, nowMs)
+    | _ -> false
+    }
+  }
+
+  // Release a lease by ID (`nowMs` must use the same millisecond clock as
+  // `sweep`). Moves an active lease into the warm/garbage queue unless the
+  // active `DemandGCConfig` requests immediate eviction (`ttlMillis == 0` or
+  // `maxGarbageSize == Some(0)`). Calling `releaseById` again on an already
+  // warm lease does NOT refresh its TTL or FIFO position (unless the current
+  // GC config now demands immediate eviction).
+  fun releaseById(context: mutable Context, leaseId: String, nowMs: Int): Bool {
+    sid = SID(leaseId);
+    rec = this.leasesHdl.maybeGet(context, sid) match {
+    | Some(r) -> r
+    | None() -> return false
+    };
+    meta = this.getMeta(context);
+    if (meta.gcConfig.evictsImmediately()) {
+      return this.evictLease(context, leaseId)
+    };
+    if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+      return false
+    };
+    seq = meta.nextGarbageSeq + 1;
+    this.setMeta(context, meta with {nextGarbageSeq => seq});
+    this.garbageHdl.writeArray(
+      context,
+      sid,
+      Array[DemandGarbageEntry(rec.key, nowMs, seq)],
+    );
+    true
+  }
+
+  // Immediately evict a lease (whether active or warm), cascading teardown to
+  // any nodes whose demand reaches zero.
+  fun evictLease(context: mutable Context, leaseId: String): Bool {
+    sid = SID(leaseId);
+    rec = this.leasesHdl.maybeGet(context, sid) match {
+    | Some(r) -> r
+    | None() -> return false
+    };
+    this.leasesHdl.writeArray(context, sid, Array[]);
+    if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+      this.garbageHdl.writeArray(context, sid, Array[])
+    };
+    this.decrementNode(context, rec.key);
+    true
+  }
+
+  private fun decrementNode(context: mutable Context, key: DemandKey): void {
+    this.entriesHdl.maybeGet(context, key) match {
+    | None() -> void
+    | Some(entry) ->
+      nextCount = entry.refCount - 1;
+      if (nextCount > 0) {
+        this.entriesHdl.writeArray(
+          context,
+          key,
+          Array[entry with {refCount => nextCount}],
+        )
+      } else {
+        this.entriesHdl.writeArray(context, key, Array[]);
+        this.dirOwnersHdl.writeArray(
+          context,
+          this.dirOwnerKey(entry.dirName),
+          Array[],
+        );
+        entry.feedName.each(fn -> FeedDir::unbind(context, fn));
+        this.removeMaterializedDir(context, entry.dirName);
+        for (auxDir in entry.auxDirs) {
+          this.removeMaterializedDir(context, auxDir)
+        };
+        for (upKey in entry.upstreams) {
+          this.decrementNode(context, upKey)
+        }
+      }
+    }
+  }
+
+  // Sweep the warm/garbage queue using `optConfig` (or the graph's stored
+  // `DemandGCConfig`), evicting expired entries (`nowMs - suppressedAtMs >
+  // ttlMillis`) and then oldest remaining entries while `size > maxGarbageSize`.
+  // Returns the number of evicted leases.
+  fun sweep(
+    context: mutable Context,
+    nowMs: Int,
+    optConfig: ?DemandGCConfig = None(),
+  ): Int {
+    config = optConfig.default(this.getGCConfig(context)).normalized();
+    if (!config.enabled) return 0;
+
+    toEvict = mutable Vector<String>[];
+    survivors = mutable Vector<(Int, Int, String)>[];
+
+    garbageDir = context.unsafeGetEagerDir(this.garbageHdl.dirName);
+    for (kv in garbageDir.unsafeGetFileIterNoReducer(None())) {
+      (rawKey, files) = kv;
+      first = files.next() match {
+      | Some(f) -> f
+      | None() -> continue
+      };
+      leaseId = SID::keyType(rawKey).value;
+      entry = DemandGarbageEntry::type(first);
+      expired =
+        config.ttlMillis >= 0 &&
+        (config.ttlMillis == 0 ||
+          (nowMs - entry.suppressedAtMs) > config.ttlMillis);
+      if (expired) {
+        toEvict.push(leaseId)
+      } else {
+        survivors.push((entry.suppressedAtMs, entry.seq, leaseId))
+      }
+    };
+
+    config.maxGarbageSize match {
+    | Some(cap) if (survivors.size() > cap) ->
+      survivors.sort();
+      excess = survivors.size() - cap;
+      for (i in Range(0, excess)) {
+        toEvict.push(survivors[i].i2)
+      }
+    | _ -> void
+    };
+
+    evicted = 0;
+    for (leaseId in toEvict) {
+      if (this.evictLease(context, leaseId)) {
+        !evicted = evicted + 1
+      }
+    };
+    evicted
+  }
+
+  fun getNode(context: readonly Context, key: DemandKey): ?DemandNodeInfo {
+    this.maybeGetEntry(context, key).map(e ->
+      DemandNodeInfo(key, e.dirName, e.feedName)
+    )
+  }
+
+  fun getDirName(context: readonly Context, key: DemandKey): ?DirName {
+    this.maybeGetEntry(context, key).map(e -> e.dirName)
+  }
+
+  fun getFeedName(context: readonly Context, key: DemandKey): ?DirName {
+    this.maybeGetEntry(context, key).flatMap(e -> e.feedName)
+  }
+
+  fun isMaterialized(context: readonly Context, key: DemandKey): Bool {
+    this.maybeGetEntry(context, key).isSome()
+  }
+
+  fun refCount(context: readonly Context, key: DemandKey): Int {
+    this.maybeGetEntry(context, key).map(e -> e.refCount).default(0)
+  }
+
+  fun garbageSize(context: readonly Context): Int {
+    dir = context.unsafeGetEagerDir(this.garbageHdl.dirName);
+    count = 0;
+    for (kv in dir.unsafeGetFileIterNoReducer(None())) {
+      if (kv.i1.next().isSome()) !count = count + 1
+    };
+    count
+  }
+
+  fun activeLeaseCount(context: readonly Context): Int {
+    leases = context.unsafeGetEagerDir(this.leasesHdl.dirName);
+    total = 0;
+    for (kv in leases.unsafeGetFileIterNoReducer(None())) {
+      if (kv.i1.next().isSome()) !total = total + 1
+    };
+    total - this.garbageSize(context)
+  }
+
+  fun materializedCount(context: readonly Context): Int {
+    dir = context.unsafeGetEagerDir(this.entriesHdl.dirName);
+    count = 0;
+    for (kv in dir.unsafeGetFileIterNoReducer(None())) {
+      if (kv.i1.next().isSome()) !count = count + 1
+    };
+    count
+  }
+}
+
+module end;
