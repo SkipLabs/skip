@@ -12,6 +12,7 @@ node_index="${BUILDKITE_PARALLEL_JOB:-0}"
 node_total="${BUILDKITE_PARALLEL_JOB_COUNT:-1}"
 
 cd skiplang/compiler
+rc=0
 python3 tools/incremental_profile.py run \
   --root /tmp/skc-backend-checks \
   --label "regressions-${node_index}" \
@@ -21,4 +22,10 @@ python3 tools/incremental_profile.py run \
   --compiler stage1/bin/skc \
   --sysroot stage1/target/host/release/deps \
   --legacy-compiler stage0/bin/skc \
-  --scratch /tmp/skc-backend-checks/tmp
+  --scratch /tmp/skc-backend-checks/tmp || rc=$?
+
+log="/tmp/skc-backend-checks/runs/regressions-${node_index}/command.log"
+if [ -f "$log" ]; then
+  awk '/^Modules by elapsed time /{show=1} show' "$log"
+fi
+exit "$rc"
