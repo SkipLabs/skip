@@ -1,7 +1,7 @@
 FROM node:22.13.1-alpine3.21 AS build
 WORKDIR /build
-COPY package.json package.json
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 

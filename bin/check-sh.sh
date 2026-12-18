@@ -116,6 +116,11 @@ run_compiler_test_prebatch() {
   PYTHONDONTWRITEBYTECODE=1 python3 skiplang/compiler/tools/test_prebatch_invalid_tests.py
 }
 
+run_check_example_lockfiles() {
+  PYTHONDONTWRITEBYTECODE=1 python3 bin/check_example_lockfiles.py --selftest
+  PYTHONDONTWRITEBYTECODE=1 python3 bin/check_example_lockfiles.py
+}
+
 # Ordered longest-first (LPT) so slower selftests start immediately and overlap
 # with shorter checks. All checks are read-only on the repository and isolate
 # temporary files in their own temp directories.
@@ -139,6 +144,7 @@ CHECK_NAMES=(
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
   "benchmarks/run.py list"
+  "bin/check_example_lockfiles.py"
 )
 CHECK_FUNCS=(
   run_merge_bot_selftest
@@ -160,6 +166,7 @@ CHECK_FUNCS=(
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
   run_benchmarks_list
+  run_check_example_lockfiles
 )
 
 logdir=$(mktemp -d)
