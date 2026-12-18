@@ -174,11 +174,13 @@ follow it.
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
   completely clean before writing the verdict.
-- In `__WORKTREE__` (PR #__PR__), never modify `.github/`, `.buildkite/`,
-  branch protection, `bin/merge-bot.sh`, or this file. (In a separate
-  unmerged `vibe/fix-main-ci-*` PR for Category B, fixing a genuine bug or
-  stale test expectation in CI/pipeline test scripts like
-  `.buildkite/test_*.sh` or `bin/ci_*.sh` is allowed for human review.)
+- In `__WORKTREE__` (PR #__PR__), never modify **untouched** `.github/`,
+  `.buildkite/`, `bin/merge-bot.sh`, or this file. Fixing genuine bugs or
+  lint/test errors in files that PR #__PR__ already modifies
+  (`git diff --name-only origin/__BASE__..HEAD`) is allowed, and in a separate
+  unmerged `vibe/fix-main-ci-*` PR for Category B fixing genuine bugs or stale
+  test expectations in CI/pipeline test scripts like `.buildkite/test_*.sh` or
+  `bin/ci_*.sh` is allowed for human review.
 - Never change branch protection, and never "fix" CI by weakening tests,
   deleting assertions, or editing CI config to skip the failing job — fix the
   real cause.
