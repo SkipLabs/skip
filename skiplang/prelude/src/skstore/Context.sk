@@ -7219,6 +7219,89 @@ untracked fun runNamedContext<T>(
   runNamedContextWithView(name, (ctx, _view) -> f(ctx), isSync, maxRetries)
 }
 
+// Run a mutation pass on an isolated named context and invoke `afterCommit`
+// exactly once AFTER the CAS commit succeeds, against the pinned committed
+// snapshot of `name`. Retried CAS attempts never invoke `afterCommit`.
+@allow_tracked_call
+private untracked fun runNamedContextWithCommitted<T, R>(
+  name: String,
+  f: mutable Context -> T,
+  afterCommit: (readonly Context, T) -> R,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): R {
+  invariant(
+    gHasContext(),
+    "runNamedContextWithCommitted requires initialized global Contexts (call gContextInit first)",
+  );
+  invariant(
+    maxRetries >= 1,
+    "runNamedContextWithCommitted requires maxRetries >= 1",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  attempts = 0;
+  loop {
+    !attempts = attempts + 1;
+    contexts0 = gUnsafeContextsGet();
+    transferContexts0 = false;
+    (resOpt, pinnedOpt, stillExists) = try {
+      (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
+      | None() -> invariant_violation(`Named context '${name}' does not exist`)
+      | Some(pair) -> pair
+      };
+      baseSeq = base.getMutationSeq();
+      mctx = base.mclone();
+      r = f(mctx);
+      if (mctx.getMutationSeq() == baseSeq) {
+        !transferContexts0 = true;
+        (Some(r), Some(contexts0), true)
+      } else {
+        committed = mctx.clone();
+        gGlobalLock();
+        contexts1: ?Contexts = None();
+        (pinnedAfterOpt, exists) = try {
+          c1 = gContextsGetNoLock();
+          !contexts1 = Some(c1);
+          curVerOpt = c1.namedVersions.maybeGet(name);
+          if (curVerOpt == Some(ver)) {
+            new_contexts = c1.withNamed(name, committed);
+            gContextsReplaceNoLock(new_contexts, sync);
+            (Some(gContextsGetNoLock()), true)
+          } else {
+            (None(), curVerOpt.isSome())
+          }
+        } finally {
+          gGlobalUnlock();
+          contexts1.each(gUnsafeFree);
+        };
+        pinnedAfterOpt match {
+        | Some(pinnedAfter) -> (Some(r), Some(pinnedAfter), true)
+        | None() -> (None(), None(), exists)
+        }
+      }
+    } finally {
+      if (!transferContexts0) {
+        gUnsafeFree(contexts0)
+      }
+    };
+    (resOpt, pinnedOpt) match {
+    | (Some(r), Some(pinned)) ->
+      return try {
+        afterCommit(pinned.maybeGetNamed(name).fromSome(), r)
+      } finally {
+        gUnsafeFree(pinned)
+      }
+    | _ -> void
+    };
+    if (!stillExists) {
+      invariant_violation(`Named context '${name}' was removed during update`)
+    };
+    if (attempts >= maxRetries) {
+      throw NamedContextContentionError(name, attempts)
+    }
+  }
+}
+
 @debug
 @export("SKIP_get_fork_context")
 fun getForkContext(contexts: Contexts, fork: ?String): Context {
@@ -7736,6 +7819,7 @@ fun runWithResult<T>(
   isync: Bool = false,
   fork: ?String = None(),
   beforeNotify: ?(T -> void) = None(),
+  afterNotify: ?((readonly Context, T) -> void) = None(),
 ): Result<T, .Exception> {
   sync = UInt32::truncate(if (isync) 1 else 0);
   gGlobalLock();
@@ -7785,8 +7869,10 @@ fun runWithResult<T>(
   gGlobalUnlock();
   try {
     beforeNotify.each(fn -> fn(res));
-    new.contexts.get(fork).notifyAll(startTick);
+    committedCtx = new.contexts.get(fork);
+    committedCtx.notifyAll(startTick);
     new.actions.each(fn -> fn());
+    afterNotify.each(fn -> fn(committedCtx, res));
   } finally {
     gUnsafeFree(new.contexts);
   };

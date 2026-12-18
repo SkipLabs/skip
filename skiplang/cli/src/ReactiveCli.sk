@@ -58,7 +58,11 @@ mutable class ReactiveCliSession<AppHandles: frozen>(
   }
 
   mutable fun close(): void {
-    this.store.close()
+    if (this.store.isPersistent()) {
+      this.store.detach()
+    } else {
+      this.store.close()
+    }
   }
 }
 

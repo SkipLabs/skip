@@ -868,4 +868,132 @@ fun testStoreOpenPersistentForkCleansUpOnBuilderFailure(): void {
   T.expectFalse(leaked)
 }
 
+@test
+fun testStoreTransactionAndReadPostCommitOrderingAndDetach(): void {
+  // 1) Persistent non-named Store.transactionAndRead: onCommit actions MUST run
+  //    BEFORE onResult (even when onResult throws) and read the committed snapshot.
+  inDir = SKStore.DirName::create("/st_tar_in/");
+  outDir = SKStore.DirName::create("/st_tar_out/");
+  forkName = "test_st_tar_fork";
+  if (SKStore.gHasContext() && SKStore.forkExists(forkName)) {
+    SKStore.removeFork(forkName)
+  };
+  try {
+    store = SKStore.Store::openFun{
+      build => g ~> {
+        src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+        out = g.map(
+          src,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+        );
+        (src, out)
+      },
+      durability => SKStore.Persistent(),
+      fork => Some(forkName),
+    };
+    logPath = `/tmp/skstore-tar-order-${Time.time_ns()}.txt`;
+    try {
+      // onCommit runs before onResult even if onResult throws.
+      threw = false;
+      try {
+        _ = store.transactionAndRead(
+          (tx, h) ~> {
+            tx.set(h.i0, SKStore.IID(1), SKStore.IntFile(21));
+            tx.onCommit(() ~> FileSystem.writeTextFile(logPath, "committed"))
+          },
+          (_ctx, _h) -> {
+            T.expectEq(FileSystem.readTextFile(logPath), "committed");
+            throw RuntimeError("onResult boom")
+          },
+        )
+      } catch {
+      | _ -> !threw = true
+      };
+      T.expectTrue(threw);
+      T.expectEq(FileSystem.readTextFile(logPath), "committed");
+      // Transaction committed cleanly despite onResult throwing.
+      T.expectEq(
+        store.read((ctx, h) -> h.i1.unsafeGet(ctx, SKStore.IID(1)).value),
+        42,
+      );
+      // Detach keeps persistent state alive for subsequent reopen.
+      store.detach();
+      reopened = SKStore.Store::openFun{
+        build => g ~> {
+          src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+          out = g.map(
+            src,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            outDir,
+            (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+          );
+          (src, out)
+        },
+        durability => SKStore.Persistent(),
+        fork => Some(forkName),
+      };
+      T.expectEq(
+        reopened.read((ctx, h) -> h.i1.unsafeGet(ctx, SKStore.IID(1)).value),
+        42,
+      );
+      reopened.close()
+    } finally {
+      _ = System.subprocess(Array["rm", "-f", "--", logPath])
+    }
+  } finally {
+    if (SKStore.gHasContext() && SKStore.forkExists(forkName)) {
+      SKStore.removeFork(forkName)
+    }
+  };
+
+  // 2) Named persistent slot: detach preserves slot + data across reopen,
+  //    and onCommit runs before onResult.
+  slotName = "test_st_tar_slot";
+  if (
+    SKStore.gHasContext() &&
+    SKStore.withNamedContext(slotName, opt -> opt.isSome())
+  ) {
+    SKStore.removeNamedContext(slotName)
+  };
+  try {
+    s1 = SKStore.Store::openFun{
+      build => g ~> g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir),
+      durability => SKStore.Persistent(),
+      named => Some(slotName),
+    };
+    seen = mutable Ref(0);
+    v = s1.transactionAndRead(
+      (tx, h) ~> tx.set(h, SKStore.IID(7), SKStore.IntFile(99)),
+      (ctx, h) -> {
+        seen.set(seen.get() + 1);
+        h.unsafeGet(ctx, SKStore.IID(7)).value
+      },
+    );
+    T.expectEq(v, 99);
+    T.expectEq(seen.get(), 1);
+    s1.detach();
+    T.expectTrue(SKStore.withNamedContext(slotName, opt -> opt.isSome()));
+
+    s2 = SKStore.Store::openFun{
+      build => g ~> g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir),
+      durability => SKStore.Persistent(),
+      named => Some(slotName),
+    };
+    T.expectEq(s2.read((ctx, h) -> h.unsafeGet(ctx, SKStore.IID(7)).value), 99);
+    s2.close();
+    T.expectFalse(SKStore.withNamedContext(slotName, opt -> opt.isSome()))
+  } finally {
+    if (
+      SKStore.gHasContext() &&
+      SKStore.withNamedContext(slotName, opt -> opt.isSome())
+    ) {
+      SKStore.removeNamedContext(slotName)
+    }
+  }
+}
+
 module end;
