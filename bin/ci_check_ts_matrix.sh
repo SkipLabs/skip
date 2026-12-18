@@ -3,17 +3,48 @@
 # ci_check_ts_matrix.sh — typecheck, lint, verify TScert probes, and typecheck
 # across the supported TypeScript version matrix.
 #
-# Runs the locked TypeScript 5.7.x pass (typecheck + lint -> TScert) in the
-# repo checkout concurrently with isolated copies of the workspaces for each
-# extra TypeScript matrix version (~5.8.0, ~6.0.0, ~7.0.0). All `npm install`
-# / `npm ci` calls execute sequentially so `~/.npm` is never written
-# concurrently.
+# Runs the locked TypeScript 5.7.x typecheck in the repo checkout concurrently
+# with isolated copies of the workspaces for each extra TypeScript matrix
+# version (~5.8.0, ~6.0.0, ~7.0.0). As soon as the locked TypeScript 5.7.x
+# typecheck finishes (producing all dist/ outputs and prebuild symlinks),
+# parallel ESLint (`ONLY_LINT=1`) and `bin/check-tscert.sh` start concurrently
+# rather than serializing lint before TScert. All `npm install` / `npm ci`
+# calls execute sequentially so `~/.npm` is never written concurrently.
 
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 REPO="$SCRIPT_DIR/.."
 cd "$REPO"
+
+detect_cpus() {
+  local cpus=""
+  if command -v nproc >/dev/null 2>&1; then
+    cpus=$(nproc)
+  elif command -v sysctl >/dev/null 2>&1; then
+    cpus=$(sysctl -n hw.ncpu 2>/dev/null || true)
+  fi
+  case "$cpus" in
+    '' | *[!0-9]* | 0) cpus=2 ;;
+  esac
+  echo "$cpus"
+}
+
+clamp_jobs() {
+  local val="$1"
+  local max="$2"
+  if [ "$val" -lt 1 ]; then
+    val=1
+  elif [ "$val" -gt "$max" ]; then
+    val="$max"
+  fi
+  echo "$val"
+}
+
+CPUS=$(detect_cpus)
+LOCKED_JOBS="${CI_CHECK_TS_LOCKED_JOBS:-$(clamp_jobs $((CPUS * 3 / 4)) 6)}"
+MATRIX_JOBS="${CI_CHECK_TS_MATRIX_JOBS:-$(clamp_jobs $((CPUS / 4)) 2)}"
+LINT_JOBS="${CI_CHECK_TS_LINT_JOBS:-$(clamp_jobs $((CPUS / 2)) 4)}"
 
 make -C skipruntime-ts install-all-no-native
 
@@ -110,9 +141,12 @@ stage_ts_workspace() {
   done
 }
 
-# Start the locked TS 5.7.x typecheck + lint in the main checkout immediately.
-bin/check-ts.sh >"$tmp/locked.log" 2>&1 &
-locked_pid=$!
+# Start the locked TS 5.7.x typecheck in the main checkout immediately.
+# Lint runs in parallel with TScert right after typecheck produces dist/ outputs
+# and prebuild.mts symlinks.
+t_locked_start=$SECONDS
+CHECK_TS_JOBS="$LOCKED_JOBS" SKIP_LINT=1 bin/check-ts.sh >"$tmp/locked-tc.log" 2>&1 &
+locked_tc_pid=$!
 
 # Install each matrix TypeScript version sequentially (keeping ~/.npm access
 # serialized) and launch its isolated typecheck worker immediately.
@@ -132,9 +166,14 @@ for i in "${!RANGES[@]}"; do
   if [ "$install_rc" -eq 0 ]; then
     stage_ts_workspace "$ws_dir" "$ts_prefix"
     (
+      t_m0=$SECONDS
       cd "$ws_dir"
       echo "Resolved TypeScript: $(npx tsc --version)"
-      SKIP_LINT=1 "$ws_dir/bin/check-ts.sh"
+      # Run matrix workers at lower CPU priority so the critical-path locked
+      # TS 5.7.x typecheck -> TScert chain gets first claim on CPU cycles while
+      # matrix workers saturate any remaining cores.
+      nice -n 10 env CHECK_TS_JOBS="$MATRIX_JOBS" SKIP_LINT=1 "$ws_dir/bin/check-ts.sh"
+      echo "Matrix $range completed in $((SECONDS - t_m0))s"
     ) >>"$tmp/matrix-$i.log" 2>&1 &
     matrix_pids+=("$!")
   else
@@ -144,20 +183,43 @@ done
 
 failures=0
 
-locked_rc=0
-wait "$locked_pid" || locked_rc=$?
-echo "=== Typecheck and lint with locked TypeScript $ts_version ==="
-cat "$tmp/locked.log"
-if [ "$locked_rc" -ne 0 ]; then
-  echo "FAILED: locked TypeScript $ts_version check-ts (exit $locked_rc)" >&2
+locked_tc_rc=0
+wait "$locked_tc_pid" || locked_tc_rc=$?
+locked_tc_secs=$((SECONDS - t_locked_start))
+echo "=== Typecheck with locked TypeScript $ts_version (${locked_tc_secs}s, jobs=$LOCKED_JOBS) ==="
+cat "$tmp/locked-tc.log"
+
+if [ "$locked_tc_rc" -ne 0 ]; then
+  echo "FAILED: locked TypeScript $ts_version typecheck (exit $locked_tc_rc)" >&2
   failures=$((failures + 1))
 else
-  # All matrix npm installs above have finished, so bin/check-tscert.sh's
-  # isolated `npm ci` has exclusive access to ~/.npm while the matrix `tsc`
-  # workers run concurrently on the remaining cores.
-  echo "=== Verify TScert probes ==="
+  # All dist/ outputs and prebuild.mts symlinks exist, and all matrix npm
+  # installs above have finished. Run parallel ESLint (read-only) concurrently
+  # with bin/check-tscert.sh (which has exclusive access to ~/.npm and only
+  # writes inside skipruntime-ts/typesafety/tscert/node_modules).
+  t_lint_start=$SECONDS
+  nice -n 5 env CHECK_TS_JOBS="$LINT_JOBS" ONLY_LINT=1 bin/check-ts.sh >"$tmp/locked-lint.log" 2>&1 &
+  locked_lint_pid=$!
+
+  t_tscert_start=$SECONDS
+  SKIP_TS_BUILD=1 bin/check-tscert.sh >"$tmp/tscert.log" 2>&1 &
+  tscert_pid=$!
+
+  locked_lint_rc=0
+  wait "$locked_lint_pid" || locked_lint_rc=$?
+  locked_lint_secs=$((SECONDS - t_lint_start))
+  echo "=== Lint with locked TypeScript $ts_version (${locked_lint_secs}s, jobs=$LINT_JOBS) ==="
+  cat "$tmp/locked-lint.log"
+  if [ "$locked_lint_rc" -ne 0 ]; then
+    echo "FAILED: locked TypeScript $ts_version lint (exit $locked_lint_rc)" >&2
+    failures=$((failures + 1))
+  fi
+
   tscert_rc=0
-  SKIP_TS_BUILD=1 bin/check-tscert.sh || tscert_rc=$?
+  wait "$tscert_pid" || tscert_rc=$?
+  tscert_secs=$((SECONDS - t_tscert_start))
+  echo "=== Verify TScert probes (${tscert_secs}s) ==="
+  cat "$tmp/tscert.log"
   if [ "$tscert_rc" -ne 0 ]; then
     echo "FAILED: TScert verification (exit $tscert_rc)" >&2
     failures=$((failures + 1))
