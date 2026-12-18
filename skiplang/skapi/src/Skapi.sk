@@ -929,8 +929,17 @@ class ReactiveService<Handles: frozen>(
     | Some(err) -> return (1, `error: ${err.getMessage()}`)
     | None() -> void
     };
-    if (parsed.subcommand.isNone()) {
-      return (1, "error: missing subcommand")
+    subName = parsed.subcommand match {
+    | None() -> return (1, "error: missing subcommand")
+    | Some(name) -> name
+    };
+    op = this.byName.maybeGet(subName) match {
+    | None() -> return (1, `error: unknown subcommand '${subName}'`)
+    | Some(found) -> found
+    };
+    params = Params::fromCli(op.params, parsed, Some(argv)) match {
+    | Failure(err) -> return (1, err.toJson().encode())
+    | Success(p) -> p
     };
     oneShot = parsed.maybeGetBool("one-shot", false).default(false);
     stateDbOpt = parsed.maybeGetString("state-db", false);
@@ -939,24 +948,53 @@ class ReactiveService<Handles: frozen>(
       return (1, "error: --state-db cannot be empty")
     | _ -> void
     };
+    slotOpt = parsed.maybeGetString("slot", false);
+    slotOpt match {
+    | Some(s) if (s.trim().isEmpty()) ->
+      return (1, "error: --slot cannot be empty")
+    | _ -> void
+    };
+    if (!oneShot && slotOpt.isSome() && stateDbOpt.isNone()) {
+      return (1, "error: --slot requires --state-db")
+    };
     durability = if (oneShot) {
       SKStore.InMemory()
     } else {
       stateDbOpt match {
-      | Some(path) -> SKStore.Persistent(path, None(), None())
+      | Some(path) ->
+        if (FileSystem.exists(path) && FileSystem.isDirectory(path)) {
+          return (1, `error: --state-db path '${path}' is a directory`)
+        };
+        if (!FileSystem.exists(path)) {
+          parent = Path.dirname(path);
+          if (
+            !parent.isEmpty() &&
+            (!FileSystem.exists(parent) || !FileSystem.isDirectory(parent))
+          ) {
+            return (
+              1,
+              `error: parent directory '${parent}' for --state-db does not exist`,
+            )
+          }
+        };
+        SKStore.Persistent(path, None(), None())
       | None() -> SKStore.InMemory()
       }
     };
-    slot = if (oneShot) {
-      None()
-    } else {
-      parsed.maybeGetString("slot", false).flatMap(s ->
-        if (s.isEmpty()) None() else Some(s)
-      )
+    slot = if (oneShot) None() else slotOpt;
+    rt = try {
+      Success(this.open{durability, slot})
+    } catch {
+    | exn -> Failure(exn)
+    } match {
+    | Failure(exn) -> return (1, `error: ${exn.getMessage()}`)
+    | Success(opened) -> opened
     };
-    rt = this.open{durability, slot};
     try {
-      rt.executeParsedCli(parsed, argv)
+      rt.call(subName, params) match {
+      | Success(val) -> (0, val.encode())
+      | Failure(err) -> (1, err.toJson().encode())
+      }
     } finally {
       // Only tear down ephemeral InMemory stores; `Store.close()` removes
       // persisted named slots and GraphScopes from state.db.

@@ -864,4 +864,75 @@ fun testSkapiCliBoolPresenceAndEqualsRejection(): void {
   }
 }
 
+@test
+fun testSkapiCliSlotAndStoreOpenErrorHandling(): void {
+  svc = buildDemoService();
+
+  // `--slot` without `--state-db` must return exit code 1, not crash with an
+  // uncaught Store::open invariant exception.
+  (cNoDb, oNoDb) = svc.runCliArgs(
+    Array["--slot", "my_slot", "getItem", "--key", "a"],
+  );
+  T.expectEq(cNoDb, 1, oNoDb);
+  T.expectTrue(oNoDb.contains("--slot requires --state-db"), oNoDb);
+
+  // Empty or whitespace-only `--slot` must be rejected.
+  (cEmptySlot, oEmptySlot) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/tmp/unused.db",
+      "--slot",
+      "",
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cEmptySlot, 1, oEmptySlot);
+  T.expectTrue(oEmptySlot.contains("--slot cannot be empty"), oEmptySlot);
+
+  (cWsSlot, oWsSlot) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/tmp/unused.db",
+      "--slot",
+      "   ",
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cWsSlot, 1, oWsSlot);
+  T.expectTrue(oWsSlot.contains("--slot cannot be empty"), oWsSlot);
+
+  // Store open failure (missing parent dir, directory path, or buildGraph
+  // exception) must return exit code 1 cleanly instead of aborting/crashing.
+  (cBadDb, oBadDb) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      `/nonexistent_skapi_dir_${Time.time_ns()}/state.db`,
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cBadDb, 1, oBadDb);
+  T.expectTrue(oBadDb.startsWith("error: "), oBadDb);
+
+  (cDirDb, oDirDb) = svc.runCliArgs(
+    Array["--state-db", "/tmp", "getItem", "--key", "a"],
+  );
+  T.expectEq(cDirDb, 1, oDirDb);
+  T.expectTrue(oDirDb.contains("is a directory"), oDirDb);
+
+  failingSvc = Skapi.ServiceBuilder::create("fail-open", "1.0.0", "fail", _ ~> {
+    invariant_violation("boom during buildGraph")
+  })
+    .query("ping", "ping", Array[], (_, _, _) ~> Success(JSON.Null()))
+    .build();
+  (cOpenExn, oOpenExn) = failingSvc.runCliArgs(Array["ping"]);
+  T.expectEq(cOpenExn, 1, oOpenExn);
+  T.expectTrue(oOpenExn.contains("boom during buildGraph"), oOpenExn)
+}
+
 module end;
