@@ -331,12 +331,11 @@ class ReactiveGraphCli private () {
     config: ReactiveCliConfig = ReactiveCliConfig{},
   ): mutable ReactiveGraphCliSession {
     (durability, slotOpt) = ReactiveCli::durabilityFromArgs(args);
-    slotOpt.each(s ->
-      invariant(
-        !s.contains(":"),
-        `ReactiveGraphCli --slot '${s}' must not contain ':'`,
-      )
-    );
+    slotOpt.each(s -> {
+      if (s.contains(":")) {
+        throw InvalidArgumentError(`--slot '${s}' (must not contain ':')`)
+      }
+    });
     graph = slotOpt match {
     | Some(s) ->
       SKStore.ContextGraph::create{
@@ -344,7 +343,12 @@ class ReactiveGraphCli private () {
         sync => config.sync,
         slotPrefix => `rcli:${s}:`,
       }
-    | None() -> SKStore.ContextGraph::create{durability, sync => config.sync}
+    | None() ->
+      SKStore.ContextGraph::create{
+        durability,
+        sync => config.sync,
+        slotPrefix => "rcli::",
+      }
     };
     envH = EnvHandle(
       SKStore.EHandle(

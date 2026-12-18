@@ -154,10 +154,15 @@ fun testReactiveGraphCliMultiStageDagAndSelectiveRecompute(): void {
   }
 }
 
+@allow_tracked_call
+private untracked fun activeGraphDbPath(fallback: String): String {
+  Runtime.persistentHeapPath().default(fallback)
+}
+
 @test
 fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
   tmpDir = `/tmp/skip_rcli_cg_pers_${Time.time_ns()}`;
-  dbPath = Path.join(tmpDir, "state.db");
+  dbPath = activeGraphDbPath(Path.join(tmpDir, "state.db"));
   srcFile = Path.join(tmpDir, "data.txt");
   slotA = `slotA_${Time.time_ns()}`;
   slotB = `slotB_${Time.time_ns()}`;
@@ -277,7 +282,7 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
     FileSystem.writeTextFile(srcFile, "v1");
 
-    // 1. Reject ':' in --slot to prevent slotPrefix collisions.
+    // 1. Reject ':' in --slot with Cli.InvalidArgumentError to prevent slotPrefix collisions.
     badSlotArgs = Cli.parseArgsFrom(
       cmd,
       Array["--state-db", dbPath, "--slot", "a:b", "build"],
@@ -287,9 +292,55 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       sBad = Cli.ReactiveGraphCli::open(badSlotArgs);
       sBad.close()
     } catch {
-    | exn -> !slotRejected = exn.getMessage().contains("must not contain ':'")
+    | err @ Cli.InvalidArgumentError _ ->
+      !slotRejected = err.getMessage().contains("must not contain ':'")
+    | _ -> void
     };
-    T.expectTrue(slotRejected, "--slot containing ':' must be rejected");
+    T.expectTrue(
+      slotRejected,
+      "--slot containing ':' must throw Cli.InvalidArgumentError",
+    );
+
+    // 1b. Unslotted ReactiveGraphCli uses dedicated "rcli::" slotPrefix so it
+    //     does not collide with a raw SKStore.ContextGraph ("cg:") on the same db.
+    rawDir = SKStore.DirName::create("/raw_cg/data/");
+    rawH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      rawDir,
+    );
+    rawGraph = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(dbPath, None(), Some(32 * 1024 * 1024)),
+    };
+    rawGraph.addStageFun{
+      id => Cli.kCliInputsStage,
+      build => (g, _) ~> {
+        _ = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          rawDir,
+          Array[(SKStore.SID("k"), SKStore.StringFile("raw-cg"))],
+        )
+      },
+    };
+    _ = rawGraph.run{};
+    unslottedArgs = Cli.parseArgsFrom(
+      cmd,
+      Array["--state-db", dbPath, "--capacity", "32M", "build"],
+    );
+    sUnslotted = Cli.ReactiveGraphCli::open(unslottedArgs);
+    try {
+      _ = sUnslotted.run{args => unslottedArgs};
+      T.expectEq(
+        rawGraph.read(Cli.kCliInputsStage, ctx ->
+          rawH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "raw-cg",
+      )
+    } finally {
+      sUnslotted.close();
+      rawGraph.close()
+    };
 
     argsA = Cli.parseArgsFrom(
       cmd,
