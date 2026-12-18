@@ -457,8 +457,13 @@ def test_azure_blob_caches() -> None:
         "sql/server/dev/build/libs/dev.jar"
     )
     assert 'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then' in cmd
-    assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 2
+    assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 3
     assert "playwright-v1-$(uname -m)-${_pw_ver}" in cmd
+    assert cmd.index(
+        'bin/ci_bk_cache.sh restore "$_skdb_srv_key" . &'
+    ) < cmd.index(gp.CANDIDATE_INSTALL_CMD)
+    assert cmd.index('wait "$_p_restore_0"') < cmd.index("make test-wasm")
+    assert cmd.index("make test-wasm") < cmd.index('wait "$_p_save_0"')
     assert (
         'bin/ci_bk_cache.sh restore "$_pw_key" "$HOME/.cache/ms-playwright"'
         in cmd
@@ -476,6 +481,7 @@ def test_azure_blob_caches() -> None:
         st = gp.build_job_step(job_name, candidate=True, image=img)
         c = st["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
         assert st["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
+        assert st["env"]["SKC_COMPILE_WORKERS"] == "4"
         assert (
             "skipruntime-native-v1-$(bin/native_artifacts_cache_key.sh native)"
             in c
@@ -483,7 +489,10 @@ def test_azure_blob_caches() -> None:
         assert c.index(gp.CANDIDATE_INSTALL_CMD) < c.index(
             "native_artifacts_cache_key.sh native"
         )
-        assert f"--fallback-prefix npm-v1-{job_name}-" in c
+        assert c.index(f"--fallback-prefix npm-v1-{job_name}-") < c.index(
+            gp.CANDIDATE_INSTALL_CMD
+        )
+        assert 'wait "$_p_save_0"' in c
 
     nau = gp.build_job_step(
         "native-addon-unreleased", candidate=False, image=img
