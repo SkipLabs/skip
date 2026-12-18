@@ -8430,6 +8430,7 @@ private fun dirKeyEntriesEqual(
 class DefaultForkSynchronizer(
   conflictPolicy: ForkConflictPolicy = FCPReject(),
   ignoredInputDirs: SortedSet<DirName> = SortedSet[],
+  updateWrapper: ?((mutable Context, () -> void) ~> void) = None(),
 ) extends ForkSynchronizer {
   fun replacesForkPostponables(): Bool {
     true
@@ -8758,7 +8759,10 @@ class DefaultForkSynchronizer(
       merged.setWatchedArrows(watchSet)
     };
     try {
-      merged.update()
+      this.updateWrapper match {
+      | Some(wrap) -> wrap(merged, () -> merged.update())
+      | None() -> merged.update()
+      }
     } catch {
     | exn ->
       _ = merged.takeWatchedArrows();

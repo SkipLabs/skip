@@ -3146,4 +3146,68 @@ fun testContextGraphForkOnCommitAndWaveAtomicity(): void {
   }
 }
 
+@test
+fun testContextGraphForkWrapUpdateInvokedOnMerge(): void {
+  inDir = SKStore.DirName::create("/cgf_wu/in/");
+  outDir = SKStore.DirName::create("/cgf_wu/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  wrapLog = `/tmp/skip_cgf_wrap_${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(wrapLog, "");
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    wrapUpdate => Some((_ctx, f) ~> {
+      prev = FileSystem.readTextFile(wrapLog);
+      FileSystem.writeTextFile(wrapLog, prev + "W");
+      f()
+    }),
+    postUpdate => Some(ctx ~> {
+      ctx.setGlobal("cgf_wu_post", SKStore.IntFile(1))
+    }),
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value + 1))
+        },
+      )
+    },
+  };
+  try {
+    _ = graph.run{};
+    fk = graph.fork{};
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+      ],
+    };
+    _ = graph.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(3), SKStore.IntFile(30)),
+      ],
+    };
+    // Clear log right before divergent 3-way merge so we verify wrapUpdate runs
+    // during DefaultForkSynchronizer + postUpdate on merge!
+    FileSystem.writeTextFile(wrapLog, "");
+    T.expectTrue(fk.merge{}.isSuccess());
+    T.expectTrue(
+      FileSystem.readTextFile(wrapLog).length() >= 2,
+      "wrapUpdate must wrap both DefaultForkSynchronizer.update() and postUpdate on merge",
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", wrapLog]);
+    graph.close()
+  }
+}
+
 module end;

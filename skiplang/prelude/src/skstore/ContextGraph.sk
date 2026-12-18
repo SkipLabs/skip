@@ -3306,6 +3306,15 @@ open base class GraphForkSynchronizer {
   ): Result<(Context, Bool), .Exception>;
 }
 
+private fun runStagePostUpdate(spec: StageSpec, ctx: mutable Context): void {
+  spec.postUpdate.each(fn ->
+    spec.wrapUpdate match {
+    | Some(wrap) -> wrap(ctx, () -> fn(ctx))
+    | None() -> fn(ctx)
+    }
+  )
+}
+
 private fun syncStageMountsAndOverlay(
   stageId: String,
   ctx: Context,
@@ -3345,8 +3354,7 @@ private fun syncStageMountsAndOverlay(
     }
   };
   if (mountDirty) {
-    mctx.update();
-    spec.postUpdate.each(fn -> fn(mctx));
+    runStageUpdate(spec, mctx);
     Success((mctx.clone(), true))
   } else {
     Success((ctx, false))
@@ -3477,6 +3485,7 @@ class DefaultGraphForkSynchronizer(
       DefaultForkSynchronizer(
         this.conflictPolicy,
         SortedSet[kCloneOverridesDirName],
+        input.spec.wrapUpdate,
       ).sync(input.parentSnap, stageFork) match {
       | Failure(ForkConflict(dirName, key)) ->
         return Failure(GraphStageConflict(input.stageId, dirName, key))
@@ -3501,12 +3510,10 @@ class DefaultGraphForkSynchronizer(
     // advance overlay base / re-sync mounts against `mergedUpstreams`.
     if (!input.upstreamsChanged) {
       if (forkApplied) {
-        input.spec.postUpdate match {
-        | Some(fn) ->
+        if (input.spec.postUpdate.isSome()) {
           mctx = replayedCtx.mclone();
-          fn(mctx);
+          runStagePostUpdate(input.spec, mctx);
           return Success((mctx.clone(), true))
-        | None() -> void
         }
       };
       return Success((replayedCtx, forkApplied))
@@ -3521,12 +3528,12 @@ class DefaultGraphForkSynchronizer(
     ).map(pair -> {
       (syncedCtx, mountDirty) = pair;
       if (forkApplied && !mountDirty) {
-        input.spec.postUpdate match {
-        | Some(fn) ->
+        if (input.spec.postUpdate.isSome()) {
           mctx = syncedCtx.mclone();
-          fn(mctx);
+          runStagePostUpdate(input.spec, mctx);
           (mctx.clone(), true)
-        | None() -> (syncedCtx, true)
+        } else {
+          (syncedCtx, true)
         }
       } else {
         (syncedCtx, forkApplied || mountDirty)
