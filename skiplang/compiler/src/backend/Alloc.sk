@@ -146,11 +146,15 @@ fun hasAnnotation(f: IR.Function, name: String): Bool {
   annotationsContainParam(f.annotations, name, f.pos).isSome()
 }
 
-fun instrAllocates(i: IR.Instr): Bool {
+fun instrAllocates(
+  i: IR.Instr,
+  isNoOverflowTagged: IR.ClassId -> Bool = _ -> false,
+): Bool {
   i match {
-  | IR.NewObject(_, _, args, onStack) -> !onStack && !args.isEmpty()
+  | IR.NewObject(_, ty, args, onStack) ->
+    !onStack && !args.isEmpty() && !isNoOverflowTagged(ty.cls)
   | IR.NewArray(_, _, _, count) -> count > 0
-  | IR.With _ -> true
+  | IR.With(_, ty, _, _) -> !isNoOverflowTagged(ty.cls)
   | _ -> false
   }
 }
@@ -185,7 +189,10 @@ fun loopBlocks(f: IR.Function): Array<Int> {
   out.toArray()
 }
 
-fun summarize(f: IR.Function): Summary {
+fun summarize(
+  f: IR.Function,
+  isNoOverflowTagged: IR.ClassId -> Bool = _ -> false,
+): Summary {
   id = f.id.toString();
   if (f.kind == IR.KNative() || f.blocks.isEmpty() || f.isIntrinsic()) {
     fixed = if (f.isIntrinsic()) {
@@ -218,7 +225,9 @@ fun summarize(f: IR.Function): Summary {
     | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
     | _ -> b.instrs
     };
-    if (instrs.any(instrAllocates)) allocating.push(b.id.id);
+    if (instrs.any(i -> instrAllocates(i, isNoOverflowTagged))) {
+      allocating.push(b.id.id)
+    };
     for (i in instrs) callee(i).each(t -> calls.push((b.id.id, t)))
   };
   Summary(id, None(), allocating.toArray(), loopBlocks(f), calls.toArray())
@@ -226,12 +235,17 @@ fun summarize(f: IR.Function): Summary {
 
 // Operation: the summary of one function, keyed by FunId.
 fun computeSummary(
-  _r: mutable SKStore.ReadContext,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  noOverflowTagged: SKStore.EHandle<ReactiveModel.ClassKey, SKStore.IntFile>,
 ): void {
-  s = summarize(values.first.value);
+  s = summarize(values.first.value, cls ->
+    r
+      .maybeGet(noOverflowTagged, ReactiveModel.ClassKey::create(cls.typ))
+      .isSome()
+  );
   writer.set(SKStore.SID(s.id), SummaryFile(s))
 }
 
@@ -314,13 +328,32 @@ fun graph(
   context: mutable SKStore.Context,
   selectorTargets: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveLayout.LayoutFile>,
 ): SKStore.EHandle<SKStore.SID, AmountFile> {
+  noOverflowTagged = layouts.mapPure(
+    ReactiveModel.ClassKey::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("alloc", "noOverflowTagged"),
+    (_r, writer, key, values) ~> {
+      l = values.first.value;
+      isNoOverflow =
+        l.allTaggedNoOverflow ||
+        (l.taggedInt match {
+        | Some(ti) -> !ti.canOverflow
+        | None() -> false
+        });
+      if (isNoOverflow) writer.set(key, SKStore.IntFile(1))
+    },
+  );
   summaries = functions.mapPure(
     SKStore.SID::keyType,
     SummaryFile::type,
     context,
     ReactiveModel.dirName("alloc", "summaries"),
-    computeSummary,
+    (r, writer, key, values) ~>
+      computeSummary(r, writer, key, values, noOverflowTagged)
+    ,
   );
   funExists = summaries.mapPure(
     SKStore.SID::keyType,

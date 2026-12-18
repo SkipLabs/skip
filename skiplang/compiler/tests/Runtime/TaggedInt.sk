@@ -1674,8 +1674,1437 @@ fun testNonEscapingOverflowAndNestedOption(): void {
   )
 }
 
+@no_inline
+fun makeConstSingleImm(): SingleBase {
+  SingleTag(4611686018427387903)
+}
+
+@no_inline
+fun makeConstSingleMinImm(): SingleBase {
+  SingleTag(-4611686018427387904)
+}
+
+@no_inline
+fun makeConstSingleOvf(): SingleBase {
+  SingleTag(4611686018427387904)
+}
+
+@no_inline
+fun makeConstFourImm(): FourBase {
+  FourC{v => -1152921504606846976}
+}
+
+@no_inline
+fun makeConstFourOvf(): FourBase {
+  FourD{v => 1152921504606846976}
+}
+
+@no_inline
+fun withConstFour(x: FourBase): FourBase {
+  x with {v => 42}
+}
+
+@no_inline
+fun withConstFourOvf(x: FourBase): FourBase {
+  x with {v => 1152921504606846976}
+}
+
+@no_inline
+fun testConstantFolding(): void {
+  invariant(
+    makeConstSingleImm().value() == 4611686018427387903,
+    "const single max imm",
+  );
+  invariant(
+    makeConstSingleMinImm().value() == -4611686018427387904,
+    "const single min imm",
+  );
+  invariant(
+    makeConstSingleOvf().value() == 4611686018427387904,
+    "const single ovf",
+  );
+  invariant(makeConstFourImm().v == -1152921504606846976, "const four min imm");
+  invariant(makeConstFourOvf().v == 1152921504606846976, "const four ovf");
+  invariant(withConstFour(makeConstFourOvf()).v == 42, "with const imm");
+  invariant(
+    withConstFourOvf(makeConstFourImm()).v == 1152921504606846976,
+    "with const ovf",
+  )
+}
+
+// Narrow integer @tagged_int subclasses (automatically inferred bit width)
+base class NarrowBase uses Hashable {
+  fun toInt(): Int;
+  fun hash(): Int {
+    this.toInt().hash()
+  }
+}
+
+@tagged_int
+class NarrowI32(
+  v: Int32,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class NarrowU16(
+  v: UInt16,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class NarrowChar(
+  v: Char,
+) extends NarrowBase {
+  fun toInt(): Int {
+    this.v.code()
+  }
+}
+
+@tagged_int
+class NarrowBool(
+  v: Bool,
+) extends NarrowBase {
+  fun toInt(): Int {
+    if (this.v) 1 else 0
+  }
+}
+
+class NarrowHeap(s: String) extends NarrowBase {
+  fun toInt(): Int {
+    this.s.length()
+  }
+}
+
+// Mixed narrow (Int8, UInt8, Int16) + 64-bit (Int) under one base
+base class MixedWidthBase {
+  fun toInt(): Int;
+}
+
+@tagged_int
+class MixedI8(
+  v: Int8,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedU8(
+  v: UInt8,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedI16(
+  v: Int16,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class MixedI64(
+  v: Int,
+) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.v
+  }
+}
+
+class MixedHeap(a: Int, b: Int) extends MixedWidthBase {
+  fun toInt(): Int {
+    this.a + this.b
+  }
+}
+
+// Inherited narrow field (Int32) with `with` on base class
+base class InheritedI32Base{v: Int32} {
+  fun tag(): String;
+}
+
+@tagged_int
+class InheritedI32A extends InheritedI32Base {
+  fun tag(): String {
+    "A"
+  }
+}
+
+@tagged_int
+class InheritedI32B extends InheritedI32Base {
+  fun tag(): String {
+    "B"
+  }
+}
+
+class InheritedI32Heap{extra: String} extends InheritedI32Base {
+  fun tag(): String {
+    this.extra
+  }
+}
+
+// UInt32 and UInt64 @tagged_int subclasses
+base class UnsignedBase {
+  fun toInt(): Int;
+}
+
+@tagged_int
+class TagU32(
+  v: UInt32,
+) extends UnsignedBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+@tagged_int
+class TagU64(
+  v: UInt64,
+) extends UnsignedBase {
+  fun toInt(): Int {
+    this.v.toInt()
+  }
+}
+
+class UnsignedHeap(s: String) extends UnsignedBase {
+  fun toInt(): Int {
+    this.s.length()
+  }
+}
+
+@no_inline
+fun matchNarrow(x: NarrowBase): Int {
+  x match {
+  | NarrowI32(v) -> v.toInt()
+  | NarrowU16(v) -> v.toInt() + 100000
+  | NarrowChar(c) -> c.code() + 200000
+  | NarrowBool(b) -> if (b) 300001 else 300000
+  | NarrowHeap(s) -> s.length() + 400000
+  }
+}
+
+@no_inline
+fun matchMixedWidth(x: MixedWidthBase): Int {
+  x match {
+  | MixedI8(v) -> v.toInt()
+  | MixedU8(v) -> v.toInt() + 1000
+  | MixedI16(v) -> v.toInt() + 2000
+  | MixedI64(v) -> v
+  | MixedHeap(a, b) -> a + b
+  }
+}
+
+@no_inline
+fun withInheritedI32(x: InheritedI32Base, nv: Int32): InheritedI32Base {
+  x with {v => nv}
+}
+
+@no_inline
+fun testNarrowIntegerFields(): void {
+  // Int32, UInt16, Char, Bool boundaries
+  narrowItems: Array<NarrowBase> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::truncate(0)),
+    NarrowI32(Int32::max),
+    NarrowU16(UInt16::min),
+    NarrowU16(UInt16::truncate(42)),
+    NarrowU16(UInt16::max),
+    NarrowChar('\0'),
+    NarrowChar('A'),
+    NarrowChar(Char::fromCode(0x10FFFF)),
+    NarrowBool(false),
+    NarrowBool(true),
+    NarrowHeap("hello"),
+  ];
+  localGC();
+  expected = Array[
+    -2147483648,
+    -1,
+    0,
+    2147483647,
+    100000,
+    100042,
+    165535,
+    200000,
+    200065,
+    200000 + 0x10FFFF,
+    300000,
+    300001,
+    400005,
+  ];
+  for (i => item in narrowItems) {
+    invariant(matchNarrow(item) == expected[i], `matchNarrow[${i}]`);
+    opt: ?NarrowBase = Some(item);
+    invariant(opt.fromSome().toInt() == item.toInt(), `opt NarrowBase[${i}]`);
+    opt2: ??NarrowBase = Some(Some(item));
+    invariant(
+      opt2.fromSome().fromSome().toInt() == item.toInt(),
+      `opt2 NarrowBase[${i}]`,
+    )
+  };
+  narrowNone: ?NarrowBase = None();
+  invariant(narrowNone.isNone(), "NarrowBase None");
+
+  // Mixed narrow (Int8, UInt8, Int16) + overflowing 64-bit Int
+  mixedItems: Array<MixedWidthBase> = Array[
+    MixedI8(Int8::min),
+    MixedI8(Int8::truncate(-1)),
+    MixedI8(Int8::max),
+    MixedU8(UInt8::min),
+    MixedU8(UInt8::max),
+    MixedI16(Int16::min),
+    MixedI16(Int16::truncate(-1)),
+    MixedI16(Int16::max),
+    MixedI64(-1),
+    MixedI64(Int::min),
+    MixedI64(Int::max),
+    MixedHeap(10, 20),
+  ];
+  localGC();
+  mixedExp = Array[
+    -128,
+    -1,
+    127,
+    1000,
+    1255,
+    2000 - 32768,
+    1999,
+    2000 + 32767,
+    -1,
+    Int::min,
+    Int::max,
+    30,
+  ];
+  for (i => item in mixedItems) {
+    invariant(matchMixedWidth(item) == mixedExp[i], `matchMixedWidth[${i}]`);
+    invariant(item.toInt() == item.toInt(), `vcall MixedWidthBase[${i}]`)
+  };
+
+  // Inherited Int32 field & `with` on base class
+  ia: InheritedI32Base = InheritedI32A{v => Int32::truncate(-7)};
+  ib: InheritedI32Base = InheritedI32B{v => Int32::max};
+  ih: InheritedI32Base = InheritedI32Heap{v => Int32::min, extra => "H"};
+  ia2 = withInheritedI32(ia, Int32::truncate(123));
+  ib2 = withInheritedI32(ib, Int32::min);
+  ih2 = withInheritedI32(ih, Int32::truncate(99));
+  localGC();
+  invariant(ia2.tag() == "A" && ia2.v.toInt() == 123, "with InheritedI32A");
+  invariant(ib2.tag() == "B" && ib2.v == Int32::min, "with InheritedI32B");
+  invariant(ih2.tag() == "H" && ih2.v.toInt() == 99, "with InheritedI32Heap");
+
+  // UInt32 (no overflow) and UInt64 (overflows for >= 2^60 or negative bits)
+  uItems: Array<UnsignedBase> = Array[
+    TagU32(UInt32::min),
+    TagU32(UInt32::truncate(0x80000000)),
+    TagU32(UInt32::max),
+    TagU64(UInt64::zero),
+    TagU64(UInt64::truncate(42)),
+    TagU64(UInt64::max),
+    UnsignedHeap("xyz"),
+  ];
+  localGC();
+  invariant(uItems[0].toInt() == 0, "TagU32 min");
+  invariant(uItems[1].toInt() == 0x80000000, "TagU32 high bit");
+  invariant(uItems[2].toInt() == 0xFFFFFFFF, "TagU32 max");
+  invariant(uItems[3].toInt() == 0, "TagU64 zero");
+  invariant(uItems[4].toInt() == 42, "TagU64 42");
+  invariant(uItems[5].toInt() == -1, "TagU64 max");
+  invariant(uItems[6].toInt() == 3, "UnsignedHeap");
+
+  // native_eq and hash equality across Array<NarrowI32> upcast to Array<NarrowBase>
+  arrConcrete: Array<NarrowI32> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::max),
+  ];
+  arrUpcast: Array<NarrowBase> = arrConcrete;
+  arrPoly: Array<NarrowBase> = Array[
+    NarrowI32(Int32::min),
+    NarrowI32(Int32::truncate(-1)),
+    NarrowI32(Int32::max),
+  ];
+  invariant(
+    native_eq(arrUpcast, arrPoly) == 0,
+    "covariant Array<NarrowI32> native_eq",
+  );
+  invariant(
+    arrUpcast.hash() == arrPoly.hash(),
+    "covariant Array<NarrowI32> hash",
+  )
+}
+
+// Closed all-tagged base class (no heap subclasses, no overflow possible)
+base class ClosedAllTaggedBase{v: Int32} {
+  fun eval(): Int;
+  fun commonVal(): Int {
+    this.v.toInt() + 10
+  }
+}
+
+@tagged_int
+class ClosedTagA extends ClosedAllTaggedBase {
+  fun eval(): Int {
+    this.v.toInt() * 2
+  }
+}
+
+@tagged_int
+class ClosedTagB extends ClosedAllTaggedBase {
+  fun eval(): Int {
+    this.v.toInt() * 3
+  }
+}
+
+@no_inline
+fun matchClosedAllTagged(x: ClosedAllTaggedBase): Int {
+  x match {
+  | ClosedTagA{v} -> v.toInt() + 1
+  | ClosedTagB{v} -> v.toInt() - 1
+  }
+}
+
+@no_inline
+fun vcallClosedAllTagged(x: ClosedAllTaggedBase): Int {
+  x.eval()
+}
+
+@no_inline
+fun getFieldClosedAllTagged(x: ClosedAllTaggedBase): Int32 {
+  x.v
+}
+
+@no_inline
+fun withClosedAllTagged(
+  x: ClosedAllTaggedBase,
+  nv: Int32,
+): ClosedAllTaggedBase {
+  x with {v => nv}
+}
+
+@no_inline
+fun testClosedAllTaggedBase(): void {
+  a: ClosedAllTaggedBase = ClosedTagA{v => Int32::truncate(-10)};
+  b: ClosedAllTaggedBase = ClosedTagB{v => Int32::max};
+  invariant(matchClosedAllTagged(a) == -9, "closed match A");
+  invariant(matchClosedAllTagged(b) == 2147483646, "closed match B");
+  invariant(vcallClosedAllTagged(a) == -20, "closed vcall A");
+  invariant(vcallClosedAllTagged(b) == 2147483647 * 3, "closed vcall B");
+  invariant(a.commonVal() == 0 && b.commonVal() == 2147483657, "closed common");
+  invariant(getFieldClosedAllTagged(a).toInt() == -10, "closed getField A");
+  invariant(getFieldClosedAllTagged(b) == Int32::max, "closed getField B");
+  a2 = withClosedAllTagged(a, Int32::min);
+  b2 = withClosedAllTagged(b, Int32::truncate(5));
+  invariant(a2 is ClosedTagA _ && a2.v == Int32::min, "closed with A");
+  invariant(b2 is ClosedTagB _ && b2.v.toInt() == 5, "closed with B");
+  opt1: ?ClosedAllTaggedBase = Some(a2);
+  opt2: ??ClosedAllTaggedBase = Some(Some(b2));
+  optN: ?ClosedAllTaggedBase = None();
+  invariant(opt1.fromSome().v == Int32::min, "closed opt1");
+  invariant(opt2.fromSome().fromSome().v.toInt() == 5, "closed opt2");
+  invariant(optN.isNone(), "closed optN")
+}
+
+// Explicit @tagged_int("bits") width bounds + unsigned 64-bit decoding
+@tagged_int("31")
+class BoundedInt31(
+  v: Int,
+)
+
+@tagged_int("63")
+class BoundedInt63(
+  v: Int,
+)
+
+@tagged_int("63")
+class BoundedUInt63(
+  v: UInt64,
+)
+
+@tagged_int("12")
+class BoundedUInt12(
+  v: UInt16,
+)
+
+@tagged_int
+class BareUInt64(
+  v: UInt64,
+)
+
+base class BoundedBase{v: Int} {
+  fun kind(): String;
+}
+
+@tagged_int("61")
+class BoundedSubA extends BoundedBase {
+  fun kind(): String {
+    "A"
+  }
+}
+
+@tagged_int("16")
+class BoundedSubB extends BoundedBase {
+  fun kind(): String {
+    "B"
+  }
+}
+
+base class BoundedU64Base{v: UInt64}
+
+@tagged_int("61")
+class BoundedU64SubA extends BoundedU64Base
+
+@tagged_int("61")
+class BoundedU64SubB extends BoundedU64Base
+
+@no_inline
+fun makeBounded31(x: Int): BoundedInt31 {
+  BoundedInt31(x)
+}
+
+@no_inline
+fun makeBounded63(x: Int): BoundedInt63 {
+  BoundedInt63(x)
+}
+
+@no_inline
+fun makeBoundedU63(x: UInt64): BoundedUInt63 {
+  BoundedUInt63(x)
+}
+
+@no_inline
+fun makeBoundedU12(x: UInt16): BoundedUInt12 {
+  BoundedUInt12(x)
+}
+
+@no_inline
+fun makeBareU64(x: UInt64): BareUInt64 {
+  BareUInt64(x)
+}
+
+@no_inline
+fun readBoundedU63(x: BoundedUInt63): UInt64 {
+  x.v
+}
+
+@no_inline
+fun readBareU64(x: BareUInt64): UInt64 {
+  x.v
+}
+
+@no_inline
+fun withBoundedBase(x: BoundedBase, nv: Int): BoundedBase {
+  x with {v => nv}
+}
+
+@no_inline
+fun matchBoundedU64Base(x: BoundedU64Base): UInt64 {
+  x match {
+  | BoundedU64SubA{v} -> v
+  | BoundedU64SubB{v} -> v
+  }
+}
+
+@no_inline
+fun expectRangeFail(f: () -> void, label: String): void {
+  caught = try {
+    f();
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caught, label)
+}
+
+@no_inline
+fun testExplicitBitWidthBounds(): void {
+  // Constant-folded in-range values
+  c31 = BoundedInt31(12345);
+  invariant(c31.v == 12345, "const bounded31");
+  max31 = (1).shl(30) - 1;
+  min31 = -(1).shl(30);
+  invariant(makeBounded31(0).v == 0, "b31 0");
+  invariant(makeBounded31(max31).v == max31, "b31 max");
+  invariant(makeBounded31(min31).v == min31, "b31 min");
+  expectRangeFail(() -> _ = makeBounded31(max31 + 1), "b31 max+1");
+  expectRangeFail(() -> _ = makeBounded31(min31 - 1), "b31 min-1");
+
+  // Direct try/catch around constructor without helper call
+  directCaught = try {
+    _ = BoundedInt31(max31 + 1);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(directCaught, "b31 direct try");
+
+  // Concrete `with` in-range and out-of-range (direct try)
+  b31w = makeBounded31(10) with {v => min31};
+  invariant(b31w.v == min31, "b31 with min");
+  withCaught = try {
+    _ = b31w with {v => max31 + 1};
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(withCaught, "b31 concrete with direct try");
+
+  // Signed 63-bit boundary
+  max63 = (1).shl(62) - 1;
+  min63 = -(1).shl(62);
+  invariant(makeBounded63(max63).v == max63, "b63 max");
+  invariant(makeBounded63(min63).v == min63, "b63 min");
+  expectRangeFail(() -> _ = makeBounded63(max63 + 1), "b63 max+1");
+  expectRangeFail(() -> _ = makeBounded63(min63 - 1), "b63 min-1");
+
+  // Unsigned 63-bit boundary: bit 62 set MUST decode via lshr without sign extension
+  bit62 = UInt64::truncate((1).shl(62));
+  maxU63 = UInt64::truncate(Int::max);
+  bit63 = UInt64::truncate(Int::min);
+  invariant(
+    readBoundedU63(makeBoundedU63(UInt64::truncate(0))) == UInt64::truncate(0),
+    "u63 0",
+  );
+  invariant(readBoundedU63(makeBoundedU63(bit62)) == bit62, "u63 bit62");
+  invariant(readBoundedU63(makeBoundedU63(maxU63)) == maxU63, "u63 max");
+  expectRangeFail(() -> _ = makeBoundedU63(bit63), "u63 bit63 overflow");
+
+  // Bare @tagged_int on UInt64 (63-bit immediate + 64-bit heap overflow)
+  invariant(readBareU64(makeBareU64(bit62)) == bit62, "bare u64 bit62 imm");
+  invariant(readBareU64(makeBareU64(maxU63)) == maxU63, "bare u64 max63 imm");
+  invariant(readBareU64(makeBareU64(bit63)) == bit63, "bare u64 bit63 heap");
+
+  // Tighter bound on narrow UInt16 (12 bits: 0..4095)
+  invariant(makeBoundedU12(UInt16::truncate(0)).v.toInt() == 0, "u12 0");
+  invariant(
+    makeBoundedU12(UInt16::truncate(4095)).v.toInt() == 4095,
+    "u12 max",
+  );
+  expectRangeFail(() -> _ = makeBoundedU12(UInt16::truncate(4096)), "u12 4096");
+
+  // Closed all-tagged multi-subclass base with mixed explicit bounds (61 & 16)
+  max61 = (1).shl(60) - 1;
+  min61 = -(1).shl(60);
+  sa: BoundedBase = BoundedSubA{v => max61};
+  sb: BoundedBase = BoundedSubB{v => -32768};
+  invariant(sa.kind() == "A" && sa.v == max61, "bounded base A");
+  invariant(sb.kind() == "B" && sb.v == -32768, "bounded base B");
+  sa2 = withBoundedBase(sa, min61);
+  sb2 = withBoundedBase(sb, 32767);
+  invariant(sa2.v == min61 && sb2.v == 32767, "bounded base with ok");
+  // Out-of-range base `with` via helper AND directly inside try
+  expectRangeFail(() -> _ = withBoundedBase(sa, max61 + 1), "base with A fail");
+  expectRangeFail(() -> _ = withBoundedBase(sb, 32768), "base with B fail");
+  baseWithDirect = try {
+    _ = sb with {v => -32769};
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(baseWithDirect, "base with B direct try");
+
+  // Multi-subclass UInt64 base TypeSwitch (bit 60 set -> lshr decode)
+  bit60 = UInt64::truncate((1).shl(60));
+  maxU61 = UInt64::truncate((1).shl(61) - 1);
+  ua: BoundedU64Base = BoundedU64SubA{v => bit60};
+  ub: BoundedU64Base = BoundedU64SubB{v => maxU61};
+  invariant(matchBoundedU64Base(ua) == bit60, "u64 base match A");
+  invariant(matchBoundedU64Base(ub) == maxU61, "u64 base match B");
+  expectRangeFail(
+    () -> _ = BoundedU64SubA{v => UInt64::truncate((1).shl(61))},
+    "u64 base 1<<61 fail",
+  )
+}
+
+// KTaggedInt scalarized storage + integer Option sentinels
+@tagged_int("7")
+class Small7(
+  v: Int,
+)
+
+@tagged_int("1")
+class FlagBit(
+  v: Bool,
+)
+
+@tagged_int("12")
+class Port12(
+  v: Int,
+)
+
+@tagged_int("12")
+class UPort12(
+  v: UInt64,
+)
+
+@tagged_int
+class TagChar(
+  v: Char,
+)
+
+@tagged_int
+class FullI8(
+  v: Int8,
+)
+
+@tagged_int
+class FullU16(
+  v: UInt16,
+)
+
+value class SmallPair(a: Small7, b: Port12)
+
+value class MixedWithPtr(s: String, id: Small7)
+
+class AutoWrapSmall(x: Small7)
+
+@no_inline
+fun optSmall7Val(o: ?Small7): Int {
+  o match {
+  | None() -> -999
+  | Some(Small7(v)) -> v
+  }
+}
+
+@no_inline
+fun opt3Small7(o: ???Small7): String {
+  o match {
+  | None() -> "N0"
+  | Some(None()) -> "N1"
+  | Some(Some(None())) -> "N2"
+  | Some(Some(Some(Small7(v)))) -> `V(${v})`
+  }
+}
+
+@no_inline
+fun testKTaggedIntStorageAndSentinels(): void {
+  // 7-bit signed in i8 + 1-byte Option sentinel
+  invariant(Small7(-64).v == -64 && Small7(63).v == 63, "small7 bounds");
+  expectRangeFail(() -> _ = Small7(64), "small7 64");
+  expectRangeFail(() -> _ = Small7(-65), "small7 -65");
+  invariant(optSmall7Val(None()) == -999, "opt small7 none");
+  invariant(optSmall7Val(Some(Small7(-64))) == -64, "opt small7 min");
+  invariant(optSmall7Val(Some(Small7(63))) == 63, "opt small7 max");
+  invariant(optSmall7Val(Some(Small7(0))) == 0, "opt small7 0");
+
+  // 3-level nested Option<Option<Option<Small7>>>
+  invariant(opt3Small7(None()) == "N0", "opt3 N0");
+  invariant(opt3Small7(Some(None())) == "N1", "opt3 N1");
+  invariant(opt3Small7(Some(Some(None()))) == "N2", "opt3 N2");
+  invariant(opt3Small7(Some(Some(Some(Small7(-64))))) == "V(-64)", "opt3 min");
+  invariant(opt3Small7(Some(Some(Some(Small7(63))))) == "V(63)", "opt3 max");
+
+  // 1-bit Bool in i8 + Option sentinel
+  fb0: ?FlagBit = Some(FlagBit(false));
+  fb1: ?FlagBit = Some(FlagBit(true));
+  fbn: ?FlagBit = None();
+  invariant(fb0.isSome() && !fb0.fromSome().v, "flagbit false");
+  invariant(fb1.isSome() && fb1.fromSome().v, "flagbit true");
+  invariant(fbn.isNone(), "flagbit none");
+
+  // 12-bit signed & unsigned in i16 + 2-byte Option sentinel
+  pMin = Port12(-2048);
+  pMax = Port12(2047);
+  invariant(pMin.v == -2048 && pMax.v == 2047, "port12 bounds");
+  expectRangeFail(() -> _ = Port12(2048), "port12 2048");
+  expectRangeFail(() -> _ = Port12(-2049), "port12 -2049");
+  up = UPort12(UInt64::truncate(4095));
+  invariant(up.v == UInt64::truncate(4095), "uport12 max");
+  expectRangeFail(() -> _ = UPort12(UInt64::truncate(4096)), "uport12 4096");
+  opMin: ?Port12 = Some(pMin);
+  opNone: ?Port12 = None();
+  invariant(opMin.isSome() && opMin.fromSome().v == -2048, "opt port12 min");
+  invariant(opNone.isNone(), "opt port12 none");
+
+  // Char (21-bit unsigned) in i32 + 4-byte Option sentinel
+  tc0 = TagChar('\0');
+  tcMax = TagChar(Char::fromCode(0x10FFFF));
+  otc0: ?TagChar = Some(tc0);
+  otcMax: ?TagChar = Some(tcMax);
+  otcNone: ?TagChar = None();
+  invariant(otc0.fromSome().v == '\0', "tagchar 0");
+  invariant(otcMax.fromSome().v.code() == 0x10FFFF, "tagchar max");
+  invariant(otcNone.isNone(), "tagchar none");
+
+  // Full-width narrow types (valueBits == storageBits) use FlagOption so all
+  // bit patterns including storageMin remain valid Some values
+  fiMin: ?FullI8 = Some(FullI8(Int8::min));
+  fiNone: ?FullI8 = None();
+  invariant(fiMin.isSome() && fiMin.fromSome().v == Int8::min, "fullI8 min");
+  invariant(fiNone.isNone(), "fullI8 none");
+  fuMid: ?FullU16 = Some(FullU16(UInt16::truncate(32768)));
+  fuNone: ?FullU16 = None();
+  invariant(
+    fuMid.isSome() && fuMid.fromSome().v.toInt() == 32768,
+    "fullU16 32768",
+  );
+  invariant(fuNone.isNone(), "fullU16 none");
+
+  // Value class containing KTaggedInt inherits IntSentinelStyle
+  sp = SmallPair(Small7(-64), Port12(-2048));
+  osp: ?SmallPair = Some(sp);
+  ospN: ?SmallPair = None();
+  osp2: ??SmallPair = Some(None());
+  invariant(
+    osp.isSome() && osp.fromSome().a.v == -64 && osp.fromSome().b.v == -2048,
+    "smallpair some",
+  );
+  invariant(ospN.isNone(), "smallpair none");
+  invariant(osp2.isSome() && osp2.fromSome().isNone(), "smallpair some(none)");
+
+  // Value class mixing pointer + KTaggedInt keeps null pointer sentinel
+  mp = MixedWithPtr("hi", Small7(42));
+  omp: ?MixedWithPtr = Some(mp);
+  ompN: ?MixedWithPtr = None();
+  invariant(
+    omp.isSome() && omp.fromSome().s == "hi" && omp.fromSome().id.v == 42,
+    "mixedWithPtr some",
+  );
+  invariant(ompN.isNone(), "mixedWithPtr none");
+
+  // Auto-promoted wrapper class around KTaggedInt
+  aw: ?AutoWrapSmall = Some(AutoWrapSmall(Small7(-1)));
+  awn: ?AutoWrapSmall = None();
+  invariant(aw.isSome() && aw.fromSome().x.v == -1, "autowrap some");
+  invariant(awn.isNone(), "autowrap none");
+
+  // Compact NOSCAN Arrays + native_eq + hash + inspect + localGC
+  arrS7a: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+  arrS7b: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+  arrS7c: Array<Small7> = Array[Small7(-64), Small7(1), Small7(63)];
+  invariant(native_eq(arrS7a, arrS7b) == 0, "arr Small7 native_eq");
+  invariant(native_eq(arrS7a, arrS7c) != 0, "arr Small7 native_eq diff");
+  arrOptS7a: Array<?Small7> = Array[
+    None(),
+    Some(Small7(-64)),
+    Some(Small7(63)),
+  ];
+  arrOptS7b: Array<?Small7> = Array[
+    None(),
+    Some(Small7(-64)),
+    Some(Small7(63)),
+  ];
+  arrOptP12: Array<?Port12> = Array[
+    None(),
+    Some(Port12(-2048)),
+    Some(Port12(2047)),
+  ];
+  arrOptChar: Array<?TagChar> = Array[None(), Some(tcMax)];
+  arrOptPair: Array<?SmallPair> = Array[None(), Some(sp)];
+  localGC();
+  invariant(native_eq(arrOptS7a, arrOptS7b) == 0, "arr ?Small7 native_eq");
+  invariant(
+    arrOptP12[0].isNone() && arrOptP12[1].fromSome().v == -2048,
+    "arr ?Port12",
+  );
+  invariant(
+    arrOptChar[0].isNone() && arrOptChar[1].fromSome().v.code() == 0x10FFFF,
+    "arr ?TagChar",
+  );
+  invariant(
+    arrOptPair[0].isNone() && arrOptPair[1].fromSome().b.v == -2048,
+    "arr ?SmallPair",
+  );
+  invariant(
+    inspect(Small7(-64)).toString() == "Runtime_TaggedInt.Small7(-64)",
+    "inspect Small7",
+  );
+  invariant(
+    inspect(Some(Small7(5))).toString() == "Some(Runtime_TaggedInt.Small7(5))",
+    "inspect Some(Small7)",
+  );
+  invariant(
+    inspect((None() : ?Small7)).toString() == "None()",
+    "inspect None(?Small7)",
+  );
+}
+
+base class SignedOrUnsignedBase
+@tagged_int("61")
+class Signed61Sub(
+  v: Int,
+) extends SignedOrUnsignedBase
+@tagged_int("61")
+class Unsigned61Sub(
+  v: UInt64,
+) extends SignedOrUnsignedBase
+
+@no_inline
+fun extractSignedOrUnsigned(x: SignedOrUnsignedBase): Int {
+  x match {
+  | Signed61Sub(v) -> v
+  | Unsigned61Sub(v) -> v.toInt()
+  }
+}
+
+base class MixedSignedUnsignedHeapBase
+@tagged_int
+class MixedSigned64(
+  v: Int,
+) extends MixedSignedUnsignedHeapBase
+@tagged_int
+class MixedUnsigned64(
+  v: UInt64,
+) extends MixedSignedUnsignedHeapBase
+class MixedHeapStr(s: String) extends MixedSignedUnsignedHeapBase
+
+@no_inline
+fun extractMixedSignedUnsigned(x: MixedSignedUnsignedHeapBase): Int {
+  x match {
+  | MixedSigned64(v) -> v
+  | MixedUnsigned64(v) -> v.toInt()
+  | MixedHeapStr(s) -> s.length()
+  }
+}
+
+fun testMixedSignedUnsignedTypeSwitch(): void {
+  u61Max = (1).shl(61) - 1;
+  s61Min = -(1).shl(60);
+  s61Max = (1).shl(60) - 1;
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(-1)) == -1,
+    "signed/unsigned closed -1",
+  );
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(s61Min)) == s61Min,
+    "signed/unsigned closed s61Min",
+  );
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(s61Max)) == s61Max,
+    "signed/unsigned closed s61Max",
+  );
+  invariant(
+    extractSignedOrUnsigned(Unsigned61Sub(UInt64::truncate(u61Max))) == u61Max,
+    "signed/unsigned closed u61Max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedSigned64(-1)) == -1,
+    "signed/unsigned mixed -1",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedSigned64(Int::min)) == Int::min,
+    "signed/unsigned mixed Int::min",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(u61Max))) ==
+      u61Max,
+    "signed/unsigned mixed u61Max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(u61Max + 1))) ==
+      u61Max + 1,
+    "signed/unsigned mixed u61Max+1 overflow",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(-1))) == -1,
+    "signed/unsigned mixed UInt64::max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedHeapStr("hello")) == 5,
+    "signed/unsigned mixed heap",
+  );
+}
+
+value class SeqElem(v: Int)
+
+@tagged_int("8")
+class TinySeq(
+  len: Int,
+) extends Sequence<SeqElem> {
+  fun size(): Int {
+    this.len
+  }
+
+  fun values(): mutable Iterator<SeqElem> {
+    invariant_violation("unused")
+  }
+}
+
+@no_inline
+fun seqSize(s: Sequence<SeqElem>): Int {
+  s.size()
+}
+
+fun testTaggedSubclassCoexistsWithArraySequence(): void {
+  a: Sequence<SeqElem> = Array[SeqElem(1), SeqElem(2), SeqElem(3)];
+  t: Sequence<SeqElem> = TinySeq(7);
+  invariant(seqSize(a) == 3, "Array<SeqElem> through Sequence<SeqElem>");
+  invariant(seqSize(t) == 7, "TinySeq through Sequence<SeqElem>");
+}
+
+class ChunkBox(a: Int, b: String)
+
+@no_inline
+fun makeChunkWithRangeCheck(x: Int): (ChunkBox, Small7, ChunkBox) {
+  first = ChunkBox(1, "first");
+  tag = Small7(x);
+  second = ChunkBox(2, "second");
+  (first, tag, second)
+}
+
+fun testChunkAllocBeforeRangeCheckTrap(): void {
+  (a, t, b) = makeChunkWithRangeCheck(-64);
+  invariant(a.a == 1 && t.v == -64 && b.a == 2, "chunk ok path");
+  caught = try {
+    _ = makeChunkWithRangeCheck(128);
+    false
+  } catch {
+  | _ -> true
+  };
+  localGC();
+  invariant(caught, "chunk range check trap");
+  invariant(a.b == "first" && b.b == "second", "chunk live after trap GC");
+}
+
+type AdvByteAlias = Int8;
+
+@tagged_int
+class AdvAliasByte(
+  v: AdvByteAlias,
+)
+
+@tagged_int("7")
+class AdvDefSmall(
+  v: Int = 5,
+)
+
+@tagged_int("7")
+class AdvNamedSmall{
+  v: Int,
+}
+
+@tagged_int("1")
+class AdvS1(
+  v: Int,
+)
+
+@tagged_int("1")
+class AdvU1(
+  v: UInt8,
+)
+
+@tagged_int("8")
+class AdvS8FromInt(
+  v: Int,
+)
+
+@tagged_int("8")
+class AdvU8FromU64(
+  v: UInt64,
+)
+
+@tagged_int("16")
+class AdvU16FromU64(
+  v: UInt64,
+)
+
+@tagged_int("32")
+class AdvU32FromU64(
+  v: UInt64,
+)
+
+@tagged_int("63")
+class AdvS63(
+  v: Int,
+)
+
+@tagged_int("63")
+class AdvU63(
+  v: UInt64,
+)
+
+@tagged_int("31")
+class AdvU31(
+  v: UInt32,
+)
+
+@tagged_int("7")
+class AdvAsciiChar(
+  c: Char,
+)
+
+@tagged_int("7")
+class AdvS7I8(
+  v: Int8,
+) uses Orderable, Hashable
+
+@tagged_int("12")
+class AdvS12I16(
+  v: Int16,
+) uses Orderable, Hashable
+
+const kAdvS7: Small7 = Small7(-64);
+const kAdvOptS7Some: ?Small7 = Some(Small7(63));
+const kAdvOptS7None: ?Small7 = None();
+const kAdvArrS7: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+const kAdvArrOptS7: Array<?Small7> = Array[
+  None(),
+  Some(Small7(-64)),
+  Some(Small7(0)),
+  Some(Small7(63)),
+];
+
+value class AdvTwoInts(a: Int, b: Int) uses Equality
+
+base class AdvDiamondTop {
+  fun pair(): AdvTwoInts;
+  fun shared(): Int {
+    123
+  }
+}
+
+base class AdvDiamondMidA extends AdvDiamondTop
+base class AdvDiamondMidB extends AdvDiamondTop
+
+@tagged_int("8")
+class AdvLeafA1(
+  v: Int,
+) extends AdvDiamondMidA {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v, this.v + 1)
+  }
+}
+
+@tagged_int("8")
+class AdvLeafA2(
+  v: UInt8,
+) extends AdvDiamondMidA {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.toInt(), 2)
+  }
+}
+
+@tagged_int("8")
+class AdvLeafB1(
+  v: Int8,
+) extends AdvDiamondMidB {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.toInt(), 3)
+  }
+}
+
+@tagged_int("7")
+class AdvLeafB2(
+  v: Char,
+) extends AdvDiamondMidB {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.code(), 4)
+  }
+}
+
+@no_inline
+fun advMatchMid(t: AdvDiamondTop): String {
+  t match {
+  | AdvDiamondMidA _ -> "A"
+  | AdvDiamondMidB _ -> "B"
+  }
+}
+
+@no_inline
+fun advCallPair(t: AdvDiamondTop): AdvTwoInts {
+  t.pair()
+}
+
+@no_inline
+fun advCallShared(t: AdvDiamondTop): Int {
+  t.shared()
+}
+
+base class AdvGenBox<+T>(v: T)
+@tagged_int("7")
+class AdvSmallIntBox extends AdvGenBox<Int>
+@tagged_int("7")
+class AdvSmallUIntBox extends AdvGenBox<UInt64>
+
+base class AdvValBase(v: Int)
+@tagged_int("7")
+class AdvNarrow7 extends AdvValBase
+@tagged_int("16")
+class AdvNarrow16 extends AdvValBase
+@tagged_int
+class AdvWide64 extends AdvValBase
+class AdvHeapVal extends AdvValBase
+
+@no_inline
+fun advUpdateVal(b: AdvValBase, v: Int): AdvValBase {
+  b with {v}
+}
+
+@no_inline
+fun advSumNarrowArr(a: Array<AdvValBase>): Int {
+  s = 0;
+  for (x in a) !s = s + x.v;
+  s
+}
+
+@gc
+@no_inline
+fun advGcMakeSmall7(x: Int): Small7 {
+  Small7(x)
+}
+
+fun advGenSmall(n: Int): mutable Iterator<Small7> {
+  for (i in Range(0, n)) yield Small7(i - 10)
+}
+
+class AdvTaggedKey(k: AdvS7I8) extends SKStore.Key {
+  fun toString(): String {
+    this.k.v.toInt().toString()
+  }
+}
+
+class AdvTaggedFile(opt: ?AdvS12I16, cb: AdvValBase) extends SKStore.File
+
+@no_inline
+fun advId<T>(x: T): T {
+  x
+}
+
+fun testAdversarialTaggedIntCoverage(): void {
+  // Type alias, default param, named field, global constants
+  invariant(AdvAliasByte(Int8::truncate(-128)).v.toInt() == -128, "alias byte");
+  invariant(AdvDefSmall().v == 5, "default param");
+  invariant(AdvNamedSmall{v => -64}.v == -64, "named field");
+  invariant(kAdvS7.v == -64, "const KTaggedInt");
+  invariant(
+    kAdvOptS7Some.fromSome().v == 63 && kAdvOptS7None.isNone(),
+    "const ?KTaggedInt",
+  );
+  invariant(
+    kAdvArrS7[0].v == -64 && kAdvArrS7[2].v == 63,
+    "const Array<KTaggedInt>",
+  );
+  invariant(
+    kAdvArrOptS7[0].isNone() && kAdvArrOptS7[1].fromSome().v == -64,
+    "const Array<?KTaggedInt>",
+  );
+
+  // Full-width FlagStyle vs IntSentinelStyle boundaries
+  os1a: ?AdvS1 = Some(AdvS1(advId(-1)));
+  os1b: ?AdvS1 = Some(AdvS1(advId(0)));
+  os1n: ?AdvS1 = None();
+  invariant(
+    os1a.fromSome().v == -1 && os1b.fromSome().v == 0 && os1n.isNone(),
+    "S1 Option",
+  );
+  ou1a: ?AdvU1 = Some(AdvU1(advId(UInt8::truncate(1))));
+  ou1b: ?AdvU1 = Some(AdvU1(advId(UInt8::truncate(0))));
+  ou1n: ?AdvU1 = None();
+  invariant(
+    ou1a.fromSome().v.toInt() == 1 &&
+      ou1b.fromSome().v.toInt() == 0 &&
+      ou1n.isNone(),
+    "U1 Option",
+  );
+  os8: ?AdvS8FromInt = Some(AdvS8FromInt(advId(-128)));
+  invariant(os8.isSome() && os8.fromSome().v == -128, "S8 FlagStyle -128");
+  ou8a: ?AdvU8FromU64 = Some(AdvU8FromU64(advId(UInt64::truncate(128))));
+  ou8b: ?AdvU8FromU64 = Some(AdvU8FromU64(advId(UInt64::truncate(255))));
+  invariant(
+    ou8a.fromSome().v.toInt() == 128 && ou8b.fromSome().v.toInt() == 255,
+    "U8 FlagStyle",
+  );
+  ou16: ?AdvU16FromU64 = Some(AdvU16FromU64(advId(UInt64::truncate(32768))));
+  invariant(ou16.fromSome().v.toInt() == 32768, "U16 FlagStyle");
+  ou32: ?AdvU32FromU64 = Some(
+    AdvU32FromU64(advId(UInt64::truncate(0x80000000))),
+  );
+  invariant(ou32.fromSome().v.toInt() == 0x80000000, "U32 FlagStyle");
+  os63Min: ?AdvS63 = Some(AdvS63(advId(-(1).shl(62))));
+  os63Max: ?AdvS63 = Some(AdvS63(advId((1).shl(62) - 1)));
+  os63None: ?AdvS63 = None();
+  invariant(
+    os63Min.fromSome().v == -(1).shl(62) &&
+      os63Max.fromSome().v == (1).shl(62) - 1 &&
+      os63None.isNone(),
+    "S63 Option",
+  );
+  ou63Max: ?AdvU63 = Some(AdvU63(advId(UInt64::truncate(Int::max))));
+  ou63None: ?AdvU63 = None();
+  invariant(
+    ou63Max.fromSome().v.toInt() == Int::max && ou63None.isNone(),
+    "U63 Option",
+  );
+  caughtU63 = try {
+    _ = AdvU63(advId(UInt64::truncate(Int::min)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtU63, "U63 overflow trap");
+  ou31Max: ?AdvU31 = Some(AdvU31(advId(UInt32::truncate(0x7FFFFFFF))));
+  ou31None: ?AdvU31 = None();
+  invariant(
+    ou31Max.fromSome().v.toInt() == 0x7FFFFFFF && ou31None.isNone(),
+    "U31 Option",
+  );
+  caughtU31 = try {
+    _ = AdvU31(advId(UInt32::truncate(0x80000000)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtU31, "U31 overflow trap");
+  oAscii: ?AdvAsciiChar = Some(AdvAsciiChar(advId('\x7f')));
+  oAsciiN: ?AdvAsciiChar = None();
+  invariant(oAscii.fromSome().c == '\x7f' && oAsciiN.isNone(), "AsciiChar");
+  caughtAscii = try {
+    _ = AdvAsciiChar(advId(Char::fromCode(0x80)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtAscii, "AsciiChar trap");
+
+  // Diamond hierarchy, non-final match, multi-scalar virtual return, shared method
+  tops: Array<AdvDiamondTop> = Array[
+    AdvLeafA1(-128),
+    AdvLeafA2(UInt8::truncate(255)),
+    AdvLeafB1(Int8::truncate(-128)),
+    AdvLeafB2('Z'),
+  ];
+  invariant(
+    advMatchMid(tops[0]) == "A" &&
+      advMatchMid(tops[1]) == "A" &&
+      advMatchMid(tops[2]) == "B" &&
+      advMatchMid(tops[3]) == "B",
+    "diamond non-final match",
+  );
+  invariant(
+    advCallPair(tops[0]) == AdvTwoInts(-128, -127) &&
+      advCallPair(tops[1]) == AdvTwoInts(255, 2) &&
+      advCallPair(tops[2]) == AdvTwoInts(-128, 3) &&
+      advCallPair(tops[3]) == AdvTwoInts('Z'.code(), 4),
+    "diamond multi-scalar virtual",
+  );
+  invariant(
+    advCallShared(tops[0]) == 123 && advCallShared(tops[3]) == 123,
+    "diamond shared method",
+  );
+
+  // Generic base class
+  gi: AdvGenBox<Int> = AdvSmallIntBox(-64);
+  gu: AdvGenBox<UInt64> = AdvSmallUIntBox(UInt64::truncate(127));
+  invariant(gi.v == -64 && gu.v.toInt() == 127, "generic base class");
+
+  // Mixed narrow/wide/heap `with` + covariant Array<Sub> -> Array<Base>
+  invariant(advUpdateVal(AdvNarrow7(1), -64).v == -64, "mixed with Narrow7 ok");
+  caughtN7 = try {
+    _ = advUpdateVal(AdvNarrow7(1), 64);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtN7, "mixed with Narrow7 trap");
+  invariant(
+    advUpdateVal(AdvNarrow16(1), 32767).v == 32767,
+    "mixed with Narrow16 ok",
+  );
+  caughtN16 = try {
+    _ = advUpdateVal(AdvNarrow16(1), 32768);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtN16, "mixed with Narrow16 trap");
+  invariant(
+    advUpdateVal(AdvWide64(1), Int::max).v == Int::max &&
+      advUpdateVal(AdvWide64(Int::max), 5).v == 5 &&
+      advUpdateVal(AdvHeapVal(1), Int::min).v == Int::min,
+    "mixed with Wide64 & HeapVal",
+  );
+  narrowArr: Array<AdvNarrow7> = Array[
+    AdvNarrow7(-10),
+    AdvNarrow7(20),
+    AdvNarrow7(5),
+  ];
+  invariant(advSumNarrowArr(narrowArr) == 15, "covariant Array<Sub>");
+
+  // @gc unwind + generator + Concrete<Small7> + Vector<?S7> + SKStore
+  invariant(advGcMakeSmall7(-64).v == -64, "@gc ok");
+  caughtGc = try {
+    _ = advGcMakeSmall7(64);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtGc, "@gc trap");
+  genSum = 0;
+  for (s in advGenSmall(20)) !genSum = genSum + s.v;
+  invariant(genSum == -10, "generator KTaggedInt");
+  cls = class(Small7(7));
+  invariant(cls(7).v == 7, "Concrete<Small7>");
+  vec = mutable Vector<?AdvS7I8>[];
+  for (i in Range(-64, 64)) {
+    if (i % 3 == 0) vec.push(None()) else {
+      vec.push(Some(AdvS7I8(Int8::truncate(i))))
+    }
+  };
+  vec.sort();
+  noneCount = 0;
+  for (x in vec) if (x.isNone()) !noneCount = noneCount + 1;
+  invariant(noneCount == 43, "Vector<?AdvS7I8> sort");
+
+  ctx = SKStore.Context::mcreate{};
+  dir = ctx.mkdir(
+    AdvTaggedKey::keyType,
+    AdvTaggedFile::type,
+    SKStore.DirName::create("/adv_tagged/"),
+    Array[
+      (
+        AdvTaggedKey(AdvS7I8(Int8::truncate(-64))),
+        AdvTaggedFile(None(), AdvNarrow7(-5)),
+      ),
+      (
+        AdvTaggedKey(AdvS7I8(Int8::truncate(63))),
+        AdvTaggedFile(
+          Some(AdvS12I16(Int16::truncate(-2048))),
+          AdvNarrow16(12345),
+        ),
+      ),
+    ],
+  );
+  ctx.update();
+  f1 = dir.get(ctx, AdvTaggedKey(AdvS7I8(Int8::truncate(-64))));
+  f2 = dir.get(ctx, AdvTaggedKey(AdvS7I8(Int8::truncate(63))));
+  invariant(f1.opt.isNone() && f1.cb.v == -5, "SKStore tagged 1");
+  invariant(
+    f2.opt.fromSome().v.toInt() == -2048 && f2.cb.v == 12345,
+    "SKStore tagged 2",
+  );
+}
+
 @exptest
 fun main(): void {
+  testConstantFolding();
+  localGC();
+  testNarrowIntegerFields();
+  localGC();
+  testClosedAllTaggedBase();
+  localGC();
+  testExplicitBitWidthBounds();
+  localGC();
+  testKTaggedIntStorageAndSentinels();
+  localGC();
+  testMixedSignedUnsignedTypeSwitch();
+  localGC();
+  testTaggedSubclassCoexistsWithArraySequence();
+  localGC();
+  testChunkAllocBeforeRangeCheckTrap();
+  localGC();
+  testAdversarialTaggedIntCoverage();
+  localGC();
   testSingle();
   localGC();
   testTwoAndThree();

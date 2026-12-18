@@ -42,10 +42,15 @@ base class OptionStyle {
   | FlagStyle()
   // path: fields to read to reach the sentinel; pointer: value meaning None.
   | SentinelStyle(path: String, pointer: Int)
+  // Integer sentinel inside a KTaggedInt leaf (valueBits < storageBits):
+  // `sentinel` starts at storageMin and steps by +1 up to `limit` (minValid - 1).
+  | IntSentinelStyle(path: String, sentinel: Int, limit: Int, bits: Int)
 
   fun fastClass(): O.LazyGClass
   | FlagStyle() -> O.FrontEndLazyGClass("FastOption.FlagOption")
-  | SentinelStyle _ -> O.FrontEndLazyGClass("FastOption.SentinelOption")
+  | SentinelStyle _
+  | IntSentinelStyle _ ->
+    O.FrontEndLazyGClass("FastOption.SentinelOption")
 }
 
 fun isOption(generic: O.LazyGClass): Bool {
@@ -103,6 +108,17 @@ fun optionStyle(
         // with bit-0 tagged immediates (e.g. tagged -1 = 0xFFFFFFFFFFFFFFFF).
         SentinelStyle(dotJoin("valueIfSome.value", path), nextPtr)
       }
+    | IntSentinelStyle(path, sentinel, limit, bits) ->
+      if (sentinel >= limit) {
+        FlagStyle()
+      } else {
+        IntSentinelStyle(
+          dotJoin("valueIfSome.value", path),
+          sentinel + 1,
+          limit,
+          bits,
+        )
+      }
     }
   | O.FrontEndLazyGClass("Base")
   | O.FrontEndLazyGClass("Class")
@@ -111,14 +127,26 @@ fun optionStyle(
     SentinelStyle("", 0)
   | _ ->
     gclass = converter.getGClass(context, t.generic, FileRange.builtin);
-    if (!gclass.kind.isValueClass()) {
+    gclass.kind match {
+    | O.KTaggedInt(storageBits, _, valueBits, isUnsigned, _) ->
+      if (valueBits < storageBits) {
+        storageMin = if (storageBits == 64) {
+          Int::min
+        } else {
+          -(1).shl(storageBits - 1)
+        };
+        minValid = if (isUnsigned) 0 else -(1).shl(valueBits - 1);
+        IntSentinelStyle("", storageMin, minValid - 1, storageBits)
+      } else {
+        FlagStyle()
+      }
+    | k if (!k.isValueClass()) ->
       // Class and base class references can use a null sentinel.
       SentinelStyle("", 0)
-    } else if (gclass.isNative) {
-      FlagStyle()
-    } else {
-      // Prefer a field that itself has a sentinel, keeping the largest
-      // pointer value (0 is ideal).
+    | _ if (gclass.isNative) -> FlagStyle()
+    | _ ->
+      // Prefer a field that itself has a pointer sentinel (0 is ideal),
+      // falling back to an integer sentinel from a KTaggedInt field.
       result: OptionStyle = FlagStyle();
       bestPtr = Int::min;
       for (field in gclass.fields) {
@@ -130,6 +158,18 @@ fun optionStyle(
           !result = SentinelStyle(dotJoin(field.name, path), ptr);
           !bestPtr = ptr;
           if (ptr == 0) break void
+        | IntSentinelStyle(
+          path,
+          sentinel,
+          limit,
+          bits,
+        ) if (result is FlagStyle _) ->
+          !result = IntSentinelStyle(
+            dotJoin(field.name, path),
+            sentinel,
+            limit,
+            bits,
+          )
         | _ -> void
         }
       };

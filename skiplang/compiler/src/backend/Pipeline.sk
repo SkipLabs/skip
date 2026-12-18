@@ -179,7 +179,12 @@ fun graph(
       }
     },
   );
-  (effects, cut) = ReactiveEffects.graph(context, selectorTargets, bodies);
+  (effects, cut) = ReactiveEffects.graph(
+    context,
+    selectorTargets,
+    bodies,
+    layouts,
+  );
   functions = ReactiveInline.graph(
     context,
     codegenConfig,
@@ -195,7 +200,7 @@ fun graph(
     pure,
     layouts,
   );
-  amounts = ReactiveAlloc.graph(context, selectorTargets, framed);
+  amounts = ReactiveAlloc.graph(context, selectorTargets, framed, layouts);
   emit = ReactiveEmit.graph(
     context,
     codegenConfig,
@@ -285,6 +290,7 @@ fun graph(
       d("layout", "tagged-all"),
       d("layout", "tagged-by-class"),
       d("layout", "tagged-by-base"),
+      d("layout", "tagged-heap-by-base"),
     ]) {
       context.releaseAfter(dir, afterBodies)
     };
@@ -294,6 +300,7 @@ fun graph(
     afterEffects = Array[effects.dirName, cut.dirName];
     context.releaseAfter(bodies.dirName, afterEffects);
     for (dir in Array[
+      d("effects", "rangeCheckWith"),
       d("effects", "summaries"),
       d("effects", "funExists"),
       d("effects", "selExists"),
@@ -328,6 +335,7 @@ fun graph(
     );
     afterAlloc = Array[amounts.dirName];
     for (dir in Array[
+      d("alloc", "noOverflowTagged"),
       d("alloc", "summaries"),
       d("alloc", "funExists"),
       d("alloc", "selExists"),

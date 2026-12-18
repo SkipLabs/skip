@@ -82,6 +82,17 @@ base class ClassKind extends GClassKind {
   | KBase()
   | KClass()
   | KValue()
+  // Standalone non-overflowing @tagged_int class scalarized to an integer of
+  // `storageBits` (8/16/32/64) while preserving its logical valid width
+  // `valueBits` (1..63) and signedness for narrow storage and integer Option
+  // sentinels.
+  | KTaggedInt(
+    storageBits: Int,
+    fieldBits: Int,
+    valueBits: Int,
+    isUnsigned: Bool,
+    needsRangeCheck: Bool,
+  )
 }
 
 //
@@ -100,6 +111,7 @@ base class GClassKind {
   | KBase() -> false
   | KClass() -> true
   | KValue() -> true
+  | KTaggedInt _ -> true
   | KTrait() -> false
 
   fun isBaseClass(): Bool
@@ -108,10 +120,15 @@ base class GClassKind {
 
   fun isValueClass(): Bool
   | KValue() -> true
+  | KTaggedInt _ -> true
   | _ -> false
 
   fun isKClass(): Bool
   | KClass() -> true
+  | _ -> false
+
+  fun isTaggedInt(): Bool
+  | KTaggedInt _ -> true
   | _ -> false
 }
 
@@ -236,7 +253,9 @@ const gtException: GTapply = GTapply(
 const gtFloat: GTapply = GTapply(FrontEndLazyGClass("Float"), DeepFrozen());
 const gtInspect: GTapply = GTapply(FrontEndLazyGClass("Inspect"), DeepFrozen());
 const gtInt: GTapply = GTapply(FrontEndLazyGClass("Int"), DeepFrozen());
+const gtInt8: GTapply = GTapply(FrontEndLazyGClass("Int8"), DeepFrozen());
 const gtInt16: GTapply = GTapply(FrontEndLazyGClass("Int16"), DeepFrozen());
+const gtInt32: GTapply = GTapply(FrontEndLazyGClass("Int32"), DeepFrozen());
 const gtGCPointer: GTapply = GTapply(
   FrontEndLazyGClass("Runtime.GCPointer"),
   DeepFrozen(),
@@ -665,8 +684,13 @@ base class GTypedStmt{typ: GType} extends GStmt {
     args: Array<GInstr>,
     forceCanInstantiate: Bool = false,
     onStack: Bool = false,
+    landingPad: ?GBlockID = None(),
   }
-  | GWith{obj: GInstr, fieldAssignments: Array<(String, GInstr)>}
+  | GWith{
+    obj: GInstr,
+    fieldAssignments: Array<(String, GInstr)>,
+    landingPad: ?GBlockID = None(),
+  }
   | GZeroExtend{value: GInstr}
 }
 

@@ -835,11 +835,16 @@ fun layoutHashIncludesTaggedInt(): void {
     "MyTag",
   );
   ti1 = ReactiveLayout.TaggedIntInfo(1, 0, 1, 1, "x");
+  ti1Narrow = ReactiveLayout.TaggedIntInfo(1, 0, 1, 1, "x", 32, false);
   ti2 = ReactiveLayout.TaggedIntInfo(3, 1, 3, 7, "x");
   ti3 = ReactiveLayout.TaggedIntInfo(3, 2, 5, 7, "x");
   hNone = ReactiveEmit.computeLayoutHash(baseLayout, false);
   hSingle = ReactiveEmit.computeLayoutHash(
     baseLayout with {taggedInt => Some(ti1)},
+    false,
+  );
+  hSingleNarrow = ReactiveEmit.computeLayoutHash(
+    baseLayout with {taggedInt => Some(ti1Narrow)},
     false,
   );
   hMulti1 = ReactiveEmit.computeLayoutHash(
@@ -851,6 +856,11 @@ fun layoutHashIncludesTaggedInt(): void {
     false,
   );
   T.expectNe(hNone, hSingle, "taggedInt must affect layoutHash");
+  T.expectNe(
+    hSingle,
+    hSingleNarrow,
+    "fieldBits/canOverflow change must affect layoutHash",
+  );
   T.expectNe(hSingle, hMulti1, "shift/subtag change must affect layoutHash");
   T.expectNe(hMulti1, hMulti2, "subtag change must affect layoutHash");
 
@@ -864,8 +874,16 @@ fun layoutHashIncludesTaggedInt(): void {
     baseLayout with {taggedSubclasses => Array[sub2]},
     false,
   );
+  hAllTagged = ReactiveEmit.computeLayoutHash(
+    baseLayout with {
+      taggedSubclasses => Array[sub1],
+      allTaggedNoOverflow => true,
+    },
+    false,
+  );
   T.expectNe(hNone, hSub1, "taggedSubclasses must affect layoutHash");
   T.expectNe(hSub1, hSub2, "taggedSubclasses encoding change must affect hash");
+  T.expectNe(hSub1, hAllTagged, "allTaggedNoOverflow must affect layoutHash")
 }
 
 fun logMacroMetadata(): void {

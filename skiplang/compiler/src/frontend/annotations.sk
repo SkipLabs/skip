@@ -84,3 +84,60 @@ fun annotationsContainParam(
 fun annotationsContain(annotations: SSet, name: String, pos: Pos): Bool {
   annotationsContainHelper(annotations, name, pos).isSome()
 }
+
+fun hasTaggedIntAnnotation(annotations: SSet): Bool {
+  annotations.contains("@tagged_int") ||
+    annotations.any(a -> a.startsWith("@tagged_int(\""))
+}
+
+fun taggedIntAnnotationParam(annotations: SSet, pos: Pos): ?String {
+  annotationsContainParam(annotations, "@tagged_int", pos)
+}
+
+class TaggedIntFieldSpec(fieldBits: Int, inferredBits: Int, isUnsigned: Bool)
+
+fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
+  typeName match {
+  | "Int" -> Some(TaggedIntFieldSpec(64, 64, false))
+  | "UInt64" -> Some(TaggedIntFieldSpec(64, 64, true))
+  | "Int32" -> Some(TaggedIntFieldSpec(32, 32, false))
+  | "UInt32" -> Some(TaggedIntFieldSpec(32, 32, true))
+  | "Int16" -> Some(TaggedIntFieldSpec(16, 16, false))
+  | "UInt16" -> Some(TaggedIntFieldSpec(16, 16, true))
+  | "Int8" -> Some(TaggedIntFieldSpec(8, 8, false))
+  | "UInt8" -> Some(TaggedIntFieldSpec(8, 8, true))
+  | "Char" -> Some(TaggedIntFieldSpec(32, 21, true))
+  | "Bool" -> Some(TaggedIntFieldSpec(1, 1, true))
+  | _ -> None()
+  }
+}
+
+fun parseTaggedIntExplicitBits(annotations: SSet, pos: FileRange): ?Int {
+  open = "@tagged_int(\"";
+  matches = mutable Vector<String>[];
+  for (annotation in annotations) {
+    if (annotation == "@tagged_int" || annotation.startsWith(open)) {
+      matches.push(annotation)
+    }
+  };
+  if (matches.isEmpty()) return None();
+  if (matches.size() > 1) {
+    SkipError.error(pos, "Annotation @tagged_int specified multiple times")
+  };
+  ann = matches[0];
+  if (ann == "@tagged_int") return None();
+  if (!ann.endsWith("\")")) {
+    SkipError.error(pos, "Annotation @tagged_int missing closing parenthesis")
+  };
+  raw = ann.stripPrefix(open).stripSuffix("\")");
+  validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
+  parsed = if (validDigits) raw.toIntOption() else None();
+  parsed match {
+  | Some(n) if (n > 0) -> Some(n)
+  | _ ->
+    SkipError.error(
+      pos,
+      `@tagged_int bit width '${raw}' must be a positive integer`,
+    )
+  }
+}
