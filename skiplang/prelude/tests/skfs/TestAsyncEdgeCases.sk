@@ -673,4 +673,137 @@ fun testAsyncTransientRecomputeSuspension(): void {
   }
 }
 
+// F-05: MHandle (compareOnUpdate) recomputing invalidated keys during update()
+// must catch AsyncCallPending and batch all invalidated keys into a single
+// AsyncCallsCollected instead of aborting on the first key or leaking raw
+// AsyncCallPending outside runWithResult.
+@test
+fun testAsyncMHandleUpdateBatchesAllKeys(): void {
+  inDir = SK.DirName::create("/edge_f05_in/");
+  mDir = SK.DirName::create("/edge_f05_m/");
+  emptyCache = TestAsyncCache();
+
+  seedCache = emptyCache
+    .with(SK.CallId::create(DoubleAsyncFn(), SK.IID(1)), SK.AOk(SK.IntFile(2)))
+    .with(SK.CallId::create(DoubleAsyncFn(), SK.IID(2)), SK.AOk(SK.IntFile(4)));
+
+  _ = asyncTestWrite(seedCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1)), (SK.IID(2), SK.IntFile(2))],
+    );
+    mh = SK.MHandle::create(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      mDir,
+      (ctx, _self, k) ~> {
+        v = inp.get(ctx, k).value;
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+        | SK.AOk(f) -> Array[SK.IntFile::type(f)]
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    // Populate both keys in the MHandle cache.
+    T.expectEq(mh.get(context, SK.IID(1)).value, 2, "seed k1");
+    T.expectEq(mh.get(context, SK.IID(2)).value, 4, "seed k2");
+    context.update()
+  });
+
+  // Invalidate both keys directly via runLocked (outside runWithResult) so
+  // both batching and AsyncCallsCollected surfacing are tested.
+  collectedCount = 0;
+  try {
+    SK.runLocked(SK.Context::create{}, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(10)]);
+      inp.writeArray(context, SK.IID(2), Array[SK.IntFile(20)]);
+      context.update()
+    })
+  } catch {
+  | SK.AsyncCallsCollected(calls) ->
+    for (_ => arr in calls) !collectedCount = collectedCount + arr.size()
+  };
+  T.expectEq(
+    collectedCount,
+    2,
+    "MHandle.update must collect both invalidated keys in a single round",
+  )
+}
+
+// F-09: Multiple keys read from an LHandle whose compute issues asyncCall must
+// batch all keys in 1 replay round (2 total attempts), not N sequential rounds.
+@test
+fun testAsyncLHandleMultiKeyBatchesInOneRound(): void {
+  inDir = SK.DirName::create("/edge_f09_in/");
+  lazyDir = SK.DirName::create("/edge_f09_lazy/");
+  outDir = SK.DirName::create("/edge_f09_out/");
+  emptyCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(SK.IID::keyType, SK.IntFile::type, inDir, Array[]);
+    lh = SK.LHandle::create(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      lazyDir,
+      (ctx, _self, k) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> Array[SK.IntFile::type(f)]
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outDir,
+      (ctx, writer, k, _vs) ~> {
+        writer.set(k, lh.get(ctx, k))
+      },
+    )
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 6, "LHandle multi-key should converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(1)]);
+      inp.writeArray(context, SK.IID(2), Array[SK.IntFile(2)]);
+      inp.writeArray(context, SK.IID(3), Array[SK.IntFile(3)]);
+      inp.writeArray(context, SK.IID(4), Array[SK.IntFile(4)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_ => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+  T.expectEq(rounds, 2, "4 distinct LHandle keys must batch in 1 round (2 attempts)");
+  SK.withContext(context ~> {
+    out = SK.EHandle(SK.IID::keyType, SK.IntFile::type, outDir);
+    T.expectEq(out.unsafeGet(context, SK.IID(1)).value, 2, "k1");
+    T.expectEq(out.unsafeGet(context, SK.IID(4)).value, 8, "k4")
+  })
+}
+
 module end;

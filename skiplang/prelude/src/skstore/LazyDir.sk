@@ -1155,32 +1155,42 @@ class TLazyDir{
                 key,
               };
               context.enter(arrowKey, this.timeStack);
+              suspended = false;
               newResult = try {
                 this.doGet(context, key)
+              } catch {
+              | AsyncCallPending() ->
+                !suspended = true;
+                LAbsent()
+              | exn -> throw exn
               } finally {
                 // Keep arrowStack balanced when compute throws (doGet has
                 // already cached LAbsent, so the entry recomputes on demand).
                 context.leave(arrowKey)
               };
               !this = context.unsafeGetLazyDir(this.dirName).typed();
-              (effectiveOldValue, oldDigest, newResult) match {
-              | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
-                !equalFileArrays(old, new_)
-              | (_, Some(prevDigest), LDefined(new_, _)) ->
-                nextDigest = this.digests.maybeGet(key) match {
-                | Some(d) -> d
-                | None() ->
-                  d = canonicalBlake3(new_);
-                  !this.digests = this.digests.set(key, d);
-                  d
-                };
-                nextDigest != prevDigest
-              | (Some(LDefined _), _, LAbsent())
-              | (_, Some _, LAbsent())
-              | (_, _, LDefined _) ->
-                !this.digests = this.digests.remove(key);
-                true
-              | (_, None(), LAbsent()) -> false
+              if (suspended) {
+                false
+              } else {
+                (effectiveOldValue, oldDigest, newResult) match {
+                | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
+                  !equalFileArrays(old, new_)
+                | (_, Some(prevDigest), LDefined(new_, _)) ->
+                  nextDigest = this.digests.maybeGet(key) match {
+                  | Some(d) -> d
+                  | None() ->
+                    d = canonicalBlake3(new_);
+                    !this.digests = this.digests.set(key, d);
+                    d
+                  };
+                  nextDigest != prevDigest
+                | (Some(LDefined _), _, LAbsent())
+                | (_, Some _, LAbsent())
+                | (_, _, LDefined _) ->
+                  !this.digests = this.digests.remove(key);
+                  true
+                | (_, None(), LAbsent()) -> false
+                }
               }
             } else {
               true

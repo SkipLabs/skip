@@ -2987,10 +2987,15 @@ mutable class Context private {
       callId = call match {
       | PendingCall(cId, _, _) -> cId
       };
-      // Always record this output dir (and all transitive descendants) as
+      // Always record this output EagerDir (and all transitive descendants) as
       // pending, even when CallId was already recorded under another arrow, so
-      // downstream Handle.get() and eager cascades see it.
-      this.markPendingDir(arrow.childName);
+      // downstream reads and eager cascades see it. Skip marking LazyDir itself:
+      // lazy entries are computed per-key on demand and stay uncached when doGet
+      // suspends, so re-reading the same key re-suspends while distinct keys
+      // still batch their async calls in the same update round.
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName);
+      };
       // Record the call only if this CallId is new: a second mapper issuing the same call
       // still suspends, but adds no duplicate, so compute() runs once and the result is
       // shared. Suspension and deduplication are separate: we always throw, we don't always add.
@@ -3010,7 +3015,11 @@ mutable class Context private {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
-    this.currentArrow().each(arrow -> this.markPendingDir(arrow.childName))
+    this.currentArrow().each(arrow -> {
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName)
+      }
+    })
   }
 
   mutable fun markPendingDir(dirName: DirName): void {
