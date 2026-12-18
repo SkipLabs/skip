@@ -1227,6 +1227,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         try {
           this.store.read((ctx, h) -> handler(ctx, h, validated))
         } catch {
+        | err @ ServiceError _ -> Failure(err)
         | exn -> Failure(ServiceError::internal(exn.getMessage()))
         }
       }
@@ -1249,6 +1250,7 @@ mutable class ServiceRuntime<Handles: frozen>(
           try {
             this.store.read((ctx, h) -> handler(ctx, h, validated))
           } catch {
+          | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | MutationOp{handler} ->
@@ -1264,6 +1266,7 @@ mutable class ServiceRuntime<Handles: frozen>(
             Success(val)
           } catch {
           | AbortMutation(err) -> Failure(err)
+          | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | StreamOp _ ->

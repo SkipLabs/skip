@@ -935,4 +935,69 @@ fun testSkapiCliSlotAndStoreOpenErrorHandling(): void {
   T.expectTrue(oOpenExn.contains("boom during buildGraph"), oOpenExn)
 }
 
+@test
+fun testSkapiThrownServiceErrorPreservedAndRollsBackMutation(): void {
+  b = Skapi.ServiceBuilder::create("errtest", "1.0.0", "errtest", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/errtest/items/"),
+    )
+  );
+  _ = b
+    .query("throwNotFound", "throws 404", Array[], (_, _, _) ~> {
+      throw Skapi.ServiceError::notFound("missing entity")
+    })
+    .stream("throwBadStream", "throws 400", Array[], (_, _, _) ~> {
+      throw Skapi.ServiceError::badRequest("bad stream filter")
+    })
+    .mutation(
+      "writeAndThrow",
+      "writes then throws ServiceError::conflict",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (tx, items, p) ~> {
+        tx.set(items, SKStore.SID(p.getString("key")), SKStore.IntFile(42));
+        throw Skapi.ServiceError::conflict("rolled back via throw")
+      },
+    )
+    .query(
+      "hasKey",
+      "check whether key exists",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (ctx, items, p) ~>
+        Success(
+          JSON.Bool(
+            items.unsafeMaybeGet(ctx, SKStore.SID(p.getString("key"))).isSome(),
+          ),
+        )
+      ,
+    );
+  rt = b.build().open{};
+  try {
+    rq = rt.dispatchHttp("GET", "/query/throwNotFound");
+    T.expectEq(rq.status, 404);
+    T.expectTrue(rq.body.contains("missing entity"), rq.body);
+
+    rs = rt.dispatchHttp("GET", "/stream/throwBadStream");
+    T.expectEq(rs.status, 400);
+    T.expectTrue(rs.body.contains("bad stream filter"), rs.body);
+
+    rm = rt.dispatchHttp(
+      "POST",
+      "/mutation/writeAndThrow",
+      Map[],
+      `{"key":"k1"}`,
+    );
+    T.expectEq(rm.status, 409);
+    T.expectTrue(rm.body.contains("rolled back via throw"), rm.body);
+
+    // Partial write before throwing ServiceError must have rolled back.
+    rCheck = rt.dispatchHttp("GET", "/query/hasKey?key=k1");
+    T.expectEq(rCheck.status, 200);
+    T.expectEq(rCheck.body, "false")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
