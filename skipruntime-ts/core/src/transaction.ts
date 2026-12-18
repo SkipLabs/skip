@@ -118,6 +118,7 @@ export interface TransactionForkTarget {
   applyUpdateAll(
     collections: Record<string, Entry<Json, Json>[]>,
   ): Promise<Record<string, Entry<Json, Json>[]>>;
+  cancelPendingAsync?(reason: Error): void;
   abortFork(): void;
 }
 
@@ -385,6 +386,11 @@ export class TransactionImpl implements Transaction {
       this.#pendingClose = target;
     }
     this.#clearTimer();
+    const cancelReason = new SkipTransactionClosedError(
+      `Transaction '${this.id}' ${target === "expired" ? "expired" : "was aborted"} while async calls were pending.`,
+    );
+    this.#host.baseFork.cancelPendingAsync?.(cancelReason);
+    this.#host.workFork.cancelPendingAsync?.(cancelReason);
     return this.#opMutex.runExclusive(() => {
       if (this.#state !== "open") {
         return Promise.resolve();

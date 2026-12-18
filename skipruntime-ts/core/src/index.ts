@@ -1093,12 +1093,14 @@ export class ServiceInstanceImpl implements ServiceInstance {
     params: Json,
   ): Promise<void> {
     this.#refs.setFork(this.forkName);
-    return this.#refs.runAsync(() =>
-      this.#refs.binding.SkipRuntime_Runtime__createResource(
-        identifier,
-        resource,
-        this.#refs.json().exportJSON(params),
-      ),
+    return this.#refs.runAsync(
+      () =>
+        this.#refs.binding.SkipRuntime_Runtime__createResource(
+          identifier,
+          resource,
+          this.#refs.json().exportJSON(params),
+        ),
+      this.#serviceId,
     );
   }
 
@@ -1543,6 +1545,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
         }
         const normalized = await f.updateAll_(collections, undefined, true);
         return normalized ?? collections;
+      },
+      cancelPendingAsync: (reason: Error) => {
+        if (f.forkName !== null) {
+          this.#refs.cancelPendingAsyncWrites(f.forkName, reason);
+        }
       },
       abortFork: () => f.abortFork(),
     });

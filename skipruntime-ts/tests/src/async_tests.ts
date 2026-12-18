@@ -1270,6 +1270,85 @@ export function initAsyncTests(
     }
   });
 
+  it("testAsyncCloseCancelsInFlightInstantiateResource", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    class GatedResource implements Resource<Input_NN> {
+      instantiate(collections: Input_NN): EagerCollection<number, number> {
+        return collections.input.map(MapChainedGatedAsync);
+      }
+    }
+    const gatedResourceService = {
+      inputs: {
+        input: new InputDefinition<number, number>([[1, [0]]]),
+      },
+      resources: { gated: GatedResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input };
+      },
+    };
+    const reachedGate = createGate();
+    const service = await initService(gatedResourceService);
+    let closed = false;
+    let req: Promise<Entry<number, number>[]> | undefined;
+    try {
+      req = service.getAll("gated");
+      await waitForGate(reachedGate, req);
+      const settled = req.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      await service.close();
+      closed = true;
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /Service closed while async calls were pending/,
+        );
+      }
+    } finally {
+      releaseGate();
+      await req?.catch(() => {});
+      if (!closed) {
+        await service.close();
+      }
+    }
+  });
+
+  it("testAsyncTransactionAbortCancelsInFlightUpdate", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    const reachedGate = createGate();
+    const service = await initService(asyncConcurrentService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = await service.startTransaction();
+      txUpdate = tx.update("input", [[1, [0]]]);
+      await waitForGate(reachedGate, txUpdate);
+      const settled = txUpdate.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      // Must not deadlock on tx.#opMutex while tx.update() is awaiting GatedAsync.
+      await tx.abort();
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /was aborted while async calls were pending/,
+        );
+      }
+      expect(tx.state).toEqual("aborted");
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
+      await service.close();
+    }
+  });
+
   it("testAsyncLazyComputeDoesNotInheritWriteContext", async () => {
     asyncCallCounts.clear();
     const service = await initService(asyncLazyComputeService);
