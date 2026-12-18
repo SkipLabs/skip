@@ -1,6 +1,9 @@
 <div align="center">
   <img src="./docs/logo.svg" width="160" alt="skip" />
   <p align="center">
+    <a href="https://skiplabs.io/docs">Docs</a> <em>(unmaintained, may be stale)</em>
+  </p>
+  <p align="center">
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" />
     </a>
@@ -44,7 +47,7 @@ See the [getting started guide](https://skiplabs.io/docs/getting_started) to wal
 
 ### Documentation
 
-See our documentation [here](https://skiplabs.io/docs) for introductions to the core concepts, components, and features of the Skip framework, or dive into the [API docs](https://skiplabs.io/docs/api/core) for comprehensive explanations of our TypeScript interfaces and abstractions.
+See the legacy documentation [here](https://skiplabs.io/docs) _(unmaintained, may be stale)_ for introductions to the core concepts, components, and features of the Skip framework, or dive into the [API docs](https://skiplabs.io/docs/api/core) for explanations of the TypeScript interfaces and abstractions.
 
 ### Examples
 
