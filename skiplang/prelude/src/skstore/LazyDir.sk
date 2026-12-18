@@ -137,6 +137,15 @@ class TLazyDir{
     !this.data.isEmpty() || !this.overlayInvalidated.isEmpty()
   }
 
+  fun overlayModifiedKeys(): Array<Key> {
+    out = mutable Vector<Key>[];
+    for (k => _ in this.data) out.push(k);
+    for (k in this.overlayInvalidated) {
+      if (!this.data.containsKey(k)) out.push(k)
+    };
+    out.toArray()
+  }
+
   fun clearedCache(): this {
     this with {
       data => SortedMap[],

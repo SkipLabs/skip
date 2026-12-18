@@ -3116,6 +3116,24 @@ mutable class Context private {
     out.toArray()
   }
 
+  private readonly fun collectDirDepPathsRec(
+    dirId: DirId,
+    acc: SortedSet<Path>,
+  ): SortedSet<Path> {
+    out = acc;
+    for (p in this.deps.dirPaths(dirId)) {
+      !out = out.set(p)
+    };
+    this.overlay match {
+    | Some(ov) -> ov.base.collectDirDepPathsRec(dirId, out)
+    | None() -> out
+    }
+  }
+
+  readonly fun collectDirDepPaths(dirId: DirId): SortedSet<Path> {
+    this.collectDirDepPathsRec(dirId, SortedSet[])
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
@@ -4253,15 +4271,21 @@ mutable class Context private {
     this.flushDeps();
     anyChanged = false;
 
-    // 2. Attach overlay shells for any new directories/feeds created in `newBase`.
+    // 2. Attach overlay shells for any new directories/feeds created in `newBase`
+    //    (never resurrecting directories deleted in this overlay).
     for (newDir in newBase.dirs.values()) {
       dirName = newDir.getDirName();
-      if (this.dirs.maybeGet(dirName).isNone()) {
+      if (
+        this.dirs.maybeGet(dirName).isNone() &&
+        !this.hasDeletedDir(dirName) &&
+        oldBase.dirs.maybeGet(dirName).isNone()
+      ) {
         shell: Dir = newDir match {
         | ed @ EagerDir _ -> ed.asOverlayShell()
         | ld @ LazyDir _ -> ld.typed().asOverlayShell()
         };
         this.!dirs = this.dirs.set(this.tick, dirName, shell);
+        this.updateDirtyReaders(Path::dirTag(dirName));
         !anyChanged = true
       }
     };
@@ -4399,12 +4423,35 @@ mutable class Context private {
     };
 
     // 4. Soundness check: if `newBase` introduced any NEW arrow reading a key,
-    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`) of a
-    //    directory modified in this overlay, wake it in `this`.
+    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`/`dirTag`)
+    //    of a directory modified, locally replaced, or deleted in this overlay
+    //    (including `LazyDir` deltas), wake it in `this`.
     wakeIfUnmaterialized = (reader: ArrowKey) -> {
       if (!ov.materializedArrows.contains(reader)) {
         this.invalidateReader(reader);
         !anyChanged = true
+      }
+    };
+    wakeNewBaseDirReaders = (dirName: DirName) -> {
+      for (p in newBase.collectDirDepPaths(dirName.id)) {
+        for (reader in newBase.getDeps(p)) {
+          wakeIfUnmaterialized(reader)
+        };
+        for (filter in newBase.collectAllReadFilters(p)) {
+          for (reader in newBase.getDeps(filter.path(p))) {
+            wakeIfUnmaterialized(reader)
+          }
+        }
+      };
+      for (tagPath in Array[
+        Path::dirTag(dirName),
+        Path::filesTag(dirName),
+        Path::sizeTag(dirName),
+        Path::isEmptyTag(dirName),
+      ]) {
+        for (reader in newBase.getDeps(tagPath)) {
+          wakeIfUnmaterialized(reader)
+        }
       }
     };
     for (dir in this.dirs.values()) {
@@ -4431,7 +4478,35 @@ mutable class Context private {
             wakeIfUnmaterialized(reader)
           }
         }
+      | ed @ EagerDir _ if (
+        !ed.hasOverlayBase() &&
+        newBase.dirs.maybeGet(ed.getDirName()).isSome()
+      ) ->
+        wakeNewBaseDirReaders(ed.getDirName())
+      | ld @ LazyDir _ ->
+        tld = ld.typed();
+        dirName = ld.getDirName();
+        if (tld.hasOverlayBase() && tld.hasOverlayDelta()) {
+          for (k in tld.overlayModifiedKeys()) {
+            path = Path::create(dirName, k);
+            for (reader in newBase.getDeps(path)) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        } else if (
+          !tld.hasOverlayBase() &&
+          newBase.dirs.maybeGet(dirName).isSome()
+        ) {
+          wakeNewBaseDirReaders(dirName)
+        }
       | _ -> void
+      }
+    };
+    for (_ => delNames in this.deletedDirs) {
+      for (dirName in delNames) {
+        if (newBase.dirs.maybeGet(dirName).isSome()) {
+          wakeNewBaseDirReaders(dirName)
+        }
       }
     };
 

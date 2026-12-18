@@ -4725,4 +4725,113 @@ fun testOverlayContextInheritedReadFiltersPropagateAndSurviveSquash(): void {
   T.expectEq(out.unsafeGet(ov2, SKStore.IID(1)).value, 7)
 }
 
+@test
+fun testOverlayContextAdvanceBaseSoundnessLazyDirLocalDirAndDeletedDir(): void {
+  // 1) LazyDir delta soundness: new arrow in base reading a LazyDir key
+  //    whose dependency was modified in overlay must wake on advanceBase.
+  base = SKStore.Context::mcreate{};
+  cfg = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/ov_snd/cfg/"),
+    Array[(SKStore.IID(0), SKStore.StringFile("host"))],
+  );
+  lcfg = SKStore.LHandle::create(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    base,
+    SKStore.DirName::create("/ov_snd/lcfg/"),
+    (c, _, _) ~> Array[cfg.get(c, SKStore.IID(0))],
+  );
+  items = base.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_snd/items/"),
+    Array[(SKStore.SID("a"), SKStore.IntFile(1))],
+  );
+  out = items.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    base,
+    SKStore.DirName::create("/ov_snd/out/"),
+    (c, w, k, _) ~>
+      w.set(
+        k,
+        SKStore.StringFile(
+          `${lcfg.get(c, SKStore.SID("cfg")).value}:${k.value}`,
+        ),
+      )
+    ,
+  );
+  dropDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_snd/drop/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(9))],
+  );
+  dropCheck = items.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/ov_snd/drop_check/"),
+    (c, w, k, _) ~>
+      w.set(
+        k,
+        SKStore.IntFile(if (c.maybeGetDir(dropDir.dirName).isSome()) 1 else 0),
+      )
+    ,
+  );
+  // Also test local replacement of a base input dir (no overlayBase):
+  // new base readers of that dir's keys must wake on advanceBase.
+  replDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_snd/repl/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(9))],
+  );
+  replOut = items.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/ov_snd/repl_out/"),
+    (c, w, k, _) ~> w.set(k, replDir.get(c, SKStore.IID(1))),
+  );
+  base.update();
+  T.expectEq(out.unsafeGet(base, SKStore.SID("a")).value, "host:a");
+  T.expectEq(dropCheck.unsafeGet(base, SKStore.SID("a")).value, 1);
+  T.expectEq(replOut.unsafeGet(base, SKStore.SID("a")).value, 9);
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  cfg.writeArray(ov, SKStore.IID(0), Array[SKStore.StringFile("wasm")]);
+  ov.dropDir(dropDir.dirName);
+  ov.dropDir(replDir.dirName);
+  _ = ov.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    replDir.dirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(99))],
+  );
+  ov.update();
+  T.expectEq(out.unsafeGet(ov, SKStore.SID("a")).value, "wasm:a");
+  T.expectEq(dropCheck.unsafeGet(ov, SKStore.SID("a")).value, 0);
+  T.expectEq(replOut.unsafeGet(ov, SKStore.SID("a")).value, 99);
+  T.expectTrue(ov.unsafeMaybeGetDir(dropDir.dirName).isNone());
+  T.expectFalse(ov.unsafeGetEagerDir(replDir.dirName).hasOverlayBase());
+
+  // Base adds new item "b" (which reads lcfg["cfg"], checks dropDir, and reads replDir[1]!).
+  items.writeArray(base, SKStore.SID("b"), Array[SKStore.IntFile(2)]);
+  base.update();
+  T.expectEq(out.unsafeGet(base, SKStore.SID("b")).value, "host:b");
+  T.expectEq(dropCheck.unsafeGet(base, SKStore.SID("b")).value, 1);
+  T.expectEq(replOut.unsafeGet(base, SKStore.SID("b")).value, 9);
+
+  T.expectTrue(ov.advanceBase(base.clone()) is SKStore.AdvanceSynced());
+  ov.update();
+  // Soundness: "b" wakes and sees wasm + deleted dropDir + locally replaced replDir!
+  T.expectEq(out.unsafeGet(ov, SKStore.SID("b")).value, "wasm:b");
+  T.expectTrue(ov.unsafeMaybeGetDir(dropDir.dirName).isNone());
+  T.expectEq(dropCheck.unsafeGet(ov, SKStore.SID("b")).value, 0);
+  T.expectEq(replOut.unsafeGet(ov, SKStore.SID("b")).value, 99)
+}
+
 module end;
