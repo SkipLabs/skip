@@ -5959,4 +5959,103 @@ fun testOverlayReaderQueriesDelegation(): void {
   )
 }
 
+@test
+fun testOverlayLazyDirCompareOnUpdateEarlyCutoff(): void {
+  // 1) compareOnUpdate = true on an overlay TLazyDir must compare against the
+  //    effective (overlay or base) previous value and cut off downstream
+  //    propagation when the recomputed value is equal.
+  inDir = SKStore.DirName::create("/ov_cou/in/");
+  lazyDir = SKStore.DirName::create("/ov_cou/lazy/");
+  trigDir = SKStore.DirName::create("/ov_cou/trig/");
+  downDir = SKStore.DirName::create("/ov_cou/down/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(15))],
+  );
+  lHdl = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    lazyDir,
+    (c, _, k) ~> Array[SKStore.IntFile(inHdl.get(c, k).value % 10)],
+  );
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  downHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    downDir,
+    (c, w, k, _) ~> w.set(k, SKStore.IntFile(lHdl.get(c, k).value + 100)),
+  );
+  base.update();
+  T.expectEq(downHdl.unsafeGet(base, SKStore.IID(1)).value, 105);
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // Mutate in[1] from 15 to 25 (same % 10 == 5): early cutoff must keep
+  // downDir completely untouched (overlayDeltaSize == 0)!
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(25)]);
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(downDir).overlayDeltaSize(), 0);
+  T.expectEq(downHdl.unsafeGet(ov, SKStore.IID(1)).value, 105);
+
+  // Mutate in[1] from 25 to 26 (% 10 == 6): must propagate to downDir.
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(26)]);
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(downDir).overlayDeltaSize(), 1);
+  T.expectEq(downHdl.unsafeGet(ov, SKStore.IID(1)).value, 106);
+
+  // 2) DSTransientHashed TLazyDir purged in base also preserves digest cutoff
+  //    in overlay via maybeGetOverlayBaseDigest + overlay hasReaders.
+  b2 = SKStore.Context::mcreate{};
+  in2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_cou2/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(15))],
+  );
+  l2 = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    b2,
+    SKStore.DirName::create("/ov_cou2/lazy/"),
+    (c, _, k) ~> Array[SKStore.IntFile(in2.get(c, k).value % 10)],
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  trig2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_cou2/trig/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  down2 = trig2.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    b2,
+    SKStore.DirName::create("/ov_cou2/down/"),
+    (c, w, k, _) ~> w.set(k, SKStore.IntFile(l2.get(c, k).value + 100)),
+  );
+  b2.update();
+  T.expectEq(down2.unsafeGet(b2, SKStore.IID(1)).value, 105);
+
+  ov2 = SKStore.Context::createOverlay(b2.clone());
+  in2.writeArray(ov2, SKStore.IID(1), Array[SKStore.IntFile(35)]);
+  ov2.update();
+  T.expectEq(ov2.unsafeGetEagerDir(down2.dirName).overlayDeltaSize(), 0);
+  T.expectEq(down2.unsafeGet(ov2, SKStore.IID(1)).value, 105);
+
+  in2.writeArray(ov2, SKStore.IID(1), Array[SKStore.IntFile(37)]);
+  ov2.update();
+  T.expectEq(down2.unsafeGet(ov2, SKStore.IID(1)).value, 107)
+}
+
 module end;
