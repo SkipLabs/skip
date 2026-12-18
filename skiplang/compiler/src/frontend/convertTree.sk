@@ -394,7 +394,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     typeSpecifier = (initializer as ParseTree.TypeInitializerTree _).typeSpecifier;
     SkipAst.DType(
       SkipAst.Type_def{
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, TypeDefTarget()),
         visibility => this.convertVisibility(modifiers),
         name => this.convertGlobalName(name),
         tparams => this.convertTypeParameters(typeParameters),
@@ -896,7 +896,10 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Expr_ {
     args = (params as ParseTree.PositionalArgumentsTree _).arguments.getList();
     SkipAst.ForEachFunctionMacro(
-      this.createName(args[0], this.convertAnnotation(args[0]).fromSome()),
+      this.createName(
+        args[0],
+        this.convertAnnotation(args[0]).fromSome().toString(),
+      ),
       this.convertName(args[1]),
       if (args.size() == 3) {
         Some(this.convertName(args[2]))
@@ -1913,7 +1916,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       (
         par_name,
         SkipAst.Parameter{
-          annotations => this.convertAnnotations(modifiers),
+          annotations => this.convertAnnotations(modifiers, ParamTarget()),
           visibility => this.convertVisibility(modifiers),
           anonymous => false,
           name => par_name,
@@ -1961,7 +1964,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       | _ -> (false, this.convertName(name))
       };
       SkipAst.Parameter{
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, ParamTarget()),
         visibility => this.convertVisibility(modifiers),
         anonymous,
         name => par_name,
@@ -2079,7 +2082,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Definition {
     SkipAst.DFun(
       SkipAst.Fun_def{
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, FunTarget()),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         async_ => this.convertModifier(modifiers, TokenKind.ASYNC()),
         untracked_ => this.convertModifier(modifiers, TokenKind.UNTRACKED()),
@@ -2103,7 +2106,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Definition {
     SkipAst.DConst(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, ConstTarget()),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => None(),
         deferred_ => this.convertModifier(modifiers, TokenKind.DEFERRED()),
@@ -2269,7 +2272,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
         },
         chi_name => className,
         chi_params => this.convertClassParamsOpt(className, constructor),
-        chi_annotations => this.convertAnnotations(annotations),
+        chi_annotations => this.convertAnnotations(annotations, ClassTarget()),
       }
     | _ -> invariant_violation("expected child: " + this.treeToString(tree))
     }
@@ -2312,40 +2315,92 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     )
   }
 
-  fun convertAnnotation(tree: ParseTree): ?String {
+  fun convertAnnotation(tree: ParseTree): ?Annotation {
     tree match {
     | ParseTree.AnnotationTree{name, arguments} ->
-      invariant(
-        name.matchTreeKind(TokenKind.NONTYPE_IDENTIFIER()),
-        "Unexpected annotation name",
-      );
-      nameString = "@" + name.getToken().value;
-      argString = arguments match {
-      | ParseTree.EmptyTree _ -> ""
-      | ParseTree.PositionalArgumentsTree{arguments => args} ->
-        argList = args.getList();
-        invariant(
-          argList.size() == 1,
-          "Expected single argument to annotation",
-        );
-        arg = argList.first();
-        invariant(
-          arg.matchTreeKind(TokenKind.STRING_LITERAL()),
-          "Expected string literal argument to annotation",
-        );
-        token = arg.getToken();
-        "(\"" + token.stringLiteralValue() + "\")"
-      | _ -> invariant_violation("Unexpected annotation arguments tree")
+      if (!name.matchTreeKind(TokenKind.NONTYPE_IDENTIFIER())) {
+        return None()
       };
-      Some(nameString + argString)
+      args = arguments match {
+      | ParseTree.EmptyTree _ -> Array[]
+      | ParseTree.PositionalArgumentsTree{arguments => args} ->
+        args.getList().map(this.convertAnnotationArg).filterNone()
+      | _ -> Array[]
+      };
+      Some(Annotation("@" + name.getToken().value, args))
     | _ -> None()
     }
   }
 
-  fun convertAnnotations(modifiers: ParseTree): SSet {
-    SSet::createFromItems(
-      modifiers.getList().map(this.convertAnnotation).filterNone(),
-    )
+  // Convert a literal annotation argument; returns None() on syntax-error
+  // recovery trees rather than crashing. Normalizes `-0.0` to `0.0` so
+  // equality, hashing, and `toString()` stay consistent.
+  fun convertAnnotationArg(tree: ParseTree): ?AnnotationArg {
+    tree match {
+    | ParseTree.UnaryExpressionTree{
+      operand,
+    } if (operand is ParseTree.TokenTree _) ->
+      token = operand.getToken();
+      if (operand.matchTreeKind(TokenKind.FLOAT_LITERAL())) {
+        v = -token.value.toFloat();
+        Some(FloatArg(if (v == 0.0) 0.0 else v))
+      } else if (operand.matchTreeKind(TokenKind.INTEGER_LITERAL())) {
+        Some(
+          IntArg(
+            if (token.isIntMinToken()) Int::min else -token.intLiteralValue(),
+          ),
+        )
+      } else {
+        None()
+      }
+    | ParseTree.TokenTree _ ->
+      this.convertLiteral(tree.getToken()) match {
+      | SkipAst.StringLiteral(value) -> Some(StringArg(value))
+      | SkipAst.IntLiteral(value) -> Some(IntArg(value))
+      | SkipAst.FloatLiteral(value) ->
+        Some(FloatArg(if (value == 0.0) 0.0 else value))
+      | SkipAst.BoolLiteral(value) -> Some(BoolArg(value))
+      | _ -> None()
+      }
+    | _ -> None()
+    }
+  }
+
+  // Converts the annotations of a definition, reporting at each annotation
+  // the problems annotationErrors finds and the repetition of an annotation
+  // that is not repeatable. Only the first occurrence of such an annotation
+  // is kept.
+  fun convertAnnotations(
+    modifiers: ParseTree,
+    target: AnnotationTarget,
+  ): Annotations {
+    annotations = mutable Vector<Annotation>[];
+    seen = mutable Set<String>[];
+    for (tree in modifiers.getList()) {
+      this.convertAnnotation(tree) match {
+      | None() -> void
+      | Some(annotation) ->
+        range = this.convertRange(tree.range);
+        for (error in annotationErrors(annotation, target)) {
+          SkipError.error(range, error)
+        };
+        name = annotation.name;
+        repeatable = compilerAnnotationSpec(name) match {
+        | Some(spec) -> spec.repeatable
+        | None() -> true
+        };
+        if (!repeatable && seen.contains(name)) {
+          SkipError.error(
+            range,
+            `Annotation ${name} is specified more than once`,
+          )
+        } else {
+          seen.insert(name);
+          annotations.push(annotation)
+        }
+      }
+    };
+    Annotations::create(annotations.toArray())
   }
 
   fun convertTypeConstraint(constraint: ParseTree): ?SkipAst.Type_ {
@@ -2401,7 +2456,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     value: ParseTree,
   ): SkipAst.Class_field {
     typeDef: SkipAst.Type_def<SkipAst.Cla_tyd> = SkipAst.Type_def{
-      annotations => SSet[],
+      annotations => Annotations(),
       visibility => this.convertVisibility(modifiers),
       name => this.convertName(name),
       tparams => this.convertTypeParameters(typeParameters),
@@ -2440,7 +2495,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Class_field {
     SkipAst.Class_const(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, ConstTarget()),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => this.convertModifier(
           modifiers,
@@ -2513,7 +2568,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       SkipAst.Method_def{
         range => range,
         visibility => this.convertVisibility(modifiers),
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, MethodTarget()),
         macro_ => this.convertModifier(modifiers, TokenKind.MACRO()),
         async_ => this.convertModifier(modifiers, TokenKind.ASYNC()),
         static_ => this.convertModifier(modifiers, TokenKind.STATIC()),
@@ -2667,7 +2722,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
             .filterNone(),
         ),
         private_ => this.convertModifier(modifiers, TokenKind.PRIVATE()),
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, ClassTarget()),
         // all members
         fields => members,
       },
@@ -2736,7 +2791,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
             .filterNone(),
         ),
         private_ => this.convertModifier(modifiers, TokenKind.PRIVATE()),
-        annotations => this.convertAnnotations(modifiers),
+        annotations => this.convertAnnotations(modifiers, ClassTarget()),
         // all members
         fields => members,
       },

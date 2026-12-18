@@ -652,8 +652,8 @@ EOF
   test ! -f "$out"
 }
 
-run_abi_neg empty_mode '@export("f") @ffi_mode("") fun f(): Int { 0 }' 'requires parameters'
-run_abi_neg bad_mode '@export("f") @ffi_mode("bogus") fun f(): Int { 0 }' 'Invalid @ffi_mode'
+run_abi_neg empty_mode '@export("f") @ffi_mode("") fun f(): Int { 0 }' 'Argument 1 of @ffi_mode must be'
+run_abi_neg bad_mode '@export("f") @ffi_mode("bogus") fun f(): Int { 0 }' 'Argument 1 of @ffi_mode must be'
 run_abi_neg orphan_mode '@ffi_mode("sync") fun f(): Int { 0 }' 'requires an FFI annotation'
 run_abi_neg export_native '@export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'cannot be used on native function'
 run_abi_neg import_non_native '@cpp_extern("f") @no_alloc fun f(): Int { 0 }' 'can only be used on a native function'
@@ -894,7 +894,7 @@ if "$SKC" --sysroot "$SYSROOT" --plan "$TMP/abi_cg/bad_plan.toml" --state-db "$T
   echo "FAIL: expected bad_abi.sk under --state-db to fail" >&2
   exit 1
 fi
-grep -F -q "Invalid @ffi_mode" "$TMP/abi_cg/bad.err"
+grep -F -q "Argument 1 of @ffi_mode must be" "$TMP/abi_cg/bad.err"
 test ! -f "$TMP/abi_cg/bad_bin"
 test ! -f "$TMP/abi_cg/bad.manifest"
 test "$(cat "$TMP/abi_cg/keep.json")" = '{"keep":1}'

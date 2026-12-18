@@ -50,7 +50,7 @@ base class Definition {
 }
 
 class Const_def{
-  annotations: SSet,
+  annotations: Annotations,
   native_: ?FileRange,
   overridable_: ?FileRange,
   deferred_: ?FileRange,
@@ -66,7 +66,7 @@ class Type_def<Tbody>{
   tparams: Array<Type_parameter>,
   body: Tbody,
   source: ?Name,
-  annotations: SSet,
+  annotations: Annotations,
 }
 
 base class Cla_tyd {
@@ -98,7 +98,7 @@ class Class_def{
   types: UMap<Cla_type_def>,
   methods: UMap<Method_def>,
   private_: ?FileRange,
-  annotations: SSet,
+  annotations: Annotations,
   fields: Array<Class_field>,
 } {
   // A class is chilled only if it never has mutable instances
@@ -160,59 +160,11 @@ class Child{
   chi_extension: ?FileRange,
   chi_name: Name,
   chi_params: ?Class_params,
-  chi_annotations: SSet,
-}
-
-// The annotations the compiler itself defines and reads. User-defined
-// annotations (enumerated with #forEachFunction, e.g. sktest's @test) stay
-// allowed; we only reject an unrecognized name that looks like a typo of a
-// compiler-known one (e.g. @debbug for @debug) — see #1345.
-fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
-  known = Array[
-    "@alloc",
-    "@allow_tracked_call",
-    "@always_inline",
-    "@bind",
-    "@cpp_extern",
-    "@cpp_export",
-    "@cpp_runtime",
-    "@cpp_virtual",
-    "@debug",
-    "@disasm",
-    "@export",
-    "@ffi_mode",
-    "@gc",
-    "@intrinsic",
-    "@may_alloc",
-    "@no_alloc",
-    "@no_gc",
-    "@no_inline",
-    "@no_throw",
-    "@synonym",
-    "@tagged_int",
-    "@wasm_export",
-    "@wasm_import",
-  ].map(name -> (name, name)).collect(Map);
-  for (annotation in annotations) {
-    base = if (annotation.contains("(")) {
-      annotation.splitLast("(").i0
-    } else {
-      annotation
-    };
-    if (!known.containsKey(base)) {
-      typos = SkipDidYouMean.findTypos(known, base);
-      if (!typos.isEmpty()) {
-        SkipError.error(
-          pos,
-          `Unknown annotation ${base}${SkipDidYouMean.formatTypos(typos)}`,
-        )
-      }
-    }
-  }
+  chi_annotations: Annotations,
 }
 
 base class Callable_def{
-  annotations: SSet,
+  annotations: Annotations,
   async_: ?FileRange,
   name: Name,
   native_: ?FileRange,
@@ -234,34 +186,18 @@ base class Callable_def{
   }
 
   /* True when this definition is lowered through a native annotation
-   * (@cpp_extern/@cpp_runtime/@intrinsic) rather than declared `native` — a
-   * body on such a definition is only a fallback that the native backend
-   * replaces. */
+   * (@cpp_extern/@cpp_runtime/@wasm_import/@intrinsic) rather than declared
+   * `native` — a body on such a definition is only a fallback that the native
+   * backend replaces. */
   fun isLoweredNatively(): Bool {
-    annotationsContainParam(
-      this.annotations,
-      "@cpp_extern",
-      this.name.i0,
-    ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@wasm_import",
-        this.name.i0,
-      ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@cpp_runtime",
-        this.name.i0,
-      ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@intrinsic",
-        this.name.i0,
-      ).isSome()
+    this.annotations.contains("@cpp_extern") ||
+      this.annotations.contains("@wasm_import") ||
+      this.annotations.contains("@cpp_runtime") ||
+      this.annotations.contains("@intrinsic")
   }
 
   /* True when the contract annotations are read: declared `native`, or
-   * lowered through @cpp_extern/@cpp_runtime/@intrinsic. */
+   * lowered through @cpp_extern/@cpp_runtime/@wasm_import/@intrinsic. */
   fun isNativeKind(): Bool {
     this.native_.isSome() || this.isLoweredNatively()
   }
@@ -278,21 +214,9 @@ base class Callable_def{
       )
     };
     hasCppExtern =
-      annotationsContainParam(
-        this.annotations,
-        "@cpp_extern",
-        this.name.i0,
-      ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@cpp_runtime",
-        this.name.i0,
-      ).isSome();
-    hasWasmImport = annotationsContainParam(
-      this.annotations,
-      "@wasm_import",
-      this.name.i0,
-    ).isSome();
+      this.annotations.contains("@cpp_extern") ||
+      this.annotations.contains("@cpp_runtime");
+    hasWasmImport = this.annotations.contains("@wasm_import");
     if (hasCppExtern || hasWasmImport) {
       annLabel = if (hasCppExtern && hasWasmImport) {
         "@cpp_extern/@cpp_runtime/@wasm_import"
@@ -323,22 +247,11 @@ base class Callable_def{
     annotations = this.annotations;
     pos = this.name.i0;
     what = this.what();
-    noAlloc = annotationsContain(annotations, "@no_alloc", pos);
-    mayAlloc = annotationsContain(annotations, "@may_alloc", pos);
-    allocParams = getAnnotationParams(annotations, "@alloc", pos);
-    for (param in allocParams) {
-      if (!(param == "none" || param == "bounded" || param == "unbounded")) {
-        SkipError.error(
-          pos,
-          `@alloc parameter must be "none", "bounded", or "unbounded", not "${param}"`,
-        )
-      }
-    };
-    decls =
-      (if (noAlloc) 1 else 0) +
-      (if (mayAlloc) 1 else 0) +
-      allocParams.size();
-    if (annotationsContainParam(annotations, "@intrinsic", pos).isSome()) {
+    noAlloc = annotations.contains("@no_alloc");
+    mayAlloc = annotations.contains("@may_alloc");
+    allocCount = annotations.getAll("@alloc").size();
+    decls = (if (noAlloc) 1 else 0) + (if (mayAlloc) 1 else 0) + allocCount;
+    if (annotations.contains("@intrinsic")) {
       if (decls != 0) {
         SkipError.error(
           pos,
@@ -346,16 +259,16 @@ base class Callable_def{
         )
       }
     } else if (
-      annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
-      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome() ||
-      annotationsContainParam(annotations, "@wasm_import", pos).isSome()
+      annotations.contains("@cpp_extern") ||
+      annotations.contains("@cpp_runtime") ||
+      annotations.contains("@wasm_import")
     ) {
       if (noAlloc && mayAlloc) {
         SkipError.error(
           pos,
           `Native ${what} cannot declare both @no_alloc and @may_alloc`,
         )
-      } else if ((noAlloc || mayAlloc) && !allocParams.isEmpty()) {
+      } else if ((noAlloc || mayAlloc) && allocCount > 0) {
         SkipError.error(
           pos,
           `Native ${what} cannot combine @no_alloc/@may_alloc with @alloc(...)`,
@@ -364,11 +277,6 @@ base class Callable_def{
         SkipError.error(
           pos,
           `Native ${what} must declare its allocation contract: @no_alloc, @may_alloc, or @alloc("none"|"bounded"|"unbounded")`,
-        )
-      } else if (decls > 1) {
-        SkipError.error(
-          pos,
-          `Native ${what} must declare exactly one allocation contract, found ${decls}`,
         )
       }
     }
@@ -384,10 +292,10 @@ base class Callable_def{
     if (this.hasBody() && !this.isNativeKind()) {
       for (annotation in this.annotations) {
         if (
-          annotation == "@no_alloc" ||
-          annotation == "@may_alloc" ||
-          annotation.startsWith(`@alloc("`) ||
-          annotation == "@no_throw"
+          annotation.name == "@no_alloc" ||
+          annotation.name == "@may_alloc" ||
+          annotation.name == "@alloc" ||
+          annotation.name == "@no_throw"
         ) {
           SkipError.error(
             this.name.i0,
@@ -402,7 +310,6 @@ base class Callable_def{
   fun checkAnnotations(): void {
     this.checkAllocContract();
     this.checkNoDeadContract();
-    checkAnnotationNames(this.annotations, this.name.i0);
   }
 }
 
@@ -499,7 +406,7 @@ type Type_parameter = (Variance, String, Name, ?Array<Type_>);
 type When_type_clause = (Type_, Array<Type_>);
 
 class Parameter{
-  annotations: SSet,
+  annotations: Annotations,
   visibility: (FileRange, Visibility),
   deferred_: ?FileRange,
   mutable_: ?FileRange,
