@@ -1601,10 +1601,15 @@ mutable class ContextGraph private {
     inputs: readonly Map<String, mutable TxContext ~> void> = Map[],
     workers: Int = 0,
     pruneOmitted: ?Bool = None(),
+    maxCasRetries: Int = 8,
   }: ContextGraphRunResult {
     invariant(
       workers >= 0,
       `ContextGraph.run workers must be >= 0 (got ${workers})`,
+    );
+    invariant(
+      maxCasRetries >= 0,
+      `ContextGraph.run maxCasRetries must be >= 0 (got ${maxCasRetries})`,
     );
     requested = targets.default(this.stageOrder.toArray());
     for (t in requested) {
@@ -1624,48 +1629,41 @@ mutable class ContextGraph private {
 
     // 1. Pin a single global `Contexts` root for the entire run so the System
     //    Context and every stage snapshot are read consistently and stay pinned
-    //    across `parallelMapRun` until after the CAS commit in Step 4. On a
-    //    concurrent persistent commit conflict, re-pin the latest root and
-    //    retry up to `kMaxCasAttempts` times before failing.
-    if (!this.durability.isPersistent()) {
-      return this.runWithPinnedContexts(
-        None(),
-        requested,
-        inputs,
-        workers,
-        effectivePrune,
-      ).fromSome("In-memory ContextGraph run cannot conflict")
-    };
-    maxAttempts = 16;
-    for (_attempt in Range(0, maxAttempts)) {
-      pinnedContexts: ?Contexts = if (gHasContext()) {
+    //    across `parallelMapRun` until after the CAS commit in Step 4. Retry on
+    //    concurrent persistent CAS contention up to `maxCasRetries` times so
+    //    simultaneous multi-binary reloads/runs converge cleanly.
+    attempt = 0;
+    loop {
+      pinnedContexts: ?Contexts = if (
+        this.durability.isPersistent() &&
+        gHasContext()
+      ) {
         Some(gUnsafeContextsGet())
       } else {
         None()
       };
       resOpt = try {
-        r = this.runWithPinnedContexts(
+        this.runWithPinnedContexts(
           pinnedContexts,
           requested,
           inputs,
           workers,
           effectivePrune,
-        );
-        pinnedContexts.each(c -> gUnsafeFree(c));
-        r
-      } catch {
-      | exn ->
-        pinnedContexts.each(c -> gUnsafeFree(c));
-        throw exn
+        )
+      } finally {
+        pinnedContexts.each(c -> gUnsafeFree(c))
       };
       resOpt match {
       | Some(res) -> return res
-      | None() -> void
+      | None() ->
+        if (attempt >= maxCasRetries) {
+          throw GraphConcurrentCommit()
+        };
+        !attempt = attempt + 1;
+        backoffMs = min(16, 1.shl(min(4, attempt - 1)));
+        Time.sleep_ms(backoffMs)
       }
-    };
-    invariant_violation(
-      `ContextGraph concurrent commit conflict persisted after ${maxAttempts} attempts`,
-    )
+    }
   }
 
   private mutable fun runWithPinnedContexts(
@@ -2363,7 +2361,9 @@ mutable class ContextGraph private {
           Array[this.slotPrefix],
           sysEntries,
         );
-        if (!committed) return None()
+        if (!committed) {
+          return None()
+        }
       }
     } else {
       for ((id, ctx) in dirtyCommits) {
@@ -2482,6 +2482,1454 @@ mutable class ContextGraph private {
     this.reconciledInSession.clear();
     this.!forcedRebases = SortedSet[];
     this.!pendingRemovals = SortedSet[]
+  }
+
+  // Computes the directed dependency adjacency maps (`stage -> upstreams` and
+  // `stage -> downstreams`) across all registered stages using `resolvedSpecs`.
+  private readonly fun buildDependencyMaps(
+    resolvedSpecs: readonly Map<String, StageSpec>,
+  ): (Map<String, SortedSet<String>>, Map<String, SortedSet<String>>) {
+    ups = mutable Map<String, SortedSet<String>>[];
+    downs = mutable Map<String, SortedSet<String>>[];
+    for (id in this.stageOrder) {
+      ups.set(id, SortedSet[]);
+      downs.set(id, SortedSet[])
+    };
+    for (id in this.stageOrder) {
+      spec = resolvedSpecs[id];
+      u = ups[id];
+      for (dep in spec.deps) {
+        upId = dep.upstream();
+        if (this.stages.containsKey(upId)) {
+          !u = u.set(upId);
+          downs.set(upId, downs[upId].set(id))
+        }
+      };
+      spec.clonePolicy.each(cp -> {
+        if (this.stages.containsKey(cp.sourceStage)) {
+          !u = u.set(cp.sourceStage);
+          downs.set(cp.sourceStage, downs[cp.sourceStage].set(id))
+        }
+      });
+      ups.set(id, u)
+    };
+    (ups.chill(), downs.chill())
+  }
+
+  // Resolves current `PeerCloneGroup` specs against `sysCtx` without mutating
+  // `sysCtx`. Used by `fork` and `commitFork`.
+  private readonly fun resolveSpecsReadOnly(
+    sysOpt: ?Context,
+  ): Map<String, StageSpec> {
+    stagesDir = sysStagesHandle();
+    out = mutable Map<String, StageSpec>[];
+    for (id in this.stageOrder) {
+      rawSpec = this.stages[id];
+      resolved = sysOpt.flatMap(sysCtx ->
+        stagesDir.unsafeMaybeGet(sysCtx, SID(id))
+      ) match {
+      | Some(ps) if (rawSpec.peerGroup.isSome() && ps.clonePolicy.isSome()) ->
+        rawSpec with {clonePolicy => ps.clonePolicy}
+      | _ -> rawSpec
+      };
+      out.set(id, resolved)
+    };
+    out.chill()
+  }
+
+  // Forks a path-convex group of stages `stages` (or all registered stages when
+  // `stages` is `None()`) into an isolated `ContextGraphFork` with zero-copy
+  // snapshot isolation. Incoming boundary edges (`x ∉ S -> b ∈ S`) are pinned
+  // read-only to the parent's snapshot at fork time; downstream stages outside
+  // `S` are untouched until `merge()`.
+  mutable fun fork{
+    stages: ?Array<String> = None(),
+    expandConvex: Bool = false,
+  }: mutable ContextGraphFork {
+    requested = stages.default(this.stageOrder.toArray());
+    invariant(
+      !requested.isEmpty(),
+      "ContextGraph.fork requires at least one stage",
+    );
+    for (id in requested) {
+      invariant(
+        this.stages.containsKey(id),
+        `Unknown ContextGraph stage '${id}' in fork()`,
+      )
+    };
+
+    pinnedContexts: ?Contexts = if (
+      this.durability.isPersistent() &&
+      gHasContext()
+    ) {
+      Some(gUnsafeContextsGet())
+    } else {
+      None()
+    };
+    try {
+      // Ownership of `pinnedContexts` transfers into the returned
+      // `ContextGraphFork` so all borrowed persistent `Context` snapshots stay
+      // pinned across concurrent commits until `discard()` or `merge()`.
+      this.forkWithPinnedContexts(pinnedContexts, requested, expandConvex)
+    } catch {
+    | exn ->
+      pinnedContexts.each(c -> gUnsafeFree(c));
+      throw exn
+    }
+  }
+
+  private mutable fun forkWithPinnedContexts(
+    pinnedContexts: ?Contexts,
+    requested: Array<String>,
+    expandConvex: Bool,
+  ): mutable ContextGraphFork {
+    sysOpt = if (this.durability.isPersistent()) {
+      pinnedContexts.flatMap(c -> c.maybeGetSystem(this.slotPrefix))
+    } else {
+      this.localSysCtx
+    };
+    resolvedSpecs = this.resolveSpecsReadOnly(sysOpt);
+    (ups, downs) = this.buildDependencyMaps(resolvedSpecs);
+
+    selected = SortedSet<String>[];
+    for (id in requested) {
+      !selected = selected.set(id)
+    };
+
+    // Compute ConvexHull(selected) = Ancestors(selected) ∩ Descendants(selected).
+    anc = selected;
+    stack = mutable Vector<String>[];
+    for (id in selected) stack.push(id);
+    while (!stack.isEmpty()) {
+      cur = stack.pop();
+      for (u in ups[cur]) {
+        if (!anc.contains(u)) {
+          !anc = anc.set(u);
+          stack.push(u)
+        }
+      }
+    };
+    desc = selected;
+    for (id in selected) stack.push(id);
+    while (!stack.isEmpty()) {
+      cur = stack.pop();
+      for (d in downs[cur]) {
+        if (!desc.contains(d)) {
+          !desc = desc.set(d);
+          stack.push(d)
+        }
+      }
+    };
+    hull = SortedSet<String>[];
+    missing = mutable Vector<String>[];
+    for (id in anc) {
+      if (desc.contains(id)) {
+        !hull = hull.set(id);
+        if (!selected.contains(id)) {
+          missing.push(id)
+        }
+      }
+    };
+    if (!missing.isEmpty()) {
+      if (expandConvex) {
+        !selected = hull
+      } else {
+        missingStr = missing.toArray().join(", ");
+        invariant_violation(
+          `ContextGraph.fork stage subset is not path-convex (missing intermediate stage(s): ${missingStr}; pass expandConvex => true to include them)`,
+        )
+      }
+    };
+
+    // Order selected stages topologically using Kahn's algorithm within `S`.
+    inDeg = mutable Map<String, Int>[];
+    internalDowns = mutable Map<String, mutable Vector<String>>[];
+    boundarySet = SortedSet<String>[];
+    for (id in this.stageOrder) {
+      if (selected.contains(id)) {
+        inDeg.set(id, 0);
+        internalDowns.set(id, mutable Vector[])
+      }
+    };
+    for (id in this.stageOrder) {
+      if (selected.contains(id)) {
+        deg = 0;
+        for (u in ups[id]) {
+          if (selected.contains(u)) {
+            !deg = deg + 1;
+            internalDowns[u].push(id)
+          } else {
+            !boundarySet = boundarySet.set(u)
+          }
+        };
+        // Also capture any external persisted ClonePolicy source outside `this.stages`.
+        resolvedSpecs[id].clonePolicy.each(cp -> {
+          if (!selected.contains(cp.sourceStage)) {
+            !boundarySet = boundarySet.set(cp.sourceStage)
+          }
+        });
+        inDeg.set(id, deg)
+      }
+    };
+    topoOrder = mutable Vector<String>[];
+    ready = mutable Vector<String>[];
+    for (id in this.stageOrder) {
+      if (selected.contains(id) && inDeg[id] == 0) {
+        ready.push(id)
+      }
+    };
+    while (!ready.isEmpty()) {
+      cur = ready.pop();
+      topoOrder.push(cur);
+      for (child in internalDowns[cur]) {
+        d = inDeg[child] - 1;
+        inDeg.set(child, d);
+        if (d == 0) ready.push(child)
+      }
+    };
+    invariant(
+      topoOrder.size() == selected.size(),
+      "ContextGraph.fork detected a cycle among selected stages",
+    );
+
+    loadSnap = (stageId: String) -> {
+      snapOpt = if (this.durability.isPersistent()) {
+        pinnedContexts.flatMap(c -> c.maybeGetNamed(this.slotName(stageId)))
+      } else {
+        this.localStages.maybeGet(stageId)
+      };
+      snapOpt.fromSome(
+        `ContextGraph.fork stage '${stageId}' has not been run yet`,
+      )
+    };
+
+    stateDir = sysStateHandle();
+    loadMeta = (stageId: String) ->
+      sysOpt.flatMap(sysCtx -> stateDir.unsafeMaybeGet(sysCtx, SID(stageId)));
+
+    baseSnaps = mutable Map<String, Context>[];
+    baseTicks = mutable Map<String, Tick>[];
+    baseCommitIds = mutable Map<String, Int>[];
+    baseLineageGens = mutable Map<String, Int>[];
+    baseEditCounts = mutable Map<String, Int>[];
+    baseMetas = mutable Map<String, ForkMetaBaseline>[];
+    forkSpecs = mutable Map<String, StageSpec>[];
+    for (id in topoOrder) {
+      snap = loadSnap(id);
+      stOpt = loadMeta(id);
+      baseSnaps.set(id, snap);
+      baseTicks.set(id, snap.getTick());
+      baseCommitIds.set(id, stOpt.map(s -> s.commitId).default(0));
+      baseLineageGens.set(id, stOpt.map(s -> s.lineageGen).default(0));
+      baseEditCounts.set(id, stOpt.map(s -> s.editCount).default(0));
+      baseMetas.set(id, snap.forkMetaBaseline());
+      forkSpecs.set(id, resolvedSpecs[id])
+    };
+
+    boundarySnaps = mutable Map<String, Context>[];
+    boundaryTicks = mutable Map<String, Tick>[];
+    boundaryCommitIds = mutable Map<String, Int>[];
+    boundaryLineageGens = mutable Map<String, Int>[];
+    boundaryEditCounts = mutable Map<String, Int>[];
+    for (x in boundarySet) {
+      snap = loadSnap(x);
+      stOpt = loadMeta(x);
+      boundarySnaps.set(x, snap);
+      boundaryTicks.set(x, snap.getTick());
+      boundaryCommitIds.set(x, stOpt.map(s -> s.commitId).default(0));
+      boundaryLineageGens.set(x, stOpt.map(s -> s.lineageGen).default(0));
+      boundaryEditCounts.set(x, stOpt.map(s -> s.editCount).default(0))
+    };
+
+    ContextGraphFork::createInternal(
+      this,
+      topoOrder.toArray(),
+      selected,
+      forkSpecs.chill(),
+      baseSnaps.chill(),
+      baseTicks.chill(),
+      baseCommitIds.chill(),
+      baseLineageGens.chill(),
+      baseEditCounts.chill(),
+      baseMetas.chill(),
+      boundarySnaps.chill(),
+      boundaryTicks.chill(),
+      boundaryCommitIds.chill(),
+      boundaryLineageGens.chill(),
+      boundaryEditCounts.chill(),
+      this.durability.defaultMemoryStrategy(),
+      pinnedContexts,
+    )
+  }
+
+  // Runs `f` on an ephemeral `ContextGraphFork`, automatically discarding on
+  // exception and merging atomically on normal return. Retries up to
+  // `maxRetries` times on persistent CAS contention (`GraphConcurrentCommit`).
+  mutable fun runForked<T>{
+    f: mutable ContextGraphFork -> T,
+    stages: ?Array<String> = None(),
+    expandConvex: Bool = false,
+    synchronizer: GraphForkSynchronizer = DefaultGraphForkSynchronizer(),
+    propagateDownstream: Bool = false,
+    workers: Int = 0,
+    maxRetries: Int = 4,
+  }: Result<(T, GraphMergeResult), .Exception> {
+    invariant(
+      maxRetries >= 0,
+      `ContextGraph.runForked maxRetries must be >= 0 (got ${maxRetries})`,
+    );
+    attempt = 0;
+    loop {
+      fk = this.fork{stages, expandConvex};
+      (fromCallback, outcome): (
+        Bool,
+        Result<(T, GraphMergeResult), .Exception>,
+      ) = try {
+        cbRes: Result<T, .Exception> = try {
+          Success(f(fk))
+        } catch {
+        | exn -> Failure(exn)
+        };
+        cbRes match {
+        | Failure(exn) -> (true, Failure(exn))
+        | Success(value) ->
+          if (!fk.isOpen()) {
+            (
+              false,
+              Success(
+                (
+                  value,
+                  GraphMergeResult{
+                    mergedStages => Map[],
+                    downstreamRun => None(),
+                  },
+                ),
+              ),
+            )
+          } else {
+            (
+              false,
+              fk
+                .merge{synchronizer, propagateDownstream, workers}
+                .map(mergeRes -> (value, mergeRes)),
+            )
+          }
+        }
+      } catch {
+      | exn -> (false, Failure(exn))
+      } finally {
+        if (fk.isOpen()) fk.discard()
+      };
+      outcome match {
+      | Success(ok) -> return Success(ok)
+      | Failure(
+        GraphConcurrentCommit _,
+      ) if (!fromCallback && attempt < maxRetries) ->
+        !attempt = attempt + 1;
+        backoffMs = min(16, 1.shl(min(4, attempt - 1)));
+        Time.sleep_ms(backoffMs)
+      | Failure(exn) -> return Failure(exn)
+      }
+    }
+  }
+
+  // Internal atomic commit path called by `ContextGraphFork::merge`.
+  mutable fun commitForkAtomic(
+    fork: mutable ContextGraphFork,
+    synchronizer: GraphForkSynchronizer,
+  ): Result<(Map<String, StageRunStats>, Array<String>), .Exception> {
+    pinnedContexts: ?Contexts = if (
+      this.durability.isPersistent() &&
+      gHasContext()
+    ) {
+      Some(gUnsafeContextsGet())
+    } else {
+      None()
+    };
+    try {
+      this.commitForkWithPinnedContexts(pinnedContexts, fork, synchronizer)
+    } finally {
+      pinnedContexts.each(c -> gUnsafeFree(c))
+    }
+  }
+
+  // Propagates a committed fork merge to downstream stages outside `forkStageSet`.
+  mutable fun propagateForkDownstream(
+    mergedIds: Array<String>,
+    forkStageSet: SortedSet<String>,
+    workers: Int,
+  ): ?ContextGraphRunResult {
+    if (mergedIds.isEmpty()) return None();
+    sysOpt = if (this.durability.isPersistent()) {
+      withSystemContext(this.slotPrefix, s -> s)
+    } else {
+      this.localSysCtx
+    };
+    resolvedSpecs = this.resolveSpecsReadOnly(sysOpt);
+    (_, downs) = this.buildDependencyMaps(resolvedSpecs);
+    visited = SortedSet<String>[];
+    stack = mutable Vector<String>[];
+    for (id in mergedIds) {
+      for (d in downs[id]) {
+        if (!forkStageSet.contains(d) && !visited.contains(d)) {
+          !visited = visited.set(d);
+          stack.push(d)
+        }
+      }
+    };
+    while (!stack.isEmpty()) {
+      cur = stack.pop();
+      for (d in downs[cur]) {
+        if (!forkStageSet.contains(d) && !visited.contains(d)) {
+          !visited = visited.set(d);
+          stack.push(d)
+        }
+      }
+    };
+    if (visited.isEmpty()) {
+      None()
+    } else {
+      targets = mutable Vector<String>[];
+      for (id in this.stageOrder) {
+        if (visited.contains(id)) targets.push(id)
+      };
+      Some(
+        this.run{
+          targets => Some(targets.toArray()),
+          workers,
+          pruneOmitted => Some(false),
+        },
+      )
+    }
+  }
+
+  private mutable fun commitForkWithPinnedContexts(
+    pinnedContexts: ?Contexts,
+    fork: mutable ContextGraphFork,
+    synchronizer: GraphForkSynchronizer,
+  ): Result<(Map<String, StageRunStats>, Array<String>), .Exception> {
+    memStrategy = this.durability.defaultMemoryStrategy();
+    committedSysOpt = if (this.durability.isPersistent()) {
+      pinnedContexts.flatMap(c -> c.maybeGetSystem(this.slotPrefix))
+    } else {
+      this.localSysCtx
+    };
+    sysCtx = committedSysOpt match {
+    | Some(prevSys) -> prevSys.mclone()
+    | None() -> Context::mcreate{memoryStrategy => memStrategy}
+    };
+    ensureSystemGraph(sysCtx);
+    stagesDir = sysStagesHandle();
+    stateDir = sysStateHandle();
+    seqDir = sysSeqHandle();
+
+    baseSeq = max(
+      this.localSeqFloor,
+      seqDir
+        .unsafeMaybeGet(sysCtx, UnitID::singleton)
+        .map(f -> max(1, f.value))
+        .default(1),
+    );
+    nextSeq = baseSeq;
+
+    loadParentSnap = (stageId: String) -> {
+      snapOpt = if (this.durability.isPersistent()) {
+        pinnedContexts.flatMap(c -> c.maybeGetNamed(this.slotName(stageId)))
+      } else {
+        this.localStages.maybeGet(stageId)
+      };
+      snapOpt
+    };
+
+    // 1. Inspect current parent snapshots for boundary stages `BoundaryIn(S)`.
+    mergedSnaps = mutable Map<String, Context>[];
+    mergedLineageGens = mutable Map<String, Int>[];
+    mergedEditCounts = mutable Map<String, Int>[];
+    boundaryDiverged = SortedSet<String>[];
+    for (x in fork.boundaryStageIds()) {
+      parentOpt = loadParentSnap(x);
+      parentSnap = parentOpt match {
+      | Some(c) -> c
+      | None() ->
+        return Failure(
+          GraphForkConflict(x, `Boundary stage '${x}' was removed from parent`),
+        )
+      };
+      stOpt = stateDir.unsafeMaybeGet(sysCtx, SID(x));
+      curCommitId = stOpt.map(s -> s.commitId).default(0);
+      curLineageGen = stOpt.map(s -> s.lineageGen).default(0);
+      curEditCount = stOpt.map(s -> s.editCount).default(0);
+      mergedSnaps.set(x, parentSnap);
+      mergedLineageGens.set(x, curLineageGen);
+      mergedEditCounts.set(x, curEditCount);
+      if (
+        parentSnap.getTick() != fork.boundaryTick(x) ||
+        curCommitId != fork.boundaryCommitId(x) ||
+        curLineageGen != fork.boundaryLineageGen(x)
+      ) {
+        !boundaryDiverged = boundaryDiverged.set(x)
+      }
+    };
+
+    // 2. Walk `S` in topological order, merging each stage onto parent.
+    dirtyCommits = mutable Vector<(String, Context, SysStageStateFile)>[];
+    mergedStats = mutable Map<String, StageRunStats>[];
+    stageChangedDuringMerge = SortedSet<String>[];
+    stageDivergedDuringMerge = SortedSet<String>[];
+    stageResyncedDuringMerge = SortedSet<String>[];
+
+    for (id in fork.stageIds()) {
+      if (!this.stages.containsKey(id)) {
+        return Failure(
+          GraphForkConflict(id, `Stage '${id}' was removed from parent`),
+        )
+      };
+      parentSnap = loadParentSnap(id) match {
+      | Some(c) -> c
+      | None() ->
+        return Failure(
+          GraphForkConflict(
+            id,
+            `Stage '${id}' has no committed parent snapshot`,
+          ),
+        )
+      };
+      stOpt = stateDir.unsafeMaybeGet(sysCtx, SID(id));
+      curCommitId = stOpt.map(s -> s.commitId).default(0);
+      curLineageGen = stOpt.map(s -> s.lineageGen).default(0);
+      curEditCount = stOpt.map(s -> s.editCount).default(0);
+      curRebaseCounter = stOpt.map(s -> s.rebaseCounter).default(0);
+
+      spec = fork.stageSpec(id);
+      // Reject if parent topology (deps or clonePolicy) changed since fork.
+      stagesDir.unsafeMaybeGet(sysCtx, SID(id)) match {
+      | Some(
+        ps,
+      ) if (ps.deps != spec.deps || ps.clonePolicy != spec.clonePolicy) ->
+        return Failure(
+          GraphForkConflict(
+            id,
+            `Stage '${id}' topology changed on parent since fork creation`,
+          ),
+        )
+      | _ -> void
+      };
+
+      parentChanged =
+        parentSnap.getTick() != fork.baseTick(id) ||
+        curCommitId != fork.baseCommitId(id) ||
+        curLineageGen != fork.baseLineageGen(id);
+      forkChanged = fork.isStageMutated(id);
+
+      // If parent changed the stage's lineage (e.g. via forceRebase or
+      // recreate), ticks between fork and parent are no longer comparable.
+      if (forkChanged && curLineageGen != fork.baseLineageGen(id)) {
+        return Failure(
+          GraphForkConflict(
+            id,
+            `Stage '${id}' lineage changed on parent since fork creation`,
+          ),
+        )
+      };
+      upMap = mutable Map<String, Context>[];
+      upGens = mutable Map<String, Int>[];
+      parentUpstreamDiverged = false;
+      upstreamsChanged = false;
+      checkUpstream = (u: String) -> {
+        if (!mergedSnaps.containsKey(u)) return void;
+        upMap.set(u, mergedSnaps[u]);
+        upGens.set(u, mergedLineageGens.maybeGet(u).default(0));
+        if (
+          boundaryDiverged.contains(u) ||
+          stageDivergedDuringMerge.contains(u)
+        ) {
+          !parentUpstreamDiverged = true;
+          !upstreamsChanged = true
+        } else if (
+          stageResyncedDuringMerge.contains(u) ||
+          (stageChangedDuringMerge.contains(u) &&
+            (parentChanged || fork.stageRunSeq(u) > fork.stageRunSeq(id)))
+        ) {
+          !upstreamsChanged = true
+        }
+      };
+      for (dep in spec.deps) checkUpstream(dep.upstream());
+      spec.clonePolicy.each(cp -> checkUpstream(cp.sourceStage));
+
+      if (parentChanged || parentUpstreamDiverged) {
+        !stageDivergedDuringMerge = stageDivergedDuringMerge.set(id)
+      };
+
+      if (!forkChanged && !upstreamsChanged) {
+        mergedSnaps.set(id, parentSnap);
+        mergedLineageGens.set(id, curLineageGen);
+        mergedEditCounts.set(id, curEditCount);
+        mergedStats.set(
+          id,
+          StageRunStats{
+            stageId => id,
+            executed => false,
+            cloned => false,
+            rebased => false,
+            tick => parentSnap.getTick(),
+          },
+        )
+      } else {
+        syncIn = GraphStageSyncInput{
+          stageId => id,
+          spec,
+          baseSnap => fork.baseSnap(id),
+          baseTick => fork.baseTick(id),
+          baseMeta => fork.baseMeta(id),
+          parentSnap,
+          forkSnap => fork.workingSnap(id),
+          forkChanged,
+          parentChanged,
+          parentUpstreamDiverged,
+          upstreamsChanged,
+          mergedUpstreams => upMap.chill(),
+          upstreamLineageGens => upGens.chill(),
+        };
+        syncRes = try {
+          synchronizer.syncStage(syncIn)
+        } catch {
+        | exn -> Failure(exn)
+        };
+        syncRes match {
+        | Failure(exn) -> return Failure(exn)
+        | Success((mergedCtx, didModifyParent)) ->
+          if (didModifyParent) {
+            commitId = nextSeq;
+            !nextSeq = nextSeq + 1;
+            nextEditCount = curEditCount + 1;
+            curDepGens = buildDepGensFromMap(spec.deps, upGens.chill());
+            srcEditCount = spec.clonePolicy.maybe(0, cp ->
+              mergedEditCounts.maybeGet(cp.sourceStage).default(0)
+            );
+            srcLineageGen = spec.clonePolicy.maybe(0, cp ->
+              mergedLineageGens.maybeGet(cp.sourceStage).default(0)
+            );
+            nextState = SysStageStateFile(
+              spec.deps,
+              curDepGens,
+              curLineageGen,
+              curRebaseCounter,
+              mergedCtx.getTick(),
+              commitId,
+              spec.clonePolicy,
+              nextEditCount,
+              srcEditCount,
+              srcLineageGen,
+            );
+            dirtyCommits.push((id, mergedCtx, nextState));
+            mergedSnaps.set(id, mergedCtx);
+            mergedLineageGens.set(id, curLineageGen);
+            mergedEditCounts.set(id, nextEditCount);
+            !stageChangedDuringMerge = stageChangedDuringMerge.set(id);
+            if (upstreamsChanged) {
+              !stageResyncedDuringMerge = stageResyncedDuringMerge.set(id)
+            };
+            mergedStats.set(
+              id,
+              StageRunStats{
+                stageId => id,
+                executed => true,
+                cloned => false,
+                rebased => parentChanged || parentUpstreamDiverged,
+                tick => mergedCtx.getTick(),
+              },
+            )
+          } else {
+            mergedSnaps.set(id, parentSnap);
+            mergedLineageGens.set(id, curLineageGen);
+            mergedEditCounts.set(id, curEditCount);
+            mergedStats.set(
+              id,
+              StageRunStats{
+                stageId => id,
+                executed => false,
+                cloned => false,
+                rebased => false,
+                tick => parentSnap.getTick(),
+              },
+            )
+          }
+        }
+      }
+    };
+
+    // 3. Atomic commit of all merged stages + System Context.
+    if (!dirtyCommits.isEmpty()) {
+      for ((id, _, nextState) in dirtyCommits) {
+        stateDir.writeArray(sysCtx, SID(id), Array[nextState])
+      };
+      seqDir.writeArray(sysCtx, UnitID::singleton, Array[IntFile(nextSeq)]);
+      if (sysCtx.hasPendingUpdates()) {
+        sysCtx.update()
+      };
+      if (this.durability.isPersistent()) {
+        namedEntries = dirtyCommits
+          .map(t -> (this.slotName(t.i0), t.i1))
+          .toArray();
+        sysEntries = Array[(this.slotPrefix, sysCtx.clone())];
+        checkedSlots = mutable Vector<String>[];
+        for (id in fork.stageIds()) checkedSlots.push(this.slotName(id));
+        for (x in fork.boundaryStageIds()) checkedSlots.push(this.slotName(x));
+        committed = registerNamedContextsChecked(
+          pinnedContexts,
+          checkedSlots.toArray(),
+          namedEntries,
+          this.sync,
+          Array[],
+          Array[this.slotPrefix],
+          sysEntries,
+        );
+        if (!committed) {
+          return Failure(GraphConcurrentCommit())
+        }
+      } else {
+        for ((id, ctx, _) in dirtyCommits) {
+          this.localStages.set(id, ctx)
+        };
+        this.!localSysCtx = Some(sysCtx.clone())
+      };
+      for ((id, ctx, nextState) in dirtyCommits) {
+        spec = fork.stageSpec(id);
+        this.reconciledInSession.set(
+          id,
+          (
+            spec.builder,
+            spec.deps,
+            spec.clonePolicy.isSome(),
+            nextState.commitId,
+            ctx.getTick(),
+          ),
+        )
+      }
+    };
+
+    mergedIds = dirtyCommits.map(t -> t.i0).toArray();
+    Success((mergedStats.chill(), mergedIds))
+  }
+}
+
+/*****************************************************************************/
+/* Context Group Forking: ContextGraphFork & GraphForkSynchronizer            */
+/*****************************************************************************/
+
+class GraphForkConflict(stageId: String, reason: String) extends .Exception {
+  fun getMessage(): String {
+    `Graph fork conflict on stage '${this.stageId}': ${this.reason}`
+  }
+}
+
+class GraphStageConflict(
+  stageId: String,
+  dirName: DirName,
+  key: Key,
+) extends .Exception {
+  fun getMessage(): String {
+    `Graph fork conflict on stage '${this.stageId}' dir ${this.dirName} key ${
+      this.key
+    }`
+  }
+}
+
+class GraphConcurrentCommit() extends .Exception {
+  fun getMessage(): String {
+    "ContextGraph fork merge lost atomic CAS to a concurrent commit"
+  }
+}
+
+class GraphMergeResult{
+  mergedStages: Map<String, StageRunStats>,
+  downstreamRun: ?ContextGraphRunResult,
+  downstreamError: ?.Exception = None(),
+}
+
+class GraphStageSyncInput{
+  stageId: String,
+  spec: StageSpec,
+  baseSnap: Context,
+  baseTick: Tick,
+  baseMeta: ForkMetaBaseline,
+  parentSnap: Context,
+  forkSnap: Context,
+  forkChanged: Bool,
+  parentChanged: Bool,
+  parentUpstreamDiverged: Bool,
+  upstreamsChanged: Bool,
+  mergedUpstreams: Map<String, Context>,
+  upstreamLineageGens: Map<String, Int>,
+}
+
+open base class GraphForkSynchronizer {
+  // Merges one stage `input.stageId` in topological order onto
+  // `input.parentSnap`. Returns `(mergedContext, didModifyParent)`.
+  fun syncStage(
+    input: GraphStageSyncInput,
+  ): Result<(Context, Bool), .Exception>;
+}
+
+private fun syncStageMountsAndOverlay(
+  stageId: String,
+  ctx: Context,
+  spec: StageSpec,
+  mergedUpstreams: readonly Map<String, Context>,
+  upstreamLineageGens: readonly Map<String, Int>,
+): Result<(Context, Bool), .Exception> {
+  mctx = ctx.mclone();
+  mountDirty = false;
+  spec.clonePolicy match {
+  | Some(cp) if (cp.overlay) ->
+    baseSnap = mergedUpstreams[cp.sourceStage];
+    baseGen = upstreamLineageGens.maybeGet(cp.sourceStage).default(0);
+    if (!mctx.isOverlay()) {
+      return Failure(
+        GraphForkConflict(
+          stageId,
+          "overlay stage context is not an overlay; reseed required",
+        ),
+      )
+    };
+    mctx.advanceBase(baseSnap, baseGen) match {
+    | AdvanceNoop() -> void
+    | AdvanceSynced() ->
+      if (mctx.getProfile() != spec.profile) {
+        mctx.setProfile(spec.profile)
+      };
+      !mountDirty = true
+    | AdvanceNeedsReseed() ->
+      return Failure(GraphForkConflict(stageId, "overlay reseed required"))
+    }
+  | _ -> void
+  };
+  for (dep in spec.deps) {
+    if (syncOrRebindDep(mctx, dep, mergedUpstreams, false)) {
+      !mountDirty = true
+    }
+  };
+  if (mountDirty) {
+    mctx.update();
+    spec.postUpdate.each(fn -> fn(mctx));
+    Success((mctx.clone(), true))
+  } else {
+    Success((ctx, false))
+  }
+}
+
+// Strict synchronizer: accepts only non-divergent merges and rejects any
+// concurrent parent change on `S` or its incoming boundary `BoundaryIn(S)`.
+class StrictGraphForkSynchronizer() extends GraphForkSynchronizer {
+  fun syncStage(
+    input: GraphStageSyncInput,
+  ): Result<(Context, Bool), .Exception> {
+    if (input.parentChanged) {
+      return Failure(
+        GraphForkConflict(
+          input.stageId,
+          "parent stage advanced since fork creation",
+        ),
+      )
+    };
+    if (input.parentUpstreamDiverged) {
+      return Failure(
+        GraphForkConflict(
+          input.stageId,
+          "upstream stage advanced on parent since fork creation",
+        ),
+      )
+    };
+    if (!input.upstreamsChanged) {
+      return Success((input.forkSnap, input.forkChanged))
+    };
+    // Partial fork run: upstream inside `S` mutated after this stage last ran,
+    // with zero parent divergence — sync mounts directly onto `forkSnap`.
+    syncStageMountsAndOverlay(
+      input.stageId,
+      input.forkSnap,
+      input.spec,
+      input.mergedUpstreams,
+      input.upstreamLineageGens,
+    ).map(pair -> (pair.i0, input.forkChanged || pair.i1))
+  }
+}
+
+// Default 3-way topological synchronizer for ContextGraph forks:
+// - Fast path when neither `parent` nor upstreams diverged: zero replay.
+// - Otherwise replays the fork's own input-dir writes onto `parentSnap` via
+//   `DefaultForkSynchronizer(conflictPolicy)` (key-level 3-way merge), then
+//   re-syncs mounts / overlay base against the merged upstream snapshots and
+//   runs `update()` + `postUpdate`.
+class DefaultGraphForkSynchronizer(
+  conflictPolicy: ForkConflictPolicy = FCPReject(),
+) extends GraphForkSynchronizer {
+  fun syncStage(
+    input: GraphStageSyncInput,
+  ): Result<(Context, Bool), .Exception> {
+    if (!input.parentChanged && !input.upstreamsChanged) {
+      return Success((input.forkSnap, input.forkChanged))
+    };
+
+    // Fast path for partial fork run (no parent divergence on this stage or its
+    // upstreams): just sync mounts onto `forkSnap` without replaying inputs.
+    if (!input.parentChanged && !input.parentUpstreamDiverged) {
+      return syncStageMountsAndOverlay(
+        input.stageId,
+        input.forkSnap,
+        input.spec,
+        input.mergedUpstreams,
+        input.upstreamLineageGens,
+      ).map(pair -> (pair.i0, input.forkChanged || pair.i1))
+    };
+
+    // Step 1: replay fork's own input-dir writes (after `baseTick`) onto
+    // `parentSnap` using key-level 3-way merge.
+    (replayedCtx, forkApplied) = if (!input.forkChanged) {
+      (input.parentSnap, false)
+    } else {
+      stageFork = Fork(
+        input.forkSnap,
+        input.baseTick,
+        input.baseTick,
+        None(),
+        Queue[],
+        Some(input.baseMeta),
+      );
+      DefaultForkSynchronizer(this.conflictPolicy).sync(
+        input.parentSnap,
+        stageFork,
+      ) match {
+      | Failure(ForkConflict(dirName, key)) ->
+        return Failure(GraphStageConflict(input.stageId, dirName, key))
+      | Failure(exn) -> return Failure(exn)
+      | Success(ctx) -> (ctx, ctx.getTick() != input.parentSnap.getTick())
+      }
+    };
+
+    // Step 2: if any upstream (boundary or merged internal stage) changed,
+    // advance overlay base / re-sync mounts against `mergedUpstreams`.
+    if (!input.upstreamsChanged) {
+      if (forkApplied) {
+        input.spec.postUpdate match {
+        | Some(fn) ->
+          mctx = replayedCtx.mclone();
+          fn(mctx);
+          return Success((mctx.clone(), true))
+        | None() -> void
+        }
+      };
+      return Success((replayedCtx, forkApplied))
+    };
+
+    syncStageMountsAndOverlay(
+      input.stageId,
+      replayedCtx,
+      input.spec,
+      input.mergedUpstreams,
+      input.upstreamLineageGens,
+    ).map(pair -> {
+      (syncedCtx, mountDirty) = pair;
+      if (forkApplied && !mountDirty) {
+        input.spec.postUpdate match {
+        | Some(fn) ->
+          mctx = syncedCtx.mclone();
+          fn(mctx);
+          (mctx.clone(), true)
+        | None() -> (syncedCtx, true)
+        }
+      } else {
+        (syncedCtx, forkApplied || mountDirty)
+      }
+    })
+  }
+}
+
+private base class GraphForkState {
+  children =
+  | GraphForkOpen()
+  | GraphForkMerged()
+  | GraphForkDiscarded()
+}
+
+// Isolated transactional fork over a path-convex group of stages `S` inside a
+// `ContextGraph`. Internal edges `A -> B` (`A, B ∈ S`) run against forked
+// snapshots; incoming boundary edges `X -> B` (`X ∉ S`) read pinned parent
+// snapshots zero-copy; downstream stages `Y ∉ S` remain untouched until merge.
+mutable class ContextGraphFork private {
+  private parent: mutable ContextGraph,
+  private orderedStages: Array<String>,
+  private stageSet: SortedSet<String>,
+  private specs: Map<String, StageSpec>,
+  private baseSnaps: mutable Map<String, Context>,
+  private baseTicks: Map<String, Tick>,
+  private baseCommitIds: Map<String, Int>,
+  private baseLineageGens: Map<String, Int>,
+  private baseEditCounts: Map<String, Int>,
+  private baseMetas: Map<String, ForkMetaBaseline>,
+  private boundarySnaps: mutable Map<String, Context>,
+  private boundaryTicks: Map<String, Tick>,
+  private boundaryCommitIds: Map<String, Int>,
+  private boundaryLineageGens: Map<String, Int>,
+  private boundaryEditCounts: Map<String, Int>,
+  private workingSnaps: mutable Map<String, Context>,
+  private workingLineageGens: mutable Map<String, Int>,
+  private workingEditCounts: mutable Map<String, Int>,
+  private workingCommitIds: mutable Map<String, Int>,
+  private stageRunSeqs: mutable Map<String, Int>,
+  private mutable runSeqCounter: Int,
+  private mutable mutatedStages: SortedSet<String>,
+  private mutable nextLocalSeq: Int,
+  private memoryStrategy: MemoryStrategy,
+  private mutable pinnedBaseContexts: ?Contexts,
+  private mutable state: GraphForkState,
+} {
+  static fun createInternal(
+    parent: mutable ContextGraph,
+    orderedStages: Array<String>,
+    stageSet: SortedSet<String>,
+    specs: Map<String, StageSpec>,
+    baseSnaps: Map<String, Context>,
+    baseTicks: Map<String, Tick>,
+    baseCommitIds: Map<String, Int>,
+    baseLineageGens: Map<String, Int>,
+    baseEditCounts: Map<String, Int>,
+    baseMetas: Map<String, ForkMetaBaseline>,
+    boundarySnaps: Map<String, Context>,
+    boundaryTicks: Map<String, Tick>,
+    boundaryCommitIds: Map<String, Int>,
+    boundaryLineageGens: Map<String, Int>,
+    boundaryEditCounts: Map<String, Int>,
+    memoryStrategy: MemoryStrategy,
+    pinnedBaseContexts: ?Contexts,
+  ): mutable this {
+    workingSnaps = mutable Map<String, Context>[];
+    workingLineageGens = mutable Map<String, Int>[];
+    workingEditCounts = mutable Map<String, Int>[];
+    workingCommitIds = mutable Map<String, Int>[];
+    stageRunSeqs = mutable Map<String, Int>[];
+    maxCommitId = 1;
+    for (id in orderedStages) {
+      workingSnaps.set(id, baseSnaps[id]);
+      workingLineageGens.set(id, baseLineageGens[id]);
+      workingEditCounts.set(id, baseEditCounts[id]);
+      cid = baseCommitIds[id];
+      workingCommitIds.set(id, cid);
+      stageRunSeqs.set(id, 0);
+      if (cid >= maxCommitId) !maxCommitId = cid + 1
+    };
+    mutable static{
+      parent,
+      orderedStages,
+      stageSet,
+      specs,
+      baseSnaps => baseSnaps.clone(),
+      baseTicks,
+      baseCommitIds,
+      baseLineageGens,
+      baseEditCounts,
+      baseMetas,
+      boundarySnaps => boundarySnaps.clone(),
+      boundaryTicks,
+      boundaryCommitIds,
+      boundaryLineageGens,
+      boundaryEditCounts,
+      workingSnaps,
+      workingLineageGens,
+      workingEditCounts,
+      workingCommitIds,
+      stageRunSeqs,
+      runSeqCounter => 0,
+      mutatedStages => SortedSet[],
+      nextLocalSeq => maxCommitId,
+      memoryStrategy,
+      pinnedBaseContexts,
+      state => GraphForkOpen(),
+    }
+  }
+
+  private readonly fun requireOpen(op: String): void {
+    this.state match {
+    | GraphForkOpen() -> void
+    | GraphForkMerged() ->
+      invariant_violation(`ContextGraphFork.${op} called after merge()`)
+    | GraphForkDiscarded() ->
+      invariant_violation(`ContextGraphFork.${op} called after discard()`)
+    }
+  }
+
+  readonly fun isOpen(): Bool {
+    this.state is GraphForkOpen()
+  }
+
+  readonly fun containsStage(id: String): Bool {
+    this.stageSet.contains(id)
+  }
+
+  readonly fun stageIds(): Array<String> {
+    this.orderedStages
+  }
+
+  readonly fun boundaryStageIds(): Array<String> {
+    this.boundarySnaps.keys().collect(Array)
+  }
+
+  readonly fun mutatedStageIds(): Array<String> {
+    this.mutatedStages.toArray()
+  }
+
+  readonly fun isStageMutated(id: String): Bool {
+    this.mutatedStages.contains(id)
+  }
+
+  readonly fun stageRunSeq(id: String): Int {
+    this.stageRunSeqs.maybeGet(id).default(0)
+  }
+
+  readonly fun stageSpec(id: String): StageSpec {
+    this.specs[id]
+  }
+
+  // Borrowed base snapshot valid only while this fork remains open (do not
+  // retain past `merge()`/`discard()` in persistent mode; prefer `read()`).
+  readonly fun baseSnap(id: String): Context {
+    this.requireOpen("baseSnap");
+    this.baseSnaps[id]
+  }
+
+  readonly fun baseTick(id: String): Tick {
+    this.baseTicks[id]
+  }
+
+  readonly fun baseCommitId(id: String): Int {
+    this.baseCommitIds[id]
+  }
+
+  readonly fun baseLineageGen(id: String): Int {
+    this.baseLineageGens[id]
+  }
+
+  readonly fun baseMeta(id: String): ForkMetaBaseline {
+    this.baseMetas[id]
+  }
+
+  // Borrowed working snapshot valid only while this fork remains open (do not
+  // retain past `merge()`/`discard()` in persistent mode; prefer `read()`).
+  readonly fun workingSnap(id: String): Context {
+    this.requireOpen("workingSnap");
+    this.workingSnaps[id]
+  }
+
+  readonly fun boundaryTick(id: String): Tick {
+    this.boundaryTicks[id]
+  }
+
+  readonly fun boundaryCommitId(id: String): Int {
+    this.boundaryCommitIds[id]
+  }
+
+  readonly fun boundaryLineageGen(id: String): Int {
+    this.boundaryLineageGens[id]
+  }
+
+  // Lock-free read against a forked stage (or a pinned incoming boundary stage).
+  readonly fun read<T>(stageId: String, f: readonly Context -> T): T {
+    this.requireOpen("read");
+    this.workingSnaps.maybeGet(stageId) match {
+    | Some(ctx) -> f(ctx)
+    | None() ->
+      this.boundarySnaps.maybeGet(stageId) match {
+      | Some(ctx) -> f(ctx)
+      | None() ->
+        invariant_violation(
+          `Stage '${stageId}' is not part of this ContextGraphFork (neither forked nor an incoming boundary stage)`,
+        )
+      }
+    }
+  }
+
+  // Executes the minimal transitive ancestor sub-DAG inside `S` for `targets`
+  // and `inputs`, propagating reactivity across internal forked edges while
+  // keeping incoming boundary edges pinned to parent snapshots.
+  mutable fun run{
+    targets: ?Array<String> = None(),
+    inputs: readonly Map<String, mutable TxContext ~> void> = Map[],
+    workers: Int = 0,
+  }: ContextGraphRunResult {
+    this.requireOpen("run");
+    invariant(
+      workers >= 0,
+      `ContextGraphFork.run workers must be >= 0 (got ${workers})`,
+    );
+    requested = targets.default(this.orderedStages);
+    for (t in requested) {
+      invariant(
+        this.stageSet.contains(t),
+        `Target stage '${t}' is not in this ContextGraphFork`,
+      )
+    };
+    for (inId => _ in inputs) {
+      invariant(
+        this.stageSet.contains(inId),
+        `Input stage '${inId}' is not in this ContextGraphFork`,
+      )
+    };
+
+    // Compute minimal transitive ancestor sub-DAG inside `S`.
+    activeSet = SortedSet<String>[];
+    stack = mutable Vector<String>[];
+    for (t in requested) {
+      if (!activeSet.contains(t)) {
+        !activeSet = activeSet.set(t);
+        stack.push(t)
+      }
+    };
+    for (inId => _ in inputs) {
+      if (!activeSet.contains(inId)) {
+        !activeSet = activeSet.set(inId);
+        stack.push(inId)
+      }
+    };
+    while (!stack.isEmpty()) {
+      id = stack.pop();
+      spec = this.specs[id];
+      for (dep in spec.deps) {
+        u = dep.upstream();
+        if (this.stageSet.contains(u) && !activeSet.contains(u)) {
+          !activeSet = activeSet.set(u);
+          stack.push(u)
+        }
+      };
+      spec.clonePolicy.each(cp -> {
+        u = cp.sourceStage;
+        if (this.stageSet.contains(u) && !activeSet.contains(u)) {
+          !activeSet = activeSet.set(u);
+          stack.push(u)
+        }
+      })
+    };
+
+    // Build in-degrees & dependents within `activeSet`.
+    inDegree = mutable Map<String, Int>[];
+    dependents = mutable Map<String, mutable Vector<String>>[];
+    activeOrdered = mutable Vector<String>[];
+    for (id in this.orderedStages) {
+      if (activeSet.contains(id)) {
+        activeOrdered.push(id);
+        inDegree.set(id, 0);
+        dependents.set(id, mutable Vector[])
+      }
+    };
+    for (id in activeOrdered) {
+      spec = this.specs[id];
+      upSet = SortedSet<String>[];
+      for (dep in spec.deps) {
+        u = dep.upstream();
+        if (activeSet.contains(u)) !upSet = upSet.set(u)
+      };
+      spec.clonePolicy.each(cp -> {
+        if (activeSet.contains(cp.sourceStage)) {
+          !upSet = upSet.set(cp.sourceStage)
+        }
+      });
+      inDegree.set(id, upSet.size());
+      for (u in upSet) {
+        dependents[u].push(id)
+      }
+    };
+
+    statsOut = mutable Map<String, StageRunStats>[];
+    ready = mutable Vector<String>[];
+    for (id in activeOrdered) {
+      if (inDegree[id] == 0) ready.push(id)
+    };
+
+    processed = 0;
+    while (!ready.isEmpty()) {
+      wave = ready.toArray();
+      ready.clear();
+
+      tasks = wave.map(id -> {
+        spec = this.specs[id];
+        upMap = mutable Map<String, Context>[];
+        upGens = mutable Map<String, Int>[];
+        upEdits = mutable Map<String, Int>[];
+        addUp = (u: String) -> {
+          if (this.stageSet.contains(u)) {
+            upMap.set(u, this.workingSnaps[u]);
+            upGens.set(u, this.workingLineageGens[u]);
+            upEdits.set(u, this.workingEditCounts[u])
+          } else {
+            upMap.set(u, this.boundarySnaps[u]);
+            upGens.set(u, this.boundaryLineageGens[u]);
+            upEdits.set(u, this.boundaryEditCounts[u])
+          }
+        };
+        for (dep in spec.deps) addUp(dep.upstream());
+        spec.clonePolicy.each(cp -> addUp(cp.sourceStage));
+
+        commitId = this.nextLocalSeq;
+        this.!nextLocalSeq = commitId + 1;
+        inv = SysStageInvalidationFile(
+          false,
+          false,
+          false,
+          Array[],
+          Array[],
+          SortedSet[],
+          false,
+          0,
+          this.workingLineageGens[id],
+          this.workingCommitIds[id],
+          this.workingEditCounts[id],
+          spec.clonePolicy.maybe(0, cp ->
+            upEdits.maybeGet(cp.sourceStage).default(0)
+          ),
+          spec.clonePolicy.maybe(0, cp ->
+            upGens.maybeGet(cp.sourceStage).default(0)
+          ),
+        );
+        StageWaveTask(
+          spec,
+          Some(this.workingSnaps[id]),
+          upMap.chill(),
+          upGens.chill(),
+          upEdits.chill(),
+          inv,
+          inputs.maybeGet(id),
+          this.memoryStrategy,
+          false,
+          true,
+          commitId,
+          0,
+        )
+      });
+
+      waveResults: Array<
+        (String, Context, StageRunStats, SysStageStateFile),
+      > = if (tasks.size() == 1 || workers == 1) {
+        tasks.map(t -> {
+          (ctx, st, nextState, _onCommit) = executeStageTask(t);
+          (t.spec.id, ctx, st, nextState)
+        })
+      } else {
+        outcomes = parallelMapRun(
+          ContextGraphWaveJob(tasks),
+          tasks.size(),
+          workers,
+          false,
+        );
+        for (o in outcomes) {
+          o.exception.each(exn -> throw exn)
+        };
+        Array::fillBy(tasks.size(), i -> {
+          id = tasks[i].spec.id;
+          res = outcomes[i].result.fromSome();
+          of = StageOutcomeFile::type(res.writes[SID(id)][0]);
+          (id, of.context, of.stats, of.nextState)
+        })
+      };
+
+      for ((id, ctx, st, nextState) in waveResults) {
+        this.workingSnaps.set(id, ctx);
+        this.workingLineageGens.set(id, nextState.lineageGen);
+        this.workingEditCounts.set(id, nextState.editCount);
+        this.workingCommitIds.set(id, nextState.commitId);
+        statsOut.set(id, st);
+        if (st.executed) {
+          this.!mutatedStages = this.mutatedStages.set(id);
+          seq = this.runSeqCounter + 1;
+          this.!runSeqCounter = seq;
+          this.stageRunSeqs.set(id, seq)
+        };
+        !processed = processed + 1;
+        for (child in dependents[id]) {
+          deg = inDegree[child] - 1;
+          inDegree.set(child, deg);
+          if (deg == 0) ready.push(child)
+        }
+      }
+    };
+
+    invariant(
+      processed == activeOrdered.size(),
+      "ContextGraphFork contains a cycle among stage dependencies",
+    );
+    ContextGraphRunResult(statsOut.chill())
+  }
+
+  private mutable fun releasePinnedBase(): void {
+    this.baseSnaps.clear();
+    this.boundarySnaps.clear();
+    this.workingSnaps.clear();
+    this.pinnedBaseContexts.each(c -> gUnsafeFree(c));
+    this.!pinnedBaseContexts = None()
+  }
+
+  // Discards this fork in O(1) with zero side effects on the parent graph.
+  mutable fun discard(): void {
+    this.requireOpen("discard");
+    this.!state = GraphForkDiscarded();
+    this.!mutatedStages = SortedSet[];
+    this.releasePinnedBase()
+  }
+
+  // Atomically merges this fork's stage group back into the parent
+  // `ContextGraph`. On conflict/error, the parent graph is untouched and the
+  // fork remains open so the caller can inspect or discard it. Once the atomic
+  // commit succeeds, the fork is immediately closed (`GraphForkMerged`) and its
+  // pinned base contexts are released before any optional downstream
+  // propagation runs; downstream propagation failures are reported via
+  // `GraphMergeResult.downstreamError` without rolling back the merge.
+  mutable fun merge{
+    synchronizer: GraphForkSynchronizer = DefaultGraphForkSynchronizer(),
+    propagateDownstream: Bool = false,
+    workers: Int = 0,
+  }: Result<GraphMergeResult, .Exception> {
+    this.requireOpen("merge");
+    invariant(
+      workers >= 0,
+      `ContextGraphFork.merge workers must be >= 0 (got ${workers})`,
+    );
+    if (this.mutatedStages.isEmpty()) {
+      this.!state = GraphForkMerged();
+      this.releasePinnedBase();
+      return Success(
+        GraphMergeResult{mergedStages => Map[], downstreamRun => None()},
+      )
+    };
+    this.parent.commitForkAtomic(this, synchronizer) match {
+    | Failure(exn) -> Failure(exn)
+    | Success((mergedStats, mergedIds)) ->
+      this.!state = GraphForkMerged();
+      this.releasePinnedBase();
+      (downstreamRun, downstreamError) = if (
+        propagateDownstream &&
+        !mergedIds.isEmpty()
+      ) {
+        try {
+          (
+            this.parent.propagateForkDownstream(
+              mergedIds,
+              this.stageSet,
+              workers,
+            ),
+            None(),
+          )
+        } catch {
+        | exn -> (None(), Some(exn))
+        }
+      } else {
+        (None(), None())
+      };
+      Success(
+        GraphMergeResult{
+          mergedStages => mergedStats,
+          downstreamRun,
+          downstreamError,
+        },
+      )
+    }
   }
 }
 

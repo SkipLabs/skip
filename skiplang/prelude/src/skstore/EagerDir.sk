@@ -1976,6 +1976,7 @@ base class EagerDir protected {
   fun inputChangesAfter(
     tick: Tick,
     includeAllOnReset: Bool = true,
+    localOnly: Bool = false,
   ): (Bool, SortedSet<Key>) {
     invariant(
       this.input,
@@ -1988,6 +1989,14 @@ base class EagerDir protected {
         if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
       )
     | _ -> void
+    };
+    if (localOnly) {
+      return (
+        false,
+        this.data.getChangesAfter(tick).union(
+          this.fixedData.getChangesAfter(tick),
+        ),
+      )
     };
     changed = this.data.getChangesAfter(tick)
       .union(this.fixedData.getChangesAfter(tick))
@@ -3102,6 +3111,7 @@ base class EagerDir protected {
   fun unsafeGetAllDataIterAfter(
     limit: Tick,
     key: Key,
+    localOnly: Bool = false,
   ): mutable Iterator<(Tick, Path, Path, Array<File>)> {
     invariant(
       !this.readOnly,
@@ -3109,15 +3119,19 @@ base class EagerDir protected {
         this.dirName
       } (borrowed producer ticks belong to the producer context; attach a FeedDir instead)`,
     );
-    baseIter = this.overlayBase match {
-    | Some(baseDir) if (this.fixedData.size() == 0) ->
-      baseDir.unsafeGetAllDataIterAfter(limit, key)
-    | _ -> this.fixedData.getIterAfter(limit, key)
+    baseIter = if (localOnly) {
+      this.fixedData.getIterAfter(limit, key)
+    } else {
+      this.overlayBase match {
+      | Some(baseDir) if (this.fixedData.size() == 0) ->
+        baseDir.unsafeGetAllDataIterAfter(limit, key)
+      | _ -> this.fixedData.getIterAfter(limit, key)
+      }
     };
     this.data.maybeGet(key) match {
     | None() -> baseIter
     | Some(modified) ->
-      filteredBase = if (this.overlayBase.isSome()) {
+      filteredBase = if (!localOnly && this.overlayBase.isSome()) {
         baseIter.filter(row ->
           !modified.map.containsKey(row.i1) &&
             !modified.tombs.containsKey(row.i1)
