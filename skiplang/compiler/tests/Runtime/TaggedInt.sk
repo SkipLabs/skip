@@ -2616,6 +2616,33 @@ fun testMixedSignedUnsignedTypeSwitch(): void {
   );
 }
 
+value class SeqElem(v: Int)
+
+@tagged_int("8")
+class TinySeq(
+  len: Int,
+) extends Sequence<SeqElem> {
+  fun size(): Int {
+    this.len
+  }
+
+  fun values(): mutable Iterator<SeqElem> {
+    invariant_violation("unused")
+  }
+}
+
+@no_inline
+fun seqSize(s: Sequence<SeqElem>): Int {
+  s.size()
+}
+
+fun testTaggedSubclassCoexistsWithArraySequence(): void {
+  a: Sequence<SeqElem> = Array[SeqElem(1), SeqElem(2), SeqElem(3)];
+  t: Sequence<SeqElem> = TinySeq(7);
+  invariant(seqSize(a) == 3, "Array<SeqElem> through Sequence<SeqElem>");
+  invariant(seqSize(t) == 7, "TinySeq through Sequence<SeqElem>");
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2629,6 +2656,8 @@ fun main(): void {
   testKTaggedIntStorageAndSentinels();
   localGC();
   testMixedSignedUnsignedTypeSwitch();
+  localGC();
+  testTaggedSubclassCoexistsWithArraySequence();
   localGC();
   testSingle();
   localGC();
