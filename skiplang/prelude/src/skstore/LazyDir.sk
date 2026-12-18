@@ -415,9 +415,7 @@ class TLazyDir{
     invalidated = 0;
     for (key in keys) {
       dir.data.maybeGet(key) match {
-      | None()
-      | Some(LCycle()) ->
-        void
+      | Some(LCycle()) -> void
       | Some(oldValue) ->
         !invalidated = invalidated + 1;
         dir.entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
@@ -425,6 +423,9 @@ class TLazyDir{
         !dir.definedKeys = dir.definedKeys.remove(key);
         !dir.digests = dir.digests.remove(key);
         !dir.data = dir.data.remove(key);
+        if (dir.overlayBase.isSome()) {
+          !dir.overlayInvalidated = dir.overlayInvalidated.set(key)
+        };
         oldValue match {
         | LDefined(_, reads)
         | LRemoved(reads) ->
@@ -437,6 +438,16 @@ class TLazyDir{
         | _ -> void
         };
         context.updateDirtyReaders(Path::create(dir.dirName, key))
+      | None() ->
+        if (
+          dir.overlayBase.isSome() &&
+          !dir.overlayInvalidated.contains(key) &&
+          dir.maybeGetOverlayBaseDefined(key).isSome()
+        ) {
+          !invalidated = invalidated + 1;
+          !dir.overlayInvalidated = dir.overlayInvalidated.set(key);
+          context.updateDirtyReaders(Path::create(dir.dirName, key))
+        }
       }
     };
     if (invalidated > 0) {
@@ -461,32 +472,40 @@ class TLazyDir{
     | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
     | _ -> return false
     };
-    dir.data.maybeGet(key) match {
-    | Some(LDefined(_, reads)) if (reads.isEmpty()) ->
-      !dir.data = dir.data.set(key, LDefined(values, reads));
-      bytesDelta = 0;
-      if (dir.collect) {
-        if (context.getLazyByteBudget().isSome()) {
-          oldB = dir.entryBytes.maybeGet(key).default(0);
-          newB = estimateArrayBytes(values);
-          !dir.entryBytes = dir.entryBytes.set(key, newB);
-          !bytesDelta = newB - oldB
-        } else if (dir.bytesTracked) {
-          !dir.bytesTracked = false
-        }
-      };
-      if (dir.storage == DSTransientHashed()) {
-        !dir.digests = dir.digests.set(key, canonicalBlake3(values))
-      };
-      if (bytesDelta != 0) {
-        nextTotal = dir.cachedTotalBytes + bytesDelta;
-        !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal
-      };
-      context.setDir(dir);
-      if (bytesDelta != 0) context.adjustLazyCachedBytes(bytesDelta);
-      true
+    canUpdate = dir.data.maybeGet(key) match {
+    | Some(LDefined(_, reads)) if (reads.isEmpty()) -> true
+    | None() ->
+      dir.maybeGetOverlayBaseDefined(key) match {
+      | Some((_, reads)) if (reads.isEmpty()) -> true
+      | _ -> false
+      }
     | _ -> false
-    }
+    };
+    if (!canUpdate) return false;
+    !dir.data = dir.data.set(key, LDefined(values, Array[]));
+    !dir.definedKeys = dir.definedKeys.set(key);
+    !dir.overlayInvalidated = dir.overlayInvalidated.remove(key);
+    bytesDelta = 0;
+    if (dir.collect) {
+      if (context.getLazyByteBudget().isSome()) {
+        oldB = dir.entryBytes.maybeGet(key).default(0);
+        newB = estimateArrayBytes(values);
+        !dir.entryBytes = dir.entryBytes.set(key, newB);
+        !bytesDelta = newB - oldB
+      } else if (dir.bytesTracked) {
+        !dir.bytesTracked = false
+      }
+    };
+    if (dir.storage == DSTransientHashed()) {
+      !dir.digests = dir.digests.set(key, canonicalBlake3(values))
+    };
+    if (bytesDelta != 0) {
+      nextTotal = dir.cachedTotalBytes + bytesDelta;
+      !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal
+    };
+    context.setDir(dir);
+    if (bytesDelta != 0) context.adjustLazyCachedBytes(bytesDelta);
+    true
   }
 
   // Immediately removes `keys` from this `TLazyDir`, releases their reverse

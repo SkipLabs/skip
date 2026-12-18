@@ -5767,4 +5767,76 @@ fun testContextGraphPeerRehomingAvoidsMountCycle(): void {
   }
 }
 
+@test
+fun testLazyDirInvalidateAndUpdatePureEntryOnOverlay(): void {
+  base = SKStore.Context::mcreate{};
+  lazyDir = SKStore.DirName::create("/ov_lazy_inv/");
+  srcDir = SKStore.DirName::create("/ov_lazy_inv_src/");
+  outDir = SKStore.DirName::create("/ov_lazy_inv_out/");
+  verPath = `/tmp/skstore-ov-lazy-ver-${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(verPath, "10");
+  try {
+    lazyHdl = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      base,
+      lazyDir,
+      (_ctx, _self, k) ~> {
+        v = FileSystem.readTextFile(verPath).trim().toInt();
+        Array[SKStore.IntFile(k.value + v)]
+      },
+      false,
+    );
+    srcHdl = base.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      srcDir,
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    outHdl = srcHdl.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      base,
+      outDir,
+      (ctx, writer, k, _) ~> {
+        writer.set(k, lazyHdl.get(ctx, k))
+      },
+    );
+    base.update();
+    T.expectEq(outHdl.unsafeGet(base, SKStore.IID(1)).value, 11);
+    T.expectEq(lazyHdl.get(base, SKStore.IID(2)).value, 12);
+
+    // Create overlay over base: both keys live in overlayBase, NOT local dir.data.
+    ov = SKStore.Context::createOverlay(base.clone(), 1);
+    ovDir = ov.unsafeGetLazyDir(lazyDir).typed();
+
+    // 1) updatePureEntryInPlace must update an overlayBase-inherited pure entry.
+    T.expectTrue(
+      ovDir.updatePureEntryInPlace(
+        ov,
+        SKStore.IID(2),
+        Array[SKStore.IntFile(222)],
+      ),
+    );
+    T.expectEq(lazyHdl.get(ov, SKStore.IID(2)).value, 222);
+    // Base snapshot remains untouched.
+    T.expectEq(lazyHdl.get(base, SKStore.IID(2)).value, 12);
+
+    // 2) invalidateKeys on overlayBase-inherited key must tombstone it in
+    //    overlayInvalidated and recompute downstream readers on ov.update().
+    FileSystem.writeTextFile(verPath, "100");
+    ovDir2 = ov.unsafeGetLazyDir(lazyDir).typed();
+    T.expectEq(ovDir2.invalidateKeys(ov, Array[SKStore.IID(1)]), 1);
+    ov.update();
+    T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(1)).value, 101);
+    // 3) Invalidating a locally shadowed key must NOT unmask stale overlayBase.
+    FileSystem.writeTextFile(verPath, "200");
+    ovDir3 = ov.unsafeGetLazyDir(lazyDir).typed();
+    T.expectEq(ovDir3.invalidateKeys(ov, Array[SKStore.IID(2)]), 1);
+    T.expectEq(lazyHdl.get(ov, SKStore.IID(2)).value, 202)
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", "--", verPath])
+  }
+}
+
 module end;
