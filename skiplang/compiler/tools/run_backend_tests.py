@@ -34,6 +34,10 @@ COMPILER_SELECTORS = (
     "SKC_FUNCTION_TEST_COMPILER",
 )
 
+# Default per-skc clang++/lld worker cap when running multiple test units
+# concurrently (--jobs > 1), avoiding jobs * 8 thread oversubscription.
+DEFAULT_CONCURRENT_COMPILE_WORKERS = "2"
+
 # A line of unittest's --durations report: "0.022s     test_a (module.Class.test_a)".
 DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
@@ -51,18 +55,19 @@ EXPECTED_SECONDS = {
     "test_hot_reload": 165.1,
     "test_release_pipeline": 158.5,
     "test_archive_index": 150.7,
-    "test_ffi_value_class_returns": 123.6,
+    "test_context_graph_pipeline": 86.3,
     "test_final_base_devirt": 78.2,
-    "test_context_graph_pipeline": 60.0,
+    "test_ffi_value_class_returns": 58.9,
     "test_reactive_mode_parity": 48.7,
+    "test_reactive_sklib_incremental": 41.8,
     "test_subprocess_capture_pipes": 26.6,
-    "test_reactive_sklib_incremental": 23.7,
-    "test_bootstrap_modules": 1.0,
+    "test_bootstrap_modules": 1.2,
     "test_run_backend_tests": 0.6,
     "test_branch_replay": 0.4,
     "test_persistent_census": 0.3,
     "test_incremental_profile": 0.3,
     "test_promote_cgus": 0.2,
+    "test_prebatch_invalid_tests": 0.1,
     "test_parallel_clang_accounting": 0.1,
     "test_llvm_artifact_diff": 0.1,
 }
@@ -210,6 +215,29 @@ def dedupe_modules(modules):
     return list(dict.fromkeys(modules))
 
 
+def build_unit_env(
+    base_env,
+    *,
+    jobs,
+    compiler,
+    compiler_bin,
+    sysroot,
+    legacy_compiler=None,
+):
+    """Build the environment passed to each unittest subprocess."""
+    env = dict(base_env, PYTHONDONTWRITEBYTECODE="1")
+    env.update({name: compiler for name in COMPILER_SELECTORS})
+    env["SKC_COMPILER_BIN"] = str(compiler_bin)
+    env["SKC_SYSROOT_DIR"] = str(sysroot)
+    if legacy_compiler:
+        env["SKC_ARCHIVE_LEGACY_COMPILER"] = legacy_compiler
+    if jobs > 1:
+        env.setdefault(
+            "SKC_COMPILE_WORKERS", DEFAULT_CONCURRENT_COMPILE_WORKERS
+        )
+    return env
+
+
 def run_unit(index, module, target, tools, env, root):
     unit_tmp = root / f"{index:04d}-{target}"
     unit_tmp.mkdir()
@@ -354,14 +382,19 @@ def main():
             return str(path)
 
         compiler = wrapper("skc", args.compiler)
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        env.update({name: compiler for name in COMPILER_SELECTORS})
-        env["SKC_COMPILER_BIN"] = str(args.compiler.resolve(strict=True))
-        env["SKC_SYSROOT_DIR"] = str(libraries)
-        if args.legacy_compiler:
-            env["SKC_ARCHIVE_LEGACY_COMPILER"] = wrapper(
-                "legacy-skc", args.legacy_compiler
-            )
+        legacy_compiler = (
+            wrapper("legacy-skc", args.legacy_compiler)
+            if args.legacy_compiler
+            else None
+        )
+        env = build_unit_env(
+            os.environ,
+            jobs=args.jobs,
+            compiler=compiler,
+            compiler_bin=args.compiler.resolve(strict=True),
+            sysroot=libraries,
+            legacy_compiler=legacy_compiler,
+        )
         started = time.monotonic()
         failed, durations, summary = [], [], []
         module_units = {}
