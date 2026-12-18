@@ -433,6 +433,79 @@ fun benchIteratorPipeline(quick: Bool): Int {
   acc
 }
 
+// 13. closure-eta-wrapper: trivial wrapper closures (x -> f(x), {a, b} -> f{...},
+// pure->impure) passed to non-inlined higher-order consumers (#181).
+@no_inline
+fun etaWrapPos(f: Int -> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+fun etaWrapPureToImpure(f: Int ~> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+fun etaWrapNamed(f: {a: Int, b: Int} -> Int): {a: Int, b: Int} -> Int {
+  {a, b} -> f{b => b, a => a}
+}
+
+@no_inline
+fun etaApplyPos(f: Int -> Int, n: Int, seed: Int): Int {
+  acc = seed;
+  for (i in Range(0, n)) {
+    !acc = f(acc + i);
+  };
+  acc
+}
+
+@no_inline
+fun etaApplyNamed(f: {a: Int, b: Int} -> Int, n: Int, seed: Int): Int {
+  acc = seed;
+  for (i in Range(0, n)) {
+    !acc = f{a => acc, b => i};
+  };
+  acc
+}
+
+@no_inline
+fun benchClosureEtaWrapper(quick: Bool): Int {
+  outer = if (quick) 40000 else 200000;
+  inner = 32;
+  f: Int -> Int = x -> x * 3 + 1;
+  pf: Int ~> Int = x ~> x * 5 + 3;
+  nf: {a: Int, b: Int} -> Int = {a, b} -> a + b * 7;
+
+  // Wrapped path: creates trivial wrapper closures on every outer iteration
+  // unless eta-reduced in OuterIst lowering.
+  t0 = Time.time_ns();
+  accWrap = 0;
+  for (i in Range(0, outer)) {
+    !accWrap = etaApplyPos(etaWrapPos(f), inner, accWrap + i);
+    !accWrap = etaApplyPos(etaWrapPureToImpure(pf), inner, accWrap);
+    !accWrap = etaApplyNamed(etaWrapNamed(nf), inner, accWrap);
+  };
+  t1 = Time.time_ns();
+  wrapMs = elapsedMs(t0, t1);
+
+  // Direct path: passes closures directly with no wrapper lambdas.
+  t2 = Time.time_ns();
+  accDirect = 0;
+  for (i in Range(0, outer)) {
+    !accDirect = etaApplyPos(f, inner, accDirect + i);
+    !accDirect = etaApplyPos(pf, inner, accDirect);
+    !accDirect = etaApplyNamed(nf, inner, accDirect);
+  };
+  t3 = Time.time_ns();
+  directMs = elapsedMs(t2, t3);
+
+  ratio = if (directMs > 0.0) wrapMs / directMs else 1.0;
+  emitMetric("wrapper_ms", wrapMs, "ms");
+  emitMetric("direct_ms", directMs, "ms");
+  emitMetric("wrapper_to_direct_ratio", ratio, "x", "lower", 5.0);
+  accWrap + accDirect
+}
+
 fun main(): void {
   args = Environ.args().collect(Array);
   if (args.size() < 2) {
@@ -456,6 +529,7 @@ fun main(): void {
   | "sorted-noop-set" -> benchSortedNoopSet(quick)
   | "radix-tree-vector" -> benchRadixTreeVector(quick)
   | "iterator-pipeline" -> benchIteratorPipeline(quick)
+  | "closure-eta-wrapper" -> benchClosureEtaWrapper(quick)
   | _ ->
     print_error(`Unknown prelude benchmark: ${name}`);
     skipExit(1)

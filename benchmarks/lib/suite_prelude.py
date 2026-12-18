@@ -217,6 +217,17 @@ _make_prelude_bench(
         "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
+_make_prelude_bench(
+    "closure-eta-wrapper",
+    "Trivial wrapper closures (positional, named, pure->impure) vs direct closure pass-through",
+    [181],
+    ["wrapper_ms", "direct_ms", "wrapper_to_direct_ratio"],
+    [
+        "skiplang/compiler/src/frontend/skipMakeOuterIst.sk",
+        "skiplang/compiler/src/backend/Convert.sk",
+        "skiplang/compiler/src/backend/Inline.sk",
+    ],
+)
 
 
 # skbigint benchmark (PR #1731, #1740)
