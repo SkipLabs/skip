@@ -9,7 +9,9 @@ import {
   SubscriptionID,
   ToBinding,
   Watermark,
+  type AsyncFunction,
   type ChangeManager,
+  type Context,
   type ExternalService,
   type HandlerInfo,
   type JSONLazyCompute,
@@ -733,6 +735,70 @@ describe("ToBinding", () => {
       await wA;
       expect(stateA.results.get("call-A")).toEqual({ ok: "A-ok" });
       toBinding.markServiceClosed(svcA);
+    });
+  });
+
+  describe("Context.asyncCall handle cleanup", () => {
+    it("releases temporary AsyncFunction handles on ok, pending, and throwing paths", async () => {
+      const seenHandles: Handle<HandlerInfo<AsyncFunction<Json, Json>>>[] = [];
+      let mode: "ok" | "pending" | "throw" = "ok";
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_NonEmptyIterator__next: () => null,
+        SkipRuntime_Context__asyncCall: (fnHandle) => {
+          seenHandles.push(fnHandle);
+          // getInfo runs synchronously inside SkipRuntime_Context__asyncCall while
+          // the temporary handle is still registered.
+          const infoPtr = toBinding.SkipRuntime_AsyncFunction__getInfo(fnHandle);
+          expect(converter.importJSON(infoPtr as Pointer<Internal.CJSON>)).toBeDefined();
+          if (mode === "throw") {
+            throw new Error("boom in asyncCall");
+          }
+          if (mode === "pending") {
+            return converter.exportJSON({ status: "pending" });
+          }
+          return converter.exportJSON({ status: "ok", value: 42 });
+        },
+      });
+
+      class SampleAsync implements AsyncFunction<number, number> {
+        async compute(key: number): Promise<number> {
+          return key * 2;
+        }
+      }
+
+      const mapper: JSONMapper = {
+        mapEntry: (_key, _values, ctx: Context) => {
+          const val = ctx.asyncCall(SampleAsync, 21);
+          return [[1, val]];
+        },
+      };
+      const mapperHandle = toBinding.register({
+        name: "TestMapper",
+        object: mapper,
+        params: [],
+      } as HandlerInfo<JSONMapper>);
+
+      for (const nextMode of ["ok", "pending", "throw"] as const) {
+        mode = nextMode;
+        const before = seenHandles.length;
+        try {
+          await toBinding.runAsync(() => {
+            toBinding.SkipRuntime_Mapper__mapEntry(
+              mapperHandle,
+              converter.exportJSON(1),
+              1 as unknown as Pointer<Internal.NonEmptyIterator>,
+            );
+            return converter.exportJSON([]);
+          });
+        } catch (err: unknown) {
+          expect(nextMode).toEqual("throw");
+          expect((err as Error).message).toMatchRegex(/boom in asyncCall/);
+        }
+        expect(seenHandles.length).toEqual(before + 1);
+        const h = seenHandles[seenHandles.length - 1]!;
+        expect(toBinding.handles.getOpt(h)).toEqual(null);
+      }
+      toBinding.deleteHandle(mapperHandle);
     });
   });
 });

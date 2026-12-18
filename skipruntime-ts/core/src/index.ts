@@ -844,9 +844,10 @@ class ContextImpl implements Context {
     let result: Pointer<Internal.CJSON>;
     try {
       result = this.#refs.binding.SkipRuntime_Context__asyncCall(handle, skKey);
-    } catch (ex: unknown) {
+    } finally {
+      // getInfo runs synchronously inside SkipRuntime_Context__asyncCall; release
+      // the temporary handle immediately rather than relying on Skip finalizers.
       this.#refs.handles.deleteHandle(handle);
-      throw ex;
     }
     const outcome = skjson.importJSON(result) as
       | { status: "pending" }
@@ -2363,12 +2364,6 @@ export class ToBinding {
       this.asyncFunctionCtorIds.set(ctor, ctorId);
     }
     return this.getInfo(fn, { ctorId });
-  }
-
-  SkipRuntime_deleteAsyncFunction(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-  ): void {
-    this.handles.deleteHandle(fn);
   }
 
   SkipRuntime_AsyncCache__get(

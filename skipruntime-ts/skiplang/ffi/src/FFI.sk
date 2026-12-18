@@ -901,24 +901,18 @@ fun useExternalResource(
 @may_alloc
 native fun getInfoOfAsyncFunction(fn: UInt32): SKJSON.CJObject;
 
-@cpp_extern("SkipRuntime_deleteAsyncFunction")
-@debug
-@no_alloc
-native fun deleteAsyncFunction(fn: UInt32): void;
-
 class ExternAsyncFunction(
-  eptr: SKStore.ExternalPointer,
+  fnId: UInt32,
   name: String,
 ) extends SKStore.AsyncFunction<SKStore.Key, SKStore.File> {
-  static fun create(eptr: SKStore.ExternalPointer): ExternAsyncFunction {
+  static fun create(fnId: UInt32): ExternAsyncFunction {
     /* Memoize the stable TS identity once at construction so repeated CallId
        hashing/comparisons avoid extra FFI round-trips. */
-    name = getInfoOfAsyncFunction(eptr.value).prettyPrint();
-    ExternAsyncFunction(eptr, name)
+    name = getInfoOfAsyncFunction(fnId).prettyPrint();
+    ExternAsyncFunction(fnId, name)
   }
 
-  /* Explicit because the derived == compares fields, and ExternalPointer is not
-     Equality. Two extern functions are the same when their identities agree, the same
+  /* Two extern functions are the same when their identities agree, the same
      rule CallId uses. */
   fun ==(other: SKStore.AsyncFunction<SKStore.Key, SKStore.File>): Bool {
     other match {
@@ -966,9 +960,7 @@ fun asyncCallOfContext(fn: UInt32, input: SKJSON.CJSON): SKJSON.CJSON {
     if (context.asyncCache is None()) {
       context.!asyncCache = Some(ExternAsyncCache())
     };
-    f = ExternAsyncFunction::create(
-      SKStore.ExternalPointer::create(fn, deleteAsyncFunction),
-    );
+    f = ExternAsyncFunction::create(fn);
     try {
       context.asyncCall(f, JSONID(input)) match {
       | SKStore.AOk(file) ->
@@ -1009,7 +1001,7 @@ fun encodePendingCalls(
             "function",
             SKJSON.CJFloat(
               f match {
-              | ExternAsyncFunction(eptr, _) -> eptr.value.toInt().toFloat()
+              | ExternAsyncFunction(fnId, _) -> fnId.toInt().toFloat()
               | _ -> invariant_violation("Expected ExternAsyncFunction")
               },
             ),

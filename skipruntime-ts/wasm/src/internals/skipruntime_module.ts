@@ -427,10 +427,6 @@ interface ToWasm {
     fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
   ): ptr<Internal.CJObject>;
 
-  SkipRuntime_deleteAsyncFunction(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-  ): void;
-
   // AsyncCache
 
   SkipRuntime_AsyncCache__get(
@@ -897,10 +893,6 @@ class LinksImpl implements Links {
     return toPtr(this.tobinding.SkipRuntime_AsyncFunction__getInfo(fn));
   }
 
-  deleteAsyncFunction(fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>) {
-    this.tobinding.SkipRuntime_deleteAsyncFunction(fn);
-  }
-
   // AsyncCache
 
   getOfAsyncCache(callId: ptr<Internal.String>): Nullable<ptr<Internal.CJSON>> {
@@ -1235,9 +1227,6 @@ class Manager implements ToWasmManager {
 
     toWasm.SkipRuntime_AsyncFunction__getInfo = wrap(
       links.getInfoOfAsyncFunction.bind(links),
-    );
-    toWasm.SkipRuntime_deleteAsyncFunction = wrap(
-      links.deleteAsyncFunction.bind(links),
     );
 
     // AsyncCache

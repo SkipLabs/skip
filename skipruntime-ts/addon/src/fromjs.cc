@@ -135,15 +135,6 @@ CJObject SkipRuntime_AsyncFunction__getInfo(uint32_t fnId) {
                         "SkipRuntime_AsyncFunction__getInfo", args);
 }
 
-void SkipRuntime_deleteAsyncFunction(uint32_t fnId) {
-  Napi::Env env = kExternFunctions.Env();
-  Napi::HandleScope scope(env);
-  Napi::Object externFunctions = kExternFunctions.Value();
-  std::vector<napi_value> args = {Napi::Number::New(env, fnId)};
-  CallJSVoidFunction(env, externFunctions, "SkipRuntime_deleteAsyncFunction",
-                     args);
-}
-
 /* AsyncCache callbacks. */
 
 CJSON SkipRuntime_AsyncCache__get(char* callId) {
