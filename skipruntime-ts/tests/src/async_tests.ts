@@ -13,6 +13,7 @@ import type {
   Mapper,
   Resource,
   ServiceInstance,
+  Store,
   Values,
 } from "@skipruntime/core";
 import { InputDefinition, LoadStatus } from "@skipruntime/core";
@@ -1183,6 +1184,87 @@ export function initAsyncTests(
       expect(asyncCallCounts.get("Double:15")).toEqual(1);
     } finally {
       releaseGate();
+      await w1?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncPersistedConvergentMergeResolvesNewAsyncCalls", async () => {
+    asyncCallCounts.clear();
+    let releaseSave!: () => void;
+    let markSaveEntered!: () => void;
+    const saveEntered = new Promise<void>((resolve) => {
+      markSaveEntered = resolve;
+    });
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const saved = new Map<number, number[]>();
+    const gatedStore: Store<number, number> = {
+      async load(): Promise<Entry<number, number>[]> {
+        return Array.from(saved.entries());
+      },
+      async save(entries: Entry<number, number>[]): Promise<void> {
+        markSaveEntered();
+        await saveGate;
+        for (const [k, vs] of entries) {
+          if (vs.length === 0) saved.delete(k);
+          else saved.set(k, [...vs]);
+        }
+      },
+    };
+    class MapPersistedConvergent
+      implements Mapper<number, number, number, number>
+    {
+      constructor(private readonly other: EagerCollection<number, number>) {}
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        const v1 = values.getUnique();
+        const others = this.other.getArray(key);
+        const v2 = others.length > 0 ? others[0]! : 0;
+        return Array([key, ctx.asyncCall(DoubleAsync, v1 + v2)]);
+      }
+    }
+    const persistedService = {
+      inputs: {
+        input1: new InputDefinition<number, number>([], gatedStore),
+        input2: new InputDefinition<number, number>(),
+      },
+      resources: { multi: MultiInputResource },
+      createGraph(inputCollections: TwoNumInputs) {
+        return {
+          input1: inputCollections.input1.map(
+            MapPersistedConvergent,
+            inputCollections.input2,
+          ),
+          input2: inputCollections.input2,
+        };
+      },
+    };
+    const service = await initService(persistedService);
+    let w1: Promise<void> | undefined;
+    try {
+      // W1 applies on its fork (resolving DoubleAsync(10)) and then pauses in
+      // gatedStore.save(...) before merging into main.
+      w1 = service.update("input1", [[1, [10]]]);
+      await saveEntered;
+
+      // While W1 is awaiting store I/O, a concurrent non-persisted write advances main.
+      await service.update("input2", [[1, [5]]]);
+
+      // Let store.save() finish: merge() must run mergeAsync so the newly needed
+      // DoubleAsync(15) call during DefaultForkSynchronizer merge converges cleanly.
+      releaseSave();
+      await w1;
+
+      expect(await service.getArray("multi", 1)).toEqual([30]);
+      expect(saved.get(1)).toEqual([10]);
+      expect(asyncCallCounts.get("Double:15")).toEqual(1);
+    } finally {
+      releaseSave();
       await w1?.catch(() => {});
       await service.close();
     }

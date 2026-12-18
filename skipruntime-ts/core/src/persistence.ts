@@ -149,8 +149,8 @@ export interface ForkWriteOps {
    * of the raw caller-supplied entries.
    */
   apply(): Promise<Record<string, Entry<Json, Json>[]> | undefined>;
-  /** Synchronously commit the Skip fork into the main context. */
-  merge(): void;
+  /** Commit the Skip fork into the main context (may replay async mappers during merge). */
+  merge(): void | Promise<void>;
   /** Abort the Skip fork on pre-commit failure. */
   abort(): void;
 }
@@ -168,7 +168,7 @@ interface PendingCommit {
   txId: string;
   pivotStatus: "committed" | "indeterminate";
   remainingStores: Set<TwoPhaseStore<Json, Json>>;
-  merge: () => void;
+  merge: () => void | Promise<void>;
   abort: () => void;
   merged: boolean;
 }
@@ -494,7 +494,7 @@ export class PersistenceCoordinator {
         twoPhaseWrites.length === 0 &&
         !hasLocalWrites
       ) {
-        forkOps.merge();
+        await forkOps.merge();
         return;
       }
 
@@ -507,7 +507,7 @@ export class PersistenceCoordinator {
           safeAbort(() => forkOps.abort());
           throw ex;
         }
-        forkOps.merge();
+        await forkOps.merge();
         return;
       }
 
@@ -544,7 +544,7 @@ export class PersistenceCoordinator {
             );
           }
         }
-        forkOps.merge();
+        await forkOps.merge();
         await safeMarkDone(pivot, txId);
         return;
       }
@@ -605,13 +605,12 @@ export class PersistenceCoordinator {
           await store.commit(pending.txId);
           pending.remainingStores.delete(store);
         }
-        await runLocked(() => {
+        await runLocked(async () => {
           if (!pending.merged) {
-            pending.merge();
+            await pending.merge();
             pending.merged = true;
           }
           this.#pendingCommits.shift();
-          return Promise.resolve();
         });
         if (this.#pivot) {
           await safeMarkDone(this.#pivot, pending.txId);
@@ -734,7 +733,7 @@ export class PersistenceCoordinator {
     }
 
     if (remainingStores.size === 0) {
-      forkOps.merge();
+      await forkOps.merge();
       if (this.#pivot) {
         await safeMarkDone(this.#pivot, txId);
       }

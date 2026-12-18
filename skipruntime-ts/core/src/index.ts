@@ -1254,14 +1254,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
               >[];
               return { [collection]: committedEntries };
             },
-            merge: () => {
+            merge: async () => {
               this.#refs.assertServiceOpen(this.#serviceId);
-              if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-                throw new SkipError(
-                  "ConcurrentFork: service was reloaded while write was pending.",
-                );
-              }
-              fork!.merge([], true, asyncState);
+              await fork!.mergeAsync([], true, asyncState!, startReloadGen);
               this.#recordCommittedKeys({ [collection]: committedEntries });
             },
             abort: () => {
@@ -1391,14 +1386,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
             committedCollections = normalized ?? snapshot;
             return committedCollections;
           },
-          merge: () => {
+          merge: async () => {
             this.#refs.assertServiceOpen(this.#serviceId);
-            if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-              throw new SkipError(
-                "ConcurrentFork: service was reloaded while write was pending.",
-              );
-            }
-            fork!.merge([], true, asyncState);
+            await fork!.mergeAsync([], true, asyncState!, startReloadGen);
             this.#recordCommittedKeys(committedCollections);
           },
           abort: () => {
@@ -1728,14 +1718,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
             committedWrites = normalized ?? writes;
             return committedWrites;
           },
-          merge: () => {
+          merge: async () => {
             this.#refs.assertServiceOpen(this.#serviceId);
-            if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-              throw new SkipError(
-                "ConcurrentFork: service was reloaded while write was pending.",
-              );
-            }
-            commitFork!.merge([], true, asyncState);
+            await commitFork!.mergeAsync([], true, asyncState!, startReloadGen);
             this.#recordCommittedKeys(committedWrites);
           },
           abort: () => {
@@ -1955,17 +1940,6 @@ export class ServiceInstanceImpl implements ServiceInstance {
       undefined,
       this.#serviceId,
     );
-  }
-
-  private merge(
-    ignore: string[],
-    allowSync = true,
-    asyncState: AsyncWriteState | null = null,
-  ): void {
-    if (!this.forkName) throw new Error("Unable to merge fork on main.");
-    this.#refs.setFork(this.forkName);
-    this.#refs.merge(ignore, allowSync, asyncState);
-    this.#refs.deleteGCConfigProvider(this.forkName);
   }
 
   private async mergeAsync(
