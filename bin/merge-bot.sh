@@ -6026,10 +6026,10 @@ dependabot_scan_json() { # echoes {new:[...], retry:[...], other:[...]} JSON for
     jq -c --arg marker "$DEPENDABOT_REVIEW_MARKER" "$JQ_DEPENDABOT" <<<"$raw"
 }
 
-dependabot_alerts_json() { # [$1=open_prs_json] -> echoes {total, uncovered_count, uncovered_groups, covered, unpatchable}
+dependabot_alerts_json() { # echoes {total, uncovered_count, uncovered_groups, covered, unpatchable}
     resolve_repo
     local empty='{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}'
-    local alerts_raw open_prs=${1:-}
+    local alerts_raw open_prs
     alerts_raw=$(gha "repos/$REPO/dependabot/alerts?state=open&per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null || true)
     if [ -z "$alerts_raw" ] || ! jq -e 'type == "array"' <<<"$alerts_raw" >/dev/null 2>&1; then
         printf '%s\n' "$empty"
@@ -6039,18 +6039,16 @@ dependabot_alerts_json() { # [$1=open_prs_json] -> echoes {total, uncovered_coun
         printf '%s\n' "$empty"
         return 0
     fi
-    if [ -z "$open_prs" ]; then
-        open_prs=$(ghw pr list --state open --limit 100 \
-            --json number,title,body,headRefName,author,files 2>>"$LOG_FILE" \
-            | jq -c '[.[]? | {
-                number,
-                title: (.title // ""),
-                body: (.body // ""),
-                headRefName: (.headRefName // ""),
-                is_dep: ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")),
-                files: [(.files // [])[]? | .path]
-            }]' 2>/dev/null || echo '[]')
-    fi
+    open_prs=$(ghw pr list --state open --limit 100 \
+        --json number,title,body,headRefName,author,files 2>>"$LOG_FILE" \
+        | jq -c '[.[]? | {
+            number,
+            title: (.title // ""),
+            body: (.body // ""),
+            headRefName: (.headRefName // ""),
+            is_dep: ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")),
+            files: [(.files // [])[]? | .path]
+        }]' 2>/dev/null || echo '[]')
     jq -c --argjson open_prs "$open_prs" "$JQ_DEPENDABOT_ALERTS" <<<"$alerts_raw" 2>/dev/null || printf '%s\n' "$empty"
 }
 
