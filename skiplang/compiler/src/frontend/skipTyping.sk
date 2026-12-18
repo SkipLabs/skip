@@ -5860,6 +5860,7 @@ mutable class ExprDot(
       fdt,
     );
     check_deferred_call(
+      context,
       this.env,
       acc,
       this.dot_fr,
@@ -7178,6 +7179,7 @@ fun check_implement_deferred(
  * want the body to do some weird deferred things, you use 'macro'
  */
 fun check_deferred_call(
+  context: mutable SKStore.Context,
   env: TUtils.Env,
   acc: TUtils.Acc,
   pos: FileRange,
@@ -7231,12 +7233,28 @@ fun check_deferred_call(
     | ("Concrete", None(), Some _) ->
       // abstract method on concrete
       void
-    | ("Base", None(), Some _) if (fdt.base_required) ->
-      // @base_required abstract static member on base class
-      void
+    | ("Base", None(), Some _)
     | ("Class", None(), Some _) if (fdt.base_required) ->
-      // @base_required abstract static member on Class<_>
+      // @base_required abstract static member
       void
+    | ("Base", None(), Some(abs_pos))
+    | ("Class", None(), Some(abs_pos)) ->
+      if (
+        !class_object_guarantees_base_static(
+          context,
+          acc,
+          obj_ty,
+          field_str,
+          fdt.eltk,
+        )
+      ) {
+        msg2 =
+          "'" +
+          field_str +
+          "' is abstract. It can" +
+          " be used only from 'static' or a Concrete<_> object";
+        SkipError.errorl(List[(pos, "Invalid abstract call"), (abs_pos, msg2)])
+      }
     | (_, Some(deferred_pos), _) ->
       context_hint = tobject match {
       | "Base" ->
@@ -7256,18 +7274,99 @@ fun check_deferred_call(
       SkipError.errorl(
         List[(pos, "Invalid deferred call"), (deferred_pos, msg2)],
       )
-    | ("Base", _, Some(abs_pos))
-    | ("Class", _, Some(abs_pos)) ->
-      msg2 =
-        "'" +
-        field_str +
-        "' is abstract. It can" +
-        " be used only from 'static' or a Concrete<_> object";
-      SkipError.errorl(List[(pos, "Invalid abstract call"), (abs_pos, msg2)])
     | (_, None(), None())
     | (_, None(), Some _) ->
       invariant_violation("ICE impossible match for check_deferred_call")
     }
+  }
+}
+
+fun class_object_guarantees_base_static(
+  context: mutable SKStore.Context,
+  acc: TUtils.Acc,
+  obj_ty: TAst.Type_,
+  field_str: String,
+  eltk: N.Elt_kind,
+  visited: SSet = SSet[],
+): Bool {
+  Types.unfold_type(acc.subst, obj_ty) match {
+  | (_, N.Tapply(_, name, tya))
+  | (_, N.Tpromoted(_, _, _, _, name, tya)) ->
+    TAstUtils.is_class_object(name.i1) &&
+      tya.size() == 1 &&
+      type_guarantees_base_static(context, acc, tya[0], field_str, eltk)
+  | (_, N.Tset(_, _, _, elts)) ->
+    elts.any(elt ->
+      TAstUtils.is_class_object(elt.name.i1) &&
+        elt.targs.size() == 1 &&
+        type_guarantees_base_static(context, acc, elt.targs[0], field_str, eltk)
+    )
+  | (_, N.Tparam(_, _, tparam_id, _)) ->
+    if (visited.contains(tparam_id)) return false;
+    next_visited = visited.set(tparam_id);
+    acc.tparam_constraints.findUppers(tparam_id).any(upper_ty ->
+      class_object_guarantees_base_static(
+        context,
+        acc,
+        upper_ty,
+        field_str,
+        eltk,
+        next_visited,
+      )
+    )
+  | _ -> false
+  }
+}
+
+fun type_guarantees_base_static(
+  context: mutable SKStore.Context,
+  acc: TUtils.Acc,
+  ty: TAst.Type_,
+  field_str: String,
+  eltk: N.Elt_kind,
+  visited: SSet = SSet[],
+): Bool {
+  Types.unfold_type(acc.subst, ty) match {
+  | (_, N.Tapply(_, name, _))
+  | (_, N.Tpromoted(_, _, _, _, name, _)) ->
+    class_guarantees_base_static(context, name, field_str, eltk)
+  | (_, N.Tset(_, _, _, elts)) ->
+    elts.any(elt ->
+      class_guarantees_base_static(context, elt.name, field_str, eltk)
+    )
+  | (_, N.Tparam(_, _, tparam_id, _)) ->
+    if (visited.contains(tparam_id)) return false;
+    next_visited = visited.set(tparam_id);
+    acc.tparam_constraints.findUppers(tparam_id).any(upper_ty ->
+      type_guarantees_base_static(
+        context,
+        acc,
+        upper_ty,
+        field_str,
+        eltk,
+        next_visited,
+      )
+    )
+  | _ -> false
+  }
+}
+
+fun class_guarantees_base_static(
+  context: mutable SKStore.Context,
+  name: N.Name,
+  field_str: String,
+  eltk: N.Elt_kind,
+): Bool {
+  cd = SkipNaming.getClassMembers(context, name);
+  cd.fields.maybeGetRaw(field_str) match {
+  | Some((_, f)) ->
+    f.eltk == eltk &&
+      (f.kind is N.FKStatic _) &&
+      f.deferred_.isNone() &&
+      f.whenparams.isEmpty() &&
+      !(f.visibility.i1 is N.VPrivate()) &&
+      (f.abstract.isNone() || f.base_required)
+  | None() -> false
   }
 }
 
