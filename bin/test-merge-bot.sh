@@ -1341,8 +1341,41 @@ EOF
     td_alerts_overlay=$(COLUMNS=120 LINES=30 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","dependabot_open":0,"dependabot_alerts":6,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
     UI_DEPENDABOT=0
     UI_DEP_ALERTS_JSON='{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}'
-    check "tui_draw: Dependabot alerts badge (alerts-only & PRs+alerts) and D overlay open alerts section" "1/1/1/1" \
-        "$(grep -c 'dependabot: 14 alerts (D)' <<<"$td_alerts_only")/$(grep -c 'dependabot: 2 PRs, 14 alerts (D)' <<<"$td_alerts_both")/$(grep -c 'OPEN SECURITY ALERTS (6 open · 3 uncovered · 2 covered)' <<<"$td_alerts_overlay")/$(grep -c '\[CRITICAL\]  2 alert(s)  examples/a/package-lock.json' <<<"$td_alerts_overlay")"
+    check "tui_draw: Dependabot alerts badge (alerts-only & PRs+alerts) and D overlay open alerts section" "1/1/1/1/1" \
+        "$(grep -c 'dependabot: 14 alerts (D)' <<<"$td_alerts_only")/$(grep -c 'dependabot: 2 PRs, 14 alerts (D)' <<<"$td_alerts_both")/$(grep -c 'OPEN SECURITY ALERTS (6 open · 3 uncovered · 2 covered)' <<<"$td_alerts_overlay")/$(grep -c '\[CRITICAL\]  2 alert(s)  examples/a/package-lock.json' <<<"$td_alerts_overlay")/$(grep -c 'f: fix alerts' <<<"$td_alerts_overlay")"
+
+    # dependabot_alert_slug, dependabot_parse_alert_verdict, and attempt dedupe
+    local slug_root slug_nested slug_long_a slug_long_b
+    slug_root=$(dependabot_alert_slug "package-lock.json")
+    slug_nested=$(dependabot_alert_slug "examples/blogger/reactive_service/package-lock.json")
+    slug_long_a=$(dependabot_alert_slug "a/very/deeply/nested/workspace/subdirectory/service-alpha/package-lock.json")
+    slug_long_b=$(dependabot_alert_slug "a/very/deeply/nested/workspace/subdirectory/service-beta/package-lock.json")
+    check "dependabot_alert_slug: deterministic, branch-safe, <=48 chars, collision-resistant on truncation" \
+        "package-lock-json/1/1/1" \
+        "$slug_root/$([ "${#slug_nested}" -le 48 ] && echo 1 || echo 0)/$([ "${#slug_long_a}" -le 48 ] && echo 1 || echo 0)/$([ "$slug_long_a" != "$slug_long_b" ] && echo 1 || echo 0)"
+    local dav_dir
+    dav_dir=$(mktemp -d)
+    local saved_sd_dav=$STATE_DIR
+    STATE_DIR=$dav_dir
+    printf 'TRIVIAL_OK: chore(deps): bump ws to 8.23.0\n' >"$dav_dir/v1"
+    dependabot_parse_alert_verdict "$dav_dir/v1"
+    check "dependabot_parse_alert_verdict: TRIVIAL_OK with title" "TRIVIAL_OK|chore(deps): bump ws to 8.23.0" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    printf 'NEEDS_REVIEW: chore(deps): major bump foo to 2.0.0\n' >"$dav_dir/v2"
+    dependabot_parse_alert_verdict "$dav_dir/v2"
+    check "dependabot_parse_alert_verdict: NEEDS_REVIEW with title" "NEEDS_REVIEW|chore(deps): major bump foo to 2.0.0" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    printf 'HOLD: pnpm not installed\n' >"$dav_dir/v3"
+    dependabot_parse_alert_verdict "$dav_dir/v3"
+    check "dependabot_parse_alert_verdict: HOLD with reason" "HOLD|pnpm not installed" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    dependabot_parse_alert_verdict "$dav_dir/missing"
+    check "dependabot_parse_alert_verdict: missing file defaults to HOLD" "HOLD" "$DEP_ALERT_VERDICT"
+    local att_before=0 att_after=0 att_new=0
+    dependabot_alert_already_attempted "package-lock.json:14,15" || att_before=$?
+    dependabot_mark_alert_attempted "package-lock.json:14,15"
+    dependabot_alert_already_attempted "package-lock.json:14,15" || att_after=$?
+    dependabot_alert_already_attempted "package-lock.json:14,15,16" || att_new=$?
+    check "dependabot_alert_already_attempted: dedupes exact key and retries when alert set changes" "1/0/1" "$att_before/$att_after/$att_new"
+    STATE_DIR=$saved_sd_dav
+    rm -rf "$dav_dir"
 
     # TUI standby and leader banner rendering
     local td_standby_out td_leader_out

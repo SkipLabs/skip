@@ -253,9 +253,11 @@ The bot also proactively monitors `main`'s CI status (`check-main` /
 pre-existing `main` regression without opening a fix PR), it activates the
 `main-broken` gate and spawns `references/fix-main-ci.md` once per broken SHA
 to retry a flake, open a reviewable fix PR, or file a deduplicated issue.
-It also includes the integrated Dependabot security-PR watch and lockfile
-hygiene checker (`bin/merge-bot.sh dependabot`, run periodically by `run` and
-accessible via `D` in the TUI).
+It also includes the integrated Dependabot security-PR/alert watch and
+lockfile hygiene checker (`bin/merge-bot.sh dependabot`, run periodically by
+`run` and accessible via `D` in the TUI): it reviews/nudges Dependabot PRs and
+automatically opens security-bump PRs for uncovered Dependabot alerts (since
+GitHub's built-in Dependabot Security Updates are disabled org-wide).
 
 #### Reusing the bot from another repo
 
