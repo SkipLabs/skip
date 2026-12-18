@@ -1574,4 +1574,72 @@ module end;
   }
 }
 
+@test
+fun test_declarative_sklib_symlinked_cwd_relativizes_sources(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_symlink_cwd_${Time.time_ns()}`;
+  real_pkg = Path.join(tmp, "real/pkg");
+  link_pkg = Path.join(tmp, "link_pkg");
+
+  write_file(
+    Path.join(real_pkg, "Skargo.toml"),
+    `[package]
+name = "symlib"
+version = "0.1.0"
+
+[lib]
+`,
+  );
+  write_file(
+    Path.join(real_pkg, "src/lib.sk"),
+    "module SymLib;\nfun answer(): Int { 42 }\nmodule end;\n",
+  );
+
+  try {
+    p_ln = System.subprocess(
+      Array["ln", "-s", real_pkg, link_pkg],
+    ).fromSuccess();
+    T.expectTrue(p_ln.success(), p_ln.stderr);
+
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(link_pkg),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `skargo build --lib from symlinked cwd failed:\n${p_build.stdout}\n${
+        p_build.stderr
+      }`,
+    );
+
+    sklibs = FileSystem.readFilesRecursive(Path.join(real_pkg, "target"), f ->
+      f.endsWith("libsymlib.sklib")
+    );
+    T.expectEq(sklibs.size(), 1);
+    p_meta = System.popen{
+      args => Array["llvm-ar", "p", sklibs[0], "lib.skmeta"],
+    }.fromSuccess();
+    T.expectTrue(p_meta.success(), p_meta.stderr);
+    T.expectTrue(
+      p_meta.stdout.contains("src/lib.sk"),
+      `expected relative src/lib.sk in sklib metadata:\n${p_meta.stdout}`,
+    );
+    T.expectFalse(
+      p_meta.stdout.contains("../"),
+      `expected no '../' traversal in sklib metadata:\n${p_meta.stdout}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
