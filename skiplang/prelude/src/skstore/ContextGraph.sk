@@ -3366,6 +3366,11 @@ private fun syncStageMountsAndOverlay(
   if (mountDirty) {
     runStageUpdate(spec, mctx);
     Success((mctx.clone(), true))
+  } else if (mctx.hasPendingUpdates()) {
+    // Flush updated `LazyMountBaseFile` snapshots for newly-warmed unobserved
+    // keys without invalidating observed readers or re-running `postUpdate`.
+    mctx.update();
+    Success((mctx.clone(), true))
   } else {
     Success((ctx, false))
   }

@@ -3357,4 +3357,109 @@ fun testContextGraphForkStrictRejectsUntouchedParentChangedStage(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphForkLazyMountSyncCommitsNewUnobservedKeys(): void {
+  aInDir = SKStore.DirName::create("/cgf_lm/a/in/");
+  aLazyDir = SKStore.DirName::create("/cgf_lm/a/lazy/");
+  aWarmDir = SKStore.DirName::create("/cgf_lm/a/warm/");
+  bMntDir = SKStore.DirName::create("/cgf_lm/b/mnt/");
+  bTrigDir = SKStore.DirName::create("/cgf_lm/b/trig/");
+  bOutDir = SKStore.DirName::create("/cgf_lm/b/out/");
+  aInH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aInDir);
+  bLmH = SKStore.LazyMountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    bMntDir,
+  );
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      lz = g.lazy(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aLazyDir,
+        (r, _, k) ~> {
+          v = r.maybeGet(inp, k).map(f -> f.value).default(0);
+          Array[SKStore.IntFile(v * 2)]
+        },
+      ){collect => false};
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aWarmDir,
+        (r, w, k, _) ~> {
+          r.maybeGet(lz, k).each(f -> w.set(k, f))
+        },
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "b",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "a",
+        sourceDir => aLazyDir,
+        mountName => bMntDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      lm = g.mountLazy(
+        bMntDir,
+        ups["a"],
+        aLazyDir,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+      );
+      trig = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bTrigDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.map(
+        trig,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bOutDir,
+        (r, w, k, _) ~> {
+          // Only observes key 1! Key 2 is unobserved.
+          v = r.maybeGet(lm, SKStore.IID(1)).map(f -> f.value).default(-1);
+          w.set(k, SKStore.IntFile(v))
+        },
+      )
+    },
+  };
+  _ = graph.run{};
+  T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 1)), Some(20));
+
+  // Partial fork run on `a` ONLY (does NOT run `b`): warms unobserved key 2!
+  fk = graph.fork{};
+  _ = fk.run{
+    targets => Some(Array["a"]),
+    inputs => Map[
+      "a" => tx ~> tx.set(aInH, SKStore.IID(2), SKStore.IntFile(25)),
+    ],
+  };
+  T.expectTrue(fk.merge{}.isSuccess());
+
+  // `syncStageMountsAndOverlay` must have committed the updated
+  // `LazyMountBaseFile` on `b` so unobserved key 2 is visible via `unsafePeek`!
+  T.expectEq(
+    graph.read("b", ctx ->
+      bLmH.unsafePeek(ctx, SKStore.IID(2)).map(arr -> arr[0].value)
+    ),
+    Some(50),
+  );
+  graph.close()
+}
+
 module end;
