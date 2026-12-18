@@ -3797,11 +3797,21 @@ mutable class ServiceRuntime<Handles: frozen>(
       )
     | _ -> void
     };
-    if (percentDecode(rawPath, false, limits.maxPathBytes).isNone()) {
-      return static::errorHttpResponse(
-        ServiceError::badRequest("Invalid UTF-8 in request path"),
-      )
+    // Percent-decode each path segment up front. Built-in routes match the
+    // decoded segments, consistent with matchPathTemplate for user-defined
+    // routes, so percent-encoded literals (e.g. `/%68ealth`) resolve instead
+    // of returning 404, and malformed encodings are rejected here.
+    decodedSegs = mutable Vector<String>[];
+    for (rawSeg in rawPath.split("/")) {
+      percentDecode(rawSeg) match {
+      | Some(decoded) -> decodedSegs.push(decoded)
+      | None() ->
+        return static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in request path"),
+        )
+      }
     };
+    pathSegs = decodedSegs.toArray();
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
     } else {
@@ -3844,7 +3854,11 @@ mutable class ServiceRuntime<Handles: frozen>(
     };
     effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
 
-    if (rawPath == "/health") {
+    if (
+      pathSegs.size() == 2 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "health"
+    ) {
       if (meth != "GET") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use GET for /health"),
@@ -3862,7 +3876,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       );
       return HttpResponse(200, "application/json", body.encode())
     };
-    if (rawPath == "/openapi.json") {
+    if (
+      pathSegs.size() == 2 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "openapi.json"
+    ) {
       if (meth != "GET") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use GET for /openapi.json"),
@@ -3871,7 +3889,7 @@ mutable class ServiceRuntime<Handles: frozen>(
       };
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
-    if (rawPath == "/rpc") {
+    if (pathSegs.size() == 2 && pathSegs[0].isEmpty() && pathSegs[1] == "rpc") {
       if (meth != "POST") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use POST for /rpc"),
@@ -3892,68 +3910,63 @@ mutable class ServiceRuntime<Handles: frozen>(
       };
       return HttpResponse(200, "application/json", rpcResult)
     };
-    if (rawPath.startsWith("/jobs/")) {
-      rawJobSeg = rawPath.stripPrefix("/jobs/");
-      if (!rawJobSeg.isEmpty() && !rawJobSeg.contains("/")) {
-        if (meth != "GET") {
-          return static::errorHttpResponse(
-            ServiceError::methodNotAllowed("Use GET for /jobs/<id>"),
-            Map["Allow" => "GET"],
-          )
-        };
-        callerOpt: ?Principal = this.service.authProvider match {
-        | None() -> None()
-        | Some(provider) ->
-          static::invokeAuthProvider(provider, normHeaders) match {
-          | Failure(err) ->
-            hdrs = if (err.status == 401) {
-              Map["WWW-Authenticate" => "Bearer"]
-            } else {
-              Map[]
-            };
-            return static::errorHttpResponse(err, hdrs)
-          | Success(p) -> Some(p)
-          }
-        };
-        jobId = percentDecode(rawJobSeg, false, limits.maxPathBytes) match {
-        | Some(decoded) -> decoded
-        | None() ->
-          return static::errorHttpResponse(
-            ServiceError::badRequest("Invalid UTF-8 in job id"),
-          )
-        };
-        return this.getJob(jobId) match {
-        | None() ->
+    if (
+      pathSegs.size() == 3 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "jobs" &&
+      !pathSegs[2].isEmpty()
+    ) {
+      if (meth != "GET") {
+        return static::errorHttpResponse(
+          ServiceError::methodNotAllowed("Use GET for /jobs/<id>"),
+          Map["Allow" => "GET"],
+        )
+      };
+      callerOpt: ?Principal = this.service.authProvider match {
+      | None() -> None()
+      | Some(provider) ->
+        static::invokeAuthProvider(provider, normHeaders) match {
+        | Failure(err) ->
+          hdrs = if (err.status == 401) {
+            Map["WWW-Authenticate" => "Bearer"]
+          } else {
+            Map[]
+          };
+          return static::errorHttpResponse(err, hdrs)
+        | Success(p) -> Some(p)
+        }
+      };
+      jobId = pathSegs[2];
+      return this.getJob(jobId) match {
+      | None() ->
+        static::errorHttpResponse(
+          ServiceError::notFound(`Job '${jobId}' not found`),
+        )
+      | Some(rec) ->
+        (rec.owner, callerOpt) match {
+        | (Some(_), None()) ->
           static::errorHttpResponse(
-            ServiceError::notFound(`Job '${jobId}' not found`),
+            ServiceError::unauthorized("Authentication required"),
+            Map["WWW-Authenticate" => "Bearer"],
           )
-        | Some(rec) ->
-          (rec.owner, callerOpt) match {
-          | (Some(_), None()) ->
-            static::errorHttpResponse(
-              ServiceError::unauthorized("Authentication required"),
-              Map["WWW-Authenticate" => "Bearer"],
-            )
-          | (
-            Some(owner),
-            Some(caller),
-          ) if (caller.subject != owner && !caller.hasRole("admin")) ->
-            static::errorHttpResponse(
-              ServiceError::forbidden("Cannot inspect another user's job"),
-            )
-          | (None(), Some(caller)) if (!caller.hasRole("admin")) ->
-            // Jobs created without a principal (e.g. via CLI or an
-            // unauthenticated call on an op that does not require auth) are
-            // visible only to administrators when an authProvider is
-            // configured, so any authenticated user cannot enumerate them.
-            static::errorHttpResponse(
-              ServiceError::forbidden(
-                "Jobs without an owner are restricted to administrators",
-              ),
-            )
-          | _ ->
-            HttpResponse(200, "application/json", rec.toHttpJson().encode())
-          }
+        | (
+          Some(owner),
+          Some(caller),
+        ) if (caller.subject != owner && !caller.hasRole("admin")) ->
+          static::errorHttpResponse(
+            ServiceError::forbidden("Cannot inspect another user's job"),
+          )
+        | (None(), Some(caller)) if (!caller.hasRole("admin")) ->
+          // Jobs created without a principal (e.g. via CLI or an
+          // unauthenticated call on an op that does not require auth) are
+          // visible only to administrators when an authProvider is
+          // configured, so any authenticated user cannot enumerate them.
+          static::errorHttpResponse(
+            ServiceError::forbidden(
+              "Jobs without an owner are restricted to administrators",
+            ),
+          )
+        | _ -> HttpResponse(200, "application/json", rec.toHttpJson().encode())
         }
       }
     };

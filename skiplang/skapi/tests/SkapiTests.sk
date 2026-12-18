@@ -3515,4 +3515,55 @@ fun testSkapiOwnerlessJobVisibilityRequiresAdmin(): void {
   }
 }
 
+private fun percentEncodeFirstChar(s: String): String {
+  chars = s.chars();
+  c0 = chars[0].code();
+  hex = "0123456789ABCDEF".chars();
+  encoded0 = `%${hex[c0.ushr(4)]}${hex[c0.and(15)]}`;
+  rest = String::fromChars(chars.toArray().slice(1, chars.size()));
+  encoded0 + rest
+}
+
+@test
+fun testSkapiBuiltinRoutesMatchPercentDecodedSegments(): void {
+  b = Skapi.ServiceBuilder::create(
+    "pct-routes",
+    "1.0.0",
+    "percent-decoded builtin routes",
+    _ ~> 0,
+  );
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    // Percent-encoded literals resolve to the built-in routes, consistent
+    // with user-defined route matching.
+    T.expectEq(rt.dispatchHttp("GET", "/%68ealth").status, 200);
+    T.expectEq(rt.dispatchHttp("GET", "/%6Fpenapi.json").status, 200);
+
+    acc = rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}");
+    T.expectEq(acc.status, 202);
+    jobId = JSON.decode(acc.body).expectObject()["jobId"].expectString();
+
+    // Encoded `jobs` literal resolves to the jobs route.
+    T.expectEq(rt.dispatchHttp("GET", `/%6Aobs/${jobId}`).status, 200);
+    // Percent-encoded characters inside the id segment decode as before.
+    T.expectEq(
+      rt.dispatchHttp("GET", `/jobs/${percentEncodeFirstChar(jobId)}`).status,
+      200,
+    );
+
+    // Non-matching shapes still fall through to 404.
+    T.expectEq(rt.dispatchHttp("GET", "/health/").status, 404);
+    T.expectEq(rt.dispatchHttp("GET", "/jobs").status, 404);
+    T.expectEq(rt.dispatchHttp("GET", "/jobs/a/b").status, 404);
+
+    // Malformed percent-encoding is still rejected with 400.
+    T.expectEq(rt.dispatchHttp("GET", "/%ZZ").status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
