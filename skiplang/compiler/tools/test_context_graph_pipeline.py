@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ STAGE_RE = re.compile(
     r"cloned=(?P<cloned>true|false) rebased=(?P<rebased>true|false) "
     r"tick=(?P<tick>\d+)$"
 )
+LINK_RE = re.compile(r"^\[cg-link\]\s+(?P<rest>.+)$")
 
 
 def parse_cg_trace(stderr):
@@ -42,6 +44,20 @@ def parse_cg_trace(stderr):
                 "tick": int(m.group("tick")),
             }
     return stages
+
+
+def parse_cg_link_trace(stderr):
+    events = []
+    for line in stderr.splitlines():
+        m = LINK_RE.match(line.strip())
+        if m:
+            entry = {}
+            for tok in m.group("rest").split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    entry[k] = v
+            events.append(entry)
+    return events
 
 
 def find_stage(stages, prefix):
@@ -86,6 +102,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
         env = dict(os.environ)
         env.pop("SKC_FORCE_REBASE", None)
         env.pop("SKC_REBASE_AFTER", None)
+        env.pop("SKC_LINKER", None)
         env["SKC_CG_TRACE"] = "1"
         if extra_env:
             env.update(extra_env)
@@ -209,7 +226,10 @@ class ContextGraphPipelineTests(unittest.TestCase):
         )
         st4 = parse_cg_trace(res4.stderr)
         self.assertFalse(find_stage(st4, "frontend/")["executed"])
-        self.assertTrue(find_stage(st4, "backend/")["executed"])
+        be4 = find_stage(st4, "backend/")
+        self.assertTrue(be4["executed"])
+        self.assertTrue(be4["cloned"])
+        self.assertFalse(be4["rebased"])
         self.assertTrue(find_stage(st4, "link/")["executed"])
         self.assertEqual(
             subprocess.check_output([alt_dev], text=True).strip(), "alt:42"
@@ -915,6 +935,220 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         self.assertTrue(fe8["executed"])
         self.assertTrue(fe8["rebased"])
         self.assertIn("target-wasm32-tag", out_wasm_ll.read_text())
+
+    @unittest.skipUnless(
+        shutil.which("clang++") and shutil.which("ld.lld"),
+        "requires clang++ and ld.lld",
+    )
+    def test_in_process_filin_and_shared_declbuild_sibling_overlay(self):
+        c_src = self.write(
+            "csrc/calc.c",
+            "#include <stdint.h>\n"
+            "extern const unsigned char res_tag_bin[];\n"
+            "extern const uint32_t res_tag_bin_len;\n"
+            "int64_t c_val(void) { return 30 + (int64_t)res_tag_bin_len; }\n",
+        )
+        res_file = self.write("res/tag.bin", b"12345")
+        shared_sk = self.write(
+            "src/shared.sk",
+            "module App;\n"
+            '@cpp_extern("c_val")\n'
+            "@no_alloc\n"
+            "native fun cVal(): Int;\n"
+            "fun bonus(): Int { 1 }\n"
+            "fun entryA(): void { print_string(`A:${cVal() + bonus()}`) }\n"
+            "fun entryB(): void { print_string(`B:${cVal() + bonus() + 10}`) }\n"
+            "module end;\n",
+        )
+        plan = self.write(
+            "plan.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(shared_sk))}]
+
+[[c]]
+module = "app"
+name = "calc"
+base-dir = {json.dumps(str(self.root))}
+source = {json.dumps(str(c_src))}
+compiler = "clang"
+flags = ["-O0"]
+
+[[resource]]
+module = "app"
+rel-path = "res/tag.bin"
+abs-path = {json.dumps(str(res_file))}
+symbol = "res_tag_bin"
+""",
+        )
+
+        bin_a = self.root / "target" / "bin_a"
+        bin_b = self.root / "target" / "bin_b"
+        args_a = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "-O0",
+            "--no-inline",
+            "--export-function-as",
+            "App.entryA=skip_main",
+            "-o",
+            str(bin_a),
+        ]
+        args_b = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "-O0",
+            "--no-inline",
+            "--export-function-as",
+            "App.entryB=skip_main",
+            "-o",
+            str(bin_b),
+        ]
+
+        # 1. Cold build of bin_a links in-process with Filin inside state.db
+        #    (zero separate .filin.db sidecar).
+        r1 = self.run_skc(args_a)
+        st1 = parse_cg_trace(r1.stderr)
+        lk1 = parse_cg_link_trace(r1.stderr)
+        self.assertTrue(find_stage(st1, "frontend/")["executed"])
+        self.assertTrue(find_stage(st1, "declbuild/c/")["executed"])
+        self.assertTrue(find_stage(st1, "declbuild/res/")["executed"])
+        self.assertTrue(find_stage(st1, "backend/")["executed"])
+        self.assertTrue(find_stage(st1, "link/")["executed"])
+        self.assertEqual(len(lk1), 1)
+        self.assertEqual(lk1[0].get("linker"), "filin")
+        self.assertEqual(lk1[0].get("incremental"), "false")
+        self.assertEqual(list(self.root.rglob("*.filin.db*")), [])
+        self.assertEqual(
+            subprocess.check_output([bin_a], text=True).strip(), "A:36"
+        )
+
+        # 2. Sibling binary bin_b shares frontend, declbuild/c, AND declbuild/res
+        #    in O(1) (`executed=false`), overlays backend (`cloned=true`), and
+        #    links in-process via Filin.
+        r2 = self.run_skc(args_b)
+        st2 = parse_cg_trace(r2.stderr)
+        lk2 = parse_cg_link_trace(r2.stderr)
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertFalse(find_stage(st2, "declbuild/c/")["executed"])
+        self.assertFalse(find_stage(st2, "declbuild/res/")["executed"])
+        be2 = find_stage(st2, "backend/")
+        self.assertTrue(be2["executed"])
+        self.assertTrue(be2["cloned"])
+        self.assertFalse(be2["rebased"])
+        self.assertTrue(find_stage(st2, "link/")["executed"])
+        self.assertEqual(len(lk2), 1)
+        self.assertEqual(lk2[0].get("linker"), "filin")
+        self.assertEqual(
+            subprocess.check_output([bin_b], text=True).strip(), "B:46"
+        )
+
+        # 3. 1-function Skip edit on bin_a -> Filin patches incrementally in place
+        #    (`incremental=true`) while declbuild/c + declbuild/res skip!
+        self.write(
+            "src/shared.sk",
+            "module App;\n"
+            '@cpp_extern("c_val")\n'
+            "@no_alloc\n"
+            "native fun cVal(): Int;\n"
+            "fun bonus(): Int { 7 }\n"
+            "fun entryA(): void { print_string(`A:${cVal() + bonus()}`) }\n"
+            "fun entryB(): void { print_string(`B:${cVal() + bonus() + 10}`) }\n"
+            "module end;\n",
+        )
+        r3 = self.run_skc(args_a)
+        st3 = parse_cg_trace(r3.stderr)
+        lk3 = parse_cg_link_trace(r3.stderr)
+        self.assertFalse(find_stage(st3, "declbuild/c/")["executed"])
+        self.assertFalse(find_stage(st3, "declbuild/res/")["executed"])
+        self.assertTrue(find_stage(st3, "backend/")["executed"])
+        self.assertTrue(find_stage(st3, "link/")["executed"])
+        self.assertEqual(len(lk3), 1)
+        self.assertEqual(lk3[0].get("linker"), "filin")
+        self.assertEqual(lk3[0].get("incremental"), "true")
+        self.assertEqual(
+            subprocess.check_output([bin_a], text=True).strip(), "A:42"
+        )
+        # Sibling binary `bin_b` must remain intact after incremental relink of `bin_a`.
+        self.assertEqual(
+            subprocess.check_output([bin_b], text=True).strip(), "B:46"
+        )
+
+        # 4. Deleting output binary triggers only link/ and Filin recreates it.
+        bin_a.unlink()
+        r4 = self.run_skc(args_a)
+        st4 = parse_cg_trace(r4.stderr)
+        lk4 = parse_cg_link_trace(r4.stderr)
+        self.assertFalse(find_stage(st4, "frontend/")["executed"])
+        self.assertFalse(find_stage(st4, "backend/")["executed"])
+        self.assertTrue(find_stage(st4, "link/")["executed"])
+        self.assertEqual(len(lk4), 1)
+        self.assertEqual(lk4[0].get("linker"), "filin")
+        self.assertEqual(lk4[0].get("incremental"), "false")
+        self.assertEqual(
+            subprocess.check_output([bin_a], text=True).strip(), "A:42"
+        )
+
+        # 5. SKC_LINKER=lld forces lld fallback AND removes any stale
+        #    standalone `<out>.filin.db` (invariant P9); subsequent
+        #    SKC_LINKER=auto re-engages Filin cleanly (disk sync invalidated).
+        stale_db = Path(f"{bin_a}.filin.db")
+        stale_db.write_text("stale-db", encoding="utf-8")
+        self.assertTrue(stale_db.exists())
+        self.write(
+            "src/shared.sk",
+            "module App;\n"
+            '@cpp_extern("c_val")\n'
+            "@no_alloc\n"
+            "native fun cVal(): Int;\n"
+            "fun bonus(): Int { 8 }\n"
+            "fun entryA(): void { print_string(`A:${cVal() + bonus()}`) }\n"
+            "fun entryB(): void { print_string(`B:${cVal() + bonus() + 10}`) }\n"
+            "module end;\n",
+        )
+        r5 = self.run_skc(args_a, extra_env={"SKC_LINKER": "lld"})
+        lk5 = parse_cg_link_trace(r5.stderr)
+        self.assertEqual(len(lk5), 1)
+        self.assertEqual(lk5[0].get("linker"), "lld")
+        self.assertFalse(stale_db.exists())
+        self.assertEqual(
+            subprocess.check_output([bin_a], text=True).strip(), "A:43"
+        )
+
+        # 6. SKC_LINKER=filin fails strictly when driver probe is declined
+        #    (e.g. response file `@rsp` in --link-args).
+        rsp_file = self.write("extra.rsp", "")
+        r_strict = self.run_skc(
+            args_a + ["--link-args", f"@{rsp_file}"],
+            extra_env={"SKC_LINKER": "filin"},
+            expect_ok=False,
+        )
+        self.assertIn("filin:", r_strict.stderr)
+
+        self.write(
+            "src/shared.sk",
+            "module App;\n"
+            '@cpp_extern("c_val")\n'
+            "@no_alloc\n"
+            "native fun cVal(): Int;\n"
+            "fun bonus(): Int { 9 }\n"
+            "fun entryA(): void { print_string(`A:${cVal() + bonus()}`) }\n"
+            "fun entryB(): void { print_string(`B:${cVal() + bonus() + 10}`) }\n"
+            "module end;\n",
+        )
+        r6 = self.run_skc(args_a)
+        lk6 = parse_cg_link_trace(r6.stderr)
+        self.assertEqual(len(lk6), 1)
+        self.assertEqual(lk6[0].get("linker"), "filin")
+        self.assertEqual(lk6[0].get("incremental"), "false")
+        self.assertEqual(
+            subprocess.check_output([bin_a], text=True).strip(), "A:44"
+        )
 
 
 if __name__ == "__main__":

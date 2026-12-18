@@ -5,10 +5,19 @@
 
 module Filin;
 
+base class ElfParsedResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfParsedResult {
+    f match {
+    | x @ ElfParsedResult _ -> x
+    | _ -> invariant_violation("Expected ElfParsedResult")
+    }
+  }
+}
 class ElfObjectFile(
   obj: ElfObject,
   rawBytes: Array<UInt8>, // zero-copy pointer-shared with interned `inputs` bytes
-) extends SKStore.File
+) extends ElfParsedResult
+class ElfParsedErr(status: FilinGraphStatus) extends ElfParsedResult
 
 class ElfDefinedSymFile(
   objId: String,
@@ -161,24 +170,74 @@ class ElfSecLayoutFile(
   winnerSyms: Array<(String, Int, Int, Int, Int, Bool)>,
 ) extends SKStore.File
 
+base class ElfRelocatedResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfRelocatedResult {
+    f match {
+    | x @ ElfRelocatedResult _ -> x
+    | _ -> invariant_violation("Expected ElfRelocatedResult")
+    }
+  }
+}
 class ElfRelocatedObjectFile(
   // Patched (secIdx, fileOff, vaddr, slotSize, isNoBits, isEhFrame, rawBytes)
   sections: Array<(Int, Int, Int, Int, Bool, Bool, Array<UInt8>)>,
   // 32-byte SHA-256 over live relocated section contents (for deterministic build-id)
   contentDigest: Array<UInt8>,
-) extends SKStore.File
+) extends ElfRelocatedResult
+class ElfRelocatedErr(status: FilinGraphStatus) extends ElfRelocatedResult
 
 class ElfEhFrameFile(
-  // Extracted (vaddr, rawBytes) for live `.eh_frame` sections of this object.
-  ehSecs: Array<(Int, Array<UInt8>)>,
+  // Pre-parsed `(initPc, fdeVaddr)` FDE entries for live `.eh_frame` sections
+  // of this object so editing 1 `.o` never re-parses unaffected objects.
+  fdes: Array<(Int, Int)>,
 ) extends SKStore.File
 
+base class ElfEhLayoutResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfEhLayoutResult {
+    f match {
+    | x @ ElfEhLayoutResult _ -> x
+    | _ -> invariant_violation("Expected ElfEhLayoutResult")
+    }
+  }
+}
+class ElfEhLayoutFile(
+  hasEhFrame: Bool,
+  objectIds: Array<String>,
+  baseAddr: Int,
+  rxEnd: Int,
+  firstEhFrameVaddr: Int,
+  ehHdrVaddr: Int,
+) extends ElfEhLayoutResult
+class ElfEhLayoutErr(status: FilinGraphStatus) extends ElfEhLayoutResult
+
+base class ElfEhFrameHdrResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfEhFrameHdrResult {
+    f match {
+    | x @ ElfEhFrameHdrResult _ -> x
+    | _ -> invariant_violation("Expected ElfEhFrameHdrResult")
+    }
+  }
+}
 class ElfEhFrameHdrFile(
   bytes: Array<UInt8>,
   actualSize: Int,
-) extends SKStore.File
+) extends ElfEhFrameHdrResult
+class ElfEhFrameHdrErr(status: FilinGraphStatus) extends ElfEhFrameHdrResult
 
-class ElfLayoutPlanFile(
+base class ElfImageLayoutResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfImageLayoutResult {
+    f match {
+    | x @ ElfImageLayoutResult _ -> x
+    | _ -> invariant_violation("Expected ElfImageLayoutResult")
+    }
+  }
+}
+class ElfImageLayoutErr(status: FilinGraphStatus) extends ElfImageLayoutResult
+
+// Header/segment/GOT/PLT layout subset consumed by `imageMetaDir` — excludes
+// `globalWinners`, `secLayouts`, and `dynExports` so non-layout symbol renames
+// (e.g. `sk.str.<hash>`) cut off `imageMetaDir` and `ehFrameHdrDir` in O(1)!
+class ElfImageLayoutFile(
   objectIds: Array<String>,
   machine: Int,
   isDynImage: Bool,
@@ -273,14 +332,58 @@ class ElfLayoutPlanFile(
   localRelRelas: Array<(Int, Int)>,
   // Global ET_DYN RELATIVE relas resolved via `objExports`: (placeVaddr, defObjId, symName, addend)
   globalRelRelaSpecs: Array<(Int, String, String, Int)>,
+) extends ElfImageLayoutResult
+
+base class ElfLayoutResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfLayoutResult {
+    f match {
+    | x @ ElfLayoutResult _ -> x
+    | _ -> invariant_violation("Expected ElfLayoutResult")
+    }
+  }
+}
+class ElfLayoutPlanFile(
+  img: ElfImageLayoutFile,
   // Synthetic + dynamic + weak-undef GOT table for `"__dyn__"`
   dynExports: ElfObjExportsFile,
   // Global winners for tail `.symtab`/`.debug_*`: (symName, objId, symIndex, isWeak, isCommon, mergedSize)
   globalWinners: Array<(String, String, Int, Bool, Bool, Int)>,
   // Per-object layouts
   secLayouts: Array<(String, ElfSecLayoutFile)>,
+) extends ElfLayoutResult
+class ElfLayoutErr(status: FilinGraphStatus) extends ElfLayoutResult
+
+class ElfObjWinnersFile(
+  // Winning globals owned by this object: (symName, symIndex, isCommon, mergedSize)
+  winners: Array<(String, Int, Bool, Int)>,
 ) extends SKStore.File
 
+class ElfTailShndxMetaFile(
+  rwStart: Int,
+  tlsVaddr: Int,
+  tdataShndx: Int,
+  tbssShndx: Int,
+) extends SKStore.File
+
+class ElfObjSymChunkFile(
+  localSymBytes: Array<UInt8>,
+  localSymCount: Int,
+  localStrBytes: Array<UInt8>,
+  globalSymBytes: Array<UInt8>,
+  globalSymCount: Int,
+  globalStrBytes: Array<UInt8>,
+  hasDebug: Bool,
+  chunkDigest: Array<UInt8>,
+) extends SKStore.File
+
+base class ElfImageMetaResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfImageMetaResult {
+    f match {
+    | x @ ElfImageMetaResult _ -> x
+    | _ -> invariant_violation("Expected ElfImageMetaResult")
+    }
+  }
+}
 class ElfImageMetaFile(
   objectIds: Array<String>,
   machine: Int,
@@ -320,13 +423,16 @@ class ElfImageMetaFile(
   dynsymSize: Int,
   dynstrVaddr: Int,
   dynstrSize: Int,
-  templateBytes: Array<UInt8>,
+  // Sparse non-zero ELF template patches `(fileOffset, bytes)` — never
+  // allocates, hashes, or persists a dense `totalFileSize` zero buffer!
+  templatePatches: Array<(Int, Array<UInt8>)>,
   templateDigest: Array<UInt8>,
   initVaddr: Int = 0,
   initEnd: Int = 0,
   finiVaddr: Int = 0,
   finiEnd: Int = 0,
-) extends SKStore.File
+) extends ElfImageMetaResult
+class ElfImageMetaErr(status: FilinGraphStatus) extends ElfImageMetaResult
 
 // Tracks canonical path, stat metadata, content fingerprint, and SKStore tick
 // already flushed to `outPath` on disk so external overwrites invalidate in-place patching.
@@ -817,7 +923,15 @@ private fun parseCieFdeEncoding(
   augStart = p;
   while (p < recEnd && ehBytes[p].toInt() != 0) !p = p + 1;
   if (p >= recEnd) return 0x1B;
-  augStr = String::fromUtf8(ehBytes.slice(augStart, p));
+  augStrOpt = try {
+    Some(String::fromUtf8(ehBytes.slice(augStart, p)))
+  } catch {
+  | _ -> None()
+  };
+  augStr = augStrOpt match {
+  | Some(s) -> s
+  | None() -> return 0x1B
+  };
   !p = p + 1; // skip NUL
   if (augStr.contains("eh")) {
     !p = p + 8;
@@ -1346,11 +1460,7 @@ private fun buildEhFrameHdrFromDir(
   allFdes = mutable Vector<(Int, Int)>[];
   for (id in objectIds) {
     ehFrameDir.maybeGet(context, SKStore.SID(id)).each(ef -> {
-      for ((vaddr, rawBytes) in ef.ehSecs) {
-        if (!rawBytes.isEmpty()) {
-          collectEhFrameFdes(rawBytes, vaddr, allFdes)
-        }
-      }
+      for (fde in ef.fdes) allFdes.push(fde)
     })
   };
   liveFdes = allFdes
@@ -3588,89 +3698,91 @@ private fun computeElfLayoutPure(
   };
 
   ElfLayoutPlanFile(
-    objectIds,
-    machine,
-    isDynImage,
-    isDynamic,
-    hasInterp,
-    baseAddr,
-    numPhdrs,
-    buildIdVaddr,
-    buildIdSize,
-    interpVaddr,
-    interpBytes,
-    hashVaddr,
-    hashBuckets,
-    numDynSyms,
-    dynsymVaddr,
-    dynsymSize,
-    dynstrVaddr,
-    dynstrBytes,
-    neededNameOffs.toArray(),
-    sonameOff,
-    runpathNameOff,
-    dynSymNames.toArray(),
-    dynSymIsWeak.toArray(),
-    dynSymNameOffs.toArray(),
-    exportedDynSyms.toArray(),
-    relaDynVaddr,
-    relaDynSize,
-    relaPltVaddr,
-    relaPltSize,
-    pltVaddr,
-    pltGotVaddr,
-    hasJumpSlots,
-    initVaddr,
-    initEnd,
-    finiVaddr,
-    finiEnd,
-    rodataStart,
-    rodataSize,
-    hasEhFrame,
-    firstEhFrameVaddr,
-    ehFrameSize,
-    ehHdrVaddr,
-    ehHdrMaxSize,
-    rxEnd,
-    rxFileSize,
-    rwStart,
-    rwFileOffset,
-    rwFileSize,
-    rwFileszEnd,
-    rwMemSize,
-    totalFileSize,
-    hasRelro,
-    relroSize,
-    dynamicVaddr,
-    dynamicSize,
-    dynGotVaddr,
-    allGotStart,
-    allGotSize,
-    preinitArrayStart,
-    preinitArrayEnd,
-    initArrayStart,
-    initArrayEnd,
-    finiArrayStart,
-    finiArrayEnd,
-    hasTls,
-    hasStaticTls,
-    tlsVaddr,
-    tlsFilesz,
-    tlsMemsz,
-    tlsAlign,
-    gotAddrStart,
-    gotSlotCount,
-    entryObjId,
-    localGotEntries.toArray(),
-    globalGotSpecs.toArray(),
-    globalGotTpSpecs.toArray(),
-    globDatRelas.toArray(),
-    tpOff64Relas.toArray(),
-    globalTpOff64Specs.toArray(),
-    jumpSlotSpecs.toArray(),
-    dynDataRelas.toArray(),
-    localRelRelas.toArray(),
-    globalRelRelaSpecs.toArray(),
+    ElfImageLayoutFile(
+      objectIds,
+      machine,
+      isDynImage,
+      isDynamic,
+      hasInterp,
+      baseAddr,
+      numPhdrs,
+      buildIdVaddr,
+      buildIdSize,
+      interpVaddr,
+      interpBytes,
+      hashVaddr,
+      hashBuckets,
+      numDynSyms,
+      dynsymVaddr,
+      dynsymSize,
+      dynstrVaddr,
+      dynstrBytes,
+      neededNameOffs.toArray(),
+      sonameOff,
+      runpathNameOff,
+      dynSymNames.toArray(),
+      dynSymIsWeak.toArray(),
+      dynSymNameOffs.toArray(),
+      exportedDynSyms.toArray(),
+      relaDynVaddr,
+      relaDynSize,
+      relaPltVaddr,
+      relaPltSize,
+      pltVaddr,
+      pltGotVaddr,
+      hasJumpSlots,
+      initVaddr,
+      initEnd,
+      finiVaddr,
+      finiEnd,
+      rodataStart,
+      rodataSize,
+      hasEhFrame,
+      firstEhFrameVaddr,
+      ehFrameSize,
+      ehHdrVaddr,
+      ehHdrMaxSize,
+      rxEnd,
+      rxFileSize,
+      rwStart,
+      rwFileOffset,
+      rwFileSize,
+      rwFileszEnd,
+      rwMemSize,
+      totalFileSize,
+      hasRelro,
+      relroSize,
+      dynamicVaddr,
+      dynamicSize,
+      dynGotVaddr,
+      allGotStart,
+      allGotSize,
+      preinitArrayStart,
+      preinitArrayEnd,
+      initArrayStart,
+      initArrayEnd,
+      finiArrayStart,
+      finiArrayEnd,
+      hasTls,
+      hasStaticTls,
+      tlsVaddr,
+      tlsFilesz,
+      tlsMemsz,
+      tlsAlign,
+      gotAddrStart,
+      gotSlotCount,
+      entryObjId,
+      localGotEntries.toArray(),
+      globalGotSpecs.toArray(),
+      globalGotTpSpecs.toArray(),
+      globDatRelas.toArray(),
+      tpOff64Relas.toArray(),
+      globalTpOff64Specs.toArray(),
+      jumpSlotSpecs.toArray(),
+      dynDataRelas.toArray(),
+      localRelRelas.toArray(),
+      globalRelRelaSpecs.toArray(),
+    ),
     dynExports,
     globalWinners.toArray(),
     secLayouts.toArray(),
@@ -3724,12 +3836,35 @@ private fun fillElfNopRange(
   }
 }
 
+private fun computeSparseTemplateDigest(
+  totalFileSize: Int,
+  initVaddr: Int,
+  initEnd: Int,
+  finiVaddr: Int,
+  finiEnd: Int,
+  patches: Array<(Int, Array<UInt8>)>,
+): Array<UInt8> {
+  w = mutable BinWriter();
+  w.writeU64LE(totalFileSize);
+  w.writeU64LE(initVaddr);
+  w.writeU64LE(initEnd);
+  w.writeU64LE(finiVaddr);
+  w.writeU64LE(finiEnd);
+  w.writeU32LE(patches.size());
+  for ((off, data) in patches) {
+    w.writeU64LE(off);
+    w.writeU32LE(data.size());
+    w.writeBytes(data)
+  };
+  sha256(w.toArray())
+}
+
 // Pure ELF64 header, Phdrs, `.interp`, `.hash`, `.dynsym`, `.dynstr`,
 // `.rela.dyn`, `.rela.plt`, `.plt`, `.dynamic`, and `.got` builder driven purely by SKStore!
 private fun buildElfImageMetaPure(
   context: mutable SKStore.Context,
   config: ElfLinkConfig,
-  layout: ElfLayoutPlanFile,
+  layout: ElfImageLayoutFile,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
   ehHdrSizeDir: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
 ): ElfImageMetaFile {
@@ -3797,9 +3932,11 @@ private fun buildElfImageMetaPure(
       .each(tv -> relRelas.push((placeVaddr, tv + addend)))
   };
 
-  img = Array::mfill(layout.totalFileSize, UInt8::truncate(0));
+  patches = mutable Vector<(Int, Array<UInt8>)>[];
   blitAt = (off: Int, data: readonly Array<UInt8>) -> {
-    for ((i, b) in data.items()) img![off + i] = b
+    if (!data.isEmpty()) {
+      patches.push((off, Array::createFromItems(data)))
+    }
   };
 
   hdr = mutable BinWriter();
@@ -4160,24 +4297,15 @@ private fun buildElfImageMetaPure(
     layout.rwFileOffset + (layout.gotAddrStart - layout.rwStart),
     gotBytes,
   );
-  if (layout.initVaddr != 0 && layout.initEnd > layout.initVaddr) {
-    fillElfNopRange(
-      img,
-      layout.machine,
-      layout.initVaddr - baseAddr,
-      layout.initEnd - baseAddr,
-    )
-  };
-  if (layout.finiVaddr != 0 && layout.finiEnd > layout.finiVaddr) {
-    fillElfNopRange(
-      img,
-      layout.machine,
-      layout.finiVaddr - baseAddr,
-      layout.finiEnd - baseAddr,
-    )
-  };
-  imgFrozen = img.chill();
-  templateDigest = sha256(imgFrozen);
+  templatePatches = patches.toArray();
+  templateDigest = computeSparseTemplateDigest(
+    layout.totalFileSize,
+    layout.initVaddr,
+    layout.initEnd,
+    layout.finiVaddr,
+    layout.finiEnd,
+    templatePatches,
+  );
 
   ElfImageMetaFile(
     layout.objectIds,
@@ -4218,7 +4346,7 @@ private fun buildElfImageMetaPure(
     layout.dynsymSize,
     layout.dynstrVaddr,
     layout.dynstrBytes.size(),
-    imgFrozen,
+    templatePatches,
     templateDigest,
     layout.initVaddr,
     layout.initEnd,
@@ -4239,13 +4367,22 @@ class ElfObjTailInputFile(
 
 // Transient full ELF tail bytes (`.debug_*`, `.symtab`, `.strtab`, `.shstrtab`,
 // section headers) stored in `DSTransient()` so large tails never bloat state.db.
+base class ElfTailResult extends SKStore.File {
+  static fun castFile(f: SKStore.File): ElfTailResult {
+    f match {
+    | x @ ElfTailResult _ -> x
+    | _ -> invariant_violation("Expected ElfTailResult")
+    }
+  }
+}
 class ElfTailFile(
   tailBytes: Array<UInt8>,
   tailDigest: Array<UInt8>,
   shoff: Int,
   shnumField: Int,
   shstrndxField: Int,
-) extends SKStore.File
+) extends ElfTailResult
+class ElfTailErr(status: FilinGraphStatus) extends ElfTailResult
 
 // Tiny persisted projection of `ElfTailFile` (56 bytes) driving `tailMetaFeed`
 // and providing `tailDigest` for `--build-id` when the tail is unchanged.
@@ -4284,7 +4421,17 @@ private fun extractObjTailInput(ef: ElfObjectFile): ElfObjTailInputFile {
     normSecs = ef.obj.sections.map(sec ->
       sec with {fileOffset => 0, size => 0, relaOffset => 0, relaSize => 0}
     );
-    return ElfObjTailInputFile(ef.obj.id, normSecs, ef.obj.symbols, Array[])
+    // Strip assembler-temporary `.L*` local symbols (e.g. `.Lsk.str.<hash>`)
+    // while keeping symbol table indices intact so string literal edits cut
+    // off `objTailInputs` / `objSymChunks` / `tailDir` in O(1)!
+    normSyms = ef.obj.symbols.map(sym ->
+      if (sym.isLocal() && sym.name.startsWith(".L")) {
+        sym with {name => "", value => 0, size => 0}
+      } else {
+        sym
+      }
+    );
+    return ElfObjTailInputFile(ef.obj.id, normSecs, normSyms, Array[])
   };
   // Reserve byte 0 as sentinel so every compacted `.debug_*` section keeps
   // `fileOffset > 0` (matching `buildElfTailData`'s filter).
@@ -4330,110 +4477,352 @@ private fun extractObjTailInput(ef: ElfObjectFile): ElfObjTailInputFile {
   ElfObjTailInputFile(ef.obj.id, normSecs, ef.obj.symbols, debugBuf.chill())
 }
 
+private fun computeElfTailShndxMeta(
+  meta: ElfImageMetaFile,
+): ElfTailShndxMetaFile {
+  idx = 4; // [0] NULL, [1] .text, [2] .data, [3] .bss
+  if (meta.rodataSize > 0) !idx = idx + 1;
+  if (meta.hasEhFrame && meta.ehFrameSize > 0) !idx = idx + 1;
+  if (meta.allGotSize > 0) !idx = idx + 1;
+  if (meta.initArrayEnd > meta.initArrayStart) !idx = idx + 1;
+  if (meta.finiArrayEnd > meta.finiArrayStart) !idx = idx + 1;
+  tdataShndx = 2;
+  tbssShndx = 3;
+  if (meta.hasTls) {
+    if (meta.tlsFilesz > 0) {
+      !tdataShndx = idx;
+      !idx = idx + 1
+    };
+    if (meta.tlsMemsz > meta.tlsFilesz) {
+      !tbssShndx = idx
+    }
+  };
+  ElfTailShndxMetaFile(meta.rwStart, meta.tlsVaddr, tdataShndx, tbssShndx)
+}
+
+// Per-object incremental `.symtab` + `.strtab` pre-encoder: edits to 1 `.o`
+// only re-encode that single object; the other N-1 objects hit SKStore O(1)
+// equality cutoff!
+private fun computeElfObjSymChunk(
+  ctx: mutable SKStore.Context,
+  obj: ElfObjTailInputFile,
+  sl: ElfSecLayoutFile,
+  expOpt: ?ElfObjExportsFile,
+  objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+  winnersOpt: ?ElfObjWinnersFile,
+  shndxMeta: ElfTailShndxMetaFile,
+): ElfObjSymChunkFile {
+  hasLiveSec = sl.liveSecMask.any(b -> b);
+  sectionIndexFor = (vaddr: Int, isNoBits: Bool, isTls: Bool) -> {
+    if (isTls) {
+      if (isNoBits) shndxMeta.tbssShndx else shndxMeta.tdataShndx
+    } else if (isNoBits) {
+      3
+    } else if (vaddr >= shndxMeta.rwStart) {
+      2
+    } else {
+      1
+    }
+  };
+
+  localSymW = mutable BinWriter();
+  localStrW = mutable BinWriter();
+  localCount = 0;
+  if (hasLiveSec) {
+    for (sym in obj.symbols) {
+      if (
+        sym.isLocal() &&
+        !sym.isUndefined() &&
+        !sym.name.isEmpty() &&
+        !sym.name.startsWith(".L") &&
+        (sym.symType == kSTT_OBJECT ||
+          sym.symType == kSTT_FUNC ||
+          sym.symType == kSTT_TLS) &&
+        sym.shndx >= 0 &&
+        sym.shndx < sl.liveSecMask.size() &&
+        sl.liveSecMask[sym.shndx]
+      ) {
+        va = sl.secVaddrs[sym.shndx];
+        sec = obj.sections[sym.shndx];
+        isTls = sym.symType == kSTT_TLS || sec.isTls();
+        stVal = if (isTls) {
+          sl.secTlsOffs[sym.shndx] + sym.value
+        } else {
+          va + sym.value
+        };
+        nameOff = localStrW.size();
+        for (b in sym.name.utf8()) localStrW.writeU8(b.toInt());
+        localStrW.writeU8(0);
+        localSymW.writeU32LE(nameOff);
+        localSymW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
+        localSymW.writeU8(sym.visibility);
+        localSymW.writeU16LE(
+          sectionIndexFor(va + sym.value, sec.isNoBits(), isTls),
+        );
+        localSymW.writeU64LE(stVal);
+        localSymW.writeU64LE(sym.size);
+        !localCount = localCount + 1
+      }
+    }
+  };
+
+  globalSymW = mutable BinWriter();
+  globalStrW = mutable BinWriter();
+  globalCount = 0;
+  winnersOpt match {
+  | Some(wf) if (!wf.winners.isEmpty()) ->
+    expMap = UnorderedMap<String, (Int, Int, Int)>::mcreate(
+      expOpt.map(e -> e.names.size()).default(0),
+    );
+    expOpt.each(exp -> {
+      for ((i, nm) in exp.names.items()) {
+        if (exp.flags[i].and(kExpDefined) != 0) {
+          expMap.set(nm, (exp.vaddrs[i], exp.tlsOffs[i], exp.flags[i]))
+        }
+      }
+    });
+    dynExpMapOpt: ?readonly UnorderedMap<String, (Int, Int, Int)> = None();
+    winByIdx = UnorderedMap<Int, (String, Bool, Int)>::mcreate(
+      wf.winners.size(),
+    );
+    for ((nm, si, isCom, mergedSz) in wf.winners) {
+      winByIdx.set(si, (nm, isCom, mergedSz))
+    };
+    for ((si, sym) in obj.symbols.items()) {
+      if (!sym.isLocal() && !sym.isUndefined() && !sym.name.isEmpty()) {
+        winByIdx.maybeGet(si) match {
+        | Some((winName, isCom, mergedSz)) if (winName == sym.name) ->
+          outSymSize = if (isCom && mergedSz >= 0) mergedSz else sym.size;
+          evOpt = expMap.maybeGet(sym.name) match {
+          | s @ Some(_) -> s
+          | None() ->
+            dynMap = dynExpMapOpt match {
+            | Some(m) -> m
+            | None() ->
+              m = UnorderedMap<String, (Int, Int, Int)>::mcreate(0);
+              objExports.maybeGet(ctx, SKStore.SID("__dyn__")).each(dexp -> {
+                for ((i, nm) in dexp.names.items()) {
+                  if (dexp.flags[i].and(kExpDefined) != 0) {
+                    m.set(nm, (dexp.vaddrs[i], dexp.tlsOffs[i], dexp.flags[i]))
+                  }
+                }
+              });
+              !dynExpMapOpt = Some(m);
+              m
+            };
+            dynMap.maybeGet(sym.name)
+          };
+          evOpt.each(ev -> {
+            (v, tlsOff, fl) = ev;
+            isTls =
+              sym.symType == kSTT_TLS ||
+              (!sym.isCommon() &&
+                sym.shndx != kSHN_ABS &&
+                sym.shndx < obj.sections.size() &&
+                obj.sections[sym.shndx].isTls());
+            stVal = if (isTls) {
+              if (fl.and(kExpTls) != 0) tlsOff else v - shndxMeta.tlsVaddr
+            } else {
+              v
+            };
+            shndx = if (sym.shndx == kSHN_ABS) {
+              kSHN_ABS
+            } else if (sym.isCommon()) {
+              3
+            } else if (sym.shndx < obj.sections.size()) {
+              sectionIndexFor(v, obj.sections[sym.shndx].isNoBits(), isTls)
+            } else {
+              1
+            };
+            nameOff = globalStrW.size();
+            for (b in sym.name.utf8()) globalStrW.writeU8(b.toInt());
+            globalStrW.writeU8(0);
+            globalSymW.writeU32LE(nameOff);
+            globalSymW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
+            globalSymW.writeU8(sym.visibility);
+            globalSymW.writeU16LE(shndx);
+            globalSymW.writeU64LE(stVal);
+            globalSymW.writeU64LE(outSymSize);
+            !globalCount = globalCount + 1
+          })
+        | _ -> void
+        }
+      }
+    }
+  | _ -> void
+  };
+
+  hasDebug =
+    hasLiveSec &&
+    !obj.debugRawBytes.isEmpty() &&
+    obj.sections.any(sec ->
+      sec.name.startsWith(".debug_") &&
+        sec.size > 0 &&
+        sec.fileOffset > 0 &&
+        !sec.isCompressed() &&
+        (sec.index >= sl.discardedSecMask.size() ||
+          !sl.discardedSecMask[sec.index])
+    );
+
+  ls = localSymW.toArray();
+  lstr = localStrW.toArray();
+  gs = globalSymW.toArray();
+  gstr = globalStrW.toArray();
+  dw = mutable BinWriter();
+  dw.writeU32LE(localCount);
+  dw.writeBytes(ls);
+  dw.writeBytes(lstr);
+  dw.writeU32LE(globalCount);
+  dw.writeBytes(gs);
+  dw.writeBytes(gstr);
+  ElfObjSymChunkFile(
+    ls,
+    localCount,
+    lstr,
+    gs,
+    globalCount,
+    gstr,
+    hasDebug,
+    sha256(dw.toArray()),
+  )
+}
+
 private fun buildElfTailPure(
   context: mutable SKStore.Context,
-  layout: ElfLayoutPlanFile,
+  layoutDir: SKStore.EHandle<SKStore.SID, ElfLayoutResult>,
   meta: ElfImageMetaFile,
+  objSymChunks: SKStore.EHandle<SKStore.SID, ElfObjSymChunkFile>,
   objTailInputs: SKStore.EHandle<SKStore.SID, ElfObjTailInputFile>,
   archiveTailInputs: SKStore.EHandle<SKStore.SID, ElfObjTailInputFile>,
   secLayouts: SKStore.EHandle<SKStore.SID, ElfSecLayoutFile>,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
 ): ElfTailFile {
   nObjs = meta.objectIds.size();
-  nWinners = layout.globalWinners.size();
-  objects = Vector<ElfObjTailInputFile>::mcreate(nObjs);
-  liveSecs = UnorderedSet<(String, Int)>::mcreate(nObjs * 8);
-  discardedSecs = mutable UnorderedSet<(String, Int)>[];
-  secVaddrMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
-  secTlsOffMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
-  globalVaddrByName = UnorderedMap<String, Int>::mcreate(nWinners);
-  globalTlsOffByName = mutable UnorderedMap<String, Int>[];
+  chunks = Vector<ElfObjSymChunkFile>::mcreate(nObjs);
+  anyDebug = false;
   for (id in meta.objectIds) {
-    tiOpt = objTailInputs.maybeGet(context, SKStore.SID(id)) match {
-    | Some(v) -> Some(v)
-    | None() -> archiveTailInputs.maybeGet(context, SKStore.SID(id))
-    };
-    tiOpt.each(ti -> objects.push(ti));
-    secLayouts.maybeGet(context, SKStore.SID(id)).each(sl -> {
-      for ((si, live) in sl.liveSecMask.items()) {
-        if (live) {
-          liveSecs.insert((id, si));
-          secVaddrMap.set((id, si), sl.secVaddrs[si]);
-          secTlsOffMap.set((id, si), sl.secTlsOffs[si])
-        }
-      };
-      for ((si, disc) in sl.discardedSecMask.items()) {
-        if (disc) discardedSecs.insert((id, si))
-      }
+    objSymChunks.maybeGet(context, SKStore.SID(id)).each(ch -> {
+      if (ch.hasDebug) !anyDebug = true;
+      chunks.push(ch)
     })
   };
-  globalDef = UnorderedMap<String, ElfDefinedSymFile>::mcreate(nWinners);
-  for ((nm, oid, si, isW, isCom, mergedSz) in layout.globalWinners) {
-    globalDef.set(nm, ElfDefinedSymFile(oid, si, isW, isCom, mergedSz))
-  };
-  for (id in meta.objectIds) {
-    objExports.maybeGet(context, SKStore.SID(id)).each(exp -> {
-      for ((i, nm) in exp.names.items()) {
-        if (exp.flags[i].and(kExpDefined) != 0) {
-          globalDef.maybeGet(nm) match {
-          | Some(def) if (def.objId == id) ->
-            globalVaddrByName.set(nm, exp.vaddrs[i]);
-            if (exp.flags[i].and(kExpTls) != 0) {
-              globalTlsOffByName.set(nm, exp.tlsOffs[i])
+  chunksArr = chunks.toArray();
+
+  mergedDebug = if (!anyDebug) {
+    Array<(String, Array<UInt8>)>[]
+  } else {
+    layout = layoutDir.get(context, SKStore.SID("layout")) match {
+    | l @ ElfLayoutPlanFile _ -> l
+    | ElfLayoutErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF layout for debug tail")
+    };
+    nWinners = layout.globalWinners.size();
+    objects = Vector<ElfObjTailInputFile>::mcreate(nObjs);
+    liveSecs = UnorderedSet<(String, Int)>::mcreate(nObjs * 8);
+    discardedSecs = mutable UnorderedSet<(String, Int)>[];
+    secVaddrMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
+    secTlsOffMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
+    globalVaddrByName = UnorderedMap<String, Int>::mcreate(nWinners);
+    globalTlsOffByName = mutable UnorderedMap<String, Int>[];
+    for (id in meta.objectIds) {
+      tiOpt = objTailInputs.maybeGet(context, SKStore.SID(id)) match {
+      | Some(v) -> Some(v)
+      | None() -> archiveTailInputs.maybeGet(context, SKStore.SID(id))
+      };
+      tiOpt.each(ti -> objects.push(ti));
+      secLayouts.maybeGet(context, SKStore.SID(id)).each(sl -> {
+        for ((si, live) in sl.liveSecMask.items()) {
+          if (live) {
+            liveSecs.insert((id, si));
+            secVaddrMap.set((id, si), sl.secVaddrs[si]);
+            secTlsOffMap.set((id, si), sl.secTlsOffs[si])
+          }
+        };
+        for ((si, disc) in sl.discardedSecMask.items()) {
+          if (disc) discardedSecs.insert((id, si))
+        }
+      })
+    };
+    globalDef = UnorderedMap<String, ElfDefinedSymFile>::mcreate(nWinners);
+    for ((nm, oid, si, isW, isCom, mergedSz) in layout.globalWinners) {
+      globalDef.set(nm, ElfDefinedSymFile(oid, si, isW, isCom, mergedSz))
+    };
+    for (id in meta.objectIds) {
+      objExports.maybeGet(context, SKStore.SID(id)).each(exp -> {
+        for ((i, nm) in exp.names.items()) {
+          if (exp.flags[i].and(kExpDefined) != 0) {
+            globalDef.maybeGet(nm) match {
+            | Some(def) if (def.objId == id) ->
+              globalVaddrByName.set(nm, exp.vaddrs[i]);
+              if (exp.flags[i].and(kExpTls) != 0) {
+                globalTlsOffByName.set(nm, exp.tlsOffs[i])
+              }
+            | _ -> void
             }
-          | _ -> void
           }
         }
+      })
+    };
+    objExports.maybeGet(context, SKStore.SID("__dyn__")).each(exp -> {
+      for ((i, nm) in exp.names.items()) {
+        if (
+          exp.flags[i].and(kExpDefined) != 0 &&
+          !globalVaddrByName.containsKey(nm)
+        ) {
+          globalVaddrByName.set(nm, exp.vaddrs[i])
+        }
       }
-    })
+    });
+    buildMergedDebugSections(
+      meta.machine,
+      objects.toArray(),
+      liveSecs,
+      discardedSecs,
+      secVaddrMap,
+      secTlsOffMap,
+      globalVaddrByName,
+      globalTlsOffByName,
+    )
   };
-  objExports.maybeGet(context, SKStore.SID("__dyn__")).each(exp -> {
-    for ((i, nm) in exp.names.items()) {
-      if (
-        exp.flags[i].and(kExpDefined) != 0 &&
-        !globalVaddrByName.containsKey(nm)
-      ) {
-        globalVaddrByName.set(nm, exp.vaddrs[i])
-      }
-    }
-  });
-  (tailBytes, shoff, shnumField, shstrndxField) = buildElfTailData(
+
+  (
+    tailBytes,
+    tailDigest,
+    shoff,
+    shnumField,
+    shstrndxField,
+  ) = assembleElfTailFromChunks(
     meta.totalFileSize,
-    meta.machine,
-    objects.toArray(),
-    liveSecs,
-    discardedSecs,
-    secVaddrMap,
-    secTlsOffMap,
-    globalDef,
-    globalVaddrByName,
-    globalTlsOffByName,
+    chunksArr,
+    mergedDebug,
     meta,
   );
-  ElfTailFile(tailBytes, sha256(tailBytes), shoff, shnumField, shstrndxField)
+  ElfTailFile(tailBytes, tailDigest, shoff, shnumField, shstrndxField)
 }
 
 class ElfLinker(
   inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
   archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
   configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
-  parsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
-  parsedFeed: SKStore.FeedHandle<SKStore.SID, ElfObjectFile>,
-  archiveParsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
-  archiveParsedFeed: SKStore.FeedHandle<SKStore.SID, ElfObjectFile>,
+  parsed: SKStore.EHandle<SKStore.SID, ElfParsedResult>,
+  parsedFeed: SKStore.FeedHandle<SKStore.SID, ElfParsedResult>,
+  archiveParsed: SKStore.EHandle<SKStore.SID, ElfParsedResult>,
+  archiveParsedFeed: SKStore.FeedHandle<SKStore.SID, ElfParsedResult>,
   archiveSymIndex: SKStore.EHandle<SKStore.SID, ElfDefinedSymFile>,
-  layoutDir: SKStore.EHandle<SKStore.SID, ElfLayoutPlanFile>,
+  layoutDir: SKStore.EHandle<SKStore.SID, ElfLayoutResult>,
   secLayouts: SKStore.EHandle<SKStore.SID, ElfSecLayoutFile>,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
-  relocated: SKStore.EHandle<SKStore.SID, ElfRelocatedObjectFile>,
-  relocatedFeed: SKStore.FeedHandle<SKStore.SID, ElfRelocatedObjectFile>,
-  ehFrameHdrDir: SKStore.EHandle<SKStore.SID, ElfEhFrameHdrFile>,
-  ehFrameHdrFeed: SKStore.FeedHandle<SKStore.SID, ElfEhFrameHdrFile>,
-  imageMetaDir: SKStore.EHandle<SKStore.SID, ElfImageMetaFile>,
-  imageMetaFeed: SKStore.FeedHandle<SKStore.SID, ElfImageMetaFile>,
-  tailDir: SKStore.EHandle<SKStore.SID, ElfTailFile>,
+  relocated: SKStore.EHandle<SKStore.SID, ElfRelocatedResult>,
+  relocatedFeed: SKStore.FeedHandle<SKStore.SID, ElfRelocatedResult>,
+  ehFrameHdrDir: SKStore.EHandle<SKStore.SID, ElfEhFrameHdrResult>,
+  ehFrameHdrFeed: SKStore.FeedHandle<SKStore.SID, ElfEhFrameHdrResult>,
+  imageMetaDir: SKStore.EHandle<SKStore.SID, ElfImageMetaResult>,
+  imageMetaFeed: SKStore.FeedHandle<SKStore.SID, ElfImageMetaResult>,
+  tailDir: SKStore.EHandle<SKStore.SID, ElfTailResult>,
   tailMetaDir: SKStore.EHandle<SKStore.SID, ElfTailMetaFile>,
   tailMetaFeed: SKStore.FeedHandle<SKStore.SID, ElfTailMetaFile>,
+  errorsDir: SKStore.EHandle<SKStore.SID, FilinGraphStatus>,
   diskSync: SKStore.EHandle<SKStore.SID, ElfDiskSyncFile>,
 ) extends SKStore.File {
   static fun openOrCreate(context: mutable SKStore.Context): ElfLinker {
@@ -4465,15 +4854,44 @@ class ElfLinker(
       SKStore.DirName::create("/filin_elf/config/"),
       Array[],
     );
+    linker = static::createFromDirs(context, inputs, archiveInputs, configDir);
+    context.update();
+    linker
+  }
+
+  static fun createFromDirs(
+    context: mutable SKStore.Context,
+    inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
+  ): ElfLinker {
     parsed = inputs.map(
       SKStore.SID::keyType,
-      ElfObjectFile::type,
+      ElfParsedResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/parsed/"),
       (_ctx, writer, key, values) ~> {
-        raw = values.first.bytes;
-        obj = parseElfObject(key.value, raw);
-        writer.set(key, ElfObjectFile(obj, raw))
+        inp = values.first;
+        inp.error match {
+        | Some(err) -> writer.set(key, ElfParsedErr(err))
+        | None() ->
+          raw = inp.bytes;
+          if (isLlvmBitcode(raw)) {
+            writer.set(
+              key,
+              ElfParsedErr(
+                FilinGraphFallback(`LLVM bitcode object '${key.value}'`),
+              ),
+            )
+          } else {
+            res = try {
+              ElfObjectFile(parseElfObject(key.value, raw), raw)
+            } catch {
+            | exn -> ElfParsedErr(filinStatusFromExn(exn))
+            };
+            writer.set(key, res)
+          }
+        }
       },
     );
     parsedFeed = SKStore.FeedHandle::create(
@@ -4484,13 +4902,31 @@ class ElfLinker(
     );
     archiveParsed = archiveInputs.map(
       SKStore.SID::keyType,
-      ElfObjectFile::type,
+      ElfParsedResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/archive_parsed/"),
       (_ctx, writer, key, values) ~> {
-        raw = values.first.bytes;
-        obj = parseElfObject(key.value, raw);
-        writer.set(key, ElfObjectFile(obj, raw))
+        inp = values.first;
+        inp.error match {
+        | Some(err) -> writer.set(key, ElfParsedErr(err))
+        | None() ->
+          raw = inp.bytes;
+          if (isLlvmBitcode(raw)) {
+            writer.set(
+              key,
+              ElfParsedErr(
+                FilinGraphFallback(`LLVM bitcode member '${key.value}'`),
+              ),
+            )
+          } else {
+            res = try {
+              ElfObjectFile(parseElfObject(key.value, raw), raw)
+            } catch {
+            | exn -> ElfParsedErr(filinStatusFromExn(exn))
+            };
+            writer.set(key, res)
+          }
+        }
       },
     );
     archiveParsedFeed = SKStore.FeedHandle::create(
@@ -4505,14 +4941,17 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/archive_sym_index/"),
       (_ctx, writer, key, values) ~> {
-        obj = values.first.obj;
-        for ((si, sym) in obj.symbols.items()) {
-          if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
-            writer.set(
-              SKStore.SID(sym.name),
-              ElfDefinedSymFile(key.value, si, sym.isWeak(), sym.isCommon()),
-            )
+        values.first match {
+        | ElfObjectFile(obj, _) ->
+          for ((si, sym) in obj.symbols.items()) {
+            if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+              writer.set(
+                SKStore.SID(sym.name),
+                ElfDefinedSymFile(key.value, si, sym.isWeak(), sym.isCommon()),
+              )
+            }
           }
+        | ElfParsedErr _ -> void
         }
       },
     );
@@ -4522,12 +4961,16 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/obj_summaries/"),
       (ctx, writer, key, values) ~> {
-        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
-        slack = cfgOpt.map(c -> c.slotSlack).default(256);
-        isDyn = cfgOpt
-          .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
-          .default(false);
-        writer.set(key, summarizeElfObject(values.first, slack, isDyn))
+        values.first match {
+        | ef @ ElfObjectFile _ ->
+          cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+          slack = cfgOpt.map(c -> c.slotSlack).default(256);
+          isDyn = cfgOpt
+            .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
+            .default(false);
+          writer.set(key, summarizeElfObject(ef, slack, isDyn))
+        | ElfParsedErr _ -> void
+        }
       },
     );
     archiveSummaries = archiveParsed.map(
@@ -4536,28 +4979,90 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/archive_summaries/"),
       (ctx, writer, key, values) ~> {
-        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
-        slack = cfgOpt.map(c -> c.slotSlack).default(256);
-        isDyn = cfgOpt
-          .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
-          .default(false);
-        writer.set(key, summarizeElfObject(values.first, slack, isDyn))
+        values.first match {
+        | ef @ ElfObjectFile _ ->
+          cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+          slack = cfgOpt.map(c -> c.slotSlack).default(256);
+          isDyn = cfgOpt
+            .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
+            .default(false);
+          writer.set(key, summarizeElfObject(ef, slack, isDyn))
+        | ElfParsedErr _ -> void
+        }
       },
+    );
+    asFileHandle = (dn: SKStore.DirName) ->
+      SKStore.EHandle(SKStore.SID::keyType, (f: SKStore.File) ~> f, dn);
+    // Direct object errors abort the link unconditionally. For lazy archive
+    // members, propagate fallback errors (e.g. LLVM bitcode) so the linker
+    // falls back to lld rather than silently emitting undefined symbols.
+    parseErrors = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      FilinGraphStatus::castFile,
+      context,
+      Array[
+        (
+          asFileHandle(parsed.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfParsedResult::castFile(values.first) match {
+              | ElfParsedErr(err) ->
+                writer.set(SKStore.SID(`obj:${key.value}`), err)
+              | ElfObjectFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(archiveParsed.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfParsedResult::castFile(values.first) match {
+              | ElfParsedErr(err @ FilinGraphFallback _) ->
+                writer.set(SKStore.SID(`ar:${key.value}`), err)
+              | ElfParsedErr(FilinGraphFailed(msg)) ->
+                writer.set(
+                  SKStore.SID(`ar:${key.value}`),
+                  FilinGraphFallback(msg),
+                )
+              | _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/parse_errors/"),
     );
     layoutDir = configDir.map(
       SKStore.SID::keyType,
-      ElfLayoutPlanFile::type,
+      ElfLayoutResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/layout/"),
       (ctx, writer, _key, values) ~> {
-        plan = computeElfLayoutPure(
-          ctx,
-          values.first,
-          objSummaries,
-          archiveSummaries,
-          archiveSymIndex,
-        );
-        writer.set(SKStore.SID("layout"), plan)
+        firstParseErr: ?FilinGraphStatus = None();
+        for ((_, errs) in parseErrors.items(ctx)) {
+          for (e in errs) {
+            if (firstParseErr.isNone()) !firstParseErr = Some(e)
+          }
+        };
+        firstParseErr match {
+        | Some(err) -> writer.set(SKStore.SID("layout"), ElfLayoutErr(err))
+        | None() ->
+          res = try {
+            computeElfLayoutPure(
+              ctx,
+              values.first,
+              objSummaries,
+              archiveSummaries,
+              archiveSymIndex,
+            )
+          } catch {
+          | exn -> ElfLayoutErr(filinStatusFromExn(exn))
+          };
+          writer.set(SKStore.SID("layout"), res)
+        }
       },
     );
     secLayouts = layoutDir.map(
@@ -4566,13 +5071,15 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/sec_layouts/"),
       (_ctx, writer, _key, values) ~> {
-        for ((oid, sl) in values.first.secLayouts) {
-          writer.set(SKStore.SID(oid), sl)
+        values.first match {
+        | plan @ ElfLayoutPlanFile _ ->
+          for ((oid, sl) in plan.secLayouts) {
+            writer.set(SKStore.SID(oid), sl)
+          }
+        | ElfLayoutErr _ -> void
         }
       },
     );
-    asFileHandle = (dn: SKStore.DirName) ->
-      SKStore.EHandle(SKStore.SID::keyType, (f: SKStore.File) ~> f, dn);
     objExports = SKStore.EHandle::multiMap(
       SKStore.SID::keyType,
       ElfObjExportsFile::type,
@@ -4582,10 +5089,13 @@ class ElfLinker(
           asFileHandle(parsed.dirName),
           (
             (ctx, writer, key, values) ~> {
-              ef = ElfObjectFile::type(values.first);
-              secLayouts.maybeGet(ctx, key).each(sl ->
-                writer.set(key, computeElfObjExportsPure(ef.obj, sl))
-              )
+              ElfParsedResult::castFile(values.first) match {
+              | ef @ ElfObjectFile _ ->
+                secLayouts.maybeGet(ctx, key).each(sl ->
+                  writer.set(key, computeElfObjExportsPure(ef.obj, sl))
+                )
+              | ElfParsedErr _ -> void
+              }
             },
             None(),
           ),
@@ -4594,10 +5104,13 @@ class ElfLinker(
           asFileHandle(archiveParsed.dirName),
           (
             (ctx, writer, key, values) ~> {
-              ef = ElfObjectFile::type(values.first);
-              secLayouts.maybeGet(ctx, key).each(sl ->
-                writer.set(key, computeElfObjExportsPure(ef.obj, sl))
-              )
+              ElfParsedResult::castFile(values.first) match {
+              | ef @ ElfObjectFile _ ->
+                secLayouts.maybeGet(ctx, key).each(sl ->
+                  writer.set(key, computeElfObjExportsPure(ef.obj, sl))
+                )
+              | ElfParsedErr _ -> void
+              }
             },
             None(),
           ),
@@ -4606,8 +5119,11 @@ class ElfLinker(
           asFileHandle(layoutDir.dirName),
           (
             (_ctx, writer, _key, values) ~> {
-              plan = ElfLayoutPlanFile::type(values.first);
-              writer.set(SKStore.SID("__dyn__"), plan.dynExports)
+              ElfLayoutResult::castFile(values.first) match {
+              | plan @ ElfLayoutPlanFile _ ->
+                writer.set(SKStore.SID("__dyn__"), plan.dynExports)
+              | ElfLayoutErr _ -> void
+              }
             },
             None(),
           ),
@@ -4617,26 +5133,31 @@ class ElfLinker(
     );
     relocated = SKStore.EHandle::multiMap(
       SKStore.SID::keyType,
-      ElfRelocatedObjectFile::type,
+      ElfRelocatedResult::castFile,
       context,
       Array[
         (
           parsed,
           (
             (ctx, writer, key, values) ~> {
-              secLayouts.maybeGet(ctx, key).each(layout -> {
-                ef = values.first;
-                writer.set(
-                  key,
-                  relocateElfObjectReactive(
-                    ctx,
-                    ef.rawBytes,
-                    ef.obj,
-                    layout,
-                    objExports,
-                  ),
-                )
-              })
+              values.first match {
+              | ef @ ElfObjectFile _ ->
+                secLayouts.maybeGet(ctx, key).each(layout -> {
+                  res = try {
+                    relocateElfObjectReactive(
+                      ctx,
+                      ef.rawBytes,
+                      ef.obj,
+                      layout,
+                      objExports,
+                    )
+                  } catch {
+                  | exn -> ElfRelocatedErr(filinStatusFromExn(exn))
+                  };
+                  writer.set(key, res)
+                })
+              | ElfParsedErr _ -> void
+              }
             },
             None(),
           ),
@@ -4645,19 +5166,24 @@ class ElfLinker(
           archiveParsed,
           (
             (ctx, writer, key, values) ~> {
-              secLayouts.maybeGet(ctx, key).each(layout -> {
-                ef = values.first;
-                writer.set(
-                  key,
-                  relocateElfObjectReactive(
-                    ctx,
-                    ef.rawBytes,
-                    ef.obj,
-                    layout,
-                    objExports,
-                  ),
-                )
-              })
+              values.first match {
+              | ef @ ElfObjectFile _ ->
+                secLayouts.maybeGet(ctx, key).each(layout -> {
+                  res = try {
+                    relocateElfObjectReactive(
+                      ctx,
+                      ef.rawBytes,
+                      ef.obj,
+                      layout,
+                      objExports,
+                    )
+                  } catch {
+                  | exn -> ElfRelocatedErr(filinStatusFromExn(exn))
+                  };
+                  writer.set(key, res)
+                })
+              | ElfParsedErr _ -> void
+              }
             },
             None(),
           ),
@@ -4671,42 +5197,96 @@ class ElfLinker(
       relocated,
       10,
     );
+    // Fine-grained layout projections: non-layout symbol renames (e.g.
+    // `sk.str.<hash>`) change `globalWinners` without changing `imageLayoutDir`
+    // or `ehLayoutDir`, cutting off `imageMetaDir` and `ehFrameHdrDir` in O(1)!
+    imageLayoutDir = layoutDir.map(
+      SKStore.SID::keyType,
+      ElfImageLayoutResult::castFile,
+      context,
+      SKStore.DirName::create("/filin_elf/image_layout/"),
+      (_ctx, writer, _key, values) ~> {
+        values.first match {
+        | plan @ ElfLayoutPlanFile _ -> writer.set(SKStore.SID("img"), plan.img)
+        | ElfLayoutErr(err) ->
+          writer.set(SKStore.SID("img"), ElfImageLayoutErr(err))
+        }
+      },
+    );
+    ehLayoutDir = imageLayoutDir.map(
+      SKStore.SID::keyType,
+      ElfEhLayoutResult::castFile,
+      context,
+      SKStore.DirName::create("/filin_elf/eh_layout/"),
+      (_ctx, writer, _key, values) ~> {
+        values.first match {
+        | img @ ElfImageLayoutFile _ ->
+          writer.set(
+            SKStore.SID("eh"),
+            ElfEhLayoutFile(
+              img.hasEhFrame,
+              img.objectIds,
+              img.baseAddr,
+              img.rxEnd,
+              img.firstEhFrameVaddr,
+              img.ehHdrVaddr,
+            ),
+          )
+        | ElfImageLayoutErr(err) ->
+          writer.set(SKStore.SID("eh"), ElfEhLayoutErr(err))
+        }
+      },
+    );
+    // Per-object `.eh_frame` FDE parser: editing 1 `.o` only parses that
+    // object's `.eh_frame` and cuts off `ehFrameHdrDir` when FDE PCs are unchanged.
     ehFrameDir = relocated.map(
       SKStore.SID::keyType,
       ElfEhFrameFile::type,
       context,
       SKStore.DirName::create("/filin_elf/eh_frames/"),
       (_ctx, writer, key, values) ~> {
-        ehSecs = mutable Vector<(Int, Array<UInt8>)>[];
-        for (sec in values.first.sections) {
-          (_, _, vaddr, _, isNoBits, isEhFrame, rawBytes) = sec;
-          if (isEhFrame && !isNoBits && !rawBytes.isEmpty()) {
-            ehSecs.push((vaddr, rawBytes))
-          }
-        };
-        writer.set(key, ElfEhFrameFile(ehSecs.toArray()))
+        values.first match {
+        | ro @ ElfRelocatedObjectFile _ ->
+          fdes = mutable Vector<(Int, Int)>[];
+          for (sec in ro.sections) {
+            (_, _, vaddr, _, isNoBits, isEhFrame, rawBytes) = sec;
+            if (isEhFrame && !isNoBits && !rawBytes.isEmpty()) {
+              collectEhFrameFdes(rawBytes, vaddr, fdes)
+            }
+          };
+          writer.set(key, ElfEhFrameFile(fdes.toArray()))
+        | ElfRelocatedErr _ -> void
+        }
       },
     );
-    ehFrameHdrDir = layoutDir.map(
+    ehFrameHdrDir = ehLayoutDir.map(
       SKStore.SID::keyType,
-      ElfEhFrameHdrFile::type,
+      ElfEhFrameHdrResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/eh_frame_hdr/"),
       (ctx, writer, _key, values) ~> {
-        plan = values.first;
-        if (plan.hasEhFrame) {
-          hdr = buildEhFrameHdrFromDir(
-            ctx,
-            ehFrameDir,
-            plan.objectIds,
-            plan.baseAddr,
-            plan.rxEnd,
-            plan.firstEhFrameVaddr,
-            plan.ehHdrVaddr,
-          );
-          writer.set(SKStore.SID("eh_hdr"), hdr)
-        } else {
-          writer.set(SKStore.SID("eh_hdr"), ElfEhFrameHdrFile(Array[], 0))
+        values.first match {
+        | ElfEhLayoutErr(err) ->
+          writer.set(SKStore.SID("eh_hdr"), ElfEhFrameHdrErr(err))
+        | eh @ ElfEhLayoutFile _ ->
+          if (eh.hasEhFrame) {
+            res = try {
+              buildEhFrameHdrFromDir(
+                ctx,
+                ehFrameDir,
+                eh.objectIds,
+                eh.baseAddr,
+                eh.rxEnd,
+                eh.firstEhFrameVaddr,
+                eh.ehHdrVaddr,
+              )
+            } catch {
+            | exn -> ElfEhFrameHdrErr(filinStatusFromExn(exn))
+            };
+            writer.set(SKStore.SID("eh_hdr"), res)
+          } else {
+            writer.set(SKStore.SID("eh_hdr"), ElfEhFrameHdrFile(Array[], 0))
+          }
         }
       },
     );
@@ -4722,24 +5302,31 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/eh_hdr_size/"),
       (_ctx, writer, key, values) ~> {
-        writer.set(key, SKStore.IntFile(values.first.actualSize))
+        values.first match {
+        | hdr @ ElfEhFrameHdrFile _ ->
+          writer.set(key, SKStore.IntFile(hdr.actualSize))
+        | ElfEhFrameHdrErr _ -> writer.set(key, SKStore.IntFile(0))
+        }
       },
     );
-    imageMetaDir = layoutDir.map(
+    imageMetaDir = imageLayoutDir.map(
       SKStore.SID::keyType,
-      ElfImageMetaFile::type,
+      ElfImageMetaResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/image_meta/"),
       (ctx, writer, _key, values) ~> {
-        cfg = configDir.get(ctx, SKStore.SID("config"));
-        meta = buildElfImageMetaPure(
-          ctx,
-          cfg,
-          values.first,
-          objExports,
-          ehHdrSizeDir,
-        );
-        writer.set(SKStore.SID("meta"), meta)
+        values.first match {
+        | ElfImageLayoutErr(err) ->
+          writer.set(SKStore.SID("meta"), ElfImageMetaErr(err))
+        | img @ ElfImageLayoutFile _ ->
+          cfg = configDir.get(ctx, SKStore.SID("config"));
+          res = try {
+            buildElfImageMetaPure(ctx, cfg, img, objExports, ehHdrSizeDir)
+          } catch {
+          | exn -> ElfImageMetaErr(filinStatusFromExn(exn))
+          };
+          writer.set(SKStore.SID("meta"), res)
+        }
       },
     );
     imageMetaFeed = SKStore.FeedHandle::create(
@@ -4754,7 +5341,10 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/obj_tail_inputs/"),
       (_ctx, writer, key, values) ~> {
-        writer.set(key, extractObjTailInput(values.first))
+        values.first match {
+        | ef @ ElfObjectFile _ -> writer.set(key, extractObjTailInput(ef))
+        | ElfParsedErr _ -> void
+        }
       },
     );
     archiveTailInputs = archiveParsed.map(
@@ -4763,29 +5353,141 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/archive_tail_inputs/"),
       (_ctx, writer, key, values) ~> {
-        writer.set(key, extractObjTailInput(values.first))
+        values.first match {
+        | ef @ ElfObjectFile _ -> writer.set(key, extractObjTailInput(ef))
+        | ElfParsedErr _ -> void
+        }
       },
+    );
+    // Partition global winners per object so 1-object symbol renames cut off
+    // `objSymChunks` for all N-1 unchanged objects in O(1)!
+    globalWinnersByObj = layoutDir.map(
+      SKStore.SID::keyType,
+      ElfObjWinnersFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/global_winners_by_obj/"),
+      (_ctx, writer, _key, values) ~> {
+        values.first match {
+        | plan @ ElfLayoutPlanFile _ ->
+          byObj = mutable UnorderedMap<
+            String,
+            mutable Vector<(String, Int, Bool, Int)>,
+          >[];
+          for ((nm, oid, si, _isW, isCom, mergedSz) in plan.globalWinners) {
+            byObj.maybeGet(oid) match {
+            | Some(v) -> v.push((nm, si, isCom, mergedSz))
+            | None() ->
+              v = mutable Vector[(nm, si, isCom, mergedSz)];
+              byObj.set(oid, v)
+            }
+          };
+          for (oid => vec in byObj) {
+            writer.set(SKStore.SID(oid), ElfObjWinnersFile(vec.toArray()))
+          }
+        | ElfLayoutErr _ -> void
+        }
+      },
+    );
+    tailShndxMetaDir = imageMetaDir.map(
+      SKStore.SID::keyType,
+      ElfTailShndxMetaFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/tail_shndx_meta/"),
+      (_ctx, writer, _key, values) ~> {
+        values.first match {
+        | meta @ ElfImageMetaFile _ ->
+          writer.set(SKStore.SID("shndx"), computeElfTailShndxMeta(meta))
+        | ElfImageMetaErr _ -> void
+        }
+      },
+    );
+    objSymChunks = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      ElfObjSymChunkFile::type,
+      context,
+      Array[
+        (
+          objTailInputs,
+          (
+            (ctx, writer, key, values) ~> {
+              (
+                secLayouts.maybeGet(ctx, key),
+                tailShndxMetaDir.maybeGet(ctx, SKStore.SID("shndx")),
+              ) match {
+              | (Some(sl), Some(sm)) ->
+                writer.set(
+                  key,
+                  computeElfObjSymChunk(
+                    ctx,
+                    values.first,
+                    sl,
+                    objExports.maybeGet(ctx, key),
+                    objExports,
+                    globalWinnersByObj.maybeGet(ctx, key),
+                    sm,
+                  ),
+                )
+              | _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          archiveTailInputs,
+          (
+            (ctx, writer, key, values) ~> {
+              (
+                secLayouts.maybeGet(ctx, key),
+                tailShndxMetaDir.maybeGet(ctx, SKStore.SID("shndx")),
+              ) match {
+              | (Some(sl), Some(sm)) ->
+                writer.set(
+                  key,
+                  computeElfObjSymChunk(
+                    ctx,
+                    values.first,
+                    sl,
+                    objExports.maybeGet(ctx, key),
+                    objExports,
+                    globalWinnersByObj.maybeGet(ctx, key),
+                    sm,
+                  ),
+                )
+              | _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/obj_sym_chunks/"),
     );
     tailDir = imageMetaDir.map(
       SKStore.SID::keyType,
-      ElfTailFile::type,
+      ElfTailResult::castFile,
       context,
       SKStore.DirName::create("/filin_elf/tail/"),
       (ctx, writer, key, values) ~> {
-        meta = values.first;
-        layout = layoutDir.get(ctx, SKStore.SID("layout"));
-        writer.set(
-          key,
-          buildElfTailPure(
-            ctx,
-            layout,
-            meta,
-            objTailInputs,
-            archiveTailInputs,
-            secLayouts,
-            objExports,
-          ),
-        )
+        values.first match {
+        | ElfImageMetaErr(err) -> writer.set(key, ElfTailErr(err))
+        | meta @ ElfImageMetaFile _ ->
+          res = try {
+            buildElfTailPure(
+              ctx,
+              layoutDir,
+              meta,
+              objSymChunks,
+              objTailInputs,
+              archiveTailInputs,
+              secLayouts,
+              objExports,
+            )
+          } catch {
+          | exn -> ElfTailErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
+        }
       },
       None(),
       true,
@@ -4797,11 +5499,19 @@ class ElfLinker(
       context,
       SKStore.DirName::create("/filin_elf/tail_meta/"),
       (_ctx, writer, key, values) ~> {
-        t = values.first;
-        writer.set(
-          key,
-          ElfTailMetaFile(t.tailDigest, t.shoff, t.shnumField, t.shstrndxField),
-        )
+        values.first match {
+        | t @ ElfTailFile _ ->
+          writer.set(
+            key,
+            ElfTailMetaFile(
+              t.tailDigest,
+              t.shoff,
+              t.shnumField,
+              t.shstrndxField,
+            ),
+          )
+        | ElfTailErr _ -> void
+        }
       },
     );
     tailMetaFeed = SKStore.FeedHandle::create(
@@ -4810,13 +5520,94 @@ class ElfLinker(
       tailMetaDir,
       10,
     );
+    errorsDir = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      FilinGraphStatus::castFile,
+      context,
+      Array[
+        (
+          asFileHandle(parseErrors.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              writer.set(key, FilinGraphStatus::castFile(values.first))
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(layoutDir.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfLayoutResult::castFile(values.first) match {
+              | ElfLayoutErr(err) ->
+                writer.set(SKStore.SID(`layout:${key.value}`), err)
+              | ElfLayoutPlanFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(relocated.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfRelocatedResult::castFile(values.first) match {
+              | ElfRelocatedErr(err) ->
+                writer.set(SKStore.SID(`reloc:${key.value}`), err)
+              | ElfRelocatedObjectFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(ehFrameHdrDir.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfEhFrameHdrResult::castFile(values.first) match {
+              | ElfEhFrameHdrErr(err) ->
+                writer.set(SKStore.SID(`eh:${key.value}`), err)
+              | ElfEhFrameHdrFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(imageMetaDir.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfImageMetaResult::castFile(values.first) match {
+              | ElfImageMetaErr(err) ->
+                writer.set(SKStore.SID(`meta:${key.value}`), err)
+              | ElfImageMetaFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(tailDir.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              ElfTailResult::castFile(values.first) match {
+              | ElfTailErr(err) ->
+                writer.set(SKStore.SID(`tail:${key.value}`), err)
+              | ElfTailFile _ -> void
+              }
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/errors/"),
+    );
     diskSync = context.mkdir(
       SKStore.SID::keyType,
       ElfDiskSyncFile::type,
       SKStore.DirName::create("/filin_elf/disk_sync/"),
       Array[],
     );
-    context.update();
     ElfLinker(
       inputs,
       archiveInputs,
@@ -4838,8 +5629,29 @@ class ElfLinker(
       tailDir,
       tailMetaDir,
       tailMetaFeed,
+      errorsDir,
       diskSync,
     )
+  }
+
+  fun status(context: mutable SKStore.Context): FilinGraphStatus {
+    if (
+      this.configDir.unsafeMaybeGet(context, SKStore.SID("config")).isNone()
+    ) {
+      return FilinGraphIdle()
+    };
+    for ((_, vals) in this.errorsDir.items(context)) {
+      for (e in vals) return e
+    };
+    this.imageMetaDir.unsafeMaybeGet(context, SKStore.SID("meta")) match {
+    | Some(ElfImageMetaFile _) -> FilinGraphOk()
+    | Some(ElfImageMetaErr(err)) -> err
+    | None() -> FilinGraphIdle()
+    }
+  }
+
+  fun checkStatusOrThrow(context: mutable SKStore.Context): void {
+    throwIfFilinError(this.status(context))
   }
 
   fun putObject(
@@ -4943,14 +5755,53 @@ class ElfLinker(
     _ = this.putArchiveFileTracked(context, archivePath, wholeArchive)
   }
 
+  private static fun getDiskSync(
+    context: readonly SKStore.Context,
+  ): ?ElfDiskSyncFile {
+    context.getPersistent("FILIN_ELF_DISK_SYNC") match {
+    | Some(f @ ElfDiskSyncFile _) -> Some(f)
+    | _ -> None()
+    }
+  }
+
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
-    this.diskSync.writeArray(ctx, SKStore.SID("disk"), Array[])
+    ctx.removePersistent("FILIN_ELF_DISK_SYNC")
   }
 
   fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
-    this.diskSync.maybeGet(context, SKStore.SID("disk"))
-      .map(c -> c.wasIncremental)
-      .default(false)
+    static::getDiskSync(context).map(c -> c.wasIncremental).default(false)
+  }
+
+  private fun getRelocatedOk(
+    context: mutable SKStore.Context,
+    id: String,
+  ): ElfRelocatedObjectFile {
+    this.relocated.get(context, SKStore.SID(id)) match {
+    | ro @ ElfRelocatedObjectFile _ -> ro
+    | ElfRelocatedErr(err) ->
+      throwIfFilinError(err);
+      linkError(`missing relocated ELF object '${id}'`)
+    }
+  }
+
+  private fun getEhFrameHdrOk(
+    context: mutable SKStore.Context,
+  ): ElfEhFrameHdrFile {
+    this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr")) match {
+    | hdr @ ElfEhFrameHdrFile _ -> hdr
+    | ElfEhFrameHdrErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF .eh_frame_hdr")
+    }
+  }
+
+  private fun getTailOk(context: mutable SKStore.Context): ElfTailFile {
+    this.tailDir.get(context, SKStore.SID("meta")) match {
+    | t @ ElfTailFile _ -> t
+    | ElfTailErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF tail")
+    }
   }
 
   // Deterministic SHA-256 GNU build-id over template + all relocated section digests + tail digest (#37, P2-4).
@@ -4962,11 +5813,11 @@ class ElfLinker(
     w = mutable BinWriter();
     w.writeBytes(meta.templateDigest);
     for (id in meta.objectIds) {
-      ro = this.relocated.get(context, SKStore.SID(id));
+      ro = this.getRelocatedOk(context, id);
       w.writeBytes(ro.contentDigest)
     };
     if (meta.hasEhFrame) {
-      ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+      ehHdr = this.getEhFrameHdrOk(context);
       w.writeBytes(sha256(ehHdr.bytes))
     };
     w.writeBytes(tailDigest);
@@ -4978,7 +5829,7 @@ class ElfLinker(
     _layout: ElfLayoutPlanFile,
     meta: ElfImageMetaFile,
   ): (mutable Array<UInt8>, Array<UInt8>) {
-    img = Array::mcreateFromItems(meta.templateBytes);
+    img = Array::mfill(meta.totalFileSize, UInt8::truncate(0));
     blitAt = (off: Int, data: readonly Array<UInt8>) -> {
       n = data.size();
       if (off < 0 || off + n > img.size()) {
@@ -4991,8 +5842,26 @@ class ElfLinker(
       }
     };
 
+    for ((off, data) in meta.templatePatches) blitAt(off, data);
+    if (meta.initVaddr != 0 && meta.initEnd > meta.initVaddr) {
+      fillElfNopRange(
+        img,
+        meta.machine,
+        meta.initVaddr - meta.baseAddr,
+        meta.initEnd - meta.baseAddr,
+      )
+    };
+    if (meta.finiVaddr != 0 && meta.finiEnd > meta.finiVaddr) {
+      fillElfNopRange(
+        img,
+        meta.machine,
+        meta.finiVaddr - meta.baseAddr,
+        meta.finiEnd - meta.baseAddr,
+      )
+    };
+
     for (id in meta.objectIds) {
-      ro = this.relocated.get(context, SKStore.SID(id));
+      ro = this.getRelocatedOk(context, id);
       for (sec in ro.sections) {
         (_, fileOff, _, _, isNoBits, _, rawBytes) = sec;
         if (isNoBits || rawBytes.isEmpty()) continue;
@@ -5000,7 +5869,7 @@ class ElfLinker(
       }
     };
     if (meta.hasEhFrame) {
-      ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+      ehHdr = this.getEhFrameHdrOk(context);
       if (ehHdr.actualSize > meta.ehHdrMaxSize) {
         linkError(
           `.eh_frame_hdr overflow (${ehHdr.actualSize} > ${meta.ehHdrMaxSize})`,
@@ -5008,7 +5877,7 @@ class ElfLinker(
       };
       blitAt(meta.ehHdrVaddr - meta.baseAddr, ehHdr.bytes)
     };
-    tail = this.tailDir.get(context, SKStore.SID("meta"));
+    tail = this.getTailOk(context);
     bid = this.computeNoteBuildId(context, meta, tail.tailDigest);
     blitAt(meta.buildIdVaddr - meta.baseAddr, bid);
     patchElfShdrHeader(img, tail.shoff, tail.shnumField, tail.shstrndxField);
@@ -5040,27 +5909,43 @@ class ElfLinker(
   ): Array<UInt8> {
     this.configDir.writeArray(context, SKStore.SID("config"), Array[config]);
     SKStore.withRegion(context, (_, ctx) ~> ctx.update());
-    layout = this.layoutDir.get(context, SKStore.SID("layout"));
-    meta = this.imageMetaDir.get(context, SKStore.SID("meta"));
+    this.checkStatusOrThrow(context);
+    layout = this.layoutDir.get(context, SKStore.SID("layout")) match {
+    | l @ ElfLayoutPlanFile _ -> l
+    | ElfLayoutErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF layout")
+    };
+    meta = this.imageMetaDir.get(context, SKStore.SID("meta")) match {
+    | m @ ElfImageMetaFile _ -> m
+    | ElfImageMetaErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF image meta")
+    };
     this.assembleFullImage(context, layout, meta)
   }
 
-  // Pure SKStore-driven disk sink: when SKStore cuts off `imageMetaDir` (and
-  // not `-shared`, and file stat + fingerprint match, and `.eh_frame_hdr` fits),
-  // patch ONLY dirty sections from `relocatedFeed` + updated tail/build-id with
-  // checked I/O; otherwise write a full image atomically via temp sibling + rename!
-  fun linkToFile(
-    context: mutable SKStore.Context,
-    outPath: String,
-    config: ElfLinkConfig = ElfLinkConfig{},
-  ): void {
-    this.configDir.writeArray(context, SKStore.SID("config"), Array[config]);
-    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
-
-    layout = this.layoutDir.get(context, SKStore.SID("layout"));
-    meta = this.imageMetaDir.get(context, SKStore.SID("meta"));
+  // Pure SKStore-driven disk sink: writes the already-computed ELF64 DAG to
+  // `outPath` (in-place pwrite when `imageMetaFeed` cut off, not `-shared`,
+  // stat + fingerprint match, and `.eh_frame_hdr` fits; atomic full rewrite
+  // otherwise). Does not run any DAG mappers.
+  fun flushToFile(context: mutable SKStore.Context, outPath: String): void {
+    this.checkStatusOrThrow(context);
+    config = this.configDir.get(context, SKStore.SID("config"));
+    layout = this.layoutDir.get(context, SKStore.SID("layout")) match {
+    | l @ ElfLayoutPlanFile _ -> l
+    | ElfLayoutErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF layout")
+    };
+    meta = this.imageMetaDir.get(context, SKStore.SID("meta")) match {
+    | m @ ElfImageMetaFile _ -> m
+    | ElfImageMetaErr(err) ->
+      throwIfFilinError(err);
+      linkError("missing ELF image meta")
+    };
     canonOut = canonicalizeOutPath(outPath);
-    prevSync = this.diskSync.maybeGet(context, SKStore.SID("disk"));
+    prevSync = static::getDiskSync(context);
 
     // Never mutate `-shared` `.so` files in-place via pwrite (#1)!
     canPatchInPlace = if (config.shared) {
@@ -5116,7 +6001,7 @@ class ElfLinker(
         | SKStore.FeedReset _ -> true
         };
         ehFits = if (ehChanged && meta.hasEhFrame) {
-          ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+          ehHdr = this.getEhFrameHdrOk(context);
           ehHdr.actualSize <= meta.ehHdrMaxSize
         } else {
           true
@@ -5124,14 +6009,7 @@ class ElfLinker(
         if (ehFits) {
           anyChanged = !relocChanged.isEmpty() || ehChanged || tailChanged;
           if (!anyChanged) {
-            recordDiskSyncState(
-              context,
-              this.diskSync,
-              outPath,
-              canonOut,
-              true,
-            );
-            context.update();
+            recordDiskSyncState(context, outPath, canonOut, true);
             return void
           };
           tailMeta = this.tailMetaDir.get(context, SKStore.SID("meta"));
@@ -5153,7 +6031,8 @@ class ElfLinker(
           | Some(file) ->
             try {
               for (key in relocChanged) {
-                this.relocated.maybeGet(context, key).each(ro -> {
+                this.relocated.maybeGet(context, key) match {
+                | Some(ro @ ElfRelocatedObjectFile _) ->
                   for (sec in ro.sections) {
                     (
                       _,
@@ -5164,35 +6043,37 @@ class ElfLinker(
                       _,
                       rawBytes,
                     ) = sec;
-                    if (isNoBits) continue;
-                    if (!rawBytes.isEmpty()) {
-                      checkedSeek(file, fileOff, outPath);
-                      elfCheckedWriteAll(file, rawBytes, outPath)
-                    };
-                    rem = slotSize - rawBytes.size();
-                    if (rem > 0) {
-                      inInitOrFini =
-                        (meta.initVaddr != 0 &&
-                          secVaddr >= meta.initVaddr &&
-                          secVaddr < meta.initEnd) ||
-                        (meta.finiVaddr != 0 &&
-                          secVaddr >= meta.finiVaddr &&
-                          secVaddr < meta.finiEnd);
-                      pad = if (inInitOrFini) {
-                        m = Array::mfill(rem, UInt8::truncate(0));
-                        fillElfNopRange(m, meta.machine, 0, rem);
-                        m.chill()
-                      } else {
-                        Array::fill(rem, UInt8::truncate(0))
+                    if (!isNoBits) {
+                      if (!rawBytes.isEmpty()) {
+                        checkedSeek(file, fileOff, outPath);
+                        elfCheckedWriteAll(file, rawBytes, outPath)
                       };
-                      checkedSeek(file, fileOff + rawBytes.size(), outPath);
-                      elfCheckedWriteAll(file, pad, outPath)
+                      rem = slotSize - rawBytes.size();
+                      if (rem > 0) {
+                        inInitOrFini =
+                          (meta.initVaddr != 0 &&
+                            secVaddr >= meta.initVaddr &&
+                            secVaddr < meta.initEnd) ||
+                          (meta.finiVaddr != 0 &&
+                            secVaddr >= meta.finiVaddr &&
+                            secVaddr < meta.finiEnd);
+                        pad = if (inInitOrFini) {
+                          m = Array::mfill(rem, UInt8::truncate(0));
+                          fillElfNopRange(m, meta.machine, 0, rem);
+                          m.chill()
+                        } else {
+                          Array::fill(rem, UInt8::truncate(0))
+                        };
+                        checkedSeek(file, fileOff + rawBytes.size(), outPath);
+                        elfCheckedWriteAll(file, pad, outPath)
+                      }
                     }
                   }
-                })
+                | _ -> void
+                }
               };
               if (ehChanged && meta.hasEhFrame) {
-                ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+                ehHdr = this.getEhFrameHdrOk(context);
                 checkedSeek(file, meta.ehHdrVaddr - meta.baseAddr, outPath);
                 elfCheckedWriteAll(file, ehHdr.bytes, outPath);
                 ehRem = meta.ehHdrMaxSize - ehHdr.bytes.size();
@@ -5204,7 +6085,7 @@ class ElfLinker(
               checkedSeek(file, meta.buildIdVaddr - meta.baseAddr, outPath);
               elfCheckedWriteAll(file, bid, outPath);
               if (tailChanged) {
-                tail = this.tailDir.get(context, SKStore.SID("meta"));
+                tail = this.getTailOk(context);
                 tailBytes = tail.tailBytes;
                 checkedSeek(file, meta.totalFileSize, outPath);
                 elfCheckedWriteAll(file, tailBytes, outPath);
@@ -5242,14 +6123,7 @@ class ElfLinker(
               file.close();
               throw exn
             };
-            recordDiskSyncState(
-              context,
-              this.diskSync,
-              outPath,
-              canonOut,
-              true,
-            );
-            context.update();
+            recordDiskSyncState(context, outPath, canonOut, true);
             return void
           }
         }
@@ -5259,8 +6133,17 @@ class ElfLinker(
 
     (img, tailBytes) = this.assembleFullImageParts(context, layout, meta);
     elfWriteFilePartsAtomic(outPath, img, tailBytes);
-    recordDiskSyncState(context, this.diskSync, outPath, canonOut, false);
-    context.update()
+    recordDiskSyncState(context, outPath, canonOut, false)
+  }
+
+  fun linkToFile(
+    context: mutable SKStore.Context,
+    outPath: String,
+    config: ElfLinkConfig = ElfLinkConfig{},
+  ): void {
+    this.configDir.writeArray(context, SKStore.SID("config"), Array[config]);
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+    this.flushToFile(context, outPath)
   }
 }
 
@@ -5419,7 +6302,6 @@ private fun elfWriteFilePartsAtomic(
 @no_inline
 private fun recordDiskSyncState(
   context: mutable SKStore.Context,
-  diskSync: SKStore.EHandle<SKStore.SID, ElfDiskSyncFile>,
   outPath: String,
   canonOut: String,
   wasIncremental: Bool,
@@ -5429,20 +6311,17 @@ private fun recordDiskSyncState(
   | None() -> (-1, -1, -1)
   };
   fp = computeDiskFileFingerprint(outPath).default(Array[]);
-  diskSync.writeArray(
-    context,
-    SKStore.SID("disk"),
-    Array[
-      ElfDiskSyncFile(
-        canonOut,
-        sz,
-        mt,
-        ct,
-        fp,
-        context.getTick(),
-        wasIncremental,
-      ),
-    ],
+  context.setPersistent(
+    "FILIN_ELF_DISK_SYNC",
+    ElfDiskSyncFile(
+      canonOut,
+      sz,
+      mt,
+      ct,
+      fp,
+      context.getTick(),
+      wasIncremental,
+    ),
   )
 }
 
@@ -5461,27 +6340,16 @@ private fun patchElfShdrHeader(
   img![63] = UInt8::truncate(shstrndxField.ushr(8).and(0xFF))
 }
 
-private fun buildElfTailData(
-  tailBase: Int,
+private fun buildMergedDebugSections(
   machine: Int,
   objects: Array<ElfObjTailInputFile>,
   liveSecs: readonly UnorderedSet<(String, Int)>,
   discardedSecs: readonly UnorderedSet<(String, Int)>,
   secVaddrMap: readonly UnorderedMap<(String, Int), Int>,
   secTlsOffMap: readonly UnorderedMap<(String, Int), Int>,
-  globalDef: readonly UnorderedMap<String, ElfDefinedSymFile>,
   globalVaddrByName: readonly UnorderedMap<String, Int>,
   globalTlsOffByName: readonly UnorderedMap<String, Int>,
-  meta: ElfImageMetaFile,
-): (Array<UInt8>, Int, Int, Int) {
-  baseAddr = meta.baseAddr;
-  rxFileSize = meta.rxFileSize;
-  rwStart = meta.rwStart;
-  rwFileOffset = meta.rwFileOffset;
-  rwFileSize = meta.rwFileSize;
-  rwFileszEnd = meta.rwFileszEnd;
-  rwMemSize = meta.rwMemSize;
-
+): Array<(String, Array<UInt8>)> {
   liveObjs = mutable UnorderedSet<String>[];
   for ((oid, _) in liveSecs) liveObjs.insert(oid);
 
@@ -5638,17 +6506,80 @@ private fun buildElfTailData(
     };
     mergedDebug.push((dname, buf.chill()))
   };
+  mergedDebug.toArray()
+}
 
-  // 2. Build section headers list ahead of `.symtab` so TLS/output section indices are exact (#38.4).
-  tail = mutable BinWriter();
-  curFileOff = () -> tailBase + tail.size();
-  padTail = (align: Int) -> {
-    rem = curFileOff() % align;
-    if (rem != 0) {
-      for (_ in Range(0, align - rem)) tail.writeU8(0)
+private fun assembleElfTailFromChunks(
+  tailBase: Int,
+  chunks: Array<ElfObjSymChunkFile>,
+  mergedDebug: Array<(String, Array<UInt8>)>,
+  meta: ElfImageMetaFile,
+): (Array<UInt8>, Array<UInt8>, Int, Int, Int) {
+  baseAddr = meta.baseAddr;
+  rxFileSize = meta.rxFileSize;
+  rwStart = meta.rwStart;
+  rwFileOffset = meta.rwFileOffset;
+  rwFileSize = meta.rwFileSize;
+  rwFileszEnd = meta.rwFileszEnd;
+  rwMemSize = meta.rwMemSize;
+
+  // 1. Assemble `.symtab` + `.strtab` directly from pre-encoded per-object
+  //    chunks (zero UTF-8 encoding, zero symbol-table lookups, zero realloc!).
+  totalLocalSyms = 1; // STN_UNDEF
+  totalGlobalSyms = 0;
+  totalStrBytes = 1; // leading NUL
+  for (ch in chunks) {
+    !totalLocalSyms = totalLocalSyms + ch.localSymCount;
+    !totalGlobalSyms = totalGlobalSyms + ch.globalSymCount;
+    !totalStrBytes =
+      totalStrBytes +
+      ch.localStrBytes.size() +
+      ch.globalStrBytes.size()
+  };
+  totalSyms = totalLocalSyms + totalGlobalSyms;
+  symtabBuf = Array::mfill(totalSyms * 24, UInt8::truncate(0));
+  strtabBuf = Array::mfill(totalStrBytes, UInt8::truncate(0));
+  copySlice = (
+    dst: mutable Array<UInt8>,
+    dstOff: Int,
+    src: readonly Array<UInt8>,
+  ) -> {
+    n = src.size();
+    for (i in Range(0, n)) {
+      Unsafe.array_set(dst, dstOff + i, Unsafe.array_get(src, i))
     }
   };
+  symCursor = 24;
+  strCursor = 1;
+  for (ch in chunks) {
+    if (ch.localSymCount > 0) {
+      copySlice(symtabBuf, symCursor, ch.localSymBytes);
+      for (k in Range(0, ch.localSymCount)) {
+        entryOff = symCursor + k * 24;
+        relName = readBufU32LE(ch.localSymBytes, k * 24);
+        patchU32LE(symtabBuf, entryOff, relName + strCursor)
+      };
+      copySlice(strtabBuf, strCursor, ch.localStrBytes);
+      !symCursor = symCursor + ch.localSymBytes.size();
+      !strCursor = strCursor + ch.localStrBytes.size()
+    }
+  };
+  for (ch in chunks) {
+    if (ch.globalSymCount > 0) {
+      copySlice(symtabBuf, symCursor, ch.globalSymBytes);
+      for (k in Range(0, ch.globalSymCount)) {
+        entryOff = symCursor + k * 24;
+        relName = readBufU32LE(ch.globalSymBytes, k * 24);
+        patchU32LE(symtabBuf, entryOff, relName + strCursor)
+      };
+      copySlice(strtabBuf, strCursor, ch.globalStrBytes);
+      !symCursor = symCursor + ch.globalSymBytes.size();
+      !strCursor = strCursor + ch.globalStrBytes.size()
+    }
+  };
+  localCount = totalLocalSyms;
 
+  // 2. Build section headers list.
   shstrW = mutable BinWriter();
   shstrW.writeU8(0);
   addShStr = (s: String) -> {
@@ -5761,11 +6692,8 @@ private fun buildElfTailData(
       ),
     )
   };
-  tdataShndx = 2;
-  tbssShndx = 3;
   if (meta.hasTls) {
     if (meta.tlsFilesz > 0) {
-      !tdataShndx = shdrs.size();
       shdrs.push(
         (
           addShStr(".tdata"),
@@ -5782,7 +6710,6 @@ private fun buildElfTailData(
       )
     };
     if (meta.tlsMemsz > meta.tlsFilesz) {
-      !tbssShndx = shdrs.size();
       shdrs.push(
         (
           addShStr(".tbss"),
@@ -5863,122 +6790,28 @@ private fun buildElfTailData(
     )
   };
 
-  // 3. Build `.symtab` + `.strtab` (writing PT_TLS-relative offset for STT_TLS, #13).
-  strW = mutable BinWriter();
-  strW.writeU8(0);
-  addStr = (s: String) -> {
-    off = strW.size();
-    for (b in s.utf8()) strW.writeU8(b.toInt());
-    strW.writeU8(0);
-    off
+  // 3. Compute exact tail layout and assemble in a single pre-sized buffer.
+  tailPos = 0;
+  alignTailPos = (align: Int) -> {
+    rem = (tailBase + tailPos) % align;
+    if (rem != 0) !tailPos = tailPos + (align - rem)
   };
-  sectionIndexFor = (vaddr: Int, isNoBits: Bool, isTls: Bool) -> {
-    if (isTls) {
-      if (isNoBits) tbssShndx else tdataShndx
-    } else if (isNoBits) {
-      3
-    } else if (vaddr >= rwStart) {
-      2
-    } else {
-      1
-    }
-  };
-
-  symW = mutable BinWriter();
-  for (_ in Range(0, 24)) symW.writeU8(0); // STN_UNDEF
-  localCount = 1;
-  for (obj in objects) {
-    if (!liveObjs.contains(obj.id)) continue;
-    for (sym in obj.symbols) {
-      if (
-        sym.isLocal() &&
-        !sym.isUndefined() &&
-        !sym.name.isEmpty() &&
-        (sym.symType == kSTT_OBJECT ||
-          sym.symType == kSTT_FUNC ||
-          sym.symType == kSTT_TLS)
-      ) {
-        secVaddrMap.maybeGet((obj.id, sym.shndx)).each(va -> {
-          sec = obj.sections[sym.shndx];
-          isTls = sym.symType == kSTT_TLS || sec.isTls();
-          stVal = if (isTls) {
-            secTlsOffMap.maybeGet((obj.id, sym.shndx)).default(0) + sym.value
-          } else {
-            va + sym.value
-          };
-          symW.writeU32LE(addStr(sym.name));
-          symW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
-          symW.writeU8(sym.visibility);
-          symW.writeU16LE(
-            sectionIndexFor(va + sym.value, sec.isNoBits(), isTls),
-          );
-          symW.writeU64LE(stVal);
-          symW.writeU64LE(sym.size);
-          !localCount = localCount + 1
-        })
-      }
-    }
-  };
-  for (obj in objects) {
-    for ((si, sym) in obj.symbols.items()) {
-      if (!sym.isLocal() && !sym.isUndefined() && !sym.name.isEmpty()) {
-        winnerOpt = globalDef.maybeGet(sym.name);
-        isWinner = winnerOpt match {
-        | Some(d) -> d.objId == obj.id && d.symIndex == si
-        | None() -> false
-        };
-        if (!isWinner) continue;
-        outSymSize = winnerOpt match {
-        | Some(d) if (d.isCommon && d.mergedSize >= 0) -> d.mergedSize
-        | _ -> sym.size
-        };
-        globalVaddrByName.maybeGet(sym.name).each(v -> {
-          isTls =
-            sym.symType == kSTT_TLS ||
-            (!sym.isCommon() &&
-              sym.shndx != kSHN_ABS &&
-              sym.shndx < obj.sections.size() &&
-              obj.sections[sym.shndx].isTls());
-          stVal = if (isTls) {
-            globalTlsOffByName.maybeGet(sym.name).default(v - meta.tlsVaddr)
-          } else {
-            v
-          };
-          shndx = if (sym.shndx == kSHN_ABS) {
-            kSHN_ABS
-          } else if (sym.isCommon()) {
-            3
-          } else if (sym.shndx < obj.sections.size()) {
-            sectionIndexFor(v, obj.sections[sym.shndx].isNoBits(), isTls)
-          } else {
-            1
-          };
-          symW.writeU32LE(addStr(sym.name));
-          symW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
-          symW.writeU8(sym.visibility);
-          symW.writeU16LE(shndx);
-          symW.writeU64LE(stVal);
-          symW.writeU64LE(outSymSize)
-        })
-      }
-    }
-  };
-  symtabBytes = symW.toArray();
-  strtabBytes = strW.toArray();
-
-  // 4. Append `.debug_*`, `.symtab`, `.strtab`, `.shstrtab`, and `Shdr[]`.
+  debugOffs = mutable Vector<Int>[];
   for ((dname, dbytes) in mergedDebug) {
-    padTail(1);
-    doff = curFileOff();
-    tail.writeBytes(dbytes);
+    doff = tailBase + tailPos;
+    debugOffs.push(tailPos);
+    !tailPos = tailPos + dbytes.size();
     shdrs.push((addShStr(dname), 1, 0, 0, doff, dbytes.size(), 0, 0, 1, 0))
   };
 
-  padTail(8);
-  symtabOff = curFileOff();
-  tail.writeBytes(symtabBytes);
-  strtabOff = curFileOff();
-  tail.writeBytes(strtabBytes);
+  alignTailPos(8);
+  symtabRelOff = tailPos;
+  symtabOff = tailBase + symtabRelOff;
+  !tailPos = tailPos + symtabBuf.size();
+  strtabRelOff = tailPos;
+  strtabOff = tailBase + strtabRelOff;
+  !tailPos = tailPos + strtabBuf.size();
+
   symtabIdx = shdrs.size();
   strtabIdx = symtabIdx + 1;
   shstrtabIdx = symtabIdx + 2;
@@ -5989,7 +6822,7 @@ private fun buildElfTailData(
       0,
       0,
       symtabOff,
-      symtabBytes.size(),
+      symtabBuf.size(),
       strtabIdx,
       localCount,
       8,
@@ -5997,12 +6830,13 @@ private fun buildElfTailData(
     ),
   );
   shdrs.push(
-    (addShStr(".strtab"), 3, 0, 0, strtabOff, strtabBytes.size(), 0, 0, 1, 0),
+    (addShStr(".strtab"), 3, 0, 0, strtabOff, strtabBuf.size(), 0, 0, 1, 0),
   );
   shstrNameOff = addShStr(".shstrtab");
   shstrBytes = shstrW.toArray();
-  shstrOff = curFileOff();
-  tail.writeBytes(shstrBytes);
+  shstrRelOff = tailPos;
+  shstrOff = tailBase + shstrRelOff;
+  !tailPos = tailPos + shstrBytes.size();
   shdrs.push((shstrNameOff, 3, 0, 0, shstrOff, shstrBytes.size(), 0, 0, 1, 0));
 
   // ELF64 extended numbering when e_shnum or e_shstrndx >= SHN_LORESERVE (0xFF00) (#38.4).
@@ -6019,22 +6853,47 @@ private fun buildElfTailData(
     shdrs.set(0, (0, 0, 0, 0, 0, sh0Size, sh0Link, 0, 0, 0))
   };
 
-  padTail(8);
-  shoff = curFileOff();
+  alignTailPos(8);
+  shdrRelOff = tailPos;
+  shoff = tailBase + shdrRelOff;
+  shdrW = mutable BinWriter();
   for (s in shdrs) {
-    tail.writeU32LE(s.i0);
-    tail.writeU32LE(s.i1);
-    tail.writeU64LE(s.i2);
-    tail.writeU64LE(s.i3);
-    tail.writeU64LE(s.i4);
-    tail.writeU64LE(s.i5);
-    tail.writeU32LE(s.i6);
-    tail.writeU32LE(s.i7);
-    tail.writeU64LE(s.i8);
-    tail.writeU64LE(s.i9)
+    shdrW.writeU32LE(s.i0);
+    shdrW.writeU32LE(s.i1);
+    shdrW.writeU64LE(s.i2);
+    shdrW.writeU64LE(s.i3);
+    shdrW.writeU64LE(s.i4);
+    shdrW.writeU64LE(s.i5);
+    shdrW.writeU32LE(s.i6);
+    shdrW.writeU32LE(s.i7);
+    shdrW.writeU64LE(s.i8);
+    shdrW.writeU64LE(s.i9)
   };
+  shdrBytes = shdrW.toArray();
+  totalTailLen = shdrRelOff + shdrBytes.size();
 
-  (tail.toArray(), shoff, shnumField, shstrndxField)
+  tailBuf = Array::mfill(totalTailLen, UInt8::truncate(0));
+  for ((idx, pair) in mergedDebug.items()) {
+    copySlice(tailBuf, debugOffs[idx], pair.i1)
+  };
+  copySlice(tailBuf, symtabRelOff, symtabBuf);
+  copySlice(tailBuf, strtabRelOff, strtabBuf);
+  copySlice(tailBuf, shstrRelOff, shstrBytes);
+  copySlice(tailBuf, shdrRelOff, shdrBytes);
+
+  // Compute deterministic tail digest in O(numObjects) over per-object chunk
+  // digests + section headers (instead of hashing multi-MB tailBytes in Skip!).
+  digW = mutable BinWriter();
+  digW.writeU64LE(shoff);
+  digW.writeU32LE(shnumField);
+  digW.writeU32LE(shstrndxField);
+  digW.writeBytes(shstrBytes);
+  digW.writeBytes(shdrBytes);
+  for (ch in chunks) digW.writeBytes(ch.chunkDigest);
+  for ((_, dbytes) in mergedDebug) digW.writeBytes(sha256(dbytes));
+  tailDigest = sha256(digW.toArray());
+
+  (tailBuf.chill(), tailDigest, shoff, shnumField, shstrndxField)
 }
 
 module end;

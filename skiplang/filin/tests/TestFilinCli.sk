@@ -779,4 +779,197 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testReactiveCreateFromDirsAndErrorRecovery(): void {
+  tmpDir = `/tmp/filin-reactive-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  waC = `${tmpDir}/wa.c`;
+  wbC = `${tmpDir}/wb.c`;
+  waO = `${tmpDir}/wa.o`;
+  wbO = `${tmpDir}/wb.o`;
+  wasmOut = `${tmpDir}/out.wasm`;
+
+  FileSystem.writeTextFile(
+    waC,
+    "int helper(int x);\n__attribute__((export_name(\"entry\"))) int entry(int x) { return helper(x) + 1; }\n",
+  );
+  FileSystem.writeTextFile(wbC, "int helper(int x) { return x * 3; }\n");
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O1",
+      "-c",
+      waC,
+      "-o",
+      waO,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O1",
+      "-c",
+      wbC,
+      "-o",
+      wbO,
+    ],
+  );
+
+  // Wire WasmLinker directly onto derived SKStore directories (zero putObject!).
+  ctx = SKStore.Context::mcreate{};
+  objPaths = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/test/obj_paths/"),
+  );
+  objBytes = objPaths.map(
+    SKStore.SID::keyType,
+    Filin.ObjectBytesFile::type,
+    ctx,
+    SKStore.DirName::create("/test/obj_bytes/"),
+    (_c, writer, key, values) ~> {
+      writer.set(key, Filin.readObjectBytesReactive(values.first.value))
+    },
+  );
+  arBytes = ctx.mkdir(
+    SKStore.SID::keyType,
+    Filin.ObjectBytesFile::type,
+    SKStore.DirName::create("/test/ar_bytes/"),
+  );
+  cfgDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    Filin.LinkConfig::type,
+    SKStore.DirName::create("/test/cfg/"),
+  );
+  linker = Filin.WasmLinker::createFromDirs(ctx, objBytes, arBytes, cfgDir);
+
+  spec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["-o", wasmOut, "--no-entry", "--export=entry", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectTrue(spec.status is Filin.FilinGraphOk _);
+  T.expectEq(Array["__OBJS__"], spec.orderTemplate);
+  baseCfg = spec.wasmConfig.fromSome() with {inputOrder => Array[waO, wbO]};
+
+  objPaths.writeArray(ctx, SKStore.SID(waO), Array[SKStore.StringFile(waO)]);
+  objPaths.writeArray(ctx, SKStore.SID(wbO), Array[SKStore.StringFile(wbO)]);
+  cfgDir.writeArray(ctx, SKStore.SID("config"), Array[baseCfg]);
+  ctx.update();
+
+  // 1. Cold link via single ctx.update() + pure flushToFile disk sink.
+  T.expectTrue(linker.status(ctx) is Filin.FilinGraphOk _);
+  tickAfterCold = ctx.getTick();
+  linker.flushToFile(ctx, wasmOut);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  if (hasNodeExecutable()) {
+    T.expectEq(
+      "31",
+      runCmd(
+        Array[
+          "node",
+          "-e",
+          `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${wasmOut}')),{});console.log(i.exports.entry(10));`,
+        ],
+      ),
+    )
+  };
+
+  // 2. 1-file edit -> only wbO's key changes in objPaths; waO is NEVER re-parsed!
+  FileSystem.writeTextFile(wbC, "int helper(int x) { return x * 5; }\n");
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O1",
+      "-c",
+      wbC,
+      "-o",
+      wbO,
+    ],
+  );
+  wbO2 = `${tmpDir}/wb_v2.o`;
+  _ = runCmd(Array["cp", wbO, wbO2]);
+  objPaths.writeArray(ctx, SKStore.SID(wbO), Array[SKStore.StringFile(wbO2)]);
+  ctx.update();
+  T.expectTrue(linker.status(ctx) is Filin.FilinGraphOk _);
+  linker.parsedFeed.changesAfter(ctx, tickAfterCold) match {
+  | SKStore.FeedDelta(ks, _) ->
+    changed = ks.collect(Array);
+    T.expectEq(Array[SKStore.SID(wbO)], changed)
+  | SKStore.FeedReset _ ->
+    T.fail("expected incremental FeedDelta on parsedFeed")
+  };
+  linker.flushToFile(ctx, wasmOut);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+  if (hasNodeExecutable()) {
+    T.expectEq(
+      "51",
+      runCmd(
+        Array[
+          "node",
+          "-e",
+          `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${wasmOut}')),{});console.log(i.exports.entry(10));`,
+        ],
+      ),
+    )
+  };
+
+  // 3. Missing input error is captured cleanly inside the DAG (no exception, no mclone rollback!).
+  objPaths.writeArray(
+    ctx,
+    SKStore.SID(wbO),
+    Array[SKStore.StringFile(`${tmpDir}/does_not_exist.o`)],
+  );
+  ctx.update();
+  T.expectTrue(linker.status(ctx) is Filin.FilinGraphFailed _);
+
+  // 4. Repairing the input key automatically recovers the DAG to FilinGraphOk,
+  //    and external overwrite on disk (without deleting `wasmOut`) triggers
+  //    a clean full rewrite rather than patching foreign bytes!
+  objPaths.writeArray(ctx, SKStore.SID(wbO), Array[SKStore.StringFile(wbO2)]);
+  ctx.update();
+  T.expectTrue(linker.status(ctx) is Filin.FilinGraphOk _);
+  FileSystem.writeTextFile(wasmOut, "overwritten-by-external-linker");
+  Filin.removeStandaloneDb(wasmOut);
+  linker.flushToFile(ctx, wasmOut);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+
+  // 5. Spec parsing edge cases: `-r` / `--help` / `--version` -> FilinGraphFallback,
+  //    missing `-o` argument -> FilinGraphFailed, and P9 `removeStandaloneDb`.
+  fbSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["-r", "-o", `${tmpDir}/rel.o`, "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectTrue(fbSpec.status is Filin.FilinGraphFallback _);
+  helpSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["--help"],
+    "__OBJS__",
+  );
+  T.expectTrue(helpSpec.status is Filin.FilinGraphFallback _);
+  verSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["--version"],
+    "__OBJS__",
+  );
+  T.expectTrue(verSpec.status is Filin.FilinGraphFallback _);
+  badOSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["-o"],
+    "__OBJS__",
+  );
+  T.expectTrue(badOSpec.status is Filin.FilinGraphFailed _);
+  FileSystem.writeTextFile(`${wasmOut}.filin.db`, "stale-standalone-db");
+  T.expectTrue(FileSystem.exists(`${wasmOut}.filin.db`));
+  Filin.removeStandaloneDb(wasmOut);
+  T.expectFalse(FileSystem.exists(`${wasmOut}.filin.db`));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;

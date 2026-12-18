@@ -45,6 +45,9 @@ fun isThinArchiveBytes(bytes: Array<UInt8>): Bool {
 @debug
 @no_inline
 fun readFileHeader(path: String, maxBytes: Int = 512): Array<UInt8> {
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
+    linkError(`cannot open input file '${path}': no such file`)
+  };
   file = IO.File::open(path, IO.OpenOptions{read => true});
   buf = Array::mfill(maxBytes, UInt8::truncate(0));
   total = 0;
