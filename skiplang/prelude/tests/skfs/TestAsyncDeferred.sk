@@ -736,4 +736,115 @@ fun testAsyncPendingCallLimitEnforced(): void {
   T.expectTrue(ctx2.currentArrow().isNone(), "arrowStack unwound on cap error")
 }
 
+@test
+fun testAsyncParallelMapperDemotesPerDirNotGlobally(): void {
+  // With asyncCache installed on the Context, an unrelated pure ParallelMapper
+  // must stay on its parallel worker path instead of being globally demoted to
+  // its serial fallback, while an async-calling ParallelMapper demotes per-dir
+  // on demand and converges cleanly.
+  inDir = SK.DirName::create("/deferred_par_in/");
+  pureParDir = SK.DirName::create("/deferred_par_pure/");
+  asyncParDir = SK.DirName::create("/deferred_par_async/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    _ = inp.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      pureParDir,
+      (_reader, writer, k, vs) ~> {
+        writer.set(k, SK.IntFile(vs[0].value * 10))
+      },
+      None(),
+      2,
+      _ ~> true,
+      Some((_ctx, _writer, _k, _vs) ~> {
+        throw RuntimeError(
+          "pure ParallelMapper was unexpectedly demoted to serial",
+        )
+      }),
+    );
+    _ = inp.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncParDir,
+      (reader, writer, k, vs) ~> {
+        v = vs[0].value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          rc = reader.readContext();
+          rc.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+      None(),
+      2,
+      _ ~> true,
+      Some((ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      }),
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "per-dir parallel demotion did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(7)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  (pureVal, asyncVal) = SK.withContext(context ~> {
+    pH = SK.EHandle(SK.IID::keyType, SK.IntFile::type, pureParDir);
+    aH = SK.EHandle(SK.IID::keyType, SK.IntFile::type, asyncParDir);
+    (
+      pH.unsafeGet(context, SK.IID(1)).value,
+      aH.unsafeGet(context, SK.IID(1)).value,
+    )
+  });
+  T.expectEq(pureVal, 70, "pure ParallelMapper ran on parallel worker path");
+  T.expectEq(
+    asyncVal,
+    14,
+    "async ParallelMapper demoted per-dir and converged",
+  );
+  T.expectEq(rounds, 2, "rounds")
+}
+
 module end;

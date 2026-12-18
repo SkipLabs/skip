@@ -1586,6 +1586,11 @@ mutable class AsyncData{
   /* Output dirs whose mapper suspended (directly, via a deduplicated CallId, or
      transitively via Handle.get on an upstream pending dir). */
   mutable pendingDirs: SortedSet<DirName> = SortedSet[],
+  /* ParallelMapper output dirs demoted to their serial fallback during this
+     update because a worker hit AsyncCallPending or ParallelContextUnavailable.
+     Tracked per directory so unrelated pure ParallelMappers stay parallel even
+     when Context.asyncCache is installed. */
+  mutable serialDemotedDirs: SortedSet<DirName> = SortedSet[],
   /* Count of distinct pending calls recorded in this transaction. */
   mutable callCount: Int = 0,
   /* Maximum distinct pending calls allowed in a single transaction. */
@@ -1604,6 +1609,7 @@ mutable class AsyncData{
       calls => this.calls,
       seenCallIds => this.seenCallIds,
       pendingDirs => this.pendingDirs,
+      serialDemotedDirs => this.serialDemotedDirs,
       callCount => this.callCount,
       maxPendingCalls => this.maxPendingCalls,
     }
@@ -3176,6 +3182,16 @@ mutable class Context private {
      A false positive only delays a genuine error by one round. */
   readonly fun hasPendingAsyncCalls(dirName: DirName): Bool {
     this.asyncData.pendingDirs.contains(dirName)
+  }
+
+  mutable fun markParallelSerialDemoted(dirName: DirName): void {
+    this.asyncData.!serialDemotedDirs = this.asyncData.serialDemotedDirs.set(
+      dirName,
+    )
+  }
+
+  readonly fun isParallelSerialDemoted(dirName: DirName): Bool {
+    this.asyncData.serialDemotedDirs.contains(dirName)
   }
 
   // Guards reactive reads of `dirName` when an upstream mapper suspended on an
