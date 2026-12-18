@@ -408,17 +408,35 @@ fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
     );
     s1 = Cli.ReactiveCli::open(args1, buildApp);
     !s1Opt = Some(s1);
-    res1 = s1.run(args1, (ctx, h) ->
-      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    (res1, tick1) = s1.run(args1, (ctx, h) ->
+      (h.app.unsafeGet(ctx, SKStore.SID("k")).value, ctx.getTick())
     );
     T.expectEq(res1, "v1:first");
     s1.close();
     !s1Opt = None();
+    // Persistent close() must detach (NOT delete the slot or wipe the graph).
+    T.expectTrue(SKStore.withNamedContext(slotName, opt -> opt.isSome()));
 
-    // Edit file on disk between sessions, then reopen the same persistent slot.
-    FileSystem.writeTextFile(fileA, "secnd");
+    // Reopen WITHOUT editing fileA -> zero recomputation (warm cache hit!).
     s2 = Cli.ReactiveCli::open(args1, buildApp);
     !s2Opt = Some(s2);
+    (resWarm, warmChanged) = s2.run(args1, (ctx, h) ->
+      (
+        h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+        ctx
+          .unsafeGetEagerDir(h.app.dirName)
+          .data.getChangesAfter(tick1)
+          .contains(SKStore.SID("k")),
+      )
+    );
+    T.expectEq(resWarm, "v1:first");
+    T.expectFalse(
+      warmChanged,
+      "reopening persistent slot must preserve cache without cold rebuild",
+    );
+
+    // Edit file on disk -> incremental refresh catches the edit.
+    FileSystem.writeTextFile(fileA, "secnd");
     res2 = s2.run(args1, (ctx, h) ->
       h.app.unsafeGet(ctx, SKStore.SID("k")).value
     );
@@ -566,6 +584,132 @@ fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
     );
     T.expectEq(r5Sym, "<missing>")
   } finally {
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
+  // 1) Relative `<symlink>/..` normalization preserves `..` instead of
+  //    collapsing lexically via Path.join, and empty path returns "".
+  T.expectEq(
+    Cli.FsHandle::normalizePath("link/../data.txt", "/tmp/base"),
+    "/tmp/base/link/../data.txt",
+  );
+  T.expectEq(Cli.FsHandle::normalizePath("", "/tmp/base"), "");
+
+  tmpDir = `/tmp/skip_rcli_many_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "a.txt");
+  fileB = Path.join(tmpDir, "b.txt");
+  noPermFile = Path.join(tmpDir, "secret.txt");
+  cmd = Cli.Command("many_demo").reactiveArgs();
+  args = Cli.parseArgsFrom(cmd, Array[]);
+
+  sessionOpt: ?mutable Cli.ReactiveCliSession<
+    (
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+    ),
+  > = None();
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "v0");
+    FileSystem.writeTextFile(fileB, "other");
+    FileSystem.writeTextFile(noPermFile, "hidden");
+
+    session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/many/trig/"),
+        Array[
+          (SKStore.SID("a"), SKStore.StringFile(fileA)),
+          (SKStore.SID("empty"), SKStore.StringFile("")),
+          (SKStore.SID("perm"), SKStore.StringFile(noPermFile)),
+        ],
+      );
+      out = g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/many/out/"),
+        (r, w, k, vs) ~> {
+          path = vs.next().fromSome().value;
+          w.set(k, SKStore.StringFile(fs.read(r, path).default("<missing>")))
+        },
+      );
+      (trig, out)
+    });
+    !sessionOpt = Some(session);
+
+    // 2) Run >12 times (past default lazyCapacity=10) without editing `fileA`:
+    //    `collect => false` must prevent silent eviction to LRemoved so edits on
+    //    run 16 still invalidate `out`.
+    for (_ in Range(0, 15)) {
+      v = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value
+      );
+      T.expectEq(v, "v0")
+    };
+    FileSystem.writeTextFile(fileA, "v16");
+    v16 = session.run(args, (ctx, h) ->
+      (
+        h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
+        h.app.i1.unsafeGet(ctx, SKStore.SID("empty")).value,
+      )
+    );
+    T.expectEq(v16, ("v16", "<missing>"));
+
+    // 3) Unreferenced keys are evicted in refresh() once no mapper reads them.
+    _ = session.run(
+      args,
+      (ctx, h) -> h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
+      (tx, h) ~> tx.set(h.app.i0, SKStore.SID("a"), SKStore.StringFile(fileB)),
+    );
+    // Next refresh sees `fileA` has no readers and evicts it cleanly.
+    fileAStillCached = session.run(args, (ctx, h) ->
+      ctx
+        .unsafeGetLazyDir(h.fs.handle.dirName)
+        .typed()
+        .keys()
+        .contains(SKStore.SID(fileA))
+    );
+    T.expectFalse(
+      fileAStillCached,
+      "unreferenced fileA must be evicted from FsHandle",
+    );
+
+    // 4) Unreadable file (chmod 000): tryReadTextFile must return Failure
+    //    (FsUnreadable -> <missing>) instead of calling exit(), and chmod 644
+    //    restores readability on the next run. Note: when running as root (e.g.
+    //    in Docker), root bypasses chmod 000, so guard the assertion when uid!=0.
+    isRoot = System.subprocess(Array["id", "-u"])
+      .map(r -> r.stdout.trim() == "0")
+      .maybeSuccess()
+      .default(false);
+    if (!isRoot) {
+      T.expectTrue(
+        System.subprocess(Array["chmod", "000", noPermFile])
+          .fromSuccess()
+          .success(),
+      );
+      unreadableVal = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
+      );
+      T.expectEq(unreadableVal, "<missing>");
+      T.expectTrue(
+        System.subprocess(Array["chmod", "644", noPermFile])
+          .fromSuccess()
+          .success(),
+      );
+      readableAgain = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
+      );
+      T.expectEq(readableAgain, "hidden")
+    }
+  } finally {
+    _ = System.subprocess(Array["chmod", "644", noPermFile]);
     sessionOpt.each(s -> s.close());
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
