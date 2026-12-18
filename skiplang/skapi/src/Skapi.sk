@@ -1327,6 +1327,7 @@ class Params(
   ){
     strict: Bool = false,
     maxBodyBytes: ?Int = None(),
+    query: Map<String, Array<String>> = Map[],
   }: Result<Params, ServiceError> {
     maxBodyBytes match {
     | Some(limit) if (String.byteSize(jsonStr).toInt() > limit) ->
@@ -1359,11 +1360,57 @@ class Params(
         )
       }
     };
+    // Merge query-string parameters underneath the JSON body: the body wins
+    // over the query string, and path parameters win over both. Under
+    // strictParams a parameter present in more than one request location is
+    // rejected as ambiguous instead of being silently overwritten.
+    if (!query.isEmpty()) {
+      if (strict) {
+        known = mutable UnorderedSet<String>[];
+        for (spec in specs) _ = known.maybeInsert(spec.name);
+        for (k => _ in query) {
+          if (!known.contains(k)) {
+            return Failure(ServiceError::badRequest(`Unknown parameter '${k}'`))
+          }
+        }
+      };
+      for (spec in specs) {
+        query.maybeGet(spec.name) match {
+        | None() -> void
+        | Some(vals) if (vals.isEmpty()) -> void
+        | Some(vals) ->
+          if (strict && rawMap.containsKey(spec.name)) {
+            return Failure(
+              ServiceError::badRequest(
+                `Parameter '${
+                  spec.name
+                }' provided in more than one request location`,
+              ),
+            )
+          };
+          if (!rawMap.containsKey(spec.name)) {
+            static::coerceQueryParamValues(spec, vals) match {
+            | Failure(err) -> return Failure(err)
+            | Success(v) -> rawMap.set(spec.name, v)
+            }
+          }
+        }
+      }
+    };
     if (!pathParams.isEmpty()) {
       for (spec in specs) {
         pathParams.maybeGet(spec.name) match {
         | None() -> void
         | Some(s) ->
+          if (strict && rawMap.containsKey(spec.name)) {
+            return Failure(
+              ServiceError::badRequest(
+                `Parameter '${
+                  spec.name
+                }' provided in more than one request location`,
+              ),
+            )
+          };
           spec.kind match {
           | PString() -> rawMap.set(spec.name, JSON.String(s))
           | PInt() ->
@@ -3222,7 +3269,12 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(err) -> return Failure(static::errorHttpResponse(err))
       | Success(pair) -> pair
       };
-      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(q) -> q
+      };
       Params::fromMultiQueryStrings(op.params, mergedQuery){
         strict => this.service.strictParams,
       } match {
@@ -3731,12 +3783,23 @@ mutable class ServiceRuntime<Handles: frozen>(
   private static fun mergeMultiQueryWithPath(
     base: Map<String, Array<String>>,
     pathParams: Map<String, String>,
-  ): Map<String, Array<String>> {
-    if (pathParams.isEmpty()) return base;
+  ){
+    strict: Bool = false,
+  }: Result<Map<String, Array<String>>, ServiceError> {
+    if (pathParams.isEmpty()) return Success(base);
     out = mutable Map<String, Array<String>>[];
     for (k => v in base) out.set(k, v);
-    for (k => v in pathParams) out.set(k, Array[v]);
-    out.chill()
+    for (k => v in pathParams) {
+      if (strict && out.containsKey(k)) {
+        return Failure(
+          ServiceError::badRequest(
+            `Parameter '${k}' provided in both query string and path`,
+          ),
+        )
+      };
+      out.set(k, Array[v])
+    };
+    Success(out.chill())
   }
 
   protected readonly fun authorize(
@@ -4035,7 +4098,12 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Failure(err) -> return static::errorHttpResponse(err)
         | Success(pair) -> pair
         };
-        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams){
+          strict => this.service.strictParams,
+        } match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -4066,7 +4134,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         mergedQuery = static::mergeMultiQueryWithPath(
           effectiveQuery,
           pathParams,
-        );
+        ){strict => this.service.strictParams} match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -4085,7 +4156,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         mergedQuery = static::mergeMultiQueryWithPath(
           effectiveQuery,
           pathParams,
-        );
+        ){strict => this.service.strictParams} match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         if (
           !bodyJson.trim().isEmpty() &&
           !static::isJsonContentType(effectiveCt)
@@ -4113,6 +4187,7 @@ mutable class ServiceRuntime<Handles: frozen>(
           Params::fromJsonWithPathParams(op.params, bodyJson, pathParams){
             strict => this.service.strictParams,
             maxBodyBytes => limits.maxBodyBytes,
+            query => effectiveQuery,
           }
         };
         paramsRes match {

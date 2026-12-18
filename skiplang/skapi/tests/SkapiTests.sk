@@ -3566,4 +3566,136 @@ fun testSkapiBuiltinRoutesMatchPercentDecodedSegments(): void {
   }
 }
 
+@test
+fun testSkapiMutationBodyMergesQueryParams(): void {
+  buildSvc = (strict: Bool) -> {
+    b = Skapi.ServiceBuilder::create("qmerge", "1.0.0", "q merge", _ ~> 0);
+    if (strict) {
+      _ = b.strictParams(true)
+    };
+    _ = b
+      .mutation(
+        "m",
+        "echo mutation",
+        Array[
+          Skapi.ParamSpec{name => "x", kind => Skapi.PInt(), required => true},
+          Skapi.ParamSpec{name => "y", kind => Skapi.PString()},
+        ],
+        (_, _, p) ~>
+          Success(
+            JSON.Object(
+              Map[
+                "x" => JSON.IntNumber(p.getInt("x")),
+                "y" => JSON.String(p.getString("y")),
+              ],
+            ),
+          )
+        ,
+      )
+      .mutation(
+        "mp",
+        "echo path mutation",
+        Array[
+          Skapi.ParamSpec{
+            name => "key",
+            kind => Skapi.PString(),
+            required => true,
+          },
+          Skapi.ParamSpec{name => "note", kind => Skapi.PString()},
+        ],
+        (_, _, p) ~>
+          Success(
+            JSON.Object(
+              Map[
+                "key" => JSON.String(p.getString("key")),
+                "note" => JSON.String(p.getString("note")),
+              ],
+            ),
+          )
+        ,
+      ){httpPath => Some("/items/{key}")};
+    b.build()
+  };
+
+  // Non-strict: query params merge under the JSON body, body wins over
+  // query, and path params win over both.
+  rt = buildSvc(false).open{};
+  try {
+    merged = rt.dispatchHttp("POST", "/mutation/m?x=5", Map[], `{"y":"hi"}`);
+    T.expectEq(merged.status, 200);
+    T.expectEq(merged.body, `{"x": 5, "y": "hi"}`);
+
+    bodyWins = rt.dispatchHttp("POST", "/mutation/m?x=5", Map[], `{"x":7}`);
+    T.expectEq(bodyWins.status, 200);
+    T.expectEq(bodyWins.body, `{"x": 7, "y": ""}`);
+
+    pathWins = rt.dispatchHttp(
+      "POST",
+      "/items/a?key=b&note=q",
+      Map[],
+      `{"note":"body"}`,
+    );
+    T.expectEq(pathWins.status, 200);
+    T.expectEq(pathWins.body, `{"key": "a", "note": "body"}`)
+  } finally {
+    rt.close()
+  };
+
+  // Strict: ambiguous duplicates across body, query, and path are rejected,
+  // and unknown query params are rejected even with a JSON body.
+  strictRt = buildSvc(true).open{};
+  try {
+    okMerge = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"y":"hi"}`,
+    );
+    T.expectEq(okMerge.status, 200);
+    T.expectEq(okMerge.body, `{"x": 5, "y": "hi"}`);
+
+    bodyQueryConflict = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"x":7}`,
+    );
+    T.expectEq(bodyQueryConflict.status, 400);
+    T.expectTrue(
+      bodyQueryConflict.body.contains("more than one request location"),
+      bodyQueryConflict.body,
+    );
+
+    queryPathConflict = strictRt.dispatchHttp(
+      "POST",
+      "/items/a?key=b",
+      Map[],
+      `{}`,
+    );
+    T.expectEq(queryPathConflict.status, 400);
+
+    unknownQuery = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"y":"hi","bogus":1}`,
+    );
+    T.expectEq(unknownQuery.status, 400);
+
+    unknownQueryOnly = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5&bogus=1",
+      Map[],
+      `{"y":"hi"}`,
+    );
+    T.expectEq(unknownQueryOnly.status, 400);
+    T.expectTrue(
+      unknownQueryOnly.body.contains("Unknown parameter 'bogus'"),
+      unknownQueryOnly.body,
+    )
+  } finally {
+    strictRt.close()
+  }
+}
+
 module end;
