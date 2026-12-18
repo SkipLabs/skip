@@ -445,11 +445,16 @@ def test_azure_blob_caches() -> None:
     assert wasm["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
     assert "skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)" in cmd
     assert "skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)" in cmd
+    assert "skdb-server-v1-$(bin/ci_skdb_server_cache.sh key)" in cmd
     assert cmd.index(gp.CANDIDATE_INSTALL_CMD) < cmd.index(
         "bin/ci_skdb_wasm_cache.sh key"
     )
     assert cmd.index("make test-wasm") < cmd.index(
         'bin/ci_bk_cache.sh save "$_skdb_wasm_key" sql/ts/dist/src/libskdb.wasm'
+    )
+    assert cmd.index("make test-wasm") < cmd.index(
+        'bin/ci_bk_cache.sh save "$_skdb_srv_key" '
+        "sql/server/dev/build/libs/dev.jar"
     )
     assert 'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then' in cmd
     assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 2
