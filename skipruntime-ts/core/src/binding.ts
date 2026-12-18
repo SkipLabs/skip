@@ -11,6 +11,7 @@ import {
   type Mapper,
   type Reducer,
   type Resource,
+  type AsyncFunction,
   type SharedCollections,
   type SkipService,
 } from "./api.js";
@@ -215,7 +216,7 @@ export interface FromBinding {
   SkipRuntime_Runtime__merge(
     ignore: Pointer<Internal.CJArray<Internal.CJString>>,
     allowSync: boolean,
-  ): Handle<Error>;
+  ): Pointer<Internal.CJSON>;
   SkipRuntime_Runtime__abortFork(): Handle<Error>;
   SkipRuntime_Runtime__forkExists(name: string): boolean;
 
@@ -254,6 +255,11 @@ export interface FromBinding {
     from: Pointer<Internal.CJObject>,
     pattern: string,
   ): Pointer<Internal.CJArray>;
+
+  SkipRuntime_Context__asyncCall(
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    input: Pointer<Internal.CJSON>,
+  ): Pointer<Internal.CJObject>;
 
   SkipRuntime_Context__useExternalResource(
     service: string,

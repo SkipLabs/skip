@@ -1,0 +1,532 @@
+module alias T = SKTest;
+module alias SK = SKStore;
+
+module SKStoreTest;
+
+@test
+fun testAsyncCallEndToEnd(): void {
+  // Dirs prefixed per test: the harness shares one global context across all @tests.
+  inputsDirName = SK.DirName::create("/asyncCall_inputs/");
+  mappedDirName = SK.DirName::create("/asyncCall_mapped/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  // Build the graph: /mapped/ = /inputs/ through a mapper that asks for an async
+  //    result and writes value*2. Dir empty -> no async yet -> commits.
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      mappedDirName,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    )
+  });
+
+  // Replay loop. Round 1: Double(2) suspends. Round 2: cached -> converges.
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, `loop did not converge, rounds=${rounds}`);
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+      inputs.writeArray(context, SK.IID(2), Array[SK.IntFile(2)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  // /mapped/[2] must be 4, in exactly two rounds.
+  r = SK.withContext(context ~> {
+    mapped = SK.EHandle(SK.IID::keyType, SK.IntFile::type, mappedDirName);
+    mapped.unsafeGet(context, SK.IID(2)).value
+  });
+  T.expectEq(r, 4, "value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncCallRootLazyDirRead(): void {
+  // Root-level read (currentArrow().isNone()) of a LazyDir that calls asyncCall
+  // on a direct mutable Context must surface AsyncCallsCollected rather than
+  // leaking raw AsyncCallPending.
+  lazyDirName = SK.DirName::create("/asyncCall_root_lazy/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+  makeLazy = (ctx: mutable SK.Context) ->
+    SK.LHandle::create(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx,
+      lazyDirName,
+      (context, _self, k) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> Array[SK.IntFile::type(f)]
+        | SK.AError(_) -> Array[]
+        }
+      },
+    );
+
+  context = SK.Context::create{}.mclone();
+  context.!asyncCache = Some(emptyCache);
+  lazy = makeLazy(context);
+
+  cache: TestAsyncCache = emptyCache;
+  caughtCollected = false;
+  try {
+    _ = lazy.getArray(context, SK.IID(7));
+    T.fail("expected AsyncCallsCollected directly from lazy.getArray")
+  } catch {
+  | SK.AsyncCallsCollected(calls) ->
+    !caughtCollected = true;
+    T.expectTrue(
+      context.currentArrow().isNone(),
+      "currentArrow must be empty after root LazyDir suspension",
+    );
+    for (_arrow => callList in calls) {
+      for (call in callList) {
+        call match {
+        | SK.PendingCall(callId, f, input) ->
+          computeByName(f.getName(), input, res -> {
+            !cache = cache.with(callId, res)
+          })
+        }
+      }
+    }
+  | ex -> T.fail(`expected AsyncCallsCollected, got ${ex.getMessage()}`)
+  };
+  T.expectTrue(caughtCollected, "caughtCollected");
+
+  // Replay on a fresh context with the populated cache -> converges cleanly.
+  context2 = SK.Context::create{}.mclone();
+  context2.!asyncCache = Some(cache);
+  lazy2 = makeLazy(context2);
+  arr = lazy2.getArray(context2, SK.IID(7));
+  T.expectEq(arr.size(), 1, "lazy result count");
+  T.expectEq(arr[0].value, 14, "lazy result value")
+}
+
+@test
+fun testAsyncCallParallelMapperWithoutSerialDoesNotCrash(): void {
+  // A ParallelMapper constructed with serial = None() must not crash when
+  // context.asyncCache is set (either when running normally or when
+  // recoverRow suspends mid-batch on AsyncCallPending).
+  inDirName = SK.DirName::create("/asyncCall_par_in/");
+  outNoAsyncName = SK.DirName::create("/asyncCall_par_out_no_async/");
+  outRecoverName = SK.DirName::create("/asyncCall_par_out_recover/");
+
+  context = SK.Context::create{}.mclone();
+  context.!asyncCache = Some(TestAsyncCache());
+  inDir = context.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    inDirName,
+    Array[
+      (SK.IID(1), SK.IntFile(10)),
+      (SK.IID(2), SK.IntFile(20)),
+      (SK.IID(3), SK.IntFile(30)),
+    ],
+  );
+
+  // 1. ParallelMapper with serial = None() that never calls asyncCall.
+  outNoAsync = inDir.parallelMap(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    context,
+    outNoAsyncName,
+    (_ctx, writer, k, vs) ~> {
+      for (v in vs) writer.set(k, SK.IntFile(v.value + 1))
+    },
+    None(),
+    2,
+  );
+  context.update();
+  T.expectEq(outNoAsync.get(context, SK.IID(1)).value, 11, "par no async 1");
+  T.expectEq(outNoAsync.get(context, SK.IID(2)).value, 21, "par no async 2");
+  T.expectEq(outNoAsync.get(context, SK.IID(3)).value, 31, "par no async 3");
+
+  // 2. ParallelMapper with serial = None() whose recoverRow suspends mid-batch.
+  _ = inDir.parallelMap(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    context,
+    outRecoverName,
+    (_ctx, writer, k, vs) ~> {
+      if (k.value >= 2) throw RuntimeError("needs-recovery");
+      for (v in vs) writer.set(k, SK.IntFile(v.value * 2))
+    },
+    None(),
+    2,
+    _ ~> true,
+    None(),
+    None(),
+    Some((ctx, writer, k, vs, _ex) ~> {
+      if (k.value == 2) {
+        for (v in vs) writer.set(k, SK.IntFile(v.value * 2));
+        true
+      } else {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) ->
+          writer.set(k, SK.IntFile::type(f));
+          true
+        | SK.AError(_) -> true
+        }
+      }
+    }),
+  );
+  caughtCollected = false;
+  try {
+    context.update();
+    T.fail("expected AsyncCallsCollected from ParallelMapper recoverRow")
+  } catch {
+  | SK.AsyncCallsCollected(calls) ->
+    !caughtCollected = true;
+    T.expectFalse(calls.isEmpty(), "collected calls non-empty")
+  | ex -> T.fail(`expected AsyncCallsCollected, got ${ex.getMessage()}`)
+  };
+  T.expectTrue(caughtCollected, "caughtCollected")
+}
+
+@test
+fun testAsyncCallMapUnnamedDirId(): void {
+  // Async calls inside an unnamed 128-bit DirId directory created via
+  // mapUnnamed must collect pending calls and converge on replay.
+  inputsDirName = SK.DirName::create("/asyncCall_unnamed_inputs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+  if (!SK.gHasContext()) {
+    SK.gContextInit(SK.Context::create{});
+  };
+  mappedDirName = SK.runWithResult(context ~> {
+    context.!asyncCache = Some(emptyCache);
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    mapped = inputs.mapUnnamed(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    );
+    mapped.dirName
+  }).fromSuccess();
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(
+      rounds < 10,
+      `unnamed loop did not converge, rounds=${rounds}`,
+    );
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+      inputs.writeArray(context, SK.IID(5), Array[SK.IntFile(5)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    mapped = SK.EHandle(SK.IID::keyType, SK.IntFile::type, mappedDirName);
+    mapped.unsafeGet(context, SK.IID(5)).value
+  });
+  T.expectEq(r, 10, "unnamed value");
+  T.expectEq(rounds, 2, "unnamed rounds")
+}
+
+@test
+fun testAsyncCallEagerCascadeSuspendsOnPendingParent(): void {
+  // When parent key 1 writes to child key 0 and parent key 2 suspends on an
+  // async call for child key 0, downstream eager mapper on child must NOT
+  // execute on the partial aggregate {1} before key 2's async call resolves.
+  inputsDirName = SK.DirName::create("/asyncCall_cascade_in/");
+  midDirName = SK.DirName::create("/asyncCall_cascade_mid/");
+  outDirName = SK.DirName::create("/asyncCall_cascade_out/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    mid = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      midDirName,
+      (context, writer, k, _it) ~> {
+        if (k.value == 1) {
+          writer.set(SK.IID(0), SK.IntFile(10))
+        } else {
+          context.asyncCall(DoubleAsyncFn(), k) match {
+          | SK.AOk(f) -> writer.set(SK.IID(0), SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    _ = mid.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outDirName,
+      (_context, writer, k, values) ~> {
+        arr = values.toArray();
+        if (arr.size() != 2) {
+          throw RuntimeError(
+            `downstream ran on partial aggregate of size ${arr.size()}`,
+          )
+        };
+        sum = arr[0].value + arr[1].value;
+        writer.set(k, SK.IntFile(sum))
+      },
+    )
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(
+      rounds < 10,
+      `cascade loop did not converge, rounds=${rounds}`,
+    );
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+      inputs.writeArray(context, SK.IID(1), Array[SK.IntFile(1)]);
+      inputs.writeArray(context, SK.IID(2), Array[SK.IntFile(2)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    out = SK.EHandle(SK.IID::keyType, SK.IntFile::type, outDirName);
+    out.unsafeGet(context, SK.IID(0)).value
+  });
+  T.expectEq(r, 14, "cascade sum");
+  T.expectEq(rounds, 2, "cascade rounds")
+}
+
+@test
+fun testAsyncCallRealExceptionNotMaskedByPendingCalls(): void {
+  // If a real exception is thrown during runWithResult after another key has
+  // registered a pending async call, the real exception must propagate instead
+  // of being masked behind AsyncCallsCollected.
+  inputsDirName = SK.DirName::create("/asyncCall_real_exn_in/");
+  mappedDirName = SK.DirName::create("/asyncCall_real_exn_out/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      mappedDirName,
+      (context, writer, k, _it) ~> {
+        if (k.value == 1) {
+          context.asyncCall(DoubleAsyncFn(), k) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        } else {
+          throw RuntimeError("real-mapper-failure")
+        }
+      },
+    )
+  });
+
+  asyncTestWrite(emptyCache, context ~> {
+    inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+    inputs.writeArray(context, SK.IID(1), Array[SK.IntFile(1)]);
+    inputs.writeArray(context, SK.IID(2), Array[SK.IntFile(2)]);
+    context.update()
+  }) match {
+  | Success _ -> T.fail("expected real RuntimeError")
+  | Failure(SK.AsyncCallsCollected _) ->
+    T.fail("real RuntimeError was masked by AsyncCallsCollected")
+  | Failure(exn) ->
+    T.expectEq(exn.getMessage(), "real-mapper-failure", "real exn message")
+  }
+}
+
+@test
+fun testAsyncCallTransitiveThreeLevelCascade(): void {
+  // Three-stage eager cascade A -> B -> C where a fourth reader D reads C via
+  // Handle.get(). On initial commit A[1]=10 -> B[1]=10 -> C[1]=10. When A[1]
+  // updates and suspends on an async call, B suspends on A and C must ALSO be
+  // transitively marked pending so D reading C suspends cleanly instead of
+  // observing stale commit data (10) and throwing a fatal mismatch error.
+  inDirName = SK.DirName::create("/asyncCall_3lvl_in/");
+  aDirName = SK.DirName::create("/asyncCall_3lvl_a/");
+  bDirName = SK.DirName::create("/asyncCall_3lvl_b/");
+  cDirName = SK.DirName::create("/asyncCall_3lvl_c/");
+  dDirName = SK.DirName::create("/asyncCall_3lvl_d/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inDir = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDirName,
+      Array[(SK.IID(1), SK.IntFile(5))],
+    );
+    aDir = inDir.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      aDirName,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 5) {
+          writer.set(k, SK.IntFile(10))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    bDir = aDir.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      bDirName,
+      (_ctx, writer, k, vs) ~> writer.set(k, vs.first),
+    );
+    cDir = bDir.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      cDirName,
+      (_ctx, writer, k, vs) ~> writer.set(k, vs.first),
+    );
+    _ = inDir.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dDirName,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = cDir.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `stale C observed: got ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    )
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(
+      rounds < 10,
+      `3-level cascade did not converge, rounds=${rounds}`,
+    );
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDirName);
+      inDir.writeArray(context, SK.IID(1), Array[SK.IntFile(7)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    dDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, dDirName);
+    dDir.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 14, "3-level cascade value");
+  T.expectEq(rounds, 2, "3-level cascade rounds")
+}
+
+module end;
