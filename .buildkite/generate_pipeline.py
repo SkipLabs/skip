@@ -242,7 +242,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "12G",
             "SKC_COMPILE_WORKERS": "16",
         },
-        "caches": ["stage0", "stage1-deps"],
+        "caches": ["stage0", "stage1-deps", "stage1-bin"],
         "timeout": 90,
         "produces_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
@@ -259,7 +259,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "12G",
             "SKC_COMPILE_WORKERS": "8",
         },
-        "caches": ["stage0", "stage1-deps-ro"],
+        "caches": ["stage0", "stage1-deps-ro", "stage1-aux"],
         "timeout": 90,
         "produces_aux_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
@@ -776,13 +776,16 @@ def cache_commands(
                 "bin/ci_stage0_cache.sh refresh",
             ],
             [
-                "rm -rf .stage0-runtime",
-                "if [ -d /tmp/stage0-runtime ]; then "
+                "if [ -d skiplang/compiler/build ] && "
+                "[ -d skiplang/compiler/stage0 ]; then",
+                "  rm -rf .stage0-runtime",
+                "  if [ -d /tmp/stage0-runtime ]; then "
                 "cp -a /tmp/stage0-runtime .stage0-runtime; fi",
-                'bin/ci_bk_cache.sh save "$_stage0_key" '
+                '  bin/ci_bk_cache.sh save "$_stage0_key" '
                 "skiplang/compiler/build skiplang/compiler/stage0 "
                 ".stage0-runtime",
-                "rm -rf .stage0-runtime",
+                "  rm -rf .stage0-runtime",
+                "fi",
             ],
         )
     if cache_name in ("stage1-deps", "stage1-deps-ro"):
@@ -790,7 +793,8 @@ def cache_commands(
             [
                 "_s1d_rc=0",
                 'bin/ci_bk_cache.sh exists "$_stage1_deps_key" || _s1d_rc=$?',
-                'if [ "$_s1d_rc" -eq 1 ]; then',
+                'if [ "$_s1d_rc" -eq 1 ] && '
+                "[ -d skiplang/compiler/stage1/target/.fingerprints ]; then",
                 "  rm -rf .stage1-deps",
                 "  bin/ci_stage1_deps_cache.sh stage "
                 "skiplang/compiler/stage1/target .stage1-deps",
@@ -810,6 +814,41 @@ def cache_commands(
                 "bin/ci_stage1_deps_cache.sh normalize-mtimes",
             ],
             save_lines,
+        )
+    if cache_name == "stage1-bin":
+        return (
+            [
+                '_stage1_bin_key="stage1-bin-v1-'
+                '$(bin/ci_stage1_bin_cache.sh key-skc)"',
+                "rm -rf .stage1-bin",
+                'bin/ci_bk_cache.sh restore "$_stage1_bin_key" .stage1-bin',
+                "bin/ci_stage1_bin_cache.sh apply-skc .stage1-bin",
+                "rm -rf .stage1-bin",
+            ],
+            [
+                "_s1b_rc=0",
+                'bin/ci_bk_cache.sh exists "$_stage1_bin_key" || _s1b_rc=$?',
+                'if [ "$_s1b_rc" -eq 1 ]; then',
+                "  rm -rf .stage1-bin-stage",
+                "  bin/ci_stage1_bin_cache.sh stage-skc .stage1-bin-stage",
+                '  bin/ci_bk_cache.sh save "$_stage1_bin_key" '
+                "-C .stage1-bin-stage skiplang",
+                "  rm -rf .stage1-bin-stage",
+                "fi",
+            ],
+        )
+    if cache_name == "stage1-aux":
+        return (
+            [
+                '_stage1_aux_key="stage1-aux-v1-'
+                '$(bin/ci_stage1_bin_cache.sh key-aux)"',
+                'bin/ci_bk_cache.sh restore "$_stage1_aux_key" .',
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_stage1_aux_key" '
+                "skiplang/compiler/stage1/bin/skfmt "
+                "skiplang/compiler/stage1/bin/skargo",
+            ],
         )
     if cache_name == "skdb-bin":
         return (
@@ -932,6 +971,8 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     overlap_stage1_deps = overlap_stage0 and (
         "stage1-deps" in caches or "stage1-deps-ro" in caches
     )
+    overlap_stage1_bin = overlap_stage0 and "stage1-bin" in caches
+    overlap_stage1_aux = overlap_stage0 and "stage1-aux" in caches
     if overlap_stage0:
         cmds.extend(
             [
@@ -947,6 +988,26 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
                     '$(bin/ci_stage1_deps_cache.sh key)"',
                     'bin/ci_bk_cache.sh restore "$_stage1_deps_key" . &',
                     "_p_stage1_deps=$!",
+                ]
+            )
+        if overlap_stage1_bin:
+            cmds.extend(
+                [
+                    '_stage1_bin_key="stage1-bin-v1-'
+                    '$(bin/ci_stage1_bin_cache.sh key-skc)"',
+                    "rm -rf .stage1-bin",
+                    'bin/ci_bk_cache.sh restore "$_stage1_bin_key" '
+                    ".stage1-bin &",
+                    "_p_stage1_bin=$!",
+                ]
+            )
+        if overlap_stage1_aux:
+            cmds.extend(
+                [
+                    '_stage1_aux_key="stage1-aux-v1-'
+                    '$(bin/ci_stage1_bin_cache.sh key-aux)"',
+                    'bin/ci_bk_cache.sh restore "$_stage1_aux_key" . &',
+                    "_p_stage1_aux=$!",
                 ]
             )
         cmds.extend(submodule_lines(job.get("submodules")))
@@ -966,6 +1027,16 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
                     "bin/ci_stage1_deps_cache.sh normalize-mtimes",
                 ]
             )
+        if overlap_stage1_bin:
+            cmds.extend(
+                [
+                    'wait "$_p_stage1_bin"',
+                    "bin/ci_stage1_bin_cache.sh apply-skc .stage1-bin",
+                    "rm -rf .stage1-bin",
+                ]
+            )
+        if overlap_stage1_aux:
+            cmds.append('wait "$_p_stage1_aux"')
     else:
         cmds.extend(
             parallel_workspace_fetch_lines(job.get("submodules"), archives)
@@ -980,9 +1051,14 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     save_cmds: list[str] = []
     for cache_name in caches:
         restore_lines, save_lines = cache_commands(cache_name, key)
-        already_restored = (overlap_stage0 and cache_name == "stage0") or (
-            overlap_stage1_deps
-            and cache_name in ("stage1-deps", "stage1-deps-ro")
+        already_restored = (
+            (overlap_stage0 and cache_name == "stage0")
+            or (
+                overlap_stage1_deps
+                and cache_name in ("stage1-deps", "stage1-deps-ro")
+            )
+            or (overlap_stage1_bin and cache_name == "stage1-bin")
+            or (overlap_stage1_aux and cache_name == "stage1-aux")
         )
         if not already_restored:
             cmds.extend(restore_lines)
