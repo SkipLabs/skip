@@ -6022,8 +6022,14 @@ fun collectSkipInputs(
   };
   skipModules = mutable Vector<ModuleSkipInputs>[];
   allPreambles = mutable Vector<String>[];
+  seenPreambles = mutable UnorderedSet<String>[];
   for (m in plan.modules) {
-    for (pre in m.preambles) allPreambles.push(Path.normalize(pre));
+    for (pre in m.preambles) {
+      normPre = Path.normalize(pre);
+      if (seenPreambles.maybeInsert(normPre)) {
+        allPreambles.push(normPre)
+      }
+    };
     modSkip = mutable Vector<String>[];
     modSkip.extend(m.skipSources);
     extOutsByMod.maybeGet(m.name).each(outs ->

@@ -1474,6 +1474,55 @@ source = {json.dumps(str(c_src))}
             "22",
         )
 
+    def test_state_db_plan_deduplicates_shared_module_preambles(self):
+        pre = self.write(
+            "shared_pre.ll",
+            "define i64 @shared_pre_magic() {\n  ret i64 77\n}\n",
+        )
+        lib = self.write(
+            "lib.sk",
+            '@cpp_extern("shared_pre_magic")\n@no_alloc\n'
+            "native fun sharedPreMagic(): Int;\n"
+            "module Lib;\nfun val(): Int { sharedPreMagic() }\nmodule end;\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun main(): void { print_string(`${Lib.val()}`) }\n",
+        )
+        plan = self.write(
+            "plan_dup_pre.toml",
+            f"""[[module]]
+name = "lib"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(lib))}]
+preambles = [{json.dumps(str(pre))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+deps = ["lib"]
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+""",
+        )
+        out_bin = self.root / "target" / "dup_pre_app"
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                "-o",
+                str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "77",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
