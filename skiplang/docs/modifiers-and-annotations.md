@@ -207,6 +207,25 @@ Native functions must be declared with @cpp_extern, @cpp_runtime, or @intrinsic
 
 (and the same with "methods" for a method).
 
+Additionally, a `@cpp_extern`/`@cpp_runtime` native must declare its **purity**:
+the optimizer CSEs identical calls to tracked natives, and an opaque external
+native has no body the compiler can analyse, so purity cannot be derived. Each
+such native must carry exactly one of:
+
+- `untracked` — the native is side-effecting (I/O, mutation, reading host
+  state); calls are never merged.
+- `@debug` — the native is opaque to the optimizer; calls are never merged.
+- `@pure` — the native is certified side-effect-free; calls with frozen
+  arguments and results may be CSE'd.
+
+Omitting all three is a compile error:
+
+```text
+Native functions (@cpp_extern/@cpp_runtime) must declare its purity: mark it untracked (side-effecting), @debug (opaque to the optimizer), or @pure (certified side-effect-free)
+```
+
+`@pure` cannot be combined with `untracked` (they are contradictory).
+
 `native` on a *class* means something else: the class gets an opaque constructor
 and has no Skip-visible fields. You may not write a parameter list on it —
 *"Cannot add parameters to a class marked 'native'"*. It does not make the
@@ -348,6 +367,7 @@ via `#forEachFunction`.
 | Annotation | Effect |
 | --- | --- |
 | `@debug` | Prevents CSE of calls to this function. |
+| `@pure` | Certifies a `@cpp_extern`/`@cpp_runtime` native as side-effect-free, making its calls eligible for CSE. Required on tracked extern natives. |
 | `@allow_tracked_call` | Lets an `untracked` declaration be called from tracked code. |
 | `@no_inline` | Prevents inlining. |
 | `@always_inline` | Suppresses the inliner's size heuristic. |
@@ -373,6 +393,14 @@ side effects like writing to an external database"*. So a plain wrapper around a
 
 Note the name is misleading: `@debug` is not only for printing. It is the marker
 for any function the optimizer must not merge.
+
+**`@pure`** is the counterpart for `@cpp_extern`/`@cpp_runtime` natives: it
+certifies that the external function is side-effect-free (same frozen arguments
+always produce the same frozen result, no observable state change), so the
+optimizer may CSE identical calls. It is required on any such native that is
+neither `untracked` nor `@debug` — without one of the three, the declaration is
+a compile error. `@pure` has no effect on non-native functions (their purity is
+derived from their body) and cannot be combined with `untracked`.
 
 **`@allow_tracked_call`** makes an `untracked` declaration *appear* tracked to
 the type checker, so tracked code can call it. It is rejected on a declaration
