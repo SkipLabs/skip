@@ -58,49 +58,6 @@ class BuildScriptOutput{
   }
 }
 
-private base class ReapResult {
-  children =
-  | ReapDone()
-  | ReapRunning()
-  | ReapFailed()
-}
-
-// A unit being built by `compile_parallel`. Its current process is either the
-// skc/build-script command (`linking` false) or, for units with a separate
-// link step, the external link that follows it (`linking` true).
-mutable class InFlightUnit(
-  unit: Unit,
-  cmd: mutable ProcessBuilder,
-  mutable argv: Array<String>,
-  mutable popen: mutable Posix.Popen,
-  stdout_path: String,
-  stderr_path: String,
-  is_build_script: Bool,
-  separate_link: Bool,
-  mutable linking: Bool = false,
-) {
-  static fun create(
-    unit: Unit,
-    cmd: mutable ProcessBuilder,
-    popen: mutable Posix.Popen,
-    stdout_path: String,
-    stderr_path: String,
-    is_build_script: Bool,
-    separate_link: Bool,
-  ): mutable this {
-    mutable InFlightUnit(
-      unit,
-      cmd,
-      cmd.get_argv(),
-      popen,
-      stdout_path,
-      stderr_path,
-      is_build_script,
-      separate_link,
-    )
-  }
-}
-
 mutable class BuildRunner(
   bctx: BuildContext,
   host_layout: Layout,
@@ -110,10 +67,6 @@ mutable class BuildRunner(
   skc_identity: String,
   fingerprints: mutable Map<Unit, UInt128> = mutable Map[],
   build_script_outputs: mutable Map<Unit, BuildScriptOutput> = mutable Map[],
-  // Lib units whose .sklib at least one compiled unit links against via
-  // `-l <pkg>=<sklib>`. Filled by compile(): in check mode a root in this set
-  // must still emit its .sklib, so it compiles fully instead of `--check`.
-  mutable sklib_needed: mutable Map<Unit, Bool> = mutable Map[],
   warned_build_scripts: mutable Set<String> = mutable Set[],
 ) {
   static fun create(bctx: BuildContext): mutable BuildRunner {
@@ -280,26 +233,6 @@ mutable class BuildRunner(
                 .collect(Array),
               git_head,
             )
-          } else if (
-            unit.target.kind is LibTarget(LibraryTypeSklib _) &&
-            unit.pkg.manifest.build.present
-          ) {
-            target_triple = unit.arch match {
-            | TargetArchHost() -> this.bctx.target_data.host_target.toString()
-            | TargetArchTriple(t) -> t.toString()
-            };
-            inherited_inc = this.collect_inherited_export_includes(
-              unit,
-              target_triple,
-            );
-            decl_build_fingerprint(
-              unit.pkg,
-              target_triple,
-              this.bctx.ws.package.root(),
-              inherited_inc,
-              unit.profile,
-              unit.build_opts.relocation_model == "pic",
-            )
           } else {
             (Array[], None())
           },
@@ -310,14 +243,17 @@ mutable class BuildRunner(
     this.fingerprints[unit]
   }
 
-  mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
-    if (this.try_compile_declarative(check)) return void;
-    this.!sklib_needed = this.compute_sklib_needed(check);
-    if (jobs > 1) {
-      this.compile_parallel(this.build_plan{check}, check, jobs)
-    } else {
-      this.compile_serial(this.build_plan{check}, check)
-    }
+  private readonly fun subplan_for(root_unit: Unit): Array<Unit> {
+    res = mutable Vector[];
+    visited = mutable UnorderedSet<Unit>[];
+    walk = (_u: Unit) -> void;
+    !walk = (u: Unit) -> {
+      if (!visited.maybeInsert(u)) return void;
+      for (dep in this.bctx.unit_graph[u]) walk(dep);
+      res.push(u)
+    };
+    walk(root_unit);
+    res.collect(Array)
   }
 
   // Collects packages reachable from `root_unit` in topological order
@@ -410,28 +346,6 @@ mutable class BuildRunner(
     out.chill()
   }
 
-  // Collects transitive `export-include` directories from dependency packages
-  // of `unit` in topological order (for the hybrid `.sklib` bridge).
-  private readonly fun collect_inherited_export_includes(
-    unit: Unit,
-    target_triple: String,
-  ): Array<String> {
-    dep_pkgs = this.packages_for_root(unit);
-    out = mutable Vector<String>[];
-    seen = mutable UnorderedSet<String>[];
-    for (p in dep_pkgs) {
-      if (p == unit.pkg) continue;
-      for (cu in p.manifest.build.c_units) {
-        if (!target_matches(cu.target, target_triple)) continue;
-        for (ei in cu.export_include) {
-          abs = decl_resolve(p.root(), ei);
-          if (seen.maybeInsert(abs)) out.push(abs)
-        }
-      }
-    };
-    out.toArray()
-  }
-
   private readonly fun skc_capabilities(): (Bool, Bool) {
     System.popen{
       args => Array[this.bctx.target_data.skc.cmd, "--help"],
@@ -443,51 +357,30 @@ mutable class BuildRunner(
     }
   }
 
-  // Declarative build path (default): emits ONE flat `plan.toml` covering all
-  // packages in topological order and invokes `skc --plan` ONCE with a single
-  // `target/state.db` shared across targets, profiles, and binaries (zero
-  // per-module `.sklib`). Any residual `build.sk` scripts (e.g. external
-  // packages) are run up-front and their `.a` / preamble / extra-source / env /
-  // link-arg outputs are fed directly into the plan.
-  private mutable fun try_compile_declarative(check: Bool): Bool {
-    decl_env = Environ.varOpt("SKARGO_DECLARATIVE").map(v ->
-      v.trim().lowercase()
-    );
-    opt_out = decl_env
-      .map(v -> v == "0" || v == "false" || v == "no" || v == "off")
-      .default(false);
-    if (opt_out) return false;
-    explicit_decl = decl_env
-      .map(v -> v == "1" || v == "true" || v == "yes" || v == "on")
-      .default(false);
-
-    // Explicit `.sklib` root targets (e.g. `skargo build --lib`, a lib-only
-    // package with no bins/tests/cdylib, or `[lib] type = ["sklib", "cdylib"]`)
-    // keep the `.sklib` emission path.
-    if (
-      !check &&
-      (this.bctx.roots.all(u ->
-        u.target.kind is LibTarget(LibraryTypeSklib _)
-      ) ||
-        (this.bctx.roots.any(u ->
-          u.target.kind is LibTarget(LibraryTypeSklib _)
-        ) &&
-          this.bctx.roots.any(u ->
-            u.target.kind is LibTarget(LibraryTypeCdylib _)
-          )))
-    ) {
-      return false
-    };
-
-    // Ensure the active `skc` supports `--plan` (older stage0 fallback).
+  // Unified declarative build: emits ONE flat `plan.toml` covering all
+  // packages in topological order and invokes `skc --plan` with a single
+  // `target/state.db` shared across targets, profiles, and binaries. Any
+  // residual `build.sk` scripts (e.g. external packages) are compiled and run
+  // up-front and their `.a` / preamble / extra-source / env / link-arg outputs
+  // are fed directly into the plan.
+  mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
+    _ = jobs;
+    Environ.varOpt("SKARGO_DECLARATIVE").each(v -> {
+      low = v.trim().lowercase();
+      if (low == "0" || low == "false" || low == "no" || low == "off") {
+        this.bctx.gctx.console.warn(
+          `SKARGO_DECLARATIVE=${v} is ignored: the legacy sklib build engine has been removed`,
+        )
+      }
+    });
     (supports_plan, supports_state_db) = this.skc_capabilities();
     if (!supports_plan) {
-      if (explicit_decl) {
-        print_error(
-          "warning: SKARGO_DECLARATIVE requested but active skc does not support --plan; falling back to legacy path\n",
-        )
-      };
-      return false
+      this.bctx.gctx.console.error(
+        `active skc ('${
+          this.bctx.target_data.skc.cmd
+        }') does not support --plan`,
+      );
+      skipExit(3)
     };
 
     // Compile and run only residual `build.sk` units (and their host
@@ -498,7 +391,7 @@ mutable class BuildRunner(
     plan_units = this.build_plan{check => false};
     bs_plan = this.build_script_subplan(plan_units);
     if (!bs_plan.isEmpty()) {
-      this.compile_serial(bs_plan, false)
+      this.compile_serial(bs_plan)
     };
 
     // In check mode, remember which packages have a non-bin root so we only
@@ -515,6 +408,9 @@ mutable class BuildRunner(
       }
     };
 
+    has_bin_or_test_root = this.bctx.roots.any(r ->
+      r.target.kind is (BinTarget _ | TestTarget _ | HardlinkTarget _)
+    );
     hardlink_units = mutable Vector<Unit>[];
     host_triple = this.bctx.target_data.host_target.toString();
     ws_root = this.bctx.ws.package.root();
@@ -524,9 +420,25 @@ mutable class BuildRunner(
         hardlink_units.push(unit);
         continue
       };
-      if (!check && unit.target.kind is LibTarget(LibraryTypeSklib _)) {
-        // No intermediate `.sklib` needed: the bin/test/cdylib root compiles
-        // every package's Skip sources directly via `--plan`.
+      if (
+        !check &&
+        unit.target.kind is LibTarget(LibraryTypeSklib _) &&
+        has_bin_or_test_root &&
+        !this.bctx.explicit_lib &&
+        !unit.pkg.manifest.has_explicit_lib
+      ) {
+        // Implicit `[lib]` alongside a bin/test root needs no `.sklib`: the
+        // bin/test root compiles all Skip sources directly via `--plan`.
+        continue
+      };
+      if (
+        !check &&
+        unit.target.kind is LibTarget(LibraryTypeSklib _) &&
+        !supports_state_db
+      ) {
+        // Bootstrap fallback for older stage0/stage1 `skc` lacking declarative
+        // `--plan --sklib-name` emission.
+        this.compile_serial(this.subplan_for(unit));
         continue
       };
       if (
@@ -668,6 +580,8 @@ mutable class BuildRunner(
       );
 
       unit.target.kind match {
+      | LibTarget(LibraryTypeSklib()) if (!check) ->
+        skc.arg(`--sklib-name=${unit.pkg.name()}`)
       | LibTarget(LibraryTypeCdylib()) -> skc.arg("--emit=cdylib")
       | BinTarget(e)
       | TestTarget(e) ->
@@ -737,264 +651,54 @@ mutable class BuildRunner(
         this.prepare_unit(unit);
         this.link_targets(unit)
       }
-    };
-    true
+    }
   }
 
-  private mutable fun compile_serial(plan: Array<Unit>, check: Bool): void {
+  // Serial runner used only for residual `build.sk` subplans (and older
+  // stage0/stage1 bootstrap `.sklib` roots before declarative `--sklib-name`).
+  private mutable fun compile_serial(plan: Array<Unit>): void {
     for (unit in plan) {
+      if (
+        !unit.target.is_build_script() &&
+        !(unit.mode is CompileModeRunBuildScript _) &&
+        unit.pkg.manifest.build.present
+      ) {
+        this.bctx.gctx.console.error(
+          `package '${unit.pkg.name()}' uses declarative '[build]' in Skargo.toml, which is not supported by the legacy serial fallback path (requires declarative '--plan --state-db' and cannot be built as a residual 'build.sk' host dependency)`,
+        );
+        skipExit(3)
+      };
       unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
         unit.target.name
       }] (${unit.pkg.root()})`;
 
-      // Hardlink targets don't compile — just create the link.
-      if (unit.target.kind is HardlinkTarget _) {
-        if (!check) {
-          this.prepare_unit(unit);
-          this.link_targets(unit)
-        };
-        continue
-      };
-
-      // In check mode, skip bin roots — the lib check covers all code.
-      if (
-        check &&
-        unit.target.kind is BinTarget _ &&
-        this.bctx.roots.contains(unit)
-      ) {
-        continue
-      };
-
       if (this.unit_is_dirty(unit)) {
-        if (this.checks_unit(unit, check)) {
-          this.bctx.gctx.console.status("Checking", unit_name);
-          this.create_dir(this.layout_for(unit).build);
-          this.skc(unit){check => true}
-        } else {
-          this.prepare_unit(unit);
-          if (
-            unit.target.is_build_script() &&
-            unit.mode is CompileModeRunBuildScript _
-          ) {
-            this.bctx.gctx.console.status("Running", unit_name);
-            bs_out = this.run_build_script(unit);
-            this.build_script_outputs![unit] = bs_out;
+        this.prepare_unit(unit);
+        if (
+          unit.target.is_build_script() &&
+          unit.mode is CompileModeRunBuildScript _
+        ) {
+          this.bctx.gctx.console.status("Running", unit_name);
+          bs_out = this.run_build_script(unit);
+          this.build_script_outputs![unit] = bs_out;
 
-            FileSystem.writeTextFile(
-              this.fingerprint_dep_file_for(unit),
-              bs_out.rerun_if_changed.join("\n"),
-            )
-          } else {
-            this.bctx.gctx.console.status("Compiling", unit_name);
-            this.skc(unit)
-          };
-          this.link_targets(unit);
           FileSystem.writeTextFile(
-            this.fingerprint_file_for(unit),
-            this.fingerprint_for(unit).toStringHex(),
+            this.fingerprint_dep_file_for(unit),
+            bs_out.rerun_if_changed.join("\n"),
           )
-        }
+        } else {
+          this.bctx.gctx.console.status("Compiling", unit_name);
+          this.skc(unit)
+        };
+        this.link_targets(unit);
+        FileSystem.writeTextFile(
+          this.fingerprint_file_for(unit),
+          this.fingerprint_for(unit).toStringHex(),
+        )
       } else {
         this.complete_fresh_unit(unit, unit_name)
       }
     }
-  }
-
-  // Compile independent units concurrently. `plan` is a topological order, so
-  // the first unspawned unit whose dependencies are complete unlocks the rest.
-  private mutable fun compile_parallel(
-    plan: Array<Unit>,
-    check: Bool,
-    jobs: Int,
-  ): void {
-    dirty: mutable Vector<Unit> = mutable Vector[];
-    completed: mutable Map<Unit, Bool> = mutable Map[];
-    for (unit in plan) {
-      unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
-        unit.target.name
-      }] (${unit.pkg.root()})`;
-
-      // Hardlink targets don't compile — just create the link, once their
-      // source binary exists.
-      if (unit.target.kind is HardlinkTarget _) {
-        dirty.push(unit);
-        continue
-      };
-
-      // In check mode, skip bin roots — the lib check covers all code.
-      if (
-        check &&
-        unit.target.kind is BinTarget _ &&
-        this.bctx.roots.contains(unit)
-      ) {
-        completed.set(unit, true);
-        continue
-      };
-
-      if (this.unit_is_dirty(unit)) {
-        dirty.push(unit)
-      } else {
-        this.complete_fresh_unit(unit, unit_name);
-        completed.set(unit, true)
-      }
-    };
-
-    next = 0;
-    in_flight: mutable Vector<mutable InFlightUnit> = mutable Vector[];
-    while (next < dirty.size() || !in_flight.isEmpty()) {
-      // Spawn while a slot is free and the next unit's dependencies are
-      // complete. Heavy units (see `unit_is_heavy`) never share a slot.
-      while (next < dirty.size() && in_flight.size() < jobs) {
-        unit = dirty[next];
-        if (!this.deps_completed(unit, completed)) break void;
-        if (unit.target.kind is HardlinkTarget _) {
-          // Hardlinks have no graph deps; the plan orders them after their
-          // source binary (e.g. __merged), so wait for all earlier units.
-          earlier_done = true;
-          k = 0;
-          while (k < next) {
-            if (!completed.containsKey(dirty[k])) !earlier_done = false;
-            !k = k + 1
-          };
-          if (!earlier_done) break void;
-          if (!check) {
-            this.prepare_unit(unit);
-            this.link_targets(unit)
-          };
-          completed.set(unit, true);
-          !next = next + 1
-        } else {
-          // Heavy units never overlap another unit's `skc` compile phase,
-          // which is where peak RSS occurs. Once a unit enters its external
-          // link step (`inf.linking`), its `skc` process has exited and the
-          // linker uses much less memory, so other units can start compiling
-          // concurrently.
-          compiling_in_flight = false;
-          heavy_compiling_in_flight = false;
-          for (inf in in_flight) {
-            if (!inf.linking) {
-              !compiling_in_flight = true;
-              if (this.unit_is_heavy(inf.unit)) {
-                !heavy_compiling_in_flight = true
-              }
-            }
-          };
-          if (
-            heavy_compiling_in_flight ||
-            (this.unit_is_heavy(unit) && compiling_in_flight)
-          ) {
-            break void
-          };
-          if (this.unit_is_heavy(unit)) {
-            this.bctx.gctx.console.status_verbose(
-              "Heavy",
-              `${unit.pkg.name()} [${unit.target.name}] builds alone`,
-            )
-          };
-          this.spawn_unit(unit, check, in_flight);
-          !next = next + 1
-        }
-      };
-
-      progressed = false;
-      remaining: mutable Vector<mutable InFlightUnit> = mutable Vector[];
-      i = 0;
-      while (i < in_flight.size()) {
-        inf = in_flight[i];
-        status_opt = inf.popen.poll();
-        if (status_opt.isSome()) {
-          !progressed = true;
-          this.reap_unit(inf, status_opt.fromSome(), check) match {
-          | ReapDone() -> completed.set(inf.unit, true)
-          | ReapRunning() -> remaining.push(inf)
-          | ReapFailed() ->
-            // Kill the other in-flight units; the failed one is already dead.
-            // `poll()` guards against killing an exited-but-unreaped process:
-            // the native kill exits the whole process on ESRCH.
-            j = 0;
-            while (j < in_flight.size()) {
-              if (j != i && in_flight[j].popen.poll().isNone()) {
-                in_flight[j].popen.kill()
-              };
-              !j = j + 1
-            };
-            skipExit(3)
-          }
-        } else {
-          remaining.push(inf)
-        };
-        !i = i + 1
-      };
-      !in_flight = remaining;
-      if (!progressed && !in_flight.isEmpty()) {
-        Time.sleep_ms(10)
-      }
-    }
-  }
-
-  // Whether `unit` compiles enough of its package's code to be heavy (see
-  // `kHeavyUnitSources`). Bin, test and cdylib targets list no sources of
-  // their own: they compile their package's lib, so the compiler's `skc` and
-  // `skfmt` bins are as heavy as its lib. A merged lib also compiles the
-  // package's tests.
-  private readonly fun unit_is_heavy(unit: Unit): Bool {
-    merged_tests = if (
-      unit.target.kind is LibTarget(LibraryTypeSklib _) &&
-      should_merge_unit(unit, this.bctx.ws.package)
-    ) {
-      unit.pkg.manifest.test_target().map(t -> t.srcs.size()).default(0)
-    } else {
-      0
-    };
-    sources = unit.target.srcs.size() + merged_tests;
-    sources >= kHeavyUnitSources ||
-      (!unit.target.is_lib() &&
-        this.bctx.unit_graph[unit].any(dep ->
-          dep.pkg == unit.pkg && dep.target.is_lib() && this.unit_is_heavy(dep)
-        ))
-  }
-
-  private readonly fun deps_completed(
-    unit: Unit,
-    completed: mutable Map<Unit, Bool>,
-  ): Bool {
-    for (dep in this.bctx.unit_graph[unit]) {
-      if (!completed.containsKey(dep)) return false
-    };
-    true
-  }
-
-  // Whether `unit` runs as `skc --check` in a check-mode compile: a root unit
-  // whose .sklib no compiled unit links against. A checked root emits no
-  // .sklib, but same-package dependents (e.g. the test target, or a
-  // dev-dependency chain) pass it via `-l`, so a lib root that is still needed
-  // must compile fully and emit its .sklib (#1490).
-  private readonly fun checks_unit(unit: Unit, check: Bool): Bool {
-    check &&
-      this.bctx.roots.contains(unit) &&
-      !this.sklib_needed.containsKey(unit)
-  }
-
-  // The lib units that at least one unit compiled in a check-mode run links
-  // against via `-l <pkg>=<sklib>`. Bin roots are skipped in check mode, so
-  // they never link against anything.
-  private mutable fun compute_sklib_needed(
-    check: Bool,
-  ): mutable Map<Unit, Bool> {
-    res = mutable Map[];
-    for (unit in this.build_plan{check}) {
-      if (
-        check &&
-        this.bctx.roots.contains(unit) &&
-        unit.target.kind is BinTarget _
-      ) {
-        continue
-      };
-      for (dep in this.bctx.unit_graph[unit]) {
-        if (dep.target.is_lib()) res.set(dep, true)
-      }
-    };
-    res
   }
 
   private mutable fun complete_fresh_unit(unit: Unit, unit_name: String): void {
@@ -1013,155 +717,6 @@ mutable class BuildRunner(
       this.link_targets(unit);
       this.bctx.gctx.console.status("Fresh", unit_name)
     }
-  }
-
-  private mutable fun spawn_unit(
-    unit: Unit,
-    check: Bool,
-    in_flight: mutable Vector<mutable InFlightUnit>,
-  ): void {
-    unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
-      unit.target.name
-    }] (${unit.pkg.root()})`;
-    this.prepare_unit(unit);
-    is_build_script =
-      unit.target.is_build_script() &&
-      unit.mode is CompileModeRunBuildScript _;
-    (cmd, separate_link, stdout_path, stderr_path) = if (is_build_script) {
-      this.bctx.gctx.console.status("Running", unit_name);
-      build_dir_rel = this.build_dir_for(unit);
-      build_dir = FileSystem.realpath(build_dir_rel).default(build_dir_rel);
-      (
-        this.build_script_cmd(unit),
-        false,
-        // Keep the serial-mode stdout/stderr files so fresh loads keep working.
-        Path.join(build_dir, "stdout"),
-        Path.join(build_dir, "stderr"),
-      )
-    } else {
-      this.bctx.gctx.console.status("Compiling", unit_name);
-      // Root units nothing links against are only checked; other units
-      // compile fully in check mode.
-      (skc_cmd, separate_link) = this.skc_cmd(
-        unit,
-        this.checks_unit(unit, check),
-      );
-      fingerprint_dir_rel = this.fingerprint_dir_for(unit);
-      fingerprint_dir = FileSystem.realpath(fingerprint_dir_rel).default(
-        fingerprint_dir_rel,
-      );
-      (
-        skc_cmd,
-        separate_link,
-        Path.join(fingerprint_dir, "parallel.stdout"),
-        Path.join(fingerprint_dir, "parallel.stderr"),
-      )
-    };
-    popen = this.spawn_process(cmd, stdout_path, stderr_path);
-    in_flight.push(
-      InFlightUnit::create(
-        unit,
-        cmd,
-        popen,
-        stdout_path,
-        stderr_path,
-        is_build_script,
-        separate_link,
-      ),
-    )
-  }
-
-  // Handles the exit of `inf`'s current process. A finished skc may start the
-  // unit's external link, and a stale database restarts skc with `--init`;
-  // both keep the unit in flight.
-  private mutable fun reap_unit(
-    inf: mutable InFlightUnit,
-    status: Posix.WExitStatus,
-    check: Bool,
-  ): ReapResult {
-    stdout = FileSystem.readTextFile(inf.stdout_path);
-    stderr = FileSystem.readTextFile(inf.stderr_path);
-    p = System.CompletedProcess(inf.argv, status, stdout, stderr);
-    if (inf.linking) {
-      if (!p.success()) {
-        this.bctx.gctx.console.error(subprocess_error_message(p));
-        return ReapFailed()
-      };
-      FileSystem.writeTextFile(this.link_status_file_for(inf.unit), "complete");
-      this.finish_unit(inf.unit, check);
-      return ReapDone()
-    };
-    if (
-      !inf.is_build_script &&
-      p.exitcode() == kSkcErrorMappingVersion &&
-      inf.argv.contains("--data")
-    ) {
-      // See `skc`: another skc's database is a stale cache (#1500, #1606).
-      this.discard_state_db(inf.unit, inf.cmd);
-      this.respawn(inf, inf.cmd, false);
-      return ReapRunning()
-    };
-    if (!p.success()) {
-      this.bctx.gctx.console.error(subprocess_error_message(p));
-      return ReapFailed()
-    };
-    if (inf.is_build_script) {
-      bs_out = BuildScriptOutput::create(stdout);
-      this.build_script_outputs![inf.unit] = bs_out;
-      FileSystem.writeTextFile(
-        this.fingerprint_dep_file_for(inf.unit),
-        bs_out.rerun_if_changed.join("\n"),
-      );
-      this.finish_unit(inf.unit, check);
-      return ReapDone()
-    };
-    if (inf.separate_link) {
-      this.link_cmd(inf.unit, p) match {
-      | Some(link_cmd) ->
-        this.respawn(inf, link_cmd, true);
-        return ReapRunning()
-      | None() -> void
-      }
-    };
-    // Check-mode roots only run `skc --check`: no link, no fingerprint.
-    if (!this.checks_unit(inf.unit, check)) {
-      this.finish_unit(inf.unit, check)
-    };
-    ReapDone()
-  }
-
-  private mutable fun finish_unit(unit: Unit, check: Bool): void {
-    if (this.checks_unit(unit, check)) return void;
-    this.link_targets(unit);
-    FileSystem.writeTextFile(
-      this.fingerprint_file_for(unit),
-      this.fingerprint_for(unit).toStringHex(),
-    )
-  }
-
-  // Starts `cmd` as `inf`'s next process, reusing its log files.
-  private mutable fun respawn(
-    inf: mutable InFlightUnit,
-    cmd: mutable ProcessBuilder,
-    linking: Bool,
-  ): void {
-    inf.!argv = cmd.get_argv();
-    inf.!linking = linking;
-    inf.!popen = this.spawn_process(cmd, inf.stdout_path, inf.stderr_path)
-  }
-
-  // Run `cmd` with stdout/stderr redirected to files so several units can
-  // compile concurrently without pipe draining.
-  private mutable fun spawn_process(
-    cmd: mutable ProcessBuilder,
-    stdout_path: String,
-    stderr_path: String,
-  ): mutable Posix.Popen {
-    Posix.Popen::create{
-      args => redirect_argv(cmd.get_argv(), stdout_path, stderr_path),
-      env => cmd.get_env(),
-      cwd => cmd.get_cwd(),
-    }.fromSuccess()
   }
 
   private mutable fun link_targets(unit: Unit): void {
@@ -1283,13 +838,9 @@ mutable class BuildRunner(
     _ = system(`mkdir -p ${path}`)
   }
 
-  private mutable fun skc(unit: Unit){check: Bool = false}: void {
-    (skc, separate_link) = this.skc_cmd(unit, check);
-    p = if (skc.get_argv().contains("--data")) {
-      // The runtime only reopens a database written by the same skc
-      // executable (it compares GNU build-ids). Another compiler's database,
-      // e.g. from a rebuilt or different skc pointed at this target dir, is a
-      // stale cache: discard it and rebuild instead of failing (#1500, #1606).
+  private mutable fun skc(unit: Unit): void {
+    skc = this.skc_cmd(unit);
+    _ = if (skc.get_argv().contains("--data")) {
       first = this.exec_cmd(skc);
       if (first.exitcode() == kSkcErrorMappingVersion) {
         this.discard_state_db(unit, skc);
@@ -1299,8 +850,7 @@ mutable class BuildRunner(
       }
     } else {
       this.run_cmd(skc)
-    };
-    this.post_skc(unit, separate_link, p)
+    }
   }
 
   // Removes `unit`'s state.db and switches `skc` to create a fresh one.
@@ -1317,11 +867,8 @@ mutable class BuildRunner(
     skc.replace_arg("--data", "--init")
   }
 
-  private mutable fun skc_cmd(
-    unit: Unit,
-    check: Bool,
-  ): (mutable ProcessBuilder, Bool) {
-    one_shot = this.bctx.build_config.one_shot && !check;
+  private mutable fun skc_cmd(unit: Unit): mutable ProcessBuilder {
+    one_shot = this.bctx.build_config.one_shot;
     profile_options = skc_profile_options(unit.profile).concat(
       if (one_shot) skc_one_shot_options() else Array[],
     );
@@ -1340,8 +887,6 @@ mutable class BuildRunner(
         (this.bctx.build_config.mcpu.isNone() &&
           Environ.varOpt("SKC_MCPU").isSome())
       ) {
-        // Prevent a cross-target or overridden SKC_MCPU from leaking into
-        // host build scripts.
         skc.env("SKC_MCPU", "")
       }
     } else {
@@ -1353,14 +898,12 @@ mutable class BuildRunner(
         | Some(cpu) -> skc.arg(`--mcpu=${cpu}`)
         | None() ->
           if (Environ.varOpt("SKC_MCPU").isSome()) {
-            // `--mcpu ""` explicitly cleared an inherited SKC_MCPU.
             skc.env("SKC_MCPU", "")
           }
         }
       }
     };
 
-    // TODO: Support this in a more generic way.
     if (
       unit.pkg.name() == "std" &&
       unit.target.kind is LibTarget(LibraryTypeSklib _)
@@ -1370,7 +913,6 @@ mutable class BuildRunner(
 
     this.build_script_unit_for(unit) match {
     | Some(bs_unit) ->
-      // TODO: This is dirty.
       skc.env(
         "SKC_PREAMBLE",
         this.build_script_outputs[bs_unit].preambles.map(path ->
@@ -1392,8 +934,7 @@ mutable class BuildRunner(
       skc.env("SKARGO_MANIFEST_DIR", unit.pkg.root());
       skc.env("SKARGO_PKG_NAME", unit.pkg.name());
       skc.env("SKARGO_PKG_VERSION", unit.pkg.version().toString());
-      this.build_script_unit_for(unit) match {
-      | Some(bs_unit) ->
+      this.build_script_unit_for(unit).each(bs_unit -> {
         bs_out = this.build_script_outputs[bs_unit];
         skc.args(bs_out.extra_sources);
         skc.args(bs_out.libraries);
@@ -1401,60 +942,12 @@ mutable class BuildRunner(
           skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
         };
         bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
-      | None() if (unit.pkg.manifest.build.present) ->
-        host_triple = this.bctx.target_data.host_target.toString();
-        target_triple = unit.arch match {
-        | TargetArchHost() -> host_triple
-        | TargetArchTriple(t) -> t.toString()
-        };
-        out_dir = Path.join(
-          this.layout_for(unit).build,
-          `decl-${unit.pkg.name()}-${unit.build_opts.relocation_model}`,
-        );
-        inherited_inc = this.collect_inherited_export_includes(
-          unit,
-          target_triple,
-        );
-        bs_out = evaluate_decl_build_for_sklib(
-          unit.pkg,
-          target_triple,
-          host_triple,
-          this.bctx.ws.package.root(),
-          inherited_inc,
-          unit.profile,
-          out_dir,
-        ){pic => unit.build_opts.relocation_model == "pic"};
-        if (!bs_out.preambles.isEmpty()) {
-          skc.env("SKC_PREAMBLE", bs_out.preambles.join(Path.listSeparator))
-        };
-        skc.args(bs_out.extra_sources);
-        skc.args(bs_out.libraries);
-        if (!bs_out.link_args.isEmpty()) {
-          skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
-        };
-        bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
-      | None() -> void
-      }
+      })
     };
 
     skc.args(unit.target.srcs);
 
-    // In dev mode, the lib includes test sources and the dispatcher so that
-    // __merged (and all hardlinked bins/test) can link against it.
-    if (
-      unit.target.kind is LibTarget(LibraryTypeSklib _) &&
-      should_merge_unit(unit, this.bctx.ws.package)
-    ) {
-      unit.pkg.manifest.test_target().each(t -> skc.args(t.srcs));
-      dispatcher_path = this.generate_dispatcher(unit);
-      skc.arg(dispatcher_path)
-    };
-
     if (!unit.target.is_build_script() && !one_shot) {
-      // A compiler database belongs to one compilation unit. Sharing it across
-      // packages or targets replaces the cached source/config inputs each time
-      // the next unit builds. The artifact hash includes target, architecture,
-      // profile, relocation model and whether sources are merged.
       state_dir = this.fingerprint_dir_for(unit);
       this.create_dir(state_dir);
       state_db_path = Path.join(state_dir, "state.db");
@@ -1469,110 +962,15 @@ mutable class BuildRunner(
     unit.target.kind match {
     | LibTarget(LibraryTypeSklib()) ->
       skc.arg(`--sklib-name=${unit.pkg.name()}`)
-    | LibTarget(LibraryTypeCdylib()) -> skc.arg("--emit=cdylib")
-    | BinTarget(e)
-    | TestTarget(e) ->
-      skc.args(Array["--export-function-as", `${e}=skip_main`])
-    | CustomBuildTarget()
-    | HardlinkTarget _ ->
-      void
+    | _ -> void
     };
 
-    // Dependencies are compiled to archives during check, but still benefit
-    // from their frontend caches when a dependency's sources change.
     skc.args(profile_options);
 
-    separate_link = if (check) {
-      skc.arg("--check");
-      false
-    } else {
-      outputs = this.outputs_for(unit);
-      assert(outputs.size() == 1);
-      output_file = outputs[0].path;
-      skc.args(Array["-o", output_file]);
-      is_wasm = unit.arch match {
-      | TargetArchTriple(t) -> t.isWasm32()
-      | _ -> false
-      };
-      !is_wasm &&
-        unit.target.kind is (
-          BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
-        )
-    };
-
-    if (separate_link) {
-      skc.arg("--no-link")
-    };
-
-    (skc, separate_link)
-  }
-
-  private mutable fun post_skc(
-    unit: Unit,
-    separate_link: Bool,
-    p: System.CompletedProcess,
-  ): void {
-    if (!separate_link) return void;
-    this.link_cmd(unit, p) match {
-    | Some(link_cmd) ->
-      _ = this.run_cmd(link_cmd);
-      FileSystem.writeTextFile(this.link_status_file_for(unit), "complete")
-    | None() -> void
-    }
-  }
-
-  private mutable fun link_status_file_for(unit: Unit): String {
-    Path.join(this.fingerprint_dir_for(unit), "link-status")
-  }
-
-  // The external link for `unit` after a `--no-link` skc run `p`, or None()
-  // when its output is already current. Marks the link pending: the caller
-  // marks it complete once the command succeeded.
-  private mutable fun link_cmd(
-    unit: Unit,
-    p: System.CompletedProcess,
-  ): ?mutable ProcessBuilder {
-    link_status_path = this.link_status_file_for(unit);
-    // A clean backend emits no link plan. Its inputs include native archive
-    // hashes and linker options, so an existing output is already current.
-    // Still replay the saved plan when the primary output was removed.
-    if (
-      !p.stdout.contains("---LINK_ARGS_BEGIN---") &&
-      this.outputs_for(unit).all(output -> FileSystem.exists(output.path)) &&
-      FileSystem.exists(link_status_path) &&
-      FileSystem.readTextFile(link_status_path) == "complete"
-    ) {
-      return None()
-    };
-    // A cached compiler backend has no new stdout side effect. Retain its
-    // link plan per unit so an unchanged LLVM module can still be linked.
-    link_plan_path = Path.join(this.fingerprint_dir_for(unit), "link-args");
-    link_output = if (
-      !p.stdout.contains("---LINK_ARGS_BEGIN---") &&
-      FileSystem.exists(link_plan_path)
-    ) {
-      FileSystem.readTextFile(link_plan_path)
-    } else {
-      p.stdout
-    };
-    (cmd, args) = parse_link_args(link_output) match {
-    | Success(v) -> v
-    | Failure(msg) ->
-      this.bctx.gctx.console.error(
-        `Failed to parse link args from skc output: ${msg}`,
-      );
-      skipExit(3)
-    };
-    FileSystem.writeTextFile(
-      link_plan_path,
-      "---LINK_ARGS_BEGIN---\n" +
-        Array[cmd].concat(args).join("\n") +
-        "\n---LINK_ARGS_END---\n",
-    );
-    // skc commits its cache before the external linker runs. A failed link
-    // must be retried even when an older executable still exists.
-    FileSystem.writeTextFile(link_status_path, "pending");
-    Some(ProcessBuilder::create{cmd, args})
+    outputs = this.outputs_for(unit);
+    assert(outputs.size() == 1);
+    skc.args(Array["-o", outputs[0].path]);
+    skc
   }
 
   private readonly fun run_cmd(
@@ -1833,29 +1231,6 @@ untracked fun compute_skc_identity(cmd: String): String {
   `${version}|${resolved.default("")}|${mtime}|${size}`
 }
 
-// An argv running `argv` with its stdout and stderr redirected to the given
-// files. The paths and the original argv are positional parameters of the
-// shell wrapper, never spliced into its script, so no path needs quoting.
-fun redirect_argv(
-  argv: Array<String>,
-  stdout_path: String,
-  stderr_path: String,
-): Array<String> {
-  Array[
-    "sh",
-    "-c",
-    "out=$1; err=$2; shift 2; exec \"$@\" > \"$out\" 2> \"$err\"",
-    "sh",
-    stdout_path,
-    stderr_path,
-  ].concat(argv)
-}
-
-// Units compiling at least this many sources can grow a large heap (the
-// compiler itself peaks near the CI job's memory guard), so in parallel mode
-// they never share a slot with another unit.
-const kHeavyUnitSources: Int = 100;
-
 // TODO: Proper Profile class.
 private fun skc_profile_options(profile: String): Array<String> {
   profile match {
@@ -1929,33 +1304,6 @@ private fun compute_hash(
 
 private fun dirname(path: String): String {
   path.splitLast("/").i0
-}
-
-private fun parse_link_args(
-  stdout: String,
-): Result<(String, Array<String>), String> {
-  linesIt = stdout.splitIterator("\n");
-  loop {
-    linesIt.next() match {
-    | None() -> return Failure("Missing link args")
-    | Some("---LINK_ARGS_BEGIN---") -> break void
-    | _ -> continue
-    }
-  };
-  cmd = linesIt.next() match {
-  | None() -> return Failure("Missing link command")
-  | Some(cmd) -> cmd
-  };
-  args = mutable Vector[];
-  loop {
-    linesIt.next() match {
-    | None() -> return Failure("Unterminated link args")
-    | Some("") -> continue
-    | Some("---LINK_ARGS_END---") -> break void
-    | Some(line) -> args.push(line)
-    }
-  };
-  Success((cmd, args.toArray()))
 }
 
 fun dedup_static_libs_last_seen(raw: Array<String>): Array<String> {

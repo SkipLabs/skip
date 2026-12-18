@@ -1042,12 +1042,63 @@ private fun runInner(
     }
   };
 
+  assembleDeclResult = (dc: DeclPlanContext) -> {
+    extOuts = if (dc.hasExtern) {
+      graph.read(extId, s ->
+        readEagerValuesReadonly(
+          s,
+          BuildRunner.kExternOutputsDir,
+          BuildRunner.ExternOutputFile::type,
+        )
+      )
+    } else {
+      Array<BuildRunner.ExternOutputFile>[]
+    };
+    cObjs = if (dc.hasC) {
+      graph.read(cId, s ->
+        readEagerValuesReadonly(
+          s,
+          BuildRunner.kCObjectsDir,
+          BuildRunner.CompiledObjFile::type,
+        )
+      )
+    } else {
+      Array<BuildRunner.CompiledObjFile>[]
+    };
+    resObjs = if (dc.hasRes) {
+      graph.read(resId, s ->
+        readEagerValuesReadonly(
+          s,
+          BuildRunner.kResObjectsDir,
+          BuildRunner.CompiledResourceFile::type,
+        )
+      )
+    } else {
+      Array<BuildRunner.CompiledResourceFile>[]
+    };
+    BuildRunner.assembleFromStages(
+      dc.plan,
+      dc.prepared,
+      extOuts,
+      cObjs,
+      resObjs,
+    )
+  };
+  assembledDeclOpt: ?BuildRunner.BuildResult = None();
+
   // Post-frontend `--emit=sklib` archive emission.
   if (!config.check && config.emit == "sklib") {
+    sklibConfig = declOpt match {
+    | Some(dc) ->
+      br = assembleDeclResult(dc);
+      !assembledDeclOpt = Some(br);
+      BuildDriver.enrichConfigFromBuildResult(config, br)
+    | None() -> config
+    };
     graph.read(feId, feSnap -> {
       ctx = feSnap.mclone();
       ctx.!debugMode = debugStore;
-      ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, config))
+      ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, sklibConfig))
     })
   };
 
@@ -1064,46 +1115,10 @@ private fun runInner(
   // Emit atomic declarative build manifests after a fully successful build.
   declOpt.each(dc -> {
     if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
-      extOuts = if (dc.hasExtern) {
-        graph.read(extId, s ->
-          readEagerValuesReadonly(
-            s,
-            BuildRunner.kExternOutputsDir,
-            BuildRunner.ExternOutputFile::type,
-          )
-        )
-      } else {
-        Array<BuildRunner.ExternOutputFile>[]
+      br = assembledDeclOpt match {
+      | Some(b) -> b
+      | None() -> assembleDeclResult(dc)
       };
-      cObjs = if (dc.hasC) {
-        graph.read(cId, s ->
-          readEagerValuesReadonly(
-            s,
-            BuildRunner.kCObjectsDir,
-            BuildRunner.CompiledObjFile::type,
-          )
-        )
-      } else {
-        Array<BuildRunner.CompiledObjFile>[]
-      };
-      resObjs = if (dc.hasRes) {
-        graph.read(resId, s ->
-          readEagerValuesReadonly(
-            s,
-            BuildRunner.kResObjectsDir,
-            BuildRunner.CompiledResourceFile::type,
-          )
-        )
-      } else {
-        Array<BuildRunner.CompiledResourceFile>[]
-      };
-      br = BuildRunner.assembleFromStages(
-        dc.plan,
-        dc.prepared,
-        extOuts,
-        cObjs,
-        resObjs,
-      );
       BuildDriver.writeManifests(config, Some(br))
     }
   })
