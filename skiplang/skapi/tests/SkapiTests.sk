@@ -590,4 +590,43 @@ fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
   }
 }
 
+@test
+fun testSkapiIdentifierLeadingDashAndDotRejected(): void {
+  expectBuildFails = (setup: mutable Skapi.ServiceBuilder<Int> -> void) -> {
+    failed = false;
+    try {
+      b = Skapi.ServiceBuilder::create("id-test", "1.0.0", "id-test", _ ~> 0);
+      setup(b);
+      _ = b.build()
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed)
+  };
+
+  for (badName in Array["", ".", "..", ".hidden", "-h", "--help", "-x"]) {
+    expectBuildFails(b -> {
+      _ = b.query(badName, "d", Array[], (_, _, _) ~> Success(JSON.Null()))
+    });
+    expectBuildFails(b -> {
+      _ = b.query(
+        "ok",
+        "d",
+        Array[Skapi.ParamSpec{name => badName, kind => Skapi.PString()}],
+        (_, _, _) ~> Success(JSON.Null()),
+      )
+    })
+  };
+
+  // Valid identifiers with leading '_' and internal '.', '-', '_' still pass.
+  okBuilder = Skapi.ServiceBuilder::create("id-ok", "1.0.0", "id-ok", _ ~> 0);
+  _ = okBuilder.query(
+    "_v1.get_item-by.id",
+    "valid op",
+    Array[Skapi.ParamSpec{name => "_item_id.v1-a", kind => Skapi.PString()}],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  _ = okBuilder.build()
+}
+
 module end;

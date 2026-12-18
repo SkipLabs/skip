@@ -8,14 +8,19 @@ private class AbortMutation(err: ServiceError) extends .Exception {
 
 private fun isValidIdentifier(name: String): Bool {
   if (name.isEmpty()) return false;
+  first = true;
   for (c in name.chars()) {
-    ok =
+    isAlnumOrUnderscore =
       (c >= 'a' && c <= 'z') ||
       (c >= 'A' && c <= 'Z') ||
       (c >= '0' && c <= '9') ||
-      c == '-' ||
-      c == '_' ||
-      c == '.';
+      c == '_';
+    ok = if (first) {
+      !first = false;
+      isAlnumOrUnderscore
+    } else {
+      isAlnumOrUnderscore || c == '-' || c == '.'
+    };
     if (!ok) return false
   };
   true
@@ -677,7 +682,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
         isValidIdentifier(op.name),
         `Invalid Skapi operation name '${
           op.name
-        }' (must match [A-Za-z0-9._-]+)`,
+        }' (must match [A-Za-z0-9_][A-Za-z0-9._-]*)`,
       );
       invariant(
         !byName.containsKey(op.name),
@@ -690,7 +695,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
           isValidIdentifier(p.name),
           `Invalid parameter name '${p.name}' in operation '${
             op.name
-          }' (must match [A-Za-z0-9._-]+)`,
+          }' (must match [A-Za-z0-9_][A-Za-z0-9._-]*)`,
         );
         invariant(
           !isReservedParamName(p.name),
