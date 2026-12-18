@@ -2497,6 +2497,17 @@ fun link(
       .map(x -> x.i0)
       .collect(Array),
   );
+  extraObjects = mutable Vector<String>[];
+  archiveLibs = mutable Vector<String>[];
+  for (p in staticLibs) {
+    if (p.endsWith(".o") || p.endsWith(".obj")) {
+      extraObjects.push(p)
+    } else {
+      archiveLibs.push(p)
+    }
+  };
+  allObjects = objects.concat(extraObjects.toArray());
+  archives = archiveLibs.toArray();
   // Put user link_args after dependency link flags and the default -fuse-ld=lld
   // so callers can override the linker (e.g. --link-args -fuse-ld=mold).
   linkArgs = config.dependencies
@@ -2544,9 +2555,9 @@ fun link(
       .concat(stripArgs)
       .concat(ltoArgs)
       .concat(exportArgs)
-      .concat(objects)
+      .concat(allObjects)
+      .concat(archives)
       .concat(linkArgs)
-      .concat(staticLibs)
   } else {
     isApple = config.target.contains("apple");
     modeArgs = if (config.emit == "cdylib") {
@@ -2584,6 +2595,13 @@ fun link(
     } else {
       Array<String>[]
     };
+    groupedArchives = if (!isApple && archives.size() > 1) {
+      Array["-Wl,--start-group"].concat(archives).concat(
+        Array["-Wl,--end-group"],
+      )
+    } else {
+      archives
+    };
     Array[
       "clang++",
       `-O${linkOptLevel(config)}`,
@@ -2598,9 +2616,9 @@ fun link(
       .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
       .concat(foldArgs)
       .concat(thinLtoArgs)
-      .concat(objects)
+      .concat(allObjects)
+      .concat(groupedArchives)
       .concat(linkArgs)
-      .concat(staticLibs)
   };
   if (config.no_link) {
     print_string("---LINK_ARGS_BEGIN---");

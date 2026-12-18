@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -454,7 +455,9 @@ symbol = "res_msg_bin"
         ]
 
         self.run_skc(args)
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "good")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "good"
+        )
 
         # Syntax error rolls back cleanly with readable diagnostic.
         self.write("err_app.sk", "fun main(): void { print_string(\n")
@@ -496,11 +499,19 @@ symbol = "res_msg_bin"
 
         # -O0 -> -O2 -> -O0 on shared --state-db exercises persisted Inline.byId
         # toggling between disabled and enabled across process reopens.
-        self.run_skc(["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)])
-        self.assertEqual(subprocess.check_output([out_o0], text=True).strip(), "31")
+        self.run_skc(
+            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o0], text=True).strip(), "31"
+        )
 
-        self.run_skc(["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)])
-        self.assertEqual(subprocess.check_output([out_o2], text=True).strip(), "31")
+        self.run_skc(
+            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o2], text=True).strip(), "31"
+        )
 
         self.write(
             "opt_toggle.sk",
@@ -509,10 +520,18 @@ symbol = "res_msg_bin"
         )
         st = src.stat()
         os.utime(src, (st.st_atime, st.st_mtime + 2))
-        self.run_skc(["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)])
-        self.assertEqual(subprocess.check_output([out_o0], text=True).strip(), "42")
-        self.run_skc(["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)])
-        self.assertEqual(subprocess.check_output([out_o2], text=True).strip(), "42")
+        self.run_skc(
+            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o0], text=True).strip(), "42"
+        )
+        self.run_skc(
+            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_o2], text=True).strip(), "42"
+        )
 
         # --one-shot --check --state-db must be rejected.
         bad = self.run_skc(
@@ -581,7 +600,9 @@ symbol = "res_msg_bin"
             ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
         )
         self.assertTrue(nested_db.exists())
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "hello")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
 
         # Overwrite the same -o path externally (e.g. another profile or stale
         # artifact); rebuilding with -O0 must detect output drift and relink.
@@ -591,7 +612,9 @@ symbol = "res_msg_bin"
         )
         st_relink = parse_cg_trace(res.stderr)
         self.assertTrue(find_stage(st_relink, "link/")["executed"])
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "hello")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "hello"
+        )
 
     def test_multi_target_host_and_wasm32_clone_policy_and_rebase(self):
         prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
@@ -855,7 +878,9 @@ inline-skip-helpers = ["llvm_app.sk"]
         st1 = parse_cg_trace(r1.stderr)
         self.assertTrue(find_stage(st1, "declbuild/llvm/")["executed"])
         self.assertTrue(find_stage(st1, "link/")["executed"])
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "7,16")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "7,16"
+        )
 
         # Warm no-op cut-off.
         r2 = self.run_skc(args)
@@ -876,7 +901,9 @@ inline-skip-helpers = ["llvm_app.sk"]
         self.assertFalse(find_stage(st3, "frontend/")["executed"])
         self.assertFalse(find_stage(st3, "backend/")["executed"])
         self.assertTrue(find_stage(st3, "link/")["executed"])
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "42,16")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "42,16"
+        )
 
         # Editing deferred [[llvm]] source triggers link rerun without frontend/backend.
         self.write(
@@ -893,7 +920,9 @@ inline-skip-helpers = ["llvm_app.sk"]
         self.assertFalse(find_stage(st4, "frontend/")["executed"])
         self.assertFalse(find_stage(st4, "backend/")["executed"])
         self.assertTrue(find_stage(st4, "link/")["executed"])
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "42,25")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "42,25"
+        )
 
     def test_state_db_pre_lto_and_emit_bitcode(self):
         c1 = self.write(
@@ -904,7 +933,8 @@ inline-skip-helpers = ["llvm_app.sk"]
         )
         c2 = self.write(
             "prelto/b.c",
-            "#include <stdint.h>\n" "int64_t prelto_b(int64_t x) { return x * 4; }\n",
+            "#include <stdint.h>\n"
+            "int64_t prelto_b(int64_t x) { return x * 4; }\n",
         )
         src = self.write(
             "prelto/Main.sk",
@@ -956,7 +986,9 @@ flags = ["-O2"]
                 str(out_bin),
             ]
         )
-        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "30")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "30"
+        )
         cc_entries = json.loads(cc_path.read_text())
         self.assertEqual(len(cc_entries), 2)
         emitted_bcs = list((self.root / "target").rglob("rt_merged.bc"))
@@ -1254,7 +1286,9 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         # 3. No-op wasm32 rerun hits O(1) cut-off!
         r3 = self.run_skc(wasm_args)
         st3 = parse_cg_trace(r3.stderr)
-        self.assertFalse(find_stage(st3, "frontend/wasm32-unknown-unknown")["executed"])
+        self.assertFalse(
+            find_stage(st3, "frontend/wasm32-unknown-unknown")["executed"]
+        )
         self.assertFalse(find_stage(st3, "backend/")["executed"])
         self.assertFalse(find_stage(st3, "link/")["executed"])
 
@@ -1372,12 +1406,16 @@ source = {json.dumps(str(c_src))}
         # No-op Build 2 hits the stat cache cleanly (declbuild/c skips).
         r_noop = self.run_skc(args)
         self.assertFalse(
-            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")["executed"]
+            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")[
+                "executed"
+            ]
         )
 
         # Same-size edit with exact original mtime restored: ctime advances so
         # syncFile must NOT falsely hit the stat cache.
-        c_src.write_text("#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n")
+        c_src.write_text(
+            "#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n"
+        )
         os.utime(c_src, (old_mtime, old_mtime))
         self.run_skc(args)
         self.assertEqual(
@@ -1400,10 +1438,14 @@ source = {json.dumps(str(c_src))}
             c_src.write_text(
                 f"#include <stdint.h>\nint64_t arc_val(void) {{ return {val}; }}\n"
             )
-            subprocess.run(["clang", "-c", str(c_src), "-o", str(obj)], check=True)
+            subprocess.run(
+                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
+            )
             if archive.exists():
                 archive.unlink()
-            subprocess.run(["llvm-ar", "rcs", str(archive), str(obj)], check=True)
+            subprocess.run(
+                ["llvm-ar", "rcs", str(archive), str(obj)], check=True
+            )
             os.utime(archive, (fixed_mtime, fixed_mtime))
 
         build_archive(11)
@@ -1555,7 +1597,9 @@ preambles = [{json.dumps(str(pre))}]
                 "ext_val.c",
                 f"#include <stdint.h>\nint64_t ext_archive_val(void) {{ return {val}; }}\n",
             )
-            subprocess.run(["clang", "-c", str(c_src), "-o", str(obj)], check=True)
+            subprocess.run(
+                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
+            )
             if archive.exists():
                 archive.unlink()
             subprocess.run(["ar", "rcs", str(archive), str(obj)], check=True)
@@ -1599,35 +1643,45 @@ preambles = [{json.dumps(str(pre))}]
         )
 
     def test_state_db_plan_link_args_disable_localexec_tls(self):
-        pre = self.write(
-            "tls_pre.ll",
-            "@cg_test_tls = external thread_local global i64\n",
-        )
         app = self.write(
             "main.sk",
-            "fun main(): void { void }\n",
+            'fun main(): void { print_string("ok") }\n',
         )
+        std_section = ""
+        target_args = []
+        if not sys.platform.startswith("linux"):
+            prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
+            std_srcs = sorted(
+                str(p) for p in (prelude_dir / "src").rglob("*.sk")
+            )
+            std_section = f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble64.ll"))}]
+
+"""
+            target_args = ["--target=x86_64-unknown-linux-gnu"]
+
         plan_pie = self.write(
             "plan_tls_pie.toml",
-            f"""[[module]]
+            f"""{std_section}[[module]]
 name = "app"
 base-dir = {json.dumps(str(self.root))}
 skip-sources = [{json.dumps(str(app))}]
-preambles = [{json.dumps(str(pre))}]
 link-args = ["-pie"]
 """,
         )
         plan_nopie = self.write(
             "plan_tls_nopie.toml",
-            f"""[[module]]
+            f"""{std_section}[[module]]
 name = "app"
 base-dir = {json.dumps(str(self.root))}
 skip-sources = [{json.dumps(str(app))}]
-preambles = [{json.dumps(str(pre))}]
 """,
         )
-        out_pie = self.root / "target" / "tls_pie.ll"
-        out_nopie = self.root / "target" / "tls_nopie.ll"
+        out_pie = self.root / "target" / "tls_pie"
+        out_nopie = self.root / "target" / "tls_nopie"
 
         self.run_skc(
             [
@@ -1635,14 +1689,18 @@ preambles = [{json.dumps(str(pre))}]
                 str(self.db),
                 "--plan",
                 str(plan_pie),
-                "--target=x86_64-unknown-linux-gnu",
-                "--emit=llvm-ir",
+                *target_args,
+                "--emit=llvm-ir-units",
                 "-o",
                 str(out_pie),
             ]
         )
-        pie_ir = out_pie.read_text()
-        self.assertIn("@cg_test_tls = external thread_local global i64", pie_ir)
+        pie_units = sorted((self.root / "target" / "tls_pie.objs").glob("*.ll"))
+        self.assertTrue(pie_units)
+        pie_ir = "\n".join(p.read_text() for p in pie_units)
+        self.assertIn(
+            "@sk_gc_scan_ptr = external thread_local global ptr", pie_ir
+        )
         self.assertNotIn("thread_local(localexec)", pie_ir)
 
         self.run_skc(
@@ -1651,16 +1709,151 @@ preambles = [{json.dumps(str(pre))}]
                 str(self.db),
                 "--plan",
                 str(plan_nopie),
-                "--target=x86_64-unknown-linux-gnu",
-                "--emit=llvm-ir",
+                *target_args,
+                "--emit=llvm-ir-units",
                 "-o",
                 str(out_nopie),
             ]
         )
-        nopie_ir = out_nopie.read_text()
+        nopie_units = sorted(
+            (self.root / "target" / "tls_nopie.objs").glob("*.ll")
+        )
+        self.assertTrue(nopie_units)
+        nopie_ir = "\n".join(p.read_text() for p in nopie_units)
         self.assertIn(
-            "@cg_test_tls = external thread_local(localexec) global i64",
+            "@sk_gc_scan_ptr = external thread_local(localexec) global ptr",
             nopie_ir,
+        )
+
+    def test_state_db_cross_boundary_archive_ordering_and_grouping(self):
+        # Cross-boundary mutual call: CLI static archive (e.g. build.sk output)
+        # calls an archive produced by a declarative [[extern]] step AND vice
+        # versa, while a [[c]] object calls into the CLI archive.
+        cli_c = self.write(
+            "cli_side.c",
+            "#include <stdint.h>\n"
+            "int64_t ext_leaf_val(void);\n"
+            "int64_t cli_helper(void) { return 10; }\n"
+            "int64_t cli_entry(void) { return ext_leaf_val() + 5; }\n",
+        )
+        ext_c = self.write(
+            "ext_side.c",
+            "#include <stdint.h>\n"
+            "int64_t cli_helper(void);\n"
+            "int64_t ext_leaf_val(void) { return cli_helper() * 3; }\n",
+        )
+        c_bridge = self.write(
+            "bridge.c",
+            "#include <stdint.h>\n"
+            "int64_t cli_entry(void);\n"
+            "int64_t bridge_call(void) { return cli_entry() + 1; }\n",
+        )
+        lib_dir = self.root / "archives"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        cli_obj = lib_dir / "cli_side.o"
+        cli_archive = lib_dir / "libcliside.a"
+        subprocess.run(
+            ["clang", "-c", str(cli_c), "-o", str(cli_obj)], check=True
+        )
+        subprocess.run(
+            ["ar", "rcs", str(cli_archive), str(cli_obj)], check=True
+        )
+
+        ext_out_dir = self.root / "ext_out"
+        ext_archive = ext_out_dir / "libextside.a"
+        ext_script = self.write(
+            "build_ext.sh",
+            f"#!/bin/sh\nset -e\n"
+            f"mkdir -p {json.dumps(str(ext_out_dir))}\n"
+            f"clang -c {json.dumps(str(ext_c))} "
+            f"-o {json.dumps(str(ext_out_dir / 'ext_side.o'))}\n"
+            f"ar rcs {json.dumps(str(ext_archive))} "
+            f"{json.dumps(str(ext_out_dir / 'ext_side.o'))}\n",
+        )
+        os.chmod(ext_script, 0o755)
+
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("bridge_call")\n@no_alloc\n'
+            "native fun bridgeCall(): Int;\n"
+            "fun main(): void { print_string(`${bridgeCall()}`) }\n",
+        )
+        plan = self.write(
+            "plan_cross_arch.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+
+[[extern]]
+name = "extside"
+module = "app"
+command = ["sh", {json.dumps(str(ext_script))}]
+inputs = [{json.dumps(str(ext_c))}]
+outputs = [{json.dumps(str(ext_archive))}]
+link-libs = [{json.dumps(str(ext_archive))}]
+
+[[c]]
+name = "bridge"
+module = "app"
+source = {json.dumps(str(c_bridge))}
+""",
+        )
+
+        out_bin = self.root / "target" / "cross_arch_app"
+        # 1. Verify --no-link arg ordering: all .o before all .a, ELF start/end
+        #    group wrapping multiple archives, link-args after archives.
+        res_nolink = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                str(cli_archive),
+                "--no-link",
+                "-o",
+                str(out_bin),
+            ]
+        )
+        lines = res_nolink.stdout.splitlines()
+        link_cmd = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        obj_indices = [
+            i
+            for i, a in enumerate(link_cmd)
+            if a.endswith(".o") or a.endswith(".obj")
+        ]
+        arch_indices = [i for i, a in enumerate(link_cmd) if a.endswith(".a")]
+        self.assertTrue(obj_indices, link_cmd)
+        self.assertGreaterEqual(len(arch_indices), 2, link_cmd)
+        self.assertLess(max(obj_indices), min(arch_indices), link_cmd)
+        if sys.platform != "darwin":
+            self.assertIn("-Wl,--start-group", link_cmd)
+            self.assertIn("-Wl,--end-group", link_cmd)
+            sg = link_cmd.index("-Wl,--start-group")
+            eg = link_cmd.index("-Wl,--end-group")
+            self.assertLess(sg, min(arch_indices), link_cmd)
+            self.assertGreater(eg, max(arch_indices), link_cmd)
+
+        # 2. Verify real link succeeds and computes (10 * 3) + 5 + 1 = 36.
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                str(cli_archive),
+                "-o",
+                str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "36",
         )
 
 
