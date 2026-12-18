@@ -519,6 +519,10 @@ base class OpResponse {
   fun toHttpResponse(): HttpResponse {
     this match {
     | JsonResponse(body, status, headers) ->
+      invariant(
+        status >= 100 && status <= 599,
+        `Invalid HTTP status code ${status} (must be in 100..599)`,
+      );
       bodyless = isBodylessStatus(status);
       (ct, cleanHdrs) = cleanResponseHeaders(
         headers,
@@ -527,6 +531,10 @@ base class OpResponse {
       );
       HttpResponse(status, ct, if (bodyless) "" else body.encode(), cleanHdrs)
     | RawResponse(body, contentType, status, headers) ->
+      invariant(
+        status >= 100 && status <= 599,
+        `Invalid HTTP status code ${status} (must be in 100..599)`,
+      );
       bodyless = isBodylessStatus(status);
       (ct, cleanHdrs) = cleanResponseHeaders(headers, contentType, status);
       HttpResponse(status, ct, if (bodyless) "" else body, cleanHdrs)
@@ -1816,11 +1824,33 @@ mutable class ServiceBuilder<Handles: frozen> private (
         }' requires authentication/roles but no AuthProvider was configured via withAuth()`,
       );
       invariant(
+        !op.httpMethod.isEmpty() &&
+          op.httpMethod.chars().all(isHeaderTokenChar),
+        `Skapi operation '${op.name}' has invalid httpMethod '${
+          op.httpMethod
+        }' (must be a non-empty RFC 9110 token)`,
+      );
+      invariant(
+        op.defaultStatus >= 100 && op.defaultStatus <= 599,
+        `Skapi operation '${op.name}' defaultStatus ${
+          op.defaultStatus
+        } must be in 100..599`,
+      );
+      invariant(
         op.httpPath.startsWith("/"),
         `Skapi operation '${op.name}' httpPath '${
           op.httpPath
         }' must start with '/'`,
       );
+      for (c in op.httpPath.chars()) {
+        code = c.code();
+        invariant(
+          c != '?' && c != '#' && code > 32 && code != 127,
+          `Skapi operation '${op.name}' httpPath '${
+            op.httpPath
+          }' contains invalid character`,
+        )
+      };
       paramSpecsByName = mutable Map<String, ParamSpec>[];
       paramSeen = mutable UnorderedSet<String>[];
       cliFlagSeen = mutable UnorderedSet<String>[];
@@ -3234,9 +3264,14 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   private static fun isJsonContentType(contentType: String): Bool {
     mediaType = contentType.splitFirst(";").i0.trim().lowercase();
-    mediaType.isEmpty() ||
-      mediaType == "application/json" ||
-      (mediaType.startsWith("application/") && mediaType.endsWith("+json"))
+    if (mediaType.isEmpty() || mediaType == "application/json") {
+      return true
+    };
+    if (mediaType.startsWith("application/") && mediaType.endsWith("+json")) {
+      sub = mediaType.stripPrefix("application/").stripSuffix("+json");
+      return !sub.isEmpty() && sub.chars().all(isHeaderTokenChar)
+    };
+    false
   }
 
   private static fun normalizeHeaders(

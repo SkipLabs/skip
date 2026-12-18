@@ -3156,4 +3156,106 @@ fun testWave8AuthProviderExceptionsAndDuplicateHeaders(): void {
   }
 }
 
+@test
+fun testWave8ValidationStatusBoundsAndContentType(): void {
+  // 1. ServiceBuilder.build() rejects empty/CRLF httpMethod.
+  for (badMethod in Array["", "GET\r\nX-Evil: 1", "GET POST"]) {
+    b = Skapi.ServiceBuilder::create("badm", "1.0.0", "badm", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpMethod => badMethod,
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 2. ServiceBuilder.build() rejects ?, #, whitespace, and control chars in httpPath.
+  for (badPath in Array[
+    "/items?a=1",
+    "/items#frag",
+    "/items a",
+    "/items\r\n",
+  ]) {
+    b = Skapi.ServiceBuilder::create("badp", "1.0.0", "badp", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpPath => Some(badPath),
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 3. ServiceBuilder.build() rejects out-of-range defaultStatus.
+  for (badStatus in Array[0, 99, 600]) {
+    b = Skapi.ServiceBuilder::create("bads", "1.0.0", "bads", _ ~> 0);
+    _ = b.queryResponse("q", "q", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::ok(JSON.Null()))
+    ){defaultStatus => badStatus};
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 4. Out-of-range OpResponse status produces sanitized 500 via dispatchHttp,
+  //    and malformed +json Content-Type values are rejected with 415.
+  b = Skapi.ServiceBuilder::create("val", "1.0.0", "val", _ ~> 0);
+  _ = b
+    .queryResponse("badJsonStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.JsonResponse(JSON.String("x"), 999))
+    )
+    .queryResponse("badRawStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.RawResponse("x", "text/plain", 0))
+    )
+    .mutation(
+      "echo",
+      "echo",
+      Array[Skapi.ParamSpec{name => "v", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("v"))),
+    );
+  rt = b.build().open{};
+  try {
+    r1 = rt.dispatchHttp("GET", "/query/badJsonStatus");
+    T.expectEq(r1.status, 500);
+    r2 = rt.dispatchHttp("GET", "/query/badRawStatus");
+    T.expectEq(r2.status, 500);
+
+    for (badCt in Array[
+      "application/+json",
+      "application/a/b+json",
+      "application/foo bar+json",
+    ]) {
+      r415 = rt.dispatchHttp(
+        "POST",
+        "/mutation/echo",
+        Map[],
+        `{"v":"hi"}`,
+        badCt,
+      );
+      T.expectEq(r415.status, 415)
+    };
+    r200 = rt.dispatchHttp(
+      "POST",
+      "/mutation/echo",
+      Map[],
+      `{"v":"hi"}`,
+      "application/vnd.api+json; charset=utf-8",
+    );
+    T.expectEq(r200.status, 200)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
