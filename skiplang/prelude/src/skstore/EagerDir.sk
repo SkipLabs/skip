@@ -4851,7 +4851,10 @@ base class EagerDir protected {
     this.overlayBase match {
     | None() -> void
     | Some(baseDir) ->
-      if (this.data.maybeGet(key).isNone()) return void;
+      modVal = this.data.maybeGet(key) match {
+      | None() -> return void
+      | Some(v) -> v
+      };
       oldValues = this.getArrayRaw(key);
       baseValues = baseDir.getArrayRaw(key);
       nextData = this.data.set(context.getTick(), key, DataMapValue::empty());
@@ -4859,13 +4862,17 @@ base class EagerDir protected {
       nextReducer = this.reducer.map(c ->
         c with {modified => c.modified.remove(key)}
       );
-      nextSize = if (oldValues.isEmpty() && !baseValues.isEmpty()) {
-        this.totalSize + 1
-      } else if (!oldValues.isEmpty() && baseValues.isEmpty()) {
-        max(0, this.totalSize - 1)
-      } else {
-        this.totalSize
+      sizeDelta = 0;
+      for ((src, arr) in modVal.map.items()) {
+        inBase = !baseDir.getArraySourceKey(src, key).isEmpty();
+        inOverlay = !arr.isEmpty();
+        if (inBase && !inOverlay) {
+          !sizeDelta = sizeDelta + 1
+        } else if (!inBase && inOverlay) {
+          !sizeDelta = sizeDelta - 1
+        }
       };
+      nextSize = max(0, this.totalSize + sizeDelta);
       next = this with {
         data => nextData,
         overlayPropagatedTicks => nextProp,
@@ -4873,22 +4880,22 @@ base class EagerDir protected {
         totalSize => nextSize,
       };
       context.setDir(next);
+      dirId = this.dirName.id;
+      if (nextSize != this.totalSize) {
+        if (context.hasDirReaders(dirId.size())) {
+          context.updateDirtyReaders(Path::sizeTag(this.dirName))
+        };
+        if (
+          (this.totalSize == 0) != (nextSize == 0) &&
+          context.hasDirReaders(dirId.size())
+        ) {
+          context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
+        }
+      };
       if (!equalFileArrays(oldValues, baseValues)) {
         context.addDirty(next.typed(), key);
         if (!next.feeds.isEmpty()) {
           context.markFeedsDirty(next.feeds, key)
-        };
-        dirId = this.dirName.id;
-        if (nextSize != this.totalSize) {
-          if (context.hasDirReaders(dirId.size())) {
-            context.updateDirtyReaders(Path::sizeTag(this.dirName))
-          };
-          if (
-            (this.totalSize == 0) != (nextSize == 0) &&
-            context.hasDirReaders(dirId.size())
-          ) {
-            context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
-          }
         };
         if (context.hasDirReaders(dirId.files())) {
           context.updateDirtyReaders(Path::filesTag(this.dirName))

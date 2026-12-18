@@ -6172,4 +6172,121 @@ fun testOverlayEagerDirDelegation(): void {
   T.expectTrue(ov.unsafeMaybeGetDir(sub2).isNone(), "removed sub2")
 }
 
+@test
+fun testOverlayMultiSourceInputMaskingAndTotalSize(): void {
+  inDir = SKStore.DirName::create("/ov_ms/in/");
+  sumDir = SKStore.DirName::create("/ov_ms/sum/");
+  sizeDir = SKStore.DirName::create("/ov_ms/sz/");
+  trigDir = SKStore.DirName::create("/ov_ms/trig/");
+  src1 = SKStore.Path::create(inDir, SKStore.SID("s1"));
+  src2 = SKStore.Path::create(inDir, SKStore.SID("s2"));
+  src3 = SKStore.Path::create(inDir, SKStore.SID("s3"));
+  k = SKStore.IID(1);
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  sumHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    sumDir,
+    (c, w, tk, _) ~> {
+      tot = 0;
+      for (f in inHdl.getArray(c, k)) !tot = tot + f.value;
+      w.set(tk, SKStore.IntFile(tot))
+    },
+  );
+  sizeHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    sizeDir,
+    (c, w, tk, _) ~> w.set(tk, SKStore.IntFile(inHdl.size(c))),
+  );
+  rk: SKStore.Key = k;
+  base
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      base,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[SKStore.IntFile(1)])),
+        (rk, (src2, src2, Array[SKStore.IntFile(2)])),
+      ].iterator(),
+    );
+  base.update();
+  T.expectEq(sumHdl.unsafeGet(base, SKStore.IID(0)).value, 3);
+  T.expectEq(sizeHdl.unsafeGet(base, SKStore.IID(0)).value, 2);
+
+  // Overlay overrides ONLY src1 -> 10 (leaving src2 inherited from base).
+  ov = SKStore.Context::createOverlay(base.clone());
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[SKStore.IntFile(10)])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 12);
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+
+  // Base updates sibling source src2 -> 20: advanceBase MUST NOT treat key 1
+  // as masked just because src1 has a local override!
+  base
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      base,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src2, src2, Array[SKStore.IntFile(20)])),
+      ].iterator(),
+    );
+  base.update();
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 30);
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+
+  // Overlay adds a 3rd source src3 -> 30 (totalSize == 3), then
+  // clearOverlayOverride restores base's 2 sources (totalSize == 2, not 3!).
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src3, src3, Array[SKStore.IntFile(30)])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 3);
+  ov.unsafeGetEagerDir(inDir).clearOverlayOverride(ov, k);
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 21);
+
+  // Overlay tombstones BOTH base sources (totalSize == 0), then
+  // clearOverlayOverride restores totalSize == 2 (not 1!).
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[])),
+        (rk, (src2, src2, Array[])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 0);
+  ov.unsafeGetEagerDir(inDir).clearOverlayOverride(ov, k);
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 21)
+}
+
 module end;

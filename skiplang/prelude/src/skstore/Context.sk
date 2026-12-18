@@ -4704,17 +4704,35 @@ mutable class Context private {
         newBaseDir = newBase.unsafeGetEagerDir(dirName);
         baseChanges = eagerDeltas.maybeGet(dirName).default(SortedSet[]);
         oldTotalSize = ed.getTotalSize();
+        swappedDir = ed.withOverlayBase(newBaseDir);
         unmaskedChanges = SortedSet<Key>[];
         for (k in baseChanges) {
-          isMaskedInput = ed.input && ed.data.maybeGetValues(k).isSome();
-          if (!isMaskedInput) {
+          unmasked = if (!ed.input || ed.data.maybeGet(k).isNone()) {
+            true
+          } else {
+            // Multi-source input key with local override(s): compare effective
+            // (source, files) rows before vs after base swap so unmasked
+            // sibling sources still propagate.
+            itOld = ed.unsafeGetDataIterWithoutTombs(k);
+            itNew = swappedDir.unsafeGetDataIterWithoutTombs(k);
+            loop {
+              (itOld.next(), itNew.next()) match {
+              | (None(), None()) -> break false
+              | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+                if (s1 != s2 || !equalFileArrays(a1, a2)) break true
+              | _ -> break true
+              }
+            }
+          };
+          if (unmasked) {
             !unmaskedChanges = unmaskedChanges.set(k)
           }
         };
         propTick = max(this.tick, newBaseTick.next());
-        nextDir = ed
-          .withOverlayBase(newBaseDir)
-          .recordOverlayPropagatedKeys(propTick, unmaskedChanges);
+        nextDir = swappedDir.recordOverlayPropagatedKeys(
+          propTick,
+          unmaskedChanges,
+        );
         this.setDir(nextDir);
         if (
           !unmaskedChanges.isEmpty() ||
