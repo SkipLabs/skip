@@ -371,6 +371,8 @@ int check_wasm_segments_and_dedup(void) {
     sk_pfree_size(m2, SK32_SEG_SIZE);
     sk_free_size(m3, SK32_SEG_SIZE);
     if (sk32_free_seg_count != 2 || sk32_quarantine_p_segs == NULL) return 33;
+    // Non-persistent coalescing must NOT touch quarantined persistent segments.
+    if (sk32_coalesce_free_segs_for(0, 256 * 1024) != NULL) return 37;
     unsigned char* saved_end = heap_end;
     heap_end = bump_pointer;
     void* p_merged = sk_palloc(256 * 1024);
@@ -385,6 +387,60 @@ int check_wasm_segments_and_dedup(void) {
     }
     for (size_t i = 0; i < drain_n; i++) {
       sk_free_size(drain_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  // Test 7: Same-extent cross-slot reuse at OOM (70 KiB slot 128 -> 128 KiB
+  // slot 135 both have 128 KiB backing extents) for both sk_malloc and
+  // sk_palloc, without splitting any larger block or throwing OOM.
+  {
+    void* seg_held[64];
+    size_t seg_n = 0;
+    while (sk32_free_segs != NULL && seg_n < 64) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    void* lg_held[64];
+    size_t lg_sz[64];
+    size_t lg_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+
+    // Non-persistent: free 70 KiB (slot 128, ext=128 KiB), allocate 128 KiB
+    // (slot 135, ext=128 KiB) with bump_pointer at heap_end.
+    void* p70 = sk_malloc(70 * 1024);
+    sk_free_size(p70, 70 * 1024);
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* p128 = sk_malloc(128 * 1024);
+    heap_end = saved_end;
+    if (p128 != p70) return 38;
+
+    // Persistent (quarantined via active GC OOM hook): same-extent reuse from
+    // sk32_p_large_free[128] for a 128 KiB sk_palloc at OOM (keep p128 live so
+    // sk32_large_free[135] stays empty).
+    sk_memory_set_gc_oom_hook(dummy_gc_oom_hook);
+    void* q70 = sk_palloc(70 * 1024);
+    sk_pfree_size(q70, 70 * 1024);
+    saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* q128 = sk_palloc(128 * 1024);
+    heap_end = saved_end;
+    if (q128 != q70) return 39;
+    sk_pfree_size(q128, 128 * 1024);
+    sk_free_size(p128, 128 * 1024);
+    sk_memory_release_persistent_quarantine();
+    sk_memory_set_gc_oom_hook(NULL);
+
+    for (size_t i = 0; i < lg_n; i++) {
+      sk_free_size(lg_held[i], lg_sz[i]);
+    }
+    for (size_t i = 0; i < seg_n; i++) {
+      sk_free_size(seg_held[i], SK32_SEG_SIZE);
     }
   }
 

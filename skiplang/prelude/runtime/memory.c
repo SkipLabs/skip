@@ -322,7 +322,8 @@ void sk_memory_release_persistent_quarantine(void) {
 
 static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
                                    sk32_seg_t** rem_segs, uint32_t* rem_count) {
-  for (size_t s = (size_t)slot + 1; s < SK_ALLOC_SLOT_COUNT; s++) {
+  (void)slot;
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
     void** blk = (void**)table[s];
     if (blk == NULL) continue;
     size_t big_chunk = sk_size_of_slot((slot_t)s);
