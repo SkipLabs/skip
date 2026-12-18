@@ -740,7 +740,9 @@ describe("ToBinding", () => {
 
   describe("Context.asyncCall handle cleanup", () => {
     it("releases temporary AsyncFunction handles on ok, pending, and throwing paths", async () => {
-      const seenHandles: Handle<HandlerInfo<AsyncFunction<Json, Json>>>[] = [];
+      const seenHandles: Handle<
+        HandlerInfo<AsyncFunction<Json, Json | null>>
+      >[] = [];
       let mode: "ok" | "pending" | "throw" = "ok";
       const { toBinding, converter } = makeBinding({
         SkipRuntime_NonEmptyIterator__next: () => null,

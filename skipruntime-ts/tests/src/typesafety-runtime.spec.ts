@@ -8,6 +8,7 @@ import {
   deepFreeze,
   type AbstractEagerCollection,
   type AbstractLazyCollection,
+  type AsyncFunction,
   type Context,
   type DepSafe,
   type EagerCollection,
@@ -282,6 +283,31 @@ describe("JS runtime semantics of type-level encodings", () => {
         converter.exportJSON(7),
       );
       expect(converter.importJSON(outPtr)).toEqual([107]);
+    });
+
+    it("invokes prototype AsyncFunction.compute with `this` bound", async () => {
+      class ScaleAsync implements AsyncFunction<number, number> {
+        constructor(private readonly factor: number) {}
+
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key * this.factor);
+        }
+      }
+
+      const instance = new ScaleAsync(3);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- intentionally verifying detached method throws
+      const detached = instance.compute;
+      expect(() => detached(7)).toThrow(TypeError);
+
+      const { toBinding } = makeBinding();
+      const state = toBinding.createAsyncWriteState();
+      state.functions.set(1, instance as unknown as AsyncFunction<Json, Json>);
+      await toBinding.runPendingCalls(
+        [{ callId: "scale:7", function: 1, input: 7 }],
+        state,
+        null,
+      );
+      expect(state.results.get("scale:7")).toEqual({ ok: 21 });
     });
 
     it("invokes prototype Resource.instantiate with `this` bound", () => {

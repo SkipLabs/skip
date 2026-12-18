@@ -37,6 +37,7 @@ export const REQUIRED_INVARIANTS: readonly RequiredInvariantsEntry[] = [
       "Reducer.add",
       "Reducer.remove",
       "LazyCompute.compute",
+      "AsyncFunction.compute",
       "NamedEagerCollections",
       "InputCollections",
       "AllInputDefs",

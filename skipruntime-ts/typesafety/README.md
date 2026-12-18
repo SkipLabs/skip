@@ -26,6 +26,7 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 | `p06-collection-named-length.ts` | pass | verified | Collection legitimately named `length` accepted in `InputDefs` and `ResourceInputs` (arrays rejected via `keyof T & string`) |
 | `p07-asfollower-empty-resource-inputs.ts` | pass | verified | `asFollower` with `collections: []` on `SkipService<Record<string, never>, Record<string, never>>` |
 | `p08-external-service-and-broker.ts` | pass | verified | `SkipService.externalServices` with `PolledExternalService`, `Context.useExternalResource`, `EagerCollection.merge`, and `SkipServiceBroker` |
+| `p09-async-function.ts` | pass | verified | `AsyncFunction<K, V \| null>`, `Context.asyncCall` with `readonly DepSafe[]` params, and `DepSafeOf<V>` result |
 
 ## Negative Probes
 
@@ -61,6 +62,8 @@ Every negative probe is refused under TScert (either in Lean proof `search` or a
 | `n13-array-inputs.ts` | reject | refused (`source`) | Array-typed `InputDefs` (`inputs: [...]`) or `ResourceInputs` rejected via `keyof T & string` |
 | `n14-optional-collection.ts` | reject | refused (`source`) | Optional `?` properties in `InputDefs` or `ResourceInputs` rejected via `keyof T & string` |
 | `n15-bad-external-service.ts` | reject | refused (`search`) | Non-`ExternalService` value (`42`) in `SkipService.externalServices` |
+| `n16-async-function-non-depsafe-param.ts` | reject | refused (`search`) | Non-`DepSafe` plain object passed as constructor param to `Context.asyncCall` |
+| `n17-async-function-key-mismatch.ts` | reject | refused (`search`) | Key type mismatch (`string` into `AsyncFunction<number, number>`) in `Context.asyncCall` |
 
 ## Verified Repository Modules
 

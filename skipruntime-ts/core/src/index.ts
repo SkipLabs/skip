@@ -37,6 +37,7 @@ import {
   type NamedInputDefinitions,
   type Values,
   type DepSafe,
+  type DepSafeOf,
   type Reducer,
   type Resource,
   type SkipService,
@@ -118,7 +119,7 @@ type AsyncWriteState = {
       in the pending list; the replay loop looks them up here. Kept separately from
       `handles` because Skip frees its handle when the aborted transaction is torn down,
       while we still need the object afterwards. */
-  functions: Map<number, AsyncFunction<Json, Json>>;
+  functions: Map<number, AsyncFunction<Json, Json | null>>;
 };
 
 /* Upper bound on sequential replay rounds for one write. Non-progress (re-issuing
@@ -953,11 +954,15 @@ class ContextImpl implements Context {
 
   /* Ask Skip for the result of an async call. A "pending" outcome means the call has not
       resolved: we throw, which unwinds the user's mapper and lets the write collect it. */
-  asyncCall<K extends Json, V extends Json, Params extends DepSafe[]>(
+  asyncCall<
+    K extends Json,
+    V extends Json | null,
+    Params extends readonly DepSafe[],
+  >(
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params
-  ): V {
+  ): DepSafeOf<V> {
     // Validate write state and export key before registering the handle so
     // any failure here cannot leak a JS handle.
     this.#refs.assertInAsyncWrite();
@@ -978,7 +983,7 @@ class ContextImpl implements Context {
     }
     const outcome = skjson.importJSON(result) as
       | { status: "pending" }
-      | { status: "ok"; value: V };
+      | { status: "ok"; value: DepSafeOf<V> };
     if (outcome.status === "pending") {
       this.#refs.rememberAsyncFunction(handle, fnObj.object);
       throw new SkipAsyncCallPendingError();
@@ -2479,7 +2484,7 @@ export class ToBinding {
   private nextAsyncFunctionCtorId = 1;
 
   SkipRuntime_AsyncFunction__getInfo(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json | null>>>,
   ): Pointer<Internal.CJObject> {
     const object = this.handles.get(fn);
     const ctor = object.object.constructor;
@@ -2585,8 +2590,8 @@ export class ToBinding {
   /* Keep an async function reachable by handle id for the replay loop. Skip frees its own
     handle when the aborted transaction is torn down, so we hold a second reference. */
   rememberAsyncFunction(
-    handle: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-    fn: AsyncFunction<Json, Json>,
+    handle: Handle<HandlerInfo<AsyncFunction<Json, Json | null>>>,
+    fn: AsyncFunction<Json, Json | null>,
   ): void {
     // Handle is an opaque number; the map only needs its numeric identity.
     // asyncCall only runs inside a write attempt, so there is always a current write.
@@ -2616,7 +2621,7 @@ export class ToBinding {
     const resolved: {
       callId: string;
       input: Json;
-      fn: AsyncFunction<Json, Json>;
+      fn: AsyncFunction<Json, Json | null>;
     }[] = [];
     for (const call of pending) {
       if (seen.has(call.callId) || state.results.has(call.callId)) continue;
