@@ -4015,4 +4015,44 @@ fun testSkapiStartJobTransition(): void {
   }
 }
 
+@test
+fun testSkapiCancelJobTransition(): void {
+  b = Skapi.ServiceBuilder::create("canceljob", "1.0.0", "cancel job", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Pending -> cancelled, visible over HTTP.
+    jobId = newJob();
+    T.expectTrue(rt.cancelJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "cancelled");
+    httpResp = rt.dispatchHttp("GET", `/jobs/${jobId}`);
+    T.expectEq(httpResp.status, 200);
+    T.expectTrue(httpResp.body.contains(`"status": "cancelled"`));
+
+    // Terminal jobs are immutable across every transition helper.
+    T.expectFalse(rt.cancelJob(jobId));
+    T.expectFalse(rt.completeJob(jobId, JSON.Null()));
+    T.expectFalse(rt.failJob(jobId, Skapi.ServiceError::internal("x")));
+    T.expectFalse(rt.startJob(jobId));
+
+    // Running jobs can be cancelled.
+    jobId2 = newJob();
+    T.expectTrue(rt.startJob(jobId2));
+    T.expectTrue(rt.cancelJob(jobId2));
+    T.expectEq(rt.getJob(jobId2).fromSome().status.statusName(), "cancelled");
+
+    // Unknown job ids return false.
+    T.expectFalse(rt.cancelJob("nonexistent"))
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

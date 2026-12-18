@@ -587,12 +587,14 @@ base class JobStatus {
   | JobRunning()
   | JobDone(result: JSON.Value)
   | JobFailed(status: Int, code: String, message: String)
+  | JobCancelled()
 
   fun statusName(): String
   | JobPending() -> "pending"
   | JobRunning() -> "running"
   | JobDone _ -> "done"
   | JobFailed _ -> "failed"
+  | JobCancelled() -> "cancelled"
 }
 
 class JobRecord(
@@ -3556,9 +3558,10 @@ mutable class ServiceRuntime<Handles: frozen>(
   }
 
   // Update an async job's reactive state (e.g. from a background worker).
-  // Terminal states (`JobDone`, `JobFailed`) are immutable. Rejects non-finite
-  // JSON floats (`NaN`, `Infinity`) so persisted job results remain valid JSON,
-  // and notifies active reactive streams when a transition commits.
+  // Terminal states (`JobDone`, `JobFailed`, `JobCancelled`) are immutable.
+  // Rejects non-finite JSON floats (`NaN`, `Infinity`) so persisted job
+  // results remain valid JSON, and notifies active reactive streams when a
+  // transition commits.
   mutable fun completeJob(jobId: String, result: JSON.Value): Bool {
     validateFiniteJson(result) match {
     | Failure(err) -> throw err
@@ -3580,7 +3583,40 @@ mutable class ServiceRuntime<Handles: frozen>(
           tx.set(rh.jobs, sid, rec with {status => JobDone(result)});
           true
         | JobDone _
-        | JobFailed _ ->
+        | JobFailed _
+        | JobCancelled() ->
+          false
+        }
+      }
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
+  }
+
+  // Mark a pending or running async job as cancelled. Terminal states
+  // (`JobDone`, `JobFailed`, `JobCancelled`) are immutable. Notifies active
+  // reactive streams when the transition commits.
+  mutable fun cancelJob(jobId: String): Bool {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending()
+        | JobRunning() ->
+          tx.set(rh.jobs, sid, rec with {status => JobCancelled()});
+          true
+        | JobDone _
+        | JobFailed _
+        | JobCancelled() ->
           false
         }
       }
@@ -3612,7 +3648,8 @@ mutable class ServiceRuntime<Handles: frozen>(
           true
         | JobRunning()
         | JobDone _
-        | JobFailed _ ->
+        | JobFailed _
+        | JobCancelled() ->
           false
         }
       }
@@ -3644,7 +3681,8 @@ mutable class ServiceRuntime<Handles: frozen>(
           );
           true
         | JobDone _
-        | JobFailed _ ->
+        | JobFailed _
+        | JobCancelled() ->
           false
         }
       }
