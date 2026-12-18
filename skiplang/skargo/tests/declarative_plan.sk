@@ -1095,4 +1095,78 @@ type = ["sklib", "cdylib"]
   }
 }
 
+@test
+fun test_skcopt_one_shot_works_for_build_and_check(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_skcopt_oneshot_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "oneshotapp"
+version = "0.1.0"
+
+[[bin]]
+name = "oneshotapp"
+main = "OneShotApp.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module OneShotApp;\nfun main(): void { print_string(\"oneshot-ok\") }\nmodule end;\n",
+  );
+
+  try {
+    p_check = System.popen{
+      args => Array[skargo, "check", "--skcopt=--one-shot"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_check.success(),
+      `skargo check --skcopt=--one-shot failed:\n${p_check.stdout}\n${
+        p_check.stderr
+      }`,
+    );
+    T.expectFalse(
+      FileSystem.exists(Path.join(pkg_dir, "target/state.db")),
+      "skargo check --skcopt=--one-shot must not create target/state.db",
+    );
+
+    p_build = System.popen{
+      args => Array[skargo, "build", "--skcopt=--one-shot"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `skargo build --skcopt=--one-shot failed:\n${p_build.stdout}\n${
+        p_build.stderr
+      }`,
+    );
+    T.expectFalse(
+      FileSystem.exists(Path.join(pkg_dir, "target/state.db")),
+      "skargo build --skcopt=--one-shot must not create target/state.db",
+    );
+
+    p_run = System.popen{
+      args => Array[Path.join(pkg_dir, "target/host/dev/oneshotapp")],
+      env => Map["SKARGO_BIN" => "oneshotapp"],
+    }.fromSuccess();
+    T.expectTrue(p_run.success(), p_run.stderr);
+    T.expectEq(p_run.stdout.trim(), "oneshot-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;

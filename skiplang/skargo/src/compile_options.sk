@@ -81,16 +81,23 @@ fun build_config{
   one_shot: Bool = false,
   no_link: Bool = false,
 }: BuildConfig {
+  has_skcopt_one_shot = skc_extra_options.any(o -> o == "--one-shot");
+  effective_one_shot = one_shot || has_skcopt_one_shot;
+  filtered_skc_extra_options = if (has_skcopt_one_shot) {
+    skc_extra_options.filter(o -> o != "--one-shot")
+  } else {
+    skc_extra_options
+  };
   BuildConfig{
     requested_arch => target_opt.map(t -> TargetTriple::fromString(t)),
     requested_profile => resolve_profile(profile_opt, release).default(
       kDefaultProfile,
     ),
     export_dir => None(),
-    skc_extra_options,
+    skc_extra_options => filtered_skc_extra_options,
     mcpu,
     mcpu_explicit,
-    one_shot,
+    one_shot => effective_one_shot,
     no_link,
   };
 }
