@@ -658,12 +658,14 @@ private fun walkYieldReturnDisjoint(
 
 fun check_const_defined(cla: N.Class_def, con: N.Const_def): void {
   if (N.constantIsAbstract(con)) {
-    SkipError.errorl(
-      List[
-        (cla.name.i0, "Missing implementation for the constant " + con.name.i1),
-        (con.name.i0, "Defined here"),
-      ],
-    )
+    msg = cla.kind match {
+    | A.KBase() ->
+      "Missing implementation for the @base_required constant " + con.name.i1
+    | A.KClass()
+    | A.KTrait() ->
+      "Missing implementation for the constant " + con.name.i1
+    };
+    SkipError.errorl(List[(cla.name.i0, msg), (con.name.i0, "Defined here")])
   }
 }
 
@@ -982,7 +984,12 @@ fun check_class_rules(
     for (t in cla.types) check_type_defined(cla, t)
   | A.KBase() ->
     for (m in cla.methods) check_method_private_abstract(m);
-    for (c in cla.consts) check_const_private_abstract(c)
+    for (c in cla.consts) {
+      check_const_private_abstract(c);
+      if (hasBaseRequiredAnnotation(c.annotations, c.name.i0)) {
+        check_const_defined(cla, c)
+      }
+    }
   | A.KTrait() -> void
   }
 }
@@ -1668,6 +1675,7 @@ fun check_type_alias(
   ta: A.Type_alias_def,
 ): void {
   A.checkAnnotationNames(ta.annotations, ta.name.i0);
+  rejectBaseRequiredAnnotation(ta.annotations, ta.name.i0);
   env = make_env();
   acc = mutable ClassAcc{};
   env1 = ta.tparams.foldl(type_alias_parameter, env);
@@ -1726,6 +1734,10 @@ fun const_def_with_acc(
   env: Env,
   cst: A.Const_def,
 ): N.Const_def {
+  A.checkAnnotationNames(cst.annotations, cst.name.i0);
+  if (env.sk_this.isNone()) {
+    rejectBaseRequiredAnnotation(cst.annotations, cst.name.i0)
+  };
   !env.in_deferred = cst.deferred_.isSome();
   (from_, source, (localsErrors, value)) = const_val(
     context,
@@ -1808,6 +1820,8 @@ fun cla_type_def(
   env: Env,
   td: A.Type_def<A.Cla_tyd>,
 ): N.Type_def {
+  A.checkAnnotationNames(td.annotations, td.name.i0);
+  rejectBaseRequiredAnnotation(td.annotations, td.name.i0);
   type_param_with_acc = (env, tparam) ->
     type_parameter(context, acc, env, tparam);
   (env1, tparams) = td.tparams.mapAcc(type_param_with_acc, env);
@@ -2458,6 +2472,7 @@ fun class_def(
   sk_this = cd;
   (_class_position, class_name) = name;
   A.checkAnnotationNames(cd.annotations, cd.name.i0);
+  rejectBaseRequiredAnnotation(cd.annotations, cd.name.i0);
   context_name = "<class>" + class_name + ":";
   this1 = Some(sk_this);
   inst1 = cd.kind match {
@@ -2690,6 +2705,10 @@ fun make_const_fields(
       };
       field_type = N.Field_type{
         abstract,
+        base_required => hasBaseRequiredAnnotation(
+          cst.annotations,
+          cst.name.i0,
+        ),
         deferred_ => cst.deferred_,
         visibility => cst.visibility,
         eltk => N.EConst(),
@@ -2730,6 +2749,7 @@ fun param_field(par: N.Parameter): N.Field_type {
     source => par.source.fromSome(),
     deferred_ => par.deferred_,
     abstract => None(),
+    base_required => false,
   }
 }
 
@@ -2780,6 +2800,10 @@ fun make_method_fields(
       };
       field_type = N.Field_type{
         abstract,
+        base_required => hasBaseRequiredAnnotation(
+          met.annotations,
+          met.name.i0,
+        ),
         deferred_ => met.deferred_,
         visibility => met.visibility,
         eltk => N.EMethod(),
@@ -2854,6 +2878,7 @@ fun make_type_fields(
         source => tyd.source,
         deferred_ => None(),
         abstract => None(),
+        base_required => false,
       };
       fields.add(tyd.name, field_type)
     },
@@ -3362,6 +3387,7 @@ fun fun_def(
   };
   fd.checkNativeDecl();
   fd.checkAnnotations();
+  rejectBaseRequiredAnnotation(fd.annotations, fd.name.i0);
   if (annotationsContain(fd.annotations, "@always_inline", fd.name.i0)) {
     if (annotationsContain(fd.annotations, "@no_inline", fd.name.i0)) {
       SkipError.error(
@@ -3553,6 +3579,7 @@ fun parameter_(
   env: Env,
   par: A.Parameter,
 ): N.Parameter {
+  rejectBaseRequiredAnnotation(par.annotations, par.name.i0);
   deferred_ = cdo match {
   | None() -> None()
   | Some(cd) ->

@@ -1940,10 +1940,13 @@ fun inherit_consts(
     (consts, name, pconst) -> {
       consts.maybeGet(name) match {
       | Some(cconst) ->
+        needsBaseRequired =
+          cconst.annotations.contains("@base_required") ||
+          pconst.annotations.contains("@base_required");
         add_const_l = (exp, consts1) -> {
           add_const(exp, parent_name, pconst, consts1)
         };
-        resolve_conflict(
+        res = resolve_conflict(
           "constant",
           cd.name,
           const_data(cconst),
@@ -1951,7 +1954,25 @@ fun inherit_consts(
           const_data(pconst),
           add_const_l,
           consts,
-        )
+        );
+        if (needsBaseRequired) {
+          resolved = res[name];
+          if (
+            bnone_body(resolved.value) &&
+            !resolved.annotations.contains("@base_required")
+          ) {
+            res.replace(
+              name.i1,
+              (resolved : A.Const_def) with {
+                annotations => resolved.annotations.add("@base_required"),
+              },
+            )
+          } else {
+            res
+          }
+        } else {
+          res
+        }
       | None() ->
         type = type(subst, pconst.type);
         value = inherited_body(parent_name, pconst.value);
@@ -1980,7 +2001,38 @@ fun add_const(
 }
 
 fun verify_consts(cd: A.Class_def, consts: UMap<A.Const_def>): void {
-  for (sk_const in consts) verify_dat("constant", cd, const_data(sk_const))
+  for (sk_const in consts) {
+    verify_dat("constant", cd, const_data(sk_const));
+    verify_const_base_required(cd, sk_const)
+  }
+}
+
+fun verify_const_base_required(cd: A.Class_def, con: A.Const_def): void {
+  if (!hasBaseRequiredAnnotation(con.annotations, con.name.i0)) return void;
+  if (!(cd.kind is A.KTrait())) {
+    SkipError.error(
+      con.name.i0,
+      "@base_required is only valid on abstract static members in a trait",
+    )
+  };
+  if (!bnone_body(con.value) || con.native_.isSome()) {
+    SkipError.error(
+      con.name.i0,
+      "@base_required is only valid on abstract static members",
+    )
+  };
+  if (con.deferred_.isSome()) {
+    SkipError.error(
+      con.name.i0,
+      "@base_required cannot be combined with 'deferred'",
+    )
+  };
+  if (con.visibility.i1 is A.VPrivate()) {
+    SkipError.error(
+      con.name.i0,
+      "@base_required cannot be combined with 'private'",
+    )
+  }
 }
 
 /*****************************************************************************/
@@ -2112,13 +2164,16 @@ fun inherit_methods(
         met1 = parent_method with {body, deferred_, whenparams};
         inherit_method(context, self, parent_name, met1, methods)
       | Some(child_method) ->
+        needsBaseRequired =
+          child_method.annotations.contains("@base_required") ||
+          parent_method.annotations.contains("@base_required");
         add_method_wrap = (exp, methods1) -> {
           deferred_ = child_method.deferred_;
           whenparams = parent_method.whenparams.concat(conditions);
           parent_method1 = parent_method with {deferred_, whenparams};
           add_method(context, exp, self, parent_name, parent_method1, methods1)
         };
-        resolve_conflict(
+        res = resolve_conflict(
           "method",
           self.name,
           method_data(child_method),
@@ -2126,7 +2181,25 @@ fun inherit_methods(
           method_data(parent_method),
           add_method_wrap,
           methods,
-        )
+        );
+        if (needsBaseRequired) {
+          resolved = res[name];
+          if (
+            bnone_body(resolved.body) &&
+            !resolved.annotations.contains("@base_required")
+          ) {
+            res.replace(
+              name.i1,
+              resolved with {
+                annotations => resolved.annotations.add("@base_required"),
+              },
+            )
+          } else {
+            res
+          }
+        } else {
+          res
+        }
       }
     },
     self.methods,
@@ -2134,7 +2207,50 @@ fun inherit_methods(
 }
 
 fun verify_methods(cd: A.Class_def, consts: UMap<A.Method_def>): void {
-  for (met in consts) verify_dat("method", cd, method_data(met))
+  for (met in consts) {
+    verify_dat("method", cd, method_data(met));
+    verify_method_base_required(cd, met)
+  }
+}
+
+fun verify_method_base_required(cd: A.Class_def, met: A.Method_def): void {
+  if (!hasBaseRequiredAnnotation(met.annotations, met.name.i0)) return void;
+  if (!(cd.kind is A.KTrait())) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required is only valid on abstract static members in a trait",
+    )
+  };
+  if (met.static_.isNone()) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required requires the method to be 'static'",
+    )
+  };
+  if (!bnone_body(met.body) || met.isNativeKind()) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required is only valid on abstract static members",
+    )
+  };
+  if (met.deferred_.isSome()) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required cannot be combined with 'deferred'",
+    )
+  };
+  if (met.macro_.isSome()) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required cannot be combined with 'macro'",
+    )
+  };
+  if (met.visibility.i1 is A.VPrivate()) {
+    SkipError.error(
+      met.name.i0,
+      "@base_required cannot be combined with 'private'",
+    )
+  }
 }
 
 /*****************************************************************************/

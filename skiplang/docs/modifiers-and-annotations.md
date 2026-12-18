@@ -368,6 +368,48 @@ functions, the naming pass rejects the directly contradictory cases
 (`@always_inline` combined with `@no_inline` or `@gc`, or on a bodyless `native`
 function); on methods, `@no_inline` or `@gc` still defeat it in the inliner.
 
+### Trait static completeness
+
+**`@base_required`** marks an abstract `static` method or abstract `const`
+declared in a `trait` as required on every `base class` (not only concrete
+`class`es) that `uses` the trait. Because every `C` implementing the trait is
+guaranteed to provide a concrete implementation on `C` itself, callers may
+invoke the member on `Class<C>` and `Base<C>` tokens (as well as `static::`
+from non-`deferred` trait static methods) without needing a dummy
+`static overridable` body.
+
+```skip
+trait Factory<+T> {
+  @base_required
+  static fun make(value: T): inst;
+}
+
+fun build<T, C: Factory<T>>(cls: Class<C>, value: T): C {
+  cls::make(value)
+}
+
+base class Boxed<+T> uses Factory<T> {
+  children =
+  | Empty()
+  | Full(T)
+
+  static fun make(value: T): Boxed<T> {
+    Full(value)
+  }
+}
+```
+
+**Constraints and inheritance rules:**
+
+- Only valid on an abstract, non-`deferred`, non-`private` `static fun` or
+  `const` declared in a `trait`, and takes no parameters.
+- Propagates across inheritance: redeclaring the member abstract in a sub-trait
+  or `base class`, or combining multiple traits in any order, preserves the
+  requirement until a concrete implementation is provided.
+- Plain abstract `static` trait members (without `@base_required`) keep their
+  default rules: `base class`es may leave them abstract, and callers must pass
+  a `Concrete<C>` token.
+
 ### Native declarations
 
 | Annotation | Effect |

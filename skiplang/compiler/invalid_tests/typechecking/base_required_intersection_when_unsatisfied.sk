@@ -1,0 +1,23 @@
+trait PlainT<T> {
+  static fun f(): Int;
+}
+
+trait BaseReqT<T> {
+  @base_required
+  static fun f[T: Show](): Int;
+}
+
+class NotShow()
+
+base class B uses PlainT<NotShow>, BaseReqT<NotShow> {
+  children =
+  | A()
+}
+
+fun call<C: PlainT<NotShow> & BaseReqT<NotShow>>(cls: Class<C>): Int {
+  cls::f()
+}
+
+fun main(): void {
+  print_string(call(B).toString())
+}
