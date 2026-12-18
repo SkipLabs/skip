@@ -146,6 +146,10 @@ class ClassLayout(
   // subclasses are exclusively non-overflowing @tagged_int classes (no heap
   // subclasses and no overflow fallback possible).
   allTaggedNoOverflow: Bool = false,
+  // Live concrete @tagged_int("bits") subclasses with runtime range checks on
+  // 32-bit targets (where tagged pointers are disabled and `taggedSubclasses`
+  // is empty), so `IR.With` on the base class still enforces width bounds.
+  rangeCheckSubclasses: Array<TaggedIntSubclass> = Array[],
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -768,6 +772,7 @@ fun layoutOf(
   taggedInt: ?TaggedIntInfo = None(),
   taggedSubclasses: Array<TaggedIntSubclass> = Array[],
   allTaggedNoOverflow: Bool = false,
+  rangeCheckSubclasses: Array<TaggedIntSubclass> = Array[],
 ): ClassLayout {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   name = gclass.name.id;
@@ -893,6 +898,7 @@ fun layoutOf(
     taggedInt,
     taggedSubclasses,
     allTaggedNoOverflow,
+    rangeCheckSubclasses,
   )
 }
 
@@ -927,7 +933,7 @@ fun computeLayout(
   } else {
     None()
   };
-  taggedSubclasses = if (ptrSize == 8 && !live.concrete) {
+  liveTaggedSubs = if (!live.concrete) {
     liveTaggedPerBase
       .getArray(context, SKStore.SID(live.typ.generic.nameStr()))
       .filter(c -> ReactiveTypes.isSubtype(context, converter, c.typ, live.typ))
@@ -935,6 +941,12 @@ fun computeLayout(
       .sortedBy(s ~> s.info.subtag)
   } else {
     Array[]
+  };
+  taggedSubclasses = if (ptrSize == 8) liveTaggedSubs else Array[];
+  rangeCheckSubclasses = if (ptrSize == 8) {
+    Array[]
+  } else {
+    liveTaggedSubs.filter(s -> s.info.needsRangeCheck)
   };
   allTaggedNoOverflow =
     ptrSize == 8 &&
@@ -958,6 +970,7 @@ fun computeLayout(
         taggedInt,
         taggedSubclasses,
         allTaggedNoOverflow,
+        rangeCheckSubclasses,
       ),
     ),
   )

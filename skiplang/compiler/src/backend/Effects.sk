@@ -520,7 +520,10 @@ fun graph(
     ReactiveModel.dirName("effects", "rangeCheckWith"),
     (_r, writer, key, values) ~> {
       l = values.first.value;
-      if (l.taggedSubclasses.any(s -> s.info.needsRangeCheck)) {
+      if (
+        l.taggedSubclasses.any(s -> s.info.needsRangeCheck) ||
+        !l.rangeCheckSubclasses.isEmpty()
+      ) {
         writer.set(key, SKStore.IntFile(1))
       }
     },

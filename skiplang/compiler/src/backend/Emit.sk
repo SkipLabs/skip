@@ -4271,6 +4271,50 @@ mutable class FunEmitter(
     | None() if (!l.taggedSubclasses.isEmpty()) ->
       this.emitTaggedBaseWith(r, ty, obj, l, fields, landing)
     | None() ->
+      if (!l.rangeCheckSubclasses.isEmpty()) {
+        subs = l.rangeCheckSubclasses;
+        fields
+          .find(p -> p.i0 == subs[0].info.fieldPath)
+          .each(p -> {
+            newVal = p.i1;
+            vObj = this.v(obj);
+            vtp = this.fresh();
+            this.line(
+              `${vtp} = getelementptr inbounds i8, ptr ${vObj}, i64 ${-this.objHeaderSize()}`,
+            );
+            vt = this.fresh();
+            this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
+            hp = this.fresh();
+            this.line(
+              `${hp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableHashOffset()}`,
+            );
+            classHash = this.fresh();
+            this.line(`${classHash} = load i64, ptr ${hp}, align 8`);
+            cloneLbl = this.freshLabel("ti_rc_clone");
+            subLbls = subs.map(_ -> this.freshLabel("ti_rc_sub"));
+            hashArms = subs.mapWithIndex((i, sub) ->
+              `i64 ${T.fnv(sub.genericName)}, label %${subLbls[i]}`
+            );
+            this.line(
+              `switch i64 ${classHash}, label %${cloneLbl} [ ${hashArms.join(
+                " ",
+              )} ]`,
+            );
+            for ((i, sub) in subs.items()) {
+              this.label(subLbls[i]);
+              _ = this.emitIntRangeCheck(
+                newVal,
+                sub.info.valueBits,
+                sub.info.isUnsigned,
+                sub.genericName,
+                subLbls[i],
+                landing,
+              );
+              this.line(`br label %${cloneLbl}`)
+            };
+            this.label(cloneLbl)
+          })
+      };
       copy = this.define(r, ty);
       this.line(
         `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
@@ -6325,6 +6369,14 @@ fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
   };
   if (l.allTaggedNoOverflow) {
     layoutParts.push("allTaggedNoOverflow")
+  };
+  for (sub in l.rangeCheckSubclasses) {
+    ti = sub.info;
+    layoutParts.push(
+      `rcSub:${normalizeClosureTypeName(sub.cls.value)}:${ti.fieldPath}:${
+        ti.fieldBits
+      }:${ti.valueBits}:${ti.isUnsigned}`,
+    )
   };
   T.fnv(layoutParts.collect(Array).join("|"))
 }
