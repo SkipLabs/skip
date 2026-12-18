@@ -1202,4 +1202,101 @@ fun testWave9AbiDispatchJsonRpcAndProtoSpec(): void {
   }
 }
 
+@test
+fun testWave9HttpRpcEndpoint(): void {
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    // 1. POST /rpc with a single JSON-RPC request returns 200 + JSON body.
+    resp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `{"jsonrpc":"2.0","method":"createItem","params":{"key":"http","value":99},"id":1}`,
+      "application/json",
+    );
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "application/json");
+    body = JSON.decode(resp.body).expectObject();
+    T.expectEq(body["result"].expectObject()["stored"].expectInt(), 99);
+
+    // 2. GET /rpc returns 405 with Allow: POST.
+    getResp = rt.dispatchHttp("GET", "/rpc", Map[], "", "application/json");
+    T.expectEq(getResp.status, 405);
+    T.expectEq(getResp.headers.maybeGet("Allow").default(""), "POST");
+
+    // 3. POST /rpc with wrong Content-Type returns 415.
+    ctResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `{"jsonrpc":"2.0","method":"getItem","params":{"key":"http"},"id":2}`,
+      "text/plain",
+    );
+    T.expectEq(ctResp.status, 415);
+
+    // 4. POST /rpc with all-notification batch returns 204 No Content.
+    notifResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `[{"jsonrpc":"2.0","method":"createItem","params":{"key":"n1","value":1}},{"jsonrpc":"2.0","method":"createItem","params":{"key":"n2","value":2}}]`,
+      "application/json",
+    );
+    T.expectEq(notifResp.status, 204);
+    T.expectEq(notifResp.body, "");
+
+    // 5. POST /rpc with a batch returns 200 + JSON array.
+    batchResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"http"},"id":3},{"jsonrpc":"2.0","method":"getItem","params":{"key":"n1"},"id":4}]`,
+      "application/json",
+    );
+    T.expectEq(batchResp.status, 200);
+    batchArr = JSON.decode(batchResp.body).expectArray();
+    T.expectEq(batchArr.value.size(), 2);
+
+    // 6. POST /rpc with parse error returns 200 + JSON-RPC error object.
+    parseResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      "{not-json",
+      "application/json",
+    );
+    T.expectEq(parseResp.status, 200);
+    parseBody = JSON.decode(parseResp.body).expectObject();
+    T.expectEq(parseBody["error"].expectObject()["code"].expectInt(), -32700);
+
+    // 7. /rpc route is reserved: user operations cannot claim it.
+    bReserved = Skapi.ServiceBuilder::create("rpc-reserved", "1.0.0", "r", _ ~>
+      0
+    );
+    _ = bReserved.query("myOp", "op", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){httpPath => Some("/rpc")};
+    reservedFailed = false;
+    try {
+      _ = bReserved.build()
+    } catch {
+    | _ -> !reservedFailed = true
+    };
+    T.expectTrue(
+      reservedFailed,
+      "expected /rpc route collision to be rejected",
+    );
+
+    // 8. OpenAPI spec includes the /rpc endpoint.
+    openapi = JSON.decode(svc.openApiJson()).expectObject();
+    paths = openapi["paths"].expectObject();
+    T.expectTrue(paths.value.containsKey("/rpc"));
+    rpcOp = paths.value["/rpc"].expectObject().value["post"].expectObject();
+    T.expectEq(rpcOp["operationId"].expectString(), "jsonRpc");
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

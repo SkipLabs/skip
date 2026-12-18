@@ -2151,6 +2151,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
       isReserved =
         normPath == "/health" ||
         normPath == "/openapi.json" ||
+        normPath == "/rpc" ||
         (normArr.size() == 3 && normArr[1] == "jobs");
       routeKey = `${op.httpMethod} ${normPath}`;
       invariant(
@@ -2504,6 +2505,47 @@ class ReactiveService<Handles: frozen>(
       )
     };
     addMethod("/jobs/{id}", "GET", JSON.Object(jobOpFields.chill()));
+
+    // Built-in POST /rpc JSON-RPC 2.0 endpoint.
+    addMethod(
+      "/rpc",
+      "POST",
+      JSON.Object(
+        Map[
+          "operationId" => JSON.String("jsonRpc"),
+          "summary" => JSON.String("JSON-RPC 2.0 dispatcher"),
+          "requestBody" => JSON.Object(
+            Map[
+              "required" => JSON.Bool(true),
+              "content" => JSON.Object(
+                Map[
+                  "application/json" => JSON.Object(
+                    Map["schema" => JSON.Object(Map[])],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          "responses" => JSON.Object(
+            Map[
+              "200" => JSON.Object(
+                Map["description" => JSON.String("JSON-RPC response")],
+              ),
+              "204" => JSON.Object(
+                Map[
+                  "description" => JSON.String(
+                    "No Content (all-notification batch)",
+                  ),
+                ],
+              ),
+              "415" => JSON.Object(
+                Map["description" => JSON.String("Unsupported Media Type")],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
 
     for (op in this.operations) {
       statusStr = op.defaultStatus.toString();
@@ -3828,6 +3870,27 @@ mutable class ServiceRuntime<Handles: frozen>(
         )
       };
       return HttpResponse(200, "application/json", this.service.openApiJson())
+    };
+    if (rawPath == "/rpc") {
+      if (meth != "POST") {
+        return static::errorHttpResponse(
+          ServiceError::methodNotAllowed("Use POST for /rpc"),
+          Map["Allow" => "POST"],
+        )
+      };
+      if (!static::isJsonContentType(effectiveCt)) {
+        return static::errorHttpResponse(
+          ServiceError::unsupportedMediaType(
+            `Expected Content-Type application/json, got '${effectiveCt}'`,
+          ),
+        )
+      };
+      rpcResult = this.dispatchJsonRpc(bodyJson, normHeaders);
+      if (rpcResult.isEmpty()) {
+        // All-notification batch: no response body.
+        return HttpResponse(204, "", "", Map[])
+      };
+      return HttpResponse(200, "application/json", rpcResult)
     };
     if (rawPath.startsWith("/jobs/")) {
       rawJobSeg = rawPath.stripPrefix("/jobs/");
