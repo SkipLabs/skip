@@ -496,4 +496,95 @@ fun testWave9RpcLimitsAndStrictParams(): void {
   }
 }
 
+@test
+fun testWave9JsonRpcIdAndReservedMethods(): void {
+  // 1. Non-finite float ids (`1e9999`, `-1e9999`) must fail with -32600,
+  //    echo id=null, emit valid JSON, and NOT execute the mutation.
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    for (badFloatId in Array["1e9999", "-1e9999"]) {
+      raw = rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"inf_id","value":7},"id":${badFloatId}}`,
+      );
+      resp = JSON.decode(raw).expectObject();
+      T.expectEq(resp["error"].expectObject()["code"].expectInt(), -32600);
+      T.expectTrue(resp["id"] is JSON.Null())
+    };
+    notStored = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"inf_id"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(notStored["error"].expectObject()["code"].expectInt(), -32004);
+
+    // 2. Explicit `"id": null` is a request (NOT a notification) and must reply.
+    nullIdResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"null_id","value":9},"id":null}`,
+      ),
+    ).expectObject();
+    T.expectTrue(nullIdResp["id"] is JSON.Null());
+    T.expectEq(nullIdResp["result"].expectObject()["stored"].expectInt(), 9);
+
+    // 3. Mutation failure in JSON-RPC rolls back partial SKStore writes atomically.
+    rbResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"rolled_back","value":42,"failAfterWrite":true},"id":"rb-1"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rbResp["error"].expectObject()["code"].expectInt(), -32009);
+    rbCheck = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"rolled_back"},"id":"rb-2"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rbCheck["error"].expectObject()["code"].expectInt(), -32004)
+  } finally {
+    rt.close()
+  };
+
+  // 4. JSON-RPC 2.0 §4.1 reserved `rpc.*` method prefix rejected with -32601
+  //    even when registered as an operation name, and never executed on notification.
+  b = Skapi.ServiceBuilder::create("rpc-res", "1.0.0", "reserved", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/rpcres/hits/"),
+    )
+  );
+  _ = b
+    .mutation("rpc.internal", "reserved name", Array[], (tx, h, _) ~> {
+      tx.set(h, SKStore.SID("hit"), SKStore.IntFile(1));
+      Success(JSON.Bool(true))
+    })
+    .query("hits", "count hits", Array[], (ctx, h, _) ~> {
+      Success(
+        JSON.IntNumber(
+          h
+            .unsafeMaybeGet(ctx, SKStore.SID("hit"))
+            .map(v -> v.value)
+            .default(0),
+        ),
+      )
+    });
+  rt2 = b.build().open{};
+  try {
+    res = JSON.decode(
+      rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"rpc.internal","id":1}`),
+    ).expectObject();
+    T.expectEq(res["error"].expectObject()["code"].expectInt(), -32601);
+
+    notifRes = rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"rpc.internal"}`);
+    T.expectEq(notifRes, "");
+
+    hits = JSON.decode(
+      rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"hits","id":2}`),
+    ).expectObject();
+    T.expectEq(hits["result"].expectInt(), 0)
+  } finally {
+    rt2.close()
+  }
+}
+
 module end;

@@ -106,9 +106,9 @@ private fun isValidJsonRpcId(v: JSON.Value): Bool {
   v match {
   | JSON.Null()
   | JSON.String _
-  | JSON.IntNumber _
-  | JSON.FloatNumber _ ->
+  | JSON.IntNumber _ ->
     true
+  | JSON.FloatNumber(f) -> !f.isNaN() && f != Float::inf && f != -Float::inf
   | _ -> false
   }
 }
@@ -404,6 +404,12 @@ extension mutable class ServiceRuntime {
       | _ ->
         return Some(
           jsonRpcErrorObj(idVal, -32600, "Invalid Request: missing method"),
+        )
+      };
+      if (methodName.startsWith("rpc.")) {
+        if (!hasId) return None();
+        return Some(
+          jsonRpcErrorObj(idVal, -32601, `Method not found: '${methodName}'`),
         )
       };
       op = this.service.byName.maybeGet(methodName) match {
