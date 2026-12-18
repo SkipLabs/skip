@@ -190,20 +190,24 @@ working identically on `mistralai/skip`, `mistralai/skjs`, and any repo wrapping
 `bin/merge-bot.sh`):
 
 ```bash
-bin/merge-bot.sh dependabot                     # scan: print NEW / RETRY / OTHER queues
+bin/merge-bot.sh dependabot                     # scan: print NEW / RETRY / OTHER queues + ALERTS
 bin/merge-bot.sh dependabot new|retry [--json]  # one queue
+bin/merge-bot.sh dependabot alerts [--json]     # list open Dependabot alerts grouped by manifest
+bin/merge-bot.sh dependabot fix-alerts [--manifest P] [--limit N] [--force]
+                                                # open security-bump PRs for uncovered alerts
 bin/merge-bot.sh dependabot triage [--json] [N...] # triage PRs (default: all NEW)
 bin/merge-bot.sh dependabot review N [file]     # run LLM review (or post file.md)
 bin/merge-bot.sh dependabot auto-merge N        # arm auto-merge (respecting branch ruleset)
 bin/merge-bot.sh dependabot nudge N             # @dependabot rebase a reviewed BEHIND PR
 bin/merge-bot.sh dependabot locks [--fix]       # verify/fix package-lock.json hygiene
-bin/merge-bot.sh dependabot run                 # headless full watch (Job A + Job B)
+bin/merge-bot.sh dependabot run                 # headless full watch (Job A + Job B + Job C)
 ```
 
 - **Daemon schedule:** `bin/merge-bot.sh run` automatically runs a Dependabot
   watch pass every `MERGE_BOT_DEPENDABOT_INTERVAL` seconds (default `1800`s =
-  30m; `0` disables). In the TUI, press `D` to inspect open Dependabot PRs,
-  trigger a review, or nudge `@dependabot rebase`.
+  30m; `0` disables). In the TUI, press `D` to inspect open Dependabot PRs and
+  security alerts, trigger a review (`Enter`), nudge (`n`), or open a fix PR for
+  the highest-severity uncovered manifest (`f`).
 - **Job A — NEW unreviewed Dependabot PRs** (open PRs from `app/dependabot`
   without a comment containing `AI-generated review by Mistral Vibe`):
   1. Triage (`bin/merge-bot.sh dependabot triage [N...] --json`): bumped
@@ -228,6 +232,20 @@ bin/merge-bot.sh dependabot run                 # headless full watch (Job A + J
   `bin/merge-bot.sh dependabot nudge N` (deduped locally and via an HTML marker
   comment on GitHub). Never hand-rebase, force-push, or use `update-branch` on
   Dependabot branches.
+- **Job C — Uncovered Dependabot security alerts** (enabled by default;
+  `MERGE_BOT_DEPENDABOT_FIX_ALERTS=0` disables; capped at
+  `MERGE_BOT_DEPENDABOT_ALERT_LIMIT`, default `1` manifest per pass): Mistral's
+  org-level GitHub Security Configuration enables Dependabot alerts while
+  keeping GitHub's built-in Dependabot Security Updates PRs off org-wide. Job C
+  queries `repos/$REPO/dependabot/alerts?state=open`, excludes alerts already
+  covered by an open PR (via the `<!-- merge-bot:dependabot-alerts:<manifest> -->`
+  marker, a Dependabot PR, or a GHSA mention) or lacking a patched version,
+  groups the rest by manifest sorted by severity, and spawns
+  `references/fix-dependabot-alerts.md` in an isolated worktree to update the
+  lockfile, enforce `bin/check_lockfile.py`, push `vibe/dependabot-<slug>`,
+  open a PR, and arm auto-merge **only** on `TRIVIAL_OK` (`NEEDS_REVIEW` opens
+  the PR without auto-merge; `HOLD` records the group key so it is not retried
+  until the manifest's alert set changes).
 - **Dependabot hard rules:** never merge directly, never close PRs, never
   hand-edit Dependabot branches, and refer to alerts as `alert NNN (GHSA-...)`
   — **never `#NNN`** (which auto-links to issues/PRs).
@@ -250,4 +268,5 @@ bin/merge-bot.sh dependabot run                 # headless full watch (Job A + J
 - `references/fix-ci.md` — CI-fixer brief.
 - `references/fix-main-ci.md` — proactive broken-`main` CI-fixer brief.
 - `references/review-dependabot.md` — Dependabot security-bump review brief.
+- `references/fix-dependabot-alerts.md` — automated uncovered-alert bump brief.
 - this repo's contributor docs, "Merge bot" section (HACKING.md here).

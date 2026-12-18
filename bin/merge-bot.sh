@@ -67,8 +67,8 @@
 #                        Rebase & re-trigger CI on red-CI queued PRs (optional
 #                        single PR #; --include-unautod also retries bot-disabled)
 #   retry-ci <pr>        Retry failed Buildkite job(s) on a PR via Buildkite API
-#   dependabot [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merge <pr>|nudge <pr>|locks [--fix]|run]
-#                        Integrated Dependabot security-PR watch and lockfile hygiene
+#   dependabot [scan|new|retry|alerts|fix-alerts [--manifest P] [--limit N]|triage [pr...]|review <pr> [file]|auto-merge <pr>|nudge <pr>|locks [--fix]|run]
+#                        Integrated Dependabot security-PR/alert watch and lockfile hygiene
 #   pause | resume       Gracefully pause/resume the running daemon
 #   mark-main-broken [--fix-pr N] [--scope SCOPE] <reason>
 #                        Gate affected PRs while main CI is broken (until fix lands)
@@ -193,6 +193,8 @@ SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
 QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
 NOTIFY=${MERGE_BOT_NOTIFY:-0}
 DEPENDABOT_INTERVAL=${MERGE_BOT_DEPENDABOT_INTERVAL:-1800} # seconds between daemon Dependabot watch passes (0 = disabled)
+DEPENDABOT_FIX_ALERTS=${MERGE_BOT_DEPENDABOT_FIX_ALERTS:-1} # 1 = auto-open security-bump PRs for uncovered Dependabot alerts in `dependabot run`
+DEPENDABOT_ALERT_LIMIT=${MERGE_BOT_DEPENDABOT_ALERT_LIMIT:-1} # max uncovered manifest groups to open PRs for per `dependabot run` pass
 DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 MAIN_CI_CHECK_INTERVAL=${MERGE_BOT_MAIN_CI_CHECK_INTERVAL:-120} # seconds between proactive main-branch CI health checks (0 = disabled)
@@ -1804,6 +1806,61 @@ def is_sec_name:
   pending: $pending,
   passed_count: $passed
 }'
+
+# shellcheck disable=SC2016
+JQ_DEPENDABOT_ALERTS='
+def sev_rank:
+  if . == "critical" then 0
+  elif . == "high" then 1
+  elif . == "medium" then 2
+  elif . == "low" then 3
+  else 4 end;
+def norm_alert:
+  {
+    number: .number,
+    manifest: (.dependency.manifest_path // ""),
+    package: (.dependency.package.name // .security_vulnerability.package.name // ""),
+    ecosystem: (.dependency.package.ecosystem // .security_vulnerability.package.ecosystem // ""),
+    scope: (.dependency.scope // ""),
+    ghsa: (.security_advisory.ghsa_id // ""),
+    cve: (.security_advisory.cve_id // ""),
+    severity: ((.security_advisory.severity // .security_vulnerability.severity // "unknown") | ascii_downcase),
+    vulnerable_range: (.security_vulnerability.vulnerable_version_range // ""),
+    patched_version: (.security_vulnerability.first_patched_version.identifier // null),
+    summary: (.security_advisory.summary // "")
+  } | . + {sev_rank: (.severity | sev_rank)};
+def covering_pr($prs):
+  .manifest as $m | .package as $pkg | .ghsa as $ghsa |
+  ("<!-- merge-bot:dependabot-alerts:" + $m + " -->") as $marker |
+  ([$prs[]? | select(
+    ((.body // "") | contains($marker))
+    or ((.is_dep // false) and (
+      ((.files // []) | index($m) != null)
+      or (($pkg != "") and (((.title // "") | ascii_downcase) | contains($pkg | ascii_downcase)))
+    ))
+    or (($ghsa != "") and ((((.title // "") + "\n" + (.body // "")) | contains($ghsa))))
+  ) | .number] | first // null);
+([.[]? | select((.state // "open") == "open") | norm_alert | . + {covered_by: covering_pr($open_prs)}]) as $all |
+([$all[] | select(.covered_by == null and (.patched_version != null and .patched_version != ""))]
+  | group_by(.manifest)
+  | map({
+      manifest: .[0].manifest,
+      ecosystem: .[0].ecosystem,
+      max_sev_rank: ([.[].sev_rank] | min),
+      max_severity: (min_by(.sev_rank).severity),
+      alert_count: length,
+      packages: ([.[].package] | unique | sort),
+      key: (.[0].manifest + ":" + ([.[].number] | sort | map(tostring) | join(","))),
+      alerts: (sort_by(.sev_rank, .number))
+    })
+  | sort_by(.max_sev_rank, .manifest)) as $groups |
+{
+  total: ($all | length),
+  uncovered_count: ([$groups[].alert_count] | add // 0),
+  uncovered_groups: $groups,
+  covered: ([$all[] | select(.covered_by != null)] | sort_by(.sev_rank, .number)),
+  unpatchable: ([$all[] | select(.covered_by == null and (.patched_version == null or .patched_version == ""))] | sort_by(.sev_rank, .number))
+}'
 }
 
 build_jq_programs
@@ -2277,8 +2334,10 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --arg act_pr "$act_pr" --argjson mb "$mb_json" "$JQ_DASH"' | map(select(($act_pr == "") or ((.number | tostring) != $act_pr)))' 2>/dev/null || echo '[]')
-    local dep_open=0
+    local dep_open=0 dep_alerts=0
     dep_open=$(printf '%s' "$prs" | jq '[.[] | select((.isDraft // false | not) and ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")))] | length' 2>/dev/null || echo 0)
+    dep_alerts=$(dependabot_alerts_count_cached 2>/dev/null || echo 0)
+    [[ "$dep_alerts" =~ ^[0-9]+$ ]] || dep_alerts=0
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/pr-*/; do
@@ -2322,8 +2381,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg lease_role "$lease_role" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" --argjson mb "$mb_json" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, lease_role:$lease_role, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open, main_broken:$mb}'
+        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" --argjson dep_alerts "${dep_alerts:-0}" --argjson mb "$mb_json" \
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, lease_role:$lease_role, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open, dependabot_alerts:$dep_alerts, main_broken:$mb}'
 }
 
 cmd_board() {
@@ -2687,6 +2746,7 @@ UI_SKIPPED_PR=""
 UI_SKIPPED_COUNT=0
 UI_DEPENDABOT=0
 UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+UI_DEP_ALERTS_JSON='{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}'
 UI_DEP_IDX=0
 UI_DEP_PR=""
 UI_DEP_COUNT=0
@@ -2773,7 +2833,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
     local cur_act cur_el alive_str paused_str lease_role bot_badge="STOPPED" daemon_line
-    local t_merged t_failed dep_open_cnt today_str="" now_iso
+    local t_merged t_failed dep_open_cnt dep_alerts_cnt today_str="" now_iso
     now_iso=$(jq -r '.now // ""' <<<"$d")
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
@@ -2783,12 +2843,17 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     t_merged=$(jq -r '.today_stats.merged // 0' <<<"$d")
     t_failed=$(jq -r '.today_stats.failed // 0' <<<"$d")
     dep_open_cnt=$(jq -r '.dependabot_open // 0' <<<"$d")
+    dep_alerts_cnt=$(jq -r '.dependabot_alerts // 0' <<<"$d")
     if [ "${t_merged:-0}" -gt 0 ] || [ "${t_failed:-0}" -gt 0 ]; then
         today_str="  · today: ${t_merged} merged"
         [ "${t_failed:-0}" -gt 0 ] && today_str="${today_str}, ${t_failed} failed"
     fi
-    if [ "${dep_open_cnt:-0}" -gt 0 ]; then
+    if [ "${dep_open_cnt:-0}" -gt 0 ] && [ "${dep_alerts_cnt:-0}" -gt 0 ]; then
+        today_str="${today_str}  · dependabot: ${dep_open_cnt} PRs, ${dep_alerts_cnt} alerts (D)"
+    elif [ "${dep_open_cnt:-0}" -gt 0 ]; then
         today_str="${today_str}  · dependabot: ${dep_open_cnt} (D)"
+    elif [ "${dep_alerts_cnt:-0}" -gt 0 ]; then
+        today_str="${today_str}  · dependabot: ${dep_alerts_cnt} alerts (D)"
     fi
     if [[ "$alive_str" == RUNNING* ]]; then
         if [ "$paused_str" = "true" ]; then
@@ -2962,7 +3027,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    M            Diagnose broken main CI and open a reviewable fix PR"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
-            "    D            Inspect & review/nudge open Dependabot PRs"
+            "    D            Inspect open Dependabot PRs & security alerts"
             "    r            Refresh dashboard immediately"
             "    R            Retry red-CI queued PRs (queues for running bot, or runs in bg)"
             "    U            Retry red-CI PRs incl. bot-disabled (queues for bot, or runs in bg)"
@@ -3149,7 +3214,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             done
         fi
     elif [ "$UI_DEPENDABOT" = "1" ]; then
-        frame+=("$(tui_hline '├' ' DEPENDABOT PRs (Enter: review · n: nudge · o: open · D/Esc: close) ' '┤' "$W")")
+        frame+=("$(tui_hline '├' ' DEPENDABOT PRs & ALERTS (Enter: review · n: nudge · f: fix alerts · o: open · D/Esc: close) ' '┤' "$W")")
         local -a drows=()
         while IFS= read -r line; do [ -n "$line" ] && drows+=("$line"); done < <(jq -r '
             ((.new // [])[]   | ["NEW",   (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title]),
@@ -3184,6 +3249,38 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 frame+=("│ ${dcol}$(tui_fit "$dline" "$cw")${C_RESET} │")
                 didx=$((didx + 1))
             done
+        fi
+        local da_tot da_unc da_cov da_unp
+        da_tot=$(jq -r '.total // 0' <<<"$UI_DEP_ALERTS_JSON" 2>/dev/null || echo 0)
+        if [ "${da_tot:-0}" -gt 0 ]; then
+            da_unc=$(jq -r '.uncovered_count // 0' <<<"$UI_DEP_ALERTS_JSON" 2>/dev/null || echo 0)
+            da_cov=$(jq -r '(.covered // []) | length' <<<"$UI_DEP_ALERTS_JSON" 2>/dev/null || echo 0)
+            da_unp=$(jq -r '(.unpatchable // []) | length' <<<"$UI_DEP_ALERTS_JSON" 2>/dev/null || echo 0)
+            frame+=("$(tui_hline '├' " OPEN SECURITY ALERTS (${da_tot} open · ${da_unc} uncovered · ${da_cov} covered) " '┤' "$W")")
+            local -a arows=()
+            while IFS= read -r line; do [ -n "$line" ] && arows+=("$line"); done < <(jq -r '
+                (.uncovered_groups // [])[] |
+                [(.max_severity | ascii_upcase), (.alert_count | tostring), .manifest, ((.packages // []) | join(", "))]
+                | @tsv' <<<"$UI_DEP_ALERTS_JSON" 2>/dev/null)
+            if [ "${#arows[@]}" -eq 0 ]; then
+                frame+=("│ $(tui_fit "  (no uncovered patchable alerts — ${da_cov} covered by open PRs, ${da_unp} unpatchable)" "$cw") │")
+            else
+                local asev acnt aman apkgs acol aline
+                for line in "${arows[@]}"; do
+                    IFS=$'\t' read -r asev acnt aman apkgs <<<"$line"
+                    acol="$C_RESET"
+                    case "$asev" in
+                        CRITICAL | HIGH) acol="$C_RED" ;;
+                        MEDIUM) acol="$C_YELLOW" ;;
+                        LOW) acol="$C_DIM" ;;
+                    esac
+                    printf -v aline '  [%-8s] %2s alert(s)  %s  (%s)' "$asev" "$acnt" "$aman" "$apkgs"
+                    frame+=("│ ${acol}$(tui_fit "$aline" "$cw")${C_RESET} │")
+                done
+                if [ "${da_unp:-0}" -gt 0 ]; then
+                    frame+=("│ ${C_DIM}$(tui_fit "  (${da_unp} additional unpatchable alert(s) with no patched version yet)" "$cw")${C_RESET} │")
+                fi
+            fi
         fi
     else
         local -a racing_rows=()
@@ -3558,6 +3655,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
                 UI_MSG="⚠ Failed to fetch Dependabot PRs (see LOG)"
             fi
+            UI_DEP_ALERTS_JSON=$(dependabot_alerts_json 2>>"$LOG_FILE" || echo '{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}')
             return 3
             ;;
         n)
@@ -3851,6 +3949,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_SCROLL=$((UI_LOG_SCROLL - 15))
                 [ "$UI_LOG_SCROLL" -lt 0 ] && UI_LOG_SCROLL=0
+                return 3
+            fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                ui_run_bg --allow-running "dependabot fix-alerts" dependabot fix-alerts --limit 1 || true
                 return 3
             fi
             if [ -z "$UI_SEL_PR" ]; then
@@ -5924,6 +6026,54 @@ dependabot_scan_json() { # echoes {new:[...], retry:[...], other:[...]} JSON for
     jq -c --arg marker "$DEPENDABOT_REVIEW_MARKER" "$JQ_DEPENDABOT" <<<"$raw"
 }
 
+dependabot_alerts_json() { # echoes {total, uncovered_count, uncovered_groups, covered, unpatchable}
+    resolve_repo
+    local empty='{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}'
+    local alerts_raw open_prs
+    alerts_raw=$(gha "repos/$REPO/dependabot/alerts?state=open&per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null || true)
+    if [ -z "$alerts_raw" ] || ! jq -e 'type == "array"' <<<"$alerts_raw" >/dev/null 2>&1; then
+        printf '%s\n' "$empty"
+        return 0
+    fi
+    if [ "$(jq 'length' <<<"$alerts_raw")" = "0" ]; then
+        printf '%s\n' "$empty"
+        return 0
+    fi
+    open_prs=$(ghw pr list --state open --limit 100 \
+        --json number,title,body,headRefName,author,files 2>>"$LOG_FILE" \
+        | jq -c '[.[]? | {
+            number,
+            title: (.title // ""),
+            body: (.body // ""),
+            headRefName: (.headRefName // ""),
+            is_dep: ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")),
+            files: [(.files // [])[]? | .path]
+        }]' 2>/dev/null || echo '[]')
+    jq -c --argjson open_prs "$open_prs" "$JQ_DEPENDABOT_ALERTS" <<<"$alerts_raw" 2>/dev/null || printf '%s\n' "$empty"
+}
+
+dependabot_alerts_count_cached() { # cached open Dependabot alert count (5m TTL) for TUI badge
+    local cache="$STATE_DIR/dependabot-alerts-count" now_s mtime=0 cnt=0 raw
+    now_s=$(date +%s)
+    if [ -f "$cache" ]; then
+        mtime=$(perl -e 'my $m=(stat($ARGV[0]))[9]; print(defined($m) ? $m : 0)' "$cache" 2>/dev/null || echo 0)
+        if [[ "$mtime" =~ ^[0-9]+$ ]] && [ $((now_s - mtime)) -lt 300 ]; then
+            cnt=$(cat "$cache" 2>/dev/null || echo 0)
+            [[ "$cnt" =~ ^[0-9]+$ ]] && { printf '%s' "$cnt"; return 0; }
+        fi
+    fi
+    raw=$(gha "repos/$REPO/dependabot/alerts?state=open&per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null || true)
+    if [ -n "$raw" ] && jq -e 'type == "array"' <<<"$raw" >/dev/null 2>&1; then
+        cnt=$(jq 'length' <<<"$raw" 2>/dev/null || echo 0)
+    else
+        cnt=0
+    fi
+    [[ "$cnt" =~ ^[0-9]+$ ]] || cnt=0
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$cnt" >"$cache" 2>/dev/null || true
+    printf '%s' "$cnt"
+}
+
 dependabot_post_review() { # $1=pr $2=body-file-or-dash — backtick-safe JSON comment + signature
     local n=$1 src=${2:--} body
     resolve_repo
@@ -6236,6 +6386,299 @@ dependabot_check_locks() { # [--fix] [--expect-name NAME] [lockfile...] — veri
     fi
 }
 
+dependabot_alert_slug() { # $1=manifest_path -> deterministic git-branch-safe slug (<=48 chars)
+    local path=$1 slug hash
+    slug=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+    [ -n "$slug" ] || slug="root"
+    if [ "${#slug}" -gt 48 ]; then
+        hash=$(printf '%s' "$path" | shasum -a 256 2>/dev/null | cut -c1-8 || printf '%s' "$path" | cksum | awk '{print $1}')
+        slug="${slug:0:39}-${hash}"
+    fi
+    printf '%s' "$slug"
+}
+
+dependabot_alert_already_attempted() { # $1=group_key — rc 0 iff key was already attempted in $STATE_DIR
+    local key=$1 f="$STATE_DIR/dependabot-alerts-attempted"
+    [ -n "$key" ] && [ -f "$f" ] && grep -Fxq "$key" "$f" 2>/dev/null
+}
+
+dependabot_mark_alert_attempted() { # $1=group_key — record key in rolling $STATE_DIR/dependabot-alerts-attempted
+    local key=$1 f="$STATE_DIR/dependabot-alerts-attempted"
+    [ -n "$key" ] || return 0
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$key" >>"$f" 2>/dev/null || true
+    local nlines
+    nlines=$(wc -l <"$f" 2>/dev/null | tr -d ' ' || echo 0)
+    if [ "${nlines:-0}" -gt 200 ]; then
+        if tail -n 100 "$f" >"$f.tmp.$$" 2>/dev/null; then
+            mv -f "$f.tmp.$$" "$f" 2>/dev/null || rm -f "$f.tmp.$$"
+        else
+            rm -f "$f.tmp.$$"
+        fi
+    fi
+}
+
+DEP_ALERT_VERDICT=""
+DEP_ALERT_DETAIL=""
+dependabot_parse_alert_verdict() { # $1=verdict_file -> sets DEP_ALERT_VERDICT (TRIVIAL_OK|NEEDS_REVIEW|HOLD) & DEP_ALERT_DETAIL
+    local vf=$1 line=""
+    DEP_ALERT_VERDICT="HOLD"
+    DEP_ALERT_DETAIL="no verdict written by fixer agent"
+    if [ ! -s "$vf" ]; then
+        return 0
+    fi
+    line=$(head -n 1 "$vf" 2>/dev/null | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    case "$line" in
+        TRIVIAL_OK)
+            DEP_ALERT_VERDICT="TRIVIAL_OK"
+            DEP_ALERT_DETAIL=""
+            ;;
+        TRIVIAL_OK:*)
+            DEP_ALERT_VERDICT="TRIVIAL_OK"
+            DEP_ALERT_DETAIL=$(printf '%s' "${line#TRIVIAL_OK:}" | sed -E 's/^[[:space:]]+//')
+            ;;
+        NEEDS_REVIEW)
+            DEP_ALERT_VERDICT="NEEDS_REVIEW"
+            DEP_ALERT_DETAIL=""
+            ;;
+        NEEDS_REVIEW:*)
+            DEP_ALERT_VERDICT="NEEDS_REVIEW"
+            DEP_ALERT_DETAIL=$(printf '%s' "${line#NEEDS_REVIEW:}" | sed -E 's/^[[:space:]]+//')
+            ;;
+        HOLD)
+            DEP_ALERT_VERDICT="HOLD"
+            DEP_ALERT_DETAIL="agent returned HOLD"
+            ;;
+        HOLD:*)
+            DEP_ALERT_VERDICT="HOLD"
+            DEP_ALERT_DETAIL=$(printf '%s' "${line#HOLD:}" | sed -E 's/^[[:space:]]+//')
+            ;;
+        *)
+            DEP_ALERT_VERDICT="HOLD"
+            DEP_ALERT_DETAIL="unrecognized verdict: $line"
+            ;;
+    esac
+}
+
+dependabot_fix_manifest_alerts() { # $1=group_json [$2=force(0|1)] — fix uncovered alerts for one manifest & open PR
+    local group=$1 force=${2:-0}
+    resolve_repo
+    local manifest ecosystem key alert_cnt pkgs slug branch wt
+    manifest=$(jq -r '.manifest // ""' <<<"$group")
+    ecosystem=$(jq -r '.ecosystem // "unknown"' <<<"$group")
+    key=$(jq -r '.key // ""' <<<"$group")
+    alert_cnt=$(jq -r '.alert_count // 0' <<<"$group")
+    pkgs=$(jq -r '(.packages // []) | join(", ")' <<<"$group")
+    [ -n "$manifest" ] || return 0
+    if [ "$force" != "1" ] && dependabot_alert_already_attempted "$key"; then
+        log "dependabot alerts: skipping $manifest (already attempted key=$key; pass --force to retry)"
+        return 0
+    fi
+    local ref_file=""
+    if [ -n "$REFERENCES_DIR" ] && [ -f "$REFERENCES_DIR/fix-dependabot-alerts.md" ]; then
+        ref_file="$REFERENCES_DIR/fix-dependabot-alerts.md"
+    elif [ -f "$SCRIPT_DIR/../.vibe/skills/merge-bot/references/fix-dependabot-alerts.md" ]; then
+        ref_file="$SCRIPT_DIR/../.vibe/skills/merge-bot/references/fix-dependabot-alerts.md"
+    elif [ -n "${MERGE_BOT_SOURCE_REPO:-}" ] && [ -f "$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/fix-dependabot-alerts.md" ]; then
+        ref_file="$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/fix-dependabot-alerts.md"
+    else
+        log "dependabot alerts: fix-dependabot-alerts.md reference not found; cannot fix $manifest"
+        return 1
+    fi
+    ensure_clone
+    remote_lease_guard "fix Dependabot alerts for $manifest" || return $?
+    slug=$(dependabot_alert_slug "$manifest")
+    branch="vibe/dependabot-${slug}"
+    wt="$STATE_DIR/work/dep-alerts-${slug}"
+    # If an open PR already exists for this branch, skip cleanly.
+    local existing_pr
+    existing_pr=$(ghw pr list --state open --head "$branch" --json number --jq '.[0].number // empty' 2>>"$LOG_FILE" || true)
+    if [ -n "$existing_pr" ]; then
+        log "dependabot alerts: open PR #$existing_pr already exists for branch $branch ($manifest); skipping"
+        return 0
+    fi
+    mkdir -p "$STATE_DIR/prompts" "$STATE_DIR/verdicts" "$STATE_DIR/agent-runs" "$STATE_DIR/dependabot" "$STATE_DIR/work"
+    local ts stamp alerts_file body_file verdict_file prompt_file fixer_home cmd
+    ts=$(date +%s)
+    stamp="alerts-${slug}-${ts}"
+    alerts_file="$STATE_DIR/dependabot/${stamp}.json"
+    body_file="$STATE_DIR/dependabot/${stamp}-pr-body.md"
+    verdict_file="$STATE_DIR/verdicts/dependabot-${stamp}.txt"
+    prompt_file="$STATE_DIR/prompts/dependabot-${stamp}.md"
+    fixer_home="$STATE_DIR/fixer-home"
+    mkdir -p "$fixer_home"
+    rm -f "$body_file" "$verdict_file"
+    printf '%s\n' "$group" >"$alerts_file"
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would fix $alert_cnt Dependabot alert(s) in $manifest ($pkgs) on branch $branch"
+        return 0
+    fi
+    git -C "$CLONE" fetch --quiet origin "$BASE_BRANCH" 2>>"$LOG_FILE" || {
+        log "dependabot alerts: git fetch origin $BASE_BRANCH failed"
+        return 1
+    }
+    git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || true
+    rm -rf "$wt"
+    git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+    git -C "$CLONE" worktree add -q -b "$branch" "$wt" "origin/$BASE_BRANCH" 2>>"$LOG_FILE" || {
+        log "dependabot alerts: failed to create worktree $wt on $branch"
+        return 1
+    }
+    python3 - "$ref_file" "$prompt_file" "$REPO" "$BASE_BRANCH" "$wt" "$branch" "$manifest" "$ecosystem" "$alerts_file" "$body_file" "$verdict_file" <<'PYEOF'
+import sys
+src, dst, repo, base, wt, branch, manifest, eco, af, bf, vf = sys.argv[1:]
+text = open(src).read()
+for k, v in [
+    ("__REPO__", repo), ("__BASE__", base), ("__WORKTREE__", wt),
+    ("__BRANCH__", branch), ("__MANIFEST__", manifest), ("__ECOSYSTEM__", eco),
+    ("__ALERTS_FILE__", af), ("__PR_BODY_FILE__", bf), ("__VERDICT_FILE__", vf),
+]:
+    text = text.replace(k, v)
+open(dst, "w").write(text)
+PYEOF
+    cmd=${AGENT_CMD:-$DEFAULT_AGENT_CMD}
+    cmd=${cmd//__FIXER_HOME__/$fixer_home}
+    cmd=${cmd//__WORKTREE__/$wt}
+    cmd=${cmd//__PROMPT__/$prompt_file}
+    cmd=${cmd//__STATE_DIR__/$STATE_DIR}
+    cmd=${cmd//__PR__/dependabot-alerts-$slug}
+    log "dependabot alerts: spawning fixer agent for $manifest ($alert_cnt alert(s): $pkgs)"
+    set_bot_action "fixing Dependabot alerts in $manifest"
+    local arc=0
+    bash -c "$cmd" >>"$LOG_FILE" 2>&1 || arc=$?
+    dependabot_parse_alert_verdict "$verdict_file"
+    log "dependabot alerts: $manifest agent rc=$arc verdict=${DEP_ALERT_VERDICT}${DEP_ALERT_DETAIL:+ ($DEP_ALERT_DETAIL)}"
+    local rc=0
+    if [ "$arc" -ne 0 ] || [ "$DEP_ALERT_VERDICT" = "HOLD" ]; then
+        dependabot_mark_alert_attempted "$key"
+        git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+        return 0
+    fi
+    clean_worktree_build_artifacts "$wt"
+    local ahead
+    ahead=$(git -C "$wt" rev-list --count "origin/$BASE_BRANCH..HEAD" 2>/dev/null || echo 0)
+    if [ "${ahead:-0}" -le 0 ]; then
+        log "dependabot alerts: $manifest agent left no commits ahead of origin/$BASE_BRANCH; holding"
+        dependabot_mark_alert_attempted "$key"
+        git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+        return 0
+    fi
+    # Hard lockfile-hygiene guardrail before pushing any changed package-lock.json
+    local changed_lock root_name="${REPO#*/}"
+    while IFS= read -r changed_lock; do
+        [ -n "$changed_lock" ] || continue
+        case "$changed_lock" in
+            *package-lock.json)
+                if [ "$changed_lock" = "package-lock.json" ]; then
+                    if ! dependabot_check_locks --expect-name "$root_name" "$wt/$changed_lock" >>"$LOG_FILE" 2>&1; then
+                        log "dependabot alerts: lockfile hygiene check failed for $changed_lock; aborting push"
+                        dependabot_mark_alert_attempted "$key"
+                        rc=1
+                        break
+                    fi
+                else
+                    if ! dependabot_check_locks "$wt/$changed_lock" >>"$LOG_FILE" 2>&1; then
+                        log "dependabot alerts: lockfile hygiene check failed for $changed_lock; aborting push"
+                        dependabot_mark_alert_attempted "$key"
+                        rc=1
+                        break
+                    fi
+                fi
+                ;;
+        esac
+    done < <(git -C "$wt" diff --name-only "origin/$BASE_BRANCH..HEAD")
+    if [ "$rc" -ne 0 ]; then
+        git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+        return "$rc"
+    fi
+    if ! remote_lease_guard "push Dependabot alert fix for $manifest"; then
+        rc=$?
+        git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+        return "$rc"
+    fi
+    if ! git -C "$wt" push --force origin "HEAD:refs/heads/$branch" >>"$LOG_FILE" 2>&1; then
+        log "dependabot alerts: git push failed for $branch"
+        git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+        git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+        return 1
+    fi
+    local pr_title pr_body pr_body_tmp pr_url pr_num
+    pr_title=${DEP_ALERT_DETAIL:-"chore(deps): fix Dependabot alerts in $manifest"}
+    if [ -s "$body_file" ]; then
+        pr_body=$(cat "$body_file")
+    else
+        pr_body="Automated security bump for \`$manifest\` ($pkgs)."
+    fi
+    local marker="<!-- merge-bot:dependabot-alerts:${manifest} -->"
+    if [[ "$pr_body" != *"$marker"* ]]; then
+        pr_body="${pr_body}"$'\n\n'"${marker}"
+    fi
+    if [[ "$pr_body" != *"$DEPENDABOT_REVIEW_SIGNATURE"* ]]; then
+        pr_body="${pr_body}"$'\n\n'"${DEPENDABOT_REVIEW_SIGNATURE}"
+    fi
+    pr_body_tmp=$(mktemp)
+    printf '%s\n' "$pr_body" >"$pr_body_tmp"
+    pr_url=$(ghw pr create --base "$BASE_BRANCH" --head "$branch" --title "$pr_title" --body-file "$pr_body_tmp" 2>>"$LOG_FILE" || true)
+    rm -f "$pr_body_tmp"
+    git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+    git -C "$CLONE" branch -D "$branch" >/dev/null 2>&1 || true
+    if [ -z "$pr_url" ]; then
+        log "dependabot alerts: gh pr create failed for $branch ($manifest)"
+        dependabot_mark_alert_attempted "$key"
+        return 1
+    fi
+    pr_num=$(printf '%s' "$pr_url" | sed -nE 's#.*/pull/([0-9]+).*#\1#p')
+    log "dependabot alerts: opened PR #${pr_num:-?} for $manifest ($DEP_ALERT_VERDICT): $pr_url"
+    rm -f "$STATE_DIR/dependabot-alerts-count" 2>/dev/null || true
+    if [ "$DEP_ALERT_VERDICT" = "TRIVIAL_OK" ] && [ -n "$pr_num" ]; then
+        dependabot_arm_auto_merge "$pr_num" || true
+    fi
+    return 0
+}
+
+dependabot_fix_alerts() { # [--manifest PATH] [--limit N] [--force] — open security-bump PRs for uncovered alerts
+    local target_manifest="" limit=0 force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --manifest)
+                [ $# -ge 2 ] || die "dependabot fix-alerts: --manifest requires a path"
+                target_manifest=$2
+                shift 2
+                ;;
+            --limit)
+                [ $# -ge 2 ] || die "dependabot fix-alerts: --limit requires an integer"
+                limit=$2
+                shift 2
+                ;;
+            --force) force=1; shift ;;
+            *) die "dependabot fix-alerts: unknown option: $1" ;;
+        esac
+    done
+    [[ "$limit" =~ ^[0-9]+$ ]] || die "dependabot fix-alerts: --limit must be a non-negative integer"
+    resolve_repo
+    local aj count=0 group manifest
+    aj=$(dependabot_alerts_json)
+    while IFS= read -r group; do
+        [ -n "$group" ] || continue
+        manifest=$(jq -r '.manifest // ""' <<<"$group")
+        if [ -n "$target_manifest" ] && [ "$manifest" != "$target_manifest" ]; then
+            continue
+        fi
+        if [ "$limit" -gt 0 ] && [ "$count" -ge "$limit" ]; then
+            break
+        fi
+        count=$((count + 1))
+        dependabot_fix_manifest_alerts "$group" "$force" || log "dependabot alerts: failed fixing $manifest"
+    done < <(jq -c '.uncovered_groups[]' <<<"$aj")
+    if [ "$count" -eq 0 ]; then
+        log "dependabot alerts: no matching uncovered patchable alerts on $REPO"
+    fi
+}
+
 cmd_dependabot() { # [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merge <pr>|nudge <pr>|locks [--fix]|run]
     local sub=${1:-scan}
     shift || true
@@ -6278,7 +6721,41 @@ cmd_dependabot() { # [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merg
             if [ "$sub" = "scan" ]; then
                 echo "OTHER (reviewed): $(jq '.other | length' <<<"$dj")"
                 jq -r '.other[] | "  OTHER #\(.number) [\(.mergeStateStatus)] auto_merge=\(.auto_merge) (\(.ci)) \(.title)"' <<<"$dj"
+                local aj
+                aj=$(dependabot_alerts_json)
+                echo "ALERTS (open): $(jq '.total' <<<"$aj") ($(jq '.uncovered_count' <<<"$aj") uncovered across $(jq '.uncovered_groups | length' <<<"$aj") manifest(s), $(jq '.covered | length' <<<"$aj") covered, $(jq '.unpatchable | length' <<<"$aj") unpatchable)"
+                jq -r '.uncovered_groups[] | "  ALERT [\(.max_severity | ascii_upcase)] \(.alert_count) alert(s) in \(.manifest) (\(.packages | join(", ")))"' <<<"$aj"
             fi
+            ;;
+        alerts)
+            local as_json=0
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --json) as_json=1; shift ;;
+                    *) die "dependabot alerts: unknown argument: $1" ;;
+                esac
+            done
+            local aj
+            aj=$(dependabot_alerts_json)
+            if [ "$as_json" = "1" ]; then
+                jq . <<<"$aj"
+                return 0
+            fi
+            echo "OPEN ALERTS ($REPO): $(jq '.total' <<<"$aj") total · $(jq '.uncovered_count' <<<"$aj") uncovered patchable · $(jq '.covered | length' <<<"$aj") covered · $(jq '.unpatchable | length' <<<"$aj") unpatchable"
+            jq -r '.uncovered_groups[] |
+                "  [\(.max_severity | ascii_upcase)] \(.manifest) (\(.alert_count) alert(s): \(.packages | join(", ")))",
+                (.alerts[] | "    alert \(.number) [\(.severity)] \(.package) \(.ghsa) (patched: \(.patched_version)) — \(.summary)")' <<<"$aj"
+            if [ "$(jq '.covered | length' <<<"$aj")" -gt 0 ]; then
+                echo "COVERED BY OPEN PRs:"
+                jq -r '.covered[] | "  alert \(.number) [\(.severity)] \(.package) in \(.manifest) -> PR #\(.covered_by)"' <<<"$aj"
+            fi
+            if [ "$(jq '.unpatchable | length' <<<"$aj")" -gt 0 ]; then
+                echo "UNPATCHABLE (no patched version yet):"
+                jq -r '.unpatchable[] | "  alert \(.number) [\(.severity)] \(.package) in \(.manifest) \(.ghsa)"' <<<"$aj"
+            fi
+            ;;
+        fix-alerts)
+            dependabot_fix_alerts "$@"
             ;;
         triage)
             dependabot_triage "$@"
@@ -6317,9 +6794,13 @@ cmd_dependabot() { # [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merg
                 [ -n "$n" ] || continue
                 dependabot_nudge "$n" "$oid" || log "dependabot: failed to nudge PR $n"
             done < <(jq -r '.retry[] | [(.number|tostring), (.headRefOid // "")] | @tsv' <<<"$dj")
+            # Job C: open security-bump PRs for uncovered Dependabot alerts (capped per pass)
+            if [ "${DEPENDABOT_FIX_ALERTS:-1}" = "1" ] && [ "${DEPENDABOT_ALERT_LIMIT:-1}" -gt 0 ]; then
+                dependabot_fix_alerts --limit "$DEPENDABOT_ALERT_LIMIT" || log "dependabot: fix-alerts pass failed"
+            fi
             ;;
         *)
-            die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|triage|review|auto-merge|nudge|locks|run)"
+            die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|alerts|fix-alerts|triage|review|auto-merge|nudge|locks|run)"
             ;;
     esac
 }

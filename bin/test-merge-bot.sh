@@ -1312,6 +1312,71 @@ EOF
     dependabot_has_nudge_marker "$dn_comments" "999999999999" || dn_miss=$?
     check "dependabot: remote nudge marker matches exact head_oid only" "0/1" "$dn_hit/$dn_miss"
 
+    # JQ_DEPENDABOT_ALERTS: grouping by manifest, severity sorting, covered PR matching, unpatchable filtering
+    local da_alerts da_prs da_res
+    da_alerts='[
+      {"number":14,"state":"open","dependency":{"manifest_path":"package-lock.json","scope":"runtime","package":{"ecosystem":"npm","name":"ws"}},"security_advisory":{"ghsa_id":"GHSA-37g9-w4hg-h9qr","severity":"high","summary":"ws DoS"},"security_vulnerability":{"severity":"high","vulnerable_version_range":"< 8.23.0","first_patched_version":{"identifier":"8.23.0"}}},
+      {"number":1,"state":"open","dependency":{"manifest_path":"examples/a/package-lock.json","scope":"runtime","package":{"ecosystem":"npm","name":"cross-spawn"}},"security_advisory":{"ghsa_id":"GHSA-1111-2222-3333","severity":"critical","summary":"crit"},"security_vulnerability":{"severity":"critical","vulnerable_version_range":"< 7.1.1","first_patched_version":{"identifier":"7.1.1"}}},
+      {"number":2,"state":"open","dependency":{"manifest_path":"examples/a/package-lock.json","scope":"runtime","package":{"ecosystem":"npm","name":"minimatch"}},"security_advisory":{"ghsa_id":"GHSA-4444-5555-6666","severity":"low","summary":"low"},"security_vulnerability":{"severity":"low","vulnerable_version_range":"< 11.0.10","first_patched_version":{"identifier":"11.0.10"}}},
+      {"number":9,"state":"open","dependency":{"manifest_path":"examples/b/pnpm-lock.yaml","scope":"runtime","package":{"ecosystem":"npm","name":"semver"}},"security_advisory":{"ghsa_id":"GHSA-7777-8888-9999","severity":"medium","summary":"covered by marker"},"security_vulnerability":{"severity":"medium","vulnerable_version_range":"< 7.8.6","first_patched_version":{"identifier":"7.8.6"}}},
+      {"number":10,"state":"open","dependency":{"manifest_path":"examples/c/package-lock.json","scope":"runtime","package":{"ecosystem":"npm","name":"foo"}},"security_advisory":{"ghsa_id":"GHSA-aaaa-bbbb-cccc","severity":"high","summary":"covered by ghsa"},"security_vulnerability":{"severity":"high","vulnerable_version_range":"< 2.0.0","first_patched_version":{"identifier":"2.0.0"}}},
+      {"number":11,"state":"open","dependency":{"manifest_path":"examples/d/package-lock.json","scope":"runtime","package":{"ecosystem":"npm","name":"bar"}},"security_advisory":{"ghsa_id":"GHSA-dddd-eeee-ffff","severity":"medium","summary":"no patch yet"},"security_vulnerability":{"severity":"medium","vulnerable_version_range":">= 0","first_patched_version":null}}
+    ]'
+    da_prs='[
+      {"number":250,"title":"chore(deps): bump examples/b","body":"Fixes alerts\n<!-- merge-bot:dependabot-alerts:examples/b/pnpm-lock.yaml -->","headRefName":"vibe/dependabot-b","is_dep":false,"files":["examples/b/pnpm-lock.yaml"]},
+      {"number":251,"title":"fix GHSA-aaaa-bbbb-cccc","body":"","headRefName":"fix-foo","is_dep":false,"files":[]}
+    ]'
+    da_res=$(jq -c --argjson open_prs "$da_prs" "$JQ_DEPENDABOT_ALERTS" <<<"$da_alerts")
+    check "JQ_DEPENDABOT_ALERTS: totals, manifest grouping, severity sort, covered & unpatchable split" \
+        "6/3/examples/a/package-lock.json:critical:examples/a/package-lock.json:1,2|package-lock.json:high:package-lock.json:14/10:251,9:250/11" \
+        "$(jq -r '"\(.total)/\(.uncovered_count)/\([.uncovered_groups[] | "\(.manifest):\(.max_severity):\(.key)"] | join("|"))/\([.covered[] | "\(.number):\(.covered_by)"] | join(","))/\([.unpatchable[].number] | join(","))"' <<<"$da_res")"
+
+    # TUI Dependabot alerts header badge and D overlay rendering
+    local td_alerts_only td_alerts_both td_alerts_overlay
+    td_alerts_only=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","dependabot_open":0,"dependabot_alerts":14,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    td_alerts_both=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","dependabot_open":2,"dependabot_alerts":14,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    UI_DEPENDABOT=1
+    UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+    UI_DEP_ALERTS_JSON="$da_res"
+    td_alerts_overlay=$(COLUMNS=120 LINES=30 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","dependabot_open":0,"dependabot_alerts":6,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    UI_DEPENDABOT=0
+    UI_DEP_ALERTS_JSON='{"total":0,"uncovered_count":0,"uncovered_groups":[],"covered":[],"unpatchable":[]}'
+    check "tui_draw: Dependabot alerts badge (alerts-only & PRs+alerts) and D overlay open alerts section" "1/1/1/1/1" \
+        "$(grep -c 'dependabot: 14 alerts (D)' <<<"$td_alerts_only")/$(grep -c 'dependabot: 2 PRs, 14 alerts (D)' <<<"$td_alerts_both")/$(grep -c 'OPEN SECURITY ALERTS (6 open · 3 uncovered · 2 covered)' <<<"$td_alerts_overlay")/$(grep -c '\[CRITICAL\]  2 alert(s)  examples/a/package-lock.json' <<<"$td_alerts_overlay")/$(grep -c 'f: fix alerts' <<<"$td_alerts_overlay")"
+
+    # dependabot_alert_slug, dependabot_parse_alert_verdict, and attempt dedupe
+    local slug_root slug_nested slug_long_a slug_long_b
+    slug_root=$(dependabot_alert_slug "package-lock.json")
+    slug_nested=$(dependabot_alert_slug "examples/blogger/reactive_service/package-lock.json")
+    slug_long_a=$(dependabot_alert_slug "a/very/deeply/nested/workspace/subdirectory/service-alpha/package-lock.json")
+    slug_long_b=$(dependabot_alert_slug "a/very/deeply/nested/workspace/subdirectory/service-beta/package-lock.json")
+    check "dependabot_alert_slug: deterministic, branch-safe, <=48 chars, collision-resistant on truncation" \
+        "package-lock-json/1/1/1" \
+        "$slug_root/$([ "${#slug_nested}" -le 48 ] && echo 1 || echo 0)/$([ "${#slug_long_a}" -le 48 ] && echo 1 || echo 0)/$([ "$slug_long_a" != "$slug_long_b" ] && echo 1 || echo 0)"
+    local dav_dir
+    dav_dir=$(mktemp -d)
+    local saved_sd_dav=$STATE_DIR
+    STATE_DIR=$dav_dir
+    printf 'TRIVIAL_OK: chore(deps): bump ws to 8.23.0\n' >"$dav_dir/v1"
+    dependabot_parse_alert_verdict "$dav_dir/v1"
+    check "dependabot_parse_alert_verdict: TRIVIAL_OK with title" "TRIVIAL_OK|chore(deps): bump ws to 8.23.0" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    printf 'NEEDS_REVIEW: chore(deps): major bump foo to 2.0.0\n' >"$dav_dir/v2"
+    dependabot_parse_alert_verdict "$dav_dir/v2"
+    check "dependabot_parse_alert_verdict: NEEDS_REVIEW with title" "NEEDS_REVIEW|chore(deps): major bump foo to 2.0.0" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    printf 'HOLD: pnpm not installed\n' >"$dav_dir/v3"
+    dependabot_parse_alert_verdict "$dav_dir/v3"
+    check "dependabot_parse_alert_verdict: HOLD with reason" "HOLD|pnpm not installed" "$DEP_ALERT_VERDICT|$DEP_ALERT_DETAIL"
+    dependabot_parse_alert_verdict "$dav_dir/missing"
+    check "dependabot_parse_alert_verdict: missing file defaults to HOLD" "HOLD" "$DEP_ALERT_VERDICT"
+    local att_before=0 att_after=0 att_new=0
+    dependabot_alert_already_attempted "package-lock.json:14,15" || att_before=$?
+    dependabot_mark_alert_attempted "package-lock.json:14,15"
+    dependabot_alert_already_attempted "package-lock.json:14,15" || att_after=$?
+    dependabot_alert_already_attempted "package-lock.json:14,15,16" || att_new=$?
+    check "dependabot_alert_already_attempted: dedupes exact key and retries when alert set changes" "1/0/1" "$att_before/$att_after/$att_new"
+    STATE_DIR=$saved_sd_dav
+    rm -rf "$dav_dir"
+
     # TUI standby and leader banner rendering
     local td_standby_out td_leader_out
     td_standby_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","lease_role":"standby","current_action":"standby — active: alice@mac-a (waiting for CI on PR #2126 · TTL 2m10s)","decision":{"action":"idle"},"dash":[{"number":2126,"bucket":"ci-running","est":120,"mss":"BLOCKED","title":"peer active pr"}],"work":[],"log":[]}' 5 </dev/null)
