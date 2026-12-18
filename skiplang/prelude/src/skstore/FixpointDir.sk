@@ -206,15 +206,7 @@ private fun unwindFixpointArrow(
   context: mutable Context,
   arrow: ArrowKey,
 ): void {
-  loop {
-    context.currentArrow() match {
-    | Some(cur) if (cur != arrow) -> context.leave(cur)
-    | Some(_) ->
-      context.leave(arrow);
-      break void
-    | None() -> break void
-    }
-  }
+  context.leaveUnwind(arrow)
 }
 
 /*****************************************************************************/

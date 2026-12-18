@@ -459,4 +459,123 @@ fun testAsyncMarkPendingDirRequiresRecordedCall(): void {
   )
 }
 
+@test
+fun testAsyncLeaveUnwindConsistencyOnRealExceptions(): void {
+  // 1. Initial mapRow real exception must unwind arrowStack and restore reads.
+  ctx1 = SK.Context::create{}.mclone();
+  in1 = ctx1.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in1/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught1 = false;
+  try {
+    _ = in1.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx1,
+      SK.DirName::create("/deferred_unwind_out1/"),
+      (ctx, _w, k, _vs) ~> {
+        _ = in1.getArray(ctx, k);
+        throw RuntimeError("boom-mapRow")
+      },
+    )
+  } catch {
+  | RuntimeError("boom-mapRow") -> !caught1 = true
+  | exn -> T.fail(`unexpected exn in mapRow: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught1, "mapRow caught");
+  T.expectTrue(ctx1.currentArrow().isNone(), "mapRow unwound arrowStack");
+  T.expectTrue(ctx1.reads.isEmpty(), "mapRow restored reads");
+
+  // 2. mapToDirs initial & update real exception must unwind arrowStack.
+  ctx2 = SK.Context::create{}.mclone();
+  in2 = ctx2.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in2/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught2 = false;
+  try {
+    _ = in2.mapToDirs(
+      ctx2,
+      Array[
+        SK.DirName::create("/deferred_unwind_mtd_a/"),
+        SK.DirName::create("/deferred_unwind_mtd_b/"),
+      ],
+      (ctx, _ws, k, _vs) ~> {
+        _ = in2.getArray(ctx, k);
+        throw RuntimeError("boom-mapToDirs-init")
+      },
+    )
+  } catch {
+  | RuntimeError("boom-mapToDirs-init") -> !caught2 = true
+  | exn -> T.fail(`unexpected exn in mapToDirs init: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught2, "mapToDirs init caught");
+  T.expectTrue(
+    ctx2.currentArrow().isNone(),
+    "mapToDirs init unwound arrowStack",
+  );
+  T.expectTrue(ctx2.reads.isEmpty(), "mapToDirs init restored reads");
+
+  // 3. LazyDir real exception must unwind arrowStack.
+  ctx3 = SK.Context::create{}.mclone();
+  lazy3 = SK.LHandle::create(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    ctx3,
+    SK.DirName::create("/deferred_unwind_lazy3/"),
+    (_ctx, _self, _k) ~> {
+      throw RuntimeError("boom-lazy")
+    },
+  );
+  caught3 = false;
+  try {
+    _ = lazy3.getArray(ctx3, SK.IID(1))
+  } catch {
+  | RuntimeError("boom-lazy") -> !caught3 = true
+  | exn -> T.fail(`unexpected exn in LazyDir: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught3, "LazyDir caught");
+  T.expectTrue(ctx3.currentArrow().isNone(), "LazyDir unwound arrowStack");
+
+  // 4. ParallelMap prepareRow real exception must unwind arrowStack.
+  ctx4 = SK.Context::create{}.mclone();
+  in4 = ctx4.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in4/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught4 = false;
+  try {
+    _ = in4.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx4,
+      SK.DirName::create("/deferred_unwind_par4/"),
+      (_reader, writer, k, vs) ~> {
+        for (v in vs) writer.set(k, v)
+      },
+      None(),
+      2,
+      _ ~> true,
+      None(),
+      Some((ctx, k, _vs) ~> {
+        _ = in4.getArray(ctx, k);
+        throw RuntimeError("boom-prepareRow")
+      }),
+    )
+  } catch {
+  | RuntimeError("boom-prepareRow") -> !caught4 = true
+  | exn -> T.fail(`unexpected exn in prepareRow: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught4, "prepareRow caught");
+  T.expectTrue(ctx4.currentArrow().isNone(), "prepareRow unwound arrowStack");
+  T.expectTrue(ctx4.reads.isEmpty(), "prepareRow restored reads")
+}
+
 module end;

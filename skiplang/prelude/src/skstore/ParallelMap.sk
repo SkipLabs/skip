@@ -379,7 +379,7 @@ class ParallelMapper(
         | ex ->
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw ex
         }
       };
@@ -537,7 +537,7 @@ class ParallelMapper(
             | failure ->
               context.!reads = savedReads;
               context.!newDirs = savedDirs;
-              context.leave(arrow);
+              context.leaveUnwind(arrow);
               throw failure
             };
             recoveredState match {
