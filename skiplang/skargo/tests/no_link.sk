@@ -1,0 +1,162 @@
+module alias T = SKTest;
+
+module SkargoNoLinkTests;
+
+const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+private fun write_file(path: String, contents: String): void {
+  _ = system(`mkdir -p ${Path.dirname(path)}`);
+  FileSystem.writeTextFile(path, contents)
+}
+
+private fun run_skargo(
+  skargo: String,
+  args: Array<String>,
+  cwd: String,
+): (Bool, String, String) {
+  p = Posix.Popen::create{
+    args => Array[skargo].concat(args),
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(cwd),
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess();
+  err = p.stderr.fromSome().read_to_string().fromSuccess();
+  (p.wait().success(), out, err)
+}
+
+// `skargo build --no-link` must emit IR units without producing a linked binary
+// in target/ or --out-dir, still build/run build scripts and .sklib deps, and
+// allow a subsequent normal build in the same target dir to link cleanly.
+@test
+fun test_no_link_build_and_recovery(): void {
+  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
+    print_string(
+      "skipping: merged-mode only, run `skargo test` in the dev profile",
+    );
+    return void
+  };
+
+  skargo = Environ.current_exe();
+  root = Path.join(kManifestDir, "target", "it-no-link");
+  _ = system(`rm -rf ${root}`);
+
+  dep_dir = Path.join(root, "dep");
+  app_dir = Path.join(root, "app");
+  out_dir = Path.join(root, "out");
+  target_dir = Path.join(root, "target");
+  write_file(
+    Path.join(dep_dir, "Skargo.toml"),
+    `[package]\nname = "nolink_dep"\nversion = "0.1.0"\n`,
+  );
+  write_file(
+    Path.join(dep_dir, "src/lib.sk"),
+    "module NoLinkDep;\nfun msg(): String {\n  \"ok\"\n}\nmodule end;\n",
+  );
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]\nname = "nolink_app"\nversion = "0.1.0"\n\n[dependencies]\nnolink_dep = { path = "../dep" }\n\n[[bin]]\nname = "nolink_app"\nmain = "NoLinkApp.main"\n`,
+  );
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "module NoLinkApp;\nuntracked fun main(): void {\n  print_raw(NoLinkDep.msg())\n}\nmodule end;\n",
+  );
+
+  // 1. One-shot --no-link build: emits IR under deps/ without linking or exporting.
+  (ok1, _, err1) = run_skargo(
+    skargo,
+    Array[
+      "build",
+      "--release",
+      "--one-shot",
+      "--no-link",
+      "--skcopt",
+      "--no-thinlto",
+      "--bin",
+      "nolink_app",
+      "--out-dir",
+      out_dir,
+      "--target-dir",
+      target_dir,
+    ],
+    app_dir,
+  );
+  T.expectTrue(ok1, `skargo build --no-link failed:\n${err1}`);
+  T.expectFalse(
+    FileSystem.exists(Path.join(out_dir, "nolink_app")),
+    "--no-link must not export binary to --out-dir",
+  );
+  T.expectFalse(
+    FileSystem.exists(Path.join(target_dir, "host/release/nolink_app")),
+    "--no-link must not create binary in target/host/release",
+  );
+  deps_dir = Path.join(target_dir, "host/release/deps");
+  ll_check = System.subprocess(
+    Array[
+      "sh",
+      "-c",
+      `ls "${deps_dir}"/nolink_app-*.objs/*.ll "${deps_dir}"/nolink_app-*.ll 2>/dev/null | head -n 1`,
+    ],
+  ).fromSuccess();
+  T.expectTrue(
+    !ll_check.stdout.trim().isEmpty(),
+    `--no-link must emit .ll IR under ${deps_dir}`,
+  );
+
+  // 2. Subsequent normal build in the same --target-dir links and exports cleanly.
+  (ok2, _, err2) = run_skargo(
+    skargo,
+    Array[
+      "build",
+      "--release",
+      "--one-shot",
+      "--skcopt",
+      "--no-thinlto",
+      "--bin",
+      "nolink_app",
+      "--out-dir",
+      out_dir,
+      "--target-dir",
+      target_dir,
+    ],
+    app_dir,
+  );
+  T.expectTrue(ok2, `follow-up linked build failed:\n${err2}`);
+  exported = Path.join(out_dir, "nolink_app");
+  T.expectTrue(FileSystem.exists(exported), "linked build must export binary");
+  run_res = System.subprocess(Array[exported]).fromSuccess();
+  T.expectEq(run_res.stdout, "ok");
+
+  // 3. Incremental --no-link build followed by normal incremental build recovers.
+  inc_target = Path.join(root, "target-inc");
+  (ok3, _, err3) = run_skargo(
+    skargo,
+    Array[
+      "build",
+      "--no-link",
+      "--bin",
+      "nolink_app",
+      "--target-dir",
+      inc_target,
+    ],
+    app_dir,
+  );
+  T.expectTrue(ok3, `incremental --no-link build failed:\n${err3}`);
+  T.expectFalse(
+    FileSystem.exists(Path.join(inc_target, "host/dev/nolink_app")),
+  );
+  (ok4, _, err4) = run_skargo(
+    skargo,
+    Array["build", "--bin", "nolink_app", "--target-dir", inc_target],
+    app_dir,
+  );
+  T.expectTrue(ok4, `incremental recovery build failed:\n${err4}`);
+  inc_bin = Path.join(inc_target, "host/dev/nolink_app");
+  T.expectTrue(FileSystem.exists(inc_bin));
+  T.expectEq(System.subprocess(Array[inc_bin]).fromSuccess().stdout, "ok");
+
+  _ = system(`rm -rf ${root}`)
+}
+
+module end;

@@ -1678,3 +1678,244 @@ register(
         default_warmup=0,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# 16. compiler/skargo-no-link (faster bump-bootstrap: --no-thinlto & --no-link)
+# ---------------------------------------------------------------------------
+
+
+def _prep_skargo_no_link(
+    cfg: RunConfig, tc: Toolchain, tag: str
+) -> Dict[str, Any]:
+    skc, skargo = ensure_skip_toolchain(cfg, tc)
+    help_res = subprocess.run(
+        [str(skargo), "build", "--help"],
+        capture_output=True,
+        text=True,
+        env={"PATH": tc.env_path},
+    )
+    if "--no-link" not in (help_res.stdout + help_res.stderr):
+        raise SkipBenchmark(f"{skargo} does not support --no-link")
+
+    skc_help = subprocess.run(
+        [str(skc), "--help"],
+        capture_output=True,
+        text=True,
+        env={"PATH": tc.env_path},
+    )
+    skc_help_text = skc_help.stdout + skc_help.stderr
+    has_no_thinlto = "--thinlto" in skc_help_text
+    has_ir_units = "llvm-ir-units" in skc_help_text
+
+    work_root = cfg.build_dir / f"skargo-no-link-{tag}"
+    deps_target = work_root / "deps-target"
+    manifest = cfg.repo_root / "skiplang" / "compiler" / "Skargo.toml"
+    env = os.environ.copy()
+    env["PATH"] = tc.env_path
+
+    # Pre-warm --release --one-shot --lib deps so timed runs isolate the
+    # skfmt binary build itself without rebuilding std/skc-lib.
+    subprocess.run(
+        [
+            str(skargo),
+            "build",
+            "--release",
+            "--one-shot",
+            "--lib",
+            "--manifest-path",
+            str(manifest),
+            "--target-dir",
+            str(deps_target),
+        ],
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deps_no_thinlto: Optional[Path] = None
+    if has_no_thinlto:
+        deps_no_thinlto = work_root / "deps-target-no-thinlto"
+        subprocess.run(
+            [
+                str(skargo),
+                "build",
+                "--release",
+                "--one-shot",
+                "--lib",
+                "--skcopt=--no-thinlto",
+                "--manifest-path",
+                str(manifest),
+                "--target-dir",
+                str(deps_no_thinlto),
+            ],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    return {
+        "skc": skc,
+        "skargo": skargo,
+        "manifest": manifest,
+        "deps_target": deps_target,
+        "deps_no_thinlto": deps_no_thinlto,
+        "work_root": work_root,
+        "has_no_thinlto": has_no_thinlto,
+        "has_ir_units": has_ir_units,
+    }
+
+
+def _copy_prewarmed_target(deps_target: Path, run_target: Path) -> None:
+    if run_target.exists():
+        shutil.rmtree(run_target)
+    shutil.copytree(deps_target, run_target)
+
+
+def _run_skargo_no_link(
+    prep: Dict[str, Any], cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    skargo: Path = prep["skargo"]
+    manifest: Path = prep["manifest"]
+    env = {"PATH": tc.env_path}
+
+    full_target = prep["work_root"] / "run-full-link"
+    _copy_prewarmed_target(prep["deps_target"], full_target)
+    full_res = run_timed_subprocess(
+        [
+            str(skargo),
+            "build",
+            "--release",
+            "--one-shot",
+            "--bin",
+            "skfmt",
+            "--manifest-path",
+            str(manifest),
+            "--target-dir",
+            str(full_target),
+        ],
+        env=env,
+    )
+
+    nolink_target = prep["work_root"] / "run-no-link"
+    _copy_prewarmed_target(prep["deps_target"], nolink_target)
+    nolink_res = run_timed_subprocess(
+        [
+            str(skargo),
+            "build",
+            "--release",
+            "--one-shot",
+            "--no-link",
+            "--bin",
+            "skfmt",
+            "--manifest-path",
+            str(manifest),
+            "--target-dir",
+            str(nolink_target),
+        ],
+        env=env,
+    )
+
+    if (nolink_target / "host" / "release" / "skfmt").is_file():
+        raise RuntimeError(
+            "skargo build --no-link unexpectedly produced a linked binary"
+        )
+    deps_dir = nolink_target / "host" / "release" / "deps"
+    ll_files = list(deps_dir.rglob("*.ll"))
+    if not ll_files:
+        raise RuntimeError("skargo build --no-link emitted no .ll IR files")
+    if prep["has_ir_units"]:
+        o_files = list(deps_dir.glob("skfmt-*.objs/*.o"))
+        if o_files:
+            raise RuntimeError(
+                "skargo build --no-link with --emit=llvm-ir-units produced .o files"
+            )
+
+    full_s = full_res["wall_s"]
+    nolink_s = nolink_res["wall_s"]
+    nolink_saved_pct = (
+        ((full_s - nolink_s) / full_s * 100.0) if full_s > 0.0 else 0.0
+    )
+
+    out: Dict[str, MetricResult] = {
+        "full_link_s": MetricResult.single(full_s, "s", "lower", 5.0),
+        "no_link_s": MetricResult.single(nolink_s, "s", "lower", 5.0),
+        "no_link_saved_pct": MetricResult.single(
+            nolink_saved_pct, "%", "higher", 5.0
+        ),
+    }
+
+    if prep["has_no_thinlto"] and prep["deps_no_thinlto"] is not None:
+        nt_target = prep["work_root"] / "run-no-thinlto"
+        _copy_prewarmed_target(prep["deps_no_thinlto"], nt_target)
+        nt_res = run_timed_subprocess(
+            [
+                str(skargo),
+                "build",
+                "--release",
+                "--one-shot",
+                "--skcopt=--no-thinlto",
+                "--bin",
+                "skfmt",
+                "--manifest-path",
+                str(manifest),
+                "--target-dir",
+                str(nt_target),
+            ],
+            env=env,
+        )
+        nt_s = nt_res["wall_s"]
+        nt_saved_pct = (
+            ((full_s - nt_s) / full_s * 100.0) if full_s > 0.0 else 0.0
+        )
+        out["no_thinlto_s"] = MetricResult.single(nt_s, "s", "lower", 5.0)
+        out["no_thinlto_saved_pct"] = MetricResult.single(
+            nt_saved_pct, "%", "higher", 5.0
+        )
+
+    if full_res["peak_rss_mb"] is not None:
+        out["full_link_rss_mb"] = MetricResult.single(
+            full_res["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    if nolink_res["peak_rss_mb"] is not None:
+        out["no_link_rss_mb"] = MetricResult.single(
+            nolink_res["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="compiler/skargo-no-link",
+        suite="compiler",
+        description=(
+            "skargo build --release --one-shot --bin skfmt: full ThinLTO link "
+            "vs --no-thinlto vs --no-link (--emit=llvm-ir-units)"
+        ),
+        source_paths=[
+            "skiplang/compiler/src/backend/Link.sk",
+            "skiplang/compiler/src/backend/Pipeline.sk",
+            "skiplang/compiler/src/backend/ContextGraphPipeline.sk",
+            "skiplang/skargo/src/build_runner.sk",
+            "skiplang/skargo/src/commands/build.sk",
+            "skiplang/skargo/src/compile_options.sk",
+            "skiplang/compiler/Makefile",
+            "bin/bump_bootstrap.sh",
+        ],
+        prs=[],
+        metrics_desc=[
+            "full_link_s",
+            "no_thinlto_s",
+            "no_link_s",
+            "no_thinlto_saved_pct",
+            "no_link_saved_pct",
+            "full_link_rss_mb",
+            "no_link_rss_mb",
+        ],
+        prepare_fn=_prep_skargo_no_link,
+        run_once_fn=_run_skargo_no_link,
+        tags=["skargo", "compiler", "bootstrap"],
+        default_runs=3,
+        default_warmup=0,
+    )
+)

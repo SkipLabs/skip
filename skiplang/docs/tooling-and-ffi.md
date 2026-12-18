@@ -32,7 +32,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 | Command | Alias | Key Flags & Behavior |
 | --- | --- | --- |
 | `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable), `--mcpu <CPU>`. Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
-| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--mcpu <CPU>`, `--one-shot` (see below). |
+| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--mcpu <CPU>`, `--one-shot`, `--no-link` (emit LLVM IR only for root binary/cdylib/test targets without linking or copying to `--out-dir`; passes `--emit=llvm-ir-units` when `skc` supports it). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
 | `skargo fmt` | — | Runs `skfmt -i` on all `*.sk` under package root (skips `target/` and `node_modules/`). |
@@ -123,7 +123,7 @@ module end;
 
 | Category | Flags | Notes |
 | --- | --- | --- |
-| Emission | `--emit <link\|sklib\|cdylib\|llvm-ir>`, `-o <PATH>`, `--sklib-name <N>`, `--[no-]link` | `--no-link` prints `---LINK_ARGS_BEGIN---`..`---LINK_ARGS_END---` on native. |
+| Emission | `--emit <link\|sklib\|cdylib\|llvm-ir\|llvm-ir-units>`, `-o <PATH>`, `--sklib-name <N>`, `--[no-]link` | `--no-link` prints `---LINK_ARGS_BEGIN---`..`---LINK_ARGS_END---` on native. `--emit=llvm-ir-units` writes per-unit `<output>.objs/*.ll` IR files in parallel (byte-identical to a normal link build) while skipping `clang++ -c` object compilation, `llvm-link`, and linking. |
 | Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. |
 | Target & libs | `--target <TRIPLE>`, `--mcpu <CPU>`, `--sysroot <DIR>`, `-l <name[=path]>`, `-L <DIR>`, `--[no-]std`, `--link-args "<ARGS>"` | `wasm32*` => 4-byte pointers, 8-byte stack align. `--mcpu <CPU>` (also readable from `SKC_MCPU`, omitted by default for portability) forwards `-march=<CPU>` on x86/x86_64 or `-mcpu=<CPU>` on aarch64/arm64/wasm32 (and `-mllvm -mcpu=<CPU>` to `wasm-ld` ThinLTO). |
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |

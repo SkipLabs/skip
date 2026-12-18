@@ -120,9 +120,21 @@ def test_dag_and_warden_step_keys() -> None:
         assert steps["promote-skc"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
         assert steps["promote-aux"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
 
-        # verify-tests saturates all 16 vCPUs of cpu-16x48gi during test runs
-        # (skargo test still caps --build-jobs at min(--jobs, 4)).
-        assert steps["verify-tests"]["env"]["SKARGO_JOBS"] == "16"
+        # All cpu-16x48gi build/verify steps saturate all 16 vCPUs across make,
+        # skargo, and skc clang++/lld workers.
+        for k in expected_keys[:-1]:
+            assert steps[k]["env"]["JOBS"] == "16"
+            assert steps[k]["env"]["SKARGO_JOBS"] == "16"
+            assert steps[k]["env"]["SKC_COMPILE_WORKERS"] == "16"
+        assert steps["verify-tests"]["env"]["SKARGO_BUILD_JOBS"] == "16"
+
+        # Compressed stage0 tarball and overlapped artifact/submodule setup.
+        assert gbb.STAGE0_TAR.endswith(".tar.gz")
+        for k in ("verify-fixpoint", "verify-tests", "verify-skfmt"):
+            assert "tar -xzf .buildkite-artifacts/stage0-toolchain.tar.gz" in (
+                steps[k]["command"]
+            )
+            assert 'wait "$_dl_s0_pid"' in steps[k]["command"]
 
         # No apt-install.sh, no write scopes in read-only steps, no URL tokens,
         # and blobless checkout carries the Warden extraHeader for promisor fetches.

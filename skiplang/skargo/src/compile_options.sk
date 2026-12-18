@@ -17,6 +17,9 @@ class BuildConfig{
   // Compile in a disposable SKStore.Context without a persistent `state.db`.
   // For builds whose state is never reused (bootstrap, CI).
   one_shot: Bool = false,
+  // Emit LLVM IR only for root binary/cdylib/test targets, skipping native
+  // object compilation (when skc supports --emit=llvm-ir-units) and linking.
+  no_link: Bool = false,
 } uses Equality, Hashable
 
 class CompileOptions{
@@ -73,6 +76,7 @@ fun build_config{
   mcpu: ?String = None(),
   mcpu_explicit: Bool = false,
   one_shot: Bool = false,
+  no_link: Bool = false,
 }: BuildConfig {
   BuildConfig{
     requested_arch => target_opt.map(t -> TargetTriple::fromString(t)),
@@ -84,6 +88,7 @@ fun build_config{
     mcpu,
     mcpu_explicit,
     one_shot,
+    no_link,
   };
 }
 
@@ -105,6 +110,7 @@ fun compile_options(args: Cli.ParseResults): CompileOptions {
     mcpu => resolve_mcpu(cli_mcpu, env_mcpu),
     mcpu_explicit,
     one_shot => args.getBool("one-shot", Some(false)),
+    no_link => !args.getBool("link", Some(true)),
   };
   filter = CompileFilter::from_raw_arguments(
     args.getBool("lib", Some(false)),
@@ -131,6 +137,13 @@ const kMcpuArg: Cli.Arg = Cli.Arg::string("mcpu")
 const kOneShotArg: Cli.Arg = Cli.Arg::bool("one-shot").about(
   "Compile in a disposable SKStore.Context without persistent state.db",
 );
+
+const kNoLinkArg: Cli.Arg = Cli.Arg::bool("link")
+  .negatable()
+  .default(true)
+  .about(
+    "Link final binary targets (use --no-link to emit LLVM IR only; build scripts and .sklib deps still build)",
+  );
 
 const kProfileArgs: Array<Cli.Arg> = Array[
   Cli.Arg::string("profile")

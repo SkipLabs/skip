@@ -313,6 +313,65 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
 
+    def test_skargo_no_link_and_no_thinlto_probes(self):
+        stage0_bin = self.root / "stage0/bin"
+        stage0_bin.mkdir(parents=True)
+        log = self.root / "skargo.log"
+
+        def write_stubs(*, supports_no_link, supports_no_thinlto):
+            skc_help = "--thinlto" if supports_no_thinlto else "--release"
+            skargo_help = (
+                "--link  Link final binaries (use --no-link)"
+                if supports_no_link
+                else "--one-shot"
+            )
+            skc_stub = stage0_bin / "skc"
+            skc_stub.write_text(f"#!/bin/sh\necho '{skc_help}'\n")
+            skc_stub.chmod(0o755)
+            skargo_stub = stage0_bin / "skargo"
+            skargo_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "$2" = "--help" ]; then\n'
+                f"  echo '{skargo_help}'\n"
+                "  exit 0\n"
+                "fi\n"
+                f'printf "%s\\n" "$*" > "{log}"\n'
+            )
+            skargo_stub.chmod(0o755)
+
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertIn("--no-link", args)
+        self.assertIn("--no-thinlto", args)
+
+        # Older stage0 without either flag omits both cleanly.
+        write_stubs(supports_no_link=False, supports_no_thinlto=False)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
+
+        # Default (flags = 0) never passes either even when stubs support them.
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make("STAGE_DEPS=0", "stage1/bin/skc")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
+
     def test_selective_promote_bins(self):
         result = self.make(
             "STAGE_DEPS=0", "PROMOTE_BINS=skc", "promote", "STAGE=1"
@@ -506,15 +565,16 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertNotEqual(run_check().returncode, 0)
         (build / "skc_cgu_9.ll").unlink()
 
-        # Simulate verify-fixpoint CI job where stage0-toolchain.tar only
-        # packages build/skc_out64.ll while bootstrap/skc_cgu_*.ll.gz comes
-        # from the bootstrap-ir-skc artifact.
+        # Simulate verify-fixpoint CI job where stage0-toolchain.tar.gz omits
+        # unpacked build/skc_*.ll files and bootstrap/skc_*.ll.gz comes solely
+        # from the bootstrap-ir artifact.
         (build / "skc_cgu_1.ll").unlink()
+        (build / "skc_out64.ll").unlink()
         res_gz = run_check()
         self.assertEqual(res_gz.returncode, 0, res_gz.stderr)
 
         # Mutating one reactive module must fail the promoted check even when
-        # shard 1 is read from bootstrap/skc_cgu_1.ll.gz.
+        # all shards are read from bootstrap/skc_*.ll.gz.
         (objs / "mod_c.ll").write_text(
             "define i64 @skc_c() {\n  ret i64 42\n}\n"
         )
