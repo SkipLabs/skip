@@ -3654,8 +3654,10 @@ mutable class Context private {
             0
           };
           !currentArrowTelemId = arrowTelemId;
-          this.unsafeMaybeGetDir(childName) match {
-          | None() -> void
+          (telemRecomputed, telemChanged) = this.unsafeMaybeGetDir(
+            childName,
+          ) match {
+          | None() -> (-1, -1)
           | Some(dir @ LazyDir _) ->
             invariant(parentName == childName);
             // This lazy directory may be invalidated several times before the
@@ -3665,7 +3667,7 @@ mutable class Context private {
             // dependencies between keys in this directory) enter a fresh batch.
             pendingReaders = this.dirtyReaders.maybeGet(dir.dirName);
             this.!dirtyReaders = this.dirtyReaders.remove(dir.dirName);
-            dir.update(this, pendingReaders)
+            dir.updateWithCounts(this, pendingReaders)
           | Some(child @ EagerDir _) ->
             parentMaps = child.parents.maybeGet(parentName) match {
             | None() ->
@@ -3678,7 +3680,7 @@ mutable class Context private {
             | Some(f) -> f
             };
             parent = this.unsafeGetEagerDir(parentName);
-            parent.update(
+            parent.updateWithCounts(
               this,
               this.dirty.maybeGet(parentName),
               this.dirtyReaders.maybeGet(parentName),
@@ -3688,7 +3690,14 @@ mutable class Context private {
           };
           if (arrowTelemId != 0) {
             !currentArrowTelemId = 0;
-            Telemetry.end(arrowTelemId, tickTelemId)
+            Telemetry.end(
+              arrowTelemId,
+              tickTelemId,
+              0,
+              0,
+              telemRecomputed,
+              telemChanged,
+            )
           };
           if (profile) {
             print_error(
@@ -6138,6 +6147,12 @@ class Contexts(
       deletedKeepTick = this.main.minFeedWatermark()
         .map(wm -> min(minTick, wm))
         .default(minTick);
+      if (Telemetry.isEnabled()) {
+        Telemetry.emitSnapshotLag(
+          this.main.getTick().value,
+          deletedKeepTick.value,
+        )
+      };
       !this.main = this.main.purgeDeletedDirs(deletedKeepTick).withPurgedFeeds(
         minTick,
       )

@@ -73,7 +73,14 @@ base class LazyDir protected {
   fun update(
     context: mutable Context,
     dirtyReadersOpt: ?SortedMap<DirName, KeySet>,
-  ): void;
+  ): void {
+    _ = this.updateWithCounts(context, dirtyReadersOpt)
+  }
+
+  fun updateWithCounts(
+    context: mutable Context,
+    dirtyReadersOpt: ?SortedMap<DirName, KeySet>,
+  ): (Int, Int);
 
   fun typed(): TLazyDir;
 }
@@ -843,15 +850,18 @@ class TLazyDir{
     }
   }
 
-  fun update(
+  fun updateWithCounts(
     context: mutable Context,
     dirtyReadersOpt: ?SortedMap<DirName, KeySet>,
-  ): void {
+  ): (Int, Int) {
+    recomputedCount = 0;
+    changedCount = 0;
     dirtyReadersOpt match {
     | None() -> void
     | Some(dirtyReaders) ->
       for (dirtyReaderDirName => dirtyReaderKeys in dirtyReaders) {
         for (key in this.castKeySet(dirtyReaderKeys)) {
+          !recomputedCount = recomputedCount + 1;
           oldValue = this.data.maybeGet(key);
           if (this.overlayBase.isSome()) {
             !this.overlayInvalidated = this.overlayInvalidated.set(key)
@@ -944,12 +954,14 @@ class TLazyDir{
               true
             };
             if (changed) {
+              !changedCount = changedCount + 1;
               context.updateDirtyReaders(Path::create(dirtyReaderDirName, key))
             }
           } else {
             // Default path: keep origin/main's exact operation order
             // (data.remove -> updateDirtyReaders -> removeDeps) and
             // unconditionally propagate.
+            !changedCount = changedCount + 1;
             this.entryBytes.maybeGet(key).each(b -> {
               nextTotal = this.cachedTotalBytes - b;
               !this.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
@@ -976,6 +988,7 @@ class TLazyDir{
     };
 
     context.setDir(this);
+    (recomputedCount, changedCount)
   }
 
   protected fun doGet(context: mutable Context, key: Key): LazyComputed<File> {
