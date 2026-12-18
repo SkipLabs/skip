@@ -1,0 +1,449 @@
+module Cli;
+
+class ValueFile(value: Value) extends SKStore.File
+
+// Per-key reactive environment handle backed by an input EagerDir.
+// Synced before `ctx.update()` so unchanged env vars cause zero invalidations
+// and mappers read only the keys they depend on via `ReadContext`.
+class EnvHandle(handle: SKStore.EHandle<SKStore.SID, SKStore.StringFile>) {
+  static fun create(
+    g: mutable SKStore.GraphContext,
+    dirName: SKStore.DirName = SKStore.DirName::create("/cli/env/"),
+  ): EnvHandle {
+    EnvHandle(g.input(SKStore.SID::keyType, SKStore.StringFile::type, dirName))
+  }
+
+  fun sync(
+    tx: mutable SKStore.TxContext,
+    allowlist: ?Array<String> = None(),
+  ): void {
+    next = mutable Map<String, String>[];
+    allowlist match {
+    | Some(names) ->
+      for (name in names) {
+        Environ.varOpt(name).each(v -> next.set(name, v))
+      }
+    | None() ->
+      for ((k, v) in Environ.vars()) {
+        next.set(k, v)
+      }
+    };
+    this.syncMap(tx, next)
+  }
+
+  fun syncMap(
+    tx: mutable SKStore.TxContext,
+    env: readonly Map<String, String>,
+  ): void {
+    existing = tx.keys(this.handle);
+    for (k in existing) {
+      if (!env.containsKey(k.value)) {
+        tx.remove(this.handle, k)
+      }
+    };
+    for (k => v in env) {
+      sid = SKStore.SID(k);
+      prev = tx.maybeGet(this.handle, sid);
+      if (prev.isNone() || prev.fromSome().value != v) {
+        tx.set(this.handle, sid, SKStore.StringFile(v))
+      }
+    }
+  }
+
+  fun get(r: mutable SKStore.ReadContext, name: String): ?String {
+    r.maybeGet(this.handle, SKStore.SID(name)).map(f -> f.value)
+  }
+
+  fun getOr(
+    r: mutable SKStore.ReadContext,
+    name: String,
+    default: String,
+  ): String {
+    this.get(r, name).default(default)
+  }
+}
+
+// Per-flag reactive CLI arguments handle backed by input EagerDirs.
+// Toggling an unrelated flag (e.g. --verbose) does not invalidate upstream
+// mappers that never read that flag key.
+class FlagsHandle(
+  flags: SKStore.EHandle<SKStore.SID, ValueFile>,
+  extra: SKStore.EHandle<SKStore.IID, SKStore.StringFile>,
+  meta: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+) {
+  static fun create(
+    g: mutable SKStore.GraphContext,
+    flagsDir: SKStore.DirName = SKStore.DirName::create("/cli/flags/"),
+    extraDir: SKStore.DirName = SKStore.DirName::create("/cli/extra/"),
+    metaDir: SKStore.DirName = SKStore.DirName::create("/cli/meta/"),
+  ): FlagsHandle {
+    FlagsHandle(
+      g.input(SKStore.SID::keyType, ValueFile::type, flagsDir),
+      g.input(SKStore.IID::keyType, SKStore.StringFile::type, extraDir),
+      g.input(SKStore.SID::keyType, SKStore.StringFile::type, metaDir),
+    )
+  }
+
+  fun sync(tx: mutable SKStore.TxContext, args: ParseResults): void {
+    // 1. Sync parsed flags per key (only write when changed).
+    for (k in tx.keys(this.flags)) {
+      if (!args.values.containsKey(k.value)) {
+        tx.remove(this.flags, k)
+      }
+    };
+    for (name => v in args.values) {
+      sid = SKStore.SID(name);
+      prev = tx.maybeGet(this.flags, sid);
+      if (prev.isNone() || prev.fromSome().value != v) {
+        tx.set(this.flags, sid, ValueFile(v))
+      }
+    };
+
+    // 2. Sync extra positional arguments.
+    oldExtraLen = tx.size(this.extra);
+    for (i in Range(args.extra.size(), oldExtraLen)) {
+      tx.remove(this.extra, SKStore.IID(i))
+    };
+    for ((i, s) in args.extra.items()) {
+      iid = SKStore.IID(i);
+      prev = tx.maybeGet(this.extra, iid);
+      if (prev.isNone() || prev.fromSome().value != s) {
+        tx.set(this.extra, iid, SKStore.StringFile(s))
+      }
+    };
+
+    // 3. Sync subcommand metadata.
+    subKey = SKStore.SID("subcommand");
+    args.subcommand match {
+    | Some(sub) ->
+      prev = tx.maybeGet(this.meta, subKey);
+      if (prev.isNone() || prev.fromSome().value != sub) {
+        tx.set(this.meta, subKey, SKStore.StringFile(sub))
+      }
+    | None() ->
+      if (tx.maybeGet(this.meta, subKey).isSome()) {
+        tx.remove(this.meta, subKey)
+      }
+    }
+  }
+
+  fun maybeGetValue(r: mutable SKStore.ReadContext, name: String): ?Value {
+    r.maybeGet(this.flags, SKStore.SID(name)).map(f -> f.value)
+  }
+
+  fun maybeGetString(r: mutable SKStore.ReadContext, name: String): ?String {
+    this.maybeGetValue(r, name) match {
+    | Some(StringValue(v)) -> Some(v)
+    | _ -> None()
+    }
+  }
+
+  fun getString(
+    r: mutable SKStore.ReadContext,
+    name: String,
+    default: String = "",
+  ): String {
+    this.maybeGetString(r, name).default(default)
+  }
+
+  fun maybeGetBool(r: mutable SKStore.ReadContext, name: String): ?Bool {
+    this.maybeGetValue(r, name) match {
+    | Some(BoolValue(v)) -> Some(v)
+    | _ -> None()
+    }
+  }
+
+  fun getBool(
+    r: mutable SKStore.ReadContext,
+    name: String,
+    default: Bool = false,
+  ): Bool {
+    this.maybeGetBool(r, name).default(default)
+  }
+
+  fun maybeGetInt(r: mutable SKStore.ReadContext, name: String): ?Int {
+    this.maybeGetValue(r, name) match {
+    | Some(IntValue(v)) -> Some(v)
+    | _ -> None()
+    }
+  }
+
+  fun getInt(
+    r: mutable SKStore.ReadContext,
+    name: String,
+    default: Int = 0,
+  ): Int {
+    this.maybeGetInt(r, name).default(default)
+  }
+
+  fun getArray(r: mutable SKStore.ReadContext, name: String): Array<String> {
+    this.maybeGetValue(r, name) match {
+    | Some(ArrayValue(v)) -> v
+    | _ -> Array[]
+    }
+  }
+
+  fun getSubcommand(r: mutable SKStore.ReadContext): ?String {
+    r.maybeGet(this.meta, SKStore.SID("subcommand")).map(f -> f.value)
+  }
+}
+
+base class FsState uses Equality {
+  children =
+  | FsMissing()
+  | FsUnreadable(
+    mtime: Int,
+    ctime: Int,
+    size: Int,
+    readAtSec: Int,
+    resolved: ?String,
+  )
+  | FsReadable(
+    mtime: Int,
+    ctime: Int,
+    size: Int,
+    readAtSec: Int,
+    resolved: ?String,
+    hashHi: UInt64,
+    hashLo: UInt64,
+    content: String,
+  )
+}
+
+class FsEntry(state: FsState) extends SKStore.File
+
+// On-demand reactive filesystem handle backed by a `LazyDir`.
+// Mappers read paths on demand (`read(r, path)`), recording exact per-path
+// dependencies without mid-update InputDir writes or imperative demand loops.
+// Paths are canonicalized lexically to absolute paths (collapsing `//` and
+// `/./` while preserving `..` and symlink segments) so `<symlink>/..` resolves
+// via the kernel AND symlink retargeting/removal is detected on `refresh(tx)`.
+// Before `update()` on subsequent runs, `refresh(tx)` checks only already-
+// materialized keys on disk via `(kind, mtime, ctime, size, readAtSec, XXH3)`
+// (git-style racy-clean detection) and calls `invalidateLazyKeys` (notifying
+// downstream readers) only when content or existence actually changed.
+class FsHandle(handle: SKStore.LHandle<SKStore.SID, FsEntry>) {
+  static fun normalizePath(path: String): String {
+    abs = if (Path.isAbsolute(path)) path else Path.join(getcwd(), path);
+    parts = mutable Vector<String>[];
+    for (seg in abs.split("/")) {
+      if (seg.isEmpty() || seg == ".") continue;
+      parts.push(seg)
+    };
+    if (parts.isEmpty()) "/" else "/" + parts.join("/")
+  }
+
+  static fun create(
+    g: mutable SKStore.GraphContext,
+    dirName: SKStore.DirName = SKStore.DirName::create("/cli/fs/"),
+  ): FsHandle {
+    lazyH = g.lazy(SKStore.SID::keyType, FsEntry::type, dirName, (_, _, key) ~> {
+      path = key.value;
+      readAtSec = Time.time();
+      FileSystem.stat(path) match {
+      | None() -> Array[FsEntry(FsMissing())]
+      | Some(st) ->
+        resolved = FileSystem.realpath(path);
+        if (!(st.kind() is FKRegular())) {
+          Array[
+            FsEntry(
+              FsUnreadable(st.mtime, st.ctime, st.size, readAtSec, resolved),
+            ),
+          ]
+        } else {
+          contentOpt = try {
+            Some(FileSystem.readTextFile(path))
+          } catch {
+          | _ -> None()
+          };
+          contentOpt match {
+          | None() ->
+            Array[
+              FsEntry(
+                FsUnreadable(st.mtime, st.ctime, st.size, readAtSec, resolved),
+              ),
+            ]
+          | Some(content) ->
+            h = XXH3.hash128String(content);
+            Array[
+              FsEntry(
+                FsReadable(
+                  st.mtime,
+                  st.ctime,
+                  st.size,
+                  readAtSec,
+                  resolved,
+                  h.hi(),
+                  h.lo(),
+                  content,
+                ),
+              ),
+            ]
+          }
+        }
+      }
+    });
+    FsHandle(lazyH)
+  }
+
+  fun read(r: mutable SKStore.ReadContext, path: String): ?String {
+    norm = static::normalizePath(path);
+    r.maybeGet(this.handle, SKStore.SID(norm)) match {
+    | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, content))) -> Some(content)
+    | _ -> None()
+    }
+  }
+
+  fun refresh(tx: mutable SKStore.TxContext): Int {
+    nowSec = Time.time();
+    toInvalidate = mutable Vector<SKStore.SID>[];
+    for (sid in tx.lazyKeys(this.handle)) {
+      tx.lazyMaybePeek(this.handle, sid) match {
+      | None() -> void
+      | Some(FsEntry(state)) ->
+        path = sid.value;
+        stOpt = FileSystem.stat(path);
+        (state, stOpt) match {
+        | (FsMissing(), None()) -> void
+        | (FsMissing(), Some _) -> toInvalidate.push(sid)
+        | (FsUnreadable(_, _, _, _, _), None()) -> toInvalidate.push(sid)
+        | (FsUnreadable(cm, cc, cs, readAtSec, cResolved), Some(st)) ->
+          resolved = FileSystem.realpath(path);
+          metaChanged =
+            st.mtime != cm ||
+            st.ctime != cc ||
+            st.size != cs ||
+            resolved != cResolved;
+          isRacy =
+            (cm >= readAtSec - 1 && cm <= readAtSec + 1) ||
+            (cc >= readAtSec - 1 && cc <= readAtSec + 1);
+          if (!(st.kind() is FKRegular())) {
+            if (metaChanged || (isRacy && nowSec > readAtSec)) {
+              _ = tx.updateLazyPureEntry(
+                this.handle,
+                sid,
+                FsEntry(
+                  FsUnreadable(st.mtime, st.ctime, st.size, nowSec, resolved),
+                ),
+              )
+            }
+          } else if (metaChanged || isRacy) {
+            readable = try {
+              _ = FileSystem.readTextFile(path);
+              true
+            } catch {
+            | _ -> false
+            };
+            if (readable) {
+              toInvalidate.push(sid)
+            } else if (metaChanged || nowSec > readAtSec) {
+              _ = tx.updateLazyPureEntry(
+                this.handle,
+                sid,
+                FsEntry(
+                  FsUnreadable(st.mtime, st.ctime, st.size, nowSec, resolved),
+                ),
+              )
+            }
+          }
+        | (FsReadable(_, _, _, _, _, _, _, _), None()) -> toInvalidate.push(sid)
+        | (
+          FsReadable(cm, cc, cs, readAtSec, cResolved, hHi, hLo, content),
+          Some(st),
+        ) ->
+          resolved = FileSystem.realpath(path);
+          metaChanged =
+            st.mtime != cm ||
+            st.ctime != cc ||
+            st.size != cs ||
+            resolved != cResolved;
+          isRacy =
+            (cm >= readAtSec - 1 && cm <= readAtSec + 1) ||
+            (cc >= readAtSec - 1 && cc <= readAtSec + 1);
+          if (!(st.kind() is FKRegular())) {
+            toInvalidate.push(sid)
+          } else if (metaChanged || isRacy) {
+            // Confirm content change via XXH3: catches same-second/same-size
+            // edits even when the next refresh occurs > 1s later, while
+            // mtime-only touches cut off without downstream invalidation.
+            readRes = try {
+              newContent = FileSystem.readTextFile(path);
+              h = XXH3.hash128String(newContent);
+              Some((h.hi(), h.lo()))
+            } catch {
+            | _ -> None()
+            };
+            readRes match {
+            | None() -> toInvalidate.push(sid)
+            | Some((newHi, newLo)) ->
+              if (newHi != hHi || newLo != hLo) {
+                toInvalidate.push(sid)
+              } else if (metaChanged || nowSec > readAtSec) {
+                // Content identical: advance stored `(mtime, ctime, size,
+                // readAtSec, resolved)` in place so once `nowSec > cm + 1`
+                // the entry stops being racy and avoids perpetual re-hashing.
+                _ = tx.updateLazyPureEntry(
+                  this.handle,
+                  sid,
+                  FsEntry(
+                    FsReadable(
+                      st.mtime,
+                      st.ctime,
+                      st.size,
+                      nowSec,
+                      resolved,
+                      hHi,
+                      hLo,
+                      content,
+                    ),
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    };
+    if (toInvalidate.isEmpty()) {
+      0
+    } else {
+      tx.invalidateLazyKeys(this.handle, toInvalidate.toArray())
+    }
+  }
+}
+
+// Reactive replacement for `Handle` / provider aliases historically stored in
+// `Context.globals` (e.g. swapping a FontSupplier or service provider).
+// Swapping a registered value automatically invalidates only mappers that read
+// that key.
+class RegistryHandle<K: SKStore.Key, V: SKStore.File>(
+  handle: SKStore.EHandle<K, V>,
+) {
+  static fun create(
+    g: mutable SKStore.GraphContext,
+    keyType: SKStore.Key ~> K,
+    fileType: SKStore.File ~> V,
+    dirName: SKStore.DirName,
+  ): RegistryHandle<K, V> {
+    RegistryHandle(g.input(keyType, fileType, dirName))
+  }
+
+  fun register(tx: mutable SKStore.TxContext, key: K, val: V): void {
+    prev = tx.maybeGet(this.handle, key);
+    if (prev.isNone() || native_eq(prev.fromSome(), val) != 0) {
+      tx.set(this.handle, key, val)
+    }
+  }
+
+  fun unregister(tx: mutable SKStore.TxContext, key: K): void {
+    if (tx.maybeGet(this.handle, key).isSome()) {
+      tx.remove(this.handle, key)
+    }
+  }
+
+  fun lookup(r: mutable SKStore.ReadContext, key: K): ?V {
+    r.maybeGet(this.handle, key)
+  }
+}
+
+module end;

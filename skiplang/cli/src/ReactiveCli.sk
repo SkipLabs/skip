@@ -1,0 +1,148 @@
+module Cli;
+
+class ReactiveCliHandles<AppHandles: frozen>(
+  env: EnvHandle,
+  flags: FlagsHandle,
+  fs: FsHandle,
+  app: AppHandles,
+)
+
+class ReactiveCliConfig{
+  envAllowlist: ?Array<String> = None(),
+  profile: SKStore.Profile = SKStore.Balanced(),
+  sync: Bool = false,
+  scopeName: SKStore.DirName = SKStore.DirName::create("/cli/app/"),
+}
+
+mutable class ReactiveCliSession<AppHandles: frozen>(
+  store: mutable SKStore.Store<ReactiveCliHandles<AppHandles>>,
+  config: ReactiveCliConfig,
+) {
+  mutable fun run<R>(
+    args: ParseResults,
+    onResult: (readonly SKStore.Context, ReactiveCliHandles<AppHandles>) -> R,
+    beforeUpdate: (
+      mutable SKStore.TxContext,
+      ReactiveCliHandles<AppHandles>,
+    ) ~> void = (_, _) ~> void,
+    envOverride: ?Map<String, String> = None(),
+  ): R {
+    allowlist = this.config.envAllowlist;
+    this.store.transactionAndRead(
+      (tx, h) ~> {
+        envOverride match {
+        | Some(envMap) ->
+          allowlist match {
+          | Some(names) ->
+            filtered = mutable Map<String, String>[];
+            for (name in names) {
+              envMap.maybeGet(name).each(v -> filtered.set(name, v))
+            };
+            h.env.syncMap(tx, filtered)
+          | None() -> h.env.syncMap(tx, envMap)
+          }
+        | None() -> h.env.sync(tx, allowlist)
+        };
+        h.flags.sync(tx, args);
+        beforeUpdate(tx, h);
+        _ = h.fs.refresh(tx)
+      },
+      onResult,
+    )
+  }
+
+  readonly fun read<R>(
+    f: (readonly SKStore.Context, ReactiveCliHandles<AppHandles>) -> R,
+  ): R {
+    this.store.read(f)
+  }
+
+  mutable fun close(): void {
+    this.store.close()
+  }
+}
+
+class ReactiveCli private () {
+  static fun parseCapacity(spec: String): ?Int {
+    trimmed = spec.trim();
+    if (trimmed.isEmpty()) return None();
+    chars = trimmed.chars();
+    last = chars[chars.size() - 1];
+    (numStr, mult) = last match {
+    | 'K' | 'k' -> (trimmed.take(trimmed.length() - 1), 1024)
+    | 'M' | 'm' -> (trimmed.take(trimmed.length() - 1), 1024 * 1024)
+    | 'G' | 'g' -> (trimmed.take(trimmed.length() - 1), 1024 * 1024 * 1024)
+    | _ -> (trimmed, 1)
+    };
+    numStr.toIntOption().flatMap(n -> {
+      if (n <= 0 || n > Int::max / mult) None() else Some(n * mult)
+    })
+  }
+
+  static fun durabilityFromArgs(
+    args: ParseResults,
+  ): (SKStore.Durability, ?String) {
+    capOpt = args.maybeGetString("capacity", false).map(rawCap ->
+      static::parseCapacity(rawCap) match {
+      | Some(v) -> v
+      | None() -> throw InvalidArgumentError(`--capacity '${rawCap}'`)
+      }
+    );
+    stateDbOpt = args.maybeGetString("state-db", false);
+    stateDbOpt.each(path -> {
+      if (path.trim().isEmpty()) {
+        throw InvalidArgumentError("--state-db (empty path)")
+      }
+    });
+    oneShot = args.maybeGetBool("one-shot", false).default(false);
+    if (oneShot) {
+      return (SKStore.InMemory(), None())
+    };
+    stateDbOpt match {
+    | None() -> (SKStore.InMemory(), None())
+    | Some(path) ->
+      slot = args.maybeGetString("slot", false).flatMap(s ->
+        if (s.isEmpty()) None() else Some(s)
+      );
+      (SKStore.Persistent(path, None(), capOpt), slot)
+    }
+  }
+
+  // Open a reactive CLI session backed by `SKStore.Store` + `GraphBuilder`.
+  // Pre-flight argument parsing (`cmd.parseArgs()`) runs BEFORE `open`, so
+  // `--help` or invalid flags never open or create a `state.db`.
+  // When `--state-db <path>` is passed:
+  // - Cross-binary hot-reload is handled automatically by `GraphBuilder`
+  //   reconciliation + vtable arena.
+  // - Multi-process coordination on a shared `state.db` is handled natively by
+  //   `palloc.c` (`<path>.lock`) and optional `--slot <name>` (`Contexts.named`).
+  static fun open<AppHandles: frozen>(
+    args: ParseResults,
+    build: (
+      mutable SKStore.GraphContext,
+      EnvHandle,
+      FlagsHandle,
+      FsHandle,
+    ) ~> AppHandles,
+    config: ReactiveCliConfig = ReactiveCliConfig{},
+  ): mutable ReactiveCliSession<AppHandles> {
+    (durability, slot) = static::durabilityFromArgs(args);
+    store = SKStore.Store::openFun{
+      build => g ~> {
+        env = EnvHandle::create(g);
+        flags = FlagsHandle::create(g);
+        fs = FsHandle::create(g);
+        app = build(g, env, flags, fs);
+        ReactiveCliHandles(env, flags, fs, app)
+      },
+      durability,
+      profile => config.profile,
+      sync => config.sync,
+      scopeName => config.scopeName,
+      named => slot,
+    };
+    mutable ReactiveCliSession(store, config)
+  }
+}
+
+module end;

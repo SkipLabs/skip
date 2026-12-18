@@ -204,6 +204,34 @@ class Command(
     )
   }
 
+  // Register standard reactive CLI flags (--state-db, --slot, --one-shot,
+  // --capacity) parsed in pre-flight before opening any persistent heap.
+  fun reactiveArgs(): this {
+    this.args(
+      Array[
+        Cli.Arg::string("state-db")
+          .long("state-db")
+          .value_name("FILE")
+          .about("Persistent state.db file for incremental & hot-reload runs")
+          .global(),
+        Cli.Arg::string("slot")
+          .long("slot")
+          .value_name("NAME")
+          .about("Named Context slot inside a shared multi-process --state-db")
+          .global(),
+        Cli.Arg::bool("one-shot")
+          .long("one-shot")
+          .about("Run in an ephemeral in-memory context without state.db")
+          .global(),
+        Cli.Arg::string("capacity")
+          .long("capacity")
+          .value_name("SIZE")
+          .about("Override runtime heap capacity (bytes, or with K/M/G suffix)")
+          .global(),
+      ],
+    )
+  }
+
   fun parseArgs(): ParseResults {
     res = parseArgs(this);
 
