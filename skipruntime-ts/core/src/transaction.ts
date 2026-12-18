@@ -143,7 +143,24 @@ function safeAbortFork(fork: TransactionForkTarget): void {
   }
 }
 
-function cloneJson<T extends Json | null>(value: T): T {
+const MAX_JSON_DEPTH = 256;
+const MAX_JSON_NODES = 1_000_000;
+
+function cloneJson<T extends Json | null>(
+  value: T,
+  depth = 0,
+  budget = { nodes: 0 },
+): T {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
   if (value === null || (value as unknown) === undefined) {
     return null as unknown as T;
   }
@@ -151,14 +168,16 @@ function cloneJson<T extends Json | null>(value: T): T {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => cloneJson(item)) as unknown as T;
+    return value.map((item) =>
+      cloneJson(item, depth + 1, budget),
+    ) as unknown as T;
   }
   const copy: Record<string, Json | null> = {};
   for (const [k, v] of Object.entries(
     value as Record<string, Json | null | undefined>,
   )) {
     Object.defineProperty(copy, k, {
-      value: cloneJson(v ?? null),
+      value: cloneJson(v ?? null, depth + 1, budget),
       enumerable: true,
       writable: true,
       configurable: true,
@@ -170,7 +189,19 @@ function cloneJson<T extends Json | null>(value: T): T {
 function cloneStrictJson(
   value: unknown,
   seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
 ): Json | null {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
   if (value === undefined) {
     throw new SkipError("Expected a JSON-serializable value, got undefined.");
   }
@@ -207,7 +238,10 @@ function cloneStrictJson(
           );
         }
         const elem: unknown = value[i];
-        arr[i] = elem === undefined ? null : cloneStrictJson(elem, seen);
+        arr[i] =
+          elem === undefined
+            ? null
+            : cloneStrictJson(elem, seen, depth + 1, budget);
       }
       return arr as Json;
     }
@@ -220,7 +254,8 @@ function cloneStrictJson(
     const out: { [k: string]: Json | null } = {};
     for (const [k, v] of Object.entries(value)) {
       Object.defineProperty(out, k, {
-        value: v === undefined ? null : cloneStrictJson(v, seen),
+        value:
+          v === undefined ? null : cloneStrictJson(v, seen, depth + 1, budget),
         enumerable: true,
         writable: true,
         configurable: true,

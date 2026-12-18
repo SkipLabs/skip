@@ -5,6 +5,7 @@ import {
   LoadStatus,
   ServiceDefinition,
   ServiceInstanceImpl,
+  SkipError,
   SkipNonUniqueValueError,
   SubscriptionID,
   ToBinding,
@@ -1084,6 +1085,131 @@ describe("ToBinding", () => {
         });
       } finally {
         toBinding.deleteHandle(okHandle);
+      }
+    });
+
+    it("rejects excessively deep or exponentially shared-DAG JSON in cloneJsonValue and validateAsyncFunctionParam", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_Context__asyncCall: () =>
+          converter.exportJSON({ status: "ok", value: 1 }),
+        SkipRuntime_Runtime__update: () =>
+          converter.exportJSON([]) as unknown as Pointer<Internal.CJSON>,
+      });
+
+      class DeepParamAsync implements AsyncFunction<number, number> {
+        constructor(public readonly param: unknown) {}
+
+        compute(): Promise<number> {
+          return Promise.resolve(1);
+        }
+      }
+
+      // 1. Deeply nested object (> 256 levels)
+      let deep: Record<string, unknown> = Object.freeze({ leaf: 1 });
+      for (let i = 0; i < 300; i++) {
+        deep = Object.freeze({ next: deep });
+      }
+
+      // 2. Shared binary DAG (depth 22 -> 2^22 > 4M expanded nodes)
+      let dag: unknown = 1;
+      for (let i = 0; i < 22; i++) {
+        dag = Object.freeze([dag, dag]);
+      }
+
+      // validateAsyncFunctionParam rejects both deep and DAG payloads
+      for (const [label, payload, pattern] of [
+        ["deep", deep, /maximum nesting depth/],
+        ["dag", dag, /maximum node budget/],
+      ] as const) {
+        const mapper: JSONMapper = {
+          mapEntry: (_key, _values, ctx: Context) => {
+            ctx.asyncCall(DeepParamAsync, 1, payload as never);
+            return [];
+          },
+        };
+        const h = toBinding.register({
+          name: `BoundParam_${label}`,
+          object: mapper,
+          params: [],
+        } as HandlerInfo<JSONMapper>);
+        try {
+          let caught: unknown = null;
+          try {
+            await toBinding.runAsync(() => {
+              toBinding.SkipRuntime_Mapper__mapEntry(
+                h,
+                converter.exportJSON(1),
+                1 as unknown as Pointer<Internal.NonEmptyIterator>,
+              );
+              return converter.exportJSON([]);
+            });
+          } catch (err: unknown) {
+            caught = err;
+          }
+          expect(caught).toBeA(SkipError);
+          expect((caught as Error).message).toMatchRegex(pattern);
+        } finally {
+          toBinding.deleteHandle(h);
+        }
+      }
+
+      // cloneJsonValue (via ServiceInstanceImpl.update) rejects both deep and DAG payloads
+      const def = new ServiceDefinition(
+        {
+          inputs: { in: new InputDefinition([]) },
+          resources: {},
+          createGraph: (inputs) => inputs,
+        },
+        new Map(),
+      );
+      const instance = new ServiceInstanceImpl(toBinding, null, def);
+
+      let deepUpdateErr: unknown = null;
+      try {
+        await instance.update("in", [["k", [deep as Json]]]);
+      } catch (err: unknown) {
+        deepUpdateErr = err;
+      }
+      expect(deepUpdateErr).toBeA(SkipError);
+      expect((deepUpdateErr as Error).message).toMatchRegex(
+        /maximum nesting depth/,
+      );
+
+      let dagUpdateErr: unknown = null;
+      try {
+        await instance.update("in", [["k", [dag as Json]]]);
+      } catch (err: unknown) {
+        dagUpdateErr = err;
+      }
+      expect(dagUpdateErr).toBeA(SkipError);
+      expect((dagUpdateErr as Error).message).toMatchRegex(
+        /maximum node budget/,
+      );
+
+      // cloneStrictJson (via Transaction.update) rejects both deep and DAG payloads
+      const tx = instance.startTransaction();
+      try {
+        let txDeepErr: unknown = null;
+        try {
+          await tx.update("in", [["k", [deep as Json]]]);
+        } catch (err: unknown) {
+          txDeepErr = err;
+        }
+        expect(txDeepErr).toBeA(SkipError);
+        expect((txDeepErr as Error).message).toMatchRegex(
+          /maximum nesting depth/,
+        );
+
+        let txDagErr: unknown = null;
+        try {
+          await tx.update("in", [["k", [dag as Json]]]);
+        } catch (err: unknown) {
+          txDagErr = err;
+        }
+        expect(txDagErr).toBeA(SkipError);
+        expect((txDagErr as Error).message).toMatchRegex(/maximum node budget/);
+      } finally {
+        await tx.abort();
       }
     });
   });

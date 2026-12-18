@@ -643,7 +643,25 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
   }
 }
 
-function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
+const MAX_JSON_DEPTH = 256;
+const MAX_JSON_NODES = 1_000_000;
+
+function cloneJsonValue(
+  value: unknown,
+  seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
+): Json | null {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
   if (value === undefined) {
     throw new SkipError("Expected a JSON-serializable value, got undefined.");
   }
@@ -680,7 +698,10 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
           );
         }
         const elem: unknown = value[i];
-        arr[i] = elem === undefined ? null : cloneJsonValue(elem, seen);
+        arr[i] =
+          elem === undefined
+            ? null
+            : cloneJsonValue(elem, seen, depth + 1, budget);
       }
       return arr as Json;
     }
@@ -693,7 +714,8 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
     const out: { [k: string]: Json | null } = {};
     for (const [k, v] of Object.entries(value)) {
       Object.defineProperty(out, k, {
-        value: v === undefined ? null : cloneJsonValue(v, seen),
+        value:
+          v === undefined ? null : cloneJsonValue(v, seen, depth + 1, budget),
         enumerable: true,
         writable: true,
         configurable: true,
@@ -708,7 +730,19 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
 function validateAsyncFunctionParam(
   value: unknown,
   seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
 ): void {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `AsyncFunction parameter exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `AsyncFunction parameter exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
   if (
     value instanceof EagerCollectionImpl ||
     value instanceof LazyCollectionImpl
@@ -763,7 +797,7 @@ function validateAsyncFunctionParam(
             `AsyncFunction parameter array has empty slot at index ${i}.`,
           );
         }
-        validateAsyncFunctionParam(value[i], seen);
+        validateAsyncFunctionParam(value[i], seen, depth + 1, budget);
       }
       return;
     }
@@ -788,6 +822,8 @@ function validateAsyncFunctionParam(
       validateAsyncFunctionParam(
         (value as Record<string, unknown>)[name],
         seen,
+        depth + 1,
+        budget,
       );
     }
   } finally {
@@ -963,13 +999,14 @@ class ContextImpl implements Context {
     key: K,
     ...params: Params
   ): DepSafeOf<V> {
-    // Validate write state and export key before registering the handle so
-    // any failure here cannot leak a JS handle.
+    // Validate write state and parameters before instantiating or registering
+    // the handle so hostile deep/DAG/cyclic parameters cannot overwhelm
+    // checkOrCloneParam or leak a JS handle.
     this.#refs.assertInAsyncWrite();
-    const fnObj = instantiateUserObject("AsyncFunction", fn, params);
-    for (const param of fnObj.params) {
+    for (const param of params) {
       validateAsyncFunctionParam(param);
     }
+    const fnObj = instantiateUserObject("AsyncFunction", fn, params);
     const skjson = this.#refs.json();
     const skKey = skjson.exportJSON(key);
     const handle = this.#refs.handles.register(fnObj);
