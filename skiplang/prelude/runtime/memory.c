@@ -217,6 +217,24 @@ static inline uintptr_t sk32_limit_from_pages(size_t pages) {
   return (uintptr_t)pages * (uintptr_t)SK32_SEG_SIZE;
 }
 
+static inline int sk32_bump_would_oom(size_t bytes, uintptr_t* out_aligned) {
+  uintptr_t cur = (uintptr_t)bump_pointer;
+  if (cur > UINTPTR_MAX - SK32_SEG_MASK) return 1;
+  uintptr_t aligned = (cur + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+  if (bytes > UINTPTR_MAX - aligned) return 1;
+  uintptr_t limit = (uintptr_t)heap_end;
+#ifdef __wasm__
+  if (limit == 0) {
+    size_t pages = __builtin_wasm_memory_size(0);
+    if (pages == 0) return 1;
+    limit = sk32_limit_from_pages(pages);
+  }
+#endif
+  if (limit != 0 && aligned + bytes > limit) return 1;
+  if (out_aligned != NULL) *out_aligned = aligned;
+  return 0;
+}
+
 static void sk32_mark_segs_bitmap(sk32_seg_t* head, size_t* min_word,
                                   size_t* max_word, size_t* seen) {
   for (sk32_seg_t* seg = head; seg != NULL; seg = seg->next) {
@@ -355,19 +373,8 @@ static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
 }
 
 static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc) {
-  uintptr_t cur = (uintptr_t)bump_pointer;
-  if (cur > UINTPTR_MAX - SK32_SEG_MASK) {
-    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
-  }
-  uintptr_t aligned = (cur + SK32_SEG_MASK) & ~SK32_SEG_MASK;
-  uintptr_t limit = (uintptr_t)heap_end;
-#ifdef __wasm__
-  if (limit == 0) {
-    limit = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
-  }
-#endif
-  if (bytes > UINTPTR_MAX - aligned ||
-      (limit != 0 && aligned + bytes > limit)) {
+  uintptr_t aligned = 0;
+  if (sk32_bump_would_oom(bytes, &aligned)) {
     if (bytes == SK32_SEG_SIZE) {
       if (is_persistent && sk32_quarantine_p_segs != NULL) {
         return sk32_pop_seg(&sk32_quarantine_p_segs,
@@ -513,19 +520,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
     total_size += chunk_sz;
     return lptr;
   }
-  uintptr_t cur_bp = (uintptr_t)bump_pointer;
-  uintptr_t lim = (uintptr_t)heap_end;
-#ifdef __wasm__
-  if (lim == 0) {
-    lim = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
-  }
-#endif
-  int oom_would_hit = cur_bp > UINTPTR_MAX - SK32_SEG_MASK;
-  if (!oom_would_hit) {
-    uintptr_t aligned_bp = (cur_bp + SK32_SEG_MASK) & ~SK32_SEG_MASK;
-    oom_would_hit = ext_bytes > UINTPTR_MAX - aligned_bp ||
-                    (lim != 0 && aligned_bp + ext_bytes > lim);
-  }
+  int oom_would_hit = sk32_bump_would_oom(ext_bytes, NULL);
   int ran_oom_gc = 0;
   if (oom_would_hit) {
     if (is_persistent) {

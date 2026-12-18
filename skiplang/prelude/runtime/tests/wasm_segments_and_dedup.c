@@ -469,6 +469,85 @@ int check_wasm_segments_and_dedup(void) {
   if (sk32_limit_from_pages(65537) != UINTPTR_MAX) return 45;
   if (sk32_coalesce_free_segs_for(0, 0) != NULL) return 46;
 
+  // 11. sk32_bump_segs must exhaust fallbacks instead of early-throwing when
+  //     bump_pointer is in the final 64 KiB (cur > UINTPTR_MAX -
+  //     SK32_SEG_MASK).
+  {
+    void* seg_held[128];
+    size_t seg_n = 0;
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 47;
+    void* lg_held[64];
+    size_t lg_sz[64];
+    size_t lg_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+    // Check sk32_bump_would_oom boundary arithmetic near 4 GiB.
+    unsigned char* saved_bp = bump_pointer;
+    unsigned char* saved_end = heap_end;
+    heap_end = (unsigned char*)UINTPTR_MAX;
+    uintptr_t aligned = 0;
+    bump_pointer = (unsigned char*)(uintptr_t)0xFFFE0000U;
+    if (sk32_bump_would_oom(SK32_SEG_SIZE, &aligned) != 0 ||
+        aligned != (uintptr_t)0xFFFE0000U) {
+      bump_pointer = saved_bp;
+      heap_end = saved_end;
+      return 48;
+    }
+    bump_pointer = (unsigned char*)(uintptr_t)0xFFFF0000U;
+    if (sk32_bump_would_oom(SK32_SEG_SIZE, NULL) != 1) {
+      bump_pointer = saved_bp;
+      heap_end = saved_end;
+      return 49;
+    }
+    bump_pointer = saved_bp;
+    heap_end = saved_end;
+
+    // Small allocation at cur = 0xFFFF0001 must drain a free 256 KiB block.
+    void* b256 = sk_malloc(256 * 1024);
+    sk_free_size(b256, 256 * 1024);
+    saved_bp = bump_pointer;
+    saved_end = heap_end;
+    bump_pointer = (unsigned char*)(uintptr_t)0xFFFF0001U;
+    void* small_obj = sk_malloc(64);
+    bump_pointer = saved_bp;
+    heap_end = saved_end;
+    if (small_obj == NULL || sk32_free_seg_count != 3) return 50;
+    sk_free_size(small_obj, 64);
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+
+    // Large allocation at cur = 0xFFFF0001 must coalesce two contiguous 128 KiB
+    // blocks rather than throwing early in sk32_bump_segs.
+    void* c1 = sk_malloc(128 * 1024);
+    void* c2 = sk_malloc(128 * 1024);
+    sk_free_size(c1, 128 * 1024);
+    sk_free_size(c2, 128 * 1024);
+    saved_bp = bump_pointer;
+    saved_end = heap_end;
+    bump_pointer = (unsigned char*)(uintptr_t)0xFFFF0001U;
+    void* big_obj = sk_malloc(256 * 1024);
+    bump_pointer = saved_bp;
+    heap_end = saved_end;
+    if (big_obj != c1) return 51;
+    sk_free_size(big_obj, 256 * 1024);
+
+    for (size_t i = 0; i < lg_n; i++) {
+      sk_free_size(lg_held[i], lg_sz[i]);
+    }
+    for (size_t i = 0; i < seg_n; i++) {
+      sk_free_size(seg_held[i], SK32_SEG_SIZE);
+    }
+  }
+
   if (total_size != baseline_total_size) return 36;
   return 0;
 }
