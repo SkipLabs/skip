@@ -129,6 +129,8 @@ private class DemandMeta(
   gcConfig: DemandGCConfig,
 ) extends File
 
+private class DemandVisiting(keys: SortedSet<DemandKey>) extends File
+
 class DemandGraph private (
   root: DirName,
   private entriesHdl: EHandle<DemandKey, DemandEntry>,
@@ -142,33 +144,58 @@ class DemandGraph private (
     root: DirName,
     gcConfig: DemandGCConfig = DemandGCConfig{},
   ): DemandGraph {
+    entriesDir = root.sub("entries");
+    leasesDir = root.sub("leases");
+    garbageDir = root.sub("garbage");
+    dirOwnersDir = root.sub("dir_owners");
+    metaDir = root.sub("meta");
+    for (d in Array[entriesDir, leasesDir, garbageDir, dirOwnersDir, metaDir]) {
+      invariant(
+        context.unsafeMaybeGetDir(d).isNone(),
+        `DemandGraph already exists at ${root}; use DemandGraph::open instead`,
+      )
+    };
     entriesHdl = context.mkdir(
       DemandKey::keyType,
       DemandEntry::type,
-      root.sub("entries"),
+      entriesDir,
     );
-    leasesHdl = context.mkdir(
-      SID::keyType,
-      DemandLeaseRecord::type,
-      root.sub("leases"),
-    );
+    leasesHdl = context.mkdir(SID::keyType, DemandLeaseRecord::type, leasesDir);
     garbageHdl = context.mkdir(
       SID::keyType,
       DemandGarbageEntry::type,
-      root.sub("garbage"),
+      garbageDir,
     );
-    dirOwnersHdl = context.mkdir(
-      SID::keyType,
-      DemandKey::type,
-      root.sub("dir_owners"),
-    );
+    dirOwnersHdl = context.mkdir(SID::keyType, DemandKey::type, dirOwnersDir);
     metaHdl = context.mkdir(
       UnitID::keyType,
       DemandMeta::type,
-      root.sub("meta"),
+      metaDir,
       Array[(UnitID::singleton, DemandMeta(0, 0, 0, 0, gcConfig.normalized()))],
     );
     DemandGraph(root, entriesHdl, leasesHdl, garbageHdl, dirOwnersHdl, metaHdl)
+  }
+
+  static fun open(context: readonly Context, root: DirName): DemandGraph {
+    entriesDir = root.sub("entries");
+    leasesDir = root.sub("leases");
+    garbageDir = root.sub("garbage");
+    dirOwnersDir = root.sub("dir_owners");
+    metaDir = root.sub("meta");
+    for (d in Array[entriesDir, leasesDir, garbageDir, dirOwnersDir, metaDir]) {
+      invariant(
+        context.unsafeMaybeGetEagerDir(d).isSome(),
+        `DemandGraph internal directory missing at ${d}; call DemandGraph::create first`,
+      )
+    };
+    DemandGraph(
+      root,
+      EHandle(DemandKey::keyType, DemandEntry::type, entriesDir),
+      EHandle(SID::keyType, DemandLeaseRecord::type, leasesDir),
+      EHandle(SID::keyType, DemandGarbageEntry::type, garbageDir),
+      EHandle(SID::keyType, DemandKey::type, dirOwnersDir),
+      EHandle(UnitID::keyType, DemandMeta::type, metaDir),
+    )
   }
 
   private fun maybeGetEntry(
@@ -214,6 +241,77 @@ class DemandGraph private (
     SID(dirName.id.toString())
   }
 
+  private fun visitingGlobalName(): String {
+    `__demand_graph_visiting_${this.root.id}`
+  }
+
+  private fun getVisiting(context: readonly Context): SortedSet<DemandKey> {
+    context.getGlobal(this.visitingGlobalName()) match {
+    | Some(DemandVisiting(keys)) -> keys
+    | _ -> SortedSet[]
+    }
+  }
+
+  private fun setVisiting(
+    context: mutable Context,
+    keys: SortedSet<DemandKey>,
+  ): void {
+    name = this.visitingGlobalName();
+    if (keys.isEmpty()) {
+      context.removeGlobal(name)
+    } else {
+      context.setGlobal(name, DemandVisiting(keys))
+    }
+  }
+
+  private fun ensureFeed(
+    context: mutable Context,
+    key: DemandKey,
+    feedMinRetainedTicks: ?Int,
+  ): void {
+    feedMinRetainedTicks match {
+    | None() -> void
+    | Some(minTicks) ->
+      this.entriesHdl.unsafeMaybeGet(context, key) match {
+      | Some(entry) if (entry.feedName.isNone()) ->
+        fn = this.allocFeedName(context);
+        FeedDir::bind(context, fn, entry.dirName, minTicks);
+        this.entriesHdl.writeArray(
+          context,
+          key,
+          Array[entry with {feedName => Some(fn)}],
+        )
+      | _ -> void
+      }
+    }
+  }
+
+  private fun promoteExistingLease(
+    context: mutable Context,
+    id: String,
+    existing: DemandLeaseRecord,
+    recipe: DemandRecipe,
+  ): DemandLease {
+    if (existing.key != recipe.key) {
+      throw DemandLeaseConflictError(id, existing.key, recipe.key)
+    };
+    this.ensureFeed(context, recipe.key, recipe.feedMinRetainedTicks);
+    sid = SID(id);
+    if (this.garbageHdl.unsafeMaybeGet(context, sid).isSome()) {
+      this.garbageHdl.writeArray(context, sid, Array[]);
+      meta = this.getMeta(context);
+      gen = meta.nextLeaseGen + 1;
+      this.setMeta(context, meta with {nextLeaseGen => gen});
+      this.leasesHdl.writeArray(
+        context,
+        sid,
+        Array[DemandLeaseRecord(recipe.key, gen)],
+      );
+      return DemandLease(id, recipe.key, gen)
+    };
+    DemandLease(id, recipe.key, existing.gen)
+  }
+
   // Acquire a leaf lease on `recipe`. Materializes any unmaterialized nodes in
   // topological order (upstreams before downstream), sharing any already-live
   // or warm nodes with matching `DemandKey` in O(1).
@@ -227,36 +325,23 @@ class DemandGraph private (
     optLeaseId match {
     | Some(id) ->
       sid = SID(id);
-      this.leasesHdl.maybeGet(context, sid) match {
+      this.leasesHdl.unsafeMaybeGet(context, sid) match {
       | Some(existing) ->
-        if (existing.key != recipe.key) {
-          throw DemandLeaseConflictError(id, existing.key, recipe.key)
-        };
-        if (this.garbageHdl.maybeGet(context, sid).isSome()) {
-          this.garbageHdl.writeArray(context, sid, Array[])
-        };
-        return DemandLease(id, recipe.key, existing.gen)
+        return this.promoteExistingLease(context, id, existing, recipe)
       | None() -> void
       }
     | None() -> void
     };
-    visiting = mutable UnorderedSet<String>[];
-    _ = this.acquireNode(context, recipe, visiting);
+    _ = this.acquireNode(context, recipe);
     // Re-check explicit `optLeaseId` after `acquireNode` in case a reentrant
     // `materialize` callback bound the same lease ID.
     optLeaseId match {
     | Some(id) ->
       sid = SID(id);
-      this.leasesHdl.maybeGet(context, sid) match {
+      this.leasesHdl.unsafeMaybeGet(context, sid) match {
       | Some(existing) ->
         this.decrementNode(context, recipe.key);
-        if (existing.key != recipe.key) {
-          throw DemandLeaseConflictError(id, existing.key, recipe.key)
-        };
-        if (this.garbageHdl.maybeGet(context, sid).isSome()) {
-          this.garbageHdl.writeArray(context, sid, Array[])
-        };
-        return DemandLease(id, recipe.key, existing.gen)
+        return this.promoteExistingLease(context, id, existing, recipe)
       | None() -> void
       }
     | None() -> void
@@ -272,7 +357,7 @@ class DemandGraph private (
       cand = loop {
         !seq = seq + 1;
         nextId = `lease_${seq}`;
-        if (this.leasesHdl.maybeGet(context, SID(nextId)).isNone()) {
+        if (this.leasesHdl.unsafeMaybeGet(context, SID(nextId)).isNone()) {
           break nextId
         }
       };
@@ -294,9 +379,9 @@ class DemandGraph private (
     context: mutable Context,
     dirName: DirName,
   ): void {
-    coDirs = context.unsafeMaybeGetEagerDir(dirName) match {
-    | Some(d) -> d.coDirs
-    | None() -> Array<DirName>[]
+    coDirs = context.unsafeMaybeGetDir(dirName) match {
+    | Some(d @ EagerDir _) -> d.coDirs
+    | _ -> Array<DirName>[]
     };
     if (context.unsafeMaybeGetDir(dirName).isSome()) {
       context.dropDir(dirName)
@@ -312,19 +397,17 @@ class DemandGraph private (
   private fun acquireNode(
     context: mutable Context,
     recipe: DemandRecipe,
-    visiting: mutable UnorderedSet<String>,
   ): DirName {
     key = recipe.key;
-    keyId = key.canonicalId();
-    if (visiting.contains(keyId)) {
+    visiting = this.getVisiting(context);
+    if (visiting.contains(key)) {
       throw DemandGraphCycleError(key)
     };
     // Check upstream keys against `visiting` before validating `key.upstreams`
     // so both direct (`A -> A`) and indirect (`A -> B -> A`) recipe cycles
     // raise `DemandGraphCycleError` cleanly.
     for (up in recipe.upstreams) {
-      upId = up.key.canonicalId();
-      if (upId == keyId || visiting.contains(upId)) {
+      if (up.key == key || visiting.contains(up.key)) {
         throw DemandGraphCycleError(up.key)
       }
     };
@@ -334,23 +417,35 @@ class DemandGraph private (
       `DemandRecipe key upstreams mismatch for ${key}`,
     );
 
-    this.entriesHdl.maybeGet(context, key) match {
+    this.entriesHdl.unsafeMaybeGet(context, key) match {
     | Some(entry) ->
-      // Already materialized (Active or Warm): reuse in O(1).
+      // Already materialized (Active or Warm): reuse in O(1), upgrading to a
+      // FeedDir if a new caller requests feed delivery.
+      nextFeedName = entry.feedName match {
+      | Some _ -> entry.feedName
+      | None() ->
+        recipe.feedMinRetainedTicks.map(minTicks -> {
+          fn = this.allocFeedName(context);
+          FeedDir::bind(context, fn, entry.dirName, minTicks);
+          fn
+        })
+      };
       this.entriesHdl.writeArray(
         context,
         key,
-        Array[entry with {refCount => entry.refCount + 1}],
+        Array[
+          entry with {feedName => nextFeedName, refCount => entry.refCount + 1},
+        ],
       );
       entry.dirName
     | None() ->
-      _ = visiting.maybeInsert(keyId);
+      this.setVisiting(context, visiting.set(key));
       acquiredUpstreams = mutable Vector<DemandKey>[];
       preCtxOpt: ?Context = None();
       try {
         upstreamDirs = mutable Vector<DirName>[];
         for (up in recipe.upstreams) {
-          upDir = this.acquireNode(context, up, visiting);
+          upDir = this.acquireNode(context, up);
           upstreamDirs.push(upDir);
           acquiredUpstreams.push(up.key)
         };
@@ -360,9 +455,12 @@ class DemandGraph private (
         // globals without touching pre-existing directories.
         preCtx = context.clone();
         !preCtxOpt = Some(preCtx);
-        preDirs = context.dirs;
-        preTick = context.tick;
+        preTick = context.getTick();
         dirName = recipe.materialize(context, upstreamDirsArr);
+        invariant(
+          this.entriesHdl.unsafeMaybeGet(context, key).isNone(),
+          `DemandRecipe for ${key} reentrantly materialized the same key`,
+        );
         invariant(
           !upstreamDirsArr.contains(dirName),
           `DemandRecipe for ${key} returned upstream directory ${dirName} instead of a newly owned directory`,
@@ -372,24 +470,27 @@ class DemandGraph private (
           `DemandRecipe for ${key} returned missing directory ${dirName}`,
         );
         invariant(
-          preDirs.maybeGet(dirName).isNone(),
+          preCtx.unsafeMaybeGetDir(dirName).isNone(),
           `DemandRecipe for ${key} returned pre-existing directory ${dirName} instead of a newly created directory`,
         );
         ownerSid = this.dirOwnerKey(dirName);
         invariant(
-          this.dirOwnersHdl.maybeGet(context, ownerSid).isNone(),
+          this.dirOwnersHdl.unsafeMaybeGet(context, ownerSid).isNone(),
           `DemandRecipe for ${key} returned directory ${dirName} already owned by another DemandGraph node`,
         );
-        // Diff `context.dirs` against `preDirs` via `getChangesAfter(preTick)`
+        // Diff `context.dirs` against `preCtx` via `dirChangesAfter(preTick)`
         // so auxiliary LazyDirs, MountDirs, and coDirs are captured alongside
         // EagerDirs without scanning untouched directories.
         auxVec = mutable Vector<DirName>[];
-        for (cand in context.dirs.getChangesAfter(preTick)) {
+        for (cand in context.dirChangesAfter(preTick)) {
           if (
             cand != dirName &&
-            preDirs.maybeGet(cand).isNone() &&
+            preCtx.unsafeMaybeGetDir(cand).isNone() &&
             context.unsafeMaybeGetDir(cand).isSome() &&
-            this.dirOwnersHdl.maybeGet(context, this.dirOwnerKey(cand)).isNone()
+            this.dirOwnersHdl.unsafeMaybeGet(
+              context,
+              this.dirOwnerKey(cand),
+            ).isNone()
           ) {
             auxVec.push(cand)
           }
@@ -413,7 +514,7 @@ class DemandGraph private (
             Array[key],
           )
         };
-        visiting.remove(keyId);
+        this.setVisiting(context, this.getVisiting(context).remove(key));
         dirName
       } catch {
       | exn ->
@@ -423,7 +524,7 @@ class DemandGraph private (
           this.decrementNode(context, acquiredUpstreams[i]);
           !i = i - 1
         };
-        visiting.remove(keyId);
+        this.setVisiting(context, this.getVisiting(context).remove(key));
         throw exn
       }
     }
@@ -435,7 +536,7 @@ class DemandGraph private (
   // re-bound lease even when re-acquired for the same key.
   // Returns `false` if the lease is unknown, stale, or already warm.
   fun release(context: mutable Context, lease: DemandLease, nowMs: Int): Bool {
-    this.leasesHdl.maybeGet(context, SID(lease.id)) match {
+    this.leasesHdl.unsafeMaybeGet(context, SID(lease.id)) match {
     | Some(bound) if (bound.key == lease.key && bound.gen == lease.gen) ->
       this.releaseById(context, lease.id, nowMs)
     | _ -> false
@@ -450,7 +551,7 @@ class DemandGraph private (
   // GC config now demands immediate eviction).
   fun releaseById(context: mutable Context, leaseId: String, nowMs: Int): Bool {
     sid = SID(leaseId);
-    rec = this.leasesHdl.maybeGet(context, sid) match {
+    rec = this.leasesHdl.unsafeMaybeGet(context, sid) match {
     | Some(r) -> r
     | None() -> return false
     };
@@ -458,7 +559,7 @@ class DemandGraph private (
     if (meta.gcConfig.evictsImmediately()) {
       return this.evictLease(context, leaseId)
     };
-    if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+    if (this.garbageHdl.unsafeMaybeGet(context, sid).isSome()) {
       return false
     };
     seq = meta.nextGarbageSeq + 1;
@@ -475,12 +576,12 @@ class DemandGraph private (
   // any nodes whose demand reaches zero.
   fun evictLease(context: mutable Context, leaseId: String): Bool {
     sid = SID(leaseId);
-    rec = this.leasesHdl.maybeGet(context, sid) match {
+    rec = this.leasesHdl.unsafeMaybeGet(context, sid) match {
     | Some(r) -> r
     | None() -> return false
     };
     this.leasesHdl.writeArray(context, sid, Array[]);
-    if (this.garbageHdl.maybeGet(context, sid).isSome()) {
+    if (this.garbageHdl.unsafeMaybeGet(context, sid).isSome()) {
       this.garbageHdl.writeArray(context, sid, Array[])
     };
     this.decrementNode(context, rec.key);
@@ -488,7 +589,7 @@ class DemandGraph private (
   }
 
   private fun decrementNode(context: mutable Context, key: DemandKey): void {
-    this.entriesHdl.maybeGet(context, key) match {
+    this.entriesHdl.unsafeMaybeGet(context, key) match {
     | None() -> void
     | Some(entry) ->
       nextCount = entry.refCount - 1;
