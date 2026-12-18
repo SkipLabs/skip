@@ -1033,4 +1033,47 @@ fun testSkapiInvalidHttpErrorStatusSanitized(): void {
   }
 }
 
+@test
+fun testSkapiNegativeZeroAcceptedForPInt(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    // JSON.decode("-0") yields JSON.FloatNumber(-0.0); PInt normalizes it to 0.
+    res = rt.callJson("setItem", `{"key":"negzero","value":-0}`);
+    T.expectTrue(
+      res.isSuccess(),
+      res.maybeFailure().map(e -> e.message).default(""),
+    );
+    T.expectEq(res.fromSuccess(), `{"key": "negzero", "stored": 0}`);
+
+    httpRes = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"negzero_http","value":-0}`,
+    );
+    T.expectEq(httpRes.status, 200);
+    T.expectEq(httpRes.body, `{"key": "negzero_http", "stored": 0}`);
+
+    // Non-negative-zero floats remain rejected with 400.
+    bad1 = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"f1","value":1.5}`,
+    );
+    T.expectEq(bad1.status, 400);
+
+    bad2 = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"f2","value":0.0}`,
+    );
+    T.expectEq(bad2.status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

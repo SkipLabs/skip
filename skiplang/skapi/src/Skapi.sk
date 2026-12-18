@@ -269,6 +269,23 @@ base class ParamType uses Equality, Show {
     }
   }
 
+  fun coerce(v: JSON.Value): ?JSON.Value {
+    (this, v) match {
+    | (PString(), JSON.String _) -> Some(v)
+    | (PInt(), JSON.IntNumber _) -> Some(v)
+    | (PInt(), JSON.FloatNumber(f)) if (f.isEqual(-0.0)) ->
+      // `std`'s `JSON.decode` parses `-0` as `JSON.FloatNumber(-0.0)`.
+      Some(JSON.IntNumber(0))
+    | (PBool(), JSON.Bool _) -> Some(v)
+    | (
+      PStringArray(),
+      JSON.Array(items),
+    ) if (items.all(it -> it is JSON.String _)) ->
+      Some(v)
+    | _ -> None()
+    }
+  }
+
   fun openApiSchema(): JSON.Object
   | PString() -> JSON.Object(Map["type" => JSON.String("string")])
   | PInt() -> JSON.Object(Map["type" => JSON.String("integer")])
@@ -438,14 +455,15 @@ class Params(values: Map<String, JSON.Value>) {
           }
         }
       | Some(v) ->
-        if (!spec.kind.accepts(v)) {
+        spec.kind.coerce(v) match {
+        | None() ->
           return Failure(
             ServiceError::badRequest(
               `Parameter '${spec.name}' expects type ${spec.kind}`,
             ),
           )
-        };
-        out.set(spec.name, v)
+        | Some(coerced) -> out.set(spec.name, coerced)
+        }
       }
     };
     Success(Params(out.chill()))
