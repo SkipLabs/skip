@@ -67,8 +67,8 @@
 #                        Rebase & re-trigger CI on red-CI queued PRs (optional
 #                        single PR #; --include-unautod also retries bot-disabled)
 #   retry-ci <pr>        Retry failed Buildkite job(s) on a PR via Buildkite API
-#   dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
-#                        Integrated Dependabot security-PR watch for this repo
+#   dependabot [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merge <pr>|nudge <pr>|locks [--fix]|run]
+#                        Integrated Dependabot security-PR watch and lockfile hygiene
 #   pause | resume       Gracefully pause/resume the running daemon
 #   mark-main-broken [--fix-pr N] [--scope SCOPE] <reason>
 #                        Gate affected PRs while main CI is broken (until fix lands)
@@ -5728,9 +5728,104 @@ PYEOF
     return 0
 }
 
-cmd_dependabot() { # [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
+dependabot_triage() { # [--json] [pr...] — triage Dependabot PRs (default: all NEW)
+    local -a prs=() flags=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) flags+=("--json"); shift ;;
+            -*) die "dependabot triage: unknown option: $1" ;;
+            *) prs+=("$1"); shift ;;
+        esac
+    done
+    resolve_repo
+    if [ "${#prs[@]}" -eq 0 ]; then
+        local dj n
+        dj=$(dependabot_scan_json) || die "dependabot triage: failed to query $REPO"
+        while IFS= read -r n; do
+            [ -n "$n" ] && prs+=("$n")
+        done < <(jq -r '.new[].number' <<<"$dj")
+    fi
+    if [ "${#prs[@]}" -eq 0 ]; then
+        if [ "${#flags[@]}" -gt 0 ]; then
+            printf '[]\n'
+        else
+            echo "dependabot triage: no NEW Dependabot PRs on $REPO"
+        fi
+        return 0
+    fi
+    local triage_py="$HOME/.vibe/skills/dependabot-review/scripts/triage.py"
+    if [ -f "$triage_py" ]; then
+        python3 "$triage_py" "$REPO" "${prs[@]}" ${flags[@]+"${flags[@]}"}
+        return $?
+    fi
+    # Fallback when user-global dependabot-review triage.py is not installed.
+    local out='[]' n j
+    for n in "${prs[@]}"; do
+        j=$(ghw pr view "$n" --json number,title,body,author,baseRefName,headRefName,headRefOid,mergeStateStatus,files,statusCheckRollup) || return 1
+        out=$(jq -c --argjson j "$j" '. + [$j]' <<<"$out")
+    done
+    jq . <<<"$out"
+}
+
+dependabot_check_locks() { # [--fix] [--expect-name NAME] [lockfile...] — verify/fix package-lock.json hygiene
+    local checker="$SCRIPT_DIR/check_lockfile.py"
+    if [ ! -f "$checker" ] && [ -n "${MERGE_BOT_SOURCE_REPO:-}" ]; then
+        checker="$MERGE_BOT_SOURCE_REPO/bin/check_lockfile.py"
+    fi
+    [ -f "$checker" ] || die "dependabot locks: check_lockfile.py not found at $checker"
+    local -a flags=() locks=()
+    local expect_name=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fix) flags+=("--fix"); shift ;;
+            --expect-name)
+                [ $# -ge 2 ] || die "dependabot locks: --expect-name requires an argument"
+                expect_name=$2
+                shift 2
+                ;;
+            -*) die "dependabot locks: unknown option: $1" ;;
+            *) locks+=("$1"); shift ;;
+        esac
+    done
+    local top="" rc=0 lock root_name
+    if [ "${#locks[@]}" -eq 0 ]; then
+        top=$(git rev-parse --show-toplevel 2>/dev/null) || die "dependabot locks: run inside a git checkout or pass lockfile paths"
+        while IFS= read -r lock; do
+            [ -n "$lock" ] && locks+=("$lock")
+        done < <(git -C "$top" ls-files '*package-lock.json')
+        if [ "${#locks[@]}" -eq 0 ]; then
+            echo "dependabot locks: no tracked package-lock.json files found"
+            return 0
+        fi
+        root_name=${expect_name:-${REPO#*/}}
+        [ -n "$root_name" ] || root_name=$(basename "$top")
+        for lock in "${locks[@]}"; do
+            if [ "$lock" = "package-lock.json" ]; then
+                python3 "$checker" ${flags[@]+"${flags[@]}"} --expect-name "$root_name" "$top/$lock" || rc=1
+            else
+                python3 "$checker" ${flags[@]+"${flags[@]}"} "$top/$lock" || rc=1
+            fi
+        done
+        return "$rc"
+    fi
+    if [ -n "$expect_name" ]; then
+        python3 "$checker" ${flags[@]+"${flags[@]}"} --expect-name "$expect_name" "${locks[@]}"
+    else
+        python3 "$checker" ${flags[@]+"${flags[@]}"} "${locks[@]}"
+    fi
+}
+
+cmd_dependabot() { # [scan|new|retry|triage [pr...]|review <pr> [file]|auto-merge <pr>|nudge <pr>|locks [--fix]|run]
     local sub=${1:-scan}
     shift || true
+    case "$sub" in
+        locks)
+            # Only resolve REPO if needed (avoid requiring gh auth for local lockfile checks).
+            [ -n "${REPO:-}" ] || REPO=$(repo_from_remote 2>/dev/null || true)
+            dependabot_check_locks "$@"
+            return $?
+            ;;
+    esac
     resolve_repo
     case "$sub" in
         scan | new | retry)
@@ -5763,6 +5858,9 @@ cmd_dependabot() { # [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <p
                 echo "OTHER (reviewed): $(jq '.other | length' <<<"$dj")"
                 jq -r '.other[] | "  OTHER #\(.number) [\(.mergeStateStatus)] auto_merge=\(.auto_merge) (\(.ci)) \(.title)"' <<<"$dj"
             fi
+            ;;
+        triage)
+            dependabot_triage "$@"
             ;;
         review)
             [ $# -ge 1 ] || die "usage: dependabot review <pr> [body-file]"
@@ -5800,7 +5898,7 @@ cmd_dependabot() { # [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <p
             done < <(jq -r '.retry[] | [(.number|tostring), (.headRefOid // "")] | @tsv' <<<"$dj")
             ;;
         *)
-            die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|review|auto-merge|nudge|run)"
+            die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|triage|review|auto-merge|nudge|locks|run)"
             ;;
     esac
 }
