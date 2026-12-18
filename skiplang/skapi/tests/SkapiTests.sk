@@ -1481,4 +1481,25 @@ fun testSkapiRequestLimitsEnforced(): void {
   }
 }
 
+@test
+fun testSkapiSseHeadersAndKeepAliveFormatting(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    resp = rt.dispatchHttp("GET", "/stream/watchItems");
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "text/event-stream");
+    T.expectEq(resp.headers.maybeGet("Cache-Control"), Some("no-cache"));
+    T.expectEq(resp.headers.maybeGet("X-Accel-Buffering"), Some("no"));
+
+    T.expectEq(Skapi.formatSseKeepAlive(), ": keep-alive\n\n");
+    T.expectEq(
+      Skapi.formatSseKeepAlive("ping\r\ndata: injected\rline3"),
+      ": ping\n: data: injected\n: line3\n\n",
+    )
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

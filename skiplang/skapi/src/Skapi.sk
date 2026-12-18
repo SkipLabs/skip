@@ -253,10 +253,21 @@ private fun validateFiniteJsonArray(
   Success(events)
 }
 
-private fun formatSseEvent(ev: JSON.Value): String {
+const kSseResponseHeaders: Map<String, String> = Map[
+  "Cache-Control" => "no-cache",
+  "X-Accel-Buffering" => "no",
+];
+
+fun formatSseEvent(ev: JSON.Value): String {
   normalized = ev.encode().replace("\r\n", "\n").replace("\r", "\n");
   lines = normalized.split("\n");
   lines.map(l -> `data: ${l}\n`).join("") + "\n"
+}
+
+fun formatSseKeepAlive(comment: String = "keep-alive"): String {
+  normalized = comment.replace("\r\n", "\n").replace("\r", "\n");
+  lines = normalized.split("\n");
+  lines.map(l -> `: ${l}\n`).join("") + "\n"
 }
 
 class ServiceError(
@@ -1834,7 +1845,7 @@ mutable class ServiceRuntime<Handles: frozen>(
               )
             | _ ->
               sse = events.map(formatSseEvent).join("");
-              HttpResponse(200, "text/event-stream", sse)
+              HttpResponse(200, "text/event-stream", sse, kSseResponseHeaders)
             }
           }
         }
