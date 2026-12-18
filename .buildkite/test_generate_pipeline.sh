@@ -104,6 +104,9 @@ check ".clang-tidy edit triggers fast-checks only" \
 check "tsconfig.prebuild.json only" \
   "check-ts fast-checks" \
   tsconfig.prebuild.json
+check "compiler wasm test .mts script" \
+  "backend-regressions check-ts fast-checks" \
+  skiplang/compiler/tests/reactive/codegen/wasm/case.mts
 check "runtime test .mts script" \
   "check-ts compiler-aux fast-checks" \
   skiplang/prelude/runtime/tests/case.mts

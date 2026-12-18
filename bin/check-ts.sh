@@ -198,7 +198,7 @@ run_typecheck_phase() {
   TC_RC+=(0)
 
   local script_dir
-  for script_dir in skiplang/prelude/runtime/tests sql/server/test; do
+  for script_dir in skiplang/compiler/tests/reactive/codegen/wasm skiplang/prelude/runtime/tests sql/server/test; do
     TC_LABELS+=("$script_dir")
     TC_DIRS+=("$script_dir")
     TC_CMDS+=("\"$TSC\" -p tsconfig.json --incremental false")
@@ -325,7 +325,7 @@ run_lint_phase() {
   LINT_DIRS+=(".")
   LINT_CMDS+=("\"$ESLINT\" -c eslint.prebuild.config.mjs prebuild.mts")
 
-  for script_dir in skiplang/prelude/runtime/tests sql/server/test; do
+  for script_dir in skiplang/compiler/tests/reactive/codegen/wasm skiplang/prelude/runtime/tests sql/server/test; do
     LINT_LABELS+=("$script_dir")
     LINT_DIRS+=("$script_dir")
     LINT_CMDS+=("\"$ESLINT\" -c eslint.config.mjs ./*.mts")

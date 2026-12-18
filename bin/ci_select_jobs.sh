@@ -418,6 +418,9 @@ fi
 # bin/check-tscert.sh + bin/ci_check_ts_matrix.sh run inside check-ts only.
 if ! changed \
      skipruntime-ts/typesafety tsconfig.prebuild.json eslint.prebuild.config.mjs \
+     ':(glob)skiplang/compiler/tests/reactive/codegen/wasm/*.mts' \
+     skiplang/compiler/tests/reactive/codegen/wasm/tsconfig.json \
+     skiplang/compiler/tests/reactive/codegen/wasm/eslint.config.mjs \
      ':(glob)skiplang/prelude/runtime/tests/*.mts' \
      skiplang/prelude/runtime/tests/tsconfig.json \
      skiplang/prelude/runtime/tests/eslint.config.mjs \
