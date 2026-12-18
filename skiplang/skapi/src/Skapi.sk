@@ -642,6 +642,8 @@ class RequestLimits{
   maxQueryParams: ?Int = None(),
   maxBodyBytes: ?Int = None(),
   maxSseEvents: ?Int = None(),
+  maxJsonRpcBatchSize: ?Int = None(),
+  maxJsonRpcDepth: ?Int = None(),
 } {
   static fun unlimited(): RequestLimits {
     RequestLimits{}
@@ -654,6 +656,8 @@ class RequestLimits{
       maxQueryParams => Some(128),
       maxBodyBytes => Some(1048576),
       maxSseEvents => Some(10000),
+      maxJsonRpcBatchSize => Some(100),
+      maxJsonRpcDepth => Some(64),
     }
   }
 
@@ -672,6 +676,15 @@ class RequestLimits{
     );
     this.maxSseEvents.each(n ->
       invariant(n >= 0, "RequestLimits.maxSseEvents must be non-negative")
+    );
+    this.maxJsonRpcBatchSize.each(n ->
+      invariant(
+        n >= 0,
+        "RequestLimits.maxJsonRpcBatchSize must be non-negative",
+      )
+    );
+    this.maxJsonRpcDepth.each(n ->
+      invariant(n >= 0, "RequestLimits.maxJsonRpcDepth must be non-negative")
     )
   }
 }

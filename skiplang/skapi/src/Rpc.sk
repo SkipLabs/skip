@@ -143,6 +143,51 @@ private fun paramTypeToProto(kind: ParamType): String {
   }
 }
 
+// Pre-scan a raw JSON payload string to compute its maximum nesting depth
+// without building any intermediate values. Used to reject deeply nested
+// payloads before `JSON.decode` recurses, preventing call-stack exhaustion
+// when `RequestLimits.maxBodyBytes` is large or `None()`.
+// Returns the maximum depth (`1` for a scalar, `2` for `[1]`, etc.) or `None`
+// if the string is not valid JSON structurally (unbalanced brackets inside
+// strings are handled by tracking string/escape state).
+private fun jsonMaxNestingDepth(payload: String): ?Int {
+  bytes = payload.bytes();
+  n = bytes.size();
+  depth = 0;
+  maxDepth = 0;
+  inString = false;
+  escaped = false;
+  i = 0;
+  while (i < n) {
+    b = bytes[i].toInt();
+    if (inString) {
+      if (escaped) {
+        !escaped = false
+      } else if (b == 92) {
+        // backslash
+        !escaped = true
+      } else if (b == 34) {
+        // double quote
+        !inString = false
+      }
+    } else {
+      if (b == 34) {
+        !inString = true
+      } else if (b == 123 || b == 91) {
+        // { or [
+        !depth = depth + 1;
+        if (depth > maxDepth) !maxDepth = depth
+      } else if (b == 125 || b == 93) {
+        // } or ]
+        if (depth == 0) return None();
+        !depth = depth - 1
+      }
+    };
+    !i = i + 1
+  };
+  if (inString || depth != 0) None() else Some(maxDepth)
+}
+
 private fun isValidJsonRpcId(v: JSON.Value): Bool {
   v match {
   | JSON.Null()
@@ -583,10 +628,23 @@ extension mutable class ServiceRuntime {
 
   // Full JSON-RPC 2.0 dispatcher (single requests, bounded batches,
   // positional & named params, notifications, auth).
+  //
+  // Batch semantics:
+  // - Batch items execute sequentially, each in its own SKStore transaction
+  //   with per-item rollback on failure (NOT whole-batch atomic).
+  // - A single `headers` map applies uniformly to all items in a batch
+  //   (standard for HTTP-transported JSON-RPC).
+  // - An all-notification batch (no item has an `id`) returns an empty string,
+  //   which HTTP transports should map to `204 No Content`.
+  // - `maxBatchSize` defaults to `this.service.limits.maxJsonRpcBatchSize`
+  //   (falling back to 100 when unset); the call-site parameter overrides it.
+  // - When `this.service.limits.maxJsonRpcDepth` is set, payloads whose JSON
+  //   nesting depth exceeds the limit are rejected with -32600 before
+  //   `JSON.decode` recurses, preventing call-stack exhaustion.
   mutable fun dispatchJsonRpc(
     payload: String,
     headers: Map<String, String> = Map[],
-    maxBatchSize: Int = 100,
+    maxBatchSize: ?Int = None(),
   ): String {
     normHeaders = static::normalizeHeaders(headers) match {
     | Failure(err) ->
@@ -612,6 +670,20 @@ extension mutable class ServiceRuntime {
       ).encode()
     | _ -> void
     };
+    // Reject deeply nested payloads before `JSON.decode` recurses.
+    this.service.limits.maxJsonRpcDepth match {
+    | Some(maxDepth) ->
+      jsonMaxNestingDepth(payload.trim()) match {
+      | Some(depth) if (depth > maxDepth) ->
+        return jsonRpcErrorObj(
+          JSON.Null(),
+          -32600,
+          `Invalid Request: JSON nesting depth ${depth} exceeds limit ${maxDepth}`,
+        ).encode()
+      | _ -> void
+      }
+    | None() -> void
+    };
     decoded = try {
       Success(JSON.decode(payload.trim()))
     } catch {
@@ -628,11 +700,14 @@ extension mutable class ServiceRuntime {
           "Invalid Request: empty batch",
         ).encode()
       };
-      if (maxBatchSize < 1 || items.size() > maxBatchSize) {
+      effectiveMaxBatch = maxBatchSize.default(
+        this.service.limits.maxJsonRpcBatchSize.default(100),
+      );
+      if (effectiveMaxBatch < 1 || items.size() > effectiveMaxBatch) {
         return jsonRpcErrorObj(
           JSON.Null(),
           -32600,
-          `Invalid Request: batch size ${items.size()} exceeds limit ${maxBatchSize}`,
+          `Invalid Request: batch size ${items.size()} exceeds limit ${effectiveMaxBatch}`,
         ).encode()
       };
       responses = mutable Vector<JSON.Value>[];

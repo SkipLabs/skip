@@ -123,7 +123,7 @@ fun testSkapiJsonRpcTypedRpcAndProtoSpec(): void {
       rt.dispatchJsonRpc(
         `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":1},{"jsonrpc":"2.0","method":"getItem","params":{"key":"y"},"id":2}]`,
         Map[],
-        1,
+        Some(1),
       ),
     ).expectObject();
     T.expectEq(overBatch["error"].expectObject()["code"].expectInt(), -32600);
@@ -783,6 +783,129 @@ fun testWave9ProtoSpecKeywordsUnderscoresAndDeterminism(): void {
   | _ -> !colFailed = true
   };
   T.expectTrue(colFailed)
+}
+
+@test
+fun testWave9JsonRpcBatchSizeAndDepthLimits(): void {
+  // 1. maxJsonRpcBatchSize from RequestLimits is used as the default batch cap.
+  b = Skapi.ServiceBuilder::create("rpc-batch", "1.0.0", "batch limits", _ ~> 0)
+    .limits(
+      Skapi.RequestLimits{maxJsonRpcBatchSize => Some(2)},
+    );
+  _ = b.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rt = b.build().open{};
+  try {
+    // Batch of 2 succeeds (at the limit).
+    okBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2}]`,
+      ),
+    ).expectArray();
+    T.expectEq(okBatch.value.size(), 2);
+
+    // Batch of 3 exceeds the RequestLimits default of 2.
+    overBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2},{"jsonrpc":"2.0","method":"echo","params":{"key":"c"},"id":3}]`,
+      ),
+    ).expectObject();
+    T.expectEq(overBatch["error"].expectObject()["code"].expectInt(), -32600);
+    T.expectTrue(
+      overBatch["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("exceeds limit 2"),
+    );
+
+    // Call-site maxBatchSize overrides the RequestLimits default.
+    overrideBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2},{"jsonrpc":"2.0","method":"echo","params":{"key":"c"},"id":3}]`,
+        Map[],
+        Some(5),
+      ),
+    ).expectArray();
+    T.expectEq(overrideBatch.value.size(), 3);
+  } finally {
+    rt.close()
+  };
+
+  // 2. maxJsonRpcDepth rejects deeply nested payloads before JSON.decode.
+  bDepth = Skapi.ServiceBuilder::create("rpc-depth", "1.0.0", "depth", _ ~> 0)
+    .limits(
+      Skapi.RequestLimits{maxJsonRpcDepth => Some(4)},
+    );
+  _ = bDepth.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rtDepth = bDepth.build().open{};
+  try {
+    // Depth 3 (object > params > object) is within the limit of 4.
+    okResp = JSON.decode(
+      rtDepth.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(okResp["result"].expectString(), "a");
+
+    // A payload nested deeper than 4 is rejected with -32600.
+    // Build a deeply nested JSON array: [[[[[1]]]]] has depth 5.
+    deepPayload = "[[[[[" + "1" + "]]]]]";
+    deepResp = JSON.decode(rtDepth.dispatchJsonRpc(deepPayload)).expectObject();
+    T.expectEq(deepResp["error"].expectObject()["code"].expectInt(), -32600);
+    T.expectTrue(
+      deepResp["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("nesting depth"),
+    );
+
+    // Depth within strings does not count (brackets inside strings ignored).
+    strResp = JSON.decode(
+      rtDepth.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"[[[[[[]]]]]]"},"id":2}`,
+      ),
+    ).expectObject();
+    T.expectEq(strResp["result"].expectString(), "[[[[[[]]]]]]");
+  } finally {
+    rtDepth.close()
+  };
+
+  // 3. When maxJsonRpcDepth is None() (unlimited), deep payloads parse normally.
+  bUnlim = Skapi.ServiceBuilder::create("rpc-unlim", "1.0.0", "unlim", _ ~> 0);
+  _ = bUnlim.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rtUnlim = bUnlim.build().open{};
+  try {
+    // No depth limit: a deeply nested array parses as a batch (each non-object
+    // item yields its own -32600), NOT rejected upfront with a depth error.
+    raw = rtUnlim.dispatchJsonRpc("[[[[[1]]]]]");
+    T.expectTrue(
+      raw.startsWith("["),
+      `expected batch array response, got: ${raw}`,
+    );
+    T.expectFalse(raw.contains("nesting depth"))
+  } finally {
+    rtUnlim.close()
+  }
 }
 
 module end;
