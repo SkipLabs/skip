@@ -661,4 +661,56 @@ fun testSkapiMalformedPercentEncodingRejected(): void {
   }
 }
 
+@test
+fun testSkapiDuplicateScalarQueryParamsRejected(): void {
+  b = Skapi.ServiceBuilder::create("qtest", "1.0.0", "qtest", _ ~> void);
+  _ = b.query(
+    "check",
+    "check scalar and array query params",
+    Array[
+      Skapi.ParamSpec{name => "s", kind => Skapi.PString()},
+      Skapi.ParamSpec{name => "n", kind => Skapi.PInt()},
+      Skapi.ParamSpec{name => "b", kind => Skapi.PBool()},
+      Skapi.ParamSpec{name => "tags", kind => Skapi.PStringArray()},
+    ],
+    (_, _, p) ~>
+      Success(
+        JSON.Object(
+          Map[
+            "s" => JSON.String(p.getString("s")),
+            "n" => JSON.IntNumber(p.getInt("n")),
+            "b" => JSON.Bool(p.getBool("b")),
+            "tags" => JSON.Array(
+              Vector::createFromItems(
+                p.getStringArray("tags").map(x ->
+                  (JSON.String(x) : JSON.Value)
+                ),
+              ),
+            ),
+          ],
+        ),
+      )
+    ,
+  );
+  rt = b.build().open{};
+  try {
+    // Duplicate scalar query parameters must fail with 400 (consistent with CLI
+    // DuplicateValueError and JSON duplicate key rejection, preventing HPP).
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?s=a&s=b").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?n=bad&n=5").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?n=1&n=2").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?b=bad&b=true").status, 400);
+    T.expectEq(
+      rt.dispatchHttp("GET", "/query/check?b=true&b=false").status,
+      400,
+    );
+    // Repeated PStringArray query parameters remain valid.
+    ok = rt.dispatchHttp("GET", "/query/check?s=hi&n=7&b=true&tags=x&tags=y");
+    T.expectEq(ok.status, 200);
+    T.expectEq(ok.body, `{"s": "hi", "n": 7, "b": true, "tags": ["x", "y"]}`)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

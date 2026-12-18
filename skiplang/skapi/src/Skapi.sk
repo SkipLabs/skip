@@ -500,11 +500,21 @@ class Params(values: Map<String, JSON.Value>) {
       | None() -> void
       | Some(vals) if (vals.isEmpty()) -> void
       | Some(vals) ->
-        s = vals[vals.size() - 1];
         spec.kind match {
-        | PString() -> raw.set(spec.name, JSON.String(s))
+        | PString() ->
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          raw.set(spec.name, JSON.String(vals[0]))
         | PInt() ->
-          s.toIntOption() match {
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          vals[0].toIntOption() match {
           | Some(n) -> raw.set(spec.name, JSON.IntNumber(n))
           | None() ->
             return Failure(
@@ -514,6 +524,12 @@ class Params(values: Map<String, JSON.Value>) {
             )
           }
         | PBool() ->
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          s = vals[0];
           if (s == "true" || s == "1") {
             raw.set(spec.name, JSON.Bool(true))
           } else if (s == "false" || s == "0") {
