@@ -146,7 +146,41 @@ fun testDeprecatedRegionHelpers(): void {
     0,
     (_, k, acc) ~> acc + k,
   );
-  T.expectEq(recSum, 20100)
+  T.expectEq(recSum, 20100);
+
+  // Backwards-compatibility checks for deprecated runWithGc / runWithGcState.
+  SKStore.runWithGc(SKStore.Context::create{}, context ~> {
+    step = context.getGlobal("DEPRECATED_RWGC_STEP") match {
+    | Some(v) -> SKStore.IntFile::type(v).value
+    | None() -> 0
+    };
+    if (step < 2) {
+      context.setGlobal("DEPRECATED_RWGC_STEP", SKStore.IntFile(step + 1));
+      SKStore.CContinue()
+    } else {
+      SKStore.CStop()
+    }
+  });
+  SKStore.runWithGcState(SKStore.Context::create{}, 0, (context, state) ~> {
+    if (state < 3) {
+      (state + 1, SKStore.CContinue())
+    } else {
+      context.setGlobal("DEPRECATED_RWGC_STATE", SKStore.IntFile(state));
+      (state, SKStore.CStop())
+    }
+  });
+  finalState = SKStore.runRead(context ~> {
+    step = context.getGlobal("DEPRECATED_RWGC_STEP") match {
+    | Some(v) -> SKStore.IntFile::type(v).value
+    | None() -> -1
+    };
+    st = context.getGlobal("DEPRECATED_RWGC_STATE") match {
+    | Some(v) -> SKStore.IntFile::type(v).value
+    | None() -> -1
+    };
+    (step, st)
+  });
+  T.expectEq(finalState, (2, 3))
 }
 
 module end;

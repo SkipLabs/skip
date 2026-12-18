@@ -220,7 +220,11 @@ fun evalSub(
       context,
       dir.dirName,
       subDirName,
-      (context, writer, localKey, iterator) ~> {
+      (context, writer, localKey, valueIter) ~> {
+        iterator = SKStore.FileIterator::create(valueIter) match {
+        | SKStore.EmptyFileIterator _ -> return void
+        | iter @ SKStore.NonEmptyIterator _ -> iter
+        };
         localSum = sum;
         for (readDirName in readDirs) {
           readDir = context.unsafeGetDir(readDirName).typed();
@@ -614,57 +618,48 @@ fun testStress(): void {
   config = Config{};
   print_string("Stress Test Begin");
   origContext = SKStore.Context::create{};
-  SKStore.runWithGc(origContext, context ~> {
-    round = context.getGlobal("ROUND") match {
-    | None() -> 0
-    | Some(x) -> SKStore.IntFile::type(x).value
-    };
-    context.replaceFromSaved(origContext);
-    if (SKStore.debugMode) {
-      print_string("Round: " + round);
-    };
-    origProg = genProgram(config, round);
-    eval(context, origProg);
-    if (context.debugMode) print_string("Initialization finished");
-    prog = updateProgram(context, origProg, 0);
-    context.update();
-    context.setGlobal("PROG", prog);
-    for (i in Range(1, config.nbrDiffRounds)) {
-      !prog = SKStore.withRegion(context, (_, context) ~> {
-        lprog = context.getGlobal("PROG") match {
-        | Some(x @ Program _) -> x
-        | _ -> invariant_violation("Was expecting a program")
-        };
-        !lprog = updateProgram(context, lprog, i);
-        context.update();
-        context.setGlobal("PROG", lprog);
-        lprog
-      })
-    };
-    if (context.debugMode) print_string("Running program from scratch");
-    newProg = prog;
-    context2 = SKStore.run(context ~> {
-      eval(context, newProg);
-    });
-    if (context.debugMode) {
-      print_string("Compare contexts (Phase 1: updated/scratch)")
-    };
-    hasError = compareContext(context, context2);
-    if (hasError) invariant_violation("Stress test failed");
-    if (context.debugMode) {
-      print_string("Compare contexts (Phase 2: scratch/updated)")
-    };
-    hasError2 = compareContext(context2, context);
-    if (hasError2) invariant_violation("Stress test failed");
-    !round = round + 1;
-    context.setGlobal("ROUND", SKStore.IntFile(round));
-    if (round < config.nbrRounds) {
-      SKStore.CContinue()
-    } else {
-      print_string("Stress Test end");
-      SKStore.CStop()
-    }
-  })
+  for (round in Range(0, config.nbrRounds)) {
+    SKStore.runLocked(origContext, context ~> {
+      context.replaceFromSaved(origContext);
+      if (SKStore.debugMode) {
+        print_string("Round: " + round);
+      };
+      origProg = genProgram(config, round);
+      eval(context, origProg);
+      if (context.debugMode) print_string("Initialization finished");
+      prog = updateProgram(context, origProg, 0);
+      context.update();
+      context.setGlobal("PROG", prog);
+      for (i in Range(1, config.nbrDiffRounds)) {
+        !prog = SKStore.withRegion(context, (_, context) ~> {
+          lprog = context.getGlobal("PROG") match {
+          | Some(x @ Program _) -> x
+          | _ -> invariant_violation("Was expecting a program")
+          };
+          !lprog = updateProgram(context, lprog, i);
+          context.update();
+          context.setGlobal("PROG", lprog);
+          lprog
+        })
+      };
+      if (context.debugMode) print_string("Running program from scratch");
+      newProg = prog;
+      context2 = SKStore.run(context ~> {
+        eval(context, newProg);
+      });
+      if (context.debugMode) {
+        print_string("Compare contexts (Phase 1: updated/scratch)")
+      };
+      hasError = compareContext(context, context2);
+      if (hasError) invariant_violation("Stress test failed");
+      if (context.debugMode) {
+        print_string("Compare contexts (Phase 2: scratch/updated)")
+      };
+      hasError2 = compareContext(context2, context);
+      if (hasError2) invariant_violation("Stress test failed");
+    })
+  };
+  print_string("Stress Test end")
 }
 
 module end;

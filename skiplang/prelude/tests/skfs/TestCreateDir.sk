@@ -6,7 +6,7 @@ module SKStoreTest;
 
 @test
 fun testCreateDir(): void {
-  SKStore.runWithGc(SKStore.Context::create{}, context ~> {
+  SKStore.runLocked(SKStore.Context::create{}, context ~> {
     dirName = SKStore.DirName::create("/tmp/");
     mappedDirName = SKStore.DirName::create("/tmp/mapped/");
     dir = context.mkdir(
@@ -29,7 +29,6 @@ fun testCreateDir(): void {
         )
       },
     );
-    SKStore.CStop()
   })
 }
 
