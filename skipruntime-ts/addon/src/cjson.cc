@@ -277,7 +277,7 @@ Napi::Value AsString(const Napi::CallbackInfo& info) {
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
     char* skvalue =
         SKIP_SKJSON_asString(info[0].As<Napi::External<void>>().Data());
-    result = Napi::String::New(env, skvalue);
+    result = skbinding::FromSKString(env, skvalue);
   });
   return result;
 }
@@ -334,7 +334,7 @@ Napi::Value FieldAt(const Napi::CallbackInfo& info) {
     char* skvalue =
         SKIP_SKJSON_fieldAt(info[0].As<Napi::External<void>>().Data(),
                             info[1].As<Napi::Number>().DoubleValue());
-    result = Napi::String::New(env, skvalue);
+    result = skbinding::FromSKString(env, skvalue);
   });
   return result;
 }

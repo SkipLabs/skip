@@ -1509,4 +1509,56 @@ export function initAsyncTests(
       await service.close();
     }
   });
+
+  // Embedded NUL bytes in AsyncFunction keys and parameters must not be
+  // truncated across the native N-API Skip -> JS AsyncCache lookup boundary.
+  it("Async call preserves embedded NUL bytes in keys and parameters", async () => {
+    class TagAsync implements AsyncFunction<string, string> {
+      constructor(private readonly tag: string) {}
+
+      async compute(key: string): Promise<string> {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        return `${this.tag}:${key.length}:${key}`;
+      }
+    }
+    class MapNulAsync implements Mapper<string, string, string, string> {
+      mapEntry(
+        key: string,
+        _values: Values<string>,
+        ctx: Context,
+      ): Iterable<[string, string]> {
+        const a = ctx.asyncCall(TagAsync, key, "p\u0000one");
+        const b = ctx.asyncCall(TagAsync, key, "p\u0000two");
+        return [[key, `${a}|${b}`]];
+      }
+    }
+    type Input_SS = { input: EagerCollection<string, string> };
+    class StrResource implements Resource<Input_SS> {
+      instantiate(collections: Input_SS): EagerCollection<string, string> {
+        return collections.input;
+      }
+    }
+    const nulService = {
+      inputs: { input: new InputDefinition<string, string>() },
+      resources: { res: StrResource },
+      createGraph(inputCollections: Input_SS) {
+        return { input: inputCollections.input.map(MapNulAsync) };
+      },
+    };
+    const service = await initService(nulService);
+    try {
+      await service.update("input", [
+        ["k\u0000alpha", ["1"]],
+        ["k\u0000beta", ["2"]],
+      ]);
+      const r1 = await service.getArray("res", {}, "k\u0000alpha");
+      const r2 = await service.getArray("res", {}, "k\u0000beta");
+      expect(r1).toEqual([
+        "p\u0000one:7:k\u0000alpha|p\u0000two:7:k\u0000alpha",
+      ]);
+      expect(r2).toEqual(["p\u0000one:6:k\u0000beta|p\u0000two:6:k\u0000beta"]);
+    } finally {
+      await service.close();
+    }
+  });
 }
