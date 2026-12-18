@@ -2934,4 +2934,122 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
   }
 }
 
+@test
+fun testWave8DispatchHttpStreamAuthRoutingAndCursor(): void {
+  b = Skapi.ServiceBuilder::create("stream-sec", "1.0.0", "stream sec", _ ~> 0);
+  _ = b
+    .strictParams(true)
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer user-tok") -> Success(Skapi.Principal("alice"))
+      | Some("Bearer admin-tok") ->
+        Success(Skapi.Principal("root", Array["admin"]))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .stream(
+      "roomEvents",
+      "Protected room stream",
+      Array[Skapi.ParamSpec{name => "room", kind => Skapi.PString()}],
+      (_, _, params) ~> {
+        who = params.principal.map(p -> p.subject).default("anon");
+        cursor = params.lastEventId.default("none");
+        Success(
+          Array[
+            JSON.Object(
+              Map[
+                "room" => JSON.String(params.getString("room")),
+                "who" => JSON.String(who),
+                "cursor" => JSON.String(cursor),
+              ],
+            ),
+          ],
+        )
+      },
+    ){
+    httpPath => Some("/rooms/{room}/events"),
+    requireAuth => true,
+    requiredRoles => Array["admin"],
+  };
+
+  rt = b.build().open{};
+  try {
+    chunks = mutable Vector<String>[];
+    // 1. Unauthenticated request must be rejected with 401 (never bypass auth).
+    r401 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    });
+    r401 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 401);
+      T.expectEq(resp.headers.maybeGet("WWW-Authenticate"), Some("Bearer"))
+    | Success _ -> T.fail("Expected 401 on unauthenticated dispatchHttpStream")
+    };
+    T.expectTrue(chunks.isEmpty());
+
+    // 2. Authenticated user lacking 'admin' role must be rejected with 403.
+    r403 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){headers => Map["Authorization" => "Bearer user-tok"]};
+    r403 match {
+    | Failure(resp) -> T.expectEq(resp.status, 403)
+    | Success _ ->
+      T.fail("Expected 403 on unauthorized role in dispatchHttpStream")
+    };
+
+    // 3. Wrong method returns 405 with Allow: GET.
+    r405 = rt.dispatchHttpStream("POST", "/rooms/alpha/events", _ ->
+      Skapi.StreamContinue()
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r405 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 405);
+      T.expectEq(resp.headers.maybeGet("Allow"), Some("GET"))
+    | Success _ -> T.fail("Expected 405 on POST to GET stream")
+    };
+
+    // 4. Duplicate ?since= HPP must be rejected with 400.
+    r400 = rt.dispatchHttpStream(
+      "GET",
+      "/rooms/alpha/events?since=1&since=2",
+      _ -> Skapi.StreamContinue(),
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r400 match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ ->
+      T.fail("Expected 400 on duplicate ?since= in dispatchHttpStream")
+    };
+
+    // 5. Authorized admin with custom path template & Last-Event-ID succeeds
+    //    (and Last-Event-ID overrides ?since= even under strictParams).
+    rOk = rt.dispatchHttpStream("GET", "/rooms/room%201/events?since=q1", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){
+      headers => Map[
+        "Authorization" => "Bearer admin-tok",
+        "Last-Event-ID" => "hdr-42",
+      ],
+    };
+    rOk match {
+    | Failure(resp) ->
+      T.fail(
+        `Expected 200 on authorized dispatchHttpStream, got ${resp.status}`,
+      )
+    | Success(started) ->
+      T.expectEq(started.status, 200);
+      T.expectEq(started.contentType, "text/event-stream");
+      T.expectEq(chunks.size(), 1);
+      T.expectTrue(chunks[0].contains(`"room": "room 1"`));
+      T.expectTrue(chunks[0].contains(`"who": "root"`));
+      T.expectTrue(chunks[0].contains(`"cursor": "hdr-42"`));
+      started.subscription.cancel()
+    }
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

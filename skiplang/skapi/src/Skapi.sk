@@ -2772,15 +2772,17 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.store.transaction((tx, _) ~> tx.unsafeContext().unsubscribe(sessionId))
   }
 
-  // Streaming HTTP entrypoint for `GET /stream/<name>`: validates request
-  // limits, routing, method, and parameters, then opens a live incremental
-  // SSE subscription delivering events chunk-by-chunk with standard SSE headers.
+  // Dispatch an HTTP request directly to a live SSE stream: validates request
+  // limits, routing (including `{param}` path templates), Auth/RBAC, method,
+  // `Last-Event-ID`/`?since=` cursor, and parameters, then opens a live
+  // incremental SSE subscription delivering events chunk-by-chunk.
   mutable fun dispatchHttpStream(
     method: String,
     path: String,
     onChunk: String -> StreamWriteStatus,
   ){
     queryParams: Map<String, Array<String>> = Map[],
+    headers: Map<String, String> = Map[],
     options: SseSubscriptionOptions = SseSubscriptionOptions{},
   }: Result<mutable SseStreamStart<Handles>, HttpResponse> {
     meth = method.uppercase();
@@ -2796,6 +2798,13 @@ mutable class ServiceRuntime<Handles: frozen>(
         ),
       )
     | _ -> void
+    };
+    if (percentDecode(rawPath, false, limits.maxPathBytes).isNone()) {
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in stream path"),
+        ),
+      )
     };
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
@@ -2834,44 +2843,105 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     | None() -> void
     };
-    if (!rawPath.startsWith("/stream/")) {
-      return Failure(
+    normHeaders = static::normalizeHeaders(headers);
+
+    allowedMethods = mutable Vector<String>[];
+    allowedSeen = mutable UnorderedSet<String>[];
+    matched: ?(StreamOp<Handles>, Map<String, String>, Int) = None();
+    for (op in this.service.operations) {
+      op match {
+      | sop @ StreamOp _ ->
+        static::matchPathTemplate(sop.httpPath, rawPath) match {
+        | None() -> void
+        | Some(Failure(err)) -> return Failure(static::errorHttpResponse(err))
+        | Some(Success(pathParams)) ->
+          opMethod = sop.httpMethod.uppercase();
+          if (allowedSeen.maybeInsert(opMethod)) {
+            allowedMethods.push(opMethod)
+          };
+          if (opMethod == meth) {
+            paramCount = pathParams.size();
+            better = matched match {
+            | None() -> true
+            | Some((_, _, bestCount)) -> paramCount < bestCount
+            };
+            if (better) {
+              !matched = Some((sop, pathParams, paramCount))
+            }
+          }
+        }
+      | _ -> void
+      }
+    };
+    matched match {
+    | None() ->
+      if (!allowedMethods.isEmpty()) {
+        return Failure(
+          static::errorHttpResponse(
+            ServiceError::methodNotAllowed(
+              `Method ${meth} not allowed on ${rawPath}`,
+            ),
+            Map["Allow" => allowedMethods.toArray().join(", ")],
+          ),
+        )
+      };
+      Failure(
         static::errorHttpResponse(
           ServiceError::notFound(`No stream route for ${meth} ${rawPath}`),
         ),
       )
-    };
-    name = percentDecode(
-      rawPath.stripPrefix("/stream/"),
-      false,
-      limits.maxPathBytes,
-    ) match {
-    | Some(decoded) -> decoded
-    | None() ->
-      return Failure(
-        static::errorHttpResponse(
-          ServiceError::badRequest("Invalid UTF-8 in stream path"),
-        ),
-      )
-    };
-    this.service.byName.maybeGet(name) match {
-    | Some(op @ StreamOp _) ->
-      if (meth != "GET") {
+    | Some((op, pathParams, _)) ->
+      principal = this.authorize(op, normHeaders) match {
+      | Failure(resp) -> return Failure(resp)
+      | Success(p) -> p
+      };
+      hasExplicitSince = op.params.any(p -> p.name == "since");
+      if (
+        !hasExplicitSince &&
+        effectiveQuery.maybeGet("since").map(vs -> vs.size() > 1).default(false)
+      ) {
         return Failure(
           static::errorHttpResponse(
-            ServiceError::methodNotAllowed(
-              `Method ${meth} not allowed for /stream/${name} (expected GET)`,
-            ),
-            Map["Allow" => "GET"],
+            ServiceError::badRequest("Duplicate query parameter 'since'"),
           ),
         )
       };
-      Params::fromMultiQueryStrings(op.params, effectiveQuery){
+      headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+        t = v.trim();
+        if (t.isEmpty()) None() else Some(t)
+      });
+      queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
+        if (vs.isEmpty()) {
+          None()
+        } else {
+          t = vs[vs.size() - 1].trim();
+          if (t.isEmpty()) None() else Some(t)
+        }
+      );
+      lastEventId = headerEventId match {
+      | s @ Some _ -> s
+      | None() -> queryEventId
+      };
+      queryForOp = if (!hasExplicitSince) {
+        filtered = mutable Map<String, Array<String>>[];
+        for (k => vs in effectiveQuery) {
+          if (k != "since") filtered.set(k, vs)
+        };
+        filtered.chill()
+      } else {
+        effectiveQuery
+      };
+      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+      Params::fromMultiQueryStrings(op.params, mergedQuery){
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(static::errorHttpResponse(err))
       | Success(params) ->
-        this.subscribeStream(name, params, onChunk){options} match {
+        this.subscribeStream(
+          op.name,
+          params.withContext(principal, lastEventId),
+          onChunk,
+        ){options} match {
         | Failure(err) -> Failure(static::errorHttpResponse(err))
         | Success(sub) ->
           Success(
@@ -2884,12 +2954,6 @@ mutable class ServiceRuntime<Handles: frozen>(
           )
         }
       }
-    | _ ->
-      Failure(
-        static::errorHttpResponse(
-          ServiceError::notFound(`Unknown stream '${name}'`),
-        ),
-      )
     }
   }
   mutable fun callStream(
