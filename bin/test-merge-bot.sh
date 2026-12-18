@@ -1120,6 +1120,26 @@ FAKENH
                 "$(dependabot_merge_method_from_rules true '[]')" \
                 "$(dependabot_merge_method_from_rules false '[]')"
         )"
+    local lock_td lock_rc1=0 lock_rc2=0 lock_rc3=0
+    lock_td=$(mktemp -d)
+    cat >"$lock_td/package-lock.json" <<'EOF'
+{
+  "name": "wrong-worktree-dir",
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/foo": {
+      "resolved": "https://packages.brightwind.net/npm/foo/-/foo-1.0.0.tgz"
+    }
+  }
+}
+EOF
+    dependabot_check_locks --expect-name skip "$lock_td/package-lock.json" >/dev/null 2>&1 || lock_rc1=$?
+    dependabot_check_locks --fix --expect-name skip "$lock_td/package-lock.json" >/dev/null 2>&1 || lock_rc2=$?
+    dependabot_check_locks --expect-name skip "$lock_td/package-lock.json" >/dev/null 2>&1 || lock_rc3=$?
+    check "dependabot_check_locks: detects name/mirror violations, fixes with --fix, and re-checks clean" \
+        "1/0/0/skip/https://registry.npmjs.org/foo/-/foo-1.0.0.tgz" \
+        "${lock_rc1}/${lock_rc2}/${lock_rc3}/$(jq -r '.name' "$lock_td/package-lock.json")/$(jq -r '.packages["node_modules/foo"].resolved' "$lock_td/package-lock.json")"
+    rm -rf "$lock_td"
 
     # parse_fixer_verdict: OK, RETRIED, RETRY, NONTRIVIAL, and missing file
     local vf_td vf_rc
