@@ -1828,6 +1828,10 @@ mutable class Context private {
     DirName,
     SortedSet<DirName>,
   > = SortedMap[],
+  private mutable sideOutputs: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
   private mutable queuedChildCounts: SortedMap<DirName, Int> = SortedMap[],
   private mutable queuedParentCounts: SortedMap<DirName, Int> = SortedMap[],
   private mutable oneShotLastGcBytes: Int = 0,
@@ -2004,6 +2008,15 @@ mutable class Context private {
       dirName,
       cur.set(upstreamDir),
     )
+  }
+
+  // Record an indirect side-directory updated by an `onUpdate` sink (such as
+  // `EagerFilter`, `DynamicSlice`, `FixpointDir`, or `PrefixScanDir`) so
+  // `markPendingDir` propagates pending async state to the side output.
+  mutable fun addSideOutput(sinkDir: DirName, outputDir: DirName): void {
+    this.requireWritable();
+    cur = this.sideOutputs.maybeGet(sinkDir).default(SortedSet[]);
+    this.!sideOutputs = this.sideOutputs.set(sinkDir, cur.set(outputDir))
   }
 
   // Trigger a local GC in one-shot mode and refresh the high-water mark used
@@ -2766,6 +2779,7 @@ mutable class Context private {
       releaseTriggered => this.releaseTriggered,
       releaseReadyTargets => this.releaseReadyTargets,
       releaseUpstream => this.releaseUpstream,
+      sideOutputs => this.sideOutputs,
       queuedChildCounts => this.queuedChildCounts,
       queuedParentCounts => this.queuedParentCounts,
       oneShotLastGcBytes => this.oneShotLastGcBytes,
@@ -2848,6 +2862,7 @@ mutable class Context private {
     this.!releaseTriggered = ctx.releaseTriggered;
     this.!releaseReadyTargets = ctx.releaseReadyTargets;
     this.!releaseUpstream = ctx.releaseUpstream;
+    this.!sideOutputs = ctx.sideOutputs;
     this.!queuedChildCounts = ctx.queuedChildCounts;
     this.!queuedParentCounts = ctx.queuedParentCounts;
     this.!oneShotLastGcBytes = ctx.oneShotLastGcBytes;
@@ -3109,6 +3124,13 @@ mutable class Context private {
         }
       | _ -> void
       };
+      this.sideOutputs.maybeGet(cur).each(outputs -> {
+        for (outDir in outputs) {
+          if (!this.asyncData.pendingDirs.contains(outDir)) {
+            queue.push(outDir)
+          }
+        }
+      });
       this.forEachDynamicReaderDir(cur, readerDir -> {
         if (!this.asyncData.pendingDirs.contains(readerDir)) {
           queue.push(readerDir)
@@ -6031,6 +6053,9 @@ mutable class Context private {
     );
     if (this.debugMode) {
       print_debug(`REMOVED: ${dirName}`);
+    };
+    if (this.sideOutputs.containsKey(dirName)) {
+      this.!sideOutputs = this.sideOutputs.remove(dirName)
     };
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void

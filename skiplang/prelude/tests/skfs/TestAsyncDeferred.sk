@@ -119,4 +119,322 @@ fun testAsyncMarkPendingPropagatesThroughDynamicDepsReaders(): void {
   T.expectEq(rounds, 2, "rounds")
 }
 
+@test
+fun testAsyncEagerFilterSideDirPropagatesPending(): void {
+  // EagerFilter writes its output via an onUpdate sink. When the upstream
+  // directory suspends on an async call, the filtered output directory must be
+  // marked pending so a downstream observer suspends instead of reading stale
+  // or partial filtered entries.
+  inDir = SK.DirName::create("/deferred_ef_in/");
+  asyncDir = SK.DirName::create("/deferred_ef_async/");
+  filteredDir = SK.DirName::create("/deferred_ef_filtered/");
+  obsDir = SK.DirName::create("/deferred_ef_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    filtered = asyncH.filter(
+      context,
+      filteredDir,
+      10,
+      (_ctx, _k, _f) ~> true,
+      _ ~> 1,
+      (f, _) ~> f,
+      None(),
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = filtered.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `EagerFilter observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "EagerFilter loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(6)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 12, "EagerFilter observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncDynamicSliceSideDirPropagatesPending(): void {
+  inDir = SK.DirName::create("/deferred_ds_in/");
+  winDir = SK.DirName::create("/deferred_ds_win/");
+  asyncDir = SK.DirName::create("/deferred_ds_async/");
+  sliceDir = SK.DirName::create("/deferred_ds_slice/");
+  obsDir = SK.DirName::create("/deferred_ds_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    win = context.mkdir(
+      SK.UnitID::keyType,
+      SK.SliceWindowFile::fileType(),
+      winDir,
+      Array[
+        (
+          SK.UnitID::singleton,
+          SK.SliceWindowFile::between(SK.IID(0), SK.IID(10)),
+        ),
+      ],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    sliced = SK.DynamicSlice::create(
+      context,
+      SK.IID::keyType,
+      SK.IntFile::type,
+      asyncH,
+      win,
+      sliceDir,
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = sliced.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `DynamicSlice observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "DynamicSlice loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(8)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 16, "DynamicSlice observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncFixpointDirPropagatesPendingViaDynamicDeps(): void {
+  // FixpointDir whose step reads an external async-mapped directory via
+  // dynamic deps. When the external directory suspends on an async call,
+  // markPendingDir propagates via deps -> fp-deps-sink -> outDir so a
+  // downstream observer reading outDir suspends cleanly instead of observing
+  // stale fixpoint output.
+  inDir = SK.DirName::create("/deferred_fp_in/");
+  rootsDir = SK.DirName::create("/deferred_fp_roots/");
+  asyncDir = SK.DirName::create("/deferred_fp_async/");
+  fpOutDir = SK.DirName::create("/deferred_fp_out/");
+  obsDir = SK.DirName::create("/deferred_fp_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    roots = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      rootsDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    fpOut = SK.FixpointDir::create(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      roots,
+      fpOutDir,
+      (rk, _it) ~> Array[rk],
+      (ctx, k) ~> {
+        v = asyncH.get(ctx, k);
+        SK.FixpointStep(Array[v], Array[], Array[])
+      },
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = fpOut.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `FixpointDir observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "FixpointDir loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(9)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 18, "FixpointDir observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
 module end;

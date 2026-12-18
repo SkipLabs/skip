@@ -96,7 +96,9 @@ class EagerFilter<K: Key, F: File> private {
       None(),
       Some((context, keys) ~> this.syncData(context, Some(keys), rangesOpt)),
       true,
-    )
+    );
+    context.addSideOutput(sinkName, this.childName);
+    context.addSideOutput(sinkName, this.fullName)
   }
 
   private static fun mkDir(
@@ -122,6 +124,26 @@ class EagerFilter<K: Key, F: File> private {
   }
 
   private fun syncData(
+    context: mutable Context,
+    changedKeysOpt: ?SortedSet<Key>,
+    rangesOpt: ?FilterRange<K>,
+  ): void {
+    if (context.hasPendingAsyncCalls(this.parentName)) {
+      context.markPendingDir(this.childName);
+      context.markPendingDir(this.fullName);
+      return void
+    };
+    try {
+      this.syncDataImpl(context, changedKeysOpt, rangesOpt)
+    } catch {
+    | AsyncCallPending() ->
+      context.markPendingDir(this.childName);
+      context.markPendingDir(this.fullName)
+    | exn -> throw exn
+    }
+  }
+
+  private fun syncDataImpl(
     context: mutable Context,
     changedKeysOpt: ?SortedSet<Key>,
     rangesOpt: ?FilterRange<K>,
