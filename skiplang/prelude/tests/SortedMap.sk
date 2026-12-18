@@ -35,8 +35,21 @@ fun testCollectFromSequenceAndMap(): void {
   sm = src.items().collect(SortedMap);
   T.expectEq(sm, SortedMap["a" => 1, "b" => 2, "c" => 3]);
 
-  // Round-trip SortedMap -> SortedMap via items()
+  // Round-trip SortedMap -> SortedMap / Map / Array via items() and iterator()
   T.expectEq(sm.items().collect(SortedMap), sm);
+  T.expectEq(sm.iterator().collect(SortedMap), sm);
+  T.expectEq(sm.iterator().collect(Map), Map["a" => 1, "b" => 2, "c" => 3]);
+  T.expectEq(sm.iterator().collect(Array), Array[("a", 1), ("b", 2), ("c", 3)]);
+}
+
+fun collectIntoArray<E, I: readonly IntoIterator<E>>(xs: I): Array<E> {
+  xs.iterator().collect(Array)
+}
+
+@test
+fun testIntoIterator(): void {
+  sm = SortedMap["b" => 2, "a" => 1];
+  T.expectEq(collectIntoArray(sm), Array[("a", 1), ("b", 2)]);
 }
 
 module end;
