@@ -113,12 +113,43 @@ fun prepareCompile(
     throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
   | exn -> throw exn
   };
-  effectiveConfig = config with {
+  effectiveConfig = enrichConfigFromBuildResult(config, res);
+  (effectiveConfig, Some(res))
+}
+
+fun enrichConfigFromBuildResult(
+  config: Config.Config,
+  res: BuildRunner.BuildResult,
+): Config.Config {
+  declOwnsLib = config.lib_name match {
+  | Some(ln) -> res.skipModules.any(m -> m.moduleName == ln)
+  | None() -> false
+  };
+  if (declOwnsLib && !config.input_files.isEmpty()) {
+    throw SkipError.CompileFailureException{
+      message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
+    }
+  };
+  inputFiles = if (config.emit == "sklib" && declOwnsLib) {
+    libName = config.lib_name.fromSome();
+    out = mutable Vector<String>[];
+    for (m in res.skipModules) {
+      if (m.moduleName != libName) continue;
+      for (sf in m.skipFiles) {
+        norm = Path.normalize(sf);
+        out.push(config.cwd.makeRelative(norm))
+      }
+    };
+    out.toArray()
+  } else {
+    config.input_files
+  };
+  config with {
+    input_files => inputFiles,
     preambles => config.preambles.concat(res.preambles),
     static_libraries => config.static_libraries.concat(res.objectFiles),
     link_args => config.link_args.concat(res.linkArgs),
-  };
-  (effectiveConfig, Some(res))
+  }
 }
 
 fun writeManifests(

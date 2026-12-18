@@ -434,6 +434,11 @@ mutable class .SklibBuilder(
     lib_file.close()
   }
 
+  mutable fun add_object_file(path: String): void {
+    member_name = `obj_${this.files.size()}@${Path.basename(path)}`;
+    this.files.push((member_name, BuildManifest.readBytesOnDisk(path).bytes()))
+  }
+
   mutable fun add_source(path: String): void {
     this.sources.push(
       (
@@ -461,9 +466,7 @@ mutable class .SklibBuilder(
       this.sources.sortedBy(s ~> s.i0).map(s -> (s.i0, s.i2)).collect(Array),
       this.env.sorted(),
       // FIXME: Bytes should implement Hashable. For now, we convert to String.
-      this.files.sortedBy(f ~> Path.basename(f.i0)).map(f ->
-        (f.i0, f.i1.toString())
-      ),
+      this.files.sortedBy(f ~> f.i0).map(f -> (f.i0, f.i1.toString())),
       this.dependencies.sorted().collect(Array),
     ).hash()
   }
@@ -487,7 +490,9 @@ mutable class .SklibBuilder(
       dependencies => this.dependencies.collect(Array),
       links => this.links.collect(Array),
       preambles => this.preambles.collect(Array),
-      has_object_code => file_names.any(fn -> fn.endsWith(".o")),
+      has_object_code => file_names.any(fn ->
+        fn.endsWith(".o") || fn.endsWith(".obj")
+      ),
     };
     ar.append_id(
       kIndexFile,

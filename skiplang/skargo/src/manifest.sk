@@ -15,7 +15,7 @@ base class LibraryType uses Equality, Hashable {
   }
 }
 
-class TomlLibrary{type: Array<LibraryType>} {
+class TomlLibrary{type: Array<LibraryType>, explicit: Bool = false} {
   static fun fromTOML(toml: TOML.Table): TomlLibrary {
     type = toml.maybeGetArray("type") match {
     | Some(arr) ->
@@ -23,11 +23,11 @@ class TomlLibrary{type: Array<LibraryType>} {
     | None() -> Array[LibraryTypeSklib()]
     };
 
-    TomlLibrary{type}
+    TomlLibrary{type, explicit => true}
   }
 
   static fun default(): TomlLibrary {
-    TomlLibrary{type => Array[LibraryTypeSklib()]}
+    TomlLibrary{type => Array[LibraryTypeSklib()], explicit => false}
   }
 }
 
@@ -213,6 +213,7 @@ class Manifest(
   lib_types: Array<LibraryType>,
   profiles: Map<String, TomlProfile> = Map[],
   build: DeclBuildSpec = DeclBuildSpec::empty(),
+  has_explicit_lib: Bool = false,
 ) {
   static fun read(path: String): Manifest {
     static::fromTomlManifest(TomlManifest::read(path), path)
@@ -250,6 +251,7 @@ class Manifest(
       manifest.lib.type,
       manifest.profiles,
       manifest.build,
+      manifest.lib.explicit,
     )
   }
 
