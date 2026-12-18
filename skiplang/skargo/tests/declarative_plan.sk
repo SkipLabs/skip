@@ -357,6 +357,32 @@ module end;
     `expected skc --plan --sklib-name with CLI .sk file to fail`,
   );
 
+  // Unknown --sklib-name with --plan and no CLI .sk files must fail instead
+  // of silently emitting an empty .sklib archive.
+  bad_name = System.popen{
+    args => Array[
+      "skc",
+      "--one-shot",
+      "--plan",
+      plans[0],
+      "--sklib-name=nonexistent_mod",
+      "-o",
+      Path.join(tmp, "bad_name.sklib"),
+    ],
+    env => Map["SKARGO_BIN" => "skc"],
+    cwd => Some(lib_dir),
+  }.fromSuccess();
+  T.expectFalse(
+    bad_name.success(),
+    `expected skc --plan with unknown --sklib-name to fail`,
+  );
+  T.expectTrue(
+    bad_name.stderr.contains(
+      "does not match any module in the declarative plan",
+    ),
+    `expected unknown --sklib-name diagnostic:\n${bad_name.stderr}`,
+  );
+
   // Link a standalone consumer against the emitted `.sklib`.
   write_file(
     app_src,
@@ -1164,6 +1190,385 @@ main = "OneShotApp.main"
     }.fromSuccess();
     T.expectTrue(p_run.success(), p_run.stderr);
     T.expectEq(p_run.stdout.trim(), "oneshot-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  prelude = Path.join(Path.dirname(#env ("SKARGO_MANIFEST_DIR")), "prelude");
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_scope_${Time.time_ns()}`;
+  cdep_dir = Path.join(tmp, "cdep");
+  wrap_dir = Path.join(tmp, "libwrap");
+  out_dir = Path.join(tmp, "out");
+  app_src = Path.join(tmp, "consumer.sk");
+  app_bin = Path.join(tmp, "consumer");
+
+  write_file(
+    Path.join(cdep_dir, "Skargo.toml"),
+    `[package]
+name = "cdep"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "${prelude}" }
+
+[lib]
+type = ["sklib"]
+
+[build]
+
+[[build.c]]
+name = "cdep_native"
+sources = ["csrc/cdep.c"]
+`,
+  );
+  write_file(
+    Path.join(cdep_dir, "csrc/cdep.c"),
+    "#include <stdint.h>\nint64_t cdep_magic_val(void) { return 33; }\n",
+  );
+  write_file(
+    Path.join(cdep_dir, "src/lib.sk"),
+    `module CDep;
+@cpp_extern("cdep_magic_val")
+@no_alloc
+native fun magic(): Int;
+module end;
+`,
+  );
+
+  write_file(
+    Path.join(wrap_dir, "Skargo.toml"),
+    `[package]
+name = "libwrap"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "${prelude}" }
+cdep = { path = "../cdep" }
+
+[lib]
+type = ["sklib"]
+`,
+  );
+  write_file(
+    Path.join(wrap_dir, "src/lib.sk"),
+    `module LibWrap;
+fun answer(): Int { CDep.magic() + 9 }
+module end;
+`,
+  );
+
+  try {
+    b_dep = System.popen{
+      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(cdep_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b_dep.success(),
+      `cdep build --lib failed:\n${b_dep.stdout}\n${b_dep.stderr}`,
+    );
+
+    b_wrap = System.popen{
+      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(wrap_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b_wrap.success(),
+      `libwrap build --lib failed:\n${b_wrap.stdout}\n${b_wrap.stderr}`,
+    );
+
+    cdep_sklib = Path.join(out_dir, "libcdep.sklib");
+    wrap_sklib = Path.join(out_dir, "liblibwrap.sklib");
+    T.expectTrue(FileSystem.exists(cdep_sklib), `missing ${cdep_sklib}`);
+    T.expectTrue(FileSystem.exists(wrap_sklib), `missing ${wrap_sklib}`);
+
+    // Linking a standalone consumer against sysroot std + libcdep.sklib +
+    // liblibwrap.sklib must succeed without duplicate preamble or C symbols.
+    write_file(
+      app_src,
+      "fun main(): void { print_string(`wrap=${LibWrap.answer()}`) }\n",
+    );
+    c = System.popen{
+      args => Array[
+        "skc",
+        "--one-shot",
+        "-O0",
+        "--no-inline",
+        "-l",
+        `cdep=${cdep_sklib}`,
+        "-l",
+        `libwrap=${wrap_sklib}`,
+        "-o",
+        app_bin,
+        app_src,
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      c.success(),
+      `consumer link failed:\n${c.stdout}\n${c.stderr}`,
+    );
+    r = System.popen{
+      args => Array[app_bin],
+      env => Map["SKARGO_BIN" => "consumer"],
+    }.fromSuccess();
+    T.expectTrue(r.success(), r.stderr);
+    T.expectEq(r.stdout.trim(), "wrap=42")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_lib_and_cdylib_roots_exclude_dev_dependencies_in_dev_mode(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_no_dev_leak_${Time.time_ns()}`;
+  devdep_dir = Path.join(tmp, "devonly");
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(devdep_dir, "Skargo.toml"),
+    `[package]
+name = "devonly"
+version = "0.1.0"
+`,
+  );
+  write_file(
+    Path.join(devdep_dir, "src/lib.sk"),
+    "module DevOnly;\nfun helper(): Int { 1 }\nmodule end;\n",
+  );
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "nodevleak"
+version = "0.1.0"
+
+[dev-dependencies]
+devonly = { path = "../devonly" }
+
+[lib]
+type = ["sklib"]
+
+[[bin]]
+name = "nodevleak"
+main = "NoDevLeak.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module NoDevLeak;\nfun main(): void { print_string(\"ok\") }\nmodule end;\n",
+  );
+
+  try {
+    b = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b.success(),
+      `skargo build --lib failed:\n${b.stdout}\n${b.stderr}`,
+    );
+
+    plans = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith(".toml") && Path.basename(f).startsWith("plan-lib-")
+    );
+    T.expectEq(plans.size(), 1);
+    plan_txt = FileSystem.readTextFile(plans[0]);
+    T.expectFalse(
+      plan_txt.contains("name = \"devonly\""),
+      `dev-dependency must not leak into lib plan:\n${plan_txt}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_sklib_rejects_deferred_llvm_units(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_def_llvm_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "defllvm"
+version = "0.1.0"
+
+[lib]
+type = ["sklib"]
+
+[build]
+
+[[build.llvm]]
+name = "kern"
+sources = ["ir/kern.ll"]
+inline-skip-helpers = ["DefLlvm.helper"]
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "ir/kern.ll"),
+    "define i64 @kern_fn() {\n  ret i64 1\n}\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module DefLlvm;
+fun helper(): Int { 1 }
+module end;
+`,
+  );
+
+  try {
+    b = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      b.success(),
+      `expected skargo build --lib to reject deferred [[llvm]] unit:\n${
+        b.stdout
+      }\n${b.stderr}`,
+    );
+    T.expectTrue(
+      b.stderr.contains("deferred [[llvm]] unit"),
+      `expected deferred llvm diagnostic:\n${b.stderr}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_sklib_deduplicates_preambles_and_generated_sources(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_dedup_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+  out_dir = Path.join(tmp, "out");
+  app_src = Path.join(tmp, "consumer.sk");
+  app_bin = Path.join(tmp, "consumer");
+  pre_path = Path.join(pkg_dir, "pre.ll");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "deduplib"
+version = "0.1.0"
+
+[lib]
+type = ["sklib"]
+
+[build]
+
+[build.target.all]
+preambles = ["pre.ll"]
+
+[[build.extern]]
+name = "gen_src"
+command = ["sh", "-c", "printf 'module GenMod; fun g(): Int { 11 } module end;\\n' > src/gen.sk"]
+generated-sources = ["src/gen.sk"]
+`,
+  );
+  write_file(pre_path, "define i64 @deduplib_pre_fn() {\n  ret i64 31\n}\n");
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module DedupLib;
+@cpp_extern("deduplib_pre_fn")
+@no_alloc
+native fun preVal(): Int;
+fun total(): Int { preVal() + GenMod.g() }
+module end;
+`,
+  );
+
+  try {
+    // Run build twice: on run 2, src/gen.sk exists both in src/ (discovered by
+    // manifest) and in extern generated-sources; also pass the same preamble
+    // via SKC_PREAMBLE to verify deduplication.
+    for (_ in Range(0, 2)) {
+      b = System.popen{
+        args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+        env => Map[
+          "SKARGO_BIN" => "skargo",
+          "SKC_COMPILE_WORKERS" => "2",
+          "SKC_PREAMBLE" => pre_path,
+        ],
+        cwd => Some(pkg_dir),
+      }.fromSuccess();
+      T.expectTrue(
+        b.success(),
+        `skargo build --lib failed:\n${b.stdout}\n${b.stderr}`,
+      )
+    };
+
+    sklib_path = Path.join(out_dir, "libdeduplib.sklib");
+    write_file(
+      app_src,
+      "fun main(): void { print_string(`total=${DedupLib.total()}`) }\n",
+    );
+    c = System.popen{
+      args => Array[
+        "skc",
+        "--one-shot",
+        "-O0",
+        "--no-inline",
+        "-l",
+        `deduplib=${sklib_path}`,
+        "-o",
+        app_bin,
+        app_src,
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      c.success(),
+      `consumer link failed:\n${c.stdout}\n${c.stderr}`,
+    );
+    r = System.popen{
+      args => Array[app_bin],
+      env => Map["SKARGO_BIN" => "consumer"],
+    }.fromSuccess();
+    T.expectTrue(r.success(), r.stderr);
+    T.expectEq(r.stdout.trim(), "total=42")
   } finally {
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])
   }

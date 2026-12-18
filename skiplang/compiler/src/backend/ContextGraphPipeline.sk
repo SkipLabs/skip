@@ -435,7 +435,9 @@ private fun ensureLinkGraph(
             conf.preambles,
             br.preambles,
           ),
-          static_libraries => conf.static_libraries.concat(br.objectFiles),
+          static_libraries => BuildDriver.dedupPathsLastSeen(
+            conf.static_libraries.concat(br.objectFiles),
+          ),
           link_args => conf.link_args.concat(br.linkArgs),
         };
         (ec, Some(br))
