@@ -1052,4 +1052,60 @@ fun testWave9ProtoSpecDocComments(): void {
   T.expectFalse(specMulti.contains("Line one\nLine two"));
 }
 
+@test
+fun testWave9AnyServiceRuntimeRpcExposure(): void {
+  svc = buildWave8DemoService();
+
+  // protoSpec is accessible through the AnyReactiveService base class.
+  anySvc: Skapi.AnyReactiveService = Skapi.TypedReactiveService(svc);
+  protoViaBase = anySvc.protoSpec();
+  T.expectTrue(protoViaBase.contains(`syntax = "proto3";`));
+  T.expectTrue(protoViaBase.contains(`service DemoService {`));
+  protoCustom = anySvc.protoSpec(Some("acme.v1"));
+  T.expectTrue(protoCustom.contains(`package acme.v1;`));
+
+  rt = svc.open{};
+  try {
+    // dispatchJsonRpc and dispatchRpc are accessible through AnyServiceRuntime.
+    anyRt: mutable Skapi.AnyServiceRuntime = rt;
+
+    jsonResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(jsonResp["id"].expectInt(), 1);
+
+    // First create an item via the base-class dispatchJsonRpc.
+    createResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"base","value":42},"id":2}`,
+      ),
+    ).expectObject();
+    T.expectEq(createResp["result"].expectObject()["stored"].expectInt(), 42);
+
+    // dispatchRpc through the base class.
+    rpcResp = anyRt.dispatchRpc(
+      Skapi.RpcRequest(
+        "base-1",
+        "getItem",
+        Skapi.Params(Map["key" => JSON.String("base")]),
+      ),
+    );
+    T.expectEq(rpcResp.status, 200);
+
+    // Batch size override through the base class.
+    batchResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"base"},"id":3}]`,
+        Map[],
+        Some(10),
+      ),
+    ).expectArray();
+    T.expectEq(batchResp.value.size(), 1);
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
