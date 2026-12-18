@@ -42,6 +42,8 @@ def main():
         "prelude",
         "cli",
         "arparser",
+        "toml",
+        "filin",
         "sktest",
         "cc",
         "pkg-config",

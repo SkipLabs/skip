@@ -230,7 +230,7 @@ fun writeFiles(
       };
       if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
       if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
-      envEntries.push(("SKC_VERSION", kSkcVersion));
+      envEntries.push(("SKC_VERSION", skcVersion()));
       updatePackageEnv(context, lib_name_opt, envEntries.toArray())
     } else {
       updatePackageEnv(context, None(), Array[])
@@ -366,7 +366,7 @@ fun writeDeclarativeModules(
     if (!modEnv.containsKey("GIT_COMMIT_HASH")) {
       modEnv.set("GIT_COMMIT_HASH", "unknown")
     };
-    modEnv.set("SKC_VERSION", kSkcVersion);
+    modEnv.set("SKC_VERSION", skcVersion());
     updatePackageEnv(
       context,
       Some(mod.moduleName),

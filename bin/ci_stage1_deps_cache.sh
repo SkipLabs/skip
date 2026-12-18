@@ -22,7 +22,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 TS_SRC="202501010000.00"
 
 # Dependency packages compiled into stage1/target before `skc` itself.
-DEP_PKGS=(cc std cli arparser toml)
+DEP_PKGS=(cc std cli arparser toml filin)
 
 cmd_key() {
   {
@@ -36,6 +36,7 @@ cmd_key() {
       skiplang/cli ':!skiplang/cli/tests' \
       skiplang/arparser ':!skiplang/arparser/tests' \
       skiplang/toml ':!skiplang/toml/tests' \
+      skiplang/filin ':!skiplang/filin/tests' \
       skiplang/prelude/Skargo.toml \
       skiplang/prelude/Skargo.lock
   } | sha256sum | cut -d' ' -f1
@@ -46,7 +47,7 @@ cmd_normalize_mtimes() {
   # manifests) to match `ci_stage0_cache.sh`'s fixed TS_SRC so `skargo`'s
   # mtime-based fingerprints match across CI pods.
   local d
-  for d in skiplang/cc skiplang/cli skiplang/arparser skiplang/toml; do
+  for d in skiplang/cc skiplang/cli skiplang/arparser skiplang/toml skiplang/filin; do
     if [ -d "$d" ]; then
       find "$d" \( -name target -o -name build \) -prune -o \
         -type f -exec env TZ=UTC touch -t "$TS_SRC" {} +

@@ -1,0 +1,262 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Runtime binary identity for `skc`: reads the deterministic `.note.gnu.build-id`
+// (ELF64) or `LC_UUID` (Mach-O 64) stamped by Filin / the linker on the running
+// `skc` executable (falling back to `(size, mtime)` if unavailable). This avoids
+// compiling a global `#env("SKC_SRC_HASH")` into Skip sources on every edit.
+
+module SkcVersion;
+
+private fun hexBytesPrefix(
+  buf: readonly Array<UInt8>,
+  off: Int,
+  len: Int,
+  maxBytes: Int = 8,
+): String {
+  digits = Array[
+    '0',
+    '1',
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+    '7',
+    '8',
+    '9',
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'f',
+  ];
+  count = min(len, maxBytes);
+  chars = mutable Vector<Char>[];
+  for (i in Range(0, count)) {
+    b = buf[off + i].toInt();
+    chars.push(digits[b.ushr(4).and(0xF)]);
+    chars.push(digits[b.and(0xF)])
+  };
+  String::fromChars(chars.toArray())
+}
+
+private fun readU16LE(buf: readonly Array<UInt8>, off: Int): Int {
+  buf[off].toInt().or(buf[off + 1].toInt().shl(8))
+}
+
+private fun readU32LE(buf: readonly Array<UInt8>, off: Int): Int {
+  buf[off]
+    .toInt()
+    .or(buf[off + 1].toInt().shl(8))
+    .or(buf[off + 2].toInt().shl(16))
+    .or(buf[off + 3].toInt().shl(24))
+}
+
+private fun readU64LE(buf: readonly Array<UInt8>, off: Int): Int {
+  lo = readU32LE(buf, off);
+  hi = readU32LE(buf, off + 4);
+  lo.or(hi.shl(32))
+}
+
+private fun align4(n: Int): Int {
+  (n + 3).and(3.xor(-1))
+}
+
+private fun readFileSlice(
+  path: String,
+  offset: Int,
+  maxBytes: Int,
+): Array<UInt8> {
+  if (offset < 0 || maxBytes <= 0) return Array[];
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) return Array[];
+  fileOpt: ?mutable IO.File = None();
+  buf = Array::mfill(maxBytes, UInt8::truncate(0));
+  total = 0;
+  try {
+    file = IO.File::open(path, IO.OpenOptions{read => true});
+    !fileOpt = Some(file);
+    seekOk =
+      offset == 0 ||
+      Posix.lseek(file.fileno, offset, Posix.SeekSet()) >= 0;
+    if (seekOk) {
+      eof = false;
+      while (total < maxBytes && !eof) {
+        slice = buf.mbytes().mslice(total, maxBytes);
+        file.read(slice) match {
+        | Success(0) -> !eof = true
+        | Success(n) -> !total = total + n
+        | Failure(_) -> !eof = true
+        }
+      }
+    }
+  } catch {
+  | _ -> void
+  };
+  fileOpt.each(f -> {
+    try {
+      f.close()
+    } catch {
+    | _ -> void
+    }
+  });
+  buf.slice(0, total).chill()
+}
+
+private fun parseElf64BuildId(
+  path: String,
+  hdr: readonly Array<UInt8>,
+): ?String {
+  if (hdr.size() < 64) return None();
+  if (
+    hdr[0].toInt() != 0x7F ||
+    hdr[1].toInt() != 0x45 ||
+    hdr[2].toInt() != 0x4C ||
+    hdr[3].toInt() != 0x46 ||
+    hdr[4].toInt() != 2 ||
+    hdr[5].toInt() != 1
+  ) {
+    return None()
+  };
+  phoff = readU64LE(hdr, 32);
+  phentsize = readU16LE(hdr, 54);
+  phnum = readU16LE(hdr, 56);
+  if (phentsize < 56 || phnum <= 0 || phnum > 1024) return None();
+  phBytes = if (phoff + phnum * phentsize <= hdr.size()) {
+    hdr.slice(phoff, phoff + phnum * phentsize)
+  } else {
+    readFileSlice(path, phoff, phnum * phentsize)
+  };
+  if (phBytes.size() < phnum * phentsize) return None();
+  for (i in Range(0, phnum)) {
+    base = i * phentsize;
+    pType = readU32LE(phBytes, base);
+    if (pType != 4) continue; // PT_NOTE
+    pOff = readU64LE(phBytes, base + 8);
+    pFilesz = readU64LE(phBytes, base + 32);
+    if (pFilesz < 16 || pFilesz > 65536) continue;
+    noteBytes = if (pOff + pFilesz <= hdr.size()) {
+      hdr.slice(pOff, pOff + pFilesz)
+    } else {
+      readFileSlice(path, pOff, pFilesz)
+    };
+    pos = 0;
+    while (pos + 12 <= noteBytes.size()) {
+      namesz = readU32LE(noteBytes, pos);
+      descsz = readU32LE(noteBytes, pos + 4);
+      ntype = readU32LE(noteBytes, pos + 8);
+      nameOff = pos + 12;
+      descOff = nameOff + align4(namesz);
+      nextPos = descOff + align4(descsz);
+      if (nextPos > noteBytes.size() || nextPos <= pos) break void;
+      if (
+        ntype == 3 && // NT_GNU_BUILD_ID
+        namesz == 4 &&
+        descsz > 0 &&
+        noteBytes[nameOff].toInt() == 0x47 &&
+        noteBytes[nameOff + 1].toInt() == 0x4E &&
+        noteBytes[nameOff + 2].toInt() == 0x55 &&
+        noteBytes[nameOff + 3].toInt() == 0
+      ) {
+        return Some(hexBytesPrefix(noteBytes, descOff, descsz, 8))
+      };
+      !pos = nextPos
+    }
+  };
+  None()
+}
+
+private fun parseMachO64Uuid(hdr: readonly Array<UInt8>): ?String {
+  if (hdr.size() < 32) return None();
+  magic = readU32LE(hdr, 0);
+  if (magic != 0xFEEDFACF) return None();
+  ncmds = readU32LE(hdr, 16);
+  pos = 32;
+  for (_ in Range(0, ncmds)) {
+    if (pos + 8 > hdr.size()) break void;
+    cmd = readU32LE(hdr, pos);
+    cmdsize = readU32LE(hdr, pos + 4);
+    if (cmdsize < 8 || pos + cmdsize > hdr.size()) break void;
+    if (cmd == 0x1B && cmdsize >= 24) {
+      // LC_UUID: 16-byte UUID starts at pos + 8
+      return Some(hexBytesPrefix(hdr, pos + 8, 16, 8))
+    };
+    !pos = pos + cmdsize
+  };
+  None()
+}
+
+private fun resolveSelfExePath(): ?String {
+  // On Linux, open `/proc/self/exe` directly without `realpath` so replacing
+  // the binary on disk never resolves to the newly installed file.
+  if (FileSystem.exists("/proc/self/exe")) {
+    return Some("/proc/self/exe")
+  };
+  argv = Environ.args().collect(Array);
+  if (argv.isEmpty()) return None();
+  exe = argv[0];
+  if (exe.contains("/")) {
+    return Some(FileSystem.realpath(exe).default(exe))
+  };
+  pathEnv = Environ.varOpt("PATH").default("");
+  for (dir in pathEnv.split(":")) {
+    if (dir.isEmpty()) continue;
+    cand = Path.join(dir, exe);
+    if (FileSystem.exists(cand) && !FileSystem.isDirectory(cand)) {
+      return Some(FileSystem.realpath(cand).default(cand))
+    }
+  };
+  None()
+}
+
+private fun computeSelfBuildId(): String {
+  resolveSelfExePath() match {
+  | None() -> `ephemeral-${Ksuid::create()}`
+  | Some(path) ->
+    hdr = readFileSlice(path, 0, 16384);
+    parseElf64BuildId(path, hdr) match {
+    | Some(id) -> return id
+    | None() -> void
+    };
+    parseMachO64Uuid(hdr) match {
+    | Some(id) -> return id
+    | None() -> void
+    };
+    // No embedded build-ID / UUID: hash the binary once (or fall back to a
+    // per-process nonce if unreadable so stale caches are never shared).
+    try {
+      h = BuildManifest.hashFileOnDisk(path);
+      if (h.isEmpty()) `ephemeral-${Ksuid::create()}` else h
+    } catch {
+    | _ -> `ephemeral-${Ksuid::create()}`
+    }
+  }
+}
+
+private const kSkcPkgName: String = #env ("SKARGO_PKG_NAME");
+private const kSkcPkgVersion: String = #env ("SKARGO_PKG_VERSION");
+private const kSkcGitCommit: String = #env ("GIT_COMMIT_HASH");
+private const kSelfBuildId: String = computeSelfBuildId();
+
+fun version(): String {
+  `${kSkcPkgName} ${kSkcPkgVersion} (${kSkcGitCommit}, id:${kSelfBuildId})`
+}
+
+fun shortVersion(): String {
+  `${kSkcPkgVersion}-${kSelfBuildId}`
+}
+
+module end;
+
+fun skcVersion(): String {
+  SkcVersion.version()
+}
+
+fun skcShortVersion(): String {
+  SkcVersion.shortVersion()
+}

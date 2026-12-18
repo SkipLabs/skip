@@ -354,7 +354,10 @@ class FsHandle(
     }
   }
 
-  fun refresh(tx: mutable SKStore.TxContext): Int {
+  fun refresh(
+    tx: mutable SKStore.TxContext,
+    evictUnreferenced: Bool = true,
+  ): Int {
     curCwd = getcwd();
     prevCwd = tx.maybeGet(this.cwd, SKStore.UnitID::singleton);
     if (prevCwd.isNone() || prevCwd.fromSome().value != curCwd) {
@@ -366,7 +369,10 @@ class FsHandle(
     toEvict = mutable Vector<SKStore.SID>[];
     toInvalidate = mutable Vector<SKStore.SID>[];
     for (sid in tx.lazyKeys(this.handle)) {
-      if (!ctx.hasReaders(SKStore.Path::create(this.handle.dirName, sid))) {
+      if (
+        evictUnreferenced &&
+        !ctx.hasReaders(SKStore.Path::create(this.handle.dirName, sid))
+      ) {
         toEvict.push(sid);
         continue
       };

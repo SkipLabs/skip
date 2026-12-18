@@ -238,7 +238,6 @@ ir_counts() {
 # bootstrap submodule pointer itself (whose update is the bump PR).
 BOOTSTRAP_INPUT_PATHSPECS=(
     skiplang/compiler/Skargo.toml
-    skiplang/compiler/build.sk
     skiplang/compiler/Makefile
     skiplang/compiler/src
     skiplang/compiler/tools/compiler_inputs.sh
@@ -258,6 +257,8 @@ BOOTSTRAP_INPUT_PATHSPECS=(
     skiplang/arparser/src
     skiplang/toml/Skargo.toml
     skiplang/toml/src
+    skiplang/filin/Skargo.toml
+    skiplang/filin/src
     skiplang/semver/Skargo.toml
     skiplang/semver/src
     skiplang/cc/Skargo.toml

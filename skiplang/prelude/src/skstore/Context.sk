@@ -8515,7 +8515,12 @@ class DefaultForkSynchronizer(
         | None() -> void
         }
       | Some(forkDir @ EagerDir _) ->
-        (forkReset, forkKeys) = forkDir.inputChangesAfter(since, false);
+        forkLocalOnly = forkDir.hasPeerOverlayBase();
+        (forkReset, forkKeys) = forkDir.inputChangesAfter(
+          since,
+          false,
+          forkLocalOnly,
+        );
         if (forkReset) {
           return Failure(ConcurrentFork())
         };
@@ -8600,7 +8605,11 @@ class DefaultForkSynchronizer(
             }
           };
           if (forkKeys.isEmpty() && !hasNewFeed) continue;
-          (originReset, originKeys) = d.inputChangesAfter(since, false);
+          (originReset, originKeys) = d.inputChangesAfter(
+            since,
+            false,
+            d.hasPeerOverlayBase(),
+          );
           if (originReset) {
             return Failure(ConcurrentFork())
           };
@@ -8657,7 +8666,11 @@ class DefaultForkSynchronizer(
         );
         for (key in forkKeys) {
           keyEntries = mutable Vector<(Path, Path, Array<File>)>[];
-          for (srcValue in forkDir.unsafeGetAllDataIterAfter(since, key)) {
+          for (srcValue in forkDir.unsafeGetAllDataIterAfter(
+            since,
+            key,
+            forkLocalOnly,
+          )) {
             (_, source, writer, values) = srcValue;
             keyEntries.push((source, writer, values))
           };
@@ -8668,7 +8681,11 @@ class DefaultForkSynchronizer(
           if (this.conflictPolicy is FCPLastWriteWins()) {
             cleared = SortedSet<(Path, Path)>[];
             if (originKeysOpt.map(ks -> ks.contains(key)).default(false)) {
-              for (origVal in originDir.unsafeGetAllDataIterAfter(since, key)) {
+              for (origVal in originDir.unsafeGetAllDataIterAfter(
+                since,
+                key,
+                originDir.hasPeerOverlayBase(),
+              )) {
                 (_, oSource, oWriter, _) = origVal;
                 if (
                   !keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter) &&
