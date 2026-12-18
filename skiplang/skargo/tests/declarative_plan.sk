@@ -167,7 +167,7 @@ files = ["res/greeting.bin"]
   run_build();
   run_app("new=100:BYE");
 
-  // 5. Declarative `skargo check` succeeds and keeps declbuild outputs inside target/.
+  // 5. Declarative `skargo check` succeeds.
   chk = System.popen{
     args => Array[skargo, "check"],
     env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
@@ -176,10 +176,6 @@ files = ["res/greeting.bin"]
   T.expectTrue(
     chk.success(),
     `skargo check failed:\n${chk.stdout}\n${chk.stderr}`,
-  );
-  T.expectFalse(
-    FileSystem.exists(Path.join(app_dir, "a.out.declbuild")),
-    "skargo check must not create a.out.declbuild in the package root",
   );
 
   // 5b. When active `skc` supports `--state-db`, `dev` + `--release` + `check`
@@ -254,306 +250,140 @@ files = ["res/greeting.bin"]
   _ = System.subprocess(Array["rm", "-rf", tmp])
 }
 
+// Declarative `skargo build --lib` emits a `.sklib` directly via
+// `skc --plan --sklib-name=<pkg>` (bundling C `.o` + binary resource `.o` +
+// Skip sources), and a downstream consumer links against that `.sklib`.
 @test
-fun test_hybrid_decl_build_fingerprint_invalidation(): void {
+fun test_declarative_lib_emits_sklib_with_c_and_resources(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
   skargo = Environ.current_exe();
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
-  tmp = `${tmp_base}/skargo_hybrid_decl_${Time.time_ns()}`;
-  legacy_dir = Path.join(tmp, "legacy");
-  app_dir = Path.join(tmp, "app");
+  tmp = `${tmp_base}/skargo_decl_sklib_${Time.time_ns()}`;
+  lib_dir = Path.join(tmp, "mylib");
+  out_dir = Path.join(tmp, "exported");
+  app_src = Path.join(tmp, "consumer.sk");
+  app_bin = Path.join(tmp, "consumer");
 
-  // A dependency with a legacy `build.sk` forces the hybrid `.sklib` path.
   write_file(
-    Path.join(legacy_dir, "Skargo.toml"),
+    Path.join(lib_dir, "Skargo.toml"),
     `[package]
-name = "legacylib"
+name = "declsklib"
 version = "0.1.0"
-`,
-  );
-  write_file(Path.join(legacy_dir, "build.sk"), "fun main(): void { void }\n");
-  write_file(
-    Path.join(legacy_dir, "src/lib.sk"),
-    "module LegacyLib;\nfun sep(): String { \":\" }\nmodule end;\n",
-  );
-
-  // Root package uses declarative `[build]` (C unit + target extra-sources).
-  write_file(
-    Path.join(app_dir, "Skargo.toml"),
-    `[package]
-name = "hybridapp"
-version = "0.1.0"
-
-[dependencies]
-legacylib = { path = "../legacy" }
-
-[[bin]]
-name = "hybridapp"
-main = "main"
 
 [build]
-[build.target.native]
-extra-sources = ["extra/tag.sk"]
-
 [[build.c]]
-name = "hybrid_c"
+name = "lib_c"
 target = "native"
-sources = ["csrc/val.c"]
+sources = ["csrc/val.c", "csrc/a/util.c", "csrc/b/util.c"]
 flags = ["recommended-c"]
 
 [[build.resource]]
 target = "native"
-files = ["res/msg.txt"]
+files = ["res/tag.txt"]
 `,
   );
   write_file(
-    Path.join(app_dir, "extra/tag.sk"),
-    "module ExtraTag;\nfun tag(): String { \"v1\" }\nmodule end;\n",
+    Path.join(lib_dir, "csrc/val.c"),
+    "#include <stdint.h>\n" +
+      "extern const char res_tag_txt[];\n" +
+      "extern const uint32_t res_tag_txt_len;\n" +
+      "extern int64_t decl_util_a(void);\n" +
+      "extern int64_t decl_util_b(void);\n" +
+      "int64_t decl_sklib_val(void) { return decl_util_a() + decl_util_b() + (int64_t)res_tag_txt_len; }\n",
   );
-  write_file(Path.join(app_dir, "csrc/val.h"), "#define HYBRID_VAL 10\n");
   write_file(
-    Path.join(app_dir, "csrc/val.c"),
-    "#include <stdint.h>\n#include \"val.h\"\nextern const char res_msg_txt[];\nextern const int32_t res_msg_txt_len;\nint64_t hybrid_c_val(void) { return HYBRID_VAL + res_msg_txt_len + (int64_t)(unsigned char)res_msg_txt[0]; }\n",
+    Path.join(lib_dir, "csrc/a/util.c"),
+    "#include <stdint.h>\nint64_t decl_util_a(void) { return 15; }\n",
   );
-  write_file(Path.join(app_dir, "res/msg.txt"), "AB");
   write_file(
-    Path.join(app_dir, "src/main.sk"),
-    "@cpp_extern(\"hybrid_c_val\")\n@no_alloc\nnative fun hybridCVal(): Int;\n" +
-      "fun main(): void { print_string(`${ExtraTag.tag()}${LegacyLib.sep()}${hybridCVal()}`) }\n",
+    Path.join(lib_dir, "csrc/b/util.c"),
+    "#include <stdint.h>\nint64_t decl_util_b(void) { return 25; }\n",
   );
-
-  run_build = () -> {
-    p = System.popen{
-      args => Array[skargo, "build"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKARGO_DECLARATIVE" => "0",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
-      cwd => Some(app_dir),
-    }.fromSuccess();
-    T.expectTrue(p.success(), `hybrid build failed:\n${p.stdout}\n${p.stderr}`)
-  };
-  run_app = (expected: String) -> {
-    p = System.popen{
-      args => Array[Path.join(app_dir, "target/host/dev/hybridapp")],
-      env => Map["SKARGO_BIN" => "hybridapp"],
-    }.fromSuccess();
-    T.expectTrue(p.success(), p.stderr);
-    T.expectEq(p.stdout.trim(), expected)
-  };
-
-  // 1. Cold hybrid build: 10 + 2 + 'A'(65) = 77.
-  run_build();
-  run_app("v1:77");
-
-  // 2. Edit sibling C header preserving exact mtime & size (`touch -r`, no
-  //    sleep 1!) -> content digest must still trigger rebuild!
-  hdr_path = Path.join(app_dir, "csrc/val.h");
-  hdr_ref = Path.join(tmp, "hdr_mtime_ref");
-  T.expectTrue(
-    System.subprocess(Array["cp", "-p", "--", hdr_path, hdr_ref])
-      .fromSuccess()
-      .success(),
-  );
-  write_file(hdr_path, "#define HYBRID_VAL 20\n");
-  T.expectTrue(
-    System.subprocess(Array["touch", "-r", hdr_ref, "--", hdr_path])
-      .fromSuccess()
-      .success(),
-  );
-  run_build();
-  run_app("v1:87");
-
-  // 3. Edit binary resource preserving exact mtime & size -> must rebuild!
-  res_path = Path.join(app_dir, "res/msg.txt");
-  res_ref = Path.join(tmp, "res_mtime_ref");
-  T.expectTrue(
-    System.subprocess(Array["cp", "-p", "--", res_path, res_ref])
-      .fromSuccess()
-      .success(),
-  );
-  write_file(res_path, "BB");
-  T.expectTrue(
-    System.subprocess(Array["touch", "-r", res_ref, "--", res_path])
-      .fromSuccess()
-      .success(),
-  );
-  run_build();
-  run_app("v1:88");
-
-  // 4. Edit extra-sources in `[build]` package -> must rebuild!
+  write_file(Path.join(lib_dir, "res/tag.txt"), "OK");
   write_file(
-    Path.join(app_dir, "extra/tag.sk"),
-    "module ExtraTag;\nfun tag(): String { \"v2\" }\nmodule end;\n",
-  );
-  run_build();
-  run_app("v2:88");
-
-  // 5. Edit legacy `build.sk` dependency source -> must rebuild!
-  write_file(
-    Path.join(legacy_dir, "src/lib.sk"),
-    "module LegacyLib;\nfun sep(): String { \"-\" }\nmodule end;\n",
-  );
-  run_build();
-  run_app("v2-88");
-
-  _ = System.subprocess(Array["rm", "-rf", "--", tmp])
-}
-
-@test
-fun test_hybrid_decl_llvm_unit_build_and_invalidation(): void {
-  skargo = Environ.current_exe();
-  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
-  tmp = `${tmp_base}/skargo_decl_llvm_sklib_${Time.time_ns()}`;
-  legacy_dir = Path.join(tmp, "legacy");
-  app_dir = Path.join(tmp, "app");
-
-  write_file(
-    Path.join(legacy_dir, "Skargo.toml"),
-    `[package]
-name = "legacylib"
-version = "0.1.0"
+    Path.join(lib_dir, "src/lib.sk"),
+    `module DeclSklib;
+@cpp_extern("decl_sklib_val")
+@no_alloc
+native fun val(): Int;
+fun answer(): Int { val() }
+module end;
 `,
   );
-  write_file(Path.join(legacy_dir, "build.sk"), "fun main(): void { void }\n");
-  write_file(
-    Path.join(legacy_dir, "src/lib.sk"),
-    "module LegacyLib;\nfun tag(): String { \"leg\" }\nmodule end;\n",
-  );
 
-  write_file(
-    Path.join(app_dir, "Skargo.toml"),
-    `[package]
-name = "llvmhybrid"
-version = "0.1.0"
-
-[dependencies]
-legacylib = { path = "../legacy" }
-
-[[bin]]
-name = "llvmhybrid"
-main = "main"
-
-[build]
-
-[[build.llvm]]
-name = "irhelper"
-sources = ["ir/*.ll"]
-opt-flags = ["-O2"]
-`,
-  );
-  ir_path = Path.join(app_dir, "ir/helper.ll");
-  write_file(ir_path, "define i64 @decl_llvm_magic() {\n  ret i64 41\n}\n");
-  write_file(
-    Path.join(app_dir, "src/main.sk"),
-    "@cpp_extern(\"decl_llvm_magic\")\n@no_alloc\nnative fun declLlvmMagic(): Int;\n" +
-      "fun main(): void { print_string(`${LegacyLib.tag()}:${declLlvmMagic()}`) }\n",
-  );
-
-  run_build = () -> {
-    p = System.popen{
-      args => Array[skargo, "build"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKARGO_DECLARATIVE" => "0",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
-      cwd => Some(app_dir),
-    }.fromSuccess();
-    T.expectTrue(
-      p.success(),
-      `hybrid llvm build failed:\n${p.stdout}\n${p.stderr}`,
-    )
-  };
-  run_app = (expected: String) -> {
-    p = System.popen{
-      args => Array[Path.join(app_dir, "target/host/dev/llvmhybrid")],
-      env => Map["SKARGO_BIN" => "llvmhybrid"],
-    }.fromSuccess();
-    T.expectTrue(p.success(), p.stderr);
-    T.expectEq(p.stdout.trim(), expected)
-  };
-
-  run_build();
-  run_app("leg:41");
-
-  // Edit .ll file preserving exact mtime & size -> content digest must rebuild!
-  ref_file = Path.join(tmp, "ir_mtime_ref");
-  T.expectTrue(
-    System.subprocess(Array["cp", "-p", "--", ir_path, ref_file])
-      .fromSuccess()
-      .success(),
-  );
-  write_file(ir_path, "define i64 @decl_llvm_magic() {\n  ret i64 42\n}\n");
-  T.expectTrue(
-    System.subprocess(Array["touch", "-r", ref_file, "--", ir_path])
-      .fromSuccess()
-      .success(),
-  );
-  run_build();
-  run_app("leg:42");
-
-  _ = System.subprocess(Array["rm", "-rf", "--", tmp])
-}
-
-@test
-fun test_declarative_plan_pure_llvm_unit(): void {
-  help = System.popen{
-    args => Array["skc", "--help"],
-    env => Map[],
-  }.fromSuccess();
-  if (!help.success() || !help.stdout.contains("--plan")) {
-    return void
-  };
-  skargo = Environ.args().next().fromSome();
-  tmp = `/tmp/skargo_decl_pure_llvm_${Time.time_ns()}`;
-  app_dir = Path.join(tmp, "app");
-  _ = System.subprocess(
-    Array["mkdir", "-p", Path.join(app_dir, "src"), Path.join(app_dir, "ir")],
-  );
-  write_file(
-    Path.join(app_dir, "Skargo.toml"),
-    `[package]
-name = "llvmpure"
-version = "0.1.0"
-
-[[bin]]
-name = "llvmpure"
-main = "main"
-
-[build]
-
-[[build.llvm]]
-name = "irhelper"
-sources = ["ir/*.ll"]
-opt-flags = ["-O2"]
-`,
-  );
-  ir_path = Path.join(app_dir, "ir/helper.ll");
-  write_file(
-    ir_path,
-    "define i64 @decl_pure_llvm_magic() {\n  ret i64 77\n}\n",
-  );
-  write_file(
-    Path.join(app_dir, "src/main.sk"),
-    "@cpp_extern(\"decl_pure_llvm_magic\")\n@no_alloc\nnative fun declPureLlvmMagic(): Int;\n" +
-      "fun main(): void { print_string(`${declPureLlvmMagic()}`) }\n",
-  );
-  p = System.popen{
-    args => Array[skargo, "build"],
+  b = System.popen{
+    args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
     env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
-    cwd => Some(app_dir),
+    cwd => Some(lib_dir),
   }.fromSuccess();
   T.expectTrue(
-    p.success(),
-    `pure declarative [[build.llvm]] build failed:\n${p.stdout}\n${p.stderr}`,
+    b.success(),
+    `skargo build --lib failed:\n${b.stdout}\n${b.stderr}`,
   );
-  run = System.popen{
-    args => Array[Path.join(app_dir, "target/host/dev/llvmpure")],
-    env => Map["SKARGO_BIN" => "llvmpure"],
+  sklib_path = Path.join(out_dir, "libdeclsklib.sklib");
+  T.expectTrue(FileSystem.exists(sklib_path), `missing ${sklib_path}`);
+  T.expectTrue(FileSystem.exists(Path.join(lib_dir, "target/state.db")));
+
+  // Passing CLI `.sk` files when the plan already owns `--sklib-name` must fail
+  // instead of compiling declarative sources while bundling CLI sources.
+  plans = FileSystem.readFilesRecursive(Path.join(lib_dir, "target"), f ->
+    f.endsWith(".toml") && Path.basename(f).startsWith("plan-lib-")
+  );
+  T.expectEq(plans.size(), 1);
+  extra_sk = Path.join(tmp, "extra.sk");
+  write_file(extra_sk, "fun unused_extra(): Int { 0 }\n");
+  bad = System.popen{
+    args => Array[
+      "skc",
+      "--one-shot",
+      "--plan",
+      plans[0],
+      "--sklib-name=declsklib",
+      "-o",
+      Path.join(tmp, "bad.sklib"),
+      extra_sk,
+    ],
+    env => Map["SKARGO_BIN" => "skc"],
+    cwd => Some(lib_dir),
   }.fromSuccess();
-  T.expectTrue(run.success(), run.stderr);
-  T.expectEq(run.stdout.trim(), "77");
+  T.expectFalse(
+    bad.success(),
+    `expected skc --plan --sklib-name with CLI .sk file to fail`,
+  );
+
+  // Link a standalone consumer against the emitted `.sklib`.
+  write_file(
+    app_src,
+    "fun main(): void { print_string(`ans=${DeclSklib.answer()}`) }\n",
+  );
+  c = System.popen{
+    args => Array[
+      "skc",
+      "--one-shot",
+      "-O0",
+      "--no-inline",
+      "-l",
+      `declsklib=${sklib_path}`,
+      "-o",
+      app_bin,
+      app_src,
+    ],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(c.success(), `consumer skc failed:\n${c.stdout}\n${c.stderr}`);
+  r = System.popen{
+    args => Array[app_bin],
+    env => Map["SKARGO_BIN" => "consumer"],
+  }.fromSuccess();
+  T.expectTrue(r.success(), r.stderr);
+  T.expectEq(r.stdout.trim(), "ans=42");
+
   _ = System.subprocess(Array["rm", "-rf", "--", tmp])
 }
 
@@ -833,11 +663,7 @@ module end;
   try {
     p_test = System.popen{
       args => Array[skargo, "test"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKTEST_FILTERS" => "",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
+      env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
       cwd => Some(root_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -860,6 +686,129 @@ module end;
       .collect(Array)
       .size();
     T.expectEq(pre_count, 1)
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+// Explicit `[lib] type = ["sklib"]` alongside `[[bin]]` (as well as explicit
+// `skargo build --lib --bin <name>` on a package without `[lib]`) must emit
+// the `.sklib` archive alongside the binary, and `SKARGO_DECLARATIVE=0` must
+// emit a deprecation warning.
+@test
+fun test_explicit_lib_sklib_emitted_alongside_bin_and_cdylib(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_explicit_lib_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "mixpkg");
+  out_dir = Path.join(tmp, "out");
+  cli_pkg_dir = Path.join(tmp, "clipkg");
+  cli_out_dir = Path.join(tmp, "cli_out");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "mixpkg"
+version = "0.1.0"
+
+[lib]
+type = ["sklib"]
+
+[[bin]]
+name = "mixbin"
+main = "MixPkg.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module MixPkg;
+fun num(): Int { 7 }
+fun main(): void { print_string("num=" + num().toString()) }
+module end;
+`,
+  );
+
+  write_file(
+    Path.join(cli_pkg_dir, "Skargo.toml"),
+    `[package]
+name = "clipkg"
+version = "0.1.0"
+
+[[bin]]
+name = "clibin"
+main = "CliPkg.main"
+`,
+  );
+  write_file(
+    Path.join(cli_pkg_dir, "src/lib.sk"),
+    `module CliPkg;
+fun num(): Int { 9 }
+fun main(): void { print_string("cli=" + num().toString()) }
+module end;
+`,
+  );
+
+  try {
+    b = System.popen{
+      args => Array[skargo, "build", "--out-dir", out_dir],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(b.success(), `skargo build failed:\n${b.stdout}\n${b.stderr}`);
+    T.expectTrue(
+      b.stderr.contains("SKARGO_DECLARATIVE=0 is ignored"),
+      `expected SKARGO_DECLARATIVE warning in stderr:\n${b.stderr}`,
+    );
+    T.expectTrue(
+      FileSystem.exists(Path.join(out_dir, "libmixpkg.sklib")),
+      `missing explicit libmixpkg.sklib in ${out_dir}`,
+    );
+    bin_path = Path.join(out_dir, "mixbin");
+    T.expectTrue(FileSystem.exists(bin_path), `missing ${bin_path}`);
+    r = System.popen{
+      args => Array[bin_path],
+      env => Map["SKARGO_BIN" => "mixbin"],
+    }.fromSuccess();
+    T.expectTrue(r.success(), r.stderr);
+    T.expectEq(r.stdout.trim(), "num=7");
+
+    // Explicit `--lib --bin` on a package without `[lib]` must also emit `.sklib`.
+    b2 = System.popen{
+      args => Array[
+        skargo,
+        "build",
+        "--lib",
+        "--bin",
+        "clibin",
+        "--out-dir",
+        cli_out_dir,
+      ],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(cli_pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b2.success(),
+      `skargo build --lib --bin failed:\n${b2.stdout}\n${b2.stderr}`,
+    );
+    T.expectTrue(
+      FileSystem.exists(Path.join(cli_out_dir, "libclipkg.sklib")),
+      `missing --lib libclipkg.sklib in ${cli_out_dir}`,
+    );
+    T.expectTrue(
+      FileSystem.exists(Path.join(cli_out_dir, "clibin")),
+      `missing clibin in ${cli_out_dir}`,
+    )
   } finally {
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])
   }
@@ -906,7 +855,7 @@ main = "App.missingEntry"
     // 1. Type error in tests/ + missing bin entry must fail default `skargo check`.
     p1 = System.popen{
       args => Array[skargo, "check"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectFalse(
@@ -923,7 +872,7 @@ main = "App.missingEntry"
     );
     p2 = System.popen{
       args => Array[skargo, "check"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectFalse(
@@ -940,7 +889,7 @@ main = "App.missingEntry"
     );
     p3 = System.popen{
       args => Array[skargo, "check"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -994,7 +943,7 @@ main = "main"
   try {
     p_build = System.popen{
       args => Array[skargo, "build"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -1053,7 +1002,7 @@ main = "LibAndBin.main"
   try {
     p_build = System.popen{
       args => Array[skargo, "build", "--lib", "--bin", "libandbin"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectTrue(

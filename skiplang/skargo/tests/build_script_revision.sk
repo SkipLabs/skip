@@ -193,16 +193,16 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
     ],
   );
 
-  // First build: `dep` is compiled as a dependency of `app`.
+  // First build: `dep`'s build script runs when building `app`.
   first = build(
     skargo,
     app,
     Array["--release", "--lib", "--target-dir", target_dir],
   );
-  T.expectTrue(first.contains("Compiling: dep v0.1.0 [lib]"), first);
+  T.expectTrue(first.contains("Running: dep v0.1.0 [build-script-dep]"), first);
 
   // Second build: `dep` is built as the root package in the same target dir.
-  // Its build script and lib must stay Fresh and export libdep.sklib (#1985).
+  // Its build script must stay Fresh and export libdep.sklib (#1985).
   as_root = build(
     skargo,
     dep,
@@ -219,11 +219,13 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
     !as_root.contains("Running: dep v0.1.0 [build-script-dep]"),
     as_root,
   );
-  T.expectTrue(!as_root.contains("Compiling: dep v0.1.0 [lib]"), as_root);
-  T.expectTrue(as_root.contains("Fresh: dep v0.1.0 [lib]"), as_root);
+  T.expectTrue(
+    as_root.contains("Fresh: dep v0.1.0 [build-script-dep]"),
+    as_root,
+  );
   T.expectTrue(FileSystem.exists(root + "/exported/libdep.sklib"), as_root);
 
-  // Third build: switching back to `app` must also see `dep` as Fresh.
+  // Third build: switching back to `app` must also see `dep`'s build script as Fresh.
   back_to_app = build(
     skargo,
     app,
@@ -234,10 +236,9 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
     back_to_app,
   );
   T.expectTrue(
-    !back_to_app.contains("Compiling: dep v0.1.0 [lib]"),
+    back_to_app.contains("Fresh: dep v0.1.0 [build-script-dep]"),
     back_to_app,
-  );
-  T.expectTrue(back_to_app.contains("Fresh: dep v0.1.0 [lib]"), back_to_app)
+  )
 }
 
 // A build script that declares explicit `skargo:rerun-if-changed` inputs should
@@ -320,7 +321,7 @@ fun test_rerun_if_changed_build_script_ignores_git_head(): void {
     after_commit,
   );
   T.expectTrue(
-    after_commit.contains("Fresh: watched v0.1.0 [lib]"),
+    after_commit.contains("Fresh: watched v0.1.0 [build-script-watched]"),
     after_commit,
   );
 

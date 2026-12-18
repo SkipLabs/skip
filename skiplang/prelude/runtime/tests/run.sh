@@ -816,7 +816,7 @@ add_task "libbacktrace_native" run_libbacktrace_native
 add_task "string_fastpath" run_string_fastpath
 add_task "obstack_inline_fastpath" run_obstack_inline_fastpath
 add_task "wasm_sret_check (1/2)" run_wasm_sret_check blake3.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c runtime.c
-add_task "wasm_sret_check (2/2)" run_wasm_sret_check stdlib.c stack.c string.c native_eq.c splitmix64.c xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c
+add_task "wasm_sret_check (2/2)" run_wasm_sret_check stdlib.c stack.c string.c telemetry.c native_eq.c splitmix64.c xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c
 add_task "obstack_copy (-O0)" run_obstack_copy -O0
 add_task "obstack_copy (-O2)" run_obstack_copy -O2
 add_task "obstack_pool_native (-O0)" run_obstack_pool_native -O0

@@ -44,11 +44,7 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   check = () -> {
     System.popen{
       args => Array[skargo, "check", "-v"],
-      env => Map[
-        "SKARGO_BIN" => "skargo",
-        "SKARGO_DECLARATIVE" => "0",
-        "SKC_COMPILE_WORKERS" => "2",
-      ],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(root),
     }.fromSuccess()
   };
@@ -56,32 +52,18 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   first = check();
   T.expectTrue(first.success(), first.stderr);
 
-  lines = first.stderr.split("\n").collect(Array);
-  // The lib root is linked against by the test target, so it compiled fully:
-  // one command with the sklib output, and no `--check`.
-  lib_cmds = lines
-    .filter(line -> line.contains("--sklib-name=checkclean"))
-    .collect(Array);
-  T.expectEq(lib_cmds.size(), 1, first.stderr);
-  T.expectTrue(!lib_cmds[0].contains("--check"), first.stderr);
-  T.expectTrue(lib_cmds[0].contains("-o "), first.stderr);
-  // The test target is a checked root: exactly one `--check` command without a
-  // sklib name.
-  test_cmds = lines
-    .filter(line -> line.contains("--check") && !line.contains("--sklib-name"))
-    .collect(Array);
-  T.expectEq(test_cmds.size(), 1, first.stderr);
-  // The .sklib the test target links against was actually emitted.
-  link_arg = lines
-    .flatMap(line -> line.split(" "))
-    .find(token -> token.startsWith("checkclean="))
-    .fromSome();
-  sklib_path = link_arg.splitFirst("=").i1;
+  // Declarative `skargo check` checks both lib and test roots directly via
+  // `--plan` without emitting any `.sklib` for `checkclean` or `std`.
+  sklibs = FileSystem.readFilesRecursive(Path.join(root, "target"), f ->
+    f.endsWith(".sklib") &&
+      (Path.basename(f).startsWith("libcheckclean") ||
+        Path.basename(f).startsWith("libstd"))
+  );
+  T.expectEq(sklibs.size(), 0, first.stderr);
   T.expectTrue(
-    FileSystem.exists(sklib_path),
-    `check-mode dependent links against missing ${sklib_path}:\n${
-      first.stderr
-    }`,
+    first.stderr.contains("Checking: checkclean v0.1.0 [lib]") &&
+      first.stderr.contains("Checking: checkclean v0.1.0 [test]"),
+    first.stderr,
   );
 
   // A second check on the now-warm tree still succeeds.

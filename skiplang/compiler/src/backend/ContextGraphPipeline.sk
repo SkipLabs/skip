@@ -1316,12 +1316,74 @@ private fun runWithDurability(
     }
   };
 
+  assembleDeclResult = (dc: DeclPlanContext) -> {
+    readStageIds = mutable Vector<String>[];
+    if (dc.hasExtern) readStageIds.push(extId);
+    if (dc.hasC) readStageIds.push(cId);
+    if (dc.hasLlvm) readStageIds.push(llvmId);
+    if (dc.hasRes) readStageIds.push(resId);
+    graph.readMany(readStageIds.toArray(), snaps -> {
+      extOuts = if (dc.hasExtern) {
+        readEagerValuesReadonly(
+          snaps[extId],
+          BuildRunner.kExternOutputsDir,
+          BuildRunner.ExternOutputFile::type,
+        )
+      } else {
+        Array<BuildRunner.ExternOutputFile>[]
+      };
+      cObjs = if (dc.hasC) {
+        readEagerValuesReadonly(
+          snaps[cId],
+          BuildRunner.kCFinalObjectsDir,
+          BuildRunner.CompiledObjFile::type,
+        )
+      } else {
+        Array<BuildRunner.CompiledObjFile>[]
+      };
+      llvmObjs = if (dc.hasLlvm) {
+        readEagerValuesReadonly(
+          snaps[llvmId],
+          BuildRunner.kLlvmObjectsDir,
+          BuildRunner.CompiledLlvmObjFile::type,
+        )
+      } else {
+        Array<BuildRunner.CompiledLlvmObjFile>[]
+      };
+      resObjs = if (dc.hasRes) {
+        readEagerValuesReadonly(
+          snaps[resId],
+          BuildRunner.kResObjectsDir,
+          BuildRunner.CompiledResourceFile::type,
+        )
+      } else {
+        Array<BuildRunner.CompiledResourceFile>[]
+      };
+      BuildRunner.assembleFromStages(
+        dc.plan,
+        dc.prepared,
+        extOuts,
+        cObjs,
+        resObjs,
+        llvmObjs,
+      )
+    })
+  };
+  assembledDeclOpt: ?BuildRunner.BuildResult = None();
+
   // Post-frontend `--emit=sklib` archive emission.
   if (!config.check && config.emit == "sklib") {
+    sklibConfig = declOpt match {
+    | Some(dc) ->
+      br = assembleDeclResult(dc);
+      !assembledDeclOpt = Some(br);
+      BuildDriver.enrichConfigFromBuildResult(config, br)
+    | None() -> config
+    };
     graph.read(feId, feSnap -> {
       ctx = feSnap.mclone();
       ctx.!debugMode = debugStore;
-      ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, config))
+      ReactivePipeline.rendering(ctx, () -> compile_sklib(ctx, sklibConfig))
     })
   };
 
@@ -1340,74 +1402,34 @@ private fun runWithDurability(
   // declbuild stages under a single pinned `Contexts` root.
   declOpt.each(dc -> {
     if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
-      readStageIds = mutable Vector<String>[];
-      if (dc.hasExtern) readStageIds.push(extId);
-      if (dc.hasC) readStageIds.push(cId);
-      if (dc.hasLlvm) readStageIds.push(llvmId);
-      if (dc.hasRes) readStageIds.push(resId);
-      graph.readMany(readStageIds.toArray(), snaps -> {
-        extOuts = if (dc.hasExtern) {
-          readEagerValuesReadonly(
-            snaps[extId],
-            BuildRunner.kExternOutputsDir,
-            BuildRunner.ExternOutputFile::type,
-          )
-        } else {
-          Array<BuildRunner.ExternOutputFile>[]
-        };
-        cObjs = if (dc.hasC) {
-          readEagerValuesReadonly(
-            snaps[cId],
-            BuildRunner.kCFinalObjectsDir,
-            BuildRunner.CompiledObjFile::type,
-          )
-        } else {
-          Array<BuildRunner.CompiledObjFile>[]
-        };
-        llvmObjs = if (dc.hasLlvm) {
-          readEagerValuesReadonly(
-            snaps[llvmId],
-            BuildRunner.kLlvmObjectsDir,
-            BuildRunner.CompiledLlvmObjFile::type,
-          )
-        } else {
-          Array<BuildRunner.CompiledLlvmObjFile>[]
-        };
-        resObjs = if (dc.hasRes) {
-          readEagerValuesReadonly(
-            snaps[resId],
-            BuildRunner.kResObjectsDir,
-            BuildRunner.CompiledResourceFile::type,
-          )
-        } else {
-          Array<BuildRunner.CompiledResourceFile>[]
-        };
-        br = BuildRunner.assembleFromStages(
-          dc.plan,
-          dc.prepared,
-          extOuts,
-          cObjs,
-          resObjs,
-          llvmObjs,
-        );
+      br = assembledDeclOpt match {
+      | Some(b) -> b
+      | None() -> assembleDeclResult(dc)
+      };
+      for (w in br.manifest.warnings) {
+        print_error(`warning: ${w}\n`)
+      };
+      BuildDriver.writeManifests(config, Some(br))
+    } else if (dc.hasC) {
+      assembledDeclOpt match {
+      | Some(br) ->
         for (w in br.manifest.warnings) {
           print_error(`warning: ${w}\n`)
-        };
-        BuildDriver.writeManifests(config, Some(br))
-      })
-    } else if (dc.hasC) {
-      graph.read(cId, s -> {
-        cObjs = readEagerValuesReadonly(
-          s,
-          BuildRunner.kCFinalObjectsDir,
-          BuildRunner.CompiledObjFile::type,
-        );
-        for (o in cObjs.sortedBy(x ~> x.srcPath)) {
-          for (w in o.warnings) {
-            print_error(`warning: ${w}\n`)
-          }
         }
-      })
+      | None() ->
+        graph.read(cId, s -> {
+          cObjs = readEagerValuesReadonly(
+            s,
+            BuildRunner.kCFinalObjectsDir,
+            BuildRunner.CompiledObjFile::type,
+          );
+          for (o in cObjs.sortedBy(x ~> x.srcPath)) {
+            for (w in o.warnings) {
+              print_error(`warning: ${w}\n`)
+            }
+          }
+        })
+      }
     }
   })
 }

@@ -1,0 +1,282 @@
+module Telemetry;
+
+base class Sink {
+  children =
+  | NullSink()
+  | StderrSink()
+  | BufferSink()
+  | FdSink(fd: Int)
+}
+
+const kLevelOff: Int = 4;
+
+@cpp_extern("SKIP_telemetry_configure")
+@debug
+@no_alloc
+private native fun rawConfigure(
+  enabled: Int,
+  minLevel: Int,
+  sink: Int,
+  fd: Int,
+): void;
+
+@cpp_extern("SKIP_telemetry_is_enabled")
+@debug
+@no_alloc
+private native fun rawIsEnabled(): Int;
+
+@cpp_extern("SKIP_telemetry_log_enabled")
+@debug
+@no_alloc
+private native fun rawLogEnabled(level: Int): Int;
+
+@cpp_extern("SKIP_telemetry_set_tick")
+@debug
+@no_alloc
+private native fun rawSetTick(tick: Int): void;
+
+@cpp_extern("SKIP_telemetry_active_tick")
+@debug
+@no_alloc
+private native fun rawActiveTick(): Int;
+
+@cpp_extern("SKIP_telemetry_active_id")
+@debug
+@no_alloc
+private native fun rawActiveId(): Int;
+
+@cpp_extern("SKIP_telemetry_start")
+@debug
+@may_alloc
+private native fun rawStart(
+  parentId: Int,
+  dirHi: Int,
+  dirLo: Int,
+  kind: String,
+): Int;
+
+@cpp_extern("SKIP_telemetry_end")
+@debug
+@may_alloc
+private native fun rawEnd(
+  id: Int,
+  prevId: Int,
+  prevDirHi: Int,
+  prevDirLo: Int,
+  recomputed: Int,
+  changed: Int,
+): void;
+
+@cpp_extern("SKIP_telemetry_log")
+@debug
+@may_alloc
+private native fun rawLog(
+  level: Int,
+  msg: String,
+  file: String,
+  line: Int,
+): void;
+
+@cpp_extern("SKIP_telemetry_crash")
+@debug
+@may_alloc
+private native fun rawCrash(msg: String): void;
+
+@cpp_extern("SKIP_telemetry_dir_meta")
+@debug
+@may_alloc
+private native fun rawDirMeta(
+  dirHi: Int,
+  dirLo: Int,
+  alias: String,
+  desc: String,
+): void;
+
+@cpp_extern("SKIP_telemetry_snapshot_lag")
+@debug
+@may_alloc
+private native fun rawSnapshotLag(tick: Int, minActiveTick: Int): void;
+
+@cpp_extern("SKIP_telemetry_flush")
+@debug
+@may_alloc
+private native fun rawFlush(): void;
+
+@cpp_extern("SKIP_telemetry_drain")
+@debug
+@may_alloc
+private native fun rawDrain(): String;
+
+@cpp_extern("SKIP_telemetry_worker_set_parent")
+@debug
+@no_alloc
+private native fun rawWorkerSetParent(
+  parentId: Int,
+  tick: Int,
+  dirHi: Int,
+  dirLo: Int,
+): void;
+
+@cpp_extern("SKIP_telemetry_worker_take")
+@debug
+@no_alloc
+private native fun rawWorkerTake(): Int;
+
+@cpp_extern("SKIP_telemetry_worker_merge")
+@debug
+@no_alloc
+private native fun rawWorkerMerge(handle: Int): void;
+
+@debug
+fun configure{
+  enabled: Bool = false,
+  minLevel: ?Logger.Level = None(),
+  sink: Sink = NullSink(),
+}: void {
+  lvl = minLevel match {
+  | Some(l) -> l.priority()
+  | None() -> kLevelOff
+  };
+  (sinkCode, fd) = sink match {
+  | NullSink() -> (0, 2)
+  | StderrSink() -> (1, 2)
+  | BufferSink() -> (2, 2)
+  | FdSink(f) -> (3, f)
+  };
+  rawConfigure(if (enabled) 1 else 0, lvl, sinkCode, fd)
+}
+
+@debug
+fun disable(): void {
+  rawConfigure(0, kLevelOff, 0, 2)
+}
+
+@debug
+fun isEnabled(): Bool {
+  rawIsEnabled() != 0
+}
+
+@debug
+fun logEnabled(level: Logger.Level): Bool {
+  rawLogEnabled(level.priority()) != 0
+}
+
+// Tracked + @debug: callable from PureMapper and pure functions without viral
+// `untracked`, protected from CSE/DCE, and evaluates `msg()` lazily only when
+// `level` passes the active threshold.
+@debug
+fun log(
+  level: Logger.Level,
+  msg: () -> String,
+  file: String = "",
+  line: Int = 0,
+): void {
+  prio = level.priority();
+  if (rawLogEnabled(prio) != 0) {
+    rawLog(prio, msg(), file, line)
+  }
+}
+
+@debug
+fun trace(msg: () -> String, file: String = "", line: Int = 0): void {
+  log(Logger.Trace(), msg, file, line)
+}
+
+@debug
+fun debug(msg: () -> String, file: String = "", line: Int = 0): void {
+  log(Logger.Debug(), msg, file, line)
+}
+
+@debug
+fun info(msg: () -> String, file: String = "", line: Int = 0): void {
+  log(Logger.Info(), msg, file, line)
+}
+
+@debug
+fun error(msg: () -> String, file: String = "", line: Int = 0): void {
+  log(Logger.Error(), msg, file, line)
+}
+
+@debug
+fun setTick(tick: Int): void {
+  rawSetTick(tick)
+}
+
+@debug
+fun activeTick(): Int {
+  rawActiveTick()
+}
+
+@debug
+fun activeId(): Int {
+  rawActiveId()
+}
+
+@debug
+fun start(
+  kind: String,
+  dirHi: Int = 0,
+  dirLo: Int = 0,
+  parentId: Int = 0,
+): Int {
+  rawStart(parentId, dirHi, dirLo, kind)
+}
+
+@debug
+fun end(
+  id: Int,
+  prevId: Int = 0,
+  prevDirHi: Int = 0,
+  prevDirLo: Int = 0,
+  recomputed: Int = -1,
+  changed: Int = -1,
+): void {
+  rawEnd(id, prevId, prevDirHi, prevDirLo, recomputed, changed)
+}
+
+@debug
+fun crash(msg: String): void {
+  rawCrash(msg)
+}
+
+@debug
+fun emitDirMeta(
+  dirHi: Int,
+  dirLo: Int,
+  alias: String,
+  description: String = "",
+): void {
+  rawDirMeta(dirHi, dirLo, alias, description)
+}
+
+@debug
+fun emitSnapshotLag(tick: Int, minActiveTick: Int): void {
+  rawSnapshotLag(tick, minActiveTick)
+}
+
+@debug
+fun flush(): void {
+  rawFlush()
+}
+
+@debug
+fun drain(): String {
+  rawDrain()
+}
+
+@debug
+fun workerSetParent(parentId: Int, tick: Int, dirHi: Int, dirLo: Int): void {
+  rawWorkerSetParent(parentId, tick, dirHi, dirLo)
+}
+
+@debug
+fun workerTake(): Int {
+  rawWorkerTake()
+}
+
+@debug
+fun workerMerge(handle: Int): void {
+  rawWorkerMerge(handle)
+}
+
+module end;

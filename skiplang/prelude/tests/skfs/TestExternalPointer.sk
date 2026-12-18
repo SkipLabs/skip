@@ -16,31 +16,36 @@ native fun getFreeTestCounter(): Int;
 fun testExternalPointer(): void {
   gcontext = SKStore.Context::create{};
 
-  SKStore.runWithGc(gcontext, context ~> {
-    if (context.getGlobal("Count") is None()) {
-      context.setGlobal("Count", SKStore.IntFile(0));
-    };
-    round = SKStore.IntFile::type(context.getGlobal("Count").fromSome()).value;
-    epointer = SKStore.ExternalPointer::create(
-      UInt32::truncate(round),
-      testFreeEP,
-    );
-    testCounter = getFreeTestCounter();
+  for (_ in Range(0, 10)) {
+    SKStore.runLocked(gcontext, context ~> {
+      if (context.getGlobal("Count") is None()) {
+        context.setGlobal("Count", SKStore.IntFile(0));
+      };
+      round = SKStore.IntFile::type(
+        context.getGlobal("Count").fromSome(),
+      ).value;
+      epointer = SKStore.ExternalPointer::create(
+        UInt32::truncate(round),
+        testFreeEP,
+      );
+      testCounter = getFreeTestCounter();
+      T.expectEq(
+        round,
+        if (round == 0) 0 else testCounter + 1,
+        "Call to free nbr " + round,
+      );
+      !round = round + 1;
+      context.setGlobal("Count", SKStore.IntFile(round));
+      context.setGlobal("Pointer", epointer);
+      context.update();
+    })
+  };
+  SKStore.withContext(context ->
     T.expectEq(
-      round,
-      if (round == 0) 0 else testCounter + 1,
-      "Call to free nbr " + round,
-    );
-    !round = round + 1;
-    context.setGlobal("Count", SKStore.IntFile(round));
-    context.setGlobal("Pointer", epointer);
-    context.update();
-    if (round == 10) {
-      SKStore.CStop()
-    } else {
-      SKStore.CContinue()
-    };
-  })
+      SKStore.IntFile::type(context.getGlobal("Count").fromSome()).value,
+      10,
+    )
+  )
 }
 
 module end;

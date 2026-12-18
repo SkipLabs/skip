@@ -3430,157 +3430,208 @@ mutable class Context private {
     };
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
     ranDirs = SortedSet<DirName>[];
+    telem = Telemetry.isEnabled();
+    prevTelemId = if (telem) Telemetry.activeId() else 0;
+    prevTelemTick = if (telem) Telemetry.activeTick() else 0;
+    tickTelemId = if (telem) {
+      Telemetry.setTick(this.tick.value);
+      Telemetry.start("tick", 0, 0, prevTelemId)
+    } else {
+      0
+    };
+    currentArrowTelemId = 0;
 
-    loop {
-      this.toUpdate.removeMin() match {
-      | None() ->
-        if (!heldUpdates.isEmpty()) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.!updatePaused = true;
-          break (false, true, true)
-        };
-        this.!dirty = SortedMap[];
-        this.!dirtyReaders = SortedMap[];
-        withChanges = this.checkPostponables();
-        this.flushFeeds();
-        if (!withChanges) {
-          if (this.oneShot) {
-            if (!ranDirs.isEmpty()) {
-              for (triggerDir => _ in this.releaseTriggers) {
-                if (this.hasRanUpstream(triggerDir, ranDirs)) {
-                  this.!releaseTriggered = this.releaseTriggered.set(triggerDir)
+    res = try {
+      loop {
+        this.toUpdate.removeMin() match {
+        | None() ->
+          if (!heldUpdates.isEmpty()) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.!updatePaused = true;
+            break (false, true, true)
+          };
+          this.!dirty = SortedMap[];
+          this.!dirtyReaders = SortedMap[];
+          withChanges = this.checkPostponables();
+          this.flushFeeds();
+          if (!withChanges) {
+            if (this.oneShot) {
+              if (!ranDirs.isEmpty()) {
+                for (triggerDir => _ in this.releaseTriggers) {
+                  if (this.hasRanUpstream(triggerDir, ranDirs)) {
+                    this.!releaseTriggered = this.releaseTriggered.set(
+                      triggerDir,
+                    )
+                  }
                 }
-              }
+              };
+              this.drainReadyReleases()
             };
-            this.drainReadyReleases()
+            this.purgeTransientDirs();
+            if (
+              (this.lazyCapacity <= 0 ||
+                this.lazyByteBudget.maybe(false, limit -> limit <= 0)) &&
+              !this.lazyGets.isEmpty()
+            ) {
+              this.updateLazyGets()
+            }
           };
-          this.purgeTransientDirs();
-          if (
-            (this.lazyCapacity <= 0 ||
-              this.lazyByteBudget.maybe(false, limit -> limit <= 0)) &&
-            !this.lazyGets.isEmpty()
-          ) {
-            this.updateLazyGets()
-          }
-        };
-        this.forkLineageIfNeeded();
-        this.!tick = this.tick.next();
-        this.!fromContext = None();
-        this.!updatePaused = false;
-        break (withChanges, false, false)
-      | Some((queuedTime, arrow @ Arrow(parentName, childName), toUpdate)) ->
-        this.!toUpdate = toUpdate;
-        this.decQueuedArrow(arrow);
-        // The child may have been deleted or recreated after this edge was
-        // queued (including while an update was paused). Validate membership
-        // before reprioritizing: its name alone does not identify the old map.
-        valid = this.unsafeMaybeGetDir(childName) match {
-        | Some(child @ EagerDir _) ->
-          child.parents.maybeGet(parentName).isSome() &&
-            this.unsafeMaybeGetEagerDir(parentName).isSome()
-        | Some(LazyDir _) -> parentName == childName
-        | _ -> false
-        };
-        if (!valid) {
-          if (this.debugMode) {
-            print_debug(`OBSOLETE UPDATE: ${parentName} => ${childName}`)
+          this.forkLineageIfNeeded();
+          this.!tick = this.tick.next();
+          this.!fromContext = None();
+          this.!updatePaused = false;
+          break (withChanges, false, false)
+        | Some((queuedTime, arrow @ Arrow(parentName, childName), toUpdate)) ->
+          this.!toUpdate = toUpdate;
+          this.decQueuedArrow(arrow);
+          // The child may have been deleted or recreated after this edge was
+          // queued (including while an update was paused). Validate membership
+          // before reprioritizing: its name alone does not identify the old map.
+          valid = this.unsafeMaybeGetDir(childName) match {
+          | Some(child @ EagerDir _) ->
+            child.parents.maybeGet(parentName).isSome() &&
+              this.unsafeMaybeGetEagerDir(parentName).isSome()
+          | Some(LazyDir _) -> parentName == childName
+          | _ -> false
           };
-          continue
-        };
-        // Reusing a nested directory gives it a new TimeStack. Updates that
-        // were queued before reuse must follow the directory's current order.
-        currentTimeOpt = this.unsafeMaybeGetDir(childName).map(child -> {
-          parent = this.unsafeGetDir(parentName);
-          time = if (parentName == childName) {
-            -child.getTimeStack()
-          } else {
-            child.getTimeStack()
+          if (!valid) {
+            if (this.debugMode) {
+              print_debug(`OBSOLETE UPDATE: ${parentName} => ${childName}`)
+            };
+            continue
           };
-          (time, parent.getTime())
-        });
-        currentTimeOpt match {
-        | Some((time, parentTime)) if (queuedTime != (time, parentTime)) ->
-          this.addToUpdate(time, parentTime, arrow);
-          continue
-        | _ -> void
-        };
-        if (!eligible(childName)) {
-          heldUpdates.maybeGet(queuedTime) match {
-          | Some(prev) if (prev == arrow) -> void
-          | Some(prev) ->
-            this.decQueuedArrow(prev);
-            !heldUpdates = heldUpdates.set(queuedTime, arrow);
-            this.incQueuedArrow(arrow)
-          | None() ->
-            !heldUpdates = heldUpdates.set(queuedTime, arrow);
-            this.incQueuedArrow(arrow)
+          // Reusing a nested directory gives it a new TimeStack. Updates that
+          // were queued before reuse must follow the directory's current order.
+          currentTimeOpt = this.unsafeMaybeGetDir(childName).map(child -> {
+            parent = this.unsafeGetDir(parentName);
+            time = if (parentName == childName) {
+              -child.getTimeStack()
+            } else {
+              child.getTimeStack()
+            };
+            (time, parent.getTime())
+          });
+          currentTimeOpt match {
+          | Some((time, parentTime)) if (queuedTime != (time, parentTime)) ->
+            this.addToUpdate(time, parentTime, arrow);
+            continue
+          | _ -> void
           };
-          continue
-        };
-        if (before(childName)) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.addToUpdate(queuedTime.i0, queuedTime.i1, arrow);
-          this.!updatePaused = true;
-          break (false, true, true)
-        };
-        arrowStart = if (profile) Time.time_ns() else 0;
-        this.unsafeMaybeGetDir(childName) match {
-        | None() -> void
-        | Some(dir @ LazyDir _) ->
-          invariant(parentName == childName);
-          // This lazy directory may be invalidated several times before the
-          // tick drains. Consume its pending batch before notifying readers:
-          // retaining it would invalidate already recomputed keys again when
-          // an unrelated later key becomes dirty. New invalidations (including
-          // dependencies between keys in this directory) enter a fresh batch.
-          pendingReaders = this.dirtyReaders.maybeGet(dir.dirName);
-          this.!dirtyReaders = this.dirtyReaders.remove(dir.dirName);
-          dir.update(this, pendingReaders)
-        | Some(child @ EagerDir _) ->
-          parentMaps = child.parents.maybeGet(parentName) match {
-          | None() ->
-            invariant_violation(
-              `Could not find parent: queued ${parentName} => ${childName}; current parents: ${child.parents
-                .items()
-                .map(kv -> kv.i0)
-                .collect(Array)}`,
+          if (!eligible(childName)) {
+            heldUpdates.maybeGet(queuedTime) match {
+            | Some(prev) if (prev == arrow) -> void
+            | Some(prev) ->
+              this.decQueuedArrow(prev);
+              !heldUpdates = heldUpdates.set(queuedTime, arrow);
+              this.incQueuedArrow(arrow)
+            | None() ->
+              !heldUpdates = heldUpdates.set(queuedTime, arrow);
+              this.incQueuedArrow(arrow)
+            };
+            continue
+          };
+          if (before(childName)) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.addToUpdate(queuedTime.i0, queuedTime.i1, arrow);
+            this.!updatePaused = true;
+            break (false, true, true)
+          };
+          arrowStart = if (profile) Time.time_ns() else 0;
+          arrowTelemId = if (tickTelemId != 0 && Telemetry.isEnabled()) {
+            cBase = childName.id.base();
+            Telemetry.start(
+              "dir_update",
+              cBase.hi.toInt(),
+              cBase.lo.toInt(),
+              tickTelemId,
             )
-          | Some(f) -> f
+          } else {
+            0
           };
-          parent = this.unsafeGetEagerDir(parentName);
-          parent.update(
-            this,
-            this.dirty.maybeGet(parentName),
-            this.dirtyReaders.maybeGet(parentName),
-            parentMaps,
-            child,
-          )
-        };
-        if (profile) {
-          print_error(
-            `##SPAN## ${arrowStart} ${Time.time_ns()} arrow ${childName}\n`,
-          )
-        };
-        if (this.oneShot) {
-          !ranDirs = ranDirs.set(parentName).set(childName);
-          if (this.releaseTriggers.containsKey(childName)) {
-            this.!releaseTriggered = this.releaseTriggered.set(childName)
+          !currentArrowTelemId = arrowTelemId;
+          this.unsafeMaybeGetDir(childName) match {
+          | None() -> void
+          | Some(dir @ LazyDir _) ->
+            invariant(parentName == childName);
+            // This lazy directory may be invalidated several times before the
+            // tick drains. Consume its pending batch before notifying readers:
+            // retaining it would invalidate already recomputed keys again when
+            // an unrelated later key becomes dirty. New invalidations (including
+            // dependencies between keys in this directory) enter a fresh batch.
+            pendingReaders = this.dirtyReaders.maybeGet(dir.dirName);
+            this.!dirtyReaders = this.dirtyReaders.remove(dir.dirName);
+            dir.update(this, pendingReaders)
+          | Some(child @ EagerDir _) ->
+            parentMaps = child.parents.maybeGet(parentName) match {
+            | None() ->
+              invariant_violation(
+                `Could not find parent: queued ${parentName} => ${childName}; current parents: ${child.parents
+                  .items()
+                  .map(kv -> kv.i0)
+                  .collect(Array)}`,
+              )
+            | Some(f) -> f
+            };
+            parent = this.unsafeGetEagerDir(parentName);
+            parent.update(
+              this,
+              this.dirty.maybeGet(parentName),
+              this.dirtyReaders.maybeGet(parentName),
+              parentMaps,
+              child,
+            )
           };
-          if (
-            !this.queuedChildCounts.containsKey(childName) &&
-            (!this.releaseTriggered.isEmpty() ||
-              !this.releaseReadyTargets.isEmpty())
-          ) {
-            this.drainReadyReleases()
+          if (arrowTelemId != 0) {
+            !currentArrowTelemId = 0;
+            Telemetry.end(arrowTelemId, tickTelemId)
+          };
+          if (profile) {
+            print_error(
+              `##SPAN## ${arrowStart} ${Time.time_ns()} arrow ${childName}\n`,
+            )
+          };
+          if (this.oneShot) {
+            !ranDirs = ranDirs.set(parentName).set(childName);
+            if (this.releaseTriggers.containsKey(childName)) {
+              this.!releaseTriggered = this.releaseTriggered.set(childName)
+            };
+            if (
+              !this.queuedChildCounts.containsKey(childName) &&
+              (!this.releaseTriggered.isEmpty() ||
+                !this.releaseReadyTargets.isEmpty())
+            ) {
+              this.drainReadyReleases()
+            }
+          };
+          if (after(childName)) {
+            this.restoreDeferredUpdates(heldUpdates);
+            this.!updatePaused = true;
+            break (false, true, false)
           }
-        };
-        if (after(childName)) {
-          this.restoreDeferredUpdates(heldUpdates);
-          this.!updatePaused = true;
-          break (false, true, false)
         }
       }
-    }
+    } catch {
+    | exn ->
+      if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
+        Telemetry.crash(exn.getMessage())
+      };
+      if (currentArrowTelemId != 0) {
+        Telemetry.end(currentArrowTelemId, tickTelemId);
+        !currentArrowTelemId = 0
+      };
+      if (tickTelemId != 0) {
+        Telemetry.end(tickTelemId, prevTelemId);
+        Telemetry.setTick(prevTelemTick);
+        Telemetry.flush()
+      };
+      throw exn
+    };
+    if (tickTelemId != 0) {
+      Telemetry.end(tickTelemId, prevTelemId);
+      Telemetry.setTick(prevTelemTick);
+      Telemetry.flush()
+    };
+    res
   }
 
   private mutable fun restoreDeferredUpdates(
@@ -3955,10 +4006,16 @@ mutable class Context private {
     description: ?String = None(),
   ): void {
     this.requireWritable();
-    this.!dirs = this.dirs.setMeta(
-      dirName.id.base(),
-      DirMeta(label, description),
-    );
+    baseId = dirName.id.base();
+    this.!dirs = this.dirs.setMeta(baseId, DirMeta(label, description));
+    if (Telemetry.isEnabled()) {
+      Telemetry.emitDirMeta(
+        baseId.hi.toInt(),
+        baseId.lo.toInt(),
+        label.default(dirName.toString()),
+        description.default(""),
+      )
+    }
   }
 
   readonly fun getDirMeta(dirName: DirName): ?DirMeta {
@@ -6928,191 +6985,6 @@ fun withContext<T>(f: Context -> T, fork: ?String = None()): T {
   }
 }
 
-base class ContextOp {
-  children =
-  | CContinue()
-  | CStop()
-}
-
-@cpp_noinline
-private fun runWithGcStateIntern<T: frozen>(
-  initCtx: Context,
-  initState: T,
-  hasState: Bool,
-  f: (Context, T) ~> (Context, T, ContextOp),
-  isync: Bool = false,
-  fork: ?String = None(),
-  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
-): Contexts {
-  profile = skstoreProfileEnabled();
-  sync = UInt32::truncate(if (isync) 1 else 0);
-  gContextInitIfMissing(initCtx, fork);
-  gGlobalLock();
-  contexts = gContextsGetNoLock();
-  globals = initCtx.globals;
-  state = initState;
-  stateSaved = newObstack();
-  loop {
-    if (!contexts.has(fork)) {
-      exn = KeyNotFound();
-      cexn = destroyObstackWithValue(stateSaved, exn);
-      replaceExn(exn, cexn);
-      gGlobalUnlock();
-      gUnsafeFree(contexts);
-      onError(cexn);
-      return contexts
-    };
-    context = contexts.get(fork);
-    startTick = context.getTick();
-    stepStart = if (profile) Time.time_ns() else 0;
-    pos = newObstack();
-    currentGlobals = globals;
-    currentState = state;
-    (newContext, nextState, newContextOp) = (try {
-      Success(f(context.withGlobals(currentGlobals), currentState))
-    } catch {
-    | exn -> Failure(exn)
-    }) match {
-    | Success(result) -> result
-    | Failure(exn) ->
-      // The handler may exit the process. Release the borrowed persistent
-      // snapshot first, or it remains live in the database across restarts.
-      cexn = destroyObstackWithValue(pos, exn);
-      replaceExn(exn, cexn);
-      cexn2 = destroyObstackWithValue(stateSaved, cexn);
-      replaceExn(cexn, cexn2);
-      gGlobalUnlock();
-      gUnsafeFree(contexts);
-      onError(cexn2);
-      return contexts
-    };
-    if (profile) {
-      print_error(`##SPAN## ${stepStart} ${Time.time_ns()} store step\n`)
-    };
-    syncStart = if (profile) Time.time_ns() else 0;
-    newContextOp match {
-    | CContinue() ->
-      new = try {
-        commitContextNoLock(contexts, newContext, sync, fork)
-      } catch {
-      | exn ->
-        cexn = destroyObstackWithValue(pos, exn);
-        replaceExn(exn, cexn);
-        cexn2 = destroyObstackWithValue(stateSaved, cexn);
-        replaceExn(cexn, cexn2);
-        gGlobalUnlock();
-        gUnsafeFree(contexts);
-        throw cexn2
-      };
-      // Unlock before notifying/running actions so postponed actions can
-      // re-enter SKStore without self-deadlocking, then re-acquire the lock
-      // and refresh `contexts` for the next step.
-      gGlobalUnlock();
-      newContexts = new.contexts;
-      try {
-        newContexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-      } catch {
-      | exn ->
-        gUnsafeFree(newContexts);
-        cexn = destroyObstackWithValue(pos, exn);
-        replaceExn(exn, cexn);
-        cexn2 = destroyObstackWithValue(stateSaved, cexn);
-        replaceExn(cexn, cexn2);
-        throw cexn2
-      };
-      gUnsafeFree(newContexts);
-      if (hasState) {
-        copied = destroyObstackWithValue(pos, nextState);
-        !state = collectObstackWithValueRaw(stateSaved, Box(copied)).unbox()
-      } else {
-        destroyObstack(pos)
-      };
-      gGlobalLock();
-      !contexts = gContextsGetNoLock()
-    | CStop() ->
-      compactThreshold = newContext.getMemoryStrategy() match {
-      | MSPersistent{compactThreshold => t} -> t
-      | _ -> 0.0
-      };
-      new = try {
-        commitContextNoLock(contexts, newContext, sync, fork)
-      } catch {
-      | exn ->
-        cexn = destroyObstackWithValue(pos, exn);
-        replaceExn(exn, cexn);
-        cexn2 = destroyObstackWithValue(stateSaved, cexn);
-        replaceExn(cexn, cexn2);
-        gGlobalUnlock();
-        gUnsafeFree(contexts);
-        throw cexn2
-      };
-      gGlobalUnlock();
-      !contexts = new.contexts;
-      try {
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-      } catch {
-      | exn ->
-        cexn = destroyObstackWithValue(pos, exn);
-        replaceExn(exn, cexn);
-        cexn2 = destroyObstackWithValue(stateSaved, cexn);
-        replaceExn(cexn, cexn2);
-        gUnsafeFree(contexts);
-        throw cexn2
-      };
-      gUnsafeFree(contexts);
-      destroyObstack(pos);
-      destroyObstack(stateSaved);
-      if (compactThreshold > 0.0) {
-        if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
-          !contexts = gUnsafeContextsGet();
-          gUnsafeFree(contexts)
-        }
-      };
-      if (profile) {
-        print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-      };
-      return contexts
-    };
-    if (profile) {
-      print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-    };
-    if (!contexts.has(fork)) {
-      exn = KeyNotFound();
-      cexn = destroyObstackWithValue(stateSaved, exn);
-      replaceExn(exn, cexn);
-      gGlobalUnlock();
-      gUnsafeFree(contexts);
-      onError(cexn);
-      return contexts
-    };
-    !globals = contexts.get(fork).globals;
-  }
-}
-
-@cpp_noinline
-fun runWithGcIntern(
-  initCtx: Context,
-  f: Context ~> (Context, ContextOp),
-  isync: Bool = false,
-  fork: ?String = None(),
-  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
-): Contexts {
-  runWithGcStateIntern(
-    initCtx,
-    void,
-    false,
-    (ctx, _) ~> {
-      (newCtx, cop) = f(ctx);
-      (newCtx, void, cop)
-    },
-    isync,
-    fork,
-    onError,
-  )
-}
-
 @cpp_noinline
 fun runLocked(
   initCtx: Context,
@@ -7123,82 +6995,57 @@ fun runLocked(
   gContextInitIfMissing(initCtx, fork);
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  (start, new) = try {
+  pos = newObstack();
+  (start, new, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
     f(context);
+    committed = context.clone();
+    threshold = committed.getMemoryStrategy() match {
+    | MSPersistent{compactThreshold => t} -> t
+    | _ -> 0.0
+    };
     new = commitContextNoLock(
       contexts,
-      context.clone(),
+      committed,
       if (sync) UInt32::truncate(1) else UInt32::truncate(0),
       fork,
     );
-    (start, new)
+    (start, new, threshold)
   } catch {
   | exn ->
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
     gGlobalUnlock();
     gUnsafeFree(contexts);
-    throw exn
+    throw cexn
   };
   gGlobalUnlock();
+  newContexts = new.contexts;
+  actions = destroyObstackWithValue(pos, new.actions);
   try {
-    new.contexts.get(fork).notifyAll(start);
-    new.actions.each(fn -> fn());
+    newContexts.get(fork).notifyAll(start);
+    actions.each(fn -> fn());
   } finally {
-    gUnsafeFree(new.contexts);
+    gUnsafeFree(newContexts);
+  };
+  if (compactThreshold > 0.0) {
+    _ = Context::compactPersistentHeap(compactThreshold){sync}
   }
 }
 
-@cpp_noinline
-fun runWithGc(
-  initCtx: Context,
-  f: mutable Context ~> ContextOp,
-  sync: Bool = false,
-  fork: ?String = None(),
-  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
-): void {
-  Store::runRawLoop(initCtx, f, sync, fork, onError)
-}
-
-@cpp_noinline
-fun runWithGcState<T: frozen>(
-  initCtx: Context,
-  initState: T,
-  f: (mutable Context, T) ~> (T, ContextOp),
-  sync: Bool = false,
-  fork: ?String = None(),
-  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
-): void {
-  _ = runWithGcStateIntern(
-    initCtx,
-    initState,
-    true,
-    (icontext, state) ~> {
-      context = icontext.mclone();
-      (nextState, cop) = f(context, state);
-      (context.clone(), nextState, cop)
-    },
-    sync,
-    fork,
-    onError,
-  )
-}
-
-// Run a fixed pipeline, synchronizing the context and reclaiming temporary
-// memory after every step. A step returns true to advance, or false to repeat
-// after synchronization. Continuation data must live in the context; callbacks
-// must not retain mutable invocation snapshots across checkpoints.
-//
-// progressKey belongs to the caller and must be distinct from other pipelines
-// sharing this context. Completion removes it, allowing a later invocation to
-// start again. This driver does not implicitly drain pending reactive updates:
-// steps choose their own updateUntilBoundary()/update() policy. For a checkpoint
-// after every dependency arrow, use one step returning:
-// context.updateUntilBoundary(_ ~> false, _ ~> true).isNone()
-// onError runs after the failed step's temporary region and borrowed persistent
-// snapshot have been released. It may terminate the process or rethrow safely;
-// failed step writes are discarded and the last committed checkpoint remains.
+// Run a multi-step pipeline inside a single transaction (no intermediate
+// state.db commits). A step returns true to advance, or false to repeat.
+// Under the hybrid local GC, temporary allocations are reclaimed automatically
+// between steps; under obstack mode (`!isLocalGCEnabled()`), each step runs in
+// a collected region (`withRegionPipeline` in one-shot mode,
+// `withCollectedRegion` in persistent mode) so dead pages are reclaimed after
+// every step while keeping the persistent commit atomic. If a pre-existing
+// `progressKey` checkpoint is present in `context`, execution resumes from it
+// and removes it on completion. If any step throws, no writes are committed to
+// state.db and `onError` runs after the lock and borrowed persistent snapshot
+// have been released.
 fun runPipeline(
   initCtx: Context,
   progressKey: String,
@@ -7209,73 +7056,89 @@ fun runPipeline(
     throw exn
   },
 ): void {
+  readStartStep = (context: readonly Context) ~> {
+    step = context.getGlobal(progressKey) match {
+    | Some(value) -> IntFile::type(value).value
+    | None() -> 0
+    };
+    invariant(step >= 0 && step <= steps.size(), "Invalid pipeline checkpoint");
+    step
+  };
+  runSteps = (context: mutable Context) ~> {
+    startStep = readStartStep(context);
+    if (isLocalGCEnabled()) {
+      step = startStep;
+      while (step < steps.size()) {
+        beforeStep(context, step);
+        if (steps[step](context)) !step = step + 1;
+      };
+      context.removeGlobal(progressKey);
+      onComplete(context)
+    } else {
+      withCollectedRegion(context, startStep, (ctx, step) ~> {
+        if (step < steps.size()) {
+          beforeStep(ctx, step);
+          nextStep = if (steps[step](ctx)) step + 1 else step;
+          (nextStep, None())
+        } else {
+          ctx.removeGlobal(progressKey);
+          onComplete(ctx);
+          (step, Some(void))
+        }
+      })
+    }
+  };
   if (initCtx.isOneShot()) {
-    // One-shot launch option on Context: runs the pipeline entirely in Layer 1
-    // (zero gContextInit / gContextSync / palloc / state.db). Under --gc,
-    // mutates one Context directly on the hybrid generational local GC (no
-    // retained pre-step snapshot pinning dropped dirs); under obstack mode,
-    // withRegionPipeline reclaims dead pages between steps.
     try {
       if (isLocalGCEnabled()) {
         context = initCtx.mclone();
-        step = 0;
-        while (step < steps.size()) {
-          beforeStep(context, step);
-          if (steps[step](context)) !step = step + 1;
-        };
-        context.removeGlobal(progressKey);
-        onComplete(context)
+        runSteps(context)
       } else {
-        stepFn = (pair: (Context, Int)) ~> {
+        startStep = readStartStep(initCtx);
+        withRegionPipeline((initCtx, startStep), pair ~> {
           (saved, step) = pair;
           context = saved.mclone();
           if (step < steps.size()) {
             beforeStep(context, step);
-            if (steps[step](context)) !step = step + 1;
-          };
-          if (step == steps.size()) {
+            nextStep = if (steps[step](context)) step + 1 else step;
+            Some((context.clone(), nextStep))
+          } else {
             context.removeGlobal(progressKey);
             onComplete(context);
             None()
-          } else {
-            Some((context.clone(), step))
           }
-        };
-        withRegionPipeline((initCtx, 0), stepFn)
+        })
       }
     } catch {
     | exn -> onError(exn)
     };
     return void
   };
-  runWithGc(
-    initCtx,
-    context ~> {
-      step = context.getGlobal(progressKey) match {
-      | Some(value) -> IntFile::type(value).value
-      | None() -> 0
-      };
-      invariant(
-        step >= 0 && step <= steps.size(),
-        "Invalid pipeline checkpoint",
-      );
-      if (step < steps.size()) {
-        beforeStep(context, step);
-        if (steps[step](context)) !step = step + 1;
-      };
-      if (step == steps.size()) {
-        context.removeGlobal(progressKey);
-        onComplete(context);
-        CStop()
-      } else {
-        context.setGlobal(progressKey, IntFile(step));
-        CContinue()
+  gContextInitIfMissing(initCtx);
+  res = withObstack(() ~>
+    runWithResult(
+      context ~> {
+        runSteps(context);
+        context.getMemoryStrategy() match {
+        | MSPersistent{compactThreshold => t} -> t
+        | _ -> 0.0
+        }
+      },
+      false,
+      None(),
+    )
+  );
+  res match {
+  | Failure(exn) -> onError(exn)
+  | Success(compactThreshold) ->
+    if (compactThreshold > 0.0) {
+      try {
+        _ = Context::compactPersistentHeap(compactThreshold){sync => false}
+      } catch {
+      | exn -> onError(exn)
       }
-    },
-    false,
-    None(),
-    onError,
-  )
+    }
+  }
 }
 
 @no_inline
