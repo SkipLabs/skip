@@ -1899,12 +1899,21 @@ base class EagerDir protected {
       )
     | _ -> void
     };
-    (
-      false,
-      this.data.getChangesAfter(tick).union(
-        this.fixedData.getChangesAfter(tick),
-      ),
-    )
+    changed = this.data.getChangesAfter(tick)
+      .union(this.fixedData.getChangesAfter(tick))
+      .union(this.overlayPropagatedTicks.getChangesAfter(tick));
+    this.overlayBase match {
+    | Some(baseDir) ->
+      (baseReset, baseChanged) = baseDir.inputChangesAfter(tick, false);
+      if (baseReset) {
+        return (
+          true,
+          if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
+        )
+      };
+      (false, changed.union(baseChanged))
+    | None() -> (false, changed)
+    }
   }
 
   // True when direct writes were applied to this input directory after
@@ -2965,12 +2974,24 @@ base class EagerDir protected {
         this.dirName
       } (borrowed producer ticks belong to the producer context; attach a FeedDir instead)`,
     );
-    fixedIter = this.fixedData.getIterAfter(limit, key);
+    baseIter = this.overlayBase match {
+    | Some(baseDir) if (this.fixedData.size() == 0) ->
+      baseDir.unsafeGetAllDataIterAfter(limit, key)
+    | _ -> this.fixedData.getIterAfter(limit, key)
+    };
     this.data.maybeGet(key) match {
-    | None() -> fixedIter
+    | None() -> baseIter
     | Some(modified) ->
+      filteredBase = if (this.overlayBase.isSome()) {
+        baseIter.filter(row ->
+          !modified.map.containsKey(row.i1) &&
+            !modified.tombs.containsKey(row.i1)
+        )
+      } else {
+        baseIter
+      };
       this.unsafeGetAllDataIterModified{
-        fixedIter,
+        fixedIter => filteredBase,
         modified => modified.itemsAfter(limit),
       }
     }
@@ -4535,15 +4556,64 @@ base class EagerDir protected {
     keys
   }
 
+  private fun removeSubDirsRec(
+    context: mutable Context,
+    shadowed: SortedSet<Path>,
+  ): void {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        v.getNewDirs().each(context.removeDir)
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        e.i1.getNewDirs().each(context.removeDir)
+      }
+    };
+    this.overlayBase.each(baseDir ->
+      baseDir.removeSubDirsRec(context, nextShadowed)
+    )
+  }
+
   fun removeSubDirs(context: mutable Context): void {
     if (this.pure) return void;
-    this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
-    this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    this.overlayBase match {
+    | None() ->
+      this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
+      this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    | Some(_) -> this.removeSubDirsRec(context, SortedSet<Path>[])
+    }
+  }
+
+  private fun ownsSubDirRec(dirName: DirName, shadowed: SortedSet<Path>): Bool {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        if (v.getNewDirs().contains(dirName)) return true
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        if (e.i1.getNewDirs().contains(dirName)) return true
+      }
+    };
+    this.overlayBase.maybe(false, baseDir ->
+      baseDir.ownsSubDirRec(dirName, nextShadowed)
+    )
   }
 
   fun ownsSubDir(dirName: DirName): Bool {
-    this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
-      this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    this.overlayBase match {
+    | None() ->
+      this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
+        this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    | Some(_) -> this.ownsSubDirRec(dirName, SortedSet<Path>[])
+    }
   }
 
   // Checkpointed coordinators must retain the previous invocation's owned

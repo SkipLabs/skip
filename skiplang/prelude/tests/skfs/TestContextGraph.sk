@@ -6058,4 +6058,118 @@ fun testOverlayLazyDirCompareOnUpdateEarlyCutoff(): void {
   T.expectEq(down2.unsafeGet(ov2, SKStore.IID(1)).value, 107)
 }
 
+@test
+fun testOverlayEagerDirDelegation(): void {
+  inDir = SKStore.DirName::create("/ov_del/in/");
+  parentInDir = SKStore.DirName::create("/ov_del/pin/");
+  parentDir = SKStore.DirName::create("/ov_del/parent/");
+  sub1 = SKStore.DirName::create("/ov_del/sub/1/");
+  sub2 = SKStore.DirName::create("/ov_del/sub/2/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  parentInHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parentInDir,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  _ = parentInHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    parentDir,
+    (ctx, writer, k, vs) ~> {
+      v = vs.first.value;
+      if (v > 0) {
+        sdir = SKStore.DirName::create(`/ov_del/sub/${k.value}/`);
+        _ = ctx.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          sdir,
+          Array[(SKStore.IID(0), SKStore.IntFile(v))],
+        )
+      };
+      writer.set(k, SKStore.IntFile(v))
+    },
+  );
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // 1) inputChangesAfter delegates to overlayBase (sees keys 1 & 2 from Tick(0)).
+  (isReset, keys0) = ov
+    .unsafeGetEagerDir(inDir)
+    .inputChangesAfter(SKStore.Tick(0));
+  T.expectFalse(isReset);
+  T.expectTrue(keys0.contains(SKStore.IID(1)));
+  T.expectTrue(keys0.contains(SKStore.IID(2)));
+
+  // 2) unsafeGetAllDataIterAfter delegates to overlayBase and masks overridden
+  //    sources even after advanceBase gives base a newer tick than limit.
+  rows1 = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(SKStore.Tick(0), SKStore.IID(1))
+    .collect(Array);
+  T.expectEq(rows1.size(), 1);
+  T.expectEq(SKStore.IntFile::type(rows1[0].i3[0]).value, 10);
+
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(111)]);
+  ov.update();
+  ovLimit = ov.getTick();
+  // Advance base past ovLimit on key 1 (masked) and key 2 (unmasked).
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  base.update();
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(998)]);
+  base.update();
+  inHdl.writeArray(base, SKStore.IID(2), Array[SKStore.IntFile(222)]);
+  base.update();
+  T.expectTrue(base.getTick() > ovLimit, "base tick > ovLimit");
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  // Masked key 1 must NOT leak base's newer row through unsafeGetAllDataIterAfter(ovLimit).
+  maskedRows = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(ovLimit, SKStore.IID(1))
+    .collect(Array);
+  T.expectEq(maskedRows.size(), 0);
+  // Unmasked key 2 MUST appear via base delegation.
+  unmaskedRows = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(ovLimit, SKStore.IID(2))
+    .collect(Array);
+  T.expectEq(unmaskedRows.size(), 1);
+  T.expectEq(SKStore.IntFile::type(unmaskedRows[0].i3[0]).value, 222);
+
+  // 3) ownsSubDir and removeSubDirs delegate across overlayBase while
+  //    respecting shadowing when overlay drops a subdir.
+  T.expectTrue(ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub1), "owns sub1");
+  T.expectTrue(ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub2), "owns sub2");
+  // Drop sub1 in overlay by setting key 1 to 0.
+  parentInHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+  ov.update();
+  T.expectFalse(
+    ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub1),
+    "dropped sub1",
+  );
+  T.expectTrue(
+    ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub2),
+    "still owns sub2",
+  );
+  // Removing parentDir in overlay must also remove base-owned sub2!
+  ov.removeDir(parentDir);
+  ov.update();
+  T.expectTrue(ov.unsafeMaybeGetDir(sub2).isNone(), "removed sub2")
+}
+
 module end;
