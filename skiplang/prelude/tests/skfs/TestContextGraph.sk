@@ -5893,4 +5893,70 @@ fun testOverlayDataVersionInitializationAndRefresh(): void {
   T.expectTrue(squashed.getDataVersion() != verPreSquash)
 }
 
+@test
+fun testOverlayReaderQueriesDelegation(): void {
+  inDir = SKStore.DirName::create("/ov_rq/in/");
+  midDir = SKStore.DirName::create("/ov_rq/mid/");
+  trigDir = SKStore.DirName::create("/ov_rq/trig/");
+  dynDir = SKStore.DirName::create("/ov_rq/dyn/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  midHdl = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    midDir,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  dynHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    dynDir,
+    (c, w, k, _vs) ~> w.set(k, midHdl.get(c, k)),
+  );
+  base.update();
+  T.expectEq(dynHdl.unsafeGet(base, SKStore.IID(1)).value, 20);
+
+  // Fresh 1-layer and 2-layer overlays have empty local deps yet must delegate
+  // hasAnyReaders, hasReaders, and dynamicReadersByTarget to overlay.base.
+  ov1 = SKStore.Context::createOverlay(base.clone());
+  ov2 = SKStore.Context::createOverlay(ov1.clone());
+  midPath = SKStore.Path::create(midDir, SKStore.IID(1));
+  for (ov in Array[ov1, ov2]) {
+    T.expectTrue(ov.hasAnyReaders());
+    T.expectTrue(ov.hasReaders(midPath));
+    adj = ov.dynamicReadersByTarget();
+    T.expectTrue(adj.maybeGet(midDir).maybe(false, v -> v.contains(dynDir)))
+  };
+
+  // Replacing midDir in place on ov1 must restamp inherited dynamic reader
+  // dynDir strictly after midDir's new timeStack.
+  _ = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ov1,
+    midDir,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 5)),
+  );
+  ov1.update();
+  T.expectEq(dynHdl.unsafeGet(ov1, SKStore.IID(1)).value, 50);
+  T.expectTrue(
+    ov1.unsafeGetEagerDir(midDir).getTime() <
+      ov1.unsafeGetEagerDir(dynDir).getTime(),
+  )
+}
+
 module end;

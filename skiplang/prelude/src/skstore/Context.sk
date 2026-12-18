@@ -2575,7 +2575,13 @@ mutable class Context private {
   }
 
   readonly fun hasReaders(path: Path): Bool {
-    this.depsWithPending().hasReaders(path)
+    if (this.depsWithPending().hasReaders(path)) return true;
+    this.overlay match {
+    | None() -> false
+    | Some(ov) ->
+      mat = ov.materializedArrows;
+      ov.base.getDeps(path).any(r -> !mat.contains(r))
+    }
   }
 
   readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
@@ -3172,17 +3178,43 @@ mutable class Context private {
     this.!pendingPaths = SortedMap[]
   }
 
+  private readonly fun collectDynamicReadersByTarget(
+    resolveName: DirId -> DirName,
+    adj: mutable UnorderedMap<DirName, mutable Vector<DirName>>,
+    seenEdges: mutable UnorderedSet<(DirName, DirName)>,
+  ): void {
+    local = this.depsWithPending().dynamicReadersByTarget(resolveName);
+    for (targetDir => readers in local) {
+      vec = adj.getOrAdd(targetDir, () -> mutable Vector[]);
+      for (readerDir in readers) {
+        if (seenEdges.maybeInsert((targetDir, readerDir))) {
+          vec.push(readerDir)
+        }
+      }
+    };
+    this.overlay.each(ov ->
+      ov.base.collectDynamicReadersByTarget(resolveName, adj, seenEdges)
+    )
+  }
+
   mutable fun dynamicReadersByTarget(): mutable UnorderedMap<
     DirName,
     mutable Vector<DirName>,
   > {
     this.flushDeps();
-    this.deps.dynamicReadersByTarget(id ->
+    resolveName = (id: DirId) ->
       this.dirs.maybeGetById(id) match {
       | Some(dir) -> dir.getDirName()
       | None() -> DirName::fromId(id)
-      }
-    )
+      };
+    this.overlay match {
+    | None() -> this.deps.dynamicReadersByTarget(resolveName)
+    | Some(_) ->
+      adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
+      seenEdges = mutable UnorderedSet<(DirName, DirName)>[];
+      this.collectDynamicReadersByTarget(resolveName, adj, seenEdges);
+      adj
+    }
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.
@@ -3321,7 +3353,9 @@ mutable class Context private {
   }
 
   readonly fun hasAnyReaders(): Bool {
-    !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
+    !this.deps.isEmpty() ||
+      !this.pendingDeps.isEmpty() ||
+      this.overlay.maybe(false, ov -> ov.base.hasAnyReaders())
   }
 
   private readonly fun hasDirFiltersReadonly(dirId: DirId): Bool {
@@ -3525,7 +3559,7 @@ mutable class Context private {
           refCountsOpt,
           newKeysOpt,
           deadKeysOpt,
-          k -> this.deps.hasReaders(Path::create(dirName, k)),
+          k -> this.hasReaders(Path::create(dirName, k)),
         );
         if (freedBytes > 0) this.adjustLazyCachedBytes(-freedBytes);
         dirOpt.each(this.setDir);
