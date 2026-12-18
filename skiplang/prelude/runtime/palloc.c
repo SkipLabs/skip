@@ -2661,6 +2661,24 @@ const sk_runtime_type_desc_t* const SKIP_type_catalog_entries = NULL;
 __attribute__((weak, visibility("hidden")))
 const uint64_t SKIP_type_catalog_count = 0;
 
+typedef struct {
+  const sk_runtime_type_desc_t* entries;
+  const uint64_t* code_hashes;
+  uint64_t count;
+} sk_type_catalog_shard_t;
+
+// Sharded type catalog: `support` emits a fixed table of pointers to per-shard
+// descriptors so editing one closure only recompiles its small shard object.
+__attribute__((weak, visibility("hidden")))
+const sk_type_catalog_shard_t* const* const SKIP_type_catalog_shards = NULL;
+__attribute__((weak, visibility("hidden")))
+const uint64_t SKIP_type_catalog_shard_count = 0;
+
+static pthread_mutex_t sk_merged_catalog_lock = PTHREAD_MUTEX_INITIALIZER;
+static sk_runtime_type_desc_t* sk_merged_catalog_entries = NULL;
+static size_t sk_merged_catalog_count = 0;
+static int sk_merged_catalog_ready = 0;
+
 static const sk_runtime_type_desc_t* sk_registered_catalog_entries = NULL;
 static size_t sk_registered_catalog_count = 0;
 static int sk_registered_catalog_set = 0;
@@ -2811,13 +2829,60 @@ void SKIP_register_type_catalog(const sk_runtime_type_desc_t* entries,
 
 static void sk_active_type_catalog(const sk_runtime_type_desc_t** out_entries,
                                    size_t* out_count) {
+  // Dynamic hot-reload registrations take precedence via
+  // `SKIP_register_type_catalog` (`sk_registered_catalog_set == 1`), so the
+  // static shard merge below is only used for immutable link-time shards of
+  // the current binary and is safely memoized once per process.
   if (sk_registered_catalog_set) {
     *out_entries = sk_registered_catalog_entries;
     *out_count = sk_registered_catalog_count;
-  } else {
-    *out_entries = SKIP_type_catalog_entries;
-    *out_count = (size_t)SKIP_type_catalog_count;
+    return;
   }
+  if (SKIP_type_catalog_shards != NULL && SKIP_type_catalog_shard_count > 0) {
+    if (!__atomic_load_n(&sk_merged_catalog_ready, __ATOMIC_ACQUIRE)) {
+      pthread_mutex_lock(&sk_merged_catalog_lock);
+      if (!sk_merged_catalog_ready) {
+        size_t total = 0;
+        for (uint64_t i = 0; i < SKIP_type_catalog_shard_count; i++) {
+          const sk_type_catalog_shard_t* s = SKIP_type_catalog_shards[i];
+          if (s != NULL) total += (size_t)s->count;
+        }
+        if (total > 0) {
+          sk_runtime_type_desc_t* buf = (sk_runtime_type_desc_t*)malloc(
+              total * sizeof(sk_runtime_type_desc_t));
+          if (buf == NULL) {
+            fprintf(stderr,
+                    "Error: out of memory merging type catalog (%zu entries)\n",
+                    total);
+            exit(1);
+          }
+          size_t pos = 0;
+          for (uint64_t i = 0; i < SKIP_type_catalog_shard_count; i++) {
+            const sk_type_catalog_shard_t* s = SKIP_type_catalog_shards[i];
+            if (s != NULL && s->count > 0 && s->entries != NULL) {
+              memcpy(buf + pos, s->entries,
+                     (size_t)s->count * sizeof(sk_runtime_type_desc_t));
+              if (s->code_hashes != NULL) {
+                for (uint64_t j = 0; j < s->count; j++) {
+                  buf[pos + j].transitive_code_hash = s->code_hashes[j];
+                }
+              }
+              pos += (size_t)s->count;
+            }
+          }
+          sk_merged_catalog_entries = buf;
+          sk_merged_catalog_count = total;
+        }
+        __atomic_store_n(&sk_merged_catalog_ready, 1, __ATOMIC_RELEASE);
+      }
+      pthread_mutex_unlock(&sk_merged_catalog_lock);
+    }
+    *out_entries = sk_merged_catalog_entries;
+    *out_count = sk_merged_catalog_count;
+    return;
+  }
+  *out_entries = SKIP_type_catalog_entries;
+  *out_count = (size_t)SKIP_type_catalog_count;
 }
 
 int sk_vtable_arena_active(void) {

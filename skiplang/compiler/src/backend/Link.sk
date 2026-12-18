@@ -1219,7 +1219,155 @@ private fun collectUnitChunks(
     .sortedBy(f ~> f.key)
     .map(f -> f.chunk);
   notes = chunks0.map(c -> c.notes).flatten().collect(Array);
-  chunks = if (key.value != "") {
+  chunks = if (key.value.startsWith(kTypeCatalogHashesUnitPrefix)) {
+    // Pure `i64` code-hash shard (ZERO vtable pointers, ZERO relocations!):
+    // body edits touching closures recompile ONLY this tiny integer array.
+    shard = key.value.stripPrefix(kTypeCatalogHashesUnitPrefix);
+    catKey = SKStore.SID(`${kTypeCatalogHashedUnitPrefix}${shard}`);
+    catEntries = keptTypeCatalog
+      .getArray(context, catKey)
+      .map(f -> f.value)
+      .sortedBy(e ~> e.vtableSym);
+    n = catEntries.size();
+    hashesSym = `sk.type_catalog.hashes.${shard}`;
+    hashGlobal = if (!link.isWasm && n > 0) {
+      hashTexts = mutable Vector<String>[];
+      for (e in catEntries) {
+        tcodeHash = codeSccGraph.maybeGet(
+          context,
+          SKStore.SID("root:" + e.vtableSym),
+        ) match {
+        | Some(CodeSccRoot(sccKey, memberIdx)) ->
+          sccCodeHashes.get(context, SKStore.SID(sccKey)).nodeHashes[memberIdx]
+        | _ -> 0
+        };
+        hashTexts.push(`i64 ${tcodeHash}`)
+      };
+      `@"${hashesSym}" = hidden constant [${n} x i64] [${hashTexts
+        .collect(Array)
+        .join(", ")}], align 8`
+    } else {
+      `@"${hashesSym}" = hidden constant [1 x i64] [i64 0], align 8`
+    };
+    Array[
+      T.Chunk(
+        Array[],
+        Array[(hashesSym, hashGlobal)],
+        Array[],
+        Array[hashesSym],
+        Array[],
+        Array[],
+        Array[],
+        Array[],
+      ),
+    ]
+  } else if (
+    key.value.startsWith(kTypeCatalogHashedUnitPrefix) ||
+    key.value.startsWith(kTypeCatalogUnitPrefix)
+  ) {
+    // Static vtable/singleton descriptor shard: NEVER reads `sccCodeHashes`,
+    // so function body edits cut off ALL 40 vtable descriptor shards in O(1)!
+    isHashed = key.value.startsWith(kTypeCatalogHashedUnitPrefix);
+    shard = if (isHashed) {
+      key.value.stripPrefix(kTypeCatalogHashedUnitPrefix)
+    } else {
+      key.value.stripPrefix(kTypeCatalogUnitPrefix)
+    };
+    catEntries = keptTypeCatalog
+      .getArray(context, key)
+      .map(f -> f.value)
+      .sortedBy(e ~> e.vtableSym);
+    n = catEntries.size();
+    catGlobals = mutable Vector<(String, String)>[];
+    catDecls = mutable Vector<(String, String)>[];
+    catDefines = mutable Vector<String>[];
+    descSym = if (isHashed) {
+      `sk.type_catalog.hashed_desc.${shard}`
+    } else {
+      `sk.type_catalog.shard_desc.${shard}`
+    };
+    if (!link.isWasm && n > 0) {
+      shardSym = if (isHashed) {
+        `sk.type_catalog.hashed.${shard}`
+      } else {
+        `sk.type_catalog.shard.${shard}`
+      };
+      entryTexts = mutable Vector<String>[];
+      for (e in catEntries) {
+        catDecls.push(
+          (
+            e.vtableSym,
+            `${T.sym(
+              e.vtableSym,
+            )} = external hidden constant {ptr, ptr, ptr, i64}`,
+          ),
+        );
+        singletonVal = if (e.singletonSym.isEmpty()) {
+          "ptr null"
+        } else {
+          catDecls.push(
+            (
+              e.singletonSym,
+              `${T.sym(e.singletonSym)} = external hidden constant i8`,
+            ),
+          );
+          `ptr getelementptr (i8, ptr ${T.sym(e.singletonSym)}, i64 ${
+            e.singletonHeaderBytes
+          })`
+        };
+        entryTexts.push(
+          `{i64, i64, i64, ptr, ptr, i32, i32} {i64 ${e.classHash}, i64 ${
+            e.layoutHash
+          }, i64 0, ptr ${T.sym(e.vtableSym)}, ${singletonVal}, i32 ${
+            e.flags
+          }, i32 ${e.vtableSlots}}`,
+        )
+      };
+      hashesPtrVal = if (isHashed) {
+        hs = `sk.type_catalog.hashes.${shard}`;
+        catDecls.push((hs, `@"${hs}" = external hidden constant i64`));
+        `ptr @"${hs}"`
+      } else {
+        "ptr null"
+      };
+      catGlobals.push(
+        (
+          shardSym,
+          `@"${shardSym}" = hidden constant [${n} x {i64, i64, i64, ptr, ptr, i32, i32}] [\n  ${entryTexts
+            .collect(Array)
+            .join(",\n  ")}\n], align 8`,
+        ),
+      );
+      catGlobals.push(
+        (
+          descSym,
+          `@"${descSym}" = hidden constant {ptr, ptr, i64} {ptr @"${shardSym}", ${hashesPtrVal}, i64 ${n}}, align 8`,
+        ),
+      );
+      catDefines.push(shardSym);
+      catDefines.push(descSym)
+    } else {
+      catGlobals.push(
+        (
+          descSym,
+          `@"${descSym}" = hidden constant {ptr, ptr, i64} {ptr null, ptr null, i64 0}, align 8`,
+        ),
+      );
+      catDefines.push(descSym)
+    };
+    Array[
+      T.Chunk(
+        Array[],
+        catGlobals.toArray(),
+        catDecls.toArray(),
+        catDefines.toArray(),
+        Array[],
+        Array[],
+        Array[],
+        Array[],
+      ),
+    ]
+  } else if (key.value != "") {
     chunks0
   } else {
     constInits = mutable Vector<String>[];
@@ -1257,88 +1405,47 @@ private fun collectUnitChunks(
       "sk.consts.initialized",
     ];
     if (!link.isWasm) {
-      catEntries = mutable Vector<T.TypeCatalogEntry>[];
-      for ((_, files) in keptTypeCatalog.items(context)) {
-        for (f in files) catEntries.push(f.value)
+      // Static pointer dispatch table to static + code-hashed type catalog
+      // shard descriptors so `support.o` never recompiles on edits.
+      totalShards = kTypeCatalogStaticShardCount + kTypeCatalogHashedShardCount;
+      shardPtrs = mutable Vector<String>[];
+      for (s in Range(0, kTypeCatalogStaticShardCount)) {
+        ds = `sk.type_catalog.shard_desc.${s}`;
+        initDecls.push(
+          (ds, `@"${ds}" = external hidden constant {ptr, ptr, i64}`),
+        );
+        shardPtrs.push(`ptr @"${ds}"`)
       };
-      n = catEntries.size();
-      if (n > 0) {
-        entryTexts = mutable Vector<String>[];
-        for (e in catEntries) {
-          initDecls.push(
-            (
-              e.vtableSym,
-              `${T.sym(
-                e.vtableSym,
-              )} = external hidden constant {ptr, ptr, ptr, i64}`,
-            ),
-          );
-          singletonVal = if (e.singletonSym.isEmpty()) {
-            "ptr null"
-          } else {
-            initDecls.push(
-              (
-                e.singletonSym,
-                `${T.sym(e.singletonSym)} = external hidden constant i8`,
-              ),
-            );
-            `ptr getelementptr (i8, ptr ${T.sym(e.singletonSym)}, i64 ${
-              e.singletonHeaderBytes
-            })`
-          };
-          tcodeHash = if (e.flags.and(kFlagCodeHashed) != 0) {
-            codeSccGraph.maybeGet(
-              context,
-              SKStore.SID("root:" + e.vtableSym),
-            ) match {
-            | Some(CodeSccRoot(sccKey, memberIdx)) ->
-              sccCodeHashes.get(context, SKStore.SID(sccKey)).nodeHashes[
-                memberIdx,
-              ]
-            | _ -> 0
-            }
-          } else {
-            0
-          };
-          entryTexts.push(
-            `{i64, i64, i64, ptr, ptr, i32, i32} {i64 ${e.classHash}, i64 ${
-              e.layoutHash
-            }, i64 ${tcodeHash}, ptr ${T.sym(
-              e.vtableSym,
-            )}, ${singletonVal}, i32 ${e.flags}, i32 ${e.vtableSlots}}`,
-          )
-        };
-        initGlobals.push(
-          (
-            "sk.type_catalog.entries",
-            `@"sk.type_catalog.entries" = hidden constant [${n} x {i64, i64, i64, ptr, ptr, i32, i32}] [\n  ${entryTexts
-              .collect(Array)
-              .join(",\n  ")}\n], align 8`,
-          ),
+      for (s in Range(0, kTypeCatalogHashedShardCount)) {
+        ds = `sk.type_catalog.hashed_desc.${s}`;
+        initDecls.push(
+          (ds, `@"${ds}" = external hidden constant {ptr, ptr, i64}`),
         );
-        initGlobals.push(
-          (
-            "SKIP_type_catalog_entries",
-            `@SKIP_type_catalog_entries = hidden constant ptr @"sk.type_catalog.entries", align 8`,
-          ),
-        );
-        initDefines.push("sk.type_catalog.entries")
-      } else {
-        initGlobals.push(
-          (
-            "SKIP_type_catalog_entries",
-            `@SKIP_type_catalog_entries = hidden constant ptr null, align 8`,
-          ),
-        )
+        shardPtrs.push(`ptr @"${ds}"`)
       };
       initGlobals.push(
         (
-          "SKIP_type_catalog_count",
-          `@SKIP_type_catalog_count = hidden constant i64 ${n}, align 8`,
+          "sk.type_catalog.shard_ptrs",
+          `@"sk.type_catalog.shard_ptrs" = hidden constant [${totalShards} x ptr] [\n  ${shardPtrs
+            .collect(Array)
+            .join(",\n  ")}\n], align 8`,
         ),
       );
-      initDefines.push("SKIP_type_catalog_entries");
-      initDefines.push("SKIP_type_catalog_count")
+      initGlobals.push(
+        (
+          "SKIP_type_catalog_shards",
+          `@SKIP_type_catalog_shards = hidden constant ptr @"sk.type_catalog.shard_ptrs", align 8`,
+        ),
+      );
+      initGlobals.push(
+        (
+          "SKIP_type_catalog_shard_count",
+          `@SKIP_type_catalog_shard_count = hidden constant i64 ${totalShards}, align 8`,
+        ),
+      );
+      initDefines.push("sk.type_catalog.shard_ptrs");
+      initDefines.push("SKIP_type_catalog_shards");
+      initDefines.push("SKIP_type_catalog_shard_count")
     };
     initChunk = T.Chunk(
       Array[T.PText(initBody.collect(Array).join(""))],
@@ -1360,7 +1467,9 @@ private fun assembleUnitFromChunks(
   chunks: Array<T.Chunk>,
   link: LinkConfigFile,
 ): String {
-  isClassBucket = unitName.startsWith(kClassesUnitPrefix);
+  isClassBucket =
+    unitName.startsWith(kClassesUnitPrefix) ||
+    unitName.startsWith(kTypeCatalogUnitPrefix);
   unitPre = if (isClassBucket) {
     classUnitPreamble(link.preamble)
   } else {
@@ -1429,6 +1538,7 @@ fun computeUnitText(
 ): void {
   link = config.get(context, SKStore.IID(0));
   if (!link.enabled || link.compileObjects) return void;
+  if (key.value.startsWith(kTypeCatalogUnitPrefix) && link.isWasm) return void;
   (text, notes) = assembleUnitText(
     context,
     key,
@@ -1486,26 +1596,27 @@ fun compileUnit(job: ObjectJobFile): ObjectFile {
   ObjectFile(object, job.revision, stamp, job.notes)
 }
 
-// Deterministic, low-blast-radius splitting of large `.ll` units:
+// Deterministic, low-blast-radius semantic splitting of large `.ll` units
+// (calibrated for Filin where additional `.o` units have O(1) incremental link cost):
 // - Root declarations (a function grouped with its nested `::Closure<N>` /
 //   `::Coroutine<N>` children via `rootDeclName`) whose combined IR reaches
-//   `kSoloUnitThresholdBytes` (500 KB) are promoted to dedicated solo units so
+//   `kSoloUnitThresholdBytes` (200 KB) are promoted to dedicated solo units so
 //   heavy functions compile in parallel and edits to sibling functions never
 //   recompile them (regardless of total file size; a file with only one heavy
 //   function still emits a single unit).
 // - Remaining non-solo functions in a file stay in a single unit while their
-//   combined IR is below `kShardTier4Bytes` (2 MB), and otherwise split across
-//   power-of-2 hash shard counts (`K = 4` for 2-8 MB, `8` for 8-20 MB, `16` at
-//   >= 20 MB of non-solo IR). Within a tier, edits cut off without shifting
-//   unrelated functions; crossing a tier threshold re-shards that file, and
-//   crossing `kSoloUnitThresholdBytes` promotes/demotes only that root group.
-// - Note: cross-shard LLVM inlining relies on ThinLTO (`useThinLTO`); builds
-//   without ThinLTO (e.g. Apple Mach-O or `-O1`) trade cross-shard LLVM
-//   inlining for faster incremental compilation.
-const kShardTier4Bytes: Int = 2000000;
-const kShardTier8Bytes: Int = 8000000;
-const kShardTier16Bytes: Int = 20000000;
-const kSoloUnitThresholdBytes: Int = 500000;
+//   combined IR is below `kShardTier2Bytes` (250 KB), and otherwise split across
+//   power-of-2 shard counts (`K = 2` for 250-600 KB, `4` for 600 KB-1.5 MB,
+//   `8` for 1.5-4 MB, `16` at >= 4 MB of non-solo IR) hashed by
+//   `semanticShardKey(rootName)` so methods of the same class stay co-located
+//   in one shard. Within a tier, edits cut off without shifting unrelated
+//   groups; crossing a tier threshold re-shards that file, and crossing
+//   `kSoloUnitThresholdBytes` promotes/demotes only that root group.
+const kShardTier2Bytes: Int = 250000;
+const kShardTier4Bytes: Int = 600000;
+const kShardTier8Bytes: Int = 1500000;
+const kShardTier16Bytes: Int = 4000000;
+const kSoloUnitThresholdBytes: Int = 200000;
 // Leading `\n` makes unit markers unambiguous against filesystem paths that
 // contain `#solo:` or `#shard:`.
 const kUnitSoloMarker: String = "\n#solo:";
@@ -1601,9 +1712,45 @@ fun rootGroupKey(srcUnit: String, rootName: String): String {
   `${srcUnit}\n${rootName}`
 }
 
+// Extract the semantic owner group for shard assignment so methods of the same
+// class/struct stay co-located in the same `.o` shard (preserving intra-class
+// locality) while free functions hash by their root declaration name:
+// - `sk.ElfLinker::flushToFile`  -> `sk.ElfLinker`
+// - `sk.Array<Int>::map`         -> `sk.Array<Int>`
+// - `sk.IR::ClosureInfo::dump`   -> `sk.IR::ClosureInfo`
+// - `sk.Mod.freeFn`              -> `sk.Mod.freeFn`
+fun semanticShardKey(rootName: String): String {
+  chars = rootName.chars();
+  depth = 0;
+  lastSep = -1;
+  i = 0;
+  while (i + 1 < chars.size()) {
+    c = chars[i];
+    if (c == '<') {
+      !depth = depth + 1;
+      !i = i + 1
+    } else if (c == '>') {
+      if (depth > 0) !depth = depth - 1;
+      !i = i + 1
+    } else if (depth == 0 && c == ':' && chars[i + 1] == ':') {
+      !lastSep = i;
+      !i = i + 2
+    } else {
+      !i = i + 1
+    }
+  };
+  if (lastSep > 0) {
+    String::fromChars(chars.slice(0, lastSep).toArray())
+  } else {
+    rootName
+  }
+}
+
 fun chooseShardCount(fileBytes: Int): Int {
-  if (fileBytes < kShardTier4Bytes) {
+  if (fileBytes < kShardTier2Bytes) {
     1
+  } else if (fileBytes < kShardTier4Bytes) {
+    2
   } else if (fileBytes < kShardTier8Bytes) {
     4
   } else if (fileBytes < kShardTier16Bytes) {
@@ -1628,7 +1775,7 @@ fun assignFunctionUnit(
   if (shardCount <= 1) {
     return srcUnit
   };
-  shard = (T.fnv(rootName).and(0x7fffffff)) % shardCount;
+  shard = (T.fnv(semanticShardKey(rootName)).and(0x7fffffff)) % shardCount;
   `${srcUnit}${kUnitShardMarker}${shard}`
 }
 
@@ -1915,11 +2062,31 @@ fun graph(
         for ((sym, _) in rootSymbols.items(ctx)) {
           edges.push(LKSymbol(sym.value))
         };
-        // The support unit always exists (emits SKIP_initializeSkip).
-        SKStore.FixpointStep(
-          Array[KeptChunkFile("", Array[], Array[])],
-          edges.toArray(),
-        )
+        // Support unit + static/hashed/pure-i64 type-catalog shard units
+        // (native targets only — Wasm does not emit type catalog shards).
+        isWasm = config
+          .maybeGet(ctx, SKStore.IID(0))
+          .map(c -> c.isWasm)
+          .default(false);
+        rootVals = mutable Vector<KeptChunkFile>[
+          KeptChunkFile("", Array[], Array[]),
+        ];
+        if (!isWasm) {
+          for (s in Range(0, kTypeCatalogStaticShardCount)) {
+            rootVals.push(
+              KeptChunkFile(typeCatalogUnitName(s), Array[], Array[]),
+            )
+          };
+          for (s in Range(0, kTypeCatalogHashedShardCount)) {
+            rootVals.push(
+              KeptChunkFile(typeCatalogHashedUnitName(s), Array[], Array[]),
+            );
+            rootVals.push(
+              KeptChunkFile(typeCatalogHashesUnitName(s), Array[], Array[]),
+            )
+          }
+        };
+        SKStore.FixpointStep(rootVals.toArray(), edges.toArray())
       | LKSymbol(sym) ->
         // Follow refs to other symbols, skipping external/runtime symbols not
         // defined by any chunk so they do not become FixpointDir nodes.
@@ -1981,20 +2148,30 @@ fun graph(
         TypeCatalogEntryFile::type,
         ReactiveModel.dirName("link", "typeCatalog"),
       );
-      out.map((_r, w, _key, values) ~> {
-        f = values.first;
-        w.set(
-          keptSlot,
-          SKStore.SID(f.unit),
-          UnitKeptItem(f.defines, f.constInits),
-        );
-        for (name in f.constInits) {
-          w.set(constSlot, SKStore.SID(name), SKStore.StringFile(name))
+      out.map((_r, w, key, values) ~> {
+        emitOne = (f: KeptChunkFile) -> {
+          w.set(
+            keptSlot,
+            SKStore.SID(f.unit),
+            UnitKeptItem(f.defines, f.constInits),
+          );
+          for (name in f.constInits) {
+            w.set(constSlot, SKStore.SID(name), SKStore.StringFile(name))
+          };
+          f.typeCatalog match {
+          | Some(e) ->
+            catUnit = if (e.flags.and(kFlagCodeHashed) != 0) {
+              typeCatalogHashedUnitName(typeCatalogHashedShardOf(e.vtableSym))
+            } else {
+              typeCatalogUnitName(typeCatalogStaticShardOf(e.vtableSym))
+            };
+            w.set(catSlot, SKStore.SID(catUnit), TypeCatalogEntryFile(e))
+          | None() -> void
+          }
         };
-        f.typeCatalog match {
-        | Some(e) ->
-          w.set(catSlot, SKStore.SID(e.vtableSym), TypeCatalogEntryFile(e))
-        | None() -> void
+        key match {
+        | LKRoot() -> for (f in values) emitOne(f)
+        | _ -> emitOne(values.first)
         }
       });
       (keptSlot.handle, constSlot.handle, catSlot.handle)
@@ -2152,6 +2329,9 @@ fun graph(
     Some((context, key, values) ~> {
       link = config.get(context, SKStore.IID(0));
       if (!link.enabled || !link.compileObjects) return Array[];
+      if (key.value.startsWith(kTypeCatalogUnitPrefix) && link.isWasm) {
+        return Array[]
+      };
       _ = refresh.getArray(context, key);
       if (!FileSystem.exists(link.objectsDir)) {
         run(Array["mkdir", "-p", link.objectsDir], false)
@@ -2199,6 +2379,32 @@ private const kCompileWorkers: Int = 8;
 
 // Must match ReactiveEmit.kClassesUnitPrefix.
 const kClassesUnitPrefix: String = "<classes-";
+const kTypeCatalogStaticShardCount: Int = 32;
+const kTypeCatalogHashedShardCount: Int = 8;
+const kTypeCatalogUnitPrefix: String = "__type_catalog_";
+const kTypeCatalogHashedUnitPrefix: String = "__type_catalog_hashed_";
+const kTypeCatalogHashesUnitPrefix: String = "__type_catalog_hashes_";
+
+fun typeCatalogStaticShardOf(vtableSym: String): Int {
+  (T.fnv(vtableSym).and(0x7fffffff)) % kTypeCatalogStaticShardCount
+}
+
+fun typeCatalogHashedShardOf(vtableSym: String): Int {
+  (T.fnv(semanticShardKey(vtableSym)).and(0x7fffffff)) %
+    kTypeCatalogHashedShardCount
+}
+
+fun typeCatalogUnitName(shard: Int): String {
+  `${kTypeCatalogUnitPrefix}${shard}`
+}
+
+fun typeCatalogHashedUnitName(shard: Int): String {
+  `${kTypeCatalogHashedUnitPrefix}${shard}`
+}
+
+fun typeCatalogHashesUnitName(shard: Int): String {
+  `${kTypeCatalogHashesUnitPrefix}${shard}`
+}
 
 @gc
 fun assembleUnit(

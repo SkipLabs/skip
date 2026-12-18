@@ -2255,7 +2255,14 @@ private fun machoQuantizedSlot(
   ) {
     sec.size
   } else {
-    alignUp(max(sec.size, 1), max(16, slotSlack))
+    effSlack = if (sec.size >= 65536) {
+      max(slotSlack, 16384)
+    } else if (sec.size >= 4096) {
+      max(slotSlack, 4096)
+    } else {
+      max(16, slotSlack)
+    };
+    alignUp(max(sec.size, 1), effSlack)
   }
 }
 
@@ -5024,7 +5031,8 @@ class MachOLinker(
       n = data.size();
       if (off < 0 || off + n > img.size()) {
         linkError(
-          `Mach-O template patch [${off}..${off + n}) exceeds image size ${img.size()}`,
+          `Mach-O template patch [${off}..${off +
+            n}) exceeds image size ${img.size()}`,
         )
       };
       for (i in Range(0, n)) {
@@ -5039,7 +5047,8 @@ class MachOLinker(
         n = rawBytes.size();
         if (fileOff < 0 || fileOff + n > img.size()) {
           linkError(
-            `Mach-O section [${fileOff}..${fileOff + n}) exceeds image size ${img.size()}`,
+            `Mach-O section [${fileOff}..${fileOff +
+              n}) exceeds image size ${img.size()}`,
           )
         };
         for (i in Range(0, n)) {
@@ -5125,6 +5134,8 @@ class MachOLinker(
     prevSync = static::getDiskSync(context);
     canPatchInPlace = prevSync match {
     | Some(st) if (st.outPath == canonOut && FileSystem.exists(outPath)) ->
+      // Check `(size, mtime, ctime)` + content fingerprint before patching
+      // `outPath` in place.
       statMatches = FileSystem.stat(outPath) match {
       | Some(fs) ->
         fs.size == st.fileSize &&
