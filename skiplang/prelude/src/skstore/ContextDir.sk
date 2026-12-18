@@ -10,23 +10,42 @@ class ContextFile(version: Int, context: Context) extends File
 
 private class ContextDirParallelJob(
   items: Array<(Key, Context, Bool, mutable Context ~> void)>,
+  telemetryParentId: Int = 0,
+  telemetryTick: Int = 0,
+  telemetryDirHi: Int = 0,
+  telemetryDirLo: Int = 0,
 ) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
+    telemActive =
+      this.telemetryParentId != 0 ||
+      Telemetry.isEnabled() ||
+      Telemetry.logEnabled(Logger.Error());
+    if (telemActive) {
+      Telemetry.workerSetParent(
+        this.telemetryParentId,
+        this.telemetryTick,
+        this.telemetryDirHi,
+        this.telemetryDirLo,
+      )
+    };
     try {
       (k, childSnap, existed, fn) = this.items[index];
       prevSeq = childSnap.getMutationSeq();
       mchild = childSnap.mclone();
       fn(mchild);
       if (existed && mchild.getMutationSeq() == prevSeq) {
+        handle = if (telemActive) Telemetry.workerTake() else 0;
         ParallelOutcome(
           Some(ParallelRowResult(SortedMap[], SortedSet[])),
           None(),
+          handle,
         )
       } else {
         if (mchild.hasPendingUpdates()) {
           mchild.update()
         };
         committed = mchild.clone();
+        handle = if (telemActive) Telemetry.workerTake() else 0;
         ParallelOutcome(
           Some(
             ParallelRowResult(
@@ -35,10 +54,16 @@ private class ContextDirParallelJob(
             ),
           ),
           None(),
+          handle,
         )
       }
     } catch {
-    | exn -> ParallelOutcome(None(), Some(exn))
+    | exn ->
+      // Do not emit `Telemetry.crash` here: unrecovered exceptions propagate to
+      // the caller after merging worker logs (and `mchild.update()` already
+      // emits its own crash event if the failure occurred inside update).
+      handle = if (telemActive) Telemetry.workerTake() else 0;
+      ParallelOutcome(None(), Some(exn), handle)
     }
   }
 }
@@ -154,12 +179,31 @@ class ContextDir<K: Key>(handle: EHandle<K, ContextFile>) {
       };
       (kk, childSnap, existingOpt.isSome(), fn)
     });
+    telemActive = Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error());
+    (tParent, tTick, tHi, tLo) = if (telemActive) {
+      dBase = this.handle.dirName.id.base();
+      (
+        Telemetry.activeId(),
+        parentCtx.getTick().value,
+        dBase.hi.toInt(),
+        dBase.lo.toInt(),
+      )
+    } else {
+      (0, 0, 0, 0)
+    };
     outcomes = parallelMapRun(
-      ContextDirParallelJob(items),
+      ContextDirParallelJob(items, tParent, tTick, tHi, tLo),
       items.size(),
       workers,
       false,
     );
+    if (telemActive) {
+      for (outcome in outcomes) {
+        if (outcome.telemetryHandle != 0) {
+          Telemetry.workerMerge(outcome.telemetryHandle)
+        }
+      }
+    };
     // Pass 1: check every worker outcome before writing anything to `parentCtx`
     // so an exception in any worker leaves `parentCtx` completely unmodified.
     for (outcome in outcomes) {

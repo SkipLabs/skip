@@ -3303,6 +3303,23 @@ base class EagerDir protected {
     parentMaps: Array<Parent>,
     childRef: EagerDir,
   ): void {
+    _ = this.updateWithCounts(
+      context,
+      parentDirtyOpt,
+      contextDirtyReadersOpt,
+      parentMaps,
+      childRef,
+    )
+  }
+
+  fun updateWithCounts(
+    /* this is the parent */
+    context: mutable Context,
+    parentDirtyOpt: ?KeySet,
+    contextDirtyReadersOpt: ?SortedMap<DirName, KeySet>,
+    parentMaps: Array<Parent>,
+    childRef: EagerDir,
+  ): (Int, Int) {
     parent = this;
     parentName = parent.dirName;
     childName = childRef.dirName;
@@ -3351,7 +3368,7 @@ base class EagerDir protected {
       for (coDir in childRef.coDirs) {
         context.markPendingDir(coDir)
       };
-      return void
+      return (0, 0)
     };
 
     runRows = (
@@ -3361,6 +3378,7 @@ base class EagerDir protected {
       initialChild: EagerDir,
     ) ~> {
       child = initialChild;
+      changedRows = 0;
       for (key in rowIter) {
         arrow = TArrowKey::create{parentName, childName, key};
         ctx.enter(arrow, timeStack);
@@ -3540,9 +3558,10 @@ base class EagerDir protected {
           (ctx.isOverlayPathModified(path) ||
             reads.any(p -> ctx.isOverlayPathModified(p)));
         writeSuspended = false;
+        rowChanged = false;
         try {
           for (k => values in writes) {
-            !child = child.writeEntry(
+            (!child, didChange) = child.writeEntryWithChanged(
               ctx,
               path,
               path,
@@ -3551,12 +3570,13 @@ base class EagerDir protected {
               false,
               overlayReadsModified,
             );
+            if (didChange) !rowChanged = true
           };
 
           // Let's remove the keys that no longer exist.
           for (k in oldInfo.getKeys()) {
             if (!writes.containsKey(k)) {
-              !child = child.writeEntry(
+              (!child, didChange) = child.writeEntryWithChanged(
                 ctx,
                 path,
                 path,
@@ -3565,6 +3585,7 @@ base class EagerDir protected {
                 false,
                 overlayReadsModified,
               );
+              if (didChange) !rowChanged = true
             };
           }
         } catch {
@@ -3575,6 +3596,7 @@ base class EagerDir protected {
           ctx.leaveUnwind(arrow);
           throw exn
         };
+        if (rowChanged) !changedRows = changedRows + 1;
 
         if (!writeSuspended) {
           // We need to remember what keys we produced for the next
@@ -3598,8 +3620,9 @@ base class EagerDir protected {
         };
         ctx.leave(arrow)
       };
-      child
+      (child, changedRows)
     };
+    totalChanged = 0;
     if (!childRef.coDirs.isEmpty()) {
       invariant(
         parentMaps.size() == 1,
@@ -3665,6 +3688,7 @@ base class EagerDir protected {
         };
         context.replaceDeps(arrow, oldInfo0.getReads(), reads);
 
+        rowChangedRef = mutable Ref(false);
         !dirs = Array::fillBy(dirs.size(), i -> {
           dir = if (i == 0) primary else dirs[i];
           oldInfo = if (i == 0) oldInfo0 else dir.getOld(path);
@@ -3674,7 +3698,7 @@ base class EagerDir protected {
             (context.isOverlayPathModified(path) ||
               reads.any(p -> context.isOverlayPathModified(p)));
           for (k => values in writes) {
-            !dir = dir.writeEntry(
+            (!dir, didChange) = dir.writeEntryWithChanged(
               context,
               path,
               path,
@@ -3682,11 +3706,12 @@ base class EagerDir protected {
               values,
               false,
               overlayReadsModified,
-            )
+            );
+            if (didChange) rowChangedRef.!value = true
           };
           for (k in oldInfo.getKeys()) {
             if (!writes.containsKey(k)) {
-              !dir = dir.writeEntry(
+              (!dir, didChange) = dir.writeEntryWithChanged(
                 context,
                 path,
                 path,
@@ -3694,7 +3719,8 @@ base class EagerDir protected {
                 Array[],
                 false,
                 overlayReadsModified,
-              )
+              );
+              if (didChange) rowChangedRef.!value = true
             }
           };
           minfo = if (i == 0) {
@@ -3718,6 +3744,7 @@ base class EagerDir protected {
           !dir.old[path] = minfo;
           dir
         });
+        if (rowChangedRef.value) !totalChanged = totalChanged + 1;
         context.leave(arrow)
       };
       !childRef = dirs[0];
@@ -3726,7 +3753,12 @@ base class EagerDir protected {
       };
     } else if (!parentMaps.any(p -> p.mapper is ParallelMapper _)) {
       // Ordinary maps retain their original single-iterator serial loop.
-      !childRef = runRows(context, dirty.iterator(), parentMaps, childRef);
+      (!childRef, !totalChanged) = runRows(
+        context,
+        dirty.iterator(),
+        parentMaps,
+        childRef,
+      );
     } else {
       weightedParallelCount = 0;
       for (p in parentMaps) {
@@ -3813,12 +3845,13 @@ base class EagerDir protected {
             | _ -> p
             }
           );
-          !childRef = runRows(
+          (!childRef, batchChanged) = runRows(
             context,
             replayKeys.iterator(),
             serialMaps,
             childCopy,
           );
+          !totalChanged = totalChanged + batchChanged;
           continue
         };
         evaluateBatch = (context: mutable Context) ~> {
@@ -3854,11 +3887,12 @@ base class EagerDir protected {
           | _ -> false
           }
         );
-        !childRef = if (retain) {
+        (!childRef, batchChanged) = if (retain) {
           evaluateBatch(context)
         } else {
           withRegion(context, (_, context) ~> evaluateBatch(context))
         };
+        !totalChanged = totalChanged + batchChanged
       };
     };
 
@@ -3871,7 +3905,8 @@ base class EagerDir protected {
         | Some(f) -> f(context, dirty)
         }
       }
-    }
+    };
+    (dirty.size(), totalChanged)
   }
 
   private static fun keyInRanges(
