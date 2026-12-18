@@ -181,6 +181,27 @@ mutable class Meta(
   }
 }
 
+// Source position for a disassembled function (1-based line and column).
+class DisasmLocation{file: String, line: Int, column: Int} uses Equality
+
+// Disassembly metadata attached to a function chunk, rendered into module-level
+// `!skip.disasm` named LLVM metadata instead of IR comments.
+class DisasmEntry{
+  id: String,
+  symbol: String,
+  location: ?DisasmLocation = None(),
+} uses Equality {
+  fun toMetadata(): String {
+    this.location match {
+    | Some(DisasmLocation{file, line, column}) ->
+      `!{!${quote(this.id)}, !${quote(this.symbol)}, !${quote(
+        file,
+      )}, i32 ${line}, i32 ${column}}`
+    | None() -> `!{!${quote(this.id)}, !${quote(this.symbol)}}`
+    }
+  }
+}
+
 // Runtime type catalog entry attached to each concrete class chunk,
 // assembled into @SKIP_type_catalog_{entries,count} in the support unit.
 class TypeCatalogEntry(
@@ -234,6 +255,8 @@ class Chunk(
   // Generic ancestor names of class chunks with virtualImpls (scopes virtual
   // dispatch hash edges to subclasses of the static receiver type).
   classAncestors: Array<String> = Array[],
+  // Disassembly metadata for `--disasm-*` functions (`!skip.disasm`).
+  disasm: ?DisasmEntry = None(),
 )
 
 class ChunkFile(value: Chunk) extends SKStore.File

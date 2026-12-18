@@ -683,7 +683,7 @@ class methods; on a top-level function it does nothing.
 
 **`@disasm`** marks a function for disassembly. It does nothing unless the
 compiler is invoked with `--disasm-annotated`, in which case the function is
-force-compiled and emitted with machine-readable markers.
+force-compiled and recorded in `!skip.disasm` named LLVM metadata.
 
 ### Not annotations
 

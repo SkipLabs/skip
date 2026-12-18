@@ -693,6 +693,7 @@ mutable class FunEmitter(
   mutable ptrSize: Int = 8,
   mutable isWasm: Bool = false,
   mutable disasm: Bool = false,
+  mutable disasmEntry: ?T.DisasmEntry = None(),
   mutable hasGCFrame: Bool = false,
   mutable hasSavedGCFrame: Bool = false,
   mutable hasGCRegion: Bool = false,
@@ -5704,17 +5705,26 @@ mutable class FunEmitter(
       (if (this.effect.returns) "" else "noreturn ") +
       (if (this.effect.throws) "" else "nounwind ");
     if (this.disasm) {
-      if (f.pos.file != FileRange.builtin.file) {
+      location = if (f.pos.file != FileRange.builtin.file) {
         if (!this.debugInfo) this.readPositions();
         start = this.positions.resolve(f.pos).start;
-        this.out.w(
-          `;;; @disasm_function: (${T.quote(f.id.toString())}, ${T.quote(
-            f.pos.file.path,
-          )}, ${start.line() + 1}, ${start.column() + 1})\n`,
+        Some(
+          T.DisasmLocation{
+            file => f.pos.file.path,
+            line => start.line() + 1,
+            column => start.column() + 1,
+          },
         )
       } else {
-        this.out.w(`;;; @disasm_function: (${T.quote(f.id.toString())})\n`)
-      }
+        None()
+      };
+      this.!disasmEntry = Some(
+        T.DisasmEntry{
+          id => f.id.toString(),
+          symbol => this.sig.symbol,
+          location,
+        },
+      )
     };
     personality = if (this.isWasm) {
       "@__gxx_wasm_personality_v0"
@@ -5989,9 +5999,6 @@ mutable class FunEmitter(
       }
     };
     this.out.w("}\n");
-    if (this.disasm) {
-      this.out.w(`;;; @disasm_symbol: ${T.quote(this.sig.symbol)}\n`)
-    };
     this.out.w("\n");
     this.joinHeader(header);
     // A const initializer gets its storage and its lazy init function.
@@ -6085,6 +6092,8 @@ mutable class FunEmitter(
       this.refOrder.toArray(),
       this.virtualCallSlots.toArray(),
       Array[],
+      Array[],
+      this.disasmEntry,
     )
   }
 }
