@@ -2281,56 +2281,81 @@ base class EagerDir protected {
         };
         weighted.values().map(x -> x.i2)
       };
-      loop {
-        batch = mutable Vector<Key>[];
-        for (_ in Range(0, 256)) {
-          orderedSelected.next() match {
-          | None() -> break void
-          | Some(key) -> batch.push(key)
-          }
-        };
-        if (batch.isEmpty()) break void;
-        batchKeys = batch.toArray();
-        evaluateBatch = (context: mutable Context) ~> {
-          prepared = parallel.prepare(
-            context,
-            parent,
-            batchKeys,
-            childName,
-            timeStack,
-            useWeightSort,
-          );
-          replayKeys = if (useWeightSort && batchKeys.size() > 1) {
-            sorted = Vector::mcreateFromItems(batchKeys);
-            sorted.sort();
-            sorted.toArray()
-          } else {
-            batchKeys
+      telemInit =
+        (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) &&
+        Telemetry.activeId() == 0;
+      prevTelemTick = if (telemInit) Telemetry.activeTick() else 0;
+      initSpanId = if (telemInit) {
+        Telemetry.setTick(context.getTick().value);
+        if (Telemetry.isEnabled()) {
+          cBase = childName.id.base();
+          Telemetry.start("dir_init", cBase.hi.toInt(), cBase.lo.toInt(), 0)
+        } else {
+          0
+        }
+      } else {
+        0
+      };
+      try {
+        loop {
+          batch = mutable Vector<Key>[];
+          for (_ in Range(0, 256)) {
+            orderedSelected.next() match {
+            | None() -> break void
+            | Some(key) -> batch.push(key)
+            }
           };
-          rows = mutable Vector[];
-          infos = mutable Vector[];
-          for (key in replayKeys) {
-            static::mapRow(
+          if (batch.isEmpty()) break void;
+          batchKeys = batch.toArray();
+          evaluateBatch = (context: mutable Context) ~> {
+            prepared = parallel.prepare(
               context,
-              rows,
-              infos,
-              parent.dirName,
+              parent,
+              batchKeys,
               childName,
               timeStack,
-              key,
-              parent.getIterForUpdate(context, key),
-              prepared,
+              useWeightSort,
             );
+            replayKeys = if (useWeightSort && batchKeys.size() > 1) {
+              sorted = Vector::mcreateFromItems(batchKeys);
+              sorted.sort();
+              sorted.toArray()
+            } else {
+              batchKeys
+            };
+            rows = mutable Vector[];
+            infos = mutable Vector[];
+            for (key in replayKeys) {
+              static::mapRow(
+                context,
+                rows,
+                infos,
+                parent.dirName,
+                childName,
+                timeStack,
+                key,
+                parent.getIterForUpdate(context, key),
+                prepared,
+              );
+            };
+            (rows, infos)
           };
-          (rows, infos)
+          (rows, infos) = if (parallel.retainWorkerArenas) {
+            evaluateBatch(context)
+          } else {
+            withRegion(context, (_, context) ~> evaluateBatch(context))
+          };
+          acc.extend(rows);
+          oldVec.extend(infos);
+        }
+      } finally {
+        if (initSpanId != 0) {
+          Telemetry.end(initSpanId, 0)
         };
-        (rows, infos) = if (parallel.retainWorkerArenas) {
-          evaluateBatch(context)
-        } else {
-          withRegion(context, (_, context) ~> evaluateBatch(context))
-        };
-        acc.extend(rows);
-        oldVec.extend(infos);
+        if (telemInit) {
+          Telemetry.setTick(prevTelemTick);
+          Telemetry.flush()
+        }
       };
       return void
     | _ -> void

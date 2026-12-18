@@ -574,4 +574,60 @@ fun testTelemetryMidRowDynamicEnableInParallelMap(): void {
   }
 }
 
+@test
+fun testTelemetryInitialParallelMapOutsideUpdateWithBoundary(): void {
+  try {
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+    Telemetry.setTick(0);
+    ctx = SKStore.Context::mcreate{};
+    pIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_init_par_in/"),
+      Array::fillBy(4, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = pIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_init_par_out/"),
+      (_r, writer, key, values) ~> {
+        Telemetry.info(() -> `init_par=${key.value}`);
+        for (v in values) writer.set(key, v)
+      },
+      None(),
+      2,
+    );
+    T.expectEq(Telemetry.activeId(), 0);
+    T.expectEq(Telemetry.activeTick(), 0);
+    lines = parseNonEmptyLines(Telemetry.drain());
+    idxStart = findLineIndex(lines, "\"kind\":\"dir_init\"");
+    T.expectTrue(idxStart >= 0, "missing dir_init start span");
+    T.expectEq(countLinesMatching(lines, "\"e\":\"start\""), 1);
+    T.expectEq(countLinesMatching(lines, "\"e\":\"end\""), 1);
+    prev = idxStart;
+    for (i in Range(0, 4)) {
+      idx = findLineIndex(lines, `"msg":"init_par=${i}"`);
+      T.expectTrue(idx > prev, `init_par=${i} missing or out of order`);
+      T.expectFalse(
+        lines[idx].contains("\"id\":0,"),
+        `init_par=${i} must inherit non-zero parent span id: ${lines[idx]}`,
+      );
+      T.expectFalse(
+        lines[idx].contains("\"tick\":0,"),
+        `init_par=${i} must carry non-zero context tick: ${lines[idx]}`,
+      );
+      !prev = idx
+    }
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
 module end;
