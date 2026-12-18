@@ -645,6 +645,7 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
 
 const MAX_JSON_DEPTH = 256;
 const MAX_JSON_NODES = 1_000_000;
+const MAX_ASYNC_CONCURRENCY = 64;
 
 function cloneJsonValue(
   value: unknown,
@@ -2690,32 +2691,48 @@ export class ToBinding {
         this.activeCancellations.add(cancelEntry);
       }
     });
-    const callPromises = resolved.map(async ({ callId, input, fn }) => {
-      const value: unknown = await this.invokeAsyncCompute(serviceId, () =>
-        fn.compute(input),
-      );
-      if (value === undefined) {
-        throw new SkipError(
-          "AsyncFunction.compute() returned undefined; return a JSON value (e.g. null) instead.",
-        );
-      }
-      const cloned = cloneJsonValue(value);
-      return { callId, value: cloned };
-    });
-    // Attach no-op rejection handlers so any sibling rejecting after fail-fast
-    // or cancellation does not trigger an unhandledRejection event.
-    for (const p of callPromises) {
-      p.catch(() => {});
+    const results: { callId: string; value: Json | null }[] = new Array<{
+      callId: string;
+      value: Json | null;
+    }>(resolved.length);
+    const poolState = { nextIdx: 0, stopped: false };
+    const workerCount = Math.min(MAX_ASYNC_CONCURRENCY, resolved.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      const worker = (async () => {
+        while (!poolState.stopped && poolState.nextIdx < resolved.length) {
+          const idx = poolState.nextIdx++;
+          const { callId, input, fn } = resolved[idx]!;
+          try {
+            const value: unknown = await this.invokeAsyncCompute(
+              serviceId,
+              () => fn.compute(input),
+            );
+            if (value === undefined) {
+              throw new SkipError(
+                "AsyncFunction.compute() returned undefined; return a JSON value (e.g. null) instead.",
+              );
+            }
+            const cloned = cloneJsonValue(value);
+            results[idx] = { callId, value: cloned };
+          } catch (err: unknown) {
+            poolState.stopped = true;
+            throw err;
+          }
+        }
+      })();
+      // Attach no-op rejection handler so any sibling worker rejecting after
+      // fail-fast or cancellation does not trigger an unhandledRejection event.
+      worker.catch(() => {});
+      workers.push(worker);
     }
     try {
-      const results = await Promise.race([
-        Promise.all(callPromises),
-        cancelPromise,
-      ]);
+      await Promise.race([Promise.all(workers), cancelPromise]);
       for (const { callId, value } of results) {
         state.results.set(callId, { ok: value });
       }
     } finally {
+      poolState.stopped = true;
       if (cancelToken !== undefined) {
         cancelToken.detachReject();
       } else if (cancelEntry !== undefined) {

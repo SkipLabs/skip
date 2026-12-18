@@ -1212,5 +1212,69 @@ describe("ToBinding", () => {
         await tx.abort();
       }
     });
+
+    it("caps runPendingCalls concurrency and stops dequeuing on fail-fast rejection", async () => {
+      const { toBinding } = makeBinding({});
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let completed = 0;
+      const fn: AsyncFunction<Json, Json | null> = {
+        async compute(input: Json) {
+          inFlight++;
+          if (inFlight > peakInFlight) peakInFlight = inFlight;
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+          inFlight--;
+          completed++;
+          return (input as number) * 2;
+        },
+      };
+
+      const total = 200;
+      const pending = Array.from({ length: total }, (_, i) => ({
+        callId: `c-${i}`,
+        function: 1,
+        input: i as Json,
+      }));
+      const state = {
+        results: new Map<string, { ok: Json | null }>(),
+        functions: new Map<number, AsyncFunction<Json, Json | null>>([[1, fn]]),
+      };
+
+      await toBinding.runPendingCalls(pending, state, null);
+      expect(completed).toEqual(total);
+      expect(peakInFlight).toBeGreaterThan(1);
+      expect(peakInFlight).toBeLessThanOrEqual(64);
+      expect(state.results.size).toEqual(total);
+      expect(state.results.get("c-199")).toEqual({ ok: 398 });
+
+      // Fail-fast rejection stops queued calls beyond the first batch from starting.
+      let startedAfterFail = 0;
+      const failingFn: AsyncFunction<Json, Json | null> = {
+        async compute(input: Json) {
+          startedAfterFail++;
+          const idx = input as number;
+          if (idx === 0) {
+            throw new Error("boom-0");
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+          return idx;
+        },
+      };
+      const state2 = {
+        results: new Map<string, { ok: Json | null }>(),
+        functions: new Map<number, AsyncFunction<Json, Json | null>>([
+          [1, failingFn],
+        ]),
+      };
+      let err: unknown = null;
+      try {
+        await toBinding.runPendingCalls(pending, state2, null);
+      } catch (e: unknown) {
+        err = e;
+      }
+      expect(err).toBeA(Error);
+      expect((err as Error).message).toEqual("boom-0");
+      expect(startedAfterFail).toBeLessThanOrEqual(64);
+    });
   });
 });
