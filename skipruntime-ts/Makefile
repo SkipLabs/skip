@@ -8,7 +8,8 @@ export SKARGO_JOBS
 # build --help` so older toolchains without --one-shot degrade gracefully.
 SKARGO_ONE_SHOT?=
 skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
-NPM_WORKSPACES=$(shell jq --raw-output "[.workspaces[] | select((startswith(\"sql\") or contains(\"examples\")) | not)] | map(\"-w \" + .) | .[]" ../package.json)
+NPM_WORKSPACE_DIRS=$(shell jq --raw-output "[.workspaces[] | select((startswith(\"sql\") or contains(\"examples\")) | not)] | .[]" ../package.json)
+NPM_WORKSPACES=$(patsubst %,-w %,$(NPM_WORKSPACE_DIRS))
 # Use install-all when test-all or install-all is requested so `build` reuses
 # install-all instead of running a redundant `npm install $(NPM_WORKSPACES)`.
 INSTALL_TARGET?=$(if $(filter test-all install-all,$(MAKECMDGOALS)),install-all,install)
@@ -101,7 +102,7 @@ check-tscert: install-all-no-native
 .PHONY: build
 build:
 	$(MAKE) --no-print-directory $(PARALLEL_J2) $(INSTALL_TARGET) libskipruntime-wasm
-	SKIP_NATIVE_BUILDS_IF_PRESENT=1 ../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"
+	SKIP_NATIVE_BUILDS_IF_PRESENT=1 ../bin/build_ts_workspaces.py $(NPM_WORKSPACE_DIRS)
 
 bunrun-%: build
 	bun run examples/$*.ts
