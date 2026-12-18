@@ -1551,8 +1551,8 @@ export function initAsyncTests(
         ["k\u0000alpha", ["1"]],
         ["k\u0000beta", ["2"]],
       ]);
-      const r1 = await service.getArray("res", {}, "k\u0000alpha");
-      const r2 = await service.getArray("res", {}, "k\u0000beta");
+      const r1 = await service.getArray("res", "k\u0000alpha");
+      const r2 = await service.getArray("res", "k\u0000beta");
       expect(r1).toEqual([
         "p\u0000one:7:k\u0000alpha|p\u0000two:7:k\u0000alpha",
       ]);
