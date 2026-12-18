@@ -113,20 +113,31 @@ fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
 }
 
 fun parseTaggedIntExplicitBits(annotations: SSet, pos: FileRange): ?Int {
-  taggedIntAnnotationParam(annotations, pos) match {
-  | None()
-  | Some("") ->
-    None()
-  | Some(raw) ->
-    validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
-    parsed = if (validDigits) raw.toIntOption() else None();
-    parsed match {
-    | Some(n) if (n > 0) -> Some(n)
-    | _ ->
-      SkipError.error(
-        pos,
-        `@tagged_int bit width '${raw}' must be a positive integer`,
-      )
+  open = "@tagged_int(\"";
+  matches = mutable Vector<String>[];
+  for (annotation in annotations) {
+    if (annotation == "@tagged_int" || annotation.startsWith(open)) {
+      matches.push(annotation)
     }
+  };
+  if (matches.isEmpty()) return None();
+  if (matches.size() > 1) {
+    SkipError.error(pos, "Annotation @tagged_int specified multiple times")
+  };
+  ann = matches[0];
+  if (ann == "@tagged_int") return None();
+  if (!ann.endsWith("\")")) {
+    SkipError.error(pos, "Annotation @tagged_int missing closing parenthesis")
+  };
+  raw = ann.stripPrefix(open).stripSuffix("\")");
+  validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
+  parsed = if (validDigits) raw.toIntOption() else None();
+  parsed match {
+  | Some(n) if (n > 0) -> Some(n)
+  | _ ->
+    SkipError.error(
+      pos,
+      `@tagged_int bit width '${raw}' must be a positive integer`,
+    )
   }
 }
