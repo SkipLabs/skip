@@ -8,11 +8,13 @@ import type {
   Context,
   EagerCollection,
   Entry,
+  ExternalService,
   LazyCollection,
   LazyCompute,
   Mapper,
   Resource,
   ServiceInstance,
+  Store,
   Values,
 } from "@skipruntime/core";
 import { InputDefinition, LoadStatus } from "@skipruntime/core";
@@ -1184,6 +1186,237 @@ export function initAsyncTests(
     } finally {
       releaseGate();
       await w1?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncPersistedConvergentMergeResolvesNewAsyncCalls", async () => {
+    asyncCallCounts.clear();
+    let releaseSave!: () => void;
+    let markSaveEntered!: () => void;
+    const saveEntered = new Promise<void>((resolve) => {
+      markSaveEntered = resolve;
+    });
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const saved = new Map<number, number[]>();
+    const gatedStore: Store<number, number> = {
+      load(): Promise<Entry<number, number>[]> {
+        return Promise.resolve(Array.from(saved.entries()));
+      },
+      async save(entries: Entry<number, number>[]): Promise<void> {
+        markSaveEntered();
+        await saveGate;
+        for (const [k, vs] of entries) {
+          if (vs.length === 0) saved.delete(k);
+          else saved.set(k, [...vs]);
+        }
+      },
+    };
+    class MapPersistedConvergent
+      implements Mapper<number, number, number, number>
+    {
+      constructor(private readonly other: EagerCollection<number, number>) {}
+
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        const v1 = values.getUnique();
+        const others = this.other.getArray(key);
+        const v2 = others.length > 0 ? others[0]! : 0;
+        return Array([key, ctx.asyncCall(DoubleAsync, v1 + v2)]);
+      }
+    }
+    let pushExt!: (
+      entries: Entry<number, number>[],
+      isInit: boolean,
+    ) => Promise<void>;
+    const extService: ExternalService = {
+      subscribe(_instance, _resource, _params, callbacks) {
+        pushExt = (entries, isInit) => callbacks.update(entries, isInit);
+        return Promise.resolve();
+      },
+      unsubscribe() {},
+      shutdown() {
+        return Promise.resolve();
+      },
+    };
+    const persistedService = {
+      inputs: {
+        input1: new InputDefinition<number, number>([], gatedStore),
+      },
+      externalServices: { ext: extService },
+      resources: { multi: MultiInputResource },
+      createGraph(
+        inputCollections: { input1: EagerCollection<number, number> },
+        ctx: Context,
+      ) {
+        const extCol = ctx.useExternalResource<number, number>({
+          service: "ext",
+          identifier: "side",
+        });
+        return {
+          input1: inputCollections.input1.map(MapPersistedConvergent, extCol),
+          input2: extCol,
+        };
+      },
+    };
+    const service = await initService(persistedService);
+    let w1: Promise<void> | undefined;
+    try {
+      // W1 applies on its fork (resolving DoubleAsync(10)) and then pauses in
+      // gatedStore.save(...) before merging into main.
+      w1 = service.update("input1", [[1, [10]]]);
+      await saveEntered;
+
+      // While W1 is awaiting store I/O (holding #txCommitMutex), an external
+      // CollectionWriter update advances main concurrently.
+      await pushExt([[1, [5]]], false);
+
+      // Let store.save() finish: merge() must run mergeAsync so the newly needed
+      // DoubleAsync(15) call during DefaultForkSynchronizer merge converges cleanly.
+      releaseSave();
+      await w1;
+
+      expect(await service.getArray("multi", 1)).toEqual([30]);
+      expect(saved.get(1)).toEqual([10]);
+      expect(asyncCallCounts.get("Double:15")).toEqual(1);
+    } finally {
+      releaseSave();
+      await w1?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncCloseCancelsInFlightInstantiateResource", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    class GatedResource implements Resource<Input_NN> {
+      instantiate(collections: Input_NN): EagerCollection<number, number> {
+        return collections.input.map(MapChainedGatedAsync);
+      }
+    }
+    const gatedResourceService = {
+      inputs: {
+        input: new InputDefinition<number, number>([[1, [0]]]),
+      },
+      resources: { gated: GatedResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input };
+      },
+    };
+    const reachedGate = createGate();
+    const service = await initService(gatedResourceService);
+    let closed = false;
+    let req: Promise<Entry<number, number>[]> | undefined;
+    try {
+      req = service.getAll("gated");
+      await waitForGate(
+        reachedGate,
+        req.then(() => undefined),
+      );
+      const settled = req.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      await service.close();
+      closed = true;
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /Service closed while async calls were pending/,
+        );
+      }
+    } finally {
+      releaseGate();
+      await req?.catch(() => {});
+      if (!closed) {
+        await service.close();
+      }
+    }
+  });
+
+  it("testAsyncTransactionAbortCancelsInFlightUpdate", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    const reachedGate = createGate();
+    const service = await initService(asyncConcurrentService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = service.startTransaction();
+      txUpdate = tx.update("input", [[1, [0]]]);
+      await waitForGate(reachedGate, txUpdate);
+      const settled = txUpdate.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      // Must not deadlock on tx.#opMutex while tx.update() is awaiting GatedAsync.
+      await tx.abort();
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /was aborted while async calls were pending/,
+        );
+      }
+      expect(tx.state).toEqual("aborted");
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncTransactionSnapshotsEntriesBeforeReplay", async () => {
+    asyncCallCounts.clear();
+    const reachedGate = createGate();
+    class MapValPlusGated implements Mapper<number, number, number, number> {
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        return Array([
+          key,
+          values.getUnique() + ctx.asyncCall(GatedAsync, key),
+        ]);
+      }
+    }
+    const snapService = {
+      inputs: { input: new InputDefinition<number, number>() },
+      resources: { asyncCall: AsyncCallResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input.map(MapValPlusGated) };
+      },
+    };
+    const service = await initService(snapService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = service.startTransaction();
+      const entries: Entry<number, number>[] = [[1, [10]]];
+      txUpdate = tx.update("input", entries);
+      await waitForGate(reachedGate, txUpdate);
+      // Mutate caller's entries array while tx.update() is parked on GatedAsync.
+      entries[0]![1][0] = 9999;
+      releaseGate();
+      await txUpdate;
+      // Read-your-own-writes and committed value must both reflect the snapshot (10 + (1 + 1) = 12).
+      expect(await tx.getArray("asyncCall", 1)).toEqual([12]);
+      const reachedCommitGate = createGate();
+      const commitPromise = tx.commit();
+      await waitForGate(reachedCommitGate, commitPromise);
+      releaseGate();
+      await commitPromise;
+      expect(await service.getArray("asyncCall", 1)).toEqual([12]);
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
       await service.close();
     }
   });

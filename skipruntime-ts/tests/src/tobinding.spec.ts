@@ -9,7 +9,9 @@ import {
   SubscriptionID,
   ToBinding,
   Watermark,
+  type AsyncFunction,
   type ChangeManager,
+  type Context,
   type ExternalService,
   type HandlerInfo,
   type JSONLazyCompute,
@@ -733,6 +735,354 @@ describe("ToBinding", () => {
       await wA;
       expect(stateA.results.get("call-A")).toEqual({ ok: "A-ok" });
       toBinding.markServiceClosed(svcA);
+    });
+  });
+
+  describe("Context.asyncCall handle cleanup", () => {
+    it("releases temporary AsyncFunction handles on ok, pending, and throwing paths", async () => {
+      const seenHandles: Handle<HandlerInfo<AsyncFunction<Json, Json>>>[] = [];
+      let mode: "ok" | "pending" | "throw" = "ok";
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_NonEmptyIterator__next: () => null,
+        SkipRuntime_Context__asyncCall: (fnHandle) => {
+          seenHandles.push(fnHandle);
+          // getInfo runs synchronously inside SkipRuntime_Context__asyncCall while
+          // the temporary handle is still registered.
+          const infoPtr =
+            toBinding.SkipRuntime_AsyncFunction__getInfo(fnHandle);
+          expect(
+            converter.importJSON(infoPtr as Pointer<Internal.CJSON>) !==
+              undefined,
+          ).toEqual(true);
+          if (mode === "throw") {
+            throw new Error("boom in asyncCall");
+          }
+          if (mode === "pending") {
+            return converter.exportJSON({ status: "pending" });
+          }
+          return converter.exportJSON({ status: "ok", value: 42 });
+        },
+      });
+
+      class SampleAsync implements AsyncFunction<number, number> {
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key * 2);
+        }
+      }
+
+      const mapper: JSONMapper = {
+        mapEntry: (_key, _values, ctx: Context) => {
+          const val = ctx.asyncCall(SampleAsync, 21);
+          return [[1, val]];
+        },
+      };
+      const mapperHandle = toBinding.register({
+        name: "TestMapper",
+        object: mapper,
+        params: [],
+      } as HandlerInfo<JSONMapper>);
+
+      for (const nextMode of ["ok", "pending", "throw"] as const) {
+        mode = nextMode;
+        const before = seenHandles.length;
+        try {
+          await toBinding.runAsync(() => {
+            toBinding.SkipRuntime_Mapper__mapEntry(
+              mapperHandle,
+              converter.exportJSON(1),
+              1 as unknown as Pointer<Internal.NonEmptyIterator>,
+            );
+            return converter.exportJSON([]);
+          });
+        } catch (err: unknown) {
+          expect(nextMode).toEqual("throw");
+          expect((err as Error).message).toMatchRegex(/boom in asyncCall/);
+        }
+        expect(seenHandles.length).toEqual(before + 1);
+        const h = seenHandles[seenHandles.length - 1]!;
+        expect(toBinding.handles.getOpt(h)).toEqual(null);
+      }
+      toBinding.deleteHandle(mapperHandle);
+    });
+  });
+
+  describe("multi-service isolation and reload post-merge safety", () => {
+    it("binds CollectionWriter to its owning ServiceDefinition serviceId instead of shared activeServiceId", async () => {
+      let writerUpdates = 0;
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_CollectionWriter__update: () => {
+          writerUpdates++;
+          return converter.exportJSON([]);
+        },
+      });
+      toBinding.markServiceOpen("svc-A");
+      toBinding.markServiceOpen("svc-B");
+
+      let capturedUpdate: (() => Promise<void>) | undefined;
+      const extA: ExternalService = {
+        subscribe(_instance, _resource, _params, callbacks) {
+          capturedUpdate = () => callbacks.update([[1, [10]]], true);
+          return Promise.resolve();
+        },
+        unsubscribe() {},
+        shutdown() {
+          return Promise.resolve();
+        },
+      };
+      const defA = new ServiceDefinition(makeService({ ext: extA }));
+      toBinding.registerServiceDefinitionId(defA, "svc-A");
+      const hA = toBinding.register(defA);
+
+      // Even though svc-B is the most recently opened activeServiceId and is now
+      // closed, subscribing defA must bind its CollectionWriter to svc-A.
+      toBinding.markServiceClosed("svc-B");
+      const subPromiseHdl = toBinding.SkipRuntime_ServiceDefinition__subscribe(
+        hA,
+        "ext",
+        "writer-A",
+        "inst-1",
+        "res",
+        converter.exportJSON({}),
+      );
+      await toBinding.deleteHandle(subPromiseHdl);
+      expect(capturedUpdate !== undefined).toEqual(true);
+      await capturedUpdate!();
+      expect(writerUpdates).toEqual(1);
+
+      toBinding.deleteHandle(hA);
+      toBinding.markServiceClosed("svc-A");
+    });
+
+    it("only suppresses SkipRuntime_deleteService for handles belonging to an in-flight initService", async () => {
+      let releaseAsync!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseAsync = resolve;
+      });
+      let initCalls = 0;
+      let initSvcHandle: Handle<ServiceDefinition> | null = null;
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_createService: (h) => {
+          initSvcHandle = h;
+          return 1 as unknown as Pointer<Internal.Service>;
+        },
+        SkipRuntime_initService: () => {
+          initCalls++;
+          if (initCalls === 1) {
+            toBinding.rememberAsyncFunction(
+              999 as Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+              {
+                compute: async () => {
+                  await gate;
+                  return 1;
+                },
+              },
+            );
+            return converter.exportJSON({
+              pendingCalls: [{ callId: "c1", function: 999, input: 1 }],
+            });
+          }
+          return converter.exportJSON([]);
+        },
+        SkipRuntime_closeService: () => toBinding.register(Promise.resolve()),
+      });
+
+      const otherHandle = toBinding.register(
+        new ServiceDefinition(makeService()),
+      );
+      const initPromise = toBinding.initService(makeService());
+      // Let initService park on the pending async call.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(initSvcHandle).not.toEqual(null);
+
+      // Unrelated service handle MUST still be deleted while initService is running.
+      toBinding.SkipRuntime_deleteService(otherHandle);
+      expect(toBinding.handles.getOpt(otherHandle)).toEqual(null);
+
+      // Initializing service handle is protected during initService.
+      toBinding.SkipRuntime_deleteService(initSvcHandle!);
+      expect(toBinding.handles.getOpt(initSvcHandle!)).not.toEqual(null);
+
+      releaseAsync();
+      const instance = await initPromise;
+      // Once initService finishes, the surviving handle can be deleted normally.
+      toBinding.SkipRuntime_deleteService(initSvcHandle!);
+      expect(toBinding.handles.getOpt(initSvcHandle!)).toEqual(null);
+      await instance.close();
+    });
+
+    it("does not delete the committed ServiceDefinition handle if service closes right as reload merges", async () => {
+      let reloadHandle: Handle<ServiceDefinition> | null = null;
+      const serviceId = "svc-reload-race";
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_createService: (h) => {
+          reloadHandle = h;
+          return 1 as unknown as Pointer<Internal.Service>;
+        },
+        SkipRuntime_Runtime__reload: () => converter.exportJSON([[], []]),
+        SkipRuntime_Runtime__merge: () => {
+          // Simulate concurrent close marking service closed right as merge commits.
+          toBinding.markServiceClosed(serviceId);
+          return converter.exportJSON([]);
+        },
+        SkipRuntime_Runtime__closeResourceStreams: () => 0 as Handle<Error>,
+      });
+      toBinding.markServiceOpen(serviceId);
+      const instance = new ServiceInstanceImpl(
+        toBinding,
+        null,
+        new ServiceDefinition(makeService()),
+        undefined,
+        serviceId,
+      );
+      const changes: ChangeManager = {
+        needInputReload: () => false,
+        needResourceReload: () => LoadStatus.Same,
+        needExternalServiceReload: () => false,
+        needMapperReload: () => false,
+        needReducerReload: () => false,
+        needLazyComputeReload: () => false,
+      };
+      await instance.reload(makeService(), changes);
+      expect(reloadHandle).not.toEqual(null);
+      // Committed handle must remain registered for SkipRuntime_ServiceDefinition__shutdown.
+      expect(toBinding.handles.getOpt(reloadHandle!)).not.toEqual(null);
+      toBinding.deleteHandle(reloadHandle!);
+    });
+  });
+
+  describe("Context.asyncCall parameter validation", () => {
+    it("rejects reactive collections, non-JSON values, cycles, symbol keys, and non-enumerable properties", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_NonEmptyIterator__next: () => null,
+        SkipRuntime_Context__asyncCall: () =>
+          converter.exportJSON({ status: "ok", value: 1 }),
+      });
+
+      class ParamAsync implements AsyncFunction<number, number> {
+        constructor(readonly _param: unknown) {}
+
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key);
+        }
+      }
+
+      const eagerCol = new EagerCollectionImpl("col-1", toBinding);
+      const cyclic: Record<string, unknown> = {};
+      cyclic["self"] = cyclic;
+      Object.freeze(cyclic);
+      const sym = Symbol("hidden");
+      const withSym = Object.freeze({ [sym]: 1 });
+      const withHidden: Record<string, unknown> = {};
+      Object.defineProperty(withHidden, "secret", {
+        value: 1,
+        enumerable: false,
+      });
+      Object.freeze(withHidden);
+
+      const invalidCases: { label: string; param: unknown; match: RegExp }[] = [
+        {
+          label: "EagerCollection",
+          param: eagerCol,
+          match: /reactive collections/,
+        },
+        {
+          label: "nested EagerCollection",
+          param: Object.freeze({ col: eagerCol }),
+          match: /reactive collections/,
+        },
+        {
+          label: "bigint",
+          param: 42n,
+          match: /JSON-serializable/,
+        },
+        {
+          label: "symbol",
+          param: sym,
+          match: /JSON-serializable/,
+        },
+        {
+          label: "NaN",
+          param: Number.NaN,
+          match: /non-finite number/,
+        },
+        {
+          label: "cyclic frozen object",
+          param: cyclic,
+          match: /cycles/,
+        },
+        {
+          label: "symbol-keyed frozen object",
+          param: withSym,
+          match: /symbol-keyed/,
+        },
+        {
+          label: "non-enumerable frozen object",
+          param: withHidden,
+          match: /non-enumerable/,
+        },
+      ];
+
+      for (const tc of invalidCases) {
+        const mapper: JSONMapper = {
+          mapEntry: (_key, _values, ctx: Context) => {
+            ctx.asyncCall(ParamAsync, 1, tc.param as never);
+            return [];
+          },
+        };
+        const mapperHandle = toBinding.register({
+          name: "ValidateParamMapper",
+          object: mapper,
+          params: [],
+        } as HandlerInfo<JSONMapper>);
+        try {
+          let caught: unknown = null;
+          try {
+            await toBinding.runAsync(() => {
+              toBinding.SkipRuntime_Mapper__mapEntry(
+                mapperHandle,
+                converter.exportJSON(1),
+                1 as unknown as Pointer<Internal.NonEmptyIterator>,
+              );
+              return converter.exportJSON([]);
+            });
+          } catch (err: unknown) {
+            caught = err;
+          }
+          expect(caught).toBeA(Error);
+          expect((caught as Error).message).toMatchRegex(tc.match);
+        } finally {
+          toBinding.deleteHandle(mapperHandle);
+        }
+      }
+
+      // Valid deeply-frozen JSON parameter still succeeds.
+      const validParam = Object.freeze({
+        tag: "ok",
+        nums: Object.freeze([1, 2]),
+      });
+      const okMapper: JSONMapper = {
+        mapEntry: (_key, _values, ctx: Context) => [
+          [1, ctx.asyncCall(ParamAsync, 1, validParam as never)],
+        ],
+      };
+      const okHandle = toBinding.register({
+        name: "ValidParamMapper",
+        object: okMapper,
+        params: [],
+      } as HandlerInfo<JSONMapper>);
+      try {
+        await toBinding.runAsync(() => {
+          toBinding.SkipRuntime_Mapper__mapEntry(
+            okHandle,
+            converter.exportJSON(1),
+            1 as unknown as Pointer<Internal.NonEmptyIterator>,
+          );
+          return converter.exportJSON([]);
+        });
+      } finally {
+        toBinding.deleteHandle(okHandle);
+      }
     });
   });
 });
