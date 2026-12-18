@@ -1786,4 +1786,149 @@ fun testSkapiLiveReactiveSseDeliveryBackpressureAndCancellation(): void {
   }
 }
 
+@test
+fun testSkapiEmbeddedCAbiHandleRegistryAndErrorMarshaling(): void {
+  svc = buildDemoService();
+  svcAlias = `abi_demo_${Time.time_ns()}`;
+  Skapi.registerEmbeddedService(svc, Some(svcAlias));
+  try {
+    // 1. Service appears in skapi_list_services.
+    listEnv = JSON.decode(Skapi.abiListServices()).expectObject();
+    T.expectTrue(listEnv["ok"].expectBool());
+    T.expectTrue(
+      listEnv["result"].expectArray().value.any(v ->
+        v.expectString() == svcAlias
+      ),
+    );
+
+    // 2. Opening unknown service or reserved/whitespace slot returns structured errors.
+    badSvc = JSON.decode(Skapi.abiOpen("no_such_svc", "", "")).expectObject();
+    T.expectFalse(badSvc["ok"].expectBool());
+    T.expectEq(badSvc["error"].expectObject()["status"].expectInt(), 404);
+
+    badSlot = JSON.decode(Skapi.abiOpen(svcAlias, "", "   ")).expectObject();
+    T.expectFalse(badSlot["ok"].expectBool());
+    T.expectEq(badSlot["error"].expectObject()["status"].expectInt(), 400);
+
+    reservedSlot = JSON.decode(
+      Skapi.abiOpen(svcAlias, "", "__skapi_embedded_registry__"),
+    ).expectObject();
+    T.expectFalse(reservedSlot["ok"].expectBool());
+    T.expectEq(reservedSlot["error"].expectObject()["status"].expectInt(), 400);
+
+    // 3. Open an owned in-memory handle, run mutations/queries across localGC(),
+    //    check HTTP dispatch + OpenAPI + sanitized 500 error marshaling.
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    T.expectTrue(hid.toInt() > 0);
+
+    mEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "setItem", `{"key":"k1","value":21}`),
+    ).expectObject();
+    T.expectTrue(mEnv["ok"].expectBool());
+    T.expectEq(mEnv["result"].expectObject()["stored"].expectInt(), 21);
+
+    // Force local GC to verify persistent-heap rooting survives across calls.
+    localGC();
+
+    qEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"k1"}`),
+    ).expectObject();
+    T.expectTrue(qEnv["ok"].expectBool());
+    T.expectEq(qEnv["result"].expectObject()["doubled"].expectInt(), 42);
+
+    // Structured error marshaling: 404 preserved, 500 internal error sanitized.
+    nfEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"missing"}`),
+    ).expectObject();
+    T.expectFalse(nfEnv["ok"].expectBool());
+    T.expectEq(nfEnv["error"].expectObject()["status"].expectInt(), 404);
+
+    boomEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "boomQuery", "{}"),
+    ).expectObject();
+    T.expectFalse(boomEnv["ok"].expectBool());
+    T.expectEq(boomEnv["error"].expectObject()["status"].expectInt(), 500);
+    T.expectFalse(
+      boomEnv["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("secret:/internal/path/boom"),
+    );
+
+    // HTTP dispatch and OpenAPI over C-ABI.
+    httpEnv = JSON.decode(
+      Skapi.abiDispatchHttp(hid, "GET", "/stream/watchItems", ""),
+    ).expectObject();
+    T.expectTrue(httpEnv["ok"].expectBool());
+    httpRes = httpEnv["result"].expectObject();
+    T.expectEq(httpRes["status"].expectInt(), 200);
+    T.expectEq(httpRes["contentType"].expectString(), "text/event-stream");
+    T.expectEq(
+      httpRes["headers"].expectObject()["Cache-Control"].expectString(),
+      "no-cache",
+    );
+    T.expectTrue(httpRes["body"].expectString().contains(`"doubled": 42`));
+
+    oaEnv = JSON.decode(Skapi.abiOpenApiJson(hid)).expectObject();
+    T.expectTrue(oaEnv["ok"].expectBool());
+    T.expectEq(
+      oaEnv["result"].expectObject()["openapi"].expectString(),
+      "3.1.0",
+    );
+
+    // 4. Close handle, verify double-close and use-after-close return 404 cleanly.
+    closeEnv = JSON.decode(Skapi.abiClose(hid)).expectObject();
+    T.expectTrue(closeEnv["ok"].expectBool());
+    T.expectTrue(closeEnv["result"].expectObject()["closed"].expectBool());
+
+    closeAgain = JSON.decode(Skapi.abiClose(hid)).expectObject();
+    T.expectFalse(closeAgain["ok"].expectBool());
+    T.expectEq(closeAgain["error"].expectObject()["status"].expectInt(), 404);
+
+    afterClose = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"k1"}`),
+    ).expectObject();
+    T.expectFalse(afterClose["ok"].expectBool());
+    T.expectEq(afterClose["error"].expectObject()["status"].expectInt(), 404);
+
+    // 5. Explicit named slot survives close/reopen across separate handles.
+    sharedSlot = `abi_shared_${Time.time_ns()}`;
+    try {
+      h1 = UInt32::truncate(
+        JSON.decode(Skapi.abiOpen(svcAlias, "", sharedSlot))
+          .expectObject()
+          ["result"].expectObject()
+          ["handle"].expectInt(),
+      );
+      _ = JSON.decode(
+        Skapi.abiCallJson(h1, "setItem", `{"key":"shared","value":9}`),
+      ).expectObject();
+      _ = Skapi.abiClose(h1);
+
+      h2 = UInt32::truncate(
+        JSON.decode(Skapi.abiOpen(svcAlias, "", sharedSlot))
+          .expectObject()
+          ["result"].expectObject()
+          ["handle"].expectInt(),
+      );
+      q2 = JSON.decode(
+        Skapi.abiCallJson(h2, "getItem", `{"key":"shared"}`),
+      ).expectObject();
+      T.expectTrue(q2["ok"].expectBool());
+      T.expectEq(q2["result"].expectObject()["doubled"].expectInt(), 18);
+      _ = Skapi.abiClose(h2)
+    } finally {
+      SKStore.removeNamedContext(sharedSlot)
+    }
+  } finally {
+    unreg = JSON.decode(Skapi.abiUnregisterService(svcAlias)).expectObject();
+    T.expectTrue(unreg["ok"].expectBool());
+    T.expectTrue(unreg["result"].expectObject()["removed"].expectBool())
+  }
+}
+
 module end;

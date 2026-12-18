@@ -1781,6 +1781,30 @@ class ReactiveService<Handles: frozen>(
   }
 }
 
+mutable base class AnyServiceRuntime {
+  readonly fun serviceName(): String;
+  readonly fun serviceVersion(): String;
+  readonly fun openApiJson(): String;
+  mutable fun callJson(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<String, ServiceError>;
+  mutable fun dispatchHttpMulti(
+    method: String,
+    path: String,
+    queryParams: Map<String, Array<String>> = Map[],
+    bodyJson: String = "",
+  ): HttpResponse;
+  mutable fun dispatchHttp(
+    method: String,
+    path: String,
+    queryParams: Map<String, String> = Map[],
+    bodyJson: String = "",
+  ): HttpResponse;
+  mutable fun runCliArgs(argv: Array<String>): (Int, String);
+  mutable fun close(): void;
+}
+
 mutable class ServiceRuntime<Handles: frozen>(
   service: ReactiveService<Handles>,
   store: mutable SKStore.Store<Handles>,
@@ -1789,7 +1813,19 @@ mutable class ServiceRuntime<Handles: frozen>(
     mutable SseSubscription<Handles>,
   > = mutable Map[],
   private mutable nextStreamSeq: Int = 0,
-) {
+) extends AnyServiceRuntime {
+  readonly fun serviceName(): String {
+    this.service.name
+  }
+
+  readonly fun serviceVersion(): String {
+    this.service.version
+  }
+
+  readonly fun openApiJson(): String {
+    this.service.openApiJson()
+  }
+
   readonly fun activeStreamCount(): Int {
     this.activeStreams.size()
   }

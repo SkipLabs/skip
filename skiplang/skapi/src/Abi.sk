@@ -1,0 +1,501 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Embedded DLL / Wasm C-ABI entrypoints, persistent-rooted handle registry,
+// and structured JSON error marshaling for `Skapi`.
+//
+// All `@export("skapi_*")` functions use exclusively Wasm32- and native-safe
+// scalar/string ABI types (`String`, `UInt32`) compatible with `skc --emit-abi`
+// and `skbind` / `skbind-js` binding generators, never let uncaught Skip
+// exceptions cross the FFI boundary, and root all registered services and open
+// runtime handles in `SKStore`'s persistent refcounted global `Contexts` so
+// they survive host `ObstackGuard` / `runWithGC` scopes.
+
+module Skapi;
+
+private const kEmbeddedRegistrySlot: String = "__skapi_embedded_registry__";
+private const kRegistryGlobalKey: String = "__skapi_registry_state__";
+private const kMaxHandleId: Int = 0x7FFFFFFF;
+
+base class AnyReactiveService {
+  fun serviceName(): String;
+  fun serviceVersion(): String;
+  fun openApiJson(): String;
+  fun openEmbedded(
+    durability: SKStore.Durability,
+    slot: String,
+  ): mutable AnyServiceRuntime;
+}
+
+class TypedReactiveService<Handles: frozen>(
+  service: ReactiveService<Handles>,
+) extends AnyReactiveService {
+  fun serviceName(): String {
+    this.service.name
+  }
+
+  fun serviceVersion(): String {
+    this.service.version
+  }
+
+  fun openApiJson(): String {
+    this.service.openApiJson()
+  }
+
+  fun openEmbedded(
+    durability: SKStore.Durability,
+    slot: String,
+  ): mutable AnyServiceRuntime {
+    this.service.open{durability, slot => Some(slot)}
+  }
+}
+
+private class EmbeddedHandleRecord(
+  serviceName: String,
+  slot: String,
+  dbPath: String,
+  ownsSlot: Bool,
+)
+
+private class EmbeddedRegistryState(
+  services: Map<String, AnyReactiveService>,
+  handles: Map<Int, EmbeddedHandleRecord>,
+  nextHandleId: Int,
+) extends SKStore.File {
+  static fun empty(): EmbeddedRegistryState {
+    EmbeddedRegistryState(Map[], Map[], 1)
+  }
+}
+
+private fun ensureRegistryInitialized(): void {
+  _ = SKStore.gContextEnsureInit(SKStore.Context::create{});
+  _ = SKStore.ensureNamedContext(
+    kEmbeddedRegistrySlot,
+    SKStore.Context::create{},
+  )
+}
+
+private fun readRegistryState(
+  ctx: readonly SKStore.Context,
+): EmbeddedRegistryState {
+  ctx.getGlobal(kRegistryGlobalKey) match {
+  | Some(st @ EmbeddedRegistryState _) -> st
+  | _ -> EmbeddedRegistryState::empty()
+  }
+}
+
+private fun withRegistryState<T>(f: EmbeddedRegistryState -> T): T {
+  SKStore.withNamedContext(kEmbeddedRegistrySlot, optCtx ->
+    optCtx match {
+    | None() -> f(EmbeddedRegistryState::empty())
+    | Some(ctx) -> f(readRegistryState(ctx))
+    }
+  )
+}
+
+private fun updateRegistryState<T>(
+  f: EmbeddedRegistryState -> (EmbeddedRegistryState, T),
+): T {
+  ensureRegistryInitialized();
+  SKStore.runNamedContext(kEmbeddedRegistrySlot, ctx -> {
+    cur = readRegistryState(ctx);
+    (next, out) = f(cur);
+    ctx.setGlobal(kRegistryGlobalKey, next);
+    out
+  })
+}
+
+private fun abiOkRawJson(rawResultJson: String): String {
+  `{"ok": true, "result": ${rawResultJson}}`
+}
+
+private fun abiOkJson(result: JSON.Value): String {
+  abiOkRawJson(result.encode())
+}
+
+private fun abiErrorJson(err: ServiceError): String {
+  safe = err.sanitizedForHttp();
+  JSON.Object(
+    Map[
+      "ok" => JSON.Bool(false),
+      "error" => JSON.Object(
+        Map[
+          "status" => JSON.IntNumber(safe.status),
+          "code" => JSON.String(safe.code),
+          "message" => JSON.String(safe.message),
+        ],
+      ),
+    ],
+  ).encode()
+}
+
+private fun abiCatch(f: () -> String): String {
+  try {
+    f()
+  } catch {
+  | err @ ServiceError _ -> abiErrorJson(err)
+  | exn -> abiErrorJson(ServiceError::internal(exn.getMessage()))
+  }
+}
+
+private fun validateDbPathForEmbedded(
+  path: String,
+): Result<void, ServiceError> {
+  if (path.trim().isEmpty()) {
+    return Failure(ServiceError::badRequest("dbPath cannot be whitespace-only"))
+  };
+  if (FileSystem.exists(path) && FileSystem.isDirectory(path)) {
+    return Failure(
+      ServiceError::badRequest(`Database path '${path}' is a directory`),
+    )
+  };
+  if (!FileSystem.exists(path)) {
+    parent = Path.dirname(path);
+    if (
+      !parent.isEmpty() &&
+      (!FileSystem.exists(parent) || !FileSystem.isDirectory(parent))
+    ) {
+      return Failure(
+        ServiceError::badRequest(
+          `Parent directory '${parent}' for database path does not exist`,
+        ),
+      )
+    }
+  };
+  Success(void)
+}
+
+// Register a `ReactiveService` in the process-wide persistent-rooted embedded
+// registry so host DLL/Wasm callers can open runtime handles via `skapi_open`.
+fun registerEmbeddedService<Handles: frozen>(
+  service: ReactiveService<Handles>,
+  alias: ?String = None(),
+): void {
+  regName = alias.default(service.name);
+  invariant(
+    isValidIdentifier(regName),
+    `Invalid embedded service registration name '${regName}'`,
+  );
+  wrapped: AnyReactiveService = TypedReactiveService(service);
+  updateRegistryState(st -> {
+    nextServices = st.services.clone();
+    nextServices.set(regName, wrapped);
+    (st with {services => nextServices.chill()}, void)
+  })
+}
+
+// Unregister an embedded service by name. Returns `true` if it was present.
+fun unregisterEmbeddedService(name: String): Bool {
+  if (!SKStore.gHasContext()) return false;
+  updateRegistryState(st -> {
+    if (!st.services.containsKey(name)) {
+      (st, false)
+    } else {
+      nextServices = st.services.clone();
+      _ = nextServices.maybeRemove(name);
+      (st with {services => nextServices.chill()}, true)
+    }
+  })
+}
+
+private fun lookupEmbeddedHandle(
+  handle: UInt32,
+): Result<(AnyReactiveService, EmbeddedHandleRecord), ServiceError> {
+  hid = handle.toInt();
+  if (hid <= 0) {
+    return Failure(
+      ServiceError::notFound(`Unknown or closed runtime handle ${hid}`),
+    )
+  };
+  withRegistryState(st ->
+    st.handles.maybeGet(hid) match {
+    | None() ->
+      Failure(ServiceError::notFound(`Unknown or closed runtime handle ${hid}`))
+    | Some(rec) ->
+      st.services.maybeGet(rec.serviceName) match {
+      | None() ->
+        Failure(
+          ServiceError::notFound(
+            `Embedded service '${rec.serviceName}' is no longer registered`,
+          ),
+        )
+      | Some(svc) -> Success((svc, rec))
+      }
+    }
+  )
+}
+
+private fun reopenEmbeddedRuntime(
+  handle: UInt32,
+): Result<mutable AnyServiceRuntime, ServiceError> {
+  lookupEmbeddedHandle(handle).flatMap(pair -> {
+    (svc, rec) = pair;
+    durability = SKStore.Persistent(rec.dbPath, None(), None());
+    try {
+      Success(svc.openEmbedded(durability, rec.slot))
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    }
+  })
+}
+
+// Initialize a file-backed persistent heap before registering or opening
+// file-backed embedded services. Pass `create = 1` to create a new file or
+// `create = 0` to open an existing one.
+@allow_tracked_call
+@export("skapi_init_persistent_heap")
+untracked fun abiInitPersistentHeap(path: String, create: UInt32): String {
+  abiCatch(() -> {
+    if (path.isEmpty()) {
+      return abiErrorJson(
+        ServiceError::badRequest("Persistent heap path cannot be empty"),
+      )
+    };
+    validateDbPathForEmbedded(path) match {
+    | Failure(err) -> return abiErrorJson(err)
+    | Success _ -> void
+    };
+    if (Runtime.isPersistentHeapOpen()) {
+      return abiErrorJson(
+        ServiceError::conflict("Persistent heap is already open"),
+      )
+    };
+    if (SKStore.gHasContext()) {
+      return abiErrorJson(
+        ServiceError::conflict(
+          "Cannot initialize file-backed persistent heap after SKStore context initialization",
+        ),
+      )
+    };
+    Runtime.openPersistentHeap(path){create => create != UInt32::truncate(0)};
+    abiOkJson(JSON.Object(Map["path" => JSON.String(path)]))
+  })
+}
+
+// List registered embedded service names in sorted order.
+@export("skapi_list_services")
+fun abiListServices(): String {
+  abiCatch(() -> {
+    names = withRegistryState(st -> st.services.keys().collect(Array).sorted());
+    abiOkJson(
+      JSON.Array(
+        Vector::createFromItems(names.map(n -> (JSON.String(n) : JSON.Value))),
+      ),
+    )
+  })
+}
+
+// Open a host-managed runtime handle for a registered service.
+// - `dbPath`: `""` for persistent-rooted in-memory store, or path to `state.db`.
+// - `slot`: `""` to auto-allocate an owned unique slot freed on `skapi_close`,
+//   or an explicit slot name for shared/persistent re-attachment.
+@allow_tracked_call
+@export("skapi_open")
+untracked fun abiOpen(
+  serviceName: String,
+  dbPath: String,
+  slot: String,
+): String {
+  abiCatch(() -> {
+    if (!slot.isEmpty()) {
+      if (slot.trim().isEmpty()) {
+        return abiErrorJson(
+          ServiceError::badRequest("Slot name cannot be whitespace-only"),
+        )
+      };
+      if (slot == kEmbeddedRegistrySlot) {
+        return abiErrorJson(
+          ServiceError::badRequest(`Slot name '${slot}' is reserved`),
+        )
+      }
+    };
+    if (!dbPath.isEmpty()) {
+      validateDbPathForEmbedded(dbPath) match {
+      | Failure(err) -> return abiErrorJson(err)
+      | Success _ -> void
+      };
+      if (!Runtime.isPersistentHeapOpen() && SKStore.gHasContext()) {
+        return abiErrorJson(
+          ServiceError::badRequest(
+            "Call skapi_init_persistent_heap before opening file-backed stores",
+          ),
+        )
+      }
+    };
+    svcOpt = withRegistryState(st -> st.services.maybeGet(serviceName));
+    svc = svcOpt match {
+    | None() ->
+      return abiErrorJson(
+        ServiceError::notFound(`Unknown embedded service '${serviceName}'`),
+      )
+    | Some(found) -> found
+    };
+    ownsSlot = slot.isEmpty();
+    allocId = updateRegistryState(st -> {
+      if (st.nextHandleId > kMaxHandleId) {
+        (st, -1)
+      } else {
+        hid = st.nextHandleId;
+        (st with {nextHandleId => hid + 1}, hid)
+      }
+    });
+    if (allocId <= 0) {
+      return abiErrorJson(
+        ServiceError::internal("Embedded runtime handle ID space exhausted"),
+      )
+    };
+    effectiveSlot = if (ownsSlot) {
+      `__skapi_rt_${allocId}_${SKStore.genSym(0)}`
+    } else {
+      slot
+    };
+    durability = SKStore.Persistent(dbPath, None(), None());
+    openErr = try {
+      _ = svc.openEmbedded(durability, effectiveSlot);
+      None()
+    } catch {
+    | err @ ServiceError _ ->
+      if (ownsSlot) {
+        SKStore.removeNamedContext(effectiveSlot)
+      };
+      Some(err)
+    | exn ->
+      if (ownsSlot) {
+        SKStore.removeNamedContext(effectiveSlot)
+      };
+      Some(ServiceError::internal(exn.getMessage()))
+    };
+    openErr match {
+    | Some(err) -> return abiErrorJson(err)
+    | None() -> void
+    };
+    rec = EmbeddedHandleRecord(serviceName, effectiveSlot, dbPath, ownsSlot);
+    updateRegistryState(st -> {
+      nextHandles = st.handles.clone();
+      nextHandles.set(allocId, rec);
+      (st with {handles => nextHandles.chill()}, void)
+    });
+    abiOkJson(
+      JSON.Object(
+        Map[
+          "handle" => JSON.IntNumber(allocId),
+          "service" => JSON.String(serviceName),
+          "slot" => JSON.String(effectiveSlot),
+        ],
+      ),
+    )
+  })
+}
+
+// Invoke a registered operation on an open handle with JSON parameters and
+// return a structured envelope: `{"ok": true, "result": <json>}` or
+// `{"ok": false, "error": {"status", "code", "message"}}`.
+@export("skapi_call_json")
+fun abiCallJson(handle: UInt32, opName: String, bodyJson: String): String {
+  abiCatch(() -> {
+    reopenEmbeddedRuntime(handle) match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success(rt) ->
+      rt.callJson(opName, bodyJson) match {
+      | Failure(err) -> abiErrorJson(err)
+      | Success(encoded) -> abiOkRawJson(encoded)
+      }
+    }
+  })
+}
+
+// Dispatch an HTTP request against an open handle and return a structured JSON
+// envelope containing `{status, contentType, headers, body}`.
+@export("skapi_dispatch_http")
+fun abiDispatchHttp(
+  handle: UInt32,
+  method: String,
+  path: String,
+  bodyJson: String,
+): String {
+  abiCatch(() -> {
+    reopenEmbeddedRuntime(handle) match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success(rt) ->
+      resp = rt.dispatchHttp(method, path, Map[], bodyJson);
+      hdrs = mutable Map<String, JSON.Value>[];
+      for (k => v in resp.headers) hdrs.set(k, JSON.String(v));
+      abiOkJson(
+        JSON.Object(
+          Map[
+            "status" => JSON.IntNumber(resp.status),
+            "contentType" => JSON.String(resp.contentType),
+            "headers" => JSON.Object(hdrs.chill()),
+            "body" => JSON.String(resp.body),
+          ],
+        ),
+      )
+    }
+  })
+}
+
+// Return the OpenAPI 3.1.0 JSON schema for an open handle.
+@export("skapi_openapi_json")
+fun abiOpenApiJson(handle: UInt32): String {
+  abiCatch(() -> {
+    lookupEmbeddedHandle(handle) match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success((svc, _)) -> abiOkRawJson(svc.openApiJson())
+    }
+  })
+}
+
+// Close an open runtime handle. Releases owned auto-allocated slots from the
+// persistent `SKStore` heap; detaches explicit named slots without destroying
+// persisted slot data.
+@export("skapi_close")
+fun abiClose(handle: UInt32): String {
+  abiCatch(() -> {
+    hid = handle.toInt();
+    if (hid <= 0) {
+      return abiErrorJson(
+        ServiceError::notFound(`Unknown or closed runtime handle ${hid}`),
+      )
+    };
+    removed = updateRegistryState(st -> {
+      st.handles.maybeGet(hid) match {
+      | None() -> (st, None())
+      | Some(rec) ->
+        nextHandles = st.handles.clone();
+        _ = nextHandles.maybeRemove(hid);
+        (st with {handles => nextHandles.chill()}, Some(rec))
+      }
+    });
+    removed match {
+    | None() ->
+      abiErrorJson(
+        ServiceError::notFound(`Unknown or closed runtime handle ${hid}`),
+      )
+    | Some(rec) ->
+      if (rec.ownsSlot) {
+        SKStore.removeNamedContext(rec.slot)
+      };
+      abiOkJson(
+        JSON.Object(
+          Map["closed" => JSON.Bool(true), "handle" => JSON.IntNumber(hid)],
+        ),
+      )
+    }
+  })
+}
+
+// Unregister an embedded service by name via C-ABI / Wasm.
+@export("skapi_unregister_service")
+fun abiUnregisterService(serviceName: String): String {
+  abiCatch(() -> {
+    removed = unregisterEmbeddedService(serviceName);
+    abiOkJson(JSON.Object(Map["removed" => JSON.Bool(removed)]))
+  })
+}
+
+module end;
