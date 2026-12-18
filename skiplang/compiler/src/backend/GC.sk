@@ -183,6 +183,7 @@ fun mayAllocateInstr(i: IR.Instr, isNoAlloc: IR.FunId -> Bool): Bool {
   | IR.Call(_, IR.Direct(callee), _, _) ->
     callee.name != "localGC" && !isNoAlloc(callee)
   | IR.Call _
+  | IR.IntRangeCheck _
   | IR.With _ ->
     true
   | IR.NewObject(_, _, args, false) -> !args.isEmpty()
