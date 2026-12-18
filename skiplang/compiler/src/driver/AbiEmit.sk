@@ -49,22 +49,7 @@ private value class AbiFunEntry(
 }
 
 private fun extractExecutionMode(f: I.CallableDef): ?String {
-  pos = f.name.pos;
-  annotationsContainParam(f.annotations, "@ffi_mode", pos){
-    requireParameters => true,
-  } match {
-  | None() -> None()
-  | Some(mode) ->
-    mode match {
-    | "sync" | "sync_reentrant" | "async_worker" | "callback_async" ->
-      Some(mode)
-    | _ ->
-      SkipError.error(
-        pos,
-        `Invalid @ffi_mode("${mode}"): expected one of "sync", "sync_reentrant", "async_worker", "callback_async"`,
-      )
-    }
-  }
+  f.annotations.stringArg("@ffi_mode")
 }
 
 private fun isVoidType(ty: I.Type): Bool {
@@ -81,51 +66,6 @@ private fun isVoidType(ty: I.Type): Bool {
   }
 }
 
-private fun hasAnyAnnotation(annotations: SSet, annName: String): Bool {
-  open = annName + "(\"";
-  annotations.contains(annName) || annotations.any(a -> a.startsWith(open))
-}
-
-private fun findFfiAnnotation(
-  annotations: SSet,
-  annName: String,
-  fnName: String,
-  pos: FileRange,
-): ?(?String) {
-  open = annName + "(\"";
-  hasBare = annotations.contains(annName);
-  params = mutable Vector<String>[];
-  for (ann in annotations) {
-    if (ann.startsWith(open)) {
-      if (!ann.endsWith("\")")) {
-        SkipError.error(
-          pos,
-          `Annotation ${annName} on ${fnName} missing closing parenthesis`,
-        )
-      };
-      sym = ann.stripPrefix(open).stripSuffix("\")");
-      if (sym.trim().isEmpty()) {
-        SkipError.error(
-          pos,
-          `Annotation ${annName} on ${fnName} requires a non-empty symbol name`,
-        )
-      };
-      params.push(sym)
-    }
-  };
-  total = (if (hasBare) 1 else 0) + params.size();
-  if (total > 1) {
-    SkipError.error(pos, `Duplicate FFI annotation ${annName} on ${fnName}`)
-  };
-  if (params.size() == 1) {
-    Some(Some(params[0]))
-  } else if (hasBare) {
-    Some(None())
-  } else {
-    None()
-  }
-}
-
 private fun classifyCallable(
   f: I.CallableDef,
   skipName: String,
@@ -135,7 +75,7 @@ private fun classifyCallable(
 ): ?AbiFunEntry {
   pos = f.name.pos;
   modeOpt = extractExecutionMode(f);
-  if (hasAnyAnnotation(f.annotations, "@intrinsic")) {
+  if (f.annotations.contains("@intrinsic")) {
     if (modeOpt.isSome()) {
       SkipError.error(
         pos,
@@ -156,8 +96,17 @@ private fun classifyCallable(
   directionAnnOpt: ?String = None();
 
   checkActiveAnn = (annName: String, dir: String, tier: Int) -> {
-    findFfiAnnotation(f.annotations, annName, skipName, pos) match {
-    | Some(paramOpt) ->
+    f.annotations.maybeGet(annName) match {
+    | Some(ann) ->
+      paramOpt = ann.stringArg();
+      paramOpt.each(sym -> {
+        if (sym.trim().isEmpty()) {
+          SkipError.error(
+            pos,
+            `Annotation ${annName} on ${skipName} requires a non-empty symbol name`,
+          )
+        }
+      });
       matchedAnns.push((annName, dir));
       directionOpt match {
       | None() ->
@@ -226,10 +175,10 @@ private fun classifyCallable(
   };
 
   hasInactiveAnn = if (config.isWasm()) {
-    hasAnyAnnotation(f.annotations, "@cpp_export")
+    f.annotations.contains("@cpp_export")
   } else {
-    hasAnyAnnotation(f.annotations, "@wasm_export") ||
-      hasAnyAnnotation(f.annotations, "@wasm_import")
+    f.annotations.contains("@wasm_export") ||
+      f.annotations.contains("@wasm_import")
   };
 
   directionOpt match {
@@ -862,7 +811,7 @@ fun render(
             };
             Some(
               I.Parameter{
-                annotations => SSet[],
+                annotations => Annotations(),
                 visibility => (pos, I.VPrivate()),
                 name => md.implicit_param.name,
                 type => md.implicit_param.ty,

@@ -1,0 +1,84 @@
+module Syntax_AnnotationLiteralArguments;
+
+class AnnotatedFields{
+  @min(0)
+  @max(100)
+  age: Int,
+  @precision(0.01)
+  @range(-1.5, 1.5)
+  score: Float,
+}
+
+@custom_tag("name", 42, -7, 0.5, -1.25, true)
+fun first(): String {
+  "first"
+}
+
+@custom_tag("name", 42, -7, 0.5, -1.25, false)
+fun other(): String {
+  "other"
+}
+
+// Type distractors: string "42" vs int 42, float 1.0 vs int 1, @tag vs @tag().
+@custom_tag("name", "42", -7, 0.5, -1.25, true)
+fun distractorStringInt(): String {
+  "distractorStringInt"
+}
+
+@num_tag(1.0)
+fun numFloat(): String {
+  "numFloat"
+}
+
+@num_tag(1)
+fun numInt(): String {
+  "numInt"
+}
+
+@zero_tag(-0.0)
+fun negZero(): String {
+  "negZero"
+}
+
+// Repeatable user annotations and repeatable @synonym on methods.
+@repeat_tag("a")
+@repeat_tag("b")
+fun repeatedUser(): String {
+  "repeatedUser"
+}
+
+class WithSynonyms() {
+  @synonym("aliasOne")
+  @synonym("aliasTwo")
+  fun realName(): Int {
+    7
+  }
+}
+
+@custom_tag("name", 42, -7, 0.5, -1.25, true)
+fun second(): String {
+  "second"
+}
+
+@exptest
+fun main(): void {
+  _ = AnnotatedFields{age => 25, score => 0.5};
+  _ = WithSynonyms().realName();
+  #forEachFunction(
+    @custom_tag("name", 42, -7, 0.5, -1.25, true),
+    #function,
+    #functionName
+  ) {
+    print_string(#functionName + ": " + #function())
+  };
+  #forEachFunction(@num_tag(1), #function, #functionName) {
+    print_string(#functionName + ": " + #function())
+  };
+  #forEachFunction(@zero_tag(0.0), #function, #functionName) {
+    print_string(#functionName + ": " + #function())
+  };
+  #forEachFunction(@repeat_tag("b"), #function, #functionName) {
+    print_string(#functionName + ": " + #function())
+  }
+}
+module end;

@@ -834,11 +834,7 @@ fun check_class_rules(
   | _ -> void
   };
   if (
-    annotationsContainParam(
-      cla.annotations,
-      "@cpp_export",
-      cla.name.i0,
-    ).isSome() &&
+    cla.annotations.contains("@cpp_export") &&
     (!(cla.kind is A.KClass()) || !cla.extends_.isEmpty())
   ) {
     // `class`/`value class` are both A.KClass() here (the KValue split only
@@ -868,13 +864,7 @@ fun check_class_rules(
         "@tagged_int cannot be applied to a native class",
       )
     };
-    if (
-      annotationsContainParam(
-        cla.annotations,
-        "@cpp_export",
-        cla.name.i0,
-      ).isSome()
-    ) {
+    if (cla.annotations.contains("@cpp_export")) {
       SkipError.error(
         cla.name.i0,
         "@tagged_int cannot be combined with @cpp_export",
@@ -952,11 +942,7 @@ fun check_class_rules(
     | N.HasParams(params) ->
       if (
         (params.params is (Named _ | Mixed _)) &&
-        annotationsContainParam(
-          cla.annotations,
-          "@cpp_export",
-          cla.name.i0,
-        ).isSome()
+        cla.annotations.contains("@cpp_export")
       ) {
         SkipError.error(
           cla.name.i0,
@@ -1674,8 +1660,6 @@ fun check_type_alias(
   context: mutable SKStore.Context,
   ta: A.Type_alias_def,
 ): void {
-  A.checkAnnotationNames(ta.annotations, ta.name.i0);
-  rejectBaseRequiredAnnotation(ta.annotations, ta.name.i0);
   env = make_env();
   acc = mutable ClassAcc{};
   env1 = ta.tparams.foldl(type_alias_parameter, env);
@@ -1734,7 +1718,6 @@ fun const_def_with_acc(
   env: Env,
   cst: A.Const_def,
 ): N.Const_def {
-  A.checkAnnotationNames(cst.annotations, cst.name.i0);
   if (env.sk_this.isNone()) {
     rejectBaseRequiredAnnotation(cst.annotations, cst.name.i0)
   };
@@ -1820,8 +1803,6 @@ fun cla_type_def(
   env: Env,
   td: A.Type_def<A.Cla_tyd>,
 ): N.Type_def {
-  A.checkAnnotationNames(td.annotations, td.name.i0);
-  rejectBaseRequiredAnnotation(td.annotations, td.name.i0);
   type_param_with_acc = (env, tparam) ->
     type_parameter(context, acc, env, tparam);
   (env1, tparams) = td.tparams.mapAcc(type_param_with_acc, env);
@@ -2471,8 +2452,6 @@ fun class_def(
   inst = cd;
   sk_this = cd;
   (_class_position, class_name) = name;
-  A.checkAnnotationNames(cd.annotations, cd.name.i0);
-  rejectBaseRequiredAnnotation(cd.annotations, cd.name.i0);
   context_name = "<class>" + class_name + ":";
   this1 = Some(sk_this);
   inst1 = cd.kind match {
@@ -2839,13 +2818,13 @@ fun make_met_tfun_purity(kind: N.FieldKind): N.Purity_modifier {
 // callers.
 fun make_tfun_tracking(
   untracked_: ?FileRange,
-  annotations: SSet,
-  pos: FileRange,
+  annotations: Annotations,
+  _pos: FileRange,
 ): N.Tracking_modifier {
   untracked_ match {
   | None() -> N.Ftracked()
   | Some _ ->
-    if (annotationsContain(annotations, "@allow_tracked_call", pos)) {
+    if (annotations.contains("@allow_tracked_call")) {
       N.Ftracked()
     } else {
       N.Funtracked()
@@ -2929,7 +2908,7 @@ fun method_def(
   (_position, method_name) = met.name;
   if (
     met.untracked_.isNone() &&
-    annotationsContain(met.annotations, "@allow_tracked_call", met.name.i0)
+    met.annotations.contains("@allow_tracked_call")
   ) {
     SkipError.error(
       met.name.i0,
@@ -3289,7 +3268,7 @@ fun populateFuns(
         values.getUnique() match {
         | Some(GlobalEnv.ExpandedDefFile(GlobalEnv.EFun(f))) ->
           for (annotation in f.annotations) {
-            writer.set(SKStore.SID(annotation), NameFile(f.name))
+            writer.set(SKStore.SID(annotation.toString()), NameFile(f.name))
           }
         | _ -> void
         }
@@ -3378,7 +3357,7 @@ fun fun_def(
   };
   if (
     fd.untracked_.isNone() &&
-    annotationsContain(fd.annotations, "@allow_tracked_call", fd.name.i0)
+    fd.annotations.contains("@allow_tracked_call")
   ) {
     SkipError.error(
       fd.name.i0,
@@ -3387,14 +3366,13 @@ fun fun_def(
   };
   fd.checkNativeDecl();
   fd.checkAnnotations();
-  rejectBaseRequiredAnnotation(fd.annotations, fd.name.i0);
-  if (annotationsContain(fd.annotations, "@always_inline", fd.name.i0)) {
-    if (annotationsContain(fd.annotations, "@no_inline", fd.name.i0)) {
+  if (fd.annotations.contains("@always_inline")) {
+    if (fd.annotations.contains("@no_inline")) {
       SkipError.error(
         fd.name.i0,
         "@always_inline cannot be combined with @no_inline",
       )
-    } else if (annotationsContain(fd.annotations, "@gc", fd.name.i0)) {
+    } else if (fd.annotations.contains("@gc")) {
       SkipError.error(fd.name.i0, "@always_inline cannot be combined with @gc")
     } else if (fd.body.isNone()) {
       SkipError.error(

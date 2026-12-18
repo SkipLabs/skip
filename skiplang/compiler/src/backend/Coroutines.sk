@@ -1167,19 +1167,16 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
   }
 }
 
-private fun nextMethodAnnotations(annotations: SSet): SSet {
-  prefixes = Array[
+private fun nextMethodAnnotations(annotations: Annotations): Annotations {
+  dropped = Array[
     "@export",
     "@cpp_export",
     "@wasm_export",
     "@bind",
     "@disasm",
   ];
-  SSet::createFromItems(
-    annotations
-      .values()
-      .filter(a -> !prefixes.any(p -> a == p || a.startsWith(p + "(")))
-      .collect(Array),
+  Annotations::create(
+    annotations.values().filter(a -> !dropped.contains(a.name)).collect(Array),
   )
 }
 
