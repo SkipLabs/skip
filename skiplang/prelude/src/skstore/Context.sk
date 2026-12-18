@@ -4656,11 +4656,26 @@ mutable class Context private {
       }
     };
 
+    for (mname => ovInfo in this.lazyMounts) {
+      oldBaseInfo = oldBase.lazyMounts.maybeGet(mname);
+      newBaseInfo = newBase.lazyMounts.maybeGet(mname);
+      if (oldBaseInfo != Some(ovInfo)) {
+        baseDirName = lazyMountBaseDirName(mname);
+        if (
+          changedDirNames.contains(mname) ||
+          changedDirNames.contains(baseDirName) ||
+          oldBaseInfo != newBaseInfo
+        ) {
+          return AdvanceNeedsReseed()
+        }
+      }
+    };
+
     this.flushDeps();
     anyChanged = false;
 
-    // 2. Attach overlay shells for any new directories/feeds created in `newBase`
-    //    (never resurrecting directories deleted in this overlay).
+    // 2. Attach overlay shells for any new directories/feeds/lazyMounts created
+    //    in `newBase` (never resurrecting directories deleted in this overlay).
     for (newDir in newBase.dirs.values()) {
       dirName = newDir.getDirName();
       if (
@@ -4675,6 +4690,14 @@ mutable class Context private {
         this.!dirs = this.dirs.set(this.tick, dirName, shell);
         this.updateDirtyReaders(Path::dirTag(dirName));
         !anyChanged = true
+      }
+    };
+    for (mname => nbInfo in newBase.lazyMounts) {
+      if (
+        !this.hasDeletedDir(mname) &&
+        this.lazyMounts.maybeGet(mname) == oldBase.lazyMounts.maybeGet(mname)
+      ) {
+        this.!lazyMounts = this.lazyMounts.set(mname, nbInfo)
       }
     };
     for (fname => f in newBase.feeds) {

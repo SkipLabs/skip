@@ -6513,4 +6513,127 @@ fun testOverlayRejectsTransientEagerDir(): void {
   T.expectEq(out2.unsafeGet(ov, SKStore.IID(1)).value, 8)
 }
 
+@test
+fun testOverlayLazyMountProducerAndConsumer(): void {
+  // 1. Producer is an OverlayContext.
+  prodBase = SKStore.Context::mcreate{};
+  pIn = prodBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_ov_p/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  pLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    prodBase,
+    SKStore.DirName::create("/lm_ov_p/lazy/"),
+    (ctx, _d, k) ~> {
+      pIn.maybeGet(ctx, k) match {
+      | None() -> Array[]
+      | Some(v) -> Array[SKStore.IntFile(v.value * 10)]
+      }
+    },
+  );
+  prodBase.update();
+  // Warm keys 1, 2, 3 in prodBase.
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(1)).value, 100);
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(2)).value, 200);
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(3)).value, 300);
+
+  prodOv = SKStore.Context::createOverlay(prodBase.clone());
+  // Override key 2, delete key 3 (invalidation), leave key 1 in overlayBase.
+  pIn.writeArray(prodOv, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  pIn.writeArray(prodOv, SKStore.IID(3), Array[]);
+  prodOv.update();
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(2)).value, 250);
+
+  consBase = SKStore.Context::mcreate{};
+  lm = SKStore.LazyMountHandle::mountHandle(
+    consBase,
+    SKStore.DirName::create("/lm_ov_c/mnt/"),
+    prodOv,
+    pLazy,
+    Some((_ctx, _d, k) ~> Array[SKStore.IntFile(k.value + 9000)]),
+  );
+  // Downstream eager dir in consumer reading keys 1 and 2 from the lazy mount.
+  cKeys = consBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_ov_c/keys/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(2)),
+    ],
+  );
+  cOut = cKeys.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    consBase,
+    SKStore.DirName::create("/lm_ov_c/out/"),
+    (ctx, w, k, _vs) ~> {
+      arr = lm.getArray(ctx, k);
+      if (!arr.isEmpty()) w.set(k, SKStore.IntFile(arr[0].value + 1))
+    },
+  );
+  consBase.update();
+  // Key 1 came from prodOv's overlayBase (100), key 2 from prodOv (250), key 3 missed -> localCompute (9003).
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(1)).value, 101);
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(2)).value, 251);
+  T.expectEq(lm.unsafePeek(consBase, SKStore.IID(3)), None());
+  T.expectEq(lm.get(consBase, SKStore.IID(3)).value, 9003);
+
+  // 2. Consumer is an OverlayContext inheriting the LazyMountHandle from consBase.
+  consOv = SKStore.Context::createOverlay(consBase.clone());
+  // unsafePeek sees base-inherited entries.
+  T.expectEq(
+    lm.unsafePeek(consOv, SKStore.IID(1)).map(a -> a[0].value),
+    Some(100),
+  );
+  // Producer updates key 1 to 11 -> 110; sync on consumer overlay must invalidate
+  // base-inherited key 1 and wake cOut in consOv!
+  pIn.writeArray(prodOv, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  prodOv.update();
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(1)).value, 110);
+  synced = lm.sync(consOv, prodOv);
+  T.expectTrue(
+    synced,
+    "sync on consumer overlay must invalidate base-inherited key 1",
+  );
+  consOv.update();
+  T.expectEq(cOut.unsafeGet(consOv, SKStore.IID(1)).value, 111);
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(1)).value, 101);
+
+  // 3. mergePureOverlay from consumer overlay into producer overlay respects
+  // base-inherited LDefined in producer overlay (key 1 not overwritten, key 3 injected).
+  mergedCount = lm.mergePureOverlay(prodOv, consOv);
+  T.expectEq(mergedCount, 1);
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(3)).value, 9003);
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(1)).value, 110);
+
+  // 4. detach on consumer overlay invalidates base-inherited key 2 -> localCompute (9002).
+  detached = lm.detach(consOv);
+  T.expectTrue(detached, "detach on consumer overlay must succeed");
+  consOv.update();
+  T.expectEq(cOut.unsafeGet(consOv, SKStore.IID(2)).value, 9003);
+
+  // 5. advanceBase returns AdvanceNeedsReseed when newBase also modifies a
+  // locally-modified lazy mount.
+  _ = lm.sync(consBase, prodOv);
+  consBase.update();
+  T.expectEq(
+    consOv.advanceBase(consBase.clone()),
+    SKStore.AdvanceNeedsReseed(),
+  );
+
+  // 6. unmount on a fresh consumer overlay cleans up base-inherited keys cleanly.
+  consOv2 = SKStore.Context::createOverlay(consBase.clone());
+  T.expectTrue(lm.unmount(consOv2), "unmount on consumer overlay must succeed");
+  T.expectTrue(consOv2.maybeGetLazyMount(lm.dirName).isNone())
+}
+
 module end;

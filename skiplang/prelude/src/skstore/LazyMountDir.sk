@@ -33,14 +33,17 @@ class LazyMountInfo(
   sourceDataVersion: Int = -1,
   syncedDirty: Bool = false,
   sourceDataRev: Int = -1,
-)
+) uses Equality
+
+fun lazyMountBaseDirName(mountName: DirName): DirName {
+  mountName.sub("lazy-mount-base")
+}
 
 // `sourceRev` comes FIRST so `native_eq` in `EagerDir.writeEntry` short-circuits
-// in O(1) without traversing `data` or `digests` (LM-6).
+// in O(1) without traversing `snapshot` (LM-6).
 private class LazyMountBaseFile(
   sourceRev: Int,
-  data: SortedMap<Key, LazyResult<File>>,
-  digests: SortedMap<Key, String>,
+  snapshot: LazyMountSnapshot,
 ) extends File
 
 private fun readLazyMountBase(
@@ -48,11 +51,11 @@ private fun readLazyMountBase(
   baseDirName: DirName,
 ): LazyMountBaseFile {
   ctx.unsafeMaybeGetEagerDir(baseDirName) match {
-  | None() -> LazyMountBaseFile(0, SortedMap[], SortedMap[])
+  | None() -> LazyMountBaseFile(0, LazyMountSnapshot::empty())
   | Some(dir) ->
     arr = dir.getArrayRaw(UnitID::singleton);
     if (arr.isEmpty()) {
-      LazyMountBaseFile(0, SortedMap[], SortedMap[])
+      LazyMountBaseFile(0, LazyMountSnapshot::empty())
     } else {
       LazyMountBaseFile::type(arr[0])
     }
@@ -71,7 +74,7 @@ private class LazyMountCompute<K: Key, V: File>(
     rawKey: Key,
   ): ?Array<File> {
     base = readLazyMountBase(ctx, this.baseDirName);
-    base.data.maybeGet(rawKey) match {
+    base.snapshot.maybeGet(rawKey) match {
     | Some(LDefined(arr, _)) ->
       ctx.addRead(Path::create(this.baseHitTagDir, rawKey));
       Some(arr)
@@ -102,7 +105,7 @@ private class LazyMountCompute<K: Key, V: File>(
 
 class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
   private static fun baseDirNameFor(mountName: DirName): DirName {
-    mountName.sub("lazy-mount-base")
+    lazyMountBaseDirName(mountName)
   }
 
   private static fun baseHitTagDirFor(mountName: DirName): DirName {
@@ -122,12 +125,12 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
   private static fun resolveProducerSnapshot(
     sourceCtx: readonly Context,
     sourceDir: DirName,
-  ): (Int, SortedMap<Key, LazyResult<File>>, SortedMap<Key, String>) {
+  ): (Int, LazyMountSnapshot) {
     sourceCtx.unsafeMaybeGetLazyDir(sourceDir) match {
-    | None() -> (0, SortedMap[], SortedMap[])
+    | None() -> (0, LazyMountSnapshot::empty())
     | Some(ld) ->
       td = ld.typed();
-      (td.getDataRev(), td.getRawData(), td.getRawDigests())
+      (td.getDataRev(), td.toMountSnapshot())
     }
   }
 
@@ -136,11 +139,11 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     baseDirName: DirName,
   ): LazyMountBaseFile {
     ctx.unsafeMaybeGetEagerDir(baseDirName) match {
-    | None() -> LazyMountBaseFile(0, SortedMap[], SortedMap[])
+    | None() -> LazyMountBaseFile(0, LazyMountSnapshot::empty())
     | Some(dir) ->
       arr = dir.getArrayRaw(UnitID::singleton);
       if (arr.isEmpty()) {
-        LazyMountBaseFile(0, SortedMap[], SortedMap[])
+        LazyMountBaseFile(0, LazyMountSnapshot::empty())
       } else {
         LazyMountBaseFile::type(arr[0])
       }
@@ -198,7 +201,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
       `Directory ${baseDirName} already exists`,
     );
 
-    (baseRev, baseData, baseDigests) = static::resolveProducerSnapshot(
+    (baseRev, baseSnapshot) = static::resolveProducerSnapshot(
       sourceCtx,
       sourceDir,
     );
@@ -213,7 +216,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     static::writeBase(
       targetCtx,
       baseDirName,
-      LazyMountBaseFile(baseRev, baseData, baseDigests),
+      LazyMountBaseFile(baseRev, baseSnapshot),
     );
 
     // The mount directory itself is a native `TLazyDir`:
@@ -298,7 +301,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     baseDirName = static::baseDirNameFor(this.dirName);
     baseHitTagDir = static::baseHitTagDirFor(this.dirName);
     oldBase = static::readBase(targetCtx, baseDirName);
-    (newRev, newData, newDigests) = static::resolveProducerSnapshot(
+    (newRev, newSnapshot) = static::resolveProducerSnapshot(
       sourceCtx,
       newSourceDir,
     );
@@ -306,8 +309,8 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     mountDir = targetCtx.unsafeGetLazyDir(this.dirName).typed();
     dirtyKeys = mutable Vector<Key>[];
 
-    for (k => curRes in mountDir.getRawData()) {
-      newResOpt = newData.maybeGet(k);
+    for (k => curRes in mountDir.effectiveRawData()) {
+      newResOpt = newSnapshot.maybeGet(k);
       curRes match {
       | LDefined(curArr, reads) ->
         wasFromBase = static::isBaseHitReads(reads, baseHitTagDir);
@@ -317,7 +320,8 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
             if (!equalFileArrays(curArr, newArr)) {
               true
             } else {
-              oldBase.digests.maybeGet(k) != newDigests.maybeGet(k)
+              oldBase.snapshot.maybeGetDigest(k) !=
+                newSnapshot.maybeGetDigest(k)
             }
           | _ ->
             // Key became LRemoved / LAbsent / evicted (collect=true) / purged
@@ -325,13 +329,14 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
             // (including empty `LDefined(Array[], _)` so `localCompute` runs
             // on next read, LM-3) while keeping `miss -> miss` a no-op in
             // peek-only mode.
-            wasDefinedInOldBase = oldBase.data.maybeGet(k) match {
+            wasDefinedInOldBase = oldBase.snapshot.maybeGet(k) match {
             | Some(LDefined _) -> true
             | _ -> false
             };
             wasDefinedInOldBase ||
               !curArr.isEmpty() ||
-              oldBase.digests.maybeGet(k) != newDigests.maybeGet(k)
+              oldBase.snapshot.maybeGetDigest(k) !=
+                newSnapshot.maybeGetDigest(k)
           };
           if (changed) dirtyKeys.push(k)
         } else {
@@ -374,7 +379,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
       static::writeBase(
         targetCtx,
         baseDirName,
-        LazyMountBaseFile(newRev, newData, newDigests),
+        LazyMountBaseFile(newRev, newSnapshot),
       )
     };
 
@@ -467,14 +472,14 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     rawKey = (key : Key);
     context.unsafeMaybeGetLazyDir(this.dirName) match {
     | Some(ld) ->
-      ld.typed().getRawData().maybeGet(rawKey) match {
+      ld.typed().effectiveEntry(rawKey) match {
       | Some(LDefined(arr, _)) -> return Some(arr.map(this.type))
       | _ -> void
       }
     | None() -> void
     };
     base = static::readBase(context, static::baseDirNameFor(this.dirName));
-    base.data.maybeGet(rawKey) match {
+    base.snapshot.maybeGet(rawKey) match {
     | Some(LDefined(arr, _)) -> Some(arr.map(this.type))
     | _ -> None()
     }
@@ -514,7 +519,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     | Some(ld) -> ld.typed()
     };
     pureEntries = mutable Vector<(Key, Array<File>)>[];
-    for (k => res in consumerDir.getRawData()) {
+    for (k => res in consumerDir.effectiveRawData()) {
       res match {
       | LDefined(arr, reads) if (reads.isEmpty()) -> pureEntries.push((k, arr))
       | _ -> void
@@ -535,21 +540,17 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
       baseDirName = static::baseDirNameFor(this.dirName);
       baseHitTagDir = static::baseHitTagDirFor(this.dirName);
       oldBase = static::readBase(targetCtx, baseDirName);
-      if (
-        info.detached &&
-        oldBase.data.isEmpty() &&
-        oldBase.digests.isEmpty()
-      ) {
+      if (info.detached && oldBase.snapshot.isEmpty()) {
         return false
       };
       static::writeBase(
         targetCtx,
         baseDirName,
-        LazyMountBaseFile(0, SortedMap[], SortedMap[]),
+        LazyMountBaseFile(0, LazyMountSnapshot::empty()),
       );
       mountDir = targetCtx.unsafeGetLazyDir(this.dirName).typed();
       baseKeys = mutable Vector<Key>[];
-      for (k => res in mountDir.getRawData()) {
+      for (k => res in mountDir.effectiveRawData()) {
         res match {
         | LDefined(_, reads)
         | LRemoved(
@@ -578,7 +579,7 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     | Some(_) ->
       targetCtx.unsafeMaybeGetLazyDir(this.dirName).each(ld -> {
         td = ld.typed();
-        allKeys = td.getRawData().keys().collect(Array);
+        allKeys = td.effectiveRawData().keys().collect(Array);
         td.invalidateMountedKeys(targetCtx, allKeys);
         targetCtx.dropDir(this.dirName)
       });
