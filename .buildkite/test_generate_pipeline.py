@@ -523,6 +523,55 @@ def test_yaml_dump_roundtrip() -> None:
     assert "command: |" in rendered
 
 
+def test_run_selector_surfaces_stderr() -> None:
+    import contextlib
+    import io
+    import stat
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sel = root / "bin" / "ci_select_jobs.sh"
+        sel.parent.mkdir(parents=True)
+
+        # Warnings on stderr must be forwarded even when exit code is 0.
+        sel.write_text(
+            "#!/bin/bash\n"
+            "echo 'warn: selector notice' >&2\n"
+            "echo 'CANDIDATE=false'\n"
+            "echo 'JOB fast-checks'\n",
+            encoding="utf-8",
+        )
+        sel.chmod(sel.stat().st_mode | stat.S_IXUSR)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            out = gp.run_selector(root)
+        assert out == {
+            "candidate": False,
+            "jobs": ["fast-checks"],
+            "pkgs": [],
+        }
+        assert "warn: selector notice" in buf.getvalue()
+
+        # Non-zero exit must surface stderr in both sys.stderr and the exception.
+        sel.write_text(
+            "#!/bin/bash\n"
+            "echo 'fatal: promisor fetch failed' >&2\n"
+            "exit 128\n",
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(buf):
+                gp.run_selector(root)
+        except RuntimeError as exc:
+            assert "exit 128" in str(exc)
+            assert "fatal: promisor fetch failed" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError on selector failure")
+        assert "fatal: promisor fetch failed" in buf.getvalue()
+
+
 def main() -> int:
     tests = [
         test_load_ci_image_and_list_images,
@@ -533,6 +582,7 @@ def main() -> int:
         test_job_scoped_annotations,
         test_azure_blob_caches,
         test_yaml_dump_roundtrip,
+        test_run_selector_surfaces_stderr,
     ]
     for fn in tests:
         fn()
