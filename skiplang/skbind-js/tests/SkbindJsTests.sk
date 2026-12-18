@@ -1098,4 +1098,78 @@ fun testCppKeywordSymbolsUseSafeAsmLabels(): void {
   T.expectFalse(fromjs.contains("void class("))
 }
 
+@test
+fun testDotQualifiedLlvmSymbols(): void {
+  T.expectTrue(Skbind.isValidSymbol("sk.ModA.init"));
+  T.expectFalse(Skbind.isValidSymbol(".leading"));
+  T.expectFalse(Skbind.isValidSymbol("trailing."));
+  T.expectFalse(Skbind.isValidSymbol("double..dot"));
+  T.expectFalse(Skbind.isValidSymbol("sk.0bad"));
+
+  abiJson = `{
+    "version": 1,
+    "target": "x86_64-unknown-linux-gnu",
+    "exports": [
+      {
+        "symbol": "sk.ModA.init",
+        "skip_name": "ModA.init",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [{"name": "x", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "return_type": {"kind": "primitive", "name": "Int"}
+      }
+    ],
+    "imports": [
+      {
+        "symbol": "sk.Host.notify",
+        "skip_name": "Host.notify",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [{"name": "code", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      }
+    ],
+    "types": {}
+  }`;
+  doc = Skbind.parseAbiJson(abiJson);
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, doc);
+  ctx.update();
+
+  expIdent = Skbind.sanitizeIdent("sk.ModA.init");
+  impIdent = Skbind.sanitizeIdent("sk.Host.notify");
+  tojs = out.get(ctx, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(
+    tojs.contains(
+      `int64_t sk_ffi_${expIdent}(int64_t sk_arg_0_x) SK_ASM_LABEL("sk.ModA.init");`,
+    ),
+  );
+  T.expectTrue(tojs.contains(`sk_ffi_${expIdent}(sk_arg_0)`));
+  T.expectTrue(
+    tojs.contains(
+      `skbinding::AddFunction(env, exports, "${expIdent}", Wrap_${expIdent});`,
+    ),
+  );
+
+  fromjs = out.get(ctx, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(
+    fromjs.contains(
+      `void sk_ffi_${impIdent}(int64_t sk_arg_0_code) SK_ASM_LABEL("sk.Host.notify");`,
+    ),
+  );
+  T.expectTrue(
+    fromjs.contains(`void sk_ffi_${impIdent}(int64_t sk_arg_0_code) {`),
+  );
+
+  wasm = out.get(ctx, SKStore.SID("wasm.generated.ts")).value;
+  T.expectTrue(wasm.contains("[\"sk.ModA.init\"]"));
+  T.expectTrue(wasm.contains("[\"sk.Host.notify\"]"))
+}
+
 module end;

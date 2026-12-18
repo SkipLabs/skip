@@ -325,15 +325,18 @@ private fun writeKeyedDir<T: SKStore.File>(
 
 fun isValidSymbol(name: String): Bool {
   if (name.isEmpty()) return false;
-  first = true;
-  for (c in name.chars()) {
-    isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-    isDigit = c >= '0' && c <= '9';
-    if (first) {
-      if (!isAlpha) return false;
-      !first = false
-    } else if (!isAlpha && !isDigit) {
-      return false
+  for (seg in name.split(".")) {
+    if (seg.isEmpty()) return false;
+    first = true;
+    for (c in seg.chars()) {
+      isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+      isDigit = c >= '0' && c <= '9';
+      if (first) {
+        if (!isAlpha) return false;
+        !first = false
+      } else if (!isAlpha && !isDigit) {
+        return false
+      }
     }
   };
   true
