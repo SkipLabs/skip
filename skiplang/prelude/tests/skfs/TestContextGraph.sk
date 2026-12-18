@@ -6459,4 +6459,58 @@ fun testContextGraphPass2DemotionPreservesOverlayPolicy(): void {
   }
 }
 
+@test
+fun testOverlayRejectsTransientEagerDir(): void {
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_tr/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  _ = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/ov_tr/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  base.update();
+
+  threw = false;
+  try {
+    _ = SKStore.Context::createOverlay(base.clone())
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw, "createOverlay must reject DSTransient EagerDir");
+
+  // Derived EagerDir created inside an overlay normalizes DSTransient to DSPersisted.
+  b2 = SKStore.Context::mcreate{};
+  in2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_tr2/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  b2.update();
+  ov = SKStore.Context::createOverlay(b2.clone());
+  out2 = in2.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ov,
+    SKStore.DirName::create("/ov_tr2/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(out2.dirName).storage, SKStore.DSPersisted());
+  T.expectEq(out2.unsafeGet(ov, SKStore.IID(1)).value, 8)
+}
+
 module end;

@@ -1135,6 +1135,10 @@ base class EagerDir protected {
   // Creates a lightweight O(1) sparse overlay shell over `this` (sharing zero
   // copied keys while keeping identical mapper topology).
   fun asOverlayShell(): this {
+    invariant(
+      this.storage == DSPersisted() && !this.isPurgedTransient(),
+      `OverlayContext does not support transient EagerDir ${this.dirName}`,
+    );
     this with {
       fixedData => FixedDataMap::create(),
       fixedOld => FixedSourceMap::empty(),
@@ -1360,7 +1364,7 @@ base class EagerDir protected {
   }
 
   fun purgeTransientValues(fallbackTick: Tick): this {
-    if (this.storage == DSPersisted()) return this;
+    if (this.storage == DSPersisted() || this.overlayBase.isSome()) return this;
     digests = this.digests;
     purgedKeys = this.purgedKeys;
     purgedSources = this.purgedSources;
@@ -5067,7 +5071,7 @@ class TEagerDir extends EagerDir, TDir {
   ): void {
     // One-shot contexts skip dependency tracking and reclaim intermediates
     // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
-    if (context.isOneShot()) !storage = DSPersisted();
+    if (context.isOneShot() || context.isOverlay()) !storage = DSPersisted();
     invariant(
       reducerOpt.isNone() || storage == DSPersisted(),
       "Transient EagerDir storage is not supported with reducers",
