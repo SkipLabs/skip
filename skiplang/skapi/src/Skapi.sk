@@ -2941,41 +2941,13 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(resp) -> return Failure(resp)
       | Success(p) -> p
       };
-      hasExplicitSince = op.params.any(p -> p.name == "since");
-      if (
-        !hasExplicitSince &&
-        effectiveQuery.maybeGet("since").map(vs -> vs.size() > 1).default(false)
-      ) {
-        return Failure(
-          static::errorHttpResponse(
-            ServiceError::badRequest("Duplicate query parameter 'since'"),
-          ),
-        )
-      };
-      headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-        t = v.trim();
-        if (t.isEmpty()) None() else Some(t)
-      });
-      queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
-        if (vs.isEmpty()) {
-          None()
-        } else {
-          t = vs[vs.size() - 1].trim();
-          if (t.isEmpty()) None() else Some(t)
-        }
-      );
-      lastEventId = headerEventId match {
-      | s @ Some _ -> s
-      | None() -> queryEventId
-      };
-      queryForOp = if (!hasExplicitSince) {
-        filtered = mutable Map<String, Array<String>>[];
-        for (k => vs in effectiveQuery) {
-          if (k != "since") filtered.set(k, vs)
-        };
-        filtered.chill()
-      } else {
-        effectiveQuery
+      (lastEventId, queryForOp) = static::resolveStreamLastEventId(
+        op,
+        normHeaders,
+        effectiveQuery,
+      ) match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(pair) -> pair
       };
       mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
       Params::fromMultiQueryStrings(op.params, mergedQuery){
@@ -3333,6 +3305,48 @@ mutable class ServiceRuntime<Handles: frozen>(
     Success(out.chill())
   }
 
+  private static fun resolveStreamLastEventId(
+    op: StreamOp<Handles>,
+    normHeaders: Map<String, String>,
+    effectiveQuery: Map<String, Array<String>>,
+  ): Result<(?String, Map<String, Array<String>>), ServiceError> {
+    hasExplicitSince = op.params.any(p -> p.name == "since");
+    if (
+      !hasExplicitSince &&
+      effectiveQuery.maybeGet("since").map(vs -> vs.size() > 1).default(false)
+    ) {
+      return Failure(
+        ServiceError::badRequest("Duplicate query parameter 'since'"),
+      )
+    };
+    headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+      t = v.trim();
+      if (t.isEmpty()) None() else Some(t)
+    });
+    queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
+      if (vs.isEmpty()) {
+        None()
+      } else {
+        t = vs[vs.size() - 1].trim();
+        if (t.isEmpty()) None() else Some(t)
+      }
+    );
+    lastEventId = headerEventId match {
+    | s @ Some _ -> s
+    | None() -> queryEventId
+    };
+    queryForOp = if (!hasExplicitSince) {
+      filtered = mutable Map<String, Array<String>>[];
+      for (k => vs in effectiveQuery) {
+        if (k != "since") filtered.set(k, vs)
+      };
+      filtered.chill()
+    } else {
+      effectiveQuery
+    };
+    Success((lastEventId, queryForOp))
+  }
+
   private static fun invokeAuthProvider(
     provider: AuthProvider,
     normHeaders: Map<String, String>,
@@ -3501,22 +3515,6 @@ mutable class ServiceRuntime<Handles: frozen>(
     | Success(h) -> h
     };
     effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
-    headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-      t = v.trim();
-      if (t.isEmpty()) None() else Some(t)
-    });
-    queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
-      if (vs.isEmpty()) {
-        None()
-      } else {
-        t = vs[vs.size() - 1].trim();
-        if (t.isEmpty()) None() else Some(t)
-      }
-    );
-    lastEventId = headerEventId match {
-    | s @ Some _ -> s
-    | None() -> queryEventId
-    };
 
     if (rawPath == "/health") {
       if (meth != "GET") {
@@ -3646,21 +3644,17 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(resp) -> return resp
       | Success(p) -> p
       };
-      queryForOp = if (
-        op is StreamOp _ &&
-        !op.params.any(p -> p.name == "since")
-      ) {
-        filtered = mutable Map<String, Array<String>>[];
-        for (k => vs in effectiveQuery) {
-          if (k != "since") filtered.set(k, vs)
-        };
-        filtered.chill()
-      } else {
-        effectiveQuery
-      };
-      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
       op match {
-      | StreamOp _ ->
+      | sop @ StreamOp _ ->
+        (lastEventId, queryForOp) = static::resolveStreamLastEventId(
+          sop,
+          normHeaders,
+          effectiveQuery,
+        ) match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(pair) -> pair
+        };
+        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -3688,6 +3682,10 @@ mutable class ServiceRuntime<Handles: frozen>(
           }
         }
       | QueryOp _ ->
+        mergedQuery = static::mergeMultiQueryWithPath(
+          effectiveQuery,
+          pathParams,
+        );
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -3695,7 +3693,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Success(params) ->
           this.callResponse(
             op.name,
-            params.withContext(principal, lastEventId),
+            params.withContext(principal, None()),
           ) match {
           | Success(resp) -> static::safeToHttpResponse(resp)
           | Failure(err) -> static::errorHttpResponse(err)
@@ -3703,6 +3701,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         }
       | MutationOp _
       | AsyncMutationOp _ ->
+        mergedQuery = static::mergeMultiQueryWithPath(
+          effectiveQuery,
+          pathParams,
+        );
         if (
           !bodyJson.trim().isEmpty() &&
           !static::isJsonContentType(effectiveCt)
@@ -3737,7 +3739,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Success(params) ->
           this.callResponse(
             op.name,
-            params.withContext(principal, lastEventId),
+            params.withContext(principal, None()),
           ) match {
           | Success(resp) -> static::safeToHttpResponse(resp)
           | Failure(err) -> static::errorHttpResponse(err)

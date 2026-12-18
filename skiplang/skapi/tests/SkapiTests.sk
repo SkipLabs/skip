@@ -3356,4 +3356,58 @@ fun testWave8AsyncJobSanitizationAndValidation(): void {
   }
 }
 
+@test
+fun testWave8SseSinceHppAndScoping(): void {
+  b = Skapi.ServiceBuilder::create("sse-hpp", "1.0.0", "sse hpp", _ ~> 0);
+  _ = b
+    .stream("events", "Stream events", Array[], (_, _, p) ~>
+      Success(Array[JSON.String(p.lastEventId.default("none"))])
+    )
+    .query("checkQuery", "Check query lastEventId", Array[], (_, _, p) ~>
+      Success(JSON.Bool(p.lastEventId.isNone()))
+    )
+    .mutation(
+      "checkMutation",
+      "Check mutation lastEventId",
+      Array[],
+      (_, _, p) ~> Success(JSON.Bool(p.lastEventId.isNone())),
+    );
+  rt = b.build().open{};
+  try {
+    // 1. Duplicate ?since= on StreamOp without explicit since param -> 400.
+    rDup = rt.dispatchHttp("GET", "/stream/events?since=1&since=2");
+    T.expectEq(rDup.status, 400);
+
+    // 2. Single ?since= still works on StreamOp.
+    rOne = rt.dispatchHttp("GET", "/stream/events?since=7");
+    T.expectEq(rOne.status, 200);
+    T.expectTrue(rOne.body.contains(`"7"`));
+
+    // 3. Last-Event-ID / ?since= never leaks into QueryOp or MutationOp.
+    rq = rt.dispatchHttp(
+      "GET",
+      "/query/checkQuery?since=42",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rq.status, 200);
+    T.expectEq(rq.body, "true");
+
+    rm = rt.dispatchHttp(
+      "POST",
+      "/mutation/checkMutation?since=42",
+      Map[],
+      "{}",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rm.status, 200);
+    T.expectEq(rm.body, "true")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
