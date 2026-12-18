@@ -216,6 +216,7 @@ def test_package_steps_and_skargo_override() -> None:
     assert skargo["env"]["SKC_COMPILE_WORKERS"] == "16"
     assert "--jobs 16 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
+    assert "dev-pkg-deps-v1" not in skargo["command"]
 
     for job_name in ("compiler", "compiler-tests", "skdb"):
         st = gp.build_job_step(job_name, candidate=True, image=img)
@@ -232,16 +233,46 @@ def test_package_steps_and_skargo_override() -> None:
         ("skiplang/semver", "semver"),
         ("skiplang/filin", "filin"),
         ("skiplang/prelude", "prelude"),
+        ("skiplang/sktest", "sktest"),
     ):
         step = gp.build_pkg_step(
             pkg_dir, pkg_name, "tests", candidate=True, image=img
         )
         assert step["agents"]["resource_class"] == "x86-4x8gi"
         assert step["env"]["SKIP_CAPACITY"] == "3G"
+        assert step["env"]["SKC_COMPILE_WORKERS"] == "4"
         assert step["depends_on"] == ["stage0"]
         assert gp.STAGE0_WORKSPACE_ARCHIVE in step["command"]
         assert gp.CANDIDATE_INSTALL_CMD in step["command"]
         assert "--jobs 4 --junit-dir test-results" in step["command"]
+        assert "dev-pkg-deps-v1-" in step["command"]
+        assert (
+            f"bin/ci_dev_deps_cache.sh seed .dev-pkg-deps {pkg_dir}/target"
+            in step["command"]
+        )
+        if pkg_dir in gp.DEV_PKG_DEPS_WRITERS:
+            assert (
+                f"bin/ci_dev_deps_cache.sh stage {pkg_dir}/target"
+                in step["command"]
+            )
+        else:
+            assert "bin/ci_dev_deps_cache.sh stage" not in step["command"]
+
+    # Non-candidate package pods overlap dev-pkg-deps restore with libbacktrace.
+    skjson = gp.build_pkg_step(
+        "skiplang/skjson", "skjson", "tests", candidate=False, image=img
+    )
+    assert (
+        'bin/ci_bk_cache.sh restore "$_dev_deps_key" .dev-pkg-deps &'
+        in skjson["command"]
+    )
+    assert skjson["env"]["BK_CACHE_CONTAINER_URL"] == gp.BK_CACHE_CONTAINER_URL
+
+    sqlparser = gp.build_pkg_step(
+        "skiplang/sqlparser", "sqlparser", "build", candidate=False, image=img
+    )
+    assert "dev-pkg-deps-v1-" in sqlparser["command"]
+    assert "bin/ci_dev_deps_cache.sh stage" not in sqlparser["command"]
 
     cc = gp.build_pkg_step(
         "skiplang/cc", "cc", "build", candidate=False, image=img
@@ -254,6 +285,7 @@ def test_package_steps_and_skargo_override() -> None:
     assert "depends_on" not in cc
     assert "artifact_paths" not in cc
     assert "bin/ci_package.sh build skiplang/cc" in cc["command"]
+    assert "dev-pkg-deps-v1-" not in cc["command"]
 
 
 def test_job_scoped_annotations() -> None:
@@ -413,15 +445,25 @@ def test_azure_blob_caches() -> None:
     assert wasm["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
     assert "skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)" in cmd
     assert "skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)" in cmd
+    assert "skdb-server-v1-$(bin/ci_skdb_server_cache.sh key)" in cmd
     assert cmd.index(gp.CANDIDATE_INSTALL_CMD) < cmd.index(
         "bin/ci_skdb_wasm_cache.sh key"
     )
     assert cmd.index("make test-wasm") < cmd.index(
         'bin/ci_bk_cache.sh save "$_skdb_wasm_key" sql/ts/dist/src/libskdb.wasm'
     )
+    assert cmd.index("make test-wasm") < cmd.index(
+        'bin/ci_bk_cache.sh save "$_skdb_srv_key" '
+        "sql/server/dev/build/libs/dev.jar"
+    )
     assert 'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then' in cmd
-    assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 2
+    assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 3
     assert "playwright-v1-$(uname -m)-${_pw_ver}" in cmd
+    assert cmd.index(
+        'bin/ci_bk_cache.sh restore "$_skdb_srv_key" . &'
+    ) < cmd.index(gp.CANDIDATE_INSTALL_CMD)
+    assert cmd.index('wait "$_p_restore_0"') < cmd.index("make test-wasm")
+    assert cmd.index("make test-wasm") < cmd.index('wait "$_p_save_0"')
     assert (
         'bin/ci_bk_cache.sh restore "$_pw_key" "$HOME/.cache/ms-playwright"'
         in cmd
@@ -439,6 +481,7 @@ def test_azure_blob_caches() -> None:
         st = gp.build_job_step(job_name, candidate=True, image=img)
         c = st["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
         assert st["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
+        assert st["env"]["SKC_COMPILE_WORKERS"] == "4"
         assert (
             "skipruntime-native-v1-$(bin/native_artifacts_cache_key.sh native)"
             in c
@@ -446,7 +489,10 @@ def test_azure_blob_caches() -> None:
         assert c.index(gp.CANDIDATE_INSTALL_CMD) < c.index(
             "native_artifacts_cache_key.sh native"
         )
-        assert f"--fallback-prefix npm-v1-{job_name}-" in c
+        assert c.index(f"--fallback-prefix npm-v1-{job_name}-") < c.index(
+            gp.CANDIDATE_INSTALL_CMD
+        )
+        assert 'wait "$_p_save_0"' in c
 
     nau = gp.build_job_step(
         "native-addon-unreleased", candidate=False, image=img

@@ -84,12 +84,24 @@ check_config() {
   return 0
 }
 
-# Exchange a Buildkite OIDC JWT for an Azure Storage bearer token.
+# Exchange a Buildkite OIDC JWT for an Azure Storage bearer token, caching the
+# token in a private per-pod file so jobs with multiple cache operations only
+# perform a single OIDC + Entra round trip.
 # Prints the bearer token on stdout; returns non-zero on failure.
 get_access_token() {
   local tenant_id="${BK_AZURE_TENANT_ID:-$DEFAULT_TENANT_ID}"
   local token_url="${BK_AZURE_TOKEN_URL:-https://login.microsoftonline.com/${tenant_id}/oauth2/v2.0/token}"
-  local oidc_token resp access_token err_desc
+  local token_file="${BK_CACHE_TOKEN_FILE-/tmp/.bk-cache-token-${BK_AZURE_CLIENT_ID}}"
+  local now exp cached_token oidc_token resp access_token expires_in err_desc tmp_tok
+
+  now=$(date +%s)
+  if [ -n "$token_file" ] && [ -f "$token_file" ]; then
+    IFS=$'\t' read -r exp cached_token < "$token_file" 2>/dev/null || true
+    if [[ "${exp:-}" =~ ^[0-9]+$ ]] && [ "$exp" -gt "$now" ] && [ -n "${cached_token:-}" ]; then
+      printf '%s' "$cached_token"
+      return 0
+    fi
+  fi
 
   if ! oidc_token=$(buildkite-agent oidc request-token --audience "$OIDC_AUDIENCE" 2>/dev/null) || [ -z "$oidc_token" ]; then
     log "WARNING: failed to request Buildkite OIDC token"
@@ -114,6 +126,20 @@ get_access_token() {
     [ -n "$err_desc" ] || err_desc="empty or invalid JSON response"
     log "WARNING: Entra OIDC token exchange rejected: ${err_desc}"
     return 1
+  fi
+
+  if [ -n "$token_file" ]; then
+    expires_in=$(printf '%s' "$resp" | jq -r '.expires_in // 3600' 2>/dev/null || echo 3600)
+    [[ "$expires_in" =~ ^[0-9]+$ ]] || expires_in=3600
+    exp=$(( now + expires_in - 300 ))
+    if [ "$exp" -gt "$now" ]; then
+      (
+        umask 077
+        tmp_tok=$(mktemp "${token_file}.XXXXXX" 2>/dev/null) || exit 0
+        printf '%s\t%s\n' "$exp" "$access_token" > "$tmp_tok"
+        mv -f "$tmp_tok" "$token_file"
+      ) 2>/dev/null || true
+    fi
   fi
 
   printf '%s' "$access_token"
@@ -591,6 +617,7 @@ STUB
     "${run_env[@]}"
     "BK_AZURE_CLIENT_ID=test-client-id"
     "BK_CACHE_CONTAINER_URL=https://mistralaibkcacheswe.blob.core.windows.net/test"
+    "BK_CACHE_TOKEN_FILE=${td}/token-cache"
   )
 
   # 1. Graceful no-op when BK_AZURE_CLIENT_ID is empty/unset.
@@ -722,6 +749,23 @@ PY
     "$self" exists key-v1-abc 2>/dev/null || rc=$?
   [ "$rc" -eq 3 ] || { echo "FAIL exists disabled: rc=$rc" >&2; return 1; }
   echo "ok   exists returns 0/1/3 for hit/miss/unavailable"
+
+  # 13. Cached Entra token is reused across calls without repeating OIDC exchange,
+  #     and refreshes when expired.
+  : > "$log_file"
+  env "${auth_env[@]}" "$self" exists key-v1-abc 2>/dev/null
+  if grep -q "oauth2/v2.0/token" "$log_file"; then
+    echo "FAIL cached token was not reused" >&2
+    return 1
+  fi
+  printf '1\tstale-token\n' > "$td/token-cache"
+  : > "$log_file"
+  env "${auth_env[@]}" "$self" exists key-v1-abc 2>/dev/null
+  if ! grep -q "oauth2/v2.0/token" "$log_file"; then
+    echo "FAIL expired token did not refresh" >&2
+    return 1
+  fi
+  echo "ok   bearer token cache reuses valid token and refreshes when expired"
 
   echo "ci_bk_cache.sh --selftest: all passed"
 }

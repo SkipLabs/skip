@@ -214,7 +214,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "submodules": False,
         "env": {"SKIP_CAPACITY": "3G"},
         "timeout": 15,
-        "commands": ["make check-fmt", "make check-sh", "make check-c"],
+        "commands": ["bin/ci_fast_checks.sh"],
     },
     "check-ts": {
         "label": ":typescript: check-ts",
@@ -333,7 +333,13 @@ JOBS: dict[str, dict[str, Any]] = {
             "PLAYWRIGHT_WORKERS": "8",
         },
         "candidate_toolchain": True,
-        "caches": ["skdb-bin", "skdb-wasm-bin", "npm", "playwright"],
+        "caches": [
+            "skdb-bin",
+            "skdb-wasm-bin",
+            "skdb-server",
+            "npm",
+            "playwright",
+        ],
         "timeout": 30,
         "test_results": True,
         "junit_env": {"PLAYWRIGHT_JUNIT_OUTPUT_NAME": "skdb-wasm.xml"},
@@ -349,6 +355,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
             "SKARGO_JOBS": "8",
+            "SKC_COMPILE_WORKERS": "4",
         },
         "candidate_toolchain": True,
         "caches": ["npm", "native"],
@@ -384,6 +391,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
             "SKARGO_JOBS": "8",
+            "SKC_COMPILE_WORKERS": "4",
         },
         "candidate_toolchain": True,
         "caches": ["npm", "native"],
@@ -455,7 +463,10 @@ PACKAGE_MODES: dict[str, dict[str, Any]] = {
     },
     "tests": {
         "size": "medium",
-        "env": {"SKIP_CAPACITY": "3G"},
+        "env": {
+            "SKIP_CAPACITY": "3G",
+            "SKC_COMPILE_WORKERS": "4",
+        },
     },
 }
 
@@ -469,6 +480,8 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
         "timeout": 30,
     },
 }
+
+DEV_PKG_DEPS_WRITERS = frozenset({"skiplang/sktest", "skiplang/prelude"})
 
 
 def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
@@ -761,14 +774,48 @@ def _base_step(
     return step
 
 
-def cache_commands(
+# Caches whose keys depend on the installed `/usr/bin/skc` toolchain and
+# therefore must run after `CANDIDATE_INSTALL_CMD` when `use_candidate=True`.
+TOOLCHAIN_DEPENDENT_CACHES = frozenset({"skdb-bin", "skdb-wasm-bin", "native"})
+
+
+def _parallel_blocks(blocks: list[list[str]], prefix: str) -> list[str]:
+    """Run independent shell command blocks concurrently and wait for all."""
+    non_empty = [b for b in blocks if b]
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        return list(non_empty[0])
+    lines: list[str] = []
+    pids: list[str] = []
+    for i, block in enumerate(non_empty):
+        if len(block) == 1:
+            lines.append(f"{block[0]} &")
+        else:
+            lines.append("(")
+            for line in block:
+                lines.append(f"  {line}")
+            lines.append(") &")
+        pid_var = f"_{prefix}_{i}"
+        lines.append(f"{pid_var}=$!")
+        pids.append(f"${pid_var}")
+    for pid in pids:
+        lines.append(f'wait "{pid}"')
+    return lines
+
+
+def _cache_parts(
     cache_name: str, job_key: str
-) -> tuple[list[str], list[str]]:
-    """Return (restore_lines, save_lines) for a named Azure Blob cache."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (key_lines, restore_lines, save_lines) for a named Azure cache.
+
+    `key_lines` run in the parent shell so key variables remain visible to
+    `save_lines` even when `restore_lines` execute in a background subshell.
+    """
     if cache_name == "stage0":
         return (
+            ['_stage0_key="stage0-v2-$(bin/ci_stage0_cache.sh key)"'],
             [
-                '_stage0_key="stage0-v2-$(bin/ci_stage0_cache.sh key)"',
                 'bin/ci_bk_cache.sh restore "$_stage0_key" .',
                 "if [ -d .stage0-runtime ]; then "
                 "rm -rf /tmp/stage0-runtime && "
@@ -809,7 +856,9 @@ def cache_commands(
         return (
             [
                 '_stage1_deps_key="stage1-deps-v1-'
-                '$(bin/ci_stage1_deps_cache.sh key)"',
+                '$(bin/ci_stage1_deps_cache.sh key)"'
+            ],
+            [
                 'bin/ci_bk_cache.sh restore "$_stage1_deps_key" .',
                 "bin/ci_stage1_deps_cache.sh normalize-mtimes",
             ],
@@ -819,7 +868,9 @@ def cache_commands(
         return (
             [
                 '_stage1_bin_key="stage1-bin-v1-'
-                '$(bin/ci_stage1_bin_cache.sh key-skc)"',
+                '$(bin/ci_stage1_bin_cache.sh key-skc)"'
+            ],
+            [
                 "rm -rf .stage1-bin",
                 'bin/ci_bk_cache.sh restore "$_stage1_bin_key" .stage1-bin',
                 "bin/ci_stage1_bin_cache.sh apply-skc .stage1-bin",
@@ -841,7 +892,9 @@ def cache_commands(
         return (
             [
                 '_stage1_aux_key="stage1-aux-v1-'
-                '$(bin/ci_stage1_bin_cache.sh key-aux)"',
+                '$(bin/ci_stage1_bin_cache.sh key-aux)"'
+            ],
+            [
                 'bin/ci_bk_cache.sh restore "$_stage1_aux_key" .',
             ],
             [
@@ -852,8 +905,8 @@ def cache_commands(
         )
     if cache_name == "skdb-bin":
         return (
+            ['_skdb_bin_key="skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)"'],
             [
-                '_skdb_bin_key="skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)"',
                 'bin/ci_bk_cache.sh restore "$_skdb_bin_key" .',
                 "bin/ci_skdb_bin_cache.sh touch",
             ],
@@ -865,12 +918,27 @@ def cache_commands(
     if cache_name == "skdb-wasm-bin":
         return (
             [
-                '_skdb_wasm_key="skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)"',
+                '_skdb_wasm_key="skdb-wasm-bin-v1-$(bin/ci_skdb_wasm_cache.sh key)"'
+            ],
+            [
                 'bin/ci_bk_cache.sh restore "$_skdb_wasm_key" .',
             ],
             [
                 'bin/ci_bk_cache.sh save "$_skdb_wasm_key" '
                 "sql/ts/dist/src/libskdb.wasm",
+            ],
+        )
+    if cache_name == "skdb-server":
+        return (
+            [
+                '_skdb_srv_key="skdb-server-v1-$(bin/ci_skdb_server_cache.sh key)"'
+            ],
+            [
+                'bin/ci_bk_cache.sh restore "$_skdb_srv_key" .',
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_skdb_srv_key" '
+                "sql/server/dev/build/libs/dev.jar",
             ],
         )
     if cache_name == "playwright":
@@ -879,6 +947,10 @@ def cache_commands(
                 'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then',
                 "  _pw_ver=$(jq -er '.packages[\"node_modules/playwright\"].version' package-lock.json)",
                 '  _pw_key="playwright-v1-$(uname -m)-${_pw_ver}"',
+                "fi",
+            ],
+            [
+                'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then',
                 '  bin/ci_bk_cache.sh restore "$_pw_key" "$HOME/.cache/ms-playwright"',
                 "fi",
             ],
@@ -892,7 +964,9 @@ def cache_commands(
         return (
             [
                 f'_native_key="skipruntime-{cache_name}-v1-'
-                f'$(bin/native_artifacts_cache_key.sh {cache_name})"',
+                f'$(bin/native_artifacts_cache_key.sh {cache_name})"'
+            ],
+            [
                 'bin/ci_bk_cache.sh restore "$_native_key" .',
             ],
             [
@@ -908,6 +982,8 @@ def cache_commands(
                 "cp package-lock.json /tmp/npm-cache-key",
                 f'_npm_key="{prefix}'
                 "$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)\"",
+            ],
+            [
                 f'bin/ci_bk_cache.sh restore "$_npm_key" "$HOME/.npm" '
                 f"--fallback-prefix {shlex.quote(prefix)}",
                 "bin/ci_npm_cache.sh mark || "
@@ -920,6 +996,14 @@ def cache_commands(
             ],
         )
     raise ValueError(f"Unknown cache recipe: {cache_name}")
+
+
+def cache_commands(
+    cache_name: str, job_key: str
+) -> tuple[list[str], list[str]]:
+    """Return (restore_lines, save_lines) for a named Azure Blob cache."""
+    key_lines, restore_lines, save_lines = _cache_parts(cache_name, job_key)
+    return ([*key_lines, *restore_lines], save_lines)
 
 
 def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
@@ -1038,9 +1122,37 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         if overlap_stage1_aux:
             cmds.append('wait "$_p_stage1_aux"')
     else:
-        cmds.extend(
-            parallel_workspace_fetch_lines(job.get("submodules"), archives)
-        )
+        pre_caches = [
+            c
+            for c in caches
+            if (not use_candidate) or (c not in TOOLCHAIN_DEPENDENT_CACHES)
+        ]
+        post_caches = [c for c in caches if c not in pre_caches]
+        pre_restore_blocks: list[list[str]] = []
+        for c in pre_caches:
+            key_lines, restore_lines, _ = _cache_parts(c, key)
+            cmds.extend(key_lines)
+            pre_restore_blocks.append(restore_lines)
+        if pre_restore_blocks:
+            fetch_blocks: list[list[str]] = []
+            sub_lines = submodule_lines(job.get("submodules"))
+            if sub_lines:
+                fetch_blocks.append(sub_lines)
+            for archive in archives:
+                fetch_blocks.append(
+                    [f'buildkite-agent artifact download "{archive}" .']
+                )
+            cmds.extend(
+                _parallel_blocks(
+                    [*fetch_blocks, *pre_restore_blocks], "p_fetch"
+                )
+            )
+            for archive in archives:
+                cmds.append(f"tar -xzf {shlex.quote(archive)}")
+        else:
+            cmds.extend(
+                parallel_workspace_fetch_lines(job.get("submodules"), archives)
+            )
     if use_candidate:
         cmds.append(CANDIDATE_INSTALL_CMD)
     if job.get("junit_env"):
@@ -1048,9 +1160,10 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         for var, filename in job["junit_env"].items():
             cmds.append(f'export {var}="$PWD/{JUNIT_DIR}/{filename}"')
 
-    save_cmds: list[str] = []
+    post_restore_blocks: list[list[str]] = []
+    save_blocks: list[list[str]] = []
     for cache_name in caches:
-        restore_lines, save_lines = cache_commands(cache_name, key)
+        key_lines, restore_lines, save_lines = _cache_parts(cache_name, key)
         already_restored = (
             (overlap_stage0 and cache_name == "stage0")
             or (
@@ -1059,13 +1172,23 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
             )
             or (overlap_stage1_bin and cache_name == "stage1-bin")
             or (overlap_stage1_aux and cache_name == "stage1-aux")
+            or (
+                not overlap_stage0
+                and (
+                    (not use_candidate)
+                    or (cache_name not in TOOLCHAIN_DEPENDENT_CACHES)
+                )
+            )
         )
         if not already_restored:
-            cmds.extend(restore_lines)
-        save_cmds.extend(save_lines)
+            cmds.extend(key_lines)
+            post_restore_blocks.append(restore_lines)
+        if save_lines:
+            save_blocks.append(save_lines)
 
+    cmds.extend(_parallel_blocks(post_restore_blocks, "p_restore"))
     cmds.extend(job["commands"])
-    cmds.extend(save_cmds)
+    cmds.extend(_parallel_blocks(save_blocks, "p_save"))
 
     if job.get("produces_workspace"):
         archive_parent = str(Path(WORKSPACE_ARCHIVE).parent)
@@ -1135,6 +1258,16 @@ def build_pkg_step(
     if shards > 1:
         label = f"{label} (%n/%t)"
 
+    use_dev_deps_cache = (not candidate_compiler) and pkg_dir != "skiplang/cc"
+    save_dev_deps_cache = (
+        use_dev_deps_cache
+        and mode == "tests"
+        and pkg_dir in DEV_PKG_DEPS_WRITERS
+    )
+    if use_dev_deps_cache:
+        for k, v in CACHE_ENV.items():
+            env.setdefault(k, v)
+
     deps = (
         ["compiler", "compiler-aux"]
         if candidate_compiler
@@ -1145,9 +1278,39 @@ def build_pkg_step(
         pkg_archives.extend([WORKSPACE_ARCHIVE, COMPILER_AUX_WORKSPACE_ARCHIVE])
     elif use_candidate:
         pkg_archives.append(STAGE0_WORKSPACE_ARCHIVE)
-    cmds = parallel_workspace_fetch_lines("libbacktrace", pkg_archives)
-    if use_candidate:
-        cmds.append(CANDIDATE_INSTALL_CMD)
+
+    target_dir = f"{pkg_dir}/target"
+    if use_dev_deps_cache and not use_candidate:
+        cmds = [
+            '_dev_deps_key="dev-pkg-deps-v1-$(bin/ci_dev_deps_cache.sh key)"',
+            "rm -rf .dev-pkg-deps",
+            'bin/ci_bk_cache.sh restore "$_dev_deps_key" .dev-pkg-deps &',
+            "_p_dev_deps=$!",
+            *parallel_workspace_fetch_lines("libbacktrace", pkg_archives),
+            'wait "$_p_dev_deps"',
+            "_dev_deps_hit=0",
+            "[ -d .dev-pkg-deps/dev-pkg-deps/.fingerprints ] && _dev_deps_hit=1",
+            "bin/ci_dev_deps_cache.sh normalize-mtimes",
+            f"bin/ci_dev_deps_cache.sh seed .dev-pkg-deps {shlex.quote(target_dir)}",
+            "rm -rf .dev-pkg-deps",
+        ]
+    else:
+        cmds = parallel_workspace_fetch_lines("libbacktrace", pkg_archives)
+        if use_candidate:
+            cmds.append(CANDIDATE_INSTALL_CMD)
+        if use_dev_deps_cache:
+            cmds.extend(
+                [
+                    '_dev_deps_key="dev-pkg-deps-v1-$(bin/ci_dev_deps_cache.sh key)"',
+                    "rm -rf .dev-pkg-deps",
+                    'bin/ci_bk_cache.sh restore "$_dev_deps_key" .dev-pkg-deps',
+                    "_dev_deps_hit=0",
+                    "[ -d .dev-pkg-deps/dev-pkg-deps/.fingerprints ] && _dev_deps_hit=1",
+                    "bin/ci_dev_deps_cache.sh normalize-mtimes",
+                    f"bin/ci_dev_deps_cache.sh seed .dev-pkg-deps {shlex.quote(target_dir)}",
+                    "rm -rf .dev-pkg-deps",
+                ]
+            )
 
     if mode == "tests":
         cc_flag = " --candidate-compiler" if candidate_compiler else ""
@@ -1163,6 +1326,22 @@ def build_pkg_step(
         cmds.append(pkg_cmd)
         artifact_paths = None
         junit_dir = None
+
+    if save_dev_deps_cache:
+        cmds.extend(
+            [
+                f'if [ "$_dev_deps_hit" -eq 0 ] && [ -d {shlex.quote(target_dir)}/.fingerprints ]; then',
+                "  _dd_rc=0",
+                '  bin/ci_bk_cache.sh exists "$_dev_deps_key" || _dd_rc=$?',
+                '  if [ "$_dd_rc" -eq 1 ]; then',
+                "    rm -rf .dev-pkg-deps-stage",
+                f"    bin/ci_dev_deps_cache.sh stage {shlex.quote(target_dir)} .dev-pkg-deps-stage",
+                '    bin/ci_bk_cache.sh save "$_dev_deps_key" -C .dev-pkg-deps-stage dev-pkg-deps',
+                "    rm -rf .dev-pkg-deps-stage",
+                "  fi",
+                "fi",
+            ]
+        )
 
     return _base_step(
         pkg_name,
