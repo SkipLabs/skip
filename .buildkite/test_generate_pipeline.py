@@ -213,6 +213,7 @@ def test_package_steps_and_skargo_override() -> None:
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in skargo["command"]
     assert skargo["agents"]["resource_class"] == "cpu-16x48gi"
     assert skargo["env"]["SKIP_CAPACITY"] == "12G"
+    assert skargo["env"]["SKC_COMPILE_WORKERS"] == "16"
     assert "--jobs 16 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
 
