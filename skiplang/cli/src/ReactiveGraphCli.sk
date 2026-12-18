@@ -94,7 +94,16 @@ mutable class ReactiveGraphCliSession(
     userCliInput = inputs.maybeGet(kCliInputsStage);
     inputs.set(kCliInputsStage, tx ~> {
       envOverride match {
-      | Some(envMap) -> envH.syncMap(tx, envMap)
+      | Some(envMap) ->
+        allowlist match {
+        | Some(names) ->
+          filtered = mutable Map<String, String>[];
+          for (name in names) {
+            envMap.maybeGet(name).each(v -> filtered.set(name, v))
+          };
+          envH.syncMap(tx, filtered)
+        | None() -> envH.syncMap(tx, envMap)
+        }
       | None() -> envH.sync(tx, allowlist)
       };
       flagsH.sync(tx, args);
@@ -111,8 +120,8 @@ mutable class ReactiveGraphCliSession(
           }
         }
       });
-      _ = fsH.refresh(tx, false);
-      userCliInput.each(fn -> fn(tx))
+      userCliInput.each(fn -> fn(tx));
+      _ = fsH.refresh(tx, false)
     });
     this.graph.run{targets, inputs => inputs.chill(), workers}
   }

@@ -493,4 +493,97 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
   }
 }
 
+@test
+fun testReactiveGraphCliEnvAllowlistAndExtraInputsOrder(): void {
+  tmpDir = `/tmp/skip_rcli_cg_allow_${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+  srcFile = Path.join(tmpDir, "data.txt");
+  FileSystem.writeTextFile(srcFile, "v1");
+
+  cmd = Cli.Command("cg-allow").reactiveArgs();
+  envMount = SKStore.DirName::create("/mnt/env/");
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  outDir = SKStore.DirName::create("/stage/out/");
+  outH = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    outDir,
+  );
+
+  try {
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(
+      args,
+      Cli.ReactiveCliConfig{envAllowlist => Some(Array["ALLOWED"])},
+    );
+    try {
+      session.addStage{
+        id => "worker",
+        deps => Array[
+          Cli.ReactiveGraphCli::mountEnv(envMount),
+          Cli.ReactiveGraphCli::mountFs(fsMount),
+        ],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/stage/trig/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile(srcFile))],
+          );
+          envH = Cli.ReactiveGraphCli::bindEnv(g, ups, envMount);
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount);
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outDir,
+            (r, w, k, vs) ~> {
+              p = vs.next().fromSome().value;
+              allowed = envH.getOr(r, "ALLOWED", "<none>");
+              blocked = envH.getOr(r, "BLOCKED", "<none>");
+              body = fsH.read(r, p).default("<missing>");
+              w.set(k, SKStore.StringFile(`${allowed}|${blocked}|${body}`))
+            },
+          )
+        },
+      };
+
+      // 1. envAllowlist must filter envOverride keys.
+      _ = session.run{
+        args,
+        watchedPaths => Some(Array[srcFile]),
+        envOverride => Some(Map["ALLOWED" => "ok", "BLOCKED" => "leak"]),
+      };
+      T.expectEq(
+        session.read("worker", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "ok|<none>|v1",
+      );
+
+      // 2. extraInputs["cli_inputs"] runs before fsH.refresh so disk edits made
+      //    inside the callback are observed on the very same run.
+      _ = session.run{
+        args,
+        envOverride => Some(Map["ALLOWED" => "ok", "BLOCKED" => "leak"]),
+        extraInputs => Map[
+          Cli.kCliInputsStage => _tx ~> {
+            FileSystem.writeTextFile(srcFile, "v2")
+          },
+        ],
+      };
+      T.expectEq(
+        session.read("worker", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "ok|<none>|v2",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;
