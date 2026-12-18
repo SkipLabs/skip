@@ -556,6 +556,8 @@ mutable class BuildRunner(
 
     host_triple = this.bctx.target_data.host_target.toString();
     ws_root = this.bctx.ws.package.root();
+    cc_entries_by_dest = mutable Map<String, mutable Vector<String>>[];
+    cc_seen_by_dest = mutable Map<String, mutable Set<String>>[];
 
     for (unit in active_roots) {
       root_pkg = unit.pkg;
@@ -773,15 +775,37 @@ mutable class BuildRunner(
         }
       });
       _ = this.check_cmd(p);
-      cc_dst = Path.join(layout.dest, "compile_commands.json");
+      dest_entries = cc_entries_by_dest.getOrAdd(layout.dest, () ->
+        mutable Vector<String>[]
+      );
+      dest_seen = cc_seen_by_dest.getOrAdd(layout.dest, () ->
+        mutable Set<String>[]
+      );
       if (FileSystem.exists(tagged_cc)) {
-        decl_write_atomic(cc_dst, FileSystem.readTextFile(tagged_cc))
-      } else if (FileSystem.exists(cc_dst)) {
-        _ = System.subprocess(Array["rm", "-f", "--", cc_dst])
+        for (entry in extract_json_array_elements(
+          FileSystem.readTextFile(tagged_cc),
+        )) {
+          if (dest_seen.maybeInsert(entry)) {
+            dest_entries.push(entry)
+          }
+        }
       };
       if (!check) {
         this.link_targets(unit);
         this.record_fingerprint_usage(unit)
+      }
+    };
+
+    for (dest => entries in cc_entries_by_dest) {
+      cc_dst = Path.join(dest, "compile_commands.json");
+      if (!entries.isEmpty()) {
+        merged_cc =
+          "[\n" +
+          entries.map(e -> `  ${e}`).collect(Array).join(",\n") +
+          "\n]\n";
+        decl_write_atomic(cc_dst, merged_cc)
+      } else if (FileSystem.exists(cc_dst)) {
+        _ = System.subprocess(Array["rm", "-f", "--", cc_dst])
       }
     };
 
@@ -1646,6 +1670,53 @@ private fun compute_hash(
 
 private fun dirname(path: String): String {
   path.splitLast("/").i0
+}
+
+// Extracts trimmed top-level elements from a JSON array string (used to merge
+// `compile_commands-*.json` files across multi-root declarative builds).
+private fun extract_json_array_elements(json: String): Array<String> {
+  trimmed = json.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
+    return Array[]
+  };
+  chars = trimmed.chars();
+  n = chars.size();
+  out = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  depth = 0;
+  in_str = false;
+  escaped = false;
+  for (i in Range(1, n - 1)) {
+    c = chars[i];
+    if (in_str) {
+      cur.push(c);
+      if (escaped) {
+        !escaped = false
+      } else if (c == '\\') {
+        !escaped = true
+      } else if (c == '"') {
+        !in_str = false
+      }
+    } else if (c == '"') {
+      !in_str = true;
+      cur.push(c)
+    } else if (c == '{' || c == '[') {
+      !depth = depth + 1;
+      cur.push(c)
+    } else if (c == '}' || c == ']') {
+      !depth = depth - 1;
+      cur.push(c)
+    } else if (c == ',' && depth == 0) {
+      elem = String::fromChars(cur.toArray()).trim();
+      if (!elem.isEmpty()) out.push(elem);
+      cur.clear()
+    } else {
+      cur.push(c)
+    }
+  };
+  last = String::fromChars(cur.toArray()).trim();
+  if (!last.isEmpty()) out.push(last);
+  out.toArray()
 }
 
 fun dedup_static_libs_last_seen(raw: Array<String>): Array<String> {

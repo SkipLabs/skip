@@ -1642,4 +1642,85 @@ version = "0.1.0"
   }
 }
 
+@test
+fun test_declarative_multi_root_merges_compile_commands_json(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_merge_cc_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "multirootcc"
+version = "0.1.0"
+
+[lib]
+
+[[bin]]
+name = "app1"
+main = "App1.main"
+
+[build]
+[[build.c]]
+name = "native_helper"
+target = "native"
+sources = ["native/helper.c"]
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "native/helper.c"),
+    "#include <stdint.h>\nint64_t helper_val(void) { return 7; }\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module App1;
+@cpp_extern("helper_val")
+@no_alloc
+native fun helperVal(): Int;
+fun main(): void { print_string(helperVal().toString()) }
+module end;
+`,
+  );
+
+  try {
+    // Build both --lib and --bin in one invocation (2 roots with distinct
+    // `.declbuild` output paths for helper.c). Both entries must be merged into
+    // `compile_commands.json` rather than overwritten by the last root.
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib", "--bin", "app1"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `multi-root build failed:\n${p_build.stdout}\n${p_build.stderr}`,
+    );
+
+    cc_path = Path.join(pkg_dir, "target/host/dev/compile_commands.json");
+    T.expectTrue(
+      FileSystem.exists(cc_path),
+      `expected merged compile_commands.json at ${cc_path}`,
+    );
+    cc_txt = FileSystem.readTextFile(cc_path);
+    T.expectTrue(
+      cc_txt.contains("libmultirootcc-") && cc_txt.contains(".sklib.declbuild"),
+      `expected lib root entry in merged compile_commands.json:\n${cc_txt}`,
+    );
+    T.expectTrue(
+      cc_txt.contains("app1-") || cc_txt.contains("__merged-"),
+      `expected bin root entry in merged compile_commands.json:\n${cc_txt}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
