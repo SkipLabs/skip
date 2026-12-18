@@ -4371,7 +4371,11 @@ mutable class Context private {
   ): void {
     this.requireWritable();
     baseId = dirName.id.base();
-    this.!dirs = this.dirs.setMeta(baseId, DirMeta(label, description));
+    meta = DirMeta(label, description);
+    if (this.dirs.meta.maybeGet(baseId) == Some(meta)) {
+      return void
+    };
+    this.!dirs = this.dirs.setMeta(baseId, meta);
     if (Telemetry.isEnabled()) {
       Telemetry.emitDirMeta(
         baseId.hi.toInt(),

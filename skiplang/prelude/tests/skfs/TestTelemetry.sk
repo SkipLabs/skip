@@ -166,14 +166,21 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
     };
     _ = Telemetry.drain();
 
-    // Re-emitting DirMeta records the dictionary event with alias & description.
+    // Re-emitting DirMeta records the dictionary event with alias & description,
+    // while repeating identical metadata is deduplicated.
+    ctx.setDirMeta(
+      outH.dirName,
+      Some("telem_pure_alias"),
+      Some("Doubled values"),
+    );
     ctx.setDirMeta(
       outH.dirName,
       Some("telem_pure_alias"),
       Some("Doubled values"),
     );
     metaOut = Telemetry.drain();
-    T.expectTrue(metaOut.contains("\"e\":\"dir_meta\""));
+    metaLines = parseNonEmptyLines(metaOut);
+    T.expectEq(countLinesMatching(metaLines, "\"e\":\"dir_meta\""), 1);
     T.expectTrue(metaOut.contains("\"alias\":\"telem_pure_alias\""));
     T.expectTrue(metaOut.contains("\"desc\":\"Doubled values\""));
 
