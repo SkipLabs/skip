@@ -487,6 +487,49 @@ static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
   return NULL;
 }
 
+#ifdef __wasm__
+static void (*sk32_grow_hook)(uintptr_t) = NULL;
+
+void sk_memory_set_grow_hook(void (*hook)(uintptr_t)) {
+  sk32_grow_hook = hook;
+}
+
+#define SK32_WASM_MAX_PAGES 65535U
+#define SK32_WASM_GROW_MIN_PAGES 1024U  // 64 MiB
+
+static int sk32_try_wasm_grow(uintptr_t aligned, size_t bytes,
+                              uintptr_t limit) {
+  size_t cur_pages = __builtin_wasm_memory_size(0);
+  if (cur_pages >= SK32_WASM_MAX_PAGES) return 0;
+  uintptr_t wasm_end = (uintptr_t)cur_pages * 65536U;
+  // Only grow when `limit` matches the full Wasm linear memory end (no active
+  // obstack carved from the top and no artificial test cap on `heap_end`).
+  if (limit != wasm_end) return 0;
+  if (bytes > UINTPTR_MAX - aligned) return 0;
+  uintptr_t needed_end = aligned + bytes;
+  if (needed_end <= wasm_end) return 1;
+  size_t need_pages = (size_t)(((needed_end - wasm_end) + 65535U) / 65536U);
+  size_t avail_pages = SK32_WASM_MAX_PAGES - cur_pages;
+  if (need_pages > avail_pages) return 0;
+  size_t grow_pages = need_pages < SK32_WASM_GROW_MIN_PAGES
+                          ? SK32_WASM_GROW_MIN_PAGES
+                          : need_pages;
+  if (grow_pages > avail_pages) grow_pages = avail_pages;
+  size_t prev = __builtin_wasm_memory_grow(0, grow_pages);
+  if (prev == (size_t)-1 && grow_pages > need_pages) {
+    prev = __builtin_wasm_memory_grow(0, need_pages);
+  }
+  if (prev == (size_t)-1) return 0;
+  uintptr_t new_limit = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+  if (sk32_grow_hook != NULL) {
+    sk32_grow_hook(new_limit);
+  } else if (heap_end != NULL) {
+    heap_end = (unsigned char*)new_limit;
+  }
+  return 1;
+}
+#endif
+
 static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc,
                             int skip_seg_coalesce) {
   uintptr_t aligned = 0;
@@ -551,7 +594,26 @@ static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc,
       coalesced = sk32_coalesce_with_large_blocks(is_persistent, bytes);
       if (coalesced != NULL) return coalesced;
     }
-    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    int grew = 0;
+#ifdef __wasm__
+    {
+      uintptr_t cur2 = (uintptr_t)bump_pointer;
+      if (cur2 <= UINTPTR_MAX - SK32_SEG_MASK) {
+        uintptr_t aligned2 = (cur2 + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+        uintptr_t limit2 = (uintptr_t)heap_end;
+        if (limit2 == 0) {
+          limit2 = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
+        }
+        if (sk32_try_wasm_grow(aligned2, bytes, limit2)) {
+          aligned = aligned2;
+          grew = 1;
+        }
+      }
+    }
+#endif
+    if (!grew) {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
   }
   bump_pointer = (unsigned char*)(aligned + bytes);
   return (void*)aligned;

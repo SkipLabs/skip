@@ -105,6 +105,14 @@ static void release_segs_oom_hook(void) {
 
 static void dummy_gc_oom_hook(void) {}
 
+static int grow_hook_calls = 0;
+static uintptr_t grow_hook_last_limit = 0;
+static void test_grow_hook(uintptr_t new_limit) {
+  grow_hook_calls++;
+  grow_hook_last_limit = new_limit;
+  heap_end = (unsigned char*)new_limit;
+}
+
 int check_wasm_segments_and_dedup(void) {
   // 1. Separate 64 KiB segments for graph vs noscan.
   void* g = sk_palloc(64);
@@ -739,6 +747,38 @@ int check_wasm_segments_and_dedup(void) {
     for (size_t i = 0; i < seg_n; i++) {
       sk_free_size(seg_held[i], SK32_SEG_SIZE);
     }
+  }
+
+  // 14. Wasm32 linear memory growth fallback: refusal when limit != wasm_end,
+  //     grow hook invocation, and minimal growth past wasm_end - aligned(bump).
+  {
+    size_t pages_before = __builtin_wasm_memory_size(0);
+    uintptr_t wasm_end = (uintptr_t)pages_before * 65536U;
+    uintptr_t aligned =
+        ((uintptr_t)bump_pointer + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    // Request the full current linear memory size so neither bump nor
+    // coalescing existing free segments/large blocks can satisfy it without
+    // growing Wasm32 linear memory.
+    size_t req = (size_t)wasm_end;
+
+    // Must refuse when limit != wasm_end (e.g. active top-of-heap obstack).
+    if (sk32_try_wasm_grow(aligned, req, wasm_end - 65536U) != 0) return 65;
+    if (__builtin_wasm_memory_size(0) != pages_before) return 66;
+
+    // Must grow and invoke grow hook when limit == wasm_end.
+    grow_hook_calls = 0;
+    grow_hook_last_limit = 0;
+    sk_memory_set_grow_hook(test_grow_hook);
+    heap_end = (unsigned char*)wasm_end;
+    void* grown = sk_malloc(req);
+    size_t pages_after = __builtin_wasm_memory_size(0);
+    sk_memory_set_grow_hook(NULL);
+    if (grown == NULL || pages_after <= pages_before) return 67;
+    if (grow_hook_calls != 1) return 68;
+    if (grow_hook_last_limit != (uintptr_t)pages_after * 65536U) return 69;
+    if ((uintptr_t)heap_end != (uintptr_t)pages_after * 65536U) return 70;
+    sk_free_size(grown, req);
+    heap_end = (unsigned char*)((uintptr_t)pages_after * 65536U);
   }
 
   if (total_size != baseline_total_size) return 36;
