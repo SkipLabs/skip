@@ -2207,6 +2207,19 @@ base class EagerDir protected {
   ): void {
     f match {
     | parallel @ ParallelMapper _ ->
+      if (context.asyncCache.isSome() && parallel.serial.isSome()) {
+        static::mapData(
+          context,
+          oldVec,
+          parent,
+          childName,
+          timeStack,
+          parallel.serialMapper(),
+          acc,
+          rangeOpt,
+        );
+        return void
+      };
       // Keep nonworker rows on the ordinary streaming iterator. Looking up
       // each unchanged state key again would turn this pass into O(n log n).
       parallel.serial.each(serial -> {
@@ -3748,7 +3761,11 @@ base class EagerDir protected {
           serialMaps = parentMaps.map(p ->
             p.mapper match {
             | parallel @ ParallelMapper _ ->
-              p with {mapper => parallel.serialMapper()}
+              if (parallel.serial.isSome()) {
+                p with {mapper => parallel.serialMapper()}
+              } else {
+                p with {mapper => LambdaMapper((_, _, _, _) ~> void)}
+              }
             | _ -> p
             }
           );

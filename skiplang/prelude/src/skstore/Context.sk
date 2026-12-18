@@ -3075,7 +3075,7 @@ mutable class Context private {
   mutable fun checkPendingAsyncCalls(dirName: DirName): void {
     if (this.hasPendingAsyncCalls(dirName)) {
       if (this.parallelReadOnly) {
-        throw ParallelContextUnavailable()
+        throw AsyncCallPending()
       };
       if (this.currentArrow().isSome()) {
         this.markCurrentArrowPending();
@@ -5786,6 +5786,7 @@ mutable class Context private {
     dirs = this.dirs;
     oneShot = this.oneShot;
     releasedDirs = this.oneShotReleasedDirs;
+    pendingDirs = this.asyncData.pendingDirs;
     template = static{
       dirs,
       tick => this.tick,
@@ -5793,6 +5794,7 @@ mutable class Context private {
       persistents => this.persistents,
       sessionMutationSeq => this.sessionMutationSeq,
       parallelReadOnly => true,
+      asyncData => AsyncData{pendingDirs},
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       dependencyMode => this.dependencyMode,
@@ -5820,6 +5822,7 @@ mutable class Context private {
         }
       },
       template,
+      pendingDirs,
     )
   }
 
