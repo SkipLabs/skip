@@ -144,6 +144,8 @@ private fun appErrorToJsonRpcCode(err: ServiceError): Int {
   | 404 -> -32004
   | 405 -> -32005
   | 409 -> -32009
+  | 413 -> -32013
+  | 414 -> -32014
   | 415 -> -32015
   | 429 -> -32029
   | s if (s >= 400 && s < 500) -> -32000
@@ -304,6 +306,36 @@ extension class ReactiveService {
 }
 
 extension mutable class ServiceRuntime {
+  private mutable fun callRpcOperation(
+    op: Operation<Handles>,
+    params: Params,
+  ): Result<OpResponse, ServiceError> {
+    this.callResponse(op.name, params) match {
+    | Failure(err) -> Failure(err)
+    | Success(resp) ->
+      op match {
+      | StreamOp _ ->
+        this.service.limits.maxSseEvents match {
+        | Some(limit) ->
+          resp match {
+          | JsonResponse(JSON.Array(items), _, _) if (items.size() > limit) ->
+            return Failure(
+              ServiceError(
+                500,
+                "stream_limit_exceeded",
+                `SSE stream exceeded maximum of ${limit} events`,
+              ),
+            )
+          | _ -> void
+          }
+        | None() -> void
+        }
+      | _ -> void
+      };
+      Success(resp)
+    }
+  }
+
   // Typed in-memory Skip-to-Skip RPC dispatch (zero JSON parsing on the hot path).
   mutable fun dispatchRpc(req: RpcRequest): RpcResponse {
     this.service.byName.maybeGet(req.opName) match {
@@ -325,7 +357,7 @@ extension mutable class ServiceRuntime {
           if (t.isEmpty()) None() else Some(t)
         });
         enriched = req.params.withContext(principal, lastEventId);
-        this.callResponse(req.opName, enriched) match {
+        this.callRpcOperation(op, enriched) match {
         | Success(resp) ->
           status = resp match {
           | JsonResponse(_, s, _) -> s
@@ -426,7 +458,9 @@ extension mutable class ServiceRuntime {
           ),
         )
       };
-      Params::validate(op.params, rawParams) match {
+      Params::validate(op.params, rawParams){
+        strict => this.service.strictParams,
+      } match {
       | Failure(err) ->
         if (!hasId) return None();
         safe = err.sanitizedForHttp();
@@ -438,7 +472,7 @@ extension mutable class ServiceRuntime {
           if (t.isEmpty()) None() else Some(t)
         });
         enriched = validated.withContext(principal, lastEventId);
-        this.callResponse(methodName, enriched) match {
+        this.callRpcOperation(op, enriched) match {
         | Failure(err) ->
           if (!hasId) return None();
           safe = err.sanitizedForHttp();
@@ -489,6 +523,19 @@ extension mutable class ServiceRuntime {
         Some(safe.toJson()),
       ).encode()
     | Success(h) -> h
+    };
+    this.service.limits.maxBodyBytes match {
+    | Some(limit) if (String.byteSize(payload).toInt() > limit) ->
+      safe = ServiceError::payloadTooLarge(
+        `Request body exceeds limit of ${limit} bytes`,
+      ).sanitizedForHttp();
+      return jsonRpcErrorObj(
+        JSON.Null(),
+        appErrorToJsonRpcCode(safe),
+        safe.message,
+        Some(safe.toJson()),
+      ).encode()
+    | _ -> void
     };
     decoded = try {
       Success(JSON.decode(payload.trim()))

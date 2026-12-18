@@ -382,4 +382,118 @@ fun testSkapiRpcEdgeCasesProtoValidationAndErrorCodes(): void {
   T.expectTrue(jsonColFailed)
 }
 
+@test
+fun testWave9RpcLimitsAndStrictParams(): void {
+  b = Skapi.ServiceBuilder::create("rpc-lim", "1.0.0", "RPC limits", _ ~> 0)
+    .strictParams(true)
+    .limits(
+      Skapi.RequestLimits{maxBodyBytes => Some(96), maxSseEvents => Some(2)},
+    );
+  _ = b
+    .query(
+      "echo",
+      "Echo key",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+      ],
+      (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+    )
+    .stream(
+      "events",
+      "Emit n events",
+      Array[
+        Skapi.ParamSpec{
+          name => "n",
+          kind => Skapi.PInt(),
+          required => false,
+          defaultValue => Some(JSON.IntNumber(1)),
+        },
+      ],
+      (_, _, p) ~> {
+        out = mutable Vector<JSON.Value>[];
+        for (i in Range(0, p.getInt("n"))) {
+          out.push(JSON.IntNumber(i))
+        };
+        Success(out.toArray())
+      },
+    );
+  rt = b.build().open{};
+  try {
+    // 1. maxBodyBytes enforced in dispatchJsonRpc before decoding (even with padding).
+    okResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(okResp["result"].expectString(), "a");
+
+    bigPayload =
+      "                                                                        " +
+      `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":2}`;
+    bigResp = JSON.decode(rt.dispatchJsonRpc(bigPayload)).expectObject();
+    T.expectEq(bigResp["error"].expectObject()["code"].expectInt(), -32013);
+    T.expectEq(
+      bigResp["error"]
+        .expectObject()
+        ["data"].expectObject()
+        ["error"].expectObject()
+        ["code"].expectString(),
+      "payload_too_large",
+    );
+
+    // 2. strictParams rejects unknown named params in JSON-RPC 2.0 with -32602.
+    strictResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a","extra":1},"id":3}`,
+      ),
+    ).expectObject();
+    T.expectEq(strictResp["error"].expectObject()["code"].expectInt(), -32602);
+    T.expectTrue(
+      strictResp["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("Unknown parameter 'extra'"),
+    );
+
+    // 3. maxSseEvents enforced on StreamOp in both dispatchJsonRpc and dispatchRpc.
+    okStream = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"events","params":{"n":2},"id":4}`,
+      ),
+    ).expectObject();
+    T.expectEq(okStream["result"].expectArray().value.size(), 2);
+
+    overJsonRpc = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"events","params":{"n":3},"id":5}`,
+      ),
+    ).expectObject();
+    T.expectEq(overJsonRpc["error"].expectObject()["code"].expectInt(), -32603);
+    T.expectEq(
+      overJsonRpc["error"]
+        .expectObject()
+        ["data"].expectObject()
+        ["error"].expectObject()
+        ["code"].expectString(),
+      "stream_limit_exceeded",
+    );
+
+    overRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "s-1",
+        "events",
+        Skapi.Params(Map["n" => JSON.IntNumber(3)]),
+      ),
+    );
+    T.expectEq(overRpc.status, 500);
+    T.expectEq(overRpc.result.fromFailure().code, "stream_limit_exceeded")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
