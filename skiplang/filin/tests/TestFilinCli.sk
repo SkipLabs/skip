@@ -730,7 +730,12 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
       "-lweakdef",
     ],
   );
-  T.expectTrue(wsErr.contains("delegating to"));
+  // On x86_64 `-fno-pie` emits a direct non-GOT relocation so filin delegates;
+  // on aarch64 clang uses GOT relocations and filin links it directly. Either
+  // way `weak_shared_fn` must resolve to 77 (never silently 0 / -1).
+  if (runCmd(Array["uname", "-m"]) == "x86_64") {
+    T.expectTrue(wsErr.contains("delegating to"))
+  };
   T.expectEq("77", runCmd(Array[weakSoOut]));
 
   // 8. Fallback linker strips `--filin-verbose` when `filin` itself receives
@@ -1029,6 +1034,65 @@ fun testReactiveCreateFromDirsAndErrorRecovery(): void {
   T.expectFalse(FileSystem.exists(`${wasmOut}.filin.db`));
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testResolveExternalLinkSpecCrossTargetFlags(): void {
+  statusStr = (st: Filin.FilinGraphStatus) ->
+    st match {
+    | Filin.FilinGraphOk() -> "ok"
+    | Filin.FilinGraphIdle() -> "idle"
+    | Filin.FilinGraphFallback(r) -> `fallback(${r})`
+    | Filin.FilinGraphFailed(m) -> `failed(${m})`
+    };
+  // 1. Linux aarch64 `-EL` must be accepted without falling back.
+  elfSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["-EL", "-o", "/tmp/out_aarch64", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(elfSpec.status), "ok");
+
+  // 2. Wasm32 `-allow-undefined`, `--export-if-defined=...`, `-export=...`, and
+  //    `-mllvm <arg>` EH flags must all be accepted.
+  wasmSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array[
+      "-o",
+      "/tmp/out.wasm",
+      "--no-entry",
+      "-allow-undefined",
+      "--export-if-defined=SKIP_gc_get_frame",
+      "-export=skip_main",
+      "-mllvm",
+      "-wasm-enable-eh",
+      "-mllvm",
+      "-exception-model=wasm",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(wasmSpec.status), "ok");
+  wcfg = wasmSpec.wasmConfig.fromSome();
+  T.expectTrue(wcfg.allowUndefined);
+  T.expectTrue(wcfg.exports.contains("SKIP_gc_get_frame"));
+  T.expectTrue(wcfg.exports.contains("skip_main"));
+
+  // 3. macOS clang 21+ `-mllvm -enable-linkonceodr-outlining` must be accepted.
+  machoSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatMachO(),
+    Array[
+      "-o",
+      "/tmp/out_macho",
+      "-undefined",
+      "dynamic_lookup",
+      "-mllvm",
+      "-enable-linkonceodr-outlining",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(machoSpec.status), "ok")
 }
 
 module end;
