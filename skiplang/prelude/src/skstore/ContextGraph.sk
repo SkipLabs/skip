@@ -3074,7 +3074,7 @@ mutable class ContextGraph private {
         !stageDivergedDuringMerge = stageDivergedDuringMerge.set(id)
       };
 
-      if (!forkChanged && !upstreamsChanged) {
+      if (!forkChanged && !upstreamsChanged && !parentChanged) {
         mergedSnaps.set(id, parentSnap);
         mergedLineageGens.set(id, curLineageGen);
         mergedEditCounts.set(id, curEditCount);
@@ -3463,6 +3463,9 @@ class DefaultGraphForkSynchronizer(
   fun syncStage(
     input: GraphStageSyncInput,
   ): Result<(Context, Bool), .Exception> {
+    if (!input.forkChanged && !input.upstreamsChanged) {
+      return Success((input.parentSnap, false))
+    };
     if (!input.parentChanged && !input.upstreamsChanged) {
       return Success((input.forkSnap, input.forkChanged))
     };

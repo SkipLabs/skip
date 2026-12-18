@@ -3295,4 +3295,66 @@ fun testContextGraphForkMergeDoesNotPoisonReconciledInSession(): void {
   }
 }
 
+@test
+fun testContextGraphForkStrictRejectsUntouchedParentChangedStage(): void {
+  aDir = SKStore.DirName::create("/cgf_strict/a/");
+  zDir = SKStore.DirName::create("/cgf_strict/z/");
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aDir);
+  zH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, zDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "z",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        zDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    },
+  };
+  _ = graph.run{};
+
+  // Fork contains both `a` and `z`. Fork mutates ONLY `z`, while parent
+  // concurrently mutates `a` (untouched by fork).
+  fk = graph.fork{};
+  _ = fk.run{
+    targets => Some(Array["z"]),
+    inputs => Map["z" => tx ~> tx.set(zH, SKStore.IID(1), SKStore.IntFile(20))],
+  };
+  _ = graph.run{
+    targets => Some(Array["a"]),
+    inputs => Map["a" => tx ~> tx.set(aH, SKStore.IID(1), SKStore.IntFile(2))],
+  };
+
+  // StrictGraphForkSynchronizer MUST reject because `a` in S advanced on parent!
+  strictRes = fk.merge{synchronizer => SKStore.StrictGraphForkSynchronizer()};
+  strictRes match {
+  | Failure(SKStore.GraphForkConflict(sid, _)) -> T.expectEq(sid, "a")
+  | _ ->
+    T.fail(
+      "StrictGraphForkSynchronizer must reject untouched parent-changed stage in S",
+    )
+  };
+
+  // DefaultGraphForkSynchronizer still merges cleanly, preserving parent's `a`
+  // and committing fork's `z`.
+  T.expectTrue(fk.merge{}.isSuccess());
+  T.expectEq(graph.read("a", ctx -> cgfReadInt(ctx, aDir, 1)), Some(2));
+  T.expectEq(graph.read("z", ctx -> cgfReadInt(ctx, zDir, 1)), Some(20));
+  graph.close()
+}
+
 module end;
