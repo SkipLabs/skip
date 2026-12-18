@@ -710,4 +710,79 @@ fun testWave9RpcErrorSanitizationOpResponseAndLastEventIdScoping(): void {
   }
 }
 
+@test
+fun testWave9ProtoSpecKeywordsUnderscoresAndDeterminism(): void {
+  // 1. Keyword service name auto-escapes package to `f_service`, and keyword /
+  //    underscore-only param names escape cleanly without empty JSON names.
+  b = Skapi.ServiceBuilder::create("service", "1.0.0", "kw", _ ~> 0);
+  _ = b.query(
+    "query",
+    "Uses Proto3 keywords and underscore-only param names",
+    Array[
+      Skapi.ParamSpec{name => "map", kind => Skapi.PString(), required => true},
+      Skapi.ParamSpec{
+        name => "optional",
+        kind => Skapi.PInt(),
+        required => false,
+      },
+      Skapi.ParamSpec{name => "_", kind => Skapi.PString(), required => true},
+      Skapi.ParamSpec{name => "__", kind => Skapi.PBool(), required => false},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  svc = b.build();
+  spec1 = svc.protoSpec();
+  spec2 = svc.protoSpec();
+  T.expectEq(spec1, spec2);
+  T.expectTrue(spec1.contains(`package f_service;`));
+  T.expectTrue(spec1.contains(`service Service {`));
+  T.expectTrue(spec1.contains(`  string f_map = 1;`));
+  T.expectTrue(spec1.contains(`  optional int64 f_optional = 2;`));
+  T.expectTrue(spec1.contains(`  string field_3 = 3;`));
+  T.expectTrue(spec1.contains(`  optional bool field_4 = 4;`));
+
+  // 2. Underscore-only service name falls back to `package skapi_service;`.
+  bUnder = Skapi.ServiceBuilder::create("___", "1.0.0", "u", _ ~> 0);
+  _ = bUnder.query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  T.expectTrue(bUnder.build().protoSpec().contains(`package skapi_service;`));
+
+  // 3. Explicit package names with Proto3 keywords or underscore-only segments rejected.
+  for (badPkg in Array[
+    "service",
+    "message",
+    "package",
+    "a.import.b",
+    "a.syntax.b",
+    "_",
+    "a._.b",
+  ]) {
+    failed = false;
+    try {
+      _ = svc.protoSpec(Some(badPkg))
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed, `expected protoSpec to reject package '${badPkg}'`)
+  };
+
+  // 4. Escaped keyword colliding with explicit `f_map` parameter detected.
+  bCol = Skapi.ServiceBuilder::create("kwcol", "1.0.0", "c", _ ~> 0);
+  _ = bCol.query(
+    "q",
+    "q",
+    Array[
+      Skapi.ParamSpec{name => "map", kind => Skapi.PString()},
+      Skapi.ParamSpec{name => "f_map", kind => Skapi.PString()},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  colFailed = false;
+  try {
+    _ = bCol.build().protoSpec()
+  } catch {
+  | _ -> !colFailed = true
+  };
+  T.expectTrue(colFailed)
+}
+
 module end;

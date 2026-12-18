@@ -27,12 +27,50 @@ private fun isValidProtoIdent(s: String): Bool {
   !chars.isEmpty() && isProtoIdentStart(chars[0]) && chars.all(isProtoIdentChar)
 }
 
+private fun hasProtoAlnum(s: String): Bool {
+  s.chars().any(c ->
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  )
+}
+
+private fun isProtoReservedKeyword(s: String): Bool {
+  s match {
+  | "syntax" | "edition" | "import" | "weak" | "public" | "package" | "option"
+  | "inf" | "nan" | "true" | "false" | "repeated" | "optional" | "required"
+  | "message" | "enum" | "service" | "rpc" | "returns" | "stream" | "oneof"
+  | "map" | "reserved" | "to" | "max" | "extensions" | "extend" | "group"
+  | "bool" | "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64"
+  | "fixed32" | "fixed64" | "sfixed32" | "sfixed64" | "float" | "double"
+  | "string" | "bytes" ->
+    true
+  | _ -> false
+  }
+}
+
+private fun protoFieldNumber(idx: Int): Int {
+  raw = idx + 1;
+  num = if (raw >= 19000) raw + 1000 else raw;
+  invariant(
+    num >= 1 && num <= 536870911,
+    `Protobuf field number ${num} exceeds maximum allowed value (536870911)`,
+  );
+  num
+}
+
 private fun validateProtoPackage(pkg: String): void {
   invariant(!pkg.isEmpty(), "Protobuf package name cannot be empty");
   for (seg in pkg.split(".")) {
     invariant(
       isValidProtoIdent(seg),
       `Invalid Protobuf package name '${pkg}' (segment '${seg}' must match [A-Za-z_][A-Za-z0-9_]*)`,
+    );
+    invariant(
+      hasProtoAlnum(seg),
+      `Invalid Protobuf package name '${pkg}' (segment '${seg}' must contain an alphanumeric character)`,
+    );
+    invariant(
+      !isProtoReservedKeyword(seg),
+      `Invalid Protobuf package name '${pkg}' (segment '${seg}' is a reserved Protobuf keyword)`,
     )
   }
 }
@@ -47,9 +85,12 @@ private fun sanitizeProtoIdent(s: String, fallback: String): String {
     }
   };
   res = String::fromChars(out.toArray());
-  if (res.isEmpty()) {
+  if (res.isEmpty() || !hasProtoAlnum(res)) {
     fallback
-  } else if (!isProtoIdentStart(res.chars()[0])) {
+  } else if (
+    !isProtoIdentStart(res.chars()[0]) ||
+    isProtoReservedKeyword(res)
+  ) {
     `f_${res}`
   } else {
     res
@@ -271,6 +312,12 @@ extension class ReactiveService {
         );
         jsonName = protoFieldJsonName(fieldName);
         invariant(
+          !jsonName.isEmpty(),
+          `Protobuf JSON field name in '${
+            op.name
+          }' cannot be empty for parameter '${p.name}'`,
+        );
+        invariant(
           seenJsonFields.maybeInsert(jsonName),
           `Protobuf JSON field name collision in '${op.name}': parameter '${
             p.name
@@ -285,7 +332,7 @@ extension class ReactiveService {
             `${paramTypeToProto(p.kind)} ${fieldName}`
           }
         };
-        lines.push(`  ${fieldDecl} = ${idx + 1};`)
+        lines.push(`  ${fieldDecl} = ${protoFieldNumber(idx)};`)
       };
       lines.push("}");
       op match {
