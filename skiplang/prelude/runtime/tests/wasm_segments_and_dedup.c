@@ -548,6 +548,60 @@ int check_wasm_segments_and_dedup(void) {
     }
   }
 
+  // 12. Redundant post-GC sk32_coalesce_free_segs_for scan avoidance:
+  //     when GC frees 0 segments, neither the post-GC branch nor sk32_bump_segs
+  //     entry may re-scan sk32_free_segs.
+  {
+    void* seg_held[128];
+    size_t seg_n = 0;
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 52;
+    void* lg_held[64];
+    size_t lg_sz[64];
+    size_t lg_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+    // Create 4 non-contiguous 64 KiB segments separated by held guards.
+    void* noncontig[4];
+    void* guards[4];
+    for (int i = 0; i < 4; i++) {
+      noncontig[i] = sk_malloc(SK32_SEG_SIZE);
+      guards[i] = sk_malloc(SK32_SEG_SIZE);
+    }
+    for (int i = 0; i < 4; i++) sk_free_size(noncontig[i], SK32_SEG_SIZE);
+    // Two contiguous 128 KiB blocks so allocation succeeds via fallback.
+    void* a = sk_malloc(128 * 1024);
+    void* b = sk_malloc(128 * 1024);
+    sk_free_size(a, 128 * 1024);
+    sk_free_size(b, 128 * 1024);
+
+    sk_memory_set_gc_oom_hook(dummy_gc_oom_hook);
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    sk32_coalesce_bitmap_scans = 0;
+    void* got = sk_malloc(256 * 1024);
+    heap_end = saved_end;
+    sk_memory_set_gc_oom_hook(NULL);
+    // Only pre-GC scan (1) + post-drain scan (1) = 2 (not 4).
+    if (got != a || sk32_coalesce_bitmap_scans != 2) return 53;
+    sk_free_size(got, 256 * 1024);
+
+    for (int i = 0; i < 4; i++) sk_free_size(guards[i], SK32_SEG_SIZE);
+    for (size_t i = 0; i < lg_n; i++) {
+      sk_free_size(lg_held[i], lg_sz[i]);
+    }
+    for (size_t i = 0; i < seg_n; i++) {
+      sk_free_size(seg_held[i], SK32_SEG_SIZE);
+    }
+  }
+
   if (total_size != baseline_total_size) return 36;
   return 0;
 }
