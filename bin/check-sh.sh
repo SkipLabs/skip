@@ -36,7 +36,7 @@ esac
 
 run_shellcheck() {
   find . \( -name node_modules -o -name libbacktrace -o -name tnt-tpch \) -prune -o \
-    -name "*.sh" -print0 | xargs -0 shellcheck --exclude SC2181 --exclude SC2002
+    -name "*.sh" -print0 | xargs -0 -P "$MAX_JOBS" -n 8 shellcheck --exclude SC2181 --exclude SC2002
 }
 
 run_merge_bot_selftest() {
