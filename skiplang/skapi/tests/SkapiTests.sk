@@ -1376,4 +1376,109 @@ fun testSkapiStrictParamsAndOpenApiAdditionalProperties(): void {
   }
 }
 
+@test
+fun testSkapiRequestLimitsEnforced(): void {
+  // Negative limit is rejected at build time.
+  badLimitsFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badlim", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxBodyBytes => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badLimitsFailed = true
+  };
+  T.expectTrue(badLimitsFailed);
+
+  // defaultHttp() preset has sensible positive defaults.
+  defLim = Skapi.RequestLimits::defaultHttp();
+  T.expectTrue(defLim.maxPathBytes.isSome());
+  T.expectTrue(defLim.maxQueryBytes.isSome());
+  T.expectTrue(defLim.maxQueryParams.isSome());
+  T.expectTrue(defLim.maxBodyBytes.isSome());
+  T.expectTrue(defLim.maxSseEvents.isSome());
+
+  b = Skapi.ServiceBuilder::create("lim", "1.0.0", "lim", _ ~> void).limits(
+    Skapi.RequestLimits{
+      maxPathBytes => Some(16),
+      maxQueryBytes => Some(12),
+      maxQueryParams => Some(2),
+      maxBodyBytes => Some(24),
+      maxSseEvents => Some(2),
+    },
+  );
+  _ = b
+    .query(
+      "q",
+      "query",
+      Array[Skapi.ParamSpec{name => "t", kind => Skapi.PStringArray()}],
+      (_, _, _) ~> Success(JSON.Bool(true)),
+    )
+    .mutation(
+      "m",
+      "mutation",
+      Array[Skapi.ParamSpec{name => "k", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("k"))),
+    )
+    .stream(
+      "s",
+      "stream",
+      Array[
+        Skapi.ParamSpec{
+          name => "n",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(2)),
+        },
+      ],
+      (_, _, p) ~> {
+        n = p.getInt("n");
+        out = mutable Vector<JSON.Value>[];
+        for (i in Range(0, n)) out.push(JSON.IntNumber(i));
+        Success(out.toArray())
+      },
+    );
+  rt = b.build().open{};
+  try {
+    // Within limits succeeds.
+    T.expectEq(rt.dispatchHttp("GET", "/query/q?t=a&t=b").status, 200);
+    T.expectEq(
+      rt.dispatchHttp("POST", "/mutation/m", Map[], `{"k":"ok"}`).status,
+      200,
+    );
+    T.expectEq(rt.dispatchHttp("GET", "/stream/s?n=2").status, 200);
+
+    // Path exceeding maxPathBytes -> 414 URI Too Long.
+    rPath = rt.dispatchHttp("GET", "/query/abcdefghijklmnop");
+    T.expectEq(rPath.status, 414);
+
+    // Query exceeding maxQueryBytes -> 414 URI Too Long.
+    rQueryLen = rt.dispatchHttp("GET", "/query/q?t=0123456789abc");
+    T.expectEq(rQueryLen.status, 414);
+
+    // Query params exceeding maxQueryParams -> 400 Bad Request (raw and map).
+    rQueryCnt = rt.dispatchHttp("GET", "/query/q?t=1&t=2&t=3");
+    T.expectEq(rQueryCnt.status, 400);
+    rMapCnt = rt.dispatchHttpMulti(
+      "GET",
+      "/query/q",
+      Map["t" => Array["1", "2", "3"]],
+    );
+    T.expectEq(rMapCnt.status, 400);
+
+    // Body exceeding maxBodyBytes -> 413 Payload Too Large (HTTP and callJson).
+    bigBody = `{"k":"012345678901234567890"}`;
+    rBody = rt.dispatchHttp("POST", "/mutation/m", Map[], bigBody);
+    T.expectEq(rBody.status, 413);
+    rCallJson = rt.callJson("m", bigBody);
+    T.expectTrue(rCallJson.isFailure());
+    T.expectEq(rCallJson.fromFailure().status, 413);
+
+    // SSE events exceeding maxSseEvents -> 500 with stream_limit_exceeded code.
+    rSse = rt.dispatchHttp("GET", "/stream/s?n=3");
+    T.expectEq(rSse.status, 500);
+    T.expectTrue(rSse.body.contains("stream_limit_exceeded"), rSse.body)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

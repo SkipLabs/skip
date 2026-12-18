@@ -127,7 +127,15 @@ private fun isValidUtf8(bytes: Array<UInt8>): Bool {
   true
 }
 
-private fun percentDecode(s: String, plusAsSpace: Bool = false): ?String {
+private fun percentDecode(
+  s: String,
+  plusAsSpace: Bool = false,
+  maxBytes: ?Int = None(),
+): ?String {
+  maxBytes match {
+  | Some(limit) if (String.byteSize(s).toInt() > limit) -> return None()
+  | _ -> void
+  };
   bytes = s.bytes();
   out = mutable Vector<UInt8>[];
   i = 0;
@@ -158,20 +166,40 @@ private fun percentDecode(s: String, plusAsSpace: Bool = false): ?String {
 
 private fun parseRawQueryString(
   rawQuery: String,
+  maxQueryBytes: ?Int = None(),
+  maxQueryParams: ?Int = None(),
 ): Result<Map<String, Array<String>>, ServiceError> {
+  maxQueryBytes match {
+  | Some(limit) if (String.byteSize(rawQuery).toInt() > limit) ->
+    return Failure(
+      ServiceError::uriTooLong(`Query string exceeds limit of ${limit} bytes`),
+    )
+  | _ -> void
+  };
   if (rawQuery.isEmpty()) return Success(Map[]);
   acc = mutable Map<String, mutable Vector<String>>[];
+  paramCount = 0;
   for (part in rawQuery.split("&")) {
     if (part.isEmpty()) continue;
+    !paramCount = paramCount + 1;
+    maxQueryParams match {
+    | Some(limit) if (paramCount > limit) ->
+      return Failure(
+        ServiceError::badRequest(
+          `Too many query parameters (maximum ${limit})`,
+        ),
+      )
+    | _ -> void
+    };
     (rawKey, rawVal) = part.splitFirst("=");
-    k = percentDecode(rawKey, true) match {
+    k = percentDecode(rawKey, true, maxQueryBytes) match {
     | Some(decoded) -> decoded
     | None() ->
       return Failure(
         ServiceError::badRequest("Invalid UTF-8 in query string key"),
       )
     };
-    v = percentDecode(rawVal, true) match {
+    v = percentDecode(rawVal, true, maxQueryBytes) match {
     | Some(decoded) -> decoded
     | None() ->
       return Failure(
@@ -252,6 +280,14 @@ class ServiceError(
     ServiceError(409, "conflict", message)
   }
 
+  static fun payloadTooLarge(message: String): ServiceError {
+    ServiceError(413, "payload_too_large", message)
+  }
+
+  static fun uriTooLong(message: String): ServiceError {
+    ServiceError(414, "uri_too_long", message)
+  }
+
   static fun internal(message: String): ServiceError {
     ServiceError(500, "internal_error", message)
   }
@@ -282,6 +318,46 @@ class ServiceError(
     } else {
       this
     }
+  }
+}
+
+class RequestLimits{
+  maxPathBytes: ?Int = None(),
+  maxQueryBytes: ?Int = None(),
+  maxQueryParams: ?Int = None(),
+  maxBodyBytes: ?Int = None(),
+  maxSseEvents: ?Int = None(),
+} {
+  static fun unlimited(): RequestLimits {
+    RequestLimits{}
+  }
+
+  static fun defaultHttp(): RequestLimits {
+    RequestLimits{
+      maxPathBytes => Some(8192),
+      maxQueryBytes => Some(8192),
+      maxQueryParams => Some(128),
+      maxBodyBytes => Some(1048576),
+      maxSseEvents => Some(10000),
+    }
+  }
+
+  fun validate(): void {
+    this.maxPathBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxPathBytes must be non-negative")
+    );
+    this.maxQueryBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxQueryBytes must be non-negative")
+    );
+    this.maxQueryParams.each(n ->
+      invariant(n >= 0, "RequestLimits.maxQueryParams must be non-negative")
+    );
+    this.maxBodyBytes.each(n ->
+      invariant(n >= 0, "RequestLimits.maxBodyBytes must be non-negative")
+    );
+    this.maxSseEvents.each(n ->
+      invariant(n >= 0, "RequestLimits.maxSseEvents must be non-negative")
+    )
   }
 }
 
@@ -756,7 +832,17 @@ class Params(values: Map<String, JSON.Value>) {
     jsonStr: String,
   ){
     strict: Bool = false,
+    maxBodyBytes: ?Int = None(),
   }: Result<Params, ServiceError> {
+    maxBodyBytes match {
+    | Some(limit) if (String.byteSize(jsonStr).toInt() > limit) ->
+      return Failure(
+        ServiceError::payloadTooLarge(
+          `Request body exceeds limit of ${limit} bytes`,
+        ),
+      )
+    | _ -> void
+    };
     trimmed = jsonStr.trim();
     if (trimmed.isEmpty()) {
       return static::validate(specs, Map[]){strict}
@@ -816,6 +902,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
   buildGraph: mutable SKStore.GraphContext ~> Handles,
   private ops: mutable Vector<Operation<Handles>>,
   private mutable strictParamsEnabled: Bool = false,
+  private mutable requestLimits: RequestLimits = RequestLimits::unlimited(),
 ) {
   static fun create(
     name: String,
@@ -824,6 +911,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
     buildGraph: mutable SKStore.GraphContext ~> Handles,
   ){
     strictParams: Bool = false,
+    limits: RequestLimits = RequestLimits::unlimited(),
   }: mutable ServiceBuilder<Handles> {
     mutable ServiceBuilder(
       name,
@@ -832,11 +920,17 @@ mutable class ServiceBuilder<Handles: frozen> private (
       buildGraph,
       mutable Vector[],
       strictParams,
+      limits,
     )
   }
 
   mutable fun strictParams(enabled: Bool = true): mutable this {
     this.!strictParamsEnabled = enabled;
+    this
+  }
+
+  mutable fun limits(limits: RequestLimits): mutable this {
+    this.!requestLimits = limits;
     this
   }
 
@@ -880,6 +974,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
   }
 
   readonly fun build(): ReactiveService<Handles> {
+    this.requestLimits.validate();
     byName = mutable Map<String, Operation<Handles>>[];
     ordered = this.ops.toArray();
     for (op in ordered) {
@@ -951,7 +1046,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
       this.buildGraph,
       ordered,
       byName.chill(),
-    ){strictParams => this.strictParamsEnabled}
+    ){strictParams => this.strictParamsEnabled, limits => this.requestLimits}
   }
 }
 
@@ -964,6 +1059,7 @@ class ReactiveService<Handles: frozen>(
   byName: Map<String, Operation<Handles>>,
 ){
   strictParams: Bool = false,
+  limits: RequestLimits = RequestLimits::unlimited(),
 } {
   // Derive a full Cli.Command with subcommands and typed flags directly from
   // the declared service operations. Pass `includeStoreArgs => false` when
@@ -1483,6 +1579,7 @@ mutable class ServiceRuntime<Handles: frozen>(
     | Some(op) ->
       Params::fromJsonString(op.params, jsonBody){
         strict => this.service.strictParams,
+        maxBodyBytes => this.service.limits.maxBodyBytes,
       } match {
       | Failure(err) -> Failure(err)
       | Success(params) -> this.call(opName, params).map(v -> v.encode())
@@ -1561,11 +1658,25 @@ mutable class ServiceRuntime<Handles: frozen>(
     bodyJson: String = "",
   ): HttpResponse {
     meth = method.uppercase();
+    limits = this.service.limits;
     (rawPath, rawQuery) = path.splitFirst("?");
+    limits.maxPathBytes match {
+    | Some(limit) if (String.byteSize(rawPath).toInt() > limit) ->
+      return static::errorHttpResponse(
+        ServiceError::uriTooLong(
+          `Request path exceeds limit of ${limit} bytes`,
+        ),
+      )
+    | _ -> void
+    };
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
     } else {
-      parsedQ = parseRawQueryString(rawQuery) match {
+      parsedQ = parseRawQueryString(
+        rawQuery,
+        limits.maxQueryBytes,
+        limits.maxQueryParams,
+      ) match {
       | Failure(err) -> return static::errorHttpResponse(err)
       | Success(q) -> q
       };
@@ -1577,6 +1688,21 @@ mutable class ServiceRuntime<Handles: frozen>(
         for (k => vs in queryParams) merged.set(k, vs);
         merged.chill()
       }
+    };
+    limits.maxQueryParams match {
+    | Some(limit) ->
+      totalParams = 0;
+      for (_ => vs in effectiveQuery) {
+        !totalParams = totalParams + vs.size();
+        if (totalParams > limit) {
+          return static::errorHttpResponse(
+            ServiceError::badRequest(
+              `Too many query parameters (maximum ${limit})`,
+            ),
+          )
+        }
+      }
+    | None() -> void
     };
 
     if (rawPath == "/openapi.json") {
@@ -1591,7 +1717,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
     if (rawPath.startsWith("/query/")) {
-      name = percentDecode(rawPath.stripPrefix("/query/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/query/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1625,7 +1755,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     };
     if (rawPath.startsWith("/mutation/")) {
-      name = percentDecode(rawPath.stripPrefix("/mutation/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/mutation/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1644,6 +1778,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         };
         Params::fromJsonString(op.params, bodyJson){
           strict => this.service.strictParams,
+          maxBodyBytes => limits.maxBodyBytes,
         } match {
         | Failure(err) -> static::errorHttpResponse(err)
         | Success(params) ->
@@ -1659,7 +1794,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     };
     if (rawPath.startsWith("/stream/")) {
-      name = percentDecode(rawPath.stripPrefix("/stream/")) match {
+      name = percentDecode(
+        rawPath.stripPrefix("/stream/"),
+        false,
+        limits.maxPathBytes,
+      ) match {
       | Some(decoded) -> decoded
       | None() ->
         return static::errorHttpResponse(
@@ -1684,8 +1823,19 @@ mutable class ServiceRuntime<Handles: frozen>(
           this.callStream(name, params) match {
           | Failure(err) -> static::errorHttpResponse(err)
           | Success(events) ->
-            sse = events.map(formatSseEvent).join("");
-            HttpResponse(200, "text/event-stream", sse)
+            limits.maxSseEvents match {
+            | Some(limit) if (events.size() > limit) ->
+              static::errorHttpResponse(
+                ServiceError(
+                  500,
+                  "stream_limit_exceeded",
+                  `SSE stream exceeded maximum of ${limit} events`,
+                ),
+              )
+            | _ ->
+              sse = events.map(formatSseEvent).join("");
+              HttpResponse(200, "text/event-stream", sse)
+            }
           }
         }
       | _ ->
