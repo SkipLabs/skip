@@ -26,6 +26,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -467,6 +468,47 @@ char* SKIP_strftime(char* formatp, int64_t timestamp) {
   struct tm tm;
   localtime_r((time_t*)&timestamp, &tm);
   return SKIP_unix_strftime(formatp, (char*)&tm);
+}
+
+static bool sk_localtime_for_date(struct tm* local, uint32_t year,
+                                  uint32_t month, uint32_t day) {
+  memset(local, 0, sizeof(*local));
+  int64_t tm_year = (int64_t)year - 1900;
+  int64_t tm_mon = (int64_t)month - 1;
+  if (tm_year < INT_MIN || tm_year > INT_MAX || tm_mon < INT_MIN ||
+      tm_mon > INT_MAX || day > (uint32_t)INT_MAX) {
+    return false;
+  }
+  struct tm tm_info;
+  memset(&tm_info, 0, sizeof(tm_info));
+  tm_info.tm_year = (int)tm_year;
+  tm_info.tm_mon = (int)tm_mon;
+  tm_info.tm_mday = (int)day;
+  tm_info.tm_isdst = -1;
+  tm_info.tm_wday = -1;
+  time_t t = mktime(&tm_info);
+  if (t == (time_t)-1 && tm_info.tm_wday == -1) {
+    return false;
+  }
+  return localtime_r(&t, local) != nullptr;
+}
+
+int32_t SKIP_localetimezone(uint32_t year, uint32_t month, uint32_t day) {
+  struct tm local;
+  if (!sk_localtime_for_date(&local, year, month, day)) {
+    return 0;
+  }
+  return (int32_t)local.tm_gmtoff;
+}
+
+char* SKIP_localetimezonename(uint32_t year, uint32_t month, uint32_t day) {
+  char buffer[128];
+  struct tm local;
+  if (!sk_localtime_for_date(&local, year, month, day)) {
+    return sk_string_create("", 0);
+  }
+  size_t size = strftime(buffer, sizeof(buffer), "%Z", &local);
+  return sk_string_create(buffer, size);
 }
 
 char* SKIP_getcwd() {
