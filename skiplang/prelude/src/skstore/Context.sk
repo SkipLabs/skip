@@ -4407,6 +4407,7 @@ mutable class Context private {
         }
       | Some(ld @ LazyDir _) if (ld.typed().hasOverlayBase()) ->
         oldLazy = ld.typed();
+        oldLazy.clearLocalDeps(this);
         if (oldLazy.totalEntryBytes() > 0) {
           this.adjustLazyCachedBytes(-oldLazy.totalEntryBytes())
         };
@@ -4693,17 +4694,22 @@ mutable class Context private {
           flatBase.dirs.nextFreshDirSeq,
         ),
       };
+      flatDeps = flatBase.deps;
       for (dir in this.dirs.values()) {
         flatDir: Dir = dir match {
         | ed @ EagerDir _ -> ed.squashToFlat(flatTick)
-        | ld @ LazyDir _ -> ld.typed().squashToFlat()
+        | ld @ LazyDir _ ->
+          (flatLazy, removedLazyDeps) = ld.typed().squashToFlatWithDeps(this);
+          for ((arrow, oldReads) in removedLazyDeps) {
+            !flatDeps = flatDeps.removeMany(oldReads.iterator(), arrow)
+          };
+          flatLazy
         };
         !flatDirs = flatDirs.set(flatTick, dir.getDirName(), flatDir)
       };
       // Merge base deps (excluding arrows overridden/materialized in `this`)
       // with ALL of `this.deps` (including ReadFilters, size/isEmpty/files dir
       // tags, and LazyDir readers).
-      flatDeps = flatBase.deps;
       for (arrow in ov.materializedArrows) {
         this.unsafeMaybeGetDir(arrow.childName) match {
         | Some(_cd @ EagerDir _) ->

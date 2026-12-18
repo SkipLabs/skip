@@ -4944,4 +4944,62 @@ fun testContextGraphPromotedOverlaySquashesAndNonOverlayCloneNoRebaseLoop(): voi
   }
 }
 
+@test
+fun testOverlayContextLazyDirWithOverlayBaseAndSquashPreservesInvalidation(): void {
+  base = SKStore.Context::mcreate{};
+  cfg = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/ov_lzy/cfg/"),
+    Array[(SKStore.IID(0), SKStore.StringFile("host"))],
+  );
+  lzy = SKStore.LHandle::create(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    base,
+    SKStore.DirName::create("/ov_lzy/l/"),
+    (c, _, k) ~>
+      Array[
+        SKStore.StringFile(`${cfg.get(c, SKStore.IID(0)).value}:${k.value}`),
+      ]
+    ,
+  );
+  T.expectEq(lzy.get(base, SKStore.SID("a")).value, "host:a");
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // TLazyDir.keys() reflects base keys before override.
+  T.expectTrue(
+    ov.unsafeGetLazyDir(lzy.dirName).typed().keys().contains(SKStore.SID("a")),
+  );
+  cfg.writeArray(ov, SKStore.IID(0), Array[SKStore.StringFile("wasm")]);
+  ov.update();
+  // Key "a" is invalidated in ov (NOT re-read yet).
+  T.expectFalse(
+    ov.unsafeGetLazyDir(lzy.dirName).typed().keys().contains(SKStore.SID("a")),
+  );
+
+  // Base populates an unrelated key "b" in lzy (puts lzy in changedDirNames!).
+  T.expectEq(lzy.get(base, SKStore.SID("b")).value, "host:b");
+  base.update();
+
+  // advanceBase swaps lzy's overlayBase via withOverlayBase — must NOT wipe
+  // overlayInvalidated or serve stale "host:a" after squash()!
+  T.expectTrue(ov.advanceBase(base.clone()) is SKStore.AdvanceSynced());
+  ov.update();
+  T.expectTrue(
+    ov
+      .unsafeGetLazyDir(lzy.dirName)
+      .typed()
+      .getArrayRaw(SKStore.SID("a"))
+      .isEmpty(),
+  );
+
+  flat = ov.squash();
+  T.expectEq(lzy.get(flat, SKStore.SID("a")).value, "wasm:a");
+  // Key "b" was also computed against base's cfg[0]="host" -> stale in flat
+  // and must recompute to "wasm:b" rather than returning stale "host:b"!
+  T.expectEq(lzy.get(flat, SKStore.SID("b")).value, "wasm:b")
+}
+
 module end;
