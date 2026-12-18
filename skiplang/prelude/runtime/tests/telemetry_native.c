@@ -84,7 +84,44 @@ static void test_main_thread_atexit_flush(void) {
   assert(strstr(buf, "\"msg\":\"atexit-hello\"") != NULL);
 }
 
+static void test_deep_span_stack_nesting(void) {
+  SKIP_telemetry_configure(1, 0, SK_TELEM_SINK_BUFFER, 2);
+  char* drained0 = SKIP_telemetry_drain();
+  free_test_sk_string(drained0);
+
+  enum { kDepth = 100 };
+  int64_t ids[kDepth];
+  char* kind = sk_string_create("nested", 6);
+  SKIP_telemetry_set_tick(500);
+  for (int i = 0; i < kDepth; i++) {
+    SKIP_telemetry_set_tick(1000 + i);
+    ids[i] = SKIP_telemetry_start(0, 10 + i, 20 + i, kind);
+    assert(ids[i] > 0);
+  }
+  assert(g_tls.span_depth == kDepth);
+  // Unwind in reverse order with zero caller-supplied prev_* args: every level
+  // (including levels > 64) must restore its exact enclosing tick/id/dir.
+  for (int i = kDepth - 1; i >= 0; i--) {
+    SKIP_telemetry_end(ids[i], 0, 0, 0, -1, -1);
+    assert(SKIP_telemetry_active_tick() == 1000 + i);
+    assert(SKIP_telemetry_active_id() == (i == 0 ? 0 : ids[i - 1]));
+    if (i > 0) {
+      assert(g_tls.active_dir_hi == (uint64_t)(10 + i - 1));
+      assert(g_tls.active_dir_lo == (uint64_t)(20 + i - 1));
+    } else {
+      assert(g_tls.active_dir_hi == 0);
+      assert(g_tls.active_dir_lo == 0);
+    }
+  }
+  assert(g_tls.span_depth == 0);
+  free_test_sk_string(kind);
+  SKIP_telemetry_configure(0, SK_TELEM_LEVEL_OFF, SK_TELEM_SINK_NULL, 2);
+  char* drained = SKIP_telemetry_drain();
+  free_test_sk_string(drained);
+}
+
 int main(void) {
   test_main_thread_atexit_flush();
+  test_deep_span_stack_nesting();
   return 0;
 }

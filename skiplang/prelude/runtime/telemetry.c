@@ -27,6 +27,9 @@ extern void SKIP_print_error_raw(char* s);
 
 #define SK_TELEM_LEVEL_OFF 4
 #define SK_TELEM_SPAN_STACK_MAX 64
+#ifdef SKIP64
+#define SK_TELEM_SPAN_DYN_MAX 4096U
+#endif
 
 #ifdef SKIP32
 #define SK_TELEM_WASM_CAP 65536
@@ -162,6 +165,8 @@ typedef struct {
   size_t span_depth;
   size_t span_base;
 #ifdef SKIP64
+  sk_telem_span_frame_t* span_dyn;
+  size_t span_dyn_cap;
   sk_telem_worker_frame_t* saved_frame;
   size_t skipped_worker_frames;
   int dtor_registered;
@@ -250,6 +255,11 @@ static void sk_telem_tls_dtor(void* arg) {
     tls->buf = NULL;
     tls->len = 0;
     tls->cap = 0;
+  }
+  if (tls->span_dyn != NULL) {
+    free(tls->span_dyn);
+    tls->span_dyn = NULL;
+    tls->span_dyn_cap = 0;
   }
   while (tls->saved_frame != NULL) {
     sk_telem_worker_frame_t* f = tls->saved_frame;
@@ -628,6 +638,50 @@ int64_t SKIP_telemetry_active_id(void) {
   return (int64_t)g_tls.active_id;
 }
 
+static sk_telem_span_frame_t* sk_telem_span_at(sk_telem_tls_t* tls,
+                                               size_t idx) {
+  if (idx < SK_TELEM_SPAN_STACK_MAX) {
+    return &tls->span_stack[idx];
+  }
+#ifdef SKIP64
+  size_t dyn_idx = idx - SK_TELEM_SPAN_STACK_MAX;
+  if (dyn_idx < tls->span_dyn_cap && tls->span_dyn != NULL) {
+    return &tls->span_dyn[dyn_idx];
+  }
+#endif
+  return NULL;
+}
+
+static sk_telem_span_frame_t* sk_telem_span_push(sk_telem_tls_t* tls) {
+  if (tls->span_depth < SK_TELEM_SPAN_STACK_MAX) {
+    return &tls->span_stack[tls->span_depth++];
+  }
+#ifdef SKIP64
+  size_t dyn_idx = tls->span_depth - SK_TELEM_SPAN_STACK_MAX;
+  if (dyn_idx >= SK_TELEM_SPAN_DYN_MAX) {
+    return NULL;
+  }
+  if (dyn_idx >= tls->span_dyn_cap) {
+    size_t new_cap = tls->span_dyn_cap == 0 ? 64U : tls->span_dyn_cap * 2U;
+    if (new_cap > SK_TELEM_SPAN_DYN_MAX) {
+      new_cap = SK_TELEM_SPAN_DYN_MAX;
+    }
+    sk_telem_span_frame_t* nb = (sk_telem_span_frame_t*)realloc(
+        tls->span_dyn, new_cap * sizeof(sk_telem_span_frame_t));
+    if (nb == NULL) {
+      return NULL;
+    }
+    tls->span_dyn = nb;
+    tls->span_dyn_cap = new_cap;
+    sk_telem_register_dtor(tls);
+  }
+  tls->span_depth++;
+  return &tls->span_dyn[dyn_idx];
+#else
+  return NULL;
+#endif
+}
+
 int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
                              char* kind) {
   sk_telem_cfg_t cfg = sk_telem_load_cfg();
@@ -636,8 +690,8 @@ int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
   uint64_t id = sk_telem_next_id();
   uint64_t pid = parent_id > 0 ? (uint64_t)parent_id : tls->active_id;
 
-  if (tls->span_depth < SK_TELEM_SPAN_STACK_MAX) {
-    sk_telem_span_frame_t* sf = &tls->span_stack[tls->span_depth++];
+  sk_telem_span_frame_t* sf = sk_telem_span_push(tls);
+  if (sf != NULL) {
     sf->id = id;
     sf->prev_id = tls->active_id;
     sf->prev_tick = tls->active_tick;
@@ -708,13 +762,13 @@ void SKIP_telemetry_end(int64_t id, int64_t prev_id, int64_t prev_dir_hi,
   // parent frame.
   int restored = 0;
   for (size_t i = tls->span_depth; i > tls->span_base; i--) {
-    if (tls->span_stack[i - 1].id == (uint64_t)id) {
-      sk_telem_span_frame_t sf = tls->span_stack[i - 1];
+    sk_telem_span_frame_t* sf = sk_telem_span_at(tls, i - 1);
+    if (sf != NULL && sf->id == (uint64_t)id) {
       tls->span_depth = i - 1;
-      tls->active_id = sf.prev_id;
-      tls->active_dir_hi = sf.prev_dir_hi;
-      tls->active_dir_lo = sf.prev_dir_lo;
-      tls->active_tick = sf.prev_tick;
+      tls->active_id = sf->prev_id;
+      tls->active_dir_hi = sf->prev_dir_hi;
+      tls->active_dir_lo = sf->prev_dir_lo;
+      tls->active_tick = sf->prev_tick;
       restored = 1;
       break;
     }
