@@ -1623,10 +1623,12 @@ mutable class AsyncData{
   }
 }
 
-/* Thrown by registerAsyncCall after the call has been recorded in AsyncData.
+/* Thrown by asyncCall after the call has been recorded in AsyncData.
    Carries nothing: it only unwinds the current mapper. Caught at the mapper
-   site so the cascade can keep going and record further calls. */
-class AsyncCallPending() extends Exception {
+   site so the cascade can keep going and record further calls. Kept
+   module-private so external code cannot throw AsyncCallPending without
+   recording a corresponding PendingCall in AsyncData. */
+private class AsyncCallPending() extends Exception {
   fun toString(): String {
     "Async call pending"
   }
@@ -3020,8 +3022,8 @@ mutable class Context private {
   }
 
   // Records an async call discovered while running a mapper, under the current arrow,
-  // then throws AsyncCallPending so the cascade unwinds this computation and moves on.
-  mutable fun registerAsyncCall(call: AsyncCall): void {
+  // and marks the current output directory (and its transitive descendants) pending.
+  private mutable fun recordAsyncCall(call: AsyncCall): void {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
@@ -3030,6 +3032,13 @@ mutable class Context private {
       callId = call match {
       | PendingCall(cId, _, _) -> cId
       };
+      // Record the call before marking pendingDirs so markPendingDir always
+      // observes at least one recorded PendingCall. Only add when this CallId
+      // is new: a second mapper issuing the same call still suspends and marks
+      // its output dir pending, so compute() runs once and the result is shared.
+      if (!this.asyncData.hasCall(callId)) {
+        this.asyncData.addCall(arrow, callId, call)
+      };
       // Always record this output EagerDir (and all transitive descendants) as
       // pending, even when CallId was already recorded under another arrow, so
       // downstream reads and eager cascades see it. Skip marking LazyDir itself:
@@ -3037,15 +3046,8 @@ mutable class Context private {
       // suspends, so re-reading the same key re-suspends while distinct keys
       // still batch their async calls in the same update round.
       if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
-        this.markPendingDir(arrow.childName);
-      };
-      // Record the call only if this CallId is new: a second mapper issuing the same call
-      // still suspends, but adds no duplicate, so compute() runs once and the result is
-      // shared. Suspension and deduplication are separate: we always throw, we don't always add.
-      if (!this.asyncData.hasCall(callId)) {
-        this.asyncData.addCall(arrow, callId, call)
-      };
-      throw AsyncCallPending()
+        this.markPendingDir(arrow.childName)
+      }
     | None() ->
       throw Error("registerAsyncCall called outside of an arrow context")
     }
@@ -3197,13 +3199,13 @@ mutable class Context private {
     this.!asyncCache = None();
   }
 
-  /* Entry point for an async call issued from a mapper. Returns the result if this exact
-     call (same function, same input) already resolved; otherwise records it and unwinds
-     through AsyncCallPending, letting the cascade carry on and collect the other calls. */
-  mutable fun asyncCall(
+  /* Non-throwing entry point for FFI bridges: returns Some(result) on cache hit
+     or records the PendingCall + marks the current arrow pending and returns
+     None() on cache miss without throwing the module-private AsyncCallPending. */
+  mutable fun asyncCallOrPending(
     f: AsyncFunction<Key, File>,
     input: Key,
-  ): AsyncResult<File> {
+  ): ?AsyncResult<File> {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
@@ -3212,10 +3214,23 @@ mutable class Context private {
     };
     callId = CallId::create(f, input);
     this.asyncCache.flatMap(c -> c.get(callId)) match {
-    | Some(result) -> result
+    | some @ Some _ -> some
     | None() ->
-      this.registerAsyncCall(PendingCall(callId, f, input));
-      invariant_violation("registerAsyncCall is expected to throw")
+      this.recordAsyncCall(PendingCall(callId, f, input));
+      None()
+    }
+  }
+
+  /* Entry point for an async call issued from a mapper. Returns the result if this exact
+     call (same function, same input) already resolved; otherwise records it and unwinds
+     through AsyncCallPending, letting the cascade carry on and collect the other calls. */
+  mutable fun asyncCall(
+    f: AsyncFunction<Key, File>,
+    input: Key,
+  ): AsyncResult<File> {
+    this.asyncCallOrPending(f, input) match {
+    | Some(result) -> result
+    | None() -> throw AsyncCallPending()
     }
   }
 

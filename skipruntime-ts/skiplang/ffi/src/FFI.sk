@@ -961,18 +961,11 @@ fun asyncCallOfContext(fn: UInt32, input: SKJSON.CJSON): SKJSON.CJSON {
       context.!asyncCache = Some(ExternAsyncCache())
     };
     f = ExternAsyncFunction::create(fn);
-    try {
-      context.asyncCall(f, JSONID(input)) match {
-      | SKStore.AOk(file) ->
-        asyncCallResult("ok", Some(JSONFile::type(file).json))
-      | SKStore.AError(message) -> throw SKStore.Error(message)
-      }
-    } catch {
-    /* Swallowed on purpose: the call is already recorded in AsyncData. Returning a
-       "pending" outcome keeps the exception on the Skip side; letting it cross would
-       flatten its type. */
-    | SKStore.AsyncCallPending() -> asyncCallResult("pending", None())
-    | ex -> throw ex
+    context.asyncCallOrPending(f, JSONID(input)) match {
+    | Some(SKStore.AOk(file)) ->
+      asyncCallResult("ok", Some(JSONFile::type(file).json))
+    | Some(SKStore.AError(message)) -> throw SKStore.Error(message)
+    | None() -> asyncCallResult("pending", None())
     }
   | _ -> invariant_violation("Store context must be specified.")
   }
