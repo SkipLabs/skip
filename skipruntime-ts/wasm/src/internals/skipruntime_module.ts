@@ -201,7 +201,7 @@ export interface FromWasm {
   SkipRuntime_Runtime__forkExists(name: ptr<Internal.String>): number;
   SkipRuntime_Runtime__reload(
     service: ptr<Internal.Service>,
-  ): ptr<Internal.CJArray<Internal.CJFloat>>;
+  ): ptr<Internal.CJSON>;
   SkipRuntime_Runtime__closeResourceStreams(
     streams: ptr<Internal.CJArray<Internal.CJString>>,
   ): Handle<Error>;
@@ -725,7 +725,7 @@ export class WasmFromBinding implements FromBinding {
 
   SkipRuntime_Runtime__reload(
     service: Pointer<Internal.Service>,
-  ): Pointer<Internal.CJArray<Internal.CJFloat>> {
+  ): Pointer<Internal.CJSON> {
     return this.fromWasm.SkipRuntime_Runtime__reload(toPtr(service));
   }
 

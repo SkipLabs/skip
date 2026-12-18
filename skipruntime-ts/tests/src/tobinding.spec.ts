@@ -958,4 +958,138 @@ describe("ToBinding", () => {
       toBinding.deleteHandle(reloadHandle!);
     });
   });
+
+  describe("Context.asyncCall parameter validation", () => {
+    it("rejects reactive collections, non-JSON values, cycles, symbol keys, and non-enumerable properties", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_NonEmptyIterator__next: () => null,
+        SkipRuntime_Context__asyncCall: () =>
+          converter.exportJSON({ status: "ok", value: 1 }),
+      });
+
+      class ParamAsync implements AsyncFunction<number, number> {
+        constructor(readonly _param: unknown) {}
+        async compute(key: number): Promise<number> {
+          return key;
+        }
+      }
+
+      const eagerCol = new EagerCollectionImpl("col-1", toBinding);
+      const cyclic: Record<string, unknown> = {};
+      cyclic["self"] = cyclic;
+      Object.freeze(cyclic);
+      const sym = Symbol("hidden");
+      const withSym = Object.freeze({ [sym]: 1 });
+      const withHidden: Record<string, unknown> = {};
+      Object.defineProperty(withHidden, "secret", {
+        value: 1,
+        enumerable: false,
+      });
+      Object.freeze(withHidden);
+
+      const invalidCases: { label: string; param: unknown; match: RegExp }[] = [
+        {
+          label: "EagerCollection",
+          param: eagerCol,
+          match: /reactive collections/,
+        },
+        {
+          label: "nested EagerCollection",
+          param: Object.freeze({ col: eagerCol }),
+          match: /reactive collections/,
+        },
+        {
+          label: "bigint",
+          param: 42n,
+          match: /JSON-serializable/,
+        },
+        {
+          label: "symbol",
+          param: sym,
+          match: /JSON-serializable/,
+        },
+        {
+          label: "NaN",
+          param: Number.NaN,
+          match: /non-finite number/,
+        },
+        {
+          label: "cyclic frozen object",
+          param: cyclic,
+          match: /cycles/,
+        },
+        {
+          label: "symbol-keyed frozen object",
+          param: withSym,
+          match: /symbol-keyed/,
+        },
+        {
+          label: "non-enumerable frozen object",
+          param: withHidden,
+          match: /non-enumerable/,
+        },
+      ];
+
+      for (const tc of invalidCases) {
+        const mapper: JSONMapper = {
+          mapEntry: (_key, _values, ctx: Context) => {
+            ctx.asyncCall(ParamAsync, 1, tc.param as never);
+            return [];
+          },
+        };
+        const mapperHandle = toBinding.register({
+          name: "ValidateParamMapper",
+          object: mapper,
+          params: [],
+        } as HandlerInfo<JSONMapper>);
+        try {
+          let caught: unknown = null;
+          try {
+            await toBinding.runAsync(() => {
+              toBinding.SkipRuntime_Mapper__mapEntry(
+                mapperHandle,
+                converter.exportJSON(1),
+                1 as unknown as Pointer<Internal.NonEmptyIterator>,
+              );
+              return converter.exportJSON([]);
+            });
+          } catch (err: unknown) {
+            caught = err;
+          }
+          expect(caught).toBeA(Error);
+          expect((caught as Error).message).toMatchRegex(tc.match);
+        } finally {
+          toBinding.deleteHandle(mapperHandle);
+        }
+      }
+
+      // Valid deeply-frozen JSON parameter still succeeds.
+      const validParam = Object.freeze({
+        tag: "ok",
+        nums: Object.freeze([1, 2]),
+      });
+      const okMapper: JSONMapper = {
+        mapEntry: (_key, _values, ctx: Context) => [
+          [1, ctx.asyncCall(ParamAsync, 1, validParam as never)],
+        ],
+      };
+      const okHandle = toBinding.register({
+        name: "ValidParamMapper",
+        object: okMapper,
+        params: [],
+      } as HandlerInfo<JSONMapper>);
+      try {
+        await toBinding.runAsync(() => {
+          toBinding.SkipRuntime_Mapper__mapEntry(
+            okHandle,
+            converter.exportJSON(1),
+            1 as unknown as Pointer<Internal.NonEmptyIterator>,
+          );
+          return converter.exportJSON([]);
+        });
+      } finally {
+        toBinding.deleteHandle(okHandle);
+      }
+    });
+  });
 });

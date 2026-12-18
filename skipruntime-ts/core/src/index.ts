@@ -670,6 +670,92 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
   }
 }
 
+function validateAsyncFunctionParam(
+  value: unknown,
+  seen = new Set<object>(),
+): void {
+  if (
+    value instanceof EagerCollectionImpl ||
+    value instanceof LazyCollectionImpl
+  ) {
+    throw new SkipError(
+      "AsyncFunction parameters cannot contain reactive collections.",
+    );
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${String(value)}' as AsyncFunction parameter.`,
+      );
+    }
+    return;
+  }
+  if (typeof value !== "object") {
+    throw new SkipError(
+      `AsyncFunction parameters must be JSON-serializable, got ${typeof value}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new SkipError("AsyncFunction parameters cannot contain cycles.");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new SkipError(
+          "AsyncFunction parameters cannot contain symbol-keyed properties.",
+        );
+      }
+      for (const name of Object.getOwnPropertyNames(value)) {
+        if (name === "length") continue;
+        const desc = Object.getOwnPropertyDescriptor(value, name);
+        if (desc && !desc.enumerable) {
+          throw new SkipError(
+            `AsyncFunction parameters cannot contain non-enumerable property '${name}'.`,
+          );
+        }
+      }
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) {
+          throw new SkipError(
+            `AsyncFunction parameter array has empty slot at index ${i}.`,
+          );
+        }
+        validateAsyncFunctionParam(value[i], seen);
+      }
+      return;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new SkipError(
+        "AsyncFunction parameters must be plain JSON values.",
+      );
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new SkipError(
+        "AsyncFunction parameters cannot contain symbol-keyed properties.",
+      );
+    }
+    for (const name of Object.getOwnPropertyNames(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, name);
+      if (desc && !desc.enumerable) {
+        throw new SkipError(
+          `AsyncFunction parameters cannot contain non-enumerable property '${name}'.`,
+        );
+      }
+      validateAsyncFunctionParam(
+        (value as Record<string, unknown>)[name],
+        seen,
+      );
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
+
 class CollectionWriter<K extends Json, V extends Json> {
   readonly #refs: ToBinding;
   #forkName: Nullable<string>;
@@ -838,6 +924,9 @@ class ContextImpl implements Context {
     // any failure here cannot leak a JS handle.
     this.#refs.assertInAsyncWrite();
     const fnObj = instantiateUserObject("AsyncFunction", fn, params);
+    for (const param of fnObj.params) {
+      validateAsyncFunctionParam(param);
+    }
     const skjson = this.#refs.json();
     const skKey = skjson.exportJSON(key);
     const handle = this.#refs.handles.register(fnObj);
