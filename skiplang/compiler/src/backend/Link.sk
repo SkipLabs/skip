@@ -2246,13 +2246,15 @@ fun assembleUnit(
   decls = mutable Map<String, String>[];
   defined = mutable UnorderedSet<String>[];
   sharedText = mutable Map<String, Array<T.Piece>>[];
+  disasmEntries = mutable Vector<T.DisasmEntry>[];
   for (c in chunks) {
     for ((k, v) in c.globals) globals.set(k, v);
     for ((k, v) in c.decls) decls.set(k, v);
     for (s in c.defines) defined.insert(s);
     if (debugInfo) {
       for ((k, v) in c.shared) sharedText.set(k, v)
-    }
+    };
+    c.disasm.each(disasmEntries.push)
   };
   // Shared nodes: the compile unit first, then sorted keys.
   shared = mutable UnorderedMap<String, Int>[];
@@ -2295,11 +2297,20 @@ fun assembleUnit(
   out.push(extra);
 
   // Metadata.
+  disasmBase = if (debugInfo) localBase + 2 else 0;
   if (debugInfo) {
     out.push("!llvm.dbg.cu = !{!0}\n");
     out.push(
       "!llvm.module.flags = !{!" + localBase + ", !" + (localBase + 1) + "}\n",
-    );
+    )
+  };
+  if (!disasmEntries.isEmpty()) {
+    refs = Range(0, disasmEntries.size()).map(i -> "!" + (disasmBase + i))
+      .collect(Array)
+      .join(", ");
+    out.push(`!skip.disasm = !{${refs}}\n`)
+  };
+  if (debugInfo) {
     out.push(
       `!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "skc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n`,
     );
@@ -2324,6 +2335,9 @@ fun assembleUnit(
     };
     out.push(`!${localBase} = !{i32 7, !"Dwarf Version", i32 5}\n`);
     out.push(`!${localBase + 1} = !{i32 2, !"Debug Info Version", i32 3}\n`)
+  };
+  for ((i, entry) in disasmEntries.items()) {
+    out.push(`!${disasmBase + i} = ${entry.toMetadata()}\n`)
   };
   out.collect(Array).join("")
 }
@@ -2408,8 +2422,8 @@ fun unitPreamble(preamble: String): String {
 }
 
 // Emits a single LLVM IR file (`--emit=llvm-ir`) by linking all unit `.ll`
-// modules with `llvm-link -S`. Preserves `;;; @disasm_*` markers when any
-// `--disasm-*` flag is active (`llvm-link -S` strips LLVM comments).
+// modules with `llvm-link -S`. Named metadata (including `!skip.disasm`) is
+// preserved and merged automatically by `llvm-link -S`.
 fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
   if (units.size() == 1) {
     FileSystem.writeTextFile(config.output, units[0].i1);
@@ -2420,68 +2434,17 @@ fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
     run(Array["mkdir", "-p", dir], false)
   };
   llFiles = mutable Vector<String>[];
-  hasDisasm =
-    config.disasmAll ||
-    config.disasmAnnotated ||
-    !config.disasmFunctions.isEmpty() ||
-    !config.disasmFiles.isEmpty();
-  disasmBySym = mutable UnorderedMap<String, (String, String)>[];
   for ((unitName, text) in units) {
     ll = dir + "/" + unitFileName(unitName) + ".ll";
     if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
       FileSystem.writeTextFile(ll, text)
     };
-    llFiles.push(ll);
-    if (hasDisasm) {
-      pendingHeader: ?String = None();
-      for (line in text.split("\n")) {
-        if (line.startsWith(";;; @disasm_function:")) {
-          !pendingHeader = Some(line)
-        } else if (line.startsWith(";;; @disasm_symbol:")) {
-          pendingHeader.each(hdr -> {
-            symQuoted = line.stripPrefix(";;; @disasm_symbol:").trim();
-            if (symQuoted.startsWith("\"") && symQuoted.endsWith("\"")) {
-              sym = symQuoted.stripPrefix("\"").stripSuffix("\"");
-              disasmBySym.set(sym, (hdr, line))
-            }
-          });
-          !pendingHeader = None()
-        }
-      }
-    }
+    llFiles.push(ll)
   };
   run(
     Array["llvm-link", "-S", "-o", config.output].concat(llFiles.toArray()),
     config.verbose,
-  );
-  if (hasDisasm && !disasmBySym.isEmpty()) {
-    linked = FileSystem.readTextFile(config.output);
-    out = mutable Vector<String>[];
-    pendingEnd: ?String = None();
-    for (line in linked.split("\n")) {
-      if (line.startsWith("define ")) {
-        at = line.split("@");
-        if (at.size() >= 2) {
-          rawSym = at[1].split("(")[0].trim();
-          sym = if (rawSym.startsWith("\"") && rawSym.endsWith("\"")) {
-            rawSym.stripPrefix("\"").stripSuffix("\"")
-          } else {
-            rawSym
-          };
-          disasmBySym.maybeGet(sym).each(markers -> {
-            out.push(markers.i0);
-            !pendingEnd = Some(markers.i1)
-          })
-        }
-      };
-      out.push(line);
-      if (line == "}" && pendingEnd.isSome()) {
-        out.push(pendingEnd.fromSome());
-        !pendingEnd = None()
-      }
-    };
-    FileSystem.writeTextFile(config.output, out.toArray().join("\n"))
-  }
+  )
 }
 
 // Links the objects of the units into the executable (or wasm module).

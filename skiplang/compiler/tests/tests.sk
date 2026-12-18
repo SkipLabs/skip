@@ -3261,6 +3261,135 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
   )
 }
 
+fun reactiveDisasmMetadataTest(): void {
+  fnWithLoc = ReactiveText.Chunk(
+    Array[ReactiveText.PText("define void @\"sk.foo\"() {\n  ret void\n}\n")],
+    Array[],
+    Array[],
+    Array["sk.foo"],
+    Array[
+      ReactiveText.metaPieces("!DILocation(line: 3, column: 1, scope: !S{cu})"),
+    ],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    true,
+    "src/foo.sk",
+    false,
+    None(),
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    Some(
+      ReactiveText.DisasmEntry{
+        id => "foo",
+        symbol => "sk.foo",
+        location => Some(
+          ReactiveText.DisasmLocation{
+            file => "src/foo.sk",
+            line => 3,
+            column => 1,
+          },
+        ),
+      },
+    ),
+  );
+  fnBuiltin = ReactiveText.Chunk(
+    Array[
+      ReactiveText.PText("define void @\"sk.builtin\"() {\n  ret void\n}\n"),
+    ],
+    Array[],
+    Array[],
+    Array["sk.builtin"],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    true,
+    "",
+    false,
+    None(),
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    Some(ReactiveText.DisasmEntry{id => "builtin\"x", symbol => "sk.builtin"}),
+  );
+  fnPlain = ReactiveText.Chunk(
+    Array[ReactiveText.PText("define void @\"sk.plain\"() {\n  ret void\n}\n")],
+    Array[],
+    Array[],
+    Array["sk.plain"],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+  );
+
+  // Without disasm entries: no !skip.disasm metadata emitted.
+  noDisasm = ReactiveLink.assembleUnit(
+    "",
+    UnorderedSet[],
+    false,
+    "/work",
+    "src/foo.sk",
+    Array[fnPlain],
+    "",
+    false,
+  );
+  T.expectFalse(noDisasm.contains("!skip.disasm"));
+  T.expectFalse(noDisasm.contains(";;; @disasm_"));
+
+  // Without debugInfo: !skip.disasm nodes start at !0.
+  irNoDbg = ReactiveLink.assembleUnit(
+    "",
+    UnorderedSet[],
+    false,
+    "/work",
+    "src/foo.sk",
+    Array[fnWithLoc, fnBuiltin, fnPlain],
+    "",
+    false,
+  );
+  T.expectFalse(irNoDbg.contains(";;; @disasm_"));
+  T.expectTrue(irNoDbg.contains("!skip.disasm = !{!0, !1}\n"));
+  T.expectTrue(
+    irNoDbg.contains(
+      "!0 = !{!\"foo\", !\"sk.foo\", !\"src/foo.sk\", i32 3, i32 1}\n",
+    ),
+  );
+  T.expectTrue(
+    irNoDbg.contains("!1 = !{!\"builtin\\22x\", !\"sk.builtin\"}\n"),
+  );
+
+  // With debugInfo: !0=CU, !1=DIFile, !2=local, !3..4=module flags, !5..6=disasm.
+  irWithDbg = ReactiveLink.assembleUnit(
+    "",
+    UnorderedSet[],
+    true,
+    "/work",
+    "src/foo.sk",
+    Array[fnWithLoc, fnBuiltin],
+    "",
+    false,
+  );
+  T.expectFalse(irWithDbg.contains(";;; @disasm_"));
+  T.expectTrue(irWithDbg.contains("!llvm.dbg.cu = !{!0}\n"));
+  T.expectTrue(irWithDbg.contains("!llvm.module.flags = !{!3, !4}\n"));
+  T.expectTrue(irWithDbg.contains("!skip.disasm = !{!5, !6}\n"));
+  T.expectTrue(
+    irWithDbg.contains(
+      "!5 = !{!\"foo\", !\"sk.foo\", !\"src/foo.sk\", i32 3, i32 1}\n",
+    ),
+  );
+  T.expectTrue(
+    irWithDbg.contains("!6 = !{!\"builtin\\22x\", !\"sk.builtin\"}\n"),
+  )
+}
+
 private fun deferredPersistentHeap(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
@@ -3623,6 +3752,10 @@ untracked fun main(): void {
       T.Test{
         name => "reactive_link_sharding_and_solo_promotion",
         func => () ~> reactiveLinkShardingAndSoloPromotionTest(),
+      },
+      T.Test{
+        name => "reactive_disasm_metadata",
+        func => () ~> reactiveDisasmMetadataTest(),
       },
     ],
   );
