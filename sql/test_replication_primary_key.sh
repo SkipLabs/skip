@@ -1137,9 +1137,16 @@ test_user_privacy_control() {
     replicate_to_server test_user
     replicate_to_local2 test_with_pk test_user2
 
+    since_tick=$($SKDB_BIN --data "$LOCAL2_DB" diff --format=csv --since 0 "$(cat "$SESSION2")" | awk -F: '/^:/{t=$2} END{print t}')
+    if [ -z "$since_tick" ]; then
+        echo "FAIL"
+        echo "failed to determine LOCAL2_DB checkpoint tick before inserting baz"
+        return 1
+    fi
+
     $SKDB_BIN --data "$LOCAL2_DB" <<< "INSERT INTO test_with_pk VALUES (44, 'baz', 'new_group');"
 
-    $SKDB_BIN --data "$LOCAL2_DB" diff --format=csv --since 31 "$(cat "$SESSION2")" | $SKDB_BIN write-csv --data "$SERVER_DB" --source 3333 --user test_user2 > "$WRITE_OUTPUT"
+    $SKDB_BIN --data "$LOCAL2_DB" diff --format=csv --since "$since_tick" "$(cat "$SESSION2")" | $SKDB_BIN write-csv --data "$SERVER_DB" --source 3333 --user test_user2 > "$WRITE_OUTPUT"
     replicate_to_local test_with_pk test_user
 
     $SKDB_BIN --data "$SERVER_DB" <<< 'select * from test_with_pk;' > "$server_output"
