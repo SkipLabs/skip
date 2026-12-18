@@ -1,0 +1,528 @@
+module alias T = SKTest;
+
+module SkapiTests;
+
+private class SampleUser(name: String, age: Int, nickname: ?String)
+
+private class SampleUserSerializer() uses Serialization.Serializer<SampleUser> {
+  fun serialize(value: SampleUser, writer: mutable Serialization.Writer): void {
+    rec = writer.writeRecord(Array["name", "age", "nickname"]);
+    rec.writeItem("name", value.name, String::meta);
+    rec.writeItem("age", value.age, Int::meta);
+    rec.writeItem("nickname", value.nickname, Option::meta(String::meta));
+    rec.end()
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): SampleUser {
+    _ = reader;
+    invariant_violation("unused in schema probe test")
+  }
+}
+
+@test
+fun testSkapiSchemaPrimitivesFormatsPatternsAndRefinement(): void {
+  // String constraints + regex pattern + built-in formats.
+  slugSchema = Skapi.Schema::string{
+    minLength => Some(3),
+    maxLength => Some(12),
+    pattern => Some("^[a-z0-9_-]+$"),
+  };
+  T.expectTrue(slugSchema.validate(JSON.String("my_slug-1")).isEmpty());
+  T.expectEq(slugSchema.validate(JSON.String("ab")).size(), 1);
+  T.expectEq(slugSchema.validate(JSON.String("Bad Slug!")).size(), 1);
+
+  emailSchema = Skapi.Schema::string{format => Some("email")};
+  T.expectTrue(
+    emailSchema.validate(JSON.String("alice@example.com")).isEmpty(),
+  );
+  T.expectEq(emailSchema.validate(JSON.String("not-an-email")).size(), 1);
+
+  uuidSchema = Skapi.Schema::string{format => Some("uuid")};
+  T.expectTrue(
+    uuidSchema
+      .validate(JSON.String("550e8400-e29b-41d4-a716-446655440000"))
+      .isEmpty(),
+  );
+  T.expectEq(uuidSchema.validate(JSON.String("550e8400-invalid")).size(), 1);
+
+  ksuidSchema = Skapi.Schema::string{format => Some("ksuid")};
+  T.expectTrue(
+    ksuidSchema.validate(JSON.String(Ksuid::create().toString())).isEmpty(),
+  );
+  T.expectEq(ksuidSchema.validate(JSON.String("short")).size(), 1);
+
+  uriSchema = Skapi.Schema::string{format => Some("uri")};
+  T.expectTrue(
+    uriSchema.validate(JSON.String("https://skip.dev/api")).isEmpty(),
+  );
+  T.expectEq(uriSchema.validate(JSON.String("no scheme")).size(), 1);
+
+  dtSchema = Skapi.Schema::string{format => Some("date-time")};
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2026-12-18T14:30:00Z")).isEmpty(),
+  );
+  T.expectEq(dtSchema.validate(JSON.String("2026/12/18")).size(), 1);
+
+  // Int & Float constraints + custom refinement.
+  evenPortSchema = Skapi.Schema::int{
+    min => Some(1024),
+    max => Some(65535),
+    multipleOf => Some(2),
+  }.refine(
+    v ~>
+      v match {
+      | JSON.IntNumber(n) if (n == 8080) -> Some("Port 8080 is reserved")
+      | _ -> None()
+      },
+    "reserved_port",
+  );
+  T.expectTrue(evenPortSchema.validate(JSON.IntNumber(3000)).isEmpty());
+  T.expectEq(evenPortSchema.validate(JSON.IntNumber(80))[0].code, "minimum");
+  T.expectEq(
+    evenPortSchema.validate(JSON.IntNumber(3001))[0].code,
+    "multiple_of",
+  );
+  T.expectEq(
+    evenPortSchema.validate(JSON.IntNumber(8080))[0].code,
+    "reserved_port",
+  );
+
+  ratioSchema = Skapi.Schema::float{min => Some(0.0), max => Some(1.0)};
+  T.expectTrue(ratioSchema.validate(JSON.FloatNumber(0.5)).isEmpty());
+  T.expectTrue(ratioSchema.validate(JSON.IntNumber(1)).isEmpty());
+  T.expectEq(ratioSchema.validate(JSON.FloatNumber(1.5))[0].code, "maximum")
+}
+
+@test
+fun testSkapiSchemaNestedObjectArrayAndMultiErrorAccumulation(): void {
+  orderSchema = Skapi.Schema::object(
+    Array[
+      Skapi.FieldSchema{
+        name => "email",
+        schema => Skapi.Schema::string{format => Some("email")},
+      },
+      Skapi.FieldSchema{
+        name => "role",
+        schema => Skapi.Schema::enumOf(Array["admin", "member"]),
+      },
+      Skapi.FieldSchema{
+        name => "tags",
+        schema => Skapi.Schema::array(
+          Skapi.Schema::string{minLength => Some(2)},
+        ){minItems => Some(1), uniqueItems => true},
+      },
+      Skapi.FieldSchema{
+        name => "note",
+        schema => Skapi.Schema::string{}.nullable(),
+        required => false,
+      },
+    ],
+  ){additionalProperties => false};
+
+  valid = JSON.Object(
+    Map[
+      "email" => JSON.String("bob@skip.dev"),
+      "role" => JSON.String("admin"),
+      "tags" => JSON.Array(Vector[JSON.String("ok"), JSON.String("v2")]),
+      "note" => JSON.Null(),
+    ],
+  );
+  T.expectTrue(orderSchema.validate(valid).isEmpty());
+
+  // Multiple errors accumulated in one pass with exact paths!
+  bad = JSON.Object(
+    Map[
+      "email" => JSON.String("bad"),
+      "role" => JSON.String("root"),
+      "tags" => JSON.Array(
+        Vector[JSON.String("a"), JSON.String("ok"), JSON.String("ok")],
+      ),
+      "extra" => JSON.IntNumber(1),
+    ],
+  );
+  errs = orderSchema.validate(bad);
+  T.expectEq(errs.size(), 5);
+  paths = errs.map(e -> e.path);
+  T.expectTrue(paths.contains("email"));
+  T.expectTrue(paths.contains("role"));
+  T.expectTrue(paths.contains("tags[0]"));
+  T.expectTrue(paths.contains("tags[2]"));
+  T.expectTrue(paths.contains("extra"))
+}
+
+@test
+fun testSkapiSchemaAutoDiscoveryFromSerializer(): void {
+  // Primitive & container auto-discovery via stdlib ::meta.
+  T.expectTrue(
+    Skapi.Schema::fromSample(42, Int::meta)
+      .validate(JSON.IntNumber(7))
+      .isEmpty(),
+  );
+  T.expectTrue(
+    Skapi.Schema::fromSample(Array[1, 2], Array::meta(Int::meta))
+      .validate(JSON.Array(Vector[JSON.IntNumber(9)]))
+      .isEmpty(),
+  );
+
+  // User record auto-discovery: name (required), age (required), nickname (optional).
+  userSchema = Skapi.Schema::fromSample(
+    SampleUser("alice", 30, Some("ali")),
+    SampleUserSerializer(),
+  );
+  T.expectTrue(
+    userSchema
+      .validate(
+        JSON.Object(
+          Map["name" => JSON.String("bob"), "age" => JSON.IntNumber(25)],
+        ),
+      )
+      .isEmpty(),
+  );
+  errs = userSchema.validate(
+    JSON.Object(Map["name" => JSON.String("bob"), "age" => JSON.String("bad")]),
+  );
+  T.expectEq(errs.size(), 1);
+  T.expectEq(errs[0].path, "age");
+  T.expectEq(errs[0].code, "invalid_type")
+}
+
+@test
+fun testSkapiHttp422ValidationOpenApi31AndResponseDrift(): void {
+  userRespSchema = Skapi.Schema::object(
+    Array[
+      Skapi.FieldSchema{name => "email", schema => Skapi.Schema::string{}},
+      Skapi.FieldSchema{
+        name => "age",
+        schema => Skapi.Schema::int{min => Some(0)},
+      },
+    ],
+  );
+
+  svc = Skapi.ServiceBuilder::create(
+    "users",
+    "1.0.0",
+    "Validated user service",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/val_test/users/"),
+      )
+    ,
+  )
+    .mutation(
+      "create_user",
+      "Create user with schema validation",
+      Array[
+        Skapi.ParamSpec{
+          name => "email",
+          kind => Skapi.PString(),
+          required => true,
+          schema => Some(
+            Skapi.Schema::string{
+              format => Some("email"),
+              maxLength => Some(64),
+            },
+          ),
+        },
+        Skapi.ParamSpec{
+          name => "age",
+          kind => Skapi.PInt(),
+          required => true,
+          schema => Some(Skapi.Schema::int{min => Some(18), max => Some(120)}),
+        },
+      ],
+      (tx, h, p) ~> {
+        email = p.getString("email");
+        age = p.getInt("age");
+        tx.set(h, SKStore.SID(email), SKStore.IntFile(age));
+        Success(
+          JSON.Object(
+            Map["email" => JSON.String(email), "age" => JSON.IntNumber(age)],
+          ),
+        )
+      },
+    ){
+      httpPath => Some("/users"),
+      defaultStatus => 201,
+      responseSchema => Some(userRespSchema),
+    }
+    .query(
+      "broken_resp",
+      "Returns a response violating responseSchema",
+      Array[],
+      (_ctx, _h, _p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "email" => JSON.String("ok@skip.dev"),
+              "age" => JSON.IntNumber(-5),
+            ],
+          ),
+        )
+      ,
+    ){httpPath => Some("/broken"), responseSchema => Some(userRespSchema)}
+    .build();
+
+  // 1. OpenAPI 3.1 includes format, maxLength, minimum, maximum, and responseSchema!
+  oas = svc.openApiJson();
+  T.expectTrue(oas.contains(`"format"`));
+  T.expectTrue(oas.contains(`"email"`));
+  T.expectTrue(oas.contains(`"maxLength"`));
+  T.expectTrue(oas.contains(`"minimum"`));
+  T.expectTrue(oas.contains(`"maximum"`));
+
+  rt = svc.open{validateResponses => true};
+
+  // 2. Invalid HTTP POST -> 422 Unprocessable Entity with structured `details`.
+  badHttp = rt.dispatchHttp(
+    "POST",
+    "/users",
+    Map[],
+    `{"email":"nope","age":12}`,
+  );
+  T.expectEq(badHttp.status, 422);
+  T.expectTrue(badHttp.body.contains(`"validation_error"`));
+  T.expectTrue(badHttp.body.contains(`"details"`));
+  T.expectTrue(badHttp.body.contains(`"email"`));
+  T.expectTrue(badHttp.body.contains(`"age"`));
+
+  // 3. Valid HTTP POST -> 201 Created.
+  okHttp = rt.dispatchHttp(
+    "POST",
+    "/users",
+    Map[],
+    `{"email":"alice@skip.dev","age":30}`,
+  );
+  T.expectEq(okHttp.status, 201);
+
+  // 4. Response schema drift caught when validateResponses => true!
+  driftRes = rt.call("broken_resp", Skapi.Params::empty());
+  driftRes match {
+  | Failure(err) ->
+    T.expectEq(err.status, 500);
+    T.expectEq(err.code, "response_schema_mismatch");
+    T.expectEq(err.details.size(), 1);
+    T.expectEq(err.details[0].path, "age")
+  | Success _ -> T.fail("Expected response_schema_mismatch")
+  };
+
+  // HTTP 500 sanitization: GET /broken must NOT leak `details` over HTTP.
+  brokenHttp = rt.dispatchHttp("GET", "/broken", Map[], "");
+  T.expectEq(brokenHttp.status, 500);
+  brokenObj = JSON.decode(brokenHttp.body).expectObject();
+  brokenErr = brokenObj["error"].expectObject();
+  T.expectTrue(brokenErr.maybeGet("details").isNone());
+  T.expectEq(brokenErr["message"].expectString(), "Internal server error");
+  T.expectFalse(brokenHttp.body.contains("\"age\""))
+}
+
+@test
+fun testSkapiValidationReviewEdgeCases(): void {
+  // 1. Strict RFC 3339 date-time checks (timezone + ranges).
+  dtSchema = Skapi.Schema::string{format => Some("date-time")};
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2026-12-18T14:30:00.123Z")).isEmpty(),
+  );
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2026-12-18T14:30:00+02:00")).isEmpty(),
+  );
+  T.expectEq(dtSchema.validate(JSON.String("2026-13-18T14:30:00Z")).size(), 1);
+  T.expectEq(dtSchema.validate(JSON.String("2026-12-18T14:30:00")).size(), 1);
+  T.expectEq(
+    dtSchema.validate(JSON.String("2026-12-18T14:30:00+25:00")).size(),
+    1,
+  );
+
+  // 2. Explicit JSON.Null() on non-nullable optional schema is rejected;
+  //    nullable schema accepts JSON.Null().
+  specs = Array[
+    Skapi.ParamSpec{
+      name => "tag",
+      kind => Skapi.PString(),
+      required => false,
+      schema => Some(Skapi.Schema::string{minLength => Some(1)}),
+    },
+    Skapi.ParamSpec{
+      name => "note",
+      kind => Skapi.PString(),
+      required => false,
+      schema => Some(Skapi.Schema::string{}.nullable()),
+    },
+  ];
+  nullReject = Skapi.Params::validate(
+    specs,
+    Map["tag" => JSON.Null(), "note" => JSON.Null()],
+  );
+  nullReject match {
+  | Failure(err) ->
+    T.expectEq(err.status, 422);
+    T.expectEq(err.details.size(), 1);
+    T.expectEq(err.details[0].path, "tag")
+  | Success _ -> T.fail("Expected 422 for explicit null on non-nullable param")
+  };
+  T.expectTrue(
+    Skapi.Params::validate(specs, Map["note" => JSON.Null()]).isSuccess(),
+  );
+
+  // 3. Invalid defaultValue violating ParamSpec.schema -> 500 internal_error.
+  badDefaultSpec = Array[
+    Skapi.ParamSpec{
+      name => "port",
+      kind => Skapi.PInt(),
+      defaultValue => Some(JSON.IntNumber(80)),
+      schema => Some(Skapi.Schema::int{min => Some(1024)}),
+    },
+  ];
+  badDefaultRes = Skapi.Params::validate(badDefaultSpec, Map[]);
+  badDefaultRes match {
+  | Failure(err) -> T.expectEq(err.status, 500)
+  | Success _ -> T.fail("Expected 500 for defaultValue violating schema")
+  };
+
+  // 4. JSON-RPC 2.0 maps 422 schema validation failure to -32602 (Invalid params).
+  svc = Skapi.ServiceBuilder::create(
+    "rpcval",
+    "1.0.0",
+    "JSON-RPC validation test",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/val_rpc/items/"),
+      )
+    ,
+  )
+    .mutation(
+      "set_age",
+      "Set age",
+      Array[
+        Skapi.ParamSpec{
+          name => "age",
+          kind => Skapi.PInt(),
+          required => true,
+          schema => Some(Skapi.Schema::int{min => Some(18)}),
+        },
+      ],
+      (_tx, _h, p) ~> Success(JSON.IntNumber(p.getInt("age"))),
+    ){}
+    .build();
+  rt = svc.open{};
+  rpcResp = rt.dispatchJsonRpc(
+    `{"jsonrpc":"2.0","id":1,"method":"set_age","params":{"age":10}}`,
+  );
+  rpcObj = JSON.decode(rpcResp).expectObject();
+  rpcErr = rpcObj["error"].expectObject();
+  T.expectEq(rpcErr["code"].expectInt(), -32602);
+  rpcDataErr = rpcErr["data"].expectObject()["error"].expectObject();
+  T.expectEq(rpcDataErr["code"].expectString(), "validation_error");
+  T.expectEq(rpcDataErr["details"].expectArray().value.size(), 1);
+
+  // Notification with invalid params returns empty string.
+  T.expectEq(
+    rt.dispatchJsonRpc(
+      `{"jsonrpc":"2.0","method":"set_age","params":{"age":10}}`,
+    ),
+    "",
+  );
+
+  // 5. Strict calendar dates, email, uri, ipv4, ipv6, bounded regex `{n}`,
+  //    ReDoS-safe matcher, and SNullable(SEnum) OpenAPI `anyOf`.
+  T.expectEq(dtSchema.validate(JSON.String("2023-02-29T12:00:00Z")).size(), 1);
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2024-02-29T12:00:00Z")).isEmpty(),
+  );
+  T.expectEq(dtSchema.validate(JSON.String("2024-04-31T12:00:00Z")).size(), 1);
+
+  emailSchema = Skapi.Schema::string{format => Some("email")};
+  T.expectEq(emailSchema.validate(JSON.String("a..b@example.com")).size(), 1);
+  T.expectEq(emailSchema.validate(JSON.String("a@b/.com")).size(), 1);
+
+  uriSchema = Skapi.Schema::string{format => Some("uri")};
+  T.expectTrue(
+    uriSchema.validate(JSON.String("mailto:a@example.com")).isEmpty(),
+  );
+  T.expectEq(uriSchema.validate(JSON.String("1://host")).size(), 1);
+
+  ipv4Schema = Skapi.Schema::string{format => Some("ipv4")};
+  T.expectTrue(ipv4Schema.validate(JSON.String("127.0.0.1")).isEmpty());
+  T.expectEq(ipv4Schema.validate(JSON.String("256.0.0.1")).size(), 1);
+
+  ipv6Schema = Skapi.Schema::string{format => Some("ipv6")};
+  T.expectTrue(ipv6Schema.validate(JSON.String("::1")).isEmpty());
+  T.expectEq(ipv6Schema.validate(JSON.String("1:::2")).size(), 1);
+
+  yearSchema = Skapi.Schema::string{pattern => Some("^[0-9]{4}$")};
+  T.expectTrue(yearSchema.validate(JSON.String("2026")).isEmpty());
+  T.expectEq(yearSchema.validate(JSON.String("1{4}")).size(), 1);
+
+  redosSchema = Skapi.Schema::string{pattern => Some("^a*a*a*a*a*a*a*a*b$")};
+  T.expectEq(
+    redosSchema
+      .validate(JSON.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+      .size(),
+    1,
+  );
+
+  // Iterative NFA handles long inputs in O(1) stack / O(|tokens|) memory.
+  longStr = String::fromChars(Array::fill(50000, 'a'));
+  longPatSchema = Skapi.Schema::string{pattern => Some("^[a-z]+$")};
+  T.expectTrue(longPatSchema.validate(JSON.String(longStr)).isEmpty());
+  T.expectEq(longPatSchema.validate(JSON.String(longStr + "!")).size(), 1);
+  unanchoredSchema = Skapi.Schema::string{pattern => Some("a+z$")};
+  T.expectTrue(unanchoredSchema.validate(JSON.String(longStr + "z")).isEmpty());
+  T.expectEq(unanchoredSchema.validate(JSON.String(longStr)).size(), 1);
+
+  nullEnumApi = Skapi.Schema::string{enumValues => Some(Array["x"])}
+    .nullable()
+    .toOpenApi();
+  T.expectTrue(nullEnumApi.value.containsKey("anyOf"));
+
+  // 6. Mutation rollback when responseSchema validation fails.
+  rbSvc = Skapi.ServiceBuilder::create(
+    "rbval",
+    "1.0.0",
+    "Rollback on responseSchema mismatch",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/val_rb/items/"),
+      )
+    ,
+  )
+    .mutation(
+      "bad_write",
+      "Writes then violates responseSchema",
+      Array[],
+      (tx, h, _p) ~> {
+        tx.set(h, SKStore.SID("k"), SKStore.IntFile(99));
+        Success(JSON.Object(Map["val" => JSON.String("not-an-int")]))
+      },
+    ){
+      responseSchema => Some(
+        Skapi.Schema::object(
+          Array[
+            Skapi.FieldSchema{name => "val", schema => Skapi.Schema::int{}},
+          ],
+        ),
+      ),
+    }
+    .query("read_k", "Read k", Array[], (ctx, h, _p) ~>
+      Success(
+        JSON.IntNumber(
+          h.unsafeMaybeGet(ctx, SKStore.SID("k")).map(f -> f.value).default(0),
+        ),
+      )
+    ){}
+    .build();
+  rbRt = rbSvc.open{validateResponses => true};
+  T.expectTrue(rbRt.call("bad_write", Skapi.Params::empty()).isFailure());
+  // Transaction MUST have rolled back (`k` is still absent -> 0).
+  T.expectEq(
+    rbRt.call("read_k", Skapi.Params::empty()).fromSuccess().expectInt(),
+    0,
+  )
+}
+
+module end;
