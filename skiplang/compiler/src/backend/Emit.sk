@@ -1515,7 +1515,9 @@ mutable class FunEmitter(
             s = objLayout.slot(field);
             taggedKind = objLayout.taggedInt match {
             | Some(info) if (info.fieldPath == field) ->
-              `T${info.shift}:${info.fieldBits}:${info.canOverflow}`
+              `T${info.shift}:${info.fieldBits}:${info.canOverflow}:${
+                info.isUnsigned
+              }`
             | _ ->
               if (
                 !objLayout.taggedSubclasses.isEmpty() &&
@@ -1524,7 +1526,9 @@ mutable class FunEmitter(
               ) {
                 `T${objLayout.taggedSubclasses[0].info.shift}:${
                   objLayout.taggedSubclasses[0].info.fieldBits
-                }:${objLayout.allTaggedNoOverflow}`
+                }:${objLayout.allTaggedNoOverflow}:${
+                  objLayout.taggedSubclasses[0].info.isUnsigned
+                }`
               } else {
                 "H"
               }

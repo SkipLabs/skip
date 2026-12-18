@@ -2530,6 +2530,92 @@ fun testKTaggedIntStorageAndSentinels(): void {
   );
 }
 
+base class SignedOrUnsignedBase
+@tagged_int("61")
+class Signed61Sub(
+  v: Int,
+) extends SignedOrUnsignedBase
+@tagged_int("61")
+class Unsigned61Sub(
+  v: UInt64,
+) extends SignedOrUnsignedBase
+
+@no_inline
+fun extractSignedOrUnsigned(x: SignedOrUnsignedBase): Int {
+  x match {
+  | Signed61Sub(v) -> v
+  | Unsigned61Sub(v) -> v.toInt()
+  }
+}
+
+base class MixedSignedUnsignedHeapBase
+@tagged_int
+class MixedSigned64(
+  v: Int,
+) extends MixedSignedUnsignedHeapBase
+@tagged_int
+class MixedUnsigned64(
+  v: UInt64,
+) extends MixedSignedUnsignedHeapBase
+class MixedHeapStr(s: String) extends MixedSignedUnsignedHeapBase
+
+@no_inline
+fun extractMixedSignedUnsigned(x: MixedSignedUnsignedHeapBase): Int {
+  x match {
+  | MixedSigned64(v) -> v
+  | MixedUnsigned64(v) -> v.toInt()
+  | MixedHeapStr(s) -> s.length()
+  }
+}
+
+fun testMixedSignedUnsignedTypeSwitch(): void {
+  u61Max = (1).shl(61) - 1;
+  s61Min = -(1).shl(60);
+  s61Max = (1).shl(60) - 1;
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(-1)) == -1,
+    "signed/unsigned closed -1",
+  );
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(s61Min)) == s61Min,
+    "signed/unsigned closed s61Min",
+  );
+  invariant(
+    extractSignedOrUnsigned(Signed61Sub(s61Max)) == s61Max,
+    "signed/unsigned closed s61Max",
+  );
+  invariant(
+    extractSignedOrUnsigned(Unsigned61Sub(UInt64::truncate(u61Max))) == u61Max,
+    "signed/unsigned closed u61Max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedSigned64(-1)) == -1,
+    "signed/unsigned mixed -1",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedSigned64(Int::min)) == Int::min,
+    "signed/unsigned mixed Int::min",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(u61Max))) ==
+      u61Max,
+    "signed/unsigned mixed u61Max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(u61Max + 1))) ==
+      u61Max + 1,
+    "signed/unsigned mixed u61Max+1 overflow",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedUnsigned64(UInt64::truncate(-1))) == -1,
+    "signed/unsigned mixed UInt64::max",
+  );
+  invariant(
+    extractMixedSignedUnsigned(MixedHeapStr("hello")) == 5,
+    "signed/unsigned mixed heap",
+  );
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2541,6 +2627,8 @@ fun main(): void {
   testExplicitBitWidthBounds();
   localGC();
   testKTaggedIntStorageAndSentinels();
+  localGC();
+  testMixedSignedUnsignedTypeSwitch();
   localGC();
   testSingle();
   localGC();
