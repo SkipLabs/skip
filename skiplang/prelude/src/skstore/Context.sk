@@ -3099,6 +3099,10 @@ mutable class Context private {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
+    invariant(
+      !this.asyncData.calls.isEmpty(),
+      "markPendingDir requires at least one recorded PendingCall in AsyncData",
+    );
     if (this.asyncData.pendingDirs.contains(dirName)) return void;
     queue = mutable Vector[dirName];
     qi = 0;

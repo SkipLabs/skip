@@ -437,4 +437,26 @@ fun testAsyncFixpointDirPropagatesPendingViaDynamicDeps(): void {
   T.expectEq(rounds, 2, "rounds")
 }
 
+@test
+fun testAsyncMarkPendingDirRequiresRecordedCall(): void {
+  context = SK.Context::create{}.mclone();
+  dirName = SK.DirName::create("/deferred_mark_pending_inv/");
+  _ = context.mkdir(SK.IID::keyType, SK.IntFile::type, dirName, Array[]);
+  threw = false;
+  try {
+    context.markPendingDir(dirName)
+  } catch {
+  | InvariantViolation _ -> !threw = true
+  | exn -> T.fail(`expected InvariantViolation, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    threw,
+    "markPendingDir without recorded PendingCall must fail invariant",
+  );
+  T.expectFalse(
+    context.hasPendingAsyncCalls(dirName),
+    "dir must not be marked pending after invariant failure",
+  )
+}
+
 module end;
