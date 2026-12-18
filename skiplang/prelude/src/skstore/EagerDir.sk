@@ -2462,9 +2462,12 @@ base class EagerDir protected {
         writer.writes
       } catch {
       | AsyncCallPending() ->
-        if (isPureMapper) context.leavePureMapper();
-        for (nd in context.newDirs) {
-          context.markPendingDir(nd)
+        if (isPureMapper) {
+          context.leavePureMapper()
+        } else {
+          for (nd in context.newDirs) {
+            context.markPendingDir(nd)
+          }
         };
         context.markCurrentArrowPending();
         SortedMap[]
@@ -3348,9 +3351,12 @@ base class EagerDir protected {
           } catch {
           | AsyncCallPending() ->
             !suspended = true;
-            if (isPureMapper && !leftPure) ctx.leavePureMapper();
-            for (nd in ctx.newDirs) {
-              ctx.markPendingDir(nd)
+            if (isPureMapper) {
+              if (!leftPure) ctx.leavePureMapper()
+            } else {
+              for (nd in ctx.newDirs) {
+                ctx.markPendingDir(nd)
+              }
             };
             ctx.markCurrentArrowPending();
             SortedMap[]
@@ -3432,10 +3438,12 @@ base class EagerDir protected {
               } catch {
               | AsyncCallPending() ->
                 !suspended = true;
-                for (nd in ctx.newDirs) {
-                  ctx.markPendingDir(nd)
+                if (!pPure) {
+                  for (nd in ctx.newDirs) {
+                    ctx.markPendingDir(nd)
+                  };
+                  ctx.!newDirs = savedNewDirs
                 };
-                ctx.!newDirs = savedNewDirs;
                 ctx.markCurrentArrowPending()
               | exn -> throw exn
               }
@@ -3475,51 +3483,63 @@ base class EagerDir protected {
           child.hasOverlayBase() &&
           (ctx.isOverlayPathModified(path) ||
             reads.any(p -> ctx.isOverlayPathModified(p)));
-        for (k => values in writes) {
-          !child = child.writeEntry(
-            ctx,
-            path,
-            path,
-            k,
-            values,
-            false,
-            overlayReadsModified,
-          );
-        };
-
-        // Let's remove the keys that no longer exist.
-        for (k in oldInfo.getKeys()) {
-          if (!writes.containsKey(k)) {
+        writeSuspended = false;
+        try {
+          for (k => values in writes) {
             !child = child.writeEntry(
               ctx,
               path,
               path,
               k,
-              Array[],
+              values,
               false,
               overlayReadsModified,
             );
           };
+
+          // Let's remove the keys that no longer exist.
+          for (k in oldInfo.getKeys()) {
+            if (!writes.containsKey(k)) {
+              !child = child.writeEntry(
+                ctx,
+                path,
+                path,
+                k,
+                Array[],
+                false,
+                overlayReadsModified,
+              );
+            };
+          }
+        } catch {
+        | AsyncCallPending() ->
+          !writeSuspended = true;
+          ctx.markCurrentArrowPending()
+        | exn ->
+          ctx.leaveUnwind(arrow);
+          throw exn
         };
 
-        // We need to remember what keys we produced for the next
-        // time around. Forwarding a single key needs no temporary key array.
-        minfo = if (
-          writes.size() == 1 &&
-          newDirsArr.isEmpty() &&
-          reads.isEmpty()
-        ) {
-          MInfoSingle(writes.minimum().fromSome().i0)
-        } else {
-          MInfo::create(
-            writes.keys().collect(Array),
-            newDirsArr,
-            reads.toArray(),
-          )
+        if (!writeSuspended) {
+          // We need to remember what keys we produced for the next
+          // time around. Forwarding a single key needs no temporary key array.
+          minfo = if (
+            writes.size() == 1 &&
+            newDirsArr.isEmpty() &&
+            reads.isEmpty()
+          ) {
+            MInfoSingle(writes.minimum().fromSome().i0)
+          } else {
+            MInfo::create(
+              writes.keys().collect(Array),
+              newDirsArr,
+              reads.toArray(),
+            )
+          };
+          // The source cannot be removed from old here
+          // => prevent getting fixed data minfo on multiple call during update
+          !child.old[path] = minfo;
         };
-        // The source cannot be removed from old here
-        // => prevent getting fixed data minfo on multiple call during update
-        !child.old[path] = minfo;
         ctx.leave(arrow)
       };
       child
@@ -3582,7 +3602,11 @@ base class EagerDir protected {
         context.!newDirs = newDirsCopy;
         context.!reads = readsCopy;
 
-        primary = dirs[0].updateNewDirs(context, path, newDirs);
+        primary = if (suspended) {
+          dirs[0]
+        } else {
+          dirs[0].updateNewDirs(context, path, newDirs)
+        };
         context.replaceDeps(arrow, oldInfo0.getReads(), reads);
 
         !dirs = Array::fillBy(dirs.size(), i -> {
@@ -3618,12 +3642,13 @@ base class EagerDir protected {
             }
           };
           minfo = if (i == 0) {
-            if (writes.size() == 1 && newDirs.isEmpty() && reads.isEmpty()) {
+            minfoDirs = if (suspended) Array[] else newDirs.toArray();
+            if (writes.size() == 1 && minfoDirs.isEmpty() && reads.isEmpty()) {
               MInfoSingle(writes.minimum().fromSome().i0)
             } else {
               MInfo::create(
                 writes.keys().collect(Array),
-                newDirs.toArray(),
+                minfoDirs,
                 reads.toArray(),
               )
             }
@@ -3778,10 +3803,12 @@ base class EagerDir protected {
 
     context.setDir(childRef);
 
-    for (p in parentMaps) {
-      p.onUpdate match {
-      | None() -> void
-      | Some(f) -> f(context, dirty)
+    if (!context.hasPendingAsyncCalls(childName)) {
+      for (p in parentMaps) {
+        p.onUpdate match {
+        | None() -> void
+        | Some(f) -> f(context, dirty)
+        }
       }
     }
   }
@@ -5699,7 +5726,7 @@ class TEagerDir extends EagerDir, TDir {
       context.updateDirtyReaders(Path::dirTag(name));
       context.setDir(dir)
     };
-    if (parentPending) {
+    if (parentPending || context.hasPendingAsyncCalls(primaryName)) {
       context.markPendingDir(primaryName);
       for (co in coDirNames) {
         context.markPendingDir(co)

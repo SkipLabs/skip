@@ -460,4 +460,217 @@ fun testAsyncPendingPropagationEmptyApplyManyAndRangedSlices(): void {
   })
 }
 
+// F-11: When a mapToDirs mapper suspends on an update, it must NOT delete
+// previously created subdirectories mid-cascade (which would cause downstream
+// readers to fail with DirDoesNotExist and mask AsyncCallsCollected).
+@test
+fun testAsyncMapToDirsSuspensionPreservesSubdirs(): void {
+  inADir = SK.DirName::create("/edge_f11_in_a/");
+  inBDir = SK.DirName::create("/edge_f11_in_b/");
+  pDir = SK.DirName::create("/edge_f11_p/");
+  cDir = SK.DirName::create("/edge_f11_c/");
+  subDir = SK.DirName::create("/edge_f11_sub/");
+  readerDir = SK.DirName::create("/edge_f11_reader/");
+  emptyCache = TestAsyncCache();
+
+  // Transaction 1: seed k=1 with cached async result 2 so subDir is created.
+  seedCache = emptyCache.with(
+    SK.CallId::create(DoubleAsyncFn(), SK.IID(1)),
+    SK.AOk(SK.IntFile(2)),
+  );
+  _ = asyncTestWrite(seedCache, context ~> {
+    inA = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inADir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    inB = context.mkdir(SK.IID::keyType, SK.IntFile::type, inBDir, Array[]);
+    _ = inA.mapToDirs2(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      pDir,
+      SK.IID::keyType,
+      SK.IntFile::type,
+      cDir,
+      context,
+      (ctx, w1, w2, k, vs) ~> {
+        v = vs.first.value;
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+        | SK.AOk(f) ->
+          _ = ctx.mkdir(
+            SK.IID::keyType,
+            SK.IntFile::type,
+            subDir,
+            Array[(SK.IID(1), SK.IntFile::type(f))],
+          );
+          w1.set(k, SK.IntFile::type(f));
+          w2.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    _ = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      readerDir,
+      (ctx, writer, k, _vs) ~> {
+        // Must NOT throw DirDoesNotExist if mapToDirs suspended before recreating subDir.
+        sub = ctx.unsafeGetEagerDir(subDir);
+        writer.set(k, SK.IntFile(sub.size(ctx)))
+      },
+    );
+    context.update()
+  });
+
+  // Transaction 2: update k=1 to value 5 (cache miss) + trigger readerDir in
+  // the same update pass. Must return AsyncCallsCollected, NOT DirDoesNotExist!
+  res = asyncTestWrite(emptyCache, context ~> {
+    inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inADir);
+    inB = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inBDir);
+    inA.writeArray(context, SK.IID(1), Array[SK.IntFile(5)]);
+    inB.writeArray(context, SK.IID(1), Array[SK.IntFile(1)]);
+    context.update()
+  });
+  res match {
+  | Failure(SK.AsyncCallsCollected _) -> void
+  | Failure(exn) ->
+    T.fail(`F-11 expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("F-11 expected AsyncCallsCollected, got Success")
+  }
+}
+
+// F-12: A pure mapper suspending on AsyncCallPending must NOT iterate the
+// enclosing mapper's savedNewDirs and falsely mark unrelated sibling dirs
+// pending.
+@test
+fun testAsyncPureMapperSuspensionDoesNotTaintSiblingNewDirs(): void {
+  outerInDir = SK.DirName::create("/edge_f12_outer_in/");
+  outerOutDir = SK.DirName::create("/edge_f12_outer_out/");
+  siblingDir = SK.DirName::create("/edge_f12_sibling/");
+  pureInDir = SK.DirName::create("/edge_f12_pure_in/");
+  pureOutDir = SK.DirName::create("/edge_f12_pure_out/");
+  emptyCache = TestAsyncCache();
+
+  tainted = mutable Ref(false);
+  res = asyncTestWrite(emptyCache, context ~> {
+    outerIn = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      outerInDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    _ = outerIn.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outerOutDir,
+      (ctx, writer, k, _vs) ~> {
+        _ = ctx.mkdir(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          siblingDir,
+          Array[(SK.IID(1), SK.IntFile(42))],
+        );
+        pin = ctx.mkdir(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          pureInDir,
+          Array[(SK.IID(2), SK.IntFile(2))],
+        );
+        _ = pin.mapPure(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          ctx,
+          pureOutDir,
+          (pctx, pwriter, pk, _pvs) ~> {
+            pctx.asyncCall(DoubleAsyncFn(), pk) match {
+            | SK.AOk(f) -> pwriter.set(pk, SK.IntFile::type(f))
+            | SK.AError(m) -> throw RuntimeError(m)
+            }
+          },
+        );
+        if (ctx.hasPendingAsyncCalls(siblingDir)) {
+          tainted.!value = true
+        };
+        writer.set(k, SK.IntFile(1))
+      },
+    );
+    context.update()
+  });
+  T.expectTrue(
+    !tainted.value,
+    "Pure mapper suspension must not taint enclosing mapper's siblingDir",
+  );
+  res match {
+  | Failure(SK.AsyncCallsCollected _) -> void
+  | Failure(exn) ->
+    T.fail(`F-12 expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("F-12 expected AsyncCallsCollected, got Success")
+  }
+}
+
+// F-13: Many-to-one purged transient EagerDir recomputing a sibling source row
+// that throws AsyncCallPending during writeEntry must stay balanced and collect
+// pending calls cleanly.
+@test
+fun testAsyncTransientRecomputeSuspension(): void {
+  inDir = SK.DirName::create("/edge_f13_in/");
+  transDir = SK.DirName::create("/edge_f13_trans/");
+  emptyCache = TestAsyncCache();
+
+  seedCache = emptyCache
+    .with(SK.CallId::create(DoubleAsyncFn(), SK.IID(1)), SK.AOk(SK.IntFile(2)))
+    .with(SK.CallId::create(DoubleAsyncFn(), SK.IID(2)), SK.AOk(SK.IntFile(4)));
+
+  _ = asyncTestWrite(seedCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1)), (SK.IID(2), SK.IntFile(2))],
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      transDir,
+      (ctx, writer, _k, vs) ~> {
+        v = vs.first.value;
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+        | SK.AOk(f) ->
+          // Both keys map to shared output key 0.
+          writer.set(SK.IID(0), SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+      None(),
+      true,
+      SK.DSTransient(),
+    );
+    context.update();
+    context.purgeTransientDirs()
+  });
+
+  // Update key 1 (cached -> 20) while sibling key 2 (uncached) must be
+  // recomputed inside writeEntryWithChanged -> recomputeTransientSource.
+  partialCache = emptyCache.with(
+    SK.CallId::create(DoubleAsyncFn(), SK.IID(10)),
+    SK.AOk(SK.IntFile(20)),
+  );
+  res = asyncTestWrite(partialCache, context ~> {
+    inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+    inp.writeArray(context, SK.IID(1), Array[SK.IntFile(10)]);
+    context.update()
+  });
+  res match {
+  | Failure(SK.AsyncCallsCollected(calls)) ->
+    T.expectTrue(!calls.isEmpty(), "collected sibling recompute async call")
+  | Failure(exn) ->
+    T.fail(`F-13 expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("F-13 expected AsyncCallsCollected, got Success")
+  }
+}
+
 module end;
