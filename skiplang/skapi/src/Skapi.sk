@@ -873,6 +873,265 @@ class Params(values: Map<String, JSON.Value>) {
   }
 }
 
+class ReactiveStreamSpec<Handles: frozen>{
+  watchDirs: (Handles, Params) ~> Array<SKStore.DirName>,
+  delta: (readonly SKStore.Context, Handles, Params, SKStore.Tick) ~> Result<
+    Array<JSON.Value>,
+    ServiceError,
+  >,
+}
+
+base class StreamWriteStatus uses Equality {
+  children =
+  | StreamContinue()
+  | StreamBackpressure()
+  | StreamClosed()
+}
+
+class SseSubscriptionOptions{
+  maxPendingChunks: Int = 256,
+  keepAliveComment: ?String = None(),
+  emitInitialSnapshot: Bool = true,
+} {
+  fun validate(): void {
+    invariant(
+      this.maxPendingChunks >= 0,
+      "SseSubscriptionOptions.maxPendingChunks must be non-negative",
+    )
+  }
+}
+
+mutable class SseStreamStart<Handles: frozen>(
+  status: Int,
+  contentType: String,
+  headers: Map<String, String>,
+  subscription: mutable SseSubscription<Handles>,
+)
+
+// `SKStore.CmdKind` adapter delivering incremental SSE frames directly from
+// `SKStore.Context.notifyAll` for frozen (`~>`) observers (e.g. C/Wasm FFI).
+class SkapiStreamCmd<Handles: frozen>{
+  handles: Handles,
+  params: Params,
+  op: StreamOp<Handles>,
+  watchedDirs: ?SortedSet<SKStore.DirName>,
+  onChunk: String ~> StreamWriteStatus,
+} extends SKStore.CmdKind {
+  fun isAffected(
+    _context: readonly SKStore.Context,
+    _start: SKStore.Tick,
+    changedDirNames: SortedSet<SKStore.DirName>,
+  ): Bool {
+    if (changedDirNames.isEmpty()) return false;
+    this.watchedDirs match {
+    | None() -> true
+    | Some(watched) -> watched.any(d -> changedDirNames.contains(d))
+    }
+  }
+
+  fun notify(
+    context: readonly SKStore.Context,
+    _sub: SKStore.Sub,
+    start: SKStore.Tick,
+  ): void {
+    res = try {
+      this.op.reactive match {
+      | Some(spec) -> (spec.delta)(context, this.handles, this.params, start)
+      | None() -> (this.op.handler)(context, this.handles, this.params)
+      }
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    };
+    res.flatMap(validateFiniteJsonArray) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      _ = (this.onChunk)(`event: error\n${formatSseEvent(safe.toJson())}`)
+    | Success(events) ->
+      for (ev in events) {
+        (this.onChunk)(formatSseEvent(ev)) match {
+        | StreamContinue() -> void
+        | StreamBackpressure()
+        | StreamClosed() ->
+          break void
+        }
+      }
+    }
+  }
+}
+
+mutable class SseSubscription<Handles: frozen>{
+  id: String,
+  opName: String,
+  private op: StreamOp<Handles>,
+  private params: Params,
+  private watchedDirs: ?SortedSet<SKStore.DirName>,
+  private onChunk: String -> StreamWriteStatus,
+  options: SseSubscriptionOptions,
+  private readLatest: ((readonly SKStore.Context, Handles) -> void) -> void,
+  private onCancel: () -> void,
+  private mutable currentTick: SKStore.Tick,
+  private mutable paused: Bool = false,
+  private mutable closed: Bool = false,
+  private mutable hasCoalescedUpdate: Bool = false,
+  private pending: mutable Vector<String> = mutable Vector[],
+  private mutable pendingHead: Int = 0,
+} {
+  readonly fun isClosed(): Bool {
+    this.closed
+  }
+
+  readonly fun isPaused(): Bool {
+    this.paused
+  }
+
+  readonly fun pendingCount(): Int {
+    this.pending.size() - this.pendingHead
+  }
+
+  readonly fun lastTick(): SKStore.Tick {
+    this.currentTick
+  }
+
+  mutable fun cancel(): void {
+    if (this.closed) return void;
+    this.!closed = true;
+    this.!paused = false;
+    this.!hasCoalescedUpdate = false;
+    this.pending.clear();
+    this.!pendingHead = 0;
+    (this.onCancel)()
+  }
+
+  private mutable fun enqueuePending(chunk: String): Bool {
+    if (this.pendingCount() >= this.options.maxPendingChunks) {
+      this.cancel();
+      return false
+    };
+    this.pending.push(chunk);
+    true
+  }
+
+  mutable fun deliverChunk(chunk: String): Bool {
+    if (this.closed) return false;
+    if (this.paused) {
+      return this.enqueuePending(chunk)
+    };
+    (this.onChunk)(chunk) match {
+    | StreamContinue() -> true
+    | StreamBackpressure() ->
+      this.!paused = true;
+      true
+    | StreamClosed() ->
+      this.cancel();
+      false
+    }
+  }
+
+  mutable fun sendKeepAlive(comment: ?String = None()): Bool {
+    if (this.closed) return false;
+    text = comment.default(this.options.keepAliveComment.default("keep-alive"));
+    this.deliverChunk(formatSseKeepAlive(text))
+  }
+
+  private mutable fun deliverEvents(events: Array<JSON.Value>): Bool {
+    for (ev in events) {
+      if (!this.deliverChunk(formatSseEvent(ev))) {
+        return false
+      }
+    };
+    true
+  }
+
+  private mutable fun evaluateDelta(
+    ctx: readonly SKStore.Context,
+    handles: Handles,
+    sinceTick: SKStore.Tick,
+  ): Result<Array<JSON.Value>, ServiceError> {
+    try {
+      res = this.op.reactive match {
+      | Some(spec) -> (spec.delta)(ctx, handles, this.params, sinceTick)
+      | None() -> (this.op.handler)(ctx, handles, this.params)
+      };
+      res.flatMap(validateFiniteJsonArray)
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    }
+  }
+
+  private readonly fun matchesChangedDirs(
+    changedDirs: SortedSet<SKStore.DirName>,
+  ): Bool {
+    if (changedDirs.isEmpty()) return false;
+    this.watchedDirs match {
+    | None() -> true
+    | Some(watched) -> watched.any(d -> changedDirs.contains(d))
+    }
+  }
+
+  mutable fun notifyChanges(
+    ctx: readonly SKStore.Context,
+    handles: Handles,
+    changedDirs: SortedSet<SKStore.DirName>,
+  ): void {
+    if (this.closed) return void;
+    nextTick = ctx.getTick();
+    if (nextTick <= this.currentTick) return void;
+    if (!this.matchesChangedDirs(changedDirs)) {
+      if (!this.paused) {
+        this.!currentTick = nextTick
+      };
+      return void
+    };
+    if (this.paused) {
+      this.!hasCoalescedUpdate = true;
+      return void
+    };
+    sinceTick = this.currentTick;
+    this.!currentTick = nextTick;
+    this.evaluateDelta(ctx, handles, sinceTick) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      _ = this.deliverChunk(`event: error\n${formatSseEvent(safe.toJson())}`);
+      this.cancel()
+    | Success(events) -> _ = this.deliverEvents(events)
+    }
+  }
+
+  mutable fun resume(): Bool {
+    if (this.closed) return false;
+    this.!paused = false;
+    while (
+      !this.closed &&
+      !this.paused &&
+      this.pendingHead < this.pending.size()
+    ) {
+      chunk = this.pending[this.pendingHead];
+      this.!pendingHead = this.pendingHead + 1;
+      (this.onChunk)(chunk) match {
+      | StreamContinue() -> void
+      | StreamBackpressure() -> this.!paused = true
+      | StreamClosed() ->
+        this.cancel();
+        return false
+      }
+    };
+    if (this.pendingHead >= this.pending.size()) {
+      this.pending.clear();
+      this.!pendingHead = 0
+    };
+    if (!this.closed && !this.paused && this.hasCoalescedUpdate) {
+      this.!hasCoalescedUpdate = false;
+      (this.readLatest)((ctx, handles) -> {
+        changed = ctx.getDirsChangesAfter(this.currentTick);
+        this.notifyChanges(ctx, handles, changed)
+      })
+    };
+    !this.closed
+  }
+}
+
 base class Operation<Handles: frozen>{
   name: String,
   description: String,
@@ -896,6 +1155,7 @@ base class Operation<Handles: frozen>{
       Array<JSON.Value>,
       ServiceError,
     >,
+    reactive: ?ReactiveStreamSpec<Handles> = None(),
   }
 }
 
@@ -981,6 +1241,32 @@ mutable class ServiceBuilder<Handles: frozen> private (
     >,
   ): mutable this {
     this.ops.push(StreamOp{name, description, params, handler});
+    this
+  }
+
+  mutable fun reactiveStream(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    watchDirs: (Handles, Params) ~> Array<SKStore.DirName>,
+    snapshot: (readonly SKStore.Context, Handles, Params) ~> Result<
+      Array<JSON.Value>,
+      ServiceError,
+    >,
+    delta: (readonly SKStore.Context, Handles, Params, SKStore.Tick) ~> Result<
+      Array<JSON.Value>,
+      ServiceError,
+    >,
+  ): mutable this {
+    this.ops.push(
+      StreamOp{
+        name,
+        description,
+        params,
+        handler => snapshot,
+        reactive => Some(ReactiveStreamSpec{watchDirs, delta}),
+      },
+    );
     this
   }
 
@@ -1498,7 +1784,318 @@ class ReactiveService<Handles: frozen>(
 mutable class ServiceRuntime<Handles: frozen>(
   service: ReactiveService<Handles>,
   store: mutable SKStore.Store<Handles>,
+  private activeStreams: mutable Map<
+    String,
+    mutable SseSubscription<Handles>,
+  > = mutable Map[],
+  private mutable nextStreamSeq: Int = 0,
 ) {
+  readonly fun activeStreamCount(): Int {
+    this.activeStreams.size()
+  }
+
+  private mutable fun notifyStreamsSince(startTick: SKStore.Tick): void {
+    if (this.activeStreams.isEmpty()) return void;
+    subs = this.activeStreams.values().collect(Array);
+    this.store.read((ctx, handles) -> {
+      if (ctx.getTick() <= startTick) return void;
+      changedDirs = ctx.getDirsChangesAfter(startTick);
+      for (sub in subs) {
+        sub.notifyChanges(ctx, handles, changedDirs)
+      }
+    })
+  }
+
+  // Poll `SKStore` for incremental changes since each active subscription's
+  // last delivered tick (useful after direct `store.transaction` calls or
+  // cross-process commits on a shared persistent `state.db`).
+  mutable fun pollStreams(): void {
+    if (this.activeStreams.isEmpty()) return void;
+    subs = this.activeStreams.values().collect(Array);
+    this.store.read((ctx, handles) -> {
+      curTick = ctx.getTick();
+      for (sub in subs) {
+        if (!sub.isClosed() && curTick > sub.lastTick()) {
+          changedDirs = ctx.getDirsChangesAfter(sub.lastTick());
+          sub.notifyChanges(ctx, handles, changedDirs)
+        }
+      }
+    })
+  }
+
+  // Send a keep-alive comment to every active subscription configured with
+  // `keepAliveComment`. Returns the count of subscriptions still active.
+  mutable fun sendStreamKeepAlives(): Int {
+    if (this.activeStreams.isEmpty()) return 0;
+    subs = this.activeStreams.values().collect(Array);
+    sent = 0;
+    for (sub in subs) {
+      sub.options.keepAliveComment match {
+      | Some(comment) ->
+        if (sub.sendKeepAlive(Some(comment))) {
+          !sent = sent + 1
+        }
+      | None() -> void
+      }
+    };
+    sent
+  }
+
+  // Open a live incremental SSE subscription backed by `SKStore` directory
+  // change notifications. Initial snapshot events are delivered chunk-by-chunk
+  // via `onChunk` without materializing a single combined string.
+  mutable fun subscribeStream(
+    opName: String,
+    params: Params,
+    onChunk: String -> StreamWriteStatus,
+  ){
+    options: SseSubscriptionOptions = SseSubscriptionOptions{},
+  }: Result<mutable SseSubscription<Handles>, ServiceError> {
+    options.validate();
+    this.service.byName.maybeGet(opName) match {
+    | Some(op @ StreamOp{handler, reactive}) ->
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(validated) ->
+        initRes = try {
+          this.store.read((ctx, h) -> {
+            tick = ctx.getTick();
+            watched = reactive.map(spec ->
+              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+            );
+            eventsRes = if (options.emitInitialSnapshot) {
+              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+            } else {
+              Success(Array[])
+            };
+            eventsRes.map(events -> (tick, watched, events))
+          })
+        } catch {
+        | err @ ServiceError _ -> Failure(err)
+        | exn -> Failure(ServiceError::internal(exn.getMessage()))
+        };
+        initRes match {
+        | Failure(err) -> Failure(err)
+        | Success((initTick, watched, initialEvents)) ->
+          this.!nextStreamSeq = this.nextStreamSeq + 1;
+          subId = `skapi-sse-${this.nextStreamSeq}`;
+          sub = mutable SseSubscription{
+            id => subId,
+            opName,
+            op,
+            params => validated,
+            watchedDirs => watched,
+            onChunk,
+            options,
+            readLatest => f -> this.store.read(f),
+            onCancel => () -> _ = this.activeStreams.maybeRemove(subId),
+            currentTick => initTick,
+          };
+          this.activeStreams.set(subId, sub);
+          for (ev in initialEvents) {
+            if (!sub.deliverChunk(formatSseEvent(ev))) {
+              break void
+            }
+          };
+          Success(sub)
+        }
+      }
+    | _ -> Failure(ServiceError::notFound(`Unknown stream '${opName}'`))
+    }
+  }
+
+  // Register a frozen (`~>`) `SKStore.CmdKind` subscription directly on the
+  // underlying `SKStore.Context` so `Context.notifyAll` pushes SSE chunks on
+  // every committed transaction (including direct `store.transaction` calls).
+  mutable fun subscribeStreamCmd(
+    sessionId: String,
+    opName: String,
+    params: Params,
+    onChunk: String ~> StreamWriteStatus,
+  ){
+    emitInitialSnapshot: Bool = true,
+  }: Result<void, ServiceError> {
+    this.service.byName.maybeGet(opName) match {
+    | Some(op @ StreamOp{handler, reactive}) ->
+      Params::validate(op.params, params.values){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(validated) ->
+        initRes = try {
+          this.store.read((ctx, h) -> {
+            watched = reactive.map(spec ->
+              SortedSet::createFromItems((spec.watchDirs)(h, validated))
+            );
+            eventsRes = if (emitInitialSnapshot) {
+              handler(ctx, h, validated).flatMap(validateFiniteJsonArray)
+            } else {
+              Success(Array[])
+            };
+            eventsRes.map(events -> (h, watched, events))
+          })
+        } catch {
+        | err @ ServiceError _ -> Failure(err)
+        | exn -> Failure(ServiceError::internal(exn.getMessage()))
+        };
+        initRes match {
+        | Failure(err) -> Failure(err)
+        | Success((handles, watched, initialEvents)) ->
+          closed = false;
+          for (ev in initialEvents) {
+            onChunk(formatSseEvent(ev)) match {
+            | StreamContinue() -> void
+            | StreamBackpressure() -> break void
+            | StreamClosed() ->
+              !closed = true;
+              break void
+            }
+          };
+          if (!closed) {
+            cmd = SkapiStreamCmd{
+              handles,
+              params => validated,
+              op,
+              watchedDirs => watched,
+              onChunk,
+            };
+            this.store.transaction((tx, _) ~>
+              tx.unsafeContext().subscribe(sessionId, cmd, None())
+            )
+          };
+          Success(void)
+        }
+      }
+    | _ -> Failure(ServiceError::notFound(`Unknown stream '${opName}'`))
+    }
+  }
+
+  mutable fun unsubscribeStreamCmd(sessionId: String): void {
+    this.store.transaction((tx, _) ~> tx.unsafeContext().unsubscribe(sessionId))
+  }
+
+  // Streaming HTTP entrypoint for `GET /stream/<name>`: validates request
+  // limits, routing, method, and parameters, then opens a live incremental
+  // SSE subscription delivering events chunk-by-chunk with standard SSE headers.
+  mutable fun dispatchHttpStream(
+    method: String,
+    path: String,
+    onChunk: String -> StreamWriteStatus,
+  ){
+    queryParams: Map<String, Array<String>> = Map[],
+    options: SseSubscriptionOptions = SseSubscriptionOptions{},
+  }: Result<mutable SseStreamStart<Handles>, HttpResponse> {
+    meth = method.uppercase();
+    limits = this.service.limits;
+    (rawPath, rawQuery) = path.splitFirst("?");
+    limits.maxPathBytes match {
+    | Some(limit) if (String.byteSize(rawPath).toInt() > limit) ->
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::uriTooLong(
+            `Request path exceeds limit of ${limit} bytes`,
+          ),
+        ),
+      )
+    | _ -> void
+    };
+    effectiveQuery = if (rawQuery.isEmpty()) {
+      queryParams
+    } else {
+      parsedQ = parseRawQueryString(
+        rawQuery,
+        limits.maxQueryBytes,
+        limits.maxQueryParams,
+      ) match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(q) -> q
+      };
+      if (queryParams.isEmpty()) {
+        parsedQ
+      } else {
+        merged = mutable Map<String, Array<String>>[];
+        for (k => vs in parsedQ) merged.set(k, vs);
+        for (k => vs in queryParams) merged.set(k, vs);
+        merged.chill()
+      }
+    };
+    limits.maxQueryParams match {
+    | Some(limit) ->
+      totalParams = 0;
+      for (_ => vs in effectiveQuery) {
+        !totalParams = totalParams + vs.size();
+        if (totalParams > limit) {
+          return Failure(
+            static::errorHttpResponse(
+              ServiceError::badRequest(
+                `Too many query parameters (maximum ${limit})`,
+              ),
+            ),
+          )
+        }
+      }
+    | None() -> void
+    };
+    if (!rawPath.startsWith("/stream/")) {
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::notFound(`No stream route for ${meth} ${rawPath}`),
+        ),
+      )
+    };
+    name = percentDecode(
+      rawPath.stripPrefix("/stream/"),
+      false,
+      limits.maxPathBytes,
+    ) match {
+    | Some(decoded) -> decoded
+    | None() ->
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in stream path"),
+        ),
+      )
+    };
+    this.service.byName.maybeGet(name) match {
+    | Some(op @ StreamOp _) ->
+      if (meth != "GET") {
+        return Failure(
+          static::errorHttpResponse(
+            ServiceError::methodNotAllowed(
+              `Method ${meth} not allowed for /stream/${name} (expected GET)`,
+            ),
+            Map["Allow" => "GET"],
+          ),
+        )
+      };
+      Params::fromMultiQueryStrings(op.params, effectiveQuery){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> Failure(static::errorHttpResponse(err))
+      | Success(params) ->
+        this.subscribeStream(name, params, onChunk){options} match {
+        | Failure(err) -> Failure(static::errorHttpResponse(err))
+        | Success(sub) ->
+          Success(
+            mutable SseStreamStart(
+              200,
+              "text/event-stream",
+              kSseResponseHeaders,
+              sub,
+            ),
+          )
+        }
+      }
+    | _ ->
+      Failure(
+        static::errorHttpResponse(
+          ServiceError::notFound(`Unknown stream '${name}'`),
+        ),
+      )
+    }
+  }
   mutable fun callStream(
     opName: String,
     params: Params,
@@ -1554,6 +2151,11 @@ mutable class ServiceRuntime<Handles: frozen>(
         | MutationOp{handler} ->
           // Abort the SKStore transaction on `Failure(ServiceError)` so
           // partial `tx.set(...)` writes roll back atomically.
+          startTickOpt = if (this.activeStreams.isEmpty()) {
+            None()
+          } else {
+            Some(this.store.getTick())
+          };
           try {
             val = this.store.transaction((tx, h) ~>
               handler(tx, h, validated) match {
@@ -1565,6 +2167,7 @@ mutable class ServiceRuntime<Handles: frozen>(
               | Failure(err) -> throw AbortMutation(err)
               }
             );
+            startTickOpt.each(st -> this.notifyStreamsSince(st));
             Success(val)
           } catch {
           | AbortMutation(err) -> Failure(err)
@@ -1872,6 +2475,8 @@ mutable class ServiceRuntime<Handles: frozen>(
   }
 
   mutable fun close(): void {
+    subs = this.activeStreams.values().collect(Array);
+    for (sub in subs) sub.cancel();
     this.store.close()
   }
 }

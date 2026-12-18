@@ -1502,4 +1502,288 @@ fun testSkapiSseHeadersAndKeepAliveFormatting(): void {
   }
 }
 
+private class LiveHandles(
+  items: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  doubled: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  other: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+)
+
+private fun buildLiveStreamService(): Skapi.ReactiveService<LiveHandles> {
+  b = Skapi.ServiceBuilder::create(
+    "live-svc",
+    "1.0.0",
+    "Reactive SSE stream service",
+    g ~> {
+      items = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/items/"),
+      );
+      doubled = g.map(
+        items,
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/doubled/"),
+        (_r, writer, key, values) ~> {
+          for (v in values) {
+            writer.set(key, SKStore.IntFile(v.value * 2))
+          }
+        },
+      );
+      other = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/other/"),
+      );
+      LiveHandles(items, doubled, other)
+    },
+  );
+  _ = b
+    .mutation(
+      "setItem",
+      "Set item",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.set(
+          h.items,
+          SKStore.SID(p.getString("key")),
+          SKStore.IntFile(p.getInt("value")),
+        );
+        Success(JSON.Bool(true))
+      },
+    )
+    .mutation(
+      "setOther",
+      "Set unrelated directory entry",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.set(
+          h.other,
+          SKStore.SID(p.getString("key")),
+          SKStore.IntFile(p.getInt("value")),
+        );
+        Success(JSON.Bool(true))
+      },
+    )
+    .reactiveStream(
+      "watchDoubled",
+      "Incremental reactive stream of doubled items",
+      Array[],
+      (h, _p) ~> Array[h.doubled.dirName],
+      (ctx, h, _p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            out.push(
+              JSON.Object(
+                Map[
+                  "kind" => JSON.String("snapshot"),
+                  "key" => JSON.String(sid.value),
+                  "doubled" => JSON.IntNumber(v.value),
+                ],
+              ),
+            )
+          )
+        };
+        Success(out.toArray())
+      },
+      (ctx, h, _p, sinceTick) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        changedKeys = dir.data.getChangesAfter(sinceTick);
+        out = mutable Vector<JSON.Value>[];
+        for (k in changedKeys) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            out.push(
+              JSON.Object(
+                Map[
+                  "kind" => JSON.String("delta"),
+                  "key" => JSON.String(sid.value),
+                  "doubled" => JSON.IntNumber(v.value),
+                ],
+              ),
+            )
+          )
+        };
+        Success(out.toArray())
+      },
+    );
+  b.build()
+}
+
+@test
+fun testSkapiLiveReactiveSseDeliveryBackpressureAndCancellation(): void {
+  svc = buildLiveStreamService();
+  rt = svc.open{};
+  try {
+    _ = rt.callJson("setItem", `{"key":"a","value":3}`).fromSuccess();
+
+    // 1. Live chunked HTTP SSE stream receives initial snapshot, incremental
+    //    deltas only for watched dirs, and keep-alive comments.
+    chunks = mutable Vector<String>[];
+    started = rt
+      .dispatchHttpStream("GET", "/stream/watchDoubled", chunk -> {
+        chunks.push(chunk);
+        Skapi.StreamContinue()
+      }){
+        options => Skapi.SseSubscriptionOptions{keepAliveComment => Some("hb")},
+      }
+      .fromSuccess();
+    T.expectEq(started.status, 200);
+    T.expectEq(started.contentType, "text/event-stream");
+    T.expectEq(started.headers.maybeGet("Cache-Control"), Some("no-cache"));
+    T.expectEq(started.headers.maybeGet("X-Accel-Buffering"), Some("no"));
+    T.expectEq(rt.activeStreamCount(), 1);
+    T.expectEq(chunks.size(), 1);
+    T.expectTrue(chunks[0].contains(`"kind": "snapshot"`), chunks[0]);
+    T.expectTrue(chunks[0].contains(`"doubled": 6`), chunks[0]);
+
+    // Unrelated directory write must NOT emit any chunk.
+    _ = rt.callJson("setOther", `{"key":"z","value":99}`).fromSuccess();
+    T.expectEq(chunks.size(), 1);
+
+    // Watched directory mutation pushes an incremental delta chunk.
+    _ = rt.callJson("setItem", `{"key":"b","value":5}`).fromSuccess();
+    T.expectEq(chunks.size(), 2);
+    T.expectTrue(chunks[1].contains(`"kind": "delta"`), chunks[1]);
+    T.expectTrue(chunks[1].contains(`"key": "b"`), chunks[1]);
+    T.expectTrue(chunks[1].contains(`"doubled": 10`), chunks[1]);
+
+    // Direct store.transaction commit is picked up by pollStreams().
+    rt.store.transaction((tx, h) ~>
+      tx.set(h.items, SKStore.SID("c"), SKStore.IntFile(8))
+    );
+    T.expectEq(chunks.size(), 2);
+    rt.pollStreams();
+    T.expectEq(chunks.size(), 3);
+    T.expectTrue(chunks[2].contains(`"key": "c"`), chunks[2]);
+    T.expectTrue(chunks[2].contains(`"doubled": 16`), chunks[2]);
+
+    // Keep-alive comment delivery.
+    T.expectEq(rt.sendStreamKeepAlives(), 1);
+    T.expectEq(chunks.size(), 4);
+    T.expectEq(chunks[3], ": hb\n\n");
+
+    // Cancel unregisters cleanly; subsequent mutations deliver nothing.
+    started.subscription.cancel();
+    T.expectTrue(started.subscription.isClosed());
+    T.expectEq(rt.activeStreamCount(), 0);
+    _ = rt.callJson("setItem", `{"key":"d","value":1}`).fromSuccess();
+    T.expectEq(chunks.size(), 4);
+
+    // 2. Backpressure: pause mid-snapshot, coalesce mutations while paused,
+    //    then drain buffered chunks and catch up on resume().
+    bpChunks = mutable Vector<String>[];
+    bpPause = mutable Ref(true);
+    bpSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), chunk -> {
+        bpChunks.push(chunk);
+        if (bpPause.get()) Skapi.StreamBackpressure() else {
+          Skapi.StreamContinue()
+        }
+      }){options => Skapi.SseSubscriptionOptions{maxPendingChunks => 16}}
+      .fromSuccess();
+    T.expectTrue(bpSub.isPaused());
+    T.expectEq(bpChunks.size(), 1);
+    T.expectTrue(bpSub.pendingCount() >= 3);
+
+    // Mutations while paused coalesce without growing pending chunks.
+    pendingBefore = bpSub.pendingCount();
+    _ = rt.callJson("setItem", `{"key":"e","value":11}`).fromSuccess();
+    _ = rt.callJson("setItem", `{"key":"f","value":12}`).fromSuccess();
+    T.expectEq(bpSub.pendingCount(), pendingBefore);
+
+    // Resume drains buffered snapshot chunks then delivers coalesced delta for e & f.
+    bpPause.set(false);
+    T.expectTrue(bpSub.resume());
+    T.expectFalse(bpSub.isPaused());
+    T.expectEq(bpSub.pendingCount(), 0);
+    joined = bpChunks.join("");
+    T.expectTrue(joined.contains(`"key": "e"`), joined);
+    T.expectTrue(joined.contains(`"doubled": 24`), joined);
+    bpSub.cancel();
+
+    // 3. Backpressure overflow (maxPendingChunks == 0) cancels subscription.
+    ovSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), _ ->
+        Skapi.StreamBackpressure()
+      ){options => Skapi.SseSubscriptionOptions{maxPendingChunks => 0}}
+      .fromSuccess();
+    T.expectTrue(ovSub.isClosed());
+    T.expectEq(rt.activeStreamCount(), 0);
+
+    // 4. Disconnect cancellation (`StreamClosed()`) stops delivery immediately.
+    discCount = mutable Ref(0);
+    discSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), _ -> {
+        discCount.set(discCount.get() + 1);
+        Skapi.StreamClosed()
+      })
+      .fromSuccess();
+    T.expectTrue(discSub.isClosed());
+    T.expectEq(discCount.get(), 1);
+    T.expectEq(rt.activeStreamCount(), 0);
+
+    // 5. HTTP error cases on dispatchHttpStream (405, 404).
+    T.expectEq(
+      rt
+        .dispatchHttpStream("POST", "/stream/watchDoubled", _ ->
+          Skapi.StreamContinue()
+        )
+        .fromFailure().status,
+      405,
+    );
+    T.expectEq(
+      rt
+        .dispatchHttpStream("GET", "/stream/noSuchStream", _ ->
+          Skapi.StreamContinue()
+        )
+        .fromFailure().status,
+      404,
+    );
+
+    // 6. SKStore.Context.subscribe / notifyAll via subscribeStreamCmd.
+    T.expectTrue(
+      rt
+        .subscribeStreamCmd(
+          "cmd-sess-1",
+          "watchDoubled",
+          Skapi.Params::empty(),
+          _ ~> Skapi.StreamContinue(),
+        ){emitInitialSnapshot => false}
+        .isSuccess(),
+    );
+    rt.store.transaction((tx, h) ~>
+      tx.set(h.items, SKStore.SID("g"), SKStore.IntFile(20))
+    );
+    rt.unsubscribeStreamCmd("cmd-sess-1")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
