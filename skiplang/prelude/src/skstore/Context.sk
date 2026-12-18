@@ -6731,17 +6731,14 @@ fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
 @may_alloc
 private native fun gContextCommitNoLock(Contexts, Contexts, UInt32): Contexts;
 
-private fun commitContextNoLock(
+private fun prepareCommitNoLock(
   contexts: Contexts,
   newContext: Context,
-  sync: UInt32,
   fork: ?String,
 ): ContextsWithActions {
   purged = newContext.mclone();
   purged.purge();
-  res = contexts.check(fork, purged.clone());
-  newContexts = gContextCommitNoLock(contexts, res.contexts, sync);
-  ContextsWithActions(newContexts, res.actions)
+  contexts.check(fork, purged.clone())
 }
 
 @debug
@@ -7602,7 +7599,7 @@ fun runLocked(
   pos = newObstack();
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  (start, new, compactThreshold) = try {
+  (start, checked, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
@@ -7623,13 +7620,19 @@ fun runLocked(
     | MSPersistent{compactThreshold => t} -> t
     | _ -> 0.0
     };
-    new = commitContextNoLock(
-      contexts,
-      committed,
-      if (sync) UInt32::truncate(1) else UInt32::truncate(0),
-      fork,
-    );
-    (start, new, threshold)
+    checked = prepareCommitNoLock(contexts, committed, fork);
+    (start, checked, threshold)
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
+  };
+  syncFlag = if (sync) UInt32::truncate(1) else UInt32::truncate(0);
+  newContexts = try {
+    gContextCommitNoLock(contexts, checked.contexts, syncFlag)
   } catch {
   | exn ->
     gGlobalUnlock();
@@ -7639,10 +7642,9 @@ fun runLocked(
     throw cexn
   };
   gGlobalUnlock();
-  newContexts = new.contexts;
   try {
     newContexts.get(fork).notifyAll(start);
-    new.actions.each(fn -> fn());
+    checked.actions.each(fn -> fn());
   } catch {
   | exn ->
     gUnsafeFree(newContexts);
@@ -8084,38 +8086,42 @@ fun runWithResult<T>(
        rows would be empty and the stale calls would poison every later transaction.
        Abort instead and hand the calls out through the exception. */
     context.finishAsyncTransaction();
-    Success((current.getTick(), context.clone(), res))
+    checked = prepareCommitNoLock(contexts, context.clone(), fork);
+    Success((current.getTick(), checked, res))
   } catch {
   | exn -> Failure(exn)
   };
-  (startTick, newContext, res) = prepared match {
+  (startTick, checked, res) = prepared match {
   | Success(value) -> value
   | Failure(exn) ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
     return Failure(exn)
   };
-  committed = try {
-    Success(commitContextNoLock(contexts, newContext, sync, fork))
+  commitErr: ?.Exception = None();
+  newContextsOpt: ?Contexts = try {
+    Some(gContextCommitNoLock(contexts, checked.contexts, sync))
   } catch {
-  | exn -> Failure(exn)
+  | exn ->
+    !commitErr = Some(exn);
+    None()
   };
-  new = committed match {
-  | Success(v) -> v
-  | Failure(exn) ->
+  newContexts = newContextsOpt match {
+  | Some(nc) -> nc
+  | None() ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
-    return Failure(exn)
+    return Failure(commitErr.fromSome())
   };
   gGlobalUnlock();
   try {
     beforeNotify.each(fn -> fn(res));
-    committedCtx = new.contexts.get(fork);
+    committedCtx = newContexts.get(fork);
     committedCtx.notifyAll(startTick);
-    new.actions.each(fn -> fn());
+    checked.actions.each(fn -> fn());
     afterNotify.each(fn -> fn(committedCtx, res));
   } finally {
-    gUnsafeFree(new.contexts);
+    gUnsafeFree(newContexts);
   };
   Success(res)
 }
