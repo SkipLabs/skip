@@ -3450,4 +3450,69 @@ fun testWave8AbiCallJsonRichResponses(): void {
   }
 }
 
+@test
+fun testSkapiOwnerlessJobVisibilityRequiresAdmin(): void {
+  b = Skapi.ServiceBuilder::create(
+    "ownerless-jobs",
+    "1.0.0",
+    "ownerless jobs",
+    _ ~> 0,
+  );
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer admin-token") ->
+        Success(Skapi.Principal("alice", Array["admin"]))
+      | Some("Bearer user-token") ->
+        Success(Skapi.Principal("bob", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .asyncMutation(
+      "runJob",
+      "Run async job without requiring auth",
+      Array[],
+      (_, _, _, jobId) ~> Success(Skapi.OpResponse::accepted(jobId)),
+    );
+  rt = b.build().open{};
+  try {
+    // The op does not require auth, so calling it without a token creates a
+    // job with owner = None().
+    anon = rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}");
+    T.expectEq(anon.status, 202);
+    jobId = JSON.decode(anon.body).expectObject()["jobId"].expectString();
+    loc = `/jobs/${jobId}`;
+
+    // Unauthenticated reads are still rejected.
+    T.expectEq(rt.dispatchHttp("GET", loc).status, 401);
+
+    // Any authenticated non-admin user must not read ownerless jobs.
+    userResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(userResp.status, 403);
+
+    // Administrators can read ownerless jobs.
+    adminResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(adminResp.status, 200);
+    T.expectTrue(adminResp.body.contains(`"status": "pending"`));
+    T.expectFalse(adminResp.body.contains(`"owner"`))
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

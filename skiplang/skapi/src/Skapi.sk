@@ -3941,6 +3941,16 @@ mutable class ServiceRuntime<Handles: frozen>(
             static::errorHttpResponse(
               ServiceError::forbidden("Cannot inspect another user's job"),
             )
+          | (None(), Some(caller)) if (!caller.hasRole("admin")) ->
+            // Jobs created without a principal (e.g. via CLI or an
+            // unauthenticated call on an op that does not require auth) are
+            // visible only to administrators when an authProvider is
+            // configured, so any authenticated user cannot enumerate them.
+            static::errorHttpResponse(
+              ServiceError::forbidden(
+                "Jobs without an owner are restricted to administrators",
+              ),
+            )
           | _ ->
             HttpResponse(200, "application/json", rec.toHttpJson().encode())
           }
