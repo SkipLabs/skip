@@ -3052,6 +3052,25 @@ mutable class Context private {
     this.asyncData.pendingDirs.contains(dirName)
   }
 
+  // Guards reactive reads of `dirName` when an upstream mapper suspended on an
+  // async call and left the directory incomplete. Inside a worker snapshot,
+  // forces serial fallback; inside an arrow, marks the current arrow's output
+  // dir pending (so even a swallowed AsyncCallPending cannot leak a bogus
+  // default downstream) and throws AsyncCallPending(); at root level, throws
+  // AsyncCallsCollected directly.
+  mutable fun checkPendingAsyncCalls(dirName: DirName): void {
+    if (this.hasPendingAsyncCalls(dirName)) {
+      if (this.parallelReadOnly) {
+        throw ParallelContextUnavailable()
+      };
+      if (this.currentArrow().isSome()) {
+        this.markCurrentArrowPending();
+        throw AsyncCallPending()
+      };
+      this.throwIfAsyncCallsPending()
+    }
+  }
+
   readonly fun hasRecordedAsyncCalls(): Bool {
     !this.asyncData.calls.isEmpty()
   }

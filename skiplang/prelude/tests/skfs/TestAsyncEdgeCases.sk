@@ -32,4 +32,183 @@ fun testAsyncCallIdHeterogeneousKeyOrdering(): void {
   T.expectEq(set.size(), 2, "both heterogeneous CallIds stored");
 }
 
+// F-01: EHandle.getArrayFilter, EHandle.items, and direct EagerDir reactive
+// reads (getArray, size, getIterator, isEmpty) must suspend when the target dir
+// has pending async calls instead of returning empty/partial data.
+@test
+fun testAsyncDirectEagerDirAndHandleReadsSuspend(): void {
+  inADir = SK.DirName::create("/edge_f01_in_a/");
+  inBDir = SK.DirName::create("/edge_f01_in_b/");
+  pendingDir = SK.DirName::create("/edge_f01_pending/");
+  viaFilterDir = SK.DirName::create("/edge_f01_via_filter/");
+  viaItemsDir = SK.DirName::create("/edge_f01_via_items/");
+  viaDirectDir = SK.DirName::create("/edge_f01_via_direct/");
+  emptyCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inA = context.mkdir(SK.IID::keyType, SK.IntFile::type, inADir, Array[]);
+    inB = context.mkdir(SK.IID::keyType, SK.IntFile::type, inBDir, Array[]);
+    pend = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      pendingDir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    _ = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      viaFilterDir,
+      (ctx, writer, k, _vs) ~> {
+        arr = pend.getArrayFilter(ctx, k, f ~> f);
+        if (arr.isEmpty()) {
+          throw RuntimeError("BUG: getArrayFilter saw empty pending dir")
+        };
+        writer.set(k, arr[0])
+      },
+    );
+    _ = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      viaItemsDir,
+      (ctx, writer, k, _vs) ~> {
+        cnt = 0;
+        for ((_, _) in pend.items(ctx)) !cnt = cnt + 1;
+        if (cnt == 0) {
+          throw RuntimeError("BUG: items saw empty pending dir")
+        };
+        writer.set(k, SK.IntFile(cnt))
+      },
+    );
+    _ = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      viaDirectDir,
+      (ctx, writer, k, _vs) ~> {
+        ed = ctx.unsafeGetEagerDir(pendingDir);
+        if (ed.size(ctx) == 0 || ed.isEmpty(ctx) || ed.getArray(ctx, k).isEmpty()) {
+          throw RuntimeError("BUG: direct EagerDir read saw empty pending dir")
+        };
+        writer.set(k, SK.IntFile::type(ed.getArray(ctx, k)[0]))
+      },
+    )
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 5, "should converge in 2 rounds");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inADir);
+      inB = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inBDir);
+      inA.writeArray(context, SK.IID(5), Array[SK.IntFile(5)]);
+      inB.writeArray(context, SK.IID(5), Array[SK.IntFile(5)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_ => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+  T.expectEq(rounds, 2, "converged in 2 rounds");
+  SK.withContext(context ~> {
+    fDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, viaFilterDir);
+    iDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, viaItemsDir);
+    dDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, viaDirectDir);
+    T.expectEq(fDir.unsafeGet(context, SK.IID(5)).value, 10, "viaFilterDir");
+    T.expectEq(iDir.unsafeGet(context, SK.IID(5)).value, 1, "viaItemsDir");
+    T.expectEq(dDir.unsafeGet(context, SK.IID(5)).value, 10, "viaDirectDir");
+  })
+}
+
+// F-15 part 1: Even when an intermediate mapper swallows AsyncCallPending from
+// reading a pending dir, the intermediate dir is still marked pending so a
+// downstream mapper does not observe its bogus fallback default.
+@test
+fun testAsyncSwallowedTransitiveReadMarksDirPending(): void {
+  inADir = SK.DirName::create("/edge_f15_in_a/");
+  inBDir = SK.DirName::create("/edge_f15_in_b/");
+  pendDir = SK.DirName::create("/edge_f15_pend/");
+  swallowDir = SK.DirName::create("/edge_f15_swallow/");
+  downDir = SK.DirName::create("/edge_f15_down/");
+  emptyCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inA = context.mkdir(SK.IID::keyType, SK.IntFile::type, inADir, Array[]);
+    inB = context.mkdir(SK.IID::keyType, SK.IntFile::type, inBDir, Array[]);
+    pend = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      pendDir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    swallow = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      swallowDir,
+      (ctx, writer, k, _vs) ~> {
+        v = try {
+          pend.get(ctx, k).value
+        } catch {
+        | _ -> -999
+        };
+        writer.set(k, SK.IntFile(v))
+      },
+    );
+    _ = swallow.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      downDir,
+      (_ctx, writer, k, vs) ~> {
+        if (vs.first.value == -999) {
+          throw RuntimeError("BUG: downstream observed swallowed default -999")
+        };
+        writer.set(k, vs.first)
+      },
+    )
+  });
+
+  res = asyncTestWrite(emptyCache, context ~> {
+    inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inADir);
+    inB = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inBDir);
+    inA.writeArray(context, SK.IID(3), Array[SK.IntFile(3)]);
+    inB.writeArray(context, SK.IID(3), Array[SK.IntFile(3)]);
+    context.update()
+  });
+  res match {
+  | Failure(SK.AsyncCallsCollected _) -> void
+  | Failure(exn) -> T.fail(`Expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("Expected AsyncCallsCollected, got Success")
+  }
+}
+
 module end;

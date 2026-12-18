@@ -388,16 +388,7 @@ base class Handle<K: Key, +V: File>(
   }
 
   protected fun checkPendingAsyncCalls(context: mutable Context): void {
-    // A pending async call on this dir means a mapper suspended and left this dir
-    // incomplete; unwind like that mapper did instead of exposing partial/empty data.
-    // Outside a mapper (root-level read), throw AsyncCallsCollected directly so
-    // AsyncCallPending does not escape and discard the collected calls.
-    if (context.hasPendingAsyncCalls(this.dirName)) {
-      if (context.currentArrow().isSome()) {
-        throw AsyncCallPending()
-      };
-      context.throwIfAsyncCallsPending();
-    }
+    context.checkPendingAsyncCalls(this.dirName)
   }
 
   fun getArray(context: mutable Context, key: K): Array<V> {
@@ -575,6 +566,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     key: K,
     project: V ~> R,
   ): Array<R> {
+    this.checkPendingAsyncCalls(context);
     type = this.type;
     dir = context.unsafeGetEagerDir(this.dirName);
     dir.getArrayFilter(context, key, file ~> project(type(file)))
@@ -1289,6 +1281,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
   fun items(
     context: mutable Context,
   ): mutable Iterator<(K, mutable Iterator<V>)> {
+    this.checkPendingAsyncCalls(context);
     dir = context.unsafeGetEagerDir(this.dirName);
     dir.getIterator(context).map(kv ->
       (this.keyType(kv.i0), kv.i1.map(this.type))

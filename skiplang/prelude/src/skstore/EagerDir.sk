@@ -3897,6 +3897,7 @@ base class EagerDir protected {
   }
 
   fun getArray(context: mutable Context, key: Key): Array<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::create(this.dirName, key));
     this.getArrayOrRecomputeRaw(context, key)
   }
@@ -3906,6 +3907,7 @@ base class EagerDir protected {
     key: Key,
     project: File ~> R,
   ): Array<R> {
+    context.checkPendingAsyncCalls(this.dirName);
     values = this.getArrayOrRecomputeRaw(context, key).map(project);
     context.addFilteredDep(Path::create(this.dirName, key), project, values);
     // A replaced collection can change its implementation without a row write.
@@ -3914,6 +3916,7 @@ base class EagerDir protected {
   }
 
   fun getIter(context: mutable Context, key: Key): mutable Iterator<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::create(this.dirName, key);
     context.addRead(path);
     this.getIterForUpdate(context, key)
@@ -4528,6 +4531,7 @@ base class EagerDir protected {
     context: mutable Context,
     start: ?Key = None(),
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     if (this.isPurgedTransient()) {
       this.getPurgedFileIter(context, start)
     } else {
@@ -4868,6 +4872,7 @@ base class EagerDir protected {
   }
 
   fun size(context: mutable Context): Int {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::sizeTag(this.dirName));
     this.totalSize
   }
@@ -4875,6 +4880,7 @@ base class EagerDir protected {
   fun getIterator(
     context: mutable Context,
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::filesTag(this.dirName);
     context.addRead(path);
     this.getFileIter(context, None())
@@ -4884,6 +4890,7 @@ base class EagerDir protected {
     context: mutable Context,
     key: Key,
   ): mutable Iterator<(Tick, Path, Array<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     invariant(
       !this.readOnly,
       `getDataIterWithoutTombs is not valid on readOnly mount view ${
@@ -4896,6 +4903,7 @@ base class EagerDir protected {
   }
 
   fun isEmpty(context: mutable Context): Bool {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::isEmptyTag(this.dirName));
     this.totalSize == 0
   }
