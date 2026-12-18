@@ -316,6 +316,51 @@ private fun classifyCallable(
   }
 }
 
+private fun importSignatureKey(entry: AbiFunEntry): String {
+  dummyRefs = mutable UnorderedSet<String>[];
+  paramsArr = paramsToJson(
+    entry.callable.params,
+    dummyRefs,
+    entry.receiverParam,
+    true,
+  );
+  paramSigs = paramsArr.value.map(v -> {
+    po = v.expectObject();
+    JSON.Object["type" => po["type"], "mutable" => po["mutable"]]
+  });
+  JSON.Object[
+    "execution_mode" => JSON.String(entry.executionMode),
+    "tparam_count" => JSON.IntNumber(entry.tparams.size()),
+    "params" => JSON.Array(paramSigs),
+    "return_type" => typeToJson(entry.callable.return_, dummyRefs),
+  ].encode()
+}
+
+private fun deduplicateImports(
+  imports: readonly Vector<AbiFunEntry>,
+): Vector<AbiFunEntry> {
+  deduped = mutable Vector<AbiFunEntry>[];
+  seen = mutable Map<String, (AbiFunEntry, String)>[];
+  for (entry in imports) {
+    sig = importSignatureKey(entry);
+    seen.maybeGet(entry.symbol) match {
+    | None() ->
+      seen.set(entry.symbol, (entry, sig));
+      deduped.push(entry)
+    | Some((prev, prevSig)) ->
+      if (prevSig != sig) {
+        SkipError.error(
+          entry.callable.name.pos,
+          `Conflicting FFI import signatures for symbol "${entry.symbol}" on ${
+            entry.skipName
+          } (conflicts with ${prev.skipName})`,
+        )
+      }
+    }
+  };
+  deduped.chill()
+}
+
 private fun checkDuplicateSymbols(
   exports: readonly Vector<AbiFunEntry>,
   imports: readonly Vector<AbiFunEntry>,
@@ -838,14 +883,15 @@ fun render(
   };
   exportsVec.sort();
   importsVec.sort();
-  checkDuplicateSymbols(exportsVec, importsVec);
+  dedupedImports = deduplicateImports(importsVec);
+  checkDuplicateSymbols(exportsVec, dedupedImports);
 
   refs = mutable UnorderedSet<String>[];
   exportsJson = Vector::createFromItems(
     exportsVec.toArray().map(e -> funEntryToJson(e, refs)),
   );
   importsJson = Vector::createFromItems(
-    importsVec.toArray().map(e -> funEntryToJson(e, refs)),
+    dedupedImports.toArray().map(e -> funEntryToJson(e, refs)),
   );
 
   // Transitive closure of referenced user-defined types within ABI scope.

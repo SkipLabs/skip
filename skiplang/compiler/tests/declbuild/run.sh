@@ -445,7 +445,6 @@ assert make_point["params"][1]["has_default"] is False
 assert [i["symbol"] for i in abi["imports"]] == [
     "host_notify",
     "shared_ext",
-    "shared_ext",
 ], abi["imports"]
 assert abi["imports"][0]["execution_mode"] == "callback_async"
 assert sorted(abi["types"].keys()) == [
@@ -489,7 +488,6 @@ assert abi["exports"][3]["annotations"] == ["wasm_export"]
 assert abi["exports"][6]["execution_mode"] == "sync_reentrant"
 assert [i["symbol"] for i in abi["imports"]] == [
     "host_notify",
-    "shared_ext",
     "shared_ext",
     "wasm_host_log",
 ], abi["imports"]
@@ -1179,6 +1177,7 @@ run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare
 run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
 run_abi_neg export_default_param '@export("f") fun f(x: Int = 0): Int { x }' 'cannot have default parameter values'
 run_abi_neg bind_export_default '@bind("f") fun f{a: Int, b: Int = 1}: Int { a }' 'cannot have default parameter values'
+run_abi_neg conflict_imp_sig '@cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
 
 cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
 @bind("host_mul")
