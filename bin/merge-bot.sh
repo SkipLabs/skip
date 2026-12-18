@@ -412,8 +412,8 @@ main_broken_json() { # echoes JSON object from $STATE_DIR/main-broken.json, or "
     printf 'null\n'
 }
 
-set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$4=trigger_pr] [$5=main_sha]
-    local fix_pr=${1:-} scope=${2:-*} reason=${3:-"main CI broken"} trigger_pr=${4:-} main_sha=${5:-}
+set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$4=trigger_pr] [$5=main_sha] [$6=source]
+    local fix_pr=${1:-} scope=${2:-*} reason=${3:-"main CI broken"} trigger_pr=${4:-} main_sha=${5:-} source=${6:-}
     [ -n "${STATE_DIR:-}" ] || return 0
     mkdir -p "$STATE_DIR"
     [ -n "$scope" ] || scope="*"
@@ -427,7 +427,11 @@ set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$
         if [ -z "$main_sha" ]; then
             main_sha=$(jq -r '.main_sha // ""' <<<"$prev" 2>/dev/null || true)
         fi
+        if [ -z "$source" ]; then
+            source=$(jq -r '.source // ""' <<<"$prev" 2>/dev/null || true)
+        fi
     fi
+    [ -n "$source" ] || source="pr-fixer"
     if [[ "$fix_pr" =~ ^[0-9]+$ ]]; then fix_pr_json=$fix_pr; fi
     if [[ "$trigger_pr" =~ ^[0-9]+$ ]]; then
         trig_json=$trigger_pr
@@ -441,9 +445,10 @@ set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$
         --argjson fix_pr "$fix_pr_json" \
         --arg scope "$scope" \
         --arg reason "$reason" \
+        --arg source "$source" \
         --argjson trigger_pr "$trig_json" \
         --argjson retry_prs "$retry_json" \
-        '{since:$since, main_sha:$main_sha, fix_pr:$fix_pr, scope:$scope, reason:$reason, trigger_pr:$trigger_pr, retry_prs:$retry_prs}' \
+        '{since:$since, main_sha:$main_sha, fix_pr:$fix_pr, scope:$scope, reason:$reason, source:$source, trigger_pr:$trigger_pr, retry_prs:$retry_prs}' \
         >"$tmpf" 2>/dev/null; then
         mv -f "$tmpf" "$STATE_DIR/main-broken.json" 2>/dev/null || rm -f "$tmpf"
     else
@@ -538,7 +543,7 @@ cmd_mark_main_broken() { # [--fix-pr N] [--scope SCOPE] [--trigger-pr N] <reason
     local reason="$*"
     [ -n "$reason" ] || reason="main CI broken"
     main_sha=$(gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
-    set_main_broken "$fix_pr" "$scope" "$reason" "$trigger_pr" "$main_sha"
+    set_main_broken "$fix_pr" "$scope" "$reason" "$trigger_pr" "$main_sha" "manual"
     log "main-broken gate set: fix_pr=${fix_pr:-<none>} scope=$scope reason=$reason"
 }
 
@@ -4674,6 +4679,17 @@ FIXER_REASON=""
 FIXER_FIX_PR=""
 FIXER_SCOPE="*"
 
+fixer_reason_indicates_broken_main() { # $1=reason — rc 0 iff a NONTRIVIAL reason explicitly diagnoses pre-existing broken main unrelated to the PR
+    local lc
+    lc=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    # Must explicitly declare BOTH: (1) unrelated to the PR, AND (2) pre-existing breakage/regression on main/$BASE_BRANCH.
+    local re_unrel='unrelated to (pr|this pr)|not caused by (pr|this pr)|not introduced by (pr|this pr)|out of scope for (pr|this pr)'
+    local base_lc
+    base_lc=$(printf '%s' "${BASE_BRANCH:-main}" | tr '[:upper:]' '[:lower:]')
+    local re_main="(pre-existing|preexisting|regression|broken|fails|failing)[^.]{0,80}(on|from|in) (origin/)?${base_lc}|(from|introduced by) (origin/)?${base_lc} commit|requires fixing ${base_lc}|fixing ${base_lc}'s"
+    [[ "$lc" =~ $re_unrel ]] && [[ "$lc" =~ $re_main ]]
+}
+
 parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|main-broken|nontrivial), FIXER_REASON, FIXER_FIX_PR, FIXER_SCOPE
     local vfile=$1 fallback=${2:-"no verdict"} line=""
     FIXER_OUTCOME="nontrivial"
@@ -4722,6 +4738,24 @@ parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCO
             return 0
             ;;
         *)
+            if [ -n "$line" ] && fixer_reason_indicates_broken_main "$line"; then
+                FIXER_OUTCOME="main-broken"
+                FIXER_REASON=${line#NONTRIVIAL}
+                FIXER_REASON=${FIXER_REASON#*:}
+                FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+                local re_pr='(^|[[:space:](])pr=#?([0-9]+)'
+                local re_url='/pull/([0-9]+)'
+                local re_scope='(^|[[:space:](])scope=([^[:space:])]+)'
+                if [[ "$FIXER_REASON" =~ $re_pr ]]; then
+                    FIXER_FIX_PR="${BASH_REMATCH[2]}"
+                elif [[ "$FIXER_REASON" =~ $re_url ]]; then
+                    FIXER_FIX_PR="${BASH_REMATCH[1]}"
+                fi
+                if [[ "$FIXER_REASON" =~ $re_scope ]]; then
+                    FIXER_SCOPE="${BASH_REMATCH[2]}"
+                fi
+                return 0
+            fi
             FIXER_OUTCOME="nontrivial"
             [ -n "$line" ] && FIXER_REASON=$line
             return 1

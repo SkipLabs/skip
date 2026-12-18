@@ -1341,6 +1341,16 @@ EOF
     check "parse_fixer_verdict: MAIN_BROKEN without PR leaves FIXER_FIX_PR empty" \
         "0/main-broken//*" \
         "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'NONTRIVIAL: Buildkite fast-checks failed on .buildkite/test_generate_pipeline.sh, which is a pre-existing regression on main introduced by commit 7c82a226c (PR #210) and unrelated to PR #213.\n' >"$mb_dir/v4"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v4" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: promotes NONTRIVIAL diagnosing pre-existing broken main unrelated to PR" \
+        "0/main-broken//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'NONTRIVIAL: PR #12 has a semantic conflict with the new main refactor and breaks unit tests.\n' >"$mb_dir/v5"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v5" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: keeps genuine PR-specific NONTRIVIAL mentioning main as nontrivial" \
+        "1/nontrivial//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
     check "main_broken_json: null when absent" "null" "$(main_broken_json)"
     set_main_broken "160" "sql/" "skdb broken on main" "155" "aaa111"
     set_main_broken "" "sql/" "skdb still broken" "156" ""

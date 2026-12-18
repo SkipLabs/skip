@@ -92,14 +92,24 @@ follow it.
         via `gh pr create --repo __REPO__ --base __BASE__` linking PR #__PR__
         and the failing Buildkite job URL (never merge or enable auto-merge
         on it), and clean up the temporary worktree
-        (`git worktree remove --force /tmp/mergebot-fix-main-__PR__`). If the
-        breakage cannot be fixed in-repo (e.g. external infra/image outage),
-        file a deduplicated GitHub issue (`gh issue list` then
-        `gh issue create --repo __REPO__`) instead.
-     3. Inform the merge-bot daemon by writing a `MAIN_BROKEN:` verdict to
-        `__VERDICT_FILE__`:
+        (`git worktree remove --force /tmp/mergebot-fix-main-__PR__`).
+        In this separate, unmerged fix PR off `origin/__BASE__`, fixing a
+        genuine bug or stale expectation in CI/pipeline test scripts (such as
+        `.buildkite/test_*.sh`, `bin/ci_*.sh`, or `bin/merge-bot.sh` tests)
+        **is allowed** — never disable checks, skip jobs, or weaken
+        assertions, only fix the real regression so a human can review and
+        merge it. If the breakage cannot be fixed in-repo (e.g. external
+        infra/image outage), file a deduplicated GitHub issue (`gh issue list`
+        then `gh issue create --repo __REPO__`) instead.
+     3. **MANDATORY**: inform the merge-bot daemon by writing a
+        `MAIN_BROKEN:` verdict to `__VERDICT_FILE__` — **never** write
+        `NONTRIVIAL:` for a pre-existing `__BASE__` failure unrelated to PR
+        #__PR__, even if you could not open a fix PR:
         `MAIN_BROKEN: pr=#<fix-pr-num> scope=<scope> <short reason>`
         (omit `pr=#<fix-pr-num>` if no fix PR could be opened).
+        Writing `NONTRIVIAL:` instead of `MAIN_BROKEN:` wrongly ejects PR
+        #__PR__ from the queue and leaves other PRs to hit the same broken
+        `__BASE__`.
         Choose `scope`:
         - `scope=*` (default — use whenever unsure, or for shared/global
           failures like `fast-checks`, `compiler`, `prelude`, `skargo`, or
@@ -164,7 +174,11 @@ follow it.
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
   completely clean before writing the verdict.
-- Do not modify `.github/`, `.buildkite/`, branch protection, `bin/merge-bot.sh`,
-  or this file.
-- Do not "fix" CI by weakening tests, deleting assertions, or editing CI
-  config to skip the failing job — fix the code.
+- In `__WORKTREE__` (PR #__PR__), never modify `.github/`, `.buildkite/`,
+  branch protection, `bin/merge-bot.sh`, or this file. (In a separate
+  unmerged `vibe/fix-main-ci-*` PR for Category B, fixing a genuine bug or
+  stale test expectation in CI/pipeline test scripts like
+  `.buildkite/test_*.sh` or `bin/ci_*.sh` is allowed for human review.)
+- Never change branch protection, and never "fix" CI by weakening tests,
+  deleting assertions, or editing CI config to skip the failing job — fix the
+  real cause.
