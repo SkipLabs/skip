@@ -1064,6 +1064,94 @@ class ReactiveService<Handles: frozen>(
     }
   }
 
+  private static fun openApiServiceErrorSchema(): JSON.Object {
+    JSON.Object(
+      Map[
+        "type" => JSON.String("object"),
+        "required" => JSON.Array(Vector[JSON.String("error")]),
+        "additionalProperties" => JSON.Bool(false),
+        "properties" => JSON.Object(
+          Map[
+            "error" => JSON.Object(
+              Map[
+                "type" => JSON.String("object"),
+                "required" => JSON.Array(
+                  Vector[
+                    JSON.String("status"),
+                    JSON.String("code"),
+                    JSON.String("message"),
+                  ],
+                ),
+                "additionalProperties" => JSON.Bool(false),
+                "properties" => JSON.Object(
+                  Map[
+                    "status" => JSON.Object(
+                      Map["type" => JSON.String("integer")],
+                    ),
+                    "code" => JSON.Object(Map["type" => JSON.String("string")]),
+                    "message" => JSON.Object(
+                      Map["type" => JSON.String("string")],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ],
+    )
+  }
+
+  private static fun openApiErrorResponse(
+    description: String,
+    includeAllowHeader: Bool = false,
+  ): JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      "description" => JSON.String(description),
+      "content" => JSON.Object(
+        Map[
+          "application/json" => JSON.Object(
+            Map[
+              "schema" => JSON.Object(
+                Map["$ref" => JSON.String("#/components/schemas/ServiceError")],
+              ),
+            ],
+          ),
+        ],
+      ),
+    ];
+    if (includeAllowHeader) {
+      fields.set(
+        "headers",
+        JSON.Object(
+          Map[
+            "Allow" => JSON.Object(
+              Map[
+                "description" => JSON.String(
+                  "Allowed HTTP methods for this route",
+                ),
+                "schema" => JSON.Object(Map["type" => JSON.String("string")]),
+              ],
+            ),
+          ],
+        ),
+      )
+    };
+    JSON.Object(fields.chill())
+  }
+
+  private static fun openApiResponses(okResponse: JSON.Object): JSON.Object {
+    JSON.Object(
+      Map[
+        "200" => okResponse,
+        "400" => static::openApiErrorResponse("Bad Request"),
+        "404" => static::openApiErrorResponse("Not Found"),
+        "405" => static::openApiErrorResponse("Method Not Allowed", true),
+        "500" => static::openApiErrorResponse("Internal Server Error"),
+      ],
+    )
+  }
+
   private static fun openApiQueryParameters(
     params: Array<ParamSpec>,
   ): Vector<JSON.Value> {
@@ -1104,21 +1192,19 @@ class ReactiveService<Handles: frozen>(
                   "operationId" => JSON.String(op.name),
                   "summary" => JSON.String(op.description),
                   "parameters" => JSON.Array(parameters),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("OK"),
-                          "content" => JSON.Object(
-                            Map[
-                              "application/json" => JSON.Object(
-                                Map["schema" => JSON.Object(Map[])],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("OK"),
+                        "content" => JSON.Object(
+                          Map[
+                            "application/json" => JSON.Object(
+                              Map["schema" => JSON.Object(Map[])],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1165,21 +1251,19 @@ class ReactiveService<Handles: frozen>(
                       ),
                     ],
                   ),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("OK"),
-                          "content" => JSON.Object(
-                            Map[
-                              "application/json" => JSON.Object(
-                                Map["schema" => JSON.Object(Map[])],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("OK"),
+                        "content" => JSON.Object(
+                          Map[
+                            "application/json" => JSON.Object(
+                              Map["schema" => JSON.Object(Map[])],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1197,25 +1281,23 @@ class ReactiveService<Handles: frozen>(
                   "operationId" => JSON.String(op.name),
                   "summary" => JSON.String(op.description),
                   "parameters" => JSON.Array(parameters),
-                  "responses" => JSON.Object(
-                    Map[
-                      "200" => JSON.Object(
-                        Map[
-                          "description" => JSON.String("SSE / JSON stream"),
-                          "content" => JSON.Object(
-                            Map[
-                              "text/event-stream" => JSON.Object(
-                                Map[
-                                  "schema" => JSON.Object(
-                                    Map["type" => JSON.String("string")],
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
+                  "responses" => static::openApiResponses(
+                    JSON.Object(
+                      Map[
+                        "description" => JSON.String("SSE / JSON stream"),
+                        "content" => JSON.Object(
+                          Map[
+                            "text/event-stream" => JSON.Object(
+                              Map[
+                                "schema" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1235,6 +1317,13 @@ class ReactiveService<Handles: frozen>(
           ],
         ),
         "paths" => JSON.Object(paths.chill()),
+        "components" => JSON.Object(
+          Map[
+            "schemas" => JSON.Object(
+              Map["ServiceError" => static::openApiServiceErrorSchema()],
+            ),
+          ],
+        ),
       ],
     );
     doc.encode()

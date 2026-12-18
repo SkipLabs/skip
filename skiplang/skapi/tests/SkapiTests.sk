@@ -1212,4 +1212,60 @@ fun testSkapiOpenApiOmitsEmptyParamDescriptions(): void {
   )
 }
 
+@test
+fun testSkapiOpenApiErrorResponsesAndServiceErrorSchema(): void {
+  svc = buildDemoService();
+  doc = JSON.decode(svc.openApiJson()).expectObject();
+
+  // Shared ServiceError schema in components.schemas.
+  errSchema = doc["components"]
+    .expectObject()
+    ["schemas"].expectObject()
+    ["ServiceError"].expectObject();
+  T.expectEq(errSchema["type"].expectString(), "object");
+  innerErr = errSchema["properties"].expectObject()["error"].expectObject();
+  innerProps = innerErr["properties"].expectObject();
+  T.expectEq(
+    innerProps["status"].expectObject()["type"].expectString(),
+    "integer",
+  );
+  T.expectEq(
+    innerProps["code"].expectObject()["type"].expectString(),
+    "string",
+  );
+  T.expectEq(
+    innerProps["message"].expectObject()["type"].expectString(),
+    "string",
+  );
+
+  // Query, Mutation, and Stream operations all document 200/400/404/405/500.
+  paths = doc["paths"].expectObject();
+  opEntries = Array[
+    ("/query/getItem", "get"),
+    ("/mutation/setItem", "post"),
+    ("/stream/watchItems", "get"),
+  ];
+  for ((route, method) in opEntries) {
+    responses = paths[route]
+      .expectObject()
+      [method].expectObject()
+      ["responses"].expectObject();
+    for (code in Array["400", "404", "405", "500"]) {
+      respObj = responses[code].expectObject();
+      refStr = respObj["content"]
+        .expectObject()
+        ["application/json"].expectObject()
+        ["schema"].expectObject()
+        ["$ref"].expectString();
+      T.expectEq(
+        refStr,
+        "#/components/schemas/ServiceError",
+        `${route}:${code}`,
+      )
+    };
+    r405Headers = responses["405"].expectObject()["headers"].expectObject();
+    T.expectTrue(r405Headers.value.containsKey("Allow"), route)
+  }
+}
+
 module end;
