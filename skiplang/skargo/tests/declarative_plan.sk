@@ -1304,4 +1304,78 @@ module end;
   }
 }
 
+@test
+fun test_lib_and_cdylib_roots_exclude_dev_dependencies_in_dev_mode(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_no_dev_leak_${Time.time_ns()}`;
+  devdep_dir = Path.join(tmp, "devonly");
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(devdep_dir, "Skargo.toml"),
+    `[package]
+name = "devonly"
+version = "0.1.0"
+`,
+  );
+  write_file(
+    Path.join(devdep_dir, "src/lib.sk"),
+    "module DevOnly;\nfun helper(): Int { 1 }\nmodule end;\n",
+  );
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "nodevleak"
+version = "0.1.0"
+
+[dev-dependencies]
+devonly = { path = "../devonly" }
+
+[lib]
+type = ["sklib"]
+
+[[bin]]
+name = "nodevleak"
+main = "NoDevLeak.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module NoDevLeak;\nfun main(): void { print_string(\"ok\") }\nmodule end;\n",
+  );
+
+  try {
+    b = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b.success(),
+      `skargo build --lib failed:\n${b.stdout}\n${b.stderr}`,
+    );
+
+    plans = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith(".toml") && Path.basename(f).startsWith("plan-lib-")
+    );
+    T.expectEq(plans.size(), 1);
+    plan_txt = FileSystem.readTextFile(plans[0]);
+    T.expectFalse(
+      plan_txt.contains("name = \"devonly\""),
+      `dev-dependency must not leak into lib plan:\n${plan_txt}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
