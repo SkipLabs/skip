@@ -3210,4 +3210,89 @@ fun testContextGraphForkWrapUpdateInvokedOnMerge(): void {
   }
 }
 
+@test
+fun testContextGraphForkMergeDoesNotPoisonReconciledInSession(): void {
+  prefix = `cgf_rec_${Ksuid::create()}_`;
+  inDir = SKStore.DirName::create("/cgf_rec/in/");
+  outDir = SKStore.DirName::create("/cgf_rec/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  g1 = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  g2 = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  try {
+    // Builder v1: out = in + 1
+    g1.addStageFun{
+      id => "a",
+      build => (g, _) ~> {
+        inp = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          inDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.map(
+          inp,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> {
+            w.set(k, SKStore.IntFile(vs.next().fromSome().value + 1))
+          },
+        )
+      },
+    };
+    _ = g1.run{};
+    T.expectEq(g1.read("a", ctx -> cgfReadInt(ctx, outDir, 1)), Some(11));
+
+    // Builder v2: out = in + 100
+    g2.addStageFun{
+      id => "a",
+      build => (g, _) ~> {
+        inp = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          inDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.map(
+          inp,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> {
+            w.set(k, SKStore.IntFile(vs.next().fromSome().value + 100))
+          },
+        )
+      },
+    };
+
+    // Call fork() + merge() on g2 BEFORE g2.run().
+    fk = g2.fork{};
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+      ],
+    };
+    T.expectTrue(fk.merge{}.isSuccess());
+
+    // Subsequent g2.run() MUST still reconcile Builder v2 instead of thinking
+    // v2 was already reconciled by the fork merge!
+    _ = g2.run{};
+    T.expectEq(
+      g2.read("a", ctx -> cgfReadInt(ctx, outDir, 1)),
+      Some(110),
+      "hot-reloaded StageBuilder v2 must reconcile after pre-run fork merge",
+    );
+    T.expectEq(g2.read("a", ctx -> cgfReadInt(ctx, outDir, 2)), Some(120))
+  } finally {
+    g2.close()
+  }
+}
+
 module end;

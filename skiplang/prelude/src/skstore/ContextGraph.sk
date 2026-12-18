@@ -3230,16 +3230,26 @@ mutable class ContextGraph private {
       };
       for ((id, ctx, nextState) in dirtyCommits) {
         spec = fork.stageSpec(id);
-        this.reconciledInSession.set(
-          id,
-          (
-            spec.builder,
-            spec.deps,
-            spec.clonePolicy.isSome(),
-            nextState.commitId,
-            ctx.getTick(),
-          ),
-        )
+        this.reconciledInSession.maybeGet(id) match {
+        | Some(
+          (prevB, prevDeps, prevIsClone, _, _),
+        ) if (
+          prevB == spec.builder &&
+          prevDeps == spec.deps &&
+          prevIsClone == spec.clonePolicy.isSome()
+        ) ->
+          this.reconciledInSession.set(
+            id,
+            (
+              spec.builder,
+              spec.deps,
+              spec.clonePolicy.isSome(),
+              nextState.commitId,
+              ctx.getTick(),
+            ),
+          )
+        | _ -> void
+        }
       }
     };
 
