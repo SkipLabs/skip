@@ -206,6 +206,109 @@ assert by_key["benchmarks"]["soft_fail"] is True
 ' <<< "$pr_bench_yaml"
 echo "ok   PR with run-benchmarks label appends soft_fail benchmarks step"
 
+# Blobless partial clone (--filter=blob:none) with unreachable origin remote
+# (matching Buildkite setup after unsetting GitHub auth) and a delete+add diff
+# must never attempt promisor blob fetches or silently skip fast-checks.
+git checkout -q -B blobless-base main
+mkdir -p skiplang/compiler/tests/reactive/codegen/wasm
+printf 'console.log("wasm runner %s");\n' {1..40} \
+  > skiplang/compiler/tests/reactive/codegen/wasm/run-wasm.mjs
+git add -A
+git commit -q -m "add run-wasm.mjs on base"
+git checkout -q -B blobless-pr blobless-base
+git rm -q skiplang/compiler/tests/reactive/codegen/wasm/run-wasm.mjs
+mkdir -p skiplang/compiler/tests/reactive/codegen/wasm
+printf 'console.log("wasm runner ts %s");\n' {1..40} \
+  > skiplang/compiler/tests/reactive/codegen/wasm/run-wasm.mts
+git add -A
+git commit -q -m "migrate run-wasm.mjs to run-wasm.mts"
+
+blobless_srv="$tmp/blobless-srv.git"
+blobless_cli="$tmp/blobless-cli"
+git init --bare -q "$blobless_srv"
+git -C "$blobless_srv" config uploadpack.allowFilter true
+git -C "$blobless_srv" config uploadpack.allowAnySHA1InWant true
+git push -q "$blobless_srv" \
+  blobless-base:refs/heads/main \
+  blobless-pr:refs/heads/blobless-pr
+git init -q "$blobless_cli"
+git -C "$blobless_cli" remote add origin "file://$blobless_srv"
+git -C "$blobless_cli" fetch -q --no-tags --filter=blob:none origin \
+  refs/heads/blobless-pr "+refs/heads/main:refs/remotes/origin/main"
+git -C "$blobless_cli" checkout -qf FETCH_HEAD
+# Point origin at a nonexistent local path so any promisor fetch fails
+# immediately without DNS/network traffic, just like Buildkite setup after
+# unsetting GIT_CONFIG_* auth headers.
+git -C "$blobless_cli" remote set-url origin "file://$tmp/removed-origin.git"
+got=$(cd "$blobless_cli" && step_keys) || got="<generator failed>"
+want="backend-regressions check-ts compiler fast-checks"
+if [ "$got" = "$want" ]; then
+  echo "ok   blobless clone delete+add diff schedules fast-checks without promisor fetch"
+else
+  echo "FAIL blobless clone delete+add diff"
+  echo "       expected: $want"
+  echo "       got:      $got"
+  failures=$((failures + 1))
+fi
+
+# Large diff exceeding the 64 KiB pipe buffer must still trigger fast-checks
+# (guards against SIGPIPE from `git diff | grep -q` under `set -o pipefail`).
+git checkout -q -B case main
+empty_blob=$(git hash-object -w --stdin < /dev/null)
+pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+{
+  for i in $(seq 1 1600); do
+    printf '100644 %s\tbin/large_diff_test_%s_%04d.sh\n' "$empty_blob" "$pad" "$i"
+  done
+} | git update-index --index-info
+git commit -q -m "large diff with >128 KiB of .sh filenames"
+got=$(step_keys) || got="<generator failed>"
+if [[ " $got " == *" fast-checks "* ]]; then
+  echo "ok   large diff (>128 KiB filenames) still schedules fast-checks"
+else
+  echo "FAIL large diff (>128 KiB filenames) missed fast-checks (got: $got)"
+  failures=$((failures + 1))
+fi
+
+# Selector must fail loudly on git diff errors (exit > 1) rather than silently
+# treating failures as changed/unchanged or dropping fast-checks.
+git checkout -q -B case main
+echo "# touch" >> bin/merge-bot.sh
+git add bin/merge-bot.sh
+git commit -q -m "touch merge-bot.sh"
+
+if bin/ci_select_jobs.sh --base deadbeefdeadbeefdeadbeefdeadbeefdeadbeef >/dev/null 2>&1; then
+  echo "FAIL invalid --base should fail loudly"
+  failures=$((failures + 1))
+else
+  echo "ok   invalid --base fails loudly"
+fi
+
+real_git=$(command -v git)
+for fail_mode in name-only quiet; do
+  fake_bin="$tmp/fake-git-$fail_mode"
+  mkdir -p "$fake_bin"
+  cat > "$fake_bin/git" <<EOF
+#!/bin/bash
+if [ "\${1:-}" = "diff" ]; then
+  for arg in "\$@"; do
+    if [ "\$arg" = "--$fail_mode" ]; then
+      echo "fatal: simulated git diff --$fail_mode error" >&2
+      exit 128
+    fi
+  done
+fi
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$fake_bin/git"
+  if PATH="$fake_bin:$PATH" bin/ci_select_jobs.sh --base main >/dev/null 2>&1; then
+    echo "FAIL git diff --$fail_mode exit 128 should fail loudly"
+    failures=$((failures + 1))
+  else
+    echo "ok   git diff --$fail_mode exit 128 fails loudly"
+  fi
+done
+
 if [ "$failures" -ne 0 ]; then
   echo "test_generate_pipeline.sh: $failures failure(s)" >&2
   exit 1

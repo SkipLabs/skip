@@ -44,6 +44,10 @@ if [ -z "$BASE" ]; then
   echo "  git fetch origin +refs/heads/main:refs/remotes/origin/main" >&2
   exit 1
 fi
+if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+  echo "error: base ref '$BASE' is not a valid commit" >&2
+  exit 1
+fi
 
 # Changes that cannot affect a build or test result must not trigger tests or
 # compilation, so every diff below excludes them: documentation (markdown
@@ -137,16 +141,32 @@ BIN_EXAMPLES_SCRIPTS=(
   bin/ci_check_examples.sh
 )
 
-# Exit 0 when the diff restricted to the given paths has no build-relevant change.
+# Exit 0 when the diff restricted to the given paths has no build-relevant
+# change, 1 when it does, and abort loudly on git errors (exit > 1) rather than
+# silently treating crashes as changed/unchanged. Pass --no-renames so blobless
+# partial clones (--filter=blob:none) never try to lazy-fetch deleted blobs from
+# a promisor remote to run rename detection.
 changed() {
-  git diff --quiet HEAD "$BASE" -- "$@" "${NON_BUILD_EXCLUDES[@]}" \
-    "${NO_CI_JOB_EXCLUDES[@]}"
+  local rc=0
+  git diff --no-renames --quiet HEAD "$BASE" -- "$@" "${NON_BUILD_EXCLUDES[@]}" \
+    "${NO_CI_JOB_EXCLUDES[@]}" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "error: git diff --quiet failed (exit $rc)" >&2
+    exit "$rc"
+  fi
+  return "$rc"
 }
 
 # Like changed(), without NO_CI_JOB_EXCLUDES (for publish / GHA-migrated jobs
 # that specifically watch excluded paths like Dockerfiles or bin/check_ci_images.sh).
 raw_changed() {
-  git diff --quiet HEAD "$BASE" -- "$@" "${NON_BUILD_EXCLUDES[@]}"
+  local rc=0
+  git diff --no-renames --quiet HEAD "$BASE" -- "$@" "${NON_BUILD_EXCLUDES[@]}" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "error: git diff --quiet failed (exit $rc)" >&2
+    exit "$rc"
+  fi
+  return "$rc"
 }
 
 changed examples/
@@ -450,10 +470,33 @@ fi
 # doc-only change runs no job beyond setup.
 # NO_CI_JOB_EXCLUDES is deliberately not applied here: `make check-sh` lints
 # every *.sh, including the excluded bin/ scripts.
+# Write the NUL-delimited file list to a temp file rather than piping directly
+# into `grep -q` under `set -o pipefail`:
+#   1. Any `git diff` error (e.g. bad ref or missing object) aborts loudly
+#      instead of silently evaluating to `fast_checks=false`.
+#   2. `grep -q` exits on the first match, which would otherwise send SIGPIPE
+#      (exit 141) to `git diff` on large diffs (>64 KiB of filenames) and make
+#      the pipeline return false under `pipefail`.
+#   3. `--no-renames` avoids promisor blob fetches in `--filter=blob:none`
+#      checkouts on delete+add diffs.
+fast_checks_tmp=$(mktemp)
+trap 'rm -f -- "${fast_checks_tmp:-}"' EXIT
+fast_checks_diff_rc=0
+git diff --no-renames --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUDES[@]}" \
+  >"$fast_checks_tmp" || fast_checks_diff_rc=$?
+if [ "$fast_checks_diff_rc" -ne 0 ]; then
+  echo "error: git diff --name-only failed (exit $fast_checks_diff_rc)" >&2
+  exit "$fast_checks_diff_rc"
+fi
 fast_checks=false
-if git diff --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUDES[@]}" \
-     | grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|mts|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$|(^|/)\.clang-tidy$'; then
+fast_checks_grep_rc=0
+grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|mts|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$|(^|/)\.clang-tidy$' \
+  "$fast_checks_tmp" || fast_checks_grep_rc=$?
+if [ "$fast_checks_grep_rc" -eq 0 ]; then
   fast_checks=true
+elif [ "$fast_checks_grep_rc" -gt 1 ]; then
+  echo "error: grep failed while selecting fast-checks (exit $fast_checks_grep_rc)" >&2
+  exit "$fast_checks_grep_rc"
 fi
 
 # Schedule every core CI job when shared Buildkite pipeline plumbing changes.
