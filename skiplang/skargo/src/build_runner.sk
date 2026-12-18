@@ -197,12 +197,13 @@ mutable class BuildRunner(
       run_build_script =
         unit.target.is_build_script() &&
         unit.mode is CompileModeRunBuildScript _;
-      merged_lib =
-        unit.target.kind is LibTarget(LibraryTypeSklib _) &&
+      merged_bin =
+        unit.target.kind is BinTarget _ &&
+        unit.target.name == "__merged" &&
         should_merge_unit(unit, this.bctx.ws.package);
-      // In merged mode, test sources are compiled into the lib,
-      // so they must be included in the fingerprint.
-      if (merged_lib) {
+      // In merged mode, test sources are compiled into `__merged`,
+      // so they must be included in its fingerprint.
+      if (merged_bin) {
         unit.pkg.manifest.test_target().each(t -> !srcs = srcs.concat(t.srcs));
       };
       this.fingerprints![unit] = hash128(
@@ -236,9 +237,9 @@ mutable class BuildRunner(
             .collect(Array),
           this.bctx.unit_graph[unit].map(dep -> this.fingerprint_for(dep)),
           // In merged mode, the generated dispatcher is derived from the
-          // manifest's bin/test target list, so a manifest edit must rebuild the
-          // lib even when no source file changed.
-          if (merged_lib) {
+          // manifest's bin/test target list, so a manifest edit must rebuild
+          // `__merged` even when no source file changed.
+          if (merged_bin) {
             Some(FileSystem.getLastModificationTime(unit.pkg.manifest_path))
           } else {
             None()
@@ -1384,7 +1385,9 @@ mutable class BuildRunner(
     | CompileModeBuild() -> "build"
     | CompileModeRunBuildScript() -> "run-build-script"
     };
-    merged = should_merge_unit(unit, this.bctx.ws.package);
+    merged =
+      should_merge_unit(unit, this.bctx.ws.package) &&
+      (unit.target.name == "__merged" || unit.target.kind is HardlinkTarget _);
     one_shot = this.bctx.build_config.one_shot;
     `${unit.pkg.name()}|${kind}|${unit.target.name}|${unit.arch}|${
       unit.profile
@@ -1629,7 +1632,9 @@ private fun hash_of(
     out.set(
       unit,
       compute_hash(unit, dep_hashes.collect(Array)){
-        merged => should_merge_unit(unit, bctx.ws.package),
+        merged => should_merge_unit(unit, bctx.ws.package) &&
+          (unit.target.name == "__merged" ||
+            unit.target.kind is HardlinkTarget _),
         one_shot => bctx.build_config.one_shot,
       },
     )
