@@ -3698,4 +3698,113 @@ fun testSkapiMutationBodyMergesQueryParams(): void {
   }
 }
 
+@test
+fun testSkapiRequestLimitsHeaderBounds(): void {
+  // Negative header limits are rejected at build time.
+  badCountFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badhdr", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxHeaderCount => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badCountFailed = true
+  };
+  T.expectTrue(badCountFailed);
+
+  badValueFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badhdrv", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxHeaderValueBytes => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badValueFailed = true
+  };
+  T.expectTrue(badValueFailed);
+
+  // defaultHttp() preset caps header count and header value size.
+  defLim = Skapi.RequestLimits::defaultHttp();
+  T.expectEq(defLim.maxHeaderCount.default(-1), 100);
+  T.expectEq(defLim.maxHeaderValueBytes.default(-1), 8192);
+
+  b = Skapi.ServiceBuilder::create("hdrlimit", "1.0.0", "hdr limit", _ ~>
+    void
+  ).limits(
+    Skapi.RequestLimits{
+      maxHeaderCount => Some(2),
+      maxHeaderValueBytes => Some(8),
+    },
+  );
+  _ = b
+    .query("q", "query", Array[], (_, _, _) ~> Success(JSON.Bool(true)))
+    .stream("s", "stream", Array[], (_, _, _) ~> Success(Array[]));
+  rt = b.build().open{};
+  try {
+    // Within limits succeeds.
+    okResp = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "12345678"],
+    );
+    T.expectEq(okResp.status, 200);
+
+    // Too many headers -> 431 Request Header Fields Too Large.
+    tooMany = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "1", "X-B" => "2", "X-C" => "3"],
+    );
+    T.expectEq(tooMany.status, 431);
+
+    // Header value exceeding maxHeaderValueBytes -> 431.
+    tooBig = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "123456789"],
+    );
+    T.expectEq(tooBig.status, 431);
+
+    // The streaming dispatcher enforces the same header bounds.
+    streamTooMany = rt.dispatchHttpStream("GET", "/stream/s", _ ->
+      Skapi.StreamContinue()
+    ){headers => Map["X-A" => "1", "X-B" => "2", "X-C" => "3"]};
+    streamTooMany match {
+    | Failure(resp) -> T.expectEq(resp.status, 431)
+    | Success(_) -> T.fail("Expected 431 on dispatchHttpStream header overflow")
+    }
+  } finally {
+    rt.close()
+  };
+
+  // Services with unlimited (default) limits do not cap headers.
+  openRt = Skapi.ServiceBuilder::create("hdropen", "1.0.0", "open", _ ~> void)
+    .build()
+    .open{};
+  try {
+    manyHeaders = mutable Map<String, String>[];
+    for (i in Range(0, 200)) {
+      manyHeaders.set(`X-H${i}`, "v")
+    };
+    resp = openRt.dispatchHttp(
+      "GET",
+      "/health",
+      Map[],
+      "",
+      "application/json",
+      manyHeaders.chill(),
+    );
+    T.expectEq(resp.status, 200)
+  } finally {
+    openRt.close()
+  }
+}
+
 module end;

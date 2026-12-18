@@ -319,6 +319,10 @@ class ServiceError(
     ServiceError(415, "unsupported_media_type", message)
   }
 
+  static fun requestHeaderFieldsTooLarge(message: String): ServiceError {
+    ServiceError(431, "request_header_fields_too_large", message)
+  }
+
   static fun internal(message: String): ServiceError {
     ServiceError(500, "internal_error", message)
   }
@@ -644,6 +648,8 @@ class RequestLimits{
   maxSseEvents: ?Int = None(),
   maxJsonRpcBatchSize: ?Int = None(),
   maxJsonRpcDepth: ?Int = None(),
+  maxHeaderCount: ?Int = None(),
+  maxHeaderValueBytes: ?Int = None(),
 } {
   static fun unlimited(): RequestLimits {
     RequestLimits{}
@@ -658,6 +664,8 @@ class RequestLimits{
       maxSseEvents => Some(10000),
       maxJsonRpcBatchSize => Some(100),
       maxJsonRpcDepth => Some(64),
+      maxHeaderCount => Some(100),
+      maxHeaderValueBytes => Some(8192),
     }
   }
 
@@ -685,6 +693,15 @@ class RequestLimits{
     );
     this.maxJsonRpcDepth.each(n ->
       invariant(n >= 0, "RequestLimits.maxJsonRpcDepth must be non-negative")
+    );
+    this.maxHeaderCount.each(n ->
+      invariant(n >= 0, "RequestLimits.maxHeaderCount must be non-negative")
+    );
+    this.maxHeaderValueBytes.each(n ->
+      invariant(
+        n >= 0,
+        "RequestLimits.maxHeaderValueBytes must be non-negative",
+      )
     )
   }
 }
@@ -3206,7 +3223,7 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     | None() -> void
     };
-    normHeaders = static::normalizeHeaders(headers) match {
+    normHeaders = static::normalizeHeaders(headers, limits) match {
     | Failure(err) -> return Failure(static::errorHttpResponse(err))
     | Success(h) -> h
     };
@@ -3674,9 +3691,28 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   protected static fun normalizeHeaders(
     headers: Map<String, String>,
+    limits: RequestLimits = RequestLimits::unlimited(),
   ): Result<Map<String, String>, ServiceError> {
+    limits.maxHeaderCount match {
+    | Some(limit) if (headers.size() > limit) ->
+      return Failure(
+        ServiceError::requestHeaderFieldsTooLarge(
+          `Too many HTTP headers (maximum ${limit})`,
+        ),
+      )
+    | _ -> void
+    };
     out = mutable Map<String, String>[];
     for (k => v in headers) {
+      limits.maxHeaderValueBytes match {
+      | Some(limit) if (String.byteSize(v).toInt() > limit) ->
+        return Failure(
+          ServiceError::requestHeaderFieldsTooLarge(
+            `HTTP header '${k}' value exceeds limit of ${limit} bytes`,
+          ),
+        )
+      | _ -> void
+      };
       lower = k.lowercase();
       if (
         out.containsKey(lower) &&
@@ -3920,7 +3956,7 @@ mutable class ServiceRuntime<Handles: frozen>(
     | None() -> void
     };
 
-    normHeaders = static::normalizeHeaders(headers) match {
+    normHeaders = static::normalizeHeaders(headers, limits) match {
     | Failure(err) -> return static::errorHttpResponse(err)
     | Success(h) -> h
     };
