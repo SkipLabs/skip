@@ -400,28 +400,26 @@ class TLazyDir{
     this.digests
   }
 
-  // Immediately removes `keys` from this `TLazyDir`, releases their reverse
-  // dependency edges, adjusts byte accounting, and invalidates all downstream
-  // readers of `Path(this.dirName, key)`. Used by `LazyMountHandle.sync/detach`:
-  // direct reads on those invalidated keys see updated base-snapshot entries
-  // immediately before `context.update()`, while downstream derived directories
-  // recompute on the next `context.update()` (LM-6).
-  fun invalidateMountedKeys(context: mutable Context, keys: Array<Key>): void {
+  // Removes `keys` from this `TLazyDir`, releases their reverse dependency
+  // edges, adjusts byte accounting, and invalidates all downstream readers of
+  // `Path(this.dirName, key)` so derived directories recompute on the next
+  // `context.update()`. Returns the count of invalidated keys.
+  fun invalidateKeys(context: mutable Context, keys: Array<Key>): Int {
     context.requireWritable();
-    if (keys.isEmpty()) return void;
+    if (keys.isEmpty()) return 0;
     dir = context.unsafeMaybeGetLazyDir(this.dirName) match {
     | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
-    | _ -> return void
+    | _ -> return 0
     };
     freedBytes = 0;
-    changed = false;
+    invalidated = 0;
     for (key in keys) {
       dir.data.maybeGet(key) match {
       | None()
       | Some(LCycle()) ->
         void
       | Some(oldValue) ->
-        !changed = true;
+        !invalidated = invalidated + 1;
         dir.entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
         !dir.entryBytes = dir.entryBytes.remove(key);
         !dir.definedKeys = dir.definedKeys.remove(key);
@@ -441,12 +439,64 @@ class TLazyDir{
         context.updateDirtyReaders(Path::create(dir.dirName, key))
       }
     };
-    if (changed) {
+    if (invalidated > 0) {
       nextTotal = dir.cachedTotalBytes - freedBytes;
       !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
       context.setDir(dir);
       if (freedBytes > 0) context.adjustLazyCachedBytes(-freedBytes)
+    };
+    invalidated
+  }
+
+  // Updates an existing dependency-free `LDefined` entry in place WITHOUT
+  // notifying downstream readers (e.g. refreshing unchanged-content file
+  // metadata like `mtime`/`ctime` after a `touch`). Returns true if updated.
+  fun updatePureEntryInPlace(
+    context: mutable Context,
+    key: Key,
+    values: Array<File>,
+  ): Bool {
+    context.requireWritable();
+    dir = context.unsafeMaybeGetLazyDir(this.dirName) match {
+    | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
+    | _ -> return false
+    };
+    dir.data.maybeGet(key) match {
+    | Some(LDefined(_, reads)) if (reads.isEmpty()) ->
+      !dir.data = dir.data.set(key, LDefined(values, reads));
+      bytesDelta = 0;
+      if (dir.collect) {
+        if (context.getLazyByteBudget().isSome()) {
+          oldB = dir.entryBytes.maybeGet(key).default(0);
+          newB = estimateArrayBytes(values);
+          !dir.entryBytes = dir.entryBytes.set(key, newB);
+          !bytesDelta = newB - oldB
+        } else if (dir.bytesTracked) {
+          !dir.bytesTracked = false
+        }
+      };
+      if (dir.storage == DSTransientHashed()) {
+        !dir.digests = dir.digests.set(key, canonicalBlake3(values))
+      };
+      if (bytesDelta != 0) {
+        nextTotal = dir.cachedTotalBytes + bytesDelta;
+        !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal
+      };
+      context.setDir(dir);
+      if (bytesDelta != 0) context.adjustLazyCachedBytes(bytesDelta);
+      true
+    | _ -> false
     }
+  }
+
+  // Immediately removes `keys` from this `TLazyDir`, releases their reverse
+  // dependency edges, adjusts byte accounting, and invalidates all downstream
+  // readers of `Path(this.dirName, key)`. Used by `LazyMountHandle.sync/detach`:
+  // direct reads on those invalidated keys see updated base-snapshot entries
+  // immediately before `context.update()`, while downstream derived directories
+  // recompute on the next `context.update()` (LM-6).
+  fun invalidateMountedKeys(context: mutable Context, keys: Array<Key>): void {
+    _ = this.invalidateKeys(context, keys)
   }
 
   // Merges dependency-free (`reads = Array[]`) pure computed entries into this

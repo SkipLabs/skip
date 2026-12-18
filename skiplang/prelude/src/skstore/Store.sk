@@ -324,6 +324,50 @@ mutable class TxContext private (
     handle.isEmpty(this.ctx)
   }
 
+  mutable fun keys<K: Key, V: File>(handle: EHandle<K, V>): Array<K> {
+    dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+    dir.keys().values().map(k -> handle.keyType(k)).collect(Array)
+  }
+
+  mutable fun lazyKeys<K: Key, V: File>(handle: LHandle<K, V>): Array<K> {
+    dir = this.ctx.unsafeGetLazyDir(handle.dirName).typed();
+    dir.keys().values().map(k -> handle.keyType(k)).collect(Array)
+  }
+
+  mutable fun lazyMaybePeek<K: Key, V: File>(
+    handle: LHandle<K, V>,
+    key: K,
+  ): ?V {
+    dir = this.ctx.unsafeGetLazyDir(handle.dirName).typed();
+    arr = dir.getArrayRaw(key);
+    if (arr.isEmpty()) None() else Some(handle.type(arr[0]))
+  }
+
+  mutable fun evictLazyKeys<K: Key, V: File>(
+    handle: LHandle<K, V>,
+    keys: Array<K>,
+  ): Int {
+    dir = this.ctx.unsafeGetLazyDir(handle.dirName).typed();
+    dir.evictKeys(this.ctx, keys.map(k -> (k : Key)))
+  }
+
+  mutable fun invalidateLazyKeys<K: Key, V: File>(
+    handle: LHandle<K, V>,
+    keys: Array<K>,
+  ): Int {
+    dir = this.ctx.unsafeGetLazyDir(handle.dirName).typed();
+    dir.invalidateKeys(this.ctx, keys.map(k -> (k : Key)))
+  }
+
+  mutable fun updateLazyPureEntry<K: Key, V: File>(
+    handle: LHandle<K, V>,
+    key: K,
+    value: V,
+  ): Bool {
+    dir = this.ctx.unsafeGetLazyDir(handle.dirName).typed();
+    dir.updatePureEntryInPlace(this.ctx, key, Array[value])
+  }
+
   mutable fun contains<K: Key>(set: SetDir<K>, key: K): Bool {
     set.contains(this.ctx, key)
   }
@@ -991,6 +1035,83 @@ mutable class Store<Handles: frozen> private {
           for (action in onCommitActions) action();
           if (!this.closed) this.maybeCompactPersistent();
           res
+        | Failure(exn) -> throw exn
+        }
+      }
+    }
+  }
+
+  // Atomic transaction + read against the exact post-commit snapshot produced
+  // by this transaction (preventing concurrent processes sharing a persistent
+  // `state.db` from interleaving between commit and read).
+  mutable fun transactionAndRead<R>(
+    f: (mutable TxContext, Handles) ~> void,
+    onResult: (readonly Context, Handles) -> R,
+  ): R {
+    invariant(!this.closed, "Store is closed");
+    handles = this.currentHandles;
+    this.localCommitted match {
+    | Some(base) ->
+      invariant(!this.inLocalTx, "Re-entrant Store.transaction is not allowed");
+      startTick = base.getTick();
+      txCtx = base.mclone();
+      tx = TxContext::create(txCtx);
+      this.!inLocalTx = true;
+      (committed, todo, onCommitActions) = try {
+        f(tx, handles);
+        txCtx.update();
+        (c, forkPostponables) = txCtx.clone().clearForkPostponables();
+        actions = mutable Vector<() ~> void>[];
+        _ = checkForkPostponables(c, actions, None(), forkPostponables);
+        this.!localCommitted = Some(c);
+        this.!currentProfile = c.getProfile();
+        this.!inLocalTx = false;
+        (c, actions, tx.drainOnCommit())
+      } catch {
+      | exn ->
+        this.!inLocalTx = false;
+        throw exn
+      };
+      committed.notifyAll(startTick);
+      for (action in todo) action();
+      for (action in onCommitActions) action();
+      onResult(committed, handles)
+    | None() ->
+      this.named match {
+      | Some(slotName) ->
+        (res, nextProfile, onCommitActions) = runNamedContext(
+          slotName,
+          ctx -> {
+            tx = TxContext::create(ctx);
+            f(tx, handles);
+            ctx.update();
+            r = onResult(ctx, handles);
+            (r, ctx.getProfile(), tx.drainOnCommit())
+          },
+          this.sync,
+        );
+        this.!currentProfile = nextProfile;
+        for (action in onCommitActions) action();
+        if (!this.closed) this.maybeCompactPersistent();
+        res
+      | None() ->
+        resRef = mutable Ref<?R>(None());
+        runWithResult(
+          ctx ~> {
+            tx = TxContext::create(ctx);
+            f(tx, handles);
+            ctx.update();
+            (ctx.clone(), ctx.getProfile(), tx.drainOnCommit())
+          },
+          this.sync,
+          this.fork,
+          Some(tuple -> resRef.set(Some(onResult(tuple.i0, handles)))),
+        ) match {
+        | Success((_, nextProfile, onCommitActions)) ->
+          this.!currentProfile = nextProfile;
+          for (action in onCommitActions) action();
+          if (!this.closed) this.maybeCompactPersistent();
+          resRef.get().fromSome()
         | Failure(exn) -> throw exn
         }
       }

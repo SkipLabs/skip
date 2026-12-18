@@ -1,0 +1,574 @@
+module alias T = SKTest;
+
+module CliTests;
+
+private class TestAppHandles(
+  trigger: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  out: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  registry: Cli.RegistryHandle<SKStore.SID, SKStore.StringFile>,
+  regOut: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  extraOut: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+)
+
+@test
+fun testReactiveCliDurabilityAndCapacityParsing(): void {
+  T.expectEq(Cli.ReactiveCli::parseCapacity("4096"), Some(4096));
+  T.expectEq(Cli.ReactiveCli::parseCapacity("64K"), Some(64 * 1024));
+  T.expectEq(Cli.ReactiveCli::parseCapacity("128M"), Some(128 * 1024 * 1024));
+  T.expectEq(
+    Cli.ReactiveCli::parseCapacity("2G"),
+    Some(2 * 1024 * 1024 * 1024),
+  );
+  T.expectEq(Cli.ReactiveCli::parseCapacity(""), None());
+  // Reject <= 0, invalid suffixes, and integer overflows.
+  T.expectEq(Cli.ReactiveCli::parseCapacity("0"), None());
+  T.expectEq(Cli.ReactiveCli::parseCapacity("-10M"), None());
+  T.expectEq(Cli.ReactiveCli::parseCapacity("9999999999G"), None());
+  T.expectEq(Cli.ReactiveCli::parseCapacity("512MB"), None());
+  T.expectEq(Cli.ReactiveCli::parseCapacity("garbage"), None());
+
+  cmd = Cli.Command("demo").reactiveArgs();
+  (d1, s1) = Cli.ReactiveCli::durabilityFromArgs(
+    Cli.parseArgsFrom(cmd, Array[]),
+  );
+  T.expectEq(d1, SKStore.InMemory());
+  T.expectEq(s1, None());
+
+  (d2, s2) = Cli.ReactiveCli::durabilityFromArgs(
+    Cli.parseArgsFrom(
+      cmd,
+      Array[
+        "--state-db",
+        "/tmp/demo.db",
+        "--slot",
+        "worker1",
+        "--capacity",
+        "64M",
+      ],
+    ),
+  );
+  T.expectEq(
+    d2,
+    SKStore.Persistent("/tmp/demo.db", None(), Some(64 * 1024 * 1024)),
+  );
+  T.expectEq(s2, Some("worker1"));
+
+  // --one-shot overrides --state-db.
+  (d3, s3) = Cli.ReactiveCli::durabilityFromArgs(
+    Cli.parseArgsFrom(cmd, Array["--state-db", "/tmp/demo.db", "--one-shot"]),
+  );
+  T.expectEq(d3, SKStore.InMemory());
+  T.expectEq(s3, None());
+
+  // Invalid --capacity and empty --state-db must fail pre-flight.
+  badCap = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(
+        cmd,
+        Array["--state-db", "/tmp/demo.db", "--capacity", "garbage"],
+      ),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !badCap = true
+  | exn -> throw exn
+  };
+  T.expectTrue(badCap, "invalid --capacity must throw InvalidArgumentError");
+
+  badDb = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(cmd, Array["--state-db", ""]),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !badDb = true
+  | exn -> throw exn
+  };
+  T.expectTrue(badDb, "empty --state-db must throw InvalidArgumentError")
+}
+
+@test
+fun testReactiveCliEnvFlagsFsAndRegistry(): void {
+  tmpDir = `/tmp/skip_rcli_test_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "a.txt");
+  fileB = Path.join(tmpDir, "b.txt");
+  subDir = Path.join(tmpDir, "subdir");
+
+  cmd = Cli.Command("demo")
+    .reactiveArgs()
+    .arg(Cli.Arg::string("mode").long("mode").default("fast"))
+    .arg(Cli.Arg::bool("verbose").long("verbose").default(false))
+    .subcommand(Cli.Command("build"))
+    .extra();
+
+  sessionOpt: ?mutable Cli.ReactiveCliSession<TestAppHandles> = None();
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", subDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "alpha");
+    FileSystem.writeTextFile(fileB, "beta");
+
+    initArgs = Cli.parseArgsFrom(
+      cmd,
+      Array["--mode", "fast", "--", "x1", "x2"],
+    );
+    session = Cli.ReactiveCli::open(
+      initArgs,
+      (g, env, flags, fs) ~> {
+        trigger = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/app/trigger/"),
+          Array[(SKStore.SID("main"), SKStore.StringFile(fileA))],
+        );
+        out = g.map(
+          trigger,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/app/out/"),
+          (r, writer, key, values) ~> {
+            path = values.next().fromSome().value;
+            cc = env.getOr(r, "CC", "cc");
+            mode = flags.getString(r, "mode", "fast");
+            body = fs.read(r, path).default("<missing>");
+            writer.set(key, SKStore.StringFile(`${cc}|${mode}|${body}`))
+          },
+        );
+        registry = Cli.RegistryHandle::create(
+          g,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/app/registry/"),
+        );
+        regOut = g.map(
+          trigger,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/app/reg_out/"),
+          (r, writer, key, _) ~> {
+            prov = registry
+              .lookup(r, SKStore.SID("font"))
+              .map(f -> f.value)
+              .default("none");
+            writer.set(key, SKStore.StringFile(`font=${prov}`))
+          },
+        );
+        extraOut = g.map(
+          trigger,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/app/extra_out/"),
+          (r, writer, key, _) ~> {
+            sub = flags.getSubcommand(r).default("none");
+            cnt = r.size(flags.extra);
+            first = r
+              .maybeGet(flags.extra, SKStore.IID(0))
+              .map(f -> f.value)
+              .default("-");
+            writer.set(key, SKStore.StringFile(`${sub}:${cnt}:${first}`))
+          },
+        );
+        TestAppHandles(trigger, out, registry, regOut, extraOut)
+      },
+      Cli.ReactiveCliConfig{envAllowlist => Some(Array["CC"])},
+    );
+    !sessionOpt = Some(session);
+
+    // Run 1: initial evaluation reads CC, --mode, fileA (NOT fileB);
+    // envAllowlist filters out UNRELATED even with envOverride.
+    (r1Out, r1Reg, r1FsKeys, r1EnvKeys, tick1) = session.run(
+      initArgs,
+      (ctx, h) ->
+        (
+          h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
+          h.app.regOut.unsafeGet(ctx, SKStore.SID("main")).value,
+          ctx.unsafeGetLazyDir(h.fs.handle.dirName).typed().keys().size(),
+          ctx.unsafeGetEagerDir(h.env.handle.dirName).keys().size(),
+          ctx.getTick(),
+        ),
+      (tx, h) ~> {
+        h.app.registry.register(
+          tx,
+          SKStore.SID("font"),
+          SKStore.StringFile("Inter"),
+        )
+      },
+      Some(Map["CC" => "clang", "UNRELATED" => "v1"]),
+    );
+    T.expectEq(r1Out, "clang|fast|alpha");
+    T.expectEq(r1Reg, "font=Inter");
+    T.expectEq(r1FsKeys, 1);
+    T.expectEq(r1EnvKeys, 1);
+
+    // Run 2: change UNRELATED env var & toggle --verbose -> `out` must NOT
+    // recompute (`getChangesAfter(tick1)` empty) and `refresh()` invalidates 0.
+    args2 = Cli.parseArgsFrom(
+      cmd,
+      Array["--mode", "fast", "--verbose", "--", "x1", "x2"],
+    );
+    (r2Out, r2Changed) = session.run(
+      args2,
+      (ctx, h) ->
+        (
+          h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
+          ctx
+            .unsafeGetEagerDir(h.app.out.dirName)
+            .data.getChangesAfter(tick1)
+            .contains(SKStore.SID("main")),
+        ),
+      (_, _) ~> void,
+      Some(Map["CC" => "clang", "UNRELATED" => "v2"]),
+    );
+    T.expectEq(r2Out, "clang|fast|alpha");
+    T.expectFalse(r2Changed, "out must not recompute on unrelated flag/env");
+
+    // Run 3 (FILE-ONLY, SAME-SECOND, SAME-SIZE EDIT!):
+    // Keep flags, env, and registry strictly identical and replace "alpha" (5B)
+    // with "bravo" (5B) in the same second -> `invalidateLazyKeys` MUST wake
+    // the downstream EagerDir mapper and propagate "bravo"!
+    FileSystem.writeTextFile(fileA, "bravo");
+    r3Out = session.run(
+      args2,
+      (ctx, h) -> h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
+      (_, _) ~> void,
+      Some(Map["CC" => "clang", "UNRELATED" => "v2"]),
+    );
+    T.expectEq(r3Out, "clang|fast|bravo");
+
+    // Run 4: `beforeUpdate` modifies fileA on disk -> since `refresh(tx)` runs
+    // AFTER `beforeUpdate`, this very run observes "charlie".
+    (r4Out, tick4) = session.run(
+      args2,
+      (ctx, h) ->
+        (h.app.out.unsafeGet(ctx, SKStore.SID("main")).value, ctx.getTick()),
+      (_, _) ~> FileSystem.writeTextFile(fileA, "charlie"),
+      Some(Map["CC" => "clang", "UNRELATED" => "v2"]),
+    );
+    T.expectEq(r4Out, "clang|fast|charlie");
+
+    // Run 5: mtime-only touch with identical content -> zero downstream
+    // invalidation (`out` does not recompute).
+    T.expectTrue(
+      System.subprocess(Array["touch", "-t", "203001010000.01", "--", fileA])
+        .fromSuccess()
+        .success(),
+    );
+    (r5Out, r5Changed) = session.run(
+      args2,
+      (ctx, h) ->
+        (
+          h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
+          ctx
+            .unsafeGetEagerDir(h.app.out.dirName)
+            .data.getChangesAfter(tick4)
+            .contains(SKStore.SID("main")),
+        ),
+      (_, _) ~> void,
+      Some(Map["CC" => "clang", "UNRELATED" => "v2"]),
+    );
+    T.expectEq(r5Out, "clang|fast|charlie");
+    T.expectFalse(r5Changed, "mtime-only touch must not recompute out");
+
+    // Run 6: non-regular path (`subDir`, a directory) returns None() and must
+    // NOT loop-invalidate on subsequent refreshes; aliased path (`./a.txt`)
+    // normalizes to the same LazyDir key as `fileA`.
+    aliasA = `${tmpDir}/./a.txt`;
+    (r6Dir, r6Alias, r6Keys) = session.run(
+      args2,
+      (ctx, h) ->
+        (
+          h.app.out.unsafeGet(ctx, SKStore.SID("dir_check")).value,
+          h.app.out.unsafeGet(ctx, SKStore.SID("alias_check")).value,
+          ctx.unsafeGetLazyDir(h.fs.handle.dirName).typed().keys().size(),
+        ),
+      (tx, h) ~> {
+        tx.set(
+          h.app.trigger,
+          SKStore.SID("dir_check"),
+          SKStore.StringFile(subDir),
+        );
+        tx.set(
+          h.app.trigger,
+          SKStore.SID("alias_check"),
+          SKStore.StringFile(aliasA),
+        )
+      },
+      Some(Map["CC" => "clang"]),
+    );
+    T.expectEq(r6Dir, "clang|fast|<missing>");
+    T.expectEq(r6Alias, "clang|fast|charlie");
+    // Only 2 canonical keys: `fileA` (shared with `aliasA`) and `subDir`.
+    T.expectEq(r6Keys, 2);
+
+    // Subsequent refresh on the directory entry must invalidate 0 keys.
+    refreshedAfterDir = session.store.transaction((tx, h) ~> h.fs.refresh(tx));
+    T.expectEq(refreshedAfterDir, 0);
+
+    // Run 7: shrinking `extra` positional args, toggling subcommand on/off,
+    // and swapping RegistryHandle("font").
+    argsSub = Cli.parseArgsFrom(cmd, Array["build"]);
+    r7Sub = session.run(
+      argsSub,
+      (ctx, h) ->
+        (
+          h.app.extraOut.unsafeGet(ctx, SKStore.SID("main")).value,
+          h.app.regOut.unsafeGet(ctx, SKStore.SID("main")).value,
+        ),
+      (tx, h) ~> {
+        h.app.registry.register(
+          tx,
+          SKStore.SID("font"),
+          SKStore.StringFile("JetBrainsMono"),
+        )
+      },
+      Some(Map["CC" => "gcc"]),
+    );
+    T.expectEq(r7Sub, ("build:0:-", "font=JetBrainsMono"));
+
+    argsOneExtra = Cli.parseArgsFrom(
+      cmd,
+      Array["--mode", "release", "--", "only"],
+    );
+    r8 = session.run(
+      argsOneExtra,
+      (ctx, h) ->
+        (
+          h.app.extraOut.unsafeGet(ctx, SKStore.SID("main")).value,
+          h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
+        ),
+      (_, _) ~> void,
+      Some(Map["CC" => "gcc"]),
+    );
+    T.expectEq(r8, ("none:1:only", "gcc|release|charlie"))
+  } finally {
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
+  tmpDir = `/tmp/skip_rcli_persist_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "input.txt");
+  dbPath = Path.join(tmpDir, "state.db");
+  slotName = `rcli_slot_${Time.time_ns()}`;
+
+  cmd = Cli.Command("persist_demo")
+    .reactiveArgs()
+    .arg(Cli.Arg::string("tag").long("tag").default("v1"));
+
+  s1Opt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+  s2Opt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+
+  buildApp = (
+    g: mutable SKStore.GraphContext,
+    _env: Cli.EnvHandle,
+    flags: Cli.FlagsHandle,
+    fs: Cli.FsHandle,
+  ) ~> {
+    trig = g.input(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/pcli/trig/"),
+      Array[(SKStore.SID("k"), SKStore.StringFile(fileA))],
+    );
+    g.map(
+      trig,
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/pcli/out/"),
+      (r, w, k, vs) ~> {
+        path = vs.next().fromSome().value;
+        tag = flags.getString(r, "tag", "v1");
+        body = fs.read(r, path).default("<missing>");
+        w.set(k, SKStore.StringFile(`${tag}:${body}`))
+      },
+    )
+  };
+
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "first");
+
+    args1 = Cli.parseArgsFrom(
+      cmd,
+      Array[
+        "--state-db",
+        dbPath,
+        "--slot",
+        slotName,
+        "--capacity",
+        "32M",
+        "--tag",
+        "v1",
+      ],
+    );
+    s1 = Cli.ReactiveCli::open(args1, buildApp);
+    !s1Opt = Some(s1);
+    res1 = s1.run(args1, (ctx, h) ->
+      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    );
+    T.expectEq(res1, "v1:first");
+    s1.close();
+    !s1Opt = None();
+
+    // Edit file on disk between sessions, then reopen the same persistent slot.
+    FileSystem.writeTextFile(fileA, "secnd");
+    s2 = Cli.ReactiveCli::open(args1, buildApp);
+    !s2Opt = Some(s2);
+    res2 = s2.run(args1, (ctx, h) ->
+      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    );
+    T.expectEq(res2, "v1:secnd");
+    s2.close();
+    !s2Opt = None()
+  } finally {
+    s1Opt.each(s -> s.close());
+    s2Opt.each(s -> s.close());
+    SKStore.removeNamedContext(slotName);
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
+  tmpDir = `/tmp/skip_rcli_racy_${Time.time_ns()}`;
+  baseDir = Path.join(tmpDir, "base");
+  otherDir = Path.join(tmpDir, "other");
+  otherChild = Path.join(otherDir, "child");
+  other2Dir = Path.join(tmpDir, "other2");
+  other2Child = Path.join(other2Dir, "child");
+  other3Dir = Path.join(tmpDir, "other3");
+  other3Child = Path.join(other3Dir, "child");
+  linkPath = Path.join(baseDir, "link");
+  baseData = Path.join(baseDir, "data.txt");
+  otherData = Path.join(otherDir, "data.txt");
+  other2Data = Path.join(other2Dir, "data.txt");
+  other3Data = Path.join(other3Dir, "data.txt");
+  symlinkDotDotPath = `${linkPath}/../data.txt`;
+  racyFile = Path.join(tmpDir, "racy.txt");
+
+  cmd = Cli.Command("racy_demo").reactiveArgs();
+  sessionOpt: ?mutable Cli.ReactiveCliSession<
+    (
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+    ),
+  > = None();
+
+  try {
+    _ = System.subprocess(
+      Array["mkdir", "-p", baseDir, otherChild, other2Child, other3Child],
+    ).fromSuccess();
+    FileSystem.writeTextFile(baseData, "wrong-base");
+    FileSystem.writeTextFile(otherData, "right-other");
+    FileSystem.writeTextFile(other2Data, "retargeted-other2");
+    FileSystem.writeTextFile(other3Data, "retargeted-other3");
+    T.expectTrue(
+      System.subprocess(Array["ln", "-s", otherChild, linkPath])
+        .fromSuccess()
+        .success(),
+    );
+    FileSystem.writeTextFile(racyFile, "alpha");
+
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/racy/trig/"),
+        Array[
+          (SKStore.SID("racy"), SKStore.StringFile(racyFile)),
+          (SKStore.SID("sym"), SKStore.StringFile(symlinkDotDotPath)),
+        ],
+      );
+      out = g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/racy/out/"),
+        (r, w, k, vs) ~> {
+          path = vs.next().fromSome().value;
+          w.set(k, SKStore.StringFile(fs.read(r, path).default("<missing>")))
+        },
+      );
+      (trig, out)
+    });
+    !sessionOpt = Some(session);
+
+    // 1. Run 1 caches racyFile ("alpha") at second T and resolves symlink/..
+    //    to `other/data.txt` ("right-other"), NOT `base/data.txt` ("wrong-base").
+    (r1Racy, r1Sym) = session.run(args, (ctx, h) ->
+      (
+        h.app.i1.unsafeGet(ctx, SKStore.SID("racy")).value,
+        h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value,
+      )
+    );
+    T.expectEq(r1Racy, "alpha");
+    T.expectEq(r1Sym, "right-other");
+
+    // 2. Rewrite racyFile in the SAME second with the SAME size (5B -> 5B),
+    //    then wait strictly past `mtime + 1` BEFORE calling `session.run`:
+    //    `readAtSec`-based racy detection must STILL catch the edit!
+    FileSystem.writeTextFile(racyFile, "bravo");
+    racyMtime = FileSystem.stat(racyFile).fromSome().mtime;
+    while (Time.time() <= racyMtime + 1) {
+      Time.sleep_ms(100)
+    };
+    r2Racy = session.run(args, (ctx, h) ->
+      h.app.i1.unsafeGet(ctx, SKStore.SID("racy")).value
+    );
+    T.expectEq(r2Racy, "bravo");
+
+    // 3. Edit `other/data.txt` -> symlink/.. key refreshes cleanly.
+    FileSystem.writeTextFile(otherData, "right-other-v2");
+    r3Sym = session.run(args, (ctx, h) ->
+      h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value
+    );
+    T.expectEq(r3Sym, "right-other-v2");
+
+    // 4. Retarget the symlink `linkPath` -> `other2Child` (content of
+    //    `other/data.txt` untouched!): lexical key tracks the symlink so
+    //    `refresh()` detects the retarget and reads `other2/data.txt`.
+    T.expectTrue(
+      System.subprocess(Array["ln", "-sfn", other2Child, linkPath])
+        .fromSuccess()
+        .success(),
+    );
+    r4Sym = session.run(args, (ctx, h) ->
+      h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value
+    );
+    T.expectEq(r4Sym, "retargeted-other2");
+
+    // 4b. Retarget the symlink `linkPath` -> `other3Child` where `other3/data.txt`
+    //     has identical `(mtime, ctime, size)` to `other2/data.txt` and we are
+    //     past the racy window: `realpath` tracking in `FsReadable` must still
+    //     detect the retarget and read `other3/data.txt`.
+    T.expectTrue(
+      System.subprocess(Array["ln", "-sfn", other3Child, linkPath])
+        .fromSuccess()
+        .success(),
+    );
+    r4bSym = session.run(args, (ctx, h) ->
+      h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value
+    );
+    T.expectEq(r4bSym, "retargeted-other3");
+
+    // 5. Removing the symlink invalidates the path to `<missing>`.
+    T.expectTrue(
+      System.subprocess(Array["rm", "-f", linkPath]).fromSuccess().success(),
+    );
+    r5Sym = session.run(args, (ctx, h) ->
+      h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value
+    );
+    T.expectEq(r5Sym, "<missing>")
+  } finally {
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+module end;
