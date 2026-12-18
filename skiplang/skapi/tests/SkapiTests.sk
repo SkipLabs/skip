@@ -746,4 +746,122 @@ fun testSkapiSseEventNormalizesCrAndCrlf(): void {
   }
 }
 
+@test
+fun testSkapiCliBoolPresenceAndEqualsRejection(): void {
+  b = Skapi.ServiceBuilder::create("clitest", "1.0.0", "clitest", _ ~> void);
+  _ = b
+    .query(
+      "reqBool",
+      "requires explicit bool flag",
+      Array[
+        Skapi.ParamSpec{name => "key", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "confirm",
+          kind => Skapi.PBool(),
+          required => true,
+        },
+      ],
+      (_, _, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "key" => JSON.String(p.getString("key")),
+              "confirm" => JSON.Bool(p.getBool("confirm")),
+            ],
+          ),
+        )
+      ,
+    )
+    .query(
+      "optBool",
+      "optional bool without default",
+      Array[
+        Skapi.ParamSpec{name => "flag", kind => Skapi.PBool()},
+        Skapi.ParamSpec{name => "tags", kind => Skapi.PStringArray()},
+      ],
+      (_, _, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "hasFlag" => JSON.Bool(p.maybeGetBool("flag").isSome()),
+              "flag" => p.maybeGetBool("flag") match {
+              | Some(v) -> JSON.Bool(v)
+              | None() -> JSON.Null()
+              },
+              "hasTags" => JSON.Bool(p.values.containsKey("tags")),
+            ],
+          ),
+        )
+      ,
+    );
+  svc = b.build();
+  rt = svc.open{};
+  try {
+    // Passing `--confirm` as the VALUE of `--key` must NOT satisfy required
+    // `--confirm`!
+    (c1, o1) = rt.runCliArgs(Array["reqBool", "--key", "--confirm"]);
+    T.expectEq(c1, 1, o1);
+    T.expectTrue(o1.contains("Missing required parameter 'confirm'"), o1);
+
+    // Same with `--no-confirm` as the value of `--key`.
+    (c2, o2) = rt.runCliArgs(Array["reqBool", "--key", "--no-confirm"]);
+    T.expectEq(c2, 1, o2);
+    T.expectTrue(o2.contains("Missing required parameter 'confirm'"), o2);
+
+    // Explicit `--confirm` and `--no-confirm` succeed.
+    (c3, o3) = rt.runCliArgs(
+      Array["reqBool", "--key", "--no-confirm", "--confirm"],
+    );
+    T.expectEq(c3, 0, o3);
+    T.expectEq(o3, `{"key": "--no-confirm", "confirm": true}`);
+
+    (c4, o4) = rt.runCliArgs(Array["reqBool", "--no-confirm"]);
+    T.expectEq(c4, 0, o4);
+    T.expectEq(o4, `{"key": "", "confirm": false}`);
+
+    // Passing `=value` to a boolean flag must be rejected rather than silently
+    // turning `--confirm=false` into `true`.
+    (c5, o5) = rt.runCliArgs(Array["reqBool", "--confirm=false"]);
+    T.expectEq(c5, 1, o5);
+    T.expectTrue(o5.contains("does not accept a '=value' argument"), o5);
+
+    (c6, o6) = rt.runCliArgs(Array["reqBool", "--no-confirm=true"]);
+    T.expectEq(c6, 1, o6);
+    T.expectTrue(o6.contains("does not accept a '=value' argument"), o6);
+
+    // Optional PBool / PStringArray without defaults remain absent on CLI,
+    // matching HTTP and JSON surfaces.
+    (cOpt, oOpt) = rt.runCliArgs(Array["optBool"]);
+    T.expectEq(cOpt, 0, oOpt);
+    T.expectEq(oOpt, `{"hasFlag": false, "flag": null, "hasTags": false}`);
+
+    httpOpt = rt.dispatchHttp("GET", "/query/optBool");
+    T.expectEq(httpOpt.status, 200);
+    T.expectEq(httpOpt.body, oOpt);
+
+    jsonOpt = rt.callJson("optBool", "{}").fromSuccess();
+    T.expectEq(jsonOpt, oOpt);
+
+    // Passing `--no-flag` or `--tags` marks them present.
+    (cOpt2, oOpt2) = rt.runCliArgs(
+      Array["optBool", "--no-flag", "--tags", "a"],
+    );
+    T.expectEq(cOpt2, 0, oOpt2);
+    T.expectEq(oOpt2, `{"hasFlag": true, "flag": false, "hasTags": true}`);
+
+    // Service-level `--one-shot=false` must also be rejected instead of
+    // silently flipping oneShot to true.
+    (cGlobalEq, oGlobalEq) = svc.runCliArgs(
+      Array["--one-shot=false", "optBool"],
+    );
+    T.expectEq(cGlobalEq, 1, oGlobalEq);
+    T.expectTrue(
+      oGlobalEq.contains("does not accept a '=value' argument"),
+      oGlobalEq,
+    )
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

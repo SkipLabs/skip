@@ -449,42 +449,136 @@ class Params(values: Map<String, JSON.Value>) {
     Success(Params(out.chill()))
   }
 
+  private static fun scanExplicitCliParams(
+    specs: Array<ParamSpec>,
+    parsed: Cli.ParseResults,
+    argv: Array<String>,
+  ): Result<UnorderedSet<String>, ServiceError> {
+    globalValued = mutable UnorderedSet<String>[];
+    globalBools = mutable UnorderedSet<String>[];
+    for (arg in parsed.cmd._args) {
+      longFlag = `--${arg._long.default(arg.name)}`;
+      arg match {
+      | Cli.ValuedArg _ -> _ = globalValued.maybeInsert(longFlag)
+      | Cli.BoolArg _ ->
+        _ = globalBools.maybeInsert(longFlag);
+        if (arg.isNegatable()) {
+          _ = globalBools.maybeInsert(`--no-${arg._long.default(arg.name)}`)
+        }
+      }
+    };
+    subValued = mutable UnorderedSet<String>[];
+    subBoolByFlag = mutable Map<String, String>[];
+    subArrayByFlag = mutable Map<String, String>[];
+    for (spec in specs) {
+      flag = `--${spec.name}`;
+      spec.kind match {
+      | PBool() ->
+        subBoolByFlag.set(flag, spec.name);
+        subBoolByFlag.set(`--no-${spec.name}`, spec.name)
+      | PStringArray() ->
+        _ = subValued.maybeInsert(flag);
+        subArrayByFlag.set(flag, spec.name)
+      | PString()
+      | PInt() ->
+        _ = subValued.maybeInsert(flag)
+      }
+    };
+    explicit = mutable UnorderedSet<String>[];
+    i = 0;
+    n = argv.size();
+    seenSubcmd = parsed.subcommand.isNone();
+    while (i < n) {
+      tok = argv[i];
+      if (!seenSubcmd && parsed.subcommand == Some(tok)) {
+        !seenSubcmd = true;
+        !i = i + 1;
+        continue
+      };
+      (flagName, hasEq) = if (tok.contains("=")) {
+        (k, _) = tok.splitFirst("=");
+        (k, true)
+      } else {
+        (tok, false)
+      };
+      if (globalValued.contains(flagName)) {
+        !i = i + (if (hasEq) 1 else 2)
+      } else if (globalBools.contains(flagName)) {
+        if (hasEq) {
+          return Failure(
+            ServiceError::badRequest(
+              `Boolean flag '${flagName}' does not accept a '=value' argument`,
+            ),
+          )
+        };
+        !i = i + 1
+      } else if (seenSubcmd && subValued.contains(flagName)) {
+        subArrayByFlag.maybeGet(flagName).each(name -> {
+          _ = explicit.maybeInsert(name)
+        });
+        !i = i + (if (hasEq) 1 else 2)
+      } else if (seenSubcmd && subBoolByFlag.containsKey(flagName)) {
+        if (hasEq) {
+          return Failure(
+            ServiceError::badRequest(
+              `Boolean flag '${flagName}' does not accept a '=value' argument`,
+            ),
+          )
+        };
+        _ = explicit.maybeInsert(subBoolByFlag[flagName]);
+        !i = i + 1
+      } else {
+        !i = i + 1
+      }
+    };
+    Success(explicit.chill())
+  }
+
   static fun fromCli(
     specs: Array<ParamSpec>,
     parsed: Cli.ParseResults,
     rawArgv: ?Array<String> = None(),
   ): Result<Params, ServiceError> {
+    explicitOpt = rawArgv match {
+    | Some(argv) ->
+      static::scanExplicitCliParams(specs, parsed, argv) match {
+      | Failure(err) -> return Failure(err)
+      | Success(set) -> Some(set)
+      }
+    | None() -> None()
+    };
     raw = mutable Map<String, JSON.Value>[];
     for (spec in specs) {
       parsed.values.maybeGet(spec.name) match {
       | Some(Cli.StringValue(s)) -> raw.set(spec.name, JSON.String(s))
       | Some(Cli.IntValue(n)) -> raw.set(spec.name, JSON.IntNumber(n))
       | Some(Cli.BoolValue(b)) ->
-        // Cli.BoolArg defaults omitted flags to `false`; if a boolean param is
-        // required without a defaultValue, verify the flag was explicitly set.
-        explicitlyPresent = if (spec.isEffectivelyRequired()) {
-          rawArgv match {
-          | Some(argv) ->
-            posFlag = `--${spec.name}`;
-            negFlag = `--no-${spec.name}`;
-            argv.any(a -> a == posFlag || a == negFlag)
-          | None() -> true
-          }
-        } else {
-          true
+        // Cli.BoolArg defaults omitted flags to `false`; only record a value
+        // when the flag was actually passed on argv so `Params::validate`
+        // enforces required bools, applies defaults, and keeps optional bools
+        // without defaults absent (matching HTTP/JSON).
+        explicitlyPresent = explicitOpt match {
+        | Some(set) -> set.contains(spec.name)
+        | None() -> true
         };
         if (explicitlyPresent) {
           raw.set(spec.name, JSON.Bool(b))
         }
       | Some(Cli.ArrayValue(arr)) ->
-        raw.set(
-          spec.name,
-          JSON.Array(
-            Vector::createFromItems(
-              arr.map(s -> (JSON.String(s) : JSON.Value)),
+        explicitlyPresent = explicitOpt match {
+        | Some(set) -> set.contains(spec.name)
+        | None() -> true
+        };
+        if (explicitlyPresent) {
+          raw.set(
+            spec.name,
+            JSON.Array(
+              Vector::createFromItems(
+                arr.map(s -> (JSON.String(s) : JSON.Value)),
+              ),
             ),
-          ),
-        )
+          )
+        }
       | _ -> void
       }
     };
