@@ -828,16 +828,12 @@ fun testDemandGraphReviewEdgeCases(): void {
   //     the inner lease or leaking the outer node's refCount.
   reentInner = makeSimple("reent_inner", "/dg-edge/reent-inner/");
   reentOuterKey = SKStore.DemandKey("reent_outer");
-  reentOuter = SKStore.DemandRecipe(
-    reentOuterKey,
-    Array[],
-    (c, _) ~> {
-      _ = dg.acquire(c, reentInner, Some("reent_id"));
-      out = SKStore.DirName::create("/dg-edge/reent-outer/");
-      _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
-      out
-    },
-  );
+  reentOuter = SKStore.DemandRecipe(reentOuterKey, Array[], (c, _) ~> {
+    _ = dg.acquire(c, reentInner, Some("reent_id"));
+    out = SKStore.DirName::create("/dg-edge/reent-outer/");
+    _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+    out
+  });
   reentConflict = try {
     _ = dg.acquire(ctx, reentOuter, Some("reent_id"));
     false

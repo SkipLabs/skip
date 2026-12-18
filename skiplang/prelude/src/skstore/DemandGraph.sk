@@ -166,9 +166,7 @@ class DemandGraph private (
       UnitID::keyType,
       DemandMeta::type,
       root.sub("meta"),
-      Array[
-        (UnitID::singleton, DemandMeta(0, 0, 0, 0, gcConfig.normalized())),
-      ],
+      Array[(UnitID::singleton, DemandMeta(0, 0, 0, 0, gcConfig.normalized()))],
     );
     DemandGraph(root, entriesHdl, leasesHdl, garbageHdl, dirOwnersHdl, metaHdl)
   }
@@ -278,7 +276,10 @@ class DemandGraph private (
           break nextId
         }
       };
-      this.setMeta(context, meta with {nextLeaseSeq => seq, nextLeaseGen => gen});
+      this.setMeta(
+        context,
+        meta with {nextLeaseSeq => seq, nextLeaseGen => gen},
+      );
       cand
     };
     this.leasesHdl.writeArray(

@@ -758,7 +758,11 @@ module end;
   try {
     b = System.popen{
       args => Array[skargo, "build", "--out-dir", out_dir],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0", "SKC_COMPILE_WORKERS" => "2"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(pkg_dir),
     }.fromSuccess();
     T.expectTrue(b.success(), `skargo build failed:\n${b.stdout}\n${b.stderr}`);
@@ -809,7 +813,6 @@ module end;
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])
   }
 }
-
 
 @test
 fun test_declarative_check_typechecks_tests_and_bin_entry(): void {

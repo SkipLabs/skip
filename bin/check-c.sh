@@ -173,6 +173,7 @@ RUNTIME64_CFILES=(
   memory.c
   runtime_cli_default.c
   splitmix64.c
+  telemetry.c
   ryu/d2s.c
   ryu/s2d.c
 )
@@ -214,6 +215,7 @@ RUNTIME32_CFILES=(
   context_sync.c
   memory.c
   splitmix64.c
+  telemetry.c
   ryu/d2s.c
   ryu/s2d.c
 )

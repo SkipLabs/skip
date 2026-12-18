@@ -663,7 +663,8 @@ void SKIP_telemetry_worker_set_parent(int64_t parent_id, int64_t tick,
   sk_telem_worker_frame_t* f =
       (sk_telem_worker_frame_t*)malloc(sizeof(sk_telem_worker_frame_t));
   if (f == NULL) {
-    // Under OOM, keep the enclosing buffer untouched and skip detachment on take.
+    // Under OOM, keep the enclosing buffer untouched and skip detachment on
+    // take.
     tls->skipped_worker_frames++;
     return;
   }
