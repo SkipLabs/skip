@@ -2735,4 +2735,104 @@ fun testContextGraphForkClosedMetaAccessorsAndPersistentPropagate(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphForkClonedDisjointOverridesUnionAndRebase(): void {
+  inDir = SKStore.DirName::create("/cgf_co/in/");
+  outDir = SKStore.DirName::create("/cgf_co/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value * 2))
+        },
+      )
+    },
+  };
+  graph.addClonedStage{
+    id => "cl",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "base",
+      rebaseAfterCommonEdits => 0,
+      overlay => false,
+    },
+  };
+  _ = graph.run{};
+
+  // Case A: neither parent nor fork has `/__cg_clone_overrides__/` yet.
+  // Concurrent disjoint local writes on `cl` must merge cleanly under FCPReject.
+  fk1 = graph.fork{stages => Some(Array["cl"])};
+  _ = fk1.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["cl"]),
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  };
+  T.expectTrue(
+    fk1.merge{}.isSuccess(),
+    "Case A: first local override on both parent and fork must merge cleanly",
+  );
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(40));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 3)), Some(60));
+
+  // Case B: `/__cg_clone_overrides__/` already exists; concurrent disjoint writes
+  // under both FCPReject and FCPLastWriteWins must union override keys so a
+  // subsequent forceRebase preserves ALL parent and fork overrides!
+  fk2 = graph.fork{stages => Some(Array["cl"])};
+  _ = fk2.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(4), SKStore.IntFile(40)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["cl"]),
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(5), SKStore.IntFile(50)),
+    ],
+  };
+  T.expectTrue(
+    fk2
+      .merge{
+        synchronizer => SKStore.DefaultGraphForkSynchronizer(
+          SKStore.FCPLastWriteWins(),
+        ),
+      }
+      .isSuccess(),
+    "Case B: existing clone overrides must union cleanly",
+  );
+
+  // Trigger a forceRebase on `cl` after mutating `base`: all 4 local overrides
+  // (keys 2, 3, 4, 5) must survive rebase alongside updated base key 1!
+  graph.forceRebase("cl");
+  _ = graph.run{
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(11)),
+    ],
+  };
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(22));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(40));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 3)), Some(60));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 4)), Some(80));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 5)), Some(100));
+  graph.close()
+}
+
 module end;

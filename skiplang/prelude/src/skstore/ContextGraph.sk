@@ -3364,6 +3364,49 @@ class StrictGraphForkSynchronizer() extends GraphForkSynchronizer {
   }
 }
 
+private fun mergeCloneOverrides(
+  ctx: mutable Context,
+  parentSnap: Context,
+  forkSnap: Context,
+): Bool {
+  ovHdl = cloneOverridesHandle();
+  combined = mutable Map<String, CloneOverrideKeysFile>[];
+  collectFrom = (snap: Context) -> {
+    snap.unsafeMaybeGetEagerDir(kCloneOverridesDirName).each(dir -> {
+      for (k in dir.keys()) {
+        sid = SID::keyType(k);
+        ovHdl.unsafeMaybeGet(snap, sid).each(f -> {
+          combined.maybeGet(sid.value) match {
+          | Some(prev) ->
+            combined.set(
+              sid.value,
+              CloneOverrideKeysFile(f.dirName, prev.keys.union(f.keys)),
+            )
+          | None() -> combined.set(sid.value, f)
+          }
+        })
+      }
+    })
+  };
+  collectFrom(parentSnap);
+  collectFrom(forkSnap);
+  if (combined.isEmpty()) return false;
+  targetHdl = ensureCloneOverridesDir(ctx);
+  changed = false;
+  for (keyStr => entry in combined) {
+    sid = SID(keyStr);
+    needsWrite = targetHdl.unsafeMaybeGet(ctx, sid) match {
+    | Some(prev) -> prev.keys != entry.keys
+    | None() -> true
+    };
+    if (needsWrite) {
+      targetHdl.writeArray(ctx, sid, Array[entry]);
+      !changed = true
+    }
+  };
+  changed
+}
+
 // Default 3-way topological synchronizer for ContextGraph forks:
 // - Fast path when neither `parent` nor upstreams diverged: zero replay.
 // - Otherwise replays the fork's own input-dir writes onto `parentSnap` via
@@ -3405,14 +3448,26 @@ class DefaultGraphForkSynchronizer(
         Queue[],
         Some(input.baseMeta),
       );
-      DefaultForkSynchronizer(this.conflictPolicy).sync(
-        input.parentSnap,
-        stageFork,
-      ) match {
+      DefaultForkSynchronizer(
+        this.conflictPolicy,
+        SortedSet[kCloneOverridesDirName],
+      ).sync(input.parentSnap, stageFork) match {
       | Failure(ForkConflict(dirName, key)) ->
         return Failure(GraphStageConflict(input.stageId, dirName, key))
       | Failure(exn) -> return Failure(exn)
-      | Success(ctx) -> (ctx, ctx.getTick() != input.parentSnap.getTick())
+      | Success(ctx) ->
+        applied = ctx.getTick() != input.parentSnap.getTick();
+        if (input.spec.clonePolicy.isSome()) {
+          mctx = ctx.mclone();
+          if (mergeCloneOverrides(mctx, input.parentSnap, input.forkSnap)) {
+            mctx.update();
+            (mctx.clone(), true)
+          } else {
+            (ctx, applied)
+          }
+        } else {
+          (ctx, applied)
+        }
       }
     };
 

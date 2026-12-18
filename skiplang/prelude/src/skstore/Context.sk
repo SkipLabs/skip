@@ -8429,6 +8429,7 @@ private fun dirKeyEntriesEqual(
 
 class DefaultForkSynchronizer(
   conflictPolicy: ForkConflictPolicy = FCPReject(),
+  ignoredInputDirs: SortedSet<DirName> = SortedSet[],
 ) extends ForkSynchronizer {
   fun replacesForkPostponables(): Bool {
     true
@@ -8475,6 +8476,7 @@ class DefaultForkSynchronizer(
     deletedMapperDirs = mutable Vector<(DirName, ArrowKey, Tick)>[];
     changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
+      if (this.ignoredInputDirs.contains(dirName)) continue;
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
         // Directory deleted in the fork. Deletions of mapper-owned subdirs
