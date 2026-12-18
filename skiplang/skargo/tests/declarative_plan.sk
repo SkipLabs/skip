@@ -853,4 +853,219 @@ module end;
   }
 }
 
+@test
+fun test_declarative_check_typechecks_tests_and_bin_entry(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_check_merged_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "chkmerged"
+version = "0.1.0"
+test-harness = "BadTest.main"
+
+[lib]
+
+[[bin]]
+name = "chkmerged"
+main = "App.missingEntry"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module App;\nfun ok(): Int { 1 }\nmodule end;\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "tests/bad.sk"),
+    "module BadTest;\nfun main(): void { void }\nfun bad(): Int { \"not an int\" }\nmodule end;\n",
+  );
+
+  try {
+    // 1. Type error in tests/ + missing bin entry must fail default `skargo check`.
+    p1 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      p1.success(),
+      `expected skargo check to catch errors in tests/ and bin dispatch:\n${
+        p1.stdout
+      }\n${p1.stderr}`,
+    );
+
+    // 2. Fixing tests/ alone must still fail because `App.missingEntry` is undefined.
+    write_file(
+      Path.join(pkg_dir, "tests/bad.sk"),
+      "module BadTest;\nfun main(): void { void }\nfun ok(): Int { App.ok() }\nmodule end;\n",
+    );
+    p2 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      p2.success(),
+      `expected skargo check to catch missing bin entry point:\n${p2.stdout}\n${
+        p2.stderr
+      }`,
+    );
+
+    // 3. Defining the bin entry point makes `skargo check` pass.
+    write_file(
+      Path.join(pkg_dir, "src/lib.sk"),
+      "module App;\nfun ok(): Int { 1 }\nfun missingEntry(): void { void }\nmodule end;\n",
+    );
+    p3 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p3.success(),
+      `expected skargo check to pass after fixing errors:\n${p3.stdout}\n${
+        p3.stderr
+      }`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_build_script_multi_flag_link_arg(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_bs_linkarg_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "bslinkarg"
+version = "0.1.0"
+
+[[bin]]
+name = "bslinkarg"
+main = "main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "build.sk"),
+    `fun main(): void {
+  print_string("skargo:skc-link-arg=-lm -lpthread")
+}
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/main.sk"),
+    "fun main(): void { print_string(\"linked-ok\") }\n",
+  );
+
+  try {
+    p_build = System.popen{
+      args => Array[skargo, "build"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `expected multi-flag skc-link-arg declarative build to succeed:\n${
+        p_build.stdout
+      }\n${p_build.stderr}`,
+    );
+
+    plans = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith(".toml") && Path.basename(f).startsWith("plan-bin-")
+    );
+    T.expectEq(plans.size(), 1);
+    plan_txt = FileSystem.readTextFile(plans[0]);
+    T.expectTrue(
+      plan_txt.contains("\"-lm\", \"-lpthread\""),
+      `expected split link-args tokens in plan.toml:\n${plan_txt}`,
+    );
+
+    p_run = System.popen{
+      args => Array[Path.join(pkg_dir, "target/host/dev/bslinkarg")],
+      env => Map["SKARGO_BIN" => "bslinkarg"],
+    }.fromSuccess();
+    T.expectTrue(p_run.success(), p_run.stderr);
+    T.expectEq(p_run.stdout.trim(), "linked-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_explicit_lib_with_bin_emits_sklib_and_binary(): void {
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_explicit_lib_bin_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "libandbin"
+version = "0.1.0"
+
+[lib]
+
+[[bin]]
+name = "libandbin"
+main = "LibAndBin.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module LibAndBin;\nfun main(): void { print_string(\"both-ok\") }\nmodule end;\n",
+  );
+
+  try {
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib", "--bin", "libandbin"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `skargo build --lib --bin failed:\n${p_build.stdout}\n${p_build.stderr}`,
+    );
+
+    sklibs = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith("liblibandbin.sklib")
+    );
+    T.expectTrue(
+      !sklibs.isEmpty(),
+      "expected liblibandbin.sklib to be emitted when --lib is explicitly passed",
+    );
+
+    p_run = System.popen{
+      args => Array[Path.join(pkg_dir, "target/host/dev/libandbin")],
+      env => Map["SKARGO_BIN" => "libandbin"],
+    }.fromSuccess();
+    T.expectTrue(p_run.success(), p_run.stderr);
+    T.expectEq(p_run.stdout.trim(), "both-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;

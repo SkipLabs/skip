@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 STAGE_RE = re.compile(
@@ -1355,6 +1356,172 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         self.assertTrue(fe8["executed"])
         self.assertTrue(fe8["rebased"])
         self.assertIn("target-wasm32-tag", out_wasm_ll.read_text())
+
+    def test_declbuild_sync_file_invalidates_same_mtime_same_size_edit(self):
+        c_src = self.write(
+            "csrc/val.c",
+            "#include <stdint.h>\nint64_t sync_val(void) { return 41; }\n",
+        )
+        old_mtime = c_src.stat().st_mtime
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("sync_val")\n@no_alloc\nnative fun syncVal(): Int;\n'
+            "fun main(): void { print_string(`${syncVal()}`) }\n",
+        )
+        plan = self.write(
+            "plan.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+
+[[c]]
+module = "app"
+name = "val"
+source = {json.dumps(str(c_src))}
+""",
+        )
+        out_bin = self.root / "target" / "sync_app"
+        args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "-o",
+            str(out_bin),
+        ]
+
+        # Wait past kRacyMtimeWindow before Build 1 so Build 1 caches a settled
+        # non-racy (size, mtime, ctime, dev, ino) stat entry.
+        time.sleep(3)
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "41",
+        )
+        # No-op Build 2 hits the stat cache cleanly (declbuild/c skips).
+        r_noop = self.run_skc(args)
+        self.assertFalse(
+            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")[
+                "executed"
+            ]
+        )
+
+        # Same-size edit with exact original mtime restored: ctime advances so
+        # syncFile must NOT falsely hit the stat cache.
+        c_src.write_text(
+            "#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n"
+        )
+        os.utime(c_src, (old_mtime, old_mtime))
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "42",
+        )
+
+    def test_init_data_relinks_on_same_mtime_static_archive_edit(self):
+        c_src = self.write(
+            "lib.c",
+            "#include <stdint.h>\nint64_t arc_val(void) { return 11; }\n",
+        )
+        obj = self.root / "lib.o"
+        archive = self.root / "libarc.a"
+        fixed_mtime = 946684900
+
+        def build_archive(val):
+            c_src.write_text(
+                f"#include <stdint.h>\nint64_t arc_val(void) {{ return {val}; }}\n"
+            )
+            subprocess.run(
+                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
+            )
+            if archive.exists():
+                archive.unlink()
+            subprocess.run(
+                ["llvm-ar", "rcs", str(archive), str(obj)], check=True
+            )
+            os.utime(archive, (fixed_mtime, fixed_mtime))
+
+        build_archive(11)
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("arc_val")\n@no_alloc\nnative fun arcVal(): Int;\n'
+            "fun main(): void { print_string(`${arcVal()}`) }\n",
+        )
+        out_bin = self.root / "target" / "arc_app"
+        legacy_db = self.root / "target" / "legacy.db"
+        common = [str(app), str(archive), "-o", str(out_bin)]
+        self.run_skc(["--init", str(legacy_db), *common])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "11",
+        )
+
+        # Rebuild static archive with new symbol value but identical restored
+        # mtime: --data must hash the archive content and relink!
+        build_archive(22)
+        self.run_skc(["--data", str(legacy_db), *common])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "22",
+        )
+
+    def test_state_db_plan_deduplicates_shared_module_preambles(self):
+        pre = self.write(
+            "shared_pre.ll",
+            "define i64 @shared_pre_magic() {\n  ret i64 77\n}\n",
+        )
+        lib = self.write(
+            "lib.sk",
+            '@cpp_extern("shared_pre_magic")\n@no_alloc\n'
+            "native fun sharedPreMagic(): Int;\n"
+            "module Lib;\nfun val(): Int { sharedPreMagic() }\nmodule end;\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun main(): void { print_string(`${Lib.val()}`) }\n",
+        )
+        plan = self.write(
+            "plan_dup_pre.toml",
+            f"""[[module]]
+name = "lib"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(lib))}]
+preambles = [{json.dumps(str(pre))}]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+deps = ["lib"]
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+""",
+        )
+        out_bin = self.root / "target" / "dup_pre_app"
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                "-o",
+                str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "77",
+        )
 
 
 if __name__ == "__main__":

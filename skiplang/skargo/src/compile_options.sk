@@ -26,6 +26,9 @@ class CompileOptions{
   build_config: BuildConfig,
   /// Filter to apply to the root package to select which targets will be built.
   filter: CompileFilter,
+  /// True when `--lib` was explicitly passed on the CLI (even when combined
+  /// with `--all-targets`, `--bin`, or `--tests`).
+  explicit_lib: Bool = false,
 }
 
 fun resolve_profile(profile_opt: ?String, release: Bool): ?String {
@@ -112,15 +115,16 @@ fun compile_options(args: Cli.ParseResults): CompileOptions {
     one_shot => args.getBool("one-shot", Some(false)),
     no_link => !args.getBool("link", Some(true)),
   };
+  explicit_lib = args.getBool("lib", Some(false));
   filter = CompileFilter::from_raw_arguments(
-    args.getBool("lib", Some(false)),
+    explicit_lib,
     args.getArray("bin", Some(Array[])),
     args.getBool("bins", Some(false)),
     args.getBool("tests", Some(false)),
     args.getBool("all-targets", Some(false)),
   );
 
-  CompileOptions{build_config, filter}
+  CompileOptions{build_config, filter, explicit_lib}
 }
 
 const kSkcOptArg: Cli.Arg = Cli.Arg::string("skcopt")

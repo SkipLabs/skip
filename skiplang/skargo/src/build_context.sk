@@ -94,6 +94,7 @@ private class BuildContext{
   unit_graph: UnitGraph,
   target_dir: String,
   target_data: SkcTargetData,
+  explicit_lib: Bool = false,
 }
 
 // In dev mode with bins, all targets are merged into a single binary.
@@ -151,6 +152,8 @@ fun create_bctx(
     unit_graph,
     target_dir,
     target_data,
+    explicit_lib => opts.explicit_lib ||
+      opts.filter is CompileFilterOnly{lib => LibRuleTrue _},
   }
 }
 
