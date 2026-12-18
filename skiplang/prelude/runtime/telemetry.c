@@ -217,8 +217,25 @@ static void sk_telem_ensure_atfork(void) {
   (void)pthread_once(&g_telem_atfork_once, sk_telem_init_atfork);
 }
 
+static void sk_telem_write_sink_ex(int64_t sink, int64_t fd, const char* data,
+                                   size_t len, int trylock);
+
 static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
-                                size_t len);
+                                size_t len) {
+  sk_telem_write_sink_ex(sink, fd, data, len, 0);
+}
+
+static void sk_telem_atexit(void) {
+  sk_telem_tls_t* tls = &g_tls;
+  if (tls->buf == NULL || tls->len == 0 || tls->saved_frame != NULL) {
+    return;
+  }
+  sk_telem_cfg_t cfg = sk_telem_load_cfg();
+  if (cfg.sink == SK_TELEM_SINK_STDERR || cfg.sink == SK_TELEM_SINK_FD) {
+    sk_telem_write_sink_ex(cfg.sink, cfg.fd, tls->buf, tls->len, 1);
+    tls->len = 0;
+  }
+}
 
 static void sk_telem_tls_dtor(void* arg) {
   sk_telem_tls_t* tls = (sk_telem_tls_t*)arg;
@@ -249,6 +266,7 @@ static void sk_telem_init_key(void) {
   if (pthread_key_create(&g_telem_tls_key, sk_telem_tls_dtor) == 0) {
     g_telem_key_ready = 1;
   }
+  (void)atexit(sk_telem_atexit);
 }
 
 static void sk_telem_register_dtor(sk_telem_tls_t* tls) {
@@ -334,20 +352,24 @@ static uint64_t sk_telem_now_ns(void) {
 #endif
 }
 
-static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
-                                size_t len) {
+#ifdef SKIP64
+static void sk_telem_write_sink_ex(int64_t sink, int64_t fd, const char* data,
+                                   size_t len, int trylock) {
   if (len == 0) return;
   if (sink == SK_TELEM_SINK_NULL || sink == SK_TELEM_SINK_BUFFER) {
     return;
   }
-#ifdef SKIP64
   int target_fd = 2;
   if (sink == SK_TELEM_SINK_FD) {
     if (fd < 0 || fd > (int64_t)INT_MAX) return;
     target_fd = (int)fd;
   }
   sk_telem_ensure_atfork();
-  pthread_mutex_lock(&g_telem_write_mu);
+  if (trylock) {
+    if (pthread_mutex_trylock(&g_telem_write_mu) != 0) return;
+  } else {
+    pthread_mutex_lock(&g_telem_write_mu);
+  }
   size_t off = 0;
   while (off < len) {
     ssize_t w = write(target_fd, data + off, len - off);
@@ -359,7 +381,14 @@ static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
     off += (size_t)w;
   }
   pthread_mutex_unlock(&g_telem_write_mu);
+}
 #else
+static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
+                                size_t len) {
+  if (len == 0) return;
+  if (sink == SK_TELEM_SINK_NULL || sink == SK_TELEM_SINK_BUFFER) {
+    return;
+  }
   (void)fd;
   if (sink == SK_TELEM_SINK_STDERR || sink == SK_TELEM_SINK_FD) {
     // Pin during allocation so a moving minor GC cannot relocate C-held
@@ -367,8 +396,8 @@ static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
     char* s = sk_string_create_pinned(data, (uint32_t)len);
     SKIP_print_error_raw(s);
   }
-#endif
 }
+#endif
 
 static void sk_telem_shift_prefix(sk_telem_tls_t* tls, size_t mark) {
   size_t partial = tls->len - mark;

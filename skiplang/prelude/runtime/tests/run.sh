@@ -125,6 +125,15 @@ run_xxh3_native() {
   "$d/xxh3-native"
 }
 
+run_telemetry_native() {
+  local d="$1"
+  clang -std=c2x -O2 -g -Wall -Wextra -Werror -pthread \
+    -I"$runtime_test_sources/.." \
+    -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/telemetry_native.c" -o "$d/telemetry-native"
+  "$d/telemetry-native"
+}
+
 run_blake3_native() {
   local d="$1"
   clang -std=c2x -O2 -g -Wall -Wextra -Werror \
@@ -832,6 +841,7 @@ add_task "string_hash (-O0)" run_string_hash_native -O0
 add_task "string_hash (-O2)" run_string_hash_native -O2
 add_task "xxhash64_native" run_xxhash64_native
 add_task "xxh3_native" run_xxh3_native
+add_task "telemetry_native" run_telemetry_native
 add_task "blake3_native" run_blake3_native
 add_task "gensym_native" run_gensym_native
 add_task "tagged_int_native" run_tagged_int_native
