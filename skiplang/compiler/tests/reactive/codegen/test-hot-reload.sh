@@ -112,6 +112,7 @@ fun makeShape(k: String): Shape {
   if (k == "k7") Circle() else Square()
 }
 
+@pure
 @no_alloc
 @cpp_extern("SKIP_isEq")
 native fun testNativeEq<T: frozen>(T, T): Int;
