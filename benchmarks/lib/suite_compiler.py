@@ -547,6 +547,9 @@ def _run_vtable_ir(
         "noreturn_defined_fns": MetricResult.single(
             ir_stats["noreturn_define_count"], "fns", "lower", 0.5
         ),
+        "closure_defined_fns": MetricResult.single(
+            ir_stats["closure_define_count"], "fns", "lower", 0.5
+        ),
         "invariant_violation_fns": MetricResult.single(
             sym_counts["invariant_violation"]["total"], "fns", "lower", 0.5
         ),
@@ -587,10 +590,11 @@ register(
             "skiplang/compiler/src/backend/Emit.sk",
             "skiplang/compiler/src/frontend/skipNaming.sk",
             "skiplang/compiler/src/frontend/skipTyping.sk",
+            "skiplang/compiler/src/frontend/skipMakeOuterIst.sk",
             "skiplang/prelude/src/core/*",
             "skiplang/prelude/src/core/language/Iterator.sk",
         ],
-        prs=[1730, 2010, 2040, 2048, 2060, 2101],
+        prs=[181, 1730, 2010, 2040, 2048, 2060, 2101],
         metrics_desc=[
             "emit_wall_s",
             "ir_mb",
@@ -599,6 +603,7 @@ register(
             "defined_fns",
             "generic_defined_fns",
             "noreturn_defined_fns",
+            "closure_defined_fns",
             "invariant_violation_fns",
             "skip_exit_fns",
             "throw_key_not_found_fns",
@@ -830,7 +835,12 @@ register(
             "skiplang/prelude/preamble/preamble32.ll",
         ],
         prs=[1731, 1912, 1918, 2039],
-        metrics_desc=["dev_wall_s", "dev_wasm_kb", "rel_wall_s", "rel_wasm_kb"],
+        metrics_desc=[
+            "dev_wall_s",
+            "dev_wasm_kb",
+            "rel_wall_s",
+            "rel_wasm_kb",
+        ],
         prepare_fn=_prep_wasm_lto,
         run_once_fn=_run_wasm_lto,
         tags=["compiler", "wasm", "size"],
@@ -1199,6 +1209,9 @@ def _run_package_ir_and_size(
             out[f"{key}_noreturn_fns"] = MetricResult.single(
                 ir["noreturn_define_count"], "fns", "lower", 0.5
             )
+            out[f"{key}_closure_fns"] = MetricResult.single(
+                ir["closure_define_count"], "fns", "lower", 0.5
+            )
             out[f"{key}_ir_kb"] = MetricResult.single(
                 ir["ir_bytes"] / 1024.0, "KB", "lower", 1.0
             )
@@ -1244,16 +1257,19 @@ register(
             "sql/src/*",
             "skipruntime-ts/skiplang/ffi/src/*",
         ],
-        prs=[2010],
+        prs=[181, 2010],
         metrics_desc=[
             "skargo_dev_defined_fns",
+            "skargo_dev_closure_fns",
             "skargo_rel_defined_fns",
+            "skargo_rel_closure_fns",
             "skargo_rel_binary_kb",
             "skdb_dev_defined_fns",
             "skdb_rel_binary_kb",
             "skdb_wasm_binary_kb",
             "skipruntime_wasm_binary_kb",
             "skc_rel_defined_fns",
+            "skc_rel_closure_fns",
             "skc_rel_binary_kb",
         ],
         prepare_fn=_prep_package_ir_and_size,
