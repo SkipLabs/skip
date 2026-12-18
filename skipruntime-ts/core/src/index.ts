@@ -1850,6 +1850,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
       }
       this.#refs.assertServiceOpen(this.#serviceId);
       const definition = this.#definition.derive(eraseService(service));
+      this.#refs.registerServiceDefinitionId(definition, this.#serviceId);
       const asyncState = this.#refs.createAsyncWriteState();
       this.#refs.setFork(this.forkName);
       const uuid = crypto.randomUUID();
@@ -1872,8 +1873,10 @@ export class ServiceInstanceImpl implements ServiceInstance {
             );
           }
           await fork.mergeAsync(streamsToClose, false, asyncState);
+          merged = true;
+          this.#definition = definition;
+          this.#refs.bumpReloadGen(this.#serviceId);
         });
-        merged = true;
         // Release handles from superseded attempts; the last handle belongs to
         // the committed service and is owned by SkipRuntime_deleteService.
         while (registeredHandles.length > 1) {
@@ -1881,8 +1884,6 @@ export class ServiceInstanceImpl implements ServiceInstance {
         }
         this.#refs.setGCConfigProvider(this.forkName, provider);
         this.closeResourceStreams(streamsToClose);
-        this.#definition = definition;
-        this.#refs.bumpReloadGen(this.#serviceId);
       } catch (ex: unknown) {
         if (!merged) {
           try {
@@ -2084,8 +2085,9 @@ export class ToBinding {
   readonly #stack: Stack;
   #skjson?: JsonConverter;
   #forkName: Nullable<string>;
-  #initializing: boolean;
+  readonly #initializingHandles: Set<Handle<ServiceDefinition>>;
   readonly #openServices: Set<string>;
+  readonly #serviceDefinitionIds: WeakMap<ServiceDefinition, string>;
   #activeServiceId: Nullable<string>;
   readonly handles: Handles;
   changes: Nullable<Handle<ChangeManager>>;
@@ -2103,12 +2105,20 @@ export class ToBinding {
     this.handles = new Handles();
     this.#forkName = null;
     this.changes = null;
-    this.#initializing = false;
+    this.#initializingHandles = new Set();
     this.#gcConfigProviders = new Map();
     this.#reloadLocks = new Map();
     this.#reloadGens = new Map();
     this.#openServices = new Set();
+    this.#serviceDefinitionIds = new WeakMap();
     this.#activeServiceId = null;
+  }
+
+  registerServiceDefinitionId(
+    definition: ServiceDefinition,
+    serviceId: string,
+  ): void {
+    this.#serviceDefinitionIds.set(definition, serviceId);
   }
 
   getReloadGen(serviceId: Nullable<string>): number {
@@ -2668,7 +2678,14 @@ export class ToBinding {
   ): Handle<Promise<void>> {
     const skjson = this.getJsonConverter();
     const service = this.handles.get(skservice);
-    const writer = new CollectionWriter(writerId, this, this.#forkName);
+    const serviceId =
+      this.#serviceDefinitionIds.get(service) ?? this.#activeServiceId;
+    const writer = new CollectionWriter(
+      writerId,
+      this,
+      this.#forkName,
+      serviceId,
+    );
     const params = skjson.importJSON(skparams, true) as Json;
     return this.handles.register(
       service.subscribe(external, writer, instance, resource, params),
@@ -2694,7 +2711,9 @@ export class ToBinding {
   }
 
   SkipRuntime_deleteService(service: Handle<ServiceDefinition>): void {
-    if (!this.#initializing) this.handles.deleteHandle(service);
+    if (!this.#initializingHandles.has(service)) {
+      this.handles.deleteHandle(service);
+    }
   }
 
   // Change manager
@@ -2849,12 +2868,13 @@ export class ToBinding {
     const asyncState = this.createAsyncWriteState();
     this.fork(uuid);
     const definition = new ServiceDefinition(service, new Map(), loadedData);
+    this.registerServiceDefinitionId(definition, serviceId);
     const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     this.setGCConfigProvider(uuid, provider);
     const registeredHandles: Handle<ServiceDefinition>[] = [];
+    let merged = false;
     this.markServiceOpen(serviceId);
     try {
-      this.#initializing = true;
       this.setFork(uuid);
       /* Create the Skip-side service object inside each runWithGC attempt so
          no unrooted raw Skip pointer is ever retained across await boundaries.
@@ -2862,6 +2882,7 @@ export class ToBinding {
       await this.runAsync(
         () => {
           const skservicehHdl = this.handles.register(definition);
+          this.#initializingHandles.add(skservicehHdl);
           registeredHandles.push(skservicehHdl);
           const skservice =
             this.binding.SkipRuntime_createService(skservicehHdl);
@@ -2871,11 +2892,14 @@ export class ToBinding {
         asyncState,
       );
       while (registeredHandles.length > 1) {
-        this.handles.deleteHandle(registeredHandles.shift()!);
+        const h = registeredHandles.shift()!;
+        this.#initializingHandles.delete(h);
+        this.handles.deleteHandle(h);
       }
       this.assertServiceOpen(serviceId);
       this.setFork(uuid);
       await this.mergeAsync([], false, serviceId, asyncState);
+      merged = true;
       this.setGCConfigProvider(null, provider);
       return new ServiceInstanceImpl(
         this,
@@ -2897,19 +2921,23 @@ export class ToBinding {
       } catch (_: unknown) {
         // Ignore cleanup failure so the original exception propagates.
       }
-      this.setFork(uuid);
-      try {
-        this.abortFork();
-      } catch (_: unknown) {
-        // Ignore cleanup failure so the original exception propagates.
-      }
-      for (const h of registeredHandles) {
-        this.handles.deleteHandle(h);
+      if (!merged) {
+        this.setFork(uuid);
+        try {
+          this.abortFork();
+        } catch (_: unknown) {
+          // Ignore cleanup failure so the original exception propagates.
+        }
+        for (const h of registeredHandles) {
+          this.handles.deleteHandle(h);
+        }
       }
       throw ex;
     } finally {
+      for (const h of registeredHandles) {
+        this.#initializingHandles.delete(h);
+      }
       this.deleteGCConfigProvider(uuid);
-      this.#initializing = false;
     }
   }
 
@@ -2970,14 +2998,14 @@ export class ToBinding {
     }
   }
 
-  mergeAsync(
+  async mergeAsync(
     ignore: string[] = [],
     allowSync = true,
     serviceId: Nullable<string> = null,
     asyncState: AsyncWriteState = this.createAsyncWriteState(),
     expectedReloadGen?: number,
   ): Promise<void> {
-    return this.runAsync(
+    await this.runAsyncResult<unknown[]>(
       () => {
         if (
           expectedReloadGen !== undefined &&
