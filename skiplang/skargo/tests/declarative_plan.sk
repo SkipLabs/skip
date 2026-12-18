@@ -1029,4 +1029,70 @@ main = "LibAndBin.main"
   }
 }
 
+@test
+fun test_check_skips_redundant_cdylib_build_script(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_check_dual_bs_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+  log_file = Path.join(tmp, "bs_runs.log");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "dualcheck"
+version = "0.1.0"
+build = "build.sk"
+
+[lib]
+type = ["sklib", "cdylib"]
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "build.sk"),
+    `fun main(): void {
+  log = ${JSON.String(
+      log_file,
+    ).encode()};
+  prev = if (FileSystem.exists(log)) FileSystem.readTextFile(log) else "";
+  FileSystem.writeTextFile(log, prev + "run\\n")
+}
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module DualCheck;\nfun answer(): Int { 42 }\nmodule end;\n",
+  );
+
+  try {
+    p_check = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_check.success(),
+      `skargo check failed:\n${p_check.stdout}\n${p_check.stderr}`,
+    );
+    T.expectTrue(
+      FileSystem.exists(log_file),
+      "expected build.sk to run once during skargo check",
+    );
+    runs = FileSystem.readTextFile(log_file)
+      .split("\n")
+      .filter(s -> !s.isEmpty())
+      .collect(Array);
+    T.expectEq(runs.size(), 1)
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
