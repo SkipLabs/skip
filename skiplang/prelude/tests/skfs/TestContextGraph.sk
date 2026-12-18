@@ -5125,4 +5125,325 @@ fun testOverlayContextAdvanceBaseReseedsOnStatefulOnUpdateDir(): void {
   T.expectEq(stateDir.unsafeGet(merged, SKStore.IID(0)).value, 17)
 }
 
+@test
+fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  prefix = `cg_close_seq_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/cg_close_seq/in/");
+  outDir = SKStore.DirName::create("/cg_close_seq/out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  cleanup = () -> {
+    SKStore.removeNamedContext(prefix + "A");
+    SKStore.removeSystemContext(prefix)
+  };
+
+  try {
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "A",
+      build => (g, _) ~> {
+        src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+        _ = g.map(
+          src,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+        )
+      },
+    };
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "A",
+      build => (g, _) ~> {
+        src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+        _ = g.map(
+          src,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 7)),
+        )
+      },
+    };
+
+    // Run g1 (factor 3): populates g1.reconciledInSession for A.
+    _ = g1.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g1.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+    );
+    seqBeforeClose = SKStore.withSystemContext(prefix, opt ->
+      opt
+        .flatMap(sys ->
+          sys
+            .unsafeMaybeGetEagerDir(SKStore.DirName::create("/sys/seq/"))
+            .flatMap(d -> d.getArrayRaw(SKStore.UnitID::singleton).maybeGet(0))
+            .map(f -> SKStore.IntFile::type(f).value)
+        )
+        .default(0)
+    );
+    T.expectTrue(seqBeforeClose > 1);
+
+    // g2.close() tears down prefix, then g2 rebuilds A with factor 7.
+    g2.close();
+    _ = g2.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g2.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      70,
+    );
+    seqAfterReopen = SKStore.withSystemContext(prefix, opt ->
+      opt
+        .flatMap(sys ->
+          sys
+            .unsafeMaybeGetEagerDir(SKStore.DirName::create("/sys/seq/"))
+            .flatMap(d -> d.getArrayRaw(SKStore.UnitID::singleton).maybeGet(0))
+            .map(f -> SKStore.IntFile::type(f).value)
+        )
+        .default(0)
+    );
+    T.expectTrue(
+      seqAfterReopen > seqBeforeClose,
+      `seqDir must remain strictly monotonic across close(): before=${seqBeforeClose}, after=${seqAfterReopen}`,
+    );
+
+    // Re-running g1 must NOT falsely cut off using stale reconciledInSession;
+    // it must reconcile back to factor 3!
+    _ = g1.run{
+      inputs => Map[
+        "A" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10)),
+      ],
+    };
+    T.expectEq(
+      g1.read("A", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+      "g1 must reconcile after g2.close()+run() instead of matching a reset commitId",
+    );
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphCloneAutoRebasePreservesLocalInputs(): void {
+  inDir = SKStore.DirName::create("/cg_clone_rebase_in/");
+  outDir = SKStore.DirName::create("/cg_clone_rebase_out/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  g = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  g.addStageFun{
+    id => "host",
+    build => (gc, _) ~> {
+      src = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+      _ = gc.map(
+        src,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+      )
+    },
+  };
+  g.addClonedStage{
+    id => "wasm",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "host",
+      rebaseAfterCommonEdits => 2,
+    },
+  };
+
+  // Initial run: host has IID(1)=10, IID(3)=99; wasm adds local IID(2)=32 and deletes IID(3).
+  r1 = g.run{
+    inputs => Map[
+      "host" => tx ~> {
+        tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(10));
+        tx.set(inHdl, SKStore.IID(3), SKStore.IntFile(99))
+      },
+      "wasm" => tx ~> {
+        tx.set(inHdl, SKStore.IID(2), SKStore.IntFile(32));
+        tx.remove(inHdl, SKStore.IID(3))
+      },
+    ],
+  };
+  T.expectTrue(r1.stage("wasm").cloned);
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    20,
+  );
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(2)).value),
+    64,
+  );
+  T.expectTrue(
+    g.read("wasm", ctx -> outHdl.unsafeMaybeGet(ctx, SKStore.IID(3)).isNone()),
+  );
+
+  // Edit host twice to exceed rebaseAfterCommonEdits=2.
+  _ = g.run{
+    targets => Some(Array["host"]),
+    inputs => Map[
+      "host" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(11)),
+    ],
+  };
+  _ = g.run{
+    targets => Some(Array["host"]),
+    inputs => Map[
+      "host" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(12)),
+    ],
+  };
+
+  // Auto-rebase wasm with NO input writer: shared IID(1) updates from host,
+  // while wasm's local IID(2)=32 and local deletion of IID(3) are preserved.
+  rRebase = g.run{targets => Some(Array["wasm"])};
+  T.expectTrue(rRebase.stage("wasm").rebased);
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    24,
+    "rebased clone must pick up updated shared input from sourceStage",
+  );
+  T.expectEq(
+    g.read("wasm", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(2)).value),
+    64,
+    "rebased clone must preserve prior local input values",
+  );
+  T.expectTrue(
+    g.read("wasm", ctx -> outHdl.unsafeMaybeGet(ctx, SKStore.IID(3)).isNone()),
+    "rebased clone must preserve prior local input deletions",
+  )
+}
+
+@test
+fun testContextGraphReadManyPinnedMultiStage(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  inA = SKStore.DirName::create("/cg_rm_a/");
+  inB = SKStore.DirName::create("/cg_rm_b/");
+  hdlA = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inA);
+  hdlB = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inB);
+
+  for (isPersist in Array[false, true]) {
+    prefix = `cg_rm_${Time.time_ns()}:`;
+    g = SKStore.ContextGraph::create{
+      durability => if (isPersist) SKStore.Persistent() else SKStore.InMemory(),
+      slotPrefix => prefix,
+    };
+    try {
+      g.addStageFun{
+        id => "A",
+        build => (gc, _) ~> {
+          _ = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inA)
+        },
+      };
+      g.addStageFun{
+        id => "B",
+        build => (gc, _) ~> {
+          _ = gc.input(SKStore.IID::keyType, SKStore.IntFile::type, inB)
+        },
+      };
+      // Reading before run fails.
+      T.expectThrow(() -> _ = g.readMany(Array["A", "B"], _ -> 0));
+      // Unknown stage fails.
+      T.expectThrow(() -> _ = g.readMany(Array["NOPE"], _ -> 0));
+
+      _ = g.run{
+        inputs => Map[
+          "A" => tx ~> tx.set(hdlA, SKStore.IID(1), SKStore.IntFile(11)),
+          "B" => tx ~> tx.set(hdlB, SKStore.IID(1), SKStore.IntFile(29)),
+        ],
+      };
+      sum = g.readMany(Array["A", "B"], snaps ->
+        hdlA.unsafeGet(snaps["A"], SKStore.IID(1)).value +
+          hdlB.unsafeGet(snaps["B"], SKStore.IID(1)).value
+      );
+      T.expectEq(sum, 40);
+      g.close()
+    } catch {
+    | exn ->
+      g.close();
+      throw exn
+    }
+  }
+}
+
+private class WrapTestBoom(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@test
+fun testContextGraphWrapUpdateInterceptsLiveContextErrors(): void {
+  inDir = SKStore.DirName::create("/cg_wrap_in/");
+  outDir = SKStore.DirName::create("/cg_wrap_out/");
+  inHdl = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    inDir,
+  );
+  g = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+  g.addStageFun{
+    id => "fe",
+    build => (gc, _) ~> {
+      src = gc.input(SKStore.SID::keyType, SKStore.StringFile::type, inDir);
+      _ = gc.map(
+        src,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        outDir,
+        (_, _, k, vs) ~> {
+          if (vs.first.value == "boom") {
+            throw WrapTestBoom(`raw:${k.value}`)
+          }
+        },
+      )
+    },
+    wrapUpdate => Some((ctx, f) ~> {
+      try {
+        f()
+      } catch {
+      | WrapTestBoom(msg) ->
+        snippet = inHdl.unsafeGet(ctx, SKStore.SID("src.sk")).value;
+        throw WrapTestBoom(`rendered:${msg}:${snippet}`)
+      | exn -> throw exn
+      }
+    }),
+  };
+  caught = try {
+    _ = g.run{
+      inputs => Map[
+        "fe" => tx ~>
+          tx.set(inHdl, SKStore.SID("src.sk"), SKStore.StringFile("boom")),
+      ],
+    };
+    ""
+  } catch {
+  | WrapTestBoom(m) -> m
+  | exn -> throw exn
+  };
+  T.expectEq(caught, "rendered:raw:src.sk:boom")
+}
+
 module end;

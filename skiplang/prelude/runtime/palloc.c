@@ -2455,6 +2455,14 @@ static void sk_disable_aslr(char** argv) {
 }
 #endif  // __APPLE__
 
+void SKIP_ensure_no_aslr(void) {
+#ifdef __APPLE__
+  if (sk_saved_argv != NULL) {
+    sk_disable_aslr(sk_saved_argv);
+  }
+#endif
+}
+
 int sk_is_nofile_mode(void) {
   return (ginfo == NULL || ginfo->fileName == NULL);
 }

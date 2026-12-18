@@ -64,15 +64,50 @@ private fun mapAbiTypeToTs(ty: Skbind.AbiType): String {
   }
 }
 
+private const kReservedTsTypeNames: UnorderedSet<String> = UnorderedSet[
+  "OpaqueHandle",
+  "FromBinding",
+  "ToBinding",
+  "Promise",
+];
+
+private fun validateTsTparams(
+  tparams: Array<String>,
+  what: String,
+): Array<String> {
+  seen = mutable UnorderedSet<String>[];
+  sanitized = mutable Vector<String>[];
+  for (tp in tparams) {
+    if (tp.isEmpty()) {
+      throw Skbind.AbiParseError(`Empty type parameter name in ${what}`)
+    };
+    ident = Skbind.sanitizeIdent(tp);
+    if (kReservedTsTypeNames.contains(ident)) {
+      throw Skbind.AbiParseError(
+        `Type parameter '${tp}' in ${what} collides with reserved TypeScript name '${ident}'`,
+      )
+    };
+    if (seen.contains(ident)) {
+      throw Skbind.AbiParseError(
+        `Duplicate sanitized type parameter '${ident}' in ${what}`,
+      )
+    };
+    seen.insert(ident);
+    sanitized.push(ident)
+  };
+  sanitized.toArray()
+}
+
 private fun paramName(p: Skbind.AbiParam, index: Int): String {
   if (p.name.isEmpty()) `arg${index}` else Skbind.sanitizeIdent(p.name)
 }
 
 private fun renderTsMethodSig(f: Skbind.AbiFunction, isExport: Bool): String {
-  tparams = if (f.tparams.isEmpty()) {
+  sanitizedTparams = validateTsTparams(f.tparams, `function '${f.symbol}'`);
+  tparams = if (sanitizedTparams.isEmpty()) {
     ""
   } else {
-    `<${f.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+    `<${sanitizedTparams.join(", ")}>`
   };
   params = f.params
     .mapWithIndex((i, p) -> `${paramName(p, i)}: ${mapAbiTypeToTs(p.type)}`)
@@ -92,15 +127,30 @@ private fun renderTsTypeDef(
   t: Skbind.AbiTypeDef,
 ): String {
   tsName = Skbind.sanitizeIdent(t.name);
-  tparams = if (t.tparams.isEmpty()) {
+  if (kReservedTsTypeNames.contains(tsName)) {
+    throw Skbind.AbiParseError(
+      `Type '${
+        t.name
+      }' collides with reserved generated TypeScript name '${tsName}'`,
+    )
+  };
+  sanitizedTparams = validateTsTparams(t.tparams, `type '${t.name}'`);
+  tparams = if (sanitizedTparams.isEmpty()) {
     ""
   } else {
-    `<${t.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+    `<${sanitizedTparams.join(", ")}>`
   };
   if (t.kind == "base" && !t.variants.isEmpty()) {
     union = t.variants
       .map(v -> {
         vIdent = Skbind.sanitizeIdent(v);
+        if (kReservedTsTypeNames.contains(vIdent)) {
+          throw Skbind.AbiParseError(
+            `Variant '${v}' of type '${
+              t.name
+            }' collides with reserved generated TypeScript name '${vIdent}'`,
+          )
+        };
         typesDir.maybeGet(context, SKStore.SID(v)) match {
         | Some(vDef) if (!vDef.tparams.isEmpty()) ->
           if (vDef.tparams.size() == t.tparams.size()) {
@@ -532,6 +582,14 @@ private fun asyncWorkerFieldType(ty: Skbind.AbiType, ctxLabel: String): String {
   }
 }
 
+private fun cppFfiIdent(symbol: String): String {
+  `sk_ffi_${Skbind.sanitizeIdent(symbol)}`
+}
+
+private fun cppAsmLabel(symbol: String): String {
+  `SK_ASM_LABEL("${Skbind.escapeCppStringLiteral(symbol)}")`
+}
+
 private fun renderNapiDecl(f: Skbind.AbiFunction): String {
   ret = mapAbiTypeToC(f.returnType, f.symbol);
   params = f.params
@@ -539,7 +597,7 @@ private fun renderNapiDecl(f: Skbind.AbiFunction): String {
       `${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i}_${paramName(p, i)}`
     )
     .join(", ");
-  `  ${ret} ${f.symbol}(${params});`
+  `  ${ret} ${cppFfiIdent(f.symbol)}(${params}) ${cppAsmLabel(f.symbol)};`
 }
 
 private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
@@ -593,7 +651,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
       `  ${workerCls}(Napi::Env env, Napi::Promise::Deferred deferred${ctorSep})`,
     );
     lines.push(
-      `      : Napi::AsyncWorker(env), deferred_(deferred)${initSep} {}`,
+      `      : Napi::AsyncWorker(env), deferred_(deferred), binding_state_(CaptureToBindingState(env))${initSep} {}`,
     );
     lines.push("  void Execute() override {");
     lines.push("    std::string err_msg;");
@@ -602,6 +660,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     lines.push(
       "      std::lock_guard<std::recursive_mutex> lock(kSkipRuntimeMutex);",
     );
+    lines.push("      ScopedToBindingState sk_binding_scope(binding_state_);");
     lines.push("      ObstackGuard obstack;");
     lines.push("      try {");
     execArgs = mutable Vector<String>[];
@@ -620,7 +679,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
         execArgs.push(`arg_${i}_`)
       }
     };
-    callExpr = `${f.symbol}(${execArgs.toArray().join(", ")})`;
+    callExpr = `${cppFfiIdent(f.symbol)}(${execArgs.toArray().join(", ")})`;
     if (cRet == "void") {
       lines.push(`        ${callExpr};`)
     } else if (isStringType(f.returnType)) {
@@ -667,6 +726,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     lines.push("  }");
     lines.push(" private:");
     lines.push("  Napi::Promise::Deferred deferred_;");
+    lines.push("  std::shared_ptr<void> binding_state_;");
     if (cRet != "void") {
       lines.push(`  ${retFieldTy} result_{};`)
     };
@@ -729,38 +789,71 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     lines.push(
       "  std::lock_guard<std::recursive_mutex> sk_lock(kSkipRuntimeMutex);",
     );
-    if (!isOpaqueHandleType(f.returnType)) {
-      lines.push("  ObstackGuard sk_obstack;")
-    };
-    argVars = mutable Vector<String>[];
-    for (i => p in f.params) {
-      argVars.push(`sk_arg_${i}`);
+    lines.push(
+      "  ScopedToBindingState sk_binding_scope(CaptureToBindingState(env));",
+    );
+    if (isOpaqueHandleType(f.returnType)) {
+      lines.push("  void* sk_persisted = nullptr;");
+      lines.push("  {");
+      lines.push("    ObstackGuard sk_obstack;");
+      argVars = mutable Vector<String>[];
+      for (i => p in f.params) {
+        argVars.push(`sk_arg_${i}`);
+        lines.push(
+          `    ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+            `info[${i}]`,
+            i,
+            p.type,
+            f.symbol,
+          )};`,
+        )
+      };
+      callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
+      lines.push("    void* sk_res = nullptr;");
       lines.push(
-        `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
-          `info[${i}]`,
-          i,
-          p.type,
-          f.symbol,
-        )};`,
-      )
-    };
-    callExpr = `${f.symbol}(${argVars.toArray().join(", ")})`;
-    if (cRet == "void") {
-      lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+        `    skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; if (sk_res != nullptr) { sk_persisted = PersistOpaqueHandle(sk_res); } });`,
       );
-      lines.push("  return env.Undefined();")
-    } else {
-      lines.push(`  ${cRet} sk_res = {};`);
-      lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
-      );
+      lines.push("  }");
       lines.push("  if (env.IsExceptionPending()) {");
+      lines.push("    if (sk_persisted != nullptr) {");
+      lines.push("      GlobalLockGuard glock;");
+      lines.push("      sk_free_root(sk_persisted);");
+      lines.push("    }");
       lines.push("    return env.Undefined();");
       lines.push("  }");
-      lines.push(
-        `  return ${cToJsVal("env", "sk_res", f.returnType, f.symbol)};`,
-      )
+      lines.push("  return WrapPersistedExternal(env, sk_persisted);")
+    } else {
+      lines.push("  ObstackGuard sk_obstack;");
+      argVars = mutable Vector<String>[];
+      for (i => p in f.params) {
+        argVars.push(`sk_arg_${i}`);
+        lines.push(
+          `  ${mapAbiTypeToC(p.type, f.symbol)} sk_arg_${i} = ${jsToCArg(
+            `info[${i}]`,
+            i,
+            p.type,
+            f.symbol,
+          )};`,
+        )
+      };
+      callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
+      if (cRet == "void") {
+        lines.push(
+          `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+        );
+        lines.push("  return env.Undefined();")
+      } else {
+        lines.push(`  ${cRet} sk_res = {};`);
+        lines.push(
+          `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
+        );
+        lines.push("  if (env.IsExceptionPending()) {");
+        lines.push("    return env.Undefined();");
+        lines.push("  }");
+        lines.push(
+          `  return ${cToJsVal("env", "sk_res", f.returnType, f.symbol)};`,
+        )
+      }
     };
     lines.push("}")
   };
@@ -804,7 +897,9 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
         )
       }
     };
-    lines.push(`void ${f.symbol}(${params}) {`);
+    ffiIdent = cppFfiIdent(f.symbol);
+    lines.push(`void ${ffiIdent}(${params}) ${cppAsmLabel(f.symbol)};`);
+    lines.push(`void ${ffiIdent}(${params}) {`);
     lines.push("  try {");
     lines.push("    auto sk_state = GetAsyncToBindingState();");
     lines.push("    if (!sk_state) { return; }");
@@ -867,7 +962,9 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push("}")
   } else {
     jsProp = Skbind.escapeCppStringLiteral(Skbind.sanitizeIdent(f.symbol));
-    lines.push(`${cRet} ${f.symbol}(${params}) {`);
+    ffiIdent = cppFfiIdent(f.symbol);
+    lines.push(`${cRet} ${ffiIdent}(${params}) ${cppAsmLabel(f.symbol)};`);
+    lines.push(`${cRet} ${ffiIdent}(${params}) {`);
     lines.push("  auto sk_state = GetSyncToBindingState();");
     lines.push(
       "  if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
@@ -1384,19 +1481,43 @@ fun graph(
         "",
         "#include <cmath>",
         "#include <cstdint>",
+        "#include <memory>",
         "#include <mutex>",
         "#include <optional>",
         "#include <string>",
         "#include <utility>",
         "#include \"common.h\"",
         "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define SK_ASM_STR2(x) #x",
+        "#define SK_ASM_STR(x) SK_ASM_STR2(x)",
+        "#define SK_ASM_LABEL(name) __asm__(SK_ASM_STR(__USER_LABEL_PREFIX__) name)",
+        "#else",
+        "#define SK_ASM_LABEL(name)",
+        "#endif",
+        "",
         "namespace skipruntime::generated {",
+        "",
+        "std::shared_ptr<void> CaptureToBindingState(Napi::Env env);",
+        "",
+        "struct ScopedToBindingState {",
+        "  explicit ScopedToBindingState(std::shared_ptr<void> state);",
+        "  ~ScopedToBindingState();",
+        "  ScopedToBindingState(const ScopedToBindingState&) = delete;",
+        "  ScopedToBindingState& operator=(const ScopedToBindingState&) = delete;",
+        " private:",
+        "  std::shared_ptr<void> prev_;",
+        "};",
         "",
         "extern \"C\" {",
         "  char* sk_string_create(const char* buffer, uint32_t size);",
         "  uint32_t SKIP_String_byteSize(char* str);",
         "  SKObstack SKIP_new_Obstack();",
         "  void SKIP_destroy_Obstack(SKObstack obstack);",
+        "  void* SKIP_intern_shared(void* obj);",
+        "  void sk_free_root(void* obj);",
+        "  void sk_global_lock();",
+        "  void sk_global_unlock();",
       ];
       for (d in readCollected(ctx, napiToJsDeclAll)) {
         lines.push(d)
@@ -1414,6 +1535,50 @@ fun graph(
       lines.push("  ObstackGuard(const ObstackGuard&) = delete;");
       lines.push("  ObstackGuard& operator=(const ObstackGuard&) = delete;");
       lines.push("};");
+      lines.push("");
+      lines.push("struct [[maybe_unused]] GlobalLockGuard {");
+      lines.push("  GlobalLockGuard() { sk_global_lock(); }");
+      lines.push("  ~GlobalLockGuard() { sk_global_unlock(); }");
+      lines.push("  GlobalLockGuard(const GlobalLockGuard&) = delete;");
+      lines.push(
+        "  GlobalLockGuard& operator=(const GlobalLockGuard&) = delete;",
+      );
+      lines.push("};");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline void* PersistOpaqueHandle(void* ptr) {",
+      );
+      lines.push("  if (ptr == nullptr) { return nullptr; }");
+      lines.push("  GlobalLockGuard glock;");
+      lines.push("  return SKIP_intern_shared(ptr);");
+      lines.push("}");
+      lines.push("");
+      lines.push(
+        "[[maybe_unused]] inline Napi::Value WrapPersistedExternal(Napi::Env env, void* persisted) {",
+      );
+      lines.push("  if (persisted == nullptr) { return env.Null(); }");
+      lines.push("  struct RootGuard {");
+      lines.push("    void* ptr;");
+      lines.push("    ~RootGuard() {");
+      lines.push("      if (ptr != nullptr) {");
+      lines.push("        GlobalLockGuard glock;");
+      lines.push("        sk_free_root(ptr);");
+      lines.push("      }");
+      lines.push("    }");
+      lines.push("  } guard{persisted};");
+      lines.push("  auto ext = Napi::External<void>::New(");
+      lines.push("      env, persisted, [](Napi::Env, void* p) {");
+      lines.push("        if (p != nullptr) {");
+      lines.push(
+        "          std::lock_guard<std::recursive_mutex> lock(kSkipRuntimeMutex);",
+      );
+      lines.push("          GlobalLockGuard glock;");
+      lines.push("          sk_free_root(p);");
+      lines.push("        }");
+      lines.push("      });");
+      lines.push("  guard.ptr = nullptr;");
+      lines.push("  return ext;");
+      lines.push("}");
       lines.push("");
       lines.push(
         "[[maybe_unused]] inline Napi::Value FromSKString(Napi::Env env, char* s) {",
@@ -1612,8 +1777,17 @@ fun graph(
         "#include <mutex>",
         "#include <optional>",
         "#include <string>",
+        "#include <unordered_map>",
         "#include <vector>",
         "#include \"common.h\"",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define SK_ASM_STR2(x) #x",
+        "#define SK_ASM_STR(x) SK_ASM_STR2(x)",
+        "#define SK_ASM_LABEL(name) __asm__(SK_ASM_STR(__USER_LABEL_PREFIX__) name)",
+        "#else",
+        "#define SK_ASM_LABEL(name)",
+        "#endif",
         "",
         "namespace skipruntime::generated {",
         "",
@@ -1651,31 +1825,28 @@ fun graph(
       lines.push("  ~GeneratedToBindingState() = default;");
       lines.push("};");
       lines.push("");
-      lines.push("struct InstanceHolder {");
-      lines.push("  std::shared_ptr<GeneratedToBindingState> state;");
-      lines.push("  ~InstanceHolder();");
-      lines.push("};");
-      lines.push("");
       lines.push(
         "thread_local std::shared_ptr<GeneratedToBindingState> tCurrentToBindingState;",
       );
-      lines.push("std::mutex kAsyncStateMutex;");
+      lines.push("std::mutex kEnvStatesMutex;");
       lines.push(
-        "std::weak_ptr<GeneratedToBindingState> kAsyncToBindingState;",
+        "std::unordered_map<napi_env, std::shared_ptr<GeneratedToBindingState>> kEnvToBindingStates;",
       );
       lines.push("");
-      lines.push("InstanceHolder::~InstanceHolder() {");
+      lines.push("void OnEnvCleanup(void* arg) {");
+      lines.push("  napi_env raw_env = static_cast<napi_env>(arg);");
+      lines.push("  std::shared_ptr<GeneratedToBindingState> state;");
+      lines.push("  {");
+      lines.push("    std::lock_guard<std::mutex> lock(kEnvStatesMutex);");
+      lines.push("    auto it = kEnvToBindingStates.find(raw_env);");
+      lines.push("    if (it != kEnvToBindingStates.end()) {");
+      lines.push("      state = std::move(it->second);");
+      lines.push("      kEnvToBindingStates.erase(it);");
+      lines.push("    }");
+      lines.push("  }");
       lines.push("  if (state) {");
       lines.push("    if (tCurrentToBindingState.get() == state.get()) {");
       lines.push("      tCurrentToBindingState.reset();");
-      lines.push("    }");
-      lines.push("    {");
-      lines.push("      std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
-      lines.push(
-        "      if (kAsyncToBindingState.lock().get() == state.get()) {",
-      );
-      lines.push("        kAsyncToBindingState.reset();");
-      lines.push("      }");
       lines.push("    }");
       lines.push("    try {");
       lines.push("      state->ShutdownOnJsThread(true);");
@@ -1692,11 +1863,7 @@ fun graph(
       lines.push(
         "[[maybe_unused]] inline std::shared_ptr<GeneratedToBindingState> GetAsyncToBindingState() {",
       );
-      lines.push("  if (tCurrentToBindingState) {");
-      lines.push("    return tCurrentToBindingState;");
-      lines.push("  }");
-      lines.push("  std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
-      lines.push("  return kAsyncToBindingState.lock();");
+      lines.push("  return tCurrentToBindingState;");
       lines.push("}");
       lines.push("");
       lines.push(
@@ -1780,6 +1947,49 @@ fun graph(
       lines.push("}  // namespace");
       lines.push("");
       lines.push(
+        "std::shared_ptr<void> CaptureToBindingState(Napi::Env env) {",
+      );
+      lines.push("  std::lock_guard<std::mutex> lock(kEnvStatesMutex);");
+      lines.push(
+        "  auto it = kEnvToBindingStates.find(static_cast<napi_env>(env));",
+      );
+      lines.push("  if (it == kEnvToBindingStates.end()) { return {}; }");
+      lines.push("  return std::static_pointer_cast<void>(it->second);");
+      lines.push("}");
+      lines.push("");
+      lines.push("struct ScopedToBindingState {");
+      lines.push(
+        "  explicit ScopedToBindingState(std::shared_ptr<void> state);",
+      );
+      lines.push("  ~ScopedToBindingState();");
+      lines.push(
+        "  ScopedToBindingState(const ScopedToBindingState&) = delete;",
+      );
+      lines.push(
+        "  ScopedToBindingState& operator=(const ScopedToBindingState&) = delete;",
+      );
+      lines.push(" private:");
+      lines.push("  std::shared_ptr<void> prev_;");
+      lines.push("};");
+      lines.push("");
+      lines.push(
+        "ScopedToBindingState::ScopedToBindingState(std::shared_ptr<void> state)",
+      );
+      lines.push(
+        "    : prev_(std::static_pointer_cast<void>(tCurrentToBindingState)) {",
+      );
+      lines.push(
+        "  tCurrentToBindingState = std::static_pointer_cast<GeneratedToBindingState>(std::move(state));",
+      );
+      lines.push("}");
+      lines.push("");
+      lines.push("ScopedToBindingState::~ScopedToBindingState() {");
+      lines.push(
+        "  tCurrentToBindingState = std::static_pointer_cast<GeneratedToBindingState>(std::move(prev_));",
+      );
+      lines.push("}");
+      lines.push("");
+      lines.push(
         "void InitGeneratedToBinding(Napi::Env env, Napi::Object callbacks) {",
       );
       lines.push("  (void)env;");
@@ -1798,25 +2008,39 @@ fun graph(
       for (init in readCollected(ctx, napiFromJsTsfnInitAll)) {
         lines.push(init)
       };
-      lines.push("  if (auto* prev = env.GetInstanceData<InstanceHolder>()) {");
-      lines.push("    if (prev->state) {");
-      lines.push(
-        "      if (tCurrentToBindingState.get() == prev->state.get()) {",
-      );
-      lines.push("        tCurrentToBindingState.reset();");
-      lines.push("      }");
-      lines.push("      prev->state->ShutdownOnJsThread();");
+      lines.push("  napi_env raw_env = static_cast<napi_env>(env);");
+      lines.push("  std::shared_ptr<GeneratedToBindingState> prev;");
+      lines.push("  bool need_hook = false;");
+      lines.push("  {");
+      lines.push("    std::lock_guard<std::mutex> lock(kEnvStatesMutex);");
+      lines.push("    auto it = kEnvToBindingStates.find(raw_env);");
+      lines.push("    if (it != kEnvToBindingStates.end()) {");
+      lines.push("      prev = std::move(it->second);");
+      lines.push("      it->second = state;");
+      lines.push("    } else {");
+      lines.push("      need_hook = true;");
       lines.push("    }");
-      lines.push("    prev->state = state;");
-      lines.push("  } else {");
-      lines.push("    env.SetInstanceData(new InstanceHolder{state});");
+      lines.push("  }");
+      lines.push("  if (need_hook) {");
+      lines.push(
+        "    napi_status st = napi_add_env_cleanup_hook(raw_env, OnEnvCleanup, static_cast<void*>(raw_env));",
+      );
+      lines.push("    if (st != napi_ok) {");
+      lines.push(
+        "      throw Napi::Error::New(env, \"Failed to register N-API env cleanup hook\");",
+      );
+      lines.push("    }");
+      lines.push("    std::lock_guard<std::mutex> lock(kEnvStatesMutex);");
+      lines.push("    kEnvToBindingStates[raw_env] = state;");
       lines.push("  }");
       lines.push("  init_guard.committed = true;");
-      lines.push("  tCurrentToBindingState = state;");
-      lines.push("  {");
-      lines.push("    std::lock_guard<std::mutex> lock(kAsyncStateMutex);");
-      lines.push("    kAsyncToBindingState = state;");
+      lines.push("  if (prev) {");
+      lines.push("    if (tCurrentToBindingState.get() == prev.get()) {");
+      lines.push("      tCurrentToBindingState.reset();");
+      lines.push("    }");
+      lines.push("    prev->ShutdownOnJsThread();");
       lines.push("  }");
+      lines.push("  tCurrentToBindingState = state;");
       lines.push("}");
       lines.push("");
       lines.push("extern \"C\" {");

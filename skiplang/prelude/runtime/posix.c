@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/errno.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -773,4 +774,31 @@ int64_t SKIP_posix_mkstemp(char* template) {
 
   free(copy);
   return rv;
+}
+
+int64_t SKIP_posix_file_lock_acquire(char* path, int64_t blocking) {
+  sk_string_check_c_safe(path);
+  int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return (int64_t)(-errno);
+  }
+  int op = blocking ? LOCK_EX : (LOCK_EX | LOCK_NB);
+  int rv;
+  while ((rv = flock(fd, op)) != 0 && errno == EINTR) {
+  }
+  if (rv != 0) {
+    int err = errno;
+    close(fd);
+    return (int64_t)(-err);
+  }
+  return (int64_t)fd;
+}
+
+void SKIP_posix_file_lock_release(int64_t fd) {
+  if (fd < 0) {
+    return;
+  }
+  while (flock((int)fd, LOCK_UN) != 0 && errno == EINTR) {
+  }
+  close((int)fd);
 }

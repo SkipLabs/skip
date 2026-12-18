@@ -380,6 +380,34 @@ run_libbacktrace_native() {
   "$d/libbacktrace-native"
 }
 
+# Guard against dual-build source drift between runtime/Makefile (CFILES) and
+# prelude/build.sk (srcs).
+makefile_cfiles=$(awk '
+  /^CFILES=/ { in_c=1; next }
+  in_c {
+    line=$0
+    gsub(/\\/, "", line)
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "") { in_c=0; next }
+    print line
+  }
+' "$runtime_test_sources/../Makefile" | LC_ALL=C sort)
+buildsk_cfiles=$(awk '
+  /^[ \t]*srcs = Array\[/ { in_s=1; next }
+  in_s && /\];/ { in_s=0; next }
+  in_s {
+    if (match($0, /"runtime\/[^"]+"/)) {
+      s=substr($0, RSTART+9, RLENGTH-10)
+      print s
+    }
+  }
+' "$runtime_test_sources/../../build.sk" | LC_ALL=C sort)
+if [ "$makefile_cfiles" != "$buildsk_cfiles" ]; then
+  echo "error: runtime/Makefile CFILES diverged from prelude/build.sk srcs" >&2
+  diff -u <(printf '%s\n' "$makefile_cfiles") <(printf '%s\n' "$buildsk_cfiles") >&2 || true
+  exit 1
+fi
+
 # Guard against wasm32 struct-return (`sret`) ABI mismatches on Skip<->C FFI
 # functions (#1389): `skc` lowers multi-field value classes to multi-value LLVM
 # returns, while Clang on wasm32 lowers C struct returns to an `sret` parameter.
@@ -787,7 +815,7 @@ add_task "parallel_thread_pool (-O0)" run_parallel_thread_pool -O0
 add_task "libbacktrace_native" run_libbacktrace_native
 add_task "string_fastpath" run_string_fastpath
 add_task "obstack_inline_fastpath" run_obstack_inline_fastpath
-add_task "wasm_sret_check (1/2)" run_wasm_sret_check blake3.c context_sync.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c runtime.c
+add_task "wasm_sret_check (1/2)" run_wasm_sret_check blake3.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c runtime.c
 add_task "wasm_sret_check (2/2)" run_wasm_sret_check stdlib.c stack.c string.c native_eq.c splitmix64.c xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c
 add_task "obstack_copy (-O0)" run_obstack_copy -O0
 add_task "obstack_copy (-O2)" run_obstack_copy -O2

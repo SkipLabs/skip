@@ -693,8 +693,7 @@ mutable class BuildRunner(
         skc.args(bs_static_libs)
       };
 
-      has_llvm_units = pkgs.any(p -> !p.manifest.build.llvm_units.isEmpty());
-      use_state_db = supports_state_db && !has_llvm_units;
+      use_state_db = supports_state_db;
       state_db_opt: ?String = if (!one_shot) {
         db = if (use_state_db) {
           this.create_dir(this.bctx.target_dir);

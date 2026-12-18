@@ -5974,6 +5974,7 @@ class Contexts(
   // invalidation state), isolated from application `named` slots with zero
   // naming conventions or collision risk.
   system: SortedMap<String, Context> = SortedMap[],
+  systemSeqFloors: SortedMap<String, Int> = SortedMap[],
 ) {
   //
   fun get(optName: ?String): Context {
@@ -6022,6 +6023,20 @@ class Contexts(
 
   fun withoutSystem(name: String): Contexts {
     this with {system => this.system.remove(name)}
+  }
+
+  fun withSystemSeqFloor(name: String, floor: Int): Contexts {
+    prev = this.systemSeqFloors.maybeGet(name).default(1);
+    next = max(prev, floor);
+    if (next == prev && this.systemSeqFloors.containsKey(name)) {
+      this
+    } else {
+      this with {systemSeqFloors => this.systemSeqFloors.set(name, next)}
+    }
+  }
+
+  fun getSystemSeqFloor(name: String): Int {
+    this.systemSeqFloors.maybeGet(name).default(1)
   }
 
   fun maybeGetSystem(name: String): ?Context {
@@ -6537,16 +6552,19 @@ untracked fun registerNamedContextsChecked(
   checkedSystemSlots: readonly Sequence<String> = Array[],
   systemEntries: readonly Sequence<(String, Context)> = Array[],
   systemRemovals: readonly Sequence<String> = Array[],
+  systemSeqFloorUpdates: readonly Sequence<(String, Int)> = Array[],
 ): Bool {
   items = entries.collect(Array);
   toRemove = removals.collect(Array);
   sysItems = systemEntries.collect(Array);
   sysToRemove = systemRemovals.collect(Array);
+  sysFloors = systemSeqFloorUpdates.collect(Array);
   if (
     items.isEmpty() &&
     toRemove.isEmpty() &&
     sysItems.isEmpty() &&
-    sysToRemove.isEmpty()
+    sysToRemove.isEmpty() &&
+    sysFloors.isEmpty()
   ) {
     return true
   };
@@ -6599,6 +6617,9 @@ untracked fun registerNamedContextsChecked(
       };
       for ((name, ctx) in sysItems) {
         !new_contexts = new_contexts.withSystem(name, ctx)
+      };
+      for ((name, floor) in sysFloors) {
+        !new_contexts = new_contexts.withSystemSeqFloor(name, floor)
       };
       gContextsReplaceNoLock(new_contexts, sync);
       true
@@ -8526,12 +8547,9 @@ fun runForked<T: frozen>(
     syncResult match {
     | Success(merged) ->
       new_context = merged.mclone();
-      new_context.filterSubscriptions(
-        latestOrigin,
-        settings.subscriptionsFilter,
-      );
-      new_context.filterPersistents(latestOrigin, settings.persistentsFilter);
-      new_context.filterGlobals(latestOrigin, settings.globalsFilter);
+      new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
+      new_context.filterPersistents(merged, settings.persistentsFilter);
+      new_context.filterGlobals(merged, settings.globalsFilter);
       new_context.purge();
       mergedSnap = new_context.clone();
       new = latestContexts.check(fork, mergedSnap, pendingPostponables);

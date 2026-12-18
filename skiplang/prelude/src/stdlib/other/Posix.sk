@@ -998,4 +998,26 @@ untracked fun spawnpEx(
   Success(mutable Process(pid))
 }
 
+@allow_tracked_call
+@cpp_extern("SKIP_posix_file_lock_acquire")
+@no_alloc
+private untracked native fun rawFileLockAcquire(
+  path: String,
+  blocking: Int,
+): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_file_lock_release")
+@no_alloc
+untracked native fun unlockFile(fd: Int): void;
+
+@allow_tracked_call
+untracked fun tryLockFile(
+  path: String,
+  blocking: Bool = true,
+): Result<Int, IO.Error> {
+  fd = rawFileLockAcquire(path, if (blocking) 1 else 0);
+  if (fd >= 0) Success(fd) else Failure(IO.Error(-fd))
+}
+
 module end;

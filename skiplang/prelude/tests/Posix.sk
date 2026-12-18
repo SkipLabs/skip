@@ -275,4 +275,28 @@ fun testPopenSpawnEdgeCases(): void {
   errFile.close();
 }
 
+@test
+fun testFileLockAcquireAndRelease(): void {
+  tmpDir = FileSystem.realpath(Environ.temp_dir()).default(Environ.temp_dir());
+  lockPath = Path.join(
+    tmpDir,
+    `skip_posix_flock_${Posix.getpid()}_${Time.time_ns()}.lock`,
+  );
+  fd1 = Posix.tryLockFile(lockPath).fromSuccess();
+  try {
+    // Non-blocking second open of the same lock file must fail while held.
+    T.expectTrue(Posix.tryLockFile(lockPath, false).isFailure());
+    Posix.unlockFile(fd1);
+    // Once released, both non-blocking and blocking acquires succeed.
+    fd2 = Posix.tryLockFile(lockPath, false).fromSuccess();
+    Posix.unlockFile(fd2)
+  } catch {
+  | exn ->
+    Posix.unlockFile(fd1);
+    _ = Posix.unlink(lockPath);
+    throw exn
+  };
+  _ = Posix.unlink(lockPath)
+}
+
 module end;

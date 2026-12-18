@@ -11,7 +11,6 @@ CC64FLAGS=-DSKIP64 $(CFLAGS)
 
 CFILES=\
 	blake3.c \
-	context_sync.c \
 	copy.c \
 	free.c \
 	gc_heap.c \
@@ -38,6 +37,12 @@ NATIVE_FILES=\
 	posix.c \
 	runtime_cli_default.c
 
+# Standalone non-pre-LTO archive member(s) kept strictly in libskip_runtime64.a
+# for linking pre-#2200 stage0 bootstrap binaries; excluded from CFILES so
+# libskip_runtime32.bc, libskip_runtime64.bc, and libskip_runtime64_c_lto.o
+# stay identical to build.sk.
+STAGE0_COMPAT_OBJS=context_sync.o
+
 CFILES32=$(CFILES) runtime32_specific.c
 BCFILES32=magic.bc $(CFILES32:.c=.bc)
 CFILES64=$(CFILES) $(NATIVE_FILES)
@@ -50,7 +55,7 @@ ONATIVE_FILES=$(NATIVE_FILES:.c=.o)
 # (#1493). Kept out of CFLAGS because callers pass CFLAGS on the command line,
 # which would override a `CFLAGS +=` here.
 DEPFLAGS=-MMD -MP -MF $@.d -MT $@
-DEPFILES=$(addsuffix .d,$(OFILES) $(ONATIVE_FILES) runtime64_specific.o stacktrace.o parallel_map.o $(BCFILES32) $(BCFILES64))
+DEPFILES=$(addsuffix .d,$(OFILES) $(ONATIVE_FILES) $(STAGE0_COMPAT_OBJS) runtime64_specific.o stacktrace.o parallel_map.o $(BCFILES32) $(BCFILES64))
 LBT_CONFIG_DIR=$(if $(filter Darwin,$(shell uname -s)),libbacktrace_config/darwin,libbacktrace_config/linux)
 PRELTO_OPT_FLAG=$(or $(lastword $(filter -O0 -O1 -O2 -O3 -Os -Oz,$(CFLAGS))),-O3)
 
@@ -93,11 +98,11 @@ endif
 # build a GNU-format one on macOS. Use llvm-ar on all platforms so the symbol
 # index stays valid if objects contain LLVM bitcode (LTO).
 ifeq ($(shell uname -s),Darwin)
-libskip_runtime64.a: $(RUNTIME64_C_OBJS) runtime64_specific.o stacktrace.o parallel_map.o
+libskip_runtime64.a: $(RUNTIME64_C_OBJS) $(STAGE0_COMPAT_OBJS) runtime64_specific.o stacktrace.o parallel_map.o
 	rm -f $@
 	llvm-ar --format=gnu rcs $@ $^
 else
-libskip_runtime64.a: $(RUNTIME64_C_OBJS) runtime64_specific.o stacktrace.o parallel_map.o
+libskip_runtime64.a: $(RUNTIME64_C_OBJS) $(STAGE0_COMPAT_OBJS) runtime64_specific.o stacktrace.o parallel_map.o
 	rm -f $@
 	llvm-ar rcs $@ $^
 endif

@@ -143,7 +143,10 @@ function safeAbortFork(fork: TransactionForkTarget): void {
 }
 
 function cloneJson<T extends Json | null>(value: T): T {
-  if (value === null || typeof value !== "object") {
+  if (value === null || (value as unknown) === undefined) {
+    return null as unknown as T;
+  }
+  if (typeof value !== "object") {
     return value;
   }
   if (Array.isArray(value)) {
@@ -153,14 +156,12 @@ function cloneJson<T extends Json | null>(value: T): T {
   for (const [k, v] of Object.entries(
     value as Record<string, Json | null | undefined>,
   )) {
-    if (v !== undefined) {
-      Object.defineProperty(copy, k, {
-        value: cloneJson(v),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
+    Object.defineProperty(copy, k, {
+      value: cloneJson(v ?? null),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return copy as unknown as T;
 }
@@ -339,7 +340,10 @@ export class TransactionImpl implements Transaction {
       this.#ensureOpen();
       this.#state = "committing";
       this.#clearTimer();
-      const writesObj: Record<string, Entry<Json, Json>[]> = {};
+      const writesObj = Object.create(null) as Record<
+        string,
+        Entry<Json, Json>[]
+      >;
       for (const [col, map] of this.#writes.entries()) {
         writesObj[col] = Array.from(map.values());
       }

@@ -247,6 +247,65 @@ function initTransactionTests(
       }
     });
 
+    it("encodes undefined object fields as null in transaction keys to match CJSON", async () => {
+      const svc = await initService({
+        inputs: { items: new InputDefinition<Json, Json>([]) },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        const keyWithUndefined = {
+          a: undefined as unknown as Json,
+          b: 1,
+        };
+        await svc.update("items", [[keyWithUndefined, ["v1"]]]);
+
+        const tx = svc.startTransaction();
+        const found = await tx.getArray("col", keyWithUndefined, "items");
+        expect(found).to.deep.equal(["v1"]);
+
+        // Concurrent update via the CJSON-normalized key must trigger a read conflict.
+        await svc.update("items", [[{ a: null, b: 1 }, ["v2"]]]);
+        await tx.update("items", [["other", [42]]]);
+        let conflictErr: unknown = null;
+        try {
+          await tx.commit();
+        } catch (e: unknown) {
+          conflictErr = e;
+        }
+        expect(conflictErr).to.be.instanceOf(SkipTransactionConflictError);
+      } finally {
+        await svc.close();
+      }
+    });
+
+    it("handles prototype-named collections (__proto__, constructor) safely in transactions", async () => {
+      const inputs = Object.fromEntries([
+        ["__proto__", new InputDefinition<Json, Json>([])],
+        ["constructor", new InputDefinition<Json, Json>([])],
+      ]);
+      const svc = await initService({
+        inputs,
+        resources: { col: CollectionResource },
+        createGraph: (ins) => ins,
+      });
+      try {
+        const tx = svc.startTransaction();
+        await tx.update("__proto__", [["k1", ["v1"]]]);
+        await tx.update("constructor", [["k2", ["v2"]]]);
+        await tx.commit();
+
+        expect(await svc.getArray("col", "k1", "__proto__")).to.deep.equal([
+          "v1",
+        ]);
+        expect(await svc.getArray("col", "k2", "constructor")).to.deep.equal([
+          "v2",
+        ]);
+      } finally {
+        await svc.close();
+      }
+    });
+
     it("retries automatically in runTransaction under concurrent read-modify-write contention", async () => {
       const svc = await initService(
         makeCounterService() as unknown as SkipService<

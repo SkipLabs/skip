@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -268,7 +269,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
             'printf "module Gen; fun extTag(): Int { %s } module end;\\n" "$v" '
             "> out/Gen.sk\n"
             "printf 'out/ext_gen.h: src/val.txt\\n' > out/gen.d\n"
-            'touch -d "2000-01-01" out/ext_gen.h out/Gen.sk out/gen.d\n',
+            "touch -t 200001010000 out/ext_gen.h out/Gen.sk out/gen.d\n",
         )
         os.chmod(ext_script, 0o755)
 
@@ -811,16 +812,31 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         self.assertFalse(fe8["rebased"])
         self.assertIn("ignoring invalid SKC_REBASE_AFTER", r8.stderr)
 
-    def test_state_db_rejects_unsupported_llvm_units(self):
+    def test_state_db_supports_llvm_and_deferred_inline_skip_helpers(self):
         ir_file = self.write(
             "helper.ll",
             "define i64 @cg_llvm_magic() {\n  ret i64 7\n}\n",
+        )
+        deferred_ir = self.write(
+            "deferred.ll",
+            "declare i64 @cg_skip_helper(i64)\n"
+            "define i64 @cg_deferred_call(i64 %x) {\n"
+            "  %r = call i64 @cg_skip_helper(i64 %x)\n"
+            "  %out = add i64 %r, 1\n"
+            "  ret i64 %out\n"
+            "}\n",
         )
         src = self.write(
             "llvm_app.sk",
             '@cpp_extern("cg_llvm_magic")\n@no_alloc\n'
             "native fun cgLlvmMagic(): Int;\n"
-            "fun main(): void { print_string(`${cgLlvmMagic()}`) }\n",
+            '@cpp_extern("cg_deferred_call")\n@no_alloc\n'
+            "native fun cgDeferredCall(x: Int): Int;\n"
+            '@export("cg_skip_helper")\n'
+            "fun cgSkipHelper(x: Int): Int { x * 3 }\n"
+            "fun main(): void {\n"
+            "  print_string(`${cgLlvmMagic()},${cgDeferredCall(5)}`)\n"
+            "}\n",
         )
         plan = self.write(
             "plan_llvm.toml",
@@ -833,21 +849,340 @@ skip-sources = [{json.dumps(str(src))}]
 module = "app"
 name = "helper"
 sources = [{json.dumps(str(ir_file))}]
+
+[[llvm]]
+module = "app"
+name = "deferred"
+sources = [{json.dumps(str(deferred_ir))}]
+inline-skip-helpers = ["llvm_app.sk"]
 """,
         )
         out_bin = self.root / "target" / "llvm_app"
-        bad = self.run_skc(
+        manifest_path = self.root / "target" / "llvm.info"
+        args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "--manifest",
+            str(manifest_path),
+            "-O0",
+            "--no-inline",
+            "-o",
+            str(out_bin),
+        ]
+        r1 = self.run_skc(args)
+        st1 = parse_cg_trace(r1.stderr)
+        self.assertTrue(find_stage(st1, "declbuild/llvm/")["executed"])
+        self.assertTrue(find_stage(st1, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "7,16"
+        )
+
+        # Warm no-op cut-off.
+        r2 = self.run_skc(args)
+        st2 = parse_cg_trace(r2.stderr)
+        self.assertFalse(find_stage(st2, "declbuild/llvm/")["executed"])
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertFalse(find_stage(st2, "backend/")["executed"])
+        self.assertFalse(find_stage(st2, "link/")["executed"])
+
+        # Editing immediate [[llvm]] source reruns declbuild/llvm + link only.
+        self.write(
+            "helper.ll",
+            "define i64 @cg_llvm_magic() {\n  ret i64 42\n}\n",
+        )
+        r3 = self.run_skc(args)
+        st3 = parse_cg_trace(r3.stderr)
+        self.assertTrue(find_stage(st3, "declbuild/llvm/")["executed"])
+        self.assertFalse(find_stage(st3, "frontend/")["executed"])
+        self.assertFalse(find_stage(st3, "backend/")["executed"])
+        self.assertTrue(find_stage(st3, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "42,16"
+        )
+
+        # Editing deferred [[llvm]] source triggers link rerun without frontend/backend.
+        self.write(
+            "deferred.ll",
+            "declare i64 @cg_skip_helper(i64)\n"
+            "define i64 @cg_deferred_call(i64 %x) {\n"
+            "  %r = call i64 @cg_skip_helper(i64 %x)\n"
+            "  %out = add i64 %r, 10\n"
+            "  ret i64 %out\n"
+            "}\n",
+        )
+        r4 = self.run_skc(args)
+        st4 = parse_cg_trace(r4.stderr)
+        self.assertFalse(find_stage(st4, "frontend/")["executed"])
+        self.assertFalse(find_stage(st4, "backend/")["executed"])
+        self.assertTrue(find_stage(st4, "link/")["executed"])
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "42,25"
+        )
+
+    def test_state_db_pre_lto_and_emit_bitcode(self):
+        c1 = self.write(
+            "prelto/a.c",
+            "#include <stdint.h>\n"
+            "extern int64_t prelto_b(int64_t x);\n"
+            "int64_t prelto_a(int64_t x) { return prelto_b(x) + 10; }\n",
+        )
+        c2 = self.write(
+            "prelto/b.c",
+            "#include <stdint.h>\n"
+            "int64_t prelto_b(int64_t x) { return x * 4; }\n",
+        )
+        src = self.write(
+            "prelto/Main.sk",
+            '@cpp_extern("prelto_a")\n@no_alloc\n'
+            "native fun preltoA(x: Int): Int;\n"
+            "fun main(): void { print_string(`${preltoA(5)}`) }\n",
+        )
+        plan = self.write(
+            "plan_prelto.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root / 'prelto'))}
+skip-sources = [{json.dumps(str(src))}]
+
+[[c]]
+name = "rt"
+module = "app"
+base-dir = {json.dumps(str(self.root / 'prelto'))}
+compiler = "clang"
+source = {json.dumps(str(c1))}
+pre-lto = true
+emit-bitcode = "rt_merged.bc"
+flags = ["-O2"]
+
+[[c]]
+name = "rt"
+module = "app"
+base-dir = {json.dumps(str(self.root / 'prelto'))}
+compiler = "clang"
+source = {json.dumps(str(c2))}
+pre-lto = true
+emit-bitcode = "rt_merged.bc"
+flags = ["-O2"]
+""",
+        )
+        out_bin = self.root / "target" / "prelto_app"
+        cc_path = self.root / "target" / "prelto_cc.json"
+        self.run_skc(
             [
                 "--state-db",
                 str(self.db),
                 "--plan",
                 str(plan),
+                "--compile-commands",
+                str(cc_path),
+                "--release",
+                "-O2",
                 "-o",
                 str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "30"
+        )
+        cc_entries = json.loads(cc_path.read_text())
+        self.assertEqual(len(cc_entries), 2)
+        emitted_bcs = list((self.root / "target").rglob("rt_merged.bc"))
+        self.assertTrue(
+            len(emitted_bcs) == 1 and emitted_bcs[0].stat().st_size > 0,
+            f"expected emitted pre-lto bitcode rt_merged.bc, found {emitted_bcs}",
+        )
+
+    def test_state_db_manifest_emits_c_warnings_once(self):
+        c_file = self.write(
+            "warn/w.c",
+            "#include <stdint.h>\n"
+            "#ifdef CG_NEVER_DEFINED_MACRO\n"
+            "#include CG_UNIQUE_WARN_MACRO_XYZ\n"
+            "#endif\n"
+            "int64_t cg_warn_fn(void) { return 1; }\n",
+        )
+        src = self.write(
+            "warn/Main.sk",
+            '@cpp_extern("cg_warn_fn")\n@no_alloc\n'
+            "native fun cgWarnFn(): Int;\n"
+            "fun main(): void { print_string(`${cgWarnFn()}`) }\n",
+        )
+        plan = self.write(
+            "plan_warn.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root / 'warn'))}
+skip-sources = [{json.dumps(str(src))}]
+
+[[c]]
+name = "w"
+module = "app"
+base-dir = {json.dumps(str(self.root / 'warn'))}
+compiler = "clang"
+source = {json.dumps(str(c_file))}
+flags = ["-O0"]
+""",
+        )
+        out_bin = self.root / "target" / "warn_app"
+        manifest_path = self.root / "target" / "warn.info"
+        cc_path = self.root / "target" / "warn_cc.json"
+        res = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                "--manifest",
+                str(manifest_path),
+                "--compile-commands",
+                str(cc_path),
+                "-O0",
+                "--no-inline",
+                "-o",
+                str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            res.stderr.count("CG_UNIQUE_WARN_MACRO_XYZ"),
+            1,
+            f"expected warning exactly once, got stderr:\n{res.stderr}",
+        )
+
+    def test_state_db_sklib_error_renders_source_snippet(self):
+        lib_src = self.write(
+            "sklib_diag/Lib.sk",
+            "fun sklibUniqueDupFn(): Int { 123456 }\n",
+        )
+        sklib_path = self.root / "target" / "libdiag.sklib"
+        sklib_path.parent.mkdir(parents=True, exist_ok=True)
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--emit=sklib",
+                "--sklib-name",
+                "diag",
+                "-o",
+                str(sklib_path),
+                str(lib_src),
+            ]
+        )
+        # Re-define the same function so the error points at the .sklib source.
+        app_src = self.write(
+            "sklib_diag/App.sk",
+            "fun sklibUniqueDupFn(): Int { 999 }\n"
+            "fun main(): void { print_string(`${sklibUniqueDupFn()}`) }\n",
+        )
+        bad = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--check",
+                "-L",
+                str(sklib_path.parent),
+                "-l",
+                "diag",
+                str(app_src),
             ],
             expect_ok=False,
         )
-        self.assertIn("does not yet support [[llvm]] units", bad.stderr)
+        self.assertIn(
+            "123456",
+            bad.stderr,
+            f"expected .sklib source snippet in error output:\n{bad.stderr}",
+        )
+
+    def test_state_db_concurrent_processes_serialized_by_flock(self):
+        srcs = [
+            self.write(
+                f"conc/app_{i}.sk",
+                f'fun main(): void {{ print_string("conc_{i}") }}\n',
+            )
+            for i in range(3)
+        ]
+        outs = [self.root / "target" / f"conc_{i}" for i in range(3)]
+        cold_db = self.root / "target" / "concurrent_cold.db"
+        env = dict(os.environ)
+        env["SKC_CG_TRACE"] = "1"
+
+        procs = []
+        for i in range(3):
+            cmd = [
+                self.compiler,
+                "--state-db",
+                str(cold_db),
+                "-O0",
+                "--no-inline",
+                "-o",
+                str(outs[i]),
+                str(srcs[i]),
+            ]
+            procs.append(
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+            )
+
+        results = [p.communicate(timeout=180) + (p.returncode,) for p in procs]
+        for i, (out, err, rc) in enumerate(results):
+            self.assertEqual(
+                rc,
+                0,
+                f"concurrent skc #{i} failed (rc={rc}):\nstdout:\n{out}\nstderr:\n{err}",
+            )
+            self.assertEqual(
+                subprocess.check_output([outs[i]], text=True).strip(),
+                f"conc_{i}",
+            )
+
+    def test_state_db_single_startup_no_duplicate_aslr_reexec(self):
+        real_llvm_config = shutil.which("llvm-config")
+        if not real_llvm_config:
+            self.skipTest("llvm-config not found in PATH")
+        shim_dir = self.root / "shim_bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        counter_file = self.root / "llvm_config_calls.log"
+        shim = shim_dir / "llvm-config"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{counter_file}"\n'
+            f'exec "{real_llvm_config}" "$@"\n'
+        )
+        os.chmod(shim, 0o755)
+        src = self.write(
+            "aslr/main.sk",
+            'fun main(): void { print_string("ok") }\n',
+        )
+        out_bin = self.root / "target" / "aslr_app"
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                "-o",
+                str(out_bin),
+                str(src),
+            ],
+            extra_env={"PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
+        )
+        calls = counter_file.read_text().splitlines()
+        self.assertEqual(
+            calls.count("--version"),
+            1,
+            f"expected llvm-config --version once, got {calls}",
+        )
+        self.assertEqual(
+            calls.count("--host-target"),
+            1,
+            f"expected llvm-config --host-target once, got {calls}",
+        )
 
     def test_multi_target_host_and_wasm32_overlay_zero_rebase(self):
         prelude_dir = Path(__file__).resolve().parents[2] / "prelude"

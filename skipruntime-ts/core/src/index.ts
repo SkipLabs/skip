@@ -1971,11 +1971,18 @@ export class ToBinding {
       [key: string]: { name: string; type: string };
     };
     for (const [key, info] of Object.entries(keysIds)) {
+      let col: AbstractEagerCollection | AbstractLazyCollection;
       if (info.type === "eager")
-        collections[key] = new EagerCollectionImpl<Json, Json>(info.name, this);
+        col = new EagerCollectionImpl<Json, Json>(info.name, this);
       else if (info.type === "lazy")
-        collections[key] = new LazyCollectionImpl<Json, Json>(info.name, this);
+        col = new LazyCollectionImpl<Json, Json>(info.name, this);
       else throw new Error(`Unknown collection type ${info.type}`);
+      Object.defineProperty(collections, key, {
+        value: col,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     const collection = resource.instantiate(collections, new ContextImpl(this));
     return EagerCollectionImpl.getName(collection);
@@ -2002,23 +2009,35 @@ export class ToBinding {
       [key: string]: string;
     };
     for (const [key, name] of Object.entries(keysIds)) {
-      collections[key] = new EagerCollectionImpl<Json, Json>(name, this);
+      Object.defineProperty(collections, key, {
+        value: new EagerCollectionImpl<Json, Json>(name, this),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     const result = service.createGraph(collections, new ContextImpl(this));
     const collectionsNames: { [name: string]: { type: string; name: string } } =
       {};
     for (const [name, collection] of Object.entries(result)) {
+      let entry: { type: string; name: string };
       if (collection instanceof EagerCollectionImpl)
-        collectionsNames[name] = {
+        entry = {
           type: "eager",
           name: EagerCollectionImpl.getName(collection),
         };
       else if (collection instanceof LazyCollectionImpl) {
-        collectionsNames[name] = {
+        entry = {
           type: "lazy",
           name: LazyCollectionImpl.getName(collection),
         };
       } else throw new Error(`Invalid collection type`);
+      Object.defineProperty(collectionsNames, name, {
+        value: entry,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     return skjson.exportJSON(collectionsNames);
   }

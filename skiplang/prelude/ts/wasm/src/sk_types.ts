@@ -1057,6 +1057,8 @@ export function loadWasm(
 
 async function compileWasmFromResponse(
   res: Response,
+  environment: Environment,
+  url?: URL | string,
 ): Promise<WebAssembly.Module> {
   if (typeof WebAssembly.compileStreaming === "function") {
     const contentType = (res.headers.get("content-type") ?? "")
@@ -1064,21 +1066,31 @@ async function compileWasmFromResponse(
       .trim()
       .toLowerCase();
     if (contentType === "application/wasm") {
-      const fallbackRes = res.clone();
       try {
-        const mod = await WebAssembly.compileStreaming(res);
-        void fallbackRes.body?.cancel().catch(() => {});
-        return mod;
+        return await WebAssembly.compileStreaming(res);
       } catch (err) {
         if (err instanceof WebAssembly.CompileError) {
-          void fallbackRes.body?.cancel().catch(() => {});
           throw err;
+        }
+        if (!res.bodyUsed && !res.body?.locked) {
+          const bytes = await res.arrayBuffer();
+          return await WebAssembly.compile(bytes);
         }
         if (res.body && !res.body.locked) {
           void res.body.cancel().catch(() => {});
         }
-        const bytes = await fallbackRes.arrayBuffer();
-        return await WebAssembly.compile(bytes);
+        if (url !== undefined) {
+          const fetched = await environment.fetch(url);
+          const bytes =
+            fetched instanceof ArrayBuffer
+              ? fetched
+              : fetched.byteOffset === 0 &&
+                  fetched.byteLength === fetched.buffer.byteLength
+                ? toArrayBuffer(fetched)
+                : fetched.slice().buffer;
+          return await WebAssembly.compile(bytes);
+        }
+        throw err;
       }
     }
   }
@@ -1109,7 +1121,7 @@ export async function loadWasmStreaming(
     void res.body?.cancel().catch(() => {});
     throw err;
   }
-  const mod = await compileWasmFromResponse(res);
+  const mod = await compileWasmFromResponse(res, environment, url);
   const instance = await WebAssembly.instantiate(mod, { env: wasm });
   return finishWasmInit(instance, links, environment, main);
 }
