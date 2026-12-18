@@ -3723,6 +3723,64 @@ mutable class ServiceRuntime<Handles: frozen>(
     })
   }
 
+  // Delete the oldest terminal job records (JobDone, JobFailed,
+  // JobCancelled) beyond the newest `maxRetained`, bounding /skapi/jobs/
+  // growth for long-running services with persistent state. Job ids are
+  // Ksuids, so ascending id order approximates creation order (exactly
+  // across seconds). Pending and running jobs are never pruned. Returns
+  // the number of records removed and notifies active reactive streams
+  // when removals commit.
+  mutable fun pruneJobs(maxRetained: Int): Int {
+    invariant(maxRetained >= 0, "pruneJobs maxRetained must be non-negative");
+    candidates = this.store.read((ctx, rh) -> {
+      keys = ctx.unsafeGetEagerDir(rh.jobs.dirName).keys().toArray();
+      out = mutable Vector<SKStore.SID>[];
+      for (k in keys) {
+        sid = SKStore.SID::keyType(k);
+        rh.jobs.unsafeMaybeGet(ctx, sid).each(rec -> {
+          rec.status match {
+          | JobDone _
+          | JobFailed _
+          | JobCancelled() ->
+            out.push(sid)
+          | _ -> void
+          }
+        })
+      };
+      out.toArray()
+    });
+    excess = candidates.size() - maxRetained;
+    if (excess <= 0) return 0;
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    removed = this.store.transaction((tx, rh) ~> {
+      n = 0;
+      for (i in Range(0, excess)) {
+        sid = candidates[i];
+        tx.maybeGet(rh.jobs, sid) match {
+        | None() -> void
+        | Some(rec) ->
+          rec.status match {
+          | JobDone _
+          | JobFailed _
+          | JobCancelled() ->
+            tx.remove(rh.jobs, sid);
+            !n = n + 1
+          | _ -> void
+          }
+        }
+      };
+      n
+    });
+    if (removed > 0) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    removed
+  }
+
   mutable fun executeParsedCli(
     parsed: Cli.ParseResults,
     rawArgv: Array<String>,

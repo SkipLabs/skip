@@ -4118,4 +4118,61 @@ fun testSkapiListJobsPagination(): void {
   }
 }
 
+@test
+fun testSkapiPruneJobsRetention(): void {
+  b = Skapi.ServiceBuilder::create("prunejobs", "1.0.0", "prune jobs", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Three terminal jobs and two live (pending/running) jobs.
+    j1 = newJob();
+    T.expectTrue(rt.completeJob(j1, JSON.Null()));
+    j2 = newJob();
+    T.expectTrue(rt.failJob(j2, Skapi.ServiceError::internal("x")));
+    j3 = newJob();
+    T.expectTrue(rt.cancelJob(j3));
+    j4 = newJob();
+    j5 = newJob();
+    T.expectTrue(rt.startJob(j5));
+
+    // Pruning to 2 evicts exactly the oldest terminal job in ascending id
+    // order and never touches pending or running jobs.
+    terminalIds = Array[j1, j2, j3].sorted();
+    T.expectEq(rt.pruneJobs(2), 1);
+    T.expectTrue(rt.getJob(terminalIds[0]).isNone());
+    T.expectTrue(rt.getJob(terminalIds[1]).isSome());
+    T.expectTrue(rt.getJob(terminalIds[2]).isSome());
+    T.expectTrue(rt.getJob(j4).isSome());
+    T.expectTrue(rt.getJob(j5).isSome());
+    T.expectEq(rt.listJobs(10).size(), 4);
+
+    // Pruning to 0 removes every remaining terminal job but keeps live ones.
+    T.expectEq(rt.pruneJobs(0), 2);
+    T.expectEq(rt.listJobs(10).size(), 2);
+    T.expectTrue(rt.getJob(j4).isSome());
+    T.expectTrue(rt.getJob(j5).isSome());
+
+    // Pruning an already-bounded store removes nothing.
+    T.expectEq(rt.pruneJobs(10), 0);
+
+    // Negative caps are rejected.
+    negFailed = false;
+    try {
+      _ = rt.pruneJobs(-1)
+    } catch {
+    | _ -> !negFailed = true
+    };
+    T.expectTrue(negFailed)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
