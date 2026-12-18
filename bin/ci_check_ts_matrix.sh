@@ -75,6 +75,7 @@ done < <(
   {
     jq --raw-output '.workspaces[] | select(startswith("examples/") | not)' "$REPO/package.json"
     echo "skipruntime-ts/typesafety"
+    echo "skiplang/compiler/tests/reactive/codegen/wasm"
     echo "skiplang/prelude/runtime/tests"
     echo "sql/server/test"
   } | LC_ALL=C sort
