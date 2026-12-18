@@ -177,6 +177,12 @@ class Config{
         print_error("--emit-abi requires a non-empty output path.\n");
         skipExit(2)
       };
+      if (trimmed == "-") {
+        print_error(
+          "--emit-abi does not support stdout ('-'); specify a file path.\n",
+        );
+        skipExit(2)
+      };
       if (
         trimmed.endsWith("/") ||
         trimmed == "." ||
@@ -207,6 +213,11 @@ class Config{
       if (!results.getBool("check")) {
         checkCollision("--output", Some(output))
       };
+      input_files.each(f -> checkCollision("input file", Some(f)));
+      static_libraries.each(f -> checkCollision("input file", Some(f)));
+      checkCollision("--plan", buildPlan);
+      buildModules.each(f -> checkCollision("--module", Some(f)));
+      buildProfiles.each(f -> checkCollision("--profiles", Some(f)));
       checkCollision("--manifest", manifestPath);
       checkCollision("--compile-commands", compileCommandsPath);
       checkCollision("--state-db", results.maybeGetString("state-db"));
@@ -407,6 +418,7 @@ class Config{
   // archives also retain their hash so a native-only edit still relinks.
   fun backendConfig(): this {
     this with {
+      emitAbiPath => None(),
       dependencies => this.dependencies.map((_, dep) ->
         (
           dep.i0,

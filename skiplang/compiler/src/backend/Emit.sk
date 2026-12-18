@@ -159,7 +159,8 @@ fun computeSignature(
     !intrinsic &&
     annotationParam(f, "@wasm_import").isSome() &&
     annotationParam(f, "@cpp_extern").isNone() &&
-    annotationParam(f, "@cpp_runtime").isNone()
+    annotationParam(f, "@cpp_runtime").isNone() &&
+    annotationParam(f, "@bind").isNone()
   ) {
     SkipError.error(
       f.pos,
@@ -167,18 +168,18 @@ fun computeSignature(
         f.id.name
       }' cannot be called on non-wasm target '${
         conf.target
-      }' without a @cpp_extern or @cpp_runtime binding`,
+      }' without a @cpp_extern, @cpp_runtime, or @bind binding`,
     )
   };
   exportAnn = if (conf.isWasm()) "@wasm_export" else "@cpp_export";
   explicit = (if (isNative) {
     if (conf.isWasm()) {
-      Array["@wasm_import", "@cpp_extern", "@cpp_runtime"]
+      Array["@wasm_import", "@cpp_extern", "@cpp_runtime", "@bind"]
     } else {
-      Array["@cpp_extern", "@cpp_runtime"]
+      Array["@cpp_extern", "@cpp_runtime", "@bind"]
     }
   } else {
-    Array[exportAnn, "@export"]
+    Array[exportAnn, "@export", "@bind"]
   }).foldl(
     (acc, ann) ->
       acc match {
@@ -194,8 +195,16 @@ fun computeSignature(
     !isNative &&
     (explicit.isSome() ||
       annotationParam(f, exportAnn).isSome() ||
-      annotationParam(f, "@export").isSome());
+      annotationParam(f, "@export").isSome() ||
+      annotationParam(f, "@bind").isSome());
   exported = wasmExport || (!isNative && isDisasm(f, conf));
+  hasOnlyBind =
+    annotationParam(f, "@bind").isSome() &&
+    annotationParam(f, exportAnn).isNone() &&
+    annotationParam(f, "@export").isNone() &&
+    annotationParam(f, "@cpp_extern").isNone() &&
+    annotationParam(f, "@cpp_runtime").isNone() &&
+    (!conf.isWasm() || annotationParam(f, "@wasm_import").isNone());
   // An intrinsic is expanded at call sites; its symbol names an internal
   // wrapper (used only by method tables), even when the declaration also
   // carries a @cpp_extern fallback for compilers without the intrinsic.
@@ -204,6 +213,7 @@ fun computeSignature(
   } else {
     explicit match {
     | Some(s) -> s
+    | None() if (hasOnlyBind) -> f.id.name
     | None() if (isNative) ->
       "SKIP_" + mangle(f.id.name.replace("::.ConcreteMetaImpl::", "::"))
     | None() -> "sk." + f.id.toString()

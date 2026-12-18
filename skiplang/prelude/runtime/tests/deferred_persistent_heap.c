@@ -867,6 +867,68 @@ int main(void) {
   }
   cleanup_paths(preinit_path);
 
+  // Concurrent open-or-create (mode 2) must serialize creators without
+  // failing with EEXIST / ERROR_MAPPING_EXISTS or reading a truncated header.
+  char race_path[] = "/tmp/test-deferred-race-XXXXXX";
+  int rfd = mkstemp(race_path);
+  if (rfd < 0) return 32;
+  close(rfd);
+  cleanup_paths(race_path);
+  {
+    enum { N_RACERS = 4 };
+    int ready_pipe[2];
+    int go_pipe[2];
+    if (pipe(ready_pipe) != 0 || pipe(go_pipe) != 0) {
+      cleanup_paths(race_path);
+      return 33;
+    }
+    pid_t pids[N_RACERS];
+    for (int i = 0; i < N_RACERS; i++) {
+      pid_t pid = fork();
+      if (pid < 0) {
+        cleanup_paths(race_path);
+        return 34;
+      }
+      if (pid == 0) {
+        close(ready_pipe[0]);
+        close(go_pipe[1]);
+        char b = 'R';
+        (void)write(ready_pipe[1], &b, 1);
+        close(ready_pipe[1]);
+        if (read(go_pipe[0], &b, 1) != 1) _exit(90);
+        close(go_pipe[0]);
+        sk_create_mapping(NULL, 4 * 1024 * 1024);
+        sk_persist_consts();
+        sk_open_persistent_heap(race_path, 2, 2 * 1024 * 1024);
+        if (SKIP_is_nofile_mode() != 0) _exit(91);
+        _exit(0);
+      }
+      pids[i] = pid;
+    }
+    close(ready_pipe[1]);
+    close(go_pipe[0]);
+    for (int i = 0; i < N_RACERS; i++) {
+      char b = 0;
+      if (read(ready_pipe[0], &b, 1) != 1) {
+        cleanup_paths(race_path);
+        return 35;
+      }
+    }
+    close(ready_pipe[0]);
+    char go[N_RACERS] = {'G', 'G', 'G', 'G'};
+    (void)write(go_pipe[1], go, N_RACERS);
+    close(go_pipe[1]);
+    for (int i = 0; i < N_RACERS; i++) {
+      int st = 0;
+      if (waitpid(pids[i], &st, 0) != pids[i] || !WIFEXITED(st) ||
+          WEXITSTATUS(st) != 0) {
+        cleanup_paths(race_path);
+        return 36;
+      }
+    }
+  }
+  cleanup_paths(race_path);
+
   printf("Deferred persistent heap checks: OK\n");
   return 0;
 }

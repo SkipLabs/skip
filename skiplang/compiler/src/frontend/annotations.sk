@@ -10,6 +10,10 @@
 // If the annotation is missing then returns None().  If the annotation is
 // present then return the parameter.  If a parameter is not allowed it will be
 // "".
+fun annotationError(pos: Pos, msg: String): never {
+  SkipError.error(FileRange{file => pos.file, range => pos.range}, msg)
+}
+
 fun annotationsContainHelper(
   annotations: SSet,
   name: String,
@@ -26,10 +30,13 @@ fun annotationsContainHelper(
       (param, annotation) -> {
         if (annotation.startsWith(open)) {
           if (!annotation.endsWith("\")")) {
-            pos.die(`Annotation ${name} missing closing parenthesis`);
+            annotationError(
+              pos,
+              `Annotation ${name} missing closing parenthesis`,
+            );
           };
           if (param.isSome()) {
-            pos.die(`Annotation ${name} specified multiple times`);
+            annotationError(pos, `Annotation ${name} specified multiple times`);
           };
 
           Some(annotation.stripPrefix(open).stripSuffix("\")"))
@@ -44,7 +51,7 @@ fun annotationsContainHelper(
   };
 
   if (requireParameters && param.test(s -> s.isEmpty())) {
-    pos.die(`Annotation ${name} requires parameters`);
+    annotationError(pos, `Annotation ${name} requires parameters`);
   };
 
   param
@@ -60,7 +67,7 @@ fun getAnnotationParams(
   for (annotation in annotations) {
     if (annotation.startsWith(open)) {
       if (!annotation.endsWith("\")")) {
-        pos.die(`Annotation ${name} missing closing parenthesis`);
+        annotationError(pos, `Annotation ${name} missing closing parenthesis`);
       };
       results.push(annotation.stripPrefix(open).stripSuffix("\")"))
     }

@@ -96,4 +96,20 @@ untracked fun openPersistentHeap(
   openPersistentHeapRaw(path, UInt32::truncate(if (create) 1 else 0), cap)
 }
 
+// Atomically creates `path` if it does not exist yet or opens the existing
+// persistent heap file, serializing concurrent creators via `flock`.
+untracked fun openOrCreatePersistentHeap(
+  path: String,
+){
+  capacity: ?Int = None(),
+}: void {
+  cap = capacity match {
+  | Some(c) ->
+    invariant(c > 0, "persistent heap capacity must be positive");
+    c
+  | None() -> 0
+  };
+  openPersistentHeapRaw(path, UInt32::truncate(2), cap)
+}
+
 module end;

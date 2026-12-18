@@ -366,7 +366,7 @@ fun computeArea(_shape: Shape, _cb: (x: Int) ~> Float): Float {
 
 @cpp_export("make_point")
 @wasm_export("make_point_wasm")
-fun makePoint(x: Float, y: Float = 0.0): Point {
+fun makePoint(x: Float, y: Float): Point {
   Point(x, y)
 }
 
@@ -395,7 +395,7 @@ fun init(): Int {
 module end;
 
 @bind
-fun greet{name: String, excited: Bool = false}: String {
+fun greet{name: String, excited: Bool}: String {
   if (excited) name else name
 }
 
@@ -431,18 +431,19 @@ assert cb_ty["purity"] == "pure"
 assert cb_ty["tracking"] == "tracked"
 assert cb_ty["params"][0]["named"] is False
 assert greet["annotations"] == ["bind"]
+# Named FFI parameters are emitted in alphabetical Convert.flattenParams order
+assert [p["name"] for p in greet["params"]] == ["excited", "name"], greet["params"]
 assert greet["params"][0]["named"] is True
 assert greet["params"][0]["has_default"] is False
 assert greet["params"][1]["named"] is True
-assert greet["params"][1]["has_default"] is True
+assert greet["params"][1]["has_default"] is False
 assert make_point["annotations"] == ["cpp_export"]
 assert make_point["params"][0]["named"] is False
 assert make_point["params"][0]["has_default"] is False
 assert make_point["params"][1]["named"] is False
-assert make_point["params"][1]["has_default"] is True
+assert make_point["params"][1]["has_default"] is False
 assert [i["symbol"] for i in abi["imports"]] == [
     "host_notify",
-    "shared_ext",
     "shared_ext",
 ], abi["imports"]
 assert abi["imports"][0]["execution_mode"] == "callback_async"
@@ -487,7 +488,6 @@ assert abi["exports"][3]["annotations"] == ["wasm_export"]
 assert abi["exports"][6]["execution_mode"] == "sync_reentrant"
 assert [i["symbol"] for i in abi["imports"]] == [
     "host_notify",
-    "shared_ext",
     "shared_ext",
     "wasm_host_log",
 ], abi["imports"]
@@ -627,6 +627,13 @@ if "$SKC" --no-std --check --emit-abi "$TMP/abi/missing_dir/" "$TMP/abi/sample.s
 fi
 grep -F -q "is a directory" "$TMP/abi/err_slash.log"
 
+if (cd "$TMP/abi" && "$SKC" --no-std --check --emit-abi - "$TMP/abi/sample.sk") >"$TMP/abi/err_dash.log" 2>&1; then
+  echo "FAIL: expected --emit-abi - to fail" >&2
+  exit 1
+fi
+grep -F -q "does not support stdout" "$TMP/abi/err_dash.log"
+test ! -e "$TMP/abi/-"
+
 run_abi_neg() {
   local name="$1"
   local body="$2"
@@ -665,6 +672,12 @@ run_abi_neg generic_export '@export("gen_fn") fun genFn<T>(x: T): T { x }' 'Cann
 run_abi_neg empty_sym '@export("") fun emptySym(): Int { 0 }' 'requires a non-empty symbol name'
 run_abi_neg whitespace_sym '@export("   ") fun wsSym(): Int { 0 }' 'requires a non-empty symbol name'
 run_abi_neg dup_bare_param '@export @export("foo") fun dupAnn(): Int { 0 }' 'Duplicate FFI annotation @export'
+run_abi_neg dup_param_twice '@export("a") @export("b") fun dupParamTwice(): Int { 0 }' 'specified multiple times'
+if grep -F -q "InternalError" "$TMP/abi/neg_dup_param_twice.err"; then
+  echo "FAIL: duplicate parameterized annotation raised InternalError instead of SkipError" >&2
+  cat "$TMP/abi/neg_dup_param_twice.err" >&2
+  exit 1
+fi
 run_abi_neg dup_bind_bare_param '@bind @bind("foo") fun dupBind(): Int { 0 }' 'Duplicate FFI annotation @bind'
 run_abi_neg async_worker_import '@cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
 run_abi_neg callback_async_export '@export("exp") @ffi_mode("callback_async") fun expCb(): void { void }' 'is only valid for FFI imports'
@@ -1031,6 +1044,170 @@ if grep -F -q "C stage must not run" "$TMP/abi_check_failfast/err.log"; then
   echo "FAIL: C stage ran despite ABI error" >&2
   exit 1
 fi
+
+# 10l. --emit-abi path collision with input files and --plan, and toggling
+#      --emit-abi under --state-db does not invalidate backend/link stages.
+if "$SKC" --no-std --check --emit-abi "$TMP/abi/sample.sk" "$TMP/abi/sample.sk" >"$TMP/abi/err_coll_in.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with input file to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with input file" "$TMP/abi/err_coll_in.log"
+
+if "$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/plan.toml" >"$TMP/abi/err_coll_plan.log" 2>&1; then
+  echo "FAIL: expected --emit-abi colliding with --plan to fail" >&2
+  exit 1
+fi
+grep -F -q "collides with --plan" "$TMP/abi/err_coll_plan.log"
+
+mkdir -p "$TMP/abi_relink"
+cat > "$TMP/abi_relink/main.sk" << 'EOF'
+@export("relink_fn")
+fun relinkFn(x: Int): Int { x + 1 }
+fun main(): void { _ = relinkFn(1) }
+EOF
+"$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_relink/state.db" -o "$TMP/abi_relink/app" "$TMP/abi_relink/main.sk"
+SKC_CG_TRACE=1 "$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_relink/state.db" --emit-abi "$TMP/abi_relink/abi.json" -o "$TMP/abi_relink/app" "$TMP/abi_relink/main.sk" >"$TMP/abi_relink/trace.log" 2>&1
+test -f "$TMP/abi_relink/abi.json"
+grep -E -q '^\[cg\] stage=backend/\S+ executed=false ' "$TMP/abi_relink/trace.log" || {
+  echo "FAIL: toggling --emit-abi re-executed backend stage:" >&2
+  cat "$TMP/abi_relink/trace.log" >&2
+  exit 1
+}
+grep -E -q '^\[cg\] stage=link/\S+ executed=false ' "$TMP/abi_relink/trace.log" || {
+  echo "FAIL: toggling --emit-abi re-executed link stage:" >&2
+  cat "$TMP/abi_relink/trace.log" >&2
+  exit 1
+}
+
+# 10m. frozen and nonNullable type parameter constraints emit kind="constraint"
+cat > "$TMP/abi/constraints.sk" << 'EOF'
+native value class Void
+native value class Int
+
+class ConstrainedBox<T: frozen, U: nonNullable>(t: T, u: U)
+
+@export("make_box")
+fun makeBox(x: Int): ConstrainedBox<Int, Int> {
+  ConstrainedBox(x, x)
+}
+EOF
+"$SKC" --no-std --check --emit-abi "$TMP/abi/constraints.json" "$TMP/abi/constraints.sk"
+python3 - "$TMP/abi/constraints.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+td = abi["types"]["ConstrainedBox"]
+tc = td["tparam_constraints"]
+assert tc["T"] == [{"kind": "constraint", "name": "frozen"}], tc
+assert tc["U"] == [{"kind": "constraint", "name": "nonNullable"}], tc
+PY
+
+# 10n. Referenced stdlib value classes (e.g. Int128) are emitted as leaf
+#      is_value=true entries without expanding prelude hierarchies.
+cat > "$TMP/abi/std_vc.sk" << 'EOF'
+@export("echo_i128")
+fun echoI128(x: Int128): Int128 {
+  x
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --emit-abi "$TMP/abi/std_vc.json" "$TMP/abi/std_vc.sk"
+python3 - "$TMP/abi/std_vc.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert sorted(abi["types"].keys()) == ["Int128"], abi["types"]
+td = abi["types"]["Int128"]
+assert td["kind"] == "class", td
+assert td["is_value"] is True, td
+assert td["is_native"] is True, td
+assert td["extends"] == [] and td["uses"] == [] and td["children"] == [], td
+PY
+
+# 10o. FFI-annotated class methods (@cpp_extern, @wasm_import, @ffi_mode)
+#      appear in abi.json with static/instance signatures and no subclass duplication.
+cat > "$TMP/abi/methods.sk" << 'EOF'
+mutable base class BaseHandle {
+  @cpp_extern("base_close")
+  @ffi_mode("callback_async")
+  @no_alloc
+  native fun close(): void;
+}
+
+mutable class MyHandle(id: Int) extends BaseHandle {
+  @cpp_extern("handle_create")
+  @no_alloc
+  native static fun create(seed: Int): mutable MyHandle;
+
+  @cpp_extern("handle_step")
+  @no_alloc
+  mutable native fun step(delta: Int): Int;
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --emit-abi "$TMP/abi/methods_native.json" "$TMP/abi/methods.sk"
+cat > "$TMP/abi/methods_wasm.sk" << 'EOF'
+native value class Void
+native value class Int
+
+class WasmHandle(id: Int) {
+  @wasm_import("handle_wasm_ping")
+  @no_alloc
+  native fun wasmPing(x: Int): Int;
+}
+EOF
+"$SKC" --no-std --check --target=wasm32-unknown-unknown --emit-abi "$TMP/abi/methods_wasm.json" "$TMP/abi/methods_wasm.sk"
+python3 - "$TMP/abi/methods_native.json" "$TMP/abi/methods_wasm.json" << 'PY'
+import json, sys
+nat = json.load(open(sys.argv[1]))
+wasm = json.load(open(sys.argv[2]))
+nat_syms = [i["symbol"] for i in nat["imports"]]
+assert nat_syms == ["base_close", "handle_create", "handle_step"], nat_syms
+by_sym = {i["symbol"]: i for i in nat["imports"]}
+assert by_sym["base_close"]["skip_name"] == "BaseHandle::close"
+assert by_sym["base_close"]["execution_mode"] == "callback_async"
+assert [p["name"] for p in by_sym["base_close"]["params"]] == ["this"]
+assert [p["name"] for p in by_sym["handle_create"]["params"]] == ["seed"]
+assert [p["name"] for p in by_sym["handle_step"]["params"]] == ["this", "delta"]
+assert by_sym["handle_step"]["params"][0]["mutable"] is True
+assert by_sym["handle_step"]["params"][0]["type"]["kind"] == "mutable"
+assert [i["symbol"] for i in wasm["imports"]] == ["handle_wasm_ping"], wasm["imports"]
+assert [p["name"] for p in wasm["imports"][0]["params"]] == ["this", "x"]
+PY
+
+# 10p. @bind wired end-to-end across frontend (native + alloc contract),
+#      AbiEmit, Roots, and Emit (matching symbol names in LLVM IR & abi.json).
+run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare its allocation contract'
+run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
+run_abi_neg export_default_param '@export("f") fun f(x: Int = 0): Int { x }' 'cannot have default parameter values'
+run_abi_neg bind_export_default '@bind("f") fun f{a: Int, b: Int = 1}: Int { a }' 'cannot have default parameter values'
+run_abi_neg conflict_imp_sig '@cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
+
+cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
+@bind("host_mul")
+@no_alloc
+native fun hostMul(a: Int, b: Int): Int;
+
+@bind("guest_entry")
+fun guestEntry(x: Int): Int {
+  hostMul(x, 6)
+}
+
+@bind
+fun bareBindExp(x: Int): Int {
+  x + 1
+}
+
+fun main(): void {
+  void
+}
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --emit=llvm-ir --emit-abi "$TMP/abi/bind_e2e.json" -o "$TMP/abi/bind_e2e.ll" "$TMP/abi/bind_e2e.sk"
+grep -F -q 'define i64 @guest_entry(' "$TMP/abi/bind_e2e.ll"
+grep -F -q 'define i64 @bareBindExp(' "$TMP/abi/bind_e2e.ll"
+grep -F -q 'declare i64 @host_mul(' "$TMP/abi/bind_e2e.ll"
+python3 - "$TMP/abi/bind_e2e.json" << 'PY'
+import json, sys
+abi = json.load(open(sys.argv[1]))
+assert [e["symbol"] for e in abi["exports"]] == ["bareBindExp", "guest_entry"], abi["exports"]
+assert [i["symbol"] for i in abi["imports"]] == ["host_mul"], abi["imports"]
+PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 

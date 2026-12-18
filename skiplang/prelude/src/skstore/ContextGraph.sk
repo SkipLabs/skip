@@ -96,7 +96,7 @@ class ClonePolicy{
   sourceStage: String,
   // Re-clone `sourceStage` and rebind mounts once this many shared-mount syncs
   // (`trackRebase => true`) have accumulated since the last clone/rebase.
-  // Set `<= 0` to disable automatic periodic rebase (still clones initially).
+  // Set `0` to disable automatic periodic rebase (still clones initially).
   rebaseAfterCommonEdits: Int = 64,
   // When true, maintain this stage as a data-only `OverlayContext` layered over
   // `sourceStage` (`Context::createOverlay` + incremental `advanceBase`),
@@ -1145,6 +1145,14 @@ private fun executeStageTask(
 
     runStageUpdate(spec, ctx);
     committed = ctx.clone();
+    hasRealEdit = !committed
+      .getDirsChangesAfter(existingSnap.getTick())
+      .isEmpty();
+    nextEditCount = if (hasRealEdit) {
+      inv.editCount + 1
+    } else {
+      inv.editCount
+    };
     nextState = SysStageStateFile(
       spec.deps,
       curDepGens,
@@ -1153,7 +1161,7 @@ private fun executeStageTask(
       committed.getTick(),
       task.commitId,
       spec.clonePolicy,
-      inv.editCount + 1,
+      nextEditCount,
       inv.sourceEditCount,
       inv.sourceLineageGen,
     );
@@ -1332,6 +1340,12 @@ mutable class ContextGraph private {
       invariant(
         cp.sourceStage != id,
         `ContextGraph stage '${id}' cannot clone from itself`,
+      );
+      invariant(
+        cp.rebaseAfterCommonEdits >= 0,
+        `ContextGraph stage '${id}' clonePolicy.rebaseAfterCommonEdits must be >= 0 (got ${
+          cp.rebaseAfterCommonEdits
+        })`,
       )
     });
     this.!pendingRemovals = this.pendingRemovals.remove(id);
@@ -1587,30 +1601,48 @@ mutable class ContextGraph private {
 
     // 1. Pin a single global `Contexts` root for the entire run so the System
     //    Context and every stage snapshot are read consistently and stay pinned
-    //    across `parallelMapRun` until after the CAS commit in Step 4.
-    pinnedContexts: ?Contexts = if (
-      this.durability.isPersistent() &&
-      gHasContext()
-    ) {
-      Some(gUnsafeContextsGet())
-    } else {
-      None()
-    };
-    try {
-      res = this.runWithPinnedContexts(
-        pinnedContexts,
+    //    across `parallelMapRun` until after the CAS commit in Step 4. On a
+    //    concurrent persistent commit conflict, re-pin the latest root and
+    //    retry up to `kMaxCasAttempts` times before failing.
+    if (!this.durability.isPersistent()) {
+      return this.runWithPinnedContexts(
+        None(),
         requested,
         inputs,
         workers,
         effectivePrune,
-      );
-      pinnedContexts.each(c -> gUnsafeFree(c));
-      res
-    } catch {
-    | exn ->
-      pinnedContexts.each(c -> gUnsafeFree(c));
-      throw exn
-    }
+      ).fromSome("In-memory ContextGraph run cannot conflict")
+    };
+    maxAttempts = 16;
+    for (_attempt in Range(0, maxAttempts)) {
+      pinnedContexts: ?Contexts = if (gHasContext()) {
+        Some(gUnsafeContextsGet())
+      } else {
+        None()
+      };
+      resOpt = try {
+        r = this.runWithPinnedContexts(
+          pinnedContexts,
+          requested,
+          inputs,
+          workers,
+          effectivePrune,
+        );
+        pinnedContexts.each(c -> gUnsafeFree(c));
+        r
+      } catch {
+      | exn ->
+        pinnedContexts.each(c -> gUnsafeFree(c));
+        throw exn
+      };
+      resOpt match {
+      | Some(res) -> return res
+      | None() -> void
+      }
+    };
+    invariant_violation(
+      `ContextGraph concurrent commit conflict persisted after ${maxAttempts} attempts`,
+    )
   }
 
   private mutable fun runWithPinnedContexts(
@@ -1619,7 +1651,7 @@ mutable class ContextGraph private {
     inputs: readonly Map<String, mutable TxContext ~> void>,
     workers: Int,
     pruneOmitted: Bool,
-  ): ContextGraphRunResult {
+  ): ?ContextGraphRunResult {
     memStrategy = this.durability.defaultMemoryStrategy();
 
     // 1a. Load (or create) the reactive System Context from `Contexts.system`.
@@ -1797,77 +1829,128 @@ mutable class ContextGraph private {
     // Re-home any persisted `PeerCloneGroup` stages not registered in this
     // builder whose `clonePolicy.sourceStage` was removed or demoted so
     // `/sys/stages/` remains valid and keeps star topology across partial
-    // `removeStage(primary)` calls.
-    // Pass 1: Prefer electing an unregistered peer that already has a
-    // committed snapshot before falling back to uncommitted specs.
-    for (existingId in prevStageIds) {
-      if (
-        !removedIdSet.contains(existingId) &&
-        !this.stages.containsKey(existingId) &&
-        hasCommittedSnap(existingId)
-      ) {
-        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
-          ps.peerGroup.each(g -> {
-            if (!groupPrimaries.containsKey(g)) {
-              groupPrimaries.set(g, existingId);
-              if (ps.clonePolicy.isSome()) {
-                stagesDir.writeArray(
-                  sysCtx,
-                  SID(existingId),
-                  Array[ps with {clonePolicy => None()}],
-                )
-              }
-            }
-          })
-        )
-      }
+    // `removeStage(primary)` calls without introducing mount/clone cycles.
+    survivingDeps = mutable Map<String, Array<StageMountDep>>[];
+    for (id in this.stageOrder) {
+      survivingDeps.set(id, resolvedSpecs[id].deps)
     };
-    // Pass 2: Re-point all remaining unregistered peers to their group's
-    // primary (or elect a fallback primary if none had a committed snapshot).
     for (existingId in prevStageIds) {
       if (
         !removedIdSet.contains(existingId) &&
         !this.stages.containsKey(existingId)
       ) {
         stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
-          ps.peerGroup.each(g ->
+          survivingDeps.set(existingId, ps.deps)
+        )
+      }
+    };
+    survivingDepsFrozen = survivingDeps.chill();
+    isMountAncestor = (ancestor: String, node: String) ~> {
+      if (ancestor == node) return false;
+      visited = SortedSet<String>[];
+      work = mutable Vector<String>[node];
+      found = false;
+      while (!work.isEmpty()) {
+        cur = work.pop();
+        survivingDepsFrozen.maybeGet(cur).each(deps ->
+          for (dep in deps) {
+            up = dep.upstream();
+            if (up == ancestor) {
+              !found = true;
+              break void
+            };
+            if (!visited.contains(up)) {
+              !visited = visited.set(up);
+              work.push(up)
+            }
+          }
+        );
+        if (found) break void
+      };
+      found
+    };
+
+    unregisteredPeers = mutable Vector<
+      (String, SysStageSpecFile, String, ?ClonePolicy),
+    >[];
+    peersByGroup = mutable Map<String, mutable Vector<String>>[];
+    for (existingId in prevStageIds) {
+      if (
+        !removedIdSet.contains(existingId) &&
+        !this.stages.containsKey(existingId)
+      ) {
+        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
+          ps.peerGroup.each(g -> {
+            peersByGroup.getOrAdd(g, () -> mutable Vector[]).push(existingId);
             ps.clonePolicy match {
             | Some(cp) ->
               if (
                 removedIdSet.contains(cp.sourceStage) ||
                 groupPrimaries.maybeGet(g) != Some(cp.sourceStage)
               ) {
-                nextPolicy = groupPrimaries.maybeGet(g) match {
-                | Some(primaryId) if (primaryId != existingId) ->
-                  Some(cp with {sourceStage => primaryId})
-                | _ ->
-                  groupPrimaries.set(g, existingId);
-                  None()
-                };
-                stagesDir.writeArray(
-                  sysCtx,
-                  SID(existingId),
-                  Array[ps with {clonePolicy => nextPolicy}],
-                )
+                unregisteredPeers.push((existingId, ps, g, Some(cp)))
               }
-            | None() ->
-              groupPrimaries.maybeGet(g).each(primaryId -> {
-                if (primaryId != existingId) {
-                  stagesDir.writeArray(
-                    sysCtx,
-                    SID(existingId),
-                    Array[
-                      ps with {
-                        clonePolicy => Some(
-                          ClonePolicy{sourceStage => primaryId},
-                        ),
-                      },
-                    ],
-                  )
-                }
-              })
+            | None() -> unregisteredPeers.push((existingId, ps, g, None()))
             }
-          )
+          })
+        )
+      }
+    };
+    // Pass 1: for any group lacking a primary, elect an ancestor-free peer
+    // (preferring committed snapshots) so re-homing siblings onto it cannot
+    // introduce a dependency cycle.
+    for (g => members in peersByGroup) {
+      if (!groupPrimaries.containsKey(g)) {
+        bestOpt: ?(Int, String) = None();
+        for (cand in members) {
+          hasGroupAncestor = members.any(other ->
+            other != cand && isMountAncestor(other, cand)
+          );
+          committed = hasCommittedSnap(cand);
+          rank = if (!hasGroupAncestor && committed) {
+            0
+          } else if (!hasGroupAncestor) {
+            1
+          } else if (committed) {
+            2
+          } else {
+            3
+          };
+          better = bestOpt match {
+          | None() -> true
+          | Some((bestRank, _)) -> rank < bestRank
+          };
+          if (better) {
+            !bestOpt = Some((rank, cand))
+          }
+        };
+        bestOpt.each(p -> groupPrimaries.set(g, p.i1))
+      }
+    };
+    // Pass 2: re-home each unregistered peer onto the group primary unless
+    // doing so would create a cycle (`existingId` is a mount ancestor of
+    // `primaryId`), in which case promote `existingId` to standalone.
+    for ((existingId, ps, g, cpOpt) in unregisteredPeers) {
+      nextPolicy = groupPrimaries.maybeGet(g) match {
+      | Some(
+        primaryId,
+      ) if (
+        primaryId != existingId &&
+        !isMountAncestor(existingId, primaryId)
+      ) ->
+        Some(
+          cpOpt match {
+          | Some(cp) -> cp with {sourceStage => primaryId}
+          | None() -> ClonePolicy{sourceStage => primaryId}
+          },
+        )
+      | _ -> None()
+      };
+      if (nextPolicy != ps.clonePolicy) {
+        stagesDir.writeArray(
+          sysCtx,
+          SID(existingId),
+          Array[ps with {clonePolicy => nextPolicy}],
         )
       }
     };
@@ -2203,7 +2286,7 @@ mutable class ContextGraph private {
           Array[this.slotPrefix],
           sysEntries,
         );
-        invariant(committed, "ContextGraph concurrent commit conflict detected")
+        if (!committed) return None()
       }
     } else {
       for ((id, ctx) in dirtyCommits) {
@@ -2239,7 +2322,7 @@ mutable class ContextGraph private {
     this.!pendingRemovals = SortedSet[];
 
     for (cb in allOnCommit) cb();
-    ContextGraphRunResult(statsOut.chill())
+    Some(ContextGraphRunResult(statsOut.chill()))
   }
 
   // Removes all stage snapshots (from `Contexts.named`) and the reactive System

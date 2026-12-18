@@ -427,8 +427,8 @@ fun type(remove_aliases: Bool, pty: NAst.Type_): O.Type {
 
 fun type__(remove_aliases: Bool, pos: FileRange, x: NAst.Type__): O.Type {
   x match {
-  | NAst.Tfrozen _
-  | NAst.TnonNullable _
+  | NAst.Tfrozen _ -> O.Type(pos, O.Tfrozen())
+  | NAst.TnonNullable _ -> O.Type(pos, O.TnonNullable())
   | NAst.Tnever _
   | NAst.Tanything() ->
     O.Type(pos, O.Tany())
@@ -1576,7 +1576,10 @@ fun unwrap_named(ty: O.Type): O.Type {
 
 fun abi_types_equal(t1: O.Type, t2: O.Type): Bool {
   (unwrap_named(t1).ty, unwrap_named(t2).ty) match {
-  | (O.Tany(), O.Tany()) -> true
+  | (O.Tany(), O.Tany())
+  | (O.Tfrozen(), O.Tfrozen())
+  | (O.TnonNullable(), O.TnonNullable()) ->
+    true
   | (O.Tapply(n1, a1), O.Tapply(n2, a2)) ->
     n1 == n2 &&
       a1.size() == a2.size() &&
@@ -1594,6 +1597,8 @@ fun abi_types_equal(t1: O.Type, t2: O.Type): Bool {
   | (O.Tdefault(i1), O.Tdefault(i2)) ->
     abi_types_equal(i1, i2)
   | (O.Tany(), _)
+  | (O.Tfrozen(), _)
+  | (O.TnonNullable(), _)
   | (O.Tapply _, _)
   | (O.TsetElt _, _)
   | (O.Tfun _, _)
