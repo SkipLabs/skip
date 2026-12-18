@@ -8,6 +8,7 @@ import type {
   Context,
   EagerCollection,
   Entry,
+  ExternalService,
   LazyCollection,
   LazyCompute,
   Mapper,
@@ -1201,8 +1202,8 @@ export function initAsyncTests(
     });
     const saved = new Map<number, number[]>();
     const gatedStore: Store<number, number> = {
-      async load(): Promise<Entry<number, number>[]> {
-        return Array.from(saved.entries());
+      load(): Promise<Entry<number, number>[]> {
+        return Promise.resolve(Array.from(saved.entries()));
       },
       async save(entries: Entry<number, number>[]): Promise<void> {
         markSaveEntered();
@@ -1217,6 +1218,7 @@ export function initAsyncTests(
       implements Mapper<number, number, number, number>
     {
       constructor(private readonly other: EagerCollection<number, number>) {}
+
       mapEntry(
         key: number,
         values: Values<number>,
@@ -1228,19 +1230,37 @@ export function initAsyncTests(
         return Array([key, ctx.asyncCall(DoubleAsync, v1 + v2)]);
       }
     }
+    let pushExt!: (
+      entries: Entry<number, number>[],
+      isInit: boolean,
+    ) => Promise<void>;
+    const extService: ExternalService = {
+      subscribe(_instance, _resource, _params, callbacks) {
+        pushExt = (entries, isInit) => callbacks.update(entries, isInit);
+        return Promise.resolve();
+      },
+      unsubscribe() {},
+      shutdown() {
+        return Promise.resolve();
+      },
+    };
     const persistedService = {
       inputs: {
         input1: new InputDefinition<number, number>([], gatedStore),
-        input2: new InputDefinition<number, number>(),
       },
+      externalServices: { ext: extService },
       resources: { multi: MultiInputResource },
-      createGraph(inputCollections: TwoNumInputs) {
+      createGraph(
+        inputCollections: { input1: EagerCollection<number, number> },
+        ctx: Context,
+      ) {
+        const extCol = ctx.useExternalResource<number, number>({
+          service: "ext",
+          identifier: "side",
+        });
         return {
-          input1: inputCollections.input1.map(
-            MapPersistedConvergent,
-            inputCollections.input2,
-          ),
-          input2: inputCollections.input2,
+          input1: inputCollections.input1.map(MapPersistedConvergent, extCol),
+          input2: extCol,
         };
       },
     };
@@ -1252,8 +1272,9 @@ export function initAsyncTests(
       w1 = service.update("input1", [[1, [10]]]);
       await saveEntered;
 
-      // While W1 is awaiting store I/O, a concurrent non-persisted write advances main.
-      await service.update("input2", [[1, [5]]]);
+      // While W1 is awaiting store I/O (holding #txCommitMutex), an external
+      // CollectionWriter update advances main concurrently.
+      await pushExt([[1, [5]]], false);
 
       // Let store.save() finish: merge() must run mergeAsync so the newly needed
       // DoubleAsync(15) call during DefaultForkSynchronizer merge converges cleanly.
@@ -1293,7 +1314,10 @@ export function initAsyncTests(
     let req: Promise<Entry<number, number>[]> | undefined;
     try {
       req = service.getAll("gated");
-      await waitForGate(reachedGate, req);
+      await waitForGate(
+        reachedGate,
+        req.then(() => undefined),
+      );
       const settled = req.then(
         () => ({ ok: true as const }),
         (err: unknown) => ({ ok: false as const, err }),
@@ -1324,7 +1348,7 @@ export function initAsyncTests(
     const service = await initService(asyncConcurrentService);
     let txUpdate: Promise<void> | undefined;
     try {
-      const tx = await service.startTransaction();
+      const tx = service.startTransaction();
       txUpdate = tx.update("input", [[1, [0]]]);
       await waitForGate(reachedGate, txUpdate);
       const settled = txUpdate.then(
@@ -1358,7 +1382,10 @@ export function initAsyncTests(
         values: Values<number>,
         ctx: Context,
       ): Iterable<[number, number]> {
-        return Array([key, values.getUnique() + ctx.asyncCall(GatedAsync, key)]);
+        return Array([
+          key,
+          values.getUnique() + ctx.asyncCall(GatedAsync, key),
+        ]);
       }
     }
     const snapService = {
@@ -1371,7 +1398,7 @@ export function initAsyncTests(
     const service = await initService(snapService);
     let txUpdate: Promise<void> | undefined;
     try {
-      const tx = await service.startTransaction();
+      const tx = service.startTransaction();
       const entries: Entry<number, number>[] = [[1, [10]]];
       txUpdate = tx.update("input", entries);
       await waitForGate(reachedGate, txUpdate);
@@ -1381,7 +1408,11 @@ export function initAsyncTests(
       await txUpdate;
       // Read-your-own-writes and committed value must both reflect the snapshot (10 + (1 + 1) = 12).
       expect(await tx.getArray("asyncCall", 1)).toEqual([12]);
-      await tx.commit();
+      const reachedCommitGate = createGate();
+      const commitPromise = tx.commit();
+      await waitForGate(reachedCommitGate, commitPromise);
+      releaseGate();
+      await commitPromise;
       expect(await service.getArray("asyncCall", 1)).toEqual([12]);
     } finally {
       releaseGate();

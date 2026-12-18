@@ -682,7 +682,11 @@ function validateAsyncFunctionParam(
       "AsyncFunction parameters cannot contain reactive collections.",
     );
   }
-  if (value === null || typeof value === "boolean" || typeof value === "string") {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
     return;
   }
   if (typeof value === "number") {
@@ -1946,7 +1950,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
       const fork = this.fork(uuid);
       this.#refs.setGCConfigProvider(uuid, provider);
       const registeredHandles: Handle<ServiceDefinition>[] = [];
-      let merged = false;
+      const state = { merged: false };
       try {
         const streamsToClose = await fork._reload(
           definition,
@@ -1962,7 +1966,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
             );
           }
           await fork.mergeAsync(streamsToClose, false, asyncState);
-          merged = true;
+          state.merged = true;
           this.#definition = definition;
           this.#refs.bumpReloadGen(this.#serviceId);
         });
@@ -1974,7 +1978,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
         this.#refs.setGCConfigProvider(this.forkName, provider);
         this.closeResourceStreams(streamsToClose);
       } catch (ex: unknown) {
-        if (!merged) {
+        if (!state.merged) {
           try {
             fork.abortFork();
           } catch (_: unknown) {

@@ -748,8 +748,12 @@ describe("ToBinding", () => {
           seenHandles.push(fnHandle);
           // getInfo runs synchronously inside SkipRuntime_Context__asyncCall while
           // the temporary handle is still registered.
-          const infoPtr = toBinding.SkipRuntime_AsyncFunction__getInfo(fnHandle);
-          expect(converter.importJSON(infoPtr as Pointer<Internal.CJSON>)).toBeDefined();
+          const infoPtr =
+            toBinding.SkipRuntime_AsyncFunction__getInfo(fnHandle);
+          expect(
+            converter.importJSON(infoPtr as Pointer<Internal.CJSON>) !==
+              undefined,
+          ).toEqual(true);
           if (mode === "throw") {
             throw new Error("boom in asyncCall");
           }
@@ -761,8 +765,8 @@ describe("ToBinding", () => {
       });
 
       class SampleAsync implements AsyncFunction<number, number> {
-        async compute(key: number): Promise<number> {
-          return key * 2;
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key * 2);
         }
       }
 
@@ -824,9 +828,6 @@ describe("ToBinding", () => {
         shutdown() {
           return Promise.resolve();
         },
-        isConnected() {
-          return true;
-        },
       };
       const defA = new ServiceDefinition(makeService({ ext: extA }));
       toBinding.registerServiceDefinitionId(defA, "svc-A");
@@ -844,7 +845,7 @@ describe("ToBinding", () => {
         converter.exportJSON({}),
       );
       await toBinding.deleteHandle(subPromiseHdl);
-      expect(capturedUpdate).toBeDefined();
+      expect(capturedUpdate !== undefined).toEqual(true);
       await capturedUpdate!();
       expect(writerUpdates).toEqual(1);
 
@@ -867,6 +868,15 @@ describe("ToBinding", () => {
         SkipRuntime_initService: () => {
           initCalls++;
           if (initCalls === 1) {
+            toBinding.rememberAsyncFunction(
+              999 as Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+              {
+                compute: async () => {
+                  await gate;
+                  return 1;
+                },
+              },
+            );
             return converter.exportJSON({
               pendingCalls: [{ callId: "c1", function: 999, input: 1 }],
             });
@@ -875,23 +885,6 @@ describe("ToBinding", () => {
         },
         SkipRuntime_closeService: () => toBinding.register(Promise.resolve()),
       });
-      // Inject a fake function into currentAsync during first init attempt.
-      const origInit = toBinding.binding.SkipRuntime_initService;
-      toBinding.binding.SkipRuntime_initService = (s) => {
-        const res = origInit(s);
-        if (initCalls === 1) {
-          toBinding.rememberAsyncFunction(
-            999 as Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-            {
-              compute: async () => {
-                await gate;
-                return 1;
-              },
-            },
-          );
-        }
-        return res;
-      };
 
       const otherHandle = toBinding.register(
         new ServiceDefinition(makeService()),
@@ -926,8 +919,7 @@ describe("ToBinding", () => {
           reloadHandle = h;
           return 1 as unknown as Pointer<Internal.Service>;
         },
-        SkipRuntime_Runtime__reload: () =>
-          converter.exportJSON([[], []]),
+        SkipRuntime_Runtime__reload: () => converter.exportJSON([[], []]),
         SkipRuntime_Runtime__merge: () => {
           // Simulate concurrent close marking service closed right as merge commits.
           toBinding.markServiceClosed(serviceId);
@@ -969,8 +961,9 @@ describe("ToBinding", () => {
 
       class ParamAsync implements AsyncFunction<number, number> {
         constructor(readonly _param: unknown) {}
-        async compute(key: number): Promise<number> {
-          return key;
+
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key);
         }
       }
 

@@ -167,7 +167,10 @@ function cloneJson<T extends Json | null>(value: T): T {
   return copy as unknown as T;
 }
 
-function cloneStrictJson(value: unknown, seen = new Set<object>()): Json | null {
+function cloneStrictJson(
+  value: unknown,
+  seen = new Set<object>(),
+): Json | null {
   if (value === undefined) {
     throw new SkipError("Expected a JSON-serializable value, got undefined.");
   }
