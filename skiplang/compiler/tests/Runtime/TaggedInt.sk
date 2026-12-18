@@ -2667,6 +2667,424 @@ fun testChunkAllocBeforeRangeCheckTrap(): void {
   invariant(a.b == "first" && b.b == "second", "chunk live after trap GC");
 }
 
+type AdvByteAlias = Int8;
+
+@tagged_int
+class AdvAliasByte(
+  v: AdvByteAlias,
+)
+
+@tagged_int("7")
+class AdvDefSmall(
+  v: Int = 5,
+)
+
+@tagged_int("7")
+class AdvNamedSmall{
+  v: Int,
+}
+
+@tagged_int("1")
+class AdvS1(
+  v: Int,
+)
+
+@tagged_int("1")
+class AdvU1(
+  v: UInt8,
+)
+
+@tagged_int("8")
+class AdvS8FromInt(
+  v: Int,
+)
+
+@tagged_int("8")
+class AdvU8FromU64(
+  v: UInt64,
+)
+
+@tagged_int("16")
+class AdvU16FromU64(
+  v: UInt64,
+)
+
+@tagged_int("32")
+class AdvU32FromU64(
+  v: UInt64,
+)
+
+@tagged_int("63")
+class AdvS63(
+  v: Int,
+)
+
+@tagged_int("63")
+class AdvU63(
+  v: UInt64,
+)
+
+@tagged_int("31")
+class AdvU31(
+  v: UInt32,
+)
+
+@tagged_int("7")
+class AdvAsciiChar(
+  c: Char,
+)
+
+@tagged_int("7")
+class AdvS7I8(
+  v: Int8,
+) uses Orderable, Hashable
+
+@tagged_int("12")
+class AdvS12I16(
+  v: Int16,
+) uses Orderable, Hashable
+
+const kAdvS7: Small7 = Small7(-64);
+const kAdvOptS7Some: ?Small7 = Some(Small7(63));
+const kAdvOptS7None: ?Small7 = None();
+const kAdvArrS7: Array<Small7> = Array[Small7(-64), Small7(0), Small7(63)];
+const kAdvArrOptS7: Array<?Small7> = Array[
+  None(),
+  Some(Small7(-64)),
+  Some(Small7(0)),
+  Some(Small7(63)),
+];
+
+value class AdvTwoInts(a: Int, b: Int) uses Equality
+
+base class AdvDiamondTop {
+  fun pair(): AdvTwoInts;
+  fun shared(): Int {
+    123
+  }
+}
+
+base class AdvDiamondMidA extends AdvDiamondTop
+base class AdvDiamondMidB extends AdvDiamondTop
+
+@tagged_int("8")
+class AdvLeafA1(
+  v: Int,
+) extends AdvDiamondMidA {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v, this.v + 1)
+  }
+}
+
+@tagged_int("8")
+class AdvLeafA2(
+  v: UInt8,
+) extends AdvDiamondMidA {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.toInt(), 2)
+  }
+}
+
+@tagged_int("8")
+class AdvLeafB1(
+  v: Int8,
+) extends AdvDiamondMidB {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.toInt(), 3)
+  }
+}
+
+@tagged_int("7")
+class AdvLeafB2(
+  v: Char,
+) extends AdvDiamondMidB {
+  fun pair(): AdvTwoInts {
+    AdvTwoInts(this.v.code(), 4)
+  }
+}
+
+@no_inline
+fun advMatchMid(t: AdvDiamondTop): String {
+  t match {
+  | AdvDiamondMidA _ -> "A"
+  | AdvDiamondMidB _ -> "B"
+  }
+}
+
+@no_inline
+fun advCallPair(t: AdvDiamondTop): AdvTwoInts {
+  t.pair()
+}
+
+@no_inline
+fun advCallShared(t: AdvDiamondTop): Int {
+  t.shared()
+}
+
+base class AdvGenBox<+T>(v: T)
+@tagged_int("7")
+class AdvSmallIntBox extends AdvGenBox<Int>
+@tagged_int("7")
+class AdvSmallUIntBox extends AdvGenBox<UInt64>
+
+base class AdvValBase(v: Int)
+@tagged_int("7")
+class AdvNarrow7 extends AdvValBase
+@tagged_int("16")
+class AdvNarrow16 extends AdvValBase
+@tagged_int
+class AdvWide64 extends AdvValBase
+class AdvHeapVal extends AdvValBase
+
+@no_inline
+fun advUpdateVal(b: AdvValBase, v: Int): AdvValBase {
+  b with {v}
+}
+
+@no_inline
+fun advSumNarrowArr(a: Array<AdvValBase>): Int {
+  s = 0;
+  for (x in a) !s = s + x.v;
+  s
+}
+
+@gc
+@no_inline
+fun advGcMakeSmall7(x: Int): Small7 {
+  Small7(x)
+}
+
+fun advGenSmall(n: Int): mutable Iterator<Small7> {
+  for (i in Range(0, n)) yield Small7(i - 10)
+}
+
+class AdvTaggedKey(k: AdvS7I8) extends SKStore.Key {
+  fun toString(): String {
+    this.k.v.toInt().toString()
+  }
+}
+
+class AdvTaggedFile(opt: ?AdvS12I16, cb: AdvValBase) extends SKStore.File
+
+@no_inline
+fun advId<T>(x: T): T {
+  x
+}
+
+fun testAdversarialTaggedIntCoverage(): void {
+  // Type alias, default param, named field, global constants
+  invariant(AdvAliasByte(Int8::truncate(-128)).v.toInt() == -128, "alias byte");
+  invariant(AdvDefSmall().v == 5, "default param");
+  invariant(AdvNamedSmall{v => -64}.v == -64, "named field");
+  invariant(kAdvS7.v == -64, "const KTaggedInt");
+  invariant(
+    kAdvOptS7Some.fromSome().v == 63 && kAdvOptS7None.isNone(),
+    "const ?KTaggedInt",
+  );
+  invariant(
+    kAdvArrS7[0].v == -64 && kAdvArrS7[2].v == 63,
+    "const Array<KTaggedInt>",
+  );
+  invariant(
+    kAdvArrOptS7[0].isNone() && kAdvArrOptS7[1].fromSome().v == -64,
+    "const Array<?KTaggedInt>",
+  );
+
+  // Full-width FlagStyle vs IntSentinelStyle boundaries
+  os1a: ?AdvS1 = Some(AdvS1(advId(-1)));
+  os1b: ?AdvS1 = Some(AdvS1(advId(0)));
+  os1n: ?AdvS1 = None();
+  invariant(
+    os1a.fromSome().v == -1 && os1b.fromSome().v == 0 && os1n.isNone(),
+    "S1 Option",
+  );
+  ou1a: ?AdvU1 = Some(AdvU1(advId(UInt8::truncate(1))));
+  ou1b: ?AdvU1 = Some(AdvU1(advId(UInt8::truncate(0))));
+  ou1n: ?AdvU1 = None();
+  invariant(
+    ou1a.fromSome().v.toInt() == 1 &&
+      ou1b.fromSome().v.toInt() == 0 &&
+      ou1n.isNone(),
+    "U1 Option",
+  );
+  os8: ?AdvS8FromInt = Some(AdvS8FromInt(advId(-128)));
+  invariant(os8.isSome() && os8.fromSome().v == -128, "S8 FlagStyle -128");
+  ou8a: ?AdvU8FromU64 = Some(AdvU8FromU64(advId(UInt64::truncate(128))));
+  ou8b: ?AdvU8FromU64 = Some(AdvU8FromU64(advId(UInt64::truncate(255))));
+  invariant(
+    ou8a.fromSome().v.toInt() == 128 && ou8b.fromSome().v.toInt() == 255,
+    "U8 FlagStyle",
+  );
+  ou16: ?AdvU16FromU64 = Some(AdvU16FromU64(advId(UInt64::truncate(32768))));
+  invariant(ou16.fromSome().v.toInt() == 32768, "U16 FlagStyle");
+  ou32: ?AdvU32FromU64 = Some(
+    AdvU32FromU64(advId(UInt64::truncate(0x80000000))),
+  );
+  invariant(ou32.fromSome().v.toInt() == 0x80000000, "U32 FlagStyle");
+  os63Min: ?AdvS63 = Some(AdvS63(advId(-(1).shl(62))));
+  os63Max: ?AdvS63 = Some(AdvS63(advId((1).shl(62) - 1)));
+  os63None: ?AdvS63 = None();
+  invariant(
+    os63Min.fromSome().v == -(1).shl(62) &&
+      os63Max.fromSome().v == (1).shl(62) - 1 &&
+      os63None.isNone(),
+    "S63 Option",
+  );
+  ou63Max: ?AdvU63 = Some(AdvU63(advId(UInt64::truncate(Int::max))));
+  ou63None: ?AdvU63 = None();
+  invariant(
+    ou63Max.fromSome().v.toInt() == Int::max && ou63None.isNone(),
+    "U63 Option",
+  );
+  caughtU63 = try {
+    _ = AdvU63(advId(UInt64::truncate(Int::min)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtU63, "U63 overflow trap");
+  ou31Max: ?AdvU31 = Some(AdvU31(advId(UInt32::truncate(0x7FFFFFFF))));
+  ou31None: ?AdvU31 = None();
+  invariant(
+    ou31Max.fromSome().v.toInt() == 0x7FFFFFFF && ou31None.isNone(),
+    "U31 Option",
+  );
+  caughtU31 = try {
+    _ = AdvU31(advId(UInt32::truncate(0x80000000)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtU31, "U31 overflow trap");
+  oAscii: ?AdvAsciiChar = Some(AdvAsciiChar(advId('\x7f')));
+  oAsciiN: ?AdvAsciiChar = None();
+  invariant(oAscii.fromSome().c == '\x7f' && oAsciiN.isNone(), "AsciiChar");
+  caughtAscii = try {
+    _ = AdvAsciiChar(advId(Char::fromCode(0x80)));
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtAscii, "AsciiChar trap");
+
+  // Diamond hierarchy, non-final match, multi-scalar virtual return, shared method
+  tops: Array<AdvDiamondTop> = Array[
+    AdvLeafA1(-128),
+    AdvLeafA2(UInt8::truncate(255)),
+    AdvLeafB1(Int8::truncate(-128)),
+    AdvLeafB2('Z'),
+  ];
+  invariant(
+    advMatchMid(tops[0]) == "A" &&
+      advMatchMid(tops[1]) == "A" &&
+      advMatchMid(tops[2]) == "B" &&
+      advMatchMid(tops[3]) == "B",
+    "diamond non-final match",
+  );
+  invariant(
+    advCallPair(tops[0]) == AdvTwoInts(-128, -127) &&
+      advCallPair(tops[1]) == AdvTwoInts(255, 2) &&
+      advCallPair(tops[2]) == AdvTwoInts(-128, 3) &&
+      advCallPair(tops[3]) == AdvTwoInts('Z'.code(), 4),
+    "diamond multi-scalar virtual",
+  );
+  invariant(
+    advCallShared(tops[0]) == 123 && advCallShared(tops[3]) == 123,
+    "diamond shared method",
+  );
+
+  // Generic base class
+  gi: AdvGenBox<Int> = AdvSmallIntBox(-64);
+  gu: AdvGenBox<UInt64> = AdvSmallUIntBox(UInt64::truncate(127));
+  invariant(gi.v == -64 && gu.v.toInt() == 127, "generic base class");
+
+  // Mixed narrow/wide/heap `with` + covariant Array<Sub> -> Array<Base>
+  invariant(advUpdateVal(AdvNarrow7(1), -64).v == -64, "mixed with Narrow7 ok");
+  caughtN7 = try {
+    _ = advUpdateVal(AdvNarrow7(1), 64);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtN7, "mixed with Narrow7 trap");
+  invariant(
+    advUpdateVal(AdvNarrow16(1), 32767).v == 32767,
+    "mixed with Narrow16 ok",
+  );
+  caughtN16 = try {
+    _ = advUpdateVal(AdvNarrow16(1), 32768);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtN16, "mixed with Narrow16 trap");
+  invariant(
+    advUpdateVal(AdvWide64(1), Int::max).v == Int::max &&
+      advUpdateVal(AdvWide64(Int::max), 5).v == 5 &&
+      advUpdateVal(AdvHeapVal(1), Int::min).v == Int::min,
+    "mixed with Wide64 & HeapVal",
+  );
+  narrowArr: Array<AdvNarrow7> = Array[
+    AdvNarrow7(-10),
+    AdvNarrow7(20),
+    AdvNarrow7(5),
+  ];
+  invariant(advSumNarrowArr(narrowArr) == 15, "covariant Array<Sub>");
+
+  // @gc unwind + generator + Concrete<Small7> + Vector<?S7> + SKStore
+  invariant(advGcMakeSmall7(-64).v == -64, "@gc ok");
+  caughtGc = try {
+    _ = advGcMakeSmall7(64);
+    false
+  } catch {
+  | _ -> true
+  };
+  invariant(caughtGc, "@gc trap");
+  genSum = 0;
+  for (s in advGenSmall(20)) !genSum = genSum + s.v;
+  invariant(genSum == -10, "generator KTaggedInt");
+  cls = class(Small7(7));
+  invariant(cls(7).v == 7, "Concrete<Small7>");
+  vec = mutable Vector<?AdvS7I8>[];
+  for (i in Range(-64, 64)) {
+    if (i % 3 == 0) vec.push(None()) else {
+      vec.push(Some(AdvS7I8(Int8::truncate(i))))
+    }
+  };
+  vec.sort();
+  noneCount = 0;
+  for (x in vec) if (x.isNone()) !noneCount = noneCount + 1;
+  invariant(noneCount == 43, "Vector<?AdvS7I8> sort");
+
+  ctx = SKStore.Context::mcreate{};
+  dir = ctx.mkdir(
+    AdvTaggedKey::keyType,
+    AdvTaggedFile::type,
+    SKStore.DirName::create("/adv_tagged/"),
+    Array[
+      (
+        AdvTaggedKey(AdvS7I8(Int8::truncate(-64))),
+        AdvTaggedFile(None(), AdvNarrow7(-5)),
+      ),
+      (
+        AdvTaggedKey(AdvS7I8(Int8::truncate(63))),
+        AdvTaggedFile(
+          Some(AdvS12I16(Int16::truncate(-2048))),
+          AdvNarrow16(12345),
+        ),
+      ),
+    ],
+  );
+  ctx.update();
+  f1 = dir.get(ctx, AdvTaggedKey(AdvS7I8(Int8::truncate(-64))));
+  f2 = dir.get(ctx, AdvTaggedKey(AdvS7I8(Int8::truncate(63))));
+  invariant(f1.opt.isNone() && f1.cb.v == -5, "SKStore tagged 1");
+  invariant(
+    f2.opt.fromSome().v.toInt() == -2048 && f2.cb.v == 12345,
+    "SKStore tagged 2",
+  );
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2684,6 +3102,8 @@ fun main(): void {
   testTaggedSubclassCoexistsWithArraySequence();
   localGC();
   testChunkAllocBeforeRangeCheckTrap();
+  localGC();
+  testAdversarialTaggedIntCoverage();
   localGC();
   testSingle();
   localGC();
