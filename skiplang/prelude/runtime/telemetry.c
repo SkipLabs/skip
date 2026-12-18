@@ -628,6 +628,43 @@ static void sk_telem_append_hex128(sk_telem_ev_t* ev, uint64_t hi,
   sk_telem_append_bytes(ev, out, 32);
 }
 
+static size_t sk_telem_utf8_seq_len(const char* s, size_t n, size_t i) {
+  unsigned char b0 = (unsigned char)s[i];
+  if (b0 >= 0xC2 && b0 <= 0xDF) {
+    if (i + 1 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      if ((b1 & 0xC0) == 0x80) return 2;
+    }
+    return 0;
+  }
+  if (b0 >= 0xE0 && b0 <= 0xEF) {
+    if (i + 2 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      unsigned char b2 = (unsigned char)s[i + 2];
+      if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+        if (b0 == 0xE0 && b1 < 0xA0) return 0;   // overlong
+        if (b0 == 0xED && b1 >= 0xA0) return 0;  // UTF-16 surrogate
+        return 3;
+      }
+    }
+    return 0;
+  }
+  if (b0 >= 0xF0 && b0 <= 0xF4) {
+    if (i + 3 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      unsigned char b2 = (unsigned char)s[i + 2];
+      unsigned char b3 = (unsigned char)s[i + 3];
+      if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+        if (b0 == 0xF0 && b1 < 0x90) return 0;   // overlong
+        if (b0 == 0xF4 && b1 >= 0x90) return 0;  // > U+10FFFF
+        return 4;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
 static void sk_telem_append_json_str(sk_telem_ev_t* ev, const char* s,
                                      size_t n) {
   static const char hex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
@@ -652,6 +689,14 @@ static void sk_telem_append_json_str(sk_telem_ev_t* ev, const char* s,
     } else if (c < 0x20) {
       char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xFU]};
       sk_telem_append_bytes(ev, esc, 6);
+    } else if (c >= 0x80) {
+      size_t seq_len = sk_telem_utf8_seq_len(s, n, i);
+      if (seq_len > 0) {
+        sk_telem_append_bytes(ev, s + i, seq_len);
+        i += seq_len - 1;
+      } else {
+        sk_telem_append_bytes(ev, "\\ufffd", 6);
+      }
     } else {
       char ch = (char)c;
       sk_telem_append_bytes(ev, &ch, 1);

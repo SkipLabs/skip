@@ -179,10 +179,43 @@ static void test_nonblocking_eagain_records_dropped_count(void) {
   close(fds[1]);
 }
 
+static void test_utf8_json_sanitization(void) {
+  SKIP_telemetry_configure(1, 0, SK_TELEM_SINK_BUFFER, 2);
+  char* drained0 = SKIP_telemetry_drain();
+  free_test_sk_string(drained0);
+
+  // Valid UTF-8 (2-byte, 3-byte, 4-byte) + invalid bytes (0x80, 0xFF, overlong
+  // 0xC0 0xAF, surrogate 0xED 0xA0 0x80, truncated 0xE2 0x82).
+  const unsigned char raw[] = {
+      'a',  0xC3, 0xA9,        // valid 2-byte U+00E9 (é)
+      0xE2, 0x82, 0xAC,        // valid 3-byte U+20AC (€)
+      0xF0, 0x9F, 0x98, 0x80,  // valid 4-byte U+1F600 (😀)
+      '|',  0x80, 0xFF,        // lone continuation + invalid 0xFF
+      0xC0, 0xAF,              // overlong '/'
+      0xED, 0xA0, 0x80,        // UTF-16 surrogate
+      0xE2, 0x82,              // truncated 3-byte sequence at end
+  };
+  char* msg = sk_string_create((const char*)raw, (uint32_t)sizeof(raw));
+  char* empty = sk_string_create("", 0);
+  SKIP_telemetry_log(2, msg, empty, 0);
+  char* out = SKIP_telemetry_drain();
+
+  const char* expected =
+      "\"msg\":\"a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80|"
+      "\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\"";
+  assert(strstr(out, expected) != NULL);
+
+  free_test_sk_string(out);
+  free_test_sk_string(msg);
+  free_test_sk_string(empty);
+  SKIP_telemetry_configure(0, SK_TELEM_LEVEL_OFF, SK_TELEM_SINK_NULL, 2);
+}
+
 int main(void) {
   test_main_thread_atexit_flush();
   test_deep_span_stack_nesting();
   test_buffer_shrinks_after_large_drain();
   test_nonblocking_eagain_records_dropped_count();
+  test_utf8_json_sanitization();
   return 0;
 }
