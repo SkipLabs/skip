@@ -52,6 +52,7 @@ static sk_telem_wasm_handle_t g_wasm_handles[SK_TELEM_WASM_HANDLES_MAX];
 static uint64_t g_wasm_next_handle_id = 1;
 #else
 #define SK_TELEM_INIT_CAP 4096
+#define SK_TELEM_SHRINK_CAP (64U * 1024U)
 #define SK_TELEM_FLUSH_CAP (4U * 1024U * 1024U)
 #define SK_TELEM_BUFFER_MAX_CAP (64U * 1024U * 1024U)
 #endif
@@ -876,6 +877,20 @@ void SKIP_telemetry_snapshot_lag(int64_t tick, int64_t min_active_tick) {
   (void)sk_telem_ev_commit(&ev);
 }
 
+static void sk_telem_maybe_shrink(sk_telem_tls_t* tls) {
+#ifdef SKIP64
+  if (tls->len == 0 && tls->buf != NULL && tls->cap > SK_TELEM_SHRINK_CAP) {
+    char* nb = (char*)realloc(tls->buf, SK_TELEM_INIT_CAP);
+    if (nb != NULL) {
+      tls->buf = nb;
+      tls->cap = SK_TELEM_INIT_CAP;
+    }
+  }
+#else
+  (void)tls;
+#endif
+}
+
 void SKIP_telemetry_flush(void) {
   sk_telem_tls_t* tls = &g_tls;
 #ifdef SKIP64
@@ -883,24 +898,30 @@ void SKIP_telemetry_flush(void) {
 #else
   if (tls->worker_depth > 0 || tls->worker_overflow > 0) return;
 #endif
-  if (tls->len == 0) return;
+  if (tls->len == 0) {
+    sk_telem_maybe_shrink(tls);
+    return;
+  }
   sk_telem_cfg_t cfg = sk_telem_load_cfg();
   if (cfg.sink == SK_TELEM_SINK_BUFFER) {
     return;
   }
   sk_telem_write_sink(cfg.sink, cfg.fd, tls->buf, tls->len);
   tls->len = 0;
+  sk_telem_maybe_shrink(tls);
 }
 
 char* SKIP_telemetry_drain(void) {
   sk_telem_tls_t* tls = &g_tls;
   if (tls->len == 0 || tls->buf == NULL) {
+    sk_telem_maybe_shrink(tls);
     return sk_string_create("", 0);
   }
   uint32_t n =
       tls->len > (size_t)0x7fffffffU ? 0x7fffffffU : (uint32_t)tls->len;
   char* res = sk_string_create(tls->buf, n);
   tls->len = 0;
+  sk_telem_maybe_shrink(tls);
   return res;
 }
 

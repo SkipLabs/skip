@@ -120,8 +120,33 @@ static void test_deep_span_stack_nesting(void) {
   free_test_sk_string(drained);
 }
 
+static void test_buffer_shrinks_after_large_drain(void) {
+  SKIP_telemetry_configure(1, 0, SK_TELEM_SINK_BUFFER, 2);
+  char* drained0 = SKIP_telemetry_drain();
+  free_test_sk_string(drained0);
+
+  // Emit > 128 KiB so g_tls.buf grows well past SK_TELEM_SHRINK_CAP.
+  char payload[4096];
+  memset(payload, 'x', sizeof(payload));
+  char* msg = sk_string_create(payload, (uint32_t)sizeof(payload));
+  char* empty = sk_string_create("", 0);
+  for (int i = 0; i < 40; i++) {
+    SKIP_telemetry_log(2, msg, empty, 0);
+  }
+  assert(g_tls.cap > SK_TELEM_SHRINK_CAP);
+  char* drained = SKIP_telemetry_drain();
+  assert(SKIP_String_byteSize(drained) > 128 * 1024);
+  assert(g_tls.len == 0);
+  assert(g_tls.cap == SK_TELEM_INIT_CAP);
+  free_test_sk_string(drained);
+  free_test_sk_string(msg);
+  free_test_sk_string(empty);
+  SKIP_telemetry_configure(0, SK_TELEM_LEVEL_OFF, SK_TELEM_SINK_NULL, 2);
+}
+
 int main(void) {
   test_main_thread_atexit_flush();
   test_deep_span_stack_nesting();
+  test_buffer_shrinks_after_large_drain();
   return 0;
 }
