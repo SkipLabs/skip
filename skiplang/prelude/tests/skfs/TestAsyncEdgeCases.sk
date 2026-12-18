@@ -333,4 +333,131 @@ fun testAsyncBoundaryGuardsRunLockedAndRunForked(): void {
   })
 }
 
+// F-04 & F-08 (slices): applyMany over a pending-but-empty parent must mark
+// childName pending, and markPendingDir must walk ranged slices (`dir.slices`).
+@test
+fun testAsyncPendingPropagationEmptyApplyManyAndRangedSlices(): void {
+  inDir = SK.DirName::create("/edge_f04_in/");
+  d1Dir = SK.DirName::create("/edge_f04_d1/");
+  d2Dir = SK.DirName::create("/edge_f04_d2/");
+  emptyCache = TestAsyncCache();
+
+  // Case 1 (F-04): d1 suspends on all initial rows (leaving d1 empty); d2 maps
+  // d1 during the same transaction, then root reads d2. Must throw
+  // AsyncCallsCollected, NOT silently return empty!
+  resEmpty = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    d1 = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      d1Dir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    d2 = d1.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      d2Dir,
+      (_ctx, writer, k, vs) ~> writer.set(k, vs.first),
+    );
+    // Reading d2 directly must detect pending status rather than returning [].
+    _ = d2.getArray(context, SK.IID(1));
+    T.fail("BUG: d2.getArray returned empty instead of throwing AsyncCallsCollected")
+  });
+  resEmpty match {
+  | Failure(SK.AsyncCallsCollected _) -> void
+  | Failure(exn) -> T.fail(`F-04 expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("F-04 expected AsyncCallsCollected, got Success")
+  };
+
+  // Case 2 (F-08): ranged child (`dir.slices`) of an async dir must be marked
+  // pending when the parent suspends on a newly inserted key.
+  sInA = SK.DirName::create("/edge_f08_in_a/");
+  sInB = SK.DirName::create("/edge_f08_in_b/");
+  sMid = SK.DirName::create("/edge_f08_mid/");
+  sSliced = SK.DirName::create("/edge_f08_sliced/");
+  sReader = SK.DirName::create("/edge_f08_reader/");
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inA = context.mkdir(SK.IID::keyType, SK.IntFile::type, sInA, Array[]);
+    inB = context.mkdir(SK.IID::keyType, SK.IntFile::type, sInB, Array[]);
+    mid = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      sMid,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    sliced = mid.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      sSliced,
+      (_ctx, writer, k, vs) ~> writer.set(k, vs.first),
+      Some(Array[SK.KeyRange::create(SK.IID(0), SK.IID(100))]),
+    );
+    _ = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      sReader,
+      (ctx, writer, k, _vs) ~> {
+        v = sliced.get(ctx, k);
+        writer.set(k, v)
+      },
+    )
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 5, "ranged slice cascade should converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, sInA);
+      inB = SK.EHandle(SK.IID::keyType, SK.IntFile::type, sInB);
+      inA.writeArray(context, SK.IID(7), Array[SK.IntFile(7)]);
+      inB.writeArray(context, SK.IID(7), Array[SK.IntFile(7)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_ => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+  T.expectEq(rounds, 2, "ranged slice converged in 2 rounds");
+  SK.withContext(context ~> {
+    rDir = SK.EHandle(SK.IID::keyType, SK.IntFile::type, sReader);
+    T.expectEq(rDir.unsafeGet(context, SK.IID(7)).value, 14, "ranged slice value")
+  })
+}
+
 module end;

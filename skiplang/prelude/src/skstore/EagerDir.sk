@@ -1003,6 +1003,14 @@ base class EagerDir protected {
     this.pure
   }
 
+  fun sliceChildDirs(): mutable Iterator<DirName> {
+    for ((_, sliceChildren) in this.slices) {
+      for (child in sliceChildren) {
+        yield child
+      }
+    }
+  }
+
   // Rebuild a locally created input EagerDir inside `context` with all
   // `fixedData` rows, tombstones, `tombLimit`, and `data` overrides re-stamped
   // at `context.getTick()`.
@@ -5360,10 +5368,17 @@ class TEagerDir extends EagerDir, TDir {
     };
     context.updateDirtyReaders(Path::dirTag(childName));
     context.setDir(dir);
+    anyParentPending = false;
     for (parentName => parentData in parents) {
+      if (context.hasPendingAsyncCalls(parentName)) {
+        !anyParentPending = true
+      };
       for (p in parentData) {
         static::addChildToParent(context, parentName, childName, p.ranges);
       }
+    };
+    if (anyParentPending) {
+      context.markPendingDir(childName)
     };
   }
 
