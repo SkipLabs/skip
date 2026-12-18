@@ -4936,9 +4936,9 @@ fun runPlan(
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
   cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
   for (u in plan.cUnits) {
-    cLinkArgsByMod.getOrAdd(u.moduleName, () -> mutable Vector[]).extend(
-      u.linkArgs,
-    )
+    cLinkArgsByMod
+      .getOrAdd(u.moduleName, () -> mutable Vector[])
+      .extend(u.linkArgs)
   };
   moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
@@ -4992,7 +4992,11 @@ fun runPlan(
     };
 
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
 
     modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
     modHeaders = mutable Vector<String>[];
@@ -5006,7 +5010,10 @@ fun runPlan(
           modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
-        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        };
         for (gh in o.generatedHeaders) {
           if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };
@@ -6090,10 +6097,17 @@ fun collectSkipInputs(
       }
     };
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
     extOutsByMod.maybeGet(m.name).each(outs ->
       for (o in outs.sortedBy(x ~> x.name)) {
-        for (gs in o.generatedSources) modSkip.push(gs)
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        }
       }
     );
     modSkip.sort();
@@ -6181,9 +6195,9 @@ fun assembleFromStages(
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
   cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
   for (u in plan.cUnits) {
-    cLinkArgsByMod.getOrAdd(u.moduleName, () -> mutable Vector[]).extend(
-      u.linkArgs,
-    )
+    cLinkArgsByMod
+      .getOrAdd(u.moduleName, () -> mutable Vector[])
+      .extend(u.linkArgs)
   };
   moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
@@ -6237,7 +6251,11 @@ fun assembleFromStages(
     };
 
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
 
     modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
     modHeaders = mutable Vector<String>[];
@@ -6250,7 +6268,10 @@ fun assembleFromStages(
           modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
-        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        };
         for (gh in o.generatedHeaders) {
           if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };

@@ -377,7 +377,9 @@ module end;
     `expected skc --plan with unknown --sklib-name to fail`,
   );
   T.expectTrue(
-    bad_name.stderr.contains("does not match any module in the declarative plan"),
+    bad_name.stderr.contains(
+      "does not match any module in the declarative plan",
+    ),
     `expected unknown --sklib-name diagnostic:\n${bad_name.stderr}`,
   );
 
@@ -1203,7 +1205,7 @@ fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(): void {
   if (!help.stdout.contains("--state-db")) return void;
 
   skargo = Environ.current_exe();
-  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  prelude = Path.join(Path.dirname(#env ("SKARGO_MANIFEST_DIR")), "prelude");
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_sklib_scope_${Time.time_ns()}`;
   cdep_dir = Path.join(tmp, "cdep");
@@ -1223,6 +1225,8 @@ std = { path = "${prelude}" }
 
 [lib]
 type = ["sklib"]
+
+[build]
 
 [[build.c]]
 name = "cdep_native"
@@ -1425,6 +1429,8 @@ version = "0.1.0"
 [lib]
 type = ["sklib"]
 
+[build]
+
 [[build.llvm]]
 name = "kern"
 sources = ["ir/kern.ll"]
@@ -1459,6 +1465,110 @@ module end;
       b.stderr.contains("deferred [[llvm]] unit"),
       `expected deferred llvm diagnostic:\n${b.stderr}`,
     )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_sklib_deduplicates_preambles_and_generated_sources(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_dedup_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+  out_dir = Path.join(tmp, "out");
+  app_src = Path.join(tmp, "consumer.sk");
+  app_bin = Path.join(tmp, "consumer");
+  pre_path = Path.join(pkg_dir, "pre.ll");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "deduplib"
+version = "0.1.0"
+
+[lib]
+type = ["sklib"]
+
+[build]
+
+[build.target.all]
+preambles = ["pre.ll"]
+
+[[build.extern]]
+name = "gen_src"
+command = ["sh", "-c", "printf 'module GenMod; fun g(): Int { 11 } module end;\\n' > src/gen.sk"]
+generated-sources = ["src/gen.sk"]
+`,
+  );
+  write_file(pre_path, "define i64 @deduplib_pre_fn() {\n  ret i64 31\n}\n");
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module DedupLib;
+@cpp_extern("deduplib_pre_fn")
+@no_alloc
+native fun preVal(): Int;
+fun total(): Int { preVal() + GenMod.g() }
+module end;
+`,
+  );
+
+  try {
+    // Run build twice: on run 2, src/gen.sk exists both in src/ (discovered by
+    // manifest) and in extern generated-sources; also pass the same preamble
+    // via SKC_PREAMBLE to verify deduplication.
+    for (_ in Range(0, 2)) {
+      b = System.popen{
+        args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+        env => Map[
+          "SKARGO_BIN" => "skargo",
+          "SKC_COMPILE_WORKERS" => "2",
+          "SKC_PREAMBLE" => pre_path,
+        ],
+        cwd => Some(pkg_dir),
+      }.fromSuccess();
+      T.expectTrue(
+        b.success(),
+        `skargo build --lib failed:\n${b.stdout}\n${b.stderr}`,
+      )
+    };
+
+    sklib_path = Path.join(out_dir, "libdeduplib.sklib");
+    write_file(
+      app_src,
+      "fun main(): void { print_string(`total=${DedupLib.total()}`) }\n",
+    );
+    c = System.popen{
+      args => Array[
+        "skc",
+        "--one-shot",
+        "-O0",
+        "--no-inline",
+        "-l",
+        `deduplib=${sklib_path}`,
+        "-o",
+        app_bin,
+        app_src,
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      c.success(),
+      `consumer link failed:\n${c.stdout}\n${c.stderr}`,
+    );
+    r = System.popen{
+      args => Array[app_bin],
+      env => Map["SKARGO_BIN" => "consumer"],
+    }.fromSuccess();
+    T.expectTrue(r.success(), r.stderr);
+    T.expectEq(r.stdout.trim(), "total=42")
   } finally {
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])
   }

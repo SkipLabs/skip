@@ -105,7 +105,7 @@ fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
     conf.direct_dependencies.each(dep_name ->
       sklib.add_dependency(dep_name, conf.dependencies[dep_name].i1)
     );
-    conf.static_libraries.each(path ->
+    BuildDriver.dedupPathsLastSeen(conf.static_libraries).each(path ->
       if (path.endsWith(".a")) {
         sklib.add_static_library(path)
       } else if (path.endsWith(".o") || path.endsWith(".obj")) {
@@ -121,7 +121,7 @@ fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
     Preamble.mergePreamblePaths(conf.preambles, Array[]).each(
       sklib.add_preamble,
     );
-    conf.input_files.each(sklib.add_source);
+    BuildDriver.dedupPathsFirstSeen(conf.input_files).each(sklib.add_source);
 
     ar_file = IO.File::open(
       conf.output,
