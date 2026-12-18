@@ -430,4 +430,4 @@ trait FieldNames {
 class Record(id: Int, label: String) uses FieldNames
 ```
 
-For compiler annotations (`@debug`, `@always_inline`, `@no_inline`, `@cpp_extern`, `@no_alloc`, `@may_alloc`, `@export`, `@wasm_export`, `@allow_tracked_call`, etc.), see [modifiers-and-annotations.md](modifiers-and-annotations.md) and [tooling-and-ffi.md](tooling-and-ffi.md). Note: typos close to compiler-known annotations are rejected at compile time; unknown custom annotations (such as `@test`) remain allowed for `#forEachFunction`.
+For compiler annotations (`@debug`, `@always_inline`, `@no_inline`, `@cpp_extern`, `@no_alloc`, `@may_alloc`, `@export`, `@wasm_export`, `@allow_tracked_call`, `@base_required`, etc.), see [modifiers-and-annotations.md](modifiers-and-annotations.md) and [tooling-and-ffi.md](tooling-and-ffi.md). Note: typos close to compiler-known annotations are rejected at compile time; unknown custom annotations (such as `@test`) remain allowed for `#forEachFunction`.
