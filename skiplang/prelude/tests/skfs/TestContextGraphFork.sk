@@ -2907,4 +2907,82 @@ fun testContextGraphForkOverlayNewBaseDirDoesNotShadow(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphForkPreservesCloneRebaseTracking(): void {
+  inDir = SKStore.DirName::create("/cgf_rt/in/");
+  outDir = SKStore.DirName::create("/cgf_rt/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value * 10))
+        },
+      )
+    },
+  };
+  graph.addClonedStage{
+    id => "cl",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "base",
+      rebaseAfterCommonEdits => 2,
+      overlay => false,
+    },
+  };
+  _ = graph.run{};
+
+  // Fork `cl` and write a local override key 2.
+  fk = graph.fork{stages => Some(Array["cl"])};
+  _ = fk.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(9)),
+    ],
+  };
+
+  // Meanwhile on parent, accumulate 2 edits on `base` (hitting
+  // rebaseAfterCommonEdits == 2) without running `cl` yet.
+  _ = graph.run{
+    targets => Some(Array["base"]),
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(2)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["base"]),
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(3)),
+    ],
+  };
+
+  // Merging `fk` does NOT rebase `cl`, so it MUST NOT overwrite
+  // `cl`'s stored sourceEditCount/sourceLineageGen!
+  T.expectTrue(fk.merge{}.isSuccess());
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(10));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(90));
+
+  // Next parent run MUST still detect that `base` is 2 edits ahead and rebase
+  // `cl` (picking up base key 1 == 3 -> 30 while preserving local override 2 -> 90)!
+  rAfter = graph.run{};
+  T.expectTrue(
+    rAfter.stats["cl"].rebased,
+    "fork merge on non-overlay clone must not suppress pending rebaseAfterCommonEdits",
+  );
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(30));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(90));
+  graph.close()
+}
+
 module end;

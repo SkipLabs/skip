@@ -2932,8 +2932,13 @@ mutable class ContextGraph private {
     stateDir = sysStateHandle();
     seqDir = sysSeqHandle();
 
+    seqFloor = if (this.durability.isPersistent()) {
+      pinnedContexts.map(c -> c.getSystemSeqFloor(this.slotPrefix)).default(1)
+    } else {
+      this.localSeqFloor
+    };
     baseSeq = max(
-      this.localSeqFloor,
+      seqFloor,
       seqDir
         .unsafeMaybeGet(sysCtx, UnitID::singleton)
         .map(f -> max(1, f.value))
@@ -3112,17 +3117,38 @@ mutable class ContextGraph private {
             !nextSeq = nextSeq + 1;
             nextEditCount = curEditCount + 1;
             curDepGens = buildDepGensFromMap(spec.deps, upGens.chill());
-            srcEditCount = spec.clonePolicy.maybe(0, cp ->
-              mergedEditCounts.maybeGet(cp.sourceStage).default(0)
-            );
-            srcLineageGen = spec.clonePolicy.maybe(0, cp ->
-              mergedLineageGens.maybeGet(cp.sourceStage).default(0)
-            );
+            prevSrcEditCount = stOpt.map(s -> s.sourceEditCount).default(0);
+            prevSrcLineageGen = stOpt.map(s -> s.sourceLineageGen).default(0);
+            (srcEditCount, srcLineageGen) = spec.clonePolicy match {
+            | Some(cp) if (cp.overlay && upstreamsChanged) ->
+              (
+                mergedEditCounts
+                  .maybeGet(cp.sourceStage)
+                  .default(prevSrcEditCount),
+                mergedLineageGens
+                  .maybeGet(cp.sourceStage)
+                  .default(prevSrcLineageGen),
+              )
+            | _ -> (prevSrcEditCount, prevSrcLineageGen)
+            };
+            nextRebaseCounter = curRebaseCounter;
+            if (upstreamsChanged) {
+              for (dep in spec.deps) {
+                u = dep.upstream();
+                if (
+                  dep.tracksRebase() &&
+                  (stageChangedDuringMerge.contains(u) ||
+                    boundaryDiverged.contains(u))
+                ) {
+                  !nextRebaseCounter = nextRebaseCounter + 1
+                }
+              }
+            };
             nextState = SysStageStateFile(
               spec.deps,
               curDepGens,
               curLineageGen,
-              curRebaseCounter,
+              nextRebaseCounter,
               mergedCtx.getTick(),
               commitId,
               spec.clonePolicy,
