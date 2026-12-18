@@ -1,0 +1,420 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private fun findLineIndex(lines: Array<String>, needle: String): Int {
+  for (i in Range(0, lines.size())) {
+    if (lines[i].contains(needle)) return i
+  };
+  -1
+}
+
+private fun countLinesMatching(lines: Array<String>, needle: String): Int {
+  cnt = 0;
+  for (line in lines) {
+    if (line.contains(needle)) !cnt = cnt + 1
+  };
+  cnt
+}
+
+private fun parseNonEmptyLines(jsonl: String): Array<String> {
+  jsonl.split("\n").filter(s -> !s.isEmpty()).collect(Array)
+}
+
+@test
+fun testTelemetryOutOfContextEventsAndParallelMap(): void {
+  try {
+    // 1. Lazy filtering & NullSink zero-eval + JSON escaping.
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.NullSink(),
+    };
+    nullEvaluated = false;
+    Telemetry.info(() -> {
+      !nullEvaluated = true;
+      "null-sink-should-not-eval"
+    });
+    T.expectFalse(nullEvaluated, "NullSink must not evaluate log closure");
+    T.expectEq(Telemetry.drain(), "");
+
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+
+    debugEvaluated = false;
+    Telemetry.debug(() -> {
+      !debugEvaluated = true;
+      "should-not-evaluate"
+    });
+    T.expectFalse(debugEvaluated);
+
+    Telemetry.info(() -> "hello-info", "TestTelemetry.sk", 42);
+    Telemetry.info(() ->
+      "esc:\"quote\"\\slash\nline\rret\ttab" +
+        String::fromChars(Array[Char::fromCode(1)])
+    );
+    out1 = Telemetry.drain();
+    lines1 = parseNonEmptyLines(out1);
+    T.expectEq(lines1.size(), 2);
+    T.expectTrue(lines1[0].contains("\"e\":\"log\""));
+    T.expectTrue(lines1[0].contains("\"msg\":\"hello-info\""));
+    T.expectTrue(lines1[0].contains("\"file\":\"TestTelemetry.sk\""));
+    T.expectTrue(lines1[0].contains("\"line\":42"));
+    T.expectFalse(out1.contains("should-not-evaluate"));
+    T.expectTrue(
+      lines1[1].contains(
+        "\"msg\":\"esc:\\\"quote\\\"\\\\slash\\nline\\rret\\ttab\\u0001\"",
+      ),
+      `Unexpected JSON escaping: ${lines1[1]}`,
+    );
+
+    // 2. Event-only parent-first ordering, enclosing span restoration,
+    //    disable-mid-span restoration, DirMeta alias dictionary, and PureMapper logging.
+    ctx = SKStore.Context::mcreate{};
+    inH = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(10)),
+        (SKStore.IID(2), SKStore.IntFile(20)),
+      ],
+    );
+    ctx.setDirMeta(
+      inH.dirName,
+      Some("telem_input_alias"),
+      Some("Input directory for telemetry test"),
+    );
+    outH = inH.mapPure(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_pure_out/"),
+      (_r, writer, key, values) ~> {
+        Telemetry.info(() -> `pure_double key=${key.value}`);
+        for (v in values) {
+          writer.set(key, SKStore.IntFile(v.value * 2))
+        }
+      },
+    );
+    ctx.update();
+    T.expectEq(outH.get(ctx, SKStore.IID(1)).value, 20);
+    T.expectEq(outH.get(ctx, SKStore.IID(2)).value, 40);
+
+    // Wrap ctx.update() in an outer span with a distinct tick and dir to verify
+    // parent correlation and full enclosing context restoration.
+    _ = Telemetry.drain();
+    Telemetry.setTick(777);
+    outerId = Telemetry.start("outer", 0x11, 0x22);
+    T.expectEq(Telemetry.activeId(), outerId);
+    inH.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+    ctx.update();
+    T.expectEq(outH.get(ctx, SKStore.IID(1)).value, 30);
+    T.expectEq(Telemetry.activeId(), outerId);
+    T.expectEq(Telemetry.activeTick(), 777);
+    Telemetry.info(() -> "after-update-outer");
+    Telemetry.end(outerId);
+    T.expectEq(Telemetry.activeId(), 0);
+
+    out2 = Telemetry.drain();
+    lines2 = parseNonEmptyLines(out2);
+    idxOuterStart = findLineIndex(lines2, "\"kind\":\"outer\"");
+    idxTickStart = findLineIndex(lines2, "\"kind\":\"tick\"");
+    idxDirStart = findLineIndex(lines2, "\"kind\":\"dir_update\"");
+    idxPureLog = findLineIndex(lines2, "\"msg\":\"pure_double key=1\"");
+    idxAfterOuter = findLineIndex(lines2, "\"msg\":\"after-update-outer\"");
+    T.expectTrue(idxOuterStart >= 0, "missing outer start");
+    T.expectTrue(idxTickStart > idxOuterStart, "tick must follow outer");
+    T.expectTrue(idxDirStart > idxTickStart, "dir_update must follow tick");
+    T.expectTrue(idxPureLog > idxDirStart, "pure log must follow dir_update");
+    T.expectTrue(
+      idxAfterOuter > idxPureLog,
+      "after-update log must follow pure log",
+    );
+    T.expectTrue(
+      lines2[idxTickStart].contains(`"parent":${outerId}`),
+      `tick must parent to outerId=${outerId}: ${lines2[idxTickStart]}`,
+    );
+    T.expectTrue(
+      lines2[idxAfterOuter].contains(
+        "\"dir\":\"00000000000000110000000000000022\"",
+      ),
+      `outer dir not restored: ${lines2[idxAfterOuter]}`,
+    );
+    T.expectTrue(
+      lines2[idxAfterOuter].contains("\"tick\":777"),
+      `outer tick not restored: ${lines2[idxAfterOuter]}`,
+    );
+    // Count balanced starts and ends (outer, tick, dir_update => 3 each).
+    T.expectEq(countLinesMatching(lines2, "\"e\":\"start\""), 3);
+    T.expectEq(countLinesMatching(lines2, "\"e\":\"end\""), 3);
+
+    // Disabling telemetry mid-span must still restore activeId on end().
+    midId = Telemetry.start("mid_disable");
+    T.expectEq(Telemetry.activeId(), midId);
+    Telemetry.disable();
+    Telemetry.end(midId);
+    T.expectEq(Telemetry.activeId(), 0);
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+
+    // Re-emitting DirMeta records the dictionary event with alias & description.
+    ctx.setDirMeta(
+      outH.dirName,
+      Some("telem_pure_alias"),
+      Some("Doubled values"),
+    );
+    metaOut = Telemetry.drain();
+    T.expectTrue(metaOut.contains("\"e\":\"dir_meta\""));
+    T.expectTrue(metaOut.contains("\"alias\":\"telem_pure_alias\""));
+    T.expectTrue(metaOut.contains("\"desc\":\"Doubled values\""));
+
+    // 3a. parallelMap worker TLS merge in deterministic replayOrder (4 workers).
+    pIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_par_in/"),
+      Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = pIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_par_out/"),
+      (_r, writer, key, values) ~> {
+        Telemetry.info(() -> `par_item=${key.value}`);
+        for (v in values) {
+          writer.set(key, SKStore.IntFile(v.value + 1))
+        }
+      },
+      None(),
+      4,
+    );
+    _ = Telemetry.drain();
+    for (i in Range(0, 16)) {
+      pIn.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i + 100)])
+    };
+    ctx.update();
+    parLines = parseNonEmptyLines(Telemetry.drain());
+    parTickIdx = findLineIndex(parLines, "\"kind\":\"tick\"");
+    parDirIdx = findLineIndex(parLines, "\"kind\":\"dir_update\"");
+    T.expectTrue(parTickIdx >= 0 && parDirIdx > parTickIdx);
+    prevIdx = parDirIdx;
+    for (i in Range(0, 16)) {
+      idx = findLineIndex(parLines, `"msg":"par_item=${i}"`);
+      T.expectTrue(
+        idx > prevIdx,
+        `Out-of-order or missing worker log for par_item=${i} (idx=${idx}, prev=${prevIdx})`,
+      );
+      !prevIdx = idx
+    };
+
+    // 3b. Serial parallelMap fallback (workers = 1 + ascending LPT weights so
+    //     LPT executes 5..0 while replayOrder replays 0..5) must NOT detach or
+    //     reorder the main thread's tick/dir_update start events, and spans
+    //     opened inside the worker must preserve enclosing span_stack entries.
+    sIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_seq_par_in/"),
+      Array::fillBy(6, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = sIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_seq_par_out/"),
+      (_r, writer, key, values) ~> {
+        wSpan = Telemetry.start("seq_worker_span");
+        Telemetry.info(() -> `seq_item=${key.value}`);
+        for (v in values) {
+          writer.set(key, SKStore.IntFile(v.value + 10))
+        };
+        Telemetry.end(wSpan)
+      },
+      None(),
+      1,
+      _ ~> true,
+      None(),
+      None(),
+      None(),
+      false,
+      Some((k, _) ~> k.value + 1),
+    );
+    _ = Telemetry.drain();
+    for (i in Range(0, 6)) {
+      sIn.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i + 50)])
+    };
+    prevTickBeforeSeq = Telemetry.activeTick();
+    T.expectEq(prevTickBeforeSeq, 777);
+    ctx.update();
+    T.expectEq(Telemetry.activeTick(), prevTickBeforeSeq);
+    T.expectEq(Telemetry.activeId(), 0);
+    seqLines = parseNonEmptyLines(Telemetry.drain());
+    seqTickIdx = findLineIndex(seqLines, "\"kind\":\"tick\"");
+    seqDirIdx = findLineIndex(seqLines, "\"kind\":\"dir_update\"");
+    T.expectTrue(seqTickIdx >= 0, "serial parallelMap lost tick start");
+    T.expectTrue(
+      seqDirIdx > seqTickIdx,
+      "serial parallelMap reordered dir_update",
+    );
+    seqPrev = seqDirIdx;
+    for (i in Range(0, 6)) {
+      idx = findLineIndex(seqLines, `"msg":"seq_item=${i}"`);
+      T.expectTrue(
+        idx > seqPrev,
+        `serial parallelMap out-of-order seq_item=${i} (idx=${idx}, prev=${seqPrev})`,
+      );
+      !seqPrev = idx
+    };
+    T.expectEq(countLinesMatching(seqLines, "\"e\":\"start\""), 8);
+    T.expectEq(countLinesMatching(seqLines, "\"e\":\"end\""), 8);
+
+    // 3c. ParallelContextUnavailable caught by recoverRow must NOT emit a crash event.
+    rIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_rec_in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(1)),
+        (SKStore.IID(2), SKStore.IntFile(2)),
+      ],
+    );
+    rOut = rIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_rec_out/"),
+      (_r, writer, key, values) ~> {
+        if (key.value == 1) {
+          throw SKStore.ParallelContextUnavailable()
+        };
+        for (v in values) writer.set(key, v)
+      },
+      None(),
+      2,
+      _ ~> true,
+      None(),
+      None(),
+      Some((_c, writer, key, values, ex) ~> {
+        ex match {
+        | SKStore.ParallelContextUnavailable() ->
+          for (v in values) writer.set(key, SKStore.IntFile(v.value * 10));
+          true
+        | _ -> false
+        }
+      }),
+    );
+    _ = Telemetry.drain();
+    rIn.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(7)]);
+    ctx.update();
+    T.expectEq(rOut.get(ctx, SKStore.IID(1)).value, 70);
+    recOut = Telemetry.drain();
+    T.expectFalse(
+      recOut.contains("\"e\":\"crash\""),
+      `ParallelContextUnavailable must not emit crash: ${recOut}`,
+    );
+
+    // 4a. Crash event emitted ONCE and both dir_update + tick spans closed on mapper throw.
+    cIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_crash_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    _ = cIn.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_crash_out/"),
+      (_ctx, writer, key, values) ~> {
+        for (v in values) {
+          if (v.value == 999) {
+            invariant_violation("boom_telemetry_crash")
+          };
+          writer.set(key, v)
+        }
+      },
+    );
+    _ = Telemetry.drain();
+    cIn.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+    caught = false;
+    try {
+      ctx.update()
+    } catch {
+    | _ -> !caught = true
+    };
+    T.expectTrue(caught);
+    T.expectEq(Telemetry.activeId(), 0);
+    crashLines = parseNonEmptyLines(Telemetry.drain());
+    T.expectEq(countLinesMatching(crashLines, "\"e\":\"crash\""), 1);
+    T.expectEq(countLinesMatching(crashLines, "boom_telemetry_crash"), 1);
+    T.expectEq(
+      countLinesMatching(crashLines, "\"e\":\"start\""),
+      countLinesMatching(crashLines, "\"e\":\"end\""),
+    );
+    T.expectEq(countLinesMatching(crashLines, "\"e\":\"end\""), 2);
+    idxCrash = findLineIndex(crashLines, "\"e\":\"crash\"");
+    idxFirstEnd = findLineIndex(crashLines, "\"e\":\"end\"");
+    T.expectTrue(
+      idxCrash < idxFirstEnd,
+      "crash must precede closing end spans",
+    );
+
+    // 4b. Unrecovered exception in parallelMap emits crash EXACTLY ONCE (no duplicate).
+    pcCtx = SKStore.Context::mcreate{};
+    pcIn = pcCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_pcrash_in/"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(1)),
+        (SKStore.IID(2), SKStore.IntFile(2)),
+      ],
+    );
+    _ = pcIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      pcCtx,
+      SKStore.DirName::create("/telem_pcrash_out/"),
+      (_r, writer, key, values) ~> {
+        for (v in values) {
+          if (v.value == 888) {
+            invariant_violation("boom_parallel_crash")
+          };
+          writer.set(key, v)
+        }
+      },
+      None(),
+      2,
+    );
+    _ = Telemetry.drain();
+    pcIn.writeArray(pcCtx, SKStore.IID(2), Array[SKStore.IntFile(888)]);
+    pcCaught = false;
+    try {
+      pcCtx.update()
+    } catch {
+    | _ -> !pcCaught = true
+    };
+    T.expectTrue(pcCaught);
+    T.expectEq(Telemetry.activeId(), 0);
+    pCrashLines = parseNonEmptyLines(Telemetry.drain());
+    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"crash\""), 1);
+    T.expectEq(countLinesMatching(pCrashLines, "boom_parallel_crash"), 1);
+    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"start\""), 2);
+    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"end\""), 2)
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+module end;

@@ -187,7 +187,7 @@ clang -O2 -g -Wall -Wextra -Werror -pthread \
 # returns, while Clang on wasm32 lowers C struct returns to an `sret` parameter.
 for runtime_src in \
   blake3.c context_sync.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c \
-  runtime.c stdlib.c stack.c string.c native_eq.c splitmix64.c \
+  runtime.c stdlib.c stack.c string.c telemetry.c native_eq.c splitmix64.c \
   xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c; do
   clang -DSKIP32 --target=wasm32 -S -emit-llvm -nostdlibinc \
     -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \

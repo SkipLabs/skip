@@ -675,6 +675,30 @@ void SKIP_gc_worker_restore(void* saved);
 int sk_parallel_pool_is_started(void);
 #endif
 
+void SKIP_telemetry_configure(int64_t enabled, int64_t min_level, int64_t sink,
+                              int64_t fd);
+int64_t SKIP_telemetry_is_enabled(void);
+int64_t SKIP_telemetry_log_enabled(int64_t level);
+void SKIP_telemetry_set_tick(int64_t tick);
+int64_t SKIP_telemetry_active_tick(void);
+int64_t SKIP_telemetry_active_id(void);
+int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
+                             char* kind);
+void SKIP_telemetry_end(int64_t id, int64_t prev_id, int64_t prev_dir_hi,
+                        int64_t prev_dir_lo, int64_t recomputed,
+                        int64_t changed);
+void SKIP_telemetry_log(int64_t level, char* msg, char* file, int64_t line);
+void SKIP_telemetry_crash(char* msg);
+void SKIP_telemetry_dir_meta(int64_t dir_hi, int64_t dir_lo, char* alias,
+                             char* desc);
+void SKIP_telemetry_snapshot_lag(int64_t tick, int64_t min_active_tick);
+void SKIP_telemetry_flush(void);
+char* SKIP_telemetry_drain(void);
+void SKIP_telemetry_worker_set_parent(int64_t parent_id, int64_t tick,
+                                      int64_t dir_hi, int64_t dir_lo);
+int64_t SKIP_telemetry_worker_take(void);
+void SKIP_telemetry_worker_merge(int64_t handle);
+
 #ifdef SKIP32
 int SKIP_get_version(void);
 void sk_persistent_write(char* addr, size_t size);
