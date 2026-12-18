@@ -248,7 +248,12 @@ check counts and show `bk #<num> <elapsed>/~<est>` by default; set
 `~/.config/bk.yaml`) to display live per-job counts (`14/34 jobs`).
 `bin/merge-bot.sh --selftest` unit-tests the
 readiness/CI-estimate logic and runs as part of `make check-sh`.
-The bot also includes the integrated Dependabot security-PR watch and lockfile
+The bot also proactively monitors `main`'s CI status (`check-main` /
+`fix-main`, `M` in the TUI): when `main` turns red (or a PR fixer flags a
+pre-existing `main` regression without opening a fix PR), it activates the
+`main-broken` gate and spawns `references/fix-main-ci.md` once per broken SHA
+to retry a flake, open a reviewable fix PR, or file a deduplicated issue.
+It also includes the integrated Dependabot security-PR watch and lockfile
 hygiene checker (`bin/merge-bot.sh dependabot`, run periodically by `run` and
 accessible via `D` in the TUI).
 

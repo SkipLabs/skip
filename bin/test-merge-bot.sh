@@ -1341,6 +1341,16 @@ EOF
     check "parse_fixer_verdict: MAIN_BROKEN without PR leaves FIXER_FIX_PR empty" \
         "0/main-broken//*" \
         "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'NONTRIVIAL: Buildkite fast-checks failed on .buildkite/test_generate_pipeline.sh, which is a pre-existing regression on main introduced by commit 7c82a226c (PR #210) and unrelated to PR #213.\n' >"$mb_dir/v4"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v4" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: promotes NONTRIVIAL diagnosing pre-existing broken main unrelated to PR" \
+        "0/main-broken//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
+    printf 'NONTRIVIAL: PR #12 has a semantic conflict with the new main refactor and breaks unit tests.\n' >"$mb_dir/v5"
+    mb_rc=0; parse_fixer_verdict "$mb_dir/v5" "fallback" || mb_rc=$?
+    check "parse_fixer_verdict: keeps genuine PR-specific NONTRIVIAL mentioning main as nontrivial" \
+        "1/nontrivial//*" \
+        "$mb_rc/$FIXER_OUTCOME/$FIXER_FIX_PR/$FIXER_SCOPE"
     check "main_broken_json: null when absent" "null" "$(main_broken_json)"
     set_main_broken "160" "sql/" "skdb broken on main" "155" "aaa111"
     set_main_broken "" "sql/" "skdb still broken" "156" ""
@@ -1415,10 +1425,72 @@ EOF
         "$(main_broken_json)|$(cat "$mb_calls" 2>/dev/null || true)"
 
     # TUI main-broken banner, blocked-main row, and C keybinding
-    local td_mb_out c_rc
+    local td_mb_out td_mb_nofix c_rc
     td_mb_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-17T14:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","main_broken":{"fix_pr":160,"scope":"sql/","reason":"skdb build broken on main"},"decision":{"action":"idle"},"dash":[{"number":162,"bucket":"blocked-main","est":300,"mss":"BEHIND","hasAuto":true,"hasLabel":false,"title":"sql feature"}],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: renders MAIN CI BROKEN banner and blocked-main row with wait #160" "1/1" \
         "$(grep -c 'MAIN CI BROKEN (scope=sql/ · fix PR #160 · C:clear): skdb build broken on main' <<<"$td_mb_out")/$(grep -c '#162.*blocked-main.*wait #160' <<<"$td_mb_out")"
+    td_mb_nofix=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-17T14:00:00Z","repo":"mistralai/skip","alive":"RUNNING (pid 42)","main_broken":{"fix_pr":null,"scope":"*","reason":"buildkite/skjs failed"},"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: MAIN CI BROKEN banner shows M:fix-main hint when no fix PR yet" "1" \
+        "$(grep -c 'MAIN CI BROKEN (scope=\* · M:fix-main · C:clear): buildkite/skjs failed' <<<"$td_mb_nofix")"
+
+    # JQ_MAIN_CI_STATUS: red/pending/green/none and security-scanner exclusion
+    local mci_red mci_pend mci_green mci_cr_red mci_none
+    mci_red=$(jq -nc \
+        --argjson st '{"sha":"9910a90cf","statuses":[{"context":"buildkite/skjs","state":"failure","description":"Build #240 failed","target_url":"https://buildkite.com/mistralai/skjs/builds/240"}]}' \
+        --argjson cr '{"check_runs":[{"name":"Wiz SAST Scanner","status":"completed","conclusion":"success"},{"name":"GitGuardian Security Checks","status":"completed","conclusion":"success"}]}' \
+        "$JQ_MAIN_CI_STATUS")
+    mci_pend=$(jq -nc \
+        --argjson st '{"sha":"aaa","statuses":[{"context":"buildkite/skjs","state":"pending","description":"Build #241 running","target_url":"https://buildkite.com/mistralai/skjs/builds/241"}]}' \
+        --argjson cr '{"check_runs":[{"name":"Wiz SAST Scanner","status":"completed","conclusion":"failure"}]}' \
+        "$JQ_MAIN_CI_STATUS")
+    mci_green=$(jq -nc \
+        --argjson st '{"sha":"bbb","statuses":[{"context":"buildkite/skip","state":"success","description":"Build #472 passed","target_url":"https://buildkite.com/mistralai/skip/builds/472"}]}' \
+        --argjson cr '{"check_runs":[]}' \
+        "$JQ_MAIN_CI_STATUS")
+    mci_cr_red=$(jq -nc \
+        --argjson st '{"sha":"ccc","statuses":[]}' \
+        --argjson cr '{"check_runs":[{"name":"CI / tests","status":"completed","conclusion":"failure","html_url":"https://example.test/run/1","output":{"title":"unit tests failed"}}]}' \
+        "$JQ_MAIN_CI_STATUS")
+    mci_none=$(jq -nc --argjson st '{"sha":"ddd","statuses":[]}' --argjson cr '{"check_runs":[{"name":"Wiz SAST Scanner","status":"completed","conclusion":"success"}]}' "$JQ_MAIN_CI_STATUS")
+    check "JQ_MAIN_CI_STATUS: classifies red, pending (ignoring Wiz), green, CheckRun failure, and none" \
+        "red:1:buildkite/skjs|pending:0|green:1|red:1:CI / tests|none:0" \
+        "$(jq -r '"\(.state):\(.failed|length):\(.failed[0].name // "")"' <<<"$mci_red")|$(jq -r '"\(.state):\(.failed|length)"' <<<"$mci_pend")|$(jq -r '"\(.state):\(.passed_count)"' <<<"$mci_green")|$(jq -r '"\(.state):\(.failed|length):\(.failed[0].name // "")"' <<<"$mci_cr_red")|$(jq -r '"\(.state):\(.passed_count)"' <<<"$mci_none")"
+
+    # parse_main_fixer_verdict & main_fix_already_attempted dedupe
+    printf 'FIXED: pr=#219 scope=sql/ fix skdb compile error\n' >"$mb_dir/mv1"
+    parse_main_fixer_verdict "$mb_dir/mv1"
+    check "parse_main_fixer_verdict: FIXED with pr=#N and scope" "fixed/219//sql/" \
+        "$MAIN_FIXER_OUTCOME/$MAIN_FIXER_PR/$MAIN_FIXER_ISSUE/$MAIN_FIXER_SCOPE"
+    printf 'RETRIED: build-amd64 transient network timeout\n' >"$mb_dir/mv2"
+    parse_main_fixer_verdict "$mb_dir/mv2"
+    check "parse_main_fixer_verdict: RETRIED" "retried/build-amd64 transient network timeout" \
+        "$MAIN_FIXER_OUTCOME/$MAIN_FIXER_REASON"
+    printf 'UNFIXABLE: issue=#220 scope=* upstream std removed runWithGcIntern\n' >"$mb_dir/mv3"
+    parse_main_fixer_verdict "$mb_dir/mv3"
+    check "parse_main_fixer_verdict: UNFIXABLE with issue=#K and scope" "unfixable//220/*" \
+        "$MAIN_FIXER_OUTCOME/$MAIN_FIXER_PR/$MAIN_FIXER_ISSUE/$MAIN_FIXER_SCOPE"
+    local mfa_a=0 mfa_b=0 mfa_c=0
+    main_fix_already_attempted "9910a90cf" || mfa_a=$?
+    mark_main_fix_attempted "9910a90cf"
+    main_fix_already_attempted "9910a90cf" || mfa_b=$?
+    main_fix_already_attempted "deadbeef0" || mfa_c=$?
+    check "main_fix_already_attempted: dedupes per main_sha" "1/0/1" "$mfa_a/$mfa_b/$mfa_c"
+
+    # maybe_clear_main_broken: clears source=main-ci when main turns green on same SHA, keeps source=pr-fixer
+    set_main_broken "" "*" "main red" "" "same111" "main-ci"
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
+    gha() { echo "same111"; }
+    # shellcheck disable=SC2317,SC2329 # invoked by maybe_clear_main_broken below
+    main_ci_status_json() { echo '{"sha":"same111","state":"green","failed":[],"pending":[],"passed_count":1}'; }
+    DRY_RUN=0 maybe_clear_main_broken
+    check "maybe_clear_main_broken: clears source=main-ci gate when main recovers to green on same SHA" \
+        "null" "$(main_broken_json)"
+    set_main_broken "" "*" "skip pr-fixer detected broken main" "" "same111" "pr-fixer"
+    DRY_RUN=0 maybe_clear_main_broken
+    unset -f gha main_ci_status_json
+    check "maybe_clear_main_broken: keeps source=pr-fixer gate even if main status reports green on same SHA" \
+        "pr-fixer" "$(main_broken_json | jq -r '.source')"
+    clear_main_broken
     set_main_broken "160" "*" "broken main" "" "aaa111"
     c_rc=0; tui_dispatch_key "C" || c_rc=$?
     check "tui_dispatch_key C: clears main-broken gate" "0/null/1" \

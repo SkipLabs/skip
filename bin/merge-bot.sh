@@ -73,6 +73,8 @@
 #   mark-main-broken [--fix-pr N] [--scope SCOPE] <reason>
 #                        Gate affected PRs while main CI is broken (until fix lands)
 #   clear-main-broken    Clear the main-broken gate and re-queue held PRs
+#   check-main [--json]  Check main branch CI status and main-broken gate state
+#   fix-main [--force]   Diagnose broken main CI and open a reviewable fix PR
 #   --selftest           Run built-in jq, fast-path, and TUI unit tests and exit
 #
 # Options (also settable via env vars):
@@ -193,6 +195,8 @@ NOTIFY=${MERGE_BOT_NOTIFY:-0}
 DEPENDABOT_INTERVAL=${MERGE_BOT_DEPENDABOT_INTERVAL:-1800} # seconds between daemon Dependabot watch passes (0 = disabled)
 DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
+MAIN_CI_CHECK_INTERVAL=${MERGE_BOT_MAIN_CI_CHECK_INTERVAL:-120} # seconds between proactive main-branch CI health checks (0 = disabled)
+MAIN_CI_AUTO_FIX=${MERGE_BOT_MAIN_CI_AUTO_FIX:-1} # 1 = auto-spawn fix-main-ci.md once per broken main SHA; 0 = gate-only
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 HEAD_APPEAR_GRACE=${MERGE_BOT_HEAD_APPEAR_GRACE:-60} # max seconds to wait for a pushed head before assuming an external push superseded it
@@ -412,8 +416,8 @@ main_broken_json() { # echoes JSON object from $STATE_DIR/main-broken.json, or "
     printf 'null\n'
 }
 
-set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$4=trigger_pr] [$5=main_sha]
-    local fix_pr=${1:-} scope=${2:-*} reason=${3:-"main CI broken"} trigger_pr=${4:-} main_sha=${5:-}
+set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$4=trigger_pr] [$5=main_sha] [$6=source]
+    local fix_pr=${1:-} scope=${2:-*} reason=${3:-"main CI broken"} trigger_pr=${4:-} main_sha=${5:-} source=${6:-}
     [ -n "${STATE_DIR:-}" ] || return 0
     mkdir -p "$STATE_DIR"
     [ -n "$scope" ] || scope="*"
@@ -427,7 +431,11 @@ set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$
         if [ -z "$main_sha" ]; then
             main_sha=$(jq -r '.main_sha // ""' <<<"$prev" 2>/dev/null || true)
         fi
+        if [ -z "$source" ]; then
+            source=$(jq -r '.source // ""' <<<"$prev" 2>/dev/null || true)
+        fi
     fi
+    [ -n "$source" ] || source="pr-fixer"
     if [[ "$fix_pr" =~ ^[0-9]+$ ]]; then fix_pr_json=$fix_pr; fi
     if [[ "$trigger_pr" =~ ^[0-9]+$ ]]; then
         trig_json=$trigger_pr
@@ -441,9 +449,10 @@ set_main_broken() { # $1=fix_pr(num or empty) $2=scope(default "*") $3=reason [$
         --argjson fix_pr "$fix_pr_json" \
         --arg scope "$scope" \
         --arg reason "$reason" \
+        --arg source "$source" \
         --argjson trigger_pr "$trig_json" \
         --argjson retry_prs "$retry_json" \
-        '{since:$since, main_sha:$main_sha, fix_pr:$fix_pr, scope:$scope, reason:$reason, trigger_pr:$trigger_pr, retry_prs:$retry_prs}' \
+        '{since:$since, main_sha:$main_sha, fix_pr:$fix_pr, scope:$scope, reason:$reason, source:$source, trigger_pr:$trigger_pr, retry_prs:$retry_prs}' \
         >"$tmpf" 2>/dev/null; then
         mv -f "$tmpf" "$STATE_DIR/main-broken.json" 2>/dev/null || rm -f "$tmpf"
     else
@@ -491,12 +500,13 @@ clear_main_broken() { # [--requeue]
     fi
 }
 
-maybe_clear_main_broken() { # check if the main-broken fix PR merged (or main advanced) and clear gate
-    local mb fix_pr main_sha st cur_sha
+maybe_clear_main_broken() { # check if the main-broken fix PR merged (or main advanced, or main-ci recovered) and clear gate
+    local mb fix_pr main_sha source st cur_sha
     mb=$(main_broken_json)
     [ "$mb" != "null" ] || return 0
     fix_pr=$(jq -r '.fix_pr // ""' <<<"$mb" 2>/dev/null || true)
     main_sha=$(jq -r '.main_sha // ""' <<<"$mb" 2>/dev/null || true)
+    source=$(jq -r '.source // ""' <<<"$mb" 2>/dev/null || true)
     if [ -n "$fix_pr" ]; then
         st=$(ghw pr view "$fix_pr" --json state --jq .state 2>>"$LOG_FILE" || true)
         if [ "$st" = "MERGED" ]; then
@@ -521,7 +531,323 @@ maybe_clear_main_broken() { # check if the main-broken fix PR merged (or main ad
             clear_main_broken --requeue
             return 0
         fi
+        # Only auto-clear on the same SHA when the gate came from red main CI
+        # itself (e.g. a retried Buildkite job on main turned green). Do NOT
+        # clear a pr-fixer gate here because some repos run 0 steps on main.
+        if [ "$source" = "main-ci" ] && [ -n "$cur_sha" ] && [ "$cur_sha" = "$main_sha" ]; then
+            local mci mstate
+            mci=$(main_ci_status_json "$BASE_BRANCH" 2>/dev/null || true)
+            mstate=$(jq -r '.state // ""' <<<"$mci" 2>/dev/null || true)
+            if [ "$mstate" = "green" ]; then
+                log "main-broken gate cleared: $BASE_BRANCH CI recovered to green on ${cur_sha:0:9}"
+                clear_main_broken --requeue
+                return 0
+            fi
+        fi
     fi
+}
+
+main_ci_status_json() { # [$1=ref (default $BASE_BRANCH)] -> echoes {sha, state, failed, pending, passed_count}
+    resolve_repo
+    local ref=${1:-$BASE_BRANCH} st_raw cr_raw
+    st_raw=$(gha "repos/$REPO/commits/$ref/status" 2>>"$LOG_FILE" || true)
+    if [ -z "$st_raw" ] || ! jq -e 'type == "object" and has("sha")' <<<"$st_raw" >/dev/null 2>&1; then
+        printf '{"sha":"","state":"none","failed":[],"pending":[],"passed_count":0}\n'
+        return 1
+    fi
+    cr_raw=$(gha "repos/$REPO/commits/$ref/check-runs?per_page=100" 2>/dev/null || echo '{"check_runs":[]}')
+    if [ -z "$cr_raw" ] || ! jq -e 'type == "object"' <<<"$cr_raw" >/dev/null 2>&1; then
+        cr_raw='{"check_runs":[]}'
+    fi
+    jq -nc --argjson st "$st_raw" --argjson cr "$cr_raw" "$JQ_MAIN_CI_STATUS"
+}
+
+main_fix_already_attempted() { # $1=main_sha — rc 0 iff main-CI fixer already ran for this SHA
+    local sha=$1 f="${STATE_DIR:-}/main-fix-attempted"
+    [ -n "$sha" ] && [ -n "${STATE_DIR:-}" ] && [ -f "$f" ] && grep -Fxq "$sha" "$f" 2>/dev/null
+}
+
+mark_main_fix_attempted() { # $1=main_sha — record SHA in rolling $STATE_DIR/main-fix-attempted
+    local sha=$1 f="${STATE_DIR:-}/main-fix-attempted"
+    [ -n "$sha" ] && [ -n "${STATE_DIR:-}" ] || return 0
+    mkdir -p "$STATE_DIR"
+    if ! grep -Fxq "$sha" "$f" 2>/dev/null; then
+        printf '%s\n' "$sha" >>"$f" 2>/dev/null || true
+    fi
+    local nlines
+    nlines=$(wc -l <"$f" 2>/dev/null | tr -d ' ' || echo 0)
+    if [ "${nlines:-0}" -gt 200 ]; then
+        if tail -n 100 "$f" >"$f.tmp.$$" 2>/dev/null; then
+            mv -f "$f.tmp.$$" "$f" 2>/dev/null || rm -f "$f.tmp.$$"
+        else
+            rm -f "$f.tmp.$$"
+        fi
+    fi
+}
+
+MAIN_FIXER_OUTCOME=""
+MAIN_FIXER_REASON=""
+MAIN_FIXER_PR=""
+MAIN_FIXER_ISSUE=""
+MAIN_FIXER_SCOPE="*"
+
+parse_main_fixer_verdict() { # $1=verdict_file [$2=fallback]; sets MAIN_FIXER_OUTCOME (fixed|retried|retry|unfixable), MAIN_FIXER_REASON, MAIN_FIXER_PR, MAIN_FIXER_ISSUE, MAIN_FIXER_SCOPE
+    local vfile=$1 fallback=${2:-"no verdict written by main-CI fixer"} line=""
+    MAIN_FIXER_OUTCOME="unfixable"
+    MAIN_FIXER_REASON=$fallback
+    MAIN_FIXER_PR=""
+    MAIN_FIXER_ISSUE=""
+    MAIN_FIXER_SCOPE="*"
+    if [ -f "$vfile" ]; then
+        line=$(head -n 1 "$vfile" 2>/dev/null | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' || true)
+    fi
+    local re_pr='(^|[[:space:](])pr=#?([0-9]+)'
+    local re_pr_url='/pull/([0-9]+)'
+    local re_issue='(^|[[:space:](])issue=#?([0-9]+)'
+    local re_issue_url='/issues/([0-9]+)'
+    local re_scope='(^|[[:space:](])scope=([^[:space:])]+)'
+    case "$line" in
+        FIXED | FIXED[[:space:]:-]*)
+            MAIN_FIXER_OUTCOME="fixed"
+            MAIN_FIXER_REASON=${line#FIXED}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#*:}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#"${MAIN_FIXER_REASON%%[![:space:]]*}"}
+            ;;
+        RETRIED | RETRIED[[:space:]:-]*)
+            MAIN_FIXER_OUTCOME="retried"
+            MAIN_FIXER_REASON=${line#RETRIED}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#*:}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#"${MAIN_FIXER_REASON%%[![:space:]]*}"}
+            ;;
+        RETRY | RETRY[[:space:]:-]*)
+            MAIN_FIXER_OUTCOME="retry"
+            MAIN_FIXER_REASON=${line#RETRY}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#*:}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#"${MAIN_FIXER_REASON%%[![:space:]]*}"}
+            ;;
+        UNFIXABLE | UNFIXABLE[[:space:]:-]*)
+            MAIN_FIXER_OUTCOME="unfixable"
+            MAIN_FIXER_REASON=${line#UNFIXABLE}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#*:}
+            MAIN_FIXER_REASON=${MAIN_FIXER_REASON#"${MAIN_FIXER_REASON%%[![:space:]]*}"}
+            ;;
+        *)
+            MAIN_FIXER_OUTCOME="unfixable"
+            [ -n "$line" ] && MAIN_FIXER_REASON=$line
+            ;;
+    esac
+    if [[ "$MAIN_FIXER_REASON" =~ $re_pr ]]; then
+        MAIN_FIXER_PR="${BASH_REMATCH[2]}"
+    elif [[ "$MAIN_FIXER_REASON" =~ $re_pr_url ]]; then
+        MAIN_FIXER_PR="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$MAIN_FIXER_REASON" =~ $re_issue ]]; then
+        MAIN_FIXER_ISSUE="${BASH_REMATCH[2]}"
+    elif [[ "$MAIN_FIXER_REASON" =~ $re_issue_url ]]; then
+        MAIN_FIXER_ISSUE="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$MAIN_FIXER_REASON" =~ $re_scope ]]; then
+        MAIN_FIXER_SCOPE="${BASH_REMATCH[2]}"
+    fi
+}
+
+run_main_ci_fixer() { # $1=main_sha $2=failed_checks_text [$3=force(0|1)] — diagnose broken main CI and open a reviewable fix PR
+    local main_sha=$1 failed_text=${2:-"CI failed on $BASE_BRANCH"} force=${3:-0}
+    resolve_repo
+    [ -n "$main_sha" ] || return 1
+    if [ "$force" != "1" ] && main_fix_already_attempted "$main_sha"; then
+        log "main-ci: already ran fixer for $BASE_BRANCH@${main_sha:0:9}; skipping (use 'fix-main --force' to retry)"
+        return 0
+    fi
+    local ref_file=""
+    if [ -n "$REFERENCES_DIR" ] && [ -f "$REFERENCES_DIR/fix-main-ci.md" ]; then
+        ref_file="$REFERENCES_DIR/fix-main-ci.md"
+    elif [ -f "$SCRIPT_DIR/../.vibe/skills/merge-bot/references/fix-main-ci.md" ]; then
+        ref_file="$SCRIPT_DIR/../.vibe/skills/merge-bot/references/fix-main-ci.md"
+    elif [ -n "${MERGE_BOT_SOURCE_REPO:-}" ] && [ -f "$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/fix-main-ci.md" ]; then
+        ref_file="$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/fix-main-ci.md"
+    else
+        log "main-ci: fix-main-ci.md reference not found; cannot diagnose $BASE_BRANCH@${main_sha:0:9}"
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would spawn main-CI fixer for $BASE_BRANCH@${main_sha:0:9} ($failed_text)"
+        return 0
+    fi
+    ensure_clone
+    remote_lease_guard "fix broken $BASE_BRANCH@${main_sha:0:9}" || return $?
+    local cmd="$AGENT_CMD"
+    if [ -z "$cmd" ]; then
+        command -v vibe >/dev/null 2>&1 || {
+            log "main-ci: no fixer agent available (vibe not on PATH; set MERGE_BOT_AGENT_CMD)"
+            return 1
+        }
+        cmd="$DEFAULT_AGENT_CMD"
+    fi
+    mark_main_fix_attempted "$main_sha"
+    mkdir -p "$STATE_DIR/prompts" "$STATE_DIR/verdicts" "$STATE_DIR/agent-runs" "$STATE_DIR/work" "$STATE_DIR/fixer-home"
+    local short_sha="${main_sha:0:12}" ts wt prompt_file verdict_file fixer_home
+    ts=$(date +%s)
+    wt="$STATE_DIR/work/main-fix-${short_sha}"
+    prompt_file="$STATE_DIR/prompts/fix-main-${short_sha}-${ts}.md"
+    verdict_file="$STATE_DIR/verdicts/main-ci-${short_sha}.txt"
+    fixer_home="$STATE_DIR/fixer-home"
+    rm -f "$verdict_file"
+    git -C "$CLONE" fetch --quiet origin "$BASE_BRANCH" 2>>"$LOG_FILE" || {
+        log "main-ci: git fetch origin $BASE_BRANCH failed"
+        return 1
+    }
+    git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || true
+    rm -rf "$wt"
+    git -C "$CLONE" worktree add -q --detach "$wt" "origin/$BASE_BRANCH" 2>>"$LOG_FILE" || {
+        log "main-ci: failed to create worktree $wt at origin/$BASE_BRANCH"
+        return 1
+    }
+    python3 - "$ref_file" "$prompt_file" "$REPO" "$BASE_BRANCH" "$main_sha" "$wt" "$failed_text" "$verdict_file" <<'PYEOF'
+import sys
+src, dst, repo, base, sha, wt, failed, vf = sys.argv[1:]
+text = open(src).read()
+for k, v in [
+    ("__REPO__", repo), ("__BASE__", base), ("__MAIN_SHA__", sha),
+    ("__WORKTREE__", wt), ("__FAILED_CHECKS__", failed),
+    ("__VERDICT_FILE__", vf),
+]:
+    text = text.replace(k, v)
+open(dst, "w").write(text)
+PYEOF
+    cmd=${cmd//__FIXER_HOME__/$fixer_home}
+    cmd=${cmd//__WORKTREE__/$wt}
+    cmd=${cmd//__PROMPT__/$prompt_file}
+    cmd=${cmd//__STATE_DIR__/$STATE_DIR}
+    cmd=${cmd//__PR__/main-$short_sha}
+    log "main-ci: spawning fixer agent for broken $BASE_BRANCH@${main_sha:0:9}"
+    set_bot_action "fixing broken $BASE_BRANCH CI (${main_sha:0:9})"
+    local arc=0
+    bash -c "$cmd" >>"$LOG_FILE" 2>&1 || arc=$?
+    git -C "$CLONE" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+    parse_main_fixer_verdict "$verdict_file" "agent exit=$arc"
+    log "main-ci: fixer finished (rc=$arc outcome=$MAIN_FIXER_OUTCOME pr=${MAIN_FIXER_PR:-none} issue=${MAIN_FIXER_ISSUE:-none} scope=$MAIN_FIXER_SCOPE): $MAIN_FIXER_REASON"
+    case "$MAIN_FIXER_OUTCOME" in
+        fixed)
+            set_main_broken "$MAIN_FIXER_PR" "$MAIN_FIXER_SCOPE" "$MAIN_FIXER_REASON" "" "$main_sha"
+            notify_human "merge-bot ($REPO)" "main CI broken — opened fix PR #${MAIN_FIXER_PR:-?} (scope=$MAIN_FIXER_SCOPE)"
+            ;;
+        retried)
+            set_main_broken "" "$MAIN_FIXER_SCOPE" "retried failing $BASE_BRANCH CI job(s): $MAIN_FIXER_REASON" "" "$main_sha"
+            ;;
+        retry)
+            local bk_url
+            bk_url=$(printf '%s\n' "$failed_text" | grep -oE 'https://buildkite\.com/[^[:space:])]+' | head -n 1 || true)
+            if [ -n "$bk_url" ] && retry_buildkite_build_url "$BASE_BRANCH@${main_sha:0:9}" "$bk_url"; then
+                set_main_broken "" "$MAIN_FIXER_SCOPE" "retried failing $BASE_BRANCH CI job(s): $MAIN_FIXER_REASON" "" "$main_sha"
+            else
+                set_main_broken "" "$MAIN_FIXER_SCOPE" "transient failure on $BASE_BRANCH (retry failed): $MAIN_FIXER_REASON" "" "$main_sha"
+            fi
+            ;;
+        *)
+            local ureason="$MAIN_FIXER_REASON"
+            if [ -n "$MAIN_FIXER_ISSUE" ] && [[ "$ureason" != *"#${MAIN_FIXER_ISSUE}"* ]]; then
+                ureason="${ureason} (issue #${MAIN_FIXER_ISSUE})"
+            fi
+            set_main_broken "" "$MAIN_FIXER_SCOPE" "$ureason" "" "$main_sha"
+            notify_human "merge-bot ($REPO)" "main CI broken (needs human fix, scope=$MAIN_FIXER_SCOPE): $ureason"
+            ;;
+    esac
+    return 0
+}
+
+maybe_check_main_ci() { # proactively check $BASE_BRANCH CI health; gate & auto-fix when red
+    [ "${MAIN_CI_CHECK_INTERVAL:-0}" -gt 0 ] || return 0
+    local stamp_file="$STATE_DIR/main-ci-last-check" now_s last_s=0
+    now_s=$(date +%s)
+    if [ -f "$stamp_file" ]; then
+        last_s=$(cat "$stamp_file" 2>/dev/null || echo 0)
+        [[ "$last_s" =~ ^[0-9]+$ ]] || last_s=0
+    fi
+    if [ $((now_s - last_s)) -lt "$MAIN_CI_CHECK_INTERVAL" ]; then
+        return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$now_s" >"$stamp_file" 2>/dev/null || true
+    local mci sha state
+    mci=$(main_ci_status_json "$BASE_BRANCH") || return 0
+    sha=$(jq -r '.sha // ""' <<<"$mci")
+    state=$(jq -r '.state // "none"' <<<"$mci")
+    [ -n "$sha" ] && [ "$state" = "red" ] || return 0
+    local failed_summary failed_lines mb cur_mb_sha cur_mb_fpr
+    failed_summary=$(jq -r '[.failed[] | "\(.name): \(.description // "failed")\(if (.url // "") != "" then " (\(.url))" else "" end)"] | join("; ")' <<<"$mci")
+    failed_lines=$(jq -r '.failed[] | "\(.name): \(.description // "failed") \(.url // "")"' <<<"$mci")
+    mb=$(main_broken_json)
+    cur_mb_sha=$(jq -r 'if . != null then (.main_sha // "") else "" end' <<<"$mb" 2>/dev/null || true)
+    cur_mb_fpr=$(jq -r 'if . != null then (.fix_pr // "") else "" end' <<<"$mb" 2>/dev/null || true)
+    if [ "$mb" = "null" ] || [ "$cur_mb_sha" != "$sha" ]; then
+        log "main-ci: detected RED CI on $BASE_BRANCH@${sha:0:9}: $failed_summary"
+        set_main_broken "" "*" "$failed_summary" "" "$sha" "main-ci"
+        notify_human "merge-bot ($REPO)" "main CI is RED on ${sha:0:9}: $failed_summary"
+        cur_mb_fpr=""
+    fi
+    if [ "${MAIN_CI_AUTO_FIX:-1}" = "1" ] && [ -z "$cur_mb_fpr" ] && ! main_fix_already_attempted "$sha"; then
+        run_main_ci_fixer "$sha" "$failed_lines" || log "main-ci: fixer failed for $BASE_BRANCH@${sha:0:9}"
+    fi
+}
+
+cmd_check_main() { # [--json] — inspect $BASE_BRANCH CI health and active main-broken gate
+    local as_json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) as_json=1; shift ;;
+            *) die "check-main: unknown argument: $1" ;;
+        esac
+    done
+    resolve_repo
+    local mci mb
+    mci=$(main_ci_status_json "$BASE_BRANCH") || die "check-main: failed to query $REPO/$BASE_BRANCH status"
+    mb=$(main_broken_json)
+    if [ "$as_json" = "1" ]; then
+        jq -n --argjson ci "$mci" --argjson gate "$mb" '{ci:$ci, main_broken:$gate}'
+        return 0
+    fi
+    echo "$REPO ($BASE_BRANCH @ $(jq -r '.sha[0:9]' <<<"$mci")): CI=$(jq -r '.state' <<<"$mci") (passed=$(jq -r '.passed_count' <<<"$mci"), pending=$(jq '.pending | length' <<<"$mci"), failed=$(jq '.failed | length' <<<"$mci"))"
+    jq -r '.failed[] | "  FAIL \(.name): \(.description // "failed") \(.url // "")"' <<<"$mci"
+    if [ "$mb" != "null" ]; then
+        echo "gate: ACTIVE (source=$(jq -r '.source // "?"' <<<"$mb"), scope=$(jq -r '.scope // "*"' <<<"$mb"), fix_pr=$(jq -r '.fix_pr // "none"' <<<"$mb")): $(jq -r '.reason // ""' <<<"$mb")"
+    else
+        echo "gate: clear"
+    fi
+}
+
+cmd_fix_main() { # [--force] — diagnose broken $BASE_BRANCH CI and open a reviewable fix PR
+    local force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=1; shift ;;
+            *) die "fix-main: unknown argument: $1" ;;
+        esac
+    done
+    resolve_repo
+    local mci sha state failed_lines mb
+    mci=$(main_ci_status_json "$BASE_BRANCH" 2>/dev/null || echo '{"sha":"","state":"none","failed":[]}')
+    sha=$(jq -r '.sha // ""' <<<"$mci")
+    state=$(jq -r '.state // "none"' <<<"$mci")
+    mb=$(main_broken_json)
+    if [ "$state" = "red" ]; then
+        failed_lines=$(jq -r '.failed[] | "\(.name): \(.description // "failed") \(.url // "")"' <<<"$mci")
+        if [ "$mb" = "null" ] && [ "$DRY_RUN" != "1" ]; then
+            set_main_broken "" "*" "$failed_lines" "" "$sha" "main-ci"
+        fi
+        run_main_ci_fixer "$sha" "$failed_lines" "$force"
+        return $?
+    fi
+    if [ "$mb" != "null" ]; then
+        local mb_sha mb_reason
+        mb_sha=$(jq -r '.main_sha // ""' <<<"$mb")
+        [ -n "$mb_sha" ] || mb_sha=$sha
+        mb_reason=$(jq -r '.reason // "main CI broken"' <<<"$mb")
+        run_main_ci_fixer "$mb_sha" "$mb_reason" "$force"
+        return $?
+    fi
+    log "fix-main: $BASE_BRANCH@${sha:0:9} CI is $state and no main-broken gate is active; nothing to fix"
+    return 0
 }
 
 cmd_mark_main_broken() { # [--fix-pr N] [--scope SCOPE] [--trigger-pr N] <reason...>
@@ -538,7 +864,7 @@ cmd_mark_main_broken() { # [--fix-pr N] [--scope SCOPE] [--trigger-pr N] <reason
     local reason="$*"
     [ -n "$reason" ] || reason="main CI broken"
     main_sha=$(gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
-    set_main_broken "$fix_pr" "$scope" "$reason" "$trigger_pr" "$main_sha"
+    set_main_broken "$fix_pr" "$scope" "$reason" "$trigger_pr" "$main_sha" "manual"
     log "main-broken gate set: fix_pr=${fix_pr:-<none>} scope=$scope reason=$reason"
 }
 
@@ -1439,6 +1765,45 @@ JQ_DEPENDABOT="$JQ_DEFS"'
   retry: [$all[] | select(.reviewed and .auto_merge and (.mergeStateStatus == "BEHIND"))],
   other: [$all[] | select(.reviewed and ((.auto_merge and (.mergeStateStatus == "BEHIND")) | not))]
 }'
+
+# shellcheck disable=SC2016
+JQ_MAIN_CI_STATUS='
+def is_sec_name:
+  (. // "") | (startswith("Wiz ") or startswith("GitGuardian") or startswith("CodeQL"));
+([($st.statuses // [])[]? | select((.context | is_sec_name) | not) |
+  {
+    name: (.context // ""),
+    state: ((.state // "") | ascii_downcase),
+    url: (.target_url // ""),
+    description: (.description // "")
+  }]
+ + [($cr.check_runs // [])[]? | select((.name | is_sec_name) | not) |
+  {
+    name: (.name // ""),
+    state: (
+      if (.status // "") != "completed" then "pending"
+      elif ((.conclusion // "") | IN("failure", "timed_out", "action_required", "startup_failure")) then "failure"
+      elif ((.conclusion // "") | IN("success", "neutral", "skipped")) then "success"
+      else "pending" end
+    ),
+    url: (.html_url // .details_url // ""),
+    description: (.output.title // .conclusion // .status // "")
+  }]) as $items |
+([$items[] | select(.state | IN("failure", "error")) | {name, url, description}]) as $failed |
+([$items[] | select(.state == "pending") | {name, url, description}]) as $pending |
+([$items[] | select(.state == "success")] | length) as $passed |
+{
+  sha: ($st.sha // ""),
+  state: (
+    if ($failed | length) > 0 then "red"
+    elif ($pending | length) > 0 then "pending"
+    elif $passed > 0 then "green"
+    else "none" end
+  ),
+  failed: $failed,
+  pending: $pending,
+  passed_count: $passed
+}'
 }
 
 build_jq_programs
@@ -1661,31 +2026,28 @@ enrich_buildkite_jobs() { # stdin = PR array JSON (or single PR JSON with $1="si
     fi
 }
 
-retry_buildkite_failed_jobs() { # $1=pr — retries failed/timed-out Buildkite script jobs via API; rc 0 if retried or already running/passed
-    local n=$1 tok pj url org pipe bnum resp state retried=0 jid jname
-    resolve_repo
+retry_buildkite_build_url() { # $1=label $2=buildkite_url — retries failed/timed-out Buildkite script jobs via API; rc 0 if retried or already running/passed
+    local label=$1 url=$2 tok org pipe bnum resp state retried=0 jid jname
     tok=$(read_buildkite_token)
     if [ -z "$tok" ]; then
-        log "PR $n: cannot retry Buildkite jobs via API (no BUILDKITE_API_TOKEN / MERGE_BOT_BUILDKITE_TOKEN / bk.yaml)"
+        log "$label: cannot retry Buildkite jobs via API (no BUILDKITE_API_TOKEN / MERGE_BOT_BUILDKITE_TOKEN / bk.yaml)"
         return 1
     fi
-    command -v curl >/dev/null 2>&1 || { log "PR $n: curl not found"; return 1; }
-    pj=$(ghw pr view "$n" --json statusCheckRollup 2>>"$LOG_FILE") || return 1
-    url=$(jq -r '[.statusCheckRollup[]? | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and (.targetUrl != null)) | .targetUrl] | first // empty' <<<"$pj" 2>/dev/null || true)
+    command -v curl >/dev/null 2>&1 || { log "$label: curl not found"; return 1; }
     if [[ ! "$url" =~ ^https://buildkite\.com/([^/]+)/([^/]+)/builds/([0-9]+) ]]; then
-        log "PR $n: no Buildkite build URL found in statusCheckRollup"
+        log "$label: invalid Buildkite build URL: $url"
         return 1
     fi
     org="${BASH_REMATCH[1]}" pipe="${BASH_REMATCH[2]}" bnum="${BASH_REMATCH[3]}"
     resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $tok" \
         "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum" 2>>"$LOG_FILE") || {
-        log "PR $n: failed to fetch Buildkite build $org/$pipe#$bnum"
+        log "$label: failed to fetch Buildkite build $org/$pipe#$bnum"
         return 1
     }
     state=$(jq -r '.state // ""' <<<"$resp" 2>/dev/null || true)
     case "$state" in
         running | scheduled | passed)
-            log "PR $n: Buildkite build $org/$pipe#$bnum is already $state"
+            log "$label: Buildkite build $org/$pipe#$bnum is already $state"
             return 0
             ;;
     esac
@@ -1698,17 +2060,29 @@ retry_buildkite_failed_jobs() { # $1=pr — retries failed/timed-out Buildkite s
         fi
         if curl -fsS --max-time 15 -X PUT -H "Authorization: Bearer $tok" \
             "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum/jobs/$jid/retry" >/dev/null 2>>"$LOG_FILE"; then
-            log "PR $n: retried Buildkite job '$jname' ($jid) on $org/$pipe#$bnum"
+            log "$label: retried Buildkite job '$jname' ($jid) on $org/$pipe#$bnum"
             retried=$((retried + 1))
         else
-            log "PR $n: failed to retry Buildkite job '$jname' ($jid) on $org/$pipe#$bnum (token needs write_builds scope)"
+            log "$label: failed to retry Buildkite job '$jname' ($jid) on $org/$pipe#$bnum (token needs write_builds scope)"
         fi
     done < <(jq -r '.jobs[]? | select(.type == "script" and ((.state // "") | IN("failed", "timed_out")) and (.id != null)) | [.id, (.name // .step_key // .id)] | @tsv' <<<"$resp" 2>/dev/null || true)
     if [ "$retried" -gt 0 ]; then
         return 0
     fi
-    log "PR $n: no retryable failed Buildkite script jobs found on $org/$pipe#$bnum (state=$state)"
+    log "$label: no retryable failed Buildkite script jobs found on $org/$pipe#$bnum (state=$state)"
     return 1
+}
+
+retry_buildkite_failed_jobs() { # $1=pr — retries failed/timed-out Buildkite script jobs via API; rc 0 if retried or already running/passed
+    local n=$1 pj url
+    resolve_repo
+    pj=$(ghw pr view "$n" --json statusCheckRollup 2>>"$LOG_FILE") || return 1
+    url=$(jq -r '[.statusCheckRollup[]? | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and (.targetUrl != null)) | .targetUrl] | first // empty' <<<"$pj" 2>/dev/null || true)
+    if [ -z "$url" ]; then
+        log "PR $n: no Buildkite build URL found in statusCheckRollup"
+        return 1
+    fi
+    retry_buildkite_build_url "PR $n" "$url"
 }
 
 cmd_retry_ci() { # $1=pr — CLI helper to retry failed Buildkite jobs on a PR
@@ -2453,7 +2827,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         if [ -n "$mb_fpr" ]; then
             mb_banner="⚠ MAIN CI BROKEN (scope=${mb_scope} · fix PR #${mb_fpr} · C:clear): ${mb_reason}"
         else
-            mb_banner="⚠ MAIN CI BROKEN (scope=${mb_scope} · C:clear): ${mb_reason}"
+            mb_banner="⚠ MAIN CI BROKEN (scope=${mb_scope} · M:fix-main · C:clear): ${mb_reason}"
         fi
         tui_push_wrapped "${C_RED}${C_BOLD}" "$mb_banner" "$cw" "  "
     fi
@@ -2585,6 +2959,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    s            Start or stop the background merge-bot daemon"
             "    p            Pause or resume daemon gracefully (finishes current PR)"
             "    C            Clear main-broken CI gate and re-queue held PRs"
+            "    M            Diagnose broken main CI and open a reviewable fix PR"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
             "    D            Inspect & review/nudge open Dependabot PRs"
@@ -3501,6 +3876,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             clear_main_broken --requeue >>"$LOG_FILE" 2>&1 || true
             UI_MSG="✓ Cleared main-broken gate (held PRs re-queued)"
             return 0
+            ;;
+        M)
+            ui_run_bg --allow-running "fix-main" fix-main --force || true
+            return 3
             ;;
         *) return 0 ;;
     esac
@@ -4674,6 +5053,17 @@ FIXER_REASON=""
 FIXER_FIX_PR=""
 FIXER_SCOPE="*"
 
+fixer_reason_indicates_broken_main() { # $1=reason — rc 0 iff a NONTRIVIAL reason explicitly diagnoses pre-existing broken main unrelated to the PR
+    local lc
+    lc=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    # Must explicitly declare BOTH: (1) unrelated to the PR, AND (2) pre-existing breakage/regression on main/$BASE_BRANCH.
+    local re_unrel='unrelated to (pr|this pr)|not caused by (pr|this pr)|not introduced by (pr|this pr)|out of scope for (pr|this pr)'
+    local base_lc
+    base_lc=$(printf '%s' "${BASE_BRANCH:-main}" | tr '[:upper:]' '[:lower:]')
+    local re_main="(pre-existing|preexisting|regression|broken|fails|failing)[^.]{0,80}(on|from|in) (origin/)?${base_lc}|(from|introduced by) (origin/)?${base_lc} commit|requires fixing ${base_lc}|fixing ${base_lc}'s"
+    [[ "$lc" =~ $re_unrel ]] && [[ "$lc" =~ $re_main ]]
+}
+
 parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCOME (ok|retried|retry|main-broken|nontrivial), FIXER_REASON, FIXER_FIX_PR, FIXER_SCOPE
     local vfile=$1 fallback=${2:-"no verdict"} line=""
     FIXER_OUTCOME="nontrivial"
@@ -4722,6 +5112,24 @@ parse_fixer_verdict() { # $1=verdict_file [$2=fallback_reason]; sets FIXER_OUTCO
             return 0
             ;;
         *)
+            if [ -n "$line" ] && fixer_reason_indicates_broken_main "$line"; then
+                FIXER_OUTCOME="main-broken"
+                FIXER_REASON=${line#NONTRIVIAL}
+                FIXER_REASON=${FIXER_REASON#*:}
+                FIXER_REASON=${FIXER_REASON#"${FIXER_REASON%%[![:space:]]*}"}
+                local re_pr='(^|[[:space:](])pr=#?([0-9]+)'
+                local re_url='/pull/([0-9]+)'
+                local re_scope='(^|[[:space:](])scope=([^[:space:])]+)'
+                if [[ "$FIXER_REASON" =~ $re_pr ]]; then
+                    FIXER_FIX_PR="${BASH_REMATCH[2]}"
+                elif [[ "$FIXER_REASON" =~ $re_url ]]; then
+                    FIXER_FIX_PR="${BASH_REMATCH[1]}"
+                fi
+                if [[ "$FIXER_REASON" =~ $re_scope ]]; then
+                    FIXER_SCOPE="${BASH_REMATCH[2]}"
+                fi
+                return 0
+            fi
             FIXER_OUTCOME="nontrivial"
             [ -n "$line" ] && FIXER_REASON=$line
             return 1
@@ -4992,7 +5400,19 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     if [ "$FIXER_OUTCOME" = "main-broken" ]; then
                         local mb_sha mb_body
                         mb_sha=$(git -C "$CLONE" rev-parse "origin/$BASE_BRANCH" 2>/dev/null || gha "repos/$REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha 2>>"$LOG_FILE" || true)
-                        set_main_broken "$FIXER_FIX_PR" "$FIXER_SCOPE" "${FIXER_REASON:-main CI broken}" "$n" "$mb_sha"
+                        set_main_broken "$FIXER_FIX_PR" "$FIXER_SCOPE" "${FIXER_REASON:-main CI broken}" "$n" "$mb_sha" "pr-fixer"
+                        # If the PR fixer diagnosed broken main without opening a fix PR,
+                        # escalate once per main_sha to the dedicated main-CI fixer so a
+                        # reviewable fix PR is opened automatically.
+                        if [ -z "$FIXER_FIX_PR" ] && [ "${MAIN_CI_AUTO_FIX:-1}" = "1" ] && [ -n "$mb_sha" ] && ! main_fix_already_attempted "$mb_sha"; then
+                            log "PR $n: main CI broken without fix PR; invoking main-CI fixer for $BASE_BRANCH@${mb_sha:0:9}"
+                            if run_main_ci_fixer "$mb_sha" "Triggered via PR #$n ($(jq -r .failed <<<"$wout")): ${FIXER_REASON:-main CI broken}"; then
+                                if [ -n "$MAIN_FIXER_PR" ]; then
+                                    FIXER_FIX_PR=$MAIN_FIXER_PR
+                                    FIXER_SCOPE=${MAIN_FIXER_SCOPE:-$FIXER_SCOPE}
+                                fi
+                            fi
+                        fi
                         log "PR $n: CI failure is pre-existing on $BASE_BRANCH (fix_pr=${FIXER_FIX_PR:-none}, scope=$FIXER_SCOPE); holding affected PRs and keeping PR #$n queued"
                         mb_body=$(mktemp)
                         comment_main_broken "$n" "$(jq -r '.head // .new_head // "?"' <<<"$out")" \
@@ -5209,6 +5629,7 @@ cmd_run() {
             continue
         fi
         maybe_clear_main_broken || true
+        maybe_check_main_ci || true
         maybe_run_dependabot_watch || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
@@ -5982,6 +6403,8 @@ main() {
         resume) cmd_resume "$@" ;;
         mark-main-broken) cmd_mark_main_broken "$@" ;;
         clear-main-broken) cmd_clear_main_broken "$@" ;;
+        check-main) cmd_check_main "$@" ;;
+        fix-main) cmd_fix_main "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
         retry-ci) cmd_retry_ci "$@" ;;
