@@ -143,6 +143,27 @@ private fun paramTypeToProto(kind: ParamType): String {
   }
 }
 
+// Sanitize a documentation string for safe embedding in a Protobuf `//` line
+// comment. Collapses all whitespace runs (including newlines) to single
+// spaces and strips leading/trailing whitespace so the text cannot break out
+// of the comment line or inject proto syntax.
+private fun sanitizeProtoComment(text: String): String {
+  trimmed = text.trim();
+  if (trimmed.isEmpty()) return "";
+  out = mutable Vector<Char>[];
+  pendingSpace = false;
+  for (c in trimmed.chars()) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      !pendingSpace = true
+    } else {
+      if (pendingSpace && !out.isEmpty()) out.push(' ');
+      !pendingSpace = false;
+      out.push(c)
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
 // Pre-scan a raw JSON payload string to compute its maximum nesting depth
 // without building any intermediate values. Used to reject deeply nested
 // payloads before `JSON.decode` recurses, preventing call-stack exhaustion
@@ -363,6 +384,10 @@ extension class ReactiveService {
       | StreamOp _ -> `stream ${opPascal}Event`
       | _ -> `${opPascal}Response`
       };
+      opDoc = sanitizeProtoComment(op.description);
+      if (!opDoc.isEmpty()) {
+        lines.push(`  // ${opDoc}`)
+      };
       lines.push(`  rpc ${opPascal}(${opPascal}Request) returns (${retType});`)
     };
     if (hasAsyncMutation) {
@@ -405,6 +430,10 @@ extension class ReactiveService {
           } else {
             `${paramTypeToProto(p.kind)} ${fieldName}`
           }
+        };
+        paramDoc = sanitizeProtoComment(p.description);
+        if (!paramDoc.isEmpty()) {
+          lines.push(`  // ${paramDoc}`)
         };
         lines.push(`  ${fieldDecl} = ${protoFieldNumber(idx)};`)
       };

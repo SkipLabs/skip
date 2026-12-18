@@ -989,4 +989,67 @@ fun testWave9ProtoSpecAsyncMutationJobStatus(): void {
   )
 }
 
+@test
+fun testWave9ProtoSpecDocComments(): void {
+  b = Skapi.ServiceBuilder::create("doc-svc", "1.0.0", "docs", _ ~> 0);
+  _ = b.query(
+    "getItem",
+    "Fetch an item by key",
+    Array[
+      Skapi.ParamSpec{
+        name => "key",
+        kind => Skapi.PString(),
+        required => true,
+        description => "The item key",
+      },
+      Skapi.ParamSpec{
+        name => "verbose",
+        kind => Skapi.PBool(),
+        required => false,
+        description => "Enable verbose output",
+      },
+      Skapi.ParamSpec{
+        name => "noDesc",
+        kind => Skapi.PInt(),
+        required => false,
+      },
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  spec = b.build().protoSpec();
+
+  // Operation description appears as a // comment before the rpc line.
+  T.expectTrue(spec.contains("  // Fetch an item by key\n  rpc GetItem("));
+
+  // Parameter descriptions appear as // comments before their fields.
+  T.expectTrue(spec.contains("  // The item key\n  string key = 1;"));
+  T.expectTrue(
+    spec.contains("  // Enable verbose output\n  optional bool verbose = 2;"),
+  );
+
+  // Parameters without descriptions get no comment line.
+  T.expectTrue(spec.contains("  optional int64 noDesc = 3;"));
+  T.expectFalse(spec.contains("// \n  optional int64 noDesc"));
+
+  // Descriptions with newlines/tabs are collapsed to single-line comments.
+  bMulti = Skapi.ServiceBuilder::create("multi-doc", "1.0.0", "md", _ ~> 0);
+  _ = bMulti.query(
+    "op",
+    "Line one\nLine two\twith tab",
+    Array[
+      Skapi.ParamSpec{
+        name => "p",
+        kind => Skapi.PString(),
+        description => "Param\nwith\nnewlines",
+      },
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  specMulti = bMulti.build().protoSpec();
+  T.expectTrue(specMulti.contains("// Line one Line two with tab"));
+  T.expectTrue(specMulti.contains("// Param with newlines"));
+  // No raw newlines inside comment content (each comment is one line).
+  T.expectFalse(specMulti.contains("Line one\nLine two"));
+}
+
 module end;
