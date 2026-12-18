@@ -218,9 +218,7 @@ private base class FilinLinkerHandle extends SKStore.File {
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
     this match {
-    | FilinElfHandle(l) ->
-      l.clearDiskSync(ctx);
-      ctx.update()
+    | FilinElfHandle(l) -> l.clearDiskSync(ctx)
     | FilinWasmHandle(l) -> l.clearDiskSync(ctx)
     | FilinMachOHandle(l) -> l.clearDiskSync(ctx)
     }
@@ -1495,6 +1493,14 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     effectiveStatus match {
     | Filin.FilinGraphOk() ->
       handle = handleOpt.fromSome();
+      forceFullFlush = ctx.getPersistent(kLinkOutputStampPersistentKey) match {
+      | Some(d @ LinkOutputStampFile _) ->
+        d.forceRev != plan.forceRev || d.outputPath != conf.output
+      | _ -> true
+      };
+      if (forceFullFlush) {
+        handle.clearDiskSync(ctx)
+      };
       Filin.removeStandaloneDb(conf.output);
       flushOutcome: Result<Bool, Filin.FilinGraphStatus> = runCompilerPhase(
         "next/filin",
@@ -2494,7 +2500,17 @@ private fun runWithDurability(
             BuildManifest.hashFileOnDisk(config.output) != d.outputHash
         | _ -> false
         });
-      nextRev = if (ReactivePipeline.outputMissing(config) || outputDrifted) {
+      alwaysEmit =
+        !config.stopAfterSpecialization &&
+        (config.output == "-" ||
+          (config.no_link &&
+            config.emit != "llvm-ir" &&
+            config.emit != "llvm-ir-units"));
+      nextRev = if (
+        ReactivePipeline.outputMissing(config) ||
+        outputDrifted ||
+        alwaysEmit
+      ) {
         prevRev + 1
       } else {
         prevRev
