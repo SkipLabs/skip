@@ -7703,7 +7703,13 @@ fun runPipeline(
         if (step < steps.size()) {
           beforeStep(ctx, step);
           nextStep = if (steps[step](ctx)) step + 1 else step;
-          (nextStep, None())
+          if (nextStep == steps.size()) {
+            ctx.removeGlobal(progressKey);
+            onComplete(ctx);
+            (nextStep, Some(void))
+          } else {
+            (nextStep, None())
+          }
         } else {
           ctx.removeGlobal(progressKey);
           onComplete(ctx);
@@ -7725,7 +7731,13 @@ fun runPipeline(
           if (step < steps.size()) {
             beforeStep(context, step);
             nextStep = if (steps[step](context)) step + 1 else step;
-            Some((context.clone(), nextStep))
+            if (nextStep == steps.size()) {
+              context.removeGlobal(progressKey);
+              onComplete(context);
+              None()
+            } else {
+              Some((context.clone(), nextStep))
+            }
           } else {
             context.removeGlobal(progressKey);
             onComplete(context);
