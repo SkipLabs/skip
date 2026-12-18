@@ -1523,6 +1523,17 @@ value class CallId(function: String, input: Key) uses Orderable {
   static fun create(f: AsyncFunction<Key, File>, input: Key): CallId {
     CallId(f.getName(), input)
   }
+
+  fun compare(other: CallId): Order {
+    this.function.compare(other.function) match {
+    | EQ() ->
+      this.input.getClassName().compare(other.input.getClassName()) match {
+      | EQ() -> this.input.compare(other.input)
+      | c -> c
+      }
+    | c -> c
+    }
+  }
 }
 
 // One pending async call: what to call, and on which key.
@@ -2976,10 +2987,15 @@ mutable class Context private {
       callId = call match {
       | PendingCall(cId, _, _) -> cId
       };
-      // Always record this output dir (and all transitive descendants) as
+      // Always record this output EagerDir (and all transitive descendants) as
       // pending, even when CallId was already recorded under another arrow, so
-      // downstream Handle.get() and eager cascades see it.
-      this.markPendingDir(arrow.childName);
+      // downstream reads and eager cascades see it. Skip marking LazyDir itself:
+      // lazy entries are computed per-key on demand and stay uncached when doGet
+      // suspends, so re-reading the same key re-suspends while distinct keys
+      // still batch their async calls in the same update round.
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName);
+      };
       // Record the call only if this CallId is new: a second mapper issuing the same call
       // still suspends, but adds no duplicate, so compute() runs once and the result is
       // shared. Suspension and deduplication are separate: we always throw, we don't always add.
@@ -2999,7 +3015,11 @@ mutable class Context private {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
-    this.currentArrow().each(arrow -> this.markPendingDir(arrow.childName))
+    this.currentArrow().each(arrow -> {
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName)
+      }
+    })
   }
 
   mutable fun markPendingDir(dirName: DirName): void {
@@ -3025,6 +3045,11 @@ mutable class Context private {
           if (!this.asyncData.pendingDirs.contains(co)) {
             queue.push(co)
           }
+        };
+        for (child in dir.sliceChildDirs()) {
+          if (!this.asyncData.pendingDirs.contains(child)) {
+            queue.push(child)
+          }
         }
       | _ -> void
       }
@@ -3039,6 +3064,25 @@ mutable class Context private {
      A false positive only delays a genuine error by one round. */
   readonly fun hasPendingAsyncCalls(dirName: DirName): Bool {
     this.asyncData.pendingDirs.contains(dirName)
+  }
+
+  // Guards reactive reads of `dirName` when an upstream mapper suspended on an
+  // async call and left the directory incomplete. Inside a worker snapshot,
+  // forces serial fallback; inside an arrow, marks the current arrow's output
+  // dir pending (so even a swallowed AsyncCallPending cannot leak a bogus
+  // default downstream) and throws AsyncCallPending(); at root level, throws
+  // AsyncCallsCollected directly.
+  mutable fun checkPendingAsyncCalls(dirName: DirName): void {
+    if (this.hasPendingAsyncCalls(dirName)) {
+      if (this.parallelReadOnly) {
+        throw AsyncCallPending()
+      };
+      if (this.currentArrow().isSome()) {
+        this.markCurrentArrowPending();
+        throw AsyncCallPending()
+      };
+      this.throwIfAsyncCallsPending()
+    }
   }
 
   readonly fun hasRecordedAsyncCalls(): Bool {
@@ -5742,6 +5786,7 @@ mutable class Context private {
     dirs = this.dirs;
     oneShot = this.oneShot;
     releasedDirs = this.oneShotReleasedDirs;
+    pendingDirs = this.asyncData.pendingDirs;
     template = static{
       dirs,
       tick => this.tick,
@@ -5749,6 +5794,7 @@ mutable class Context private {
       persistents => this.persistents,
       sessionMutationSeq => this.sessionMutationSeq,
       parallelReadOnly => true,
+      asyncData => AsyncData{pendingDirs},
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       dependencyMode => this.dependencyMode,
@@ -5776,6 +5822,7 @@ mutable class Context private {
         }
       },
       template,
+      pendingDirs,
     )
   }
 
@@ -7335,7 +7382,18 @@ untracked fun runNamedContextWithView<T>(
       };
       baseSeq = base.getMutationSeq();
       mctx = base.mclone();
-      r = f(mctx, NamedContextsView(contexts0));
+      r = try {
+        f(mctx, NamedContextsView(contexts0))
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        mctx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runNamedContextWithView with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      mctx.finishAsyncTransaction();
       if (mctx.getMutationSeq() == baseSeq) {
         (r, true, true)
       } else {
@@ -7544,7 +7602,18 @@ fun runLocked(
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
-    f(context);
+    try {
+      f(context)
+    } catch {
+    | exn @ AsyncCallsCollected _ -> throw exn
+    | AsyncCallPending() ->
+      context.throwIfAsyncCallsPending();
+      invariant_violation(
+        "AsyncCallPending reached runLocked with no recorded async calls",
+      )
+    | exn -> throw exn
+    };
+    context.finishAsyncTransaction();
     committed = context.clone();
     threshold = committed.getMemoryStrategy() match {
     | MSPersistent{compactThreshold => t} -> t
@@ -8558,6 +8627,7 @@ class DefaultForkSynchronizer(
         }
       }
     };
+    merged.finishAsyncTransaction();
     (mergedSnap, newMergedPostponables) = merged
       .clone()
       .clearForkPostponables();
@@ -8625,11 +8695,12 @@ fun synchronizeForkNoGc(
           // and the pre-sync `fork.context` so any nested child fork cannot
           // observe an ABA tick collision (`start == child.update`).
           minTick = max(tick, fork.context.getTick());
-          if (syncClean.getTick() <= minTick) {
-            m = syncClean.mclone();
+          m = syncClean.mclone();
+          m.finishAsyncTransaction();
+          if (m.getTick() <= minTick) {
             m.ensureTickAfter(minTick);
-            !syncClean = m.clone()
           };
+          !syncClean = m.clone();
           todo = mutable Vector[];
           remaining = if (synchronizer.replacesForkPostponables()) {
             fork.context
@@ -8752,6 +8823,7 @@ fun mergeForkNoGc(
       | Success(merged) ->
         try {
           new_context = merged.mclone();
+          new_context.finishAsyncTransaction();
           new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
           new_context.filterPersistents(origin, settings.persistentsFilter);
           new_context.filterGlobals(origin, settings.globalsFilter);
@@ -9008,7 +9080,19 @@ fun runForked<T: frozen>(
     baseMeta = Some(originSnap.forkMetaBaseline());
     forkCtx = originSnap.mclone();
     value = try {
-      f(forkCtx)
+      v = try {
+        f(forkCtx)
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        forkCtx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runForked with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      forkCtx.finishAsyncTransaction();
+      v
     } catch {
     | exn ->
       try {
@@ -9113,6 +9197,7 @@ fun runForked<T: frozen>(
     | Success(merged) ->
       try {
         new_context = merged.mclone();
+        new_context.finishAsyncTransaction();
         new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
         new_context.filterPersistents(merged, settings.persistentsFilter);
         new_context.filterGlobals(merged, settings.globalsFilter);

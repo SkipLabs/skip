@@ -18,9 +18,14 @@ class ParallelContextReads(
 class ParallelSnapshot(
   private resolve: DirName ~> EagerDir,
   private template: Context,
+  private pendingDirs: SortedSet<DirName> = SortedSet[],
 ) {
   fun get(dirName: DirName): EagerDir {
     this.resolve(dirName)
+  }
+
+  fun hasPendingAsyncCalls(dirName: DirName): Bool {
+    this.pendingDirs.contains(dirName)
   }
 
   fun readContext(): mutable Context {
@@ -44,6 +49,9 @@ mutable class ParallelReader private {
     handle: EHandle<K, V>,
     key: K,
   ): Array<V> {
+    if (this.snapshot.hasPendingAsyncCalls(handle.dirName)) {
+      throw AsyncCallPending()
+    };
     dir = this.snapshot.get(handle.dirName);
     this.!requests = this.requests.set(Path::create(handle.dirName, key));
     if (dir.isPurgedTransient()) {
@@ -336,6 +344,7 @@ class ParallelMapper(
     } else {
       Array::fillBy(selected.size(), i -> i)
     };
+    prepareSuspended = SortedSet<Key>[];
     preparations = this.prepareRow.map(prepare -> {
       rows = Array::mfillBy(selected.size(), _ ->
         ParallelPreparation(Array[], SortedSet[], SortedSet[])
@@ -363,6 +372,20 @@ class ParallelMapper(
           context.!newDirs = savedDirs;
           context.leave(arrow)
         } catch {
+        | AsyncCallPending() ->
+          !prepareSuspended = prepareSuspended.set(key);
+          for (nd in context.newDirs) {
+            context.markPendingDir(nd)
+          };
+          context.markCurrentArrowPending();
+          rows![i] = ParallelPreparation(
+            Array[],
+            context.getReads(),
+            SortedSet[],
+          );
+          context.!reads = savedReads;
+          context.!newDirs = savedDirs;
+          context.leave(arrow)
         | ex ->
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
@@ -372,33 +395,65 @@ class ParallelMapper(
       };
       Array::fillBy(selected.size(), i -> rows[i])
     });
-    cBase = childName.id.base();
-    job = RowParallelMapJob(
-      context.parallelSnapshot(),
-      parent,
-      selected,
-      this.lambda,
-      preparations.map(rows -> rows.map(row -> row.inputs)),
-      context.unsafeMaybeGetEagerDir(childName),
-      Telemetry.activeId(),
-      context.getTick().value,
-      cBase.hi.toInt(),
-      cBase.lo.toInt(),
-    );
-    outcomes = parallelMapRun(
-      job,
-      selected.size(),
-      this.workers,
-      this.retainWorkerArenas,
-    );
-    for (i in replayOrder) {
+    activeSelected = if (prepareSuspended.isEmpty()) {
+      selected
+    } else {
+      selected.filter(k -> !prepareSuspended.contains(k))
+    };
+    activeReplayOrder = if (prepareSuspended.isEmpty()) {
+      replayOrder
+    } else if (preOrdered) {
+      order = mutable Vector<Int>[];
+      for (i in Range(0, activeSelected.size())) order.push(i);
+      order.sortBy(i ~> activeSelected[i]);
+      order.toArray()
+    } else {
+      Array::fillBy(activeSelected.size(), i -> i)
+    };
+    activePreparations = if (prepareSuspended.isEmpty()) {
+      preparations
+    } else {
+      preparations.map(rows -> {
+        kept = mutable Vector<ParallelPreparation>[];
+        for (i in Range(0, selected.size())) {
+          if (!prepareSuspended.contains(selected[i])) {
+            kept.push(rows[i])
+          }
+        };
+        kept.toArray()
+      })
+    };
+    outcomes = if (activeSelected.isEmpty()) {
+      Array<ParallelOutcome>[]
+    } else {
+      cBase = childName.id.base();
+      job = RowParallelMapJob(
+        context.parallelSnapshot(),
+        parent,
+        activeSelected,
+        this.lambda,
+        activePreparations.map(rows -> rows.map(row -> row.inputs)),
+        context.unsafeMaybeGetEagerDir(childName),
+        Telemetry.activeId(),
+        context.getTick().value,
+        cBase.hi.toInt(),
+        cBase.lo.toInt(),
+      );
+      parallelMapRun(
+        job,
+        activeSelected.size(),
+        this.workers,
+        this.retainWorkerArenas,
+      )
+    };
+    for (i in activeReplayOrder) {
       h = outcomes[i].telemetryHandle;
       if (h != 0) Telemetry.workerMerge(h)
     };
     // Surface non-async fatal worker errors before checking for async
     // suspension so a real exception in one worker is never masked.
     if (this.recoverRow.isNone()) {
-      for (i in replayOrder) {
+      for (i in activeReplayOrder) {
         outcomes[i].exception match {
         | Some(
           ex,
@@ -412,21 +467,22 @@ class ParallelMapper(
       };
       if (
         this.serial.isSome() &&
+        prepareSuspended.isEmpty() &&
         outcomes.any(o -> o.exception is Some(AsyncCallPending _))
       ) {
         return this.serialMapper()
       }
     };
     results = SortedMap[];
-    suspendedKeys = SortedSet<Key>[];
+    suspendedKeys = prepareSuspended;
     retries = 0;
     reused = 0;
-    for (i in replayOrder) {
-      key = selected[i];
-      preparedReads = preparations
+    for (i in activeReplayOrder) {
+      key = activeSelected[i];
+      preparedReads = activePreparations
         .map(rows -> rows[i].reads)
         .default(SortedSet[]);
-      preparedDirs = preparations
+      preparedDirs = activePreparations
         .map(rows -> rows[i].dirs)
         .default(SortedSet[]);
       outcome = outcomes[i];
@@ -435,13 +491,17 @@ class ParallelMapper(
       | Some(ex) ->
         !retries = retries + 1;
         if (ex is AsyncCallPending _) {
-          if (this.serial.isSome()) {
+          if (this.serial.isSome() && prepareSuspended.isEmpty()) {
             return this.serialMapper()
           };
           !suspendedKeys = suspendedKeys.set(key);
           context.markPendingDir(childName);
           None()
-        } else if (ex is ParallelContextUnavailable _ && this.serial.isSome()) {
+        } else if (
+          ex is ParallelContextUnavailable _ &&
+          this.serial.isSome() &&
+          prepareSuspended.isEmpty()
+        ) {
           return this.serialMapper()
         } else {
           this.recoverRow match {

@@ -1025,8 +1025,19 @@ mutable class Store<Handles: frozen> private {
       tx = TxContext::create(txCtx);
       this.!inLocalTx = true;
       (committed, todo, onCommitActions) = try {
-        f(tx, handles);
-        txCtx.update();
+        try {
+          f(tx, handles);
+          txCtx.update()
+        } catch {
+        | exn @ AsyncCallsCollected _ -> throw exn
+        | AsyncCallPending() ->
+          txCtx.throwIfAsyncCallsPending();
+          invariant_violation(
+            "AsyncCallPending reached Store.transaction with no recorded async calls",
+          )
+        | exn -> throw exn
+        };
+        txCtx.finishAsyncTransaction();
         (c, forkPostponables) = txCtx.clone().clearForkPostponables();
         actions = mutable Vector<() ~> void>[];
         _ = checkForkPostponables(c, actions, None(), forkPostponables);

@@ -1003,6 +1003,14 @@ base class EagerDir protected {
     this.pure
   }
 
+  fun sliceChildDirs(): mutable Iterator<DirName> {
+    for ((_, sliceChildren) in this.slices) {
+      for (child in sliceChildren) {
+        yield child
+      }
+    }
+  }
+
   // Rebuild a locally created input EagerDir inside `context` with all
   // `fixedData` rows, tombstones, `tombLimit`, and `data` overrides re-stamped
   // at `context.getTick()`.
@@ -2199,6 +2207,19 @@ base class EagerDir protected {
   ): void {
     f match {
     | parallel @ ParallelMapper _ ->
+      if (context.asyncCache.isSome() && parallel.serial.isSome()) {
+        static::mapData(
+          context,
+          oldVec,
+          parent,
+          childName,
+          timeStack,
+          parallel.serialMapper(),
+          acc,
+          rangeOpt,
+        );
+        return void
+      };
       // Keep nonworker rows on the ordinary streaming iterator. Looking up
       // each unchanged state key again would turn this pass into O(n log n).
       parallel.serial.each(serial -> {
@@ -2454,9 +2475,12 @@ base class EagerDir protected {
         writer.writes
       } catch {
       | AsyncCallPending() ->
-        if (isPureMapper) context.leavePureMapper();
-        for (nd in context.newDirs) {
-          context.markPendingDir(nd)
+        if (isPureMapper) {
+          context.leavePureMapper()
+        } else {
+          for (nd in context.newDirs) {
+            context.markPendingDir(nd)
+          }
         };
         context.markCurrentArrowPending();
         SortedMap[]
@@ -3340,9 +3364,12 @@ base class EagerDir protected {
           } catch {
           | AsyncCallPending() ->
             !suspended = true;
-            if (isPureMapper && !leftPure) ctx.leavePureMapper();
-            for (nd in ctx.newDirs) {
-              ctx.markPendingDir(nd)
+            if (isPureMapper) {
+              if (!leftPure) ctx.leavePureMapper()
+            } else {
+              for (nd in ctx.newDirs) {
+                ctx.markPendingDir(nd)
+              }
             };
             ctx.markCurrentArrowPending();
             SortedMap[]
@@ -3424,10 +3451,12 @@ base class EagerDir protected {
               } catch {
               | AsyncCallPending() ->
                 !suspended = true;
-                for (nd in ctx.newDirs) {
-                  ctx.markPendingDir(nd)
+                if (!pPure) {
+                  for (nd in ctx.newDirs) {
+                    ctx.markPendingDir(nd)
+                  };
+                  ctx.!newDirs = savedNewDirs
                 };
-                ctx.!newDirs = savedNewDirs;
                 ctx.markCurrentArrowPending()
               | exn -> throw exn
               }
@@ -3467,51 +3496,63 @@ base class EagerDir protected {
           child.hasOverlayBase() &&
           (ctx.isOverlayPathModified(path) ||
             reads.any(p -> ctx.isOverlayPathModified(p)));
-        for (k => values in writes) {
-          !child = child.writeEntry(
-            ctx,
-            path,
-            path,
-            k,
-            values,
-            false,
-            overlayReadsModified,
-          );
-        };
-
-        // Let's remove the keys that no longer exist.
-        for (k in oldInfo.getKeys()) {
-          if (!writes.containsKey(k)) {
+        writeSuspended = false;
+        try {
+          for (k => values in writes) {
             !child = child.writeEntry(
               ctx,
               path,
               path,
               k,
-              Array[],
+              values,
               false,
               overlayReadsModified,
             );
           };
+
+          // Let's remove the keys that no longer exist.
+          for (k in oldInfo.getKeys()) {
+            if (!writes.containsKey(k)) {
+              !child = child.writeEntry(
+                ctx,
+                path,
+                path,
+                k,
+                Array[],
+                false,
+                overlayReadsModified,
+              );
+            };
+          }
+        } catch {
+        | AsyncCallPending() ->
+          !writeSuspended = true;
+          ctx.markCurrentArrowPending()
+        | exn ->
+          ctx.leaveUnwind(arrow);
+          throw exn
         };
 
-        // We need to remember what keys we produced for the next
-        // time around. Forwarding a single key needs no temporary key array.
-        minfo = if (
-          writes.size() == 1 &&
-          newDirsArr.isEmpty() &&
-          reads.isEmpty()
-        ) {
-          MInfoSingle(writes.minimum().fromSome().i0)
-        } else {
-          MInfo::create(
-            writes.keys().collect(Array),
-            newDirsArr,
-            reads.toArray(),
-          )
+        if (!writeSuspended) {
+          // We need to remember what keys we produced for the next
+          // time around. Forwarding a single key needs no temporary key array.
+          minfo = if (
+            writes.size() == 1 &&
+            newDirsArr.isEmpty() &&
+            reads.isEmpty()
+          ) {
+            MInfoSingle(writes.minimum().fromSome().i0)
+          } else {
+            MInfo::create(
+              writes.keys().collect(Array),
+              newDirsArr,
+              reads.toArray(),
+            )
+          };
+          // The source cannot be removed from old here
+          // => prevent getting fixed data minfo on multiple call during update
+          !child.old[path] = minfo;
         };
-        // The source cannot be removed from old here
-        // => prevent getting fixed data minfo on multiple call during update
-        !child.old[path] = minfo;
         ctx.leave(arrow)
       };
       child
@@ -3574,7 +3615,11 @@ base class EagerDir protected {
         context.!newDirs = newDirsCopy;
         context.!reads = readsCopy;
 
-        primary = dirs[0].updateNewDirs(context, path, newDirs);
+        primary = if (suspended) {
+          dirs[0]
+        } else {
+          dirs[0].updateNewDirs(context, path, newDirs)
+        };
         context.replaceDeps(arrow, oldInfo0.getReads(), reads);
 
         !dirs = Array::fillBy(dirs.size(), i -> {
@@ -3610,12 +3655,13 @@ base class EagerDir protected {
             }
           };
           minfo = if (i == 0) {
-            if (writes.size() == 1 && newDirs.isEmpty() && reads.isEmpty()) {
+            minfoDirs = if (suspended) Array[] else newDirs.toArray();
+            if (writes.size() == 1 && minfoDirs.isEmpty() && reads.isEmpty()) {
               MInfoSingle(writes.minimum().fromSome().i0)
             } else {
               MInfo::create(
                 writes.keys().collect(Array),
-                newDirs.toArray(),
+                minfoDirs,
                 reads.toArray(),
               )
             }
@@ -3715,7 +3761,11 @@ base class EagerDir protected {
           serialMaps = parentMaps.map(p ->
             p.mapper match {
             | parallel @ ParallelMapper _ ->
-              p with {mapper => parallel.serialMapper()}
+              if (parallel.serial.isSome()) {
+                p with {mapper => parallel.serialMapper()}
+              } else {
+                p with {mapper => LambdaMapper((_, _, _, _) ~> void)}
+              }
             | _ -> p
             }
           );
@@ -3770,10 +3820,12 @@ base class EagerDir protected {
 
     context.setDir(childRef);
 
-    for (p in parentMaps) {
-      p.onUpdate match {
-      | None() -> void
-      | Some(f) -> f(context, dirty)
+    if (!context.hasPendingAsyncCalls(childName)) {
+      for (p in parentMaps) {
+        p.onUpdate match {
+        | None() -> void
+        | Some(f) -> f(context, dirty)
+        }
       }
     }
   }
@@ -3897,6 +3949,7 @@ base class EagerDir protected {
   }
 
   fun getArray(context: mutable Context, key: Key): Array<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::create(this.dirName, key));
     this.getArrayOrRecomputeRaw(context, key)
   }
@@ -3906,6 +3959,7 @@ base class EagerDir protected {
     key: Key,
     project: File ~> R,
   ): Array<R> {
+    context.checkPendingAsyncCalls(this.dirName);
     values = this.getArrayOrRecomputeRaw(context, key).map(project);
     context.addFilteredDep(Path::create(this.dirName, key), project, values);
     // A replaced collection can change its implementation without a row write.
@@ -3914,6 +3968,7 @@ base class EagerDir protected {
   }
 
   fun getIter(context: mutable Context, key: Key): mutable Iterator<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::create(this.dirName, key);
     context.addRead(path);
     this.getIterForUpdate(context, key)
@@ -4528,6 +4583,7 @@ base class EagerDir protected {
     context: mutable Context,
     start: ?Key = None(),
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     if (this.isPurgedTransient()) {
       this.getPurgedFileIter(context, start)
     } else {
@@ -4868,6 +4924,7 @@ base class EagerDir protected {
   }
 
   fun size(context: mutable Context): Int {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::sizeTag(this.dirName));
     this.totalSize
   }
@@ -4875,6 +4932,7 @@ base class EagerDir protected {
   fun getIterator(
     context: mutable Context,
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::filesTag(this.dirName);
     context.addRead(path);
     this.getFileIter(context, None())
@@ -4884,6 +4942,7 @@ base class EagerDir protected {
     context: mutable Context,
     key: Key,
   ): mutable Iterator<(Tick, Path, Array<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     invariant(
       !this.readOnly,
       `getDataIterWithoutTombs is not valid on readOnly mount view ${
@@ -4896,6 +4955,7 @@ base class EagerDir protected {
   }
 
   fun isEmpty(context: mutable Context): Bool {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::isEmptyTag(this.dirName));
     this.totalSize == 0
   }
@@ -5352,10 +5412,17 @@ class TEagerDir extends EagerDir, TDir {
     };
     context.updateDirtyReaders(Path::dirTag(childName));
     context.setDir(dir);
+    anyParentPending = false;
     for (parentName => parentData in parents) {
+      if (context.hasPendingAsyncCalls(parentName)) {
+        !anyParentPending = true
+      };
       for (p in parentData) {
         static::addChildToParent(context, parentName, childName, p.ranges);
       }
+    };
+    if (anyParentPending) {
+      context.markPendingDir(childName)
     };
   }
 
@@ -5676,7 +5743,7 @@ class TEagerDir extends EagerDir, TDir {
       context.updateDirtyReaders(Path::dirTag(name));
       context.setDir(dir)
     };
-    if (parentPending) {
+    if (parentPending || context.hasPendingAsyncCalls(primaryName)) {
       context.markPendingDir(primaryName);
       for (co in coDirNames) {
         context.markPendingDir(co)
