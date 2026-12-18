@@ -1103,7 +1103,9 @@ private fun emit_declarative_plan_toml(
         if (preamble_seen.maybeInsert(abs)) preambles.push(abs)
       };
       for (la in bs_out.link_args) {
-        if (!la.isEmpty()) mod_link_args.push(la)
+        for (tok in decl_split_shell_words(la)) {
+          if (!tok.isEmpty()) mod_link_args.push(tok)
+        }
       };
       for ((k, v) in bs_out.env) env_map.set(k, v)
     });

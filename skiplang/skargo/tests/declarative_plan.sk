@@ -942,4 +942,75 @@ main = "App.missingEntry"
   }
 }
 
+@test
+fun test_declarative_build_script_multi_flag_link_arg(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_bs_linkarg_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "bslinkarg"
+version = "0.1.0"
+
+[[bin]]
+name = "bslinkarg"
+main = "main"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "build.sk"),
+    `fun main(): void {
+  print_string("skargo:skc-link-arg=-lm -lpthread")
+}
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/main.sk"),
+    "fun main(): void { print_string(\"linked-ok\") }\n",
+  );
+
+  try {
+    p_build = System.popen{
+      args => Array[skargo, "build"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `expected multi-flag skc-link-arg declarative build to succeed:\n${
+        p_build.stdout
+      }\n${p_build.stderr}`,
+    );
+
+    plans = FileSystem.readFilesRecursive(Path.join(pkg_dir, "target"), f ->
+      f.endsWith(".toml") && Path.basename(f).startsWith("plan-bin-")
+    );
+    T.expectEq(plans.size(), 1);
+    plan_txt = FileSystem.readTextFile(plans[0]);
+    T.expectTrue(
+      plan_txt.contains("\"-lm\", \"-lpthread\""),
+      `expected split link-args tokens in plan.toml:\n${plan_txt}`,
+    );
+
+    p_run = System.popen{
+      args => Array[Path.join(pkg_dir, "target/host/dev/bslinkarg")],
+      env => Map["SKARGO_BIN" => "bslinkarg"],
+    }.fromSuccess();
+    T.expectTrue(p_run.success(), p_run.stderr);
+    T.expectEq(p_run.stdout.trim(), "linked-ok")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
