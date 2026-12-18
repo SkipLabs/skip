@@ -554,9 +554,19 @@ mutable class BuildRunner(
 
     // In check mode, remember which packages have a non-bin root so we only
     // skip redundant BinTargets when LibTarget/TestTarget already checks them.
+    // Also track packages with a `__merged` root: `__merged` checks `src/`,
+    // `tests/`, and the generated bin dispatcher together, so in check mode we
+    // keep `__merged` and skip the redundant `LibTarget(LibraryTypeSklib)`.
     checked_non_bin_pkgs = mutable UnorderedSet<String>[];
-    if (check) {
-      for (r in this.bctx.roots) {
+    merged_pkgs = mutable UnorderedSet<String>[];
+    for (r in this.bctx.roots) {
+      if (
+        should_merge_unit(r, this.bctx.ws.package) &&
+        r.target.name == "__merged"
+      ) {
+        _ = merged_pkgs.maybeInsert(r.pkg.name())
+      };
+      if (check) {
         r.target.kind match {
         | LibTarget _
         | TestTarget _ ->
@@ -575,14 +585,19 @@ mutable class BuildRunner(
         hardlink_units.push(unit);
         continue
       };
-      if (!check && unit.target.kind is LibTarget(LibraryTypeSklib _)) {
-        // No intermediate `.sklib` needed: the bin/test/cdylib root compiles
-        // every package's Skip sources directly via `--plan`.
+      if (
+        unit.target.kind is LibTarget(LibraryTypeSklib _) &&
+        (!check || merged_pkgs.contains(unit.pkg.name()))
+      ) {
+        // No intermediate `.sklib` needed: the bin/test/cdylib (or `__merged`
+        // check) root compiles every package's Skip sources directly via
+        // `--plan`.
         continue
       };
       if (
         check &&
         unit.target.kind is BinTarget _ &&
+        unit.target.name != "__merged" &&
         checked_non_bin_pkgs.contains(unit.pkg.name()) &&
         unit.target.srcs.isEmpty()
       ) {
@@ -606,7 +621,7 @@ mutable class BuildRunner(
       };
       is_cdylib = unit.target.kind is LibTarget(LibraryTypeCdylib _);
       is_merged =
-        should_merge_unit(unit, root_pkg) &&
+        should_merge_unit(unit, this.bctx.ws.package) &&
         unit.target.name == "__merged";
       include_dev_deps = (unit.target.kind is TestTarget _) || is_merged;
 

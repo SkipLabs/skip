@@ -853,4 +853,93 @@ module end;
   }
 }
 
+@test
+fun test_declarative_check_typechecks_tests_and_bin_entry(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_check_merged_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "chkmerged"
+version = "0.1.0"
+test-harness = "BadTest.main"
+
+[lib]
+
+[[bin]]
+name = "chkmerged"
+main = "App.missingEntry"
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    "module App;\nfun ok(): Int { 1 }\nmodule end;\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "tests/bad.sk"),
+    "module BadTest;\nfun main(): void { void }\nfun bad(): Int { \"not an int\" }\nmodule end;\n",
+  );
+
+  try {
+    // 1. Type error in tests/ + missing bin entry must fail default `skargo check`.
+    p1 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      p1.success(),
+      `expected skargo check to catch errors in tests/ and bin dispatch:\n${
+        p1.stdout
+      }\n${p1.stderr}`,
+    );
+
+    // 2. Fixing tests/ alone must still fail because `App.missingEntry` is undefined.
+    write_file(
+      Path.join(pkg_dir, "tests/bad.sk"),
+      "module BadTest;\nfun main(): void { void }\nfun ok(): Int { App.ok() }\nmodule end;\n",
+    );
+    p2 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      p2.success(),
+      `expected skargo check to catch missing bin entry point:\n${p2.stdout}\n${
+        p2.stderr
+      }`,
+    );
+
+    // 3. Defining the bin entry point makes `skargo check` pass.
+    write_file(
+      Path.join(pkg_dir, "src/lib.sk"),
+      "module App;\nfun ok(): Int { 1 }\nfun missingEntry(): void { void }\nmodule end;\n",
+    );
+    p3 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p3.success(),
+      `expected skargo check to pass after fixing errors:\n${p3.stdout}\n${
+        p3.stderr
+      }`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
