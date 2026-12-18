@@ -586,4 +586,89 @@ fun testReactiveGraphCliEnvAllowlistAndExtraInputsOrder(): void {
   }
 }
 
+@test
+fun testReactiveGraphCliMountedFsReactiveCwd(): void {
+  tmpDir = `/tmp/skip_rcli_cg_cwd_${Time.time_ns()}`;
+  dirA = Path.join(tmpDir, "a");
+  dirB = Path.join(tmpDir, "b");
+  _ = System.subprocess(Array["mkdir", "-p", dirA, dirB]).fromSuccess();
+  fileA = Path.join(dirA, "rel.txt");
+  fileB = Path.join(dirB, "rel.txt");
+  FileSystem.writeTextFile(fileA, "from-a");
+  FileSystem.writeTextFile(fileB, "from-b");
+
+  cmd = Cli.Command("cg-cwd").reactiveArgs();
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  cwdMount = SKStore.DirName::create("/mnt/fs/cwd/");
+  outDir = SKStore.DirName::create("/stage/out/");
+  outH = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    outDir,
+  );
+  origCwd = Environ.current_dir();
+
+  try {
+    Environ.set_current_dir(dirA);
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(args);
+    try {
+      session.addStage{
+        id => "reader",
+        deps => Array[
+          Cli.ReactiveGraphCli::mountFs(fsMount),
+          Cli.ReactiveGraphCli::mountFsCwd(cwdMount),
+        ],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/stage/trig/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile("rel.txt"))],
+          );
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount, Some(cwdMount));
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outDir,
+            (r, w, k, vs) ~> {
+              relPath = vs.next().fromSome().value;
+              body = fsH.read(r, relPath).default("<missing>");
+              w.set(k, SKStore.StringFile(body))
+            },
+          )
+        },
+      };
+
+      // Run 1 in dirA: watches both fileA and fileB; relative "rel.txt" reads dirA/rel.txt.
+      r1 = session.run{args, watchedPaths => Some(Array[fileA, fileB])};
+      T.expectTrue(r1.stats["reader"].executed);
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "from-a",
+      );
+
+      // Run 2 in dirB (same watchedPaths, no file edits): reactive cwd change
+      // invalidates reader and resolves "rel.txt" to dirB/rel.txt!
+      Environ.set_current_dir(dirB);
+      r2 = session.run{args};
+      T.expectTrue(r2.stats["reader"].executed);
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "from-b",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
+    Environ.set_current_dir(origCwd);
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;

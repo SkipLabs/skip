@@ -16,6 +16,10 @@ const kCliMetaFeed: SKStore.DirName = SKStore.DirName::create(
   "/cli/meta/feed/",
 );
 const kCliFsDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/");
+const kCliFsCwdDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/cwd/");
+const kCliFsCwdFeed: SKStore.DirName = SKStore.DirName::create(
+  "/cli/fs/cwd/feed/",
+);
 const kCliFsPathsDir: SKStore.DirName = SKStore.DirName::create(
   "/cli/fs/paths/",
 );
@@ -109,7 +113,10 @@ mutable class ReactiveGraphCliSession(
       flagsH.sync(tx, args);
       watchedPaths.each(paths -> {
         want = mutable Set<String>[];
-        for (p in paths) want.insert(FsHandle::normalizePath(p));
+        for (p in paths) {
+          norm = FsHandle::normalizePath(p);
+          if (!norm.isEmpty()) want.insert(norm)
+        };
         for (k in tx.keys(pathsH)) {
           if (!want.contains(k.value)) tx.remove(pathsH, k)
         };
@@ -141,9 +148,27 @@ mutable class ReactiveGraphCliSession(
   }
 }
 
-class MountedFsHandle(handle: SKStore.LazyMountHandle<SKStore.SID, FsEntry>) {
+class MountedFsHandle(
+  handle: SKStore.LazyMountHandle<SKStore.SID, FsEntry>,
+  cwd: ?SKStore.EHandle<SKStore.UnitID, SKStore.StringFile> = None(),
+) {
   fun read(r: mutable SKStore.ReadContext, path: String): ?String {
-    r.maybeGet(this.handle, SKStore.SID(FsHandle::normalizePath(path))) match {
+    if (path.isEmpty()) return None();
+    norm = if (Path.isAbsolute(path)) {
+      FsHandle::normalizePath(path, "/")
+    } else {
+      curCwd = this.cwd match {
+      | Some(cwdH) ->
+        r
+          .maybeGet(cwdH, SKStore.UnitID::singleton)
+          .map(f -> f.value)
+          .default(getcwd())
+      | None() -> getcwd()
+      };
+      FsHandle::normalizePath(path, curCwd)
+    };
+    if (norm.isEmpty()) return None();
+    r.maybeGet(this.handle, SKStore.SID(norm)) match {
     | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, _, _, content))) ->
       Some(content)
     | _ -> None()
@@ -198,6 +223,16 @@ class ReactiveGraphCli private () {
     SKStore.StageLazyMount{
       upstreamStage => kCliInputsStage,
       sourceDir => kCliFsDir,
+      mountName,
+    }
+  }
+
+  static fun mountFsCwd(
+    mountName: SKStore.DirName = kCliFsCwdDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliFsCwdFeed,
       mountName,
     }
   }
@@ -267,6 +302,7 @@ class ReactiveGraphCli private () {
     g: mutable SKStore.GraphContext,
     upstreams: readonly Map<String, SKStore.Context>,
     mountName: SKStore.DirName = kCliFsDir,
+    cwdMountName: ?SKStore.DirName = None(),
   ): MountedFsHandle {
     ml = g.mountLazy(
       mountName,
@@ -275,7 +311,18 @@ class ReactiveGraphCli private () {
       SKStore.SID::keyType,
       FsEntry::type,
     );
-    MountedFsHandle(ml)
+    cwdH = cwdMountName.map(cm ->
+      g.mountFeed(
+        cm,
+        upstreams[kCliInputsStage],
+        SKStore.FeedHandle(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          kCliFsCwdFeed,
+        ),
+      )
+    );
+    MountedFsHandle(ml, cwdH)
   }
 
   static fun open(
@@ -353,7 +400,8 @@ class ReactiveGraphCli private () {
           _ = g.feed(e.handle, Some(kCliEnvFeed));
           _ = g.feed(f.flags, Some(kCliFlagsFeed));
           _ = g.feed(f.extra, Some(kCliExtraFeed));
-          _ = g.feed(f.meta, Some(kCliMetaFeed))
+          _ = g.feed(f.meta, Some(kCliMetaFeed));
+          _ = g.feed(fs.cwd, Some(kCliFsCwdFeed))
         },
         profile => config.profile,
       }
