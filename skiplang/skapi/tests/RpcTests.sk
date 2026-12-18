@@ -788,10 +788,9 @@ fun testWave9ProtoSpecKeywordsUnderscoresAndDeterminism(): void {
 @test
 fun testWave9JsonRpcBatchSizeAndDepthLimits(): void {
   // 1. maxJsonRpcBatchSize from RequestLimits is used as the default batch cap.
-  b = Skapi.ServiceBuilder::create("rpc-batch", "1.0.0", "batch limits", _ ~> 0)
-    .limits(
-      Skapi.RequestLimits{maxJsonRpcBatchSize => Some(2)},
-    );
+  b = Skapi.ServiceBuilder::create("rpc-batch", "1.0.0", "batch limits", _ ~>
+    0
+  ).limits(Skapi.RequestLimits{maxJsonRpcBatchSize => Some(2)});
   _ = b.query(
     "echo",
     "Echo",
@@ -838,10 +837,9 @@ fun testWave9JsonRpcBatchSizeAndDepthLimits(): void {
   };
 
   // 2. maxJsonRpcDepth rejects deeply nested payloads before JSON.decode.
-  bDepth = Skapi.ServiceBuilder::create("rpc-depth", "1.0.0", "depth", _ ~> 0)
-    .limits(
-      Skapi.RequestLimits{maxJsonRpcDepth => Some(4)},
-    );
+  bDepth = Skapi.ServiceBuilder::create("rpc-depth", "1.0.0", "depth", _ ~>
+    0
+  ).limits(Skapi.RequestLimits{maxJsonRpcDepth => Some(4)});
   _ = bDepth.query(
     "echo",
     "Echo",
@@ -906,6 +904,89 @@ fun testWave9JsonRpcBatchSizeAndDepthLimits(): void {
   } finally {
     rtUnlim.close()
   }
+}
+
+@test
+fun testWave9ProtoSpecAsyncMutationJobStatus(): void {
+  // 1. Service with AsyncMutationOp gets GetJob RPC + JobRecord/JobError messages.
+  b = Skapi.ServiceBuilder::create("async-svc", "1.0.0", "async", _ ~> 0);
+  _ = b
+    .asyncMutation(
+      "startJob",
+      "Start an async job",
+      Array[
+        Skapi.ParamSpec{
+          name => "input",
+          kind => Skapi.PString(),
+          required => true,
+        },
+      ],
+      (_, _, _, _) ~> Success(Skapi.OpResponse::accepted("job-123")),
+    )
+    .query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  svc = b.build();
+  spec = svc.protoSpec();
+  T.expectTrue(
+    spec.contains(`  rpc GetJob(GetJobRequest) returns (JobRecord);`),
+  );
+  T.expectTrue(spec.contains(`message GetJobRequest {`));
+  T.expectTrue(spec.contains(`  string job_id = 1;`));
+  T.expectTrue(spec.contains(`message JobRecord {`));
+  T.expectTrue(spec.contains(`  string job_id = 1;`));
+  T.expectTrue(spec.contains(`  string operation = 2;`));
+  T.expectTrue(spec.contains(`  string status = 3;`));
+  T.expectTrue(spec.contains(`  optional string owner = 4;`));
+  T.expectTrue(spec.contains(`  optional string result_json = 5;`));
+  T.expectTrue(spec.contains(`  optional JobError error = 6;`));
+  T.expectTrue(spec.contains(`message JobError {`));
+  T.expectTrue(spec.contains(`  int32 status = 1;`));
+  T.expectTrue(spec.contains(`  string code = 2;`));
+  T.expectTrue(spec.contains(`  string message = 3;`));
+
+  // 2. Service without AsyncMutationOp does NOT get GetJob RPC.
+  bNoAsync = Skapi.ServiceBuilder::create("no-async", "1.0.0", "noasync", _ ~>
+    0
+  );
+  _ = bNoAsync.query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  specNoAsync = bNoAsync.build().protoSpec();
+  T.expectFalse(specNoAsync.contains("GetJob"));
+  T.expectFalse(specNoAsync.contains("JobRecord"));
+  T.expectFalse(specNoAsync.contains("JobError"));
+
+  // 3. Operation named `get_job` (PascalCase `GetJob`) collides with built-in RPC.
+  bCollide = Skapi.ServiceBuilder::create("collide", "1.0.0", "collide", _ ~>
+    0
+  );
+  _ = bCollide
+    .asyncMutation("startJob", "Start", Array[], (_, _, _, _) ~>
+      Success(Skapi.OpResponse::accepted("j"))
+    )
+    .query("get_job", "collides", Array[], (_, _, _) ~> Success(JSON.Null()));
+  collideFailed = false;
+  try {
+    _ = bCollide.build().protoSpec()
+  } catch {
+  | _ -> !collideFailed = true
+  };
+  T.expectTrue(collideFailed, "expected GetJob name collision to be rejected");
+
+  // 4. Service named `jobRecord` (PascalCase `JobRecord`) collides with built-in message.
+  bMsgCollide = Skapi.ServiceBuilder::create("jobRecord", "1.0.0", "mc", _ ~>
+    0
+  );
+  _ = bMsgCollide.asyncMutation("startJob", "Start", Array[], (_, _, _, _) ~>
+    Success(Skapi.OpResponse::accepted("j"))
+  );
+  msgCollideFailed = false;
+  try {
+    _ = bMsgCollide.build().protoSpec()
+  } catch {
+  | _ -> !msgCollideFailed = true
+  };
+  T.expectTrue(
+    msgCollideFailed,
+    "expected JobRecord message name collision to be rejected",
+  )
 }
 
 module end;

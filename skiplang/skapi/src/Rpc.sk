@@ -284,6 +284,8 @@ private fun protoFieldJsonName(fieldName: String): String {
 
 extension class ReactiveService {
   // Generate a Protobuf 3 / gRPC service specification from declared operations.
+  // When any `AsyncMutationOp` is declared, a `GetJob` RPC and `JobRecord`
+  // message are added so clients can poll asynchronous job status.
   fun protoSpec(packageName: ?String = None()): String {
     pkg = packageName match {
     | Some(p) ->
@@ -298,6 +300,7 @@ extension class ReactiveService {
     seenTopLevel = mutable UnorderedSet<String>[svcName];
     seenOps = mutable UnorderedSet<String>[];
     opNames = mutable Vector<String>[];
+    hasAsyncMutation = false;
     for (op in this.operations) {
       opPascal = toProtoPascalCase(op.name, "Operation");
       invariant(
@@ -323,7 +326,29 @@ extension class ReactiveService {
           op.name
         }' collides with another package-level symbol`,
       );
+      if (op is AsyncMutationOp _) {
+        !hasAsyncMutation = true
+      };
       opNames.push(opPascal)
+    };
+    // Reserve built-in job-status symbols when async mutations are present.
+    if (hasAsyncMutation) {
+      invariant(
+        seenOps.maybeInsert("GetJob"),
+        "Protobuf RPC name collision: built-in 'GetJob' collides with an operation name",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("GetJobRequest"),
+        "Protobuf top-level name collision: built-in message 'GetJobRequest' collides with another package-level symbol",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("JobRecord"),
+        "Protobuf top-level name collision: built-in message 'JobRecord' collides with another package-level symbol",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("JobError"),
+        "Protobuf top-level name collision: built-in message 'JobError' collides with another package-level symbol",
+      )
     };
     lines = mutable Vector<String>[
       `syntax = "proto3";`,
@@ -339,6 +364,9 @@ extension class ReactiveService {
       | _ -> `${opPascal}Response`
       };
       lines.push(`  rpc ${opPascal}(${opPascal}Request) returns (${retType});`)
+    };
+    if (hasAsyncMutation) {
+      lines.push("  rpc GetJob(GetJobRequest) returns (JobRecord);")
     };
     lines.push("}");
     lines.push("");
@@ -392,6 +420,27 @@ extension class ReactiveService {
         lines.push("  string json_payload = 2;");
         lines.push("}")
       };
+      lines.push("")
+    };
+    if (hasAsyncMutation) {
+      lines.push("message GetJobRequest {");
+      lines.push("  string job_id = 1;");
+      lines.push("}");
+      lines.push("");
+      lines.push("message JobRecord {");
+      lines.push("  string job_id = 1;");
+      lines.push("  string operation = 2;");
+      lines.push("  string status = 3;");
+      lines.push("  optional string owner = 4;");
+      lines.push("  optional string result_json = 5;");
+      lines.push("  optional JobError error = 6;");
+      lines.push("}");
+      lines.push("");
+      lines.push("message JobError {");
+      lines.push("  int32 status = 1;");
+      lines.push("  string code = 2;");
+      lines.push("  string message = 3;");
+      lines.push("}");
       lines.push("")
     };
     lines.toArray().join("\n")
