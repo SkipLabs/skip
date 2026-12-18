@@ -1,0 +1,204 @@
+module alias T = SKTest;
+module alias SK = SKStore;
+
+module SKStoreTest;
+
+@test
+fun testAsyncCallShared(): void {
+  // One input, two independant views A and B, both mapping through the same async function
+  // on the same key. They produce the same CallId, so the call must be recorded once and
+  // compute() must run once, with both mappers sharing the single cached result.
+  inputsDirName = SK.DirName::create("/shared_inputs/");
+  mappedADirName = SK.DirName::create("/shared_mappedA/");
+  mappedBDirName = SK.DirName::create("/shared_mappedB/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  // Build the graph: A and B both = input through DoubleAsyncFn. Input empty -> commits.
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      mappedADirName,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      mappedBDirName,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    )
+  });
+
+  // Replay loop, counting how many times compute() actually runs.
+  cache: TestAsyncCache = emptyCache;
+  computeCount = 0;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, `loop did not converge, rounds=${rounds}`);
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+      inputs.writeArray(context, SK.IID(2), Array[SK.IntFile(2)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            !computeCount = computeCount + 1;
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  // Both views got the shared result...
+  (a, b) = SK.withContext(context ~> {
+    mappedA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, mappedADirName);
+    mappedB = SK.EHandle(SK.IID::keyType, SK.IntFile::type, mappedBDirName);
+    (
+      mappedA.unsafeGet(context, SK.IID(2)).value,
+      mappedB.unsafeGet(context, SK.IID(2)).value,
+    )
+  });
+  T.expectEq(a, 4, "A value");
+  T.expectEq(b, 4, "B value");
+  // ...and the shared call ran exactly once despite two mappers requesting it.
+  T.expectEq(computeCount, 1, "compute must run once for a shared CallId");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncSharedDedupAndTransitiveHandleGet(): void {
+  // Regression test for:
+  // 1) Two dirs A and B issuing the same CallId (deduplicated under A): a downstream
+  //    dir C reading B via Handle.get() must see B as pending rather than crashing.
+  // 2) Transitive suspension: C suspends on Handle.get(B), and D reading C via
+  //    Handle.get() must also see C as pending rather than crashing.
+  inputsDirName = SK.DirName::create("/shared_trans_in/");
+  dirAName = SK.DirName::create("/shared_trans_a/");
+  dirBName = SK.DirName::create("/shared_trans_b/");
+  dirCName = SK.DirName::create("/shared_trans_c/");
+  dirDName = SK.DirName::create("/shared_trans_d/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inputs = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inputsDirName,
+      Array[],
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dirAName,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    );
+    dirB = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dirBName,
+      (context, writer, k, _it) ~> {
+        context.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    );
+    dirC = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dirCName,
+      (context, writer, k, _it) ~> {
+        v = dirB.get(context, k).value;
+        writer.set(k, SK.IntFile(v + 1))
+      },
+    );
+    _ = inputs.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dirDName,
+      (context, writer, k, _it) ~> {
+        v = dirC.get(context, k).value;
+        writer.set(k, SK.IntFile(v + 10))
+      },
+    );
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  computeCount = 0;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, `loop did not converge, rounds=${rounds}`);
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inputs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inputsDirName);
+      inputs.writeArray(context, SK.IID(3), Array[SK.IntFile(3)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            !computeCount = computeCount + 1;
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  d = SK.withContext(context ~> {
+    dirD = SK.EHandle(SK.IID::keyType, SK.IntFile::type, dirDName);
+    dirD.unsafeGet(context, SK.IID(3)).value
+  });
+  // Double(3) = 6 -> dirC = 7 -> dirD = 17
+  T.expectEq(d, 17, "D value");
+  T.expectEq(computeCount, 1, "shared call ran once");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+module end;

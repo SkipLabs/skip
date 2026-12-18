@@ -15,6 +15,7 @@ char* SkipRuntime_Context__createLazyCollection(SKLazyCompute lazyCompute);
 CJArray SkipRuntime_Context__jsonExtract(CJObject json, char* pattern);
 char* SkipRuntime_Context__useExternalResource(char* service, char* identifier,
                                                CJObject json);
+CJSON SkipRuntime_Context__asyncCall(uint32_t fn, CJSON input);
 
 SKMapper SkipRuntime_createMapper(int32_t ref);
 SKLazyCompute SkipRuntime_createLazyCompute(int32_t ref);
@@ -54,7 +55,7 @@ CJSON SkipRuntime_Runtime__getForKey(char* resource, CJObject jsonParams,
 CJSON SkipRuntime_Runtime__update(char* input, CJSON values);
 CJSON SkipRuntime_Runtime__updateAll(CJSON collections);
 double SkipRuntime_Runtime__fork(char* input);
-double SkipRuntime_Runtime__merge(CJArray, int32_t);
+CJSON SkipRuntime_Runtime__merge(CJArray, int32_t);
 double SkipRuntime_Runtime__abortFork();
 uint32_t SkipRuntime_Runtime__forkExists(char* input);
 CJSON SkipRuntime_Runtime__reload(SKService service);
@@ -148,6 +149,31 @@ Napi::Value UseExternalResourceOfContext(const Napi::CallbackInfo& info) {
         ToSKString(info[0]), ToSKString(info[1]),
         info[2].As<Napi::External<void>>().Data());
     result = Napi::String::New(env, skcollection);
+  });
+  return result;
+}
+
+Napi::Value AsyncCallOfContext(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 2) {
+    throw Napi::TypeError::New(env, "Must have two parameters.");
+  }
+  if (!info[0].IsNumber()) {
+    throw Napi::TypeError::New(env, "The first parameter must be a number.");
+  }
+  if (!info[1].IsExternal()) {
+    throw Napi::TypeError::New(env, "The second parameter must be a pointer.");
+  }
+  Napi::Value result;
+  NatTryCatch(env, [&result, &info, env](Napi::Env) {
+    CJSON skresult = SkipRuntime_Context__asyncCall(
+        info[0].As<Napi::Number>().Uint32Value(),
+        info[1].As<Napi::External<void>>().Data());
+    if (skresult == nullptr) {
+      result = env.Null();
+    } else {
+      result = Napi::External<void>::New(env, skresult);
+    }
   });
   return result;
 }
@@ -729,9 +755,13 @@ Napi::Value MergeOfRuntime(const Napi::CallbackInfo& info) {
   Napi::Value result;
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
     int32_t allowSync = info[1].As<Napi::Boolean>().Value() ? 1 : 0;
-    double skerror = SkipRuntime_Runtime__merge(
+    CJSON skresult = SkipRuntime_Runtime__merge(
         info[0].As<Napi::External<void>>().Data(), allowSync);
-    result = Napi::Number::New(env, skerror);
+    if (skresult == nullptr) {
+      result = env.Null();
+    } else {
+      result = Napi::External<void>::New(env, skresult);
+    }
   });
   return result;
 }
@@ -821,6 +851,8 @@ Napi::Value GetToJSBinding(const Napi::CallbackInfo& info) {
               JSONExtractOfContext);
   AddFunction(env, binding, "SkipRuntime_Context__useExternalResource",
               UseExternalResourceOfContext);
+  AddFunction(env, binding, "SkipRuntime_Context__asyncCall",
+              AsyncCallOfContext);
   //
   AddFunction(env, binding, "SkipRuntime_createMapper", CreateMapper);
   AddFunction(env, binding, "SkipRuntime_createLazyCompute", CreateLazyCompute);

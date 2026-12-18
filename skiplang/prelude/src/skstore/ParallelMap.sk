@@ -394,7 +394,30 @@ class ParallelMapper(
       h = outcomes[i].telemetryHandle;
       if (h != 0) Telemetry.workerMerge(h)
     };
+    // Surface non-async fatal worker errors before checking for async
+    // suspension so a real exception in one worker is never masked.
+    if (this.recoverRow.isNone()) {
+      for (i in replayOrder) {
+        outcomes[i].exception match {
+        | Some(
+          ex,
+        ) if (
+          !(ex is AsyncCallPending _) &&
+          !(ex is ParallelContextUnavailable _)
+        ) ->
+          throw ex
+        | _ -> void
+        }
+      };
+      if (
+        this.serial.isSome() &&
+        outcomes.any(o -> o.exception is Some(AsyncCallPending _))
+      ) {
+        return this.serialMapper()
+      }
+    };
     results = SortedMap[];
+    suspendedKeys = SortedSet<Key>[];
     retries = 0;
     reused = 0;
     for (i in replayOrder) {
@@ -406,60 +429,96 @@ class ParallelMapper(
         .map(rows -> rows[i].dirs)
         .default(SortedSet[]);
       outcome = outcomes[i];
-      result = outcome.exception match {
-      | None() -> outcome.result.fromSome()
+      resultOpt: ?ParallelRowResult = outcome.exception match {
+      | None() -> Some(outcome.result.fromSome())
       | Some(ex) ->
         !retries = retries + 1;
-        recover = this.recoverRow match {
-        | Some(recover) -> recover
-        | None() -> throw ex
-        };
-        arrow = TArrowKey::create{parentName => parent.dirName, childName, key};
-        context.enter(arrow, timeStack);
-        savedReads = context.reads;
-        savedDirs = context.newDirs;
-        context.!reads = preparedReads;
-        context.!newDirs = preparedDirs;
-        try {
-          writer = mutable Writer{};
-          if (
-            !recover(
-              context,
-              writer,
-              key,
-              parent.getArrayOrRecomputeRaw(context, key),
-              ex,
-            )
-          ) {
-            throw ex
+        if (ex is AsyncCallPending _) {
+          if (this.serial.isSome()) {
+            return this.serialMapper()
           };
-          recovered = ParallelRowResult(writer.writes, SortedSet[]);
-          !preparedReads = context.getReads();
-          !preparedDirs = context.newDirs;
-          context.!reads = savedReads;
-          context.!newDirs = savedDirs;
-          context.leave(arrow);
-          recovered
-        } catch {
-        | failure ->
-          context.!reads = savedReads;
-          context.!newDirs = savedDirs;
-          context.leave(arrow);
-          throw failure
+          !suspendedKeys = suspendedKeys.set(key);
+          context.markPendingDir(childName);
+          None()
+        } else if (ex is ParallelContextUnavailable _ && this.serial.isSome()) {
+          return this.serialMapper()
+        } else {
+          this.recoverRow match {
+          | None() -> throw ex
+          | Some(recover) ->
+            arrow = TArrowKey::create{
+              parentName => parent.dirName,
+              childName,
+              key,
+            };
+            context.enter(arrow, timeStack);
+            savedReads = context.reads;
+            savedDirs = context.newDirs;
+            context.!reads = preparedReads;
+            context.!newDirs = preparedDirs;
+            writer = mutable Writer{};
+            recoveredState: ?(Bool, ParallelRowResult) = try {
+              ok = recover(
+                context,
+                writer,
+                key,
+                parent.getArrayOrRecomputeRaw(context, key),
+                ex,
+              );
+              recovered = ParallelRowResult(writer.writes, SortedSet[]);
+              !preparedReads = context.getReads();
+              !preparedDirs = context.newDirs;
+              context.!reads = savedReads;
+              context.!newDirs = savedDirs;
+              context.leave(arrow);
+              Some((ok, recovered))
+            } catch {
+            | AsyncCallPending() ->
+              for (nd in context.newDirs) {
+                context.markPendingDir(nd)
+              };
+              context.!reads = savedReads;
+              context.!newDirs = savedDirs;
+              context.leave(arrow);
+              !suspendedKeys = suspendedKeys.set(key);
+              context.markPendingDir(childName);
+              None()
+            | failure ->
+              context.!reads = savedReads;
+              context.!newDirs = savedDirs;
+              context.leave(arrow);
+              throw failure
+            };
+            recoveredState match {
+            | Some((true, recovered)) -> Some(recovered)
+            | Some((false, _)) -> throw ex
+            | None() -> None()
+            }
+          }
         }
       };
-      !reused = reused + result.reusedOutputs;
-      !results = results.set(
-        key,
-        PreparedParallelRow(result, preparedReads, preparedDirs),
-      );
+      resultOpt.each(result -> {
+        !reused = reused + result.reusedOutputs;
+        !results = results.set(
+          key,
+          PreparedParallelRow(result, preparedReads, preparedDirs),
+        )
+      })
+    };
+    if (!suspendedKeys.isEmpty()) {
+      context.markPendingDir(childName)
     };
     if (skstoreParallelProfileEnabled()) {
       print_error(
         `PARALLEL_REPLAY dir=${childName} rows=${selected.size()} retries=${retries} reused=${reused}\n`,
       )
     };
-    ParallelReplayMapper(results, this.serial, !this.retainWorkerArenas)
+    ParallelReplayMapper(
+      results,
+      this.serial,
+      !this.retainWorkerArenas,
+      suspendedKeys,
+    )
   }
 
   fun ==(other: Mapper<Key, File>): Bool {
@@ -482,6 +541,7 @@ class ParallelReplayMapper(
   results: SortedMap<Key, PreparedParallelRow>,
   serial: ?MapFun<Key, File>,
   collect: Bool = true,
+  suspendedKeys: SortedSet<Key> = SortedSet[],
 ) extends Mapper<Key, File> {
   fun collectsRows(): Bool {
     this.collect
@@ -493,6 +553,9 @@ class ParallelReplayMapper(
     key: Key,
     values: mutable Iterator<File>,
   ): void {
+    if (this.suspendedKeys.contains(key)) {
+      throw AsyncCallPending()
+    };
     prepared = this.results.maybeGet(key) match {
     | None() -> return this.serial.fromSome()(context, writer, key, values)
     | Some(row) -> row
