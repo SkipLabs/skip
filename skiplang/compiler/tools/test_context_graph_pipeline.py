@@ -1598,6 +1598,71 @@ preambles = [{json.dumps(str(pre))}]
             "99",
         )
 
+    def test_state_db_plan_link_args_disable_localexec_tls(self):
+        pre = self.write(
+            "tls_pre.ll",
+            "@cg_test_tls = external thread_local global i64\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun main(): void { void }\n",
+        )
+        plan_pie = self.write(
+            "plan_tls_pie.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+link-args = ["-pie"]
+""",
+        )
+        plan_nopie = self.write(
+            "plan_tls_nopie.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+""",
+        )
+        out_pie = self.root / "target" / "tls_pie.ll"
+        out_nopie = self.root / "target" / "tls_nopie.ll"
+
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan_pie),
+                "--target=x86_64-unknown-linux-gnu",
+                "--emit=llvm-ir",
+                "-o",
+                str(out_pie),
+            ]
+        )
+        pie_ir = out_pie.read_text()
+        self.assertIn("@cg_test_tls = external thread_local global i64", pie_ir)
+        self.assertNotIn("thread_local(localexec)", pie_ir)
+
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan_nopie),
+                "--target=x86_64-unknown-linux-gnu",
+                "--emit=llvm-ir",
+                "-o",
+                str(out_nopie),
+            ]
+        )
+        nopie_ir = out_nopie.read_text()
+        self.assertIn(
+            "@cg_test_tls = external thread_local(localexec) global i64",
+            nopie_ir,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

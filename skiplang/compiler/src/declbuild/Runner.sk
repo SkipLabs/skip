@@ -6045,6 +6045,23 @@ fun collectSkipInputs(
   (skipModules.toArray(), allPreambles.toArray())
 }
 
+// Collects all link-args declared in `plan` (modules, extern steps, C units)
+// plus dynamic `linkArgs` emitted by `externOutputs` so the backend stage
+// sees PIE/PIC/shared flags when selecting the ELF TLS model.
+fun collectPlanLinkArgs(
+  plan: BuildPlan.Plan,
+  externOutputs: Array<ExternOutputFile>,
+): Array<String> {
+  out = mutable Vector<String>[];
+  for (m in plan.modules) out.extend(m.linkArgs);
+  for (e in plan.externSteps) out.extend(e.linkArgs);
+  for (c in plan.cUnits) out.extend(c.linkArgs);
+  for (o in externOutputs.sortedBy(x ~> `${x.moduleName}:${x.name}`)) {
+    out.extend(o.linkArgs)
+  };
+  out.toArray()
+}
+
 // Assembles a deterministic `BuildResult` from the completed `ContextGraph`
 // declbuild stages (used by the `link` stage and manifest emission).
 fun assembleFromStages(
