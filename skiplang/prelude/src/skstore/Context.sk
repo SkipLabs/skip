@@ -1570,6 +1570,8 @@ base class AsyncCall {
   | PendingCall(callId: CallId, f: AsyncFunction<Key, File>, input: Key)
 }
 
+const kDefaultMaxPendingAsyncCalls: Int = 10000;
+
 /* Async bookkeeping carried by a Context during update().
    Mutable: updated in place as the cascade discovers calls.
 
@@ -1584,10 +1586,16 @@ mutable class AsyncData{
   /* Output dirs whose mapper suspended (directly, via a deduplicated CallId, or
      transitively via Handle.get on an upstream pending dir). */
   mutable pendingDirs: SortedSet<DirName> = SortedSet[],
+  /* Count of distinct pending calls recorded in this transaction. */
+  mutable callCount: Int = 0,
+  /* Maximum distinct pending calls allowed in a single transaction. */
+  mutable maxPendingCalls: Int = kDefaultMaxPendingAsyncCalls,
 } {
   /* Create mutable empty copy: for the working copy held by a Context. */
-  static fun mcreate(): mutable this {
-    mutable AsyncData{}
+  static fun mcreate(
+    maxPendingCalls: Int = kDefaultMaxPendingAsyncCalls,
+  ): mutable this {
+    mutable AsyncData{maxPendingCalls}
   }
   /* Deep mutable copy, mirroring how Context clones its mutable fields. Inner maps are
      frozen, so sharing them across copies is safe; only the wrapper must be re-created. */
@@ -1596,17 +1604,27 @@ mutable class AsyncData{
       calls => this.calls,
       seenCallIds => this.seenCallIds,
       pendingDirs => this.pendingDirs,
+      callCount => this.callCount,
+      maxPendingCalls => this.maxPendingCalls,
     }
   }
 
   // calls map: prepend a pending call under the arrow that triggered it (O(1)).
   mutable fun addCall(arrow: ArrowKey, callId: CallId, call: AsyncCall): void {
+    if (this.callCount >= this.maxPendingCalls) {
+      throw Error(
+        `Too many pending async calls in a single transaction (limit: ${
+          this.maxPendingCalls
+        })`,
+      )
+    };
     existing = this.calls.maybeGet(arrow) match {
     | Some(list) -> list
     | None() -> List.Nil()
     };
     this.!calls = this.calls.set(arrow, List.Cons(call, existing));
-    this.!seenCallIds = this.seenCallIds.set(callId)
+    this.!seenCallIds = this.seenCallIds.set(callId);
+    this.!callCount = this.callCount + 1
   }
 
   mutable fun markPendingDir(dirName: DirName): void {
@@ -3196,6 +3214,11 @@ mutable class Context private {
     }
   }
 
+  mutable fun setMaxPendingAsyncCalls(limit: Int): void {
+    invariant(limit > 0, "maxPendingAsyncCalls limit must be positive");
+    this.asyncData.!maxPendingCalls = limit
+  }
+
   mutable fun finishAsyncTransaction(): void {
     this.throwIfAsyncCallsPending();
     invariant(
@@ -3204,7 +3227,7 @@ mutable class Context private {
     );
     /* Reset transient async bookkeeping and do not retain a caller-installed
        AsyncCache across committed transactions. */
-    this.!asyncData = AsyncData::mcreate();
+    this.!asyncData = AsyncData::mcreate(this.asyncData.maxPendingCalls);
     this.!asyncCache = None();
   }
 

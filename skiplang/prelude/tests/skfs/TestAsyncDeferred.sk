@@ -653,4 +653,87 @@ fun testAsyncFunctionDefaultGetNameCanonicalAndRejectsSpecial(): void {
   )
 }
 
+@test
+fun testAsyncPendingCallLimitEnforced(): void {
+  // 1. At-limit distinct calls (plus duplicates) collect cleanly without throwing SKStore.Error.
+  ctx1 = SK.Context::create{}.mclone();
+  ctx1.setMaxPendingAsyncCalls(3);
+  ctx1.!asyncCache = Some(TestAsyncCache());
+  in1 = ctx1.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_cap_in1/"),
+    Array[
+      (SK.IID(1), SK.IntFile(10)),
+      (SK.IID(2), SK.IntFile(20)),
+      (SK.IID(3), SK.IntFile(30)),
+      (SK.IID(4), SK.IntFile(10)), // duplicate CallId of key 1
+    ],
+  );
+  _ = in1.map(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    ctx1,
+    SK.DirName::create("/deferred_cap_out1/"),
+    (ctx, writer, k, vs) ~> {
+      ctx.asyncCall(DoubleAsyncFn(), SK.IID(vs.first.value)) match {
+      | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+      | SK.AError(_) -> void
+      }
+    },
+  );
+  collected = false;
+  try {
+    ctx1.update()
+  } catch {
+  | SK.AsyncCallsCollected(calls) ->
+    count = 0;
+    for (_ => arr in calls) !count = count + arr.size();
+    T.expectEq(count, 3, "exactly 3 distinct pending calls collected");
+    !collected = true
+  | exn -> T.fail(`expected AsyncCallsCollected, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(collected, "at-limit calls collected");
+
+  // 2. Exceeding maxPendingAsyncCalls throws SKStore.Error and unwinds arrowStack.
+  ctx2 = SK.Context::create{}.mclone();
+  ctx2.setMaxPendingAsyncCalls(2);
+  ctx2.!asyncCache = Some(TestAsyncCache());
+  in2 = ctx2.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_cap_in2/"),
+    Array[
+      (SK.IID(1), SK.IntFile(10)),
+      (SK.IID(2), SK.IntFile(20)),
+      (SK.IID(3), SK.IntFile(30)),
+    ],
+  );
+  capped = false;
+  try {
+    _ = in2.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx2,
+      SK.DirName::create("/deferred_cap_out2/"),
+      (ctx, writer, k, vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(vs.first.value)) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    )
+  } catch {
+  | SK.Error(msg) ->
+    T.expectTrue(
+      msg.contains("Too many pending async calls"),
+      `unexpected error message: ${msg}`,
+    );
+    !capped = true
+  | exn -> T.fail(`expected SKStore.Error, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(capped, "exceeding maxPendingAsyncCalls threw SKStore.Error");
+  T.expectTrue(ctx2.currentArrow().isNone(), "arrowStack unwound on cap error")
+}
+
 module end;
