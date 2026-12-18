@@ -4521,6 +4521,7 @@ mutable class Context private {
       feedsByTarget => base.feedsByTarget,
       mounts => base.mounts,
       lazyMounts => base.lazyMounts,
+      dataVersion => genSym(0),
       lineage => genSym(0),
       overlay => Some(
         OverlayState{
@@ -4869,7 +4870,7 @@ mutable class Context private {
       if (newBaseTick >= this.tick) {
         this.!tick = newBaseTick.next()
       };
-      this.!mutationSeq = this.mutationSeq + 1;
+      this.markDataMutated();
       AdvanceSynced()
     } else {
       AdvanceNoop()
@@ -5089,6 +5090,7 @@ mutable class Context private {
       out.!pendingPaths = SortedMap[];
       out.!tick = flatTick;
       out.!overlay = None();
+      out.markDataMutated();
       out
     }
   }

@@ -5839,4 +5839,58 @@ fun testLazyDirInvalidateAndUpdatePureEntryOnOverlay(): void {
   }
 }
 
+@test
+fun testOverlayDataVersionInitializationAndRefresh(): void {
+  inDir = SKStore.DirName::create("/ov_dv/in/");
+  extraDir = SKStore.DirName::create("/ov_dv/extra/");
+  feedDir = SKStore.DirName::create("/ov_dv/feed/");
+  mountDir = SKStore.DirName::create("/ov_dv/mount/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  base.update();
+
+  baseSnap = base.clone();
+  ov1 = SKStore.Context::createOverlay(baseSnap, 1);
+  ov2 = SKStore.Context::createOverlay(baseSnap, 1);
+  T.expectTrue(ov1.getDataVersion() != 0);
+  T.expectTrue(ov1.getDataVersion() != baseSnap.getDataVersion());
+  T.expectTrue(ov2.getDataVersion() != ov1.getDataVersion());
+
+  // Advance ov1's tick ahead of base, mount a feed from ov1, then add a new
+  // dir + feed in base (whose tick stays below ov1's tick) and verify
+  // advanceBase refreshes dataVersion so MountHandle.sync never hits a
+  // spurious fast-path cutoff.
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  ov1.update();
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(21)]);
+  ov1.update();
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(22)]);
+  ov1.update();
+
+  extraHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, extraDir);
+  extraHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(99)]);
+  feedHdl = SKStore.FeedHandle::create(base, feedDir, extraHdl);
+  base.update();
+  T.expectTrue(base.getTick() < ov1.getTick());
+
+  consumer = SKStore.Context::mcreate{};
+  mh = SKStore.MountHandle::mount(consumer, mountDir, ov1.clone(), feedHdl);
+  consumer.update();
+  T.expectTrue(mh.unsafeMaybeGet(consumer, SKStore.IID(1)).isNone());
+
+  verBefore = ov1.getDataVersion();
+  T.expectEq(ov1.advanceBase(base.clone(), 1), SKStore.AdvanceSynced());
+  T.expectTrue(ov1.getDataVersion() != verBefore);
+  T.expectTrue(mh.sync(consumer, ov1.clone()));
+  consumer.update();
+  T.expectEq(mh.unsafeGet(consumer, SKStore.IID(1)).value, 99);
+
+  // squash() must also refresh dataVersion.
+  verPreSquash = ov1.getDataVersion();
+  squashed = ov1.squash();
+  T.expectTrue(squashed.getDataVersion() != verPreSquash)
+}
+
 module end;
