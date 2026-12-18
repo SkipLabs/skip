@@ -243,6 +243,12 @@ class ModuleSkipInputs(
   envVars: Map<String, String>,
 ) uses Equality
 
+class ModuleBuildOutputs(
+  preambles: Array<String>,
+  objectFiles: Array<String>,
+  linkArgs: Array<String>,
+) uses Equality
+
 class BuildResult(
   skipModules: Array<ModuleSkipInputs>,
   preambles: Array<String>,
@@ -261,6 +267,7 @@ class BuildResult(
   skippedLlvmUnits: Int = 0,
   deferredLlvmUnits: Array<BuildPlan.LlvmTranslationUnit> = Array[],
   options: ?BuildOptions = None(),
+  moduleOutputs: Map<String, ModuleBuildOutputs> = Map[],
 )
 
 private class ExternWaveHandles(
@@ -4927,10 +4934,21 @@ fun runPlan(
 
   planModNames = mutable UnorderedSet<String>[];
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
+  cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
+  for (u in plan.cUnits) {
+    cLinkArgsByMod.getOrAdd(u.moduleName, () -> mutable Vector[]).extend(
+      u.linkArgs,
+    )
+  };
+  moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
   for (m in plan.modules) {
     modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[toolchainHash];
+    modPreambles = mutable Vector<String>[];
+    modSeenPreambles = mutable UnorderedSet<String>[];
+    modObjects = mutable Vector<String>[];
+    modLinkArgs = mutable Vector<String>[];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
       | Some(dh) -> modHashInputs.push(`dep:${dep}:${dh}`)
@@ -4951,6 +4969,9 @@ fun runPlan(
       if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
+      if (modSeenPreambles.maybeInsert(normPre)) {
+        modPreambles.push(normPre)
+      };
       _ = syncFile(context, h, normPre, false, now);
       preHash = h.files
         .unsafeMaybeGet(context, SKStore.SID(normPre))
@@ -4960,6 +4981,7 @@ fun runPlan(
     };
     for (la in m.linkArgs) {
       allLinkArgs.push(la);
+      modLinkArgs.push(la);
       modHashInputs.push(`link:${la}`)
     };
     envKeys = mutable Vector<String>[];
@@ -4981,6 +5003,7 @@ fun runPlan(
       for (o in outs.sortedBy(x ~> x.name)) {
         for (la in o.linkArgs) {
           allLinkArgs.push(la);
+          modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
         for (gs in o.generatedSources) modSkip.push(gs);
@@ -4994,7 +5017,8 @@ fun runPlan(
             .map(b -> b.contentHash)
             .default(cachedLibHash);
           if (isObjectFilePath(libPath)) {
-            allObjects.push(libPath)
+            allObjects.push(libPath);
+            modObjects.push(libPath)
           } else {
             modExtArchives.push(libPath)
           };
@@ -5023,6 +5047,7 @@ fun runPlan(
     cObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         allCompileCommands.push(o.compileCommand);
@@ -5044,6 +5069,7 @@ fun runPlan(
     llvmObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
@@ -5055,11 +5081,23 @@ fun runPlan(
     resObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.objPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         o.relPath.each(rel -> modResources.push(rel));
         modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
       }
+    );
+
+    modObjects.extend(modExtArchives);
+    cLinkArgsByMod.maybeGet(m.name).each(las -> modLinkArgs.extend(las));
+    moduleOutputsMap.set(
+      m.name,
+      ModuleBuildOutputs(
+        modPreambles.toArray(),
+        modObjects.toArray(),
+        modLinkArgs.toArray(),
+      ),
     );
 
     modHash = BuildManifest.hashTaggedList(
@@ -5169,6 +5207,7 @@ fun runPlan(
     skippedLlvm,
     deferredLlvmUnits.toArray(),
     Some(options),
+    moduleOutputsMap.chill(),
   )
 }
 
@@ -6140,10 +6179,21 @@ fun assembleFromStages(
 
   planModNames = mutable UnorderedSet<String>[];
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
+  cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
+  for (u in plan.cUnits) {
+    cLinkArgsByMod.getOrAdd(u.moduleName, () -> mutable Vector[]).extend(
+      u.linkArgs,
+    )
+  };
+  moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
   for (m in plan.modules) {
     modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[prepared.toolchainHash];
+    modPreambles = mutable Vector<String>[];
+    modSeenPreambles = mutable UnorderedSet<String>[];
+    modObjects = mutable Vector<String>[];
+    modLinkArgs = mutable Vector<String>[];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
       | Some(dh) -> modHashInputs.push(`dep:${dep}:${dh}`)
@@ -6164,6 +6214,9 @@ fun assembleFromStages(
       if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
+      if (modSeenPreambles.maybeInsert(normPre)) {
+        modPreambles.push(normPre)
+      };
       preHash = if (FileSystem.exists(normPre)) {
         BuildManifest.hashFileOnDisk(normPre)
       } else {
@@ -6173,6 +6226,7 @@ fun assembleFromStages(
     };
     for (la in m.linkArgs) {
       allLinkArgs.push(la);
+      modLinkArgs.push(la);
       modHashInputs.push(`link:${la}`)
     };
     envKeys = mutable Vector<String>[];
@@ -6193,6 +6247,7 @@ fun assembleFromStages(
       for (o in outs.sortedBy(x ~> x.name)) {
         for (la in o.linkArgs) {
           allLinkArgs.push(la);
+          modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
         for (gs in o.generatedSources) modSkip.push(gs);
@@ -6207,7 +6262,8 @@ fun assembleFromStages(
             cachedLibHash
           };
           if (isObjectFilePath(libPath)) {
-            allObjects.push(libPath)
+            allObjects.push(libPath);
+            modObjects.push(libPath)
           } else {
             modExtArchives.push(libPath)
           };
@@ -6235,6 +6291,7 @@ fun assembleFromStages(
     cObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         allCompileCommands.push(o.compileCommand);
@@ -6254,6 +6311,7 @@ fun assembleFromStages(
     llvmObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
@@ -6264,11 +6322,23 @@ fun assembleFromStages(
     resObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.objPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         o.relPath.each(rel -> modResources.push(rel));
         modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
       }
+    );
+
+    modObjects.extend(modExtArchives);
+    cLinkArgsByMod.maybeGet(m.name).each(las -> modLinkArgs.extend(las));
+    moduleOutputsMap.set(
+      m.name,
+      ModuleBuildOutputs(
+        modPreambles.toArray(),
+        modObjects.toArray(),
+        modLinkArgs.toArray(),
+      ),
     );
 
     modHash = BuildManifest.hashTaggedList(
@@ -6341,6 +6411,7 @@ fun assembleFromStages(
     0,
     deferredLlvmUnits,
     Some(prepared.options),
+    moduleOutputsMap.chill(),
   )
 }
 

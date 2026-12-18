@@ -137,7 +137,9 @@ fun enrichConfigFromBuildResult(
       message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
     }
   };
-  inputFiles = if (config.emit == "sklib" && declOwnsLib) {
+  (inputFiles, declPreambles, declObjects, declLinkArgs) = if (
+    config.emit == "sklib" && declOwnsLib
+  ) {
     libName = config.lib_name.fromSome();
     out = mutable Vector<String>[];
     for (m in res.skipModules) {
@@ -147,15 +149,19 @@ fun enrichConfigFromBuildResult(
         out.push(config.cwd.makeRelative(norm))
       }
     };
-    out.toArray()
+    modOut = res.moduleOutputs.maybeGet(libName) match {
+    | Some(mo) -> mo
+    | None() -> BuildRunner.ModuleBuildOutputs(Array[], Array[], Array[])
+    };
+    (out.toArray(), modOut.preambles, modOut.objectFiles, modOut.linkArgs)
   } else {
-    config.input_files
+    (config.input_files, res.preambles, res.objectFiles, res.linkArgs)
   };
   config with {
     input_files => inputFiles,
-    preambles => Preamble.mergePreamblePaths(config.preambles, res.preambles),
-    static_libraries => config.static_libraries.concat(res.objectFiles),
-    link_args => config.link_args.concat(res.linkArgs),
+    preambles => Preamble.mergePreamblePaths(config.preambles, declPreambles),
+    static_libraries => config.static_libraries.concat(declObjects),
+    link_args => config.link_args.concat(declLinkArgs),
   }
 }
 

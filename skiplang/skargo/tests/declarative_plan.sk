@@ -1169,4 +1169,139 @@ main = "OneShotApp.main"
   }
 }
 
+@test
+fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_scope_${Time.time_ns()}`;
+  cdep_dir = Path.join(tmp, "cdep");
+  wrap_dir = Path.join(tmp, "libwrap");
+  out_dir = Path.join(tmp, "out");
+  app_src = Path.join(tmp, "consumer.sk");
+  app_bin = Path.join(tmp, "consumer");
+
+  write_file(
+    Path.join(cdep_dir, "Skargo.toml"),
+    `[package]
+name = "cdep"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "${prelude}" }
+
+[lib]
+type = ["sklib"]
+
+[[build.c]]
+name = "cdep_native"
+sources = ["csrc/cdep.c"]
+`,
+  );
+  write_file(
+    Path.join(cdep_dir, "csrc/cdep.c"),
+    "#include <stdint.h>\nint64_t cdep_magic_val(void) { return 33; }\n",
+  );
+  write_file(
+    Path.join(cdep_dir, "src/lib.sk"),
+    `module CDep;
+@cpp_extern("cdep_magic_val")
+@no_alloc
+native fun magic(): Int;
+module end;
+`,
+  );
+
+  write_file(
+    Path.join(wrap_dir, "Skargo.toml"),
+    `[package]
+name = "libwrap"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "${prelude}" }
+cdep = { path = "../cdep" }
+
+[lib]
+type = ["sklib"]
+`,
+  );
+  write_file(
+    Path.join(wrap_dir, "src/lib.sk"),
+    `module LibWrap;
+fun answer(): Int { CDep.magic() + 9 }
+module end;
+`,
+  );
+
+  try {
+    b_dep = System.popen{
+      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(cdep_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b_dep.success(),
+      `cdep build --lib failed:\n${b_dep.stdout}\n${b_dep.stderr}`,
+    );
+
+    b_wrap = System.popen{
+      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(wrap_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      b_wrap.success(),
+      `libwrap build --lib failed:\n${b_wrap.stdout}\n${b_wrap.stderr}`,
+    );
+
+    cdep_sklib = Path.join(out_dir, "libcdep.sklib");
+    wrap_sklib = Path.join(out_dir, "liblibwrap.sklib");
+    T.expectTrue(FileSystem.exists(cdep_sklib), `missing ${cdep_sklib}`);
+    T.expectTrue(FileSystem.exists(wrap_sklib), `missing ${wrap_sklib}`);
+
+    // Linking a standalone consumer against sysroot std + libcdep.sklib +
+    // liblibwrap.sklib must succeed without duplicate preamble or C symbols.
+    write_file(
+      app_src,
+      "fun main(): void { print_string(`wrap=${LibWrap.answer()}`) }\n",
+    );
+    c = System.popen{
+      args => Array[
+        "skc",
+        "--one-shot",
+        "-O0",
+        "--no-inline",
+        "-l",
+        `cdep=${cdep_sklib}`,
+        "-l",
+        `libwrap=${wrap_sklib}`,
+        "-o",
+        app_bin,
+        app_src,
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      c.success(),
+      `consumer link failed:\n${c.stdout}\n${c.stderr}`,
+    );
+    r = System.popen{
+      args => Array[app_bin],
+      env => Map["SKARGO_BIN" => "consumer"],
+    }.fromSuccess();
+    T.expectTrue(r.success(), r.stderr);
+    T.expectEq(r.stdout.trim(), "wrap=42")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
