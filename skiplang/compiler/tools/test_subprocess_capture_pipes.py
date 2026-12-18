@@ -282,6 +282,7 @@ class SkipCapturePipeTests(unittest.TestCase):
         self,
     ):
         source = r"""
+@debug
 @cpp_extern("SKIP_parallel_map_worker_id")
 @no_alloc
 native fun captureWorkerId(): Int;

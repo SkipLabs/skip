@@ -171,50 +171,61 @@ value class SmallFlags(flag: Bool, b: Int8, s: Int16)
 value class OptPair(tag: Int8, opt: ?Payload, p: Payload)
 value class Nested(inner: Pair, extra: Int8)
 
+@debug
 @cpp_extern("c_make_pair")
 @may_alloc
 native fun cMakePair(a: Int, label: String): Pair;
 
+@debug
 @cpp_extern("c_call_sk_pair")
 @may_alloc
 native fun cCallSkPair(a: Int, label: String): Pair;
 
+@debug
 @cpp_extern("ll_make_step")
 @may_alloc
 native fun llMakeStep(tag: Int8, v: Payload, s: Payload): StepResult;
 
+@debug
 @cpp_extern("ll_roundtrip_step")
 @no_alloc
 @no_throw
 native fun llRoundtripStep(r: StepResult): StepResult;
 
+@debug
 @cpp_extern("ll_make_flags")
 @no_alloc
 @no_throw
 native fun llMakeFlags(f: Bool, b: Int8, s: Int16): SmallFlags;
 
+@debug
 @cpp_extern("ll_call_sk_nested")
 @may_alloc
 native fun llCallSkNested(a: Int, label: String, e: Int8): Nested;
 
+@debug
 @cpp_extern("ll_call_sk_one_byte")
 @no_alloc
 @no_throw
 native fun llCallSkOneByte(b: Int8): OneByte;
 
+@debug
 @cpp_extern("ll_call_sk_empty")
 @no_alloc
 @no_throw
 native fun llCallSkEmpty(): Empty;
 
+@debug
 @cpp_extern("ll_call_sk_export_step")
 @may_alloc
 native fun llCallSkExportStep(tag: Int8, id: Int, label: String): StepResult;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_step")
 @may_alloc
 native fun llCallSkGcExportStep(tag: Int8, id: Int, label: String): StepResult;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_aliased")
 @may_alloc
 native fun llCallSkGcExportAliased(
@@ -223,10 +234,12 @@ native fun llCallSkGcExportAliased(
   label: String,
 ): StepResult;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_dag")
 @may_alloc
 native fun llCallSkGcExportDag(iter: Int): StepResult;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_opt_pair")
 @may_alloc
 native fun llCallSkGcExportOptPair(
@@ -235,10 +248,12 @@ native fun llCallSkGcExportOptPair(
   id: Int,
 ): OptPair;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_str_pair")
 @may_alloc
 native fun llCallSkGcExportStrPair(k: Int): StrPair;
 
+@debug
 @cpp_extern("ll_call_sk_gc_export_mut_aliased")
 @may_alloc
 native fun llCallSkGcExportMutAliased(
@@ -783,12 +798,12 @@ class FfiValueClassReturnTests(unittest.TestCase):
             ),
             "cpp_extern_ret": (
                 "value class NamedPair{z: Int, a: Int8}\n"
-                '@cpp_extern("f") @no_alloc native fun f(): NamedPair;\n'
+                '@debug\n@cpp_extern("f") @no_alloc native fun f(): NamedPair;\n'
                 "fun main(): void { void }\n"
             ),
             "cpp_extern_param": (
                 "value class NamedPair{z: Int, a: Int8}\n"
-                '@cpp_extern("f") @no_alloc native fun f(x: NamedPair): Int;\n'
+                '@debug\n@cpp_extern("f") @no_alloc native fun f(x: NamedPair): Int;\n'
                 "fun main(): void { void }\n"
             ),
             "nested_in_positional": (

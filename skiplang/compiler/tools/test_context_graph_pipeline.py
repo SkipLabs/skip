@@ -308,9 +308,9 @@ class ContextGraphPipelineTests(unittest.TestCase):
         self.write("app/res/msg.bin", b"HI")
         self.write(
             "app/src/Main.sk",
-            '@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
-            '@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
-            '@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
+            '@debug\n@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
+            '@debug\n@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
+            '@debug\n@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
             "fun readRes(): String {\n"
             "  n = resLen();\n"
             "  String::fromChars(Array::fillBy(n, i -> Char::fromCode(resByte(i))))\n"
@@ -433,9 +433,9 @@ symbol = "res_msg_bin"
         # 4. Edit ONLY Skip source -> extern, C, res skip!
         self.write(
             "app/src/Main.sk",
-            '@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
-            '@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
-            '@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
+            '@debug\n@cpp_extern("cg_c_val") @no_alloc native fun cVal(): Int;\n'
+            '@debug\n@cpp_extern("cg_res_len") @no_alloc native fun resLen(): Int;\n'
+            '@debug\n@cpp_extern("cg_res_byte") @no_alloc native fun resByte(i: Int): Int;\n'
             "fun readRes(): String {\n"
             "  n = resLen();\n"
             "  String::fromChars(Array::fillBy(n, i -> Char::fromCode(resByte(i))))\n"
@@ -850,9 +850,9 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         )
         src = self.write(
             "llvm_app.sk",
-            '@cpp_extern("cg_llvm_magic")\n@no_alloc\n'
+            '@debug\n@cpp_extern("cg_llvm_magic")\n@no_alloc\n'
             "native fun cgLlvmMagic(): Int;\n"
-            '@cpp_extern("cg_deferred_call")\n@no_alloc\n'
+            '@debug\n@cpp_extern("cg_deferred_call")\n@no_alloc\n'
             "native fun cgDeferredCall(x: Int): Int;\n"
             '@export("cg_skip_helper")\n'
             "fun cgSkipHelper(x: Int): Int { x * 3 }\n"
@@ -957,7 +957,7 @@ inline-skip-helpers = ["llvm_app.sk"]
         )
         src = self.write(
             "prelto/Main.sk",
-            '@cpp_extern("prelto_a")\n@no_alloc\n'
+            '@debug\n@cpp_extern("prelto_a")\n@no_alloc\n'
             "native fun preltoA(x: Int): Int;\n"
             "fun main(): void { print_string(`${preltoA(5)}`) }\n",
         )
@@ -1027,7 +1027,7 @@ flags = ["-O2"]
         )
         src = self.write(
             "warn/Main.sk",
-            '@cpp_extern("cg_warn_fn")\n@no_alloc\n'
+            '@debug\n@cpp_extern("cg_warn_fn")\n@no_alloc\n'
             "native fun cgWarnFn(): Int;\n"
             "fun main(): void { print_string(`${cgWarnFn()}`) }\n",
         )
@@ -1386,7 +1386,7 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         old_mtime = c_src.stat().st_mtime
         app = self.write(
             "main.sk",
-            '@cpp_extern("sync_val")\n@no_alloc\nnative fun syncVal(): Int;\n'
+            '@debug\n@cpp_extern("sync_val")\n@no_alloc\nnative fun syncVal(): Int;\n'
             "fun main(): void { print_string(`${syncVal()}`) }\n",
         )
         plan = self.write(
@@ -1470,7 +1470,7 @@ source = {json.dumps(str(c_src))}
         build_archive(11)
         app = self.write(
             "main.sk",
-            '@cpp_extern("arc_val")\n@no_alloc\nnative fun arcVal(): Int;\n'
+            '@debug\n@cpp_extern("arc_val")\n@no_alloc\nnative fun arcVal(): Int;\n'
             "fun main(): void { print_string(`${arcVal()}`) }\n",
         )
         out_bin = self.root / "target" / "arc_app"
@@ -1502,7 +1502,7 @@ source = {json.dumps(str(c_src))}
         )
         lib = self.write(
             "lib.sk",
-            '@cpp_extern("shared_pre_magic")\n@no_alloc\n'
+            '@debug\n@cpp_extern("shared_pre_magic")\n@no_alloc\n'
             "native fun sharedPreMagic(): Int;\n"
             "module Lib;\nfun val(): Int { sharedPreMagic() }\nmodule end;\n",
         )
@@ -1551,7 +1551,7 @@ preambles = [{json.dumps(str(pre))}]
         )
         lib = self.write(
             "lib.sk",
-            '@cpp_extern("rel_pre_magic")\n@no_alloc\n'
+            '@debug\n@cpp_extern("rel_pre_magic")\n@no_alloc\n'
             "native fun relPreMagic(): Int;\n"
             "module Lib;\nfun val(): Int { relPreMagic() }\nmodule end;\n",
         )
@@ -1626,7 +1626,7 @@ preambles = [{json.dumps(str(pre))}]
         build_archive(41)
         app = self.write(
             "main.sk",
-            '@cpp_extern("ext_archive_val")\n@no_alloc\n'
+            '@debug\n@cpp_extern("ext_archive_val")\n@no_alloc\n'
             "native fun extArchiveVal(): Int;\n"
             "fun main(): void { print_string(`${extArchiveVal()}`) }\n",
         )
@@ -1793,7 +1793,7 @@ skip-sources = [{json.dumps(str(app))}]
 
         app = self.write(
             "main.sk",
-            '@cpp_extern("bridge_call")\n@no_alloc\n'
+            '@debug\n@cpp_extern("bridge_call")\n@no_alloc\n'
             "native fun bridgeCall(): Int;\n"
             "fun main(): void { print_string(`${bridgeCall()}`) }\n",
         )
@@ -1891,7 +1891,7 @@ source = {json.dumps(str(c_bridge))}
         shared_sk = self.write(
             "src/shared.sk",
             "module App;\n"
-            '@cpp_extern("c_val")\n'
+            '@debug\n@cpp_extern("c_val")\n'
             "@no_alloc\n"
             "native fun cVal(): Int;\n"
             "fun bonus(): Int { 1 }\n"
@@ -1992,7 +1992,7 @@ symbol = "res_tag_bin"
         self.write(
             "src/shared.sk",
             "module App;\n"
-            '@cpp_extern("c_val")\n'
+            '@debug\n@cpp_extern("c_val")\n'
             "@no_alloc\n"
             "native fun cVal(): Int;\n"
             "fun bonus(): Int { 7 }\n"
@@ -2042,7 +2042,7 @@ symbol = "res_tag_bin"
         self.write(
             "src/shared.sk",
             "module App;\n"
-            '@cpp_extern("c_val")\n'
+            '@debug\n@cpp_extern("c_val")\n'
             "@no_alloc\n"
             "native fun cVal(): Int;\n"
             "fun bonus(): Int { 8 }\n"
@@ -2072,7 +2072,7 @@ symbol = "res_tag_bin"
         self.write(
             "src/shared.sk",
             "module App;\n"
-            '@cpp_extern("c_val")\n'
+            '@debug\n@cpp_extern("c_val")\n'
             "@no_alloc\n"
             "native fun cVal(): Int;\n"
             "fun bonus(): Int { 9 }\n"
@@ -2181,7 +2181,7 @@ symbol = "res_tag_bin"
 
         src = self.write(
             "src/main.sk",
-            '@cpp_extern("mid_val")\n'
+            '@debug\n@cpp_extern("mid_val")\n'
             "@no_alloc\n"
             "native fun midVal(): Int;\n"
             "fun main(): void { print_string(`${midVal()}`) }\n",
@@ -2267,7 +2267,7 @@ symbol = "res_tag_bin"
         )
         plan_sk = self.write(
             "src/with_c.sk",
-            '@cpp_extern("get_val")\n'
+            '@debug\n@cpp_extern("get_val")\n'
             "@no_alloc\n"
             "native fun getVal(): Int;\n"
             "fun main(): void { print_string(`val=${getVal()}`) }\n",

@@ -332,7 +332,7 @@ class ReactiveSklibIncrementalTests(unittest.TestCase):
 
         nat_v1 = (
             "module NatLib;\n"
-            '@cpp_extern("sk_test_nathelper")\n'
+            '@debug\n@cpp_extern("sk_test_nathelper")\n'
             "@no_alloc\n"
             "native fun nativeVal(): Int;\n"
             "@no_inline fun compute(x: Int): Int { x + nativeVal() }\n"
