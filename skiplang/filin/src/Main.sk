@@ -961,27 +961,126 @@ private fun runWithPersistentDb(
   }
 }
 
-fun main(): void {
-  // Touch stamp immediately when spawned by `runWithPersistentDb` so the parent
-  // can distinguish a corrupted-DB runtime abort from a normal linker error.
-  Environ.varOpt("FILIN_OK_STAMP").each(stamp -> {
-    try {
-      FileSystem.writeTextFile(stamp, "ok\n")
-    } catch {
-    | _ -> void
-    }
-  });
+class ResolvedExternalLinkSpec{
+  status: FilinGraphStatus = FilinGraphOk(),
+  extObjects: Array<String> = Array[],
+  extArchives: Array<(String, Bool)> = Array[],
+  orderTemplate: Array<String> = Array[],
+  elfConfig: ?ElfLinkConfig = None(),
+  wasmConfig: ?LinkConfig = None(),
+  machOConfig: ?MachOLinkConfig = None(),
+} extends SKStore.File
 
-  argv = Environ.args().collect(Array);
-  selfBin = if (argv.isEmpty()) "filin" else argv[0];
-  rawArgs = argv.drop(1);
-  args = try {
-    expandResponseArgs(rawArgs)
+private fun matchesArchiveMemberMagic(
+  fmt: TargetFormat,
+  arr: readonly Array<UInt8>,
+): Bool {
+  fmt match {
+  | FormatElf() ->
+    arr.size() >= 5 &&
+      arr[0].toInt() == 0x7F &&
+      arr[1].toInt() == 0x45 &&
+      arr[2].toInt() == 0x4C &&
+      arr[3].toInt() == 0x46 &&
+      arr[4].toInt() == 2
+  | FormatMachO() -> isMachO64Magic(arr)
+  | FormatWasm() ->
+    arr.size() >= 8 &&
+      arr[0].toInt() == 0x00 &&
+      arr[1].toInt() == 0x61 &&
+      arr[2].toInt() == 0x73 &&
+      arr[3].toInt() == 0x6D
+  }
+}
+
+// Purely expands an archive `.a` (regular or thin) into reactive
+// `(memberId, ObjectBytesFile)` pairs for direct insertion into `inputs`
+// (`--whole-archive`) or `archiveInputs` (lazy extraction). Captures bitcode
+// and I/O failures as typed `ObjectBytesFile` errors so `ctx.update()` never
+// throws on fallback or bad archive inputs.
+fun expandArchiveMembersReactive(
+  archivePath: String,
+  fmt: TargetFormat,
+): Array<(String, ObjectBytesFile)> {
+  try {
+    rawMembers = (fmt match {
+    | FormatElf() -> readThinArchiveMembers(archivePath)
+    | _ -> None()
+    }) match {
+    | Some(m) -> m
+    | None() -> readRegularArchiveMembers(archivePath)
+    };
+    out = mutable Vector<(String, ObjectBytesFile)>[];
+    for ((idx, pair) in rawMembers.items()) {
+      (ident, arr) = pair;
+      if (isLlvmBitcode(arr)) {
+        throw FallbackRequestedError(
+          `LLVM bitcode member '${ident}' in '${archivePath}'`,
+        )
+      };
+      if (matchesArchiveMemberMagic(fmt, arr)) {
+        out.push((`${archivePath}#${idx}(${ident})`, ObjectBytesFile(arr)))
+      }
+    };
+    out.toArray()
   } catch {
-  | LinkError(msg) ->
-    print_error(`filin: ${msg}\n`);
-    skipExit(1)
+  | exn ->
+    Array[
+      (archivePath, ObjectBytesFile(Array[], Some(filinStatusFromExn(exn)))),
+    ]
+  }
+}
+
+private class ParsedFilinArgs{
+  args: Array<String>,
+  outPath: String,
+  exportAll: Bool,
+  exportDynamic: Bool,
+  allowUndefined: Bool,
+  gcSections: Bool,
+  gcSectionsExplicit: Bool,
+  pie: Bool,
+  shared: Bool,
+  dylib: Bool,
+  soname: ?String,
+  installName: ?String,
+  syslibroot: ?String,
+  sysroot: ?String,
+  targetArch: ?String,
+  emulation: ?String,
+  entry: ?String,
+  noEntry: Bool,
+  initialMemoryPages: Int,
+  maxMemoryPages: ?Int,
+  stackSize: Int,
+  exports: Array<String>,
+  searchDirs: Array<String>,
+  rpaths: Array<String>,
+  interpreter: ?String,
+  slotSlackOpt: ?Int,
+  stateDbOpt: ?String,
+  noCache: Bool,
+  stateActive: Bool,
+  verbose: Bool,
+  sawVersion: Bool,
+  sawHelp: Bool,
+  unknownFlag: ?String,
+  parseError: ?String,
+  finalInputs: Array<CliInput>,
+  firstFilePath: ?String,
+}
+
+private fun parseFilinArgs(
+  rawArgs: Array<String>,
+): Result<ParsedFilinArgs, String> {
+  args = (try {
+    Success(expandResponseArgs(rawArgs))
+  } catch {
+  | LinkError(msg) -> Failure(msg)
   | exn -> throw exn
+  }) match {
+  | Success(v) -> v
+  | Failure(msg) -> return Failure(msg)
   };
 
   outPath = "a.out";
@@ -1338,9 +1437,14 @@ fun main(): void {
     } else if (a.startsWith("--dynamic-linker=")) {
       !interpreter = Some(a.stripPrefix("--dynamic-linker="));
       !i = i + 1
-    } else if (a == "-o" && i + 1 < args.size()) {
-      !outPath = args[i + 1];
-      !i = i + 2
+    } else if (a == "-o") {
+      if (i + 1 < args.size()) {
+        !outPath = args[i + 1];
+        !i = i + 2
+      } else {
+        if (parseError.isNone()) !parseError = Some("missing argument to -o");
+        !i = i + 1
+      }
     } else if (a.startsWith("-o=")) {
       !outPath = a.stripPrefix("-o=");
       !i = i + 1
@@ -1449,90 +1553,973 @@ fun main(): void {
     cliInputs.toArray()
   };
 
-  if (sawHelp) {
+  Success(
+    ParsedFilinArgs{
+      args,
+      outPath,
+      exportAll,
+      exportDynamic,
+      allowUndefined,
+      gcSections,
+      gcSectionsExplicit,
+      pie,
+      shared,
+      dylib,
+      soname,
+      installName,
+      syslibroot,
+      sysroot,
+      targetArch,
+      emulation,
+      entry,
+      noEntry,
+      initialMemoryPages,
+      maxMemoryPages,
+      stackSize,
+      exports => exports.toArray(),
+      searchDirs => searchDirs.toArray(),
+      rpaths => rpaths.toArray(),
+      interpreter,
+      slotSlackOpt,
+      stateDbOpt,
+      noCache,
+      stateActive,
+      verbose,
+      sawVersion,
+      sawHelp,
+      unknownFlag,
+      parseError,
+      finalInputs,
+      firstFilePath,
+    },
+  )
+}
+
+private fun invalidateFilinDiskSync(
+  ctx: mutable SKStore.Context,
+  fmt: TargetFormat,
+): void {
+  fmt match {
+  | FormatMachO() ->
+    if (
+      ctx
+        .unsafeMaybeGetEagerDir(
+          SKStore.DirName::create("/filin_macho/disk_sync/"),
+        )
+        .isSome()
+    ) {
+      MachOLinker::openOrCreate(ctx).clearDiskSync(ctx)
+    }
+  | FormatElf() ->
+    if (
+      ctx
+        .unsafeMaybeGetEagerDir(
+          SKStore.DirName::create("/filin_elf/disk_sync/"),
+        )
+        .isSome()
+    ) {
+      ElfLinker::openOrCreate(ctx).clearDiskSync(ctx);
+      ctx.update()
+    }
+  | FormatWasm() ->
+    if (
+      ctx
+        .unsafeMaybeGetEagerDir(SKStore.DirName::create("/filin/disk_sync/"))
+        .isSome()
+    ) {
+      WasmLinker::openOrCreate(ctx).clearDiskSync(ctx)
+    }
+  }
+}
+
+fun invalidateAllDiskSync(ctx: mutable SKStore.Context): void {
+  invalidateFilinDiskSync(ctx, FormatElf());
+  invalidateFilinDiskSync(ctx, FormatMachO());
+  invalidateFilinDiskSync(ctx, FormatWasm())
+}
+
+private fun buildCliOptions(
+  p: ParsedFilinArgs,
+  effectiveSlotSlack: Int,
+): CliOptions {
+  CliOptions(
+    p.outPath,
+    p.exportAll,
+    p.exportDynamic,
+    p.allowUndefined,
+    p.gcSections,
+    p.gcSectionsExplicit,
+    p.pie,
+    p.shared,
+    p.dylib,
+    p.soname,
+    p.installName,
+    p.syslibroot,
+    p.sysroot,
+    p.targetArch,
+    p.entry,
+    p.noEntry,
+    p.initialMemoryPages,
+    p.maxMemoryPages,
+    p.stackSize,
+    p.exports,
+    p.searchDirs,
+    p.rpaths,
+    p.interpreter,
+    effectiveSlotSlack,
+    p.verbose,
+    p.finalInputs,
+  )
+}
+
+private fun executeFilinLink(
+  ctx: mutable SKStore.Context,
+  fmt: TargetFormat,
+  opts: CliOptions,
+  targetMach: ?Int,
+): (String, Bool, Int, Int) {
+  meta = CliMetaStore::openOrCreate(ctx);
+  fmt match {
+  | FormatMachO() ->
+    linker = MachOLinker::openOrCreate(ctx);
+    neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
+    tbdSymDylibs = mutable Vector<(String, Int)>[];
+    addNeededDylib = (installPath: String) -> {
+      for ((idx, existing) in neededDylibs.items()) {
+        if (existing == installPath) return idx + 1
+      };
+      neededDylibs.push(installPath);
+      neededDylibs.size()
+    };
+    loadTbdFile = (tbdPath: String) -> {
+      stub = parseTbdContent(FileSystem.readTextFile(tbdPath), opts.targetArch);
+      inst = if (stub.installName.isEmpty()) tbdPath else stub.installName;
+      ord = addNeededDylib(inst);
+      for (sym in stub.symbols) {
+        tbdSymDylibs.push((sym, ord))
+      }
+    };
+    machoDirs = mutable Vector<String>[];
+    for (d in opts.searchDirs) machoDirs.push(d);
+    opts.syslibroot.each(root -> {
+      usrLib = Path.join(root, "usr/lib");
+      if (!machoDirs.contains(usrLib)) machoDirs.push(usrLib)
+    });
+    objPaths = mutable Vector<String>[];
+    archives = mutable Vector<(String, Bool)>[];
+    inputOrder = mutable Vector<String>[];
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        if (isArchiveFileByMagic(path)) {
+          archives.push((path, isWhole));
+          inputOrder.push(path)
+        } else if (path.endsWith(".tbd")) {
+          loadTbdFile(path)
+        } else if (path.endsWith(".dylib")) {
+          throw FallbackRequestedError(
+            `Mach-O .dylib input '${path}' without .tbd symbol table requires ld64.lld`,
+          )
+        } else {
+          objPaths.push(path);
+          inputOrder.push(path)
+        }
+      | CliLib(name, isStatic, isWhole) ->
+        foundTbd: ?String = None();
+        foundDylib: ?String = None();
+        foundArchive: ?String = None();
+        for (dir in machoDirs) {
+          if (!isStatic) {
+            tbd = Path.join(dir, `lib${name}.tbd`);
+            if (FileSystem.exists(tbd)) {
+              !foundTbd = Some(tbd);
+              break void
+            };
+            dy = Path.join(dir, `lib${name}.dylib`);
+            if (FileSystem.exists(dy)) {
+              !foundDylib = Some(dy);
+              break void
+            }
+          };
+          ar = Path.join(dir, `lib${name}.a`);
+          if (FileSystem.exists(ar)) {
+            !foundArchive = Some(ar);
+            break void
+          }
+        };
+        (foundTbd, foundDylib, foundArchive) match {
+        | (Some(tbd), _, _) -> loadTbdFile(tbd)
+        | (_, Some(dy), _) ->
+          throw FallbackRequestedError(
+            `Mach-O -l${name} resolved to '${dy}' without .tbd symbol table`,
+          )
+        | (_, _, Some(ar)) ->
+          archives.push((ar, isWhole));
+          inputOrder.push(ar)
+        | _ ->
+          if (name == "System" || name == "c" || name == "m") {
+            void
+          } else if (name == "c++") {
+            throw FallbackRequestedError(
+              "Mach-O -lc++ without libc++.tbd requires ld64.lld",
+            )
+          } else {
+            linkError(`cannot find -l${name} in Mach-O search paths`)
+          }
+        }
+      }
+    };
+    if (tbdSymDylibs.isEmpty() && !opts.allowUndefined) {
+      throw FallbackRequestedError(
+        "Mach-O link has no .tbd symbol metadata; delegating to ld64.lld",
+      )
+    };
+    (readN, totalN) = syncMachOInputs(
+      ctx,
+      linker,
+      meta,
+      objPaths.toArray(),
+      archives.toArray(),
+    );
+    linker.linkToFile(
+      ctx,
+      opts.outPath,
+      MachOLinkConfig{
+        entry => opts.entry.default("_main"),
+        gcSections => opts.gcSections,
+        dylib => opts.dylib,
+        installName => opts.installName,
+        allowUndefined => opts.allowUndefined,
+        slotSlack => opts.slotSlack,
+        neededDylibs => neededDylibs.toArray(),
+        tbdSymbolDylibs => tbdSymDylibs.toArray(),
+        identifier => Path.basename(opts.outPath),
+        inputOrder => inputOrder.toArray(),
+      },
+    );
+    inc = linker.lastLinkWasIncremental(ctx);
+    if (opts.verbose) {
+      print_error(
+        `filin: linked ${
+          opts.outPath
+        } (format=macho, incremental=${inc}, read=${readN}/${totalN})\n`,
+      )
+    };
+    ("macho", inc, readN, totalN)
+  | FormatElf() ->
+    fullSearchDirs = opts.searchDirs.concat(
+      defaultElfSearchDirs(targetMach, opts.sysroot),
+    );
+    resolved = mutable Vector<ResolvedInput>[];
+    asNeededLibs = mutable Vector<String>[];
+    visited = mutable UnorderedSet<String>[];
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        resolveElfInputPath(
+          path,
+          isWhole,
+          fullSearchDirs,
+          visited,
+          resolved,
+          targetMach,
+          opts.sysroot,
+          Some(asNeededLibs),
+        )
+      | CliLib(name, isStatic, isWhole) ->
+        resolveElfLibrary(
+          name,
+          fullSearchDirs,
+          isStatic,
+          isWhole,
+          visited,
+          resolved,
+          targetMach,
+          opts.sysroot,
+          Some(asNeededLibs),
+        )
+      }
+    };
+    linker = ElfLinker::openOrCreate(ctx);
+    (baseNeededLibs, inputOrder, readN, totalN) = syncElfInputs(
+      ctx,
+      linker,
+      meta,
+      resolved.toArray(),
+    );
+    neededVec = mutable Vector<String>[];
+    for (lib in baseNeededLibs) {
+      if (!neededVec.contains(lib)) neededVec.push(lib)
+    };
+    for (lib in asNeededLibs) {
+      if (!neededVec.contains(lib)) neededVec.push(lib)
+    };
+    neededLibs = neededVec.toArray();
+    runpathOpt = if (opts.rpaths.isEmpty()) {
+      None()
+    } else {
+      Some(opts.rpaths.join(":"))
+    };
+    linker.linkToFile(
+      ctx,
+      opts.outPath,
+      ElfLinkConfig{
+        entry => opts.entry.default("_start"),
+        gcSections => opts.gcSections,
+        pie => opts.pie,
+        shared => opts.shared,
+        soname => opts.soname,
+        slotSlack => opts.slotSlack,
+        neededLibs,
+        interpreter => opts.interpreter,
+        runpath => runpathOpt,
+        inputOrder,
+      },
+    );
+    inc = linker.lastLinkWasIncremental(ctx);
+    if (opts.verbose) {
+      print_error(
+        `filin: linked ${
+          opts.outPath
+        } (format=elf64, incremental=${inc}, read=${readN}/${totalN})\n`,
+      )
+    };
+    ("elf64", inc, readN, totalN)
+  | FormatWasm() ->
+    linker = WasmLinker::openOrCreate(ctx);
+    wasmDirs = opts.searchDirs;
+    objPaths = mutable Vector<String>[];
+    archives = mutable Vector<(String, Bool)>[];
+    inputOrder = mutable Vector<String>[];
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        if (isArchiveFileByMagic(path)) {
+          archives.push((path, isWhole));
+          inputOrder.push(path)
+        } else {
+          objPaths.push(path);
+          inputOrder.push(path)
+        }
+      | CliLib(name, _, isWhole) ->
+        found: ?String = None();
+        for (dir in wasmDirs) {
+          cand = Path.join(dir, `lib${name}.a`);
+          if (FileSystem.exists(cand)) {
+            !found = Some(cand);
+            break void
+          }
+        };
+        found match {
+        | Some(p) ->
+          archives.push((p, isWhole));
+          inputOrder.push(p)
+        | None() -> linkError(`cannot find -l${name} in Wasm -L search paths`)
+        }
+      }
+    };
+    (readN, totalN) = syncWasmInputs(
+      ctx,
+      linker,
+      meta,
+      objPaths.toArray(),
+      archives.toArray(),
+    );
+    effectiveEntry = if (opts.entry.isSome() || opts.noEntry) {
+      opts.entry
+    } else {
+      hasStart = false;
+      ctx.update();
+      for ((_, parsedIter) in linker.parsed.items(ctx)) {
+        for (pf in parsedIter) {
+          pf match {
+          | WasmObjectFile(obj) ->
+            for (sym in obj.symbols) {
+              if (
+                !sym.isUndefined() &&
+                !sym.isLocal() &&
+                sym.name == "_start"
+              ) {
+                !hasStart = true
+              }
+            }
+          | WasmParsedErr _ -> void
+          }
+        }
+      };
+      if (hasStart) Some("_start") else None()
+    };
+    effectiveExportAll =
+      opts.exportAll ||
+      (!opts.exportDynamic &&
+        opts.exports.isEmpty() &&
+        effectiveEntry.isNone() &&
+        !opts.gcSectionsExplicit);
+    linker.linkToFile(
+      ctx,
+      opts.outPath,
+      LinkConfig{
+        exportAll => effectiveExportAll,
+        exportDynamic => opts.exportDynamic,
+        exports => opts.exports,
+        entry => effectiveEntry,
+        allowUndefined => opts.allowUndefined,
+        gcSections => opts.gcSections,
+        initialMemoryPages => opts.initialMemoryPages,
+        maxMemoryPages => opts.maxMemoryPages,
+        stackSize => opts.stackSize,
+        slotSlack => opts.slotSlack,
+        inputOrder => inputOrder.toArray(),
+      },
+    );
+    inc = linker.lastLinkWasIncremental(ctx);
+    if (opts.verbose) {
+      print_error(
+        `filin: linked ${
+          opts.outPath
+        } (format=wasm32, incremental=${inc}, read=${readN}/${totalN})\n`,
+      )
+    };
+    ("wasm32", inc, readN, totalN)
+  }
+}
+
+// Preserve invariant P9: remove any pre-existing standalone `<out>.filin.db`
+// before rewriting `outPath` (in-process or via fallback linker) so a
+// subsequent standalone `filin` CLI invocation cannot reuse stale persistent
+// state.
+fun removeStandaloneDb(outPath: String): void {
+  if (canUsePersistentDbForOutPath(outPath)) {
+    removeDbFiles(`${outPath}.filin.db`)
+  }
+}
+
+// Parses and resolves ONLY external linker arguments (system CRT objects,
+// `-L`/`-l` static archives and shared libraries, rpaths, dynamic linker,
+// Mach-O `.tbd` stubs) around `objectsPlaceholder` so a reactive host such as
+// `skc`'s `ContextGraph` link stage can splice its own reactive `.o` feeds
+// directly into `ElfLinker` / `WasmLinker` / `MachOLinker` without `stat()`ing
+// compiler-produced objects or invoking a second `ctx.update()`.
+fun resolveExternalLinkSpec(
+  fmt: TargetFormat,
+  rawArgs: Array<String>,
+  objectsPlaceholder: String,
+  slotSlackDefault: Int = 256,
+  declObjectsPlaceholder: ?String = None(),
+): ResolvedExternalLinkSpec {
+  p = parseFilinArgs(rawArgs) match {
+  | Success(v) -> v
+  | Failure(msg) ->
+    return ResolvedExternalLinkSpec{status => FilinGraphFailed(msg)}
+  };
+  if (p.sawHelp || p.sawVersion) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback(if (p.sawHelp) "--help" else "--version"),
+    }
+  };
+  checkFallbackFlag(p.args) match {
+  | Some(reason) ->
+    return ResolvedExternalLinkSpec{status => FilinGraphFallback(reason)}
+  | None() -> void
+  };
+  p.unknownFlag match {
+  | Some(flag) ->
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback(`unsupported flag '${flag}'`),
+    }
+  | None() -> void
+  };
+  p.parseError match {
+  | Some(msg) ->
+    return ResolvedExternalLinkSpec{status => FilinGraphFailed(msg)}
+  | None() -> void
+  };
+  if (FileSystem.isDirectory(p.outPath)) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFailed(
+        `cannot write output file '${p.outPath}': path is a directory`,
+      ),
+    }
+  };
+  if (fmt is FormatWasm() && (p.shared || p.pie)) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback("Wasm -shared/-pie flag"),
+    }
+  };
+  if (fmt is FormatElf() && p.exportDynamic) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback("ELF --export-dynamic / -E flag"),
+    }
+  };
+  if (fmt is FormatMachO() && (!p.rpaths.isEmpty() || p.shared)) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback("Mach-O -rpath / -shared flag"),
+    }
+  };
+
+  opts = buildCliOptions(p, p.slotSlackOpt.default(slotSlackDefault));
+  targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
+
+  try {
+    resolveExternalLinkSpecInner(
+      fmt,
+      opts,
+      targetMach,
+      objectsPlaceholder,
+      declObjectsPlaceholder,
+    )
+  } catch {
+  | exn -> ResolvedExternalLinkSpec{status => filinStatusFromExn(exn)}
+  }
+}
+
+private fun resolveExternalLinkSpecInner(
+  fmt: TargetFormat,
+  opts: CliOptions,
+  targetMach: ?Int,
+  objectsPlaceholder: String,
+  declObjectsPlaceholder: ?String,
+): ResolvedExternalLinkSpec {
+  isDeclPlaceholder = (path: String) ~> declObjectsPlaceholder == Some(path);
+  fmt match {
+  | FormatElf() ->
+    fullSearchDirs = opts.searchDirs.concat(
+      defaultElfSearchDirs(targetMach, opts.sysroot),
+    );
+    resolved = mutable Vector<ResolvedInput>[];
+    asNeededLibs = mutable Vector<String>[];
+    visited = mutable UnorderedSet<String>[];
+    extObjects = mutable Vector<String>[];
+    extArchives = mutable Vector<(String, Bool)>[];
+    orderTemplate = mutable Vector<String>[];
+    neededLibs = mutable Vector<String>[];
+    seenExtObj = mutable UnorderedSet<String>[];
+    seenExtAr = mutable UnorderedMap<String, Bool>[];
+    placeholderCount = 0;
+    declPlaceholderCount = 0;
+    flushResolved = () -> {
+      for (item in resolved) {
+        item match {
+        | ResolvedObject(path) ->
+          if (!seenExtObj.contains(path)) {
+            seenExtObj.insert(path);
+            extObjects.push(path);
+            orderTemplate.push(path)
+          }
+        | ResolvedArchive(path, isWhole) ->
+          seenExtAr.maybeGet(path) match {
+          | None() ->
+            seenExtAr.set(path, isWhole);
+            extArchives.push((path, isWhole));
+            orderTemplate.push(path)
+          | Some(prevWhole) if (prevWhole != isWhole) ->
+            throw FallbackRequestedError(
+              `archive '${path}' repeated with conflicting --whole-archive mode`,
+            )
+          | Some(_) -> void
+          }
+        | ResolvedShared(soname) ->
+          if (!neededLibs.contains(soname)) neededLibs.push(soname)
+        }
+      };
+      resolved.clear()
+    };
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, _) if (path == objectsPlaceholder) ->
+        flushResolved();
+        !placeholderCount = placeholderCount + 1;
+        orderTemplate.push(objectsPlaceholder)
+      | CliFile(path, _) if (isDeclPlaceholder(path)) ->
+        flushResolved();
+        !declPlaceholderCount = declPlaceholderCount + 1;
+        orderTemplate.push(path)
+      | CliFile(path, isWhole) ->
+        resolveElfInputPath(
+          path,
+          isWhole,
+          fullSearchDirs,
+          visited,
+          resolved,
+          targetMach,
+          opts.sysroot,
+          Some(asNeededLibs),
+        )
+      | CliLib(name, isStatic, isWhole) ->
+        resolveElfLibrary(
+          name,
+          fullSearchDirs,
+          isStatic,
+          isWhole,
+          visited,
+          resolved,
+          targetMach,
+          opts.sysroot,
+          Some(asNeededLibs),
+        )
+      }
+    };
+    flushResolved();
+    for (lib in asNeededLibs) {
+      if (!neededLibs.contains(lib)) neededLibs.push(lib)
+    };
+    if (placeholderCount != 1) {
+      linkError(
+        `expected exactly 1 objects placeholder, found ${placeholderCount}`,
+      )
+    };
+    if (declPlaceholderCount > 1) {
+      linkError(
+        `expected at most 1 declarative objects placeholder, found ${declPlaceholderCount}`,
+      )
+    };
+    runpathOpt = if (opts.rpaths.isEmpty()) {
+      None()
+    } else {
+      Some(opts.rpaths.join(":"))
+    };
+    cfg = ElfLinkConfig{
+      entry => opts.entry.default("_start"),
+      gcSections => opts.gcSections,
+      pie => opts.pie,
+      shared => opts.shared,
+      soname => opts.soname,
+      slotSlack => opts.slotSlack,
+      neededLibs => neededLibs.toArray(),
+      interpreter => opts.interpreter,
+      runpath => runpathOpt,
+    };
+    ResolvedExternalLinkSpec{
+      extObjects => extObjects.toArray(),
+      extArchives => extArchives.toArray(),
+      orderTemplate => orderTemplate.toArray(),
+      elfConfig => Some(cfg),
+    }
+  | FormatWasm() ->
+    wasmDirs = opts.searchDirs;
+    extObjects = mutable Vector<String>[];
+    extArchives = mutable Vector<(String, Bool)>[];
+    orderTemplate = mutable Vector<String>[];
+    seenExtObj = mutable UnorderedSet<String>[];
+    seenExtAr = mutable UnorderedMap<String, Bool>[];
+    placeholderCount = 0;
+    declPlaceholderCount = 0;
+    addWasmArchive = (arPath: String, isWhole: Bool) -> {
+      seenExtAr.maybeGet(arPath) match {
+      | None() ->
+        seenExtAr.set(arPath, isWhole);
+        extArchives.push((arPath, isWhole));
+        orderTemplate.push(arPath)
+      | Some(prevWhole) if (prevWhole != isWhole) ->
+        throw FallbackRequestedError(
+          `archive '${arPath}' repeated with conflicting --whole-archive mode`,
+        )
+      | Some(_) -> void
+      }
+    };
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, _) if (path == objectsPlaceholder) ->
+        !placeholderCount = placeholderCount + 1;
+        orderTemplate.push(objectsPlaceholder)
+      | CliFile(path, _) if (isDeclPlaceholder(path)) ->
+        !declPlaceholderCount = declPlaceholderCount + 1;
+        orderTemplate.push(path)
+      | CliFile(path, isWhole) ->
+        if (isArchiveFileByMagic(path)) {
+          addWasmArchive(path, isWhole)
+        } else if (!seenExtObj.contains(path)) {
+          seenExtObj.insert(path);
+          extObjects.push(path);
+          orderTemplate.push(path)
+        }
+      | CliLib(name, _, isWhole) ->
+        found: ?String = None();
+        for (dir in wasmDirs) {
+          cand = Path.join(dir, `lib${name}.a`);
+          if (FileSystem.exists(cand)) {
+            !found = Some(cand);
+            break void
+          }
+        };
+        found match {
+        | Some(arPath) -> addWasmArchive(arPath, isWhole)
+        | None() -> linkError(`cannot find -l${name} in Wasm -L search paths`)
+        }
+      }
+    };
+    if (placeholderCount != 1) {
+      linkError(
+        `expected exactly 1 objects placeholder, found ${placeholderCount}`,
+      )
+    };
+    if (declPlaceholderCount > 1) {
+      linkError(
+        `expected at most 1 declarative objects placeholder, found ${declPlaceholderCount}`,
+      )
+    };
+    cfg = LinkConfig{
+      exportAll => opts.exportAll,
+      exportDynamic => opts.exportDynamic,
+      exports => opts.exports,
+      entry => opts.entry,
+      noEntry => opts.noEntry,
+      gcSectionsExplicit => opts.gcSectionsExplicit,
+      allowUndefined => opts.allowUndefined,
+      gcSections => opts.gcSections,
+      initialMemoryPages => opts.initialMemoryPages,
+      maxMemoryPages => opts.maxMemoryPages,
+      stackSize => opts.stackSize,
+      slotSlack => opts.slotSlack,
+    };
+    ResolvedExternalLinkSpec{
+      extObjects => extObjects.toArray(),
+      extArchives => extArchives.toArray(),
+      orderTemplate => orderTemplate.toArray(),
+      wasmConfig => Some(cfg),
+    }
+  | FormatMachO() ->
+    neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
+    tbdSymDylibs = mutable Vector<(String, Int)>[];
+    addNeededDylib = (installPath: String) -> {
+      for ((idx, existing) in neededDylibs.items()) {
+        if (existing == installPath) return idx + 1
+      };
+      neededDylibs.push(installPath);
+      neededDylibs.size()
+    };
+    loadTbdFile = (tbdPath: String) -> {
+      stub = parseTbdContent(FileSystem.readTextFile(tbdPath), opts.targetArch);
+      inst = if (stub.installName.isEmpty()) tbdPath else stub.installName;
+      ord = addNeededDylib(inst);
+      for (sym in stub.symbols) {
+        tbdSymDylibs.push((sym, ord))
+      }
+    };
+    machoDirs = mutable Vector<String>[];
+    for (d in opts.searchDirs) machoDirs.push(d);
+    opts.syslibroot.each(root -> {
+      usrLib = Path.join(root, "usr/lib");
+      if (!machoDirs.contains(usrLib)) machoDirs.push(usrLib)
+    });
+    extObjects = mutable Vector<String>[];
+    extArchives = mutable Vector<(String, Bool)>[];
+    orderTemplate = mutable Vector<String>[];
+    seenExtObj = mutable UnorderedSet<String>[];
+    seenExtAr = mutable UnorderedMap<String, Bool>[];
+    placeholderCount = 0;
+    declPlaceholderCount = 0;
+    addMachOArchive = (arPath: String, isWhole: Bool) -> {
+      seenExtAr.maybeGet(arPath) match {
+      | None() ->
+        seenExtAr.set(arPath, isWhole);
+        extArchives.push((arPath, isWhole));
+        orderTemplate.push(arPath)
+      | Some(prevWhole) if (prevWhole != isWhole) ->
+        throw FallbackRequestedError(
+          `archive '${arPath}' repeated with conflicting --whole-archive mode`,
+        )
+      | Some(_) -> void
+      }
+    };
+    for (inp in opts.inputs) {
+      inp match {
+      | CliFile(path, _) if (path == objectsPlaceholder) ->
+        !placeholderCount = placeholderCount + 1;
+        orderTemplate.push(objectsPlaceholder)
+      | CliFile(path, _) if (isDeclPlaceholder(path)) ->
+        !declPlaceholderCount = declPlaceholderCount + 1;
+        orderTemplate.push(path)
+      | CliFile(path, isWhole) ->
+        if (isArchiveFileByMagic(path)) {
+          addMachOArchive(path, isWhole)
+        } else if (path.endsWith(".tbd")) {
+          loadTbdFile(path)
+        } else if (path.endsWith(".dylib")) {
+          throw FallbackRequestedError(
+            `Mach-O .dylib input '${path}' without .tbd symbol table requires ld64.lld`,
+          )
+        } else if (!seenExtObj.contains(path)) {
+          seenExtObj.insert(path);
+          extObjects.push(path);
+          orderTemplate.push(path)
+        }
+      | CliLib(name, isStatic, isWhole) ->
+        foundTbd: ?String = None();
+        foundDylib: ?String = None();
+        foundArchive: ?String = None();
+        for (dir in machoDirs) {
+          if (!isStatic) {
+            tbd = Path.join(dir, `lib${name}.tbd`);
+            if (FileSystem.exists(tbd)) {
+              !foundTbd = Some(tbd);
+              break void
+            };
+            dy = Path.join(dir, `lib${name}.dylib`);
+            if (FileSystem.exists(dy)) {
+              !foundDylib = Some(dy);
+              break void
+            }
+          };
+          ar = Path.join(dir, `lib${name}.a`);
+          if (FileSystem.exists(ar)) {
+            !foundArchive = Some(ar);
+            break void
+          }
+        };
+        (foundTbd, foundDylib, foundArchive) match {
+        | (Some(tbd), _, _) -> loadTbdFile(tbd)
+        | (_, Some(dy), _) ->
+          throw FallbackRequestedError(
+            `Mach-O -l${name} resolved to '${dy}' without .tbd symbol table`,
+          )
+        | (_, _, Some(ar)) -> addMachOArchive(ar, isWhole)
+        | _ ->
+          if (name == "System" || name == "c" || name == "m") {
+            void
+          } else if (name == "c++") {
+            throw FallbackRequestedError(
+              "Mach-O -lc++ without libc++.tbd requires ld64.lld",
+            )
+          } else {
+            linkError(`cannot find -l${name} in Mach-O search paths`)
+          }
+        }
+      }
+    };
+    if (placeholderCount != 1) {
+      linkError(
+        `expected exactly 1 objects placeholder, found ${placeholderCount}`,
+      )
+    };
+    if (declPlaceholderCount > 1) {
+      linkError(
+        `expected at most 1 declarative objects placeholder, found ${declPlaceholderCount}`,
+      )
+    };
+    if (tbdSymDylibs.isEmpty() && !opts.allowUndefined) {
+      throw FallbackRequestedError(
+        "Mach-O link has no .tbd symbol metadata; delegating to ld64.lld",
+      )
+    };
+    cfg = MachOLinkConfig{
+      entry => opts.entry.default("_main"),
+      gcSections => opts.gcSections,
+      dylib => opts.dylib,
+      installName => opts.installName,
+      allowUndefined => opts.allowUndefined,
+      slotSlack => opts.slotSlack,
+      neededDylibs => neededDylibs.toArray(),
+      tbdSymbolDylibs => tbdSymDylibs.toArray(),
+      identifier => Path.basename(opts.outPath),
+    };
+    ResolvedExternalLinkSpec{
+      extObjects => extObjects.toArray(),
+      extArchives => extArchives.toArray(),
+      orderTemplate => orderTemplate.toArray(),
+      machOConfig => Some(cfg),
+    }
+  }
+}
+
+fun main(): void {
+  // Touch stamp immediately when spawned by `runWithPersistentDb` so the parent
+  // can distinguish a corrupted-DB runtime abort from a normal linker error.
+  Environ.varOpt("FILIN_OK_STAMP").each(stamp -> {
+    try {
+      FileSystem.writeTextFile(stamp, "ok\n")
+    } catch {
+    | _ -> void
+    }
+  });
+
+  argv = Environ.args().collect(Array);
+  selfBin = if (argv.isEmpty()) "filin" else argv[0];
+  rawArgs = argv.drop(1);
+  p = parseFilinArgs(rawArgs) match {
+  | Success(v) -> v
+  | Failure(msg) ->
+    print_error(`filin: ${msg}\n`);
+    skipExit(1)
+  };
+
+  if (p.sawHelp) {
     print_string(
       `filin ${kFilinVersion} — Fast Incremental Linker, In-place & Native\n` +
         "Usage: filin -o <out> [--state-db=<path> | --no-cache] [-L<dir>] [-l<lib>] [--rpath=<dir>] [--gc-sections] [@args.rsp] <obj.o|lib.a|lib.so>...",
     );
     return void
   };
-  if (sawVersion) {
-    // Print version banner once (avoid duplicating in the re-exec'd DB child).
-    if (!stateActive) {
+  if (p.sawVersion) {
+    if (!p.stateActive) {
       print_string(
         `filin ${kFilinVersion} (Fast Incremental Linker, In-place & Native)`,
       )
     };
-    if (finalInputs.isEmpty()) return void
+    if (p.finalInputs.isEmpty()) return void
   };
 
-  dbPathForLock = stateDbOpt.default(`${outPath}.filin.db`);
+  dbPathForLock = p.stateDbOpt.default(`${p.outPath}.filin.db`);
   invalidateDbForEarlyFallback = () -> {
-    if (!stateActive && canUsePersistentDbForOutPath(outPath)) {
+    if (!p.stateActive && canUsePersistentDbForOutPath(p.outPath)) {
       lockFdOpt = acquireDbLock(`${dbPathForLock}.filin.lock`);
       removeDbFiles(dbPathForLock);
-      // Keep lockFdOpt open across execFallbackLinker so concurrent links on
-      // the same output serialize cleanly until the fallback linker exits.
       _ = lockFdOpt
     }
   };
 
-  // Early transparent fallback for explicit fallback flags or unknown flags.
-  // Forward unexpanded `rawArgs` (not `@rsp`-expanded `args`) so large links
-  // never hit `E2BIG` on fallback (P14.2).
-  checkFallbackFlag(args) match {
+  checkFallbackFlag(p.args) match {
   | Some(reason) ->
     fmt = detectFormatFromArgs(
-      args,
-      outPath,
-      firstFilePath,
+      p.args,
+      p.outPath,
+      p.firstFilePath,
       None(),
-      searchDirs.toArray(),
-      syslibroot,
-      finalInputs,
+      p.searchDirs,
+      p.syslibroot,
+      p.finalInputs,
     );
     invalidateDbForEarlyFallback();
-    execFallbackLinker(fmt, rawArgs, reason, verbose, selfBin)
+    execFallbackLinker(fmt, rawArgs, reason, p.verbose, selfBin)
   | None() -> void
   };
-  unknownFlag.each(flag -> {
+  p.unknownFlag.each(flag -> {
     fmt = detectFormatFromArgs(
-      args,
-      outPath,
-      firstFilePath,
+      p.args,
+      p.outPath,
+      p.firstFilePath,
       None(),
-      searchDirs.toArray(),
-      syslibroot,
-      finalInputs,
+      p.searchDirs,
+      p.syslibroot,
+      p.finalInputs,
     );
     invalidateDbForEarlyFallback();
     execFallbackLinker(
       fmt,
       rawArgs,
       `unsupported flag '${flag}'`,
-      verbose,
+      p.verbose,
       selfBin,
     )
   });
-  parseError.each(msg -> {
+  p.parseError.each(msg -> {
     print_error(`filin: ${msg}\n`);
     skipExit(1)
   });
-  if (FileSystem.isDirectory(outPath)) {
+  if (FileSystem.isDirectory(p.outPath)) {
     print_error(
-      `filin: cannot write output file '${outPath}': path is a directory\n`,
+      `filin: cannot write output file '${p.outPath}': path is a directory\n`,
     );
     skipExit(1)
   };
-
-  if (finalInputs.isEmpty()) {
+  if (p.finalInputs.isEmpty()) {
     print_error(
       "Usage: filin -o <out> [--state-db=<path> | --no-cache] [-L<dir>] [-l<lib>] [--rpath=<dir>] [--gc-sections] [@args.rsp] <obj.o|lib.a|lib.so>...",
     );
     skipExit(1)
   };
 
-  firstHeaderOpt: ?Array<UInt8> = firstFilePath.flatMap(fp -> {
+  firstHeaderOpt: ?Array<UInt8> = p.firstFilePath.flatMap(fp -> {
     try {
       if (FileSystem.exists(fp) && !FileSystem.isDirectory(fp)) {
         Some(readFileHeader(fp, 32))
@@ -1543,428 +2530,79 @@ fun main(): void {
     | _ -> None()
     }
   });
-
   fmt = detectFormatFromArgs(
-    args,
-    outPath,
-    firstFilePath,
+    p.args,
+    p.outPath,
+    p.firstFilePath,
     firstHeaderOpt,
-    searchDirs.toArray(),
-    syslibroot,
-    finalInputs,
+    p.searchDirs,
+    p.syslibroot,
+    p.finalInputs,
   );
-
   firstHeaderOpt.each(hdr -> {
     if (isLlvmBitcode(hdr)) {
-      fp = firstFilePath.fromSome();
+      fp = p.firstFilePath.fromSome();
       invalidateDbForEarlyFallback();
       execFallbackLinker(
         fmt,
         rawArgs,
         `LLVM bitcode input '${fp}'`,
-        verbose,
+        p.verbose,
         selfBin,
       )
     }
   });
-
-  // Format-specific semantic flags outside filin's incremental subset.
-  if (fmt is FormatWasm() && (shared || pie)) {
+  if (fmt is FormatWasm() && (p.shared || p.pie)) {
     invalidateDbForEarlyFallback();
-    execFallbackLinker(fmt, rawArgs, "Wasm -shared/-pie flag", verbose, selfBin)
+    execFallbackLinker(
+      fmt,
+      rawArgs,
+      "Wasm -shared/-pie flag",
+      p.verbose,
+      selfBin,
+    )
   };
-  if (fmt is FormatElf() && exportDynamic) {
+  if (fmt is FormatElf() && p.exportDynamic) {
     invalidateDbForEarlyFallback();
     execFallbackLinker(
       fmt,
       rawArgs,
       "ELF --export-dynamic / -E flag",
-      verbose,
+      p.verbose,
       selfBin,
     )
   };
-  if (fmt is FormatMachO() && (!rpaths.isEmpty() || shared)) {
+  if (fmt is FormatMachO() && (!p.rpaths.isEmpty() || p.shared)) {
     invalidateDbForEarlyFallback();
     execFallbackLinker(
       fmt,
       rawArgs,
       "Mach-O -rpath / -shared flag",
-      verbose,
+      p.verbose,
       selfBin,
     )
   };
 
-  // Automatic persistent SKStore cache (`<out>.filin.db`) so standalone CLI
-  // invocations from clang/gcc/cargo/ninja stay O(|edit|) across processes.
   useCache =
-    !noCache &&
+    !p.noCache &&
     Environ.varOpt("FILIN_NO_CACHE") != Some("1") &&
-    canUsePersistentDbForOutPath(outPath);
-  if (useCache && !stateActive && !SKStore.gHasContext()) {
+    canUsePersistentDbForOutPath(p.outPath);
+  if (useCache && !p.stateActive && !SKStore.gHasContext()) {
     runWithPersistentDb(selfBin, dbPathForLock, rawArgs) match {
     | Some(code) -> skipExit(code)
-    | None() ->
-      // Read-only directory or Popen failure: proceed cleanly without cache.
-      !useCache = false
+    | None() -> !useCache = false
     }
   };
 
-  // Default slot slack: 256 bytes when persistent cache is active (fast
-  // in-place patching across rebuilds), 0 when `--no-cache` (compact output).
-  effectiveSlotSlack = slotSlackOpt.default(
-    if (useCache || stateActive) 256 else 0,
+  effectiveSlotSlack = p.slotSlackOpt.default(
+    if (useCache || p.stateActive) 256 else 0,
   );
-
-  opts = CliOptions(
-    outPath,
-    exportAll,
-    exportDynamic,
-    allowUndefined,
-    gcSections,
-    gcSectionsExplicit,
-    pie,
-    shared,
-    dylib,
-    soname,
-    installName,
-    syslibroot,
-    sysroot,
-    targetArch,
-    entry,
-    noEntry,
-    initialMemoryPages,
-    maxMemoryPages,
-    stackSize,
-    exports.toArray(),
-    searchDirs.toArray(),
-    rpaths.toArray(),
-    interpreter,
-    effectiveSlotSlack,
-    verbose,
-    finalInputs,
-  );
-
-  targetMach = targetMachineFromArchOrEmul(emulation, opts.targetArch);
-
-  runLink = (ctx: mutable SKStore.Context) ~> {
-    meta = CliMetaStore::openOrCreate(ctx);
-    fmt match {
-    | FormatMachO() ->
-      linker = MachOLinker::openOrCreate(ctx);
-      neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
-      tbdSymDylibs = mutable Vector<(String, Int)>[];
-      addNeededDylib = (installPath: String) -> {
-        for ((idx, existing) in neededDylibs.items()) {
-          if (existing == installPath) return idx + 1
-        };
-        neededDylibs.push(installPath);
-        neededDylibs.size()
-      };
-      loadTbdFile = (tbdPath: String) -> {
-        stub = parseTbdContent(
-          FileSystem.readTextFile(tbdPath),
-          opts.targetArch,
-        );
-        inst = if (stub.installName.isEmpty()) tbdPath else stub.installName;
-        ord = addNeededDylib(inst);
-        for (sym in stub.symbols) {
-          tbdSymDylibs.push((sym, ord))
-        }
-      };
-      machoDirs = mutable Vector<String>[];
-      for (d in opts.searchDirs) machoDirs.push(d);
-      opts.syslibroot.each(root -> {
-        usrLib = Path.join(root, "usr/lib");
-        if (!machoDirs.contains(usrLib)) machoDirs.push(usrLib)
-      });
-      objPaths = mutable Vector<String>[];
-      archives = mutable Vector<(String, Bool)>[];
-      inputOrder = mutable Vector<String>[];
-      for (inp in opts.inputs) {
-        inp match {
-        | CliFile(path, isWhole) ->
-          if (isArchiveFileByMagic(path)) {
-            archives.push((path, isWhole));
-            inputOrder.push(path)
-          } else if (path.endsWith(".tbd")) {
-            loadTbdFile(path)
-          } else if (path.endsWith(".dylib")) {
-            throw FallbackRequestedError(
-              `Mach-O .dylib input '${path}' without .tbd symbol table requires ld64.lld`,
-            )
-          } else {
-            objPaths.push(path);
-            inputOrder.push(path)
-          }
-        | CliLib(name, isStatic, isWhole) ->
-          foundTbd: ?String = None();
-          foundDylib: ?String = None();
-          foundArchive: ?String = None();
-          for (dir in machoDirs) {
-            if (!isStatic) {
-              tbd = Path.join(dir, `lib${name}.tbd`);
-              if (FileSystem.exists(tbd)) {
-                !foundTbd = Some(tbd);
-                break void
-              };
-              dy = Path.join(dir, `lib${name}.dylib`);
-              if (FileSystem.exists(dy)) {
-                !foundDylib = Some(dy);
-                break void
-              }
-            };
-            ar = Path.join(dir, `lib${name}.a`);
-            if (FileSystem.exists(ar)) {
-              !foundArchive = Some(ar);
-              break void
-            }
-          };
-          (foundTbd, foundDylib, foundArchive) match {
-          | (Some(tbd), _, _) -> loadTbdFile(tbd)
-          | (_, Some(dy), _) ->
-            throw FallbackRequestedError(
-              `Mach-O -l${name} resolved to '${dy}' without .tbd symbol table`,
-            )
-          | (_, _, Some(ar)) ->
-            archives.push((ar, isWhole));
-            inputOrder.push(ar)
-          | _ ->
-            if (name == "System" || name == "c" || name == "m") {
-              void
-            } else if (name == "c++") {
-              throw FallbackRequestedError(
-                "Mach-O -lc++ without libc++.tbd requires ld64.lld",
-              )
-            } else {
-              linkError(`cannot find -l${name} in Mach-O search paths`)
-            }
-          }
-        }
-      };
-      if (tbdSymDylibs.isEmpty() && !opts.allowUndefined) {
-        throw FallbackRequestedError(
-          "Mach-O link has no .tbd symbol metadata; delegating to ld64.lld",
-        )
-      };
-      (readN, totalN) = syncMachOInputs(
-        ctx,
-        linker,
-        meta,
-        objPaths.toArray(),
-        archives.toArray(),
-      );
-      linker.linkToFile(
-        ctx,
-        opts.outPath,
-        MachOLinkConfig{
-          entry => opts.entry.default("_main"),
-          gcSections => opts.gcSections,
-          dylib => opts.dylib,
-          installName => opts.installName,
-          allowUndefined => opts.allowUndefined,
-          slotSlack => opts.slotSlack,
-          neededDylibs => neededDylibs.toArray(),
-          tbdSymbolDylibs => tbdSymDylibs.toArray(),
-          identifier => Path.basename(opts.outPath),
-          inputOrder => inputOrder.toArray(),
-        },
-      );
-      if (opts.verbose) {
-        inc = linker.lastLinkWasIncremental(ctx);
-        print_error(
-          `filin: linked ${
-            opts.outPath
-          } (format=macho, incremental=${inc}, read=${readN}/${totalN})\n`,
-        )
-      }
-    | FormatElf() ->
-      fullSearchDirs = opts.searchDirs.concat(
-        defaultElfSearchDirs(targetMach, opts.sysroot),
-      );
-      resolved = mutable Vector<ResolvedInput>[];
-      asNeededLibs = mutable Vector<String>[];
-      visited = mutable UnorderedSet<String>[];
-      for (inp in opts.inputs) {
-        inp match {
-        | CliFile(path, isWhole) ->
-          resolveElfInputPath(
-            path,
-            isWhole,
-            fullSearchDirs,
-            visited,
-            resolved,
-            targetMach,
-            opts.sysroot,
-            Some(asNeededLibs),
-          )
-        | CliLib(name, isStatic, isWhole) ->
-          resolveElfLibrary(
-            name,
-            fullSearchDirs,
-            isStatic,
-            isWhole,
-            visited,
-            resolved,
-            targetMach,
-            opts.sysroot,
-            Some(asNeededLibs),
-          )
-        }
-      };
-      linker = ElfLinker::openOrCreate(ctx);
-      (baseNeededLibs, inputOrder, readN, totalN) = syncElfInputs(
-        ctx,
-        linker,
-        meta,
-        resolved.toArray(),
-      );
-      neededVec = mutable Vector<String>[];
-      for (lib in baseNeededLibs) {
-        if (!neededVec.contains(lib)) neededVec.push(lib)
-      };
-      for (lib in asNeededLibs) {
-        if (!neededVec.contains(lib)) neededVec.push(lib)
-      };
-      neededLibs = neededVec.toArray();
-      runpathOpt = if (opts.rpaths.isEmpty()) {
-        None()
-      } else {
-        Some(opts.rpaths.join(":"))
-      };
-      linker.linkToFile(
-        ctx,
-        opts.outPath,
-        ElfLinkConfig{
-          entry => opts.entry.default("_start"),
-          gcSections => opts.gcSections,
-          pie => opts.pie,
-          shared => opts.shared,
-          soname => opts.soname,
-          slotSlack => opts.slotSlack,
-          neededLibs,
-          interpreter => opts.interpreter,
-          runpath => runpathOpt,
-          inputOrder,
-        },
-      );
-      if (opts.verbose) {
-        inc = linker.lastLinkWasIncremental(ctx);
-        print_error(
-          `filin: linked ${
-            opts.outPath
-          } (format=elf64, incremental=${inc}, read=${readN}/${totalN})\n`,
-        )
-      }
-    | FormatWasm() ->
-      linker = WasmLinker::openOrCreate(ctx);
-      wasmDirs = opts.searchDirs;
-      objPaths = mutable Vector<String>[];
-      archives = mutable Vector<(String, Bool)>[];
-      inputOrder = mutable Vector<String>[];
-      for (inp in opts.inputs) {
-        inp match {
-        | CliFile(path, isWhole) ->
-          if (isArchiveFileByMagic(path)) {
-            archives.push((path, isWhole));
-            inputOrder.push(path)
-          } else {
-            objPaths.push(path);
-            inputOrder.push(path)
-          }
-        | CliLib(name, _, isWhole) ->
-          found: ?String = None();
-          for (dir in wasmDirs) {
-            cand = Path.join(dir, `lib${name}.a`);
-            if (FileSystem.exists(cand)) {
-              !found = Some(cand);
-              break void
-            }
-          };
-          found match {
-          | Some(p) ->
-            archives.push((p, isWhole));
-            inputOrder.push(p)
-          | None() -> linkError(`cannot find -l${name} in Wasm -L search paths`)
-          }
-        }
-      };
-      (readN, totalN) = syncWasmInputs(
-        ctx,
-        linker,
-        meta,
-        objPaths.toArray(),
-        archives.toArray(),
-      );
-      // Under WASI (`!opts.noEntry && opts.entry.isNone()`), preserve `_start`
-      // as default entry when defined in any loaded object so `--gc-sections`
-      // does not collect `_start`!
-      effectiveEntry = if (opts.entry.isSome() || opts.noEntry) {
-        opts.entry
-      } else {
-        hasStart = false;
-        ctx.update();
-        for ((_, parsedIter) in linker.parsed.items(ctx)) {
-          for (pf in parsedIter) {
-            for (sym in pf.obj.symbols) {
-              if (
-                !sym.isUndefined() &&
-                !sym.isLocal() &&
-                sym.name == "_start"
-              ) {
-                !hasStart = true
-              }
-            }
-          }
-        };
-        if (hasStart) Some("_start") else None()
-      };
-      // Do not force `exportAll` when `--entry` (or default `_start`) or
-      // explicit `--gc-sections` was requested.
-      effectiveExportAll =
-        opts.exportAll ||
-        (!opts.exportDynamic &&
-          opts.exports.isEmpty() &&
-          effectiveEntry.isNone() &&
-          !opts.gcSectionsExplicit);
-      linker.linkToFile(
-        ctx,
-        opts.outPath,
-        LinkConfig{
-          exportAll => effectiveExportAll,
-          exportDynamic => opts.exportDynamic,
-          exports => opts.exports,
-          entry => effectiveEntry,
-          allowUndefined => opts.allowUndefined,
-          gcSections => opts.gcSections,
-          initialMemoryPages => opts.initialMemoryPages,
-          maxMemoryPages => opts.maxMemoryPages,
-          stackSize => opts.stackSize,
-          slotSlack => opts.slotSlack,
-          inputOrder => inputOrder.toArray(),
-        },
-      );
-      if (opts.verbose) {
-        inc = linker.lastLinkWasIncremental(ctx);
-        print_error(
-          `filin: linked ${
-            opts.outPath
-          } (format=wasm32, incremental=${inc}, read=${readN}/${totalN})\n`,
-        )
-      }
-    }
-  };
-
-  invalidateDiskSync = (ctx: mutable SKStore.Context) ~> {
-    fmt match {
-    | FormatMachO() -> MachOLinker::openOrCreate(ctx).clearDiskSync(ctx)
-    | FormatElf() -> ElfLinker::openOrCreate(ctx).clearDiskSync(ctx)
-    | FormatWasm() -> WasmLinker::openOrCreate(ctx).clearDiskSync(ctx)
-    }
-  };
+  opts = buildCliOptions(p, effectiveSlotSlack);
+  targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
 
   runLinkSafe = (ctx: mutable SKStore.Context) ~> {
     try {
-      runLink(ctx)
+      _ = executeFilinLink(ctx, fmt, opts, targetMach)
     } catch {
     | exn @ FallbackRequestedError _ -> throw exn
     | exn @ LinkError _ -> throw exn
@@ -1972,7 +2610,7 @@ fun main(): void {
     }
   };
 
-  if (stateActive || SKStore.gHasContext()) {
+  if (p.stateActive || SKStore.gHasContext()) {
     try {
       SKStore.runLocked(SKStore.Context::create{}, ctx ~> {
         ctx.removeGlobal("FILIN_PENDING_FALLBACK");
@@ -1983,11 +2621,11 @@ fun main(): void {
         } catch {
         | FallbackRequestedError(reason) ->
           ctx.replaceFromSaved(savedCtx);
-          invalidateDiskSync(ctx);
+          invalidateFilinDiskSync(ctx, fmt);
           ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(reason))
         | LinkError(msg) ->
           ctx.replaceFromSaved(savedCtx);
-          invalidateDiskSync(ctx);
+          invalidateFilinDiskSync(ctx, fmt);
           if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) {
             ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(msg))
           } else {
@@ -2019,10 +2657,7 @@ fun main(): void {
       execFallbackLinker(fmt, rawArgs, reason, opts.verbose, selfBin)
     )
   } else {
-    // Non-cached (`--no-cache` / `FILIN_NO_CACHE=1`): serialize against any
-    // concurrent cached invocation on the same output and invalidate any stale
-    // `<out>.filin.db` before writing `outPath` (P9).
-    lockFdOpt = if (canUsePersistentDbForOutPath(outPath)) {
+    lockFdOpt = if (canUsePersistentDbForOutPath(p.outPath)) {
       fdOpt = acquireDbLock(`${dbPathForLock}.filin.lock`);
       removeDbFiles(dbPathForLock);
       fdOpt

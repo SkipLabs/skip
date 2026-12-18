@@ -14,6 +14,48 @@ fun linkError<T>(msg: String): T {
   throw LinkError(msg)
 }
 
+base class FilinGraphStatus extends SKStore.File {
+  children =
+  | FilinGraphIdle()
+  | FilinGraphOk()
+  | FilinGraphFallback(reason: String)
+  | FilinGraphFailed(message: String)
+
+  static fun castFile(f: SKStore.File): FilinGraphStatus {
+    f match {
+    | x @ FilinGraphStatus _ -> x
+    | _ -> invariant_violation("Expected FilinGraphStatus")
+    }
+  }
+}
+
+fun filinStatusFromExn(exn: Exception): FilinGraphStatus {
+  exn match {
+  | FallbackRequestedError(reason) -> FilinGraphFallback(reason)
+  | LinkError(msg) -> FilinGraphFailed(msg)
+  | err @ IO.Error _ -> FilinGraphFallback(`I/O error: ${err.getMessage()}`)
+  | other -> throw other
+  }
+}
+
+fun throwIfFilinError(st: FilinGraphStatus): void {
+  st match {
+  | FilinGraphFallback(reason) -> throw FallbackRequestedError(reason)
+  | FilinGraphFailed(msg) -> linkError(msg)
+  | FilinGraphIdle()
+  | FilinGraphOk() ->
+    void
+  }
+}
+
+fun readObjectBytesReactive(path: String): ObjectBytesFile {
+  try {
+    ObjectBytesFile(readFileBytes(path))
+  } catch {
+  | exn -> ObjectBytesFile(Array[], Some(filinStatusFromExn(exn)))
+  }
+}
+
 mutable class BinReader(
   bytes: Array<UInt8>,
   mutable pos: Int = 0,
@@ -329,6 +371,9 @@ fun freshStat(path: String): ?FileStat {
 @debug
 @no_inline
 fun readFileBytes(path: String): Array<UInt8> {
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
+    linkError(`cannot open input file '${path}': no such file`)
+  };
   file = IO.File::open(path, IO.OpenOptions{read => true});
   vec = mutable Vector<UInt8>[];
   file.read_to_end(vec) match {

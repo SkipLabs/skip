@@ -2702,4 +2702,255 @@ fun hashLinkArchiveInputs(
   )
 }
 
+fun collectStaticLibsAndLinkArgs(
+  config: Config.Config,
+): (Array<String>, Array<String>) {
+  staticLibs = config.static_libraries.concat(
+    config.dependencies
+      .values()
+      .filter(d -> d.i1.has_object_code)
+      .map(x -> x.i0)
+      .collect(Array),
+  );
+  linkArgs = config.dependencies
+    .values()
+    .collect(Array)
+    .flatMap(x -> x.i1.links)
+    .concat(config.link_args);
+  (staticLibs, linkArgs)
+}
+
+fun buildWasmFilinArgs(
+  config: Config.Config,
+  objects: Array<String>,
+  exports: Array<String>,
+  staticLibs: Array<String>,
+  linkArgs: Array<String>,
+): Array<String> {
+  exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
+  stripArgs = if (ReactiveEmit.emitDebugInfo(config)) {
+    Array<String>[]
+  } else {
+    Array["-S"]
+  };
+  Array[
+    "--initial-memory=1073741824",
+    "-o",
+    config.output,
+    "--no-entry",
+    "-allow-undefined",
+    "--export-if-defined=SKIP_gc_get_frame",
+    "--export-if-defined=SKIP_gc_restore_frame",
+    "--export-if-defined=SKIP_gc_pin",
+    "--export-if-defined=SKIP_gc_clear_pins",
+  ].concat(kWasmLinkEHArgs)
+    .concat(stripArgs)
+    .concat(exportArgs)
+    .concat(objects)
+    .concat(linkArgs)
+    .concat(staticLibs)
+}
+
+// Parses a quoted command line emitted by `clang++ -###` (tokens enclosed in
+// `"..."` with `\"` / `\\` escapes).
+private fun parseClangQuotedTokens(line: String): Array<String> {
+  out = mutable Vector<String>[];
+  chars = line.chars().toArray();
+  n = chars.size();
+  i = 0;
+  while (i < n) {
+    while (i < n && (chars[i] == ' ' || chars[i] == '\t')) !i = i + 1;
+    if (i >= n) break void;
+    if (chars[i] == '"') {
+      !i = i + 1;
+      buf = mutable Vector<Char>[];
+      while (i < n && chars[i] != '"') {
+        if (chars[i] == '\\' && i + 1 < n) {
+          !i = i + 1;
+          buf.push(chars[i])
+        } else {
+          buf.push(chars[i])
+        };
+        !i = i + 1
+      };
+      if (i < n && chars[i] == '"') !i = i + 1;
+      out.push(String::fromChars(buf.toArray()))
+    } else {
+      buf = mutable Vector<Char>[];
+      while (i < n && chars[i] != ' ' && chars[i] != '\t') {
+        buf.push(chars[i]);
+        !i = i + 1
+      };
+      out.push(String::fromChars(buf.toArray()))
+    }
+  };
+  out.toArray()
+}
+
+// Runs `clang++ -###` once to discover the exact system CRT objects, `-L`
+// library search paths, `-dynamic-linker`, translated `linkArgs`, and trailing
+// `-lstdc++/-lc` flags around `[objects, linkArgs, staticLibs]`, returning
+// `(prefixArgs, middleArgs, suffixArgs)` (with `-o <out>` stripped so callers
+// assemble `["-o", output] + prefix + objects + middle + staticLibs + suffix`
+// in the exact same order as `ReactiveLink.link`).
+private fun isOutputOverrideToken(tok: String): Bool {
+  tok == "-o" ||
+    (tok.startsWith("-o") &&
+      tok.length() > 2 &&
+      !tok.startsWith("-order") &&
+      !tok.startsWith("-object") &&
+      !tok.startsWith("-oso_") &&
+      !tok.startsWith("-objc_")) ||
+    tok == "--output" ||
+    tok.startsWith("--output=")
+}
+
+private fun isWlOutputOverride(arg: String): Bool {
+  if (!arg.startsWith("-Wl,")) return false;
+  for (tok in arg.stripPrefix("-Wl,").split(",")) {
+    if (isOutputOverrideToken(tok)) return true
+  };
+  false
+}
+
+fun probeNativeLinkerArgs(
+  config: Config.Config,
+  linkArgs: Array<String>,
+): ?(Array<String>, Array<String>, Array<String>) {
+  // Respect explicit non-lld user linker overrides (`-fuse-ld=...`, `--ld-path`),
+  // response files (`@file.rsp`), and decline Filin when user `linkArgs`
+  // override `-o` / `--output`.
+  li = 0;
+  while (li < linkArgs.size()) {
+    la = linkArgs[li];
+    if (
+      la.startsWith("@") ||
+      (la.startsWith("-fuse-ld=") && la != "-fuse-ld=lld") ||
+      la == "--ld-path" ||
+      la.startsWith("--ld-path=") ||
+      isOutputOverrideToken(la) ||
+      isWlOutputOverride(la)
+    ) {
+      return None()
+    };
+    if (la == "-Xlinker" && li + 1 < linkArgs.size()) {
+      next = linkArgs[li + 1];
+      if (next == "-o" || next == "--output" || next.startsWith("--output=")) {
+        return None()
+      };
+      !li = li + 2;
+      continue
+    };
+    !li = li + 1
+  };
+  tmpBase = Environ.varOpt("TMPDIR") match {
+  | Some(d) if (!d.isEmpty()) -> d
+  | _ -> "/tmp"
+  };
+  placeholderObj = Path.join(tmpBase, `skc-probe-${Ksuid::create()}.o`);
+  wroteOk = try {
+    FileSystem.writeTextFile(placeholderObj, "");
+    true
+  } catch {
+  | _ -> false
+  };
+  if (!wroteOk) return None();
+  isApple = config.target.contains("apple");
+  modeArgs = if (config.emit == "cdylib") {
+    Array["-fPIC", "-shared"]
+  } else if (isApple) {
+    Array<String>[]
+  } else {
+    Array["-no-pie"]
+  };
+  buildIdArgs = if (isApple) {
+    Array<String>[]
+  } else {
+    Array["-Wl,--build-id"]
+  };
+  foldArgs = if (config.optLevel > 0) {
+    if (isApple) kMachOFoldArgs else kFoldArgs
+  } else {
+    Array<String>[]
+  };
+  probeArgs = Array[
+    "clang++",
+    "-###",
+    `-O${linkOptLevel(config)}`,
+    `--target=${config.target}`,
+    "-fuse-ld=lld",
+    "-o",
+    config.output,
+  ].concat(config.clangCpuArgs())
+    .concat(modeArgs)
+    .concat(buildIdArgs)
+    .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
+    .concat(foldArgs)
+    .concat(Array[placeholderObj])
+    .concat(linkArgs)
+    .concat(Array[placeholderObj]);
+  subRes = System.subprocess(probeArgs);
+  _ = System.subprocess(Array["rm", "-f", "--", placeholderObj]);
+  p = subRes match {
+  | Success(proc) -> proc
+  | Failure(_) -> return None()
+  };
+  if (!p.success()) return None();
+  for (line in p.stderr.split("\n")) {
+    if (!line.contains(placeholderObj)) continue;
+    tokens = parseClangQuotedTokens(line);
+    if (tokens.size() < 3) continue;
+    linkerBase = Path.basename(tokens[0]).stripSuffix(".exe");
+    if (
+      linkerBase != "ld.lld" &&
+      linkerBase != "ld64.lld" &&
+      linkerBase != "ld" &&
+      linkerBase != "lld" &&
+      !linkerBase.endsWith("-ld.lld") &&
+      !linkerBase.endsWith("-ld64.lld")
+    ) {
+      continue
+    };
+    // Skip argv[0] (the linker binary path) and split at the two occurrences
+    // of `placeholderObj` (objects slot, then staticLibs slot).
+    prefix = mutable Vector<String>[];
+    middle = mutable Vector<String>[];
+    suffix = mutable Vector<String>[];
+    placeholdersSeen = 0;
+    idx = 1;
+    while (idx < tokens.size()) {
+      tok = tokens[idx];
+      if (
+        tok == "-o" &&
+        idx + 1 < tokens.size() &&
+        tokens[idx + 1] == config.output
+      ) {
+        !idx = idx + 2;
+        continue
+      };
+      if (tok == placeholderObj && placeholdersSeen < 2) {
+        !placeholdersSeen = placeholdersSeen + 1;
+        !idx = idx + 1;
+        continue
+      };
+      if (placeholdersSeen == 0) {
+        prefix.push(tok)
+      } else if (placeholdersSeen == 1) {
+        middle.push(tok)
+      } else {
+        suffix.push(tok)
+      };
+      !idx = idx + 1
+    };
+    if (placeholdersSeen == 2) {
+      return Some((prefix.toArray(), middle.toArray(), suffix.toArray()))
+    }
+  };
+  None()
+}
+
+fun supportsFilinFastPath(config: Config.Config): Bool {
+  !config.no_link && config.emit != "llvm-ir" && !useThinLTO(config)
+}
+
 module end;
