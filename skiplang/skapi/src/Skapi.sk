@@ -608,6 +608,19 @@ class JobRecord(
     };
     JSON.Object(fields.chill())
   }
+
+  // HTTP-safe JSON representation: sanitizes 5xx/out-of-range JobFailed errors
+  // through `ServiceError.sanitizedForHttp()` so internal details never leak.
+  fun toHttpJson(): JSON.Object {
+    this.status match {
+    | JobFailed(status, code, msg) ->
+      safe = ServiceError(status, code, msg).sanitizedForHttp();
+      (this with {
+        status => JobFailed(safe.status, safe.code, safe.message),
+      }).toJson()
+    | _ -> this.toJson()
+    }
+  }
 }
 
 class RequestLimits{
@@ -3146,9 +3159,20 @@ mutable class ServiceRuntime<Handles: frozen>(
   }
 
   // Update an async job's reactive state (e.g. from a background worker).
-  // Terminal states (`JobDone`, `JobFailed`) are immutable.
+  // Terminal states (`JobDone`, `JobFailed`) are immutable. Rejects non-finite
+  // JSON floats (`NaN`, `Infinity`) so persisted job results remain valid JSON,
+  // and notifies active reactive streams when a transition commits.
   mutable fun completeJob(jobId: String, result: JSON.Value): Bool {
-    this.store.transaction((tx, rh) ~> {
+    validateFiniteJson(result) match {
+    | Failure(err) -> throw err
+    | Success _ -> void
+    };
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
       sid = SKStore.SID(jobId);
       tx.maybeGet(rh.jobs, sid) match {
       | None() -> false
@@ -3163,11 +3187,20 @@ mutable class ServiceRuntime<Handles: frozen>(
           false
         }
       }
-    })
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
   }
 
   mutable fun failJob(jobId: String, err: ServiceError): Bool {
-    this.store.transaction((tx, rh) ~> {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
       sid = SKStore.SID(jobId);
       tx.maybeGet(rh.jobs, sid) match {
       | None() -> false
@@ -3186,7 +3219,11 @@ mutable class ServiceRuntime<Handles: frozen>(
           false
         }
       }
-    })
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
   }
 
   readonly fun getJob(jobId: String): ?JobRecord {
@@ -3557,7 +3594,8 @@ mutable class ServiceRuntime<Handles: frozen>(
             static::errorHttpResponse(
               ServiceError::forbidden("Cannot inspect another user's job"),
             )
-          | _ -> HttpResponse(200, "application/json", rec.toJson().encode())
+          | _ ->
+            HttpResponse(200, "application/json", rec.toHttpJson().encode())
           }
         }
       }

@@ -3258,4 +3258,102 @@ fun testWave8ValidationStatusBoundsAndContentType(): void {
   }
 }
 
+@test
+fun testWave8AsyncJobSanitizationAndValidation(): void {
+  jobsDir = SKStore.DirName::create("/skapi/jobs/");
+  b = Skapi.ServiceBuilder::create("job-sec", "1.0.0", "job sec", _ ~> 0);
+  _ = b
+    .asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+      Success(Skapi.OpResponse::accepted(jobId))
+    )
+    .reactiveStream(
+      "watchJobs",
+      "Watch job updates",
+      Array[],
+      (_, _) ~> Array[jobsDir],
+      (_, _, _) ~> Success(Array[]),
+      (_, _, _, tick) ~> Success(Array[JSON.IntNumber(tick.value)]),
+    );
+
+  rt = b.build().open{};
+  try {
+    // Subscribe to reactive stream watching /skapi/jobs/.
+    streamChunks = mutable Vector<String>[];
+    sub = rt
+      .subscribeStream("watchJobs", Skapi.Params::empty(), c -> {
+        streamChunks.push(c);
+        Skapi.StreamContinue()
+      })
+      .fromSuccess();
+
+    // 1. Create job A and fail it with internal 500 error containing secret.
+    jA = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    beforeFail = streamChunks.size();
+    T.expectTrue(
+      rt.failJob(
+        jA,
+        Skapi.ServiceError::internal("internal-diagnostic-stack-trace"),
+      ),
+    );
+    T.expectTrue(streamChunks.size() > beforeFail);
+    httpA = rt.dispatchHttp("GET", `/jobs/${jA}`);
+    T.expectEq(httpA.status, 200);
+    errA = JSON.decode(httpA.body).expectObject()["error"].expectObject();
+    T.expectEq(errA["status"].expectInt(), 500);
+    T.expectEq(errA["message"].expectString(), "Internal server error");
+    T.expectFalse(httpA.body.contains("internal-diagnostic-stack-trace"));
+
+    // 2. Create job B and fail it with invalid out-of-range status (999):
+    //    GET /jobs/<id> must clamp to 500 and hide internal detail.
+    jB = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    T.expectTrue(rt.failJob(jB, Skapi.ServiceError(999, "weird", "leak-b")));
+    httpB = rt.dispatchHttp("GET", `/jobs/${jB}`);
+    errB = JSON.decode(httpB.body).expectObject()["error"].expectObject();
+    T.expectEq(errB["status"].expectInt(), 500);
+    T.expectFalse(httpB.body.contains("leak-b"));
+
+    // 3. Create job C: completeJob with NaN must throw ServiceError and leave
+    //    job pending; valid JSON succeeds and notifies stream.
+    jC = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    nanRejected = try {
+      _ = rt.completeJob(jC, JSON.FloatNumber(Float::nan));
+      false
+    } catch {
+    | Skapi.ServiceError _ -> true
+    | _ -> false
+    };
+    T.expectTrue(nanRejected);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "pending",
+    );
+    beforeComplete = streamChunks.size();
+    T.expectTrue(rt.completeJob(jC, JSON.Object(Map["ok" => JSON.Bool(true)])));
+    T.expectTrue(streamChunks.size() > beforeComplete);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "done",
+    );
+    sub.cancel()
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
