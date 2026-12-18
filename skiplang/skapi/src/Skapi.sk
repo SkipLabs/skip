@@ -2843,7 +2843,10 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     | None() -> void
     };
-    normHeaders = static::normalizeHeaders(headers);
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) -> return Failure(static::errorHttpResponse(err))
+    | Success(h) -> h
+    };
 
     allowedMethods = mutable Vector<String>[];
     allowedSeen = mutable UnorderedSet<String>[];
@@ -3238,12 +3241,36 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   private static fun normalizeHeaders(
     headers: Map<String, String>,
-  ): Map<String, String> {
+  ): Result<Map<String, String>, ServiceError> {
     out = mutable Map<String, String>[];
     for (k => v in headers) {
-      out.set(k.lowercase(), v)
+      lower = k.lowercase();
+      if (
+        out.containsKey(lower) &&
+        (lower == "authorization" ||
+          lower == "content-type" ||
+          lower == "last-event-id" ||
+          lower == "cookie")
+      ) {
+        return Failure(
+          ServiceError::badRequest(`Duplicate HTTP header '${lower}'`),
+        )
+      };
+      out.set(lower, v)
     };
-    out.chill()
+    Success(out.chill())
+  }
+
+  private static fun invokeAuthProvider(
+    provider: AuthProvider,
+    normHeaders: Map<String, String>,
+  ): Result<Principal, ServiceError> {
+    try {
+      provider(normHeaders)
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    }
   }
 
   private static fun matchPathTemplate(
@@ -3304,7 +3331,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         ),
       )
     | Some(provider) ->
-      provider(normHeaders) match {
+      static::invokeAuthProvider(provider, normHeaders) match {
       | Failure(err) ->
         if (!needsAuth) return Success(None());
         hdrs = if (err.status == 401) {
@@ -3397,7 +3424,10 @@ mutable class ServiceRuntime<Handles: frozen>(
     | None() -> void
     };
 
-    normHeaders = static::normalizeHeaders(headers);
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) -> return static::errorHttpResponse(err)
+    | Success(h) -> h
+    };
     effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
     headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
       t = v.trim();
@@ -3455,7 +3485,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         callerOpt: ?Principal = this.service.authProvider match {
         | None() -> None()
         | Some(provider) ->
-          provider(normHeaders) match {
+          static::invokeAuthProvider(provider, normHeaders) match {
           | Failure(err) ->
             hdrs = if (err.status == 401) {
               Map["WWW-Authenticate" => "Bearer"]

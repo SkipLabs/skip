@@ -3052,4 +3052,108 @@ fun testWave8DispatchHttpStreamAuthRoutingAndCursor(): void {
   }
 }
 
+@test
+fun testWave8AuthProviderExceptionsAndDuplicateHeaders(): void {
+  b = Skapi.ServiceBuilder::create("auth-err", "1.0.0", "auth err", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer crash") ->
+        invariant_violation("secret-jwt-key:/etc/keys/jwt.pem")
+      | Some("Bearer throw-403") ->
+        throw Skapi.ServiceError::forbidden("Token revoked")
+      | Some("Bearer ok") -> Success(Skapi.Principal("alice"))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .query("secret", "Protected query", Array[], (_, _, _) ~>
+      Success(JSON.String("ok"))
+    ){requireAuth => true}
+    .stream("events", "Protected stream", Array[], (_, _, _) ~>
+      Success(Array[JSON.String("ev")])
+    ){requireAuth => true};
+
+  rt = b.build().open{};
+  try {
+    // 1. Unexpected exception thrown by AuthProvider must return sanitized 500
+    //    (never crash HTTP dispatch or leak internal secret).
+    r500 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(r500.status, 500);
+    T.expectFalse(r500.body.contains("secret-jwt-key"));
+
+    // 2. Same on GET /jobs/<id>.
+    j500 = rt.dispatchHttp(
+      "GET",
+      "/jobs/any-id",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(j500.status, 500);
+    T.expectFalse(j500.body.contains("secret-jwt-key"));
+
+    // 3. Thrown ServiceError from AuthProvider preserves its status/message.
+    r403 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer throw-403"],
+    );
+    T.expectEq(r403.status, 403);
+    T.expectTrue(r403.body.contains("Token revoked"));
+
+    // 4. Duplicate case-insensitive security/framing headers rejected with 400
+    //    on both dispatchHttp and dispatchHttpStream.
+    rDupAuth = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer ok", "authorization" => "Bearer evil"],
+    );
+    T.expectEq(rDupAuth.status, 400);
+
+    rDupCt = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map[
+        "Authorization" => "Bearer ok",
+        "Content-Type" => "application/json",
+        "content-type" => "text/plain",
+      ],
+    );
+    T.expectEq(rDupCt.status, 400);
+
+    sDup = rt.dispatchHttpStream("GET", "/stream/events", _ ->
+      Skapi.StreamContinue()
+    ){
+      headers => Map[
+        "Authorization" => "Bearer ok",
+        "Last-Event-ID" => "1",
+        "last-event-id" => "2",
+      ],
+    };
+    sDup match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ -> T.fail("Expected 400 on duplicate Last-Event-ID header")
+    }
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
