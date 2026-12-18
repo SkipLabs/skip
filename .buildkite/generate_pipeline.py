@@ -462,7 +462,7 @@ PACKAGE_MODES: dict[str, dict[str, Any]] = {
 PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
     "skiplang/skargo": {
         "size": "xlarge",
-        "env": {"SKIP_CAPACITY": "12G"},
+        "env": {"SKIP_CAPACITY": "12G", "SKC_COMPILE_WORKERS": "16"},
         "shards": 2,
         "test_jobs": 16,
         "candidate_compiler": True,

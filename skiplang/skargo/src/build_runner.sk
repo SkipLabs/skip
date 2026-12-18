@@ -891,8 +891,9 @@ mutable class BuildRunner(
     }
   }
 
-  // Compile independent units concurrently. `plan` is a topological order, so
-  // the first unspawned unit whose dependencies are complete unlocks the rest.
+  // Compile independent units concurrently. `plan` is a topological order;
+  // scan all pending units each iteration so ready independent units spawn
+  // immediately instead of blocking behind an unready earlier unit.
   private mutable fun compile_parallel(
     plan: Array<Unit>,
     check: Bool,
@@ -930,62 +931,92 @@ mutable class BuildRunner(
       }
     };
 
-    next = 0;
+    spawned = Array::mfill(dirty.size(), false);
+    pending = dirty.size();
     in_flight: mutable Vector<mutable InFlightUnit> = mutable Vector[];
-    while (next < dirty.size() || !in_flight.isEmpty()) {
-      // Spawn while a slot is free and the next unit's dependencies are
-      // complete. Heavy units (see `unit_is_heavy`) never share a slot.
-      while (next < dirty.size() && in_flight.size() < jobs) {
-        unit = dirty[next];
-        if (!this.deps_completed(unit, completed)) break void;
+    while (pending > 0 || !in_flight.isEmpty()) {
+      // Heavy units never overlap another unit's `skc` compile phase,
+      // which is where peak RSS occurs. Once a unit enters its external
+      // link step (`inf.linking`), its `skc` process has exited and the
+      // linker uses much less memory, so other units can start compiling
+      // concurrently.
+      compiling_in_flight = false;
+      heavy_compiling_in_flight = false;
+      for (inf in in_flight) {
+        if (!inf.linking) {
+          !compiling_in_flight = true;
+          if (this.unit_is_heavy(inf.unit)) {
+            !heavy_compiling_in_flight = true
+          }
+        }
+      };
+
+      // Scan pending units in topological order so any ready independent unit
+      // can fill a free slot instead of waiting on a blocked head-of-line
+      // unit. Heavy units (see `unit_is_heavy`) never share a compile slot.
+      idx = 0;
+      while (idx < dirty.size()) {
+        if (spawned[idx]) {
+          !idx = idx + 1;
+          continue
+        };
+        unit = dirty[idx];
+        if (!this.deps_completed(unit, completed)) {
+          !idx = idx + 1;
+          continue
+        };
         if (unit.target.kind is HardlinkTarget _) {
           // Hardlinks have no graph deps; the plan orders them after their
-          // source binary (e.g. __merged), so wait for all earlier units.
+          // source binary (e.g. __merged), so wait for all earlier
+          // non-hardlink units from the original plan.
           earlier_done = true;
           k = 0;
-          while (k < next) {
-            if (!completed.containsKey(dirty[k])) !earlier_done = false;
+          while (k < idx) {
+            if (
+              !(dirty[k].target.kind is HardlinkTarget _) &&
+              !completed.containsKey(dirty[k])
+            ) {
+              !earlier_done = false;
+              break void
+            };
             !k = k + 1
           };
-          if (!earlier_done) break void;
-          if (!check) {
-            this.prepare_unit(unit);
-            this.link_targets(unit);
-            this.record_fingerprint_usage(unit)
+          if (earlier_done) {
+            if (!check) {
+              this.prepare_unit(unit);
+              this.link_targets(unit);
+              this.record_fingerprint_usage(unit)
+            };
+            completed.set(unit, true);
+            spawned.set(idx, true);
+            !pending = pending - 1
           };
-          completed.set(unit, true);
-          !next = next + 1
-        } else {
-          // Heavy units never overlap another unit's `skc` compile phase,
-          // which is where peak RSS occurs. Once a unit enters its external
-          // link step (`inf.linking`), its `skc` process has exited and the
-          // linker uses much less memory, so other units can start compiling
-          // concurrently.
-          compiling_in_flight = false;
-          heavy_compiling_in_flight = false;
-          for (inf in in_flight) {
-            if (!inf.linking) {
-              !compiling_in_flight = true;
-              if (this.unit_is_heavy(inf.unit)) {
-                !heavy_compiling_in_flight = true
-              }
-            }
-          };
-          if (
-            heavy_compiling_in_flight ||
-            (this.unit_is_heavy(unit) && compiling_in_flight)
-          ) {
-            break void
-          };
-          if (this.unit_is_heavy(unit)) {
-            this.bctx.gctx.console.status_verbose(
-              "Heavy",
-              `${unit.pkg.name()} [${unit.target.name}] builds alone`,
-            )
-          };
-          this.spawn_unit(unit, check, in_flight);
-          !next = next + 1
-        }
+          !idx = idx + 1;
+          continue
+        };
+        if (in_flight.size() >= jobs || heavy_compiling_in_flight) {
+          !idx = idx + 1;
+          continue
+        };
+        is_heavy = this.unit_is_heavy(unit);
+        if (is_heavy && compiling_in_flight) {
+          !idx = idx + 1;
+          continue
+        };
+        if (is_heavy) {
+          this.bctx.gctx.console.status_verbose(
+            "Heavy",
+            `${unit.pkg.name()} [${unit.target.name}] builds alone`,
+          )
+        };
+        this.spawn_unit(unit, check, in_flight);
+        spawned.set(idx, true);
+        !pending = pending - 1;
+        !compiling_in_flight = true;
+        if (is_heavy) {
+          !heavy_compiling_in_flight = true
+        };
+        !idx = idx + 1
       };
 
       progressed = false;

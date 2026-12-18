@@ -44,7 +44,11 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   check = () -> {
     System.popen{
       args => Array[skargo, "check", "-v"],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(root),
     }.fromSuccess()
   };

@@ -21,7 +21,11 @@ untracked fun build(
   extra: Array<String> = Array[],
   extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  env = mutable Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"];
+  env = mutable Map[
+    "SKARGO_BIN" => "skargo",
+    "SKARGO_DECLARATIVE" => "0",
+    "SKC_COMPILE_WORKERS" => "2",
+  ];
   for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
@@ -336,7 +340,11 @@ fun test_release_incremental_build(): void {
   );
   release = System.popen{
     args => Array[skargo, "build", "--release", "-v"],
-    env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKARGO_DECLARATIVE" => "0",
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
     cwd => Some(root),
   }.fromSuccess();
   T.expectTrue(release.success(), release.stderr);
@@ -479,7 +487,11 @@ fun test_release_check_cache_shared_with_incremental_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);
@@ -636,7 +648,11 @@ fun test_one_shot_test(): void {
       "--release",
       "--one-shot",
     ],
-    env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKTEST_FILTERS" => "",
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -680,7 +696,7 @@ fun test_one_shot_run(): void {
       "alpha",
       "beta",
     ],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -790,7 +806,11 @@ fun test_release_check_state_survives_one_shot_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);
