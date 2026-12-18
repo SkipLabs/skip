@@ -83,7 +83,7 @@ interface ToWasm {
   SKIP_js_delete_fun: (queryID: int) => void;
 }
 
-class SKDBMemory implements PagedMemory {
+export class SKDBMemory implements PagedMemory {
   private readonly getMemoryBuffer: () => ArrayBuffer;
   private readonly growMemory: (delta: number) => number;
   private readonly reanchorHeapEnd: () => void;
@@ -157,37 +157,46 @@ class SKDBMemory implements PagedMemory {
 
   restore(pages: Page[]) {
     const maxWasmBytes = 65535 * 65536;
+    const normalized: { pageid: number; bytes: Uint8Array }[] = [];
     let neededBytes = 0;
     for (const page of pages) {
+      if (!Number.isInteger(page.pageid)) {
+        throw new Error(`Invalid snapshot pageid: ${String(page.pageid)}`);
+      }
       if (page.pageid < 0) continue;
-      const contentBytes =
-        page.content instanceof ArrayBuffer
-          ? page.content.byteLength
-          : new Uint32Array(page.content as Iterable<number>).byteLength;
-      const pageEnd = page.pageid * this.pageSize + contentBytes;
+      let bytes: Uint8Array;
+      if (page.content instanceof ArrayBuffer) {
+        bytes = new Uint8Array(page.content);
+      } else if (ArrayBuffer.isView(page.content)) {
+        bytes = new Uint8Array(
+          page.content.buffer,
+          page.content.byteOffset,
+          page.content.byteLength,
+        );
+      } else {
+        bytes = new Uint8Array(
+          new Uint32Array(page.content as Iterable<number>).buffer,
+        );
+      }
+      const pageEnd = page.pageid * this.pageSize + bytes.byteLength;
+      if (pageEnd > maxWasmBytes) {
+        throw new Error(
+          `Persisted snapshot (${pageEnd} bytes) exceeds Wasm32 linear memory limit (${maxWasmBytes} bytes)`,
+        );
+      }
       if (pageEnd > neededBytes) {
         neededBytes = pageEnd;
       }
-    }
-    if (neededBytes > maxWasmBytes) {
-      throw new Error(
-        `Persisted snapshot (${neededBytes} bytes) exceeds Wasm32 linear memory limit (${maxWasmBytes} bytes)`,
-      );
+      normalized.push({ pageid: page.pageid, bytes });
     }
     const currentBytes = this.getMemoryBuffer().byteLength;
     if (neededBytes > currentBytes) {
       const deltaPages = Math.ceil((neededBytes - currentBytes) / 65536);
       this.growMemory(deltaPages);
     }
-    const memory32 = new Uint32Array(this.getMemoryBuffer());
-    for (const page of pages) {
-      const pageid = page.pageid;
-      if (pageid < 0) continue;
-      const pageBuffer = new Uint32Array(page.content as Iterable<number>);
-      const start = pageid * (this.pageSize / 4);
-      for (let i = 0; i < pageBuffer.length; i++) {
-        memory32[start + i] = pageBuffer[i]!;
-      }
+    const memory8 = new Uint8Array(this.getMemoryBuffer());
+    for (const { pageid, bytes } of normalized) {
+      memory8.set(bytes, pageid * this.pageSize);
     }
     this.reanchorHeapEnd();
   }
