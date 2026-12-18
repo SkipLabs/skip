@@ -996,6 +996,7 @@ base class EagerDir protected {
   readOnly: Bool = false,
   pure: Bool = false,
   overlayBase: ?EagerDir = None(),
+  protected localMountOverride: Bool = false,
   protected overlayPropagatedTicks: DMap<Key, Bool> = DMap::empty(),
 } extends Dir {
   fun isPure(): Bool {
@@ -1075,6 +1076,39 @@ base class EagerDir protected {
     this.overlayBase.isSome()
   }
 
+  fun isLocalMountOverride(): Bool {
+    this.localMountOverride
+  }
+
+  // True when `this.overlayBase` points to the peer context's base directory
+  // (as opposed to a locally mounted producer overlay's `overlayBase`).
+  fun hasPeerOverlayBase(): Bool {
+    this.overlayBase.isSome() && !this.localMountOverride
+  }
+
+  // Exact key-level diff between two read-only mount views, with an O(1)
+  // structural fast-path when both views borrow identical frozen maps.
+  fun mountedKeysDiff(other: EagerDir): SortedSet<Key> {
+    if (
+      this.totalSize == other.totalSize &&
+      native_eq(this.fixedData, other.fixedData) == 0 &&
+      native_eq(this.data, other.data) == 0 &&
+      native_eq(this.overlayBase, other.overlayBase) == 0
+    ) {
+      return SortedSet[]
+    };
+    candidateKeys = this.getAllKeysWithValues().union(
+      other.getAllKeysWithValues(),
+    );
+    changedKeys = SortedSet<Key>[];
+    for (k in candidateKeys) {
+      if (!equalFileArrays(this.getArrayRaw(k), other.getArrayRaw(k))) {
+        !changedKeys = changedKeys.set(k)
+      }
+    };
+    changedKeys
+  }
+
   // Number of keys locally materialized (overridden or tombstoned) in this
   // overlay directory.
   fun overlayDeltaSize(): Int {
@@ -1146,6 +1180,7 @@ base class EagerDir protected {
       old => SortedMap[],
       reducer => this.reducer.map(r -> r.emptyForOverlay()),
       overlayBase => Some(this),
+      localMountOverride => false,
       overlayPropagatedTicks => DMap::empty(),
       purged => false,
       purgedKeys => SortedSet[],
@@ -1286,16 +1321,21 @@ base class EagerDir protected {
         basePropTick = nextProp.maybeGetTick(k).default(Tick(0));
         !nextProp = nextProp.set(max(tr.current, basePropTick), k, v)
       };
-      flat = flatBase with {
+      flat = this with {
+        fixedData => flatBase.fixedData,
+        fixedOld => if (this.localMountOverride) {
+          this.fixedOld
+        } else {
+          flatBase.fixedOld
+        },
         data => nextData,
-        old => nextOld,
+        old => if (this.localMountOverride) this.old else nextOld,
         totalSize => this.totalSize,
-        feeds => this.feeds,
-        childDirs => this.childDirs,
-        slices => this.slices,
+        reducer => flatBase.reducer,
         tombLimit => nextTombLimit,
         overlayPropagatedTicks => nextProp,
         overlayBase => None(),
+        localMountOverride => false,
       };
       nextReducer = flat.reducer.map(cdata -> {
         mod = cdata.modified;
@@ -1513,6 +1553,7 @@ base class EagerDir protected {
         totalSize => 0,
         reducer => None(),
         overlayBase => None(),
+        localMountOverride => true,
       }
     | Some(src) ->
       invariant(
@@ -1527,6 +1568,7 @@ base class EagerDir protected {
         totalSize => src.totalSize,
         reducer => src.reducer,
         overlayBase => src.overlayBase,
+        localMountOverride => true,
       }
     }
   }

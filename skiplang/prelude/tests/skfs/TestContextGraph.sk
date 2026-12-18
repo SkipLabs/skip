@@ -6636,4 +6636,175 @@ fun testOverlayLazyMountProducerAndConsumer(): void {
   T.expectTrue(consOv2.maybeGetLazyMount(lm.dirName).isNone())
 }
 
+@test
+fun testOverlaySharedStageFeedMountTickSpaceAndWithMountedData(): void {
+  // 1. Producer tick << peerBase tick: advanceBase must detect mounted changes
+  // without comparing borrowed producer ticks against peerBase's tick space.
+  prod = SKStore.Context::mcreate{};
+  pIn = prod.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_p/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  pFeed = SKStore.FeedHandle::create(
+    prod,
+    SKStore.DirName::create("/m13_p/feed/"),
+    pIn,
+  );
+  prod.update();
+
+  peerBase = SKStore.Context::mcreate{};
+  bumpIn = peerBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_b/bump/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(0))],
+  );
+  // Push peerBase's tick well past producer's tick.
+  for (i in Range(1, 20)) {
+    bumpIn.writeArray(peerBase, SKStore.IID(1), Array[SKStore.IntFile(i)]);
+    peerBase.update()
+  };
+  mnt = SKStore.MountHandle::mount(
+    peerBase,
+    SKStore.DirName::create("/m13_b/mnt/"),
+    prod,
+    pFeed,
+  );
+  out = mnt.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    peerBase,
+    SKStore.DirName::create("/m13_b/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+  );
+  peerBase.update();
+  T.expectTrue(
+    prod.getTick().value + 10 < peerBase.getTick().value,
+    "producer tick must be far behind peerBase tick",
+  );
+
+  peerOv = SKStore.Context::createOverlay(peerBase.clone());
+  // Materialize a reader of `out` in peerOv via an overlay-only LazyDir.
+  ovLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    peerOv,
+    SKStore.DirName::create("/m13_ov/lazy/"),
+    (ctx, _d, k) ~> Array[SKStore.IntFile(out.get(ctx, k).value + 5)],
+  );
+  peerOv.update();
+  T.expectEq(ovLazy.get(peerOv, SKStore.IID(1)).value, 35);
+
+  // Mutate producer at a tick still far below peerBase's tick, sync peerBase.
+  pIn.writeArray(prod, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  prod.update();
+  T.expectTrue(mnt.sync(peerBase, prod), "peerBase mount sync must see change");
+  peerBase.update();
+  T.expectEq(out.unsafeGet(peerBase, SKStore.IID(1)).value, 45);
+
+  // Advance peerOv onto updated peerBase: must detect key 1 change despite
+  // producer tick << peerBase prevBaseTick, AND keep peerOv.mounts in sync!
+  adv = peerOv.advanceBase(peerBase.clone());
+  T.expectEq(adv, SKStore.AdvanceSynced());
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(ovLazy.get(peerOv, SKStore.IID(1)).value, 50);
+  T.expectEq(mnt.syncedTick(peerOv), prod.getTick());
+  T.expectFalse(
+    mnt.sync(peerOv, prod),
+    "mount sync on peerOv after advanceBase must be a no-op",
+  );
+
+  // 2. Local mount override pointing to a producer OverlayContext must NOT
+  // confuse advanceBase or corrupt squash().
+  prodOv = SKStore.Context::createOverlay(prod.clone());
+  pIn.writeArray(prodOv, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+  prodOv.update();
+  T.expectTrue(
+    mnt.rebindSource(peerOv, prodOv, pFeed),
+    "rebindSource onto producer overlay must detect key 2 change",
+  );
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(2)).value, 600);
+
+  // Advance peerBase on an unrelated directory; peerOv.advanceBase must keep
+  // peerOv's producer-overlay mount intact (no Frankenstein swap!).
+  bumpIn.writeArray(peerBase, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  peerBase.update();
+  _ = peerOv.advanceBase(peerBase.clone());
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(2)).value, 600);
+
+  // squash() must preserve mount dirName, readOnly, and producer overlay data!
+  squashed = peerOv.squash();
+  sqMnt = squashed.unsafeGetEagerDir(mnt.dirName);
+  T.expectEq(sqMnt.dirName, mnt.dirName);
+  T.expectTrue(sqMnt.readOnly, "squashed mount dir must remain readOnly");
+  T.expectEq(mnt.unsafeGet(squashed, SKStore.IID(1)).value, 15);
+  T.expectEq(mnt.unsafeGet(squashed, SKStore.IID(2)).value, 200);
+
+  // 3. Locally synced mount with identical data must not spuriously wake
+  // readers on advanceBase (zero recomputations of unchanged keys).
+  prod3 = SKStore.Context::mcreate{};
+  pIn3 = prod3.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_p3/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  pFeed3 = SKStore.FeedHandle::create(
+    prod3,
+    SKStore.DirName::create("/m13_p3/feed/"),
+    pIn3,
+  );
+  prod3.update();
+
+  base3 = SKStore.Context::mcreate{};
+  mnt3 = SKStore.MountHandle::mount(
+    base3,
+    SKStore.DirName::create("/m13_b3/mnt/"),
+    prod3,
+    pFeed3,
+  );
+  out3 = mnt3.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base3,
+    SKStore.DirName::create("/m13_b3/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  base3.update();
+
+  ov3 = SKStore.Context::createOverlay(base3.clone());
+  // Sync BOTH ov3 and base3 to the exact same prod3 snapshot.
+  pIn3.writeArray(prod3, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  prod3.update();
+  T.expectTrue(mnt3.sync(ov3, prod3));
+  ov3.update();
+  T.expectTrue(mnt3.sync(base3, prod3));
+  base3.update();
+
+  // Advance ov3 onto base3: key 1 was never changed and key 2 matches base3,
+  // so Step 4 must NOT spuriously materialize key 1 in ov3's `out3`.
+  _ = ov3.advanceBase(base3.clone());
+  ov3.update();
+  T.expectEq(out3.unsafeGet(ov3, SKStore.IID(1)).value, 20);
+  T.expectEq(out3.unsafeGet(ov3, SKStore.IID(2)).value, 50);
+  T.expectEq(
+    ov3.unsafeGetEagerDir(out3.dirName).data.maybeGet(SKStore.IID(1)).isSome(),
+    false,
+    "unchanged mounted key 1 must not be spuriously materialized on advanceBase",
+  )
+}
+
 module end;
