@@ -696,6 +696,7 @@ int64_t SKIP_telemetry_log_enabled(int64_t level);
 void SKIP_telemetry_set_tick(int64_t tick);
 int64_t SKIP_telemetry_active_tick(void);
 int64_t SKIP_telemetry_active_id(void);
+int64_t SKIP_telemetry_dropped_count(void);
 int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
                              char* kind);
 void SKIP_telemetry_end(int64_t id, int64_t prev_id, int64_t prev_dir_hi,

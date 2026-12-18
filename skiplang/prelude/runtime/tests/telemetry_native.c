@@ -144,9 +144,45 @@ static void test_buffer_shrinks_after_large_drain(void) {
   SKIP_telemetry_configure(0, SK_TELEM_LEVEL_OFF, SK_TELEM_SINK_NULL, 2);
 }
 
+static void test_nonblocking_eagain_records_dropped_count(void) {
+  int fds[2];
+  assert(pipe(fds) == 0);
+  int flags = fcntl(fds[1], F_GETFL, 0);
+  assert(flags >= 0);
+  assert(fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0);
+
+  // Fill the pipe completely so subsequent non-blocking writes hit EAGAIN.
+  char fill[4096];
+  memset(fill, 'A', sizeof(fill));
+  for (;;) {
+    ssize_t w = write(fds[1], fill, sizeof(fill));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      assert(errno == EAGAIN || errno == EWOULDBLOCK);
+      break;
+    }
+    if (w == 0) break;
+  }
+
+  int64_t before = SKIP_telemetry_dropped_count();
+  SKIP_telemetry_configure(1, 0, SK_TELEM_SINK_FD, fds[1]);
+  char* msg = sk_string_create("eagain-drop", 11);
+  char* empty = sk_string_create("", 0);
+  SKIP_telemetry_log(2, msg, empty, 0);
+  SKIP_telemetry_flush();
+  assert(SKIP_telemetry_dropped_count() > before);
+
+  free_test_sk_string(msg);
+  free_test_sk_string(empty);
+  SKIP_telemetry_configure(0, SK_TELEM_LEVEL_OFF, SK_TELEM_SINK_NULL, 2);
+  close(fds[0]);
+  close(fds[1]);
+}
+
 int main(void) {
   test_main_thread_atexit_flush();
   test_deep_span_stack_nesting();
   test_buffer_shrinks_after_large_drain();
+  test_nonblocking_eagain_records_dropped_count();
   return 0;
 }

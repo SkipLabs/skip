@@ -553,7 +553,21 @@ fun testTelemetryMidRowDynamicEnableInParallelMap(): void {
         `Missing or out-of-order mid-row enabled log for key=${i}`,
       );
       !prev = idx
-    }
+    };
+
+    // Streaming sink write failure increments Telemetry.droppedCount().
+    beforeDrop = Telemetry.droppedCount();
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.FdSink(-1),
+    };
+    Telemetry.info(() -> "should-drop-invalid-fd");
+    Telemetry.flush();
+    T.expectTrue(
+      Telemetry.droppedCount() > beforeDrop,
+      "invalid FdSink flush must increment Telemetry.droppedCount()",
+    )
   } finally {
     Telemetry.disable();
     _ = Telemetry.drain()
