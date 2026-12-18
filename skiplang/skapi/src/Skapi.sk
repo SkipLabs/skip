@@ -3591,6 +3591,38 @@ mutable class ServiceRuntime<Handles: frozen>(
     updated
   }
 
+  // Mark a pending async job as running (e.g. when a background worker
+  // picks it up). Only `JobPending` jobs transition; already-running and
+  // terminal jobs return false. Notifies active reactive streams when the
+  // transition commits.
+  mutable fun startJob(jobId: String): Bool {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending() ->
+          tx.set(rh.jobs, sid, rec with {status => JobRunning()});
+          true
+        | JobRunning()
+        | JobDone _
+        | JobFailed _ ->
+          false
+        }
+      }
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
+  }
+
   mutable fun failJob(jobId: String, err: ServiceError): Bool {
     startTickOpt = if (this.activeStreams.isEmpty()) {
       None()

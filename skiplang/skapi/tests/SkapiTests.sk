@@ -3980,4 +3980,39 @@ fun testSkapiOpenApiAuthAndMediaTypeErrorResponses(): void {
   T.expectEq(refOf(noAuthJobResponses, "405"), errRef)
 }
 
+@test
+fun testSkapiStartJobTransition(): void {
+  b = Skapi.ServiceBuilder::create("startjob", "1.0.0", "start job", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    jobId = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+
+    // Pending -> running succeeds once.
+    T.expectTrue(rt.startJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "running");
+
+    // Re-starting a running job is a no-op.
+    T.expectFalse(rt.startJob(jobId));
+
+    // Unknown job ids return false.
+    T.expectFalse(rt.startJob("nonexistent"));
+
+    // Terminal jobs cannot be restarted.
+    T.expectTrue(
+      rt.completeJob(jobId, JSON.Object(Map["ok" => JSON.Bool(true)])),
+    );
+    T.expectFalse(rt.startJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "done")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
