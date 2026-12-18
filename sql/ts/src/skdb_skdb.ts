@@ -84,7 +84,9 @@ interface ToWasm {
 }
 
 class SKDBMemory implements PagedMemory {
-  private readonly memory: ArrayBuffer;
+  private readonly getMemoryBuffer: () => ArrayBuffer;
+  private readonly growMemory: (delta: number) => number;
+  private readonly reanchorHeapEnd: () => void;
   private readonly persistentSize: number;
   private readonly nbrInitPages: number;
   private readonly pageSize: number;
@@ -93,12 +95,16 @@ class SKDBMemory implements PagedMemory {
   private dirtyPages!: number[];
 
   constructor(
-    memory: ArrayBuffer,
+    getMemoryBuffer: () => ArrayBuffer,
+    growMemory: (delta: number) => number,
+    reanchorHeapEnd: () => void,
     persistentSize: number,
     popDirtyPage: () => number,
     pageBitSize: number = 20,
   ) {
-    this.memory = memory;
+    this.getMemoryBuffer = getMemoryBuffer;
+    this.growMemory = growMemory;
+    this.reanchorHeapEnd = reanchorHeapEnd;
     this.persistentSize = persistentSize;
     this.pageSize = 1 << pageBitSize;
     this.nbrInitPages = persistentSize / this.pageSize + 1;
@@ -132,24 +138,48 @@ class SKDBMemory implements PagedMemory {
   };
 
   private copyPage(start: number, end: number): Promise<ArrayBuffer> {
-    return Promise.resolve(this.memory.slice(start, end));
+    return Promise.resolve(this.getMemoryBuffer().slice(start, end));
   }
 
   init(fn: (page: Page) => void) {
     // Let's round up the memorySize to be pageSize aligned
+    const memory = this.getMemoryBuffer();
     const memorySize =
       (this.persistentSize + (this.pageSize - 1)) & ~(this.pageSize - 1);
     let i: number;
     let cursor = 0;
     for (i = 0; i < memorySize / this.pageSize; i++) {
-      const content = this.memory.slice(cursor, cursor + this.pageSize);
+      const content = memory.slice(cursor, cursor + this.pageSize);
       fn({ pageid: i, content: content });
       cursor = cursor + this.pageSize;
     }
   }
 
   restore(pages: Page[]) {
-    const memory32 = new Uint32Array(this.memory);
+    const maxWasmBytes = 65535 * 65536;
+    let neededBytes = 0;
+    for (const page of pages) {
+      if (page.pageid < 0) continue;
+      const contentBytes =
+        page.content instanceof ArrayBuffer
+          ? page.content.byteLength
+          : new Uint32Array(page.content as Iterable<number>).byteLength;
+      const pageEnd = page.pageid * this.pageSize + contentBytes;
+      if (pageEnd > neededBytes) {
+        neededBytes = pageEnd;
+      }
+    }
+    if (neededBytes > maxWasmBytes) {
+      throw new Error(
+        `Persisted snapshot (${neededBytes} bytes) exceeds Wasm32 linear memory limit (${maxWasmBytes} bytes)`,
+      );
+    }
+    const currentBytes = this.getMemoryBuffer().byteLength;
+    if (neededBytes > currentBytes) {
+      const deltaPages = Math.ceil((neededBytes - currentBytes) / 65536);
+      this.growMemory(deltaPages);
+    }
+    const memory32 = new Uint32Array(this.getMemoryBuffer());
     for (const page of pages) {
       const pageid = page.pageid;
       if (pageid < 0) continue;
@@ -159,6 +189,7 @@ class SKDBMemory implements PagedMemory {
         memory32[start + i] = pageBuffer[i]!;
       }
     }
+    this.reanchorHeapEnd();
   }
 
   async getPages() {
@@ -499,7 +530,9 @@ class LinksImpl implements Links, ToWasm {
       const storeName = dbName ? "SKDBStore" : null;
       if (storeName != null) {
         const memory = new SKDBMemory(
-          utils.getMemoryBuffer(),
+          () => utils.getMemoryBuffer(),
+          (delta) => utils.growMemory(delta),
+          () => utils.reanchorHeapEnd(),
           utils.getPersistentSize(),
           exported.sk_pop_dirty_page,
         );

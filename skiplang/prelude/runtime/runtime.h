@@ -27,7 +27,9 @@ __extension__ typedef unsigned __int128 SkipUInt128;
 
 #define PERSISTENT_PAGE_BIT_SIZE 20
 #define PERSISTENT_PAGE_SIZE (1 << PERSISTENT_PAGE_BIT_SIZE)
-#define PERSISTENT_TABLE_SIZE (WASM_HEAP_SIZE / PERSISTENT_PAGE_SIZE)
+// Cover the full 4 GiB Wasm32 address space so `sk_dirty_pages` and
+// `sk_dirty_pages_stack` never overflow after `memory.grow` past 1 GiB.
+#define PERSISTENT_TABLE_SIZE (1U << (32 - PERSISTENT_PAGE_BIT_SIZE))
 #endif
 
 #ifdef SKIP64

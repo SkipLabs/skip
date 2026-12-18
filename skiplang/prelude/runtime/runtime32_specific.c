@@ -112,14 +112,54 @@ void reset_heap_end() {
   heap_end = real_heap_end;
 }
 
+#ifdef __wasm__
+extern void sk_memory_set_grow_hook(void (*hook)(uintptr_t));
+
+static void sk32_on_memory_grow(uintptr_t new_limit) {
+  real_heap_end = (unsigned char*)new_limit;
+  heap_end = real_heap_end;
+}
+#endif
+
 unsigned char* decr_heap_end(size_t size) {
   heap_end -= size;
   return heap_end;
 }
 
+#ifdef __wasm__
+void SKIP_reanchor_heap_end() {
+  size_t cur_pages = __builtin_wasm_memory_size(0);
+  uintptr_t wasm_end = (uintptr_t)cur_pages * 65536U;
+  if ((uintptr_t)bump_pointer > wasm_end) {
+    uintptr_t need_bytes = (uintptr_t)bump_pointer - wasm_end;
+    size_t need_pages = (size_t)((need_bytes + 65535U) / 65536U);
+    if (cur_pages >= 65535U || need_pages > 65535U - cur_pages ||
+        __builtin_wasm_memory_grow(0, need_pages) == (size_t)-1) {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
+    wasm_end = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+  }
+  real_heap_end = (unsigned char*)wasm_end;
+  heap_end = real_heap_end;
+  sk_memory_set_grow_hook(sk32_on_memory_grow);
+}
+#endif
+
 void SKIP_skstore_init(uint32_t size) {
+#ifdef __wasm__
+  // On Wasm32, always anchor `real_heap_end` to the actual linear memory end so
+  // `sk32_try_wasm_grow` (which requires `limit == wasm_end` to avoid growing
+  // while a top-of-heap obstack is active) remains enabled regardless of the
+  // `size` hint passed by the host.
+  (void)size;
+  real_heap_end =
+      (unsigned char*)((uintptr_t)__builtin_wasm_memory_size(0) * 65536U);
+  heap_end = real_heap_end;
+  sk_memory_set_grow_hook(sk32_on_memory_grow);
+#else
   real_heap_end = bump_pointer + size;
   heap_end = real_heap_end;
+#endif
   end_of_static = (char*)bump_pointer;
   char* obj = sk_get_external_pointer();
   epointer_ty = get_gc_type(obj);
