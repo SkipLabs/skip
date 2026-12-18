@@ -2934,4 +2934,520 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
   }
 }
 
+@test
+fun testWave8DispatchHttpStreamAuthRoutingAndCursor(): void {
+  b = Skapi.ServiceBuilder::create("stream-sec", "1.0.0", "stream sec", _ ~> 0);
+  _ = b
+    .strictParams(true)
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer user-tok") -> Success(Skapi.Principal("alice"))
+      | Some("Bearer admin-tok") ->
+        Success(Skapi.Principal("root", Array["admin"]))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .stream(
+      "roomEvents",
+      "Protected room stream",
+      Array[Skapi.ParamSpec{name => "room", kind => Skapi.PString()}],
+      (_, _, params) ~> {
+        who = params.principal.map(p -> p.subject).default("anon");
+        cursor = params.lastEventId.default("none");
+        Success(
+          Array[
+            JSON.Object(
+              Map[
+                "room" => JSON.String(params.getString("room")),
+                "who" => JSON.String(who),
+                "cursor" => JSON.String(cursor),
+              ],
+            ),
+          ],
+        )
+      },
+    ){
+    httpPath => Some("/rooms/{room}/events"),
+    requireAuth => true,
+    requiredRoles => Array["admin"],
+  };
+
+  rt = b.build().open{};
+  try {
+    chunks = mutable Vector<String>[];
+    // 1. Unauthenticated request must be rejected with 401 (never bypass auth).
+    r401 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    });
+    r401 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 401);
+      T.expectEq(resp.headers.maybeGet("WWW-Authenticate"), Some("Bearer"))
+    | Success _ -> T.fail("Expected 401 on unauthenticated dispatchHttpStream")
+    };
+    T.expectTrue(chunks.isEmpty());
+
+    // 2. Authenticated user lacking 'admin' role must be rejected with 403.
+    r403 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){headers => Map["Authorization" => "Bearer user-tok"]};
+    r403 match {
+    | Failure(resp) -> T.expectEq(resp.status, 403)
+    | Success _ ->
+      T.fail("Expected 403 on unauthorized role in dispatchHttpStream")
+    };
+
+    // 3. Wrong method returns 405 with Allow: GET.
+    r405 = rt.dispatchHttpStream("POST", "/rooms/alpha/events", _ ->
+      Skapi.StreamContinue()
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r405 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 405);
+      T.expectEq(resp.headers.maybeGet("Allow"), Some("GET"))
+    | Success _ -> T.fail("Expected 405 on POST to GET stream")
+    };
+
+    // 4. Duplicate ?since= HPP must be rejected with 400.
+    r400 = rt.dispatchHttpStream(
+      "GET",
+      "/rooms/alpha/events?since=1&since=2",
+      _ -> Skapi.StreamContinue(),
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r400 match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ ->
+      T.fail("Expected 400 on duplicate ?since= in dispatchHttpStream")
+    };
+
+    // 5. Authorized admin with custom path template & Last-Event-ID succeeds
+    //    (and Last-Event-ID overrides ?since= even under strictParams).
+    rOk = rt.dispatchHttpStream("GET", "/rooms/room%201/events?since=q1", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){
+      headers => Map[
+        "Authorization" => "Bearer admin-tok",
+        "Last-Event-ID" => "hdr-42",
+      ],
+    };
+    rOk match {
+    | Failure(resp) ->
+      T.fail(
+        `Expected 200 on authorized dispatchHttpStream, got ${resp.status}`,
+      )
+    | Success(started) ->
+      T.expectEq(started.status, 200);
+      T.expectEq(started.contentType, "text/event-stream");
+      T.expectEq(chunks.size(), 1);
+      T.expectTrue(chunks[0].contains(`"room": "room 1"`));
+      T.expectTrue(chunks[0].contains(`"who": "root"`));
+      T.expectTrue(chunks[0].contains(`"cursor": "hdr-42"`));
+      started.subscription.cancel()
+    }
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AuthProviderExceptionsAndDuplicateHeaders(): void {
+  b = Skapi.ServiceBuilder::create("auth-err", "1.0.0", "auth err", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer crash") ->
+        invariant_violation("secret-jwt-key:/etc/keys/jwt.pem")
+      | Some("Bearer throw-403") ->
+        throw Skapi.ServiceError::forbidden("Token revoked")
+      | Some("Bearer ok") -> Success(Skapi.Principal("alice"))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .query("secret", "Protected query", Array[], (_, _, _) ~>
+      Success(JSON.String("ok"))
+    ){requireAuth => true}
+    .stream("events", "Protected stream", Array[], (_, _, _) ~>
+      Success(Array[JSON.String("ev")])
+    ){requireAuth => true};
+
+  rt = b.build().open{};
+  try {
+    // 1. Unexpected exception thrown by AuthProvider must return sanitized 500
+    //    (never crash HTTP dispatch or leak internal secret).
+    r500 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(r500.status, 500);
+    T.expectFalse(r500.body.contains("secret-jwt-key"));
+
+    // 2. Same on GET /jobs/<id>.
+    j500 = rt.dispatchHttp(
+      "GET",
+      "/jobs/any-id",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(j500.status, 500);
+    T.expectFalse(j500.body.contains("secret-jwt-key"));
+
+    // 3. Thrown ServiceError from AuthProvider preserves its status/message.
+    r403 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer throw-403"],
+    );
+    T.expectEq(r403.status, 403);
+    T.expectTrue(r403.body.contains("Token revoked"));
+
+    // 4. Duplicate case-insensitive security/framing headers rejected with 400
+    //    on both dispatchHttp and dispatchHttpStream.
+    rDupAuth = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer ok", "authorization" => "Bearer evil"],
+    );
+    T.expectEq(rDupAuth.status, 400);
+
+    rDupCt = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map[
+        "Authorization" => "Bearer ok",
+        "Content-Type" => "application/json",
+        "content-type" => "text/plain",
+      ],
+    );
+    T.expectEq(rDupCt.status, 400);
+
+    sDup = rt.dispatchHttpStream("GET", "/stream/events", _ ->
+      Skapi.StreamContinue()
+    ){
+      headers => Map[
+        "Authorization" => "Bearer ok",
+        "Last-Event-ID" => "1",
+        "last-event-id" => "2",
+      ],
+    };
+    sDup match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ -> T.fail("Expected 400 on duplicate Last-Event-ID header")
+    }
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8ValidationStatusBoundsAndContentType(): void {
+  // 1. ServiceBuilder.build() rejects empty/CRLF httpMethod.
+  for (badMethod in Array["", "GET\r\nX-Evil: 1", "GET POST"]) {
+    b = Skapi.ServiceBuilder::create("badm", "1.0.0", "badm", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpMethod => badMethod,
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 2. ServiceBuilder.build() rejects ?, #, whitespace, and control chars in httpPath.
+  for (badPath in Array[
+    "/items?a=1",
+    "/items#frag",
+    "/items a",
+    "/items\r\n",
+  ]) {
+    b = Skapi.ServiceBuilder::create("badp", "1.0.0", "badp", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpPath => Some(badPath),
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 3. ServiceBuilder.build() rejects out-of-range defaultStatus.
+  for (badStatus in Array[0, 99, 600]) {
+    b = Skapi.ServiceBuilder::create("bads", "1.0.0", "bads", _ ~> 0);
+    _ = b.queryResponse("q", "q", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::ok(JSON.Null()))
+    ){defaultStatus => badStatus};
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 4. Out-of-range OpResponse status produces sanitized 500 via dispatchHttp,
+  //    and malformed +json Content-Type values are rejected with 415.
+  b = Skapi.ServiceBuilder::create("val", "1.0.0", "val", _ ~> 0);
+  _ = b
+    .queryResponse("badJsonStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.JsonResponse(JSON.String("x"), 999))
+    )
+    .queryResponse("badRawStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.RawResponse("x", "text/plain", 0))
+    )
+    .mutation(
+      "echo",
+      "echo",
+      Array[Skapi.ParamSpec{name => "v", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("v"))),
+    );
+  rt = b.build().open{};
+  try {
+    r1 = rt.dispatchHttp("GET", "/query/badJsonStatus");
+    T.expectEq(r1.status, 500);
+    r2 = rt.dispatchHttp("GET", "/query/badRawStatus");
+    T.expectEq(r2.status, 500);
+
+    for (badCt in Array[
+      "application/+json",
+      "application/a/b+json",
+      "application/foo bar+json",
+    ]) {
+      r415 = rt.dispatchHttp(
+        "POST",
+        "/mutation/echo",
+        Map[],
+        `{"v":"hi"}`,
+        badCt,
+      );
+      T.expectEq(r415.status, 415)
+    };
+    r200 = rt.dispatchHttp(
+      "POST",
+      "/mutation/echo",
+      Map[],
+      `{"v":"hi"}`,
+      "application/vnd.api+json; charset=utf-8",
+    );
+    T.expectEq(r200.status, 200)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AsyncJobSanitizationAndValidation(): void {
+  jobsDir = SKStore.DirName::create("/skapi/jobs/");
+  b = Skapi.ServiceBuilder::create("job-sec", "1.0.0", "job sec", _ ~> 0);
+  _ = b
+    .asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+      Success(Skapi.OpResponse::accepted(jobId))
+    )
+    .reactiveStream(
+      "watchJobs",
+      "Watch job updates",
+      Array[],
+      (_, _) ~> Array[jobsDir],
+      (_, _, _) ~> Success(Array[]),
+      (_, _, _, tick) ~> Success(Array[JSON.IntNumber(tick.value)]),
+    );
+
+  rt = b.build().open{};
+  try {
+    // Subscribe to reactive stream watching /skapi/jobs/.
+    streamChunks = mutable Vector<String>[];
+    sub = rt
+      .subscribeStream("watchJobs", Skapi.Params::empty(), c -> {
+        streamChunks.push(c);
+        Skapi.StreamContinue()
+      })
+      .fromSuccess();
+
+    // 1. Create job A and fail it with internal 500 error containing secret.
+    jA = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    beforeFail = streamChunks.size();
+    T.expectTrue(
+      rt.failJob(
+        jA,
+        Skapi.ServiceError::internal("internal-diagnostic-stack-trace"),
+      ),
+    );
+    T.expectTrue(streamChunks.size() > beforeFail);
+    httpA = rt.dispatchHttp("GET", `/jobs/${jA}`);
+    T.expectEq(httpA.status, 200);
+    errA = JSON.decode(httpA.body).expectObject()["error"].expectObject();
+    T.expectEq(errA["status"].expectInt(), 500);
+    T.expectEq(errA["message"].expectString(), "Internal server error");
+    T.expectFalse(httpA.body.contains("internal-diagnostic-stack-trace"));
+
+    // 2. Create job B and fail it with invalid out-of-range status (999):
+    //    GET /jobs/<id> must clamp to 500 and hide internal detail.
+    jB = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    T.expectTrue(rt.failJob(jB, Skapi.ServiceError(999, "weird", "leak-b")));
+    httpB = rt.dispatchHttp("GET", `/jobs/${jB}`);
+    errB = JSON.decode(httpB.body).expectObject()["error"].expectObject();
+    T.expectEq(errB["status"].expectInt(), 500);
+    T.expectFalse(httpB.body.contains("leak-b"));
+
+    // 3. Create job C: completeJob with NaN must throw ServiceError and leave
+    //    job pending; valid JSON succeeds and notifies stream.
+    jC = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    nanRejected = try {
+      _ = rt.completeJob(jC, JSON.FloatNumber(Float::nan));
+      false
+    } catch {
+    | Skapi.ServiceError _ -> true
+    | _ -> false
+    };
+    T.expectTrue(nanRejected);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "pending",
+    );
+    beforeComplete = streamChunks.size();
+    T.expectTrue(rt.completeJob(jC, JSON.Object(Map["ok" => JSON.Bool(true)])));
+    T.expectTrue(streamChunks.size() > beforeComplete);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "done",
+    );
+    sub.cancel()
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8SseSinceHppAndScoping(): void {
+  b = Skapi.ServiceBuilder::create("sse-hpp", "1.0.0", "sse hpp", _ ~> 0);
+  _ = b
+    .stream("events", "Stream events", Array[], (_, _, p) ~>
+      Success(Array[JSON.String(p.lastEventId.default("none"))])
+    )
+    .query("checkQuery", "Check query lastEventId", Array[], (_, _, p) ~>
+      Success(JSON.Bool(p.lastEventId.isNone()))
+    )
+    .mutation(
+      "checkMutation",
+      "Check mutation lastEventId",
+      Array[],
+      (_, _, p) ~> Success(JSON.Bool(p.lastEventId.isNone())),
+    );
+  rt = b.build().open{};
+  try {
+    // 1. Duplicate ?since= on StreamOp without explicit since param -> 400.
+    rDup = rt.dispatchHttp("GET", "/stream/events?since=1&since=2");
+    T.expectEq(rDup.status, 400);
+
+    // 2. Single ?since= still works on StreamOp.
+    rOne = rt.dispatchHttp("GET", "/stream/events?since=7");
+    T.expectEq(rOne.status, 200);
+    T.expectTrue(rOne.body.contains(`"7"`));
+
+    // 3. Last-Event-ID / ?since= never leaks into QueryOp or MutationOp.
+    rq = rt.dispatchHttp(
+      "GET",
+      "/query/checkQuery?since=42",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rq.status, 200);
+    T.expectEq(rq.body, "true");
+
+    rm = rt.dispatchHttp(
+      "POST",
+      "/mutation/checkMutation?since=42",
+      Map[],
+      "{}",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rm.status, 200);
+    T.expectEq(rm.body, "true")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AbiCallJsonRichResponses(): void {
+  svcAlias = `abi_rich_${Time.time_ns()}`;
+  b = Skapi.ServiceBuilder::create("abi-rich", "1.0.0", "abi rich", _ ~> 0);
+  _ = b
+    .queryResponse("exportCsv", "Raw CSV export", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::raw("k,v\n\"a\",1\n", "text/csv"))
+    )
+    .mutationResponse("deleteAll", "204 no content", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::noContent())
+    );
+  Skapi.registerEmbeddedService(b.build(), Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    try {
+      // RawResponse must be encoded as a valid JSON string inside the envelope.
+      rawEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "exportCsv", "{}"),
+      ).expectObject();
+      T.expectTrue(rawEnv["ok"].expectBool());
+      T.expectEq(rawEnv["result"].expectString(), "k,v\n\"a\",1\n");
+
+      // NoContentResponse must be encoded as JSON null inside the envelope.
+      ncEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "deleteAll", "{}"),
+      ).expectObject();
+      T.expectTrue(ncEnv["ok"].expectBool());
+      T.expectTrue(ncEnv["result"] is JSON.Null())
+    } finally {
+      _ = Skapi.abiClose(hid)
+    }
+  } finally {
+    _ = Skapi.abiUnregisterService(svcAlias)
+  }
+}
+
 module end;

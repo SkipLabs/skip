@@ -519,6 +519,10 @@ base class OpResponse {
   fun toHttpResponse(): HttpResponse {
     this match {
     | JsonResponse(body, status, headers) ->
+      invariant(
+        status >= 100 && status <= 599,
+        `Invalid HTTP status code ${status} (must be in 100..599)`,
+      );
       bodyless = isBodylessStatus(status);
       (ct, cleanHdrs) = cleanResponseHeaders(
         headers,
@@ -527,6 +531,10 @@ base class OpResponse {
       );
       HttpResponse(status, ct, if (bodyless) "" else body.encode(), cleanHdrs)
     | RawResponse(body, contentType, status, headers) ->
+      invariant(
+        status >= 100 && status <= 599,
+        `Invalid HTTP status code ${status} (must be in 100..599)`,
+      );
       bodyless = isBodylessStatus(status);
       (ct, cleanHdrs) = cleanResponseHeaders(headers, contentType, status);
       HttpResponse(status, ct, if (bodyless) "" else body, cleanHdrs)
@@ -599,6 +607,19 @@ class JobRecord(
     | _ -> void
     };
     JSON.Object(fields.chill())
+  }
+
+  // HTTP-safe JSON representation: sanitizes 5xx/out-of-range JobFailed errors
+  // through `ServiceError.sanitizedForHttp()` so internal details never leak.
+  fun toHttpJson(): JSON.Object {
+    this.status match {
+    | JobFailed(status, code, msg) ->
+      safe = ServiceError(status, code, msg).sanitizedForHttp();
+      (this with {
+        status => JobFailed(safe.status, safe.code, safe.message),
+      }).toJson()
+    | _ -> this.toJson()
+    }
   }
 }
 
@@ -1816,11 +1837,33 @@ mutable class ServiceBuilder<Handles: frozen> private (
         }' requires authentication/roles but no AuthProvider was configured via withAuth()`,
       );
       invariant(
+        !op.httpMethod.isEmpty() &&
+          op.httpMethod.chars().all(isHeaderTokenChar),
+        `Skapi operation '${op.name}' has invalid httpMethod '${
+          op.httpMethod
+        }' (must be a non-empty RFC 9110 token)`,
+      );
+      invariant(
+        op.defaultStatus >= 100 && op.defaultStatus <= 599,
+        `Skapi operation '${op.name}' defaultStatus ${
+          op.defaultStatus
+        } must be in 100..599`,
+      );
+      invariant(
         op.httpPath.startsWith("/"),
         `Skapi operation '${op.name}' httpPath '${
           op.httpPath
         }' must start with '/'`,
       );
+      for (c in op.httpPath.chars()) {
+        code = c.code();
+        invariant(
+          c != '?' && c != '#' && code > 32 && code != 127,
+          `Skapi operation '${op.name}' httpPath '${
+            op.httpPath
+          }' contains invalid character`,
+        )
+      };
       paramSpecsByName = mutable Map<String, ParamSpec>[];
       paramSeen = mutable UnorderedSet<String>[];
       cliFlagSeen = mutable UnorderedSet<String>[];
@@ -2523,6 +2566,10 @@ mutable base class AnyServiceRuntime {
     opName: String,
     jsonBody: String = "",
   ): Result<String, ServiceError>;
+  mutable fun callJsonValue(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<JSON.Value, ServiceError>;
   mutable fun dispatchHttpMulti(
     method: String,
     path: String,
@@ -2772,15 +2819,17 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.store.transaction((tx, _) ~> tx.unsafeContext().unsubscribe(sessionId))
   }
 
-  // Streaming HTTP entrypoint for `GET /stream/<name>`: validates request
-  // limits, routing, method, and parameters, then opens a live incremental
-  // SSE subscription delivering events chunk-by-chunk with standard SSE headers.
+  // Dispatch an HTTP request directly to a live SSE stream: validates request
+  // limits, routing (including `{param}` path templates), Auth/RBAC, method,
+  // `Last-Event-ID`/`?since=` cursor, and parameters, then opens a live
+  // incremental SSE subscription delivering events chunk-by-chunk.
   mutable fun dispatchHttpStream(
     method: String,
     path: String,
     onChunk: String -> StreamWriteStatus,
   ){
     queryParams: Map<String, Array<String>> = Map[],
+    headers: Map<String, String> = Map[],
     options: SseSubscriptionOptions = SseSubscriptionOptions{},
   }: Result<mutable SseStreamStart<Handles>, HttpResponse> {
     meth = method.uppercase();
@@ -2796,6 +2845,13 @@ mutable class ServiceRuntime<Handles: frozen>(
         ),
       )
     | _ -> void
+    };
+    if (percentDecode(rawPath, false, limits.maxPathBytes).isNone()) {
+      return Failure(
+        static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in stream path"),
+        ),
+      )
     };
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
@@ -2834,44 +2890,80 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     | None() -> void
     };
-    if (!rawPath.startsWith("/stream/")) {
-      return Failure(
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) -> return Failure(static::errorHttpResponse(err))
+    | Success(h) -> h
+    };
+
+    allowedMethods = mutable Vector<String>[];
+    allowedSeen = mutable UnorderedSet<String>[];
+    matched: ?(StreamOp<Handles>, Map<String, String>, Int) = None();
+    for (op in this.service.operations) {
+      op match {
+      | sop @ StreamOp _ ->
+        static::matchPathTemplate(sop.httpPath, rawPath) match {
+        | None() -> void
+        | Some(Failure(err)) -> return Failure(static::errorHttpResponse(err))
+        | Some(Success(pathParams)) ->
+          opMethod = sop.httpMethod.uppercase();
+          if (allowedSeen.maybeInsert(opMethod)) {
+            allowedMethods.push(opMethod)
+          };
+          if (opMethod == meth) {
+            paramCount = pathParams.size();
+            better = matched match {
+            | None() -> true
+            | Some((_, _, bestCount)) -> paramCount < bestCount
+            };
+            if (better) {
+              !matched = Some((sop, pathParams, paramCount))
+            }
+          }
+        }
+      | _ -> void
+      }
+    };
+    matched match {
+    | None() ->
+      if (!allowedMethods.isEmpty()) {
+        return Failure(
+          static::errorHttpResponse(
+            ServiceError::methodNotAllowed(
+              `Method ${meth} not allowed on ${rawPath}`,
+            ),
+            Map["Allow" => allowedMethods.toArray().join(", ")],
+          ),
+        )
+      };
+      Failure(
         static::errorHttpResponse(
           ServiceError::notFound(`No stream route for ${meth} ${rawPath}`),
         ),
       )
-    };
-    name = percentDecode(
-      rawPath.stripPrefix("/stream/"),
-      false,
-      limits.maxPathBytes,
-    ) match {
-    | Some(decoded) -> decoded
-    | None() ->
-      return Failure(
-        static::errorHttpResponse(
-          ServiceError::badRequest("Invalid UTF-8 in stream path"),
-        ),
-      )
-    };
-    this.service.byName.maybeGet(name) match {
-    | Some(op @ StreamOp _) ->
-      if (meth != "GET") {
-        return Failure(
-          static::errorHttpResponse(
-            ServiceError::methodNotAllowed(
-              `Method ${meth} not allowed for /stream/${name} (expected GET)`,
-            ),
-            Map["Allow" => "GET"],
-          ),
-        )
+    | Some((op, pathParams, _)) ->
+      principal = this.authorize(op, normHeaders) match {
+      | Failure(resp) -> return Failure(resp)
+      | Success(p) -> p
       };
-      Params::fromMultiQueryStrings(op.params, effectiveQuery){
+      (lastEventId, queryForOp) = static::resolveStreamLastEventId(
+        op,
+        normHeaders,
+        effectiveQuery,
+      ) match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(pair) -> pair
+      };
+      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+      Params::fromMultiQueryStrings(op.params, mergedQuery){
         strict => this.service.strictParams,
       } match {
       | Failure(err) -> Failure(static::errorHttpResponse(err))
       | Success(params) ->
-        this.subscribeStream(name, params, onChunk){options} match {
+        this.subscribeStream(
+          op.name,
+          params.withContext(principal, lastEventId),
+          onChunk,
+        ){options} match {
         | Failure(err) -> Failure(static::errorHttpResponse(err))
         | Success(sub) ->
           Success(
@@ -2884,12 +2976,6 @@ mutable class ServiceRuntime<Handles: frozen>(
           )
         }
       }
-    | _ ->
-      Failure(
-        static::errorHttpResponse(
-          ServiceError::notFound(`Unknown stream '${name}'`),
-        ),
-      )
     }
   }
   mutable fun callStream(
@@ -3048,10 +3134,38 @@ mutable class ServiceRuntime<Handles: frozen>(
     }
   }
 
+  mutable fun callJsonValue(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<JSON.Value, ServiceError> {
+    this.service.byName.maybeGet(opName) match {
+    | None() -> Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
+    | Some(op) ->
+      Params::fromJsonString(op.params, jsonBody){
+        strict => this.service.strictParams,
+        maxBodyBytes => this.service.limits.maxBodyBytes,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(params) -> this.call(opName, params)
+      }
+    }
+  }
+
   // Update an async job's reactive state (e.g. from a background worker).
-  // Terminal states (`JobDone`, `JobFailed`) are immutable.
+  // Terminal states (`JobDone`, `JobFailed`) are immutable. Rejects non-finite
+  // JSON floats (`NaN`, `Infinity`) so persisted job results remain valid JSON,
+  // and notifies active reactive streams when a transition commits.
   mutable fun completeJob(jobId: String, result: JSON.Value): Bool {
-    this.store.transaction((tx, rh) ~> {
+    validateFiniteJson(result) match {
+    | Failure(err) -> throw err
+    | Success _ -> void
+    };
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
       sid = SKStore.SID(jobId);
       tx.maybeGet(rh.jobs, sid) match {
       | None() -> false
@@ -3066,11 +3180,20 @@ mutable class ServiceRuntime<Handles: frozen>(
           false
         }
       }
-    })
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
   }
 
   mutable fun failJob(jobId: String, err: ServiceError): Bool {
-    this.store.transaction((tx, rh) ~> {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
       sid = SKStore.SID(jobId);
       tx.maybeGet(rh.jobs, sid) match {
       | None() -> false
@@ -3089,7 +3212,11 @@ mutable class ServiceRuntime<Handles: frozen>(
           false
         }
       }
-    })
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
   }
 
   readonly fun getJob(jobId: String): ?JobRecord {
@@ -3167,19 +3294,90 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   private static fun isJsonContentType(contentType: String): Bool {
     mediaType = contentType.splitFirst(";").i0.trim().lowercase();
-    mediaType.isEmpty() ||
-      mediaType == "application/json" ||
-      (mediaType.startsWith("application/") && mediaType.endsWith("+json"))
+    if (mediaType.isEmpty() || mediaType == "application/json") {
+      return true
+    };
+    if (mediaType.startsWith("application/") && mediaType.endsWith("+json")) {
+      sub = mediaType.stripPrefix("application/").stripSuffix("+json");
+      return !sub.isEmpty() && sub.chars().all(isHeaderTokenChar)
+    };
+    false
   }
 
   private static fun normalizeHeaders(
     headers: Map<String, String>,
-  ): Map<String, String> {
+  ): Result<Map<String, String>, ServiceError> {
     out = mutable Map<String, String>[];
     for (k => v in headers) {
-      out.set(k.lowercase(), v)
+      lower = k.lowercase();
+      if (
+        out.containsKey(lower) &&
+        (lower == "authorization" ||
+          lower == "content-type" ||
+          lower == "last-event-id" ||
+          lower == "cookie")
+      ) {
+        return Failure(
+          ServiceError::badRequest(`Duplicate HTTP header '${lower}'`),
+        )
+      };
+      out.set(lower, v)
     };
-    out.chill()
+    Success(out.chill())
+  }
+
+  private static fun resolveStreamLastEventId(
+    op: StreamOp<Handles>,
+    normHeaders: Map<String, String>,
+    effectiveQuery: Map<String, Array<String>>,
+  ): Result<(?String, Map<String, Array<String>>), ServiceError> {
+    hasExplicitSince = op.params.any(p -> p.name == "since");
+    if (
+      !hasExplicitSince &&
+      effectiveQuery.maybeGet("since").map(vs -> vs.size() > 1).default(false)
+    ) {
+      return Failure(
+        ServiceError::badRequest("Duplicate query parameter 'since'"),
+      )
+    };
+    headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
+      t = v.trim();
+      if (t.isEmpty()) None() else Some(t)
+    });
+    queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
+      if (vs.isEmpty()) {
+        None()
+      } else {
+        t = vs[vs.size() - 1].trim();
+        if (t.isEmpty()) None() else Some(t)
+      }
+    );
+    lastEventId = headerEventId match {
+    | s @ Some _ -> s
+    | None() -> queryEventId
+    };
+    queryForOp = if (!hasExplicitSince) {
+      filtered = mutable Map<String, Array<String>>[];
+      for (k => vs in effectiveQuery) {
+        if (k != "since") filtered.set(k, vs)
+      };
+      filtered.chill()
+    } else {
+      effectiveQuery
+    };
+    Success((lastEventId, queryForOp))
+  }
+
+  private static fun invokeAuthProvider(
+    provider: AuthProvider,
+    normHeaders: Map<String, String>,
+  ): Result<Principal, ServiceError> {
+    try {
+      provider(normHeaders)
+    } catch {
+    | err @ ServiceError _ -> Failure(err)
+    | exn -> Failure(ServiceError::internal(exn.getMessage()))
+    }
   }
 
   private static fun matchPathTemplate(
@@ -3240,7 +3438,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         ),
       )
     | Some(provider) ->
-      provider(normHeaders) match {
+      static::invokeAuthProvider(provider, normHeaders) match {
       | Failure(err) ->
         if (!needsAuth) return Success(None());
         hdrs = if (err.status == 401) {
@@ -3333,24 +3531,11 @@ mutable class ServiceRuntime<Handles: frozen>(
     | None() -> void
     };
 
-    normHeaders = static::normalizeHeaders(headers);
-    effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
-    headerEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-      t = v.trim();
-      if (t.isEmpty()) None() else Some(t)
-    });
-    queryEventId = effectiveQuery.maybeGet("since").flatMap(vs ->
-      if (vs.isEmpty()) {
-        None()
-      } else {
-        t = vs[vs.size() - 1].trim();
-        if (t.isEmpty()) None() else Some(t)
-      }
-    );
-    lastEventId = headerEventId match {
-    | s @ Some _ -> s
-    | None() -> queryEventId
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) -> return static::errorHttpResponse(err)
+    | Success(h) -> h
     };
+    effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
 
     if (rawPath == "/health") {
       if (meth != "GET") {
@@ -3391,7 +3576,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         callerOpt: ?Principal = this.service.authProvider match {
         | None() -> None()
         | Some(provider) ->
-          provider(normHeaders) match {
+          static::invokeAuthProvider(provider, normHeaders) match {
           | Failure(err) ->
             hdrs = if (err.status == 401) {
               Map["WWW-Authenticate" => "Bearer"]
@@ -3428,7 +3613,8 @@ mutable class ServiceRuntime<Handles: frozen>(
             static::errorHttpResponse(
               ServiceError::forbidden("Cannot inspect another user's job"),
             )
-          | _ -> HttpResponse(200, "application/json", rec.toJson().encode())
+          | _ ->
+            HttpResponse(200, "application/json", rec.toHttpJson().encode())
           }
         }
       }
@@ -3479,21 +3665,17 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(resp) -> return resp
       | Success(p) -> p
       };
-      queryForOp = if (
-        op is StreamOp _ &&
-        !op.params.any(p -> p.name == "since")
-      ) {
-        filtered = mutable Map<String, Array<String>>[];
-        for (k => vs in effectiveQuery) {
-          if (k != "since") filtered.set(k, vs)
-        };
-        filtered.chill()
-      } else {
-        effectiveQuery
-      };
-      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
       op match {
-      | StreamOp _ ->
+      | sop @ StreamOp _ ->
+        (lastEventId, queryForOp) = static::resolveStreamLastEventId(
+          sop,
+          normHeaders,
+          effectiveQuery,
+        ) match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(pair) -> pair
+        };
+        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -3521,6 +3703,10 @@ mutable class ServiceRuntime<Handles: frozen>(
           }
         }
       | QueryOp _ ->
+        mergedQuery = static::mergeMultiQueryWithPath(
+          effectiveQuery,
+          pathParams,
+        );
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -3528,7 +3714,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Success(params) ->
           this.callResponse(
             op.name,
-            params.withContext(principal, lastEventId),
+            params.withContext(principal, None()),
           ) match {
           | Success(resp) -> static::safeToHttpResponse(resp)
           | Failure(err) -> static::errorHttpResponse(err)
@@ -3536,6 +3722,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         }
       | MutationOp _
       | AsyncMutationOp _ ->
+        mergedQuery = static::mergeMultiQueryWithPath(
+          effectiveQuery,
+          pathParams,
+        );
         if (
           !bodyJson.trim().isEmpty() &&
           !static::isJsonContentType(effectiveCt)
@@ -3570,7 +3760,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Success(params) ->
           this.callResponse(
             op.name,
-            params.withContext(principal, lastEventId),
+            params.withContext(principal, None()),
           ) match {
           | Success(resp) -> static::safeToHttpResponse(resp)
           | Failure(err) -> static::errorHttpResponse(err)
