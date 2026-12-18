@@ -1051,4 +1051,29 @@ fun testDemandGraphReviewEdgeCases(): void {
   T.expectEq(dg.materializedCount(ctx), 0)
 }
 
+@test
+fun testDemandKeyCanonicalIdDeepDiamondDag(): void {
+  // Depth-40 diamond DAG has 2^40 paths; memoized structural XXH3 hashing
+  // must compute a compact, deterministic canonicalId without exponential blowup.
+  k1 = SKStore.DemandKey("leaf", "seed");
+  k2 = SKStore.DemandKey("leaf", "seed");
+  for (i in Range(0, 40)) {
+    p = i.toString();
+    !k1 = SKStore.DemandKey("join", p, Array[k1, k1]);
+    !k2 = SKStore.DemandKey("join", p, Array[k2, k2])
+  };
+  id1 = k1.canonicalId();
+  id2 = k2.canonicalId();
+  T.expectEq(id1, id2);
+  T.expectTrue(id1.length() < 64, `canonicalId should stay compact: ${id1}`);
+
+  // Distinct field boundaries and upstream order must produce distinct IDs.
+  a = SKStore.DemandKey("a", "bc");
+  b = SKStore.DemandKey("ab", "c");
+  T.expectTrue(a.canonicalId() != b.canonicalId());
+  xy = SKStore.DemandKey("pair", "", Array[a, b]);
+  yx = SKStore.DemandKey("pair", "", Array[b, a]);
+  T.expectTrue(xy.canonicalId() != yx.canonicalId())
+}
+
 module end;

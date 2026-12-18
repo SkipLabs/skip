@@ -44,14 +44,55 @@ class DemandKey(
   params: String = "",
   upstreams: Array<DemandKey> = Array[],
 ) extends Key, File {
+  fun compare(other: Key): Order {
+    if (Runtime.phys_eq(this, other)) return EQ();
+    other match {
+    | o @ DemandKey _ ->
+      this.opKind.compare(o.opKind) match {
+      | EQ() ->
+        this.params.compare(o.params) match {
+        | EQ() ->
+          this.upstreams.size().compare(o.upstreams.size()) match {
+          | EQ() ->
+            for (i in Range(0, this.upstreams.size())) {
+              this.upstreams[i].compare(o.upstreams[i]) match {
+              | EQ() -> void
+              | c -> return c
+              }
+            };
+            EQ()
+          | c -> c
+          }
+        | c -> c
+        }
+      | c -> c
+      }
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+
+  private fun canonicalDigest(
+    memo: mutable Ref<SortedMap<DemandKey, UInt128>>,
+  ): UInt128 {
+    memo.get().maybeGet(this) match {
+    | Some(d) -> d
+    | None() ->
+      header = `${this.opKind.length()}:${
+        this.opKind
+      }|${this.params.length()}:${this.params}|${this.upstreams.size()}`;
+      acc = XXH3.hash128String(header);
+      for (u in this.upstreams) {
+        !acc = XXH3.combine128(acc, u.canonicalDigest(memo))
+      };
+      memo.set(memo.get().set(this, acc));
+      acc
+    }
+  }
+
   fun canonicalId(): String {
-    upStr = this.upstreams.map(u -> {
-      id = u.canonicalId();
-      `${id.length()}:${id}`
-    }).join(",");
-    `${this.opKind.length()}:${this.opKind}|${this.params.length()}:${
-      this.params
-    }|[${upStr}]`
+    memo = mutable Ref<SortedMap<DemandKey, UInt128>>(SortedMap[]);
+    digest = this.canonicalDigest(memo);
+    `${this.opKind}#${digest.toStringHex()}`
   }
 
   fun toString(): String {
