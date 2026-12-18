@@ -496,3 +496,99 @@ register(
         tags=["skip", "prelude", "tagged-int"],
     )
 )
+
+
+# Realistic workloads (AST eval/rewrite, compact lexer tokens, SKStore reactive table)
+def _prep_tagged_int_workloads(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    return build_skip_bench_binary(
+        cfg,
+        tc,
+        BENCH_ROOT / "prelude" / "bench_tagged_int_workloads.sk",
+        "bench_tagged_int_workloads",
+        tag=tag,
+    )
+
+
+def _run_tagged_int_workloads(
+    bin_path: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    out: Dict[str, MetricResult] = {}
+    for mode in ("boxed", "tagged64", "narrow"):
+        cmd = [str(bin_path), mode]
+        if cfg.quick:
+            cmd.append("--quick")
+        res = run_timed_subprocess(cmd, capture_gc_stats=True)
+        parsed = parse_json_metrics(res["stdout"])
+        for k, v in parsed.items():
+            out[f"{mode}_{k}"] = v
+        if res["peak_rss_mb"] is not None:
+            out[f"{mode}_peak_rss_mb"] = MetricResult.single(
+                res["peak_rss_mb"], "MB", better="lower", regression_pct=5.0
+            )
+        gc = res.get("gc_stats") or {}
+        if "gc_peak_live_mb" in gc:
+            out[f"{mode}_gc_peak_live_mb"] = MetricResult.single(
+                gc["gc_peak_live_mb"], "MB", better="lower", regression_pct=5.0
+            )
+        if "gc_evac_objs" in gc:
+            out[f"{mode}_gc_evac_objs"] = MetricResult.single(
+                gc["gc_evac_objs"], "objs", better="lower", regression_pct=5.0
+            )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="prelude/tagged-int-workloads",
+        suite="prelude",
+        description="Realistic @tagged_int workloads: AST build/eval/rewrite, 8-byte NOSCAN lexer token stream, and SKStore reactive table (boxed vs tagged64 vs narrow)",
+        source_paths=[
+            "skiplang/compiler/src/backend/Generic.sk",
+            "skiplang/compiler/src/backend/Convert.sk",
+            "skiplang/compiler/src/backend/IR.sk",
+            "skiplang/compiler/src/backend/Shapes.sk",
+            "skiplang/compiler/src/backend/Types.sk",
+            "skiplang/compiler/src/backend/Bodies.sk",
+            "skiplang/compiler/src/backend/Layout.sk",
+            "skiplang/compiler/src/backend/Emit.sk",
+            "skiplang/compiler/src/frontend/annotations.sk",
+            "skiplang/compiler/src/frontend/skipNaming.sk",
+        ],
+        prs=[154],
+        metrics_desc=[
+            "boxed_ast_build_ms",
+            "tagged64_ast_build_ms",
+            "narrow_ast_build_ms",
+            "boxed_ast_eval_ms",
+            "tagged64_ast_eval_ms",
+            "narrow_ast_eval_ms",
+            "boxed_ast_rewrite_ms",
+            "tagged64_ast_rewrite_ms",
+            "narrow_ast_rewrite_ms",
+            "boxed_token_lex_ms",
+            "tagged64_token_lex_ms",
+            "narrow_token_lex_ms",
+            "boxed_token_scan_ms",
+            "tagged64_token_scan_ms",
+            "narrow_token_scan_ms",
+            "boxed_skstore_cold_ms",
+            "tagged64_skstore_cold_ms",
+            "narrow_skstore_cold_ms",
+            "boxed_skstore_incr_ms",
+            "tagged64_skstore_incr_ms",
+            "narrow_skstore_incr_ms",
+            "boxed_skstore_lookup_ms",
+            "tagged64_skstore_lookup_ms",
+            "narrow_skstore_lookup_ms",
+            "boxed_peak_rss_mb",
+            "tagged64_peak_rss_mb",
+            "narrow_peak_rss_mb",
+            "boxed_gc_peak_live_mb",
+            "tagged64_gc_peak_live_mb",
+            "narrow_gc_peak_live_mb",
+        ],
+        prepare_fn=_prep_tagged_int_workloads,
+        run_once_fn=_run_tagged_int_workloads,
+        tags=["skip", "prelude", "tagged-int"],
+    )
+)
