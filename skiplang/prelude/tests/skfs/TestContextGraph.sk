@@ -5070,4 +5070,59 @@ fun testOverlayContextPurgeGuardAndMapToDirsAndTopologyChecks(): void {
   T.expectEq(ov2.advanceBase(b2.clone()), SKStore.AdvanceNeedsReseed())
 }
 
+@test
+fun testOverlayContextAdvanceBaseReseedsOnStatefulOnUpdateDir(): void {
+  // Stateful `onUpdate` directories (PrefixScanDir, FixpointDir, EagerFilter,
+  // DynamicSlice) maintain auxiliary state keys; when base modifies an input
+  // feeding an `onUpdate` child, `advanceBase` must request reseed rather than
+  // silently dropping the base delta against shadowed overlay state.
+  base = SKStore.Context::mcreate{};
+  src = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_ou/src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(2)),
+    ],
+  );
+  stateDir = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_ou/state/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(3))],
+  );
+  sinkName = SKStore.DirName::create("/ov_ou/sink/");
+  SKStore.EagerDir::apply(
+    base,
+    src.dirName,
+    sinkName,
+    (_c, _w, _k, _vs) ~> void,
+    None(),
+    None(),
+    Some((c, _dirty) ~> {
+      sum = 0;
+      for ((_, vs) in c.unsafeGetEagerDir(src.dirName).unsafeGetFileIter()) {
+        for (v in vs) !sum = sum + SKStore.IntFile::type(v).value
+      };
+      stateDir.writeArray(c, SKStore.IID(0), Array[SKStore.IntFile(sum)])
+    }),
+  );
+  base.update();
+  T.expectEq(stateDir.unsafeGet(base, SKStore.IID(0)).value, 3);
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  src.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ov.update();
+  T.expectEq(stateDir.unsafeGet(ov, SKStore.IID(0)).value, 12);
+
+  // Base adds key 3 = 5 -> advanceBase must return AdvanceNeedsReseed(), and
+  // virtualMerge reseeds cleanly so stateDir[0] == 10 + 2 + 5 == 17!
+  src.writeArray(base, SKStore.IID(3), Array[SKStore.IntFile(5)]);
+  base.update();
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceNeedsReseed());
+  merged = SKStore.Context::virtualMerge(base.clone(), ov.clone());
+  T.expectEq(stateDir.unsafeGet(merged, SKStore.IID(0)).value, 17)
+}
+
 module end;

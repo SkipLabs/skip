@@ -4263,6 +4263,16 @@ mutable class Context private {
           }
         };
         if (needsReseed) return AdvanceNeedsReseed();
+        if (
+          !baseChanges.isEmpty() &&
+          newBaseDir.childDirs.any(childName ->
+            this.unsafeMaybeGetEagerDir(childName).maybe(false, childDir ->
+              childDir.hasOnUpdateFrom(dirName)
+            )
+          )
+        ) {
+          return AdvanceNeedsReseed()
+        };
         eagerDeltas.set(dirName, baseChanges)
       | _ -> void
       }
