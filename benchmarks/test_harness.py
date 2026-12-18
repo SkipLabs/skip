@@ -23,6 +23,7 @@ if str(BENCH_DIR) not in sys.path:
 import run as bench_run  # noqa: E402
 from lib import bench_harness as bh  # noqa: E402
 from lib import catalog  # noqa: E402
+from lib import ir_metrics  # noqa: E402
 
 
 def _make_result_doc(
@@ -653,6 +654,23 @@ class TestTempWorktreeSubmodules(unittest.TestCase):
 
         self.assertFalse(wt.parent.exists())
         self.assertEqual(self._worktree_entries(self.repo), {})
+
+
+class TestIrMetrics(unittest.TestCase):
+    def test_analyze_llvm_ir_text_counts_closure_defines(self) -> None:
+        sample = (
+            'define hidden i64 @"sk.foo"(i64 %x) {\n  ret i64 %x\n}\n'
+            'define hidden i64 @"sk.foo::Closure0::call"(ptr %c, i64 %x) {\n'
+            "  ret i64 %x\n}\n"
+            'define hidden void @"sk.bar::Closure1::call<Int>"(ptr %c, i64 %x) #0 {\n'
+            "  ret void\n}\n"
+            "attributes #0 = { noreturn }\n"
+        )
+        stats = ir_metrics.analyze_llvm_ir_text(sample)
+        self.assertEqual(stats["define_count"], 3)
+        self.assertEqual(stats["generic_define_count"], 1)
+        self.assertEqual(stats["noreturn_define_count"], 1)
+        self.assertEqual(stats["closure_define_count"], 2)
 
 
 if __name__ == "__main__":
