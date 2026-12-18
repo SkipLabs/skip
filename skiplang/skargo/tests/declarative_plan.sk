@@ -1723,4 +1723,103 @@ module end;
   }
 }
 
+@test
+fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(): void {
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skc_sklib_static_dup_${Time.time_ns()}`;
+  dir_a = Path.join(tmp, "a");
+  dir_b = Path.join(tmp, "b");
+  out_sklib = Path.join(tmp, "libdup.sklib");
+
+  write_file(Path.join(dir_a, "x.c"), "int fn_a(void) { return 1; }\n");
+  write_file(Path.join(dir_b, "x.c"), "int fn_b(void) { return 2; }\n");
+  write_file(Path.join(dir_b, "y.c"), "int fn_c(void) { return 3; }\n");
+  write_file(
+    Path.join(tmp, "lib.sk"),
+    "module DupLib;\nfun id(x: Int): Int { x }\nmodule end;\n",
+  );
+
+  try {
+    cc = Environ.varOpt("CC").default("clang");
+    obj_a = Path.join(dir_a, "x.o");
+    obj_b1 = Path.join(dir_b, "x.o");
+    obj_b2 = Path.join(dir_b, "y.obj");
+    lib_a = Path.join(dir_a, "libcommon.a");
+    lib_b = Path.join(dir_b, "libcommon.a");
+
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_a, "x.c"), "-o", obj_a])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_b, "x.c"), "-o", obj_b1])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_b, "y.c"), "-o", obj_b2])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array["llvm-ar", "rcs", lib_a, obj_a])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array["llvm-ar", "rcs", lib_b, obj_b1, obj_b2])
+        .fromSuccess()
+        .success(),
+    );
+
+    p_skc = System.popen{
+      args => Array[
+        "skc",
+        "--sklib-name=duplib",
+        "-o",
+        out_sklib,
+        lib_a,
+        lib_b,
+        Path.join(tmp, "lib.sk"),
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      p_skc.success(),
+      `skc --sklib-name failed:\n${p_skc.stdout}\n${p_skc.stderr}`,
+    );
+
+    p_list = System.popen{
+      args => Array["llvm-ar", "t", out_sklib],
+    }.fromSuccess();
+    T.expectTrue(p_list.success(), p_list.stderr);
+    members = p_list.stdout
+      .split("\n")
+      .map(s -> s.trim())
+      .filter(s -> !s.isEmpty())
+      .collect(Array);
+    x_members = members.filter(m -> m.endsWith("@x.o"));
+    y_members = members.filter(m -> m.endsWith("@y.obj"));
+    T.expectEq(
+      x_members.size(),
+      2,
+      `expected 2 distinct x.o members from both libcommon.a archives: ${
+        p_list.stdout
+      }`,
+    );
+    T.expectTrue(
+      x_members[0] != x_members[1],
+      `expected disambiguated x.o member names: ${p_list.stdout}`,
+    );
+    T.expectEq(
+      y_members.size(),
+      1,
+      `expected y.obj member to be preserved: ${p_list.stdout}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;
