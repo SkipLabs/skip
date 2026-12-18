@@ -1,6 +1,8 @@
 """Checks for run_backend_tests.py's sharding and unit discovery (no compiler needed)."""
 
 import argparse
+import contextlib
+import io
 import os
 from pathlib import Path
 import re
@@ -308,6 +310,113 @@ class RunTests(unittest.TestCase):
         self.assertEqual(runner.module_returncode([0, 1, 0]), 1)
         self.assertEqual(runner.module_returncode([0, -9, 0]), -9)
         self.assertEqual(runner.module_returncode([-11]), -11)
+
+
+class UnitEnvTests(unittest.TestCase):
+    def _build(self, base_env, jobs, legacy_compiler=None):
+        return runner.build_unit_env(
+            base_env,
+            jobs=jobs,
+            compiler="/tmp/wrapper-skc",
+            compiler_bin=Path("/tmp/bin/skc"),
+            sysroot=Path("/tmp/deps"),
+            legacy_compiler=legacy_compiler,
+        )
+
+    def test_concurrent_jobs_defaults_compile_workers_to_two(self):
+        for jobs in (2, 16):
+            env = self._build({"PATH": "/usr/bin"}, jobs=jobs)
+            self.assertEqual(
+                env["SKC_COMPILE_WORKERS"],
+                runner.DEFAULT_CONCURRENT_COMPILE_WORKERS,
+            )
+            self.assertEqual(env["SKC_COMPILE_WORKERS"], "2")
+            self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+            self.assertEqual(env["SKC_COMPILER_BIN"], "/tmp/bin/skc")
+            self.assertEqual(env["SKC_SYSROOT_DIR"], "/tmp/deps")
+            for selector in runner.COMPILER_SELECTORS:
+                self.assertEqual(env[selector], "/tmp/wrapper-skc")
+            self.assertNotIn("SKC_ARCHIVE_LEGACY_COMPILER", env)
+
+    def test_concurrent_jobs_preserves_explicit_compile_workers(self):
+        for explicit in ("1", "4", "8"):
+            env = self._build(
+                {"PATH": "/usr/bin", "SKC_COMPILE_WORKERS": explicit}, jobs=16
+            )
+            self.assertEqual(env["SKC_COMPILE_WORKERS"], explicit)
+
+    def test_single_job_leaves_compile_workers_unset_by_default(self):
+        env = self._build(
+            {"PATH": "/usr/bin"}, jobs=1, legacy_compiler="/tmp/legacy-skc"
+        )
+        self.assertNotIn("SKC_COMPILE_WORKERS", env)
+        self.assertEqual(env["SKC_ARCHIVE_LEGACY_COMPILER"], "/tmp/legacy-skc")
+
+        explicit_env = self._build(
+            {"PATH": "/usr/bin", "SKC_COMPILE_WORKERS": "3"}, jobs=1
+        )
+        self.assertEqual(explicit_env["SKC_COMPILE_WORKERS"], "3")
+
+    def test_main_wires_compile_workers_for_concurrent_and_single_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compiler = root / "skc"
+            compiler.write_text("#!/bin/sh\nexit 0\n")
+            compiler.chmod(0o755)
+            sysroot = root / "sysroot"
+            sysroot.mkdir()
+            (sysroot / "libstd.sklib").write_bytes(b"!<arch>\n")
+            scratch = root / "scratch"
+
+            def run_main_capture(jobs, explicit_workers=None):
+                captured = {}
+
+                def fake_run_unit(index, module, target, tools, env, unit_root):
+                    captured["workers"] = env.get("SKC_COMPILE_WORKERS")
+                    return (
+                        module,
+                        target,
+                        0,
+                        "Ran 1 test in 0.001s\nOK\n",
+                        0.0,
+                    )
+
+                base_env = dict(os.environ)
+                base_env.pop("SKC_COMPILE_WORKERS", None)
+                if explicit_workers is not None:
+                    base_env["SKC_COMPILE_WORKERS"] = explicit_workers
+                argv = [
+                    "run_backend_tests.py",
+                    "--compiler",
+                    str(compiler),
+                    "--sysroot",
+                    str(sysroot),
+                    "--scratch",
+                    str(scratch),
+                    "--jobs",
+                    str(jobs),
+                    "test_llvm_artifact_diff",
+                ]
+                with (
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(
+                        runner, "run_unit", side_effect=fake_run_unit
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    rc = runner.main()
+                self.assertEqual(rc, 0)
+                return captured["workers"]
+
+            self.assertEqual(run_main_capture(jobs=16), "2")
+            self.assertEqual(
+                run_main_capture(jobs=16, explicit_workers="5"), "5"
+            )
+            self.assertIsNone(run_main_capture(jobs=1))
+            self.assertEqual(
+                run_main_capture(jobs=1, explicit_workers="3"), "3"
+            )
 
 
 class ReactiveBackendSplitTests(unittest.TestCase):

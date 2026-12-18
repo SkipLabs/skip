@@ -34,6 +34,10 @@ COMPILER_SELECTORS = (
     "SKC_FUNCTION_TEST_COMPILER",
 )
 
+# Default per-skc clang++/lld worker cap when running multiple test units
+# concurrently (--jobs > 1), avoiding jobs * 8 thread oversubscription.
+DEFAULT_CONCURRENT_COMPILE_WORKERS = "2"
+
 # A line of unittest's --durations report: "0.022s     test_a (module.Class.test_a)".
 DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
@@ -210,6 +214,29 @@ def dedupe_modules(modules):
     return list(dict.fromkeys(modules))
 
 
+def build_unit_env(
+    base_env,
+    *,
+    jobs,
+    compiler,
+    compiler_bin,
+    sysroot,
+    legacy_compiler=None,
+):
+    """Build the environment passed to each unittest subprocess."""
+    env = dict(base_env, PYTHONDONTWRITEBYTECODE="1")
+    env.update({name: compiler for name in COMPILER_SELECTORS})
+    env["SKC_COMPILER_BIN"] = str(compiler_bin)
+    env["SKC_SYSROOT_DIR"] = str(sysroot)
+    if legacy_compiler:
+        env["SKC_ARCHIVE_LEGACY_COMPILER"] = legacy_compiler
+    if jobs > 1:
+        env.setdefault(
+            "SKC_COMPILE_WORKERS", DEFAULT_CONCURRENT_COMPILE_WORKERS
+        )
+    return env
+
+
 def run_unit(index, module, target, tools, env, root):
     unit_tmp = root / f"{index:04d}-{target}"
     unit_tmp.mkdir()
@@ -354,14 +381,19 @@ def main():
             return str(path)
 
         compiler = wrapper("skc", args.compiler)
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        env.update({name: compiler for name in COMPILER_SELECTORS})
-        env["SKC_COMPILER_BIN"] = str(args.compiler.resolve(strict=True))
-        env["SKC_SYSROOT_DIR"] = str(libraries)
-        if args.legacy_compiler:
-            env["SKC_ARCHIVE_LEGACY_COMPILER"] = wrapper(
-                "legacy-skc", args.legacy_compiler
-            )
+        legacy_compiler = (
+            wrapper("legacy-skc", args.legacy_compiler)
+            if args.legacy_compiler
+            else None
+        )
+        env = build_unit_env(
+            os.environ,
+            jobs=args.jobs,
+            compiler=compiler,
+            compiler_bin=args.compiler.resolve(strict=True),
+            sysroot=libraries,
+            legacy_compiler=legacy_compiler,
+        )
         started = time.monotonic()
         failed, durations, summary = [], [], []
         module_units = {}
