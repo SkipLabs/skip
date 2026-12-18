@@ -242,7 +242,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "12G",
             "SKC_COMPILE_WORKERS": "16",
         },
-        "caches": ["stage0"],
+        "caches": ["stage0", "stage1-deps"],
         "timeout": 90,
         "produces_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
@@ -259,7 +259,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "12G",
             "SKC_COMPILE_WORKERS": "8",
         },
-        "caches": ["stage0"],
+        "caches": ["stage0", "stage1-deps-ro"],
         "timeout": 90,
         "produces_aux_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
@@ -785,6 +785,32 @@ def cache_commands(
                 "rm -rf .stage0-runtime",
             ],
         )
+    if cache_name in ("stage1-deps", "stage1-deps-ro"):
+        save_lines = (
+            [
+                "_s1d_rc=0",
+                'bin/ci_bk_cache.sh exists "$_stage1_deps_key" || _s1d_rc=$?',
+                'if [ "$_s1d_rc" -eq 1 ]; then',
+                "  rm -rf .stage1-deps",
+                "  bin/ci_stage1_deps_cache.sh stage "
+                "skiplang/compiler/stage1/target .stage1-deps",
+                '  bin/ci_bk_cache.sh save "$_stage1_deps_key" '
+                "-C .stage1-deps skiplang/compiler/stage1/target",
+                "  rm -rf .stage1-deps",
+                "fi",
+            ]
+            if cache_name == "stage1-deps"
+            else []
+        )
+        return (
+            [
+                '_stage1_deps_key="stage1-deps-v1-'
+                '$(bin/ci_stage1_deps_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_stage1_deps_key" .',
+                "bin/ci_stage1_deps_cache.sh normalize-mtimes",
+            ],
+            save_lines,
+        )
     if cache_name == "skdb-bin":
         return (
             [
@@ -894,13 +920,17 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         archives.append(STAGE0_WORKSPACE_ARCHIVE)
 
     # On stage0-cached bootstrap jobs (`compiler`, `compiler-aux`, `stage0`),
-    # `ci_stage0_cache.sh key` reads only the parent git index and `clang++`,
-    # and the cache extracts disjoint paths (`compiler/{build,stage0}`), so
-    # restore it concurrently with the bootstrap/libbacktrace submodule clones.
+    # `ci_stage0_cache.sh key` and `ci_stage1_deps_cache.sh key` read only the
+    # parent git index and `clang++`, and the caches extract disjoint paths
+    # (`compiler/{build,stage0}` and `compiler/stage1/target`), so restore them
+    # concurrently with the bootstrap/libbacktrace submodule clones.
     overlap_stage0 = (
         "stage0" in caches
         and job.get("submodules") in ("bootstrap", True)
         and not archives
+    )
+    overlap_stage1_deps = overlap_stage0 and (
+        "stage1-deps" in caches or "stage1-deps-ro" in caches
     )
     if overlap_stage0:
         cmds.extend(
@@ -910,6 +940,15 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
                 "_p_stage0=$!",
             ]
         )
+        if overlap_stage1_deps:
+            cmds.extend(
+                [
+                    '_stage1_deps_key="stage1-deps-v1-'
+                    '$(bin/ci_stage1_deps_cache.sh key)"',
+                    'bin/ci_bk_cache.sh restore "$_stage1_deps_key" . &',
+                    "_p_stage1_deps=$!",
+                ]
+            )
         cmds.extend(submodule_lines(job.get("submodules")))
         cmds.extend(
             [
@@ -920,6 +959,13 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
                 "bin/ci_stage0_cache.sh refresh",
             ]
         )
+        if overlap_stage1_deps:
+            cmds.extend(
+                [
+                    'wait "$_p_stage1_deps"',
+                    "bin/ci_stage1_deps_cache.sh normalize-mtimes",
+                ]
+            )
     else:
         cmds.extend(
             parallel_workspace_fetch_lines(job.get("submodules"), archives)
@@ -934,7 +980,11 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     save_cmds: list[str] = []
     for cache_name in caches:
         restore_lines, save_lines = cache_commands(cache_name, key)
-        if not (overlap_stage0 and cache_name == "stage0"):
+        already_restored = (overlap_stage0 and cache_name == "stage0") or (
+            overlap_stage1_deps
+            and cache_name in ("stage1-deps", "stage1-deps-ro")
+        )
+        if not already_restored:
             cmds.extend(restore_lines)
         save_cmds.extend(save_lines)
 

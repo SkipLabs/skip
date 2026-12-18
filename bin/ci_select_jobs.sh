@@ -118,6 +118,7 @@ BIN_COMPILER_SCRIPTS=(
   bin/ci_compiler_build.sh
   bin/ci_compiler_aux.sh
   bin/ci_stage0_cache.sh
+  bin/ci_stage1_deps_cache.sh
 )
 BIN_COMPILER_TEST_SCRIPTS=(
   bin/ci_compiler_tests.sh
