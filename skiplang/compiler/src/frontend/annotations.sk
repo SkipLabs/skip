@@ -92,6 +92,22 @@ fun annotationsContain(annotations: SSet, name: String, pos: Pos): Bool {
   annotationsContainHelper(annotations, name, pos).isSome()
 }
 
+fun hasBaseRequiredAnnotation(annotations: SSet, pos: Pos): Bool {
+  if (annotations.any(a -> a.startsWith("@base_required("))) {
+    annotationError(pos, "Annotation @base_required does not take parameters")
+  };
+  annotations.contains("@base_required")
+}
+
+fun rejectBaseRequiredAnnotation(annotations: SSet, pos: Pos): void {
+  if (hasBaseRequiredAnnotation(annotations, pos)) {
+    annotationError(
+      pos,
+      "@base_required is only valid on abstract static members in a trait",
+    )
+  }
+}
+
 fun hasTaggedIntAnnotation(annotations: SSet): Bool {
   annotations.contains("@tagged_int") ||
     annotations.any(a -> a.startsWith("@tagged_int(\""))

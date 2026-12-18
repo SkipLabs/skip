@@ -1121,13 +1121,29 @@ fun check_method_defined(
   | None() -> return void
   | Some(n) -> SkipNaming.getClass(context, n)
   };
-  // method's can be abstract for base classes or traits
-  if (!(thiscd.kind is Ast.KClass())) return void;
-  // only perform the check on abstract methods in kclasses
+  // only perform the check on abstract methods
   if (!(met.body is N.Abstract())) return void;
+  isBaseRequired = hasBaseRequiredAnnotation(met.annotations, met.name.i0);
+  // methods can be abstract for traits, and for base classes unless
+  // marked @base_required
+  thiscd.kind match {
+  | Ast.KClass() -> void
+  | Ast.KBase() if (isBaseRequired) -> void
+  | Ast.KBase()
+  | Ast.KTrait() ->
+    return void
+  };
 
   error = (base: List<(FileRange, String)>) ~> {
-    msg = `Missing implementation for the method ${met.name.i1}`;
+    msg = thiscd.kind match {
+    | Ast.KBase() ->
+      `Missing implementation for the @base_required static method ${
+        met.name.i1
+      }`
+    | Ast.KClass()
+    | Ast.KTrait() ->
+      `Missing implementation for the method ${met.name.i1}`
+    };
     msgl = List.Cons(
       (thiscd.name.i0, msg),
       List.Cons((met.name.i0, "Defined here"), base),
@@ -7214,6 +7230,12 @@ fun check_deferred_call(
       void
     | ("Concrete", None(), Some _) ->
       // abstract method on concrete
+      void
+    | ("Base", None(), Some _) if (fdt.base_required) ->
+      // @base_required abstract static member on base class
+      void
+    | ("Class", None(), Some _) if (fdt.base_required) ->
+      // @base_required abstract static member on Class<_>
       void
     | (_, Some(deferred_pos), _) ->
       context_hint = tobject match {

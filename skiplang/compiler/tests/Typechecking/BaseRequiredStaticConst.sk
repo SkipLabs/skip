@@ -1,0 +1,61 @@
+module Typechecking_BaseRequiredStaticConst;
+
+trait HasTag {
+  @base_required
+  const TAG: String;
+
+  static fun tagWithPrefix(): String {
+    `tag:${static::TAG}`
+  }
+}
+
+base class BaseTag uses HasTag {
+  children =
+  | ChildTag()
+  overridable const TAG: String = "base";
+}
+
+base class SubBaseTag extends BaseTag {
+  children =
+  | SubChildTag()
+  const TAG: String = "sub";
+}
+
+base class InheritTag extends BaseTag {
+  children =
+  | InheritChildTag()
+}
+
+class ConcreteTag() uses HasTag {
+  const TAG: String = "concrete";
+}
+
+fun getTagClass<C: HasTag>(cls: Class<C>): String {
+  cls::TAG
+}
+
+fun getTagBase<C: HasTag>(cls: Base<C>): String {
+  cls::TAG
+}
+
+fun getTagConcrete<C: HasTag>(cls: Concrete<C>): String {
+  cls::TAG
+}
+
+@exptest
+fun main(): void {
+  dyn1: Class<BaseTag> = if (true) BaseTag else SubBaseTag;
+  dyn2: Class<BaseTag> = if (false) BaseTag else SubBaseTag;
+  dyn3: Class<BaseTag> = if (false) BaseTag else SubChildTag;
+  print_string(
+    `${getTagClass(BaseTag)},${getTagBase(SubBaseTag)},${getTagClass(
+      InheritTag,
+    )},${getTagConcrete(ConcreteTag)},${getTagClass(dyn1)},${getTagClass(
+      dyn2,
+    )},${getTagClass(
+      dyn3,
+    )},${BaseTag::tagWithPrefix()},${ConcreteTag::tagWithPrefix()}`,
+  )
+}
+
+module end;
