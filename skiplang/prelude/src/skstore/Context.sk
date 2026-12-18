@@ -8549,6 +8549,14 @@ class DefaultForkSynchronizer(
 
         (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
         | None() ->
+          // Overlay shell attached by `advanceBase`: if the fork wrote no local
+          // overrides or feeds on this dir, let the caller's `advanceBase`
+          // attach the live overlay shell instead of rejecting on the base
+          // dir's tick or shadowing it with an empty detached input dir.
+          if (forkLocalOnly) {
+            if (forkKeys.isEmpty() && !hasNewFeed) continue;
+            return Failure(ConcurrentFork())
+          };
           // Never resurrect a pre-existing input dir that origin deleted after `since`.
           if (
             forkDir.created < since ||

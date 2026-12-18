@@ -2835,4 +2835,76 @@ fun testContextGraphForkClonedDisjointOverridesUnionAndRebase(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphForkOverlayNewBaseDirDoesNotShadow(): void {
+  inDir = SKStore.DirName::create("/cgf_ovnew/in/");
+  extraDir = SKStore.DirName::create("/cgf_ovnew/extra/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  extraH = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    extraDir,
+  );
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    },
+  };
+  graph.addOverlayStage{id => "ov", baseStage => "base"};
+  _ = graph.run{};
+
+  // Full-graph fork: `base` creates a brand-new input dir `/cgf_ovnew/extra/`
+  // and `ov` runs `advanceBase(base)` attaching it as an overlay shell.
+  fk = graph.fork{};
+  _ = fk.run{
+    inputs => Map[
+      "base" => tx ~> {
+        _ = tx
+          .unsafeContext()
+          .mkdir(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            extraDir,
+            Array[(SKStore.IID(1), SKStore.IntFile(42))],
+          )
+      },
+    ],
+  };
+
+  // Concurrently on parent, mutate a disjoint key on `base` and run `base`+`ov`.
+  _ = graph.run{
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  };
+
+  // Merge MUST succeed and `ov` MUST see `extraDir[1] == 42` via its live
+  // overlay shell (NOT fail with ConcurrentFork and NOT shadow with an empty dir).
+  T.expectTrue(
+    fk.merge{}.isSuccess(),
+    "overlay merge with newly-created base input dir must succeed",
+  );
+  T.expectEq(
+    graph.read("base", ctx ->
+      extraH.unsafeMaybeGet(ctx, SKStore.IID(1)).map(f -> f.value)
+    ),
+    Some(42),
+  );
+  T.expectEq(
+    graph.read("ov", ctx ->
+      extraH.unsafeMaybeGet(ctx, SKStore.IID(1)).map(f -> f.value)
+    ),
+    Some(42),
+  );
+  graph.close()
+}
+
 module end;
