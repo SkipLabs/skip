@@ -186,7 +186,8 @@ private fun parseRawQueryString(
 }
 
 private fun formatSseEvent(ev: JSON.Value): String {
-  lines = ev.encode().split("\n");
+  normalized = ev.encode().replace("\r\n", "\n").replace("\r", "\n");
+  lines = normalized.split("\n");
   lines.map(l -> `data: ${l}\n`).join("") + "\n"
 }
 

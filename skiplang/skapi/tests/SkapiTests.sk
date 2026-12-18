@@ -713,4 +713,37 @@ fun testSkapiDuplicateScalarQueryParamsRejected(): void {
   }
 }
 
+private class RawJsonValue(raw: String) extends JSON.Value {
+  fun writeToStream(
+    write: String -> void,
+    _space: Int = -1,
+    _depth: Int = 0,
+  ): void {
+    write(this.raw)
+  }
+}
+
+@test
+fun testSkapiSseEventNormalizesCrAndCrlf(): void {
+  b = Skapi.ServiceBuilder::create("sse", "1.0.0", "sse", _ ~> void);
+  _ = b.stream("rawEvents", "emit multiline payload", Array[], (_, _, _) ~>
+    Success(
+      Array[RawJsonValue("line1\r\nline2\revent: injected\r\rline3\nline4")],
+    )
+  );
+  rt = b.build().open{};
+  try {
+    resp = rt.dispatchHttp("GET", "/stream/rawEvents");
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "text/event-stream");
+    T.expectFalse(resp.body.contains("\r"));
+    T.expectEq(
+      resp.body,
+      "data: line1\ndata: line2\ndata: event: injected\ndata: \ndata: line3\ndata: line4\n\n",
+    )
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
