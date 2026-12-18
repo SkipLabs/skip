@@ -211,4 +211,126 @@ fun testAsyncSwallowedTransitiveReadMarksDirPending(): void {
   }
 }
 
+// F-06: runLocked and runForked must abort pending async calls without
+// committing partial state and must clear asyncCache on committed snapshots.
+@test
+fun testAsyncBoundaryGuardsRunLockedAndRunForked(): void {
+  if (!SK.gHasContext()) {
+    SK.gContextInit(SK.Context::create{});
+  };
+  inDir = SK.DirName::create("/edge_f06_in/");
+  outLockedDir = SK.DirName::create("/edge_f06_out_locked/");
+  outForkedDir = SK.DirName::create("/edge_f06_out_forked/");
+
+  // 1) runLocked: creating an async mapped dir over non-empty data without
+  // calling update() must abort with AsyncCallsCollected and not poison state.
+  SK.runLocked(SK.Context::create{}, context ~> {
+    _ = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    )
+  });
+  lockedAborted = false;
+  try {
+    SK.runLocked(SK.Context::create{}, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      _ = inp.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        context,
+        outLockedDir,
+        (ctx, writer, k, _vs) ~> {
+          ctx.asyncCall(DoubleAsyncFn(), k) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(m) -> throw RuntimeError(m)
+          }
+        },
+      )
+    })
+  } catch {
+  | SK.AsyncCallsCollected _ -> !lockedAborted = true
+  };
+  T.expectTrue(lockedAborted, "runLocked must abort with AsyncCallsCollected");
+
+  // 2) runLocked: committing after installing asyncCache must clear asyncCache.
+  cache = TestAsyncCache().with(
+    SK.CallId::create(DoubleAsyncFn(), SK.IID(1)),
+    SK.AOk(SK.IntFile(2)),
+  );
+  SK.runLocked(SK.Context::create{}, context ~> {
+    context.!asyncCache = Some(cache);
+    inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outLockedDir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    context.update()
+  });
+  SK.withContext(context ~> {
+    T.expectTrue(
+      context.asyncCache.isNone(),
+      "runLocked must clear asyncCache before committing",
+    )
+  });
+
+  // 3) runForked: abort on pending async calls without update(), and clear
+  // asyncCache on commit.
+  forkedRes = SK.runForked(context ~> {
+    inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outForkedDir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    )
+  });
+  forkedRes match {
+  | Failure(SK.AsyncCallsCollected _) -> void
+  | Failure(exn) ->
+    T.fail(`runForked expected AsyncCallsCollected, got: ${exn.getMessage()}`)
+  | Success _ -> T.fail("runForked must not commit with pending async calls")
+  };
+
+  forkedOk = SK.runForked(context ~> {
+    context.!asyncCache = Some(cache);
+    inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      outForkedDir,
+      (ctx, writer, k, _vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), k) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(m) -> throw RuntimeError(m)
+        }
+      },
+    );
+    context.update()
+  });
+  T.expectTrue(forkedOk is Success _, "runForked succeeds with populated cache");
+  SK.withContext(context ~> {
+    T.expectTrue(
+      context.asyncCache.isNone(),
+      "runForked must clear asyncCache before committing",
+    )
+  })
+}
+
 module end;

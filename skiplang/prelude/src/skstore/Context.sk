@@ -7365,7 +7365,18 @@ untracked fun runNamedContextWithView<T>(
       };
       baseSeq = base.getMutationSeq();
       mctx = base.mclone();
-      r = f(mctx, NamedContextsView(contexts0));
+      r = try {
+        f(mctx, NamedContextsView(contexts0))
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        mctx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runNamedContextWithView with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      mctx.finishAsyncTransaction();
       if (mctx.getMutationSeq() == baseSeq) {
         (r, true, true)
       } else {
@@ -7574,7 +7585,18 @@ fun runLocked(
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
-    f(context);
+    try {
+      f(context)
+    } catch {
+    | exn @ AsyncCallsCollected _ -> throw exn
+    | AsyncCallPending() ->
+      context.throwIfAsyncCallsPending();
+      invariant_violation(
+        "AsyncCallPending reached runLocked with no recorded async calls",
+      )
+    | exn -> throw exn
+    };
+    context.finishAsyncTransaction();
     committed = context.clone();
     threshold = committed.getMemoryStrategy() match {
     | MSPersistent{compactThreshold => t} -> t
@@ -8588,6 +8610,7 @@ class DefaultForkSynchronizer(
         }
       }
     };
+    merged.finishAsyncTransaction();
     (mergedSnap, newMergedPostponables) = merged
       .clone()
       .clearForkPostponables();
@@ -8655,11 +8678,12 @@ fun synchronizeForkNoGc(
           // and the pre-sync `fork.context` so any nested child fork cannot
           // observe an ABA tick collision (`start == child.update`).
           minTick = max(tick, fork.context.getTick());
-          if (syncClean.getTick() <= minTick) {
-            m = syncClean.mclone();
+          m = syncClean.mclone();
+          m.finishAsyncTransaction();
+          if (m.getTick() <= minTick) {
             m.ensureTickAfter(minTick);
-            !syncClean = m.clone()
           };
+          !syncClean = m.clone();
           todo = mutable Vector[];
           remaining = if (synchronizer.replacesForkPostponables()) {
             fork.context
@@ -8782,6 +8806,7 @@ fun mergeForkNoGc(
       | Success(merged) ->
         try {
           new_context = merged.mclone();
+          new_context.finishAsyncTransaction();
           new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
           new_context.filterPersistents(origin, settings.persistentsFilter);
           new_context.filterGlobals(origin, settings.globalsFilter);
@@ -9038,7 +9063,19 @@ fun runForked<T: frozen>(
     baseMeta = Some(originSnap.forkMetaBaseline());
     forkCtx = originSnap.mclone();
     value = try {
-      f(forkCtx)
+      v = try {
+        f(forkCtx)
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        forkCtx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runForked with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      forkCtx.finishAsyncTransaction();
+      v
     } catch {
     | exn ->
       try {
@@ -9143,6 +9180,7 @@ fun runForked<T: frozen>(
     | Success(merged) ->
       try {
         new_context = merged.mclone();
+        new_context.finishAsyncTransaction();
         new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
         new_context.filterPersistents(merged, settings.persistentsFilter);
         new_context.filterGlobals(merged, settings.globalsFilter);
