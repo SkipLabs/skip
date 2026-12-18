@@ -366,7 +366,7 @@ fun computeArea(_shape: Shape, _cb: (x: Int) ~> Float): Float {
 
 @cpp_export("make_point")
 @wasm_export("make_point_wasm")
-fun makePoint(x: Float, y: Float = 0.0): Point {
+fun makePoint(x: Float, y: Float): Point {
   Point(x, y)
 }
 
@@ -395,7 +395,7 @@ fun init(): Int {
 module end;
 
 @bind
-fun greet{name: String, excited: Bool = false}: String {
+fun greet{name: String, excited: Bool}: String {
   if (excited) name else name
 }
 
@@ -431,15 +431,17 @@ assert cb_ty["purity"] == "pure"
 assert cb_ty["tracking"] == "tracked"
 assert cb_ty["params"][0]["named"] is False
 assert greet["annotations"] == ["bind"]
+# Named FFI parameters are emitted in alphabetical Convert.flattenParams order
+assert [p["name"] for p in greet["params"]] == ["excited", "name"], greet["params"]
 assert greet["params"][0]["named"] is True
 assert greet["params"][0]["has_default"] is False
 assert greet["params"][1]["named"] is True
-assert greet["params"][1]["has_default"] is True
+assert greet["params"][1]["has_default"] is False
 assert make_point["annotations"] == ["cpp_export"]
 assert make_point["params"][0]["named"] is False
 assert make_point["params"][0]["has_default"] is False
 assert make_point["params"][1]["named"] is False
-assert make_point["params"][1]["has_default"] is True
+assert make_point["params"][1]["has_default"] is False
 assert [i["symbol"] for i in abi["imports"]] == [
     "host_notify",
     "shared_ext",
@@ -1175,6 +1177,8 @@ PY
 #      AbiEmit, Roots, and Emit (matching symbol names in LLVM IR & abi.json).
 run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare its allocation contract'
 run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
+run_abi_neg export_default_param '@export("f") fun f(x: Int = 0): Int { x }' 'cannot have default parameter values'
+run_abi_neg bind_export_default '@bind("f") fun f{a: Int, b: Int = 1}: Int { a }' 'cannot have default parameter values'
 
 cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
 @bind("host_mul")

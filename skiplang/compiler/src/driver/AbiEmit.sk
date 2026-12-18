@@ -248,6 +248,16 @@ private fun classifyCallable(
         `Cannot export generic function ${skipName} across FFI boundary`,
       )
     };
+    f.params.each(p -> {
+      if (p.value.isSome()) {
+        SkipError.error(
+          p.name.pos,
+          `FFI ${direction} ${skipName} cannot have default parameter values (parameter '${
+            p.name.id
+          }')`,
+        )
+      }
+    });
     mode = modeOpt.default("sync");
     mode match {
     | "async_worker" if (direction != "export") ->
@@ -574,6 +584,7 @@ private fun paramsToJson(
   params: Parameters<I.Parameter>,
   refs: mutable UnorderedSet<String>,
   receiverParam: ?I.Parameter = None(),
+  sortNamedAlphabetically: Bool = false,
 ): JSON.Array {
   arr = mutable Vector<JSON.Value>[];
   pushParam = (p: I.Parameter, isNamed: Bool) -> {
@@ -589,13 +600,27 @@ private fun paramsToJson(
   };
   receiverParam.each(recv -> pushParam(recv, false));
   pushNamed = (pm: UMap<I.Parameter>) -> {
-    sorted = mutable Vector<(Int, I.Parameter)>[];
-    for (_ => p in pm) {
-      sorted.push((p.index, p))
-    };
-    sorted.sortBy(x ~> x.i0);
-    for ((_, p) in sorted) {
-      pushParam(p, true)
+    if (sortNamedAlphabetically) {
+      // Backend lowering (`Convert.flattenParams`) lays out named parameters
+      // in `UMap` alphabetical key order, so FFI callable ABI entries must
+      // emit them in that exact order.
+      sorted = mutable Vector<(String, I.Parameter)>[];
+      for (_ => p in pm) {
+        sorted.push((p.name.id, p))
+      };
+      sorted.sortBy(x ~> x.i0);
+      for ((_, p) in sorted) {
+        pushParam(p, true)
+      }
+    } else {
+      sorted = mutable Vector<(Int, I.Parameter)>[];
+      for (_ => p in pm) {
+        sorted.push((p.index, p))
+      };
+      sorted.sortBy(x ~> x.i0);
+      for ((_, p) in sorted) {
+        pushParam(p, true)
+      }
     }
   };
   params match {
@@ -667,7 +692,7 @@ private fun funEntryToJson(
       Vector::createFromItems(entry.tparams.map(tp -> JSON.String(tp.name.id))),
     ),
     "tparam_constraints" => tparamConstraintsToJson(entry.tparams, refs),
-    "params" => paramsToJson(f.params, refs, entry.receiverParam),
+    "params" => paramsToJson(f.params, refs, entry.receiverParam, true),
     "return_type" => typeToJson(f.return_, refs),
   ]
 }
