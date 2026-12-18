@@ -64,8 +64,84 @@ fun etaNeverToInt(f: () -> never): () -> Int {
   () -> f()
 }
 
+base class EtaAnimal {
+  fun name(): String;
+}
+
+class EtaDog(n: String) extends EtaAnimal {
+  fun name(): String {
+    this.n
+  }
+}
+
+@no_inline
+fun etaCovariant(f: (Int) ~> EtaDog): (Int) ~> EtaAnimal {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaContravariant(f: (EtaAnimal) ~> String): (EtaDog) ~> String {
+  d ~> f(d)
+}
+
+@no_inline
+fun etaRoToMut(f: (readonly Vector<Int>) ~> Int): (mutable Vector<Int>) ~> Int {
+  v ~> f(v)
+}
+
+@no_inline
+fun etaGeneric<T>(f: (T) ~> T): (T) ~> T {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaTrait<T: Show>(f: (T) ~> String): (T) ~> String {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaTparam<F: (Int) ~> Int>(f: F): (Int) ~> Int {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaNested(f: (Int) ~> Int): () ~> (Int) ~> Int {
+  () ~> (x ~> f(x))
+}
+
+@no_inline
+fun etaNestedMutated(): Int {
+  f: (Int) ~> Int = x ~> x + 1;
+  make = () -> (x -> f(x));
+  !f = x ~> x + 100;
+  make()(5)
+}
+
+@no_inline
+fun etaGen(f: (Int) ~> mutable Iterator<Int>): (Int) ~> mutable Iterator<Int> {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaYield(f: (Int) ~> Int): (Int) ~> mutable Iterator<Int> {
+  x ~> {
+    yield f(x)
+  }
+}
+
+@no_inline
+untracked fun etaPureTrackedToUntracked(f: Int ~> Int): untracked Int ~> Int {
+  untracked x ~> f(x)
+}
+
+@no_inline
+untracked fun etaDiamond(f: Int ~> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
 @exptest
-fun main(): void {
+@allow_tracked_call
+untracked fun main(): void {
   print_string(eta0(() -> 42)().toString());
   print_string(eta1(x -> x * 3)(7).toString());
   print_string(eta2((a, b) -> `${a}:${b}`)(1, "hi"));
@@ -74,7 +150,22 @@ fun main(): void {
   print_string(etaPureToImpure(x ~> x + 10)(5).toString());
   print_string(etaSwapped((a, b) -> a - b)(10, 3).toString());
   print_string(etaMutated().toString());
-  _ = etaTrackedToUntracked;
+  print_string(etaTrackedToUntracked(x -> x + 1)(4).toString());
+  print_string(etaPureTrackedToUntracked(x ~> x + 2)(4).toString());
+  print_string(etaDiamond(x ~> x + 3)(4).toString());
+  print_string(etaCovariant(i ~> EtaDog(`d${i}`))(7).name());
+  print_string(etaContravariant(a ~> a.name())(EtaDog("rex")));
+  mv = mutable Vector[1, 2, 3];
+  print_string(etaRoToMut(xs ~> xs.size())(mv).toString());
+  print_string(etaGeneric((x: Int) ~> x * 2)(21).toString());
+  print_string(etaTrait((x: Int) ~> `s:${x}`)(9));
+  print_string(etaTparam(x ~> x + 3)(4).toString());
+  print_string(etaNested(x ~> x * 3)()(7).toString());
+  print_string(etaNestedMutated().toString());
+  print_string(
+    etaGen(n ~> Range(0, n).values())(3).collect(Array).size().toString(),
+  );
+  print_string(etaYield(n ~> n + 5)(10).next().fromSome().toString());
 
   nf: () -> never = () -> throw EtaExn("eta-never");
   c1 = try {
