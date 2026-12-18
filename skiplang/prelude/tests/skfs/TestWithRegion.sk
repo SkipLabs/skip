@@ -197,7 +197,22 @@ fun testDeprecatedRegionHelpers(): void {
       ),
     )
   );
-  T.expectEq(initG, (Some(99), Some(2)))
+  T.expectEq(initG, (Some(99), Some(2)));
+
+  // Returning a caught Failure(exn) normally through withObstack must clear
+  // runtime exception scratch state before tearing down the obstack.
+  caughtRes = SKStore.withObstack(() ~> {
+    try {
+      throw RuntimeError("caught-inside-obstack");
+      Success(0)
+    } catch {
+    | exn -> Failure(exn)
+    }
+  });
+  caughtRes match {
+  | Failure(exn) -> T.expectEq(exn.getMessage(), "caught-inside-obstack")
+  | Success _ -> T.fail("expected Failure(exn) from withObstack")
+  }
 }
 
 module end;

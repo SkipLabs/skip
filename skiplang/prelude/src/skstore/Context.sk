@@ -9022,6 +9022,9 @@ fun withObstack<T: frozen>(f: () ~> T): T {
     replaceExn(exn, cexn);
     throw cexn
   };
+  // Clear any caught exception retained in Wasm32 `exn` / `sk_gc_exn_root`
+  // (e.g. when `f` catches and returns `Failure(exn)`) before destroying `pos`.
+  clearExn();
   destroyObstackWithValue(pos, res)
 }
 
@@ -9040,6 +9043,7 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
       replaceExn(cexn, cexn2);
       throw cexn2
     };
+    clearExn();
     (nextRaw, keepGoing) = destroyObstackWithValue(pos, res);
     if (!keepGoing) {
       return destroyObstackWithValue(stateSaved, nextRaw)
@@ -9068,8 +9072,13 @@ fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
     replaceExn(exn, cexn);
     throw cexn
   };
-  gUnsafeFree(contexts);
-  destroyObstackWithValue(pos, res)
+  clearExn();
+  out = try {
+    destroyObstackWithValue(pos, res)
+  } finally {
+    gUnsafeFree(contexts)
+  };
+  out
 }
 
 // Run `f` on an ephemeral fork of `fork` outside the global lock, then merge
