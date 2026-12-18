@@ -242,7 +242,12 @@ bin/merge-bot.sh dependabot run                 # headless full watch (Job A + J
 - `bin/merge-bot.sh --help` — commands and exit codes (10 conflicts /
   non-trivial skip, 11 not processable, 12 required CI failed, 13 wait
   timeout, 14 auto-merge off, 15 staled/`BEHIND`).
+- `bin/merge-bot.sh check-main` / `fix-main [--force]` — inspect `main` CI
+  health (`MERGE_BOT_MAIN_CI_CHECK_INTERVAL`, default 120s) and proactively
+  diagnose/open a reviewable fix PR when `main` is broken
+  (`MERGE_BOT_MAIN_CI_AUTO_FIX=1`; TUI key `M`).
 - `references/fix-conflicts.md` — conflict-fixer brief.
 - `references/fix-ci.md` — CI-fixer brief.
+- `references/fix-main-ci.md` — proactive broken-`main` CI-fixer brief.
 - `references/review-dependabot.md` — Dependabot security-bump review brief.
 - this repo's contributor docs, "Merge bot" section (HACKING.md here).
