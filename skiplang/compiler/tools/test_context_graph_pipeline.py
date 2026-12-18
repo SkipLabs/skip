@@ -1423,6 +1423,57 @@ source = {json.dumps(str(c_src))}
             "42",
         )
 
+    def test_init_data_relinks_on_same_mtime_static_archive_edit(self):
+        c_src = self.write(
+            "lib.c",
+            "#include <stdint.h>\nint64_t arc_val(void) { return 11; }\n",
+        )
+        obj = self.root / "lib.o"
+        archive = self.root / "libarc.a"
+        fixed_mtime = 946684900
+
+        def build_archive(val):
+            c_src.write_text(
+                f"#include <stdint.h>\nint64_t arc_val(void) {{ return {val}; }}\n"
+            )
+            subprocess.run(
+                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
+            )
+            if archive.exists():
+                archive.unlink()
+            subprocess.run(
+                ["llvm-ar", "rcs", str(archive), str(obj)], check=True
+            )
+            os.utime(archive, (fixed_mtime, fixed_mtime))
+
+        build_archive(11)
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("arc_val")\n@no_alloc\nnative fun arcVal(): Int;\n'
+            "fun main(): void { print_string(`${arcVal()}`) }\n",
+        )
+        out_bin = self.root / "target" / "arc_app"
+        legacy_db = self.root / "target" / "legacy.db"
+        common = [str(app), str(archive), "-o", str(out_bin)]
+        self.run_skc(["--init", str(legacy_db), *common])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "11",
+        )
+
+        # Rebuild static archive with new symbol value but identical restored
+        # mtime: --data must hash the archive content and relink!
+        build_archive(22)
+        self.run_skc(["--data", str(legacy_db), *common])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "22",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

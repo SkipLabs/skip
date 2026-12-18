@@ -379,7 +379,7 @@ fun graph(
 }
 
 class StaticLibsFile(
-  stamps: Array<(String, Int)>,
+  hashes: Array<(String, String)>,
   linkArgs: Array<String> = Array[],
   objectHashes: Array<(String, String)> = Array[],
 ) extends SKStore.File
@@ -446,8 +446,15 @@ fun writeBackendInputs(
     SKStore.IID(0),
     Array[ConfigFile(config.backendConfig())],
   );
-  stamps = config.static_libraries.map(p ->
-    (p, FileSystem.getLastModificationTime(p))
+  hashes = config.static_libraries.map(p ->
+    (
+      p,
+      if (FileSystem.exists(p)) {
+        BuildManifest.hashFileOnDisk(p)
+      } else {
+        "missing"
+      },
+    )
   );
   SKStore.EHandle(
     SKStore.IID::keyType,
@@ -456,7 +463,7 @@ fun writeBackendInputs(
   ).writeArray(
     context,
     SKStore.IID(0),
-    Array[StaticLibsFile(stamps, config.link_args, objectHashes)],
+    Array[StaticLibsFile(hashes, config.link_args, objectHashes)],
   )
 }
 
