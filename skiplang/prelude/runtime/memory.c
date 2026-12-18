@@ -187,25 +187,15 @@ static int sk32_drain_one_large_block(void** table, sk32_seg_t** dst_list,
   return 0;
 }
 
-static int sk32_drain_smaller_large_blocks(void** table, size_t limit_ext_bytes,
-                                           sk32_seg_t** dst_list,
-                                           uint32_t* dst_count) {
-  int reclaimed = 0;
+static int sk32_has_smaller_large_blocks(void** table, size_t limit_ext_bytes) {
   for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
-    void** blk = (void**)table[s];
-    if (blk == NULL) continue;
+    if (table[s] == NULL) continue;
     size_t chunk_sz = sk_size_of_slot((slot_t)s);
     size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
     if (ext_bytes >= limit_ext_bytes) break;
-    table[s] = NULL;
-    while (blk != NULL) {
-      void** next = (void**)*blk;
-      sk32_reclaim_large_block_to(blk, ext_bytes, dst_list, dst_count);
-      reclaimed = 1;
-      blk = next;
-    }
+    return 1;
   }
-  return reclaimed;
+  return 0;
 }
 
 // 4 GiB / 64 KiB = 65536 segments -> 1024 x 64-bit words = 8 KiB static bitmap.
@@ -250,6 +240,68 @@ static void sk32_mark_segs_bitmap(sk32_seg_t* head, size_t* min_word,
   }
 }
 
+static void sk32_mark_large_table_bitmap(void** table, size_t limit_ext_bytes,
+                                         size_t* min_word, size_t* max_word,
+                                         size_t* seen) {
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
+    void** blk = (void**)table[s];
+    if (blk == NULL) continue;
+    size_t chunk_sz = sk_size_of_slot((slot_t)s);
+    size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    if (ext_bytes >= limit_ext_bytes) break;
+    size_t blk_segs = ext_bytes / SK32_SEG_SIZE;
+    while (blk != NULL) {
+      size_t idx = (size_t)((uintptr_t)blk >> 16);
+      if (idx < SK32_MAX_SEGS && blk_segs <= SK32_MAX_SEGS - idx) {
+        for (size_t i = 0; i < blk_segs; i++) {
+          size_t seg_idx = idx + i;
+          size_t word = seg_idx >> 6;
+          sk32_coalesce_bitmap[word] |= UINT64_C(1) << (seg_idx & 63);
+          if (word < *min_word) *min_word = word;
+          if (word > *max_word) *max_word = word;
+        }
+        *seen += blk_segs;
+      }
+      blk = (void**)*blk;
+    }
+  }
+}
+
+static int sk32_find_bitmap_run(size_t min_word, size_t max_word, size_t need,
+                                size_t* out_start) {
+  size_t run_start = 0;
+  size_t run_len = 0;
+  for (size_t w = min_word; w <= max_word; w++) {
+    uint64_t bits = sk32_coalesce_bitmap[w];
+    if (bits == 0) {
+      run_len = 0;
+      continue;
+    }
+    if (bits == UINT64_MAX) {
+      if (run_len == 0) run_start = w << 6;
+      run_len += 64;
+      if (run_len >= need) {
+        *out_start = run_start;
+        return 1;
+      }
+      continue;
+    }
+    for (size_t b = 0; b < 64; b++) {
+      if ((bits >> b) & 1U) {
+        if (run_len == 0) run_start = (w << 6) + b;
+        run_len++;
+        if (run_len >= need) {
+          *out_start = run_start;
+          return 1;
+        }
+      } else {
+        run_len = 0;
+      }
+    }
+  }
+  return 0;
+}
+
 static void sk32_unlink_seg_range(sk32_seg_t** list, uint32_t* count,
                                   size_t run_start, size_t run_end) {
   sk32_seg_t** pp = list;
@@ -264,6 +316,43 @@ static void sk32_unlink_seg_range(sk32_seg_t** list, uint32_t* count,
       if (count != NULL) (*count)--;
     } else {
       pp = &seg->next;
+    }
+  }
+}
+
+static void sk32_unlink_large_range(void** table, size_t limit_ext_bytes,
+                                    size_t run_start, size_t run_end,
+                                    sk32_seg_t** rem_segs,
+                                    uint32_t* rem_count) {
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1; s++) {
+    if (table[s] == NULL) continue;
+    size_t chunk_sz = sk_size_of_slot((slot_t)s);
+    size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    if (ext_bytes >= limit_ext_bytes) break;
+    size_t blk_segs = ext_bytes / SK32_SEG_SIZE;
+    void** pp = &table[s];
+    while (*pp != NULL) {
+      void** blk = (void**)*pp;
+      size_t b_start = (size_t)((uintptr_t)blk >> 16);
+      size_t b_end = b_start + blk_segs;
+      if (b_start < run_end && b_end > run_start) {
+        *pp = *blk;
+        if (pp != &table[s]) {
+          sk_persistent_write((char*)pp, sizeof(*pp));
+        }
+        if (b_start < run_start) {
+          sk32_reclaim_large_block_to((void*)(uintptr_t)(b_start << 16),
+                                      (run_start - b_start) * SK32_SEG_SIZE,
+                                      rem_segs, rem_count);
+        }
+        if (b_end > run_end) {
+          sk32_reclaim_large_block_to((void*)(uintptr_t)(run_end << 16),
+                                      (b_end - run_end) * SK32_SEG_SIZE,
+                                      rem_segs, rem_count);
+        }
+      } else {
+        pp = blk;
+      }
     }
   }
 }
@@ -293,37 +382,9 @@ static void* sk32_coalesce_free_segs_for(int is_persistent, size_t ext_bytes) {
   if (seen < need || min_word >= SK32_BITMAP_WORDS) return NULL;
 
   size_t run_start = 0;
-  size_t run_len = 0;
-  int found = 0;
-  for (size_t w = min_word; w <= max_word && !found; w++) {
-    uint64_t bits = sk32_coalesce_bitmap[w];
-    if (bits == 0) {
-      run_len = 0;
-      continue;
-    }
-    if (bits == UINT64_MAX) {
-      if (run_len == 0) run_start = w << 6;
-      run_len += 64;
-      if (run_len >= need) {
-        found = 1;
-        break;
-      }
-      continue;
-    }
-    for (size_t b = 0; b < 64; b++) {
-      if ((bits >> b) & 1U) {
-        if (run_len == 0) run_start = (w << 6) + b;
-        run_len++;
-        if (run_len >= need) {
-          found = 1;
-          break;
-        }
-      } else {
-        run_len = 0;
-      }
-    }
+  if (!sk32_find_bitmap_run(min_word, max_word, need, &run_start)) {
+    return NULL;
   }
-  if (!found) return NULL;
 
   size_t run_end = run_start + need;
   if (is_persistent && sk32_quarantine_p_seg_count > 0) {
@@ -332,6 +393,58 @@ static void* sk32_coalesce_free_segs_for(int is_persistent, size_t ext_bytes) {
   }
   sk32_unlink_seg_range(&sk32_free_segs, &sk32_free_seg_count, run_start,
                         run_end);
+  return (void*)(uintptr_t)(run_start << 16);
+}
+
+// Non-destructive OOM fallback: marks both free 64 KiB segments and smaller
+// large free blocks into `sk32_coalesce_bitmap` without unlinking anything.
+// Only if a contiguous run of `ext_bytes` exists are the overlapping segments
+// and large blocks unlinked (with any protruding boundary segments reclaimed),
+// leaving all unrelated large blocks intact on their per-slot free lists.
+static void* sk32_coalesce_with_large_blocks(int is_persistent,
+                                             size_t ext_bytes) {
+  size_t need = ext_bytes / SK32_SEG_SIZE;
+  if (need == 0 || need > SK32_MAX_SEGS) return NULL;
+  int has_large = sk32_has_smaller_large_blocks(sk32_large_free, ext_bytes) ||
+                  (is_persistent &&
+                   sk32_has_smaller_large_blocks(sk32_p_large_free, ext_bytes));
+  if (!has_large) return NULL;
+
+  memset(sk32_coalesce_bitmap, 0, sizeof(sk32_coalesce_bitmap));
+  size_t min_word = SK32_BITMAP_WORDS;
+  size_t max_word = 0;
+  size_t seen = 0;
+  if (is_persistent && sk32_quarantine_p_seg_count > 0) {
+    sk32_mark_segs_bitmap(sk32_quarantine_p_segs, &min_word, &max_word, &seen);
+  }
+  sk32_mark_segs_bitmap(sk32_free_segs, &min_word, &max_word, &seen);
+  if (is_persistent) {
+    sk32_mark_large_table_bitmap(sk32_p_large_free, ext_bytes, &min_word,
+                                 &max_word, &seen);
+  }
+  sk32_mark_large_table_bitmap(sk32_large_free, ext_bytes, &min_word, &max_word,
+                               &seen);
+  if (seen < need || min_word >= SK32_BITMAP_WORDS) return NULL;
+
+  size_t run_start = 0;
+  if (!sk32_find_bitmap_run(min_word, max_word, need, &run_start)) {
+    return NULL;
+  }
+
+  size_t run_end = run_start + need;
+  if (is_persistent && sk32_quarantine_p_seg_count > 0) {
+    sk32_unlink_seg_range(&sk32_quarantine_p_segs, &sk32_quarantine_p_seg_count,
+                          run_start, run_end);
+  }
+  sk32_unlink_seg_range(&sk32_free_segs, &sk32_free_seg_count, run_start,
+                        run_end);
+  if (is_persistent) {
+    sk32_unlink_large_range(sk32_p_large_free, ext_bytes, run_start, run_end,
+                            &sk32_quarantine_p_segs,
+                            &sk32_quarantine_p_seg_count);
+  }
+  sk32_unlink_large_range(sk32_large_free, ext_bytes, run_start, run_end,
+                          &sk32_free_segs, &sk32_free_seg_count);
   return (void*)(uintptr_t)(run_start << 16);
 }
 
@@ -435,18 +548,8 @@ static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc,
           }
         }
       }
-      int drained = 0;
-      if (is_persistent) {
-        drained |= sk32_drain_smaller_large_blocks(
-            sk32_p_large_free, bytes, &sk32_quarantine_p_segs,
-            &sk32_quarantine_p_seg_count);
-      }
-      drained |= sk32_drain_smaller_large_blocks(
-          sk32_large_free, bytes, &sk32_free_segs, &sk32_free_seg_count);
-      if (drained) {
-        coalesced = sk32_coalesce_free_segs_for(is_persistent, bytes);
-        if (coalesced != NULL) return coalesced;
-      }
+      coalesced = sk32_coalesce_with_large_blocks(is_persistent, bytes);
+      if (coalesced != NULL) return coalesced;
     }
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
   }

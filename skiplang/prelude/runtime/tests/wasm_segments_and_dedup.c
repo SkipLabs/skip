@@ -589,11 +589,150 @@ int check_wasm_segments_and_dedup(void) {
     void* got = sk_malloc(256 * 1024);
     heap_end = saved_end;
     sk_memory_set_gc_oom_hook(NULL);
-    // Only pre-GC scan (1) + post-drain scan (1) = 2 (not 4).
-    if (got != a || sk32_coalesce_bitmap_scans != 2) return 53;
+    // Only the pre-GC segment scan ran (1); post-GC & bump_segs entry skipped.
+    if (got != a || sk32_coalesce_bitmap_scans != 1) return 53;
     sk_free_size(got, 256 * 1024);
 
     for (int i = 0; i < 4; i++) sk_free_size(guards[i], SK32_SEG_SIZE);
+    for (size_t i = 0; i < lg_n; i++) {
+      sk_free_size(lg_held[i], lg_sz[i]);
+    }
+    for (size_t i = 0; i < seg_n; i++) {
+      sk_free_size(seg_held[i], SK32_SEG_SIZE);
+    }
+  }
+
+  // 13. Non-destructive bitmap coalescing of smaller large blocks: preserves
+  //     unrelated intact large blocks, reclaims protruding boundary segments,
+  //     does zero mutation on failure, and enforces quarantine isolation.
+  {
+    void* seg_held[128];
+    size_t seg_n = 0;
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    if (sk32_free_segs != NULL) return 54;
+    void* lg_held[64];
+    size_t lg_sz[64];
+    size_t lg_n = 0;
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+
+    // (a) Selective preservation: unrelated 128 KiB block stays intact on
+    //     sk32_large_free while two adjacent 128 KiB blocks coalesce to 256
+    //     KiB.
+    void* a = sk_malloc(128 * 1024);
+    void* b = sk_malloc(128 * 1024);
+    void* sep = sk_malloc(SK32_SEG_SIZE);
+    void* other = sk_malloc(128 * 1024);
+    sk_free_size(a, 128 * 1024);
+    sk_free_size(b, 128 * 1024);
+    sk_free_size(other, 128 * 1024);
+    unsigned char* saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* merged = sk_malloc(256 * 1024);
+    heap_end = saved_end;
+    slot_t slot128 = sk_slot_of_size(128 * 1024);
+    if (merged != a || sk32_large_free[slot128] != other ||
+        sk32_free_seg_count != 0) {
+      return 55;
+    }
+    void* other_reused = sk_malloc(128 * 1024);
+    if (other_reused != other) return 56;
+    sk_free_size(merged, 256 * 1024);
+    sk_free_size(other_reused, 128 * 1024);
+    sk_free_size(sep, SK32_SEG_SIZE);
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+
+    // (b) Protruding suffix split: 128 KiB + 64 KiB + 192 KiB -> 256 KiB
+    //     leaves exact 2 protruding 64 KiB segments in sk32_free_segs.
+    void* p0 = sk_malloc(128 * 1024);
+    void* p1 = sk_malloc(SK32_SEG_SIZE);
+    void* p2 = sk_malloc(192 * 1024);
+    sk_free_size(p0, 128 * 1024);
+    sk_free_size(p1, SK32_SEG_SIZE);
+    sk_free_size(p2, 192 * 1024);
+    saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* m256 = sk_malloc(256 * 1024);
+    heap_end = saved_end;
+    if (m256 != p0 || sk32_free_seg_count != 2) return 57;
+    void* r0 = sk_malloc(SK32_SEG_SIZE);
+    void* r1 = sk_malloc(SK32_SEG_SIZE);
+    if (sk32_free_seg_count != 0) return 58;
+    sk_free_size(r0, SK32_SEG_SIZE);
+    sk_free_size(r1, SK32_SEG_SIZE);
+    sk_free_size(m256, 256 * 1024);
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+
+    // (c) Non-destructive on failure: two non-contiguous 128 KiB blocks stay
+    //     intact when no 256 KiB contiguous run exists.
+    void* nc1 = sk_malloc(128 * 1024);
+    void* mid_guard = sk_malloc(SK32_SEG_SIZE);
+    void* nc2 = sk_malloc(128 * 1024);
+    sk_free_size(nc1, 128 * 1024);
+    sk_free_size(nc2, 128 * 1024);
+    if (sk32_coalesce_with_large_blocks(0, 256 * 1024) != NULL) return 59;
+    if (sk32_free_seg_count != 0 || sk32_large_free[slot128] == NULL) return 60;
+    void* got1 = sk_malloc(128 * 1024);
+    void* got2 = sk_malloc(128 * 1024);
+    if (!((got1 == nc1 && got2 == nc2) || (got1 == nc2 && got2 == nc1))) {
+      return 61;
+    }
+    sk_free_size(got1, 128 * 1024);
+    sk_free_size(got2, 128 * 1024);
+    sk_free_size(mid_guard, SK32_SEG_SIZE);
+    while (sk32_free_segs != NULL && seg_n < 128) {
+      seg_held[seg_n++] = sk_malloc(SK32_SEG_SIZE);
+    }
+    for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT - 1 && lg_n < 64; s++) {
+      while (sk32_large_free[s] != NULL && lg_n < 64) {
+        size_t sz = sk_size_of_slot((slot_t)s);
+        lg_sz[lg_n] = sz;
+        lg_held[lg_n++] = sk_malloc(sz);
+      }
+    }
+
+    // (d) Quarantine isolation across sk32_p_large_free + sk32_large_free.
+    sk_memory_set_gc_oom_hook(dummy_gc_oom_hook);
+    void* qp128 = sk_palloc(128 * 1024);
+    void* np128 = sk_malloc(128 * 1024);
+    sk_pfree_size(qp128, 128 * 1024);
+    sk_free_size(np128, 128 * 1024);
+    if (sk32_coalesce_with_large_blocks(0, 256 * 1024) != NULL) return 62;
+    if (sk32_p_large_free[slot128] != qp128) return 63;
+    saved_end = heap_end;
+    heap_end = bump_pointer;
+    void* p256 = sk_palloc(256 * 1024);
+    heap_end = saved_end;
+    if (p256 != qp128) return 64;
+    sk_pfree_size(p256, 256 * 1024);
+    sk_memory_release_persistent_quarantine();
+    sk_memory_set_gc_oom_hook(NULL);
+
     for (size_t i = 0; i < lg_n; i++) {
       sk_free_size(lg_held[i], lg_sz[i]);
     }
