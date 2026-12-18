@@ -455,7 +455,10 @@ PACKAGE_MODES: dict[str, dict[str, Any]] = {
     },
     "tests": {
         "size": "medium",
-        "env": {"SKIP_CAPACITY": "3G"},
+        "env": {
+            "SKIP_CAPACITY": "3G",
+            "SKC_COMPILE_WORKERS": "4",
+        },
     },
 }
 
@@ -469,6 +472,8 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
         "timeout": 30,
     },
 }
+
+DEV_PKG_DEPS_WRITERS = frozenset({"skiplang/sktest", "skiplang/prelude"})
 
 
 def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
@@ -1135,6 +1140,16 @@ def build_pkg_step(
     if shards > 1:
         label = f"{label} (%n/%t)"
 
+    use_dev_deps_cache = (not candidate_compiler) and pkg_dir != "skiplang/cc"
+    save_dev_deps_cache = (
+        use_dev_deps_cache
+        and mode == "tests"
+        and pkg_dir in DEV_PKG_DEPS_WRITERS
+    )
+    if use_dev_deps_cache:
+        for k, v in CACHE_ENV.items():
+            env.setdefault(k, v)
+
     deps = (
         ["compiler", "compiler-aux"]
         if candidate_compiler
@@ -1145,9 +1160,39 @@ def build_pkg_step(
         pkg_archives.extend([WORKSPACE_ARCHIVE, COMPILER_AUX_WORKSPACE_ARCHIVE])
     elif use_candidate:
         pkg_archives.append(STAGE0_WORKSPACE_ARCHIVE)
-    cmds = parallel_workspace_fetch_lines("libbacktrace", pkg_archives)
-    if use_candidate:
-        cmds.append(CANDIDATE_INSTALL_CMD)
+
+    target_dir = f"{pkg_dir}/target"
+    if use_dev_deps_cache and not use_candidate:
+        cmds = [
+            '_dev_deps_key="dev-pkg-deps-v1-$(bin/ci_dev_deps_cache.sh key)"',
+            "rm -rf .dev-pkg-deps",
+            'bin/ci_bk_cache.sh restore "$_dev_deps_key" .dev-pkg-deps &',
+            "_p_dev_deps=$!",
+            *parallel_workspace_fetch_lines("libbacktrace", pkg_archives),
+            'wait "$_p_dev_deps"',
+            "_dev_deps_hit=0",
+            "[ -d .dev-pkg-deps/dev-pkg-deps/.fingerprints ] && _dev_deps_hit=1",
+            "bin/ci_dev_deps_cache.sh normalize-mtimes",
+            f"bin/ci_dev_deps_cache.sh seed .dev-pkg-deps {shlex.quote(target_dir)}",
+            "rm -rf .dev-pkg-deps",
+        ]
+    else:
+        cmds = parallel_workspace_fetch_lines("libbacktrace", pkg_archives)
+        if use_candidate:
+            cmds.append(CANDIDATE_INSTALL_CMD)
+        if use_dev_deps_cache:
+            cmds.extend(
+                [
+                    '_dev_deps_key="dev-pkg-deps-v1-$(bin/ci_dev_deps_cache.sh key)"',
+                    "rm -rf .dev-pkg-deps",
+                    'bin/ci_bk_cache.sh restore "$_dev_deps_key" .dev-pkg-deps',
+                    "_dev_deps_hit=0",
+                    "[ -d .dev-pkg-deps/dev-pkg-deps/.fingerprints ] && _dev_deps_hit=1",
+                    "bin/ci_dev_deps_cache.sh normalize-mtimes",
+                    f"bin/ci_dev_deps_cache.sh seed .dev-pkg-deps {shlex.quote(target_dir)}",
+                    "rm -rf .dev-pkg-deps",
+                ]
+            )
 
     if mode == "tests":
         cc_flag = " --candidate-compiler" if candidate_compiler else ""
@@ -1163,6 +1208,22 @@ def build_pkg_step(
         cmds.append(pkg_cmd)
         artifact_paths = None
         junit_dir = None
+
+    if save_dev_deps_cache:
+        cmds.extend(
+            [
+                f'if [ "$_dev_deps_hit" -eq 0 ] && [ -d {shlex.quote(target_dir)}/.fingerprints ]; then',
+                "  _dd_rc=0",
+                '  bin/ci_bk_cache.sh exists "$_dev_deps_key" || _dd_rc=$?',
+                '  if [ "$_dd_rc" -eq 1 ]; then',
+                "    rm -rf .dev-pkg-deps-stage",
+                f"    bin/ci_dev_deps_cache.sh stage {shlex.quote(target_dir)} .dev-pkg-deps-stage",
+                '    bin/ci_bk_cache.sh save "$_dev_deps_key" -C .dev-pkg-deps-stage dev-pkg-deps',
+                "    rm -rf .dev-pkg-deps-stage",
+                "  fi",
+                "fi",
+            ]
+        )
 
     return _base_step(
         pkg_name,
