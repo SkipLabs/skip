@@ -5021,6 +5021,43 @@ base class EagerDir protected {
       throw InputDirCannotBeWrittenDuringUpdate(this.dirName)
     }
   }
+
+  // Removes every local override/tombstone on this overlay input directory
+  // whose effective `(source, files)` rows now match `overlayBase` again,
+  // restoring zero-copy base inheritance so future `advanceBase` updates to
+  // those keys are no longer masked. Returns the number of keys re-absorbed.
+  fun reabsorbMatchingOverlayOverrides(context: mutable Context): Int {
+    this.checkWritable(context);
+    invariant(
+      this.input,
+      `reabsorbMatchingOverlayOverrides requires an input directory (got ${
+        this.dirName
+      })`,
+    );
+    this.overlayBase match {
+    | None() -> 0
+    | Some(baseDir) ->
+      matching = mutable Vector<Key>[];
+      for ((key, _) in this.data.items()) {
+        itCur = this.unsafeGetDataIterWithoutTombs(key);
+        itBase = baseDir.unsafeGetDataIterWithoutTombs(key);
+        matchesBase = loop {
+          (itCur.next(), itBase.next()) match {
+          | (None(), None()) -> break true
+          | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+            if (s1 != s2 || !equalFileArrays(a1, a2)) break false
+          | _ -> break false
+          }
+        };
+        if (matchesBase) matching.push(key)
+      };
+      for (key in matching) {
+        cur = context.unsafeGetEagerDir(this.dirName);
+        cur.clearOverlayOverride(context, key)
+      };
+      matching.size()
+    }
+  }
 }
 
 class TEagerDir extends EagerDir, TDir {

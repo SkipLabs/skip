@@ -1276,6 +1276,16 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     dir.unsafeWriteArray(context, key, values);
   }
 
+  fun clearOverlayOverride(context: mutable Context, key: K): void {
+    dir = context.unsafeGetEagerDir(this.dirName);
+    dir.clearOverlayOverride(context, key)
+  }
+
+  fun reabsorbOverlayOverrides(context: mutable Context): Int {
+    dir = context.unsafeGetEagerDir(this.dirName);
+    dir.reabsorbMatchingOverlayOverrides(context)
+  }
+
   fun items(
     context: mutable Context,
   ): mutable Iterator<(K, mutable Iterator<V>)> {

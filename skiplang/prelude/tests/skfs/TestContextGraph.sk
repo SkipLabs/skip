@@ -6807,4 +6807,68 @@ fun testOverlaySharedStageFeedMountTickSpaceAndWithMountedData(): void {
   )
 }
 
+@test
+fun testOverlayReabsorbMatchingOverridesOnEHandle(): void {
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/reab/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  outHdl = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/reab/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // Override keys 1, 2, 3 in overlay: revert key 1 back to 10, keep key 2 at 99,
+  // delete key 3 (tombstone).
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  inHdl.writeArray(ov, SKStore.IID(2), Array[SKStore.IntFile(99)]);
+  inHdl.writeArray(ov, SKStore.IID(3), Array[]);
+  ov.update();
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ov.update();
+
+  // Key 1 still has a local override entry masking future base updates until reabsorbed.
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 3);
+  reabsorbed = inHdl.reabsorbOverlayOverrides(ov);
+  T.expectEq(reabsorbed, 1);
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 2);
+
+  // Now update key 1 and key 2 in base and advanceBase: key 1 must propagate
+  // (no longer masked!), while key 2 stays masked at 99 and key 3 stays deleted.
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(50)]);
+  inHdl.writeArray(base, SKStore.IID(2), Array[SKStore.IntFile(60)]);
+  base.update();
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(1)).value, 100);
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(2)).value, 198);
+  T.expectEq(outHdl.unsafeMaybeGet(ov, SKStore.IID(3)), None());
+
+  // If base also deletes key 3, reabsorb clears key 3's tombstone too.
+  inHdl.writeArray(base, SKStore.IID(3), Array[]);
+  base.update();
+  _ = ov.advanceBase(base.clone());
+  ov.update();
+  T.expectEq(inHdl.reabsorbOverlayOverrides(ov), 1);
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 1);
+
+  // Direct clearOverlayOverride on EHandle restores key 2 from base (60 -> 120).
+  inHdl.clearOverlayOverride(ov, SKStore.IID(2));
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 0);
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(2)).value, 120)
+}
+
 module end;
