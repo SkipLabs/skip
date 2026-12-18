@@ -203,7 +203,7 @@ Add to `Skargo.toml` via `{ path = "../<pkg>" }`:
 | Package | Module | Purpose & Key Gotchas |
 | --- | --- | --- |
 | `sktest` | `SKTest` | Standard unit test harness (`@test`, `expectEq`/`expectNe`/`expectTrue`/`expectFalse`/`expectThrow`, parallel runner, JUnit XML). |
-| `skapi` | `Skapi` | Reactive service builder (`ServiceBuilder`, `ReactiveService`, `ServiceRuntime`) exposing unified CLI, HTTP/JSON, live incremental SSE (`reactiveStream`, `subscribeStream`, `dispatchHttpStream`), OpenAPI 3.1.0, configurable `RequestLimits`, opt-in `strictParams`, and persistent-rooted DLL/Wasm `@export("skapi_*")` C-ABI entrypoints. |
+| `skapi` | `Skapi` | Reactive service builder (`ServiceBuilder`, `ReactiveService`, `ServiceRuntime`) exposing unified CLI, HTTP/JSON, live incremental SSE (`reactiveStream`, `subscribeStream`, `dispatchHttpStream`), OpenAPI 3.1.0, configurable `RequestLimits` (path/query/body/SSE/header bounds), opt-in `strictParams`, async job lifecycle helpers (`startJob`/`completeJob`/`failJob`/`cancelJob`/`listJobs`/`pruneJobs`), and persistent-rooted DLL/Wasm `@export("skapi_*")` C-ABI entrypoints (including header-aware `skapi_dispatch_http_ex`). |
 | `skjson` | `SKJSON` | Compact, `Orderable`, schema-typed `CJSON` for SKStore/SQL (`SKJSON.decode(s, internFields)`, `toJSON()`, `toType()`, `flatten`, `pathMatch`). |
 | `skbigint` | `SKBigInt` | Pure-Skip arbitrary-precision `BigInt` / `UBigInt` (`fromInt`, `fromUInt64`, `fromString`, `fromStringRadix`, `toInt`, `toUInt64`, `add`, `sub`, `mul`, `div`, `mod`, `divMod`, `pow`, `gcd`). **Uses named methods (`add`/`sub`/…), not `+`/`-` operators.** |
 | `skdate` | `SKDate` | Calendar/date/time/timezone (`Date`, `Time`, `Calendar`, `TimeZone`, `SKDate.utc`, `format`, `parseFullDate`). |
