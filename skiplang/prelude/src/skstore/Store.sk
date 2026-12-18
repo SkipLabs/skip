@@ -283,45 +283,100 @@ mutable class TxContext private (
 
   // ---- Reads (call `tx.update()` first to observe mid-tx derived changes) ----
 
+  private mutable fun readWithoutTopLevelDeps<T>(f: () -> T): T {
+    if (this.ctx.currentArrow().isSome()) {
+      return f()
+    };
+    savedReads = this.ctx.reads;
+    try {
+      r = f();
+      this.ctx.!reads = savedReads;
+      r
+    } catch {
+    | exn ->
+      this.ctx.!reads = savedReads;
+      throw exn
+    }
+  }
+
   mutable fun readContext(): mutable ReadContext {
     ReadContext::create(this.ctx)
   }
 
   mutable fun get<K: Key, V: File>(handle: Handle<K, V>, key: K): V {
-    handle.get(this.ctx, key)
+    if (handle is EHandle _) {
+      dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+      if (dir.input && !dir.isPurgedTransient()) {
+        return handle.unsafeGet(this.ctx, key)
+      }
+    };
+    this.readWithoutTopLevelDeps(() -> handle.get(this.ctx, key))
   }
 
   mutable fun maybeGet<K: Key, V: File>(handle: Handle<K, V>, key: K): ?V {
-    handle.maybeGet(this.ctx, key)
+    if (handle is EHandle _) {
+      dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+      if (dir.input && !dir.isPurgedTransient()) {
+        return handle.unsafeMaybeGet(this.ctx, key)
+      }
+    };
+    this.readWithoutTopLevelDeps(() -> handle.maybeGet(this.ctx, key))
   }
 
   mutable fun getArray<K: Key, V: File>(
     handle: Handle<K, V>,
     key: K,
   ): Array<V> {
-    handle.getArray(this.ctx, key)
+    if (handle is EHandle _) {
+      dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+      if (dir.input && !dir.isPurgedTransient()) {
+        return handle.unsafeGetArray(this.ctx, key)
+      }
+    };
+    this.readWithoutTopLevelDeps(() -> handle.getArray(this.ctx, key))
   }
 
   mutable fun getIter<K: Key, V: File>(
     handle: Handle<K, V>,
     key: K,
   ): mutable Iterator<V> {
-    handle.getIter(this.ctx, key)
+    if (handle is EHandle _) {
+      dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+      if (dir.input && !dir.isPurgedTransient()) {
+        return handle.unsafeGetArray(this.ctx, key).iterator()
+      }
+    };
+    this.readWithoutTopLevelDeps(() -> handle.getIter(this.ctx, key))
   }
 
   mutable fun containsKey<K: Key, V: File>(
     handle: EHandle<K, V>,
     key: K,
   ): Bool {
-    handle.containsKey(this.ctx, key)
+    dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+    if (dir.input && !dir.isPurgedTransient()) {
+      !dir.getArrayRaw(key).isEmpty()
+    } else {
+      this.readWithoutTopLevelDeps(() -> handle.containsKey(this.ctx, key))
+    }
   }
 
   mutable fun size<K: Key, V: File>(handle: EHandle<K, V>): Int {
-    handle.size(this.ctx)
+    dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+    if (dir.input) {
+      dir.unsafeSize()
+    } else {
+      this.readWithoutTopLevelDeps(() -> handle.size(this.ctx))
+    }
   }
 
   mutable fun isEmpty<K: Key, V: File>(handle: EHandle<K, V>): Bool {
-    handle.isEmpty(this.ctx)
+    dir = this.ctx.unsafeGetEagerDir(handle.dirName);
+    if (dir.input) {
+      dir.unsafeIsEmpty()
+    } else {
+      this.readWithoutTopLevelDeps(() -> handle.isEmpty(this.ctx))
+    }
   }
 
   mutable fun keys<K: Key, V: File>(handle: EHandle<K, V>): Array<K> {

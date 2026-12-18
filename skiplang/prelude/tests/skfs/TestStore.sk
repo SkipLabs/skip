@@ -996,4 +996,53 @@ fun testStoreTransactionAndReadPostCommitOrderingAndDetach(): void {
   }
 }
 
+@test
+fun testTxContextReadsDoNotAccumulateTopLevelContextReads(): void {
+  store = SKStore.Store::openFun{
+    build => g ~> {
+      inp = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_in/"),
+        Array[(SKStore.SID("k1"), SKStore.StringFile("v1"))],
+      );
+      out = g.map(
+        inp,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_out/"),
+        (_r, w, k, vs) ~> {
+          vs.next().each(v -> w.set(k, SKStore.StringFile(`${v.value}!`)))
+        },
+      );
+      lazy = g.lazy(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_lazy/"),
+        (_r, _h, k) ~> Array[SKStore.StringFile(`lazy:${k.value}`)],
+      );
+      (inp, out, lazy)
+    },
+    durability => SKStore.InMemory(),
+  };
+  (readsBefore, readsAfter) = store.transaction((tx, h) ~> {
+    (inp, out, lazy) = h;
+    before = tx.unsafeContext().reads.size();
+    _ = tx.get(inp, SKStore.SID("k1"));
+    _ = tx.maybeGet(inp, SKStore.SID("k1"));
+    _ = tx.getArray(inp, SKStore.SID("k1"));
+    _ = tx.getIter(inp, SKStore.SID("k1")).collect(Array);
+    _ = tx.containsKey(inp, SKStore.SID("k1"));
+    _ = tx.size(inp);
+    _ = tx.isEmpty(inp);
+    _ = tx.maybeGet(out, SKStore.SID("k1"));
+    _ = tx.size(out);
+    _ = tx.maybeGet(lazy, SKStore.SID("a"));
+    (before, tx.unsafeContext().reads.size())
+  });
+  T.expectEq(readsAfter, readsBefore);
+  afterCommitReads = store.read((ctx, _) -> ctx.reads.size());
+  T.expectEq(afterCommitReads, readsBefore)
+}
+
 module end;
