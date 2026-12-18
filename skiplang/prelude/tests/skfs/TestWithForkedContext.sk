@@ -237,10 +237,9 @@ fun testRunWithGcStateReleasesLockWhenForkRemovedOnContinue(): void {
   SKStore.fork(rawForkName, None());
   forkName = Some(rawForkName);
   dirName = SKStore.DirName::create("/test_gc_state_removed_fork_dir/");
-  _ = SKStore.runWithGcIntern(
+  SKStore.runWithGc(
     SKStore.Context::create{},
-    ctx ~> {
-      mctx = ctx.mclone();
+    mctx ~> {
       _ = mctx.mkdir(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
@@ -253,7 +252,7 @@ fun testRunWithGcStateReleasesLockWhenForkRemovedOnContinue(): void {
       mctx.update();
       mctx.removeDir(dirName);
       mctx.update();
-      (mctx.clone(), SKStore.CContinue())
+      SKStore.CContinue()
     },
     false,
     forkName,

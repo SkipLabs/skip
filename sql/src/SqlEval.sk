@@ -2329,7 +2329,7 @@ fun manageReactiveQuery(
   onlyChanges: Bool,
 ): void {
   try {
-    SKStore.runWithGc(SKDB.makeSqlContext(), context ~> {
+    SKStore.runLocked(SKDB.makeSqlContext(), context ~> {
       queryID = queryID32.toInt();
       getReactiveQueryHandle(context).i0.writeArray(
         context,
@@ -2340,8 +2340,7 @@ fun manageReactiveQuery(
           ),
         ],
       );
-      context.update();
-      SKStore.CStop()
+      context.update()
     })
   } catch {
   | exn -> print_error(exn.getMessage())
@@ -2352,7 +2351,7 @@ fun manageReactiveQuery(
 fun printReactiveQuery(queryID32: Int32): void {
   SKStore.withRegionVoid(() ~> {
     try {
-      SKStore.runWithGc(SKDB.makeSqlContext(), context ~> {
+      SKStore.runLocked(SKDB.makeSqlContext(), context ~> {
         queryID = queryID32.toInt();
         (rqs, sds) = getReactiveQueryHandle(context);
         rqs
@@ -2368,8 +2367,7 @@ fun printReactiveQuery(queryID32: Int32): void {
                 queryInfo.onlyChanges,
               )
             )
-          );
-        SKStore.CStop()
+          )
       })
     } catch {
     | exn -> print_error(exn.getMessage())
@@ -2381,15 +2379,14 @@ fun printReactiveQuery(queryID32: Int32): void {
 fun deleteReactiveQuery(queryID32: Int32): void {
   SKStore.withRegionVoid(() ~> {
     try {
-      SKStore.runWithGc(SKDB.makeSqlContext(), context ~> {
+      SKStore.runLocked(SKDB.makeSqlContext(), context ~> {
         queryID = queryID32.toInt();
         getReactiveQueryHandle(context).i0.writeArray(
           context,
           SKStore.IID(queryID),
           Array[QueryInfoFile(None())],
         );
-        context.update();
-        SKStore.CStop()
+        context.update()
       })
     } catch {
     | exn -> print_error(exn.getMessage())

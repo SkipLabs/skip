@@ -221,7 +221,7 @@ fun buildGraph(ctx: mutable SKStore.Context): (
 }
 
 fun main(): void {
-  SKStore.runWithGc(
+  SKStore.runLocked(
     SKStore.Context::create{},
     ctx ~> {
       feedName = SKStore.FeedDir::feedNameForTarget(
@@ -253,7 +253,6 @@ fun main(): void {
           ":" +
           branchV.get(ctx, SKStore.SID("k7")).v.toString(),
       );
-      SKStore.CStop()
     },
   );
 }
@@ -382,7 +381,7 @@ fun buildGraph(ctx: mutable SKStore.Context): (
 }
 
 fun main(): void {
-  SKStore.runWithGc(
+  SKStore.runLocked(
     SKStore.Context::create{},
     ctx ~> {
       feedName = SKStore.FeedDir::feedNameForTarget(
@@ -416,7 +415,6 @@ fun main(): void {
           ":" +
           branchV.get(ctx, SKStore.SID("k7")).v.toString(),
       );
-      SKStore.CStop()
     },
   );
 }
@@ -639,7 +637,7 @@ fun main(): void {
   extra = kGenExtra_${gen};
   arr0 = kGenArr[0];
 
-  SKStore.runWithGc(
+  SKStore.runLocked(
     SKStore.Context::create{},
     ctx ~> {
       sinceTick = ctx.getTick();
@@ -674,7 +672,6 @@ fun main(): void {
       print_string(
         \`ADV GEN=${gen} TAG=\${tag} EXTRA=\${extra} ARR0=\${arr0} FA=\${fa} FDA=\${fda} FB=\${fb} FDB=\${fdb} VA0=\${vA0} VB7=\${vB7}\`,
       );
-      SKStore.CStop()
     },
   )
 }

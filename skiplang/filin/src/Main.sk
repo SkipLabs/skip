@@ -1973,29 +1973,32 @@ fun main(): void {
   };
 
   if (stateActive || SKStore.gHasContext()) {
-    SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
-      ctx.removeGlobal("FILIN_PENDING_FALLBACK");
-      ctx.removeGlobal("FILIN_PENDING_ERROR");
-      savedCtx = ctx.mclone();
-      try {
-        runLinkSafe(ctx)
-      } catch {
-      | FallbackRequestedError(reason) ->
-        ctx.replaceFromSaved(savedCtx);
-        invalidateDiskSync(ctx);
-        ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(reason))
-      | LinkError(msg) ->
-        ctx.replaceFromSaved(savedCtx);
-        invalidateDiskSync(ctx);
-        if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) {
-          ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(msg))
-        } else {
-          ctx.setGlobal("FILIN_PENDING_ERROR", SKStore.StringFile(msg))
+    try {
+      SKStore.runLocked(SKStore.Context::create{}, ctx ~> {
+        ctx.removeGlobal("FILIN_PENDING_FALLBACK");
+        ctx.removeGlobal("FILIN_PENDING_ERROR");
+        savedCtx = ctx.mclone();
+        try {
+          runLinkSafe(ctx)
+        } catch {
+        | FallbackRequestedError(reason) ->
+          ctx.replaceFromSaved(savedCtx);
+          invalidateDiskSync(ctx);
+          ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(reason))
+        | LinkError(msg) ->
+          ctx.replaceFromSaved(savedCtx);
+          invalidateDiskSync(ctx);
+          if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) {
+            ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(msg))
+          } else {
+            ctx.setGlobal("FILIN_PENDING_ERROR", SKStore.StringFile(msg))
+          }
+        | exn -> throw exn
         }
-      | exn -> throw exn
-      };
-      SKStore.CStop()
-    });
+      })
+    } catch {
+    | exn -> print_error(exn.getMessage())
+    };
     pendingError = SKStore.withContext(c ->
       c.getGlobal("FILIN_PENDING_ERROR").map(f ->
         SKStore.StringFile::type(f).value

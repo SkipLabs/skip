@@ -668,29 +668,6 @@ mutable class Store<Handles: frozen> private {
   private mutable closed: Bool = false,
   private mutable inLocalTx: Bool = false,
 } {
-  // Shared persistent event-loop driver backing both `Store.runLoop` and
-  // backwards-compatible `SKStore.runWithGc`.
-  @cpp_noinline
-  static fun runRawLoop(
-    initCtx: Context,
-    f: mutable Context ~> ContextOp,
-    sync: Bool = false,
-    fork: ?String = None(),
-    onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
-  ): void {
-    _ = runWithGcIntern(
-      initCtx,
-      icontext ~> {
-        context = icontext.mclone();
-        cop = f(context);
-        (context.clone(), cop);
-      },
-      sync,
-      fork,
-      onError,
-    )
-  }
-
   @allow_tracked_call
   static untracked fun ensurePersistentHeap(durability: Durability): void {
     durability match {

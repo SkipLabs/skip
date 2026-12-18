@@ -1206,7 +1206,7 @@ private fun localGCReclaimsCyclesAndExceptions(opt: String): void {
       "    | exn -> throw exn\n" +
       "    };\n" +
       "  };\n" +
-      "  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {\n" +
+      "  SKStore.runLocked(SKStore.Context::create{}, ctx ~> {\n" +
       "    dir = ctx.mkdir(\n" +
       "      SKStore.SID::keyType,\n" +
       "      SKStore.StringFile::type,\n" +
@@ -1215,7 +1215,6 @@ private fun localGCReclaimsCyclesAndExceptions(opt: String): void {
       "    );\n" +
       "    v = dir.getArray(ctx, SKStore.SID(\"a\"))[0].value;\n" +
       "    if (v != \"hello-skstore\") invariant_violation(\"skstore mismatch\");\n" +
-      "    SKStore.CStop()\n" +
       "  });\n" +
       "  atGcVec = mutable Vector<String>[];\n" +
       "  for (i in Range(0, 20)) _ = appendInAtGc(atGcVec, i);\n" +

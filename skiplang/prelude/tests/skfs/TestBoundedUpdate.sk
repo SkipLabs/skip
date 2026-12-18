@@ -5,12 +5,13 @@ fun testBoundedUpdateAcrossSynchronization(): void {
   sourceName = SKStore.DirName::create("/bounded/source/");
   middleName = SKStore.DirName::create("/bounded/middle/");
   outputName = SKStore.DirName::create("/bounded/output/");
-  SKStore.runWithGc(SKStore.Context::create{}, context ~> {
-    try {
+  for (i in Range(0, 3)) {
+    SKStore.runLocked(SKStore.Context::create{}, context ~> {
       phase = context.getGlobal("BOUNDED_PHASE") match {
       | None() -> 0
       | Some(file) -> SKStore.IntFile::type(file).value
       };
+      invariant(phase == i);
       source = SKStore.EHandle(
         SKStore.IID::keyType,
         SKStore.IntFile::type,
@@ -76,20 +77,16 @@ fun testBoundedUpdateAcrossSynchronization(): void {
         source.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(3)]);
         context.update();
         invariant(output.getArray(context, SKStore.IID(0))[0].value == 3);
-        void
       };
-      if (phase >= 2) {
-        SKStore.CStop()
-      } else {
-        context.setGlobal("BOUNDED_PHASE", SKStore.IntFile(phase + 1));
-        SKStore.CContinue()
-      }
-    } catch {
-    | exn ->
-      print_error(exn.getMessage());
-      skipExit(1)
-    }
-  })
+      context.setGlobal("BOUNDED_PHASE", SKStore.IntFile(phase + 1))
+    })
+  };
+  SKStore.withContext(context ->
+    invariant(
+      SKStore.IntFile::type(context.getGlobal("BOUNDED_PHASE").fromSome())
+        .value == 3,
+    )
+  )
 }
 
 module end;

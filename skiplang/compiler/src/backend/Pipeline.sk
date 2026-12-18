@@ -1373,7 +1373,7 @@ fun runBatch(
   debugStore: Bool,
   manifestPath: String,
 ): void {
-  SKStore.runWithGc(
+  SKStore.runLocked(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
       profile => contextProfile(),
@@ -1387,8 +1387,7 @@ fun runBatch(
       | exn ->
         printFailure(exn);
         skipExit(2)
-      };
-      SKStore.CStop()
+      }
     },
   )
 }
