@@ -4055,4 +4055,67 @@ fun testSkapiCancelJobTransition(): void {
   }
 }
 
+@test
+fun testSkapiListJobsPagination(): void {
+  b = Skapi.ServiceBuilder::create("listjobs", "1.0.0", "list jobs", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Empty store lists nothing.
+    T.expectEq(rt.listJobs(10).size(), 0);
+
+    ids = mutable Vector<String>[];
+    for (_ in Range(0, 5)) {
+      ids.push(newJob())
+    };
+
+    // All created jobs are listed in ascending job-id order (Ksuid ids sort
+    // by creation timestamp; jobs created within the same second order by
+    // their random payload, so only the sorted order is pinned here).
+    all = rt.listJobs(10);
+    T.expectEq(all.size(), 5);
+    for (i in Range(0, 4)) {
+      T.expectTrue(all[i].jobId < all[i + 1].jobId, `order ${i}`)
+    };
+    listed = mutable Vector<String>[];
+    for (r in all) listed.push(r.jobId);
+    T.expectEq(
+      listed.toArray().sorted().join(","),
+      ids.toArray().sorted().join(","),
+    );
+
+    // Pagination windows slice the same sorted order consistently.
+    page1 = rt.listJobs(2);
+    T.expectEq(page1.size(), 2);
+    T.expectEq(page1[0].jobId, all[0].jobId);
+    T.expectEq(page1[1].jobId, all[1].jobId);
+    page2 = rt.listJobs(2, 2);
+    T.expectEq(page2.size(), 2);
+    T.expectEq(page2[0].jobId, all[2].jobId);
+    T.expectEq(page2[1].jobId, all[3].jobId);
+    T.expectEq(rt.listJobs(2, 4).size(), 1);
+    T.expectEq(rt.listJobs(2, 4)[0].jobId, all[4].jobId);
+    T.expectEq(rt.listJobs(2, 5).size(), 0);
+    T.expectEq(rt.listJobs(0).size(), 0);
+
+    // Negative arguments are rejected.
+    negFailed = false;
+    try {
+      _ = rt.listJobs(-1)
+    } catch {
+    | _ -> !negFailed = true
+    };
+    T.expectTrue(negFailed)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

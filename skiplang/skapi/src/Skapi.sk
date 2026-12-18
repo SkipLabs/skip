@@ -3699,6 +3699,30 @@ mutable class ServiceRuntime<Handles: frozen>(
     )
   }
 
+  // List job records in ascending job-id order (Ksuid ids sort by creation
+  // timestamp, so records from different seconds arrive oldest-first),
+  // paginated by `offset` and `limit`. Returns at most `limit` records
+  // starting at `offset`.
+  readonly fun listJobs(limit: Int, offset: Int = 0): Array<JobRecord> {
+    invariant(limit >= 0, "listJobs limit must be non-negative");
+    invariant(offset >= 0, "listJobs offset must be non-negative");
+    this.store.read((ctx, rh) -> {
+      keys = ctx.unsafeGetEagerDir(rh.jobs.dirName).keys().toArray();
+      start = if (offset < keys.size()) offset else keys.size();
+      end = if (start + limit < keys.size()) {
+        start + limit
+      } else {
+        keys.size()
+      };
+      out = mutable Vector<JobRecord>[];
+      for (i in Range(start, end)) {
+        sid = SKStore.SID::keyType(keys[i]);
+        rh.jobs.unsafeMaybeGet(ctx, sid).each(rec -> out.push(rec))
+      };
+      out.toArray()
+    })
+  }
+
   mutable fun executeParsedCli(
     parsed: Cli.ParseResults,
     rawArgv: Array<String>,
