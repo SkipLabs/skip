@@ -538,7 +538,7 @@ fun class_def(
     | Some(parent_mappings) -> met with {generic_mapping => parent_mappings}
     }
   });
-  if (annotationsContainParam(annotations, "@cpp_export", name.i0).isSome()) {
+  if (annotations.contains("@cpp_export")) {
     params1.each(cp ->
       cp.params.each(p -> check_ffi_type(context, p.type.i0, p.type))
     )
@@ -867,14 +867,14 @@ fun merge_extend(
   }
 }
 
-fun isFfiBoundary(annotations: SSet, pos: FileRange): Bool {
-  annotationsContainParam(annotations, "@cpp_export", pos).isSome() ||
-    annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
-    annotationsContainParam(annotations, "@cpp_runtime", pos).isSome() ||
-    annotationsContainParam(annotations, "@wasm_export", pos).isSome() ||
-    annotationsContainParam(annotations, "@wasm_import", pos).isSome() ||
-    annotationsContainParam(annotations, "@export", pos).isSome() ||
-    annotationsContainParam(annotations, "@bind", pos).isSome()
+fun isFfiBoundary(annotations: Annotations, _pos: FileRange): Bool {
+  annotations.contains("@cpp_export") ||
+    annotations.contains("@cpp_extern") ||
+    annotations.contains("@cpp_runtime") ||
+    annotations.contains("@wasm_export") ||
+    annotations.contains("@wasm_import") ||
+    annotations.contains("@export") ||
+    annotations.contains("@bind")
 }
 
 // Reject named-field value classes at FFI boundaries: named fields are
@@ -5914,8 +5914,8 @@ fun find_fields_for_error(
   );
   cd.methods.reduce(
     (m, name, mdt) -> {
-      (pos, s) = name;
-      synonyms = getAnnotationParams(mdt.annotations, "@synonym", pos);
+      (_pos, s) = name;
+      synonyms = mdt.annotations.stringArgs("@synonym");
       synonyms.reduce(
         (acc, synonym) -> {
           acc.set(synonym, (s, mdt.kind))

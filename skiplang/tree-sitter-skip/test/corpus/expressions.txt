@@ -265,3 +265,49 @@ macro fun listChildren(): void {
                 function: (identifier)
                 arguments: (arguments
                   (macro_identifier))))))))))
+
+================================================================================
+Template and string literals starting with comment tokens
+================================================================================
+
+fun commentLikeLiterals(x: String): (String, String, String) {
+  (`// comment ${x}`, `/* block ${x} */`, "// not a comment")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (tuple_type
+      (qualified_type_name
+        (type_identifier))
+      (qualified_type_name
+        (type_identifier))
+      (qualified_type_name
+        (type_identifier)))
+    body: (block
+      (expression_sequence
+        (tuple_expression
+          (literal
+            (template_literal
+              (template_content)
+              (template_substitution
+                (expression_sequence
+                  (identifier)))))
+          (literal
+            (template_literal
+              (template_content)
+              (template_substitution
+                (expression_sequence
+                  (identifier)))
+              (template_content)))
+          (literal
+            (string_literal
+              (string_content))))))))

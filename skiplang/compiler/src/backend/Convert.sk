@@ -886,7 +886,7 @@ private fun closureCallInfo(
     gfunction => GFunctionName(className.id + "::call"),
     pos,
     tparams,
-    annotations => SSet["@always_inline"],
+    annotations => Annotations::flags(Array["@always_inline"]),
     funType => callFunType,
     className => Some(className),
     isGenerator => yields,
@@ -1358,7 +1358,7 @@ class Converter private (
           gfunction => GFunctionName(className.id + "::" + kInspectMethodName),
           pos,
           tparams,
-          annotations => SSet["@no_inline"],
+          annotations => Annotations::flags(Array["@no_inline"]),
           funType => makeGFunTypeWithFlags{
             paramTypes => Array[GTapply(receiver, Readonly(), tparams)],
             numOptional => 0,
@@ -1469,11 +1469,7 @@ class Converter private (
       orig with {methods => newMethods.chill()}
     };
 
-    isCppExport = annotationsContainParam(
-      orig.annotations,
-      "@cpp_export",
-      gclass.pos,
-    ).isSome();
+    isCppExport = orig.annotations.contains("@cpp_export");
 
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
@@ -1860,7 +1856,7 @@ class Converter private (
       name => I.Name(pos, factoryName),
       body,
       visibility => (pos, I.VPublic()),
-      annotations => SSet[],
+      annotations => Annotations(),
       overridable_ => None(),
       async_ => None(),
       kind => SkipNamedAst.FKStatic(pos),
@@ -1990,7 +1986,7 @@ class Converter private (
             ),
           )
         ),
-        annotations => SSet[],
+        annotations => Annotations(),
         async_ => None(),
         met_class => cd.name,
         from_ => constDef.from_.default(cd.name),
@@ -2544,11 +2540,7 @@ class Converter private (
         }
       };
 
-    isCppExport = annotationsContainParam(
-      in_.annotations,
-      "@cpp_export",
-      pos,
-    ).isSome();
+    isCppExport = in_.annotations.contains("@cpp_export");
 
     if (isCppExport) {
       // @cpp_export must be a final class with no base classes. Value classes
@@ -2683,8 +2675,8 @@ class Converter private (
       funInfo => funInfo with {
         isNative => false,
         annotations => funInfo.annotations
-          .filter(a -> !a.startsWith("@intrinsic"))
-          .add("@no_inline"),
+          .filter(a -> a.name != "@intrinsic")
+          .add(Annotation("@no_inline")),
       },
       params,
       body,
@@ -2712,22 +2704,18 @@ class Converter private (
 
     isNative = (
       (in_.native_.isSome() ||
-        annotationsContainParam(in_.annotations, "@cpp_extern", pos).isSome() ||
-        annotationsContainParam(
-          in_.annotations,
-          "@cpp_runtime",
-          pos,
-        ).isSome() ||
-        annotationsContainParam(in_.annotations, "@wasm_import", pos).isSome())
+        in_.annotations.contains("@cpp_extern") ||
+        in_.annotations.contains("@cpp_runtime") ||
+        in_.annotations.contains("@wasm_import"))
     );
 
     if (isNative) {
       ann = in_.annotations;
       pos.invariant(
-        annotationsContainParam(ann, "@cpp_extern", pos).isSome() ||
-          annotationsContainParam(ann, "@cpp_runtime", pos).isSome() ||
-          annotationsContainParam(ann, "@wasm_import", pos).isSome() ||
-          annotationsContainParam(ann, "@intrinsic", pos).isSome(),
+        ann.contains("@cpp_extern") ||
+          ann.contains("@cpp_runtime") ||
+          ann.contains("@wasm_import") ||
+          ann.contains("@intrinsic"),
         "Native functions must be declared with @cpp_extern, @cpp_runtime, " +
           "@wasm_import, or @intrinsic",
       );
@@ -2798,7 +2786,7 @@ class Converter private (
 
     // Prepend a "this" or "static" argument.
     thisParameter = I.Parameter{
-      annotations => SSet[],
+      annotations => Annotations(),
       visibility => (pos, I.VPrivate()),
       name => thisBinding.name,
       type => thisBinding.ty,
@@ -2836,21 +2824,9 @@ class Converter private (
     // are all the class tparams followed by all the method tparams.
     tparams = classTparams.concat(methodTparams);
 
-    isCppExtern = annotationsContainParam(
-      in_.annotations,
-      "@cpp_extern",
-      pos,
-    ).isSome();
-    isCppRuntime = annotationsContainParam(
-      in_.annotations,
-      "@cpp_runtime",
-      pos,
-    ).isSome();
-    isWasmImport = annotationsContainParam(
-      in_.annotations,
-      "@wasm_import",
-      pos,
-    ).isSome();
+    isCppExtern = in_.annotations.contains("@cpp_extern");
+    isCppRuntime = in_.annotations.contains("@cpp_runtime");
+    isWasmImport = in_.annotations.contains("@wasm_import");
 
     isNative = (
       (in_.native_.isSome() || isCppExtern || isCppRuntime || isWasmImport)
@@ -2862,7 +2838,7 @@ class Converter private (
         isCppExtern ||
           isCppRuntime ||
           isWasmImport ||
-          annotationsContainParam(ann, "@intrinsic", pos).isSome(),
+          ann.contains("@intrinsic"),
         "Native methods must be declared with @cpp_extern, @cpp_runtime, " +
           "@wasm_import, or @intrinsic",
       );
@@ -2906,11 +2882,7 @@ class Converter private (
       };
       timap.chill()
     };
-    isCppVirtual = annotationsContainParam(
-      in_.annotations,
-      "@cpp_virtual",
-      pos,
-    ).isSome();
+    isCppVirtual = in_.annotations.contains("@cpp_virtual");
     (
       name,
       GMethodDef{
@@ -2953,7 +2925,7 @@ class Converter private (
         tparams => Array[],
         className => None(),
         funType,
-        annotations => SSet[].add("@always_inline"),
+        annotations => Annotations::flags(Array["@always_inline"]),
       };
 
       ConstLazyGFun{
@@ -2993,11 +2965,7 @@ class Converter private (
         gid match {
         | FrontEndLazyGClass(nameStr) ->
           info = this.program.getClassFilter(context, nameStr, cls ~> {
-            isCppExport = annotationsContainParam(
-              cls.annotations,
-              "@cpp_export",
-              cls.name.pos,
-            ).isSome();
+            isCppExport = cls.annotations.contains("@cpp_export");
             if (cls.native_.isSome() || isCppExport || !cls.tparams.isEmpty()) {
               PromotableSingleFieldFile(None(), Array[])
             } else {
@@ -5176,9 +5144,9 @@ fun prepareCreateIR(
 
     if (
       (shouldRuntimeExport(funDef) &&
-        annotationsContainParam(annotations, "@cpp_extern", pos).isNone() &&
-        annotationsContainParam(annotations, "@cpp_runtime", pos).isNone() &&
-        annotationsContainParam(annotations, "@wasm_import", pos).isNone())
+        !annotations.contains("@cpp_extern") &&
+        !annotations.contains("@cpp_runtime") &&
+        !annotations.contains("@wasm_import"))
     ) {
       if (isParametric) {
         pos.die(
@@ -5195,7 +5163,7 @@ fun prepareCreateIR(
     if (
       funDef.native_.isSome() &&
       !isParametric &&
-      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome()
+      annotations.contains("@cpp_runtime")
     ) {
       runtimeFunctions.push(FrontEndLazyGFun{frontEndName => name});
       !force = Some(FrontEndLazyGFun{frontEndName => name})

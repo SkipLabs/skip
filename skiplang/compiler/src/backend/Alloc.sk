@@ -143,7 +143,7 @@ private base class AllocNodeKey extends SKStore.Key {
 /*****************************************************************************/
 
 fun hasAnnotation(f: IR.Function, name: String): Bool {
-  annotationsContainParam(f.annotations, name, f.pos).isSome()
+  f.annotations.contains(name)
 }
 
 fun instrAllocates(i: IR.Instr): Bool {
@@ -191,9 +191,9 @@ fun summarize(f: IR.Function): Summary {
     fixed = if (f.isIntrinsic()) {
       if (kAllocatingIntrinsics.contains(f.id.name)) Bounded() else Nothing()
     } else {
-      allocParams = getAnnotationParams(f.annotations, "@alloc", f.pos);
+      allocParams = f.annotations.stringArgs("@alloc");
       if (
-        annotationsContain(f.annotations, "@no_alloc", f.pos) ||
+        f.annotations.contains("@no_alloc") ||
         allocParams.any(param -> param == "none")
       ) {
         Nothing()

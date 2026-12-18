@@ -47,22 +47,7 @@ private value class AbiFunEntry(
 }
 
 private fun extractExecutionMode(f: I.FunDef): ?String {
-  pos = f.name.pos;
-  annotationsContainParam(f.annotations, "@ffi_mode", pos){
-    requireParameters => true,
-  } match {
-  | None() -> None()
-  | Some(mode) ->
-    mode match {
-    | "sync" | "sync_reentrant" | "async_worker" | "callback_async" ->
-      Some(mode)
-    | _ ->
-      SkipError.error(
-        pos,
-        `Invalid @ffi_mode("${mode}"): expected one of "sync", "sync_reentrant", "async_worker", "callback_async"`,
-      )
-    }
-  }
+  f.annotations.stringArg("@ffi_mode")
 }
 
 private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
@@ -78,8 +63,9 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   directionAnnOpt: ?String = None();
 
   checkActiveAnn = (annName: String, dir: String, tier: Int) -> {
-    annotationsContainParam(f.annotations, annName, pos) match {
-    | Some(param) ->
+    f.annotations.maybeGet(annName) match {
+    | Some(ann) ->
+      param = ann.stringArg().default("");
       matchedAnns.push((annName, dir));
       directionOpt match {
       | None() ->
@@ -156,10 +142,10 @@ private fun classifyFun(f: I.FunDef, config: Config.Config): ?AbiFunEntry {
   };
 
   hasInactiveAnn = if (config.isWasm()) {
-    annotationsContainParam(f.annotations, "@cpp_export", pos).isSome()
+    f.annotations.contains("@cpp_export")
   } else {
-    annotationsContainParam(f.annotations, "@wasm_export", pos).isSome() ||
-      annotationsContainParam(f.annotations, "@wasm_import", pos).isSome()
+    f.annotations.contains("@wasm_export") ||
+      f.annotations.contains("@wasm_import")
   };
 
   modeOpt = extractExecutionMode(f);

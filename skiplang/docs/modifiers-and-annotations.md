@@ -297,10 +297,16 @@ given compilation unit or additional subclasses added by downstream code:
 
 ## Annotations
 
-An annotation is `@name`, optionally with a single string argument,
-`@name("param")`. They are stored as raw strings and matched exactly.
+An annotation is `@name`, optionally with positional literal arguments:
+strings, integers, floats (possibly negative) and booleans, such as
+`@name("param", 42, -1, 0.5, true)`. Any other argument is a syntax error. The
+compiler keeps each annotation as its name and its typed arguments, so no
+reader parses strings back.
 
-### Open annotation names and typo checking
+`#forEachFunction (@name(...), ...)` matches functions whose annotation has the
+same name and the same arguments.
+
+### Open annotation names and checks
 
 The parser accepts `@` followed by any identifier, and there is no strict
 whitelist because user-defined annotations are a deliberate feature: the
@@ -309,22 +315,33 @@ compiler indexes every top-level function by the annotations it carries, and
 its own annotation without compiler support — sktest's `@test` is not known to
 the compiler at all.
 
-To catch accidental typos of compiler-known annotations (such as `@debbug` for
-`@debug`, which would otherwise silently re-enable CSE), naming runs a
-did-you-mean check (`checkAnnotationNames` in `skipAst.sk`) against the
-compiler's known annotations on functions, methods, classes, and type aliases.
-An unrecognized name close to a compiler-known annotation is rejected with a
-compile error:
+The annotations the compiler reads are listed in one table,
+`compilerAnnotations` in `annotations.sk`. For each one, it gives the kinds of
+its arguments, how many are required, the values a string argument may take,
+and whether a definition may carry it several times. When a definition is
+converted from the parse tree, each of its annotations is checked against that
+table, and errors point at the annotation itself:
 
 ```skip
 @debbug                    // error: Unknown annotation @debbug. Did you mean @debug?
 fun helper(): Int { 42 }
+
+@no_inline("always")       // error: Annotation @no_inline takes no arguments, not 1
+fun other(): Int { 42 }
 ```
 
-Unrecognized names that do not resemble any compiler-known annotation (like
-`@test` or `@totally_bogus_annotation`) are accepted as user-defined
-annotations and have no built-in compiler effect unless consumed via
-`#forEachFunction`.
+- An unrecognized name close to a compiler annotation is a typo (such as
+  `@debbug` for `@debug`, which would otherwise silently re-enable CSE).
+- A compiler annotation must have the number and kinds of arguments its entry
+  gives, for example exactly one of `"none"`, `"bounded"` or `"unbounded"` for
+  `@alloc`.
+- Only `@synonym` may be repeated on one definition. A repeated occurrence of
+  any other compiler annotation is reported and dropped.
+
+Unrecognized names that do not resemble any compiler annotation (like `@test`
+or `@totally_bogus_annotation`) are accepted as user-defined annotations, with
+any literal arguments. They have no built-in compiler effect unless consumed
+via `#forEachFunction`.
 
 ### Tracking and optimization
 
