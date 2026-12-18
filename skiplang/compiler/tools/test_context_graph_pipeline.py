@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -81,7 +82,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def run_skc(self, args, expect_ok=True, extra_env=None):
+    def run_skc(self, args, expect_ok=True, extra_env=None, cwd=None):
         env = dict(os.environ)
         env.pop("SKC_FORCE_REBASE", None)
         env.pop("SKC_REBASE_AFTER", None)
@@ -93,6 +94,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
+            cwd=cwd,
             timeout=300,
         )
         if expect_ok:
@@ -1521,6 +1523,337 @@ preambles = [{json.dumps(str(pre))}]
                 [str(out_bin)], capture_output=True, text=True, check=True
             ).stdout.strip(),
             "77",
+        )
+
+    def test_state_db_plan_deduplicates_relative_and_env_preambles(self):
+        pre = self.write(
+            "shared_pre.ll",
+            "define i64 @rel_pre_magic() {\n  ret i64 88\n}\n",
+        )
+        lib = self.write(
+            "lib.sk",
+            '@cpp_extern("rel_pre_magic")\n@no_alloc\n'
+            "native fun relPreMagic(): Int;\n"
+            "module Lib;\nfun val(): Int { relPreMagic() }\nmodule end;\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun main(): void { print_string(`${Lib.val()}`) }\n",
+        )
+        plan = self.write(
+            "plan_rel_pre.toml",
+            f"""[[module]]
+name = "lib"
+base-dir = "."
+skip-sources = ["lib.sk"]
+preambles = ["shared_pre.ll"]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+deps = ["lib"]
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+""",
+        )
+        out_bin = self.root / "target" / "rel_pre_app"
+        existing_pre = os.environ.get("SKC_PREAMBLE", "")
+        env_pre = (
+            f"{existing_pre}{os.pathsep}./shared_pre.ll"
+            if existing_pre
+            else "./shared_pre.ll"
+        )
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                "plan_rel_pre.toml",
+                "-o",
+                str(out_bin),
+            ],
+            extra_env={"SKC_PREAMBLE": env_pre},
+            cwd=str(self.root),
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "88",
+        )
+
+    def test_state_db_relinks_when_archive_in_link_args_changes(self):
+        c_src = self.write(
+            "ext_val.c",
+            "#include <stdint.h>\nint64_t ext_archive_val(void) { return 41; }\n",
+        )
+        lib_dir = self.root / "extlib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        obj = lib_dir / "ext_val.o"
+        archive = lib_dir / "libextval.a"
+
+        def build_archive(val):
+            self.write(
+                "ext_val.c",
+                f"#include <stdint.h>\nint64_t ext_archive_val(void) {{ return {val}; }}\n",
+            )
+            subprocess.run(
+                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
+            )
+            if archive.exists():
+                archive.unlink()
+            subprocess.run(["ar", "rcs", str(archive), str(obj)], check=True)
+
+        build_archive(41)
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("ext_archive_val")\n@no_alloc\n'
+            "native fun extArchiveVal(): Int;\n"
+            "fun main(): void { print_string(`${extArchiveVal()}`) }\n",
+        )
+        out_bin = self.root / "target" / "link_arg_archive_app"
+        args = [
+            "--state-db",
+            str(self.db),
+            str(app),
+            "--link-args",
+            f"-L{lib_dir} -lextval",
+            "-o",
+            str(out_bin),
+        ]
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "41",
+        )
+
+        # Rebuild libextval.a with a new value without touching any .sk file.
+        build_archive(99)
+        r2 = self.run_skc(args)
+        st2 = parse_cg_trace(r2.stderr)
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertTrue(find_stage(st2, "link/")["executed"])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "99",
+        )
+
+    def test_state_db_plan_link_args_disable_localexec_tls(self):
+        app = self.write(
+            "main.sk",
+            'fun main(): void { print_string("ok") }\n',
+        )
+        std_section = ""
+        target_args = []
+        if not sys.platform.startswith("linux"):
+            prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
+            std_srcs = sorted(
+                str(p) for p in (prelude_dir / "src").rglob("*.sk")
+            )
+            std_section = f"""[[module]]
+name = "std"
+base-dir = {json.dumps(str(prelude_dir))}
+skip-sources = {json.dumps(std_srcs)}
+preambles = [{json.dumps(str(prelude_dir / "preamble/preamble64.ll"))}]
+
+"""
+            target_args = ["--target=x86_64-unknown-linux-gnu"]
+
+        plan_pie = self.write(
+            "plan_tls_pie.toml",
+            f"""{std_section}[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+link-args = ["-pie"]
+""",
+        )
+        plan_nopie = self.write(
+            "plan_tls_nopie.toml",
+            f"""{std_section}[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+""",
+        )
+        out_pie = self.root / "target" / "tls_pie"
+        out_nopie = self.root / "target" / "tls_nopie"
+
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan_pie),
+                *target_args,
+                "--emit=llvm-ir-units",
+                "-o",
+                str(out_pie),
+            ]
+        )
+        pie_units = sorted((self.root / "target" / "tls_pie.objs").glob("*.ll"))
+        self.assertTrue(pie_units)
+        pie_ir = "\n".join(p.read_text() for p in pie_units)
+        self.assertIn(
+            "@sk_gc_scan_ptr = external thread_local global ptr", pie_ir
+        )
+        self.assertNotIn("thread_local(localexec)", pie_ir)
+
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan_nopie),
+                *target_args,
+                "--emit=llvm-ir-units",
+                "-o",
+                str(out_nopie),
+            ]
+        )
+        nopie_units = sorted(
+            (self.root / "target" / "tls_nopie.objs").glob("*.ll")
+        )
+        self.assertTrue(nopie_units)
+        nopie_ir = "\n".join(p.read_text() for p in nopie_units)
+        self.assertIn(
+            "@sk_gc_scan_ptr = external thread_local(localexec) global ptr",
+            nopie_ir,
+        )
+
+    def test_state_db_cross_boundary_archive_ordering_and_grouping(self):
+        # Cross-boundary mutual call: CLI static archive (e.g. build.sk output)
+        # calls an archive produced by a declarative [[extern]] step AND vice
+        # versa, while a [[c]] object calls into the CLI archive.
+        cli_c = self.write(
+            "cli_side.c",
+            "#include <stdint.h>\n"
+            "int64_t ext_leaf_val(void);\n"
+            "int64_t cli_helper(void) { return 10; }\n"
+            "int64_t cli_entry(void) { return ext_leaf_val() + 5; }\n",
+        )
+        ext_c = self.write(
+            "ext_side.c",
+            "#include <stdint.h>\n"
+            "int64_t cli_helper(void);\n"
+            "int64_t ext_leaf_val(void) { return cli_helper() * 3; }\n",
+        )
+        c_bridge = self.write(
+            "bridge.c",
+            "#include <stdint.h>\n"
+            "int64_t cli_entry(void);\n"
+            "int64_t bridge_call(void) { return cli_entry() + 1; }\n",
+        )
+        lib_dir = self.root / "archives"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        cli_obj = lib_dir / "cli_side.o"
+        cli_archive = lib_dir / "libcliside.a"
+        subprocess.run(
+            ["clang", "-c", str(cli_c), "-o", str(cli_obj)], check=True
+        )
+        subprocess.run(
+            ["ar", "rcs", str(cli_archive), str(cli_obj)], check=True
+        )
+
+        ext_out_dir = self.root / "ext_out"
+        ext_archive = ext_out_dir / "libextside.a"
+        ext_script = self.write(
+            "build_ext.sh",
+            f"#!/bin/sh\nset -e\n"
+            f"mkdir -p {json.dumps(str(ext_out_dir))}\n"
+            f"clang -c {json.dumps(str(ext_c))} "
+            f"-o {json.dumps(str(ext_out_dir / 'ext_side.o'))}\n"
+            f"ar rcs {json.dumps(str(ext_archive))} "
+            f"{json.dumps(str(ext_out_dir / 'ext_side.o'))}\n",
+        )
+        os.chmod(ext_script, 0o755)
+
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("bridge_call")\n@no_alloc\n'
+            "native fun bridgeCall(): Int;\n"
+            "fun main(): void { print_string(`${bridgeCall()}`) }\n",
+        )
+        plan = self.write(
+            "plan_cross_arch.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+
+[[extern]]
+name = "extside"
+module = "app"
+command = ["sh", {json.dumps(str(ext_script))}]
+inputs = [{json.dumps(str(ext_c))}]
+outputs = [{json.dumps(str(ext_archive))}]
+link-libs = [{json.dumps(str(ext_archive))}]
+
+[[c]]
+name = "bridge"
+module = "app"
+source = {json.dumps(str(c_bridge))}
+""",
+        )
+
+        out_bin = self.root / "target" / "cross_arch_app"
+        # 1. Verify --no-link arg ordering: all .o before all .a, ELF start/end
+        #    group wrapping multiple archives, link-args after archives.
+        res_nolink = self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                str(cli_archive),
+                "--no-link",
+                "-o",
+                str(out_bin),
+            ]
+        )
+        lines = res_nolink.stdout.splitlines()
+        link_cmd = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        obj_indices = [
+            i
+            for i, a in enumerate(link_cmd)
+            if a.endswith(".o") or a.endswith(".obj")
+        ]
+        arch_indices = [i for i, a in enumerate(link_cmd) if a.endswith(".a")]
+        self.assertTrue(obj_indices, link_cmd)
+        self.assertGreaterEqual(len(arch_indices), 2, link_cmd)
+        self.assertLess(max(obj_indices), min(arch_indices), link_cmd)
+        if sys.platform != "darwin":
+            self.assertIn("-Wl,--start-group", link_cmd)
+            self.assertIn("-Wl,--end-group", link_cmd)
+            sg = link_cmd.index("-Wl,--start-group")
+            eg = link_cmd.index("-Wl,--end-group")
+            self.assertLess(sg, min(arch_indices), link_cmd)
+            self.assertGreater(eg, max(arch_indices), link_cmd)
+
+        # 2. Verify real link succeeds and computes (10 * 3) + 5 + 1 = 36.
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                str(plan),
+                str(cli_archive),
+                "-o",
+                str(out_bin),
+            ]
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "36",
         )
 
 

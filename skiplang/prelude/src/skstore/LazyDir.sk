@@ -43,6 +43,49 @@ class LambdaLazyCompute<K: frozen, F: frozen>(
   }
 }
 
+// Zero-copy snapshot of a producer `TLazyDir` (and its `overlayBase` chain)
+// shared with `LazyMountHandle` consumers without flattening base maps.
+class LazyMountSnapshot(
+  data: SortedMap<Key, LazyResult<File>>,
+  digests: SortedMap<Key, String>,
+  invalidated: SortedSet<Key>,
+  base: ?LazyMountSnapshot,
+) {
+  static fun empty(): LazyMountSnapshot {
+    LazyMountSnapshot(SortedMap[], SortedMap[], SortedSet[], None())
+  }
+
+  fun isEmpty(): Bool {
+    this.data.isEmpty() &&
+      this.digests.isEmpty() &&
+      this.base.maybe(true, b -> b.isEmpty())
+  }
+
+  fun maybeGet(key: Key): ?LazyResult<File> {
+    this.data.maybeGet(key) match {
+    | r @ Some _ -> r
+    | None() ->
+      if (this.invalidated.contains(key)) {
+        None()
+      } else {
+        this.base.flatMap(b -> b.maybeGet(key))
+      }
+    }
+  }
+
+  fun maybeGetDigest(key: Key): ?String {
+    this.digests.maybeGet(key) match {
+    | d @ Some _ -> d
+    | None() ->
+      if (this.data.containsKey(key) || this.invalidated.contains(key)) {
+        None()
+      } else {
+        this.base.flatMap(b -> b.maybeGetDigest(key))
+      }
+    }
+  }
+}
+
 base class LazyDir protected {
   protected collect: Bool,
   storage: DirStorage = DSPersisted(),
@@ -196,6 +239,20 @@ class TLazyDir{
       | Some(LDefined(arr, reads)) -> Some((arr, reads))
       | Some _ -> None()
       | None() -> baseLazy.maybeGetOverlayBaseDefined(key)
+      }
+    }
+  }
+
+  fun maybeGetOverlayBaseDigest(key: Key): ?String {
+    if (this.data.containsKey(key) || this.overlayInvalidated.contains(key)) {
+      return None()
+    };
+    this.overlayBase match {
+    | None() -> None()
+    | Some(baseLazy) ->
+      baseLazy.digests.maybeGet(key) match {
+      | d @ Some _ -> d
+      | None() -> baseLazy.maybeGetOverlayBaseDigest(key)
       }
     }
   }
@@ -400,6 +457,47 @@ class TLazyDir{
     this.digests
   }
 
+  // Zero-copy recursive snapshot of this `TLazyDir` and its `overlayBase` chain.
+  fun toMountSnapshot(): LazyMountSnapshot {
+    LazyMountSnapshot(
+      this.data,
+      this.digests,
+      this.overlayInvalidated,
+      this.overlayBase.map(b -> b.toMountSnapshot()),
+    )
+  }
+
+  // Effective cached entry for `key`, walking `overlayBase` while respecting
+  // local overrides and `overlayInvalidated` tombstones.
+  fun effectiveEntry(key: Key): ?LazyResult<File> {
+    this.data.maybeGet(key) match {
+    | r @ Some _ -> r
+    | None() ->
+      if (this.overlayInvalidated.contains(key)) {
+        None()
+      } else {
+        this.overlayBase.flatMap(b -> b.effectiveEntry(key))
+      }
+    }
+  }
+
+  // Effective cached result map across this layer and any `overlayBase` chain.
+  // Returns `this.data` directly in O(1) for non-overlay directories.
+  fun effectiveRawData(): SortedMap<Key, LazyResult<File>> {
+    this.overlayBase match {
+    | None() -> this.data
+    | Some(baseLazy) ->
+      acc = baseLazy.effectiveRawData();
+      for (k in this.overlayInvalidated) {
+        !acc = acc.remove(k)
+      };
+      for (k => v in this.data) {
+        !acc = acc.set(k, v)
+      };
+      acc
+    }
+  }
+
   // Removes `keys` from this `TLazyDir`, releases their reverse dependency
   // edges, adjusts byte accounting, and invalidates all downstream readers of
   // `Path(this.dirName, key)` so derived directories recompute on the next
@@ -413,6 +511,7 @@ class TLazyDir{
     };
     freedBytes = 0;
     invalidated = 0;
+    hasBase = dir.overlayBase.isSome();
     for (key in keys) {
       dir.data.maybeGet(key) match {
       | Some(LCycle()) -> void
@@ -423,7 +522,7 @@ class TLazyDir{
         !dir.definedKeys = dir.definedKeys.remove(key);
         !dir.digests = dir.digests.remove(key);
         !dir.data = dir.data.remove(key);
-        if (dir.overlayBase.isSome()) {
+        if (hasBase) {
           !dir.overlayInvalidated = dir.overlayInvalidated.set(key)
         };
         oldValue match {
@@ -439,14 +538,16 @@ class TLazyDir{
         };
         context.updateDirtyReaders(Path::create(dir.dirName, key))
       | None() ->
-        if (
-          dir.overlayBase.isSome() &&
-          !dir.overlayInvalidated.contains(key) &&
-          dir.maybeGetOverlayBaseDefined(key).isSome()
-        ) {
-          !invalidated = invalidated + 1;
-          !dir.overlayInvalidated = dir.overlayInvalidated.set(key);
-          context.updateDirtyReaders(Path::create(dir.dirName, key))
+        if (hasBase && !dir.overlayInvalidated.contains(key)) {
+          dir.effectiveEntry(key) match {
+          | None()
+          | Some(LCycle()) ->
+            void
+          | Some(_) ->
+            !invalidated = invalidated + 1;
+            !dir.overlayInvalidated = dir.overlayInvalidated.set(key);
+            context.updateDirtyReaders(Path::create(dir.dirName, key))
+          }
         }
       }
     };
@@ -472,13 +573,8 @@ class TLazyDir{
     | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
     | _ -> return false
     };
-    canUpdate = dir.data.maybeGet(key) match {
+    canUpdate = dir.effectiveEntry(key) match {
     | Some(LDefined(_, reads)) if (reads.isEmpty()) -> true
-    | None() ->
-      dir.maybeGetOverlayBaseDefined(key) match {
-      | Some((_, reads)) if (reads.isEmpty()) -> true
-      | _ -> false
-      }
     | _ -> false
     };
     if (!canUpdate) return false;
@@ -536,7 +632,7 @@ class TLazyDir{
     merged = 0;
     bytesDelta = 0;
     for ((key, vals) in entries) {
-      canInject = dir.data.maybeGet(key) match {
+      canInject = dir.effectiveEntry(key) match {
       | None() -> true
       | Some(LRemoved(oldReads)) -> oldReads.isEmpty()
       | Some(LDefined _)
@@ -556,6 +652,7 @@ class TLazyDir{
       | _ -> void
       };
       !dir.data = dir.data.set(key, LDefined(vals, Array[]));
+      !dir.overlayInvalidated = dir.overlayInvalidated.remove(key);
       if (dir.collect) {
         context.addLazyGet(dir, key);
         if (context.getLazyByteBudget().isSome()) {
@@ -990,10 +1087,19 @@ class TLazyDir{
       for (dirtyReaderDirName => dirtyReaderKeys in dirtyReaders) {
         for (key in this.castKeySet(dirtyReaderKeys)) {
           oldValue = this.data.maybeGet(key);
+          effectiveOldValue = oldValue match {
+          | Some _ -> oldValue
+          | None() ->
+            this.maybeGetOverlayBaseDefined(key).map(p -> LDefined(p.i0, p.i1))
+          };
+          oldDigest = this.digests.maybeGet(key) match {
+          | d @ Some _ -> d
+          | None() -> this.maybeGetOverlayBaseDigest(key)
+          };
           if (this.overlayBase.isSome()) {
             !this.overlayInvalidated = this.overlayInvalidated.set(key)
           };
-          if (context.debugMode && oldValue.isSome()) {
+          if (context.debugMode && effectiveOldValue.isSome()) {
             path = Path::create(dirtyReaderDirName, key);
             print_string(`INVALIDATED LAZY: ${path} (dependency changed)`)
           };
@@ -1002,7 +1108,6 @@ class TLazyDir{
             // before eager recomputation registers new deps, then only
             // propagate to downstream readers when the recomputed value (or
             // its canonical BLAKE3-256 digest) actually changed.
-            oldDigest = this.digests.maybeGet(key);
             this.entryBytes.maybeGet(key).each(b -> {
               nextTotal = this.cachedTotalBytes - b;
               !this.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
@@ -1022,7 +1127,7 @@ class TLazyDir{
             | _ -> void
             };
             !this.data = this.data.remove(key);
-            shouldRecompute = if (oldValue is Some(LDefined _)) {
+            shouldRecompute = if (effectiveOldValue is Some(LDefined _)) {
               true
             } else if (
               this.storage == DSTransientHashed() &&
@@ -1058,7 +1163,7 @@ class TLazyDir{
                 context.leave(arrowKey)
               };
               !this = context.unsafeGetLazyDir(this.dirName).typed();
-              (oldValue, oldDigest, newResult) match {
+              (effectiveOldValue, oldDigest, newResult) match {
               | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
                 !equalFileArrays(old, new_)
               | (_, Some(prevDigest), LDefined(new_, _)) ->

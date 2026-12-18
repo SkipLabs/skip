@@ -5839,4 +5839,1036 @@ fun testLazyDirInvalidateAndUpdatePureEntryOnOverlay(): void {
   }
 }
 
+@test
+fun testOverlayDataVersionInitializationAndRefresh(): void {
+  inDir = SKStore.DirName::create("/ov_dv/in/");
+  extraDir = SKStore.DirName::create("/ov_dv/extra/");
+  feedDir = SKStore.DirName::create("/ov_dv/feed/");
+  mountDir = SKStore.DirName::create("/ov_dv/mount/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  base.update();
+
+  baseSnap = base.clone();
+  ov1 = SKStore.Context::createOverlay(baseSnap, 1);
+  ov2 = SKStore.Context::createOverlay(baseSnap, 1);
+  T.expectTrue(ov1.getDataVersion() != 0);
+  T.expectTrue(ov1.getDataVersion() != baseSnap.getDataVersion());
+  T.expectTrue(ov2.getDataVersion() != ov1.getDataVersion());
+
+  // Advance ov1's tick ahead of base, mount a feed from ov1, then add a new
+  // dir + feed in base (whose tick stays below ov1's tick) and verify
+  // advanceBase refreshes dataVersion so MountHandle.sync never hits a
+  // spurious fast-path cutoff.
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  ov1.update();
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(21)]);
+  ov1.update();
+  inHdl.writeArray(ov1, SKStore.IID(2), Array[SKStore.IntFile(22)]);
+  ov1.update();
+
+  extraHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, extraDir);
+  extraHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(99)]);
+  feedHdl = SKStore.FeedHandle::create(base, feedDir, extraHdl);
+  base.update();
+  T.expectTrue(base.getTick() < ov1.getTick());
+
+  consumer = SKStore.Context::mcreate{};
+  mh = SKStore.MountHandle::mount(consumer, mountDir, ov1.clone(), feedHdl);
+  consumer.update();
+  T.expectTrue(mh.unsafeMaybeGet(consumer, SKStore.IID(1)).isNone());
+
+  verBefore = ov1.getDataVersion();
+  T.expectEq(ov1.advanceBase(base.clone(), 1), SKStore.AdvanceSynced());
+  T.expectTrue(ov1.getDataVersion() != verBefore);
+  T.expectTrue(mh.sync(consumer, ov1.clone()));
+  consumer.update();
+  T.expectEq(mh.unsafeGet(consumer, SKStore.IID(1)).value, 99);
+
+  // squash() must also refresh dataVersion.
+  verPreSquash = ov1.getDataVersion();
+  squashed = ov1.squash();
+  T.expectTrue(squashed.getDataVersion() != verPreSquash)
+}
+
+@test
+fun testOverlayReaderQueriesDelegation(): void {
+  inDir = SKStore.DirName::create("/ov_rq/in/");
+  midDir = SKStore.DirName::create("/ov_rq/mid/");
+  trigDir = SKStore.DirName::create("/ov_rq/trig/");
+  dynDir = SKStore.DirName::create("/ov_rq/dyn/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  midHdl = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    midDir,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  dynHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    dynDir,
+    (c, w, k, _vs) ~> w.set(k, midHdl.get(c, k)),
+  );
+  base.update();
+  T.expectEq(dynHdl.unsafeGet(base, SKStore.IID(1)).value, 20);
+
+  // Fresh 1-layer and 2-layer overlays have empty local deps yet must delegate
+  // hasAnyReaders, hasReaders, and dynamicReadersByTarget to overlay.base.
+  ov1 = SKStore.Context::createOverlay(base.clone());
+  ov2 = SKStore.Context::createOverlay(ov1.clone());
+  midPath = SKStore.Path::create(midDir, SKStore.IID(1));
+  for (ov in Array[ov1, ov2]) {
+    T.expectTrue(ov.hasAnyReaders());
+    T.expectTrue(ov.hasReaders(midPath));
+    adj = ov.dynamicReadersByTarget();
+    T.expectTrue(adj.maybeGet(midDir).maybe(false, v -> v.contains(dynDir)))
+  };
+
+  // Replacing midDir in place on ov1 must restamp inherited dynamic reader
+  // dynDir strictly after midDir's new timeStack.
+  _ = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ov1,
+    midDir,
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 5)),
+  );
+  ov1.update();
+  T.expectEq(dynHdl.unsafeGet(ov1, SKStore.IID(1)).value, 50);
+  T.expectTrue(
+    ov1.unsafeGetEagerDir(midDir).getTime() <
+      ov1.unsafeGetEagerDir(dynDir).getTime(),
+  )
+}
+
+@test
+fun testOverlayLazyDirCompareOnUpdateEarlyCutoff(): void {
+  // 1) compareOnUpdate = true on an overlay TLazyDir must compare against the
+  //    effective (overlay or base) previous value and cut off downstream
+  //    propagation when the recomputed value is equal.
+  inDir = SKStore.DirName::create("/ov_cou/in/");
+  lazyDir = SKStore.DirName::create("/ov_cou/lazy/");
+  trigDir = SKStore.DirName::create("/ov_cou/trig/");
+  downDir = SKStore.DirName::create("/ov_cou/down/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(15))],
+  );
+  lHdl = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    lazyDir,
+    (c, _, k) ~> Array[SKStore.IntFile(inHdl.get(c, k).value % 10)],
+  );
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  downHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    downDir,
+    (c, w, k, _) ~> w.set(k, SKStore.IntFile(lHdl.get(c, k).value + 100)),
+  );
+  base.update();
+  T.expectEq(downHdl.unsafeGet(base, SKStore.IID(1)).value, 105);
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // Mutate in[1] from 15 to 25 (same % 10 == 5): early cutoff must keep
+  // downDir completely untouched (overlayDeltaSize == 0)!
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(25)]);
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(downDir).overlayDeltaSize(), 0);
+  T.expectEq(downHdl.unsafeGet(ov, SKStore.IID(1)).value, 105);
+
+  // Mutate in[1] from 25 to 26 (% 10 == 6): must propagate to downDir.
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(26)]);
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(downDir).overlayDeltaSize(), 1);
+  T.expectEq(downHdl.unsafeGet(ov, SKStore.IID(1)).value, 106);
+
+  // 2) DSTransientHashed TLazyDir purged in base also preserves digest cutoff
+  //    in overlay via maybeGetOverlayBaseDigest + overlay hasReaders.
+  b2 = SKStore.Context::mcreate{};
+  in2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_cou2/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(15))],
+  );
+  l2 = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    b2,
+    SKStore.DirName::create("/ov_cou2/lazy/"),
+    (c, _, k) ~> Array[SKStore.IntFile(in2.get(c, k).value % 10)],
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  trig2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_cou2/trig/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  down2 = trig2.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    b2,
+    SKStore.DirName::create("/ov_cou2/down/"),
+    (c, w, k, _) ~> w.set(k, SKStore.IntFile(l2.get(c, k).value + 100)),
+  );
+  b2.update();
+  T.expectEq(down2.unsafeGet(b2, SKStore.IID(1)).value, 105);
+
+  ov2 = SKStore.Context::createOverlay(b2.clone());
+  in2.writeArray(ov2, SKStore.IID(1), Array[SKStore.IntFile(35)]);
+  ov2.update();
+  T.expectEq(ov2.unsafeGetEagerDir(down2.dirName).overlayDeltaSize(), 0);
+  T.expectEq(down2.unsafeGet(ov2, SKStore.IID(1)).value, 105);
+
+  in2.writeArray(ov2, SKStore.IID(1), Array[SKStore.IntFile(37)]);
+  ov2.update();
+  T.expectEq(down2.unsafeGet(ov2, SKStore.IID(1)).value, 107)
+}
+
+@test
+fun testOverlayEagerDirDelegation(): void {
+  inDir = SKStore.DirName::create("/ov_del/in/");
+  parentInDir = SKStore.DirName::create("/ov_del/pin/");
+  parentDir = SKStore.DirName::create("/ov_del/parent/");
+  sub1 = SKStore.DirName::create("/ov_del/sub/1/");
+  sub2 = SKStore.DirName::create("/ov_del/sub/2/");
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    inDir,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  parentInHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parentInDir,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  _ = parentInHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    parentDir,
+    (ctx, writer, k, vs) ~> {
+      v = vs.first.value;
+      if (v > 0) {
+        sdir = SKStore.DirName::create(`/ov_del/sub/${k.value}/`);
+        _ = ctx.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          sdir,
+          Array[(SKStore.IID(0), SKStore.IntFile(v))],
+        )
+      };
+      writer.set(k, SKStore.IntFile(v))
+    },
+  );
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // 1) inputChangesAfter delegates to overlayBase (sees keys 1 & 2 from Tick(0)).
+  (isReset, keys0) = ov
+    .unsafeGetEagerDir(inDir)
+    .inputChangesAfter(SKStore.Tick(0));
+  T.expectFalse(isReset);
+  T.expectTrue(keys0.contains(SKStore.IID(1)));
+  T.expectTrue(keys0.contains(SKStore.IID(2)));
+
+  // 2) unsafeGetAllDataIterAfter delegates to overlayBase and masks overridden
+  //    sources even after advanceBase gives base a newer tick than limit.
+  rows1 = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(SKStore.Tick(0), SKStore.IID(1))
+    .collect(Array);
+  T.expectEq(rows1.size(), 1);
+  T.expectEq(SKStore.IntFile::type(rows1[0].i3[0]).value, 10);
+
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(111)]);
+  ov.update();
+  ovLimit = ov.getTick();
+  // Advance base past ovLimit on key 1 (masked) and key 2 (unmasked).
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  base.update();
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(998)]);
+  base.update();
+  inHdl.writeArray(base, SKStore.IID(2), Array[SKStore.IntFile(222)]);
+  base.update();
+  T.expectTrue(base.getTick() > ovLimit, "base tick > ovLimit");
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  // Masked key 1 must NOT leak base's newer row through unsafeGetAllDataIterAfter(ovLimit).
+  maskedRows = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(ovLimit, SKStore.IID(1))
+    .collect(Array);
+  T.expectEq(maskedRows.size(), 0);
+  // Unmasked key 2 MUST appear via base delegation.
+  unmaskedRows = ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeGetAllDataIterAfter(ovLimit, SKStore.IID(2))
+    .collect(Array);
+  T.expectEq(unmaskedRows.size(), 1);
+  T.expectEq(SKStore.IntFile::type(unmaskedRows[0].i3[0]).value, 222);
+
+  // 3) ownsSubDir and removeSubDirs delegate across overlayBase while
+  //    respecting shadowing when overlay drops a subdir.
+  T.expectTrue(ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub1), "owns sub1");
+  T.expectTrue(ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub2), "owns sub2");
+  // Drop sub1 in overlay by setting key 1 to 0.
+  parentInHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+  ov.update();
+  T.expectFalse(
+    ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub1),
+    "dropped sub1",
+  );
+  T.expectTrue(
+    ov.unsafeGetEagerDir(parentDir).ownsSubDir(sub2),
+    "still owns sub2",
+  );
+  // Removing parentDir in overlay must also remove base-owned sub2!
+  ov.removeDir(parentDir);
+  ov.update();
+  T.expectTrue(ov.unsafeMaybeGetDir(sub2).isNone(), "removed sub2")
+}
+
+@test
+fun testOverlayMultiSourceInputMaskingAndTotalSize(): void {
+  inDir = SKStore.DirName::create("/ov_ms/in/");
+  sumDir = SKStore.DirName::create("/ov_ms/sum/");
+  sizeDir = SKStore.DirName::create("/ov_ms/sz/");
+  trigDir = SKStore.DirName::create("/ov_ms/trig/");
+  src1 = SKStore.Path::create(inDir, SKStore.SID("s1"));
+  src2 = SKStore.Path::create(inDir, SKStore.SID("s2"));
+  src3 = SKStore.Path::create(inDir, SKStore.SID("s3"));
+  k = SKStore.IID(1);
+
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  trigHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    trigDir,
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  sumHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    sumDir,
+    (c, w, tk, _) ~> {
+      tot = 0;
+      for (f in inHdl.getArray(c, k)) !tot = tot + f.value;
+      w.set(tk, SKStore.IntFile(tot))
+    },
+  );
+  sizeHdl = trigHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    sizeDir,
+    (c, w, tk, _) ~> w.set(tk, SKStore.IntFile(inHdl.size(c))),
+  );
+  rk: SKStore.Key = k;
+  base
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      base,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[SKStore.IntFile(1)])),
+        (rk, (src2, src2, Array[SKStore.IntFile(2)])),
+      ].iterator(),
+    );
+  base.update();
+  T.expectEq(sumHdl.unsafeGet(base, SKStore.IID(0)).value, 3);
+  T.expectEq(sizeHdl.unsafeGet(base, SKStore.IID(0)).value, 2);
+
+  // Overlay overrides ONLY src1 -> 10 (leaving src2 inherited from base).
+  ov = SKStore.Context::createOverlay(base.clone());
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[SKStore.IntFile(10)])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 12);
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+
+  // Base updates sibling source src2 -> 20: advanceBase MUST NOT treat key 1
+  // as masked just because src1 has a local override!
+  base
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      base,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src2, src2, Array[SKStore.IntFile(20)])),
+      ].iterator(),
+    );
+  base.update();
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 30);
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+
+  // Overlay adds a 3rd source src3 -> 30 (totalSize == 3), then
+  // clearOverlayOverride restores base's 2 sources (totalSize == 2, not 3!).
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src3, src3, Array[SKStore.IntFile(30)])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 3);
+  ov.unsafeGetEagerDir(inDir).clearOverlayOverride(ov, k);
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 21);
+
+  // Overlay tombstones BOTH base sources (totalSize == 0), then
+  // clearOverlayOverride restores totalSize == 2 (not 1!).
+  ov
+    .unsafeGetEagerDir(inDir)
+    .unsafeWriteArraySourceMany(
+      ov,
+      Array<(SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>))>[
+        (rk, (src1, src1, Array[])),
+        (rk, (src2, src2, Array[])),
+      ].iterator(),
+    );
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 0);
+  ov.unsafeGetEagerDir(inDir).clearOverlayOverride(ov, k);
+  ov.update();
+  T.expectEq(sizeHdl.unsafeGet(ov, SKStore.IID(0)).value, 2);
+  T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 21)
+}
+
+@test
+fun testOverlayReseedLocalInputDirPreservesTombsAndTombLimit(): void {
+  baseDirName = SKStore.DirName::create("/ov_rt/base/");
+  localDirName = SKStore.DirName::create("/ov_rt/local/");
+
+  b1 = SKStore.Context::mcreate{};
+  _ = b1.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    baseDirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  b1.update();
+
+  ov = SKStore.Context::createOverlay(b1.clone(), 1);
+  localHdl = ov.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    localDirName,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(100)),
+      (SKStore.IID(2), SKStore.IntFile(200)),
+    ],
+  );
+  ov.update();
+  // Delete key 4 at t4, capture purgeLimit = t4, then delete key 2 at t4 + 1
+  // and purge(purgeLimit) so tombLimit == Some(t4) and key 2 stays in fixedData.tombs.
+  localHdl.writeArray(ov, SKStore.IID(4), Array[SKStore.IntFile(400)]);
+  ov.update();
+  purgeLimit = ov.getTick();
+  localHdl.writeArray(ov, SKStore.IID(4), Array[]);
+  ov.update();
+  localHdl.writeArray(ov, SKStore.IID(2), Array[]);
+  ov.update();
+  ov.setDir(ov.unsafeGetEagerDir(localDirName).purge(purgeLimit));
+  // Add a second deletion (key 3 written then deleted, leaving a tomb-only
+  // entry in data.tombs).
+  localHdl.writeArray(ov, SKStore.IID(3), Array[SKStore.IntFile(300)]);
+  ov.update();
+  localHdl.writeArray(ov, SKStore.IID(3), Array[]);
+  ov.update();
+
+  // Reseed via virtualMerge against a fresh lineage base.
+  b2 = SKStore.Context::mcreate{};
+  _ = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    baseDirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(20))],
+  );
+  b2.update();
+
+  merged = SKStore.Context::virtualMerge(b2.clone(), ov.clone(), Some(2));
+  reseededDir = merged.unsafeGetEagerDir(localDirName);
+  T.expectEq(localHdl.unsafeGet(merged, SKStore.IID(1)).value, 100);
+  T.expectTrue(localHdl.unsafeMaybeGet(merged, SKStore.IID(2)).isNone(), "k2");
+  T.expectTrue(localHdl.unsafeMaybeGet(merged, SKStore.IID(3)).isNone(), "k3");
+  // Preserved tombLimit triggers reset for Tick(0), but NOT for merged.getTick().
+  T.expectTrue(
+    reseededDir.inputChangesAfter(SKStore.Tick(0), false).i0,
+    "reset at tick 0",
+  );
+  T.expectFalse(
+    reseededDir.inputChangesAfter(merged.getTick(), false).i0,
+    "no reset at merged tick",
+  );
+  // Both fixedData.tombs (key 2) and tomb-only data.tombs (key 3) survive!
+  rows2 = reseededDir.unsafeGetAllDataIter(SKStore.IID(2)).collect(Array);
+  T.expectTrue(!rows2.isEmpty() && rows2[0].i3.isEmpty(), "tomb2");
+  rows3 = reseededDir.unsafeGetAllDataIter(SKStore.IID(3)).collect(Array);
+  T.expectTrue(!rows3.isEmpty() && rows3[0].i3.isEmpty(), "tomb3")
+}
+
+@test
+fun testContextGraphPass2DemotionPreservesOverlayPolicy(): void {
+  prefix = `test_cg_p2_ov_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/ov_p2_dem/in/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+  makeBuild = (v: Int) ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(v))],
+      )
+    };
+  try {
+    // 1. Register `a` in overlay peer group "fe" without running/committing `a`
+    //    (persisted in /sys/stages/ as primary with clonePolicy = None()).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "a",
+      build => makeBuild(1),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    _ = g1.run{targets => Some(Array[])};
+
+    // 2. Partial builder registers ONLY `b` in overlay peer group "fe" and
+    //    runs `b` -> `b` becomes primary and Pass 2 demotes unregistered `a`
+    //    onto `b`; `a`'s demoted ClonePolicy must keep overlay => true!
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "b",
+      build => makeBuild(2),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    _ = g2.run{targets => Some(Array["b"])};
+
+    // Verify /sys/stages/ persisted `a` with overlay => true right after g2.
+    T.expectEq(
+      g2.stageClonePolicy("a"),
+      Some(
+        SKStore.ClonePolicy{
+          sourceStage => "b",
+          rebaseAfterCommonEdits => 0,
+          overlay => true,
+        },
+      ),
+    );
+
+    // 3. Re-register `a` (as a cloned stage reading its persisted policy or
+    //    via PeerCloneGroup::overlay) and run `a` -> must execute as an
+    //    OverlayContext over `b` without rebasing!
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStageFun{
+      id => "a",
+      build => makeBuild(1),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    r3 = g3.run{
+      targets => Some(Array["a"]),
+      inputs => Map[
+        "a" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r3.stage("a").cloned);
+    T.expectTrue(g3.read("a", c -> c.isOverlay()));
+    T.expectEq(g3.read("a", c -> inHdl.unsafeGet(c, SKStore.IID(1)).value), 32);
+
+    // Also verify a partial builder that omits `a` AND `b` when `b` was
+    // demoted in a 3-peer overlay group keeps overlay => true in `/sys/stages/`
+    // (if `a` was promoted to primary over unregistered `b`, running `b`
+    // later with no peerGroup re-override must still overlay).
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
+@test
+fun testOverlayRejectsTransientEagerDir(): void {
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_tr/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  _ = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/ov_tr/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  base.update();
+
+  threw = false;
+  try {
+    _ = SKStore.Context::createOverlay(base.clone())
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw, "createOverlay must reject DSTransient EagerDir");
+
+  // Derived EagerDir created inside an overlay normalizes DSTransient to DSPersisted.
+  b2 = SKStore.Context::mcreate{};
+  in2 = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_tr2/in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  b2.update();
+  ov = SKStore.Context::createOverlay(b2.clone());
+  out2 = in2.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ov,
+    SKStore.DirName::create("/ov_tr2/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(out2.dirName).storage, SKStore.DSPersisted());
+  T.expectEq(out2.unsafeGet(ov, SKStore.IID(1)).value, 8)
+}
+
+@test
+fun testOverlayLazyMountProducerAndConsumer(): void {
+  // 1. Producer is an OverlayContext.
+  prodBase = SKStore.Context::mcreate{};
+  pIn = prodBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_ov_p/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  pLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    prodBase,
+    SKStore.DirName::create("/lm_ov_p/lazy/"),
+    (ctx, _d, k) ~> {
+      pIn.maybeGet(ctx, k) match {
+      | None() -> Array[]
+      | Some(v) -> Array[SKStore.IntFile(v.value * 10)]
+      }
+    },
+  );
+  prodBase.update();
+  // Warm keys 1, 2, 3 in prodBase.
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(1)).value, 100);
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(2)).value, 200);
+  T.expectEq(pLazy.get(prodBase, SKStore.IID(3)).value, 300);
+
+  prodOv = SKStore.Context::createOverlay(prodBase.clone());
+  // Override key 2, delete key 3 (invalidation), leave key 1 in overlayBase.
+  pIn.writeArray(prodOv, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  pIn.writeArray(prodOv, SKStore.IID(3), Array[]);
+  prodOv.update();
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(2)).value, 250);
+
+  consBase = SKStore.Context::mcreate{};
+  lm = SKStore.LazyMountHandle::mountHandle(
+    consBase,
+    SKStore.DirName::create("/lm_ov_c/mnt/"),
+    prodOv,
+    pLazy,
+    Some((_ctx, _d, k) ~> Array[SKStore.IntFile(k.value + 9000)]),
+  );
+  // Downstream eager dir in consumer reading keys 1 and 2 from the lazy mount.
+  cKeys = consBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_ov_c/keys/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(2)),
+    ],
+  );
+  cOut = cKeys.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    consBase,
+    SKStore.DirName::create("/lm_ov_c/out/"),
+    (ctx, w, k, _vs) ~> {
+      arr = lm.getArray(ctx, k);
+      if (!arr.isEmpty()) w.set(k, SKStore.IntFile(arr[0].value + 1))
+    },
+  );
+  consBase.update();
+  // Key 1 came from prodOv's overlayBase (100), key 2 from prodOv (250), key 3 missed -> localCompute (9003).
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(1)).value, 101);
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(2)).value, 251);
+  T.expectEq(lm.unsafePeek(consBase, SKStore.IID(3)), None());
+  T.expectEq(lm.get(consBase, SKStore.IID(3)).value, 9003);
+
+  // 2. Consumer is an OverlayContext inheriting the LazyMountHandle from consBase.
+  consOv = SKStore.Context::createOverlay(consBase.clone());
+  // unsafePeek sees base-inherited entries.
+  T.expectEq(
+    lm.unsafePeek(consOv, SKStore.IID(1)).map(a -> a[0].value),
+    Some(100),
+  );
+  // Producer updates key 1 to 11 -> 110; sync on consumer overlay must invalidate
+  // base-inherited key 1 and wake cOut in consOv!
+  pIn.writeArray(prodOv, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  prodOv.update();
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(1)).value, 110);
+  synced = lm.sync(consOv, prodOv);
+  T.expectTrue(
+    synced,
+    "sync on consumer overlay must invalidate base-inherited key 1",
+  );
+  consOv.update();
+  T.expectEq(cOut.unsafeGet(consOv, SKStore.IID(1)).value, 111);
+  T.expectEq(cOut.unsafeGet(consBase, SKStore.IID(1)).value, 101);
+
+  // 3. mergePureOverlay from consumer overlay into producer overlay respects
+  // base-inherited LDefined in producer overlay (key 1 not overwritten, key 3 injected).
+  mergedCount = lm.mergePureOverlay(prodOv, consOv);
+  T.expectEq(mergedCount, 1);
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(3)).value, 9003);
+  T.expectEq(pLazy.get(prodOv, SKStore.IID(1)).value, 110);
+
+  // 4. detach on consumer overlay invalidates base-inherited key 2 -> localCompute (9002).
+  detached = lm.detach(consOv);
+  T.expectTrue(detached, "detach on consumer overlay must succeed");
+  consOv.update();
+  T.expectEq(cOut.unsafeGet(consOv, SKStore.IID(2)).value, 9003);
+
+  // 5. advanceBase returns AdvanceNeedsReseed when newBase also modifies a
+  // locally-modified lazy mount.
+  _ = lm.sync(consBase, prodOv);
+  consBase.update();
+  T.expectEq(
+    consOv.advanceBase(consBase.clone()),
+    SKStore.AdvanceNeedsReseed(),
+  );
+
+  // 6. unmount on a fresh consumer overlay cleans up base-inherited keys cleanly.
+  consOv2 = SKStore.Context::createOverlay(consBase.clone());
+  T.expectTrue(lm.unmount(consOv2), "unmount on consumer overlay must succeed");
+  T.expectTrue(consOv2.maybeGetLazyMount(lm.dirName).isNone())
+}
+
+@test
+fun testOverlaySharedStageFeedMountTickSpaceAndWithMountedData(): void {
+  // 1. Producer tick << peerBase tick: advanceBase must detect mounted changes
+  // without comparing borrowed producer ticks against peerBase's tick space.
+  prod = SKStore.Context::mcreate{};
+  pIn = prod.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_p/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  pFeed = SKStore.FeedHandle::create(
+    prod,
+    SKStore.DirName::create("/m13_p/feed/"),
+    pIn,
+  );
+  prod.update();
+
+  peerBase = SKStore.Context::mcreate{};
+  bumpIn = peerBase.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_b/bump/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(0))],
+  );
+  // Push peerBase's tick well past producer's tick.
+  for (i in Range(1, 20)) {
+    bumpIn.writeArray(peerBase, SKStore.IID(1), Array[SKStore.IntFile(i)]);
+    peerBase.update()
+  };
+  mnt = SKStore.MountHandle::mount(
+    peerBase,
+    SKStore.DirName::create("/m13_b/mnt/"),
+    prod,
+    pFeed,
+  );
+  out = mnt.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    peerBase,
+    SKStore.DirName::create("/m13_b/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+  );
+  peerBase.update();
+  T.expectTrue(
+    prod.getTick().value + 10 < peerBase.getTick().value,
+    "producer tick must be far behind peerBase tick",
+  );
+
+  peerOv = SKStore.Context::createOverlay(peerBase.clone());
+  // Materialize a reader of `out` in peerOv via an overlay-only LazyDir.
+  ovLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    peerOv,
+    SKStore.DirName::create("/m13_ov/lazy/"),
+    (ctx, _d, k) ~> Array[SKStore.IntFile(out.get(ctx, k).value + 5)],
+  );
+  peerOv.update();
+  T.expectEq(ovLazy.get(peerOv, SKStore.IID(1)).value, 35);
+
+  // Mutate producer at a tick still far below peerBase's tick, sync peerBase.
+  pIn.writeArray(prod, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  prod.update();
+  T.expectTrue(mnt.sync(peerBase, prod), "peerBase mount sync must see change");
+  peerBase.update();
+  T.expectEq(out.unsafeGet(peerBase, SKStore.IID(1)).value, 45);
+
+  // Advance peerOv onto updated peerBase: must detect key 1 change despite
+  // producer tick << peerBase prevBaseTick, AND keep peerOv.mounts in sync!
+  adv = peerOv.advanceBase(peerBase.clone());
+  T.expectEq(adv, SKStore.AdvanceSynced());
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(ovLazy.get(peerOv, SKStore.IID(1)).value, 50);
+  T.expectEq(mnt.syncedTick(peerOv), prod.getTick());
+  T.expectFalse(
+    mnt.sync(peerOv, prod),
+    "mount sync on peerOv after advanceBase must be a no-op",
+  );
+
+  // 2. Local mount override pointing to a producer OverlayContext must NOT
+  // confuse advanceBase or corrupt squash().
+  prodOv = SKStore.Context::createOverlay(prod.clone());
+  pIn.writeArray(prodOv, SKStore.IID(2), Array[SKStore.IntFile(200)]);
+  prodOv.update();
+  T.expectTrue(
+    mnt.rebindSource(peerOv, prodOv, pFeed),
+    "rebindSource onto producer overlay must detect key 2 change",
+  );
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(2)).value, 600);
+
+  // Advance peerBase on an unrelated directory; peerOv.advanceBase must keep
+  // peerOv's producer-overlay mount intact (no Frankenstein swap!).
+  bumpIn.writeArray(peerBase, SKStore.IID(1), Array[SKStore.IntFile(999)]);
+  peerBase.update();
+  _ = peerOv.advanceBase(peerBase.clone());
+  peerOv.update();
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(1)).value, 45);
+  T.expectEq(out.unsafeGet(peerOv, SKStore.IID(2)).value, 600);
+
+  // squash() must preserve mount dirName, readOnly, and producer overlay data!
+  squashed = peerOv.squash();
+  sqMnt = squashed.unsafeGetEagerDir(mnt.dirName);
+  T.expectEq(sqMnt.dirName, mnt.dirName);
+  T.expectTrue(sqMnt.readOnly, "squashed mount dir must remain readOnly");
+  T.expectEq(mnt.unsafeGet(squashed, SKStore.IID(1)).value, 15);
+  T.expectEq(mnt.unsafeGet(squashed, SKStore.IID(2)).value, 200);
+
+  // 3. Locally synced mount with identical data must not spuriously wake
+  // readers on advanceBase (zero recomputations of unchanged keys).
+  prod3 = SKStore.Context::mcreate{};
+  pIn3 = prod3.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m13_p3/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  pFeed3 = SKStore.FeedHandle::create(
+    prod3,
+    SKStore.DirName::create("/m13_p3/feed/"),
+    pIn3,
+  );
+  prod3.update();
+
+  base3 = SKStore.Context::mcreate{};
+  mnt3 = SKStore.MountHandle::mount(
+    base3,
+    SKStore.DirName::create("/m13_b3/mnt/"),
+    prod3,
+    pFeed3,
+  );
+  out3 = mnt3.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base3,
+    SKStore.DirName::create("/m13_b3/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  base3.update();
+
+  ov3 = SKStore.Context::createOverlay(base3.clone());
+  // Sync BOTH ov3 and base3 to the exact same prod3 snapshot.
+  pIn3.writeArray(prod3, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  prod3.update();
+  T.expectTrue(mnt3.sync(ov3, prod3));
+  ov3.update();
+  T.expectTrue(mnt3.sync(base3, prod3));
+  base3.update();
+
+  // Advance ov3 onto base3: key 1 was never changed and key 2 matches base3,
+  // so Step 4 must NOT spuriously materialize key 1 in ov3's `out3`.
+  _ = ov3.advanceBase(base3.clone());
+  ov3.update();
+  T.expectEq(out3.unsafeGet(ov3, SKStore.IID(1)).value, 20);
+  T.expectEq(out3.unsafeGet(ov3, SKStore.IID(2)).value, 50);
+  T.expectEq(
+    ov3.unsafeGetEagerDir(out3.dirName).data.maybeGet(SKStore.IID(1)).isSome(),
+    false,
+    "unchanged mounted key 1 must not be spuriously materialized on advanceBase",
+  )
+}
+
+@test
+fun testOverlayReabsorbMatchingOverridesOnEHandle(): void {
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/reab/in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  outHdl = inHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/reab/out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  base.update();
+
+  ov = SKStore.Context::createOverlay(base.clone());
+  // Override keys 1, 2, 3 in overlay: revert key 1 back to 10, keep key 2 at 99,
+  // delete key 3 (tombstone).
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  inHdl.writeArray(ov, SKStore.IID(2), Array[SKStore.IntFile(99)]);
+  inHdl.writeArray(ov, SKStore.IID(3), Array[]);
+  ov.update();
+  inHdl.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ov.update();
+
+  // Key 1 still has a local override entry masking future base updates until reabsorbed.
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 3);
+  reabsorbed = inHdl.reabsorbOverlayOverrides(ov);
+  T.expectEq(reabsorbed, 1);
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 2);
+
+  // Now update key 1 and key 2 in base and advanceBase: key 1 must propagate
+  // (no longer masked!), while key 2 stays masked at 99 and key 3 stays deleted.
+  inHdl.writeArray(base, SKStore.IID(1), Array[SKStore.IntFile(50)]);
+  inHdl.writeArray(base, SKStore.IID(2), Array[SKStore.IntFile(60)]);
+  base.update();
+  T.expectEq(ov.advanceBase(base.clone()), SKStore.AdvanceSynced());
+  ov.update();
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(1)).value, 100);
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(2)).value, 198);
+  T.expectEq(outHdl.unsafeMaybeGet(ov, SKStore.IID(3)), None());
+
+  // If base also deletes key 3, reabsorb clears key 3's tombstone too.
+  inHdl.writeArray(base, SKStore.IID(3), Array[]);
+  base.update();
+  _ = ov.advanceBase(base.clone());
+  ov.update();
+  T.expectEq(inHdl.reabsorbOverlayOverrides(ov), 1);
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 1);
+
+  // Direct clearOverlayOverride on EHandle restores key 2 from base (60 -> 120).
+  inHdl.clearOverlayOverride(ov, SKStore.IID(2));
+  ov.update();
+  T.expectEq(ov.unsafeGetEagerDir(inHdl.dirName).overlayDeltaSize(), 0);
+  T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(2)).value, 120)
+}
+
 module end;

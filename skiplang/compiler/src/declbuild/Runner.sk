@@ -4917,6 +4917,7 @@ fun runPlan(
   allPreambles = mutable Vector<String>[];
   seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
+  extArchivesByMod = mutable Vector<Array<String>>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
   allWarnings = mutable Vector<String>[];
@@ -4928,6 +4929,7 @@ fun runPlan(
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
 
   for (m in plan.modules) {
+    modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[toolchainHash];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
@@ -4946,7 +4948,7 @@ fun runPlan(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
       _ = syncFile(context, h, normPre, false, now);
@@ -4991,7 +4993,11 @@ fun runPlan(
             .unsafeMaybeGet(context, SKStore.SID(Path.normalize(libPath)))
             .map(b -> b.contentHash)
             .default(cachedLibHash);
-          allObjects.push(libPath);
+          if (isObjectFilePath(libPath)) {
+            allObjects.push(libPath)
+          } else {
+            modExtArchives.push(libPath)
+          };
           allObjectHashes.push((libPath, libHash));
           modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
           modHashInputs.push(`ext:${libPath}:${libHash}`)
@@ -5063,6 +5069,7 @@ fun runPlan(
     moduleHashes.set(m.name, modHash);
     modHeaders.sort();
     modResources.sort();
+    extArchivesByMod.push(modExtArchives.toArray());
     moduleManifests.push(
       BuildManifest.ModuleManifest(
         m.name,
@@ -5073,6 +5080,19 @@ fun runPlan(
         modResources.toArray(),
       ),
     )
+  };
+
+  // Emit extern static archives after all `.o`/`.obj` object files in reverse
+  // module order (dependents before dependencies, last-seen deduplicated) so
+  // left-to-right ELF linkers resolve cross-module symbols cleanly.
+  orderedExtArchives = mutable Vector<String>[];
+  modArchIdx = extArchivesByMod.size() - 1;
+  while (modArchIdx >= 0) {
+    orderedExtArchives.extend(extArchivesByMod[modArchIdx]);
+    !modArchIdx = modArchIdx - 1
+  };
+  for (arch in dedupArchivesLastSeen(orderedExtArchives.toArray())) {
+    allObjects.push(arch)
   };
 
   // Append per-C-unit linkArgs (e.g. SDKs / pkg-config) deterministically.
@@ -6026,7 +6046,7 @@ fun collectSkipInputs(
   for (m in plan.modules) {
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       }
     };
@@ -6043,6 +6063,40 @@ fun collectSkipInputs(
     )
   };
   (skipModules.toArray(), allPreambles.toArray())
+}
+
+// Collects all link-args declared in `plan` (modules, extern steps, C units)
+// plus dynamic `linkArgs` emitted by `externOutputs` so the backend stage
+// sees PIE/PIC/shared flags when selecting the ELF TLS model.
+fun collectPlanLinkArgs(
+  plan: BuildPlan.Plan,
+  externOutputs: Array<ExternOutputFile>,
+): Array<String> {
+  out = mutable Vector<String>[];
+  for (m in plan.modules) out.extend(m.linkArgs);
+  for (e in plan.externSteps) out.extend(e.linkArgs);
+  for (c in plan.cUnits) out.extend(c.linkArgs);
+  for (o in externOutputs.sortedBy(x ~> `${x.moduleName}:${x.name}`)) {
+    out.extend(o.linkArgs)
+  };
+  out.toArray()
+}
+
+private fun isObjectFilePath(path: String): Bool {
+  path.endsWith(".o") || path.endsWith(".obj")
+}
+
+private fun dedupArchivesLastSeen(libs: Array<String>): Array<String> {
+  seen = mutable UnorderedSet<String>[];
+  rev = mutable Vector<String>[];
+  i = libs.size() - 1;
+  while (i >= 0) {
+    p = libs[i];
+    if (seen.maybeInsert(p)) rev.push(p);
+    !i = i - 1
+  };
+  rev.reverse();
+  rev.toArray()
 }
 
 // Assembles a deterministic `BuildResult` from the completed `ContextGraph`
@@ -6076,6 +6130,7 @@ fun assembleFromStages(
   allPreambles = mutable Vector<String>[];
   seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
+  extArchivesByMod = mutable Vector<Array<String>>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
   allWarnings = mutable Vector<String>[];
@@ -6087,6 +6142,7 @@ fun assembleFromStages(
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
 
   for (m in plan.modules) {
+    modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[prepared.toolchainHash];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
@@ -6105,7 +6161,7 @@ fun assembleFromStages(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
       preHash = if (FileSystem.exists(normPre)) {
@@ -6150,7 +6206,11 @@ fun assembleFromStages(
           } else {
             cachedLibHash
           };
-          allObjects.push(libPath);
+          if (isObjectFilePath(libPath)) {
+            allObjects.push(libPath)
+          } else {
+            modExtArchives.push(libPath)
+          };
           allObjectHashes.push((libPath, libHash));
           modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
           modHashInputs.push(`ext:${libPath}:${libHash}`)
@@ -6218,6 +6278,7 @@ fun assembleFromStages(
     moduleHashes.set(m.name, modHash);
     modHeaders.sort();
     modResources.sort();
+    extArchivesByMod.push(modExtArchives.toArray());
     moduleManifests.push(
       BuildManifest.ModuleManifest(
         m.name,
@@ -6228,6 +6289,16 @@ fun assembleFromStages(
         modResources.toArray(),
       ),
     )
+  };
+
+  orderedExtArchives = mutable Vector<String>[];
+  modArchIdx = extArchivesByMod.size() - 1;
+  while (modArchIdx >= 0) {
+    orderedExtArchives.extend(extArchivesByMod[modArchIdx]);
+    !modArchIdx = modArchIdx - 1
+  };
+  for (arch in dedupArchivesLastSeen(orderedExtArchives.toArray())) {
+    allObjects.push(arch)
   };
 
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);

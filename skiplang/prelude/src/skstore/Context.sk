@@ -2575,7 +2575,13 @@ mutable class Context private {
   }
 
   readonly fun hasReaders(path: Path): Bool {
-    this.depsWithPending().hasReaders(path)
+    if (this.depsWithPending().hasReaders(path)) return true;
+    this.overlay match {
+    | None() -> false
+    | Some(ov) ->
+      mat = ov.materializedArrows;
+      ov.base.getDeps(path).any(r -> !mat.contains(r))
+    }
   }
 
   readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
@@ -3172,17 +3178,43 @@ mutable class Context private {
     this.!pendingPaths = SortedMap[]
   }
 
+  private readonly fun collectDynamicReadersByTarget(
+    resolveName: DirId -> DirName,
+    adj: mutable UnorderedMap<DirName, mutable Vector<DirName>>,
+    seenEdges: mutable UnorderedSet<(DirName, DirName)>,
+  ): void {
+    local = this.depsWithPending().dynamicReadersByTarget(resolveName);
+    for (targetDir => readers in local) {
+      vec = adj.getOrAdd(targetDir, () -> mutable Vector[]);
+      for (readerDir in readers) {
+        if (seenEdges.maybeInsert((targetDir, readerDir))) {
+          vec.push(readerDir)
+        }
+      }
+    };
+    this.overlay.each(ov ->
+      ov.base.collectDynamicReadersByTarget(resolveName, adj, seenEdges)
+    )
+  }
+
   mutable fun dynamicReadersByTarget(): mutable UnorderedMap<
     DirName,
     mutable Vector<DirName>,
   > {
     this.flushDeps();
-    this.deps.dynamicReadersByTarget(id ->
+    resolveName = (id: DirId) ->
       this.dirs.maybeGetById(id) match {
       | Some(dir) -> dir.getDirName()
       | None() -> DirName::fromId(id)
-      }
-    )
+      };
+    this.overlay match {
+    | None() -> this.deps.dynamicReadersByTarget(resolveName)
+    | Some(_) ->
+      adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
+      seenEdges = mutable UnorderedSet<(DirName, DirName)>[];
+      this.collectDynamicReadersByTarget(resolveName, adj, seenEdges);
+      adj
+    }
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.
@@ -3321,7 +3353,9 @@ mutable class Context private {
   }
 
   readonly fun hasAnyReaders(): Bool {
-    !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
+    !this.deps.isEmpty() ||
+      !this.pendingDeps.isEmpty() ||
+      this.overlay.maybe(false, ov -> ov.base.hasAnyReaders())
   }
 
   private readonly fun hasDirFiltersReadonly(dirId: DirId): Bool {
@@ -3525,7 +3559,7 @@ mutable class Context private {
           refCountsOpt,
           newKeysOpt,
           deadKeysOpt,
-          k -> this.deps.hasReaders(Path::create(dirName, k)),
+          k -> this.hasReaders(Path::create(dirName, k)),
         );
         if (freedBytes > 0) this.adjustLazyCachedBytes(-freedBytes);
         dirOpt.each(this.setDir);
@@ -4385,7 +4419,7 @@ mutable class Context private {
           baseCtx.unsafeMaybeGetDir(dirName).isSome() ||
           baseCtx.isOverlayDirModified(dirName, checkDataDelta)
       | Some(dir @ EagerDir _) ->
-        if (!dir.hasOverlayBase()) {
+        if (!dir.hasPeerOverlayBase()) {
           true
         } else if (checkDataDelta && dir.overlayDeltaSize() > 0) {
           true
@@ -4437,7 +4471,7 @@ mutable class Context private {
           baseCtx.unsafeMaybeGetDir(dirName).isSome() ||
           baseCtx.isOverlayPathModifiedRec(path, visited)
       | Some(dir @ EagerDir _) ->
-        if (!dir.hasOverlayBase()) {
+        if (!dir.hasPeerOverlayBase()) {
           true
         } else if (dir.data.maybeGet(path.baseName).isSome()) {
           true
@@ -4521,6 +4555,7 @@ mutable class Context private {
       feedsByTarget => base.feedsByTarget,
       mounts => base.mounts,
       lazyMounts => base.lazyMounts,
+      dataVersion => genSym(0),
       lineage => genSym(0),
       overlay => Some(
         OverlayState{
@@ -4564,7 +4599,7 @@ mutable class Context private {
     for (dir in this.dirs.values()) {
       dirName = dir.getDirName();
       dir match {
-      | ed @ EagerDir _ if (ed.hasOverlayBase()) ->
+      | ed @ EagerDir _ if (ed.hasPeerOverlayBase()) ->
         newBase.unsafeMaybeGetEagerDir(dirName) match {
         | Some(nb) if (ed.sameOverlayTopologyAs(nb)) -> void
         | _ -> return AdvanceNeedsReseed()
@@ -4587,7 +4622,7 @@ mutable class Context private {
     eagerDeltas = mutable Map<DirName, SortedSet<Key>>[];
     for (dirName in changedDirNames) {
       this.dirs.maybeGet(dirName) match {
-      | Some(ed @ EagerDir _) if (ed.hasOverlayBase()) ->
+      | Some(ed @ EagerDir _) if (ed.hasPeerOverlayBase()) ->
         oldBaseDir = ed.overlayBase.fromSome();
         newBaseDir = newBase.unsafeGetEagerDir(dirName);
         (needsReseed, baseChanges) = {
@@ -4598,11 +4633,22 @@ mutable class Context private {
           | Some(feed) if (feed.created <= sinceTick) ->
             (isReset, fkeys) = feed.changesAfterRaw(newBaseTick, sinceTick);
             if (isReset) {
-              newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+              if (newBaseDir.readOnly) {
+                (false, oldBaseDir.mountedKeysDiff(newBaseDir))
+              } else {
+                newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+              }
             } else {
               (false, fkeys)
             }
-          | _ -> newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+          | _ ->
+            if (newBaseDir.readOnly) {
+              // Read-only mount dirs borrow producer-context ticks; never
+              // compare them against `newBase`'s tick space.
+              (false, oldBaseDir.mountedKeysDiff(newBaseDir))
+            } else {
+              newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+            }
           }
         };
         if (needsReseed) return AdvanceNeedsReseed();
@@ -4621,11 +4667,26 @@ mutable class Context private {
       }
     };
 
+    for (mname => ovInfo in this.lazyMounts) {
+      oldBaseInfo = oldBase.lazyMounts.maybeGet(mname);
+      newBaseInfo = newBase.lazyMounts.maybeGet(mname);
+      if (oldBaseInfo != Some(ovInfo)) {
+        baseDirName = lazyMountBaseDirName(mname);
+        if (
+          changedDirNames.contains(mname) ||
+          changedDirNames.contains(baseDirName) ||
+          oldBaseInfo != newBaseInfo
+        ) {
+          return AdvanceNeedsReseed()
+        }
+      }
+    };
+
     this.flushDeps();
     anyChanged = false;
 
-    // 2. Attach overlay shells for any new directories/feeds created in `newBase`
-    //    (never resurrecting directories deleted in this overlay).
+    // 2. Attach overlay shells for any new directories/feeds/lazyMounts created
+    //    in `newBase` (never resurrecting directories deleted in this overlay).
     for (newDir in newBase.dirs.values()) {
       dirName = newDir.getDirName();
       if (
@@ -4640,6 +4701,25 @@ mutable class Context private {
         this.!dirs = this.dirs.set(this.tick, dirName, shell);
         this.updateDirtyReaders(Path::dirTag(dirName));
         !anyChanged = true
+      }
+    };
+    for (mname => nbInfo in newBase.mounts) {
+      if (
+        !this.hasDeletedDir(mname) &&
+        this.mounts.maybeGet(mname) == oldBase.mounts.maybeGet(mname) &&
+        this.unsafeMaybeGetEagerDir(mname).maybe(true, ed ->
+          !ed.isLocalMountOverride()
+        )
+      ) {
+        this.!mounts = this.mounts.set(mname, nbInfo)
+      }
+    };
+    for (mname => nbInfo in newBase.lazyMounts) {
+      if (
+        !this.hasDeletedDir(mname) &&
+        this.lazyMounts.maybeGet(mname) == oldBase.lazyMounts.maybeGet(mname)
+      ) {
+        this.!lazyMounts = this.lazyMounts.set(mname, nbInfo)
       }
     };
     for (fname => f in newBase.feeds) {
@@ -4665,21 +4745,39 @@ mutable class Context private {
     //    unmasked base changes to materialized overlay readers and feeds.
     for (dirName in changedDirNames) {
       this.dirs.maybeGet(dirName) match {
-      | Some(ed @ EagerDir _) if (ed.hasOverlayBase()) ->
+      | Some(ed @ EagerDir _) if (ed.hasPeerOverlayBase()) ->
         newBaseDir = newBase.unsafeGetEagerDir(dirName);
         baseChanges = eagerDeltas.maybeGet(dirName).default(SortedSet[]);
         oldTotalSize = ed.getTotalSize();
+        swappedDir = ed.withOverlayBase(newBaseDir);
         unmaskedChanges = SortedSet<Key>[];
         for (k in baseChanges) {
-          isMaskedInput = ed.input && ed.data.maybeGetValues(k).isSome();
-          if (!isMaskedInput) {
+          unmasked = if (!ed.input || ed.data.maybeGet(k).isNone()) {
+            true
+          } else {
+            // Multi-source input key with local override(s): compare effective
+            // (source, files) rows before vs after base swap so unmasked
+            // sibling sources still propagate.
+            itOld = ed.unsafeGetDataIterWithoutTombs(k);
+            itNew = swappedDir.unsafeGetDataIterWithoutTombs(k);
+            loop {
+              (itOld.next(), itNew.next()) match {
+              | (None(), None()) -> break false
+              | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+                if (s1 != s2 || !equalFileArrays(a1, a2)) break true
+              | _ -> break true
+              }
+            }
+          };
+          if (unmasked) {
             !unmaskedChanges = unmaskedChanges.set(k)
           }
         };
         propTick = max(this.tick, newBaseTick.next());
-        nextDir = ed
-          .withOverlayBase(newBaseDir)
-          .recordOverlayPropagatedKeys(propTick, unmaskedChanges);
+        nextDir = swappedDir.recordOverlayPropagatedKeys(
+          propTick,
+          unmaskedChanges,
+        );
         this.setDir(nextDir);
         if (
           !unmaskedChanges.isEmpty() ||
@@ -4810,7 +4908,10 @@ mutable class Context private {
     };
     for (dir in this.dirs.values()) {
       dir match {
-      | ed @ EagerDir _ if (ed.hasOverlayBase() && ed.overlayDeltaSize() > 0) ->
+      | ed @ EagerDir _ if (
+        ed.hasPeerOverlayBase() &&
+        ed.overlayDeltaSize() > 0
+      ) ->
         dirName = ed.getDirName();
         for (k => _ in ed.data) {
           path = Path::create(dirName, k);
@@ -4833,7 +4934,37 @@ mutable class Context private {
           }
         }
       | ed @ EagerDir _ if (
-        !ed.hasOverlayBase() &&
+        ed.isLocalMountOverride() &&
+        newBase.unsafeMaybeGetEagerDir(ed.getDirName()).isSome()
+      ) ->
+        dirName = ed.getDirName();
+        nb = newBase.unsafeGetEagerDir(dirName);
+        diffKeys = ed.mountedKeysDiff(nb);
+        for (k in diffKeys) {
+          path = Path::create(dirName, k);
+          for (reader in newBase.getDeps(path)) {
+            wakeIfUnmaterialized(reader)
+          };
+          for (filter in newBase.collectAllReadFilters(path)) {
+            for (reader in newBase.getDeps(filter.path(path))) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        };
+        if (!diffKeys.isEmpty() || ed.getTotalSize() != nb.getTotalSize()) {
+          for (tagPath in Array[
+            Path::filesTag(dirName),
+            Path::sizeTag(dirName),
+            Path::isEmptyTag(dirName),
+          ]) {
+            for (reader in newBase.getDeps(tagPath)) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        }
+      | ed @ EagerDir _ if (
+        !ed.hasPeerOverlayBase() &&
+        !ed.isLocalMountOverride() &&
         newBase.dirs.maybeGet(ed.getDirName()).isSome()
       ) ->
         wakeNewBaseDirReaders(ed.getDirName())
@@ -4869,7 +5000,7 @@ mutable class Context private {
       if (newBaseTick >= this.tick) {
         this.!tick = newBaseTick.next()
       };
-      this.!mutationSeq = this.mutationSeq + 1;
+      this.markDataMutated();
       AdvanceSynced()
     } else {
       AdvanceNoop()
@@ -4945,7 +5076,7 @@ mutable class Context private {
       };
       for (dir in overlay.dirs.values()) {
         dir match {
-        | ed @ EagerDir _ if (ed.hasOverlayBase()) ->
+        | ed @ EagerDir _ if (ed.hasPeerOverlayBase()) ->
           base.unsafeMaybeGetEagerDir(ed.dirName) match {
           | Some(bd) if (ed.sameOverlayTopologyAs(bd)) ->
             if (ed.input && ed.overlayDeltaSize() > 0) {
@@ -4979,6 +5110,42 @@ mutable class Context private {
             invariant_violation(
               `Context.virtualMerge: incompatible topology for ${ed.dirName}`,
             )
+          }
+        | ed @ EagerDir _ if (
+          ed.readOnly &&
+          overlay.mounts.containsKey(ed.dirName)
+        ) ->
+          mInfo = overlay.mounts[ed.dirName];
+          reseeded.unsafeMaybeGetEagerDir(ed.dirName) match {
+          | Some(rd) if (rd.readOnly) ->
+            oldKeys = rd.getAllKeysWithValues();
+            oldSize = rd.getTotalSize();
+            nextMount = if (mInfo.detached) {
+              rd.withMountedData(None())
+            } else {
+              rd.withMountedData(Some(ed))
+            };
+            diffKeys = oldKeys.union(nextMount.getAllKeysWithValues());
+            changed = SortedSet<Key>[];
+            for (k in diffKeys) {
+              if (
+                !equalFileArrays(rd.getArrayRaw(k), nextMount.getArrayRaw(k))
+              ) {
+                !changed = changed.set(k)
+              }
+            };
+            updated = nextMount.notifyMountedChanges(
+              reseeded,
+              changed,
+              false,
+              oldSize,
+            );
+            reseeded.setDir(updated);
+            reseeded.setMount(mInfo)
+          | _ ->
+            reseeded.setDir(ed);
+            reseeded.setMount(mInfo);
+            reseeded.unrecordDeletedDir(ed.dirName)
           }
         | ed @ EagerDir _ ->
           if (!ed.input) {
@@ -5089,6 +5256,7 @@ mutable class Context private {
       out.!pendingPaths = SortedMap[];
       out.!tick = flatTick;
       out.!overlay = None();
+      out.markDataMutated();
       out
     }
   }

@@ -127,6 +127,14 @@ mutable class BuildRunner(
     res.collect(Array)
   }
 
+  private mutable fun build_plan_for(roots: Array<Unit>): Array<Unit> {
+    res = mutable Vector[];
+    for (root in roots) {
+      this.dfs(root, res)
+    };
+    res.collect(Array)
+  }
+
   private readonly fun skip_link_for(unit: Unit): Bool {
     this.bctx.build_config.no_link &&
       unit.target.kind is (
@@ -437,36 +445,31 @@ mutable class BuildRunner(
       skipExit(3)
     };
 
-    // Compile and run only residual `build.sk` units (and their host
-    // build-dependencies) so their `.a` / preamble / extra-source / env /
-    // link-arg outputs can be fed into `plan.toml` without generating normal
-    // `.sklib` archives. Pass `check => false` so bin-only roots (skipped by
-    // `build_plan{check => true}`) still execute their `build.sk` dependencies.
-    plan_units = this.build_plan{check => false};
-    bs_plan = this.build_script_subplan(plan_units);
-    if (!bs_plan.isEmpty()) {
-      this.compile_serial(bs_plan)
-    };
-
     // In check mode, remember which packages have a non-bin root so we only
     // skip redundant BinTargets when LibTarget/TestTarget already checks them.
-    // Also track packages with a `__merged` root: `__merged` checks `src/`,
-    // `tests/`, and the generated bin dispatcher together, so in check mode we
-    // keep `__merged` and skip the redundant `LibTarget(LibraryTypeSklib)`.
+    // Also track packages with a `__merged` root (`__merged` checks `src/`,
+    // `tests/`, and the generated bin dispatcher together) and packages with a
+    // non-cdylib root (`sklib`, `test`, or `__merged`) so check mode skips the
+    // redundant `cdylib` root and never runs duplicate `pic` + `static`
+    // `build.sk` scripts.
     checked_non_bin_pkgs = mutable UnorderedSet<String>[];
+    checked_non_cdylib_pkgs = mutable UnorderedSet<String>[];
     merged_pkgs = mutable UnorderedSet<String>[];
     for (r in this.bctx.roots) {
       if (
         should_merge_unit(r, this.bctx.ws.package) &&
         r.target.name == "__merged"
       ) {
-        _ = merged_pkgs.maybeInsert(r.pkg.name())
+        _ = merged_pkgs.maybeInsert(r.pkg.name());
+        _ = checked_non_cdylib_pkgs.maybeInsert(r.pkg.name())
       };
       if (check) {
         r.target.kind match {
-        | LibTarget _
+        | LibTarget(LibraryTypeSklib _)
         | TestTarget _ ->
-          _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name())
+          _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name());
+          _ = checked_non_cdylib_pkgs.maybeInsert(r.pkg.name())
+        | LibTarget _ -> _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name())
         | _ -> void
         }
       }
@@ -476,8 +479,8 @@ mutable class BuildRunner(
       r.target.kind is (BinTarget _ | TestTarget _ | HardlinkTarget _)
     );
     hardlink_units = mutable Vector<Unit>[];
-    host_triple = this.bctx.target_data.host_target.toString();
-    ws_root = this.bctx.ws.package.root();
+    active_roots = mutable Vector<Unit>[];
+    fallback_sklib_roots = mutable Vector<Unit>[];
 
     for (unit in this.bctx.roots) {
       if (unit.target.kind is HardlinkTarget _) {
@@ -491,6 +494,16 @@ mutable class BuildRunner(
       ) {
         // In check mode, `__merged` already checks `src/`, `tests/`, and the
         // generated bin dispatcher together, so skip the redundant lib check.
+        continue
+      };
+      if (
+        check &&
+        unit.target.kind is LibTarget(LibraryTypeCdylib _) &&
+        checked_non_cdylib_pkgs.contains(unit.pkg.name())
+      ) {
+        // In check mode, a non-cdylib root already checks this package's Skip
+        // sources; skip `cdylib` so we do not pull in a duplicate `pic`
+        // build-script subgraph.
         continue
       };
       if (
@@ -511,7 +524,7 @@ mutable class BuildRunner(
       ) {
         // Bootstrap fallback for older stage0/stage1 `skc` lacking declarative
         // `--plan --sklib-name` emission.
-        this.compile_serial(this.subplan_for(unit));
+        fallback_sklib_roots.push(unit);
         continue
       };
       if (
@@ -523,7 +536,28 @@ mutable class BuildRunner(
       ) {
         continue
       };
+      active_roots.push(unit)
+    };
 
+    // Compile and run only residual `build.sk` units (and their host
+    // build-dependencies) needed by `active_roots` so their `.a` / preamble /
+    // extra-source / env / link-arg outputs can be fed into `plan.toml`
+    // without generating normal `.sklib` archives or running redundant `pic`
+    // vs `static` build scripts for skipped roots.
+    plan_units = this.build_plan_for(active_roots.toArray());
+    bs_plan = this.build_script_subplan(plan_units);
+    if (!bs_plan.isEmpty()) {
+      this.compile_serial(bs_plan)
+    };
+
+    for (unit in fallback_sklib_roots) {
+      this.compile_serial(this.subplan_for(unit))
+    };
+
+    host_triple = this.bctx.target_data.host_target.toString();
+    ws_root = this.bctx.ws.package.root();
+
+    for (unit in active_roots) {
       root_pkg = unit.pkg;
       pkgs = this.packages_for_root(unit);
 
@@ -600,7 +634,7 @@ mutable class BuildRunner(
       plan_path = Path.join(layout.build, `plan-${target_tag}.toml`);
       decl_write_atomic(plan_path, plan_toml);
 
-      one_shot = this.bctx.build_config.one_shot && !check;
+      one_shot = this.bctx.build_config.one_shot;
       profile_options = skc_profile_options(unit.profile).concat(
         if (one_shot) skc_one_shot_options() else Array[],
       );

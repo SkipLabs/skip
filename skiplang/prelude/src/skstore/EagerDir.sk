@@ -996,6 +996,7 @@ base class EagerDir protected {
   readOnly: Bool = false,
   pure: Bool = false,
   overlayBase: ?EagerDir = None(),
+  protected localMountOverride: Bool = false,
   protected overlayPropagatedTicks: DMap<Key, Bool> = DMap::empty(),
 } extends Dir {
   fun isPure(): Bool {
@@ -1003,23 +1004,59 @@ base class EagerDir protected {
   }
 
   // Rebuild a locally created input EagerDir inside `context` with all
-  // `fixedData` rows and `data` overrides re-stamped at `context.getTick()`.
+  // `fixedData` rows, tombstones, `tombLimit`, and `data` overrides re-stamped
+  // at `context.getTick()`.
   fun reseedLocalInputDir(context: mutable Context): EagerDir {
     tick = context.getTick();
     tickRange = TickRange::create(tick);
     rows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    liveFixed = SortedSet<(Key, Path)>[];
     for (row in this.fixedData.data.iterator()) {
-      rows.push(FixedRow(row.key, row.value, row.source, tickRange))
+      rows.push(FixedRow(row.key, row.value, row.source, tickRange));
+      !liveFixed = liveFixed.set((row.key, row.source))
     };
+    tombs = mutable Vector<FixedRow<Key, Path>>[];
+    seenTombs = SortedSet<(Key, Path)>[];
+    for (row in this.fixedData.tombs.data.iterator()) {
+      hasLiveData = this.data.maybeGet(row.key)
+        .flatMap(mv -> mv.map.maybeGet(row.source))
+        .maybe(false, arr -> !arr.isEmpty());
+      if (!hasLiveData && !liveFixed.contains((row.key, row.source))) {
+        if (!seenTombs.contains((row.key, row.source))) {
+          !seenTombs = seenTombs.set((row.key, row.source));
+          tombs.push(FixedRow(row.key, row.value, row.source, tickRange))
+        }
+      }
+    };
+    for ((k, modVal) in this.data.items()) {
+      for ((src, writer) in modVal.tombs.items()) {
+        if (
+          !modVal.map.containsKey(src) &&
+          !liveFixed.contains((k, src)) &&
+          !seenTombs.contains((k, src))
+        ) {
+          !seenTombs = seenTombs.set((k, src));
+          tombs.push(FixedRow(k, writer, src, tickRange))
+        }
+      }
+    };
+    nextTombLimit = this.tombLimit.map(oldLimit ->
+      if (oldLimit.value < tick.value) {
+        oldLimit
+      } else {
+        Tick(max(0, tick.value - 1))
+      }
+    );
     time = context.timeStamp();
     freshDir: EagerDir = TEagerDir::create{
       timeStack => TimeStack::create(context, time),
       created => tick,
       input => true,
       dirName => this.dirName,
-      fixedData => FixedDataMap::create(rows),
+      fixedData => FixedDataMap::create(rows, tombs),
       creator => this.creator,
       optOnDelete => this.optOnDelete,
+      tombLimit => nextTombLimit,
     };
     for ((k, modVal) in this.data.items()) {
       for ((src, arr) in modVal.map.items()) {
@@ -1027,7 +1064,7 @@ base class EagerDir protected {
         !freshDir = freshDir.writeEntry(context, src, writer, k, arr)
       };
       for ((src, writer) in modVal.tombs.items()) {
-        if (!modVal.map.containsKey(src)) {
+        if (!modVal.map.containsKey(src) && liveFixed.contains((k, src))) {
           !freshDir = freshDir.writeEntry(context, src, writer, k, Array[])
         }
       }
@@ -1037,6 +1074,39 @@ base class EagerDir protected {
 
   fun hasOverlayBase(): Bool {
     this.overlayBase.isSome()
+  }
+
+  fun isLocalMountOverride(): Bool {
+    this.localMountOverride
+  }
+
+  // True when `this.overlayBase` points to the peer context's base directory
+  // (as opposed to a locally mounted producer overlay's `overlayBase`).
+  fun hasPeerOverlayBase(): Bool {
+    this.overlayBase.isSome() && !this.localMountOverride
+  }
+
+  // Exact key-level diff between two read-only mount views, with an O(1)
+  // structural fast-path when both views borrow identical frozen maps.
+  fun mountedKeysDiff(other: EagerDir): SortedSet<Key> {
+    if (
+      this.totalSize == other.totalSize &&
+      native_eq(this.fixedData, other.fixedData) == 0 &&
+      native_eq(this.data, other.data) == 0 &&
+      native_eq(this.overlayBase, other.overlayBase) == 0
+    ) {
+      return SortedSet[]
+    };
+    candidateKeys = this.getAllKeysWithValues().union(
+      other.getAllKeysWithValues(),
+    );
+    changedKeys = SortedSet<Key>[];
+    for (k in candidateKeys) {
+      if (!equalFileArrays(this.getArrayRaw(k), other.getArrayRaw(k))) {
+        !changedKeys = changedKeys.set(k)
+      }
+    };
+    changedKeys
   }
 
   // Number of keys locally materialized (overridden or tombstoned) in this
@@ -1099,6 +1169,10 @@ base class EagerDir protected {
   // Creates a lightweight O(1) sparse overlay shell over `this` (sharing zero
   // copied keys while keeping identical mapper topology).
   fun asOverlayShell(): this {
+    invariant(
+      this.storage == DSPersisted() && !this.isPurgedTransient(),
+      `OverlayContext does not support transient EagerDir ${this.dirName}`,
+    );
     this with {
       fixedData => FixedDataMap::create(),
       fixedOld => FixedSourceMap::empty(),
@@ -1106,6 +1180,7 @@ base class EagerDir protected {
       old => SortedMap[],
       reducer => this.reducer.map(r -> r.emptyForOverlay()),
       overlayBase => Some(this),
+      localMountOverride => false,
       overlayPropagatedTicks => DMap::empty(),
       purged => false,
       purgedKeys => SortedSet[],
@@ -1246,16 +1321,21 @@ base class EagerDir protected {
         basePropTick = nextProp.maybeGetTick(k).default(Tick(0));
         !nextProp = nextProp.set(max(tr.current, basePropTick), k, v)
       };
-      flat = flatBase with {
+      flat = this with {
+        fixedData => flatBase.fixedData,
+        fixedOld => if (this.localMountOverride) {
+          this.fixedOld
+        } else {
+          flatBase.fixedOld
+        },
         data => nextData,
-        old => nextOld,
+        old => if (this.localMountOverride) this.old else nextOld,
         totalSize => this.totalSize,
-        feeds => this.feeds,
-        childDirs => this.childDirs,
-        slices => this.slices,
+        reducer => flatBase.reducer,
         tombLimit => nextTombLimit,
         overlayPropagatedTicks => nextProp,
         overlayBase => None(),
+        localMountOverride => false,
       };
       nextReducer = flat.reducer.map(cdata -> {
         mod = cdata.modified;
@@ -1324,7 +1404,7 @@ base class EagerDir protected {
   }
 
   fun purgeTransientValues(fallbackTick: Tick): this {
-    if (this.storage == DSPersisted()) return this;
+    if (this.storage == DSPersisted() || this.overlayBase.isSome()) return this;
     digests = this.digests;
     purgedKeys = this.purgedKeys;
     purgedSources = this.purgedSources;
@@ -1473,6 +1553,7 @@ base class EagerDir protected {
         totalSize => 0,
         reducer => None(),
         overlayBase => None(),
+        localMountOverride => true,
       }
     | Some(src) ->
       invariant(
@@ -1487,6 +1568,7 @@ base class EagerDir protected {
         totalSize => src.totalSize,
         reducer => src.reducer,
         overlayBase => src.overlayBase,
+        localMountOverride => true,
       }
     }
   }
@@ -1899,12 +1981,21 @@ base class EagerDir protected {
       )
     | _ -> void
     };
-    (
-      false,
-      this.data.getChangesAfter(tick).union(
-        this.fixedData.getChangesAfter(tick),
-      ),
-    )
+    changed = this.data.getChangesAfter(tick)
+      .union(this.fixedData.getChangesAfter(tick))
+      .union(this.overlayPropagatedTicks.getChangesAfter(tick));
+    this.overlayBase match {
+    | Some(baseDir) ->
+      (baseReset, baseChanged) = baseDir.inputChangesAfter(tick, false);
+      if (baseReset) {
+        return (
+          true,
+          if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
+        )
+      };
+      (false, changed.union(baseChanged))
+    | None() -> (false, changed)
+    }
   }
 
   // True when direct writes were applied to this input directory after
@@ -2965,12 +3056,24 @@ base class EagerDir protected {
         this.dirName
       } (borrowed producer ticks belong to the producer context; attach a FeedDir instead)`,
     );
-    fixedIter = this.fixedData.getIterAfter(limit, key);
+    baseIter = this.overlayBase match {
+    | Some(baseDir) if (this.fixedData.size() == 0) ->
+      baseDir.unsafeGetAllDataIterAfter(limit, key)
+    | _ -> this.fixedData.getIterAfter(limit, key)
+    };
     this.data.maybeGet(key) match {
-    | None() -> fixedIter
+    | None() -> baseIter
     | Some(modified) ->
+      filteredBase = if (this.overlayBase.isSome()) {
+        baseIter.filter(row ->
+          !modified.map.containsKey(row.i1) &&
+            !modified.tombs.containsKey(row.i1)
+        )
+      } else {
+        baseIter
+      };
       this.unsafeGetAllDataIterModified{
-        fixedIter,
+        fixedIter => filteredBase,
         modified => modified.itemsAfter(limit),
       }
     }
@@ -4535,15 +4638,64 @@ base class EagerDir protected {
     keys
   }
 
+  private fun removeSubDirsRec(
+    context: mutable Context,
+    shadowed: SortedSet<Path>,
+  ): void {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        v.getNewDirs().each(context.removeDir)
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        e.i1.getNewDirs().each(context.removeDir)
+      }
+    };
+    this.overlayBase.each(baseDir ->
+      baseDir.removeSubDirsRec(context, nextShadowed)
+    )
+  }
+
   fun removeSubDirs(context: mutable Context): void {
     if (this.pure) return void;
-    this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
-    this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    this.overlayBase match {
+    | None() ->
+      this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
+      this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    | Some(_) -> this.removeSubDirsRec(context, SortedSet<Path>[])
+    }
+  }
+
+  private fun ownsSubDirRec(dirName: DirName, shadowed: SortedSet<Path>): Bool {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        if (v.getNewDirs().contains(dirName)) return true
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        if (e.i1.getNewDirs().contains(dirName)) return true
+      }
+    };
+    this.overlayBase.maybe(false, baseDir ->
+      baseDir.ownsSubDirRec(dirName, nextShadowed)
+    )
   }
 
   fun ownsSubDir(dirName: DirName): Bool {
-    this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
-      this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    this.overlayBase match {
+    | None() ->
+      this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
+        this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    | Some(_) -> this.ownsSubDirRec(dirName, SortedSet<Path>[])
+    }
   }
 
   // Checkpointed coordinators must retain the previous invocation's owned
@@ -4781,7 +4933,10 @@ base class EagerDir protected {
     this.overlayBase match {
     | None() -> void
     | Some(baseDir) ->
-      if (this.data.maybeGet(key).isNone()) return void;
+      modVal = this.data.maybeGet(key) match {
+      | None() -> return void
+      | Some(v) -> v
+      };
       oldValues = this.getArrayRaw(key);
       baseValues = baseDir.getArrayRaw(key);
       nextData = this.data.set(context.getTick(), key, DataMapValue::empty());
@@ -4789,13 +4944,17 @@ base class EagerDir protected {
       nextReducer = this.reducer.map(c ->
         c with {modified => c.modified.remove(key)}
       );
-      nextSize = if (oldValues.isEmpty() && !baseValues.isEmpty()) {
-        this.totalSize + 1
-      } else if (!oldValues.isEmpty() && baseValues.isEmpty()) {
-        max(0, this.totalSize - 1)
-      } else {
-        this.totalSize
+      sizeDelta = 0;
+      for ((src, arr) in modVal.map.items()) {
+        inBase = !baseDir.getArraySourceKey(src, key).isEmpty();
+        inOverlay = !arr.isEmpty();
+        if (inBase && !inOverlay) {
+          !sizeDelta = sizeDelta + 1
+        } else if (!inBase && inOverlay) {
+          !sizeDelta = sizeDelta - 1
+        }
       };
+      nextSize = max(0, this.totalSize + sizeDelta);
       next = this with {
         data => nextData,
         overlayPropagatedTicks => nextProp,
@@ -4803,22 +4962,22 @@ base class EagerDir protected {
         totalSize => nextSize,
       };
       context.setDir(next);
+      dirId = this.dirName.id;
+      if (nextSize != this.totalSize) {
+        if (context.hasDirReaders(dirId.size())) {
+          context.updateDirtyReaders(Path::sizeTag(this.dirName))
+        };
+        if (
+          (this.totalSize == 0) != (nextSize == 0) &&
+          context.hasDirReaders(dirId.size())
+        ) {
+          context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
+        }
+      };
       if (!equalFileArrays(oldValues, baseValues)) {
         context.addDirty(next.typed(), key);
         if (!next.feeds.isEmpty()) {
           context.markFeedsDirty(next.feeds, key)
-        };
-        dirId = this.dirName.id;
-        if (nextSize != this.totalSize) {
-          if (context.hasDirReaders(dirId.size())) {
-            context.updateDirtyReaders(Path::sizeTag(this.dirName))
-          };
-          if (
-            (this.totalSize == 0) != (nextSize == 0) &&
-            context.hasDirReaders(dirId.size())
-          ) {
-            context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
-          }
         };
         if (context.hasDirReaders(dirId.files())) {
           context.updateDirtyReaders(Path::filesTag(this.dirName))
@@ -4862,6 +5021,43 @@ base class EagerDir protected {
       throw InputDirCannotBeWrittenDuringUpdate(this.dirName)
     }
   }
+
+  // Removes every local override/tombstone on this overlay input directory
+  // whose effective `(source, files)` rows now match `overlayBase` again,
+  // restoring zero-copy base inheritance so future `advanceBase` updates to
+  // those keys are no longer masked. Returns the number of keys re-absorbed.
+  fun reabsorbMatchingOverlayOverrides(context: mutable Context): Int {
+    this.checkWritable(context);
+    invariant(
+      this.input,
+      `reabsorbMatchingOverlayOverrides requires an input directory (got ${
+        this.dirName
+      })`,
+    );
+    this.overlayBase match {
+    | None() -> 0
+    | Some(baseDir) ->
+      matching = mutable Vector<Key>[];
+      for ((key, _) in this.data.items()) {
+        itCur = this.unsafeGetDataIterWithoutTombs(key);
+        itBase = baseDir.unsafeGetDataIterWithoutTombs(key);
+        matchesBase = loop {
+          (itCur.next(), itBase.next()) match {
+          | (None(), None()) -> break true
+          | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+            if (s1 != s2 || !equalFileArrays(a1, a2)) break false
+          | _ -> break false
+          }
+        };
+        if (matchesBase) matching.push(key)
+      };
+      for (key in matching) {
+        cur = context.unsafeGetEagerDir(this.dirName);
+        cur.clearOverlayOverride(context, key)
+      };
+      matching.size()
+    }
+  }
 }
 
 class TEagerDir extends EagerDir, TDir {
@@ -4898,6 +5094,7 @@ class TEagerDir extends EagerDir, TDir {
     creator: ?ArrowKey,
     data: DataMap<Key> = DataMap::empty(),
     optOnDelete: ?Postponable = None(),
+    tombLimit: ?Tick = None(),
   }: this {
     static{
       timeStack,
@@ -4909,6 +5106,7 @@ class TEagerDir extends EagerDir, TDir {
       creator,
       data,
       optOnDelete,
+      tombLimit,
     }
   }
 
@@ -4952,7 +5150,7 @@ class TEagerDir extends EagerDir, TDir {
   ): void {
     // One-shot contexts skip dependency tracking and reclaim intermediates
     // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
-    if (context.isOneShot()) !storage = DSPersisted();
+    if (context.isOneShot() || context.isOverlay()) !storage = DSPersisted();
     invariant(
       reducerOpt.isNone() || storage == DSPersisted(),
       "Transient EagerDir storage is not supported with reducers",
