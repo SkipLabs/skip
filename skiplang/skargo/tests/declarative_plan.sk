@@ -1402,4 +1402,66 @@ main = "NoDevLeak.main"
   }
 }
 
+@test
+fun test_declarative_sklib_rejects_deferred_llvm_units(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--state-db")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_sklib_def_llvm_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "defllvm"
+version = "0.1.0"
+
+[lib]
+type = ["sklib"]
+
+[[build.llvm]]
+name = "kern"
+sources = ["ir/kern.ll"]
+inline-skip-helpers = ["DefLlvm.helper"]
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "ir/kern.ll"),
+    "define i64 @kern_fn() {\n  ret i64 1\n}\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module DefLlvm;
+fun helper(): Int { 1 }
+module end;
+`,
+  );
+
+  try {
+    b = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectFalse(
+      b.success(),
+      `expected skargo build --lib to reject deferred [[llvm]] unit:\n${
+        b.stdout
+      }\n${b.stderr}`,
+    );
+    T.expectTrue(
+      b.stderr.contains("deferred [[llvm]] unit"),
+      `expected deferred llvm diagnostic:\n${b.stderr}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;

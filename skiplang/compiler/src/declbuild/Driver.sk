@@ -149,6 +149,20 @@ fun enrichConfigFromBuildResult(
       message => `--sklib-name '${libName}' does not match any module in the declarative plan (available: ${avail})\n`,
     }
   };
+  if (config.emit == "sklib" && !res.deferredLlvmUnits.isEmpty()) {
+    blocked = if (declOwnsLib) {
+      libName = config.lib_name.fromSome();
+      res.deferredLlvmUnits.filter(u -> u.moduleName == libName)
+    } else {
+      res.deferredLlvmUnits
+    };
+    if (!blocked.isEmpty()) {
+      names = blocked.map(u -> `'${u.unitName}'`).join(", ");
+      throw SkipError.CompileFailureException{
+        message => `Cannot emit .sklib for module with deferred [[llvm]] unit(s) using inline-skip-helpers (${names})\n`,
+      }
+    }
+  };
   (inputFiles, declPreambles, declObjects, declLinkArgs) = if (
     config.emit == "sklib" && declOwnsLib
   ) {
