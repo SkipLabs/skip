@@ -8,14 +8,19 @@ private class AbortMutation(err: ServiceError) extends .Exception {
 
 private fun isValidIdentifier(name: String): Bool {
   if (name.isEmpty()) return false;
+  first = true;
   for (c in name.chars()) {
-    ok =
+    isAlnumOrUnderscore =
       (c >= 'a' && c <= 'z') ||
       (c >= 'A' && c <= 'Z') ||
       (c >= '0' && c <= '9') ||
-      c == '-' ||
-      c == '_' ||
-      c == '.';
+      c == '_';
+    ok = if (first) {
+      !first = false;
+      isAlnumOrUnderscore
+    } else {
+      isAlnumOrUnderscore || c == '-' || c == '.'
+    };
     if (!ok) return false
   };
   true
@@ -132,16 +137,15 @@ private fun percentDecode(s: String, plusAsSpace: Bool = false): ?String {
     if (plusAsSpace && b == UInt8::truncate('+'.code())) {
       out.push(UInt8::truncate(' '.code()));
       !i = i + 1
-    } else if (b == UInt8::truncate('%'.code()) && i + 2 < n) {
+    } else if (b == UInt8::truncate('%'.code())) {
+      if (i + 2 >= n) return None();
       h1 = hexDigitValue(Char::fromCode(bytes[i + 1].toInt()));
       h2 = hexDigitValue(Char::fromCode(bytes[i + 2].toInt()));
       (h1, h2) match {
       | (Some(hi), Some(lo)) ->
         out.push(UInt8::truncate(hi * 16 + lo));
         !i = i + 3
-      | _ ->
-        out.push(b);
-        !i = i + 1
+      | _ -> return None()
       }
     } else {
       out.push(b);
@@ -182,7 +186,8 @@ private fun parseRawQueryString(
 }
 
 private fun formatSseEvent(ev: JSON.Value): String {
-  lines = ev.encode().split("\n");
+  normalized = ev.encode().replace("\r\n", "\n").replace("\r", "\n");
+  lines = normalized.split("\n");
   lines.map(l -> `data: ${l}\n`).join("") + "\n"
 }
 
@@ -230,7 +235,9 @@ class ServiceError(
   }
 
   fun sanitizedForHttp(): ServiceError {
-    if (this.status >= 500) {
+    if (this.status < 400 || this.status > 599) {
+      ServiceError(500, "internal_error", "Internal server error")
+    } else if (this.status >= 500) {
       ServiceError(this.status, this.code, "Internal server error")
     } else {
       this
@@ -444,42 +451,136 @@ class Params(values: Map<String, JSON.Value>) {
     Success(Params(out.chill()))
   }
 
+  private static fun scanExplicitCliParams(
+    specs: Array<ParamSpec>,
+    parsed: Cli.ParseResults,
+    argv: Array<String>,
+  ): Result<UnorderedSet<String>, ServiceError> {
+    globalValued = mutable UnorderedSet<String>[];
+    globalBools = mutable UnorderedSet<String>[];
+    for (arg in parsed.cmd._args) {
+      longFlag = `--${arg._long.default(arg.name)}`;
+      arg match {
+      | Cli.ValuedArg _ -> _ = globalValued.maybeInsert(longFlag)
+      | Cli.BoolArg _ ->
+        _ = globalBools.maybeInsert(longFlag);
+        if (arg.isNegatable()) {
+          _ = globalBools.maybeInsert(`--no-${arg._long.default(arg.name)}`)
+        }
+      }
+    };
+    subValued = mutable UnorderedSet<String>[];
+    subBoolByFlag = mutable Map<String, String>[];
+    subArrayByFlag = mutable Map<String, String>[];
+    for (spec in specs) {
+      flag = `--${spec.name}`;
+      spec.kind match {
+      | PBool() ->
+        subBoolByFlag.set(flag, spec.name);
+        subBoolByFlag.set(`--no-${spec.name}`, spec.name)
+      | PStringArray() ->
+        _ = subValued.maybeInsert(flag);
+        subArrayByFlag.set(flag, spec.name)
+      | PString()
+      | PInt() ->
+        _ = subValued.maybeInsert(flag)
+      }
+    };
+    explicit = mutable UnorderedSet<String>[];
+    i = 0;
+    n = argv.size();
+    seenSubcmd = parsed.subcommand.isNone();
+    while (i < n) {
+      tok = argv[i];
+      if (!seenSubcmd && parsed.subcommand == Some(tok)) {
+        !seenSubcmd = true;
+        !i = i + 1;
+        continue
+      };
+      (flagName, hasEq) = if (tok.contains("=")) {
+        (k, _) = tok.splitFirst("=");
+        (k, true)
+      } else {
+        (tok, false)
+      };
+      if (globalValued.contains(flagName)) {
+        !i = i + (if (hasEq) 1 else 2)
+      } else if (globalBools.contains(flagName)) {
+        if (hasEq) {
+          return Failure(
+            ServiceError::badRequest(
+              `Boolean flag '${flagName}' does not accept a '=value' argument`,
+            ),
+          )
+        };
+        !i = i + 1
+      } else if (seenSubcmd && subValued.contains(flagName)) {
+        subArrayByFlag.maybeGet(flagName).each(name -> {
+          _ = explicit.maybeInsert(name)
+        });
+        !i = i + (if (hasEq) 1 else 2)
+      } else if (seenSubcmd && subBoolByFlag.containsKey(flagName)) {
+        if (hasEq) {
+          return Failure(
+            ServiceError::badRequest(
+              `Boolean flag '${flagName}' does not accept a '=value' argument`,
+            ),
+          )
+        };
+        _ = explicit.maybeInsert(subBoolByFlag[flagName]);
+        !i = i + 1
+      } else {
+        !i = i + 1
+      }
+    };
+    Success(explicit.chill())
+  }
+
   static fun fromCli(
     specs: Array<ParamSpec>,
     parsed: Cli.ParseResults,
     rawArgv: ?Array<String> = None(),
   ): Result<Params, ServiceError> {
+    explicitOpt = rawArgv match {
+    | Some(argv) ->
+      static::scanExplicitCliParams(specs, parsed, argv) match {
+      | Failure(err) -> return Failure(err)
+      | Success(set) -> Some(set)
+      }
+    | None() -> None()
+    };
     raw = mutable Map<String, JSON.Value>[];
     for (spec in specs) {
       parsed.values.maybeGet(spec.name) match {
       | Some(Cli.StringValue(s)) -> raw.set(spec.name, JSON.String(s))
       | Some(Cli.IntValue(n)) -> raw.set(spec.name, JSON.IntNumber(n))
       | Some(Cli.BoolValue(b)) ->
-        // Cli.BoolArg defaults omitted flags to `false`; if a boolean param is
-        // required without a defaultValue, verify the flag was explicitly set.
-        explicitlyPresent = if (spec.isEffectivelyRequired()) {
-          rawArgv match {
-          | Some(argv) ->
-            posFlag = `--${spec.name}`;
-            negFlag = `--no-${spec.name}`;
-            argv.any(a -> a == posFlag || a == negFlag)
-          | None() -> true
-          }
-        } else {
-          true
+        // Cli.BoolArg defaults omitted flags to `false`; only record a value
+        // when the flag was actually passed on argv so `Params::validate`
+        // enforces required bools, applies defaults, and keeps optional bools
+        // without defaults absent (matching HTTP/JSON).
+        explicitlyPresent = explicitOpt match {
+        | Some(set) -> set.contains(spec.name)
+        | None() -> true
         };
         if (explicitlyPresent) {
           raw.set(spec.name, JSON.Bool(b))
         }
       | Some(Cli.ArrayValue(arr)) ->
-        raw.set(
-          spec.name,
-          JSON.Array(
-            Vector::createFromItems(
-              arr.map(s -> (JSON.String(s) : JSON.Value)),
+        explicitlyPresent = explicitOpt match {
+        | Some(set) -> set.contains(spec.name)
+        | None() -> true
+        };
+        if (explicitlyPresent) {
+          raw.set(
+            spec.name,
+            JSON.Array(
+              Vector::createFromItems(
+                arr.map(s -> (JSON.String(s) : JSON.Value)),
+              ),
             ),
-          ),
-        )
+          )
+        }
       | _ -> void
       }
     };
@@ -496,11 +597,21 @@ class Params(values: Map<String, JSON.Value>) {
       | None() -> void
       | Some(vals) if (vals.isEmpty()) -> void
       | Some(vals) ->
-        s = vals[vals.size() - 1];
         spec.kind match {
-        | PString() -> raw.set(spec.name, JSON.String(s))
+        | PString() ->
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          raw.set(spec.name, JSON.String(vals[0]))
         | PInt() ->
-          s.toIntOption() match {
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          vals[0].toIntOption() match {
           | Some(n) -> raw.set(spec.name, JSON.IntNumber(n))
           | None() ->
             return Failure(
@@ -510,6 +621,12 @@ class Params(values: Map<String, JSON.Value>) {
             )
           }
         | PBool() ->
+          if (vals.size() > 1) {
+            return Failure(
+              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
+            )
+          };
+          s = vals[0];
           if (s == "true" || s == "1") {
             raw.set(spec.name, JSON.Bool(true))
           } else if (s == "false" || s == "0") {
@@ -677,7 +794,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
         isValidIdentifier(op.name),
         `Invalid Skapi operation name '${
           op.name
-        }' (must match [A-Za-z0-9._-]+)`,
+        }' (must match [A-Za-z0-9_][A-Za-z0-9._-]*)`,
       );
       invariant(
         !byName.containsKey(op.name),
@@ -690,7 +807,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
           isValidIdentifier(p.name),
           `Invalid parameter name '${p.name}' in operation '${
             op.name
-          }' (must match [A-Za-z0-9._-]+)`,
+          }' (must match [A-Za-z0-9_][A-Za-z0-9._-]*)`,
         );
         invariant(
           !isReservedParamName(p.name),
@@ -814,8 +931,17 @@ class ReactiveService<Handles: frozen>(
     | Some(err) -> return (1, `error: ${err.getMessage()}`)
     | None() -> void
     };
-    if (parsed.subcommand.isNone()) {
-      return (1, "error: missing subcommand")
+    subName = parsed.subcommand match {
+    | None() -> return (1, "error: missing subcommand")
+    | Some(name) -> name
+    };
+    op = this.byName.maybeGet(subName) match {
+    | None() -> return (1, `error: unknown subcommand '${subName}'`)
+    | Some(found) -> found
+    };
+    params = Params::fromCli(op.params, parsed, Some(argv)) match {
+    | Failure(err) -> return (1, err.toJson().encode())
+    | Success(p) -> p
     };
     oneShot = parsed.maybeGetBool("one-shot", false).default(false);
     stateDbOpt = parsed.maybeGetString("state-db", false);
@@ -824,24 +950,53 @@ class ReactiveService<Handles: frozen>(
       return (1, "error: --state-db cannot be empty")
     | _ -> void
     };
+    slotOpt = parsed.maybeGetString("slot", false);
+    slotOpt match {
+    | Some(s) if (s.trim().isEmpty()) ->
+      return (1, "error: --slot cannot be empty")
+    | _ -> void
+    };
+    if (!oneShot && slotOpt.isSome() && stateDbOpt.isNone()) {
+      return (1, "error: --slot requires --state-db")
+    };
     durability = if (oneShot) {
       SKStore.InMemory()
     } else {
       stateDbOpt match {
-      | Some(path) -> SKStore.Persistent(path, None(), None())
+      | Some(path) ->
+        if (FileSystem.exists(path) && FileSystem.isDirectory(path)) {
+          return (1, `error: --state-db path '${path}' is a directory`)
+        };
+        if (!FileSystem.exists(path)) {
+          parent = Path.dirname(path);
+          if (
+            !parent.isEmpty() &&
+            (!FileSystem.exists(parent) || !FileSystem.isDirectory(parent))
+          ) {
+            return (
+              1,
+              `error: parent directory '${parent}' for --state-db does not exist`,
+            )
+          }
+        };
+        SKStore.Persistent(path, None(), None())
       | None() -> SKStore.InMemory()
       }
     };
-    slot = if (oneShot) {
-      None()
-    } else {
-      parsed.maybeGetString("slot", false).flatMap(s ->
-        if (s.isEmpty()) None() else Some(s)
-      )
+    slot = if (oneShot) None() else slotOpt;
+    rt = try {
+      Success(this.open{durability, slot})
+    } catch {
+    | exn -> Failure(exn)
+    } match {
+    | Failure(exn) -> return (1, `error: ${exn.getMessage()}`)
+    | Success(opened) -> opened
     };
-    rt = this.open{durability, slot};
     try {
-      rt.executeParsedCli(parsed, argv)
+      rt.call(subName, params) match {
+      | Success(val) -> (0, val.encode())
+      | Failure(err) -> (1, err.toJson().encode())
+      }
     } finally {
       // Only tear down ephemeral InMemory stores; `Store.close()` removes
       // persisted named slots and GraphScopes from state.db.
@@ -1074,6 +1229,7 @@ mutable class ServiceRuntime<Handles: frozen>(
         try {
           this.store.read((ctx, h) -> handler(ctx, h, validated))
         } catch {
+        | err @ ServiceError _ -> Failure(err)
         | exn -> Failure(ServiceError::internal(exn.getMessage()))
         }
       }
@@ -1096,6 +1252,7 @@ mutable class ServiceRuntime<Handles: frozen>(
           try {
             this.store.read((ctx, h) -> handler(ctx, h, validated))
           } catch {
+          | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | MutationOp{handler} ->
@@ -1111,6 +1268,7 @@ mutable class ServiceRuntime<Handles: frozen>(
             Success(val)
           } catch {
           | AbortMutation(err) -> Failure(err)
+          | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | StreamOp _ ->
