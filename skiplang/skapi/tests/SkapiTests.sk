@@ -1268,4 +1268,112 @@ fun testSkapiOpenApiErrorResponsesAndServiceErrorSchema(): void {
   }
 }
 
+@test
+fun testSkapiStrictParamsAndOpenApiAdditionalProperties(): void {
+  // Default (non-strict) service allows unknown fields and documents additionalProperties: true.
+  defaultSvc = buildDemoService();
+  defaultDoc = JSON.decode(defaultSvc.openApiJson()).expectObject();
+  defaultMutSchema = defaultDoc["paths"]
+    .expectObject()
+    ["/mutation/setItem"].expectObject()
+    ["post"].expectObject()
+    ["requestBody"].expectObject()
+    ["content"].expectObject()
+    ["application/json"].expectObject()
+    ["schema"].expectObject();
+  T.expectTrue(defaultMutSchema["additionalProperties"].expectBool());
+
+  defaultRt = defaultSvc.open{};
+  try {
+    T.expectEq(
+      defaultRt.dispatchHttp(
+        "POST",
+        "/mutation/setItem",
+        Map[],
+        `{"key":"k","value":1,"extra":true}`,
+      ).status,
+      200,
+    );
+    T.expectEq(
+      defaultRt.dispatchHttp("GET", "/query/getItem?key=k&extra=1").status,
+      200,
+    )
+  } finally {
+    defaultRt.close()
+  };
+
+  // Strict service rejects unknown fields across HTTP query/JSON/stream, callJson, and call,
+  // and documents additionalProperties: false in OpenAPI.
+  b = Skapi.ServiceBuilder::create("strict", "1.0.0", "strict", _ ~>
+    void
+  ).strictParams(true);
+  _ = b
+    .query(
+      "q",
+      "strict query",
+      Array[Skapi.ParamSpec{name => "a", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("a"))),
+    )
+    .mutation(
+      "m",
+      "strict mutation",
+      Array[Skapi.ParamSpec{name => "x", kind => Skapi.PInt()}],
+      (_, _, p) ~> Success(JSON.IntNumber(p.getInt("x"))),
+    )
+    .stream(
+      "s",
+      "strict stream",
+      Array[Skapi.ParamSpec{name => "pfx", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(Array[JSON.String(p.getString("pfx"))]),
+    );
+  strictSvc = b.build();
+  strictDoc = JSON.decode(strictSvc.openApiJson()).expectObject();
+  strictMutSchema = strictDoc["paths"]
+    .expectObject()
+    ["/mutation/m"].expectObject()
+    ["post"].expectObject()
+    ["requestBody"].expectObject()
+    ["content"].expectObject()
+    ["application/json"].expectObject()
+    ["schema"].expectObject();
+  T.expectFalse(strictMutSchema["additionalProperties"].expectBool());
+
+  rt = strictSvc.open{};
+  try {
+    // Known parameters succeed.
+    T.expectEq(rt.dispatchHttp("GET", "/query/q?a=hi").status, 200);
+    T.expectEq(
+      rt.dispatchHttp("POST", "/mutation/m", Map[], `{"x":5}`).status,
+      200,
+    );
+    T.expectEq(rt.dispatchHttp("GET", "/stream/s?pfx=ok").status, 200);
+
+    // Unknown parameters rejected with 400 across all surfaces.
+    rq = rt.dispatchHttp("GET", "/query/q?a=hi&bogus=1");
+    T.expectEq(rq.status, 400);
+    T.expectTrue(rq.body.contains("Unknown parameter 'bogus'"), rq.body);
+
+    rm = rt.dispatchHttp("POST", "/mutation/m", Map[], `{"x":5,"bogus":1}`);
+    T.expectEq(rm.status, 400);
+    T.expectTrue(rm.body.contains("Unknown parameter 'bogus'"), rm.body);
+
+    rs = rt.dispatchHttp("GET", "/stream/s?pfx=ok&extra=1");
+    T.expectEq(rs.status, 400);
+    T.expectTrue(rs.body.contains("Unknown parameter 'extra'"), rs.body);
+
+    rj = rt.callJson("m", `{"x":5,"extra":true}`);
+    T.expectTrue(rj.isFailure());
+    T.expectEq(rj.fromFailure().status, 400);
+
+    rc = rt.call(
+      "q",
+      Skapi.Params(Map["a" => JSON.String("ok"), "extra" => JSON.IntNumber(1)]),
+    );
+    T.expectTrue(rc.isFailure());
+    T.expectEq(rc.fromFailure().status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
