@@ -1303,4 +1303,69 @@ fun testTelemetryWorkerDynamicEnableAndLoggingFlush(): void {
   }
 }
 
+@test
+fun testTelemetryTransientHashedCutoffAfterPurge(): void {
+  try {
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+
+    ctx = SKStore.Context::mcreate{};
+    inp = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_th_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(10))],
+    );
+    hashed = inp.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_th_parity/"),
+      (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value % 2)),
+      None(),
+      true,
+      SKStore.DSTransientHashed(),
+    );
+    down = hashed.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_th_down/"),
+      (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 100)),
+    );
+    ctx.update();
+    T.expectEq(down.get(ctx, SKStore.IID(1)).value, 100);
+    T.expectTrue(
+      ctx.unsafeGetEagerDir(hashed.dirName).isPurgedTransient(),
+      "DSTransientHashed dir must be purged after ctx.update()",
+    );
+
+    _ = Telemetry.drain();
+    // Same parity (12 % 2 == 0): digest matches after purge -> early cutoff!
+    inp.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(12)]);
+    ctx.update();
+    T.expectEq(down.get(ctx, SKStore.IID(1)).value, 100);
+
+    lines = parseNonEmptyLines(Telemetry.drain());
+    starts = lines.filter(l -> l.contains("\"kind\":\"dir_update\""));
+    T.expectEq(
+      starts.size(),
+      1,
+      `downstream must be cut off; expected only hashed dir_update: ${lines}`,
+    );
+    endLine = findEndLineForSpan(lines, starts[0]);
+    T.expectTrue(
+      endLine.contains(",\"recomputed\":1,\"changed\":0}"),
+      `purged DSTransientHashed early cutoff must report changed=0: ${endLine}`,
+    )
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
 module end;

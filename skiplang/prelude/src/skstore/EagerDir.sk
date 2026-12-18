@@ -3561,7 +3561,7 @@ base class EagerDir protected {
         rowChanged = false;
         try {
           for (k => values in writes) {
-            (!child, didChange) = child.writeEntryWithChanged(
+            (!child, _, didChange) = child.writeEntryWithChanged(
               ctx,
               path,
               path,
@@ -3576,7 +3576,7 @@ base class EagerDir protected {
           // Let's remove the keys that no longer exist.
           for (k in oldInfo.getKeys()) {
             if (!writes.containsKey(k)) {
-              (!child, didChange) = child.writeEntryWithChanged(
+              (!child, _, didChange) = child.writeEntryWithChanged(
                 ctx,
                 path,
                 path,
@@ -3698,7 +3698,7 @@ base class EagerDir protected {
             (context.isOverlayPathModified(path) ||
               reads.any(p -> context.isOverlayPathModified(p)));
           for (k => values in writes) {
-            (!dir, didChange) = dir.writeEntryWithChanged(
+            (!dir, _, didChange) = dir.writeEntryWithChanged(
               context,
               path,
               path,
@@ -3711,7 +3711,7 @@ base class EagerDir protected {
           };
           for (k in oldInfo.getKeys()) {
             if (!writes.containsKey(k)) {
-              (!dir, didChange) = dir.writeEntryWithChanged(
+              (!dir, _, didChange) = dir.writeEntryWithChanged(
                 context,
                 path,
                 path,
@@ -4073,6 +4073,11 @@ base class EagerDir protected {
     ).i0
   }
 
+  // Returns `(nextDir, dirDirty, valueChanged)`:
+  // - `dirDirty` is true whenever `nextDir` changed (including metadata-only
+  //   `purgedSources` updates on a `DSTransientHashed` digest cutoff).
+  // - `valueChanged` is true only when visible key values changed and
+  //   downstream invalidation was triggered (false on early cutoffs).
   private fun writeEntryWithChanged(
     context: mutable Context,
     origSource: Path,
@@ -4081,7 +4086,7 @@ base class EagerDir protected {
     rvalues: Array<File>,
     force: Bool = false,
     overlayReadsModified: Bool = false,
-  ): (this, Bool) {
+  ): (this, Bool, Bool) {
     if (this.readOnly) {
       invariant_violation(
         `Cannot write to read-only mounted directory ${this.dirName}`,
@@ -4110,7 +4115,7 @@ base class EagerDir protected {
       !(wasPurgedKey && rvalues.isEmpty()) &&
       !explicitOverlayInputTomb
     ) {
-      return (this, false);
+      return (this, false, false);
     };
 
     if (context.sourceOverride.isSome()) {
@@ -4305,7 +4310,7 @@ base class EagerDir protected {
       if (this.purged && this.storage == DSTransientHashed()) {
         if (merged.isEmpty()) {
           if (!this.digests.containsKey(k)) {
-            if (!wasPurgedKey) return (this, false)
+            if (!wasPurgedKey) return (this, false, false)
           } else {
             !this.digests = this.digests.remove(k)
           }
@@ -4338,9 +4343,9 @@ base class EagerDir protected {
               } else {
                 this.purgedSources.set(k, srcs)
               };
-              return (this with {purgedSources}, true)
+              return (this with {purgedSources}, true, false)
             };
-            return (this, false)
+            return (this, false, false)
           };
           !this.digests = this.digests.set(k, newDigest)
         }
@@ -4515,7 +4520,7 @@ base class EagerDir protected {
       !purgeCount = 0;
     };
 
-    (this with {childDirs, slices, purgeCount}, true)
+    (this with {childDirs, slices, purgeCount}, true, true)
   }
 
   protected fun purgeSlices(
@@ -4921,14 +4926,14 @@ base class EagerDir protected {
     values: Array<File>,
   ): void {
     source = Path::create(this.dirName, key);
-    (next, changed) = this.writeEntryWithChanged(
+    (next, dirDirty, _) = this.writeEntryWithChanged(
       context,
       source,
       source,
       key,
       values,
     );
-    if (changed) {
+    if (dirDirty) {
       context.setDir(next);
     }
   }
@@ -4941,14 +4946,14 @@ base class EagerDir protected {
     changed = false;
     for (kv in bindings) {
       (key, (origSource, writer, values)) = kv;
-      (!this, entryChanged) = this.writeEntryWithChanged(
+      (!this, dirDirty, _) = this.writeEntryWithChanged(
         context,
         origSource,
         writer,
         key,
         values,
       );
-      if (entryChanged) !changed = true
+      if (dirDirty) !changed = true
     };
     changedKeysIfReset match {
     | None() -> void
