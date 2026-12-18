@@ -2747,8 +2747,8 @@ fun buildWasmFilinArgs(
     .concat(stripArgs)
     .concat(exportArgs)
     .concat(objects)
-    .concat(linkArgs)
     .concat(staticLibs)
+    .concat(linkArgs)
 }
 
 // Parses a quoted command line emitted by `clang++ -###` (tokens enclosed in
@@ -2789,7 +2789,7 @@ private fun parseClangQuotedTokens(line: String): Array<String> {
 
 // Runs `clang++ -###` once to discover the exact system CRT objects, `-L`
 // library search paths, `-dynamic-linker`, translated `linkArgs`, and trailing
-// `-lstdc++/-lc` flags around `[objects, linkArgs, staticLibs]`, returning
+// `-lstdc++/-lc` flags around `[objects, staticLibs, linkArgs]`, returning
 // `(prefixArgs, middleArgs, suffixArgs)` (with `-o <out>` stripped so callers
 // assemble `["-o", output] + prefix + objects + middle + staticLibs + suffix`
 // in the exact same order as `ReactiveLink.link`).
@@ -2805,10 +2805,10 @@ private fun isOutputOverrideToken(tok: String): Bool {
     tok.startsWith("--output=")
 }
 
-private fun isWlOutputOverride(arg: String): Bool {
+private fun isWlUnsafeToken(arg: String): Bool {
   if (!arg.startsWith("-Wl,")) return false;
   for (tok in arg.stripPrefix("-Wl,").split(",")) {
-    if (isOutputOverrideToken(tok)) return true
+    if (isOutputOverrideToken(tok) || tok.startsWith("@")) return true
   };
   false
 }
@@ -2818,8 +2818,8 @@ fun probeNativeLinkerArgs(
   linkArgs: Array<String>,
 ): ?(Array<String>, Array<String>, Array<String>) {
   // Respect explicit non-lld user linker overrides (`-fuse-ld=...`, `--ld-path`),
-  // response files (`@file.rsp`), and decline Filin when user `linkArgs`
-  // override `-o` / `--output`.
+  // response files (`@file.rsp`, `-Wl,@file.rsp`, `-Xlinker @file.rsp`), and
+  // decline Filin when user `linkArgs` override `-o` / `--output`.
   li = 0;
   while (li < linkArgs.size()) {
     la = linkArgs[li];
@@ -2829,13 +2829,13 @@ fun probeNativeLinkerArgs(
       la == "--ld-path" ||
       la.startsWith("--ld-path=") ||
       isOutputOverrideToken(la) ||
-      isWlOutputOverride(la)
+      isWlUnsafeToken(la)
     ) {
       return None()
     };
     if (la == "-Xlinker" && li + 1 < linkArgs.size()) {
       next = linkArgs[li + 1];
-      if (next == "-o" || next == "--output" || next.startsWith("--output=")) {
+      if (isOutputOverrideToken(next) || next.startsWith("@")) {
         return None()
       };
       !li = li + 2;
@@ -2887,8 +2887,8 @@ fun probeNativeLinkerArgs(
     .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
     .concat(foldArgs)
     .concat(Array[placeholderObj])
-    .concat(linkArgs)
-    .concat(Array[placeholderObj]);
+    .concat(Array[placeholderObj])
+    .concat(linkArgs);
   subRes = System.subprocess(probeArgs);
   _ = System.subprocess(Array["rm", "-f", "--", placeholderObj]);
   p = subRes match {
