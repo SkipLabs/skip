@@ -1,0 +1,35 @@
+module alias T = SKTest;
+module alias SK = SKStore;
+
+module SKStoreTest;
+
+private class GenericAsyncFn() extends SK.AsyncFunction<SK.Key, SK.File> {}
+
+// F-07: CallId must safely order heterogeneous Key subclasses whose `compare`
+// assumes homogeneous directory keys (e.g. DirName vs SID).
+@test
+fun testAsyncCallIdHeterogeneousKeyOrdering(): void {
+  fn = GenericAsyncFn();
+  dirKey: SK.Key = SK.DirName::create("/het_dir_key/");
+  sidKey: SK.Key = SK.SID("het_sid_key");
+  c1 = SK.CallId::create(fn, dirKey);
+  c2 = SK.CallId::create(fn, sidKey);
+
+  // Both comparison directions must be total and antisymmetric.
+  ord12 = c1.compare(c2);
+  ord21 = c2.compare(c1);
+  T.expectTrue(ord12 != EQ(), "distinct Key classes must not compare equal");
+  T.expectTrue(
+    (ord12 == LT() && ord21 == GT()) || (ord12 == GT() && ord21 == LT()),
+    "CallId.compare must be antisymmetric across Key subclasses",
+  );
+
+  set = SortedSet<SK.CallId>[];
+  !set = set.set(c1);
+  !set = set.set(c2);
+  T.expectTrue(set.contains(c1), "SortedSet contains DirName CallId");
+  T.expectTrue(set.contains(c2), "SortedSet contains SID CallId");
+  T.expectEq(set.size(), 2, "both heterogeneous CallIds stored");
+}
+
+module end;

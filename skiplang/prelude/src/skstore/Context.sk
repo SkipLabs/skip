@@ -1523,6 +1523,17 @@ value class CallId(function: String, input: Key) uses Orderable {
   static fun create(f: AsyncFunction<Key, File>, input: Key): CallId {
     CallId(f.getName(), input)
   }
+
+  fun compare(other: CallId): Order {
+    this.function.compare(other.function) match {
+    | EQ() ->
+      this.input.getClassName().compare(other.input.getClassName()) match {
+      | EQ() -> this.input.compare(other.input)
+      | c -> c
+      }
+    | c -> c
+    }
+  }
 }
 
 // One pending async call: what to call, and on which key.
