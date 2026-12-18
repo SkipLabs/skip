@@ -6289,4 +6289,77 @@ fun testOverlayMultiSourceInputMaskingAndTotalSize(): void {
   T.expectEq(sumHdl.unsafeGet(ov, SKStore.IID(0)).value, 21)
 }
 
+@test
+fun testOverlayReseedLocalInputDirPreservesTombsAndTombLimit(): void {
+  baseDirName = SKStore.DirName::create("/ov_rt/base/");
+  localDirName = SKStore.DirName::create("/ov_rt/local/");
+
+  b1 = SKStore.Context::mcreate{};
+  _ = b1.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    baseDirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  b1.update();
+
+  ov = SKStore.Context::createOverlay(b1.clone(), 1);
+  localHdl = ov.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    localDirName,
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(100)),
+      (SKStore.IID(2), SKStore.IntFile(200)),
+    ],
+  );
+  ov.update();
+  // Delete key 4 at t4, capture purgeLimit = t4, then delete key 2 at t4 + 1
+  // and purge(purgeLimit) so tombLimit == Some(t4) and key 2 stays in fixedData.tombs.
+  localHdl.writeArray(ov, SKStore.IID(4), Array[SKStore.IntFile(400)]);
+  ov.update();
+  purgeLimit = ov.getTick();
+  localHdl.writeArray(ov, SKStore.IID(4), Array[]);
+  ov.update();
+  localHdl.writeArray(ov, SKStore.IID(2), Array[]);
+  ov.update();
+  ov.setDir(ov.unsafeGetEagerDir(localDirName).purge(purgeLimit));
+  // Add a second deletion (key 3 written then deleted, leaving a tomb-only
+  // entry in data.tombs).
+  localHdl.writeArray(ov, SKStore.IID(3), Array[SKStore.IntFile(300)]);
+  ov.update();
+  localHdl.writeArray(ov, SKStore.IID(3), Array[]);
+  ov.update();
+
+  // Reseed via virtualMerge against a fresh lineage base.
+  b2 = SKStore.Context::mcreate{};
+  _ = b2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    baseDirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(20))],
+  );
+  b2.update();
+
+  merged = SKStore.Context::virtualMerge(b2.clone(), ov.clone(), Some(2));
+  reseededDir = merged.unsafeGetEagerDir(localDirName);
+  T.expectEq(localHdl.unsafeGet(merged, SKStore.IID(1)).value, 100);
+  T.expectTrue(localHdl.unsafeMaybeGet(merged, SKStore.IID(2)).isNone(), "k2");
+  T.expectTrue(localHdl.unsafeMaybeGet(merged, SKStore.IID(3)).isNone(), "k3");
+  // Preserved tombLimit triggers reset for Tick(0), but NOT for merged.getTick().
+  T.expectTrue(
+    reseededDir.inputChangesAfter(SKStore.Tick(0), false).i0,
+    "reset at tick 0",
+  );
+  T.expectFalse(
+    reseededDir.inputChangesAfter(merged.getTick(), false).i0,
+    "no reset at merged tick",
+  );
+  // Both fixedData.tombs (key 2) and tomb-only data.tombs (key 3) survive!
+  rows2 = reseededDir.unsafeGetAllDataIter(SKStore.IID(2)).collect(Array);
+  T.expectTrue(!rows2.isEmpty() && rows2[0].i3.isEmpty(), "tomb2");
+  rows3 = reseededDir.unsafeGetAllDataIter(SKStore.IID(3)).collect(Array);
+  T.expectTrue(!rows3.isEmpty() && rows3[0].i3.isEmpty(), "tomb3")
+}
+
 module end;

@@ -1003,23 +1003,59 @@ base class EagerDir protected {
   }
 
   // Rebuild a locally created input EagerDir inside `context` with all
-  // `fixedData` rows and `data` overrides re-stamped at `context.getTick()`.
+  // `fixedData` rows, tombstones, `tombLimit`, and `data` overrides re-stamped
+  // at `context.getTick()`.
   fun reseedLocalInputDir(context: mutable Context): EagerDir {
     tick = context.getTick();
     tickRange = TickRange::create(tick);
     rows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    liveFixed = SortedSet<(Key, Path)>[];
     for (row in this.fixedData.data.iterator()) {
-      rows.push(FixedRow(row.key, row.value, row.source, tickRange))
+      rows.push(FixedRow(row.key, row.value, row.source, tickRange));
+      !liveFixed = liveFixed.set((row.key, row.source))
     };
+    tombs = mutable Vector<FixedRow<Key, Path>>[];
+    seenTombs = SortedSet<(Key, Path)>[];
+    for (row in this.fixedData.tombs.data.iterator()) {
+      hasLiveData = this.data.maybeGet(row.key)
+        .flatMap(mv -> mv.map.maybeGet(row.source))
+        .maybe(false, arr -> !arr.isEmpty());
+      if (!hasLiveData && !liveFixed.contains((row.key, row.source))) {
+        if (!seenTombs.contains((row.key, row.source))) {
+          !seenTombs = seenTombs.set((row.key, row.source));
+          tombs.push(FixedRow(row.key, row.value, row.source, tickRange))
+        }
+      }
+    };
+    for ((k, modVal) in this.data.items()) {
+      for ((src, writer) in modVal.tombs.items()) {
+        if (
+          !modVal.map.containsKey(src) &&
+          !liveFixed.contains((k, src)) &&
+          !seenTombs.contains((k, src))
+        ) {
+          !seenTombs = seenTombs.set((k, src));
+          tombs.push(FixedRow(k, writer, src, tickRange))
+        }
+      }
+    };
+    nextTombLimit = this.tombLimit.map(oldLimit ->
+      if (oldLimit.value < tick.value) {
+        oldLimit
+      } else {
+        Tick(max(0, tick.value - 1))
+      }
+    );
     time = context.timeStamp();
     freshDir: EagerDir = TEagerDir::create{
       timeStack => TimeStack::create(context, time),
       created => tick,
       input => true,
       dirName => this.dirName,
-      fixedData => FixedDataMap::create(rows),
+      fixedData => FixedDataMap::create(rows, tombs),
       creator => this.creator,
       optOnDelete => this.optOnDelete,
+      tombLimit => nextTombLimit,
     };
     for ((k, modVal) in this.data.items()) {
       for ((src, arr) in modVal.map.items()) {
@@ -1027,7 +1063,7 @@ base class EagerDir protected {
         !freshDir = freshDir.writeEntry(context, src, writer, k, arr)
       };
       for ((src, writer) in modVal.tombs.items()) {
-        if (!modVal.map.containsKey(src)) {
+        if (!modVal.map.containsKey(src) && liveFixed.contains((k, src))) {
           !freshDir = freshDir.writeEntry(context, src, writer, k, Array[])
         }
       }
@@ -4975,6 +5011,7 @@ class TEagerDir extends EagerDir, TDir {
     creator: ?ArrowKey,
     data: DataMap<Key> = DataMap::empty(),
     optOnDelete: ?Postponable = None(),
+    tombLimit: ?Tick = None(),
   }: this {
     static{
       timeStack,
@@ -4986,6 +5023,7 @@ class TEagerDir extends EagerDir, TDir {
       creator,
       data,
       optOnDelete,
+      tombLimit,
     }
   }
 
