@@ -56,6 +56,9 @@ class FileStatFile(
   size: Int,
   recordedMtime: Int,
   contentHash: String,
+  recordedCtime: Int = kRacyMtime,
+  dev: Int = 0,
+  ino: Int = 0,
 ) extends SKStore.File
 
 class FileBlobFile(
@@ -3607,6 +3610,7 @@ private fun syncFile(
       return false
     };
     recMtime = recordedMtime(st.mtime, now);
+    recCtime = recordedMtime(st.ctime, now);
     prevStat = h.fileStats.unsafeMaybeGet(context, key);
     prevBlob = h.files.unsafeMaybeGet(context, key);
     // Never downgrade an already-cached `Some(text)` to `None()` when another
@@ -3622,6 +3626,10 @@ private fun syncFile(
       ps.size == st.size &&
       ps.recordedMtime == recMtime &&
       recMtime != kRacyMtime &&
+      ps.recordedCtime == recCtime &&
+      recCtime != kRacyMtime &&
+      ps.dev == st.dev &&
+      ps.ino == st.ino &&
       hasTextSatisfied(pb)
     ) ->
       true
@@ -3639,11 +3647,6 @@ private fun syncFile(
     } else {
       (None(), false)
     };
-    h.fileStats.writeArray(
-      context,
-      key,
-      Array[FileStatFile(st.size, recMtime, digest)],
-    );
     prevBlob match {
     | Some(
       pb,
@@ -3652,8 +3655,26 @@ private fun syncFile(
       pb.textUnreadable == textUnreadable &&
       hasTextSatisfied(pb)
     ) ->
+      // Avoid mutating `h.fileStats` on a no-op racy-stat verification pass so
+      // `ContextGraph` stages keep their O(1) `executed = false` cut-off.
+      if (prevStat.isNone()) {
+        h.fileStats.writeArray(
+          context,
+          key,
+          Array[
+            FileStatFile(st.size, recMtime, digest, recCtime, st.dev, st.ino),
+          ],
+        )
+      };
       false
     | _ ->
+      h.fileStats.writeArray(
+        context,
+        key,
+        Array[
+          FileStatFile(st.size, recMtime, digest, recCtime, st.dev, st.ino),
+        ],
+      );
       h.files.writeArray(
         context,
         key,

@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 STAGE_RE = re.compile(
@@ -1355,6 +1356,72 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         self.assertTrue(fe8["executed"])
         self.assertTrue(fe8["rebased"])
         self.assertIn("target-wasm32-tag", out_wasm_ll.read_text())
+
+    def test_declbuild_sync_file_invalidates_same_mtime_same_size_edit(self):
+        c_src = self.write(
+            "csrc/val.c",
+            "#include <stdint.h>\nint64_t sync_val(void) { return 41; }\n",
+        )
+        old_mtime = c_src.stat().st_mtime
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("sync_val")\n@no_alloc\nnative fun syncVal(): Int;\n'
+            "fun main(): void { print_string(`${syncVal()}`) }\n",
+        )
+        plan = self.write(
+            "plan.toml",
+            f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(app))}]
+
+[[c]]
+module = "app"
+name = "val"
+source = {json.dumps(str(c_src))}
+""",
+        )
+        out_bin = self.root / "target" / "sync_app"
+        args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "-o",
+            str(out_bin),
+        ]
+
+        # Wait past kRacyMtimeWindow before Build 1 so Build 1 caches a settled
+        # non-racy (size, mtime, ctime, dev, ino) stat entry.
+        time.sleep(3)
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "41",
+        )
+        # No-op Build 2 hits the stat cache cleanly (declbuild/c skips).
+        r_noop = self.run_skc(args)
+        self.assertFalse(
+            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")[
+                "executed"
+            ]
+        )
+
+        # Same-size edit with exact original mtime restored: ctime advances so
+        # syncFile must NOT falsely hit the stat cache.
+        c_src.write_text(
+            "#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n"
+        )
+        os.utime(c_src, (old_mtime, old_mtime))
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "42",
+        )
 
 
 if __name__ == "__main__":
