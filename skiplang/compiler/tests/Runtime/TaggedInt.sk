@@ -2643,6 +2643,30 @@ fun testTaggedSubclassCoexistsWithArraySequence(): void {
   invariant(seqSize(t) == 7, "TinySeq through Sequence<SeqElem>");
 }
 
+class ChunkBox(a: Int, b: String)
+
+@no_inline
+fun makeChunkWithRangeCheck(x: Int): (ChunkBox, Small7, ChunkBox) {
+  first = ChunkBox(1, "first");
+  tag = Small7(x);
+  second = ChunkBox(2, "second");
+  (first, tag, second)
+}
+
+fun testChunkAllocBeforeRangeCheckTrap(): void {
+  (a, t, b) = makeChunkWithRangeCheck(-64);
+  invariant(a.a == 1 && t.v == -64 && b.a == 2, "chunk ok path");
+  caught = try {
+    _ = makeChunkWithRangeCheck(128);
+    false
+  } catch {
+  | _ -> true
+  };
+  localGC();
+  invariant(caught, "chunk range check trap");
+  invariant(a.b == "first" && b.b == "second", "chunk live after trap GC");
+}
+
 @exptest
 fun main(): void {
   testConstantFolding();
@@ -2658,6 +2682,8 @@ fun main(): void {
   testMixedSignedUnsignedTypeSwitch();
   localGC();
   testTaggedSubclassCoexistsWithArraySequence();
+  localGC();
+  testChunkAllocBeforeRangeCheckTrap();
   localGC();
   testSingle();
   localGC();
