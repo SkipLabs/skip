@@ -3807,4 +3807,98 @@ fun testSkapiRequestLimitsHeaderBounds(): void {
   }
 }
 
+@test
+fun testSkapiAbiDispatchHttpExForwardsHeaders(): void {
+  svcAlias = `abi_hdrs_${Time.time_ns()}`;
+  b = Skapi.ServiceBuilder::create("abi-hdrs", "1.0.0", "abi hdrs", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer tok") -> Success(Skapi.Principal("bob", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .query("whoami", "Echo the authenticated principal", Array[], (_, _, p) ~>
+      Success(
+        JSON.Object(
+          Map[
+            "who" => JSON.String(
+              p.principal.map(pr -> pr.subject).default("anon"),
+            ),
+          ],
+        ),
+      )
+    ){requireAuth => true};
+  Skapi.registerEmbeddedService(b.build(), Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    try {
+      // Without headers the auth-protected query is rejected with 401.
+      noHdr = JSON.decode(
+        Skapi.abiDispatchHttpEx(hid, "GET", "/query/whoami", "", "", ""),
+      ).expectObject();
+      T.expectTrue(noHdr["ok"].expectBool());
+      T.expectEq(noHdr["result"].expectObject()["status"].expectInt(), 401);
+
+      // With an Authorization header the same call succeeds.
+      withHdr = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          `{"Authorization": "Bearer tok"}`,
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectTrue(withHdr["ok"].expectBool());
+      result = withHdr["result"].expectObject();
+      T.expectEq(result["status"].expectInt(), 200);
+      T.expectEq(
+        JSON.decode(result["body"].expectString())
+          .expectObject()
+          ["who"].expectString(),
+        "bob",
+      );
+
+      // Invalid headers JSON is rejected with a 400 error envelope.
+      badHeaders = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          "not json",
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectFalse(badHeaders["ok"].expectBool());
+      T.expectEq(badHeaders["error"].expectObject()["status"].expectInt(), 400);
+
+      // Non-string header values are rejected with a 400 error envelope.
+      badValue = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          `{"X-A": 1}`,
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectFalse(badValue["ok"].expectBool());
+      T.expectEq(badValue["error"].expectObject()["status"].expectInt(), 400)
+    } finally {
+      _ = Skapi.abiClose(hid)
+    }
+  } finally {
+    _ = Skapi.abiUnregisterService(svcAlias)
+  }
+}
+
 module end;
