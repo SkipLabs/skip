@@ -1997,7 +1997,9 @@ fun main(): void {
         }
       })
     } catch {
-    | exn -> print_error(exn.getMessage())
+    | exn ->
+      print_error(`filin: ${exn.getMessage()}\n`);
+      skipExit(1)
     };
     pendingError = SKStore.withContext(c ->
       c.getGlobal("FILIN_PENDING_ERROR").map(f ->
