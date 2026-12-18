@@ -47,3 +47,36 @@ run(
   },
   false,
 );
+
+run(
+  {
+    name: "Write-csv LWW duplicate PK in same batch",
+    fun: async (skdb: SKDB) => {
+      await skdb.exec(
+        "CREATE TABLE lww_pk (id INTEGER PRIMARY KEY, val INTEGER, skdb_access TEXT NOT NULL);",
+        {},
+      );
+      const rows = [
+        "^lww_pk",
+        "1\t1,10,read-write",
+        "1\t1,20,read-write",
+        "1\t2,100,read-write",
+        "1\t1,30,read-write",
+        "0\t2,100,read-write",
+        "1\t2,200,read-write",
+        ":10",
+      ];
+      /* eslint-disable-next-line @typescript-eslint/no-unsafe-call */
+      (skdb as any).skdbSync.runLocal(["write-csv"], rows.join("\n") + "\n");
+
+      return await skdb.exec("select id, val from lww_pk order by id");
+    },
+    check: (res) => {
+      expect(res).toEqual([
+        { id: 1, val: 30 },
+        { id: 2, val: 200 },
+      ]);
+    },
+  },
+  false,
+);

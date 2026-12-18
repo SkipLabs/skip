@@ -481,6 +481,8 @@ fun applyDiffStrategy(
     };
 
     dir = newRoot.unsafeGetEagerDir(table.dirName);
+    kUpdateBatchSize = 4096;
+    batchCount = 0;
 
     for (row in rows) {
       key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
@@ -508,11 +510,13 @@ fun applyDiffStrategy(
         );
       };
 
-      // update incrementally to keep memory usage down. this has a
-      // significant effect for large write sets and negligible
-      // impact on performance
-      newRoot.setDir(dir);
-      newRoot.update();
+      !batchCount = batchCount + 1;
+      if (batchCount >= kUpdateBatchSize) {
+        !batchCount = 0;
+        newRoot.setDir(dir);
+        newRoot.update();
+        !dir = newRoot.unsafeGetEagerDir(table.dirName);
+      }
     };
 
     newRoot.setDir(dir);
@@ -544,8 +548,24 @@ fun applyDiffStrategy(
     };
 
     dir = newRoot.unsafeGetEagerDir(table.dirName);
+    kUpdateBatchSize = 4096;
+    batchCount = 0;
+    seenPks = SortedSet<?SKDB.CValue>[];
 
     for (row in rows) {
+      primaryIdx match {
+      | Some(pIdx) ->
+        pk = row.getValue(pIdx);
+        if (seenPks.contains(pk)) {
+          !batchCount = 0;
+          !seenPks = SortedSet[];
+          newRoot.setDir(dir);
+          newRoot.update();
+          !dir = newRoot.unsafeGetEagerDir(table.dirName);
+        };
+        !seenPks = seenPks.set(pk)
+      | None() -> void
+      };
       if (row.repeat < 1) {
         key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
         for ((tick, source, _) in dir.unsafeGetDataIterWithoutTombs(key)) {
@@ -575,11 +595,14 @@ fun applyDiffStrategy(
         };
       };
 
-      // update incrementally to keep memory usage down. this has a
-      // significant effect for large write sets and negligible
-      // impact on performance
-      newRoot.setDir(dir);
-      newRoot.update();
+      !batchCount = batchCount + 1;
+      if (batchCount >= kUpdateBatchSize) {
+        !batchCount = 0;
+        !seenPks = SortedSet[];
+        newRoot.setDir(dir);
+        newRoot.update();
+        !dir = newRoot.unsafeGetEagerDir(table.dirName);
+      }
     };
 
     newRoot.setDir(dir);
@@ -703,7 +726,9 @@ class FinalTableDiff(
   rebuild: Bool,
   rows: Array<SKDB.RowValues>,
   sourceSchema: ?Array<P.ColumnDefinition>,
-  lines: Array<String>,
+  rawLines: Array<String>,
+  lineStart: Int,
+  lineEnd: Int,
 ) {}
 
 mutable class TableDiff(
@@ -712,12 +737,16 @@ mutable class TableDiff(
   snapshot: ?Int,
   mutable rebuild: Bool,
   rows: mutable Vector<SKDB.RowValues>,
-  lines: mutable Vector<String>,
+  rawLines: Array<String>,
+  lineStart: Int,
+  mutable lineEnd: Int,
 ) {
   static fun create(
     table: SKDB.DirDescr,
     sourceSchema: ?Array<P.ColumnDefinition>,
     snapshot: ?Int,
+    rawLines: Array<String>,
+    lineStart: Int,
   ): mutable this {
     mutable static(
       table,
@@ -725,7 +754,9 @@ mutable class TableDiff(
       snapshot,
       false,
       mutable Vector[],
-      mutable Vector[],
+      rawLines,
+      lineStart,
+      lineStart,
     )
   }
 
@@ -736,7 +767,9 @@ mutable class TableDiff(
       this.rebuild,
       this.rows.toArray(),
       this.sourceSchema,
-      this.lines.toArray(),
+      this.rawLines,
+      this.lineStart,
+      this.lineEnd,
     )
   }
 }
@@ -831,9 +864,12 @@ mutable class DiffParsingState(
 
 fun nack(writer: mutable Debug.BufferedWriter, diff: FinalTableDiff): void {
   writer.write("^" + SKDB.feedbackTable(diff.table.name.origName) + "\n");
-  for (line in diff.lines) {
-    writer.write(line);
-    writer.write("\n")
+  for (i in Range(diff.lineStart, diff.lineEnd)) {
+    line = diff.rawLines[i];
+    if (line != "!rebuild") {
+      writer.write(line);
+      writer.write("\n")
+    }
   }
 }
 
@@ -918,7 +954,8 @@ fun replayDiff<S: frozen>(
       userFileOpt = user.map(x -> SKDB.UserFile::create(context, x));
       state: ?(mutable DiffParsingState) = None();
 
-      for (line in rawLines) {
+      for (lineIdx in Range(0, rawLines.size())) {
+        line = rawLines[lineIdx];
         !state = state match {
         | None() if (line == "") -> None()
         | None() if (String.getByte(line, 0) != 94) -> // !startsWith("^")
@@ -930,7 +967,7 @@ fun replayDiff<S: frozen>(
           Some(
             mutable DiffParsingState(
               mutable Vector[],
-              TableDiff::create(table, schema, snapshot),
+              TableDiff::create(table, schema, snapshot, rawLines, lineIdx + 1),
             ),
           )
 
@@ -939,18 +976,19 @@ fun replayDiff<S: frozen>(
         ) if (String.getByte(line, 0) == 94) -> // startsWith("^")
           (table, snapshot) = parseHeader(context, line);
           schema = schemas.maybeGet(table.name.toString());
+          currentDiff.!lineEnd = lineIdx;
           tableDiffs.push(currentDiff);
           Some(
             mutable DiffParsingState(
               tableDiffs,
-              TableDiff::create(table, schema, snapshot),
+              TableDiff::create(table, schema, snapshot, rawLines, lineIdx + 1),
             ),
           )
 
         | Some(
           DiffParsingState(tableDiffs, currentDiff),
         ) if (String.getByte(line, 0) == 58) -> // startsWith(":")
-          currentDiff.lines.push(line);
+          currentDiff.!lineEnd = lineIdx + 1;
           tableDiffs.push(currentDiff);
           checkpoint = parseCheckpoint(line);
           applyFn = buildDiffChain(
@@ -979,7 +1017,6 @@ fun replayDiff<S: frozen>(
           current
 
         | current @ Some(DiffParsingState(_, currentDiff)) ->
-          currentDiff.lines.push(line); // capture the raw input for if we end up rejecting the txn
           table = currentDiff.sourceSchema match {
           | Some(schema) -> currentDiff.table with {schema}
           | None() -> currentDiff.table
