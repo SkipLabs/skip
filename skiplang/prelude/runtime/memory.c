@@ -497,18 +497,23 @@ void sk_memory_set_grow_hook(void (*hook)(uintptr_t)) {
 #define SK32_WASM_MAX_PAGES 65535U
 #define SK32_WASM_GROW_MIN_PAGES 1024U  // 64 MiB
 
+static inline size_t sk32_bytes_to_wasm_pages(uintptr_t bytes) {
+  if (bytes == 0) return 0;
+  return (size_t)(((bytes - 1U) / 65536U) + 1U);
+}
+
 static int sk32_try_wasm_grow(uintptr_t aligned, size_t bytes,
                               uintptr_t limit) {
   size_t cur_pages = __builtin_wasm_memory_size(0);
   if (cur_pages >= SK32_WASM_MAX_PAGES) return 0;
-  uintptr_t wasm_end = (uintptr_t)cur_pages * 65536U;
+  uintptr_t wasm_end = sk32_limit_from_pages(cur_pages);
   // Only grow when `limit` matches the full Wasm linear memory end (no active
   // obstack carved from the top and no artificial test cap on `heap_end`).
   if (limit != wasm_end) return 0;
   if (bytes > UINTPTR_MAX - aligned) return 0;
   uintptr_t needed_end = aligned + bytes;
   if (needed_end <= wasm_end) return 1;
-  size_t need_pages = (size_t)(((needed_end - wasm_end) + 65535U) / 65536U);
+  size_t need_pages = sk32_bytes_to_wasm_pages(needed_end - wasm_end);
   size_t avail_pages = SK32_WASM_MAX_PAGES - cur_pages;
   if (need_pages > avail_pages) return 0;
   size_t grow_pages = need_pages < SK32_WASM_GROW_MIN_PAGES
@@ -520,7 +525,7 @@ static int sk32_try_wasm_grow(uintptr_t aligned, size_t bytes,
     prev = __builtin_wasm_memory_grow(0, need_pages);
   }
   if (prev == (size_t)-1) return 0;
-  uintptr_t new_limit = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+  uintptr_t new_limit = sk32_limit_from_pages(__builtin_wasm_memory_size(0));
   if (sk32_grow_hook != NULL) {
     sk32_grow_hook(new_limit);
   } else if (heap_end != NULL) {
