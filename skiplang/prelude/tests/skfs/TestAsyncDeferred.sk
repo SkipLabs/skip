@@ -1,0 +1,122 @@
+// Copyright (c) Mistral AI.
+// Licensed under the MIT license.
+
+module alias T = SKTest;
+module alias SK = SKStore;
+
+module SKStoreTest;
+
+@test
+fun testAsyncMarkPendingPropagatesThroughDynamicDepsReaders(): void {
+  // Topology:
+  //   inA -> asyncA (calls DoubleAsyncFn when input > 1)
+  //   inB -> dynReaderB (maps inB, dynamically reads asyncA via Handle.get)
+  //   inA -> observerC (maps inA, reads dynReaderB via Handle.get)
+  //
+  // On initial commit, asyncA[1] = 2, dynReaderB[1] = 2, observerC[1] = 2.
+  // When inA[1] updates to 5, asyncA suspends. Even though dynReaderB is NOT in
+  // asyncA.childDirs (only linked via dynamic `deps`), markPendingDir(asyncA)
+  // must mark dynReaderB pending so observerC suspends instead of observing
+  // stale dynReaderB[1] == 2 and failing.
+  inADir = SK.DirName::create("/deferred_deps_in_a/");
+  inBDir = SK.DirName::create("/deferred_deps_in_b/");
+  asyncADir = SK.DirName::create("/deferred_deps_async_a/");
+  dynBDir = SK.DirName::create("/deferred_deps_dyn_b/");
+  obsCDir = SK.DirName::create("/deferred_deps_obs_c/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inA = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inADir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    inB = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inBDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncA = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncADir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    dynB = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dynBDir,
+      (ctx, writer, k, _vs) ~> {
+        writer.set(k, asyncA.get(ctx, k))
+      },
+    );
+    _ = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsCDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = dynB.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `observer saw stale dynReaderB: got ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, `dynamic deps loop did not converge`);
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inADir);
+      inA.writeArray(context, SK.IID(1), Array[SK.IntFile(5)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obsC = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsCDir);
+    obsC.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 10, "observerC converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+module end;

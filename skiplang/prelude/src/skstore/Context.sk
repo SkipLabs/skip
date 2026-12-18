@@ -783,6 +783,34 @@ value class Deps private (
     }
   }
 
+  // Distinct reader directories that dynamically read any path or metadata tag
+  // belonging to `dirName`. Used only on the async suspension path to propagate
+  // pending status across dynamic `deps` edges.
+  fun readerChildDirs(dirName: DirName): mutable Iterator<DirName> {
+    baseId = dirName.id.base();
+    roleIds = Array[
+      baseId,
+      baseId.tag(),
+      baseId.size(),
+      baseId.files(),
+      baseId.filters(),
+    ];
+    seen = mutable UnorderedSet<DirName>[];
+    for (roleId in roleIds) {
+      this.data.maybeGet(roleId) match {
+      | None() -> void
+      | Some(dirMap) ->
+        for (readers in dirMap.values()) {
+          for (arrow in readers.values()) {
+            if (seen.maybeInsert(arrow.childName)) {
+              yield arrow.childName
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Build target-dir -> reader-dirs adjacency from `idata` for dynamic reads
   // (`Handle.get`, `maybeGet`, `size`, `items`, etc.), normalizing synthetic
   // tag/size/files/filters sub-dirs back to their owning `DirId` in O(1).
@@ -3022,6 +3050,34 @@ mutable class Context private {
     })
   }
 
+  private readonly fun forEachDynamicReaderDir(
+    dirName: DirName,
+    visit: DirName -> void,
+  ): void {
+    baseId = dirName.id.base();
+    seen = mutable UnorderedSet<DirName>[];
+    emit = (child: DirName) -> {
+      if (
+        child != dirName &&
+        seen.maybeInsert(child) &&
+        !(this.unsafeMaybeGetDir(child) is Some(LazyDir _))
+      ) {
+        visit(child)
+      }
+    };
+    for (child in this.deps.readerChildDirs(dirName)) {
+      emit(child)
+    };
+    for ((arrow, reads) in this.pendingDeps) {
+      if (reads.any(p -> p.dirId().base() == baseId)) {
+        emit(arrow.childName)
+      }
+    };
+    this.overlay.each(ov -> {
+      ov.base.forEachDynamicReaderDir(dirName, emit)
+    })
+  }
+
   mutable fun markPendingDir(dirName: DirName): void {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
@@ -3052,7 +3108,12 @@ mutable class Context private {
           }
         }
       | _ -> void
-      }
+      };
+      this.forEachDynamicReaderDir(cur, readerDir -> {
+        if (!this.asyncData.pendingDirs.contains(readerDir)) {
+          queue.push(readerDir)
+        }
+      })
     }
   }
 
