@@ -62,8 +62,8 @@ Every negative probe is refused under TScert (either in Lean proof `search` or a
 | `n13-array-inputs.ts` | reject | refused (`source`) | Array-typed `InputDefs` (`inputs: [...]`) or `ResourceInputs` rejected via `keyof T & string` |
 | `n14-optional-collection.ts` | reject | refused (`source`) | Optional `?` properties in `InputDefs` or `ResourceInputs` rejected via `keyof T & string` |
 | `n15-bad-external-service.ts` | reject | refused (`search`) | Non-`ExternalService` value (`42`) in `SkipService.externalServices` |
-| `n16-async-function-non-depsafe-param.ts` | reject | refused (`search`) | Non-`DepSafe` plain object passed as constructor param to `Context.asyncCall` |
-| `n17-async-function-key-mismatch.ts` | reject | refused (`search`) | Key type mismatch (`string` into `AsyncFunction<number, number>`) in `Context.asyncCall` |
+| `n16-async-function-non-depsafe-param.ts` | reject | refused (`source`) | Non-`DepSafe` plain object passed as constructor param to `Context.asyncCall` |
+| `n17-async-function-key-mismatch.ts` | reject | refused (`source`) | Key type mismatch (`string` into `AsyncFunction<number, number>`) in `Context.asyncCall` |
 
 ## Verified Repository Modules
 
