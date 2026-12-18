@@ -12,6 +12,10 @@ class Host(tag: String) {
   }
 }
 
+fun topFail(): never {
+  throw MyExn("top")
+}
+
 @no_inline
 fun etaWrap0(f: () -> Int): () -> Int {
   () -> f()
@@ -37,6 +41,16 @@ fun etaWrapMixed(f: (Int){b: String} -> String): (Int){b: String} -> String {
 @no_inline
 fun etaWrapPureToImpure(f: Int ~> Int): Int -> Int {
   x -> f(x)
+}
+
+@no_inline
+untracked fun etaWrapDiamond(f: Int ~> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
+@no_inline
+fun etaWrapGeneric<T>(f: T ~> T): T ~> T {
+  x ~> f(x)
 }
 
 @no_inline
@@ -72,12 +86,24 @@ fun boundMethodNeverToInt(h: Host): () -> Int {
   h.fail
 }
 
-fun main(): void {
+@no_inline
+fun annotatedFunNeverToInt(): () -> Int {
+  (topFail : () ~> never)
+}
+
+@no_inline
+fun annotatedMethodNeverToInt(h: Host): () -> Int {
+  (h.fail : () -> never)
+}
+
+untracked fun main(): void {
   a = etaWrap0(() -> 42)();
   b = etaWrap1(x -> x * 2)(6);
   c = etaWrapNamed({a, b} -> `${a}:${b}`){a => 1, b => "x"};
   d = etaWrapMixed((a){b} -> `${a}:${b}`)(2){b => "y"};
   e = etaWrapPureToImpure(x ~> x + 1)(9);
+  dm = etaWrapDiamond(x ~> x + 2)(8);
+  gn = etaWrapGeneric((x: Int) ~> x * 3)(4);
   m = mutatedWrap();
   s = swappedWrap((x, y) -> x - y)(10, 3);
 
@@ -108,6 +134,22 @@ fun main(): void {
   | MyExn(msg) -> msg
   | _ -> "bad"
   };
+  r5 = try {
+    _ = annotatedFunNeverToInt()();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r6 = try {
+    _ = annotatedMethodNeverToInt(Host("ah"))();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
 
-  print_raw(`${a} ${b} ${c} ${d} ${e} ${m} ${s} ${r1} ${r2} ${r3} ${r4}\n`)
+  print_raw(
+    `${a} ${b} ${c} ${d} ${e} ${dm} ${gn} ${m} ${s} ${r1} ${r2} ${r3} ${r4} ${r5} ${r6}\n`,
+  )
 }

@@ -758,7 +758,7 @@ fun expr_(
       unwrap_type(e1_ret).ty is O.Tany() &&
       !(unwrap_type(target_ret).ty is O.Tany())
     ) ->
-      coerce_never_fun(new_id, env, acc, e1, e1_ty, e1_ret, ty_1, pos)
+      coerce_never_fun(new_id, env, acc, e1, e1_ret, ty_1, pos)
     | _ ->
       (acc1, e2) = bind_expr(new_id, env, acc, e1);
       (acc1, O.Expr(ty, pos, O.Cast(ty_1, e2)))
@@ -1237,12 +1237,17 @@ fun coerce_never_fun(
   env: Env,
   acc: List<O.Stmt>,
   e1: TAst.Expr,
-  e1_ty: O.Type,
   e1_ret: O.Type,
   target_ty: O.Type,
   pos: FileRange,
 ): (List<O.Stmt>, O.Expr) {
-  e1.i1.i1 match {
+  inner = strip_callee_tast_annotated(e1);
+  inner_ty = expr_type_(inner.i0);
+  inner_ret = unwrap_type(inner_ty) match {
+  | O.Type(_, O.Tfun(_, _, r)) -> r
+  | _ -> e1_ret
+  };
+  inner.i1.i1 match {
   | TAst.Fun(n, targs) ->
     targs1 = targs.map(expr_type_);
     f_call = (ty_ret, vars) ->
@@ -1251,7 +1256,7 @@ fun coerce_never_fun(
         pos,
         O.Cast(
           ty_ret,
-          O.Expr(e1_ret, pos, O.FunCall(O.funName(n), targs1, vars)),
+          O.Expr(inner_ret, pos, O.FunCall(O.funName(n), targs1, vars)),
         ),
       );
     wrap_fun(new_id, acc, target_ty, pos, SortedMap[], f_call)
@@ -1261,8 +1266,8 @@ fun coerce_never_fun(
       env,
       acc,
       true,
-      e1_ty,
-      Some(e1_ret),
+      inner_ty,
+      Some(inner_ret),
       target_ty,
       pos,
       di,
@@ -1273,8 +1278,8 @@ fun coerce_never_fun(
       env,
       acc,
       false,
-      e1_ty,
-      Some(e1_ret),
+      inner_ty,
+      Some(inner_ret),
       target_ty,
       pos,
       di,
