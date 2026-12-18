@@ -8,37 +8,13 @@ import type {
 import type * as Internal from "../skiplang-std/internal.js";
 
 interface ToWasm {
-  SKIP_localetimezone: (year: int, month: int, day: int) => int;
-  SKIP_localetimezonename: (
-    year: int,
-    month: int,
-    day: int,
-  ) => ptr<Internal.String>;
   SKIP_locale: (code: int, value: int) => ptr<Internal.String>;
 }
 
 class LinksImpl implements Links {
-  SKIP_localetimezone!: (year: int, month: int, day: int) => int;
-  SKIP_localetimezonename!: (
-    year: int,
-    month: int,
-    day: int,
-  ) => ptr<Internal.String>;
   SKIP_locale!: (code: int, value: int) => ptr<Internal.String>;
 
   complete = (utils: Utils, _exports: object) => {
-    this.SKIP_localetimezone = (year: int, month: int, day: int) => {
-      const date = new Date(year, month - 1, day);
-      return -(date.getTimezoneOffset() * 60);
-    };
-    this.SKIP_localetimezonename = (year: int, month: int, day: int) => {
-      const date = new Date(year, month - 1, day);
-      const timeZone = date.toLocaleDateString(undefined, {
-        timeZoneName: "short",
-      });
-      return utils.exportString(timeZone);
-    };
-
     /*
      * Retrieves the local version of variables required for formatting using format specifier.
      * A => Full weekday name.
@@ -91,10 +67,6 @@ class Manager implements ToWasmManager {
   prepare = (wasm: object) => {
     const toWasm = wasm as ToWasm;
     const links = new LinksImpl();
-    toWasm.SKIP_localetimezone = (year: int, month: int, day: int) =>
-      links.SKIP_localetimezone(year, month, day);
-    toWasm.SKIP_localetimezonename = (year: int, month: int, day: int) =>
-      links.SKIP_localetimezonename(year, month, day);
     toWasm.SKIP_locale = (code: int, value: int) =>
       links.SKIP_locale(code, value);
     return links;
