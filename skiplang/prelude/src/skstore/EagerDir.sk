@@ -2207,7 +2207,10 @@ base class EagerDir protected {
   ): void {
     f match {
     | parallel @ ParallelMapper _ ->
-      if (context.asyncCache.isSome() && parallel.serial.isSome()) {
+      if (
+        context.isParallelSerialDemoted(childName) &&
+        parallel.serial.isSome()
+      ) {
         static::mapData(
           context,
           oldVec,
@@ -2513,6 +2516,7 @@ base class EagerDir protected {
         if (isPureMapper) context.leavePureMapper();
         context.!reads = readsCopy;
         newDirsCopy.each(saved -> context.!newDirs = saved);
+        context.leaveUnwind(arrow);
         throw exn
       }
     };
@@ -3626,7 +3630,7 @@ base class EagerDir protected {
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw exn
         };
 
@@ -3778,7 +3782,8 @@ base class EagerDir protected {
             p.mapper match {
             | parallel @ ParallelMapper _ ->
               parallel.hasWork(replayKeys) &&
-                !(context.asyncCache.isSome() && parallel.serial.isSome())
+                !(context.isParallelSerialDemoted(childName) &&
+                  parallel.serial.isSome())
             | _ -> false
             }
           )
@@ -3895,7 +3900,7 @@ base class EagerDir protected {
         context.leave(arrowKey)
       } catch {
       | exn ->
-        context.leave(arrowKey);
+        context.leaveUnwind(arrowKey);
         throw exn
       }
     }
@@ -5672,7 +5677,7 @@ class TEagerDir extends EagerDir, TDir {
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw exn
         };
 

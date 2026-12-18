@@ -1,0 +1,850 @@
+// Copyright (c) Mistral AI.
+// Licensed under the MIT license.
+
+module alias T = SKTest;
+module alias SK = SKStore;
+
+module SKStoreTest;
+
+@test
+fun testAsyncMarkPendingPropagatesThroughDynamicDepsReaders(): void {
+  // Topology:
+  //   inA -> asyncA (calls DoubleAsyncFn when input > 1)
+  //   inB -> dynReaderB (maps inB, dynamically reads asyncA via Handle.get)
+  //   inA -> observerC (maps inA, reads dynReaderB via Handle.get)
+  //
+  // On initial commit, asyncA[1] = 2, dynReaderB[1] = 2, observerC[1] = 2.
+  // When inA[1] updates to 5, asyncA suspends. Even though dynReaderB is NOT in
+  // asyncA.childDirs (only linked via dynamic `deps`), markPendingDir(asyncA)
+  // must mark dynReaderB pending so observerC suspends instead of observing
+  // stale dynReaderB[1] == 2 and failing.
+  inADir = SK.DirName::create("/deferred_deps_in_a/");
+  inBDir = SK.DirName::create("/deferred_deps_in_b/");
+  asyncADir = SK.DirName::create("/deferred_deps_async_a/");
+  dynBDir = SK.DirName::create("/deferred_deps_dyn_b/");
+  obsCDir = SK.DirName::create("/deferred_deps_obs_c/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inA = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inADir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    inB = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inBDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncA = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncADir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    dynB = inB.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      dynBDir,
+      (ctx, writer, k, _vs) ~> {
+        writer.set(k, asyncA.get(ctx, k))
+      },
+    );
+    _ = inA.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsCDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = dynB.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `observer saw stale dynReaderB: got ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, `dynamic deps loop did not converge`);
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inA = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inADir);
+      inA.writeArray(context, SK.IID(1), Array[SK.IntFile(5)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obsC = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsCDir);
+    obsC.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 10, "observerC converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncEagerFilterSideDirPropagatesPending(): void {
+  // EagerFilter writes its output via an onUpdate sink. When the upstream
+  // directory suspends on an async call, the filtered output directory must be
+  // marked pending so a downstream observer suspends instead of reading stale
+  // or partial filtered entries.
+  inDir = SK.DirName::create("/deferred_ef_in/");
+  asyncDir = SK.DirName::create("/deferred_ef_async/");
+  filteredDir = SK.DirName::create("/deferred_ef_filtered/");
+  obsDir = SK.DirName::create("/deferred_ef_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    filtered = asyncH.filter(
+      context,
+      filteredDir,
+      10,
+      (_ctx, _k, _f) ~> true,
+      _ ~> 1,
+      (f, _) ~> f,
+      None(),
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = filtered.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `EagerFilter observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "EagerFilter loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(6)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 12, "EagerFilter observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncDynamicSliceSideDirPropagatesPending(): void {
+  inDir = SK.DirName::create("/deferred_ds_in/");
+  winDir = SK.DirName::create("/deferred_ds_win/");
+  asyncDir = SK.DirName::create("/deferred_ds_async/");
+  sliceDir = SK.DirName::create("/deferred_ds_slice/");
+  obsDir = SK.DirName::create("/deferred_ds_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    win = context.mkdir(
+      SK.UnitID::keyType,
+      SK.SliceWindowFile::fileType(),
+      winDir,
+      Array[
+        (
+          SK.UnitID::singleton,
+          SK.SliceWindowFile::between(SK.IID(0), SK.IID(10)),
+        ),
+      ],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    sliced = SK.DynamicSlice::create(
+      context,
+      SK.IID::keyType,
+      SK.IntFile::type,
+      asyncH,
+      win,
+      sliceDir,
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = sliced.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `DynamicSlice observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "DynamicSlice loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(8)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 16, "DynamicSlice observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncFixpointDirPropagatesPendingViaDynamicDeps(): void {
+  // FixpointDir whose step reads an external async-mapped directory via
+  // dynamic deps. When the external directory suspends on an async call,
+  // markPendingDir propagates via deps -> fp-deps-sink -> outDir so a
+  // downstream observer reading outDir suspends cleanly instead of observing
+  // stale fixpoint output.
+  inDir = SK.DirName::create("/deferred_fp_in/");
+  rootsDir = SK.DirName::create("/deferred_fp_roots/");
+  asyncDir = SK.DirName::create("/deferred_fp_async/");
+  fpOutDir = SK.DirName::create("/deferred_fp_out/");
+  obsDir = SK.DirName::create("/deferred_fp_obs/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    roots = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      rootsDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    asyncH = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncDir,
+      (ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+    );
+    fpOut = SK.FixpointDir::create(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      roots,
+      fpOutDir,
+      (rk, _it) ~> Array[rk],
+      (ctx, k) ~> {
+        v = asyncH.get(ctx, k);
+        SK.FixpointStep(Array[v], Array[], Array[])
+      },
+    );
+    _ = inp.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      obsDir,
+      (ctx, writer, k, vs) ~> {
+        expected = vs.first.value * 2;
+        actual = fpOut.get(ctx, k).value;
+        if (actual != expected) {
+          throw RuntimeError(
+            `FixpointDir observer saw stale value ${actual}, want ${expected}`,
+          )
+        };
+        writer.set(k, SK.IntFile(actual))
+      },
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "FixpointDir loop did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(9)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  r = SK.withContext(context ~> {
+    obs = SK.EHandle(SK.IID::keyType, SK.IntFile::type, obsDir);
+    obs.unsafeGet(context, SK.IID(1)).value
+  });
+  T.expectEq(r, 18, "FixpointDir observer converged value");
+  T.expectEq(rounds, 2, "rounds")
+}
+
+@test
+fun testAsyncMarkPendingDirRequiresRecordedCall(): void {
+  context = SK.Context::create{}.mclone();
+  dirName = SK.DirName::create("/deferred_mark_pending_inv/");
+  _ = context.mkdir(SK.IID::keyType, SK.IntFile::type, dirName, Array[]);
+  threw = false;
+  try {
+    context.markPendingDir(dirName)
+  } catch {
+  | InvariantViolation _ -> !threw = true
+  | exn -> T.fail(`expected InvariantViolation, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    threw,
+    "markPendingDir without recorded PendingCall must fail invariant",
+  );
+  T.expectFalse(
+    context.hasPendingAsyncCalls(dirName),
+    "dir must not be marked pending after invariant failure",
+  )
+}
+
+@test
+fun testAsyncLeaveUnwindConsistencyOnRealExceptions(): void {
+  // 1. Initial mapRow real exception must unwind arrowStack and restore reads.
+  ctx1 = SK.Context::create{}.mclone();
+  in1 = ctx1.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in1/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught1 = false;
+  try {
+    _ = in1.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx1,
+      SK.DirName::create("/deferred_unwind_out1/"),
+      (ctx, _w, k, _vs) ~> {
+        _ = in1.getArray(ctx, k);
+        throw RuntimeError("boom-mapRow")
+      },
+    )
+  } catch {
+  | RuntimeError("boom-mapRow") -> !caught1 = true
+  | exn -> T.fail(`unexpected exn in mapRow: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught1, "mapRow caught");
+  T.expectTrue(ctx1.currentArrow().isNone(), "mapRow unwound arrowStack");
+  T.expectTrue(ctx1.reads.isEmpty(), "mapRow restored reads");
+
+  // 2. mapToDirs initial & update real exception must unwind arrowStack.
+  ctx2 = SK.Context::create{}.mclone();
+  in2 = ctx2.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in2/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught2 = false;
+  try {
+    _ = in2.mapToDirs(
+      ctx2,
+      Array[
+        SK.DirName::create("/deferred_unwind_mtd_a/"),
+        SK.DirName::create("/deferred_unwind_mtd_b/"),
+      ],
+      (ctx, _ws, k, _vs) ~> {
+        _ = in2.getArray(ctx, k);
+        throw RuntimeError("boom-mapToDirs-init")
+      },
+    )
+  } catch {
+  | RuntimeError("boom-mapToDirs-init") -> !caught2 = true
+  | exn -> T.fail(`unexpected exn in mapToDirs init: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught2, "mapToDirs init caught");
+  T.expectTrue(
+    ctx2.currentArrow().isNone(),
+    "mapToDirs init unwound arrowStack",
+  );
+  T.expectTrue(ctx2.reads.isEmpty(), "mapToDirs init restored reads");
+
+  // 3. LazyDir real exception must unwind arrowStack.
+  ctx3 = SK.Context::create{}.mclone();
+  lazy3 = SK.LHandle::create(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    ctx3,
+    SK.DirName::create("/deferred_unwind_lazy3/"),
+    (_ctx, _self, _k) ~> {
+      throw RuntimeError("boom-lazy")
+    },
+  );
+  caught3 = false;
+  try {
+    _ = lazy3.getArray(ctx3, SK.IID(1))
+  } catch {
+  | RuntimeError("boom-lazy") -> !caught3 = true
+  | exn -> T.fail(`unexpected exn in LazyDir: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught3, "LazyDir caught");
+  T.expectTrue(ctx3.currentArrow().isNone(), "LazyDir unwound arrowStack");
+
+  // 4. ParallelMap prepareRow real exception must unwind arrowStack.
+  ctx4 = SK.Context::create{}.mclone();
+  in4 = ctx4.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_unwind_in4/"),
+    Array[(SK.IID(1), SK.IntFile(10))],
+  );
+  caught4 = false;
+  try {
+    _ = in4.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx4,
+      SK.DirName::create("/deferred_unwind_par4/"),
+      (_reader, writer, k, vs) ~> {
+        for (v in vs) writer.set(k, v)
+      },
+      None(),
+      2,
+      _ ~> true,
+      None(),
+      Some((ctx, k, _vs) ~> {
+        _ = in4.getArray(ctx, k);
+        throw RuntimeError("boom-prepareRow")
+      }),
+    )
+  } catch {
+  | RuntimeError("boom-prepareRow") -> !caught4 = true
+  | exn -> T.fail(`unexpected exn in prepareRow: ${exn.getMessage()}`)
+  };
+  T.expectTrue(caught4, "prepareRow caught");
+  T.expectTrue(ctx4.currentArrow().isNone(), "prepareRow unwound arrowStack");
+  T.expectTrue(ctx4.reads.isEmpty(), "prepareRow restored reads")
+}
+
+private class PairStringAsyncFn(
+  a: String,
+  b: String,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+private class GenericTagAsyncFn<K: SK.Key, F: SK.File>() extends
+  SK.AsyncFunction<K, F>,
+
+
+private class OpaqueHandle(id: Int) uses Equality {
+  fun inspect(): Inspect {
+    InspectSpecial("opaque")
+  }
+}
+
+private class OpaqueFieldAsyncFn(
+  h: OpaqueHandle,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+private class LargeArrayAsyncFn(
+  items: Array<Int>,
+) extends SK.AsyncFunction<SK.IID, SK.IntFile>
+
+@test
+fun testAsyncFunctionDefaultGetNameCanonicalAndRejectsSpecial(): void {
+  // 1. Delimiter injection / length-prefix collision resistance.
+  p1 = PairStringAsyncFn("a, b", "c");
+  p2 = PairStringAsyncFn("a", "b, c");
+  T.expectTrue(
+    p1.getName() != p2.getName(),
+    "distinct string splits must produce distinct getName()",
+  );
+  T.expectEq(
+    p1.getName(),
+    PairStringAsyncFn("a, b", "c").getName(),
+    "rebuilt equal AsyncFunction must produce identical getName()",
+  );
+
+  // 2. Full type identity distinguishes different generic instantiations.
+  gInt = GenericTagAsyncFn<SK.IID, SK.IntFile>();
+  gStr = GenericTagAsyncFn<SK.SID, SK.StringFile>();
+  T.expectTrue(
+    gInt.getName() != gStr.getName(),
+    "distinct generic instantiations must produce distinct getName()",
+  );
+
+  // 3. Large payload (> 1000 inspect nodes) stays canonical with no newline wrap cliff.
+  big = LargeArrayAsyncFn(Array::fillBy(1100, i -> i));
+  bigName = big.getName();
+  T.expectFalse(
+    bigName.contains("\n"),
+    "canonical getName() must not contain 80-col formatting newlines",
+  );
+  T.expectEq(
+    bigName,
+    LargeArrayAsyncFn(Array::fillBy(1100, i -> i)).getName(),
+    "large AsyncFunction getName() is deterministic",
+  );
+
+  // 4. Non-inspectable field (InspectSpecial, e.g. opaque handles / unprintable Char)
+  // must reject rather than silently colliding.
+  opaqueFn = OpaqueFieldAsyncFn(OpaqueHandle(1));
+  rejected = false;
+  try {
+    _ = opaqueFn.getName()
+  } catch {
+  | SK.Error _ -> !rejected = true
+  | exn -> T.fail(`expected SKStore.Error, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    rejected,
+    "default getName() must reject InspectSpecial (opaque handles / unprintable chars)",
+  )
+}
+
+@test
+fun testAsyncPendingCallLimitEnforced(): void {
+  // 1. At-limit distinct calls (plus duplicates) collect cleanly without throwing SKStore.Error.
+  ctx1 = SK.Context::create{}.mclone();
+  ctx1.setMaxPendingAsyncCalls(3);
+  ctx1.!asyncCache = Some(TestAsyncCache());
+  in1 = ctx1.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_cap_in1/"),
+    Array[
+      (SK.IID(1), SK.IntFile(10)),
+      (SK.IID(2), SK.IntFile(20)),
+      (SK.IID(3), SK.IntFile(30)),
+      (SK.IID(4), SK.IntFile(10)), // duplicate CallId of key 1
+    ],
+  );
+  _ = in1.map(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    ctx1,
+    SK.DirName::create("/deferred_cap_out1/"),
+    (ctx, writer, k, vs) ~> {
+      ctx.asyncCall(DoubleAsyncFn(), SK.IID(vs.first.value)) match {
+      | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+      | SK.AError(_) -> void
+      }
+    },
+  );
+  collected = false;
+  try {
+    ctx1.update()
+  } catch {
+  | SK.AsyncCallsCollected(calls) ->
+    count = 0;
+    for (_ => arr in calls) !count = count + arr.size();
+    T.expectEq(count, 3, "exactly 3 distinct pending calls collected");
+    !collected = true
+  | exn -> T.fail(`expected AsyncCallsCollected, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(collected, "at-limit calls collected");
+
+  // 2. Exceeding maxPendingAsyncCalls throws SKStore.Error and unwinds arrowStack.
+  ctx2 = SK.Context::create{}.mclone();
+  ctx2.setMaxPendingAsyncCalls(2);
+  ctx2.!asyncCache = Some(TestAsyncCache());
+  in2 = ctx2.mkdir(
+    SK.IID::keyType,
+    SK.IntFile::type,
+    SK.DirName::create("/deferred_cap_in2/"),
+    Array[
+      (SK.IID(1), SK.IntFile(10)),
+      (SK.IID(2), SK.IntFile(20)),
+      (SK.IID(3), SK.IntFile(30)),
+    ],
+  );
+  capped = false;
+  try {
+    _ = in2.map(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      ctx2,
+      SK.DirName::create("/deferred_cap_out2/"),
+      (ctx, writer, k, vs) ~> {
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(vs.first.value)) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      },
+    )
+  } catch {
+  | SK.Error(msg) ->
+    T.expectTrue(
+      msg.contains("Too many pending async calls"),
+      `unexpected error message: ${msg}`,
+    );
+    !capped = true
+  | exn -> T.fail(`expected SKStore.Error, got ${exn.getMessage()}`)
+  };
+  T.expectTrue(capped, "exceeding maxPendingAsyncCalls threw SKStore.Error");
+  T.expectTrue(ctx2.currentArrow().isNone(), "arrowStack unwound on cap error")
+}
+
+@test
+fun testAsyncParallelMapperDemotesPerDirNotGlobally(): void {
+  // With asyncCache installed on the Context, an unrelated pure ParallelMapper
+  // must stay on its parallel worker path instead of being globally demoted to
+  // its serial fallback, while an async-calling ParallelMapper demotes per-dir
+  // on demand and converges cleanly.
+  inDir = SK.DirName::create("/deferred_par_in/");
+  pureParDir = SK.DirName::create("/deferred_par_pure/");
+  asyncParDir = SK.DirName::create("/deferred_par_async/");
+  emptyCache: TestAsyncCache = TestAsyncCache();
+
+  _ = asyncTestWrite(emptyCache, context ~> {
+    inp = context.mkdir(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      inDir,
+      Array[(SK.IID(1), SK.IntFile(1))],
+    );
+    _ = inp.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      pureParDir,
+      (_reader, writer, k, vs) ~> {
+        writer.set(k, SK.IntFile(vs[0].value * 10))
+      },
+      None(),
+      2,
+      _ ~> true,
+      Some((_ctx, _writer, _k, _vs) ~> {
+        throw RuntimeError(
+          "pure ParallelMapper was unexpectedly demoted to serial",
+        )
+      }),
+    );
+    _ = inp.parallelMap(
+      SK.IID::keyType,
+      SK.IntFile::type,
+      context,
+      asyncParDir,
+      (reader, writer, k, vs) ~> {
+        v = vs[0].value;
+        if (v == 1) {
+          writer.set(k, SK.IntFile(2))
+        } else {
+          rc = reader.readContext();
+          rc.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+          | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+          | SK.AError(_) -> void
+          }
+        }
+      },
+      None(),
+      2,
+      _ ~> true,
+      Some((ctx, writer, k, vs) ~> {
+        v = vs.first.value;
+        ctx.asyncCall(DoubleAsyncFn(), SK.IID(v)) match {
+        | SK.AOk(f) -> writer.set(k, SK.IntFile::type(f))
+        | SK.AError(_) -> void
+        }
+      }),
+    );
+    context.update()
+  });
+
+  cache: TestAsyncCache = emptyCache;
+  done = false;
+  rounds = 0;
+  while (!done) {
+    !rounds = rounds + 1;
+    T.expectTrue(rounds < 10, "per-dir parallel demotion did not converge");
+    roundCache = cache;
+    asyncTestWrite(roundCache, context ~> {
+      inp = SK.EHandle(SK.IID::keyType, SK.IntFile::type, inDir);
+      inp.writeArray(context, SK.IID(1), Array[SK.IntFile(7)]);
+      context.update()
+    }) match {
+    | Success _ -> !done = true
+    | Failure(SK.AsyncCallsCollected(calls)) ->
+      for (_arrow => callList in calls) {
+        for (call in callList) {
+          call match {
+          | SK.PendingCall(callId, f, input) ->
+            computeByName(f.getName(), input, res -> {
+              !cache = cache.with(callId, res)
+            })
+          }
+        }
+      }
+    | Failure(exn) -> throw exn
+    }
+  };
+
+  (pureVal, asyncVal) = SK.withContext(context ~> {
+    pH = SK.EHandle(SK.IID::keyType, SK.IntFile::type, pureParDir);
+    aH = SK.EHandle(SK.IID::keyType, SK.IntFile::type, asyncParDir);
+    (
+      pH.unsafeGet(context, SK.IID(1)).value,
+      aH.unsafeGet(context, SK.IID(1)).value,
+    )
+  });
+  T.expectEq(pureVal, 70, "pure ParallelMapper ran on parallel worker path");
+  T.expectEq(
+    asyncVal,
+    14,
+    "async ParallelMapper demoted per-dir and converged",
+  );
+  T.expectEq(rounds, 2, "rounds")
+}
+
+module end;

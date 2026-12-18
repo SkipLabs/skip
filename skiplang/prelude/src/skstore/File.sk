@@ -149,6 +149,32 @@ extension base class .Inspect {
     o(",");
     o("}")
 
+  fun encodeCanonical(o: String -> void): void
+  | .InspectSpecial(v) ->
+    throw SKStore.Error(
+      `Cannot derive canonical identity from non-inspectable value '${v}'; override getName() explicitly`,
+    )
+  | .InspectString(v) -> o(`S${v.length()}:${v};`)
+  | .InspectLiteral(v) -> o(`L${v.length()}:${v};`)
+  | .InspectVector(name, values) ->
+    o(`V${name.length()}:${name};${values.size()}:`);
+    for (elt in values) elt.encodeCanonical(o)
+  | .InspectMap(name, values) ->
+    o(`M${name.length()}:${name};${values.size()}:`);
+    for ((k, v) in values) {
+      k.encodeCanonical(o);
+      v.encodeCanonical(o)
+    }
+  | .InspectCall(name, values) ->
+    o(`C${name.length()}:${name};${values.size()}:`);
+    for (elt in values) elt.encodeCanonical(o)
+  | .InspectObject(name, values) ->
+    o(`O${name.length()}:${name};${values.size()}:`);
+    for ((k, v) in values) {
+      o(`${k.length()}:${k};`);
+      v.encodeCanonical(o)
+    }
+
   fun toString(): String {
     buffer = mutable Vector[];
     o = (x) -> buffer.push(x);

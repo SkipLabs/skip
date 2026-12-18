@@ -1157,16 +1157,21 @@ class TLazyDir{
               context.enter(arrowKey, this.timeStack);
               suspended = false;
               newResult = try {
-                this.doGet(context, key)
+                r = this.doGet(context, key);
+                context.leave(arrowKey);
+                r
               } catch {
               | AsyncCallPending() ->
+                // Unwind arrowStack without marking the suspended arrow
+                // materialized in overlays (doGet already cached LAbsent).
+                context.leaveUnwind(arrowKey);
                 !suspended = true;
                 LAbsent()
-              | exn -> throw exn
-              } finally {
-                // Keep arrowStack balanced when compute throws (doGet has
-                // already cached LAbsent, so the entry recomputes on demand).
-                context.leave(arrowKey)
+              | exn ->
+                // Unwind arrowStack without marking the failed arrow
+                // materialized in overlays (doGet already cached LAbsent).
+                context.leaveUnwind(arrowKey);
+                throw exn
               };
               !this = context.unsafeGetLazyDir(this.dirName).typed();
               if (suspended) {
@@ -1348,13 +1353,13 @@ class TLazyDir{
         this.doGet(context, key)
       } catch {
       | AsyncCallPending() ->
-        context.leave(arrow);
+        context.leaveUnwind(arrow);
         if (context.currentArrow().isNone()) {
           context.throwIfAsyncCallsPending()
         };
         throw AsyncCallPending()
       | exn ->
-        context.leave(arrow);
+        context.leaveUnwind(arrow);
         throw exn
       };
       context.leave(arrow);

@@ -123,15 +123,17 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
       measure,
     };
 
-    // Build initial tree from current source contents.
-    sourceDir = context.unsafeGetEagerDir(source.dirName);
+    // Build initial tree from current source contents unless source is pending.
     tree = MonoidTree<K, UnitMonoid, M>::empty();
-    for (kv in sourceDir.unsafeGetFileIter(None())) {
-      k = source.keyType(kv.i0);
-      vals = kv.i1.map(source.type).collect(Array);
-      if (!vals.isEmpty()) {
-        m = measure(k, vals);
-        (!tree, _) = tree.set(monoid, k, UnitMonoid(), m)
+    if (!context.hasPendingAsyncCalls(source.dirName)) {
+      sourceDir = context.unsafeGetEagerDir(source.dirName);
+      for (kv in sourceDir.unsafeGetFileIter(None())) {
+        k = source.keyType(kv.i0);
+        vals = kv.i1.map(source.type).collect(Array);
+        if (!vals.isEmpty()) {
+          m = measure(k, vals);
+          (!tree, _) = tree.set(monoid, k, UnitMonoid(), m)
+        }
       }
     };
     scan.writeTree(context, tree);
@@ -148,6 +150,10 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
       Some((ctx, dirty) ~> scan.onSourceUpdate(ctx, dirty)),
       true,
     );
+    context.addSideOutput(sinkName, treeDirName);
+    if (context.hasPendingAsyncCalls(source.dirName)) {
+      context.markPendingDir(treeDirName)
+    };
 
     scan
   }
@@ -238,6 +244,10 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
     context: mutable Context,
     dirty: SortedSet<Key>,
   ): void {
+    if (context.hasPendingAsyncCalls(this.sourceName)) {
+      context.markPendingDir(this.treeDirName);
+      return void
+    };
     sourceDir = context.unsafeGetEagerDir(this.sourceName);
     tree = this.readTree(context);
     oldTotal = tree.total(this.monoid);
@@ -310,8 +320,25 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
 
   // --- Tracked O(1) / O(log N) queries ---
 
+  private fun checkPending(context: mutable Context): void {
+    if (
+      context.hasPendingAsyncCalls(this.treeDirName) ||
+      context.hasPendingAsyncCalls(this.sourceName)
+    ) {
+      if (context.isParallelReadOnly()) {
+        throw AsyncCallPending()
+      };
+      if (context.currentArrow().isSome()) {
+        context.markCurrentArrowPending();
+        throw AsyncCallPending()
+      };
+      context.throwIfAsyncCallsPending()
+    }
+  }
+
   // O(1) total monoid aggregate; invalidated only when root summary changes.
   fun total(context: mutable Context): M {
+    this.checkPending(context);
     if (context.currentArrow().isSome()) {
       context.addRead(this.totalPath)
     };
@@ -320,18 +347,21 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
 
   // O(log N) aggregate of all entries with key < `key`.
   fun prefixBefore(context: mutable Context, key: K): M {
+    this.checkPending(context);
     this.registerRangeDep(context, MinBound(), BeforeKey((key : Key)));
     this.readTree(context).prefixBefore(this.monoid, key)
   }
 
   // O(log N) aggregate of all entries with key <= `key`.
   fun prefixThrough(context: mutable Context, key: K): M {
+    this.checkPending(context);
     this.registerRangeDep(context, MinBound(), AtKey((key : Key)));
     this.readTree(context).prefixThrough(this.monoid, key)
   }
 
   // O(log N) aggregate of all entries with `lo <= key < hi`.
   fun rangeAggregate(context: mutable Context, lo: K, hi: K): M {
+    this.checkPending(context);
     if (lo >= hi) return this.monoid.empty;
     this.registerRangeDep(context, AtKey((lo : Key)), BeforeKey((hi : Key)));
     this.readTree(context).rangeAggregate(this.monoid, lo, hi)
@@ -340,6 +370,7 @@ class PrefixScanDir<K: Key, V: File, M: Equality> private {
   // O(log N) monotonic lower-bound search: first `(key, inclusivePrefix)` such
   // that `pred(inclusivePrefix)` is true. Only depends on keys `<= foundKey`.
   fun lowerBound(context: mutable Context, pred: M ~> Bool): ?(K, M) {
+    this.checkPending(context);
     this.readTree(context).lowerBoundWithIndex(this.monoid, pred) match {
     | Some((_, foundKey, _, acc)) ->
       this.registerRangeDep(context, MinBound(), AtKey((foundKey : Key)));

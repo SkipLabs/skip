@@ -134,23 +134,35 @@ class DynamicSlice<K: Key, V: File> private {
     );
     context.!newDirs = context.newDirs.add(targetName);
     context.setDir(targetDir);
+    context.addSideOutput(windowSinkName, targetName);
+    context.addSideOutput(sourceSinkName, targetName);
+    context.addSideOutput(source.dirName, targetName);
 
-    // Populate initial window entries and persist initial state.
-    slice.writeState(context, initialRange);
-    initialRange.each(r -> {
-      tDir = context.unsafeGetEagerDir(targetName);
-      sDir = context.unsafeGetEagerDir(source.dirName);
-      !tDir = slice.insertRange(
-        context,
-        sDir,
-        tDir,
-        r.start,
-        true,
-        r.end,
-        true,
-      );
-      context.setDir(tDir)
-    });
+    // Populate initial window entries and persist initial state unless an
+    // upstream directory has pending async calls.
+    if (
+      context.hasPendingAsyncCalls(window.dirName) ||
+      context.hasPendingAsyncCalls(source.dirName)
+    ) {
+      context.markPendingDir(targetName);
+      slice.writeState(context, None())
+    } else {
+      slice.writeState(context, initialRange);
+      initialRange.each(r -> {
+        tDir = context.unsafeGetEagerDir(targetName);
+        sDir = context.unsafeGetEagerDir(source.dirName);
+        !tDir = slice.insertRange(
+          context,
+          sDir,
+          tDir,
+          r.start,
+          true,
+          r.end,
+          true,
+        );
+        context.setDir(tDir)
+      })
+    };
 
     EHandle(keyType, fileType, targetName)
   }
@@ -248,6 +260,13 @@ class DynamicSlice<K: Key, V: File> private {
   }
 
   private fun onWindowUpdate(context: mutable Context): void {
+    if (
+      context.hasPendingAsyncCalls(this.windowName) ||
+      context.hasPendingAsyncCalls(this.sourceName)
+    ) {
+      context.markPendingDir(this.targetName);
+      return void
+    };
     oldRange = this.readState(context);
     newRange = this.readWindow(context);
     if (oldRange == newRange) return void;
@@ -362,6 +381,13 @@ class DynamicSlice<K: Key, V: File> private {
     context: mutable Context,
     dirty: SortedSet<Key>,
   ): void {
+    if (
+      context.hasPendingAsyncCalls(this.windowName) ||
+      context.hasPendingAsyncCalls(this.sourceName)
+    ) {
+      context.markPendingDir(this.targetName);
+      return void
+    };
     curRange = this.readState(context) match {
     | None() -> return void
     | Some(r) -> r

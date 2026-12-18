@@ -393,17 +393,19 @@ export interface LazyCompute<K extends Json, V extends Json> {
  *
  * The runtime never runs `compute` inline: a call that has not resolved yet suspends the current computation, and the write is replayed once the result is available.
  * `compute` may therefore run more than once for a given key, and must not have side effects that matter.
+ * Do not invoke mutating methods (such as `update`, `updateAll`, `reload`, `close`, or transaction commits) on the same `ServiceInstance` from inside `compute`: the suspended write may hold service commit or reload locks, and same-service re-entrant mutations are rejected to prevent deadlocks.
  *
  * @typeParam K - Type of keys / inputs.
- * @typeParam V - Type of values / outputs.
+ * @typeParam V - Type of values / outputs (`Json | null`).
  */
-export interface AsyncFunction<K extends Json, V extends Json> {
+export interface AsyncFunction<K extends Json, V extends Json | null> {
   /**
    * Compute the value of the async function for a given `key`.
    *
    * @param key - The requested key / input.
-   * @returns The value of the async function for `key`.
+   * @returns The value of the async function for `key` (any {@link Json} value or `null`).
    */
+  // INVARIANT: Keep as a method (see `Mapper.mapEntry`).
   compute(key: K): Promise<V>;
 }
 
@@ -461,15 +463,22 @@ export interface Context {
    * Only supported from `Mapper.mapEntry`: that is the only place where the runtime catches the suspension and replays the write.
    * Calling it from a `LazyCompute`, a `Resource`, or `createGraph` is not supported, and the suspension surfaces there as an error.
    *
+   * @remarks
+   * As with {@link EagerCollection.map} and {@link Context.createLazyCollection}, `params` must be `readonly DepSafe[]` (JSON-serializable constant values or objects frozen with {@link deepFreeze}; reactive collections are not permitted).
+   *
    * @typeParam K - Type of keys / inputs.
-   * @typeParam V - Type of values / outputs.
+   * @typeParam V - Type of values / outputs (`Json | null`).
    * @typeParam Params - Types of additional parameters passed to the constructor.
    * @param fn - Constructor of `AsyncFunction` class to compute the value.
    * @param key - The requested key / input.
    * @param params - Additional parameters to the constructor.
    * @returns The value of the async function for `key`.
    */
-  asyncCall<K extends Json, V extends Json, Params extends DepSafe[]>(
+  asyncCall<
+    K extends Json,
+    V extends Json | null,
+    Params extends readonly DepSafe[],
+  >(
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params

@@ -304,6 +304,9 @@ class ParallelMapper(
     timeStack: TimeStack,
     preOrdered: Bool = false,
   ): Mapper<Key, File> {
+    if (this.serial.isSome() && context.isParallelSerialDemoted(childName)) {
+      return this.serialMapper()
+    };
     rawSelected = keys.filter(this.select);
     if (rawSelected.isEmpty()) return this.serialMapper();
     useWeights = this.weightRow.isSome() && !parent.isPurgedTransient();
@@ -379,7 +382,7 @@ class ParallelMapper(
         | ex ->
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw ex
         }
       };
@@ -460,6 +463,7 @@ class ParallelMapper(
         prepareSuspended.isEmpty() &&
         outcomes.any(o -> o.exception is Some(AsyncCallPending _))
       ) {
+        context.markParallelSerialDemoted(childName);
         return this.serialMapper()
       }
     };
@@ -482,6 +486,7 @@ class ParallelMapper(
         !retries = retries + 1;
         if (ex is AsyncCallPending _) {
           if (this.serial.isSome() && prepareSuspended.isEmpty()) {
+            context.markParallelSerialDemoted(childName);
             return this.serialMapper()
           };
           !suspendedKeys = suspendedKeys.set(key);
@@ -492,6 +497,7 @@ class ParallelMapper(
           this.serial.isSome() &&
           prepareSuspended.isEmpty()
         ) {
+          context.markParallelSerialDemoted(childName);
           return this.serialMapper()
         } else {
           this.recoverRow match {
@@ -537,7 +543,7 @@ class ParallelMapper(
             | failure ->
               context.!reads = savedReads;
               context.!newDirs = savedDirs;
-              context.leave(arrow);
+              context.leaveUnwind(arrow);
               throw failure
             };
             recoveredState match {

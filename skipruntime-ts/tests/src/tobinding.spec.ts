@@ -5,6 +5,7 @@ import {
   LoadStatus,
   ServiceDefinition,
   ServiceInstanceImpl,
+  SkipError,
   SkipNonUniqueValueError,
   SubscriptionID,
   ToBinding,
@@ -740,7 +741,9 @@ describe("ToBinding", () => {
 
   describe("Context.asyncCall handle cleanup", () => {
     it("releases temporary AsyncFunction handles on ok, pending, and throwing paths", async () => {
-      const seenHandles: Handle<HandlerInfo<AsyncFunction<Json, Json>>>[] = [];
+      const seenHandles: Handle<
+        HandlerInfo<AsyncFunction<Json, Json | null>>
+      >[] = [];
       let mode: "ok" | "pending" | "throw" = "ok";
       const { toBinding, converter } = makeBinding({
         SkipRuntime_NonEmptyIterator__next: () => null,
@@ -1083,6 +1086,245 @@ describe("ToBinding", () => {
       } finally {
         toBinding.deleteHandle(okHandle);
       }
+    });
+
+    it("rejects excessively deep or exponentially shared-DAG JSON in cloneJsonValue and validateAsyncFunctionParam", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_Context__asyncCall: () =>
+          converter.exportJSON({ status: "ok", value: 1 }),
+        SkipRuntime_Runtime__update: () =>
+          converter.exportJSON([]) as unknown as Pointer<Internal.CJSON>,
+      });
+
+      class DeepParamAsync implements AsyncFunction<number, number> {
+        constructor(public readonly param: unknown) {}
+
+        compute(): Promise<number> {
+          return Promise.resolve(1);
+        }
+      }
+
+      // 1. Deeply nested object (> 256 levels)
+      let deep: Record<string, unknown> = Object.freeze({ leaf: 1 });
+      for (let i = 0; i < 300; i++) {
+        deep = Object.freeze({ next: deep });
+      }
+
+      // 2. Shared binary DAG (depth 22 -> 2^22 > 4M expanded nodes)
+      let dag: unknown = 1;
+      for (let i = 0; i < 22; i++) {
+        dag = Object.freeze([dag, dag]);
+      }
+
+      // validateAsyncFunctionParam rejects both deep and DAG payloads
+      for (const [label, payload, pattern] of [
+        ["deep", deep, /maximum nesting depth/],
+        ["dag", dag, /maximum node budget/],
+      ] as const) {
+        const mapper: JSONMapper = {
+          mapEntry: (_key, _values, ctx: Context) => {
+            ctx.asyncCall(DeepParamAsync, 1, payload as never);
+            return [];
+          },
+        };
+        const h = toBinding.register({
+          name: `BoundParam_${label}`,
+          object: mapper,
+          params: [],
+        } as HandlerInfo<JSONMapper>);
+        try {
+          let caught: unknown = null;
+          try {
+            await toBinding.runAsync(() => {
+              toBinding.SkipRuntime_Mapper__mapEntry(
+                h,
+                converter.exportJSON(1),
+                1 as unknown as Pointer<Internal.NonEmptyIterator>,
+              );
+              return converter.exportJSON([]);
+            });
+          } catch (err: unknown) {
+            caught = err;
+          }
+          expect(caught).toBeA(SkipError);
+          expect((caught as Error).message).toMatchRegex(pattern);
+        } finally {
+          toBinding.deleteHandle(h);
+        }
+      }
+
+      // cloneJsonValue (via ServiceInstanceImpl.update) rejects both deep and DAG payloads
+      const def = new ServiceDefinition(
+        {
+          inputs: { in: new InputDefinition([]) },
+          resources: {},
+          createGraph: (inputs) => inputs,
+        },
+        new Map(),
+      );
+      const instance = new ServiceInstanceImpl(toBinding, null, def);
+
+      let deepUpdateErr: unknown = null;
+      try {
+        await instance.update("in", [["k", [deep as Json]]]);
+      } catch (err: unknown) {
+        deepUpdateErr = err;
+      }
+      expect(deepUpdateErr).toBeA(SkipError);
+      expect((deepUpdateErr as Error).message).toMatchRegex(
+        /maximum nesting depth/,
+      );
+
+      let dagUpdateErr: unknown = null;
+      try {
+        await instance.update("in", [["k", [dag as Json]]]);
+      } catch (err: unknown) {
+        dagUpdateErr = err;
+      }
+      expect(dagUpdateErr).toBeA(SkipError);
+      expect((dagUpdateErr as Error).message).toMatchRegex(
+        /maximum node budget/,
+      );
+
+      // cloneStrictJson (via Transaction.update) rejects both deep and DAG payloads
+      const tx = instance.startTransaction();
+      try {
+        let txDeepErr: unknown = null;
+        try {
+          await tx.update("in", [["k", [deep as Json]]]);
+        } catch (err: unknown) {
+          txDeepErr = err;
+        }
+        expect(txDeepErr).toBeA(SkipError);
+        expect((txDeepErr as Error).message).toMatchRegex(
+          /maximum nesting depth/,
+        );
+
+        let txDagErr: unknown = null;
+        try {
+          await tx.update("in", [["k", [dag as Json]]]);
+        } catch (err: unknown) {
+          txDagErr = err;
+        }
+        expect(txDagErr).toBeA(SkipError);
+        expect((txDagErr as Error).message).toMatchRegex(/maximum node budget/);
+      } finally {
+        await tx.abort();
+      }
+    });
+
+    it("caps runPendingCalls concurrency and stops dequeuing on fail-fast rejection", async () => {
+      const { toBinding } = makeBinding({});
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let completed = 0;
+      const fn: AsyncFunction<Json, Json | null> = {
+        async compute(input: Json) {
+          inFlight++;
+          if (inFlight > peakInFlight) peakInFlight = inFlight;
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+          inFlight--;
+          completed++;
+          return (input as number) * 2;
+        },
+      };
+
+      const total = 200;
+      const pending = Array.from({ length: total }, (_, i) => ({
+        callId: `c-${i}`,
+        function: 1,
+        input: i as Json,
+      }));
+      const state = {
+        results: new Map<string, { ok: Json | null }>(),
+        functions: new Map<number, AsyncFunction<Json, Json | null>>([[1, fn]]),
+      };
+
+      await toBinding.runPendingCalls(pending, state, null);
+      expect(completed).toEqual(total);
+      expect(peakInFlight).toBeGreaterThan(1);
+      expect(peakInFlight).toBeLessThanOrEqual(64);
+      expect(state.results.size).toEqual(total);
+      expect(state.results.get("c-199")).toEqual({ ok: 398 });
+
+      // Fail-fast rejection stops queued calls beyond the first batch from starting.
+      let startedAfterFail = 0;
+      const failingFn: AsyncFunction<Json, Json | null> = {
+        async compute(input: Json) {
+          startedAfterFail++;
+          const idx = input as number;
+          if (idx === 0) {
+            throw new Error("boom-0");
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+          return idx;
+        },
+      };
+      const state2 = {
+        results: new Map<string, { ok: Json | null }>(),
+        functions: new Map<number, AsyncFunction<Json, Json | null>>([
+          [1, failingFn],
+        ]),
+      };
+      let err: unknown = null;
+      try {
+        await toBinding.runPendingCalls(pending, state2, null);
+      } catch (e: unknown) {
+        err = e;
+      }
+      expect(err).toBeA(Error);
+      expect((err as Error).message).toEqual("boom-0");
+      expect(startedAfterFail).toBeLessThanOrEqual(64);
+    });
+
+    it("preserves reload generation across ServiceInstanceImpl.close() rollback and cleans up on irreversible close", async () => {
+      let shouldFailClose = true;
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_initService: () => converter.exportJSON([]),
+        SkipRuntime_Runtime__reload: () => converter.exportJSON([[], []]),
+        SkipRuntime_Runtime__closeResourceStreams: () =>
+          0 as unknown as Handle<Error>,
+        SkipRuntime_closeService: () => {
+          if (shouldFailClose) {
+            const errHdl = toBinding.register(new Error("close failed"));
+            return -(errHdl as unknown as number) as unknown as Handle<Error>;
+          }
+          return toBinding.register(Promise.resolve());
+        },
+      });
+
+      const svc = {
+        inputs: { in: new InputDefinition([]) },
+        resources: {},
+        createGraph: () => ({}),
+      };
+      const instance = await toBinding.initService(svc);
+      const activeId = toBinding.getActiveServiceId();
+      expect(activeId).not.toEqual(null);
+      const serviceId = activeId!;
+      expect(toBinding.getReloadGen(serviceId)).toEqual(0);
+
+      const changes: ChangeManager = {
+        needInputReload: () => false,
+        needExternalServiceReload: () => false,
+        needResourceReload: () => LoadStatus.Same,
+        needMapperReload: () => false,
+        needReducerReload: () => false,
+        needLazyComputeReload: () => false,
+      };
+      await instance.reload(svc, changes);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(1);
+
+      // Failing close() rolls back and must NOT clear #reloadGens.
+      await expect(instance.close()).toBeRejectedWith("close failed");
+      expect(toBinding.isServiceClosed(serviceId)).toEqual(false);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(1);
+
+      // Subsequent successful close() commits teardown and clears #reloadGens.
+      shouldFailClose = false;
+      await instance.close();
+      expect(toBinding.isServiceClosed(serviceId)).toEqual(true);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(0);
     });
   });
 });
