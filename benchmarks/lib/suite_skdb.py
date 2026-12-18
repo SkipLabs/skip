@@ -801,3 +801,55 @@ register(
         default_warmup=1,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# 8. skdb/wasm-bulk-ingest (issue #229)
+# ---------------------------------------------------------------------------
+
+
+def _make_skdb_wasm_bulk_ingest_bench() -> None:
+    def prepare(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+        if not tc.node:
+            raise SkipBenchmark("node not found")
+        return _ensure_skdb_wasm_built(cfg, tc)
+
+    def run_once(
+        entry: Path, cfg: RunConfig, tc: Toolchain
+    ) -> Dict[str, MetricResult]:
+        assert tc.node is not None
+        cmd = [
+            tc.node,
+            str(BENCH_ROOT / "skdb" / "bench_skdb_wasm.mjs"),
+            "bulkingest",
+            str(entry),
+        ]
+        if cfg.quick:
+            cmd.append("--quick")
+        out = subprocess.check_output(cmd, text=True)
+        return parse_json_metrics(out)
+
+    register(
+        BenchmarkDef(
+            id="skdb/wasm-bulk-ingest",
+            suite="skdb",
+            description="Wasm32 skdb: bulk load with recurring primary keys and a secondary UNIQUE column (load throughput & RSS growth as a Wasm32 linear-memory growth proxy)",
+            source_paths=[
+                "sql/src/SqlEval.sk",
+                "sql/src/SqlTables.sk",
+                "sql/src/SqlIndex.sk",
+                "sql/ts/src/skdb_skdb.ts",
+                "skiplang/prelude/src/skstore/*",
+            ],
+            prs=[229],
+            metrics_desc=["bulk_load_ms", "bulk_rows_per_sec", "rss_growth_mb"],
+            prepare_fn=prepare,
+            run_once_fn=run_once,
+            tags=["skdb", "wasm", "js"],
+            default_runs=3,
+            default_warmup=1,
+        )
+    )
+
+
+_make_skdb_wasm_bulk_ingest_bench()
