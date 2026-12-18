@@ -165,6 +165,15 @@ void execute_slot_work(ForkGroup* fg, int64_t slot_idx, int64_t init_start,
   };
 
   try {
+    // Pre-reserve chunk storage before invoking `sk_parallel_map_evaluate` so
+    // `slot.chunks.push_back` cannot throw `std::bad_alloc` after a worker has
+    // returned outcomes owning detached telemetry handles.
+    int64_t max_chunks =
+        fg->count > 0 ? (fg->count + fg->chunk_size - 1) / fg->chunk_size : 0;
+    if (max_chunks > kMaxBatchCount) max_chunks = kMaxBatchCount;
+    if (max_chunks > 0) {
+      slot.chunks.reserve(static_cast<size_t>(max_chunks));
+    }
     if (init_start < init_end &&
         !fg->has_error.load(std::memory_order_acquire)) {
       run_chunk(init_start, init_end);

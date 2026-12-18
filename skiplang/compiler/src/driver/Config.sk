@@ -513,6 +513,22 @@ value class WorkingDirectory{
   fun makeRelative(path: String): String {
     Path.relativeTo{path, base => this.abs_cwd}
   }
+
+  /* Like `makeRelative`, but resolves symlink-aliased roots (e.g. macOS
+   * `/tmp` vs `/private/tmp`) when lexical relativization climbs out with `..`. */
+  @allow_tracked_call
+  untracked fun makeRelativeResolved(path: String): String {
+    rel = this.makeRelative(path);
+    if (!rel.startsWith("..")) {
+      return rel
+    };
+    (FileSystem.realpath(this.abs_cwd), FileSystem.realpath(path)) match {
+    | (Some(realCwd), Some(realPath)) ->
+      realRel = Path.relativeTo{path => realPath, base => realCwd};
+      if (!realRel.startsWith("..")) realRel else rel
+    | _ -> rel
+    }
+  }
 }
 
 // Resolve `--mcpu` vs `SKC_MCPU`. An explicitly passed empty `--mcpu ""`

@@ -4371,7 +4371,11 @@ mutable class Context private {
   ): void {
     this.requireWritable();
     baseId = dirName.id.base();
-    this.!dirs = this.dirs.setMeta(baseId, DirMeta(label, description));
+    meta = DirMeta(label, description);
+    if (this.dirs.meta.maybeGet(baseId) == Some(meta)) {
+      return void
+    };
+    this.!dirs = this.dirs.setMeta(baseId, meta);
     if (Telemetry.isEnabled()) {
       Telemetry.emitDirMeta(
         baseId.hi.toInt(),
@@ -6727,17 +6731,14 @@ fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
 @may_alloc
 private native fun gContextCommitNoLock(Contexts, Contexts, UInt32): Contexts;
 
-private fun commitContextNoLock(
+private fun prepareCommitNoLock(
   contexts: Contexts,
   newContext: Context,
-  sync: UInt32,
   fork: ?String,
 ): ContextsWithActions {
   purged = newContext.mclone();
   purged.purge();
-  res = contexts.check(fork, purged.clone());
-  newContexts = gContextCommitNoLock(contexts, res.contexts, sync);
-  ContextsWithActions(newContexts, res.actions)
+  contexts.check(fork, purged.clone())
 }
 
 @debug
@@ -7598,7 +7599,7 @@ fun runLocked(
   pos = newObstack();
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  (start, new, compactThreshold) = try {
+  (start, checked, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
@@ -7619,13 +7620,19 @@ fun runLocked(
     | MSPersistent{compactThreshold => t} -> t
     | _ -> 0.0
     };
-    new = commitContextNoLock(
-      contexts,
-      committed,
-      if (sync) UInt32::truncate(1) else UInt32::truncate(0),
-      fork,
-    );
-    (start, new, threshold)
+    checked = prepareCommitNoLock(contexts, committed, fork);
+    (start, checked, threshold)
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
+  };
+  syncFlag = if (sync) UInt32::truncate(1) else UInt32::truncate(0);
+  newContexts = try {
+    gContextCommitNoLock(contexts, checked.contexts, syncFlag)
   } catch {
   | exn ->
     gGlobalUnlock();
@@ -7635,10 +7642,9 @@ fun runLocked(
     throw cexn
   };
   gGlobalUnlock();
-  newContexts = new.contexts;
   try {
     newContexts.get(fork).notifyAll(start);
-    new.actions.each(fn -> fn());
+    checked.actions.each(fn -> fn());
   } catch {
   | exn ->
     gUnsafeFree(newContexts);
@@ -7697,7 +7703,13 @@ fun runPipeline(
         if (step < steps.size()) {
           beforeStep(ctx, step);
           nextStep = if (steps[step](ctx)) step + 1 else step;
-          (nextStep, None())
+          if (nextStep == steps.size()) {
+            ctx.removeGlobal(progressKey);
+            onComplete(ctx);
+            (nextStep, Some(void))
+          } else {
+            (nextStep, None())
+          }
         } else {
           ctx.removeGlobal(progressKey);
           onComplete(ctx);
@@ -7719,7 +7731,13 @@ fun runPipeline(
           if (step < steps.size()) {
             beforeStep(context, step);
             nextStep = if (steps[step](context)) step + 1 else step;
-            Some((context.clone(), nextStep))
+            if (nextStep == steps.size()) {
+              context.removeGlobal(progressKey);
+              onComplete(context);
+              None()
+            } else {
+              Some((context.clone(), nextStep))
+            }
           } else {
             context.removeGlobal(progressKey);
             onComplete(context);
@@ -8080,38 +8098,42 @@ fun runWithResult<T>(
        rows would be empty and the stale calls would poison every later transaction.
        Abort instead and hand the calls out through the exception. */
     context.finishAsyncTransaction();
-    Success((current.getTick(), context.clone(), res))
+    checked = prepareCommitNoLock(contexts, context.clone(), fork);
+    Success((current.getTick(), checked, res))
   } catch {
   | exn -> Failure(exn)
   };
-  (startTick, newContext, res) = prepared match {
+  (startTick, checked, res) = prepared match {
   | Success(value) -> value
   | Failure(exn) ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
     return Failure(exn)
   };
-  committed = try {
-    Success(commitContextNoLock(contexts, newContext, sync, fork))
+  commitErr: ?.Exception = None();
+  newContextsOpt: ?Contexts = try {
+    Some(gContextCommitNoLock(contexts, checked.contexts, sync))
   } catch {
-  | exn -> Failure(exn)
+  | exn ->
+    !commitErr = Some(exn);
+    None()
   };
-  new = committed match {
-  | Success(v) -> v
-  | Failure(exn) ->
+  newContexts = newContextsOpt match {
+  | Some(nc) -> nc
+  | None() ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
-    return Failure(exn)
+    return Failure(commitErr.fromSome())
   };
   gGlobalUnlock();
   try {
     beforeNotify.each(fn -> fn(res));
-    committedCtx = new.contexts.get(fork);
+    committedCtx = newContexts.get(fork);
     committedCtx.notifyAll(startTick);
-    new.actions.each(fn -> fn());
+    checked.actions.each(fn -> fn());
     afterNotify.each(fn -> fn(committedCtx, res));
   } finally {
-    gUnsafeFree(new.contexts);
+    gUnsafeFree(newContexts);
   };
   Success(res)
 }
@@ -9012,6 +9034,9 @@ fun withObstack<T: frozen>(f: () ~> T): T {
     replaceExn(exn, cexn);
     throw cexn
   };
+  // Clear any caught exception retained in Wasm32 `exn` / `sk_gc_exn_root`
+  // (e.g. when `f` catches and returns `Failure(exn)`) before destroying `pos`.
+  clearExn();
   destroyObstackWithValue(pos, res)
 }
 
@@ -9030,6 +9055,7 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
       replaceExn(cexn, cexn2);
       throw cexn2
     };
+    clearExn();
     (nextRaw, keepGoing) = destroyObstackWithValue(pos, res);
     if (!keepGoing) {
       return destroyObstackWithValue(stateSaved, nextRaw)
@@ -9058,8 +9084,13 @@ fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
     replaceExn(exn, cexn);
     throw cexn
   };
-  gUnsafeFree(contexts);
-  destroyObstackWithValue(pos, res)
+  clearExn();
+  out = try {
+    destroyObstackWithValue(pos, res)
+  } finally {
+    gUnsafeFree(contexts)
+  };
+  out
 }
 
 // Run `f` on an ephemeral fork of `fork` outside the global lock, then merge

@@ -996,4 +996,96 @@ fun testStoreTransactionAndReadPostCommitOrderingAndDetach(): void {
   }
 }
 
+@test
+fun testTxContextReadsDoNotAccumulateTopLevelContextReads(): void {
+  store = SKStore.Store::openFun{
+    build => g ~> {
+      inp = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_in/"),
+        Array[(SKStore.SID("k1"), SKStore.StringFile("v1"))],
+      );
+      out = g.map(
+        inp,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_out/"),
+        (_r, w, k, vs) ~> {
+          vs.next().each(v -> w.set(k, SKStore.StringFile(`${v.value}!`)))
+        },
+      );
+      lazy = g.lazy(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/tx_reads_lazy/"),
+        (_r, _h, k) ~> Array[SKStore.StringFile(`lazy:${k.value}`)],
+      );
+      (inp, out, lazy)
+    },
+    durability => SKStore.InMemory(),
+  };
+  (readsBefore, readsAfter) = store.transaction((tx, h) ~> {
+    (inp, out, lazy) = h;
+    before = tx.unsafeContext().reads.size();
+    _ = tx.get(inp, SKStore.SID("k1"));
+    _ = tx.maybeGet(inp, SKStore.SID("k1"));
+    _ = tx.getArray(inp, SKStore.SID("k1"));
+    _ = tx.getIter(inp, SKStore.SID("k1")).collect(Array);
+    _ = tx.containsKey(inp, SKStore.SID("k1"));
+    _ = tx.size(inp);
+    _ = tx.isEmpty(inp);
+    _ = tx.maybeGet(out, SKStore.SID("k1"));
+    _ = tx.size(out);
+    _ = tx.maybeGet(lazy, SKStore.SID("a"));
+    (before, tx.unsafeContext().reads.size())
+  });
+  T.expectEq(readsAfter, readsBefore);
+  afterCommitReads = store.read((ctx, _) -> ctx.reads.size());
+  T.expectEq(afterCommitReads, readsBefore)
+}
+
+@test
+fun testTxContextLazyPeekArrayAndUpdateLazyPureEntryArray(): void {
+  store = SKStore.Store::openFun{
+    build => g ~>
+      g.lazy(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/tx_lazy_multi/"),
+        (_r, _h, k) ~>
+          if (k.value == "pair") {
+            Array[SKStore.IntFile(10), SKStore.IntFile(20)]
+          } else {
+            Array[]
+          }
+        ,
+      ),
+    durability => SKStore.InMemory(),
+  };
+  key = SKStore.SID("pair");
+  // Uncached key peeks empty without materializing.
+  beforePeek = store.transaction((tx, h) ~> tx.lazyPeekArray(h, key));
+  T.expectEq(beforePeek.size(), 0);
+  // Materialize key, then peek all elements.
+  _ = store.transaction((tx, h) ~> tx.getArray(h, key));
+  matPeek = store.transaction((tx, h) ~> tx.lazyPeekArray(h, key));
+  T.expectEq(matPeek.map(f -> f.value), Array[10, 20]);
+  T.expectEq(
+    store.transaction((tx, h) ~> tx.lazyMaybePeek(h, key).map(f -> f.value)),
+    Some(10),
+  );
+  // Update all elements in place.
+  updated = store.transaction((tx, h) ~>
+    tx.updateLazyPureEntryArray(
+      h,
+      key,
+      Array[SKStore.IntFile(30), SKStore.IntFile(40), SKStore.IntFile(50)],
+    )
+  );
+  T.expectTrue(updated);
+  afterPeek = store.transaction((tx, h) ~> tx.lazyPeekArray(h, key));
+  T.expectEq(afterPeek.map(f -> f.value), Array[30, 40, 50])
+}
+
 module end;

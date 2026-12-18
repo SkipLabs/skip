@@ -161,18 +161,12 @@ class RowParallelMapJob(
   telemetryDirLo: Int = 0,
 ) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
-    telemActive =
-      this.telemetryParentId != 0 ||
-      Telemetry.isEnabled() ||
-      Telemetry.logEnabled(Logger.Error());
-    if (telemActive) {
-      Telemetry.workerSetParent(
-        this.telemetryParentId,
-        this.telemetryTick,
-        this.telemetryDirHi,
-        this.telemetryDirLo,
-      )
-    };
+    Telemetry.workerSetParent(
+      this.telemetryParentId,
+      this.telemetryTick,
+      this.telemetryDirHi,
+      this.telemetryDirLo,
+    );
     taken = false;
     try {
       reader = ParallelReader::create(this.snapshot);
@@ -202,12 +196,8 @@ class RowParallelMapJob(
         reused,
         reader.getOneShotReadDirs(),
       );
-      handle = if (telemActive) {
-        !taken = true;
-        Telemetry.workerTake()
-      } else {
-        0
-      };
+      !taken = true;
+      handle = Telemetry.workerTake();
       ParallelOutcome(Some(rowResult), None(), handle)
     } catch {
     | exn ->
@@ -215,7 +205,7 @@ class RowParallelMapJob(
       // exceptions handled by `recoverRow` are normal control-flow retries,
       // while unrecovered exceptions propagate to `Context.updateWithBoundary`,
       // which emits a single `crash` event after merging worker logs.
-      handle = if (telemActive && !taken) Telemetry.workerTake() else 0;
+      handle = if (!taken) Telemetry.workerTake() else 0;
       ParallelOutcome(None(), Some(exn), handle)
     }
   }

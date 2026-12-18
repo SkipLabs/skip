@@ -3,6 +3,7 @@
 #ifdef SKIP64
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +28,15 @@ extern void SKIP_print_error_raw(char* s);
 
 #define SK_TELEM_LEVEL_OFF 4
 #define SK_TELEM_SPAN_STACK_MAX 64
+#define SK_TELEM_WORKER_STACK_MAX 16
+#ifdef SKIP64
+#define SK_TELEM_SPAN_DYN_MAX 4096U
+#endif
 
 #ifdef SKIP32
 #define SK_TELEM_WASM_CAP 65536
 #define SK_TELEM_WASM_STAGE_CAP 65536
 #define SK_TELEM_WASM_HANDLES_MAX 64
-#define SK_TELEM_WORKER_STACK_MAX 16
 static char g_wasm_buf[SK_TELEM_WASM_CAP];
 static char g_wasm_worker_buf[SK_TELEM_WASM_CAP];
 static char g_wasm_stage_buf[SK_TELEM_WASM_STAGE_CAP];
@@ -49,6 +53,7 @@ static sk_telem_wasm_handle_t g_wasm_handles[SK_TELEM_WASM_HANDLES_MAX];
 static uint64_t g_wasm_next_handle_id = 1;
 #else
 #define SK_TELEM_INIT_CAP 4096
+#define SK_TELEM_SHRINK_CAP (64U * 1024U)
 #define SK_TELEM_FLUSH_CAP (4U * 1024U * 1024U)
 #define SK_TELEM_BUFFER_MAX_CAP (64U * 1024U * 1024U)
 #endif
@@ -64,6 +69,7 @@ static uint64_t g_wasm_next_handle_id = 1;
    ((uint64_t)1 << 7) | ((uint64_t)2 << 32))
 
 static uint64_t g_telem_cfg = SK_TELEM_CFG_DEFAULT;
+static int64_t g_telem_dropped = 0;
 static uint64_t g_next_event_id = 1;
 
 typedef struct {
@@ -162,6 +168,10 @@ typedef struct {
   size_t span_depth;
   size_t span_base;
 #ifdef SKIP64
+  sk_telem_span_frame_t* span_dyn;
+  size_t span_dyn_cap;
+  sk_telem_worker_frame_t worker_inline[SK_TELEM_WORKER_STACK_MAX];
+  size_t worker_inline_depth;
   sk_telem_worker_frame_t* saved_frame;
   size_t skipped_worker_frames;
   int dtor_registered;
@@ -217,8 +227,26 @@ static void sk_telem_ensure_atfork(void) {
   (void)pthread_once(&g_telem_atfork_once, sk_telem_init_atfork);
 }
 
+static void sk_telem_write_sink_ex(int64_t sink, int64_t fd, const char* data,
+                                   size_t len, int trylock);
+
 static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
-                                size_t len);
+                                size_t len) {
+  sk_telem_write_sink_ex(sink, fd, data, len, 0);
+}
+
+static void sk_telem_atexit(void) {
+  sk_telem_tls_t* tls = &g_tls;
+  if (tls->buf == NULL || tls->len == 0 || tls->saved_frame != NULL ||
+      tls->worker_inline_depth > 0) {
+    return;
+  }
+  sk_telem_cfg_t cfg = sk_telem_load_cfg();
+  if (cfg.sink == SK_TELEM_SINK_STDERR || cfg.sink == SK_TELEM_SINK_FD) {
+    sk_telem_write_sink_ex(cfg.sink, cfg.fd, tls->buf, tls->len, 1);
+    tls->len = 0;
+  }
+}
 
 static void sk_telem_tls_dtor(void* arg) {
   sk_telem_tls_t* tls = (sk_telem_tls_t*)arg;
@@ -234,6 +262,11 @@ static void sk_telem_tls_dtor(void* arg) {
     tls->len = 0;
     tls->cap = 0;
   }
+  if (tls->span_dyn != NULL) {
+    free(tls->span_dyn);
+    tls->span_dyn = NULL;
+    tls->span_dyn_cap = 0;
+  }
   while (tls->saved_frame != NULL) {
     sk_telem_worker_frame_t* f = tls->saved_frame;
     tls->saved_frame = f->prev;
@@ -242,6 +275,14 @@ static void sk_telem_tls_dtor(void* arg) {
     }
     free(f);
   }
+  while (tls->worker_inline_depth > 0) {
+    sk_telem_worker_frame_t* f =
+        &tls->worker_inline[--tls->worker_inline_depth];
+    if (f->buf != NULL) {
+      free(f->buf);
+      f->buf = NULL;
+    }
+  }
   tls->dtor_registered = 0;
 }
 
@@ -249,6 +290,7 @@ static void sk_telem_init_key(void) {
   if (pthread_key_create(&g_telem_tls_key, sk_telem_tls_dtor) == 0) {
     g_telem_key_ready = 1;
   }
+  (void)atexit(sk_telem_atexit);
 }
 
 static void sk_telem_register_dtor(sk_telem_tls_t* tls) {
@@ -334,32 +376,77 @@ static uint64_t sk_telem_now_ns(void) {
 #endif
 }
 
-static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
-                                size_t len) {
+static inline void sk_telem_record_drop(sk_telem_tls_t* tls) {
+  if (tls != NULL) {
+    tls->dropped++;
+  }
+#ifdef SKIP64
+  __atomic_fetch_add(&g_telem_dropped, 1, __ATOMIC_RELAXED);
+#else
+  g_telem_dropped++;
+#endif
+}
+
+#ifdef SKIP64
+static void sk_telem_write_sink_ex(int64_t sink, int64_t fd, const char* data,
+                                   size_t len, int trylock) {
   if (len == 0) return;
   if (sink == SK_TELEM_SINK_NULL || sink == SK_TELEM_SINK_BUFFER) {
     return;
   }
-#ifdef SKIP64
   int target_fd = 2;
   if (sink == SK_TELEM_SINK_FD) {
-    if (fd < 0 || fd > (int64_t)INT_MAX) return;
+    if (fd < 0 || fd > (int64_t)INT_MAX) {
+      sk_telem_record_drop(&g_tls);
+      return;
+    }
     target_fd = (int)fd;
   }
   sk_telem_ensure_atfork();
-  pthread_mutex_lock(&g_telem_write_mu);
+  if (trylock) {
+    if (pthread_mutex_trylock(&g_telem_write_mu) != 0) {
+      sk_telem_record_drop(&g_tls);
+      return;
+    }
+  } else {
+    pthread_mutex_lock(&g_telem_write_mu);
+  }
   size_t off = 0;
+  int eagain_retries = 0;
   while (off < len) {
     ssize_t w = write(target_fd, data + off, len - off);
     if (w < 0) {
       if (errno == EINTR) continue;
+      if ((errno == EAGAIN || errno == EWOULDBLOCK) && !trylock &&
+          eagain_retries < 3) {
+        eagain_retries++;
+        struct pollfd pfd;
+        pfd.fd = target_fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 5);
+        if (pr > 0 && (pfd.revents & POLLOUT) != 0 &&
+            (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
+          continue;
+        }
+      }
       break;
     }
     if (w == 0) break;
     off += (size_t)w;
   }
   pthread_mutex_unlock(&g_telem_write_mu);
+  if (off < len) {
+    sk_telem_record_drop(&g_tls);
+  }
+}
 #else
+static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
+                                size_t len) {
+  if (len == 0) return;
+  if (sink == SK_TELEM_SINK_NULL || sink == SK_TELEM_SINK_BUFFER) {
+    return;
+  }
   (void)fd;
   if (sink == SK_TELEM_SINK_STDERR || sink == SK_TELEM_SINK_FD) {
     // Pin during allocation so a moving minor GC cannot relocate C-held
@@ -367,8 +454,8 @@ static void sk_telem_write_sink(int64_t sink, int64_t fd, const char* data,
     char* s = sk_string_create_pinned(data, (uint32_t)len);
     SKIP_print_error_raw(s);
   }
-#endif
 }
+#endif
 
 static void sk_telem_shift_prefix(sk_telem_tls_t* tls, size_t mark) {
   size_t partial = tls->len - mark;
@@ -439,7 +526,8 @@ static int sk_telem_ev_ensure(sk_telem_ev_t* ev, size_t extra) {
   // SK_TELEM_FLUSH_CAP on a streaming sink, and only when not inside a
   // detached worker frame whose events must be merged in deterministic order.
   if ((ev->sink == SK_TELEM_SINK_STDERR || ev->sink == SK_TELEM_SINK_FD) &&
-      tls->saved_frame == NULL && ev->mark > 0 && needed > SK_TELEM_FLUSH_CAP) {
+      tls->saved_frame == NULL && tls->worker_inline_depth == 0 &&
+      ev->mark > 0 && needed > SK_TELEM_FLUSH_CAP) {
     sk_telem_write_sink(ev->sink, ev->fd, tls->buf, ev->mark);
     sk_telem_shift_prefix(tls, ev->mark);
     ev->mark = 0;
@@ -475,7 +563,7 @@ static int sk_telem_ev_ensure(sk_telem_ev_t* ev, size_t extra) {
 static int sk_telem_ev_commit(sk_telem_ev_t* ev) {
   if (ev->failed) {
     ev->tls->len = ev->mark;
-    ev->tls->dropped++;
+    sk_telem_record_drop(ev->tls);
     return 0;
   }
   return 1;
@@ -540,6 +628,43 @@ static void sk_telem_append_hex128(sk_telem_ev_t* ev, uint64_t hi,
   sk_telem_append_bytes(ev, out, 32);
 }
 
+static size_t sk_telem_utf8_seq_len(const char* s, size_t n, size_t i) {
+  unsigned char b0 = (unsigned char)s[i];
+  if (b0 >= 0xC2 && b0 <= 0xDF) {
+    if (i + 1 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      if ((b1 & 0xC0) == 0x80) return 2;
+    }
+    return 0;
+  }
+  if (b0 >= 0xE0 && b0 <= 0xEF) {
+    if (i + 2 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      unsigned char b2 = (unsigned char)s[i + 2];
+      if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+        if (b0 == 0xE0 && b1 < 0xA0) return 0;   // overlong
+        if (b0 == 0xED && b1 >= 0xA0) return 0;  // UTF-16 surrogate
+        return 3;
+      }
+    }
+    return 0;
+  }
+  if (b0 >= 0xF0 && b0 <= 0xF4) {
+    if (i + 3 < n) {
+      unsigned char b1 = (unsigned char)s[i + 1];
+      unsigned char b2 = (unsigned char)s[i + 2];
+      unsigned char b3 = (unsigned char)s[i + 3];
+      if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+        if (b0 == 0xF0 && b1 < 0x90) return 0;   // overlong
+        if (b0 == 0xF4 && b1 >= 0x90) return 0;  // > U+10FFFF
+        return 4;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
 static void sk_telem_append_json_str(sk_telem_ev_t* ev, const char* s,
                                      size_t n) {
   static const char hex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
@@ -564,6 +689,14 @@ static void sk_telem_append_json_str(sk_telem_ev_t* ev, const char* s,
     } else if (c < 0x20) {
       char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xFU]};
       sk_telem_append_bytes(ev, esc, 6);
+    } else if (c >= 0x80) {
+      size_t seq_len = sk_telem_utf8_seq_len(s, n, i);
+      if (seq_len > 0) {
+        sk_telem_append_bytes(ev, s + i, seq_len);
+        i += seq_len - 1;
+      } else {
+        sk_telem_append_bytes(ev, "\\ufffd", 6);
+      }
     } else {
       char ch = (char)c;
       sk_telem_append_bytes(ev, &ch, 1);
@@ -599,6 +732,58 @@ int64_t SKIP_telemetry_active_id(void) {
   return (int64_t)g_tls.active_id;
 }
 
+int64_t SKIP_telemetry_dropped_count(void) {
+#ifdef SKIP64
+  return __atomic_load_n(&g_telem_dropped, __ATOMIC_ACQUIRE);
+#else
+  return g_telem_dropped;
+#endif
+}
+
+static sk_telem_span_frame_t* sk_telem_span_at(sk_telem_tls_t* tls,
+                                               size_t idx) {
+  if (idx < SK_TELEM_SPAN_STACK_MAX) {
+    return &tls->span_stack[idx];
+  }
+#ifdef SKIP64
+  size_t dyn_idx = idx - SK_TELEM_SPAN_STACK_MAX;
+  if (dyn_idx < tls->span_dyn_cap && tls->span_dyn != NULL) {
+    return &tls->span_dyn[dyn_idx];
+  }
+#endif
+  return NULL;
+}
+
+static sk_telem_span_frame_t* sk_telem_span_push(sk_telem_tls_t* tls) {
+  if (tls->span_depth < SK_TELEM_SPAN_STACK_MAX) {
+    return &tls->span_stack[tls->span_depth++];
+  }
+#ifdef SKIP64
+  size_t dyn_idx = tls->span_depth - SK_TELEM_SPAN_STACK_MAX;
+  if (dyn_idx >= SK_TELEM_SPAN_DYN_MAX) {
+    return NULL;
+  }
+  if (dyn_idx >= tls->span_dyn_cap) {
+    size_t new_cap = tls->span_dyn_cap == 0 ? 64U : tls->span_dyn_cap * 2U;
+    if (new_cap > SK_TELEM_SPAN_DYN_MAX) {
+      new_cap = SK_TELEM_SPAN_DYN_MAX;
+    }
+    sk_telem_span_frame_t* nb = (sk_telem_span_frame_t*)realloc(
+        tls->span_dyn, new_cap * sizeof(sk_telem_span_frame_t));
+    if (nb == NULL) {
+      return NULL;
+    }
+    tls->span_dyn = nb;
+    tls->span_dyn_cap = new_cap;
+    sk_telem_register_dtor(tls);
+  }
+  tls->span_depth++;
+  return &tls->span_dyn[dyn_idx];
+#else
+  return NULL;
+#endif
+}
+
 int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
                              char* kind) {
   sk_telem_cfg_t cfg = sk_telem_load_cfg();
@@ -607,8 +792,8 @@ int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
   uint64_t id = sk_telem_next_id();
   uint64_t pid = parent_id > 0 ? (uint64_t)parent_id : tls->active_id;
 
-  if (tls->span_depth < SK_TELEM_SPAN_STACK_MAX) {
-    sk_telem_span_frame_t* sf = &tls->span_stack[tls->span_depth++];
+  sk_telem_span_frame_t* sf = sk_telem_span_push(tls);
+  if (sf != NULL) {
     sf->id = id;
     sf->prev_id = tls->active_id;
     sf->prev_tick = tls->active_tick;
@@ -679,13 +864,13 @@ void SKIP_telemetry_end(int64_t id, int64_t prev_id, int64_t prev_dir_hi,
   // parent frame.
   int restored = 0;
   for (size_t i = tls->span_depth; i > tls->span_base; i--) {
-    if (tls->span_stack[i - 1].id == (uint64_t)id) {
-      sk_telem_span_frame_t sf = tls->span_stack[i - 1];
+    sk_telem_span_frame_t* sf = sk_telem_span_at(tls, i - 1);
+    if (sf != NULL && sf->id == (uint64_t)id) {
       tls->span_depth = i - 1;
-      tls->active_id = sf.prev_id;
-      tls->active_dir_hi = sf.prev_dir_hi;
-      tls->active_dir_lo = sf.prev_dir_lo;
-      tls->active_tick = sf.prev_tick;
+      tls->active_id = sf->prev_id;
+      tls->active_dir_hi = sf->prev_dir_hi;
+      tls->active_dir_lo = sf->prev_dir_lo;
+      tls->active_tick = sf->prev_tick;
       restored = 1;
       break;
     }
@@ -793,31 +978,51 @@ void SKIP_telemetry_snapshot_lag(int64_t tick, int64_t min_active_tick) {
   (void)sk_telem_ev_commit(&ev);
 }
 
+static void sk_telem_maybe_shrink(sk_telem_tls_t* tls) {
+#ifdef SKIP64
+  if (tls->len == 0 && tls->buf != NULL && tls->cap > SK_TELEM_SHRINK_CAP) {
+    char* nb = (char*)realloc(tls->buf, SK_TELEM_INIT_CAP);
+    if (nb != NULL) {
+      tls->buf = nb;
+      tls->cap = SK_TELEM_INIT_CAP;
+    }
+  }
+#else
+  (void)tls;
+#endif
+}
+
 void SKIP_telemetry_flush(void) {
   sk_telem_tls_t* tls = &g_tls;
 #ifdef SKIP64
-  if (tls->saved_frame != NULL) return;
+  if (tls->saved_frame != NULL || tls->worker_inline_depth > 0) return;
 #else
   if (tls->worker_depth > 0 || tls->worker_overflow > 0) return;
 #endif
-  if (tls->len == 0) return;
+  if (tls->len == 0) {
+    sk_telem_maybe_shrink(tls);
+    return;
+  }
   sk_telem_cfg_t cfg = sk_telem_load_cfg();
   if (cfg.sink == SK_TELEM_SINK_BUFFER) {
     return;
   }
   sk_telem_write_sink(cfg.sink, cfg.fd, tls->buf, tls->len);
   tls->len = 0;
+  sk_telem_maybe_shrink(tls);
 }
 
 char* SKIP_telemetry_drain(void) {
   sk_telem_tls_t* tls = &g_tls;
   if (tls->len == 0 || tls->buf == NULL) {
+    sk_telem_maybe_shrink(tls);
     return sk_string_create("", 0);
   }
   uint32_t n =
       tls->len > (size_t)0x7fffffffU ? 0x7fffffffU : (uint32_t)tls->len;
   char* res = sk_string_create(tls->buf, n);
   tls->len = 0;
+  sk_telem_maybe_shrink(tls);
   return res;
 }
 
@@ -825,13 +1030,21 @@ char* SKIP_telemetry_drain(void) {
 void SKIP_telemetry_worker_set_parent(int64_t parent_id, int64_t tick,
                                       int64_t dir_hi, int64_t dir_lo) {
   sk_telem_tls_t* tls = &g_tls;
-  sk_telem_worker_frame_t* f =
-      (sk_telem_worker_frame_t*)malloc(sizeof(sk_telem_worker_frame_t));
-  if (f == NULL) {
-    // Under OOM, keep the enclosing buffer untouched and skip detachment on
-    // take.
-    tls->skipped_worker_frames++;
-    return;
+  sk_telem_worker_frame_t* f = NULL;
+  if (tls->saved_frame == NULL &&
+      tls->worker_inline_depth < SK_TELEM_WORKER_STACK_MAX) {
+    f = &tls->worker_inline[tls->worker_inline_depth++];
+    f->prev = NULL;
+  } else {
+    f = (sk_telem_worker_frame_t*)malloc(sizeof(sk_telem_worker_frame_t));
+    if (f == NULL) {
+      // Under OOM, keep the enclosing buffer untouched and skip detachment on
+      // take.
+      tls->skipped_worker_frames++;
+      return;
+    }
+    f->prev = tls->saved_frame;
+    tls->saved_frame = f;
   }
   f->active_id = tls->active_id;
   f->active_tick = tls->active_tick;
@@ -843,10 +1056,10 @@ void SKIP_telemetry_worker_set_parent(int64_t parent_id, int64_t tick,
   f->len = tls->len;
   f->cap = tls->cap;
   f->skipped = tls->skipped_worker_frames;
-  f->prev = tls->saved_frame;
-  tls->saved_frame = f;
   tls->skipped_worker_frames = 0;
-  sk_telem_register_dtor(tls);
+  if (f->buf != NULL || tls->saved_frame != NULL) {
+    sk_telem_register_dtor(tls);
+  }
 
   tls->buf = NULL;
   tls->len = 0;
@@ -865,7 +1078,7 @@ int64_t SKIP_telemetry_worker_take(void) {
     return 0;
   }
   // Never detach/steal the enclosing thread's buffer on an unmatched call.
-  if (tls->saved_frame == NULL) {
+  if (tls->saved_frame == NULL && tls->worker_inline_depth == 0) {
     return 0;
   }
 
@@ -877,7 +1090,7 @@ int64_t SKIP_telemetry_worker_take(void) {
       tls->len = 0;
       tls->cap = 0;
     } else {
-      tls->dropped++;
+      sk_telem_record_drop(tls);
       free(tls->buf);
       tls->buf = NULL;
       tls->len = 0;
@@ -890,19 +1103,35 @@ int64_t SKIP_telemetry_worker_take(void) {
     tls->cap = 0;
   }
 
-  sk_telem_worker_frame_t* f = tls->saved_frame;
-  tls->saved_frame = f->prev;
-  tls->active_id = f->active_id;
-  tls->active_tick = f->active_tick;
-  tls->active_dir_hi = f->active_dir_hi;
-  tls->active_dir_lo = f->active_dir_lo;
-  tls->span_depth = f->span_depth;
-  tls->span_base = f->span_base;
-  tls->buf = f->buf;
-  tls->len = f->len;
-  tls->cap = f->cap;
-  tls->skipped_worker_frames = f->skipped;
-  free(f);
+  if (tls->saved_frame != NULL) {
+    sk_telem_worker_frame_t* f = tls->saved_frame;
+    tls->saved_frame = f->prev;
+    tls->active_id = f->active_id;
+    tls->active_tick = f->active_tick;
+    tls->active_dir_hi = f->active_dir_hi;
+    tls->active_dir_lo = f->active_dir_lo;
+    tls->span_depth = f->span_depth;
+    tls->span_base = f->span_base;
+    tls->buf = f->buf;
+    tls->len = f->len;
+    tls->cap = f->cap;
+    tls->skipped_worker_frames = f->skipped;
+    free(f);
+  } else if (tls->worker_inline_depth > 0) {
+    sk_telem_worker_frame_t* f =
+        &tls->worker_inline[--tls->worker_inline_depth];
+    tls->active_id = f->active_id;
+    tls->active_tick = f->active_tick;
+    tls->active_dir_hi = f->active_dir_hi;
+    tls->active_dir_lo = f->active_dir_lo;
+    tls->span_depth = f->span_depth;
+    tls->span_base = f->span_base;
+    tls->buf = f->buf;
+    tls->len = f->len;
+    tls->cap = f->cap;
+    tls->skipped_worker_frames = f->skipped;
+    f->buf = NULL;
+  }
   return handle;
 }
 
@@ -984,9 +1213,9 @@ int64_t SKIP_telemetry_worker_take(void) {
           break;
         }
       }
-      if (handle == 0) tls->dropped++;
+      if (handle == 0) sk_telem_record_drop(tls);
     } else {
-      tls->dropped++;
+      sk_telem_record_drop(tls);
     }
   }
   sk_telem_worker_frame_t f = tls->worker_stack[--tls->worker_depth];

@@ -1574,4 +1574,252 @@ module end;
   }
 }
 
+@test
+fun test_declarative_sklib_symlinked_cwd_relativizes_sources(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_symlink_cwd_${Time.time_ns()}`;
+  real_pkg = Path.join(tmp, "real/pkg");
+  link_pkg = Path.join(tmp, "link_pkg");
+
+  write_file(
+    Path.join(real_pkg, "Skargo.toml"),
+    `[package]
+name = "symlib"
+version = "0.1.0"
+
+[lib]
+`,
+  );
+  write_file(
+    Path.join(real_pkg, "src/lib.sk"),
+    "module SymLib;\nfun answer(): Int { 42 }\nmodule end;\n",
+  );
+
+  try {
+    p_ln = System.subprocess(
+      Array["ln", "-s", real_pkg, link_pkg],
+    ).fromSuccess();
+    T.expectTrue(p_ln.success(), p_ln.stderr);
+
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(link_pkg),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `skargo build --lib from symlinked cwd failed:\n${p_build.stdout}\n${
+        p_build.stderr
+      }`,
+    );
+
+    sklibs = FileSystem.readFilesRecursive(Path.join(real_pkg, "target"), f ->
+      f.endsWith("libsymlib.sklib")
+    );
+    T.expectEq(sklibs.size(), 1);
+    p_meta = System.popen{
+      args => Array["llvm-ar", "p", sklibs[0], "lib.skmeta"],
+    }.fromSuccess();
+    T.expectTrue(p_meta.success(), p_meta.stderr);
+    T.expectTrue(
+      p_meta.stdout.contains("src/lib.sk"),
+      `expected relative src/lib.sk in sklib metadata:\n${p_meta.stdout}`,
+    );
+    T.expectFalse(
+      p_meta.stdout.contains("../"),
+      `expected no '../' traversal in sklib metadata:\n${p_meta.stdout}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_declarative_multi_root_merges_compile_commands_json(): void {
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) return void;
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_merge_cc_${Time.time_ns()}`;
+  pkg_dir = Path.join(tmp, "pkg");
+
+  write_file(
+    Path.join(pkg_dir, "Skargo.toml"),
+    `[package]
+name = "multirootcc"
+version = "0.1.0"
+
+[lib]
+
+[[bin]]
+name = "app1"
+main = "App1.main"
+
+[build]
+[[build.c]]
+name = "native_helper"
+target = "native"
+sources = ["native/helper.c"]
+`,
+  );
+  write_file(
+    Path.join(pkg_dir, "native/helper.c"),
+    "#include <stdint.h>\nint64_t helper_val(void) { return 7; }\n",
+  );
+  write_file(
+    Path.join(pkg_dir, "src/lib.sk"),
+    `module App1;
+@cpp_extern("helper_val")
+@no_alloc
+native fun helperVal(): Int;
+fun main(): void { print_string(helperVal().toString()) }
+module end;
+`,
+  );
+
+  try {
+    // Build both --lib and --bin in one invocation (2 roots with distinct
+    // `.declbuild` output paths for helper.c). Both entries must be merged into
+    // `compile_commands.json` rather than overwritten by the last root.
+    p_build = System.popen{
+      args => Array[skargo, "build", "--lib", "--bin", "app1"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p_build.success(),
+      `multi-root build failed:\n${p_build.stdout}\n${p_build.stderr}`,
+    );
+
+    cc_path = Path.join(pkg_dir, "target/host/dev/compile_commands.json");
+    T.expectTrue(
+      FileSystem.exists(cc_path),
+      `expected merged compile_commands.json at ${cc_path}`,
+    );
+    cc_txt = FileSystem.readTextFile(cc_path);
+    T.expectTrue(
+      cc_txt.contains("libmultirootcc-") && cc_txt.contains(".sklib.declbuild"),
+      `expected lib root entry in merged compile_commands.json:\n${cc_txt}`,
+    );
+    T.expectTrue(
+      cc_txt.contains("app1-") || cc_txt.contains("__merged-"),
+      `expected bin root entry in merged compile_commands.json:\n${cc_txt}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+@test
+fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(): void {
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skc_sklib_static_dup_${Time.time_ns()}`;
+  dir_a = Path.join(tmp, "a");
+  dir_b = Path.join(tmp, "b");
+  out_sklib = Path.join(tmp, "libdup.sklib");
+
+  write_file(Path.join(dir_a, "x.c"), "int fn_a(void) { return 1; }\n");
+  write_file(Path.join(dir_b, "x.c"), "int fn_b(void) { return 2; }\n");
+  write_file(Path.join(dir_b, "y.c"), "int fn_c(void) { return 3; }\n");
+  write_file(
+    Path.join(tmp, "lib.sk"),
+    "module DupLib;\nfun id(x: Int): Int { x }\nmodule end;\n",
+  );
+
+  try {
+    cc = Environ.varOpt("CC").default("clang");
+    obj_a = Path.join(dir_a, "x.o");
+    obj_b1 = Path.join(dir_b, "x.o");
+    obj_b2 = Path.join(dir_b, "y.obj");
+    lib_a = Path.join(dir_a, "libcommon.a");
+    lib_b = Path.join(dir_b, "libcommon.a");
+
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_a, "x.c"), "-o", obj_a])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_b, "x.c"), "-o", obj_b1])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array[cc, "-c", Path.join(dir_b, "y.c"), "-o", obj_b2])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array["llvm-ar", "rcs", lib_a, obj_a])
+        .fromSuccess()
+        .success(),
+    );
+    T.expectTrue(
+      System.subprocess(Array["llvm-ar", "rcs", lib_b, obj_b1, obj_b2])
+        .fromSuccess()
+        .success(),
+    );
+
+    p_skc = System.popen{
+      args => Array[
+        "skc",
+        "--sklib-name=duplib",
+        "-o",
+        out_sklib,
+        lib_a,
+        lib_b,
+        Path.join(tmp, "lib.sk"),
+      ],
+      env => Map["SKARGO_BIN" => "skc"],
+    }.fromSuccess();
+    T.expectTrue(
+      p_skc.success(),
+      `skc --sklib-name failed:\n${p_skc.stdout}\n${p_skc.stderr}`,
+    );
+
+    p_list = System.popen{
+      args => Array["llvm-ar", "t", out_sklib],
+    }.fromSuccess();
+    T.expectTrue(p_list.success(), p_list.stderr);
+    members = p_list.stdout
+      .split("\n")
+      .map(s -> s.trim())
+      .filter(s -> !s.isEmpty())
+      .collect(Array);
+    x_members = members.filter(m -> m.endsWith("@x.o"));
+    y_members = members.filter(m -> m.endsWith("@y.obj"));
+    T.expectEq(
+      x_members.size(),
+      2,
+      `expected 2 distinct x.o members from both libcommon.a archives: ${
+        p_list.stdout
+      }`,
+    );
+    T.expectTrue(
+      x_members[0] != x_members[1],
+      `expected disambiguated x.o member names: ${p_list.stdout}`,
+    );
+    T.expectEq(
+      y_members.size(),
+      1,
+      `expected y.obj member to be preserved: ${p_list.stdout}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
 module end;

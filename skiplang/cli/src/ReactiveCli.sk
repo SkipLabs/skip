@@ -98,17 +98,23 @@ class ReactiveCli private () {
         throw InvalidArgumentError("--state-db (empty path)")
       }
     });
+    slotOpt = args.maybeGetString("slot", false);
+    slotOpt.each(rawSlot -> {
+      if (rawSlot.trim().isEmpty()) {
+        throw InvalidArgumentError("--slot (empty slot name)")
+      }
+    });
     oneShot = args.maybeGetBool("one-shot", false).default(false);
     if (oneShot) {
       return (SKStore.InMemory(), None())
     };
     stateDbOpt match {
-    | None() -> (SKStore.InMemory(), None())
-    | Some(path) ->
-      slot = args.maybeGetString("slot", false).flatMap(s ->
-        if (s.isEmpty()) None() else Some(s)
-      );
-      (SKStore.Persistent(path, None(), capOpt), slot)
+    | None() ->
+      if (slotOpt.isSome()) {
+        throw InvalidArgumentError("--slot requires --state-db")
+      };
+      (SKStore.InMemory(), None())
+    | Some(path) -> (SKStore.Persistent(path, None(), capOpt), slotOpt)
     }
   }
 
@@ -131,18 +137,24 @@ class ReactiveCli private () {
     config: ReactiveCliConfig = ReactiveCliConfig{},
   ): mutable ReactiveCliSession<AppHandles> {
     (durability, slot) = static::durabilityFromArgs(args);
+    scope = config.scopeName;
     store = SKStore.Store::openFun{
       build => g ~> {
-        env = EnvHandle::create(g);
-        flags = FlagsHandle::create(g);
-        fs = FsHandle::create(g);
+        env = EnvHandle::create(g, scope.sub("env"));
+        flags = FlagsHandle::create(
+          g,
+          scope.sub("flags"),
+          scope.sub("extra"),
+          scope.sub("meta"),
+        );
+        fs = FsHandle::create(g, scope.sub("fs"));
         app = build(g, env, flags, fs);
         ReactiveCliHandles(env, flags, fs, app)
       },
       durability,
       profile => config.profile,
       sync => config.sync,
-      scopeName => config.scopeName,
+      scopeName => scope,
       named => slot,
     };
     mutable ReactiveCliSession(store, config)

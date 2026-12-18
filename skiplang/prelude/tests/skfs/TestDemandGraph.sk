@@ -1051,4 +1051,93 @@ fun testDemandGraphReviewEdgeCases(): void {
   T.expectEq(dg.materializedCount(ctx), 0)
 }
 
+@test
+fun testDemandKeyCanonicalIdDeepDiamondDag(): void {
+  // Depth-40 diamond DAG has 2^40 paths; memoized structural XXH3 hashing
+  // must compute a compact, deterministic canonicalId without exponential blowup.
+  k1 = SKStore.DemandKey("leaf", "seed");
+  k2 = SKStore.DemandKey("leaf", "seed");
+  for (i in Range(0, 40)) {
+    p = i.toString();
+    !k1 = SKStore.DemandKey("join", p, Array[k1, k1]);
+    !k2 = SKStore.DemandKey("join", p, Array[k2, k2])
+  };
+  id1 = k1.canonicalId();
+  id2 = k2.canonicalId();
+  T.expectEq(id1, id2);
+  T.expectTrue(id1.length() < 64, `canonicalId should stay compact: ${id1}`);
+
+  // Distinct field boundaries and upstream order must produce distinct IDs.
+  a = SKStore.DemandKey("a", "bc");
+  b = SKStore.DemandKey("ab", "c");
+  T.expectTrue(a.canonicalId() != b.canonicalId());
+  xy = SKStore.DemandKey("pair", "", Array[a, b]);
+  yx = SKStore.DemandKey("pair", "", Array[b, a]);
+  T.expectTrue(xy.canonicalId() != yx.canonicalId())
+}
+
+@test
+fun testDemandGraphAnonymousWarmReacquireReclaimsGarbageSlot(): void {
+  ctx = SKStore.Context::mcreate{};
+  dg = SKStore.DemandGraph::create(
+    ctx,
+    SKStore.DirName::create("/dg-anon-warm/dg/"),
+    SKStore.DemandGCConfig{ttlMillis => 10000, maxGarbageSize => Some(1)},
+  );
+  matCount = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dg-anon-warm/counts/"),
+  );
+  mkRecipe = (name: String) -> {
+    k = SKStore.DemandKey("anon", name);
+    SKStore.DemandRecipe(k, Array[], (c, _) ~> {
+      prev = matCount
+        .unsafeMaybeGet(c, SKStore.SID(name))
+        .map(f -> f.value)
+        .default(0);
+      matCount.writeArray(
+        c,
+        SKStore.SID(name),
+        Array[SKStore.IntFile(prev + 1)],
+      );
+      out = SKStore.DirName::create(`/dg-anon-warm/mat/${name}/`);
+      _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+      out
+    })
+  };
+  rA = mkRecipe("A");
+  rB = mkRecipe("B");
+
+  // Acquire anonymous lease on A, then release it into the warm queue.
+  l1 = dg.acquire(ctx, rA);
+  ctx.update();
+  T.expectTrue(dg.release(ctx, l1, 100));
+  T.expectEq(dg.garbageSize(ctx), 1);
+  T.expectEq(dg.refCount(ctx, rA.key), 1);
+
+  // Re-acquiring A anonymously must reclaim the warm garbage slot instead of
+  // leaving a zombie warm entry consuming `maxGarbageSize`.
+  l2 = dg.acquire(ctx, rA);
+  ctx.update();
+  T.expectEq(dg.garbageSize(ctx), 0);
+  T.expectEq(dg.activeLeaseCount(ctx), 1);
+  T.expectEq(dg.refCount(ctx, rA.key), 1);
+  T.expectEq(matCount.unsafeGet(ctx, SKStore.SID("A")).value, 1);
+  T.expectTrue(l1.gen != l2.gen);
+  // Stale handle l1 cannot release the reclaimed lease l2.
+  T.expectFalse(dg.release(ctx, l1, 150));
+  T.expectEq(dg.garbageSize(ctx), 0);
+
+  // Because A's warm slot was reclaimed, releasing B fits in maxGarbageSize=1
+  // without sweeping anything out.
+  lB = dg.acquire(ctx, rB);
+  ctx.update();
+  T.expectTrue(dg.release(ctx, lB, 200));
+  T.expectEq(dg.garbageSize(ctx), 1);
+  T.expectEq(dg.sweep(ctx, 250), 0);
+  T.expectTrue(dg.isMaterialized(ctx, rA.key));
+  T.expectTrue(dg.isMaterialized(ctx, rB.key))
+}
+
 module end;

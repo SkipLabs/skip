@@ -197,7 +197,83 @@ fun testDeprecatedRegionHelpers(): void {
       ),
     )
   );
-  T.expectEq(initG, (Some(99), Some(2)))
+  T.expectEq(initG, (Some(99), Some(2)));
+
+  // Returning a caught Failure(exn) normally through withObstack must clear
+  // runtime exception scratch state before tearing down the obstack.
+  caughtRes: Result<Int, .Exception> = SKStore.withObstack(() ~> {
+    try {
+      throw RuntimeError("caught-inside-obstack")
+    } catch {
+    | exn -> Failure(exn)
+    }
+  });
+  caughtRes match {
+  | Failure(exn) -> T.expectEq(exn.getMessage(), "caught-inside-obstack")
+  | Success _ -> T.fail("expected Failure(exn) from withObstack")
+  };
+
+  // Commit-phase exceptions (e.g. from post-commit FPostponable actions) inside
+  // DeprecatedRegions.runWithGc / runWithGcState must route through onError.
+  SKStore.runWithGc(
+    SKStore.Context::create{},
+    context ~> {
+      context.postpone(
+        FailingCommitPostponable("commit-boom-gc", context.getTick()),
+      );
+      SKStore.CStop()
+    },
+    false,
+    None(),
+    exn ~>
+      SKStore.runLocked(SKStore.Context::create{}, ctx ~>
+        ctx.setGlobal(
+          "DEPRECATED_RWGC_ERR",
+          SKStore.StringFile(exn.getMessage()),
+        )
+      )
+    ,
+  );
+  SKStore.runWithGcState(
+    SKStore.Context::create{},
+    0,
+    (context, state) ~> {
+      context.postpone(
+        FailingCommitPostponable("commit-boom-state", context.getTick()),
+      );
+      (state, SKStore.CStop())
+    },
+    false,
+    None(),
+    exn ~>
+      SKStore.runLocked(SKStore.Context::create{}, ctx ~>
+        ctx.setGlobal(
+          "DEPRECATED_RWGC_STATE_ERR",
+          SKStore.StringFile(exn.getMessage()),
+        )
+      )
+    ,
+  );
+  errs = SKStore.runRead(ctx ~> {
+    e1 = ctx.getGlobal("DEPRECATED_RWGC_ERR") match {
+    | Some(v) -> SKStore.StringFile::type(v).value
+    | None() -> ""
+    };
+    e2 = ctx.getGlobal("DEPRECATED_RWGC_STATE_ERR") match {
+    | Some(v) -> SKStore.StringFile::type(v).value
+    | None() -> ""
+    };
+    (e1, e2)
+  });
+  T.expectEq(errs, ("commit-boom-gc", "commit-boom-state"))
+}
+
+private class FailingCommitPostponable(
+  msg: String,
+) extends SKStore.FPostponable {
+  protected fun perform(_context: readonly SKStore.Context): void {
+    throw RuntimeError(this.msg)
+  }
 }
 
 module end;

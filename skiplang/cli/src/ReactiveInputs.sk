@@ -242,12 +242,19 @@ class FsHandle(
       prefix = if (baseCwd.endsWith("/")) baseCwd else `${baseCwd}/`;
       `${prefix}${path}`
     };
+    trailingDir = abs.endsWith("/") || abs.endsWith("/.");
     parts = mutable Vector<String>[];
     for (seg in abs.split("/")) {
       if (seg.isEmpty() || seg == ".") continue;
       parts.push(seg)
     };
-    if (parts.isEmpty()) "/" else "/" + parts.join("/")
+    if (parts.isEmpty()) {
+      "/"
+    } else if (trailingDir) {
+      "/" + parts.join("/") + "/"
+    } else {
+      "/" + parts.join("/")
+    }
   }
 
   static fun create(

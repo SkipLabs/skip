@@ -346,44 +346,48 @@ fun runWithGc(
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
-  gContextInitIfMissing(initCtx, fork);
-  firstStep = true;
-  done = false;
-  while (!done) {
-    applyInitGlobals = firstStep && !initCtx.globals.isEmpty();
-    !firstStep = false;
-    stepRes = withObstack(() ~>
-      runWithResult(
-        context ~> {
-          if (applyInitGlobals) {
-            for (k => v in initCtx.globals) context.setGlobal(k, v)
-          };
-          op = f(context);
-          threshold = op match {
-          | CContinue() -> 0.0
-          | CStop() ->
-            context.getMemoryStrategy() match {
-            | MSPersistent{compactThreshold => t} -> t
-            | _ -> 0.0
-            }
-          };
-          (op, threshold)
-        },
-        sync,
-        fork,
-      )
-    );
-    stepRes match {
-    | Failure(exn) ->
-      onError(exn);
-      return void
-    | Success((CContinue(), _)) -> void
-    | Success((CStop(), compactThreshold)) ->
-      if (compactThreshold > 0.0) {
-        _ = Context::compactPersistentHeap(compactThreshold){sync}
-      };
-      !done = true
+  try {
+    gContextInitIfMissing(initCtx, fork);
+    firstStep = true;
+    done = false;
+    while (!done) {
+      applyInitGlobals = firstStep && !initCtx.globals.isEmpty();
+      !firstStep = false;
+      stepRes = withObstack(() ~>
+        runWithResult(
+          context ~> {
+            if (applyInitGlobals) {
+              for (k => v in initCtx.globals) context.setGlobal(k, v)
+            };
+            op = f(context);
+            threshold = op match {
+            | CContinue() -> 0.0
+            | CStop() ->
+              context.getMemoryStrategy() match {
+              | MSPersistent{compactThreshold => t} -> t
+              | _ -> 0.0
+              }
+            };
+            (op, threshold)
+          },
+          sync,
+          fork,
+        )
+      );
+      stepRes match {
+      | Failure(exn) ->
+        onError(exn);
+        !done = true
+      | Success((CContinue(), _)) -> void
+      | Success((CStop(), compactThreshold)) ->
+        if (compactThreshold > 0.0) {
+          _ = Context::compactPersistentHeap(compactThreshold){sync}
+        };
+        !done = true
+      }
     }
+  } catch {
+  | exn -> onError(exn)
   }
 }
 
@@ -399,47 +403,51 @@ fun runWithGcState<T: frozen>(
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
-  gContextInitIfMissing(initCtx, fork);
-  (_, _, outcomeOpt) = withObstackLoop(
-    ((Some(initState) : ?T), true, (None() : ?Result<Float, .Exception>)),
-    triple ~> {
-      currentState = triple.i0.fromSome();
-      applyInitGlobals = triple.i1 && !initCtx.globals.isEmpty();
-      stepRes = runWithResult(
-        context ~> {
-          if (applyInitGlobals) {
-            for (k => v in initCtx.globals) context.setGlobal(k, v)
-          };
-          (nextState, op) = f(context, currentState);
-          threshold = op match {
-          | CContinue() -> 0.0
-          | CStop() ->
-            context.getMemoryStrategy() match {
-            | MSPersistent{compactThreshold => t} -> t
-            | _ -> 0.0
-            }
-          };
-          (nextState, op, threshold)
-        },
-        sync,
-        fork,
-      );
-      stepRes match {
-      | Failure(exn) -> ((None(), false, Some(Failure(exn))), false)
-      | Success((nextState, CContinue(), _)) ->
-        ((Some(nextState), false, None()), true)
-      | Success((_, CStop(), compactThreshold)) ->
-        ((None(), false, Some(Success(compactThreshold))), false)
+  try {
+    gContextInitIfMissing(initCtx, fork);
+    (_, _, outcomeOpt) = withObstackLoop(
+      ((Some(initState) : ?T), true, (None() : ?Result<Float, .Exception>)),
+      triple ~> {
+        currentState = triple.i0.fromSome();
+        applyInitGlobals = triple.i1 && !initCtx.globals.isEmpty();
+        stepRes = runWithResult(
+          context ~> {
+            if (applyInitGlobals) {
+              for (k => v in initCtx.globals) context.setGlobal(k, v)
+            };
+            (nextState, op) = f(context, currentState);
+            threshold = op match {
+            | CContinue() -> 0.0
+            | CStop() ->
+              context.getMemoryStrategy() match {
+              | MSPersistent{compactThreshold => t} -> t
+              | _ -> 0.0
+              }
+            };
+            (nextState, op, threshold)
+          },
+          sync,
+          fork,
+        );
+        stepRes match {
+        | Failure(exn) -> ((None(), false, Some(Failure(exn))), false)
+        | Success((nextState, CContinue(), _)) ->
+          ((Some(nextState), false, None()), true)
+        | Success((_, CStop(), compactThreshold)) ->
+          ((None(), false, Some(Success(compactThreshold))), false)
+        }
+      },
+    );
+    outcomeOpt match {
+    | Some(Failure(exn)) -> onError(exn)
+    | Some(Success(compactThreshold)) ->
+      if (compactThreshold > 0.0) {
+        _ = Context::compactPersistentHeap(compactThreshold){sync}
       }
-    },
-  );
-  outcomeOpt match {
-  | Some(Failure(exn)) -> onError(exn)
-  | Some(Success(compactThreshold)) ->
-    if (compactThreshold > 0.0) {
-      _ = Context::compactPersistentHeap(compactThreshold){sync}
+    | None() -> void
     }
-  | None() -> void
+  } catch {
+  | exn -> onError(exn)
   }
 }
 
