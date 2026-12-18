@@ -237,6 +237,7 @@ def docker_inputs_changed(
         [
             "git",
             "diff",
+            "--no-renames",
             "--quiet",
             compare_base,
             "HEAD",

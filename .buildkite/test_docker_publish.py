@@ -380,10 +380,64 @@ fi
         ], calls
 
 
+def test_blobless_clone_delete_add_no_promisor_fetch() -> None:
+    """docker_inputs_changed must pass --no-renames so blobless clones do not fetch deleted blobs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        srv = root / "srv.git"
+        cli = root / "cli"
+        src.mkdir()
+        _git(src, "init", "-q", "-b", "main")
+        _commit_file(
+            src,
+            "skiplang/prelude/src/core/old.sk",
+            "".join(f"fun f{i}(): void {{ void }}\n" for i in range(40)),
+            "add old.sk",
+        )
+        _git(src, "rm", "-q", "skiplang/prelude/src/core/old.sk")
+        _commit_file(
+            src,
+            "skiplang/prelude/src/core/new.sk",
+            "".join(f"fun g{i}(): void {{ void }}\n" for i in range(40)),
+            "replace old.sk with new.sk",
+        )
+
+        srv.mkdir()
+        _git(srv, "init", "--bare", "-q")
+        _git(srv, "config", "uploadpack.allowFilter", "true")
+        _git(srv, "config", "uploadpack.allowAnySHA1InWant", "true")
+        _git(src, "push", "-q", str(srv), "main:refs/heads/main")
+
+        cli.mkdir()
+        _git(cli, "init", "-q")
+        _git(cli, "remote", "add", "origin", f"file://{srv}")
+        _git(
+            cli,
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--filter=blob:none",
+            "origin",
+            "refs/heads/main",
+        )
+        _git(cli, "checkout", "-qf", "FETCH_HEAD")
+        _git(
+            cli,
+            "remote",
+            "set-url",
+            "origin",
+            f"file://{root / 'removed-origin.git'}",
+        )
+
+        assert gdp.docker_inputs_changed(cli) is True
+
+
 def main() -> int:
     tests = [
         test_entrypoint_yaml,
         test_path_filtering_and_force_modes,
+        test_blobless_clone_delete_add_no_promisor_fetch,
         test_generated_steps_and_yaml_roundtrip,
         test_ci_acr_login_script,
         test_retag_latest_mode_and_script,
