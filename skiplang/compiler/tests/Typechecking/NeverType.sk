@@ -366,6 +366,28 @@ fun pipeDieToInt(msg: String): Int {
   msg |> die
 }
 
+type NeverFn = (String) ~> never;
+
+const kNeverDie: (String) ~> never = die;
+
+base class NeverAnimal {
+  fun label(): String;
+}
+
+class NeverDog(name: String) extends NeverAnimal {
+  fun label(): String {
+    this.name
+  }
+}
+
+fun dieAnimal(a: NeverAnimal): never {
+  die("animal:" + a.label())
+}
+
+fun dieDefault(msg: String = "def"): never {
+  die(msg)
+}
+
 @exptest
 fun main(): void {
   print_string(choose(true).toString());
@@ -639,5 +661,39 @@ fun main(): void {
   print_string(produced.toString());
   print_string(catchMsg(() -> _ = coercedOnce()));
   print_string(produced.toString());
+
+  // Local bindings (`f: (-> never) = ...` and `f = die`) keep their (-> never)
+  // type so they can be coerced independently at multiple use sites.
+  annotLocal: (String) ~> never = die;
+  annotAsInt: (String) ~> Int = annotLocal;
+  annotAsBool: (String) ~> Bool = annotLocal;
+  print_string(catchMsg(() -> _ = annotAsInt("local-annot-int")));
+  print_string(catchMsg(() -> _ = annotAsBool("local-annot-bool")));
+
+  inferredLocal = die;
+  infAsInt: (String) ~> Int = inferredLocal;
+  infAsBool: (String) ~> Bool = inferredLocal;
+  print_string(catchMsg(() -> _ = infAsInt("local-inf-int")));
+  print_string(catchMsg(() -> _ = infAsBool("local-inf-bool")));
+
+  aliasLocal: NeverFn = die;
+  aliasAsInt: (String) ~> Int = aliasLocal;
+  aliasAsBool: (String) ~> Bool = aliasLocal;
+  print_string(catchMsg(() -> _ = aliasAsInt("alias-int")));
+  print_string(catchMsg(() -> _ = aliasAsBool("alias-bool")));
+
+  constAsInt: (String) ~> Int = kNeverDie;
+  constAsBool: (String) ~> Bool = kNeverDie;
+  print_string(catchMsg(() -> _ = constAsInt("const-int")));
+  print_string(catchMsg(() -> _ = constAsBool("const-bool")));
+
+  // Contravariant parameters and default parameters on (-> never) functions
+  dogDie1: (NeverDog) ~> Int = dieAnimal;
+  animalLocal: (NeverAnimal) ~> never = dieAnimal;
+  dogDie2: (NeverDog) ~> Int = animalLocal;
+  defDie: (String) ~> Int = dieDefault;
+  print_string(catchMsg(() -> _ = dogDie1(NeverDog("d1"))));
+  print_string(catchMsg(() -> _ = dogDie2(NeverDog("d2"))));
+  print_string(catchMsg(() -> _ = defDie("def-arg")));
 }
 module end;

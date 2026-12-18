@@ -2469,6 +2469,38 @@ fun coerce_never_expr(
   }
 }
 
+// Strip the synthetic `(Args) -> dty` wrapper added by `coerce_never_expr`
+// (an unresolved `diverging_tvar` return type wrapping a `(Args) -> never`
+// expression) without touching explicit user annotations.
+fun unwrap_never_fun_coercion(acc: TUtils.Acc, e: TAst.Expr): TAst.Expr {
+  e match {
+  | (
+    outer_ty,
+    (_, TAst.Annotated(inner, _)),
+  ) if (
+    (
+      Types.unfold_type(acc.subst, outer_ty),
+      Types.unfold_type(acc.subst, inner.i0),
+    ) match {
+    | (
+      (_, N.Tfun(_, _, _, _, outer_rty)),
+      (_, N.Tfun(_, _, _, _, inner_rty)),
+    ) ->
+      outer_is_unresolved_div = outer_rty match {
+      | (_, N.Tvar(id)) ->
+        !acc.subst.containsKey(id) && acc.diverging_tvars.contains(id)
+      | _ -> false
+      };
+      outer_is_unresolved_div &&
+        (Types.unfold_type(acc.subst, inner_rty).i1 is N.Tnever _)
+    | _ -> false
+    }
+  ) ->
+    inner
+  | _ -> e
+  }
+}
+
 fun is_never_type(acc: TUtils.Acc, ty: N.Type_): Bool {
   ty match {
   | (_, N.Tnever _) -> true
@@ -2503,6 +2535,7 @@ fun expr(
           SkipError.error(var_name.i0, already_bound_msg(var_name))
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
+          !value = unwrap_never_fun_coercion(acc, value);
           ty = TAstUtils.get_type(value);
           if (!implicit_cont && is_never_type(acc, ty)) {
             e match {
@@ -3570,20 +3603,7 @@ fun expr_(
     // Unwrap an implicit `(Args) -> never` coercion wrapper on the pipe
     // target so direct calls stay direct and `never` return divergence
     // propagates through the pipe call.
-    !e21 = e21 match {
-    | (
-      _,
-      (_, TAst.Annotated(inner, _)),
-    ) if (
-      Types.unfold_type(acc2.subst, inner.i0) match {
-      | (_, N.Tfun(_, _, _, _, rty)) ->
-        Types.unfold_type(acc2.subst, rty).i1 is N.Tnever _
-      | _ -> false
-      }
-    ) ->
-      inner
-    | _ -> e21
-    };
+    !e21 = unwrap_never_fun_coercion(acc2, e21);
     ty1 = TAstUtils.get_type(e11);
     ty2 = TAstUtils.get_type(e21);
     ret_ty = TUtils.fresh(next_id, (pos, void));
