@@ -2089,6 +2089,250 @@ symbol = "res_tag_bin"
             subprocess.check_output([bin_a], text=True).strip(), "A:44"
         )
 
+    @unittest.skipUnless(
+        shutil.which("clang++") and shutil.which("ld.lld"),
+        "requires clang++ and ld.lld",
+    )
+    def test_output_drifted_same_size_relinks_and_repeat_no_link_emits_stdout(
+        self,
+    ):
+        src = self.write(
+            "src/main.sk",
+            'fun main(): void { print_string("ok-42") }\n',
+        )
+        out_bin = self.root / "target" / "app"
+        args = [
+            "--state-db",
+            str(self.db),
+            "-O0",
+            "--no-inline",
+            str(src),
+            "-o",
+            str(out_bin),
+        ]
+
+        # 1. Cold build via Filin.
+        r1 = self.run_skc(args, extra_env={"SKC_LINKER": "filin"})
+        lk1 = parse_cg_link_trace(r1.stderr)
+        self.assertEqual(len(lk1), 1)
+        self.assertEqual(lk1[0].get("linker"), "filin")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "ok-42"
+        )
+
+        # 2. Corrupt output in-place with the EXACT same byte length.
+        orig_len = out_bin.stat().st_size
+        out_bin.write_bytes(b"\x00" * orig_len)
+        self.assertEqual(out_bin.stat().st_size, orig_len)
+
+        # 3. Rebuild with no source edits: outputDrifted must clear Filin disk
+        #    sync so flushToFile rewrites a valid binary instead of skipping.
+        r2 = self.run_skc(args, extra_env={"SKC_LINKER": "filin"})
+        st2 = parse_cg_trace(r2.stderr)
+        lk2 = parse_cg_link_trace(r2.stderr)
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertFalse(find_stage(st2, "backend/")["executed"])
+        self.assertTrue(find_stage(st2, "link/")["executed"])
+        self.assertEqual(len(lk2), 1)
+        self.assertEqual(lk2[0].get("linker"), "filin")
+        self.assertEqual(lk2[0].get("incremental"), "false")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "ok-42"
+        )
+
+        # 4. Repeat --no-link with --state-db must emit link args on EVERY run.
+        nolink_args = args + ["--no-link"]
+        nl1 = self.run_skc(nolink_args)
+        nl2 = self.run_skc(nolink_args)
+        self.assertIn("---LINK_ARGS_BEGIN---", nl1.stdout)
+        self.assertIn("---LINK_ARGS_END---", nl1.stdout)
+        self.assertIn("---LINK_ARGS_BEGIN---", nl2.stdout)
+        self.assertIn("---LINK_ARGS_END---", nl2.stdout)
+
+    @unittest.skipUnless(
+        shutil.which("clang++")
+        and shutil.which("ld.lld")
+        and shutil.which("ar"),
+        "requires clang++, ld.lld, and ar",
+    )
+    def test_probe_guards_and_static_lib_before_link_args_order(self):
+        c_mid = self.write(
+            "csrc/mid.c",
+            "#include <stdint.h>\n"
+            "extern int64_t leaf_val(void);\n"
+            "int64_t mid_val(void) { return leaf_val() + 10; }\n",
+        )
+        c_leaf = self.write(
+            "csrc/leaf.c",
+            "#include <stdint.h>\n" "int64_t leaf_val(void) { return 32; }\n",
+        )
+        mid_o = self.root / "csrc" / "mid.o"
+        leaf_o = self.root / "csrc" / "leaf.o"
+        mid_a = self.root / "csrc" / "libmid.a"
+        leaf_a = self.root / "csrc" / "libleaf.a"
+        subprocess.run(
+            ["clang", "-c", "-O0", str(c_mid), "-o", str(mid_o)], check=True
+        )
+        subprocess.run(
+            ["clang", "-c", "-O0", str(c_leaf), "-o", str(leaf_o)], check=True
+        )
+        subprocess.run(["ar", "rcs", str(mid_a), str(mid_o)], check=True)
+        subprocess.run(["ar", "rcs", str(leaf_a), str(leaf_o)], check=True)
+
+        src = self.write(
+            "src/main.sk",
+            '@cpp_extern("mid_val")\n'
+            "@no_alloc\n"
+            "native fun midVal(): Int;\n"
+            "fun main(): void { print_string(`${midVal()}`) }\n",
+        )
+        out_bin = self.root / "target" / "order_bin"
+        base_args = [
+            "--state-db",
+            str(self.db),
+            "-O0",
+            "--no-inline",
+            str(src),
+            str(mid_a),
+            "-o",
+            str(out_bin),
+        ]
+
+        # 1. `mid_a` (staticLibs) calls `leaf_val` defined in `leaf_a`
+        #    (passed via --link-args): staticLibs MUST precede linkArgs.
+        r1 = self.run_skc(
+            base_args + ["--link-args", str(leaf_a)],
+            extra_env={"SKC_LINKER": "filin"},
+        )
+        lk1 = parse_cg_link_trace(r1.stderr)
+        self.assertEqual(len(lk1), 1)
+        self.assertEqual(lk1[0].get("linker"), "filin")
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "42"
+        )
+
+        # 2. Driver probe must decline `-Xlinker -o<path>`, `-Xlinker @rsp`,
+        #    and `-Wl,@rsp` under strict `SKC_LINKER=filin`.
+        rsp_file = self.write("extra.rsp", "")
+        for bad_args in (
+            f"-Xlinker -o{out_bin}.alt",
+            f"-Xlinker @{rsp_file}",
+            f"-Wl,@{rsp_file}",
+        ):
+            r_bad = self.run_skc(
+                base_args + ["--link-args", f"{leaf_a} {bad_args}"],
+                extra_env={"SKC_LINKER": "filin"},
+                expect_ok=False,
+            )
+            self.assertIn("filin:", r_bad.stderr, bad_args)
+
+    @unittest.skipUnless(
+        shutil.which("clang++") and shutil.which("ld.lld"),
+        "requires clang++ and ld.lld",
+    )
+    def test_existing_link_stage_rewires_decl_mounts_and_hashes_c_flags(self):
+        plain_sk = self.write(
+            "src/plain.sk",
+            'fun main(): void { print_string("plain") }\n',
+        )
+        out_bin = self.root / "target" / "shared_out"
+
+        # 1. Build `shared_out` WITHOUT `--plan` (creates `link/` without
+        #    declarative C/resource mount parents).
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                str(plain_sk),
+                "-o",
+                str(out_bin),
+            ],
+            extra_env={"SKC_LINKER": "filin"},
+        )
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "plain"
+        )
+
+        # 2. Now build the SAME `shared_out` WITH `--plan` adding a `[[c]]`
+        #    unit: ensureLinkGraph must rewire `kLinkMountCDir` onto `link/`.
+        c_src = self.write(
+            "csrc/val.c",
+            "#include <stdint.h>\n"
+            "#ifndef VAL\n"
+            "#define VAL 0\n"
+            "#endif\n"
+            "int64_t get_val(void) { return VAL; }\n",
+        )
+        plan_sk = self.write(
+            "src/with_c.sk",
+            '@cpp_extern("get_val")\n'
+            "@no_alloc\n"
+            "native fun getVal(): Int;\n"
+            "fun main(): void { print_string(`val=${getVal()}`) }\n",
+        )
+
+        def write_plan(flag_val: int) -> Path:
+            return self.write(
+                "plan.toml",
+                f"""[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+skip-sources = [{json.dumps(str(plan_sk))}]
+
+[[c]]
+module = "app"
+name = "val"
+base-dir = {json.dumps(str(self.root))}
+source = {json.dumps(str(c_src))}
+compiler = "clang"
+flags = ["-O0", "-DVAL={flag_val}"]
+""",
+            )
+
+        plan = write_plan(11)
+        plan_args = [
+            "--state-db",
+            str(self.db),
+            "--plan",
+            str(plan),
+            "-O0",
+            "--no-inline",
+            "-o",
+            str(out_bin),
+        ]
+        self.run_skc(plan_args, extra_env={"SKC_LINKER": "filin"})
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "val=11"
+        )
+
+        # 3. Change only `[[c]].flags` (`-DVAL=11` -> `-DVAL=99`): declCPlanTag
+        #    must change so the new C flags recompile instead of reusing cache.
+        write_plan(99)
+        self.run_skc(plan_args, extra_env={"SKC_LINKER": "filin"})
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "val=99"
+        )
+
+        # 4. Switch back to plain build (no `--plan`) on the same `out_bin`:
+        #    outputDrifted must detect the binary changed and rewrite "plain".
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "-O0",
+                "--no-inline",
+                str(plain_sk),
+                "-o",
+                str(out_bin),
+            ],
+            extra_env={"SKC_LINKER": "filin"},
+        )
+        self.assertEqual(
+            subprocess.check_output([out_bin], text=True).strip(), "plain"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

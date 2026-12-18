@@ -218,9 +218,7 @@ private base class FilinLinkerHandle extends SKStore.File {
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
     this match {
-    | FilinElfHandle(l) ->
-      l.clearDiskSync(ctx);
-      ctx.update()
+    | FilinElfHandle(l) -> l.clearDiskSync(ctx)
     | FilinWasmHandle(l) -> l.clearDiskSync(ctx)
     | FilinMachOHandle(l) -> l.clearDiskSync(ctx)
     }
@@ -315,29 +313,94 @@ private fun parseLinkerModeEnv(): String {
   }
 }
 
-private fun declCPlanTag(plan: BuildPlan.Plan, pic: Bool): String {
-  parts = mutable Vector<String>[if (pic) "pic" else "nopic"];
+private fun declCPlanTag(
+  plan: BuildPlan.Plan,
+  pic: Bool,
+  mcpu: ?String,
+): String {
+  parts = mutable Vector<String>[];
   for (u in plan.cUnits) {
     parts.push(
-      `${u.moduleName}:${u.unitName}:${u.source}:${u.compiler}:${u.flags.join(
-        ",",
-      )}:${u.defines.join(",")}:${u.includeDirs.join(",")}`,
+      BuildManifest.hashTaggedList(
+        "cunit",
+        Array[
+          u.moduleName,
+          u.unitName,
+          u.baseDir,
+          u.source,
+          u.compiler,
+          BuildManifest.hashTaggedList("flags", u.flags),
+          BuildManifest.hashTaggedList("defines", u.defines),
+          BuildManifest.hashTaggedList("inc", u.includeDirs),
+          BuildManifest.hashTaggedList("owninc", u.ownIncludeDirs),
+          BuildManifest.hashTaggedList("picdef", u.picDefines),
+          BuildManifest.hashTaggedList("nonpicdef", u.nonPicDefines),
+          BuildManifest.hashTaggedList("nonpicflags", u.nonPicFlags),
+          if (u.preLto) "1" else "0",
+          u.emitBitcode.default(""),
+        ],
+      ),
     )
   };
   parts.sort();
-  BuildManifest.shortHash(parts.join("\n"))
+  BuildManifest.shortHash(
+    BuildManifest.hashTaggedList(
+      "cplan",
+      Array[if (pic) "pic" else "nopic", mcpu.default("")].concat(
+        parts.toArray(),
+      ),
+    ),
+  )
 }
 
-private fun declResPlanTag(plan: BuildPlan.Plan, pic: Bool): String {
-  parts = mutable Vector<String>[if (pic) "pic" else "nopic"];
+private fun declResPlanTag(
+  plan: BuildPlan.Plan,
+  pic: Bool,
+  mcpu: ?String,
+  cPlanTag: String,
+): String {
+  parts = mutable Vector<String>[];
   for (r in plan.resources) {
-    parts.push(`${r.moduleName}:${r.relPath}:${r.absPath}:${r.symbol}`)
+    parts.push(
+      BuildManifest.hashTaggedList(
+        "res",
+        Array[r.moduleName, r.relPath, r.absPath, r.symbol],
+      ),
+    )
   };
   for (m in plan.modules) {
-    m.wasmVersionSymbol.each(sym -> parts.push(`wver:${m.name}:${sym}`))
+    m.wasmVersionSymbol.each(sym -> {
+      envParts = mutable Vector<String>[];
+      for (k => v in m.env) {
+        envParts.push(BuildManifest.hashTaggedList("env", Array[k, v]))
+      };
+      envParts.sort();
+      parts.push(
+        BuildManifest.hashTaggedList(
+          "wver",
+          Array[
+            m.name,
+            sym,
+            cPlanTag,
+            BuildManifest.hashTaggedList("deps", m.deps),
+            BuildManifest.hashTaggedList("sk", m.skipSources),
+            BuildManifest.hashTaggedList("pre", m.preambles),
+            BuildManifest.hashTaggedList("la", m.linkArgs),
+            BuildManifest.hashTaggedList("envs", envParts.toArray()),
+          ],
+        ),
+      )
+    })
   };
   parts.sort();
-  BuildManifest.shortHash(parts.join("\n"))
+  BuildManifest.shortHash(
+    BuildManifest.hashTaggedList(
+      "resplan",
+      Array[if (pic) "pic" else "nopic", mcpu.default("")].concat(
+        parts.toArray(),
+      ),
+    ),
+  )
 }
 
 private fun resolveDeclPlan(
@@ -385,8 +448,12 @@ private fun resolveDeclPlan(
     resNeedsC = hasWasmVer && hasC;
     resNeedsLlvm = hasWasmVer && hasLlvm;
     pic = config.emit == "cdylib" && !config.target.startsWith("wasm");
-    cPlanTag = declCPlanTag(plan, pic);
-    resPlanTag = declResPlanTag(plan, pic);
+    defaultObjDir = `${objBase}.declbuild/${config.target}/${profileTag(
+      config,
+    )}`;
+    baseOpts = BuildDriver.makeBuildOptions(config, defaultObjDir);
+    cPlanTag = declCPlanTag(plan, pic, config.mcpu);
+    resPlanTag = declResPlanTag(plan, pic, config.mcpu, cPlanTag);
     // Share C & resource `.o` output directories across sibling binaries when
     // no per-binary `[[extern]]` upstream is present and `--state-db` is set.
     // Keep C (`c_<cPlanTag>`) and resource (`res_<resPlanTag>`) object dirs
@@ -407,9 +474,6 @@ private fun resolveDeclPlan(
     } else {
       None()
     };
-    defaultObjDir = `${objBase}.declbuild/${config.target}/${profileTag(
-      config,
-    )}`;
     cObjDir = sharedBaseOpt
       .map(b -> Path.join(b, `c_${cPlanTag}`))
       .default(defaultObjDir);
@@ -420,10 +484,7 @@ private fun resolveDeclPlan(
         .map(b -> Path.join(b, `res_${resPlanTag}`))
         .default(defaultObjDir)
     };
-    prepared = BuildRunner.preparePlan(
-      plan,
-      BuildDriver.makeBuildOptions(config, defaultObjDir),
-    );
+    prepared = BuildRunner.preparePlan(plan, baseOpts);
     cPrepared = if (cObjDir == defaultObjDir) {
       prepared
     } else {
@@ -1432,6 +1493,14 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     effectiveStatus match {
     | Filin.FilinGraphOk() ->
       handle = handleOpt.fromSome();
+      forceFullFlush = ctx.getPersistent(kLinkOutputStampPersistentKey) match {
+      | Some(d @ LinkOutputStampFile _) ->
+        d.forceRev != plan.forceRev || d.outputPath != conf.output
+      | _ -> true
+      };
+      if (forceFullFlush) {
+        handle.clearDiskSync(ctx)
+      };
       Filin.removeStandaloneDb(conf.output);
       flushOutcome: Result<Bool, Filin.FilinGraphStatus> = runCompilerPhase(
         "next/filin",
@@ -1652,7 +1721,19 @@ private fun runWithDurability(
     frontendStageId(config)
   };
   beId = `backend/${tgt}/${prof}/${bin}`;
-  linkId = `link/${tgt}/${prof}/${bin}`;
+  linkDeclMask = declOpt
+    .map(dc ->
+      (if (dc.hasExtern) 1 else 0) +
+        (if (dc.hasC) 2 else 0) +
+        (if (dc.hasLlvm) 4 else 0) +
+        (if (dc.hasRes) 8 else 0)
+    )
+    .default(0);
+  linkId = if (linkDeclMask == 0) {
+    `link/${tgt}/${prof}/${bin}`
+  } else {
+    `link/${tgt}/${prof}/${bin}/d${linkDeclMask}`
+  };
   extId = `declbuild/extern/${tgt}/${prof}/${bin}`;
   cId = declOpt match {
   | Some(dc) if (!dc.hasExtern) -> `declbuild/c/${tgt}/${prof}/${dc.cPlanTag}`
@@ -2419,7 +2500,17 @@ private fun runWithDurability(
             BuildManifest.hashFileOnDisk(config.output) != d.outputHash
         | _ -> false
         });
-      nextRev = if (ReactivePipeline.outputMissing(config) || outputDrifted) {
+      alwaysEmit =
+        !config.stopAfterSpecialization &&
+        (config.output == "-" ||
+          (config.no_link &&
+            config.emit != "llvm-ir" &&
+            config.emit != "llvm-ir-units"));
+      nextRev = if (
+        ReactivePipeline.outputMissing(config) ||
+        outputDrifted ||
+        alwaysEmit
+      ) {
         prevRev + 1
       } else {
         prevRev

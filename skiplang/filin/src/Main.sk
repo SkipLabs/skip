@@ -1197,7 +1197,7 @@ private fun parseFilinArgs(
     } else if (a == "--export-dynamic" || a == "-E") {
       !exportDynamic = true;
       !i = i + 1
-    } else if (a == "--allow-undefined") {
+    } else if (a == "--allow-undefined" || a == "-allow-undefined") {
       !allowUndefined = true;
       !i = i + 1
     } else if (a == "-undefined" && i + 1 < args.size()) {
@@ -1325,11 +1325,26 @@ private fun parseFilinArgs(
     } else if (a.startsWith("--rpath=")) {
       rpaths.push(a.stripPrefix("--rpath="));
       !i = i + 1
-    } else if (a == "--export" && i + 1 < args.size()) {
+    } else if (
+      (a == "--export" ||
+        a == "-export" ||
+        a == "--export-if-defined" ||
+        a == "-export-if-defined") &&
+      i + 1 < args.size()
+    ) {
       exports.push(args[i + 1]);
       !i = i + 2
     } else if (a.startsWith("--export=")) {
       exports.push(a.stripPrefix("--export="));
+      !i = i + 1
+    } else if (a.startsWith("-export=")) {
+      exports.push(a.stripPrefix("-export="));
+      !i = i + 1
+    } else if (a.startsWith("--export-if-defined=")) {
+      exports.push(a.stripPrefix("--export-if-defined="));
+      !i = i + 1
+    } else if (a.startsWith("-export-if-defined=")) {
+      exports.push(a.stripPrefix("-export-if-defined="));
       !i = i + 1
     } else if (a == "--initial-memory" && i + 1 < args.size()) {
       parseIntOpt(args[i + 1], "--initial-memory").each(bytes -> {
@@ -1481,6 +1496,7 @@ private fun parseFilinArgs(
       a == "--fatal-warnings" ||
       a == "--no-fatal-warnings" ||
       a == "--no-undefined" ||
+      a == "-EL" ||
       a == "-demangle" ||
       a == "-dynamic" ||
       a == "-search_paths_first" ||
@@ -1501,6 +1517,11 @@ private fun parseFilinArgs(
       a == "-Os"
     ) {
       !i = i + 1
+    } else if (a == "-mllvm" && i + 1 < args.size()) {
+      // Non-LTO LLVM codegen flags passed by clang drivers (e.g. macOS clang
+      // `-mllvm -enable-linkonceodr-outlining` and Wasm EH flags) are no-ops
+      // on already-compiled relocatable objects.
+      !i = i + 2
     } else if (a == "--threads") {
       if (
         i + 1 < args.size() &&

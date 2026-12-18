@@ -912,26 +912,32 @@ mutable class BuildRunner(
     // would cause Filin's in-place `pwrite` on `src` to mutate a running `dst`
     // (ETXTBSY on Linux, SIGKILL on signed macOS arm64 binaries).
     temporary = `${dst}.tmp.${Ksuid::create()}`;
-    reflinked = System.subprocess(
-      Array["cp", "--reflink=auto", "--", src, temporary],
-    ) match {
-    | Success(p) -> p.success()
-    | Failure(_) -> false
-    };
-    if (!reflinked) {
+    try {
+      reflinked = System.subprocess(
+        Array["cp", "--reflink=auto", "--", src, temporary],
+      ) match {
+      | Success(p) -> p.success()
+      | Failure(_) -> false
+      };
+      if (!reflinked) {
+        _ = this.run_cmd(
+          ProcessBuilder::create{
+            cmd => "cp",
+            args => Array["--", src, temporary],
+          },
+        )
+      };
       _ = this.run_cmd(
         ProcessBuilder::create{
-          cmd => "cp",
-          args => Array["--", src, temporary],
+          cmd => "mv",
+          args => Array["-f", "--", temporary, dst],
         },
       )
-    };
-    _ = this.run_cmd(
-      ProcessBuilder::create{
-        cmd => "mv",
-        args => Array["-f", "--", temporary, dst],
-      },
-    )
+    } catch {
+    | exn ->
+      _ = System.subprocess(Array["rm", "-f", "--", temporary]);
+      throw exn
+    }
   }
 
   private mutable fun run_build_script(unit: Unit): BuildScriptOutput {
