@@ -1349,6 +1349,47 @@ export function initAsyncTests(
     }
   });
 
+  it("testAsyncTransactionSnapshotsEntriesBeforeReplay", async () => {
+    asyncCallCounts.clear();
+    const reachedGate = createGate();
+    class MapValPlusGated implements Mapper<number, number, number, number> {
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        return Array([key, values.getUnique() + ctx.asyncCall(GatedAsync, key)]);
+      }
+    }
+    const snapService = {
+      inputs: { input: new InputDefinition<number, number>() },
+      resources: { asyncCall: AsyncCallResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input.map(MapValPlusGated) };
+      },
+    };
+    const service = await initService(snapService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = await service.startTransaction();
+      const entries: Entry<number, number>[] = [[1, [10]]];
+      txUpdate = tx.update("input", entries);
+      await waitForGate(reachedGate, txUpdate);
+      // Mutate caller's entries array while tx.update() is parked on GatedAsync.
+      entries[0]![1][0] = 9999;
+      releaseGate();
+      await txUpdate;
+      // Read-your-own-writes and committed value must both reflect the snapshot (10 + (1 + 1) = 12).
+      expect(await tx.getArray("asyncCall", 1)).toEqual([12]);
+      await tx.commit();
+      expect(await service.getArray("asyncCall", 1)).toEqual([12]);
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
+      await service.close();
+    }
+  });
+
   it("testAsyncLazyComputeDoesNotInheritWriteContext", async () => {
     asyncCallCounts.clear();
     const service = await initService(asyncLazyComputeService);

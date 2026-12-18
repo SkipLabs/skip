@@ -167,6 +167,68 @@ function cloneJson<T extends Json | null>(value: T): T {
   return copy as unknown as T;
 }
 
+function cloneStrictJson(value: unknown, seen = new Set<object>()): Json | null {
+  if (value === undefined) {
+    throw new SkipError("Expected a JSON-serializable value, got undefined.");
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${String(value)}' to JSON.`,
+      );
+    }
+    return value;
+  }
+  if (typeof value !== "object") {
+    throw new SkipError(
+      `Expected a JSON-serializable value, got ${typeof value}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new SkipError("Cannot serialize cyclic object as JSON.");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const arr: (Json | null)[] = new Array<Json | null>(value.length);
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) {
+          throw new SkipError(
+            `Expected a JSON-serializable value at array index ${i}, got empty slot.`,
+          );
+        }
+        const elem: unknown = value[i];
+        arr[i] = elem === undefined ? null : cloneStrictJson(elem, seen);
+      }
+      return arr as Json;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new SkipError(
+        "Expected a plain JSON object, got non-plain object instance.",
+      );
+    }
+    const out: { [k: string]: Json | null } = {};
+    for (const [k, v] of Object.entries(value)) {
+      Object.defineProperty(out, k, {
+        value: v === undefined ? null : cloneStrictJson(v, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out as Json;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export function validateTransactionTtlMs(ttlMs: number): number {
   if (
     typeof ttlMs !== "number" ||
@@ -312,11 +374,12 @@ export class TransactionImpl implements Transaction {
     collection: string,
     entries: Entry<K, V>[],
   ): Promise<void> {
+    const snapshot = cloneStrictJson(entries) as Entry<Json, Json>[];
     return this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
       const normalized = await this.#host.workFork.applyUpdate(
         collection,
-        entries as Entry<Json, Json>[],
+        snapshot,
       );
       this.#ensureOpen();
       this.#recordWrites(collection, normalized);
@@ -326,9 +389,12 @@ export class TransactionImpl implements Transaction {
   async updateAll(collections: {
     [name: string]: Entry<Json, Json>[];
   }): Promise<void> {
+    const snapshot = cloneStrictJson(collections) as {
+      [name: string]: Entry<Json, Json>[];
+    };
     return this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
-      const normalized = await this.#host.workFork.applyUpdateAll(collections);
+      const normalized = await this.#host.workFork.applyUpdateAll(snapshot);
       this.#ensureOpen();
       for (const [col, entries] of Object.entries(normalized)) {
         this.#recordWrites(col, entries);
