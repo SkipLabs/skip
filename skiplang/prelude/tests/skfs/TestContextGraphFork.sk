@@ -2690,4 +2690,49 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
   T.expectEq(cbCalls.value, 1)
 }
 
+@test
+fun testContextGraphForkClosedMetaAccessorsAndPersistentPropagate(): void {
+  graph = makeFourStageChain();
+  _ = graph.run{};
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, kCgfAIn);
+
+  fk1 = graph.fork{stages => Some(Array["a"])};
+  fk1.discard();
+  metaThrew = false;
+  try {
+    _ = fk1.baseMeta("a")
+  } catch {
+  | _ -> !metaThrew = true
+  };
+  T.expectTrue(metaThrew, "baseMeta must throw after discard()");
+  specThrew = false;
+  try {
+    _ = fk1.stageSpec("a")
+  } catch {
+  | _ -> !specThrew = true
+  };
+  T.expectTrue(specThrew, "stageSpec must throw after discard()");
+
+  fk2 = graph.fork{stages => Some(Array["a"])};
+  _ = fk2.run{
+    inputs => Map["a" => tx ~> tx.set(aH, SKStore.IID(2), SKStore.IntFile(5))],
+  };
+  T.expectTrue(fk2.merge{propagateDownstream => true}.isSuccess());
+  metaAfterMerge = false;
+  try {
+    _ = fk2.baseMeta("a")
+  } catch {
+  | _ -> !metaAfterMerge = true
+  };
+  T.expectTrue(metaAfterMerge, "baseMeta must throw after merge()");
+  specAfterMerge = false;
+  try {
+    _ = fk2.stageSpec("a")
+  } catch {
+  | _ -> !specAfterMerge = true
+  };
+  T.expectTrue(specAfterMerge, "stageSpec must throw after merge()");
+  graph.close()
+}
+
 module end;

@@ -2529,7 +2529,13 @@ mutable class ContextGraph private {
         stagesDir.unsafeMaybeGet(sysCtx, SID(id))
       ) match {
       | Some(ps) if (rawSpec.peerGroup.isSome() && ps.clonePolicy.isSome()) ->
-        rawSpec with {clonePolicy => ps.clonePolicy}
+        cp = ps.clonePolicy.fromSome();
+        copiedCp = ClonePolicy{
+          sourceStage => String::fromChars(cp.sourceStage.chars().toArray()),
+          rebaseAfterCommonEdits => cp.rebaseAfterCommonEdits,
+          overlay => cp.overlay,
+        };
+        rawSpec with {clonePolicy => Some(copiedCp)}
       | _ -> rawSpec
       };
       out.set(id, resolved)
@@ -2860,42 +2866,45 @@ mutable class ContextGraph private {
     workers: Int,
   ): ?ContextGraphRunResult {
     if (mergedIds.isEmpty()) return None();
-    sysOpt = if (this.durability.isPersistent()) {
-      withSystemContext(this.slotPrefix, s -> s)
-    } else {
-      this.localSysCtx
-    };
-    resolvedSpecs = this.resolveSpecsReadOnly(sysOpt);
-    (_, downs) = this.buildDependencyMaps(resolvedSpecs);
-    visited = SortedSet<String>[];
-    stack = mutable Vector<String>[];
-    for (id in mergedIds) {
-      for (d in downs[id]) {
-        if (!forkStageSet.contains(d) && !visited.contains(d)) {
-          !visited = visited.set(d);
-          stack.push(d)
+    computeTargets = (sysOpt: ?Context) -> {
+      resolvedSpecs = this.resolveSpecsReadOnly(sysOpt);
+      (_, downs) = this.buildDependencyMaps(resolvedSpecs);
+      visited = SortedSet<String>[];
+      stack = mutable Vector<String>[];
+      for (id in mergedIds) {
+        for (d in downs[id]) {
+          if (!forkStageSet.contains(d) && !visited.contains(d)) {
+            !visited = visited.set(d);
+            stack.push(d)
+          }
         }
-      }
-    };
-    while (!stack.isEmpty()) {
-      cur = stack.pop();
-      for (d in downs[cur]) {
-        if (!forkStageSet.contains(d) && !visited.contains(d)) {
-          !visited = visited.set(d);
-          stack.push(d)
+      };
+      while (!stack.isEmpty()) {
+        cur = stack.pop();
+        for (d in downs[cur]) {
+          if (!forkStageSet.contains(d) && !visited.contains(d)) {
+            !visited = visited.set(d);
+            stack.push(d)
+          }
         }
-      }
-    };
-    if (visited.isEmpty()) {
-      None()
-    } else {
+      };
       targets = mutable Vector<String>[];
       for (id in this.stageOrder) {
         if (visited.contains(id)) targets.push(id)
       };
+      targets.toArray()
+    };
+    targets = if (this.durability.isPersistent()) {
+      withSystemContext(this.slotPrefix, computeTargets)
+    } else {
+      computeTargets(this.localSysCtx)
+    };
+    if (targets.isEmpty()) {
+      None()
+    } else {
       Some(
         this.run{
-          targets => Some(targets.toArray()),
+          targets => Some(targets),
           workers,
           pruneOmitted => Some(false),
         },
@@ -3466,7 +3475,7 @@ mutable class ContextGraphFork private {
   private baseCommitIds: Map<String, Int>,
   private baseLineageGens: Map<String, Int>,
   private baseEditCounts: Map<String, Int>,
-  private baseMetas: Map<String, ForkMetaBaseline>,
+  private baseMetas: mutable Map<String, ForkMetaBaseline>,
   private boundarySnaps: mutable Map<String, Context>,
   private boundaryTicks: Map<String, Tick>,
   private boundaryCommitIds: Map<String, Int>,
@@ -3528,7 +3537,7 @@ mutable class ContextGraphFork private {
       baseCommitIds,
       baseLineageGens,
       baseEditCounts,
-      baseMetas,
+      baseMetas => baseMetas.clone(),
       boundarySnaps => boundarySnaps.clone(),
       boundaryTicks,
       boundaryCommitIds,
@@ -3587,6 +3596,7 @@ mutable class ContextGraphFork private {
   }
 
   readonly fun stageSpec(id: String): StageSpec {
+    this.requireOpen("stageSpec");
     this.specs[id]
   }
 
@@ -3610,6 +3620,7 @@ mutable class ContextGraphFork private {
   }
 
   readonly fun baseMeta(id: String): ForkMetaBaseline {
+    this.requireOpen("baseMeta");
     this.baseMetas[id]
   }
 
@@ -3860,6 +3871,7 @@ mutable class ContextGraphFork private {
 
   private mutable fun releasePinnedBase(): void {
     this.baseSnaps.clear();
+    this.baseMetas.clear();
     this.boundarySnaps.clear();
     this.workingSnaps.clear();
     this.pinnedBaseContexts.each(c -> gUnsafeFree(c));
