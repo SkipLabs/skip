@@ -1,10 +1,7 @@
 #include <langinfo.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/time.h>
-#include <time.h>
 
-uint32_t SKIP_String_byteSize(char*);
 char* sk_string_create(const char* buffer, uint32_t size);
 
 /**
@@ -48,37 +45,4 @@ char* SKIP_locale(uint32_t code, int32_t value) {
     locale = tmp;
   }
   return sk_string_create(locale, strlen(locale));
-}
-
-void localefor(struct tm* local, uint32_t year, uint32_t month, uint32_t day) {
-  struct tm tm_info;
-  tm_info.tm_year = year - 1900;
-  tm_info.tm_mon = month - 1;
-  tm_info.tm_mday = day;
-  tm_info.tm_hour = 0;
-  tm_info.tm_min = 0;
-  tm_info.tm_sec = 0;
-  tm_info.tm_isdst = -1;
-  time_t t = mktime(&tm_info);
-  localtime_r(&t, local);
-}
-
-int32_t SKIP_localetimezone(uint32_t year, uint32_t month, uint32_t day) {
-  struct tm local;
-  localefor(&local, year, month, day);
-  return (int32_t)local.tm_gmtoff;
-}
-
-int64_t SKIP_currenttimemillis() {
-  struct timeval curTime;
-  gettimeofday(&curTime, 0);
-  return time(NULL) * 1000 + curTime.tv_usec / 1000;
-}
-
-char* SKIP_localetimezonename(uint32_t year, uint32_t month, uint32_t day) {
-  char buffer[32];
-  struct tm local;
-  localefor(&local, year, month, day);
-  size_t size = strftime(buffer, sizeof(buffer), "%Z", &local);
-  return sk_string_create(buffer, size);
 }
