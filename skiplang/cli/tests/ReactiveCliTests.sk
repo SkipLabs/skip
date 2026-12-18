@@ -802,4 +802,119 @@ fun testFsHandleNormalizePathPreservesTrailingSlash(): void {
   }
 }
 
+@allow_tracked_call
+private untracked fun activeOrTempDbPath(fallback: String): String {
+  Runtime.persistentHeapPath().default(fallback)
+}
+
+@test
+fun testReactiveCliDistinctScopeNamesCoexistInSharedStore(): void {
+  tmpDir = `/tmp/skip_rcli_scope_${Time.time_ns()}`;
+  cmd = Cli.Command("scoped_demo")
+    .reactiveArgs()
+    .arg(Cli.Arg::string("tag").long("tag").default("a"));
+  scopeA = SKStore.DirName::create(`/scoped_cli_a_${Time.time_ns()}/`);
+  scopeB = SKStore.DirName::create(`/scoped_cli_b_${Time.time_ns()}/`);
+
+  sharedSlot = `scoped_shared_${Time.time_ns()}`;
+  dbPath = activeOrTempDbPath(Path.join(tmpDir, "state.db"));
+  argsA = Cli.parseArgsFrom(
+    cmd,
+    Array["--state-db", dbPath, "--slot", sharedSlot, "--tag", "alpha"],
+  );
+  argsB = Cli.parseArgsFrom(
+    cmd,
+    Array["--state-db", dbPath, "--slot", sharedSlot, "--tag", "beta"],
+  );
+
+  sAOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+  sBOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+
+  mkApp = (scope: SKStore.DirName) ->
+    (
+      g: mutable SKStore.GraphContext,
+      env: Cli.EnvHandle,
+      flags: Cli.FlagsHandle,
+      _fs: Cli.FsHandle,
+    ) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        scope.sub("trig"),
+        Array[(SKStore.SID("k"), SKStore.StringFile("go"))],
+      );
+      g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        scope.sub("out"),
+        (r, w, k, _) ~> {
+          v = env.getOr(r, "WHO", "none");
+          t = flags.getString(r, "tag", "");
+          w.set(k, SKStore.StringFile(`${v}:${t}`))
+        },
+      )
+    };
+
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    // Open two ReactiveCli sessions in the same persistent slot with distinct
+    // scopeNames: their env/flags/fs dirs must not collide.
+    sA = Cli.ReactiveCli::open(
+      argsA,
+      mkApp(scopeA),
+      Cli.ReactiveCliConfig{
+        scopeName => scopeA,
+        envAllowlist => Some(Array["WHO"]),
+      },
+    );
+    !sAOpt = Some(sA);
+    sB = Cli.ReactiveCli::open(
+      argsB,
+      mkApp(scopeB),
+      Cli.ReactiveCliConfig{
+        scopeName => scopeB,
+        envAllowlist => Some(Array["WHO"]),
+      },
+    );
+    !sBOpt = Some(sB);
+
+    T.expectEq(sA.store.handles().env.handle.dirName, scopeA.sub("env"));
+    T.expectEq(sA.store.handles().flags.flags.dirName, scopeA.sub("flags"));
+    T.expectEq(sA.store.handles().fs.handle.dirName, scopeA.sub("fs"));
+    T.expectEq(sB.store.handles().env.handle.dirName, scopeB.sub("env"));
+    T.expectEq(sB.store.handles().flags.flags.dirName, scopeB.sub("flags"));
+    T.expectEq(sB.store.handles().fs.handle.dirName, scopeB.sub("fs"));
+
+    outA = sA.run(
+      argsA,
+      (ctx, h) -> h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+      (_, _) ~> void,
+      Some(Map["WHO" => "one"]),
+    );
+    outB = sB.run(
+      argsB,
+      (ctx, h) -> h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+      (_, _) ~> void,
+      Some(Map["WHO" => "two"]),
+    );
+    // Re-read sA after sB ran to confirm sB did not overwrite sA's env/flags.
+    outAAgain = sA.read((ctx, h) ->
+      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    );
+    T.expectEq(outA, "one:alpha");
+    T.expectEq(outB, "two:beta");
+    T.expectEq(outAAgain, "one:alpha")
+  } finally {
+    sAOpt.each(s -> s.close());
+    sBOpt.each(s -> s.close());
+    SKStore.removeNamedContext(sharedSlot);
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;

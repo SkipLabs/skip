@@ -137,18 +137,24 @@ class ReactiveCli private () {
     config: ReactiveCliConfig = ReactiveCliConfig{},
   ): mutable ReactiveCliSession<AppHandles> {
     (durability, slot) = static::durabilityFromArgs(args);
+    scope = config.scopeName;
     store = SKStore.Store::openFun{
       build => g ~> {
-        env = EnvHandle::create(g);
-        flags = FlagsHandle::create(g);
-        fs = FsHandle::create(g);
+        env = EnvHandle::create(g, scope.sub("env"));
+        flags = FlagsHandle::create(
+          g,
+          scope.sub("flags"),
+          scope.sub("extra"),
+          scope.sub("meta"),
+        );
+        fs = FsHandle::create(g, scope.sub("fs"));
         app = build(g, env, flags, fs);
         ReactiveCliHandles(env, flags, fs, app)
       },
       durability,
       profile => config.profile,
       sync => config.sync,
-      scopeName => config.scopeName,
+      scopeName => scope,
       named => slot,
     };
     mutable ReactiveCliSession(store, config)
