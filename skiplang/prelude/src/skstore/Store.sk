@@ -1046,19 +1046,22 @@ mutable class Store<Handles: frozen> private {
     | None() ->
       this.named match {
       | Some(slotName) ->
-        (res, nextProfile, onCommitActions) = runNamedContext(
+        res = runNamedContextWithCommitted(
           slotName,
           ctx -> {
             tx = TxContext::create(ctx);
             f(tx, handles);
             ctx.update();
-            r = onResult(ctx, handles);
-            (r, ctx.getProfile(), tx.drainOnCommit())
+            (ctx.getProfile(), tx.drainOnCommit())
+          },
+          (committedCtx, meta) -> {
+            (nextProfile, onCommitActions) = meta;
+            this.!currentProfile = nextProfile;
+            for (action in onCommitActions) action();
+            onResult(committedCtx, handles)
           },
           this.sync,
         );
-        this.!currentProfile = nextProfile;
-        for (action in onCommitActions) action();
         if (!this.closed) this.maybeCompactPersistent();
         res
       | None() ->
@@ -1068,15 +1071,19 @@ mutable class Store<Handles: frozen> private {
             tx = TxContext::create(ctx);
             f(tx, handles);
             ctx.update();
-            (ctx.clone(), ctx.getProfile(), tx.drainOnCommit())
+            (ctx.getProfile(), tx.drainOnCommit())
           },
           this.sync,
           this.fork,
-          Some(tuple -> resRef.set(Some(onResult(tuple.i0, handles)))),
+          None(),
+          Some((committedCtx, meta) -> {
+            (nextProfile, onCommitActions) = meta;
+            this.!currentProfile = nextProfile;
+            for (action in onCommitActions) action();
+            resRef.set(Some(onResult(committedCtx, handles)))
+          }),
         ) match {
-        | Success((_, nextProfile, onCommitActions)) ->
-          this.!currentProfile = nextProfile;
-          for (action in onCommitActions) action();
+        | Success _ ->
           if (!this.closed) this.maybeCompactPersistent();
           resRef.get().fromSome()
         | Failure(exn) -> throw exn
@@ -1278,6 +1285,22 @@ mutable class Store<Handles: frozen> private {
     force: Bool = false,
   }: Handles {
     this.reconcile(LambdaGraphBuilder(build)){force}
+  }
+
+  readonly fun isPersistent(): Bool {
+    this.durability.isPersistent()
+  }
+
+  // Detaches this Store handle without tearing down its graph scope or
+  // deleting its named persistent slot (for persistent stores whose cached
+  // state should survive across process exits).
+  mutable fun detach(): void {
+    if (this.closed) return void;
+    invariant(
+      !this.inLocalTx,
+      "Cannot detach Store during an active local transaction",
+    );
+    this.!closed = true
   }
 
   // Tears down the Store's graph scope (and removes the named persistent slot

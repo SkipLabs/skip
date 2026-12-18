@@ -3697,10 +3697,13 @@ mutable class Context private {
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
     ranDirs = SortedSet<DirName>[];
     telem = Telemetry.isEnabled();
+    logActive = Telemetry.logEnabled(Logger.Error());
     prevTelemId = if (telem) Telemetry.activeId() else 0;
-    prevTelemTick = if (telem) Telemetry.activeTick() else 0;
+    prevTelemTick = if (telem || logActive) Telemetry.activeTick() else 0;
+    if (telem || logActive) {
+      Telemetry.setTick(this.tick.value)
+    };
     tickTelemId = if (telem) {
-      Telemetry.setTick(this.tick.value);
       Telemetry.start("tick", 0, 0, prevTelemId)
     } else {
       0
@@ -3887,21 +3890,30 @@ mutable class Context private {
     } catch {
     | exn ->
       if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
-        Telemetry.crash(exn.getMessage())
+        crashMsg = try {
+          exn.getMessage()
+        } catch {
+        | _ -> "<exception.getMessage() failed>"
+        };
+        Telemetry.crash(crashMsg)
       };
       if (currentArrowTelemId != 0) {
         Telemetry.end(currentArrowTelemId, tickTelemId);
         !currentArrowTelemId = 0
       };
       if (tickTelemId != 0) {
-        Telemetry.end(tickTelemId, prevTelemId);
+        Telemetry.end(tickTelemId, prevTelemId)
+      };
+      if (telem || logActive) {
         Telemetry.setTick(prevTelemTick);
         Telemetry.flush()
       };
       throw exn
     };
     if (tickTelemId != 0) {
-      Telemetry.end(tickTelemId, prevTelemId);
+      Telemetry.end(tickTelemId, prevTelemId)
+    };
+    if (telem || logActive) {
       Telemetry.setTick(prevTelemTick);
       Telemetry.flush()
     };
@@ -5603,6 +5615,10 @@ mutable class Context private {
     this.dirs.maybeGet(dirName);
   }
 
+  readonly fun dirChangesAfter(start: Tick): SortedSet<DirName> {
+    this.dirs.getChangesAfter(start)
+  }
+
   readonly fun unsafeMaybeGetDirById(dirId: DirId): ?Dir {
     this.dirs.maybeGetById(dirId);
   }
@@ -7203,6 +7219,89 @@ untracked fun runNamedContext<T>(
   runNamedContextWithView(name, (ctx, _view) -> f(ctx), isSync, maxRetries)
 }
 
+// Run a mutation pass on an isolated named context and invoke `afterCommit`
+// exactly once AFTER the CAS commit succeeds, against the pinned committed
+// snapshot of `name`. Retried CAS attempts never invoke `afterCommit`.
+@allow_tracked_call
+private untracked fun runNamedContextWithCommitted<T, R>(
+  name: String,
+  f: mutable Context -> T,
+  afterCommit: (readonly Context, T) -> R,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): R {
+  invariant(
+    gHasContext(),
+    "runNamedContextWithCommitted requires initialized global Contexts (call gContextInit first)",
+  );
+  invariant(
+    maxRetries >= 1,
+    "runNamedContextWithCommitted requires maxRetries >= 1",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  attempts = 0;
+  loop {
+    !attempts = attempts + 1;
+    contexts0 = gUnsafeContextsGet();
+    transferContexts0 = false;
+    (resOpt, pinnedOpt, stillExists) = try {
+      (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
+      | None() -> invariant_violation(`Named context '${name}' does not exist`)
+      | Some(pair) -> pair
+      };
+      baseSeq = base.getMutationSeq();
+      mctx = base.mclone();
+      r = f(mctx);
+      if (mctx.getMutationSeq() == baseSeq) {
+        !transferContexts0 = true;
+        (Some(r), Some(contexts0), true)
+      } else {
+        committed = mctx.clone();
+        gGlobalLock();
+        contexts1: ?Contexts = None();
+        (pinnedAfterOpt, exists) = try {
+          c1 = gContextsGetNoLock();
+          !contexts1 = Some(c1);
+          curVerOpt = c1.namedVersions.maybeGet(name);
+          if (curVerOpt == Some(ver)) {
+            new_contexts = c1.withNamed(name, committed);
+            gContextsReplaceNoLock(new_contexts, sync);
+            (Some(gContextsGetNoLock()), true)
+          } else {
+            (None(), curVerOpt.isSome())
+          }
+        } finally {
+          gGlobalUnlock();
+          contexts1.each(gUnsafeFree);
+        };
+        pinnedAfterOpt match {
+        | Some(pinnedAfter) -> (Some(r), Some(pinnedAfter), true)
+        | None() -> (None(), None(), exists)
+        }
+      }
+    } finally {
+      if (!transferContexts0) {
+        gUnsafeFree(contexts0)
+      }
+    };
+    (resOpt, pinnedOpt) match {
+    | (Some(r), Some(pinned)) ->
+      return try {
+        afterCommit(pinned.maybeGetNamed(name).fromSome(), r)
+      } finally {
+        gUnsafeFree(pinned)
+      }
+    | _ -> void
+    };
+    if (!stillExists) {
+      invariant_violation(`Named context '${name}' was removed during update`)
+    };
+    if (attempts >= maxRetries) {
+      throw NamedContextContentionError(name, attempts)
+    }
+  }
+}
+
 @debug
 @export("SKIP_get_fork_context")
 fun getForkContext(contexts: Contexts, fork: ?String): Context {
@@ -7270,9 +7369,9 @@ fun runLocked(
   fork: ?String = None(),
 ): void {
   gContextInitIfMissing(initCtx, fork);
+  pos = newObstack();
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  pos = newObstack();
   (start, new, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
@@ -7292,21 +7391,26 @@ fun runLocked(
     (start, new, threshold)
   } catch {
   | exn ->
-    cexn = destroyObstackWithValue(pos, exn);
-    replaceExn(exn, cexn);
     gGlobalUnlock();
     gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
     throw cexn
   };
   gGlobalUnlock();
   newContexts = new.contexts;
-  actions = destroyObstackWithValue(pos, new.actions);
   try {
     newContexts.get(fork).notifyAll(start);
-    actions.each(fn -> fn());
-  } finally {
+    new.actions.each(fn -> fn());
+  } catch {
+  | exn ->
     gUnsafeFree(newContexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
   };
+  gUnsafeFree(newContexts);
+  destroyObstack(pos);
   if (compactThreshold > 0.0) {
     _ = Context::compactPersistentHeap(compactThreshold){sync}
   }
@@ -7715,6 +7819,7 @@ fun runWithResult<T>(
   isync: Bool = false,
   fork: ?String = None(),
   beforeNotify: ?(T -> void) = None(),
+  afterNotify: ?((readonly Context, T) -> void) = None(),
 ): Result<T, .Exception> {
   sync = UInt32::truncate(if (isync) 1 else 0);
   gGlobalLock();
@@ -7764,8 +7869,10 @@ fun runWithResult<T>(
   gGlobalUnlock();
   try {
     beforeNotify.each(fn -> fn(res));
-    new.contexts.get(fork).notifyAll(startTick);
+    committedCtx = new.contexts.get(fork);
+    committedCtx.notifyAll(startTick);
     new.actions.each(fn -> fn());
+    afterNotify.each(fn -> fn(committedCtx, res));
   } finally {
     gUnsafeFree(new.contexts);
   };
@@ -8657,15 +8764,15 @@ fun forkExists(name: String): Bool {
 
 fun withObstack<T: frozen>(f: () ~> T): T {
   pos = newObstack();
-  try {
-    res = f();
-    destroyObstackWithValue(pos, res)
+  res = try {
+    f()
   } catch {
   | exn ->
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
     throw cexn
-  }
+  };
+  destroyObstackWithValue(pos, res)
 }
 
 fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
@@ -8673,11 +8780,8 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
   state = initState;
   loop {
     pos = newObstack();
-    (nextState, keepGoing) = try {
-      res = f(state);
-      copied = destroyObstackWithValue(pos, res);
-      !state = collectObstackWithValueRaw(stateSaved, Box(copied.i0)).unbox();
-      (state, copied.i1)
+    res = try {
+      f(state)
     } catch {
     | exn ->
       cexn = destroyObstackWithValue(pos, exn);
@@ -8686,8 +8790,17 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
       replaceExn(cexn, cexn2);
       throw cexn2
     };
+    (nextRaw, keepGoing) = destroyObstackWithValue(pos, res);
     if (!keepGoing) {
-      return destroyObstackWithValue(stateSaved, nextState)
+      return destroyObstackWithValue(stateSaved, nextRaw)
+    };
+    !state = try {
+      collectObstackWithValueRaw(stateSaved, Box(nextRaw)).unbox()
+    } catch {
+    | exn ->
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      throw cexn
     }
   }
 }
@@ -8695,19 +8808,18 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
 fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
   contexts = gUnsafeContextsGet();
   pos = newObstack();
-  try {
+  res = try {
     context = contexts.get(fork).mclone();
-    res = f(context);
-    out = destroyObstackWithValue(pos, res);
-    gUnsafeFree(contexts);
-    out
+    f(context)
   } catch {
   | exn ->
+    gUnsafeFree(contexts);
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
-    gUnsafeFree(contexts);
     throw cexn
-  }
+  };
+  gUnsafeFree(contexts);
+  destroyObstackWithValue(pos, res)
 }
 
 // Run `f` on an ephemeral fork of `fork` outside the global lock, then merge

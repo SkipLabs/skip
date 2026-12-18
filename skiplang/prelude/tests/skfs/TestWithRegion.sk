@@ -180,7 +180,24 @@ fun testDeprecatedRegionHelpers(): void {
     };
     (step, st)
   });
-  T.expectEq(finalState, (2, 3))
+  T.expectEq(finalState, (2, 3));
+
+  // Verify non-empty initCtx.globals are applied on iteration 0 even when
+  // gContext already exists, without clobbering existing globals.
+  initWithGlobals = SKStore.Context::mcreate{};
+  initWithGlobals.setGlobal("DEPRECATED_RWGC_INIT_G", SKStore.IntFile(99));
+  SKStore.runWithGc(initWithGlobals.clone(), _context ~> SKStore.CStop());
+  initG = SKStore.runRead(context ~>
+    (
+      context.getGlobal("DEPRECATED_RWGC_INIT_G").map(v ->
+        SKStore.IntFile::type(v).value
+      ),
+      context.getGlobal("DEPRECATED_RWGC_STEP").map(v ->
+        SKStore.IntFile::type(v).value
+      ),
+    )
+  );
+  T.expectEq(initG, (Some(99), Some(2)))
 }
 
 module end;

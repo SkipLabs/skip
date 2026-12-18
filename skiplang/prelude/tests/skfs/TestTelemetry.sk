@@ -410,7 +410,98 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
     T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"crash\""), 1);
     T.expectEq(countLinesMatching(pCrashLines, "boom_parallel_crash"), 1);
     T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"start\""), 2);
-    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"end\""), 2)
+    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"end\""), 2);
+
+    // 5a. Forged / invalid / duplicate workerMerge handles must be safe no-ops.
+    Telemetry.workerMerge(0);
+    Telemetry.workerMerge(-1);
+    Telemetry.workerMerge(42);
+    Telemetry.workerMerge(0x7fffffff);
+
+    // 5b. Unmatched workerTake() must not steal or clear the enclosing buffer.
+    _ = Telemetry.drain();
+    Telemetry.info(() -> "outer_before_unmatched");
+    T.expectEq(Telemetry.workerTake(), 0);
+    outerAfterUnmatched = Telemetry.drain();
+    T.expectTrue(
+      outerAfterUnmatched.contains("outer_before_unmatched"),
+      `unmatched workerTake stole outer buffer: ${outerAfterUnmatched}`,
+    );
+
+    // 5c. Double workerMerge on a real handle is a safe no-op, and
+    // Telemetry.end(parentId) inside a worker must not pop enclosing span_stack.
+    _ = Telemetry.drain();
+    outerSpan = Telemetry.start("outer");
+    T.expectTrue(outerSpan > 0);
+    Telemetry.workerSetParent(outerSpan, 99, 0, 0);
+    Telemetry.info(() -> "inside_worker_msg");
+    // Attempting to end parent span from inside worker must be bounded by span_base.
+    Telemetry.end(outerSpan);
+    // Flush inside worker must be a no-op so events stay buffered for merge.
+    Telemetry.flush();
+    wHandle = Telemetry.workerTake();
+    T.expectTrue(wHandle > 0, "workerTake must return opaque positive handle");
+    T.expectEq(Telemetry.activeId(), outerSpan);
+    Telemetry.end(outerSpan);
+    T.expectEq(Telemetry.activeId(), 0);
+    Telemetry.workerMerge(wHandle);
+    // Second merge with the same handle must be a safe no-op.
+    Telemetry.workerMerge(wHandle);
+    workerMerged = Telemetry.drain();
+    T.expectEq(
+      countLinesMatching(parseNonEmptyLines(workerMerged), "inside_worker_msg"),
+      1,
+    );
+
+    // 5d. Logging-only mode (enabled => false, minLevel => Info) sets & restores tick.
+    Telemetry.configure{
+      enabled => false,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+    Telemetry.setTick(777);
+    logOnlyCtx = SKStore.Context::mcreate{};
+    loIn = logOnlyCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_logonly_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    _ = loIn.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      logOnlyCtx,
+      SKStore.DirName::create("/telem_logonly_out/"),
+      (_ctx, writer, key, values) ~> {
+        Telemetry.info(() -> "log_only_mapper");
+        for (v in values) writer.set(key, v)
+      },
+    );
+    _ = Telemetry.drain();
+    loIn.writeArray(logOnlyCtx, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+    logOnlyTick = logOnlyCtx.getTick().value;
+    logOnlyCtx.update();
+    T.expectEq(Telemetry.activeTick(), 777);
+    logOnlyOut = Telemetry.drain();
+    T.expectTrue(
+      logOnlyOut.contains("log_only_mapper"),
+      `logging-only update missed log: ${logOnlyOut}`,
+    );
+    T.expectTrue(
+      logOnlyOut.contains(`"tick":${logOnlyTick}`),
+      `logging-only update had wrong tick: ${logOnlyOut}`,
+    );
+    Telemetry.setTick(0);
+
+    // 5e. Out-of-range 64-bit FdSink (e.g. (1 << 32) | 1) must not truncate to fd 1.
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.FdSink((1.shl(32)).or(1)),
+    };
+    Telemetry.info(() -> "bad_fd_should_not_write_stdout");
+    Telemetry.flush()
   } finally {
     Telemetry.disable();
     _ = Telemetry.drain()
