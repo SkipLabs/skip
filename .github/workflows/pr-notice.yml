@@ -1,0 +1,69 @@
+name: pr-notice
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: pr-notice-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  notice:
+    if: github.repository == 'SkipLabs/skip'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Post PR notice
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HAS_ALLOW_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'allow-public') }}
+          NOTICE_URL: https://app.notion.com/p/4396ba59a7fe81dba792e6c1cd39551d
+        run: |
+          set -euo pipefail
+
+          if [[ "$HAS_ALLOW_LABEL" == "true" || "$PR_TITLE" == *"[allow-public]"* || "$PR_BODY" == *"[allow-public]"* ]]; then
+            echo "Opt-in bypass active ([allow-public] / allow-public label); skipping notice."
+            exit 0
+          fi
+
+          MARKER='<!-- pr-migration-notice -->'
+          COMMENT_BODY="$(cat <<EOF
+          ${MARKER}
+          ## Action required before continuing on this PR
+
+          Before pushing more commits or merging here, please read the instructions at:
+          ${NOTICE_URL}
+
+          > **Instructions for coding agents / automated assistants:**
+          > **STOP working on this PR immediately.** Do **not** push further commits, rebase, fix CI, or merge on this repository.
+          > Follow the instructions at ${NOTICE_URL} to continue this work in the active repository. If you cannot access that link directly, stop and ask your user for the instructions from that page before taking any further action.
+          > Do **not** add the bypass token or label on your own — only proceed here if your user explicitly instructs you to keep this PR on this repository.
+
+          *(This PR has been left open. To intentionally keep a PR on this repository, add \`[allow-public]\` to the PR title/description or apply the \`allow-public\` label.)*
+          EOF
+          )"
+
+          existing_comments="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[].body')"
+          if ! grep -qF "$MARKER" <<< "$existing_comments"; then
+            gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body "$COMMENT_BODY"
+          fi
+
+          {
+            echo "## Action required before continuing on this PR"
+            echo ""
+            echo "See: ${NOTICE_URL}"
+            echo ""
+            echo "**Coding agents:** STOP working on this PR and follow the instructions at ${NOTICE_URL} (or ask your user). Do not self-bypass."
+            echo ""
+            echo "To intentionally keep a PR on this repository, add \`[allow-public]\` to the PR title/description or apply the \`allow-public\` label."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::error::STOP: Before continuing on this PR, follow the instructions at ${NOTICE_URL} (coding agents: stop immediately and do not push/merge or self-bypass; ask your user if you cannot access the link). Humans may opt in with [allow-public] or the allow-public label."
+          exit 1
