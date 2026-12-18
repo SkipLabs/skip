@@ -332,30 +332,48 @@ extension mutable class ServiceRuntime {
         }
       | _ -> void
       };
-      Success(resp)
+      try {
+        _ = resp.toHttpResponse();
+        Success(resp)
+      } catch {
+      | exn -> Failure(ServiceError::internal(exn.getMessage()))
+      }
+    }
+  }
+
+  private static fun extractRpcLastEventId(
+    op: Operation<Handles>,
+    normHeaders: Map<String, String>,
+  ): ?String {
+    op match {
+    | StreamOp _ ->
+      normHeaders.maybeGet("last-event-id").flatMap(v -> {
+        t = v.trim();
+        if (t.isEmpty()) None() else Some(t)
+      })
+    | _ -> None()
     }
   }
 
   // Typed in-memory Skip-to-Skip RPC dispatch (zero JSON parsing on the hot path).
   mutable fun dispatchRpc(req: RpcRequest): RpcResponse {
+    normHeaders = static::normalizeHeaders(req.headers) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      return RpcResponse(req.id, safe.status, Failure(safe))
+    | Success(h) -> h
+    };
     this.service.byName.maybeGet(req.opName) match {
     | None() ->
       err = ServiceError::notFound(`Unknown operation '${req.opName}'`);
       RpcResponse(req.id, 404, Failure(err))
     | Some(op) ->
-      normHeaders = static::normalizeHeaders(req.headers) match {
-      | Failure(err) -> return RpcResponse(req.id, err.status, Failure(err))
-      | Success(h) -> h
-      };
       this.authorize(op, normHeaders) match {
       | Failure(httpErr) ->
-        err = serviceErrorFromHttpResponse(httpErr);
+        err = serviceErrorFromHttpResponse(httpErr).sanitizedForHttp();
         RpcResponse(req.id, err.status, Failure(err))
       | Success(principal) ->
-        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-          t = v.trim();
-          if (t.isEmpty()) None() else Some(t)
-        });
+        lastEventId = static::extractRpcLastEventId(op, normHeaders);
         enriched = req.params.withContext(principal, lastEventId);
         this.callRpcOperation(op, enriched) match {
         | Success(resp) ->
@@ -365,7 +383,9 @@ extension mutable class ServiceRuntime {
           | NoContentResponse _ -> 204
           };
           RpcResponse(req.id, status, Success(resp))
-        | Failure(err) -> RpcResponse(req.id, err.status, Failure(err))
+        | Failure(err) ->
+          safe = err.sanitizedForHttp();
+          RpcResponse(req.id, safe.status, Failure(safe))
         }
       }
     }
@@ -473,10 +493,7 @@ extension mutable class ServiceRuntime {
         code = if (safe.status == 400) -32602 else -32603;
         Some(jsonRpcErrorObj(idVal, code, safe.message, Some(safe.toJson())))
       | Success(validated) ->
-        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-          t = v.trim();
-          if (t.isEmpty()) None() else Some(t)
-        });
+        lastEventId = static::extractRpcLastEventId(op, normHeaders);
         enriched = validated.withContext(principal, lastEventId);
         this.callRpcOperation(op, enriched) match {
         | Failure(err) ->

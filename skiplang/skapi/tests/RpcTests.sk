@@ -587,4 +587,127 @@ fun testWave9JsonRpcIdAndReservedMethods(): void {
   }
 }
 
+@test
+fun testWave9RpcErrorSanitizationOpResponseAndLastEventIdScoping(): void {
+  b = Skapi.ServiceBuilder::create("rpc-sec", "1.0.0", "RPC security", _ ~> 0);
+  _ = b
+    .query("boom", "throws secret", Array[], (_, _, _) ~> {
+      invariant_violation("secret:/internal/rpc/path")
+    })
+    .query("err999", "returns out-of-range error", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(999, "oob", "secret details"))
+    )
+    .queryResponse("badStatus", "returns status 999", Array[], (_, _, _) ~>
+      Success(Skapi.JsonResponse(JSON.Bool(true), 999))
+    )
+    .queryResponse("badHeader", "returns CRLF header", Array[], (_, _, _) ~>
+      Success(
+        Skapi.JsonResponse(
+          JSON.Bool(true),
+          200,
+          Map["X-Test" => "ok\r\nX-Evil: 1"],
+        ),
+      )
+    )
+    .query("checkCursorQuery", "reports lastEventId", Array[], (_, _, p) ~>
+      Success(JSON.String(p.lastEventId.default("none")))
+    )
+    .stream("checkCursorStream", "reports lastEventId", Array[], (_, _, p) ~>
+      Success(Array[(JSON.String(p.lastEventId.default("none")) : JSON.Value)])
+    );
+  rt = b.build().open{};
+  try {
+    // 1. Duplicate security headers rejected with 400 in dispatchRpc even on
+    //    unknown operation names, and rejected with -32600 in dispatchJsonRpc.
+    dupHdrs = Map["Authorization" => "Bearer a", "authorization" => "Bearer b"];
+    dupRpc = rt.dispatchRpc(
+      Skapi.RpcRequest("dup-1", "doesNotExist", Skapi.Params::empty(), dupHdrs),
+    );
+    T.expectEq(dupRpc.status, 400);
+    dupJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"doesNotExist","id":1}`,
+        dupHdrs,
+      ),
+    ).expectObject();
+    T.expectEq(dupJson["error"].expectObject()["code"].expectInt(), -32600);
+
+    // 2. Internal 5xx exceptions and out-of-range ServiceErrors sanitized in
+    //    dispatchRpc (and dispatchJsonRpc).
+    boomRpc = rt.dispatchRpc(Skapi.RpcRequest("b-1", "boom"));
+    T.expectEq(boomRpc.status, 500);
+    T.expectEq(boomRpc.result.fromFailure().message, "Internal server error");
+    T.expectFalse(boomRpc.result.fromFailure().message.contains("secret:"));
+
+    oobRpc = rt.dispatchRpc(Skapi.RpcRequest("oob-1", "err999"));
+    T.expectEq(oobRpc.status, 500);
+    T.expectEq(oobRpc.result.fromFailure().message, "Internal server error");
+    T.expectFalse(oobRpc.result.fromFailure().message.contains("secret"));
+
+    boomJson = JSON.decode(
+      rt.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"boom","id":2}`),
+    ).expectObject();
+    T.expectEq(boomJson["error"].expectObject()["code"].expectInt(), -32603);
+    T.expectFalse(boomJson.encode().contains("secret:"));
+
+    // 3. Invalid OpResponse status (999) and CRLF headers rejected as 500 / -32603.
+    for (opName in Array["badStatus", "badHeader"]) {
+      badRpc = rt.dispatchRpc(Skapi.RpcRequest(`bad-${opName}`, opName));
+      T.expectEq(badRpc.status, 500);
+      T.expectEq(badRpc.result.fromFailure().code, "internal_error");
+
+      badJson = JSON.decode(
+        rt.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"${opName}","id":3}`),
+      ).expectObject();
+      T.expectEq(badJson["error"].expectObject()["code"].expectInt(), -32603)
+    };
+
+    // 4. Last-Event-ID scoped strictly to StreamOp in both dispatchRpc & dispatchJsonRpc.
+    cursorHdr = Map["Last-Event-ID" => "ev-7"];
+    qRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "q-1",
+        "checkCursorQuery",
+        Skapi.Params::empty(),
+        cursorHdr,
+      ),
+    );
+    T.expectEq(
+      JSON.decode(qRpc.result.fromSuccess().encodeText()).expectString(),
+      "none",
+    );
+    sRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "s-1",
+        "checkCursorStream",
+        Skapi.Params::empty(),
+        cursorHdr,
+      ),
+    );
+    T.expectEq(
+      JSON.decode(sRpc.result.fromSuccess().encodeText())
+        .expectArray()
+        .value[0].expectString(),
+      "ev-7",
+    );
+
+    qJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"checkCursorQuery","id":4}`,
+        cursorHdr,
+      ),
+    ).expectObject();
+    T.expectEq(qJson["result"].expectString(), "none");
+    sJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"checkCursorStream","id":5}`,
+        cursorHdr,
+      ),
+    ).expectObject();
+    T.expectEq(sJson["result"].expectArray().value[0].expectString(), "ev-7")
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
