@@ -198,6 +198,7 @@ private class SysStageSpecFile(
   profile: Profile,
   clonePolicy: ?ClonePolicy,
   peerGroup: ?String = None(),
+  peerGroupOverlay: Bool = false,
 ) extends File uses Equality
 
 private class SysStageStateFile(
@@ -1288,6 +1289,28 @@ mutable class ContextGraph private {
     }
   }
 
+  readonly fun stageClonePolicy(id: String): ?ClonePolicy {
+    extract = (optSys: ?Context) ->
+      optSys.flatMap(sysCtx ->
+        sysStagesHandle().unsafeMaybeGet(sysCtx, SID(id)).flatMap(spec ->
+          spec.clonePolicy.map(cp ->
+            ClonePolicy{
+              sourceStage => String::fromChars(
+                cp.sourceStage.chars().toArray(),
+              ),
+              rebaseAfterCommonEdits => cp.rebaseAfterCommonEdits,
+              overlay => cp.overlay,
+            }
+          )
+        )
+      );
+    if (this.durability.isPersistent()) {
+      withSystemContext(this.slotPrefix, extract)
+    } else {
+      extract(this.localSysCtx)
+    }
+  }
+
   readonly fun hasStage(id: String): Bool {
     this.stages.containsKey(id)
   }
@@ -1822,6 +1845,7 @@ mutable class ContextGraph private {
             spec.profile,
             spec.clonePolicy,
             spec.peerGroup.map(pg -> pg.group),
+            spec.peerGroup.maybe(false, pg -> pg.useOverlay),
           ),
         ],
       )
@@ -1927,6 +1951,40 @@ mutable class ContextGraph private {
         bestOpt.each(p -> groupPrimaries.set(g, p.i1))
       }
     };
+    // Track per-group `(useOverlay, rebaseAfterCommonEdits)` policy across
+    // surviving persisted peers and registered stages so Pass 2 demotions
+    // preserve overlay peer-group semantics instead of falling back to
+    // non-overlay clone defaults.
+    groupOverlayPolicy = mutable Map<String, (Bool, Int)>[];
+    for (existingId in prevStageIds) {
+      if (
+        !removedIdSet.contains(existingId) &&
+        !this.stages.containsKey(existingId)
+      ) {
+        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
+          ps.peerGroup.each(g ->
+            ps.clonePolicy match {
+            | Some(cp) ->
+              groupOverlayPolicy.set(g, (cp.overlay, cp.rebaseAfterCommonEdits))
+            | None() if (ps.peerGroupOverlay) ->
+              if (!groupOverlayPolicy.containsKey(g)) {
+                groupOverlayPolicy.set(g, (true, 0))
+              }
+            | None() -> void
+            }
+          )
+        )
+      }
+    };
+    for (id in this.stageOrder) {
+      this.stages[id].peerGroup.each(pg ->
+        groupOverlayPolicy.set(
+          pg.group,
+          (pg.useOverlay, pg.rebaseAfterCommonEdits),
+        )
+      )
+    };
+
     // Pass 2: re-home each unregistered peer onto the group primary unless
     // doing so would create a cycle (`existingId` is a mount ancestor of
     // `primaryId`), in which case promote `existingId` to standalone.
@@ -1940,8 +1998,27 @@ mutable class ContextGraph private {
       ) ->
         Some(
           cpOpt match {
-          | Some(cp) -> cp with {sourceStage => primaryId}
-          | None() -> ClonePolicy{sourceStage => primaryId}
+          | Some(cp) ->
+            groupOverlayPolicy.maybeGet(g) match {
+            | Some((useOverlay, rebaseAfter)) ->
+              cp with {
+                sourceStage => primaryId,
+                overlay => useOverlay,
+                rebaseAfterCommonEdits => rebaseAfter,
+              }
+            | None() -> cp with {sourceStage => primaryId}
+            }
+          | None() ->
+            (useOverlay, rebaseAfter) = groupOverlayPolicy
+              .maybeGet(g)
+              .default(
+                (ps.peerGroupOverlay, if (ps.peerGroupOverlay) 0 else 64),
+              );
+            ClonePolicy{
+              sourceStage => primaryId,
+              rebaseAfterCommonEdits => rebaseAfter,
+              overlay => useOverlay,
+            }
           },
         )
       | _ -> None()

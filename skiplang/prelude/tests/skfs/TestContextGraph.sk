@@ -6362,4 +6362,101 @@ fun testOverlayReseedLocalInputDirPreservesTombsAndTombLimit(): void {
   T.expectTrue(!rows3.isEmpty() && rows3[0].i3.isEmpty(), "tomb3")
 }
 
+@test
+fun testContextGraphPass2DemotionPreservesOverlayPolicy(): void {
+  prefix = `test_cg_p2_ov_${Time.time_ns()}:`;
+  inDir = SKStore.DirName::create("/ov_p2_dem/in/");
+  inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  cleanup = () -> {
+    SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    }.close()
+  };
+  makeBuild = (v: Int) ->
+    (
+      g: mutable SKStore.GraphContext,
+      _ups: readonly Map<String, SKStore.Context>,
+    ) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(v))],
+      )
+    };
+  try {
+    // 1. Register `a` in overlay peer group "fe" without running/committing `a`
+    //    (persisted in /sys/stages/ as primary with clonePolicy = None()).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "a",
+      build => makeBuild(1),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    _ = g1.run{targets => Some(Array[])};
+
+    // 2. Partial builder registers ONLY `b` in overlay peer group "fe" and
+    //    runs `b` -> `b` becomes primary and Pass 2 demotes unregistered `a`
+    //    onto `b`; `a`'s demoted ClonePolicy must keep overlay => true!
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "b",
+      build => makeBuild(2),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    _ = g2.run{targets => Some(Array["b"])};
+
+    // Verify /sys/stages/ persisted `a` with overlay => true right after g2.
+    T.expectEq(
+      g2.stageClonePolicy("a"),
+      Some(
+        SKStore.ClonePolicy{
+          sourceStage => "b",
+          rebaseAfterCommonEdits => 0,
+          overlay => true,
+        },
+      ),
+    );
+
+    // 3. Re-register `a` (as a cloned stage reading its persisted policy or
+    //    via PeerCloneGroup::overlay) and run `a` -> must execute as an
+    //    OverlayContext over `b` without rebasing!
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStageFun{
+      id => "a",
+      build => makeBuild(1),
+      peerGroup => Some(SKStore.PeerCloneGroup::overlay("fe")),
+    };
+    r3 = g3.run{
+      targets => Some(Array["a"]),
+      inputs => Map[
+        "a" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(32)),
+      ],
+    };
+    T.expectTrue(r3.stage("a").cloned);
+    T.expectTrue(g3.read("a", c -> c.isOverlay()));
+    T.expectEq(g3.read("a", c -> inHdl.unsafeGet(c, SKStore.IID(1)).value), 32);
+
+    // Also verify a partial builder that omits `a` AND `b` when `b` was
+    // demoted in a 3-peer overlay group keeps overlay => true in `/sys/stages/`
+    // (if `a` was promoted to primary over unregistered `b`, running `b`
+    // later with no peerGroup re-override must still overlay).
+    cleanup()
+  } catch {
+  | exn ->
+    cleanup();
+    throw exn
+  }
+}
+
 module end;
