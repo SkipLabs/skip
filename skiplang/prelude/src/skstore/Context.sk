@@ -8429,6 +8429,8 @@ private fun dirKeyEntriesEqual(
 
 class DefaultForkSynchronizer(
   conflictPolicy: ForkConflictPolicy = FCPReject(),
+  ignoredInputDirs: SortedSet<DirName> = SortedSet[],
+  updateWrapper: ?((mutable Context, () -> void) ~> void) = None(),
 ) extends ForkSynchronizer {
   fun replacesForkPostponables(): Bool {
     true
@@ -8475,6 +8477,7 @@ class DefaultForkSynchronizer(
     deletedMapperDirs = mutable Vector<(DirName, ArrowKey, Tick)>[];
     changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
+      if (this.ignoredInputDirs.contains(dirName)) continue;
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
         // Directory deleted in the fork. Deletions of mapper-owned subdirs
@@ -8547,6 +8550,14 @@ class DefaultForkSynchronizer(
 
         (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
         | None() ->
+          // Overlay shell attached by `advanceBase`: if the fork wrote no local
+          // overrides or feeds on this dir, let the caller's `advanceBase`
+          // attach the live overlay shell instead of rejecting on the base
+          // dir's tick or shadowing it with an empty detached input dir.
+          if (forkLocalOnly) {
+            if (forkKeys.isEmpty() && !hasNewFeed) continue;
+            return Failure(ConcurrentFork())
+          };
           // Never resurrect a pre-existing input dir that origin deleted after `since`.
           if (
             forkDir.created < since ||
@@ -8748,7 +8759,10 @@ class DefaultForkSynchronizer(
       merged.setWatchedArrows(watchSet)
     };
     try {
-      merged.update()
+      this.updateWrapper match {
+      | Some(wrap) -> wrap(merged, () -> merged.update())
+      | None() -> merged.update()
+      }
     } catch {
     | exn ->
       _ = merged.takeWatchedArrows();

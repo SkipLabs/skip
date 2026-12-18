@@ -2690,4 +2690,776 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
   T.expectEq(cbCalls.value, 1)
 }
 
+@test
+fun testContextGraphForkClosedMetaAccessorsAndPersistentPropagate(): void {
+  graph = makeFourStageChain();
+  _ = graph.run{};
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, kCgfAIn);
+
+  fk1 = graph.fork{stages => Some(Array["a"])};
+  fk1.discard();
+  metaThrew = false;
+  try {
+    _ = fk1.baseMeta("a")
+  } catch {
+  | _ -> !metaThrew = true
+  };
+  T.expectTrue(metaThrew, "baseMeta must throw after discard()");
+  specThrew = false;
+  try {
+    _ = fk1.stageSpec("a")
+  } catch {
+  | _ -> !specThrew = true
+  };
+  T.expectTrue(specThrew, "stageSpec must throw after discard()");
+
+  fk2 = graph.fork{stages => Some(Array["a"])};
+  _ = fk2.run{
+    inputs => Map["a" => tx ~> tx.set(aH, SKStore.IID(2), SKStore.IntFile(5))],
+  };
+  T.expectTrue(fk2.merge{propagateDownstream => true}.isSuccess());
+  metaAfterMerge = false;
+  try {
+    _ = fk2.baseMeta("a")
+  } catch {
+  | _ -> !metaAfterMerge = true
+  };
+  T.expectTrue(metaAfterMerge, "baseMeta must throw after merge()");
+  specAfterMerge = false;
+  try {
+    _ = fk2.stageSpec("a")
+  } catch {
+  | _ -> !specAfterMerge = true
+  };
+  T.expectTrue(specAfterMerge, "stageSpec must throw after merge()");
+  graph.close()
+}
+
+@test
+fun testContextGraphForkClonedDisjointOverridesUnionAndRebase(): void {
+  inDir = SKStore.DirName::create("/cgf_co/in/");
+  outDir = SKStore.DirName::create("/cgf_co/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value * 2))
+        },
+      )
+    },
+  };
+  graph.addClonedStage{
+    id => "cl",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "base",
+      rebaseAfterCommonEdits => 0,
+      overlay => false,
+    },
+  };
+  _ = graph.run{};
+
+  // Case A: neither parent nor fork has `/__cg_clone_overrides__/` yet.
+  // Concurrent disjoint local writes on `cl` must merge cleanly under FCPReject.
+  fk1 = graph.fork{stages => Some(Array["cl"])};
+  _ = fk1.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["cl"]),
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  };
+  T.expectTrue(
+    fk1.merge{}.isSuccess(),
+    "Case A: first local override on both parent and fork must merge cleanly",
+  );
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(40));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 3)), Some(60));
+
+  // Case B: `/__cg_clone_overrides__/` already exists; concurrent disjoint writes
+  // under both FCPReject and FCPLastWriteWins must union override keys so a
+  // subsequent forceRebase preserves ALL parent and fork overrides!
+  fk2 = graph.fork{stages => Some(Array["cl"])};
+  _ = fk2.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(4), SKStore.IntFile(40)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["cl"]),
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(5), SKStore.IntFile(50)),
+    ],
+  };
+  T.expectTrue(
+    fk2
+      .merge{
+        synchronizer => SKStore.DefaultGraphForkSynchronizer(
+          SKStore.FCPLastWriteWins(),
+        ),
+      }
+      .isSuccess(),
+    "Case B: existing clone overrides must union cleanly",
+  );
+
+  // Trigger a forceRebase on `cl` after mutating `base`: all 4 local overrides
+  // (keys 2, 3, 4, 5) must survive rebase alongside updated base key 1!
+  graph.forceRebase("cl");
+  _ = graph.run{
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(11)),
+    ],
+  };
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(22));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(40));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 3)), Some(60));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 4)), Some(80));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 5)), Some(100));
+  graph.close()
+}
+
+@test
+fun testContextGraphForkOverlayNewBaseDirDoesNotShadow(): void {
+  inDir = SKStore.DirName::create("/cgf_ovnew/in/");
+  extraDir = SKStore.DirName::create("/cgf_ovnew/extra/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  extraH = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    extraDir,
+  );
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    },
+  };
+  graph.addOverlayStage{id => "ov", baseStage => "base"};
+  _ = graph.run{};
+
+  // Full-graph fork: `base` creates a brand-new input dir `/cgf_ovnew/extra/`
+  // and `ov` runs `advanceBase(base)` attaching it as an overlay shell.
+  fk = graph.fork{};
+  _ = fk.run{
+    inputs => Map[
+      "base" => tx ~> {
+        _ = tx
+          .unsafeContext()
+          .mkdir(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            extraDir,
+            Array[(SKStore.IID(1), SKStore.IntFile(42))],
+          )
+      },
+    ],
+  };
+
+  // Concurrently on parent, mutate a disjoint key on `base` and run `base`+`ov`.
+  _ = graph.run{
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  };
+
+  // Merge MUST succeed and `ov` MUST see `extraDir[1] == 42` via its live
+  // overlay shell (NOT fail with ConcurrentFork and NOT shadow with an empty dir).
+  T.expectTrue(
+    fk.merge{}.isSuccess(),
+    "overlay merge with newly-created base input dir must succeed",
+  );
+  T.expectEq(
+    graph.read("base", ctx ->
+      extraH.unsafeMaybeGet(ctx, SKStore.IID(1)).map(f -> f.value)
+    ),
+    Some(42),
+  );
+  T.expectEq(
+    graph.read("ov", ctx ->
+      extraH.unsafeMaybeGet(ctx, SKStore.IID(1)).map(f -> f.value)
+    ),
+    Some(42),
+  );
+  graph.close()
+}
+
+@test
+fun testContextGraphForkPreservesCloneRebaseTracking(): void {
+  inDir = SKStore.DirName::create("/cgf_rt/in/");
+  outDir = SKStore.DirName::create("/cgf_rt/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value * 10))
+        },
+      )
+    },
+  };
+  graph.addClonedStage{
+    id => "cl",
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "base",
+      rebaseAfterCommonEdits => 2,
+      overlay => false,
+    },
+  };
+  _ = graph.run{};
+
+  // Fork `cl` and write a local override key 2.
+  fk = graph.fork{stages => Some(Array["cl"])};
+  _ = fk.run{
+    inputs => Map[
+      "cl" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(9)),
+    ],
+  };
+
+  // Meanwhile on parent, accumulate 2 edits on `base` (hitting
+  // rebaseAfterCommonEdits == 2) without running `cl` yet.
+  _ = graph.run{
+    targets => Some(Array["base"]),
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(2)),
+    ],
+  };
+  _ = graph.run{
+    targets => Some(Array["base"]),
+    inputs => Map[
+      "base" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(3)),
+    ],
+  };
+
+  // Merging `fk` does NOT rebase `cl`, so it MUST NOT overwrite
+  // `cl`'s stored sourceEditCount/sourceLineageGen!
+  T.expectTrue(fk.merge{}.isSuccess());
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(10));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(90));
+
+  // Next parent run MUST still detect that `base` is 2 edits ahead and rebase
+  // `cl` (picking up base key 1 == 3 -> 30 while preserving local override 2 -> 90)!
+  rAfter = graph.run{};
+  T.expectTrue(
+    rAfter.stats["cl"].rebased,
+    "fork merge on non-overlay clone must not suppress pending rebaseAfterCommonEdits",
+  );
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 1)), Some(30));
+  T.expectEq(graph.read("cl", ctx -> cgfReadInt(ctx, outDir, 2)), Some(90));
+  graph.close()
+}
+
+@test
+fun testContextGraphForkOnCommitAndWaveAtomicity(): void {
+  aInDir = SKStore.DirName::create("/cgf_wa/a/in/");
+  aFeedDir = SKStore.DirName::create("/cgf_wa/a/feed/");
+  bMntDir = SKStore.DirName::create("/cgf_wa/b/mnt/");
+  bOutDir = SKStore.DirName::create("/cgf_wa/b/out/");
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aInDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      aIn = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.feed(aIn, Some(aFeedDir))
+    },
+  };
+  graph.addStageFun{
+    id => "b",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "a",
+        sourceFeed => aFeedDir,
+        mountName => bMntDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      mA = g.mountFeed(
+        bMntDir,
+        ups["a"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          aFeedDir,
+        ),
+      );
+      _ = g.map(
+        mA,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bOutDir,
+        (_r, w, k, vs) ~> {
+          v = vs.next().fromSome().value;
+          if (v < 0) throw CgfTestBoom("negative value rejected in wave 2");
+          w.set(k, SKStore.IntFile(v * 3))
+        },
+      )
+    },
+  };
+  _ = graph.run{};
+
+  // 1. Wave 2 throws -> Wave 1 mutation on `a` MUST NOT persist inside `fk`,
+  //    and Wave 1's `onCommit` callback MUST NOT be buffered!
+  markerPath = `/tmp/skip_cgf_oncommit_${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(markerPath, "");
+  try {
+    fk = graph.fork{};
+    threw = false;
+    try {
+      _ = fk.run{
+        inputs => Map[
+          "a" => tx ~> {
+            tx.set(aH, SKStore.IID(1), SKStore.IntFile(-5));
+            tx.onCommit(() ~> {
+              prev = FileSystem.readTextFile(markerPath);
+              FileSystem.writeTextFile(markerPath, prev + "boom,")
+            })
+          },
+        ],
+      }
+    } catch {
+    | CgfTestBoom _ -> !threw = true
+    | exn -> throw exn
+    };
+    T.expectTrue(threw, "wave 2 must throw CgfTestBoom");
+    T.expectEq(
+      fk.read("a", ctx -> cgfReadInt(ctx, aInDir, 1)),
+      Some(1),
+      "wave 1 mutation must be rolled back on wave 2 failure",
+    );
+    T.expectTrue(
+      fk.mutatedStageIds().isEmpty(),
+      "failed fork.run must leave mutatedStageIds empty",
+    );
+
+    // 2. Discarded fork MUST NOT run buffered onCommit callbacks.
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> {
+          tx.set(aH, SKStore.IID(1), SKStore.IntFile(7));
+          tx.onCommit(() ~> {
+            prev = FileSystem.readTextFile(markerPath);
+            FileSystem.writeTextFile(markerPath, prev + "disc,")
+          })
+        },
+      ],
+    };
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire before merge",
+    );
+    fk.discard();
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire on discard",
+    );
+
+    // 3. Successful merge MUST fire buffered onCommit callbacks once (and only
+    //    after merge succeeds, not on a failed conflicting merge).
+    fk2 = graph.fork{};
+    _ = fk2.run{
+      inputs => Map[
+        "a" => tx ~> {
+          tx.set(aH, SKStore.IID(1), SKStore.IntFile(8));
+          tx.onCommit(() ~> {
+            prev = FileSystem.readTextFile(markerPath);
+            FileSystem.writeTextFile(markerPath, prev + "ok,")
+          })
+        },
+      ],
+    };
+    T.expectEq(FileSystem.readTextFile(markerPath), "");
+    // Conflicting parent write causes StrictGraphForkSynchronizer merge to fail ->
+    // onCommit must NOT fire yet.
+    _ = graph.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(aH, SKStore.IID(2), SKStore.IntFile(99)),
+      ],
+    };
+    T.expectTrue(
+      fk2
+        .merge{synchronizer => SKStore.StrictGraphForkSynchronizer()}
+        .isFailure(),
+    );
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "",
+      "onCommit must not fire on failed merge",
+    );
+
+    // Default 3-way merge succeeds (disjoint keys 1 vs 2) -> onCommit fires now!
+    T.expectTrue(fk2.merge{}.isSuccess());
+    T.expectEq(
+      FileSystem.readTextFile(markerPath),
+      "ok,",
+      "onCommit must fire once on successful merge",
+    );
+    T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 1)), Some(24));
+    T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 2)), Some(297))
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", markerPath]);
+    graph.close()
+  }
+}
+
+@test
+fun testContextGraphForkWrapUpdateInvokedOnMerge(): void {
+  inDir = SKStore.DirName::create("/cgf_wu/in/");
+  outDir = SKStore.DirName::create("/cgf_wu/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+  wrapLog = `/tmp/skip_cgf_wrap_${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(wrapLog, "");
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    wrapUpdate => Some((_ctx, f) ~> {
+      prev = FileSystem.readTextFile(wrapLog);
+      FileSystem.writeTextFile(wrapLog, prev + "W");
+      f()
+    }),
+    postUpdate => Some(ctx ~> {
+      ctx.setGlobal("cgf_wu_post", SKStore.IntFile(1))
+    }),
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        outDir,
+        (_r, w, k, vs) ~> {
+          w.set(k, SKStore.IntFile(vs.next().fromSome().value + 1))
+        },
+      )
+    },
+  };
+  try {
+    _ = graph.run{};
+    fk = graph.fork{};
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+      ],
+    };
+    _ = graph.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(3), SKStore.IntFile(30)),
+      ],
+    };
+    // Clear log right before divergent 3-way merge so we verify wrapUpdate runs
+    // during DefaultForkSynchronizer + postUpdate on merge!
+    FileSystem.writeTextFile(wrapLog, "");
+    T.expectTrue(fk.merge{}.isSuccess());
+    T.expectTrue(
+      FileSystem.readTextFile(wrapLog).length() >= 2,
+      "wrapUpdate must wrap both DefaultForkSynchronizer.update() and postUpdate on merge",
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", wrapLog]);
+    graph.close()
+  }
+}
+
+@test
+fun testContextGraphForkMergeDoesNotPoisonReconciledInSession(): void {
+  prefix = `cgf_rec_${Ksuid::create()}_`;
+  inDir = SKStore.DirName::create("/cgf_rec/in/");
+  outDir = SKStore.DirName::create("/cgf_rec/out/");
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
+
+  g1 = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  g2 = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  try {
+    // Builder v1: out = in + 1
+    g1.addStageFun{
+      id => "a",
+      build => (g, _) ~> {
+        inp = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          inDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.map(
+          inp,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> {
+            w.set(k, SKStore.IntFile(vs.next().fromSome().value + 1))
+          },
+        )
+      },
+    };
+    _ = g1.run{};
+    T.expectEq(g1.read("a", ctx -> cgfReadInt(ctx, outDir, 1)), Some(11));
+
+    // Builder v2: out = in + 100
+    g2.addStageFun{
+      id => "a",
+      build => (g, _) ~> {
+        inp = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          inDir,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.map(
+          inp,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          outDir,
+          (_r, w, k, vs) ~> {
+            w.set(k, SKStore.IntFile(vs.next().fromSome().value + 100))
+          },
+        )
+      },
+    };
+
+    // Call fork() + merge() on g2 BEFORE g2.run().
+    fk = g2.fork{};
+    _ = fk.run{
+      inputs => Map[
+        "a" => tx ~> tx.set(inH, SKStore.IID(2), SKStore.IntFile(20)),
+      ],
+    };
+    T.expectTrue(fk.merge{}.isSuccess());
+
+    // Subsequent g2.run() MUST still reconcile Builder v2 instead of thinking
+    // v2 was already reconciled by the fork merge!
+    _ = g2.run{};
+    T.expectEq(
+      g2.read("a", ctx -> cgfReadInt(ctx, outDir, 1)),
+      Some(110),
+      "hot-reloaded StageBuilder v2 must reconcile after pre-run fork merge",
+    );
+    T.expectEq(g2.read("a", ctx -> cgfReadInt(ctx, outDir, 2)), Some(120))
+  } finally {
+    g2.close()
+  }
+}
+
+@test
+fun testContextGraphForkStrictRejectsUntouchedParentChangedStage(): void {
+  aDir = SKStore.DirName::create("/cgf_strict/a/");
+  zDir = SKStore.DirName::create("/cgf_strict/z/");
+  aH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aDir);
+  zH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, zDir);
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "z",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        zDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    },
+  };
+  _ = graph.run{};
+
+  // Fork contains both `a` and `z`. Fork mutates ONLY `z`, while parent
+  // concurrently mutates `a` (untouched by fork).
+  fk = graph.fork{};
+  _ = fk.run{
+    targets => Some(Array["z"]),
+    inputs => Map["z" => tx ~> tx.set(zH, SKStore.IID(1), SKStore.IntFile(20))],
+  };
+  _ = graph.run{
+    targets => Some(Array["a"]),
+    inputs => Map["a" => tx ~> tx.set(aH, SKStore.IID(1), SKStore.IntFile(2))],
+  };
+
+  // StrictGraphForkSynchronizer MUST reject because `a` in S advanced on parent!
+  strictRes = fk.merge{synchronizer => SKStore.StrictGraphForkSynchronizer()};
+  strictRes match {
+  | Failure(SKStore.GraphForkConflict(sid, _)) -> T.expectEq(sid, "a")
+  | _ ->
+    T.fail(
+      "StrictGraphForkSynchronizer must reject untouched parent-changed stage in S",
+    )
+  };
+
+  // DefaultGraphForkSynchronizer still merges cleanly, preserving parent's `a`
+  // and committing fork's `z`.
+  T.expectTrue(fk.merge{}.isSuccess());
+  T.expectEq(graph.read("a", ctx -> cgfReadInt(ctx, aDir, 1)), Some(2));
+  T.expectEq(graph.read("z", ctx -> cgfReadInt(ctx, zDir, 1)), Some(20));
+  graph.close()
+}
+
+@test
+fun testContextGraphForkLazyMountSyncCommitsNewUnobservedKeys(): void {
+  aInDir = SKStore.DirName::create("/cgf_lm/a/in/");
+  aLazyDir = SKStore.DirName::create("/cgf_lm/a/lazy/");
+  aWarmDir = SKStore.DirName::create("/cgf_lm/a/warm/");
+  bMntDir = SKStore.DirName::create("/cgf_lm/b/mnt/");
+  bTrigDir = SKStore.DirName::create("/cgf_lm/b/trig/");
+  bOutDir = SKStore.DirName::create("/cgf_lm/b/out/");
+  aInH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aInDir);
+  bLmH = SKStore.LazyMountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    bMntDir,
+  );
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      lz = g.lazy(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aLazyDir,
+        (r, _, k) ~> {
+          v = r.maybeGet(inp, k).map(f -> f.value).default(0);
+          Array[SKStore.IntFile(v * 2)]
+        },
+      ){collect => false};
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aWarmDir,
+        (r, w, k, _) ~> {
+          r.maybeGet(lz, k).each(f -> w.set(k, f))
+        },
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "b",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "a",
+        sourceDir => aLazyDir,
+        mountName => bMntDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      lm = g.mountLazy(
+        bMntDir,
+        ups["a"],
+        aLazyDir,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+      );
+      trig = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bTrigDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      _ = g.map(
+        trig,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bOutDir,
+        (r, w, k, _) ~> {
+          // Only observes key 1! Key 2 is unobserved.
+          v = r.maybeGet(lm, SKStore.IID(1)).map(f -> f.value).default(-1);
+          w.set(k, SKStore.IntFile(v))
+        },
+      )
+    },
+  };
+  _ = graph.run{};
+  T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bOutDir, 1)), Some(20));
+
+  // Partial fork run on `a` ONLY (does NOT run `b`): warms unobserved key 2!
+  fk = graph.fork{};
+  _ = fk.run{
+    targets => Some(Array["a"]),
+    inputs => Map[
+      "a" => tx ~> tx.set(aInH, SKStore.IID(2), SKStore.IntFile(25)),
+    ],
+  };
+  T.expectTrue(fk.merge{}.isSuccess());
+
+  // `syncStageMountsAndOverlay` must have committed the updated
+  // `LazyMountBaseFile` on `b` so unobserved key 2 is visible via `unsafePeek`!
+  T.expectEq(
+    graph.read("b", ctx ->
+      bLmH.unsafePeek(ctx, SKStore.IID(2)).map(arr -> arr[0].value)
+    ),
+    Some(50),
+  );
+  graph.close()
+}
+
 module end;
