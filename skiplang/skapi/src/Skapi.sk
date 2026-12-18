@@ -642,6 +642,25 @@ class JobRecord(
   }
 }
 
+// Allocate a Ksuid job id that `exists` reports as unused, retrying up to
+// 8 times before failing. Guarding allocation against collisions keeps a
+// degraded RNG or clock (e.g. on some Wasm32 hosts) from ever overwriting
+// an existing job record.
+fun allocUniqueJobId(exists: String -> Bool): Result<String, ServiceError> {
+  attempts = 0;
+  candidate = Ksuid::create().toString();
+  while (exists(candidate)) {
+    !attempts = attempts + 1;
+    if (attempts >= 8) {
+      return Failure(
+        ServiceError::internal("Failed to allocate a unique job id"),
+      )
+    };
+    !candidate = Ksuid::create().toString()
+  };
+  Success(candidate)
+}
+
 class RequestLimits{
   maxPathBytes: ?Int = None(),
   maxQueryBytes: ?Int = None(),
@@ -2953,10 +2972,6 @@ mutable class ServiceRuntime<Handles: frozen>(
   > = mutable Map[],
   private mutable nextStreamSeq: Int = 0,
 ) extends AnyServiceRuntime {
-  private static fun allocJobId(): String {
-    Ksuid::create().toString()
-  }
-
   readonly fun serviceName(): String {
     this.service.name
   }
@@ -3461,7 +3476,6 @@ mutable class ServiceRuntime<Handles: frozen>(
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | AsyncMutationOp{handler} ->
-          jobId = static::allocJobId();
           owner = validated.principal.map(p -> p.subject);
           startTickOpt = if (this.activeStreams.isEmpty()) {
             None()
@@ -3470,6 +3484,15 @@ mutable class ServiceRuntime<Handles: frozen>(
           };
           try {
             val = this.store.transaction((tx, rh) ~> {
+              // Retry allocation while the candidate id already exists so a
+              // Ksuid collision (e.g. from degraded RNG or clock quality on
+              // some Wasm32 hosts) can never overwrite an existing job.
+              jobId = allocUniqueJobId(id ->
+                tx.maybeGet(rh.jobs, SKStore.SID(id)).isSome()
+              ) match {
+              | Failure(err) -> throw AbortMutation(err)
+              | Success(id) -> id
+              };
               tx.set(
                 rh.jobs,
                 SKStore.SID(jobId),

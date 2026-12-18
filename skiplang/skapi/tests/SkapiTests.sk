@@ -4175,4 +4175,57 @@ fun testSkapiPruneJobsRetention(): void {
   }
 }
 
+@test
+fun testSkapiJobIdCollisionGuard(): void {
+  // The guard retries while candidate ids collide and returns the first
+  // unused candidate.
+  calls = mutable Vector<Int>[];
+  rejected = mutable Vector<String>[];
+  res = Skapi.allocUniqueJobId(candidate -> {
+    calls.push(1);
+    if (calls.size() <= 3) {
+      rejected.push(candidate);
+      true
+    } else {
+      false
+    }
+  });
+  T.expectTrue(res.isSuccess());
+  T.expectEq(calls.size(), 4);
+  T.expectFalse(rejected.contains(res.fromSuccess()));
+
+  // Persistent collisions exhaust the retry budget with an error.
+  exhausted = Skapi.allocUniqueJobId(_ -> true);
+  T.expectTrue(exhausted.isFailure());
+  T.expectEq(exhausted.fromFailure().status, 500);
+
+  // Burst allocation produces distinct ids.
+  seen = mutable UnorderedSet<String>[];
+  for (_ in Range(0, 1000)) {
+    id = Skapi.allocUniqueJobId(_ -> false).fromSuccess();
+    T.expectTrue(seen.maybeInsert(id))
+  };
+
+  // Async mutations still allocate distinct job ids end to end.
+  b = Skapi.ServiceBuilder::create("jobids", "1.0.0", "job ids", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    httpSeen = mutable UnorderedSet<String>[];
+    for (_ in Range(0, 50)) {
+      jobId = JSON.decode(
+        rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+      )
+        .expectObject()
+        ["jobId"].expectString();
+      T.expectTrue(httpSeen.maybeInsert(jobId))
+    };
+    T.expectEq(rt.listJobs(100).size(), 50)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;
