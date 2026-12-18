@@ -715,4 +715,60 @@ fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
   }
 }
 
+@test
+fun testFsHandleNormalizePathPreservesTrailingSlash(): void {
+  T.expectEq(Cli.FsHandle::normalizePath("/"), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("///"), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("/."), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/./b"), "/a/b");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b/"), "/a/b/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b///"), "/a/b/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b/."), "/a/b/");
+
+  tmpDir = `/tmp/skip_rcli_slash_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "file.txt");
+  cmd = Cli.Command("slash_demo").reactiveArgs();
+  sessionOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "hello");
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/slash/trig/"),
+        Array[
+          (SKStore.SID("plain"), SKStore.StringFile(fileA)),
+          (SKStore.SID("trailing"), SKStore.StringFile(`${fileA}/`)),
+        ],
+      );
+      g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/slash/out/"),
+        (r, w, k, vs) ~> {
+          p = vs.next().fromSome().value;
+          w.set(k, SKStore.StringFile(fs.read(r, p).default("<missing>")))
+        },
+      )
+    });
+    !sessionOpt = Some(session);
+    (plainRes, trailingRes) = session.run(args, (ctx, h) ->
+      (
+        h.app.unsafeGet(ctx, SKStore.SID("plain")).value,
+        h.app.unsafeGet(ctx, SKStore.SID("trailing")).value,
+      )
+    );
+    T.expectEq(plainRes, "hello");
+    T.expectEq(trailingRes, "<missing>")
+  } finally {
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;
