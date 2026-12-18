@@ -429,6 +429,23 @@ cmd_selftest() {
                 "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_qclean")" \
                 "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_auto_clean")"
         )"
+    check "wait_track_head: keeps/matches/waits within grace, adopts external pushes after head_seen or grace expiry" \
+        "keep/matched/waiting-for-head/adopt-moved/adopt-overwritten" "$(
+            printf '%s/%s/%s/%s/%s' \
+                "$(wait_track_head extsha "" 0 0 60)" \
+                "$(wait_track_head newsha newsha 0 5 60)" \
+                "$(wait_track_head oldsha newsha 0 10 60)" \
+                "$(wait_track_head extsha newsha 1 10 60)" \
+                "$(wait_track_head extsha newsha 0 60 60)"
+        )"
+    local w_ext_clean
+    w_ext_clean='{"state":"OPEN","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","autoMergeRequest":null,"labels":[{"name":"merge-queue"}],"headRefOid":"extsha","statusCheckRollup":[{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"NEUTRAL"},{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #413 passed (6 minutes, 43 seconds)"}]}'
+    check "wait-eval: after adopting externally pushed CLEAN green head (+ NEUTRAL Wiz), waits through settle then ready-to-merge" \
+        "wait/ready-to-merge" "$(
+            printf '%s/%s' \
+                "$(jq -r --arg head extsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_ext_clean")" \
+                "$(jq -r --arg head extsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_ext_clean")"
+        )"
     check "pick: up-to-date green PR with both auto-merge and merge-queue label flags hasQueueLabel for direct merge" \
         '{"action":"wait","pr":50,"hasQueueLabel":true}' \
         "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<'[{"number":50,"title":"both auto and label","baseRefName":"main","headRefName":"b50","author":{"login":"x"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","headRefOid":"h50","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS"}],"files":[]}]' | jq -c "$JQ_PICK")"
