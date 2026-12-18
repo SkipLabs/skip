@@ -1290,14 +1290,25 @@ base class EagerDir protected {
   fun sameOverlayTopologyAs(other: EagerDir): Bool {
     this.created == other.created &&
       this.input == other.input &&
+      this.readOnly == other.readOnly &&
       this.storage == other.storage &&
       this.childDirs == other.childDirs &&
+      this.coDirs == other.coDirs &&
+      this.coDirOwner == other.coDirOwner &&
+      native_eq(this.slices, other.slices) == 0 &&
       native_eq(this.parents, other.parents) == 0 &&
       (this.reducer, other.reducer) match {
       | (None(), None()) -> true
       | (Some(r1), Some(r2)) -> native_eq(r1.reducer, r2.reducer) == 0
       | _ -> false
       }
+  }
+
+  fun hasOnUpdateFrom(parentName: DirName): Bool {
+    this.parents.maybeGet(parentName) match {
+    | None() -> false
+    | Some(ps) -> ps.any(p -> p.onUpdate.isSome())
+    }
   }
 
   fun sameShapeAs(other: EagerDir): Bool {
@@ -1809,8 +1820,9 @@ base class EagerDir protected {
 
   fun maybePurge(limit: Tick): ?this {
     // Mounted views borrow frozen producer buffers whose ticks belong to the
-    // producer context, not this consumer context — never purge them here.
-    if (this.readOnly) return None();
+    // producer context, and overlay shells rely on empty `fixedData` to
+    // delegate untouched keys to `overlayBase` — never purge them here.
+    if (this.readOnly || this.overlayBase.isSome()) return None();
     this.tombLimit match { // tombLimit must be monotonic
     | Some(tombLimit) if (limit.value <= tombLimit.value) -> return None()
     | _ -> void
@@ -3399,12 +3411,32 @@ base class EagerDir protected {
           dir = if (i == 0) primary else dirs[i];
           oldInfo = if (i == 0) oldInfo0 else dir.getOld(path);
           writes = writers[i].writes;
+          overlayReadsModified =
+            dir.hasOverlayBase() &&
+            (context.isOverlayPathModified(path) ||
+              reads.any(p -> context.isOverlayPathModified(p)));
           for (k => values in writes) {
-            !dir = dir.writeEntry(context, path, path, k, values)
+            !dir = dir.writeEntry(
+              context,
+              path,
+              path,
+              k,
+              values,
+              false,
+              overlayReadsModified,
+            )
           };
           for (k in oldInfo.getKeys()) {
             if (!writes.containsKey(k)) {
-              !dir = dir.writeEntry(context, path, path, k, Array[])
+              !dir = dir.writeEntry(
+                context,
+                path,
+                path,
+                k,
+                Array[],
+                false,
+                overlayReadsModified,
+              )
             }
           };
           minfo = if (i == 0) {
@@ -5240,6 +5272,10 @@ class TEagerDir extends EagerDir, TDir {
         startOpt = rOpt.map(range -> range.start);
         parent.keys().iterator().filter(key ->
           startOpt.map(s -> key >= s).default(true)
+        )
+      } else if (parent.hasOverlayBase()) {
+        parent.unsafeGetFileIter(rOpt.map(range -> range.start)).map(row ->
+          row.i0
         )
       } else {
         parent

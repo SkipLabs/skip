@@ -887,7 +887,7 @@ value class Deps private (
   }
 
   fun mergeFrom(other: Deps): this {
-    if (other.isEmpty()) return this;
+    if (other.isEmpty() && other.filters.isEmpty()) return this;
     out = this;
     for (_ => dirMap in other.data) {
       for (path => readers in dirMap) {
@@ -896,6 +896,31 @@ value class Deps private (
           !out = out.set(path, arrow)
         }
       }
+    };
+    for (dirId => otherDirFilters in other.filters) {
+      curDirFilters = out.filters.maybeGet(dirId).default(SortedMap[]);
+      nextDirFilters = curDirFilters;
+      for (baseName => otherGroups in otherDirFilters) {
+        curGroups = nextDirFilters.maybeGet(baseName).default(SortedMap[]);
+        nextGroups = curGroups;
+        for (projHash => otherBucket in otherGroups) {
+          curBucket = nextGroups.maybeGet(projHash).default(Array[]);
+          otherById = mutable Map<Int, ReadFilter>[];
+          for (f in otherBucket) otherById.set(f.id, f);
+          mergedBucket = mutable Vector<ReadFilter>[];
+          for (f in curBucket) {
+            mergedBucket.push(otherById.maybeGet(f.id).default(f))
+          };
+          for (f in otherBucket) {
+            if (!curBucket.any(cf -> cf.id == f.id)) {
+              mergedBucket.push(f)
+            }
+          };
+          !nextGroups = nextGroups.set(projHash, mergedBucket.toArray())
+        };
+        !nextDirFilters = nextDirFilters.set(baseName, nextGroups)
+      };
+      !out.filters = out.filters.set(dirId, nextDirFilters)
     };
     if (other.nextFilterID > out.nextFilterID) {
       !out.nextFilterID = other.nextFilterID
@@ -3065,6 +3090,50 @@ mutable class Context private {
     this.hasDirReadersReadonly(dirId)
   }
 
+  private readonly fun collectOverlayFiltersRec(
+    path: Path,
+    seenIds: mutable UnorderedSet<Int>,
+    out: mutable Vector<ReadFilter>,
+  ): void {
+    this.deps.maybeGetFilters(path).each(groups -> {
+      for (_ => bucket in groups) {
+        for (filter in bucket) {
+          if (seenIds.maybeInsert(filter.id)) {
+            out.push(filter)
+          }
+        }
+      }
+    });
+    this.overlay.each(ov ->
+      ov.base.collectOverlayFiltersRec(path, seenIds, out)
+    )
+  }
+
+  readonly fun collectAllReadFilters(path: Path): Array<ReadFilter> {
+    seenIds = mutable UnorderedSet<Int>[];
+    out = mutable Vector<ReadFilter>[];
+    this.collectOverlayFiltersRec(path, seenIds, out);
+    out.toArray()
+  }
+
+  private readonly fun collectDirDepPathsRec(
+    dirId: DirId,
+    acc: SortedSet<Path>,
+  ): SortedSet<Path> {
+    out = acc;
+    for (p in this.deps.dirPaths(dirId)) {
+      !out = out.set(p)
+    };
+    this.overlay match {
+    | Some(ov) -> ov.base.collectDirDepPathsRec(dirId, out)
+    | None() -> out
+    }
+  }
+
+  readonly fun collectDirDepPaths(dirId: DirId): SortedSet<Path> {
+    this.collectDirDepPathsRec(dirId, SortedSet[])
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
@@ -3090,10 +3159,12 @@ mutable class Context private {
       this.invalidateReader(reader);
     };
 
+    seenFilterIds = mutable UnorderedSet<Int>[];
     if (!this.deps.filters.isEmpty()) {
       this.deps.maybeGetFilters(path).each(filters -> {
         updated = filters.map((_, bucket) ->
           bucket.map(filter -> {
+            _ = seenFilterIds.maybeInsert(filter.id);
             values = newValues.map(values -> values.map(filter.project));
             changed = values match {
             | None() -> true
@@ -3111,6 +3182,38 @@ mutable class Context private {
         this.!deps = this.deps.setFilters(path, updated);
       });
     };
+    this.overlay.each(ov -> {
+      inherited = mutable Vector<ReadFilter>[];
+      ov.base.collectOverlayFiltersRec(path, seenFilterIds, inherited);
+      if (!inherited.isEmpty()) {
+        localGroups = this.deps.maybeGetFilters(path).default(SortedMap[]);
+        groupsChanged = false;
+        for (filter in inherited) {
+          values = newValues.map(vals -> vals.map(filter.project));
+          changed = values match {
+          | None() -> true
+          | Some(v) -> !equalFileArrays(v, filter.value)
+          };
+          if (changed) {
+            this.updateDirtyReaders(filter.path(path));
+            values.each(v -> {
+              updatedFilter = filter with {value => v};
+              curBucket = localGroups
+                .maybeGet(filter.projectionHash)
+                .default(Array[]);
+              !localGroups = localGroups.set(
+                filter.projectionHash,
+                curBucket.concat(Array[updatedFilter]),
+              );
+              !groupsChanged = true
+            })
+          }
+        };
+        if (groupsChanged) {
+          this.!deps = this.deps.setFilters(path, localGroups)
+        }
+      }
+    });
   }
 
   private mutable fun checkPostponables(): Bool {
@@ -4160,6 +4263,16 @@ mutable class Context private {
           }
         };
         if (needsReseed) return AdvanceNeedsReseed();
+        if (
+          !baseChanges.isEmpty() &&
+          newBaseDir.childDirs.any(childName ->
+            this.unsafeMaybeGetEagerDir(childName).maybe(false, childDir ->
+              childDir.hasOnUpdateFrom(dirName)
+            )
+          )
+        ) {
+          return AdvanceNeedsReseed()
+        };
         eagerDeltas.set(dirName, baseChanges)
       | _ -> void
       }
@@ -4168,15 +4281,21 @@ mutable class Context private {
     this.flushDeps();
     anyChanged = false;
 
-    // 2. Attach overlay shells for any new directories/feeds created in `newBase`.
+    // 2. Attach overlay shells for any new directories/feeds created in `newBase`
+    //    (never resurrecting directories deleted in this overlay).
     for (newDir in newBase.dirs.values()) {
       dirName = newDir.getDirName();
-      if (this.dirs.maybeGet(dirName).isNone()) {
+      if (
+        this.dirs.maybeGet(dirName).isNone() &&
+        !this.hasDeletedDir(dirName) &&
+        oldBase.dirs.maybeGet(dirName).isNone()
+      ) {
         shell: Dir = newDir match {
         | ed @ EagerDir _ -> ed.asOverlayShell()
         | ld @ LazyDir _ -> ld.typed().asOverlayShell()
         };
         this.!dirs = this.dirs.set(this.tick, dirName, shell);
+        this.updateDirtyReaders(Path::dirTag(dirName));
         !anyChanged = true
       }
     };
@@ -4298,6 +4417,7 @@ mutable class Context private {
         }
       | Some(ld @ LazyDir _) if (ld.typed().hasOverlayBase()) ->
         oldLazy = ld.typed();
+        oldLazy.clearLocalDeps(this);
         if (oldLazy.totalEntryBytes() > 0) {
           this.adjustLazyCachedBytes(-oldLazy.totalEntryBytes())
         };
@@ -4314,12 +4434,35 @@ mutable class Context private {
     };
 
     // 4. Soundness check: if `newBase` introduced any NEW arrow reading a key,
-    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`) of a
-    //    directory modified in this overlay, wake it in `this`.
+    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`/`dirTag`)
+    //    of a directory modified, locally replaced, or deleted in this overlay
+    //    (including `LazyDir` deltas), wake it in `this`.
     wakeIfUnmaterialized = (reader: ArrowKey) -> {
       if (!ov.materializedArrows.contains(reader)) {
         this.invalidateReader(reader);
         !anyChanged = true
+      }
+    };
+    wakeNewBaseDirReaders = (dirName: DirName) -> {
+      for (p in newBase.collectDirDepPaths(dirName.id)) {
+        for (reader in newBase.getDeps(p)) {
+          wakeIfUnmaterialized(reader)
+        };
+        for (filter in newBase.collectAllReadFilters(p)) {
+          for (reader in newBase.getDeps(filter.path(p))) {
+            wakeIfUnmaterialized(reader)
+          }
+        }
+      };
+      for (tagPath in Array[
+        Path::dirTag(dirName),
+        Path::filesTag(dirName),
+        Path::sizeTag(dirName),
+        Path::isEmptyTag(dirName),
+      ]) {
+        for (reader in newBase.getDeps(tagPath)) {
+          wakeIfUnmaterialized(reader)
+        }
       }
     };
     for (dir in this.dirs.values()) {
@@ -4331,15 +4474,11 @@ mutable class Context private {
           for (reader in newBase.getDeps(path)) {
             wakeIfUnmaterialized(reader)
           };
-          newBase.deps.maybeGetFilters(path).each(groups -> {
-            for (_ => bucket in groups) {
-              for (filter in bucket) {
-                for (reader in newBase.getDeps(filter.path(path))) {
-                  wakeIfUnmaterialized(reader)
-                }
-              }
+          for (filter in newBase.collectAllReadFilters(path)) {
+            for (reader in newBase.getDeps(filter.path(path))) {
+              wakeIfUnmaterialized(reader)
             }
-          })
+          }
         };
         for (tagPath in Array[
           Path::filesTag(dirName),
@@ -4350,7 +4489,35 @@ mutable class Context private {
             wakeIfUnmaterialized(reader)
           }
         }
+      | ed @ EagerDir _ if (
+        !ed.hasOverlayBase() &&
+        newBase.dirs.maybeGet(ed.getDirName()).isSome()
+      ) ->
+        wakeNewBaseDirReaders(ed.getDirName())
+      | ld @ LazyDir _ ->
+        tld = ld.typed();
+        dirName = ld.getDirName();
+        if (tld.hasOverlayBase() && tld.hasOverlayDelta()) {
+          for (k in tld.overlayModifiedKeys()) {
+            path = Path::create(dirName, k);
+            for (reader in newBase.getDeps(path)) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        } else if (
+          !tld.hasOverlayBase() &&
+          newBase.dirs.maybeGet(dirName).isSome()
+        ) {
+          wakeNewBaseDirReaders(dirName)
+        }
       | _ -> void
+      }
+    };
+    for (_ => delNames in this.deletedDirs) {
+      for (dirName in delNames) {
+        if (newBase.dirs.maybeGet(dirName).isSome()) {
+          wakeNewBaseDirReaders(dirName)
+        }
       }
     };
 
@@ -4537,17 +4704,22 @@ mutable class Context private {
           flatBase.dirs.nextFreshDirSeq,
         ),
       };
+      flatDeps = flatBase.deps;
       for (dir in this.dirs.values()) {
         flatDir: Dir = dir match {
         | ed @ EagerDir _ -> ed.squashToFlat(flatTick)
-        | ld @ LazyDir _ -> ld.typed().squashToFlat()
+        | ld @ LazyDir _ ->
+          (flatLazy, removedLazyDeps) = ld.typed().squashToFlatWithDeps(this);
+          for ((arrow, oldReads) in removedLazyDeps) {
+            !flatDeps = flatDeps.removeMany(oldReads.iterator(), arrow)
+          };
+          flatLazy
         };
         !flatDirs = flatDirs.set(flatTick, dir.getDirName(), flatDir)
       };
       // Merge base deps (excluding arrows overridden/materialized in `this`)
       // with ALL of `this.deps` (including ReadFilters, size/isEmpty/files dir
       // tags, and LazyDir readers).
-      flatDeps = flatBase.deps;
       for (arrow in ov.materializedArrows) {
         this.unsafeMaybeGetDir(arrow.childName) match {
         | Some(_cd @ EagerDir _) ->

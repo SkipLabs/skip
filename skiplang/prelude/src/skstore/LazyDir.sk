@@ -115,8 +115,11 @@ class TLazyDir{
 
   fun withOverlayBase(newBase: TLazyDir): this {
     // Evict locally cached entries computed against the previous base so they
-    // are lazily recomputed against `newBase` on next read, and bump `dataRev`
-    // so `LazyMountHandle.sync` sees the base transition in O(1).
+    // are lazily recomputed against `newBase` on next read, while preserving
+    // `overlayInvalidated` so keys invalidated by overlay-local dependency
+    // modifications are never served from `newBase` via `getArrayRaw` or
+    // `squashToFlat`. Bump `dataRev` so `LazyMountHandle.sync` sees the base
+    // transition in O(1).
     this with {
       data => SortedMap[],
       entryBytes => SortedMap[],
@@ -124,8 +127,24 @@ class TLazyDir{
       definedKeys => SortedSet[],
       digests => SortedMap[],
       overlayBase => Some(newBase),
-      overlayInvalidated => SortedSet[],
+      overlayInvalidated => this.overlayInvalidated,
       dataRev => max(this.dataRev, newBase.dataRev) + 1,
+    }
+  }
+
+  fun clearLocalDeps(context: mutable Context): void {
+    for (k => v in this.data) {
+      v match {
+      | LDefined(_, reads)
+      | LRemoved(reads) ->
+        arrow = TArrowKey::create{
+          parentName => this.dirName,
+          childName => this.dirName,
+          key => k,
+        };
+        context.removeDeps(arrow, reads.iterator())
+      | _ -> void
+      }
     }
   }
 
@@ -135,6 +154,15 @@ class TLazyDir{
 
   fun hasOverlayDelta(): Bool {
     !this.data.isEmpty() || !this.overlayInvalidated.isEmpty()
+  }
+
+  fun overlayModifiedKeys(): Array<Key> {
+    out = mutable Vector<Key>[];
+    for (k => _ in this.data) out.push(k);
+    for (k in this.overlayInvalidated) {
+      if (!this.data.containsKey(k)) out.push(k)
+    };
+    out.toArray()
   }
 
   fun clearedCache(): this {
@@ -173,8 +201,20 @@ class TLazyDir{
   }
 
   fun squashToFlat(): this {
+    this.squashToFlatOpt(None()).i0
+  }
+
+  fun squashToFlatWithDeps(
+    ctx: readonly Context,
+  ): (this, Array<(ArrowKey, Array<Path>)>) {
+    this.squashToFlatOpt(Some(ctx))
+  }
+
+  private fun squashToFlatOpt(
+    ctxOpt: ?(readonly Context),
+  ): (this, Array<(ArrowKey, Array<Path>)>) {
     this.overlayBase match {
-    | None() -> this
+    | None() -> (this, Array[])
     | Some(baseLazy) ->
       flatBase = baseLazy.squashToFlat();
       nextData = flatBase.data;
@@ -182,7 +222,25 @@ class TLazyDir{
       nextDigests = flatBase.digests;
       nextEntryBytes = flatBase.entryBytes;
       nextTotalBytes = flatBase.cachedTotalBytes;
-      for (k in this.overlayInvalidated) {
+      removedBaseDeps = mutable Vector<(ArrowKey, Array<Path>)>[];
+      dropBaseKey = (k: Key) -> {
+        nextData.maybeGet(k).each(oldV ->
+          oldV match {
+          | LDefined(_, reads)
+          | LRemoved(reads) ->
+            removedBaseDeps.push(
+              (
+                TArrowKey::create{
+                  parentName => this.dirName,
+                  childName => this.dirName,
+                  key => k,
+                },
+                reads,
+              ),
+            )
+          | _ -> void
+          }
+        );
         !nextData = nextData.remove(k);
         !nextDefined = nextDefined.remove(k);
         !nextDigests = nextDigests.remove(k);
@@ -191,7 +249,45 @@ class TLazyDir{
           !nextTotalBytes = max(0, nextTotalBytes - oldB)
         })
       };
+      for (k in this.overlayInvalidated) {
+        dropBaseKey(k)
+      };
+      ctxOpt.each(ctx -> {
+        for (k => v in flatBase.data) {
+          if (this.data.containsKey(k) || this.overlayInvalidated.contains(k)) {
+            continue
+          };
+          stale = v match {
+          | LDefined(_, reads)
+          | LRemoved(reads) ->
+            reads.any(p -> ctx.isOverlayPathModified(p))
+          | _ -> false
+          };
+          if (stale) {
+            dropBaseKey(k)
+          }
+        }
+      });
       for (k => v in this.data) {
+        flatBase.data.maybeGet(k).each(oldV ->
+          if (!this.overlayInvalidated.contains(k)) {
+            oldV match {
+            | LDefined(_, reads)
+            | LRemoved(reads) ->
+              removedBaseDeps.push(
+                (
+                  TArrowKey::create{
+                    parentName => this.dirName,
+                    childName => this.dirName,
+                    key => k,
+                  },
+                  reads,
+                ),
+              )
+            | _ -> void
+            }
+          }
+        );
         !nextData = nextData.set(k, v);
         oldB = nextEntryBytes.maybeGet(k).default(0);
         hadOldB = nextEntryBytes.containsKey(k);
@@ -235,17 +331,20 @@ class TLazyDir{
           }
         }
       };
-      flatBase with {
-        data => nextData,
-        definedKeys => nextDefined,
-        digests => nextDigests,
-        entryBytes => nextEntryBytes,
-        cachedTotalBytes => nextTotalBytes,
-        bytesTracked => flatBase.bytesTracked && this.bytesTracked,
-        dataRev => max(this.dataRev, flatBase.dataRev) + 1,
-        overlayBase => None(),
-        overlayInvalidated => SortedSet[],
-      }
+      (
+        flatBase with {
+          data => nextData,
+          definedKeys => nextDefined,
+          digests => nextDigests,
+          entryBytes => nextEntryBytes,
+          cachedTotalBytes => nextTotalBytes,
+          bytesTracked => flatBase.bytesTracked && this.bytesTracked,
+          dataRev => max(this.dataRev, flatBase.dataRev) + 1,
+          overlayBase => None(),
+          overlayInvalidated => SortedSet[],
+        },
+        removedBaseDeps.toArray(),
+      )
     }
   }
   fun getDataRev(): Int {
@@ -755,10 +854,18 @@ class TLazyDir{
   }
 
   fun keys(): SortedSet<Key> {
-    keys = SortedSet[];
+    keys = this.overlayBase match {
+    | Some(baseLazy) ->
+      bk = baseLazy.keys();
+      for (inv in this.overlayInvalidated) !bk = bk.remove(inv);
+      bk
+    | None() -> SortedSet[]
+    };
     for (newKey => value in this.data) {
       if (value is LDefined _) {
         !keys = keys.set(newKey);
+      } else {
+        !keys = keys.remove(newKey);
       };
     };
     keys
