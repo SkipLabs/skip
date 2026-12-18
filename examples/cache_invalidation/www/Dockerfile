@@ -1,9 +1,10 @@
 FROM node:22.13.1-alpine3.21 AS build
 WORKDIR /build
-COPY package.json package.json
-RUN npm install
+RUN npm install -g pnpm@10.26.1
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY . .
-RUN npm run build
+RUN pnpm run build
 
 FROM nginx:1.27.3-alpine
 WORKDIR /app

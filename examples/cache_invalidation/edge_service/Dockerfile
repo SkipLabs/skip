@@ -1,9 +1,10 @@
 FROM node:22.13.1-alpine3.21
 WORKDIR /app
-COPY package.json package.json
-RUN npm install
+RUN npm install -g pnpm@10.26.1
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY . .
-RUN npm run build
+RUN pnpm run build
 EXPOSE 8080 8081
 HEALTHCHECK --interval=10s --timeout=1s --retries=10 CMD wget --spider http://localhost:8081/healthz
-CMD ["npm", "start"]
+CMD ["pnpm", "start"]
