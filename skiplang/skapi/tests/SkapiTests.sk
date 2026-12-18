@@ -1000,4 +1000,37 @@ fun testSkapiThrownServiceErrorPreservedAndRollsBackMutation(): void {
   }
 }
 
+@test
+fun testSkapiInvalidHttpErrorStatusSanitized(): void {
+  b = Skapi.ServiceBuilder::create("stat", "1.0.0", "stat", _ ~> void);
+  _ = b
+    .query("err200", "returns error with 200", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(200, "spoof", "secret details"))
+    )
+    .query("err999", "returns error with 999", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(999, "oob", "secret details"))
+    )
+    .query("err503", "returns 503", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(503, "unavailable", "db://internal"))
+    );
+  rt = b.build().open{};
+  try {
+    r200 = rt.dispatchHttp("GET", "/query/err200");
+    T.expectEq(r200.status, 500);
+    T.expectFalse(r200.body.contains("secret details"));
+    T.expectTrue(r200.body.contains("Internal server error"));
+
+    r999 = rt.dispatchHttp("GET", "/query/err999");
+    T.expectEq(r999.status, 500);
+    T.expectFalse(r999.body.contains("secret details"));
+
+    r503 = rt.dispatchHttp("GET", "/query/err503");
+    T.expectEq(r503.status, 503);
+    T.expectFalse(r503.body.contains("db://internal"));
+    T.expectTrue(r503.body.contains("Internal server error"))
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

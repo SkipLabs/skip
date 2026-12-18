@@ -235,7 +235,9 @@ class ServiceError(
   }
 
   fun sanitizedForHttp(): ServiceError {
-    if (this.status >= 500) {
+    if (this.status < 400 || this.status > 599) {
+      ServiceError(500, "internal_error", "Internal server error")
+    } else if (this.status >= 500) {
       ServiceError(this.status, this.code, "Internal server error")
     } else {
       this
