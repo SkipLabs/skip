@@ -696,6 +696,8 @@ private fun executeStageTask(
       .default(0);
     ctx = if (cp.overlay) {
       Context::createOverlay(peerSnap, srcLineageGen)
+    } else if (peerSnap.isOverlay()) {
+      peerSnap.squash()
     } else {
       peerSnap.mclone()
     };
@@ -859,7 +861,11 @@ private fun executeStageTask(
           )
         }
       }
-    | _ -> void
+    | _ ->
+      if (ctx.isOverlay()) {
+        !ctx = ctx.squash();
+        !dirty = true
+      }
     };
 
     if (ctx.getProfile() != spec.profile) {
