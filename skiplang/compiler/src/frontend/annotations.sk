@@ -476,7 +476,9 @@ fun parseTaggedIntExplicitBits(annotations: Annotations, pos: FileRange): ?Int {
     ann.stringArg() match {
     | None() -> None()
     | Some(raw) ->
-      validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
+      validDigits =
+        !raw.isEmpty() &&
+        raw.chars().all(c -> c >= '0' && c <= '9');
       parsed = if (validDigits) raw.toIntOption() else None();
       parsed match {
       | Some(n) if (n > 0) -> Some(n)

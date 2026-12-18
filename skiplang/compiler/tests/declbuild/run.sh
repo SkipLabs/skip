@@ -671,14 +671,14 @@ run_abi_neg exp_imp_collision '@export("shared_sym") fun expFn(): Int { 1 } @cpp
 run_abi_neg generic_export '@export("gen_fn") fun genFn<T>(x: T): T { x }' 'Cannot export generic function'
 run_abi_neg empty_sym '@export("") fun emptySym(): Int { 0 }' 'requires a non-empty symbol name'
 run_abi_neg whitespace_sym '@export("   ") fun wsSym(): Int { 0 }' 'requires a non-empty symbol name'
-run_abi_neg dup_bare_param '@export @export("foo") fun dupAnn(): Int { 0 }' 'Duplicate FFI annotation @export'
-run_abi_neg dup_param_twice '@export("a") @export("b") fun dupParamTwice(): Int { 0 }' 'specified multiple times'
+run_abi_neg dup_bare_param '@export @export("foo") fun dupAnn(): Int { 0 }' 'Annotation @export is specified more than once'
+run_abi_neg dup_param_twice '@export("a") @export("b") fun dupParamTwice(): Int { 0 }' 'Annotation @export is specified more than once'
 if grep -F -q "InternalError" "$TMP/abi/neg_dup_param_twice.err"; then
   echo "FAIL: duplicate parameterized annotation raised InternalError instead of SkipError" >&2
   cat "$TMP/abi/neg_dup_param_twice.err" >&2
   exit 1
 fi
-run_abi_neg dup_bind_bare_param '@bind @bind("foo") fun dupBind(): Int { 0 }' 'Duplicate FFI annotation @bind'
+run_abi_neg dup_bind_bare_param '@bind @bind("foo") fun dupBind(): Int { 0 }' 'Annotation @bind is specified more than once'
 run_abi_neg async_worker_import '@cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
 run_abi_neg callback_async_export '@export("exp") @ffi_mode("callback_async") fun expCb(): void { void }' 'is only valid for FFI imports'
 run_abi_neg callback_async_nonvoid '@cpp_extern("cb") @ffi_mode("callback_async") @no_alloc native fun cbNonVoid(): Int;' 'requires Void return type'

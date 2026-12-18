@@ -36,11 +36,7 @@ export default grammar({
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
-  externals: ($) => [
-    $.string_content,
-    $.template_content,
-    $._error_sentinel,
-  ],
+  externals: ($) => [$.string_content, $.template_content, $._error_sentinel],
 
   word: ($) => $.identifier,
 
