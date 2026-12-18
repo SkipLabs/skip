@@ -4659,4 +4659,70 @@ fun testOverlayContextPass4ReviewEdgeCases(): void {
   T.expectTrue(threw)
 }
 
+@test
+fun testOverlayContextInheritedReadFiltersPropagateAndSurviveSquash(): void {
+  base = SKStore.Context::mcreate{};
+  src = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_rf/src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  trig = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_rf/trig/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  out = trig.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/ov_rf/out/"),
+    (c, w, k, _) ~> {
+      proj = src.getArrayFilter(c, SKStore.IID(1), f ~>
+        SKStore.IntFile(f.value % 10)
+      );
+      w.set(k, proj.maybeGet(0).default(SKStore.IntFile(-1)))
+    },
+  );
+  base.update();
+  T.expectEq(out.unsafeGet(base, SKStore.IID(0)).value, 0);
+
+  // Override src[1] in overlay: projected value changes 0 -> 3 -> must wake
+  // inherited ReadFilter reader even though ov.deps.filters started empty!
+  ov = SKStore.Context::createOverlay(base.clone());
+  src.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(13)]);
+  ov.update();
+  T.expectEq(out.unsafeGet(ov, SKStore.IID(0)).value, 3);
+
+  // Changing back to same projected value (23 % 10 == 3) stays 3; changing to
+  // 25 % 10 == 5 updates again.
+  src.writeArray(ov, SKStore.IID(1), Array[SKStore.IntFile(25)]);
+  ov.update();
+  T.expectEq(out.unsafeGet(ov, SKStore.IID(0)).value, 5);
+
+  // Squash preserves the updated filter snapshot so writing back to 10 (%10=0)
+  // triggers invalidation on the flat context.
+  sq = ov.squash();
+  src.writeArray(sq, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  sq.update();
+  T.expectEq(out.unsafeGet(sq, SKStore.IID(0)).value, 0);
+
+  // 3-layer stack B ⊕ O1 ⊕ O2: new reader in O1 of B's ReadFilter on O2's
+  // modified key wakes during O2.advanceBase(O1).
+  ov1 = SKStore.Context::createOverlay(base.clone());
+  ov2 = SKStore.Context::createOverlay(ov1.clone());
+  src.writeArray(ov2, SKStore.IID(1), Array[SKStore.IntFile(17)]);
+  ov2.update();
+  T.expectEq(out.unsafeGet(ov2, SKStore.IID(0)).value, 7);
+
+  trig.writeArray(ov1, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+  ov1.update();
+  T.expectEq(out.unsafeGet(ov1, SKStore.IID(1)).value, 0);
+  T.expectTrue(ov2.advanceBase(ov1.clone()) is SKStore.AdvanceSynced());
+  ov2.update();
+  T.expectEq(out.unsafeGet(ov2, SKStore.IID(1)).value, 7)
+}
+
 module end;
