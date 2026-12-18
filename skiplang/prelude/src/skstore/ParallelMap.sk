@@ -165,6 +165,7 @@ class RowParallelMapJob(
         this.telemetryDirLo,
       )
     };
+    taken = false;
     try {
       reader = ParallelReader::create(this.snapshot);
       writer = mutable Writer{};
@@ -185,28 +186,28 @@ class RowParallelMapJob(
           writer.writes,
         )
       ).default((writer.writes, 0));
-      handle = if (telemActive) Telemetry.workerTake() else 0;
-      ParallelOutcome(
-        Some(
-          ParallelRowResult(
-            writes,
-            reader.getRequests(),
-            reader.getContextRequests(),
-            reader.getFilters(),
-            reused,
-            reader.getOneShotReadDirs(),
-          ),
-        ),
-        None(),
-        handle,
-      )
+      rowResult = ParallelRowResult(
+        writes,
+        reader.getRequests(),
+        reader.getContextRequests(),
+        reader.getFilters(),
+        reused,
+        reader.getOneShotReadDirs(),
+      );
+      handle = if (telemActive) {
+        !taken = true;
+        Telemetry.workerTake()
+      } else {
+        0
+      };
+      ParallelOutcome(Some(rowResult), None(), handle)
     } catch {
     | exn ->
       // Do not emit `Telemetry.crash` here: `ParallelContextUnavailable` and
       // exceptions handled by `recoverRow` are normal control-flow retries,
       // while unrecovered exceptions propagate to `Context.updateWithBoundary`,
       // which emits a single `crash` event after merging worker logs.
-      handle = if (telemActive) Telemetry.workerTake() else 0;
+      handle = if (telemActive && !taken) Telemetry.workerTake() else 0;
       ParallelOutcome(None(), Some(exn), handle)
     }
   }

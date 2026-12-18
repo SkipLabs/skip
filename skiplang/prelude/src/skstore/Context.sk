@@ -3697,10 +3697,13 @@ mutable class Context private {
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
     ranDirs = SortedSet<DirName>[];
     telem = Telemetry.isEnabled();
+    logActive = Telemetry.logEnabled(Logger.Error());
     prevTelemId = if (telem) Telemetry.activeId() else 0;
-    prevTelemTick = if (telem) Telemetry.activeTick() else 0;
+    prevTelemTick = if (telem || logActive) Telemetry.activeTick() else 0;
+    if (telem || logActive) {
+      Telemetry.setTick(this.tick.value)
+    };
     tickTelemId = if (telem) {
-      Telemetry.setTick(this.tick.value);
       Telemetry.start("tick", 0, 0, prevTelemId)
     } else {
       0
@@ -3887,21 +3890,30 @@ mutable class Context private {
     } catch {
     | exn ->
       if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
-        Telemetry.crash(exn.getMessage())
+        crashMsg = try {
+          exn.getMessage()
+        } catch {
+        | _ -> "<exception.getMessage() failed>"
+        };
+        Telemetry.crash(crashMsg)
       };
       if (currentArrowTelemId != 0) {
         Telemetry.end(currentArrowTelemId, tickTelemId);
         !currentArrowTelemId = 0
       };
       if (tickTelemId != 0) {
-        Telemetry.end(tickTelemId, prevTelemId);
+        Telemetry.end(tickTelemId, prevTelemId)
+      };
+      if (telem || logActive) {
         Telemetry.setTick(prevTelemTick);
         Telemetry.flush()
       };
       throw exn
     };
     if (tickTelemId != 0) {
-      Telemetry.end(tickTelemId, prevTelemId);
+      Telemetry.end(tickTelemId, prevTelemId)
+    };
+    if (telem || logActive) {
       Telemetry.setTick(prevTelemTick);
       Telemetry.flush()
     };
