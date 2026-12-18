@@ -1,14 +1,14 @@
 ---
 name: merge-bot
 description: >-
-  Operate this repo's merge queue with bin/merge-bot.sh: a PR is ready when
-  auto-merge is enabled AND its CI is green; red-CI PRs are never touched.
-  Green + up-to-date PRs are just waited on until auto-merge lands them; green
-  + not-up-to-date PRs (BEHIND/conflicting) are rebased one at a time (fastest
-  expected CI first), spawning sub-agents to fix rebase conflicts or CI
-  failures when needed, pushing, and waiting for the merge. Load when the
-  user asks to run the merge bot, land or process ready PRs / the merge queue,
-  or mentions bin/merge-bot.sh.
+  Operate this repo's merge queue and integrated Dependabot security-PR watch
+  with bin/merge-bot.sh: land green queued PRs one at a time (waiting on
+  up-to-date PRs, rebasing BEHIND/conflicting PRs fastest expected CI first,
+  fixing conflicts/CI via sub-agents), triage/review open Dependabot security
+  bump PRs, nudge reviewed BEHIND Dependabot PRs with @dependabot rebase, and
+  check package-lock.json hygiene. Load when the user asks to run the merge
+  bot, process the merge queue, run the Dependabot watch or review Dependabot
+  PRs on this repo, or mentions bin/merge-bot.sh.
 ---
 
 # merge-bot
@@ -185,22 +185,57 @@ logs, prompts, verdicts) also lives under the state dir, outside the repo.
 
 ## Integrated Dependabot watch
 
-`bin/merge-bot.sh` also includes the Dependabot security-PR watch (repo-agnostic,
+`bin/merge-bot.sh` owns the Dependabot security-PR watch (repo-agnostic,
 working identically on `mistralai/skip`, `mistralai/skjs`, and any repo wrapping
 `bin/merge-bot.sh`):
 
-- `bin/merge-bot.sh dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]`
-- The daemon (`run`) automatically runs a Dependabot watch pass every
-  `MERGE_BOT_DEPENDABOT_INTERVAL` seconds (default `1800`s = 30m; `0` disables):
-  - **NEW** unreviewed Dependabot PRs are reviewed via `references/review-dependabot.md`,
-    commented with the standard AI review signature, and armed with auto-merge
-    (`--rebase` if the repo allows rebase-merge, else `--merge`; or `$QUEUE_LABEL`
-    if already clean) only when the verdict is `TRIVIAL_OK`.
-  - **RETRY** reviewed Dependabot PRs that are `BEHIND` with auto-merge are
-    nudged once per head SHA with `@dependabot rebase` — merge-bot never
-    hand-rebases or force-pushes Dependabot branches.
-- In the TUI, press `D` to inspect open Dependabot PRs, trigger a review, or
-  nudge `@dependabot rebase`.
+```bash
+bin/merge-bot.sh dependabot                     # scan: print NEW / RETRY / OTHER queues
+bin/merge-bot.sh dependabot new|retry [--json]  # one queue
+bin/merge-bot.sh dependabot triage [--json] [N...] # triage PRs (default: all NEW)
+bin/merge-bot.sh dependabot review N [file]     # run LLM review (or post file.md)
+bin/merge-bot.sh dependabot auto-merge N        # arm auto-merge (respecting branch ruleset)
+bin/merge-bot.sh dependabot nudge N             # @dependabot rebase a reviewed BEHIND PR
+bin/merge-bot.sh dependabot locks [--fix]       # verify/fix package-lock.json hygiene
+bin/merge-bot.sh dependabot run                 # headless full watch (Job A + Job B)
+```
+
+- **Daemon schedule:** `bin/merge-bot.sh run` automatically runs a Dependabot
+  watch pass every `MERGE_BOT_DEPENDABOT_INTERVAL` seconds (default `1800`s =
+  30m; `0` disables). In the TUI, press `D` to inspect open Dependabot PRs,
+  trigger a review, or nudge `@dependabot rebase`.
+- **Job A — NEW unreviewed Dependabot PRs** (open PRs from `app/dependabot`
+  without a comment containing `AI-generated review by Mistral Vibe`):
+  1. Triage (`bin/merge-bot.sh dependabot triage [N...] --json`): bumped
+     packages, semver class (pre-1.0 minor = potentially breaking), lockfile
+     delta (new install scripts, unexpected changes), closed Dependabot alert /
+     GHSA, CI coverage.
+  2. Breaking-change review across the **full bumped range `(from, to]`**
+     (`references/review-dependabot.md`): upstream changelogs/releases,
+     `engines`/peer changes, repo usage (`git grep` + lockfile parents),
+     advisory confirmation.
+  3. Post one signed review comment via `bin/merge-bot.sh dependabot review N
+     review.md` (appends the AI review signature automatically and posts via
+     backtick-safe JSON).
+  4. Arm auto-merge via `bin/merge-bot.sh dependabot auto-merge N` **only** when
+     the verdict is `TRIVIAL_OK` (single-package patch/non-breaking minor
+     security fix, clean lockfile delta, no new install scripts, green required
+     checks). Auto-merge respects branch ruleset `allowed_merge_methods`
+     (falling back to `$QUEUE_LABEL` when GitHub rejects `--auto` on an already
+     clean PR). Otherwise leave open for human review.
+- **Job B — RETRY reviewed Dependabot PRs** (reviewed + auto-merge enabled +
+  `BEHIND`): post `@dependabot rebase` once per head SHA via
+  `bin/merge-bot.sh dependabot nudge N` (deduped locally and via an HTML marker
+  comment on GitHub). Never hand-rebase, force-push, or use `update-branch` on
+  Dependabot branches.
+- **Dependabot hard rules:** never merge directly, never close PRs, never
+  hand-edit Dependabot branches, and refer to alerts as `alert NNN (GHSA-...)`
+  — **never `#NNN`** (which auto-links to issues/PRs).
+- **Lockfile hygiene (`bin/check_lockfile.py` via `dependabot locks`):**
+  checks (and with `--fix`, repairs) every tracked `package-lock.json` so the
+  root lockfile `name` stays `"skip"` (not a worktree directory name) and all
+  `resolved` URLs use `https://registry.npmjs.org/...` (never a local mirror
+  URL such as `packages.brightwind.net`).
 
 ## Reference
 

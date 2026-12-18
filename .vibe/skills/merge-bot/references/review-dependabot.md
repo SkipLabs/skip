@@ -15,7 +15,9 @@ Pre-collected triage data (JSON): `__TRIAGE_FILE__`
    - Dependency name(s), `from -> to`, semver class (patch / minor / major;
      note pre-1.0 minor = potentially breaking).
    - Changed files and lockfile delta (added/removed/changed packages, any new
-     `install`/`postinstall` scripts, any unexpected manifest/lockfile changes).
+     `install`/`postinstall` scripts, any unexpected manifest/lockfile changes,
+     and lockfile hygiene: root `package-lock.json` `name` unchanged and all
+     `resolved` URLs pointing at `https://registry.npmjs.org/`).
    - Which Dependabot alert / GHSA advisory the bump closes.
    - Current CI check status and whether CI actually exercises the changed
      manifest/lockfile.

@@ -248,6 +248,9 @@ check counts and show `bk #<num> <elapsed>/~<est>` by default; set
 `~/.config/bk.yaml`) to display live per-job counts (`14/34 jobs`).
 `bin/merge-bot.sh --selftest` unit-tests the
 readiness/CI-estimate logic and runs as part of `make check-sh`.
+The bot also includes the integrated Dependabot security-PR watch and lockfile
+hygiene checker (`bin/merge-bot.sh dependabot`, run periodically by `run` and
+accessible via `D` in the TUI).
 
 #### Reusing the bot from another repo
 
