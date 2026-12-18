@@ -5,102 +5,441 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Look through the annotations for the given named annotation.  If
-// allowParameters is true then allow the name to be in the form name(param).
-// If the annotation is missing then returns None().  If the annotation is
-// present then return the parameter.  If a parameter is not allowed it will be
-// "".
+// A literal argument of an annotation, e.g. "bounded" in @alloc("bounded").
+base class AnnotationArg uses Orderable, Hashable, Show {
+  children =
+  | StringArg(value: String)
+  | IntArg(value: Int)
+  | FloatArg(value: Float)
+  | BoolArg(value: Bool)
+
+  // Orders arguments by kind, then by value.
+  fun compare(other: AnnotationArg): Order
+  | StringArg(x) ->
+    other match {
+    | StringArg(y) -> compare(x, y)
+    | _ -> LT()
+    }
+  | IntArg(x) ->
+    other match {
+    | StringArg _ -> GT()
+    | IntArg(y) -> compare(x, y)
+    | _ -> LT()
+    }
+  | FloatArg(x) ->
+    other match {
+    | StringArg _
+    | IntArg _ ->
+      GT()
+    | FloatArg(y) -> compare(x, y)
+    | BoolArg _ -> LT()
+    }
+  | BoolArg(x) ->
+    other match {
+    | BoolArg(y) -> compare(x, y)
+    | _ -> GT()
+    }
+
+  fun ==(other: AnnotationArg): Bool {
+    this.compare(other) == EQ()
+  }
+
+  // The argument as it is written in source.
+  fun toString(): String
+  | StringArg(value) -> "\"" + Token.escapeStringLiteralValue(value) + "\""
+  | IntArg(value) -> value.toString()
+  | FloatArg(value) -> value.toString()
+  | BoolArg(value) -> value.toString()
+}
+
+// One annotation of a definition: its name, including the leading "@", and
+// its literal arguments.
+class Annotation(
+  name: String,
+  args: Array<AnnotationArg> = Array[],
+) uses Orderable, Hashable, Show {
+  fun compare(other: Annotation): Order {
+    compare(this.name, other.name) match {
+    | EQ() -> this.args.compare(other.args)
+    | c -> c
+    }
+  }
+
+  fun ==(other: Annotation): Bool {
+    this.compare(other) == EQ()
+  }
+
+  fun toString(): String {
+    if (this.args.isEmpty()) {
+      this.name
+    } else {
+      this.name + "(" + this.args.map(arg -> arg.toString()).join(", ") + ")"
+    }
+  }
+
+  // The single string argument of @name("value"), if it has exactly that.
+  fun stringArg(): ?String {
+    if (this.args.size() != 1) return None();
+    this.args[0] match {
+    | StringArg(value) -> Some(value)
+    | _ -> None()
+    }
+  }
+
+  // The single integer argument of @name(42), if it has exactly that.
+  fun intArg(): ?Int {
+    if (this.args.size() != 1) return None();
+    this.args[0] match {
+    | IntArg(value) -> Some(value)
+    | _ -> None()
+    }
+  }
+
+  // The single float argument of @name(0.5), if it has exactly that.
+  fun floatArg(): ?Float {
+    if (this.args.size() != 1) return None();
+    this.args[0] match {
+    | FloatArg(value) -> Some(value)
+    | _ -> None()
+    }
+  }
+
+  // The single boolean argument of @name(true), if it has exactly that.
+  fun boolArg(): ?Bool {
+    if (this.args.size() != 1) return None();
+    this.args[0] match {
+    | BoolArg(value) -> Some(value)
+    | _ -> None()
+    }
+  }
+}
+
+// The annotations of a definition, in name order.
+value class Annotations(
+  private items: SortedSet<Annotation> = SortedSet[],
+) uses Orderable, Hashable, Show {
+  static fun create(items: Array<Annotation>): Annotations {
+    Annotations(SortedSet::createFromItems(items))
+  }
+
+  // The annotations @name, without arguments.
+  static fun flags(names: Array<String>): Annotations {
+    static::create(names.map(name -> Annotation(name)))
+  }
+
+  fun compare(other: Annotations): Order {
+    this.items.compare(other.items)
+  }
+
+  fun ==(other: Annotations): Bool {
+    this.items == other.items
+  }
+
+  fun hash(): Int {
+    this.items.hash()
+  }
+
+  fun toString(): String {
+    this.items.values().map(a -> a.toString()).collect(Array).join(" ")
+  }
+
+  fun isEmpty(): Bool {
+    this.items.isEmpty()
+  }
+
+  fun size(): Int {
+    this.items.size()
+  }
+
+  fun values(): mutable Iterator<Annotation> {
+    this.items.values()
+  }
+
+  fun iterator(): mutable Iterator<Annotation> {
+    this.items.values()
+  }
+
+  fun add(annotation: Annotation): Annotations {
+    Annotations(this.items.add(annotation))
+  }
+
+  fun filter(p: Annotation -> Bool): Annotations {
+    Annotations::create(this.values().filter(p).collect(Array))
+  }
+
+  fun union(other: Annotations): Annotations {
+    Annotations(this.items.union(other.items))
+  }
+
+  // Whether the definition has @name, with or without arguments.
+  fun contains(name: String): Bool {
+    this.values().any(a -> a.name == name)
+  }
+
+  // Every occurrence of @name.
+  fun getAll(name: String): Array<Annotation> {
+    this.values().filter(a -> a.name == name).collect(Array)
+  }
+
+  // The occurrence of @name, if any.
+  fun maybeGet(name: String): ?Annotation {
+    this.values().find(a -> a.name == name)
+  }
+
+  // The argument of @name("value"), if the definition has it.
+  fun stringArg(name: String): ?String {
+    this.maybeGet(name).flatMap(a -> a.stringArg())
+  }
+
+  // The arguments of every occurrence of @name("value").
+  fun stringArgs(name: String): Array<String> {
+    this.getAll(name).map(a -> a.stringArg()).filterNone()
+  }
+
+  // The argument of @name(42), if the definition has it.
+  fun intArg(name: String): ?Int {
+    this.maybeGet(name).flatMap(a -> a.intArg())
+  }
+
+  // The argument of @name(0.5), if the definition has it.
+  fun floatArg(name: String): ?Float {
+    this.maybeGet(name).flatMap(a -> a.floatArg())
+  }
+
+  // The argument of @name(true), if the definition has it.
+  fun boolArg(name: String): ?Bool {
+    this.maybeGet(name).flatMap(a -> a.boolArg())
+  }
+}
+
+// The kind of literal an annotation argument must be.
+base class AnnotationArgKind uses Equality {
+  children =
+  | StringKind()
+  | IntKind()
+  | FloatKind()
+  | BoolKind()
+  | NumberKind()
+
+  fun accepts(arg: AnnotationArg): Bool
+  | StringKind() -> arg is StringArg _
+  | IntKind() -> arg is IntArg _
+  | FloatKind() -> arg is FloatArg _
+  | BoolKind() -> arg is BoolArg _
+  | NumberKind() -> arg is IntArg _ || arg is FloatArg _
+
+  fun description(): String
+  | StringKind() -> "a string"
+  | IntKind() -> "an integer"
+  | FloatKind() -> "a float"
+  | BoolKind() -> "a boolean"
+  | NumberKind() -> "a number"
+}
+
+base class AnnotationTarget uses Equality {
+  children =
+  | FunTarget()
+  | MethodTarget()
+  | ClassTarget()
+  | ConstTarget()
+  | ParamTarget()
+  | TypeDefTarget()
+
+  fun description(): String
+  | FunTarget() -> "a function"
+  | MethodTarget() -> "a method"
+  | ClassTarget() -> "a class"
+  | ConstTarget() -> "a constant"
+  | ParamTarget() -> "a parameter"
+  | TypeDefTarget() -> "a type definition"
+}
+
+// The arguments the compiler expects on one of its own annotations.
+class AnnotationSpec{
+  // The kinds of the arguments, in order.
+  params: Array<AnnotationArgKind> = Array[],
+  // How many of the leading arguments are required; the others are optional.
+  required: Int = 0,
+  // When not empty, the values a string argument may take.
+  stringValues: Array<String> = Array[],
+  // Whether one definition may carry the annotation several times.
+  repeatable: Bool = false,
+  // When not empty, the declaration targets where this annotation is allowed.
+  targets: Array<AnnotationTarget> = Array[],
+}
+
+// The annotations the compiler itself reads, and their arguments. Other names
+// stay open to libraries, which enumerate them with #forEachFunction (e.g.
+// sktest's @test), except names that look like a typo of one of these (e.g.
+// @debbug for @debug, see #1345).
+const compilerAnnotations: Array<(String, AnnotationSpec)> = {
+  callable = Array[FunTarget(), MethodTarget()];
+  callableOrClassOrConst = Array[
+    FunTarget(),
+    MethodTarget(),
+    ClassTarget(),
+    ConstTarget(),
+  ];
+  flag = AnnotationSpec{targets => callable};
+  symbol = AnnotationSpec{params => Array[StringKind()], targets => callable};
+  exportSymbol = AnnotationSpec{
+    params => Array[StringKind()],
+    targets => callableOrClassOrConst,
+  };
+  Array[
+    (
+      "@alloc",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        stringValues => Array["none", "bounded", "unbounded"],
+        targets => callable,
+      },
+    ),
+    ("@allow_tracked_call", flag),
+    ("@always_inline", flag),
+    (
+      "@base_required",
+      AnnotationSpec{targets => Array[MethodTarget(), ConstTarget()]},
+    ),
+    ("@bind", symbol),
+    ("@cpp_extern", exportSymbol),
+    ("@cpp_export", exportSymbol),
+    ("@cpp_runtime", symbol),
+    ("@cpp_virtual", AnnotationSpec{targets => Array[MethodTarget()]}),
+    ("@debug", AnnotationSpec{targets => callableOrClassOrConst}),
+    ("@disasm", flag),
+    ("@export", exportSymbol),
+    (
+      "@ffi_mode",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        stringValues => Array[
+          "sync",
+          "sync_reentrant",
+          "async_worker",
+          "callback_async",
+        ],
+        targets => callable,
+      },
+    ),
+    ("@gc", flag),
+    ("@intrinsic", flag),
+    ("@may_alloc", flag),
+    ("@no_alloc", flag),
+    ("@no_gc", flag),
+    ("@no_inline", flag),
+    ("@no_throw", flag),
+    (
+      "@synonym",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        repeatable => true,
+        targets => callable,
+      },
+    ),
+    (
+      "@tagged_int",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        targets => Array[ClassTarget()],
+      },
+    ),
+    ("@wasm_export", exportSymbol),
+    ("@wasm_import", symbol),
+  ]
+};
+
+fun compilerAnnotationSpec(name: String): ?AnnotationSpec {
+  compilerAnnotations.find(entry -> entry.i0 == name).map(entry -> entry.i1)
+}
+
+fun annotationArgumentCount(count: Int): String {
+  if (count == 1) "1 argument" else `${count} arguments`
+}
+
+// The problems of one annotation: an unknown name that looks like a typo of
+// a compiler annotation, invalid placement, or arguments that do not match its spec.
+fun annotationErrors(
+  annotation: Annotation,
+  target: AnnotationTarget,
+): Array<String> {
+  name = annotation.name;
+  args = annotation.args;
+  compilerAnnotationSpec(name) match {
+  | None() ->
+    known = compilerAnnotations.map(entry -> (entry.i0, entry.i0)).collect(Map);
+    typos = SkipDidYouMean.findTypos(known, name);
+    if (typos.isEmpty()) {
+      Array[]
+    } else {
+      Array[`Unknown annotation ${name}${SkipDidYouMean.formatTypos(typos)}`]
+    }
+  | Some(spec) ->
+    errors = mutable Vector<String>[];
+    if (!spec.targets.isEmpty() && !spec.targets.contains(target)) {
+      allowed = SkipDidYouMean.orSequence(
+        spec.targets.map(t -> t.description()),
+      );
+      errors.push(
+        `Annotation ${name} is only valid on ${allowed}, not on ${target.description()}`,
+      )
+    };
+    max = spec.params.size();
+    if (args.size() < spec.required || args.size() > max) {
+      expected = if (max == 0) {
+        "no arguments"
+      } else if (spec.required == max) {
+        annotationArgumentCount(max)
+      } else if (spec.required == 0) {
+        `at most ${annotationArgumentCount(max)}`
+      } else {
+        `${spec.required} to ${annotationArgumentCount(max)}`
+      };
+      errors.push(`Annotation ${name} takes ${expected}, not ${args.size()}`)
+    } else {
+      for ((i, arg) in args.items()) {
+        kind = spec.params[i];
+        if (!kind.accepts(arg)) {
+          errors.push(
+            `Argument ${i +
+              1} of ${name} must be ${kind.description()}, not ${arg}`,
+          )
+        } else {
+          arg match {
+          | StringArg(
+            value,
+          ) if (
+            !spec.stringValues.isEmpty() &&
+            !spec.stringValues.contains(value)
+          ) ->
+            values = spec.stringValues.map(v -> `"${v}"`);
+            errors.push(
+              `Argument ${i + 1} of ${name} must be ${SkipDidYouMean.orSequence(
+                values,
+              )}, not ${arg}`,
+            )
+          | _ -> void
+          }
+        }
+      }
+    };
+    errors.toArray()
+  }
+}
+
 fun annotationError(pos: Pos, msg: String): never {
   SkipError.error(FileRange{file => pos.file, range => pos.range}, msg)
 }
 
-fun annotationsContainHelper(
-  annotations: SSet,
-  name: String,
-  pos: Pos,
-){
-  allowParameters: Bool = false,
-  requireParameters: Bool = false,
-}: ?String {
-  param = if (annotations.contains(name)) {
-    Some("")
-  } else if (allowParameters) {
-    open = name + "(\"";
-    annotations.reduce(
-      (param, annotation) -> {
-        if (annotation.startsWith(open)) {
-          if (!annotation.endsWith("\")")) {
-            annotationError(
-              pos,
-              `Annotation ${name} missing closing parenthesis`,
-            );
-          };
-          if (param.isSome()) {
-            annotationError(pos, `Annotation ${name} specified multiple times`);
-          };
-
-          Some(annotation.stripPrefix(open).stripSuffix("\")"))
-        } else {
-          param
-        }
-      },
-      (None() : ?String),
-    )
-  } else {
-    None()
-  };
-
-  if (requireParameters && param.test(s -> s.isEmpty())) {
-    annotationError(pos, `Annotation ${name} requires parameters`);
-  };
-
-  param
-}
-
-fun getAnnotationParams(
-  annotations: SSet,
-  name: String,
-  pos: Pos,
-): Vector<String> {
-  results = mutable Vector[];
-  open = name + "(\"";
-  for (annotation in annotations) {
-    if (annotation.startsWith(open)) {
-      if (!annotation.endsWith("\")")) {
-        annotationError(pos, `Annotation ${name} missing closing parenthesis`);
-      };
-      results.push(annotation.stripPrefix(open).stripSuffix("\")"))
-    }
-  };
-  results.chill()
-}
-
-fun annotationsContainParam(
-  annotations: SSet,
-  name: String,
-  pos: Pos,
-){
-  requireParameters: Bool = false,
-}: ?String {
-  annotationsContainHelper(annotations, name, pos){
-    allowParameters => true,
-    requireParameters,
-  }
-}
-
-fun annotationsContain(annotations: SSet, name: String, pos: Pos): Bool {
-  annotationsContainHelper(annotations, name, pos).isSome()
-}
-
-fun hasBaseRequiredAnnotation(annotations: SSet, pos: Pos): Bool {
-  if (annotations.any(a -> a.startsWith("@base_required("))) {
-    annotationError(pos, "Annotation @base_required does not take parameters")
-  };
+fun hasBaseRequiredAnnotation(annotations: Annotations, _pos: Pos): Bool {
   annotations.contains("@base_required")
 }
 
-fun rejectBaseRequiredAnnotation(annotations: SSet, pos: Pos): void {
-  if (hasBaseRequiredAnnotation(annotations, pos)) {
+fun rejectBaseRequiredAnnotation(annotations: Annotations, pos: Pos): void {
+  if (annotations.contains("@base_required")) {
     annotationError(
       pos,
       "@base_required is only valid on abstract static members in a trait",
@@ -108,13 +447,8 @@ fun rejectBaseRequiredAnnotation(annotations: SSet, pos: Pos): void {
   }
 }
 
-fun hasTaggedIntAnnotation(annotations: SSet): Bool {
-  annotations.contains("@tagged_int") ||
-    annotations.any(a -> a.startsWith("@tagged_int(\""))
-}
-
-fun taggedIntAnnotationParam(annotations: SSet, pos: Pos): ?String {
-  annotationsContainParam(annotations, "@tagged_int", pos)
+fun hasTaggedIntAnnotation(annotations: Annotations): Bool {
+  annotations.contains("@tagged_int")
 }
 
 class TaggedIntFieldSpec(fieldBits: Int, inferredBits: Int, isUnsigned: Bool)
@@ -135,32 +469,25 @@ fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
   }
 }
 
-fun parseTaggedIntExplicitBits(annotations: SSet, pos: FileRange): ?Int {
-  open = "@tagged_int(\"";
-  matches = mutable Vector<String>[];
-  for (annotation in annotations) {
-    if (annotation == "@tagged_int" || annotation.startsWith(open)) {
-      matches.push(annotation)
+fun parseTaggedIntExplicitBits(annotations: Annotations, pos: FileRange): ?Int {
+  annotations.maybeGet("@tagged_int") match {
+  | None() -> None()
+  | Some(ann) ->
+    ann.stringArg() match {
+    | None() -> None()
+    | Some(raw) ->
+      validDigits =
+        !raw.isEmpty() &&
+        raw.chars().all(c -> c >= '0' && c <= '9');
+      parsed = if (validDigits) raw.toIntOption() else None();
+      parsed match {
+      | Some(n) if (n > 0) -> Some(n)
+      | _ ->
+        SkipError.error(
+          pos,
+          `@tagged_int bit width '${raw}' must be a positive integer`,
+        )
+      }
     }
-  };
-  if (matches.isEmpty()) return None();
-  if (matches.size() > 1) {
-    SkipError.error(pos, "Annotation @tagged_int specified multiple times")
-  };
-  ann = matches[0];
-  if (ann == "@tagged_int") return None();
-  if (!ann.endsWith("\")")) {
-    SkipError.error(pos, "Annotation @tagged_int missing closing parenthesis")
-  };
-  raw = ann.stripPrefix(open).stripSuffix("\")");
-  validDigits = !raw.isEmpty() && raw.chars().all(c -> c >= '0' && c <= '9');
-  parsed = if (validDigits) raw.toIntOption() else None();
-  parsed match {
-  | Some(n) if (n > 0) -> Some(n)
-  | _ ->
-    SkipError.error(
-      pos,
-      `@tagged_int bit width '${raw}' must be a positive integer`,
-    )
   }
 }

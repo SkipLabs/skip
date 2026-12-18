@@ -21,6 +21,31 @@ private fun parseNonEmptyLines(jsonl: String): Array<String> {
   jsonl.split("\n").filter(s -> !s.isEmpty()).collect(Array)
 }
 
+private fun extractIntField(line: String, field: String): Int {
+  needle = `"${field}":`;
+  (_, rest) = line.splitFirst(needle);
+  digits = mutable Vector<Char>[];
+  for (c in rest) {
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      digits.push(c)
+    } else {
+      break void
+    }
+  };
+  String::fromChars(digits.toArray()).toInt()
+}
+
+private fun findEndLineForSpan(
+  lines: Array<String>,
+  startLine: String,
+): String {
+  spanId = extractIntField(startLine, "id");
+  needle = `"e":"end","id":${spanId},`;
+  idx = findLineIndex(lines, needle);
+  T.expectTrue(idx >= 0, `missing end line for span id=${spanId}`);
+  lines[idx]
+}
+
 @test
 fun testTelemetryOutOfContextEventsAndParallelMap(): void {
   try {
@@ -134,6 +159,11 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
     T.expectTrue(
       idxAfterOuter > idxPureLog,
       "after-update log must follow pure log",
+    );
+    dirEndLine2 = findEndLineForSpan(lines2, lines2[idxDirStart]);
+    T.expectTrue(
+      dirEndLine2.contains(",\"recomputed\":1,\"changed\":1}"),
+      `unexpected dir_update end counters: ${dirEndLine2}`,
     );
     T.expectTrue(
       lines2[idxTickStart].contains(`"parent":${outerId}`),
@@ -630,6 +660,367 @@ fun testTelemetryInitialParallelMapOutsideUpdateWithBoundary(): void {
         `init_par=${i} must carry non-zero context tick: ${lines[idx]}`,
       );
       !prev = idx
+    }
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+@test
+fun testTelemetryCutoffsSnapshotLagContextDirAndContextGraph(): void {
+  try {
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+
+    // 1. Real cutoff (recomputed=1, changed=0) + dirty ∩ dirtyReaders (recomputed=1, not 2).
+    ctx = SKStore.Context::mcreate{};
+    cIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_cut_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(10))],
+    );
+    cParity = cIn.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_cut_parity/"),
+      (_c, w, k, vs) ~> {
+        w.set(k, SKStore.IntFile(vs.first.value % 2))
+      },
+    );
+    // Also read key 1 via `cIn.getArray` so key 1 is in BOTH `dirty` and `dirtyReaders`.
+    cSelfRead = cIn.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_cut_selfread/"),
+      (c, w, k, _vs) ~> {
+        vals = cIn.getArray(c, k);
+        if (!vals.isEmpty()) w.set(k, SKStore.IntFile(vals[0].value + 1))
+      },
+    );
+    ctx.update();
+    T.expectEq(cParity.get(ctx, SKStore.IID(1)).value, 0);
+    T.expectEq(cSelfRead.get(ctx, SKStore.IID(1)).value, 11);
+
+    _ = Telemetry.drain();
+    cIn.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(12)]);
+    ctx.update();
+    T.expectEq(cParity.get(ctx, SKStore.IID(1)).value, 0);
+    T.expectEq(cSelfRead.get(ctx, SKStore.IID(1)).value, 13);
+
+    cutLines = parseNonEmptyLines(Telemetry.drain());
+    parityStarts = cutLines.filter(l -> l.contains("\"kind\":\"dir_update\""));
+    T.expectEq(parityStarts.size(), 2);
+    // One dir_update is the cutoff (recomputed=1, changed=0), the other is
+    // dirty ∩ dirtyReaders (recomputed=1, changed=1 — NOT recomputed=2).
+    cutZero = 0;
+    cutOne = 0;
+    for (sLine in parityStarts) {
+      eLine = findEndLineForSpan(cutLines, sLine);
+      if (eLine.contains(",\"recomputed\":1,\"changed\":0}")) {
+        !cutZero = cutZero + 1
+      } else if (eLine.contains(",\"recomputed\":1,\"changed\":1}")) {
+        !cutOne = cutOne + 1
+      }
+    };
+    T.expectEq(cutZero, 1, `expected one cutoff (1,0): ${cutLines}`);
+    T.expectEq(cutOne, 1, `expected one deduped update (1,1): ${cutLines}`);
+
+    // 2. Two arrows writing to the same already-dirty child key in one tick:
+    //    BOTH arrows must report changed=1 (not changed=0 on the second arrow).
+    mCtx = SKStore.Context::mcreate{};
+    p1 = mCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_mp_1/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    p2 = mCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_mp_2/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(2))],
+    );
+    mpOut = SKStore.EHandle::multiMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      mCtx,
+      Array[
+        (p1, ((_c, w, k, vs) ~> w.setArray(k, vs.toArray()), None())),
+        (p2, ((_c, w, k, vs) ~> w.setArray(k, vs.toArray()), None())),
+      ],
+      SKStore.DirName::create("/telem_mp_out/"),
+    );
+    mCtx.update();
+    T.expectEq(mpOut.getArray(mCtx, SKStore.IID(1)).size(), 2);
+
+    _ = Telemetry.drain();
+    p1.writeArray(mCtx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+    p2.writeArray(mCtx, SKStore.IID(1), Array[SKStore.IntFile(20)]);
+    mCtx.update();
+    mpLines = parseNonEmptyLines(Telemetry.drain());
+    mpStarts = mpLines.filter(l -> l.contains("\"kind\":\"dir_update\""));
+    T.expectEq(mpStarts.size(), 2);
+    for (sLine in mpStarts) {
+      eLine = findEndLineForSpan(mpLines, sLine);
+      T.expectTrue(
+        eLine.contains(",\"recomputed\":1,\"changed\":1}"),
+        `multi-arrow write to already-dirty key must report changed=1: ${eLine}`,
+      )
+    };
+
+    // 3. snapshot_lag reflects minFeedWatermark (`deletedKeepTick`), not only minTick.
+    sCtx = SKStore.Context::mcreate{};
+    sIn = sCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_lag_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    sFeed = SKStore.FeedHandle::create(
+      sCtx,
+      SKStore.DirName::create("/telem_lag_feed/"),
+      sIn,
+      10,
+    );
+    sCtx.update();
+    oldTick = sCtx.getTick();
+    sFeed.setWatermark(sCtx, "slow_consumer", oldTick);
+    sIn.writeArray(sCtx, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+    sCtx.update();
+    newTick = sCtx.getTick();
+    T.expectTrue(newTick.value > oldTick.value);
+
+    _ = Telemetry.drain();
+    contexts = SKStore.Contexts(sCtx.clone());
+    _ = contexts.check(None(), sCtx.clone());
+    lagLines = parseNonEmptyLines(Telemetry.drain());
+    lagIdx = findLineIndex(lagLines, "\"e\":\"snapshot_lag\"");
+    T.expectTrue(lagIdx >= 0, `missing snapshot_lag event: ${lagLines}`);
+    T.expectEq(
+      extractIntField(lagLines[lagIdx], "tick"),
+      newTick.value,
+      lagLines[lagIdx],
+    );
+    T.expectEq(
+      extractIntField(lagLines[lagIdx], "min_active_tick"),
+      oldTick.value,
+      lagLines[lagIdx],
+    );
+
+    // 4. ContextDir.updateKeysParallel deterministic worker log merge + no worker crash dup.
+    cdParent = SKStore.Context::mcreate{};
+    cdir = SKStore.ContextDir::create(
+      cdParent,
+      SKStore.DirName::create("/telem_cdir/"),
+      SKStore.IID::keyType,
+    );
+    _ = Telemetry.drain();
+    cdSpan = Telemetry.start("cdir_outer");
+    cdir.updateKeysParallel(
+      cdParent,
+      Array::fillBy(4, i ->
+        (
+          SKStore.IID(i),
+          (childCtx: mutable SKStore.Context) ~> {
+            Telemetry.info(() -> `cdir_worker=${i}`);
+            _ = childCtx.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/d/"),
+              Array[(SKStore.IID(0), SKStore.IntFile(i))],
+            )
+          },
+        )
+      ),
+      2,
+    );
+    Telemetry.end(cdSpan);
+    cdLines = parseNonEmptyLines(Telemetry.drain());
+    prevCd = findLineIndex(cdLines, "\"kind\":\"cdir_outer\"");
+    T.expectTrue(prevCd >= 0);
+    for (i in Range(0, 4)) {
+      idx = findLineIndex(cdLines, `"msg":"cdir_worker=${i}"`);
+      T.expectTrue(idx > prevCd, `cdir worker log out of order for ${i}`);
+      !prevCd = idx
+    };
+
+    // Exception inside ContextDir.updateKeysParallel worker must not emit duplicate crashes.
+    _ = Telemetry.drain();
+    cdErrCaught = false;
+    try {
+      cdir.updateKeysParallel(
+        cdParent,
+        Array[
+          (
+            SKStore.IID(0),
+            (_c: mutable SKStore.Context) ~> invariant_violation("cdir_boom"),
+          ),
+          (SKStore.IID(1), (_c: mutable SKStore.Context) ~> void),
+        ],
+        2,
+      )
+    } catch {
+    | _ -> !cdErrCaught = true
+    };
+    T.expectTrue(cdErrCaught);
+    cdErrLines = parseNonEmptyLines(Telemetry.drain());
+    T.expectEq(countLinesMatching(cdErrLines, "\"e\":\"crash\""), 0);
+
+    // 5a. ContextGraph parallel wave success: wave span + deterministic worker logs.
+    cg = SKStore.ContextGraph::create{};
+    try {
+      for (sid in Array["stage_a", "stage_b"]) {
+        cg.addStageFun{
+          id => sid,
+          build => (g, _) ~> {
+            inp = g.input(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/in/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(1))],
+            );
+            _ = g.map(
+              inp,
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/out/"),
+              (_r, w, k, vs) ~> {
+                Telemetry.info(() -> `cg_stage=${sid}`);
+                w.set(k, vs.next().fromSome())
+              },
+            )
+          },
+        }
+      };
+      _ = Telemetry.drain();
+      _ = cg.run{workers => 2};
+      cgLines = parseNonEmptyLines(Telemetry.drain());
+      waveIdx = findLineIndex(cgLines, "\"kind\":\"wave\"");
+      T.expectTrue(waveIdx >= 0, `missing wave start: ${cgLines}`);
+      _ = findEndLineForSpan(cgLines, cgLines[waveIdx]);
+      aIdx = findLineIndex(cgLines, "\"msg\":\"cg_stage=stage_a\"");
+      bIdx = findLineIndex(cgLines, "\"msg\":\"cg_stage=stage_b\"");
+      T.expectTrue(
+        aIdx > waveIdx && bIdx > waveIdx,
+        `missing stage logs: ${cgLines}`,
+      );
+      T.expectEq(
+        countLinesMatching(cgLines, "\"e\":\"start\""),
+        countLinesMatching(cgLines, "\"e\":\"end\""),
+      )
+    } finally {
+      cg.close()
+    };
+
+    // 5b. ContextGraph parallel wave exception in mapper (`ctx.update()`): EXACTLY 1 crash.
+    cgCrash1 = SKStore.ContextGraph::create{};
+    try {
+      cgCrash1.addStageFun{
+        id => "ok_stage",
+        build => (g, _) ~> {
+          _ = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/in/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(1))],
+          )
+        },
+      };
+      cgCrash1.addStageFun{
+        id => "bad_mapper_stage",
+        build => (g, _) ~> {
+          inp = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/in/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(1))],
+          );
+          _ = g.map(
+            inp,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/out/"),
+            (_r, _w, _k, _vs) ~> invariant_violation("cg_mapper_boom"),
+          )
+        },
+      };
+      _ = Telemetry.drain();
+      c1Caught = false;
+      try {
+        _ = cgCrash1.run{workers => 2}
+      } catch {
+      | _ -> !c1Caught = true
+      };
+      T.expectTrue(c1Caught);
+      T.expectEq(Telemetry.activeId(), 0);
+      c1Lines = parseNonEmptyLines(Telemetry.drain());
+      T.expectEq(
+        countLinesMatching(c1Lines, "\"e\":\"crash\""),
+        1,
+        `expected exactly 1 crash for mapper failure: ${c1Lines}`,
+      );
+      T.expectEq(countLinesMatching(c1Lines, "cg_mapper_boom"), 1);
+      T.expectEq(
+        countLinesMatching(c1Lines, "\"e\":\"start\""),
+        countLinesMatching(c1Lines, "\"e\":\"end\""),
+      )
+    } finally {
+      cgCrash1.close()
+    };
+
+    // 5c. ContextGraph parallel wave exception in input callback (outside `ctx.update()`): EXACTLY 1 crash.
+    cgCrash2 = SKStore.ContextGraph::create{};
+    try {
+      for (sid in Array["s1", "s2"]) {
+        cgCrash2.addStageFun{
+          id => sid,
+          build => (g, _) ~> {
+            _ = g.input(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/in/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(1))],
+            )
+          },
+        }
+      };
+      _ = cgCrash2.run{workers => 2};
+      _ = Telemetry.drain();
+      c2Caught = false;
+      try {
+        _ = cgCrash2.run{
+          workers => 2,
+          inputs => Map[
+            "s1" => _tx ~> invariant_violation("cg_input_boom"),
+            "s2" => _tx ~> void,
+          ],
+        }
+      } catch {
+      | _ -> !c2Caught = true
+      };
+      T.expectTrue(c2Caught);
+      T.expectEq(Telemetry.activeId(), 0);
+      c2Lines = parseNonEmptyLines(Telemetry.drain());
+      T.expectEq(
+        countLinesMatching(c2Lines, "\"e\":\"crash\""),
+        1,
+        `expected exactly 1 crash for input failure: ${c2Lines}`,
+      );
+      T.expectEq(countLinesMatching(c2Lines, "cg_input_boom"), 1);
+      T.expectEq(
+        countLinesMatching(c2Lines, "\"e\":\"start\""),
+        countLinesMatching(c2Lines, "\"e\":\"end\""),
+      )
+    } finally {
+      cgCrash2.close()
     }
   } finally {
     Telemetry.disable();

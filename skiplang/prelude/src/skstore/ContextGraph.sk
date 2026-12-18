@@ -830,16 +830,45 @@ private fun recordCloneLocalOverrides(
   addedAny
 }
 
-private fun runStageUpdate(spec: StageSpec, ctx: mutable Context): void {
-  spec.wrapUpdate match {
-  | Some(wrap) ->
-    wrap(ctx, () -> {
-      ctx.update();
-      spec.postUpdate.each(fn -> fn(ctx))
-    })
-  | None() ->
-    ctx.update();
+private class StageUpdateAlreadyReported(inner: .Exception) extends .Exception {
+  fun getMessage(): String {
+    this.inner.getMessage()
+  }
+}
+
+private fun runCtxUpdate(ctx: mutable Context): void {
+  try {
+    ctx.update()
+  } catch {
+  | exn -> throw StageUpdateAlreadyReported(exn)
+  }
+}
+
+private fun runStageUpdate(
+  spec: StageSpec,
+  ctx: mutable Context,
+  markReported: Bool = false,
+): void {
+  updateThrew = mutable Ref(false);
+  body = () -> {
+    try {
+      ctx.update()
+    } catch {
+    | exn ->
+      updateThrew.!value = true;
+      throw exn
+    };
     spec.postUpdate.each(fn -> fn(ctx))
+  };
+  try {
+    spec.wrapUpdate match {
+    | Some(wrap) -> wrap(ctx, body)
+    | None() -> body()
+    }
+  } catch {
+  | exn if (markReported && updateThrew.value) ->
+    throw StageUpdateAlreadyReported(exn)
+  | exn -> throw exn
   }
 }
 
@@ -888,7 +917,7 @@ private fun executeStageTask(
       tx.drainOnCommit()
     | None() -> Array[]
     };
-    runStageUpdate(spec, ctx);
+    runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     isRebase = task.existingOpt.isSome();
     nextState = SysStageStateFile(
@@ -938,7 +967,7 @@ private fun executeStageTask(
       tx.drainOnCommit()
     | None() -> Array[]
     };
-    runStageUpdate(spec, ctx);
+    runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     nextState = SysStageStateFile(
       spec.deps,
@@ -1002,7 +1031,7 @@ private fun executeStageTask(
             tx.drainOnCommit()
           | None() -> Array[]
           };
-          reseeded.update();
+          runCtxUpdate(reseeded);
           spec.postUpdate.each(fn -> fn(reseeded));
           committed = reseeded.clone();
           nextState = SysStageStateFile(
@@ -1144,7 +1173,7 @@ private fun executeStageTask(
       )
     };
 
-    runStageUpdate(spec, ctx);
+    runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     hasRealEdit = !committed
       .getDirsChangesAfter(existingSnap.getTick())
@@ -1183,11 +1212,26 @@ private fun executeStageTask(
 
 private class ContextGraphWaveJob(
   tasks: Array<StageWaveTask>,
+  telemetryParentId: Int = 0,
+  telemetryTick: Int = 0,
 ) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
+    telemActive =
+      this.telemetryParentId != 0 ||
+      Telemetry.isEnabled() ||
+      Telemetry.logEnabled(Logger.Error());
+    if (telemActive) {
+      Telemetry.workerSetParent(
+        this.telemetryParentId,
+        this.telemetryTick,
+        0,
+        0,
+      )
+    };
     try {
       task = this.tasks[index];
       (committed, stats, nextState, onCommit) = executeStageTask(task);
+      handle = if (telemActive) Telemetry.workerTake() else 0;
       ParallelOutcome(
         Some(
           ParallelRowResult(
@@ -1200,9 +1244,15 @@ private class ContextGraphWaveJob(
           ),
         ),
         None(),
+        handle,
       )
     } catch {
-    | exn -> ParallelOutcome(None(), Some(exn))
+    | exn ->
+      // Do not emit `Telemetry.crash` here: `ContextGraph.run` merges worker
+      // telemetry and emits a single wave-level crash event if `ctx.update()`
+      // did not already report one.
+      handle = if (telemActive) Telemetry.workerTake() else 0;
+      ParallelOutcome(None(), Some(exn), handle)
     }
   }
 }
@@ -2269,31 +2319,68 @@ mutable class ContextGraph private {
         )
       });
 
+      telem = Telemetry.isEnabled();
+      logActive = telem || Telemetry.logEnabled(Logger.Error());
+      prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
+      waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
         (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
-      > = if (tasks.size() == 1 || workers == 1) {
-        tasks.map(t -> {
-          (ctx, st, nextState, onCommit) = executeStageTask(t);
-          (t.spec.id, ctx, st, nextState, onCommit)
-        })
-      } else {
-        outcomes = parallelMapRun(
-          ContextGraphWaveJob(tasks),
-          tasks.size(),
-          workers,
-          false,
-        );
-        // Pass 1: rethrow any stage exception BEFORE publishing any results.
-        for (o in outcomes) {
-          o.exception.each(exn -> throw exn)
+      > = try {
+        if (tasks.size() == 1 || workers == 1) {
+          tasks.map(t -> {
+            (ctx, st, nextState, onCommit) = executeStageTask(t);
+            (t.spec.id, ctx, st, nextState, onCommit)
+          })
+        } else {
+          outcomes = parallelMapRun(
+            ContextGraphWaveJob(
+              tasks,
+              waveTelemId,
+              if (logActive) sysCtx.getTick().value else 0,
+            ),
+            tasks.size(),
+            workers,
+            false,
+          );
+          if (logActive) {
+            for (o in outcomes) {
+              if (o.telemetryHandle != 0) {
+                Telemetry.workerMerge(o.telemetryHandle)
+              }
+            }
+          };
+          // Pass 1: rethrow any stage exception BEFORE publishing any results.
+          for (o in outcomes) {
+            o.exception.each(exn -> throw exn)
+          };
+          // Pass 2: extract committed stage snapshots, stats, and next sys state.
+          Array::fillBy(tasks.size(), i -> {
+            id = tasks[i].spec.id;
+            res = outcomes[i].result.fromSome();
+            of = StageOutcomeFile::type(res.writes[SID(id)][0]);
+            (id, of.context, of.stats, of.nextState, of.onCommit)
+          })
+        }
+      } catch {
+      | StageUpdateAlreadyReported(cause) ->
+        if (telem) {
+          Telemetry.end(waveTelemId, prevWaveTelemId);
+          Telemetry.flush()
         };
-        // Pass 2: extract committed stage snapshots, stats, and next sys state.
-        Array::fillBy(tasks.size(), i -> {
-          id = tasks[i].spec.id;
-          res = outcomes[i].result.fromSome();
-          of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-          (id, of.context, of.stats, of.nextState, of.onCommit)
-        })
+        throw cause
+      | exn ->
+        if (logActive) {
+          Telemetry.crash(exn.getMessage())
+        };
+        if (telem) {
+          Telemetry.end(waveTelemId, prevWaveTelemId);
+          Telemetry.flush()
+        };
+        throw exn
+      };
+      if (telem) {
+        Telemetry.end(waveTelemId, prevWaveTelemId);
+        Telemetry.flush()
       };
 
       for ((id, ctx, st, nextState, onCommit) in waveResults) {
@@ -3943,29 +4030,62 @@ mutable class ContextGraphFork private {
         )
       });
 
+      telem = Telemetry.isEnabled();
+      logActive = telem || Telemetry.logEnabled(Logger.Error());
+      prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
+      waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
         (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
-      > = if (tasks.size() == 1 || workers == 1) {
-        tasks.map(t -> {
-          (ctx, st, nextState, onCommit) = executeStageTask(t);
-          (t.spec.id, ctx, st, nextState, onCommit)
-        })
-      } else {
-        outcomes = parallelMapRun(
-          ContextGraphWaveJob(tasks),
-          tasks.size(),
-          workers,
-          false,
-        );
-        for (o in outcomes) {
-          o.exception.each(exn -> throw exn)
+      > = try {
+        if (tasks.size() == 1 || workers == 1) {
+          tasks.map(t -> {
+            (ctx, st, nextState, onCommit) = executeStageTask(t);
+            (t.spec.id, ctx, st, nextState, onCommit)
+          })
+        } else {
+          outcomes = parallelMapRun(
+            ContextGraphWaveJob(tasks, waveTelemId, 0),
+            tasks.size(),
+            workers,
+            false,
+          );
+          if (logActive) {
+            for (o in outcomes) {
+              if (o.telemetryHandle != 0) {
+                Telemetry.workerMerge(o.telemetryHandle)
+              }
+            }
+          };
+          for (o in outcomes) {
+            o.exception.each(exn -> throw exn)
+          };
+          Array::fillBy(tasks.size(), i -> {
+            id = tasks[i].spec.id;
+            res = outcomes[i].result.fromSome();
+            of = StageOutcomeFile::type(res.writes[SID(id)][0]);
+            (id, of.context, of.stats, of.nextState, of.onCommit)
+          })
+        }
+      } catch {
+      | StageUpdateAlreadyReported(cause) ->
+        if (telem) {
+          Telemetry.end(waveTelemId, prevWaveTelemId);
+          Telemetry.flush()
         };
-        Array::fillBy(tasks.size(), i -> {
-          id = tasks[i].spec.id;
-          res = outcomes[i].result.fromSome();
-          of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-          (id, of.context, of.stats, of.nextState, of.onCommit)
-        })
+        throw cause
+      | exn ->
+        if (logActive) {
+          Telemetry.crash(exn.getMessage())
+        };
+        if (telem) {
+          Telemetry.end(waveTelemId, prevWaveTelemId);
+          Telemetry.flush()
+        };
+        throw exn
+      };
+      if (telem) {
+        Telemetry.end(waveTelemId, prevWaveTelemId);
+        Telemetry.flush()
       };
 
       for ((id, ctx, st, nextState, onCommit) in waveResults) {

@@ -188,6 +188,7 @@ private fun appErrorToJsonRpcCode(err: ServiceError): Int {
   | 413 -> -32013
   | 414 -> -32014
   | 415 -> -32015
+  | 422 -> -32022
   | 429 -> -32029
   | s if (s >= 400 && s < 500) -> -32000
   | _ -> -32603
@@ -537,7 +538,11 @@ extension mutable class ServiceRuntime {
       | Failure(err) ->
         if (!hasId) return None();
         safe = err.sanitizedForHttp();
-        code = if (safe.status == 400) -32602 else -32603;
+        code = if (safe.status == 400 || safe.status == 422) {
+          -32602
+        } else {
+          -32603
+        };
         Some(jsonRpcErrorObj(idVal, code, safe.message, Some(safe.toJson())))
       | Success(validated) ->
         lastEventId = static::extractRpcLastEventId(op, normHeaders);

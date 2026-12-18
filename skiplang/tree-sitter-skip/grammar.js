@@ -36,6 +36,8 @@ export default grammar({
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
+  externals: ($) => [$.string_content, $.template_content, $._error_sentinel],
+
   word: ($) => $.identifier,
 
   supertypes: ($) => [
@@ -1222,9 +1224,11 @@ export default grammar({
       ),
 
     string_literal: ($) =>
-      seq('"', repeat(choice($.string_content, $.escape_sequence)), '"'),
-
-    string_content: ($) => token.immediate(prec(1, /[^"\\\n]+/)),
+      seq(
+        '"',
+        repeat(choice($.string_content, $.escape_sequence)),
+        token.immediate('"'),
+      ),
 
     template_literal: ($) =>
       seq(
@@ -1238,9 +1242,6 @@ export default grammar({
         ),
         token.immediate("`"),
       ),
-
-    template_content: ($) =>
-      choice(token.immediate(prec(1, /[^`\\$]+/)), token.immediate("$")),
 
     template_substitution: ($) =>
       seq(token.immediate("${"), $.expression_sequence, "}"),

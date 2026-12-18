@@ -351,7 +351,7 @@ class Function(
   returnType: Array<Ty>,
   isMutable: Bool,
   isTracked: Bool,
-  annotations: SSet,
+  annotations: Annotations,
   // Empty for native functions and declarations.
   blocks: Array<Block>,
   // Lexical blocks of DebugValue scopes: (id, parent, position); id 0 is
@@ -369,7 +369,7 @@ class Function(
   // annotation (Array::size is even @no_inline).
   fun isIntrinsic(): Bool {
     kIntrinsicsByName.contains(this.id.name) ||
-      annotationsContainParam(this.annotations, "@intrinsic", this.pos).isSome()
+      this.annotations.contains("@intrinsic")
   }
 
   fun dump(): String {

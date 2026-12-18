@@ -258,11 +258,7 @@ fun fieldLeaves(
   | O.KTaggedInt _ -> return ReactiveShapes.leaves(context, converter, t)
   | _ -> void
   };
-  isCppExport = annotationsContainParam(
-    gclass.annotations,
-    "@cpp_export",
-    gclass.pos,
-  ).isSome();
+  isCppExport = gclass.annotations.contains("@cpp_export");
   orderedFields = if (isCppExport) {
     gclass.fields.sortedBy(f ~> f.index)
   } else {
@@ -362,11 +358,7 @@ fun objectSlots(
     Array<Slot>[],
   );
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
-  isCppExport = annotationsContainParam(
-    gclass.annotations,
-    "@cpp_export",
-    gclass.pos,
-  ).isSome();
+  isCppExport = gclass.annotations.contains("@cpp_export");
   slots = pack(prefix, leaves, ptrSize, isCppExport);
   // Every supertype must find its fields where it expects them.
   byPath = UnorderedMap::createFromItems(slots.map(s -> (s.path, s)));
@@ -847,11 +839,7 @@ fun layoutOf(
     )
   | None() -> objectSlots(context, converter, t, ptrSize)
   };
-  isCppExport = annotationsContainParam(
-    gclass.annotations,
-    "@cpp_export",
-    gclass.pos,
-  ).isSome();
+  isCppExport = gclass.annotations.contains("@cpp_export");
   size = if (ptrSize == 4 && !isCppExport) {
     // On wasm32, object payloads start after a 4-byte vtable pointer and GC
     // walks in 4-byte pointer words, so 4-byte tail alignment avoids wasting

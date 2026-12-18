@@ -13,15 +13,14 @@ module ReactiveRoots;
 // Is a function exported to C (or wasm)?
 fun isExported(
   funName: String,
-  annotations: SSet,
-  pos: Pos,
+  annotations: Annotations,
   exportedAsFunctions: UnorderedMap<String, String>,
   isWasm: Bool,
 ): Bool {
   annName = if (isWasm) "@wasm_export" else "@cpp_export";
-  annotationsContainParam(annotations, annName, pos).isSome() ||
-    annotationsContainParam(annotations, "@export", pos).isSome() ||
-    annotationsContainParam(annotations, "@bind", pos).isSome() ||
+  annotations.contains(annName) ||
+    annotations.contains("@export") ||
+    annotations.contains("@bind") ||
     exportedAsFunctions.containsKey(funName)
 }
 
@@ -40,7 +39,6 @@ fun computeRoots(
       isExported(
         funDef.origName,
         funDef.annotations,
-        funDef.getPos(),
         conf.exportedAsFunctions,
         conf.isWasm(),
       )
@@ -48,8 +46,7 @@ fun computeRoots(
   shouldDisasm = (
     funDef ~>
       conf.disasmFunctions.contains(funDef.origName) ||
-        (conf.disasmAnnotated &&
-          annotationsContain(funDef.annotations, "@disasm", funDef.getPos()))
+        (conf.disasmAnnotated && funDef.annotations.contains("@disasm"))
   );
   roots = O.prepareCreateIR(
     context,

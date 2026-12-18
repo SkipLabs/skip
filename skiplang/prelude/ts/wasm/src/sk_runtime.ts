@@ -33,6 +33,12 @@ class LinksImpl implements Links {
   ) => void;
   SKIP_js_time_ms_lo!: () => int;
   SKIP_js_time_ms_hi!: () => int;
+  SKIP_localetimezone!: (year: int, month: int, day: int) => int;
+  SKIP_localetimezonename!: (
+    year: int,
+    month: int,
+    day: int,
+  ) => ptr<Internal.String>;
 
   SKIP_js_get_entropy = () => {
     const buf = new Uint8Array(4);
@@ -104,6 +110,30 @@ class LinksImpl implements Links {
       // the high 32 bits, cannot use shift right without it implicitly
       // coercing to 32-bit, thereby clearing the bits we want
       return Math.floor(this.lastTime / 2 ** 32);
+    };
+    const makeLocalDate = (year: int, month: int, day: int): Date => {
+      const date = new Date(0);
+      date.setHours(0, 0, 0, 0);
+      date.setFullYear(year >>> 0, (month >>> 0) - 1, day >>> 0);
+      return date;
+    };
+    this.SKIP_localetimezone = (year: int, month: int, day: int) => {
+      const date = makeLocalDate(year, month, day);
+      if (Number.isNaN(date.getTime())) {
+        return 0;
+      }
+      return -(date.getTimezoneOffset() * 60) | 0;
+    };
+    this.SKIP_localetimezonename = (year: int, month: int, day: int) => {
+      const date = makeLocalDate(year, month, day);
+      if (Number.isNaN(date.getTime())) {
+        return utils.exportString("");
+      }
+      const timeZone =
+        new Intl.DateTimeFormat(undefined, { timeZoneName: "short" })
+          .formatToParts(date)
+          .find((part) => part.type === "timeZoneName")?.value ?? "";
+      return utils.exportString(timeZone);
     };
 
     this.SKIP_js_get_argc = () => utils.args.length;
@@ -229,6 +259,10 @@ class Manager implements ToWasmManager {
       links.SKIP_external_exception_stack(actor);
     toWasm.SKIP_js_time_ms_lo = () => links.SKIP_js_time_ms_lo();
     toWasm.SKIP_js_time_ms_hi = () => links.SKIP_js_time_ms_hi();
+    toWasm.SKIP_localetimezone = (year: int, month: int, day: int) =>
+      links.SKIP_localetimezone(year, month, day);
+    toWasm.SKIP_localetimezonename = (year: int, month: int, day: int) =>
+      links.SKIP_localetimezonename(year, month, day);
     toWasm.SKIP_js_get_entropy = () => links.SKIP_js_get_entropy();
     toWasm.SKIP_js_get_argc = () => links.SKIP_js_get_argc();
     toWasm.SKIP_js_get_argn = (index: int) => links.SKIP_js_get_argn(index);
@@ -291,6 +325,12 @@ interface ToWasm {
   SKIP_external_exception_stack: (exc: int) => ptr<Internal.String>;
   SKIP_js_time_ms_lo: () => int;
   SKIP_js_time_ms_hi: () => int;
+  SKIP_localetimezone: (year: int, month: int, day: int) => int;
+  SKIP_localetimezonename: (
+    year: int,
+    month: int,
+    day: int,
+  ) => ptr<Internal.String>;
   SKIP_js_get_entropy: () => int;
   SKIP_js_get_argc: () => int;
   SKIP_js_get_argn: (index: int) => ptr<Internal.String>;

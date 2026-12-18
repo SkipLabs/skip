@@ -1,0 +1,1329 @@
+module Skapi;
+
+// Structured per-field validation error returned in HTTP 422 responses.
+class FieldError(
+  path: String,
+  code: String,
+  message: String,
+) uses Equality, Show {
+  fun toString(): String {
+    if (this.path.isEmpty()) {
+      `[${this.code}] ${this.message}`
+    } else {
+      `${this.path}: [${this.code}] ${this.message}`
+    }
+  }
+
+  fun toJson(): JSON.Object {
+    JSON.Object(
+      Map[
+        "path" => JSON.String(this.path),
+        "code" => JSON.String(this.code),
+        "message" => JSON.String(this.message),
+      ],
+    )
+  }
+}
+
+class FieldSchema{
+  name: String,
+  schema: Schema,
+  required: Bool = true,
+  defaultValue: ?JSON.Value = None(),
+  description: String = "",
+} {
+  fun isEffectivelyRequired(): Bool {
+    this.required && this.defaultValue.isNone() && !(this.schema is SOptional _)
+  }
+}
+
+// Declarative, composable JSON Schema / OpenAPI 3.1 validator.
+base class Schema {
+  children =
+  | SString{
+    minLength: ?Int = None(),
+    maxLength: ?Int = None(),
+    pattern: ?String = None(),
+    format: ?String = None(),
+    enumValues: ?Array<String> = None(),
+    description: String = "",
+  }
+  | SInt{
+    min: ?Int = None(),
+    max: ?Int = None(),
+    exclusiveMin: ?Int = None(),
+    exclusiveMax: ?Int = None(),
+    multipleOf: ?Int = None(),
+    enumValues: ?Array<Int> = None(),
+    description: String = "",
+  }
+  | SFloat{
+    min: ?Float = None(),
+    max: ?Float = None(),
+    exclusiveMin: ?Float = None(),
+    exclusiveMax: ?Float = None(),
+    description: String = "",
+  }
+  | SBool{description: String = ""}
+  | SArray{
+    items: Schema,
+    minItems: ?Int = None(),
+    maxItems: ?Int = None(),
+    uniqueItems: Bool = false,
+    description: String = "",
+  }
+  | SObject{
+    fields: Array<FieldSchema>,
+    additionalProperties: Bool = true,
+    description: String = "",
+  }
+  | SOptional(inner: Schema)
+  | SNullable(inner: Schema)
+  | SRefined{
+    inner: Schema,
+    check: JSON.Value ~> ?String,
+    code: String = "custom",
+    description: String = "",
+  }
+  | SAny{description: String = ""}
+
+  static fun string{
+    minLength: ?Int = None(),
+    maxLength: ?Int = None(),
+    pattern: ?String = None(),
+    format: ?String = None(),
+    enumValues: ?Array<String> = None(),
+    description: String = "",
+  }: Schema {
+    SString{minLength, maxLength, pattern, format, enumValues, description}
+  }
+
+  static fun int{
+    min: ?Int = None(),
+    max: ?Int = None(),
+    exclusiveMin: ?Int = None(),
+    exclusiveMax: ?Int = None(),
+    multipleOf: ?Int = None(),
+    enumValues: ?Array<Int> = None(),
+    description: String = "",
+  }: Schema {
+    SInt{
+      min,
+      max,
+      exclusiveMin,
+      exclusiveMax,
+      multipleOf,
+      enumValues,
+      description,
+    }
+  }
+
+  static fun float{
+    min: ?Float = None(),
+    max: ?Float = None(),
+    exclusiveMin: ?Float = None(),
+    exclusiveMax: ?Float = None(),
+    description: String = "",
+  }: Schema {
+    SFloat{min, max, exclusiveMin, exclusiveMax, description}
+  }
+
+  static fun bool{description: String = ""}: Schema {
+    SBool{description}
+  }
+
+  static fun enumOf(values: Array<String>, description: String = ""): Schema {
+    SString{enumValues => Some(values), description}
+  }
+
+  static fun array(
+    items: Schema,
+  ){
+    minItems: ?Int = None(),
+    maxItems: ?Int = None(),
+    uniqueItems: Bool = false,
+    description: String = "",
+  }: Schema {
+    SArray{items, minItems, maxItems, uniqueItems, description}
+  }
+
+  static fun object(
+    fields: Array<FieldSchema>,
+  ){
+    additionalProperties: Bool = true,
+    description: String = "",
+  }: Schema {
+    SObject{fields, additionalProperties, description}
+  }
+
+  static fun any{description: String = ""}: Schema {
+    SAny{description}
+  }
+
+  // Auto-discovers a structural `Schema` from any `Serialization.Serializer<T>`
+  // and a representative sample value `sample` (e.g. `Int::meta`, `Array::meta`,
+  // `Option::meta`, `Map::meta`, or user record/variant serializers).
+  static fun fromSample<T, S: Serialization.Serializer<T>>(
+    sample: T,
+    serializer: S,
+  ): Schema {
+    probe = mutable SchemaProbeWriter();
+    serializer.serialize(sample, probe);
+    probe.result()
+  }
+
+  fun optional(): Schema {
+    SOptional(this)
+  }
+
+  fun nullable(): Schema {
+    SNullable(this)
+  }
+
+  fun refine(
+    check: JSON.Value ~> ?String,
+    code: String = "custom",
+    description: String = "",
+  ): Schema {
+    SRefined{inner => this, check, code, description}
+  }
+
+  fun validate(value: JSON.Value, path: String = ""): Array<FieldError> {
+    out = mutable Vector<FieldError>[];
+    this.validateInto(value, path, out);
+    out.toArray()
+  }
+
+  fun validateResult(
+    value: JSON.Value,
+    path: String = "",
+  ): Result<JSON.Value, ServiceError> {
+    errs = this.validate(value, path);
+    if (errs.isEmpty()) {
+      Success(value)
+    } else {
+      Failure(ServiceError::validation(errs))
+    }
+  }
+
+  private fun validateInto(
+    value: JSON.Value,
+    path: String,
+    out: mutable Vector<FieldError>,
+  ): void {
+    this match {
+    | SAny _ -> void
+
+    | SOptional(inner) ->
+      value match {
+      | JSON.Null() -> void
+      | _ -> inner.validateInto(value, path, out)
+      }
+
+    | SNullable(inner) ->
+      value match {
+      | JSON.Null() -> void
+      | _ -> inner.validateInto(value, path, out)
+      }
+
+    | SRefined{inner, check, code} ->
+      before = out.size();
+      inner.validateInto(value, path, out);
+      if (out.size() == before) {
+        check(value).each(msg -> out.push(FieldError(path, code, msg)))
+      }
+
+    | SString{minLength, maxLength, pattern, format, enumValues} ->
+      value match {
+      | JSON.String(s) ->
+        len = s.chars().size();
+        minLength.each(m -> {
+          if (len < m) {
+            out.push(
+              FieldError(
+                path,
+                "min_length",
+                `String length ${len} is less than minimum ${m}`,
+              ),
+            )
+          }
+        });
+        overMax = maxLength.map(m -> len > m).default(false);
+        maxLength.each(m -> {
+          if (len > m) {
+            out.push(
+              FieldError(
+                path,
+                "max_length",
+                `String length ${len} exceeds maximum ${m}`,
+              ),
+            )
+          }
+        });
+        enumValues.each(allowed -> {
+          if (!allowed.contains(s)) {
+            out.push(
+              FieldError(
+                path,
+                "enum",
+                `Value '${s}' is not one of [${allowed.join(", ")}]`,
+              ),
+            )
+          }
+        });
+        if (!overMax) {
+          pattern.each(pat -> {
+            if (!simpleRegexMatches(pat, s)) {
+              out.push(
+                FieldError(
+                  path,
+                  "pattern",
+                  `String does not match pattern '${pat}'`,
+                ),
+              )
+            }
+          })
+        };
+        format.each(fmt -> {
+          if (!matchesFormat(fmt, s)) {
+            out.push(
+              FieldError(
+                path,
+                "format",
+                `String does not match format '${fmt}'`,
+              ),
+            )
+          }
+        })
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected a string"))
+      }
+
+    | SInt{min, max, exclusiveMin, exclusiveMax, multipleOf, enumValues} ->
+      value match {
+      | JSON.IntNumber(n) ->
+        min.each(m -> {
+          if (n < m) {
+            out.push(
+              FieldError(
+                path,
+                "minimum",
+                `Value ${n} is less than minimum ${m}`,
+              ),
+            )
+          }
+        });
+        max.each(m -> {
+          if (n > m) {
+            out.push(
+              FieldError(path, "maximum", `Value ${n} exceeds maximum ${m}`),
+            )
+          }
+        });
+        exclusiveMin.each(m -> {
+          if (n <= m) {
+            out.push(
+              FieldError(
+                path,
+                "exclusive_minimum",
+                `Value ${n} must be greater than ${m}`,
+              ),
+            )
+          }
+        });
+        exclusiveMax.each(m -> {
+          if (n >= m) {
+            out.push(
+              FieldError(
+                path,
+                "exclusive_maximum",
+                `Value ${n} must be less than ${m}`,
+              ),
+            )
+          }
+        });
+        multipleOf.each(m -> {
+          if (m <= 0) {
+            out.push(
+              FieldError(
+                path,
+                "invalid_schema",
+                `multipleOf must be positive, got ${m}`,
+              ),
+            )
+          } else if (n % m != 0) {
+            out.push(
+              FieldError(
+                path,
+                "multiple_of",
+                `Value ${n} is not a multiple of ${m}`,
+              ),
+            )
+          }
+        });
+        enumValues.each(allowed -> {
+          if (!allowed.contains(n)) {
+            out.push(
+              FieldError(
+                path,
+                "enum",
+                `Value ${n} is not in allowed enum values`,
+              ),
+            )
+          }
+        })
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected an integer"))
+      }
+
+    | SFloat{min, max, exclusiveMin, exclusiveMax} ->
+      numOpt: ?Float = value match {
+      | JSON.FloatNumber(f) -> Some(f)
+      | JSON.IntNumber(n) -> Some(n.toFloat())
+      | _ -> None()
+      };
+      numOpt match {
+      | None() ->
+        out.push(FieldError(path, "invalid_type", "Expected a number"))
+      | Some(f) if (f.isNaN() || f == Float::inf || f == -Float::inf) ->
+        out.push(FieldError(path, "invalid_number", "Expected a finite number"))
+      | Some(f) ->
+        min.each(m -> {
+          if (f < m) {
+            out.push(
+              FieldError(
+                path,
+                "minimum",
+                `Value ${f} is less than minimum ${m}`,
+              ),
+            )
+          }
+        });
+        max.each(m -> {
+          if (f > m) {
+            out.push(
+              FieldError(path, "maximum", `Value ${f} exceeds maximum ${m}`),
+            )
+          }
+        });
+        exclusiveMin.each(m -> {
+          if (f <= m) {
+            out.push(
+              FieldError(
+                path,
+                "exclusive_minimum",
+                `Value ${f} must be greater than ${m}`,
+              ),
+            )
+          }
+        });
+        exclusiveMax.each(m -> {
+          if (f >= m) {
+            out.push(
+              FieldError(
+                path,
+                "exclusive_maximum",
+                `Value ${f} must be less than ${m}`,
+              ),
+            )
+          }
+        })
+      }
+
+    | SBool _ ->
+      value match {
+      | JSON.Bool _ -> void
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected a boolean"))
+      }
+
+    | SArray{items, minItems, maxItems, uniqueItems} ->
+      value match {
+      | JSON.Array(elems) ->
+        sz = elems.size();
+        minItems.each(m -> {
+          if (sz < m) {
+            out.push(
+              FieldError(
+                path,
+                "min_items",
+                `Array length ${sz} is less than minimum ${m}`,
+              ),
+            )
+          }
+        });
+        overMax = maxItems.map(m -> sz > m).default(false);
+        maxItems.each(m -> {
+          if (sz > m) {
+            out.push(
+              FieldError(
+                path,
+                "max_items",
+                `Array length ${sz} exceeds maximum ${m}`,
+              ),
+            )
+          }
+        });
+        if (!overMax) {
+          seen = mutable Set<String>[];
+          for (i in Range(0, sz)) {
+            itemPath = if (path.isEmpty()) `[${i}]` else `${path}[${i}]`;
+            items.validateInto(elems[i], itemPath, out);
+            if (uniqueItems) {
+              encoded = elems[i].encode();
+              if (seen.contains(encoded)) {
+                out.push(
+                  FieldError(
+                    itemPath,
+                    "unique_items",
+                    `Duplicate array item at index ${i}`,
+                  ),
+                )
+              } else {
+                seen.insert(encoded)
+              }
+            }
+          }
+        }
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected an array"))
+      }
+
+    | SObject{fields, additionalProperties} ->
+      value match {
+      | JSON.Object(obj) ->
+        known = mutable Set<String>[];
+        for (f in fields) {
+          known.insert(f.name);
+          childPath = if (path.isEmpty()) f.name else `${path}.${f.name}`;
+          obj.maybeGet(f.name) match {
+          | None() ->
+            if (f.isEffectivelyRequired()) {
+              out.push(
+                FieldError(
+                  childPath,
+                  "required",
+                  `Missing required field '${f.name}'`,
+                ),
+              )
+            }
+          | Some(v) -> f.schema.validateInto(v, childPath, out)
+          }
+        };
+        if (!additionalProperties) {
+          for (k => _ in obj) {
+            if (!known.contains(k)) {
+              childPath = if (path.isEmpty()) k else `${path}.${k}`;
+              out.push(
+                FieldError(
+                  childPath,
+                  "additional_property",
+                  `Unknown field '${k}' is not allowed`,
+                ),
+              )
+            }
+          }
+        }
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected an object"))
+      }
+    }
+  }
+
+  // Projects this schema to an OpenAPI 3.1 / JSON Schema object.
+  fun toOpenApi(): JSON.Object {
+    this match {
+    | SAny{description} ->
+      m = mutable Map<String, JSON.Value>[];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SOptional(inner) -> inner.nullable().toOpenApi()
+
+    | SNullable(inner) ->
+      base = inner.toOpenApi();
+      if (base.value.containsKey("enum") || !base.value.containsKey("type")) {
+        JSON.Object(
+          Map[
+            "anyOf" => JSON.Array(
+              Vector[base, JSON.Object(Map["type" => JSON.String("null")])],
+            ),
+          ],
+        )
+      } else {
+        m = mutable Map<String, JSON.Value>[];
+        for (k => v in base.value) m.set(k, v);
+        m.maybeGet("type") match {
+        | Some(JSON.String(t)) ->
+          m.set("type", JSON.Array(Vector[JSON.String(t), JSON.String("null")]))
+        | _ -> void
+        };
+        JSON.Object(m.chill())
+      }
+
+    | SRefined{inner, description} ->
+      base = inner.toOpenApi();
+      if (description.isEmpty()) {
+        base
+      } else {
+        m = mutable Map<String, JSON.Value>[];
+        for (k => v in base.value) m.set(k, v);
+        m.set("description", JSON.String(description));
+        JSON.Object(m.chill())
+      }
+
+    | SString{minLength, maxLength, pattern, format, enumValues, description} ->
+      m = mutable Map<String, JSON.Value>["type" => JSON.String("string")];
+      minLength.each(v -> m.set("minLength", JSON.IntNumber(v)));
+      maxLength.each(v -> m.set("maxLength", JSON.IntNumber(v)));
+      pattern.each(v -> m.set("pattern", JSON.String(v)));
+      format.each(v -> m.set("format", JSON.String(v)));
+      enumValues.each(vs ->
+        m.set(
+          "enum",
+          JSON.Array(
+            Vector::createFromItems(vs.map(s -> (JSON.String(s) : JSON.Value))),
+          ),
+        )
+      );
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SInt{
+      min,
+      max,
+      exclusiveMin,
+      exclusiveMax,
+      multipleOf,
+      enumValues,
+      description,
+    } ->
+      m = mutable Map<String, JSON.Value>["type" => JSON.String("integer")];
+      min.each(v -> m.set("minimum", JSON.IntNumber(v)));
+      max.each(v -> m.set("maximum", JSON.IntNumber(v)));
+      exclusiveMin.each(v -> m.set("exclusiveMinimum", JSON.IntNumber(v)));
+      exclusiveMax.each(v -> m.set("exclusiveMaximum", JSON.IntNumber(v)));
+      multipleOf.each(v -> {
+        if (v > 0) m.set("multipleOf", JSON.IntNumber(v))
+      });
+      enumValues.each(vs ->
+        m.set(
+          "enum",
+          JSON.Array(
+            Vector::createFromItems(
+              vs.map(n -> (JSON.IntNumber(n) : JSON.Value)),
+            ),
+          ),
+        )
+      );
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SFloat{min, max, exclusiveMin, exclusiveMax, description} ->
+      m = mutable Map<String, JSON.Value>["type" => JSON.String("number")];
+      min.each(v -> m.set("minimum", JSON.FloatNumber(v)));
+      max.each(v -> m.set("maximum", JSON.FloatNumber(v)));
+      exclusiveMin.each(v -> m.set("exclusiveMinimum", JSON.FloatNumber(v)));
+      exclusiveMax.each(v -> m.set("exclusiveMaximum", JSON.FloatNumber(v)));
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SBool{description} ->
+      m = mutable Map<String, JSON.Value>["type" => JSON.String("boolean")];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SArray{items, minItems, maxItems, uniqueItems, description} ->
+      m = mutable Map<String, JSON.Value>[
+        "type" => JSON.String("array"),
+        "items" => items.toOpenApi(),
+      ];
+      minItems.each(v -> m.set("minItems", JSON.IntNumber(v)));
+      maxItems.each(v -> m.set("maxItems", JSON.IntNumber(v)));
+      if (uniqueItems) m.set("uniqueItems", JSON.Bool(true));
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SObject{fields, additionalProperties, description} ->
+      props = mutable Map<String, JSON.Value>[];
+      req = mutable Vector<JSON.Value>[];
+      for (f in fields) {
+        fm = mutable Map<String, JSON.Value>[];
+        for (k => v in f.schema.toOpenApi().value) fm.set(k, v);
+        if (!f.description.isEmpty()) {
+          fm.set("description", JSON.String(f.description))
+        };
+        f.defaultValue.each(dv -> fm.set("default", dv));
+        props.set(f.name, JSON.Object(fm.chill()));
+        if (f.isEffectivelyRequired()) {
+          req.push(JSON.String(f.name))
+        }
+      };
+      m = mutable Map<String, JSON.Value>[
+        "type" => JSON.String("object"),
+        "properties" => JSON.Object(props.chill()),
+      ];
+      if (!req.isEmpty()) m.set("required", JSON.Array(req.chill()));
+      if (!additionalProperties) {
+        m.set("additionalProperties", JSON.Bool(false))
+      };
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Built-in string format validators (pure Skip, Wasm32-safe)                */
+/*****************************************************************************/
+
+private fun isAsciiDigit(c: Char): Bool {
+  c >= '0' && c <= '9'
+}
+
+private fun isAsciiHex(c: Char): Bool {
+  isAsciiDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+private fun isAsciiAlnum(c: Char): Bool {
+  isAsciiDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+private fun isAsciiAlpha(c: Char): Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+private fun daysInMonth(year: Int, month: Int): Int {
+  month match {
+  | 1
+  | 3
+  | 5
+  | 7
+  | 8
+  | 10
+  | 12 ->
+    31
+  | 4
+  | 6
+  | 9
+  | 11 ->
+    30
+  | 2 ->
+    isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (isLeap) 29 else 28
+  | _ -> 0
+  }
+}
+
+private fun isValidDateYmd(cs: Vector<Char>): Bool {
+  if (
+    cs.size() < 10 ||
+    !(isAsciiDigit(cs[0]) &&
+      isAsciiDigit(cs[1]) &&
+      isAsciiDigit(cs[2]) &&
+      isAsciiDigit(cs[3]) &&
+      cs[4] == '-' &&
+      isAsciiDigit(cs[5]) &&
+      isAsciiDigit(cs[6]) &&
+      cs[7] == '-' &&
+      isAsciiDigit(cs[8]) &&
+      isAsciiDigit(cs[9]))
+  ) {
+    return false
+  };
+  year =
+    (cs[0].code() - '0'.code()) * 1000 +
+    (cs[1].code() - '0'.code()) * 100 +
+    (cs[2].code() - '0'.code()) * 10 +
+    (cs[3].code() - '0'.code());
+  month = (cs[5].code() - '0'.code()) * 10 + (cs[6].code() - '0'.code());
+  day = (cs[8].code() - '0'.code()) * 10 + (cs[9].code() - '0'.code());
+  maxDay = daysInMonth(year, month);
+  month >= 1 && month <= 12 && day >= 1 && day <= maxDay
+}
+
+private fun isValidIpv4(s: String): Bool {
+  parts = s.split(".");
+  if (parts.size() != 4) return false;
+  parts.all(p -> {
+    cs = p.chars();
+    if (cs.isEmpty() || cs.size() > 3 || !cs.all(isAsciiDigit)) return false;
+    if (cs.size() > 1 && cs[0] == '0') return false;
+    p.toIntOption() match {
+    | Some(n) -> n >= 0 && n <= 255
+    | None() -> false
+    }
+  })
+}
+
+private fun isValidIpv6(s: String): Bool {
+  if (s.isEmpty() || s.contains(":::")) return false;
+  halves = s.split("::");
+  if (halves.size() > 2) return false;
+  checkGroups: String -> ?Int = part -> {
+    if (part.isEmpty()) return Some(0);
+    groups = part.split(":");
+    if (
+      groups.all(g -> {
+        cs = g.chars();
+        cs.size() >= 1 && cs.size() <= 4 && cs.all(isAsciiHex)
+      })
+    ) {
+      Some(groups.size())
+    } else {
+      None()
+    }
+  };
+  if (halves.size() == 1) {
+    checkGroups(halves[0]) == Some(8)
+  } else {
+    (checkGroups(halves[0]), checkGroups(halves[1])) match {
+    | (Some(l), Some(r)) -> l + r < 8
+    | _ -> false
+    }
+  }
+}
+
+private fun matchesFormat(fmt: String, s: String): Bool {
+  fmt match {
+  | "email" ->
+    parts = s.split("@");
+    if (parts.size() != 2) return false;
+    local = parts[0];
+    domain = parts[1];
+    if (
+      local.isEmpty() ||
+      domain.isEmpty() ||
+      local.startsWith(".") ||
+      local.endsWith(".") ||
+      local.contains("..")
+    ) {
+      return false
+    };
+    if (s.chars().any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+      return false
+    };
+    domParts = domain.split(".");
+    domParts.size() >= 2 &&
+      domParts.all(label -> {
+        cs = label.chars();
+        !cs.isEmpty() &&
+          cs[0] != '-' &&
+          cs[cs.size() - 1] != '-' &&
+          cs.all(c -> isAsciiAlnum(c) || c == '-')
+      })
+  | "uuid" ->
+    cs = s.chars();
+    if (cs.size() != 36) return false;
+    for (i in Range(0, 36)) {
+      if (i == 8 || i == 13 || i == 18 || i == 23) {
+        if (cs[i] != '-') return false
+      } else if (!isAsciiHex(cs[i])) {
+        return false
+      }
+    };
+    true
+  | "ksuid" ->
+    cs = s.chars();
+    cs.size() >= 10 &&
+      cs.size() <= 27 &&
+      cs.all(c -> isAsciiAlnum(c) || c == '-' || c == '_')
+  | "uri" ->
+    cs = s.chars();
+    if (
+      cs.isEmpty() ||
+      !isAsciiAlpha(cs[0]) ||
+      cs.any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')
+    ) {
+      return false
+    };
+    colonIdx = -1;
+    for (i in Range(1, cs.size())) {
+      if (cs[i] == ':') {
+        !colonIdx = i;
+        break void
+      };
+      if (
+        !(isAsciiAlnum(cs[i]) || cs[i] == '+' || cs[i] == '-' || cs[i] == '.')
+      ) {
+        return false
+      }
+    };
+    colonIdx > 0 && colonIdx + 1 < cs.size()
+  | "date" ->
+    cs = s.chars();
+    cs.size() == 10 && isValidDateYmd(cs)
+  | "date-time" ->
+    // ISO-8601 / RFC 3339 check: YYYY-MM-DDTHH:MM:SS(.fff)?(Z|[+-]HH:MM)
+    cs = s.chars();
+    n = cs.size();
+    if (n < 20 || !isValidDateYmd(cs)) return false;
+    if (
+      !((cs[10] == 'T' || cs[10] == 't') &&
+        isAsciiDigit(cs[11]) &&
+        isAsciiDigit(cs[12]) &&
+        cs[13] == ':' &&
+        isAsciiDigit(cs[14]) &&
+        isAsciiDigit(cs[15]) &&
+        cs[16] == ':' &&
+        isAsciiDigit(cs[17]) &&
+        isAsciiDigit(cs[18]))
+    ) {
+      return false
+    };
+    twoDigit = (i: Int) ->
+      (cs[i].code() - '0'.code()) * 10 + (cs[i + 1].code() - '0'.code());
+    hour = twoDigit(11);
+    minute = twoDigit(14);
+    sec = twoDigit(17);
+    if (hour > 23 || minute > 59 || sec > 60) {
+      return false
+    };
+    idx = 19;
+    if (idx < n && cs[idx] == '.') {
+      !idx = idx + 1;
+      fracStart = idx;
+      while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
+      if (idx == fracStart) return false
+    };
+    if (idx == n - 1 && (cs[idx] == 'Z' || cs[idx] == 'z')) {
+      true
+    } else if (
+      idx + 6 == n &&
+      (cs[idx] == '+' || cs[idx] == '-') &&
+      isAsciiDigit(cs[idx + 1]) &&
+      isAsciiDigit(cs[idx + 2]) &&
+      cs[idx + 3] == ':' &&
+      isAsciiDigit(cs[idx + 4]) &&
+      isAsciiDigit(cs[idx + 5])
+    ) {
+      twoDigit(idx + 1) <= 23 && twoDigit(idx + 4) <= 59
+    } else {
+      false
+    }
+  | "ipv4" -> isValidIpv4(s)
+  | "ipv6" -> isValidIpv6(s)
+  | _ -> true
+  }
+}
+
+/*****************************************************************************/
+/* Lightweight pure-Skip regex matcher for `SString.pattern` (Wasm32-safe)   */
+/*****************************************************************************/
+
+private base class RxAtom {
+  children =
+  | RxAny()
+  | RxLit(ch: Char)
+  | RxDigit()
+  | RxWord()
+  | RxSpace()
+  | RxClass(negated: Bool, ranges: Array<(Char, Char)>)
+
+  fun matches(c: Char): Bool
+  | RxAny() -> c != '\n'
+  | RxLit(ch) -> c == ch
+  | RxDigit() -> isAsciiDigit(c)
+  | RxWord() -> isAsciiAlnum(c) || c == '_'
+  | RxSpace() -> c == ' ' || c == '\t' || c == '\n' || c == '\r'
+  | RxClass(negated, ranges) ->
+    hit = ranges.any(r -> c >= r.i0 && c <= r.i1);
+    if (negated) !hit else hit
+}
+
+private base class RxQuant {
+  children =
+  | QOne()
+  | QStar()
+  | QPlus()
+  | QOpt()
+}
+
+private class RxToken(atom: RxAtom, quant: RxQuant)
+
+private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
+  cs = pat.chars();
+  n = cs.size();
+  i = 0;
+  anchorStart = false;
+  anchorEnd = false;
+  if (i < n && cs[i] == '^') {
+    !anchorStart = true;
+    !i = i + 1
+  };
+  endIdx = n;
+  if (
+    endIdx > i &&
+    cs[endIdx - 1] == '$' &&
+    (endIdx < 2 || cs[endIdx - 2] != '\\')
+  ) {
+    !anchorEnd = true;
+    !endIdx = endIdx - 1
+  };
+  tokens = mutable Vector<RxToken>[];
+  while (i < endIdx) {
+    c0 = cs[i];
+    if (c0 == '|' || c0 == '(' || c0 == ')' || c0 == '{' || c0 == '}') {
+      invariant_violation(
+        `Unsupported regex metacharacter '${c0}' in pattern '${pat}'`,
+      )
+    };
+    atom: RxAtom = if (c0 == '.') {
+      !i = i + 1;
+      RxAny()
+    } else if (c0 == '\\' && i + 1 < endIdx) {
+      esc = cs[i + 1];
+      !i = i + 2;
+      esc match {
+      | 'd' -> RxDigit()
+      | 'w' -> RxWord()
+      | 's' -> RxSpace()
+      | other -> RxLit(other)
+      }
+    } else if (c0 == '[') {
+      !i = i + 1;
+      neg = false;
+      if (i < endIdx && cs[i] == '^') {
+        !neg = true;
+        !i = i + 1
+      };
+      ranges = mutable Vector<(Char, Char)>[];
+      while (i < endIdx && cs[i] != ']') {
+        lo = cs[i];
+        if (i + 2 < endIdx && cs[i + 1] == '-' && cs[i + 2] != ']') {
+          hi = cs[i + 2];
+          ranges.push((lo, hi));
+          !i = i + 3
+        } else {
+          ranges.push((lo, lo));
+          !i = i + 1
+        }
+      };
+      if (i < endIdx && cs[i] == ']') !i = i + 1;
+      RxClass(neg, ranges.toArray())
+    } else {
+      !i = i + 1;
+      RxLit(c0)
+    };
+    if (i < endIdx && cs[i] == '{') {
+      // Bounded quantifier `{n}`, `{n,}`, or `{n,m}` (expanded linearly).
+      closeIdx = i + 1;
+      while (closeIdx < endIdx && cs[closeIdx] != '}') !closeIdx = closeIdx + 1;
+      invariant(
+        closeIdx < endIdx,
+        `Unterminated quantifier '{' in pattern '${pat}'`,
+      );
+      inner = String::fromChars(cs.slice(i + 1, closeIdx).toArray());
+      qParts = inner.split(",");
+      invariant(
+        qParts.size() == 1 || qParts.size() == 2,
+        `Invalid quantifier '{${inner}}' in pattern '${pat}'`,
+      );
+      minRep = qParts[0].toIntOption() match {
+      | Some(v) if (v >= 0 && v <= 256) -> v
+      | _ ->
+        invariant_violation(
+          `Invalid quantifier '{${inner}}' in pattern '${pat}'`,
+        )
+      };
+      for (_ in Range(0, minRep)) tokens.push(RxToken(atom, QOne()));
+      if (qParts.size() == 2) {
+        if (qParts[1].isEmpty()) {
+          tokens.push(RxToken(atom, QStar()))
+        } else {
+          maxRep = qParts[1].toIntOption() match {
+          | Some(v) if (v >= minRep && v <= 256) -> v
+          | _ ->
+            invariant_violation(
+              `Invalid quantifier '{${inner}}' in pattern '${pat}'`,
+            )
+          };
+          for (_ in Range(minRep, maxRep)) tokens.push(RxToken(atom, QOpt()))
+        }
+      };
+      !i = closeIdx + 1
+    } else {
+      quant: RxQuant = if (i < endIdx) {
+        cs[i] match {
+        | '*' ->
+          !i = i + 1;
+          QStar()
+        | '+' ->
+          !i = i + 1;
+          QPlus()
+        | '?' ->
+          !i = i + 1;
+          QOpt()
+        | _ -> QOne()
+        }
+      } else {
+        QOne()
+      };
+      tokens.push(RxToken(atom, quant))
+    }
+  };
+  (anchorStart, anchorEnd, tokens.toArray())
+}
+
+private fun expandRegexEpsilon(
+  tokens: Array<RxToken>,
+  states: mutable Array<Bool>,
+): void {
+  for (ti in Range(0, tokens.size())) {
+    if (states[ti]) {
+      tokens[ti].quant match {
+      | QOpt()
+      | QStar() ->
+        states![ti + 1] = true
+      | QOne()
+      | QPlus() ->
+        void
+      }
+    }
+  }
+}
+
+// Iterative Thompson NFA simulation: O(|tokens| * |input|) time, O(|tokens|)
+// memory, and O(1) stack depth (ReDoS-safe and stack-overflow-safe on long
+// inputs).
+private fun simpleRegexMatches(pattern: String, input: String): Bool {
+  (anchorStart, anchorEnd, tokens) = parseSimpleRegex(pattern);
+  n = tokens.size();
+  cur = Array::mfill(n + 1, false);
+  next = Array::mfill(n + 1, false);
+  cur![0] = true;
+  expandRegexEpsilon(tokens, cur);
+  if (!anchorEnd && cur[n]) return true;
+
+  for (ch in input) {
+    for (j in Range(0, n + 1)) next![j] = false;
+    for (ti in Range(0, n)) {
+      if (!cur[ti]) continue;
+      tok = tokens[ti];
+      if (!tok.atom.matches(ch)) continue;
+      tok.quant match {
+      | QOne()
+      | QOpt() ->
+        next![ti + 1] = true
+      | QStar() -> next![ti] = true
+      | QPlus() ->
+        next![ti] = true;
+        next![ti + 1] = true
+      }
+    };
+    if (!anchorStart) next![0] = true;
+    expandRegexEpsilon(tokens, next);
+    if (!anchorEnd && next[n]) return true;
+
+    tmp = cur;
+    !cur = next;
+    !next = tmp;
+
+    if (anchorStart) {
+      anyActive = false;
+      for (j in Range(0, n + 1)) {
+        if (cur[j]) {
+          !anyActive = true;
+          break void
+        }
+      };
+      if (!anyActive) return false
+    }
+  };
+  cur[n]
+}
+
+/*****************************************************************************/
+/* Serialization.Writer probe for automatic Schema discovery                 */
+/*****************************************************************************/
+
+private mutable class SchemaProbeRecordWriter(
+  private parent: mutable SchemaProbeWriter,
+  private fields: mutable Vector<FieldSchema> = mutable Vector[],
+) extends Serialization.RecordWriter {
+  mutable fun writeItem<T, S: Serialization.Serializer<T>>(
+    name: String,
+    value: T,
+    serializer: S,
+  ): void {
+    sub = mutable SchemaProbeWriter();
+    serializer.serialize(value, sub);
+    s = sub.result();
+    this.fields.push(
+      FieldSchema{name, schema => s, required => !(s is SOptional _)},
+    )
+  }
+
+  mutable fun end(): void {
+    this.parent.setResult(Schema::object(this.fields.toArray()))
+  }
+}
+
+private mutable class SchemaProbeTupleWriter(
+  private parent: mutable SchemaProbeWriter,
+  private mutable firstItem: ?Schema = None(),
+  private mutable heterogeneous: Bool = false,
+) extends Serialization.TupleWriter {
+  mutable fun writeValue<T, S: Serialization.Serializer<T>>(
+    value: T,
+    serializer: S,
+  ): void {
+    sub = mutable SchemaProbeWriter();
+    serializer.serialize(value, sub);
+    itemSchema = sub.result();
+    this.firstItem match {
+    | None() -> this.!firstItem = Some(itemSchema)
+    | Some(prev) ->
+      if (prev.toOpenApi().encode() != itemSchema.toOpenApi().encode()) {
+        this.!heterogeneous = true
+      }
+    }
+  }
+
+  mutable fun end(): void {
+    elemSchema = if (this.heterogeneous) {
+      Schema::any{}
+    } else {
+      this.firstItem.default(Schema::any{})
+    };
+    this.parent.setResult(Schema::array(elemSchema))
+  }
+}
+
+private mutable class SchemaProbeSequenceWriter<
+  T,
+  S: Serialization.Serializer<T>,
+>(
+  private parent: mutable SchemaProbeWriter,
+  private serializer: S,
+  private mutable itemSchema: ?Schema = None(),
+) extends Serialization.SequenceWriter<T> {
+  mutable fun writeValue(value: T): void {
+    if (this.itemSchema.isNone()) {
+      sub = mutable SchemaProbeWriter();
+      this.serializer.serialize(value, sub);
+      this.!itemSchema = Some(sub.result())
+    }
+  }
+
+  mutable fun end(): void {
+    this.parent.setResult(Schema::array(this.itemSchema.default(Schema::any{})))
+  }
+}
+
+private mutable class SchemaProbeKeyedSequenceWriter<Tk, Tv>(
+  private parent: mutable SchemaProbeWriter,
+) extends Serialization.KeyedSequenceWriter<Tk, Tv> {
+  mutable fun writeItem(_key: Tk, _value: Tv): void {
+    void
+  }
+
+  mutable fun end(): void {
+    this.parent.setResult(Schema::object(Array[]){additionalProperties => true})
+  }
+}
+
+private mutable class SchemaProbeWriter(
+  private mutable out: Schema = Schema::any{},
+) extends Serialization.Writer {
+  type T_result = Schema;
+
+  mutable fun setResult(s: Schema): void {
+    this.!out = s
+  }
+
+  mutable fun result(): Schema {
+    this.out
+  }
+
+  mutable fun writeBool(_value: Bool): void {
+    this.!out = Schema::bool{}
+  }
+
+  mutable fun writeFloat(_value: Float): void {
+    this.!out = Schema::float{}
+  }
+
+  mutable fun writeInt(_value: Int): void {
+    this.!out = Schema::int{}
+  }
+
+  mutable fun writeString(_value: String): void {
+    this.!out = Schema::string{}
+  }
+
+  mutable fun writeVoid(): void {
+    this.!out = Schema::any{}
+  }
+
+  mutable fun writeType(_name: String): void {
+    this.!out = Schema::any{}
+  }
+
+  mutable fun writeSequence<T, S: Serialization.Serializer<T>>(
+    serializer: S,
+    _sizeHint: Serialization.SizeHint = None(),
+  ): mutable Serialization.SequenceWriter<T> {
+    mutable SchemaProbeSequenceWriter(this, serializer)
+  }
+
+  mutable fun writeTuple(
+    _size: Serialization.Size,
+  ): mutable Serialization.TupleWriter {
+    mutable SchemaProbeTupleWriter(this)
+  }
+
+  mutable fun writeKeyedSequence<
+    Tk,
+    Sk: Serialization.Serializer<Tk>,
+    Tv,
+    Sv: Serialization.Serializer<Tv>,
+  >(
+    _keySerializer: Sk,
+    _valueSerializer: Sv,
+    _sizeHint: Serialization.SizeHint = None(),
+  ): mutable Serialization.KeyedSequenceWriter<Tk, Tv> {
+    mutable SchemaProbeKeyedSequenceWriter(this)
+  }
+
+  mutable fun writeRecord(
+    _fieldNames: Array<String>,
+  ): mutable Serialization.RecordWriter {
+    mutable SchemaProbeRecordWriter(this)
+  }
+
+  mutable fun writeOption<T, S: Serialization.Serializer<T>>(
+    value: ?T,
+    serializer: S,
+  ): void {
+    inner = value match {
+    | Some(v) ->
+      sub = mutable SchemaProbeWriter();
+      serializer.serialize(v, sub);
+      sub.result()
+    | None() -> Schema::any{}
+    };
+    this.!out = SOptional(inner)
+  }
+
+  mutable fun writeVariant<T, S: Serialization.Serializer<T>>(
+    _name: String,
+    value: T,
+    serializer: S,
+  ): void {
+    sub = mutable SchemaProbeWriter();
+    serializer.serialize(value, sub);
+    this.!out = sub.result()
+  }
+}
+
+module end;

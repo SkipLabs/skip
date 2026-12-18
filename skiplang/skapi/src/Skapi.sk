@@ -274,9 +274,17 @@ class ServiceError(
   status: Int,
   code: String,
   message: String,
+  details: Array<FieldError> = Array[],
 ) extends .Exception {
   static fun badRequest(message: String): ServiceError {
     ServiceError(400, "bad_request", message)
+  }
+
+  static fun validation(
+    errors: Array<FieldError>,
+    message: String = "Validation failed",
+  ): ServiceError {
+    ServiceError(422, "validation_error", message, errors)
   }
 
   static fun unauthorized(message: String): ServiceError {
@@ -320,17 +328,22 @@ class ServiceError(
   }
 
   fun toJson(): JSON.Object {
-    JSON.Object(
-      Map[
-        "error" => JSON.Object(
-          Map[
-            "status" => JSON.IntNumber(this.status),
-            "code" => JSON.String(this.code),
-            "message" => JSON.String(this.message),
-          ],
+    errMap = mutable Map<String, JSON.Value>[
+      "status" => JSON.IntNumber(this.status),
+      "code" => JSON.String(this.code),
+      "message" => JSON.String(this.message),
+    ];
+    if (!this.details.isEmpty()) {
+      errMap.set(
+        "details",
+        JSON.Array(
+          Vector::createFromItems(
+            this.details.map(d -> (d.toJson() : JSON.Value)),
+          ),
         ),
-      ],
-    )
+      )
+    };
+    JSON.Object(Map["error" => JSON.Object(errMap.chill())])
   }
 
   fun sanitizedForHttp(): ServiceError {
@@ -723,7 +736,15 @@ class ParamSpec{
   required: Bool = false,
   defaultValue: ?JSON.Value = None(),
   description: String = "",
+  schema: ?Schema = None(),
 } {
+  fun effectiveOpenApiSchema(): JSON.Object {
+    this.schema match {
+    | Some(s) -> s.toOpenApi()
+    | None() -> this.kind.openApiSchema()
+    }
+  }
+
   fun isEffectivelyRequired(): Bool {
     this.required && this.defaultValue.isNone()
   }
@@ -869,10 +890,12 @@ class Params(
       }
     };
     out = mutable Map<String, JSON.Value>[];
+    hasAnySchema = specs.any(s -> s.schema.isSome());
+    fieldErrors = mutable Vector<FieldError>[];
+    legacyErrors = mutable Vector<String>[];
     for (spec in specs) {
       raw.maybeGet(spec.name) match {
-      | None()
-      | Some(JSON.Null()) ->
+      | None() ->
         spec.defaultValue match {
         | Some(dv) ->
           if (!spec.kind.accepts(dv)) {
@@ -884,27 +907,118 @@ class Params(
               ),
             )
           };
+          spec.schema match {
+          | Some(s) if (!s.validate(dv, spec.name).isEmpty()) ->
+            return Failure(
+              ServiceError::internal(
+                `Invalid default value for parameter '${
+                  spec.name
+                }' (violates schema)`,
+              ),
+            )
+          | _ -> void
+          };
           out.set(spec.name, dv)
         | None() ->
           if (spec.required) {
-            return Failure(
-              ServiceError::badRequest(
-                `Missing required parameter '${spec.name}'`,
-              ),
-            )
+            if (hasAnySchema) {
+              fieldErrors.push(
+                FieldError(
+                  spec.name,
+                  "required",
+                  `Missing required parameter '${spec.name}'`,
+                ),
+              )
+            } else {
+              legacyErrors.push(`Missing required parameter '${spec.name}'`)
+            }
+          }
+        }
+      | Some(JSON.Null()) ->
+        spec.schema match {
+        | Some(s) ->
+          errs = s.validate(JSON.Null(), spec.name);
+          if (errs.isEmpty()) {
+            out.set(spec.name, JSON.Null())
+          } else {
+            for (e in errs) fieldErrors.push(e)
+          }
+        | None() ->
+          spec.defaultValue match {
+          | Some(dv) ->
+            if (!spec.kind.accepts(dv)) {
+              return Failure(
+                ServiceError::internal(
+                  `Invalid default value for parameter '${
+                    spec.name
+                  }' (expected ${spec.kind})`,
+                ),
+              )
+            };
+            out.set(spec.name, dv)
+          | None() ->
+            if (spec.required) {
+              if (hasAnySchema) {
+                fieldErrors.push(
+                  FieldError(
+                    spec.name,
+                    "required",
+                    `Missing required parameter '${spec.name}'`,
+                  ),
+                )
+              } else {
+                legacyErrors.push(`Missing required parameter '${spec.name}'`)
+              }
+            }
           }
         }
       | Some(v) ->
-        spec.kind.coerce(v) match {
+        coerced = spec.kind.coerce(v);
+        valToCheck = coerced.default(v);
+        spec.schema match {
+        | Some(s) ->
+          errs = s.validate(valToCheck, spec.name);
+          if (!errs.isEmpty()) {
+            for (e in errs) fieldErrors.push(e)
+          } else {
+            coerced match {
+            | None() ->
+              fieldErrors.push(
+                FieldError(
+                  spec.name,
+                  "invalid_type",
+                  `Parameter '${spec.name}' expects type ${spec.kind}`,
+                ),
+              )
+            | Some(c) -> out.set(spec.name, c)
+            }
+          }
         | None() ->
-          return Failure(
-            ServiceError::badRequest(
-              `Parameter '${spec.name}' expects type ${spec.kind}`,
-            ),
-          )
-        | Some(coerced) -> out.set(spec.name, coerced)
+          coerced match {
+          | None() ->
+            if (hasAnySchema) {
+              fieldErrors.push(
+                FieldError(
+                  spec.name,
+                  "invalid_type",
+                  `Parameter '${spec.name}' expects type ${spec.kind}`,
+                ),
+              )
+            } else {
+              legacyErrors.push(
+                `Parameter '${spec.name}' expects type ${spec.kind}`,
+              )
+            }
+          | Some(c) -> out.set(spec.name, c)
+          }
         }
       }
+    };
+    if (!fieldErrors.isEmpty()) {
+      return Failure(ServiceError::validation(fieldErrors.toArray()))
+    };
+    if (!legacyErrors.isEmpty()) {
+      return Failure(ServiceError::badRequest(legacyErrors[0]))
     };
     Success(Params(out.chill()))
   }
@@ -1511,6 +1625,7 @@ base class Operation<Handles: frozen>{
   defaultStatus: Int,
   requireAuth: Bool = false,
   requiredRoles: Array<String> = Array[],
+  responseSchema: ?Schema = None(),
 } {
   children =
   | QueryOp{
@@ -1611,10 +1726,11 @@ mutable class ServiceBuilder<Handles: frozen> private (
     httpPath: ?String = None(),
     requireAuth: Bool = false,
     requiredRoles: Array<String> = Array[],
+    responseSchema: ?Schema = None(),
   }: mutable this {
     this.queryResponse(name, description, params, (ctx, h, p) ~>
       handler(ctx, h, p).map(v -> OpResponse::ok(v))
-    ){httpMethod, httpPath, requireAuth, requiredRoles}
+    ){httpMethod, httpPath, requireAuth, requiredRoles, responseSchema}
   }
 
   mutable fun queryResponse(
@@ -1631,6 +1747,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
     defaultStatus: Int = 200,
     requireAuth: Bool = false,
     requiredRoles: Array<String> = Array[],
+    responseSchema: ?Schema = None(),
   }: mutable this {
     this.ops.push(
       QueryOp{
@@ -1642,6 +1759,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
         defaultStatus,
         requireAuth,
         requiredRoles,
+        responseSchema,
         handler,
       },
     );
@@ -1662,10 +1780,18 @@ mutable class ServiceBuilder<Handles: frozen> private (
     defaultStatus: Int = 200,
     requireAuth: Bool = false,
     requiredRoles: Array<String> = Array[],
+    responseSchema: ?Schema = None(),
   }: mutable this {
     this.mutationResponse(name, description, params, (tx, h, p) ~>
       handler(tx, h, p).map(v -> JsonResponse(v, defaultStatus))
-    ){httpMethod, httpPath, defaultStatus, requireAuth, requiredRoles}
+    ){
+      httpMethod,
+      httpPath,
+      defaultStatus,
+      requireAuth,
+      requiredRoles,
+      responseSchema,
+    }
   }
 
   mutable fun mutationResponse(
@@ -1682,6 +1808,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
     defaultStatus: Int = 200,
     requireAuth: Bool = false,
     requiredRoles: Array<String> = Array[],
+    responseSchema: ?Schema = None(),
   }: mutable this {
     this.ops.push(
       MutationOp{
@@ -1693,6 +1820,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
         defaultStatus,
         requireAuth,
         requiredRoles,
+        responseSchema,
         handler,
       },
     );
@@ -1714,6 +1842,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
     httpPath: ?String = None(),
     requireAuth: Bool = false,
     requiredRoles: Array<String> = Array[],
+    responseSchema: ?Schema = None(),
   }: mutable this {
     this.ops.push(
       AsyncMutationOp{
@@ -1725,6 +1854,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
         defaultStatus => 202,
         requireAuth,
         requiredRoles,
+        responseSchema,
         handler,
       },
     );
@@ -2236,7 +2366,9 @@ class ReactiveService<Handles: frozen>(
     Vector::createFromItems(
       params.map(p -> {
         schemaMap = mutable Map<String, JSON.Value>[];
-        for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
+        for (k => v in p.effectiveOpenApiSchema().value) {
+          schemaMap.set(k, v)
+        };
         p.defaultValue.each(dv -> schemaMap.set("default", dv));
         inLoc = if (pathParamNames.contains(p.name)) "path" else "query";
         paramMap = mutable Map<String, JSON.Value>[
@@ -2360,6 +2492,23 @@ class ReactiveService<Handles: frozen>(
                 ),
               ],
             )
+          | AsyncMutationOp _ ->
+            JSON.Object(
+              Map[
+                "description" => JSON.String("Accepted"),
+                "content" => JSON.Object(
+                  Map[
+                    "application/json" => JSON.Object(
+                      Map[
+                        "schema" => JSON.Object(
+                          Map["type" => JSON.String("object")],
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            )
           | _ ->
             JSON.Object(
               Map[
@@ -2367,7 +2516,11 @@ class ReactiveService<Handles: frozen>(
                 "content" => JSON.Object(
                   Map[
                     "application/json" => JSON.Object(
-                      Map["schema" => JSON.Object(Map[])],
+                      Map[
+                        "schema" => op.responseSchema
+                          .map(s -> s.toOpenApi())
+                          .default(JSON.Object(Map[])),
+                      ],
                     ),
                   ],
                 ),
@@ -2397,7 +2550,7 @@ class ReactiveService<Handles: frozen>(
         req = mutable Vector<JSON.Value>[];
         for (p in op.params) {
           propMap = mutable Map<String, JSON.Value>[];
-          for (k => v in p.kind.openApiSchema().value) propMap.set(k, v);
+          for (k => v in p.effectiveOpenApiSchema().value) propMap.set(k, v);
           if (!p.description.isEmpty()) {
             propMap.set("description", JSON.String(p.description))
           };
@@ -2536,6 +2689,7 @@ class ReactiveService<Handles: frozen>(
     profile: SKStore.Profile = SKStore.Balanced(),
     sync: Bool = false,
     scopeName: SKStore.DirName = SKStore.DirName::create("/skapi/app/"),
+    validateResponses: Bool = false,
   }: mutable ServiceRuntime<Handles> {
     bg = this.buildGraph;
     store = SKStore.Store::openFun{
@@ -2554,7 +2708,7 @@ class ReactiveService<Handles: frozen>(
       scopeName,
       named => slot,
     };
-    mutable ServiceRuntime(this, store)
+    mutable ServiceRuntime(this, store, validateResponses)
   }
 }
 
@@ -2593,6 +2747,7 @@ mutable base class AnyServiceRuntime {
 mutable class ServiceRuntime<Handles: frozen>(
   service: ReactiveService<Handles>,
   private store: mutable SKStore.Store<RuntimeHandles<Handles>>,
+  validateResponses: Bool = false,
   private activeStreams: mutable Map<
     String,
     mutable SseSubscription<Handles>,
@@ -3023,9 +3178,35 @@ mutable class ServiceRuntime<Handles: frozen>(
           params.principal,
           params.lastEventId,
         );
+        validateResp = this.validateResponses;
+        checkResponseSchema: OpResponse ~> ?ServiceError = resp ~> {
+          if (!validateResp || (op is AsyncMutationOp _)) {
+            return None()
+          };
+          (resp, op.responseSchema) match {
+          | (
+            JsonResponse(body, status, _),
+            Some(rs),
+          ) if (status >= 200 && status < 300) ->
+            errs = rs.validate(body);
+            if (!errs.isEmpty()) {
+              Some(
+                ServiceError(
+                  500,
+                  "response_schema_mismatch",
+                  `Response for '${opName}' violated responseSchema`,
+                  errs,
+                ),
+              )
+            } else {
+              None()
+            }
+          | _ -> None()
+          }
+        };
         op match {
         | QueryOp{handler} ->
-          try {
+          rawRes = try {
             this.store.read((ctx, rh) ->
               handler(ctx, rh.app, validated)
             ) match {
@@ -3035,10 +3216,19 @@ mutable class ServiceRuntime<Handles: frozen>(
           } catch {
           | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
+          };
+          rawRes match {
+          | Success(resp) ->
+            checkResponseSchema(resp) match {
+            | Some(err) -> Failure(err)
+            | None() -> rawRes
+            }
+          | Failure _ -> rawRes
           }
         | MutationOp{handler} ->
-          // Abort the SKStore transaction on `Failure(ServiceError)` so
-          // partial `tx.set(...)` writes roll back atomically.
+          // Abort the SKStore transaction on `Failure(ServiceError)` or
+          // `responseSchema` violation so partial `tx.set(...)` writes roll
+          // back atomically.
           startTickOpt = if (this.activeStreams.isEmpty()) {
             None()
           } else {
@@ -3050,7 +3240,11 @@ mutable class ServiceRuntime<Handles: frozen>(
               | Success(v) ->
                 validateOpResponse(v) match {
                 | Failure(err) -> throw AbortMutation(err)
-                | Success(ok) -> ok
+                | Success(ok) ->
+                  checkResponseSchema(ok) match {
+                  | Some(err) -> throw AbortMutation(err)
+                  | None() -> ok
+                  }
                 }
               | Failure(err) -> throw AbortMutation(err)
               }
@@ -3094,9 +3288,17 @@ mutable class ServiceRuntime<Handles: frozen>(
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | StreamOp _ ->
-          this.callStream(opName, validated).map(items ->
+          rawRes = this.callStream(opName, validated).map(items ->
             OpResponse::ok(JSON.Array(Vector::createFromItems(items)))
-          )
+          );
+          rawRes match {
+          | Success(resp) ->
+            checkResponseSchema(resp) match {
+            | Some(err) -> Failure(err)
+            | None() -> rawRes
+            }
+          | Failure _ -> rawRes
+          }
         }
       }
     }
