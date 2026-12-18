@@ -444,6 +444,60 @@ fun abiDispatchHttp(
   })
 }
 
+// Dispatch a JSON-RPC 2.0 payload against an open handle. `headersJson` is a
+// JSON object of string header names to string values (pass `"{}"` for none).
+// Returns the raw JSON-RPC response string inside the standard
+// `{"ok": true, "result": <string>}` envelope. An all-notification batch
+// yields `{"ok": true, "result": ""}`.
+@export("skapi_dispatch_jsonrpc")
+fun abiDispatchJsonRpc(
+  handle: UInt32,
+  payload: String,
+  headersJson: String,
+): String {
+  abiCatch(() -> {
+    headersRes = try {
+      decoded = JSON.decode(headersJson.trim());
+      obj = decoded.expectObject();
+      m = mutable Map<String, String>[];
+      for (k => v in obj.value) {
+        m.set(k, v.expectString())
+      };
+      Success(m.chill())
+    } catch {
+    | exn ->
+      Failure(
+        ServiceError::badRequest(`Invalid headersJson: ${exn.getMessage()}`),
+      )
+    };
+    headersRes match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success(headers) ->
+      reopenEmbeddedRuntime(handle) match {
+      | Failure(err) -> abiErrorJson(err)
+      | Success(rt) ->
+        result = rt.dispatchJsonRpc(payload, headers);
+        abiOkJson(JSON.String(result))
+      }
+    }
+  })
+}
+
+// Return the Protobuf 3 / gRPC service specification for the service behind
+// an open handle. `packageName` may be empty to use the auto-derived package.
+@export("skapi_proto_spec")
+fun abiProtoSpec(handle: UInt32, packageName: String): String {
+  abiCatch(() -> {
+    lookupEmbeddedHandle(handle) match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success((svc, _)) ->
+      pkgOpt = if (packageName.isEmpty()) None() else Some(packageName);
+      spec = svc.protoSpec(pkgOpt);
+      abiOkJson(JSON.String(spec))
+    }
+  })
+}
+
 // Return the OpenAPI 3.1.0 JSON schema for an open handle.
 @export("skapi_openapi_json")
 fun abiOpenApiJson(handle: UInt32): String {
