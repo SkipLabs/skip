@@ -513,4 +513,111 @@ fun test_parallel_heavy_unit_releases_lock_while_linking(): void {
   )
 }
 
+// A ready independent unit positioned after an unready unit in topological
+// order must start immediately instead of blocking behind the head-of-line
+// chain (`app` depends on `chain_top` -> `chain_mid` and independent `indep`,
+// so the DFS post-order plan is [std, chain_mid, chain_top, indep, app]).
+@test
+fun test_parallel_scheduler_avoids_head_of_line_blocking(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-parallel-no-hol-blocking");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  write_file(
+    root + "/chain_mid/Skargo.toml",
+    `[package]\nname = "chain_mid"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+  );
+  write_file(
+    root + "/chain_mid/src/lib.sk",
+    "module ChainMid; fun value(): Int { 10 } module end;\n",
+  );
+  write_file(
+    root + "/chain_top/Skargo.toml",
+    `[package]\nname = "chain_top"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\nchain_mid = { path = "../chain_mid" }\n`,
+  );
+  write_file(
+    root + "/chain_top/src/lib.sk",
+    "module ChainTop; fun value(): Int { ChainMid.value() + 20 } module end;\n",
+  );
+  write_file(
+    root + "/indep/Skargo.toml",
+    `[package]\nname = "indep"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+  );
+  write_file(
+    root + "/indep/src/lib.sk",
+    "module Indep; fun value(): Int { 12 } module end;\n",
+  );
+  app = root + "/app";
+  write_file(
+    app + "/Skargo.toml",
+    `[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\nchain_top = { path = "../chain_top" }\nindep = { path = "../indep" }\n[[bin]]\nname = "app"\nmain = "App.main"\n`,
+  );
+  write_file(
+    app + "/src/lib.sk",
+    "module App; untracked fun main(): void { print_raw((ChainTop.value() + Indep.value()).toString()) } module end;\n",
+  );
+  events = root + "/events";
+  tools = root + "/tools";
+  real_skc = which("skc");
+  write_script(
+    tools + "/skc",
+    `case " $* " in\n  *" --sklib-name=chain_mid "*) name=chain_mid;;\n  *" --sklib-name=chain_top "*) name=chain_top;;\n  *" --sklib-name=indep "*) name=indep;;\n  *) exec "${real_skc}" "$@";;\nesac\necho "start $name" >> "${events}"\nif [ "$name" = chain_mid ]; then i=0; while ! grep -qx "start indep" "${events}" && [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; fi\n"${real_skc}" "$@"; rc=$?\necho "end $name" >> "${events}"\nexit $rc\n`,
+  );
+  result = build(
+    skargo,
+    app,
+    Array["--release", "--one-shot"],
+    Map["SKC" => tools + "/skc"],
+  );
+  T.expectTrue(result.success(), result.stderr);
+  T.expectEq(run(app + "/target/host/release/app"), "42");
+  // Confirm `chain_mid` was spawned before `indep` (so `chain_top` sat between
+  // them in the topological plan).
+  stderr_lines = result.stderr.split("\n").collect(Array);
+  spawn_idx = (needle: String) -> {
+    pos = -1;
+    for (k in Range(0, stderr_lines.size())) {
+      if (stderr_lines[k].contains(needle) && pos == -1) !pos = k
+    };
+    pos
+  };
+  spawn_mid = spawn_idx("Compiling: chain_mid ");
+  spawn_indep = spawn_idx("Compiling: indep ");
+  T.expectTrue(
+    spawn_mid >= 0 && spawn_indep >= 0 && spawn_mid < spawn_indep,
+    "expected chain_mid to be scheduled before indep:\n" + result.stderr,
+  );
+  log = FileSystem.readTextFile(events)
+    .split("\n")
+    .filter(line -> !line.isEmpty())
+    .collect(Array);
+  idx = (ev: String) -> {
+    pos = -1;
+    for (k in Range(0, log.size())) {
+      if (log[k] == ev && pos == -1) !pos = k
+    };
+    pos
+  };
+  start_indep = idx("start indep");
+  end_mid = idx("end chain_mid");
+  start_top = idx("start chain_top");
+  T.expectTrue(
+    start_indep >= 0 && end_mid >= 0 && start_top >= 0,
+    log.join(", "),
+  );
+  T.expectTrue(
+    start_indep < end_mid,
+    "indep was head-of-line blocked behind chain_top: " + log.join(", "),
+  );
+  T.expectTrue(
+    end_mid < start_top,
+    "chain_top started before chain_mid finished: " + log.join(", "),
+  )
+}
+
 module end;
