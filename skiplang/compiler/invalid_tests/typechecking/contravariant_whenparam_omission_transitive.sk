@@ -1,0 +1,27 @@
+trait Foo<-T> {
+  static fun bar[T: Show](): String;
+}
+
+base class BaseElem {
+  children =
+  | PlainElem()
+  | ShowElem()
+}
+
+extension class ShowElem uses Show {
+  fun toString(): String {
+    "ok"
+  }
+}
+
+base class Mid<X> uses Foo<X>
+
+class MyConcrete() extends Mid<BaseElem>
+
+fun call<T: Show, C: Foo<T>>(cls: Concrete<C>, _w: T): String {
+  cls::bar()
+}
+
+fun main(): void {
+  print_string(call(MyConcrete, ShowElem()))
+}

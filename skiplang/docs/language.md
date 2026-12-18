@@ -274,6 +274,8 @@ class Wrapper<+T>(value: T) {
 }
 ```
 
+An implementing class may omit an abstract method with a `when` clause only when the clause's conditions are unsatisfiable at every parent instantiation the class can be upcast to. Because a contravariant (`-T`) parent type parameter allows upcasting to instantiations at *subtypes* of the direct type argument, the compiler rejects the omission (demanding an implementation) whenever the conditions mention a type in such a position and cannot prove them unreachable; implementing the method unconditionally is always accepted.
+
 ### Variance
 
 Allowed only on class/trait type parameters (not functions, methods, or type aliases):
