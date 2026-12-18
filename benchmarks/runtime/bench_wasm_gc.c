@@ -124,10 +124,6 @@ void sk_call_external_pointer_destructor(char* d, uint32_t v) {
   (void)d;
   (void)v;
 }
-double SKIP_js_parse_float(char* s) {
-  (void)s;
-  return 0.0;
-}
 
 char* end_of_static = NULL;
 unsigned char* real_heap_end = NULL;

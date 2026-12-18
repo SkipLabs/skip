@@ -4,8 +4,6 @@
 #include "ryu/ryu_parse.h"
 
 #ifdef SKIP64
-#include <locale.h>
-#include <stdlib.h>
 #include <string.h>
 #endif
 
@@ -285,68 +283,26 @@ SkipInt SKIP_Sequence_unsafeCopyStringBytesTo(char* str, char* dest,
 }
 
 /**
- * Format a non-negative, finite double using Ryu shortest representation
- * with Skip's formatting conventions:
+ * Format any double (including negative values, -0.0, inf, -inf, and nan)
+ * using Ryu shortest representation with Skip's formatting conventions:
+ *   - Special values: "nan" (sign dropped), "inf", "-inf", "0.0", "-0.0"
  *   - Fixed notation for exponents in [-4, 14]
  *   - Scientific notation otherwise
  *   - Integer-valued floats get ".0" suffix
  *   - Exponent format: e+N, e-0N (single digit), e-NN (multi digit)
  *
- * Uses Ryu's d2s_buffered_n() which has no libc dependency, so this
- * works in both SKIP64 (native) and SKIP32 (WASM).
+ * Uses Ryu's d2s_skip_buffered_n() which formats directly in Skip's layout
+ * with no libc dependency, so this works in both SKIP64 (native) and SKIP32
+ * (WASM).
  */
 char* SKIP_Float_toStringShortest(double value) {
-  if (value == 0.0) return sk_string_create("0.0", 3);
-
-  /* Ryu writes d[.ddd]E[-]x, at most 24 characters, e.g. "1E20", "1.5E-7". */
-  char ryu[32];
-  int ryu_len = d2s_buffered_n(value, ryu);
-
-  /* Split it into its significant digits (at most 17) and decimal exponent:
-   * value = 0.d1d2... * 10^(exp + 1). */
-  char digits[20] = {0};
-  int nd = 0;
-  int pos = 0;
-  for (; ryu[pos] != 'E'; pos++) {
-    if (ryu[pos] != '.') digits[nd++] = ryu[pos];
-  }
-  int exp_neg = ryu[++pos] == '-';
-  int exp = 0;
-  for (pos += exp_neg; pos < ryu_len; pos++) exp = exp * 10 + ryu[pos] - '0';
-  if (exp_neg) exp = -exp;
-
-  /* At most 23 characters: 17 digits, "." and "e-308" (scientific). */
-  char out[64];
-  int len = 0;
-  if (exp >= -4 && exp <= 14) {
-    /* Fixed notation: emit the digit of weight 10^w for w from the highest
-     * (at least 10^0) down to the lowest (at least 10^-1), zero-padded. */
-    int lowest = exp - nd + 1 < -1 ? exp - nd + 1 : -1;
-    for (int w = exp > 0 ? exp : 0; w >= lowest; w--) {
-      int i = exp - w;
-      out[len++] = i >= 0 && i < nd ? digits[i] : '0';
-      if (w == 0) out[len++] = '.';
-    }
-  } else {
-    /* Scientific notation: d.ddd (or d.0) and e+N, e-0N or e-NN. */
-    out[len++] = digits[0];
-    out[len++] = '.';
-    for (int i = 1; i < nd; i++) out[len++] = digits[i];
-    if (nd == 1) out[len++] = '0';
-    out[len++] = 'e';
-    out[len++] = exp < 0 ? '-' : '+';
-    int e = exp < 0 ? -exp : exp;
-    if (e >= 100) out[len++] = (char)('0' + e / 100);
-    if (e >= 10 || exp < 0) out[len++] = (char)('0' + e / 10 % 10);
-    out[len++] = (char)('0' + e % 10);
-  }
-  return sk_string_create(out, len);
+  char out[RYU_D2S_BUFFER_SIZE];
+  int len = d2s_skip_buffered_n(value, out);
+  return sk_string_create(out, (uint32_t)len);
 }
 
-extern char* SKIP_floatToString(double origf);
-
 char* SKIP_Float_toString(double origf) {
-  return SKIP_floatToString(origf);
+  return SKIP_Float_toStringShortest(origf);
 }
 
 double SKIP_Float_negate(double x) {
@@ -359,50 +315,11 @@ double SKIP_Float_fromBits(int64_t bits) {
   return d;
 }
 
-#ifdef SKIP32
-// Implemented by the JS host (sk_runtime.ts) with Number(), which is correctly
-// rounded for every input.
-double SKIP_js_parse_float(char* str);
-#endif
-
 double SKIP_String__toFloat_raw(char* str) {
-  size_t size = SKIP_String_byteSize((char*)str);
-  if (size >= 255) {
-    SKIP_throw_cruntime(ERROR_FLOAT_TOO_LARGE);
-  }
-#ifdef SKIP32
-  // WASM has no libc strtod. Ryu's s2d is correctly rounded and avoids a call
-  // into JS, but only supports up to 17 significant digits; ask the host for
-  // the rest.
-  double parsed;
-  if (s2d_n(str, (int)size, &parsed) == SUCCESS) {
-    return parsed;
-  }
-  return SKIP_js_parse_float(str);
-#else
-  // Same primary path as Wasm: Ryu's s2d, which is correctly rounded and
-  // locale-independent. Inputs it rejects (more than 17 non-zero digits) go to
-  // strtod, which rounds identically, so native and Wasm agree bit for bit.
-  double parsed;
-  if (s2d_n(str, (int)size, &parsed) == SUCCESS) {
-    return parsed;
-  }
-  char cstr[256];
-  memcpy(cstr, str, size);
-  cstr[size] = 0;
-  // strtod is locale-dependent (a ',' locale would parse "1.5" as 1). The
-  // input grammar (validated in String.toFloatOption) uses '.' as the only
-  // decimal separator, so rewrite it to the locale's decimal point first.
-  char decimal_point = localeconv()->decimal_point[0];
-  if (decimal_point != '.') {
-    for (size_t i = 0; i < size; i++) {
-      if (cstr[i] == '.') {
-        cstr[i] = decimal_point;
-      }
-    }
-  }
-  return strtod(cstr, NULL);
-#endif
+  size_t size = SKIP_String_byteSize(str);
+  double parsed = 0.0;
+  s2d_n_size(str, size, &parsed);
+  return parsed;
 }
 
 void* SKIP_Unsafe_string_ptr(char* str, int64_t offset) {

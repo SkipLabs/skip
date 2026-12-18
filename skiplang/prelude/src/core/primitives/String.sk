@@ -156,54 +156,47 @@ native class .String uses Hashable, Show, Orderable, AsBytes {
     } else if (this == "nan") {
       Some(Float::nan)
     } else {
-      hasNegative = false;
-      hasMantissaDigit = false;
-      hasZeroMantissa = false;
-      hasDot = false;
-      hasFractionalDigit = false;
-      hasExponent = false;
-      hasExponentSign = false;
-      hasExponentDigit = false;
-      error = false;
-      check = c -> {
-        if (c == '-' && !hasNegative && !hasMantissaDigit) {
-          !hasNegative = true
-        } else if (c == '0' && !hasMantissaDigit) {
-          !hasZeroMantissa = true;
-          !hasMantissaDigit = true
-        } else if (
-          c >= '0' &&
-          c <= '9' &&
-          !hasDot &&
-          !hasExponent &&
-          !hasZeroMantissa
-        ) {
-          !hasMantissaDigit = true
-        } else if (c >= '0' && c <= '9' && hasDot && !hasExponent) {
-          !hasFractionalDigit = true
-        } else if ((c >= '0' && c <= '9') && hasExponent) {
-          !hasExponentDigit = true
-        } else if (c == '.' && !hasDot && hasMantissaDigit && !hasExponent) {
-          !hasDot = true
-        } else if ((c == 'e' || c == 'E') && hasMantissaDigit && !hasExponent) {
-          !hasExponent = true
-        } else if (
-          (c == '-' || c == '+') &&
-          hasExponent &&
-          !hasExponentSign &&
-          !hasExponentDigit
-        ) {
-          !hasExponentSign = true
-        } else {
-          !error = true
-        }
+      n = String.byteSize(this).toInt();
+      if (n == 0) return None();
+      i = 0;
+      if (String.getByte(this, i).toInt() == 45) { // '-'
+        !i = i + 1;
+        if (i == n) return None();
       };
-      this.each(check);
-      if (error || !hasMantissaDigit || (hasExponent && !hasExponentDigit)) {
-        None()
+      b0 = String.getByte(this, i).toInt();
+      if (b0 == 48) { // '0'
+        !i = i + 1;
+      } else if (b0 >= 49 && b0 <= 57) { // '1'..'9'
+        !i = i + 1;
+        while (i < n) {
+          b = String.getByte(this, i).toInt();
+          if (b >= 48 && b <= 57) !i = i + 1 else break void;
+        };
       } else {
-        Some(this.toFloat_raw())
-      }
+        return None();
+      };
+      if (i < n && String.getByte(this, i).toInt() == 46) { // '.'
+        !i = i + 1;
+        while (i < n) {
+          b = String.getByte(this, i).toInt();
+          if (b >= 48 && b <= 57) !i = i + 1 else break void;
+        };
+      };
+      if (i < n) {
+        be = String.getByte(this, i).toInt();
+        if (be != 101 && be != 69) return None(); // 'e' | 'E'
+        !i = i + 1;
+        if (i < n) {
+          bs = String.getByte(this, i).toInt();
+          if (bs == 43 || bs == 45) !i = i + 1; // '+' | '-'
+        };
+        if (i == n) return None();
+        while (i < n) {
+          b = String.getByte(this, i).toInt();
+          if (b >= 48 && b <= 57) !i = i + 1 else break void;
+        };
+      };
+      if (i != n) None() else Some(this.toFloat_raw())
     }
   }
 

@@ -1,6 +1,6 @@
 // Build the Wasm runtime's SKIP_String__toFloat_raw (string.c with Ryu's s2d)
-// so that to_float_raw.mts can check it end to end, with the JS host providing
-// SKIP_js_parse_float. Stubs stand in for the runtime pieces string.c needs.
+// so that to_float_raw.mts can check it end to end with zero JS host imports.
+// Stubs stand in for the runtime pieces string.c needs.
 #define SKIP32 1
 #include "../ryu/s2d.c"
 #include "../string.c"
@@ -28,15 +28,10 @@ void SKIP_invalid_utf8(void) {
   __builtin_trap();
 }
 
-char* SKIP_floatToString(double f) {
-  (void)f;
-  __builtin_trap();
-}
-
-// One Skip string: header, then up to 255 bytes plus a terminator.
+// One Skip string: header, then up to 4095 bytes plus a terminator.
 static struct {
   sk_string_t header;
-  char data[256];
+  char data[4096];
 } input;
 
 char* input_string(uint32_t size) {

@@ -113,7 +113,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 
 | PR(s) | Topic | Benchmark ID(s) | Key Metrics |
 | --- | --- | --- | --- |
-| #1287, #1288, #1714 | Ryu `String.toFloat` & `Float.toString` | `runtime-graph/float-parse-format`, `skdb/wasm-ojs-float` | `to_float_ns`, `to_string_ns` |
+| #1287, #1288, #1714 | Ryu `String.toFloat` & `Float.toString` | `runtime-graph/float-parse-format`, `runtime-graph/ryu-detail`, `skdb/wasm-ojs-float` | `to_float_ns`, `to_string_ns`, `{s2d,d2s}_{common,int,subnormal,sci}_ns`, `s2d_long_ns` |
 | #1585 | SKStore dependency storage overhead | `skstore/eager-init-point-reads`, `compiler/skc-self-compile` | `peak_rss_mb`, `init_*_ms` |
 | #1684 | Skip page alloc on empty obstack region | `runtime-obstack/page-churn` | `us_per_cycle`, `peak_rss_mb` |
 | #1703, #1707, #1715 | Compact source lookups, `mapToArray`, `toArray` | `skstore/fixed-source-lookups`, `prelude/array-fill-uninit` | `lookup_ms`, `unchanged_write_ms`, `peak_rss_mb` |

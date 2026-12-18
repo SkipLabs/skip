@@ -117,10 +117,6 @@ void sk_call_external_pointer_destructor(char* d, uint32_t v) {
   (void)d;
   (void)v;
 }
-double SKIP_js_parse_float(char* s) {
-  (void)s;
-  return 0.0;
-}
 void sk_persistent_write(char* addr, size_t size) {
   (void)addr;
   (void)size;
