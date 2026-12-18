@@ -7270,9 +7270,9 @@ fun runLocked(
   fork: ?String = None(),
 ): void {
   gContextInitIfMissing(initCtx, fork);
+  pos = newObstack();
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  pos = newObstack();
   (start, new, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
@@ -7292,21 +7292,26 @@ fun runLocked(
     (start, new, threshold)
   } catch {
   | exn ->
-    cexn = destroyObstackWithValue(pos, exn);
-    replaceExn(exn, cexn);
     gGlobalUnlock();
     gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
     throw cexn
   };
   gGlobalUnlock();
   newContexts = new.contexts;
-  actions = destroyObstackWithValue(pos, new.actions);
   try {
     newContexts.get(fork).notifyAll(start);
-    actions.each(fn -> fn());
-  } finally {
+    new.actions.each(fn -> fn());
+  } catch {
+  | exn ->
     gUnsafeFree(newContexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
   };
+  gUnsafeFree(newContexts);
+  destroyObstack(pos);
   if (compactThreshold > 0.0) {
     _ = Context::compactPersistentHeap(compactThreshold){sync}
   }
@@ -8657,15 +8662,15 @@ fun forkExists(name: String): Bool {
 
 fun withObstack<T: frozen>(f: () ~> T): T {
   pos = newObstack();
-  try {
-    res = f();
-    destroyObstackWithValue(pos, res)
+  res = try {
+    f()
   } catch {
   | exn ->
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
     throw cexn
-  }
+  };
+  destroyObstackWithValue(pos, res)
 }
 
 fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
@@ -8673,11 +8678,8 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
   state = initState;
   loop {
     pos = newObstack();
-    (nextState, keepGoing) = try {
-      res = f(state);
-      copied = destroyObstackWithValue(pos, res);
-      !state = collectObstackWithValueRaw(stateSaved, Box(copied.i0)).unbox();
-      (state, copied.i1)
+    res = try {
+      f(state)
     } catch {
     | exn ->
       cexn = destroyObstackWithValue(pos, exn);
@@ -8686,8 +8688,17 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
       replaceExn(cexn, cexn2);
       throw cexn2
     };
+    (nextRaw, keepGoing) = destroyObstackWithValue(pos, res);
     if (!keepGoing) {
-      return destroyObstackWithValue(stateSaved, nextState)
+      return destroyObstackWithValue(stateSaved, nextRaw)
+    };
+    !state = try {
+      collectObstackWithValueRaw(stateSaved, Box(nextRaw)).unbox()
+    } catch {
+    | exn ->
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      throw cexn
     }
   }
 }
@@ -8695,19 +8706,18 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
 fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
   contexts = gUnsafeContextsGet();
   pos = newObstack();
-  try {
+  res = try {
     context = contexts.get(fork).mclone();
-    res = f(context);
-    out = destroyObstackWithValue(pos, res);
-    gUnsafeFree(contexts);
-    out
+    f(context)
   } catch {
   | exn ->
+    gUnsafeFree(contexts);
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
-    gUnsafeFree(contexts);
     throw cexn
-  }
+  };
+  gUnsafeFree(contexts);
+  destroyObstackWithValue(pos, res)
 }
 
 // Run `f` on an ephemeral fork of `fork` outside the global lock, then merge
