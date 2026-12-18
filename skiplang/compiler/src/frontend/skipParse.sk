@@ -214,7 +214,7 @@ fun writeFiles(
     };
     if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
     if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
-    envEntries.push(("SKC_VERSION", kSkcVersion));
+    envEntries.push(("SKC_VERSION", skcVersion()));
     updatePackageEnv(context, lib_name_opt, envEntries.toArray());
   };
 
@@ -306,7 +306,7 @@ fun writeDeclarativeModules(
     // Keep per-module env hermetic: only declared module env vars + SKC_VERSION
     // (never persist arbitrary host process secrets from Environ.vars()).
     modEnv = mod.envVars.clone();
-    modEnv.set("SKC_VERSION", kSkcVersion);
+    modEnv.set("SKC_VERSION", skcVersion());
     updatePackageEnv(
       context,
       Some(mod.moduleName),

@@ -884,17 +884,27 @@ mutable class FunEmitter(
   }
 
   // A string literal: a constant with the runtime string header.
+  // Emit as `private` on native targets (and wasm -O0) so string edits never
+  // churn global `.symtab` entries or trigger global layout recomputation in
+  // Filin (intra-unit dedup still happens via `Link.sk` `globals` map; native
+  // release folds identical constants via ICF). Keep `linkonce_odr hidden` on
+  // wasm `-O1+` where wasm-ld does not run data ICF.
   mutable fun stringLiteral(s: String): String {
     bytes = s.utf8();
     symbol = "sk.str." + T.fnv(s).toStringHex();
     hash = truncSigned(s.hash(), 32);
     first = if (this.isWasm) bytes.size() else hash;
     second = if (this.isWasm) hash else bytes.size();
+    linkage = if (this.isWasm && this.optLevel > 0) {
+      "linkonce_odr hidden"
+    } else {
+      "private"
+    };
     this.globals.set(
       symbol,
       `${T.sym(
         symbol,
-      )} = linkonce_odr hidden unnamed_addr constant {i32, i32, [${bytes.size() +
+      )} = ${linkage} unnamed_addr constant {i32, i32, [${bytes.size() +
         1} x i8]} {i32 ${first}, i32 ${second}, [${bytes.size() +
         1} x i8] c"${T.escapeBytes(bytes)}\\00"}, align 8`,
     );
