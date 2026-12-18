@@ -1076,4 +1076,86 @@ fun testSkapiNegativeZeroAcceptedForPInt(): void {
   }
 }
 
+@test
+fun testSkapiNonFiniteFloatResponsesRejected(): void {
+  b = Skapi.ServiceBuilder::create("floattest", "1.0.0", "floattest", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/floattest/items/"),
+    )
+  );
+  _ = b
+    .query("nanQuery", "returns NaN", Array[], (_, _, _) ~>
+      Success(JSON.Object(Map["x" => JSON.FloatNumber(Float::nan)]))
+    )
+    .query("infQuery", "returns +Inf", Array[], (_, _, _) ~>
+      Success(JSON.Array(Vector[JSON.FloatNumber(Float::inf)]))
+    )
+    .query("negInfQuery", "returns -Inf", Array[], (_, _, _) ~>
+      Success(JSON.FloatNumber(-Float::inf))
+    )
+    .query("okFloatQuery", "returns finite float", Array[], (_, _, _) ~>
+      Success(JSON.Object(Map["x" => JSON.FloatNumber(1.25)]))
+    )
+    .mutation(
+      "writeAndReturnNan",
+      "writes then returns NaN",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (tx, items, p) ~> {
+        tx.set(items, SKStore.SID(p.getString("key")), SKStore.IntFile(7));
+        Success(JSON.Object(Map["bad" => JSON.FloatNumber(Float::nan)]))
+      },
+    )
+    .query(
+      "hasKey",
+      "check key",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (ctx, items, p) ~>
+        Success(
+          JSON.Bool(
+            items.unsafeMaybeGet(ctx, SKStore.SID(p.getString("key"))).isSome(),
+          ),
+        )
+      ,
+    )
+    .stream("infStream", "emits Inf event", Array[], (_, _, _) ~>
+      Success(Array[JSON.Object(Map["v" => JSON.FloatNumber(Float::inf)])])
+    );
+  rt = b.build().open{};
+  try {
+    rNan = rt.dispatchHttp("GET", "/query/nanQuery");
+    T.expectEq(rNan.status, 500);
+    _ = JSON.decode(rNan.body);
+
+    rInf = rt.dispatchHttp("GET", "/query/infQuery");
+    T.expectEq(rInf.status, 500);
+    _ = JSON.decode(rInf.body);
+
+    rNegInf = rt.callJson("negInfQuery", "{}");
+    T.expectTrue(rNegInf.isFailure());
+    T.expectEq(rNegInf.fromFailure().status, 500);
+
+    rOk = rt.dispatchHttp("GET", "/query/okFloatQuery");
+    T.expectEq(rOk.status, 200);
+    T.expectEq(rOk.body, `{"x": 1.25}`);
+
+    // Mutation returning NaN must fail with 500 and roll back partial writes.
+    rMut = rt.dispatchHttp(
+      "POST",
+      "/mutation/writeAndReturnNan",
+      Map[],
+      `{"key":"k_nan"}`,
+    );
+    T.expectEq(rMut.status, 500);
+    T.expectEq(rt.dispatchHttp("GET", "/query/hasKey?key=k_nan").body, "false");
+
+    rStream = rt.dispatchHttp("GET", "/stream/infStream");
+    T.expectEq(rStream.status, 500);
+    _ = JSON.decode(rStream.body)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

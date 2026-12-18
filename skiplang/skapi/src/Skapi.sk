@@ -185,6 +185,46 @@ private fun parseRawQueryString(
   Success(res.chill())
 }
 
+private fun validateFiniteJson(v: JSON.Value): Result<void, ServiceError> {
+  v match {
+  | JSON.FloatNumber(f) if (f.isNaN() || f == Float::inf || f == -Float::inf) ->
+    Failure(
+      ServiceError::internal(
+        "JSON response contains non-finite float value (NaN or Infinity)",
+      ),
+    )
+  | JSON.Array(items) ->
+    for (it in items) {
+      validateFiniteJson(it) match {
+      | Failure(err) -> return Failure(err)
+      | Success _ -> void
+      }
+    };
+    Success(void)
+  | JSON.Object(fields) ->
+    for (_ => fv in fields) {
+      validateFiniteJson(fv) match {
+      | Failure(err) -> return Failure(err)
+      | Success _ -> void
+      }
+    };
+    Success(void)
+  | _ -> Success(void)
+  }
+}
+
+private fun validateFiniteJsonArray(
+  events: Array<JSON.Value>,
+): Result<Array<JSON.Value>, ServiceError> {
+  for (ev in events) {
+    validateFiniteJson(ev) match {
+    | Failure(err) -> return Failure(err)
+    | Success _ -> void
+    }
+  };
+  Success(events)
+}
+
 private fun formatSseEvent(ev: JSON.Value): String {
   normalized = ev.encode().replace("\r\n", "\n").replace("\r", "\n");
   lines = normalized.split("\n");
@@ -1245,7 +1285,10 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(err) -> Failure(err)
       | Success(validated) ->
         try {
-          this.store.read((ctx, h) -> handler(ctx, h, validated))
+          this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+          | Failure(err) -> Failure(err)
+          | Success(events) -> validateFiniteJsonArray(events)
+          }
         } catch {
         | err @ ServiceError _ -> Failure(err)
         | exn -> Failure(ServiceError::internal(exn.getMessage()))
@@ -1268,7 +1311,14 @@ mutable class ServiceRuntime<Handles: frozen>(
         op match {
         | QueryOp{handler} ->
           try {
-            this.store.read((ctx, h) -> handler(ctx, h, validated))
+            this.store.read((ctx, h) -> handler(ctx, h, validated)) match {
+            | Failure(err) -> Failure(err)
+            | Success(val) ->
+              validateFiniteJson(val) match {
+              | Failure(err) -> Failure(err)
+              | Success _ -> Success(val)
+              }
+            }
           } catch {
           | err @ ServiceError _ -> Failure(err)
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
@@ -1279,7 +1329,11 @@ mutable class ServiceRuntime<Handles: frozen>(
           try {
             val = this.store.transaction((tx, h) ~>
               handler(tx, h, validated) match {
-              | Success(v) -> v
+              | Success(v) ->
+                validateFiniteJson(v) match {
+                | Failure(err) -> throw AbortMutation(err)
+                | Success _ -> v
+                }
               | Failure(err) -> throw AbortMutation(err)
               }
             );
