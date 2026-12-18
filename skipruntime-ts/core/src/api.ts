@@ -393,6 +393,7 @@ export interface LazyCompute<K extends Json, V extends Json> {
  *
  * The runtime never runs `compute` inline: a call that has not resolved yet suspends the current computation, and the write is replayed once the result is available.
  * `compute` may therefore run more than once for a given key, and must not have side effects that matter.
+ * Do not invoke mutating methods (such as `update`, `updateAll`, `reload`, `close`, or transaction commits) on the same `ServiceInstance` from inside `compute`: the suspended write may hold service commit or reload locks, and same-service re-entrant mutations are rejected to prevent deadlocks.
  *
  * @typeParam K - Type of keys / inputs.
  * @typeParam V - Type of values / outputs.

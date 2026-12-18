@@ -1436,4 +1436,77 @@ export function initAsyncTests(
       await service.close();
     }
   });
+
+  it("testAsyncReentrantMutatingCallsRejectedWithoutDeadlock", async () => {
+    let activeService: ServiceInstance | null = null;
+    let mode: "sync-update" | "async-update" | "reload" | "close" =
+      "sync-update";
+    const saved = new Map<number, number[]>();
+    const memStore: Store<number, number> = {
+      load: () => Promise.resolve(Array.from(saved.entries())),
+      save: (entries) => {
+        for (const [k, vs] of entries) {
+          if (vs.length === 0) saved.delete(k);
+          else saved.set(k, [...vs]);
+        }
+        return Promise.resolve();
+      },
+    };
+    class ReentrantAsync implements AsyncFunction<number, number> {
+      async compute(key: number): Promise<number> {
+        const svc = activeService!;
+        if (mode === "sync-update") {
+          await svc.update("input", [[99, [1]]]);
+        } else if (mode === "async-update") {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.update("input", [[99, [1]]]);
+        } else if (mode === "reload") {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.reload(reentrantService, new ReloadAllChanges());
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.close();
+        }
+        return key;
+      }
+    }
+    class MapReentrant implements Mapper<number, number, number, number> {
+      mapEntry(
+        key: number,
+        _values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        return [[key, ctx.asyncCall(ReentrantAsync, key)]];
+      }
+    }
+    const reentrantService = {
+      inputs: { input: new InputDefinition<number, number>([], memStore) },
+      resources: { asyncCall: AsyncCallResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input.map(MapReentrant) };
+      },
+    };
+    const service = await initService(reentrantService);
+    activeService = service;
+    try {
+      for (const nextMode of [
+        "sync-update",
+        "async-update",
+        "reload",
+        "close",
+      ] as const) {
+        mode = nextMode;
+        try {
+          await service.update("input", [[1, [10]]]);
+          throw new Error(`expected re-entrant ${nextMode} to reject`);
+        } catch (e: unknown) {
+          expect(e).toBeA(Error);
+          expect((e as Error).message).toMatchRegex(/re-entrantly/);
+        }
+      }
+    } finally {
+      activeService = null;
+      await service.close();
+    }
+  });
 }

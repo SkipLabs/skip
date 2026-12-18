@@ -126,6 +126,40 @@ type AsyncWriteState = {
    unbounded deterministic or non-deterministic chains. */
 const MAX_ASYNC_REPLAYS = 1000;
 
+type AsyncContextStore<T> = {
+  getStore(): T | undefined;
+  run<R>(store: T, fn: () => R): R;
+};
+
+/* Runtime-agnostic optional AsyncLocalStorage lookup (available in Node 22.3+
+   and Bun without static `node:` imports so browser/Wasm bundles stay clean). */
+function createOptionalAsyncStorage<T>(): AsyncContextStore<T> | null {
+  const proc = (
+    globalThis as {
+      process?: {
+        getBuiltinModule?: (id: string) => unknown;
+      };
+    }
+  ).process;
+  if (typeof proc?.getBuiltinModule !== "function") {
+    return null;
+  }
+  try {
+    const mod = proc.getBuiltinModule("node:async_hooks") as
+      | { AsyncLocalStorage?: new <S>() => AsyncContextStore<S> }
+      | undefined;
+    if (typeof mod?.AsyncLocalStorage === "function") {
+      return new mod.AsyncLocalStorage<T>();
+    }
+  } catch {
+    // Fall back to synchronous re-entrancy tracking when node:async_hooks is unavailable.
+  }
+  return null;
+}
+
+const activeComputeServiceStorage =
+  createOptionalAsyncStorage<ReadonlySet<string>>();
+
 function instantiateUserObject<
   Params extends readonly DepSafe[],
   Result extends object,
@@ -1314,6 +1348,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     collection: string,
     entries: Entry<K, V>[],
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "update");
     if (!this.#definition.hasInput(collection)) {
       throw new SkipUnknownCollectionError(`Unknown input '${collection}'`);
     }
@@ -1446,6 +1481,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
   async updateAll(collections: {
     [name: string]: Entry<Json, Json>[];
   }): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "updateAll");
     const inputNames = Object.keys(collections);
     for (const input of inputNames) {
       if (!this.#definition.hasInput(input)) {
@@ -1577,11 +1613,13 @@ export class ServiceInstanceImpl implements ServiceInstance {
   }
 
   drainPendingCommits(): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "drainPendingCommits");
     if (!this.#persistence) return Promise.resolve();
     return this.#persistence.drainPendingCommits();
   }
 
   startTransaction(options?: TransactionOptions): Transaction {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "startTransaction");
     if (this.#closed) {
       throw new SkipError("Cannot start a transaction on a closed service.");
     }
@@ -1743,6 +1781,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     reads: readonly TransactionReadRecord[],
     writes: Record<string, Entry<Json, Json>[]>,
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "commit");
     return this.#txCommitMutex.runExclusive(async () => {
       // 1. Check write-write conflicts against keys committed after startSeq.
       for (const [col, entries] of Object.entries(writes)) {
@@ -1866,6 +1905,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
   }
 
   async close(): Promise<unknown> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "close");
     const wasClosed = this.#closed;
     const wasServiceOpen =
       this.forkName === null && !this.#refs.isServiceClosed(this.#serviceId);
@@ -1931,6 +1971,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     service: SkipService<InputDefs, ResourceInputs>,
     changes: ChangeManager,
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "reload");
     if (this.forkName) {
       throw new SkipError("Reload cannot be called in transaction.");
     }
@@ -2464,6 +2505,58 @@ export class ToBinding {
     }
   }
 
+  private readonly activeSyncComputeServices = new Map<string, number>();
+
+  private isInAsyncCompute(serviceId: Nullable<string>): boolean {
+    if (serviceId === null) return false;
+    if ((this.activeSyncComputeServices.get(serviceId) ?? 0) > 0) {
+      return true;
+    }
+    return activeComputeServiceStorage?.getStore()?.has(serviceId) ?? false;
+  }
+
+  assertNotInAsyncCompute(
+    serviceId: Nullable<string>,
+    operation: string,
+  ): void {
+    if (this.isInAsyncCompute(serviceId)) {
+      throw new SkipError(
+        `Cannot call ServiceInstance.${operation}() re-entrantly on the same service from inside AsyncFunction.compute().`,
+      );
+    }
+  }
+
+  private invokeAsyncCompute<T>(
+    serviceId: Nullable<string>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const runSync = (): Promise<T> => {
+      if (serviceId === null) {
+        return fn();
+      }
+      this.activeSyncComputeServices.set(
+        serviceId,
+        (this.activeSyncComputeServices.get(serviceId) ?? 0) + 1,
+      );
+      try {
+        return fn();
+      } finally {
+        const next = (this.activeSyncComputeServices.get(serviceId) ?? 1) - 1;
+        if (next <= 0) {
+          this.activeSyncComputeServices.delete(serviceId);
+        } else {
+          this.activeSyncComputeServices.set(serviceId, next);
+        }
+      }
+    };
+    if (serviceId === null || activeComputeServiceStorage === null) {
+      return runSync();
+    }
+    const nextSet = new Set(activeComputeServiceStorage.getStore());
+    nextSet.add(serviceId);
+    return activeComputeServiceStorage.run(nextSet, runSync);
+  }
+
   /* Active cancellation hooks for in-flight runPendingCalls promises, keyed by
      service and target fork so service close() or fork abort cancels only the
      affected writes promptly. */
@@ -2556,7 +2649,9 @@ export class ToBinding {
       }
     });
     const callPromises = resolved.map(async ({ callId, input, fn }) => {
-      const value: unknown = await fn.compute(input);
+      const value: unknown = await this.invokeAsyncCompute(serviceId, () =>
+        fn.compute(input),
+      );
       if (value === undefined) {
         throw new SkipError(
           "AsyncFunction.compute() returned undefined; return a JSON value (e.g. null) instead.",
