@@ -357,6 +357,30 @@ module end;
     `expected skc --plan --sklib-name with CLI .sk file to fail`,
   );
 
+  // Unknown --sklib-name with --plan and no CLI .sk files must fail instead
+  // of silently emitting an empty .sklib archive.
+  bad_name = System.popen{
+    args => Array[
+      "skc",
+      "--one-shot",
+      "--plan",
+      plans[0],
+      "--sklib-name=nonexistent_mod",
+      "-o",
+      Path.join(tmp, "bad_name.sklib"),
+    ],
+    env => Map["SKARGO_BIN" => "skc"],
+    cwd => Some(lib_dir),
+  }.fromSuccess();
+  T.expectFalse(
+    bad_name.success(),
+    `expected skc --plan with unknown --sklib-name to fail`,
+  );
+  T.expectTrue(
+    bad_name.stderr.contains("does not match any module in the declarative plan"),
+    `expected unknown --sklib-name diagnostic:\n${bad_name.stderr}`,
+  );
+
   // Link a standalone consumer against the emitted `.sklib`.
   write_file(
     app_src,

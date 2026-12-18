@@ -425,6 +425,18 @@ fun writeSourceInputs(
       message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
     }
   };
+  if (
+    config.emit == "sklib" &&
+    !declarativeModules.isEmpty() &&
+    !declOwnsLib &&
+    config.input_files.isEmpty()
+  ) {
+    avail = declarativeModules.map(m -> `'${m.moduleName}'`).join(", ");
+    libName = config.lib_name.default("");
+    throw SkipError.CompileFailureException{
+      message => `--sklib-name '${libName}' does not match any module in the declarative plan (available: ${avail})\n`,
+    }
+  };
   makePath = (base: String, path: String) ~> {
     full = Path.join(base, path);
     if (config.canonize_paths) config.cwd.makeRelative(full) else full

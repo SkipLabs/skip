@@ -137,6 +137,18 @@ fun enrichConfigFromBuildResult(
       message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
     }
   };
+  if (
+    config.emit == "sklib" &&
+    !res.skipModules.isEmpty() &&
+    !declOwnsLib &&
+    config.input_files.isEmpty()
+  ) {
+    avail = res.skipModules.map(m -> `'${m.moduleName}'`).join(", ");
+    libName = config.lib_name.default("");
+    throw SkipError.CompileFailureException{
+      message => `--sklib-name '${libName}' does not match any module in the declarative plan (available: ${avail})\n`,
+    }
+  };
   (inputFiles, declPreambles, declObjects, declLinkArgs) = if (
     config.emit == "sklib" && declOwnsLib
   ) {
