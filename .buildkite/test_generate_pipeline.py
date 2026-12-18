@@ -365,11 +365,32 @@ def test_azure_blob_caches() -> None:
     assert cmd.index("bin/ci_compiler_build.sh") < cmd.index(
         'bin/ci_bk_cache.sh save "$_stage1_deps_key"'
     )
+    assert "stage1-bin-v1-$(bin/ci_stage1_bin_cache.sh key-skc)" in cmd
+    assert 'bin/ci_bk_cache.sh restore "$_stage1_bin_key" .stage1-bin &' in cmd
+    assert 'wait "$_p_stage1_bin"' in cmd
+    assert cmd.index(
+        'bin/ci_bk_cache.sh restore "$_stage1_bin_key" .stage1-bin &'
+    ) < cmd.index("git submodule update --init --depth=1 --jobs 2")
+    assert cmd.index(
+        "bin/ci_stage1_bin_cache.sh apply-skc .stage1-bin"
+    ) < cmd.index("bin/ci_compiler_build.sh")
+    assert cmd.index("bin/ci_compiler_build.sh") < cmd.index(
+        'bin/ci_bk_cache.sh save "$_stage1_bin_key"'
+    )
 
     aux = gp.build_job_step("compiler-aux", candidate=False, image=img)
     aux_cmd = aux["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
     assert 'bin/ci_bk_cache.sh restore "$_stage1_deps_key" . &' in aux_cmd
     assert 'bin/ci_bk_cache.sh save "$_stage1_deps_key"' not in aux_cmd
+    assert "stage1-aux-v1-$(bin/ci_stage1_bin_cache.sh key-aux)" in aux_cmd
+    assert 'bin/ci_bk_cache.sh restore "$_stage1_aux_key" . &' in aux_cmd
+    assert 'wait "$_p_stage1_aux"' in aux_cmd
+    assert aux_cmd.index(
+        'bin/ci_bk_cache.sh restore "$_stage1_aux_key" . &'
+    ) < aux_cmd.index("git submodule update --init --depth=1 --jobs 2")
+    assert aux_cmd.index("bin/ci_compiler_aux.sh") < aux_cmd.index(
+        'bin/ci_bk_cache.sh save "$_stage1_aux_key"'
+    )
 
     # #8: skdb binary cache on skdb (computed after candidate toolchain install).
     skdb = gp.build_job_step("skdb", candidate=True, image=img)

@@ -40,8 +40,10 @@ trap cleanup_prebatch EXIT
 
 # Overlap the ~1,000 invalid_tests `skc --batch` compiles with the mostly
 # single-threaded `skc [test]` Skip compilation on the pod's idle cores.
+# 4 shards finish in ~25-30s (well before `skc [test]` finishes compiling at
+# ~135s) while leaving 12 of 16 cores free for parallel dependency C/Skip builds.
 PATH="$stage1_bin:$PATH" python3 tools/prebatch_invalid_tests.py \
-  --out-dir "$batch_dir" --jobs 8 &
+  --out-dir "$batch_dir" --jobs 4 &
 prebatch_pid=$!
 
 # The dev profile merges skc, skfmt and every test into one binary;
