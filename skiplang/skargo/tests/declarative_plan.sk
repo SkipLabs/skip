@@ -106,9 +106,9 @@ files = ["res/greeting.bin"]
   write_file(Path.join(app_dir, "res/greeting.bin"), "HI");
   write_file(
     Path.join(app_dir, "src/main.sk"),
-    "@cpp_extern(\"app_val\")\n@no_alloc\nnative fun appVal(): Int;\n" +
-      "@cpp_extern(\"app_len\")\n@no_alloc\nnative fun appLen(): Int;\n" +
-      "@cpp_extern(\"app_byte\")\n@no_alloc\nnative fun appByte(i: Int): Int;\n" +
+    "@cpp_extern(\"app_val\")\n@no_alloc\nuntracked native fun appVal(): Int;\n" +
+      "@cpp_extern(\"app_len\")\n@no_alloc\nuntracked native fun appLen(): Int;\n" +
+      "@cpp_extern(\"app_byte\")\n@no_alloc\nuntracked native fun appByte(i: Int): Int;\n" +
       "fun resStr(): String { String::fromChars(Array::fillBy(appLen(), i -> Char::fromCode(appByte(i)))) }\n" +
       "fun main(): void { print_string(`${DeclDep.tag()}${appVal()}:${resStr()}`) }\n",
   );
@@ -309,6 +309,7 @@ files = ["res/tag.txt"]
   write_file(
     Path.join(lib_dir, "src/lib.sk"),
     `module DeclSklib;
+@debug
 @cpp_extern("decl_sklib_val")
 @no_alloc
 native fun val(): Int;
@@ -473,6 +474,7 @@ version = "0.1.0"
   write_file(
     Path.join(ext_dir, "src/lib.sk"),
     `module ExtDep;
+@debug
 @cpp_extern("ext_bs_val")
 @no_alloc
 native fun cVal(): Int;
@@ -650,6 +652,7 @@ preambles = ["pre.ll"]
   write_file(
     Path.join(root_dir, "src/lib.sk"),
     `module RootPkg;
+@debug
 @cpp_extern("root_pre_val")
 @no_alloc
 native fun preVal(): Int;
@@ -1240,6 +1243,7 @@ sources = ["csrc/cdep.c"]
   write_file(
     Path.join(cdep_dir, "src/lib.sk"),
     `module CDep;
+@debug
 @cpp_extern("cdep_magic_val")
 @no_alloc
 native fun magic(): Int;
@@ -1512,6 +1516,7 @@ generated-sources = ["src/gen.sk"]
   write_file(
     Path.join(pkg_dir, "src/lib.sk"),
     `module DedupLib;
+@debug
 @cpp_extern("deduplib_pre_fn")
 @no_alloc
 native fun preVal(): Int;
@@ -1683,6 +1688,7 @@ sources = ["native/helper.c"]
   write_file(
     Path.join(pkg_dir, "src/lib.sk"),
     `module App1;
+@debug
 @cpp_extern("helper_val")
 @no_alloc
 native fun helperVal(): Int;
