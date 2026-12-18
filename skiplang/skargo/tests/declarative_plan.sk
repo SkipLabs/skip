@@ -116,7 +116,7 @@ files = ["res/greeting.bin"]
   run_build = () -> {
     p = System.popen{
       args => Array[skargo, "build"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(app_dir),
     }.fromSuccess();
     T.expectTrue(p.success(), `skargo build failed:\n${p.stdout}\n${p.stderr}`)
@@ -170,7 +170,7 @@ files = ["res/greeting.bin"]
   // 5. Declarative `skargo check` succeeds and keeps declbuild outputs inside target/.
   chk = System.popen{
     args => Array[skargo, "check"],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
   }.fromSuccess();
   T.expectTrue(
@@ -187,7 +187,7 @@ files = ["res/greeting.bin"]
   if (help.stdout.contains("--state-db")) {
     rel = System.popen{
       args => Array[skargo, "build", "--release"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(app_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -212,7 +212,7 @@ files = ["res/greeting.bin"]
   out_dir = Path.join(tmp, "exported/bin");
   exp_b = System.popen{
     args => Array[skargo, "build", "--out-dir", out_dir],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
   }.fromSuccess();
   T.expectTrue(
@@ -236,7 +236,7 @@ files = ["res/greeting.bin"]
       "--target-dir",
       one_shot_target,
     ],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
   }.fromSuccess();
   T.expectTrue(
@@ -324,7 +324,11 @@ files = ["res/msg.txt"]
   run_build = () -> {
     p = System.popen{
       args => Array[skargo, "build"],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(app_dir),
     }.fromSuccess();
     T.expectTrue(p.success(), `hybrid build failed:\n${p.stdout}\n${p.stderr}`)
@@ -449,7 +453,11 @@ opt-flags = ["-O2"]
   run_build = () -> {
     p = System.popen{
       args => Array[skargo, "build"],
-      env => Map["SKARGO_BIN" => "skargo", "SKARGO_DECLARATIVE" => "0"],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKARGO_DECLARATIVE" => "0",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(app_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -533,7 +541,7 @@ opt-flags = ["-O2"]
   );
   p = System.popen{
     args => Array[skargo, "build"],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
   }.fromSuccess();
   T.expectTrue(
@@ -641,7 +649,7 @@ main = "main"
     run_skargo = (subargs: Array<String>) -> {
       p = System.popen{
         args => Array[skargo].concat(subargs),
-        env => Map["SKARGO_BIN" => "skargo"],
+        env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
         cwd => Some(app_dir),
       }.fromSuccess();
       T.expectTrue(
@@ -825,7 +833,11 @@ module end;
   try {
     p_test = System.popen{
       args => Array[skargo, "test"],
-      env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKTEST_FILTERS" => "",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(root_dir),
     }.fromSuccess();
     T.expectTrue(

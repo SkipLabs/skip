@@ -31,7 +31,11 @@ private fun run_skargo(
     args => Array[skargo].concat(args),
     // Clear SKTEST_FILTERS so nested `skargo test` runs its own fixture tests
     // when this suite runs under CircleCI's `bin/run-sktest.sh`.
-    env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKTEST_FILTERS" => "",
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
     cwd => Some(cwd),
   }.fromSuccess()
 }

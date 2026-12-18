@@ -22,7 +22,11 @@ untracked fun build(
   env: Map<String, String> = Map[],
 ): System.CompletedProcess {
   full_env = Map::mcreateFromItems(
-    Array[("SKARGO_BIN", "skargo"), ("SKARGO_DECLARATIVE", "0")],
+    Array[
+      ("SKARGO_BIN", "skargo"),
+      ("SKARGO_DECLARATIVE", "0"),
+      ("SKC_COMPILE_WORKERS", "2"),
+    ],
   );
   full_env.extend(env);
   System.popen{
@@ -347,7 +351,7 @@ fun test_redirect_argv_does_not_interpret_paths(): void {
 // Runs `skargo test --one-shot --jobs 2` (with optional `--build-jobs`) on a
 // workspace whose independent deps `pa` and `pb` become ready together right
 // after `std`. The skc wrapper logs when each starts and ends; `pa`'s compile
-// also waits (up to 10s) for `pb`'s to start, so with two compile slots they
+// also waits (up to 2.5s) for `pb`'s to start, so with two compile slots they
 // always overlap. Overlap is read from the log order, not from the wait timing
 // out.
 @allow_tracked_call
@@ -372,13 +376,14 @@ untracked fun skargo_test_pa_pb_overlapped(
   real_skc = which("skc");
   write_script(
     tools + "/skc",
-    `case " $* " in *" --sklib-name=pa "*) name=pa;; *" --sklib-name=pb "*) name=pb;; *) exec "${real_skc}" "$@";; esac\necho "start $name" >> "${events}"\nif [ $name = pa ]; then i=0; while ! grep -qx "start pb" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; fi\n"${real_skc}" "$@"; rc=$?\necho "end $name" >> "${events}"\nexit $rc\n`,
+    `case " $* " in *" --sklib-name=pa "*) name=pa;; *" --sklib-name=pb "*) name=pb;; *) exec "${real_skc}" "$@";; esac\necho "start $name" >> "${events}"\nif [ $name = pa ]; then i=0; while ! grep -qx "start pb" "${events}" && [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; fi\n"${real_skc}" "$@"; rc=$?\necho "end $name" >> "${events}"\nexit $rc\n`,
   );
   env = Map[
     "SKARGO_BIN" => "skargo",
     "SKARGO_DECLARATIVE" => "0",
     "SKTEST_FILTERS" => "",
     "SKC" => tools + "/skc",
+    "SKC_COMPILE_WORKERS" => "2",
   ];
   result = System.popen{
     args => Array[skargo, "test", "--one-shot", "--jobs", "2"].concat(
