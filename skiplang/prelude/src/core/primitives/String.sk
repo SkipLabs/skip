@@ -7,22 +7,27 @@
 
 module String;
 
+@pure
 @cpp_extern
 @no_alloc
 native fun getByte(String, Int): UInt8;
 
+@pure
 @cpp_extern
 @no_alloc
 native fun byteSize(String): UInt32;
 
+@pure
 @cpp_extern
 @alloc("bounded")
 native fun unsafeSlice(str: String, Int, Int): String;
 
 native class .String uses Hashable, Show, Orderable, AsBytes {
+  @pure
   @cpp_extern
   @may_alloc
   native static fun fromChars(chars: readonly Array<Char>): String;
+  @pure
   @cpp_extern
   @may_alloc
   native static fun fromUtf8(bytes: readonly Array<UInt8>): String;
@@ -33,6 +38,7 @@ native class .String uses Hashable, Show, Orderable, AsBytes {
 
   @intrinsic
   private native fun concat(String): String;
+  @pure
   @cpp_extern
   @no_alloc
   native private fun toFloat_raw(): Float;

@@ -6573,6 +6573,7 @@ private class Dirs{
 mutable class Mutex(Int, Int, Int, Int, Int)
 mutable class Condition(Int, Int, Int, Int, Int, Int)
 
+@debug
 @cpp_extern("SKIP_mutex_init")
 @no_alloc
 native fun mutexInit(mutable Mutex): void;
@@ -6593,6 +6594,7 @@ native fun mutexLock(mutable Mutex): void;
 @no_alloc
 native fun mutexUnlock(mutable Mutex): void;
 
+@debug
 @cpp_extern("SKIP_cond_init")
 @no_alloc
 native fun condInit(mutable Condition): void;
@@ -6613,18 +6615,22 @@ native fun condTimedWait(mutable Condition, mutable Mutex, UInt32): Int32;
 @no_alloc
 native fun condBroadcast(mutable Condition): Int32;
 
+@debug
 @cpp_extern("SKIP_freeze_lock")
 @no_alloc
 native fun freezeLock(lock: mutable Mutex): Mutex;
 
+@debug
 @cpp_extern("SKIP_unfreeze_lock")
 @no_alloc
 native fun unfreezeLock(lock: Mutex): mutable Mutex;
 
+@debug
 @cpp_extern("SKIP_freeze_cond")
 @no_alloc
 native fun freezeCond(cond: mutable Condition): Condition;
 
+@debug
 @cpp_extern("SKIP_unfreeze_cond")
 @no_alloc
 native fun unfreezeCond(cond: Condition): mutable Condition;
@@ -7030,34 +7036,42 @@ native fun pallocStatsWalk(root: PallocBreakdownRoot, label: String): void;
 @no_alloc
 native fun pallocStatsEnd(): void;
 
+@pure
 @cpp_extern("SKIP_estimate_bytes")
 @no_alloc
 native fun estimateArrayBytes(arr: Array<File>): Int;
 
+@pure
 @cpp_extern("SKIP_canonical_blake3")
 @may_alloc
 native fun canonicalBlake3(arr: Array<File>): String;
 
+@debug
 @cpp_extern("SKIP_get_persistent_live_bytes")
 @no_alloc
 native fun persistentLiveBytes(): Int;
 
+@debug
 @cpp_extern("SKIP_get_persistent_mapped_bytes")
 @no_alloc
 native fun persistentMappedBytes(): Int;
 
+@debug
 @cpp_extern("SKIP_get_persistent_punched_bytes")
 @no_alloc
 native fun persistentPunchedBytes(): Int;
 
+@debug
 @cpp_extern("SKIP_palloc_register_pinned_types")
 @no_alloc
 native fun pallocRegisterPinnedTypes(m: Mutex, c: Condition): void;
 
+@debug
 @cpp_extern("SKIP_palloc_compact_if_needed")
 @no_alloc
 native fun pallocCompactIfNeeded(threshold: Float): Int;
 
+@debug
 @cpp_extern("SKIP_palloc_compact_if_needed_sync")
 @no_alloc
 native fun pallocCompactIfNeededSync(threshold: Float, sync: UInt32): Int;
