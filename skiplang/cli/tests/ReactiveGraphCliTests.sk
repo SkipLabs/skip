@@ -154,10 +154,15 @@ fun testReactiveGraphCliMultiStageDagAndSelectiveRecompute(): void {
   }
 }
 
+@allow_tracked_call
+private untracked fun activeGraphDbPath(fallback: String): String {
+  Runtime.persistentHeapPath().default(fallback)
+}
+
 @test
 fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
   tmpDir = `/tmp/skip_rcli_cg_pers_${Time.time_ns()}`;
-  dbPath = Path.join(tmpDir, "state.db");
+  dbPath = activeGraphDbPath(Path.join(tmpDir, "state.db"));
   srcFile = Path.join(tmpDir, "data.txt");
   slotA = `slotA_${Time.time_ns()}`;
   slotB = `slotB_${Time.time_ns()}`;
@@ -277,7 +282,7 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
     FileSystem.writeTextFile(srcFile, "v1");
 
-    // 1. Reject ':' in --slot to prevent slotPrefix collisions.
+    // 1. Reject ':' in --slot with Cli.InvalidArgumentError to prevent slotPrefix collisions.
     badSlotArgs = Cli.parseArgsFrom(
       cmd,
       Array["--state-db", dbPath, "--slot", "a:b", "build"],
@@ -287,9 +292,55 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       sBad = Cli.ReactiveGraphCli::open(badSlotArgs);
       sBad.close()
     } catch {
-    | exn -> !slotRejected = exn.getMessage().contains("must not contain ':'")
+    | err @ Cli.InvalidArgumentError _ ->
+      !slotRejected = err.getMessage().contains("must not contain ':'")
+    | _ -> void
     };
-    T.expectTrue(slotRejected, "--slot containing ':' must be rejected");
+    T.expectTrue(
+      slotRejected,
+      "--slot containing ':' must throw Cli.InvalidArgumentError",
+    );
+
+    // 1b. Unslotted ReactiveGraphCli uses dedicated "rcli::" slotPrefix so it
+    //     does not collide with a raw SKStore.ContextGraph ("cg:") on the same db.
+    rawDir = SKStore.DirName::create("/raw_cg/data/");
+    rawH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      rawDir,
+    );
+    rawGraph = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(dbPath, None(), Some(32 * 1024 * 1024)),
+    };
+    rawGraph.addStageFun{
+      id => Cli.kCliInputsStage,
+      build => (g, _) ~> {
+        _ = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          rawDir,
+          Array[(SKStore.SID("k"), SKStore.StringFile("raw-cg"))],
+        )
+      },
+    };
+    _ = rawGraph.run{};
+    unslottedArgs = Cli.parseArgsFrom(
+      cmd,
+      Array["--state-db", dbPath, "--capacity", "32M", "build"],
+    );
+    sUnslotted = Cli.ReactiveGraphCli::open(unslottedArgs);
+    try {
+      _ = sUnslotted.run{args => unslottedArgs};
+      T.expectEq(
+        rawGraph.read(Cli.kCliInputsStage, ctx ->
+          rawH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "raw-cg",
+      )
+    } finally {
+      sUnslotted.close();
+      rawGraph.close()
+    };
 
     argsA = Cli.parseArgsFrom(
       cmd,
@@ -418,9 +469,9 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       ),
     );
 
-    // 4. Full run (all targets including `stage_b` and `stage_a_clone`) +
-    //    clearing `watchedPaths => Some(Array[])` removes entries from `/cli/fs/paths/`.
-    r2 = sA1.run{args => argsA, watchedPaths => Some(Array[])};
+    // 4. Full run (all targets including `stage_b` and `stage_a_clone`) keeps
+    //    existing watched paths when `watchedPaths` is omitted.
+    r2 = sA1.run{args => argsA};
     T.expectTrue(r2.stats["stage_b"].executed);
     T.expectEq(
       sA1.read("stage_b", ctx -> bOutH.unsafeGet(ctx, SKStore.SID("k")).value),
@@ -432,11 +483,6 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       ),
       "build|alpha|arg0|custom|v1",
       "r2 stage_a_clone output",
-    );
-    T.expectTrue(
-      sA1.read(Cli.kCliInputsStage, ctx ->
-        pathsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isNone()
-      ),
     );
 
     // 5. Reopen same `--state-db` + `--slot` (without calling sA1.close(), which
@@ -482,6 +528,31 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     T.expectEq(
       sA2.read("stage_b", ctx -> bOutH.unsafeGet(ctx, SKStore.SID("k")).value),
       "B:build|alpha|arg0|custom|v1",
+    );
+
+    // 7. Clearing `watchedPaths => Some(Array[])` removes entries from
+    //    `/cli/fs/paths/` and evicts unreferenced keys from `/cli/fs/` and `/cli/fs/raw/`.
+    _ = sA2.run{args => argsA, watchedPaths => Some(Array[])};
+    T.expectTrue(
+      sA2.read(Cli.kCliInputsStage, ctx ->
+        pathsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isNone()
+      ),
+    );
+    T.expectTrue(
+      sA2.read(Cli.kCliInputsStage, ctx ->
+        ctx
+          .unsafeMaybeGetLazyDir(Cli.kCliFsDir)
+          .map(ld -> ld.typed().keys().isEmpty())
+          .default(true)
+      ),
+    );
+    T.expectTrue(
+      sA2.read(Cli.kCliInputsStage, ctx ->
+        ctx
+          .unsafeMaybeGetLazyDir(Cli.kCliFsRawDir)
+          .map(ld -> ld.typed().keys().isEmpty())
+          .default(true)
+      ),
     )
   } finally {
     sA2Opt match {
@@ -489,6 +560,362 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     | None() -> sA1Opt.each(s -> s.close())
     };
     sBOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveGraphCliEnvAllowlistAndExtraInputsOrder(): void {
+  tmpDir = `/tmp/skip_rcli_cg_allow_${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+  srcFile = Path.join(tmpDir, "data.txt");
+  FileSystem.writeTextFile(srcFile, "v1");
+
+  cmd = Cli.Command("cg-allow").reactiveArgs();
+  envMount = SKStore.DirName::create("/mnt/env/");
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  outDir = SKStore.DirName::create("/stage/out/");
+  outH = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    outDir,
+  );
+
+  try {
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(
+      args,
+      Cli.ReactiveCliConfig{envAllowlist => Some(Array["ALLOWED"])},
+    );
+    try {
+      session.addStage{
+        id => "worker",
+        deps => Array[
+          Cli.ReactiveGraphCli::mountEnv(envMount),
+          Cli.ReactiveGraphCli::mountFs(fsMount),
+        ],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/stage/trig/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile(srcFile))],
+          );
+          envH = Cli.ReactiveGraphCli::bindEnv(g, ups, envMount);
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount);
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outDir,
+            (r, w, k, vs) ~> {
+              p = vs.next().fromSome().value;
+              allowed = envH.getOr(r, "ALLOWED", "<none>");
+              blocked = envH.getOr(r, "BLOCKED", "<none>");
+              body = fsH.read(r, p).default("<missing>");
+              w.set(k, SKStore.StringFile(`${allowed}|${blocked}|${body}`))
+            },
+          )
+        },
+      };
+
+      // 1. envAllowlist must filter envOverride keys.
+      _ = session.run{
+        args,
+        watchedPaths => Some(Array[srcFile]),
+        envOverride => Some(Map["ALLOWED" => "ok", "BLOCKED" => "leak"]),
+      };
+      T.expectEq(
+        session.read("worker", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "ok|<none>|v1",
+      );
+
+      // 2. extraInputs["cli_inputs"] runs before fsH.refresh so disk edits made
+      //    inside the callback are observed on the very same run.
+      _ = session.run{
+        args,
+        envOverride => Some(Map["ALLOWED" => "ok", "BLOCKED" => "leak"]),
+        extraInputs => Map[
+          Cli.kCliInputsStage => _tx ~> {
+            FileSystem.writeTextFile(srcFile, "v2")
+          },
+        ],
+      };
+      T.expectEq(
+        session.read("worker", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "ok|<none>|v2",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveGraphCliMountedFsReactiveCwd(): void {
+  tmpDir = `/tmp/skip_rcli_cg_cwd_${Time.time_ns()}`;
+  dirA = Path.join(tmpDir, "a");
+  dirB = Path.join(tmpDir, "b");
+  _ = System.subprocess(Array["mkdir", "-p", dirA, dirB]).fromSuccess();
+  fileA = Path.join(dirA, "rel.txt");
+  fileB = Path.join(dirB, "rel.txt");
+  FileSystem.writeTextFile(fileA, "from-a");
+  FileSystem.writeTextFile(fileB, "from-b");
+
+  cmd = Cli.Command("cg-cwd").reactiveArgs();
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  cwdMount = SKStore.DirName::create("/mnt/fs/cwd/");
+  outDir = SKStore.DirName::create("/stage/out/");
+  outH = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    outDir,
+  );
+  origCwd = Environ.current_dir();
+
+  try {
+    Environ.set_current_dir(dirA);
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(args);
+    try {
+      session.addStage{
+        id => "reader",
+        deps => Array[
+          Cli.ReactiveGraphCli::mountFs(fsMount),
+          Cli.ReactiveGraphCli::mountFsCwd(cwdMount),
+        ],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/stage/trig/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile("rel.txt"))],
+          );
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount, Some(cwdMount));
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outDir,
+            (r, w, k, vs) ~> {
+              relPath = vs.next().fromSome().value;
+              body = fsH.read(r, relPath).default("<missing>");
+              w.set(k, SKStore.StringFile(body))
+            },
+          )
+        },
+      };
+
+      // Run 1 in dirA: watches both fileA and fileB; relative "rel.txt" reads dirA/rel.txt.
+      r1 = session.run{args, watchedPaths => Some(Array[fileA, fileB])};
+      T.expectTrue(r1.stats["reader"].executed);
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "from-a",
+      );
+
+      // Run 2 in dirB (same watchedPaths, no file edits): reactive cwd change
+      // invalidates reader and resolves "rel.txt" to dirB/rel.txt!
+      Environ.set_current_dir(dirB);
+      r2 = session.run{args};
+      T.expectTrue(r2.stats["reader"].executed);
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "from-b",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
+    Environ.set_current_dir(origCwd);
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveGraphCliTouchCutoffAndUnwatchedEviction(): void {
+  tmpDir = `/tmp/skip_rcli_cg_touch_${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+  fileA = Path.join(tmpDir, "a.txt");
+  fileB = Path.join(tmpDir, "b.txt");
+  FileSystem.writeTextFile(fileA, "aaa");
+  FileSystem.writeTextFile(fileB, "bbb");
+
+  cmd = Cli.Command("cg-touch").reactiveArgs();
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  outA = SKStore.DirName::create("/out/a/");
+  feedA = SKStore.DirName::create("/feed/a/");
+  mntA = SKStore.DirName::create("/mnt/a/");
+  outADown = SKStore.DirName::create("/out/a_down/");
+  outB = SKStore.DirName::create("/out/b/");
+  outAH = SKStore.EHandle(SKStore.SID::keyType, SKStore.StringFile::type, outA);
+  outBH = SKStore.EHandle(SKStore.SID::keyType, SKStore.StringFile::type, outB);
+
+  try {
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(args);
+    try {
+      session.addStage{
+        id => "stage_a",
+        deps => Array[Cli.ReactiveGraphCli::mountFs(fsMount)],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/trig/a/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile(fileA))],
+          );
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount);
+          out = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outA,
+            (r, w, k, vs) ~> {
+              p = vs.next().fromSome().value;
+              w.set(k, SKStore.StringFile(fsH.read(r, p).default("<missing>")))
+            },
+          );
+          _ = g.feed(out, Some(feedA))
+        },
+      };
+      session.addStage{
+        id => "stage_a_down",
+        deps => Array[
+          SKStore.StageFeedMount{
+            upstreamStage => "stage_a",
+            sourceFeed => feedA,
+            mountName => mntA,
+          },
+        ],
+        build => (g, ups) ~> {
+          mA = g.mountFeed(
+            mntA,
+            ups["stage_a"],
+            SKStore.FeedHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              feedA,
+            ),
+          );
+          _ = g.map(
+            mA,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outADown,
+            (_r, w, k, vs) ~> {
+              w.set(k, SKStore.StringFile(`D:${vs.next().fromSome().value}`))
+            },
+          )
+        },
+      };
+      session.addStage{
+        id => "stage_b",
+        deps => Array[Cli.ReactiveGraphCli::mountFs(fsMount)],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/trig/b/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile(fileB))],
+          );
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount);
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outB,
+            (r, w, k, vs) ~> {
+              p = vs.next().fromSome().value;
+              w.set(k, SKStore.StringFile(fsH.read(r, p).default("<missing>")))
+            },
+          )
+        },
+      };
+
+      r1 = session.run{args, watchedPaths => Some(Array[fileA, fileB])};
+      T.expectTrue(r1.stats["stage_a"].executed);
+      T.expectTrue(r1.stats["stage_a_down"].executed);
+      T.expectTrue(r1.stats["stage_b"].executed);
+      T.expectEq(
+        session.read("stage_a", ctx ->
+          outAH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "aaa",
+      );
+      T.expectEq(
+        session.read("stage_b", ctx ->
+          outBH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "bbb",
+      );
+
+      // 1. Touch fileA alone (mtime changes, content unchanged): neither stage
+      //    re-executes because updateLazyPureEntry on /cli/fs/raw/ cuts off.
+      T.expectTrue(
+        System.subprocess(Array["touch", "-t", "203001010000.01", "--", fileA])
+          .fromSuccess()
+          .success(),
+      );
+      rTouchOnly = session.run{args};
+      T.expectFalse(
+        rTouchOnly.stats["stage_a"].executed,
+        "mtime-only touch on fileA alone must skip stage_a",
+      );
+      T.expectFalse(rTouchOnly.stats["stage_a_down"].executed);
+
+      // 2. Touch fileA again AND edit sibling fileB (bumping /cli/fs/ dataRev):
+      //    stage_b recomputes while stage_a's mapper MUST NOT invalidate
+      //    (stage_a_down stays skipped!) because /cli/fs/ strips volatile mtime.
+      T.expectTrue(
+        System.subprocess(Array["touch", "-t", "203101010000.01", "--", fileA])
+          .fromSuccess()
+          .success(),
+      );
+      FileSystem.writeTextFile(fileB, "bbb2");
+      r2 = session.run{args};
+      T.expectFalse(
+        r2.stats["stage_a_down"].executed,
+        "mtime-only touch on fileA must not invalidate stage_a's output even when sibling fileB bumps /cli/fs/ dataRev",
+      );
+      T.expectTrue(r2.stats["stage_b"].executed);
+      T.expectEq(
+        session.read("stage_b", ctx ->
+          outBH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "bbb2",
+      );
+
+      // Dropping fileB from watchedPaths immediately evicts it from both
+      // /cli/fs/ and /cli/fs/raw/ while retaining fileA.
+      _ = session.run{args, watchedPaths => Some(Array[fileA])};
+      normA = SKStore.SID(Cli.FsHandle::normalizePath(fileA));
+      normB = SKStore.SID(Cli.FsHandle::normalizePath(fileB));
+      T.expectTrue(
+        session.read(Cli.kCliInputsStage, ctx -> {
+          pubKeys = ctx.unsafeGetLazyDir(Cli.kCliFsDir).typed().keys();
+          rawKeys = ctx.unsafeGetLazyDir(Cli.kCliFsRawDir).typed().keys();
+          pubKeys.contains(normA) &&
+            !pubKeys.contains(normB) &&
+            rawKeys.contains(normA) &&
+            !rawKeys.contains(normB)
+        }),
+        "unwatched fileB must be evicted from both /cli/fs/ and /cli/fs/raw/",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
 }
