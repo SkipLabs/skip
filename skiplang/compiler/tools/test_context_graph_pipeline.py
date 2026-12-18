@@ -81,7 +81,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def run_skc(self, args, expect_ok=True, extra_env=None):
+    def run_skc(self, args, expect_ok=True, extra_env=None, cwd=None):
         env = dict(os.environ)
         env.pop("SKC_FORCE_REBASE", None)
         env.pop("SKC_REBASE_AFTER", None)
@@ -93,6 +93,7 @@ class ContextGraphPipelineTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
+            cwd=cwd,
             timeout=300,
         )
         if expect_ok:
@@ -453,9 +454,7 @@ symbol = "res_msg_bin"
         ]
 
         self.run_skc(args)
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "good"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "good")
 
         # Syntax error rolls back cleanly with readable diagnostic.
         self.write("err_app.sk", "fun main(): void { print_string(\n")
@@ -497,19 +496,11 @@ symbol = "res_msg_bin"
 
         # -O0 -> -O2 -> -O0 on shared --state-db exercises persisted Inline.byId
         # toggling between disabled and enabled across process reopens.
-        self.run_skc(
-            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
-        )
-        self.assertEqual(
-            subprocess.check_output([out_o0], text=True).strip(), "31"
-        )
+        self.run_skc(["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)])
+        self.assertEqual(subprocess.check_output([out_o0], text=True).strip(), "31")
 
-        self.run_skc(
-            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
-        )
-        self.assertEqual(
-            subprocess.check_output([out_o2], text=True).strip(), "31"
-        )
+        self.run_skc(["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)])
+        self.assertEqual(subprocess.check_output([out_o2], text=True).strip(), "31")
 
         self.write(
             "opt_toggle.sk",
@@ -518,18 +509,10 @@ symbol = "res_msg_bin"
         )
         st = src.stat()
         os.utime(src, (st.st_atime, st.st_mtime + 2))
-        self.run_skc(
-            ["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)]
-        )
-        self.assertEqual(
-            subprocess.check_output([out_o0], text=True).strip(), "42"
-        )
-        self.run_skc(
-            ["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)]
-        )
-        self.assertEqual(
-            subprocess.check_output([out_o2], text=True).strip(), "42"
-        )
+        self.run_skc(["--state-db", str(self.db), "-O0", "-o", str(out_o0), str(src)])
+        self.assertEqual(subprocess.check_output([out_o0], text=True).strip(), "42")
+        self.run_skc(["--state-db", str(self.db), "-O2", "-o", str(out_o2), str(src)])
+        self.assertEqual(subprocess.check_output([out_o2], text=True).strip(), "42")
 
         # --one-shot --check --state-db must be rejected.
         bad = self.run_skc(
@@ -598,9 +581,7 @@ symbol = "res_msg_bin"
             ["--state-db", str(nested_db), "-O0", "-o", str(out_bin), str(src)]
         )
         self.assertTrue(nested_db.exists())
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "hello"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "hello")
 
         # Overwrite the same -o path externally (e.g. another profile or stale
         # artifact); rebuilding with -O0 must detect output drift and relink.
@@ -610,9 +591,7 @@ symbol = "res_msg_bin"
         )
         st_relink = parse_cg_trace(res.stderr)
         self.assertTrue(find_stage(st_relink, "link/")["executed"])
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "hello"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "hello")
 
     def test_multi_target_host_and_wasm32_clone_policy_and_rebase(self):
         prelude_dir = Path(__file__).resolve().parents[2] / "prelude"
@@ -876,9 +855,7 @@ inline-skip-helpers = ["llvm_app.sk"]
         st1 = parse_cg_trace(r1.stderr)
         self.assertTrue(find_stage(st1, "declbuild/llvm/")["executed"])
         self.assertTrue(find_stage(st1, "link/")["executed"])
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "7,16"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "7,16")
 
         # Warm no-op cut-off.
         r2 = self.run_skc(args)
@@ -899,9 +876,7 @@ inline-skip-helpers = ["llvm_app.sk"]
         self.assertFalse(find_stage(st3, "frontend/")["executed"])
         self.assertFalse(find_stage(st3, "backend/")["executed"])
         self.assertTrue(find_stage(st3, "link/")["executed"])
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "42,16"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "42,16")
 
         # Editing deferred [[llvm]] source triggers link rerun without frontend/backend.
         self.write(
@@ -918,9 +893,7 @@ inline-skip-helpers = ["llvm_app.sk"]
         self.assertFalse(find_stage(st4, "frontend/")["executed"])
         self.assertFalse(find_stage(st4, "backend/")["executed"])
         self.assertTrue(find_stage(st4, "link/")["executed"])
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "42,25"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "42,25")
 
     def test_state_db_pre_lto_and_emit_bitcode(self):
         c1 = self.write(
@@ -931,8 +904,7 @@ inline-skip-helpers = ["llvm_app.sk"]
         )
         c2 = self.write(
             "prelto/b.c",
-            "#include <stdint.h>\n"
-            "int64_t prelto_b(int64_t x) { return x * 4; }\n",
+            "#include <stdint.h>\n" "int64_t prelto_b(int64_t x) { return x * 4; }\n",
         )
         src = self.write(
             "prelto/Main.sk",
@@ -984,9 +956,7 @@ flags = ["-O2"]
                 str(out_bin),
             ]
         )
-        self.assertEqual(
-            subprocess.check_output([out_bin], text=True).strip(), "30"
-        )
+        self.assertEqual(subprocess.check_output([out_bin], text=True).strip(), "30")
         cc_entries = json.loads(cc_path.read_text())
         self.assertEqual(len(cc_entries), 2)
         emitted_bcs = list((self.root / "target").rglob("rt_merged.bc"))
@@ -1284,9 +1254,7 @@ skip-sources = {json.dumps([str(shared), str(wasm_only), str(app)])}
         # 3. No-op wasm32 rerun hits O(1) cut-off!
         r3 = self.run_skc(wasm_args)
         st3 = parse_cg_trace(r3.stderr)
-        self.assertFalse(
-            find_stage(st3, "frontend/wasm32-unknown-unknown")["executed"]
-        )
+        self.assertFalse(find_stage(st3, "frontend/wasm32-unknown-unknown")["executed"])
         self.assertFalse(find_stage(st3, "backend/")["executed"])
         self.assertFalse(find_stage(st3, "link/")["executed"])
 
@@ -1404,16 +1372,12 @@ source = {json.dumps(str(c_src))}
         # No-op Build 2 hits the stat cache cleanly (declbuild/c skips).
         r_noop = self.run_skc(args)
         self.assertFalse(
-            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")[
-                "executed"
-            ]
+            find_stage(parse_cg_trace(r_noop.stderr), "declbuild/c/")["executed"]
         )
 
         # Same-size edit with exact original mtime restored: ctime advances so
         # syncFile must NOT falsely hit the stat cache.
-        c_src.write_text(
-            "#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n"
-        )
+        c_src.write_text("#include <stdint.h>\nint64_t sync_val(void) { return 42; }\n")
         os.utime(c_src, (old_mtime, old_mtime))
         self.run_skc(args)
         self.assertEqual(
@@ -1436,14 +1400,10 @@ source = {json.dumps(str(c_src))}
             c_src.write_text(
                 f"#include <stdint.h>\nint64_t arc_val(void) {{ return {val}; }}\n"
             )
-            subprocess.run(
-                ["clang", "-c", str(c_src), "-o", str(obj)], check=True
-            )
+            subprocess.run(["clang", "-c", str(c_src), "-o", str(obj)], check=True)
             if archive.exists():
                 archive.unlink()
-            subprocess.run(
-                ["llvm-ar", "rcs", str(archive), str(obj)], check=True
-            )
+            subprocess.run(["llvm-ar", "rcs", str(archive), str(obj)], check=True)
             os.utime(archive, (fixed_mtime, fixed_mtime))
 
         build_archive(11)
@@ -1521,6 +1481,63 @@ preambles = [{json.dumps(str(pre))}]
                 [str(out_bin)], capture_output=True, text=True, check=True
             ).stdout.strip(),
             "77",
+        )
+
+    def test_state_db_plan_deduplicates_relative_and_env_preambles(self):
+        pre = self.write(
+            "shared_pre.ll",
+            "define i64 @rel_pre_magic() {\n  ret i64 88\n}\n",
+        )
+        lib = self.write(
+            "lib.sk",
+            '@cpp_extern("rel_pre_magic")\n@no_alloc\n'
+            "native fun relPreMagic(): Int;\n"
+            "module Lib;\nfun val(): Int { relPreMagic() }\nmodule end;\n",
+        )
+        app = self.write(
+            "main.sk",
+            "fun main(): void { print_string(`${Lib.val()}`) }\n",
+        )
+        plan = self.write(
+            "plan_rel_pre.toml",
+            f"""[[module]]
+name = "lib"
+base-dir = "."
+skip-sources = ["lib.sk"]
+preambles = ["shared_pre.ll"]
+
+[[module]]
+name = "app"
+base-dir = {json.dumps(str(self.root))}
+deps = ["lib"]
+skip-sources = [{json.dumps(str(app))}]
+preambles = [{json.dumps(str(pre))}]
+""",
+        )
+        out_bin = self.root / "target" / "rel_pre_app"
+        existing_pre = os.environ.get("SKC_PREAMBLE", "")
+        env_pre = (
+            f"{existing_pre}{os.pathsep}./shared_pre.ll"
+            if existing_pre
+            else "./shared_pre.ll"
+        )
+        self.run_skc(
+            [
+                "--state-db",
+                str(self.db),
+                "--plan",
+                "plan_rel_pre.toml",
+                "-o",
+                str(out_bin),
+            ],
+            extra_env={"SKC_PREAMBLE": env_pre},
+            cwd=str(self.root),
+        )
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "88",
         )
 
 

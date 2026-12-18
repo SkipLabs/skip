@@ -431,7 +431,10 @@ private fun ensureLinkGraph(
           llvmObjs,
         );
         ec = conf with {
-          preambles => conf.preambles.concat(br.preambles),
+          preambles => Preamble.mergePreamblePaths(
+            conf.preambles,
+            br.preambles,
+          ),
           static_libraries => conf.static_libraries.concat(br.objectFiles),
           link_args => conf.link_args.concat(br.linkArgs),
         };
@@ -1051,7 +1054,9 @@ private fun runWithDurability(
           BuildRunner.ExternOutputFile::type,
         );
         preambles = BuildRunner.collectSkipInputs(dc.plan, extOuts).i1;
-        config with {preambles => config.preambles.concat(preambles)}
+        config with {
+          preambles => Preamble.mergePreamblePaths(config.preambles, preambles),
+        }
       };
       outputs = if (
         ctx.unsafeMaybeGetEagerDir(ReactivePipeline.kConfigDirName).isSome()

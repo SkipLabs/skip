@@ -344,7 +344,10 @@ class Config{
     // TODO: Support `--preamble`.
     preambles = Environ.varOpt("SKC_PREAMBLE") match {
     | Some(skcPreamble) if (!skcPreamble.trim().isEmpty()) ->
-      skcPreamble.split(Path.listSeparator).toArray()
+      Preamble.mergePreamblePaths(
+        skcPreamble.split(Path.listSeparator).toArray(),
+        Array[],
+      )
     | _ -> Array[]
     };
     canonize_paths = results.getBool("canonize-paths");

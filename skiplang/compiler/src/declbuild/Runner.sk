@@ -4946,7 +4946,7 @@ fun runPlan(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
       _ = syncFile(context, h, normPre, false, now);
@@ -6026,7 +6026,7 @@ fun collectSkipInputs(
   for (m in plan.modules) {
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       }
     };
@@ -6105,7 +6105,7 @@ fun assembleFromStages(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
       };
       preHash = if (FileSystem.exists(normPre)) {

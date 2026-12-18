@@ -2332,7 +2332,9 @@ fun assembleUnit(
 // datalayout/triple headers hoisted before definitions.
 fun preamble(config: Config.Config): String {
   texts = mutable Vector<String>[];
-  for (p in config.preambles) texts.push(FileSystem.readTextFile(p));
+  for (p in Preamble.mergePreamblePaths(config.preambles, Array[])) {
+    texts.push(FileSystem.readTextFile(p))
+  };
   for (dep in config.dependencies.values()) {
     for (p in dep.i1.preambles) texts.push(p)
   };

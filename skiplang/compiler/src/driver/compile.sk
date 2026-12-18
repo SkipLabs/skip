@@ -118,7 +118,9 @@ fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
       }
     );
     conf.link_args.each(sklib.add_link_arg);
-    conf.preambles.each(sklib.add_preamble);
+    Preamble.mergePreamblePaths(conf.preambles, Array[]).each(
+      sklib.add_preamble,
+    );
     conf.input_files.each(sklib.add_source);
 
     ar_file = IO.File::open(
