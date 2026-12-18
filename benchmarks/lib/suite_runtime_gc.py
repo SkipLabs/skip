@@ -114,31 +114,37 @@ _make_gc_bench(
 _make_gc_bench(
     "major-parallel-dag",
     "10 parallel Major GCs (4 threads) on 800K-node DAG (>32 MiB)",
-    [2066, 2081, 2092, 2093],
+    [2066, 2081, 2092, 2093, 2106],
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
     "major-parallel-8t",
     "30 parallel Major GCs (8 threads) exercising thread pool & parallel clear",
-    [2092, 2093],
+    [2092, 2093, 2106],
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
     "major-parallel-pool-4t",
     "60 parallel Major GCs (4 threads) on ~550-block leaf-heavy forest",
-    [2093],
+    [2093, 2106],
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
     "major-parallel-pool-8t",
     "60 parallel Major GCs (8 threads) on ~550-block leaf-heavy forest",
-    [2093],
+    [2093, 2106],
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
     "major-parallel-pool-12t",
     "60 parallel Major GCs (12 threads) on ~550-block leaf-heavy forest",
-    [2093],
+    [2093, 2106],
+    ["time_ms", "ms_per_gc", "live_mb"],
+)
+_make_gc_bench(
+    "major-parallel-skewed-8t",
+    "30 parallel Major GCs (8 threads) on skewed 64-root graph (chunked work-stealing)",
+    [2106],
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
@@ -199,7 +205,7 @@ _make_gc_bench(
 _make_gc_bench(
     "block-pool-worker-batches",
     "40x 4-worker parallel_map batches (~2 MiB/worker) exercising warm 64 KiB block pool",
-    [2093],
+    [2093, 2106],
     ["time_ms", "ms_per_batch", "peak_rss_mb"],
     extra_paths=["skiplang/prelude/runtime/parallel_map.cpp"],
 )

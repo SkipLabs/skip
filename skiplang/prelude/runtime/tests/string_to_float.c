@@ -4,7 +4,7 @@
 // such as __multi3 that the Wasm runtime cannot resolve.
 #include "../ryu/s2d.c"
 
-static char input[64];
+static char input[4096];
 static double output;
 
 char* input_buffer(void) {

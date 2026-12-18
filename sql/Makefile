@@ -74,14 +74,18 @@ $(SKDB_CONF):
 
 .PHONY: build-server
 build-server: $(SKDB_CONF)
-	@command -v java >/dev/null 2>&1 || { \
-		echo "error: java (JDK 21+) is required on PATH to build/run the SKDB dev server" >&2; \
-		exit 1; \
-	}
-	@gradle_cmd=$$(command -v gradle || echo "./gradlew"); \
-	cd server && \
-		("$$gradle_cmd" $(GRADLE_FLAGS) :dev:jar > $(SKDB_DATABASES)/build_server.log 2>&1 || \
-		{ cat $(SKDB_DATABASES)/build_server.log >&2; exit 1; })
+	@if [ -n "$$SKIP_NATIVE_BUILDS_IF_PRESENT" ] && [ -f server/dev/build/libs/dev.jar ]; then \
+		echo "server/dev/build/libs/dev.jar present; skipping gradle build (SKIP_NATIVE_BUILDS_IF_PRESENT)"; \
+	else \
+		command -v java >/dev/null 2>&1 || { \
+			echo "error: java (JDK 21+) is required on PATH to build/run the SKDB dev server" >&2; \
+			exit 1; \
+		}; \
+		gradle_cmd=$$(command -v gradle || echo "./gradlew"); \
+		cd server && \
+			("$$gradle_cmd" $(GRADLE_FLAGS) :dev:jar > $(SKDB_DATABASES)/build_server.log 2>&1 || \
+			{ cat $(SKDB_DATABASES)/build_server.log >&2; exit 1; }); \
+	fi
 	cp server/dev/build/libs/dev.jar $(SERVER_JAR)
 
 .PHONY: run-test

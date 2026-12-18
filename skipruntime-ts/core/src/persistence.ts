@@ -22,6 +22,12 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
  * @returns Canonical JSON string representation.
  */
 export function canonicalJsonStringify(value: Json | null): string {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+  }
+  if ((value as unknown) === undefined) {
+    return "null";
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
@@ -143,8 +149,8 @@ export interface ForkWriteOps {
    * of the raw caller-supplied entries.
    */
   apply(): Promise<Record<string, Entry<Json, Json>[]> | undefined>;
-  /** Synchronously commit the Skip fork into the main context. */
-  merge(): void;
+  /** Commit the Skip fork into the main context (may replay async mappers during merge). */
+  merge(): void | Promise<void>;
   /** Abort the Skip fork on pre-commit failure. */
   abort(): void;
 }
@@ -162,7 +168,7 @@ interface PendingCommit {
   txId: string;
   pivotStatus: "committed" | "indeterminate";
   remainingStores: Set<TwoPhaseStore<Json, Json>>;
-  merge: () => void;
+  merge: () => void | Promise<void>;
   abort: () => void;
   merged: boolean;
 }
@@ -455,7 +461,10 @@ export class PersistenceCoordinator {
       const effectiveCollections =
         (await this.#applyInFork(forkOps)) ?? collections;
 
-      const localWrites: Record<string, Entry<Json, Json>[]> = {};
+      const localWrites = Object.create(null) as Record<
+        string,
+        Entry<Json, Json>[]
+      >;
       let hasLocalWrites = false;
       const twoPhaseWrites: {
         store: TwoPhaseStore<Json, Json>;
@@ -485,7 +494,7 @@ export class PersistenceCoordinator {
         twoPhaseWrites.length === 0 &&
         !hasLocalWrites
       ) {
-        forkOps.merge();
+        await forkOps.merge();
         return;
       }
 
@@ -498,7 +507,7 @@ export class PersistenceCoordinator {
           safeAbort(() => forkOps.abort());
           throw ex;
         }
-        forkOps.merge();
+        await forkOps.merge();
         return;
       }
 
@@ -535,7 +544,7 @@ export class PersistenceCoordinator {
             );
           }
         }
-        forkOps.merge();
+        await forkOps.merge();
         await safeMarkDone(pivot, txId);
         return;
       }
@@ -596,13 +605,12 @@ export class PersistenceCoordinator {
           await store.commit(pending.txId);
           pending.remainingStores.delete(store);
         }
-        await runLocked(() => {
+        await runLocked(async () => {
           if (!pending.merged) {
-            pending.merge();
+            await pending.merge();
             pending.merged = true;
           }
           this.#pendingCommits.shift();
-          return Promise.resolve();
         });
         if (this.#pivot) {
           await safeMarkDone(this.#pivot, pending.txId);
@@ -626,7 +634,15 @@ export class PersistenceCoordinator {
         // Ignore reconciliation error during shutdown.
       }
     }
-    await this.#writeMutex.runExclusive(() => Promise.resolve());
+    await this.#writeMutex.runExclusive(() => {
+      for (const pending of this.#pendingCommits) {
+        if (!pending.merged) {
+          safeAbort(() => pending.abort());
+        }
+      }
+      this.#pendingCommits.length = 0;
+      return Promise.resolve();
+    });
   }
 
   async #applyInFork(
@@ -717,7 +733,7 @@ export class PersistenceCoordinator {
     }
 
     if (remainingStores.size === 0) {
-      forkOps.merge();
+      await forkOps.merge();
       if (this.#pivot) {
         await safeMarkDone(this.#pivot, txId);
       }

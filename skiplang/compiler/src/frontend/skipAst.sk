@@ -207,23 +207,27 @@ base class Callable_def{
    * values because skc lowers optional arguments by prepending a hidden
    * `optional.supplied` parameter to the ABI. */
   fun checkNativeDecl(): void {
-    if (this.native_.isSome() && !this.isLoweredNatively()) {
+    hasBind = this.annotations.contains("@bind");
+    if (this.native_.isSome() && !this.isLoweredNatively() && !hasBind) {
       SkipError.error(
         this.name.i0,
-        `Native ${this.what()} must be declared with @cpp_extern, @cpp_runtime, @wasm_import, or @intrinsic`,
+        `Native ${this.what()} must be declared with @cpp_extern, @cpp_runtime, @wasm_import, @bind, or @intrinsic`,
       )
     };
     hasCppExtern =
       this.annotations.contains("@cpp_extern") ||
       this.annotations.contains("@cpp_runtime");
     hasWasmImport = this.annotations.contains("@wasm_import");
-    if (hasCppExtern || hasWasmImport) {
+    hasNativeBind = this.native_.isSome() && hasBind;
+    if (hasCppExtern || hasWasmImport || hasNativeBind) {
       annLabel = if (hasCppExtern && hasWasmImport) {
         "@cpp_extern/@cpp_runtime/@wasm_import"
       } else if (hasCppExtern) {
         "@cpp_extern/@cpp_runtime"
-      } else {
+      } else if (hasWasmImport) {
         "@wasm_import"
+      } else {
+        "@bind"
       };
       this.params.each(param -> {
         if (param.value.isSome()) {
@@ -261,7 +265,8 @@ base class Callable_def{
     } else if (
       annotations.contains("@cpp_extern") ||
       annotations.contains("@cpp_runtime") ||
-      annotations.contains("@wasm_import")
+      annotations.contains("@wasm_import") ||
+      (this.native_.isSome() && annotations.contains("@bind"))
     ) {
       if (noAlloc && mayAlloc) {
         SkipError.error(
@@ -494,6 +499,7 @@ base class Expr_ {
   | Await(Expr)
   | Return(Expr)
   | Yield(Expr)
+  | YieldStar(Expr)
   | YieldBreak()
   | Async(Expr)
   | Throw(Expr)
@@ -609,6 +615,7 @@ base class Pattern_ {
   | Pat_literal(LiteralValue)
   | Pat_as(Pattern, Name)
   | Pat_or(Array<Pattern>)
+  | Pat_module(Name, Pattern)
 }
 
 base class TypeIdentifier {

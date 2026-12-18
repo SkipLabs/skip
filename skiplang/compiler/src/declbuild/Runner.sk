@@ -56,6 +56,9 @@ class FileStatFile(
   size: Int,
   recordedMtime: Int,
   contentHash: String,
+  recordedCtime: Int = kRacyMtime,
+  dev: Int = 0,
+  ino: Int = 0,
 ) extends SKStore.File
 
 class FileBlobFile(
@@ -136,6 +139,7 @@ class CompiledObjFile(
   compileCommand: BuildManifest.CompileCommand,
   refreshRev: Int,
   skipped: Bool = false,
+  extraCompileCommands: Array<BuildManifest.CompileCommand> = Array[],
 ) extends SKStore.File
 
 base class ResourceKind uses Equality {
@@ -239,6 +243,12 @@ class ModuleSkipInputs(
   envVars: Map<String, String>,
 ) uses Equality
 
+class ModuleBuildOutputs(
+  preambles: Array<String>,
+  objectFiles: Array<String>,
+  linkArgs: Array<String>,
+) uses Equality
+
 class BuildResult(
   skipModules: Array<ModuleSkipInputs>,
   preambles: Array<String>,
@@ -257,6 +267,7 @@ class BuildResult(
   skippedLlvmUnits: Int = 0,
   deferredLlvmUnits: Array<BuildPlan.LlvmTranslationUnit> = Array[],
   options: ?BuildOptions = None(),
+  moduleOutputs: Map<String, ModuleBuildOutputs> = Map[],
 )
 
 private class ExternWaveHandles(
@@ -1663,6 +1674,10 @@ private fun extractPreLtoPlatformFlags(flags: Array<String>): Array<String> {
       fl.startsWith("-mtune=") ||
       fl == "-m32" ||
       fl == "-m64" ||
+      fl == "-fPIC" ||
+      fl == "-fpic" ||
+      fl == "-fPIE" ||
+      fl == "-fpie" ||
       fl.startsWith("-mabi=") ||
       fl.startsWith("-mfloat-abi=") ||
       fl.startsWith("-mfpu=")
@@ -1999,6 +2014,8 @@ private fun resolveRuntimeBcPath(
   } else {
     "libskip_runtime64.bc"
   };
+  objDirBc = Path.normalize(Path.join(options.objDir, bcName));
+  if (FileSystem.exists(objDirBc)) return objDirBc;
   for (dir in options.runtimeSearchDirs) {
     norm = Path.normalize(Path.join(dir, bcName));
     if (FileSystem.exists(norm)) return norm
@@ -3384,7 +3401,22 @@ fun runDeferredLlvmUnits(
   // Populate `/declbuild/config/` when running in a fresh ephemeral Context
   // (e.g. from `ReactivePipeline.emitAndLink` during deferred helper inlining).
   if (h.config.unsafeMaybeGet(context, SKStore.IID(0)).isNone()) {
-    cc = "clang";
+    cc = Environ.varOpt("CLANG") match {
+    | Some(c) if (!c.isEmpty()) -> c
+    | _ ->
+      Environ.varOpt("CC") match {
+      | Some(
+        c,
+      ) if (
+        !c.isEmpty() &&
+        (Path.basename(c) == "clang" ||
+          Path.basename(c).startsWith("clang-")) &&
+        !Path.basename(c).contains("++")
+      ) ->
+        c
+      | _ -> "clang"
+      }
+    };
     ccVer = detectCompilerVersion(cc);
     tcHash = BuildManifest.hashTaggedList(
       "toolchain",
@@ -3585,6 +3617,7 @@ private fun syncFile(
       return false
     };
     recMtime = recordedMtime(st.mtime, now);
+    recCtime = recordedMtime(st.ctime, now);
     prevStat = h.fileStats.unsafeMaybeGet(context, key);
     prevBlob = h.files.unsafeMaybeGet(context, key);
     // Never downgrade an already-cached `Some(text)` to `None()` when another
@@ -3600,6 +3633,10 @@ private fun syncFile(
       ps.size == st.size &&
       ps.recordedMtime == recMtime &&
       recMtime != kRacyMtime &&
+      ps.recordedCtime == recCtime &&
+      recCtime != kRacyMtime &&
+      ps.dev == st.dev &&
+      ps.ino == st.ino &&
       hasTextSatisfied(pb)
     ) ->
       true
@@ -3617,11 +3654,6 @@ private fun syncFile(
     } else {
       (None(), false)
     };
-    h.fileStats.writeArray(
-      context,
-      key,
-      Array[FileStatFile(st.size, recMtime, digest)],
-    );
     prevBlob match {
     | Some(
       pb,
@@ -3630,8 +3662,26 @@ private fun syncFile(
       pb.textUnreadable == textUnreadable &&
       hasTextSatisfied(pb)
     ) ->
+      // Avoid mutating `h.fileStats` on a no-op racy-stat verification pass so
+      // `ContextGraph` stages keep their O(1) `executed = false` cut-off.
+      if (prevStat.isNone()) {
+        h.fileStats.writeArray(
+          context,
+          key,
+          Array[
+            FileStatFile(st.size, recMtime, digest, recCtime, st.dev, st.ino),
+          ],
+        )
+      };
       false
     | _ ->
+      h.fileStats.writeArray(
+        context,
+        key,
+        Array[
+          FileStatFile(st.size, recMtime, digest, recCtime, st.dev, st.ino),
+        ],
+      );
       h.files.writeArray(
         context,
         key,
@@ -3754,6 +3804,303 @@ private fun updateDeclBuild(
   eligible: SKStore.DirName ~> Bool,
 ): void {
   _ = context.updateUntilBoundary(_ ~> false, _ ~> false, eligible)
+}
+
+// Phase B.4: Pre-LTO merge for C units with `pre-lto = true` (release native).
+// Produces a single optimized native `.o` (plus optional `emit-bitcode` `.bc`)
+// per `(module, unit)` group before Phase B.5 so `[[llvm]]` units with
+// `inline-runtime-bc = true` see it. Shared between `runPlan` and `runCStage`.
+private fun runPreLtoMerge(
+  context: mutable SKStore.Context,
+  h: Handles,
+  plan: BuildPlan.Plan,
+  options: BuildOptions,
+  absObjDir: String,
+  sealStore: mutable SealStore,
+): (
+  mutable UnorderedSet<String>,
+  mutable Map<String, mutable Vector<CompiledObjFile>>,
+) {
+  preLtoUnitKeys = mutable UnorderedSet<String>[];
+  preLtoMergedByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
+  preLtoGroups = mutable Map<
+    String,
+    (
+      String,
+      String,
+      String,
+      ?String,
+      Array<String>,
+      mutable Vector<CompiledObjFile>,
+    ),
+  >[];
+  for (u in plan.cUnits) {
+    if (
+      !shouldUsePreLto(
+        u.preLto,
+        options.optLevel,
+        options.targetTriple,
+        u.compiler,
+      )
+    ) {
+      continue
+    };
+    gKey = `${u.moduleName}\0${u.unitName}`;
+    cKey = SKStore.SID(
+      `${u.moduleName}:${u.unitName}:${Path.normalize(u.source)}`,
+    );
+    _ = preLtoUnitKeys.maybeInsert(cKey.value);
+    obj = h.cObjects.unsafeMaybeGet(context, cKey) match {
+    | Some(o) -> o
+    | None() ->
+      throw Error(
+        `Pre-LTO C unit '${u.unitName}' (${
+          u.moduleName
+        }) produced no bitcode object for '${u.source}'`,
+      )
+    };
+    effFlags = if (options.pic) u.flags else u.flags.concat(u.nonPicFlags);
+    platFlags = extractPreLtoPlatformFlags(effFlags);
+    grp = preLtoGroups.getOrAdd(gKey, () ->
+      (
+        u.moduleName,
+        u.unitName,
+        u.compiler,
+        u.emitBitcode,
+        platFlags,
+        mutable Vector[],
+      )
+    );
+    if (grp.i2 != u.compiler) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent compilers: '${grp.i2}' vs '${u.compiler}'`,
+      )
+    };
+    if (grp.i3 != u.emitBitcode) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent emit-bitcode settings`,
+      )
+    };
+    if (grp.i4 != platFlags) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${
+          u.moduleName
+        }) has inconsistent platform flags`,
+      )
+    };
+    grp.i5.push(obj)
+  };
+
+  activeEmittedBc = mutable UnorderedSet<String>[];
+  for (_ => grp in preLtoGroups) {
+    (modName, unitName, compiler, emitBcOpt, platFlags, bcObjs) = grp;
+    if (bcObjs.isEmpty()) continue;
+    sortedObjs = bcObjs.toArray().sortedBy(x ~> x.srcPath);
+    cObjDir = Path.join(absObjDir, "c");
+    BuildManifest.ensureDir(cObjDir);
+    ltoBase = `${BuildResources.symbolName(
+      `${modName}_${unitName}`,
+    )}_${BuildManifest.shortHash(`${modName}\0${unitName}`)}_lto`;
+    linkedBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.linked.bc`));
+    optBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.opt.bc`));
+    ltoObj = Path.normalize(Path.join(cObjDir, `${ltoBase}.o`));
+    optFlag = `-O${options.optLevel}`;
+    destBcOpt = emitBcOpt.map(bcName ->
+      Path.normalize(Path.join(absObjDir, bcName))
+    );
+    destBcOpt.each(p ->
+      if (!activeEmittedBc.maybeInsert(p)) {
+        throw Error(
+          `Duplicate pre-LTO emit-bitcode output path '${p}' for '${unitName}' (${modName})`,
+        )
+      }
+    );
+
+    llvmLink = resolveLlvmTool(compiler, "llvm-link");
+    optTool = resolveLlvmTool(compiler, "opt");
+
+    hasExplicitCpu = platFlags.any(fl ->
+      fl.startsWith("-march=") || fl.startsWith("-mcpu=")
+    );
+    ccArgs = mutable Vector<String>[compiler];
+    if (!options.targetTriple.isEmpty()) {
+      ccArgs.push(`--target=${options.targetTriple}`)
+    };
+    ccArgs.push("-fno-lto");
+    ccArgs.push("-Wno-override-module");
+    ccArgs.push("-Wno-unused-command-line-argument");
+    ccArgs.push(optFlag);
+    ccArgs.push("-ffunction-sections");
+    ccArgs.push("-fdata-sections");
+    ccArgs.extend(platFlags);
+    if (!hasExplicitCpu) {
+      ccArgs.extend(llvmCpuArgs(options.targetTriple, options.mcpu))
+    };
+    if (options.debugInfo) ccArgs.push("-g");
+    ccArgs.push("-mllvm");
+    ccArgs.push("-trap-unreachable");
+    ccArgs.push("-mllvm");
+    ccArgs.push("-no-trap-after-noreturn");
+    if (options.pic && !platFlags.contains("-fPIC")) ccArgs.push("-fPIC");
+    ccArgs.push("-c");
+    ccArgs.push(optBc);
+    ccArgs.push("-o");
+    ccArgs.push(ltoObj);
+
+    preLtoSealKey = makePreLtoSealKey(modName, unitName);
+    ltoHashParts = mutable Vector<String>[
+      `llvm-link:${llvmLink}`,
+      `opt:${optTool}`,
+      `opt-flag:${optFlag}`,
+      `cc-argv:${ccArgs.join("\0")}`,
+      `emit-bc:${destBcOpt.default("")}`,
+    ];
+    for (o in sortedObjs) {
+      ltoHashParts.push(`bc:${o.srcPath}:${o.objHash}`)
+    };
+    ltoInputHash = BuildManifest.hashTaggedList(
+      "pre-lto-group",
+      ltoHashParts.toArray(),
+    );
+
+    destBcExists = destBcOpt match {
+    | Some(p) -> FileSystem.exists(p) && !FileSystem.isDirectory(p)
+    | None() -> true
+    };
+    curLtoOutDigest = () -> {
+      outParts = mutable Vector<String>[
+        `obj:${BuildManifest.hashFileOnDisk(ltoObj)}`,
+      ];
+      destBcOpt.each(p ->
+        outParts.push(`bc:${BuildManifest.hashFileOnDisk(p)}`)
+      );
+      BuildManifest.hashTaggedList("pre-lto-out", outParts.toArray())
+    };
+    canSkipPreLto =
+      FileSystem.exists(ltoObj) &&
+      destBcExists &&
+      sealStore.seals.maybeGet(preLtoSealKey) ==
+        Some(makeSealValue(ltoInputHash, curLtoOutDigest()));
+
+    if (!canSkipPreLto) {
+      sealStore.clearSeal(preLtoSealKey);
+      sealStore.save();
+
+      linkArgs = mutable Vector<String>[llvmLink, "-o", linkedBc];
+      for (o in sortedObjs) linkArgs.push(o.objPath);
+      pLink = System.subprocess(linkArgs.toArray()) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO llvm-link failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pLink.success()) {
+        throw Error(
+          `Pre-LTO llvm-link failed for '${unitName}' (${modName}):\n${
+            pLink.stderr
+          }`,
+        )
+      };
+
+      pOpt = System.subprocess(
+        Array[optTool, optFlag, linkedBc, "-o", optBc],
+      ) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO opt failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pOpt.success()) {
+        throw Error(
+          `Pre-LTO opt failed for '${unitName}' (${modName}):\n${pOpt.stderr}`,
+        )
+      };
+
+      pCc = System.subprocess(ccArgs.toArray()) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO clang -c failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pCc.success()) {
+        throw Error(
+          `Pre-LTO clang -c failed for '${unitName}' (${modName}):\n${
+            pCc.stderr
+          }`,
+        )
+      };
+
+      // Persist emittedBc tracking before publishing destBc so a subsequent
+      // group failure can never leave an untracked orphan bitcode file.
+      destBcOpt.each(destBc -> {
+        sealStore.addEmittedBc(destBc);
+        sealStore.save();
+        atomicCopyFile(optBc, destBc)
+      });
+
+      sealStore.setSeal(
+        preLtoSealKey,
+        makeSealValue(ltoInputHash, curLtoOutDigest()),
+      );
+      sealStore.save()
+    } else {
+      destBcOpt.each(destBc -> sealStore.addEmittedBc(destBc))
+    };
+
+    allHdrs = mutable Vector<String>[];
+    allWarns = mutable Vector<String>[];
+    for (o in sortedObjs) {
+      allHdrs.extend(o.headers);
+      allWarns.extend(o.warnings)
+    };
+    ltoHash = BuildManifest.hashFileOnDisk(ltoObj);
+    extraCmds = if (sortedObjs.size() > 1) {
+      sortedObjs.slice(1, sortedObjs.size()).map(o -> o.compileCommand)
+    } else {
+      Array[]
+    };
+    mergedObj = CompiledObjFile(
+      modName,
+      `${unitName}_lto`,
+      ltoHash,
+      ltoObj,
+      ltoHash,
+      Array[],
+      allHdrs.toArray(),
+      allWarns.toArray(),
+      sortedObjs[0].compileCommand,
+      0,
+      false,
+      extraCmds,
+    );
+    preLtoMergedByMod.getOrAdd(modName, () -> mutable Vector[]).push(mergedObj)
+  };
+
+  // Remove any previously emitted bitcode files for this target that are no
+  // longer active (e.g. pre-lto disabled, optLevel == 0, wasm, renamed/removed).
+  staleBcs = mutable Vector<String>[];
+  for (oldBc in sealStore.emittedBc) {
+    if (!activeEmittedBc.contains(oldBc)) {
+      if (FileSystem.exists(oldBc) && !FileSystem.isDirectory(oldBc)) {
+        _ = System.subprocess(Array["rm", "-f", "--", oldBc])
+      };
+      if (!FileSystem.exists(oldBc)) {
+        staleBcs.push(oldBc)
+      }
+    }
+  };
+  if (!staleBcs.isEmpty()) {
+    for (sb in staleBcs) sealStore.removeEmittedBc(sb);
+    sealStore.save()
+  };
+  (preLtoUnitKeys, preLtoMergedByMod)
 }
 
 // ---------------------------------------------------------------------------
@@ -4257,272 +4604,14 @@ fun runPlan(
   // Produces a single optimized native `.o` (plus optional `emit-bitcode` `.bc`)
   // before Phase B.5 so `[[llvm]]` units with `inline-runtime-bc = true` see it.
   // -------------------------------------------------------------------------
-  preLtoUnitKeys = mutable UnorderedSet<String>[];
-  preLtoMergedByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
-  preLtoGroups = mutable Map<
-    String,
-    (
-      String,
-      String,
-      String,
-      ?String,
-      Array<String>,
-      mutable Vector<CompiledObjFile>,
-    ),
-  >[];
-  for (u in plan.cUnits) {
-    if (
-      !shouldUsePreLto(
-        u.preLto,
-        options.optLevel,
-        options.targetTriple,
-        u.compiler,
-      )
-    ) {
-      continue
-    };
-    gKey = `${u.moduleName}\0${u.unitName}`;
-    cKey = SKStore.SID(
-      `${u.moduleName}:${u.unitName}:${Path.normalize(u.source)}`,
-    );
-    _ = preLtoUnitKeys.maybeInsert(cKey.value);
-    obj = h.cObjects.unsafeMaybeGet(context, cKey) match {
-    | Some(o) -> o
-    | None() ->
-      throw Error(
-        `Pre-LTO C unit '${u.unitName}' (${
-          u.moduleName
-        }) produced no bitcode object for '${u.source}'`,
-      )
-    };
-    effFlags = if (options.pic) u.flags else u.flags.concat(u.nonPicFlags);
-    platFlags = extractPreLtoPlatformFlags(effFlags);
-    grp = preLtoGroups.getOrAdd(gKey, () ->
-      (
-        u.moduleName,
-        u.unitName,
-        u.compiler,
-        u.emitBitcode,
-        platFlags,
-        mutable Vector[],
-      )
-    );
-    if (grp.i2 != u.compiler) {
-      throw Error(
-        `Pre-LTO group '${u.unitName}' (${
-          u.moduleName
-        }) has inconsistent compilers: '${grp.i2}' vs '${u.compiler}'`,
-      )
-    };
-    if (grp.i3 != u.emitBitcode) {
-      throw Error(
-        `Pre-LTO group '${u.unitName}' (${
-          u.moduleName
-        }) has inconsistent emit-bitcode settings`,
-      )
-    };
-    if (grp.i4 != platFlags) {
-      throw Error(
-        `Pre-LTO group '${u.unitName}' (${
-          u.moduleName
-        }) has inconsistent platform flags`,
-      )
-    };
-    grp.i5.push(obj)
-  };
-
-  activeEmittedBc = mutable UnorderedSet<String>[];
-  for (_ => grp in preLtoGroups) {
-    (modName, unitName, compiler, emitBcOpt, platFlags, bcObjs) = grp;
-    if (bcObjs.isEmpty()) continue;
-    sortedObjs = bcObjs.toArray().sortedBy(x ~> x.srcPath);
-    cObjDir = Path.join(absObjDir, "c");
-    BuildManifest.ensureDir(cObjDir);
-    ltoBase = `${BuildResources.symbolName(
-      `${modName}_${unitName}`,
-    )}_${BuildManifest.shortHash(`${modName}\0${unitName}`)}_lto`;
-    linkedBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.linked.bc`));
-    optBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.opt.bc`));
-    ltoObj = Path.normalize(Path.join(cObjDir, `${ltoBase}.o`));
-    optFlag = `-O${options.optLevel}`;
-    destBcOpt = emitBcOpt.map(bcName ->
-      Path.normalize(Path.join(absObjDir, bcName))
-    );
-    destBcOpt.each(p ->
-      if (!activeEmittedBc.maybeInsert(p)) {
-        throw Error(
-          `Duplicate pre-LTO emit-bitcode output path '${p}' for '${unitName}' (${modName})`,
-        )
-      }
-    );
-
-    llvmLink = resolveLlvmTool(compiler, "llvm-link");
-    optTool = resolveLlvmTool(compiler, "opt");
-
-    hasExplicitCpu = platFlags.any(fl ->
-      fl.startsWith("-march=") || fl.startsWith("-mcpu=")
-    );
-    ccArgs = mutable Vector<String>[compiler];
-    if (!options.targetTriple.isEmpty()) {
-      ccArgs.push(`--target=${options.targetTriple}`)
-    };
-    ccArgs.push("-Wno-override-module");
-    ccArgs.push(optFlag);
-    ccArgs.extend(platFlags);
-    if (!hasExplicitCpu) {
-      ccArgs.extend(llvmCpuArgs(options.targetTriple, options.mcpu))
-    };
-    if (options.debugInfo) ccArgs.push("-g");
-    ccArgs.push("-mllvm");
-    ccArgs.push("-trap-unreachable");
-    ccArgs.push("-mllvm");
-    ccArgs.push("-no-trap-after-noreturn");
-    if (options.pic) ccArgs.push("-fPIC");
-    ccArgs.push("-c");
-    ccArgs.push(optBc);
-    ccArgs.push("-o");
-    ccArgs.push(ltoObj);
-
-    preLtoSealKey = makePreLtoSealKey(modName, unitName);
-    ltoHashParts = mutable Vector<String>[
-      `llvm-link:${llvmLink}`,
-      `opt:${optTool}`,
-      `opt-flag:${optFlag}`,
-      `cc-argv:${ccArgs.join("\0")}`,
-      `emit-bc:${destBcOpt.default("")}`,
-    ];
-    for (o in sortedObjs) {
-      ltoHashParts.push(`bc:${o.srcPath}:${o.objHash}`)
-    };
-    ltoInputHash = BuildManifest.hashTaggedList(
-      "pre-lto-group",
-      ltoHashParts.toArray(),
-    );
-
-    destBcExists = destBcOpt match {
-    | Some(p) -> FileSystem.exists(p) && !FileSystem.isDirectory(p)
-    | None() -> true
-    };
-    curLtoOutDigest = () -> {
-      outParts = mutable Vector<String>[
-        `obj:${BuildManifest.hashFileOnDisk(ltoObj)}`,
-      ];
-      destBcOpt.each(p ->
-        outParts.push(`bc:${BuildManifest.hashFileOnDisk(p)}`)
-      );
-      BuildManifest.hashTaggedList("pre-lto-out", outParts.toArray())
-    };
-    canSkipPreLto =
-      FileSystem.exists(ltoObj) &&
-      destBcExists &&
-      sealStore.seals.maybeGet(preLtoSealKey) ==
-        Some(makeSealValue(ltoInputHash, curLtoOutDigest()));
-
-    if (!canSkipPreLto) {
-      sealStore.clearSeal(preLtoSealKey);
-      sealStore.save();
-
-      linkArgs = mutable Vector<String>[llvmLink, "-o", linkedBc];
-      for (o in sortedObjs) linkArgs.push(o.objPath);
-      pLink = System.subprocess(linkArgs.toArray()) match {
-      | Success(p) -> p
-      | Failure(err) ->
-        throw Error(
-          `Pre-LTO llvm-link failed for '${unitName}' (${modName}): ${err.getMessage()}`,
-        )
-      };
-      if (!pLink.success()) {
-        throw Error(
-          `Pre-LTO llvm-link failed for '${unitName}' (${modName}):\n${
-            pLink.stderr
-          }`,
-        )
-      };
-
-      pOpt = System.subprocess(
-        Array[optTool, optFlag, linkedBc, "-o", optBc],
-      ) match {
-      | Success(p) -> p
-      | Failure(err) ->
-        throw Error(
-          `Pre-LTO opt failed for '${unitName}' (${modName}): ${err.getMessage()}`,
-        )
-      };
-      if (!pOpt.success()) {
-        throw Error(
-          `Pre-LTO opt failed for '${unitName}' (${modName}):\n${pOpt.stderr}`,
-        )
-      };
-
-      pCc = System.subprocess(ccArgs.toArray()) match {
-      | Success(p) -> p
-      | Failure(err) ->
-        throw Error(
-          `Pre-LTO clang -c failed for '${unitName}' (${modName}): ${err.getMessage()}`,
-        )
-      };
-      if (!pCc.success()) {
-        throw Error(
-          `Pre-LTO clang -c failed for '${unitName}' (${modName}):\n${
-            pCc.stderr
-          }`,
-        )
-      };
-
-      // Persist emittedBc tracking before publishing destBc so a subsequent
-      // group failure can never leave an untracked orphan bitcode file.
-      destBcOpt.each(destBc -> {
-        sealStore.addEmittedBc(destBc);
-        sealStore.save();
-        atomicCopyFile(optBc, destBc)
-      });
-
-      sealStore.setSeal(
-        preLtoSealKey,
-        makeSealValue(ltoInputHash, curLtoOutDigest()),
-      );
-      sealStore.save()
-    } else {
-      destBcOpt.each(destBc -> sealStore.addEmittedBc(destBc))
-    };
-
-    allHdrs = mutable Vector<String>[];
-    allWarns = mutable Vector<String>[];
-    for (o in sortedObjs) {
-      allHdrs.extend(o.headers);
-      allWarns.extend(o.warnings)
-    };
-    ltoHash = BuildManifest.hashFileOnDisk(ltoObj);
-    mergedObj = CompiledObjFile(
-      modName,
-      `${unitName}_lto`,
-      ltoHash,
-      ltoObj,
-      ltoHash,
-      Array[],
-      allHdrs.toArray(),
-      allWarns.toArray(),
-      sortedObjs[0].compileCommand,
-      0,
-    );
-    preLtoMergedByMod.getOrAdd(modName, () -> mutable Vector[]).push(mergedObj)
-  };
-
-  // Remove any previously emitted bitcode files for this target that are no
-  // longer active (e.g. pre-lto disabled, optLevel == 0, wasm, renamed/removed).
-  staleBcs = mutable Vector<String>[];
-  for (oldBc in sealStore.emittedBc) {
-    if (!activeEmittedBc.contains(oldBc)) {
-      if (FileSystem.exists(oldBc) && !FileSystem.isDirectory(oldBc)) {
-        _ = System.subprocess(Array["rm", "-f", "--", oldBc])
-      };
-      if (!FileSystem.exists(oldBc)) {
-        staleBcs.push(oldBc)
-      }
-    }
-  };
-  for (sb in staleBcs) sealStore.removeEmittedBc(sb);
-  sealStore.save();
+  (preLtoUnitKeys, preLtoMergedByMod) = runPreLtoMerge(
+    context,
+    h,
+    plan,
+    options,
+    absObjDir,
+    sealStore,
+  );
 
   // -------------------------------------------------------------------------
   // Phase B.5: External LLVM IR units (`[[llvm]]`) without Skip helper inlining
@@ -4535,6 +4624,10 @@ fun runPlan(
     if (!u.inlineSkipHelpers.isEmpty()) {
       _ = syncFile(context, h, u.source, false, now);
       for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+      if (u.inlineRuntimeBc) {
+        rtPath = resolveRuntimeBcPath(options, u);
+        _ = syncFile(context, h, rtPath, false, now)
+      };
       deferredLlvmUnits.push(u);
       continue
     };
@@ -4831,6 +4924,7 @@ fun runPlan(
   allPreambles = mutable Vector<String>[];
   seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
+  extArchivesByMod = mutable Vector<Array<String>>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
   allWarnings = mutable Vector<String>[];
@@ -4840,9 +4934,21 @@ fun runPlan(
 
   planModNames = mutable UnorderedSet<String>[];
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
+  cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
+  for (u in plan.cUnits) {
+    cLinkArgsByMod
+      .getOrAdd(u.moduleName, () -> mutable Vector[])
+      .extend(u.linkArgs)
+  };
+  moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
   for (m in plan.modules) {
+    modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[toolchainHash];
+    modPreambles = mutable Vector<String>[];
+    modSeenPreambles = mutable UnorderedSet<String>[];
+    modObjects = mutable Vector<String>[];
+    modLinkArgs = mutable Vector<String>[];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
       | Some(dh) -> modHashInputs.push(`dep:${dep}:${dh}`)
@@ -4860,8 +4966,11 @@ fun runPlan(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
+      };
+      if (modSeenPreambles.maybeInsert(normPre)) {
+        modPreambles.push(normPre)
       };
       _ = syncFile(context, h, normPre, false, now);
       preHash = h.files
@@ -4872,6 +4981,7 @@ fun runPlan(
     };
     for (la in m.linkArgs) {
       allLinkArgs.push(la);
+      modLinkArgs.push(la);
       modHashInputs.push(`link:${la}`)
     };
     envKeys = mutable Vector<String>[];
@@ -4882,7 +4992,11 @@ fun runPlan(
     };
 
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
 
     modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
     modHeaders = mutable Vector<String>[];
@@ -4893,9 +5007,13 @@ fun runPlan(
       for (o in outs.sortedBy(x ~> x.name)) {
         for (la in o.linkArgs) {
           allLinkArgs.push(la);
+          modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
-        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        };
         for (gh in o.generatedHeaders) {
           if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };
@@ -4905,7 +5023,12 @@ fun runPlan(
             .unsafeMaybeGet(context, SKStore.SID(Path.normalize(libPath)))
             .map(b -> b.contentHash)
             .default(cachedLibHash);
-          allObjects.push(libPath);
+          if (isObjectFilePath(libPath)) {
+            allObjects.push(libPath);
+            modObjects.push(libPath)
+          } else {
+            modExtArchives.push(libPath)
+          };
           allObjectHashes.push((libPath, libHash));
           modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
           modHashInputs.push(`ext:${libPath}:${libHash}`)
@@ -4931,9 +5054,13 @@ fun runPlan(
     cObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         allCompileCommands.push(o.compileCommand);
+        for (extraCmd in o.extraCompileCommands) {
+          allCompileCommands.push(extraCmd)
+        };
         for (w in o.warnings) {
           print_error(`warning: ${w}\n`);
           allWarnings.push(w)
@@ -4949,6 +5076,7 @@ fun runPlan(
     llvmObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
@@ -4960,11 +5088,23 @@ fun runPlan(
     resObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.objPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         o.relPath.each(rel -> modResources.push(rel));
         modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
       }
+    );
+
+    modObjects.extend(modExtArchives);
+    cLinkArgsByMod.maybeGet(m.name).each(las -> modLinkArgs.extend(las));
+    moduleOutputsMap.set(
+      m.name,
+      ModuleBuildOutputs(
+        modPreambles.toArray(),
+        modObjects.toArray(),
+        modLinkArgs.toArray(),
+      ),
     );
 
     modHash = BuildManifest.hashTaggedList(
@@ -4974,6 +5114,7 @@ fun runPlan(
     moduleHashes.set(m.name, modHash);
     modHeaders.sort();
     modResources.sort();
+    extArchivesByMod.push(modExtArchives.toArray());
     moduleManifests.push(
       BuildManifest.ModuleManifest(
         m.name,
@@ -4986,11 +5127,24 @@ fun runPlan(
     )
   };
 
+  // Emit extern static archives after all `.o`/`.obj` object files in reverse
+  // module order (dependents before dependencies, last-seen deduplicated) so
+  // left-to-right ELF linkers resolve cross-module symbols cleanly.
+  orderedExtArchives = mutable Vector<String>[];
+  modArchIdx = extArchivesByMod.size() - 1;
+  while (modArchIdx >= 0) {
+    orderedExtArchives.extend(extArchivesByMod[modArchIdx]);
+    !modArchIdx = modArchIdx - 1
+  };
+  for (arch in dedupArchivesLastSeen(orderedExtArchives.toArray())) {
+    allObjects.push(arch)
+  };
+
   // Append per-C-unit linkArgs (e.g. SDKs / pkg-config) deterministically.
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
 
-  // Track deferred [[llvm]] source & inline-bc hashes in objectHashes so an
-  // edit to a deferred .ll/.bc invalidates StaticLibsFile and triggers relink.
+  // Track deferred [[llvm]] source, inline-bc, runtime-bc, and compile config
+  // hashes in objectHashes so any edit invalidates StaticLibsFile and relinks.
   for (u in deferredLlvmUnits) {
     normSrc = Path.normalize(u.source);
     srcHash = h.files
@@ -4998,6 +5152,27 @@ fun runPlan(
       .map(b -> b.contentHash)
       .default("missing");
     allObjectHashes.push((`deferred-llvm:${normSrc}`, srcHash));
+    cfgHash = BuildManifest.hashTaggedList(
+      "deferred-llvm-cfg",
+      Array[
+        options.targetTriple,
+        if (options.pic) "pic" else "nopic",
+        if (options.debugInfo) "dbg" else "nodbg",
+        u.cpu.default(""),
+        if (u.inlineRuntimeBc) "rt" else "nort",
+        u.optFlags.join("\0"),
+        u.inlineSkipHelpers.join("\0"),
+      ],
+    );
+    allObjectHashes.push((`deferred-llvm-cfg:${normSrc}`, cfgHash));
+    if (u.inlineRuntimeBc) {
+      normRt = Path.normalize(resolveRuntimeBcPath(options, u));
+      rtHash = h.files
+        .unsafeMaybeGet(context, SKStore.SID(normRt))
+        .map(b -> b.contentHash)
+        .default("missing");
+      allObjectHashes.push((`deferred-llvm-rt:${normRt}`, rtHash))
+    };
     for (ip in u.inlineBc) {
       normIp = Path.normalize(ip);
       ipHash = h.files
@@ -5039,6 +5214,7 @@ fun runPlan(
     skippedLlvm,
     deferredLlvmUnits.toArray(),
     Some(options),
+    moduleOutputsMap.chill(),
   )
 }
 
@@ -5076,8 +5252,12 @@ const kExternOutputsDir: SKStore.DirName = dirName("extern/outputs");
 const kExternOutputsFeed: SKStore.DirName = dirName("extern/outputs_feed");
 const kCObjectsDir: SKStore.DirName = dirName("c/objects");
 const kCObjectsFeed: SKStore.DirName = dirName("c/objects_feed");
+const kCFinalObjectsDir: SKStore.DirName = dirName("c/final_objects");
+const kCFinalObjectsFeed: SKStore.DirName = dirName("c/final_objects_feed");
 const kResObjectsDir: SKStore.DirName = dirName("res/objects");
 const kResObjectsFeed: SKStore.DirName = dirName("res/objects_feed");
+const kLlvmObjectsDir: SKStore.DirName = dirName("llvm/objects");
+const kLlvmObjectsFeed: SKStore.DirName = dirName("llvm/objects_feed");
 
 fun preparePlan(plan: BuildPlan.Plan, options: BuildOptions): PreparedPlan {
   now = Time.time();
@@ -5085,6 +5265,9 @@ fun preparePlan(plan: BuildPlan.Plan, options: BuildOptions): PreparedPlan {
   BuildManifest.ensureDir(Path.join(absObjDir, "extern"));
   BuildManifest.ensureDir(Path.join(absObjDir, "c"));
   BuildManifest.ensureDir(Path.join(absObjDir, "resources"));
+  if (!plan.llvmUnits.isEmpty()) {
+    BuildManifest.ensureDir(Path.join(absObjDir, "llvm"))
+  };
 
   resCompiler = "clang";
   compilerSet = mutable UnorderedSet<String>[resCompiler];
@@ -5131,6 +5314,7 @@ private fun syncStageHeader(
         prepared.resCompiler,
         prepared.ccVersion,
         prepared.toolchainHash,
+        opts.optLevel,
       ),
     ],
   );
@@ -5345,9 +5529,10 @@ fun runExternStage(
   pruneStaleKeys(context, h.refresh, activeExtKeys)
 }
 
-// Stage 2a: runs Phase B (`[[c]]` header scan + `parallelMap` clang++) in an
-// isolated ContextGraph stage (overlapped with Skip compilation on the global
-// thread pool), exposing `h.cObjects` directly through `kCObjectsFeed`.
+// Stage 2a: runs Phase B (`[[c]]` header scan + `parallelMap` clang++ +
+// Phase B.4 `pre-lto` bitcode merge) in an isolated ContextGraph stage
+// (overlapped with Skip compilation on the global thread pool), exposing the
+// finalized C objects through `kCFinalObjectsFeed`.
 fun runCStage(
   context: mutable SKStore.Context,
   plan: BuildPlan.Plan,
@@ -5355,6 +5540,28 @@ fun runCStage(
   generatedHeaders: Array<String>,
 ): void {
   h = ensureGraph(context);
+  cFinalObjects = if (context.maybeGetDir(kCFinalObjectsDir).isSome()) {
+    SKStore.EHandle(
+      SKStore.SID::keyType,
+      CompiledObjFile::type,
+      kCFinalObjectsDir,
+    )
+  } else {
+    context.mkdir(
+      SKStore.SID::keyType,
+      CompiledObjFile::type,
+      kCFinalObjectsDir,
+      Array[],
+    )
+  };
+  if (context.maybeGetFeedDir(kCFinalObjectsFeed).isNone()) {
+    _ = SKStore.FeedHandle::create(
+      context,
+      kCFinalObjectsFeed,
+      cFinalObjects,
+      8,
+    )
+  };
   syncStageHeader(context, h, prepared);
 
   now = prepared.now;
@@ -5535,10 +5742,170 @@ fun runCStage(
           s.startsWith("/declbuild/c/")
       })
     }
+  };
+
+  // Phase B.4: run pre-LTO bitcode merge (or clean stale emitted bitcode)
+  // and publish the finalized C object set to `kCFinalObjectsDir` /
+  // `kCFinalObjectsFeed` so downstream stages see merged native `.o`s.
+  preLtoSealStore = loadSealStore(
+    prepared.absObjDir,
+    prepared.options.targetTriple,
+  );
+  (preLtoUnitKeys, preLtoMergedByMod) = runPreLtoMerge(
+    context,
+    h,
+    plan,
+    prepared.options,
+    prepared.absObjDir,
+    preLtoSealStore,
+  );
+  finalEntries = mutable Vector<(SKStore.SID, CompiledObjFile)>[];
+  for ((k, objs) in h.cObjects.items(context)) {
+    if (preLtoUnitKeys.contains(k.value)) continue;
+    for (o in objs) finalEntries.push((k, o))
+  };
+  for (modName => merged in preLtoMergedByMod) {
+    for (o in merged) {
+      finalEntries.push((SKStore.SID(`${modName}:${o.srcPath}`), o))
+    }
+  };
+  syncSpecsDir(context, cFinalObjects, finalEntries.toArray())
+}
+
+// Stage 2b: runs Phase B.5 (immediate `[[llvm]]` units without
+// `inline-skip-helpers`) in an isolated ContextGraph stage, exposing
+// `h.llvmObjects` directly through `kLlvmObjectsFeed`.
+fun runLlvmStage(
+  context: mutable SKStore.Context,
+  plan: BuildPlan.Plan,
+  prepared: PreparedPlan,
+): void {
+  h = ensureGraph(context);
+  syncStageHeader(context, h, prepared);
+
+  now = prepared.now;
+  options = prepared.options;
+  absObjDir = prepared.absObjDir;
+
+  llvmEntries = mutable Vector<(SKStore.SID, LlvmUnitSpecFile)>[];
+  activeLlvmKeys = mutable UnorderedSet<String>[];
+  for (u in plan.llvmUnits) {
+    if (!u.inlineSkipHelpers.isEmpty()) {
+      continue
+    };
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    _ = activeLlvmKeys.maybeInsert(lKey.value);
+    _ = syncFile(context, h, u.source, false, now);
+    for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+    extras = if (u.inlineRuntimeBc) {
+      rtPath = resolveRuntimeBcPath(options, u);
+      helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
+      aePath = prepareRuntimeInlineIr(
+        context,
+        h,
+        rtPath,
+        helpersDir,
+        options.skcVersion,
+        now,
+      );
+      Array[aePath]
+    } else {
+      Array<String>[]
+    };
+    llvmEntries.push((lKey, LlvmUnitSpecFile(u, extras)))
+  };
+  syncSpecsDir(context, h.llvmSpecs, llvmEntries.toArray());
+  pruneStaleKeys(context, h.refresh, activeLlvmKeys);
+
+  for ((k, objs) in h.llvmObjects.items(context)) {
+    if (!activeLlvmKeys.contains(k.value)) continue;
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+
+  if (context.hasPendingUpdates()) {
+    sealStore = loadSealStore(absObjDir, options.targetTriple);
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/llvm/jobs/")
+    );
+    for ((k, jobs) in h.llvmJobs.items(context)) {
+      sKey = llvmSealKey(k.value);
+      for (job in jobs) {
+        sealStore.seals.maybeGet(sKey).each(sv ->
+          if (
+            sealInputHashPrefix(sv) != job.inputHash ||
+            !FileSystem.exists(job.objPath)
+          ) {
+            sealStore.clearSeal(sKey)
+          }
+        )
+      }
+    };
+    sealStore.save();
+
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/llvm/")
+    );
+    for ((k, objs) in h.llvmObjects.items(context)) {
+      sKey = llvmSealKey(k.value);
+      for (o in objs) {
+        if (FileSystem.exists(o.objPath)) {
+          sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+        }
+      }
+    };
+    sealStore.save()
   }
 }
 
-// Stage 2b: runs Phase C (`[[resource]]` + wasm version symbols) in an isolated
+// Computes deterministic input/config stamps for deferred `[[llvm]]` units
+// (`inline-skip-helpers` non-empty) so `ContextGraphPipeline`'s `link` stage
+// automatically re-runs `runDeferredLlvmUnits` and relinks when any `.ll`
+// source, `inline-bc`, `runtime.bc`, or unit config changes.
+fun deferredLlvmStamps(
+  plan: BuildPlan.Plan,
+  options: BuildOptions,
+): Array<(String, String)> {
+  out = mutable Vector<(String, String)>[];
+  hashOrMissing = (p: String) -> {
+    norm = Path.normalize(p);
+    if (FileSystem.exists(norm) && !FileSystem.isDirectory(norm)) {
+      BuildManifest.hashFileOnDisk(norm)
+    } else {
+      "missing"
+    }
+  };
+  for (u in plan.llvmUnits) {
+    if (u.inlineSkipHelpers.isEmpty()) continue;
+    normSrc = Path.normalize(u.source);
+    out.push((`deferred-llvm:${normSrc}`, hashOrMissing(normSrc)));
+    cfgHash = BuildManifest.hashTaggedList(
+      "deferred-llvm-cfg",
+      Array[
+        options.targetTriple,
+        if (options.pic) "pic" else "nopic",
+        if (options.debugInfo) "dbg" else "nodbg",
+        u.cpu.default(""),
+        if (u.inlineRuntimeBc) "rt" else "nort",
+        u.optFlags.join("\0"),
+        u.inlineSkipHelpers.join("\0"),
+      ],
+    );
+    out.push((`deferred-llvm-cfg:${normSrc}`, cfgHash));
+    if (u.inlineRuntimeBc) {
+      normRt = Path.normalize(resolveRuntimeBcPath(options, u));
+      out.push((`deferred-llvm-rt:${normRt}`, hashOrMissing(normRt)))
+    };
+    for (ip in u.inlineBc) {
+      normIp = Path.normalize(ip);
+      out.push((`deferred-llvm-inline:${normIp}`, hashOrMissing(normIp)))
+    }
+  };
+  out.toArray()
+}
+
+// Stage 2c: runs Phase C (`[[resource]]` + wasm version symbols) in an isolated
 // ContextGraph stage, exposing `h.resObjects` directly through `kResObjectsFeed`.
 fun runResStage(
   context: mutable SKStore.Context,
@@ -5546,6 +5913,7 @@ fun runResStage(
   prepared: PreparedPlan,
   externOutputs: Array<ExternOutputFile>,
   cObjects: Array<CompiledObjFile>,
+  llvmObjects: Array<CompiledLlvmObjFile> = Array[],
 ): void {
   h = ensureGraph(context);
   syncStageHeader(context, h, prepared);
@@ -5554,6 +5922,10 @@ fun runResStage(
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
   for (o in cObjects) {
     cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  llvmObjsByMod = mutable Map<String, mutable Vector<CompiledLlvmObjFile>>[];
+  for (o in llvmObjects) {
+    llvmObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
   };
   extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
   for (o in externOutputs) {
@@ -5621,6 +5993,13 @@ fun runResStage(
         for (o in objs.sortedBy(x ~> x.srcPath)) {
           seedParts.push(
             `c:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
+          )
+        }
+      );
+      llvmObjsByMod.maybeGet(m.name).each(objs ->
+        for (o in objs.sortedBy(x ~> x.srcPath)) {
+          seedParts.push(
+            `llvm:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
           )
         }
       );
@@ -5709,13 +6088,26 @@ fun collectSkipInputs(
   };
   skipModules = mutable Vector<ModuleSkipInputs>[];
   allPreambles = mutable Vector<String>[];
+  seenPreambles = mutable UnorderedSet<String>[];
   for (m in plan.modules) {
-    for (pre in m.preambles) allPreambles.push(Path.normalize(pre));
+    for (pre in m.preambles) {
+      normPre = Path.normalize(pre);
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
+        allPreambles.push(normPre)
+      }
+    };
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
     extOutsByMod.maybeGet(m.name).each(outs ->
       for (o in outs.sortedBy(x ~> x.name)) {
-        for (gs in o.generatedSources) modSkip.push(gs)
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        }
       }
     );
     modSkip.sort();
@@ -5726,6 +6118,40 @@ fun collectSkipInputs(
   (skipModules.toArray(), allPreambles.toArray())
 }
 
+// Collects all link-args declared in `plan` (modules, extern steps, C units)
+// plus dynamic `linkArgs` emitted by `externOutputs` so the backend stage
+// sees PIE/PIC/shared flags when selecting the ELF TLS model.
+fun collectPlanLinkArgs(
+  plan: BuildPlan.Plan,
+  externOutputs: Array<ExternOutputFile>,
+): Array<String> {
+  out = mutable Vector<String>[];
+  for (m in plan.modules) out.extend(m.linkArgs);
+  for (e in plan.externSteps) out.extend(e.linkArgs);
+  for (c in plan.cUnits) out.extend(c.linkArgs);
+  for (o in externOutputs.sortedBy(x ~> `${x.moduleName}:${x.name}`)) {
+    out.extend(o.linkArgs)
+  };
+  out.toArray()
+}
+
+private fun isObjectFilePath(path: String): Bool {
+  path.endsWith(".o") || path.endsWith(".obj")
+}
+
+private fun dedupArchivesLastSeen(libs: Array<String>): Array<String> {
+  seen = mutable UnorderedSet<String>[];
+  rev = mutable Vector<String>[];
+  i = libs.size() - 1;
+  while (i >= 0) {
+    p = libs[i];
+    if (seen.maybeInsert(p)) rev.push(p);
+    !i = i - 1
+  };
+  rev.reverse();
+  rev.toArray()
+}
+
 // Assembles a deterministic `BuildResult` from the completed `ContextGraph`
 // declbuild stages (used by the `link` stage and manifest emission).
 fun assembleFromStages(
@@ -5734,6 +6160,7 @@ fun assembleFromStages(
   externOutputs: Array<ExternOutputFile>,
   cObjects: Array<CompiledObjFile>,
   resObjects: Array<CompiledResourceFile>,
+  llvmObjects: Array<CompiledLlvmObjFile> = Array[],
 ): BuildResult {
   extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
   for (o in externOutputs) {
@@ -5742,6 +6169,10 @@ fun assembleFromStages(
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
   for (o in cObjects) {
     cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+  };
+  llvmObjsByMod = mutable Map<String, mutable Vector<CompiledLlvmObjFile>>[];
+  for (o in llvmObjects) {
+    llvmObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
   };
   resObjsByMod = mutable Map<String, mutable Vector<CompiledResourceFile>>[];
   for (o in resObjects) {
@@ -5752,6 +6183,7 @@ fun assembleFromStages(
   allPreambles = mutable Vector<String>[];
   seenPreambles = mutable UnorderedSet<String>[];
   allObjects = mutable Vector<String>[];
+  extArchivesByMod = mutable Vector<Array<String>>[];
   allObjectHashes = mutable Vector<(String, String)>[];
   allLinkArgs = mutable Vector<String>[];
   allWarnings = mutable Vector<String>[];
@@ -5761,9 +6193,21 @@ fun assembleFromStages(
 
   planModNames = mutable UnorderedSet<String>[];
   for (m in plan.modules) _ = planModNames.maybeInsert(m.name);
+  cLinkArgsByMod = mutable Map<String, mutable Vector<String>>[];
+  for (u in plan.cUnits) {
+    cLinkArgsByMod
+      .getOrAdd(u.moduleName, () -> mutable Vector[])
+      .extend(u.linkArgs)
+  };
+  moduleOutputsMap = mutable Map<String, ModuleBuildOutputs>[];
 
   for (m in plan.modules) {
+    modExtArchives = mutable Vector<String>[];
     modHashInputs = mutable Vector<String>[prepared.toolchainHash];
+    modPreambles = mutable Vector<String>[];
+    modSeenPreambles = mutable UnorderedSet<String>[];
+    modObjects = mutable Vector<String>[];
+    modLinkArgs = mutable Vector<String>[];
     for (dep in m.deps.sorted()) {
       moduleHashes.maybeGet(dep) match {
       | Some(dh) -> modHashInputs.push(`dep:${dep}:${dh}`)
@@ -5781,8 +6225,11 @@ fun assembleFromStages(
     };
     for (pre in m.preambles) {
       normPre = Path.normalize(pre);
-      if (seenPreambles.maybeInsert(normPre)) {
+      if (seenPreambles.maybeInsert(Preamble.canonicalPath(normPre))) {
         allPreambles.push(normPre)
+      };
+      if (modSeenPreambles.maybeInsert(normPre)) {
+        modPreambles.push(normPre)
       };
       preHash = if (FileSystem.exists(normPre)) {
         BuildManifest.hashFileOnDisk(normPre)
@@ -5793,6 +6240,7 @@ fun assembleFromStages(
     };
     for (la in m.linkArgs) {
       allLinkArgs.push(la);
+      modLinkArgs.push(la);
       modHashInputs.push(`link:${la}`)
     };
     envKeys = mutable Vector<String>[];
@@ -5803,7 +6251,11 @@ fun assembleFromStages(
     };
 
     modSkip = mutable Vector<String>[];
-    modSkip.extend(m.skipSources);
+    modSkipSeen = mutable UnorderedSet<String>[];
+    for (sf in m.skipSources) {
+      norm = Path.normalize(sf);
+      if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+    };
 
     modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
     modHeaders = mutable Vector<String>[];
@@ -5813,9 +6265,13 @@ fun assembleFromStages(
       for (o in outs.sortedBy(x ~> x.name)) {
         for (la in o.linkArgs) {
           allLinkArgs.push(la);
+          modLinkArgs.push(la);
           modHashInputs.push(`ext-link:${la}`)
         };
-        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gs in o.generatedSources) {
+          norm = Path.normalize(gs);
+          if (modSkipSeen.maybeInsert(norm)) modSkip.push(norm)
+        };
         for (gh in o.generatedHeaders) {
           if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };
@@ -5826,7 +6282,12 @@ fun assembleFromStages(
           } else {
             cachedLibHash
           };
-          allObjects.push(libPath);
+          if (isObjectFilePath(libPath)) {
+            allObjects.push(libPath);
+            modObjects.push(libPath)
+          } else {
+            modExtArchives.push(libPath)
+          };
           allObjectHashes.push((libPath, libHash));
           modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
           modHashInputs.push(`ext:${libPath}:${libHash}`)
@@ -5851,11 +6312,14 @@ fun assembleFromStages(
     cObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         allCompileCommands.push(o.compileCommand);
+        for (extraCmd in o.extraCompileCommands) {
+          allCompileCommands.push(extraCmd)
+        };
         for (w in o.warnings) {
-          print_error(`warning: ${w}\n`);
           allWarnings.push(w)
         };
         for (hp in o.headers) {
@@ -5865,15 +6329,37 @@ fun assembleFromStages(
       }
     );
 
+    llvmObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
+        allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
+      }
+    );
+
     modResources = mutable Vector<String>[];
     resObjsByMod.maybeGet(m.name).each(objs ->
       for (o in objs.sortedBy(x ~> x.objPath)) {
         allObjects.push(o.objPath);
+        modObjects.push(o.objPath);
         allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         o.relPath.each(rel -> modResources.push(rel));
         modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
       }
+    );
+
+    modObjects.extend(modExtArchives);
+    cLinkArgsByMod.maybeGet(m.name).each(las -> modLinkArgs.extend(las));
+    moduleOutputsMap.set(
+      m.name,
+      ModuleBuildOutputs(
+        modPreambles.toArray(),
+        modObjects.toArray(),
+        modLinkArgs.toArray(),
+      ),
     );
 
     modHash = BuildManifest.hashTaggedList(
@@ -5883,6 +6369,7 @@ fun assembleFromStages(
     moduleHashes.set(m.name, modHash);
     modHeaders.sort();
     modResources.sort();
+    extArchivesByMod.push(modExtArchives.toArray());
     moduleManifests.push(
       BuildManifest.ModuleManifest(
         m.name,
@@ -5895,7 +6382,24 @@ fun assembleFromStages(
     )
   };
 
+  orderedExtArchives = mutable Vector<String>[];
+  modArchIdx = extArchivesByMod.size() - 1;
+  while (modArchIdx >= 0) {
+    orderedExtArchives.extend(extArchivesByMod[modArchIdx]);
+    !modArchIdx = modArchIdx - 1
+  };
+  for (arch in dedupArchivesLastSeen(orderedExtArchives.toArray())) {
+    allObjects.push(arch)
+  };
+
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
+
+  deferredLlvmUnits = plan.llvmUnits.filter(u ->
+    !u.inlineSkipHelpers.isEmpty()
+  );
+  for (st in deferredLlvmStamps(plan, prepared.options)) {
+    allObjectHashes.push(st)
+  };
 
   toolchainInfo = BuildManifest.ToolchainInfo(
     prepared.options.skcVersion,
@@ -5924,6 +6428,11 @@ fun assembleFromStages(
     0,
     0,
     0,
+    0,
+    0,
+    deferredLlvmUnits,
+    Some(prepared.options),
+    moduleOutputsMap.chill(),
   )
 }
 

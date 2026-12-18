@@ -10,12 +10,12 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 RUN_SH = TOOLS.parent / "tests" / "reactive" / "codegen" / "run.sh"
 
-# Split *.sk.in fixtures into balanced round-robin batches (~20-30s each with
-# 21 fixtures at ~7-8s per skc compilation) so run_backend_tests.py fans them
-# out across --jobs 8 without excessive subprocess startup overhead.
+# Split *.sk.in fixtures into balanced round-robin batches (~20-34s each with
+# 21 fixtures at ~7-11s per skc compilation) so run_backend_tests.py fans them
+# out across workers without excessive subprocess startup overhead.
 FIXTURE_BATCH_COUNT = 7
 
-# Balanced grouping of run.sh's CLI/special checks (~20-32s per group in o0
+# Balanced grouping of run.sh's CLI/special checks (~20-45s per group in o0
 # mode). test_run_backend_tests.py asserts this covers every `cli:*` case
 # reported by `run.sh --list` with no omissions or duplicates.
 CLI_GROUPS = (
@@ -27,9 +27,12 @@ CLI_GROUPS = (
         ),
     ),
     (
-        "emit_and_link",
+        "no_link",
+        ("cli:no-link",),
+    ),
+    (
+        "emit_artifacts",
         (
-            "cli:no-link",
             "cli:emit-sklib",
             "cli:emit-cdylib",
             "cli:emit-llvm-ir",

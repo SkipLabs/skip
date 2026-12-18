@@ -563,7 +563,7 @@ fun applyDiffStrategy(
           newRoot.update();
           !dir = newRoot.unsafeGetEagerDir(table.dirName);
         };
-        !seenPks = seenPks.set(pk);
+        !seenPks = seenPks.set(pk)
       | None() -> void
       };
       if (row.repeat < 1) {
@@ -839,14 +839,21 @@ fun buildDiffChain(
       };
       acks
     } catch {
-    | exn ->
-      writer = mutable Debug.BufferedWriter(print_raw, 4096);
-      for (tdiff in tableDiffs) {
-        nack(writer, tdiff)
-      };
-      writer.flush();
-      throw exn
+    | exn -> throw DiffNacked(tableDiffs, exn)
     }
+  }
+}
+
+private class DiffNacked(
+  tableDiffs: Array<FinalTableDiff>,
+  err: Exception,
+) extends Exception {
+  fun getMessage(): String {
+    this.err.getMessage()
+  }
+
+  fun cause(): ?Exception {
+    Some(this.err)
   }
 }
 
@@ -966,7 +973,7 @@ fun replayDiff<S: frozen>(
 
         | Some(
           DiffParsingState(tableDiffs, currentDiff),
-        ) if (String.getByte(line, 0) == 94) -> // startsWith("^")
+        ) if (line != "" && String.getByte(line, 0) == 94) -> // startsWith("^")
           (table, snapshot) = parseHeader(context, line);
           schema = schemas.maybeGet(table.name.toString());
           currentDiff.!lineEnd = lineIdx;
@@ -980,7 +987,7 @@ fun replayDiff<S: frozen>(
 
         | Some(
           DiffParsingState(tableDiffs, currentDiff),
-        ) if (String.getByte(line, 0) == 58) -> // startsWith(":")
+        ) if (line != "" && String.getByte(line, 0) == 58) -> // startsWith(":")
           currentDiff.!lineEnd = lineIdx + 1;
           tableDiffs.push(currentDiff);
           checkpoint = parseCheckpoint(line);
@@ -1026,9 +1033,18 @@ fun replayDiff<S: frozen>(
       rawOpt.each(print_raw);
       SKDB.printConsumeDiffResponse(acks);
       flushStdout();
-      fatalErrOpt.each(msg -> invariant_violation(msg));
+      fatalErrOpt.each(msg -> print_error(msg));
       !shouldStop
     | Failure(SKDB.IgnoreAndContinue _) ->
+      flushStdout();
+      true
+    | Failure(DiffNacked(tableDiffs, err)) ->
+      writer = mutable Debug.BufferedWriter(print_raw, 4096);
+      for (tdiff in tableDiffs) {
+        nack(writer, tdiff)
+      };
+      writer.flush();
+      print_error(err.getMessage());
       flushStdout();
       true
     | Failure(exn) ->

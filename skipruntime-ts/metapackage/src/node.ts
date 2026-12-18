@@ -6,6 +6,7 @@ import {
   type SkipService,
 } from "@skipruntime/core";
 import type {
+  InitServiceFn,
   InitServiceOptions,
   ResolvedRuntime,
   RuntimeBackend,
@@ -21,19 +22,43 @@ export type {
   RuntimeLoaders,
 } from "./types.js";
 
-const defaultLoadNative = () => import("@skipruntime/native");
+const NATIVE_MODULE = "@skipruntime/native";
+const defaultLoadNative = () =>
+  import(
+    /* @vite-ignore */ /* webpackIgnore: true */ NATIVE_MODULE
+  ) as Promise<{
+    initService: InitServiceFn;
+  }>;
 const defaultLoadWasm = () => import("@skipruntime/wasm");
+
+function isNativeSpecifier(specifier: string): boolean {
+  return (
+    specifier === "@skipruntime/native" ||
+    specifier.startsWith("@skipruntime/native/") ||
+    specifier.includes("skip_runtime.node")
+  );
+}
 
 function isModuleNotFoundError(err: unknown): boolean {
   if (typeof err !== "object" || err === null || !("code" in err)) {
     return false;
   }
   const code = (err as { code?: unknown }).code;
-  return (
-    code === "ERR_MODULE_NOT_FOUND" ||
-    code === "MODULE_NOT_FOUND" ||
-    code === "ENOENT"
-  );
+  if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") {
+    return false;
+  }
+  const specifier = (err as { specifier?: unknown }).specifier;
+  if (typeof specifier === "string") {
+    return isNativeSpecifier(specifier);
+  }
+  const message = (err as { message?: unknown }).message;
+  if (typeof message === "string") {
+    const match = /Cannot find (?:package|module) '([^']+)'/.exec(message);
+    if (match?.[1] !== undefined) {
+      return isNativeSpecifier(match[1]);
+    }
+  }
+  return true;
 }
 
 /**

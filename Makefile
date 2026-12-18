@@ -115,6 +115,10 @@ check-tscert:
 check-sh:
 	bin/check-sh.sh
 
+.PHONY: check-c
+check-c:
+	bin/check-c.sh
+
 .PHONY: clean
 clean:
 	rm -Rf build
@@ -141,7 +145,9 @@ fmt-js: # Keep in sync with bin/git_hooks/check_format.sh
 
 .PHONY: fmt-py
 fmt-py: # Keep in sync with bin/git_hooks/check_format.sh
-	pip install -q --break-system-packages black==$(BLACK_VERSION) && black --quiet --line-length 80 .
+	@python3 -c 'import importlib.metadata, sys; sys.exit(0 if importlib.metadata.version("black") == sys.argv[1] else 1)' "$(BLACK_VERSION)" 2>/dev/null || \
+		pip install -q --break-system-packages black==$(BLACK_VERSION)
+	black --quiet --line-length 80 .
 
 .PHONY: fmt
 fmt: fmt-sk fmt-c fmt-js fmt-py # Keep in sync with bin/git_hooks/check_format.sh

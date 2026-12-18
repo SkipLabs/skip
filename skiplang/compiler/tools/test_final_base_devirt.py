@@ -183,7 +183,7 @@ untracked fun main(): void {
                     "InvSub2<Int, String>",
                     "Array.ValuesIterator<Animal>",
                     "genCat::Generator",
-                    "Iterator::concat::Generator<Animal, Animal>",
+                    "Iterator.ConcatIterator<Animal>",
                     "Iterator.MapIterator<Animal, String>",
                 )
             )
@@ -196,7 +196,7 @@ untracked fun main(): void {
             "InvSub1<Int>",
             "InvSub2<Int, String>",
             "Array.ValuesIterator<Animal>",
-            "Iterator::concat::Generator<Animal, Animal>",
+            "Iterator.ConcatIterator<Animal>",
             "Iterator.MapIterator<Animal, String>",
         ):
             self.assertIn(cls, target_vtables, f"Missing vtable for {cls}")

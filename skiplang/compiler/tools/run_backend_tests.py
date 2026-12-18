@@ -34,35 +34,40 @@ COMPILER_SELECTORS = (
     "SKC_FUNCTION_TEST_COMPILER",
 )
 
+# Default per-skc clang++/lld worker cap when running multiple test units
+# concurrently (--jobs > 1), avoiding jobs * 8 thread oversubscription.
+DEFAULT_CONCURRENT_COMPILE_WORKERS = "2"
+
 # A line of unittest's --durations report: "0.022s     test_a (module.Class.test_a)".
 DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
 
-# Summed test seconds per module in CircleCI's backend-regressions job, plus
+# Summed test seconds per module in the backend-regressions job, plus
 # this runner's own pure-Python tests. Used by --shard to balance shards and by
-# the local pool to start heavy modules' tests first. Refresh from the
-# "Modules by elapsed time" block of each shard's log when a module's time
-# changes a lot or a module is added.
+# the local pool to start heavy units first (LPT by expected_seconds / units).
+# Refresh from the "Modules by elapsed time" block of each shard's log when a
+# module's time changes a lot or a module is added.
 EXPECTED_SECONDS = {
-    "test_reactive_backend": 546.1,
-    "test_reactive_backend_opt": 321.8,
-    "test_archive_metadata_cache": 297.0,
-    "test_archive_index": 193.0,
-    "test_reactive_incremental": 180.9,
-    "test_ffi_value_class_returns": 178.4,
-    "test_release_pipeline": 100.0,
-    "test_final_base_devirt": 88.3,
-    "test_context_graph_pipeline": 60.0,
-    "test_reactive_mode_parity": 46.4,
-    "test_hot_reload": 30.0,
-    "test_reactive_sklib_incremental": 28.0,
-    "test_subprocess_capture_pipes": 21.1,
-    "test_bootstrap_modules": 0.7,
-    "test_run_backend_tests": 0.5,
+    "test_reactive_backend": 495.2,
+    "test_archive_metadata_cache": 245.0,
+    "test_reactive_backend_opt": 221.0,
+    "test_reactive_incremental": 169.0,
+    "test_hot_reload": 165.1,
+    "test_release_pipeline": 158.5,
+    "test_archive_index": 150.7,
+    "test_context_graph_pipeline": 86.3,
+    "test_final_base_devirt": 78.2,
+    "test_ffi_value_class_returns": 58.9,
+    "test_reactive_mode_parity": 48.7,
+    "test_reactive_sklib_incremental": 41.8,
+    "test_subprocess_capture_pipes": 26.6,
+    "test_bootstrap_modules": 1.2,
+    "test_run_backend_tests": 0.6,
+    "test_branch_replay": 0.4,
     "test_persistent_census": 0.3,
-    "test_branch_replay": 0.3,
-    "test_incremental_profile": 0.2,
+    "test_incremental_profile": 0.3,
     "test_promote_cgus": 0.2,
+    "test_prebatch_invalid_tests": 0.1,
     "test_parallel_clang_accounting": 0.1,
     "test_llvm_artifact_diff": 0.1,
 }
@@ -184,9 +189,53 @@ def discover_module_units(module, tools, split_methods=True):
             sys.path.remove(tools_str)
 
 
+def order_units_lpt(module_units, expected=None):
+    """Order discovered `(module, target)` units longest-unit-first (LPT).
+
+    Estimates each unit's wall time as `expected_seconds(module) / len(units)`
+    so heavy units (e.g. `test_hot_reload` scenarios) launch at t=0 rather than
+    trailing behind multi-unit modules whose individual methods are shorter.
+    """
+    ordered_groups = sorted(
+        module_units.items(),
+        key=lambda item: (
+            -expected_seconds(item[0], expected) / max(1, len(item[1])),
+            -expected_seconds(item[0], expected),
+            item[0],
+        ),
+    )
+    units = []
+    for _, mod_units in ordered_groups:
+        units.extend(mod_units)
+    return units
+
+
 def dedupe_modules(modules):
     """Deduplicate module names while preserving order."""
     return list(dict.fromkeys(modules))
+
+
+def build_unit_env(
+    base_env,
+    *,
+    jobs,
+    compiler,
+    compiler_bin,
+    sysroot,
+    legacy_compiler=None,
+):
+    """Build the environment passed to each unittest subprocess."""
+    env = dict(base_env, PYTHONDONTWRITEBYTECODE="1")
+    env.update({name: compiler for name in COMPILER_SELECTORS})
+    env["SKC_COMPILER_BIN"] = str(compiler_bin)
+    env["SKC_SYSROOT_DIR"] = str(sysroot)
+    if legacy_compiler:
+        env["SKC_ARCHIVE_LEGACY_COMPILER"] = legacy_compiler
+    if jobs > 1:
+        env.setdefault(
+            "SKC_COMPILE_WORKERS", DEFAULT_CONCURRENT_COMPILE_WORKERS
+        )
+    return env
 
 
 def run_unit(index, module, target, tools, env, root):
@@ -333,29 +382,32 @@ def main():
             return str(path)
 
         compiler = wrapper("skc", args.compiler)
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        env.update({name: compiler for name in COMPILER_SELECTORS})
-        env["SKC_COMPILER_BIN"] = str(args.compiler.resolve(strict=True))
-        env["SKC_SYSROOT_DIR"] = str(libraries)
-        if args.legacy_compiler:
-            env["SKC_ARCHIVE_LEGACY_COMPILER"] = wrapper(
-                "legacy-skc", args.legacy_compiler
-            )
+        legacy_compiler = (
+            wrapper("legacy-skc", args.legacy_compiler)
+            if args.legacy_compiler
+            else None
+        )
+        env = build_unit_env(
+            os.environ,
+            jobs=args.jobs,
+            compiler=compiler,
+            compiler_bin=args.compiler.resolve(strict=True),
+            sysroot=libraries,
+            legacy_compiler=legacy_compiler,
+        )
         started = time.monotonic()
         failed, durations, summary = [], [], []
-        ordered_modules = sorted(
-            modules, key=lambda m: (-expected_seconds(m), m)
-        )
-        units = []
+        module_units = {}
         module_expected_counts = {}
-        for module in ordered_modules:
+        for module in sorted(modules):
             mod_units = discover_module_units(
                 module,
                 tools,
                 split_methods=expected_seconds(module) >= MIN_SPLIT_SECONDS,
             )
+            module_units[module] = mod_units
             module_expected_counts[module] = len(mod_units)
-            units.extend(mod_units)
+        units = order_units_lpt(module_units)
         print(
             f"Running {len(units)} test units across {len(modules)} modules, "
             f"{args.jobs} at a time",

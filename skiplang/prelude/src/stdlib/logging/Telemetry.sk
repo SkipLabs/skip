@@ -45,6 +45,11 @@ private native fun rawActiveTick(): Int;
 @no_alloc
 private native fun rawActiveId(): Int;
 
+@cpp_extern("SKIP_telemetry_dropped_count")
+@debug
+@no_alloc
+private native fun rawDroppedCount(): Int;
+
 @cpp_extern("SKIP_telemetry_start")
 @debug
 @may_alloc
@@ -124,7 +129,7 @@ private native fun rawWorkerTake(): Int;
 
 @cpp_extern("SKIP_telemetry_worker_merge")
 @debug
-@no_alloc
+@may_alloc
 private native fun rawWorkerMerge(handle: Int): void;
 
 @debug
@@ -210,6 +215,11 @@ fun activeTick(): Int {
 @debug
 fun activeId(): Int {
   rawActiveId()
+}
+
+@debug
+fun droppedCount(): Int {
+  rawDroppedCount()
 }
 
 @debug

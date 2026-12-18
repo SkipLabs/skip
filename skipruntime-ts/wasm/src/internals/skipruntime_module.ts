@@ -201,7 +201,7 @@ export interface FromWasm {
   SkipRuntime_Runtime__forkExists(name: ptr<Internal.String>): number;
   SkipRuntime_Runtime__reload(
     service: ptr<Internal.Service>,
-  ): ptr<Internal.CJArray<Internal.CJFloat>>;
+  ): ptr<Internal.CJSON>;
   SkipRuntime_Runtime__closeResourceStreams(
     streams: ptr<Internal.CJArray<Internal.CJString>>,
   ): Handle<Error>;
@@ -426,10 +426,6 @@ interface ToWasm {
   SkipRuntime_AsyncFunction__getInfo(
     fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
   ): ptr<Internal.CJObject>;
-
-  SkipRuntime_deleteAsyncFunction(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-  ): void;
 
   // AsyncCache
 
@@ -729,7 +725,7 @@ export class WasmFromBinding implements FromBinding {
 
   SkipRuntime_Runtime__reload(
     service: Pointer<Internal.Service>,
-  ): Pointer<Internal.CJArray<Internal.CJFloat>> {
+  ): Pointer<Internal.CJSON> {
     return this.fromWasm.SkipRuntime_Runtime__reload(toPtr(service));
   }
 
@@ -895,10 +891,6 @@ class LinksImpl implements Links {
     fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
   ): ptr<Internal.CJObject> {
     return toPtr(this.tobinding.SkipRuntime_AsyncFunction__getInfo(fn));
-  }
-
-  deleteAsyncFunction(fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>) {
-    this.tobinding.SkipRuntime_deleteAsyncFunction(fn);
   }
 
   // AsyncCache
@@ -1235,9 +1227,6 @@ class Manager implements ToWasmManager {
 
     toWasm.SkipRuntime_AsyncFunction__getInfo = wrap(
       links.getInfoOfAsyncFunction.bind(links),
-    );
-    toWasm.SkipRuntime_deleteAsyncFunction = wrap(
-      links.deleteAsyncFunction.bind(links),
     );
 
     // AsyncCache

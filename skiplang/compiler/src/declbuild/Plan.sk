@@ -203,7 +203,7 @@ fun parse(source: String, planPath: String): Plan {
     Array["module", "extern", "c", "llvm", "resource"],
     planPath,
   );
-  planDir = Path.dirname(Path.normalize(planPath));
+  planDir = Path.dirname(Path.resolve(planPath));
 
   modules = mutable Vector<ModuleEntry>[];
   modNames = mutable UnorderedSet<String>[];
@@ -918,11 +918,7 @@ fun fromModules(
   )
 }
 
-fun validateEmitBitcode(
-  emitBitcode: ?String,
-  preLto: Bool,
-  ctx: String,
-): void {
+fun validateEmitBitcode(emitBitcode: ?String, preLto: Bool, ctx: String): void {
   emitBitcode.each(bc -> {
     trimmed = bc.trim();
     if (

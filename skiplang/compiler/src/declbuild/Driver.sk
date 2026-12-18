@@ -9,6 +9,66 @@
 
 module BuildDriver;
 
+fun makeBuildOptions(
+  config: Config.Config,
+  objDir: String,
+): BuildRunner.BuildOptions {
+  rtSearchDirs = mutable Vector<String>[];
+  seenRtDirs = mutable Set<String>[];
+  pushRtDir = (dir: String) -> {
+    norm = Path.normalize(dir);
+    if (!norm.isEmpty() && seenRtDirs.maybeInsert(norm)) {
+      rtSearchDirs.push(norm)
+    }
+  };
+  // 1. If an explicit `libskip_runtime*.a` archive path (with a directory)
+  // is linked, restrict `.bc` lookup strictly to its directory so a debug
+  // build never picks up a release `.bc` from another directory or sysroot.
+  hasExplicitRuntimeDir = false;
+  for (lib in config.static_libraries) {
+    base = Path.basename(lib);
+    if (
+      base == "libskip_runtime.a" ||
+      base == "libskip_runtime64.a" ||
+      base == "libskip_runtime32.a"
+    ) {
+      if (lib.contains("/")) {
+        !hasExplicitRuntimeDir = true;
+        pushRtDir(Path.dirname(lib))
+      }
+    }
+  };
+  if (!hasExplicitRuntimeDir) {
+    // 2. Otherwise prefer the directory of the active `libstd.sklib`.
+    config.dependencies.maybeGet("std").each(dep -> {
+      if (dep.i0.contains("/")) {
+        pushRtDir(Path.dirname(dep.i0))
+      }
+    });
+    // 3. Fall back to remaining static library directories and sklib paths.
+    for (lib in config.static_libraries) {
+      if (lib.contains("/")) {
+        pushRtDir(Path.dirname(lib))
+      }
+    };
+    for (sp in config.sklib_search_paths) {
+      pushRtDir(sp)
+    }
+  };
+  BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
+    release => config.release,
+    optLevel => config.optLevel,
+    debugInfo => config.debugInfo,
+    pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
+    verbose => config.verbose,
+    sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
+    runtimeSearchDirs => rtSearchDirs.toArray(),
+    runtimeSearchStrict => hasExplicitRuntimeDir,
+    skcVersion => skcShortVersion(),
+    mcpu => config.mcpu,
+  }
+}
+
 fun prepareCompile(
   context: mutable SKStore.Context,
   config: Config.Config,
@@ -25,60 +85,7 @@ fun prepareCompile(
   };
   res = try {
     objDir = `${config.output}.declbuild`;
-    rtSearchDirs = mutable Vector<String>[];
-    seenRtDirs = mutable Set<String>[];
-    pushRtDir = (dir: String) -> {
-      norm = Path.normalize(dir);
-      if (!norm.isEmpty() && seenRtDirs.maybeInsert(norm)) {
-        rtSearchDirs.push(norm)
-      }
-    };
-    // 1. If an explicit `libskip_runtime*.a` archive path (with a directory)
-    // is linked, restrict `.bc` lookup strictly to its directory so a debug
-    // build never picks up a release `.bc` from another directory or sysroot.
-    hasExplicitRuntimeDir = false;
-    for (lib in config.static_libraries) {
-      base = Path.basename(lib);
-      if (
-        base == "libskip_runtime.a" ||
-        base == "libskip_runtime64.a" ||
-        base == "libskip_runtime32.a"
-      ) {
-        if (lib.contains("/")) {
-          !hasExplicitRuntimeDir = true;
-          pushRtDir(Path.dirname(lib))
-        }
-      }
-    };
-    if (!hasExplicitRuntimeDir) {
-      // 2. Otherwise prefer the directory of the active `libstd.sklib`.
-      config.dependencies.maybeGet("std").each(dep -> {
-        if (dep.i0.contains("/")) {
-          pushRtDir(Path.dirname(dep.i0))
-        }
-      });
-      // 3. Fall back to remaining static library directories and sklib paths.
-      for (lib in config.static_libraries) {
-        if (lib.contains("/")) {
-          pushRtDir(Path.dirname(lib))
-        }
-      };
-      for (sp in config.sklib_search_paths) {
-        pushRtDir(sp)
-      }
-    };
-    opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
-      release => config.release,
-      optLevel => config.optLevel,
-      debugInfo => config.debugInfo,
-      pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
-      verbose => config.verbose,
-      sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
-      runtimeSearchDirs => rtSearchDirs.toArray(),
-      runtimeSearchStrict => hasExplicitRuntimeDir,
-      skcVersion => skcShortVersion(),
-      mcpu => config.mcpu,
-    };
+    opts = makeBuildOptions(config, objDir);
     // One-shot compiler contexts enforce write-after-read guardrails and never
     // persist state.db; run BuildRunner in an ephemeral incremental Context so
     // its multi-wave extern/depfile passes work and /declbuild/ scratch is
@@ -117,6 +124,30 @@ fun prepareCompile(
   (effectiveConfig, Some(res))
 }
 
+fun dedupPathsFirstSeen(paths: Array<String>): Array<String> {
+  out = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  for (p in paths) {
+    norm = Path.normalize(p);
+    if (seen.maybeInsert(norm)) out.push(p)
+  };
+  out.toArray()
+}
+
+fun dedupPathsLastSeen(paths: Array<String>): Array<String> {
+  rev = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  i = paths.size() - 1;
+  while (i >= 0) {
+    p = paths[i];
+    norm = Path.normalize(p);
+    if (seen.maybeInsert(norm)) rev.push(p);
+    !i = i - 1
+  };
+  rev.reverse();
+  rev.toArray()
+}
+
 fun enrichConfigFromBuildResult(
   config: Config.Config,
   res: BuildRunner.BuildResult,
@@ -130,25 +161,60 @@ fun enrichConfigFromBuildResult(
       message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
     }
   };
-  inputFiles = if (config.emit == "sklib" && declOwnsLib) {
+  if (
+    config.emit == "sklib" &&
+    !res.skipModules.isEmpty() &&
+    !declOwnsLib &&
+    config.input_files.isEmpty()
+  ) {
+    avail = res.skipModules.map(m -> `'${m.moduleName}'`).join(", ");
+    libName = config.lib_name.default("");
+    throw SkipError.CompileFailureException{
+      message => `--sklib-name '${libName}' does not match any module in the declarative plan (available: ${avail})\n`,
+    }
+  };
+  if (config.emit == "sklib" && !res.deferredLlvmUnits.isEmpty()) {
+    blocked = if (declOwnsLib) {
+      libName = config.lib_name.fromSome();
+      res.deferredLlvmUnits.filter(u -> u.moduleName == libName)
+    } else {
+      res.deferredLlvmUnits
+    };
+    if (!blocked.isEmpty()) {
+      names = blocked.map(u -> `'${u.unitName}'`).join(", ");
+      throw SkipError.CompileFailureException{
+        message => `Cannot emit .sklib for module with deferred [[llvm]] unit(s) using inline-skip-helpers (${names})\n`,
+      }
+    }
+  };
+  (inputFiles, declPreambles, declObjects, declLinkArgs) = if (
+    config.emit == "sklib" &&
+    declOwnsLib
+  ) {
     libName = config.lib_name.fromSome();
     out = mutable Vector<String>[];
     for (m in res.skipModules) {
       if (m.moduleName != libName) continue;
       for (sf in m.skipFiles) {
         norm = Path.normalize(sf);
-        out.push(config.cwd.makeRelative(norm))
+        out.push(config.cwd.makeRelativeResolved(norm))
       }
     };
-    out.toArray()
+    modOut = res.moduleOutputs.maybeGet(libName) match {
+    | Some(mo) -> mo
+    | None() -> BuildRunner.ModuleBuildOutputs(Array[], Array[], Array[])
+    };
+    (out.toArray(), modOut.preambles, modOut.objectFiles, modOut.linkArgs)
   } else {
-    config.input_files
+    (config.input_files, res.preambles, res.objectFiles, res.linkArgs)
   };
   config with {
     input_files => inputFiles,
-    preambles => config.preambles.concat(res.preambles),
-    static_libraries => config.static_libraries.concat(res.objectFiles),
-    link_args => config.link_args.concat(res.linkArgs),
+    preambles => Preamble.mergePreamblePaths(config.preambles, declPreambles),
+    static_libraries => dedupPathsLastSeen(
+      config.static_libraries.concat(declObjects),
+    ),
+    link_args => config.link_args.concat(declLinkArgs),
   }
 }
 

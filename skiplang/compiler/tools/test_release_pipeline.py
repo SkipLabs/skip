@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -35,11 +36,14 @@ untracked fun main(): void {
         self.source.write_text(self.SOURCE)
         self.iteration = 0
 
-    def compile(self, name, *flags, success=True):
+    def compile(self, name, *flags, success=True, extra_env=None):
         stamp = 946684800 + self.iteration
         os.utime(self.source, (stamp, stamp))
         self.iteration += 1
         binary = self.root / name
+        env = dict(os.environ, SKC_TIME_PHASES="1", SKSTORE_PROFILE="1")
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
             [
                 os.environ["SKC_FUNCTION_TEST_COMPILER"],
@@ -55,7 +59,7 @@ untracked fun main(): void {
             text=True,
             capture_output=True,
             timeout=180,
-            env=dict(os.environ, SKC_TIME_PHASES="1", SKSTORE_PROFILE="1"),
+            env=env,
         )
         if success:
             self.assertEqual(result.returncode, 0, result.stderr[-16000:])
@@ -98,6 +102,45 @@ untracked fun main(): void {
             + 1 : lines.index("---LINK_ARGS_END---")
         ]
         self.assertFalse(binary.exists())
+        subprocess.run(command, check=True, capture_output=True, timeout=180)
+        self.assertEqual(subprocess.check_output([binary]), b"23")
+
+    def test_compile_workers_bounds_lld_threads_and_thinlto(self):
+        if sys.platform == "darwin":
+            self.skipTest("ELF ld.lld thread/ThinLTO flags are Linux-only")
+        binary, result = self.compile(
+            "workers-plan",
+            "--one-shot",
+            "--no-link",
+            extra_env={"SKC_COMPILE_WORKERS": "4"},
+        )
+        lines = result.stdout.splitlines()
+        command = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        self.assertIn("-Wl,--threads=4", command)
+        self.assertIn("-Wl,--thinlto-jobs=4", command)
+        subprocess.run(command, check=True, capture_output=True, timeout=180)
+        self.assertEqual(subprocess.check_output([binary]), b"23")
+
+    def test_no_thinlto_skips_lto_flags_and_links(self):
+        binary, result = self.compile(
+            "no-thinlto-plan", "--one-shot", "--no-thinlto", "--no-link"
+        )
+        lines = result.stdout.splitlines()
+        command = lines[
+            lines.index("---LINK_ARGS_BEGIN---")
+            + 1 : lines.index("---LINK_ARGS_END---")
+        ]
+        self.assertNotIn("-flto=thin", command)
+        self.assertFalse(
+            any(
+                arg.startswith("-Wl,--thinlto") or arg.startswith("--thinlto")
+                for arg in command
+            ),
+            command,
+        )
         subprocess.run(command, check=True, capture_output=True, timeout=180)
         self.assertEqual(subprocess.check_output([binary]), b"23")
 
@@ -282,6 +325,52 @@ untracked fun main(): void {
             outputs[mode] = subprocess.check_output([binary])
         self.assertEqual(outputs["oneshot"], b"skip:1.2.3:true:false:true")
         self.assertEqual(outputs["oneshot"], outputs["persistent"])
+
+    def test_emit_llvm_ir_units_matches_full_build_and_skips_objects(self):
+        full_bin, _ = self.compile("ir-units-full", "--one-shot")
+        self.assertEqual(subprocess.check_output([full_bin]), b"23")
+
+        ir_out, _ = self.compile(
+            "ir-units-only", "--one-shot", "--emit=llvm-ir-units"
+        )
+        self.assertFalse(
+            ir_out.exists(),
+            "--emit=llvm-ir-units must not produce a linked binary",
+        )
+        full_objs = Path(f"{full_bin}.objs")
+        ir_objs = Path(f"{ir_out}.objs")
+        self.assertTrue(ir_objs.is_dir())
+        self.assertEqual(
+            list(ir_objs.glob("*.o")),
+            [],
+            "--emit=llvm-ir-units must skip clang++ object compilation",
+        )
+        full_lls = sorted(p.name for p in full_objs.glob("*.ll"))
+        ir_lls = sorted(p.name for p in ir_objs.glob("*.ll"))
+        self.assertGreater(len(ir_lls), 0)
+        self.assertEqual(ir_lls, full_lls)
+        for name in ir_lls:
+            self.assertEqual(
+                (ir_objs / name).read_bytes(),
+                (full_objs / name).read_bytes(),
+                f"IR unit mismatch for {name}",
+            )
+
+        # Incremental --init/--data with --emit=llvm-ir-units refreshes a
+        # deleted .ll unit without invoking clang++ or the linker.
+        db = self.root / "ir-units.db"
+        inc_out, _ = self.compile(
+            "ir-units-inc", "--init", str(db), "--emit=llvm-ir-units"
+        )
+        inc_objs = Path(f"{inc_out}.objs")
+        first_ll = sorted(inc_objs.glob("*.ll"))[0]
+        expected_bytes = first_ll.read_bytes()
+        first_ll.unlink()
+        self.compile("ir-units-inc", "--data", str(db), "--emit=llvm-ir-units")
+        self.assertTrue(first_ll.is_file())
+        self.assertEqual(first_ll.read_bytes(), expected_bytes)
+        self.assertEqual(list(inc_objs.glob("*.o")), [])
+        self.assertFalse(inc_out.exists())
 
 
 if __name__ == "__main__":

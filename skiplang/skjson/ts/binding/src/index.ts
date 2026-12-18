@@ -104,18 +104,140 @@ export type DepSafe =
  */
 export type DepSafeOf<T> = T extends object ? T & Managed : T;
 
+function isPlainObject(value: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isDeeplyFrozen(value: unknown, seen = new Set<object>()): boolean {
+  if (
+    typeof value == "boolean" ||
+    typeof value == "number" ||
+    typeof value == "bigint" ||
+    typeof value == "string" ||
+    typeof value == "symbol"
+  ) {
+    return true;
+  }
+  if (typeof value !== "object") {
+    return false;
+  }
+  if (value === null) {
+    return true;
+  }
+  if (isObjectProxy(value)) {
+    return true;
+  }
+  if (isSkManaged(value) && !Array.isArray(value) && !isPlainObject(value)) {
+    return true;
+  }
+  if (!Array.isArray(value) && !isPlainObject(value)) {
+    return false;
+  }
+  if (!Object.isFrozen(value)) {
+    return false;
+  }
+  if (seen.has(value)) {
+    return true;
+  }
+  seen.add(value);
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !("value" in desc)) {
+      return false;
+    }
+    if (!isDeeplyFrozen(desc.value, seen)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasObjectProxy(value: unknown, seen = new Set<object>()): boolean {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  if (isObjectProxy(value)) {
+    return true;
+  }
+  if (!Array.isArray(value) && !isPlainObject(value)) {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && "value" in desc && hasObjectProxy(desc.value, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cloneFrozenWithProxies<T>(
+  value: T,
+  cloned = new Map<object, object>(),
+): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (isObjectProxy(value)) {
+    return deepFreeze(value.clone()) as T;
+  }
+  if (!Array.isArray(value) && !isPlainObject(value)) {
+    return value;
+  }
+  const existing = cloned.get(value);
+  if (existing !== undefined) {
+    return existing as T;
+  }
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    cloned.set(value, copy);
+    for (const elt of value) {
+      copy.push(cloneFrozenWithProxies(elt, cloned));
+    }
+    return freezeSkManaged(tagSkManaged(copy)) as unknown as T;
+  }
+  const copy = Object.create(
+    Object.getPrototypeOf(value) as object | null,
+  ) as Record<PropertyKey, unknown>;
+  cloned.set(value, copy);
+  for (const key of Reflect.ownKeys(value)) {
+    if (key === sk_managed) continue;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && "value" in desc) {
+      Object.defineProperty(copy, key, {
+        value: cloneFrozenWithProxies(desc.value, cloned),
+        enumerable: desc.enumerable ?? true,
+        writable: false,
+        configurable: false,
+      });
+    }
+  }
+  return freezeSkManaged(tagSkManaged(copy)) as unknown as T;
+}
+
 export function checkOrCloneParam<T>(value: T): T {
   if (
     typeof value == "boolean" ||
     typeof value == "number" ||
-    typeof value == "string"
+    typeof value == "bigint" ||
+    typeof value == "string" ||
+    typeof value == "symbol"
   )
     return value;
   if (typeof value == "object") {
     if (value === null) return value;
-    if (isObjectProxy(value)) return value.clone() as T;
-    if (isSkManaged(value)) return value;
-    throw new Error("Invalid object: must be deep-frozen.");
+    if (isObjectProxy(value)) return deepFreeze(value.clone()) as T;
+    if (isDeeplyFrozen(value)) {
+      return hasObjectProxy(value) ? cloneFrozenWithProxies(value) : value;
+    }
+    throw new Error(
+      "Invalid parameter: object parameters must be managed by Skip or deep-frozen with `deepFreeze()` before being passed to a Mapper, Reducer, or LazyCompute.",
+    );
   }
   throw new Error(`'${typeof value}' cannot be deep-frozen.`);
 }
@@ -127,7 +249,7 @@ export function checkOrCloneParam<T>(value: T): T {
  * The object is then not only _immutable_ but also _constant_.
  * Note that as a result all objects reachable from the parameter will be frozen and no longer mutable or extensible, even from other references.
  *
- * The argument object and all its properties, recursively, must not already be frozen by `Object.freeze` (or else `deepFreeze` cannot mark them deep-frozen).
+ * Plain objects and arrays that are already deeply frozen with `Object.freeze()` are accepted as-is; partially frozen objects and frozen non-plain objects cannot be deep-frozen.
  * Undefined, function (and hence class) values cannot be deep-frozen.
  *
  * The primary use for this function is to satisfy the requirement that all parameters to Skip `Mapper` or `Reducer` constructors must be dependency-safe: objects that have not been constructed by Skip can be passed to `deepFreeze()` before passing them to a `Mapper` or `Reducer` constructor.
@@ -136,6 +258,8 @@ export function checkOrCloneParam<T>(value: T): T {
  * @param value - The object to deep-freeze.
  * @returns The same object that was passed in.
  */
+export function deepFreeze<T extends object>(value: T): T & Managed;
+export function deepFreeze<T>(value: T): T & DepSafe;
 export function deepFreeze<T>(value: T): T & DepSafe {
   if (
     typeof value == "boolean" ||
@@ -151,6 +275,9 @@ export function deepFreeze<T>(value: T): T & DepSafe {
     } else if (isSkManaged(value)) {
       return value;
     } else if (Object.isFrozen(value)) {
+      if (isDeeplyFrozen(value)) {
+        return value as T & DepSafe;
+      }
       throw new Error(`Cannot deep-freeze an Object.frozen value.`);
     } else if (Array.isArray(value)) {
       for (const elt of value) {
@@ -329,7 +456,7 @@ function interpretPointer<T extends Internal.CJSON>(
       const array = Array.from({ length }, (_, idx) =>
         interpretPointer(binding, binding.SKIP_SKJSON_at(aPtr, idx)),
       );
-      return tagSkManaged(array);
+      return freezeSkManaged(tagSkManaged(array));
     }
     case Type.Object: {
       const oPtr = binding.SKIP_SKJSON_asObject(pointer);
@@ -414,6 +541,14 @@ class ObjectHandle<T extends Internal.CJSON> {
   }
 }
 
+// Signed 64-bit integer bounds representable as IEEE-754 double:
+// -(2^63) is exact in both IEEE-754 double and int64; +(2^63) is the smallest
+// double strictly above INT64_MAX (2^63 - 1), so finite integers in
+// [INT64_MIN_FLOAT, INT64_UPPER_BOUND_FLOAT) convert cleanly to int64 without
+// UB or Wasm trap.
+const INT64_MIN_FLOAT = -9223372036854775808;
+const INT64_UPPER_BOUND_FLOAT = 9223372036854775808;
+
 export function exportJSON(
   binding: Binding,
   value: Exportable,
@@ -423,7 +558,16 @@ export function exportJSON(
   } else if (typeof value == "boolean") {
     return binding.SKIP_SKJSON_createCJBool(value);
   } else if (typeof value == "number") {
-    if (value === Math.trunc(value)) {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${value}' to JSON.`,
+      );
+    }
+    if (
+      value === Math.trunc(value) &&
+      value >= INT64_MIN_FLOAT &&
+      value < INT64_UPPER_BOUND_FLOAT
+    ) {
       return binding.SKIP_SKJSON_createCJInt(value);
     } else {
       return binding.SKIP_SKJSON_createCJFloat(value);

@@ -146,8 +146,9 @@ native value class Float uses Number {
   }
 }
 
-/** Formats a non-negative finite float as the shortest decimal string that
- * round-trips (via Ryu's d2s), in Skip's number-format conventions.
+/** Formats a Float (including negative values, -0.0, inf, -inf, and nan) as
+ * the shortest decimal string that round-trips (via Ryu's d2s), in Skip's
+ * number-format conventions.
  */
 @cpp_extern("SKIP_Float_toStringShortest")
 @alloc("bounded")
@@ -165,14 +166,5 @@ native fun floatFromBitsRaw(bits: Int): Float;
 
 @export("SKIP_floatToString")
 fun floatToString(value: Float): String {
-  if (value.isNaN()) {
-    return "nan";
-  };
-  if (value.toBits().and(0x8000000000000000) != 0) {
-    return "-" + floatToString(-value);
-  };
-  if (value == Float::inf) {
-    return "inf";
-  };
   toStringShortest(value)
 }

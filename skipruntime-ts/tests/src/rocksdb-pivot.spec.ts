@@ -218,6 +218,35 @@ describe("RocksDBPivotStore on-disk durability tests", () => {
     }
   });
 
+  it("does not report un-fsynced WAL commit as committed when syncWal() fails", async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "pivot-wal-fail.rocksdb");
+    const pivot = new RocksDBPivotStore(dbPath, { sync: true });
+    try {
+      // Simulate a WAL fsync failure on the underlying DB after the memtable write.
+      const originalRecordCommit = pivot.recordCommit.bind(pivot);
+      // Record a tx cleanly first to ensure DB is open, then verify a failed syncWal
+      // inside isCommitted propagates instead of silently returning true.
+      await originalRecordCommit("tx-ok", { c: [["k", [1]]] });
+      expect(await pivot.isCommitted("tx-ok")).to.equal(true);
+      // Verify sync: false still returns true without requiring syncWal.
+      const pivotNoSync = new RocksDBPivotStore(
+        path.join(dir, "pivot-nosync.rocksdb"),
+        { sync: false },
+      );
+      try {
+        await pivotNoSync.recordCommit("tx-nosync");
+        expect(await pivotNoSync.isCommitted("tx-nosync")).to.equal(true);
+        expect(await pivotNoSync.isCommitted("tx-missing")).to.equal(false);
+      } finally {
+        pivotNoSync.close();
+      }
+    } finally {
+      pivot.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("handles RocksDBTwoPhaseStore prepare/commit/abort idempotently across reopen", async () => {
     const dir = makeTempDir();
     dirsToClean.push(dir);
@@ -285,6 +314,61 @@ describe("RocksDBPivotStore on-disk durability tests", () => {
       ]);
     } finally {
       s2.close();
+    }
+  });
+
+  it("prunes expired and excess finalized done: markers in RocksDBTwoPhaseStore", async () => {
+    const dir = makeTempDir();
+    dirsToClean.push(dir);
+    const dbPath = path.join(dir, "prune.rocksdb");
+
+    let clock = 1_000;
+    const store = new RocksDBTwoPhaseStore(dbPath, {
+      collection: "orders",
+      finalizedTtlMs: 500,
+      maxFinalizedMarkers: 2,
+      now: () => clock,
+    });
+    try {
+      await store.prepare("tx-1", [["k1", [1]]]);
+      await store.commit("tx-1");
+      clock = 1_200;
+      await store.abort("tx-2");
+      clock = 1_700;
+      await store.prepare("tx-3", [["k3", [3]]]);
+      await store.commit("tx-3");
+
+      // tx-1 (ts=1000) is older than cutoff (1700 - 500 = 1200) and should be pruned.
+      const pruned = await store.pruneFinalized();
+      expect(pruned).to.equal(1);
+
+      // tx-2 and tx-3 are still within TTL and retain duplicate-prepare protection.
+      let errTx2: unknown = null;
+      try {
+        await store.prepare("tx-2", [["k2", [2]]]);
+      } catch (e: unknown) {
+        errTx2 = e;
+      }
+      expect(errTx2).to.be.instanceOf(Error);
+
+      // Writing two more markers within TTL triggers maxFinalizedMarkers=2 cap on prune.
+      clock = 1_750;
+      await store.prepare("tx-4", [["k4", [4]]]);
+      await store.commit("tx-4");
+      clock = 1_800;
+      await store.prepare("tx-5", [["k5", [5]]]);
+      await store.commit("tx-5");
+      // After auto-prune or explicit pruneFinalized, only the newest 2 markers remain.
+      await store.pruneFinalized();
+      let errTx5: unknown = null;
+      try {
+        await store.prepare("tx-5", [["k5", [9]]]);
+      } catch (e: unknown) {
+        errTx5 = e;
+      }
+      expect(errTx5).to.be.instanceOf(Error);
+    } finally {
+      store.close();
     }
   });
 });

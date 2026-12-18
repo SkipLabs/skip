@@ -111,6 +111,7 @@ class MonoidSeqDir<V: File, M: Equality> private {
       dirName => stateDirName,
       creator,
     };
+    context.!newDirs = context.newDirs.add(stateDirName);
     context.setDir(stateDir);
 
     depsDir = TEagerDir::create{
@@ -120,6 +121,7 @@ class MonoidSeqDir<V: File, M: Equality> private {
       dirName => depsDirName,
       creator,
     };
+    context.!newDirs = context.newDirs.add(depsDirName);
     context.setDir(depsDir);
 
     seq = MonoidSeqDir{
@@ -802,6 +804,10 @@ class MonoidSeqDir<V: File, M: Equality> private {
 
 // Convenience wrapper for sequences without custom monoid summaries.
 class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
+  private static fun unitMeasure(): V ~> UnitMonoid {
+    _ ~> UnitMonoid()
+  }
+
   static fun create(
     context: mutable Context,
     fileType: File ~> V,
@@ -814,7 +820,7 @@ class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
         fileType,
         dirName,
         Monoid::unit(),
-        _ ~> UnitMonoid(),
+        static::unitMeasure(),
         initial,
       ),
     )
@@ -830,7 +836,7 @@ class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
       fileType,
       dirName,
       Monoid::unit(),
-      _ ~> UnitMonoid(),
+      static::unitMeasure(),
     ).map(inner -> SeqDir(inner))
   }
 

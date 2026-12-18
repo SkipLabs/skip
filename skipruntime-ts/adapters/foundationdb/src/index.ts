@@ -37,7 +37,7 @@ const COMMITTED_VALUE = "COMMITTED";
 
 // FoundationDB hard protocol limits (10 KB key, 100 KB value, 10 MB tx budget
 // with a conservative safety margin for conflict ranges and mutation framing).
-const FDB_MAX_KEY_BYTES = 10_000;
+const FDB_MAX_KEY_BYTES = 9_999;
 const FDB_MAX_VALUE_BYTES = 100_000;
 const FDB_STAGING_CHUNK_BYTES = 90_000;
 const FDB_STAGING_CHUNK_BYTES_BASE64 = 70_000;
@@ -164,8 +164,43 @@ function doneKey(prefix: string, collection: string, txId: string): string {
   return `${encodeNamespace(prefix)}\x00done\x00${encodeSegment(collection)}\x00${encodeSegment(txId)}`;
 }
 
+function doneTsPrefix(prefix: string, collection: string): string {
+  return `${encodeNamespace(prefix)}\x00done_ts\x00${encodeSegment(collection)}\x00`;
+}
+
+function doneTsPrefixEnd(prefix: string, collection: string): string {
+  return `${encodeNamespace(prefix)}\x00done_ts\x00${encodeSegment(collection)}\x01`;
+}
+
+function padFdbTimestamp(ts: number): string {
+  const clamped = Math.max(0, Math.floor(ts));
+  return String(clamped).padStart(16, "0");
+}
+
+function doneTsKey(
+  prefix: string,
+  collection: string,
+  ts: number,
+  txId: string,
+): string {
+  return `${doneTsPrefix(prefix, collection)}${padFdbTimestamp(ts)}\x00${encodeSegment(txId)}`;
+}
+
 const FDB_DONE_COMMITTED = "C";
 const FDB_DONE_ABORTED = "A";
+const FDB_DEFAULT_FINALIZED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const FDB_DEFAULT_PRUNE_BATCH_SIZE = 100;
+const FDB_AUTO_PRUNE_INTERVAL = 64;
+
+function parseFdbDoneState(raw: string): "C" | "A" | null {
+  if (raw === FDB_DONE_COMMITTED || raw.startsWith(`${FDB_DONE_COMMITTED}:`)) {
+    return FDB_DONE_COMMITTED;
+  }
+  if (raw === FDB_DONE_ABORTED || raw.startsWith(`${FDB_DONE_ABORTED}:`)) {
+    return FDB_DONE_ABORTED;
+  }
+  return null;
+}
 
 function entryKey(prefix: string, collection: string, key: Json): string {
   return `${colPrefix(prefix, collection)}${canonicalJsonStringify(key)}`;
@@ -284,6 +319,18 @@ export interface FoundationDBStoreOptions
   extends FoundationDBPivotStoreOptions {
   /** Logical collection namespace inside the FDB prefix. Defaults to `"default"`. */
   collection?: string;
+  /**
+   * Retention window in milliseconds for `done` finalization markers.
+   * Defaults to 7 days. Set to `0` to disable TTL-based pruning.
+   */
+  finalizedTtlMs?: number;
+  /**
+   * Optional maximum number of retained `done` finalization markers for this
+   * collection. Oldest markers beyond this cap are pruned during sweeps.
+   */
+  maxFinalizedMarkers?: number;
+  /** Optional clock returning epoch milliseconds (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 /**
@@ -545,6 +592,10 @@ export class FoundationDBTwoPhaseStore<
   readonly #prefix: string;
   readonly #collection: string;
   readonly #binary: boolean;
+  readonly #finalizedTtlMs: number;
+  readonly #maxFinalizedMarkers: number;
+  readonly #now: () => number;
+  #opsSincePrune = 0;
 
   constructor(db: FdbDatabaseLike, options: FoundationDBStoreOptions = {}) {
     this.#db = db;
@@ -553,6 +604,10 @@ export class FoundationDBTwoPhaseStore<
     encodeNamespace(this.#prefix);
     encodeSegment(this.#collection);
     this.#binary = options.binaryEncoding ?? true;
+    this.#finalizedTtlMs =
+      options.finalizedTtlMs ?? FDB_DEFAULT_FINALIZED_TTL_MS;
+    this.#maxFinalizedMarkers = options.maxFinalizedMarkers ?? 0;
+    this.#now = options.now ?? (() => Date.now());
   }
 
   /**
@@ -645,6 +700,28 @@ export class FoundationDBTwoPhaseStore<
       }
     }
 
+    const dKeyStr = doneKey(this.#prefix, this.#collection, txId);
+    const dKeyBytes = utf8ByteLength(dKeyStr);
+    if (dKeyBytes > FDB_MAX_KEY_BYTES) {
+      throw new SkipPersistenceError(
+        `FoundationDB finalized-marker key exceeds 10 KB limit for transaction '${txId}'.`,
+      );
+    }
+    const dTsKeyStr = doneTsKey(this.#prefix, this.#collection, 0, txId);
+    const dTsKeyBytes = utf8ByteLength(dTsKeyStr);
+    if (dTsKeyBytes > FDB_MAX_KEY_BYTES) {
+      throw new SkipPersistenceError(
+        `FoundationDB finalized-index key exceeds 10 KB limit for transaction '${txId}'.`,
+      );
+    }
+    stagingClearBytes +=
+      3 * dKeyBytes +
+      32 +
+      FDB_MUTATION_OVERHEAD_BYTES +
+      3 * dTsKeyBytes +
+      utf8ByteLength(txId) +
+      FDB_MUTATION_OVERHEAD_BYTES;
+
     // Validate every final entry key/value and the full commit() transaction budget.
     validateEntriesForFdb(
       this.#prefix,
@@ -653,12 +730,6 @@ export class FoundationDBTwoPhaseStore<
       stagingClearBytes,
     );
 
-    const dKeyStr = doneKey(this.#prefix, this.#collection, txId);
-    if (Buffer.byteLength(dKeyStr, "utf8") > FDB_MAX_KEY_BYTES) {
-      throw new SkipPersistenceError(
-        `FoundationDB finalized-marker key exceeds 10 KB limit for transaction '${txId}'.`,
-      );
-    }
     const pKey = encodeUtf8(pKeyStr, this.#binary);
     const dKey = encodeUtf8(dKeyStr, this.#binary);
     await this.#db.doTransaction(async (tx) => {
@@ -782,10 +853,11 @@ export class FoundationDBTwoPhaseStore<
       doneKey(this.#prefix, this.#collection, txId),
       this.#binary,
     );
+    const markerState = { wrote: false };
     await this.#db.doTransaction(async (tx) => {
       const doneRaw = await tx.get(dKey);
       if (doneRaw != null) {
-        const status = decodeUtf8(doneRaw);
+        const status = parseFdbDoneState(decodeUtf8(doneRaw));
         if (status === FDB_DONE_ABORTED) {
           throw new SkipPersistenceError(
             `Cannot commit transaction '${txId}': already aborted.`,
@@ -852,8 +924,20 @@ export class FoundationDBTwoPhaseStore<
       if (chunkCount > 0) {
         this.#clearChunks(tx, txId, chunkCount);
       }
-      tx.set(dKey, encodeUtf8(FDB_DONE_COMMITTED, this.#binary));
+      const now = this.#now();
+      tx.set(dKey, encodeUtf8(`${FDB_DONE_COMMITTED}:${now}`, this.#binary));
+      tx.set(
+        encodeUtf8(
+          doneTsKey(this.#prefix, this.#collection, now, txId),
+          this.#binary,
+        ),
+        encodeUtf8(txId, this.#binary),
+      );
+      markerState.wrote = true;
     });
+    if (markerState.wrote) {
+      await this.#maybeAutoPrune();
+    }
   }
 
   /**
@@ -872,6 +956,7 @@ export class FoundationDBTwoPhaseStore<
       doneKey(this.#prefix, this.#collection, txId),
       this.#binary,
     );
+    const markerState = { wrote: false };
     await this.#db.doTransaction(async (tx) => {
       const doneRaw = await tx.get(dKey);
       if (doneRaw != null) {
@@ -899,8 +984,115 @@ export class FoundationDBTwoPhaseStore<
       if (chunkCount > 0) {
         this.#clearChunks(tx, txId, chunkCount);
       }
-      tx.set(dKey, encodeUtf8(FDB_DONE_ABORTED, this.#binary));
+      const now = this.#now();
+      tx.set(dKey, encodeUtf8(`${FDB_DONE_ABORTED}:${now}`, this.#binary));
+      tx.set(
+        encodeUtf8(
+          doneTsKey(this.#prefix, this.#collection, now, txId),
+          this.#binary,
+        ),
+        encodeUtf8(txId, this.#binary),
+      );
+      markerState.wrote = true;
     });
+    if (markerState.wrote) {
+      await this.#maybeAutoPrune();
+    }
+  }
+
+  /**
+   * Prune expired or excess `done` finalization markers for this collection in
+   * a bounded transaction.
+   *
+   * @param options - Optional pruning bounds.
+   * @param options.cutoffMs - Optional cutoff timestamp in epoch ms (markers older than this are pruned).
+   * @param options.limit - Maximum markers to delete in this sweep.
+   * @returns The number of finalized markers deleted.
+   */
+  async pruneFinalized(
+    options: { cutoffMs?: number; limit?: number } = {},
+  ): Promise<number> {
+    const limit = options.limit ?? FDB_DEFAULT_PRUNE_BATCH_SIZE;
+    if (limit <= 0) return 0;
+
+    const tsPrefix = doneTsPrefix(this.#prefix, this.#collection);
+    const cutoff =
+      options.cutoffMs ??
+      (this.#finalizedTtlMs > 0 ? this.#now() - this.#finalizedTtlMs : null);
+
+    let pruned = 0;
+    if (cutoff !== null) {
+      const startKey = encodeUtf8(tsPrefix, this.#binary);
+      const endKey = encodeUtf8(
+        `${tsPrefix}${padFdbTimestamp(cutoff)}\x00`,
+        this.#binary,
+      );
+      pruned += await this.#db.doTransaction(async (tx) => {
+        const expired = await tx.getRangeAll(startKey, endKey, { limit });
+        for (const [rawTsKey, rawTxId] of expired) {
+          const txId = decodeUtf8(rawTxId);
+          tx.clear(rawTsKey);
+          tx.clear(
+            encodeUtf8(
+              doneKey(this.#prefix, this.#collection, txId),
+              this.#binary,
+            ),
+          );
+        }
+        return expired.length;
+      });
+    }
+
+    if (this.#maxFinalizedMarkers > 0 && pruned < limit) {
+      const remainingLimit = limit - pruned;
+      const startKey = encodeUtf8(tsPrefix, this.#binary);
+      const endKey = encodeUtf8(
+        doneTsPrefixEnd(this.#prefix, this.#collection),
+        this.#binary,
+      );
+      pruned += await this.#db.doTransaction(async (tx) => {
+        const batch = await tx.getRangeAll(startKey, endKey, {
+          limit: this.#maxFinalizedMarkers + remainingLimit,
+        });
+        const excess = batch.length - this.#maxFinalizedMarkers;
+        if (excess <= 0) return 0;
+        const count = Math.min(excess, remainingLimit);
+        for (let i = 0; i < count; i++) {
+          const [rawTsKey, rawTxId] = batch[i]!;
+          const txId = decodeUtf8(rawTxId);
+          tx.clear(rawTsKey);
+          tx.clear(
+            encodeUtf8(
+              doneKey(this.#prefix, this.#collection, txId),
+              this.#binary,
+            ),
+          );
+        }
+        return count;
+      });
+    }
+
+    return pruned;
+  }
+
+  async #maybeAutoPrune(): Promise<void> {
+    if (this.#finalizedTtlMs <= 0 && this.#maxFinalizedMarkers <= 0) {
+      return;
+    }
+    this.#opsSincePrune++;
+    const interval =
+      this.#maxFinalizedMarkers > 0
+        ? Math.min(FDB_AUTO_PRUNE_INTERVAL, this.#maxFinalizedMarkers)
+        : FDB_AUTO_PRUNE_INTERVAL;
+    if (this.#opsSincePrune < interval) {
+      return;
+    }
+    this.#opsSincePrune = 0;
+    try {
+      await this.pruneFinalized();
+    } catch (_: unknown) {
+      // Best-effort pruning must not fail an already-committed transaction.
+    }
   }
 
   /**

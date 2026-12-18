@@ -4,6 +4,30 @@
 
 module Preamble;
 
+// Canonicalize a preamble path to an absolute, symlink-resolved path when
+// possible so relative and absolute spellings of the same file deduplicate
+// consistently across SKC_PREAMBLE, CLI flags, and declarative build plans.
+fun canonicalPath(path: String): String {
+  abs = Path.resolve(path);
+  FileSystem.realpath(abs).default(abs)
+}
+
+// Merge and deduplicate preamble paths in order using canonical path keys.
+fun mergePreamblePaths(
+  base: Array<String>,
+  extra: Array<String>,
+): Array<String> {
+  out = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  for (p in base) {
+    if (seen.maybeInsert(canonicalPath(p))) out.push(p)
+  };
+  for (p in extra) {
+    if (seen.maybeInsert(canonicalPath(p))) out.push(p)
+  };
+  out.toArray()
+}
+
 // Map a target triple to its LLVM 20 datalayout string for supported targets.
 // Returns None() for unrecognized targets so LLVM derives its own default
 // datalayout from `target triple` instead of risking a mismatch.
@@ -73,7 +97,7 @@ fun isElfLocalExecTls(
   emit: String,
   linkArgs: Array<String> = Array[],
 ): Bool {
-  (emit == "link" || emit == "llvm-ir") &&
+  (emit == "link" || emit == "llvm-ir" || emit == "llvm-ir-units") &&
     !target.startsWith("wasm32") &&
     target.contains("linux") &&
     !linkArgs.any(disablesLocalExecTlsFlag)
@@ -136,12 +160,10 @@ fun rewritePreambleTarget(
     targetHeaders.push(`target datalayout = "${layout}"`)
   );
   targetHeaders.push(`target triple = "${target}"`);
-  prefix
-    .toArray()
-    .concat(headers.toArray())
-    .concat(targetHeaders.toArray())
-    .concat(body.toArray())
-    .join("\n")
+  prefix.extend(headers);
+  prefix.extend(targetHeaders);
+  prefix.extend(body);
+  prefix.join("\n")
 }
 
 module end;

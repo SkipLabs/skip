@@ -127,17 +127,27 @@ unsigned char* decr_heap_end(size_t size) {
 }
 
 #ifdef __wasm__
+static inline uintptr_t sk32_wasm_pages_limit(size_t pages) {
+  if (pages >= 65536U) return UINTPTR_MAX;
+  return (uintptr_t)pages * 65536U;
+}
+
+static inline size_t sk32_wasm_bytes_to_pages(uintptr_t bytes) {
+  if (bytes == 0) return 0;
+  return (size_t)(((bytes - 1U) / 65536U) + 1U);
+}
+
 void SKIP_reanchor_heap_end() {
   size_t cur_pages = __builtin_wasm_memory_size(0);
-  uintptr_t wasm_end = (uintptr_t)cur_pages * 65536U;
+  uintptr_t wasm_end = sk32_wasm_pages_limit(cur_pages);
   if ((uintptr_t)bump_pointer > wasm_end) {
     uintptr_t need_bytes = (uintptr_t)bump_pointer - wasm_end;
-    size_t need_pages = (size_t)((need_bytes + 65535U) / 65536U);
+    size_t need_pages = sk32_wasm_bytes_to_pages(need_bytes);
     if (cur_pages >= 65535U || need_pages > 65535U - cur_pages ||
         __builtin_wasm_memory_grow(0, need_pages) == (size_t)-1) {
       SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
     }
-    wasm_end = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+    wasm_end = sk32_wasm_pages_limit(__builtin_wasm_memory_size(0));
   }
   real_heap_end = (unsigned char*)wasm_end;
   heap_end = real_heap_end;
@@ -153,7 +163,7 @@ void SKIP_skstore_init(uint32_t size) {
   // `size` hint passed by the host.
   (void)size;
   real_heap_end =
-      (unsigned char*)((uintptr_t)__builtin_wasm_memory_size(0) * 65536U);
+      (unsigned char*)sk32_wasm_pages_limit(__builtin_wasm_memory_size(0));
   heap_end = real_heap_end;
   sk_memory_set_grow_hook(sk32_on_memory_grow);
 #else
@@ -331,6 +341,8 @@ void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
   SKIP_throw_cruntime(ERROR_NOT_IMPLEMENTED);
 }
 
+void SKIP_ensure_no_aslr(void) {}
+
 void SKIP_throw_EndOfFile();
 
 int64_t SKIP_posix_isatty(int64_t /* fd */) {
@@ -386,13 +398,15 @@ static void sk32_str_tab_grow(void) {
   char** new_tab = (char**)sk_palloc_noscan(new_cap * sizeof(char*));
   memset(new_tab, 0, new_cap * sizeof(char*));
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    char* entry = old_tab[i];
-    if (entry == NULL) continue;
-    sk_string_t* es = get_sk_string(entry);
-    size_t idx = sk32_str_tab_hash(es->hash, es->size) & mask;
-    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
-    new_tab[idx] = entry;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      char* entry = old_tab[i];
+      if (entry == NULL) continue;
+      sk_string_t* es = get_sk_string(entry);
+      size_t idx = sk32_str_tab_hash(es->hash, es->size) & mask;
+      while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+      new_tab[idx] = entry;
+    }
   }
   sk_persistent_write((char*)new_tab, new_cap * sizeof(char*));
   sk32_str_tab = new_tab;
@@ -611,6 +625,16 @@ void SKIP_js_close(int32_t fd);
 
 void SKIP_posix_close(int64_t fd) {
   SKIP_js_close((int32_t)fd);
+}
+
+int64_t SKIP_posix_file_lock_acquire(char* path, int64_t blocking) {
+  (void)path;
+  (void)blocking;
+  return 0;
+}
+
+void SKIP_posix_file_lock_release(int64_t fd) {
+  (void)fd;
 }
 
 uint32_t SKIP_js_write(uint32_t fd, char* buf, uint32_t len);

@@ -1,0 +1,140 @@
+module Typechecking_BaseRequiredEdgeCases;
+
+// 1. Sub-trait resolving conflict with `from PlainT` still propagates @base_required
+trait PlainBoth {
+  static fun label(): String;
+  const NUM: Int;
+}
+
+trait BaseReqBoth {
+  @base_required
+  static fun label(): String;
+
+  @base_required
+  const NUM: Int;
+}
+
+trait SubFromPlain extends PlainBoth, BaseReqBoth {
+  static fun label from PlainBoth;
+  const NUM from PlainBoth;
+}
+
+base class FromPlainBase uses SubFromPlain {
+  children =
+  | FromPlainChild()
+
+  overridable static fun label(): String {
+    "FromPlainBase"
+  }
+
+  overridable const NUM: Int = 11;
+}
+
+extension class FromPlainChild {
+  static fun label(): String {
+    "FromPlainChild"
+  }
+
+  const NUM: Int = 22;
+}
+
+fun callSubLabel<C: SubFromPlain>(cls: Class<C>): String {
+  cls::label()
+}
+
+fun callSubNum<C: SubFromPlain>(cls: Class<C>): Int {
+  cls::NUM
+}
+
+// 2. Protected @base_required static method & const
+trait ProtReq {
+  @base_required
+  protected static fun secret(): String;
+
+  @base_required
+  protected const SECRET_ID: Int;
+
+  static fun reveal(): String {
+    `${static::secret()}:${static::SECRET_ID}`
+  }
+}
+
+base class ProtBase uses ProtReq {
+  children =
+  | ProtChild()
+
+  protected overridable static fun secret(): String {
+    "base"
+  }
+
+  protected overridable const SECRET_ID: Int = 1;
+}
+
+extension class ProtChild {
+  protected static fun secret(): String {
+    "child"
+  }
+
+  protected const SECRET_ID: Int = 2;
+}
+
+// 3. Macro implementation of @base_required, class(obj), and first-class cls::f
+trait NamedBase {
+  @base_required
+  static fun whoami(): String;
+}
+
+base class MacroBase uses NamedBase {
+  children =
+  | MacroChild()
+
+  overridable static macro fun whoami(): String {
+    #thisClassName
+  }
+}
+
+fun getFn<C: NamedBase>(cls: Class<C>): () -> String {
+  cls::whoami
+}
+
+fun callViaObj<C: NamedBase>(obj: C): String {
+  cls = class(obj);
+  cls::whoami()
+}
+
+// 4. Extension base class providing @base_required implementation
+trait ExtReq {
+  @base_required
+  static fun extVal(): Int;
+}
+
+base class SplitBase uses ExtReq {
+  children =
+  | SplitChild()
+}
+
+extension base class SplitBase {
+  static fun extVal(): Int {
+    77
+  }
+}
+
+fun callExt<C: ExtReq>(cls: Class<C>): Int {
+  cls::extVal()
+}
+
+fun main(): void {
+  print_string(
+    `${callSubLabel(FromPlainBase)},${callSubLabel(
+      FromPlainChild,
+    )},${callSubNum(FromPlainBase)},${callSubNum(FromPlainChild)}`,
+  );
+  print_string(`${ProtBase::reveal()},${ProtChild::reveal()}`);
+  f1 = getFn(MacroBase);
+  f2 = getFn(MacroChild);
+  obj: MacroBase = MacroChild();
+  print_string(`${f1()},${f2()},${callViaObj(obj)}`);
+  print_string(`${callExt(SplitBase)},${callExt(SplitChild)}`)
+}
+
+module end;

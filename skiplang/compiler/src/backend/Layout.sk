@@ -67,7 +67,13 @@ base class LayoutKind uses Equality, Show {
 }
 
 // One scalar stored in an object (or in an array element).
-class Slot(path: String, ty: IR.Ty, scalar: IR.Scalar, offset: Int) {
+class Slot(
+  path: String,
+  ty: IR.Ty,
+  scalar: IR.Scalar,
+  offset: Int,
+  valueRange: ?(Int, Int) = None(),
+) {
   fun size(ptrSize: Int = 8): Int {
     scalarSize(this.scalar, ptrSize)
   }
@@ -85,11 +91,20 @@ class TaggedIntInfo(
   tagBits: Int,
   tagMask: Int,
   fieldPath: String,
+  fieldBits: Int = 64,
+  canOverflow: Bool = true,
+  valueBits: Int = 64,
+  isUnsigned: Bool = false,
+  needsRangeCheck: Bool = false,
 ) uses Equality, Show {
   fun toString(): String {
     `tagged_int(shift=${this.shift}, subtag=${this.subtag}, tag=${
       this.tagBits
-    }, field=${this.fieldPath})`
+    }, field=${this.fieldPath}, bits=${this.fieldBits}, valueBits=${
+      this.valueBits
+    }, unsigned=${this.isUnsigned}, overflow=${this.canOverflow}, rc=${
+      this.needsRangeCheck
+    })`
   }
 }
 
@@ -133,6 +148,14 @@ class ClassLayout(
   // Live @tagged_int concrete subclasses for an abstract base class (sorted by
   // subtag). Empty for non-abstract classes or bases without tagged children.
   taggedSubclasses: Array<TaggedIntSubclass> = Array[],
+  // True on 64-bit targets for an abstract base class whose live concrete
+  // subclasses are exclusively non-overflowing @tagged_int classes (no heap
+  // subclasses and no overflow fallback possible).
+  allTaggedNoOverflow: Bool = false,
+  // Live concrete @tagged_int("bits") subclasses with runtime range checks on
+  // 32-bit targets (where tagged pointers are disabled and `taggedSubclasses`
+  // is empty), so `IR.With` on the base class still enforces width bounds.
+  rangeCheckSubclasses: Array<TaggedIntSubclass> = Array[],
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -179,6 +202,10 @@ class TaggedSeedFile(
   classId: String,
   genericName: String,
   fieldPath: String,
+  fieldBits: Int,
+  inferredBits: Int,
+  isUnsigned: Bool,
+  explicitBits: ?Int,
   // Generic names of all ancestor base classes (excluding the class itself).
   baseGenerics: Array<String>,
   pos: FileRange,
@@ -190,6 +217,8 @@ class TaggedBaseCandidateFile(
   typ: O.GTapply,
   sub: TaggedIntSubclass,
 ) extends SKStore.File
+
+class TaggedHeapCandidateFile(typ: O.GTapply) extends SKStore.File
 
 /*****************************************************************************/
 /* Scalars. */
@@ -225,6 +254,10 @@ fun fieldLeaves(
   t: O.GTapply,
 ): Array<IR.Leaf> {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  gclass.kind match {
+  | O.KTaggedInt _ -> return ReactiveShapes.leaves(context, converter, t)
+  | _ -> void
+  };
   isCppExport = gclass.annotations.contains("@cpp_export");
   orderedFields = if (isCppExport) {
     gclass.fields.sortedBy(f ~> f.index)
@@ -280,7 +313,7 @@ fun pack(
         size = scalarSize(leaf.scalar, ptrSize);
         offset = roundUp(end, size);
         !end = offset + size;
-        Slot(leaf.path, leaf.ty, leaf.scalar, offset)
+        Slot(leaf.path, leaf.ty, leaf.scalar, offset, leaf.valueRange)
       }
     )
   };
@@ -300,7 +333,10 @@ fun pack(
     size = scalarSize(leaf.scalar, ptrSize);
     offset = mask.findOffset(0, size);
     mask.reserve(offset, size);
-    placed.set(leaf.path, Slot(leaf.path, leaf.ty, leaf.scalar, offset))
+    placed.set(
+      leaf.path,
+      Slot(leaf.path, leaf.ty, leaf.scalar, offset, leaf.valueRange),
+    )
   };
   leaves.map(leaf -> placed[leaf.path])
 }
@@ -372,7 +408,7 @@ fun arraySlots(
     !end = offset + size
   };
   leaves.mapWithIndex((i, leaf) ->
-    Slot(leaf.path, leaf.ty, leaf.scalar, offsets[i])
+    Slot(leaf.path, leaf.ty, leaf.scalar, offsets[i], leaf.valueRange)
   )
 }
 
@@ -685,7 +721,35 @@ fun computeTaggedComponents(
     for (i => s in comp) {
       subtag = if (isMulti) i else 0;
       tagBits = subtag.shl(1).or(1);
-      out.push((s, TaggedIntInfo(shift, subtag, tagBits, tagMask, s.fieldPath)))
+      maxInline = 64 - shift;
+      (valueBits, canOverflow, needsRangeCheck) = s.explicitBits match {
+      | Some(n) ->
+        if (n > maxInline) {
+          SkipError.error(
+            s.pos,
+            `@tagged_int("${n}") exceeds the maximum inline width of ${maxInline} bits for a shared base-class hierarchy`,
+          )
+        };
+        (n, false, n < s.inferredBits)
+      | None() -> (s.inferredBits, s.fieldBits > maxInline, false)
+      };
+      out.push(
+        (
+          s,
+          TaggedIntInfo(
+            shift,
+            subtag,
+            tagBits,
+            tagMask,
+            s.fieldPath,
+            s.fieldBits,
+            canOverflow,
+            valueBits,
+            s.isUnsigned,
+            needsRangeCheck,
+          ),
+        ),
+      )
     }
   };
   out.toArray()
@@ -708,6 +772,8 @@ fun layoutOf(
   > = None(),
   taggedInt: ?TaggedIntInfo = None(),
   taggedSubclasses: Array<TaggedIntSubclass> = Array[],
+  allTaggedNoOverflow: Bool = false,
+  rangeCheckSubclasses: Array<TaggedIntSubclass> = Array[],
 ): ClassLayout {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   name = gclass.name.id;
@@ -769,7 +835,7 @@ fun layoutOf(
   | Some(offsets) ->
     byPath = UnorderedMap::createFromItems(offsets);
     fieldLeaves(context, converter, t).map(leaf ->
-      Slot(leaf.path, leaf.ty, leaf.scalar, byPath[leaf.path])
+      Slot(leaf.path, leaf.ty, leaf.scalar, byPath[leaf.path], leaf.valueRange)
     )
   | None() -> objectSlots(context, converter, t, ptrSize)
   };
@@ -828,6 +894,8 @@ fun layoutOf(
     keyInvariantMethodIds,
     taggedInt,
     taggedSubclasses,
+    allTaggedNoOverflow,
+    rangeCheckSubclasses,
   )
 }
 
@@ -846,6 +914,7 @@ fun computeLayout(
   >,
   taggedByClass: SKStore.EHandle<SKStore.SID, TaggedIntInfoFile>,
   liveTaggedPerBase: SKStore.EHandle<SKStore.SID, TaggedBaseCandidateFile>,
+  liveHeapPerBase: SKStore.EHandle<SKStore.SID, TaggedHeapCandidateFile>,
 ): void {
   live = values.first;
   ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
@@ -861,7 +930,7 @@ fun computeLayout(
   } else {
     None()
   };
-  taggedSubclasses = if (ptrSize == 8 && !live.concrete) {
+  liveTaggedSubs = if (!live.concrete) {
     liveTaggedPerBase
       .getArray(context, SKStore.SID(live.typ.generic.nameStr()))
       .filter(c -> ReactiveTypes.isSubtype(context, converter, c.typ, live.typ))
@@ -870,6 +939,20 @@ fun computeLayout(
   } else {
     Array[]
   };
+  taggedSubclasses = if (ptrSize == 8) liveTaggedSubs else Array[];
+  rangeCheckSubclasses = if (ptrSize == 8) {
+    Array[]
+  } else {
+    liveTaggedSubs.filter(s -> s.info.needsRangeCheck)
+  };
+  allTaggedNoOverflow =
+    ptrSize == 8 &&
+    !live.concrete &&
+    !taggedSubclasses.isEmpty() &&
+    taggedSubclasses.all(sub -> !sub.info.canOverflow) &&
+    !liveHeapPerBase
+      .getArray(context, SKStore.SID(live.typ.generic.nameStr()))
+      .any(c -> ReactiveTypes.isSubtype(context, converter, c.typ, live.typ));
   writer.set(
     key,
     LayoutFile(
@@ -883,6 +966,8 @@ fun computeLayout(
         Some(typeSwitchTargets),
         taggedInt,
         taggedSubclasses,
+        allTaggedNoOverflow,
+        rangeCheckSubclasses,
       ),
     ),
   )
@@ -1038,7 +1123,7 @@ fun graph(
       | OuterIst.ClassDefFile(
         cls,
       ) if (
-        cls.annotations.contains("@tagged_int") &&
+        hasTaggedIntAnnotation(cls.annotations) &&
         cls.tparams.isEmpty() &&
         cls.kind is OuterIst.KClass() &&
         cls.value.isNone() &&
@@ -1059,11 +1144,29 @@ fun graph(
           return void
         };
         leaves = fieldLeaves(context, converter, typ);
-        invariant(
-          leaves.size() == 1 && leaves[0].scalar == IR.SInt(64),
-          `@tagged_int class ${
-            gclass.name.id
-          } must lower to a single Int64 field`,
+        fieldBits = leaves[0].scalar match {
+        | IR.SInt(bits) if (leaves.size() == 1 && bits <= 64) -> bits
+        | _ ->
+          invariant_violation(
+            `@tagged_int class ${
+              gclass.name.id
+            } must lower to a single integer field (<= 64 bits)`,
+          )
+        };
+        spec = if (gclass.fields.size() == 1) {
+          gclass.fields[0].typ match {
+          | O.GTapply(gen, _, _) ->
+            taggedIntFieldSpec(gen.nameStr()).default(
+              TaggedIntFieldSpec(fieldBits, fieldBits, false),
+            )
+          | _ -> TaggedIntFieldSpec(fieldBits, fieldBits, false)
+          }
+        } else {
+          TaggedIntFieldSpec(fieldBits, fieldBits, false)
+        };
+        explicitBits = parseTaggedIntExplicitBits(
+          gclass.annotations,
+          gclass.pos,
         );
         baseSet = mutable UnorderedSet<String>[];
         for (anc in ReactiveTypes.extendsClosure(context, converter, typ)) {
@@ -1085,6 +1188,10 @@ fun graph(
             classId,
             gclass.name.id,
             leaves[0].path,
+            fieldBits,
+            spec.inferredBits,
+            spec.isUnsigned,
+            explicitBits,
             baseSet.toArray().sorted(),
             gclass.pos,
           ),
@@ -1134,6 +1241,48 @@ fun graph(
       )
     },
   );
+  // Track live concrete subclasses that can be heap-allocated (either
+  // non-@tagged_int or overflowing @tagged_int) per ancestor base class.
+  liveHeapPerBase = classes.map(
+    SKStore.SID::keyType,
+    TaggedHeapCandidateFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-heap-by-base"),
+    (context, writer, _key, values) ~> {
+      live = values.first;
+      if (!live.concrete) return void;
+      gclass = converter.getGClass(
+        context,
+        live.typ.generic,
+        FileRange.builtin,
+      );
+      if (gclass.kind.isValueClass()) {
+        return void
+      };
+      classId = ReactiveModel.classIdentity(live.typ);
+      isNoOverflowTagged = taggedByClass.maybeGet(
+        context,
+        SKStore.SID(classId),
+      ) match {
+      | Some(infoFile) -> !infoFile.info.canOverflow
+      | None() -> false
+      };
+      if (isNoOverflowTagged) return void;
+      for (anc in ReactiveTypes.extendsClosure(context, converter, live.typ)) {
+        if (
+          anc.generic.name() != live.typ.generic.name() &&
+          converter
+            .getGClass(context, anc.generic, FileRange.builtin)
+            .kind.isBaseClass()
+        ) {
+          writer.set(
+            SKStore.SID(anc.generic.nameStr()),
+            TaggedHeapCandidateFile(live.typ),
+          )
+        }
+      }
+    },
+  );
   classes.map(
     ReactiveModel.ClassKey::keyType,
     LayoutFile::type,
@@ -1151,6 +1300,7 @@ fun graph(
         typeSwitchTargets,
         taggedByClass,
         liveTaggedPerBase,
+        liveHeapPerBase,
       )
     ,
   )

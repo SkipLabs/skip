@@ -25,6 +25,7 @@ import type {
   ChangeManager,
 } from "@skipruntime/core";
 import {
+  deepFreeze,
   LoadStatus,
   InputDefinition,
   SkipUnknownCollectionError,
@@ -601,6 +602,28 @@ const booleanRoundtripService = {
   inputs: { input: new InputDefinition<boolean, string>() },
   resources: { booleanKey: BooleanKeyResource },
   createGraph: (ic: Input_BS) => ic,
+};
+
+// JS↔Skip numeric bridge edge-case service (see BRIDGE_EDGE_CASES.md)
+
+class IdentityMapper implements Mapper<Json, Json, Json, Json> {
+  mapEntry(key: Json, values: Values<Json>): Iterable<[Json, Json]> {
+    return values.toArray().map((v) => [key, v]);
+  }
+}
+
+type Input_JJ = { readonly input: EagerCollection<Json, Json> };
+
+class IdentityResource implements Resource<Input_JJ> {
+  instantiate(cs: Input_JJ): EagerCollection<Json, Json> {
+    return cs.input.map(IdentityMapper);
+  }
+}
+
+const identityService = {
+  inputs: { input: new InputDefinition<Json, Json>() },
+  resources: { identity: IdentityResource },
+  createGraph: (ic: Input_JJ) => ic,
 };
 
 // testBooleanValueInObjectRoundtrip (#1540) - a boolean computed inside a
@@ -1294,7 +1317,7 @@ const resourceNotificationsService = {
 
 // testResourceRecomputeNotifications
 class Filter implements Mapper<number, number, number, number> {
-  constructor(private readonly values: number[]) {}
+  constructor(private readonly values: readonly number[]) {}
 
   mapEntry(id: number, values: Values<number>): Iterable<[number, number]> {
     return values
@@ -1314,7 +1337,7 @@ class ValuesResource implements Resource<Input_NN_NN> {
 
   instantiate(inputs: Input_NN_NN): EagerCollection<number, number> {
     const ids = inputs.input1.getArray(this.id);
-    return inputs.input2.map(Filter, ids as any);
+    return inputs.input2.map(Filter, ids);
   }
 }
 
@@ -3345,6 +3368,139 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
     } finally {
       gate.release?.();
       await reloadP?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  // JS↔Skip numeric bridge edge-case tests (see BRIDGE_EDGE_CASES.md)
+
+  it("testNumericBridgeRejectsNonFinite", async () => {
+    const service = await initService(identityService);
+    try {
+      for (const [key, bad] of [
+        ["nan_val", Number.NaN],
+        ["pos_inf", Number.POSITIVE_INFINITY],
+        ["neg_inf", Number.NEGATIVE_INFINITY],
+      ] as const) {
+        await expect(() =>
+          service.update("input", [[key, [bad]]]),
+        ).toBeRejectedWith(RangeError, /non-finite/i);
+      }
+      // Service remains healthy after rejected updates.
+      await service.update("input", [["ok", [42]]]);
+      expect(await service.getAll("identity")).toEqual([["ok", [42]]]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testNumericBridgeBoundaryRoundtrip", async () => {
+    const service = await initService(identityService);
+    try {
+      // Safe integers, signed Int64 boundaries, and finite integer-valued
+      // doubles outside signed Int64 range (which must route to CJFloat rather
+      // than overflowing createCJInt).
+      const entries: [string, number][] = [
+        ["zero", 0],
+        ["max_safe_int", Number.MAX_SAFE_INTEGER],
+        ["min_safe_int", Number.MIN_SAFE_INTEGER],
+        ["int64_min", -9223372036854775808],
+        ["max_double_below_int64_max", 9223372036854774784],
+        ["int64_upper_bound", 9223372036854775808],
+        ["below_int64_min", -9223372036854777856],
+        ["large_pos_float", 1e20],
+        ["large_neg_float", -1e20],
+        ["max_value", Number.MAX_VALUE],
+        ["neg_max_value", -Number.MAX_VALUE],
+      ];
+      await service.update(
+        "input",
+        entries.map(([k, v]) => [k, [v]]),
+      );
+      const result = new Map(await service.getAll("identity"));
+      for (const [k, expected] of entries) {
+        expect(result.get(k)).toEqual([expected]);
+      }
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testFrozenGetArrayAndDeepFreezeParams", async () => {
+    type Photo = { readonly id: string; readonly groupId: string };
+    type PhotoInputs = {
+      readonly photos: EagerCollection<string, Photo>;
+      readonly allowedGroups: EagerCollection<string, string>;
+    };
+
+    class GroupFilterMapper implements Mapper<string, Photo, string, Photo> {
+      constructor(private readonly allowed: readonly string[]) {}
+
+      mapEntry(key: string, values: Values<Photo>): Iterable<[string, Photo]> {
+        const photo = values.getUnique();
+        return this.allowed.includes(photo.groupId) ? [[key, photo]] : [];
+      }
+    }
+
+    class GetArrayFilterResource implements Resource<PhotoInputs> {
+      instantiate(inputs: PhotoInputs): EagerCollection<string, Photo> {
+        const allowed = inputs.allowedGroups.getArray("active");
+        expect(Object.isFrozen(allowed)).toEqual(true);
+        return inputs.photos.map(GroupFilterMapper, allowed);
+      }
+    }
+
+    class DeepFreezeFilterResource implements Resource<PhotoInputs> {
+      private readonly groups: readonly string[];
+
+      constructor(params: Json) {
+        if (!Array.isArray(params)) {
+          throw new Error("Expected string[] params");
+        }
+        this.groups = params as string[];
+      }
+
+      instantiate(inputs: PhotoInputs): EagerCollection<string, Photo> {
+        return inputs.photos.map(
+          GroupFilterMapper,
+          deepFreeze(Object.freeze([...this.groups])),
+        );
+      }
+    }
+
+    const service = await initService({
+      inputs: {
+        photos: new InputDefinition<string, Photo>([
+          ["p1", [{ id: "p1", groupId: "g1" }]],
+          ["p2", [{ id: "p2", groupId: "g2" }]],
+          ["p3", [{ id: "p3", groupId: "g3" }]],
+        ]),
+        allowedGroups: new InputDefinition<string, string>([
+          ["active", ["g1", "g2"]],
+        ]),
+      },
+      resources: {
+        byGetArray: GetArrayFilterResource,
+        byDeepFreeze: DeepFreezeFilterResource,
+      },
+      createGraph: (ic: PhotoInputs) => ic,
+    });
+
+    try {
+      expect(await service.getAll("byGetArray", {})).toEqual([
+        ["p1", [{ id: "p1", groupId: "g1" }]],
+        ["p2", [{ id: "p2", groupId: "g2" }]],
+      ]);
+      expect(await service.getAll("byDeepFreeze", ["g2", "g3"])).toEqual([
+        ["p2", [{ id: "p2", groupId: "g2" }]],
+        ["p3", [{ id: "p3", groupId: "g3" }]],
+      ]);
+
+      await service.update("allowedGroups", [["active", ["g3"]]]);
+      expect(await service.getAll("byGetArray", {})).toEqual([
+        ["p3", [{ id: "p3", groupId: "g3" }]],
+      ]);
+    } finally {
       await service.close();
     }
   });

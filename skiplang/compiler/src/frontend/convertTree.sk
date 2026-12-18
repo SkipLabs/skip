@@ -507,6 +507,11 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     | ParseTree.TuplePatternTree{elements} ->
       SkipAst.Pat_tuple(elements.getList().map(this.convertPattern))
     | ParseTree.ParenPatternTree{pattern} -> this.convertPattern_(pattern)
+    | ParseTree.QualifiedPatternTree{moduleName, pattern} ->
+      SkipAst.Pat_module(
+        this.convertName(moduleName),
+        this.convertPattern(pattern),
+      )
     | ParseTree.OrPatternTree{patterns} ->
       SkipAst.Pat_or(patterns.getList().map(this.convertPattern))
     | ParseTree.ConstPatternTree{value} ->
@@ -740,6 +745,8 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       )
     | ParseTree.YieldExpressionTree{range, yieldKeyword, value} ->
       this.convertYieldExpression(this.convertRange(range), yieldKeyword, value)
+    | ParseTree.YieldStarExpressionTree{value} ->
+      SkipAst.YieldStar(this.convertExpression(value))
     | ParseTree.YieldBreakExpressionTree _ -> SkipAst.YieldBreak()
     | ParseTree.BreakExpressionTree{range, breakKeyword, value} ->
       this.convertBreakExpression(this.convertRange(range), breakKeyword, value)

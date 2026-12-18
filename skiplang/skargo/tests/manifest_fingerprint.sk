@@ -30,7 +30,7 @@ untracked fun run_build(skargo: String, app_dir: String): (Bool, String) {
   proc = Posix.Popen::create{
     args => Array[skargo, "build", "--one-shot"],
     // Route the merged binary to `skargo` rather than to this test harness.
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
     stdout => true,
     stderr => true,

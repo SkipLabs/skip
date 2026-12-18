@@ -31,13 +31,3 @@ uint32_t SKIP_getArraySize(char* obj) {
 void SKIP_invalid_utf8(void) {
   __builtin_trap();
 }
-
-char* SKIP_floatToString(double f) {
-  (void)f;
-  __builtin_trap();
-}
-
-double SKIP_js_parse_float(char* str) {
-  (void)str;
-  __builtin_trap();
-}

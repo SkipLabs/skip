@@ -44,11 +44,14 @@ run_diff () {
         fail "$test_id - $views_script (creation)"
     fi
 
+    # Subscribe synchronously within each diff job: every `subscribe` acquires
+    # an exclusive lock on $DB via SKDB.runLockedSql anyway, so forking all
+    # (nviews + 1) background processes gets zero parallelism while creating
+    # ~30k concurrent skdb processes across parallel SKDB_DIFF_JOBS=16 jobs
+    # (exhausting container memory limits and triggering OOM kills).
     for i in $(seq 0 $((nviews))); do
-        $SKDB subscribe "V$i" --connect --updates "$TMP_DIR/V$i" > /dev/null &
+        $SKDB subscribe "V$i" --connect --updates "$TMP_DIR/V$i" > /dev/null
     done
-
-    wait
 
     cat "${more_scripts[@]}" | $SKDB
     if [ $? -ne 0 ]; then
@@ -58,8 +61,6 @@ run_diff () {
     for i in $(seq 0 $((nviews))); do
         echo "select * from V$i;"
     done > "$TMP_DIR/selects.sql";
-
-    wait
 
     for i in $(seq 0 $((nviews))); do
         cat "$TMP_DIR/V$i" | $SKDB_CMD replay >> "$TMP_DIR/replays"
@@ -97,8 +98,10 @@ export -f run_diff pass fail
 
 MAXIMUM_RESIDENT_SET_SIZE_MB=700
 LIMITING=(--memsuspend "${MAXIMUM_RESIDENT_SET_SIZE_MB}M" --memfree "${MAXIMUM_RESIDENT_SET_SIZE_MB}M")
-if ${CIRCLECI:-false}; then
-    # Scale with the runner's cores (the skdb job runs on xlarge.gen2 = 8 vCPU).
+if [ -n "${SKDB_DIFF_JOBS:-}" ]; then
+    LIMITING+=(--jobs "$SKDB_DIFF_JOBS")
+elif ${CI:-false}; then
+    # Scale with the runner's cores when not explicitly capped by CI.
     LIMITING+=(--jobs "$(nproc)")
 fi
 

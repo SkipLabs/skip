@@ -118,6 +118,7 @@ export interface TransactionForkTarget {
   applyUpdateAll(
     collections: Record<string, Entry<Json, Json>[]>,
   ): Promise<Record<string, Entry<Json, Json>[]>>;
+  cancelPendingAsync?(reason: Error): void;
   abortFork(): void;
 }
 
@@ -142,27 +143,128 @@ function safeAbortFork(fork: TransactionForkTarget): void {
   }
 }
 
-function cloneJson<T extends Json | null>(value: T): T {
-  if (value === null || typeof value !== "object") {
+const MAX_JSON_DEPTH = 256;
+const MAX_JSON_NODES = 1_000_000;
+
+function cloneJson<T extends Json | null>(
+  value: T,
+  depth = 0,
+  budget = { nodes: 0 },
+): T {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
+  if (value === null || (value as unknown) === undefined) {
+    return null as unknown as T;
+  }
+  if (typeof value !== "object") {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => cloneJson(item)) as unknown as T;
+    return value.map((item) =>
+      cloneJson(item, depth + 1, budget),
+    ) as unknown as T;
   }
   const copy: Record<string, Json | null> = {};
   for (const [k, v] of Object.entries(
     value as Record<string, Json | null | undefined>,
   )) {
-    if (v !== undefined) {
-      Object.defineProperty(copy, k, {
-        value: cloneJson(v),
+    Object.defineProperty(copy, k, {
+      value: cloneJson(v ?? null, depth + 1, budget),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return copy as unknown as T;
+}
+
+function cloneStrictJson(
+  value: unknown,
+  seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
+): Json | null {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
+  if (value === undefined) {
+    throw new SkipError("Expected a JSON-serializable value, got undefined.");
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${String(value)}' to JSON.`,
+      );
+    }
+    return value;
+  }
+  if (typeof value !== "object") {
+    throw new SkipError(
+      `Expected a JSON-serializable value, got ${typeof value}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new SkipError("Cannot serialize cyclic object as JSON.");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const arr: (Json | null)[] = new Array<Json | null>(value.length);
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) {
+          throw new SkipError(
+            `Expected a JSON-serializable value at array index ${i}, got empty slot.`,
+          );
+        }
+        const elem: unknown = value[i];
+        arr[i] =
+          elem === undefined
+            ? null
+            : cloneStrictJson(elem, seen, depth + 1, budget);
+      }
+      return arr as Json;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new SkipError(
+        "Expected a plain JSON object, got non-plain object instance.",
+      );
+    }
+    const out: { [k: string]: Json | null } = {};
+    for (const [k, v] of Object.entries(value)) {
+      Object.defineProperty(out, k, {
+        value:
+          v === undefined ? null : cloneStrictJson(v, seen, depth + 1, budget),
         enumerable: true,
         writable: true,
         configurable: true,
       });
     }
+    return out as Json;
+  } finally {
+    seen.delete(value);
   }
-  return copy as unknown as T;
 }
 
 export function validateTransactionTtlMs(ttlMs: number): number {
@@ -243,7 +345,11 @@ export class TransactionImpl implements Transaction {
         clonedParams,
       );
       this.#ensureOpen();
-      const readKey = `all:${resource}:${canonicalJsonStringify(clonedParams)}`;
+      const readKey = JSON.stringify([
+        "all",
+        resource,
+        canonicalJsonStringify(clonedParams),
+      ]);
       if (!this.#reads.has(readKey)) {
         this.#reads.set(readKey, {
           kind: "getAll",
@@ -270,7 +376,12 @@ export class TransactionImpl implements Transaction {
         clonedParams,
       );
       this.#ensureOpen();
-      const readKey = `arr:${resource}:${canonicalJsonStringify(clonedParams)}:${canonicalJsonStringify(clonedKey)}`;
+      const readKey = JSON.stringify([
+        "arr",
+        resource,
+        canonicalJsonStringify(clonedParams),
+        canonicalJsonStringify(clonedKey),
+      ]);
       if (!this.#reads.has(readKey)) {
         this.#reads.set(readKey, {
           kind: "getArray",
@@ -301,11 +412,12 @@ export class TransactionImpl implements Transaction {
     collection: string,
     entries: Entry<K, V>[],
   ): Promise<void> {
+    const snapshot = cloneStrictJson(entries) as Entry<Json, Json>[];
     return this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
       const normalized = await this.#host.workFork.applyUpdate(
         collection,
-        entries as Entry<Json, Json>[],
+        snapshot,
       );
       this.#ensureOpen();
       this.#recordWrites(collection, normalized);
@@ -315,9 +427,12 @@ export class TransactionImpl implements Transaction {
   async updateAll(collections: {
     [name: string]: Entry<Json, Json>[];
   }): Promise<void> {
+    const snapshot = cloneStrictJson(collections) as {
+      [name: string]: Entry<Json, Json>[];
+    };
     return this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
-      const normalized = await this.#host.workFork.applyUpdateAll(collections);
+      const normalized = await this.#host.workFork.applyUpdateAll(snapshot);
       this.#ensureOpen();
       for (const [col, entries] of Object.entries(normalized)) {
         this.#recordWrites(col, entries);
@@ -330,7 +445,10 @@ export class TransactionImpl implements Transaction {
       this.#ensureOpen();
       this.#state = "committing";
       this.#clearTimer();
-      const writesObj: Record<string, Entry<Json, Json>[]> = {};
+      const writesObj = Object.create(null) as Record<
+        string,
+        Entry<Json, Json>[]
+      >;
       for (const [col, map] of this.#writes.entries()) {
         writesObj[col] = Array.from(map.values());
       }
@@ -372,6 +490,11 @@ export class TransactionImpl implements Transaction {
       this.#pendingClose = target;
     }
     this.#clearTimer();
+    const cancelReason = new SkipTransactionClosedError(
+      `Transaction '${this.id}' ${target === "expired" ? "expired" : "was aborted"} while async calls were pending.`,
+    );
+    this.#host.baseFork.cancelPendingAsync?.(cancelReason);
+    this.#host.workFork.cancelPendingAsync?.(cancelReason);
     return this.#opMutex.runExclusive(() => {
       if (this.#state !== "open") {
         return Promise.resolve();
@@ -402,6 +525,7 @@ export class TransactionImpl implements Transaction {
   }
 
   #recordWrites(collection: string, entries: Entry<Json, Json>[]): void {
+    if (entries.length === 0) return;
     let colMap = this.#writes.get(collection);
     if (!colMap) {
       colMap = new Map();

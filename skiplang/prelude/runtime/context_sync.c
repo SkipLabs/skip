@@ -1,19 +1,21 @@
 #include "runtime.h"
 
-// Legacy stage0 bootstrap compatibility only (native 64-bit): with runtime
-// pre-LTO merging all runtime C files into `libskip_runtime_lto.o`, binaries
-// built without `--gc-sections` (e.g. `-O0`) pull these legacy entrypoints
-// even when they are unreferenced. Provide weak fallback definitions for
-// `SKIP_resolve_context` and `SKIP_call_after_unlock` so `stage0` bootstrap
+// Legacy stage0 bootstrap compatibility only (native 64-bit): compiled strictly
+// as a standalone archive member (`context_sync.o`) in `libskip_runtime64.a`
+// (excluded from `CFILES`, `libskip_runtime64_c_lto.o`, and Wasm32 bitcode so
+// `Makefile` and `build.sk` stay identical). Provide weak fallback definitions
+// for `SKIP_resolve_context` and `SKIP_call_after_unlock` so `stage0` bootstrap
 // binaries resolve to their strong Skip `@export` definitions while current
-// binaries link cleanly. Remove this file after the next bootstrap bump.
+// binaries never pull this object. Remove this file after the next bootstrap
+// bump.
 
 #ifdef SKIP64
 #include <stdlib.h>
 
-__attribute__((weak)) Context SKIP_resolve_context(
-    uint64_t txTime, Context context, Context obj, char* synchronizer,
-    char* lockedF) {
+__attribute__((weak)) Context SKIP_resolve_context(uint64_t txTime,
+                                                   Context context, Context obj,
+                                                   char* synchronizer,
+                                                   char* lockedF) {
   (void)txTime;
   (void)context;
   (void)obj;

@@ -96,7 +96,7 @@ class ClonePolicy{
   sourceStage: String,
   // Re-clone `sourceStage` and rebind mounts once this many shared-mount syncs
   // (`trackRebase => true`) have accumulated since the last clone/rebase.
-  // Set `<= 0` to disable automatic periodic rebase (still clones initially).
+  // Set `0` to disable automatic periodic rebase (still clones initially).
   rebaseAfterCommonEdits: Int = 64,
   // When true, maintain this stage as a data-only `OverlayContext` layered over
   // `sourceStage` (`Context::createOverlay` + incremental `advanceBase`),
@@ -153,6 +153,7 @@ class StageSpec{
   clonePolicy: ?ClonePolicy = None(),
   peerGroup: ?PeerCloneGroup = None(),
   postUpdate: ?(mutable Context ~> void) = None(),
+  wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
 }
 
 class StageRunStats{
@@ -197,6 +198,7 @@ private class SysStageSpecFile(
   profile: Profile,
   clonePolicy: ?ClonePolicy,
   peerGroup: ?String = None(),
+  peerGroupOverlay: Bool = false,
 ) extends File uses Equality
 
 private class SysStageStateFile(
@@ -237,6 +239,7 @@ private class StageOutcomeFile(
   context: Context,
   stats: StageRunStats,
   nextState: SysStageStateFile,
+  onCommit: Array<() ~> void> = Array[],
 ) extends File
 
 private fun sysStagesHandle(): EHandle<SID, SysStageSpecFile> {
@@ -468,7 +471,9 @@ private fun ensureSystemGraph(sysCtx: mutable Context): void {
 
         needsRebase = spec.clonePolicy match {
         | Some(cp) ->
-          policyChanged = st.appliedClonePolicy != spec.clonePolicy;
+          policyChanged =
+            st.appliedClonePolicy.map(c -> (c.sourceStage, c.overlay)) !=
+            Some((cp.sourceStage, cp.overlay));
           sourceDiverged = sourceStateOpt match {
           | Some(srcSt) ->
             (srcSt.lineageGen != st.sourceLineageGen) ||
@@ -675,13 +680,163 @@ private class StageWaveTask(
   freshLineageGen: Int,
 )
 
+private const kCloneOverridesDirName: DirName = DirName::create(
+  "/__cg_clone_overrides__/",
+);
+
+private class CloneOverrideKeysFile(
+  dirName: DirName,
+  keys: SortedSet<Key>,
+) extends File
+
+private fun cloneOverridesHandle(): EHandle<SID, CloneOverrideKeysFile> {
+  EHandle(SID::keyType, CloneOverrideKeysFile::type, kCloneOverridesDirName)
+}
+
+private fun ensureCloneOverridesDir(
+  ctx: mutable Context,
+): EHandle<SID, CloneOverrideKeysFile> {
+  ctx.unsafeMaybeGetEagerDir(kCloneOverridesDirName) match {
+  | Some _ -> cloneOverridesHandle()
+  | None() ->
+    ctx.mkdir(SID::keyType, CloneOverrideKeysFile::type, kCloneOverridesDirName)
+  }
+}
+
+private fun declaredMountSet(deps: Array<StageMountDep>): SortedSet<DirName> {
+  acc = SortedSet<DirName>[];
+  for (dep in deps) {
+    !acc = acc.set(dep.localMountName())
+  };
+  acc
+}
+
+private fun clearCloneOverridesDir(ctx: mutable Context): void {
+  ctx.unsafeMaybeGetEagerDir(kCloneOverridesDirName).each(ovDir -> {
+    ovHdl = cloneOverridesHandle();
+    for (rawKey in ovDir.keys()) {
+      ovHdl.writeArray(ctx, SID::keyType(rawKey), Array[])
+    }
+  })
+}
+
+private fun replayCloneLocalOverrides(
+  ctx: mutable Context,
+  existingSnap: Context,
+  deps: Array<StageMountDep>,
+): void {
+  // Drop any inherited override tracking from `peerSnap` before restoring
+  // this clone's own local input overrides from `existingSnap`.
+  clearCloneOverridesDir(ctx);
+  existingSnap.unsafeMaybeGetEagerDir(kCloneOverridesDirName) match {
+  | None() -> void
+  | Some(ovDir) ->
+    mounted = declaredMountSet(deps);
+    dstOv = ensureCloneOverridesDir(ctx);
+    for (rawKey in ovDir.keys()) {
+      files = ovDir.getArrayRaw(rawKey);
+      if (files.isEmpty()) continue;
+      entry = CloneOverrideKeysFile::type(files[0]);
+      if (mounted.contains(entry.dirName)) continue;
+      (
+        existingSnap.unsafeMaybeGetDir(entry.dirName),
+        ctx.unsafeMaybeGetDir(entry.dirName),
+      ) match {
+      | (
+        Some(srcDir @ EagerDir _),
+        Some(dstDir @ EagerDir _),
+      ) if (dstDir.input) ->
+        dstDir.writeArrayMany(
+          ctx,
+          entry.keys.iterator().map(k -> (k, srcDir.getArrayRaw(k))),
+        );
+        dstOv.writeArray(ctx, SID::keyType(rawKey), Array[entry])
+      | _ -> void
+      }
+    }
+  }
+}
+
+private fun recordCloneLocalOverrides(
+  ctx: mutable Context,
+  deps: Array<StageMountDep>,
+  tx: mutable TxContext,
+  preInputSnap: Context,
+): Bool {
+  mounted = declaredMountSet(deps);
+  touchedByDir = mutable Map<DirName, SortedSet<Key>>[];
+
+  for ((dirName, keys) in tx.drainTouchedKeys()) {
+    if (mounted.contains(dirName) || dirName == kCloneOverridesDirName) {
+      continue
+    };
+    cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+    for (k in keys) {
+      !cur = cur.set(k)
+    };
+    touchedByDir.set(dirName, cur)
+  };
+
+  // Also capture input-dir mutations performed via `tx.unsafeContext()` by
+  // diffing against the O(1) pre-input snapshot.
+  since = Tick(preInputSnap.getTick().value - 1);
+  for (dirName in ctx.getDirsChangesAfter(since)) {
+    if (mounted.contains(dirName) || dirName == kCloneOverridesDirName) {
+      continue
+    };
+    (
+      preInputSnap.unsafeMaybeGetDir(dirName),
+      ctx.unsafeMaybeGetDir(dirName),
+    ) match {
+    | (Some(preDir @ EagerDir _), Some(curDir @ EagerDir _)) ->
+      if (curDir.input && !Runtime.phys_eq(preDir, curDir)) {
+        for (k in curDir.data.getChangesAfter(since)) {
+          if (native_eq(preDir.getArrayRaw(k), curDir.getArrayRaw(k)) != 0) {
+            cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+            touchedByDir.set(dirName, cur.set(k))
+          }
+        }
+      }
+    | (_, Some(curDir @ EagerDir _)) if (curDir.input) ->
+      cur = touchedByDir.maybeGet(dirName).default(SortedSet[]);
+      for (k in curDir.keys()) {
+        !cur = cur.set(k)
+      };
+      if (!cur.isEmpty()) {
+        touchedByDir.set(dirName, cur)
+      }
+    | _ -> void
+    }
+  };
+
+  if (touchedByDir.isEmpty()) return false;
+  ovHdl = ensureCloneOverridesDir(ctx);
+  addedAny = false;
+  for (dirName => newKeys in touchedByDir) {
+    sid = SID(dirName.toString());
+    merged = ovHdl.unsafeMaybeGet(ctx, sid) match {
+    | Some(prev) -> prev.keys.union(newKeys)
+    | None() -> newKeys
+    };
+    changed = ovHdl.unsafeMaybeGet(ctx, sid) match {
+    | Some(prev) -> merged.size() != prev.keys.size()
+    | None() -> true
+    };
+    if (changed) {
+      ovHdl.writeArray(ctx, sid, Array[CloneOverrideKeysFile(dirName, merged)]);
+      !addedAny = true
+    }
+  };
+  addedAny
+}
+
 private class StageUpdateAlreadyReported(inner: .Exception) extends .Exception {
   fun getMessage(): String {
     this.inner.getMessage()
   }
 }
 
-private fun runStageUpdate(ctx: mutable Context): void {
+private fun runCtxUpdate(ctx: mutable Context): void {
   try {
     ctx.update()
   } catch {
@@ -689,9 +844,22 @@ private fun runStageUpdate(ctx: mutable Context): void {
   }
 }
 
+private fun runStageUpdate(spec: StageSpec, ctx: mutable Context): void {
+  spec.wrapUpdate match {
+  | Some(wrap) ->
+    wrap(ctx, () -> {
+      runCtxUpdate(ctx);
+      spec.postUpdate.each(fn -> fn(ctx))
+    })
+  | None() ->
+    runCtxUpdate(ctx);
+    spec.postUpdate.each(fn -> fn(ctx))
+  }
+}
+
 private fun executeStageTask(
   task: StageWaveTask,
-): (Context, StageRunStats, SysStageStateFile) {
+): (Context, StageRunStats, SysStageStateFile, Array<() ~> void>) {
   spec = task.spec;
   upstreams = task.upstreams;
   inv = task.invalidation;
@@ -707,6 +875,8 @@ private fun executeStageTask(
       .default(0);
     ctx = if (cp.overlay) {
       Context::createOverlay(peerSnap, srcLineageGen)
+    } else if (peerSnap.isOverlay()) {
+      peerSnap.squash()
     } else {
       peerSnap.mclone()
     };
@@ -718,9 +888,21 @@ private fun executeStageTask(
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, true)
     };
-    task.inputWriterOpt.each(fn -> fn(TxContext::create(ctx)));
-    runStageUpdate(ctx);
-    spec.postUpdate.each(fn -> fn(ctx));
+    task.existingOpt match {
+    | Some(existingSnap) ->
+      replayCloneLocalOverrides(ctx, existingSnap, spec.deps)
+    | None() -> clearCloneOverridesDir(ctx)
+    };
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
+      preInputSnap = ctx.clone();
+      tx = TxContext::create(ctx);
+      fn(tx);
+      _ = recordCloneLocalOverrides(ctx, spec.deps, tx, preInputSnap);
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
     isRebase = task.existingOpt.isSome();
     nextState = SysStageStateFile(
@@ -745,6 +927,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
   };
 
@@ -762,9 +945,14 @@ private fun executeStageTask(
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, false)
     };
-    task.inputWriterOpt.each(fn -> fn(TxContext::create(ctx)));
-    runStageUpdate(ctx);
-    spec.postUpdate.each(fn -> fn(ctx));
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
+      tx = TxContext::create(ctx);
+      fn(tx);
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
     nextState = SysStageStateFile(
       spec.deps,
@@ -788,6 +976,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
 
   // Path 3: Existing stage (O(1) cut-off, incremental sync, overlay base
@@ -820,8 +1009,14 @@ private fun executeStageTask(
           for (dep in spec.deps) {
             _ = syncOrRebindDep(reseeded, dep, upstreams, true)
           };
-          task.inputWriterOpt.each(fn -> fn(TxContext::create(reseeded)));
-          runStageUpdate(reseeded);
+          onCommit = task.inputWriterOpt match {
+          | Some(fn) ->
+            tx = TxContext::create(reseeded);
+            fn(tx);
+            tx.drainOnCommit()
+          | None() -> Array[]
+          };
+          runCtxUpdate(reseeded);
           spec.postUpdate.each(fn -> fn(reseeded));
           committed = reseeded.clone();
           nextState = SysStageStateFile(
@@ -846,10 +1041,15 @@ private fun executeStageTask(
               tick => committed.getTick(),
             },
             nextState,
+            onCommit,
           )
         }
       }
-    | _ -> void
+    | _ ->
+      if (ctx.isOverlay()) {
+        !ctx = ctx.squash();
+        !dirty = true
+      }
     };
 
     if (ctx.getProfile() != spec.profile) {
@@ -911,13 +1111,25 @@ private fun executeStageTask(
       }
     };
 
-    task.inputWriterOpt.each(fn -> {
+    onCommit = task.inputWriterOpt match {
+    | Some(fn) ->
       preInputSeq = ctx.getMutationSeq();
-      fn(TxContext::create(ctx));
+      preInputSnapOpt = if (spec.clonePolicy.isSome()) {
+        Some(ctx.clone())
+      } else {
+        None()
+      };
+      tx = TxContext::create(ctx);
+      fn(tx);
       if (ctx.getMutationSeq() != preInputSeq) {
-        !dirty = true
-      }
-    });
+        !dirty = true;
+        preInputSnapOpt.each(preInputSnap -> {
+          _ = recordCloneLocalOverrides(ctx, spec.deps, tx, preInputSnap)
+        })
+      };
+      tx.drainOnCommit()
+    | None() -> Array[]
+    };
 
     if (!dirty && !ctx.hasPendingUpdates()) {
       unchangedState = SysStageStateFile(
@@ -942,12 +1154,20 @@ private fun executeStageTask(
           tick => existingSnap.getTick(),
         },
         unchangedState,
+        onCommit,
       )
     };
 
-    runStageUpdate(ctx);
-    spec.postUpdate.each(fn -> fn(ctx));
+    runStageUpdate(spec, ctx);
     committed = ctx.clone();
+    hasRealEdit = !committed
+      .getDirsChangesAfter(existingSnap.getTick())
+      .isEmpty();
+    nextEditCount = if (hasRealEdit) {
+      inv.editCount + 1
+    } else {
+      inv.editCount
+    };
     nextState = SysStageStateFile(
       spec.deps,
       curDepGens,
@@ -956,7 +1176,7 @@ private fun executeStageTask(
       committed.getTick(),
       task.commitId,
       spec.clonePolicy,
-      inv.editCount + 1,
+      nextEditCount,
       inv.sourceEditCount,
       inv.sourceLineageGen,
     );
@@ -970,6 +1190,7 @@ private fun executeStageTask(
         tick => committed.getTick(),
       },
       nextState,
+      onCommit,
     )
   }
 }
@@ -994,14 +1215,14 @@ private class ContextGraphWaveJob(
     };
     try {
       task = this.tasks[index];
-      (committed, stats, nextState) = executeStageTask(task);
+      (committed, stats, nextState, onCommit) = executeStageTask(task);
       handle = if (telemActive) Telemetry.workerTake() else 0;
       ParallelOutcome(
         Some(
           ParallelRowResult(
             SortedMap[
               SID(task.spec.id) => Array[
-                StageOutcomeFile(committed, stats, nextState),
+                StageOutcomeFile(committed, stats, nextState, onCommit),
               ],
             ],
             SortedSet[],
@@ -1033,9 +1254,10 @@ mutable class ContextGraph private {
   private stageOrder: mutable Vector<String>,
   private localStages: mutable Map<String, Context>,
   private mutable localSysCtx: ?Context,
+  private mutable localSeqFloor: Int,
   private reconciledInSession: mutable Map<
     String,
-    (?StageBuilder, Array<StageMountDep>, Int, Tick),
+    (?StageBuilder, Array<StageMountDep>, Bool, Int, Tick),
   >,
   private mutable forcedRebases: SortedSet<String>,
   private mutable pendingRemovals: SortedSet<String>,
@@ -1047,9 +1269,7 @@ mutable class ContextGraph private {
   }: mutable this {
     if (durability.isPersistent()) {
       Store::ensurePersistentHeap(durability);
-      if (!gHasContext()) {
-        gContextInit(Context::create{})
-      }
+      _ = gContextEnsureInit(Context::create{}, sync)
     };
     mutable static{
       durability,
@@ -1059,6 +1279,7 @@ mutable class ContextGraph private {
       stageOrder => mutable Vector[],
       localStages => mutable Map[],
       localSysCtx => None(),
+      localSeqFloor => 1,
       reconciledInSession => mutable Map[],
       forcedRebases => SortedSet[],
       pendingRemovals => SortedSet[],
@@ -1096,6 +1317,28 @@ mutable class ContextGraph private {
           out.toArray()
         }
       };
+    if (this.durability.isPersistent()) {
+      withSystemContext(this.slotPrefix, extract)
+    } else {
+      extract(this.localSysCtx)
+    }
+  }
+
+  readonly fun stageClonePolicy(id: String): ?ClonePolicy {
+    extract = (optSys: ?Context) ->
+      optSys.flatMap(sysCtx ->
+        sysStagesHandle().unsafeMaybeGet(sysCtx, SID(id)).flatMap(spec ->
+          spec.clonePolicy.map(cp ->
+            ClonePolicy{
+              sourceStage => String::fromChars(
+                cp.sourceStage.chars().toArray(),
+              ),
+              rebaseAfterCommonEdits => cp.rebaseAfterCommonEdits,
+              overlay => cp.overlay,
+            }
+          )
+        )
+      );
     if (this.durability.isPersistent()) {
       withSystemContext(this.slotPrefix, extract)
     } else {
@@ -1155,6 +1398,12 @@ mutable class ContextGraph private {
       invariant(
         cp.sourceStage != id,
         `ContextGraph stage '${id}' cannot clone from itself`,
+      );
+      invariant(
+        cp.rebaseAfterCommonEdits >= 0,
+        `ContextGraph stage '${id}' clonePolicy.rebaseAfterCommonEdits must be >= 0 (got ${
+          cp.rebaseAfterCommonEdits
+        })`,
       )
     });
     this.!pendingRemovals = this.pendingRemovals.remove(id);
@@ -1169,6 +1418,7 @@ mutable class ContextGraph private {
     profile: Profile = Balanced(),
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.registerStage(
       StageSpec{
@@ -1179,6 +1429,7 @@ mutable class ContextGraph private {
         clonePolicy => None(),
         peerGroup,
         postUpdate,
+        wrapUpdate,
       },
     )
   }
@@ -1190,6 +1441,7 @@ mutable class ContextGraph private {
     profile: Profile = Balanced(),
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.addStage{
       id,
@@ -1198,6 +1450,7 @@ mutable class ContextGraph private {
       profile,
       peerGroup,
       postUpdate,
+      wrapUpdate,
     }
   }
 
@@ -1210,6 +1463,7 @@ mutable class ContextGraph private {
     deps: Array<StageMountDep> = Array[],
     profile: Profile = Balanced(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.registerStage(
       StageSpec{
@@ -1219,6 +1473,7 @@ mutable class ContextGraph private {
         profile,
         clonePolicy => Some(clonePolicy),
         postUpdate,
+        wrapUpdate,
       },
     )
   }
@@ -1298,6 +1553,59 @@ mutable class ContextGraph private {
           `ContextGraph stage '${stageId}' has not been run yet`,
         )
       }
+    }
+  }
+
+  // Lock-free atomic read across multiple stages under a single pinned
+  // `Contexts` root so persistent-heap values from multiple stages come from
+  // one consistent snapshot and stay pinned for the entire duration of `f`.
+  readonly fun readMany<T>(
+    stageIds: Array<String>,
+    f: readonly Map<String, Context> -> T,
+  ): T {
+    for (stageId in stageIds) {
+      invariant(
+        this.stages.containsKey(stageId),
+        `Unknown ContextGraph stage '${stageId}'`,
+      )
+    };
+    if (this.durability.isPersistent()) {
+      if (!gHasContext()) {
+        if (stageIds.isEmpty()) {
+          return f(Map[])
+        };
+        invariant_violation(
+          `ContextGraph stage '${stageIds[0]}' has not been run yet`,
+        )
+      };
+      contexts = gUnsafeContextsGet();
+      try {
+        snaps = mutable Map<String, Context>[];
+        for (stageId in stageIds) {
+          contexts.maybeGetNamed(this.slotName(stageId)) match {
+          | Some(ctx) -> snaps.set(stageId, ctx)
+          | None() ->
+            invariant_violation(
+              `ContextGraph stage '${stageId}' has not been run yet`,
+            )
+          }
+        };
+        f(snaps)
+      } finally {
+        gUnsafeFree(contexts)
+      }
+    } else {
+      snaps = mutable Map<String, Context>[];
+      for (stageId in stageIds) {
+        this.localStages.maybeGet(stageId) match {
+        | Some(ctx) -> snaps.set(stageId, ctx)
+        | None() ->
+          invariant_violation(
+            `ContextGraph stage '${stageId}' has not been run yet`,
+          )
+        }
+      };
+      f(snaps)
     }
   }
 
@@ -1418,10 +1726,18 @@ mutable class ContextGraph private {
     stateDir = sysStateHandle();
     seqDir = sysSeqHandle();
 
-    baseSeq = seqDir
-      .unsafeMaybeGet(sysCtx, UnitID::singleton)
-      .map(f -> max(1, f.value))
-      .default(1);
+    seqFloor = if (this.durability.isPersistent()) {
+      pinnedContexts.map(c -> c.getSystemSeqFloor(this.slotPrefix)).default(1)
+    } else {
+      this.localSeqFloor
+    };
+    baseSeq = max(
+      seqFloor,
+      seqDir
+        .unsafeMaybeGet(sysCtx, UnitID::singleton)
+        .map(f -> max(1, f.value))
+        .default(1),
+    );
     nextSeq = baseSeq;
 
     // Collect persisted stage IDs before applying this invocation's mutations.
@@ -1562,6 +1878,7 @@ mutable class ContextGraph private {
             spec.profile,
             spec.clonePolicy,
             spec.peerGroup.map(pg -> pg.group),
+            spec.peerGroup.maybe(false, pg -> pg.useOverlay),
           ),
         ],
       )
@@ -1569,7 +1886,109 @@ mutable class ContextGraph private {
     // Re-home any persisted `PeerCloneGroup` stages not registered in this
     // builder whose `clonePolicy.sourceStage` was removed or demoted so
     // `/sys/stages/` remains valid and keeps star topology across partial
-    // `removeStage(primary)` calls.
+    // `removeStage(primary)` calls without introducing mount/clone cycles.
+    survivingDeps = mutable Map<String, Array<StageMountDep>>[];
+    for (id in this.stageOrder) {
+      survivingDeps.set(id, resolvedSpecs[id].deps)
+    };
+    for (existingId in prevStageIds) {
+      if (
+        !removedIdSet.contains(existingId) &&
+        !this.stages.containsKey(existingId)
+      ) {
+        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
+          survivingDeps.set(existingId, ps.deps)
+        )
+      }
+    };
+    survivingDepsFrozen = survivingDeps.chill();
+    isMountAncestor = (ancestor: String, node: String) ~> {
+      if (ancestor == node) return false;
+      visited = SortedSet<String>[];
+      work = mutable Vector<String>[node];
+      found = false;
+      while (!work.isEmpty()) {
+        cur = work.pop();
+        survivingDepsFrozen.maybeGet(cur).each(deps ->
+          for (dep in deps) {
+            up = dep.upstream();
+            if (up == ancestor) {
+              !found = true;
+              break void
+            };
+            if (!visited.contains(up)) {
+              !visited = visited.set(up);
+              work.push(up)
+            }
+          }
+        );
+        if (found) break void
+      };
+      found
+    };
+
+    unregisteredPeers = mutable Vector<
+      (String, SysStageSpecFile, String, ?ClonePolicy),
+    >[];
+    peersByGroup = mutable Map<String, mutable Vector<String>>[];
+    for (existingId in prevStageIds) {
+      if (
+        !removedIdSet.contains(existingId) &&
+        !this.stages.containsKey(existingId)
+      ) {
+        stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
+          ps.peerGroup.each(g -> {
+            peersByGroup.getOrAdd(g, () -> mutable Vector[]).push(existingId);
+            ps.clonePolicy match {
+            | Some(cp) ->
+              if (
+                removedIdSet.contains(cp.sourceStage) ||
+                groupPrimaries.maybeGet(g) != Some(cp.sourceStage)
+              ) {
+                unregisteredPeers.push((existingId, ps, g, Some(cp)))
+              }
+            | None() -> unregisteredPeers.push((existingId, ps, g, None()))
+            }
+          })
+        )
+      }
+    };
+    // Pass 1: for any group lacking a primary, elect an ancestor-free peer
+    // (preferring committed snapshots) so re-homing siblings onto it cannot
+    // introduce a dependency cycle.
+    for (g => members in peersByGroup) {
+      if (!groupPrimaries.containsKey(g)) {
+        bestOpt: ?(Int, String) = None();
+        for (cand in members) {
+          hasGroupAncestor = members.any(other ->
+            other != cand && isMountAncestor(other, cand)
+          );
+          committed = hasCommittedSnap(cand);
+          rank = if (!hasGroupAncestor && committed) {
+            0
+          } else if (!hasGroupAncestor) {
+            1
+          } else if (committed) {
+            2
+          } else {
+            3
+          };
+          better = bestOpt match {
+          | None() -> true
+          | Some((bestRank, _)) -> rank < bestRank
+          };
+          if (better) {
+            !bestOpt = Some((rank, cand))
+          }
+        };
+        bestOpt.each(p -> groupPrimaries.set(g, p.i1))
+      }
+    };
+    // Track per-group `(useOverlay, rebaseAfterCommonEdits)` policy across
+    // surviving persisted peers and registered stages so Pass 2 demotions
+    // preserve overlay peer-group semantics instead of falling back to
+    // non-overlay clone defaults.
+    groupOverlayPolicy = mutable Map<String, (Bool, Int)>[];
     for (existingId in prevStageIds) {
       if (
         !removedIdSet.contains(existingId) &&
@@ -1577,26 +1996,71 @@ mutable class ContextGraph private {
       ) {
         stagesDir.unsafeMaybeGet(sysCtx, SID(existingId)).each(ps ->
           ps.peerGroup.each(g ->
-            ps.clonePolicy.each(cp -> {
-              if (
-                removedIdSet.contains(cp.sourceStage) ||
-                groupPrimaries.maybeGet(g) != Some(cp.sourceStage)
-              ) {
-                nextPolicy = groupPrimaries.maybeGet(g) match {
-                | Some(primaryId) if (primaryId != existingId) ->
-                  Some(cp with {sourceStage => primaryId})
-                | _ ->
-                  groupPrimaries.set(g, existingId);
-                  None()
-                };
-                stagesDir.writeArray(
-                  sysCtx,
-                  SID(existingId),
-                  Array[ps with {clonePolicy => nextPolicy}],
-                )
+            ps.clonePolicy match {
+            | Some(cp) ->
+              groupOverlayPolicy.set(g, (cp.overlay, cp.rebaseAfterCommonEdits))
+            | None() if (ps.peerGroupOverlay) ->
+              if (!groupOverlayPolicy.containsKey(g)) {
+                groupOverlayPolicy.set(g, (true, 0))
               }
-            })
+            | None() -> void
+            }
           )
+        )
+      }
+    };
+    for (id in this.stageOrder) {
+      this.stages[id].peerGroup.each(pg ->
+        groupOverlayPolicy.set(
+          pg.group,
+          (pg.useOverlay, pg.rebaseAfterCommonEdits),
+        )
+      )
+    };
+
+    // Pass 2: re-home each unregistered peer onto the group primary unless
+    // doing so would create a cycle (`existingId` is a mount ancestor of
+    // `primaryId`), in which case promote `existingId` to standalone.
+    for ((existingId, ps, g, cpOpt) in unregisteredPeers) {
+      nextPolicy = groupPrimaries.maybeGet(g) match {
+      | Some(
+        primaryId,
+      ) if (
+        primaryId != existingId &&
+        !isMountAncestor(existingId, primaryId)
+      ) ->
+        Some(
+          cpOpt match {
+          | Some(cp) ->
+            groupOverlayPolicy.maybeGet(g) match {
+            | Some((useOverlay, rebaseAfter)) ->
+              cp with {
+                sourceStage => primaryId,
+                overlay => useOverlay,
+                rebaseAfterCommonEdits => rebaseAfter,
+              }
+            | None() -> cp with {sourceStage => primaryId}
+            }
+          | None() ->
+            (useOverlay, rebaseAfter) = groupOverlayPolicy
+              .maybeGet(g)
+              .default(
+                (ps.peerGroupOverlay, if (ps.peerGroupOverlay) 0 else 64),
+              );
+            ClonePolicy{
+              sourceStage => primaryId,
+              rebaseAfterCommonEdits => rebaseAfter,
+              overlay => useOverlay,
+            }
+          },
+        )
+      | _ -> None()
+      };
+      if (nextPolicy != ps.clonePolicy) {
+        stagesDir.writeArray(
+          sysCtx,
+          SID(existingId),
+          Array[ps with {clonePolicy => nextPolicy}],
         )
       }
     };
@@ -1757,6 +2221,7 @@ mutable class ContextGraph private {
       if (inDegree[id] == 0) ready.push(id)
     };
 
+    allOnCommit = mutable Vector<() ~> void>[];
     while (!ready.isEmpty()) {
       wave = ready.toArray();
       ready.clear();
@@ -1798,9 +2263,13 @@ mutable class ContextGraph private {
         isReconciled =
           !doCloneOrRebase &&
           (existingOpt, this.reconciledInSession.maybeGet(id)) match {
-          | (Some(curSnap), Some((prevB, prevD, prevCommitId, prevTick))) ->
+          | (
+            Some(curSnap),
+            Some((prevB, prevD, prevWasCloned, prevCommitId, prevTick)),
+          ) ->
             prevB == spec.builder &&
               prevD == spec.deps &&
+              prevWasCloned == spec.clonePolicy.isSome() &&
               prevCommitId > 0 &&
               inv.commitId == prevCommitId &&
               curSnap.getTick() == prevTick
@@ -1840,12 +2309,12 @@ mutable class ContextGraph private {
       prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
       waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
-        (String, Context, StageRunStats, SysStageStateFile),
+        (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
       > = try {
         if (tasks.size() == 1 || workers == 1) {
           tasks.map(t -> {
-            (ctx, st, nextState) = executeStageTask(t);
-            (t.spec.id, ctx, st, nextState)
+            (ctx, st, nextState, onCommit) = executeStageTask(t);
+            (t.spec.id, ctx, st, nextState, onCommit)
           })
         } else {
           outcomes = parallelMapRun(
@@ -1874,7 +2343,7 @@ mutable class ContextGraph private {
             id = tasks[i].spec.id;
             res = outcomes[i].result.fromSome();
             of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-            (id, of.context, of.stats, of.nextState)
+            (id, of.context, of.stats, of.nextState, of.onCommit)
           })
         }
       } catch {
@@ -1899,14 +2368,19 @@ mutable class ContextGraph private {
         Telemetry.flush()
       };
 
-      for ((id, ctx, st, nextState) in waveResults) {
+      for ((id, ctx, st, nextState, onCommit) in waveResults) {
         workingSnaps.set(id, ctx);
         workingLineageGens.set(id, nextState.lineageGen);
         workingEditCounts.set(id, nextState.editCount);
         workingCommitIds.set(id, nextState.commitId);
         statsOut.set(id, st);
+        for (cb in onCommit) allOnCommit.push(cb);
         if (st.executed) {
           dirtyCommits.push((id, ctx));
+          stateDir.writeArray(sysCtx, SID(id), Array[nextState])
+        } else if (
+          stateDir.unsafeMaybeGet(sysCtx, SID(id)) != Some(nextState)
+        ) {
           stateDir.writeArray(sysCtx, SID(id), Array[nextState])
         };
         !processed = processed + 1;
@@ -1985,6 +2459,7 @@ mutable class ContextGraph private {
         (
           spec.builder,
           spec.deps,
+          spec.clonePolicy.isSome(),
           workingCommitIds.maybeGet(id).default(0),
           snap.getTick(),
         ),
@@ -1995,6 +2470,7 @@ mutable class ContextGraph private {
     };
     this.!pendingRemovals = SortedSet[];
 
+    for (cb in allOnCommit) cb();
     Some(ContextGraphRunResult(statsOut.chill()))
   }
 
@@ -2027,6 +2503,21 @@ mutable class ContextGraph private {
                 }
               )
             );
+            prevSeq = pinned
+              .maybeGetSystem(this.slotPrefix)
+              .flatMap(sysCtx ->
+                sysCtx
+                  .unsafeMaybeGetEagerDir(kSysSeqDirName)
+                  .flatMap(dir ->
+                    dir.getArrayRaw(UnitID::singleton).maybeGet(0)
+                  )
+                  .map(f -> IntFile::type(f).value)
+              )
+              .default(1);
+            nextFloor = max(
+              pinned.getSystemSeqFloor(this.slotPrefix),
+              max(1, prevSeq),
+            );
             slots = toRemove.toArray();
             registerNamedContextsChecked(
               Some(pinned),
@@ -2037,6 +2528,7 @@ mutable class ContextGraph private {
               Array[this.slotPrefix],
               Array[],
               Array[this.slotPrefix],
+              Array[(this.slotPrefix, nextFloor)],
             )
           } finally {
             gUnsafeFree(pinned)
@@ -2049,6 +2541,13 @@ mutable class ContextGraph private {
         invariant(closed, "ContextGraph.close failed CAS after max retries")
       }
     } else {
+      prevSeq = this.localSysCtx.flatMap(sysCtx ->
+        sysCtx
+          .unsafeMaybeGetEagerDir(kSysSeqDirName)
+          .flatMap(dir -> dir.getArrayRaw(UnitID::singleton).maybeGet(0))
+          .map(f -> IntFile::type(f).value)
+      ).default(1);
+      this.!localSeqFloor = max(this.localSeqFloor, max(1, prevSeq));
       this.localStages.clear();
       this.!localSysCtx = None()
     };
@@ -2496,10 +2995,13 @@ mutable class ContextGraph private {
     stateDir = sysStateHandle();
     seqDir = sysSeqHandle();
 
-    baseSeq = seqDir
-      .unsafeMaybeGet(sysCtx, UnitID::singleton)
-      .map(f -> max(1, f.value))
-      .default(1);
+    baseSeq = max(
+      this.localSeqFloor,
+      seqDir
+        .unsafeMaybeGet(sysCtx, UnitID::singleton)
+        .map(f -> max(1, f.value))
+        .default(1),
+    );
     nextSeq = baseSeq;
 
     loadParentSnap = (stageId: String) -> {
@@ -2767,7 +3269,13 @@ mutable class ContextGraph private {
         spec = fork.stageSpec(id);
         this.reconciledInSession.set(
           id,
-          (spec.builder, spec.deps, nextState.commitId, ctx.getTick()),
+          (
+            spec.builder,
+            spec.deps,
+            spec.clonePolicy.isSome(),
+            nextState.commitId,
+            ctx.getTick(),
+          ),
         )
       }
     };
@@ -3373,7 +3881,7 @@ mutable class ContextGraphFork private {
         (String, Context, StageRunStats, SysStageStateFile),
       > = if (tasks.size() == 1 || workers == 1) {
         tasks.map(t -> {
-          (ctx, st, nextState) = executeStageTask(t);
+          (ctx, st, nextState, _onCommit) = executeStageTask(t);
           (t.spec.id, ctx, st, nextState)
         })
       } else {

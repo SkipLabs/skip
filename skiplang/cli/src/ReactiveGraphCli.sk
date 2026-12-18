@@ -16,6 +16,11 @@ const kCliMetaFeed: SKStore.DirName = SKStore.DirName::create(
   "/cli/meta/feed/",
 );
 const kCliFsDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/");
+const kCliFsRawDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/raw/");
+const kCliFsCwdDir: SKStore.DirName = SKStore.DirName::create("/cli/fs/cwd/");
+const kCliFsCwdFeed: SKStore.DirName = SKStore.DirName::create(
+  "/cli/fs/cwd/feed/",
+);
 const kCliFsPathsDir: SKStore.DirName = SKStore.DirName::create(
   "/cli/fs/paths/",
 );
@@ -94,13 +99,25 @@ mutable class ReactiveGraphCliSession(
     userCliInput = inputs.maybeGet(kCliInputsStage);
     inputs.set(kCliInputsStage, tx ~> {
       envOverride match {
-      | Some(envMap) -> envH.syncMap(tx, envMap)
+      | Some(envMap) ->
+        allowlist match {
+        | Some(names) ->
+          filtered = mutable Map<String, String>[];
+          for (name in names) {
+            envMap.maybeGet(name).each(v -> filtered.set(name, v))
+          };
+          envH.syncMap(tx, filtered)
+        | None() -> envH.syncMap(tx, envMap)
+        }
       | None() -> envH.sync(tx, allowlist)
       };
       flagsH.sync(tx, args);
       watchedPaths.each(paths -> {
         want = mutable Set<String>[];
-        for (p in paths) want.insert(FsHandle::normalizePath(p));
+        for (p in paths) {
+          norm = FsHandle::normalizePath(p);
+          if (!norm.isEmpty()) want.insert(norm)
+        };
         for (k in tx.keys(pathsH)) {
           if (!want.contains(k.value)) tx.remove(pathsH, k)
         };
@@ -111,8 +128,8 @@ mutable class ReactiveGraphCliSession(
           }
         }
       });
-      _ = fsH.refresh(tx);
-      userCliInput.each(fn -> fn(tx))
+      userCliInput.each(fn -> fn(tx));
+      _ = fsH.refresh(tx)
     });
     this.graph.run{targets, inputs => inputs.chill(), workers}
   }
@@ -132,10 +149,29 @@ mutable class ReactiveGraphCliSession(
   }
 }
 
-class MountedFsHandle(handle: SKStore.LazyMountHandle<SKStore.SID, FsEntry>) {
+class MountedFsHandle(
+  handle: SKStore.LazyMountHandle<SKStore.SID, FsEntry>,
+  cwd: ?SKStore.EHandle<SKStore.UnitID, SKStore.StringFile> = None(),
+) {
   fun read(r: mutable SKStore.ReadContext, path: String): ?String {
-    r.maybeGet(this.handle, SKStore.SID(FsHandle::normalizePath(path))) match {
-    | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, content))) -> Some(content)
+    if (path.isEmpty()) return None();
+    norm = if (Path.isAbsolute(path)) {
+      FsHandle::normalizePath(path, "/")
+    } else {
+      curCwd = this.cwd match {
+      | Some(cwdH) ->
+        r
+          .maybeGet(cwdH, SKStore.UnitID::singleton)
+          .map(f -> f.value)
+          .default(getcwd())
+      | None() -> getcwd()
+      };
+      FsHandle::normalizePath(path, curCwd)
+    };
+    if (norm.isEmpty()) return None();
+    r.maybeGet(this.handle, SKStore.SID(norm)) match {
+    | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, _, _, content))) ->
+      Some(content)
     | _ -> None()
     }
   }
@@ -188,6 +224,16 @@ class ReactiveGraphCli private () {
     SKStore.StageLazyMount{
       upstreamStage => kCliInputsStage,
       sourceDir => kCliFsDir,
+      mountName,
+    }
+  }
+
+  static fun mountFsCwd(
+    mountName: SKStore.DirName = kCliFsCwdDir,
+  ): SKStore.StageMountDep {
+    SKStore.StageFeedMount{
+      upstreamStage => kCliInputsStage,
+      sourceFeed => kCliFsCwdFeed,
       mountName,
     }
   }
@@ -257,6 +303,7 @@ class ReactiveGraphCli private () {
     g: mutable SKStore.GraphContext,
     upstreams: readonly Map<String, SKStore.Context>,
     mountName: SKStore.DirName = kCliFsDir,
+    cwdMountName: ?SKStore.DirName = None(),
   ): MountedFsHandle {
     ml = g.mountLazy(
       mountName,
@@ -265,7 +312,18 @@ class ReactiveGraphCli private () {
       SKStore.SID::keyType,
       FsEntry::type,
     );
-    MountedFsHandle(ml)
+    cwdH = cwdMountName.map(cm ->
+      g.mountFeed(
+        cm,
+        upstreams[kCliInputsStage],
+        SKStore.FeedHandle(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          kCliFsCwdFeed,
+        ),
+      )
+    );
+    MountedFsHandle(ml, cwdH)
   }
 
   static fun open(
@@ -273,12 +331,11 @@ class ReactiveGraphCli private () {
     config: ReactiveCliConfig = ReactiveCliConfig{},
   ): mutable ReactiveGraphCliSession {
     (durability, slotOpt) = ReactiveCli::durabilityFromArgs(args);
-    slotOpt.each(s ->
-      invariant(
-        !s.contains(":"),
-        `ReactiveGraphCli --slot '${s}' must not contain ':'`,
-      )
-    );
+    slotOpt.each(s -> {
+      if (s.contains(":")) {
+        throw InvalidArgumentError(`--slot '${s}' (must not contain ':')`)
+      }
+    });
     graph = slotOpt match {
     | Some(s) ->
       SKStore.ContextGraph::create{
@@ -286,7 +343,12 @@ class ReactiveGraphCli private () {
         sync => config.sync,
         slotPrefix => `rcli:${s}:`,
       }
-    | None() -> SKStore.ContextGraph::create{durability, sync => config.sync}
+    | None() ->
+      SKStore.ContextGraph::create{
+        durability,
+        sync => config.sync,
+        slotPrefix => "rcli::",
+      }
     };
     envH = EnvHandle(
       SKStore.EHandle(
@@ -309,7 +371,12 @@ class ReactiveGraphCli private () {
       ),
     );
     fsH = FsHandle(
-      SKStore.LHandle(SKStore.SID::keyType, FsEntry::type, kCliFsDir),
+      SKStore.LHandle(SKStore.SID::keyType, FsEntry::type, kCliFsRawDir),
+      SKStore.EHandle(
+        SKStore.UnitID::keyType,
+        SKStore.StringFile::type,
+        kCliFsRawDir.sub("cwd"),
+      ),
     );
     try {
       graph.addStageFun{
@@ -317,7 +384,39 @@ class ReactiveGraphCli private () {
         build => (g, _) ~> {
           e = EnvHandle::create(g, kCliEnvDir);
           f = FlagsHandle::create(g, kCliFlagsDir, kCliExtraDir, kCliMetaDir);
-          fs = FsHandle::create(g, kCliFsDir);
+          fs = FsHandle::create(g, kCliFsRawDir);
+          // Expose a canonical content-only LazyDir at `kCliFsDir` so volatile
+          // stat metadata (`mtime`, `ctime`, `readAtSec`) updated in place on
+          // `kCliFsRawDir` never leaks into downstream `LazyMountDir` equality
+          // comparisons.
+          fsPublic = g.lazy(
+            SKStore.SID::keyType,
+            FsEntry::type,
+            kCliFsDir,
+            (r, _, key) ~> {
+              fs.read(r, key.value) match {
+              | Some(content) ->
+                h = XXH3.hash128String(content);
+                Array[
+                  FsEntry(
+                    FsReadable(
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                      None(),
+                      h.hi(),
+                      h.lo(),
+                      content,
+                    ),
+                  ),
+                ]
+              | None() -> Array[FsEntry(FsMissing())]
+              }
+            },
+          ){collect => false};
           paths = g.input(
             SKStore.SID::keyType,
             SKStore.BoolFile::type,
@@ -331,16 +430,38 @@ class ReactiveGraphCli private () {
             SKStore.BoolFile::type,
             kCliFsWarmDir,
             (r, w, k, _) ~> {
-              _ = fs.read(r, k.value);
+              _ = r.maybeGet(fsPublic, k);
               w.set(k, SKStore.BoolFile(true))
             },
           );
           _ = g.feed(e.handle, Some(kCliEnvFeed));
           _ = g.feed(f.flags, Some(kCliFlagsFeed));
           _ = g.feed(f.extra, Some(kCliExtraFeed));
-          _ = g.feed(f.meta, Some(kCliMetaFeed))
+          _ = g.feed(f.meta, Some(kCliMetaFeed));
+          _ = g.feed(fs.cwd, Some(kCliFsCwdFeed))
         },
         profile => config.profile,
+        postUpdate => Some(ctx ~> {
+          // Immediately evict keys dropped from `/cli/fs/paths/` (and any other
+          // unreferenced lazy keys) from both the public and raw FS lazy dirs so
+          // unwatched files do not accumulate or keep being stat()'d forever.
+          ctx.flushDeps();
+          for (dirName in Array[kCliFsDir, kCliFsRawDir]) {
+            ctx.unsafeMaybeGetLazyDir(dirName).each(ld -> {
+              tld = ld.typed();
+              toEvict = mutable Vector<SKStore.Key>[];
+              for (k in tld.keys()) {
+                if (!ctx.hasReaders(SKStore.Path::create(dirName, k))) {
+                  toEvict.push(k)
+                }
+              };
+              if (!toEvict.isEmpty()) {
+                _ = tld.evictKeys(ctx, toEvict.toArray());
+                ctx.flushDeps()
+              }
+            })
+          }
+        }),
       }
     } catch {
     | exn ->

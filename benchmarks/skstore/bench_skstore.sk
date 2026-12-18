@@ -421,6 +421,75 @@ fun benchParallelMap(quick: Bool): Int {
     ser.getArray(ctx, SKStore.IID(0))[0].value
 }
 
+// 6b. parallel-map-batches: repeated EHandle.parallelMap batches exercising
+// the persistent parallel_map worker pool and O(blocks) SKIP_gc_worker_adopt
+// with retainWorkerArenas=true (#2106).
+fun benchParallelMapBatches(quick: Bool): Int {
+  poolBatches = if (quick) 10 else 40;
+  poolRows = if (quick) 256 else 512;
+  ctxPool = SKStore.Context::mcreate{};
+  srcPool = ctxPool.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pmb_pool_src/"),
+    Array::fillBy(poolRows, i -> (SKStore.IID(i), SKStore.IntFile(i + 1))),
+  );
+  acc = 0;
+  tPool0 = Time.time_ns();
+  for (b in Range(0, poolBatches)) {
+    out = srcPool.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctxPool,
+      SKStore.DirName::create(`/pmb_pool_${b}/`),
+      (_c, w, k, vals) ~> {
+        w.set(k, SKStore.IntFile(vals[0].value * 3 + b))
+      },
+      None(),
+      4,
+    );
+    !acc = acc + out.getArray(ctxPool, SKStore.IID(0))[0].value;
+  };
+  tPool1 = Time.time_ns();
+
+  adoptBatches = if (quick) 4 else 12;
+  adoptRows = if (quick) 1500 else 6000;
+  ctxAdopt = SKStore.Context::mcreate{};
+  srcAdopt = ctxAdopt.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pmb_adopt_src/"),
+    Array::fillBy(adoptRows, i -> (SKStore.IID(i), SKStore.IntFile(i + 1))),
+  );
+  tAdopt0 = Time.time_ns();
+  for (b in Range(0, adoptBatches)) {
+    out = srcAdopt.parallelMap(
+      SKStore.IID::keyType,
+      BenchEdgesFile::type,
+      ctxAdopt,
+      SKStore.DirName::create(`/pmb_adopt_${b}/`),
+      (_c, w, k, vals) ~> {
+        x = vals[0].value + b;
+        edges = Array::fillBy(16, j -> x + j * 7);
+        w.set(k, BenchEdgesFile(x, edges))
+      },
+      None(),
+      4,
+      _ ~> true,
+      None(),
+      None(),
+      None(),
+      true,
+    );
+    !acc = acc + out.getArray(ctxAdopt, SKStore.IID(0))[0].val;
+  };
+  tAdopt1 = Time.time_ns();
+
+  emitMetric("batches_pool_ms", elapsedMs(tPool0, tPool1), "ms");
+  emitMetric("retain_adopt_ms", elapsedMs(tAdopt0, tAdopt1), "ms");
+  acc
+}
+
 // 7. lazy-evict-keys: TLazyDir.evictKeys batch eviction throughput,
 // post-eviction upstream update speedup vs unevicted dead keys, and
 // O(|batch| + |removed edges|) reverse-chain + active-reader eviction (#2087).
@@ -567,6 +636,7 @@ fun main(): void {
   | "mhandle-unchanged" -> benchMHandleUnchanged(quick)
   | "lazy-update-churn" -> benchLazyUpdateChurn(quick)
   | "parallel-map" -> benchParallelMap(quick)
+  | "parallel-map-batches" -> benchParallelMapBatches(quick)
   | "lazy-evict-keys" -> benchLazyEvictKeys(quick)
   | _ ->
     print_error(`Unknown skstore benchmark: ${name}`);

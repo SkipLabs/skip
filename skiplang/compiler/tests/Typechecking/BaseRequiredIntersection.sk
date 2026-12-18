@@ -1,0 +1,130 @@
+module Typechecking_BaseRequiredIntersection;
+
+trait PlainMethod {
+  static fun tag(): String;
+}
+
+trait BaseReqMethod {
+  @base_required
+  static fun tag(): String;
+}
+
+trait PlainConst {
+  const CODE: Int;
+}
+
+trait BaseReqConst {
+  @base_required
+  const CODE: Int;
+}
+
+trait ConcreteMethod {
+  overridable static fun tag(): String {
+    "concrete"
+  }
+}
+
+base class Item uses PlainMethod, BaseReqMethod, PlainConst, BaseReqConst {
+  children =
+  | SubItem()
+
+  overridable static fun tag(): String {
+    "Item"
+  }
+
+  overridable const CODE: Int = 10;
+}
+
+extension class SubItem {
+  static fun tag(): String {
+    "SubItem"
+  }
+
+  const CODE: Int = 20;
+}
+
+base class ConcreteItem uses PlainMethod, ConcreteMethod {
+  children =
+  | LeafItem()
+
+  static fun tag from ConcreteMethod;
+}
+
+fun callMethodPlainFirst<C: PlainMethod & BaseReqMethod>(
+  cls: Class<C>,
+): String {
+  cls::tag()
+}
+
+fun callMethodBaseReqFirst<C: BaseReqMethod & PlainMethod>(
+  cls: Class<C>,
+): String {
+  cls::tag()
+}
+
+fun callMethodBase<C: PlainMethod & BaseReqMethod>(cls: Base<C>): String {
+  cls::tag()
+}
+
+fun callConstPlainFirst<C: PlainConst & BaseReqConst>(cls: Class<C>): Int {
+  cls::CODE
+}
+
+fun callConstBaseReqFirst<C: BaseReqConst & PlainConst>(cls: Class<C>): Int {
+  cls::CODE
+}
+
+fun callClassIntersection<
+  C1: PlainMethod,
+  C2: BaseReqMethod,
+  K: Class<C1> & Class<C2>,
+>(
+  cls: K,
+): String {
+  cls::tag()
+}
+
+fun callConcreteUpperBound<C: PlainMethod & ConcreteMethod>(
+  cls: Class<C>,
+): String {
+  cls::tag()
+}
+
+class Holder<C: BaseReqMethod>(cls: Class<C>) {
+  fun run[C: PlainMethod](): String {
+    this.cls::tag()
+  }
+}
+
+class ConstHolder<C: BaseReqConst>(cls: Class<C>) {
+  fun run[C: PlainConst](): Int {
+    this.cls::CODE
+  }
+}
+
+fun main(): void {
+  print_string(
+    `${callMethodPlainFirst(Item)},${callMethodPlainFirst(
+      SubItem,
+    )},${callMethodBaseReqFirst(Item)},${callMethodBase(Item)}`,
+  );
+  print_string(
+    `${callConstPlainFirst(Item)},${callConstPlainFirst(
+      SubItem,
+    )},${callConstBaseReqFirst(Item)}`,
+  );
+  print_string(
+    `${callClassIntersection(Item)},${callClassIntersection(
+      SubItem,
+    )},${callConcreteUpperBound(ConcreteItem)},${callConcreteUpperBound(
+      LeafItem,
+    )}`,
+  );
+  print_string(
+    `${Holder(Item).run()},${Holder(SubItem).run()},${ConstHolder(
+      Item,
+    ).run()},${ConstHolder(SubItem).run()}`,
+  )
+}
+
+module end;

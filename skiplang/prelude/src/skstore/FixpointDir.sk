@@ -206,15 +206,7 @@ private fun unwindFixpointArrow(
   context: mutable Context,
   arrow: ArrowKey,
 ): void {
-  loop {
-    context.currentArrow() match {
-    | Some(cur) if (cur != arrow) -> context.leave(cur)
-    | Some(_) ->
-      context.leave(arrow);
-      break void
-    | None() -> break void
-    }
-  }
+  context.leaveUnwind(arrow)
 }
 
 /*****************************************************************************/
@@ -558,6 +550,14 @@ class FixpointDir private {
     };
     revName = outName.sub("fp-rev");
     _ = static::mkDir(context, revName);
+    context.addSideOutput(rootsSinkName, outName);
+    context.addSideOutput(depsSinkName, outName);
+    context.addSideOutput(rootsSinkName, revName);
+    context.addSideOutput(depsSinkName, revName);
+    if (hasJoinPayload) {
+      context.addSideOutput(rootsSinkName, joinOutName);
+      context.addSideOutput(depsSinkName, joinOutName)
+    };
     if (context.isOneShot()) {
       context.addReleaseUpstream(outName, rootsSinkName);
       context.addReleaseUpstream(outName, depsSinkName);
@@ -1287,7 +1287,36 @@ class FixpointDir private {
   // - Initial call: `changedRoots == None && dirtyDeps == None` (cold build).
   // - Root update: `changedRoots == Some(...)`.
   // - Dependency invalidation: `dirtyDeps == Some(...)`.
+  private fun markPendingOutputs(context: mutable Context): void {
+    context.markPendingDir(this.outName);
+    context.markPendingDir(this.revName());
+    if (this.callbacks.hasJoinPayload) {
+      context.markPendingDir(this.joinOutName)
+    }
+  }
+
   private fun sync(
+    context: mutable Context,
+    changedRootsOpt: ?SortedSet<Key>,
+    dirtyDepsOpt: ?SortedSet<Key>,
+  ): void {
+    if (
+      context.hasPendingAsyncCalls(this.rootsName) ||
+      context.hasPendingAsyncCalls(this.depsSinkName()) ||
+      context.hasPendingAsyncCalls(this.outName)
+    ) {
+      this.markPendingOutputs(context);
+      return void
+    };
+    try {
+      this.syncImpl(context, changedRootsOpt, dirtyDepsOpt)
+    } catch {
+    | AsyncCallPending() -> this.markPendingOutputs(context)
+    | exn -> throw exn
+    }
+  }
+
+  private fun syncImpl(
     context: mutable Context,
     changedRootsOpt: ?SortedSet<Key>,
     dirtyDepsOpt: ?SortedSet<Key>,
@@ -2258,6 +2287,10 @@ private class BoolFixpointDir private {
     _ = static::mkDir(context, outName);
     revName = outName.sub("fp-rev");
     _ = static::mkDir(context, revName);
+    context.addSideOutput(domainSinkName, outName);
+    context.addSideOutput(depsSinkName, outName);
+    context.addSideOutput(domainSinkName, revName);
+    context.addSideOutput(depsSinkName, revName);
     if (context.isOneShot()) {
       context.addReleaseUpstream(outName, domainSinkName);
       context.addReleaseUpstream(outName, depsSinkName);
@@ -2661,7 +2694,33 @@ private class BoolFixpointDir private {
     this.saveState(context, BoolFixpointState(nodes, levels, rdeps, nextRev))
   }
 
+  private fun markPendingOutputs(context: mutable Context): void {
+    context.markPendingDir(this.outName);
+    context.markPendingDir(this.revName())
+  }
+
   private fun sync(
+    context: mutable Context,
+    changedDomainOpt: ?SortedSet<Key>,
+    dirtyDepsOpt: ?SortedSet<Key>,
+  ): void {
+    if (
+      context.hasPendingAsyncCalls(this.domainName) ||
+      context.hasPendingAsyncCalls(this.depsSinkName()) ||
+      context.hasPendingAsyncCalls(this.outName)
+    ) {
+      this.markPendingOutputs(context);
+      return void
+    };
+    try {
+      this.syncImpl(context, changedDomainOpt, dirtyDepsOpt)
+    } catch {
+    | AsyncCallPending() -> this.markPendingOutputs(context)
+    | exn -> throw exn
+    }
+  }
+
+  private fun syncImpl(
     context: mutable Context,
     changedDomainOpt: ?SortedSet<Key>,
     dirtyDepsOpt: ?SortedSet<Key>,

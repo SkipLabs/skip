@@ -1,0 +1,205 @@
+module alias M = PMQMod;
+
+const KOne: Int = 99;
+const GlobalK: Int = 7;
+
+module PMQInner;
+
+base class Leaf {
+  children =
+  | X(n: Int)
+  | Y(n: Int)
+  | Z()
+}
+
+module end;
+
+module PMQMod;
+
+base class Node {
+  children =
+  | A(v: Int)
+  | B(v: Int)
+  | C(opt: ?Int)
+  | Wrap(leaf: PMQInner.Leaf)
+  | Other()
+}
+
+class Elem()
+base class AnyBox
+class Box<+T>(v: T) extends AnyBox
+class EmptyBox() extends AnyBox
+base class MaybeBox<+T> {
+  children =
+  | SomeBox(v: T)
+  | NoBox()
+}
+
+const KOne: Int = 1;
+const KTwo: Int = 2;
+
+base class Err extends Exception {
+  children =
+  | ErrA(code: Int)
+  | ErrB(code: Int)
+}
+
+base class AlgNode {
+  children =
+  | AlgA()
+  | AlgB()
+  | AlgC()
+
+  fun tag(): Int
+  | PMQMod.(AlgA() | AlgB()) -> 1
+  | AlgC() -> 2
+}
+
+module end;
+
+module PMQShadow;
+
+base class Item {
+  children =
+  | Some(v: Int)
+  | WrapOpt(opt: .Option<Int>)
+}
+
+module end;
+
+module Runtime_PatternMatchModuleQualified;
+
+fun testIs(x: PMQMod.Node): Bool {
+  x is PMQMod.(A _ | B _)
+}
+
+fun testAliasIs(x: PMQMod.Node): Bool {
+  x is M.(A _ | B _)
+}
+
+fun testMatchBindings(x: PMQMod.Node): Int {
+  x match {
+  | PMQMod.(A(v) | B(v)) -> v
+  | PMQMod.(C(Some(v))) -> v * 10
+  | PMQMod.(C(None())) -> -1
+  | PMQMod.(Wrap(PMQInner.(X(n) | Y(n)))) -> n + 100
+  | PMQMod.(Wrap(PMQInner.Z())) -> 200
+  | PMQMod.Other() -> 0
+  }
+}
+
+fun testAtAndAs(x: PMQMod.Node): Int {
+  x match {
+  | w @ M.(A _ | B _) ->
+    _ = w as M.(A _ | B _ | C _);
+    1
+  | _ -> 0
+  }
+}
+
+fun testTuple(p: (PMQMod.Node, PMQMod.Node)): Bool {
+  p match {
+  | PMQMod.(A _, B _) -> true
+  | _ -> false
+  }
+}
+
+fun testTparamShadow<A>(x: PMQMod.Node, _unused: A): Bool {
+  x is PMQMod.(A _ | B _)
+}
+
+fun testGenericPatterns<T>(b: PMQMod.AnyBox, typed: PMQMod.MaybeBox<T>): Bool {
+  (b is PMQMod.(Box<Elem> _)) && (typed is PMQMod.(SomeBox<T> _))
+}
+
+fun testConsts(n: Int): String {
+  n match {
+  | PMQMod.(KOne | KTwo) -> "mod"
+  | PMQMod.(.KOne) -> "global"
+  | PMQMod.(GlobalK) -> "fallback"
+  | _ -> "other"
+  }
+}
+
+fun testNestedRestore(p: (PMQMod.Node, PMQMod.Node)): Int {
+  p match {
+  | PMQMod.(Wrap(PMQInner.(X(n) | Y(n))), A(m)) -> n + m
+  | _ -> -1
+  }
+}
+
+fun testGlobalEscape(item: PMQShadow.Item): Int {
+  item match {
+  | PMQShadow.(Some(v)) -> v
+  | PMQShadow.(WrapOpt(.Some(v))) -> v + 100
+  | PMQShadow.(WrapOpt(.None())) -> -1
+  }
+}
+
+fun testCatch(which: Int): Int {
+  try {
+    if (which == 0) throw PMQMod.ErrA(11) else throw PMQMod.ErrB(22)
+  } catch {
+  | PMQMod.(ErrA(c) | ErrB(c)) -> c
+  | _ -> -1
+  }
+}
+
+fun testGuardScope(x: PMQMod.Node): Int {
+  x match {
+  | PMQMod.(A(v) | B(v)) if (v == KOne) -> v
+  | PMQMod.(A(v) | B(v)) -> -v
+  | _ -> 0
+  }
+}
+
+class AliasChecker() {
+  fun check(x: PMQMod.Node): Bool {
+    x is M.(A _ | B _)
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(
+    `${testIs(PMQMod.A(1))} ${testIs(PMQMod.Other())} ${testAliasIs(
+      PMQMod.B(2),
+    )} ${testMatchBindings(PMQMod.A(3))} ${testMatchBindings(
+      PMQMod.B(4),
+    )} ${testMatchBindings(PMQMod.C(Some(5)))} ${testMatchBindings(
+      PMQMod.C(None()),
+    )} ${testMatchBindings(PMQMod.Wrap(PMQInner.X(6)))} ${testMatchBindings(
+      PMQMod.Wrap(PMQInner.Y(7)),
+    )} ${testMatchBindings(PMQMod.Wrap(PMQInner.Z()))} ${testAtAndAs(
+      PMQMod.A(1),
+    )} ${testTuple((PMQMod.A(1), PMQMod.B(2)))} ${testTuple(
+      (PMQMod.B(2), PMQMod.A(1)),
+    )} ${testTparamShadow(PMQMod.A(1), 0)} ${testTparamShadow(
+      PMQMod.Other(),
+      0,
+    )} ${testGenericPatterns(
+      PMQMod.Box(PMQMod.Elem()),
+      PMQMod.SomeBox(1),
+    )} ${testGenericPatterns(
+      PMQMod.Box(42),
+      PMQMod.SomeBox(1),
+    )} ${testGenericPatterns(
+      PMQMod.Box(PMQMod.Elem()),
+      PMQMod.NoBox(),
+    )} ${testConsts(1)} ${testConsts(2)} ${testConsts(99)} ${testConsts(
+      7,
+    )} ${testConsts(0)} ${testNestedRestore(
+      (PMQMod.Wrap(PMQInner.X(10)), PMQMod.A(5)),
+    )} ${testGlobalEscape(PMQShadow.Some(4))} ${testGlobalEscape(
+      PMQShadow.WrapOpt(Some(4)),
+    )} ${testCatch(0)} ${testCatch(1)} ${testGuardScope(
+      PMQMod.A(99),
+    )} ${testGuardScope(
+      PMQMod.A(1),
+    )} ${PMQMod.AlgA().tag()} ${PMQMod.AlgC().tag()} ${AliasChecker().check(
+      PMQMod.B(0),
+    )}`,
+  )
+}
+
+module end;

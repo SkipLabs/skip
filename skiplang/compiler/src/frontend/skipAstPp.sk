@@ -883,6 +883,9 @@ fun expr(o: mutable BufferedPrinter.Out, e: SkipAst.Expr): void {
   | SkipAst.Yield(value) ->
     o.out("yield ");
     expr(o, value)
+  | SkipAst.YieldStar(value) ->
+    o.out("yield* ");
+    expr(o, value)
   | SkipAst.YieldBreak() -> o.out("yield break")
   | SkipAst.Continue() -> o.out("continue")
   | SkipAst.Never() -> o.out("never")
@@ -1219,6 +1222,11 @@ fun pattern(o: mutable BufferedPrinter.Out, x: SkipAst.Pattern): void {
       if (i > 0) o.out(" | ");
       pattern(o, p)
     });
+    o.out(")")
+  | (_, SkipAst.Pat_module(m, p)) ->
+    name(o, m);
+    o.out(".(");
+    pattern(o, p);
     o.out(")")
   }
 }

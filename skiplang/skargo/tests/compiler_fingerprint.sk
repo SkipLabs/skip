@@ -43,7 +43,11 @@ untracked fun build_with_skc(
 ): System.CompletedProcess {
   System.popen{
     args => Array[skargo, "build", "--lib", "--target-dir", target_dir],
-    env => Map["SKARGO_BIN" => "skargo", "SKC" => skc],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKC" => skc,
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
     cwd => Some(app_dir),
   }.fromSuccess()
 }

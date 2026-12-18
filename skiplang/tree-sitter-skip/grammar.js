@@ -36,11 +36,7 @@ export default grammar({
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
-  externals: ($) => [
-    $.string_content,
-    $.template_content,
-    $._error_sentinel,
-  ],
+  externals: ($) => [$.string_content, $.template_content, $._error_sentinel],
 
   word: ($) => $.identifier,
 
@@ -59,6 +55,7 @@ export default grammar({
     [$.child_class],
     [$.class_body, $.named_parameters],
     [$.global_type_name, $.qualified_type_name],
+    [$.global_type_name, $.qualified_type_name, $.qualified_pattern],
     [$.global_type_name],
     [$.expression_sequence],
     [$.lambda_parameter, $._expression],
@@ -777,6 +774,7 @@ export default grammar({
     yield_expression: ($) =>
       choice(
         prec(PREC.RETURN + 1, seq("yield", "break")),
+        prec.right(PREC.RETURN, seq("yield", "*", $._expression)),
         prec.right(PREC.RETURN, seq("yield", $._expression)),
       ),
 
@@ -1080,6 +1078,7 @@ export default grammar({
         $.or_pattern,
         $.as_pattern,
         $.typed_pattern,
+        $.qualified_pattern,
         $.tuple_pattern,
         $.class_pattern,
         $.const_pattern,
@@ -1112,6 +1111,13 @@ export default grammar({
           ":",
           field("type", $._type),
         ),
+      ),
+
+    qualified_pattern: ($) =>
+      seq(
+        field("module", $.type_identifier),
+        ".",
+        field("pattern", $.tuple_pattern),
       ),
 
     tuple_pattern: ($) => seq("(", commaSep($._pattern), ")"),

@@ -80,6 +80,7 @@ def analyze_llvm_ir_text(
     define_count = 0
     generic_define_count = 0
     noreturn_define_count = 0
+    closure_define_count = 0
     symbol_counts: Dict[str, Dict[str, int]] = {
         fam: {"total": 0, "generic": 0} for fam in symbol_families
     }
@@ -91,6 +92,8 @@ def analyze_llvm_ir_text(
         is_generic = "<" in sym and ">" in sym
         if is_generic:
             generic_define_count += 1
+        if "::Closure" in sym:
+            closure_define_count += 1
 
         is_noreturn = bool(re.search(r"\bnoreturn\b", header))
         if not is_noreturn:
@@ -111,6 +114,7 @@ def analyze_llvm_ir_text(
         "define_count": define_count,
         "generic_define_count": generic_define_count,
         "noreturn_define_count": noreturn_define_count,
+        "closure_define_count": closure_define_count,
         "ir_lines": text.count("\n"),
         "ir_bytes": len(text.encode("utf-8")),
         "symbol_counts": symbol_counts,
@@ -127,6 +131,7 @@ def analyze_llvm_ir_files(
         "define_count": 0,
         "generic_define_count": 0,
         "noreturn_define_count": 0,
+        "closure_define_count": 0,
         "ir_lines": 0,
         "ir_bytes": 0,
         "symbol_counts": {
@@ -142,6 +147,7 @@ def analyze_llvm_ir_files(
         totals["define_count"] += part["define_count"]
         totals["generic_define_count"] += part["generic_define_count"]
         totals["noreturn_define_count"] += part["noreturn_define_count"]
+        totals["closure_define_count"] += part["closure_define_count"]
         totals["ir_lines"] += part["ir_lines"]
         totals["ir_bytes"] += part["ir_bytes"]
         for fam, counts in part["symbol_counts"].items():

@@ -125,11 +125,13 @@ fun bindingsDemo(): Int {
   - `try { body } catch { | MyExn(m) -> handle(m) | e -> fallback(e) }`
   - `throw expr` takes any `Exception` subclass and diverges.
   - **Restriction**: `return`, `break`, and `continue` are forbidden directly inside `try`/`catch`.
-- **Generators (`yield` / `yield break`)**:
-  - Any function, method, or lambda containing `yield expr` (or `yield break`) is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+- **Generators (`yield` / `yield*` / `yield break`)**:
+  - Any function, method, or lambda containing `yield expr`, `yield* expr`, or `yield break` is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+  - `yield* expr` delegates yielding every element of `expr` (desugaring to `for (x in expr) yield x`, accepting any `Iterator` or `Sequence` supporting `.values()`).
+  - A generator may also `return iter` (a `mutable Iterator<T>`) directly on yield-free execution paths (for example, an early-exit fast path `if (fast) return xs.values(); ... yield x`), avoiding coroutine allocation on the returned path. Returning after a `yield` (or `yield*`) on the same execution path is a compile-time error.
 - **`never` (bottom type & unreachability assertion)**:
   - `never` is the uninhabited bottom type for functions that never return normally (including `native fun ...: never`, which emits LLVM `noreturn` automatically). It vacuously satisfies trait, `frozen`, `nonNullable`, and `never` type-parameter constraints (not class or other type-parameter bounds), is valid in type arguments (`Result<T, never>`, `?never`, `^never`), and may covariantly override a method's return type (`fun m(): never`).
-  - Diverging expressions (`throw`, `return`, `break`, `continue`, `yield break`, breakless `loop`, and calls returning `never`) coerce to any expected expression type. Inside generic, function, or awaitable type arguments, `never` does not implicitly subtype other types (convert explicitly with `.map(x -> x)` or `() -> f()`).
+  - Diverging expressions (`throw`, `return`, `break`, `continue`, `yield break`, breakless `loop`, and calls returning `never`) coerce to any expected expression type. Function, bound-method, static-method, and closure values of type `(Args) -> never` implicitly coerce to `(Args) -> T` (specializing function/method closures directly at `T`, or synthesizing a thunk for general closure values when `T` is not `never`, while preserving purity and tracking rules). Inside generic, awaitable, or nested function type arguments (e.g. `?never`, `^never`, `Array<() -> never>`, `() -> (() -> never)`), `never` does not implicitly subtype other types (convert explicitly with `.map(x -> x)` or a wrapper lambda).
   - Code following a diverging expression in a sequence or binding is a compile-time `Unreachable code` error, except `e; never`, which statically asserts that `e` diverges; a reachable `never` statement is a compile error.
 
 ```skip
@@ -428,4 +430,4 @@ trait FieldNames {
 class Record(id: Int, label: String) uses FieldNames
 ```
 
-For compiler annotations (`@debug`, `@always_inline`, `@no_inline`, `@cpp_extern`, `@no_alloc`, `@may_alloc`, `@export`, `@wasm_export`, `@allow_tracked_call`, etc.), see [modifiers-and-annotations.md](modifiers-and-annotations.md) and [tooling-and-ffi.md](tooling-and-ffi.md). Note: typos close to compiler-known annotations are rejected at compile time; unknown custom annotations (such as `@test`) remain allowed for `#forEachFunction`.
+For compiler annotations (`@debug`, `@always_inline`, `@no_inline`, `@cpp_extern`, `@no_alloc`, `@may_alloc`, `@export`, `@wasm_export`, `@allow_tracked_call`, `@base_required`, etc.), see [modifiers-and-annotations.md](modifiers-and-annotations.md) and [tooling-and-ffi.md](tooling-and-ffi.md). Note: typos close to compiler-known annotations are rejected at compile time; unknown custom annotations (such as `@test`) remain allowed for `#forEachFunction`.

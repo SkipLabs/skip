@@ -39,6 +39,21 @@ private native fun isNoFileModeRaw(): UInt32;
 @may_alloc
 private native fun persistentHeapPathRaw(): String;
 
+@debug
+@cpp_extern("SKIP_ensure_no_aslr")
+@no_alloc
+private native fun ensureNoAslrRaw(): void;
+
+// On macOS, re-execs the current executable in place with ASLR disabled if it
+// was launched with a non-zero dyld slide. Call this as early as possible when
+// a process plans to open a persistent heap later via `openPersistentHeap`, so
+// startup work (archive scans, tool probes, plan parsing) is not duplicated.
+// No-op on platforms that do not require ASLR disabling or once ASLR is off.
+@allow_tracked_call
+untracked fun ensureNoAslr(): void {
+  ensureNoAslrRaw()
+}
+
 // Returns true when the process is backed by a persistent mmap file.
 untracked fun isPersistentHeapOpen(): Bool {
   isNoFileModeRaw() == UInt32::truncate(0)
@@ -79,6 +94,22 @@ untracked fun openPersistentHeap(
   | None() -> 0
   };
   openPersistentHeapRaw(path, UInt32::truncate(if (create) 1 else 0), cap)
+}
+
+// Atomically creates `path` if it does not exist yet or opens the existing
+// persistent heap file, serializing concurrent creators via `flock`.
+untracked fun openOrCreatePersistentHeap(
+  path: String,
+){
+  capacity: ?Int = None(),
+}: void {
+  cap = capacity match {
+  | Some(c) ->
+    invariant(c > 0, "persistent heap capacity must be positive");
+    c
+  | None() -> 0
+  };
+  openPersistentHeapRaw(path, UInt32::truncate(2), cap)
 }
 
 module end;

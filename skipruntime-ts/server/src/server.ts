@@ -150,22 +150,40 @@ export async function runService<
     no_cors: false,
   },
 ): Promise<SkipServer> {
-  let runtime;
+  const isMissingNativeModule = (err: unknown): boolean => {
+    if (typeof err !== "object" || err === null || !("code" in err)) {
+      return false;
+    }
+    const code = (err as { code?: unknown }).code;
+    if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") {
+      return false;
+    }
+    const isNativeSpec = (spec: string) =>
+      spec === "@skipruntime/native" ||
+      spec.startsWith("@skipruntime/native/") ||
+      spec.includes("skip_runtime.node");
+    const specifier = (err as { specifier?: unknown }).specifier;
+    if (typeof specifier === "string") {
+      return isNativeSpec(specifier);
+    }
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === "string") {
+      const match = /Cannot find (?:package|module) '([^']+)'/.exec(message);
+      if (match?.[1] !== undefined) {
+        return isNativeSpec(match[1]);
+      }
+    }
+    return true;
+  };
+  const nativeModuleSpec = "@skipruntime/native";
+  let runtime: typeof import("@skipruntime/wasm");
   if (options.platform == "auto") {
     try {
-      runtime = await import("@skipruntime/native");
+      runtime = (await import(
+        /* @vite-ignore */ /* webpackIgnore: true */ nativeModuleSpec
+      )) as typeof import("@skipruntime/wasm");
     } catch (nativeErr: unknown) {
-      const code =
-        typeof nativeErr === "object" &&
-        nativeErr !== null &&
-        "code" in nativeErr
-          ? (nativeErr as { code?: unknown }).code
-          : undefined;
-      const isMissing =
-        code === "ERR_MODULE_NOT_FOUND" ||
-        code === "MODULE_NOT_FOUND" ||
-        code === "ENOENT";
-      if (!isMissing) {
+      if (!isMissingNativeModule(nativeErr)) {
         console.error(
           'Error loading native Skip runtime for "auto" platform: ',
           nativeErr,
@@ -189,7 +207,9 @@ export async function runService<
     }
   } else if (options.platform == "native") {
     try {
-      runtime = await import("@skipruntime/native");
+      runtime = (await import(
+        /* @vite-ignore */ /* webpackIgnore: true */ nativeModuleSpec
+      )) as typeof import("@skipruntime/wasm");
     } catch (e) {
       console.error(
         'Error loading Skip runtime for specified "native" platform: ',

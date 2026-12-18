@@ -947,6 +947,7 @@ class LinkConfigFile(
   mainFile: String,
   objectsDir: String,
   compileArgs: Array<String>,
+  emitIrUnits: Bool = false,
 ) extends SKStore.File
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
@@ -1057,6 +1058,7 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
     !config.check &&
     config.emit != "sklib" &&
     !config.stopAfterSpecialization;
+  emitIrUnits = config.emit == "llvm-ir-units";
   LinkConfigFile(
     enabled,
     enabled && config.emit != "llvm-ir",
@@ -1066,18 +1068,25 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
     config.cwd.toString(),
     config.input_files.maybeGet(0).default("<input>"),
     config.output + ".objs",
-    Array[
-      "clang++",
-      `-O${config.optLevel}`,
-      `--target=${config.target}`,
-      "-Wno-override-module",
-      "-c",
-    ].concat(config.clangCpuArgs())
-      .concat(if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs)
-      .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
-      .concat(if (debugInfo) Array["-g"] else Array[])
-      .concat(if (config.optLevel > 0) kSectionArgs else Array[])
-      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
+    if (emitIrUnits) {
+      Array["llvm-ir-units"]
+    } else {
+      Array[
+        "clang++",
+        `-O${config.optLevel}`,
+        `--target=${config.target}`,
+        "-Wno-override-module",
+        "-c",
+      ].concat(config.clangCpuArgs())
+        .concat(
+          if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs,
+        )
+        .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
+        .concat(if (debugInfo) Array["-g"] else Array[])
+        .concat(if (config.optLevel > 0) kSectionArgs else Array[])
+        .concat(if (useThinLTO(config)) kThinLTOArgs else Array[])
+    },
+    emitIrUnits,
   )
 }
 
@@ -1141,7 +1150,9 @@ const kThinLTOLinkLevel: Int = 3;
 // FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
 // exceptions to abort at runtime.
 fun useThinLTO(config: Config.Config): Bool {
-  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+  config.thinLto &&
+    config.optLevel >= kThinLTOLevel &&
+    !config.target.contains("apple")
 }
 
 // The -O level of the final link.
@@ -1460,6 +1471,12 @@ private fun writeUnitLlAndStamp(job: ObjectJobFile, ll: String): String {
 @gc
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
+  if (job.link.emitIrUnits) {
+    stampPath = objectStampPath(ll);
+    stamp = writeUnitLlAndStamp(job, ll);
+    FileSystem.writeTextFile(stampPath, stamp);
+    return ObjectFile(ll, job.revision, stamp, job.notes)
+  };
   object = job.base + ".o";
   stampPath = objectStampPath(object);
   stamp = writeUnitLlAndStamp(job, ll);
@@ -2146,7 +2163,7 @@ fun graph(
       writer.set(key, compileUnit(ObjectJobFile::type(values[0])))
     },
     None(),
-    kCompileWorkers,
+    compileWorkers(),
     _ ~> true,
     None(),
     Some((context, key, values) ~> {
@@ -2194,8 +2211,21 @@ fun graph(
 // Cap parallel `clang++ -c` workers per `skc` invocation so large builds on
 // high-core container hosts (where `hardware_concurrency()` reports host cores
 // rather than cgroup/memory limits) do not spike RSS with dozens of concurrent
-// optimizing compilers.
-private const kCompileWorkers: Int = 8;
+// optimizing compilers. Override via `SKC_COMPILE_WORKERS` (clamped to
+// [1, kMaxCompileWorkers]) on dedicated high-core, high-RAM runners.
+const kCompileWorkers: Int = 8;
+private const kMaxCompileWorkers: Int = 64;
+
+fun parseCompileWorkers(raw: ?String): Int {
+  raw.flatMap(s -> s.trim().toIntOption()) match {
+  | Some(n) if (n >= 1) -> min(n, kMaxCompileWorkers)
+  | _ -> kCompileWorkers
+  }
+}
+
+fun compileWorkers(): Int {
+  parseCompileWorkers(Environ.varOpt("SKC_COMPILE_WORKERS"))
+}
 
 // Must match ReactiveEmit.kClassesUnitPrefix.
 const kClassesUnitPrefix: String = "<classes-";
@@ -2216,13 +2246,15 @@ fun assembleUnit(
   decls = mutable Map<String, String>[];
   defined = mutable UnorderedSet<String>[];
   sharedText = mutable Map<String, Array<T.Piece>>[];
+  disasmEntries = mutable Vector<T.DisasmEntry>[];
   for (c in chunks) {
     for ((k, v) in c.globals) globals.set(k, v);
     for ((k, v) in c.decls) decls.set(k, v);
     for (s in c.defines) defined.insert(s);
     if (debugInfo) {
       for ((k, v) in c.shared) sharedText.set(k, v)
-    }
+    };
+    c.disasm.each(disasmEntries.push)
   };
   // Shared nodes: the compile unit first, then sorted keys.
   shared = mutable UnorderedMap<String, Int>[];
@@ -2265,11 +2297,20 @@ fun assembleUnit(
   out.push(extra);
 
   // Metadata.
+  disasmBase = if (debugInfo) localBase + 2 else 0;
   if (debugInfo) {
     out.push("!llvm.dbg.cu = !{!0}\n");
     out.push(
       "!llvm.module.flags = !{!" + localBase + ", !" + (localBase + 1) + "}\n",
-    );
+    )
+  };
+  if (!disasmEntries.isEmpty()) {
+    refs = Range(0, disasmEntries.size()).map(i -> "!" + (disasmBase + i))
+      .collect(Array)
+      .join(", ");
+    out.push(`!skip.disasm = !{${refs}}\n`)
+  };
+  if (debugInfo) {
     out.push(
       `!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "skc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n`,
     );
@@ -2295,6 +2336,9 @@ fun assembleUnit(
     out.push(`!${localBase} = !{i32 7, !"Dwarf Version", i32 5}\n`);
     out.push(`!${localBase + 1} = !{i32 2, !"Debug Info Version", i32 3}\n`)
   };
+  for ((i, entry) in disasmEntries.items()) {
+    out.push(`!${disasmBase + i} = ${entry.toMetadata()}\n`)
+  };
   out.collect(Array).join("")
 }
 
@@ -2302,7 +2346,9 @@ fun assembleUnit(
 // datalayout/triple headers hoisted before definitions.
 fun preamble(config: Config.Config): String {
   texts = mutable Vector<String>[];
-  for (p in config.preambles) texts.push(FileSystem.readTextFile(p));
+  for (p in Preamble.mergePreamblePaths(config.preambles, Array[])) {
+    texts.push(FileSystem.readTextFile(p))
+  };
   for (dep in config.dependencies.values()) {
     for (p in dep.i1.preambles) texts.push(p)
   };
@@ -2376,8 +2422,8 @@ fun unitPreamble(preamble: String): String {
 }
 
 // Emits a single LLVM IR file (`--emit=llvm-ir`) by linking all unit `.ll`
-// modules with `llvm-link -S`. Preserves `;;; @disasm_*` markers when any
-// `--disasm-*` flag is active (`llvm-link -S` strips LLVM comments).
+// modules with `llvm-link -S`. Named metadata (including `!skip.disasm`) is
+// preserved and merged automatically by `llvm-link -S`.
 fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
   if (units.size() == 1) {
     FileSystem.writeTextFile(config.output, units[0].i1);
@@ -2388,68 +2434,17 @@ fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
     run(Array["mkdir", "-p", dir], false)
   };
   llFiles = mutable Vector<String>[];
-  hasDisasm =
-    config.disasmAll ||
-    config.disasmAnnotated ||
-    !config.disasmFunctions.isEmpty() ||
-    !config.disasmFiles.isEmpty();
-  disasmBySym = mutable UnorderedMap<String, (String, String)>[];
   for ((unitName, text) in units) {
     ll = dir + "/" + unitFileName(unitName) + ".ll";
     if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
       FileSystem.writeTextFile(ll, text)
     };
-    llFiles.push(ll);
-    if (hasDisasm) {
-      pendingHeader: ?String = None();
-      for (line in text.split("\n")) {
-        if (line.startsWith(";;; @disasm_function:")) {
-          !pendingHeader = Some(line)
-        } else if (line.startsWith(";;; @disasm_symbol:")) {
-          pendingHeader.each(hdr -> {
-            symQuoted = line.stripPrefix(";;; @disasm_symbol:").trim();
-            if (symQuoted.startsWith("\"") && symQuoted.endsWith("\"")) {
-              sym = symQuoted.stripPrefix("\"").stripSuffix("\"");
-              disasmBySym.set(sym, (hdr, line))
-            }
-          });
-          !pendingHeader = None()
-        }
-      }
-    }
+    llFiles.push(ll)
   };
   run(
     Array["llvm-link", "-S", "-o", config.output].concat(llFiles.toArray()),
     config.verbose,
-  );
-  if (hasDisasm && !disasmBySym.isEmpty()) {
-    linked = FileSystem.readTextFile(config.output);
-    out = mutable Vector<String>[];
-    pendingEnd: ?String = None();
-    for (line in linked.split("\n")) {
-      if (line.startsWith("define ")) {
-        at = line.split("@");
-        if (at.size() >= 2) {
-          rawSym = at[1].split("(")[0].trim();
-          sym = if (rawSym.startsWith("\"") && rawSym.endsWith("\"")) {
-            rawSym.stripPrefix("\"").stripSuffix("\"")
-          } else {
-            rawSym
-          };
-          disasmBySym.maybeGet(sym).each(markers -> {
-            out.push(markers.i0);
-            !pendingEnd = Some(markers.i1)
-          })
-        }
-      };
-      out.push(line);
-      if (line == "}" && pendingEnd.isSome()) {
-        out.push(pendingEnd.fromSome());
-        !pendingEnd = None()
-      }
-    };
-    FileSystem.writeTextFile(config.output, out.toArray().join("\n"))
-  }
+  )
 }
 
 // Links the objects of the units into the executable (or wasm module).
@@ -2465,6 +2460,17 @@ fun link(
       .map(x -> x.i0)
       .collect(Array),
   );
+  extraObjects = mutable Vector<String>[];
+  archiveLibs = mutable Vector<String>[];
+  for (p in staticLibs) {
+    if (p.endsWith(".o") || p.endsWith(".obj")) {
+      extraObjects.push(p)
+    } else {
+      archiveLibs.push(p)
+    }
+  };
+  allObjects = objects.concat(extraObjects.toArray());
+  archives = archiveLibs.toArray();
   // Put user link_args after dependency link flags and the default -fuse-ld=lld
   // so callers can override the linker (e.g. --link-args -fuse-ld=mold).
   linkArgs = config.dependencies
@@ -2472,6 +2478,7 @@ fun link(
     .collect(Array)
     .flatMap(x -> x.i1.links)
     .concat(config.link_args);
+  workers = compileWorkers();
   args = if (config.isWasm()) {
     exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
     // Strip DWARF unless debug info was explicitly requested (`-g`), while
@@ -2485,6 +2492,7 @@ fun link(
       Array[
         `--lto-O${linkOptLevel(config)}`,
         `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
+        `--thinlto-jobs=${workers}`,
       ].concat(
         config.mcpu match {
         | Some(cpu) -> Array["-mllvm", `-mcpu=${cpu}`]
@@ -2496,6 +2504,7 @@ fun link(
     };
     Array[
       "wasm-ld",
+      `--threads=${workers}`,
       "--initial-memory=1073741824",
       "-o",
       config.output,
@@ -2509,9 +2518,9 @@ fun link(
       .concat(stripArgs)
       .concat(ltoArgs)
       .concat(exportArgs)
-      .concat(objects)
+      .concat(allObjects)
+      .concat(archives)
       .concat(linkArgs)
-      .concat(staticLibs)
   } else {
     isApple = config.target.contains("apple");
     modeArgs = if (config.emit == "cdylib") {
@@ -2526,6 +2535,11 @@ fun link(
     } else {
       Array["-Wl,--build-id"]
     };
+    threadArgs = if (isApple) {
+      Array<String>[]
+    } else {
+      Array[`-Wl,--threads=${workers}`]
+    };
     foldArgs = if (config.optLevel > 0) {
       if (isApple) kMachOFoldArgs else kFoldArgs
     } else {
@@ -2536,12 +2550,20 @@ fun link(
       kThinLTOArgs.concat(
         Array[
           `-Wl,--thinlto-cache-dir=${cacheDir}`,
+          `-Wl,--thinlto-jobs=${workers}`,
           "-Wl,-mllvm,-trap-unreachable",
           "-Wl,-mllvm,-no-trap-after-noreturn",
         ],
       )
     } else {
       Array<String>[]
+    };
+    groupedArchives = if (!isApple && archives.size() > 1) {
+      Array["-Wl,--start-group"].concat(archives).concat(
+        Array["-Wl,--end-group"],
+      )
+    } else {
+      archives
     };
     Array[
       "clang++",
@@ -2553,12 +2575,13 @@ fun link(
     ].concat(config.clangCpuArgs())
       .concat(modeArgs)
       .concat(buildIdArgs)
+      .concat(threadArgs)
       .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
       .concat(foldArgs)
       .concat(thinLtoArgs)
-      .concat(objects)
+      .concat(allObjects)
+      .concat(groupedArchives)
       .concat(linkArgs)
-      .concat(staticLibs)
   };
   if (config.no_link) {
     print_string("---LINK_ARGS_BEGIN---");
@@ -2567,6 +2590,116 @@ fun link(
   } else {
     run(args, config.verbose)
   }
+}
+
+private fun isLinkArchiveOrObjectPath(path: String): Bool {
+  path.endsWith(".a") ||
+    path.endsWith(".o") ||
+    path.endsWith(".obj") ||
+    path.endsWith(".lib")
+}
+
+// Extracts static archive and object file paths referenced through raw linker
+// arguments (direct paths, `-Wl,...` tokens, `-force_load`, and `-L`/`-l`
+// pairs that resolve to a `.a` archive on disk) so incremental link caching
+// invalidates whenever an external archive changes on disk.
+fun extractArchivePathsFromLinkArgs(linkArgs: Array<String>): Array<String> {
+  searchDirs = mutable Vector<String>[];
+  directPaths = mutable Vector<String>[];
+  libSpecs = mutable Vector<String>[];
+
+  handleToken = (tok: String, prevFlag: String) -> {
+    if (prevFlag == "-L") {
+      searchDirs.push(tok)
+    } else if (prevFlag == "-l") {
+      libSpecs.push(tok)
+    } else if (prevFlag == "-force_load" || prevFlag == "--whole-archive") {
+      if (isLinkArchiveOrObjectPath(tok)) directPaths.push(tok)
+    } else if (tok.startsWith("-L") && tok.length() > 2) {
+      searchDirs.push(tok.stripPrefix("-L"))
+    } else if (tok.startsWith("-l") && tok.length() > 2) {
+      libSpecs.push(tok.stripPrefix("-l"))
+    } else if (!tok.startsWith("-") && isLinkArchiveOrObjectPath(tok)) {
+      directPaths.push(tok)
+    }
+  };
+
+  prev = "";
+  for (arg in linkArgs) {
+    if (arg.startsWith("-Wl,")) {
+      !prev = "";
+      wlPrev = "";
+      for (part in arg.stripPrefix("-Wl,").split(",")) {
+        if (part == "-L" || part == "-l" || part == "-force_load") {
+          !wlPrev = part
+        } else {
+          handleToken(part, wlPrev);
+          !wlPrev = ""
+        }
+      }
+    } else if (arg == "-L" || arg == "-l" || arg == "-force_load") {
+      !prev = arg
+    } else {
+      handleToken(arg, prev);
+      !prev = ""
+    }
+  };
+
+  seen = mutable UnorderedSet<String>[];
+  out = mutable Vector<String>[];
+  addPath = (p: String) -> {
+    if (seen.maybeInsert(p)) out.push(p)
+  };
+  for (p in directPaths) addPath(p);
+  for (spec in libSpecs) {
+    fileName = if (spec.startsWith(":")) {
+      spec.stripPrefix(":")
+    } else {
+      `lib${spec}.a`
+    };
+    for (dir in searchDirs) {
+      candidate = Path.join(dir, fileName);
+      if (FileSystem.exists(candidate)) {
+        addPath(candidate);
+        break void
+      }
+    }
+  };
+  out.sort();
+  out.toArray()
+}
+
+// Hashes every static archive/object referenced by `config.static_libraries`,
+// `config.dependencies[].links`, `config.link_args`, and `extraLinkArgs`.
+fun hashLinkArchiveInputs(
+  config: Config.Config,
+  extraLinkArgs: Array<String> = Array[],
+): Array<(String, String)> {
+  allLinkArgs = mutable Vector<String>[];
+  for (dep in config.dependencies.values()) {
+    allLinkArgs.extend(dep.i1.links)
+  };
+  allLinkArgs.extend(config.link_args);
+  allLinkArgs.extend(extraLinkArgs);
+
+  seen = mutable UnorderedSet<String>[];
+  paths = mutable Vector<String>[];
+  for (p in config.static_libraries) {
+    if (seen.maybeInsert(p)) paths.push(p)
+  };
+  for (p in extractArchivePathsFromLinkArgs(allLinkArgs.toArray())) {
+    if (seen.maybeInsert(p)) paths.push(p)
+  };
+  paths.toArray().map(p ->
+    (
+      p,
+      if (FileSystem.exists(p)) {
+        BuildManifest.hashFileOnDisk(p)
+      } else {
+        "missing"
+      },
+    )
+  )
 }
 
 fun collectStaticLibsAndLinkArgs(
@@ -2614,8 +2747,8 @@ fun buildWasmFilinArgs(
     .concat(stripArgs)
     .concat(exportArgs)
     .concat(objects)
-    .concat(linkArgs)
     .concat(staticLibs)
+    .concat(linkArgs)
 }
 
 // Parses a quoted command line emitted by `clang++ -###` (tokens enclosed in
@@ -2656,7 +2789,7 @@ private fun parseClangQuotedTokens(line: String): Array<String> {
 
 // Runs `clang++ -###` once to discover the exact system CRT objects, `-L`
 // library search paths, `-dynamic-linker`, translated `linkArgs`, and trailing
-// `-lstdc++/-lc` flags around `[objects, linkArgs, staticLibs]`, returning
+// `-lstdc++/-lc` flags around `[objects, staticLibs, linkArgs]`, returning
 // `(prefixArgs, middleArgs, suffixArgs)` (with `-o <out>` stripped so callers
 // assemble `["-o", output] + prefix + objects + middle + staticLibs + suffix`
 // in the exact same order as `ReactiveLink.link`).
@@ -2672,10 +2805,10 @@ private fun isOutputOverrideToken(tok: String): Bool {
     tok.startsWith("--output=")
 }
 
-private fun isWlOutputOverride(arg: String): Bool {
+private fun isWlUnsafeToken(arg: String): Bool {
   if (!arg.startsWith("-Wl,")) return false;
   for (tok in arg.stripPrefix("-Wl,").split(",")) {
-    if (isOutputOverrideToken(tok)) return true
+    if (isOutputOverrideToken(tok) || tok.startsWith("@")) return true
   };
   false
 }
@@ -2685,8 +2818,8 @@ fun probeNativeLinkerArgs(
   linkArgs: Array<String>,
 ): ?(Array<String>, Array<String>, Array<String>) {
   // Respect explicit non-lld user linker overrides (`-fuse-ld=...`, `--ld-path`),
-  // response files (`@file.rsp`), and decline Filin when user `linkArgs`
-  // override `-o` / `--output`.
+  // response files (`@file.rsp`, `-Wl,@file.rsp`, `-Xlinker @file.rsp`), and
+  // decline Filin when user `linkArgs` override `-o` / `--output`.
   li = 0;
   while (li < linkArgs.size()) {
     la = linkArgs[li];
@@ -2696,13 +2829,13 @@ fun probeNativeLinkerArgs(
       la == "--ld-path" ||
       la.startsWith("--ld-path=") ||
       isOutputOverrideToken(la) ||
-      isWlOutputOverride(la)
+      isWlUnsafeToken(la)
     ) {
       return None()
     };
     if (la == "-Xlinker" && li + 1 < linkArgs.size()) {
       next = linkArgs[li + 1];
-      if (next == "-o" || next == "--output" || next.startsWith("--output=")) {
+      if (isOutputOverrideToken(next) || next.startsWith("@")) {
         return None()
       };
       !li = li + 2;
@@ -2754,8 +2887,8 @@ fun probeNativeLinkerArgs(
     .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
     .concat(foldArgs)
     .concat(Array[placeholderObj])
-    .concat(linkArgs)
-    .concat(Array[placeholderObj]);
+    .concat(Array[placeholderObj])
+    .concat(linkArgs);
   subRes = System.subprocess(probeArgs);
   _ = System.subprocess(Array["rm", "-f", "--", placeholderObj]);
   p = subRes match {

@@ -77,6 +77,26 @@ class CollectionResource
   }
 }
 
+class ZeroParamResource
+  implements Resource<Record<string, EagerCollection<Json, Json>>>
+{
+  readonly #ok: boolean;
+
+  constructor(params: Json) {
+    this.#ok = params === 0;
+  }
+
+  instantiate(
+    collections: Record<string, EagerCollection<Json, Json>>,
+    _context: Context,
+  ): EagerCollection<Json, Json> {
+    if (!this.#ok) {
+      throw new Error("Expected falsy numeric param 0");
+    }
+    return collections["counters"]!;
+  }
+}
+
 function makeCounterService() {
   return {
     inputs: {
@@ -87,6 +107,7 @@ function makeCounterService() {
     },
     resources: {
       col: CollectionResource,
+      zeroParam: ZeroParamResource,
     },
     createGraph: (inputs: { counters: EagerCollection<string, number> }) => ({
       counters: inputs.counters as unknown as EagerCollection<Json, Json>,
@@ -221,6 +242,65 @@ function initTransactionTests(
         }
         expect(wwErr).to.be.instanceOf(SkipTransactionConflictError);
         expect(await svc.getArray("col", "a", "counters")).to.deep.equal([100]);
+      } finally {
+        await svc.close();
+      }
+    });
+
+    it("encodes undefined object fields as null in transaction keys to match CJSON", async () => {
+      const svc = await initService({
+        inputs: { items: new InputDefinition<Json, Json>([]) },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        const keyWithUndefined = {
+          a: undefined as unknown as Json,
+          b: 1,
+        };
+        await svc.update("items", [[keyWithUndefined, ["v1"]]]);
+
+        const tx = svc.startTransaction();
+        const found = await tx.getArray("col", keyWithUndefined, "items");
+        expect(found).to.deep.equal(["v1"]);
+
+        // Concurrent update via the CJSON-normalized key must trigger a read conflict.
+        await svc.update("items", [[{ a: null, b: 1 }, ["v2"]]]);
+        await tx.update("items", [["other", [42]]]);
+        let conflictErr: unknown = null;
+        try {
+          await tx.commit();
+        } catch (e: unknown) {
+          conflictErr = e;
+        }
+        expect(conflictErr).to.be.instanceOf(SkipTransactionConflictError);
+      } finally {
+        await svc.close();
+      }
+    });
+
+    it("handles prototype-named collections (__proto__, constructor) safely in transactions", async () => {
+      const inputs = Object.fromEntries([
+        ["__proto__", new InputDefinition<Json, Json>([])],
+        ["constructor", new InputDefinition<Json, Json>([])],
+      ]);
+      const svc = await initService({
+        inputs,
+        resources: { col: CollectionResource },
+        createGraph: (ins) => ins,
+      });
+      try {
+        const tx = svc.startTransaction();
+        await tx.update("__proto__", [["k1", ["v1"]]]);
+        await tx.update("constructor", [["k2", ["v2"]]]);
+        await tx.commit();
+
+        expect(await svc.getArray("col", "k1", "__proto__")).to.deep.equal([
+          "v1",
+        ]);
+        expect(await svc.getArray("col", "k2", "constructor")).to.deep.equal([
+          "v2",
+        ]);
       } finally {
         await svc.close();
       }
@@ -468,6 +548,16 @@ describe("HTTP Server + SkipServiceBroker OCC transactions", () => {
         { method: "POST" },
       );
       expect(replayRes.status).to.equal(200);
+
+      // BrokerTransaction forwards falsy JSON params (0, false, "") and invokes onClose.
+      const closedStates: [string, string][] = [];
+      const t5 = await broker.startTransaction({
+        onClose: (txId, finalState) => closedStates.push([txId, finalState]),
+      });
+      await t5.update("counters", []);
+      expect(await t5.getAll("zeroParam", 0)).to.be.an("array");
+      await t5.commit();
+      expect(closedStates).to.deep.equal([[t5.id, "committed"]]);
     } finally {
       await server.close();
     }

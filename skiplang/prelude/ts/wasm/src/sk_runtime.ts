@@ -39,7 +39,6 @@ class LinksImpl implements Links {
     month: int,
     day: int,
   ) => ptr<Internal.String>;
-  SKIP_js_parse_float!: (str: ptr<Internal.String>) => float;
 
   SKIP_js_get_entropy = () => {
     const buf = new Uint8Array(4);
@@ -136,11 +135,6 @@ class LinksImpl implements Links {
           .find((part) => part.type === "timeZoneName")?.value ?? "";
       return utils.exportString(timeZone);
     };
-
-    // The string was validated by String.toFloatOption, so Number() parses
-    // it (correctly rounded) and never returns NaN.
-    this.SKIP_js_parse_float = (str: ptr<Internal.String>) =>
-      Number(utils.importString(str));
 
     this.SKIP_js_get_argc = () => utils.args.length;
     this.SKIP_js_get_argn = (index: int) => {
@@ -270,8 +264,6 @@ class Manager implements ToWasmManager {
     toWasm.SKIP_localetimezonename = (year: int, month: int, day: int) =>
       links.SKIP_localetimezonename(year, month, day);
     toWasm.SKIP_js_get_entropy = () => links.SKIP_js_get_entropy();
-    toWasm.SKIP_js_parse_float = (str: ptr<Internal.String>) =>
-      links.SKIP_js_parse_float(str);
     toWasm.SKIP_js_get_argc = () => links.SKIP_js_get_argc();
     toWasm.SKIP_js_get_argn = (index: int) => links.SKIP_js_get_argn(index);
     toWasm.SKIP_js_get_envc = () => links.SKIP_js_get_envc();
@@ -340,7 +332,6 @@ interface ToWasm {
     day: int,
   ) => ptr<Internal.String>;
   SKIP_js_get_entropy: () => int;
-  SKIP_js_parse_float: (str: ptr<Internal.String>) => float;
   SKIP_js_get_argc: () => int;
   SKIP_js_get_argn: (index: int) => ptr<Internal.String>;
   SKIP_js_get_envc: () => int;

@@ -5,8 +5,10 @@ import {
   InputDefinition,
   ServiceDefinition,
   ToBinding,
+  deepFreeze,
   type AbstractEagerCollection,
   type AbstractLazyCollection,
+  type AsyncFunction,
   type Context,
   type DepSafe,
   type EagerCollection,
@@ -15,6 +17,7 @@ import {
   type JSONMapper,
   type LazyCollection,
   type LazyCompute,
+  type Managed,
   type Mapper,
   type Reducer,
   type Resource,
@@ -282,6 +285,31 @@ describe("JS runtime semantics of type-level encodings", () => {
       expect(converter.importJSON(outPtr)).toEqual([107]);
     });
 
+    it("invokes prototype AsyncFunction.compute with `this` bound", async () => {
+      class ScaleAsync implements AsyncFunction<number, number> {
+        constructor(private readonly factor: number) {}
+
+        compute(key: number): Promise<number> {
+          return Promise.resolve(key * this.factor);
+        }
+      }
+
+      const instance = new ScaleAsync(3);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- intentionally verifying detached method throws
+      const detached = instance.compute;
+      expect(() => detached(7)).toThrow(TypeError);
+
+      const { toBinding } = makeBinding();
+      const state = toBinding.createAsyncWriteState();
+      state.functions.set(1, instance as unknown as AsyncFunction<Json, Json>);
+      await toBinding.runPendingCalls(
+        [{ callId: "scale:7", function: 1, input: 7 }],
+        state,
+        null,
+      );
+      expect(state.results.get("scale:7")).toEqual({ ok: 21 });
+    });
+
     it("invokes prototype Resource.instantiate with `this` bound", () => {
       type Inputs = { readonly names: EagerCollection<string, string> };
       class NamedResource implements Resource<Inputs> {
@@ -308,6 +336,34 @@ describe("JS runtime semantics of type-level encodings", () => {
         }) as unknown as Pointer<Internal.CJObject>,
       );
       expect(collName).toEqual("names_eager_1");
+    });
+  });
+
+  describe("deepFreeze object overload", () => {
+    it("returns T & Managed for objects so they spread without casts while primitives stay DepSafe", () => {
+      const frozen = deepFreeze({ a: 1, b: "hello" });
+      // Assignable to both Managed and DepSafe, and directly spreadable without a cast.
+      const asManaged: Managed = frozen;
+      const asDepSafe: DepSafe = asManaged;
+      expect(asDepSafe).toEqual(frozen);
+
+      // Destructuring works without a cast.
+      const { a, b } = frozen;
+      expect([a, b]).toEqual([1, "hello"]);
+
+      // Spreading works in TypeScript without a cast (drops Managed at both
+      // type and runtime level).
+      // eslint-disable-next-line @typescript-eslint/no-misused-spread
+      const copy = { ...frozen, b: "world" };
+      expect(copy).toEqual({ a: 1, b: "world" });
+      expect(Object.isFrozen(frozen)).toEqual(true);
+      expect(Object.isFrozen(copy)).toEqual(false);
+
+      // Primitives still return T & DepSafe cleanly.
+      const n: number & DepSafe = deepFreeze(42);
+      const s: string & DepSafe = deepFreeze("ok");
+      expect(n).toEqual(42);
+      expect(s).toEqual("ok");
     });
   });
 });

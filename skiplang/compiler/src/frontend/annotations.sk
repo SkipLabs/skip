@@ -298,6 +298,10 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
     ),
     ("@allow_tracked_call", flag),
     ("@always_inline", flag),
+    (
+      "@base_required",
+      AnnotationSpec{targets => Array[MethodTarget(), ConstTarget()]},
+    ),
     ("@bind", symbol),
     ("@cpp_extern", exportSymbol),
     ("@cpp_export", exportSymbol),
@@ -336,7 +340,13 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
         targets => callable,
       },
     ),
-    ("@tagged_int", AnnotationSpec{targets => Array[ClassTarget()]}),
+    (
+      "@tagged_int",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        targets => Array[ClassTarget()],
+      },
+    ),
     ("@wasm_export", exportSymbol),
     ("@wasm_import", symbol),
   ]
@@ -417,5 +427,67 @@ fun annotationErrors(
       }
     };
     errors.toArray()
+  }
+}
+
+fun annotationError(pos: Pos, msg: String): never {
+  SkipError.error(FileRange{file => pos.file, range => pos.range}, msg)
+}
+
+fun hasBaseRequiredAnnotation(annotations: Annotations, _pos: Pos): Bool {
+  annotations.contains("@base_required")
+}
+
+fun rejectBaseRequiredAnnotation(annotations: Annotations, pos: Pos): void {
+  if (annotations.contains("@base_required")) {
+    annotationError(
+      pos,
+      "@base_required is only valid on abstract static members in a trait",
+    )
+  }
+}
+
+fun hasTaggedIntAnnotation(annotations: Annotations): Bool {
+  annotations.contains("@tagged_int")
+}
+
+class TaggedIntFieldSpec(fieldBits: Int, inferredBits: Int, isUnsigned: Bool)
+
+fun taggedIntFieldSpec(typeName: String): ?TaggedIntFieldSpec {
+  typeName match {
+  | "Int" -> Some(TaggedIntFieldSpec(64, 64, false))
+  | "UInt64" -> Some(TaggedIntFieldSpec(64, 64, true))
+  | "Int32" -> Some(TaggedIntFieldSpec(32, 32, false))
+  | "UInt32" -> Some(TaggedIntFieldSpec(32, 32, true))
+  | "Int16" -> Some(TaggedIntFieldSpec(16, 16, false))
+  | "UInt16" -> Some(TaggedIntFieldSpec(16, 16, true))
+  | "Int8" -> Some(TaggedIntFieldSpec(8, 8, false))
+  | "UInt8" -> Some(TaggedIntFieldSpec(8, 8, true))
+  | "Char" -> Some(TaggedIntFieldSpec(32, 21, true))
+  | "Bool" -> Some(TaggedIntFieldSpec(1, 1, true))
+  | _ -> None()
+  }
+}
+
+fun parseTaggedIntExplicitBits(annotations: Annotations, pos: FileRange): ?Int {
+  annotations.maybeGet("@tagged_int") match {
+  | None() -> None()
+  | Some(ann) ->
+    ann.stringArg() match {
+    | None() -> None()
+    | Some(raw) ->
+      validDigits =
+        !raw.isEmpty() &&
+        raw.chars().all(c -> c >= '0' && c <= '9');
+      parsed = if (validDigits) raw.toIntOption() else None();
+      parsed match {
+      | Some(n) if (n > 0) -> Some(n)
+      | _ ->
+        SkipError.error(
+          pos,
+          `@tagged_int bit width '${raw}' must be a positive integer`,
+        )
+      }
+    }
   }
 }

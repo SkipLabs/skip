@@ -567,16 +567,59 @@ run_cli_emit_llvm_ir() {
 
 run_cli_disasm_function() {
   ensure_fixture min
-  # --disasm-function emits @disasm_function / @disasm_symbol markers (including
-  # under --emit=llvm-ir after llvm-link -S).
+  # --disasm-function emits !skip.disasm named LLVM metadata without IR
+  # comments (surviving llvm-link -S and llvm-as/llvm-dis round-trip).
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --disasm-function main --emit=llvm-ir \
       --export-function-as main=skip_main -O0 -o "min-disasm.ll" min.sk \
       > "min-disasm.log" 2>&1); then
     echo "FAIL --disasm-function: compilation (see $out/min-disasm.log)"; return 1
-  elif ! grep -q ';;; @disasm_function:' "$out/min-disasm.ll" ||
-       ! grep -q ';;; @disasm_symbol:' "$out/min-disasm.ll"; then
-    echo "FAIL --disasm-function: missing disasm markers in --emit=llvm-ir"; return 1
+  elif ! "$LLVM/opt" -passes=verify -disable-output "$out/min-disasm.ll" \
+      > "$out/min-disasm.verify" 2>&1 || [ -s "$out/min-disasm.verify" ]; then
+    cat "$out/min-disasm.verify"
+    echo "FAIL --disasm-function: LLVM verifier failed"; return 1
+  elif grep -q ';;; @disasm_' "$out/min-disasm.ll"; then
+    echo "FAIL --disasm-function: unexpected legacy disasm comment in --emit=llvm-ir"; return 1
+  elif ! grep -q '!skip\.disasm = !{' "$out/min-disasm.ll" ||
+       ! grep -Eq '!\{!"main", !"skip_main", !"[^"]*min\.sk", i32 [0-9]+, i32 [0-9]+\}' "$out/min-disasm.ll"; then
+    echo "FAIL --disasm-function: missing !skip.disasm metadata in --emit=llvm-ir"; return 1
+  elif ! "$LLVM/llvm-as" "$out/min-disasm.ll" -o "$out/min-disasm.bc" ||
+       ! "$LLVM/llvm-dis" "$out/min-disasm.bc" -o "$out/min-disasm.rt.ll" ||
+       ! grep -q '!skip\.disasm = !{' "$out/min-disasm.rt.ll" ||
+       ! grep -Eq '!\{!"main", !"skip_main", !"[^"]*min\.sk", i32 [0-9]+, i32 [0-9]+\}' "$out/min-disasm.rt.ll"; then
+    echo "FAIL --disasm-function: !skip.disasm metadata lost across bitcode round-trip"; return 1
+  fi
+  # Multi-file --disasm-annotated + --disasm-file with -g and --emit=llvm-ir
+  # (links multiple units with llvm-link -S alongside DWARF metadata).
+  cat > "$out/disasm_ann.sk" <<'EOF'
+@disasm
+fun annotatedFn(): Int {
+  42
+}
+EOF
+  cat > "$out/disasm_file.sk" <<'EOF'
+fun fileHelper(): Int {
+  7
+}
+fun main(): void {
+  print_raw(fileHelper().toString() + "\n")
+}
+EOF
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -g --disasm-annotated --disasm-file "$(pwd -P)/disasm_file.sk" --emit=llvm-ir \
+      --export-function-as main=skip_main -O0 -o "multi-disasm.ll" \
+      disasm_ann.sk disasm_file.sk > "multi-disasm.log" 2>&1); then
+    echo "FAIL --disasm-function (multi): compilation (see $out/multi-disasm.log)"; return 1
+  elif ! "$LLVM/opt" -passes=verify -disable-output "$out/multi-disasm.ll" \
+      > "$out/multi-disasm.verify" 2>&1 || [ -s "$out/multi-disasm.verify" ]; then
+    cat "$out/multi-disasm.verify"
+    echo "FAIL --disasm-function (multi): LLVM verifier failed"; return 1
+  elif grep -q ';;; @disasm_' "$out/multi-disasm.ll"; then
+    echo "FAIL --disasm-function (multi): unexpected legacy disasm comment in --emit=llvm-ir"; return 1
+  elif ! grep -q '!skip\.disasm = !{' "$out/multi-disasm.ll" ||
+       ! grep -Eq '!\{!"annotatedFn", !"sk\.annotatedFn", !"[^"]*disasm_ann\.sk", i32 2, i32 5\}' "$out/multi-disasm.ll" ||
+       ! grep -Eq '!\{!"fileHelper", !"sk\.fileHelper", !"[^"]*disasm_file\.sk", i32 1, i32 5\}' "$out/multi-disasm.ll"; then
+    echo "FAIL --disasm-function (multi): missing !skip.disasm metadata in --emit=llvm-ir"; return 1
   else
     echo "ok   --disasm-function"
   fi
@@ -675,7 +718,9 @@ run_cli_verify() {
 }
 
 run_cli_disasm_all_generic() {
-  # --disasm-all skips forcing parametric functions as 0-targ roots.
+  local ll found_disasm=0
+  # --disasm-all skips forcing parametric functions as 0-targ roots and emits
+  # valid !skip.disasm metadata without legacy comments.
   cat > "$out/disasm_generic.sk" <<'EOF'
 fun identityFn<T>(x: T): T {
   x
@@ -690,9 +735,24 @@ EOF
     echo "FAIL --disasm-all generic: compilation (see $out/disasm_generic.log)"; return 1
   elif [ "$("$out/disasm_generic.bin")" != "disasm_ok" ]; then
     echo "FAIL --disasm-all generic: wrong output"; return 1
-  else
-    echo "ok   --disasm-all (generic)"
   fi
+  for ll in "$out/disasm_generic.bin.objs"/*.ll; do
+    if grep -q ';;; @disasm_' "$ll"; then
+      echo "FAIL --disasm-all generic: unexpected legacy disasm comment in $ll"; return 1
+    fi
+    if ! "$LLVM/opt" -passes=verify -disable-output "$ll" \
+        > "$out/disasm_generic.verify" 2>&1 || [ -s "$out/disasm_generic.verify" ]; then
+      cat "$out/disasm_generic.verify"
+      echo "FAIL --disasm-all generic: LLVM verifier failed on $ll"; return 1
+    fi
+    if grep -q '!skip\.disasm = !{' "$ll"; then
+      found_disasm=1
+    fi
+  done
+  if [ "$found_disasm" != 1 ]; then
+    echo "FAIL --disasm-all generic: missing !skip.disasm metadata in unit IR"; return 1
+  fi
+  echo "ok   --disasm-all (generic)"
 }
 
 run_cli_stop_after_specialization() {

@@ -1,7 +1,10 @@
 #include "runtime.h"
 
-#if defined(SKIP64) && defined(__GLIBC__)
+#ifdef SKIP64
+#include <pthread.h>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #endif
 
 /*****************************************************************************/
@@ -45,17 +48,60 @@
 #endif
 
 // page: The beginning of the current obstack page
-// head: The current position in the page.
-// end: The end of the page.
+// SKIP_obstack_head: The current position in the page (exported for
+//   preamble64.ll's inline SKIP_Obstack_alloc fast path).
+// SKIP_obstack_end: The end of the page. Always NULL alongside
+//   SKIP_obstack_head when sk_obstack_gc_alloc_hook != NULL so the inline
+//   fast path automatically falls through to SKIP_Obstack_alloc_slow.
 static __thread struct sk_obstack* page = NULL;
-static __thread char* head = NULL;
-static __thread char* end = NULL;
+__thread char* SKIP_obstack_head = NULL;
+__thread char* SKIP_obstack_end = NULL;
 
 #ifdef SKIP32
 static struct sk_obstack* free_list = NULL;
 
 unsigned char* decr_heap_end(size_t size);
 void reset_heap_end();
+#else
+// Bounded thread-safe warm pool of PAGE_SIZE obstack pages (2 * 8 MiB =
+// 16 MiB max) to avoid repeated page faults and allocator contention across
+// regions without inflating RSS across multi-process obstack workloads.
+// Large pages (> PAGE_SIZE) bypass the pool and are freed directly.
+#define SK_OBSTACK_POOL_CAP 2
+
+static pthread_mutex_t sk_page_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sk_obstack* sk_page_pool_head = NULL;
+static size_t sk_page_pool_count = 0;
+static pthread_once_t sk_page_pool_atfork_once = PTHREAD_ONCE_INIT;
+
+static void sk_page_pool_atfork_prepare(void) {
+  pthread_mutex_lock(&sk_page_pool_mu);
+}
+
+static void sk_page_pool_atfork_parent(void) {
+  pthread_mutex_unlock(&sk_page_pool_mu);
+}
+
+static void sk_page_pool_atfork_child(void) {
+  // The prepare handler held sk_page_pool_mu across fork(), so the pool list
+  // is consistent in the child; reinitialize the mutex so child threads never
+  // deadlock.
+  (void)pthread_mutex_init(&sk_page_pool_mu, NULL);
+}
+
+static void sk_page_pool_register_atfork(void) {
+  (void)pthread_atfork(sk_page_pool_atfork_prepare, sk_page_pool_atfork_parent,
+                       sk_page_pool_atfork_child);
+}
+
+static inline void sk_page_pool_acquire(void) {
+  (void)pthread_once(&sk_page_pool_atfork_once, sk_page_pool_register_atfork);
+  pthread_mutex_lock(&sk_page_pool_mu);
+}
+
+static inline void sk_page_pool_release(void) {
+  pthread_mutex_unlock(&sk_page_pool_mu);
+}
 #endif
 
 /*****************************************************************************/
@@ -93,9 +139,9 @@ void sk_obstack_set_on_free_page_hook(void (*hook)(const void*, const void*)) {
   __atomic_store_n(&sk_obstack_on_free_page_hook, hook, __ATOMIC_RELAXED);
 }
 
-void sk_obstack_set_trace_doom_hooks(
-    void (*mark_doomed_fn)(const void*, const void*),
-    void (*sweep_doomed_fn)(void)) {
+void sk_obstack_set_trace_doom_hooks(void (*mark_doomed_fn)(const void*,
+                                                            const void*),
+                                     void (*sweep_doomed_fn)(void)) {
   __atomic_store_n(&sk_obstack_mark_doomed_hook, mark_doomed_fn,
                    __ATOMIC_RELAXED);
   __atomic_store_n(&sk_obstack_sweep_doomed_hook, sweep_doomed_fn,
@@ -111,6 +157,16 @@ static __thread void (*sk_obstack_gc_pin_pop_hook)(void) = NULL;
 
 void sk_obstack_set_gc_hook(char* (*hook)(size_t)) {
   sk_obstack_gc_alloc_hook = hook;
+  if (hook != NULL) {
+    // Keep SKIP_obstack_head == SKIP_obstack_end == NULL whenever GC is active
+    // on this thread so preamble64.ll's inline SKIP_Obstack_alloc fast path
+    // always falls through to SKIP_Obstack_alloc_slow -> hook with zero extra
+    // branch on the obstack fast path.
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    sk_gc_region_depth = 0;
+  }
 }
 
 void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
@@ -148,6 +204,22 @@ int sk_is_large_page(sk_obstack_t* page) {
   return sk_page_size(page) > PAGE_SIZE;
 }
 
+#ifdef SKIP64
+void SKIP_Obstack_trim_pool(void) {
+  sk_page_pool_acquire();
+  sk_obstack_t* list = sk_page_pool_head;
+  sk_page_pool_head = NULL;
+  sk_page_pool_count = 0;
+  sk_page_pool_release();
+
+  while (list != NULL) {
+    sk_obstack_t* next = list->previous;
+    sk_free_size(list, list->size);
+    list = next;
+  }
+}
+#endif
+
 void sk_free_page(sk_obstack_t* page) {
 #ifdef SKIP32
   if (sk_is_large_page(page)) {
@@ -157,6 +229,17 @@ void sk_free_page(sk_obstack_t* page) {
     free_list = page;
   }
 #else
+  if (!sk_is_large_page(page) && page->size == PAGE_SIZE) {
+    sk_page_pool_acquire();
+    if (sk_page_pool_count < SK_OBSTACK_POOL_CAP) {
+      page->previous = sk_page_pool_head;
+      sk_page_pool_head = page;
+      sk_page_pool_count++;
+      sk_page_pool_release();
+      return;
+    }
+    sk_page_pool_release();
+  }
   sk_free_size(page, page->size);
 #endif
 }
@@ -170,6 +253,17 @@ sk_obstack_t* sk_malloc_page(size_t block_size) {
   }
   return (sk_obstack_t*)decr_heap_end(block_size);
 #else
+  if (block_size == PAGE_SIZE) {
+    sk_page_pool_acquire();
+    sk_obstack_t* newpage = sk_page_pool_head;
+    if (newpage != NULL) {
+      sk_page_pool_head = newpage->previous;
+      sk_page_pool_count--;
+      sk_page_pool_release();
+      return newpage;
+    }
+    sk_page_pool_release();
+  }
   return (sk_obstack_t*)sk_malloc(block_size);
 #endif
 }
@@ -177,6 +271,11 @@ sk_obstack_t* sk_malloc_page(size_t block_size) {
 void sk_obstack_attach_page(sk_obstack_t* lpage, sk_obstack_t* next) {
   if (next != NULL) {
     next->previous = lpage->previous;
+  }
+  if (page == NULL) {
+    lpage->previous = NULL;
+    page = lpage;
+    return;
   }
   lpage->previous = page->previous;
   page->previous = lpage;
@@ -222,11 +321,16 @@ void sk_new_page() {
   saved->head = NULL;
   saved->end = NULL;
   saved->page = NULL;
-  end = (char*)page + block_size;
-  head = page->user_data;
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    SKIP_obstack_end = (char*)page + block_size;
+    SKIP_obstack_head = page->user_data;
+  }
 }
 
-char* SKIP_Obstack_alloc(size_t size) {
+__attribute__((noinline)) char* SKIP_Obstack_alloc_slow(size_t size) {
   if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
     return sk_obstack_gc_alloc_hook(size);
   }
@@ -241,7 +345,7 @@ char* SKIP_Obstack_alloc(size_t size) {
   char* result;
   size = (size + 7) & ~(size_t)7;
 
-  if (size >= (size_t)(end - head)) {
+  if (size >= (uintptr_t)SKIP_obstack_end - (uintptr_t)SKIP_obstack_head) {
     // Only large pages keep a spare word ahead of the object (they can be
     // adopted by the persistent heap as they are, which needs a count there).
     if (size > PAGE_SIZE - 8 - sizeof(sk_obstack_t)) {
@@ -254,9 +358,22 @@ char* SKIP_Obstack_alloc(size_t size) {
     }
   }
 
-  result = head;
-  head += size;
+  result = SKIP_obstack_head;
+  SKIP_obstack_head += size;
   return result;
+}
+
+char* SKIP_Obstack_alloc(size_t size) {
+  if (__builtin_expect(size - 1 < SIZE_MAX - 7, 1)) {
+    size_t aligned = (size + 7) & ~(size_t)7;
+    char* h = SKIP_obstack_head;
+    char* e = SKIP_obstack_end;
+    if (__builtin_expect((uintptr_t)e - (uintptr_t)h > aligned, 1)) {
+      SKIP_obstack_head = h + aligned;
+      return h;
+    }
+  }
+  return SKIP_Obstack_alloc_slow(size);
 }
 
 void* SKIP_Obstack_calloc(size_t size) {
@@ -303,15 +420,15 @@ sk_saved_obstack_t* SKIP_new_Obstack() {
     return &sk_gc_bypass_saved;
   }
   sk_saved_obstack_t* saved;
-  if (head == NULL && page == NULL && end == NULL) {
+  if (SKIP_obstack_head == NULL && page == NULL && SKIP_obstack_end == NULL) {
     saved = &init_saved;
   } else {
     saved = sk_saved_obstack(page);
   }
 
-  saved->head = head;
+  saved->head = SKIP_obstack_head;
   saved->page = page;
-  saved->end = end;
+  saved->end = SKIP_obstack_end;
 
   sk_new_page();
 
@@ -350,7 +467,7 @@ void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
   void (*free_hook)(const void*, const void*) =
       __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
   sk_obstack_t* old_page = page;
-  char* old_head = head;
+  char* old_head = SKIP_obstack_head;
   sk_obstack_t* tofree;
   sk_obstack_t* current = page;
   while (current != NULL && current != saved_page) {
@@ -369,9 +486,14 @@ void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
       free_hook(saved_head, rewind_end);
     }
   }
-  head = saved_head;
   page = saved_page;
-  end = saved_end;
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    SKIP_obstack_head = saved_head;
+    SKIP_obstack_end = saved_end;
+  }
 
   if (saved != NULL) {
     saved->page = NULL;
@@ -379,7 +501,7 @@ void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
     saved->end = NULL;
   }
 #ifdef SKIP32
-  if (page == NULL && head == NULL && end == NULL) {
+  if (page == NULL && SKIP_obstack_head == NULL && SKIP_obstack_end == NULL) {
     free_list = NULL;
     reset_heap_end();
   }
@@ -398,15 +520,20 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
     return toCopy;
   }
   sk_obstack_t* old_page = page;
-  char* old_head = head;
+  char* old_head = SKIP_obstack_head;
   sk_obstack_t* saved_page = saved->page;
   char* saved_head = saved->head;
   size_t nbr_pages = sk_get_nbr_pages(page, saved->page);
   sk_cell_t* pages = sk_get_pages(page, nbr_pages);
 
   page = saved->page;
-  head = saved->head;
-  end = saved->end;
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    SKIP_obstack_head = saved->head;
+    SKIP_obstack_end = saved->end;
+  }
 
   saved->page = NULL;
   saved->head = NULL;
@@ -417,11 +544,10 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
   void (*sweep_doomed_hook)(void) =
       __atomic_load_n(&sk_obstack_sweep_doomed_hook, __ATOMIC_RELAXED);
   const char* rewind_end =
-      (saved_page == NULL)
-          ? NULL
-          : ((old_page == saved_page)
-                 ? old_head
-                 : (const char*)saved_page + saved_page->size);
+      (saved_page == NULL) ? NULL
+                           : ((old_page == saved_page)
+                                  ? old_head
+                                  : (const char*)saved_page + saved_page->size);
   int used_doom = 0;
   if (__builtin_expect(mark_doomed_hook != NULL && sweep_doomed_hook != NULL &&
                            saved_page != NULL && saved_head < rewind_end,
@@ -452,9 +578,10 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
   if (__builtin_expect(used_doom, 0)) {
     sweep_doomed_hook();
   } else if (__builtin_expect(free_hook != NULL && saved_page != NULL &&
-                                  page == saved_page && head < rewind_end,
+                                  page == saved_page &&
+                                  SKIP_obstack_head < rewind_end,
                               0)) {
-    free_hook(head, rewind_end);
+    free_hook(SKIP_obstack_head, rewind_end);
   }
 
   sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
@@ -583,8 +710,13 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
                                sk_cell_t* pages, size_t count,
                                sk_region_page_t* stats) {
   page = saved->page;
-  head = saved->head;
-  end = saved->end;
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    SKIP_obstack_head = saved->head;
+    SKIP_obstack_end = saved->end;
+  }
   sk_new_page();
   const size_t prefix_bytes = SK_REGION_BITMAP_WORDS * sizeof(uint32_t);
   for (size_t i = 0; i < count; i++) {
@@ -730,10 +862,15 @@ void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
   sk_free_size(bitmap, bitmap_size);
   sk_free_size(stats, count * sizeof(sk_region_page_t));
   sk_free_size(pages, count * sizeof(sk_cell_t));
-#if defined(SKIP64) && defined(__GLIBC__)
+#ifdef SKIP64
+  // Phase checkpoints explicitly reclaim physical memory between compiler
+  // phases; release pooled obstack pages before trimming the malloc arena.
+  SKIP_Obstack_trim_pool();
+#if defined(__GLIBC__)
   // glibc may keep freed 8 MiB pages in its arena after adapting its mmap
   // threshold. Return that physical memory before the next compiler phase.
   malloc_trim(0);
+#endif
 #endif
   return root;
 }
@@ -750,7 +887,8 @@ SkipInt SKIP_Obstack_allocated_bytes(void) {
 }
 
 sk_obstack_t* SKIP_switch_to_parent(sk_saved_obstack_t* saved) {
-  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL ||
+                           saved == &sk_gc_bypass_saved ||
                            (sk_obstack_gc_region_is_token_hook != NULL &&
                             sk_obstack_gc_region_is_token_hook(saved)),
                        0)) {
@@ -763,13 +901,13 @@ sk_obstack_t* SKIP_switch_to_parent(sk_saved_obstack_t* saved) {
   }
 
   sk_obstack_t* saved_page = page;
-  char* saved_head = head;
-  char* saved_end = end;
+  char* saved_head = SKIP_obstack_head;
+  char* saved_end = SKIP_obstack_end;
 
   // Switch to parent obstack
   page = saved->page;
-  head = saved->head;
-  end = saved->end;
+  SKIP_obstack_head = saved->head;
+  SKIP_obstack_end = saved->end;
 
   // Store obstack dat for restauration
   saved->head = saved_head;
@@ -781,7 +919,8 @@ sk_obstack_t* SKIP_switch_to_parent(sk_saved_obstack_t* saved) {
 
 void SKIP_restore_from_parent(sk_saved_obstack_t* saved,
                               sk_obstack_t* leading) {
-  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL ||
+                           saved == &sk_gc_bypass_saved ||
                            (sk_obstack_gc_region_is_token_hook != NULL &&
                             sk_obstack_gc_region_is_token_hook(saved)),
                        0)) {
@@ -795,16 +934,17 @@ void SKIP_restore_from_parent(sk_saved_obstack_t* saved,
   // Update the sub obstack with new parent obstack positions
   first_page->previous = page;
   saved->page = page;
-  saved->head = head;
-  saved->end = end;
+  saved->head = SKIP_obstack_head;
+  saved->end = SKIP_obstack_end;
 
   // Switch to sub obstack
   page = leading;
-  head = saved_head;
-  end = saved_end;
+  SKIP_obstack_head = saved_head;
+  SKIP_obstack_end = saved_end;
 }
 uint32_t SKIP_should_GC(sk_saved_obstack_t* saved) {
-  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL ||
+                           saved == &sk_gc_bypass_saved ||
                            (sk_obstack_gc_region_is_token_hook != NULL &&
                             sk_obstack_gc_region_is_token_hook(saved)),
                        0)) {
@@ -816,7 +956,8 @@ uint32_t SKIP_should_GC(sk_saved_obstack_t* saved) {
     cursor = cursor->previous;
     nbr_page++;
     if (nbr_page > 3 ||
-        (nbr_page > 1 && (head - page->user_data > (2 * PAGE_SIZE / 3)))) {
+        (nbr_page > 1 && SKIP_obstack_head != NULL &&
+         (SKIP_obstack_head - page->user_data > (2 * PAGE_SIZE / 3)))) {
       return 1;
     }
   }
@@ -945,8 +1086,8 @@ void* SKIP_detach_Obstack(void) {
   arena->count = sk_get_nbr_pages(page, NULL);
   arena->pages = arena->count ? sk_get_pages(page, arena->count) : NULL;
   page = NULL;
-  head = NULL;
-  end = NULL;
+  SKIP_obstack_head = NULL;
+  SKIP_obstack_end = NULL;
   init_saved = (sk_saved_obstack_t){NULL, NULL, NULL};
   return arena;
 }

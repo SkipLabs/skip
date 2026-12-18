@@ -1,0 +1,10 @@
+base class Gadt<T>
+class GInt(n: Int) extends Gadt<Int>
+class GStr(s: String) extends Gadt<String>
+
+fun unreachableNestedOrGadt<T>(a: Gadt<T>, b: Gadt<T>): Int {
+  (a, b) match {
+  | (GInt _, GInt _ | GStr _) -> 1
+  | (GStr _, GStr _) -> 2
+  }
+}

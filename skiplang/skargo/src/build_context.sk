@@ -144,7 +144,9 @@ fun create_bctx(
       ws.package.manifest.profile_mcpu(opts.build_config.requested_profile),
     )
   };
-  explicit_lib = opts.filter is CompileFilterOnly{lib => LibRuleTrue _};
+  explicit_lib =
+    opts.explicit_lib ||
+    opts.filter is CompileFilterOnly{lib => LibRuleTrue _};
   BuildContext{
     ws,
     gctx,
@@ -378,12 +380,14 @@ private fun compute_deps(
 
   deps = unit.pkg.manifest.dependencies.filter(dep ->
     unit.target.kind match {
-    // Binary targets always depend on the lib target, which pulls in the
-    // dependencies transitively.
-    | BinTarget _ -> false
-    | LibTarget _ ->
-      dep.kind is NormalDep _ ||
-        (should_merge_unit(unit, ws_package) && dep.kind is DevelopmentDep _)
+    // Binary targets always depend on the lib target, which pulls in normal
+    // dependencies transitively; only the dev `__merged` target also pulls in
+    // dev-dependencies so they never leak into `LibTarget(Sklib/Cdylib)` roots.
+    | BinTarget _ ->
+      should_merge_unit(unit, ws_package) &&
+        unit.target.name == "__merged" &&
+        dep.kind is DevelopmentDep _
+    | LibTarget _ -> dep.kind is NormalDep _
     | TestTarget _ -> dep.kind is DevelopmentDep _
     | CustomBuildTarget _ -> dep.kind is BuildDep _
     | HardlinkTarget _ -> false

@@ -325,15 +325,18 @@ private fun writeKeyedDir<T: SKStore.File>(
 
 fun isValidSymbol(name: String): Bool {
   if (name.isEmpty()) return false;
-  first = true;
-  for (c in name.chars()) {
-    isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-    isDigit = c >= '0' && c <= '9';
-    if (first) {
-      if (!isAlpha) return false;
-      !first = false
-    } else if (!isAlpha && !isDigit) {
-      return false
+  for (seg in name.split(".")) {
+    if (seg.isEmpty()) return false;
+    first = true;
+    for (c in seg.chars()) {
+      isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+      isDigit = c >= '0' && c <= '9';
+      if (first) {
+        if (!isAlpha) return false;
+        !first = false
+      } else if (!isAlpha && !isDigit) {
+        return false
+      }
     }
   };
   true
@@ -536,7 +539,14 @@ private fun parseStringArray(v: JSON.Value, what: String): Array<String> {
   arr.value.toArray().map(x -> expectString(x, what))
 }
 
-private fun parseAbiType(v: JSON.Value): AbiType {
+private const kMaxAbiTypeDepth: Int = 64;
+
+private fun parseAbiType(v: JSON.Value, depth: Int = 0): AbiType {
+  if (depth > kMaxAbiTypeDepth) {
+    throw AbiParseError(
+      `AbiType nesting depth exceeds maximum (${kMaxAbiTypeDepth})`,
+    )
+  };
   o = expectObject(v, "AbiType");
   expectString(getField(o, "kind", "AbiType"), "AbiType.kind") match {
   | "primitive" ->
@@ -546,10 +556,17 @@ private fun parseAbiType(v: JSON.Value): AbiType {
     name = expectString(getField(o, "name", "AbiType"), "AbiType.name");
     args = expectArray(getField(o, "args", "AbiType"), "AbiType.args").value
       .toArray()
-      .map(parseAbiType);
+      .map(a -> parseAbiType(a, depth + 1));
+    if (name == "Option" && args.size() != 1) {
+      throw AbiParseError(
+        `Option type must have exactly 1 type argument, got ${args.size()}`,
+      )
+    };
     AbiApply(name, args)
-  | "mutable" -> AbiMutable(parseAbiType(getField(o, "inner", "AbiType")))
-  | "readonly" -> AbiReadonly(parseAbiType(getField(o, "inner", "AbiType")))
+  | "mutable" ->
+    AbiMutable(parseAbiType(getField(o, "inner", "AbiType"), depth + 1))
+  | "readonly" ->
+    AbiReadonly(parseAbiType(getField(o, "inner", "AbiType"), depth + 1))
   | "tparam" ->
     AbiTparam(expectString(getField(o, "name", "AbiType"), "AbiType.name"))
   | "fun" ->
@@ -558,8 +575,15 @@ private fun parseAbiType(v: JSON.Value): AbiType {
       "AbiType.params",
     ).value
       .toArray()
-      .map(parseAbiType);
-    ret = parseAbiType(getField(o, "return_type", "AbiType"));
+      .map(a -> {
+        po = expectObject(a, "AbiType.params[]");
+        po.maybeGet("kind") match {
+        | Some(_) -> parseAbiType(a, depth + 1)
+        | None() ->
+          parseAbiType(getField(po, "type", "AbiType.params[]"), depth + 1)
+        }
+      });
+    ret = parseAbiType(getField(o, "return_type", "AbiType"), depth + 1);
     AbiFun(params, ret)
   | other -> throw AbiParseError(`Unknown AbiType.kind '${other}'`)
   }
@@ -613,7 +637,7 @@ private fun parseAbiFunction(
     "AbiFunction.execution_mode",
   );
   executionMode match {
-  | "sync" -> void
+  | "sync" | "sync_reentrant" -> void
   | "async_worker" ->
     if (direction != "export") {
       throw AbiParseError(
@@ -671,7 +695,7 @@ private fun parseAbiTypeDef(name: String, v: JSON.Value): AbiTypeDef {
     getField(o, "kind", `AbiTypeDef(${name})`),
     `AbiTypeDef(${name}).kind`,
   );
-  if (kind != "class" && kind != "base") {
+  if (kind != "class" && kind != "base" && kind != "trait") {
     throw AbiParseError(`Invalid AbiTypeDef(${name}).kind '${kind}'`)
   };
   AbiTypeDef(
@@ -706,6 +730,22 @@ private fun parseAbiTypeDef(name: String, v: JSON.Value): AbiTypeDef {
   )
 }
 
+private fun checkUniqueTparams(tparams: Array<String>, what: String): void {
+  seenTparams = mutable UnorderedSet<String>[];
+  for (tp in tparams) {
+    if (tp.isEmpty()) {
+      throw AbiParseError(`Empty type parameter name in ${what}`)
+    };
+    tpIdent = sanitizeIdent(tp);
+    if (seenTparams.contains(tpIdent)) {
+      throw AbiParseError(
+        `Duplicate sanitized type parameter '${tpIdent}' in ${what}`,
+      )
+    };
+    seenTparams.insert(tpIdent)
+  }
+}
+
 private fun checkUniqueFunctions(
   fns: Array<AbiFunction>,
   section: String,
@@ -730,6 +770,7 @@ private fun checkUniqueFunctions(
     };
     seenIdents.insert(ident);
     globalIdents.insert(ident);
+    checkUniqueTparams(f.tparams, `function '${f.symbol}'`);
     seenParams = mutable UnorderedSet<String>[];
     for (i => p in f.params) {
       pIdent = if (p.name.isEmpty()) `arg${i}` else sanitizeIdent(p.name);
@@ -793,6 +834,7 @@ fun parseAbiJson(raw: String): AbiDocument {
     };
     seenTypeIdents.insert(ident);
     td = parseAbiTypeDef(name, defVal);
+    checkUniqueTparams(td.tparams, `type '${name}'`);
     seenFields = mutable UnorderedSet<String>[];
     for (f in td.fields) {
       fIdent = sanitizeIdent(f.name);
@@ -808,11 +850,14 @@ fun parseAbiJson(raw: String): AbiDocument {
   AbiDocument(AbiMeta(version, target), exports, imports, typesVec.toArray())
 }
 
+const kManifestFilename: String = ".skbind-manifest";
+
 private fun validateGeneratedFilename(name: String): void {
   if (
     name.isEmpty() ||
     name == "." ||
     name == ".." ||
+    name == kManifestFilename ||
     name.contains("/") ||
     name.contains("\\") ||
     name.contains("\0") ||
@@ -822,10 +867,43 @@ private fun validateGeneratedFilename(name: String): void {
   }
 }
 
+fun makeTempFilePath(dest: String): String {
+  `${dest}.tmp.${Posix.getpid()}.${Time.time_ns()}.${SKStore.genSym(0)}`
+}
+
+private fun writeFileAtomicIfChanged(dest: String, content: String): Bool {
+  if (FileSystem.exists(dest)) {
+    if (FileSystem.isDirectory(dest)) {
+      invariant_violation(
+        `Destination '${dest}' is a directory, cannot write generated file`,
+      )
+    };
+    if (FileSystem.readTextFile(dest) == content) {
+      return false
+    }
+  };
+  tmp = makeTempFilePath(dest);
+  try {
+    FileSystem.writeTextFile(tmp, content);
+    p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
+    }
+  } catch {
+  | exn ->
+    if (FileSystem.exists(tmp)) {
+      _ = System.subprocess(Array["rm", "-f", "--", tmp])
+    };
+    throw exn
+  };
+  true
+}
+
 /**
  * Atomically write every `(filename -> content)` entry in `generatedDir` into
  * `outDir`, skipping any file whose on-disk contents are already byte-identical
- * so downstream `mtime` stays unchanged.
+ * so downstream `mtime` stays unchanged, and pruning stale generated files
+ * removed from `generatedDir` since the previous run.
  */
 fun writeGeneratedFiles(
   context: readonly SKStore.Context,
@@ -838,43 +916,60 @@ fun writeGeneratedFiles(
   };
   dir = context.unsafeGetEagerDir(generatedDir.dirName);
   written = mutable Vector<String>[];
+  activeNames = mutable UnorderedSet<String>[];
+  staleCandidates = mutable UnorderedSet<String>[];
+
+  manifestPath = Path.join(outDir, kManifestFilename);
+  if (
+    FileSystem.exists(manifestPath) &&
+    !FileSystem.isDirectory(manifestPath)
+  ) {
+    for (line in FileSystem.readTextFile(manifestPath).split("\n")) {
+      trimmed = line.trim();
+      if (!trimmed.isEmpty()) {
+        validateGeneratedFilename(trimmed);
+        staleCandidates.insert(trimmed)
+      }
+    }
+  };
+
   for (rawKey in dir.keys()) {
     name = SKStore.SID::keyType(rawKey).value;
     validateGeneratedFilename(name);
     files = dir.getArrayRaw(rawKey);
-    if (files.isEmpty()) continue;
+    if (files.isEmpty()) {
+      staleCandidates.insert(name);
+      continue
+    };
     invariant(
       files.size() == 1,
       `Expected unique generated file for '${name}', got ${files.size()}`,
     );
+    activeNames.insert(name);
     content = SKStore.StringFile::type(files[0]).value;
     dest = Path.join(outDir, name);
-    if (FileSystem.exists(dest)) {
-      if (FileSystem.isDirectory(dest)) {
-        invariant_violation(
-          `Destination '${dest}' is a directory, cannot write generated file`,
-        )
-      };
-      if (FileSystem.readTextFile(dest) == content) {
-        continue
-      }
-    };
-    tmp = `${dest}.tmp.${Time.time_ns()}.${SKStore.genSym(0)}`;
-    try {
-      FileSystem.writeTextFile(tmp, content);
-      p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
-      if (!p.success()) {
-        invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
-      }
-    } catch {
-    | exn ->
-      if (FileSystem.exists(tmp)) {
-        _ = System.subprocess(Array["rm", "-f", "--", tmp])
-      };
-      throw exn
-    };
-    written.push(name)
+    if (writeFileAtomicIfChanged(dest, content)) {
+      written.push(name)
+    }
   };
+
+  for (candidate in staleCandidates) {
+    if (!activeNames.contains(candidate)) {
+      stalePath = Path.join(outDir, candidate);
+      if (FileSystem.exists(stalePath) && !FileSystem.isDirectory(stalePath)) {
+        _ = System.subprocess(Array["rm", "-f", "--", stalePath])
+      }
+    }
+  };
+
+  sortedActive = activeNames.toArray().sorted();
+  manifestContent = if (sortedActive.isEmpty()) {
+    ""
+  } else {
+    `${sortedActive.join("\n")}\n`
+  };
+  _ = writeFileAtomicIfChanged(manifestPath, manifestContent);
+
   written.toArray()
 }
 

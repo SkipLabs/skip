@@ -18,9 +18,9 @@ void* sk_get_exception_message(void*);
 sk_saved_obstack_t* SKIP_new_Obstack();
 void SKIP_destroy_Obstack(sk_saved_obstack_t*);
 void sk_obstack_set_on_free_page_hook(void (*hook)(const void*, const void*));
-void sk_obstack_set_trace_doom_hooks(
-    void (*mark_doomed_fn)(const void*, const void*),
-    void (*sweep_doomed_fn)(void));
+void sk_obstack_set_trace_doom_hooks(void (*mark_doomed_fn)(const void*,
+                                                            const void*),
+                                     void (*sweep_doomed_fn)(void));
 }
 
 namespace skip {

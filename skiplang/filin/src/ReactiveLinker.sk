@@ -2730,6 +2730,13 @@ class WasmLinker(
         } catch {
         | exn ->
           file.close();
+          if (!changed.isEmpty()) {
+            // In-place patching may have partially mutated `canonPath`: unlink
+            // the corrupt output and clear disk-sync state so the next link
+            // writes a clean image.
+            _ = System.subprocess(Array["rm", "-f", "--", canonPath]);
+            this.clearDiskSync(context)
+          };
           throw exn
         };
         file.close();

@@ -12,10 +12,11 @@
       "node": "./dist/src/node.js",
       "default": "./dist/src/browser.js"
     },
-    "./orchestration.js": "./dist/src/skdb_orchestration.js"
+    "./orchestration.js": "./dist/src/skdb_orchestration.js",
+    "./skdb_skdb.js": "./dist/src/skdb_skdb.js"
   },
   "scripts": {
-    "build": "npm run typecheck && skargo build -r --jobs \"${SKARGO_JOBS:-4}\" --target wasm32-unknown-unknown --lib --manifest-path=../Skargo.toml --target-dir=../target/wasm-lib --out-dir=./dist/src/",
+    "build": "npm run typecheck && if [ -z \"$SKIP_NATIVE_BUILDS_IF_PRESENT\" ] || [ ! -f dist/src/libskdb.wasm ]; then skargo build -r --jobs \"${SKARGO_JOBS:-4}\" --target wasm32-unknown-unknown --lib --manifest-path=../Skargo.toml --target-dir=../target/wasm-lib --out-dir=./dist/src/; else echo \"dist/src/libskdb.wasm present; skipping skargo build (SKIP_NATIVE_BUILDS_IF_PRESENT)\"; fi",
     "prepack": "rm -f dist/tsconfig.tsbuildinfo",
     "typecheck": "node --experimental-strip-types --disable-warning=ExperimentalWarning ../../prebuild.mts skiplang-std skiplang-json skipwasm-std skipwasm-json skipwasm-date skipwasm-worker && tsc",
     "clean": "rm -rf dist tsconfig.tsbuildinfo skiplang-std skiplang-json skipwasm-std skipwasm-json skipwasm-date skipwasm-worker",

@@ -200,6 +200,8 @@ private fun isMutableType(tt: I.Type): Bool {
   | I.Tmutable _ -> true
   | I.Tdefault(x) -> isMutableType(x)
   | I.Tany _
+  | I.Tfrozen _
+  | I.TnonNullable _
   | I.Tapply _
   | I.TsetElt _
   | I.Treadonly _
@@ -340,6 +342,36 @@ class NativeLazyGFun{} extends FunInfoLazyGFun {
   }
 }
 
+private fun hasReachableReturn(blocks: readonly Vector<GBlock>): Bool {
+  if (blocks.isEmpty()) return false;
+  byId = mutable UnorderedMap<Int, GBlock>[];
+  for (blk in blocks) byId.set(blk.id.id, blk);
+  seen = mutable UnorderedSet<Int>[];
+  entryId = blocks[0].id.id;
+  work = mutable Vector<Int>[entryId];
+  seen.insert(entryId);
+  while (!work.isEmpty()) {
+    cur = work.pop();
+    byId.maybeGet(cur) match {
+    | Some(blk) ->
+      if (blk.instrs.any(i -> i is GReturn _)) return true;
+      if (!blk.instrs.isEmpty()) {
+        blk.instrs[blk.instrs.size() - 1].getSuccessors() match {
+        | Some(succs) ->
+          for (s in succs) {
+            if (byId.containsKey(s.id) && seen.maybeInsert(s.id)) {
+              work.push(s.id)
+            }
+          }
+        | None() -> void
+        }
+      }
+    | None() -> void
+    }
+  };
+  false
+}
+
 base class ConcreteLazyGFun{
   useOptionalMask: Bool = true,
   captured: Array<GField> = Array[],
@@ -375,8 +407,19 @@ base class ConcreteLazyGFun{
       blocks.push(block)
     };
 
+    funInfo = emitter.funInfo;
+    funInfo.generatorType match {
+    | Some(genType) ->
+      if (!hasReachableReturn(blocks)) {
+        !funInfo = funInfo with {
+          funType => funInfo.funType with {returnType => genType},
+        }
+      }
+    | None() -> void
+    };
+
     GFunction{
-      funInfo => emitter.funInfo,
+      funInfo,
       params => emitter.params,
       blocks => blocks.toArray(),
       closureBodies => emitter.closureBodies.chill(),
@@ -965,7 +1008,11 @@ fun gtypeContentHash(t: GType): Int {
 }
 
 private fun funInfoContentHash(info: GFunInfo): Int {
-  h = (hash(info), gtypeContentHash(info.funType.returnType)).hash();
+  h = (
+    hash(info),
+    gtypeContentHash(info.funType.returnType),
+    info.generatorType.map(gtypeContentHash).default(0),
+  ).hash();
   for (p in info.funType.params) {
     ph = gtypeContentHash(p);
     if (ph != 0) !h = (h, ph).hash()
@@ -1470,6 +1517,60 @@ class Converter private (
     };
 
     isCppExport = orig.annotations.contains("@cpp_export");
+    isTaggedInt = hasTaggedIntAnnotation(orig.annotations);
+
+    // Promote standalone non-overflowing @tagged_int classes to KTaggedInt so
+    // they store directly in narrow integer slots (i8/i16/i32/i64) in value
+    // classes and arrays, and unlock integer Option sentinels when
+    // valueBits < storageBits. Classes extending a base class stay KClass
+    // (64-bit pointer representation) to preserve covariant Array<+T> layout.
+    if (
+      gclass.kind.isKClass() &&
+      isTaggedInt &&
+      gclass.extends_.isEmpty() &&
+      gclass.tparams.isEmpty() &&
+      !gclass.isNative &&
+      !isCppExport &&
+      gclass.fields.size() == 1 &&
+      !gclass.fields[0].isAssignable
+    ) {
+      fieldSpec = gclass.fields[0].typ match {
+      | GTapply(gen, _, _) -> taggedIntFieldSpec(gen.nameStr())
+      | _ -> None()
+      };
+      fieldSpec.each(spec -> {
+        explicitBits = parseTaggedIntExplicitBits(
+          gclass.annotations,
+          gclass.pos,
+        );
+        boundsOpt: ?(Int, Bool) = explicitBits match {
+        | Some(n) -> Some((n, n < spec.inferredBits))
+        | None() if (spec.fieldBits <= 63) -> Some((spec.inferredBits, false))
+        | None() -> None()
+        };
+        boundsOpt.each(b -> {
+          (valueBits, needsRangeCheck) = b;
+          storageBits = if (valueBits <= 8) {
+            8
+          } else if (valueBits <= 16) {
+            16
+          } else if (valueBits <= 32) {
+            32
+          } else {
+            64
+          };
+          !gclass = gclass with {
+            kind => KTaggedInt(
+              storageBits,
+              spec.fieldBits,
+              valueBits,
+              spec.isUnsigned,
+              needsRangeCheck,
+            ),
+          }
+        })
+      })
+    };
 
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
@@ -1481,6 +1582,7 @@ class Converter private (
       gclass.extends_.isEmpty() &&
       !gclass.isNative &&
       !isCppExport &&
+      !isTaggedInt &&
       (gclass.fields.isEmpty() ||
         (gclass.fields.size() == 1 &&
           !gclass.fields[0].isAssignable &&
@@ -2389,7 +2491,10 @@ class Converter private (
   ): GType {
     mustBeFrozen = true;
     ret = in_.ty match {
-    | I.Tany() -> gtAny
+    | I.Tany()
+    | I.Tfrozen()
+    | I.TnonNullable() ->
+      gtAny
     | I.Tapply(name, typesList) ->
       invariant(name.id != "void", "ICE void should be Void");
       !mustBeFrozen = false;
@@ -2715,9 +2820,10 @@ class Converter private (
         ann.contains("@cpp_extern") ||
           ann.contains("@cpp_runtime") ||
           ann.contains("@wasm_import") ||
+          ann.contains("@bind") ||
           ann.contains("@intrinsic"),
         "Native functions must be declared with @cpp_extern, @cpp_runtime, " +
-          "@wasm_import, or @intrinsic",
+          "@wasm_import, @bind, or @intrinsic",
       );
     };
 
@@ -2838,9 +2944,10 @@ class Converter private (
         isCppExtern ||
           isCppRuntime ||
           isWasmImport ||
+          ann.contains("@bind") ||
           ann.contains("@intrinsic"),
         "Native methods must be declared with @cpp_extern, @cpp_runtime, " +
-          "@wasm_import, or @intrinsic",
+          "@wasm_import, @bind, or @intrinsic",
       );
     };
 
@@ -2966,7 +3073,13 @@ class Converter private (
         | FrontEndLazyGClass(nameStr) ->
           info = this.program.getClassFilter(context, nameStr, cls ~> {
             isCppExport = cls.annotations.contains("@cpp_export");
-            if (cls.native_.isSome() || isCppExport || !cls.tparams.isEmpty()) {
+            isTaggedInt = hasTaggedIntAnnotation(cls.annotations);
+            if (
+              cls.native_.isSome() ||
+              isCppExport ||
+              isTaggedInt ||
+              !cls.tparams.isEmpty()
+            ) {
               PromotableSingleFieldFile(None(), Array[])
             } else {
               cls.params match {
@@ -3006,6 +3119,7 @@ class Converter private (
           }
         | _ -> return true
         }
+      | KTaggedInt _ -> return true
       | KValue() ->
         gclass = this.getGClass(context, gid, pos);
         if (gclass.fields.isEmpty()) {
@@ -3152,7 +3266,7 @@ mutable class OuterIstEmitter{
   ): mutable OuterIstEmitter {
     funInfo = lazy.funInfo;
     if (funInfo.isGenerator) {
-      // The body returns its generator class, computed from this body.
+      // The body has an associated generator class, computed from this body.
       yielded = funInfo.funType.returnType match {
       | GTapply(
         FrontEndLazyGClass("Iterator"),
@@ -3165,11 +3279,12 @@ mutable class OuterIstEmitter{
       | t if (t == gtAny) -> Array[gtAny]
       | bad -> funInfo.die(`Expected mutable Iterator return type, got ${bad}`)
       };
-      !funInfo.funType.returnType = GTapply(
+      genType = GTapply(
         GeneratorLazyGClass(bodyIdentity.default(lazy)),
         Mutable(),
         yielded.concat(funInfo.tparams),
-      )
+      );
+      !funInfo = funInfo with {generatorType => Some(genType)}
     } else if (funInfo.isAsync) {
       SkipError.error(
         funInfo.pos,
@@ -3938,7 +4053,13 @@ mutable class OuterIstEmitter{
     });
 
     this.emitInstr(
-      GWith{typ, pos, obj, fieldAssignments => assignments.toArray()},
+      GWith{
+        typ,
+        pos,
+        obj,
+        fieldAssignments => assignments.toArray(),
+        landingPad => this.tryInfo.map(ti -> ti.llvmLandingPad),
+      },
     )
   }
 
@@ -4106,7 +4227,15 @@ mutable class OuterIstEmitter{
           true,
         );
 
-        this.emitInstr(GObject{typ, pos, prettyName, args})
+        this.emitInstr(
+          GObject{
+            typ,
+            pos,
+            prettyName,
+            args,
+            landingPad => this.tryInfo.map(ti -> ti.llvmLandingPad),
+          },
+        )
       }
     | I.Call(funcExpr, params) ->
       this.emitClosureCall(context, funcExpr, params, pos)
@@ -4837,7 +4966,7 @@ mutable class OuterIstEmitter{
     // The generator class is computed from this body: read the yielded type
     // from its type arguments, not from the class.
     _ = context;
-    ta = this.funInfo.funType.returnType.asGTapply(this.pos);
+    ta = this.funInfo.generatorType.fromSome().asGTapply(this.pos);
     GTapply(FrontEndLazyGClass(generic), mutability, Array[ta.targs[0]])
   }
 
@@ -5144,6 +5273,7 @@ fun prepareCreateIR(
 
     if (
       (shouldRuntimeExport(funDef) &&
+        funDef.native_.isNone() &&
         !annotations.contains("@cpp_extern") &&
         !annotations.contains("@cpp_runtime") &&
         !annotations.contains("@wasm_import"))

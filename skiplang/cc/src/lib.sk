@@ -34,6 +34,7 @@ class Build(
   skargo_warnings_: Bool = true,
   pre_lto_: Bool = false,
   emit_bitcode_: ?String = None(),
+  jobs_: ?Int = None(),
   // warnings: ?Bool = None(),
   // extra_warnings: ?Bool = None(),
 ) {
@@ -123,6 +124,10 @@ class Build(
 
   fun emit_bitcode(path: String): this {
     this with {emit_bitcode_ => Some(path)}
+  }
+
+  fun jobs(jobs: Int): this {
+    this with {jobs_ => Some(jobs)}
   }
 
   fun compile(output: String): void {
@@ -302,16 +307,31 @@ class Build(
       bc_objs = bitcode_objects_from_files(this.files_, dst)?;
       this.compile_bitcode_objects(bc_objs)?;
       linked_bc = this.emit_bitcode_.default(Path.join(dst, `${lib_stem}.bc`));
+      linked_bc_dir = Path.dirname(linked_bc);
+      if (
+        !linked_bc_dir.isEmpty() &&
+        linked_bc_dir != "." &&
+        !FileSystem.exists(linked_bc_dir)
+      ) {
+        mkdir_cmd = mutable ProcessBuilder("mkdir");
+        mkdir_cmd.args(Array["-p", "--", linked_bc_dir]);
+        this.run_cmd(mkdir_cmd)?
+      };
       linked_bc_tmp = `${linked_bc}.tmp.${Time.time_ns()}`;
       opt_bc = Path.join(dst, `${lib_stem}.opt.bc`);
       lto_obj = Path.join(dst, `${lib_stem}_lto.o`);
       link_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("llvm-link"));
       link_cmd.args(bc_objs.map(o -> o.dst));
       link_cmd.args(Array["-o", linked_bc_tmp]);
-      this.run_cmd(link_cmd)?;
+      this.run_cmd(link_cmd, Some(linked_bc_tmp))?;
       opt_level = this.get_opt_level()?;
+      llvm_opt_level = opt_level match {
+      | "g" -> "1"
+      | "fast" -> "3"
+      | other -> other
+      };
       opt_cmd = mutable ProcessBuilder(this.resolve_llvm_tool("opt"));
-      opt_cmd.arg(`-O${opt_level}`);
+      opt_cmd.arg(`-O${llvm_opt_level}`);
       opt_cmd.args(Array[linked_bc_tmp, "-o", opt_bc]);
       this.run_cmd(opt_cmd, Some(linked_bc_tmp))?;
       target = this.get_target()?;
@@ -443,33 +463,188 @@ class Build(
     this.run_cmd(cmd, cleanup_file)
   }
 
+  private fun get_jobs(): Int {
+    raw = this.jobs_ match {
+    | Some(n) -> Some(n)
+    | None() ->
+      Environ.varOpt("CC_JOBS").flatMap(parse_positive_int) match {
+      | Some(n) -> Some(n)
+      | None() -> Environ.varOpt("SKARGO_JOBS").flatMap(parse_positive_int)
+      }
+    };
+    min(max(raw.default(kDefaultCompileJobs), 1), kMaxCompileJobs)
+  }
+
+  private fun compile_commands(
+    cmds: Array<(mutable ProcessBuilder, String)>,
+  ): Result<void, Error> {
+    if (cmds.isEmpty()) {
+      return Success(void)
+    };
+
+    jobs = min(this.get_jobs(), cmds.size());
+    if (jobs <= 1) {
+      for ((cmd, _) in cmds) {
+        this.run_cmd(cmd)?
+      };
+      return Success(void)
+    };
+
+    in_flight: mutable Vector<mutable InFlightCompile> = mutable Vector[];
+    temp_files: mutable Vector<String> = mutable Vector[];
+    next = 0;
+
+    while (next < cmds.size() || !in_flight.isEmpty()) {
+      while (next < cmds.size() && in_flight.size() < jobs) {
+        (cmd, dst) = cmds[next];
+        argv = cmd.get_argv();
+        print_error(argv.join(" "));
+        stdout_path = `${dst}.stdout`;
+        stderr_path = `${dst}.stderr`;
+        temp_files.push(stdout_path);
+        temp_files.push(stderr_path);
+        Posix.Popen::create{
+          args => redirect_argv(argv, stdout_path, stderr_path),
+          env => cmd.get_env(),
+        } match {
+        | Success(popen) ->
+          in_flight.push(
+            mutable InFlightCompile(popen, stdout_path, stderr_path),
+          )
+        | Failure(err) ->
+          kill_and_reap(in_flight);
+          cleanup_temp_files(temp_files);
+          return Failure(
+            Error(
+              InvalidConfig(),
+              `failed to spawn compiler: ${err.getMessage()}`,
+            ),
+          )
+        };
+        !next = next + 1
+      };
+
+      progressed = false;
+      remaining: mutable Vector<mutable InFlightCompile> = mutable Vector[];
+      i = 0;
+      while (i < in_flight.size()) {
+        inf = in_flight[i];
+        inf.popen.poll() match {
+        | Some(status) ->
+          !progressed = true;
+          replay_output(inf.stdout_path, inf.stderr_path);
+          if (!status.success()) {
+            to_kill: mutable Vector<mutable InFlightCompile> = mutable Vector[];
+            for (r in remaining) to_kill.push(r);
+            k = i + 1;
+            while (k < in_flight.size()) {
+              to_kill.push(in_flight[k]);
+              !k = k + 1
+            };
+            kill_and_reap(to_kill);
+            cleanup_temp_files(temp_files);
+            skipExit(2)
+          }
+        | None() -> remaining.push(inf)
+        };
+        !i = i + 1
+      };
+      !in_flight = remaining;
+      if (!progressed && !in_flight.isEmpty()) {
+        Time.sleep_ms(5)
+      }
+    };
+
+    cleanup_temp_files(temp_files);
+    Success(void)
+  }
+
   private fun compile_bitcode_objects(
     objects: Array<Object>,
   ): Result<void, Error> {
+    cmds = mutable Vector[];
     for (obj in objects) {
       cmd = this.get_compiler()?;
       cmd.args(Array["-emit-llvm", "-c", obj.src]);
       cmd.args(Array["-o", obj.dst]);
-      this.run_cmd(cmd)?
+      cmds.push((cmd, obj.dst))
     };
-    Success(void)
+    this.compile_commands(cmds.collect(Array))
   }
 
   fun compile_objects(objects: Array<Object>): Result<void, Error> {
+    cmds = mutable Vector[];
     for (obj in objects) {
       cmd = this.get_compiler()?;
       cmd.args(Array["-c", obj.src]);
       cmd.args(Array["-o", obj.dst]);
-      // TODO: Only print logs if required.
-      print_error(cmd.get_argv().join(" "));
-      // TODO: Properly handle error.
-      p = cmd.run(print_raw, print_error_raw);
-      if (!p.success()) {
-        skipExit(2)
-      }
+      cmds.push((cmd, obj.dst))
     };
+    this.compile_commands(cmds.collect(Array))
+  }
+}
 
-    Success(void)
+private const kDefaultCompileJobs: Int = 8;
+private const kMaxCompileJobs: Int = 16;
+
+private mutable class InFlightCompile(
+  popen: mutable Posix.Popen,
+  stdout_path: String,
+  stderr_path: String,
+)
+
+private fun parse_positive_int(raw: String): ?Int {
+  raw.trim().toIntOption() match {
+  | Some(n) if (n > 0) -> Some(n)
+  | _ -> None()
+  }
+}
+
+private fun redirect_argv(
+  argv: Array<String>,
+  stdout_path: String,
+  stderr_path: String,
+): Array<String> {
+  Array[
+    "sh",
+    "-c",
+    "out=$1; err=$2; shift 2; exec \"$@\" > \"$out\" 2> \"$err\"",
+    "sh",
+    stdout_path,
+    stderr_path,
+  ].concat(argv)
+}
+
+private fun replay_output(stdout_path: String, stderr_path: String): void {
+  if (FileSystem.exists(stdout_path)) {
+    out = FileSystem.readTextFile(stdout_path);
+    if (!out.isEmpty()) print_raw(out)
+  };
+  if (FileSystem.exists(stderr_path)) {
+    err = FileSystem.readTextFile(stderr_path);
+    if (!err.isEmpty()) print_error_raw(err)
+  }
+}
+
+private fun kill_and_reap(
+  in_flight: readonly Vector<mutable InFlightCompile>,
+): void {
+  killed = mutable Vector<mutable Posix.Popen>[];
+  for (inf in in_flight) {
+    if (inf.popen.poll().isNone()) {
+      inf.popen.kill();
+      killed.push(inf.popen)
+    }
+  };
+  for (p in killed) {
+    _ = p.wait()
+  }
+}
+
+private fun cleanup_temp_files(paths: readonly Vector<String>): void {
+  existing = paths.filter(FileSystem.exists).collect(Array);
+  if (!existing.isEmpty()) {
+    _ = System.subprocess(Array["rm", "-f", "--"].concat(existing))
   }
 }
 

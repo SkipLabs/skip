@@ -1,4 +1,4 @@
-OUT_DIR?=$(shell realpath ./build)
+OUT_DIR?=$(CURDIR)/build
 LIB_DIR?=/usr/local/lib
 
 OLEVEL ?= -O2
@@ -191,7 +191,7 @@ libbacktrace: $(OUT_DIR)/libbacktrace.a
 
 .PHONY: clean
 clean:
-	rm -f $(OUT_DIR)/libbacktrace.a $(OUT_DIR)/libskip_runtime64.a $(OUT_DIR)/libstd.sklib
+	rm -f $(OUT_DIR)/libbacktrace.a $(OUT_DIR)/libskip_runtime64.a $(OUT_DIR)/libskip_runtime64.bc $(OUT_DIR)/.runtime64-flags $(OUT_DIR)/libstd.sklib
 	rm -rf $(OUT_DIR)/libbacktrace-build
 	$(MAKE) -C runtime clean
 	rm -f libbacktrace/config.status libbacktrace/config.h libbacktrace/config.log \

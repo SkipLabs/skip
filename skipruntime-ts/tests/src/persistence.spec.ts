@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import {
   AsyncMutex,
+  canonicalJsonStringify,
   InputDefinition,
   PersistenceCoordinator,
   SkipPersistenceError,
@@ -189,6 +190,28 @@ class CollectionResource
 }
 
 describe("PersistenceCoordinator unit tests", () => {
+  it("distinguishes NaN, Infinity, -Infinity, null, and string tokens in canonicalJsonStringify", () => {
+    const tokens = [
+      canonicalJsonStringify(Number.NaN),
+      canonicalJsonStringify(Number.POSITIVE_INFINITY),
+      canonicalJsonStringify(Number.NEGATIVE_INFINITY),
+      canonicalJsonStringify(null),
+      canonicalJsonStringify("NaN"),
+      canonicalJsonStringify("Infinity"),
+      canonicalJsonStringify("-Infinity"),
+    ];
+    expect(new Set(tokens).size).to.equal(tokens.length);
+    expect(canonicalJsonStringify([Number.NaN])).to.not.equal(
+      canonicalJsonStringify([null]),
+    );
+    expect(canonicalJsonStringify({ a: Number.NaN })).to.not.equal(
+      canonicalJsonStringify({ a: null }),
+    );
+    expect(
+      canonicalJsonStringify({ b: 2, a: Number.POSITIVE_INFINITY }),
+    ).to.equal(canonicalJsonStringify({ a: Number.POSITIVE_INFINITY, b: 2 }));
+  });
+
   it("serializes AsyncMutex tasks in FIFO order", async () => {
     const mutex = new AsyncMutex();
     const order: number[] = [];
@@ -213,6 +236,29 @@ describe("PersistenceCoordinator unit tests", () => {
     expect(() => new PersistenceCoordinator(service)).to.throw(
       SkipPersistenceError,
     );
+  });
+
+  it("handles prototype-named pivot collections without dropping writes", async () => {
+    const pivot = new MemoryPivotStore();
+    const service = {
+      pivotStore: pivot,
+      inputs: Object.fromEntries([
+        ["__proto__", new InputDefinition<Json, Json>([], "pivot")],
+      ]),
+      resources: {},
+      createGraph: (inputs: Record<string, EagerCollection<Json, Json>>) =>
+        inputs,
+    };
+    const coord = new PersistenceCoordinator(service);
+    const collections = Object.fromEntries([
+      ["__proto__", [["k1", ["v1"]]] as Entry<Json, Json>[]],
+    ]);
+    await coord.executeWrite(collections, {
+      apply: () => Promise.resolve(collections),
+      merge: () => {},
+      abort: () => {},
+    });
+    expect(await pivot.load("__proto__")).to.deep.equal([["k1", ["v1"]]]);
   });
 
   it("rejects multiple TwoPhaseStore collections without pivotStore", () => {
@@ -727,6 +773,53 @@ function initPersistenceIntegrationTests(
         await service.update("items", [[{ a: 1, b: 2 }, ["updated"]]]);
         expect(await store.load()).to.deep.equal([
           [{ a: 1, b: 2 }, ["updated"]],
+        ]);
+      } finally {
+        await service.close();
+      }
+    });
+    it("blocks non-persisted writes during degraded mode so pending mixed 2PC fork can still drain", async () => {
+      const pivot = new MemoryPivotStore();
+      const s1 = new MemoryTwoPhaseStore();
+      const service = await initService({
+        pivotStore: pivot,
+        inputs: {
+          persisted: new InputDefinition([], s1),
+          ephemeral: new InputDefinition([]),
+        },
+        resources: { col: CollectionResource },
+        createGraph: (inputs) => inputs,
+      });
+      try {
+        s1.failCommitAlways = true;
+        let mixedErr: unknown = null;
+        try {
+          await service.updateAll({
+            persisted: [["p1", [1]]],
+            ephemeral: [["e1", [1]]],
+          });
+        } catch (ex: unknown) {
+          mixedErr = ex;
+        }
+        expect(mixedErr).to.be.instanceOf(SkipPersistenceError);
+
+        // Non-persisted writes must also be blocked while the mixed 2PC fork is pending.
+        let ephErr: unknown = null;
+        try {
+          await service.update("ephemeral", [["e1", [2]]]);
+        } catch (ex: unknown) {
+          ephErr = ex;
+        }
+        expect(ephErr).to.be.instanceOf(SkipPersistenceError);
+
+        // Once the secondary store recovers, drainPendingCommits() merges cleanly.
+        s1.failCommitAlways = false;
+        await service.drainPendingCommits();
+        expect(await service.getAll("col", "persisted")).to.deep.equal([
+          ["p1", [1]],
+        ]);
+        expect(await service.getAll("col", "ephemeral")).to.deep.equal([
+          ["e1", [1]],
         ]);
       } finally {
         await service.close();
