@@ -62,7 +62,7 @@ def run_prebatch(
     basenames = discover_invalid_basenames(root)
     shards = build_shards(basenames, out_dir, jobs)
 
-    env = dict(os.environ, SKARGO_BIN="skc")
+    env = dict(os.environ, SKARGO_BIN="skc", SKC_COMPILE_WORKERS="1")
     procs: list[tuple[int, subprocess.Popen[bytes], object]] = []
 
     def _terminate_children(_signum: int, _frame: object) -> None:
