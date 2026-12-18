@@ -2611,4 +2611,114 @@ fun link(
   }
 }
 
+private fun isLinkArchiveOrObjectPath(path: String): Bool {
+  path.endsWith(".a") ||
+    path.endsWith(".o") ||
+    path.endsWith(".obj") ||
+    path.endsWith(".lib")
+}
+
+// Extracts static archive and object file paths referenced through raw linker
+// arguments (direct paths, `-Wl,...` tokens, `-force_load`, and `-L`/`-l`
+// pairs that resolve to a `.a` archive on disk) so incremental link caching
+// invalidates whenever an external archive changes on disk.
+fun extractArchivePathsFromLinkArgs(linkArgs: Array<String>): Array<String> {
+  searchDirs = mutable Vector<String>[];
+  directPaths = mutable Vector<String>[];
+  libSpecs = mutable Vector<String>[];
+
+  handleToken = (tok: String, prevFlag: String) -> {
+    if (prevFlag == "-L") {
+      searchDirs.push(tok)
+    } else if (prevFlag == "-l") {
+      libSpecs.push(tok)
+    } else if (prevFlag == "-force_load" || prevFlag == "--whole-archive") {
+      if (isLinkArchiveOrObjectPath(tok)) directPaths.push(tok)
+    } else if (tok.startsWith("-L") && tok.length() > 2) {
+      searchDirs.push(tok.stripPrefix("-L"))
+    } else if (tok.startsWith("-l") && tok.length() > 2) {
+      libSpecs.push(tok.stripPrefix("-l"))
+    } else if (!tok.startsWith("-") && isLinkArchiveOrObjectPath(tok)) {
+      directPaths.push(tok)
+    }
+  };
+
+  prev = "";
+  for (arg in linkArgs) {
+    if (arg.startsWith("-Wl,")) {
+      !prev = "";
+      wlPrev = "";
+      for (part in arg.stripPrefix("-Wl,").split(",")) {
+        if (part == "-L" || part == "-l" || part == "-force_load") {
+          !wlPrev = part
+        } else {
+          handleToken(part, wlPrev);
+          !wlPrev = ""
+        }
+      }
+    } else if (arg == "-L" || arg == "-l" || arg == "-force_load") {
+      !prev = arg
+    } else {
+      handleToken(arg, prev);
+      !prev = ""
+    }
+  };
+
+  seen = mutable UnorderedSet<String>[];
+  out = mutable Vector<String>[];
+  addPath = (p: String) -> {
+    if (seen.maybeInsert(p)) out.push(p)
+  };
+  for (p in directPaths) addPath(p);
+  for (spec in libSpecs) {
+    fileName = if (spec.startsWith(":")) {
+      spec.stripPrefix(":")
+    } else {
+      `lib${spec}.a`
+    };
+    for (dir in searchDirs) {
+      candidate = Path.join(dir, fileName);
+      if (FileSystem.exists(candidate)) {
+        addPath(candidate);
+        break void
+      }
+    }
+  };
+  out.sort();
+  out.toArray()
+}
+
+// Hashes every static archive/object referenced by `config.static_libraries`,
+// `config.dependencies[].links`, `config.link_args`, and `extraLinkArgs`.
+fun hashLinkArchiveInputs(
+  config: Config.Config,
+  extraLinkArgs: Array<String> = Array[],
+): Array<(String, String)> {
+  allLinkArgs = mutable Vector<String>[];
+  for (dep in config.dependencies.values()) {
+    allLinkArgs.extend(dep.i1.links)
+  };
+  allLinkArgs.extend(config.link_args);
+  allLinkArgs.extend(extraLinkArgs);
+
+  seen = mutable UnorderedSet<String>[];
+  paths = mutable Vector<String>[];
+  for (p in config.static_libraries) {
+    if (seen.maybeInsert(p)) paths.push(p)
+  };
+  for (p in extractArchivePathsFromLinkArgs(allLinkArgs.toArray())) {
+    if (seen.maybeInsert(p)) paths.push(p)
+  };
+  paths.toArray().map(p ->
+    (
+      p,
+      if (FileSystem.exists(p)) {
+        BuildManifest.hashFileOnDisk(p)
+      } else {
+        "missing"
+      },
+    )
+  )
+}
+
 module end;

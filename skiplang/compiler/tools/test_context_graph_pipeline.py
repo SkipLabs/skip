@@ -1540,6 +1540,64 @@ preambles = [{json.dumps(str(pre))}]
             "88",
         )
 
+    def test_state_db_relinks_when_archive_in_link_args_changes(self):
+        c_src = self.write(
+            "ext_val.c",
+            "#include <stdint.h>\nint64_t ext_archive_val(void) { return 41; }\n",
+        )
+        lib_dir = self.root / "extlib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        obj = lib_dir / "ext_val.o"
+        archive = lib_dir / "libextval.a"
+
+        def build_archive(val):
+            self.write(
+                "ext_val.c",
+                f"#include <stdint.h>\nint64_t ext_archive_val(void) {{ return {val}; }}\n",
+            )
+            subprocess.run(["clang", "-c", str(c_src), "-o", str(obj)], check=True)
+            if archive.exists():
+                archive.unlink()
+            subprocess.run(["ar", "rcs", str(archive), str(obj)], check=True)
+
+        build_archive(41)
+        app = self.write(
+            "main.sk",
+            '@cpp_extern("ext_archive_val")\n@no_alloc\n'
+            "native fun extArchiveVal(): Int;\n"
+            "fun main(): void { print_string(`${extArchiveVal()}`) }\n",
+        )
+        out_bin = self.root / "target" / "link_arg_archive_app"
+        args = [
+            "--state-db",
+            str(self.db),
+            str(app),
+            "--link-args",
+            f"-L{lib_dir} -lextval",
+            "-o",
+            str(out_bin),
+        ]
+        self.run_skc(args)
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "41",
+        )
+
+        # Rebuild libextval.a with a new value without touching any .sk file.
+        build_archive(99)
+        r2 = self.run_skc(args)
+        st2 = parse_cg_trace(r2.stderr)
+        self.assertFalse(find_stage(st2, "frontend/")["executed"])
+        self.assertTrue(find_stage(st2, "link/")["executed"])
+        self.assertEqual(
+            subprocess.run(
+                [str(out_bin)], capture_output=True, text=True, check=True
+            ).stdout.strip(),
+            "99",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

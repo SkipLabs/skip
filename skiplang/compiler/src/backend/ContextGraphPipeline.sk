@@ -1184,16 +1184,27 @@ private fun runWithDurability(
       ctx = tx.unsafeContext();
       ctx.!debugMode = debugStore;
       linkCfgDir = ensureLinkGraph(ctx);
-      libHashes = config.static_libraries.map(p ->
-        (
-          p,
-          if (FileSystem.exists(p)) {
-            BuildManifest.hashFileOnDisk(p)
-          } else {
-            "missing"
-          },
-        )
-      );
+      planLinkArgs = declOpt match {
+      | None() -> Array[]
+      | Some(dc) ->
+        out = mutable Vector<String>[];
+        for (m in dc.plan.modules) out.extend(m.linkArgs);
+        for (e in dc.plan.externSteps) out.extend(e.linkArgs);
+        for (c in dc.plan.cUnits) out.extend(c.linkArgs);
+        if (dc.hasExtern) {
+          extOuts = readEagerValuesReadonly(
+            ctx,
+            kLinkMountExternDir,
+            BuildRunner.ExternOutputFile::type,
+          );
+          for (o in extOuts) {
+            out.extend(o.linkArgs);
+            for ((libPath, _) in o.linkLibs) out.push(libPath)
+          }
+        };
+        out.toArray()
+      };
+      libHashes = ReactiveLink.hashLinkArchiveInputs(config, planLinkArgs);
       prevOpt = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
       prevRev = prevOpt.map(p -> p.forceRev).default(0);
       doneDir = SKStore.EHandle(

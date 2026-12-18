@@ -485,16 +485,7 @@ fun writeBackendInputs(
     SKStore.IID(0),
     Array[ConfigFile(config.backendConfig())],
   );
-  hashes = config.static_libraries.map(p ->
-    (
-      p,
-      if (FileSystem.exists(p)) {
-        BuildManifest.hashFileOnDisk(p)
-      } else {
-        "missing"
-      },
-    )
-  );
+  hashes = ReactiveLink.hashLinkArchiveInputs(config);
   SKStore.EHandle(
     SKStore.IID::keyType,
     StaticLibsFile::type,
