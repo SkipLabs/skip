@@ -299,7 +299,7 @@ class DemandGraph private (
     | None() -> Array<DirName>[]
     };
     if (context.unsafeMaybeGetDir(dirName).isSome()) {
-      context.removeDir(dirName)
+      context.dropDir(dirName)
     };
     context.!newDirs = context.newDirs
       .remove(dirName)
@@ -346,9 +346,7 @@ class DemandGraph private (
     | None() ->
       _ = visiting.maybeInsert(keyId);
       acquiredUpstreams = mutable Vector<DemandKey>[];
-      createdDirOpt: ?DirName = None();
-      createdFeedOpt: ?DirName = None();
-      materializeCreated: SortedSet<DirName> = SortedSet[];
+      preCtxOpt: ?Context = None();
       try {
         upstreamDirs = mutable Vector<DirName>[];
         for (up in recipe.upstreams) {
@@ -357,59 +355,69 @@ class DemandGraph private (
           acquiredUpstreams.push(up.key)
         };
         upstreamDirsArr = upstreamDirs.toArray();
-        savedNewDirs = context.newDirs;
-        context.!newDirs = SortedSet[];
-        dirName = try {
-          dn = recipe.materialize(context, upstreamDirsArr);
-          !materializeCreated = context.newDirs;
-          context.!newDirs = if (context.currentArrow().isSome()) {
-            savedNewDirs.union(materializeCreated)
-          } else {
-            savedNewDirs
-          };
-          dn
-        } catch {
-        | exn ->
-          !materializeCreated = context.newDirs;
-          context.!newDirs = savedNewDirs;
-          throw exn
-        };
+        // Snapshot context right before `materialize` so any failure or
+        // ownership violation rolls back all partial dirs, feeds, deps, and
+        // globals without touching pre-existing directories.
+        preCtx = context.clone();
+        !preCtxOpt = Some(preCtx);
+        preDirs = context.dirs;
+        preTick = context.tick;
+        dirName = recipe.materialize(context, upstreamDirsArr);
         invariant(
           !upstreamDirsArr.contains(dirName),
           `DemandRecipe for ${key} returned upstream directory ${dirName} instead of a newly owned directory`,
+        );
+        invariant(
+          context.unsafeMaybeGetDir(dirName).isSome(),
+          `DemandRecipe for ${key} returned missing directory ${dirName}`,
+        );
+        invariant(
+          preDirs.maybeGet(dirName).isNone(),
+          `DemandRecipe for ${key} returned pre-existing directory ${dirName} instead of a newly created directory`,
         );
         ownerSid = this.dirOwnerKey(dirName);
         invariant(
           this.dirOwnersHdl.maybeGet(context, ownerSid).isNone(),
           `DemandRecipe for ${key} returned directory ${dirName} already owned by another DemandGraph node`,
         );
-        !createdDirOpt = Some(dirName);
+        // Diff `context.dirs` against `preDirs` via `getChangesAfter(preTick)`
+        // so auxiliary LazyDirs, MountDirs, and coDirs are captured alongside
+        // EagerDirs without scanning untouched directories.
+        auxVec = mutable Vector<DirName>[];
+        for (cand in context.dirs.getChangesAfter(preTick)) {
+          if (
+            cand != dirName &&
+            preDirs.maybeGet(cand).isNone() &&
+            context.unsafeMaybeGetDir(cand).isSome() &&
+            this.dirOwnersHdl.maybeGet(context, this.dirOwnerKey(cand)).isNone()
+          ) {
+            auxVec.push(cand)
+          }
+        };
+        auxDirs = auxVec.toArray();
         feedName = recipe.feedMinRetainedTicks.map(minTicks -> {
           fn = this.allocFeedName(context);
-          !createdFeedOpt = Some(fn);
           FeedDir::bind(context, fn, dirName, minTicks);
           fn
         });
-        auxDirs = materializeCreated.toArray().filter(d -> d != dirName);
         this.entriesHdl.writeArray(
           context,
           key,
           Array[DemandEntry(dirName, feedName, 1, expectedUpstreams, auxDirs)],
         );
         this.dirOwnersHdl.writeArray(context, ownerSid, Array[key]);
+        for (auxDir in auxDirs) {
+          this.dirOwnersHdl.writeArray(
+            context,
+            this.dirOwnerKey(auxDir),
+            Array[key],
+          )
+        };
         visiting.remove(keyId);
         dirName
       } catch {
       | exn ->
-        createdFeedOpt.each(fn -> {
-          if (context.maybeGetFeedDir(fn).isSome()) {
-            FeedDir::unbind(context, fn)
-          }
-        });
-        createdDirOpt.each(d -> this.removeMaterializedDir(context, d));
-        for (d in materializeCreated) {
-          this.removeMaterializedDir(context, d)
-        };
+        preCtxOpt.each(preCtx -> context.replaceFromSaved(preCtx));
         i = acquiredUpstreams.size() - 1;
         while (i >= 0) {
           this.decrementNode(context, acquiredUpstreams[i]);
@@ -497,6 +505,13 @@ class DemandGraph private (
           this.dirOwnerKey(entry.dirName),
           Array[],
         );
+        for (auxDir in entry.auxDirs) {
+          this.dirOwnersHdl.writeArray(
+            context,
+            this.dirOwnerKey(auxDir),
+            Array[],
+          )
+        };
         entry.feedName.each(fn -> FeedDir::unbind(context, fn));
         this.removeMaterializedDir(context, entry.dirName);
         for (auxDir in entry.auxDirs) {

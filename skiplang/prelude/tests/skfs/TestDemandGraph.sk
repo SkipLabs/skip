@@ -847,6 +847,104 @@ fun testDemandGraphReviewEdgeCases(): void {
   T.expectEq(dg.refCount(ctx, reentInner.key), 1);
   T.expectTrue(dg.evictLease(ctx, "reent_id"));
   ctx.update();
+  T.expectEq(dg.materializedCount(ctx), 0);
+
+  // 11) Returning a pre-existing directory must be rejected WITHOUT deleting it.
+  preExistingDir = SKStore.DirName::create("/dg-edge/pre-existing/");
+  preExistingHdl = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    preExistingDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(123))],
+  );
+  ctx.update();
+  stealRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("steal_preexisting"),
+    Array[],
+    (_c, _) ~> preExistingDir,
+  );
+  stealRejected = try {
+    _ = dg.acquire(ctx, stealRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(stealRejected, "returning pre-existing dir must be rejected");
+  T.expectTrue(ctx.unsafeMaybeGetDir(preExistingDir).isSome());
+  T.expectEq(preExistingHdl.get(ctx, SKStore.IID(1)).value, 123);
+
+  // 12) Materializing a LazyDir (and an auxiliary LazyDir) must tear down via
+  //     dropDir cleanly on eviction and on materialize failure rollback.
+  lazyMainDir = SKStore.DirName::create("/dg-edge/lazy-main/");
+  lazyAuxDir = SKStore.DirName::create("/dg-edge/lazy-aux/");
+  lazyRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("lazy_node"),
+    Array[],
+    (c, _) ~> {
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        lazyAuxDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value + 1)],
+      );
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        lazyMainDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value * 2)],
+      );
+      lazyMainDir
+    },
+  );
+  lLazy = dg.acquire(ctx, lazyRec);
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyMainDir).isSome());
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isSome());
+  // Another node cannot steal lazyAuxDir while lazyRec owns it.
+  stealAuxRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("steal_lazy_aux"),
+    Array[],
+    (_c, _) ~> lazyAuxDir,
+  );
+  stealAuxRejected = try {
+    _ = dg.acquire(ctx, stealAuxRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(stealAuxRejected, "stealing owned auxDir must be rejected");
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isSome());
+  T.expectTrue(dg.evictLease(ctx, lLazy.id));
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyMainDir).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isNone());
+
+  // 13) Materialize that creates a LazyDir and then throws rolls back cleanly.
+  failLazyDir = SKStore.DirName::create("/dg-edge/fail-lazy/");
+  failLazyRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("fail_lazy"),
+    Array[],
+    (c, _) ~> {
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        failLazyDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value)],
+      );
+      invariant_violation("boom_after_lazy")
+    },
+  );
+  failLazyCaught = try {
+    _ = dg.acquire(ctx, failLazyRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(failLazyCaught);
+  T.expectTrue(ctx.unsafeMaybeGetDir(failLazyDir).isNone());
   T.expectEq(dg.materializedCount(ctx), 0)
 }
 
