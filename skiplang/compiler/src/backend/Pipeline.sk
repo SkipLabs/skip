@@ -448,7 +448,27 @@ fun writeSourceInputs(
     declarativeModules,
     makePath,
     protectedMods,
-  )
+  );
+  if (context.isOverlay()) {
+    _ = FileCache.fileDir.reabsorbOverlayOverrides(context);
+    _ = FileCache.packageDir.reabsorbOverlayOverrides(context);
+    if (
+      context
+        .unsafeMaybeGetEagerDir(FileCache.packageEnvDirName(None()))
+        .isSome()
+    ) {
+      _ = FileCache.packageEnvDir(None()).reabsorbOverlayOverrides(context)
+    };
+    for ((pkg, _) in FileCache.packageDir.items(context)) {
+      if (
+        context
+          .unsafeMaybeGetEagerDir(FileCache.packageEnvDirName(pkg.name))
+          .isSome()
+      ) {
+        _ = FileCache.packageEnvDir(pkg.name).reabsorbOverlayOverrides(context)
+      }
+    }
+  }
 }
 
 fun writeBackendInputs(
