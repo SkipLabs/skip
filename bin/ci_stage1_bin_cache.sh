@@ -36,7 +36,6 @@ cmd_key_skc() {
       skiplang/compiler/.skargoconfig \
       skiplang/compiler/Skargo.toml \
       skiplang/compiler/Skargo.lock \
-      skiplang/compiler/build.sk \
       skiplang/compiler/Makefile \
       skiplang/compiler/src \
       skiplang/compiler/tools/compiler_inputs.sh \

@@ -1663,6 +1663,7 @@ name = "multirootcc"
 version = "0.1.0"
 
 [lib]
+type = ["cdylib"]
 
 [[bin]]
 name = "app1"
@@ -1691,11 +1692,12 @@ module end;
   );
 
   try {
-    // Build both --lib and --bin in one invocation (2 roots with distinct
-    // `.declbuild` output paths for helper.c). Both entries must be merged into
-    // `compile_commands.json` rather than overwritten by the last root.
+    // Build both --lib (cdylib, PIC) and --bin (non-PIC) in one invocation
+    // (2 roots with distinct compile commands for helper.c). Both entries must
+    // be merged into `compile_commands.json` rather than overwritten by the
+    // last root.
     p_build = System.popen{
-      args => Array[skargo, "build", "--lib", "--bin", "app1"],
+      args => Array[skargo, "build", "--no-link", "--lib", "--bin", "app1"],
       env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(pkg_dir),
     }.fromSuccess();
@@ -1710,13 +1712,18 @@ module end;
       `expected merged compile_commands.json at ${cc_path}`,
     );
     cc_txt = FileSystem.readTextFile(cc_path);
+    // We must have both the PIC (cdylib) and non-PIC (bin) compile commands
+    // merged rather than one overwriting the other.
+    file_entries = cc_txt.split("\"file\":");
     T.expectTrue(
-      cc_txt.contains("libmultirootcc-") && cc_txt.contains(".sklib.declbuild"),
-      `expected lib root entry in merged compile_commands.json:\n${cc_txt}`,
+      file_entries.size() >= 3,
+      `expected at least 2 merged entries in compile_commands.json:\n${cc_txt}`,
     );
+    has_pic = file_entries.slice(1).any(e -> e.contains("\"-fPIC\""));
+    has_non_pic = file_entries.slice(1).any(e -> !e.contains("\"-fPIC\""));
     T.expectTrue(
-      cc_txt.contains("app1-") || cc_txt.contains("__merged-"),
-      `expected bin root entry in merged compile_commands.json:\n${cc_txt}`,
+      has_pic && has_non_pic,
+      `expected both PIC and non-PIC entries in compile_commands.json:\n${cc_txt}`,
     )
   } finally {
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])
