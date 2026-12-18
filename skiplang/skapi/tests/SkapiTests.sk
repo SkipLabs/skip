@@ -3410,4 +3410,44 @@ fun testWave8SseSinceHppAndScoping(): void {
   }
 }
 
+@test
+fun testWave8AbiCallJsonRichResponses(): void {
+  svcAlias = `abi_rich_${Time.time_ns()}`;
+  b = Skapi.ServiceBuilder::create("abi-rich", "1.0.0", "abi rich", _ ~> 0);
+  _ = b
+    .queryResponse("exportCsv", "Raw CSV export", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::raw("k,v\n\"a\",1\n", "text/csv"))
+    )
+    .mutationResponse("deleteAll", "204 no content", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::noContent())
+    );
+  Skapi.registerEmbeddedService(b.build(), Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    try {
+      // RawResponse must be encoded as a valid JSON string inside the envelope.
+      rawEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "exportCsv", "{}"),
+      ).expectObject();
+      T.expectTrue(rawEnv["ok"].expectBool());
+      T.expectEq(rawEnv["result"].expectString(), "k,v\n\"a\",1\n");
+
+      // NoContentResponse must be encoded as JSON null inside the envelope.
+      ncEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "deleteAll", "{}"),
+      ).expectObject();
+      T.expectTrue(ncEnv["ok"].expectBool());
+      T.expectTrue(ncEnv["result"] is JSON.Null())
+    } finally {
+      _ = Skapi.abiClose(hid)
+    }
+  } finally {
+    _ = Skapi.abiUnregisterService(svcAlias)
+  }
+}
+
 module end;

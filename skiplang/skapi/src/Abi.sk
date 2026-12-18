@@ -401,9 +401,9 @@ fun abiCallJson(handle: UInt32, opName: String, bodyJson: String): String {
     reopenEmbeddedRuntime(handle) match {
     | Failure(err) -> abiErrorJson(err)
     | Success(rt) ->
-      rt.callJson(opName, bodyJson) match {
+      rt.callJsonValue(opName, bodyJson) match {
       | Failure(err) -> abiErrorJson(err)
-      | Success(encoded) -> abiOkRawJson(encoded)
+      | Success(val) -> abiOkJson(val)
       }
     }
   })

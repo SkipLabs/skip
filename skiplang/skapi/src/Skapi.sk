@@ -2566,6 +2566,10 @@ mutable base class AnyServiceRuntime {
     opName: String,
     jsonBody: String = "",
   ): Result<String, ServiceError>;
+  mutable fun callJsonValue(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<JSON.Value, ServiceError>;
   mutable fun dispatchHttpMulti(
     method: String,
     path: String,
@@ -3126,6 +3130,23 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(err) -> Failure(err)
       | Success(params) ->
         this.callResponse(opName, params).map(resp -> resp.encodeText())
+      }
+    }
+  }
+
+  mutable fun callJsonValue(
+    opName: String,
+    jsonBody: String = "",
+  ): Result<JSON.Value, ServiceError> {
+    this.service.byName.maybeGet(opName) match {
+    | None() -> Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
+    | Some(op) ->
+      Params::fromJsonString(op.params, jsonBody){
+        strict => this.service.strictParams,
+        maxBodyBytes => this.service.limits.maxBodyBytes,
+      } match {
+      | Failure(err) -> Failure(err)
+      | Success(params) -> this.call(opName, params)
       }
     }
   }
