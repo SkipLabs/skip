@@ -1386,9 +1386,14 @@ def run_selector(repo_root: Path, base: str | None = None) -> dict[str, Any]:
     cmd = [str(repo_root / "bin/ci_select_jobs.sh")]
     if base:
         cmd.extend(["--base", base])
-    proc = subprocess.run(
-        cmd, cwd=repo_root, check=True, text=True, capture_output=True
-    )
+    proc = subprocess.run(cmd, cwd=repo_root, text=True, capture_output=True)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ci_select_jobs.sh failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
     return parse_selection(proc.stdout)
 
 
