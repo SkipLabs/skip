@@ -346,7 +346,7 @@ mutable class FormatLexer(
         this.checkBufferAndPush(FmtDigitDay(this.padding))
       | 'e' if (this.isIn) -> // Day of the month, blank-padded ( 1..31)
         this.checkBufferAndPush(FmtDigitDay(" "))
-      | 'f' -> this.checkBufferAndPush(FmtSeconds(false, true))
+      | 'f' if (this.isIn) -> this.checkBufferAndPush(FmtSeconds(false, true))
       | 'g' if (this.isIn) -> // The last 2 digits of the week-based year (00..99)
         this.checkBufferAndPush(FmtWeekYear(true))
       | 'h' if (this.isIn) -> // Equivalent to %b

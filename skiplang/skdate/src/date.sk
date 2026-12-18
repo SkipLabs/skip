@@ -21,6 +21,60 @@ const daysInNonLeapYearMonth: Array<Int> = Array[
   31,
 ];
 
+const kMonthStartDayOfYear: Array<Int> = Array[
+  0,
+  31,
+  59,
+  90,
+  120,
+  151,
+  181,
+  212,
+  243,
+  273,
+  304,
+  334,
+];
+
+// Epoch milliseconds of Julian Day 0 (-4713-11-24T12:00:00Z).
+const kJulianEpochMs: Int = -210866760000000;
+
+private fun floorDiv(a: Int, b: Int): Int {
+  q = a / b;
+  if (a % b < 0) q - 1 else q
+}
+
+private fun floorMod(a: Int, b: Int): Int {
+  r = a % b;
+  if (r < 0) r + b else r
+}
+
+// Howard Hinnant's O(1) proleptic Gregorian days since 1970-01-01.
+private fun daysFromCivil(year: Int, month: Int, day: Int): Int {
+  y = if (month <= 2) year - 1 else year;
+  era = floorDiv(y, 400);
+  yoe = y - era * 400;
+  m = if (month > 2) month - 3 else month + 9;
+  doy = (153 * m + 2) / 5 + day - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146097 + doe - 719468
+}
+
+// Inverse of `daysFromCivil`: O(1) conversion from days since 1970-01-01.
+private fun civilFromDays(z: Int): (Int, Int, Int) {
+  z1 = z + 719468;
+  era = floorDiv(z1, 146097);
+  doe = z1 - era * 146097;
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y = yoe + era * 400;
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp = (5 * doy + 2) / 153;
+  d = doy - (153 * mp + 2) / 5 + 1;
+  m = if (mp < 10) mp + 3 else mp - 9;
+  year = if (m <= 2) y + 1 else y;
+  (year, m, d)
+}
+
 class WeekDate(year: Int, week: Int, day: Day) uses Orderable {}
 
 base class Entity {
@@ -47,9 +101,18 @@ class Date private (
 ) extends Entity uses Orderable {
   //
   static fun create(year: Int, month: Int, day: Int): Date {
-    date = Date(year, January(), UInt8::truncate(1));
-    !date = date.addMonths(month - 1);
-    date.addDays(day - 1);
+    if (
+      month >= 1 &&
+      month <= 12 &&
+      day >= 1 &&
+      day <= static::daysInMonth(month - 1, year)
+    ) {
+      Date(year, Month::monthForCode(month), UInt8::truncate(day))
+    } else {
+      date = Date(year, January(), UInt8::truncate(1));
+      !date = date.addMonths(month - 1);
+      date.addDays(day - 1)
+    }
   }
 
   fun toCalendar(tz: TZKind = TZLocal()): Calendar {
@@ -101,13 +164,8 @@ class Date private (
     year = this.year;
     weekNumber = if (kind.isISO()) {
       if (days < 0) {
-        !days = if (static::leapYear(this.year - 1)) {
-          366
-        } else {
-          {
-            365
-          } + (weekDay - ref)
-        };
+        prevYearDays = if (static::leapYear(this.year - 1)) 366 else 365;
+        !days = prevYearDays + (weekDay - ref);
         !year = year - 1;
       };
       number = Math.floor(days.toFloat() / 7.0).toInt() + 1;
@@ -133,17 +191,16 @@ class Date private (
   }
 
   fun getDayOfYear(): Int {
-    days = 0;
-    month = 0;
-    while (month < this.month.getCode() - 1) {
-      !days = days + static::daysInMonth(month, this.year);
-      !month = month + 1;
-    };
-    days + this.day;
+    m = this.month.getCode();
+    leap = if (m > 2 && static::leapYear(this.year)) 1 else 0;
+    kMonthStartDayOfYear[m - 1] + leap + this.day.toInt()
   }
 
   fun addYears(years: Int): Date {
-    Date(this.year + years, this.month, this.day);
+    newYear = this.year + years;
+    maxDay = static::daysInMonth(this.month.getCode() - 1, newYear);
+    d = min(this.day.toInt(), maxDay);
+    Date(newYear, this.month, UInt8::truncate(d))
   }
 
   fun addMonths(months: Int): Date {
@@ -177,59 +234,21 @@ class Date private (
   }
 
   fun addDays(days: Int): Date {
-    tday = this.day.toInt() - 1;
-    month = this.month.getCode() - 1;
-    year = this.year;
     if (days == 0) {
-      this;
-    } else if (days > 0) {
-      // Maximum days in the month
-      daysInMonth = static::daysInMonth(month, year);
-      nDays = tday + days;
-      while (nDays >= daysInMonth) {
-        !nDays = nDays - daysInMonth;
-        (!year, !month) = if (month == 11) {
-          (year + 1, 0)
-        } else {
-          (year, month + 1)
-        };
-        !daysInMonth = static::daysInMonth(month, year);
-      };
-      Date(year, Month::monthForCode(month + 1), UInt8::truncate(nDays + 1));
+      this
     } else {
-      daysInMonth = tday;
-      nDays = days;
-      while (nDays < -daysInMonth) {
-        !nDays = nDays + daysInMonth;
-        (!year, !month) = if (month == 0) {
-          (year - 1, 11)
-        } else {
-          (year, month - 1)
-        };
-        !daysInMonth = static::daysInMonth(month, year)
-      };
-      Date(
-        year,
-        Month::monthForCode(month + 1),
-        UInt8::truncate(1 + daysInMonth + nDays),
-      );
-    };
+      z = daysFromCivil(this.year, this.month.getCode(), this.day.toInt()) + days;
+      (y, m, d) = civilFromDays(z);
+      Date(y, Month::monthForCode(m), UInt8::truncate(d))
+    }
   }
 
   fun daysBetween(minYear: Int, maxYear: Int): Int {
-    days = 0;
-    year = minYear;
-    while (year < maxYear) {
-      !days =
-        days +
-        if (static::leapYear(year)) {
-          366
-        } else {
-          365
-        };
-      !year = year + 1;
-    };
-    days;
+    if (minYear >= maxYear) {
+      0
+    } else {
+      daysFromCivil(maxYear, 1, 1) - daysFromCivil(minYear, 1, 1)
+    }
   }
 
   fun daysSince(refYear: Int = 1970): Int {
@@ -251,12 +270,10 @@ class Date private (
       };
   }
 
-  //ISO 8601 Standard
+  // ISO 8601 Standard (Monday = 1 .. Sunday = 7; 1970-01-01 is Thursday = 4).
   fun getWeekDay(): Day {
-    days = if (this.year >= 1970) this.daysSince() + 3 else {
-      this.daysUntil()
-    };
-    Day::dayForCode((days % 7) + 1);
+    z = daysFromCivil(this.year, this.month.getCode(), this.day.toInt());
+    Day::dayForCode(floorMod(z + 3, 7) + 1)
   }
 
   fun getWeekNumber(kind: WeekNumber = WNISO()): Int {
@@ -289,7 +306,10 @@ class Date private (
   }
 
   private static fun p(year: Int): Int {
-    (year + (year / 4) - (year / 100) + (year / 400)) % 7;
+    floorMod(
+      year + floorDiv(year, 4) - floorDiv(year, 100) + floorDiv(year, 400),
+      7,
+    );
   }
 
   private static fun weeks(year: Int): Int {
@@ -330,21 +350,9 @@ base class TimeEntity private (
       this
     } else {
       tminutes = this.minutes.toInt() + minutes;
-      aminutes = (Math.abs(tminutes) % 60);
-      rminutes = if (tminutes >= 0) {
-        aminutes
-      } else {
-        60 - aminutes
-      };
-      !this.minutes = UInt8::truncate(rminutes);
-      this.addHours(
-        if (tminutes >= 0) {
-          tminutes / 60
-        } else {
-          (tminutes / 60) - 1
-        },
-      );
-    };
+      !this.minutes = UInt8::truncate(floorMod(tminutes, 60));
+      this.addHours(floorDiv(tminutes, 60))
+    }
   }
 
   fun addSeconds(second: Int): this {
@@ -352,21 +360,9 @@ base class TimeEntity private (
       this
     } else {
       tsecond = this.seconds.toInt() + second;
-      asecond = (Math.abs(tsecond) % 60);
-      rsecond = if (tsecond >= 0) {
-        asecond
-      } else {
-        60 - asecond
-      };
-      !this.seconds = UInt8::truncate(rsecond);
-      this.addMinutes(
-        if (tsecond >= 0) {
-          tsecond / 60
-        } else {
-          (tsecond / 60) - 1
-        },
-      );
-    };
+      !this.seconds = UInt8::truncate(floorMod(tsecond, 60));
+      this.addMinutes(floorDiv(tsecond, 60))
+    }
   }
 }
 
@@ -463,26 +459,14 @@ class Time protected (
       this
     } else {
       tmilliseconds = this.milliseconds.toInt() + milliseconds;
-      amilliseconds = (Math.abs(tmilliseconds) % 1000);
-      rmilliseconds = if (tmilliseconds >= 0) {
-        amilliseconds
-      } else {
-        1000 - amilliseconds
-      };
       time = Time(
-        UInt16::truncate(rmilliseconds),
+        UInt16::truncate(floorMod(tmilliseconds, 1000)),
         this.hours,
         this.minutes,
         this.seconds,
       );
-      time.addSeconds(
-        if (tmilliseconds >= 0) {
-          tmilliseconds / 1000
-        } else {
-          (tmilliseconds / 1000) - 1
-        },
-      );
-    };
+      time.addSeconds(floorDiv(tmilliseconds, 1000))
+    }
   }
 
   fun compare(other: Time): Order {
@@ -522,13 +506,14 @@ class Calendar private (
     time: Time = Time::create(),
     tz: TZKind = TZLocal(),
   ): Calendar {
+    h = time.getHours();
     rtime = Time::create(
-      time.getHours() % 24,
+      floorMod(h, 24),
       time.getMinutes(),
       time.getSeconds(),
       time.getMilliseconds(),
     );
-    rdate = date.addDays(time.getHours() / 24);
+    rdate = date.addDays(floorDiv(h, 24));
     timezone = tz.toTimeZone(rdate);
     Calendar(rdate, rtime, timezone);
   }
@@ -538,13 +523,8 @@ class Calendar private (
   }
 
   static fun fromJulianDay(julianDay: Float, tz: TZKind = TZLocal()): Calendar {
-    julianReference = Calendar::create(
-      Date::create(-4713, 11, 24),
-      Time::create(12),
-      utc,
-    );
     diff = julianDay * (1000.0 * 60.0 * 60.0 * 24.0);
-    epoch = julianReference.toEpoch() + diff.toInt();
+    epoch = kJulianEpochMs + Math.round(diff).toInt();
     static::epoch(epoch, tz);
   }
 
@@ -608,23 +588,13 @@ class Calendar private (
   fun addHours(hours: Int): Calendar {
     time = this.time.addHours(hours);
     chours = time.getHours();
-    fhours = if (chours >= 0) {
-      chours % 24
-    } else {
-      24 - (Math.abs(chours) % 24);
-    };
     rtime = Time::create(
-      fhours % 24,
+      floorMod(chours, 24),
       time.getMinutes(),
       time.getSeconds(),
       time.getMilliseconds(),
     );
-    fdays = if (chours >= 0) {
-      chours / 24
-    } else {
-      -(Math.abs(chours + 1) / 24) - 1;
-    };
-    rdate = this.date.addDays(fdays);
+    rdate = this.date.addDays(floorDiv(chours, 24));
     Calendar(rdate, rtime, this.timezone);
   }
 
@@ -654,13 +624,14 @@ class Calendar private (
 
   fun addMilliseconds(milliseconds: Int): Calendar {
     time = this.time.addMilliseconds(milliseconds);
+    h = time.getHours();
     rtime = Time::create(
-      time.getHours() % 24,
+      floorMod(h, 24),
       time.getMinutes(),
       time.getSeconds(),
       time.getMilliseconds(),
     );
-    rdate = this.date.addDays(time.getHours() / 24);
+    rdate = this.date.addDays(floorDiv(h, 24));
     Calendar(rdate, rtime, this.timezone);
   }
 
@@ -712,12 +683,7 @@ class Calendar private (
     } else {
       this;
     };
-    julianReference = Calendar::create(
-      Date::create(-4713, 11, 24),
-      Time::create(12),
-      utc,
-    );
-    diff = calendar.toEpoch() - julianReference.toEpoch();
+    diff = calendar.toEpoch() - kJulianEpochMs;
     diff.toFloat() / (1000.0 * 60.0 * 60.0 * 24.0);
   }
 
