@@ -347,11 +347,17 @@ fun runWithGc(
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
   gContextInitIfMissing(initCtx, fork);
+  firstStep = true;
   done = false;
   while (!done) {
+    applyInitGlobals = firstStep && !initCtx.globals.isEmpty();
+    !firstStep = false;
     stepRes = withObstack(() ~>
       runWithResult(
         context ~> {
+          if (applyInitGlobals) {
+            for (k => v in initCtx.globals) context.setGlobal(k, v)
+          };
           op = f(context);
           threshold = op match {
           | CContinue() -> 0.0
@@ -394,12 +400,16 @@ fun runWithGcState<T: frozen>(
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
   gContextInitIfMissing(initCtx, fork);
-  (_, outcomeOpt) = withObstackLoop(
-    ((Some(initState) : ?T), (None() : ?Result<Float, .Exception>)),
-    pair ~> {
-      currentState = pair.i0.fromSome();
+  (_, _, outcomeOpt) = withObstackLoop(
+    ((Some(initState) : ?T), true, (None() : ?Result<Float, .Exception>)),
+    triple ~> {
+      currentState = triple.i0.fromSome();
+      applyInitGlobals = triple.i1 && !initCtx.globals.isEmpty();
       stepRes = runWithResult(
         context ~> {
+          if (applyInitGlobals) {
+            for (k => v in initCtx.globals) context.setGlobal(k, v)
+          };
           (nextState, op) = f(context, currentState);
           threshold = op match {
           | CContinue() -> 0.0
@@ -415,11 +425,11 @@ fun runWithGcState<T: frozen>(
         fork,
       );
       stepRes match {
-      | Failure(exn) -> ((None(), Some(Failure(exn))), false)
+      | Failure(exn) -> ((None(), false, Some(Failure(exn))), false)
       | Success((nextState, CContinue(), _)) ->
-        ((Some(nextState), None()), true)
+        ((Some(nextState), false, None()), true)
       | Success((_, CStop(), compactThreshold)) ->
-        ((None(), Some(Success(compactThreshold))), false)
+        ((None(), false, Some(Success(compactThreshold))), false)
       }
     },
   );
