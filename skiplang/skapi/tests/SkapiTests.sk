@@ -1158,4 +1158,58 @@ fun testSkapiNonFiniteFloatResponsesRejected(): void {
   }
 }
 
+@test
+fun testSkapiOpenApiOmitsEmptyParamDescriptions(): void {
+  b = Skapi.ServiceBuilder::create("desctest", "1.0.0", "desc test", _ ~> void);
+  _ = b
+    .query(
+      "q",
+      "query op",
+      Array[
+        Skapi.ParamSpec{name => "undoc", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "doc",
+          kind => Skapi.PInt(),
+          description => "Documented query param",
+        },
+      ],
+      (_, _, _) ~> Success(JSON.Null()),
+    )
+    .stream(
+      "s",
+      "stream op",
+      Array[
+        Skapi.ParamSpec{name => "undoc", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "doc",
+          kind => Skapi.PString(),
+          description => "Documented stream param",
+        },
+      ],
+      (_, _, _) ~> Success(Array[]),
+    );
+  doc = JSON.decode(b.build().openApiJson()).expectObject();
+  paths = doc["paths"].expectObject();
+
+  qParams = paths["/query/q"]
+    .expectObject()
+    ["get"].expectObject()
+    ["parameters"].expectArray().value;
+  T.expectFalse(qParams[0].expectObject().value.containsKey("description"));
+  T.expectEq(
+    qParams[1].expectObject()["description"].expectString(),
+    "Documented query param",
+  );
+
+  sParams = paths["/stream/s"]
+    .expectObject()
+    ["get"].expectObject()
+    ["parameters"].expectArray().value;
+  T.expectFalse(sParams[0].expectObject().value.containsKey("description"));
+  T.expectEq(
+    sParams[1].expectObject()["description"].expectString(),
+    "Documented stream param",
+  )
+}
+
 module end;

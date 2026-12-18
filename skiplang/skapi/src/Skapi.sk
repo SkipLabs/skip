@@ -1064,30 +1064,37 @@ class ReactiveService<Handles: frozen>(
     }
   }
 
+  private static fun openApiQueryParameters(
+    params: Array<ParamSpec>,
+  ): Vector<JSON.Value> {
+    Vector::createFromItems(
+      params.map(p -> {
+        schemaMap = mutable Map<String, JSON.Value>[];
+        for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
+        p.defaultValue.each(dv -> schemaMap.set("default", dv));
+        paramMap = mutable Map<String, JSON.Value>[
+          "name" => JSON.String(p.name),
+          "in" => JSON.String("query"),
+          "required" => JSON.Bool(p.isEffectivelyRequired()),
+          "style" => JSON.String("form"),
+          "explode" => JSON.Bool(true),
+          "schema" => JSON.Object(schemaMap.chill()),
+        ];
+        if (!p.description.isEmpty()) {
+          paramMap.set("description", JSON.String(p.description))
+        };
+        (JSON.Object(paramMap.chill()) : JSON.Value)
+      }),
+    )
+  }
+
   // Generate an OpenAPI 3.1.0 JSON specification from the declared operations.
   fun openApiJson(): String {
     paths = mutable Map<String, JSON.Value>[];
     for (op in this.operations) {
       op match {
       | QueryOp _ ->
-        parameters = Vector::createFromItems(
-          op.params.map(p -> {
-            schemaMap = mutable Map<String, JSON.Value>[];
-            for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
-            p.defaultValue.each(dv -> schemaMap.set("default", dv));
-            (JSON.Object(
-              Map[
-                "name" => JSON.String(p.name),
-                "in" => JSON.String("query"),
-                "required" => JSON.Bool(p.isEffectivelyRequired()),
-                "description" => JSON.String(p.description),
-                "style" => JSON.String("form"),
-                "explode" => JSON.Bool(true),
-                "schema" => JSON.Object(schemaMap.chill()),
-              ],
-            ) : JSON.Value)
-          }),
-        );
+        parameters = static::openApiQueryParameters(op.params);
         paths.set(
           `/query/${op.name}`,
           JSON.Object(
@@ -1180,24 +1187,7 @@ class ReactiveService<Handles: frozen>(
           ),
         )
       | StreamOp _ ->
-        parameters = Vector::createFromItems(
-          op.params.map(p -> {
-            schemaMap = mutable Map<String, JSON.Value>[];
-            for (k => v in p.kind.openApiSchema().value) schemaMap.set(k, v);
-            p.defaultValue.each(dv -> schemaMap.set("default", dv));
-            (JSON.Object(
-              Map[
-                "name" => JSON.String(p.name),
-                "in" => JSON.String("query"),
-                "required" => JSON.Bool(p.isEffectivelyRequired()),
-                "description" => JSON.String(p.description),
-                "style" => JSON.String("form"),
-                "explode" => JSON.Bool(true),
-                "schema" => JSON.Object(schemaMap.chill()),
-              ],
-            ) : JSON.Value)
-          }),
-        );
+        parameters = static::openApiQueryParameters(op.params);
         paths.set(
           `/stream/${op.name}`,
           JSON.Object(
