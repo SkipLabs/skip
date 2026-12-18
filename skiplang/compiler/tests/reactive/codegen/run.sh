@@ -574,9 +574,44 @@ run_cli_disasm_function() {
       --export-function-as main=skip_main -O0 -o "min-disasm.ll" min.sk \
       > "min-disasm.log" 2>&1); then
     echo "FAIL --disasm-function: compilation (see $out/min-disasm.log)"; return 1
-  elif ! grep -q ';;; @disasm_function:' "$out/min-disasm.ll" ||
-       ! grep -q ';;; @disasm_symbol:' "$out/min-disasm.ll"; then
+  elif ! "$LLVM/opt" -passes=verify -disable-output "$out/min-disasm.ll" \
+      > "$out/min-disasm.verify" 2>&1 || [ -s "$out/min-disasm.verify" ]; then
+    cat "$out/min-disasm.verify"
+    echo "FAIL --disasm-function: LLVM verifier failed"; return 1
+  elif ! grep -q ';;; @disasm_function: ("main",' "$out/min-disasm.ll" ||
+       ! grep -q ';;; @disasm_symbol: "skip_main"' "$out/min-disasm.ll"; then
     echo "FAIL --disasm-function: missing disasm markers in --emit=llvm-ir"; return 1
+  fi
+  # Multi-file --disasm-annotated + --disasm-file with -g and --emit=llvm-ir
+  # (links multiple units with llvm-link -S alongside DWARF metadata).
+  cat > "$out/disasm_ann.sk" <<'EOF'
+@disasm
+fun annotatedFn(): Int {
+  42
+}
+EOF
+  cat > "$out/disasm_file.sk" <<'EOF'
+fun fileHelper(): Int {
+  7
+}
+fun main(): void {
+  print_raw(fileHelper().toString() + "\n")
+}
+EOF
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -g --disasm-annotated --disasm-file "$(pwd -P)/disasm_file.sk" --emit=llvm-ir \
+      --export-function-as main=skip_main -O0 -o "multi-disasm.ll" \
+      disasm_ann.sk disasm_file.sk > "multi-disasm.log" 2>&1); then
+    echo "FAIL --disasm-function (multi): compilation (see $out/multi-disasm.log)"; return 1
+  elif ! "$LLVM/opt" -passes=verify -disable-output "$out/multi-disasm.ll" \
+      > "$out/multi-disasm.verify" 2>&1 || [ -s "$out/multi-disasm.verify" ]; then
+    cat "$out/multi-disasm.verify"
+    echo "FAIL --disasm-function (multi): LLVM verifier failed"; return 1
+  elif ! grep -q ';;; @disasm_function: ("annotatedFn",' "$out/multi-disasm.ll" ||
+       ! grep -q ';;; @disasm_symbol: "sk.annotatedFn"' "$out/multi-disasm.ll" ||
+       ! grep -q ';;; @disasm_function: ("fileHelper",' "$out/multi-disasm.ll" ||
+       ! grep -q ';;; @disasm_symbol: "sk.fileHelper"' "$out/multi-disasm.ll"; then
+    echo "FAIL --disasm-function (multi): missing disasm markers in --emit=llvm-ir"; return 1
   else
     echo "ok   --disasm-function"
   fi
