@@ -472,7 +472,7 @@ export interface Context {
    * @param fn - Constructor of `AsyncFunction` class to compute the value.
    * @param key - The requested key / input.
    * @param params - Additional parameters to the constructor.
-   * @returns The dependency-safe value of the async function for `key`.
+   * @returns The value of the async function for `key`.
    */
   asyncCall<
     K extends Json,
@@ -482,7 +482,7 @@ export interface Context {
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params
-  ): DepSafeOf<V>;
+  ): V;
 
   jsonExtract(value: JsonObject, pattern: string): Json[];
 }

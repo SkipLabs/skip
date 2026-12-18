@@ -37,7 +37,6 @@ import {
   type NamedInputDefinitions,
   type Values,
   type DepSafe,
-  type DepSafeOf,
   type Reducer,
   type Resource,
   type SkipService,
@@ -999,7 +998,7 @@ class ContextImpl implements Context {
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params
-  ): DepSafeOf<V> {
+  ): V {
     // Validate write state and parameters before instantiating or registering
     // the handle so hostile deep/DAG/cyclic parameters cannot overwhelm
     // checkOrCloneParam or leak a JS handle.
@@ -1021,7 +1020,7 @@ class ContextImpl implements Context {
     }
     const outcome = skjson.importJSON(result) as
       | { status: "pending" }
-      | { status: "ok"; value: DepSafeOf<V> };
+      | { status: "ok"; value: V };
     if (outcome.status === "pending") {
       this.#refs.rememberAsyncFunction(handle, fnObj.object);
       throw new SkipAsyncCallPendingError();

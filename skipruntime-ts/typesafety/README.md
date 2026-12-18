@@ -26,7 +26,7 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 | `p06-collection-named-length.ts` | pass | verified | Collection legitimately named `length` accepted in `InputDefs` and `ResourceInputs` (arrays rejected via `keyof T & string`) |
 | `p07-asfollower-empty-resource-inputs.ts` | pass | verified | `asFollower` with `collections: []` on `SkipService<Record<string, never>, Record<string, never>>` |
 | `p08-external-service-and-broker.ts` | pass | verified | `SkipService.externalServices` with `PolledExternalService`, `Context.useExternalResource`, `EagerCollection.merge`, and `SkipServiceBroker` |
-| `p09-async-function.ts` | pass | verified | `AsyncFunction<K, V \| null>`, `Context.asyncCall` with `readonly DepSafe[]` params, and `DepSafeOf<V>` result |
+| `p09-async-function.ts` | pass | verified | `AsyncFunction<K, V \| null>` and `Context.asyncCall` with `readonly DepSafe[]` params |
 
 ## Negative Probes
 
