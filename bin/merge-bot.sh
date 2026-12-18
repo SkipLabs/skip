@@ -195,6 +195,7 @@ DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
+HEAD_APPEAR_GRACE=${MERGE_BOT_HEAD_APPEAR_GRACE:-60} # max seconds to wait for a pushed head before assuming an external push superseded it
 RETRY_SETTLE_SECONDS=${MERGE_BOT_RETRY_SETTLE_SECONDS:-60} # grace window after retrying failed Buildkite jobs before status flips PENDING
 REMOTE_LOCK=${MERGE_BOT_REMOTE_LOCK:-1} # 1 = atomic remote CAS leader lease on $REMOTE_LOCK_REF (multi-user safe)
 REMOTE_LOCK_REF=${MERGE_BOT_REMOTE_LOCK_REF:-refs/notes/merge-bot-lock}
@@ -4262,6 +4263,26 @@ prune_orphaned_worktrees() { # cleans up pr-* worktrees and mergebot/pr-* refs f
 # GitHub side: wait / comment / unauto
 # ---------------------------------------------------------------------------
 
+# Decide whether cmd_wait's tracked head SHA should stay as-is, mark itself
+# seen, or adopt a new remote head after an external push overwrote the branch.
+# Without adopting an external push, JQ_WAIT_EVAL keeps `$head_ok == false`
+# (or `$old_snap == true`) forever and loops until CI_TIMEOUT even when the new
+# head is CLEAN + green with merge-queue.
+wait_track_head() { # $1=cur_head $2=expected_head $3=head_seen(0|1) $4=elapsed_s [$5=grace_s]
+    local cur=$1 exp=$2 seen=${3:-0} elapsed=${4:-0} grace=${5:-$HEAD_APPEAR_GRACE}
+    if [ -z "$exp" ] || [ -z "$cur" ]; then
+        printf 'keep'
+    elif [ "$cur" = "$exp" ]; then
+        printf 'matched'
+    elif [ "$seen" = "1" ]; then
+        printf 'adopt-moved'
+    elif [ "$elapsed" -ge "$grace" ]; then
+        printf 'adopt-overwritten'
+    else
+        printf 'waiting-for-head'
+    fi
+}
+
 cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head sha] [$4=settle-seconds]
     local n=$1
     local timeout=${2:-$CI_TIMEOUT}
@@ -4286,13 +4307,39 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
             jq -nc --argjson pr "$n" '{pr:$pr, result:"lease-lost"}'
             return "$EXIT_LEASE_LOST"
         fi
-        local j ev act failed mss mergeable pending checks_done checks_total checks_kind bk_build bk_running bk_started_at est_s rlen head_matches push_lag
+        local j ev act failed mss mergeable pending checks_done checks_total checks_kind bk_build bk_running bk_started_at est_s rlen head_matches push_lag cur_head pr_state head_track
         if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels,files 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
             sleep 15
             continue
         fi
         j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single | attach_observed_ci single "$n")
+        pr_state=$(jq -r '.state // ""' <<<"$j")
+        cur_head=$(jq -r '.headRefOid // ""' <<<"$j")
+        if [ "$pr_state" = "OPEN" ] && [ -n "$head" ]; then
+            head_track=$(wait_track_head "$cur_head" "$head" "$head_seen" $((SECONDS - start_s)) "$HEAD_APPEAR_GRACE")
+            case "$head_track" in
+                matched)
+                    head_seen=1
+                    ;;
+                adopt-moved)
+                    log "PR $n: branch head moved externally (${head:0:8} -> ${cur_head:0:8}); tracking new head"
+                    head=$cur_head
+                    head_seen=1
+                    start_s=$SECONDS
+                    settle_deadline=$((SECONDS + PUSH_SETTLE_SECONDS))
+                    retry_settle=0
+                    ;;
+                adopt-overwritten)
+                    log "PR $n: pushed head ${head:0:8} superseded before appearing (remote is ${cur_head:0:8}); tracking remote head"
+                    head=$cur_head
+                    head_seen=1
+                    start_s=$SECONDS
+                    settle_deadline=$((SECONDS + PUSH_SETTLE_SECONDS))
+                    retry_settle=0
+                    ;;
+            esac
+        fi
         push_lag=0
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1
