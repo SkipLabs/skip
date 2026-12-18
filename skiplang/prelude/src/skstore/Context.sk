@@ -6078,8 +6078,8 @@ untracked fun ensureNamedContext(
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.maybeGetNamed(name).isSome()) {
-      gUnsafeFree(c);
       gGlobalUnlock();
+      gUnsafeFree(c);
       false
     } else {
       new_contexts = c.withNamed(name, context);
@@ -6090,8 +6090,8 @@ untracked fun ensureNamedContext(
     }
   } catch {
   | exn ->
-    contexts.each(c -> gUnsafeFree(c));
     gGlobalUnlock();
+    contexts.each(c -> gUnsafeFree(c));
     throw exn
   }
 }
@@ -6109,8 +6109,8 @@ untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.has(Some(name))) {
-      gUnsafeFree(c);
       gGlobalUnlock();
+      gUnsafeFree(c);
       false
     } else {
       mainCtx = c.get(None());
@@ -6127,8 +6127,8 @@ untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
     }
   } catch {
   | exn ->
-    contexts.each(c -> gUnsafeFree(c));
     gGlobalUnlock();
+    contexts.each(c -> gUnsafeFree(c));
     throw exn
   }
 }
