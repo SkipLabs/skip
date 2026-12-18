@@ -1969,7 +1969,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
       await Promise.allSettled(active.map((tx) => tx.abort()));
       this.#activeTransactions.clear();
       this.#keyVersions.clear();
-      if (this.#persistence) {
+      if (this.#persistence?.hasPersistedStores()) {
         try {
           await this.#persistence.drainPendingCommits();
         } catch (_: unknown) {
@@ -1986,6 +1986,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
       if (result >= 0) {
         irreversible = true;
+        if (this.#persistence && !this.#persistence.hasPersistedStores()) {
+          await this.#persistence.close();
+        }
         this.#refs.deleteGCConfigProvider(this.forkName);
         closePromise = this.#refs.handles.deleteHandle(
           result as Handle<Promise<unknown>>,
@@ -2003,6 +2006,10 @@ export class ServiceInstanceImpl implements ServiceInstance {
         this.#refs.setGCConfigProvider(this.forkName, savedGCProvider);
       }
       throw ex;
+    } finally {
+      if (irreversible && this.forkName === null) {
+        this.#refs.cleanupClosedService(this.#serviceId);
+      }
     }
     return await closePromise;
   }
@@ -2331,11 +2338,14 @@ export class ToBinding {
 
   markServiceClosed(serviceId: string): void {
     this.#openServices.delete(serviceId);
-    this.#reloadLocks.delete(serviceId);
-    this.#reloadGens.delete(serviceId);
     if (this.#activeServiceId === serviceId) {
       this.#activeServiceId = null;
     }
+  }
+
+  cleanupClosedService(serviceId: string): void {
+    this.#reloadLocks.delete(serviceId);
+    this.#reloadGens.delete(serviceId);
   }
 
   isServiceClosed(serviceId: Nullable<string>): boolean {
@@ -3157,6 +3167,7 @@ export class ToBinding {
       );
     } catch (ex: unknown) {
       this.markServiceClosed(serviceId);
+      this.cleanupClosedService(serviceId);
       if (
         previousActiveServiceId !== null &&
         !this.isServiceClosed(previousActiveServiceId)

@@ -1276,5 +1276,55 @@ describe("ToBinding", () => {
       expect((err as Error).message).toEqual("boom-0");
       expect(startedAfterFail).toBeLessThanOrEqual(64);
     });
+
+    it("preserves reload generation across ServiceInstanceImpl.close() rollback and cleans up on irreversible close", async () => {
+      let shouldFailClose = true;
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_initService: () => converter.exportJSON([]),
+        SkipRuntime_Runtime__reload: () => converter.exportJSON([[], []]),
+        SkipRuntime_Runtime__closeResourceStreams: () =>
+          0 as unknown as Handle<Error>,
+        SkipRuntime_closeService: () => {
+          if (shouldFailClose) {
+            const errHdl = toBinding.register(new Error("close failed"));
+            return -(errHdl as unknown as number) as unknown as Handle<Error>;
+          }
+          return toBinding.register(Promise.resolve());
+        },
+      });
+
+      const svc = {
+        inputs: { in: new InputDefinition([]) },
+        resources: {},
+        createGraph: () => ({}),
+      };
+      const instance = await toBinding.initService(svc);
+      const activeId = toBinding.getActiveServiceId();
+      expect(activeId).not.toEqual(null);
+      const serviceId = activeId!;
+      expect(toBinding.getReloadGen(serviceId)).toEqual(0);
+
+      const changes: ChangeManager = {
+        needInputReload: () => false,
+        needExternalServiceReload: () => false,
+        needResourceReload: () => LoadStatus.Same,
+        needMapperReload: () => false,
+        needReducerReload: () => false,
+        needLazyComputeReload: () => false,
+      };
+      await instance.reload(svc, changes);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(1);
+
+      // Failing close() rolls back and must NOT clear #reloadGens.
+      await expect(instance.close()).toBeRejectedWith("close failed");
+      expect(toBinding.isServiceClosed(serviceId)).toEqual(false);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(1);
+
+      // Subsequent successful close() commits teardown and clears #reloadGens.
+      shouldFailClose = false;
+      await instance.close();
+      expect(toBinding.isServiceClosed(serviceId)).toEqual(true);
+      expect(toBinding.getReloadGen(serviceId)).toEqual(0);
+    });
   });
 });
