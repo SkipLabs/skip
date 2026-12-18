@@ -3901,4 +3901,83 @@ fun testSkapiAbiDispatchHttpExForwardsHeaders(): void {
   }
 }
 
+@test
+fun testSkapiOpenApiAuthAndMediaTypeErrorResponses(): void {
+  b = Skapi.ServiceBuilder::create("oaerrors", "1.0.0", "oa errors", _ ~> 0);
+  _ = b
+    .withAuth(_ ~> Failure(Skapi.ServiceError::unauthorized("no")))
+    .query("open", "open query", Array[], (_, _, _) ~> Success(JSON.Null()))
+    .query("secured", "secured query", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){requireAuth => true}
+    .mutation(
+      "mut",
+      "json mutation",
+      Array[Skapi.ParamSpec{name => "x", kind => Skapi.PInt()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    );
+  doc = JSON.decode(b.build().openApiJson()).expectObject();
+  paths = doc["paths"].expectObject();
+  errRef = "#/components/schemas/ServiceError";
+  refOf = (responses: JSON.Object, code: String) ->
+    responses[code]
+      .expectObject()
+      ["content"].expectObject()
+      ["application/json"].expectObject()
+      ["schema"].expectObject()
+      ["$ref"].expectString();
+
+  // Built-in /health documents 405 with the ServiceError schema.
+  healthResponses = paths["/health"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(healthResponses, "405"), errRef);
+
+  // Built-in /jobs/{id} documents 401/403/404/405 with the ServiceError
+  // schema when an authProvider is configured.
+  jobResponses = paths["/jobs/{id}"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  for (code in Array["401", "403", "404", "405"]) {
+    T.expectEq(refOf(jobResponses, code), errRef, code)
+  };
+
+  // Unprotected operations omit 401/403.
+  openResponses = paths["/query/open"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectFalse(openResponses.value.containsKey("401"));
+  T.expectFalse(openResponses.value.containsKey("403"));
+
+  // Auth-protected operations document 401/403.
+  secResponses = paths["/query/secured"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(secResponses, "401"), errRef);
+  T.expectEq(refOf(secResponses, "403"), errRef);
+
+  // JSON-body mutations document 415.
+  mutResponses = paths["/mutation/mut"]
+    .expectObject()
+    ["post"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(mutResponses, "415"), errRef);
+
+  // Without an authProvider, /jobs/{id} omits 401/403 but keeps 404/405.
+  noAuthDoc = JSON.decode(buildDemoService().openApiJson()).expectObject();
+  noAuthJobResponses = noAuthDoc["paths"]
+    .expectObject()
+    ["/jobs/{id}"].expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectFalse(noAuthJobResponses.value.containsKey("401"));
+  T.expectFalse(noAuthJobResponses.value.containsKey("403"));
+  T.expectEq(refOf(noAuthJobResponses, "404"), errRef);
+  T.expectEq(refOf(noAuthJobResponses, "405"), errRef)
+}
+
 module end;

@@ -2478,16 +2478,25 @@ class ReactiveService<Handles: frozen>(
   private static fun openApiResponses(
     statusStr: String,
     okResponse: JSON.Object,
-  ): JSON.Object {
-    JSON.Object(
-      Map[
-        statusStr => okResponse,
-        "400" => static::openApiErrorResponse("Bad Request"),
-        "404" => static::openApiErrorResponse("Not Found"),
-        "405" => static::openApiErrorResponse("Method Not Allowed", true),
-        "500" => static::openApiErrorResponse("Internal Server Error"),
-      ],
-    )
+  ){
+    includeAuthErrors: Bool = false,
+    includeUnsupportedMediaType: Bool = false,
+  }: JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      statusStr => okResponse,
+      "400" => static::openApiErrorResponse("Bad Request"),
+      "404" => static::openApiErrorResponse("Not Found"),
+      "405" => static::openApiErrorResponse("Method Not Allowed", true),
+      "500" => static::openApiErrorResponse("Internal Server Error"),
+    ];
+    if (includeAuthErrors) {
+      fields.set("401", static::openApiErrorResponse("Unauthorized"));
+      fields.set("403", static::openApiErrorResponse("Forbidden"))
+    };
+    if (includeUnsupportedMediaType) {
+      fields.set("415", static::openApiErrorResponse("Unsupported Media Type"))
+    };
+    JSON.Object(fields.chill())
   }
 
   private static fun openApiQueryOrPathParameters(
@@ -2540,11 +2549,23 @@ class ReactiveService<Handles: frozen>(
           "operationId" => JSON.String("health"),
           "summary" => JSON.String("Service health check"),
           "responses" => JSON.Object(
-            Map["200" => JSON.Object(Map["description" => JSON.String("OK")])],
+            Map[
+              "200" => JSON.Object(Map["description" => JSON.String("OK")]),
+              "405" => static::openApiErrorResponse("Method Not Allowed", true),
+            ],
           ),
         ],
       ),
     );
+    jobResponses = mutable Map<String, JSON.Value>[
+      "200" => JSON.Object(Map["description" => JSON.String("OK")]),
+      "404" => static::openApiErrorResponse("Job not found"),
+      "405" => static::openApiErrorResponse("Method Not Allowed", true),
+    ];
+    if (this.authProvider.isSome()) {
+      jobResponses.set("401", static::openApiErrorResponse("Unauthorized"));
+      jobResponses.set("403", static::openApiErrorResponse("Forbidden"))
+    };
     jobOpFields = mutable Map<String, JSON.Value>[
       "operationId" => JSON.String("getJob"),
       "summary" => JSON.String("Inspect asynchronous job status"),
@@ -2560,14 +2581,7 @@ class ReactiveService<Handles: frozen>(
           ),
         ],
       ),
-      "responses" => JSON.Object(
-        Map[
-          "200" => JSON.Object(Map["description" => JSON.String("OK")]),
-          "404" => JSON.Object(
-            Map["description" => JSON.String("Job not found")],
-          ),
-        ],
-      ),
+      "responses" => JSON.Object(jobResponses.chill()),
     ];
     if (this.authProvider.isSome()) {
       jobOpFields.set(
@@ -2704,7 +2718,9 @@ class ReactiveService<Handles: frozen>(
           "operationId" => JSON.String(op.name),
           "summary" => JSON.String(op.description),
           "parameters" => JSON.Array(parameters),
-          "responses" => static::openApiResponses(statusStr, respObj),
+          "responses" => static::openApiResponses(statusStr, respObj){
+            includeAuthErrors => needsSec,
+          },
         ];
         if (needsSec) {
           opFields.set(
@@ -2776,7 +2792,10 @@ class ReactiveService<Handles: frozen>(
         opFields = mutable Map<String, JSON.Value>[
           "operationId" => JSON.String(op.name),
           "summary" => JSON.String(op.description),
-          "responses" => static::openApiResponses(statusStr, mutRespObj),
+          "responses" => static::openApiResponses(statusStr, mutRespObj){
+            includeAuthErrors => needsSec,
+            includeUnsupportedMediaType => !props.isEmpty(),
+          },
         ];
         if (!pathParams.isEmpty()) {
           opFields.set("parameters", JSON.Array(pathParams.chill()))
