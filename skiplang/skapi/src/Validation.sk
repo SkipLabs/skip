@@ -188,6 +188,26 @@ base class Schema {
     SRefined{inner => this, check, code, description}
   }
 
+  fun validateDefinition(): void {
+    this match {
+    | SString{pattern} -> pattern.each(pat -> _ = parseSimpleRegex(pat))
+    | SInt{multipleOf} ->
+      multipleOf.each(m ->
+        invariant(m > 0, `Schema SInt.multipleOf must be positive, got ${m}`)
+      )
+    | SArray{items} -> items.validateDefinition()
+    | SObject{fields} -> for (f in fields) f.schema.validateDefinition()
+    | SOptional(inner)
+    | SNullable(inner) ->
+      inner.validateDefinition()
+    | SRefined{inner} -> inner.validateDefinition()
+    | SFloat _
+    | SBool _
+    | SAny _ ->
+      void
+    }
+  }
+
   fun validate(value: JSON.Value, path: String = ""): Array<FieldError> {
     out = mutable Vector<FieldError>[];
     this.validateInto(value, path, out);
@@ -342,15 +362,8 @@ base class Schema {
           }
         });
         multipleOf.each(m -> {
-          if (m <= 0) {
-            out.push(
-              FieldError(
-                path,
-                "invalid_schema",
-                `multipleOf must be positive, got ${m}`,
-              ),
-            )
-          } else if (n % m != 0) {
+          invariant(m > 0, `Schema SInt.multipleOf must be positive, got ${m}`);
+          if (n % m != 0) {
             out.push(
               FieldError(
                 path,

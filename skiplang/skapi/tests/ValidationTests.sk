@@ -821,4 +821,125 @@ fun testRegexParserEscapesAnchorsAndQuantifiers(): void {
   }
 }
 
+@test
+fun testBuildTimeSchemaValidationAndRefinedExceptionSanitization(): void {
+  // 1. ServiceBuilder.build() rejects invalid regex & non-positive multipleOf.
+  badSchemas = Array[
+    Skapi.Schema::string{pattern => Some("[unterminated")},
+    Skapi.Schema::int{multipleOf => Some(0)},
+    Skapi.Schema::int{multipleOf => Some(-3)},
+    Skapi.Schema::array(Skapi.Schema::string{pattern => Some("a+?")}),
+  ];
+  for (bad in badSchemas) {
+    threwParam = false;
+    try {
+      _ = Skapi.ServiceBuilder::create(
+        "bad_p",
+        "1.0.0",
+        "Bad param schema",
+        g ~>
+          g.input(
+            SKStore.SID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/bad_p/"),
+          )
+        ,
+      )
+        .query(
+          "q",
+          "q",
+          Array[
+            Skapi.ParamSpec{
+              name => "x",
+              kind => Skapi.PString(),
+              schema => Some(bad),
+            },
+          ],
+          (_c, _h, _p) ~> Success(JSON.Null()),
+        ){}
+        .build()
+    } catch {
+    | _ -> !threwParam = true
+    };
+    T.expectTrue(threwParam, "build() must reject invalid param schema");
+
+    threwResp = false;
+    try {
+      _ = Skapi.ServiceBuilder::create(
+        "bad_r",
+        "1.0.0",
+        "Bad response schema",
+        g ~>
+          g.input(
+            SKStore.SID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/bad_r/"),
+          )
+        ,
+      )
+        .query("q", "q", Array[], (_c, _h, _p) ~> Success(JSON.Null())){
+          responseSchema => Some(bad),
+        }
+        .build()
+    } catch {
+    | _ -> !threwResp = true
+    };
+    T.expectTrue(threwResp, "build() must reject invalid response schema")
+  };
+
+  // 2. Throwing SRefined predicate on param or response returns 500 instead
+  //    of crashing HTTP/JSON-RPC/direct call dispatchers.
+  boomParamSchema = Skapi.Schema::string{}.refine(_v ~>
+    invariant_violation("refined_param_boom")
+  );
+  boomRespSchema = Skapi.Schema::object(Array[]).refine(_v ~>
+    invariant_violation("refined_resp_boom")
+  );
+  svc = Skapi.ServiceBuilder::create(
+    "boom_ref",
+    "1.0.0",
+    "Throwing refinement test",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/boom_ref/"),
+      )
+    ,
+  )
+    .query(
+      "bad_param",
+      "Throws in param refine",
+      Array[
+        Skapi.ParamSpec{
+          name => "x",
+          kind => Skapi.PString(),
+          schema => Some(boomParamSchema),
+        },
+      ],
+      (_c, _h, _p) ~> Success(JSON.Null()),
+    ){httpPath => Some("/bad_param")}
+    .query("bad_resp", "Throws in resp refine", Array[], (_c, _h, _p) ~>
+      Success(JSON.Object(Map[]))
+    ){httpPath => Some("/bad_resp"), responseSchema => Some(boomRespSchema)}
+    .build();
+
+  rt = svc.open{validateResponses => true};
+  // Direct call: param refinement exception -> 500 ServiceError.
+  pRes = rt.call("bad_param", Skapi.Params(Map["x" => JSON.String("hi")]));
+  T.expectTrue(pRes.isFailure());
+  T.expectEq(pRes.fromFailure().status, 500);
+
+  // HTTP dispatch: param & response refinement exceptions -> 500 HTTP response.
+  httpParam = rt.dispatchHttp("GET", "/bad_param", Map["x" => "hi"]);
+  T.expectEq(httpParam.status, 500);
+  httpResp = rt.dispatchHttp("GET", "/bad_resp");
+  T.expectEq(httpResp.status, 500);
+
+  // JSON-RPC dispatch: param refinement exception -> -32603 Internal error.
+  rpcReq = `{"jsonrpc":"2.0","id":1,"method":"bad_param","params":{"x":"hi"}}`;
+  rpcResp = JSON.decode(rt.dispatchJsonRpc(rpcReq)).expectObject();
+  T.expectEq(rpcResp.getObject("error").getInt("code"), -32603)
+}
+
 module end;
