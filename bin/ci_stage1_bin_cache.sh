@@ -62,15 +62,15 @@ cmd_has_skc() {
   [ -x skiplang/compiler/stage1/bin/skc ] || return 1
   [ -f skiplang/compiler/stage1/lib/libstd.sklib ] || return 1
   [ -f skiplang/prelude/build/libbacktrace.a ] || return 1
+  # Declarative `--plan` skargo compiles `--bin skc` directly without emitting
+  # `libskc-*.sklib`; only `libstd-*.sklib` (produced by `stage1/lib/libstd.sklib`)
+  # is required in `deps/` for `--sysroot`.
   local deps_dir="skiplang/compiler/stage1/target/host/release/deps"
-  local has_skc=0 has_std=0 f
-  for f in "$deps_dir"/libskc-*.sklib; do
-    [ -f "$f" ] && has_skc=1 && break
-  done
+  local has_std=0 f
   for f in "$deps_dir"/libstd-*.sklib; do
     [ -f "$f" ] && has_std=1 && break
   done
-  [ "$has_skc" -eq 1 ] && [ "$has_std" -eq 1 ]
+  [ "$has_std" -eq 1 ]
 }
 
 cmd_has_aux() {
@@ -143,24 +143,26 @@ cmd_selftest() {
   chmod +x "$src/skiplang/compiler/stage1/bin/skc"
   printf 'std\n' > "$src/skiplang/compiler/stage1/lib/libstd.sklib"
   printf 'bt\n' > "$src/skiplang/prelude/build/libbacktrace.a"
-  printf 'std-dep\n' > "$src/skiplang/compiler/stage1/target/host/release/deps/libstd-111.sklib"
   if (cd "$src" && "$self" has-skc); then
-    echo "FAIL missing libskc should fail has-skc" >&2
+    echo "FAIL missing libstd dep should fail has-skc" >&2
     return 1
   fi
-  printf 'skc-dep\n' > "$src/skiplang/compiler/stage1/target/host/release/deps/libskc-222.sklib"
+  printf 'std-dep\n' > "$src/skiplang/compiler/stage1/target/host/release/deps/libstd-111.sklib"
   printf 'junk\n' > "$src/skiplang/compiler/stage1/target/host/release/deps/skc-222"
-  (cd "$src" && "$self" has-skc) || { echo "FAIL complete tree failed has-skc" >&2; return 1; }
-  echo "ok   has-skc validates all required stage1 skc outputs"
+  (cd "$src" && "$self" has-skc) || { echo "FAIL declarative tree without libskc failed has-skc" >&2; return 1; }
+  echo "ok   has-skc accepts declarative stage1 skc outputs without libskc"
 
   # 2. stage-skc copies only required files (no raw binary/objs from deps/).
   (cd "$src" && "$self" stage-skc "$staged")
   [ -x "$staged/skiplang/compiler/stage1/bin/skc" ] || { echo "FAIL missing staged skc" >&2; return 1; }
   [ -f "$staged/skiplang/compiler/stage1/lib/libstd.sklib" ] || { echo "FAIL missing staged libstd" >&2; return 1; }
-  [ -f "$staged/skiplang/compiler/stage1/target/host/release/deps/libskc-222.sklib" ] || { echo "FAIL missing staged libskc" >&2; return 1; }
   [ -f "$staged/skiplang/compiler/stage1/target/host/release/deps/libstd-111.sklib" ] || { echo "FAIL missing staged libstd dep" >&2; return 1; }
   [ -f "$staged/skiplang/prelude/build/libbacktrace.a" ] || { echo "FAIL missing staged libbacktrace.a" >&2; return 1; }
   [ ! -e "$staged/skiplang/compiler/stage1/target/host/release/deps/skc-222" ] || { echo "FAIL non-sklib leaked into stage-skc" >&2; return 1; }
+  # Legacy bootstrap trees with additional .sklib archives still stage them.
+  printf 'skc-dep\n' > "$src/skiplang/compiler/stage1/target/host/release/deps/libskc-222.sklib"
+  (cd "$src" && "$self" stage-skc "$staged")
+  [ -f "$staged/skiplang/compiler/stage1/target/host/release/deps/libskc-222.sklib" ] || { echo "FAIL missing staged legacy libskc" >&2; return 1; }
   echo "ok   stage-skc stages exact stage1 workspace files"
 
   # 3. apply-skc merges staged tree cleanly into target checkout.
