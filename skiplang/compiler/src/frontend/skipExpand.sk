@@ -1558,6 +1558,18 @@ fun merge_class(cd: A.Class_def, ext_cd: A.Class_def): A.Class_def {
   consts = UMap::union(cd.consts, ext_cd.consts);
   types = UMap::union(cd.types, ext_cd.types);
   methods = UMap::union(cd.methods, ext_cd.methods);
+  for (ann in ext_cd.annotations) {
+    repeatable = compilerAnnotationSpec(ann.name) match {
+    | Some(spec) -> spec.repeatable
+    | None() -> true
+    };
+    if (!repeatable && cd.annotations.contains(ann.name)) {
+      SkipError.error(
+        ext_cd.name.i0,
+        `Annotation ${ann.name} is specified more than once`,
+      )
+    }
+  };
   annotations = cd.annotations.union(ext_cd.annotations);
   fields = cd.fields.concat(ext_cd.fields);
   cd with {
