@@ -942,4 +942,64 @@ fun testBuildTimeSchemaValidationAndRefinedExceptionSanitization(): void {
   T.expectEq(rpcResp.getObject("error").getInt("code"), -32603)
 }
 
+@test
+fun testFromSampleVariantSIntNegZeroUniqueItemsAndFormatHardening(): void {
+  // 1. Schema::fromSample for Result (uses writeVariant) accepts JSON.serialize output.
+  resSer = Result::meta(Int::meta, String::meta);
+  sampleOk: Result<Int, String> = Success(42);
+  sampleErr: Result<Int, String> = Failure("oops");
+  resSchema = Skapi.Schema::fromSample(sampleOk, resSer);
+  okJson = JSON.decode(JSON.serialize(sampleOk, resSer).fromSuccess());
+  errJson = JSON.decode(JSON.serialize(sampleErr, resSer).fromSuccess());
+  T.expectTrue(resSchema.validate(okJson).isEmpty());
+  T.expectTrue(resSchema.validate(errJson).isEmpty());
+  T.expectFalse(resSchema.validate(JSON.IntNumber(42)).isEmpty());
+
+  // 2. SInt accepts JSON -0 (parsed as FloatNumber(-0.0)), rejects non-integers.
+  intSchema = Skapi.Schema::int{min => Some(0), max => Some(10)};
+  T.expectTrue(intSchema.validate(JSON.decode("-0")).isEmpty());
+  T.expectFalse(intSchema.validate(JSON.FloatNumber(1.5)).isEmpty());
+  T.expectFalse(intSchema.validate(JSON.FloatNumber(1.0)).isEmpty());
+
+  // 3. SArray uniqueItems detects object key-order & numeric duplicates.
+  uniqSchema = Skapi.Schema::array(Skapi.Schema::any{}){uniqueItems => true};
+  keyOrderDup = JSON.decode(`[{"a":1,"b":2},{"b":2,"a":1}]`);
+  T.expectEq(uniqSchema.validate(keyOrderDup).size(), 1);
+  numDup1 = JSON.decode(`[1, 1.0]`);
+  T.expectEq(uniqSchema.validate(numDup1).size(), 1);
+  numDup0 = JSON.decode(`[0, -0]`);
+  T.expectEq(uniqSchema.validate(numDup0).size(), 1);
+  uniqOk = JSON.decode(`[{"a":1,"b":2},{"a":1,"b":3},1,2]`);
+  T.expectTrue(uniqSchema.validate(uniqOk).isEmpty());
+
+  // 4. email and uri reject control characters and RFC-disallowed chars.
+  emailSchema = Skapi.Schema::string{format => Some("email")};
+  T.expectTrue(
+    emailSchema.validate(JSON.String("user+tag@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a\0b@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a<script>@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a\"b@example.com")).isEmpty(),
+  );
+
+  uriSchema = Skapi.Schema::string{format => Some("uri")};
+  T.expectTrue(
+    uriSchema.validate(JSON.String("https://example.com/a?b=1#c")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/\0bad")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/<tag>")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/a\"b")).isEmpty(),
+  )
+}
+
 module end;

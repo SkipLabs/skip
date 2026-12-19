@@ -319,8 +319,15 @@ base class Schema {
       }
 
     | SInt{min, max, exclusiveMin, exclusiveMax, multipleOf, enumValues} ->
-      value match {
-      | JSON.IntNumber(n) ->
+      intOpt: ?Int = value match {
+      | JSON.IntNumber(n) -> Some(n)
+      | JSON.FloatNumber(f) if (f.isEqual(-0.0)) ->
+        // `std`'s `JSON.decode` parses JSON `-0` as `JSON.FloatNumber(-0.0)`.
+        Some(0)
+      | _ -> None()
+      };
+      intOpt match {
+      | Some(n) ->
         min.each(m -> {
           if (n < m) {
             out.push(
@@ -480,7 +487,7 @@ base class Schema {
             itemPath = if (path.isEmpty()) `[${i}]` else `${path}[${i}]`;
             items.validateInto(elems[i], itemPath, out);
             if (uniqueItems) {
-              encoded = elems[i].encode();
+              encoded = canonicalJsonKey(elems[i]);
               if (seen.contains(encoded)) {
                 out.push(
                   FieldError(
@@ -966,6 +973,76 @@ private fun isValidIpv6(s: String): Bool {
   }
 }
 
+private fun canonicalJsonKey(v: JSON.Value, depth: Int = 0): String {
+  if (depth >= 64) return v.encode();
+  v match {
+  | JSON.FloatNumber(f) ->
+    if (f == 0.0) {
+      "0"
+    } else if (
+      !f.isNaN() &&
+      f != Float::inf &&
+      f != -Float::inf &&
+      f >= -9007199254740992.0 &&
+      f <= 9007199254740992.0 &&
+      f.toInt().toFloat() == f
+    ) {
+      f.toInt().toString()
+    } else {
+      v.encode()
+    }
+  | JSON.Array(elems) ->
+    parts = elems.map(e -> canonicalJsonKey(e, depth + 1));
+    `[${parts.join(",")}]`
+  | JSON.Object(obj) ->
+    keys = obj.keys().collect(Array).sorted();
+    parts = keys.map(k ->
+      `${JSON.String(k).encode()}:${canonicalJsonKey(obj[k], depth + 1)}`
+    );
+    `{${parts.join(",")}}`
+  | _ -> v.encode()
+  }
+}
+
+private fun isEmailLocalChar(c: Char): Bool {
+  isAsciiAlnum(c) ||
+    c == '.' ||
+    c == '!' ||
+    c == '#' ||
+    c == '$' ||
+    c == '%' ||
+    c == '&' ||
+    c == '\'' ||
+    c == '*' ||
+    c == '+' ||
+    c == '-' ||
+    c == '/' ||
+    c == '=' ||
+    c == '?' ||
+    c == '^' ||
+    c == '_' ||
+    c == '`' ||
+    c == '{' ||
+    c == '|' ||
+    c == '}' ||
+    c == '~'
+}
+
+private fun isDisallowedUriChar(c: Char): Bool {
+  code = c.code();
+  code <= 32 ||
+    code == 127 ||
+    c == '<' ||
+    c == '>' ||
+    c == '"' ||
+    c == '{' ||
+    c == '}' ||
+    c == '|' ||
+    c == '\\' ||
+    c == '^' ||
+    c == '`'
+}
+
 private fun matchesFormat(fmt: String, s: String): Bool {
   fmt match {
   | "email" ->
@@ -982,7 +1059,7 @@ private fun matchesFormat(fmt: String, s: String): Bool {
     ) {
       return false
     };
-    if (s.chars().any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+    if (!local.chars().all(isEmailLocalChar)) {
       return false
     };
     domParts = domain.split(".");
@@ -1012,11 +1089,7 @@ private fun matchesFormat(fmt: String, s: String): Bool {
       cs.all(c -> isAsciiAlnum(c) || c == '-' || c == '_')
   | "uri" ->
     cs = s.chars();
-    if (
-      cs.isEmpty() ||
-      !isAsciiAlpha(cs[0]) ||
-      cs.any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')
-    ) {
+    if (cs.isEmpty() || !isAsciiAlpha(cs[0]) || cs.any(isDisallowedUriChar)) {
       return false
     };
     colonIdx = -1;
@@ -1493,7 +1566,7 @@ private mutable class SchemaProbeWriter(
   }
 
   mutable fun writeType(_name: String): void {
-    this.!out = Schema::any{}
+    this.!out = Schema::string{}
   }
 
   mutable fun writeSequence<T, S: Serialization.Serializer<T>>(
@@ -1544,12 +1617,12 @@ private mutable class SchemaProbeWriter(
 
   mutable fun writeVariant<T, S: Serialization.Serializer<T>>(
     _name: String,
-    value: T,
-    serializer: S,
+    _value: T,
+    _serializer: S,
   ): void {
-    sub = mutable SchemaProbeWriter();
-    serializer.serialize(value, sub);
-    this.!out = sub.result()
+    // `JSON.serialize` emits variants as externally-tagged single-key objects
+    // `{"VariantName": ...}`; allow any variant tag on the resulting object.
+    this.!out = Schema::object(Array[]){additionalProperties => true}
   }
 }
 
