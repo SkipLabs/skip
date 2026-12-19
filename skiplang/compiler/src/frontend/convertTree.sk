@@ -1125,6 +1125,17 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     )
   }
 
+  fun parseFloatLiteral(token: Token.Token): Float {
+    token.value.toFloatOption() match {
+    | Some(v) -> v
+    | None() ->
+      SkipError.error(
+        this.convertRange(token.range),
+        `Invalid float literal '${token.value}'`,
+      )
+    }
+  }
+
   fun convertLiteral(token: Token.Token): SkipAst.LiteralValue {
     token.kind match {
     | TokenKind.TRUE() -> SkipAst.BoolLiteral(true)
@@ -1134,7 +1145,8 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     | TokenKind.CHAR_LITERAL() ->
       SkipAst.CharLiteral(token.charLiteralValue().code())
     | TokenKind.INTEGER_LITERAL() -> SkipAst.IntLiteral(token.intLiteralValue())
-    | TokenKind.FLOAT_LITERAL() -> SkipAst.FloatLiteral(token.value.toFloat())
+    | TokenKind.FLOAT_LITERAL() ->
+      SkipAst.FloatLiteral(this.parseFloatLiteral(token))
     | TokenKind.TEMPLATE_LITERAL_STRING() ->
       SkipAst.StringLiteral(token.templateStringLiteralValue())
     | _ -> invariant_violation("Unexpected literal: " + token)
@@ -2345,11 +2357,15 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   fun convertAnnotationArg(tree: ParseTree): ?AnnotationArg {
     tree match {
     | ParseTree.UnaryExpressionTree{
+      operator,
       operand,
-    } if (operand is ParseTree.TokenTree _) ->
+    } if (
+      operator.matchTreeKind(TokenKind.MINUS()) &&
+      operand is ParseTree.TokenTree _
+    ) ->
       token = operand.getToken();
       if (operand.matchTreeKind(TokenKind.FLOAT_LITERAL())) {
-        v = -token.value.toFloat();
+        v = -this.parseFloatLiteral(token);
         Some(FloatArg(if (v == 0.0) 0.0 else v))
       } else if (operand.matchTreeKind(TokenKind.INTEGER_LITERAL())) {
         Some(

@@ -1795,8 +1795,11 @@ mutable class SkipParser{
   //    child-class-list  |  child-class
   mutable fun parseChildClasses(modifiers: ParseTree): ParseTree {
     // Only 'extension' modifier is allowed on 'children'
-    for (modifier in tokenModifiers(modifiers)) {
-      if (modifier.getTokenString() != PredefinedName.extension) {
+    for (modifier in modifiers.getList()) {
+      if (
+        !modifier.isToken() ||
+        modifier.getTokenString() != PredefinedName.extension
+      ) {
         this.addErrorAtTree(
           modifier,
           errorNoModifiersOnChildren,
