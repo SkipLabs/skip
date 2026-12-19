@@ -3450,4 +3450,782 @@ fun testWave8AbiCallJsonRichResponses(): void {
   }
 }
 
+@test
+fun testSkapiOwnerlessJobVisibilityRequiresAdmin(): void {
+  b = Skapi.ServiceBuilder::create(
+    "ownerless-jobs",
+    "1.0.0",
+    "ownerless jobs",
+    _ ~> 0,
+  );
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer admin-token") ->
+        Success(Skapi.Principal("alice", Array["admin"]))
+      | Some("Bearer user-token") ->
+        Success(Skapi.Principal("bob", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .asyncMutation(
+      "runJob",
+      "Run async job without requiring auth",
+      Array[],
+      (_, _, _, jobId) ~> Success(Skapi.OpResponse::accepted(jobId)),
+    );
+  rt = b.build().open{};
+  try {
+    // The op does not require auth, so calling it without a token creates a
+    // job with owner = None().
+    anon = rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}");
+    T.expectEq(anon.status, 202);
+    jobId = JSON.decode(anon.body).expectObject()["jobId"].expectString();
+    loc = `/jobs/${jobId}`;
+
+    // Unauthenticated reads are still rejected.
+    T.expectEq(rt.dispatchHttp("GET", loc).status, 401);
+
+    // Any authenticated non-admin user must not read ownerless jobs.
+    userResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(userResp.status, 403);
+
+    // Administrators can read ownerless jobs.
+    adminResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(adminResp.status, 200);
+    T.expectTrue(adminResp.body.contains(`"status": "pending"`));
+    T.expectFalse(adminResp.body.contains(`"owner"`))
+  } finally {
+    rt.close()
+  }
+}
+
+private fun percentEncodeFirstChar(s: String): String {
+  chars = s.chars();
+  c0 = chars[0].code();
+  hex = "0123456789ABCDEF".chars();
+  encoded0 = `%${hex[c0.ushr(4)]}${hex[c0.and(15)]}`;
+  rest = String::fromChars(chars.toArray().slice(1, chars.size()));
+  encoded0 + rest
+}
+
+@test
+fun testSkapiBuiltinRoutesMatchPercentDecodedSegments(): void {
+  b = Skapi.ServiceBuilder::create(
+    "pct-routes",
+    "1.0.0",
+    "percent-decoded builtin routes",
+    _ ~> 0,
+  );
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    // Percent-encoded literals resolve to the built-in routes, consistent
+    // with user-defined route matching.
+    T.expectEq(rt.dispatchHttp("GET", "/%68ealth").status, 200);
+    T.expectEq(rt.dispatchHttp("GET", "/%6Fpenapi.json").status, 200);
+
+    acc = rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}");
+    T.expectEq(acc.status, 202);
+    jobId = JSON.decode(acc.body).expectObject()["jobId"].expectString();
+
+    // Encoded `jobs` literal resolves to the jobs route.
+    T.expectEq(rt.dispatchHttp("GET", `/%6Aobs/${jobId}`).status, 200);
+    // Percent-encoded characters inside the id segment decode as before.
+    T.expectEq(
+      rt.dispatchHttp("GET", `/jobs/${percentEncodeFirstChar(jobId)}`).status,
+      200,
+    );
+
+    // Non-matching shapes still fall through to 404.
+    T.expectEq(rt.dispatchHttp("GET", "/health/").status, 404);
+    T.expectEq(rt.dispatchHttp("GET", "/jobs").status, 404);
+    T.expectEq(rt.dispatchHttp("GET", "/jobs/a/b").status, 404);
+
+    // Malformed percent-encoding is still rejected with 400.
+    T.expectEq(rt.dispatchHttp("GET", "/%ZZ").status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiMutationBodyMergesQueryParams(): void {
+  buildSvc = (strict: Bool) -> {
+    b = Skapi.ServiceBuilder::create("qmerge", "1.0.0", "q merge", _ ~> 0);
+    if (strict) {
+      _ = b.strictParams(true)
+    };
+    _ = b
+      .mutation(
+        "m",
+        "echo mutation",
+        Array[
+          Skapi.ParamSpec{name => "x", kind => Skapi.PInt(), required => true},
+          Skapi.ParamSpec{name => "y", kind => Skapi.PString()},
+        ],
+        (_, _, p) ~>
+          Success(
+            JSON.Object(
+              Map[
+                "x" => JSON.IntNumber(p.getInt("x")),
+                "y" => JSON.String(p.getString("y")),
+              ],
+            ),
+          )
+        ,
+      )
+      .mutation(
+        "mp",
+        "echo path mutation",
+        Array[
+          Skapi.ParamSpec{
+            name => "key",
+            kind => Skapi.PString(),
+            required => true,
+          },
+          Skapi.ParamSpec{name => "note", kind => Skapi.PString()},
+        ],
+        (_, _, p) ~>
+          Success(
+            JSON.Object(
+              Map[
+                "key" => JSON.String(p.getString("key")),
+                "note" => JSON.String(p.getString("note")),
+              ],
+            ),
+          )
+        ,
+      ){httpPath => Some("/items/{key}")};
+    b.build()
+  };
+
+  // Non-strict: query params merge under the JSON body, body wins over
+  // query, and path params win over both.
+  rt = buildSvc(false).open{};
+  try {
+    merged = rt.dispatchHttp("POST", "/mutation/m?x=5", Map[], `{"y":"hi"}`);
+    T.expectEq(merged.status, 200);
+    T.expectEq(merged.body, `{"x": 5, "y": "hi"}`);
+
+    bodyWins = rt.dispatchHttp("POST", "/mutation/m?x=5", Map[], `{"x":7}`);
+    T.expectEq(bodyWins.status, 200);
+    T.expectEq(bodyWins.body, `{"x": 7, "y": ""}`);
+
+    pathWins = rt.dispatchHttp(
+      "POST",
+      "/items/a?key=b&note=q",
+      Map[],
+      `{"note":"body"}`,
+    );
+    T.expectEq(pathWins.status, 200);
+    T.expectEq(pathWins.body, `{"key": "a", "note": "body"}`)
+  } finally {
+    rt.close()
+  };
+
+  // Strict: ambiguous duplicates across body, query, and path are rejected,
+  // and unknown query params are rejected even with a JSON body.
+  strictRt = buildSvc(true).open{};
+  try {
+    okMerge = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"y":"hi"}`,
+    );
+    T.expectEq(okMerge.status, 200);
+    T.expectEq(okMerge.body, `{"x": 5, "y": "hi"}`);
+
+    bodyQueryConflict = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"x":7}`,
+    );
+    T.expectEq(bodyQueryConflict.status, 400);
+    T.expectTrue(
+      bodyQueryConflict.body.contains("more than one request location"),
+      bodyQueryConflict.body,
+    );
+
+    queryPathConflict = strictRt.dispatchHttp(
+      "POST",
+      "/items/a?key=b",
+      Map[],
+      `{}`,
+    );
+    T.expectEq(queryPathConflict.status, 400);
+
+    unknownQuery = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5",
+      Map[],
+      `{"y":"hi","bogus":1}`,
+    );
+    T.expectEq(unknownQuery.status, 400);
+
+    unknownQueryOnly = strictRt.dispatchHttp(
+      "POST",
+      "/mutation/m?x=5&bogus=1",
+      Map[],
+      `{"y":"hi"}`,
+    );
+    T.expectEq(unknownQueryOnly.status, 400);
+    T.expectTrue(
+      unknownQueryOnly.body.contains("Unknown parameter 'bogus'"),
+      unknownQueryOnly.body,
+    )
+  } finally {
+    strictRt.close()
+  }
+}
+
+@test
+fun testSkapiRequestLimitsHeaderBounds(): void {
+  // Negative header limits are rejected at build time.
+  badCountFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badhdr", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxHeaderCount => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badCountFailed = true
+  };
+  T.expectTrue(badCountFailed);
+
+  badValueFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badhdrv", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxHeaderValueBytes => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badValueFailed = true
+  };
+  T.expectTrue(badValueFailed);
+
+  // defaultHttp() preset caps header count and header value size.
+  defLim = Skapi.RequestLimits::defaultHttp();
+  T.expectEq(defLim.maxHeaderCount.default(-1), 100);
+  T.expectEq(defLim.maxHeaderValueBytes.default(-1), 8192);
+
+  b = Skapi.ServiceBuilder::create("hdrlimit", "1.0.0", "hdr limit", _ ~>
+    void
+  ).limits(
+    Skapi.RequestLimits{
+      maxHeaderCount => Some(2),
+      maxHeaderValueBytes => Some(8),
+    },
+  );
+  _ = b
+    .query("q", "query", Array[], (_, _, _) ~> Success(JSON.Bool(true)))
+    .stream("s", "stream", Array[], (_, _, _) ~> Success(Array[]));
+  rt = b.build().open{};
+  try {
+    // Within limits succeeds.
+    okResp = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "12345678"],
+    );
+    T.expectEq(okResp.status, 200);
+
+    // Too many headers -> 431 Request Header Fields Too Large.
+    tooMany = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "1", "X-B" => "2", "X-C" => "3"],
+    );
+    T.expectEq(tooMany.status, 431);
+
+    // Header value exceeding maxHeaderValueBytes -> 431.
+    tooBig = rt.dispatchHttp(
+      "GET",
+      "/query/q",
+      Map[],
+      "",
+      "application/json",
+      Map["X-A" => "123456789"],
+    );
+    T.expectEq(tooBig.status, 431);
+
+    // The streaming dispatcher enforces the same header bounds.
+    streamTooMany = rt.dispatchHttpStream("GET", "/stream/s", _ ->
+      Skapi.StreamContinue()
+    ){headers => Map["X-A" => "1", "X-B" => "2", "X-C" => "3"]};
+    streamTooMany match {
+    | Failure(resp) -> T.expectEq(resp.status, 431)
+    | Success(_) -> T.fail("Expected 431 on dispatchHttpStream header overflow")
+    }
+  } finally {
+    rt.close()
+  };
+
+  // Services with unlimited (default) limits do not cap headers.
+  openRt = Skapi.ServiceBuilder::create("hdropen", "1.0.0", "open", _ ~> void)
+    .build()
+    .open{};
+  try {
+    manyHeaders = mutable Map<String, String>[];
+    for (i in Range(0, 200)) {
+      manyHeaders.set(`X-H${i}`, "v")
+    };
+    resp = openRt.dispatchHttp(
+      "GET",
+      "/health",
+      Map[],
+      "",
+      "application/json",
+      manyHeaders.chill(),
+    );
+    T.expectEq(resp.status, 200)
+  } finally {
+    openRt.close()
+  }
+}
+
+@test
+fun testSkapiAbiDispatchHttpExForwardsHeaders(): void {
+  svcAlias = `abi_hdrs_${Time.time_ns()}`;
+  b = Skapi.ServiceBuilder::create("abi-hdrs", "1.0.0", "abi hdrs", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer tok") -> Success(Skapi.Principal("bob", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .query("whoami", "Echo the authenticated principal", Array[], (_, _, p) ~>
+      Success(
+        JSON.Object(
+          Map[
+            "who" => JSON.String(
+              p.principal.map(pr -> pr.subject).default("anon"),
+            ),
+          ],
+        ),
+      )
+    ){requireAuth => true};
+  Skapi.registerEmbeddedService(b.build(), Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    try {
+      // Without headers the auth-protected query is rejected with 401.
+      noHdr = JSON.decode(
+        Skapi.abiDispatchHttpEx(hid, "GET", "/query/whoami", "", "", ""),
+      ).expectObject();
+      T.expectTrue(noHdr["ok"].expectBool());
+      T.expectEq(noHdr["result"].expectObject()["status"].expectInt(), 401);
+
+      // With an Authorization header the same call succeeds.
+      withHdr = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          `{"Authorization": "Bearer tok"}`,
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectTrue(withHdr["ok"].expectBool());
+      result = withHdr["result"].expectObject();
+      T.expectEq(result["status"].expectInt(), 200);
+      T.expectEq(
+        JSON.decode(result["body"].expectString())
+          .expectObject()
+          ["who"].expectString(),
+        "bob",
+      );
+
+      // Invalid headers JSON is rejected with a 400 error envelope.
+      badHeaders = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          "not json",
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectFalse(badHeaders["ok"].expectBool());
+      T.expectEq(badHeaders["error"].expectObject()["status"].expectInt(), 400);
+
+      // Non-string header values are rejected with a 400 error envelope.
+      badValue = JSON.decode(
+        Skapi.abiDispatchHttpEx(
+          hid,
+          "GET",
+          "/query/whoami",
+          `{"X-A": 1}`,
+          "",
+          "",
+        ),
+      ).expectObject();
+      T.expectFalse(badValue["ok"].expectBool());
+      T.expectEq(badValue["error"].expectObject()["status"].expectInt(), 400)
+    } finally {
+      _ = Skapi.abiClose(hid)
+    }
+  } finally {
+    _ = Skapi.abiUnregisterService(svcAlias)
+  }
+}
+
+@test
+fun testSkapiOpenApiAuthAndMediaTypeErrorResponses(): void {
+  b = Skapi.ServiceBuilder::create("oaerrors", "1.0.0", "oa errors", _ ~> 0);
+  _ = b
+    .withAuth(_ ~> Failure(Skapi.ServiceError::unauthorized("no")))
+    .query("open", "open query", Array[], (_, _, _) ~> Success(JSON.Null()))
+    .query("secured", "secured query", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){requireAuth => true}
+    .mutation(
+      "mut",
+      "json mutation",
+      Array[Skapi.ParamSpec{name => "x", kind => Skapi.PInt()}],
+      (_, _, _) ~> Success(JSON.Null()),
+    );
+  doc = JSON.decode(b.build().openApiJson()).expectObject();
+  paths = doc["paths"].expectObject();
+  errRef = "#/components/schemas/ServiceError";
+  refOf = (responses: JSON.Object, code: String) ->
+    responses[code]
+      .expectObject()
+      ["content"].expectObject()
+      ["application/json"].expectObject()
+      ["schema"].expectObject()
+      ["$ref"].expectString();
+
+  // Built-in /health documents 405 with the ServiceError schema.
+  healthResponses = paths["/health"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(healthResponses, "405"), errRef);
+
+  // Built-in /jobs/{id} documents 401/403/404/405 with the ServiceError
+  // schema when an authProvider is configured.
+  jobResponses = paths["/jobs/{id}"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  for (code in Array["401", "403", "404", "405"]) {
+    T.expectEq(refOf(jobResponses, code), errRef, code)
+  };
+
+  // Unprotected operations omit 401/403.
+  openResponses = paths["/query/open"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectFalse(openResponses.value.containsKey("401"));
+  T.expectFalse(openResponses.value.containsKey("403"));
+
+  // Auth-protected operations document 401/403.
+  secResponses = paths["/query/secured"]
+    .expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(secResponses, "401"), errRef);
+  T.expectEq(refOf(secResponses, "403"), errRef);
+
+  // JSON-body mutations document 415.
+  mutResponses = paths["/mutation/mut"]
+    .expectObject()
+    ["post"].expectObject()
+    ["responses"].expectObject();
+  T.expectEq(refOf(mutResponses, "415"), errRef);
+
+  // Without an authProvider, /jobs/{id} omits 401/403 but keeps 404/405.
+  noAuthDoc = JSON.decode(buildDemoService().openApiJson()).expectObject();
+  noAuthJobResponses = noAuthDoc["paths"]
+    .expectObject()
+    ["/jobs/{id}"].expectObject()
+    ["get"].expectObject()
+    ["responses"].expectObject();
+  T.expectFalse(noAuthJobResponses.value.containsKey("401"));
+  T.expectFalse(noAuthJobResponses.value.containsKey("403"));
+  T.expectEq(refOf(noAuthJobResponses, "404"), errRef);
+  T.expectEq(refOf(noAuthJobResponses, "405"), errRef)
+}
+
+@test
+fun testSkapiStartJobTransition(): void {
+  b = Skapi.ServiceBuilder::create("startjob", "1.0.0", "start job", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    jobId = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+
+    // Pending -> running succeeds once.
+    T.expectTrue(rt.startJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "running");
+
+    // Re-starting a running job is a no-op.
+    T.expectFalse(rt.startJob(jobId));
+
+    // Unknown job ids return false.
+    T.expectFalse(rt.startJob("nonexistent"));
+
+    // Terminal jobs cannot be restarted.
+    T.expectTrue(
+      rt.completeJob(jobId, JSON.Object(Map["ok" => JSON.Bool(true)])),
+    );
+    T.expectFalse(rt.startJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "done")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiCancelJobTransition(): void {
+  b = Skapi.ServiceBuilder::create("canceljob", "1.0.0", "cancel job", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Pending -> cancelled, visible over HTTP.
+    jobId = newJob();
+    T.expectTrue(rt.cancelJob(jobId));
+    T.expectEq(rt.getJob(jobId).fromSome().status.statusName(), "cancelled");
+    httpResp = rt.dispatchHttp("GET", `/jobs/${jobId}`);
+    T.expectEq(httpResp.status, 200);
+    T.expectTrue(httpResp.body.contains(`"status": "cancelled"`));
+
+    // Terminal jobs are immutable across every transition helper.
+    T.expectFalse(rt.cancelJob(jobId));
+    T.expectFalse(rt.completeJob(jobId, JSON.Null()));
+    T.expectFalse(rt.failJob(jobId, Skapi.ServiceError::internal("x")));
+    T.expectFalse(rt.startJob(jobId));
+
+    // Running jobs can be cancelled.
+    jobId2 = newJob();
+    T.expectTrue(rt.startJob(jobId2));
+    T.expectTrue(rt.cancelJob(jobId2));
+    T.expectEq(rt.getJob(jobId2).fromSome().status.statusName(), "cancelled");
+
+    // Unknown job ids return false.
+    T.expectFalse(rt.cancelJob("nonexistent"))
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiListJobsPagination(): void {
+  b = Skapi.ServiceBuilder::create("listjobs", "1.0.0", "list jobs", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Empty store lists nothing.
+    T.expectEq(rt.listJobs(10).size(), 0);
+
+    ids = mutable Vector<String>[];
+    for (_ in Range(0, 5)) {
+      ids.push(newJob())
+    };
+
+    // All created jobs are listed in ascending job-id order (Ksuid ids sort
+    // by creation timestamp; jobs created within the same second order by
+    // their random payload, so only the sorted order is pinned here).
+    all = rt.listJobs(10);
+    T.expectEq(all.size(), 5);
+    for (i in Range(0, 4)) {
+      T.expectTrue(all[i].jobId < all[i + 1].jobId, `order ${i}`)
+    };
+    listed = mutable Vector<String>[];
+    for (r in all) listed.push(r.jobId);
+    T.expectEq(
+      listed.toArray().sorted().join(","),
+      ids.toArray().sorted().join(","),
+    );
+
+    // Pagination windows slice the same sorted order consistently.
+    page1 = rt.listJobs(2);
+    T.expectEq(page1.size(), 2);
+    T.expectEq(page1[0].jobId, all[0].jobId);
+    T.expectEq(page1[1].jobId, all[1].jobId);
+    page2 = rt.listJobs(2, 2);
+    T.expectEq(page2.size(), 2);
+    T.expectEq(page2[0].jobId, all[2].jobId);
+    T.expectEq(page2[1].jobId, all[3].jobId);
+    T.expectEq(rt.listJobs(2, 4).size(), 1);
+    T.expectEq(rt.listJobs(2, 4)[0].jobId, all[4].jobId);
+    T.expectEq(rt.listJobs(2, 5).size(), 0);
+    T.expectEq(rt.listJobs(0).size(), 0);
+
+    // Negative arguments are rejected.
+    negFailed = false;
+    try {
+      _ = rt.listJobs(-1)
+    } catch {
+    | _ -> !negFailed = true
+    };
+    T.expectTrue(negFailed)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiPruneJobsRetention(): void {
+  b = Skapi.ServiceBuilder::create("prunejobs", "1.0.0", "prune jobs", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    newJob = () ->
+      JSON.decode(rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body)
+        .expectObject()
+        ["jobId"].expectString();
+
+    // Three terminal jobs and two live (pending/running) jobs.
+    j1 = newJob();
+    T.expectTrue(rt.completeJob(j1, JSON.Null()));
+    j2 = newJob();
+    T.expectTrue(rt.failJob(j2, Skapi.ServiceError::internal("x")));
+    j3 = newJob();
+    T.expectTrue(rt.cancelJob(j3));
+    j4 = newJob();
+    j5 = newJob();
+    T.expectTrue(rt.startJob(j5));
+
+    // Pruning to 2 evicts exactly the oldest terminal job in ascending id
+    // order and never touches pending or running jobs.
+    terminalIds = Array[j1, j2, j3].sorted();
+    T.expectEq(rt.pruneJobs(2), 1);
+    T.expectTrue(rt.getJob(terminalIds[0]).isNone());
+    T.expectTrue(rt.getJob(terminalIds[1]).isSome());
+    T.expectTrue(rt.getJob(terminalIds[2]).isSome());
+    T.expectTrue(rt.getJob(j4).isSome());
+    T.expectTrue(rt.getJob(j5).isSome());
+    T.expectEq(rt.listJobs(10).size(), 4);
+
+    // Pruning to 0 removes every remaining terminal job but keeps live ones.
+    T.expectEq(rt.pruneJobs(0), 2);
+    T.expectEq(rt.listJobs(10).size(), 2);
+    T.expectTrue(rt.getJob(j4).isSome());
+    T.expectTrue(rt.getJob(j5).isSome());
+
+    // Pruning an already-bounded store removes nothing.
+    T.expectEq(rt.pruneJobs(10), 0);
+
+    // Negative caps are rejected.
+    negFailed = false;
+    try {
+      _ = rt.pruneJobs(-1)
+    } catch {
+    | _ -> !negFailed = true
+    };
+    T.expectTrue(negFailed)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiJobIdCollisionGuard(): void {
+  // The guard retries while candidate ids collide and returns the first
+  // unused candidate.
+  calls = mutable Vector<Int>[];
+  rejected = mutable Vector<String>[];
+  res = Skapi.allocUniqueJobId(candidate -> {
+    calls.push(1);
+    if (calls.size() <= 3) {
+      rejected.push(candidate);
+      true
+    } else {
+      false
+    }
+  });
+  T.expectTrue(res.isSuccess());
+  T.expectEq(calls.size(), 4);
+  T.expectFalse(rejected.contains(res.fromSuccess()));
+
+  // Persistent collisions exhaust the retry budget with an error.
+  exhausted = Skapi.allocUniqueJobId(_ -> true);
+  T.expectTrue(exhausted.isFailure());
+  T.expectEq(exhausted.fromFailure().status, 500);
+
+  // Burst allocation produces distinct ids.
+  seen = mutable UnorderedSet<String>[];
+  for (_ in Range(0, 1000)) {
+    id = Skapi.allocUniqueJobId(_ -> false).fromSuccess();
+    T.expectTrue(seen.maybeInsert(id))
+  };
+
+  // Async mutations still allocate distinct job ids end to end.
+  b = Skapi.ServiceBuilder::create("jobids", "1.0.0", "job ids", _ ~> 0);
+  _ = b.asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+    Success(Skapi.OpResponse::accepted(jobId))
+  );
+  rt = b.build().open{};
+  try {
+    httpSeen = mutable UnorderedSet<String>[];
+    for (_ in Range(0, 50)) {
+      jobId = JSON.decode(
+        rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+      )
+        .expectObject()
+        ["jobId"].expectString();
+      T.expectTrue(httpSeen.maybeInsert(jobId))
+    };
+    T.expectEq(rt.listJobs(100).size(), 50)
+  } finally {
+    rt.close()
+  }
+}
+
 module end;

@@ -444,6 +444,86 @@ fun abiDispatchHttp(
   })
 }
 
+// Dispatch an HTTP request against an open handle with explicit request
+// headers and Content-Type, returning the same structured JSON envelope as
+// skapi_dispatch_http: `{status, contentType, headers, body}`. This closes
+// the gap for embedded C-ABI/Wasm callers that need auth headers or SSE
+// cursor propagation (e.g. Last-Event-ID), which skapi_dispatch_http
+// cannot express.
+// - `headersJson`: JSON object mapping header names to string values,
+//   e.g. `{"Authorization": "Bearer <token>"}`; `""` means no headers.
+// - `contentType`: request Content-Type; `""` defaults to
+//   `application/json`.
+@export("skapi_dispatch_http_ex")
+fun abiDispatchHttpEx(
+  handle: UInt32,
+  method: String,
+  path: String,
+  headersJson: String,
+  bodyJson: String,
+  contentType: String,
+): String {
+  abiCatch(() -> {
+    headers = if (headersJson.trim().isEmpty()) {
+      Map[]
+    } else {
+      decoded = try {
+        Success(JSON.decode(headersJson.trim()))
+      } catch {
+      | exn ->
+        Failure(
+          ServiceError::badRequest(`Invalid headers JSON: ${exn.getMessage()}`),
+        )
+      };
+      decoded match {
+      | Failure(err) -> return abiErrorJson(err)
+      | Success(JSON.Object(fields)) ->
+        out = mutable Map<String, String>[];
+        for (k => v in fields) {
+          v match {
+          | JSON.String(s) -> out.set(k, s)
+          | _ ->
+            return abiErrorJson(
+              ServiceError::badRequest(
+                `HTTP header '${k}' must be a JSON string`,
+              ),
+            )
+          }
+        };
+        out.chill()
+      | Success(_) ->
+        return abiErrorJson(
+          ServiceError::badRequest("headers must be a JSON object"),
+        )
+      }
+    };
+    reopenEmbeddedRuntime(handle) match {
+    | Failure(err) -> abiErrorJson(err)
+    | Success(rt) ->
+      resp = rt.dispatchHttp(
+        method,
+        path,
+        Map[],
+        bodyJson,
+        if (contentType.isEmpty()) "application/json" else contentType,
+        headers,
+      );
+      hdrs = mutable Map<String, JSON.Value>[];
+      for (k => v in resp.headers) hdrs.set(k, JSON.String(v));
+      abiOkJson(
+        JSON.Object(
+          Map[
+            "status" => JSON.IntNumber(resp.status),
+            "contentType" => JSON.String(resp.contentType),
+            "headers" => JSON.Object(hdrs.chill()),
+            "body" => JSON.String(resp.body),
+          ],
+        ),
+      )
+    }
+  })
+}
+
 // Dispatch a JSON-RPC 2.0 payload against an open handle. `headersJson` is a
 // JSON object of string header names to string values (pass `"{}"` for none).
 // Returns the raw JSON-RPC response string inside the standard

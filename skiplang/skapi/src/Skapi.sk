@@ -319,6 +319,10 @@ class ServiceError(
     ServiceError(415, "unsupported_media_type", message)
   }
 
+  static fun requestHeaderFieldsTooLarge(message: String): ServiceError {
+    ServiceError(431, "request_header_fields_too_large", message)
+  }
+
   static fun internal(message: String): ServiceError {
     ServiceError(500, "internal_error", message)
   }
@@ -583,12 +587,14 @@ base class JobStatus {
   | JobRunning()
   | JobDone(result: JSON.Value)
   | JobFailed(status: Int, code: String, message: String)
+  | JobCancelled()
 
   fun statusName(): String
   | JobPending() -> "pending"
   | JobRunning() -> "running"
   | JobDone _ -> "done"
   | JobFailed _ -> "failed"
+  | JobCancelled() -> "cancelled"
 }
 
 class JobRecord(
@@ -636,6 +642,25 @@ class JobRecord(
   }
 }
 
+// Allocate a Ksuid job id that `exists` reports as unused, retrying up to
+// 8 times before failing. Guarding allocation against collisions keeps a
+// degraded RNG or clock (e.g. on some Wasm32 hosts) from ever overwriting
+// an existing job record.
+fun allocUniqueJobId(exists: String -> Bool): Result<String, ServiceError> {
+  attempts = 0;
+  candidate = Ksuid::create().toString();
+  while (exists(candidate)) {
+    !attempts = attempts + 1;
+    if (attempts >= 8) {
+      return Failure(
+        ServiceError::internal("Failed to allocate a unique job id"),
+      )
+    };
+    !candidate = Ksuid::create().toString()
+  };
+  Success(candidate)
+}
+
 class RequestLimits{
   maxPathBytes: ?Int = None(),
   maxQueryBytes: ?Int = None(),
@@ -644,6 +669,8 @@ class RequestLimits{
   maxSseEvents: ?Int = None(),
   maxJsonRpcBatchSize: ?Int = None(),
   maxJsonRpcDepth: ?Int = None(),
+  maxHeaderCount: ?Int = None(),
+  maxHeaderValueBytes: ?Int = None(),
 } {
   static fun unlimited(): RequestLimits {
     RequestLimits{}
@@ -658,6 +685,8 @@ class RequestLimits{
       maxSseEvents => Some(10000),
       maxJsonRpcBatchSize => Some(100),
       maxJsonRpcDepth => Some(64),
+      maxHeaderCount => Some(100),
+      maxHeaderValueBytes => Some(8192),
     }
   }
 
@@ -685,6 +714,15 @@ class RequestLimits{
     );
     this.maxJsonRpcDepth.each(n ->
       invariant(n >= 0, "RequestLimits.maxJsonRpcDepth must be non-negative")
+    );
+    this.maxHeaderCount.each(n ->
+      invariant(n >= 0, "RequestLimits.maxHeaderCount must be non-negative")
+    );
+    this.maxHeaderValueBytes.each(n ->
+      invariant(
+        n >= 0,
+        "RequestLimits.maxHeaderValueBytes must be non-negative",
+      )
     )
   }
 }
@@ -1216,6 +1254,67 @@ class Params(
     static::validate(specs, raw.chill())
   }
 
+  // Coerce raw query-string values for one parameter spec into a JSON value,
+  // shared by fromMultiQueryStrings and the query-string merge in
+  // fromJsonWithPathParams so both surfaces coerce identically.
+  private static fun coerceQueryParamValues(
+    spec: ParamSpec,
+    vals: Array<String>,
+  ): Result<JSON.Value, ServiceError> {
+    spec.kind match {
+    | PString() ->
+      if (vals.size() > 1) {
+        Failure(ServiceError::badRequest(`Duplicate parameter '${spec.name}'`))
+      } else {
+        Success(JSON.String(vals[0]))
+      }
+    | PInt() ->
+      if (vals.size() > 1) {
+        Failure(ServiceError::badRequest(`Duplicate parameter '${spec.name}'`))
+      } else {
+        vals[0].toIntOption() match {
+        | Some(n) -> Success(JSON.IntNumber(n))
+        | None() ->
+          Failure(
+            ServiceError::badRequest(
+              `Parameter '${spec.name}' must be an integer`,
+            ),
+          )
+        }
+      }
+    | PBool() ->
+      if (vals.size() > 1) {
+        Failure(ServiceError::badRequest(`Duplicate parameter '${spec.name}'`))
+      } else {
+        s = vals[0];
+        if (s == "true" || s == "1") {
+          Success(JSON.Bool(true))
+        } else if (s == "false" || s == "0") {
+          Success(JSON.Bool(false))
+        } else {
+          Failure(
+            ServiceError::badRequest(
+              `Parameter '${spec.name}' must be a boolean`,
+            ),
+          )
+        }
+      }
+    | PStringArray() ->
+      items = if (vals.size() == 1 && vals[0].isEmpty()) {
+        Array[]
+      } else {
+        vals
+      };
+      Success(
+        JSON.Array(
+          Vector::createFromItems(
+            items.map(p -> (JSON.String(p) : JSON.Value)),
+          ),
+        ),
+      )
+    }
+  }
+
   static fun fromMultiQueryStrings(
     specs: Array<ParamSpec>,
     query: Map<String, Array<String>>,
@@ -1237,61 +1336,9 @@ class Params(
       | None() -> void
       | Some(vals) if (vals.isEmpty()) -> void
       | Some(vals) ->
-        spec.kind match {
-        | PString() ->
-          if (vals.size() > 1) {
-            return Failure(
-              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
-            )
-          };
-          raw.set(spec.name, JSON.String(vals[0]))
-        | PInt() ->
-          if (vals.size() > 1) {
-            return Failure(
-              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
-            )
-          };
-          vals[0].toIntOption() match {
-          | Some(n) -> raw.set(spec.name, JSON.IntNumber(n))
-          | None() ->
-            return Failure(
-              ServiceError::badRequest(
-                `Parameter '${spec.name}' must be an integer`,
-              ),
-            )
-          }
-        | PBool() ->
-          if (vals.size() > 1) {
-            return Failure(
-              ServiceError::badRequest(`Duplicate parameter '${spec.name}'`),
-            )
-          };
-          s = vals[0];
-          if (s == "true" || s == "1") {
-            raw.set(spec.name, JSON.Bool(true))
-          } else if (s == "false" || s == "0") {
-            raw.set(spec.name, JSON.Bool(false))
-          } else {
-            return Failure(
-              ServiceError::badRequest(
-                `Parameter '${spec.name}' must be a boolean`,
-              ),
-            )
-          }
-        | PStringArray() ->
-          items = if (vals.size() == 1 && vals[0].isEmpty()) {
-            Array[]
-          } else {
-            vals
-          };
-          raw.set(
-            spec.name,
-            JSON.Array(
-              Vector::createFromItems(
-                items.map(p -> (JSON.String(p) : JSON.Value)),
-              ),
-            ),
-          )
+        static::coerceQueryParamValues(spec, vals) match {
+        | Failure(err) -> return Failure(err)
+        | Success(v) -> raw.set(spec.name, v)
         }
       }
     };
@@ -1318,6 +1365,7 @@ class Params(
   ){
     strict: Bool = false,
     maxBodyBytes: ?Int = None(),
+    query: Map<String, Array<String>> = Map[],
   }: Result<Params, ServiceError> {
     maxBodyBytes match {
     | Some(limit) if (String.byteSize(jsonStr).toInt() > limit) ->
@@ -1350,11 +1398,57 @@ class Params(
         )
       }
     };
+    // Merge query-string parameters underneath the JSON body: the body wins
+    // over the query string, and path parameters win over both. Under
+    // strictParams a parameter present in more than one request location is
+    // rejected as ambiguous instead of being silently overwritten.
+    if (!query.isEmpty()) {
+      if (strict) {
+        known = mutable UnorderedSet<String>[];
+        for (spec in specs) _ = known.maybeInsert(spec.name);
+        for (k => _ in query) {
+          if (!known.contains(k)) {
+            return Failure(ServiceError::badRequest(`Unknown parameter '${k}'`))
+          }
+        }
+      };
+      for (spec in specs) {
+        query.maybeGet(spec.name) match {
+        | None() -> void
+        | Some(vals) if (vals.isEmpty()) -> void
+        | Some(vals) ->
+          if (strict && rawMap.containsKey(spec.name)) {
+            return Failure(
+              ServiceError::badRequest(
+                `Parameter '${
+                  spec.name
+                }' provided in more than one request location`,
+              ),
+            )
+          };
+          if (!rawMap.containsKey(spec.name)) {
+            static::coerceQueryParamValues(spec, vals) match {
+            | Failure(err) -> return Failure(err)
+            | Success(v) -> rawMap.set(spec.name, v)
+            }
+          }
+        }
+      }
+    };
     if (!pathParams.isEmpty()) {
       for (spec in specs) {
         pathParams.maybeGet(spec.name) match {
         | None() -> void
         | Some(s) ->
+          if (strict && rawMap.containsKey(spec.name)) {
+            return Failure(
+              ServiceError::badRequest(
+                `Parameter '${
+                  spec.name
+                }' provided in more than one request location`,
+              ),
+            )
+          };
           spec.kind match {
           | PString() -> rawMap.set(spec.name, JSON.String(s))
           | PInt() ->
@@ -2405,16 +2499,25 @@ class ReactiveService<Handles: frozen>(
   private static fun openApiResponses(
     statusStr: String,
     okResponse: JSON.Object,
-  ): JSON.Object {
-    JSON.Object(
-      Map[
-        statusStr => okResponse,
-        "400" => static::openApiErrorResponse("Bad Request"),
-        "404" => static::openApiErrorResponse("Not Found"),
-        "405" => static::openApiErrorResponse("Method Not Allowed", true),
-        "500" => static::openApiErrorResponse("Internal Server Error"),
-      ],
-    )
+  ){
+    includeAuthErrors: Bool = false,
+    includeUnsupportedMediaType: Bool = false,
+  }: JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      statusStr => okResponse,
+      "400" => static::openApiErrorResponse("Bad Request"),
+      "404" => static::openApiErrorResponse("Not Found"),
+      "405" => static::openApiErrorResponse("Method Not Allowed", true),
+      "500" => static::openApiErrorResponse("Internal Server Error"),
+    ];
+    if (includeAuthErrors) {
+      fields.set("401", static::openApiErrorResponse("Unauthorized"));
+      fields.set("403", static::openApiErrorResponse("Forbidden"))
+    };
+    if (includeUnsupportedMediaType) {
+      fields.set("415", static::openApiErrorResponse("Unsupported Media Type"))
+    };
+    JSON.Object(fields.chill())
   }
 
   private static fun openApiQueryOrPathParameters(
@@ -2467,11 +2570,23 @@ class ReactiveService<Handles: frozen>(
           "operationId" => JSON.String("health"),
           "summary" => JSON.String("Service health check"),
           "responses" => JSON.Object(
-            Map["200" => JSON.Object(Map["description" => JSON.String("OK")])],
+            Map[
+              "200" => JSON.Object(Map["description" => JSON.String("OK")]),
+              "405" => static::openApiErrorResponse("Method Not Allowed", true),
+            ],
           ),
         ],
       ),
     );
+    jobResponses = mutable Map<String, JSON.Value>[
+      "200" => JSON.Object(Map["description" => JSON.String("OK")]),
+      "404" => static::openApiErrorResponse("Job not found"),
+      "405" => static::openApiErrorResponse("Method Not Allowed", true),
+    ];
+    if (this.authProvider.isSome()) {
+      jobResponses.set("401", static::openApiErrorResponse("Unauthorized"));
+      jobResponses.set("403", static::openApiErrorResponse("Forbidden"))
+    };
     jobOpFields = mutable Map<String, JSON.Value>[
       "operationId" => JSON.String("getJob"),
       "summary" => JSON.String("Inspect asynchronous job status"),
@@ -2487,14 +2602,7 @@ class ReactiveService<Handles: frozen>(
           ),
         ],
       ),
-      "responses" => JSON.Object(
-        Map[
-          "200" => JSON.Object(Map["description" => JSON.String("OK")]),
-          "404" => JSON.Object(
-            Map["description" => JSON.String("Job not found")],
-          ),
-        ],
-      ),
+      "responses" => JSON.Object(jobResponses.chill()),
     ];
     if (this.authProvider.isSome()) {
       jobOpFields.set(
@@ -2631,7 +2739,9 @@ class ReactiveService<Handles: frozen>(
           "operationId" => JSON.String(op.name),
           "summary" => JSON.String(op.description),
           "parameters" => JSON.Array(parameters),
-          "responses" => static::openApiResponses(statusStr, respObj),
+          "responses" => static::openApiResponses(statusStr, respObj){
+            includeAuthErrors => needsSec,
+          },
         ];
         if (needsSec) {
           opFields.set(
@@ -2703,7 +2813,10 @@ class ReactiveService<Handles: frozen>(
         opFields = mutable Map<String, JSON.Value>[
           "operationId" => JSON.String(op.name),
           "summary" => JSON.String(op.description),
-          "responses" => static::openApiResponses(statusStr, mutRespObj),
+          "responses" => static::openApiResponses(statusStr, mutRespObj){
+            includeAuthErrors => needsSec,
+            includeUnsupportedMediaType => !props.isEmpty(),
+          },
         ];
         if (!pathParams.isEmpty()) {
           opFields.set("parameters", JSON.Array(pathParams.chill()))
@@ -2859,10 +2972,6 @@ mutable class ServiceRuntime<Handles: frozen>(
   > = mutable Map[],
   private mutable nextStreamSeq: Int = 0,
 ) extends AnyServiceRuntime {
-  private static fun allocJobId(): String {
-    Ksuid::create().toString()
-  }
-
   readonly fun serviceName(): String {
     this.service.name
   }
@@ -3150,7 +3259,7 @@ mutable class ServiceRuntime<Handles: frozen>(
       }
     | None() -> void
     };
-    normHeaders = static::normalizeHeaders(headers) match {
+    normHeaders = static::normalizeHeaders(headers, limits) match {
     | Failure(err) -> return Failure(static::errorHttpResponse(err))
     | Success(h) -> h
     };
@@ -3213,7 +3322,12 @@ mutable class ServiceRuntime<Handles: frozen>(
       | Failure(err) -> return Failure(static::errorHttpResponse(err))
       | Success(pair) -> pair
       };
-      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+      mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams){
+        strict => this.service.strictParams,
+      } match {
+      | Failure(err) -> return Failure(static::errorHttpResponse(err))
+      | Success(q) -> q
+      };
       Params::fromMultiQueryStrings(op.params, mergedQuery){
         strict => this.service.strictParams,
       } match {
@@ -3362,7 +3476,6 @@ mutable class ServiceRuntime<Handles: frozen>(
           | exn -> Failure(ServiceError::internal(exn.getMessage()))
           }
         | AsyncMutationOp{handler} ->
-          jobId = static::allocJobId();
           owner = validated.principal.map(p -> p.subject);
           startTickOpt = if (this.activeStreams.isEmpty()) {
             None()
@@ -3371,6 +3484,15 @@ mutable class ServiceRuntime<Handles: frozen>(
           };
           try {
             val = this.store.transaction((tx, rh) ~> {
+              // Retry allocation while the candidate id already exists so a
+              // Ksuid collision (e.g. from degraded RNG or clock quality on
+              // some Wasm32 hosts) can never overwrite an existing job.
+              jobId = allocUniqueJobId(id ->
+                tx.maybeGet(rh.jobs, SKStore.SID(id)).isSome()
+              ) match {
+              | Failure(err) -> throw AbortMutation(err)
+              | Success(id) -> id
+              };
               tx.set(
                 rh.jobs,
                 SKStore.SID(jobId),
@@ -3459,9 +3581,10 @@ mutable class ServiceRuntime<Handles: frozen>(
   }
 
   // Update an async job's reactive state (e.g. from a background worker).
-  // Terminal states (`JobDone`, `JobFailed`) are immutable. Rejects non-finite
-  // JSON floats (`NaN`, `Infinity`) so persisted job results remain valid JSON,
-  // and notifies active reactive streams when a transition commits.
+  // Terminal states (`JobDone`, `JobFailed`, `JobCancelled`) are immutable.
+  // Rejects non-finite JSON floats (`NaN`, `Infinity`) so persisted job
+  // results remain valid JSON, and notifies active reactive streams when a
+  // transition commits.
   mutable fun completeJob(jobId: String, result: JSON.Value): Bool {
     validateFiniteJson(result) match {
     | Failure(err) -> throw err
@@ -3483,7 +3606,73 @@ mutable class ServiceRuntime<Handles: frozen>(
           tx.set(rh.jobs, sid, rec with {status => JobDone(result)});
           true
         | JobDone _
-        | JobFailed _ ->
+        | JobFailed _
+        | JobCancelled() ->
+          false
+        }
+      }
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
+  }
+
+  // Mark a pending or running async job as cancelled. Terminal states
+  // (`JobDone`, `JobFailed`, `JobCancelled`) are immutable. Notifies active
+  // reactive streams when the transition commits.
+  mutable fun cancelJob(jobId: String): Bool {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending()
+        | JobRunning() ->
+          tx.set(rh.jobs, sid, rec with {status => JobCancelled()});
+          true
+        | JobDone _
+        | JobFailed _
+        | JobCancelled() ->
+          false
+        }
+      }
+    });
+    if (updated) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    updated
+  }
+
+  // Mark a pending async job as running (e.g. when a background worker
+  // picks it up). Only `JobPending` jobs transition; already-running and
+  // terminal jobs return false. Notifies active reactive streams when the
+  // transition commits.
+  mutable fun startJob(jobId: String): Bool {
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    updated = this.store.transaction((tx, rh) ~> {
+      sid = SKStore.SID(jobId);
+      tx.maybeGet(rh.jobs, sid) match {
+      | None() -> false
+      | Some(rec) ->
+        rec.status match {
+        | JobPending() ->
+          tx.set(rh.jobs, sid, rec with {status => JobRunning()});
+          true
+        | JobRunning()
+        | JobDone _
+        | JobFailed _
+        | JobCancelled() ->
           false
         }
       }
@@ -3515,7 +3704,8 @@ mutable class ServiceRuntime<Handles: frozen>(
           );
           true
         | JobDone _
-        | JobFailed _ ->
+        | JobFailed _
+        | JobCancelled() ->
           false
         }
       }
@@ -3530,6 +3720,88 @@ mutable class ServiceRuntime<Handles: frozen>(
     this.store.read((ctx, rh) ->
       rh.jobs.unsafeMaybeGet(ctx, SKStore.SID(jobId))
     )
+  }
+
+  // List job records in ascending job-id order (Ksuid ids sort by creation
+  // timestamp, so records from different seconds arrive oldest-first),
+  // paginated by `offset` and `limit`. Returns at most `limit` records
+  // starting at `offset`.
+  readonly fun listJobs(limit: Int, offset: Int = 0): Array<JobRecord> {
+    invariant(limit >= 0, "listJobs limit must be non-negative");
+    invariant(offset >= 0, "listJobs offset must be non-negative");
+    this.store.read((ctx, rh) -> {
+      keys = ctx.unsafeGetEagerDir(rh.jobs.dirName).keys().toArray();
+      start = if (offset < keys.size()) offset else keys.size();
+      end = if (start + limit < keys.size()) {
+        start + limit
+      } else {
+        keys.size()
+      };
+      out = mutable Vector<JobRecord>[];
+      for (i in Range(start, end)) {
+        sid = SKStore.SID::keyType(keys[i]);
+        rh.jobs.unsafeMaybeGet(ctx, sid).each(rec -> out.push(rec))
+      };
+      out.toArray()
+    })
+  }
+
+  // Delete the oldest terminal job records (JobDone, JobFailed,
+  // JobCancelled) beyond the newest `maxRetained`, bounding /skapi/jobs/
+  // growth for long-running services with persistent state. Job ids are
+  // Ksuids, so ascending id order approximates creation order (exactly
+  // across seconds). Pending and running jobs are never pruned. Returns
+  // the number of records removed and notifies active reactive streams
+  // when removals commit.
+  mutable fun pruneJobs(maxRetained: Int): Int {
+    invariant(maxRetained >= 0, "pruneJobs maxRetained must be non-negative");
+    candidates = this.store.read((ctx, rh) -> {
+      keys = ctx.unsafeGetEagerDir(rh.jobs.dirName).keys().toArray();
+      out = mutable Vector<SKStore.SID>[];
+      for (k in keys) {
+        sid = SKStore.SID::keyType(k);
+        rh.jobs.unsafeMaybeGet(ctx, sid).each(rec -> {
+          rec.status match {
+          | JobDone _
+          | JobFailed _
+          | JobCancelled() ->
+            out.push(sid)
+          | _ -> void
+          }
+        })
+      };
+      out.toArray()
+    });
+    excess = candidates.size() - maxRetained;
+    if (excess <= 0) return 0;
+    startTickOpt = if (this.activeStreams.isEmpty()) {
+      None()
+    } else {
+      Some(this.store.getTick())
+    };
+    removed = this.store.transaction((tx, rh) ~> {
+      n = 0;
+      for (i in Range(0, excess)) {
+        sid = candidates[i];
+        tx.maybeGet(rh.jobs, sid) match {
+        | None() -> void
+        | Some(rec) ->
+          rec.status match {
+          | JobDone _
+          | JobFailed _
+          | JobCancelled() ->
+            tx.remove(rh.jobs, sid);
+            !n = n + 1
+          | _ -> void
+          }
+        }
+      };
+      n
+    });
+    if (removed > 0) {
+      startTickOpt.each(st -> this.notifyStreamsSince(st))
+    };
+    removed
   }
 
   mutable fun executeParsedCli(
@@ -3613,9 +3885,28 @@ mutable class ServiceRuntime<Handles: frozen>(
 
   protected static fun normalizeHeaders(
     headers: Map<String, String>,
+    limits: RequestLimits = RequestLimits::unlimited(),
   ): Result<Map<String, String>, ServiceError> {
+    limits.maxHeaderCount match {
+    | Some(limit) if (headers.size() > limit) ->
+      return Failure(
+        ServiceError::requestHeaderFieldsTooLarge(
+          `Too many HTTP headers (maximum ${limit})`,
+        ),
+      )
+    | _ -> void
+    };
     out = mutable Map<String, String>[];
     for (k => v in headers) {
+      limits.maxHeaderValueBytes match {
+      | Some(limit) if (String.byteSize(v).toInt() > limit) ->
+        return Failure(
+          ServiceError::requestHeaderFieldsTooLarge(
+            `HTTP header '${k}' value exceeds limit of ${limit} bytes`,
+          ),
+        )
+      | _ -> void
+      };
       lower = k.lowercase();
       if (
         out.containsKey(lower) &&
@@ -3722,12 +4013,23 @@ mutable class ServiceRuntime<Handles: frozen>(
   private static fun mergeMultiQueryWithPath(
     base: Map<String, Array<String>>,
     pathParams: Map<String, String>,
-  ): Map<String, Array<String>> {
-    if (pathParams.isEmpty()) return base;
+  ){
+    strict: Bool = false,
+  }: Result<Map<String, Array<String>>, ServiceError> {
+    if (pathParams.isEmpty()) return Success(base);
     out = mutable Map<String, Array<String>>[];
     for (k => v in base) out.set(k, v);
-    for (k => v in pathParams) out.set(k, Array[v]);
-    out.chill()
+    for (k => v in pathParams) {
+      if (strict && out.containsKey(k)) {
+        return Failure(
+          ServiceError::badRequest(
+            `Parameter '${k}' provided in both query string and path`,
+          ),
+        )
+      };
+      out.set(k, Array[v])
+    };
+    Success(out.chill())
   }
 
   protected readonly fun authorize(
@@ -3797,11 +4099,21 @@ mutable class ServiceRuntime<Handles: frozen>(
       )
     | _ -> void
     };
-    if (percentDecode(rawPath, false, limits.maxPathBytes).isNone()) {
-      return static::errorHttpResponse(
-        ServiceError::badRequest("Invalid UTF-8 in request path"),
-      )
+    // Percent-decode each path segment up front. Built-in routes match the
+    // decoded segments, consistent with matchPathTemplate for user-defined
+    // routes, so percent-encoded literals (e.g. `/%68ealth`) resolve instead
+    // of returning 404, and malformed encodings are rejected here.
+    decodedSegs = mutable Vector<String>[];
+    for (rawSeg in rawPath.split("/")) {
+      percentDecode(rawSeg) match {
+      | Some(decoded) -> decodedSegs.push(decoded)
+      | None() ->
+        return static::errorHttpResponse(
+          ServiceError::badRequest("Invalid UTF-8 in request path"),
+        )
+      }
     };
+    pathSegs = decodedSegs.toArray();
     effectiveQuery = if (rawQuery.isEmpty()) {
       queryParams
     } else {
@@ -3838,13 +4150,17 @@ mutable class ServiceRuntime<Handles: frozen>(
     | None() -> void
     };
 
-    normHeaders = static::normalizeHeaders(headers) match {
+    normHeaders = static::normalizeHeaders(headers, limits) match {
     | Failure(err) -> return static::errorHttpResponse(err)
     | Success(h) -> h
     };
     effectiveCt = normHeaders.maybeGet("content-type").default(contentType);
 
-    if (rawPath == "/health") {
+    if (
+      pathSegs.size() == 2 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "health"
+    ) {
       if (meth != "GET") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use GET for /health"),
@@ -3862,7 +4178,11 @@ mutable class ServiceRuntime<Handles: frozen>(
       );
       return HttpResponse(200, "application/json", body.encode())
     };
-    if (rawPath == "/openapi.json") {
+    if (
+      pathSegs.size() == 2 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "openapi.json"
+    ) {
       if (meth != "GET") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use GET for /openapi.json"),
@@ -3871,7 +4191,7 @@ mutable class ServiceRuntime<Handles: frozen>(
       };
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
-    if (rawPath == "/rpc") {
+    if (pathSegs.size() == 2 && pathSegs[0].isEmpty() && pathSegs[1] == "rpc") {
       if (meth != "POST") {
         return static::errorHttpResponse(
           ServiceError::methodNotAllowed("Use POST for /rpc"),
@@ -3892,58 +4212,63 @@ mutable class ServiceRuntime<Handles: frozen>(
       };
       return HttpResponse(200, "application/json", rpcResult)
     };
-    if (rawPath.startsWith("/jobs/")) {
-      rawJobSeg = rawPath.stripPrefix("/jobs/");
-      if (!rawJobSeg.isEmpty() && !rawJobSeg.contains("/")) {
-        if (meth != "GET") {
-          return static::errorHttpResponse(
-            ServiceError::methodNotAllowed("Use GET for /jobs/<id>"),
-            Map["Allow" => "GET"],
-          )
-        };
-        callerOpt: ?Principal = this.service.authProvider match {
-        | None() -> None()
-        | Some(provider) ->
-          static::invokeAuthProvider(provider, normHeaders) match {
-          | Failure(err) ->
-            hdrs = if (err.status == 401) {
-              Map["WWW-Authenticate" => "Bearer"]
-            } else {
-              Map[]
-            };
-            return static::errorHttpResponse(err, hdrs)
-          | Success(p) -> Some(p)
-          }
-        };
-        jobId = percentDecode(rawJobSeg, false, limits.maxPathBytes) match {
-        | Some(decoded) -> decoded
-        | None() ->
-          return static::errorHttpResponse(
-            ServiceError::badRequest("Invalid UTF-8 in job id"),
-          )
-        };
-        return this.getJob(jobId) match {
-        | None() ->
+    if (
+      pathSegs.size() == 3 &&
+      pathSegs[0].isEmpty() &&
+      pathSegs[1] == "jobs" &&
+      !pathSegs[2].isEmpty()
+    ) {
+      if (meth != "GET") {
+        return static::errorHttpResponse(
+          ServiceError::methodNotAllowed("Use GET for /jobs/<id>"),
+          Map["Allow" => "GET"],
+        )
+      };
+      callerOpt: ?Principal = this.service.authProvider match {
+      | None() -> None()
+      | Some(provider) ->
+        static::invokeAuthProvider(provider, normHeaders) match {
+        | Failure(err) ->
+          hdrs = if (err.status == 401) {
+            Map["WWW-Authenticate" => "Bearer"]
+          } else {
+            Map[]
+          };
+          return static::errorHttpResponse(err, hdrs)
+        | Success(p) -> Some(p)
+        }
+      };
+      jobId = pathSegs[2];
+      return this.getJob(jobId) match {
+      | None() ->
+        static::errorHttpResponse(
+          ServiceError::notFound(`Job '${jobId}' not found`),
+        )
+      | Some(rec) ->
+        (rec.owner, callerOpt) match {
+        | (Some(_), None()) ->
           static::errorHttpResponse(
-            ServiceError::notFound(`Job '${jobId}' not found`),
+            ServiceError::unauthorized("Authentication required"),
+            Map["WWW-Authenticate" => "Bearer"],
           )
-        | Some(rec) ->
-          (rec.owner, callerOpt) match {
-          | (Some(_), None()) ->
-            static::errorHttpResponse(
-              ServiceError::unauthorized("Authentication required"),
-              Map["WWW-Authenticate" => "Bearer"],
-            )
-          | (
-            Some(owner),
-            Some(caller),
-          ) if (caller.subject != owner && !caller.hasRole("admin")) ->
-            static::errorHttpResponse(
-              ServiceError::forbidden("Cannot inspect another user's job"),
-            )
-          | _ ->
-            HttpResponse(200, "application/json", rec.toHttpJson().encode())
-          }
+        | (
+          Some(owner),
+          Some(caller),
+        ) if (caller.subject != owner && !caller.hasRole("admin")) ->
+          static::errorHttpResponse(
+            ServiceError::forbidden("Cannot inspect another user's job"),
+          )
+        | (None(), Some(caller)) if (!caller.hasRole("admin")) ->
+          // Jobs created without a principal (e.g. via CLI or an
+          // unauthenticated call on an op that does not require auth) are
+          // visible only to administrators when an authProvider is
+          // configured, so any authenticated user cannot enumerate them.
+          static::errorHttpResponse(
+            ServiceError::forbidden(
+              "Jobs without an owner are restricted to administrators",
+            ),
+          )
+        | _ -> HttpResponse(200, "application/json", rec.toHttpJson().encode())
         }
       }
     };
@@ -4003,7 +4328,12 @@ mutable class ServiceRuntime<Handles: frozen>(
         | Failure(err) -> return static::errorHttpResponse(err)
         | Success(pair) -> pair
         };
-        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams);
+        mergedQuery = static::mergeMultiQueryWithPath(queryForOp, pathParams){
+          strict => this.service.strictParams,
+        } match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -4034,7 +4364,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         mergedQuery = static::mergeMultiQueryWithPath(
           effectiveQuery,
           pathParams,
-        );
+        ){strict => this.service.strictParams} match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         Params::fromMultiQueryStrings(op.params, mergedQuery){
           strict => this.service.strictParams,
         } match {
@@ -4053,7 +4386,10 @@ mutable class ServiceRuntime<Handles: frozen>(
         mergedQuery = static::mergeMultiQueryWithPath(
           effectiveQuery,
           pathParams,
-        );
+        ){strict => this.service.strictParams} match {
+        | Failure(err) -> return static::errorHttpResponse(err)
+        | Success(q) -> q
+        };
         if (
           !bodyJson.trim().isEmpty() &&
           !static::isJsonContentType(effectiveCt)
@@ -4081,6 +4417,7 @@ mutable class ServiceRuntime<Handles: frozen>(
           Params::fromJsonWithPathParams(op.params, bodyJson, pathParams){
             strict => this.service.strictParams,
             maxBodyBytes => limits.maxBodyBytes,
+            query => effectiveQuery,
           }
         };
         paramsRes match {

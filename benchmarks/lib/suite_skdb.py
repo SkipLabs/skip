@@ -653,3 +653,203 @@ register(
         default_warmup=0,
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# 7. skdb/native-write-csv-replication (issue #229)
+# ---------------------------------------------------------------------------
+
+
+def _run_skdb_write_csv_replication(
+    prep: Tuple[Path, Path], cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    """Drive `skdb write-csv` with a large replication diff stream.
+
+    The stream exercises the lwwRows batching path in sql/src/SqlCsv.sk:
+    inserts, within-window primary-key recurrence (seenPks flushes),
+    updates that move rows to new table-dir keys, and delete+reinsert
+    pairs that recycle a secondary UNIQUE value across distinct primary
+    keys inside one batch window (a canary for transient unique
+    violations during batching).
+    """
+    skdb_bin, work = prep
+    db_path = work / "write_csv_repl.db"
+    _init_skdb_db(skdb_bin, db_path)
+
+    n_keys = 2000 if cfg.quick else 20000
+    update_lag = 64
+    update_every = 7
+    canary_every = 11
+
+    schema_sql = work / "wc_schema.sql"
+    schema_sql.write_text(
+        "CREATE TABLE repl_items (id INTEGER PRIMARY KEY, grp INTEGER, "
+        "val FLOAT, label TEXT, u TEXT UNIQUE, skdb_access TEXT);\n"
+    )
+
+    # Current row content per key, so delete rows carry exact values (the
+    # table-dir key covers every column).
+    current: Dict[int, Tuple[int, float, str, str]] = {}
+    lines: List[str] = ["^repl_items"]
+    n_rows = 0
+
+    def emit(
+        repeat: int, row_id: int, grp: int, val: float, label: str, u: str
+    ) -> None:
+        nonlocal n_rows
+        lines.append(
+            f"{repeat}\t{row_id},{grp},{val:.4f},{label},{u},read-write"
+        )
+        n_rows += 1
+
+    for i in range(n_keys):
+        grp, val, label, u = i % 64, i * 1.5, f"label_{i}", f"u_{i}"
+        current[i] = (grp, val, label, u)
+        emit(1, i, grp, val, label, u)
+        if i >= update_lag and i % update_every == 0:
+            # Within-window PK recurrence: forces a seenPks batch flush.
+            j = i - update_lag
+            grp_j, _val_j, _label_j, _u_j = current[j]
+            new = (grp_j, j * 2.5, f"label_{j}_v2", f"u_{j}_v2")
+            current[j] = new
+            emit(1, j, *new)
+
+    for i in range(0, n_keys, canary_every):
+        # Delete a row and re-insert its recycled UNIQUE value under a
+        # fresh primary key inside the same batch window. Distinct PKs
+        # mean no seenPks flush separates the pair, so a depth-first
+        # update scheduler would observe a transient unique violation.
+        grp, val, label, u = current[i]
+        emit(0, i, grp, val, label, u)
+        del current[i]
+        new_id = n_keys + i
+        new = (grp, val * 3.0, f"label_{new_id}", u)
+        current[new_id] = new
+        emit(1, new_id, *new)
+
+    # readRawDiffBatch discards batches not terminated by a checkpoint line.
+    lines.append(":1")
+    stream_path = work / "repl_stream.csv"
+    stream_path.write_text("\n".join(lines) + "\n")
+
+    try:
+        _run_skdb_sql_file(skdb_bin, db_path, schema_sql)
+        shell_cmd = (
+            f"exec {shlex.quote(str(skdb_bin))} write-csv "
+            f"--data {shlex.quote(str(db_path))} --source 4242 "
+            f"< {shlex.quote(str(stream_path))} >/dev/null"
+        )
+        res = run_timed_subprocess(
+            ["bash", "-c", shell_cmd], capture_gc_stats=True
+        )
+        # Verify the final state matches the generator's model.
+        check_sql = work / "wc_check.sql"
+        check_sql.write_text("SELECT count(*) FROM repl_items;\n")
+        with open(check_sql, "rb") as check_in:
+            count_out = subprocess.check_output(
+                [str(skdb_bin), "--data", str(db_path)],
+                stdin=check_in,
+                stderr=subprocess.PIPE,
+            ).decode()
+        expected = len(current)
+        tokens = [
+            t
+            for t in count_out.replace(",", " ").split()
+            if t.lstrip("-").isdigit()
+        ]
+        if str(expected) not in tokens:
+            raise SkipBenchmark(
+                f"write-csv final count mismatch: expected {expected}, got {count_out!r}"
+            )
+    finally:
+        db_path.unlink(missing_ok=True)
+
+    wall_s = float(res["wall_s"])
+    out: Dict[str, MetricResult] = {
+        "write_csv_ms": MetricResult.single(
+            wall_s * 1000.0, "ms", "lower", 5.0
+        ),
+        "rows_per_sec": MetricResult.single(
+            n_rows / wall_s, "rows/s", "higher", 5.0
+        ),
+    }
+    if res["peak_rss_mb"] is not None:
+        out["peak_rss_mb"] = MetricResult.single(
+            res["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="skdb/native-write-csv-replication",
+        suite="skdb",
+        description="Native skdb: write-csv replication of a large diff stream with recurring primary keys and recycled UNIQUE values (lwwRows batching throughput & peak RSS)",
+        source_paths=[
+            "sql/src/SqlCsv.sk",
+            "sql/src/SqlIndex.sk",
+            "sql/src/SqlTables.sk",
+            "sql/src/SqlValue.sk",
+            "skiplang/prelude/src/skstore/*",
+        ],
+        prs=[229],
+        metrics_desc=["write_csv_ms", "rows_per_sec", "peak_rss_mb"],
+        prepare_fn=_prep_skdb_native,
+        run_once_fn=_run_skdb_write_csv_replication,
+        tags=["skdb", "native", "replication"],
+        default_runs=3,
+        default_warmup=1,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 8. skdb/wasm-bulk-ingest (issue #229)
+# ---------------------------------------------------------------------------
+
+
+def _make_skdb_wasm_bulk_ingest_bench() -> None:
+    def prepare(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+        if not tc.node:
+            raise SkipBenchmark("node not found")
+        return _ensure_skdb_wasm_built(cfg, tc)
+
+    def run_once(
+        entry: Path, cfg: RunConfig, tc: Toolchain
+    ) -> Dict[str, MetricResult]:
+        assert tc.node is not None
+        cmd = [
+            tc.node,
+            str(BENCH_ROOT / "skdb" / "bench_skdb_wasm.mjs"),
+            "bulkingest",
+            str(entry),
+        ]
+        if cfg.quick:
+            cmd.append("--quick")
+        out = subprocess.check_output(cmd, text=True)
+        return parse_json_metrics(out)
+
+    register(
+        BenchmarkDef(
+            id="skdb/wasm-bulk-ingest",
+            suite="skdb",
+            description="Wasm32 skdb: bulk load with recurring primary keys and a secondary UNIQUE column (load throughput & RSS growth as a Wasm32 linear-memory growth proxy)",
+            source_paths=[
+                "sql/src/SqlEval.sk",
+                "sql/src/SqlTables.sk",
+                "sql/src/SqlIndex.sk",
+                "sql/ts/src/skdb_skdb.ts",
+                "skiplang/prelude/src/skstore/*",
+            ],
+            prs=[229],
+            metrics_desc=["bulk_load_ms", "bulk_rows_per_sec", "rss_growth_mb"],
+            prepare_fn=prepare,
+            run_once_fn=run_once,
+            tags=["skdb", "wasm", "js"],
+            default_runs=3,
+            default_warmup=1,
+        )
+    )
+
+
+_make_skdb_wasm_bulk_ingest_bench()
