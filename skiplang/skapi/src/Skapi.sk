@@ -861,6 +861,19 @@ class ParamSpec{
   }
 }
 
+private fun safeValidateSchema(
+  schema: Schema,
+  value: JSON.Value,
+  path: String = "",
+): Result<Array<FieldError>, ServiceError> {
+  try {
+    Success(schema.validate(value, path))
+  } catch {
+  | err @ ServiceError _ -> Failure(err)
+  | exn -> Failure(ServiceError::internal(exn.getMessage()))
+  }
+}
+
 class Params(
   values: Map<String, JSON.Value>,
   principal: ?Principal = None(),
@@ -1003,15 +1016,20 @@ class Params(
             )
           };
           spec.schema match {
-          | Some(s) if (!s.validate(dv, spec.name).isEmpty()) ->
-            return Failure(
-              ServiceError::internal(
-                `Invalid default value for parameter '${
-                  spec.name
-                }' (violates schema)`,
-              ),
-            )
-          | _ -> void
+          | Some(s) ->
+            safeValidateSchema(s, dv, spec.name) match {
+            | Failure(err) -> return Failure(err)
+            | Success(errs) if (!errs.isEmpty()) ->
+              return Failure(
+                ServiceError::internal(
+                  `Invalid default value for parameter '${
+                    spec.name
+                  }' (violates schema)`,
+                ),
+              )
+            | Success _ -> void
+            }
+          | None() -> void
           };
           out.set(spec.name, dv)
         | None() ->
@@ -1032,11 +1050,14 @@ class Params(
       | Some(JSON.Null()) ->
         spec.schema match {
         | Some(s) ->
-          errs = s.validate(JSON.Null(), spec.name);
-          if (errs.isEmpty()) {
-            out.set(spec.name, JSON.Null())
-          } else {
-            for (e in errs) fieldErrors.push(e)
+          safeValidateSchema(s, JSON.Null(), spec.name) match {
+          | Failure(err) -> return Failure(err)
+          | Success(errs) ->
+            if (errs.isEmpty()) {
+              out.set(spec.name, JSON.Null())
+            } else {
+              for (e in errs) fieldErrors.push(e)
+            }
           }
         | None() ->
           spec.defaultValue match {
@@ -1072,20 +1093,23 @@ class Params(
         valToCheck = coerced.default(v);
         spec.schema match {
         | Some(s) ->
-          errs = s.validate(valToCheck, spec.name);
-          if (!errs.isEmpty()) {
-            for (e in errs) fieldErrors.push(e)
-          } else {
-            coerced match {
-            | None() ->
-              fieldErrors.push(
-                FieldError(
-                  spec.name,
-                  "invalid_type",
-                  `Parameter '${spec.name}' expects type ${spec.kind}`,
-                ),
-              )
-            | Some(c) -> out.set(spec.name, c)
+          safeValidateSchema(s, valToCheck, spec.name) match {
+          | Failure(err) -> return Failure(err)
+          | Success(errs) ->
+            if (!errs.isEmpty()) {
+              for (e in errs) fieldErrors.push(e)
+            } else {
+              coerced match {
+              | None() ->
+                fieldErrors.push(
+                  FieldError(
+                    spec.name,
+                    "invalid_type",
+                    `Parameter '${spec.name}' expects type ${spec.kind}`,
+                  ),
+                )
+              | Some(c) -> out.set(spec.name, c)
+              }
             }
           }
         | None() ->
@@ -2194,8 +2218,10 @@ mutable class ServiceBuilder<Handles: frozen> private (
             }' (expected ${p.kind})`,
           )
         );
+        p.schema.each(s -> s.validateDefinition());
         paramSpecsByName.set(p.name, p)
       };
+      op.responseSchema.each(s -> s.validateDefinition());
       // Validate path template placeholders & detect route collisions.
       pathParamSeen = mutable UnorderedSet<String>[];
       normSegs = mutable Vector<String>[];
@@ -2448,6 +2474,37 @@ class ReactiveService<Handles: frozen>(
                     "message" => JSON.Object(
                       Map["type" => JSON.String("string")],
                     ),
+                    "details" => JSON.Object(
+                      Map[
+                        "type" => JSON.String("array"),
+                        "items" => JSON.Object(
+                          Map[
+                            "type" => JSON.String("object"),
+                            "required" => JSON.Array(
+                              Vector[
+                                JSON.String("path"),
+                                JSON.String("code"),
+                                JSON.String("message"),
+                              ],
+                            ),
+                            "additionalProperties" => JSON.Bool(false),
+                            "properties" => JSON.Object(
+                              Map[
+                                "path" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                                "code" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                                "message" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ],
@@ -2508,6 +2565,7 @@ class ReactiveService<Handles: frozen>(
       "400" => static::openApiErrorResponse("Bad Request"),
       "404" => static::openApiErrorResponse("Not Found"),
       "405" => static::openApiErrorResponse("Method Not Allowed", true),
+      "422" => static::openApiErrorResponse("Unprocessable Entity"),
       "500" => static::openApiErrorResponse("Internal Server Error"),
     ];
     if (includeAuthErrors) {
@@ -2699,23 +2757,6 @@ class ReactiveService<Handles: frozen>(
                 ),
               ],
             )
-          | AsyncMutationOp _ ->
-            JSON.Object(
-              Map[
-                "description" => JSON.String("Accepted"),
-                "content" => JSON.Object(
-                  Map[
-                    "application/json" => JSON.Object(
-                      Map[
-                        "schema" => JSON.Object(
-                          Map["type" => JSON.String("object")],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ],
-            )
           | _ ->
             JSON.Object(
               Map[
@@ -2796,6 +2837,25 @@ class ReactiveService<Handles: frozen>(
               ),
             ],
           )
+        } else if (op is AsyncMutationOp _) {
+          JSON.Object(
+            Map[
+              "description" => JSON.String("Accepted"),
+              "content" => JSON.Object(
+                Map[
+                  "application/json" => JSON.Object(
+                    Map[
+                      "schema" => op.responseSchema
+                        .map(s -> s.toOpenApi())
+                        .default(
+                          JSON.Object(Map["type" => JSON.String("object")]),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          )
         } else {
           JSON.Object(
             Map[
@@ -2803,7 +2863,11 @@ class ReactiveService<Handles: frozen>(
               "content" => JSON.Object(
                 Map[
                   "application/json" => JSON.Object(
-                    Map["schema" => JSON.Object(Map[])],
+                    Map[
+                      "schema" => op.responseSchema
+                        .map(s -> s.toOpenApi())
+                        .default(JSON.Object(Map[])),
+                    ],
                   ),
                 ],
               ),
@@ -3407,18 +3471,21 @@ mutable class ServiceRuntime<Handles: frozen>(
             JsonResponse(body, status, _),
             Some(rs),
           ) if (status >= 200 && status < 300) ->
-            errs = rs.validate(body);
-            if (!errs.isEmpty()) {
-              Some(
-                ServiceError(
-                  500,
-                  "response_schema_mismatch",
-                  `Response for '${opName}' violated responseSchema`,
-                  errs,
-                ),
-              )
-            } else {
-              None()
+            safeValidateSchema(rs, body) match {
+            | Failure(err) -> Some(err)
+            | Success(errs) ->
+              if (!errs.isEmpty()) {
+                Some(
+                  ServiceError(
+                    500,
+                    "response_schema_mismatch",
+                    `Response for '${opName}' violated responseSchema`,
+                    errs,
+                  ),
+                )
+              } else {
+                None()
+              }
             }
           | _ -> None()
           }

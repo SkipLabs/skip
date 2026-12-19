@@ -690,4 +690,316 @@ fun testSkapiSkDateFormatsAndTypedParams(): void {
   T.expectTrue(params.maybeGetCalendar("non_str").isNone())
 }
 
+@test
+fun testOpenApiMutationResponseSchemaAnd422Details(): void {
+  respSchema = Skapi.Schema::object(
+    Array[Skapi.FieldSchema{name => "id", schema => Skapi.Schema::int{}}],
+  );
+  svc = Skapi.ServiceBuilder::create(
+    "oa_mut",
+    "1.0.0",
+    "OpenAPI mutation & 422 details",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/oa_mut/items/"),
+      )
+    ,
+  )
+    .mutation("create_item", "Create item", Array[], (_tx, _h, _p) ~>
+      Success(JSON.Object(Map["id" => JSON.IntNumber(1)]))
+    ){httpPath => Some("/items"), responseSchema => Some(respSchema)}
+    .asyncMutation(
+      "start_job",
+      "Start async job",
+      Array[],
+      (_tx, _h, _p, _jobId) ~>
+        Success(
+          Skapi.JsonResponse(JSON.Object(Map["ok" => JSON.Bool(true)]), 202),
+        )
+      ,
+    ){httpPath => Some("/jobs")}
+    .build();
+
+  doc = JSON.decode(svc.openApiJson());
+  paths = doc.expectObject().getObject("paths");
+
+  // MutationOp must emit its responseSchema and include 422 response.
+  mutResps = paths.getObject("/items").getObject("post").getObject("responses");
+  T.expectTrue(mutResps.value.containsKey("422"));
+  mutSchema = mutResps
+    .getObject("200")
+    .getObject("content")
+    .getObject("application/json")
+    .getObject("schema");
+  T.expectEq(mutSchema.getString("type"), "object");
+  T.expectTrue(mutSchema.getObject("properties").value.containsKey("id"));
+
+  // AsyncMutationOp must emit "Accepted" description and object schema.
+  asyncResps = paths
+    .getObject("/jobs")
+    .getObject("post")
+    .getObject("responses");
+  T.expectTrue(asyncResps.value.containsKey("422"));
+  async202 = asyncResps.getObject("202");
+  T.expectEq(async202.getString("description"), "Accepted");
+  T.expectEq(
+    async202
+      .getObject("content")
+      .getObject("application/json")
+      .getObject("schema")
+      .getString("type"),
+    "object",
+  );
+
+  // ServiceError schema must allow optional error.details array of FieldError.
+  errProps = doc
+    .expectObject()
+    .getObject("components")
+    .getObject("schemas")
+    .getObject("ServiceError")
+    .getObject("properties")
+    .getObject("error")
+    .getObject("properties");
+  T.expectTrue(errProps.value.containsKey("details"));
+  T.expectEq(errProps.getObject("details").getString("type"), "array")
+}
+
+@test
+fun testRegexParserEscapesAnchorsAndQuantifiers(): void {
+  // 1. Character class escapes: \-, \], \d, \D, \W, \S, \n, \r, \t.
+  slug = Skapi.Schema::string{pattern => Some("^[a-z\\-_]+$")};
+  T.expectTrue(slug.validate(JSON.String("a-b_z")).isEmpty());
+  T.expectFalse(slug.validate(JSON.String("a\\b")).isEmpty());
+
+  bracket = Skapi.Schema::string{pattern => Some("^[\\]]+$")};
+  T.expectTrue(bracket.validate(JSON.String("]]")).isEmpty());
+  T.expectFalse(bracket.validate(JSON.String("a")).isEmpty());
+
+  digitsClass = Skapi.Schema::string{pattern => Some("^[\\d]+$")};
+  T.expectTrue(digitsClass.validate(JSON.String("019")).isEmpty());
+  T.expectFalse(digitsClass.validate(JSON.String("d")).isEmpty());
+
+  negEsc = Skapi.Schema::string{pattern => Some("^\\D\\W\\S\\t\\n\\r$")};
+  T.expectTrue(negEsc.validate(JSON.String("a!x\t\n\r")).isEmpty());
+  T.expectFalse(negEsc.validate(JSON.String("1!x\t\n\r")).isEmpty());
+
+  // 2. End-anchor backslash parity: \\$ is escaped backslash + end anchor.
+  bsEnd = Skapi.Schema::string{pattern => Some("^a\\\\$")};
+  T.expectTrue(bsEnd.validate(JSON.String("a\\")).isEmpty());
+  T.expectFalse(bsEnd.validate(JSON.String("a\\x")).isEmpty());
+
+  litDollar = Skapi.Schema::string{pattern => Some("^a\\$$")};
+  T.expectTrue(litDollar.validate(JSON.String("a$")).isEmpty());
+  T.expectFalse(litDollar.validate(JSON.String("a")).isEmpty());
+
+  // 3. Invalid patterns must throw (not silently corrupt or misparse).
+  badPatterns = Array[
+    "[abc",
+    "[]",
+    "[^]",
+    "[z-a]",
+    "abc\\",
+    "*abc",
+    "a+?",
+    "a*?",
+    "a{1,2}?",
+    "a++",
+    "a^b",
+    "a$b",
+  ];
+  for (pat in badPatterns) {
+    s = Skapi.Schema::string{pattern => Some(pat)};
+    threw = false;
+    try {
+      _ = s.validate(JSON.String("abc"))
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw, `invalid regex '${pat}' must be rejected`)
+  }
+}
+
+@test
+fun testBuildTimeSchemaValidationAndRefinedExceptionSanitization(): void {
+  // 1. ServiceBuilder.build() rejects invalid regex & non-positive multipleOf.
+  badSchemas = Array[
+    Skapi.Schema::string{pattern => Some("[unterminated")},
+    Skapi.Schema::int{multipleOf => Some(0)},
+    Skapi.Schema::int{multipleOf => Some(-3)},
+    Skapi.Schema::array(Skapi.Schema::string{pattern => Some("a+?")}),
+  ];
+  for (bad in badSchemas) {
+    threwParam = false;
+    try {
+      _ = Skapi.ServiceBuilder::create(
+        "bad_p",
+        "1.0.0",
+        "Bad param schema",
+        g ~>
+          g.input(
+            SKStore.SID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/bad_p/"),
+          )
+        ,
+      )
+        .query(
+          "q",
+          "q",
+          Array[
+            Skapi.ParamSpec{
+              name => "x",
+              kind => Skapi.PString(),
+              schema => Some(bad),
+            },
+          ],
+          (_c, _h, _p) ~> Success(JSON.Null()),
+        ){}
+        .build()
+    } catch {
+    | _ -> !threwParam = true
+    };
+    T.expectTrue(threwParam, "build() must reject invalid param schema");
+
+    threwResp = false;
+    try {
+      _ = Skapi.ServiceBuilder::create(
+        "bad_r",
+        "1.0.0",
+        "Bad response schema",
+        g ~>
+          g.input(
+            SKStore.SID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/bad_r/"),
+          )
+        ,
+      )
+        .query("q", "q", Array[], (_c, _h, _p) ~> Success(JSON.Null())){
+          responseSchema => Some(bad),
+        }
+        .build()
+    } catch {
+    | _ -> !threwResp = true
+    };
+    T.expectTrue(threwResp, "build() must reject invalid response schema")
+  };
+
+  // 2. Throwing SRefined predicate on param or response returns 500 instead
+  //    of crashing HTTP/JSON-RPC/direct call dispatchers.
+  boomParamSchema = Skapi.Schema::string{}.refine(_v ~>
+    invariant_violation("refined_param_boom")
+  );
+  boomRespSchema = Skapi.Schema::object(Array[]).refine(_v ~>
+    invariant_violation("refined_resp_boom")
+  );
+  svc = Skapi.ServiceBuilder::create(
+    "boom_ref",
+    "1.0.0",
+    "Throwing refinement test",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/boom_ref/"),
+      )
+    ,
+  )
+    .query(
+      "bad_param",
+      "Throws in param refine",
+      Array[
+        Skapi.ParamSpec{
+          name => "x",
+          kind => Skapi.PString(),
+          schema => Some(boomParamSchema),
+        },
+      ],
+      (_c, _h, _p) ~> Success(JSON.Null()),
+    ){httpPath => Some("/bad_param")}
+    .query("bad_resp", "Throws in resp refine", Array[], (_c, _h, _p) ~>
+      Success(JSON.Object(Map[]))
+    ){httpPath => Some("/bad_resp"), responseSchema => Some(boomRespSchema)}
+    .build();
+
+  rt = svc.open{validateResponses => true};
+  // Direct call: param refinement exception -> 500 ServiceError.
+  pRes = rt.call("bad_param", Skapi.Params(Map["x" => JSON.String("hi")]));
+  T.expectTrue(pRes.isFailure());
+  T.expectEq(pRes.fromFailure().status, 500);
+
+  // HTTP dispatch: param & response refinement exceptions -> 500 HTTP response.
+  httpParam = rt.dispatchHttp("GET", "/bad_param", Map["x" => "hi"]);
+  T.expectEq(httpParam.status, 500);
+  httpResp = rt.dispatchHttp("GET", "/bad_resp");
+  T.expectEq(httpResp.status, 500);
+
+  // JSON-RPC dispatch: param refinement exception -> -32603 Internal error.
+  rpcReq = `{"jsonrpc":"2.0","id":1,"method":"bad_param","params":{"x":"hi"}}`;
+  rpcResp = JSON.decode(rt.dispatchJsonRpc(rpcReq)).expectObject();
+  T.expectEq(rpcResp.getObject("error").getInt("code"), -32603)
+}
+
+@test
+fun testFromSampleVariantSIntNegZeroUniqueItemsAndFormatHardening(): void {
+  // 1. Schema::fromSample for Result (uses writeVariant) accepts JSON.serialize output.
+  resSer = Result::meta(Int::meta, String::meta);
+  sampleOk: Result<Int, String> = Success(42);
+  sampleErr: Result<Int, String> = Failure("oops");
+  resSchema = Skapi.Schema::fromSample(sampleOk, resSer);
+  okJson = JSON.decode(JSON.serialize(sampleOk, resSer).fromSuccess());
+  errJson = JSON.decode(JSON.serialize(sampleErr, resSer).fromSuccess());
+  T.expectTrue(resSchema.validate(okJson).isEmpty());
+  T.expectTrue(resSchema.validate(errJson).isEmpty());
+  T.expectFalse(resSchema.validate(JSON.IntNumber(42)).isEmpty());
+
+  // 2. SInt accepts JSON -0 (parsed as FloatNumber(-0.0)), rejects non-integers.
+  intSchema = Skapi.Schema::int{min => Some(0), max => Some(10)};
+  T.expectTrue(intSchema.validate(JSON.decode("-0")).isEmpty());
+  T.expectFalse(intSchema.validate(JSON.FloatNumber(1.5)).isEmpty());
+  T.expectFalse(intSchema.validate(JSON.FloatNumber(1.0)).isEmpty());
+
+  // 3. SArray uniqueItems detects object key-order & numeric duplicates.
+  uniqSchema = Skapi.Schema::array(Skapi.Schema::any{}){uniqueItems => true};
+  keyOrderDup = JSON.decode(`[{"a":1,"b":2},{"b":2,"a":1}]`);
+  T.expectEq(uniqSchema.validate(keyOrderDup).size(), 1);
+  numDup1 = JSON.decode(`[1, 1.0]`);
+  T.expectEq(uniqSchema.validate(numDup1).size(), 1);
+  numDup0 = JSON.decode(`[0, -0]`);
+  T.expectEq(uniqSchema.validate(numDup0).size(), 1);
+  uniqOk = JSON.decode(`[{"a":1,"b":2},{"a":1,"b":3},1,2]`);
+  T.expectTrue(uniqSchema.validate(uniqOk).isEmpty());
+
+  // 4. email and uri reject control characters and RFC-disallowed chars.
+  emailSchema = Skapi.Schema::string{format => Some("email")};
+  T.expectTrue(
+    emailSchema.validate(JSON.String("user+tag@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a\0b@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a<script>@example.com")).isEmpty(),
+  );
+  T.expectFalse(
+    emailSchema.validate(JSON.String("a\"b@example.com")).isEmpty(),
+  );
+
+  uriSchema = Skapi.Schema::string{format => Some("uri")};
+  T.expectTrue(
+    uriSchema.validate(JSON.String("https://example.com/a?b=1#c")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/\0bad")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/<tag>")).isEmpty(),
+  );
+  T.expectFalse(
+    uriSchema.validate(JSON.String("https://example.com/a\"b")).isEmpty(),
+  )
+}
+
 module end;

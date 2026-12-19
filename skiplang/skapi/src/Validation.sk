@@ -188,6 +188,26 @@ base class Schema {
     SRefined{inner => this, check, code, description}
   }
 
+  fun validateDefinition(): void {
+    this match {
+    | SString{pattern} -> pattern.each(pat -> _ = parseSimpleRegex(pat))
+    | SInt{multipleOf} ->
+      multipleOf.each(m ->
+        invariant(m > 0, `Schema SInt.multipleOf must be positive, got ${m}`)
+      )
+    | SArray{items} -> items.validateDefinition()
+    | SObject{fields} -> for (f in fields) f.schema.validateDefinition()
+    | SOptional(inner)
+    | SNullable(inner) ->
+      inner.validateDefinition()
+    | SRefined{inner} -> inner.validateDefinition()
+    | SFloat _
+    | SBool _
+    | SAny _ ->
+      void
+    }
+  }
+
   fun validate(value: JSON.Value, path: String = ""): Array<FieldError> {
     out = mutable Vector<FieldError>[];
     this.validateInto(value, path, out);
@@ -299,8 +319,15 @@ base class Schema {
       }
 
     | SInt{min, max, exclusiveMin, exclusiveMax, multipleOf, enumValues} ->
-      value match {
-      | JSON.IntNumber(n) ->
+      intOpt: ?Int = value match {
+      | JSON.IntNumber(n) -> Some(n)
+      | JSON.FloatNumber(f) if (f.isEqual(-0.0)) ->
+        // `std`'s `JSON.decode` parses JSON `-0` as `JSON.FloatNumber(-0.0)`.
+        Some(0)
+      | _ -> None()
+      };
+      intOpt match {
+      | Some(n) ->
         min.each(m -> {
           if (n < m) {
             out.push(
@@ -342,15 +369,8 @@ base class Schema {
           }
         });
         multipleOf.each(m -> {
-          if (m <= 0) {
-            out.push(
-              FieldError(
-                path,
-                "invalid_schema",
-                `multipleOf must be positive, got ${m}`,
-              ),
-            )
-          } else if (n % m != 0) {
+          invariant(m > 0, `Schema SInt.multipleOf must be positive, got ${m}`);
+          if (n % m != 0) {
             out.push(
               FieldError(
                 path,
@@ -467,7 +487,7 @@ base class Schema {
             itemPath = if (path.isEmpty()) `[${i}]` else `${path}[${i}]`;
             items.validateInto(elems[i], itemPath, out);
             if (uniqueItems) {
-              encoded = elems[i].encode();
+              encoded = canonicalJsonKey(elems[i]);
               if (seen.contains(encoded)) {
                 out.push(
                   FieldError(
@@ -953,6 +973,76 @@ private fun isValidIpv6(s: String): Bool {
   }
 }
 
+private fun canonicalJsonKey(v: JSON.Value, depth: Int = 0): String {
+  if (depth >= 64) return v.encode();
+  v match {
+  | JSON.FloatNumber(f) ->
+    if (f == 0.0) {
+      "0"
+    } else if (
+      !f.isNaN() &&
+      f != Float::inf &&
+      f != -Float::inf &&
+      f >= -9007199254740992.0 &&
+      f <= 9007199254740992.0 &&
+      f.toInt().toFloat() == f
+    ) {
+      f.toInt().toString()
+    } else {
+      v.encode()
+    }
+  | JSON.Array(elems) ->
+    parts = elems.map(e -> canonicalJsonKey(e, depth + 1));
+    `[${parts.join(",")}]`
+  | JSON.Object(obj) ->
+    keys = obj.keys().collect(Array).sorted();
+    parts = keys.map(k ->
+      `${JSON.String(k).encode()}:${canonicalJsonKey(obj[k], depth + 1)}`
+    );
+    `{${parts.join(",")}}`
+  | _ -> v.encode()
+  }
+}
+
+private fun isEmailLocalChar(c: Char): Bool {
+  isAsciiAlnum(c) ||
+    c == '.' ||
+    c == '!' ||
+    c == '#' ||
+    c == '$' ||
+    c == '%' ||
+    c == '&' ||
+    c == '\'' ||
+    c == '*' ||
+    c == '+' ||
+    c == '-' ||
+    c == '/' ||
+    c == '=' ||
+    c == '?' ||
+    c == '^' ||
+    c == '_' ||
+    c == '`' ||
+    c == '{' ||
+    c == '|' ||
+    c == '}' ||
+    c == '~'
+}
+
+private fun isDisallowedUriChar(c: Char): Bool {
+  code = c.code();
+  code <= 32 ||
+    code == 127 ||
+    c == '<' ||
+    c == '>' ||
+    c == '"' ||
+    c == '{' ||
+    c == '}' ||
+    c == '|' ||
+    c == '\\' ||
+    c == '^' ||
+    c == '`'
+}
+
 private fun matchesFormat(fmt: String, s: String): Bool {
   fmt match {
   | "email" ->
@@ -969,7 +1059,7 @@ private fun matchesFormat(fmt: String, s: String): Bool {
     ) {
       return false
     };
-    if (s.chars().any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+    if (!local.chars().all(isEmailLocalChar)) {
       return false
     };
     domParts = domain.split(".");
@@ -999,11 +1089,7 @@ private fun matchesFormat(fmt: String, s: String): Bool {
       cs.all(c -> isAsciiAlnum(c) || c == '-' || c == '_')
   | "uri" ->
     cs = s.chars();
-    if (
-      cs.isEmpty() ||
-      !isAsciiAlpha(cs[0]) ||
-      cs.any(c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')
-    ) {
+    if (cs.isEmpty() || !isAsciiAlpha(cs[0]) || cs.any(isDisallowedUriChar)) {
       return false
     };
     colonIdx = -1;
@@ -1055,20 +1141,43 @@ private base class RxAtom {
   children =
   | RxAny()
   | RxLit(ch: Char)
+  | RxRange(lo: Char, hi: Char)
   | RxDigit()
+  | RxNotDigit()
   | RxWord()
+  | RxNotWord()
   | RxSpace()
-  | RxClass(negated: Bool, ranges: Array<(Char, Char)>)
+  | RxNotSpace()
+  | RxClass(negated: Bool, atoms: Array<RxAtom>)
 
   fun matches(c: Char): Bool
   | RxAny() -> c != '\n'
   | RxLit(ch) -> c == ch
+  | RxRange(lo, hi) -> c >= lo && c <= hi
   | RxDigit() -> isAsciiDigit(c)
+  | RxNotDigit() -> !isAsciiDigit(c)
   | RxWord() -> isAsciiAlnum(c) || c == '_'
+  | RxNotWord() -> !(isAsciiAlnum(c) || c == '_')
   | RxSpace() -> c == ' ' || c == '\t' || c == '\n' || c == '\r'
-  | RxClass(negated, ranges) ->
-    hit = ranges.any(r -> c >= r.i0 && c <= r.i1);
+  | RxNotSpace() -> !(c == ' ' || c == '\t' || c == '\n' || c == '\r')
+  | RxClass(negated, atoms) ->
+    hit = atoms.any(a -> a.matches(c));
     if (negated) !hit else hit
+}
+
+private fun parseRegexEscape(esc: Char): RxAtom {
+  esc match {
+  | 'd' -> RxDigit()
+  | 'D' -> RxNotDigit()
+  | 'w' -> RxWord()
+  | 'W' -> RxNotWord()
+  | 's' -> RxSpace()
+  | 'S' -> RxNotSpace()
+  | 'n' -> RxLit('\n')
+  | 'r' -> RxLit('\r')
+  | 't' -> RxLit('\t')
+  | other -> RxLit(other)
+  }
 }
 
 private base class RxQuant {
@@ -1092,18 +1201,33 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
     !i = i + 1
   };
   endIdx = n;
-  if (
-    endIdx > i &&
-    cs[endIdx - 1] == '$' &&
-    (endIdx < 2 || cs[endIdx - 2] != '\\')
-  ) {
-    !anchorEnd = true;
-    !endIdx = endIdx - 1
+  if (endIdx > i && cs[endIdx - 1] == '$') {
+    bsCount = 0;
+    k = endIdx - 2;
+    while (k >= i && cs[k] == '\\') {
+      !bsCount = bsCount + 1;
+      !k = k - 1
+    };
+    if (bsCount % 2 == 0) {
+      !anchorEnd = true;
+      !endIdx = endIdx - 1
+    }
   };
   tokens = mutable Vector<RxToken>[];
   while (i < endIdx) {
     c0 = cs[i];
-    if (c0 == '|' || c0 == '(' || c0 == ')' || c0 == '{' || c0 == '}') {
+    if (
+      c0 == '|' ||
+      c0 == '(' ||
+      c0 == ')' ||
+      c0 == '{' ||
+      c0 == '}' ||
+      c0 == '*' ||
+      c0 == '+' ||
+      c0 == '?' ||
+      c0 == '^' ||
+      c0 == '$'
+    ) {
       invariant_violation(
         `Unsupported regex metacharacter '${c0}' in pattern '${pat}'`,
       )
@@ -1111,15 +1235,11 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
     atom: RxAtom = if (c0 == '.') {
       !i = i + 1;
       RxAny()
-    } else if (c0 == '\\' && i + 1 < endIdx) {
+    } else if (c0 == '\\') {
+      invariant(i + 1 < endIdx, `Trailing backslash in pattern '${pat}'`);
       esc = cs[i + 1];
       !i = i + 2;
-      esc match {
-      | 'd' -> RxDigit()
-      | 'w' -> RxWord()
-      | 's' -> RxSpace()
-      | other -> RxLit(other)
-      }
+      parseRegexEscape(esc)
     } else if (c0 == '[') {
       !i = i + 1;
       neg = false;
@@ -1127,20 +1247,69 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
         !neg = true;
         !i = i + 1
       };
-      ranges = mutable Vector<(Char, Char)>[];
+      classAtoms = mutable Vector<RxAtom>[];
       while (i < endIdx && cs[i] != ']') {
-        lo = cs[i];
-        if (i + 2 < endIdx && cs[i + 1] == '-' && cs[i + 2] != ']') {
-          hi = cs[i + 2];
-          ranges.push((lo, hi));
-          !i = i + 3
+        unit: RxAtom = if (cs[i] == '\\') {
+          invariant(
+            i + 1 < endIdx,
+            `Trailing backslash in character class in pattern '${pat}'`,
+          );
+          esc = cs[i + 1];
+          !i = i + 2;
+          parseRegexEscape(esc)
         } else {
-          ranges.push((lo, lo));
-          !i = i + 1
+          ch = cs[i];
+          !i = i + 1;
+          RxLit(ch)
+        };
+        if (i + 1 < endIdx && cs[i] == '-' && cs[i + 1] != ']') {
+          unit match {
+          | RxLit(lo) ->
+            !i = i + 1;
+            hiUnit: RxAtom = if (cs[i] == '\\') {
+              invariant(
+                i + 1 < endIdx,
+                `Trailing backslash in character class range in pattern '${pat}'`,
+              );
+              esc = cs[i + 1];
+              !i = i + 2;
+              parseRegexEscape(esc)
+            } else {
+              ch = cs[i];
+              !i = i + 1;
+              RxLit(ch)
+            };
+            hiUnit match {
+            | RxLit(hi) ->
+              invariant(
+                lo <= hi,
+                `Invalid character class range '${lo}-${hi}' in pattern '${pat}'`,
+              );
+              classAtoms.push(RxRange(lo, hi))
+            | _ ->
+              invariant_violation(
+                `Invalid character class range in pattern '${pat}'`,
+              )
+            }
+          | _ ->
+            invariant_violation(
+              `Invalid character class range in pattern '${pat}'`,
+            )
+          }
+        } else {
+          classAtoms.push(unit)
         }
       };
-      if (i < endIdx && cs[i] == ']') !i = i + 1;
-      RxClass(neg, ranges.toArray())
+      invariant(
+        i < endIdx && cs[i] == ']',
+        `Unterminated character class '[' in pattern '${pat}'`,
+      );
+      invariant(
+        !classAtoms.isEmpty(),
+        `Empty character class in pattern '${pat}'`,
+      );
+      !i = i + 1;
+      RxClass(neg, classAtoms.toArray())
     } else {
       !i = i + 1;
       RxLit(c0)
@@ -1397,7 +1566,7 @@ private mutable class SchemaProbeWriter(
   }
 
   mutable fun writeType(_name: String): void {
-    this.!out = Schema::any{}
+    this.!out = Schema::string{}
   }
 
   mutable fun writeSequence<T, S: Serialization.Serializer<T>>(
@@ -1448,12 +1617,12 @@ private mutable class SchemaProbeWriter(
 
   mutable fun writeVariant<T, S: Serialization.Serializer<T>>(
     _name: String,
-    value: T,
-    serializer: S,
+    _value: T,
+    _serializer: S,
   ): void {
-    sub = mutable SchemaProbeWriter();
-    serializer.serialize(value, sub);
-    this.!out = sub.result()
+    // `JSON.serialize` emits variants as externally-tagged single-key objects
+    // `{"VariantName": ...}`; allow any variant tag on the resulting object.
+    this.!out = Schema::object(Array[]){additionalProperties => true}
   }
 }
 
