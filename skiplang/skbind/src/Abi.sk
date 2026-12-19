@@ -207,7 +207,20 @@ class AbiDocument(
   exports: Array<AbiFunction>,
   imports: Array<AbiFunction>,
   types: Array<AbiTypeDef>,
-)
+) {
+  /**
+   * Filter exports and imports to only symbols starting with `prefix`.
+   * Useful to exclude internal `std` (`SKIP_*`) symbols when generating
+   * bindings for an application or library namespace (e.g. `SkipRuntime_`).
+   */
+  fun filterPrefix(prefix: String): AbiDocument {
+    if (prefix.isEmpty()) return this;
+    this with {
+      exports => this.exports.filter(f -> f.symbol.startsWith(prefix)),
+      imports => this.imports.filter(f -> f.symbol.startsWith(prefix)),
+    }
+  }
+}
 
 class AbiParseError(msg: String) extends Exception {
   fun getMessage(): String {

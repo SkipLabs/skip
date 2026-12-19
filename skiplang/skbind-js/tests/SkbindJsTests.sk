@@ -286,9 +286,9 @@ fun testReactiveGraphEmitsAllTargets(): void {
     ),
   );
   T.expectTrue(tojs.contains("std::recursive_mutex kSkipRuntimeMutex;"));
-  T.expectTrue(tojs.contains("skbinding::NatTryCatch(env, [&](Napi::Env)"));
+  T.expectTrue(tojs.contains("skbind::napi::NatTryCatch(env, [&](Napi::Env)"));
   T.expectTrue(tojs.contains("if (env.IsExceptionPending())"));
-  T.expectTrue(tojs.contains("skbinding::ToSKString(v)"));
+  T.expectTrue(tojs.contains("skbind::napi::ToSKString(v)"));
   T.expectTrue(tojs.contains("binding_state_(CaptureToBindingState(env))"));
   T.expectTrue(
     tojs.contains("ScopedToBindingState sk_binding_scope(binding_state_);"),
@@ -300,7 +300,7 @@ fun testReactiveGraphEmitsAllTargets(): void {
   );
   T.expectTrue(
     tojs.contains(
-      "skbinding::AddFunction(env, exports, \"greet\", Wrap_greet);",
+      "skbind::napi::AddFunction(env, exports, \"greet\", Wrap_greet);",
     ),
   );
 
@@ -670,7 +670,9 @@ fun testSkbindJsAbiSafetyAndEdgeCases(): void {
   T.expectTrue(tojs.contains("RequireChar(env, info[0], 0)"));
   T.expectTrue(tojs.contains("bool sk_arg_1 = RequireBool(env, info[1], 1);"));
   T.expectTrue(
-    tojs.contains("skbinding::AddFunction(env, exports, \"get_\", Wrap_get_);"),
+    tojs.contains(
+      "skbind::napi::AddFunction(env, exports, \"get_\", Wrap_get_);",
+    ),
   );
   // Sync OpaqueHandle return uses ObstackGuard + persistent interning + sk_free_root finalizer
   T.expectTrue(tojs.contains("PersistOpaqueHandle(sk_res)"));
@@ -685,7 +687,7 @@ fun testSkbindJsAbiSafetyAndEdgeCases(): void {
   );
   T.expectTrue(
     fromjs.contains(
-      "skbinding::CallJSFunction(sk_env, sk_cb, \"host_get_shape\"",
+      "skbind::napi::CallJSFunction(sk_env, sk_cb, \"host_get_shape\"",
     ),
   );
 
@@ -1153,7 +1155,7 @@ fun testDotQualifiedLlvmSymbols(): void {
   T.expectTrue(tojs.contains(`sk_ffi_${expIdent}(sk_arg_0)`));
   T.expectTrue(
     tojs.contains(
-      `skbinding::AddFunction(env, exports, "${expIdent}", Wrap_${expIdent});`,
+      `skbind::napi::AddFunction(env, exports, "${expIdent}", Wrap_${expIdent});`,
     ),
   );
 
@@ -1170,6 +1172,144 @@ fun testDotQualifiedLlvmSymbols(): void {
   wasm = out.get(ctx, SKStore.SID("wasm.generated.ts")).value;
   T.expectTrue(wasm.contains("[\"sk.ModA.init\"]"));
   T.expectTrue(wasm.contains("[\"sk.Host.notify\"]"))
+}
+
+private fun collectNapiRefs(src: String): Array<String> {
+  needle = "skbind::napi::";
+  refs = mutable UnorderedSet<String>[];
+  parts = src.split(needle);
+  for (i in Range(1, parts.size())) {
+    part = parts[i];
+    ident = mutable Vector<Char>[];
+    for (c in part.chars()) {
+      isIdent =
+        (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_';
+      if (isIdent) {
+        ident.push(c)
+      } else {
+        break void
+      }
+    };
+    if (!ident.isEmpty()) {
+      refs.insert(String::fromChars(ident.toArray()))
+    }
+  };
+  refs.toArray().sorted()
+}
+
+@test
+fun testStandaloneNapiHeaderAndPrefixFilter(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  filtered = doc.filterPrefix("host_");
+  T.expectEq(filtered.exports.size(), 0);
+  T.expectEq(filtered.imports.size(), 3);
+
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  hdr = out.get(context, SKStore.SID("skbind_napi.generated.h")).value;
+  T.expectTrue(hdr.contains("namespace skbind::napi"));
+  T.expectTrue(hdr.contains("using SKObstack = void*;"));
+  T.expectTrue(hdr.contains("uint32_t SKIP_String_byteSize(char* str);"));
+  T.expectTrue(hdr.contains("__has_include(\"runtime64_support.h\")"));
+  T.expectTrue(hdr.contains("SKIP_EXCEPTION_DEFINED"));
+  T.expectTrue(hdr.contains("SKBIND_EXPORT_VISIBILITY SkipException"));
+  T.expectTrue(hdr.contains("RawBacktrace m_trace;"));
+  T.expectTrue(hdr.contains("-Winvalid-offsetof"));
+  T.expectTrue(hdr.contains("offsetof(skip::SkipException, m_skipException)"));
+  T.expectTrue(hdr.contains("inline std::string FormatSkipException("));
+  T.expectTrue(hdr.contains("using SkipException = ::skip::SkipException;"));
+  T.expectTrue(hdr.contains("SKIP_throw_UnreachableMethodCall"));
+  T.expectFalse(hdr.contains("std::runtime_error"));
+  T.expectTrue(hdr.contains("ToNullableSKString"));
+  T.expectTrue(hdr.contains("FromNullableSKString"));
+  T.expectTrue(hdr.contains("inline bool JSCheckFunction("));
+  T.expectTrue(hdr.contains("inline void* SKTryCatch("));
+  T.expectTrue(hdr.contains("inline void* CallJSFunction("));
+  T.expectTrue(hdr.contains("inline IntT CallJSIntFunction("));
+  T.expectTrue(hdr.contains("inline uint32_t CallJSCharFunction("));
+  T.expectTrue(hdr.contains("inline Napi::Function RequireJSFunction("));
+  T.expectTrue(hdr.contains("env.IsExceptionPending()"));
+  T.expectTrue(
+    hdr.contains("if (s == nullptr) return Napi::String::New(env, \"\", 0);"),
+  );
+  T.expectFalse(hdr.lowercase().contains("skipruntime"));
+  T.expectFalse(hdr.contains("SKIP_getExceptionMessage"));
+
+  tojs = out.get(context, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(tojs.contains("#include \"skbind_napi.generated.h\""));
+  T.expectFalse(tojs.contains("common.h"));
+  T.expectFalse(tojs.contains("uint32_t SKIP_String_byteSize("));
+  T.expectFalse(tojs.contains("char* sk_string_create("));
+  T.expectFalse(tojs.contains("e.name()"));
+
+  fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(fromjs.contains("#include \"skbind_napi.generated.h\""));
+  T.expectFalse(fromjs.contains("common.h"));
+  T.expectFalse(fromjs.contains("uint32_t SKIP_String_byteSize("));
+  T.expectFalse(fromjs.contains("char* sk_string_create("));
+  T.expectFalse(fromjs.lowercase().contains("skipruntime"));
+
+  // Every skbind::napi::<sym> referenced by tojs/fromjs must be defined in the header.
+  allRefs = mutable UnorderedSet<String>[];
+  for (sym in collectNapiRefs(tojs)) {
+    allRefs.insert(sym)
+  };
+  for (sym in collectNapiRefs(fromjs)) {
+    allRefs.insert(sym)
+  };
+  T.expectTrue(!allRefs.isEmpty());
+  for (sym in allRefs) {
+    defined =
+      hdr.contains(` ${sym}(`) ||
+      hdr.contains(`using ${sym} =`) ||
+      hdr.contains(`struct ${sym} `);
+    T.expectTrue(defined)
+  };
+
+  wasmRt = out.get(
+    context,
+    SKStore.SID("skbind_wasm_runtime.generated.ts"),
+  ).value;
+  T.expectTrue(wasmRt.contains("export function createWasmHelpers("));
+  T.expectTrue(wasmRt.contains("export async function instantiateSkipWasm("));
+  T.expectTrue(wasmRt.contains("ignoreBOM: true"));
+  T.expectTrue(wasmRt.contains(">>> 0"));
+  T.expectTrue(wasmRt.contains("SharedArrayBuffer"));
+  T.expectTrue(wasmRt.contains("typeof Response !== \"undefined\""));
+  T.expectTrue(wasmRt.contains("ArrayBuffer.isView(source)"));
+  T.expectTrue(wasmRt.contains("if (uptr === 0) return \"\";"));
+  T.expectTrue(
+    wasmRt.contains(
+      "runWithGC callback must be synchronous (cannot return a Promise/thenable)",
+    ),
+  );
+  T.expectTrue(wasmRt.contains("extraImports"));
+  T.expectFalse(wasmRt.contains("sk_posix"));
+
+  // Verify graph generation on a prefix-filtered AbiDocument.
+  filteredCtx = SKStore.Context::create{}.mclone();
+  filteredDirs = Skbind.AbiDirs::create(filteredCtx);
+  filteredOut = SkbindJs.graph(filteredCtx, filteredDirs);
+  filteredDirs.writeDocument(filteredCtx, filtered);
+  filteredCtx.update();
+
+  filteredToJs = filteredOut.get(
+    filteredCtx,
+    SKStore.SID("tojs.generated.cc"),
+  ).value;
+  filteredFromJs = filteredOut.get(
+    filteredCtx,
+    SKStore.SID("fromjs.generated.cc"),
+  ).value;
+  T.expectFalse(filteredToJs.contains("compute_area"));
+  T.expectTrue(filteredFromJs.contains("host_notify"))
 }
 
 module end;
