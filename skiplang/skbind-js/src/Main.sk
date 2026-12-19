@@ -9,7 +9,17 @@ fun main(): void {
         "Path to abi.json emitted by skc --emit-abi",
       ),
     )
-    .arg(Cli.Arg::string("out").about("Output directory for generated files"));
+    .arg(Cli.Arg::string("out").about("Output directory for generated files"))
+    .arg(
+      Cli.Arg::string("prefix").about(
+        "Optional symbol prefix filter (e.g. SkipRuntime_)",
+      ),
+    )
+    .arg(
+      Cli.Arg::string("throw-symbol").about(
+        "Optional 3-arg extern \"C\" symbol for throwing JS exceptions into Skip (e.g. SkipRuntime_throwExternalException)",
+      ),
+    );
 
   results = Cli.parseArgs(cmd);
   if (results.error.isNone() && results.getBool("help")) {
@@ -37,11 +47,15 @@ fun main(): void {
     skipExit(1)
   };
 
+  prefix = results.maybeGetString("prefix").default("");
+  throwSymbol = results.maybeGetString("throw-symbol").default("");
   try {
-    doc = Skbind.parseAbiJson(FileSystem.readTextFile(abiPath));
+    doc = Skbind.parseAbiJson(FileSystem.readTextFile(abiPath)).filterPrefix(
+      prefix,
+    );
     context = SKStore.Context::create{}.mclone();
     abiDirs = Skbind.AbiDirs::create(context);
-    out = SkbindJs.graph(context, abiDirs);
+    out = SkbindJs.graph(context, abiDirs, "/skbind-js", throwSymbol);
     abiDirs.writeDocument(context, doc);
     context.update();
     _ = Skbind.writeGeneratedFiles(context, outDir, out)

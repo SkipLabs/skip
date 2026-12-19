@@ -693,8 +693,8 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     } else {
       lines.push(`        result_ = ${callExpr};`)
     };
-    lines.push("      } catch (const skbinding::SkipException& e) {");
-    lines.push("        err_msg = std::string(e.name()) + \": \" + e.what();");
+    lines.push("      } catch (const skbind::napi::SkipException& e) {");
+    lines.push("        err_msg = skbind::napi::FormatSkipException(e);");
     lines.push("        has_error = true;");
     lines.push("      } catch (const std::exception& e) {");
     lines.push("        err_msg = e.what();");
@@ -811,7 +811,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
       callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
       lines.push("    void* sk_res = nullptr;");
       lines.push(
-        `    skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; if (sk_res != nullptr) { sk_persisted = PersistOpaqueHandle(sk_res); } });`,
+        `    skbind::napi::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; if (sk_res != nullptr) { sk_persisted = PersistOpaqueHandle(sk_res); } });`,
       );
       lines.push("  }");
       lines.push("  if (env.IsExceptionPending()) {");
@@ -839,13 +839,13 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
       callExpr = `${cppFfiIdent(f.symbol)}(${argVars.toArray().join(", ")})`;
       if (cRet == "void") {
         lines.push(
-          `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+          `  skbind::napi::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
         );
         lines.push("  return env.Undefined();")
       } else {
         lines.push(`  ${cRet} sk_res = {};`);
         lines.push(
-          `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
+          `  skbind::napi::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
         );
         lines.push("  if (env.IsExceptionPending()) {");
         lines.push("    return env.Undefined();");
@@ -984,24 +984,24 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push(`  std::vector<napi_value> sk_args = {${jsArgs}};`);
     if (cRet == "void") {
       lines.push(
-        `  skbinding::CallJSVoidFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+        `  skbind::napi::CallJSVoidFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (isOptionStringType(f.returnType)) {
       lines.push(
-        `  return skbinding::CallJSNullableStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+        `  return skbind::napi::CallJSNullableStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (cRet == "char*") {
       lines.push(
-        `  return skbinding::CallJSStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+        `  return skbind::napi::CallJSStringFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else if (cRet == "void*") {
       if (f.returnType.unwrapModifiers() is Skbind.AbiApply("Option", _)) {
         lines.push(
-          `  return skbinding::CallJSNullableFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+          `  return skbind::napi::CallJSNullableFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
         )
       } else {
         lines.push(
-          `  return skbinding::CallJSFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
+          `  return skbind::napi::CallJSFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
         )
       }
     } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Bool")) {
@@ -1014,15 +1014,35 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
       )
     } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int8")) {
       lines.push(
-        `  return static_cast<uint8_t>(static_cast<int8_t>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args)));`,
+        `  return static_cast<uint8_t>(skbind::napi::CallJSIntFunction<int8_t>(sk_env, sk_cb, "${jsProp}", sk_args));`,
       )
     } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int16")) {
       lines.push(
-        `  return static_cast<uint16_t>(static_cast<int16_t>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args)));`,
+        `  return static_cast<uint16_t>(skbind::napi::CallJSIntFunction<int16_t>(sk_env, sk_cb, "${jsProp}", sk_args));`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int32")) {
+      lines.push(
+        `  return skbind::napi::CallJSIntFunction<int32_t>(sk_env, sk_cb, "${jsProp}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("UInt8")) {
+      lines.push(
+        `  return skbind::napi::CallJSIntFunction<uint8_t>(sk_env, sk_cb, "${jsProp}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("UInt16")) {
+      lines.push(
+        `  return skbind::napi::CallJSIntFunction<uint16_t>(sk_env, sk_cb, "${jsProp}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("UInt32")) {
+      lines.push(
+        `  return skbind::napi::CallJSIntFunction<uint32_t>(sk_env, sk_cb, "${jsProp}", sk_args);`,
+      )
+    } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Char")) {
+      lines.push(
+        `  return skbind::napi::CallJSCharFunction(sk_env, sk_cb, "${jsProp}", sk_args);`,
       )
     } else {
       lines.push(
-        `  return static_cast<${cRet}>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args));`,
+        `  return static_cast<${cRet}>(skbind::napi::CallJSNumberFunction(sk_env, sk_cb, "${jsProp}", sk_args));`,
       )
     };
     lines.push("}")
@@ -1066,7 +1086,18 @@ fun graph(
   context: mutable SKStore.Context,
   abiDirs: Skbind.AbiDirs,
   prefix: String = "/skbind-js",
+  throwSymbol: String = "",
 ): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  if (
+    !throwSymbol.isEmpty() &&
+    (!Skbind.isValidSymbol(throwSymbol) ||
+      throwSymbol.contains(".") ||
+      Skbind.sanitizeIdent(throwSymbol) != throwSymbol)
+  ) {
+    throw Skbind.AbiParseError(
+      `Invalid C++ identifier for --throw-symbol: '${throwSymbol}'`,
+    )
+  };
   base = Skbind.normalizePrefix(prefix);
 
   // Per-symbol mappers (recompute only the changed symbol).
@@ -1168,7 +1199,7 @@ fun graph(
       writer.set(
         key,
         SKStore.StringFile(
-          `  skbinding::AddFunction(env, exports, "${Skbind.escapeCppStringLiteral(
+          `  skbind::napi::AddFunction(env, exports, "${Skbind.escapeCppStringLiteral(
             Skbind.sanitizeIdent(f.symbol),
           )}", Wrap_${Skbind.sanitizeIdent(f.symbol)});`,
         ),
@@ -1421,6 +1452,7 @@ fun graph(
         "export interface WasmBridgeHelpers {",
         "  exportString(str: string): number;",
         "  importString(ptr: number): string;",
+        "  /** Strictly synchronous: destroys the obstack in finally on return. */",
         "  runWithGC<T>(fn: () => T): T;",
         "}",
         "",
@@ -1486,7 +1518,7 @@ fun graph(
         "#include <optional>",
         "#include <string>",
         "#include <utility>",
-        "#include \"common.h\"",
+        "#include \"skbind_napi.generated.h\"",
         "",
         "#if defined(__GNUC__) || defined(__clang__)",
         "#define SK_ASM_STR2(x) #x",
@@ -1496,7 +1528,7 @@ fun graph(
         "#define SK_ASM_LABEL(name)",
         "#endif",
         "",
-        "namespace skipruntime::generated {",
+        "namespace skbind::generated {",
         "",
         "std::shared_ptr<void> CaptureToBindingState(Napi::Env env);",
         "",
@@ -1510,8 +1542,6 @@ fun graph(
         "};",
         "",
         "extern \"C\" {",
-        "  char* sk_string_create(const char* buffer, uint32_t size);",
-        "  uint32_t SKIP_String_byteSize(char* str);",
         "  SKObstack SKIP_new_Obstack();",
         "  void SKIP_destroy_Obstack(SKObstack obstack);",
         "  void* SKIP_intern_shared(void* obj);",
@@ -1686,7 +1716,7 @@ fun graph(
         "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a string\");",
       );
       lines.push("  }");
-      lines.push("  return skbinding::ToSKString(v);");
+      lines.push("  return skbind::napi::ToSKString(v);");
       lines.push("}");
       lines.push("");
       lines.push(
@@ -1750,7 +1780,7 @@ fun graph(
       };
       lines.push("}");
       lines.push("");
-      lines.push("}  // namespace skipruntime::generated");
+      lines.push("}  // namespace skbind::generated");
       lines.push("");
       writer.set(
         SKStore.SID("tojs.generated.cc"),
@@ -1779,7 +1809,7 @@ fun graph(
         "#include <string>",
         "#include <unordered_map>",
         "#include <vector>",
-        "#include \"common.h\"",
+        "#include \"skbind_napi.generated.h\"",
         "",
         "#if defined(__GNUC__) || defined(__clang__)",
         "#define SK_ASM_STR2(x) #x",
@@ -1789,13 +1819,7 @@ fun graph(
         "#define SK_ASM_LABEL(name)",
         "#endif",
         "",
-        "namespace skipruntime::generated {",
-        "",
-        "extern \"C\" {",
-        "  uint32_t SKIP_String_byteSize(char* str);",
-        "  char* sk_string_create(const char* buffer, uint32_t size);",
-        "  [[noreturn]] void SkipRuntime_throwExternalException(char*, char*, char*);",
-        "}",
+        "namespace skbind::generated {",
         "",
         "namespace {",
         "",
@@ -1885,27 +1909,18 @@ fun graph(
       lines.push(
         "[[noreturn, maybe_unused]] inline void ThrowExternalError(const char* msg) {",
       );
-      lines.push("  char* sk_empty = sk_string_create(\"\", 0);");
-      lines.push(
-        "  char* sk_msg = sk_string_create(msg, static_cast<uint32_t>(std::strlen(msg)));",
-      );
-      lines.push(
-        "  SkipRuntime_throwExternalException(sk_empty, sk_msg, sk_empty);",
-      );
+      lines.push("  skbind::napi::ThrowSkipExternalError(msg);");
       lines.push("}");
       lines.push("");
       lines.push(
         "[[maybe_unused]] inline bool CallJSBoolFunction(Napi::Env env, Napi::Object binding, const char* name, const std::vector<napi_value>& args) {",
       );
-      lines.push("  if (!skbinding::JSCheckFunction(binding, name)) {");
-      lines.push("    ThrowExternalError(\"Invalid function callback\");");
-      lines.push("  }");
       lines.push(
-        "  Napi::Function fn = binding.Get(name).As<Napi::Function>();",
+        "  Napi::Function fn = skbind::napi::RequireJSFunction(env, binding, name);",
       );
       lines.push("  bool out = false;");
       lines.push(
-        "  skbinding::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+        "  skbind::napi::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
       );
       lines.push("    if (!res.IsBoolean()) {");
       lines.push("      ThrowExternalError(\"Invalid function return type\");");
@@ -1919,15 +1934,12 @@ fun graph(
       lines.push(
         "[[maybe_unused]] inline int64_t CallJSBigInt64Function(Napi::Env env, Napi::Object binding, const char* name, const std::vector<napi_value>& args) {",
       );
-      lines.push("  if (!skbinding::JSCheckFunction(binding, name)) {");
-      lines.push("    ThrowExternalError(\"Invalid function callback\");");
-      lines.push("  }");
       lines.push(
-        "  Napi::Function fn = binding.Get(name).As<Napi::Function>();",
+        "  Napi::Function fn = skbind::napi::RequireJSFunction(env, binding, name);",
       );
       lines.push("  int64_t out = 0;");
       lines.push(
-        "  skbinding::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+        "  skbind::napi::SKTryCatch(env, fn, binding, args, [&out](Napi::Env, Napi::Value res) -> void* {",
       );
       lines.push("    if (!res.IsBigInt()) {");
       lines.push("      ThrowExternalError(\"Invalid function return type\");");
@@ -2051,7 +2063,7 @@ fun graph(
       };
       lines.push("}  // extern \"C\"");
       lines.push("");
-      lines.push("}  // namespace skipruntime::generated");
+      lines.push("}  // namespace skbind::generated");
       lines.push("");
       writer.set(
         SKStore.SID("fromjs.generated.cc"),
@@ -2060,7 +2072,536 @@ fun graph(
     },
   );
 
-  // Merge all 4 independently reactive file dirs into a single output ContextDir.
+  napiHeaderFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/napi_header/`),
+    (_ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "meta");
+      throwDecl = if (throwSymbol.isEmpty()) {
+        "  [[noreturn]] void SKIP_throw_UnreachableMethodCall(char* why);"
+      } else {
+        `  [[noreturn]] void ${throwSymbol}(char* type, char* msg, char* stack);`
+      };
+      throwBody = if (throwSymbol.isEmpty()) {
+        Array[
+          "  std::string full;",
+          "  if (!type.empty() && !msg.empty()) {",
+          "    full = type + \": \" + msg;",
+          "  } else if (!msg.empty()) {",
+          "    full = msg;",
+          "  } else if (!type.empty()) {",
+          "    full = type;",
+          "  } else {",
+          "    full = \"JavaScript exception\";",
+          "  }",
+          "  if (!stack.empty()) {",
+          "    full += \"\\n\" + stack;",
+          "  }",
+          "  char* sk_why = sk_string_create(full.data(), static_cast<uint32_t>(full.size()));",
+          "  SKIP_throw_UnreachableMethodCall(sk_why);",
+        ]
+      } else {
+        Array[
+          "  char* sk_type = sk_string_create(type.data(), static_cast<uint32_t>(type.size()));",
+          "  char* sk_msg = sk_string_create(msg.data(), static_cast<uint32_t>(msg.size()));",
+          "  char* sk_stack = sk_string_create(stack.data(), static_cast<uint32_t>(stack.size()));",
+          `  ${throwSymbol}(sk_type, sk_msg, sk_stack);`,
+        ]
+      };
+      headerParts = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "#ifndef SKBIND_NAPI_GENERATED_H",
+        "#define SKBIND_NAPI_GENERATED_H",
+        "",
+        "#include <napi.h>",
+        "#include <cmath>",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <cstring>",
+        "#include <exception>",
+        "#include <functional>",
+        "#include <limits>",
+        "#include <string>",
+        "#include <vector>",
+        "",
+        "#if defined(__has_include)",
+        "#if __has_include(\"runtime64_support.h\")",
+        "#include \"runtime64_support.h\"",
+        "#endif",
+        "#endif",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define SKBIND_EXPORT_VISIBILITY __attribute__((visibility(\"default\")))",
+        "#else",
+        "#define SKBIND_EXPORT_VISIBILITY",
+        "#endif",
+        "",
+        "using SKObstack = void*;",
+        "",
+        "extern \"C\" {",
+        "  char* sk_string_create(const char* buffer, uint32_t size);",
+        "  uint32_t SKIP_String_byteSize(char* str);",
+        "  void* sk_get_exception_type(void* exc);",
+        "  void* sk_get_exception_message(void* exc);",
+        "  void sk_string_check_c_safe(char* str);",
+        throwDecl,
+        "}",
+        "",
+        "#if !defined(SKIP_RUNTIME64_SUPPORT_H) && !defined(SKIP_EXCEPTION_DEFINED)",
+        "#define SKIP_EXCEPTION_DEFINED",
+        "namespace skip {",
+        "",
+        "constexpr uint16_t kMaxBacktraceFrames = 64;",
+        "",
+        "struct RawBacktrace {",
+        "  uintptr_t pcs[kMaxBacktraceFrames];",
+        "  uint16_t count = 0;",
+        "  bool truncated = false;",
+        "};",
+        "",
+        "// ABI-compatible declaration of skip::SkipException thrown by SKIP_throw in",
+        "// skiplang/prelude/runtime/runtime64_support.h so catch handlers match real",
+        "// Skip exceptions across the DSO boundary.",
+        "struct SKBIND_EXPORT_VISIBILITY SkipException : std::exception {",
+        "  explicit SkipException(void* exc) : m_skipException(exc), m_trace{} {}",
+        "  explicit SkipException(void* exc, const RawBacktrace& trace)",
+        "      : m_skipException(exc), m_trace(trace) {}",
+        "",
+        "  virtual const char* what() const noexcept override {",
+        "    char* str = static_cast<char*>(sk_get_exception_message(m_skipException));",
+        "    sk_string_check_c_safe(str);",
+        "    return str;",
+        "  }",
+        "",
+        "  const char* name() const noexcept {",
+        "    char* str = static_cast<char*>(sk_get_exception_type(m_skipException));",
+        "    sk_string_check_c_safe(str);",
+        "    return str;",
+        "  }",
+        "",
+        "  // Offset +8: MUST remain the first data member per runtime64_support.h ABI.",
+        "  void* m_skipException;",
+        "  RawBacktrace m_trace;",
+        "};",
+        "",
+        "}  // namespace skip",
+        "#endif  // !SKIP_RUNTIME64_SUPPORT_H && !SKIP_EXCEPTION_DEFINED",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#pragma GCC diagnostic push",
+        "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"",
+        "#endif",
+        "static_assert(",
+        "    offsetof(skip::SkipException, m_skipException) == sizeof(void*),",
+        "    \"skip::SkipException ABI mismatch\");",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#pragma GCC diagnostic pop",
+        "#endif",
+        "",
+        "namespace skbind::napi {",
+        "",
+        "using SkipException = ::skip::SkipException;",
+        "",
+        "inline char* ToSKString(Napi::Value val) {",
+        "  std::string s = val.As<Napi::String>().Utf8Value();",
+        "  return sk_string_create(s.data(), static_cast<uint32_t>(s.size()));",
+        "}",
+        "",
+        "inline char* ToNullableSKString(Napi::Value val) {",
+        "  if (val.IsNull() || val.IsUndefined()) return nullptr;",
+        "  return ToSKString(val);",
+        "}",
+        "",
+        "inline std::string SKStringToStdString(char* s) {",
+        "  if (s == nullptr) return std::string();",
+        "  return std::string(s, SKIP_String_byteSize(s));",
+        "}",
+        "",
+        "inline std::string FormatSkipException(const SkipException& e) {",
+        "  if (e.m_skipException == nullptr) {",
+        "    return \"SkipException\";",
+        "  }",
+        "  std::string type = SKStringToStdString(",
+        "      static_cast<char*>(sk_get_exception_type(e.m_skipException)));",
+        "  std::string msg = SKStringToStdString(",
+        "      static_cast<char*>(sk_get_exception_message(e.m_skipException)));",
+        "  if (type.empty()) {",
+        "    return msg.empty() ? std::string(\"SkipException\") : msg;",
+        "  }",
+        "  return msg.empty() ? type : (type + \": \" + msg);",
+        "}",
+        "",
+        "inline Napi::String FromSKString(Napi::Env env, char* s) {",
+        "  if (s == nullptr) return Napi::String::New(env, \"\", 0);",
+        "  return Napi::String::New(env, s, SKIP_String_byteSize(s));",
+        "}",
+        "",
+        "inline Napi::Value FromNullableSKString(Napi::Env env, char* s) {",
+        "  if (s == nullptr) return env.Null();",
+        "  return FromSKString(env, s);",
+        "}",
+        "",
+        "inline void AddFunction(Napi::Env env, Napi::Object exports, const char* name, Napi::Function::Callback cb) {",
+        "  exports.Set(Napi::String::New(env, name), Napi::Function::New(env, cb));",
+        "}",
+        "",
+        "[[noreturn]] inline void ThrowExternalException(",
+        "    const std::string& type,",
+        "    const std::string& msg,",
+        "    const std::string& stack) {",
+      ];
+      for (line in throwBody) {
+        headerParts.push(line)
+      };
+      for (line in Array[
+        "}",
+        "",
+        "[[noreturn]] inline void ThrowSkipExternalError(const std::string& msg) {",
+        "  ThrowExternalException(std::string(), msg, std::string());",
+        "}",
+        "",
+        "inline Napi::Value SafeGetProp(Napi::Env env, Napi::Object obj, const char* key) {",
+        "  try {",
+        "    Napi::Value val = obj.Get(key);",
+        "    if (env.IsExceptionPending()) {",
+        "      (void)env.GetAndClearPendingException();",
+        "      return env.Undefined();",
+        "    }",
+        "    return val;",
+        "  } catch (const Napi::Error&) {",
+        "    if (env.IsExceptionPending()) {",
+        "      (void)env.GetAndClearPendingException();",
+        "    }",
+        "    return env.Undefined();",
+        "  }",
+        "}",
+        "",
+        "[[noreturn]] inline void HandleJSException(Napi::Env env, Napi::Value exception) {",
+        "  std::string type_str;",
+        "  std::string msg_str;",
+        "  std::string stack_str;",
+        "  if (exception.IsObject()) {",
+        "    Napi::Object js_obj = exception.As<Napi::Object>();",
+        "    Napi::Value name_val = SafeGetProp(env, js_obj, \"name\");",
+        "    Napi::Value message_val = SafeGetProp(env, js_obj, \"message\");",
+        "    Napi::Value stack_val = SafeGetProp(env, js_obj, \"stack\");",
+        "    if (name_val.IsString()) {",
+        "      type_str = name_val.As<Napi::String>().Utf8Value();",
+        "    }",
+        "    if (message_val.IsString()) {",
+        "      msg_str = message_val.As<Napi::String>().Utf8Value();",
+        "    }",
+        "    if (stack_val.IsString()) {",
+        "      stack_str = stack_val.As<Napi::String>().Utf8Value();",
+        "    }",
+        "  } else if (exception.IsString()) {",
+        "    msg_str = exception.As<Napi::String>().Utf8Value();",
+        "  } else {",
+        "    msg_str = \"JavaScript exception\";",
+        "  }",
+        "  ThrowExternalException(type_str, msg_str, stack_str);",
+        "}",
+        "",
+        "inline bool JSCheckFunction(Napi::Object binding, const char* name) {",
+        "  Napi::Env env = binding.Env();",
+        "  Napi::Value val = SafeGetProp(env, binding, name);",
+        "  return val.IsFunction();",
+        "}",
+        "",
+        "inline void* SKTryCatch(",
+        "    Napi::Env env,",
+        "    Napi::Function fn,",
+        "    Napi::Value recv,",
+        "    const std::vector<napi_value>& args,",
+        "    const std::function<void*(Napi::Env, Napi::Value)>& onResult,",
+        "    const std::function<void(Napi::Env)>& onFailure) {",
+        "  try {",
+        "    Napi::Value result = fn.Call(recv, args);",
+        "    if (env.IsExceptionPending()) {",
+        "      Napi::Error err = env.GetAndClearPendingException();",
+        "      onFailure(env);",
+        "      HandleJSException(env, err.Value());",
+        "    }",
+        "    return onResult(env, result);",
+        "  } catch (const Napi::Error& e) {",
+        "    if (env.IsExceptionPending()) {",
+        "      (void)env.GetAndClearPendingException();",
+        "    }",
+        "    onFailure(env);",
+        "    HandleJSException(env, e.Value());",
+        "  }",
+        "}",
+        "",
+        "inline void NatTryCatch(Napi::Env env, const std::function<void(Napi::Env)>& fn) {",
+        "  try {",
+        "    fn(env);",
+        "  } catch (const Napi::Error& e) {",
+        "    if (!env.IsExceptionPending()) {",
+        "      e.ThrowAsJavaScriptException();",
+        "    }",
+        "  } catch (const SkipException& e) {",
+        "    if (!env.IsExceptionPending()) {",
+        "      Napi::Error::New(env, FormatSkipException(e))",
+        "          .ThrowAsJavaScriptException();",
+        "    }",
+        "  } catch (const std::exception& e) {",
+        "    if (!env.IsExceptionPending()) {",
+        "      Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();",
+        "    }",
+        "  } catch (...) {",
+        "    if (!env.IsExceptionPending()) {",
+        "      Napi::Error::New(env, \"Unknown native exception\")",
+        "          .ThrowAsJavaScriptException();",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "inline Napi::Function RequireJSFunction(Napi::Env env, Napi::Object obj, const char* name) {",
+        "  Napi::Value val;",
+        "  try {",
+        "    val = obj.Get(name);",
+        "    if (env.IsExceptionPending()) {",
+        "      Napi::Error err = env.GetAndClearPendingException();",
+        "      HandleJSException(env, err.Value());",
+        "    }",
+        "  } catch (const Napi::Error& e) {",
+        "    if (env.IsExceptionPending()) {",
+        "      (void)env.GetAndClearPendingException();",
+        "    }",
+        "    HandleJSException(env, e.Value());",
+        "  }",
+        "  if (!val.IsFunction()) {",
+        "    ThrowSkipExternalError(std::string(\"Invalid function callback: \") + name);",
+        "  }",
+        "  return val.As<Napi::Function>();",
+        "}",
+        "",
+        "inline void CallJSVoidFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  SKTryCatch(env, fn, obj, args, [](Napi::Env, Napi::Value) -> void* {",
+        "    return nullptr;",
+        "  }, [](Napi::Env) {});",
+        "}",
+        "",
+        "inline double CallJSNumberFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  double out = 0.0;",
+        "  SKTryCatch(env, fn, obj, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+        "    if (!res.IsNumber()) {",
+        "      ThrowSkipExternalError(\"Invalid function return type\");",
+        "    }",
+        "    out = res.As<Napi::Number>().DoubleValue();",
+        "    return nullptr;",
+        "  }, [](Napi::Env) {});",
+        "  return out;",
+        "}",
+        "",
+        "template <typename IntT>",
+        "inline IntT CallJSIntFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  double d = CallJSNumberFunction(env, obj, name, args);",
+        "  if (!std::isfinite(d) || std::trunc(d) != d ||",
+        "      d < static_cast<double>(std::numeric_limits<IntT>::min()) ||",
+        "      d > static_cast<double>(std::numeric_limits<IntT>::max())) {",
+        "    ThrowSkipExternalError(\"Callback return value out of integer range\");",
+        "  }",
+        "  return static_cast<IntT>(d);",
+        "}",
+        "",
+        "inline uint32_t CallJSCharFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  uint32_t v = CallJSIntFunction<uint32_t>(env, obj, name, args);",
+        "  if (v > 0x10FFFFu || (v >= 0xD800u && v <= 0xDFFFu)) {",
+        "    ThrowSkipExternalError(\"Callback return value is not a valid Unicode scalar value\");",
+        "  }",
+        "  return v;",
+        "}",
+        "",
+        "inline char* CallJSStringFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  char* out = nullptr;",
+        "  SKTryCatch(env, fn, obj, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+        "    if (!res.IsString()) {",
+        "      ThrowSkipExternalError(\"Invalid function return type\");",
+        "    }",
+        "    out = ToSKString(res);",
+        "    return nullptr;",
+        "  }, [](Napi::Env) {});",
+        "  return out;",
+        "}",
+        "",
+        "inline char* CallJSNullableStringFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  char* out = nullptr;",
+        "  SKTryCatch(env, fn, obj, args, [&out](Napi::Env, Napi::Value res) -> void* {",
+        "    if (!res.IsNull() && !res.IsUndefined() && !res.IsString()) {",
+        "      ThrowSkipExternalError(\"Invalid function return type\");",
+        "    }",
+        "    out = ToNullableSKString(res);",
+        "    return nullptr;",
+        "  }, [](Napi::Env) {});",
+        "  return out;",
+        "}",
+        "",
+        "inline void* CallJSFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  return SKTryCatch(env, fn, obj, args, [](Napi::Env, Napi::Value res) -> void* {",
+        "    if (!res.IsExternal()) {",
+        "      ThrowSkipExternalError(\"Invalid function return type\");",
+        "    }",
+        "    return res.As<Napi::External<void>>().Data();",
+        "  }, [](Napi::Env) {});",
+        "}",
+        "",
+        "inline void* CallJSNullableFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Function fn = RequireJSFunction(env, obj, name);",
+        "  return SKTryCatch(env, fn, obj, args, [](Napi::Env, Napi::Value res) -> void* {",
+        "    if (res.IsNull() || res.IsUndefined()) return nullptr;",
+        "    if (!res.IsExternal()) {",
+        "      ThrowSkipExternalError(\"Invalid function return type\");",
+        "    }",
+        "    return res.As<Napi::External<void>>().Data();",
+        "  }, [](Napi::Env) {});",
+        "}",
+        "",
+        "}  // namespace skbind::napi",
+        "",
+        "#endif  // SKBIND_NAPI_GENERATED_H",
+        "",
+      ]) {
+        headerParts.push(line)
+      };
+      header = headerParts.toArray().join("\n");
+      writer.set(
+        SKStore.SID("skbind_napi.generated.h"),
+        SKStore.StringFile(header),
+      )
+    },
+  );
+
+  wasmRuntimeFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/wasm_runtime/`),
+    (_ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "meta");
+      rt = Array[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "",
+        "import type { WasmBridgeHelpers } from \"./wasm.generated.js\";",
+        "",
+        "export interface SkipWasmCoreExports {",
+        "  readonly memory: WebAssembly.Memory;",
+        "  sk_string_create(ptr: number, size: number): number;",
+        "  SKIP_String_byteSize(ptr: number): number;",
+        "  SKIP_Obstack_alloc(size: number): number;",
+        "  SKIP_new_Obstack(): number;",
+        "  SKIP_destroy_Obstack(pos: number): void;",
+        "  SKIP_initializeSkip?(): void;",
+        "}",
+        "",
+        "const utf8Encoder = new TextEncoder();",
+        "const utf8Decoder = new TextDecoder(\"utf-8\", { ignoreBOM: true });",
+        "",
+        "export function createWasmHelpers(",
+        "  core: SkipWasmCoreExports,",
+        "): WasmBridgeHelpers {",
+        "  return {",
+        "    exportString(str: string): number {",
+        "      const bytes = utf8Encoder.encode(str);",
+        "      const tmp = core.SKIP_Obstack_alloc(bytes.length) >>> 0;",
+        "      new Uint8Array(core.memory.buffer, tmp, bytes.length).set(bytes);",
+        "      return core.sk_string_create(tmp, bytes.length);",
+        "    },",
+        "    importString(ptr: number): string {",
+        "      const uptr = ptr >>> 0;",
+        "      if (uptr === 0) return \"\";",
+        "      const size = core.SKIP_String_byteSize(ptr) >>> 0;",
+        "      const buf = core.memory.buffer;",
+        "      const view = new Uint8Array(buf, uptr, size);",
+        "      const bytes =",
+        "        typeof SharedArrayBuffer !== \"undefined\" &&",
+        "        buf instanceof SharedArrayBuffer",
+        "          ? view.slice()",
+        "          : view;",
+        "      return utf8Decoder.decode(bytes);",
+        "    },",
+        "    /**",
+        "     * Execute a strictly synchronous callback inside a fresh Skip obstack.",
+        "     * Throws a TypeError at runtime if the callback returns a Promise/thenable",
+        "     * because the obstack is destroyed in finally on synchronous return.",
+        "     */",
+        "    runWithGC<T>(fn: () => T): T {",
+        "      const pos = core.SKIP_new_Obstack();",
+        "      try {",
+        "        const res = fn();",
+        "        if (",
+        "          res != null &&",
+        "          (typeof res === \"object\" || typeof res === \"function\") &&",
+        "          typeof (res as { then?: unknown }).then === \"function\"",
+        "        ) {",
+        "          throw new TypeError(",
+        "            \"runWithGC callback must be synchronous (cannot return a Promise/thenable)\",",
+        "          );",
+        "        }",
+        "        return res;",
+        "      } finally {",
+        "        core.SKIP_destroy_Obstack(pos);",
+        "      }",
+        "    },",
+        "  };",
+        "}",
+        "",
+        "export interface InstantiateWasmOptions {",
+        "  readonly envImports?: Record<string, WebAssembly.ImportValue>;",
+        "  readonly extraImports?: WebAssembly.Imports;",
+        "}",
+        "",
+        "export async function instantiateSkipWasm(",
+        "  source: ArrayBuffer | ArrayBufferView | Response,",
+        "  options: InstantiateWasmOptions = {},",
+        "): Promise<WebAssembly.Instance> {",
+        "  const imports: WebAssembly.Imports = {",
+        "    ...(options.extraImports ?? {}),",
+        "    env: {",
+        "      ...(options.extraImports?.[\"env\"] ?? {}),",
+        "      ...(options.envImports ?? {}),",
+        "    },",
+        "  };",
+        "  let result: WebAssembly.WebAssemblyInstantiatedSource;",
+        "  if (typeof Response !== \"undefined\" && source instanceof Response) {",
+        "    result = await WebAssembly.instantiateStreaming(source, imports);",
+        "  } else if (ArrayBuffer.isView(source)) {",
+        "    const view = new Uint8Array(",
+        "      source.buffer,",
+        "      source.byteOffset,",
+        "      source.byteLength,",
+        "    );",
+        "    const bytes: BufferSource =",
+        "      source.buffer instanceof ArrayBuffer",
+        "        ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)",
+        "        : view.slice();",
+        "    result = await WebAssembly.instantiate(bytes, imports);",
+        "  } else {",
+        "    result = await WebAssembly.instantiate(source as BufferSource, imports);",
+        "  }",
+        "  const core = result.instance.exports as unknown as SkipWasmCoreExports;",
+        "  core.SKIP_initializeSkip?.();",
+        "  return result.instance;",
+        "}",
+        "",
+      ].join("\n");
+      writer.set(
+        SKStore.SID("skbind_wasm_runtime.generated.ts"),
+        SKStore.StringFile(rt),
+      )
+    },
+  );
+
+  // Merge all 6 independently reactive file dirs into a single output ContextDir.
   passthrough = (
     _ctx: mutable SKStore.Context,
     writer: mutable SKStore.TWriter<SKStore.SID, SKStore.StringFile>,
@@ -2076,6 +2617,8 @@ fun graph(
     Array[
       (tsFileDir, (passthrough, None())),
       (wasmFileDir, (passthrough, None())),
+      (wasmRuntimeFileDir, (passthrough, None())),
+      (napiHeaderFileDir, (passthrough, None())),
       (napiToJsFileDir, (passthrough, None())),
       (napiFromJsFileDir, (passthrough, None())),
     ],
