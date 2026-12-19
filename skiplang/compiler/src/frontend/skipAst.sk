@@ -237,6 +237,27 @@ base class Callable_def{
           )
         }
       })
+    };
+    // Purity check: the optimizer CSEs identical calls to tracked natives
+    // unless they are @debug. An opaque @cpp_extern/@cpp_runtime native has no
+    // body the compiler can analyse, so its purity cannot be derived — it must
+    // be declared: `untracked` (side-effecting), @debug (opaque to the
+    // optimizer), or @pure (certified side-effect-free, eligible for CSE).
+    if (hasCppExtern) {
+      hasPure = this.annotations.contains("@pure");
+      hasDebug = this.annotations.contains("@debug");
+      if (hasPure && this.untracked_.isSome()) {
+        SkipError.error(
+          this.name.i0,
+          `Native ${this.what()} cannot be both @pure and untracked: @pure certifies the native is side-effect-free and eligible for CSE, while untracked excludes it`,
+        )
+      };
+      if (!hasPure && !hasDebug && this.untracked_.isNone()) {
+        SkipError.error(
+          this.name.i0,
+          `Native ${this.what()} (@cpp_extern/@cpp_runtime) must declare its purity: mark it untracked (side-effecting), @debug (opaque to the optimizer), or @pure (certified side-effect-free)`,
+        )
+      }
     }
   }
 
