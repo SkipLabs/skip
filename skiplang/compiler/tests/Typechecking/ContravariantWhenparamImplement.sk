@@ -1,0 +1,34 @@
+module Typechecking_ContravariantWhenparamImplement;
+
+trait Foo<-T> {
+  static fun bar[T: Show](): String;
+}
+
+base class BaseElem {
+  children =
+  | PlainElem()
+  | ShowElem()
+}
+
+extension class ShowElem uses Show {
+  fun toString(): String {
+    "ok"
+  }
+}
+
+class MyConcrete() uses Foo<BaseElem> {
+  static fun bar(): String {
+    "implemented"
+  }
+}
+
+fun call<T: Show, C: Foo<T>>(cls: Concrete<C>, _w: T): String {
+  cls::bar()
+}
+
+@exptest
+fun main(): void {
+  print_string(call(MyConcrete, ShowElem()))
+}
+
+module end;

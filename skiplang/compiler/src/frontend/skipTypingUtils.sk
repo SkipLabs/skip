@@ -1216,9 +1216,89 @@ fun solvableWhenparams(
   } catch {
   | SkipError.SkipErrorException _
   | Types.Exception _ ->
-    Some(false)
+    // A failed check only proves the conditions are unsatisfiable at the
+    // direct heritage arguments. Through a contravariant parent tparam the
+    // class can be upcast to instantiations of the parent at *subtypes* of
+    // those arguments, where the conditions may hold, so the method cannot
+    // be soundly omitted: report the conditions as undetermined instead.
+    if (whenclausesMentionContravariantArgs(context, cd, whenclauses)) {
+      None()
+    } else {
+      Some(false)
+    }
   | exn -> throw exn
   }
+}
+
+/* Types appearing at contravariant (`-T`) tparam positions of the class's
+ * parents. Parent maps are transitive (parents of parents are concatenated
+ * during inheritance, with tparams substituted towards the child), so this
+ * covers contravariant positions reached through intermediate classes.
+ */
+fun contravariantParentArgs(
+  context: mutable SKStore.Context,
+  cd: N.Class_def,
+): Array<N.Type_> {
+  marked = mutable Vector[];
+  collect = (parents: N.ParentMap) -> {
+    for ((pname, ptargs, _) in parents) {
+      ptparams = SkipNaming.getClassTypeInfo(context, pname).tparams;
+      for ((tp, targ) in ptparams.values().zip(ptargs.values())) {
+        (variance, _, _, _) = tp;
+        if (variance is Ast.Vminus()) {
+          marked.push(targ)
+        }
+      }
+    }
+  };
+  collect(cd.extends_);
+  collect(cd.use);
+  marked.values().collect(.Array)
+}
+
+/* Structural equality of types that ignores source ranges and strips
+ * `Tnamed`/`Tdefault` wrappers, which inheritance substitution may add
+ * around an otherwise identical type.
+ */
+fun strippedTypeEq(a: N.Type_, b: N.Type_): Bool {
+  a.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    strippedTypeEq(inner, b)
+  | _ ->
+    b.i1 match {
+    | N.Tnamed(_, inner)
+    | N.Tdefault(inner) ->
+      strippedTypeEq(a, inner)
+    | _ -> a.i1 == b.i1
+    }
+  }
+}
+
+fun typeMentionsAny(ty: N.Type_, marked: Array<N.Type_>): Bool {
+  N.type_fold(
+    (found, t) -> found || marked.any(m -> strippedTypeEq(t, m)),
+    false,
+    ty,
+  )
+}
+
+/* Whether any when-clause mentions a type sitting at a contravariant tparam
+ * position of the class's parents, in which case a failed satisfiability
+ * check at the direct arguments does not prove the conditions unreachable.
+ */
+fun whenclausesMentionContravariantArgs(
+  context: mutable SKStore.Context,
+  cd: N.Class_def,
+  whenclauses: Array<N.Whenclause>,
+): Bool {
+  marked = contravariantParentArgs(context, cd);
+  if (marked.isEmpty()) return false;
+  whenclauses.any(wc -> {
+    (lhs, rhss) = wc;
+    typeMentionsAny(lhs, marked) ||
+      rhss.any(rhs -> typeMentionsAny(rhs, marked))
+  })
 }
 
 fun isCDTparam(tps: SSet, ty: N.Type_): Bool {
