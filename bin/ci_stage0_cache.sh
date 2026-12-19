@@ -51,7 +51,8 @@ cmd_key() {
       skiplang/prelude/preamble \
       skiplang/prelude/src \
       skiplang/prelude/Makefile \
-      skiplang/prelude/build.sk
+      skiplang/prelude/Skargo.toml \
+      skiplang/prelude/profiles.toml
   } | sha256sum | cut -d' ' -f1
 }
 
@@ -65,7 +66,7 @@ cmd_refresh() {
       -exec env TZ=UTC touch -t "$TS_SRC" {} +
   fi
   for f in skiplang/compiler/Makefile skiplang/prelude/Makefile \
-    skiplang/prelude/build.sk skiplang/prelude/Skargo.toml \
+    skiplang/prelude/profiles.toml skiplang/prelude/Skargo.toml \
     skiplang/prelude/Skargo.lock; do
     if [ -f "$f" ]; then
       touch_utc "$TS_SRC" "$f"

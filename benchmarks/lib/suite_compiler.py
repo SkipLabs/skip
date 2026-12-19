@@ -831,7 +831,8 @@ register(
         source_paths=[
             "skiplang/compiler/src/driver/compile.sk",
             "skiplang/compiler/src/backend/Link.sk",
-            "skiplang/prelude/build.sk",
+            "skiplang/prelude/Skargo.toml",
+            "skiplang/prelude/profiles.toml",
             "skiplang/prelude/preamble/preamble32.ll",
         ],
         prs=[1731, 1912, 1918, 2039],

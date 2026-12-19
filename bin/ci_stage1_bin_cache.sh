@@ -41,7 +41,7 @@ cmd_key_skc() {
       skiplang/compiler/tools/compiler_inputs.sh \
       skiplang/prelude/Skargo.toml \
       skiplang/prelude/Skargo.lock \
-      skiplang/prelude/build.sk \
+      skiplang/prelude/profiles.toml \
       skiplang/prelude/Makefile \
       skiplang/prelude/src \
       skiplang/prelude/preamble \

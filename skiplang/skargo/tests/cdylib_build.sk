@@ -215,6 +215,7 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
     Path.join(check_dir, "Skargo.toml"),
     `[package]\nname = "cdylibcheck"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ndepcheck = { path = "../depcheck" }\n\n[[bin]]\nname = "checkbin"\nmain = "CdylibCheck.main"\n\n[lib]\ntype = ["cdylib"]\n`,
   );
+  write_file(Path.join(check_dir, "build.sk"), "fun main(): void { void }\n");
   write_file(
     Path.join(check_dir, "src/lib.sk"),
     "module CdylibCheck;\nfun exported(): Int { DepCheck.base() + 2 }\nuntracked fun main(): void { print_raw(exported().toString()) }\nmodule end;\n",
@@ -249,7 +250,7 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
     check.stderr,
   );
   T.expectEq(
-    count_lines_containing(check.stderr, "[build-script-std]"),
+    count_lines_containing(check.stderr, "[build-script-cdylibcheck]"),
     2,
     check.stderr,
   )

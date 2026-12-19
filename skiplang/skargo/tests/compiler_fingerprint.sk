@@ -140,6 +140,7 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
 
   real_skc = resolve_skc();
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  cc = Path.join(Path.dirname(kManifestDir), "cc");
   root = Path.join(kManifestDir, "target", "it-compiler-fingerprint");
   T.expectTrue(
     System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
@@ -154,8 +155,9 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
 
   write_file(
     Path.join(app_dir, "Skargo.toml"),
-    `[package]\nname = "fp-probe"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+    `[package]\nname = "fp-probe"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[build-dependencies]\ncc = { path = "${cc}" }\n`,
   );
+  write_file(Path.join(app_dir, "build.sk"), "fun main(): void { void }\n");
   write_file(
     Path.join(app_dir, "src/lib.sk"),
     "module FpProbe;\nfun value(): Int { 42 }\nmodule end;\n",

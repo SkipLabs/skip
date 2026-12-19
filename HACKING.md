@@ -109,7 +109,7 @@ additionally set `RETAG_TARGET_TAG=core` with
 
 The image's stage0 toolchain is built by `make STAGE=0` in the root
 `Dockerfile` from `skiplang/compiler` **and the prelude it builds**, so all of
-`skiplang/prelude/` — `src/`, `build.sk`, `Makefile`, `runtime/`,
+`skiplang/prelude/` — `src/`, `Skargo.toml`, `profiles.toml`, `Makefile`, `runtime/`,
 `libbacktrace/` — is an image input, not just the runtime. A std API change
 like #1743 lands green (its own jobs use the candidate toolchain) but leaves
 the published `libstd.sklib` stale, and every later PR whose jobs use the

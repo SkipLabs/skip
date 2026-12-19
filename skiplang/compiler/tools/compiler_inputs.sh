@@ -15,7 +15,7 @@ list_files() {
       Skargo.toml \
       tools/compiler_inputs.sh \
       ../prelude/Skargo.toml \
-      ../prelude/build.sk \
+      ../prelude/profiles.toml \
       ../prelude/Makefile \
       ../prelude/runtime/Makefile \
       ../cli/Skargo.toml \
