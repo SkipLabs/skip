@@ -123,7 +123,7 @@ fun testSkapiJsonRpcTypedRpcAndProtoSpec(): void {
       rt.dispatchJsonRpc(
         `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":1},{"jsonrpc":"2.0","method":"getItem","params":{"key":"y"},"id":2}]`,
         Map[],
-        1,
+        Some(1),
       ),
     ).expectObject();
     T.expectEq(overBatch["error"].expectObject()["code"].expectInt(), -32600);
@@ -783,6 +783,520 @@ fun testWave9ProtoSpecKeywordsUnderscoresAndDeterminism(): void {
   | _ -> !colFailed = true
   };
   T.expectTrue(colFailed)
+}
+
+@test
+fun testWave9JsonRpcBatchSizeAndDepthLimits(): void {
+  // 1. maxJsonRpcBatchSize from RequestLimits is used as the default batch cap.
+  b = Skapi.ServiceBuilder::create("rpc-batch", "1.0.0", "batch limits", _ ~>
+    0
+  ).limits(Skapi.RequestLimits{maxJsonRpcBatchSize => Some(2)});
+  _ = b.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rt = b.build().open{};
+  try {
+    // Batch of 2 succeeds (at the limit).
+    okBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2}]`,
+      ),
+    ).expectArray();
+    T.expectEq(okBatch.value.size(), 2);
+
+    // Batch of 3 exceeds the RequestLimits default of 2.
+    overBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2},{"jsonrpc":"2.0","method":"echo","params":{"key":"c"},"id":3}]`,
+      ),
+    ).expectObject();
+    T.expectEq(overBatch["error"].expectObject()["code"].expectInt(), -32600);
+    T.expectTrue(
+      overBatch["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("exceeds limit 2"),
+    );
+
+    // Call-site maxBatchSize overrides the RequestLimits default.
+    overrideBatch = JSON.decode(
+      rt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1},{"jsonrpc":"2.0","method":"echo","params":{"key":"b"},"id":2},{"jsonrpc":"2.0","method":"echo","params":{"key":"c"},"id":3}]`,
+        Map[],
+        Some(5),
+      ),
+    ).expectArray();
+    T.expectEq(overrideBatch.value.size(), 3);
+  } finally {
+    rt.close()
+  };
+
+  // 2. maxJsonRpcDepth rejects deeply nested payloads before JSON.decode.
+  bDepth = Skapi.ServiceBuilder::create("rpc-depth", "1.0.0", "depth", _ ~>
+    0
+  ).limits(Skapi.RequestLimits{maxJsonRpcDepth => Some(4)});
+  _ = bDepth.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rtDepth = bDepth.build().open{};
+  try {
+    // Depth 3 (object > params > object) is within the limit of 4.
+    okResp = JSON.decode(
+      rtDepth.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(okResp["result"].expectString(), "a");
+
+    // A payload nested deeper than 4 is rejected with -32600.
+    // Build a deeply nested JSON array: [[[[[1]]]]] has depth 5.
+    deepPayload = "[[[[[" + "1" + "]]]]]";
+    deepResp = JSON.decode(rtDepth.dispatchJsonRpc(deepPayload)).expectObject();
+    T.expectEq(deepResp["error"].expectObject()["code"].expectInt(), -32600);
+    T.expectTrue(
+      deepResp["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("nesting depth"),
+    );
+
+    // Depth within strings does not count (brackets inside strings ignored).
+    strResp = JSON.decode(
+      rtDepth.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"[[[[[[]]]]]]"},"id":2}`,
+      ),
+    ).expectObject();
+    T.expectEq(strResp["result"].expectString(), "[[[[[[]]]]]]");
+  } finally {
+    rtDepth.close()
+  };
+
+  // 3. When maxJsonRpcDepth is None() (unlimited), deep payloads parse normally.
+  bUnlim = Skapi.ServiceBuilder::create("rpc-unlim", "1.0.0", "unlim", _ ~> 0);
+  _ = bUnlim.query(
+    "echo",
+    "Echo",
+    Array[
+      Skapi.ParamSpec{name => "key", kind => Skapi.PString(), required => true},
+    ],
+    (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+  );
+  rtUnlim = bUnlim.build().open{};
+  try {
+    // No depth limit: a deeply nested array parses as a batch (each non-object
+    // item yields its own -32600), NOT rejected upfront with a depth error.
+    raw = rtUnlim.dispatchJsonRpc("[[[[[1]]]]]");
+    T.expectTrue(
+      raw.startsWith("["),
+      `expected batch array response, got: ${raw}`,
+    );
+    T.expectFalse(raw.contains("nesting depth"))
+  } finally {
+    rtUnlim.close()
+  }
+}
+
+@test
+fun testWave9ProtoSpecAsyncMutationJobStatus(): void {
+  // 1. Service with AsyncMutationOp gets GetJob RPC + JobRecord/JobError messages.
+  b = Skapi.ServiceBuilder::create("async-svc", "1.0.0", "async", _ ~> 0);
+  _ = b
+    .asyncMutation(
+      "startJob",
+      "Start an async job",
+      Array[
+        Skapi.ParamSpec{
+          name => "input",
+          kind => Skapi.PString(),
+          required => true,
+        },
+      ],
+      (_, _, _, _) ~> Success(Skapi.OpResponse::accepted("job-123")),
+    )
+    .query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  svc = b.build();
+  spec = svc.protoSpec();
+  T.expectTrue(
+    spec.contains(`  rpc GetJob(GetJobRequest) returns (JobRecord);`),
+  );
+  T.expectTrue(spec.contains(`message GetJobRequest {`));
+  T.expectTrue(spec.contains(`  string job_id = 1;`));
+  T.expectTrue(spec.contains(`message JobRecord {`));
+  T.expectTrue(spec.contains(`  string job_id = 1;`));
+  T.expectTrue(spec.contains(`  string operation = 2;`));
+  T.expectTrue(spec.contains(`  string status = 3;`));
+  T.expectTrue(spec.contains(`  optional string owner = 4;`));
+  T.expectTrue(spec.contains(`  optional string result_json = 5;`));
+  T.expectTrue(spec.contains(`  optional JobError error = 6;`));
+  T.expectTrue(spec.contains(`message JobError {`));
+  T.expectTrue(spec.contains(`  int32 status = 1;`));
+  T.expectTrue(spec.contains(`  string code = 2;`));
+  T.expectTrue(spec.contains(`  string message = 3;`));
+
+  // 2. Service without AsyncMutationOp does NOT get GetJob RPC.
+  bNoAsync = Skapi.ServiceBuilder::create("no-async", "1.0.0", "noasync", _ ~>
+    0
+  );
+  _ = bNoAsync.query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  specNoAsync = bNoAsync.build().protoSpec();
+  T.expectFalse(specNoAsync.contains("GetJob"));
+  T.expectFalse(specNoAsync.contains("JobRecord"));
+  T.expectFalse(specNoAsync.contains("JobError"));
+
+  // 3. Operation named `get_job` (PascalCase `GetJob`) collides with built-in RPC.
+  bCollide = Skapi.ServiceBuilder::create("collide", "1.0.0", "collide", _ ~>
+    0
+  );
+  _ = bCollide
+    .asyncMutation("startJob", "Start", Array[], (_, _, _, _) ~>
+      Success(Skapi.OpResponse::accepted("j"))
+    )
+    .query("get_job", "collides", Array[], (_, _, _) ~> Success(JSON.Null()));
+  collideFailed = false;
+  try {
+    _ = bCollide.build().protoSpec()
+  } catch {
+  | _ -> !collideFailed = true
+  };
+  T.expectTrue(collideFailed, "expected GetJob name collision to be rejected");
+
+  // 4. Service named `jobRecord` (PascalCase `JobRecord`) collides with built-in message.
+  bMsgCollide = Skapi.ServiceBuilder::create("jobRecord", "1.0.0", "mc", _ ~>
+    0
+  );
+  _ = bMsgCollide.asyncMutation("startJob", "Start", Array[], (_, _, _, _) ~>
+    Success(Skapi.OpResponse::accepted("j"))
+  );
+  msgCollideFailed = false;
+  try {
+    _ = bMsgCollide.build().protoSpec()
+  } catch {
+  | _ -> !msgCollideFailed = true
+  };
+  T.expectTrue(
+    msgCollideFailed,
+    "expected JobRecord message name collision to be rejected",
+  )
+}
+
+@test
+fun testWave9ProtoSpecDocComments(): void {
+  b = Skapi.ServiceBuilder::create("doc-svc", "1.0.0", "docs", _ ~> 0);
+  _ = b.query(
+    "getItem",
+    "Fetch an item by key",
+    Array[
+      Skapi.ParamSpec{
+        name => "key",
+        kind => Skapi.PString(),
+        required => true,
+        description => "The item key",
+      },
+      Skapi.ParamSpec{
+        name => "verbose",
+        kind => Skapi.PBool(),
+        required => false,
+        description => "Enable verbose output",
+      },
+      Skapi.ParamSpec{
+        name => "noDesc",
+        kind => Skapi.PInt(),
+        required => false,
+      },
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  spec = b.build().protoSpec();
+
+  // Operation description appears as a // comment before the rpc line.
+  T.expectTrue(spec.contains("  // Fetch an item by key\n  rpc GetItem("));
+
+  // Parameter descriptions appear as // comments before their fields.
+  T.expectTrue(spec.contains("  // The item key\n  string key = 1;"));
+  T.expectTrue(
+    spec.contains("  // Enable verbose output\n  optional bool verbose = 2;"),
+  );
+
+  // Parameters without descriptions get no comment line.
+  T.expectTrue(spec.contains("  optional int64 noDesc = 3;"));
+  T.expectFalse(spec.contains("// \n  optional int64 noDesc"));
+
+  // Descriptions with newlines/tabs are collapsed to single-line comments.
+  bMulti = Skapi.ServiceBuilder::create("multi-doc", "1.0.0", "md", _ ~> 0);
+  _ = bMulti.query(
+    "op",
+    "Line one\nLine two\twith tab",
+    Array[
+      Skapi.ParamSpec{
+        name => "p",
+        kind => Skapi.PString(),
+        description => "Param\nwith\nnewlines",
+      },
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  specMulti = bMulti.build().protoSpec();
+  T.expectTrue(specMulti.contains("// Line one Line two with tab"));
+  T.expectTrue(specMulti.contains("// Param with newlines"));
+  // No raw newlines inside comment content (each comment is one line).
+  T.expectFalse(specMulti.contains("Line one\nLine two"));
+}
+
+@test
+fun testWave9AnyServiceRuntimeRpcExposure(): void {
+  svc = buildWave8DemoService();
+
+  // protoSpec is accessible through the AnyReactiveService base class.
+  anySvc: Skapi.AnyReactiveService = Skapi.TypedReactiveService(svc);
+  protoViaBase = anySvc.protoSpec();
+  T.expectTrue(protoViaBase.contains(`syntax = "proto3";`));
+  T.expectTrue(protoViaBase.contains(`service DemoService {`));
+  protoCustom = anySvc.protoSpec(Some("acme.v1"));
+  T.expectTrue(protoCustom.contains(`package acme.v1;`));
+
+  rt = svc.open{};
+  try {
+    // dispatchJsonRpc and dispatchRpc are accessible through AnyServiceRuntime.
+    anyRt: mutable Skapi.AnyServiceRuntime = rt;
+
+    jsonResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"x"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(jsonResp["id"].expectInt(), 1);
+
+    // First create an item via the base-class dispatchJsonRpc.
+    createResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"base","value":42},"id":2}`,
+      ),
+    ).expectObject();
+    T.expectEq(createResp["result"].expectObject()["stored"].expectInt(), 42);
+
+    // dispatchRpc through the base class.
+    rpcResp = anyRt.dispatchRpc(
+      Skapi.RpcRequest(
+        "base-1",
+        "getItem",
+        Skapi.Params(Map["key" => JSON.String("base")]),
+      ),
+    );
+    T.expectEq(rpcResp.status, 200);
+
+    // Batch size override through the base class.
+    batchResp = JSON.decode(
+      anyRt.dispatchJsonRpc(
+        `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"base"},"id":3}]`,
+        Map[],
+        Some(10),
+      ),
+    ).expectArray();
+    T.expectEq(batchResp.value.size(), 1);
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave9AbiDispatchJsonRpcAndProtoSpec(): void {
+  svc = buildWave8DemoService();
+  svcAlias = `abi_rpc_${Time.time_ns()}`;
+  Skapi.registerEmbeddedService(svc, Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+
+    // 1. skapi_dispatch_jsonrpc: successful call.
+    callEnv = JSON.decode(
+      Skapi.abiDispatchJsonRpc(
+        hid,
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"abi","value":7},"id":1}`,
+        "{}",
+      ),
+    ).expectObject();
+    T.expectTrue(callEnv["ok"].expectBool());
+    inner = JSON.decode(callEnv["result"].expectString()).expectObject();
+    T.expectEq(inner["result"].expectObject()["stored"].expectInt(), 7);
+
+    // 2. skapi_dispatch_jsonrpc: parse error surfaces as JSON-RPC error string.
+    errEnv = JSON.decode(
+      Skapi.abiDispatchJsonRpc(hid, "{not-json", "{}"),
+    ).expectObject();
+    T.expectTrue(errEnv["ok"].expectBool());
+    errInner = JSON.decode(errEnv["result"].expectString()).expectObject();
+    T.expectEq(errInner["error"].expectObject()["code"].expectInt(), -32700);
+
+    // 3. skapi_dispatch_jsonrpc: invalid headersJson returns a structured error.
+    badHdrs = JSON.decode(
+      Skapi.abiDispatchJsonRpc(hid, "{}", "not-json"),
+    ).expectObject();
+    T.expectFalse(badHdrs["ok"].expectBool());
+    T.expectEq(badHdrs["error"].expectObject()["status"].expectInt(), 400);
+
+    // 4. skapi_dispatch_jsonrpc: headers are forwarded (auth failure).
+    authEnv = JSON.decode(
+      Skapi.abiDispatchJsonRpc(
+        hid,
+        `{"jsonrpc":"2.0","method":"deleteItem","params":{"key":"abi"},"id":2}`,
+        "{}",
+      ),
+    ).expectObject();
+    T.expectTrue(authEnv["ok"].expectBool());
+    authInner = JSON.decode(authEnv["result"].expectString()).expectObject();
+    T.expectEq(authInner["error"].expectObject()["code"].expectInt(), -32001);
+
+    // 5. skapi_dispatch_jsonrpc: unknown handle returns structured error.
+    badHandle = JSON.decode(
+      Skapi.abiDispatchJsonRpc(UInt32::truncate(99999), "{}", "{}"),
+    ).expectObject();
+    T.expectFalse(badHandle["ok"].expectBool());
+    T.expectEq(badHandle["error"].expectObject()["status"].expectInt(), 404);
+
+    // 6. skapi_proto_spec: returns the proto spec string.
+    protoEnv = JSON.decode(Skapi.abiProtoSpec(hid, "")).expectObject();
+    T.expectTrue(protoEnv["ok"].expectBool());
+    protoText = protoEnv["result"].expectString();
+    T.expectTrue(protoText.contains(`syntax = "proto3";`));
+    T.expectTrue(protoText.contains(`service DemoService {`));
+
+    // 7. skapi_proto_spec: custom package name.
+    protoCustom = JSON.decode(
+      Skapi.abiProtoSpec(hid, "acme.v1"),
+    ).expectObject();
+    T.expectTrue(protoCustom["ok"].expectBool());
+    T.expectTrue(
+      protoCustom["result"].expectString().contains(`package acme.v1;`),
+    );
+
+    // 8. skapi_proto_spec: invalid package name returns structured error.
+    protoBad = JSON.decode(Skapi.abiProtoSpec(hid, "bad-pkg")).expectObject();
+    T.expectFalse(protoBad["ok"].expectBool());
+
+    // 9. skapi_proto_spec: unknown handle returns structured error.
+    protoBadHandle = JSON.decode(
+      Skapi.abiProtoSpec(UInt32::truncate(99999), ""),
+    ).expectObject();
+    T.expectFalse(protoBadHandle["ok"].expectBool());
+    T.expectEq(
+      protoBadHandle["error"].expectObject()["status"].expectInt(),
+      404,
+    );
+
+    _ = JSON.decode(Skapi.abiClose(hid)).expectObject()
+  } finally {
+    _ = Skapi.unregisterEmbeddedService(svcAlias)
+  }
+}
+
+@test
+fun testWave9HttpRpcEndpoint(): void {
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    // 1. POST /rpc with a single JSON-RPC request returns 200 + JSON body.
+    resp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `{"jsonrpc":"2.0","method":"createItem","params":{"key":"http","value":99},"id":1}`,
+      "application/json",
+    );
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "application/json");
+    body = JSON.decode(resp.body).expectObject();
+    T.expectEq(body["result"].expectObject()["stored"].expectInt(), 99);
+
+    // 2. GET /rpc returns 405 with Allow: POST.
+    getResp = rt.dispatchHttp("GET", "/rpc", Map[], "", "application/json");
+    T.expectEq(getResp.status, 405);
+    T.expectEq(getResp.headers.maybeGet("Allow").default(""), "POST");
+
+    // 3. POST /rpc with wrong Content-Type returns 415.
+    ctResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `{"jsonrpc":"2.0","method":"getItem","params":{"key":"http"},"id":2}`,
+      "text/plain",
+    );
+    T.expectEq(ctResp.status, 415);
+
+    // 4. POST /rpc with all-notification batch returns 204 No Content.
+    notifResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `[{"jsonrpc":"2.0","method":"createItem","params":{"key":"n1","value":1}},{"jsonrpc":"2.0","method":"createItem","params":{"key":"n2","value":2}}]`,
+      "application/json",
+    );
+    T.expectEq(notifResp.status, 204);
+    T.expectEq(notifResp.body, "");
+
+    // 5. POST /rpc with a batch returns 200 + JSON array.
+    batchResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      `[{"jsonrpc":"2.0","method":"getItem","params":{"key":"http"},"id":3},{"jsonrpc":"2.0","method":"getItem","params":{"key":"n1"},"id":4}]`,
+      "application/json",
+    );
+    T.expectEq(batchResp.status, 200);
+    batchArr = JSON.decode(batchResp.body).expectArray();
+    T.expectEq(batchArr.value.size(), 2);
+
+    // 6. POST /rpc with parse error returns 200 + JSON-RPC error object.
+    parseResp = rt.dispatchHttp(
+      "POST",
+      "/rpc",
+      Map[],
+      "{not-json",
+      "application/json",
+    );
+    T.expectEq(parseResp.status, 200);
+    parseBody = JSON.decode(parseResp.body).expectObject();
+    T.expectEq(parseBody["error"].expectObject()["code"].expectInt(), -32700);
+
+    // 7. /rpc route is reserved: user operations cannot claim it.
+    bReserved = Skapi.ServiceBuilder::create("rpc-reserved", "1.0.0", "r", _ ~>
+      0
+    );
+    _ = bReserved.query("myOp", "op", Array[], (_, _, _) ~>
+      Success(JSON.Null())
+    ){httpPath => Some("/rpc")};
+    reservedFailed = false;
+    try {
+      _ = bReserved.build()
+    } catch {
+    | _ -> !reservedFailed = true
+    };
+    T.expectTrue(
+      reservedFailed,
+      "expected /rpc route collision to be rejected",
+    );
+
+    // 8. OpenAPI spec includes the /rpc endpoint.
+    openapi = JSON.decode(svc.openApiJson()).expectObject();
+    paths = openapi["paths"].expectObject();
+    T.expectTrue(paths.value.containsKey("/rpc"));
+    rpcOp = paths.value["/rpc"].expectObject().value["post"].expectObject();
+    T.expectEq(rpcOp["operationId"].expectString(), "jsonRpc");
+  } finally {
+    rt.close()
+  }
 }
 
 module end;

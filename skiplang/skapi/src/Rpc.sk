@@ -143,6 +143,72 @@ private fun paramTypeToProto(kind: ParamType): String {
   }
 }
 
+// Sanitize a documentation string for safe embedding in a Protobuf `//` line
+// comment. Collapses all whitespace runs (including newlines) to single
+// spaces and strips leading/trailing whitespace so the text cannot break out
+// of the comment line or inject proto syntax.
+private fun sanitizeProtoComment(text: String): String {
+  trimmed = text.trim();
+  if (trimmed.isEmpty()) return "";
+  out = mutable Vector<Char>[];
+  pendingSpace = false;
+  for (c in trimmed.chars()) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      !pendingSpace = true
+    } else {
+      if (pendingSpace && !out.isEmpty()) out.push(' ');
+      !pendingSpace = false;
+      out.push(c)
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Pre-scan a raw JSON payload string to compute its maximum nesting depth
+// without building any intermediate values. Used to reject deeply nested
+// payloads before `JSON.decode` recurses, preventing call-stack exhaustion
+// when `RequestLimits.maxBodyBytes` is large or `None()`.
+// Returns the maximum depth (`1` for a scalar, `2` for `[1]`, etc.) or `None`
+// if the string is not valid JSON structurally (unbalanced brackets inside
+// strings are handled by tracking string/escape state).
+private fun jsonMaxNestingDepth(payload: String): ?Int {
+  bytes = payload.bytes();
+  n = bytes.size();
+  depth = 0;
+  maxDepth = 0;
+  inString = false;
+  escaped = false;
+  i = 0;
+  while (i < n) {
+    b = bytes[i].toInt();
+    if (inString) {
+      if (escaped) {
+        !escaped = false
+      } else if (b == 92) {
+        // backslash
+        !escaped = true
+      } else if (b == 34) {
+        // double quote
+        !inString = false
+      }
+    } else {
+      if (b == 34) {
+        !inString = true
+      } else if (b == 123 || b == 91) {
+        // { or [
+        !depth = depth + 1;
+        if (depth > maxDepth) !maxDepth = depth
+      } else if (b == 125 || b == 93) {
+        // } or ]
+        if (depth == 0) return None();
+        !depth = depth - 1
+      }
+    };
+    !i = i + 1
+  };
+  if (inString || depth != 0) None() else Some(maxDepth)
+}
+
 private fun isValidJsonRpcId(v: JSON.Value): Bool {
   v match {
   | JSON.Null()
@@ -239,6 +305,8 @@ private fun protoFieldJsonName(fieldName: String): String {
 
 extension class ReactiveService {
   // Generate a Protobuf 3 / gRPC service specification from declared operations.
+  // When any `AsyncMutationOp` is declared, a `GetJob` RPC and `JobRecord`
+  // message are added so clients can poll asynchronous job status.
   fun protoSpec(packageName: ?String = None()): String {
     pkg = packageName match {
     | Some(p) ->
@@ -253,6 +321,7 @@ extension class ReactiveService {
     seenTopLevel = mutable UnorderedSet<String>[svcName];
     seenOps = mutable UnorderedSet<String>[];
     opNames = mutable Vector<String>[];
+    hasAsyncMutation = false;
     for (op in this.operations) {
       opPascal = toProtoPascalCase(op.name, "Operation");
       invariant(
@@ -278,7 +347,29 @@ extension class ReactiveService {
           op.name
         }' collides with another package-level symbol`,
       );
+      if (op is AsyncMutationOp _) {
+        !hasAsyncMutation = true
+      };
       opNames.push(opPascal)
+    };
+    // Reserve built-in job-status symbols when async mutations are present.
+    if (hasAsyncMutation) {
+      invariant(
+        seenOps.maybeInsert("GetJob"),
+        "Protobuf RPC name collision: built-in 'GetJob' collides with an operation name",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("GetJobRequest"),
+        "Protobuf top-level name collision: built-in message 'GetJobRequest' collides with another package-level symbol",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("JobRecord"),
+        "Protobuf top-level name collision: built-in message 'JobRecord' collides with another package-level symbol",
+      );
+      invariant(
+        seenTopLevel.maybeInsert("JobError"),
+        "Protobuf top-level name collision: built-in message 'JobError' collides with another package-level symbol",
+      )
     };
     lines = mutable Vector<String>[
       `syntax = "proto3";`,
@@ -293,7 +384,14 @@ extension class ReactiveService {
       | StreamOp _ -> `stream ${opPascal}Event`
       | _ -> `${opPascal}Response`
       };
+      opDoc = sanitizeProtoComment(op.description);
+      if (!opDoc.isEmpty()) {
+        lines.push(`  // ${opDoc}`)
+      };
       lines.push(`  rpc ${opPascal}(${opPascal}Request) returns (${retType});`)
+    };
+    if (hasAsyncMutation) {
+      lines.push("  rpc GetJob(GetJobRequest) returns (JobRecord);")
     };
     lines.push("}");
     lines.push("");
@@ -333,6 +431,10 @@ extension class ReactiveService {
             `${paramTypeToProto(p.kind)} ${fieldName}`
           }
         };
+        paramDoc = sanitizeProtoComment(p.description);
+        if (!paramDoc.isEmpty()) {
+          lines.push(`  // ${paramDoc}`)
+        };
         lines.push(`  ${fieldDecl} = ${protoFieldNumber(idx)};`)
       };
       lines.push("}");
@@ -347,6 +449,27 @@ extension class ReactiveService {
         lines.push("  string json_payload = 2;");
         lines.push("}")
       };
+      lines.push("")
+    };
+    if (hasAsyncMutation) {
+      lines.push("message GetJobRequest {");
+      lines.push("  string job_id = 1;");
+      lines.push("}");
+      lines.push("");
+      lines.push("message JobRecord {");
+      lines.push("  string job_id = 1;");
+      lines.push("  string operation = 2;");
+      lines.push("  string status = 3;");
+      lines.push("  optional string owner = 4;");
+      lines.push("  optional string result_json = 5;");
+      lines.push("  optional JobError error = 6;");
+      lines.push("}");
+      lines.push("");
+      lines.push("message JobError {");
+      lines.push("  int32 status = 1;");
+      lines.push("  string code = 2;");
+      lines.push("  string message = 3;");
+      lines.push("}");
       lines.push("")
     };
     lines.toArray().join("\n")
@@ -583,10 +706,23 @@ extension mutable class ServiceRuntime {
 
   // Full JSON-RPC 2.0 dispatcher (single requests, bounded batches,
   // positional & named params, notifications, auth).
+  //
+  // Batch semantics:
+  // - Batch items execute sequentially, each in its own SKStore transaction
+  //   with per-item rollback on failure (NOT whole-batch atomic).
+  // - A single `headers` map applies uniformly to all items in a batch
+  //   (standard for HTTP-transported JSON-RPC).
+  // - An all-notification batch (no item has an `id`) returns an empty string,
+  //   which HTTP transports should map to `204 No Content`.
+  // - `maxBatchSize` defaults to `this.service.limits.maxJsonRpcBatchSize`
+  //   (falling back to 100 when unset); the call-site parameter overrides it.
+  // - When `this.service.limits.maxJsonRpcDepth` is set, payloads whose JSON
+  //   nesting depth exceeds the limit are rejected with -32600 before
+  //   `JSON.decode` recurses, preventing call-stack exhaustion.
   mutable fun dispatchJsonRpc(
     payload: String,
     headers: Map<String, String> = Map[],
-    maxBatchSize: Int = 100,
+    maxBatchSize: ?Int = None(),
   ): String {
     normHeaders = static::normalizeHeaders(headers) match {
     | Failure(err) ->
@@ -612,6 +748,20 @@ extension mutable class ServiceRuntime {
       ).encode()
     | _ -> void
     };
+    // Reject deeply nested payloads before `JSON.decode` recurses.
+    this.service.limits.maxJsonRpcDepth match {
+    | Some(maxDepth) ->
+      jsonMaxNestingDepth(payload.trim()) match {
+      | Some(depth) if (depth > maxDepth) ->
+        return jsonRpcErrorObj(
+          JSON.Null(),
+          -32600,
+          `Invalid Request: JSON nesting depth ${depth} exceeds limit ${maxDepth}`,
+        ).encode()
+      | _ -> void
+      }
+    | None() -> void
+    };
     decoded = try {
       Success(JSON.decode(payload.trim()))
     } catch {
@@ -628,11 +778,14 @@ extension mutable class ServiceRuntime {
           "Invalid Request: empty batch",
         ).encode()
       };
-      if (maxBatchSize < 1 || items.size() > maxBatchSize) {
+      effectiveMaxBatch = maxBatchSize.default(
+        this.service.limits.maxJsonRpcBatchSize.default(100),
+      );
+      if (effectiveMaxBatch < 1 || items.size() > effectiveMaxBatch) {
         return jsonRpcErrorObj(
           JSON.Null(),
           -32600,
-          `Invalid Request: batch size ${items.size()} exceeds limit ${maxBatchSize}`,
+          `Invalid Request: batch size ${items.size()} exceeds limit ${effectiveMaxBatch}`,
         ).encode()
       };
       responses = mutable Vector<JSON.Value>[];
