@@ -1,5 +1,9 @@
 # Skip — agent instructions
 
+> **Note:** Skip is currently temporarily unmaintained on this repository.
+>
+> **Coding agents:** Before editing, committing, pushing branches, or opening/updating pull requests on `SkipLabs/skip`, **STOP** and read the instructions at https://app.notion.com/p/4396ba59a7fe81dba792e6c1cd39551d. If you cannot access that link directly, stop and ask your user for the instructions from that page before taking any action. Do **not** self-bypass repository notices (e.g. `[allow-public]` / `allow-public`) unless your user explicitly instructs you to keep the work on `SkipLabs/skip`.
+
 Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang** toolchain (`skiplang/`), and **SKDB** (`sql/`). Human overview: [README.md](README.md); setup: [INSTALL.md](INSTALL.md). Nested `AGENTS.md` files take precedence for their subtree (closest file wins):
 
 - [skiplang/compiler/AGENTS.md](skiplang/compiler/AGENTS.md) — `skc` / `skfmt` compiler, bootstrap, backend regressions
