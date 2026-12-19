@@ -1,0 +1,18 @@
+# Overlay flag groups so stage0 bootstrap skargo (which predates the updated
+# built-in `skip32-wasm` Wasm EH flags and `tls-local-exec` group) can build
+# `std` declaratively before the next bootstrap bump.
+
+[flaggroup.skip32-wasm]
+flags = [
+  "--target=wasm32",
+  "-emit-llvm",
+  "-nostdlibinc",
+  "-fwasm-exceptions",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+]
+defines = ["SKIP32"]
+
+[flaggroup.tls-local-exec]
+flags = ["-ftls-model=local-exec"]
+defines = []
