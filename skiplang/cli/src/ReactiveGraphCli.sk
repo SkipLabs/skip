@@ -299,19 +299,27 @@ class ReactiveGraphCli private () {
     )
   }
 
+  // `collect` is forwarded to the underlying `SKStore.GraphContext.mountLazy`
+  // call. Keep the default `true` for normal use; pass `collect => false` in
+  // long-lived watch loops that read many transient paths so the consumer
+  // context does not record per-key lazy gets for files that are no longer
+  // watched (reads still track dependencies and hit the producer-warmed
+  // snapshot either way).
   static fun bindFs(
     g: mutable SKStore.GraphContext,
     upstreams: readonly Map<String, SKStore.Context>,
     mountName: SKStore.DirName = kCliFsDir,
     cwdMountName: ?SKStore.DirName = None(),
-  ): MountedFsHandle {
+  ){
+    collect: Bool = true,
+  }: MountedFsHandle {
     ml = g.mountLazy(
       mountName,
       upstreams[kCliInputsStage],
       kCliFsDir,
       SKStore.SID::keyType,
       FsEntry::type,
-    );
+    ){collect => collect};
     cwdH = cwdMountName.map(cm ->
       g.mountFeed(
         cm,

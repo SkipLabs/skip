@@ -115,7 +115,17 @@ fun testReactiveCliDurabilityAndCapacityParsing(): void {
   T.expectTrue(
     blankSlot,
     "whitespace-only --slot must throw InvalidArgumentError",
-  )
+  );
+
+  // Leading/trailing whitespace on --slot is trimmed before use.
+  (d4, s4) = Cli.ReactiveCli::durabilityFromArgs(
+    Cli.parseArgsFrom(
+      cmd,
+      Array["--state-db", "/tmp/demo.db", "--slot", "  worker2  "],
+    ),
+  );
+  T.expectEq(s4, Some("worker2"));
+  T.expectEq(d4, SKStore.Persistent("/tmp/demo.db", None(), None()))
 }
 
 @test

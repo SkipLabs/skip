@@ -98,9 +98,9 @@ class ReactiveCli private () {
         throw InvalidArgumentError("--state-db (empty path)")
       }
     });
-    slotOpt = args.maybeGetString("slot", false);
-    slotOpt.each(rawSlot -> {
-      if (rawSlot.trim().isEmpty()) {
+    slotOpt = args.maybeGetString("slot", false).map(rawSlot -> rawSlot.trim());
+    slotOpt.each(slot -> {
+      if (slot.isEmpty()) {
         throw InvalidArgumentError("--slot (empty slot name)")
       }
     });

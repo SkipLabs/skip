@@ -920,4 +920,77 @@ fun testReactiveGraphCliTouchCutoffAndUnwatchedEviction(): void {
   }
 }
 
+@test
+fun testReactiveGraphCliBindFsCollectOption(): void {
+  tmpDir = `/tmp/skip_rcli_cg_collect_${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+  srcFile = Path.join(tmpDir, "data.txt");
+  FileSystem.writeTextFile(srcFile, "v1");
+
+  cmd = Cli.Command("cg-collect").reactiveArgs();
+  fsMount = SKStore.DirName::create("/mnt/fs/");
+  outDir = SKStore.DirName::create("/stage/out/");
+  outH = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    outDir,
+  );
+
+  try {
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveGraphCli::open(args);
+    try {
+      session.addStage{
+        id => "reader",
+        deps => Array[Cli.ReactiveGraphCli::mountFs(fsMount)],
+        build => (g, ups) ~> {
+          trig = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            SKStore.DirName::create("/stage/trig/"),
+            Array[(SKStore.SID("k"), SKStore.StringFile(srcFile))],
+          );
+          // Peek-only mount: the consumer records no per-key lazy gets.
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount){collect => false};
+          _ = g.map(
+            trig,
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            outDir,
+            (r, w, k, vs) ~> {
+              p = vs.next().fromSome().value;
+              body = fsH.read(r, p).default("<missing>");
+              w.set(k, SKStore.StringFile(body))
+            },
+          )
+        },
+      };
+
+      // Watched paths are warmed by cli_inputs, so peek-only reads still hit
+      // the producer snapshot.
+      _ = session.run{args, watchedPaths => Some(Array[srcFile])};
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "v1",
+      );
+
+      // Reads stay reactive: editing the watched file invalidates the mount.
+      FileSystem.writeTextFile(srcFile, "v2");
+      _ = session.run{args, watchedPaths => Some(Array[srcFile])};
+      T.expectEq(
+        session.read("reader", ctx ->
+          outH.unsafeGet(ctx, SKStore.SID("k")).value
+        ),
+        "v2",
+      )
+    } finally {
+      session.close()
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;
