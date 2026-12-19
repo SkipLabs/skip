@@ -5257,7 +5257,12 @@ mutable class SkipParser{
 
     if (this.peekKind(TokenKind.COMMA())) {
       separators.push(this.eatTree(TokenKind.COMMA()));
-      elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+      if (!this.peekKind(TokenKind.CLOSE_PAREN())) {
+        elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+        if (this.peekKind(TokenKind.COMMA())) {
+          separators.push(this.eatTree(TokenKind.COMMA()));
+        };
+      };
     };
 
     endDelimiter = this.eatTree(TokenKind.CLOSE_PAREN(), Some(startDelimiter));
@@ -5308,7 +5313,12 @@ mutable class SkipParser{
 
     if (this.peekKind(TokenKind.COMMA())) {
       separators.push(this.eatTree(TokenKind.COMMA()));
-      elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+      if (!this.peekKind(TokenKind.CLOSE_PAREN())) {
+        elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+        if (this.peekKind(TokenKind.COMMA())) {
+          separators.push(this.eatTree(TokenKind.COMMA()));
+        };
+      };
     };
 
     endDelimiter = this.eatTree(TokenKind.CLOSE_PAREN(), Some(startDelimiter));
