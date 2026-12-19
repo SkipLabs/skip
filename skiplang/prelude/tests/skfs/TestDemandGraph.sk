@@ -318,8 +318,12 @@ fun testDemandGraphWarmCacheTTLAndMaxGarbageSize(): void {
   T.expectEq(dg.activeLeaseCount(ctx), 2);
   T.expectTrue(dg.isMaterialized(ctx, r1.key));
 
-  // Re-acquire same leaseId "s1" while warm -> promoted out of garbage, NOT rematerialized
-  _ = dg.acquire(ctx, r1, Some("s1"));
+  // Re-acquire same leaseId "s1" while warm -> promoted out of garbage, NOT rematerialized,
+  // and bumps generation so the stale pre-release handle `l1` cannot release the promoted lease.
+  l1Promoted = dg.acquire(ctx, r1, Some("s1"));
+  T.expectTrue(l1Promoted.gen != l1.gen);
+  T.expectFalse(dg.release(ctx, l1, 100));
+  !l1 = l1Promoted;
   T.expectEq(dg.garbageSize(ctx), 0);
   T.expectEq(dg.activeLeaseCount(ctx), 3);
   T.expectEq(countsDir.get(ctx, SKStore.SID("n1")).value, 1);
@@ -828,16 +832,12 @@ fun testDemandGraphReviewEdgeCases(): void {
   //     the inner lease or leaking the outer node's refCount.
   reentInner = makeSimple("reent_inner", "/dg-edge/reent-inner/");
   reentOuterKey = SKStore.DemandKey("reent_outer");
-  reentOuter = SKStore.DemandRecipe(
-    reentOuterKey,
-    Array[],
-    (c, _) ~> {
-      _ = dg.acquire(c, reentInner, Some("reent_id"));
-      out = SKStore.DirName::create("/dg-edge/reent-outer/");
-      _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
-      out
-    },
-  );
+  reentOuter = SKStore.DemandRecipe(reentOuterKey, Array[], (c, _) ~> {
+    _ = dg.acquire(c, reentInner, Some("reent_id"));
+    out = SKStore.DirName::create("/dg-edge/reent-outer/");
+    _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+    out
+  });
   reentConflict = try {
     _ = dg.acquire(ctx, reentOuter, Some("reent_id"));
     false
@@ -851,7 +851,293 @@ fun testDemandGraphReviewEdgeCases(): void {
   T.expectEq(dg.refCount(ctx, reentInner.key), 1);
   T.expectTrue(dg.evictLease(ctx, "reent_id"));
   ctx.update();
+  T.expectEq(dg.materializedCount(ctx), 0);
+
+  // 11) Returning a pre-existing directory must be rejected WITHOUT deleting it.
+  preExistingDir = SKStore.DirName::create("/dg-edge/pre-existing/");
+  preExistingHdl = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    preExistingDir,
+    Array[(SKStore.IID(1), SKStore.IntFile(123))],
+  );
+  ctx.update();
+  stealRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("steal_preexisting"),
+    Array[],
+    (_c, _) ~> preExistingDir,
+  );
+  stealRejected = try {
+    _ = dg.acquire(ctx, stealRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(stealRejected, "returning pre-existing dir must be rejected");
+  T.expectTrue(ctx.unsafeMaybeGetDir(preExistingDir).isSome());
+  T.expectEq(preExistingHdl.get(ctx, SKStore.IID(1)).value, 123);
+
+  // 12) Materializing a LazyDir (and an auxiliary LazyDir) must tear down via
+  //     dropDir cleanly on eviction and on materialize failure rollback.
+  lazyMainDir = SKStore.DirName::create("/dg-edge/lazy-main/");
+  lazyAuxDir = SKStore.DirName::create("/dg-edge/lazy-aux/");
+  lazyRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("lazy_node"),
+    Array[],
+    (c, _) ~> {
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        lazyAuxDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value + 1)],
+      );
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        lazyMainDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value * 2)],
+      );
+      lazyMainDir
+    },
+  );
+  lLazy = dg.acquire(ctx, lazyRec);
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyMainDir).isSome());
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isSome());
+  // Another node cannot steal lazyAuxDir while lazyRec owns it.
+  stealAuxRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("steal_lazy_aux"),
+    Array[],
+    (_c, _) ~> lazyAuxDir,
+  );
+  stealAuxRejected = try {
+    _ = dg.acquire(ctx, stealAuxRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(stealAuxRejected, "stealing owned auxDir must be rejected");
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isSome());
+  T.expectTrue(dg.evictLease(ctx, lLazy.id));
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyMainDir).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyAuxDir).isNone());
+
+  // 13) Materialize that creates a LazyDir and then throws rolls back cleanly.
+  failLazyDir = SKStore.DirName::create("/dg-edge/fail-lazy/");
+  failLazyRec = SKStore.DemandRecipe(
+    SKStore.DemandKey("fail_lazy"),
+    Array[],
+    (c, _) ~> {
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        failLazyDir,
+        (_c, _self, k) ~> Array[SKStore.IntFile(k.value)],
+      );
+      invariant_violation("boom_after_lazy")
+    },
+  );
+  failLazyCaught = try {
+    _ = dg.acquire(ctx, failLazyRec);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(failLazyCaught);
+  T.expectTrue(ctx.unsafeMaybeGetDir(failLazyDir).isNone());
+  T.expectEq(dg.materializedCount(ctx), 0);
+
+  // 14) Reentrant `materialize` calling `dg.acquire(c, selfRec)` raises
+  //     DemandGraphCycleError via Context-stored visiting set with zero leak.
+  reentCycleKey = SKStore.DemandKey("reent_cycle");
+  reentCycleInner = SKStore.DemandRecipe(reentCycleKey, Array[], (c, _) ~> {
+    out = SKStore.DirName::create("/dg-edge/reent-cycle-inner/");
+    _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+    out
+  });
+  reentCycleRec = SKStore.DemandRecipe(reentCycleKey, Array[], (c, _) ~> {
+    _ = dg.acquire(c, reentCycleInner);
+    out = SKStore.DirName::create("/dg-edge/reent-cycle/");
+    _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+    out
+  });
+  reentCycleCaught = try {
+    _ = dg.acquire(ctx, reentCycleRec);
+    false
+  } catch {
+  | SKStore.DemandGraphCycleError _ -> true
+  | exn -> throw exn
+  };
+  T.expectTrue(
+    reentCycleCaught,
+    "reentrant self-acquire must raise DemandGraphCycleError",
+  );
+  T.expectEq(dg.materializedCount(ctx), 0);
+
+  // 15) Reusing an already-materialized node with `feedMinRetainedTicks = Some(_)`
+  //     upgrades it by binding a FeedDir, which delivers deltas and unbinds on eviction.
+  feedBase = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dg-edge/feed-upgrade-base/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(5))],
+  );
+  ctx.update();
+  upgKey = SKStore.DemandKey("feed_upgrade");
+  upgMat = (c: mutable SKStore.Context, _ups: Array<SKStore.DirName>) ~> {
+    out = SKStore.DirName::create("/dg-edge/feed-upgrade-out/");
+    _ = feedBase.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      c,
+      out,
+      (_c, writer, k, vs) ~> {
+        for (v in vs) writer.set(k, SKStore.IntFile(v.value + 1))
+      },
+    );
+    out
+  };
+  upgRecNoFeed = SKStore.DemandRecipe(upgKey, Array[], upgMat, None());
+  upgRecWithFeed = SKStore.DemandRecipe(upgKey, Array[], upgMat, Some(5));
+  lNoFeed = dg.acquire(ctx, upgRecNoFeed, Some("upg_nofeed"));
+  ctx.update();
+  T.expectTrue(dg.getFeedName(ctx, upgKey).isNone());
+  lWithFeed = dg.acquire(ctx, upgRecWithFeed, Some("upg_withfeed"));
+  ctx.update();
+  upgFeedName = dg.getFeedName(ctx, upgKey).fromSome();
+  T.expectTrue(ctx.maybeGetFeedDir(upgFeedName).isSome());
+  tUpg = ctx.getTick();
+  feedBase.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(9)]);
+  ctx.update();
+  (_, upgChanged) = ctx
+    .maybeGetFeedDir(upgFeedName)
+    .fromSome()
+    .changesAfterRaw(ctx.getTick(), tUpg);
+  T.expectTrue(upgChanged.contains(SKStore.IID(2)));
+  T.expectTrue(dg.evictLease(ctx, lNoFeed.id));
+  T.expectTrue(dg.evictLease(ctx, lWithFeed.id));
+  ctx.update();
+  T.expectTrue(ctx.maybeGetFeedDir(upgFeedName).isNone());
+
+  // 16) DemandGraph::open reconnects to an existing graph, DemandGraph::create
+  //     refuses to clobber it, and acquire/release/evict do not pollute ctx.reads.
+  readsBefore = ctx.reads.size();
+  lReadCheck = dg.acquire(ctx, rec1, Some("reads_check"));
+  T.expectTrue(dg.release(ctx, lReadCheck, 100));
+  T.expectTrue(dg.evictLease(ctx, lReadCheck.id));
+  T.expectEq(ctx.reads.size(), readsBefore);
+
+  dgRoot = SKStore.DirName::create("/dg-edge/dg/");
+  recreateRejected = try {
+    _ = SKStore.DemandGraph::create(ctx, dgRoot);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(
+    recreateRejected,
+    "DemandGraph::create must reject an existing root",
+  );
+  dgReopened = SKStore.DemandGraph::open(ctx, dgRoot);
+  lReopen = dgReopened.acquire(ctx, rec1, Some("reopen_lease"));
+  ctx.update();
+  T.expectTrue(dg.isMaterialized(ctx, rec1.key));
+  T.expectTrue(dgReopened.evictLease(ctx, lReopen.id));
+  ctx.update();
   T.expectEq(dg.materializedCount(ctx), 0)
+}
+
+@test
+fun testDemandKeyCanonicalIdDeepDiamondDag(): void {
+  // Depth-40 diamond DAG has 2^40 paths; memoized structural XXH3 hashing
+  // must compute a compact, deterministic canonicalId without exponential blowup.
+  k1 = SKStore.DemandKey("leaf", "seed");
+  k2 = SKStore.DemandKey("leaf", "seed");
+  for (i in Range(0, 40)) {
+    p = i.toString();
+    !k1 = SKStore.DemandKey("join", p, Array[k1, k1]);
+    !k2 = SKStore.DemandKey("join", p, Array[k2, k2])
+  };
+  id1 = k1.canonicalId();
+  id2 = k2.canonicalId();
+  T.expectEq(id1, id2);
+  T.expectTrue(id1.length() < 64, `canonicalId should stay compact: ${id1}`);
+
+  // Distinct field boundaries and upstream order must produce distinct IDs.
+  a = SKStore.DemandKey("a", "bc");
+  b = SKStore.DemandKey("ab", "c");
+  T.expectTrue(a.canonicalId() != b.canonicalId());
+  xy = SKStore.DemandKey("pair", "", Array[a, b]);
+  yx = SKStore.DemandKey("pair", "", Array[b, a]);
+  T.expectTrue(xy.canonicalId() != yx.canonicalId())
+}
+
+@test
+fun testDemandGraphAnonymousWarmReacquireReclaimsGarbageSlot(): void {
+  ctx = SKStore.Context::mcreate{};
+  dg = SKStore.DemandGraph::create(
+    ctx,
+    SKStore.DirName::create("/dg-anon-warm/dg/"),
+    SKStore.DemandGCConfig{ttlMillis => 10000, maxGarbageSize => Some(1)},
+  );
+  matCount = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dg-anon-warm/counts/"),
+  );
+  mkRecipe = (name: String) -> {
+    k = SKStore.DemandKey("anon", name);
+    SKStore.DemandRecipe(k, Array[], (c, _) ~> {
+      prev = matCount
+        .unsafeMaybeGet(c, SKStore.SID(name))
+        .map(f -> f.value)
+        .default(0);
+      matCount.writeArray(
+        c,
+        SKStore.SID(name),
+        Array[SKStore.IntFile(prev + 1)],
+      );
+      out = SKStore.DirName::create(`/dg-anon-warm/mat/${name}/`);
+      _ = c.mkdir(SKStore.IID::keyType, SKStore.IntFile::type, out);
+      out
+    })
+  };
+  rA = mkRecipe("A");
+  rB = mkRecipe("B");
+
+  // Acquire anonymous lease on A, then release it into the warm queue.
+  l1 = dg.acquire(ctx, rA);
+  ctx.update();
+  T.expectTrue(dg.release(ctx, l1, 100));
+  T.expectEq(dg.garbageSize(ctx), 1);
+  T.expectEq(dg.refCount(ctx, rA.key), 1);
+
+  // Re-acquiring A anonymously must reclaim the warm garbage slot instead of
+  // leaving a zombie warm entry consuming `maxGarbageSize`.
+  l2 = dg.acquire(ctx, rA);
+  ctx.update();
+  T.expectEq(dg.garbageSize(ctx), 0);
+  T.expectEq(dg.activeLeaseCount(ctx), 1);
+  T.expectEq(dg.refCount(ctx, rA.key), 1);
+  T.expectEq(matCount.unsafeGet(ctx, SKStore.SID("A")).value, 1);
+  T.expectTrue(l1.gen != l2.gen);
+  // Stale handle l1 cannot release the reclaimed lease l2.
+  T.expectFalse(dg.release(ctx, l1, 150));
+  T.expectEq(dg.garbageSize(ctx), 0);
+
+  // Because A's warm slot was reclaimed, releasing B fits in maxGarbageSize=1
+  // without sweeping anything out.
+  lB = dg.acquire(ctx, rB);
+  ctx.update();
+  T.expectTrue(dg.release(ctx, lB, 200));
+  T.expectEq(dg.garbageSize(ctx), 1);
+  T.expectEq(dg.sweep(ctx, 250), 0);
+  T.expectTrue(dg.isMaterialized(ctx, rA.key));
+  T.expectTrue(dg.isMaterialized(ctx, rB.key))
 }
 
 module end;

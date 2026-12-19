@@ -1,0 +1,40 @@
+module Runtime_YieldStar;
+
+fun single(): mutable Iterator<Int> {
+  yield 10;
+  yield 20
+}
+
+fun combined(): mutable Iterator<Int> {
+  yield 1;
+  yield* Array[2, 3];
+  yield* Vector[4, 5];
+  yield* Range(6, 8);
+  yield* single();
+  yield* Array<Int>[];
+  yield 99
+}
+
+fun recursiveTree(depth: Int): mutable Iterator<Int> {
+  if (depth == 0) {
+    yield 0
+  } else {
+    yield depth;
+    yield* recursiveTree(depth - 1);
+    yield -depth
+  }
+}
+
+fun withLambda(): mutable Iterator<Int> {
+  f: Array<Int> -> mutable Iterator<Int> = (xs: Array<Int>) -> yield* xs;
+  yield* f(Array[7, 8])
+}
+
+@exptest
+fun main(): void {
+  print_string(combined().collect(Array).toString());
+  print_string(recursiveTree(2).collect(Array).toString());
+  print_string(withLambda().collect(Array).toString())
+}
+
+module end;

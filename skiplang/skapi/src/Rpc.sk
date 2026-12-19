@@ -27,12 +27,50 @@ private fun isValidProtoIdent(s: String): Bool {
   !chars.isEmpty() && isProtoIdentStart(chars[0]) && chars.all(isProtoIdentChar)
 }
 
+private fun hasProtoAlnum(s: String): Bool {
+  s.chars().any(c ->
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  )
+}
+
+private fun isProtoReservedKeyword(s: String): Bool {
+  s match {
+  | "syntax" | "edition" | "import" | "weak" | "public" | "package" | "option"
+  | "inf" | "nan" | "true" | "false" | "repeated" | "optional" | "required"
+  | "message" | "enum" | "service" | "rpc" | "returns" | "stream" | "oneof"
+  | "map" | "reserved" | "to" | "max" | "extensions" | "extend" | "group"
+  | "bool" | "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64"
+  | "fixed32" | "fixed64" | "sfixed32" | "sfixed64" | "float" | "double"
+  | "string" | "bytes" ->
+    true
+  | _ -> false
+  }
+}
+
+private fun protoFieldNumber(idx: Int): Int {
+  raw = idx + 1;
+  num = if (raw >= 19000) raw + 1000 else raw;
+  invariant(
+    num >= 1 && num <= 536870911,
+    `Protobuf field number ${num} exceeds maximum allowed value (536870911)`,
+  );
+  num
+}
+
 private fun validateProtoPackage(pkg: String): void {
   invariant(!pkg.isEmpty(), "Protobuf package name cannot be empty");
   for (seg in pkg.split(".")) {
     invariant(
       isValidProtoIdent(seg),
       `Invalid Protobuf package name '${pkg}' (segment '${seg}' must match [A-Za-z_][A-Za-z0-9_]*)`,
+    );
+    invariant(
+      hasProtoAlnum(seg),
+      `Invalid Protobuf package name '${pkg}' (segment '${seg}' must contain an alphanumeric character)`,
+    );
+    invariant(
+      !isProtoReservedKeyword(seg),
+      `Invalid Protobuf package name '${pkg}' (segment '${seg}' is a reserved Protobuf keyword)`,
     )
   }
 }
@@ -47,9 +85,12 @@ private fun sanitizeProtoIdent(s: String, fallback: String): String {
     }
   };
   res = String::fromChars(out.toArray());
-  if (res.isEmpty()) {
+  if (res.isEmpty() || !hasProtoAlnum(res)) {
     fallback
-  } else if (!isProtoIdentStart(res.chars()[0])) {
+  } else if (
+    !isProtoIdentStart(res.chars()[0]) ||
+    isProtoReservedKeyword(res)
+  ) {
     `f_${res}`
   } else {
     res
@@ -106,9 +147,9 @@ private fun isValidJsonRpcId(v: JSON.Value): Bool {
   v match {
   | JSON.Null()
   | JSON.String _
-  | JSON.IntNumber _
-  | JSON.FloatNumber _ ->
+  | JSON.IntNumber _ ->
     true
+  | JSON.FloatNumber(f) -> !f.isNaN() && f != Float::inf && f != -Float::inf
   | _ -> false
   }
 }
@@ -144,6 +185,8 @@ private fun appErrorToJsonRpcCode(err: ServiceError): Int {
   | 404 -> -32004
   | 405 -> -32005
   | 409 -> -32009
+  | 413 -> -32013
+  | 414 -> -32014
   | 415 -> -32015
   | 422 -> -32022
   | 429 -> -32029
@@ -270,6 +313,12 @@ extension class ReactiveService {
         );
         jsonName = protoFieldJsonName(fieldName);
         invariant(
+          !jsonName.isEmpty(),
+          `Protobuf JSON field name in '${
+            op.name
+          }' cannot be empty for parameter '${p.name}'`,
+        );
+        invariant(
           seenJsonFields.maybeInsert(jsonName),
           `Protobuf JSON field name collision in '${op.name}': parameter '${
             p.name
@@ -284,7 +333,7 @@ extension class ReactiveService {
             `${paramTypeToProto(p.kind)} ${fieldName}`
           }
         };
-        lines.push(`  ${fieldDecl} = ${idx + 1};`)
+        lines.push(`  ${fieldDecl} = ${protoFieldNumber(idx)};`)
       };
       lines.push("}");
       op match {
@@ -305,25 +354,76 @@ extension class ReactiveService {
 }
 
 extension mutable class ServiceRuntime {
+  private mutable fun callRpcOperation(
+    op: Operation<Handles>,
+    params: Params,
+  ): Result<OpResponse, ServiceError> {
+    this.callResponse(op.name, params) match {
+    | Failure(err) -> Failure(err)
+    | Success(resp) ->
+      op match {
+      | StreamOp _ ->
+        this.service.limits.maxSseEvents match {
+        | Some(limit) ->
+          resp match {
+          | JsonResponse(JSON.Array(items), _, _) if (items.size() > limit) ->
+            return Failure(
+              ServiceError(
+                500,
+                "stream_limit_exceeded",
+                `SSE stream exceeded maximum of ${limit} events`,
+              ),
+            )
+          | _ -> void
+          }
+        | None() -> void
+        }
+      | _ -> void
+      };
+      try {
+        _ = resp.toHttpResponse();
+        Success(resp)
+      } catch {
+      | exn -> Failure(ServiceError::internal(exn.getMessage()))
+      }
+    }
+  }
+
+  private static fun extractRpcLastEventId(
+    op: Operation<Handles>,
+    normHeaders: Map<String, String>,
+  ): ?String {
+    op match {
+    | StreamOp _ ->
+      normHeaders.maybeGet("last-event-id").flatMap(v -> {
+        t = v.trim();
+        if (t.isEmpty()) None() else Some(t)
+      })
+    | _ -> None()
+    }
+  }
+
   // Typed in-memory Skip-to-Skip RPC dispatch (zero JSON parsing on the hot path).
   mutable fun dispatchRpc(req: RpcRequest): RpcResponse {
+    normHeaders = static::normalizeHeaders(req.headers) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      return RpcResponse(req.id, safe.status, Failure(safe))
+    | Success(h) -> h
+    };
     this.service.byName.maybeGet(req.opName) match {
     | None() ->
       err = ServiceError::notFound(`Unknown operation '${req.opName}'`);
       RpcResponse(req.id, 404, Failure(err))
     | Some(op) ->
-      normHeaders = static::normalizeHeaders(req.headers);
       this.authorize(op, normHeaders) match {
       | Failure(httpErr) ->
-        err = serviceErrorFromHttpResponse(httpErr);
+        err = serviceErrorFromHttpResponse(httpErr).sanitizedForHttp();
         RpcResponse(req.id, err.status, Failure(err))
       | Success(principal) ->
-        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-          t = v.trim();
-          if (t.isEmpty()) None() else Some(t)
-        });
+        lastEventId = static::extractRpcLastEventId(op, normHeaders);
         enriched = req.params.withContext(principal, lastEventId);
-        this.callResponse(req.opName, enriched) match {
+        this.callRpcOperation(op, enriched) match {
         | Success(resp) ->
           status = resp match {
           | JsonResponse(_, s, _) -> s
@@ -331,7 +431,9 @@ extension mutable class ServiceRuntime {
           | NoContentResponse _ -> 204
           };
           RpcResponse(req.id, status, Success(resp))
-        | Failure(err) -> RpcResponse(req.id, err.status, Failure(err))
+        | Failure(err) ->
+          safe = err.sanitizedForHttp();
+          RpcResponse(req.id, safe.status, Failure(safe))
         }
       }
     }
@@ -370,6 +472,12 @@ extension mutable class ServiceRuntime {
       | _ ->
         return Some(
           jsonRpcErrorObj(idVal, -32600, "Invalid Request: missing method"),
+        )
+      };
+      if (methodName.startsWith("rpc.")) {
+        if (!hasId) return None();
+        return Some(
+          jsonRpcErrorObj(idVal, -32601, `Method not found: '${methodName}'`),
         )
       };
       op = this.service.byName.maybeGet(methodName) match {
@@ -424,7 +532,9 @@ extension mutable class ServiceRuntime {
           ),
         )
       };
-      Params::validate(op.params, rawParams) match {
+      Params::validate(op.params, rawParams){
+        strict => this.service.strictParams,
+      } match {
       | Failure(err) ->
         if (!hasId) return None();
         safe = err.sanitizedForHttp();
@@ -435,12 +545,9 @@ extension mutable class ServiceRuntime {
         };
         Some(jsonRpcErrorObj(idVal, code, safe.message, Some(safe.toJson())))
       | Success(validated) ->
-        lastEventId = normHeaders.maybeGet("last-event-id").flatMap(v -> {
-          t = v.trim();
-          if (t.isEmpty()) None() else Some(t)
-        });
+        lastEventId = static::extractRpcLastEventId(op, normHeaders);
         enriched = validated.withContext(principal, lastEventId);
-        this.callResponse(methodName, enriched) match {
+        this.callRpcOperation(op, enriched) match {
         | Failure(err) ->
           if (!hasId) return None();
           safe = err.sanitizedForHttp();
@@ -481,7 +588,30 @@ extension mutable class ServiceRuntime {
     headers: Map<String, String> = Map[],
     maxBatchSize: Int = 100,
   ): String {
-    normHeaders = static::normalizeHeaders(headers);
+    normHeaders = static::normalizeHeaders(headers) match {
+    | Failure(err) ->
+      safe = err.sanitizedForHttp();
+      return jsonRpcErrorObj(
+        JSON.Null(),
+        -32600,
+        safe.message,
+        Some(safe.toJson()),
+      ).encode()
+    | Success(h) -> h
+    };
+    this.service.limits.maxBodyBytes match {
+    | Some(limit) if (String.byteSize(payload).toInt() > limit) ->
+      safe = ServiceError::payloadTooLarge(
+        `Request body exceeds limit of ${limit} bytes`,
+      ).sanitizedForHttp();
+      return jsonRpcErrorObj(
+        JSON.Null(),
+        appErrorToJsonRpcCode(safe),
+        safe.message,
+        Some(safe.toJson()),
+      ).encode()
+    | _ -> void
+    };
     decoded = try {
       Success(JSON.decode(payload.trim()))
     } catch {

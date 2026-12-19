@@ -20,20 +20,27 @@ before/after JSON snapshots or via counterbalanced interleaved A/B runs.
 # 2. Run only the benchmarks matching your current diff
 ./benchmarks/run.py run --for-diff --markdown
 
-# 3. Interleaved A/B comparison against a base ref (PR-ready Markdown table)
-./benchmarks/run.py ab --base origin/main runtime-gc/minor-evac-dag runtime-gc/major-serial-dag --markdown
+# 3. Interleaved A/B comparison against a base ref (PR-ready Markdown table with 95% CI & Mann-Whitney U)
+./benchmarks/run.py ab --base origin/main --for-diff --markdown
+./benchmarks/run.py ab --base origin/main --ab-build-stage1 compiler/skc-check-skargo --markdown
 
 # 4. Save a baseline, make edits, then compare
 ./benchmarks/run.py run --suite runtime-obstack --save /tmp/before.json
 # ... edit code ...
 ./benchmarks/run.py run --suite runtime-obstack --save /tmp/after.json
-./benchmarks/run.py compare /tmp/before.json /tmp/after.json --markdown
+./benchmarks/run.py compare /tmp/before.json /tmp/after.json --min-effect 2.0 --markdown
 
-# 5. Find benchmarks by changed file path, PR number, suite, or keyword
+# 5. Bisect a regression across commits
+./benchmarks/run.py bisect --good <good-sha> --bad HEAD runtime-gc/minor-evac-dag --metric us_per_gc --threshold 10
+
+# 6. Find benchmarks by changed file path, PR number, suite, or keyword
 ./benchmarks/run.py list --path skiplang/prelude/runtime/gc_heap.c
 ./benchmarks/run.py list --pr 2081
 ./benchmarks/run.py list --suite skstore
 ./benchmarks/run.py list --search vtable
+
+# 7. Run harness unit tests
+python3 benchmarks/test_harness.py -v
 ```
 
 ### Useful flags
@@ -47,10 +54,22 @@ before/after JSON snapshots or via counterbalanced interleaved A/B runs.
 | `--skcopt <flag>` | Extra flag forwarded to `skc` (repeatable, e.g. `--skcopt=--mcpu=native`) |
 | `--toolchain <dir>` | Directory containing `skc`/`skargo`/`skfmt` (default: `stage1/bin`, `stage0/bin`, `PATH`) |
 | `--base-toolchain <dir>` | Toolchain directory for baseline A in `ab` mode (compare two compiler stages) |
+| `--ab-build-stage1` | Build & SHA-cache `stage1` toolchains (`benchmarks/.build/toolchains/<sha>`) for `ab` / `bisect` |
+| `--rusage` | Capture per-round child `rusage` counters (user/sys ms, minor/major page faults, context switches) |
+| `--perf-stat` | Capture Linux `perf stat` hardware counters (instructions, cycles, branches, misses) when `perf` is available |
+| `--build-skdb-wasm` / `--build-skipruntime` | Auto-build `sql/ts` or `skipruntime-ts` when optional JS/Wasm benchmark artifacts are missing |
 | `--markdown` | Print PR-ready GitHub-flavored Markdown tables |
 | `--threshold <pct>` | Override regression/improvement percentage threshold |
+| `--min-effect <pct>` | Minimum percent effect floor below which deltas are treated as noise (default `0.0`) |
+| `--alpha <p>` | Significance level for Mann-Whitney U and bootstrap CI when `n >= 3` (default `0.05`) |
+| `--ignore-metadata-warnings` | Suppress host/flag mismatch warnings in `compare` / `run --compare` |
 | `--fail-on-regression` | Exit with code `2` if any metric regresses past threshold |
 | `--include-heavy` | Include heavy macrobenchmarks (e.g. `compiler/skc-self-compile`) |
+
+### Statistical rigor & metadata checks
+
+- When both baseline and candidate have `>= 3` samples per metric, `compare` and `ab` compute a **two-sided Mann-Whitney U test** and a deterministic **bootstrap 95% CI** on the median percentage delta. Changes exceeding the threshold that are not statistically significant (`p >= alpha` or CI straddling `0%`) are reported as `noisy` instead of false-positive regressions.
+- Every saved JSON captures host OS/arch/CPU, Linux CPU governor, clang/`skc` versions, git SHA/dirty state, and execution flags (`--opt-level`, `--skip-mode`, `--skcopt`, `--quick`). `compare` automatically warns when two files were collected under mismatched environments or flags.
 
 ### Prerequisites
 
@@ -82,9 +101,9 @@ or consult the path lookup table below:
 | `skiplang/skbigint/`, `skiplang/skjson/` | `prelude/skbigint-arith`, `prelude/skjson-parse-encode` | BigInt mul/divMod/decimal + RSS, `CJFields::create` + decode/encode |
 | `skiplang/prelude/src/skstore/` | `--suite skstore` | `EagerDir` batched point-read init + RSS, `FixedDir` lookups & unchanged writes, `FixpointDir` cold + incremental waves, `MHandle` vs `LHandle`, `TLazyDir` churn, `parallelMap` |
 | `skiplang/compiler/src/backend/{CSE,Inline,Emit}.sk` | `prelude/array-bounds-loop`, `prelude/int-conversions`, `prelude/float-negate`, `prelude/string-*`, `compiler/skc-vtable-and-ir-metrics` | Loop runtime + deterministic `throwOutOfBounds` counts in IR |
-| `skiplang/compiler/src/backend/{Specialize,Hierarchy,Emit}.sk`, `src/frontend/skip{Naming,Typing}.sk`, `Iterator.sk` | `compiler/skc-vtable-and-ir-metrics`, `compiler/static-never-audit`, `compiler/skc-package-ir-and-size`, `prelude/iterator-pipeline`, `compiler/skc-self-compile` | Deterministic LLVM IR size/lines, monomorphized & `noreturn` defines, `@sk.vtable.*` size, total & `Iterator` vtable slots, static `never` adoption, multi-package binary/Wasm sizes |
+| `skiplang/compiler/src/backend/{Specialize,Hierarchy,Emit}.sk`, `src/frontend/skip{Naming,Typing,MakeOuterIst}.sk`, `Iterator.sk` | `compiler/skc-vtable-and-ir-metrics`, `compiler/static-never-audit`, `compiler/skc-package-ir-and-size`, `prelude/iterator-pipeline`, `prelude/closure-eta-wrapper`, `compiler/skc-self-compile` | Deterministic LLVM IR size/lines, monomorphized/`noreturn`/`::Closure` defines, `@sk.vtable.*` size, total & `Iterator` vtable slots, eta-reduction wrapper overhead, static `never` adoption, multi-package binary/Wasm sizes |
 | `skiplang/compiler/src/{driver,backend,frontend,format,declbuild}/` | `compiler/skc-compile-skargo-*`, `compiler/skc-check-skargo`, `compiler/wasm-lto-size-and-time`, `compiler/skc-self-compile`, `compiler/skfmt-repo` | Cold vs 1-line incremental wall time, peak RSS, `state.db` size, binary/Wasm size, `SK_GC_STATS` breakdown |
-| `skiplang/skargo/src/` | `compiler/skargo-shared-target-dir` | Shared `--target-dir` build-script reuse (`cli` → `prelude` → `cli`) |
+| `skiplang/skargo/src/`, `skiplang/compiler/Makefile`, `bin/bump_bootstrap.sh` | `compiler/skargo-shared-target-dir`, `compiler/skargo-no-link` | Shared `--target-dir` build-script reuse (`cli` → `prelude` → `cli`), `--no-thinlto` & `--no-link` (`--emit=llvm-ir-units`) IR-only wall-time savings |
 | `sql/src/`, `sql/ts/src/skdb_skdb.ts` | `--suite skdb` | Wasm OJS `FLOAT` (raw f64) & `INT64` (raw i64) row marshalling, native bulk insert + `GROUP BY` + reactive view + RSS |
 | `Dockerfile`, `skiplang/Dockerfile`, `sql/**/Dockerfile`, `docker-bake.hcl`, `.dockerignore`, `bin/apt-install.sh`, `bin/ci_docker_publish.sh` | `docker/ci-context-size`, `docker/ci-image-sizes`, `docker/ci-rebuild-scenarios` | Effective BuildKit context size (`.dockerignore`), content & unpacked sizes across all 5 CI images, warm incremental rebuild wall times (`prelude`, `sql`, `init-sql`, `server-dev`) |
 
@@ -94,7 +113,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 
 | PR(s) | Topic | Benchmark ID(s) | Key Metrics |
 | --- | --- | --- | --- |
-| #1287, #1288, #1714 | Ryu `String.toFloat` & `Float.toString` | `runtime-graph/float-parse-format`, `skdb/wasm-ojs-float` | `to_float_ns`, `to_string_ns` |
+| #1287, #1288, #1714 | Ryu `String.toFloat` & `Float.toString` | `runtime-graph/float-parse-format`, `runtime-graph/ryu-detail`, `skdb/wasm-ojs-float` | `to_float_ns`, `to_string_ns`, `{s2d,d2s}_{common,int,subnormal,sci}_ns`, `s2d_long_ns` |
 | #1585 | SKStore dependency storage overhead | `skstore/eager-init-point-reads`, `compiler/skc-self-compile` | `peak_rss_mb`, `init_*_ms` |
 | #1684 | Skip page alloc on empty obstack region | `runtime-obstack/page-churn` | `us_per_cycle`, `peak_rss_mb` |
 | #1703, #1707, #1715 | Compact source lookups, `mapToArray`, `toArray` | `skstore/fixed-source-lookups`, `prelude/array-fill-uninit` | `lookup_ms`, `unchanged_write_ms`, `peak_rss_mb` |
@@ -124,8 +143,10 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 | #2096 | C runtime graph walkers (`copy`/`intern`/`free`/`native_eq`/`hash`) & SKStore env caching | `--suite runtime-graph`, `runtime-obstack/copy-*`, `skstore/lazy-update-churn` | `ns/op`, `time_us` (diamond DAG O(N)), `update_churn_ms` |
 | #2099 | `SKIP64` obstack warm page pool, inline alloc & string fast paths | `runtime-obstack/page-churn`, `runtime-obstack/alloc-small-*`, `prelude/string-*` | `us_per_cycle`, `ns_per_op`, `time_ms` |
 | #2101 | Reactive codegen optimizations (uninit arrays, alloc coalescing, `--mcpu`) | `prelude/array-fill-uninit`, `compiler/skc-vtable-and-ir-metrics` | `time_ms`, `peak_rss_mb`, `ir_mb` |
+| #181 | OuterIst eta-reduction & implicit `(-> never)` function value coercion | `prelude/closure-eta-wrapper`, `compiler/skc-vtable-and-ir-metrics`, `compiler/skc-package-ir-and-size` | `wrapper_ms`, `direct_ms`, `wrapper_to_direct_ratio`, `closure_defined_fns`, `*_closure_fns` |
 | #2094, #2121 | `docker-publish` build, caching, slim CI images & `skdb-builder` efficiency | `docker/ci-context-size`, `docker/ci-image-sizes`, `docker/ci-rebuild-scenarios` | `context_mib`, `total_content_mb`, `total_unpacked_mb`, `*_wall_s` |
 | #2103 | `@tagged_int` 1-word tagged immediate classes (63-bit single & 61-bit 4-variant) | `prelude/tagged-int` | `{boxed,tagged}_{single,multi}_{alloc,match,vcall}_ms`, `{boxed,tagged}_multi_{mixed,random}_match_ms`, `{boxed,tagged}_multi_map_ms`, `{boxed,tagged}_{native_eq,region_copy,gc_pause}_ms`, `{boxed,tagged}_{peak_rss,gc_peak_live}_mb`, `{boxed,tagged}_gc_evac_objs` |
+| #154 | Narrow `KTaggedInt` (`i8`/`i16`/`i32` + integer `Option` sentinels), explicit `@tagged_int("N")` bounds, closed all-tagged base dispatch, and `!range` load metadata | `prelude/tagged-int-narrow`, `prelude/tagged-int-workloads` | `{boxed,tagged64,narrow}_{opt_array,pair_opt}_{alloc,scan}_ms`, `{boxed,tagged64,narrow}_closed_{match,vcall}_ms`, `{boxed,tagged64,narrow}_{ast_{build,eval,rewrite},token_{lex,scan},skstore_{cold,incr,lookup}}_ms`, `{boxed,tagged64,narrow}_{peak_rss,gc_peak_live}_mb` |
 
 ## Adding a new benchmark
 

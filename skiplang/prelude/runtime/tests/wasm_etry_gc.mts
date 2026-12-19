@@ -19,7 +19,7 @@ const WasmEH = WebAssembly as unknown as WasmEHGlobal;
 const wasmPath = process.argv[2];
 assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
 
-const mod = await WebAssembly.compile(readFileSync(wasmPath));
+const mod = await WebAssembly.compile(new Uint8Array(readFileSync(wasmPath)));
 const instance = await WebAssembly.instantiate(mod, {});
 const {
   test_etry_normal,

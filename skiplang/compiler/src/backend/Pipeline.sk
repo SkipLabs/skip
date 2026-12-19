@@ -179,7 +179,12 @@ fun graph(
       }
     },
   );
-  (effects, cut) = ReactiveEffects.graph(context, selectorTargets, bodies);
+  (effects, cut) = ReactiveEffects.graph(
+    context,
+    selectorTargets,
+    bodies,
+    layouts,
+  );
   functions = ReactiveInline.graph(
     context,
     codegenConfig,
@@ -195,7 +200,7 @@ fun graph(
     pure,
     layouts,
   );
-  amounts = ReactiveAlloc.graph(context, selectorTargets, framed);
+  amounts = ReactiveAlloc.graph(context, selectorTargets, framed, layouts);
   emit = ReactiveEmit.graph(
     context,
     codegenConfig,
@@ -281,6 +286,11 @@ fun graph(
       d("layout", "by-generic"),
       d("layout", "multi-closure"),
       d("layout", "multi-offsets"),
+      d("layout", "tagged-seeds"),
+      d("layout", "tagged-all"),
+      d("layout", "tagged-by-class"),
+      d("layout", "tagged-by-base"),
+      d("layout", "tagged-heap-by-base"),
     ]) {
       context.releaseAfter(dir, afterBodies)
     };
@@ -290,6 +300,7 @@ fun graph(
     afterEffects = Array[effects.dirName, cut.dirName];
     context.releaseAfter(bodies.dirName, afterEffects);
     for (dir in Array[
+      d("effects", "rangeCheckWith"),
       d("effects", "summaries"),
       d("effects", "funExists"),
       d("effects", "selExists"),
@@ -315,12 +326,16 @@ fun graph(
     afterEscape = Array[framed.dirName];
     context.releaseAfter(functions.dirName, afterEscape);
     context.releaseAfter(pure.dirName, afterEscape);
+    for (dir in Array[d("escape", "enabled"), d("escape", "taggedClasses")]) {
+      context.releaseAfter(dir, afterEscape)
+    };
     context.releaseAfter(
       selectorTargets.dirName,
       Array[effects.dirName, cut.dirName, amounts.dirName],
     );
     afterAlloc = Array[amounts.dirName];
     for (dir in Array[
+      d("alloc", "noOverflowTagged"),
       d("alloc", "summaries"),
       d("alloc", "funExists"),
       d("alloc", "selExists"),
@@ -348,12 +363,22 @@ fun graph(
     for (dir in Array[
       emit.classChunks.dirName,
       emit.functionChunks.dirName,
+      d("link", "totalFileBytes"),
+      d("link", "eligibleFiles"),
+      d("link", "rootGroupBytes"),
+      d("link", "rootIsSolo"),
+      d("link", "fileBytes"),
+      d("link", "fileShardCount"),
       d("link", "links"),
       d("link", "bySymbol"),
       d("link", "kept-closure"),
       d("link", "byUnit"),
       d("link", "kept"),
       d("link", "constInits"),
+      d("link", "codeBodyHashBySym"),
+      d("link", "codeEdgesBySym"),
+      d("link", "codeSccGraph"),
+      d("link", "sccCodeHashes"),
     ]) {
       context.releaseAfter(dir, afterLinkCompile)
     }
@@ -362,7 +387,7 @@ fun graph(
 }
 
 class StaticLibsFile(
-  stamps: Array<(String, Int)>,
+  hashes: Array<(String, String)>,
   linkArgs: Array<String> = Array[],
   objectHashes: Array<(String, String)> = Array[],
 ) extends SKStore.File
@@ -400,6 +425,18 @@ fun writeSourceInputs(
       message => `Cannot pass CLI .sk input files when declarative module '${config.lib_name.fromSome()}' already owns --sklib-name\n`,
     }
   };
+  if (
+    config.emit == "sklib" &&
+    !declarativeModules.isEmpty() &&
+    !declOwnsLib &&
+    config.input_files.isEmpty()
+  ) {
+    avail = declarativeModules.map(m -> `'${m.moduleName}'`).join(", ");
+    libName = config.lib_name.default("");
+    throw SkipError.CompileFailureException{
+      message => `--sklib-name '${libName}' does not match any module in the declarative plan (available: ${avail})\n`,
+    }
+  };
   makePath = (base: String, path: String) ~> {
     full = Path.join(base, path);
     if (config.canonize_paths) config.cwd.makeRelative(full) else full
@@ -423,7 +460,27 @@ fun writeSourceInputs(
     declarativeModules,
     makePath,
     protectedMods,
-  )
+  );
+  if (context.isOverlay()) {
+    _ = FileCache.fileDir.reabsorbOverlayOverrides(context);
+    _ = FileCache.packageDir.reabsorbOverlayOverrides(context);
+    if (
+      context
+        .unsafeMaybeGetEagerDir(FileCache.packageEnvDirName(None()))
+        .isSome()
+    ) {
+      _ = FileCache.packageEnvDir(None()).reabsorbOverlayOverrides(context)
+    };
+    for ((pkg, _) in FileCache.packageDir.items(context)) {
+      if (
+        context
+          .unsafeMaybeGetEagerDir(FileCache.packageEnvDirName(pkg.name))
+          .isSome()
+      ) {
+        _ = FileCache.packageEnvDir(pkg.name).reabsorbOverlayOverrides(context)
+      }
+    }
+  }
 }
 
 fun writeBackendInputs(
@@ -440,9 +497,7 @@ fun writeBackendInputs(
     SKStore.IID(0),
     Array[ConfigFile(config.backendConfig())],
   );
-  stamps = config.static_libraries.map(p ->
-    (p, FileSystem.getLastModificationTime(p))
-  );
+  hashes = ReactiveLink.hashLinkArchiveInputs(config);
   SKStore.EHandle(
     SKStore.IID::keyType,
     StaticLibsFile::type,
@@ -450,7 +505,7 @@ fun writeBackendInputs(
   ).writeArray(
     context,
     SKStore.IID(0),
-    Array[StaticLibsFile(stamps, config.link_args, objectHashes)],
+    Array[StaticLibsFile(hashes, config.link_args, objectHashes)],
   )
 }
 
@@ -565,6 +620,9 @@ fun emitAndLink(
   if (!notes.isEmpty()) {
     print_error(`[new-backend] emission notes: ${notes.size()}\n`);
     for (n in notes.slice(0, 20)) print_error(`  ${n}\n`)
+  };
+  if (config.emit == "llvm-ir-units") {
+    return void
   };
   exports = if (config.isWasm()) {
     out = mutable Vector<String>[];
@@ -888,8 +946,14 @@ fun startBackend(
 
 fun outputMissing(config: Config.Config): Bool {
   !config.stopAfterSpecialization &&
-    !(config.no_link && config.emit != "llvm-ir") &&
-    !FileSystem.exists(config.output)
+    !(config.no_link &&
+      config.emit != "llvm-ir" &&
+      config.emit != "llvm-ir-units") &&
+    if (config.emit == "llvm-ir-units") {
+      !FileSystem.exists(config.output + ".objs")
+    } else {
+      !FileSystem.exists(config.output)
+    }
 }
 
 // After the backend drain, which verified and linked.
@@ -1123,6 +1187,9 @@ fun applyCompactThreshold(
 private fun dropPreOuterFrontendDirs(context: mutable SKStore.Context): void {
   for (dirName in Array[
     SkipParse.astDirName,
+    SKStore.DirName::create("/blockParseMeta/"),
+    SKStore.DirName::create("/blockParseText/"),
+    SKStore.DirName::create("/blockParseAst/"),
     SKStore.DirName::create("/astAndAccessedEnvVarsCache/"),
     ChildMap.childDirName,
     ModuleMap.moduleDirName1,
@@ -1340,6 +1407,7 @@ fun runBatch(
   SKStore.runLocked(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
+      profile => contextProfile(),
     },
     context ~> {
       context.!debugMode = debugStore;

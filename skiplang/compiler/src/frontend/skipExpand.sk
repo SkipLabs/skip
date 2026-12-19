@@ -707,6 +707,7 @@ class Env{
   tparams: SMap<A.Type_parameter>,
   allowMacros: Bool,
   allowPrivateAccess: Bool = false,
+  pattern_module: ?A.Name = None(),
 }
 
 fun empty_defs(mod_name: Module_): Defs {
@@ -871,6 +872,22 @@ fun is_const_cstr(
   fr: FileRange,
   name: A.Name,
 ): Bool {
+  if (!name.i1.startsWith(".")) {
+    env.pattern_module match {
+    | Some(pm) ->
+      pm_mod = expand_module_name(env, pm);
+      if (has_module_name(context, pm_mod, "const:" + name.i1)) {
+        return true
+      };
+      if (
+        has_module_name(context, pm_mod, "class:" + name.i1) ||
+        has_module_name(context, pm_mod, "type:" + name.i1)
+      ) {
+        return false
+      }
+    | None() -> void
+    }
+  };
   env.current_module match {
   | Unqualified() -> is_const_name(context, env, (fr, ""), name)
   | Module(m) ->
@@ -1031,6 +1048,30 @@ fun current_defs_names(context: mutable SKStore.Context, env: Env): DefNames {
 /*****************************************************************************/
 /* Apply type names. */
 /*****************************************************************************/
+fun maybe_pattern_module_cstr(
+  context: mutable SKStore.Context,
+  env: Env,
+  name: (FileRange, String),
+): ?(FileRange, String) {
+  if (name.i1.startsWith(".")) {
+    return None()
+  };
+  env.pattern_module match {
+  | Some(pm) ->
+    pm_mod = expand_module_name(env, pm);
+    if (
+      has_module_name(context, pm_mod, "class:" + name.i1) ||
+      has_module_name(context, pm_mod, "type:" + name.i1)
+    ) {
+      check_module(context, env, pm, name);
+      Some(make_qualified_name(name.i0, pm_mod, name))
+    } else {
+      None()
+    }
+  | None() -> None()
+  }
+}
+
 fun cstr_name(
   context: mutable SKStore.Context,
   env: Env,
@@ -1041,6 +1082,10 @@ fun cstr_name(
     !nameStr = nameStr.getIter().forward(1).collectString();
     make_qualified_name(namePos, Unqualified(), (namePos, nameStr))
   } else {
+    maybe_pattern_module_cstr(context, env, name) match {
+    | Some(res) -> return res
+    | None() -> void
+    };
     module_ = if (
       has_module_name(context, env.current_module, "class:" + name.i1) ||
       has_module_name(context, env.current_module, "type:" + name.i1)
@@ -1063,9 +1108,13 @@ fun type_name(
     report_macro_usage(env, n.i0);
     x
   | A.Tclass(name @ (_, n)) ->
-    env.tparams.maybeGet(n) match {
-    | Some((_, id, _, _)) -> A.Tparam(name, id)
-    | None() -> A.Tclass(cstr_name(context, env, name))
+    maybe_pattern_module_cstr(context, env, name) match {
+    | Some(res) -> A.Tclass(res)
+    | None() ->
+      env.tparams.maybeGet(n) match {
+      | Some((_, id, _, _)) -> A.Tparam(name, id)
+      | None() -> A.Tclass(cstr_name(context, env, name))
+      }
     }
   | A.Tmodule_class(pos, module_name, class_name) ->
     check_module(context, env, module_name, class_name);
@@ -1082,6 +1131,17 @@ fun var_name(
   env: Env,
   name: (FileRange, String),
 ): (FileRange, String) {
+  if (!env.locals.contains(name.i1)) {
+    env.pattern_module match {
+    | Some(pm) ->
+      pm_mod = expand_module_name(env, pm);
+      if (has_module_name(context, pm_mod, "const:" + name.i1)) {
+        check_module(context, env, pm, name);
+        return make_qualified_name(name.i0, pm_mod, name)
+      }
+    | None() -> void
+    }
+  };
   module_ = if (
     !env.locals.contains(name.i1) &&
     (has_module_name(context, env.current_module, "fun:" + name.i1) ||
@@ -1960,6 +2020,7 @@ fun malias_expr_(
   | A.Await(e1) -> A.Await(k(e1))
   | A.Return(e1) -> A.Return(k(e1))
   | A.Yield(e1) -> A.Yield(k(e1))
+  | A.YieldStar(e1) -> A.YieldStar(k(e1))
   | A.YieldBreak() -> A.YieldBreak()
   | A.Async(e1) -> A.Async(k(e1))
   | A.Throw(e1) -> A.Throw(k(e1))
@@ -2108,6 +2169,12 @@ fun malias_pattern_(
   | A.Pat_as(p, n) -> A.Pat_as(malias_pattern(context, env, p), n)
   | A.Pat_or(pats) ->
     A.Pat_or(pats.map(cur1 -> malias_pattern(context, env, cur1)))
+  | A.Pat_module(m @ (mpos, _), p) ->
+    m1 = env.module_aliases.maybeGet(m) match {
+    | Some(ma) -> (mpos, ma.mal_rhs_name.i1)
+    | None() -> m
+    };
+    A.Pat_module(m1, malias_pattern(context, env, p))
   | A.Pat_const(ex) -> A.Pat_const(malias_expr(context, env, ex))
   | A.Pat_var _
   | A.Pat_literal _ ->
@@ -2462,6 +2529,7 @@ fun ext_class_tparams_expr_(
   | A.Await(e1) -> A.Await(k(e1))
   | A.Return(e1) -> A.Return(k(e1))
   | A.Yield(e1) -> A.Yield(k(e1))
+  | A.YieldStar(e1) -> A.YieldStar(k(e1))
   | A.YieldBreak() -> A.YieldBreak()
   | A.Async(e1) -> A.Async(k(e1))
   | A.Throw(e1) -> A.Throw(k(e1))
@@ -2591,6 +2659,7 @@ fun ext_class_tparams_pattern_(
   | A.Pat_as(p, n) -> A.Pat_as(ext_class_tparams_pattern(subst, p), n)
   | A.Pat_or(pats) ->
     A.Pat_or(pats.map(cur1 -> ext_class_tparams_pattern(subst, cur1)))
+  | A.Pat_module(m, p) -> A.Pat_module(m, ext_class_tparams_pattern(subst, p))
   | A.Pat_const(ex) -> A.Pat_const(ext_class_tparams_expr(subst, ex))
   | A.Pat_var _
   | A.Pat_literal _ ->
@@ -3027,6 +3096,8 @@ fun check_valid_algebraic_branch(
       pos,
       "Nested or-patterns are not valid for Algebraic method branches",
     )
+  | (_, A.Pat_module _) ->
+    invariant_violation("ICE unexpanded algebraic branch")
   }
 }
 
@@ -3623,6 +3694,7 @@ fun expr_(
   | A.Await(e) -> A.Await(expr(context, env, e))
   | A.Return(e) -> A.Return(expr(context, env, e))
   | A.Yield(e) -> A.Yield(expr(context, env, e))
+  | A.YieldStar(e) -> A.YieldStar(expr(context, env, e))
   | A.YieldBreak() -> A.YieldBreak()
   | A.Async(e) -> A.Async(expr(context, env, e))
   | A.Throw(e) -> A.Throw(expr(context, env, e))
@@ -3825,6 +3897,17 @@ fun pattern_(
   | A.Pat_or(pats) ->
     (env1, pats1) = pats.mapAcc((x, y) -> pattern(context, x, y), env);
     (env1, A.Pat_or(pats1))
+  | A.Pat_module(mod_name, inner_pat) ->
+    md_name = expand_module_name(env, mod_name);
+    if (!module_names_mem(context, md_name)) {
+      SkipError.error(mod_name.i0, "Unbound module: " + mod_name.i1)
+    };
+    (env1, (_, inner_p1)) = pattern(
+      context,
+      env with {pattern_module => Some(mod_name)},
+      inner_pat,
+    );
+    (env1 with {pattern_module => env.pattern_module}, inner_p1)
   }
 }
 

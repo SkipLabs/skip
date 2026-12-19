@@ -196,14 +196,21 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
     };
     _ = Telemetry.drain();
 
-    // Re-emitting DirMeta records the dictionary event with alias & description.
+    // Re-emitting DirMeta records the dictionary event with alias & description,
+    // while repeating identical metadata is deduplicated.
+    ctx.setDirMeta(
+      outH.dirName,
+      Some("telem_pure_alias"),
+      Some("Doubled values"),
+    );
     ctx.setDirMeta(
       outH.dirName,
       Some("telem_pure_alias"),
       Some("Doubled values"),
     );
     metaOut = Telemetry.drain();
-    T.expectTrue(metaOut.contains("\"e\":\"dir_meta\""));
+    metaLines = parseNonEmptyLines(metaOut);
+    T.expectEq(countLinesMatching(metaLines, "\"e\":\"dir_meta\""), 1);
     T.expectTrue(metaOut.contains("\"alias\":\"telem_pure_alias\""));
     T.expectTrue(metaOut.contains("\"desc\":\"Doubled values\""));
 
@@ -440,7 +447,220 @@ fun testTelemetryOutOfContextEventsAndParallelMap(): void {
     T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"crash\""), 1);
     T.expectEq(countLinesMatching(pCrashLines, "boom_parallel_crash"), 1);
     T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"start\""), 2);
-    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"end\""), 2)
+    T.expectEq(countLinesMatching(pCrashLines, "\"e\":\"end\""), 2);
+
+    // 5a. Forged / invalid / duplicate workerMerge handles must be safe no-ops.
+    Telemetry.workerMerge(0);
+    Telemetry.workerMerge(-1);
+    Telemetry.workerMerge(42);
+    Telemetry.workerMerge(0x7fffffff);
+
+    // 5b. Unmatched workerTake() must not steal or clear the enclosing buffer.
+    _ = Telemetry.drain();
+    Telemetry.info(() -> "outer_before_unmatched");
+    T.expectEq(Telemetry.workerTake(), 0);
+    outerAfterUnmatched = Telemetry.drain();
+    T.expectTrue(
+      outerAfterUnmatched.contains("outer_before_unmatched"),
+      `unmatched workerTake stole outer buffer: ${outerAfterUnmatched}`,
+    );
+
+    // 5c. Double workerMerge on a real handle is a safe no-op, and
+    // Telemetry.end(parentId) inside a worker must not pop enclosing span_stack.
+    _ = Telemetry.drain();
+    outerSpan = Telemetry.start("outer");
+    T.expectTrue(outerSpan > 0);
+    Telemetry.workerSetParent(outerSpan, 99, 0, 0);
+    Telemetry.info(() -> "inside_worker_msg");
+    // Attempting to end parent span from inside worker must be bounded by span_base.
+    Telemetry.end(outerSpan);
+    // Flush inside worker must be a no-op so events stay buffered for merge.
+    Telemetry.flush();
+    wHandle = Telemetry.workerTake();
+    T.expectTrue(wHandle > 0, "workerTake must return opaque positive handle");
+    T.expectEq(Telemetry.activeId(), outerSpan);
+    Telemetry.end(outerSpan);
+    T.expectEq(Telemetry.activeId(), 0);
+    Telemetry.workerMerge(wHandle);
+    // Second merge with the same handle must be a safe no-op.
+    Telemetry.workerMerge(wHandle);
+    workerMerged = Telemetry.drain();
+    T.expectEq(
+      countLinesMatching(parseNonEmptyLines(workerMerged), "inside_worker_msg"),
+      1,
+    );
+
+    // 5d. Logging-only mode (enabled => false, minLevel => Info) sets & restores tick.
+    Telemetry.configure{
+      enabled => false,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+    Telemetry.setTick(777);
+    logOnlyCtx = SKStore.Context::mcreate{};
+    loIn = logOnlyCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_logonly_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    _ = loIn.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      logOnlyCtx,
+      SKStore.DirName::create("/telem_logonly_out/"),
+      (_ctx, writer, key, values) ~> {
+        Telemetry.info(() -> "log_only_mapper");
+        for (v in values) writer.set(key, v)
+      },
+    );
+    _ = Telemetry.drain();
+    loIn.writeArray(logOnlyCtx, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+    logOnlyTick = logOnlyCtx.getTick().value;
+    logOnlyCtx.update();
+    T.expectEq(Telemetry.activeTick(), 777);
+    logOnlyOut = Telemetry.drain();
+    T.expectTrue(
+      logOnlyOut.contains("log_only_mapper"),
+      `logging-only update missed log: ${logOnlyOut}`,
+    );
+    T.expectTrue(
+      logOnlyOut.contains(`"tick":${logOnlyTick}`),
+      `logging-only update had wrong tick: ${logOnlyOut}`,
+    );
+    Telemetry.setTick(0);
+
+    // 5e. Out-of-range 64-bit FdSink (e.g. (1 << 32) | 1) must not truncate to fd 1.
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.FdSink((1.shl(32)).or(1)),
+    };
+    Telemetry.info(() -> "bad_fd_should_not_write_stdout");
+    Telemetry.flush()
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+@test
+fun testTelemetryMidRowDynamicEnableInParallelMap(): void {
+  try {
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    ctx = SKStore.Context::mcreate{};
+    pIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_mid_enable_in/"),
+      Array::fillBy(4, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = pIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_mid_enable_out/"),
+      (_r, writer, key, values) ~> {
+        // Enable telemetry dynamically mid-row while already inside evaluate().
+        Telemetry.configure{
+          enabled => true,
+          minLevel => Some(Logger.Info()),
+          sink => Telemetry.BufferSink(),
+        };
+        Telemetry.info(() -> `mid_enable_key=${key.value}`);
+        for (v in values) writer.set(key, v)
+      },
+      None(),
+      2,
+    );
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    for (i in Range(0, 4)) {
+      pIn.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i + 10)])
+    };
+    ctx.update();
+    lines = parseNonEmptyLines(Telemetry.drain());
+    prev = -1;
+    for (i in Range(0, 4)) {
+      idx = findLineIndex(lines, `"msg":"mid_enable_key=${i}"`);
+      T.expectTrue(
+        idx > prev,
+        `Missing or out-of-order mid-row enabled log for key=${i}`,
+      );
+      !prev = idx
+    };
+
+    // Streaming sink write failure increments Telemetry.droppedCount().
+    beforeDrop = Telemetry.droppedCount();
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.FdSink(-1),
+    };
+    Telemetry.info(() -> "should-drop-invalid-fd");
+    Telemetry.flush();
+    T.expectTrue(
+      Telemetry.droppedCount() > beforeDrop,
+      "invalid FdSink flush must increment Telemetry.droppedCount()",
+    )
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+@test
+fun testTelemetryInitialParallelMapOutsideUpdateWithBoundary(): void {
+  try {
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+    Telemetry.setTick(0);
+    ctx = SKStore.Context::mcreate{};
+    pIn = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_init_par_in/"),
+      Array::fillBy(4, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = pIn.parallelMap(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_init_par_out/"),
+      (_r, writer, key, values) ~> {
+        Telemetry.info(() -> `init_par=${key.value}`);
+        for (v in values) writer.set(key, v)
+      },
+      None(),
+      2,
+    );
+    T.expectEq(Telemetry.activeId(), 0);
+    T.expectEq(Telemetry.activeTick(), 0);
+    lines = parseNonEmptyLines(Telemetry.drain());
+    idxStart = findLineIndex(lines, "\"kind\":\"dir_init\"");
+    T.expectTrue(idxStart >= 0, "missing dir_init start span");
+    T.expectEq(countLinesMatching(lines, "\"e\":\"start\""), 1);
+    T.expectEq(countLinesMatching(lines, "\"e\":\"end\""), 1);
+    prev = idxStart;
+    for (i in Range(0, 4)) {
+      idx = findLineIndex(lines, `"msg":"init_par=${i}"`);
+      T.expectTrue(idx > prev, `init_par=${i} missing or out of order`);
+      T.expectFalse(
+        lines[idx].contains("\"id\":0,"),
+        `init_par=${i} must inherit non-zero parent span id: ${lines[idx]}`,
+      );
+      T.expectFalse(
+        lines[idx].contains("\"tick\":0,"),
+        `init_par=${i} must carry non-zero context tick: ${lines[idx]}`,
+      );
+      !prev = idx
+    }
   } finally {
     Telemetry.disable();
     _ = Telemetry.drain()

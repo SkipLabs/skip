@@ -115,7 +115,12 @@ base class Scalar uses Equality, Show {
 // A value of some type, decomposed into named scalar leaves. A leaf has an
 // empty path for a scalar type; for a value class, paths name the fields
 // (dot separated, nested value classes expanded).
-class Leaf(path: String, ty: Ty, scalar: Scalar)
+class Leaf(
+  path: String,
+  ty: Ty,
+  scalar: Scalar,
+  valueRange: ?(Int, Int) = None(),
+)
 
 /*****************************************************************************/
 /* Instructions. */
@@ -184,6 +189,14 @@ base class Instr uses Show {
   | Cast(result: ValueId, ty: Ty, value: ValueId)
   | Freeze(result: ValueId, ty: Ty, value: ValueId)
   | ZeroExtend(result: ValueId, ty: Ty, value: ValueId)
+  | SignExtend(result: ValueId, ty: Ty, value: ValueId)
+  | Trunc(result: ValueId, ty: Ty, value: ValueId)
+  | IntRangeCheck(
+    value: ValueId,
+    bits: Int,
+    isUnsigned: Bool,
+    className: String,
+  )
   // Raw bits of a pointer, as an integer (Option sentinels).
   | Reinterpret(result: ValueId, ty: Ty, value: ValueId)
   | IntNe(result: ValueId, lhs: ValueId, rhs: ValueId)
@@ -237,6 +250,10 @@ base class Instr uses Show {
   | Cast(r, ty, v) -> `${r} = cast ${v} to ${ty}`
   | Freeze(r, ty, v) -> `${r} = freeze ${v} to ${ty}`
   | ZeroExtend(r, ty, v) -> `${r} = zext ${v} to ${ty}`
+  | SignExtend(r, ty, v) -> `${r} = sext ${v} to ${ty}`
+  | Trunc(r, ty, v) -> `${r} = trunc ${v} to ${ty}`
+  | IntRangeCheck(v, bits, isUnsigned, cls) ->
+    `range_check ${v} (${if (isUnsigned) "u" else "i"}${bits}, ${cls})`
   | Reinterpret(r, ty, v) -> `${r} = bits ${v} as ${ty}`
   | IntNe(r, a, b) -> `${r} = ${a} != ${b}`
   | LandingPad(r) -> `${r} = landingpad`

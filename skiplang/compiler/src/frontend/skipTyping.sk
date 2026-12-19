@@ -52,7 +52,10 @@ fun make_exhaustive_pattern_env(
   typing_env = env;
   typing_acc = acc;
   counterexample_depth = 5;
-  class_sets = mutable UnorderedMap[];
+  class_sets = mutable Exhaustive.ClassSetCache{
+    active_constraints => acc.tparam_constraints,
+    active_map => mutable UnorderedMap[],
+  };
   ex_env = mutable Exhaustive.Env{
     generating_counterexamples,
     sort_named_params,
@@ -1118,13 +1121,29 @@ fun check_method_defined(
   | None() -> return void
   | Some(n) -> SkipNaming.getClass(context, n)
   };
-  // method's can be abstract for base classes or traits
-  if (!(thiscd.kind is Ast.KClass())) return void;
-  // only perform the check on abstract methods in kclasses
+  // only perform the check on abstract methods
   if (!(met.body is N.Abstract())) return void;
+  isBaseRequired = hasBaseRequiredAnnotation(met.annotations, met.name.i0);
+  // methods can be abstract for traits, and for base classes unless
+  // marked @base_required
+  thiscd.kind match {
+  | Ast.KClass() -> void
+  | Ast.KBase() if (isBaseRequired) -> void
+  | Ast.KBase()
+  | Ast.KTrait() ->
+    return void
+  };
 
   error = (base: List<(FileRange, String)>) ~> {
-    msg = `Missing implementation for the method ${met.name.i1}`;
+    msg = thiscd.kind match {
+    | Ast.KBase() ->
+      `Missing implementation for the @base_required static method ${
+        met.name.i1
+      }`
+    | Ast.KClass()
+    | Ast.KTrait() ->
+      `Missing implementation for the method ${met.name.i1}`
+    };
     msgl = List.Cons(
       (thiscd.name.i0, msg),
       List.Cons((met.name.i0, "Defined here"), base),
@@ -2455,7 +2474,46 @@ fun coerce_never_expr(
   | (_, N.Tnever _) ->
     (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
     (acc, (dty, (pos, TAst.Annotated(e, dty))))
+  | (
+    fpos,
+    N.Tfun(variance, mods, targs, params_ty, rty),
+  ) if (Types.unfold_type(acc.subst, rty).i1 is N.Tnever _) ->
+    (!acc, dty) = make_diverging_tvar(next_id, acc, rty.i0);
+    coerced_ty = (fpos, N.Tfun(variance, mods, targs, params_ty, dty));
+    (acc, (coerced_ty, (pos, TAst.Annotated(e, coerced_ty))))
   | _ -> (acc, e)
+  }
+}
+
+// Strip the synthetic `(Args) -> dty` wrapper added by `coerce_never_expr`
+// (an unresolved `diverging_tvar` return type wrapping a `(Args) -> never`
+// expression) without touching explicit user annotations.
+fun unwrap_never_fun_coercion(acc: TUtils.Acc, e: TAst.Expr): TAst.Expr {
+  e match {
+  | (
+    outer_ty,
+    (_, TAst.Annotated(inner, _)),
+  ) if (
+    (
+      Types.unfold_type(acc.subst, outer_ty),
+      Types.unfold_type(acc.subst, inner.i0),
+    ) match {
+    | (
+      (_, N.Tfun(_, _, _, _, outer_rty)),
+      (_, N.Tfun(_, _, _, _, inner_rty)),
+    ) ->
+      outer_is_unresolved_div = outer_rty match {
+      | (_, N.Tvar(id)) ->
+        !acc.subst.containsKey(id) && acc.diverging_tvars.contains(id)
+      | _ -> false
+      };
+      outer_is_unresolved_div &&
+        (Types.unfold_type(acc.subst, inner_rty).i1 is N.Tnever _)
+    | _ -> false
+    }
+  ) ->
+    inner
+  | _ -> e
   }
 }
 
@@ -2493,6 +2551,7 @@ fun expr(
           SkipError.error(var_name.i0, already_bound_msg(var_name))
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
+          !value = unwrap_never_fun_coercion(acc, value);
           ty = TAstUtils.get_type(value);
           if (!implicit_cont && is_never_type(acc, ty)) {
             e match {
@@ -3451,12 +3510,17 @@ fun expr_(
       e_ty = TAstUtils.get_type(typed_ret_expr);
       ret_ty = make_return_type(env, e_ty);
       !expected_ty = TUtils.contra_promote(context, env, acc, expected_ty);
+      msg = env.yield_type match {
+      | TUtils.YType _ ->
+        "Invalid return type in generator (use 'yield break' to stop yielding, or return a 'mutable Iterator<_>')"
+      | TUtils.YNotAllowed _ -> "Invalid return type"
+      };
       (!acc, _) = TUtils.join(
         context,
         next_id,
         env,
         pos,
-        "Invalid return type",
+        msg,
         acc,
         expected_ty,
         ret_ty,
@@ -3552,25 +3616,12 @@ fun expr_(
   | N.Pipe(e1, e2) ->
     (acc1, e11) = expr(context, next_id, env, acc, e1);
     (acc2, e21) = expr(context, next_id, env, acc1, e2);
+    // Unwrap an implicit `(Args) -> never` coercion wrapper on the pipe
+    // target so direct calls stay direct and `never` return divergence
+    // propagates through the pipe call.
+    !e21 = unwrap_never_fun_coercion(acc2, e21);
     ty1 = TAstUtils.get_type(e11);
     ty2 = TAstUtils.get_type(e21);
-    ret_ty = TUtils.fresh(next_id, (pos, void));
-    // The join below binds a still-free callee type variable to ty_expect,
-    // so the expectation's tracking must fit the context: an untracked
-    // expectation in a tracked context would make later calls of the same
-    // value error spuriously, and a tracked one in an untracked context
-    // would be needlessly strict.
-    expect_tracking = if (env.tracked_context) N.Ftracked() else {
-      N.Funtracked()
-    };
-    mods = N.Tfun_modifiers{
-      purity => N.Fmutable(),
-      tracking => expect_tracking,
-    };
-    ty_expect = (
-      pos,
-      N.Tfun(Ast.Vplus(), mods, Array[], Positional(Array[ty1]), ret_ty),
-    );
     // A Tparam-typed callee would reach the backend unresolved and fail
     // emitClosureCall's closure-type check (issue #1269). Mirror direct
     // calls in call_or_constructor_, which honor only the first
@@ -3597,6 +3648,36 @@ fun expr_(
       }
     | _ -> (ty2, e21)
     };
+    callee_diverges = Types.unfold_type(acc2.subst, callee_ty) match {
+    | (_, N.Tfun(_, _, _, _, rty)) -> is_never_type(acc2, rty)
+    | (_, N.Tlambda(_, _, _, inner)) ->
+      Types.unfold_type(acc2.subst, inner) match {
+      | (_, N.Tfun(_, _, _, _, rty)) -> is_never_type(acc2, rty)
+      | _ -> false
+      }
+    | _ -> false
+    };
+    (!acc2, ret_ty) = if (callee_diverges) {
+      make_diverging_tvar(next_id, acc2, pos)
+    } else {
+      (acc2, TUtils.fresh(next_id, (pos, void)))
+    };
+    // The join below binds a still-free callee type variable to ty_expect,
+    // so the expectation's tracking must fit the context: an untracked
+    // expectation in a tracked context would make later calls of the same
+    // value error spuriously, and a tracked one in an untracked context
+    // would be needlessly strict.
+    expect_tracking = if (env.tracked_context) N.Ftracked() else {
+      N.Funtracked()
+    };
+    mods = N.Tfun_modifiers{
+      purity => N.Fmutable(),
+      tracking => expect_tracking,
+    };
+    ty_expect = (
+      pos,
+      N.Tfun(Ast.Vplus(), mods, Array[], Positional(Array[ty1]), ret_ty),
+    );
     // Pipe applications are calls: enforce the same tracking rule as
     // tfun_call. The tracking is read from the callee's pre-join type —
     // after the join a formerly-free type variable would unfold to the
@@ -5779,6 +5860,7 @@ mutable class ExprDot(
       fdt,
     );
     check_deferred_call(
+      context,
       this.env,
       acc,
       this.dot_fr,
@@ -7097,6 +7179,7 @@ fun check_implement_deferred(
  * want the body to do some weird deferred things, you use 'macro'
  */
 fun check_deferred_call(
+  context: mutable SKStore.Context,
   env: TUtils.Env,
   acc: TUtils.Acc,
   pos: FileRange,
@@ -7150,6 +7233,28 @@ fun check_deferred_call(
     | ("Concrete", None(), Some _) ->
       // abstract method on concrete
       void
+    | ("Base", None(), Some _)
+    | ("Class", None(), Some _) if (fdt.base_required) ->
+      // @base_required abstract static member
+      void
+    | ("Base", None(), Some(abs_pos))
+    | ("Class", None(), Some(abs_pos)) ->
+      if (
+        !class_object_guarantees_base_static(
+          context,
+          acc,
+          obj_ty,
+          field_str,
+          fdt.eltk,
+        )
+      ) {
+        msg2 =
+          "'" +
+          field_str +
+          "' is abstract. It can" +
+          " be used only from 'static' or a Concrete<_> object";
+        SkipError.errorl(List[(pos, "Invalid abstract call"), (abs_pos, msg2)])
+      }
     | (_, Some(deferred_pos), _) ->
       context_hint = tobject match {
       | "Base" ->
@@ -7169,18 +7274,99 @@ fun check_deferred_call(
       SkipError.errorl(
         List[(pos, "Invalid deferred call"), (deferred_pos, msg2)],
       )
-    | ("Base", _, Some(abs_pos))
-    | ("Class", _, Some(abs_pos)) ->
-      msg2 =
-        "'" +
-        field_str +
-        "' is abstract. It can" +
-        " be used only from 'static' or a Concrete<_> object";
-      SkipError.errorl(List[(pos, "Invalid abstract call"), (abs_pos, msg2)])
     | (_, None(), None())
     | (_, None(), Some _) ->
       invariant_violation("ICE impossible match for check_deferred_call")
     }
+  }
+}
+
+fun class_object_guarantees_base_static(
+  context: mutable SKStore.Context,
+  acc: TUtils.Acc,
+  obj_ty: TAst.Type_,
+  field_str: String,
+  eltk: N.Elt_kind,
+  visited: SSet = SSet[],
+): Bool {
+  Types.unfold_type(acc.subst, obj_ty) match {
+  | (_, N.Tapply(_, name, tya))
+  | (_, N.Tpromoted(_, _, _, _, name, tya)) ->
+    TAstUtils.is_class_object(name.i1) &&
+      tya.size() == 1 &&
+      type_guarantees_base_static(context, acc, tya[0], field_str, eltk)
+  | (_, N.Tset(_, _, _, elts)) ->
+    elts.any(elt ->
+      TAstUtils.is_class_object(elt.name.i1) &&
+        elt.targs.size() == 1 &&
+        type_guarantees_base_static(context, acc, elt.targs[0], field_str, eltk)
+    )
+  | (_, N.Tparam(_, _, tparam_id, _)) ->
+    if (visited.contains(tparam_id)) return false;
+    next_visited = visited.set(tparam_id);
+    acc.tparam_constraints.findUppers(tparam_id).any(upper_ty ->
+      class_object_guarantees_base_static(
+        context,
+        acc,
+        upper_ty,
+        field_str,
+        eltk,
+        next_visited,
+      )
+    )
+  | _ -> false
+  }
+}
+
+fun type_guarantees_base_static(
+  context: mutable SKStore.Context,
+  acc: TUtils.Acc,
+  ty: TAst.Type_,
+  field_str: String,
+  eltk: N.Elt_kind,
+  visited: SSet = SSet[],
+): Bool {
+  Types.unfold_type(acc.subst, ty) match {
+  | (_, N.Tapply(_, name, _))
+  | (_, N.Tpromoted(_, _, _, _, name, _)) ->
+    class_guarantees_base_static(context, name, field_str, eltk)
+  | (_, N.Tset(_, _, _, elts)) ->
+    elts.any(elt ->
+      class_guarantees_base_static(context, elt.name, field_str, eltk)
+    )
+  | (_, N.Tparam(_, _, tparam_id, _)) ->
+    if (visited.contains(tparam_id)) return false;
+    next_visited = visited.set(tparam_id);
+    acc.tparam_constraints.findUppers(tparam_id).any(upper_ty ->
+      type_guarantees_base_static(
+        context,
+        acc,
+        upper_ty,
+        field_str,
+        eltk,
+        next_visited,
+      )
+    )
+  | _ -> false
+  }
+}
+
+fun class_guarantees_base_static(
+  context: mutable SKStore.Context,
+  name: N.Name,
+  field_str: String,
+  eltk: N.Elt_kind,
+): Bool {
+  cd = SkipNaming.getClassMembers(context, name);
+  cd.fields.maybeGetRaw(field_str) match {
+  | Some((_, f)) ->
+    f.eltk == eltk &&
+      (f.kind is N.FKStatic _) &&
+      f.deferred_.isNone() &&
+      f.whenparams.isEmpty() &&
+      !(f.visibility.i1 is N.VPrivate()) &&
+      (f.abstract.isNone() || f.base_required)
+  | None() -> false
   }
 }
 

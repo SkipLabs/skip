@@ -26,7 +26,7 @@ interface Exports extends Record<SimpleTestName, () => number> {
 const wasmPath = process.argv[2];
 assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
 
-const wasmBytes = readFileSync(wasmPath);
+const wasmBytes = new Uint8Array(readFileSync(wasmPath));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 
 class SimulatedOomError extends Error {

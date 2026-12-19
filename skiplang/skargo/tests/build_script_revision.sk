@@ -24,7 +24,7 @@ untracked fun build(
 ): String {
   result = System.popen{
     args => Array[skargo, "build", "-v", "--one-shot"].concat(extra),
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(root),
   }.fromSuccess();
   T.expectTrue(result.success(), result.stderr);
@@ -332,7 +332,7 @@ fun test_rerun_if_changed_build_script_ignores_git_head(): void {
   );
   quiet_proc = System.popen{
     args => Array[skargo, "build", "-q", "--one-shot", "--lib"],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(root),
   }.fromSuccess();
   T.expectTrue(quiet_proc.success(), quiet_proc.stderr);

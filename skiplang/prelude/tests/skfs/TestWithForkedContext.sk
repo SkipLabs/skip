@@ -174,4 +174,244 @@ fun testRunForkedReadsResultBeforeDestroyObstack(): void {
   )
 }
 
+@test
+fun testRunForkedDetectsConcurrentMetadataOnlyCommit(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  dirName = SKStore.DirName::create("/test_run_forked_meta_commit/");
+  _ = SKStore.runWithResult(ctx ~> {
+    _ = ctx.mkdir(SKStore.SID::keyType, SKStore.StringFile::type, dirName);
+    ctx.update()
+  });
+
+  // Inside runForked, concurrently commit a metadata-only change on origin
+  // (`purgeFrom`) that does not bump tick or mutationSeq. runForked must not
+  // take the uncontended fast-path and overwrite origin's `purgeFrom`.
+  res = SKStore.runForked(ctx ~> {
+    _ = SKStore.runWithResult(origCtx ~> {
+      origCtx.!purgeFrom = (_, _) ~> SKStore.Tick(99999)
+    });
+    dir = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      dirName,
+    );
+    dir.writeArray(ctx, SKStore.SID("k"), Array[SKStore.StringFile("v")]);
+    ctx.update();
+    void
+  });
+  T.expectTrue(res is Success _);
+  gotTick = SKStore.runRead(ctx ~> {
+    d = ctx.unsafeGetDir(dirName);
+    ctx.purgeFrom(ctx, d)
+  });
+  T.expectEq(
+    gotTick,
+    SKStore.Tick(99999),
+    "runForked must preserve concurrent purgeFrom committed without tick/mutationSeq bump",
+  )
+}
+
+private class RemoveForkOnCommit(
+  forkName: String,
+) extends SKStore.FPostponable {
+  protected fun perform(_ctx: SKStore.Context): void {
+    SKStore.removeFork(this.forkName)
+  }
+}
+
+@test
+fun testRunWithGcStateReleasesLockWhenForkRemovedOnContinue(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  flagPath = `/tmp/skstore_gc_state_err_${Time.time_ns()}.flag`;
+  if (FileSystem.exists(flagPath)) {
+    _ = System.subprocess(Array["rm", "-f", "--", flagPath])
+  };
+  rawForkName = "gc_state_removed_fork";
+  if (SKStore.forkExists(rawForkName)) {
+    SKStore.removeFork(rawForkName)
+  };
+  SKStore.fork(rawForkName, None());
+  forkName = Some(rawForkName);
+  dirName = SKStore.DirName::create("/test_gc_state_removed_fork_dir/");
+  SKStore.runWithGc(
+    SKStore.Context::create{},
+    mctx ~> {
+      _ = mctx.mkdir(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        dirName,
+        Array[],
+        false,
+        None(),
+        Some(RemoveForkOnCommit(rawForkName, mctx.getTick())),
+      );
+      mctx.update();
+      mctx.removeDir(dirName);
+      mctx.update();
+      SKStore.CContinue()
+    },
+    false,
+    forkName,
+    _ ~> FileSystem.writeTextFile(flagPath, "err"),
+  );
+  sawError = FileSystem.exists(flagPath);
+  if (sawError) {
+    _ = System.subprocess(Array["rm", "-f", "--", flagPath])
+  };
+  T.expectTrue(sawError, "onError must run when fork vanishes");
+  // Verify gGlobalLock was cleanly released by acquiring it via runWithResult.
+  T.expectEq(
+    SKStore.runWithResult(_ctx ~> 42).fromSuccess(),
+    42,
+    "gGlobalLock must be released when fork vanishes in runWithGcStateIntern",
+  )
+}
+
+private class NoopCmd() extends SKStore.CmdKind {
+  fun isAffected(
+    _context: readonly SKStore.Context,
+    _start: SKStore.Tick,
+    _changedDirNames: SortedSet<SKStore.DirName>,
+  ): Bool {
+    false
+  }
+
+  fun notify(
+    _context: readonly SKStore.Context,
+    _sub: SKStore.Sub,
+    _start: SKStore.Tick,
+  ): void {
+    void
+  }
+}
+
+private class MetaMergingSynchronizer(
+  pKey: String,
+) extends SKStore.ForkSynchronizer {
+  fun sync(
+    origin: SKStore.Context,
+    fork: SKStore.Fork,
+  ): Result<SKStore.Context, Exception> {
+    merged = origin.mclone();
+    for (k => v in fork.context.globals) {
+      merged.setGlobal(k, v)
+    };
+    fork.context.getPersistent(this.pKey).each(v ->
+      merged.setPersistent(this.pKey, v)
+    );
+    Success(merged.clone())
+  }
+}
+
+@test
+fun testRunForkedPreservesGlobalsPersistentsAndSessions(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  gKey = "test_run_forked_global";
+  pKey = "test_run_forked_persistent";
+  sKey = "test_run_forked_session";
+
+  // 1. Uncontended fast-path preserves globals, persistents, and sessions.
+  res1 = SKStore.runForked(ctx ~> {
+    ctx.setGlobal(gKey, SKStore.StringFile("g1"));
+    ctx.setPersistent(pKey, SKStore.StringFile("p1"));
+    ctx.subscribe(sKey, NoopCmd(), None());
+    void
+  });
+  T.expectTrue(res1 is Success _);
+  (gotG, gotP, hasS) = SKStore.runRead(ctx ~> {
+    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
+    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
+    s = ctx.getSession(sKey).isSome();
+    (g, p, s)
+  });
+  T.expectEq(gotG, Some("g1"), "uncontended runForked must commit globals");
+  T.expectEq(gotP, Some("p1"), "uncontended runForked must commit persistents");
+  T.expectTrue(hasS, "uncontended runForked must commit sessions");
+
+  // 2. Contended DefaultForkSynchronizer rejects fork metadata changes cleanly.
+  dirName = SKStore.DirName::create("/test_run_forked_meta_contended/");
+  _ = SKStore.runWithResult(ctx ~> {
+    _ = ctx.mkdir(SKStore.SID::keyType, SKStore.StringFile::type, dirName);
+    ctx.update()
+  });
+  res2 = SKStore.runForked(ctx ~> {
+    _ = SKStore.runWithResult(origCtx ~> {
+      d = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        dirName,
+      );
+      d.writeArray(
+        origCtx,
+        SKStore.SID("orig"),
+        Array[SKStore.StringFile("o")],
+      );
+      origCtx.update()
+    });
+    ctx.setGlobal(gKey, SKStore.StringFile("g2_conflict"));
+    void
+  });
+  T.expectTrue(res2 is Failure(SKStore.ConcurrentFork _));
+  gotG2 = SKStore.runRead(ctx ~>
+    ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value)
+  );
+  T.expectEq(
+    gotG2,
+    Some("g1"),
+    "rejected contended runForked must not alter global",
+  );
+
+  // 3. Contended custom ForkSynchronizer's merged metadata is preserved (not clobbered).
+  res3 = SKStore.runForked(
+    ctx ~> {
+      _ = SKStore.runWithResult(origCtx ~> {
+        d = SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          dirName,
+        );
+        d.writeArray(
+          origCtx,
+          SKStore.SID("orig2"),
+          Array[SKStore.StringFile("o2")],
+        );
+        origCtx.update()
+      });
+      ctx.setGlobal(gKey, SKStore.StringFile("g3_merged"));
+      ctx.setPersistent(pKey, SKStore.StringFile("p3_merged"));
+      void
+    },
+    MetaMergingSynchronizer(pKey),
+  );
+  T.expectTrue(res3 is Success _);
+  (gotG3, gotP3) = SKStore.runRead(ctx ~> {
+    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
+    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
+    (g, p)
+  });
+  T.expectEq(
+    gotG3,
+    Some("g3_merged"),
+    "custom synchronizer merged global must persist",
+  );
+  T.expectEq(
+    gotP3,
+    Some("p3_merged"),
+    "custom synchronizer merged persistent must persist",
+  );
+
+  // Clean up test session/globals.
+  _ = SKStore.runWithResult(ctx ~> {
+    ctx.removeGlobal(gKey);
+    ctx.removePersistent(pKey);
+    ctx.unsubscribe(sKey)
+  })
+}
+
 module end;

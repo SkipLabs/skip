@@ -358,7 +358,8 @@ class ReactiveSklibIncrementalTests(unittest.TestCase):
         self.assertEqual(self.run_binary(binary), "steady:42")
         all_objs_before = self.snapshot_obj_mtimes(binary, "*.o")
         self.assertTrue(
-            all_objs_before, "expected compiled .o files before incremental edits"
+            all_objs_before,
+            "expected compiled .o files before incremental edits",
         )
 
         # 1. Comment-only edit in the `.sklib` with bundled C object code:
@@ -390,7 +391,9 @@ class ReactiveSklibIncrementalTests(unittest.TestCase):
         )
         self.assertEqual(self.run_binary(binary), "steady:52")
         untouched_before = {
-            k: v for k, v in all_objs_before.items() if k.startswith("untouched")
+            k: v
+            for k, v in all_objs_before.items()
+            if k.startswith("untouched")
         }
         self.assertTrue(
             untouched_before, "expected untouched*.o in initial object snapshot"
@@ -418,9 +421,7 @@ class ReactiveSklibIncrementalTests(unittest.TestCase):
             c_log,
             "native-only archive edit must not re-emit Skip functions",
         )
-        self.assertEqual(
-            self.snapshot_obj_mtimes(binary, "*.o"), objs_before_c
-        )
+        self.assertEqual(self.snapshot_obj_mtimes(binary, "*.o"), objs_before_c)
 
 
 if __name__ == "__main__":

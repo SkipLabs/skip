@@ -23,6 +23,10 @@ else
   LLVM_DIR=${LLVM_DIR:-/usr/lib/llvm-20/bin}
 fi
 NODE=${NODE:-$(command -v node || true)}
+NODE_TS=()
+if [ -n "$NODE" ]; then
+  NODE_TS=("$NODE" --experimental-strip-types --disable-warning=ExperimentalWarning)
+fi
 out=${OUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/skc-codegen-wasm.XXXXXX")}
 cleanup_out=false
 if [ -z "${OUT_DIR:-}" ]; then
@@ -77,7 +81,7 @@ for opt in O0 O2; do
     fi
   done
   if [ -n "$NODE" ]; then
-    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5); then
+    if ! got=$("${NODE_TS[@]}" "$here/wasm/run-wasm.mts" "$wasm" 5); then
       echo "FAIL wasm smoke -$opt: node execution failed"
       fail=1; continue
     fi
@@ -99,7 +103,7 @@ for opt in O0 O2; do
     fail=1; continue
   fi
   if [ -n "$NODE" ]; then
-    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5); then
+    if ! got=$("${NODE_TS[@]}" "$here/wasm/run-wasm.mts" "$wasm" 5); then
       echo "FAIL wasm smoke -$opt edit: node execution failed"
       fail=1; continue
     fi
@@ -247,7 +251,7 @@ for opt in O0 O2; do
     fail=1; continue
   fi
   if [ -n "$NODE" ]; then
-    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm_gc" 5); then
+    if ! got=$("${NODE_TS[@]}" "$here/wasm/run-wasm.mts" "$wasm_gc" 5); then
       echo "FAIL wasm @gc region scope -$opt: node execution failed"
       fail=1; continue
     fi
@@ -411,7 +415,7 @@ for opt in O0 O2; do
     fi
   done
   if [ -n "$NODE" ]; then
-    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm_edge" 5); then
+    if ! got=$("${NODE_TS[@]}" "$here/wasm/run-wasm.mts" "$wasm_edge" 5); then
       echo "FAIL wasm GC edge cases -$opt: node execution failed"
       fail=1; continue
     fi

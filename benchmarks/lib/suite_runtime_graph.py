@@ -185,6 +185,26 @@ _make_graph_bench(
     ],
 )
 _make_graph_bench(
+    "ryu-detail",
+    "Ryu s2d/d2s breakdown across common, int, subnormal, sci, and long inputs",
+    [1287, 1288, 1714],
+    [
+        "s2d_common_ns",
+        "s2d_int_ns",
+        "s2d_subnormal_ns",
+        "s2d_sci_ns",
+        "s2d_long_ns",
+        "d2s_common_ns",
+        "d2s_int_ns",
+        "d2s_subnormal_ns",
+        "d2s_sci_ns",
+    ],
+    [
+        "skiplang/prelude/runtime/string.c",
+        "skiplang/prelude/runtime/ryu/*",
+    ],
+)
+_make_graph_bench(
     "palloc-compact",
     "Persistent heap compaction (40k leaves + 80% fragmentation) & no-op check",
     [1969, 2035, 2098],

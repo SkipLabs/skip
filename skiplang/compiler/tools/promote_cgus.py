@@ -16,7 +16,9 @@ import threading
 from typing import Sequence
 
 
-def discover_ll_files(objs_dir: str | os.PathLike[str]) -> list[tuple[str, int]]:
+def discover_ll_files(
+    objs_dir: str | os.PathLike[str],
+) -> list[tuple[str, int]]:
     """Return sorted (path, byte_size) pairs for all .ll files in objs_dir."""
     entries: list[tuple[str, int]] = []
     with os.scandir(objs_dir) as it:
@@ -236,6 +238,7 @@ def promote_cgus(
     staging_dir: Path | None = None
     try:
         if in_main_thread:
+
             def _handle_signal(signum, _frame) -> None:
                 raise KeyboardInterrupt(f"terminated by signal {signum}")
 
@@ -316,9 +319,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "opt-O1-optimized bootstrap CGUs."
         )
     )
-    parser.add_argument("objs_dir", help="Directory containing reactive .ll files")
-    parser.add_argument("name", help="Target binary name (e.g. skc, skargo, skfmt)")
-    parser.add_argument("num_cgus", type=int, help="Maximum number of CGU shards")
+    parser.add_argument(
+        "objs_dir", help="Directory containing reactive .ll files"
+    )
+    parser.add_argument(
+        "name", help="Target binary name (e.g. skc, skargo, skfmt)"
+    )
+    parser.add_argument(
+        "num_cgus", type=int, help="Maximum number of CGU shards"
+    )
     parser.add_argument(
         "--out-dir",
         default=None,
@@ -363,7 +372,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     except KeyboardInterrupt:
         sys.exit(130)
-    except (ValueError, RuntimeError, subprocess.CalledProcessError, OSError) as exc:
+    except (
+        ValueError,
+        RuntimeError,
+        subprocess.CalledProcessError,
+        OSError,
+    ) as exc:
         sys.exit(f"ERROR: {exc}")
 
 

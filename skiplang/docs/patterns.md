@@ -46,6 +46,28 @@ y = x as (A _ | B _)
 
 Writing `x is A() | B()` without parentheses is a parse error.
 
+### Module-qualified grouped patterns
+
+When matching multiple constructors from the same module, you can factor out the
+module prefix with `Module.(...)`:
+
+```skip
+t is ParseTree.(MemberSelectionExpressionTree _ | CallArrayExpressionTree _)
+
+x match {
+| MyMod.(Foo(v) | Bar(v)) -> v
+| _ -> 0
+}
+```
+
+Inside `Module.(...)`, unqualified class, type-alias, and uppercase constant
+names are resolved in `Module` first (with normal visibility checks) and fall
+back to outer type parameters, the current module, and the prelude (so e.g.
+`MyMod.(Foo(Some(x)) | Bar(None()))` works without re-qualifying `Some` or
+`None`, and `.Name` still escapes to the global namespace). `Module.(...)` is an
+atomic pattern, so it works directly in `is`, `as`, `@`, nested patterns, and
+tuples (`TokenKind.(THIS(), STATIC())`), and respects `module alias` bindings.
+
 ### Variable bindings in or-patterns
 
 Every alternative of an or-pattern must bind the exact same set of variable

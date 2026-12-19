@@ -1,0 +1,155 @@
+// Eta-reduction of trivial wrapper closures and implicit (-> never) coercion.
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class Host(tag: String) {
+  fun fail(): never {
+    throw MyExn(this.tag)
+  }
+}
+
+fun topFail(): never {
+  throw MyExn("top")
+}
+
+@no_inline
+fun etaWrap0(f: () -> Int): () -> Int {
+  () -> f()
+}
+
+@no_inline
+fun etaWrap1(f: Int -> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+fun etaWrapNamed(
+  f: {a: Int, b: String} -> String,
+): {a: Int, b: String} -> String {
+  {a, b} -> f{b => b, a => a}
+}
+
+@no_inline
+fun etaWrapMixed(f: (Int){b: String} -> String): (Int){b: String} -> String {
+  (a){b} -> f(a){b => b}
+}
+
+@no_inline
+fun etaWrapPureToImpure(f: Int ~> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+untracked fun etaWrapDiamond(f: Int ~> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
+@no_inline
+fun etaWrapGeneric<T>(f: T ~> T): T ~> T {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaWrapNeverSame(f: () -> never): () -> never {
+  () -> f()
+}
+
+@no_inline
+fun neverPassThrough(f: () -> never): () -> never {
+  f
+}
+
+@no_inline
+fun mutatedWrap(): Int {
+  f = (x: Int) -> x + 1;
+  w = x -> f(x);
+  !f = (x: Int) -> x + 100;
+  w(5)
+}
+
+@no_inline
+fun swappedWrap(f: (Int, Int) -> Int): (Int, Int) -> Int {
+  (a, b) -> f(b, a)
+}
+
+@no_inline
+fun neverCoerceToInt(f: () -> never): () -> Int {
+  f
+}
+
+@no_inline
+fun boundMethodNeverToInt(h: Host): () -> Int {
+  h.fail
+}
+
+@no_inline
+fun annotatedFunNeverToInt(): () -> Int {
+  (topFail : () ~> never)
+}
+
+@no_inline
+fun annotatedMethodNeverToInt(h: Host): () -> Int {
+  (h.fail : () -> never)
+}
+
+untracked fun main(): void {
+  a = etaWrap0(() -> 42)();
+  b = etaWrap1(x -> x * 2)(6);
+  c = etaWrapNamed({a, b} -> `${a}:${b}`){a => 1, b => "x"};
+  d = etaWrapMixed((a){b} -> `${a}:${b}`)(2){b => "y"};
+  e = etaWrapPureToImpure(x ~> x + 1)(9);
+  dm = etaWrapDiamond(x ~> x + 2)(8);
+  gn = etaWrapGeneric((x: Int) ~> x * 3)(4);
+  m = mutatedWrap();
+  s = swappedWrap((x, y) -> x - y)(10, 3);
+
+  nf: () -> never = () -> throw MyExn("nf");
+  r1 = try {
+    etaWrapNeverSame(nf)()
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r2 = try {
+    neverPassThrough(nf)()
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r3 = try {
+    _ = neverCoerceToInt(nf)();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r4 = try {
+    _ = boundMethodNeverToInt(Host("h"))();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r5 = try {
+    _ = annotatedFunNeverToInt()();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+  r6 = try {
+    _ = annotatedMethodNeverToInt(Host("ah"))();
+    "no"
+  } catch {
+  | MyExn(msg) -> msg
+  | _ -> "bad"
+  };
+
+  print_raw(
+    `${a} ${b} ${c} ${d} ${e} ${dm} ${gn} ${m} ${s} ${r1} ${r2} ${r3} ${r4} ${r5} ${r6}\n`,
+  )
+}

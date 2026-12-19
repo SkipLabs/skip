@@ -178,9 +178,12 @@ describe("@skip-adapter/sql dialect & unit tests", () => {
             rows: [{ ENTRY: JSON.stringify(["k1", [42]]) }],
           });
         }
-        if (sql.startsWith("SELECT tx_id FROM")) {
+        if (sql.startsWith("SELECT tx_id, entries FROM")) {
           return Promise.resolve({
-            rows: [{ TX_ID: "tx-ora-1" }],
+            rows: [
+              { TX_ID: "tx-ora-1", ENTRIES: '[["k1",[1]]]' },
+              { TX_ID: "tx-ora-done", ENTRIES: "COMMITTED" },
+            ],
           });
         }
         return Promise.resolve({ rows: [] });
@@ -256,6 +259,216 @@ describe("@skip-adapter/sql on-disk node:sqlite tests", () => {
     } finally {
       db2.close();
     }
+  });
+
+  it("rejects late prepare after abort/commit and commit after abort in SqlTwoPhaseStore", async () => {
+    const db = await openSqlite(":memory:");
+    try {
+      const store = new SqlTwoPhaseStore(fromNodeSqlite(db), {
+        tableName: "finalized_orders",
+      });
+      // Abort before prepare (e.g. timed-out prepare) must block a delayed prepare.
+      await store.abort("tx-late");
+      let latePrepErr: unknown = null;
+      try {
+        await store.prepare("tx-late", [["k", [1]]]);
+      } catch (ex: unknown) {
+        latePrepErr = ex;
+      }
+      expect(latePrepErr).to.be.instanceOf(SkipPersistenceError);
+      expect(await store.listPrepared()).to.deep.equal([]);
+
+      // Commit after abort must fail with SkipPersistenceError.
+      let commitAbortedErr: unknown = null;
+      try {
+        await store.commit("tx-late");
+      } catch (ex: unknown) {
+        commitAbortedErr = ex;
+      }
+      expect(commitAbortedErr).to.be.instanceOf(SkipPersistenceError);
+
+      // Commit tx-1, overwrite with tx-2, then re-preparing tx-1 must fail (no resurrection).
+      await store.prepare("tx-1", [["k", [1]]]);
+      await store.commit("tx-1");
+      await store.prepare("tx-2", [["k", [2]]]);
+      await store.commit("tx-2");
+      let resurrErr: unknown = null;
+      try {
+        await store.prepare("tx-1", [["k", [1]]]);
+      } catch (ex: unknown) {
+        resurrErr = ex;
+      }
+      expect(resurrErr).to.be.instanceOf(SkipPersistenceError);
+      expect(await store.load()).to.deep.equal([["k", [2]]]);
+      expect(await store.listPrepared()).to.deep.equal([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("validates dialect primary-key size limits in prepare() and save() for MySQL and Oracle", async () => {
+    const noopExec = (dialect: SqlDialect): SqlExecutor => ({
+      dialect,
+      query: () => Promise.resolve([]),
+      execute: () => Promise.resolve(),
+      transaction: (fn) => fn(noopExec(dialect)),
+    });
+    const mysqlStore = new SqlTwoPhaseStore(noopExec(mysqlDialect), {
+      tableName: "mysql_items",
+      autoCreateTables: false,
+    });
+    let mysqlErr: unknown = null;
+    try {
+      await mysqlStore.prepare("tx-mysql", [["k".repeat(600), [1]]]);
+    } catch (ex: unknown) {
+      mysqlErr = ex;
+    }
+    expect(mysqlErr).to.be.instanceOf(SkipPersistenceError);
+
+    const oracleStore = new SqlStore(noopExec(oracleDialect), {
+      tableName: "oracle_items",
+      autoCreateTables: false,
+    });
+    let oracleErr: unknown = null;
+    try {
+      await oracleStore.save([["k".repeat(4100), [1]]]);
+    } catch (ex: unknown) {
+      oracleErr = ex;
+    }
+    expect(oracleErr).to.be.instanceOf(SkipPersistenceError);
+  });
+
+  it("retries unique-constraint races on concurrent direct SqlTwoPhaseStore.prepare() calls", async () => {
+    const cases: {
+      name: string;
+      dialect: SqlDialect;
+      makeDupErr: () => Error;
+    }[] = [
+      {
+        name: "postgres",
+        dialect: postgresDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("duplicate key value"), { code: "23505" }),
+      },
+      {
+        name: "mysql",
+        dialect: mysqlDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("Duplicate entry"), {
+            code: "ER_DUP_ENTRY",
+            errno: 1062,
+          }),
+      },
+      {
+        name: "oracle",
+        dialect: oracleDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("ORA-00001: unique constraint violated"), {
+            errorNum: 1,
+          }),
+      },
+      {
+        name: "sqlite",
+        dialect: sqliteDialect,
+        makeDupErr: () =>
+          Object.assign(new Error("UNIQUE constraint failed: tx_id"), {
+            errcode: 1555,
+          }),
+      },
+    ];
+
+    for (const tc of cases) {
+      const makeRacyExecutor = (
+        winningPayload: string,
+      ): { executor: SqlExecutor; txCount: () => number } => {
+        let attempts = 0;
+        let committed = false;
+        const exec: SqlExecutor = {
+          dialect: tc.dialect,
+          query: <T>() =>
+            Promise.resolve(
+              (committed ? [{ entries: winningPayload }] : []) as T[],
+            ),
+          execute: (sql) => {
+            if (sql.includes("INSERT INTO")) {
+              if (!committed) {
+                committed = true;
+                return Promise.reject(tc.makeDupErr());
+              }
+            }
+            return Promise.resolve();
+          },
+          transaction: async (fn) => {
+            attempts++;
+            return fn(exec);
+          },
+        };
+        return { executor: exec, txCount: () => attempts };
+      };
+
+      // 1. Identical payload: loser retries and succeeds idempotently.
+      const sameRace = makeRacyExecutor(JSON.stringify([["k1", [1]]]));
+      const sameStore = new SqlTwoPhaseStore(sameRace.executor, {
+        tableName: "race_same",
+        autoCreateTables: false,
+      });
+      await sameStore.prepare("tx-race", [["k1", [1]]]);
+      expect(sameRace.txCount()).to.equal(2);
+
+      // 2. Divergent payload: loser retries and throws SkipPersistenceError.
+      const diffRace = makeRacyExecutor(JSON.stringify([["k1", [999]]]));
+      const diffStore = new SqlTwoPhaseStore(diffRace.executor, {
+        tableName: "race_diff",
+        autoCreateTables: false,
+      });
+      let diffErr: unknown = null;
+      try {
+        await diffStore.prepare("tx-race", [["k1", [1]]]);
+      } catch (ex: unknown) {
+        diffErr = ex;
+      }
+      expect(diffErr).to.be.instanceOf(SkipPersistenceError);
+      expect(diffRace.txCount()).to.equal(2);
+
+      // 3. Concurrent abort won the insert: loser retries and sees ABORTED.
+      const abortRace = makeRacyExecutor("ABORTED");
+      const abortStore = new SqlTwoPhaseStore(abortRace.executor, {
+        tableName: "race_abort",
+        autoCreateTables: false,
+      });
+      let abortErr: unknown = null;
+      try {
+        await abortStore.prepare("tx-race", [["k1", [1]]]);
+      } catch (ex: unknown) {
+        abortErr = ex;
+      }
+      expect(abortErr).to.be.instanceOf(SkipPersistenceError);
+      expect(abortRace.txCount()).to.equal(2);
+    }
+
+    // 4. Non-unique-constraint errors must not retry.
+    let nonUniqueAttempts = 0;
+    const failingExec: SqlExecutor = {
+      dialect: postgresDialect,
+      query: () => Promise.resolve([]),
+      execute: () => Promise.reject(new Error("connection reset")),
+      transaction: async (fn) => {
+        nonUniqueAttempts++;
+        return fn(failingExec);
+      },
+    };
+    const failingStore = new SqlTwoPhaseStore(failingExec, {
+      tableName: "race_fail",
+      autoCreateTables: false,
+    });
+    let nonUniqueErr: unknown = null;
+    try {
+      await failingStore.prepare("tx-fail", [["k1", [1]]]);
+    } catch (ex: unknown) {
+      nonUniqueErr = ex;
+    }
+    expect(nonUniqueErr).to.be.instanceOf(Error);
+    expect(nonUniqueAttempts).to.equal(1);
   });
 
   it("handles SqlTwoPhaseStore prepare/commit/abort idempotently across SQLite reopen", async () => {

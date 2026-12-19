@@ -257,7 +257,7 @@ export interface FromBinding {
   ): Pointer<Internal.CJArray>;
 
   SkipRuntime_Context__asyncCall(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json | null>>>,
     input: Pointer<Internal.CJSON>,
   ): Pointer<Internal.CJObject>;
 

@@ -14,6 +14,7 @@ export const REQUIRED_METHODS: Readonly<Record<string, readonly string[]>> = {
   Mapper: ["mapEntry"],
   Reducer: ["add", "remove"],
   LazyCompute: ["compute"],
+  AsyncFunction: ["compute"],
   Resource: ["instantiate"],
 };
 

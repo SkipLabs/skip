@@ -48,6 +48,26 @@ open base class FPostponable(created: Tick) extends Postponable {
   }
 }
 
+// Re-stamps a deleted directory's `FPostponable` with `dir.created` when
+// `DefaultForkSynchronizer` adopted a fork-created input dir onto a newer
+// replay tick (`dir.created > p.created`) without mutating live `optOnDelete`.
+private class RestampedFPostponable(inner: FPostponable) extends FPostponable {
+  protected fun perform(context: Context): void {
+    this.inner.perform(context)
+  }
+
+  fun dedupKey(): ?String {
+    this.inner.dedupKey()
+  }
+
+  fun matchesLive(other: FPostponable): Bool {
+    other match {
+    | r @ RestampedFPostponable _ -> this.inner.matchesLive(r.inner)
+    | _ -> this.inner.matchesLive(other)
+    }
+  }
+}
+
 /*****************************************************************************/
 /* Sessions. */
 /*****************************************************************************/
@@ -763,6 +783,34 @@ value class Deps private (
     }
   }
 
+  // Distinct reader directories that dynamically read any path or metadata tag
+  // belonging to `dirName`. Used only on the async suspension path to propagate
+  // pending status across dynamic `deps` edges.
+  fun readerChildDirs(dirName: DirName): mutable Iterator<DirName> {
+    baseId = dirName.id.base();
+    roleIds = Array[
+      baseId,
+      baseId.tag(),
+      baseId.size(),
+      baseId.files(),
+      baseId.filters(),
+    ];
+    seen = mutable UnorderedSet<DirName>[];
+    for (roleId in roleIds) {
+      this.data.maybeGet(roleId) match {
+      | None() -> void
+      | Some(dirMap) ->
+        for (readers in dirMap.values()) {
+          for (arrow in readers.values()) {
+            if (seen.maybeInsert(arrow.childName)) {
+              yield arrow.childName
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Build target-dir -> reader-dirs adjacency from `idata` for dynamic reads
   // (`Handle.get`, `maybeGet`, `size`, `items`, etc.), normalizing synthetic
   // tag/size/files/filters sub-dirs back to their owning `DirId` in O(1).
@@ -867,7 +915,7 @@ value class Deps private (
   }
 
   fun mergeFrom(other: Deps): this {
-    if (other.isEmpty()) return this;
+    if (other.isEmpty() && other.filters.isEmpty()) return this;
     out = this;
     for (_ => dirMap in other.data) {
       for (path => readers in dirMap) {
@@ -876,6 +924,31 @@ value class Deps private (
           !out = out.set(path, arrow)
         }
       }
+    };
+    for (dirId => otherDirFilters in other.filters) {
+      curDirFilters = out.filters.maybeGet(dirId).default(SortedMap[]);
+      nextDirFilters = curDirFilters;
+      for (baseName => otherGroups in otherDirFilters) {
+        curGroups = nextDirFilters.maybeGet(baseName).default(SortedMap[]);
+        nextGroups = curGroups;
+        for (projHash => otherBucket in otherGroups) {
+          curBucket = nextGroups.maybeGet(projHash).default(Array[]);
+          otherById = mutable Map<Int, ReadFilter>[];
+          for (f in otherBucket) otherById.set(f.id, f);
+          mergedBucket = mutable Vector<ReadFilter>[];
+          for (f in curBucket) {
+            mergedBucket.push(otherById.maybeGet(f.id).default(f))
+          };
+          for (f in otherBucket) {
+            if (!curBucket.any(cf -> cf.id == f.id)) {
+              mergedBucket.push(f)
+            }
+          };
+          !nextGroups = nextGroups.set(projHash, mergedBucket.toArray())
+        };
+        !nextDirFilters = nextDirFilters.set(baseName, nextGroups)
+      };
+      !out.filters = out.filters.set(dirId, nextDirFilters)
     };
     if (other.nextFilterID > out.nextFilterID) {
       !out.nextFilterID = other.nextFilterID
@@ -1478,6 +1551,17 @@ value class CallId(function: String, input: Key) uses Orderable {
   static fun create(f: AsyncFunction<Key, File>, input: Key): CallId {
     CallId(f.getName(), input)
   }
+
+  fun compare(other: CallId): Order {
+    this.function.compare(other.function) match {
+    | EQ() ->
+      this.input.getClassName().compare(other.input.getClassName()) match {
+      | EQ() -> this.input.compare(other.input)
+      | c -> c
+      }
+    | c -> c
+    }
+  }
 }
 
 // One pending async call: what to call, and on which key.
@@ -1485,6 +1569,8 @@ base class AsyncCall {
   children =
   | PendingCall(callId: CallId, f: AsyncFunction<Key, File>, input: Key)
 }
+
+const kDefaultMaxPendingAsyncCalls: Int = 10000;
 
 /* Async bookkeeping carried by a Context during update().
    Mutable: updated in place as the cascade discovers calls.
@@ -1500,10 +1586,21 @@ mutable class AsyncData{
   /* Output dirs whose mapper suspended (directly, via a deduplicated CallId, or
      transitively via Handle.get on an upstream pending dir). */
   mutable pendingDirs: SortedSet<DirName> = SortedSet[],
+  /* ParallelMapper output dirs demoted to their serial fallback during this
+     update because a worker hit AsyncCallPending or ParallelContextUnavailable.
+     Tracked per directory so unrelated pure ParallelMappers stay parallel even
+     when Context.asyncCache is installed. */
+  mutable serialDemotedDirs: SortedSet<DirName> = SortedSet[],
+  /* Count of distinct pending calls recorded in this transaction. */
+  mutable callCount: Int = 0,
+  /* Maximum distinct pending calls allowed in a single transaction. */
+  mutable maxPendingCalls: Int = kDefaultMaxPendingAsyncCalls,
 } {
   /* Create mutable empty copy: for the working copy held by a Context. */
-  static fun mcreate(): mutable this {
-    mutable AsyncData{}
+  static fun mcreate(
+    maxPendingCalls: Int = kDefaultMaxPendingAsyncCalls,
+  ): mutable this {
+    mutable AsyncData{maxPendingCalls}
   }
   /* Deep mutable copy, mirroring how Context clones its mutable fields. Inner maps are
      frozen, so sharing them across copies is safe; only the wrapper must be re-created. */
@@ -1512,17 +1609,28 @@ mutable class AsyncData{
       calls => this.calls,
       seenCallIds => this.seenCallIds,
       pendingDirs => this.pendingDirs,
+      serialDemotedDirs => this.serialDemotedDirs,
+      callCount => this.callCount,
+      maxPendingCalls => this.maxPendingCalls,
     }
   }
 
   // calls map: prepend a pending call under the arrow that triggered it (O(1)).
   mutable fun addCall(arrow: ArrowKey, callId: CallId, call: AsyncCall): void {
+    if (this.callCount >= this.maxPendingCalls) {
+      throw Error(
+        `Too many pending async calls in a single transaction (limit: ${
+          this.maxPendingCalls
+        })`,
+      )
+    };
     existing = this.calls.maybeGet(arrow) match {
     | Some(list) -> list
     | None() -> List.Nil()
     };
     this.!calls = this.calls.set(arrow, List.Cons(call, existing));
-    this.!seenCallIds = this.seenCallIds.set(callId)
+    this.!seenCallIds = this.seenCallIds.set(callId);
+    this.!callCount = this.callCount + 1
   }
 
   mutable fun markPendingDir(dirName: DirName): void {
@@ -1539,10 +1647,12 @@ mutable class AsyncData{
   }
 }
 
-/* Thrown by registerAsyncCall after the call has been recorded in AsyncData.
+/* Thrown by asyncCall after the call has been recorded in AsyncData.
    Carries nothing: it only unwinds the current mapper. Caught at the mapper
-   site so the cascade can keep going and record further calls. */
-class AsyncCallPending() extends Exception {
+   site so the cascade can keep going and record further calls. Kept
+   module-private so external code cannot throw AsyncCallPending without
+   recording a corresponding PendingCall in AsyncData. */
+private class AsyncCallPending() extends Exception {
   fun toString(): String {
     "Async call pending"
   }
@@ -1569,14 +1679,19 @@ base class AsyncResult<F> {
 /* Identity of an async call's function. skstore only ever needs the name: it records
    calls, it never runs them. Whoever runs a call reaches the recipe on its own side.
    The TS runtime holds the function itself, the tests dispatch on the name. */
-open base class AsyncFunction<K: frozen, F: frozen> uses Equality {
+open base class AsyncFunction<K: frozen, F: frozen> uses Equality, HasTypeName {
   /* Structural identity of this function, used to build a stable CallId across replays.
-     The default derives it from the class name and its fields via `inspect(this)`, so
-     two rebuilt instances with identical value fields agree. Implementations holding
-     closures, opaque handles, or other fields whose `inspect` representation is not
-     unique/stable across replays must override this. */
+     The default derives a canonical length-prefixed encoding from the full type name
+     (including module and generic type arguments) and its inspected fields, so two
+     rebuilt instances with identical value fields agree without ambiguity or 80-column
+     formatting shifts. Implementations holding closures, opaque handles, or other
+     fields that produce `InspectSpecial` must override this (the default throws
+     `SKStore.Error` instead of silently colliding). */
   overridable fun getName(): String {
-    inspect(this).toString()
+    typeStr = this.getTypeName();
+    parts = mutable Vector<String>[`T${typeStr.length()}:${typeStr};`];
+    inspect(this).encodeCanonical(s -> parts.push(s));
+    "".join(parts)
   }
 }
 
@@ -1741,6 +1856,10 @@ mutable class Context private {
   private mutable releaseTriggered: SortedSet<DirName> = SortedSet[],
   private mutable releaseReadyTargets: SortedSet<DirName> = SortedSet[],
   private mutable releaseUpstream: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable sideOutputs: SortedMap<
     DirName,
     SortedSet<DirName>,
   > = SortedMap[],
@@ -1922,6 +2041,15 @@ mutable class Context private {
     )
   }
 
+  // Record an indirect side-directory updated by an `onUpdate` sink (such as
+  // `EagerFilter`, `DynamicSlice`, `FixpointDir`, or `PrefixScanDir`) so
+  // `markPendingDir` propagates pending async state to the side output.
+  mutable fun addSideOutput(sinkDir: DirName, outputDir: DirName): void {
+    this.requireWritable();
+    cur = this.sideOutputs.maybeGet(sinkDir).default(SortedSet[]);
+    this.!sideOutputs = this.sideOutputs.set(sinkDir, cur.set(outputDir))
+  }
+
   // Trigger a local GC in one-shot mode and refresh the high-water mark used
   // by `releaseAfter` so subsequent trigger-based collections do not stall.
   mutable fun collectOneShotGC(): void {
@@ -2055,6 +2183,15 @@ mutable class Context private {
             !visited = visited.set(parentName);
             queue.push(parentName)
           }
+        };
+        dir.coDirOwner match {
+        | Some(ownerName) ->
+          if (this.queuedChildCounts.containsKey(ownerName)) return true;
+          if (!visited.contains(ownerName)) {
+            !visited = visited.set(ownerName);
+            queue.push(ownerName)
+          }
+        | None() -> void
         }
       | _ -> void
       };
@@ -2098,6 +2235,20 @@ mutable class Context private {
             !visited = visited.set(parentName);
             queue.push(parentName)
           }
+        };
+        dir.coDirOwner match {
+        | Some(ownerName) ->
+          if (
+            ranDirs.contains(ownerName) ||
+            this.oneShotReleasedDirs.contains(ownerName.id)
+          ) {
+            return true
+          };
+          if (!visited.contains(ownerName)) {
+            !visited = visited.set(ownerName);
+            queue.push(ownerName)
+          }
+        | None() -> void
         }
       | _ -> void
       };
@@ -2480,6 +2631,10 @@ mutable class Context private {
       } else {
         this.setDir(if (lazy.isBytesTracked()) lazy.clearEntryBytes() else lazy)
       };
+      this.syncFreshDirSeqFrom(from);
+      from.getDirMeta(dirName).each(meta ->
+        this.setDirMeta(dirName, meta.label, meta.description)
+      );
       true
     | Some(eager @ EagerDir _) ->
       if (eager.input) {
@@ -2487,6 +2642,10 @@ mutable class Context private {
       } else {
         _ = EagerDir::importDir(this, from, dirName)
       };
+      this.syncFreshDirSeqFrom(from);
+      from.getDirMeta(dirName).each(meta ->
+        this.setDirMeta(dirName, meta.label, meta.description)
+      );
       true
     }
   }
@@ -2499,7 +2658,13 @@ mutable class Context private {
   }
 
   readonly fun hasReaders(path: Path): Bool {
-    this.depsWithPending().hasReaders(path)
+    if (this.depsWithPending().hasReaders(path)) return true;
+    this.overlay match {
+    | None() -> false
+    | Some(ov) ->
+      mat = ov.materializedArrows;
+      ov.base.getDeps(path).any(r -> !mat.contains(r))
+    }
   }
 
   readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
@@ -2645,6 +2810,7 @@ mutable class Context private {
       releaseTriggered => this.releaseTriggered,
       releaseReadyTargets => this.releaseReadyTargets,
       releaseUpstream => this.releaseUpstream,
+      sideOutputs => this.sideOutputs,
       queuedChildCounts => this.queuedChildCounts,
       queuedParentCounts => this.queuedParentCounts,
       oneShotLastGcBytes => this.oneShotLastGcBytes,
@@ -2727,6 +2893,7 @@ mutable class Context private {
     this.!releaseTriggered = ctx.releaseTriggered;
     this.!releaseReadyTargets = ctx.releaseReadyTargets;
     this.!releaseUpstream = ctx.releaseUpstream;
+    this.!sideOutputs = ctx.sideOutputs;
     this.!queuedChildCounts = ctx.queuedChildCounts;
     this.!queuedParentCounts = ctx.queuedParentCounts;
     this.!oneShotLastGcBytes = ctx.oneShotLastGcBytes;
@@ -2857,6 +3024,21 @@ mutable class Context private {
     }
   }
 
+  mutable fun leaveUnwind(arrow: ArrowKey): void {
+    cur = this.arrowStack;
+    loop {
+      cur match {
+      | List.Nil() -> break void
+      | List.Cons(arr, rl) ->
+        if (arr.i0 == arrow) {
+          this.!arrowStack = rl;
+          break void
+        };
+        !cur = rl
+      }
+    }
+  }
+
   readonly fun currentEagerMapperInfo(): MInfo {
     arrow = this.currentArrow().fromSome();
     parent = this.unsafeGetDir(arrow.parentName).typed();
@@ -2869,8 +3051,8 @@ mutable class Context private {
   }
 
   // Records an async call discovered while running a mapper, under the current arrow,
-  // then throws AsyncCallPending so the cascade unwinds this computation and moves on.
-  mutable fun registerAsyncCall(call: AsyncCall): void {
+  // and marks the current output directory (and its transitive descendants) pending.
+  private mutable fun recordAsyncCall(call: AsyncCall): void {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
@@ -2879,17 +3061,22 @@ mutable class Context private {
       callId = call match {
       | PendingCall(cId, _, _) -> cId
       };
-      // Always record this output dir (and all transitive descendants) as
-      // pending, even when CallId was already recorded under another arrow, so
-      // downstream Handle.get() and eager cascades see it.
-      this.markPendingDir(arrow.childName);
-      // Record the call only if this CallId is new: a second mapper issuing the same call
-      // still suspends, but adds no duplicate, so compute() runs once and the result is
-      // shared. Suspension and deduplication are separate: we always throw, we don't always add.
+      // Record the call before marking pendingDirs so markPendingDir always
+      // observes at least one recorded PendingCall. Only add when this CallId
+      // is new: a second mapper issuing the same call still suspends and marks
+      // its output dir pending, so compute() runs once and the result is shared.
       if (!this.asyncData.hasCall(callId)) {
         this.asyncData.addCall(arrow, callId, call)
       };
-      throw AsyncCallPending()
+      // Always record this output EagerDir (and all transitive descendants) as
+      // pending, even when CallId was already recorded under another arrow, so
+      // downstream reads and eager cascades see it. Skip marking LazyDir itself:
+      // lazy entries are computed per-key on demand and stay uncached when doGet
+      // suspends, so re-reading the same key re-suspends while distinct keys
+      // still batch their async calls in the same update round.
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName)
+      }
     | None() ->
       throw Error("registerAsyncCall called outside of an arrow context")
     }
@@ -2902,13 +3089,49 @@ mutable class Context private {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
-    this.currentArrow().each(arrow -> this.markPendingDir(arrow.childName))
+    this.currentArrow().each(arrow -> {
+      if (!(this.unsafeMaybeGetDir(arrow.childName) is Some(LazyDir _))) {
+        this.markPendingDir(arrow.childName)
+      }
+    })
+  }
+
+  private readonly fun forEachDynamicReaderDir(
+    dirName: DirName,
+    visit: DirName -> void,
+  ): void {
+    baseId = dirName.id.base();
+    seen = mutable UnorderedSet<DirName>[];
+    emit = (child: DirName) -> {
+      if (
+        child != dirName &&
+        seen.maybeInsert(child) &&
+        !(this.unsafeMaybeGetDir(child) is Some(LazyDir _))
+      ) {
+        visit(child)
+      }
+    };
+    for (child in this.deps.readerChildDirs(dirName)) {
+      emit(child)
+    };
+    for ((arrow, reads) in this.pendingDeps) {
+      if (reads.any(p -> p.dirId().base() == baseId)) {
+        emit(arrow.childName)
+      }
+    };
+    this.overlay.each(ov -> {
+      ov.base.forEachDynamicReaderDir(dirName, emit)
+    })
   }
 
   mutable fun markPendingDir(dirName: DirName): void {
     if (this.parallelReadOnly) {
       throw ParallelContextUnavailable()
     };
+    invariant(
+      !this.asyncData.calls.isEmpty(),
+      "markPendingDir requires at least one recorded PendingCall in AsyncData",
+    );
     if (this.asyncData.pendingDirs.contains(dirName)) return void;
     queue = mutable Vector[dirName];
     qi = 0;
@@ -2928,9 +3151,26 @@ mutable class Context private {
           if (!this.asyncData.pendingDirs.contains(co)) {
             queue.push(co)
           }
+        };
+        for (child in dir.sliceChildDirs()) {
+          if (!this.asyncData.pendingDirs.contains(child)) {
+            queue.push(child)
+          }
         }
       | _ -> void
-      }
+      };
+      this.sideOutputs.maybeGet(cur).each(outputs -> {
+        for (outDir in outputs) {
+          if (!this.asyncData.pendingDirs.contains(outDir)) {
+            queue.push(outDir)
+          }
+        }
+      });
+      this.forEachDynamicReaderDir(cur, readerDir -> {
+        if (!this.asyncData.pendingDirs.contains(readerDir)) {
+          queue.push(readerDir)
+        }
+      })
     }
   }
 
@@ -2942,6 +3182,35 @@ mutable class Context private {
      A false positive only delays a genuine error by one round. */
   readonly fun hasPendingAsyncCalls(dirName: DirName): Bool {
     this.asyncData.pendingDirs.contains(dirName)
+  }
+
+  mutable fun markParallelSerialDemoted(dirName: DirName): void {
+    this.asyncData.!serialDemotedDirs = this.asyncData.serialDemotedDirs.set(
+      dirName,
+    )
+  }
+
+  readonly fun isParallelSerialDemoted(dirName: DirName): Bool {
+    this.asyncData.serialDemotedDirs.contains(dirName)
+  }
+
+  // Guards reactive reads of `dirName` when an upstream mapper suspended on an
+  // async call and left the directory incomplete. Inside a worker snapshot,
+  // forces serial fallback; inside an arrow, marks the current arrow's output
+  // dir pending (so even a swallowed AsyncCallPending cannot leak a bogus
+  // default downstream) and throws AsyncCallPending(); at root level, throws
+  // AsyncCallsCollected directly.
+  mutable fun checkPendingAsyncCalls(dirName: DirName): void {
+    if (this.hasPendingAsyncCalls(dirName)) {
+      if (this.parallelReadOnly) {
+        throw AsyncCallPending()
+      };
+      if (this.currentArrow().isSome()) {
+        this.markCurrentArrowPending();
+        throw AsyncCallPending()
+      };
+      this.throwIfAsyncCallsPending()
+    }
   }
 
   readonly fun hasRecordedAsyncCalls(): Bool {
@@ -2961,6 +3230,11 @@ mutable class Context private {
     }
   }
 
+  mutable fun setMaxPendingAsyncCalls(limit: Int): void {
+    invariant(limit > 0, "maxPendingAsyncCalls limit must be positive");
+    this.asyncData.!maxPendingCalls = limit
+  }
+
   mutable fun finishAsyncTransaction(): void {
     this.throwIfAsyncCallsPending();
     invariant(
@@ -2969,8 +3243,30 @@ mutable class Context private {
     );
     /* Reset transient async bookkeeping and do not retain a caller-installed
        AsyncCache across committed transactions. */
-    this.!asyncData = AsyncData::mcreate();
+    this.!asyncData = AsyncData::mcreate(this.asyncData.maxPendingCalls);
     this.!asyncCache = None();
+  }
+
+  /* Non-throwing entry point for FFI bridges: returns Some(result) on cache hit
+     or records the PendingCall + marks the current arrow pending and returns
+     None() on cache miss without throwing the module-private AsyncCallPending. */
+  mutable fun asyncCallOrPending(
+    f: AsyncFunction<Key, File>,
+    input: Key,
+  ): ?AsyncResult<File> {
+    if (this.parallelReadOnly) {
+      throw ParallelContextUnavailable()
+    };
+    if (this.currentArrow().isNone()) {
+      throw Error("asyncCall called outside of an arrow context")
+    };
+    callId = CallId::create(f, input);
+    this.asyncCache.flatMap(c -> c.get(callId)) match {
+    | some @ Some _ -> some
+    | None() ->
+      this.recordAsyncCall(PendingCall(callId, f, input));
+      None()
+    }
   }
 
   /* Entry point for an async call issued from a mapper. Returns the result if this exact
@@ -2980,18 +3276,9 @@ mutable class Context private {
     f: AsyncFunction<Key, File>,
     input: Key,
   ): AsyncResult<File> {
-    if (this.parallelReadOnly) {
-      throw ParallelContextUnavailable()
-    };
-    if (this.currentArrow().isNone()) {
-      throw Error("asyncCall called outside of an arrow context")
-    };
-    callId = CallId::create(f, input);
-    this.asyncCache.flatMap(c -> c.get(callId)) match {
+    this.asyncCallOrPending(f, input) match {
     | Some(result) -> result
-    | None() ->
-      this.registerAsyncCall(PendingCall(callId, f, input));
-      invariant_violation("registerAsyncCall is expected to throw")
+    | None() -> throw AsyncCallPending()
     }
   }
 
@@ -3081,17 +3368,43 @@ mutable class Context private {
     this.!pendingPaths = SortedMap[]
   }
 
+  private readonly fun collectDynamicReadersByTarget(
+    resolveName: DirId -> DirName,
+    adj: mutable UnorderedMap<DirName, mutable Vector<DirName>>,
+    seenEdges: mutable UnorderedSet<(DirName, DirName)>,
+  ): void {
+    local = this.depsWithPending().dynamicReadersByTarget(resolveName);
+    for (targetDir => readers in local) {
+      vec = adj.getOrAdd(targetDir, () -> mutable Vector[]);
+      for (readerDir in readers) {
+        if (seenEdges.maybeInsert((targetDir, readerDir))) {
+          vec.push(readerDir)
+        }
+      }
+    };
+    this.overlay.each(ov ->
+      ov.base.collectDynamicReadersByTarget(resolveName, adj, seenEdges)
+    )
+  }
+
   mutable fun dynamicReadersByTarget(): mutable UnorderedMap<
     DirName,
     mutable Vector<DirName>,
   > {
     this.flushDeps();
-    this.deps.dynamicReadersByTarget(id ->
+    resolveName = (id: DirId) ->
       this.dirs.maybeGetById(id) match {
       | Some(dir) -> dir.getDirName()
       | None() -> DirName::fromId(id)
-      }
-    )
+      };
+    this.overlay match {
+    | None() -> this.deps.dynamicReadersByTarget(resolveName)
+    | Some(_) ->
+      adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
+      seenEdges = mutable UnorderedSet<(DirName, DirName)>[];
+      this.collectDynamicReadersByTarget(resolveName, adj, seenEdges);
+      adj
+    }
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.
@@ -3230,7 +3543,9 @@ mutable class Context private {
   }
 
   readonly fun hasAnyReaders(): Bool {
-    !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
+    !this.deps.isEmpty() ||
+      !this.pendingDeps.isEmpty() ||
+      this.overlay.maybe(false, ov -> ov.base.hasAnyReaders())
   }
 
   private readonly fun hasDirFiltersReadonly(dirId: DirId): Bool {
@@ -3265,6 +3580,50 @@ mutable class Context private {
     this.hasDirReadersReadonly(dirId)
   }
 
+  private readonly fun collectOverlayFiltersRec(
+    path: Path,
+    seenIds: mutable UnorderedSet<Int>,
+    out: mutable Vector<ReadFilter>,
+  ): void {
+    this.deps.maybeGetFilters(path).each(groups -> {
+      for (_ => bucket in groups) {
+        for (filter in bucket) {
+          if (seenIds.maybeInsert(filter.id)) {
+            out.push(filter)
+          }
+        }
+      }
+    });
+    this.overlay.each(ov ->
+      ov.base.collectOverlayFiltersRec(path, seenIds, out)
+    )
+  }
+
+  readonly fun collectAllReadFilters(path: Path): Array<ReadFilter> {
+    seenIds = mutable UnorderedSet<Int>[];
+    out = mutable Vector<ReadFilter>[];
+    this.collectOverlayFiltersRec(path, seenIds, out);
+    out.toArray()
+  }
+
+  private readonly fun collectDirDepPathsRec(
+    dirId: DirId,
+    acc: SortedSet<Path>,
+  ): SortedSet<Path> {
+    out = acc;
+    for (p in this.deps.dirPaths(dirId)) {
+      !out = out.set(p)
+    };
+    this.overlay match {
+    | Some(ov) -> ov.base.collectDirDepPathsRec(dirId, out)
+    | None() -> out
+    }
+  }
+
+  readonly fun collectDirDepPaths(dirId: DirId): SortedSet<Path> {
+    this.collectDirDepPathsRec(dirId, SortedSet[])
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
@@ -3290,10 +3649,12 @@ mutable class Context private {
       this.invalidateReader(reader);
     };
 
+    seenFilterIds = mutable UnorderedSet<Int>[];
     if (!this.deps.filters.isEmpty()) {
       this.deps.maybeGetFilters(path).each(filters -> {
         updated = filters.map((_, bucket) ->
           bucket.map(filter -> {
+            _ = seenFilterIds.maybeInsert(filter.id);
             values = newValues.map(values -> values.map(filter.project));
             changed = values match {
             | None() -> true
@@ -3311,6 +3672,38 @@ mutable class Context private {
         this.!deps = this.deps.setFilters(path, updated);
       });
     };
+    this.overlay.each(ov -> {
+      inherited = mutable Vector<ReadFilter>[];
+      ov.base.collectOverlayFiltersRec(path, seenFilterIds, inherited);
+      if (!inherited.isEmpty()) {
+        localGroups = this.deps.maybeGetFilters(path).default(SortedMap[]);
+        groupsChanged = false;
+        for (filter in inherited) {
+          values = newValues.map(vals -> vals.map(filter.project));
+          changed = values match {
+          | None() -> true
+          | Some(v) -> !equalFileArrays(v, filter.value)
+          };
+          if (changed) {
+            this.updateDirtyReaders(filter.path(path));
+            values.each(v -> {
+              updatedFilter = filter with {value => v};
+              curBucket = localGroups
+                .maybeGet(filter.projectionHash)
+                .default(Array[]);
+              !localGroups = localGroups.set(
+                filter.projectionHash,
+                curBucket.concat(Array[updatedFilter]),
+              );
+              !groupsChanged = true
+            })
+          }
+        };
+        if (groupsChanged) {
+          this.!deps = this.deps.setFilters(path, localGroups)
+        }
+      }
+    });
   }
 
   private mutable fun checkPostponables(): Bool {
@@ -3356,7 +3749,7 @@ mutable class Context private {
           refCountsOpt,
           newKeysOpt,
           deadKeysOpt,
-          k -> this.deps.hasReaders(Path::create(dirName, k)),
+          k -> this.hasReaders(Path::create(dirName, k)),
         );
         if (freedBytes > 0) this.adjustLazyCachedBytes(-freedBytes);
         dirOpt.each(this.setDir);
@@ -3528,10 +3921,13 @@ mutable class Context private {
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
     ranDirs = SortedSet<DirName>[];
     telem = Telemetry.isEnabled();
+    logActive = Telemetry.logEnabled(Logger.Error());
     prevTelemId = if (telem) Telemetry.activeId() else 0;
-    prevTelemTick = if (telem) Telemetry.activeTick() else 0;
+    prevTelemTick = if (telem || logActive) Telemetry.activeTick() else 0;
+    if (telem || logActive) {
+      Telemetry.setTick(this.tick.value)
+    };
     tickTelemId = if (telem) {
-      Telemetry.setTick(this.tick.value);
       Telemetry.start("tick", 0, 0, prevTelemId)
     } else {
       0
@@ -3727,21 +4123,30 @@ mutable class Context private {
     } catch {
     | exn ->
       if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
-        Telemetry.crash(exn.getMessage())
+        crashMsg = try {
+          exn.getMessage()
+        } catch {
+        | _ -> "<exception.getMessage() failed>"
+        };
+        Telemetry.crash(crashMsg)
       };
       if (currentArrowTelemId != 0) {
         Telemetry.end(currentArrowTelemId, tickTelemId);
         !currentArrowTelemId = 0
       };
       if (tickTelemId != 0) {
-        Telemetry.end(tickTelemId, prevTelemId);
+        Telemetry.end(tickTelemId, prevTelemId)
+      };
+      if (telem || logActive) {
         Telemetry.setTick(prevTelemTick);
         Telemetry.flush()
       };
       throw exn
     };
     if (tickTelemId != 0) {
-      Telemetry.end(tickTelemId, prevTelemId);
+      Telemetry.end(tickTelemId, prevTelemId)
+    };
+    if (telem || logActive) {
       Telemetry.setTick(prevTelemTick);
       Telemetry.flush()
     };
@@ -3794,6 +4199,15 @@ mutable class Context private {
   // Allocates a fresh DirId whose sequence counter is stored on Context and
   // advances the runtime genSym floor, ensuring monotonicity across persisted
   // reloads and forks on both SKIP64 and Wasm32.
+  readonly fun freshDirSeqFloor(): Int {
+    this.dirs.nextFreshDirSeq
+  }
+
+  mutable fun syncFreshDirSeqFrom(source: readonly Context): void {
+    this.requireWritable();
+    this.!dirs = this.dirs.withFreshDirSeqFloor(source.dirs.nextFreshDirSeq);
+  }
+
   mutable fun freshDirId(): DirId {
     this.requireWritable();
     seq = genSym(this.dirs.nextFreshDirSeq + 1);
@@ -4112,7 +4526,11 @@ mutable class Context private {
   ): void {
     this.requireWritable();
     baseId = dirName.id.base();
-    this.!dirs = this.dirs.setMeta(baseId, DirMeta(label, description));
+    meta = DirMeta(label, description);
+    if (this.dirs.meta.maybeGet(baseId) == Some(meta)) {
+      return void
+    };
+    this.!dirs = this.dirs.setMeta(baseId, meta);
     if (Telemetry.isEnabled()) {
       Telemetry.emitDirMeta(
         baseId.hi.toInt(),
@@ -4204,7 +4622,7 @@ mutable class Context private {
           baseCtx.unsafeMaybeGetDir(dirName).isSome() ||
           baseCtx.isOverlayDirModified(dirName, checkDataDelta)
       | Some(dir @ EagerDir _) ->
-        if (!dir.hasOverlayBase()) {
+        if (!dir.hasPeerOverlayBase()) {
           true
         } else if (checkDataDelta && dir.overlayDeltaSize() > 0) {
           true
@@ -4256,7 +4674,7 @@ mutable class Context private {
           baseCtx.unsafeMaybeGetDir(dirName).isSome() ||
           baseCtx.isOverlayPathModifiedRec(path, visited)
       | Some(dir @ EagerDir _) ->
-        if (!dir.hasOverlayBase()) {
+        if (!dir.hasPeerOverlayBase()) {
           true
         } else if (dir.data.maybeGet(path.baseName).isSome()) {
           true
@@ -4340,6 +4758,7 @@ mutable class Context private {
       feedsByTarget => base.feedsByTarget,
       mounts => base.mounts,
       lazyMounts => base.lazyMounts,
+      dataVersion => genSym(0),
       lineage => genSym(0),
       overlay => Some(
         OverlayState{
@@ -4383,7 +4802,7 @@ mutable class Context private {
     for (dir in this.dirs.values()) {
       dirName = dir.getDirName();
       dir match {
-      | ed @ EagerDir _ if (ed.hasOverlayBase()) ->
+      | ed @ EagerDir _ if (ed.hasPeerOverlayBase()) ->
         newBase.unsafeMaybeGetEagerDir(dirName) match {
         | Some(nb) if (ed.sameOverlayTopologyAs(nb)) -> void
         | _ -> return AdvanceNeedsReseed()
@@ -4406,7 +4825,7 @@ mutable class Context private {
     eagerDeltas = mutable Map<DirName, SortedSet<Key>>[];
     for (dirName in changedDirNames) {
       this.dirs.maybeGet(dirName) match {
-      | Some(ed @ EagerDir _) if (ed.hasOverlayBase()) ->
+      | Some(ed @ EagerDir _) if (ed.hasPeerOverlayBase()) ->
         oldBaseDir = ed.overlayBase.fromSome();
         newBaseDir = newBase.unsafeGetEagerDir(dirName);
         (needsReseed, baseChanges) = {
@@ -4417,32 +4836,93 @@ mutable class Context private {
           | Some(feed) if (feed.created <= sinceTick) ->
             (isReset, fkeys) = feed.changesAfterRaw(newBaseTick, sinceTick);
             if (isReset) {
-              newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+              if (newBaseDir.readOnly) {
+                (false, oldBaseDir.mountedKeysDiff(newBaseDir))
+              } else {
+                newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+              }
             } else {
               (false, fkeys)
             }
-          | _ -> newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+          | _ ->
+            if (newBaseDir.readOnly) {
+              // Read-only mount dirs borrow producer-context ticks; never
+              // compare them against `newBase`'s tick space.
+              (false, oldBaseDir.mountedKeysDiff(newBaseDir))
+            } else {
+              newBaseDir.overlayChangesAfter(oldBaseDir, sinceTick)
+            }
           }
         };
         if (needsReseed) return AdvanceNeedsReseed();
+        if (
+          !baseChanges.isEmpty() &&
+          newBaseDir.childDirs.any(childName ->
+            this.unsafeMaybeGetEagerDir(childName).maybe(false, childDir ->
+              childDir.hasOnUpdateFrom(dirName)
+            )
+          )
+        ) {
+          return AdvanceNeedsReseed()
+        };
         eagerDeltas.set(dirName, baseChanges)
       | _ -> void
+      }
+    };
+
+    for (mname => ovInfo in this.lazyMounts) {
+      oldBaseInfo = oldBase.lazyMounts.maybeGet(mname);
+      newBaseInfo = newBase.lazyMounts.maybeGet(mname);
+      if (oldBaseInfo != Some(ovInfo)) {
+        baseDirName = lazyMountBaseDirName(mname);
+        if (
+          changedDirNames.contains(mname) ||
+          changedDirNames.contains(baseDirName) ||
+          oldBaseInfo != newBaseInfo
+        ) {
+          return AdvanceNeedsReseed()
+        }
       }
     };
 
     this.flushDeps();
     anyChanged = false;
 
-    // 2. Attach overlay shells for any new directories/feeds created in `newBase`.
+    // 2. Attach overlay shells for any new directories/feeds/lazyMounts created
+    //    in `newBase` (never resurrecting directories deleted in this overlay).
     for (newDir in newBase.dirs.values()) {
       dirName = newDir.getDirName();
-      if (this.dirs.maybeGet(dirName).isNone()) {
+      if (
+        this.dirs.maybeGet(dirName).isNone() &&
+        !this.hasDeletedDir(dirName) &&
+        oldBase.dirs.maybeGet(dirName).isNone()
+      ) {
         shell: Dir = newDir match {
         | ed @ EagerDir _ -> ed.asOverlayShell()
         | ld @ LazyDir _ -> ld.typed().asOverlayShell()
         };
         this.!dirs = this.dirs.set(this.tick, dirName, shell);
+        this.updateDirtyReaders(Path::dirTag(dirName));
         !anyChanged = true
+      }
+    };
+    for (mname => nbInfo in newBase.mounts) {
+      if (
+        !this.hasDeletedDir(mname) &&
+        this.mounts.maybeGet(mname) == oldBase.mounts.maybeGet(mname) &&
+        this.unsafeMaybeGetEagerDir(mname).maybe(true, ed ->
+          !ed.isLocalMountOverride()
+        )
+      ) {
+        this.!mounts = this.mounts.set(mname, nbInfo)
+      }
+    };
+    for (mname => nbInfo in newBase.lazyMounts) {
+      if (
+        !this.hasDeletedDir(mname) &&
+        this.lazyMounts.maybeGet(mname) == oldBase.lazyMounts.maybeGet(mname)
+      ) {
+        this.!lazyMounts = this.lazyMounts.set(mname, nbInfo)
       }
     };
     for (fname => f in newBase.feeds) {
@@ -4468,21 +4948,39 @@ mutable class Context private {
     //    unmasked base changes to materialized overlay readers and feeds.
     for (dirName in changedDirNames) {
       this.dirs.maybeGet(dirName) match {
-      | Some(ed @ EagerDir _) if (ed.hasOverlayBase()) ->
+      | Some(ed @ EagerDir _) if (ed.hasPeerOverlayBase()) ->
         newBaseDir = newBase.unsafeGetEagerDir(dirName);
         baseChanges = eagerDeltas.maybeGet(dirName).default(SortedSet[]);
         oldTotalSize = ed.getTotalSize();
+        swappedDir = ed.withOverlayBase(newBaseDir);
         unmaskedChanges = SortedSet<Key>[];
         for (k in baseChanges) {
-          isMaskedInput = ed.input && ed.data.maybeGetValues(k).isSome();
-          if (!isMaskedInput) {
+          unmasked = if (!ed.input || ed.data.maybeGet(k).isNone()) {
+            true
+          } else {
+            // Multi-source input key with local override(s): compare effective
+            // (source, files) rows before vs after base swap so unmasked
+            // sibling sources still propagate.
+            itOld = ed.unsafeGetDataIterWithoutTombs(k);
+            itNew = swappedDir.unsafeGetDataIterWithoutTombs(k);
+            loop {
+              (itOld.next(), itNew.next()) match {
+              | (None(), None()) -> break false
+              | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+                if (s1 != s2 || !equalFileArrays(a1, a2)) break true
+              | _ -> break true
+              }
+            }
+          };
+          if (unmasked) {
             !unmaskedChanges = unmaskedChanges.set(k)
           }
         };
         propTick = max(this.tick, newBaseTick.next());
-        nextDir = ed
-          .withOverlayBase(newBaseDir)
-          .recordOverlayPropagatedKeys(propTick, unmaskedChanges);
+        nextDir = swappedDir.recordOverlayPropagatedKeys(
+          propTick,
+          unmaskedChanges,
+        );
         this.setDir(nextDir);
         if (
           !unmaskedChanges.isEmpty() ||
@@ -4563,6 +5061,7 @@ mutable class Context private {
         }
       | Some(ld @ LazyDir _) if (ld.typed().hasOverlayBase()) ->
         oldLazy = ld.typed();
+        oldLazy.clearLocalDeps(this);
         if (oldLazy.totalEntryBytes() > 0) {
           this.adjustLazyCachedBytes(-oldLazy.totalEntryBytes())
         };
@@ -4579,32 +5078,54 @@ mutable class Context private {
     };
 
     // 4. Soundness check: if `newBase` introduced any NEW arrow reading a key,
-    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`) of a
-    //    directory modified in this overlay, wake it in `this`.
+    //    filter, or aggregate directory tag (`files`/`size`/`isEmpty`/`dirTag`)
+    //    of a directory modified, locally replaced, or deleted in this overlay
+    //    (including `LazyDir` deltas), wake it in `this`.
     wakeIfUnmaterialized = (reader: ArrowKey) -> {
       if (!ov.materializedArrows.contains(reader)) {
         this.invalidateReader(reader);
         !anyChanged = true
       }
     };
+    wakeNewBaseDirReaders = (dirName: DirName) -> {
+      for (p in newBase.collectDirDepPaths(dirName.id)) {
+        for (reader in newBase.getDeps(p)) {
+          wakeIfUnmaterialized(reader)
+        };
+        for (filter in newBase.collectAllReadFilters(p)) {
+          for (reader in newBase.getDeps(filter.path(p))) {
+            wakeIfUnmaterialized(reader)
+          }
+        }
+      };
+      for (tagPath in Array[
+        Path::dirTag(dirName),
+        Path::filesTag(dirName),
+        Path::sizeTag(dirName),
+        Path::isEmptyTag(dirName),
+      ]) {
+        for (reader in newBase.getDeps(tagPath)) {
+          wakeIfUnmaterialized(reader)
+        }
+      }
+    };
     for (dir in this.dirs.values()) {
       dir match {
-      | ed @ EagerDir _ if (ed.hasOverlayBase() && ed.overlayDeltaSize() > 0) ->
+      | ed @ EagerDir _ if (
+        ed.hasPeerOverlayBase() &&
+        ed.overlayDeltaSize() > 0
+      ) ->
         dirName = ed.getDirName();
         for (k => _ in ed.data) {
           path = Path::create(dirName, k);
           for (reader in newBase.getDeps(path)) {
             wakeIfUnmaterialized(reader)
           };
-          newBase.deps.maybeGetFilters(path).each(groups -> {
-            for (_ => bucket in groups) {
-              for (filter in bucket) {
-                for (reader in newBase.getDeps(filter.path(path))) {
-                  wakeIfUnmaterialized(reader)
-                }
-              }
+          for (filter in newBase.collectAllReadFilters(path)) {
+            for (reader in newBase.getDeps(filter.path(path))) {
+              wakeIfUnmaterialized(reader)
             }
-          })
+          }
         };
         for (tagPath in Array[
           Path::filesTag(dirName),
@@ -4615,7 +5136,65 @@ mutable class Context private {
             wakeIfUnmaterialized(reader)
           }
         }
+      | ed @ EagerDir _ if (
+        ed.isLocalMountOverride() &&
+        newBase.unsafeMaybeGetEagerDir(ed.getDirName()).isSome()
+      ) ->
+        dirName = ed.getDirName();
+        nb = newBase.unsafeGetEagerDir(dirName);
+        diffKeys = ed.mountedKeysDiff(nb);
+        for (k in diffKeys) {
+          path = Path::create(dirName, k);
+          for (reader in newBase.getDeps(path)) {
+            wakeIfUnmaterialized(reader)
+          };
+          for (filter in newBase.collectAllReadFilters(path)) {
+            for (reader in newBase.getDeps(filter.path(path))) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        };
+        if (!diffKeys.isEmpty() || ed.getTotalSize() != nb.getTotalSize()) {
+          for (tagPath in Array[
+            Path::filesTag(dirName),
+            Path::sizeTag(dirName),
+            Path::isEmptyTag(dirName),
+          ]) {
+            for (reader in newBase.getDeps(tagPath)) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        }
+      | ed @ EagerDir _ if (
+        !ed.hasPeerOverlayBase() &&
+        !ed.isLocalMountOverride() &&
+        newBase.dirs.maybeGet(ed.getDirName()).isSome()
+      ) ->
+        wakeNewBaseDirReaders(ed.getDirName())
+      | ld @ LazyDir _ ->
+        tld = ld.typed();
+        dirName = ld.getDirName();
+        if (tld.hasOverlayBase() && tld.hasOverlayDelta()) {
+          for (k in tld.overlayModifiedKeys()) {
+            path = Path::create(dirName, k);
+            for (reader in newBase.getDeps(path)) {
+              wakeIfUnmaterialized(reader)
+            }
+          }
+        } else if (
+          !tld.hasOverlayBase() &&
+          newBase.dirs.maybeGet(dirName).isSome()
+        ) {
+          wakeNewBaseDirReaders(dirName)
+        }
       | _ -> void
+      }
+    };
+    for (_ => delNames in this.deletedDirs) {
+      for (dirName in delNames) {
+        if (newBase.dirs.maybeGet(dirName).isSome()) {
+          wakeNewBaseDirReaders(dirName)
+        }
       }
     };
 
@@ -4624,7 +5203,7 @@ mutable class Context private {
       if (newBaseTick >= this.tick) {
         this.!tick = newBaseTick.next()
       };
-      this.!mutationSeq = this.mutationSeq + 1;
+      this.markDataMutated();
       AdvanceSynced()
     } else {
       AdvanceNoop()
@@ -4700,7 +5279,7 @@ mutable class Context private {
       };
       for (dir in overlay.dirs.values()) {
         dir match {
-        | ed @ EagerDir _ if (ed.hasOverlayBase()) ->
+        | ed @ EagerDir _ if (ed.hasPeerOverlayBase()) ->
           base.unsafeMaybeGetEagerDir(ed.dirName) match {
           | Some(bd) if (ed.sameOverlayTopologyAs(bd)) ->
             if (ed.input && ed.overlayDeltaSize() > 0) {
@@ -4734,6 +5313,42 @@ mutable class Context private {
             invariant_violation(
               `Context.virtualMerge: incompatible topology for ${ed.dirName}`,
             )
+          }
+        | ed @ EagerDir _ if (
+          ed.readOnly &&
+          overlay.mounts.containsKey(ed.dirName)
+        ) ->
+          mInfo = overlay.mounts[ed.dirName];
+          reseeded.unsafeMaybeGetEagerDir(ed.dirName) match {
+          | Some(rd) if (rd.readOnly) ->
+            oldKeys = rd.getAllKeysWithValues();
+            oldSize = rd.getTotalSize();
+            nextMount = if (mInfo.detached) {
+              rd.withMountedData(None())
+            } else {
+              rd.withMountedData(Some(ed))
+            };
+            diffKeys = oldKeys.union(nextMount.getAllKeysWithValues());
+            changed = SortedSet<Key>[];
+            for (k in diffKeys) {
+              if (
+                !equalFileArrays(rd.getArrayRaw(k), nextMount.getArrayRaw(k))
+              ) {
+                !changed = changed.set(k)
+              }
+            };
+            updated = nextMount.notifyMountedChanges(
+              reseeded,
+              changed,
+              false,
+              oldSize,
+            );
+            reseeded.setDir(updated);
+            reseeded.setMount(mInfo)
+          | _ ->
+            reseeded.setDir(ed);
+            reseeded.setMount(mInfo);
+            reseeded.unrecordDeletedDir(ed.dirName)
           }
         | ed @ EagerDir _ ->
           if (!ed.input) {
@@ -4802,17 +5417,22 @@ mutable class Context private {
           flatBase.dirs.nextFreshDirSeq,
         ),
       };
+      flatDeps = flatBase.deps;
       for (dir in this.dirs.values()) {
         flatDir: Dir = dir match {
         | ed @ EagerDir _ -> ed.squashToFlat(flatTick)
-        | ld @ LazyDir _ -> ld.typed().squashToFlat()
+        | ld @ LazyDir _ ->
+          (flatLazy, removedLazyDeps) = ld.typed().squashToFlatWithDeps(this);
+          for ((arrow, oldReads) in removedLazyDeps) {
+            !flatDeps = flatDeps.removeMany(oldReads.iterator(), arrow)
+          };
+          flatLazy
         };
         !flatDirs = flatDirs.set(flatTick, dir.getDirName(), flatDir)
       };
       // Merge base deps (excluding arrows overridden/materialized in `this`)
       // with ALL of `this.deps` (including ReadFilters, size/isEmpty/files dir
       // tags, and LazyDir readers).
-      flatDeps = flatBase.deps;
       for (arrow in ov.materializedArrows) {
         this.unsafeMaybeGetDir(arrow.childName) match {
         | Some(_cd @ EagerDir _) ->
@@ -4839,6 +5459,7 @@ mutable class Context private {
       out.!pendingPaths = SortedMap[];
       out.!tick = flatTick;
       out.!overlay = None();
+      out.markDataMutated();
       out
     }
   }
@@ -5324,6 +5945,7 @@ mutable class Context private {
     dirs = this.dirs;
     oneShot = this.oneShot;
     releasedDirs = this.oneShotReleasedDirs;
+    pendingDirs = this.asyncData.pendingDirs;
     template = static{
       dirs,
       tick => this.tick,
@@ -5331,6 +5953,7 @@ mutable class Context private {
       persistents => this.persistents,
       sessionMutationSeq => this.sessionMutationSeq,
       parallelReadOnly => true,
+      asyncData => AsyncData{pendingDirs},
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       dependencyMode => this.dependencyMode,
@@ -5358,11 +5981,16 @@ mutable class Context private {
         }
       },
       template,
+      pendingDirs,
     )
   }
 
   readonly fun unsafeMaybeGetDir<T: File>(dirName: DirName): ?Dir {
     this.dirs.maybeGet(dirName);
+  }
+
+  readonly fun dirChangesAfter(start: Tick): SortedSet<DirName> {
+    this.dirs.getChangesAfter(start)
   }
 
   readonly fun unsafeMaybeGetDirById(dirId: DirId): ?Dir {
@@ -5443,6 +6071,14 @@ mutable class Context private {
     false
   }
 
+  readonly fun hasDeletedDirAfter(dirName: DirName, since: Tick): Bool {
+    if (this.unsafeMaybeGetDir(dirName).isSome()) return false;
+    for (tick => names in this.deletedDirs) {
+      if (tick >= since && names.contains(dirName)) return true
+    };
+    false
+  }
+
   private mutable fun recordDeletedDir(dirName: DirName): void {
     cur = this.deletedDirs.maybeGet(this.tick).default(SortedSet[]);
     this.!deletedDirs = this.deletedDirs.set(this.tick, cur.set(dirName));
@@ -5490,6 +6126,9 @@ mutable class Context private {
     if (this.debugMode) {
       print_debug(`REMOVED: ${dirName}`);
     };
+    if (this.sideOutputs.containsKey(dirName)) {
+      this.!sideOutputs = this.sideOutputs.remove(dirName)
+    };
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
@@ -5521,7 +6160,17 @@ mutable class Context private {
         | Some(from) -> !from.hasDeletedDir(dirName)
         | _ -> true
         }
-      ) dir.optOnDelete.each(this.postpone);
+      ) {
+        dir.optOnDelete.each(d ->
+          this.postpone(
+            d match {
+            | p @ FPostponable _ if (dir.created > p.created) ->
+              RestampedFPostponable(p, dir.created)
+            | _ -> d
+            },
+          )
+        )
+      };
 
       this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
@@ -5750,7 +6399,9 @@ mutable class Context private {
       | eager @ EagerDir _ ->
         eager.optOnDelete.each(d ->
           d match {
-          | p @ FPostponable _ -> p.check(target, Some(from)).each(v.push)
+          | p @ FPostponable _ ->
+            checkFrom = if (eager.created >= from) None() else Some(from);
+            p.check(target, checkFrom).each(v.push)
           | _ -> void
           }
         )
@@ -5789,7 +6440,7 @@ mutable class Context private {
               !hasMatchingLive(survivingA, eager.dirName, p) &&
               !hasMatchingLive(survivingB, eager.dirName, p)
             ) {
-              p.check(survivingA, Some(from)).each(v.push)
+              p.check(survivingA, None()).each(v.push)
             }
           | _ -> void
           }
@@ -5823,7 +6474,7 @@ mutable class Context private {
             | None() -> false
             };
             if (!stillLive) {
-              p.check(target, Some(from)).each(v.push)
+              p.check(target, None()).each(v.push)
             }
           | _ -> void
           }
@@ -6032,6 +6683,7 @@ class Fork(
   fork: ?String = None(),
   postponables: Queue<FPostponable> = Queue[],
   baseMeta: ?ForkMetaBaseline = None(),
+  baseContext: ?Context = None(),
 )
 
 class ContextSnapshot(context: Context, tick: Tick)
@@ -6047,6 +6699,7 @@ class Contexts(
   // invalidation state), isolated from application `named` slots with zero
   // naming conventions or collision risk.
   system: SortedMap<String, Context> = SortedMap[],
+  systemSeqFloors: SortedMap<String, Int> = SortedMap[],
 ) {
   //
   fun get(optName: ?String): Context {
@@ -6095,6 +6748,20 @@ class Contexts(
 
   fun withoutSystem(name: String): Contexts {
     this with {system => this.system.remove(name)}
+  }
+
+  fun withSystemSeqFloor(name: String, floor: Int): Contexts {
+    prev = this.systemSeqFloors.maybeGet(name).default(1);
+    next = max(prev, floor);
+    if (next == prev && this.systemSeqFloors.containsKey(name)) {
+      this
+    } else {
+      this with {systemSeqFloors => this.systemSeqFloors.set(name, next)}
+    }
+  }
+
+  fun getSystemSeqFloor(name: String): Int {
+    this.systemSeqFloors.maybeGet(name).default(1)
   }
 
   fun maybeGetSystem(name: String): ?Context {
@@ -6177,12 +6844,14 @@ class Contexts(
     context: Context,
     tick: Tick,
     postponables: ?Queue<FPostponable> = None(),
+    baseContext: ?Context = None(),
   ): Contexts {
     fork = this.forks[name];
     invariant(tick >= fork.from, "Fork update tick cannot precede fork.from");
     !fork.context = context;
     !fork.update = tick;
     postponables.each(p -> !fork.postponables = p);
+    baseContext.each(bc -> !fork.baseContext = Some(bc));
     !fork.baseMeta = Some(context.forkMetaBaseline());
     !this.forks = this.forks.set(name, fork);
     this
@@ -6226,17 +6895,14 @@ fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
 @may_alloc
 private native fun gContextCommitNoLock(Contexts, Contexts, UInt32): Contexts;
 
-private fun commitContextNoLock(
+private fun prepareCommitNoLock(
   contexts: Contexts,
   newContext: Context,
-  sync: UInt32,
   fork: ?String,
 ): ContextsWithActions {
   purged = newContext.mclone();
   purged.purge();
-  res = contexts.check(fork, purged.clone());
-  newContexts = gContextCommitNoLock(contexts, res.contexts, sync);
-  ContextsWithActions(newContexts, res.actions)
+  contexts.check(fork, purged.clone())
 }
 
 @debug
@@ -6424,21 +7090,15 @@ untracked fun ensureNamedContext(
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.maybeGetNamed(name).isSome()) {
-      gGlobalUnlock();
-      gUnsafeFree(c);
       false
     } else {
       new_contexts = c.withNamed(name, context);
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
-    contexts.each(c -> gUnsafeFree(c));
-    throw exn
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -6455,27 +7115,29 @@ untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
     c = gContextsGetNoLock();
     !contexts = Some(c);
     if (c.has(Some(name))) {
-      gGlobalUnlock();
-      gUnsafeFree(c);
       false
     } else {
       mainCtx = c.get(None());
       tick = mainCtx.getTick();
+      forked = mainCtx.mclone();
       new_contexts = c;
       !new_contexts.forks = c.forks.set(
         name,
-        Fork(mainCtx.mclone().clone(), tick, tick, None()),
+        Fork(
+          forked.clone(),
+          tick,
+          tick,
+          None(),
+          Queue[],
+          Some(forked.forkMetaBaseline()),
+        ),
       );
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
-    contexts.each(c -> gUnsafeFree(c));
-    throw exn
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -6501,39 +7163,42 @@ untracked fun acquireContextSnapshot(
   isSync: Bool = false,
 ): ContextSnapshot {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.has(from)) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (!c.has(from)) {
+      invariant_violation(`Source context '${from}' doesn't exist.`)
+    };
+    if (c.snapshots.containsKey(name)) {
+      invariant_violation(`ContextSnapshot '${name}' is already active.`)
+    };
+    (new_contexts, snap) = c.withSnapshot(name, from);
+    sync = UInt32::truncate(if (isSync) 1 else 0);
+    gContextsReplaceNoLock(new_contexts, sync);
+    snap
+  } finally {
     gGlobalUnlock();
-    invariant_violation(`Source context '${from}' doesn't exist.`)
-  };
-  if (contexts.snapshots.containsKey(name)) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`ContextSnapshot '${name}' is already active.`)
-  };
-  (new_contexts, snap) = contexts.withSnapshot(name, from);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
-  snap
+    contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
 untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.snapshots.containsKey(name)) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.snapshots.containsKey(name)) {
+      new_contexts = c.withoutSnapshot(name);
+      sync = UInt32::truncate(if (isSync) 1 else 0);
+      gContextsReplaceNoLock(new_contexts, sync);
+    }
+  } finally {
     gGlobalUnlock();
-    return void
-  };
-  new_contexts = contexts.withoutSnapshot(name);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
@@ -6553,11 +7218,15 @@ untracked fun withContextSnapshot<T>(
 @allow_tracked_call
 untracked fun getMinActiveTick(): Tick {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  minTick = contexts.minActiveTick();
-  gUnsafeFree(contexts);
-  gGlobalUnlock();
-  minTick
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    c.minActiveTick()
+  } finally {
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 const kDefaultRunNamedContextMaxRetries: Int = 64;
@@ -6613,16 +7282,19 @@ untracked fun registerNamedContextsChecked(
   checkedSystemSlots: readonly Sequence<String> = Array[],
   systemEntries: readonly Sequence<(String, Context)> = Array[],
   systemRemovals: readonly Sequence<String> = Array[],
+  systemSeqFloorUpdates: readonly Sequence<(String, Int)> = Array[],
 ): Bool {
   items = entries.collect(Array);
   toRemove = removals.collect(Array);
   sysItems = systemEntries.collect(Array);
   sysToRemove = systemRemovals.collect(Array);
+  sysFloors = systemSeqFloorUpdates.collect(Array);
   if (
     items.isEmpty() &&
     toRemove.isEmpty() &&
     sysItems.isEmpty() &&
-    sysToRemove.isEmpty()
+    sysToRemove.isEmpty() &&
+    sysFloors.isEmpty()
   ) {
     return true
   };
@@ -6661,8 +7333,6 @@ untracked fun registerNamedContextsChecked(
     | None() -> false
     };
     if (namedConflict || sysConflict) {
-      gGlobalUnlock();
-      gUnsafeFree(c);
       false
     } else {
       new_contexts = c;
@@ -6678,16 +7348,15 @@ untracked fun registerNamedContextsChecked(
       for ((name, ctx) in sysItems) {
         !new_contexts = new_contexts.withSystem(name, ctx)
       };
+      for ((name, floor) in sysFloors) {
+        !new_contexts = new_contexts.withSystemSeqFloor(name, floor)
+      };
       gContextsReplaceNoLock(new_contexts, sync);
-      gGlobalUnlock();
-      gUnsafeFree(c);
       true
     }
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
   }
 }
 
@@ -6759,14 +7428,10 @@ untracked fun registerNamedContexts(
       !new_contexts = new_contexts.withNamed(name, ctx)
     };
     gContextsReplaceNoLock(new_contexts, sync);
-    gGlobalUnlock();
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
-  };
-  contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
@@ -6882,7 +7547,18 @@ untracked fun runNamedContextWithView<T>(
       };
       baseSeq = base.getMutationSeq();
       mctx = base.mclone();
-      r = f(mctx, NamedContextsView(contexts0));
+      r = try {
+        f(mctx, NamedContextsView(contexts0))
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        mctx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runNamedContextWithView with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      mctx.finishAsyncTransaction();
       if (mctx.getMutationSeq() == baseSeq) {
         (r, true, true)
       } else {
@@ -6932,6 +7608,89 @@ untracked fun runNamedContext<T>(
   maxRetries: Int = kDefaultRunNamedContextMaxRetries,
 ): T {
   runNamedContextWithView(name, (ctx, _view) -> f(ctx), isSync, maxRetries)
+}
+
+// Run a mutation pass on an isolated named context and invoke `afterCommit`
+// exactly once AFTER the CAS commit succeeds, against the pinned committed
+// snapshot of `name`. Retried CAS attempts never invoke `afterCommit`.
+@allow_tracked_call
+private untracked fun runNamedContextWithCommitted<T, R>(
+  name: String,
+  f: mutable Context -> T,
+  afterCommit: (readonly Context, T) -> R,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): R {
+  invariant(
+    gHasContext(),
+    "runNamedContextWithCommitted requires initialized global Contexts (call gContextInit first)",
+  );
+  invariant(
+    maxRetries >= 1,
+    "runNamedContextWithCommitted requires maxRetries >= 1",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  attempts = 0;
+  loop {
+    !attempts = attempts + 1;
+    contexts0 = gUnsafeContextsGet();
+    transferContexts0 = false;
+    (resOpt, pinnedOpt, stillExists) = try {
+      (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
+      | None() -> invariant_violation(`Named context '${name}' does not exist`)
+      | Some(pair) -> pair
+      };
+      baseSeq = base.getMutationSeq();
+      mctx = base.mclone();
+      r = f(mctx);
+      if (mctx.getMutationSeq() == baseSeq) {
+        !transferContexts0 = true;
+        (Some(r), Some(contexts0), true)
+      } else {
+        committed = mctx.clone();
+        gGlobalLock();
+        contexts1: ?Contexts = None();
+        (pinnedAfterOpt, exists) = try {
+          c1 = gContextsGetNoLock();
+          !contexts1 = Some(c1);
+          curVerOpt = c1.namedVersions.maybeGet(name);
+          if (curVerOpt == Some(ver)) {
+            new_contexts = c1.withNamed(name, committed);
+            gContextsReplaceNoLock(new_contexts, sync);
+            (Some(gContextsGetNoLock()), true)
+          } else {
+            (None(), curVerOpt.isSome())
+          }
+        } finally {
+          gGlobalUnlock();
+          contexts1.each(gUnsafeFree);
+        };
+        pinnedAfterOpt match {
+        | Some(pinnedAfter) -> (Some(r), Some(pinnedAfter), true)
+        | None() -> (None(), None(), exists)
+        }
+      }
+    } finally {
+      if (!transferContexts0) {
+        gUnsafeFree(contexts0)
+      }
+    };
+    (resOpt, pinnedOpt) match {
+    | (Some(r), Some(pinned)) ->
+      return try {
+        afterCommit(pinned.maybeGetNamed(name).fromSome(), r)
+      } finally {
+        gUnsafeFree(pinned)
+      }
+    | _ -> void
+    };
+    if (!stillExists) {
+      invariant_violation(`Named context '${name}' was removed during update`)
+    };
+    if (attempts >= maxRetries) {
+      throw NamedContextContentionError(name, attempts)
+    }
+  }
 }
 
 @debug
@@ -7001,43 +7760,64 @@ fun runLocked(
   fork: ?String = None(),
 ): void {
   gContextInitIfMissing(initCtx, fork);
+  pos = newObstack();
   gGlobalLock();
   contexts = gContextsGetNoLock();
-  pos = newObstack();
-  (start, new, compactThreshold) = try {
+  (start, checked, compactThreshold) = try {
     root = contexts.get(fork);
     start = root.getTick();
     context = root.mclone();
-    f(context);
+    try {
+      f(context)
+    } catch {
+    | exn @ AsyncCallsCollected _ -> throw exn
+    | AsyncCallPending() ->
+      context.throwIfAsyncCallsPending();
+      invariant_violation(
+        "AsyncCallPending reached runLocked with no recorded async calls",
+      )
+    | exn -> throw exn
+    };
+    context.finishAsyncTransaction();
     committed = context.clone();
     threshold = committed.getMemoryStrategy() match {
     | MSPersistent{compactThreshold => t} -> t
     | _ -> 0.0
     };
-    new = commitContextNoLock(
-      contexts,
-      committed,
-      if (sync) UInt32::truncate(1) else UInt32::truncate(0),
-      fork,
-    );
-    (start, new, threshold)
+    checked = prepareCommitNoLock(contexts, committed, fork);
+    (start, checked, threshold)
   } catch {
   | exn ->
-    cexn = destroyObstackWithValue(pos, exn);
-    replaceExn(exn, cexn);
     gGlobalUnlock();
     gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
+  };
+  syncFlag = if (sync) UInt32::truncate(1) else UInt32::truncate(0);
+  newContexts = try {
+    gContextCommitNoLock(contexts, checked.contexts, syncFlag)
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    gUnsafeFree(contexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
     throw cexn
   };
   gGlobalUnlock();
-  newContexts = new.contexts;
-  actions = destroyObstackWithValue(pos, new.actions);
   try {
     newContexts.get(fork).notifyAll(start);
-    actions.each(fn -> fn());
-  } finally {
+    checked.actions.each(fn -> fn());
+  } catch {
+  | exn ->
     gUnsafeFree(newContexts);
+    cexn = destroyObstackWithValue(pos, exn);
+    replaceExn(exn, cexn);
+    throw cexn
   };
+  gUnsafeFree(newContexts);
+  destroyObstack(pos);
   if (compactThreshold > 0.0) {
     _ = Context::compactPersistentHeap(compactThreshold){sync}
   }
@@ -7087,7 +7867,13 @@ fun runPipeline(
         if (step < steps.size()) {
           beforeStep(ctx, step);
           nextStep = if (steps[step](ctx)) step + 1 else step;
-          (nextStep, None())
+          if (nextStep == steps.size()) {
+            ctx.removeGlobal(progressKey);
+            onComplete(ctx);
+            (nextStep, Some(void))
+          } else {
+            (nextStep, None())
+          }
         } else {
           ctx.removeGlobal(progressKey);
           onComplete(ctx);
@@ -7109,7 +7895,13 @@ fun runPipeline(
           if (step < steps.size()) {
             beforeStep(context, step);
             nextStep = if (steps[step](context)) step + 1 else step;
-            Some((context.clone(), nextStep))
+            if (nextStep == steps.size()) {
+              context.removeGlobal(progressKey);
+              onComplete(context);
+              None()
+            } else {
+              Some((context.clone(), nextStep))
+            }
           } else {
             context.removeGlobal(progressKey);
             onComplete(context);
@@ -7446,6 +8238,7 @@ fun runWithResult<T>(
   isync: Bool = false,
   fork: ?String = None(),
   beforeNotify: ?(T -> void) = None(),
+  afterNotify: ?((readonly Context, T) -> void) = None(),
 ): Result<T, .Exception> {
   sync = UInt32::truncate(if (isync) 1 else 0);
   gGlobalLock();
@@ -7469,36 +8262,42 @@ fun runWithResult<T>(
        rows would be empty and the stale calls would poison every later transaction.
        Abort instead and hand the calls out through the exception. */
     context.finishAsyncTransaction();
-    Success((current.getTick(), context.clone(), res))
+    checked = prepareCommitNoLock(contexts, context.clone(), fork);
+    Success((current.getTick(), checked, res))
   } catch {
   | exn -> Failure(exn)
   };
-  (startTick, newContext, res) = prepared match {
+  (startTick, checked, res) = prepared match {
   | Success(value) -> value
   | Failure(exn) ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
     return Failure(exn)
   };
-  committed = try {
-    Success(commitContextNoLock(contexts, newContext, sync, fork))
+  commitErr: ?.Exception = None();
+  newContextsOpt: ?Contexts = try {
+    Some(gContextCommitNoLock(contexts, checked.contexts, sync))
   } catch {
-  | exn -> Failure(exn)
+  | exn ->
+    !commitErr = Some(exn);
+    None()
   };
-  new = committed match {
-  | Success(v) -> v
-  | Failure(exn) ->
+  newContexts = newContextsOpt match {
+  | Some(nc) -> nc
+  | None() ->
     gGlobalUnlock();
     gUnsafeFree(contexts);
-    return Failure(exn)
+    return Failure(commitErr.fromSome())
   };
   gGlobalUnlock();
   try {
     beforeNotify.each(fn -> fn(res));
-    new.contexts.get(fork).notifyAll(startTick);
-    new.actions.each(fn -> fn());
+    committedCtx = newContexts.get(fork);
+    committedCtx.notifyAll(startTick);
+    checked.actions.each(fn -> fn());
+    afterNotify.each(fn -> fn(committedCtx, res));
   } finally {
-    gUnsafeFree(new.contexts);
+    gUnsafeFree(newContexts);
   };
   Success(res)
 }
@@ -7534,39 +8333,41 @@ fun forkNoGc(
   settings: ForkSettings = ForkSettings(),
 ): void {
   gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (contexts.has(Some(name))) {
-    gUnsafeFree(contexts);
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.has(Some(name))) {
+      invariant_violation(`Fork with name '${name}' already exists.`)
+    };
+    if (!c.has(from)) {
+      invariant_violation(`Fork with name '${from}' doesn't exist.`)
+    };
+    context = c.get(from);
+    forked = context.mclone();
+    forked.filterSubscriptions(context, settings.subscriptionsFilter);
+    forked.filterPersistents(context, settings.persistentsFilter);
+    forked.filterGlobals(context, settings.globalsFilter);
+    tick = context.getTick();
+    new_contexts = c;
+    !new_contexts.forks = c.forks.set(
+      name,
+      Fork(
+        forked.clone(),
+        tick,
+        tick,
+        from,
+        Queue[],
+        Some(forked.forkMetaBaseline()),
+        Some(context),
+      ),
+    );
+    sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+    gContextsReplaceNoLock(new_contexts, sync);
+  } finally {
     gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' already exists.`)
-  };
-  if (!contexts.has(from)) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`Fork with name '${from}' doesn't exist.`)
-  };
-  context = contexts.get(from);
-  forked = context.mclone();
-  forked.filterSubscriptions(context, settings.subscriptionsFilter);
-  forked.filterPersistents(context, settings.persistentsFilter);
-  forked.filterGlobals(context, settings.globalsFilter);
-  tick = context.getTick();
-  new_contexts = contexts;
-  !new_contexts.forks = contexts.forks.set(
-    name,
-    Fork(
-      forked.clone(),
-      tick,
-      tick,
-      from,
-      Queue[],
-      Some(forked.forkMetaBaseline()),
-    ),
-  );
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+  }
 }
 
 open base class ForkSynchronizer {
@@ -7607,6 +8408,38 @@ class ForkConflict(dirName: DirName, key: Key) extends .Exception {
   fun getMessage(): String {
     `Fork conflict on ${this.dirName} key ${this.key}`
   }
+}
+
+private fun fileArraysEqual(a: Array<File>, b: Array<File>): Bool {
+  a.size() == b.size() &&
+    Range(0, a.size()).all(i -> native_eq(a[i], b[i]) == 0)
+}
+
+private fun dirKeyEntries(
+  dir: EagerDir,
+  key: Key,
+): SortedMap<(Path, Path), Array<File>> {
+  out = SortedMap<(Path, Path), Array<File>>[];
+  for ((_, source, writer, values) in dir.unsafeGetAllDataIter(key)) {
+    if (!values.isEmpty()) {
+      !out = out.set((source, writer), values)
+    }
+  };
+  out
+}
+
+private fun dirKeyEntriesEqual(
+  a: SortedMap<(Path, Path), Array<File>>,
+  b: SortedMap<(Path, Path), Array<File>>,
+): Bool {
+  if (a.size() != b.size()) return false;
+  for (k => av in a) {
+    b.maybeGet(k) match {
+    | Some(bv) if (fileArraysEqual(av, bv)) -> void
+    | _ -> return false
+    }
+  };
+  true
 }
 
 class DefaultForkSynchronizer(
@@ -7654,7 +8487,8 @@ class DefaultForkSynchronizer(
     originTick = originClean.getTick();
     merged = originClean.mclone();
     recreatedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
-    deletedMapperDirs = mutable Vector<(DirName, ArrowKey)>[];
+    deletedMapperDirs = mutable Vector<(DirName, ArrowKey, Tick)>[];
+    changedDerivedFeeds = mutable Vector<(DirName, SortedSet<DirName>)>[];
     for (dirName in forkChangedDirs) {
       fork.context.unsafeMaybeGetDir(dirName) match {
       | None() ->
@@ -7665,15 +8499,17 @@ class DefaultForkSynchronizer(
         // replayed.
         origin.unsafeMaybeGetDir(dirName) match {
         | None() -> void
-        | Some(EagerDir{creator => Some(arrow)}) ->
-          deletedMapperDirs.push((dirName, arrow))
+        | Some(ed @ EagerDir{creator => Some(arrow)}) ->
+          deletedMapperDirs.push((dirName, arrow, ed.created))
         | Some(_) -> return Failure(ConcurrentFork())
         }
-      | Some(LazyDir _) ->
+      | Some(forkLazy @ LazyDir _) ->
         // Existing LazyDirs only hold recomputable cache entries; newly
-        // created LazyDirs in the fork cannot be replayed by input-only sync.
+        // created or redefined LazyDirs in the fork cannot be replayed by
+        // input-only sync.
         origin.unsafeMaybeGetDir(dirName) match {
-        | Some(LazyDir _) -> void
+        | Some(origLazy @ LazyDir _) if (forkLazy.sameDefinition(origLazy)) ->
+          void
         | _ -> return Failure(ConcurrentFork())
         }
       | Some(forkDir @ EagerDir _) if (!forkDir.input) ->
@@ -7682,10 +8518,39 @@ class DefaultForkSynchronizer(
         // are recomputed by `merged.update()`.
         if (forkDir.created >= since && forkDir.creator is None()) {
           return Failure(ConcurrentFork())
+        };
+        // Record FeedDir::bind / FeedDir::unbind differences on existing
+        // derived dirs; verify after `merged.update()` so mapper-driven
+        // feed rebinds succeed while direct user mutations are rejected.
+        origin.unsafeMaybeGetEagerDir(dirName) match {
+        | Some(origDir) ->
+          if (forkDir.feeds != origDir.feeds) {
+            changedDerivedFeeds.push((dirName, forkDir.feeds))
+          }
+        | None() -> void
         }
       | Some(forkDir @ EagerDir _) ->
-        (forkReset, forkKeys) = forkDir.inputChangesAfter(since, false);
+        forkLocalOnly = forkDir.hasPeerOverlayBase();
+        (forkReset, forkKeys) = forkDir.inputChangesAfter(
+          since,
+          false,
+          forkLocalOnly,
+        );
         if (forkReset) {
+          return Failure(ConcurrentFork())
+        };
+        hasFeedConflict =
+          forkDir.creator is None() &&
+          forkDir.feeds.any(feedName ->
+            merged.maybeGetFeedDir(feedName).isSome() &&
+              (fork.context.maybeGetFeedDir(feedName).maybe(false, f ->
+                f.created >= since
+              ) ||
+                merged.unsafeMaybeGetEagerDir(dirName).maybe(true, d ->
+                  !d.feeds.contains(feedName)
+                ))
+          );
+        if (hasFeedConflict) {
           return Failure(ConcurrentFork())
         };
         hasNewFeed = forkDir.feeds.any(feedName ->
@@ -7698,15 +8563,24 @@ class DefaultForkSynchronizer(
         (originDir, originKeysOpt) = merged.unsafeMaybeGetDir(dirName) match {
         | None() ->
           // Never resurrect a pre-existing input dir that origin deleted after `since`.
-          if (forkDir.created < since || origin.hasDeletedDir(dirName)) {
+          if (
+            forkDir.created < since ||
+            origin.hasDeletedDirAfter(dirName, since)
+          ) {
             return Failure(ConcurrentFork())
           };
           // A mapper-owned input subdir (`creator is Some _`) with no direct
-          // fork writes or new feeds is recreated freshly by `merged.update()`
-          // (with an up-to-date `created` / `optOnDelete` tick) if its creator
-          // still wants it on the combined state — or cleanly omitted (and
-          // rolled back as orphaned) if not.
-          if (forkDir.creator.isSome() && forkKeys.isEmpty() && !hasNewFeed) {
+          // post-creation fork writes (`data`, or `fixedData` entries written
+          // strictly after `forkDir.created` and later flattened by `purge`)
+          // or new feeds is recreated freshly by `merged.update()` (with
+          // up-to-date `fixedData` content and `created` / `optOnDelete` tick)
+          // if its creator still wants it on the combined state — or cleanly
+          // omitted (and rolled back as orphaned) if not.
+          if (
+            forkDir.creator.isSome() &&
+            !forkDir.hasPostCreateWrites(since) &&
+            !hasNewFeed
+          ) {
             continue
           };
           time = merged.timeStamp();
@@ -7731,16 +8605,48 @@ class DefaultForkSynchronizer(
           if (!d.input || d.created >= since || forkDir.created >= since) {
             return Failure(ConcurrentFork())
           };
+          // Reject direct FeedDir::unbind of a pre-existing feed on top-level
+          // input dirs (mapper-owned dirs are reconciled by `merged.update()`).
+          if (d.creator is None()) {
+            for (feedName in d.feeds) {
+              if (
+                !forkDir.feeds.contains(feedName) &&
+                origin.maybeGetFeedDir(feedName).maybe(false, f ->
+                  f.created < since
+                )
+              ) {
+                return Failure(ConcurrentFork())
+              }
+            }
+          };
           if (forkKeys.isEmpty() && !hasNewFeed) continue;
-          (originReset, originKeys) = d.inputChangesAfter(since, false);
+          (originReset, originKeys) = d.inputChangesAfter(
+            since,
+            false,
+            d.hasPeerOverlayBase(),
+          );
           if (originReset) {
             return Failure(ConcurrentFork())
           };
           if (!forkKeys.isEmpty()) {
             this.conflictPolicy match {
             | FCPReject() ->
+              baseDirOpt = fork.baseContext.flatMap(bc ->
+                bc.unsafeMaybeGetEagerDir(dirName)
+              );
               for (k in forkKeys) {
-                if (originKeys.contains(k)) {
+                originModified =
+                  originKeys.contains(k) ||
+                  (fork.baseContext.isSome() &&
+                    (baseDirOpt match {
+                    | Some(baseDir) ->
+                      !dirKeyEntriesEqual(
+                        dirKeyEntries(d, k),
+                        dirKeyEntries(baseDir, k),
+                      )
+                    | None() -> !dirKeyEntries(d, k).isEmpty()
+                    }));
+                if (originModified) {
                   return Failure(ForkConflict(dirName, k))
                 }
               }
@@ -7770,23 +8676,61 @@ class DefaultForkSynchronizer(
         };
 
         entries = mutable Vector[];
+        baseDirOptForLww = fork.baseContext.flatMap(bc ->
+          bc.unsafeMaybeGetEagerDir(dirName)
+        );
         for (key in forkKeys) {
           keyEntries = mutable Vector<(Path, Path, Array<File>)>[];
-          for (srcValue in forkDir.unsafeGetAllDataIterAfter(since, key)) {
+          for (srcValue in forkDir.unsafeGetAllDataIterAfter(
+            since,
+            key,
+            forkLocalOnly,
+          )) {
             (_, source, writer, values) = srcValue;
             keyEntries.push((source, writer, values))
           };
           // Under FCPLastWriteWins, clear any distinct (source, writer) written
-          // concurrently by origin on the same key so fork replaces rather than
-          // accumulating values across sources.
-          if (
-            this.conflictPolicy is FCPLastWriteWins() &&
-            originKeysOpt.map(ks -> ks.contains(key)).default(false)
-          ) {
-            for (origVal in originDir.unsafeGetAllDataIterAfter(since, key)) {
-              (_, oSource, oWriter, _) = origVal;
-              if (!keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter)) {
-                entries.push((key, (oSource, oWriter, Array[])))
+          // concurrently by origin on the same key (including writes pulled in
+          // from an ancestor at ticks < `since` during a nested-fork
+          // synchronizeFork) so fork replaces rather than accumulating values.
+          if (this.conflictPolicy is FCPLastWriteWins()) {
+            cleared = SortedSet<(Path, Path)>[];
+            if (originKeysOpt.map(ks -> ks.contains(key)).default(false)) {
+              for (origVal in originDir.unsafeGetAllDataIterAfter(
+                since,
+                key,
+                originDir.hasPeerOverlayBase(),
+              )) {
+                (_, oSource, oWriter, _) = origVal;
+                if (
+                  !keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter) &&
+                  !cleared.contains((oSource, oWriter))
+                ) {
+                  !cleared = cleared.set((oSource, oWriter));
+                  entries.push((key, (oSource, oWriter, Array[])))
+                }
+              }
+            };
+            if (fork.baseContext.isSome()) {
+              origMap = dirKeyEntries(originDir, key);
+              baseMap = baseDirOptForLww match {
+              | Some(baseDir) -> dirKeyEntries(baseDir, key)
+              | None() -> SortedMap<(Path, Path), Array<File>>[]
+              };
+              for (sw => oVals in origMap) {
+                (oSource, oWriter) = sw;
+                sameAsBase = baseMap.maybeGet(sw) match {
+                | Some(bVals) -> fileArraysEqual(oVals, bVals)
+                | None() -> false
+                };
+                if (
+                  !sameAsBase &&
+                  !keyEntries.any(ke -> ke.i0 == oSource && ke.i1 == oWriter) &&
+                  !cleared.contains(sw)
+                ) {
+                  !cleared = cleared.set(sw);
+                  entries.push((key, (oSource, oWriter, Array[])))
+                }
               }
             }
           };
@@ -7799,21 +8743,34 @@ class DefaultForkSynchronizer(
         }
       }
     };
+    recordRejectedCleanup = () -> {
+      (mergedSnap, mergedPostponables) = merged.clone().clearForkPostponables();
+      mergedSnap
+        .rollbackNewlyAllocated(originTick, originClean, fork.context)
+        .each(cleanupOut.push);
+      _ = checkForkPostponables(
+        originClean,
+        cleanupOut,
+        Some(originTick),
+        mergedPostponables,
+      )
+    };
     if (!deletedMapperDirs.isEmpty()) {
       watchSet = SortedSet<ArrowKey>[];
-      for ((_, arrow) in deletedMapperDirs) {
+      for ((_, arrow, _) in deletedMapperDirs) {
         !watchSet = watchSet.set(arrow)
       };
       merged.setWatchedArrows(watchSet)
     };
-    merged.update();
-    executedWatchedArrows = merged.takeWatchedArrows();
-    recordRejectedCleanup = () -> {
-      merged
-        .clone()
-        .rollbackNewlyAllocated(originTick, originClean, fork.context)
-        .each(cleanupOut.push)
+    try {
+      merged.update()
+    } catch {
+    | exn ->
+      _ = merged.takeWatchedArrows();
+      recordRejectedCleanup();
+      throw exn
     };
+    executedWatchedArrows = merged.takeWatchedArrows();
     // Ensure every recreated mapper-owned dir was actually adopted by its
     // creator during `merged.update()`; otherwise reject instead of leaving
     // an orphaned directory behind.
@@ -7828,16 +8785,18 @@ class DefaultForkSynchronizer(
       }
     };
     // Ensure every deleted mapper-owned dir was either deleted again by
-    // `merged.update()`, recreated after `originTick`, or kept because its
-    // specific creator `arrow` actually re-ran on the combined `origin + fork`
-    // state (reuse). An explicit `removeDir` that did not invalidate its
-    // creator arrow would otherwise be silently lost.
-    for ((dirName, arrow) in deletedMapperDirs) {
+    // `merged.update()`, recreated during replay (`created >= originTick`), or
+    // kept because its specific creator `arrow` actually re-ran on the combined
+    // `origin + fork` state (reuse). An explicit `removeDir` that did not
+    // invalidate its creator arrow would otherwise be silently lost.
+    for ((dirName, arrow, origCreated) in deletedMapperDirs) {
       merged.unsafeMaybeGetDir(dirName) match {
       | None() -> void
       | Some(dir) ->
         recreated = dir match {
-        | ed @ EagerDir _ -> ed.created > originTick
+        | ed @ EagerDir _ ->
+          ed.created >= originTick &&
+            (ed.created > origCreated || ed.creator != Some(arrow))
         | _ -> false
         };
         if (!recreated && !executedWatchedArrows.contains(arrow)) {
@@ -7846,6 +8805,32 @@ class DefaultForkSynchronizer(
         }
       }
     };
+    for ((dirName, forkFeeds) in changedDerivedFeeds) {
+      merged.unsafeMaybeGetEagerDir(dirName) match {
+      | None() ->
+        recordRejectedCleanup();
+        return Failure(ConcurrentFork())
+      | Some(mergedDir) ->
+        for (feedName in forkFeeds) {
+          if (!mergedDir.feeds.contains(feedName)) {
+            recordRejectedCleanup();
+            return Failure(ConcurrentFork())
+          }
+        };
+        for (feedName in mergedDir.feeds) {
+          if (
+            !forkFeeds.contains(feedName) &&
+            origin.maybeGetFeedDir(feedName).maybe(false, f ->
+              f.created < since
+            )
+          ) {
+            recordRejectedCleanup();
+            return Failure(ConcurrentFork())
+          }
+        }
+      }
+    };
+    merged.finishAsyncTransaction();
     (mergedSnap, newMergedPostponables) = merged
       .clone()
       .clearForkPostponables();
@@ -7887,92 +8872,87 @@ fun synchronizeForkNoGc(
   synchronizer: ForkSynchronizer,
   isSync: Bool = false,
 ): void {
-  gGlobalLock();
-  contexts = gContextsGetNoLock();
-  freed = false;
-  unlocked = false;
-  (syncOutcome, syncCleanup) = try {
-    if (!contexts.has(Some(name))) {
-      invariant_violation(`Fork with name '${name}' doesn't exist.`)
-    };
-    fork = contexts.forks[name];
-    if (!contexts.has(fork.fork)) {
-      invariant_violation(`Source of '${name}' fork doesn't exist.`)
-    };
-    origin = contexts.get(fork.fork);
-    tick = origin.getTick();
-    if (fork.update == tick) {
-      gUnsafeFree(contexts);
-      !freed = true;
-      gGlobalUnlock();
-      !unlocked = true;
-      (Success(Vector<() ~> void>[]), Vector<() ~> void>[])
-    } else {
-      (syncRes, cleanup) = synchronizer.syncWithCleanup(origin, fork);
-      syncRes match {
-      | Success(synchronized) ->
-        (syncClean, syncPostponables) = synchronized.clearForkPostponables();
-        // Ensure the synchronized fork's tick strictly exceeds both `origin`
-        // and the pre-sync `fork.context` so any nested child fork cannot
-        // observe an ABA tick collision (`start == child.update`).
-        minTick = max(tick, fork.context.getTick());
-        if (syncClean.getTick() <= minTick) {
+  contexts: ?Contexts = None();
+  try {
+    gGlobalLock();
+    (syncOutcome, syncCleanup) = try {
+      c = gContextsGetNoLock();
+      !contexts = Some(c);
+      if (!c.has(Some(name))) {
+        invariant_violation(`Fork with name '${name}' doesn't exist.`)
+      };
+      fork = c.forks[name];
+      if (!c.has(fork.fork)) {
+        invariant_violation(`Source of '${name}' fork doesn't exist.`)
+      };
+      origin = c.get(fork.fork);
+      tick = origin.getTick();
+      if (fork.update == tick) {
+        (Success(Vector<() ~> void>[]), Vector<() ~> void>[])
+      } else {
+        (syncRes, cleanup) = synchronizer.syncWithCleanup(origin, fork);
+        syncRes match {
+        | Success(synchronized) ->
+          (syncClean, syncPostponables) = synchronized.clearForkPostponables();
+          // Ensure the synchronized fork's tick strictly exceeds both `origin`
+          // and the pre-sync `fork.context` so any nested child fork cannot
+          // observe an ABA tick collision (`start == child.update`).
+          minTick = max(tick, fork.context.getTick());
           m = syncClean.mclone();
-          m.ensureTickAfter(minTick);
-          !syncClean = m.clone()
-        };
-        todo = mutable Vector[];
-        remaining = if (synchronizer.replacesForkPostponables()) {
-          fork.context
-            .rollbackOrphanedOnReplay(fork.update, syncClean)
-            .each(todo.push);
-          checkForkPostponables(syncClean, todo, Some(tick), syncPostponables)
-        } else {
-          rem0 = checkForkPostponables(
+          m.finishAsyncTransaction();
+          if (m.getTick() <= minTick) {
+            m.ensureTickAfter(minTick);
+          };
+          !syncClean = m.clone();
+          todo = mutable Vector[];
+          remaining = if (synchronizer.replacesForkPostponables()) {
+            fork.context
+              .rollbackOrphanedOnReplay(fork.update, syncClean)
+              .each(todo.push);
+            checkForkPostponables(syncClean, todo, Some(tick), syncPostponables)
+          } else {
+            rem0 = checkForkPostponables(
+              syncClean,
+              todo,
+              Some(tick),
+              fork.postponables,
+            );
+            checkForkPostponables(
+              syncClean,
+              todo,
+              Some(tick),
+              syncPostponables,
+              rem0,
+            )
+          };
+          new_contexts = c.update(
+            name,
             syncClean,
-            todo,
-            Some(tick),
-            fork.postponables,
+            tick,
+            Some(remaining),
+            Some(origin),
           );
-          checkForkPostponables(
-            syncClean,
-            todo,
-            Some(tick),
-            syncPostponables,
-            rem0,
-          )
-        };
-        new_contexts = contexts.update(name, syncClean, tick, Some(remaining));
-        gUnsafeFree(contexts);
-        !freed = true;
-        sync = UInt32::truncate(if (isSync) 1 else 0);
-        gContextsReplaceNoLock(new_contexts, sync);
-        gGlobalUnlock();
-        !unlocked = true;
-        (Success(unsafe_chill_trust_me(todo)), cleanup)
-      | Failure(ex) ->
-        gUnsafeFree(contexts);
-        !freed = true;
-        gGlobalUnlock();
-        !unlocked = true;
-        (Failure(ex), cleanup)
+          sync = UInt32::truncate(if (isSync) 1 else 0);
+          gContextsReplaceNoLock(new_contexts, sync);
+          (Success(unsafe_chill_trust_me(todo)), cleanup)
+        | Failure(ex) -> (Failure(ex), cleanup)
+        }
       }
-    }
-  } catch {
-  | ex ->
-    if (!freed) gUnsafeFree(contexts);
-    if (!unlocked) gGlobalUnlock();
-    throw ex
-  };
-  syncOutcome match {
-  | Success(actions) -> runPostponedActions(actions)
-  | Failure(ex) ->
-    try {
-      runPostponedActions(syncCleanup)
-    } catch {
-    | _ -> void
+    } finally {
+      gGlobalUnlock();
     };
-    throw ex
+    syncOutcome match {
+    | Success(actions) -> runPostponedActions(actions)
+    | Failure(ex) ->
+      try {
+        runPostponedActions(syncCleanup)
+      } catch {
+      | _ -> void
+      };
+      throw ex
+    }
+  } finally {
+    contexts.each(gUnsafeFree);
   }
 }
 
@@ -7987,122 +8967,150 @@ fun mergeForkNoGc(
   settings: ForkSettings = ForkSettings::keepall(),
   synchronizer: ?ForkSynchronizer = None(),
 ): void {
-  SKStore.gGlobalLock();
-  contexts = SKStore.gContextsGetNoLock();
-  freed = false;
-  unlocked = false;
-  mergeOutcome = try {
-    if (!contexts.has(Some(name))) {
-      invariant_violation(`Fork with name '${name}' doesn't exist.`)
-    };
-    fork = contexts.forks[name];
-    if (!contexts.has(fork.fork)) {
-      invariant_violation(`Source of '${name}' fork doesn't exist.`)
-    };
-    invariant(
-      fork.update >= fork.from,
-      "Fork update tick cannot precede fork.from",
-    );
-    origin = contexts.get(fork.fork);
-    start = origin.getTick();
-    (result, syncCleanup, pendingPostponables, replacedOnReplay) = if (
-      start == fork.update
-    ) {
-      (Success(fork.context), Vector<() ~> void>[], fork.postponables, false)
-    } else {
-      synchronizer match {
-      | Some(sync) ->
-        replaces = sync.replacesForkPostponables();
-        (syncRes, cleanup) = sync.syncWithCleanup(origin, fork);
-        (
-          syncRes,
-          cleanup,
-          if (replaces) Queue[] else fork.postponables,
-          replaces,
-        )
-      | _ -> (Failure(ConcurrentFork()), Vector<() ~> void>[], Queue[], false)
-      }
-    };
-    result match {
-    | Success(merged) ->
-      new_context = merged.mclone();
-      new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
-      new_context.filterPersistents(origin, settings.persistentsFilter);
-      new_context.filterGlobals(origin, settings.globalsFilter);
-      mergedSnap = new_context.clone();
-      new = contexts.check(fork.fork, mergedSnap, pendingPostponables);
-      allActions = if (replacedOnReplay) {
-        orphans = fork.context.rollbackOrphanedOnReplay(
-          fork.update,
-          mergedSnap,
-        );
-        if (orphans.isEmpty()) {
-          new.actions
-        } else {
-          combined = mutable Vector[];
-          new.actions.each(combined.push);
-          orphans.each(combined.push);
-          unsafe_chill_trust_me(combined)
-        }
-      } else {
-        new.actions
+  contexts: ?Contexts = None();
+  try {
+    SKStore.gGlobalLock();
+    mergeOutcome = try {
+      c = SKStore.gContextsGetNoLock();
+      !contexts = Some(c);
+      if (!c.has(Some(name))) {
+        invariant_violation(`Fork with name '${name}' doesn't exist.`)
       };
-      !new.contexts = new.contexts.remove(name);
-      SKStore.gUnsafeFree(contexts);
-      !freed = true;
-      sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-      SKStore.gContextsReplaceNoLock(new.contexts, sync);
+      fork = c.forks[name];
+      if (!c.has(fork.fork)) {
+        invariant_violation(`Source of '${name}' fork doesn't exist.`)
+      };
+      invariant(
+        fork.update >= fork.from,
+        "Fork update tick cannot precede fork.from",
+      );
+      origin = c.get(fork.fork);
+      start = origin.getTick();
+      (
+        result,
+        syncCleanup,
+        pendingPostponables,
+        replacedOnReplay,
+        didSync,
+      ) = if (start == fork.update) {
+        (
+          Success(fork.context),
+          Vector<() ~> void>[],
+          fork.postponables,
+          false,
+          false,
+        )
+      } else {
+        synchronizer match {
+        | Some(sync) ->
+          replaces = sync.replacesForkPostponables();
+          (syncRes, cleanup) = sync.syncWithCleanup(origin, fork);
+          (
+            syncRes,
+            cleanup,
+            if (replaces) Queue[] else fork.postponables,
+            replaces,
+            true,
+          )
+        | _ ->
+          (
+            Failure(ConcurrentFork()),
+            Vector<() ~> void>[],
+            Queue[],
+            false,
+            false,
+          )
+        }
+      };
+      result match {
+      | Success(merged) ->
+        try {
+          new_context = merged.mclone();
+          new_context.finishAsyncTransaction();
+          new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
+          new_context.filterPersistents(origin, settings.persistentsFilter);
+          new_context.filterGlobals(origin, settings.globalsFilter);
+          mergedSnap = new_context.clone();
+          new = c.check(fork.fork, mergedSnap, pendingPostponables);
+          allActions = if (replacedOnReplay) {
+            orphans = fork.context.rollbackOrphanedOnReplay(
+              fork.update,
+              mergedSnap,
+            );
+            if (orphans.isEmpty()) {
+              new.actions
+            } else {
+              combined = mutable Vector[];
+              new.actions.each(combined.push);
+              orphans.each(combined.push);
+              unsafe_chill_trust_me(combined)
+            }
+          } else {
+            new.actions
+          };
+          !new.contexts = new.contexts.remove(name);
+          sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+          SKStore.gContextsReplaceNoLock(new.contexts, sync);
+          Success((new.contexts, allActions, start, fork.fork))
+        } catch {
+        | ex ->
+          postSyncCleanup = if (didSync) {
+            merged.rollbackNewlyAllocated(start, origin, fork.context)
+          } else {
+            Vector<() ~> void>[]
+          };
+          Failure((ex, postSyncCleanup))
+        }
+      | Failure(ex) -> Failure((ex, syncCleanup))
+      }
+    } finally {
       SKStore.gGlobalUnlock();
-      !unlocked = true;
-      Success((new.contexts, allActions, start, fork.fork))
-    | Failure(ex) ->
-      SKStore.gUnsafeFree(contexts);
-      !freed = true;
-      SKStore.gGlobalUnlock();
-      !unlocked = true;
-      Failure((ex, syncCleanup))
-    }
-  } catch {
-  | ex ->
-    if (!freed) SKStore.gUnsafeFree(contexts);
-    if (!unlocked) SKStore.gGlobalUnlock();
-    throw ex
-  };
-  mergeOutcome match {
-  | Success((mergedContexts, actions, start, forkTarget)) ->
-    mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
-    runPostponedActions(actions)
-  | Failure((ex, syncCleanup)) ->
-    try {
-      runPostponedActions(syncCleanup)
-    } catch {
-    | _ -> void
     };
-    throw ex
+    mergeOutcome match {
+    | Success((mergedContexts, actions, start, forkTarget)) ->
+      mergedContexts.get(forkTarget).notifyAll(start, settings.ignoredSessions);
+      runPostponedActions(actions)
+    | Failure((ex, syncCleanup)) ->
+      try {
+        runPostponedActions(syncCleanup)
+      } catch {
+      | _ -> void
+      };
+      throw ex
+    }
+  } finally {
+    contexts.each(SKStore.gUnsafeFree);
   }
 }
 
 fun removeForkNoGc(name: String, isSync: Bool = false): void {
-  gGlobalLock();
-  contexts = gContextsGetNoLock();
-  if (!contexts.has(Some(name))) {
-    gUnsafeFree(contexts);
-    gGlobalUnlock();
-    invariant_violation(`Fork with name '${name}' doesn't exist.`)
-  };
-  fork = contexts.forks[name];
-  survivingOpt = if (contexts.has(fork.fork)) {
-    Some(contexts.get(fork.fork))
-  } else {
-    None()
-  };
-  todo = fork.context.rollback(fork.update, survivingOpt);
-  new_contexts = contexts.remove(name);
-  gUnsafeFree(contexts);
-  sync = UInt32::truncate(if (isSync) 1 else 0);
-  gContextsReplaceNoLock(new_contexts, sync);
-  gGlobalUnlock();
-  runPostponedActions(todo)
+  contexts: ?Contexts = None();
+  try {
+    gGlobalLock();
+    todo = try {
+      c = gContextsGetNoLock();
+      !contexts = Some(c);
+      if (!c.has(Some(name))) {
+        invariant_violation(`Fork with name '${name}' doesn't exist.`)
+      };
+      fork = c.forks[name];
+      survivingOpt = if (c.has(fork.fork)) {
+        Some(c.get(fork.fork))
+      } else {
+        None()
+      };
+      actions = fork.context.rollback(fork.update, survivingOpt);
+      new_contexts = c.remove(name);
+      sync = UInt32::truncate(if (isSync) 1 else 0);
+      gContextsReplaceNoLock(new_contexts, sync);
+      actions
+    } finally {
+      gGlobalUnlock();
+    };
+    runPostponedActions(todo)
+  } finally {
+    contexts.each(gUnsafeFree);
+  }
 }
 
 fun fork(
@@ -8199,15 +9207,18 @@ fun forkExists(name: String): Bool {
 
 fun withObstack<T: frozen>(f: () ~> T): T {
   pos = newObstack();
-  try {
-    res = f();
-    destroyObstackWithValue(pos, res)
+  res = try {
+    f()
   } catch {
   | exn ->
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
     throw cexn
-  }
+  };
+  // Clear any caught exception retained in Wasm32 `exn` / `sk_gc_exn_root`
+  // (e.g. when `f` catches and returns `Failure(exn)`) before destroying `pos`.
+  clearExn();
+  destroyObstackWithValue(pos, res)
 }
 
 fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
@@ -8215,11 +9226,8 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
   state = initState;
   loop {
     pos = newObstack();
-    (nextState, keepGoing) = try {
-      res = f(state);
-      copied = destroyObstackWithValue(pos, res);
-      !state = collectObstackWithValueRaw(stateSaved, Box(copied.i0)).unbox();
-      (state, copied.i1)
+    res = try {
+      f(state)
     } catch {
     | exn ->
       cexn = destroyObstackWithValue(pos, exn);
@@ -8228,8 +9236,18 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
       replaceExn(cexn, cexn2);
       throw cexn2
     };
+    clearExn();
+    (nextRaw, keepGoing) = destroyObstackWithValue(pos, res);
     if (!keepGoing) {
-      return destroyObstackWithValue(stateSaved, nextState)
+      return destroyObstackWithValue(stateSaved, nextRaw)
+    };
+    !state = try {
+      collectObstackWithValueRaw(stateSaved, Box(nextRaw)).unbox()
+    } catch {
+    | exn ->
+      cexn = destroyObstackWithValue(stateSaved, exn);
+      replaceExn(exn, cexn);
+      throw cexn
     }
   }
 }
@@ -8237,19 +9255,23 @@ fun withObstackLoop<S: frozen>(initState: S, f: S ~> (S, Bool)): S {
 fun runRead<T: frozen>(f: mutable Context ~> T, fork: ?String = None()): T {
   contexts = gUnsafeContextsGet();
   pos = newObstack();
-  try {
+  res = try {
     context = contexts.get(fork).mclone();
-    res = f(context);
-    out = destroyObstackWithValue(pos, res);
-    gUnsafeFree(contexts);
-    out
+    f(context)
   } catch {
   | exn ->
+    gUnsafeFree(contexts);
     cexn = destroyObstackWithValue(pos, exn);
     replaceExn(exn, cexn);
-    gUnsafeFree(contexts);
     throw cexn
-  }
+  };
+  clearExn();
+  out = try {
+    destroyObstackWithValue(pos, res)
+  } finally {
+    gUnsafeFree(contexts)
+  };
+  out
 }
 
 // Run `f` on an ephemeral fork of `fork` outside the global lock, then merge
@@ -8270,13 +9292,34 @@ fun runForked<T: frozen>(
     baseMeta = Some(originSnap.forkMetaBaseline());
     forkCtx = originSnap.mclone();
     value = try {
-      f(forkCtx)
+      v = try {
+        f(forkCtx)
+      } catch {
+      | exn @ AsyncCallsCollected _ -> throw exn
+      | AsyncCallPending() ->
+        forkCtx.throwIfAsyncCallsPending();
+        invariant_violation(
+          "AsyncCallPending reached runForked with no recorded async calls",
+        )
+      | exn -> throw exn
+      };
+      forkCtx.finishAsyncTransaction();
+      v
     } catch {
     | exn ->
       try {
-        runPostponedActions(
-          forkCtx.clone().rollback(startTick, Some(originSnap)),
-        )
+        (abortedSnap, abortedPostponables) = forkCtx
+          .clone()
+          .clearForkPostponables();
+        actions = mutable Vector<() ~> void>[];
+        abortedSnap.rollback(startTick, Some(originSnap)).each(actions.push);
+        _ = checkForkPostponables(
+          originSnap,
+          actions,
+          Some(startTick),
+          abortedPostponables,
+        );
+        runPostponedActions(unsafe_chill_trust_me(actions))
       } catch {
       | _ -> void
       };
@@ -8290,9 +9333,11 @@ fun runForked<T: frozen>(
       fork,
       forkPostponables,
       baseMeta,
+      Some(originSnap),
     );
     Success(
       (
+        originSnap,
         startTick,
         startMutationSeq,
         cleanForkSnap,
@@ -8305,6 +9350,7 @@ fun runForked<T: frozen>(
   | exn -> Failure(exn)
   };
   (
+    originSnap,
     startTick,
     startMutationSeq,
     cleanForkSnap,
@@ -8327,47 +9373,85 @@ fun runForked<T: frozen>(
     latestOrigin = latestContexts.get(fork);
     !latestOriginOpt = Some(latestOrigin);
     latestTick = latestOrigin.getTick();
-    (syncResult, syncCleanup, pendingPostponables, replacedOnReplay) = if (
+    (
+      syncResult,
+      syncCleanup,
+      pendingPostponables,
+      replacedOnReplay,
+      didSync,
+    ) = if (
       latestTick == startTick &&
-      latestOrigin.getMutationSeq() == startMutationSeq
+      latestOrigin.getMutationSeq() == startMutationSeq &&
+      Runtime.phys_eq(latestOrigin, originSnap)
     ) {
-      (Success(cleanForkSnap), Vector<() ~> void>[], forkPostponables, false)
+      (
+        Success(cleanForkSnap),
+        Vector<() ~> void>[],
+        forkPostponables,
+        false,
+        false,
+      )
     } else {
       replaces = synchronizer.replacesForkPostponables();
       (syncRes, cleanup) = synchronizer.syncWithCleanup(
         latestOrigin,
         localFork,
       );
-      (syncRes, cleanup, if (replaces) Queue[] else forkPostponables, replaces)
+      (
+        syncRes,
+        cleanup,
+        if (replaces) Queue[] else forkPostponables,
+        replaces,
+        true,
+      )
     };
     syncResult match {
     | Success(merged) ->
-      new_context = merged.mclone();
-      new_context.filterSubscriptions(
-        latestOrigin,
-        settings.subscriptionsFilter,
-      );
-      new_context.filterPersistents(latestOrigin, settings.persistentsFilter);
-      new_context.filterGlobals(latestOrigin, settings.globalsFilter);
-      new_context.purge();
-      mergedSnap = new_context.clone();
-      new = latestContexts.check(fork, mergedSnap, pendingPostponables);
-      allActions = if (replacedOnReplay) {
-        orphans = cleanForkSnap.rollbackOrphanedOnReplay(startTick, mergedSnap);
-        if (orphans.isEmpty()) {
-          new.actions
+      try {
+        new_context = merged.mclone();
+        new_context.finishAsyncTransaction();
+        new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
+        new_context.filterPersistents(merged, settings.persistentsFilter);
+        new_context.filterGlobals(merged, settings.globalsFilter);
+        new_context.purge();
+        mergedSnap = new_context.clone();
+        new = latestContexts.check(fork, mergedSnap, pendingPostponables);
+        allActions = if (replacedOnReplay) {
+          orphans = cleanForkSnap.rollbackOrphanedOnReplay(
+            startTick,
+            mergedSnap,
+          );
+          forkLocalDeleted = mutable Vector<() ~> void>[];
+          _ = checkForkPostponables(
+            mergedSnap,
+            forkLocalDeleted,
+            Some(startTick),
+            forkPostponables,
+          );
+          if (orphans.isEmpty() && forkLocalDeleted.isEmpty()) {
+            new.actions
+          } else {
+            combined = mutable Vector[];
+            new.actions.each(combined.push);
+            orphans.each(combined.push);
+            forkLocalDeleted.each(combined.push);
+            unsafe_chill_trust_me(combined)
+          }
         } else {
-          combined = mutable Vector[];
-          new.actions.each(combined.push);
-          orphans.each(combined.push);
-          unsafe_chill_trust_me(combined)
-        }
-      } else {
-        new.actions
-      };
-      sync = UInt32::truncate(if (settings.isSync) 1 else 0);
-      gContextsReplaceNoLock(new.contexts, sync);
-      Success((latestTick, new.contexts, allActions))
+          new.actions
+        };
+        sync = UInt32::truncate(if (settings.isSync) 1 else 0);
+        gContextsReplaceNoLock(new.contexts, sync);
+        Success((latestTick, new.contexts, allActions))
+      } catch {
+      | exn ->
+        postSyncCleanup = if (didSync) {
+          merged.rollbackNewlyAllocated(latestTick, latestOrigin, cleanForkSnap)
+        } else {
+          Vector<() ~> void>[]
+        };
+        Failure((exn, postSyncCleanup))
+      }
     | Failure(exn) -> Failure((exn, syncCleanup))
     }
   } catch {
@@ -8396,6 +9480,12 @@ fun runForked<T: frozen>(
       cleanForkSnap
         .rollback(startTick, latestOriginOpt)
         .each(rollbackActions.push);
+      _ = checkForkPostponables(
+        latestOriginOpt.default(Context::create{}),
+        rollbackActions,
+        Some(startTick),
+        forkPostponables,
+      );
       syncCleanup.each(rollbackActions.push);
       runPostponedActions(rollbackActions)
     } catch {

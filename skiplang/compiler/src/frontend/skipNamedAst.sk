@@ -173,6 +173,7 @@ base class FKChilledThis extends FKDynamic {
 
 class Field_type{
   abstract: ?FileRange,
+  base_required: Bool,
   deferred_: ?FileRange,
   assignable: ?FileRange,
   eltk: Elt_kind,
@@ -807,6 +808,10 @@ value class ParentMap(private value: Map<NameKey, Map<TargKey, Parent>>) {
     } else {
       false
     }
+  }
+
+  fun maybeGetName(name: Name): ?Map<TargKey, Parent> {
+    this.value.maybeGet(NameKey(name))
   }
 
   fun isEmpty(): Bool {

@@ -40,7 +40,11 @@ fun ty(t: O.GTapply): ReactiveIR.Ty {
 // may themselves be empty, as `void` is).
 base class Shape {
   children =
-  | ShapeLeaf(ty: ReactiveIR.Ty, scalar: ReactiveIR.Scalar)
+  | ShapeLeaf(
+    ty: ReactiveIR.Ty,
+    scalar: ReactiveIR.Scalar,
+    valueRange: ?(Int, Int) = None(),
+  )
   | ShapeInner(fields: Array<(String, Shape)>)
 
   // Scalar leaves in order, with their dotted path.
@@ -52,10 +56,33 @@ base class Shape {
 
   fun addLeaves(path: String, out: mutable Vector<ReactiveIR.Leaf>): void {
     this match {
-    | ShapeLeaf(t, scalar) -> out.push(ReactiveIR.Leaf(path, t, scalar))
+    | ShapeLeaf(t, scalar, valueRange) ->
+      out.push(ReactiveIR.Leaf(path, t, scalar, valueRange))
     | ShapeInner(fields) ->
       for (f in fields) f.i1.addLeaves(ReactiveTypes.dotJoin(path, f.i0), out)
     }
+  }
+
+  // Removes value-range guarantees (used for FastOption containers whose
+  // sentinel or None payload can hold values outside the wrapped KTaggedInt's
+  // valid domain).
+  fun stripRanges(): Shape {
+    this match {
+    | ShapeLeaf(t, scalar, _) -> ShapeLeaf(t, scalar, None())
+    | ShapeInner(fields) ->
+      ShapeInner(fields.map(f -> (f.i0, f.i1.stripRanges())))
+    }
+  }
+}
+
+fun taggedIntStorageType(storageBits: Int): O.GTapply {
+  storageBits match {
+  | 8 -> O.gtInt8
+  | 16 -> O.gtInt16
+  | 32 -> O.gtInt32
+  | 64 -> O.gtInt
+  | _ ->
+    invariant_violation(`Unsupported KTaggedInt storageBits ${storageBits}`)
   }
 }
 
@@ -68,25 +95,49 @@ fun shape(
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   builtinScalar(gclass.name.id) match {
   | Some(scalar) -> ShapeLeaf(ty(t), scalar)
-  | None() if (!gclass.kind.isValueClass()) ->
-    ShapeLeaf(ty(t), ReactiveIR.SGCPointer())
   | None() ->
-    ShapeInner(
-      gclass.fields.map(field -> {
-        fieldType = ReactiveTypes.canonical(
-          context,
-          converter,
-          ReactiveTypes.asApply(
-            ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
-          ),
-        );
-        // A frozen value class makes its fields frozen.
-        if (t.mutability == DeepFrozen()) {
-          !fieldType = fieldType with {mutability => DeepFrozen()}
-        };
-        (field.name, shape(context, converter, fieldType))
-      }),
-    )
+    gclass.kind match {
+    | O.KTaggedInt(storageBits, _, valueBits, isUnsigned, _) ->
+      valueRange = if (valueBits < storageBits) {
+        lo = if (isUnsigned) 0 else -(1).shl(valueBits - 1);
+        hi = if (isUnsigned) (1).shl(valueBits) else (1).shl(valueBits - 1);
+        Some((lo, hi))
+      } else {
+        None()
+      };
+      ShapeLeaf(
+        ty(taggedIntStorageType(storageBits)),
+        ReactiveIR.SInt(storageBits),
+        valueRange,
+      )
+    | k if (!k.isValueClass()) -> ShapeLeaf(ty(t), ReactiveIR.SGCPointer())
+    | _ ->
+      inner = ShapeInner(
+        gclass.fields.map(field -> {
+          fieldType = ReactiveTypes.canonical(
+            context,
+            converter,
+            ReactiveTypes.asApply(
+              ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+            ),
+          );
+          // A frozen value class makes its fields frozen.
+          if (t.mutability == DeepFrozen()) {
+            !fieldType = fieldType with {mutability => DeepFrozen()}
+          };
+          (field.name, shape(context, converter, fieldType))
+        }),
+      );
+      if (
+        gclass.name.id == "FastOption.SentinelOption" ||
+        gclass.name.id == "FastOption.FlagOption" ||
+        gclass.name.id == "FastOption.UnsafeOptionValue"
+      ) {
+        inner.stripRanges()
+      } else {
+        inner
+      }
+    }
   }
 }
 

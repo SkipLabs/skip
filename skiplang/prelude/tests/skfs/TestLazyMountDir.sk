@@ -1035,4 +1035,125 @@ fun testLazyMountAuditRegressionsLM1ToLM5(): void {
   }
 }
 
+@test
+fun testLazyMountSyncInvalidatesEvictedOverlayEntry(): void {
+  prod = SKStore.Context::mcreate{};
+  (prodIn, prodLazy) = makeProducerLazy(prod);
+  // Warm key 0 only; key 7 is absent from producer lazy dir.
+  T.expectEq(prodLazy.get(prod, SKStore.IID(0)).value, 20);
+  prod.update();
+
+  cons = SKStore.Context::mcreate{};
+  localBias = cons.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_evict_bias/"),
+    Array[(SKStore.UnitID::singleton, SKStore.IntFile(1))],
+  );
+  mount = SKStore.LazyMountHandle::mountHandle(
+    cons,
+    SKStore.DirName::create("/lm_evict_mount/"),
+    prod,
+    prodLazy,
+    Some((ctx, _dir, k) ~> {
+      bias = localBias.get(ctx, SKStore.UnitID::singleton).value;
+      Array[SKStore.IntFile(9000 + bias + k.value)]
+    }),
+    true, // collect = true so overlay entries become LRemoved(localReads) on update
+  );
+  probes = cons.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/lm_evict_probes/"),
+    Array[(SKStore.IID(7), SKStore.VoidFile())],
+  );
+  obs = probes.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    cons,
+    SKStore.DirName::create("/lm_evict_obs/"),
+    (ctx, w, k, _vs) ~> w.set(k, mount.get(ctx, k)),
+  );
+  // Initial compute hits localCompute (9008); age out collect=true cache so key 7 -> LRemoved(localReads).
+  for (_ in Range(0, 12)) {
+    cons.update()
+  };
+  T.expectEq(obs.get(cons, SKStore.IID(7)).value, 9008);
+  cons
+    .unsafeGetLazyDir(mount.dirName)
+    .typed()
+    .getRawData()
+    .maybeGet(SKStore.IID(7)) match {
+  | Some(SKStore.LRemoved _) -> void
+  | other ->
+    invariant_violation(
+      `Expected LRemoved after GC cycle, got ${inspect(other)}`,
+    )
+  };
+
+  // Producer now computes key 7 (value 160).
+  T.expectEq(prodLazy.get(prod, SKStore.IID(7)).value, 160);
+  prod.update();
+
+  // Consumer syncs: must invalidate evicted LRemoved(localReads) entry so obs updates to 160!
+  _ = mount.sync(cons, prod);
+  cons.update();
+  T.expectEq(obs.get(cons, SKStore.IID(7)).value, 160);
+  _ = prodIn;
+}
+
+@test
+fun testInjectPureEntriesTrackedForEviction(): void {
+  prod = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{lazyCapacity => 1},
+  };
+  pLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    prod,
+    SKStore.DirName::create("/inj_evict_lazy/"),
+    (_c, _self, k) ~> Array[SKStore.IntFile(k.value * 10)],
+    true,
+  );
+  prod.update();
+
+  merged = prod
+    .unsafeGetLazyDir(pLazy.dirName)
+    .typed()
+    .injectPureEntries(
+      prod,
+      Array[(SKStore.IID(7), Array[SKStore.IntFile(777)])],
+    );
+  T.expectEq(merged, 1);
+  T.expectTrue(
+    prod
+      .unsafeGetLazyDir(pLazy.dirName)
+      .typed()
+      .getRawData()
+      .maybeGet(SKStore.IID(7)) is Some(SKStore.LDefined _),
+  );
+
+  // First update commits batch {7}; a second batch {8} exceeds lazyCapacity=1
+  // and must evict the injected key 7 (LDefined -> LRemoved) while retaining key 8.
+  prod.update();
+  T.expectEq(pLazy.get(prod, SKStore.IID(8)).value, 80);
+  prod.update();
+  T.expectTrue(
+    prod
+      .unsafeGetLazyDir(pLazy.dirName)
+      .typed()
+      .getRawData()
+      .maybeGet(SKStore.IID(7)) is Some(SKStore.LRemoved _),
+  );
+  T.expectTrue(
+    prod
+      .unsafeGetLazyDir(pLazy.dirName)
+      .typed()
+      .getRawData()
+      .maybeGet(SKStore.IID(8)) is Some(SKStore.LDefined _),
+  );
+  // Re-reading key 7 now recomputes from the producer callback (7 * 10 = 70).
+  T.expectEq(pLazy.get(prod, SKStore.IID(7)).value, 70)
+}
+
 module end;

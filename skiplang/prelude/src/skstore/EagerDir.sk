@@ -996,30 +996,75 @@ base class EagerDir protected {
   readOnly: Bool = false,
   pure: Bool = false,
   overlayBase: ?EagerDir = None(),
+  protected localMountOverride: Bool = false,
   protected overlayPropagatedTicks: DMap<Key, Bool> = DMap::empty(),
 } extends Dir {
   fun isPure(): Bool {
     this.pure
   }
 
+  fun sliceChildDirs(): mutable Iterator<DirName> {
+    for ((_, sliceChildren) in this.slices) {
+      for (child in sliceChildren) {
+        yield child
+      }
+    }
+  }
+
   // Rebuild a locally created input EagerDir inside `context` with all
-  // `fixedData` rows and `data` overrides re-stamped at `context.getTick()`.
+  // `fixedData` rows, tombstones, `tombLimit`, and `data` overrides re-stamped
+  // at `context.getTick()`.
   fun reseedLocalInputDir(context: mutable Context): EagerDir {
     tick = context.getTick();
     tickRange = TickRange::create(tick);
     rows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    liveFixed = SortedSet<(Key, Path)>[];
     for (row in this.fixedData.data.iterator()) {
-      rows.push(FixedRow(row.key, row.value, row.source, tickRange))
+      rows.push(FixedRow(row.key, row.value, row.source, tickRange));
+      !liveFixed = liveFixed.set((row.key, row.source))
     };
+    tombs = mutable Vector<FixedRow<Key, Path>>[];
+    seenTombs = SortedSet<(Key, Path)>[];
+    for (row in this.fixedData.tombs.data.iterator()) {
+      hasLiveData = this.data.maybeGet(row.key)
+        .flatMap(mv -> mv.map.maybeGet(row.source))
+        .maybe(false, arr -> !arr.isEmpty());
+      if (!hasLiveData && !liveFixed.contains((row.key, row.source))) {
+        if (!seenTombs.contains((row.key, row.source))) {
+          !seenTombs = seenTombs.set((row.key, row.source));
+          tombs.push(FixedRow(row.key, row.value, row.source, tickRange))
+        }
+      }
+    };
+    for ((k, modVal) in this.data.items()) {
+      for ((src, writer) in modVal.tombs.items()) {
+        if (
+          !modVal.map.containsKey(src) &&
+          !liveFixed.contains((k, src)) &&
+          !seenTombs.contains((k, src))
+        ) {
+          !seenTombs = seenTombs.set((k, src));
+          tombs.push(FixedRow(k, writer, src, tickRange))
+        }
+      }
+    };
+    nextTombLimit = this.tombLimit.map(oldLimit ->
+      if (oldLimit.value < tick.value) {
+        oldLimit
+      } else {
+        Tick(max(0, tick.value - 1))
+      }
+    );
     time = context.timeStamp();
     freshDir: EagerDir = TEagerDir::create{
       timeStack => TimeStack::create(context, time),
       created => tick,
       input => true,
       dirName => this.dirName,
-      fixedData => FixedDataMap::create(rows),
+      fixedData => FixedDataMap::create(rows, tombs),
       creator => this.creator,
       optOnDelete => this.optOnDelete,
+      tombLimit => nextTombLimit,
     };
     for ((k, modVal) in this.data.items()) {
       for ((src, arr) in modVal.map.items()) {
@@ -1027,7 +1072,7 @@ base class EagerDir protected {
         !freshDir = freshDir.writeEntry(context, src, writer, k, arr)
       };
       for ((src, writer) in modVal.tombs.items()) {
-        if (!modVal.map.containsKey(src)) {
+        if (!modVal.map.containsKey(src) && liveFixed.contains((k, src))) {
           !freshDir = freshDir.writeEntry(context, src, writer, k, Array[])
         }
       }
@@ -1037,6 +1082,39 @@ base class EagerDir protected {
 
   fun hasOverlayBase(): Bool {
     this.overlayBase.isSome()
+  }
+
+  fun isLocalMountOverride(): Bool {
+    this.localMountOverride
+  }
+
+  // True when `this.overlayBase` points to the peer context's base directory
+  // (as opposed to a locally mounted producer overlay's `overlayBase`).
+  fun hasPeerOverlayBase(): Bool {
+    this.overlayBase.isSome() && !this.localMountOverride
+  }
+
+  // Exact key-level diff between two read-only mount views, with an O(1)
+  // structural fast-path when both views borrow identical frozen maps.
+  fun mountedKeysDiff(other: EagerDir): SortedSet<Key> {
+    if (
+      this.totalSize == other.totalSize &&
+      native_eq(this.fixedData, other.fixedData) == 0 &&
+      native_eq(this.data, other.data) == 0 &&
+      native_eq(this.overlayBase, other.overlayBase) == 0
+    ) {
+      return SortedSet[]
+    };
+    candidateKeys = this.getAllKeysWithValues().union(
+      other.getAllKeysWithValues(),
+    );
+    changedKeys = SortedSet<Key>[];
+    for (k in candidateKeys) {
+      if (!equalFileArrays(this.getArrayRaw(k), other.getArrayRaw(k))) {
+        !changedKeys = changedKeys.set(k)
+      }
+    };
+    changedKeys
   }
 
   // Number of keys locally materialized (overridden or tombstoned) in this
@@ -1099,6 +1177,10 @@ base class EagerDir protected {
   // Creates a lightweight O(1) sparse overlay shell over `this` (sharing zero
   // copied keys while keeping identical mapper topology).
   fun asOverlayShell(): this {
+    invariant(
+      this.storage == DSPersisted() && !this.isPurgedTransient(),
+      `OverlayContext does not support transient EagerDir ${this.dirName}`,
+    );
     this with {
       fixedData => FixedDataMap::create(),
       fixedOld => FixedSourceMap::empty(),
@@ -1106,6 +1188,7 @@ base class EagerDir protected {
       old => SortedMap[],
       reducer => this.reducer.map(r -> r.emptyForOverlay()),
       overlayBase => Some(this),
+      localMountOverride => false,
       overlayPropagatedTicks => DMap::empty(),
       purged => false,
       purgedKeys => SortedSet[],
@@ -1246,16 +1329,21 @@ base class EagerDir protected {
         basePropTick = nextProp.maybeGetTick(k).default(Tick(0));
         !nextProp = nextProp.set(max(tr.current, basePropTick), k, v)
       };
-      flat = flatBase with {
+      flat = this with {
+        fixedData => flatBase.fixedData,
+        fixedOld => if (this.localMountOverride) {
+          this.fixedOld
+        } else {
+          flatBase.fixedOld
+        },
         data => nextData,
-        old => nextOld,
+        old => if (this.localMountOverride) this.old else nextOld,
         totalSize => this.totalSize,
-        feeds => this.feeds,
-        childDirs => this.childDirs,
-        slices => this.slices,
+        reducer => flatBase.reducer,
         tombLimit => nextTombLimit,
         overlayPropagatedTicks => nextProp,
         overlayBase => None(),
+        localMountOverride => false,
       };
       nextReducer = flat.reducer.map(cdata -> {
         mod = cdata.modified;
@@ -1290,14 +1378,25 @@ base class EagerDir protected {
   fun sameOverlayTopologyAs(other: EagerDir): Bool {
     this.created == other.created &&
       this.input == other.input &&
+      this.readOnly == other.readOnly &&
       this.storage == other.storage &&
       this.childDirs == other.childDirs &&
+      this.coDirs == other.coDirs &&
+      this.coDirOwner == other.coDirOwner &&
+      native_eq(this.slices, other.slices) == 0 &&
       native_eq(this.parents, other.parents) == 0 &&
       (this.reducer, other.reducer) match {
       | (None(), None()) -> true
       | (Some(r1), Some(r2)) -> native_eq(r1.reducer, r2.reducer) == 0
       | _ -> false
       }
+  }
+
+  fun hasOnUpdateFrom(parentName: DirName): Bool {
+    this.parents.maybeGet(parentName) match {
+    | None() -> false
+    | Some(ps) -> ps.any(p -> p.onUpdate.isSome())
+    }
   }
 
   fun sameShapeAs(other: EagerDir): Bool {
@@ -1313,7 +1412,7 @@ base class EagerDir protected {
   }
 
   fun purgeTransientValues(fallbackTick: Tick): this {
-    if (this.storage == DSPersisted()) return this;
+    if (this.storage == DSPersisted() || this.overlayBase.isSome()) return this;
     digests = this.digests;
     purgedKeys = this.purgedKeys;
     purgedSources = this.purgedSources;
@@ -1462,6 +1561,7 @@ base class EagerDir protected {
         totalSize => 0,
         reducer => None(),
         overlayBase => None(),
+        localMountOverride => true,
       }
     | Some(src) ->
       invariant(
@@ -1476,6 +1576,7 @@ base class EagerDir protected {
         totalSize => src.totalSize,
         reducer => src.reducer,
         overlayBase => src.overlayBase,
+        localMountOverride => true,
       }
     }
   }
@@ -1809,8 +1910,9 @@ base class EagerDir protected {
 
   fun maybePurge(limit: Tick): ?this {
     // Mounted views borrow frozen producer buffers whose ticks belong to the
-    // producer context, not this consumer context — never purge them here.
-    if (this.readOnly) return None();
+    // producer context, and overlay shells rely on empty `fixedData` to
+    // delegate untouched keys to `overlayBase` — never purge them here.
+    if (this.readOnly || this.overlayBase.isSome()) return None();
     this.tombLimit match { // tombLimit must be monotonic
     | Some(tombLimit) if (limit.value <= tombLimit.value) -> return None()
     | _ -> void
@@ -1874,6 +1976,7 @@ base class EagerDir protected {
   fun inputChangesAfter(
     tick: Tick,
     includeAllOnReset: Bool = true,
+    localOnly: Bool = false,
   ): (Bool, SortedSet<Key>) {
     invariant(
       this.input,
@@ -1887,12 +1990,37 @@ base class EagerDir protected {
       )
     | _ -> void
     };
-    (
-      false,
-      this.data.getChangesAfter(tick).union(
-        this.fixedData.getChangesAfter(tick),
-      ),
-    )
+    if (localOnly) {
+      return (
+        false,
+        this.data.getChangesAfter(tick).union(
+          this.fixedData.getChangesAfter(tick),
+        ),
+      )
+    };
+    changed = this.data.getChangesAfter(tick)
+      .union(this.fixedData.getChangesAfter(tick))
+      .union(this.overlayPropagatedTicks.getChangesAfter(tick));
+    this.overlayBase match {
+    | Some(baseDir) ->
+      (baseReset, baseChanged) = baseDir.inputChangesAfter(tick, false);
+      if (baseReset) {
+        return (
+          true,
+          if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
+        )
+      };
+      (false, changed.union(baseChanged))
+    | None() -> (false, changed)
+    }
+  }
+
+  // True when direct writes were applied to this input directory after
+  // creation (either still in `data` or flattened into `fixedData` by `purge`
+  // with a tick strictly greater than `this.created`).
+  fun hasPostCreateWrites(since: Tick): Bool {
+    !this.data.getChangesAfter(since).isEmpty() ||
+      !this.fixedData.getChangesAfter(this.created.next()).isEmpty()
   }
 
   protected static fun fixedMapData(
@@ -2088,6 +2216,22 @@ base class EagerDir protected {
   ): void {
     f match {
     | parallel @ ParallelMapper _ ->
+      if (
+        context.isParallelSerialDemoted(childName) &&
+        parallel.serial.isSome()
+      ) {
+        static::mapData(
+          context,
+          oldVec,
+          parent,
+          childName,
+          timeStack,
+          parallel.serialMapper(),
+          acc,
+          rangeOpt,
+        );
+        return void
+      };
       // Keep nonworker rows on the ordinary streaming iterator. Looking up
       // each unchanged state key again would turn this pass into O(n log n).
       parallel.serial.each(serial -> {
@@ -2149,56 +2293,81 @@ base class EagerDir protected {
         };
         weighted.values().map(x -> x.i2)
       };
-      loop {
-        batch = mutable Vector<Key>[];
-        for (_ in Range(0, 256)) {
-          orderedSelected.next() match {
-          | None() -> break void
-          | Some(key) -> batch.push(key)
-          }
-        };
-        if (batch.isEmpty()) break void;
-        batchKeys = batch.toArray();
-        evaluateBatch = (context: mutable Context) ~> {
-          prepared = parallel.prepare(
-            context,
-            parent,
-            batchKeys,
-            childName,
-            timeStack,
-            useWeightSort,
-          );
-          replayKeys = if (useWeightSort && batchKeys.size() > 1) {
-            sorted = Vector::mcreateFromItems(batchKeys);
-            sorted.sort();
-            sorted.toArray()
-          } else {
-            batchKeys
+      telemInit =
+        (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) &&
+        Telemetry.activeId() == 0;
+      prevTelemTick = if (telemInit) Telemetry.activeTick() else 0;
+      initSpanId = if (telemInit) {
+        Telemetry.setTick(context.getTick().value);
+        if (Telemetry.isEnabled()) {
+          cBase = childName.id.base();
+          Telemetry.start("dir_init", cBase.hi.toInt(), cBase.lo.toInt(), 0)
+        } else {
+          0
+        }
+      } else {
+        0
+      };
+      try {
+        loop {
+          batch = mutable Vector<Key>[];
+          for (_ in Range(0, 256)) {
+            orderedSelected.next() match {
+            | None() -> break void
+            | Some(key) -> batch.push(key)
+            }
           };
-          rows = mutable Vector[];
-          infos = mutable Vector[];
-          for (key in replayKeys) {
-            static::mapRow(
+          if (batch.isEmpty()) break void;
+          batchKeys = batch.toArray();
+          evaluateBatch = (context: mutable Context) ~> {
+            prepared = parallel.prepare(
               context,
-              rows,
-              infos,
-              parent.dirName,
+              parent,
+              batchKeys,
               childName,
               timeStack,
-              key,
-              parent.getIterForUpdate(context, key),
-              prepared,
+              useWeightSort,
             );
+            replayKeys = if (useWeightSort && batchKeys.size() > 1) {
+              sorted = Vector::mcreateFromItems(batchKeys);
+              sorted.sort();
+              sorted.toArray()
+            } else {
+              batchKeys
+            };
+            rows = mutable Vector[];
+            infos = mutable Vector[];
+            for (key in replayKeys) {
+              static::mapRow(
+                context,
+                rows,
+                infos,
+                parent.dirName,
+                childName,
+                timeStack,
+                key,
+                parent.getIterForUpdate(context, key),
+                prepared,
+              );
+            };
+            (rows, infos)
           };
-          (rows, infos)
+          (rows, infos) = if (parallel.retainWorkerArenas) {
+            evaluateBatch(context)
+          } else {
+            withRegion(context, (_, context) ~> evaluateBatch(context))
+          };
+          acc.extend(rows);
+          oldVec.extend(infos);
+        }
+      } finally {
+        if (initSpanId != 0) {
+          Telemetry.end(initSpanId, 0)
         };
-        (rows, infos) = if (parallel.retainWorkerArenas) {
-          evaluateBatch(context)
-        } else {
-          withRegion(context, (_, context) ~> evaluateBatch(context))
-        };
-        acc.extend(rows);
-        oldVec.extend(infos);
+        if (telemInit) {
+          Telemetry.setTick(prevTelemTick);
+          Telemetry.flush()
+        }
       };
       return void
     | _ -> void
@@ -2343,9 +2512,12 @@ base class EagerDir protected {
         writer.writes
       } catch {
       | AsyncCallPending() ->
-        if (isPureMapper) context.leavePureMapper();
-        for (nd in context.newDirs) {
-          context.markPendingDir(nd)
+        if (isPureMapper) {
+          context.leavePureMapper()
+        } else {
+          for (nd in context.newDirs) {
+            context.markPendingDir(nd)
+          }
         };
         context.markCurrentArrowPending();
         SortedMap[]
@@ -2353,6 +2525,7 @@ base class EagerDir protected {
         if (isPureMapper) context.leavePureMapper();
         context.!reads = readsCopy;
         newDirsCopy.each(saved -> context.!newDirs = saved);
+        context.leaveUnwind(arrow);
         throw exn
       }
     };
@@ -2543,6 +2716,16 @@ base class EagerDir protected {
         static::collectDescendants(
           context,
           cName,
+          rootName,
+          dynReaders,
+          visited,
+          descs,
+        )
+      };
+      for (coName in d.coDirs) {
+        static::collectDescendants(
+          context,
+          coName,
           rootName,
           dynReaders,
           visited,
@@ -2928,6 +3111,7 @@ base class EagerDir protected {
   fun unsafeGetAllDataIterAfter(
     limit: Tick,
     key: Key,
+    localOnly: Bool = false,
   ): mutable Iterator<(Tick, Path, Path, Array<File>)> {
     invariant(
       !this.readOnly,
@@ -2935,12 +3119,28 @@ base class EagerDir protected {
         this.dirName
       } (borrowed producer ticks belong to the producer context; attach a FeedDir instead)`,
     );
-    fixedIter = this.fixedData.getIterAfter(limit, key);
+    baseIter = if (localOnly) {
+      this.fixedData.getIterAfter(limit, key)
+    } else {
+      this.overlayBase match {
+      | Some(baseDir) if (this.fixedData.size() == 0) ->
+        baseDir.unsafeGetAllDataIterAfter(limit, key)
+      | _ -> this.fixedData.getIterAfter(limit, key)
+      }
+    };
     this.data.maybeGet(key) match {
-    | None() -> fixedIter
+    | None() -> baseIter
     | Some(modified) ->
+      filteredBase = if (!localOnly && this.overlayBase.isSome()) {
+        baseIter.filter(row ->
+          !modified.map.containsKey(row.i1) &&
+            !modified.tombs.containsKey(row.i1)
+        )
+      } else {
+        baseIter
+      };
       this.unsafeGetAllDataIterModified{
-        fixedIter,
+        fixedIter => filteredBase,
         modified => modified.itemsAfter(limit),
       }
     }
@@ -3202,6 +3402,7 @@ base class EagerDir protected {
             ctx.!newDirs = SortedSet<DirName>[]
           };
           writer = mutable Writer{};
+          leftPure = false;
           if (isPureMapper) {
             ctx.enterPureMapper()
           };
@@ -3210,6 +3411,7 @@ base class EagerDir protected {
             p0.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
             if (isPureMapper) {
               ctx.leavePureMapper();
+              !leftPure = true;
               invariant(
                 native_eq(ctx.newDirs, savedNewDirs) == 0,
                 "Pure mapper must not create subdirectories",
@@ -3223,16 +3425,20 @@ base class EagerDir protected {
           } catch {
           | AsyncCallPending() ->
             !suspended = true;
-            if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
-            for (nd in ctx.newDirs) {
-              ctx.markPendingDir(nd)
+            if (isPureMapper) {
+              if (!leftPure) ctx.leavePureMapper()
+            } else {
+              for (nd in ctx.newDirs) {
+                ctx.markPendingDir(nd)
+              }
             };
             ctx.markCurrentArrowPending();
             SortedMap[]
           | exn ->
-            if (isPureMapper && ctx.isInPureMapper()) ctx.leavePureMapper();
+            if (isPureMapper && !leftPure) ctx.leavePureMapper();
             ctx.!reads = readsCopy;
             ctx.!newDirs = savedNewDirs;
+            ctx.leaveUnwind(arrow);
             throw exn
           };
           optNd: ?SortedSet<DirName> = if (isPureMapper) {
@@ -3306,10 +3512,12 @@ base class EagerDir protected {
               } catch {
               | AsyncCallPending() ->
                 !suspended = true;
-                for (nd in ctx.newDirs) {
-                  ctx.markPendingDir(nd)
+                if (!pPure) {
+                  for (nd in ctx.newDirs) {
+                    ctx.markPendingDir(nd)
+                  };
+                  ctx.!newDirs = savedNewDirs
                 };
-                ctx.!newDirs = savedNewDirs;
                 ctx.markCurrentArrowPending()
               | exn -> throw exn
               }
@@ -3318,6 +3526,7 @@ base class EagerDir protected {
           | exn ->
             ctx.!reads = readsCopy;
             ctx.!newDirs = savedNewDirs;
+            ctx.leaveUnwind(arrow);
             throw exn
           };
           optNd: ?SortedSet<DirName> = if (hasTrackedMapper && !suspended) {
@@ -3348,55 +3557,67 @@ base class EagerDir protected {
           child.hasOverlayBase() &&
           (ctx.isOverlayPathModified(path) ||
             reads.any(p -> ctx.isOverlayPathModified(p)));
+        writeSuspended = false;
         rowChanged = false;
-        for (k => values in writes) {
-          (!child, didChange) = child.writeEntryWithChanged(
-            ctx,
-            path,
-            path,
-            k,
-            values,
-            false,
-            overlayReadsModified,
-          );
-          if (didChange) !rowChanged = true
-        };
-
-        // Let's remove the keys that no longer exist.
-        for (k in oldInfo.getKeys()) {
-          if (!writes.containsKey(k)) {
+        try {
+          for (k => values in writes) {
             (!child, didChange) = child.writeEntryWithChanged(
               ctx,
               path,
               path,
               k,
-              Array[],
+              values,
               false,
               overlayReadsModified,
             );
             if (didChange) !rowChanged = true
           };
+
+          // Let's remove the keys that no longer exist.
+          for (k in oldInfo.getKeys()) {
+            if (!writes.containsKey(k)) {
+              (!child, didChange) = child.writeEntryWithChanged(
+                ctx,
+                path,
+                path,
+                k,
+                Array[],
+                false,
+                overlayReadsModified,
+              );
+              if (didChange) !rowChanged = true
+            };
+          }
+        } catch {
+        | AsyncCallPending() ->
+          !writeSuspended = true;
+          ctx.markCurrentArrowPending()
+        | exn ->
+          ctx.leaveUnwind(arrow);
+          throw exn
         };
         if (rowChanged) !changedRows = changedRows + 1;
 
-        // We need to remember what keys we produced for the next
-        // time around. Forwarding a single key needs no temporary key array.
-        minfo = if (
-          writes.size() == 1 &&
-          newDirsArr.isEmpty() &&
-          reads.isEmpty()
-        ) {
-          MInfoSingle(writes.minimum().fromSome().i0)
-        } else {
-          MInfo::create(
-            writes.keys().collect(Array),
-            newDirsArr,
-            reads.toArray(),
-          )
+        if (!writeSuspended) {
+          // We need to remember what keys we produced for the next
+          // time around. Forwarding a single key needs no temporary key array.
+          minfo = if (
+            writes.size() == 1 &&
+            newDirsArr.isEmpty() &&
+            reads.isEmpty()
+          ) {
+            MInfoSingle(writes.minimum().fromSome().i0)
+          } else {
+            MInfo::create(
+              writes.keys().collect(Array),
+              newDirsArr,
+              reads.toArray(),
+            )
+          };
+          // The source cannot be removed from old here
+          // => prevent getting fixed data minfo on multiple call during update
+          !child.old[path] = minfo;
         };
-        // The source cannot be removed from old here
-        // => prevent getting fixed data minfo on multiple call during update
-        !child.old[path] = minfo;
         ctx.leave(arrow)
       };
       (child, changedRows)
@@ -3446,7 +3667,7 @@ base class EagerDir protected {
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw exn
         };
 
@@ -3460,7 +3681,11 @@ base class EagerDir protected {
         context.!newDirs = newDirsCopy;
         context.!reads = readsCopy;
 
-        primary = dirs[0].updateNewDirs(context, path, newDirs);
+        primary = if (suspended) {
+          dirs[0]
+        } else {
+          dirs[0].updateNewDirs(context, path, newDirs)
+        };
         context.replaceDeps(arrow, oldInfo0.getReads(), reads);
 
         rowChangedRef = mutable Ref(false);
@@ -3468,6 +3693,10 @@ base class EagerDir protected {
           dir = if (i == 0) primary else dirs[i];
           oldInfo = if (i == 0) oldInfo0 else dir.getOld(path);
           writes = if (suspended) SortedMap[] else writers[i].writes;
+          overlayReadsModified =
+            dir.hasOverlayBase() &&
+            (context.isOverlayPathModified(path) ||
+              reads.any(p -> context.isOverlayPathModified(p)));
           for (k => values in writes) {
             (!dir, didChange) = dir.writeEntryWithChanged(
               context,
@@ -3475,6 +3704,8 @@ base class EagerDir protected {
               path,
               k,
               values,
+              false,
+              overlayReadsModified,
             );
             if (didChange) rowChangedRef.!value = true
           };
@@ -3486,17 +3717,20 @@ base class EagerDir protected {
                 path,
                 k,
                 Array[],
+                false,
+                overlayReadsModified,
               );
               if (didChange) rowChangedRef.!value = true
             }
           };
           minfo = if (i == 0) {
-            if (writes.size() == 1 && newDirs.isEmpty() && reads.isEmpty()) {
+            minfoDirs = if (suspended) Array[] else newDirs.toArray();
+            if (writes.size() == 1 && minfoDirs.isEmpty() && reads.isEmpty()) {
               MInfoSingle(writes.minimum().fromSome().i0)
             } else {
               MInfo::create(
                 writes.keys().collect(Array),
-                newDirs.toArray(),
+                minfoDirs,
                 reads.toArray(),
               )
             }
@@ -3594,7 +3828,8 @@ base class EagerDir protected {
             p.mapper match {
             | parallel @ ParallelMapper _ ->
               parallel.hasWork(replayKeys) &&
-                !(context.asyncCache.isSome() && parallel.serial.isSome())
+                !(context.isParallelSerialDemoted(childName) &&
+                  parallel.serial.isSome())
             | _ -> false
             }
           )
@@ -3602,7 +3837,11 @@ base class EagerDir protected {
           serialMaps = parentMaps.map(p ->
             p.mapper match {
             | parallel @ ParallelMapper _ ->
-              p with {mapper => parallel.serialMapper()}
+              if (parallel.serial.isSome()) {
+                p with {mapper => parallel.serialMapper()}
+              } else {
+                p with {mapper => LambdaMapper((_, _, _, _) ~> void)}
+              }
             | _ -> p
             }
           );
@@ -3659,10 +3898,12 @@ base class EagerDir protected {
 
     context.setDir(childRef);
 
-    for (p in parentMaps) {
-      p.onUpdate match {
-      | None() -> void
-      | Some(f) -> f(context, dirty)
+    if (!context.hasPendingAsyncCalls(childName)) {
+      for (p in parentMaps) {
+        p.onUpdate match {
+        | None() -> void
+        | Some(f) -> f(context, dirty)
+        }
       }
     };
     (dirty.size(), totalChanged)
@@ -3708,7 +3949,7 @@ base class EagerDir protected {
         context.leave(arrowKey)
       } catch {
       | exn ->
-        context.leave(arrowKey);
+        context.leaveUnwind(arrowKey);
         throw exn
       }
     }
@@ -3787,6 +4028,7 @@ base class EagerDir protected {
   }
 
   fun getArray(context: mutable Context, key: Key): Array<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::create(this.dirName, key));
     this.getArrayOrRecomputeRaw(context, key)
   }
@@ -3796,6 +4038,7 @@ base class EagerDir protected {
     key: Key,
     project: File ~> R,
   ): Array<R> {
+    context.checkPendingAsyncCalls(this.dirName);
     values = this.getArrayOrRecomputeRaw(context, key).map(project);
     context.addFilteredDep(Path::create(this.dirName, key), project, values);
     // A replaced collection can change its implementation without a row write.
@@ -3804,6 +4047,7 @@ base class EagerDir protected {
   }
 
   fun getIter(context: mutable Context, key: Key): mutable Iterator<File> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::create(this.dirName, key);
     context.addRead(path);
     this.getIterForUpdate(context, key)
@@ -4418,6 +4662,7 @@ base class EagerDir protected {
     context: mutable Context,
     start: ?Key = None(),
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     if (this.isPurgedTransient()) {
       this.getPurgedFileIter(context, start)
     } else {
@@ -4528,15 +4773,64 @@ base class EagerDir protected {
     keys
   }
 
+  private fun removeSubDirsRec(
+    context: mutable Context,
+    shadowed: SortedSet<Path>,
+  ): void {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        v.getNewDirs().each(context.removeDir)
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        e.i1.getNewDirs().each(context.removeDir)
+      }
+    };
+    this.overlayBase.each(baseDir ->
+      baseDir.removeSubDirsRec(context, nextShadowed)
+    )
+  }
+
   fun removeSubDirs(context: mutable Context): void {
     if (this.pure) return void;
-    this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
-    this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    this.overlayBase match {
+    | None() ->
+      this.old.each((_, v) -> v.getNewDirs().each(context.removeDir));
+      this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
+    | Some(_) -> this.removeSubDirsRec(context, SortedSet<Path>[])
+    }
+  }
+
+  private fun ownsSubDirRec(dirName: DirName, shadowed: SortedSet<Path>): Bool {
+    nextShadowed = shadowed;
+    for (src => v in this.old) {
+      if (!nextShadowed.contains(src)) {
+        !nextShadowed = nextShadowed.set(src);
+        if (v.getNewDirs().contains(dirName)) return true
+      }
+    };
+    for (e in this.fixedOld.items()) {
+      if (!nextShadowed.contains(e.i0)) {
+        !nextShadowed = nextShadowed.set(e.i0);
+        if (e.i1.getNewDirs().contains(dirName)) return true
+      }
+    };
+    this.overlayBase.maybe(false, baseDir ->
+      baseDir.ownsSubDirRec(dirName, nextShadowed)
+    )
   }
 
   fun ownsSubDir(dirName: DirName): Bool {
-    this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
-      this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    this.overlayBase match {
+    | None() ->
+      this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
+        this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+    | Some(_) -> this.ownsSubDirRec(dirName, SortedSet<Path>[])
+    }
   }
 
   // Checkpointed coordinators must retain the previous invocation's owned
@@ -4709,6 +5003,7 @@ base class EagerDir protected {
   }
 
   fun size(context: mutable Context): Int {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::sizeTag(this.dirName));
     this.totalSize
   }
@@ -4716,6 +5011,7 @@ base class EagerDir protected {
   fun getIterator(
     context: mutable Context,
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     path = Path::filesTag(this.dirName);
     context.addRead(path);
     this.getFileIter(context, None())
@@ -4725,6 +5021,7 @@ base class EagerDir protected {
     context: mutable Context,
     key: Key,
   ): mutable Iterator<(Tick, Path, Array<File>)> {
+    context.checkPendingAsyncCalls(this.dirName);
     invariant(
       !this.readOnly,
       `getDataIterWithoutTombs is not valid on readOnly mount view ${
@@ -4737,12 +5034,17 @@ base class EagerDir protected {
   }
 
   fun isEmpty(context: mutable Context): Bool {
+    context.checkPendingAsyncCalls(this.dirName);
     context.addRead(Path::isEmptyTag(this.dirName));
     this.totalSize == 0
   }
 
   fun unsafeIsEmpty(): Bool {
     this.totalSize == 0
+  }
+
+  fun unsafeSize(): Int {
+    this.totalSize
   }
 
   fun write(context: mutable Context, baseName: Key, value: File): void {
@@ -4774,7 +5076,10 @@ base class EagerDir protected {
     this.overlayBase match {
     | None() -> void
     | Some(baseDir) ->
-      if (this.data.maybeGet(key).isNone()) return void;
+      modVal = this.data.maybeGet(key) match {
+      | None() -> return void
+      | Some(v) -> v
+      };
       oldValues = this.getArrayRaw(key);
       baseValues = baseDir.getArrayRaw(key);
       nextData = this.data.set(context.getTick(), key, DataMapValue::empty());
@@ -4782,13 +5087,17 @@ base class EagerDir protected {
       nextReducer = this.reducer.map(c ->
         c with {modified => c.modified.remove(key)}
       );
-      nextSize = if (oldValues.isEmpty() && !baseValues.isEmpty()) {
-        this.totalSize + 1
-      } else if (!oldValues.isEmpty() && baseValues.isEmpty()) {
-        max(0, this.totalSize - 1)
-      } else {
-        this.totalSize
+      sizeDelta = 0;
+      for ((src, arr) in modVal.map.items()) {
+        inBase = !baseDir.getArraySourceKey(src, key).isEmpty();
+        inOverlay = !arr.isEmpty();
+        if (inBase && !inOverlay) {
+          !sizeDelta = sizeDelta + 1
+        } else if (!inBase && inOverlay) {
+          !sizeDelta = sizeDelta - 1
+        }
       };
+      nextSize = max(0, this.totalSize + sizeDelta);
       next = this with {
         data => nextData,
         overlayPropagatedTicks => nextProp,
@@ -4796,22 +5105,22 @@ base class EagerDir protected {
         totalSize => nextSize,
       };
       context.setDir(next);
+      dirId = this.dirName.id;
+      if (nextSize != this.totalSize) {
+        if (context.hasDirReaders(dirId.size())) {
+          context.updateDirtyReaders(Path::sizeTag(this.dirName))
+        };
+        if (
+          (this.totalSize == 0) != (nextSize == 0) &&
+          context.hasDirReaders(dirId.size())
+        ) {
+          context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
+        }
+      };
       if (!equalFileArrays(oldValues, baseValues)) {
         context.addDirty(next.typed(), key);
         if (!next.feeds.isEmpty()) {
           context.markFeedsDirty(next.feeds, key)
-        };
-        dirId = this.dirName.id;
-        if (nextSize != this.totalSize) {
-          if (context.hasDirReaders(dirId.size())) {
-            context.updateDirtyReaders(Path::sizeTag(this.dirName))
-          };
-          if (
-            (this.totalSize == 0) != (nextSize == 0) &&
-            context.hasDirReaders(dirId.size())
-          ) {
-            context.updateDirtyReaders(Path::isEmptyTag(this.dirName))
-          }
         };
         if (context.hasDirReaders(dirId.files())) {
           context.updateDirtyReaders(Path::filesTag(this.dirName))
@@ -4855,6 +5164,43 @@ base class EagerDir protected {
       throw InputDirCannotBeWrittenDuringUpdate(this.dirName)
     }
   }
+
+  // Removes every local override/tombstone on this overlay input directory
+  // whose effective `(source, files)` rows now match `overlayBase` again,
+  // restoring zero-copy base inheritance so future `advanceBase` updates to
+  // those keys are no longer masked. Returns the number of keys re-absorbed.
+  fun reabsorbMatchingOverlayOverrides(context: mutable Context): Int {
+    this.checkWritable(context);
+    invariant(
+      this.input,
+      `reabsorbMatchingOverlayOverrides requires an input directory (got ${
+        this.dirName
+      })`,
+    );
+    this.overlayBase match {
+    | None() -> 0
+    | Some(baseDir) ->
+      matching = mutable Vector<Key>[];
+      for ((key, _) in this.data.items()) {
+        itCur = this.unsafeGetDataIterWithoutTombs(key);
+        itBase = baseDir.unsafeGetDataIterWithoutTombs(key);
+        matchesBase = loop {
+          (itCur.next(), itBase.next()) match {
+          | (None(), None()) -> break true
+          | (Some((_, s1, a1)), Some((_, s2, a2))) ->
+            if (s1 != s2 || !equalFileArrays(a1, a2)) break false
+          | _ -> break false
+          }
+        };
+        if (matchesBase) matching.push(key)
+      };
+      for (key in matching) {
+        cur = context.unsafeGetEagerDir(this.dirName);
+        cur.clearOverlayOverride(context, key)
+      };
+      matching.size()
+    }
+  }
 }
 
 class TEagerDir extends EagerDir, TDir {
@@ -4891,6 +5237,7 @@ class TEagerDir extends EagerDir, TDir {
     creator: ?ArrowKey,
     data: DataMap<Key> = DataMap::empty(),
     optOnDelete: ?Postponable = None(),
+    tombLimit: ?Tick = None(),
   }: this {
     static{
       timeStack,
@@ -4902,6 +5249,7 @@ class TEagerDir extends EagerDir, TDir {
       creator,
       data,
       optOnDelete,
+      tombLimit,
     }
   }
 
@@ -4945,7 +5293,7 @@ class TEagerDir extends EagerDir, TDir {
   ): void {
     // One-shot contexts skip dependency tracking and reclaim intermediates
     // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
-    if (context.isOneShot()) !storage = DSPersisted();
+    if (context.isOneShot() || context.isOverlay()) !storage = DSPersisted();
     invariant(
       reducerOpt.isNone() || storage == DSPersisted(),
       "Transient EagerDir storage is not supported with reducers",
@@ -5147,10 +5495,17 @@ class TEagerDir extends EagerDir, TDir {
     };
     context.updateDirtyReaders(Path::dirTag(childName));
     context.setDir(dir);
+    anyParentPending = false;
     for (parentName => parentData in parents) {
+      if (context.hasPendingAsyncCalls(parentName)) {
+        !anyParentPending = true
+      };
       for (p in parentData) {
         static::addChildToParent(context, parentName, childName, p.ranges);
       }
+    };
+    if (anyParentPending) {
+      context.markPendingDir(childName)
     };
   }
 
@@ -5335,6 +5690,10 @@ class TEagerDir extends EagerDir, TDir {
         parent.keys().iterator().filter(key ->
           startOpt.map(s -> key >= s).default(true)
         )
+      } else if (parent.hasOverlayBase()) {
+        parent.unsafeGetFileIter(rOpt.map(range -> range.start)).map(row ->
+          row.i0
+        )
       } else {
         parent
           .unsafeGetFileIterNoReducer(rOpt.map(range -> range.start))
@@ -5367,7 +5726,7 @@ class TEagerDir extends EagerDir, TDir {
         | exn ->
           context.!newDirs = newDirsCopy;
           context.!reads = readsCopy;
-          context.leave(arrow);
+          context.leaveUnwind(arrow);
           throw exn
         };
 
@@ -5467,7 +5826,7 @@ class TEagerDir extends EagerDir, TDir {
       context.updateDirtyReaders(Path::dirTag(name));
       context.setDir(dir)
     };
-    if (parentPending) {
+    if (parentPending || context.hasPendingAsyncCalls(primaryName)) {
       context.markPendingDir(primaryName);
       for (co in coDirNames) {
         context.markPendingDir(co)

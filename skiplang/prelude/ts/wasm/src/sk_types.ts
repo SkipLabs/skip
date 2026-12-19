@@ -923,9 +923,19 @@ export class Utils {
   };
 
   runWithGc = <T>(fn: () => T) => {
-    this.stddebug = [];
+    const isOutermost = this.wasmCallDepth === 0;
+    if (isOutermost) {
+      this.stddebug = [];
+    }
     const obsPos = this.exports.SKIP_new_Obstack();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    let obsDestroyed = false;
+    const destroyObstackOnce = () => {
+      if (!obsDestroyed) {
+        obsDestroyed = true;
+        this.exports.SKIP_destroy_Obstack(obsPos);
+      }
+    };
     this.wasmCallDepth++;
     try {
       // clone must be done before SKIP_destroy_Obstack
@@ -933,14 +943,14 @@ export class Utils {
       if (this.wasmCallDepth === 1) {
         this.clearGcPins(false);
       }
-      this.exports.SKIP_destroy_Obstack(obsPos);
+      destroyObstackOnce();
       return res;
     } catch (ex) {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
       // Unwrap before destroying the obstack while skExc is still live, and
-      // always clear pins + destroy obsPos even if unwrapping throws.
+      // always clear pins + destroy obsPos once even if unwrapping throws.
       try {
         const unwrapped = this.unwrapWasmException(ex);
         throw unwrapped;
@@ -948,12 +958,14 @@ export class Utils {
         if (this.wasmCallDepth === 1) {
           this.clearGcPins(true);
         }
-        this.exports.SKIP_destroy_Obstack(obsPos);
+        destroyObstackOnce();
       }
     } finally {
       this.wasmCallDepth--;
-      if (this.stddebug.length > 0) {
-        console.log(this.stddebug.join(""));
+      if (this.wasmCallDepth === 0 && this.stddebug.length > 0) {
+        const out = this.stddebug.join("");
+        this.stddebug = [];
+        console.log(out);
       }
     }
   };
@@ -1056,24 +1068,40 @@ export function loadWasm(
 
 async function compileWasmFromResponse(
   res: Response,
+  environment: Environment,
+  url?: URL | string,
 ): Promise<WebAssembly.Module> {
   if (typeof WebAssembly.compileStreaming === "function") {
     const contentType = (res.headers.get("content-type") ?? "")
+      .split(";", 1)[0]!
       .trim()
       .toLowerCase();
     if (contentType === "application/wasm") {
-      const fallbackRes = res.clone();
       try {
-        const mod = await WebAssembly.compileStreaming(res);
-        void fallbackRes.body?.cancel().catch(() => {});
-        return mod;
+        return await WebAssembly.compileStreaming(res);
       } catch (err) {
         if (err instanceof WebAssembly.CompileError) {
-          void fallbackRes.body?.cancel().catch(() => {});
           throw err;
         }
-        const bytes = await fallbackRes.arrayBuffer();
-        return await WebAssembly.compile(bytes);
+        if (!res.bodyUsed && !res.body?.locked) {
+          const bytes = await res.arrayBuffer();
+          return await WebAssembly.compile(bytes);
+        }
+        if (res.body && !res.body.locked) {
+          void res.body.cancel().catch(() => {});
+        }
+        if (url !== undefined) {
+          const fetched = await environment.fetch(url);
+          const bytes =
+            fetched instanceof ArrayBuffer
+              ? fetched
+              : fetched.byteOffset === 0 &&
+                  fetched.byteLength === fetched.buffer.byteLength
+                ? toArrayBuffer(fetched)
+                : fetched.slice().buffer;
+          return await WebAssembly.compile(bytes);
+        }
+        throw err;
       }
     }
   }
@@ -1088,16 +1116,23 @@ export async function loadWasmStreaming(
   main?: string,
   url?: URL | string,
 ) {
-  const wasm = {};
-  const links = managers.map((manager) => manager.prepare(wasm));
   const res = await responsePromise;
   if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
     const label = res.url || (url !== undefined ? String(url) : "<unknown>");
     throw new Error(
       `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${label}`,
     );
   }
-  const mod = await compileWasmFromResponse(res);
+  const wasm = {};
+  let links: (Links | null)[];
+  try {
+    links = managers.map((manager) => manager.prepare(wasm));
+  } catch (err) {
+    void res.body?.cancel().catch(() => {});
+    throw err;
+  }
+  const mod = await compileWasmFromResponse(res, environment, url);
   const instance = await WebAssembly.instantiate(mod, { env: wasm });
   return finishWasmInit(instance, links, environment, main);
 }
@@ -1120,13 +1155,25 @@ async function startStreaming(
   main?: string,
   url?: URL | string,
 ) {
-  const [ms, res] = await Promise.all([
-    Promise.all(modules.map((fn) => fn(environment))),
+  const modulesPromise = Promise.all(
+    modules.map((fn) => Promise.resolve().then(() => fn(environment))),
+  );
+  const [msOutcome, resOutcome] = await Promise.allSettled([
+    modulesPromise,
     responsePromise,
   ]);
+  if (msOutcome.status === "rejected") {
+    if (resOutcome.status === "fulfilled") {
+      void resOutcome.value.body?.cancel().catch(() => {});
+    }
+    throw msOutcome.reason;
+  }
+  if (resOutcome.status === "rejected") {
+    throw resOutcome.reason;
+  }
   return await loadWasmStreaming(
-    Promise.resolve(res),
-    ms,
+    Promise.resolve(resOutcome.value),
+    msOutcome.value,
     environment,
     main,
     url,
@@ -1191,11 +1238,13 @@ export async function run(
   createEnvironment: EnvCreator,
   main?: string,
 ) {
-  const env = loadEnv(createEnvironment, extensions);
+  const env = createEnvironment();
+  const origFetch = env.fetch;
+  const origFetchResponse = env.fetchResponse;
+  extensions.forEach((fn) => fn(env));
   const url = typeof wasmUrl === "function" ? await wasmUrl() : wasmUrl;
   const fetchOverridden =
-    Object.prototype.hasOwnProperty.call(env, "fetch") &&
-    !Object.prototype.hasOwnProperty.call(env, "fetchResponse");
+    env.fetch !== origFetch && env.fetchResponse === origFetchResponse;
   if (env.fetchResponse && !fetchOverridden) {
     return await startStreaming(
       modules,

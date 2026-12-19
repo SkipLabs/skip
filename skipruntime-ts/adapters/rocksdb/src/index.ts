@@ -17,6 +17,25 @@ const TX_PREFIX = "tx:";
 const TX_PREFIX_END = "tx;";
 const COMMITTED_VALUE = "COMMITTED";
 const ABORTED_VALUE = "ABORTED";
+const DEFAULT_FINALIZED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_PRUNE_BATCH_SIZE = 100;
+const AUTO_PRUNE_INTERVAL = 64;
+
+function padTimestamp(ts: number): string {
+  const clamped = Math.max(0, Math.floor(ts));
+  return String(clamped).padStart(16, "0");
+}
+
+function parseFinalizedState(raw: unknown): "COMMITTED" | "ABORTED" | null {
+  if (typeof raw !== "string") return null;
+  if (raw === COMMITTED_VALUE || raw.startsWith(`${COMMITTED_VALUE}:`)) {
+    return COMMITTED_VALUE;
+  }
+  if (raw === ABORTED_VALUE || raw.startsWith(`${ABORTED_VALUE}:`)) {
+    return ABORTED_VALUE;
+  }
+  return null;
+}
 
 function collectionPrefix(collection: string): string {
   return `col:${encodeURIComponent(collection)}:`;
@@ -36,6 +55,18 @@ function preparedPrefixEnd(collection: string): string {
 
 function finalizedPrefix(collection: string): string {
   return `done:${encodeURIComponent(collection)}:`;
+}
+
+function finalizedTsPrefix(collection: string): string {
+  return `done_ts:${encodeURIComponent(collection)}:`;
+}
+
+function finalizedTsPrefixEnd(collection: string): string {
+  return `done_ts:${encodeURIComponent(collection)};`;
+}
+
+function finalizedTsKey(collection: string, ts: number, txId: string): string {
+  return `${finalizedTsPrefix(collection)}${padTimestamp(ts)}:${txId}`;
 }
 
 function entryKey(collection: string, key: Json): string {
@@ -113,10 +144,16 @@ export class RocksDBPivotStore implements PivotStore {
    * @param txId - Transaction identifier to check.
    * @returns `true` if `txId` is recorded as committed, `false` otherwise.
    */
-  isCommitted(txId: string): Promise<boolean> {
+  async isCommitted(txId: string): Promise<boolean> {
     this.#ensureOpen();
     const val: unknown = this.#db.getSync(`${TX_PREFIX}${txId}`);
-    return Promise.resolve(val === COMMITTED_VALUE);
+    if (val !== COMMITTED_VALUE) {
+      return false;
+    }
+    if (this.#sync) {
+      await this.#db.syncWal();
+    }
+    return true;
   }
 
   /**
@@ -205,6 +242,18 @@ export interface RocksDBStoreOptions {
   sync?: boolean;
   /** Additional options forwarded to `RocksDatabase.open` when a path is provided. */
   rocksdbOptions?: RocksDatabaseOptions;
+  /**
+   * Retention window in milliseconds for `done:` finalization markers.
+   * Defaults to 7 days. Set to `0` to disable TTL-based pruning.
+   */
+  finalizedTtlMs?: number;
+  /**
+   * Optional maximum number of retained `done:` finalization markers for this
+   * collection. Oldest markers beyond this cap are pruned during sweeps.
+   */
+  maxFinalizedMarkers?: number;
+  /** Optional clock returning epoch milliseconds (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 /**
@@ -320,7 +369,11 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
   readonly #ownsDb: boolean;
   readonly #collection: string;
   readonly #sync: boolean;
+  readonly #finalizedTtlMs: number;
+  readonly #maxFinalizedMarkers: number;
+  readonly #now: () => number;
   readonly #opMutex = new AsyncMutex();
+  #opsSincePrune = 0;
   #closed = false;
 
   constructor(
@@ -336,6 +389,9 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
     }
     this.#collection = options.collection ?? "default";
     this.#sync = options.sync ?? true;
+    this.#finalizedTtlMs = options.finalizedTtlMs ?? DEFAULT_FINALIZED_TTL_MS;
+    this.#maxFinalizedMarkers = options.maxFinalizedMarkers ?? 0;
+    this.#now = options.now ?? (() => Date.now());
   }
 
   /**
@@ -376,7 +432,9 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
       this.#db.transactionSync((txn) => {
         const finalized: unknown = txn.getSync(doneKey);
         if (finalized !== undefined && finalized !== null) {
-          const state = typeof finalized === "string" ? finalized : "finalized";
+          const state =
+            parseFinalizedState(finalized) ??
+            (typeof finalized === "string" ? finalized : "finalized");
           throw new SkipPersistenceError(
             `Cannot prepare transaction '${txId}': already finalized (${state}).`,
           );
@@ -408,15 +466,17 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
    * @returns A promise that resolves once the commit is durable.
    */
   async commit(txId: string): Promise<void> {
-    return this.#opMutex.runExclusive(async () => {
+    const markerState = { wrote: false };
+    await this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
       const prepKey = `${preparedPrefix(this.#collection)}${txId}`;
       const doneKey = `${finalizedPrefix(this.#collection)}${txId}`;
+      const now = this.#now();
       this.#db.transactionSync((txn) => {
         const raw: unknown = txn.getSync(prepKey);
         if (typeof raw !== "string") {
           const finalized: unknown = txn.getSync(doneKey);
-          if (finalized === ABORTED_VALUE) {
+          if (parseFinalizedState(finalized) === ABORTED_VALUE) {
             throw new SkipPersistenceError(
               `Cannot commit transaction '${txId}': already aborted.`,
             );
@@ -433,7 +493,9 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
           }
         }
         txn.removeSync(prepKey);
-        txn.putSync(doneKey, COMMITTED_VALUE);
+        txn.putSync(doneKey, `${COMMITTED_VALUE}:${now}`);
+        txn.putSync(finalizedTsKey(this.#collection, now, txId), txId);
+        markerState.wrote = true;
       });
       // Always sync WAL even when prepKey was already consumed so a concurrent
       // or retried commit() never returns before durability is established.
@@ -441,6 +503,9 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
         await this.#db.syncWal();
       }
     });
+    if (markerState.wrote) {
+      await this.#maybeAutoPrune();
+    }
   }
 
   /**
@@ -451,21 +516,132 @@ export class RocksDBTwoPhaseStore<K extends Json = Json, V extends Json = Json>
    * @returns A promise that resolves once the abort is durable.
    */
   async abort(txId: string): Promise<void> {
-    return this.#opMutex.runExclusive(async () => {
+    const markerState = { wrote: false };
+    await this.#opMutex.runExclusive(async () => {
       this.#ensureOpen();
       const prepKey = `${preparedPrefix(this.#collection)}${txId}`;
       const doneKey = `${finalizedPrefix(this.#collection)}${txId}`;
+      const now = this.#now();
       this.#db.transactionSync((txn) => {
-        if (txn.getSync(doneKey) === COMMITTED_VALUE) {
+        const existingDone = parseFinalizedState(txn.getSync(doneKey));
+        if (existingDone !== null) {
           return;
         }
         txn.removeSync(prepKey);
-        txn.putSync(doneKey, ABORTED_VALUE);
+        txn.putSync(doneKey, `${ABORTED_VALUE}:${now}`);
+        txn.putSync(finalizedTsKey(this.#collection, now, txId), txId);
+        markerState.wrote = true;
       });
       if (this.#sync) {
         await this.#db.syncWal();
       }
     });
+    if (markerState.wrote) {
+      await this.#maybeAutoPrune();
+    }
+  }
+
+  /**
+   * Prune expired or excess `done:` finalization markers for this collection.
+   *
+   * @param options - Optional pruning bounds.
+   * @param options.cutoffMs - Optional cutoff timestamp in epoch ms (markers older than this are pruned).
+   * @param options.limit - Maximum markers to delete in this sweep.
+   * @returns The number of finalized markers deleted.
+   */
+  async pruneFinalized(
+    options: { cutoffMs?: number; limit?: number } = {},
+  ): Promise<number> {
+    return this.#opMutex.runExclusive(async () => {
+      this.#ensureOpen();
+      const limit = options.limit ?? DEFAULT_PRUNE_BATCH_SIZE;
+      if (limit <= 0) return 0;
+      const toDelete: [string, string][] = [];
+      const seenTsKeys = new Set<string>();
+      const tsPrefix = finalizedTsPrefix(this.#collection);
+
+      const cutoff =
+        options.cutoffMs ??
+        (this.#finalizedTtlMs > 0 ? this.#now() - this.#finalizedTtlMs : null);
+      if (cutoff !== null) {
+        const endKey = `${tsPrefix}${padTimestamp(cutoff)}:`;
+        const range = this.#db.getRange({
+          start: tsPrefix,
+          end: endKey,
+        }) as Iterable<{ key: unknown; value: unknown }>;
+        for (const item of range) {
+          if (toDelete.length >= limit) break;
+          if (
+            typeof item.key === "string" &&
+            typeof item.value === "string" &&
+            item.key.startsWith(tsPrefix)
+          ) {
+            seenTsKeys.add(item.key);
+            toDelete.push([
+              item.key,
+              `${finalizedPrefix(this.#collection)}${item.value}`,
+            ]);
+          }
+        }
+      }
+
+      if (this.#maxFinalizedMarkers > 0 && toDelete.length < limit) {
+        const remaining: [string, string][] = [];
+        const range = this.#db.getRange({
+          start: tsPrefix,
+          end: finalizedTsPrefixEnd(this.#collection),
+        }) as Iterable<{ key: unknown; value: unknown }>;
+        for (const item of range) {
+          if (
+            typeof item.key === "string" &&
+            typeof item.value === "string" &&
+            item.key.startsWith(tsPrefix) &&
+            !seenTsKeys.has(item.key)
+          ) {
+            remaining.push([
+              item.key,
+              `${finalizedPrefix(this.#collection)}${item.value}`,
+            ]);
+          }
+        }
+        const excess = remaining.length - this.#maxFinalizedMarkers;
+        for (let i = 0; i < excess && toDelete.length < limit; i++) {
+          toDelete.push(remaining[i]!);
+        }
+      }
+
+      if (toDelete.length === 0) return 0;
+      this.#db.transactionSync((txn) => {
+        for (const [tsKey, doneKey] of toDelete) {
+          txn.removeSync(tsKey);
+          txn.removeSync(doneKey);
+        }
+      });
+      if (this.#sync) {
+        await this.#db.syncWal();
+      }
+      return toDelete.length;
+    });
+  }
+
+  async #maybeAutoPrune(): Promise<void> {
+    if (this.#finalizedTtlMs <= 0 && this.#maxFinalizedMarkers <= 0) {
+      return;
+    }
+    this.#opsSincePrune++;
+    const interval =
+      this.#maxFinalizedMarkers > 0
+        ? Math.min(AUTO_PRUNE_INTERVAL, this.#maxFinalizedMarkers)
+        : AUTO_PRUNE_INTERVAL;
+    if (this.#opsSincePrune < interval) {
+      return;
+    }
+    this.#opsSincePrune = 0;
+    try {
+      await this.pruneFinalized();
+    } catch (_: unknown) {
+      // Best-effort pruning must not fail an already-committed transaction.
+    }
   }
 
   /**

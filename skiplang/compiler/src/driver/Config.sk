@@ -62,6 +62,7 @@ class Config{
   target: String,
   mcpu: ?String = None(),
   optLevel: Int,
+  thinLto: Bool = true,
   asan: Bool,
   sampleRate: Int,
   check: Bool,
@@ -176,6 +177,12 @@ class Config{
         print_error("--emit-abi requires a non-empty output path.\n");
         skipExit(2)
       };
+      if (trimmed == "-") {
+        print_error(
+          "--emit-abi does not support stdout ('-'); specify a file path.\n",
+        );
+        skipExit(2)
+      };
       if (
         trimmed.endsWith("/") ||
         trimmed == "." ||
@@ -206,6 +213,11 @@ class Config{
       if (!results.getBool("check")) {
         checkCollision("--output", Some(output))
       };
+      input_files.each(f -> checkCollision("input file", Some(f)));
+      static_libraries.each(f -> checkCollision("input file", Some(f)));
+      checkCollision("--plan", buildPlan);
+      buildModules.each(f -> checkCollision("--module", Some(f)));
+      buildProfiles.each(f -> checkCollision("--profiles", Some(f)));
       checkCollision("--manifest", manifestPath);
       checkCollision("--compile-commands", compileCommandsPath);
       checkCollision("--state-db", results.maybeGetString("state-db"));
@@ -332,7 +344,10 @@ class Config{
     // TODO: Support `--preamble`.
     preambles = Environ.varOpt("SKC_PREAMBLE") match {
     | Some(skcPreamble) if (!skcPreamble.trim().isEmpty()) ->
-      skcPreamble.split(Path.listSeparator).toArray()
+      Preamble.mergePreamblePaths(
+        skcPreamble.split(Path.listSeparator).toArray(),
+        Array[],
+      )
     | _ -> Array[]
     };
     canonize_paths = results.getBool("canonize-paths");
@@ -359,6 +374,7 @@ class Config{
       target,
       mcpu,
       optLevel,
+      thinLto => results.getBool("thinlto"),
       asan,
       sampleRate,
       check,
@@ -405,6 +421,7 @@ class Config{
   // archives also retain their hash so a native-only edit still relinks.
   fun backendConfig(): this {
     this with {
+      emitAbiPath => None(),
       dependencies => this.dependencies.map((_, dep) ->
         (
           dep.i0,
@@ -444,6 +461,7 @@ class Config{
       input_files => Array[],
       output => "",
       no_link => false,
+      thinLto => true,
       stopAfterSpecialization => false,
       verbose => false,
       emitAbiPath => None(),
@@ -494,6 +512,22 @@ value class WorkingDirectory{
   /* Makes a path relative to this working directory. */
   fun makeRelative(path: String): String {
     Path.relativeTo{path, base => this.abs_cwd}
+  }
+
+  /* Like `makeRelative`, but resolves symlink-aliased roots (e.g. macOS
+   * `/tmp` vs `/private/tmp`) when lexical relativization climbs out with `..`. */
+  @allow_tracked_call
+  untracked fun makeRelativeResolved(path: String): String {
+    rel = this.makeRelative(path);
+    if (!rel.startsWith("..")) {
+      return rel
+    };
+    (FileSystem.realpath(this.abs_cwd), FileSystem.realpath(path)) match {
+    | (Some(realCwd), Some(realPath)) ->
+      realRel = Path.relativeTo{path => realPath, base => realCwd};
+      if (!realRel.startsWith("..")) realRel else rel
+    | _ -> rel
+    }
   }
 }
 

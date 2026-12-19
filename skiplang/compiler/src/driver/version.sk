@@ -127,19 +127,28 @@ private fun parseElf64BuildId(
   phentsize = readU16LE(hdr, 54);
   phnum = readU16LE(hdr, 56);
   if (phentsize < 56 || phnum <= 0 || phnum > 1024) return None();
-  phBytes = if (phoff + phnum * phentsize <= hdr.size()) {
-    hdr.slice(phoff, phoff + phnum * phentsize)
+  phSize = phnum * phentsize;
+  if (phoff < 0 || phoff > Int::max - phSize) return None();
+  phBytes = if (phoff + phSize <= hdr.size()) {
+    hdr.slice(phoff, phoff + phSize)
   } else {
-    readFileSlice(path, phoff, phnum * phentsize)
+    readFileSlice(path, phoff, phSize)
   };
-  if (phBytes.size() < phnum * phentsize) return None();
+  if (phBytes.size() < phSize) return None();
   for (i in Range(0, phnum)) {
     base = i * phentsize;
     pType = readU32LE(phBytes, base);
     if (pType != 4) continue; // PT_NOTE
     pOff = readU64LE(phBytes, base + 8);
     pFilesz = readU64LE(phBytes, base + 32);
-    if (pFilesz < 16 || pFilesz > 65536) continue;
+    if (
+      pOff < 0 ||
+      pFilesz < 16 ||
+      pFilesz > 65536 ||
+      pOff > Int::max - pFilesz
+    ) {
+      continue
+    };
     noteBytes = if (pOff + pFilesz <= hdr.size()) {
       hdr.slice(pOff, pOff + pFilesz)
     } else {
@@ -150,6 +159,14 @@ private fun parseElf64BuildId(
       namesz = readU32LE(noteBytes, pos);
       descsz = readU32LE(noteBytes, pos + 4);
       ntype = readU32LE(noteBytes, pos + 8);
+      if (
+        namesz < 0 ||
+        descsz < 0 ||
+        namesz > noteBytes.size() ||
+        descsz > noteBytes.size()
+      ) {
+        break void
+      };
       nameOff = pos + 12;
       descOff = nameOff + align4(namesz);
       nextPos = descOff + align4(descsz);
@@ -191,6 +208,13 @@ private fun parseMachO64Uuid(hdr: readonly Array<UInt8>): ?String {
   None()
 }
 
+private fun isExecutableRegularFile(path: String): Bool {
+  FileSystem.stat(path) match {
+  | Some(st) -> st.kind() == FKRegular() && st.mode.and(0o111) != 0
+  | None() -> false
+  }
+}
+
 private fun resolveSelfExePath(): ?String {
   // On Linux, open `/proc/self/exe` directly without `realpath` so replacing
   // the binary on disk never resolves to the newly installed file.
@@ -200,14 +224,16 @@ private fun resolveSelfExePath(): ?String {
   argv = Environ.args().collect(Array);
   if (argv.isEmpty()) return None();
   exe = argv[0];
+  if (exe.isEmpty()) return None();
   if (exe.contains("/")) {
     return Some(FileSystem.realpath(exe).default(exe))
   };
   pathEnv = Environ.varOpt("PATH").default("");
+  if (pathEnv.isEmpty()) return None();
   for (dir in pathEnv.split(":")) {
-    if (dir.isEmpty()) continue;
-    cand = Path.join(dir, exe);
-    if (FileSystem.exists(cand) && !FileSystem.isDirectory(cand)) {
+    searchDir = if (dir.isEmpty()) "." else dir;
+    cand = Path.join(searchDir, exe);
+    if (isExecutableRegularFile(cand)) {
       return Some(FileSystem.realpath(cand).default(cand))
     }
   };

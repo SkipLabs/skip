@@ -10,6 +10,7 @@ import type {
   Json,
   JsonConverter,
   JsonObject,
+  Managed,
 } from "../skiplang-json/index.js";
 import {
   deepFreeze,
@@ -55,6 +56,7 @@ import {
   SkipError,
   SkipAsyncCallPendingError,
   SkipNonUniqueValueError,
+  SkipPersistenceError,
   SkipResourceInstanceInUseError,
   SkipTransactionConflictError,
   SkipUnknownCollectionError,
@@ -116,13 +118,47 @@ type AsyncWriteState = {
       in the pending list; the replay loop looks them up here. Kept separately from
       `handles` because Skip frees its handle when the aborted transaction is torn down,
       while we still need the object afterwards. */
-  functions: Map<number, AsyncFunction<Json, Json>>;
+  functions: Map<number, AsyncFunction<Json, Json | null>>;
 };
 
 /* Upper bound on sequential replay rounds for one write. Non-progress (re-issuing
    already-resolved calls) is detected immediately; this quota only guards against
    unbounded deterministic or non-deterministic chains. */
 const MAX_ASYNC_REPLAYS = 1000;
+
+type AsyncContextStore<T> = {
+  getStore(): T | undefined;
+  run<R>(store: T, fn: () => R): R;
+};
+
+/* Runtime-agnostic optional AsyncLocalStorage lookup (available in Node 22.3+
+   and Bun without static `node:` imports so browser/Wasm bundles stay clean). */
+function createOptionalAsyncStorage<T>(): AsyncContextStore<T> | null {
+  const proc = (
+    globalThis as {
+      process?: {
+        getBuiltinModule?: (id: string) => unknown;
+      };
+    }
+  ).process;
+  if (typeof proc?.getBuiltinModule !== "function") {
+    return null;
+  }
+  try {
+    const mod = proc.getBuiltinModule("node:async_hooks") as
+      | { AsyncLocalStorage?: new <S>() => AsyncContextStore<S> }
+      | undefined;
+    if (typeof mod?.AsyncLocalStorage === "function") {
+      return new mod.AsyncLocalStorage<T>();
+    }
+  } catch {
+    // Fall back to synchronous re-entrancy tracking when node:async_hooks is unavailable.
+  }
+  return null;
+}
+
+const activeComputeServiceStorage =
+  createOptionalAsyncStorage<ReadonlySet<string>>();
 
 function instantiateUserObject<
   Params extends readonly DepSafe[],
@@ -196,7 +232,7 @@ export class ServiceDefinition {
   }
 
   hasInput(name: string): boolean {
-    return name in this.service.inputs;
+    return Object.prototype.hasOwnProperty.call(this.service.inputs, name);
   }
 
   resources(): string[] {
@@ -379,7 +415,7 @@ class LazyCollectionImpl<K extends Json, V extends Json>
     Object.freeze(this);
   }
 
-  getArray(key: K): (V & DepSafe)[] {
+  getArray(key: K): readonly (V & DepSafe)[] & Managed {
     return this.#refs
       .json()
       .importJSON(
@@ -387,7 +423,7 @@ class LazyCollectionImpl<K extends Json, V extends Json>
           this.lazyCollection,
           this.#refs.json().exportJSON(key),
         ),
-      ) as (V & DepSafe)[];
+      ) as readonly (V & DepSafe)[] & Managed;
   }
 
   getUnique(key: K, _default?: { ifNone?: V; ifMany?: V }): V & DepSafe {
@@ -430,7 +466,7 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
     Object.freeze(this);
   }
 
-  getArray(key: K): (V & DepSafe)[] {
+  getArray(key: K): readonly (V & DepSafe)[] & Managed {
     return this.#refs
       .json()
       .importJSON(
@@ -438,7 +474,7 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
           this.collection,
           this.#refs.json().exportJSON(key),
         ),
-      ) as (V & DepSafe)[];
+      ) as readonly (V & DepSafe)[] & Managed;
   }
 
   getUnique(key: K, _default?: { ifNone?: V; ifMany?: V }): V & DepSafe {
@@ -606,7 +642,26 @@ export class EagerCollectionImpl<K extends Json, V extends Json>
   }
 }
 
-function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
+const MAX_JSON_DEPTH = 256;
+const MAX_JSON_NODES = 1_000_000;
+const MAX_ASYNC_CONCURRENCY = 64;
+
+function cloneJsonValue(
+  value: unknown,
+  seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
+): Json | null {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `JSON value exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `JSON value exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
   if (value === undefined) {
     throw new SkipError("Expected a JSON-serializable value, got undefined.");
   }
@@ -618,8 +673,8 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new SkipError(
-        `Expected a finite JSON number, got ${String(value)}.`,
+      throw new RangeError(
+        `Cannot export non-finite number '${String(value)}' to JSON.`,
       );
     }
     return value;
@@ -643,7 +698,10 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
           );
         }
         const elem: unknown = value[i];
-        arr[i] = elem === undefined ? null : cloneJsonValue(elem, seen);
+        arr[i] =
+          elem === undefined
+            ? null
+            : cloneJsonValue(elem, seen, depth + 1, budget);
       }
       return arr as Json;
     }
@@ -656,13 +714,118 @@ function cloneJsonValue(value: unknown, seen = new Set<object>()): Json | null {
     const out: { [k: string]: Json | null } = {};
     for (const [k, v] of Object.entries(value)) {
       Object.defineProperty(out, k, {
-        value: v === undefined ? null : cloneJsonValue(v, seen),
+        value:
+          v === undefined ? null : cloneJsonValue(v, seen, depth + 1, budget),
         enumerable: true,
         writable: true,
         configurable: true,
       });
     }
     return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function validateAsyncFunctionParam(
+  value: unknown,
+  seen = new Set<object>(),
+  depth = 0,
+  budget = { nodes: 0 },
+): void {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new SkipError(
+      `AsyncFunction parameter exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  if (++budget.nodes > MAX_JSON_NODES) {
+    throw new SkipError(
+      `AsyncFunction parameter exceeds maximum node budget of ${MAX_JSON_NODES}.`,
+    );
+  }
+  if (
+    value instanceof EagerCollectionImpl ||
+    value instanceof LazyCollectionImpl
+  ) {
+    throw new SkipError(
+      "AsyncFunction parameters cannot contain reactive collections.",
+    );
+  }
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(
+        `Cannot export non-finite number '${String(value)}' as AsyncFunction parameter.`,
+      );
+    }
+    return;
+  }
+  if (typeof value !== "object") {
+    throw new SkipError(
+      `AsyncFunction parameters must be JSON-serializable, got ${typeof value}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new SkipError("AsyncFunction parameters cannot contain cycles.");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new SkipError(
+          "AsyncFunction parameters cannot contain symbol-keyed properties.",
+        );
+      }
+      for (const name of Object.getOwnPropertyNames(value)) {
+        if (name === "length") continue;
+        const desc = Object.getOwnPropertyDescriptor(value, name);
+        if (desc && !desc.enumerable) {
+          throw new SkipError(
+            `AsyncFunction parameters cannot contain non-enumerable property '${name}'.`,
+          );
+        }
+      }
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) {
+          throw new SkipError(
+            `AsyncFunction parameter array has empty slot at index ${i}.`,
+          );
+        }
+        validateAsyncFunctionParam(value[i], seen, depth + 1, budget);
+      }
+      return;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new SkipError(
+        "AsyncFunction parameters must be plain JSON values.",
+      );
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new SkipError(
+        "AsyncFunction parameters cannot contain symbol-keyed properties.",
+      );
+    }
+    for (const name of Object.getOwnPropertyNames(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, name);
+      if (desc && !desc.enumerable) {
+        throw new SkipError(
+          `AsyncFunction parameters cannot contain non-enumerable property '${name}'.`,
+        );
+      }
+      validateAsyncFunctionParam(
+        (value as Record<string, unknown>)[name],
+        seen,
+        depth + 1,
+        budget,
+      );
+    }
   } finally {
     seen.delete(value);
   }
@@ -827,14 +990,22 @@ class ContextImpl implements Context {
 
   /* Ask Skip for the result of an async call. A "pending" outcome means the call has not
       resolved: we throw, which unwinds the user's mapper and lets the write collect it. */
-  asyncCall<K extends Json, V extends Json, Params extends DepSafe[]>(
+  asyncCall<
+    K extends Json,
+    V extends Json | null,
+    Params extends readonly DepSafe[],
+  >(
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params
   ): V {
-    // Validate write state and export key before registering the handle so
-    // any failure here cannot leak a JS handle.
+    // Validate write state and parameters before instantiating or registering
+    // the handle so hostile deep/DAG/cyclic parameters cannot overwhelm
+    // checkOrCloneParam or leak a JS handle.
     this.#refs.assertInAsyncWrite();
+    for (const param of params) {
+      validateAsyncFunctionParam(param);
+    }
     const fnObj = instantiateUserObject("AsyncFunction", fn, params);
     const skjson = this.#refs.json();
     const skKey = skjson.exportJSON(key);
@@ -842,9 +1013,10 @@ class ContextImpl implements Context {
     let result: Pointer<Internal.CJSON>;
     try {
       result = this.#refs.binding.SkipRuntime_Context__asyncCall(handle, skKey);
-    } catch (ex: unknown) {
+    } finally {
+      // getInfo runs synchronously inside SkipRuntime_Context__asyncCall; release
+      // the temporary handle immediately rather than relying on Skip finalizers.
       this.#refs.handles.deleteHandle(handle);
-      throw ex;
     }
     const outcome = skjson.importJSON(result) as
       | { status: "pending" }
@@ -1090,12 +1262,14 @@ export class ServiceInstanceImpl implements ServiceInstance {
     params: Json,
   ): Promise<void> {
     this.#refs.setFork(this.forkName);
-    return this.#refs.runAsync(() =>
-      this.#refs.binding.SkipRuntime_Runtime__createResource(
-        identifier,
-        resource,
-        this.#refs.json().exportJSON(params),
-      ),
+    return this.#refs.runAsync(
+      () =>
+        this.#refs.binding.SkipRuntime_Runtime__createResource(
+          identifier,
+          resource,
+          this.#refs.json().exportJSON(params),
+        ),
+      this.#serviceId,
     );
   }
 
@@ -1216,6 +1390,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     collection: string,
     entries: Entry<K, V>[],
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "update");
     if (!this.#definition.hasInput(collection)) {
       throw new SkipUnknownCollectionError(`Unknown input '${collection}'`);
     }
@@ -1251,14 +1426,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
               >[];
               return { [collection]: committedEntries };
             },
-            merge: () => {
+            merge: async () => {
               this.#refs.assertServiceOpen(this.#serviceId);
-              if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-                throw new SkipError(
-                  "ConcurrentFork: service was reloaded while write was pending.",
-                );
-              }
-              fork!.merge([], true, asyncState);
+              await fork!.mergeAsync([], true, asyncState!, startReloadGen);
               this.#recordCommittedKeys({ [collection]: committedEntries });
             },
             abort: () => {
@@ -1273,6 +1443,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
     }
     return this.#txCommitMutex.runShared(async () => {
+      if (this.#persistence?.hasPendingCommits()) {
+        throw new SkipPersistenceError(
+          "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+        );
+      }
       this.#refs.assertServiceOpen(this.#serviceId);
       const startReloadGen = this.#refs.getReloadGen(this.#serviceId);
       const asyncState = this.#refs.createAsyncWriteState();
@@ -1348,6 +1523,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
   async updateAll(collections: {
     [name: string]: Entry<Json, Json>[];
   }): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "updateAll");
     const inputNames = Object.keys(collections);
     for (const input of inputNames) {
       if (!this.#definition.hasInput(input)) {
@@ -1383,14 +1559,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
             committedCollections = normalized ?? snapshot;
             return committedCollections;
           },
-          merge: () => {
+          merge: async () => {
             this.#refs.assertServiceOpen(this.#serviceId);
-            if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-              throw new SkipError(
-                "ConcurrentFork: service was reloaded while write was pending.",
-              );
-            }
-            fork!.merge([], true, asyncState);
+            await fork!.mergeAsync([], true, asyncState!, startReloadGen);
             this.#recordCommittedKeys(committedCollections);
           },
           abort: () => {
@@ -1404,6 +1575,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
     }
     return this.#txCommitMutex.runShared(async () => {
+      if (this.#persistence?.hasPendingCommits()) {
+        throw new SkipPersistenceError(
+          "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+        );
+      }
       this.#refs.assertServiceOpen(this.#serviceId);
       const startReloadGen = this.#refs.getReloadGen(this.#serviceId);
       const asyncState = this.#refs.createAsyncWriteState();
@@ -1479,11 +1655,13 @@ export class ServiceInstanceImpl implements ServiceInstance {
   }
 
   drainPendingCommits(): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "drainPendingCommits");
     if (!this.#persistence) return Promise.resolve();
     return this.#persistence.drainPendingCommits();
   }
 
   startTransaction(options?: TransactionOptions): Transaction {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "startTransaction");
     if (this.#closed) {
       throw new SkipError("Cannot start a transaction on a closed service.");
     }
@@ -1540,6 +1718,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
         }
         const normalized = await f.updateAll_(collections, undefined, true);
         return normalized ?? collections;
+      },
+      cancelPendingAsync: (reason: Error) => {
+        if (f.forkName !== null) {
+          this.#refs.cancelPendingAsyncWrites(f.forkName, reason);
+        }
       },
       abortFork: () => f.abortFork(),
     });
@@ -1640,6 +1823,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     reads: readonly TransactionReadRecord[],
     writes: Record<string, Entry<Json, Json>[]>,
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "commit");
     return this.#txCommitMutex.runExclusive(async () => {
       // 1. Check write-write conflicts against keys committed after startSeq.
       for (const [col, entries] of Object.entries(writes)) {
@@ -1715,14 +1899,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
             committedWrites = normalized ?? writes;
             return committedWrites;
           },
-          merge: () => {
+          merge: async () => {
             this.#refs.assertServiceOpen(this.#serviceId);
-            if (this.#refs.getReloadGen(this.#serviceId) !== startReloadGen) {
-              throw new SkipError(
-                "ConcurrentFork: service was reloaded while write was pending.",
-              );
-            }
-            commitFork!.merge([], true, asyncState);
+            await commitFork!.mergeAsync([], true, asyncState!, startReloadGen);
             this.#recordCommittedKeys(committedWrites);
           },
           abort: () => {
@@ -1734,6 +1913,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
           },
         });
       } else {
+        if (this.#persistence?.hasPendingCommits()) {
+          throw new SkipPersistenceError(
+            "Writes blocked while pending 2PC commits are awaiting reconciliation.",
+          );
+        }
         this.#refs.assertServiceOpen(this.#serviceId);
         const startReloadGen = this.#refs.getReloadGen(this.#serviceId);
         const asyncState = this.#refs.createAsyncWriteState();
@@ -1763,6 +1947,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
   }
 
   async close(): Promise<unknown> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "close");
     const wasClosed = this.#closed;
     const wasServiceOpen =
       this.forkName === null && !this.#refs.isServiceClosed(this.#serviceId);
@@ -1783,7 +1968,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
       await Promise.allSettled(active.map((tx) => tx.abort()));
       this.#activeTransactions.clear();
       this.#keyVersions.clear();
-      if (this.#persistence) {
+      if (this.#persistence?.hasPersistedStores()) {
         try {
           await this.#persistence.drainPendingCommits();
         } catch (_: unknown) {
@@ -1800,6 +1985,9 @@ export class ServiceInstanceImpl implements ServiceInstance {
       });
       if (result >= 0) {
         irreversible = true;
+        if (this.#persistence && !this.#persistence.hasPersistedStores()) {
+          await this.#persistence.close();
+        }
         this.#refs.deleteGCConfigProvider(this.forkName);
         closePromise = this.#refs.handles.deleteHandle(
           result as Handle<Promise<unknown>>,
@@ -1817,6 +2005,10 @@ export class ServiceInstanceImpl implements ServiceInstance {
         this.#refs.setGCConfigProvider(this.forkName, savedGCProvider);
       }
       throw ex;
+    } finally {
+      if (irreversible && this.forkName === null) {
+        this.#refs.cleanupClosedService(this.#serviceId);
+      }
     }
     return await closePromise;
   }
@@ -1828,20 +2020,27 @@ export class ServiceInstanceImpl implements ServiceInstance {
     service: SkipService<InputDefs, ResourceInputs>,
     changes: ChangeManager,
   ): Promise<void> {
+    this.#refs.assertNotInAsyncCompute(this.#serviceId, "reload");
     if (this.forkName) {
       throw new SkipError("Reload cannot be called in transaction.");
     }
     const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     return this.#refs.runReloadExclusive(this.#serviceId, async () => {
+      if (this.#persistence?.hasPendingCommits()) {
+        throw new SkipPersistenceError(
+          "Reload blocked while pending 2PC commits are awaiting reconciliation.",
+        );
+      }
       this.#refs.assertServiceOpen(this.#serviceId);
       const definition = this.#definition.derive(eraseService(service));
+      this.#refs.registerServiceDefinitionId(definition, this.#serviceId);
       const asyncState = this.#refs.createAsyncWriteState();
       this.#refs.setFork(this.forkName);
       const uuid = crypto.randomUUID();
       const fork = this.fork(uuid);
       this.#refs.setGCConfigProvider(uuid, provider);
       const registeredHandles: Handle<ServiceDefinition>[] = [];
-      let merged = false;
+      const state = { merged: false };
       try {
         const streamsToClose = await fork._reload(
           definition,
@@ -1850,8 +2049,17 @@ export class ServiceInstanceImpl implements ServiceInstance {
           registeredHandles,
         );
         this.#refs.assertServiceOpen(this.#serviceId);
-        await fork.mergeAsync(streamsToClose, false, asyncState);
-        merged = true;
+        await this.#txCommitMutex.runShared(async () => {
+          if (this.#persistence?.hasPendingCommits()) {
+            throw new SkipPersistenceError(
+              "Reload blocked while pending 2PC commits are awaiting reconciliation.",
+            );
+          }
+          await fork.mergeAsync(streamsToClose, false, asyncState);
+          state.merged = true;
+          this.#definition = definition;
+          this.#refs.bumpReloadGen(this.#serviceId);
+        });
         // Release handles from superseded attempts; the last handle belongs to
         // the committed service and is owned by SkipRuntime_deleteService.
         while (registeredHandles.length > 1) {
@@ -1859,10 +2067,8 @@ export class ServiceInstanceImpl implements ServiceInstance {
         }
         this.#refs.setGCConfigProvider(this.forkName, provider);
         this.closeResourceStreams(streamsToClose);
-        this.#definition = definition;
-        this.#refs.bumpReloadGen(this.#serviceId);
       } catch (ex: unknown) {
-        if (!merged) {
+        if (!state.merged) {
           try {
             fork.abortFork();
           } catch (_: unknown) {
@@ -1925,17 +2131,6 @@ export class ServiceInstanceImpl implements ServiceInstance {
       undefined,
       this.#serviceId,
     );
-  }
-
-  private merge(
-    ignore: string[],
-    allowSync = true,
-    asyncState: AsyncWriteState | null = null,
-  ): void {
-    if (!this.forkName) throw new Error("Unable to merge fork on main.");
-    this.#refs.setFork(this.forkName);
-    this.#refs.merge(ignore, allowSync, asyncState);
-    this.#refs.deleteGCConfigProvider(this.forkName);
   }
 
   private async mergeAsync(
@@ -2073,8 +2268,9 @@ export class ToBinding {
   readonly #stack: Stack;
   #skjson?: JsonConverter;
   #forkName: Nullable<string>;
-  #initializing: boolean;
+  readonly #initializingHandles: Set<Handle<ServiceDefinition>>;
   readonly #openServices: Set<string>;
+  readonly #serviceDefinitionIds: WeakMap<ServiceDefinition, string>;
   #activeServiceId: Nullable<string>;
   readonly handles: Handles;
   changes: Nullable<Handle<ChangeManager>>;
@@ -2092,12 +2288,20 @@ export class ToBinding {
     this.handles = new Handles();
     this.#forkName = null;
     this.changes = null;
-    this.#initializing = false;
+    this.#initializingHandles = new Set();
     this.#gcConfigProviders = new Map();
     this.#reloadLocks = new Map();
     this.#reloadGens = new Map();
     this.#openServices = new Set();
+    this.#serviceDefinitionIds = new WeakMap();
     this.#activeServiceId = null;
+  }
+
+  registerServiceDefinitionId(
+    definition: ServiceDefinition,
+    serviceId: string,
+  ): void {
+    this.#serviceDefinitionIds.set(definition, serviceId);
   }
 
   getReloadGen(serviceId: Nullable<string>): number {
@@ -2133,11 +2337,14 @@ export class ToBinding {
 
   markServiceClosed(serviceId: string): void {
     this.#openServices.delete(serviceId);
-    this.#reloadLocks.delete(serviceId);
-    this.#reloadGens.delete(serviceId);
     if (this.#activeServiceId === serviceId) {
       this.#activeServiceId = null;
     }
+  }
+
+  cleanupClosedService(serviceId: string): void {
+    this.#reloadLocks.delete(serviceId);
+    this.#reloadGens.delete(serviceId);
   }
 
   isServiceClosed(serviceId: Nullable<string>): boolean {
@@ -2226,13 +2433,23 @@ export class ToBinding {
       throw new TypeError("gcConfig() must return a plain object");
     }
     const record = config as Record<string, unknown>;
-    for (const key of ["ttlMillis", "maxGarbageSize"]) {
-      const value = record[key];
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new RangeError(`GCConfig: '${key}' must be a finite number`);
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (value === undefined) continue;
+      if (
+        (key === "ttlMillis" || key === "maxGarbageSize") &&
+        typeof value === "number" &&
+        (!Number.isFinite(value) ||
+          value < -9223372036854775808 ||
+          value >= 9223372036854775808)
+      ) {
+        throw new RangeError(
+          `GCConfig: '${key}' must be a finite number in Int64 range`,
+        );
       }
+      sanitized[key] = value;
     }
-    return skjson.exportJSON(config as JsonObject);
+    return skjson.exportJSON(sanitized as JsonObject);
   }
 
   setFork(name: Nullable<string>): void {
@@ -2314,7 +2531,7 @@ export class ToBinding {
   private nextAsyncFunctionCtorId = 1;
 
   SkipRuntime_AsyncFunction__getInfo(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
+    fn: Handle<HandlerInfo<AsyncFunction<Json, Json | null>>>,
   ): Pointer<Internal.CJObject> {
     const object = this.handles.get(fn);
     const ctor = object.object.constructor;
@@ -2324,12 +2541,6 @@ export class ToBinding {
       this.asyncFunctionCtorIds.set(ctor, ctorId);
     }
     return this.getInfo(fn, { ctorId });
-  }
-
-  SkipRuntime_deleteAsyncFunction(
-    fn: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-  ): void {
-    this.handles.deleteHandle(fn);
   }
 
   SkipRuntime_AsyncCache__get(
@@ -2344,6 +2555,58 @@ export class ToBinding {
     if (this.currentAsync === null) {
       throw new SkipError("asyncCall outside of a write.");
     }
+  }
+
+  private readonly activeSyncComputeServices = new Map<string, number>();
+
+  private isInAsyncCompute(serviceId: Nullable<string>): boolean {
+    if (serviceId === null) return false;
+    if ((this.activeSyncComputeServices.get(serviceId) ?? 0) > 0) {
+      return true;
+    }
+    return activeComputeServiceStorage?.getStore()?.has(serviceId) ?? false;
+  }
+
+  assertNotInAsyncCompute(
+    serviceId: Nullable<string>,
+    operation: string,
+  ): void {
+    if (this.isInAsyncCompute(serviceId)) {
+      throw new SkipError(
+        `Cannot call ServiceInstance.${operation}() re-entrantly on the same service from inside AsyncFunction.compute().`,
+      );
+    }
+  }
+
+  private invokeAsyncCompute<T>(
+    serviceId: Nullable<string>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const runSync = (): Promise<T> => {
+      if (serviceId === null) {
+        return fn();
+      }
+      this.activeSyncComputeServices.set(
+        serviceId,
+        (this.activeSyncComputeServices.get(serviceId) ?? 0) + 1,
+      );
+      try {
+        return fn();
+      } finally {
+        const next = (this.activeSyncComputeServices.get(serviceId) ?? 1) - 1;
+        if (next <= 0) {
+          this.activeSyncComputeServices.delete(serviceId);
+        } else {
+          this.activeSyncComputeServices.set(serviceId, next);
+        }
+      }
+    };
+    if (serviceId === null || activeComputeServiceStorage === null) {
+      return runSync();
+    }
+    const nextSet = new Set(activeComputeServiceStorage.getStore());
+    nextSet.add(serviceId);
+    return activeComputeServiceStorage.run(nextSet, runSync);
   }
 
   /* Active cancellation hooks for in-flight runPendingCalls promises, keyed by
@@ -2374,8 +2637,8 @@ export class ToBinding {
   /* Keep an async function reachable by handle id for the replay loop. Skip frees its own
     handle when the aborted transaction is torn down, so we hold a second reference. */
   rememberAsyncFunction(
-    handle: Handle<HandlerInfo<AsyncFunction<Json, Json>>>,
-    fn: AsyncFunction<Json, Json>,
+    handle: Handle<HandlerInfo<AsyncFunction<Json, Json | null>>>,
+    fn: AsyncFunction<Json, Json | null>,
   ): void {
     // Handle is an opaque number; the map only needs its numeric identity.
     // asyncCall only runs inside a write attempt, so there is always a current write.
@@ -2405,7 +2668,7 @@ export class ToBinding {
     const resolved: {
       callId: string;
       input: Json;
-      fn: AsyncFunction<Json, Json>;
+      fn: AsyncFunction<Json, Json | null>;
     }[] = [];
     for (const call of pending) {
       if (seen.has(call.callId) || state.results.has(call.callId)) continue;
@@ -2437,30 +2700,48 @@ export class ToBinding {
         this.activeCancellations.add(cancelEntry);
       }
     });
-    const callPromises = resolved.map(async ({ callId, input, fn }) => {
-      const value: unknown = await fn.compute(input);
-      if (value === undefined) {
-        throw new SkipError(
-          "AsyncFunction.compute() returned undefined; return a JSON value (e.g. null) instead.",
-        );
-      }
-      const cloned = cloneJsonValue(value);
-      return { callId, value: cloned };
-    });
-    // Attach no-op rejection handlers so any sibling rejecting after fail-fast
-    // or cancellation does not trigger an unhandledRejection event.
-    for (const p of callPromises) {
-      p.catch(() => {});
+    const results: { callId: string; value: Json | null }[] = new Array<{
+      callId: string;
+      value: Json | null;
+    }>(resolved.length);
+    const poolState = { nextIdx: 0, stopped: false };
+    const workerCount = Math.min(MAX_ASYNC_CONCURRENCY, resolved.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      const worker = (async () => {
+        while (!poolState.stopped && poolState.nextIdx < resolved.length) {
+          const idx = poolState.nextIdx++;
+          const { callId, input, fn } = resolved[idx]!;
+          try {
+            const value: unknown = await this.invokeAsyncCompute(
+              serviceId,
+              () => fn.compute(input),
+            );
+            if (value === undefined) {
+              throw new SkipError(
+                "AsyncFunction.compute() returned undefined; return a JSON value (e.g. null) instead.",
+              );
+            }
+            const cloned = cloneJsonValue(value);
+            results[idx] = { callId, value: cloned };
+          } catch (err: unknown) {
+            poolState.stopped = true;
+            throw err;
+          }
+        }
+      })();
+      // Attach no-op rejection handler so any sibling worker rejecting after
+      // fail-fast or cancellation does not trigger an unhandledRejection event.
+      worker.catch(() => {});
+      workers.push(worker);
     }
     try {
-      const results = await Promise.race([
-        Promise.all(callPromises),
-        cancelPromise,
-      ]);
+      await Promise.race([Promise.all(workers), cancelPromise]);
       for (const { callId, value } of results) {
         state.results.set(callId, { ok: value });
       }
     } finally {
+      poolState.stopped = true;
       if (cancelToken !== undefined) {
         cancelToken.detachReject();
       } else if (cancelEntry !== undefined) {
@@ -2531,11 +2812,18 @@ export class ToBinding {
       [key: string]: { name: string; type: string };
     };
     for (const [key, info] of Object.entries(keysIds)) {
+      let col: AbstractEagerCollection | AbstractLazyCollection;
       if (info.type === "eager")
-        collections[key] = new EagerCollectionImpl<Json, Json>(info.name, this);
+        col = new EagerCollectionImpl<Json, Json>(info.name, this);
       else if (info.type === "lazy")
-        collections[key] = new LazyCollectionImpl<Json, Json>(info.name, this);
+        col = new LazyCollectionImpl<Json, Json>(info.name, this);
       else throw new Error(`Unknown collection type ${info.type}`);
+      Object.defineProperty(collections, key, {
+        value: col,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     const collection = resource.instantiate(collections, new ContextImpl(this));
     return EagerCollectionImpl.getName(collection);
@@ -2562,23 +2850,35 @@ export class ToBinding {
       [key: string]: string;
     };
     for (const [key, name] of Object.entries(keysIds)) {
-      collections[key] = new EagerCollectionImpl<Json, Json>(name, this);
+      Object.defineProperty(collections, key, {
+        value: new EagerCollectionImpl<Json, Json>(name, this),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     const result = service.createGraph(collections, new ContextImpl(this));
     const collectionsNames: { [name: string]: { type: string; name: string } } =
       {};
     for (const [name, collection] of Object.entries(result)) {
+      let entry: { type: string; name: string };
       if (collection instanceof EagerCollectionImpl)
-        collectionsNames[name] = {
+        entry = {
           type: "eager",
           name: EagerCollectionImpl.getName(collection),
         };
       else if (collection instanceof LazyCollectionImpl) {
-        collectionsNames[name] = {
+        entry = {
           type: "lazy",
           name: LazyCollectionImpl.getName(collection),
         };
       } else throw new Error(`Invalid collection type`);
+      Object.defineProperty(collectionsNames, name, {
+        value: entry,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     return skjson.exportJSON(collectionsNames);
   }
@@ -2634,7 +2934,14 @@ export class ToBinding {
   ): Handle<Promise<void>> {
     const skjson = this.getJsonConverter();
     const service = this.handles.get(skservice);
-    const writer = new CollectionWriter(writerId, this, this.#forkName);
+    const serviceId =
+      this.#serviceDefinitionIds.get(service) ?? this.#activeServiceId;
+    const writer = new CollectionWriter(
+      writerId,
+      this,
+      this.#forkName,
+      serviceId,
+    );
     const params = skjson.importJSON(skparams, true) as Json;
     return this.handles.register(
       service.subscribe(external, writer, instance, resource, params),
@@ -2660,7 +2967,9 @@ export class ToBinding {
   }
 
   SkipRuntime_deleteService(service: Handle<ServiceDefinition>): void {
-    if (!this.#initializing) this.handles.deleteHandle(service);
+    if (!this.#initializingHandles.has(service)) {
+      this.handles.deleteHandle(service);
+    }
   }
 
   // Change manager
@@ -2815,12 +3124,13 @@ export class ToBinding {
     const asyncState = this.createAsyncWriteState();
     this.fork(uuid);
     const definition = new ServiceDefinition(service, new Map(), loadedData);
+    this.registerServiceDefinitionId(definition, serviceId);
     const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     this.setGCConfigProvider(uuid, provider);
     const registeredHandles: Handle<ServiceDefinition>[] = [];
+    let merged = false;
     this.markServiceOpen(serviceId);
     try {
-      this.#initializing = true;
       this.setFork(uuid);
       /* Create the Skip-side service object inside each runWithGC attempt so
          no unrooted raw Skip pointer is ever retained across await boundaries.
@@ -2828,6 +3138,7 @@ export class ToBinding {
       await this.runAsync(
         () => {
           const skservicehHdl = this.handles.register(definition);
+          this.#initializingHandles.add(skservicehHdl);
           registeredHandles.push(skservicehHdl);
           const skservice =
             this.binding.SkipRuntime_createService(skservicehHdl);
@@ -2837,11 +3148,14 @@ export class ToBinding {
         asyncState,
       );
       while (registeredHandles.length > 1) {
-        this.handles.deleteHandle(registeredHandles.shift()!);
+        const h = registeredHandles.shift()!;
+        this.#initializingHandles.delete(h);
+        this.handles.deleteHandle(h);
       }
       this.assertServiceOpen(serviceId);
       this.setFork(uuid);
       await this.mergeAsync([], false, serviceId, asyncState);
+      merged = true;
       this.setGCConfigProvider(null, provider);
       return new ServiceInstanceImpl(
         this,
@@ -2852,6 +3166,7 @@ export class ToBinding {
       );
     } catch (ex: unknown) {
       this.markServiceClosed(serviceId);
+      this.cleanupClosedService(serviceId);
       if (
         previousActiveServiceId !== null &&
         !this.isServiceClosed(previousActiveServiceId)
@@ -2863,19 +3178,23 @@ export class ToBinding {
       } catch (_: unknown) {
         // Ignore cleanup failure so the original exception propagates.
       }
-      this.setFork(uuid);
-      try {
-        this.abortFork();
-      } catch (_: unknown) {
-        // Ignore cleanup failure so the original exception propagates.
-      }
-      for (const h of registeredHandles) {
-        this.handles.deleteHandle(h);
+      if (!merged) {
+        this.setFork(uuid);
+        try {
+          this.abortFork();
+        } catch (_: unknown) {
+          // Ignore cleanup failure so the original exception propagates.
+        }
+        for (const h of registeredHandles) {
+          this.handles.deleteHandle(h);
+        }
       }
       throw ex;
     } finally {
+      for (const h of registeredHandles) {
+        this.#initializingHandles.delete(h);
+      }
       this.deleteGCConfigProvider(uuid);
-      this.#initializing = false;
     }
   }
 
@@ -2936,14 +3255,14 @@ export class ToBinding {
     }
   }
 
-  mergeAsync(
+  async mergeAsync(
     ignore: string[] = [],
     allowSync = true,
     serviceId: Nullable<string> = null,
     asyncState: AsyncWriteState = this.createAsyncWriteState(),
     expectedReloadGen?: number,
   ): Promise<void> {
-    return this.runAsync(
+    await this.runAsyncResult<unknown[]>(
       () => {
         if (
           expectedReloadGen !== undefined &&

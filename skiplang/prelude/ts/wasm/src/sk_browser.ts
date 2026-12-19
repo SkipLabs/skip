@@ -29,6 +29,7 @@ class BrowserEnv extends BaseEnvironment {
   async fetch(url: URL | string): Promise<ArrayBuffer> {
     const res = await this.fetchResponse(url);
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       throw new Error(
         `Failed to fetch Wasm module (${res.status} ${res.statusText}): ${res.url || String(url)}`,
       );

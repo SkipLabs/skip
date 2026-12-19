@@ -19,7 +19,13 @@ fun main(): void {
     .arg(Cli.Arg::string("export-module").repeatable())
     .arg(Cli.Arg::string("output").long("output").short("o"))
     // .arg(Cli.Arg::string("profile-path").default(""))
-    .arg(Cli.Arg::string("emit").default("link"))
+    .arg(
+      Cli.Arg::string("emit")
+        .default("link")
+        .about(
+          "Output mode: link (default), llvm-ir, llvm-ir-units, sklib, cdylib",
+        ),
+    )
     .arg(Cli.Arg::string("target"))
     .arg(
       Cli.Arg::string("mcpu").about(
@@ -60,6 +66,12 @@ fun main(): void {
     // Optimization config flags
     .arg(Cli.Arg::bool("inline").default(true).negatable())
     .arg(Cli.Arg::bool("ipa").default(true).negatable())
+    .arg(
+      Cli.Arg::bool("thinlto")
+        .default(true)
+        .negatable()
+        .about("Enable cross-unit ThinLTO at -O2 and above."),
+    )
     .arg(Cli.Arg::bool("verify").default(true).negatable())
     // These are handled in skipUtils.sk
     // Just allow them to be ignored here
@@ -200,6 +212,10 @@ fun main(): void {
     );
     skipExit(2)
   };
+  if (stateDbOpt == Some("")) {
+    print_error("--state-db requires a non-empty path\n");
+    skipExit(2)
+  };
   if (
     stateDbOpt.isSome() &&
     (isInit || isData || results.maybeGetString("batch").isSome())
@@ -216,10 +232,13 @@ fun main(): void {
     print_error("--emit-abi cannot be combined with --batch\n");
     skipExit(2)
   };
+  if (stateDbOpt.isSome()) {
+    Runtime.ensureNoAslr()
+  };
   useContextGraph =
     stateDbOpt.isSome() ||
     (Environ.varOpt("SKC_CONTEXT_GRAPH").isSome() &&
-      !oneShot &&
+      !rawOneShot &&
       !isInit &&
       !isData &&
       results.maybeGetString("batch").isNone());

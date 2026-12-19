@@ -33,22 +33,9 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
     },
   );
   _ = b
-    .withAuth(hdrs ~> {
-      // Normalized lowercase headers from dispatchHttp.
-      hdrs.maybeGet("authorization") match {
-      | Some("Bearer admin-token") ->
-        Success(Skapi.Principal("alice", Array["admin"]))
-      | Some("Bearer user-token") ->
-        Success(Skapi.Principal("bob", Array["reader"]))
-      | Some("Bearer other-token") ->
-        Success(Skapi.Principal("carol", Array["reader"]))
-      | _ ->
-        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
-      }
-    })
-    .mutationResponse(
-      "createItem",
-      "Create an item and return 201 Created",
+    .mutation(
+      "setItem",
+      "Insert or update an item value",
       Array[
         Skapi.ParamSpec{
           name => "key",
@@ -78,15 +65,12 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
           return Failure(Skapi.ServiceError::conflict("aborted after write"))
         };
         Success(
-          Skapi.OpResponse::created(
-            JSON.Object(
-              Map["key" => JSON.String(k), "stored" => JSON.IntNumber(v)],
-            ),
-            Some(`/items/${Skapi.percentEncodePathSegment(k)}`),
+          JSON.Object(
+            Map["key" => JSON.String(k), "stored" => JSON.IntNumber(v)],
           ),
         )
       },
-    ){httpMethod => "POST", httpPath => Some("/items"), defaultStatus => 201}
+    )
     .mutation(
       "pingOptional",
       "Mutation with only optional parameters",
@@ -117,30 +101,9 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
         )
       ,
     )
-    .mutationResponse(
-      "deleteItem",
-      "Delete an item by path param and return 204 No Content",
-      Array[
-        Skapi.ParamSpec{
-          name => "key",
-          kind => Skapi.PString(),
-          required => true,
-          description => "Item key",
-        },
-      ],
-      (tx, h, p) ~> {
-        tx.remove(h.items, SKStore.SID(p.getString("key")));
-        Success(Skapi.OpResponse::noContent())
-      },
-    ){
-      httpMethod => "DELETE",
-      httpPath => Some("/items/{key}"),
-      defaultStatus => 204,
-      requiredRoles => Array["admin"],
-    }
     .query(
       "getItem",
-      "Read the reactive doubled value for a key (by path param)",
+      "Read the reactive doubled value for a key",
       Array[
         Skapi.ParamSpec{
           name => "key",
@@ -151,7 +114,6 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
       ],
       (ctx, h, p) ~> {
         k = p.getString("key");
-        who = p.principal.map(pr -> pr.subject).default("anon");
         h.doubled.unsafeMaybeGet(ctx, SKStore.SID(k)) match {
         | None() ->
           Failure(Skapi.ServiceError::notFound(`Item '${k}' not found`))
@@ -161,13 +123,12 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
               Map[
                 "key" => JSON.String(k),
                 "doubled" => JSON.IntNumber(v.value),
-                "who" => JSON.String(who),
               ],
             ),
           )
         }
       },
-    ){httpPath => Some("/items/{key}")}
+    )
     .query(
       "echoTags",
       "Echo string array tags and optional note",
@@ -209,57 +170,25 @@ private fun buildDemoService(): Skapi.ReactiveService<DemoHandles> {
         invariant_violation("secret:/internal/path/boom")
       },
     )
-    .queryResponse(
-      "exportCsv",
-      "Export doubled items as text/csv",
+    .stream(
+      "watchItems",
+      "Stream current doubled items",
       Array[],
       (ctx, h, _p) ~> {
         dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
-        lines = mutable Vector<String>["key,doubled"];
-        for (k in dir.keys()) {
-          sid = SKStore.SID::keyType(k);
-          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
-            lines.push(`${sid.value},${v.value}`)
-          )
-        };
-        Success(Skapi.OpResponse::raw(lines.toArray().join("\n"), "text/csv"))
-      },
-    ){httpPath => Some("/export.csv")}
-    .asyncMutation(
-      "reindex",
-      "Kick off an asynchronous reindex job returning 202 Accepted",
-      Array[
-        Skapi.ParamSpec{
-          name => "scope",
-          kind => Skapi.PString(),
-          defaultValue => Some(JSON.String("all")),
-          description => "Reindex scope",
-        },
-      ],
-      (_tx, _h, _p, jobId) ~> Success(Skapi.OpResponse::accepted(jobId)),
-    ){requireAuth => true}
-    .stream(
-      "watchItems",
-      "Stream current doubled items (honoring Last-Event-ID cursor)",
-      Array[],
-      (ctx, h, p) ~> {
-        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
-        cursor = p.lastEventId;
         out = mutable Vector<JSON.Value>[];
         for (k in dir.keys()) {
           sid = SKStore.SID::keyType(k);
-          if (cursor.isNone() || sid.value > cursor.fromSome()) {
-            h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
-              out.push(
-                JSON.Object(
-                  Map[
-                    "key" => JSON.String(sid.value),
-                    "doubled" => JSON.IntNumber(v.value),
-                  ],
-                ),
-              )
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            out.push(
+              JSON.Object(
+                Map[
+                  "key" => JSON.String(sid.value),
+                  "doubled" => JSON.IntNumber(v.value),
+                ],
+              ),
             )
-          }
+          )
         };
         Success(out.toArray())
       },
@@ -305,21 +234,81 @@ fun testSkapiUnifiedCliEmbeddedHttpAndOpenApi(): void {
   svc = buildDemoService();
   rt = svc.open{};
   try {
-    // 1. Built-in GET /health + OpenAPI 3.1 (including path params & security).
-    health = rt.dispatchHttp("GET", "/health");
-    T.expectEq(health.status, 200);
-    T.expectTrue(health.body.contains(`"status": "ok"`));
+    // 1. Embedded DLL/Wasm surface via callJson (no argv, no skipExit).
+    m1 = rt.callJson("setItem", `{"key":"a","value":21}`);
+    T.expectTrue(m1.isSuccess());
+    q1 = rt.callJson("getItem", `{"key":"a"}`);
+    T.expectEq(q1.fromSuccess(), `{"key": "a", "doubled": 42}`);
 
+    // CRITICAL (#1): Mutation returning Failure after `tx.set(...)` MUST roll
+    // back partial writes instead of committing them!
+    aborted = rt.callJson(
+      "setItem",
+      `{"key":"rolled_back","value":99,"failAfterWrite":true}`,
+    );
+    T.expectTrue(aborted.isFailure());
+    T.expectEq(aborted.fromFailure().status, 409);
+    rbCheck = rt.callJson("getItem", `{"key":"rolled_back"}`);
+    T.expectTrue(rbCheck.isFailure());
+    T.expectEq(rbCheck.fromFailure().status, 404);
+
+    // Validation error (400), notFound (404), and JSON.Null() on optional param.
+    bad = rt.callJson("setItem", `{"key":"a"}`);
+    T.expectTrue(bad.isFailure());
+    T.expectEq(bad.fromFailure().status, 400);
+
+    missing = rt.callJson("getItem", `{"key":"nope"}`);
+    T.expectTrue(missing.isFailure());
+    T.expectEq(missing.fromFailure().status, 404);
+
+    nullOpt = rt.callJson("echoTags", `{"note":null}`);
+    T.expectEq(nullOpt.fromSuccess(), `{"tags": [], "note": "none"}`);
+
+    // 2. CLI surface: normal invocations, --help (exit 0), negatable PBool
+    //    default=true with --no-enabled, required+default omitted, and rejection
+    //    of store flags on already-opened runtime.
+    (code1, out1) = rt.runCliArgs(
+      Array["setItem", "--key", "b", "--value", "7"],
+    );
+    T.expectEq(code1, 0);
+    T.expectTrue(out1.contains(`"stored": 7`));
+
+    (code2, out2) = rt.runCliArgs(Array["getItem", "--key", "b"]);
+    T.expectEq(code2, 0);
+    T.expectEq(out2, `{"key": "b", "doubled": 14}`);
+
+    (codeBad, _) = rt.runCliArgs(Array["getItem"]);
+    T.expectEq(codeBad, 1);
+
+    (helpCode, helpOut) = rt.runCliArgs(Array["--help"]);
+    T.expectEq(helpCode, 0);
+    T.expectTrue(helpOut.contains("demo-service"));
+    T.expectTrue(helpOut.contains("setItem"));
+
+    (subHelpCode, subHelpOut) = rt.runCliArgs(Array["getItem", "--help"]);
+    T.expectEq(subHelpCode, 0);
+    T.expectTrue(subHelpOut.contains("--key"));
+
+    // Negatable boolean with default true + required param with default value.
+    (negCode, negOut) = rt.runCliArgs(Array["pingOptional", "--no-enabled"]);
+    T.expectEq(negCode, 0);
+    T.expectEq(negOut, `{"enabled": false, "label": "def"}`);
+
+    // Already-opened runtime must reject `--state-db` instead of silently ignoring it.
+    (storeFlagCode, _) = rt.runCliArgs(
+      Array["--state-db", "/tmp/ignored.db", "getItem", "--key", "b"],
+    );
+    T.expectEq(storeFlagCode, 1);
+
+    // 3. HTTP/JSON + SSE + OpenAPI 3.1 surface.
     specResp = rt.dispatchHttp("get", "/openapi.json");
     T.expectEq(specResp.status, 200);
     T.expectEq(specResp.contentType, "application/json");
     specDoc = JSON.decode(specResp.body).expectObject();
     T.expectEq(specDoc["openapi"].expectString(), "3.1.0");
-    T.expectTrue(specResp.body.contains(`"bearerAuth"`));
-    T.expectTrue(specResp.body.contains(`"security"`));
-    T.expectTrue(specResp.body.contains(`"/items/{key}"`));
-    T.expectTrue(specResp.body.contains(`"in": "path"`));
     paths = specDoc["paths"].expectObject();
+    // OpenAPI #7: mutation without effectively-required params has requestBody.required == false,
+    // parameter descriptions are present, and 200 responses have content.
     pingPost = paths["/mutation/pingOptional"]
       .expectObject()
       ["post"].expectObject();
@@ -353,212 +342,58 @@ fun testSkapiUnifiedCliEmbeddedHttpAndOpenApi(): void {
         .value.containsKey("text/event-stream"),
     );
 
-    // Rollback atomicity: Mutation returning Failure after `tx.set(...)` MUST
-    // roll back partial writes instead of committing them.
-    aborted = rt.callJson(
-      "createItem",
-      `{"key":"rolled_back","value":99,"failAfterWrite":true}`,
-    );
-    T.expectTrue(aborted.isFailure());
-    T.expectEq(aborted.fromFailure().status, 409);
-    rbCheck = rt.callJson("getItem", `{"key":"rolled_back"}`);
-    T.expectTrue(rbCheck.isFailure());
-    T.expectEq(rbCheck.fromFailure().status, 404);
-
-    // Validation error (400) and JSON.Null() on optional param.
-    bad = rt.callJson("createItem", `{"key":"a"}`);
-    T.expectTrue(bad.isFailure());
-    T.expectEq(bad.fromFailure().status, 400);
-
-    // 2. 201 Created + Location + 415 Unsupported Media Type + 405 Method Not Allowed.
-    badCt = rt.dispatchHttp(
-      "POST",
-      "/items",
+    postResp = rt.dispatchHttp(
+      "post",
+      "/mutation/setItem",
       Map[],
-      `{"key":"a","value":21}`,
-      "text/plain",
+      `{"key":"c","value":5}`,
     );
-    T.expectEq(badCt.status, 415);
+    T.expectEq(postResp.status, 200);
 
-    nullOpt = rt.callJson("echoTags", `{"note":null}`);
-    T.expectEq(nullOpt.fromSuccess(), `{"tags": [], "note": "none"}`);
-
-    badMethod = rt.dispatchHttp("PATCH", "/items");
-    T.expectEq(badMethod.status, 405);
-    T.expectTrue(badMethod.headers.containsKey("Allow"));
-
-    created = rt.dispatchHttp(
-      "POST",
-      "/items",
-      Map[],
-      `{"key":"a","value":21}`,
-    );
-    T.expectEq(created.status, 201);
-    T.expectEq(created.headers.maybeGet("Location"), Some("/items/a"));
-
-    // 3. Path param routing + Principal propagation + case-insensitive headers.
-    gotAnon = rt.dispatchHttp("GET", "/items/a");
-    T.expectEq(gotAnon.status, 200);
-    T.expectEq(gotAnon.body, `{"key": "a", "doubled": 42, "who": "anon"}`);
-
-    gotAuth = rt.dispatchHttp(
-      "GET",
-      "/items/a",
-      Map[],
-      "",
-      "application/json",
-      Map["aUtHoRiZaTiOn" => "Bearer user-token"],
-    );
-    T.expectEq(gotAuth.status, 200);
-    T.expectEq(gotAuth.body, `{"key": "a", "doubled": 42, "who": "bob"}`);
-
-    // Embedded DLL/Wasm & CLI surfaces: normal invocations, --help (exit 0),
-    // negatable PBool default=true with --no-enabled, required+default omitted,
-    // and rejection of store flags on already-opened runtime.
-    (code1, out1) = rt.runCliArgs(
-      Array["createItem", "--key", "b", "--value", "7"],
-    );
-    T.expectEq(code1, 0);
-    T.expectTrue(out1.contains(`"stored": 7`));
-
-    (codeBad, _) = rt.runCliArgs(Array["getItem"]);
-    T.expectEq(codeBad, 1);
-
-    (helpCode, helpOut) = rt.runCliArgs(Array["--help"]);
-    T.expectEq(helpCode, 0);
-    T.expectTrue(helpOut.contains("demo-service"));
-    T.expectTrue(helpOut.contains("createItem"));
-
-    (subHelpCode, subHelpOut) = rt.runCliArgs(Array["getItem", "--help"]);
-    T.expectEq(subHelpCode, 0);
-    T.expectTrue(subHelpOut.contains("--key"));
-
-    (negCode, negOut) = rt.runCliArgs(Array["pingOptional", "--no-enabled"]);
-    T.expectEq(negCode, 0);
-    T.expectEq(negOut, `{"enabled": false, "label": "def"}`);
-
-    (storeFlagCode, _) = rt.runCliArgs(
-      Array["--state-db", "/tmp/ignored.db", "getItem", "--key", "b"],
-    );
-    T.expectEq(storeFlagCode, 1);
-
-    // 4. Custom Content-Type (text/csv) & SSE stream with Last-Event-ID cursor.
-    csvResp = rt.dispatchHttp("GET", "/export.csv");
-    T.expectEq(csvResp.status, 200);
-    T.expectEq(csvResp.contentType, "text/csv");
-    T.expectTrue(csvResp.body.contains("a,42"));
+    // Query string embedded in path + percent-encoded operation name & comma.
+    getResp = rt.dispatchHttp("GET", "/query/get%49tem?key=c");
+    T.expectEq(getResp.status, 200);
+    T.expectEq(getResp.body, `{"key": "c", "doubled": 10}`);
 
     // Multi-value PStringArray query param preserving encoded commas (%2C).
     tagsResp = rt.dispatchHttp("GET", "/query/echoTags?tags=a%2Cb&tags=c");
     T.expectEq(tagsResp.status, 200);
     T.expectEq(tagsResp.body, `{"tags": ["a,b", "c"], "note": "none"}`);
 
-    streamResumed = rt.dispatchHttp(
-      "GET",
-      "/stream/watchItems",
-      Map[],
-      "",
-      "application/json",
-      Map["Last-Event-ID" => "a"],
+    streamResp = rt.dispatchHttp("GET", "/stream/watchItems");
+    T.expectEq(streamResp.status, 200);
+    T.expectEq(streamResp.contentType, "text/event-stream");
+    T.expectTrue(
+      streamResp.body.contains(`data: {"key": "a", "doubled": 42}\n\n`),
     );
-    T.expectEq(streamResumed.status, 200);
-    T.expectEq(streamResumed.contentType, "text/event-stream");
-    T.expectFalse(streamResumed.body.contains(`"key": "a"`));
-    T.expectTrue(streamResumed.body.contains(`"key": "b"`));
+    T.expectTrue(
+      streamResp.body.contains(`data: {"key": "b", "doubled": 14}\n\n`),
+    );
+    T.expectTrue(
+      streamResp.body.contains(`data: {"key": "c", "doubled": 10}\n\n`),
+    );
 
-    // Stream validation (400 on missing required param) & 500 error sanitization.
+    // #2: GET /stream/<op> validates required parameters (returns 400, not 500).
     streamMissing = rt.dispatchHttp("GET", "/stream/watchPrefix");
     T.expectEq(streamMissing.status, 400);
-    streamOk = rt.dispatchHttp("GET", "/stream/watchPrefix?prefix=b");
+    streamOk = rt.dispatchHttp("GET", "/stream/watchPrefix?prefix=c");
     T.expectEq(streamOk.status, 200);
-    T.expectEq(streamOk.body, `data: {"key": "b", "doubled": 14}\n\n`);
+    T.expectEq(streamOk.body, `data: {"key": "c", "doubled": 10}\n\n`);
 
+    // #6: 405 Method Not Allowed on existing routes with wrong HTTP method.
+    T.expectEq(rt.dispatchHttp("POST", "/openapi.json").status, 405);
+    T.expectEq(rt.dispatchHttp("POST", "/query/getItem").status, 405);
+    T.expectEq(rt.dispatchHttp("GET", "/mutation/setItem").status, 405);
+    T.expectEq(rt.dispatchHttp("POST", "/stream/watchItems").status, 405);
+
+    // #6: 500 errors must NOT leak internal exception messages over HTTP.
     boomResp = rt.dispatchHttp("GET", "/query/boomQuery");
     T.expectEq(boomResp.status, 500);
     T.expectFalse(boomResp.body.contains("secret:/internal/path/boom"));
     T.expectTrue(boomResp.body.contains("Internal server error"));
 
-    // 5. Auth (401 / 403) + 204 No Content via DELETE /items/{key}.
-    unauth = rt.dispatchHttp("DELETE", "/items/b");
-    T.expectEq(unauth.status, 401);
-    T.expectEq(unauth.headers.maybeGet("WWW-Authenticate"), Some("Bearer"));
-
-    forbid = rt.dispatchHttp(
-      "DELETE",
-      "/items/b",
-      Map[],
-      "",
-      "application/json",
-      Map["authorization" => "Bearer user-token"],
-    );
-    T.expectEq(forbid.status, 403);
-
-    delResp = rt.dispatchHttp(
-      "DELETE",
-      "/items/b",
-      Map[],
-      "",
-      "application/json",
-      Map["Authorization" => "Bearer admin-token"],
-    );
-    T.expectEq(delResp.status, 204);
-    T.expectEq(delResp.body, "");
-    T.expectEq(delResp.contentType, "");
-    T.expectEq(rt.dispatchHttp("GET", "/items/b").status, 404);
-
-    // 6. Async mutation -> Ksuid jobId, 202 Accepted, owner-protected GET /jobs/<id>.
-    acc = rt.dispatchHttp(
-      "POST",
-      "/mutation/reindex",
-      Map[],
-      `{"scope":"full"}`,
-      "application/json",
-      Map["Authorization" => "Bearer user-token"],
-    );
-    T.expectEq(acc.status, 202);
-    loc = acc.headers.maybeGet("Location").fromSome();
-    T.expectTrue(loc.startsWith("/jobs/"));
-    jobId = loc.stripPrefix("/jobs/");
-    T.expectTrue(jobId.length() > 10);
-
-    // Unauthenticated -> 401; different non-admin user -> 403; owner -> 200; admin -> 200.
-    T.expectEq(rt.dispatchHttp("GET", loc).status, 401);
-    T.expectEq(
-      rt.dispatchHttp(
-        "GET",
-        loc,
-        Map[],
-        "",
-        "application/json",
-        Map["Authorization" => "Bearer other-token"],
-      ).status,
-      403,
-    );
-    ownerResp = rt.dispatchHttp(
-      "GET",
-      loc,
-      Map[],
-      "",
-      "application/json",
-      Map["Authorization" => "Bearer user-token"],
-    );
-    T.expectEq(ownerResp.status, 200);
-    T.expectTrue(ownerResp.body.contains(`"owner": "bob"`));
-
-    T.expectTrue(
-      rt.completeJob(jobId, JSON.Object(Map["indexed" => JSON.IntNumber(12)])),
-    );
-    adminResp = rt.dispatchHttp(
-      "GET",
-      loc,
-      Map[],
-      "",
-      "application/json",
-      Map["Authorization" => "Bearer admin-token"],
-    );
-    T.expectEq(adminResp.status, 200);
-    T.expectTrue(adminResp.body.contains(`"status": "done"`));
-    T.expectTrue(adminResp.body.contains(`"indexed": 12`))
+    notFoundResp = rt.dispatchHttp("GET", "/unknown");
+    T.expectEq(notFoundResp.status, 404)
   } finally {
     rt.close()
   }
@@ -696,12 +531,10 @@ fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
   r405OpenApi = inst.dispatchHttp("POST", "/openapi.json");
   T.expectEq(r405OpenApi.status, 405);
   T.expectEq(r405OpenApi.headers.maybeGet("Allow"), Some("GET"));
-  r405Query = inst.dispatchHttp("POST", "/items/a");
+  r405Query = inst.dispatchHttp("POST", "/query/getItem");
   T.expectEq(r405Query.status, 405);
-  allowItems = r405Query.headers.maybeGet("Allow").default("");
-  T.expectTrue(allowItems.contains("GET"));
-  T.expectTrue(allowItems.contains("DELETE"));
-  r405Mut = inst.dispatchHttp("GET", "/items");
+  T.expectEq(r405Query.headers.maybeGet("Allow"), Some("GET"));
+  r405Mut = inst.dispatchHttp("GET", "/mutation/setItem");
   T.expectEq(r405Mut.status, 405);
   T.expectEq(r405Mut.headers.maybeGet("Allow"), Some("POST"));
   r405Stream = inst.dispatchHttp("POST", "/stream/watchItems");
@@ -728,7 +561,7 @@ fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
         dbPath,
         "--slot",
         slotName,
-        "createItem",
+        "setItem",
         "--key",
         "persisted",
         "--value",
@@ -750,10 +583,1828 @@ fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
       ],
     );
     T.expectEq(c2, 0, o2);
-    T.expectEq(o2, `{"key": "persisted", "doubled": 24, "who": "anon"}`)
+    T.expectEq(o2, `{"key": "persisted", "doubled": 24}`)
   } finally {
     SKStore.removeNamedContext(slotName);
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testSkapiIdentifierLeadingDashAndDotRejected(): void {
+  expectBuildFails = (setup: mutable Skapi.ServiceBuilder<Int> -> void) -> {
+    failed = false;
+    try {
+      b = Skapi.ServiceBuilder::create("id-test", "1.0.0", "id-test", _ ~> 0);
+      setup(b);
+      _ = b.build()
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed)
+  };
+
+  for (badName in Array["", ".", "..", ".hidden", "-h", "--help", "-x"]) {
+    expectBuildFails(b -> {
+      _ = b.query(badName, "d", Array[], (_, _, _) ~> Success(JSON.Null()))
+    });
+    expectBuildFails(b -> {
+      _ = b.query(
+        "ok",
+        "d",
+        Array[Skapi.ParamSpec{name => badName, kind => Skapi.PString()}],
+        (_, _, _) ~> Success(JSON.Null()),
+      )
+    })
+  };
+
+  // Valid identifiers with leading '_' and internal '.', '-', '_' still pass.
+  okBuilder = Skapi.ServiceBuilder::create("id-ok", "1.0.0", "id-ok", _ ~> 0);
+  _ = okBuilder.query(
+    "_v1.get_item-by.id",
+    "valid op",
+    Array[Skapi.ParamSpec{name => "_item_id.v1-a", kind => Skapi.PString()}],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  _ = okBuilder.build()
+}
+
+@test
+fun testSkapiMalformedPercentEncodingRejected(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    // Truncated and non-hex percent-escapes in path and query must return 400.
+    for (badPath in Array[
+      "/query/get%",
+      "/query/get%2",
+      "/query/get%ZZ",
+      "/query/get%2G",
+      "/mutation/set%2",
+      "/stream/watch%ZZ",
+      "/query/getItem?key=100%",
+      "/query/getItem?key=%2",
+      "/query/getItem?key=%ZZ",
+      "/query/getItem?%2=a",
+      "/query/getItem?%GG=a",
+    ]) {
+      r = rt.dispatchHttp("GET", badPath);
+      T.expectEq(r.status, 400, badPath)
+    };
+    // Valid percent-encoding (`%25` -> literal `%`) still succeeds.
+    _ = rt.callJson("setItem", `{"key":"100%","value":3}`);
+    ok = rt.dispatchHttp("GET", "/query/getItem?key=100%25");
+    T.expectEq(ok.status, 200);
+    T.expectEq(ok.body, `{"key": "100%", "doubled": 6}`)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiDuplicateScalarQueryParamsRejected(): void {
+  b = Skapi.ServiceBuilder::create("qtest", "1.0.0", "qtest", _ ~> void);
+  _ = b.query(
+    "check",
+    "check scalar and array query params",
+    Array[
+      Skapi.ParamSpec{name => "s", kind => Skapi.PString()},
+      Skapi.ParamSpec{name => "n", kind => Skapi.PInt()},
+      Skapi.ParamSpec{name => "b", kind => Skapi.PBool()},
+      Skapi.ParamSpec{name => "tags", kind => Skapi.PStringArray()},
+    ],
+    (_, _, p) ~>
+      Success(
+        JSON.Object(
+          Map[
+            "s" => JSON.String(p.getString("s")),
+            "n" => JSON.IntNumber(p.getInt("n")),
+            "b" => JSON.Bool(p.getBool("b")),
+            "tags" => JSON.Array(
+              Vector::createFromItems(
+                p.getStringArray("tags").map(x ->
+                  (JSON.String(x) : JSON.Value)
+                ),
+              ),
+            ),
+          ],
+        ),
+      )
+    ,
+  );
+  rt = b.build().open{};
+  try {
+    // Duplicate scalar query parameters must fail with 400 (consistent with CLI
+    // DuplicateValueError and JSON duplicate key rejection, preventing HPP).
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?s=a&s=b").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?n=bad&n=5").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?n=1&n=2").status, 400);
+    T.expectEq(rt.dispatchHttp("GET", "/query/check?b=bad&b=true").status, 400);
+    T.expectEq(
+      rt.dispatchHttp("GET", "/query/check?b=true&b=false").status,
+      400,
+    );
+    // Repeated PStringArray query parameters remain valid.
+    ok = rt.dispatchHttp("GET", "/query/check?s=hi&n=7&b=true&tags=x&tags=y");
+    T.expectEq(ok.status, 200);
+    T.expectEq(ok.body, `{"s": "hi", "n": 7, "b": true, "tags": ["x", "y"]}`)
+  } finally {
+    rt.close()
+  }
+}
+
+private class RawJsonValue(raw: String) extends JSON.Value {
+  fun writeToStream(
+    write: String -> void,
+    _space: Int = -1,
+    _depth: Int = 0,
+  ): void {
+    write(this.raw)
+  }
+}
+
+@test
+fun testSkapiSseEventNormalizesCrAndCrlf(): void {
+  b = Skapi.ServiceBuilder::create("sse", "1.0.0", "sse", _ ~> void);
+  _ = b.stream("rawEvents", "emit multiline payload", Array[], (_, _, _) ~>
+    Success(
+      Array[RawJsonValue("line1\r\nline2\revent: injected\r\rline3\nline4")],
+    )
+  );
+  rt = b.build().open{};
+  try {
+    resp = rt.dispatchHttp("GET", "/stream/rawEvents");
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "text/event-stream");
+    T.expectFalse(resp.body.contains("\r"));
+    T.expectEq(
+      resp.body,
+      "data: line1\ndata: line2\ndata: event: injected\ndata: \ndata: line3\ndata: line4\n\n",
+    )
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiCliBoolPresenceAndEqualsRejection(): void {
+  b = Skapi.ServiceBuilder::create("clitest", "1.0.0", "clitest", _ ~> void);
+  _ = b
+    .query(
+      "reqBool",
+      "requires explicit bool flag",
+      Array[
+        Skapi.ParamSpec{name => "key", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "confirm",
+          kind => Skapi.PBool(),
+          required => true,
+        },
+      ],
+      (_, _, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "key" => JSON.String(p.getString("key")),
+              "confirm" => JSON.Bool(p.getBool("confirm")),
+            ],
+          ),
+        )
+      ,
+    )
+    .query(
+      "optBool",
+      "optional bool without default",
+      Array[
+        Skapi.ParamSpec{name => "flag", kind => Skapi.PBool()},
+        Skapi.ParamSpec{name => "tags", kind => Skapi.PStringArray()},
+      ],
+      (_, _, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "hasFlag" => JSON.Bool(p.maybeGetBool("flag").isSome()),
+              "flag" => p.maybeGetBool("flag") match {
+              | Some(v) -> JSON.Bool(v)
+              | None() -> JSON.Null()
+              },
+              "hasTags" => JSON.Bool(p.values.containsKey("tags")),
+            ],
+          ),
+        )
+      ,
+    );
+  svc = b.build();
+  rt = svc.open{};
+  try {
+    // Passing `--confirm` as the VALUE of `--key` must NOT satisfy required
+    // `--confirm`!
+    (c1, o1) = rt.runCliArgs(Array["reqBool", "--key", "--confirm"]);
+    T.expectEq(c1, 1, o1);
+    T.expectTrue(o1.contains("Missing required parameter 'confirm'"), o1);
+
+    // Same with `--no-confirm` as the value of `--key`.
+    (c2, o2) = rt.runCliArgs(Array["reqBool", "--key", "--no-confirm"]);
+    T.expectEq(c2, 1, o2);
+    T.expectTrue(o2.contains("Missing required parameter 'confirm'"), o2);
+
+    // Explicit `--confirm` and `--no-confirm` succeed.
+    (c3, o3) = rt.runCliArgs(
+      Array["reqBool", "--key", "--no-confirm", "--confirm"],
+    );
+    T.expectEq(c3, 0, o3);
+    T.expectEq(o3, `{"key": "--no-confirm", "confirm": true}`);
+
+    (c4, o4) = rt.runCliArgs(Array["reqBool", "--no-confirm"]);
+    T.expectEq(c4, 0, o4);
+    T.expectEq(o4, `{"key": "", "confirm": false}`);
+
+    // Passing `=value` to a boolean flag must be rejected rather than silently
+    // turning `--confirm=false` into `true`.
+    (c5, o5) = rt.runCliArgs(Array["reqBool", "--confirm=false"]);
+    T.expectEq(c5, 1, o5);
+    T.expectTrue(o5.contains("does not accept a '=value' argument"), o5);
+
+    (c6, o6) = rt.runCliArgs(Array["reqBool", "--no-confirm=true"]);
+    T.expectEq(c6, 1, o6);
+    T.expectTrue(o6.contains("does not accept a '=value' argument"), o6);
+
+    // Optional PBool / PStringArray without defaults remain absent on CLI,
+    // matching HTTP and JSON surfaces.
+    (cOpt, oOpt) = rt.runCliArgs(Array["optBool"]);
+    T.expectEq(cOpt, 0, oOpt);
+    T.expectEq(oOpt, `{"hasFlag": false, "flag": null, "hasTags": false}`);
+
+    httpOpt = rt.dispatchHttp("GET", "/query/optBool");
+    T.expectEq(httpOpt.status, 200);
+    T.expectEq(httpOpt.body, oOpt);
+
+    jsonOpt = rt.callJson("optBool", "{}").fromSuccess();
+    T.expectEq(jsonOpt, oOpt);
+
+    // Passing `--no-flag` or `--tags` marks them present.
+    (cOpt2, oOpt2) = rt.runCliArgs(
+      Array["optBool", "--no-flag", "--tags", "a"],
+    );
+    T.expectEq(cOpt2, 0, oOpt2);
+    T.expectEq(oOpt2, `{"hasFlag": true, "flag": false, "hasTags": true}`);
+
+    // Service-level `--one-shot=false` must also be rejected instead of
+    // silently flipping oneShot to true.
+    (cGlobalEq, oGlobalEq) = svc.runCliArgs(
+      Array["--one-shot=false", "optBool"],
+    );
+    T.expectEq(cGlobalEq, 1, oGlobalEq);
+    T.expectTrue(
+      oGlobalEq.contains("does not accept a '=value' argument"),
+      oGlobalEq,
+    )
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiCliSlotAndStoreOpenErrorHandling(): void {
+  svc = buildDemoService();
+
+  // `--slot` without `--state-db` must return exit code 1, not crash with an
+  // uncaught Store::open invariant exception.
+  (cNoDb, oNoDb) = svc.runCliArgs(
+    Array["--slot", "my_slot", "getItem", "--key", "a"],
+  );
+  T.expectEq(cNoDb, 1, oNoDb);
+  T.expectTrue(oNoDb.contains("--slot requires --state-db"), oNoDb);
+
+  // Empty or whitespace-only `--slot` must be rejected.
+  (cEmptySlot, oEmptySlot) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/tmp/unused.db",
+      "--slot",
+      "",
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cEmptySlot, 1, oEmptySlot);
+  T.expectTrue(oEmptySlot.contains("--slot cannot be empty"), oEmptySlot);
+
+  (cWsSlot, oWsSlot) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/tmp/unused.db",
+      "--slot",
+      "   ",
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cWsSlot, 1, oWsSlot);
+  T.expectTrue(oWsSlot.contains("--slot cannot be empty"), oWsSlot);
+
+  // Store open failure (missing parent dir, directory path, or buildGraph
+  // exception) must return exit code 1 cleanly instead of aborting/crashing.
+  (cBadDb, oBadDb) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      `/nonexistent_skapi_dir_${Time.time_ns()}/state.db`,
+      "getItem",
+      "--key",
+      "a",
+    ],
+  );
+  T.expectEq(cBadDb, 1, oBadDb);
+  T.expectTrue(oBadDb.startsWith("error: "), oBadDb);
+
+  (cDirDb, oDirDb) = svc.runCliArgs(
+    Array["--state-db", "/tmp", "getItem", "--key", "a"],
+  );
+  T.expectEq(cDirDb, 1, oDirDb);
+  T.expectTrue(oDirDb.contains("is a directory"), oDirDb);
+
+  failingSvc = Skapi.ServiceBuilder::create("fail-open", "1.0.0", "fail", _ ~> {
+    invariant_violation("boom during buildGraph")
+  })
+    .query("ping", "ping", Array[], (_, _, _) ~> Success(JSON.Null()))
+    .build();
+  (cOpenExn, oOpenExn) = failingSvc.runCliArgs(Array["ping"]);
+  T.expectEq(cOpenExn, 1, oOpenExn);
+  T.expectTrue(oOpenExn.contains("boom during buildGraph"), oOpenExn)
+}
+
+@test
+fun testSkapiThrownServiceErrorPreservedAndRollsBackMutation(): void {
+  b = Skapi.ServiceBuilder::create("errtest", "1.0.0", "errtest", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/errtest/items/"),
+    )
+  );
+  _ = b
+    .query("throwNotFound", "throws 404", Array[], (_, _, _) ~> {
+      throw Skapi.ServiceError::notFound("missing entity")
+    })
+    .stream("throwBadStream", "throws 400", Array[], (_, _, _) ~> {
+      throw Skapi.ServiceError::badRequest("bad stream filter")
+    })
+    .mutation(
+      "writeAndThrow",
+      "writes then throws ServiceError::conflict",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (tx, items, p) ~> {
+        tx.set(items, SKStore.SID(p.getString("key")), SKStore.IntFile(42));
+        throw Skapi.ServiceError::conflict("rolled back via throw")
+      },
+    )
+    .query(
+      "hasKey",
+      "check whether key exists",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (ctx, items, p) ~>
+        Success(
+          JSON.Bool(
+            items.unsafeMaybeGet(ctx, SKStore.SID(p.getString("key"))).isSome(),
+          ),
+        )
+      ,
+    );
+  rt = b.build().open{};
+  try {
+    rq = rt.dispatchHttp("GET", "/query/throwNotFound");
+    T.expectEq(rq.status, 404);
+    T.expectTrue(rq.body.contains("missing entity"), rq.body);
+
+    rs = rt.dispatchHttp("GET", "/stream/throwBadStream");
+    T.expectEq(rs.status, 400);
+    T.expectTrue(rs.body.contains("bad stream filter"), rs.body);
+
+    rm = rt.dispatchHttp(
+      "POST",
+      "/mutation/writeAndThrow",
+      Map[],
+      `{"key":"k1"}`,
+    );
+    T.expectEq(rm.status, 409);
+    T.expectTrue(rm.body.contains("rolled back via throw"), rm.body);
+
+    // Partial write before throwing ServiceError must have rolled back.
+    rCheck = rt.dispatchHttp("GET", "/query/hasKey?key=k1");
+    T.expectEq(rCheck.status, 200);
+    T.expectEq(rCheck.body, "false")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiInvalidHttpErrorStatusSanitized(): void {
+  b = Skapi.ServiceBuilder::create("stat", "1.0.0", "stat", _ ~> void);
+  _ = b
+    .query("err200", "returns error with 200", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(200, "spoof", "secret details"))
+    )
+    .query("err999", "returns error with 999", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(999, "oob", "secret details"))
+    )
+    .query("err503", "returns 503", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(503, "unavailable", "db://internal"))
+    );
+  rt = b.build().open{};
+  try {
+    r200 = rt.dispatchHttp("GET", "/query/err200");
+    T.expectEq(r200.status, 500);
+    T.expectFalse(r200.body.contains("secret details"));
+    T.expectTrue(r200.body.contains("Internal server error"));
+
+    r999 = rt.dispatchHttp("GET", "/query/err999");
+    T.expectEq(r999.status, 500);
+    T.expectFalse(r999.body.contains("secret details"));
+
+    r503 = rt.dispatchHttp("GET", "/query/err503");
+    T.expectEq(r503.status, 503);
+    T.expectFalse(r503.body.contains("db://internal"));
+    T.expectTrue(r503.body.contains("Internal server error"))
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiNegativeZeroAcceptedForPInt(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    // JSON.decode("-0") yields JSON.FloatNumber(-0.0); PInt normalizes it to 0.
+    res = rt.callJson("setItem", `{"key":"negzero","value":-0}`);
+    T.expectTrue(
+      res.isSuccess(),
+      res.maybeFailure().map(e -> e.message).default(""),
+    );
+    T.expectEq(res.fromSuccess(), `{"key": "negzero", "stored": 0}`);
+
+    httpRes = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"negzero_http","value":-0}`,
+    );
+    T.expectEq(httpRes.status, 200);
+    T.expectEq(httpRes.body, `{"key": "negzero_http", "stored": 0}`);
+
+    // Non-negative-zero floats remain rejected with 400.
+    bad1 = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"f1","value":1.5}`,
+    );
+    T.expectEq(bad1.status, 400);
+
+    bad2 = rt.dispatchHttp(
+      "POST",
+      "/mutation/setItem",
+      Map[],
+      `{"key":"f2","value":0.0}`,
+    );
+    T.expectEq(bad2.status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiNonFiniteFloatResponsesRejected(): void {
+  b = Skapi.ServiceBuilder::create("floattest", "1.0.0", "floattest", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/floattest/items/"),
+    )
+  );
+  _ = b
+    .query("nanQuery", "returns NaN", Array[], (_, _, _) ~>
+      Success(JSON.Object(Map["x" => JSON.FloatNumber(Float::nan)]))
+    )
+    .query("infQuery", "returns +Inf", Array[], (_, _, _) ~>
+      Success(JSON.Array(Vector[JSON.FloatNumber(Float::inf)]))
+    )
+    .query("negInfQuery", "returns -Inf", Array[], (_, _, _) ~>
+      Success(JSON.FloatNumber(-Float::inf))
+    )
+    .query("okFloatQuery", "returns finite float", Array[], (_, _, _) ~>
+      Success(JSON.Object(Map["x" => JSON.FloatNumber(1.25)]))
+    )
+    .mutation(
+      "writeAndReturnNan",
+      "writes then returns NaN",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (tx, items, p) ~> {
+        tx.set(items, SKStore.SID(p.getString("key")), SKStore.IntFile(7));
+        Success(JSON.Object(Map["bad" => JSON.FloatNumber(Float::nan)]))
+      },
+    )
+    .query(
+      "hasKey",
+      "check key",
+      Array[Skapi.ParamSpec{name => "key", kind => Skapi.PString()}],
+      (ctx, items, p) ~>
+        Success(
+          JSON.Bool(
+            items.unsafeMaybeGet(ctx, SKStore.SID(p.getString("key"))).isSome(),
+          ),
+        )
+      ,
+    )
+    .stream("infStream", "emits Inf event", Array[], (_, _, _) ~>
+      Success(Array[JSON.Object(Map["v" => JSON.FloatNumber(Float::inf)])])
+    );
+  rt = b.build().open{};
+  try {
+    rNan = rt.dispatchHttp("GET", "/query/nanQuery");
+    T.expectEq(rNan.status, 500);
+    _ = JSON.decode(rNan.body);
+
+    rInf = rt.dispatchHttp("GET", "/query/infQuery");
+    T.expectEq(rInf.status, 500);
+    _ = JSON.decode(rInf.body);
+
+    rNegInf = rt.callJson("negInfQuery", "{}");
+    T.expectTrue(rNegInf.isFailure());
+    T.expectEq(rNegInf.fromFailure().status, 500);
+
+    rOk = rt.dispatchHttp("GET", "/query/okFloatQuery");
+    T.expectEq(rOk.status, 200);
+    T.expectEq(rOk.body, `{"x": 1.25}`);
+
+    // Mutation returning NaN must fail with 500 and roll back partial writes.
+    rMut = rt.dispatchHttp(
+      "POST",
+      "/mutation/writeAndReturnNan",
+      Map[],
+      `{"key":"k_nan"}`,
+    );
+    T.expectEq(rMut.status, 500);
+    T.expectEq(rt.dispatchHttp("GET", "/query/hasKey?key=k_nan").body, "false");
+
+    rStream = rt.dispatchHttp("GET", "/stream/infStream");
+    T.expectEq(rStream.status, 500);
+    _ = JSON.decode(rStream.body)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiOpenApiOmitsEmptyParamDescriptions(): void {
+  b = Skapi.ServiceBuilder::create("desctest", "1.0.0", "desc test", _ ~> void);
+  _ = b
+    .query(
+      "q",
+      "query op",
+      Array[
+        Skapi.ParamSpec{name => "undoc", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "doc",
+          kind => Skapi.PInt(),
+          description => "Documented query param",
+        },
+      ],
+      (_, _, _) ~> Success(JSON.Null()),
+    )
+    .stream(
+      "s",
+      "stream op",
+      Array[
+        Skapi.ParamSpec{name => "undoc", kind => Skapi.PString()},
+        Skapi.ParamSpec{
+          name => "doc",
+          kind => Skapi.PString(),
+          description => "Documented stream param",
+        },
+      ],
+      (_, _, _) ~> Success(Array[]),
+    );
+  doc = JSON.decode(b.build().openApiJson()).expectObject();
+  paths = doc["paths"].expectObject();
+
+  qParams = paths["/query/q"]
+    .expectObject()
+    ["get"].expectObject()
+    ["parameters"].expectArray().value;
+  T.expectFalse(qParams[0].expectObject().value.containsKey("description"));
+  T.expectEq(
+    qParams[1].expectObject()["description"].expectString(),
+    "Documented query param",
+  );
+
+  sParams = paths["/stream/s"]
+    .expectObject()
+    ["get"].expectObject()
+    ["parameters"].expectArray().value;
+  T.expectFalse(sParams[0].expectObject().value.containsKey("description"));
+  T.expectEq(
+    sParams[1].expectObject()["description"].expectString(),
+    "Documented stream param",
+  )
+}
+
+@test
+fun testSkapiOpenApiErrorResponsesAndServiceErrorSchema(): void {
+  svc = buildDemoService();
+  doc = JSON.decode(svc.openApiJson()).expectObject();
+
+  // Shared ServiceError schema in components.schemas.
+  errSchema = doc["components"]
+    .expectObject()
+    ["schemas"].expectObject()
+    ["ServiceError"].expectObject();
+  T.expectEq(errSchema["type"].expectString(), "object");
+  innerErr = errSchema["properties"].expectObject()["error"].expectObject();
+  innerProps = innerErr["properties"].expectObject();
+  T.expectEq(
+    innerProps["status"].expectObject()["type"].expectString(),
+    "integer",
+  );
+  T.expectEq(
+    innerProps["code"].expectObject()["type"].expectString(),
+    "string",
+  );
+  T.expectEq(
+    innerProps["message"].expectObject()["type"].expectString(),
+    "string",
+  );
+
+  // Query, Mutation, and Stream operations all document 200/400/404/405/500.
+  paths = doc["paths"].expectObject();
+  opEntries = Array[
+    ("/query/getItem", "get"),
+    ("/mutation/setItem", "post"),
+    ("/stream/watchItems", "get"),
+  ];
+  for ((route, method) in opEntries) {
+    responses = paths[route]
+      .expectObject()
+      [method].expectObject()
+      ["responses"].expectObject();
+    for (code in Array["400", "404", "405", "500"]) {
+      respObj = responses[code].expectObject();
+      refStr = respObj["content"]
+        .expectObject()
+        ["application/json"].expectObject()
+        ["schema"].expectObject()
+        ["$ref"].expectString();
+      T.expectEq(
+        refStr,
+        "#/components/schemas/ServiceError",
+        `${route}:${code}`,
+      )
+    };
+    r405Headers = responses["405"].expectObject()["headers"].expectObject();
+    T.expectTrue(r405Headers.value.containsKey("Allow"), route)
+  }
+}
+
+@test
+fun testSkapiStrictParamsAndOpenApiAdditionalProperties(): void {
+  // Default (non-strict) service allows unknown fields and documents additionalProperties: true.
+  defaultSvc = buildDemoService();
+  defaultDoc = JSON.decode(defaultSvc.openApiJson()).expectObject();
+  defaultMutSchema = defaultDoc["paths"]
+    .expectObject()
+    ["/mutation/setItem"].expectObject()
+    ["post"].expectObject()
+    ["requestBody"].expectObject()
+    ["content"].expectObject()
+    ["application/json"].expectObject()
+    ["schema"].expectObject();
+  T.expectTrue(defaultMutSchema["additionalProperties"].expectBool());
+
+  defaultRt = defaultSvc.open{};
+  try {
+    T.expectEq(
+      defaultRt.dispatchHttp(
+        "POST",
+        "/mutation/setItem",
+        Map[],
+        `{"key":"k","value":1,"extra":true}`,
+      ).status,
+      200,
+    );
+    T.expectEq(
+      defaultRt.dispatchHttp("GET", "/query/getItem?key=k&extra=1").status,
+      200,
+    )
+  } finally {
+    defaultRt.close()
+  };
+
+  // Strict service rejects unknown fields across HTTP query/JSON/stream, callJson, and call,
+  // and documents additionalProperties: false in OpenAPI.
+  b = Skapi.ServiceBuilder::create("strict", "1.0.0", "strict", _ ~>
+    void
+  ).strictParams(true);
+  _ = b
+    .query(
+      "q",
+      "strict query",
+      Array[Skapi.ParamSpec{name => "a", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("a"))),
+    )
+    .mutation(
+      "m",
+      "strict mutation",
+      Array[Skapi.ParamSpec{name => "x", kind => Skapi.PInt()}],
+      (_, _, p) ~> Success(JSON.IntNumber(p.getInt("x"))),
+    )
+    .stream(
+      "s",
+      "strict stream",
+      Array[Skapi.ParamSpec{name => "pfx", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(Array[JSON.String(p.getString("pfx"))]),
+    );
+  strictSvc = b.build();
+  strictDoc = JSON.decode(strictSvc.openApiJson()).expectObject();
+  strictMutSchema = strictDoc["paths"]
+    .expectObject()
+    ["/mutation/m"].expectObject()
+    ["post"].expectObject()
+    ["requestBody"].expectObject()
+    ["content"].expectObject()
+    ["application/json"].expectObject()
+    ["schema"].expectObject();
+  T.expectFalse(strictMutSchema["additionalProperties"].expectBool());
+
+  rt = strictSvc.open{};
+  try {
+    // Known parameters succeed.
+    T.expectEq(rt.dispatchHttp("GET", "/query/q?a=hi").status, 200);
+    T.expectEq(
+      rt.dispatchHttp("POST", "/mutation/m", Map[], `{"x":5}`).status,
+      200,
+    );
+    T.expectEq(rt.dispatchHttp("GET", "/stream/s?pfx=ok").status, 200);
+
+    // Unknown parameters rejected with 400 across all surfaces.
+    rq = rt.dispatchHttp("GET", "/query/q?a=hi&bogus=1");
+    T.expectEq(rq.status, 400);
+    T.expectTrue(rq.body.contains("Unknown parameter 'bogus'"), rq.body);
+
+    rm = rt.dispatchHttp("POST", "/mutation/m", Map[], `{"x":5,"bogus":1}`);
+    T.expectEq(rm.status, 400);
+    T.expectTrue(rm.body.contains("Unknown parameter 'bogus'"), rm.body);
+
+    rs = rt.dispatchHttp("GET", "/stream/s?pfx=ok&extra=1");
+    T.expectEq(rs.status, 400);
+    T.expectTrue(rs.body.contains("Unknown parameter 'extra'"), rs.body);
+
+    rj = rt.callJson("m", `{"x":5,"extra":true}`);
+    T.expectTrue(rj.isFailure());
+    T.expectEq(rj.fromFailure().status, 400);
+
+    rc = rt.call(
+      "q",
+      Skapi.Params(Map["a" => JSON.String("ok"), "extra" => JSON.IntNumber(1)]),
+    );
+    T.expectTrue(rc.isFailure());
+    T.expectEq(rc.fromFailure().status, 400)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiRequestLimitsEnforced(): void {
+  // Negative limit is rejected at build time.
+  badLimitsFailed = false;
+  try {
+    _ = Skapi.ServiceBuilder::create("badlim", "1.0.0", "bad", _ ~> void)
+      .limits(Skapi.RequestLimits{maxBodyBytes => Some(-1)})
+      .build()
+  } catch {
+  | _ -> !badLimitsFailed = true
+  };
+  T.expectTrue(badLimitsFailed);
+
+  // defaultHttp() preset has sensible positive defaults.
+  defLim = Skapi.RequestLimits::defaultHttp();
+  T.expectTrue(defLim.maxPathBytes.isSome());
+  T.expectTrue(defLim.maxQueryBytes.isSome());
+  T.expectTrue(defLim.maxQueryParams.isSome());
+  T.expectTrue(defLim.maxBodyBytes.isSome());
+  T.expectTrue(defLim.maxSseEvents.isSome());
+
+  b = Skapi.ServiceBuilder::create("lim", "1.0.0", "lim", _ ~> void).limits(
+    Skapi.RequestLimits{
+      maxPathBytes => Some(16),
+      maxQueryBytes => Some(12),
+      maxQueryParams => Some(2),
+      maxBodyBytes => Some(24),
+      maxSseEvents => Some(2),
+    },
+  );
+  _ = b
+    .query(
+      "q",
+      "query",
+      Array[Skapi.ParamSpec{name => "t", kind => Skapi.PStringArray()}],
+      (_, _, _) ~> Success(JSON.Bool(true)),
+    )
+    .mutation(
+      "m",
+      "mutation",
+      Array[Skapi.ParamSpec{name => "k", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("k"))),
+    )
+    .stream(
+      "s",
+      "stream",
+      Array[
+        Skapi.ParamSpec{
+          name => "n",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(2)),
+        },
+      ],
+      (_, _, p) ~> {
+        n = p.getInt("n");
+        out = mutable Vector<JSON.Value>[];
+        for (i in Range(0, n)) out.push(JSON.IntNumber(i));
+        Success(out.toArray())
+      },
+    );
+  rt = b.build().open{};
+  try {
+    // Within limits succeeds.
+    T.expectEq(rt.dispatchHttp("GET", "/query/q?t=a&t=b").status, 200);
+    T.expectEq(
+      rt.dispatchHttp("POST", "/mutation/m", Map[], `{"k":"ok"}`).status,
+      200,
+    );
+    T.expectEq(rt.dispatchHttp("GET", "/stream/s?n=2").status, 200);
+
+    // Path exceeding maxPathBytes -> 414 URI Too Long.
+    rPath = rt.dispatchHttp("GET", "/query/abcdefghijklmnop");
+    T.expectEq(rPath.status, 414);
+
+    // Query exceeding maxQueryBytes -> 414 URI Too Long.
+    rQueryLen = rt.dispatchHttp("GET", "/query/q?t=0123456789abc");
+    T.expectEq(rQueryLen.status, 414);
+
+    // Query params exceeding maxQueryParams -> 400 Bad Request (raw and map).
+    rQueryCnt = rt.dispatchHttp("GET", "/query/q?t=1&t=2&t=3");
+    T.expectEq(rQueryCnt.status, 400);
+    rMapCnt = rt.dispatchHttpMulti(
+      "GET",
+      "/query/q",
+      Map["t" => Array["1", "2", "3"]],
+    );
+    T.expectEq(rMapCnt.status, 400);
+
+    // Body exceeding maxBodyBytes -> 413 Payload Too Large (HTTP and callJson).
+    bigBody = `{"k":"012345678901234567890"}`;
+    rBody = rt.dispatchHttp("POST", "/mutation/m", Map[], bigBody);
+    T.expectEq(rBody.status, 413);
+    rCallJson = rt.callJson("m", bigBody);
+    T.expectTrue(rCallJson.isFailure());
+    T.expectEq(rCallJson.fromFailure().status, 413);
+
+    // SSE events exceeding maxSseEvents -> 500 with stream_limit_exceeded code.
+    rSse = rt.dispatchHttp("GET", "/stream/s?n=3");
+    T.expectEq(rSse.status, 500);
+    T.expectTrue(rSse.body.contains("stream_limit_exceeded"), rSse.body)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiSseHeadersAndKeepAliveFormatting(): void {
+  svc = buildDemoService();
+  rt = svc.open{};
+  try {
+    resp = rt.dispatchHttp("GET", "/stream/watchItems");
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.contentType, "text/event-stream");
+    T.expectEq(resp.headers.maybeGet("Cache-Control"), Some("no-cache"));
+    T.expectEq(resp.headers.maybeGet("X-Accel-Buffering"), Some("no"));
+
+    T.expectEq(Skapi.formatSseKeepAlive(), ": keep-alive\n\n");
+    T.expectEq(
+      Skapi.formatSseKeepAlive("ping\r\ndata: injected\rline3"),
+      ": ping\n: data: injected\n: line3\n\n",
+    )
+  } finally {
+    rt.close()
+  }
+}
+
+private class LiveHandles(
+  items: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  doubled: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  other: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+)
+
+private fun buildLiveStreamService(): Skapi.ReactiveService<LiveHandles> {
+  b = Skapi.ServiceBuilder::create(
+    "live-svc",
+    "1.0.0",
+    "Reactive SSE stream service",
+    g ~> {
+      items = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/items/"),
+      );
+      doubled = g.map(
+        items,
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/doubled/"),
+        (_r, writer, key, values) ~> {
+          for (v in values) {
+            writer.set(key, SKStore.IntFile(v.value * 2))
+          }
+        },
+      );
+      other = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/live/other/"),
+      );
+      LiveHandles(items, doubled, other)
+    },
+  );
+  _ = b
+    .mutation(
+      "setItem",
+      "Set item",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.set(
+          h.items,
+          SKStore.SID(p.getString("key")),
+          SKStore.IntFile(p.getInt("value")),
+        );
+        Success(JSON.Bool(true))
+      },
+    )
+    .mutation(
+      "setOther",
+      "Set unrelated directory entry",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.set(
+          h.other,
+          SKStore.SID(p.getString("key")),
+          SKStore.IntFile(p.getInt("value")),
+        );
+        Success(JSON.Bool(true))
+      },
+    )
+    .reactiveStream(
+      "watchDoubled",
+      "Incremental reactive stream of doubled items",
+      Array[],
+      (h, _p) ~> Array[h.doubled.dirName],
+      (ctx, h, _p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            out.push(
+              JSON.Object(
+                Map[
+                  "kind" => JSON.String("snapshot"),
+                  "key" => JSON.String(sid.value),
+                  "doubled" => JSON.IntNumber(v.value),
+                ],
+              ),
+            )
+          )
+        };
+        Success(out.toArray())
+      },
+      (ctx, h, _p, sinceTick) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        changedKeys = dir.data.getChangesAfter(sinceTick);
+        out = mutable Vector<JSON.Value>[];
+        for (k in changedKeys) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            out.push(
+              JSON.Object(
+                Map[
+                  "kind" => JSON.String("delta"),
+                  "key" => JSON.String(sid.value),
+                  "doubled" => JSON.IntNumber(v.value),
+                ],
+              ),
+            )
+          )
+        };
+        Success(out.toArray())
+      },
+    );
+  b.build()
+}
+
+@test
+fun testSkapiLiveReactiveSseDeliveryBackpressureAndCancellation(): void {
+  svc = buildLiveStreamService();
+  rt = svc.open{};
+  try {
+    _ = rt.callJson("setItem", `{"key":"a","value":3}`).fromSuccess();
+
+    // 1. Live chunked HTTP SSE stream receives initial snapshot, incremental
+    //    deltas only for watched dirs, and keep-alive comments.
+    chunks = mutable Vector<String>[];
+    started = rt
+      .dispatchHttpStream("GET", "/stream/watchDoubled", chunk -> {
+        chunks.push(chunk);
+        Skapi.StreamContinue()
+      }){
+        options => Skapi.SseSubscriptionOptions{keepAliveComment => Some("hb")},
+      }
+      .fromSuccess();
+    T.expectEq(started.status, 200);
+    T.expectEq(started.contentType, "text/event-stream");
+    T.expectEq(started.headers.maybeGet("Cache-Control"), Some("no-cache"));
+    T.expectEq(started.headers.maybeGet("X-Accel-Buffering"), Some("no"));
+    T.expectEq(rt.activeStreamCount(), 1);
+    T.expectEq(chunks.size(), 1);
+    T.expectTrue(chunks[0].contains(`"kind": "snapshot"`), chunks[0]);
+    T.expectTrue(chunks[0].contains(`"doubled": 6`), chunks[0]);
+
+    // Unrelated directory write must NOT emit any chunk.
+    _ = rt.callJson("setOther", `{"key":"z","value":99}`).fromSuccess();
+    T.expectEq(chunks.size(), 1);
+
+    // Watched directory mutation pushes an incremental delta chunk.
+    _ = rt.callJson("setItem", `{"key":"b","value":5}`).fromSuccess();
+    T.expectEq(chunks.size(), 2);
+    T.expectTrue(chunks[1].contains(`"kind": "delta"`), chunks[1]);
+    T.expectTrue(chunks[1].contains(`"key": "b"`), chunks[1]);
+    T.expectTrue(chunks[1].contains(`"doubled": 10`), chunks[1]);
+
+    // Direct transaction commit is picked up by pollStreams().
+    rt.transaction((tx, h) ~>
+      tx.set(h.items, SKStore.SID("c"), SKStore.IntFile(8))
+    );
+    T.expectEq(chunks.size(), 2);
+    rt.pollStreams();
+    T.expectEq(chunks.size(), 3);
+    T.expectTrue(chunks[2].contains(`"key": "c"`), chunks[2]);
+    T.expectTrue(chunks[2].contains(`"doubled": 16`), chunks[2]);
+
+    // Keep-alive comment delivery.
+    T.expectEq(rt.sendStreamKeepAlives(), 1);
+    T.expectEq(chunks.size(), 4);
+    T.expectEq(chunks[3], ": hb\n\n");
+
+    // Cancel unregisters cleanly; subsequent mutations deliver nothing.
+    started.subscription.cancel();
+    T.expectTrue(started.subscription.isClosed());
+    T.expectEq(rt.activeStreamCount(), 0);
+    _ = rt.callJson("setItem", `{"key":"d","value":1}`).fromSuccess();
+    T.expectEq(chunks.size(), 4);
+
+    // 2. Backpressure: pause mid-snapshot, coalesce mutations while paused,
+    //    then drain buffered chunks and catch up on resume().
+    bpChunks = mutable Vector<String>[];
+    bpPause = mutable Ref(true);
+    bpSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), chunk -> {
+        bpChunks.push(chunk);
+        if (bpPause.get()) Skapi.StreamBackpressure() else {
+          Skapi.StreamContinue()
+        }
+      }){options => Skapi.SseSubscriptionOptions{maxPendingChunks => 16}}
+      .fromSuccess();
+    T.expectTrue(bpSub.isPaused());
+    T.expectEq(bpChunks.size(), 1);
+    T.expectTrue(bpSub.pendingCount() >= 3);
+
+    // Mutations while paused coalesce without growing pending chunks.
+    pendingBefore = bpSub.pendingCount();
+    _ = rt.callJson("setItem", `{"key":"e","value":11}`).fromSuccess();
+    _ = rt.callJson("setItem", `{"key":"f","value":12}`).fromSuccess();
+    T.expectEq(bpSub.pendingCount(), pendingBefore);
+
+    // Resume drains buffered snapshot chunks then delivers coalesced delta for e & f.
+    bpPause.set(false);
+    T.expectTrue(bpSub.resume());
+    T.expectFalse(bpSub.isPaused());
+    T.expectEq(bpSub.pendingCount(), 0);
+    joined = bpChunks.join("");
+    T.expectTrue(joined.contains(`"key": "e"`), joined);
+    T.expectTrue(joined.contains(`"doubled": 24`), joined);
+    bpSub.cancel();
+
+    // 3. Backpressure overflow (maxPendingChunks == 0) cancels subscription.
+    ovSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), _ ->
+        Skapi.StreamBackpressure()
+      ){options => Skapi.SseSubscriptionOptions{maxPendingChunks => 0}}
+      .fromSuccess();
+    T.expectTrue(ovSub.isClosed());
+    T.expectEq(rt.activeStreamCount(), 0);
+
+    // 4. Disconnect cancellation (`StreamClosed()`) stops delivery immediately.
+    discCount = mutable Ref(0);
+    discSub = rt
+      .subscribeStream("watchDoubled", Skapi.Params::empty(), _ -> {
+        discCount.set(discCount.get() + 1);
+        Skapi.StreamClosed()
+      })
+      .fromSuccess();
+    T.expectTrue(discSub.isClosed());
+    T.expectEq(discCount.get(), 1);
+    T.expectEq(rt.activeStreamCount(), 0);
+
+    // 5. HTTP error cases on dispatchHttpStream (405, 404).
+    T.expectEq(
+      rt
+        .dispatchHttpStream("POST", "/stream/watchDoubled", _ ->
+          Skapi.StreamContinue()
+        )
+        .fromFailure().status,
+      405,
+    );
+    T.expectEq(
+      rt
+        .dispatchHttpStream("GET", "/stream/noSuchStream", _ ->
+          Skapi.StreamContinue()
+        )
+        .fromFailure().status,
+      404,
+    );
+
+    // 6. SKStore.Context.subscribe / notifyAll via subscribeStreamCmd.
+    T.expectTrue(
+      rt
+        .subscribeStreamCmd(
+          "cmd-sess-1",
+          "watchDoubled",
+          Skapi.Params::empty(),
+          _ ~> Skapi.StreamContinue(),
+        ){emitInitialSnapshot => false}
+        .isSuccess(),
+    );
+    rt.transaction((tx, h) ~>
+      tx.set(h.items, SKStore.SID("g"), SKStore.IntFile(20))
+    );
+    rt.unsubscribeStreamCmd("cmd-sess-1")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSkapiEmbeddedCAbiHandleRegistryAndErrorMarshaling(): void {
+  svc = buildDemoService();
+  svcAlias = `abi_demo_${Time.time_ns()}`;
+  Skapi.registerEmbeddedService(svc, Some(svcAlias));
+  try {
+    // 1. Service appears in skapi_list_services.
+    listEnv = JSON.decode(Skapi.abiListServices()).expectObject();
+    T.expectTrue(listEnv["ok"].expectBool());
+    T.expectTrue(
+      listEnv["result"].expectArray().value.any(v ->
+        v.expectString() == svcAlias
+      ),
+    );
+
+    // 2. Opening unknown service or reserved/whitespace slot returns structured errors.
+    badSvc = JSON.decode(Skapi.abiOpen("no_such_svc", "", "")).expectObject();
+    T.expectFalse(badSvc["ok"].expectBool());
+    T.expectEq(badSvc["error"].expectObject()["status"].expectInt(), 404);
+
+    badSlot = JSON.decode(Skapi.abiOpen(svcAlias, "", "   ")).expectObject();
+    T.expectFalse(badSlot["ok"].expectBool());
+    T.expectEq(badSlot["error"].expectObject()["status"].expectInt(), 400);
+
+    reservedSlot = JSON.decode(
+      Skapi.abiOpen(svcAlias, "", "__skapi_embedded_registry__"),
+    ).expectObject();
+    T.expectFalse(reservedSlot["ok"].expectBool());
+    T.expectEq(reservedSlot["error"].expectObject()["status"].expectInt(), 400);
+
+    // 3. Open an owned in-memory handle, run mutations/queries across localGC(),
+    //    check HTTP dispatch + OpenAPI + sanitized 500 error marshaling.
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    T.expectTrue(hid.toInt() > 0);
+
+    mEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "setItem", `{"key":"k1","value":21}`),
+    ).expectObject();
+    T.expectTrue(mEnv["ok"].expectBool());
+    T.expectEq(mEnv["result"].expectObject()["stored"].expectInt(), 21);
+
+    // Force local GC to verify persistent-heap rooting survives across calls.
+    localGC();
+
+    qEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"k1"}`),
+    ).expectObject();
+    T.expectTrue(qEnv["ok"].expectBool());
+    T.expectEq(qEnv["result"].expectObject()["doubled"].expectInt(), 42);
+
+    // Structured error marshaling: 404 preserved, 500 internal error sanitized.
+    nfEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"missing"}`),
+    ).expectObject();
+    T.expectFalse(nfEnv["ok"].expectBool());
+    T.expectEq(nfEnv["error"].expectObject()["status"].expectInt(), 404);
+
+    boomEnv = JSON.decode(
+      Skapi.abiCallJson(hid, "boomQuery", "{}"),
+    ).expectObject();
+    T.expectFalse(boomEnv["ok"].expectBool());
+    T.expectEq(boomEnv["error"].expectObject()["status"].expectInt(), 500);
+    T.expectFalse(
+      boomEnv["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("secret:/internal/path/boom"),
+    );
+
+    // HTTP dispatch and OpenAPI over C-ABI.
+    httpEnv = JSON.decode(
+      Skapi.abiDispatchHttp(hid, "GET", "/stream/watchItems", ""),
+    ).expectObject();
+    T.expectTrue(httpEnv["ok"].expectBool());
+    httpRes = httpEnv["result"].expectObject();
+    T.expectEq(httpRes["status"].expectInt(), 200);
+    T.expectEq(httpRes["contentType"].expectString(), "text/event-stream");
+    T.expectEq(
+      httpRes["headers"].expectObject()["Cache-Control"].expectString(),
+      "no-cache",
+    );
+    T.expectTrue(httpRes["body"].expectString().contains(`"doubled": 42`));
+
+    oaEnv = JSON.decode(Skapi.abiOpenApiJson(hid)).expectObject();
+    T.expectTrue(oaEnv["ok"].expectBool());
+    T.expectEq(
+      oaEnv["result"].expectObject()["openapi"].expectString(),
+      "3.1.0",
+    );
+
+    // 4. Close handle, verify double-close and use-after-close return 404 cleanly.
+    closeEnv = JSON.decode(Skapi.abiClose(hid)).expectObject();
+    T.expectTrue(closeEnv["ok"].expectBool());
+    T.expectTrue(closeEnv["result"].expectObject()["closed"].expectBool());
+
+    closeAgain = JSON.decode(Skapi.abiClose(hid)).expectObject();
+    T.expectFalse(closeAgain["ok"].expectBool());
+    T.expectEq(closeAgain["error"].expectObject()["status"].expectInt(), 404);
+
+    afterClose = JSON.decode(
+      Skapi.abiCallJson(hid, "getItem", `{"key":"k1"}`),
+    ).expectObject();
+    T.expectFalse(afterClose["ok"].expectBool());
+    T.expectEq(afterClose["error"].expectObject()["status"].expectInt(), 404);
+
+    // 5. Explicit named slot survives close/reopen across separate handles.
+    sharedSlot = `abi_shared_${Time.time_ns()}`;
+    try {
+      h1 = UInt32::truncate(
+        JSON.decode(Skapi.abiOpen(svcAlias, "", sharedSlot))
+          .expectObject()
+          ["result"].expectObject()
+          ["handle"].expectInt(),
+      );
+      _ = JSON.decode(
+        Skapi.abiCallJson(h1, "setItem", `{"key":"shared","value":9}`),
+      ).expectObject();
+      _ = Skapi.abiClose(h1);
+
+      h2 = UInt32::truncate(
+        JSON.decode(Skapi.abiOpen(svcAlias, "", sharedSlot))
+          .expectObject()
+          ["result"].expectObject()
+          ["handle"].expectInt(),
+      );
+      q2 = JSON.decode(
+        Skapi.abiCallJson(h2, "getItem", `{"key":"shared"}`),
+      ).expectObject();
+      T.expectTrue(q2["ok"].expectBool());
+      T.expectEq(q2["result"].expectObject()["doubled"].expectInt(), 18);
+      _ = Skapi.abiClose(h2)
+    } finally {
+      SKStore.removeNamedContext(sharedSlot)
+    }
+  } finally {
+    unreg = JSON.decode(Skapi.abiUnregisterService(svcAlias)).expectObject();
+    T.expectTrue(unreg["ok"].expectBool());
+    T.expectTrue(unreg["result"].expectObject()["removed"].expectBool())
+  }
+}
+
+private fun buildWave8DemoService(): Skapi.ReactiveService<DemoHandles> {
+  b = Skapi.ServiceBuilder::create(
+    "demo-service",
+    "1.0.0",
+    "Demo reactive service",
+    g ~> {
+      items = g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/demo/items/"),
+      );
+      doubled = g.map(
+        items,
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/demo/doubled/"),
+        (_r, writer, key, values) ~> {
+          for (v in values) {
+            writer.set(key, SKStore.IntFile(v.value * 2))
+          }
+        },
+      );
+      DemoHandles(items, doubled)
+    },
+  );
+  _ = b
+    .withAuth(hdrs ~> {
+      // Normalized lowercase headers from dispatchHttp.
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer admin-token") ->
+        Success(Skapi.Principal("alice", Array["admin"]))
+      | Some("Bearer user-token") ->
+        Success(Skapi.Principal("bob", Array["reader"]))
+      | Some("Bearer other-token") ->
+        Success(Skapi.Principal("carol", Array["reader"]))
+      | _ ->
+        Failure(Skapi.ServiceError::unauthorized("Invalid or missing token"))
+      }
+    })
+    .mutationResponse(
+      "createItem",
+      "Create an item and return 201 Created",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+        Skapi.ParamSpec{
+          name => "value",
+          kind => Skapi.PInt(),
+          required => true,
+          description => "Item integer value",
+        },
+        Skapi.ParamSpec{
+          name => "failAfterWrite",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+          description => "If true, abort after writing to test rollback",
+        },
+      ],
+      (tx, h, p) ~> {
+        k = p.getString("key");
+        v = p.getInt("value");
+        tx.set(h.items, SKStore.SID(k), SKStore.IntFile(v));
+        if (p.getBool("failAfterWrite")) {
+          return Failure(Skapi.ServiceError::conflict("aborted after write"))
+        };
+        Success(
+          Skapi.OpResponse::created(
+            JSON.Object(
+              Map["key" => JSON.String(k), "stored" => JSON.IntNumber(v)],
+            ),
+            Some(`/items/${Skapi.percentEncodePathSegment(k)}`),
+          ),
+        )
+      },
+    ){httpMethod => "POST", httpPath => Some("/items"), defaultStatus => 201}
+    .mutation(
+      "pingOptional",
+      "Mutation with only optional parameters",
+      Array[
+        Skapi.ParamSpec{
+          name => "enabled",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(true)),
+          description => "Enabled toggle",
+        },
+        Skapi.ParamSpec{
+          name => "label",
+          kind => Skapi.PString(),
+          required => true,
+          defaultValue => Some(JSON.String("def")),
+          description => "Label with default",
+        },
+      ],
+      (_tx, _h, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "enabled" => JSON.Bool(p.getBool("enabled")),
+              "label" => JSON.String(p.getString("label")),
+            ],
+          ),
+        )
+      ,
+    )
+    .mutationResponse(
+      "deleteItem",
+      "Delete an item by path param and return 204 No Content",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+      ],
+      (tx, h, p) ~> {
+        tx.remove(h.items, SKStore.SID(p.getString("key")));
+        Success(Skapi.OpResponse::noContent())
+      },
+    ){
+      httpMethod => "DELETE",
+      httpPath => Some("/items/{key}"),
+      defaultStatus => 204,
+      requiredRoles => Array["admin"],
+    }
+    .query(
+      "getItem",
+      "Read the reactive doubled value for a key (by path param)",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item key",
+        },
+      ],
+      (ctx, h, p) ~> {
+        k = p.getString("key");
+        who = p.principal.map(pr -> pr.subject).default("anon");
+        h.doubled.unsafeMaybeGet(ctx, SKStore.SID(k)) match {
+        | None() ->
+          Failure(Skapi.ServiceError::notFound(`Item '${k}' not found`))
+        | Some(v) ->
+          Success(
+            JSON.Object(
+              Map[
+                "key" => JSON.String(k),
+                "doubled" => JSON.IntNumber(v.value),
+                "who" => JSON.String(who),
+              ],
+            ),
+          )
+        }
+      },
+    ){httpPath => Some("/items/{key}")}
+    .query(
+      "echoTags",
+      "Echo string array tags and optional note",
+      Array[
+        Skapi.ParamSpec{
+          name => "tags",
+          kind => Skapi.PStringArray(),
+          description => "Tag list",
+        },
+        Skapi.ParamSpec{
+          name => "note",
+          kind => Skapi.PString(),
+          description => "Optional note",
+        },
+      ],
+      (_ctx, _h, p) ~>
+        Success(
+          JSON.Object(
+            Map[
+              "tags" => JSON.Array(
+                Vector::createFromItems(
+                  p.getStringArray("tags").map(s ->
+                    (JSON.String(s) : JSON.Value)
+                  ),
+                ),
+              ),
+              "note" => JSON.String(p.maybeGetString("note").default("none")),
+            ],
+          ),
+        )
+      ,
+    )
+    .query(
+      "boomQuery",
+      "Throws an internal exception",
+      Array[],
+      (_ctx, _h, _p) ~> {
+        invariant_violation("secret:/internal/path/boom")
+      },
+    )
+    .queryResponse(
+      "exportCsv",
+      "Export doubled items as text/csv",
+      Array[],
+      (ctx, h, _p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        lines = mutable Vector<String>["key,doubled"];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+            lines.push(`${sid.value},${v.value}`)
+          )
+        };
+        Success(Skapi.OpResponse::raw(lines.toArray().join("\n"), "text/csv"))
+      },
+    ){httpPath => Some("/export.csv")}
+    .asyncMutation(
+      "reindex",
+      "Kick off an asynchronous reindex job returning 202 Accepted",
+      Array[
+        Skapi.ParamSpec{
+          name => "scope",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("all")),
+          description => "Reindex scope",
+        },
+      ],
+      (_tx, _h, _p, jobId) ~> Success(Skapi.OpResponse::accepted(jobId)),
+    ){requireAuth => true}
+    .stream(
+      "watchItems",
+      "Stream current doubled items (honoring Last-Event-ID cursor)",
+      Array[],
+      (ctx, h, p) ~> {
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        cursor = p.lastEventId;
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          if (cursor.isNone() || sid.value > cursor.fromSome()) {
+            h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+              out.push(
+                JSON.Object(
+                  Map[
+                    "key" => JSON.String(sid.value),
+                    "doubled" => JSON.IntNumber(v.value),
+                  ],
+                ),
+              )
+            )
+          }
+        };
+        Success(out.toArray())
+      },
+    )
+    .stream(
+      "watchPrefix",
+      "Stream items whose key starts with prefix",
+      Array[
+        Skapi.ParamSpec{
+          name => "prefix",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Key prefix",
+        },
+      ],
+      (ctx, h, p) ~> {
+        prefix = p.getString("prefix");
+        dir = ctx.unsafeGetEagerDir(h.doubled.dirName);
+        out = mutable Vector<JSON.Value>[];
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          if (sid.value.startsWith(prefix)) {
+            h.doubled.unsafeMaybeGet(ctx, sid).each(v ->
+              out.push(
+                JSON.Object(
+                  Map[
+                    "key" => JSON.String(sid.value),
+                    "doubled" => JSON.IntNumber(v.value),
+                  ],
+                ),
+              )
+            )
+          }
+        };
+        Success(out.toArray())
+      },
+    );
+  b.build()
+}
+
+@test
+fun testSkapiRichHttpAuthSseAndAsyncJobs(): void {
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    // 1. Built-in GET /health + OpenAPI 3.1 (including path params & security).
+    health = rt.dispatchHttp("GET", "/health");
+    T.expectEq(health.status, 200);
+    T.expectTrue(health.body.contains(`"status": "ok"`));
+
+    specResp = rt.dispatchHttp("get", "/openapi.json");
+    T.expectEq(specResp.status, 200);
+    T.expectEq(specResp.contentType, "application/json");
+    specDoc = JSON.decode(specResp.body).expectObject();
+    T.expectEq(specDoc["openapi"].expectString(), "3.1.0");
+    T.expectTrue(specResp.body.contains(`"bearerAuth"`));
+    T.expectTrue(specResp.body.contains(`"security"`));
+    T.expectTrue(specResp.body.contains(`"/items/{key}"`));
+    T.expectTrue(specResp.body.contains(`"in": "path"`));
+
+    // Rollback atomicity.
+    aborted = rt.callJson(
+      "createItem",
+      `{"key":"rolled_back","value":99,"failAfterWrite":true}`,
+    );
+    T.expectTrue(aborted.isFailure());
+    T.expectEq(aborted.fromFailure().status, 409);
+    rbCheck = rt.callJson("getItem", `{"key":"rolled_back"}`);
+    T.expectTrue(rbCheck.isFailure());
+    T.expectEq(rbCheck.fromFailure().status, 404);
+
+    // 2. 201 Created + Location + 415 Unsupported Media Type + 405 Method Not Allowed.
+    badCt = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"a","value":21}`,
+      "text/plain",
+    );
+    T.expectEq(badCt.status, 415);
+
+    badMethod = rt.dispatchHttp("PATCH", "/items");
+    T.expectEq(badMethod.status, 405);
+    T.expectTrue(badMethod.headers.containsKey("Allow"));
+
+    created = rt.dispatchHttp(
+      "POST",
+      "/items",
+      Map[],
+      `{"key":"a","value":21}`,
+    );
+    T.expectEq(created.status, 201);
+    T.expectEq(created.headers.maybeGet("Location"), Some("/items/a"));
+
+    // 3. Path param routing + Principal propagation + case-insensitive headers.
+    gotAnon = rt.dispatchHttp("GET", "/items/a");
+    T.expectEq(gotAnon.status, 200);
+    T.expectEq(gotAnon.body, `{"key": "a", "doubled": 42, "who": "anon"}`);
+
+    gotAuth = rt.dispatchHttp(
+      "GET",
+      "/items/a",
+      Map[],
+      "",
+      "application/json",
+      Map["aUtHoRiZaTiOn" => "Bearer user-token"],
+    );
+    T.expectEq(gotAuth.status, 200);
+    T.expectEq(gotAuth.body, `{"key": "a", "doubled": 42, "who": "bob"}`);
+
+    (code1, out1) = rt.runCliArgs(
+      Array["createItem", "--key", "b", "--value", "7"],
+    );
+    T.expectEq(code1, 0);
+    T.expectTrue(out1.contains(`"stored": 7`));
+
+    // 4. Custom Content-Type (text/csv) & SSE stream with Last-Event-ID cursor.
+    csvResp = rt.dispatchHttp("GET", "/export.csv");
+    T.expectEq(csvResp.status, 200);
+    T.expectEq(csvResp.contentType, "text/csv");
+    T.expectTrue(csvResp.body.contains("a,42"));
+
+    streamResumed = rt.dispatchHttp(
+      "GET",
+      "/stream/watchItems",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "a"],
+    );
+    T.expectEq(streamResumed.status, 200);
+    T.expectEq(streamResumed.contentType, "text/event-stream");
+    T.expectFalse(streamResumed.body.contains(`"key": "a"`));
+    T.expectTrue(streamResumed.body.contains(`"key": "b"`));
+
+    // 5. Auth (401 / 403) + 204 No Content via DELETE /items/{key}.
+    unauth = rt.dispatchHttp("DELETE", "/items/b");
+    T.expectEq(unauth.status, 401);
+    T.expectEq(unauth.headers.maybeGet("WWW-Authenticate"), Some("Bearer"));
+
+    forbid = rt.dispatchHttp(
+      "DELETE",
+      "/items/b",
+      Map[],
+      "",
+      "application/json",
+      Map["authorization" => "Bearer user-token"],
+    );
+    T.expectEq(forbid.status, 403);
+
+    delResp = rt.dispatchHttp(
+      "DELETE",
+      "/items/b",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(delResp.status, 204);
+    T.expectEq(delResp.body, "");
+    T.expectEq(delResp.contentType, "");
+    T.expectEq(rt.dispatchHttp("GET", "/items/b").status, 404);
+
+    // 405 Allow header on multi-method path /items/{key}.
+    r405Items = rt.dispatchHttp("POST", "/items/a");
+    T.expectEq(r405Items.status, 405);
+    allowItems = r405Items.headers.maybeGet("Allow").default("");
+    T.expectTrue(allowItems.contains("GET"));
+    T.expectTrue(allowItems.contains("DELETE"));
+
+    // 6. Async mutation -> Ksuid jobId, 202 Accepted, owner-protected GET /jobs/<id>.
+    acc = rt.dispatchHttp(
+      "POST",
+      "/mutation/reindex",
+      Map[],
+      `{"scope":"full"}`,
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(acc.status, 202);
+    loc = acc.headers.maybeGet("Location").fromSome();
+    T.expectTrue(loc.startsWith("/jobs/"));
+    jobId = loc.stripPrefix("/jobs/");
+    T.expectTrue(jobId.length() > 10);
+
+    T.expectEq(rt.dispatchHttp("GET", loc).status, 401);
+    T.expectEq(
+      rt.dispatchHttp(
+        "GET",
+        loc,
+        Map[],
+        "",
+        "application/json",
+        Map["Authorization" => "Bearer other-token"],
+      ).status,
+      403,
+    );
+    ownerResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer user-token"],
+    );
+    T.expectEq(ownerResp.status, 200);
+    T.expectTrue(ownerResp.body.contains(`"owner": "bob"`));
+
+    T.expectTrue(
+      rt.completeJob(jobId, JSON.Object(Map["indexed" => JSON.IntNumber(12)])),
+    );
+    adminResp = rt.dispatchHttp(
+      "GET",
+      loc,
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer admin-token"],
+    );
+    T.expectEq(adminResp.status, 200);
+    T.expectTrue(adminResp.body.contains(`"status": "done"`));
+    T.expectTrue(adminResp.body.contains(`"indexed": 12`))
+  } finally {
+    rt.close()
   }
 }
 
@@ -856,7 +2507,7 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
   });
 
   // 2. Demo service restored regressions + OpenAPI structure + Ksuid + job terminals.
-  svc = buildDemoService();
+  svc = buildWave8DemoService();
   rt = svc.open{};
   try {
     // OpenAPI structure: `/items/{key}` merges `get` & `delete`, and 204 omits `content`.
@@ -993,14 +2644,7 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
     rt.close()
   };
 
-  // 3. Dedicated edge-case service:
-  //    - Route precedence (static beats param even when param registered first)
-  //    - Subroute `POST /jobs/{id}/cancel` not hijacked by built-in `/jobs/<id>`
-  //    - 204 via `mutation(...){defaultStatus => 204}` strips body & Content-Type
-  //    - CRLF header injection rejected with sanitized 500
-  //    - `AuthProvider` using `X-API-Key` (no Authorization header) on optional route
-  //    - AsyncMutation rollback on Failure leaves no job record
-  //    - Fail-closed `GET /jobs/<id>` when job has owner but runtime has no authProvider
+  // 3. Dedicated edge-case service.
   bEdge = Skapi.ServiceBuilder::create("edge-svc", "1.0.0", "Edge cases", g ~>
     g.input(
       SKStore.SID::keyType,
@@ -1065,7 +2709,9 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
           Skapi.JsonResponse(
             JSON.Null(),
             200,
-            Map["X-Test" => `ok${String::fromChars(Array[Char::fromCode(127)])}`],
+            Map[
+              "X-Test" => `ok${String::fromChars(Array[Char::fromCode(127)])}`,
+            ],
           ),
         )
       ,
@@ -1104,11 +2750,7 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
       "echoLastEvent",
       "Stream without explicit since parameter",
       Array[],
-      (_, _, p) ~>
-        Success(
-          Array[JSON.String(p.lastEventId.default("none"))],
-        )
-      ,
+      (_, _, p) ~> Success(Array[JSON.String(p.lastEventId.default("none"))]),
     )
     .query(
       "hasEdgeData",
@@ -1237,24 +2879,18 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
     ){httpMethod => "POST", httpPath => Some("/jobs/{id}")}
   });
   expectBuildFails(b -> {
-    _ = b.query(
-      "latestJob",
-      "collides with /jobs/<seg>",
-      Array[],
-      (_, _, _) ~> Success(JSON.Null()),
+    _ = b.query("latestJob", "collides with /jobs/<seg>", Array[], (_, _, _) ~>
+      Success(JSON.Null())
     ){httpPath => Some("/jobs/latest")}
   });
   expectBuildFails(b -> {
-    _ = b.mutation(
-      "postHealth",
-      "collides with /health",
-      Array[],
-      (_, _, _) ~> Success(JSON.Null()),
+    _ = b.mutation("postHealth", "collides with /health", Array[], (_, _, _) ~>
+      Success(JSON.Null())
     ){httpMethod => "POST", httpPath => Some("/health")}
   });
 
   // `POST /items` percent-encodes spaces in the Location header.
-  demoRt = buildDemoService().open{};
+  demoRt = buildWave8DemoService().open{};
   try {
     rLoc = demoRt.dispatchHttp(
       "POST",
@@ -1295,6 +2931,522 @@ fun testSkapiHttpAsyncReviewEdgeCases(): void {
     T.expectEq(anonJobResp.headers.maybeGet("WWW-Authenticate"), Some("Bearer"))
   } finally {
     noAuthRt.close()
+  }
+}
+
+@test
+fun testWave8DispatchHttpStreamAuthRoutingAndCursor(): void {
+  b = Skapi.ServiceBuilder::create("stream-sec", "1.0.0", "stream sec", _ ~> 0);
+  _ = b
+    .strictParams(true)
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer user-tok") -> Success(Skapi.Principal("alice"))
+      | Some("Bearer admin-tok") ->
+        Success(Skapi.Principal("root", Array["admin"]))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .stream(
+      "roomEvents",
+      "Protected room stream",
+      Array[Skapi.ParamSpec{name => "room", kind => Skapi.PString()}],
+      (_, _, params) ~> {
+        who = params.principal.map(p -> p.subject).default("anon");
+        cursor = params.lastEventId.default("none");
+        Success(
+          Array[
+            JSON.Object(
+              Map[
+                "room" => JSON.String(params.getString("room")),
+                "who" => JSON.String(who),
+                "cursor" => JSON.String(cursor),
+              ],
+            ),
+          ],
+        )
+      },
+    ){
+    httpPath => Some("/rooms/{room}/events"),
+    requireAuth => true,
+    requiredRoles => Array["admin"],
+  };
+
+  rt = b.build().open{};
+  try {
+    chunks = mutable Vector<String>[];
+    // 1. Unauthenticated request must be rejected with 401 (never bypass auth).
+    r401 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    });
+    r401 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 401);
+      T.expectEq(resp.headers.maybeGet("WWW-Authenticate"), Some("Bearer"))
+    | Success _ -> T.fail("Expected 401 on unauthenticated dispatchHttpStream")
+    };
+    T.expectTrue(chunks.isEmpty());
+
+    // 2. Authenticated user lacking 'admin' role must be rejected with 403.
+    r403 = rt.dispatchHttpStream("GET", "/rooms/alpha/events", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){headers => Map["Authorization" => "Bearer user-tok"]};
+    r403 match {
+    | Failure(resp) -> T.expectEq(resp.status, 403)
+    | Success _ ->
+      T.fail("Expected 403 on unauthorized role in dispatchHttpStream")
+    };
+
+    // 3. Wrong method returns 405 with Allow: GET.
+    r405 = rt.dispatchHttpStream("POST", "/rooms/alpha/events", _ ->
+      Skapi.StreamContinue()
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r405 match {
+    | Failure(resp) ->
+      T.expectEq(resp.status, 405);
+      T.expectEq(resp.headers.maybeGet("Allow"), Some("GET"))
+    | Success _ -> T.fail("Expected 405 on POST to GET stream")
+    };
+
+    // 4. Duplicate ?since= HPP must be rejected with 400.
+    r400 = rt.dispatchHttpStream(
+      "GET",
+      "/rooms/alpha/events?since=1&since=2",
+      _ -> Skapi.StreamContinue(),
+    ){headers => Map["Authorization" => "Bearer admin-tok"]};
+    r400 match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ ->
+      T.fail("Expected 400 on duplicate ?since= in dispatchHttpStream")
+    };
+
+    // 5. Authorized admin with custom path template & Last-Event-ID succeeds
+    //    (and Last-Event-ID overrides ?since= even under strictParams).
+    rOk = rt.dispatchHttpStream("GET", "/rooms/room%201/events?since=q1", c -> {
+      chunks.push(c);
+      Skapi.StreamContinue()
+    }){
+      headers => Map[
+        "Authorization" => "Bearer admin-tok",
+        "Last-Event-ID" => "hdr-42",
+      ],
+    };
+    rOk match {
+    | Failure(resp) ->
+      T.fail(
+        `Expected 200 on authorized dispatchHttpStream, got ${resp.status}`,
+      )
+    | Success(started) ->
+      T.expectEq(started.status, 200);
+      T.expectEq(started.contentType, "text/event-stream");
+      T.expectEq(chunks.size(), 1);
+      T.expectTrue(chunks[0].contains(`"room": "room 1"`));
+      T.expectTrue(chunks[0].contains(`"who": "root"`));
+      T.expectTrue(chunks[0].contains(`"cursor": "hdr-42"`));
+      started.subscription.cancel()
+    }
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AuthProviderExceptionsAndDuplicateHeaders(): void {
+  b = Skapi.ServiceBuilder::create("auth-err", "1.0.0", "auth err", _ ~> 0);
+  _ = b
+    .withAuth(hdrs ~> {
+      hdrs.maybeGet("authorization") match {
+      | Some("Bearer crash") ->
+        invariant_violation("secret-jwt-key:/etc/keys/jwt.pem")
+      | Some("Bearer throw-403") ->
+        throw Skapi.ServiceError::forbidden("Token revoked")
+      | Some("Bearer ok") -> Success(Skapi.Principal("alice"))
+      | _ -> Failure(Skapi.ServiceError::unauthorized("Missing token"))
+      }
+    })
+    .query("secret", "Protected query", Array[], (_, _, _) ~>
+      Success(JSON.String("ok"))
+    ){requireAuth => true}
+    .stream("events", "Protected stream", Array[], (_, _, _) ~>
+      Success(Array[JSON.String("ev")])
+    ){requireAuth => true};
+
+  rt = b.build().open{};
+  try {
+    // 1. Unexpected exception thrown by AuthProvider must return sanitized 500
+    //    (never crash HTTP dispatch or leak internal secret).
+    r500 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(r500.status, 500);
+    T.expectFalse(r500.body.contains("secret-jwt-key"));
+
+    // 2. Same on GET /jobs/<id>.
+    j500 = rt.dispatchHttp(
+      "GET",
+      "/jobs/any-id",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer crash"],
+    );
+    T.expectEq(j500.status, 500);
+    T.expectFalse(j500.body.contains("secret-jwt-key"));
+
+    // 3. Thrown ServiceError from AuthProvider preserves its status/message.
+    r403 = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer throw-403"],
+    );
+    T.expectEq(r403.status, 403);
+    T.expectTrue(r403.body.contains("Token revoked"));
+
+    // 4. Duplicate case-insensitive security/framing headers rejected with 400
+    //    on both dispatchHttp and dispatchHttpStream.
+    rDupAuth = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map["Authorization" => "Bearer ok", "authorization" => "Bearer evil"],
+    );
+    T.expectEq(rDupAuth.status, 400);
+
+    rDupCt = rt.dispatchHttp(
+      "GET",
+      "/query/secret",
+      Map[],
+      "",
+      "application/json",
+      Map[
+        "Authorization" => "Bearer ok",
+        "Content-Type" => "application/json",
+        "content-type" => "text/plain",
+      ],
+    );
+    T.expectEq(rDupCt.status, 400);
+
+    sDup = rt.dispatchHttpStream("GET", "/stream/events", _ ->
+      Skapi.StreamContinue()
+    ){
+      headers => Map[
+        "Authorization" => "Bearer ok",
+        "Last-Event-ID" => "1",
+        "last-event-id" => "2",
+      ],
+    };
+    sDup match {
+    | Failure(resp) -> T.expectEq(resp.status, 400)
+    | Success _ -> T.fail("Expected 400 on duplicate Last-Event-ID header")
+    }
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8ValidationStatusBoundsAndContentType(): void {
+  // 1. ServiceBuilder.build() rejects empty/CRLF httpMethod.
+  for (badMethod in Array["", "GET\r\nX-Evil: 1", "GET POST"]) {
+    b = Skapi.ServiceBuilder::create("badm", "1.0.0", "badm", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpMethod => badMethod,
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 2. ServiceBuilder.build() rejects ?, #, whitespace, and control chars in httpPath.
+  for (badPath in Array[
+    "/items?a=1",
+    "/items#frag",
+    "/items a",
+    "/items\r\n",
+  ]) {
+    b = Skapi.ServiceBuilder::create("badp", "1.0.0", "badp", _ ~> 0);
+    _ = b.query("q", "q", Array[], (_, _, _) ~> Success(JSON.Null())){
+      httpPath => Some(badPath),
+    };
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 3. ServiceBuilder.build() rejects out-of-range defaultStatus.
+  for (badStatus in Array[0, 99, 600]) {
+    b = Skapi.ServiceBuilder::create("bads", "1.0.0", "bads", _ ~> 0);
+    _ = b.queryResponse("q", "q", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::ok(JSON.Null()))
+    ){defaultStatus => badStatus};
+    threw = try {
+      _ = b.build();
+      false
+    } catch {
+    | _ -> true
+    };
+    T.expectTrue(threw)
+  };
+
+  // 4. Out-of-range OpResponse status produces sanitized 500 via dispatchHttp,
+  //    and malformed +json Content-Type values are rejected with 415.
+  b = Skapi.ServiceBuilder::create("val", "1.0.0", "val", _ ~> 0);
+  _ = b
+    .queryResponse("badJsonStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.JsonResponse(JSON.String("x"), 999))
+    )
+    .queryResponse("badRawStatus", "bad", Array[], (_, _, _) ~>
+      Success(Skapi.RawResponse("x", "text/plain", 0))
+    )
+    .mutation(
+      "echo",
+      "echo",
+      Array[Skapi.ParamSpec{name => "v", kind => Skapi.PString()}],
+      (_, _, p) ~> Success(JSON.String(p.getString("v"))),
+    );
+  rt = b.build().open{};
+  try {
+    r1 = rt.dispatchHttp("GET", "/query/badJsonStatus");
+    T.expectEq(r1.status, 500);
+    r2 = rt.dispatchHttp("GET", "/query/badRawStatus");
+    T.expectEq(r2.status, 500);
+
+    for (badCt in Array[
+      "application/+json",
+      "application/a/b+json",
+      "application/foo bar+json",
+    ]) {
+      r415 = rt.dispatchHttp(
+        "POST",
+        "/mutation/echo",
+        Map[],
+        `{"v":"hi"}`,
+        badCt,
+      );
+      T.expectEq(r415.status, 415)
+    };
+    r200 = rt.dispatchHttp(
+      "POST",
+      "/mutation/echo",
+      Map[],
+      `{"v":"hi"}`,
+      "application/vnd.api+json; charset=utf-8",
+    );
+    T.expectEq(r200.status, 200)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AsyncJobSanitizationAndValidation(): void {
+  jobsDir = SKStore.DirName::create("/skapi/jobs/");
+  b = Skapi.ServiceBuilder::create("job-sec", "1.0.0", "job sec", _ ~> 0);
+  _ = b
+    .asyncMutation("runJob", "Run async job", Array[], (_, _, _, jobId) ~>
+      Success(Skapi.OpResponse::accepted(jobId))
+    )
+    .reactiveStream(
+      "watchJobs",
+      "Watch job updates",
+      Array[],
+      (_, _) ~> Array[jobsDir],
+      (_, _, _) ~> Success(Array[]),
+      (_, _, _, tick) ~> Success(Array[JSON.IntNumber(tick.value)]),
+    );
+
+  rt = b.build().open{};
+  try {
+    // Subscribe to reactive stream watching /skapi/jobs/.
+    streamChunks = mutable Vector<String>[];
+    sub = rt
+      .subscribeStream("watchJobs", Skapi.Params::empty(), c -> {
+        streamChunks.push(c);
+        Skapi.StreamContinue()
+      })
+      .fromSuccess();
+
+    // 1. Create job A and fail it with internal 500 error containing secret.
+    jA = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    beforeFail = streamChunks.size();
+    T.expectTrue(
+      rt.failJob(
+        jA,
+        Skapi.ServiceError::internal("internal-diagnostic-stack-trace"),
+      ),
+    );
+    T.expectTrue(streamChunks.size() > beforeFail);
+    httpA = rt.dispatchHttp("GET", `/jobs/${jA}`);
+    T.expectEq(httpA.status, 200);
+    errA = JSON.decode(httpA.body).expectObject()["error"].expectObject();
+    T.expectEq(errA["status"].expectInt(), 500);
+    T.expectEq(errA["message"].expectString(), "Internal server error");
+    T.expectFalse(httpA.body.contains("internal-diagnostic-stack-trace"));
+
+    // 2. Create job B and fail it with invalid out-of-range status (999):
+    //    GET /jobs/<id> must clamp to 500 and hide internal detail.
+    jB = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    T.expectTrue(rt.failJob(jB, Skapi.ServiceError(999, "weird", "leak-b")));
+    httpB = rt.dispatchHttp("GET", `/jobs/${jB}`);
+    errB = JSON.decode(httpB.body).expectObject()["error"].expectObject();
+    T.expectEq(errB["status"].expectInt(), 500);
+    T.expectFalse(httpB.body.contains("leak-b"));
+
+    // 3. Create job C: completeJob with NaN must throw ServiceError and leave
+    //    job pending; valid JSON succeeds and notifies stream.
+    jC = JSON.decode(
+      rt.dispatchHttp("POST", "/mutation/runJob", Map[], "{}").body,
+    )
+      .expectObject()
+      ["jobId"].expectString();
+    nanRejected = try {
+      _ = rt.completeJob(jC, JSON.FloatNumber(Float::nan));
+      false
+    } catch {
+    | Skapi.ServiceError _ -> true
+    | _ -> false
+    };
+    T.expectTrue(nanRejected);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "pending",
+    );
+    beforeComplete = streamChunks.size();
+    T.expectTrue(rt.completeJob(jC, JSON.Object(Map["ok" => JSON.Bool(true)])));
+    T.expectTrue(streamChunks.size() > beforeComplete);
+    T.expectEq(
+      JSON.decode(rt.dispatchHttp("GET", `/jobs/${jC}`).body)
+        .expectObject()
+        ["status"].expectString(),
+      "done",
+    );
+    sub.cancel()
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8SseSinceHppAndScoping(): void {
+  b = Skapi.ServiceBuilder::create("sse-hpp", "1.0.0", "sse hpp", _ ~> 0);
+  _ = b
+    .stream("events", "Stream events", Array[], (_, _, p) ~>
+      Success(Array[JSON.String(p.lastEventId.default("none"))])
+    )
+    .query("checkQuery", "Check query lastEventId", Array[], (_, _, p) ~>
+      Success(JSON.Bool(p.lastEventId.isNone()))
+    )
+    .mutation(
+      "checkMutation",
+      "Check mutation lastEventId",
+      Array[],
+      (_, _, p) ~> Success(JSON.Bool(p.lastEventId.isNone())),
+    );
+  rt = b.build().open{};
+  try {
+    // 1. Duplicate ?since= on StreamOp without explicit since param -> 400.
+    rDup = rt.dispatchHttp("GET", "/stream/events?since=1&since=2");
+    T.expectEq(rDup.status, 400);
+
+    // 2. Single ?since= still works on StreamOp.
+    rOne = rt.dispatchHttp("GET", "/stream/events?since=7");
+    T.expectEq(rOne.status, 200);
+    T.expectTrue(rOne.body.contains(`"7"`));
+
+    // 3. Last-Event-ID / ?since= never leaks into QueryOp or MutationOp.
+    rq = rt.dispatchHttp(
+      "GET",
+      "/query/checkQuery?since=42",
+      Map[],
+      "",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rq.status, 200);
+    T.expectEq(rq.body, "true");
+
+    rm = rt.dispatchHttp(
+      "POST",
+      "/mutation/checkMutation?since=42",
+      Map[],
+      "{}",
+      "application/json",
+      Map["Last-Event-ID" => "99"],
+    );
+    T.expectEq(rm.status, 200);
+    T.expectEq(rm.body, "true")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave8AbiCallJsonRichResponses(): void {
+  svcAlias = `abi_rich_${Time.time_ns()}`;
+  b = Skapi.ServiceBuilder::create("abi-rich", "1.0.0", "abi rich", _ ~> 0);
+  _ = b
+    .queryResponse("exportCsv", "Raw CSV export", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::raw("k,v\n\"a\",1\n", "text/csv"))
+    )
+    .mutationResponse("deleteAll", "204 no content", Array[], (_, _, _) ~>
+      Success(Skapi.OpResponse::noContent())
+    );
+  Skapi.registerEmbeddedService(b.build(), Some(svcAlias));
+  try {
+    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
+    T.expectTrue(openEnv["ok"].expectBool());
+    hid = UInt32::truncate(
+      openEnv["result"].expectObject()["handle"].expectInt(),
+    );
+    try {
+      // RawResponse must be encoded as a valid JSON string inside the envelope.
+      rawEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "exportCsv", "{}"),
+      ).expectObject();
+      T.expectTrue(rawEnv["ok"].expectBool());
+      T.expectEq(rawEnv["result"].expectString(), "k,v\n\"a\",1\n");
+
+      // NoContentResponse must be encoded as JSON null inside the envelope.
+      ncEnv = JSON.decode(
+        Skapi.abiCallJson(hid, "deleteAll", "{}"),
+      ).expectObject();
+      T.expectTrue(ncEnv["ok"].expectBool());
+      T.expectTrue(ncEnv["result"] is JSON.Null())
+    } finally {
+      _ = Skapi.abiClose(hid)
+    }
+  } finally {
+    _ = Skapi.abiUnregisterService(svcAlias)
   }
 }
 

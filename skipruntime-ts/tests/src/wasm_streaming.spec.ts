@@ -137,21 +137,12 @@ describe("loadWasmStreaming and run", () => {
     expect(completeCalls).toEqual(1);
   });
 
-  it("cancels the cloned fallback body on streaming compile success", async () => {
+  it("does not clone or double-buffer the response body on streaming compile success", async () => {
     const res = makeWasmResponse(MINIMAL_WASM);
-    const origClone = res.clone.bind(res);
-    let cancelled = false;
+    let cloneCalls = 0;
     res.clone = () => {
-      const cloned = origClone();
-      const body = cloned.body;
-      if (body) {
-        const origCancel = body.cancel.bind(body);
-        body.cancel = (...args: Parameters<typeof body.cancel>) => {
-          cancelled = true;
-          return origCancel(...args);
-        };
-      }
-      return cloned;
+      cloneCalls++;
+      throw new Error("res.clone() must not be called on streaming path");
     };
 
     let completeCalls = 0;
@@ -165,49 +156,90 @@ describe("loadWasmStreaming and run", () => {
 
     await loadWasmStreaming(Promise.resolve(res), [manager], new StubEnv());
     expect(completeCalls).toEqual(1);
-    expect(cancelled).toEqual(true);
+    expect(cloneCalls).toEqual(0);
   });
 
-  it("cancels cloned fallback body and does not re-compile on WebAssembly.CompileError", async () => {
+  it("does not clone, re-compile, or re-fetch on WebAssembly.CompileError", async () => {
     const res = makeWasmResponse(new Uint8Array([0, 1, 2, 3]));
-    const origClone = res.clone.bind(res);
-    let cancelled = false;
-    let fallbackRead = false;
+    let cloneCalls = 0;
+    let arrayBufferCalls = 0;
     res.clone = () => {
-      const cloned = origClone();
-      const body = cloned.body;
-      if (body) {
-        const origCancel = body.cancel.bind(body);
-        body.cancel = (...args: Parameters<typeof body.cancel>) => {
-          cancelled = true;
-          return origCancel(...args);
-        };
-      }
-      const origArrayBuffer = cloned.arrayBuffer.bind(cloned);
-      cloned.arrayBuffer = () => {
-        fallbackRead = true;
-        return origArrayBuffer();
-      };
-      return cloned;
+      cloneCalls++;
+      throw new Error("res.clone() must not be called");
+    };
+    const origArrayBuffer = res.arrayBuffer.bind(res);
+    res.arrayBuffer = () => {
+      arrayBufferCalls++;
+      return origArrayBuffer();
+    };
+    const env = new StubEnv();
+    let fetchCalls = 0;
+    env.fetch = () => {
+      fetchCalls++;
+      return Promise.resolve(MINIMAL_WASM.slice().buffer);
     };
 
     let caught: unknown;
     try {
-      await loadWasmStreaming(Promise.resolve(res), [], new StubEnv());
+      await loadWasmStreaming(
+        Promise.resolve(res),
+        [],
+        env,
+        undefined,
+        "https://example.test/mod.wasm",
+      );
     } catch (err) {
       caught = err;
     }
 
     expect(caught).toBeA(WebAssembly.CompileError);
-    expect(cancelled).toEqual(true);
-    expect(fallbackRead).toEqual(false);
+    expect(cloneCalls).toEqual(0);
+    expect(arrayBufferCalls).toEqual(0);
+    expect(fetchCalls).toEqual(0);
   });
 
-  it("falls back to arrayBuffer compile on non-CompileError from compileStreaming", async () => {
+  it("falls back to arrayBuffer compile directly when compileStreaming fails before reading body", async () => {
     const origCompileStreaming = WebAssembly.compileStreaming;
     WebAssembly.compileStreaming = () =>
       Promise.reject(new TypeError("streaming disabled"));
     try {
+      const res = makeWasmResponse(MINIMAL_WASM);
+      let cloneCalls = 0;
+      res.clone = () => {
+        cloneCalls++;
+        throw new Error("res.clone() must not be called");
+      };
+      let completeCalls = 0;
+      const manager: ToWasmManager = {
+        prepare: () => ({
+          complete: () => {
+            completeCalls++;
+          },
+        }),
+      };
+
+      await loadWasmStreaming(Promise.resolve(res), [manager], new StubEnv());
+      expect(completeCalls).toEqual(1);
+      expect(cloneCalls).toEqual(0);
+    } finally {
+      WebAssembly.compileStreaming = origCompileStreaming;
+    }
+  });
+
+  it("falls back to env.fetch(url) when compileStreaming consumes body before non-CompileError", async () => {
+    const origCompileStreaming = WebAssembly.compileStreaming;
+    WebAssembly.compileStreaming = async (source) => {
+      const r = await source;
+      await r.arrayBuffer();
+      throw new TypeError("streaming aborted mid-stream");
+    };
+    try {
+      let fetchCalls = 0;
+      const env = new StubEnv();
+      env.fetch = () => {
+        fetchCalls++;
+        return Promise.resolve(MINIMAL_WASM.slice().buffer);
+      };
       let completeCalls = 0;
       const manager: ToWasmManager = {
         prepare: () => ({
@@ -220,9 +252,24 @@ describe("loadWasmStreaming and run", () => {
       await loadWasmStreaming(
         Promise.resolve(makeWasmResponse(MINIMAL_WASM)),
         [manager],
-        new StubEnv(),
+        env,
+        undefined,
+        "https://example.test/mod.wasm",
       );
+      expect(fetchCalls).toEqual(1);
       expect(completeCalls).toEqual(1);
+
+      let caughtWithoutUrl: unknown;
+      try {
+        await loadWasmStreaming(
+          Promise.resolve(makeWasmResponse(MINIMAL_WASM)),
+          [],
+          env,
+        );
+      } catch (err) {
+        caughtWithoutUrl = err;
+      }
+      expect(caughtWithoutUrl).toBeA(TypeError);
     } finally {
       WebAssembly.compileStreaming = origCompileStreaming;
     }
@@ -285,5 +332,85 @@ describe("loadWasmStreaming and run", () => {
     );
     expect(overrideFetchCalls).toEqual(1);
     expect(env.fetchResponseCalls).toEqual(0);
+  });
+
+  it("does not emit unhandledRejection when manager.prepare throws while responsePromise rejects", async () => {
+    let unhandled: unknown = undefined;
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason;
+    };
+    process.once("unhandledRejection", onUnhandled);
+    try {
+      const responsePromise = new Promise<Response>((_, reject) =>
+        setTimeout(() => reject(new Error("network down")), 10),
+      );
+      const badManager = {
+        prepare() {
+          throw new Error("prepare failed");
+        },
+      };
+      let caught: unknown = undefined;
+      try {
+        await loadWasmStreaming(
+          responsePromise,
+          [
+            badManager as unknown as Parameters<
+              typeof loadWasmStreaming
+            >[1][number],
+          ],
+          new StubEnv(),
+        );
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught instanceof Error).toEqual(true);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual(undefined);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("cancels Response.body on non-OK status and compileStreaming fallback, and accepts MIME parameters", async () => {
+    let cancelled = false;
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(MINIMAL_WASM);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const errRes = new Response(bodyStream, { status: 500, statusText: "Err" });
+    let err: unknown = undefined;
+    try {
+      await loadWasmStreaming(Promise.resolve(errRes), [], new StubEnv());
+    } catch (e: unknown) {
+      err = e;
+    }
+    expect(err instanceof Error).toEqual(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toEqual(true);
+
+    // MIME essence with parameters must still use compileStreaming.
+    const orig = WebAssembly.compileStreaming;
+    let streamingCalls = 0;
+    WebAssembly.compileStreaming = async (
+      src: Response | PromiseLike<Response>,
+    ) => {
+      streamingCalls++;
+      const r = await src;
+      return WebAssembly.compile(await r.arrayBuffer());
+    };
+    try {
+      const paramRes = makeWasmResponse(
+        MINIMAL_WASM,
+        "application/wasm; charset=binary",
+      );
+      await loadWasmStreaming(Promise.resolve(paramRes), [], new StubEnv());
+      expect(streamingCalls).toEqual(1);
+    } finally {
+      WebAssembly.compileStreaming = orig;
+    }
   });
 });

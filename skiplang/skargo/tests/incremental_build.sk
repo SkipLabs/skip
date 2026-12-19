@@ -21,7 +21,7 @@ untracked fun build(
   extra: Array<String> = Array[],
   extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  env = mutable Map["SKARGO_BIN" => "skargo"];
+  env = mutable Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"];
   for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
@@ -68,6 +68,16 @@ untracked fun skargo_under_test(): ?String {
   }
 }
 
+@allow_tracked_call
+untracked fun merged_ll_modules(dir: String): Array<String> {
+  FileSystem.readFilesRecursive(dir + "/target/host/dev/deps", path ->
+    path.endsWith(".ll") &&
+      (Path.basename(path).startsWith("__merged-") ||
+        path.contains(".llvm/") ||
+        path.contains(".objs/"))
+  ).toArray()
+}
+
 // The consumer must obtain native code from its dependency's archive, rather
 // than linking the dependency's build-script library directly; deterministic
 // C archive bytes leave consumer LLVM untouched while real native edits
@@ -112,15 +122,7 @@ fun test_incremental_native_archive_repackaging(): void {
   );
   _ = build(skargo, consumer);
   run_probe(consumer, "1");
-  modules = FileSystem.readFilesRecursive(
-    consumer + "/target/host/dev/deps",
-    path ->
-      path.endsWith(".ll") &&
-        (Path.basename(path).startsWith("__merged-") ||
-          path.contains(".llvm/") ||
-          path.contains(".objs/"))
-    ,
-  ).toArray();
+  modules = merged_ll_modules(consumer);
   T.expectTrue(!modules.isEmpty());
   oldContents = modules.map(contents);
   T.expectTrue(
@@ -254,7 +256,11 @@ fun test_one_shot_test(): void {
       "--release",
       "--one-shot",
     ],
-    env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKTEST_FILTERS" => "",
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -298,7 +304,7 @@ fun test_one_shot_run(): void {
       "alpha",
       "beta",
     ],
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -410,7 +416,7 @@ fun test_release_check_state_survives_one_shot_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);

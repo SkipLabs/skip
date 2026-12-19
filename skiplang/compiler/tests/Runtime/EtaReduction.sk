@@ -1,0 +1,188 @@
+module Runtime_EtaReduction;
+
+class EtaExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@no_inline
+fun eta0(f: () -> Int): () -> Int {
+  () -> f()
+}
+
+@no_inline
+fun eta1(f: Int -> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+fun eta2(f: (Int, String) -> String): (Int, String) -> String {
+  (a, b) -> f(a, b)
+}
+
+@no_inline
+fun etaNamed(f: {a: Int, b: String} -> String): {a: Int, b: String} -> String {
+  {a, b} -> f{b => b, a => a}
+}
+
+@no_inline
+fun etaMixed(f: (Int){b: String} -> String): (Int){b: String} -> String {
+  (a){b} -> f(a){b => b}
+}
+
+@no_inline
+fun etaPureToImpure(f: Int ~> Int): Int -> Int {
+  x -> f(x)
+}
+
+@no_inline
+untracked fun etaTrackedToUntracked(f: Int -> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
+@no_inline
+fun etaSwapped(f: (Int, Int) -> Int): (Int, Int) -> Int {
+  (a, b) -> f(b, a)
+}
+
+@no_inline
+fun etaMutated(): Int {
+  f = (x: Int) -> x + 1;
+  w = x -> f(x);
+  !f = (x: Int) -> x + 100;
+  w(5)
+}
+
+@no_inline
+fun etaNeverSame(f: () -> never): () -> never {
+  () -> f()
+}
+
+@no_inline
+fun etaNeverToInt(f: () -> never): () -> Int {
+  () -> f()
+}
+
+base class EtaAnimal {
+  fun name(): String;
+}
+
+class EtaDog(n: String) extends EtaAnimal {
+  fun name(): String {
+    this.n
+  }
+}
+
+@no_inline
+fun etaCovariant(f: (Int) ~> EtaDog): (Int) ~> EtaAnimal {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaContravariant(f: (EtaAnimal) ~> String): (EtaDog) ~> String {
+  d ~> f(d)
+}
+
+@no_inline
+fun etaRoToMut(f: (readonly Vector<Int>) ~> Int): (mutable Vector<Int>) ~> Int {
+  v ~> f(v)
+}
+
+@no_inline
+fun etaGeneric<T>(f: (T) ~> T): (T) ~> T {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaTrait<T: Show>(f: (T) ~> String): (T) ~> String {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaTparam<F: (Int) ~> Int>(f: F): (Int) ~> Int {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaNested(f: (Int) ~> Int): () ~> (Int) ~> Int {
+  () ~> (x ~> f(x))
+}
+
+@no_inline
+fun etaNestedMutated(): Int {
+  f: (Int) ~> Int = x ~> x + 1;
+  make = () -> (x -> f(x));
+  !f = x ~> x + 100;
+  make()(5)
+}
+
+@no_inline
+fun etaGen(f: (Int) ~> mutable Iterator<Int>): (Int) ~> mutable Iterator<Int> {
+  x ~> f(x)
+}
+
+@no_inline
+fun etaYield(f: (Int) ~> Int): (Int) ~> mutable Iterator<Int> {
+  x ~> {
+    yield f(x)
+  }
+}
+
+@no_inline
+untracked fun etaPureTrackedToUntracked(f: Int ~> Int): untracked Int ~> Int {
+  untracked x ~> f(x)
+}
+
+@no_inline
+untracked fun etaDiamond(f: Int ~> Int): untracked Int -> Int {
+  untracked x -> f(x)
+}
+
+@exptest
+@allow_tracked_call
+untracked fun main(): void {
+  print_string(eta0(() -> 42)().toString());
+  print_string(eta1(x -> x * 3)(7).toString());
+  print_string(eta2((a, b) -> `${a}:${b}`)(1, "hi"));
+  print_string(etaNamed({a, b} -> `${a}:${b}`){a => 2, b => "nm"});
+  print_string(etaMixed((a){b} -> `${a}:${b}`)(3){b => "mx"});
+  print_string(etaPureToImpure(x ~> x + 10)(5).toString());
+  print_string(etaSwapped((a, b) -> a - b)(10, 3).toString());
+  print_string(etaMutated().toString());
+  print_string(etaTrackedToUntracked(x -> x + 1)(4).toString());
+  print_string(etaPureTrackedToUntracked(x ~> x + 2)(4).toString());
+  print_string(etaDiamond(x ~> x + 3)(4).toString());
+  print_string(etaCovariant(i ~> EtaDog(`d${i}`))(7).name());
+  print_string(etaContravariant(a ~> a.name())(EtaDog("rex")));
+  mv = mutable Vector[1, 2, 3];
+  print_string(etaRoToMut(xs ~> xs.size())(mv).toString());
+  print_string(etaGeneric((x: Int) ~> x * 2)(21).toString());
+  print_string(etaTrait((x: Int) ~> `s:${x}`)(9));
+  print_string(etaTparam(x ~> x + 3)(4).toString());
+  print_string(etaNested(x ~> x * 3)()(7).toString());
+  print_string(etaNestedMutated().toString());
+  print_string(
+    etaGen(n ~> Range(0, n).values())(3).collect(Array).size().toString(),
+  );
+  print_string(etaYield(n ~> n + 5)(10).next().fromSome().toString());
+
+  nf: () -> never = () -> throw EtaExn("eta-never");
+  c1 = try {
+    etaNeverSame(nf)()
+  } catch {
+  | EtaExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c1);
+
+  c2 = try {
+    _ = etaNeverToInt(nf)();
+    "no"
+  } catch {
+  | EtaExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c2);
+}
+module end;

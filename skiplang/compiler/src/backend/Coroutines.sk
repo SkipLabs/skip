@@ -107,6 +107,14 @@ fun mapOperands(instr: O.GStmt, f: O.GInstr -> O.GInstr): O.GStmt {
   }
 }
 
+// The instruction with every terminator successor replaced by `f(succ)`.
+fun mapSuccessors(instr: O.GStmt, f: O.GBlockID -> O.GBlockID): O.GStmt {
+  instr match {
+  | t @ O.GTerminator{successors} -> t with {successors => successors.map(f)}
+  | _ -> instr
+  }
+}
+
 // The value an instruction defines, if any (void values excluded).
 fun definesValue(instr: O.GStmt): Bool {
   instr match {
@@ -141,9 +149,9 @@ class Plan(
   voids: UnorderedSet<Int>,
 )
 
-fun blockMap(gf: O.GFunction): UnorderedMap<Int, O.GBlock> {
+fun blockMapFrom(blocks: Array<O.GBlock>): UnorderedMap<Int, O.GBlock> {
   byId = mutable UnorderedMap<Int, O.GBlock>[];
-  for (blk in gf.blocks) byId.set(blk.id.id, blk);
+  for (blk in blocks) byId.set(blk.id.id, blk);
   byId.chill()
 }
 
@@ -152,16 +160,16 @@ fun successors(blk: O.GBlock): Array<O.GBlockID> {
   blk.instrs[blk.instrs.size() - 1].getSuccessors().default(Array[])
 }
 
-// The values live right after each yield: backward liveness on the body.
-fun liveAcrossYields(gf: O.GFunction): UnorderedSet<Int> {
-  byId = blockMap(gf);
+// The values live right after each yield: backward liveness on `blocks`.
+fun liveAcrossYieldsBlocks(blocks: Array<O.GBlock>): UnorderedSet<Int> {
+  byId = blockMapFrom(blocks);
   liveIn = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
-  for (blk in gf.blocks) liveIn.set(blk.id.id, UnorderedSet[]);
+  for (blk in blocks) liveIn.set(blk.id.id, UnorderedSet[]);
   result = mutable UnorderedSet<Int>[];
   changed = true;
   while (changed) {
     !changed = false;
-    for (blk in gf.blocks.reversed()) {
+    for (blk in blocks.reversed()) {
       live = mutable UnorderedSet<Int>[];
       for (s in successors(blk)) {
         byId.maybeGet(s.id).each(_ -> live.extend(liveIn[s.id]))
@@ -191,9 +199,9 @@ fun fieldName(instr: O.GNonConstantInstr): String {
   `${base}!${instr.id.id}`
 }
 
-// Whether every use of box `id` reads, writes or describes its value.
-fun boxOnlyAccessed(gf: O.GFunction, id: Int): Bool {
-  for (blk in gf.blocks) {
+// Whether every use of box `id` in `blocks` reads, writes or describes its value.
+fun boxOnlyAccessedBlocks(blocks: Array<O.GBlock>, id: Int): Bool {
+  for (blk in blocks) {
     for (instr in blk.instrs) {
       ok = instr match {
       | O.GGetField{obj, field} if (valueId(obj) == Some(id)) ->
@@ -209,22 +217,281 @@ fun boxOnlyAccessed(gf: O.GFunction, id: Int): Bool {
   true
 }
 
-fun plan(gf: O.GFunction): Plan {
-  live = liveAcrossYields(gf);
+private base class HybridAnalysis {
+  children =
+  | HybridDeadYield(reachableBlocks: Array<O.GBlock>)
+  | HybridDeadReturn(yieldBlocks: Array<O.GBlock>)
+  | HybridSplit{
+    rampBlocks: Array<O.GBlock>,
+    yieldBlocks: Array<O.GBlock>,
+    boundaryTargets: Array<O.GBlock>,
+    capturedPerTarget: Array<UnorderedSet<Int>>,
+    allCaptured: Array<O.GNonConstantInstr>,
+    capturedBoxes: UnorderedSet<Int>,
+  }
+}
+
+private fun hasReturn(gf: O.GFunction): Bool {
+  gf.blocks.any(blk -> blk.instrs.any(i -> i is O.GReturn _))
+}
+
+// Partition a hybrid generator (one containing both Return and Yield/YieldBreak)
+// into a ramp prefix (containing all Return paths, keeping GInvokeBase and its
+// GLandingPad in the same partition) and a yield suffix (containing all yields).
+private fun analyzeHybrid(gf: O.GFunction): ?HybridAnalysis {
+  if (!gf.hasImplementation() || !hasReturn(gf)) return None();
+  byId = blockMapFrom(gf.blocks);
+  entryId = gf.blocks[0].id.id;
+  reachableSet = mutable UnorderedSet<Int>[];
+  work = mutable Vector<Int>[entryId];
+  reachableSet.insert(entryId);
+  while (!work.isEmpty()) {
+    cur = work.pop();
+    byId.maybeGet(cur).each(blk -> {
+      for (s in successors(blk)) {
+        if (byId.containsKey(s.id) && reachableSet.maybeInsert(s.id)) {
+          work.push(s.id)
+        }
+      }
+    })
+  };
+  reachableBlocks = gf.blocks.filter(b -> reachableSet.contains(b.id.id));
+
+  preds = mutable UnorderedMap<Int, mutable Vector<Int>>[];
+  for (blk in reachableBlocks) {
+    for (s in successors(blk)) {
+      if (reachableSet.contains(s.id)) {
+        preds.getOrAdd(s.id, () -> mutable Vector[]).push(blk.id.id)
+      }
+    }
+  };
+
+  markBackward = (seeds: Array<Int>, flags: mutable UnorderedSet<Int>) -> {
+    w = mutable Vector<Int>[];
+    for (bid in seeds) {
+      if (reachableSet.contains(bid) && flags.maybeInsert(bid)) {
+        w.push(bid)
+      }
+    };
+    while (!w.isEmpty()) {
+      cur = w.pop();
+      preds.maybeGet(cur).each(ps -> {
+        for (p in ps) {
+          if (flags.maybeInsert(p)) w.push(p)
+        }
+      })
+    }
+  };
+
+  returnSeeds = reachableBlocks
+    .filter(b -> b.instrs.any(i -> i is O.GReturn _))
+    .map(b -> b.id.id);
+  yieldSeeds = reachableBlocks
+    .filter(b ->
+      b.instrs.any(i ->
+        i match {
+        | O.GYield _
+        | O.GYieldBreak _ ->
+          true
+        | _ -> false
+        }
+      )
+    )
+    .map(b -> b.id.id);
+
+  canReachReturn = mutable UnorderedSet<Int>[];
+  markBackward(returnSeeds, canReachReturn);
+  canReachYield = mutable UnorderedSet<Int>[];
+  markBackward(yieldSeeds, canReachYield);
+
+  for (blk in reachableBlocks) {
+    if (blk.instrs.any(i -> i is O.GYield _)) {
+      gf.funInfo.pos.invariant(
+        !canReachReturn.contains(blk.id.id),
+        "Hybrid generator cannot return on a path after yield",
+      )
+    }
+  };
+
+  if (!canReachYield.contains(entryId)) {
+    return Some(HybridDeadYield(reachableBlocks))
+  };
+
+  mustBeRampUp = mutable UnorderedSet<Int>[];
+  for (bid in canReachReturn) mustBeRampUp.insert(bid);
+  inYield = mutable UnorderedSet<Int>[];
+  loop {
+    inYield.clear();
+    w = mutable Vector<Int>[];
+    for (blk in reachableBlocks) {
+      bid = blk.id.id;
+      if (!mustBeRampUp.contains(bid) && canReachYield.contains(bid)) {
+        inYield.insert(bid);
+        w.push(bid)
+      }
+    };
+    while (!w.isEmpty()) {
+      cur = w.pop();
+      for (s in successors(byId[cur])) {
+        if (reachableSet.contains(s.id) && inYield.maybeInsert(s.id)) {
+          w.push(s.id)
+        }
+      }
+    };
+
+    extraRampUp = mutable Vector<Int>[];
+    for (blk in reachableBlocks) {
+      if (blk.instrs.isEmpty()) continue;
+      blk.instrs[blk.instrs.size() - 1] match {
+      | O.GInvokeBase{successors => succs} if (succs.size() >= 2) ->
+        lp = succs[1].id;
+        if (!inYield.contains(blk.id.id) && inYield.contains(lp)) {
+          extraRampUp.push(lp);
+          preds.maybeGet(lp).each(ps -> {
+            for (p in ps) extraRampUp.push(p)
+          })
+        }
+      | _ -> void
+      }
+    };
+    if (extraRampUp.isEmpty()) break void;
+    markBackward(extraRampUp.toArray(), mustBeRampUp)
+  };
+
+  if (inYield.contains(entryId)) {
+    yieldBlocks = reachableBlocks.filter(b -> inYield.contains(b.id.id));
+    return Some(HybridDeadReturn(yieldBlocks))
+  };
+
+  rampBlocks = reachableBlocks.filter(b -> !inYield.contains(b.id.id));
+  yieldBlocks = reachableBlocks.filter(b -> inYield.contains(b.id.id));
+
+  for (blk in rampBlocks) {
+    gf.funInfo.pos.invariant(
+      !blk.instrs.any(i ->
+        i match {
+        | O.GYield _
+        | O.GYieldBreak _ ->
+          true
+        | _ -> false
+        }
+      ),
+      "Unexpected Yield/YieldBreak in hybrid generator rampUp",
+    )
+  };
+  for (blk in yieldBlocks) {
+    gf.funInfo.pos.invariant(
+      !blk.instrs.any(i -> i is O.GReturn _),
+      "Unexpected Return in hybrid generator yield body",
+    );
+    for (s in successors(blk)) {
+      gf.funInfo.pos.invariant(
+        inYield.contains(s.id),
+        "Edge from hybrid generator yield body back into rampUp",
+      )
+    }
+  };
+
+  boundaryTargets = yieldBlocks.filter(b ->
+    preds.maybeGet(b.id.id) match {
+    | Some(ps) -> ps.any(p -> !inYield.contains(p))
+    | None() -> false
+    }
+  );
+  gf.funInfo.pos.invariant(
+    !boundaryTargets.isEmpty(),
+    "Expected at least one boundary target into hybrid yield body",
+  );
+
+  definedInYield = mutable UnorderedSet<Int>[];
+  for (blk in yieldBlocks) {
+    for (instr in blk.instrs) definedInYield.insert(instr.id.id)
+  };
+
+  directRampUses = mutable UnorderedMap<Int, Array<Int>>[];
+  for (blk in yieldBlocks) {
+    rampUses = mutable Vector<Int>[];
+    for (instr in blk.instrs) {
+      for (op in operands(instr)) {
+        valueId(op).each(id -> {
+          if (!definedInYield.contains(id)) rampUses.push(id)
+        })
+      }
+    };
+    directRampUses.set(blk.id.id, rampUses.toArray())
+  };
+
+  capturedPerTarget = boundaryTargets.map(target -> {
+    cap = mutable UnorderedSet<Int>[];
+    seen = mutable UnorderedSet<Int>[];
+    w = mutable Vector<Int>[target.id.id];
+    seen.insert(target.id.id);
+    while (!w.isEmpty()) {
+      cur = w.pop();
+      for (id in directRampUses[cur]) cap.insert(id);
+      for (s in successors(byId[cur])) {
+        if (inYield.contains(s.id) && seen.maybeInsert(s.id)) {
+          w.push(s.id)
+        }
+      }
+    };
+    cap.chill()
+  });
+
+  allCapturedSet = mutable UnorderedSet<Int>[];
+  for (cap in capturedPerTarget) {
+    for (id in cap) allCapturedSet.insert(id)
+  };
+
+  allCaptured = mutable Vector<O.GNonConstantInstr>[];
+  capturedBoxes = mutable UnorderedSet<Int>[];
+  for (p in gf.params) {
+    if (allCapturedSet.contains(p.id.id)) allCaptured.push(p)
+  };
+  for (blk in rampBlocks) {
+    for (instr in blk.instrs) {
+      if (allCapturedSet.contains(instr.id.id)) {
+        allCaptured.push(instr);
+        instr match {
+        | O.GObject{onStack} if (onStack) -> capturedBoxes.insert(instr.id.id)
+        | _ -> void
+        }
+      }
+    }
+  };
+
+  Some(
+    HybridSplit{
+      rampBlocks,
+      yieldBlocks,
+      boundaryTargets,
+      capturedPerTarget,
+      allCaptured => allCaptured.toArray(),
+      capturedBoxes => capturedBoxes.chill(),
+    },
+  )
+}
+
+fun planBlocks(
+  captured: Array<O.GNonConstantInstr>,
+  blocks: Array<O.GBlock>,
+): Plan {
+  live = liveAcrossYieldsBlocks(blocks);
   fields = mutable Vector<(String, O.GType)>[];
   spilled = mutable UnorderedMap<Int, String>[];
   promoted = mutable UnorderedMap<Int, String>[];
   heapBoxes = mutable UnorderedSet<Int>[];
   voids = mutable UnorderedSet<Int>[];
-  // Parameters are always fields: the ramp stores them.
-  for (p in gf.params) {
-    if (p.typ == O.gtVoid) voids.insert(p.id.id) else {
+  // Captured inputs (parameters or ramp values) are always fields: the ramp stores them.
+  for (p in captured) {
+    ptyp = p.getType();
+    if (ptyp == O.gtVoid) voids.insert(p.id.id) else {
       name = fieldName(p);
-      fields.push((name, p.typ));
+      fields.push((name, ptyp));
       spilled.set(p.id.id, name)
     }
   };
-  for (blk in gf.blocks) {
+  for (blk in blocks) {
     for (instr in blk.instrs) {
       id = instr.id.id;
       if (!live.contains(id)) continue;
@@ -236,7 +503,7 @@ fun plan(gf: O.GFunction): Plan {
         | _ -> None()
         };
         varType match {
-        | Some(t) if (t != O.gtAny && boxOnlyAccessed(gf, id)) ->
+        | Some(t) if (t != O.gtAny && boxOnlyAccessedBlocks(blocks, id)) ->
           name = fieldName(box);
           fields.push((name, t));
           promoted.set(id, name)
@@ -267,6 +534,27 @@ fun plan(gf: O.GFunction): Plan {
   )
 }
 
+fun planForAnalysis(gf: O.GFunction, analysis: ?HybridAnalysis): Plan {
+  analysis match {
+  | None() -> planBlocks(gf.params, gf.blocks)
+  | Some(HybridDeadYield _) ->
+    Plan(
+      Array[],
+      UnorderedMap[],
+      UnorderedMap[],
+      UnorderedSet[],
+      UnorderedSet[],
+    )
+  | Some(HybridDeadReturn(yieldBlocks)) -> planBlocks(gf.params, yieldBlocks)
+  | Some(HybridSplit{yieldBlocks, allCaptured}) ->
+    planBlocks(allCaptured, yieldBlocks)
+  }
+}
+
+fun plan(gf: O.GFunction): Plan {
+  planForAnalysis(gf, analyzeHybrid(gf))
+}
+
 /*****************************************************************************/
 /* Generator class and ramp. */
 /*****************************************************************************/
@@ -281,9 +569,17 @@ fun classFields(gf: O.GFunction): Array<O.GField> {
   )
 }
 
-// The type yielded by a generator body (whose return type is its class).
+// The concrete generator class type for a generator body.
+fun generatorType(gf: O.GFunction): O.GType {
+  gf.funInfo.generatorType match {
+  | Some(t) -> t
+  | None() -> gf.funInfo.funType.returnType
+  }
+}
+
+// The type yielded by a generator body (from its generator class type).
 fun yieldedType(gf: O.GFunction): O.GType {
-  gf.funInfo.funType.returnType match {
+  generatorType(gf) match {
   | O.GTapply(O.GeneratorLazyGClass _, _, targs) if (!targs.isEmpty()) ->
     targs[0]
   | t -> gf.funInfo.die(`Expected a generator return type, got ${t}`)
@@ -292,48 +588,208 @@ fun yieldedType(gf: O.GFunction): O.GType {
 
 fun isGeneratorBody(gf: O.GFunction): Bool {
   gf.funInfo.isGenerator &&
-    (gf.funInfo.funType.returnType match {
+    (generatorType(gf) match {
     | O.GTapply(O.GeneratorLazyGClass _, _, _) -> true
     | _ -> false
     })
 }
 
-// The ramp: allocates the generator with the parameters, in state 0.
+// The ramp: for a pure generator, allocates the generator with the parameters
+// in state 0; for a hybrid generator, executes the ramp-up prefix and allocates
+// the generator on crossing edges into the yield suffix while Return paths
+// return the Iterator directly.
 fun ramp(gf: O.GFunction): O.GFunction {
   if (!gf.hasImplementation()) return gf;
   pos = gf.funInfo.pos;
-  p = plan(gf);
-  byField = mutable UnorderedMap<String, O.GInstr>[];
-  for (param in gf.params) {
-    p.spilled.maybeGet(param.id.id).each(f -> byField.set(f, param))
+  analysis = analyzeHybrid(gf);
+  genType = generatorType(gf);
+  retType = gf.funInfo.funType.returnType;
+  if (retType == O.gtAny) {
+    return O.GFunction{
+      funInfo => gf.funInfo with {isGenerator => false},
+      params => gf.params,
+      blocks => Array[
+        O.GBlock{
+          id => O.GBlockID(0),
+          pos,
+          instrs => Vector[
+            O.GUnreachable{
+              id => O.GInstrID(gf.params.size()),
+              pos,
+              why => "Uncallable hybrid generator returning _",
+            },
+          ],
+          prettyName => "entry",
+        },
+      ],
+    }
   };
-  nextId = gf.params.size();
-  args = mutable Vector<O.GInstr>[
-    O.GConstantInt{value => kInitialState, typ => O.gtInt16},
-  ];
-  for (f in p.fields) {
-    args.push(byField.maybeGet(f.i0).default(O.GConstantZero{typ => f.i1}))
-  };
-  obj = O.GObject{
-    id => O.GInstrID(nextId),
-    typ => gf.funInfo.funType.returnType,
-    pos,
-    args => args.toArray(),
-    forceCanInstantiate => true,
-    prettyName => kGeneratorParamName,
-  };
-  ret = O.GReturn{id => O.GInstrID(nextId + 1), pos, value => obj};
-  O.GFunction{
-    funInfo => gf.funInfo with {isGenerator => false},
-    params => gf.params,
-    blocks => Array[
+  needsCast = retType != genType;
+
+  analysis match {
+  | Some(HybridDeadYield(reachableBlocks)) ->
+    O.GFunction{
+      funInfo => gf.funInfo with {isGenerator => false},
+      params => gf.params,
+      blocks => reachableBlocks,
+      scopes => gf.scopes,
+      instrScopes => gf.instrScopes,
+    }
+  | Some(
+    HybridSplit{
+      rampBlocks,
+      boundaryTargets,
+      capturedPerTarget,
+      allCaptured,
+      capturedBoxes,
+    },
+  ) ->
+    p = planForAnalysis(gf, analysis);
+    capturedByField = mutable UnorderedMap<String, O.GNonConstantInstr>[];
+    for (def in allCaptured) {
+      p.spilled.maybeGet(def.id.id).each(f -> capturedByField.set(f, def))
+    };
+    nextId = gf.params.size();
+    for (blk in gf.blocks) {
+      for (instr in blk.instrs) !nextId = max(nextId, instr.id.id + 1)
+    };
+    nextBlock = gf.blocks.foldl((acc, blk) -> max(acc, blk.id.id + 1), 0);
+    scopes = mutable Vector<Int>[];
+    for (s in gf.instrScopes) scopes.push(s);
+    freshId = () -> {
+      id = nextId;
+      !nextId = id + 1;
+      while (scopes.size() <= id) scopes.push(0);
+      O.GInstrID(id)
+    };
+
+    boundaryToTramp = mutable UnorderedMap<Int, O.GBlockID>[];
+    trampIds = boundaryTargets.map(target -> {
+      tid = O.GBlockID(nextBlock);
+      !nextBlock = nextBlock + 1;
+      boundaryToTramp.set(target.id.id, tid);
+      tid
+    });
+
+    rewrittenRamp = rampBlocks.map(blk -> {
+      newInstrs = blk.instrs.map(instr -> {
+        cur = if (capturedBoxes.contains(instr.id.id)) {
+          instr match {
+          | o @ O.GObject _ -> o with {onStack => false}
+          | _ -> instr
+          }
+        } else {
+          instr
+        };
+        mapSuccessors(cur, s -> boundaryToTramp.maybeGet(s.id).default(s))
+      });
+      blk with {instrs => newInstrs}
+    });
+
+    trampolines = boundaryTargets.mapWithIndex((i, target) -> {
+      initState = if (i == 0) kInitialState else kFirstYieldState + i - 1;
+      invariant(initState < 32767, "Too many entry points in hybrid generator");
+      cap = capturedPerTarget[i];
+      args = mutable Vector<O.GInstr>[
+        O.GConstantInt{value => initState, typ => O.gtInt16},
+      ];
+      for (f in p.fields) {
+        val = capturedByField.maybeGet(f.i0) match {
+        | Some(def) if (cap.contains(def.id.id)) -> def
+        | _ -> O.GConstantZero{typ => f.i1}
+        };
+        args.push(val)
+      };
+      instrs = mutable Vector<O.GStmt>[];
+      obj = O.GObject{
+        id => freshId(),
+        typ => genType,
+        pos => target.pos,
+        args => args.toArray(),
+        forceCanInstantiate => true,
+        prettyName => kGeneratorParamName,
+      };
+      instrs.push(obj);
+      retVal: O.GInstr = if (needsCast) {
+        casted = O.GCast{
+          id => freshId(),
+          typ => retType,
+          pos => target.pos,
+          value => obj,
+        };
+        instrs.push(casted);
+        casted
+      } else {
+        obj
+      };
+      instrs.push(
+        O.GReturn{id => freshId(), pos => target.pos, value => retVal},
+      );
       O.GBlock{
-        id => O.GBlockID(0),
+        id => trampIds[i],
+        pos => target.pos,
+        instrs => instrs.chill(),
+        prettyName => `yield_trampoline_${i}`,
+      }
+    });
+
+    O.GFunction{
+      funInfo => gf.funInfo with {isGenerator => false},
+      params => gf.params,
+      blocks => rewrittenRamp.concat(trampolines),
+      scopes => gf.scopes,
+      instrScopes => scopes.toArray(),
+    }
+  | _ ->
+    p = planForAnalysis(gf, analysis);
+    byField = mutable UnorderedMap<String, O.GInstr>[];
+    for (param in gf.params) {
+      p.spilled.maybeGet(param.id.id).each(f -> byField.set(f, param))
+    };
+    nextId = gf.params.size();
+    args = mutable Vector<O.GInstr>[
+      O.GConstantInt{value => kInitialState, typ => O.gtInt16},
+    ];
+    for (f in p.fields) {
+      args.push(byField.maybeGet(f.i0).default(O.GConstantZero{typ => f.i1}))
+    };
+    instrs = mutable Vector<O.GStmt>[];
+    obj = O.GObject{
+      id => O.GInstrID(nextId),
+      typ => genType,
+      pos,
+      args => args.toArray(),
+      forceCanInstantiate => true,
+      prettyName => kGeneratorParamName,
+    };
+    instrs.push(obj);
+    !nextId = nextId + 1;
+    retVal: O.GInstr = if (needsCast) {
+      casted = O.GCast{
+        id => O.GInstrID(nextId),
+        typ => retType,
         pos,
-        instrs => Vector[obj, ret],
-        prettyName => "entry",
-      },
-    ],
+        value => obj,
+      };
+      instrs.push(casted);
+      !nextId = nextId + 1;
+      casted
+    } else {
+      obj
+    };
+    instrs.push(O.GReturn{id => O.GInstrID(nextId), pos, value => retVal});
+    O.GFunction{
+      funInfo => gf.funInfo with {isGenerator => false},
+      params => gf.params,
+      blocks => Array[
+        O.GBlock{
+          id => O.GBlockID(0),
+          pos,
+          instrs => instrs.chill(),
+          prettyName => "entry",
+        },
+      ],
+    }
   }
 }
 
@@ -526,7 +982,51 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
       ],
     }
   };
-  p = plan(gf);
+  analysis = analyzeHybrid(gf);
+  noneType = O.GTapply(
+    O.FrontEndLazyGClass("None"),
+    DeepFrozen(),
+    Array[yieldedType(gf)],
+  );
+  (yieldBlocks, initialEntries) = analysis match {
+  | Some(HybridDeadYield _) ->
+    // All yields are unreachable: return None() directly (rather than
+    // GUnreachable) so LLVM never emits a 0-byte function with a zero-length
+    // .eh_frame FDE.
+    gen = O.GFunParam{
+      id => O.GInstrID(0),
+      typ => info.funType.params[0],
+      pos,
+      prettyName => kGeneratorParamName,
+    };
+    none = O.GObject{
+      id => O.GInstrID(1),
+      typ => noneType,
+      pos,
+      args => Array[],
+    };
+    return O.GFunction{
+      funInfo => info,
+      params => Array[gen],
+      blocks => Array[
+        O.GBlock{
+          id => O.GBlockID(0),
+          pos,
+          prettyName => "entry",
+          instrs => Vector[
+            none,
+            O.GReturn{id => O.GInstrID(2), pos, value => none},
+          ],
+        },
+      ],
+    }
+  | Some(HybridDeadReturn(blocks)) -> (blocks, Array[blocks[0].id])
+  | Some(HybridSplit{yieldBlocks => blocks, boundaryTargets}) ->
+    (blocks, boundaryTargets.map(b -> b.id))
+  | None() -> (gf.blocks, Array[gf.blocks[0].id])
+  };
+
+  p = planForAnalysis(gf, analysis);
   genType = info.funType.params[0];
   maxId = gf.params.size();
   for (blk in gf.blocks) {
@@ -546,13 +1046,16 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
   // Values defined by a terminator (invoke results, caught exceptions) are
   // stored at the start of the block they flow to.
   preds = mutable UnorderedMap<Int, Int>[];
-  for (blk in gf.blocks) {
+  for (entry in initialEntries) {
+    preds.set(entry.id, preds.maybeGet(entry.id).default(0) + 1)
+  };
+  for (blk in yieldBlocks) {
     for (s in successors(blk)) {
       preds.set(s.id, preds.maybeGet(s.id).default(0) + 1)
     }
   };
   storeAtStart = mutable UnorderedMap<Int, mutable Vector<O.GStmt>>[];
-  for (blk in gf.blocks) {
+  for (blk in yieldBlocks) {
     if (blk.instrs.isEmpty()) continue;
     term = blk.instrs[blk.instrs.size() - 1];
     p.spilled.maybeGet(term.id.id).each(_ -> {
@@ -565,12 +1068,7 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
   };
 
   // Every call first marks the generator done (exceptions, yield break).
-  noneType = O.GTapply(
-    O.FrontEndLazyGClass("None"),
-    DeepFrozen(),
-    Array[yieldedType(gf)],
-  );
-  resumeBlocks = mutable Vector<O.GBlockID>[gf.blocks[0].id];
+  resumeBlocks = Vector::mcreateFromItems(initialEntries);
   dispatchId = nb.freshBlock();
   doneId = nb.freshBlock();
   nb.start(doneId, pos, "generator_done");
@@ -579,7 +1077,7 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
   nb.push(O.GReturn{id => nb.freshId(), pos, value => none});
   nb.finish();
 
-  for (blk in gf.blocks) {
+  for (blk in yieldBlocks) {
     nb.start(blk.id, blk.pos, blk.prettyName);
     storeAtStart.maybeGet(blk.id.id).each(defs ->
       for (d in defs) nb.store(p.spilled[d.id.id], d, d.pos)
@@ -670,7 +1168,7 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
 }
 
 private fun nextMethodAnnotations(annotations: Annotations): Annotations {
-  dropped = Array["@export", "@cpp_export", "@wasm_export", "@disasm"];
+  dropped = Array["@export", "@cpp_export", "@wasm_export", "@bind", "@disasm"];
   Annotations::create(
     annotations.values().filter(a -> !dropped.contains(a.name)).collect(Array),
   )

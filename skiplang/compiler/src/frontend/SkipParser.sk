@@ -3677,6 +3677,8 @@ mutable class SkipParser{
       )
     | ParseTree.ParenPatternTree{pattern} ->
       this.reportBindingsInIsAsPattern(pattern, action)
+    | ParseTree.QualifiedPatternTree{pattern} ->
+      this.reportBindingsInIsAsPattern(pattern, action)
     | ParseTree.OrPatternTree{patterns} ->
       patterns.getList().each((x) ->
         this.reportBindingsInIsAsPattern(x, action)
@@ -4535,6 +4537,7 @@ mutable class SkipParser{
   //    (  pattern-comma-list  ,  pattern  )
   mutable fun parseTuplePattern(): ParseTree {
     start = this.mark();
+    errorsBefore = this.getErrors().size();
     elements = this.parseDelimitedCommaSeparatedList(
       TokenKind.OPEN_PAREN(),
       parser -> parser.peekPattern(),
@@ -4550,7 +4553,18 @@ mutable class SkipParser{
         closeParen => elements.endDelimiter,
       };
     } else {
-      ParseTree.TuplePatternTree{range => this.createRange(start), elements};
+      tree = ParseTree.TuplePatternTree{
+        range => this.createRange(start),
+        elements,
+      };
+      if (listElements.isEmpty() && this.getErrors().size() == errorsBefore) {
+        this.addErrorAtTree(
+          tree,
+          errorEmptyTuplePattern,
+          "Tuple patterns may not be empty. Did you mean 'void'?",
+        );
+      };
+      tree
     }
   }
 
@@ -4763,6 +4777,22 @@ mutable class SkipParser{
   }
 
   mutable fun parseConstOrClassPattern(): ParseTree {
+    if (
+      this.peekKind(TokenKind.TYPE_IDENTIFIER()) &&
+      this.peekKindOffset(TokenKind.PERIOD(), 1) &&
+      this.peekKindOffset(TokenKind.OPEN_PAREN(), 2)
+    ) {
+      start = this.mark();
+      moduleName = this.eatTree(TokenKind.TYPE_IDENTIFIER());
+      period = this.eatTree(TokenKind.PERIOD());
+      pattern = this.parseTuplePattern();
+      return ParseTree.QualifiedPatternTree{
+        range => this.createRange(start),
+        moduleName,
+        period,
+        pattern,
+      }
+    };
     peekParser = this.createPeekParser();
     _ = peekParser.parseClassSpecifier();
     peekParser.peek() match {
@@ -5081,6 +5111,9 @@ mutable class SkipParser{
   // yield-expression:
   //    yield  with-expression
   //
+  // yield-star-expression:
+  //    yield  *  with-expression
+  //
   // yield-break-expression:
   //    yield  break
   mutable fun parseYield(): ParseTree {
@@ -5092,6 +5125,15 @@ mutable class SkipParser{
         range => this.createRange(start),
         yieldKeyword,
         breakKeyword,
+      };
+    } else if (this.peekKind(TokenKind.STAR())) {
+      star = this.eatTree(TokenKind.STAR());
+      value = this.parseWithExpression();
+      ParseTree.YieldStarExpressionTree{
+        range => this.createRange(start),
+        yieldKeyword,
+        star,
+        value,
       };
     } else {
       value = this.parseWithExpression();
@@ -5517,6 +5559,7 @@ mutable class SkipParser{
     | ParseTree.BreakExpressionTree _
     | ParseTree.ReturnExpressionTree _
     | ParseTree.YieldExpressionTree _
+    | ParseTree.YieldStarExpressionTree _
     | ParseTree.YieldBreakExpressionTree _
     | ParseTree.ForEachFieldMacroTree _
     | ParseTree.ForEachFunctionMacroTree _
@@ -5864,5 +5907,6 @@ const errorIsAsOrPatternRequiresParens: Int = 197;
 const errorExpectedCatchOrFinally: Int = 198;
 const errorCatchAfterFinally: Int = 199;
 const errorDuplicateFinally: Int = 200;
+const errorEmptyTuplePattern: Int = 201;
 
 module end;

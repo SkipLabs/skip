@@ -82,4 +82,26 @@ fun test_manifest_profile_mcpu(): void {
   _ = System.subprocess(Array["rm", "-rf", dir]);
 }
 
+@test
+fun test_skcopt_one_shot_promoted_into_build_config(): void {
+  cfg = Skargo.build_config{
+    target_opt => None(),
+    profile_opt => None(),
+    release => false,
+    skc_extra_options => Array["--canonize-paths", "--one-shot"],
+  };
+  SKTest.expectTrue(cfg.one_shot);
+  SKTest.expectEq(cfg.skc_extra_options, Array["--canonize-paths"]);
+
+  cfg2 = Skargo.build_config{
+    target_opt => None(),
+    profile_opt => None(),
+    release => false,
+    skc_extra_options => Array["--one-shot"],
+    one_shot => true,
+  };
+  SKTest.expectTrue(cfg2.one_shot);
+  SKTest.expectEq(cfg2.skc_extra_options, Array[])
+}
+
 module end;

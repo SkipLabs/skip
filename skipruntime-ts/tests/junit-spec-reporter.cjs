@@ -6,13 +6,8 @@
 // preserved, and additionally writes a JUnit XML report in which every
 // `<testcase>` carries a `file` attribute set to the *relative* spec-file path.
 //
-// CircleCI's "rerun failed tests" (`circleci tests run`) keys reruns on that
-// `file` attribute and feeds it back to `xargs mocha <file>`, so it must be a
-// runnable spec path matching what `circleci tests glob` produces. The stock
-// mocha-junit-reporter only records `file` on `<testsuite>` and sets
-// `<testcase classname>` to the test title, neither of which CircleCI can rerun
-// on -- hence this reporter. The XML shape mirrors what sktest emits (see
-// skiplang/sktest/src/reporter.sk).
+// Every `<testcase>` records a runnable relative spec path in `file`, matching
+// the XML shape emitted by sktest (see skiplang/sktest/src/reporter.sk).
 //
 // Output path (first non-empty wins): $MOCHA_FILE, then the `mochaFile`
 // reporter option, then ./test-results.xml.
@@ -28,7 +23,7 @@ const { EVENT_TEST_PASS, EVENT_TEST_FAIL, EVENT_TEST_PENDING, EVENT_RUN_END } =
 // Drop code points that are forbidden in XML 1.0 (every C0 control except tab,
 // LF and CR) -- no escaping can legalize them, so a raw ESC (from ANSI-coloured
 // assertion diffs), NUL, etc. in an error message/stack would otherwise make
-// the whole report unparseable and break CircleCI's rerun tracking.
+// the whole report unparseable by XML consumers.
 function stripInvalidXml(s) {
   // eslint-disable-next-line no-control-regex
   return String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
@@ -58,8 +53,8 @@ function suiteTitle(test) {
   return test.titlePath().slice(0, -1).join(" ");
 }
 
-// Spec-file path relative to cwd (the tests package dir), so it matches the
-// `circleci tests glob` output and is runnable as `mocha <file>`.
+// Spec-file path relative to cwd (the tests package dir), runnable as
+// `mocha <file>`.
 function relFile(test) {
   const abs = test.file || (test.parent && test.parent.file) || "";
   return abs ? path.relative(process.cwd(), abs) : "";

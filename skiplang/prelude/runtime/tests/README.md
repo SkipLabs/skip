@@ -172,14 +172,15 @@ in Node.
 
 # Wasm string-to-float
 
-Without libc, the Wasm runtime parses floats with Ryu's `s2d` (`ryu/s2d.c`)
-when it can, and otherwise asks the JS host (see "Wasm String.toFloat" below).
-This test builds `s2d` with the Wasm runtime's flags and checks
+Without libc, the Wasm runtime parses all floats with Ryu's `s2d` (`ryu/s2d.c`),
+which uses Ryu's 17-digit fast path with an exact arbitrary-precision decimal
+fallback. This test builds `s2d` with the Wasm runtime's flags and checks
 that it matches JavaScript's correctly rounded `Number()` bit for bit. It covers
-fixed cases (subnormals, `DBL_MAX`, overflow and underflow), 100,000 random
-decimal strings and the shortest representations of 100,000 random doubles. The
-test links without `--allow-undefined`, so the link fails if `s2d` needs
-compiler-rt helpers such as `__multi3` that the Wasm module cannot import.
+fixed cases (subnormals, `DBL_MAX`, overflow, underflow, exact midpoints, and
+>255-byte strings), 100,000 random decimal strings and the shortest
+representations of 100,000 random doubles. The test links without
+`--allow-undefined`, so the link fails if `s2d` needs compiler-rt helpers such
+as `__multi3` that the Wasm module cannot import.
 
 ```sh
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
@@ -192,22 +193,17 @@ node --experimental-strip-types skiplang/prelude/runtime/tests/string_to_float.m
 
 # Wasm String.toFloat
 
-`SKIP_String__toFloat_raw` parses with `s2d` when it can and otherwise calls the
-JS host's `SKIP_js_parse_float` (`Number()`). This test builds the real
-`string.c` for Wasm, provides that import as `sk_runtime.ts` does, and checks
-both paths against `Number()`: inputs `s2d` handles must not call the host, and
-longer ones (negative numbers, more than 17 significant digits) must be parsed
-exactly. The in-tree `atof` that the host call replaces returned `0` for
-negative numbers and was a few ulps off for long inputs.
+`SKIP_String__toFloat_raw` parses every input in Wasm via `s2d_n_size` with no
+JS host import and no 255-byte limit. This test builds the real `string.c` for
+Wasm with zero undefined imports and checks short, >17-digit, and >255-byte
+inputs against `Number()`.
 
 ```sh
-printf 'SKIP_js_parse_float\n' > /tmp/to-float-raw.imports
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
   -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/tests/to_float_raw.c \
   -o /tmp/to-float-raw.o
 wasm-ld --no-entry --export-memory \
-  --allow-undefined-file=/tmp/to-float-raw.imports \
   --export=input_string --export=SKIP_String__toFloat_raw \
   /tmp/to-float-raw.o -o /tmp/to-float-raw.wasm
 node --experimental-strip-types skiplang/prelude/runtime/tests/to_float_raw.mts /tmp/to-float-raw.wasm
@@ -348,6 +344,41 @@ wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests 
   /tmp/string-hash.o -o /tmp/string-hash.wasm
 node --experimental-strip-types skiplang/prelude/runtime/tests/string_hash.mts /tmp/string-hash.wasm
 ```
+
+# Obstack warm page pool (`obstack_pool_native`)
+
+`obstack_pool_native.c` exercises the `SKIP64` bounded warm obstack page pool
+(`obstack.c`) at `-O0` and `-O2` under UBSan: page reuse across regions,
+`SK_OBSTACK_POOL_CAP` (2 pages / 16 MiB) enforcement, direct freeing of
+large pages (`> PAGE_SIZE`), explicit `SKIP_Obstack_trim_pool()` reclamation,
+and multi-threaded contention (including `fork()` under contention).
+
+```sh
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,-dead_strip -fsanitize=undefined -fsanitize-trap=all -pthread \
+  skiplang/prelude/runtime/tests/obstack_pool_native.c -o /tmp/obstack-pool-native
+/tmp/obstack-pool-native
+```
+
+# Obstack inline fast path (`obstack_inline_fastpath_native`)
+
+`obstack_inline_fastpath_native.c` compiles `preamble64.ll` with a thin IR
+caller at `-O0` and `-O2` (asserting that `@SKIP_Obstack_alloc` inlines into
+the caller at `-O2`) and links against `obstack.c`. It verifies 8-byte
+alignment, zero-size non-aliasing, strict `rem > aligned` page-boundary
+fallback, large-page (+8 spare prefix) and size-overflow routing to
+`SKIP_Obstack_alloc_slow`, and that `sk_obstack_set_gc_hook` clears
+`SKIP_obstack_head`/`SKIP_obstack_end` so GC mode routes every inline
+allocation through the GC hook with the exact unaligned size.
+
+# String fast paths (`string_fastpath_native`)
+
+`string_fastpath_native.c` compiles `preamble64.ll` with thin IR callers at
+`-O0` and `-O2` (asserting inlining of `@SKIP_String_eq`, `@SKIP_String_hash`,
+`@SKIP_String_byteSize`, and `@SKIP_String_getByte` at `-O2`) and links against
+`string.c`. It verifies pointer equality, 8-byte `(hash, size)` header reject,
+empty-string short-circuit, synthetic hash-collision fallback to `memcmp`,
+unsigned 32-to-64 zero extension of `SKIP_String_hash`, and unsigned byte reads.
 
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 

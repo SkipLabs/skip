@@ -172,7 +172,7 @@ export interface LazyCollection<K extends Json, V extends Json>
    * @param key - The key to query.
    * @returns The values associated to `key`.
    */
-  getArray(key: K): (V & DepSafe)[];
+  getArray(key: K): readonly (V & DepSafe)[] & Managed;
 
   /**
    * Get (and potentially compute) the single value associated to `key`.
@@ -206,7 +206,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @param key - The key to query.
    * @returns The values associated to `key`.
    */
-  getArray(key: K): (V & DepSafe)[];
+  getArray(key: K): readonly (V & DepSafe)[] & Managed;
 
   /**
    * Get the single value associated to a key.
@@ -236,6 +236,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @remarks
    * The reason `map` accepts the `Mapper` class constructor and `params` separately and instantiates the class internally is to avoid the resulting `mapEntry` functions from being able to access other objects that the Skip Runtime is not aware of, and hence cannot track updates to.
    * This is also the reason the `params` need to have type `readonly DepSafe[]`, as this requires them to be either constant or tracked by the Skip Runtime.
+   * Pass non-Skip objects and arrays (including JSON parameters forwarded from a {@link Resource} constructor) to {@link deepFreeze} before passing them to `map`.
    * It is a **bad idea** to attempt to circumvent the spirit of the constraints this interface imposes.
    *
    * @typeParam K2 - Type of keys of the new collection.
@@ -266,6 +267,7 @@ export interface EagerCollection<K extends Json, V extends Json>
    * @remarks
    * The reason `reduce` accepts the `Reducer` class constructor and `params` separately and instantiates the class internally is to avoid the resulting `add` and `remove` functions from being able to access other objects that the Skip Runtime is not aware of, and hence cannot track updates to.
    * This is also the reason the `params` need to have type `readonly DepSafe[]`, as this requires them to be either constant values or tracked by the Skip Runtime.
+   * Pass non-Skip objects and arrays (including JSON parameters forwarded from a {@link Resource} constructor) to {@link deepFreeze} before passing them to `reduce`.
    * It is a **bad idea** to attempt to circumvent the spirit of the constraints this interface imposes.
    *
    * @typeParam Accum - Type of accumulated values.
@@ -391,17 +393,19 @@ export interface LazyCompute<K extends Json, V extends Json> {
  *
  * The runtime never runs `compute` inline: a call that has not resolved yet suspends the current computation, and the write is replayed once the result is available.
  * `compute` may therefore run more than once for a given key, and must not have side effects that matter.
+ * Do not invoke mutating methods (such as `update`, `updateAll`, `reload`, `close`, or transaction commits) on the same `ServiceInstance` from inside `compute`: the suspended write may hold service commit or reload locks, and same-service re-entrant mutations are rejected to prevent deadlocks.
  *
  * @typeParam K - Type of keys / inputs.
- * @typeParam V - Type of values / outputs.
+ * @typeParam V - Type of values / outputs (`Json | null`).
  */
-export interface AsyncFunction<K extends Json, V extends Json> {
+export interface AsyncFunction<K extends Json, V extends Json | null> {
   /**
    * Compute the value of the async function for a given `key`.
    *
    * @param key - The requested key / input.
-   * @returns The value of the async function for `key`.
+   * @returns The value of the async function for `key` (any {@link Json} value or `null`).
    */
+  // INVARIANT: Keep as a method (see `Mapper.mapEntry`).
   compute(key: K): Promise<V>;
 }
 
@@ -411,6 +415,9 @@ export interface AsyncFunction<K extends Json, V extends Json> {
 export interface Context {
   /**
    * Create a lazy reactive collection.
+   *
+   * @remarks
+   * As with {@link EagerCollection.map} and {@link EagerCollection.reduce}, `params` must be {@link DepSafe}: primitive values, Skip-managed collections/values, or objects frozen with {@link deepFreeze}.
    *
    * @typeParam K - Type of keys / inputs.
    * @typeParam V - Type of values / outputs.
@@ -456,15 +463,22 @@ export interface Context {
    * Only supported from `Mapper.mapEntry`: that is the only place where the runtime catches the suspension and replays the write.
    * Calling it from a `LazyCompute`, a `Resource`, or `createGraph` is not supported, and the suspension surfaces there as an error.
    *
+   * @remarks
+   * As with {@link EagerCollection.map} and {@link Context.createLazyCollection}, `params` must be `readonly DepSafe[]` (JSON-serializable constant values or objects frozen with {@link deepFreeze}; reactive collections are not permitted).
+   *
    * @typeParam K - Type of keys / inputs.
-   * @typeParam V - Type of values / outputs.
+   * @typeParam V - Type of values / outputs (`Json | null`).
    * @typeParam Params - Types of additional parameters passed to the constructor.
    * @param fn - Constructor of `AsyncFunction` class to compute the value.
    * @param key - The requested key / input.
    * @param params - Additional parameters to the constructor.
    * @returns The value of the async function for `key`.
    */
-  asyncCall<K extends Json, V extends Json, Params extends DepSafe[]>(
+  asyncCall<
+    K extends Json,
+    V extends Json | null,
+    Params extends readonly DepSafe[],
+  >(
     fn: new (...params: Params) => AsyncFunction<K, V>,
     key: K,
     ...params: Params
@@ -610,16 +624,18 @@ export type SharedCollections = {
  * Map a record of `InputDefinition`s to the corresponding record of
  * `EagerCollection`s passed to `SkipService.createGraph`.
  */
-// INVARIANT: The fallback branch must be `AbstractEagerCollection` (never
-// `never`), so unknown or erased `AbstractInputDefinition` values do not
-// unsafely fabricate `never` inside `createGraph`.
+// INVARIANT: Guard `[Defs[K]] extends [never]` so `Record<string, never>`
+// preserves `never` instead of vacuously matching `InputDefinition` and
+// fabricating `EagerCollection<Json, Json>`; the non-`never` fallback branch
+// must stay `AbstractEagerCollection` (never `never`), so unknown or erased
+// `AbstractInputDefinition` values do not unsafely fabricate `never` inside
+// `createGraph`.
 export type InputCollections<Defs> = {
-  readonly [K in keyof Defs]: Defs[K] extends InputDefinition<
-    infer Key,
-    infer Val
-  >
-    ? EagerCollection<Key, Val>
-    : AbstractEagerCollection;
+  readonly [K in keyof Defs]: [Defs[K]] extends [never]
+    ? never
+    : Defs[K] extends InputDefinition<infer Key, infer Val>
+      ? EagerCollection<Key, Val>
+      : AbstractEagerCollection;
 };
 
 /**
@@ -678,6 +694,9 @@ export interface Resource<
  * request parameters and validate them at runtime before narrowing. Constructors
  * that require a narrower parameter type (such as `JsonObject`) are rejected by
  * `SkipService.resources` unless they accept `Json` and narrow at runtime.
+ * If validated non-primitive fields extracted from `params` are forwarded to
+ * {@link EagerCollection.map}, {@link EagerCollection.reduce}, or
+ * {@link Context.createLazyCollection}, wrap them with {@link deepFreeze}.
  *
  * @typeParam Collections - Collections provided to the resource computation.
  * @typeParam Params - Type of the constructor parameter.

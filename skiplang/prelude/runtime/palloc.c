@@ -252,6 +252,20 @@ void sk_check_has_lock() {
 
 static void sk_sync_vtable_arena_locked(void);
 
+static char* sk_open_heap_path = NULL;
+
+static void sk_set_open_heap_path(const char* fileName) {
+  free(sk_open_heap_path);
+  sk_open_heap_path = NULL;
+  if (fileName != NULL) {
+    size_t len = strlen(fileName) + 1;
+    sk_open_heap_path = (char*)malloc(len);
+    if (sk_open_heap_path != NULL) {
+      memcpy(sk_open_heap_path, fileName, len);
+    }
+  }
+}
+
 #ifdef __APPLE__
 // macOS has no robust process-shared mutexes: a process dying while holding
 // the global lock would block every other user of the file forever. Instead,
@@ -1733,11 +1747,12 @@ size_t sk_get_pconsts_len(void) {
   return m->pconsts_len;
 }
 
-void sk_create_mapping(char* fileName, size_t icapacity) {
+static void sk_create_mapping_with_fd(char* fileName, size_t icapacity,
+                                      int existing_fd) {
   file_mapping_t* mapping;
   file_mapping_header_t identity;
   memset(&identity, 0, sizeof(identity));
-  int fd = -1;
+  int fd = existing_fd;
   int prot = PROT_READ | PROT_WRITE;
   // The capacity is the upper bound. A persistent file is truncated to
   // INITIAL_CAPACITY (or icapacity when smaller) and grown on demand via
@@ -1765,19 +1780,22 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
               "Error: requested persistent capacity (%zu) exceeds maximum "
               "non-overlapping range (%zu)\n",
               icapacity, max_file_cap);
+      if (fd >= 0) close(fd);
       exit(ERROR_MAPPING_MEMORY);
     }
     sk_mapping_identity(&identity);
-    fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd == -1) {
-      // perror may change errno (glibc sets EINVAL when stderr is not a tty).
-      int open_errno = errno;
-      perror("ERROR: could not create persistent mapping");
-      exit(open_errno == EEXIST ? ERROR_MAPPING_EXISTS : ERROR_FILE_IO);
-    }
-    if (sk_flock(fd, LOCK_EX) != 0) {
-      perror("ERROR: could not lock persistent mapping");
-      exit(ERROR_LOCKING);
+    if (fd < 0) {
+      fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (fd == -1) {
+        // perror may change errno (glibc sets EINVAL when stderr is not a tty).
+        int open_errno = errno;
+        perror("ERROR: could not create persistent mapping");
+        exit(open_errno == EEXIST ? ERROR_MAPPING_EXISTS : ERROR_FILE_IO);
+      }
+      if (sk_flock(fd, LOCK_EX) != 0) {
+        perror("ERROR: could not lock persistent mapping");
+        exit(ERROR_LOCKING);
+      }
     }
     if (ftruncate(fd, (off_t)initial + 1) != 0) {
       perror("ERROR: could not size persistent mapping");
@@ -1837,6 +1855,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   ginfo->head = head;
   ginfo->end = end;
   ginfo->fileName = (fileName != NULL) ? persistent_fileName : NULL;
+  sk_set_open_heap_path(fileName);
   ginfo->contexts = NULL;
   *gid = 1;
   *capacity = icapacity;  // the upper bound; the mapping grows up to this
@@ -1880,6 +1899,60 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
     sk_reload_tx_open = 0;
     sk_vtable_arena_init_nofile();
   }
+}
+
+void sk_create_mapping(char* fileName, size_t icapacity) {
+  sk_create_mapping_with_fd(fileName, icapacity, -1);
+}
+
+void sk_load_mapping(char* fileName);
+
+static int sk_open_or_create_mapping(char* fileName, size_t icapacity) {
+  for (int attempt = 0; attempt < 64; attempt++) {
+    int fd = open(fileName, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd == -1) {
+      perror("ERROR: could not open or create persistent mapping");
+      exit(ERROR_FILE_IO);
+    }
+    if (sk_flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      off_t sz = lseek(fd, 0, SEEK_END);
+      if (sz == 0) {
+        sk_create_mapping_with_fd(fileName, icapacity, fd);
+        return 1;
+      }
+      if (sz < 0) {
+        perror("ERROR: could not stat persistent mapping");
+        close(fd);
+        exit(ERROR_FILE_IO);
+      }
+      close(fd);
+      sk_load_mapping(fileName);
+      return 0;
+    }
+    if (errno != EWOULDBLOCK) {
+      perror("ERROR: could not lock persistent mapping");
+      close(fd);
+      exit(ERROR_LOCKING);
+    }
+    if (sk_flock(fd, LOCK_SH) != 0) {
+      perror("ERROR: could not lock persistent mapping");
+      close(fd);
+      exit(ERROR_LOCKING);
+    }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    close(fd);
+    if (sz > 0) {
+      sk_load_mapping(fileName);
+      return 0;
+    }
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000;
+    nanosleep(&ts, NULL);
+  }
+  fprintf(stderr, "Error: timed out waiting for persistent mapping %s\n",
+          fileName);
+  exit(ERROR_LOCKING);
 }
 
 /*****************************************************************************/
@@ -1996,6 +2069,7 @@ void sk_load_mapping(char* fileName) {
   gmutex = &mapping->gmutex;
   gmutex_attr = &mapping->gmutex_attr;
   ginfo = &mapping->ginfo_data;
+  sk_set_open_heap_path(fileName);
   gid = &mapping->gid;
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
@@ -2439,6 +2513,14 @@ static void sk_disable_aslr(char** argv) {
 }
 #endif  // __APPLE__
 
+void SKIP_ensure_no_aslr(void) {
+#ifdef __APPLE__
+  if (sk_saved_argv != NULL) {
+    sk_disable_aslr(sk_saved_argv);
+  }
+#endif
+}
+
 int sk_is_nofile_mode(void) {
   return (ginfo == NULL || ginfo->fileName == NULL);
 }
@@ -2451,7 +2533,9 @@ char* SKIP_persistent_heap_path(void) {
   if (ginfo == NULL || ginfo->fileName == NULL) {
     return sk_string_create("", 0);
   }
-  return sk_string_create(ginfo->fileName, (uint32_t)strlen(ginfo->fileName));
+  const char* path =
+      sk_open_heap_path != NULL ? sk_open_heap_path : ginfo->fileName;
+  return sk_string_create(path, (uint32_t)strlen(path));
 }
 
 /*****************************************************************************/
@@ -2535,7 +2619,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     exit(ERROR_MAPPING_FAILED);
   }
 #endif
-  if (ginfo->contexts != NULL) {
+  if (ginfo != NULL && ginfo->contexts != NULL) {
     fprintf(
         stderr,
         "Error: cannot open persistent heap after SKStore context creation\n");
@@ -2557,7 +2641,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   void* old_base = sk_anon_mapping_base;
   size_t old_size = sk_anon_mapping_size;
   char* old_start = (char*)ginfo;
-  char* old_head = ginfo->head;
+  char* old_head = ginfo != NULL ? ginfo->head : NULL;
   void* old_blobs_base = sk_anon_blobs_base;
   size_t old_blobs_size = sk_anon_blobs_size;
   char* old_blobs_start = (char*)binfo;
@@ -2566,7 +2650,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   // Trim unused VA tails BEFORE mapping the file at fixed addresses so we
   // neither leak ~128 GiB of VA nor falsely collide with MAP_FIXED ranges.
   size_t old_kept = sk_trim_anon_tail(old_base, old_head, old_size);
-  if (old_kept > 0) {
+  if (old_kept > 0 && ginfo != NULL) {
     ginfo->end = (char*)old_base + old_kept;
     sk_bootstrap_va_start = (uintptr_t)old_base;
     sk_bootstrap_va_len = old_kept;
@@ -2583,9 +2667,14 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   // cross-binary reload can update const_tab / *pconsts atomically before
   // committing the reload journal and downgrading to LOCK_SH.
   sk_defer_shared_lock_downgrade(1);
-  if (is_create) {
+  int did_create = 0;
+  if (is_create == 2) {
+    size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
+    did_create = sk_open_or_create_mapping((char*)fileName, cap);
+  } else if (is_create) {
     size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
     sk_create_mapping((char*)fileName, cap);
+    did_create = 1;
   } else {
     sk_load_mapping((char*)fileName);
   }
@@ -2608,7 +2697,7 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     (void)mprotect(old_blobs_base, old_blobs_kept, PROT_READ);
   }
 
-  sk_rebind_consts_for_persistent_heap(is_create);
+  sk_rebind_consts_for_persistent_heap(did_create);
   sk_finish_persistent_init();
 }
 
@@ -2619,14 +2708,14 @@ void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
     fprintf(stderr, "Error: persistent heap capacity must be non-negative\n");
     exit(ERROR_ARG_PARSE);
   }
-  if (capacity > 0 && !is_create) {
+  if (capacity > 0 && is_create == 0) {
     fprintf(stderr,
             "Error: persistent heap capacity is only valid when creating a "
             "new file\n");
     exit(ERROR_ARG_PARSE);
   }
   size_t cap = capacity > 0 ? (size_t)capacity : 0;
-  sk_open_persistent_heap(path_obj, is_create != 0, cap);
+  sk_open_persistent_heap(path_obj, (int)is_create, cap);
 }
 
 /*****************************************************************************/
@@ -2886,15 +2975,17 @@ static void sk_singleton_map_put(void* rodata_singleton,
       exit(ERROR_OUT_OF_MEMORY);
     }
     size_t mask = ncap - 1;
-    for (size_t i = 0; i < sk_singleton_map_cap; i++) {
-      if (sk_singleton_map[i].rodata_singleton != NULL) {
-        size_t idx =
-            sk_vt_ptr_hash(sk_singleton_map[i].rodata_singleton) & mask;
-        while (nt[idx].rodata_singleton != NULL) idx = (idx + 1) & mask;
-        nt[idx] = sk_singleton_map[i];
+    if (sk_singleton_map != NULL) {
+      for (size_t i = 0; i < sk_singleton_map_cap; i++) {
+        if (sk_singleton_map[i].rodata_singleton != NULL) {
+          size_t idx =
+              sk_vt_ptr_hash(sk_singleton_map[i].rodata_singleton) & mask;
+          while (nt[idx].rodata_singleton != NULL) idx = (idx + 1) & mask;
+          nt[idx] = sk_singleton_map[i];
+        }
       }
+      free(sk_singleton_map);
     }
-    free(sk_singleton_map);
     sk_singleton_map = nt;
     sk_singleton_map_cap = ncap;
   }
@@ -2957,14 +3048,16 @@ static void sk_vt_map_put(void** rodata_vt, void** arena_vt) {
       exit(ERROR_OUT_OF_MEMORY);
     }
     size_t mask = ncap - 1;
-    for (size_t i = 0; i < sk_vt_map_cap; i++) {
-      if (sk_vt_map[i].rodata_vt != NULL) {
-        size_t idx = sk_vt_ptr_hash(sk_vt_map[i].rodata_vt) & mask;
-        while (nt[idx].rodata_vt != NULL) idx = (idx + 1) & mask;
-        nt[idx] = sk_vt_map[i];
+    if (sk_vt_map != NULL) {
+      for (size_t i = 0; i < sk_vt_map_cap; i++) {
+        if (sk_vt_map[i].rodata_vt != NULL) {
+          size_t idx = sk_vt_ptr_hash(sk_vt_map[i].rodata_vt) & mask;
+          while (nt[idx].rodata_vt != NULL) idx = (idx + 1) & mask;
+          nt[idx] = sk_vt_map[i];
+        }
       }
+      free(sk_vt_map);
     }
-    free(sk_vt_map);
     sk_vt_map = nt;
     sk_vt_map_cap = ncap;
   }
@@ -3228,7 +3321,7 @@ static uint32_t sk_type_registry_append(file_mapping_t* m,
   uint32_t arena_off = 0;
   uint32_t slot_cap = cap;
   int reused = 0;
-  if (allow_arena_reuse && m->type_entries != NULL) {
+  if (allow_arena_reuse) {
     for (uint32_t i = 0; i < m->type_count; i++) {
       sk_persisted_type_desc_t* old = &m->type_entries[i];
       if ((old->reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
@@ -3627,7 +3720,7 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
     void* obj = item.obj;
     const SKIP_gc_type_t* parent_ty = item.parent_ty;
     uint8_t via_mapper = item.via_mapper;
-    if (obj == NULL) continue;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
 
     uintptr_t p = (uintptr_t)obj;
     int in_g = (p >= g_base && p < g_head);
@@ -3730,7 +3823,7 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
           unsigned int bit = (unsigned int)__builtin_ctzll(rbits);
           rbits &= rbits - 1;
           void* child = *(void**)(c + (size_t)bit * sizeof(void*));
-          if (child != NULL) {
+          if (child != NULL && !sk_is_tagged_int(child)) {
             sk_bfs_push_checked(&stack, &qlen, &qcap, child, ty,
                                 child_via_mapper);
           }
@@ -4401,15 +4494,17 @@ static void sk_const_tab_grow(file_mapping_t* m) {
   sk_const_entry_t* ntab = (sk_const_entry_t*)sk_alloc_blob_extent(nbytes);
   memset(ntab, 0, nbytes);
   size_t mask = ncap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    if (old_tab[i].name_hash_lo != 0 || old_tab[i].name_hash_hi != 0) {
-      size_t idx =
-          sk_u64_pair_mix(old_tab[i].name_hash_lo, old_tab[i].name_hash_hi) &
-          mask;
-      while (ntab[idx].name_hash_lo != 0 || ntab[idx].name_hash_hi != 0) {
-        idx = (idx + 1) & mask;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      if (old_tab[i].name_hash_lo != 0 || old_tab[i].name_hash_hi != 0) {
+        size_t idx =
+            sk_u64_pair_mix(old_tab[i].name_hash_lo, old_tab[i].name_hash_hi) &
+            mask;
+        while (ntab[idx].name_hash_lo != 0 || ntab[idx].name_hash_hi != 0) {
+          idx = (idx + 1) & mask;
+        }
+        ntab[idx] = old_tab[i];
       }
-      ntab[idx] = old_tab[i];
     }
   }
   m->const_tab = ntab;
@@ -4561,13 +4656,15 @@ static void sk_str_tab_grow(void) {
       (char**)sk_palloc_blob_raw(new_cap * sizeof(char*), &new_bytes);
   memset(new_tab, 0, new_cap * sizeof(char*));
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < old_cap; i++) {
-    char* entry = old_tab[i];
-    if (entry == NULL) continue;
-    sk_string_t* es = get_sk_string(entry);
-    size_t idx = sk_str_tab_hash(es->hash, es->size) & mask;
-    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
-    new_tab[idx] = entry;
+  if (old_tab != NULL) {
+    for (size_t i = 0; i < old_cap; i++) {
+      char* entry = old_tab[i];
+      if (entry == NULL) continue;
+      sk_string_t* es = get_sk_string(entry);
+      size_t idx = sk_str_tab_hash(es->hash, es->size) & mask;
+      while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+      new_tab[idx] = entry;
+    }
   }
   binfo->str_tab = new_tab;
   binfo->str_tab_cap = new_cap;
@@ -4723,14 +4820,16 @@ static void sk_pstats_dedup_grow(void) {
       (sk_str_dedup_entry_t*)calloc(new_cap, sizeof(sk_str_dedup_entry_t));
   if (nt == NULL) return;
   size_t mask = new_cap - 1;
-  for (size_t i = 0; i < g_pstats.dedup_cap; i++) {
-    sk_str_dedup_entry_t e = g_pstats.dedup[i];
-    if (e.str == NULL) continue;
-    size_t idx = ((size_t)e.hash ^ ((size_t)e.size * 2654435761u)) & mask;
-    while (nt[idx].str != NULL) idx = (idx + 1) & mask;
-    nt[idx] = e;
+  if (g_pstats.dedup != NULL) {
+    for (size_t i = 0; i < g_pstats.dedup_cap; i++) {
+      sk_str_dedup_entry_t e = g_pstats.dedup[i];
+      if (e.str == NULL) continue;
+      size_t idx = ((size_t)e.hash ^ ((size_t)e.size * 2654435761u)) & mask;
+      while (nt[idx].str != NULL) idx = (idx + 1) & mask;
+      nt[idx] = e;
+    }
+    free(g_pstats.dedup);
   }
-  free(g_pstats.dedup);
   g_pstats.dedup = nt;
   g_pstats.dedup_cap = new_cap;
 }

@@ -28,11 +28,6 @@ void* memset(void* b, int c, size_t len) {
   for (size_t i = 0; i < len; i++) d[i] = (unsigned char)c;
   return b;
 }
-
-double SKIP_js_parse_float(char* str) {
-  (void)str;
-  __builtin_trap();
-}
 #else
 #define check(cond) assert(cond)
 #endif
@@ -65,13 +60,13 @@ char* SKIP_floatToString(double f) {
   __builtin_trap();
 }
 
-int d2s_buffered_n(double f, char* result) {
+int d2s_skip_buffered_n(double f, char* result) {
   (void)f;
   (void)result;
   __builtin_trap();
 }
 
-enum Status s2d_n(const char* buffer, const int len, double* result) {
+enum Status s2d_n_size(const char* buffer, const size_t len, double* result) {
   (void)buffer;
   (void)len;
   (void)result;

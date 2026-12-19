@@ -145,7 +145,10 @@ fun targetKey(t: ReactiveAlloc.Target): String {
 /* Summaries. */
 /*****************************************************************************/
 
-fun summarize(f: IR.Function): Summary {
+fun summarize(
+  f: IR.Function,
+  withMayThrow: IR.ClassId -> Bool = _ -> false,
+): Summary {
   id = f.id.toString();
   hasAnnotation = (name: String) -> ReactiveAlloc.hasAnnotation(f, name);
   if (f.isIntrinsic()) return Summary(id, Some(Effect(true, false)), Array[]);
@@ -163,7 +166,15 @@ fun summarize(f: IR.Function): Summary {
   f.blocks.eachWithIndex((i, b) -> idxOf.set(b.id.id, i));
   blocks = f.blocks.mapWithIndex((i, b) -> {
     calls = b.instrs.filterMap(ReactiveAlloc.callee);
-    getsConst = b.instrs.any(ins -> ins is IR.GetConst _);
+    getsConst = b.instrs.any(ins ->
+      ins match {
+      | IR.GetConst _
+      | IR.IntRangeCheck _ ->
+        true
+      | IR.With(_, ty, _, _) -> withMayThrow(ty.cls)
+      | _ -> false
+      }
+    );
     exit = b.terminator match {
     | IR.Return _
     | IR.YieldBreak _ ->
@@ -186,12 +197,15 @@ fun summarize(f: IR.Function): Summary {
 
 // Operation: the summary of one function, keyed by FunId.
 fun computeSummary(
-  _r: mutable SKStore.ReadContext,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  rangeCheckWith: SKStore.EHandle<ReactiveModel.ClassKey, SKStore.IntFile>,
 ): void {
-  s = summarize(values.first.value);
+  s = summarize(values.first.value, cls ->
+    r.maybeGet(rangeCheckWith, ReactiveModel.ClassKey::create(cls.typ)).isSome()
+  );
   writer.set(SKStore.SID(s.id), SummaryFile(s))
 }
 
@@ -494,16 +508,34 @@ fun graph(
   context: mutable SKStore.Context,
   selectorTargets: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveLayout.LayoutFile>,
 ): (
   SKStore.EHandle<SKStore.SID, EffectFile>,
   SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
 ) {
+  rangeCheckWith = layouts.mapPure(
+    ReactiveModel.ClassKey::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("effects", "rangeCheckWith"),
+    (_r, writer, key, values) ~> {
+      l = values.first.value;
+      if (
+        l.taggedSubclasses.any(s -> s.info.needsRangeCheck) ||
+        !l.rangeCheckSubclasses.isEmpty()
+      ) {
+        writer.set(key, SKStore.IntFile(1))
+      }
+    },
+  );
   summaries = functions.mapPure(
     SKStore.SID::keyType,
     SummaryFile::type,
     context,
     ReactiveModel.dirName("effects", "summaries"),
-    computeSummary,
+    (r, writer, key, values) ~>
+      computeSummary(r, writer, key, values, rangeCheckWith)
+    ,
   );
   // Constant presence directories cut body-summary dependencies: callers only
   // depend on whether a callee exists, not on its summary contents.

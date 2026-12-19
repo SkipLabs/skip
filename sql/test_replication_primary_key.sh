@@ -1159,6 +1159,21 @@ test_user_privacy_control() {
     assert_line_count "$local2_output" baz 1
 }
 
+test_empty_line_in_diff_batch() {
+    setup_server
+    local stderr_file
+    stderr_file=$(mktemp)
+    local rc=0
+    printf '^test_with_pk\n\n:1\n' | $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user >"$WRITE_OUTPUT" 2>"$stderr_file" || rc=$?
+    local err
+    err=$(cat "$stderr_file")
+    rm -f "$stderr_file"
+    if [ "$rc" -ne 23 ] || [[ "$err" != *"unexpected end of line"* ]]; then
+        echo "expected exit 23 with 'unexpected end of line', got rc=$rc err=$err" >&2
+        fail
+    fi
+}
+
 # tests:
 TESTS=(
     test_basic_replication_unique_rows
@@ -1190,6 +1205,7 @@ TESTS=(
     test_concurrent_clients_updating_winner_gets_there_first
     test_concurrent_clients_updating_winner_gets_there_second
     test_user_privacy_control
+    test_empty_line_in_diff_batch
 
     # still have idempotence and commutativity
     test_reconnect_replayed

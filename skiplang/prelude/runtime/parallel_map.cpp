@@ -2,6 +2,7 @@
 // worker bridge can link the core runtime without pulling in these references.
 #include <pthread.h>
 #include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -37,8 +38,12 @@ std::atomic<bool> g_pool_started{false};
 
 struct MutexLock {
   pthread_mutex_t* mu;
-  explicit MutexLock(pthread_mutex_t& m) : mu(&m) { pthread_mutex_lock(mu); }
-  ~MutexLock() { pthread_mutex_unlock(mu); }
+  explicit MutexLock(pthread_mutex_t& m) : mu(&m) {
+    pthread_mutex_lock(mu);
+  }
+  ~MutexLock() {
+    pthread_mutex_unlock(mu);
+  }
   MutexLock(const MutexLock&) = delete;
   MutexLock& operator=(const MutexLock&) = delete;
 };
@@ -89,8 +94,12 @@ struct ForkGroup {
   bool closed = false;
   pthread_cond_t done_cv;
 
-  ForkGroup() { pthread_cond_init(&done_cv, nullptr); }
-  ~ForkGroup() { pthread_cond_destroy(&done_cv); }
+  ForkGroup() {
+    pthread_cond_init(&done_cv, nullptr);
+  }
+  ~ForkGroup() {
+    pthread_cond_destroy(&done_cv);
+  }
 };
 
 struct PoolConfig {
@@ -156,6 +165,15 @@ void execute_slot_work(ForkGroup* fg, int64_t slot_idx, int64_t init_start,
   };
 
   try {
+    // Pre-reserve chunk storage before invoking `sk_parallel_map_evaluate` so
+    // `slot.chunks.push_back` cannot throw `std::bad_alloc` after a worker has
+    // returned outcomes owning detached telemetry handles.
+    int64_t max_chunks =
+        fg->count > 0 ? (fg->count + fg->chunk_size - 1) / fg->chunk_size : 0;
+    if (max_chunks > kMaxBatchCount) max_chunks = kMaxBatchCount;
+    if (max_chunks > 0) {
+      slot.chunks.reserve(static_cast<size_t>(max_chunks));
+    }
     if (init_start < init_end &&
         !fg->has_error.load(std::memory_order_acquire)) {
       run_chunk(init_start, init_end);
@@ -193,8 +211,8 @@ void execute_slot_work(ForkGroup* fg, int64_t slot_idx, int64_t init_start,
           void* dst_arr = pushed_frame ? root_frame.roots[merged_slot] : merged;
           int64_t len = slot.chunks[ci].end - slot.chunks[ci].start;
           for (int64_t k = 0; k < len; k++) {
-            sk_parallel_map_result_set(
-                dst_arr, dst++, sk_parallel_map_result_get(src_arr, k));
+            sk_parallel_map_result_set(dst_arr, dst++,
+                                       sk_parallel_map_result_get(src_arr, k));
           }
         }
         slot.merged_results =
@@ -245,16 +263,14 @@ pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
 void pool_atfork_prepare() {
   pthread_mutex_lock(&g_pool_meta_mu);
   ThreadPool* ptr = g_pool_ptr.load(std::memory_order_acquire);
-  if (ptr != nullptr &&
-      !g_pool_reset_pending.load(std::memory_order_acquire)) {
+  if (ptr != nullptr && !g_pool_reset_pending.load(std::memory_order_acquire)) {
     pthread_mutex_lock(&ptr->mu);
   }
 }
 
 void pool_atfork_parent() {
   ThreadPool* ptr = g_pool_ptr.load(std::memory_order_acquire);
-  if (ptr != nullptr &&
-      !g_pool_reset_pending.load(std::memory_order_acquire)) {
+  if (ptr != nullptr && !g_pool_reset_pending.load(std::memory_order_acquire)) {
     pthread_mutex_unlock(&ptr->mu);
   }
   pthread_mutex_unlock(&g_pool_meta_mu);
@@ -266,8 +282,7 @@ void pool_atfork_child() {
   // a condvar with vanished waiters) and defer constructing a clean ThreadPool
   // until the child next uses it.
   ThreadPool* ptr = g_pool_ptr.load(std::memory_order_acquire);
-  if (ptr != nullptr &&
-      !g_pool_reset_pending.load(std::memory_order_acquire)) {
+  if (ptr != nullptr && !g_pool_reset_pending.load(std::memory_order_acquire)) {
     pthread_mutex_unlock(&ptr->mu);
   }
   g_pool_reset_pending.store(true, std::memory_order_release);
@@ -281,8 +296,7 @@ void pool_shutdown() {
     return;
   }
   ThreadPool* ptr = g_pool_ptr.load(std::memory_order_acquire);
-  if (ptr == nullptr ||
-      g_pool_reset_pending.load(std::memory_order_acquire)) {
+  if (ptr == nullptr || g_pool_reset_pending.load(std::memory_order_acquire)) {
     pthread_mutex_unlock(&g_pool_meta_mu);
     return;
   }
@@ -534,8 +548,7 @@ bool submit_fork(ForkGroup* fg, int64_t needed_helpers, bool caller_runs_slot0,
     return false;
   }
 
-  int64_t avail_idle =
-      std::max<int64_t>(0, p.idle_count - p.pending_reserved);
+  int64_t avail_idle = std::max<int64_t>(0, p.idle_count - p.pending_reserved);
   int64_t reserved = std::min(needed_helpers, avail_idle);
   if (!caller_runs_slot0) {
     // Top-level calls (`parallel_map_depth == 0`) delegate all slices to pool
@@ -614,7 +627,9 @@ struct SavedGcGuard {
       sk_gc_set_ancestor_heaps(prev_ancestors, prev_ancestor_count);
     }
   }
-  ~SavedGcGuard() { restore(); }
+  ~SavedGcGuard() {
+    restore();
+  }
 };
 
 struct ForkGroupGuard {
@@ -628,7 +643,9 @@ struct ForkGroupGuard {
       wait_and_unregister(fg);
     }
   }
-  ~ForkGroupGuard() { wait(); }
+  ~ForkGroupGuard() {
+    wait();
+  }
 };
 
 struct RootFrame2 {
@@ -825,6 +842,21 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
     }
   }
 
+  // Keep caller nursery blocks pinned (in-place promotion) from before
+  // sk_parallel_map_results_create until every detached worker heap has been
+  // transferred: detached worker heaps may hold raw pointers into the caller's
+  // nursery (unreachable via caller stack roots) that would dangle if minor GC
+  // evacuated them before SKIP_gc_worker_transfer completes.
+  struct PinAllGuard {
+    bool active;
+    explicit PinAllGuard(bool enable) : active(enable) {
+      if (active) SKIP_gc_pin_all_push();
+    }
+    ~PinAllGuard() {
+      if (active) SKIP_gc_pin_all_pop();
+    }
+  } pin_guard(use_worker_gc);
+
   RootFrameGuard root_guard;
   void* results = sk_parallel_map_results_create(count);
   root_guard.frame.roots[0] = results;
@@ -838,8 +870,12 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
     void* transferred = slot.merged_results;
     if (use_worker_gc) {
       if (slot.gc_heap != nullptr) {
-        transferred =
-            SKIP_gc_worker_transfer(slot.gc_heap, slot.merged_results);
+        if (retain_arenas && SKIP_gc_worker_should_adopt(slot.gc_heap)) {
+          SKIP_gc_worker_adopt(slot.gc_heap);
+        } else {
+          transferred =
+              SKIP_gc_worker_transfer(slot.gc_heap, slot.merged_results);
+        }
         SKIP_gc_worker_release(slot.gc_heap);
         slot.gc_heap = nullptr;
       }
@@ -891,4 +927,6 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
 extern "C" int64_t SKIP_parallel_map_worker_id() {
   return parallel_map_worker_id;
 }
-extern "C" bool SKIP_parallel_map_native() { return true; }
+extern "C" bool SKIP_parallel_map_native() {
+  return true;
+}

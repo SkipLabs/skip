@@ -29,6 +29,7 @@
 #ifdef SKIP64
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -336,6 +337,7 @@ typedef struct {
   int stats_enabled;
   int stress_mode;
   int verify_wb;
+  int is_worker;
   int initialized;
 } sk_gc_heap_t;
 
@@ -581,11 +583,17 @@ static void sk_gc_mark_stack_free(sk_gc_mark_stack_t* st) {
 // `parallel_map` worker batches reuse already-faulted blocks without
 // `madvise(MADV_DONTNEED)` / `posix_memalign` / `free` churn.
 #define SK_GC_BLOCK_POOL_DEFAULT_MAX 4096U
+#define SK_GC_BLOCK_POOL_HARD_MAX 65536U  // 4 GiB upper sanity bound
+#define SK_GC_BLOCK_POOL_IDLE_FLOOR 64U   // keep >= 4 MiB warm blocks
+#define SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES 4U
+#define SK_GC_BLOCK_POOL_REFILL_BATCH 4U
 
 static pthread_mutex_t g_gc_block_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_gc_block_t* g_gc_block_pool_head = NULL;
 static size_t g_gc_block_pool_count = 0;
 static size_t g_gc_block_pool_limit = SK_GC_BLOCK_POOL_DEFAULT_MAX;
+static size_t g_gc_block_pool_min_count = 0;
+static uint32_t g_gc_block_pool_idle_cycles = 0;
 static pthread_once_t g_gc_sync_once = PTHREAD_ONCE_INIT;
 
 static void sk_gc_pool_atfork_prepare(void);
@@ -605,6 +613,8 @@ static void sk_gc_atfork_parent(void) {
 
 static void sk_gc_atfork_child(void) {
   (void)pthread_mutex_init(&g_gc_block_pool_mu, NULL);
+  g_gc_block_pool_min_count = g_gc_block_pool_count;
+  g_gc_block_pool_idle_cycles = 0;
   sk_gc_pool_atfork_child();
 }
 
@@ -638,6 +648,51 @@ static void sk_gc_block_pool_set_limit(size_t new_limit) {
     blk->next = evict;
     evict = blk;
   }
+  if (g_gc_block_pool_min_count > g_gc_block_pool_count) {
+    g_gc_block_pool_min_count = g_gc_block_pool_count;
+  }
+  if (new_limit == 0) {
+    g_gc_block_pool_idle_cycles = 0;
+  }
+  pthread_mutex_unlock(&g_gc_block_pool_mu);
+  while (evict != NULL) {
+    sk_gc_block_t* next = evict->next;
+    sk_gc_free_block_os_raw(evict);
+    evict = next;
+  }
+}
+
+// Soft idle RSS decay: if blocks sit untouched in the global warm pool across
+// several consecutive major GCs above the warm floor, release half of the
+// untouched surplus back to the OS so transient spikes do not pin RSS forever.
+static void sk_gc_block_pool_trim_idle(void) {
+  pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  sk_gc_block_t* evict = NULL;
+  pthread_mutex_lock(&g_gc_block_pool_mu);
+  size_t floor = g_gc_block_pool_limit < SK_GC_BLOCK_POOL_IDLE_FLOOR
+                     ? g_gc_block_pool_limit
+                     : SK_GC_BLOCK_POOL_IDLE_FLOOR;
+  size_t untouched = g_gc_block_pool_min_count;
+  if (untouched > g_gc_block_pool_count) untouched = g_gc_block_pool_count;
+  if (untouched > floor) {
+    g_gc_block_pool_idle_cycles++;
+    if (g_gc_block_pool_idle_cycles >= SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES) {
+      size_t surplus = untouched - floor;
+      size_t to_evict = (surplus + 1) / 2;
+      while (to_evict > 0 && g_gc_block_pool_count > floor &&
+             g_gc_block_pool_head != NULL) {
+        sk_gc_block_t* blk = g_gc_block_pool_head;
+        g_gc_block_pool_head = blk->next;
+        g_gc_block_pool_count--;
+        blk->next = evict;
+        evict = blk;
+        to_evict--;
+      }
+    }
+  } else {
+    g_gc_block_pool_idle_cycles = 0;
+  }
+  g_gc_block_pool_min_count = g_gc_block_pool_count;
   pthread_mutex_unlock(&g_gc_block_pool_mu);
   while (evict != NULL) {
     sk_gc_block_t* next = evict->next;
@@ -690,21 +745,42 @@ static void sk_gc_free_block_chain_os(sk_gc_block_t* head, int by_all_next) {
     overflow = next;
   }
 }
-#endif
-
-static sk_gc_block_t* sk_gc_alloc_block_os(void) {
-#ifdef SKIP64
+static sk_gc_block_t* sk_gc_alloc_block_os_batch(sk_gc_block_t** extra_head,
+                                                 size_t* extra_count,
+                                                 size_t max_extra) {
   pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  sk_gc_block_t* extra = NULL;
+  size_t extra_n = 0;
   pthread_mutex_lock(&g_gc_block_pool_mu);
   sk_gc_block_t* blk = g_gc_block_pool_head;
   if (blk != NULL) {
     g_gc_block_pool_head = blk->next;
     g_gc_block_pool_count--;
+    // Never hoard the last warm blocks into a single worker's TLS cache: leave
+    // at least half the pool for concurrent sibling workers so they hit the
+    // warm pool instead of falling back to OS allocation (inflating peak RSS).
+    size_t fair_extra = g_gc_block_pool_count / 2U;
+    if (fair_extra > max_extra) fair_extra = max_extra;
+    while (extra_n < fair_extra && g_gc_block_pool_head != NULL) {
+      sk_gc_block_t* b = g_gc_block_pool_head;
+      g_gc_block_pool_head = b->next;
+      g_gc_block_pool_count--;
+      b->next = extra;
+      extra = b;
+      extra_n++;
+    }
+    if (g_gc_block_pool_count < g_gc_block_pool_min_count) {
+      g_gc_block_pool_min_count = g_gc_block_pool_count;
+    }
     pthread_mutex_unlock(&g_gc_block_pool_mu);
     blk->next = NULL;
+    if (extra_head != NULL) *extra_head = extra;
+    if (extra_count != NULL) *extra_count = extra_n;
     return blk;
   }
   pthread_mutex_unlock(&g_gc_block_pool_mu);
+  if (extra_head != NULL) *extra_head = NULL;
+  if (extra_count != NULL) *extra_count = 0;
   void* raw = NULL;
   if (posix_memalign(&raw, SK_GC_BLOCK_SIZE, SK_GC_BLOCK_SIZE) != 0 ||
       raw == NULL) {
@@ -712,6 +788,12 @@ static sk_gc_block_t* sk_gc_alloc_block_os(void) {
     exit(ERROR_OUT_OF_MEMORY);
   }
   return (sk_gc_block_t*)raw;
+}
+#endif
+
+static sk_gc_block_t* sk_gc_alloc_block_os(void) {
+#ifdef SKIP64
+  return sk_gc_alloc_block_os_batch(NULL, NULL, 0);
 #else
   return (sk_gc_block_t*)sk_malloc(SK_GC_BLOCK_SIZE);
 #endif
@@ -739,6 +821,7 @@ static void sk_gc_free_block_os(sk_gc_block_t* blk) {
 static void sk_gc_init_heap_internal(int is_worker) {
   if (g_gc_heap.initialized) return;
   g_gc_heap.initialized = 1;
+  g_gc_heap.is_worker = is_worker;
 #ifdef SKIP64
   if (is_worker) {
     g_gc_heap.min_nursery_budget = 4 * 1024 * 1024;
@@ -778,7 +861,8 @@ static void sk_gc_init_heap_internal(int is_worker) {
       if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void* saddr = NULL;
         size_t ssize = 0;
-        if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
+        if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 &&
+            saddr != NULL) {
           g_gc_cached_stack_high = (uintptr_t)saddr + ssize;
         }
         pthread_attr_destroy(&attr);
@@ -821,6 +905,18 @@ static void sk_gc_init_heap_internal(int is_worker) {
     if (threads_env != NULL && threads_env[0] != '\0') {
       long t = atol(threads_env);
       if (t >= 1 && t <= 16) g_gc_heap.gc_threads = (uint32_t)t;
+    }
+    const char* pool_mb = getenv("SK_GC_BLOCK_POOL_MB");
+    if (pool_mb != NULL && pool_mb[0] != '\0') {
+      char* end = NULL;
+      long mb = strtol(pool_mb, &end, 10);
+      if (end != pool_mb && *end == '\0' && mb >= 0) {
+        const size_t blocks_per_mb = 1024U * 1024U / SK_GC_BLOCK_SIZE;
+        const long max_mb = (long)(SK_GC_BLOCK_POOL_HARD_MAX / blocks_per_mb);
+        size_t blocks = (mb >= max_mb) ? SK_GC_BLOCK_POOL_HARD_MAX
+                                       : (size_t)mb * blocks_per_mb;
+        sk_gc_block_pool_set_limit(blocks);
+      }
     }
   }
 #ifdef MEMORY_CHECK
@@ -1824,10 +1920,10 @@ static void (*sk_gc_trace_free_range_hook)(const void* start,
                                            const void* end) = NULL;
 static void (*sk_gc_trace_sweep_hook)(int (*is_live)(const void*)) = NULL;
 
-void sk_gc_set_trace_hooks(
-    void (*on_move)(void* old_obj, void* new_obj),
-    void (*on_free_range)(const void* start, const void* end),
-    void (*on_sweep_dead)(int (*is_live)(const void*))) {
+void sk_gc_set_trace_hooks(void (*on_move)(void* old_obj, void* new_obj),
+                           void (*on_free_range)(const void* start,
+                                                 const void* end),
+                           void (*on_sweep_dead)(int (*is_live)(const void*))) {
   __atomic_store_n(&sk_gc_trace_move_hook, on_move, __ATOMIC_RELAXED);
   __atomic_store_n(&sk_gc_trace_free_range_hook, on_free_range,
                    __ATOMIC_RELAXED);
@@ -2154,15 +2250,15 @@ __attribute__((noinline)) static void sk_gc_record_array_vtable_slow(
   uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(ncap * sizeof(uintptr_t));
   memset(nt, 0, ncap * sizeof(uintptr_t));
   size_t mask = ncap - 1;
-  for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
-    uintptr_t k = g_gc_heap.arr_vt_set[i];
-    if (k != 0) {
-      size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
-      while (nt[idx] != 0) idx = (idx + 1) & mask;
-      nt[idx] = k;
-    }
-  }
   if (g_gc_heap.arr_vt_set != NULL) {
+    for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
+      uintptr_t k = g_gc_heap.arr_vt_set[i];
+      if (k != 0) {
+        size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
+        while (nt[idx] != 0) idx = (idx + 1) & mask;
+        nt[idx] = k;
+      }
+    }
     sk_gc_sys_free(g_gc_heap.arr_vt_set,
                    g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
   }
@@ -2794,6 +2890,8 @@ static inline uintptr_t sk_gc_find_young_entry(sk_gc_minor_ctx_t* mctx,
     mctx->last_entry = e;
     return e;
   }
+#else
+  if (__builtin_expect(ys == NULL, 0)) return 0;
 #endif
   size_t mask = mctx->young_mask;
   size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
@@ -3226,12 +3324,48 @@ static void sk_gc_collect_minor_internal(void) {
 }
 
 #ifdef SKIP64
+static inline void sk_gc_cpu_relax(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("isb" ::: "memory");
+#else
+  __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+#define SK_GC_PAR_CHUNK_SIZE 256U
+#define SK_GC_PAR_DONATE_THRESHOLD 10U
+
+typedef struct sk_gc_par_chunk {
+  struct sk_gc_par_chunk* next;
+  size_t count;
+  void* items[SK_GC_PAR_CHUNK_SIZE];
+} sk_gc_par_chunk_t;
+
+typedef struct {
+  pthread_mutex_t mu;
+  sk_gc_par_chunk_t* head;
+  sk_gc_par_chunk_t* free_list;
+  uint32_t total_workers;
+  uint32_t spin_iters;
+  // Packed atomic state: (avail_chunks << 32) | active_workers.
+  // Marking terminates iff state == 0 (no active workers and no queued chunks),
+  // avoiding any mutex/condvar traffic on the balanced completion path.
+  __attribute__((aligned(64))) uint64_t state;
+  // Set once any worker observes a deep subtree worth stealing; when
+  // spin_iters == 0 (nt >= cpus) and deep_seen == 0, early finishers skip the
+  // sched_yield() barrier loop instead of thrashing the kernel scheduler.
+  __attribute__((aligned(64))) uint32_t deep_seen;
+} sk_gc_par_steal_t;
+
 typedef struct {
   const sk_gc_heap_t* heap;
   void** roots;
   size_t* shared_idx;
   size_t frontier_end;
   size_t chunk_size;
+  sk_gc_par_steal_t* steal;
   uintptr_t vt_4g[SK_GC_VT4G_MAX];
   uint32_t vt_4g_count;
   uintptr_t* arr_vts;
@@ -3277,9 +3411,148 @@ __attribute__((noinline)) static void sk_gc_par_record_vtable(
   }
 }
 
+static void sk_gc_par_steal_donate(sk_gc_par_steal_t* steal,
+                                   sk_gc_mark_stack_t* stack) {
+  if (pthread_mutex_trylock(&steal->mu) != 0) return;
+  uint64_t st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+  uint32_t active = (uint32_t)st;
+  uint32_t avail = (uint32_t)(st >> 32);
+  if (active >= steal->total_workers ||
+      avail >= (steal->total_workers - active) ||
+      stack->head < SK_GC_PAR_DONATE_THRESHOLD) {
+    pthread_mutex_unlock(&steal->mu);
+    return;
+  }
+  sk_gc_par_chunk_t* chunk = steal->free_list;
+  if (chunk != NULL) {
+    steal->free_list = chunk->next;
+  } else {
+    pthread_mutex_unlock(&steal->mu);
+    chunk = (sk_gc_par_chunk_t*)sk_gc_sys_alloc(sizeof(sk_gc_par_chunk_t));
+    pthread_mutex_lock(&steal->mu);
+    st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+    active = (uint32_t)st;
+    avail = (uint32_t)(st >> 32);
+    if (active >= steal->total_workers ||
+        avail >= (steal->total_workers - active) ||
+        stack->head < SK_GC_PAR_DONATE_THRESHOLD) {
+      chunk->next = steal->free_list;
+      steal->free_list = chunk;
+      pthread_mutex_unlock(&steal->mu);
+      return;
+    }
+  }
+  size_t n;
+  if (stack->head <= 64) {
+    // Donate the single shallowest entry (the largest top-level subtree) so
+    // each idle thief receives a coarse disjoint subtree instead of draining
+    // half the stack into one thief and triggering a donation storm.
+    n = 1;
+    chunk->items[0] = stack->data[0];
+    memmove(stack->data, stack->data + 1, (stack->head - 1) * sizeof(void*));
+    stack->head--;
+  } else {
+    n = stack->head / 2;
+    if (n > SK_GC_PAR_CHUNK_SIZE) n = SK_GC_PAR_CHUNK_SIZE;
+    if (stack->head <= 512) {
+      // Donate the oldest (shallowest) entries from the bottom of the DFS stack
+      // so stolen work receives top-level subtrees rather than tiny leaves.
+      memcpy(chunk->items, stack->data, n * sizeof(void*));
+      size_t rem = stack->head - n;
+      memmove(stack->data, stack->data + n, rem * sizeof(void*));
+      stack->head = rem;
+    } else {
+      stack->head -= n;
+      memcpy(chunk->items, stack->data + stack->head, n * sizeof(void*));
+    }
+  }
+  chunk->count = n;
+  chunk->next = steal->head;
+  steal->head = chunk;
+  __atomic_fetch_add(&steal->state, (uint64_t)1 << 32, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&steal->mu);
+}
+
+static int sk_gc_par_steal_take(sk_gc_par_steal_t* steal,
+                                sk_gc_mark_stack_t* stack) {
+  void* tmp[SK_GC_PAR_CHUNK_SIZE];
+  uint64_t st = __atomic_sub_fetch(&steal->state, 1ULL, __ATOMIC_ACQ_REL);
+  uint32_t spin_limit = steal->spin_iters;
+  if (st == 0) {
+    return 0;
+  }
+  // When `spin_limit == 0` (`nt >= cpus`), workers will park after Mark anyway
+  // rather than phase-spinning. Yield once to let any skewed deep root raise
+  // `deep_seen`, then exit immediately on balanced shallow forests instead of
+  // thrashing `sched_yield()` in a second barrier.
+  if (spin_limit == 0 && (st >> 32) == 0 &&
+      __atomic_load_n(&steal->deep_seen, __ATOMIC_ACQUIRE) == 0) {
+    sched_yield();
+    st = __atomic_load_n(&steal->state, __ATOMIC_ACQUIRE);
+    if (st == 0 ||
+        ((st >> 32) == 0 &&
+         __atomic_load_n(&steal->deep_seen, __ATOMIC_ACQUIRE) == 0)) {
+      return 0;
+    }
+  }
+  uint32_t spins = 0;
+  for (;;) {
+    if (st == 0) {
+      return 0;
+    }
+    if ((st >> 32) > 0) {
+      pthread_mutex_lock(&steal->mu);
+      if (steal->head != NULL) {
+        sk_gc_par_chunk_t* chunk = steal->head;
+        steal->head = chunk->next;
+        size_t n = chunk->count;
+        memcpy(tmp, chunk->items, n * sizeof(void*));
+        chunk->next = steal->free_list;
+        steal->free_list = chunk;
+        // Atomically transition avail_chunks -= 1 and active_workers += 1
+        // without state ever passing through 0.
+        __atomic_fetch_add(&steal->state, (uint64_t)1 - ((uint64_t)1 << 32),
+                           __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&steal->mu);
+        for (size_t i = 0; i < n; i++) {
+          sk_gc_mark_stack_push(stack, tmp[i]);
+        }
+        return 1;
+      }
+      pthread_mutex_unlock(&steal->mu);
+    }
+    if (spins < spin_limit) {
+      spins++;
+      sk_gc_cpu_relax();
+    } else {
+      sched_yield();
+      spins = 0;
+    }
+    st = __atomic_load_n(&steal->state, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void sk_gc_par_steal_free_chunks(sk_gc_par_steal_t* steal) {
+  sk_gc_par_chunk_t* c = steal->head;
+  while (c != NULL) {
+    sk_gc_par_chunk_t* next = c->next;
+    sk_gc_sys_free(c, sizeof(sk_gc_par_chunk_t));
+    c = next;
+  }
+  steal->head = NULL;
+  c = steal->free_list;
+  while (c != NULL) {
+    sk_gc_par_chunk_t* next = c->next;
+    sk_gc_sys_free(c, sizeof(sk_gc_par_chunk_t));
+    c = next;
+  }
+  steal->free_list = NULL;
+}
+
 static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
                                sk_gc_mark_stack_t* persistent_stack) {
   const sk_gc_heap_t* h = job->heap;
+  sk_gc_par_steal_t* steal = job->steal;
   // Copy the persistent mark-stack header into a local variable so its
   // `data`/`head`/`cap` fields stay in registers and never false-share with
   // `g_gc_pool` state during parallel marking.
@@ -3287,18 +3560,54 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
   sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
   size_t chunk_size = job->chunk_size;
+  uint32_t pops = 0;
+  int frontier_done = 0;
+  int local_deep = 0;
+  size_t deep_threshold = chunk_size + SK_GC_PAR_DONATE_THRESHOLD;
   for (;;) {
-    size_t start =
-        __atomic_fetch_add(job->shared_idx, chunk_size, __ATOMIC_RELAXED);
-    if (start >= job->frontier_end) break;
-    size_t end = start + chunk_size;
-    if (end > job->frontier_end) end = job->frontier_end;
-    for (size_t i = start; i < end; i++) {
-      if (job->roots[i] != NULL && !sk_is_tagged_int(job->roots[i])) {
-        sk_gc_mark_stack_push(&stack, job->roots[i]);
+    if (!frontier_done) {
+      size_t start =
+          __atomic_fetch_add(job->shared_idx, chunk_size, __ATOMIC_RELAXED);
+      if (start < job->frontier_end) {
+        size_t end = start + chunk_size;
+        if (end > job->frontier_end) end = job->frontier_end;
+        for (size_t i = start; i < end; i++) {
+          if (job->roots[i] != NULL && !sk_is_tagged_int(job->roots[i])) {
+            sk_gc_mark_stack_push(&stack, job->roots[i]);
+          }
+        }
+      } else {
+        frontier_done = 1;
+      }
+    }
+    if (stack.head == 0) {
+      if (!frontier_done) continue;
+      if (steal == NULL || !sk_gc_par_steal_take(steal, &stack)) {
+        break;
       }
     }
     while (stack.head > 0) {
+      if (steal != NULL &&
+          __builtin_expect(
+              (++pops & 31U) == 0 && stack.head >= SK_GC_PAR_DONATE_THRESHOLD,
+              0)) {
+        if (!local_deep && (frontier_done || stack.head >= deep_threshold)) {
+          local_deep = 1;
+          __atomic_store_n(&steal->deep_seen, 1U, __ATOMIC_RELEASE);
+        }
+        uint64_t st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+        uint32_t active = (uint32_t)st;
+        uint32_t avail = (uint32_t)(st >> 32);
+        if (__builtin_expect(active < steal->total_workers &&
+                                 avail < (steal->total_workers - active),
+                             0)) {
+          if (!local_deep) {
+            local_deep = 1;
+            __atomic_store_n(&steal->deep_seen, 1U, __ATOMIC_RELEASE);
+          }
+          sk_gc_par_steal_donate(steal, &stack);
+        }
+      }
       char* obj = (char*)sk_gc_mark_stack_pop(&stack);
       if (__builtin_expect(obj == NULL || sk_is_tagged_int(obj), 0)) continue;
       sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
@@ -3406,6 +3715,7 @@ static void sk_gc_par_sweep_run(sk_gc_par_sweep_job_t* job) {
 #define SK_GC_PAR_MAX_THREADS 16U
 #define SK_GC_POOL_MAX_WORKERS (SK_GC_PAR_MAX_THREADS - 1U)
 #define SK_GC_POOL_MARK_STACK_KEEP_CAP 65536U
+#define SK_GC_POOL_PHASE_SPIN_ITERS 512U
 
 typedef enum {
   SK_GC_POOL_TASK_NONE = 0,
@@ -3422,13 +3732,19 @@ typedef struct {
   pthread_t threads[SK_GC_POOL_MAX_WORKERS];
   uint64_t worker_init_gen[SK_GC_POOL_MAX_WORKERS];
   uint32_t worker_count;
+  uint32_t cpu_count;
+  uint32_t phase_spin_iters;
   uint64_t generation;
-  uint32_t active_workers;
-  uint32_t remaining;
-  sk_gc_pool_task_kind_t task_kind;
+  // Packed atomic dispatch metadata: (generation << 16) | (kind << 8) | active.
+  __attribute__((aligned(64))) uint64_t atomic_meta;
+  __attribute__((aligned(64))) uint32_t atomic_remaining;
+  __attribute__((aligned(64))) uint32_t atomic_main_waiting;
+  __attribute__((aligned(64))) uint32_t atomic_parked;
+  int atomic_shutdown;
   sk_gc_par_mark_job_t* mark_jobs;
   sk_gc_par_sweep_job_t* sweep_jobs;
   sk_gc_mark_stack_t main_mark_stack;
+  sk_gc_par_steal_t steal;
   int shutting_down;
   int atexit_done;
 } sk_gc_pool_t;
@@ -3438,7 +3754,30 @@ static sk_gc_pool_t g_gc_pool = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
     .work_cv = PTHREAD_COND_INITIALIZER,
     .done_cv = PTHREAD_COND_INITIALIZER,
+    .steal = {.mu = PTHREAD_MUTEX_INITIALIZER},
 };
+
+static uint32_t sk_gc_pool_cpu_count(void) {
+  uint32_t c = __atomic_load_n(&g_gc_pool.cpu_count, __ATOMIC_RELAXED);
+  if (c == 0) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    c = (n > 0 && n <= 1024) ? (uint32_t)n : 1U;
+    __atomic_store_n(&g_gc_pool.cpu_count, c, __ATOMIC_RELAXED);
+  }
+  return c;
+}
+
+static uint32_t sk_gc_pool_compute_phase_spin(uint32_t nt) {
+  uint32_t cpus = sk_gc_pool_cpu_count();
+  // Only busy-spin when spare cores exist; at or above hardware concurrency
+  // spinning risks preempting active peers or the main thread.
+  return (nt < cpus) ? SK_GC_POOL_PHASE_SPIN_ITERS : 0U;
+}
+
+static uint32_t sk_gc_pool_compute_steal_spin(uint32_t nt) {
+  uint32_t cpus = sk_gc_pool_cpu_count();
+  return (nt < cpus) ? 256U : 0U;
+}
 
 static void* sk_gc_pool_worker_main(void* arg) {
   uint32_t id = (uint32_t)(uintptr_t)arg;
@@ -3447,44 +3786,104 @@ static void* sk_gc_pool_worker_main(void* arg) {
   pthread_mutex_lock(&g_gc_pool.mu);
   uint64_t seen_gen = g_gc_pool.worker_init_gen[id];
   for (;;) {
-    while (!g_gc_pool.shutting_down && g_gc_pool.generation == seen_gen) {
+    uint64_t meta = 0;
+    for (;;) {
+      __atomic_fetch_add(&g_gc_pool.atomic_parked, 1U, __ATOMIC_SEQ_CST);
+      meta = __atomic_load_n(&g_gc_pool.atomic_meta, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&g_gc_pool.atomic_shutdown, __ATOMIC_SEQ_CST) ||
+          (meta >> 16) != seen_gen) {
+        __atomic_fetch_sub(&g_gc_pool.atomic_parked, 1U, __ATOMIC_RELAXED);
+        break;
+      }
       pthread_cond_wait(&g_gc_pool.work_cv, &g_gc_pool.mu);
+      __atomic_fetch_sub(&g_gc_pool.atomic_parked, 1U, __ATOMIC_RELAXED);
     }
-    if (g_gc_pool.shutting_down) {
-      pthread_mutex_unlock(&g_gc_pool.mu);
+    int stop = __atomic_load_n(&g_gc_pool.atomic_shutdown, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+    if (stop) {
       break;
     }
-    seen_gen = g_gc_pool.generation;
-    if (id >= g_gc_pool.active_workers) {
-      continue;
-    }
-    sk_gc_pool_task_kind_t kind = g_gc_pool.task_kind;
-    sk_gc_par_mark_job_t* mjob =
-        (kind == SK_GC_POOL_TASK_MARK) ? &g_gc_pool.mark_jobs[id] : NULL;
-    sk_gc_par_sweep_job_t* sjob =
-        (kind == SK_GC_POOL_TASK_CLEAR || kind == SK_GC_POOL_TASK_SWEEP)
-            ? &g_gc_pool.sweep_jobs[id]
-            : NULL;
-    pthread_mutex_unlock(&g_gc_pool.mu);
 
-    if (kind == SK_GC_POOL_TASK_CLEAR) {
-      sk_gc_par_clear_run(sjob);
-    } else if (kind == SK_GC_POOL_TASK_MARK) {
-      sk_gc_par_mark_run(mjob, &mark_stack);
-      if (mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
-        sk_gc_mark_stack_free(&mark_stack);
+    for (;;) {
+      seen_gen = meta >> 16;
+      uint32_t active = (uint32_t)(meta & 0xFFU);
+      if (id >= active) {
+        break;
       }
-    } else if (kind == SK_GC_POOL_TASK_SWEEP) {
-      sk_gc_par_sweep_run(sjob);
+      sk_gc_pool_task_kind_t kind =
+          (sk_gc_pool_task_kind_t)((meta >> 8) & 0xFFU);
+      uint32_t spin_limit =
+          __atomic_load_n(&g_gc_pool.phase_spin_iters, __ATOMIC_RELAXED);
+      if (kind == SK_GC_POOL_TASK_CLEAR) {
+        sk_gc_par_clear_run(&g_gc_pool.sweep_jobs[id]);
+      } else if (kind == SK_GC_POOL_TASK_MARK) {
+        sk_gc_par_mark_run(&g_gc_pool.mark_jobs[id], &mark_stack);
+        if (mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
+          sk_gc_mark_stack_free(&mark_stack);
+        }
+      } else if (kind == SK_GC_POOL_TASK_SWEEP) {
+        sk_gc_par_sweep_run(&g_gc_pool.sweep_jobs[id]);
+      }
+
+      // Decrement remaining lock-free; only lock/signal done_cv if main parked.
+      if (__atomic_sub_fetch(&g_gc_pool.atomic_remaining, 1U,
+                             __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&g_gc_pool.atomic_main_waiting, __ATOMIC_SEQ_CST) !=
+            0) {
+          pthread_mutex_lock(&g_gc_pool.mu);
+          pthread_cond_signal(&g_gc_pool.done_cv);
+          pthread_mutex_unlock(&g_gc_pool.mu);
+        }
+      }
+
+      // Between Mark -> Sweep (separated only by <1 us vtable merging), spin
+      // briefly (when not oversubscribed) watching atomic_meta so Sweep
+      // dispatches directly without mutex/futex traffic. After Clear (followed
+      // by serial root scanning + BFS) and after Sweep (between GC pauses),
+      // park immediately so workers never starve the main thread or burn CPU.
+      if (kind != SK_GC_POOL_TASK_MARK || spin_limit == 0) {
+        break;
+      }
+      int got_next = 0;
+      for (uint32_t s = 0; s < spin_limit; s++) {
+        meta = __atomic_load_n(&g_gc_pool.atomic_meta, __ATOMIC_ACQUIRE);
+        if ((meta >> 16) != seen_gen) {
+          got_next = 1;
+          break;
+        }
+        if (__atomic_load_n(&g_gc_pool.atomic_shutdown, __ATOMIC_ACQUIRE)) {
+          break;
+        }
+        sk_gc_cpu_relax();
+      }
+      if (!got_next) {
+        break;
+      }
     }
 
     pthread_mutex_lock(&g_gc_pool.mu);
-    if (--g_gc_pool.remaining == 0) {
-      pthread_cond_signal(&g_gc_pool.done_cv);
-    }
   }
   sk_gc_mark_stack_free(&mark_stack);
   return NULL;
+}
+
+static void sk_gc_pool_wait_done(uint32_t spin_limit) {
+  for (uint32_t s = 0; s < spin_limit; s++) {
+    if (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_ACQUIRE) == 0) {
+      return;
+    }
+    sk_gc_cpu_relax();
+  }
+  if (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_ACQUIRE) == 0) {
+    return;
+  }
+  pthread_mutex_lock(&g_gc_pool.mu);
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 1U, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&g_gc_pool.atomic_remaining, __ATOMIC_SEQ_CST) > 0) {
+    pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
+  }
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 0U, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&g_gc_pool.mu);
 }
 
 static void sk_gc_pool_atfork_prepare(void) {
@@ -3504,14 +3903,23 @@ static void sk_gc_pool_atfork_child(void) {
   (void)pthread_cond_init(&g_gc_pool.work_cv, NULL);
   (void)pthread_cond_init(&g_gc_pool.done_cv, NULL);
   g_gc_pool.worker_count = 0;
+  g_gc_pool.phase_spin_iters = 0;
   g_gc_pool.generation = 0;
-  g_gc_pool.active_workers = 0;
-  g_gc_pool.remaining = 0;
-  g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+  __atomic_store_n(&g_gc_pool.atomic_meta, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_remaining, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_main_waiting, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_parked, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.atomic_shutdown, 0, __ATOMIC_RELAXED);
   g_gc_pool.mark_jobs = NULL;
   g_gc_pool.sweep_jobs = NULL;
   g_gc_pool.shutting_down = 0;
   g_gc_pool.atexit_done = 0;
+  (void)pthread_mutex_init(&g_gc_pool.steal.mu, NULL);
+  g_gc_pool.steal.head = NULL;
+  g_gc_pool.steal.total_workers = 0;
+  g_gc_pool.steal.spin_iters = 0;
+  __atomic_store_n(&g_gc_pool.steal.state, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_gc_pool.steal.deep_seen, 0U, __ATOMIC_RELAXED);
   (void)pthread_mutex_init(&g_gc_pool.dispatch_mu, NULL);
 }
 
@@ -3524,6 +3932,7 @@ static void sk_gc_pool_shutdown(void) {
   pthread_mutex_lock(&g_gc_pool.mu);
   g_gc_pool.atexit_done = 1;
   g_gc_pool.shutting_down = 1;
+  __atomic_store_n(&g_gc_pool.atomic_shutdown, 1, __ATOMIC_SEQ_CST);
   uint32_t n = g_gc_pool.worker_count;
   if (n > 0) {
     pthread_cond_broadcast(&g_gc_pool.work_cv);
@@ -3537,8 +3946,10 @@ static void sk_gc_pool_shutdown(void) {
   pthread_mutex_lock(&g_gc_pool.mu);
   g_gc_pool.worker_count = 0;
   g_gc_pool.shutting_down = 0;
+  __atomic_store_n(&g_gc_pool.atomic_shutdown, 0, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_gc_pool.mu);
 
+  sk_gc_par_steal_free_chunks(&g_gc_pool.steal);
   sk_gc_mark_stack_free(&g_gc_pool.main_mark_stack);
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
 }
@@ -3599,9 +4010,7 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
     return;
   }
 
-  pthread_mutex_lock(&g_gc_pool.mu);
   if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
-    pthread_mutex_unlock(&g_gc_pool.mu);
     pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
     sk_gc_mark_stack_t local = {NULL, 0, 0};
     sk_gc_par_mark_run(&jobs[0], &local);
@@ -3609,17 +4018,43 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
     return;
   }
 
-  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  uint32_t needed = nt - 1;
+  if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
+  uint32_t run_workers = g_gc_pool.worker_count;
+  if (run_workers < needed) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    run_workers = sk_gc_pool_ensure_workers_locked(needed);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  } else {
+    run_workers = needed;
+  }
+
+  uint32_t phase_spin = sk_gc_pool_compute_phase_spin(1 + run_workers);
   if (run_workers > 0) {
-    g_gc_pool.task_kind = SK_GC_POOL_TASK_MARK;
+    g_gc_pool.steal.total_workers = 1 + run_workers;
+    g_gc_pool.steal.spin_iters = sk_gc_pool_compute_steal_spin(1 + run_workers);
+    __atomic_store_n(&g_gc_pool.steal.deep_seen, 0U, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_gc_pool.steal.state, (uint64_t)(1 + run_workers),
+                     __ATOMIC_RELEASE);
+    for (uint32_t t = 0; t <= run_workers; t++) {
+      jobs[t].steal = &g_gc_pool.steal;
+    }
+    __atomic_store_n(&g_gc_pool.phase_spin_iters, phase_spin, __ATOMIC_RELAXED);
     g_gc_pool.mark_jobs = &jobs[1];
     g_gc_pool.sweep_jobs = NULL;
-    g_gc_pool.active_workers = run_workers;
-    g_gc_pool.remaining = run_workers;
     g_gc_pool.generation++;
-    pthread_cond_broadcast(&g_gc_pool.work_cv);
+    uint64_t meta = (g_gc_pool.generation << 16) |
+                    ((uint64_t)SK_GC_POOL_TASK_MARK << 8) |
+                    (uint64_t)run_workers;
+    __atomic_store_n(&g_gc_pool.atomic_remaining, run_workers,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_gc_pool.atomic_parked, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&g_gc_pool.mu);
+      pthread_cond_broadcast(&g_gc_pool.work_cv);
+      pthread_mutex_unlock(&g_gc_pool.mu);
+    }
   }
-  pthread_mutex_unlock(&g_gc_pool.mu);
 
   sk_gc_par_mark_run(&jobs[0], &g_gc_pool.main_mark_stack);
   if (g_gc_pool.main_mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
@@ -3627,14 +4062,8 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
   }
 
   if (run_workers > 0) {
-    pthread_mutex_lock(&g_gc_pool.mu);
-    while (g_gc_pool.remaining > 0) {
-      pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
-    }
-    g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+    sk_gc_pool_wait_done(phase_spin);
     g_gc_pool.mark_jobs = NULL;
-    g_gc_pool.active_workers = 0;
-    pthread_mutex_unlock(&g_gc_pool.mu);
   }
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
 }
@@ -3658,9 +4087,7 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
     return;
   }
 
-  pthread_mutex_lock(&g_gc_pool.mu);
   if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
-    pthread_mutex_unlock(&g_gc_pool.mu);
     pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
     for (uint32_t t = 0; t < nt; t++) {
       run_fn(&jobs[t]);
@@ -3668,17 +4095,34 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
     return;
   }
 
-  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  uint32_t needed = nt - 1;
+  if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
+  uint32_t run_workers = g_gc_pool.worker_count;
+  if (run_workers < needed) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    run_workers = sk_gc_pool_ensure_workers_locked(needed);
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  } else {
+    run_workers = needed;
+  }
+
+  uint32_t phase_spin = sk_gc_pool_compute_phase_spin(1 + run_workers);
   if (run_workers > 0) {
-    g_gc_pool.task_kind = kind;
+    __atomic_store_n(&g_gc_pool.phase_spin_iters, phase_spin, __ATOMIC_RELAXED);
     g_gc_pool.mark_jobs = NULL;
     g_gc_pool.sweep_jobs = &jobs[1];
-    g_gc_pool.active_workers = run_workers;
-    g_gc_pool.remaining = run_workers;
     g_gc_pool.generation++;
-    pthread_cond_broadcast(&g_gc_pool.work_cv);
+    uint64_t meta = (g_gc_pool.generation << 16) | ((uint64_t)kind << 8) |
+                    (uint64_t)run_workers;
+    __atomic_store_n(&g_gc_pool.atomic_remaining, run_workers,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_gc_pool.atomic_meta, meta, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_gc_pool.atomic_parked, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&g_gc_pool.mu);
+      pthread_cond_broadcast(&g_gc_pool.work_cv);
+      pthread_mutex_unlock(&g_gc_pool.mu);
+    }
   }
-  pthread_mutex_unlock(&g_gc_pool.mu);
 
   run_fn(&jobs[0]);
   for (uint32_t t = run_workers + 1; t < nt; t++) {
@@ -3686,14 +4130,8 @@ static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
   }
 
   if (run_workers > 0) {
-    pthread_mutex_lock(&g_gc_pool.mu);
-    while (g_gc_pool.remaining > 0) {
-      pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
-    }
-    g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+    sk_gc_pool_wait_done(phase_spin);
     g_gc_pool.sweep_jobs = NULL;
-    g_gc_pool.active_workers = 0;
-    pthread_mutex_unlock(&g_gc_pool.mu);
   }
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
 }
@@ -4005,6 +4443,11 @@ static void sk_gc_collect_major_internal(void) {
   // while keeping enough cached blocks to serve the next nursery without
   // syscall/page-fault churn.
   sk_gc_trim_empty_blocks();
+#ifdef SKIP64
+  if (!g_gc_heap.is_worker) {
+    sk_gc_block_pool_trim_idle();
+  }
+#endif
 
   void (*sweep_hook)(int (*)(const void*)) =
       __atomic_load_n(&sk_gc_trace_sweep_hook, __ATOMIC_RELAXED);
@@ -4064,7 +4507,25 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
     g_gc_heap.empty_blocks = blk->next;
     g_gc_heap.empty_block_count--;
   } else {
+#ifdef SKIP64
+    size_t max_extra = g_gc_heap.empty_block_limit;
+    if (max_extra > SK_GC_BLOCK_POOL_REFILL_BATCH - 1) {
+      max_extra = SK_GC_BLOCK_POOL_REFILL_BATCH - 1;
+    }
+    if (max_extra > 0) {
+      sk_gc_block_t* extra_head = NULL;
+      size_t extra_count = 0;
+      blk = sk_gc_alloc_block_os_batch(&extra_head, &extra_count, max_extra);
+      if (extra_head != NULL) {
+        g_gc_heap.empty_blocks = extra_head;
+        g_gc_heap.empty_block_count = extra_count;
+      }
+    } else {
+      blk = sk_gc_alloc_block_os();
+    }
+#else
     blk = sk_gc_alloc_block_os();
+#endif
   }
   blk->kind = kind;
   blk->has_young = 0;
@@ -4269,6 +4730,14 @@ __attribute__((noinline)) char* SKIP_gc_alloc_scan_slow(size_t alloc_sz) {
 
 __attribute__((noinline)) char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
   return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_NOSCAN);
+}
+
+__attribute__((noinline)) void* SKIP_gc_calloc_scan_slow(size_t alloc_sz) {
+  return sk_gc_alloc_slow_ex(alloc_sz, SK_GC_KIND_SCAN, 1);
+}
+
+__attribute__((noinline)) void* SKIP_gc_calloc_noscan_slow(size_t alloc_sz) {
+  return sk_gc_alloc_slow_ex(alloc_sz, SK_GC_KIND_NOSCAN, 1);
 }
 
 static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
@@ -5032,7 +5501,13 @@ typedef struct {
   size_t large_set_len;
   uintptr_t large_min_addr;
   uintptr_t large_max_addr;
+  uintptr_t vt_4g[SK_GC_VT4G_MAX];
+  uint32_t vt_4g_count;
+  uintptr_t* arr_vt_set;
+  size_t arr_vt_cap;
 } sk_gc_detached_heap_t;
+
+static __thread sk_gc_mark_stack_t g_gc_transfer_q = {NULL, 0, 0};
 
 void SKIP_gc_worker_enable(void) {
   sk_gc_init_heap_internal(1);
@@ -5074,6 +5549,12 @@ void* SKIP_gc_worker_detach(void) {
   det->large_set_len = g_gc_heap.large_set_len;
   det->large_min_addr = g_gc_heap.large_min_addr;
   det->large_max_addr = g_gc_heap.large_max_addr;
+  det->vt_4g_count = g_gc_heap.vt_4g_count;
+  if (det->vt_4g_count > 0) {
+    memcpy(det->vt_4g, g_gc_heap.vt_4g, det->vt_4g_count * sizeof(uintptr_t));
+  }
+  det->arr_vt_set = g_gc_heap.arr_vt_set;
+  det->arr_vt_cap = g_gc_heap.arr_vt_cap;
 
   if (g_gc_heap.young_set != NULL) {
     sk_gc_sys_free(g_gc_heap.young_set,
@@ -5087,15 +5568,12 @@ void* SKIP_gc_worker_detach(void) {
     sk_gc_sys_free(g_gc_heap.remset_list,
                    g_gc_heap.remset_list_cap * sizeof(void*));
   }
-  if (g_gc_heap.arr_vt_set != NULL) {
-    sk_gc_sys_free(g_gc_heap.arr_vt_set,
-                   g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
-  }
   if (g_gc_heap.pin_extra != NULL) {
     sk_gc_sys_free(g_gc_heap.pin_extra,
                    g_gc_heap.pin_extra_cap * sizeof(void*));
   }
   sk_gc_mark_stack_free(&g_gc_heap.mark_stack);
+  sk_gc_mark_stack_free(&g_gc_transfer_q);
 
   memset(&g_gc_heap, 0, sizeof(g_gc_heap));
   return det;
@@ -5181,7 +5659,8 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   if (det->all_blocks == NULL && det->large_list == NULL) return root;
 
   SKIP_gc_pin_all_push();
-  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_t scan_q = g_gc_transfer_q;
+  scan_q.head = 0;
   sk_gc_mark_stack_init(&scan_q, STACK_INIT_CAPACITY);
 
   // If a shadow-stack frame is active (`sk_gc_stack_top != NULL`), native C
@@ -5237,18 +5716,210 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   if (pushed_frame) {
     SKIP_gc_pop_frame((sk_gc_frame_t*)&frame);
   }
-  sk_gc_mark_stack_free(&scan_q);
+  if (scan_q.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
+    sk_gc_mark_stack_free(&scan_q);
+    g_gc_transfer_q.data = NULL;
+    g_gc_transfer_q.head = 0;
+    g_gc_transfer_q.cap = 0;
+  } else {
+    scan_q.head = 0;
+    g_gc_transfer_q = scan_q;
+  }
   SKIP_gc_pin_all_pop();
   return new_root;
+}
+
+static size_t sk_gc_block_used_bytes(const sk_gc_block_t* blk) {
+  for (size_t w = sizeof(blk->alloc_bits) / sizeof(blk->alloc_bits[0]);
+       w-- > 0;) {
+    uint64_t word = blk->alloc_bits[w];
+    if (word != 0) {
+      size_t highest_bit = 63U - (size_t)__builtin_clzll(word);
+      size_t end_off = ((w << 6) + highest_bit + 1U) << 3;
+      end_off =
+          (end_off + SK_GC_LINE_SIZE - 1U) & ~(size_t)(SK_GC_LINE_SIZE - 1U);
+      if (end_off > SK_GC_BLOCK_SIZE) end_off = SK_GC_BLOCK_SIZE;
+      return end_off > SK_GC_DATA_START ? (end_off - SK_GC_DATA_START) : 0;
+    }
+  }
+  return 0;
+}
+
+// Adopt in O(blocks) when the detached worker holds large allocations or at
+// least 4 populated blocks at >= 50% average fill (>= 128 KiB of data). For
+// tiny sparse sub-batches (e.g. 64 rows split across 2-3 mostly-empty 64 KiB
+// blocks), compacting via transfer packs live objects tightly into the
+// parent's active nursery block and immediately returns the worker blocks to
+// the warm pool.
+int SKIP_gc_worker_should_adopt(const void* detached) {
+  if (detached == NULL) return 0;
+  const sk_gc_detached_heap_t* det = (const sk_gc_detached_heap_t*)detached;
+  if (det->large_list != NULL) return 1;
+  size_t populated_blocks = 0;
+  size_t total_used = 0;
+  for (const sk_gc_block_t* blk = det->all_blocks; blk != NULL;
+       blk = blk->all_next) {
+    size_t u = sk_gc_block_used_bytes(blk);
+    if (u > 0) {
+      populated_blocks++;
+      total_used += u;
+    }
+  }
+  return populated_blocks >= 4U &&
+         total_used * 2U >=
+             populated_blocks * (SK_GC_BLOCK_SIZE - SK_GC_DATA_START);
+}
+
+void SKIP_gc_worker_adopt(void* detached) {
+  if (detached == NULL) return;
+  if (!g_gc_heap.initialized) sk_gc_init_heap_internal(0);
+  sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+
+  if (det->empty_blocks != NULL) {
+    sk_gc_free_block_chain_os(det->empty_blocks, 0);
+    det->empty_blocks = NULL;
+  }
+
+  for (uint32_t i = 0; i < det->vt_4g_count; i++) {
+    sk_gc_record_vtable(det->vt_4g[i], 0);
+  }
+  det->vt_4g_count = 0;
+  if (det->arr_vt_set != NULL) {
+    for (size_t i = 0; i < det->arr_vt_cap; i++) {
+      if (det->arr_vt_set[i] != 0) {
+        sk_gc_record_vtable(det->arr_vt_set[i], 1);
+      }
+    }
+    sk_gc_sys_free(det->arr_vt_set, det->arr_vt_cap * sizeof(uintptr_t));
+    det->arr_vt_set = NULL;
+    det->arr_vt_cap = 0;
+  }
+
+  sk_gc_region_t* cur_reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
+  uint32_t rid = cur_reg->id;
+
+  // Splice populated 64 KiB blocks from the detached worker directly into the
+  // parent's current region:
+  // - `NOSCAN` blocks contain no object references, so they enter directly as
+  //   `OLD` without any write-barrier / remembered-set tracking and avoid
+  //   redundant copying on subsequent parent minor GCs.
+  // - `SCAN` blocks enter as `YOUNG` (so any reference to a pre-existing
+  //   parent `YOUNG` object needs no remembered-set entry) and charge only
+  //   their populated span to `young_bytes`.
+  // - Completely empty blocks are returned immediately to the warm pool.
+  sk_gc_block_t* blk = det->all_blocks;
+  det->all_blocks = NULL;
+  while (blk != NULL) {
+    sk_gc_block_t* next = blk->all_next;
+    size_t used = sk_gc_block_used_bytes(blk);
+    if (used == 0) {
+      sk_gc_recycle_or_free_block(blk);
+      blk = next;
+      continue;
+    }
+    int worker_old_noscan =
+        (blk->kind == SK_GC_KIND_NOSCAN && !blk->has_young &&
+         sk_gc_count_lines(blk->old_line_bits) > SK_GC_FIRST_DATA_LINE);
+    sk_gc_block_set_ensure_capacity();
+    blk->has_young = 0;
+    blk->in_recyclable = 0;
+    blk->pinned = 0;
+    blk->live_count = 0;
+    blk->next_scan_line = SK_GC_LINES_PER_BLOCK;
+    blk->region_id = rid;
+    blk->prev = NULL;
+    blk->next = NULL;
+    blk->all_prev = NULL;
+    blk->all_next = g_gc_heap.all_blocks;
+    if (g_gc_heap.all_blocks != NULL) g_gc_heap.all_blocks->all_prev = blk;
+    g_gc_heap.all_blocks = blk;
+    blk->reg_prev = NULL;
+    blk->reg_next = NULL;
+    blk->young_prev = NULL;
+    blk->young_next = NULL;
+    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+    if (worker_old_noscan) {
+      // Already promoted/compacted inside the worker and holds no pointers:
+      // keep it OLD directly without re-evacuating in the parent's minor GC.
+      size_t old_occ = sk_gc_count_lines(blk->old_line_bits);
+      size_t old_bytes =
+          (old_occ > SK_GC_FIRST_DATA_LINE)
+              ? (old_occ - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE
+              : used;
+      cur_reg->old_bytes += old_bytes;
+      g_gc_heap.old_live_bytes += old_bytes;
+      g_gc_heap.old_bytes_since_major += old_bytes;
+    } else {
+      memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
+      blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
+      sk_gc_mark_block_young(blk);
+      g_gc_heap.young_bytes += used;
+    }
+    sk_gc_reg_link_block(cur_reg, blk);
+    sk_gc_block_set_insert(blk);
+    blk = next;
+  }
+
+  sk_gc_large_t* lg = det->large_list;
+  det->large_list = NULL;
+  while (lg != NULL) {
+    sk_gc_large_t* next = lg->next;
+    sk_gc_large_set_ensure_capacity();
+    int worker_old_noscan_lg =
+        (lg->kind == SK_GC_KIND_NOSCAN && lg->gen == SK_GC_GEN_OLD);
+    lg->marked = 0;
+    lg->in_remset = 0;
+    lg->region_id = rid;
+    lg->obj_ptr = NULL;
+    cur_reg->large_count++;
+    sk_gc_reg_note_range(cur_reg, (uintptr_t)(lg + 1),
+                         (uintptr_t)(lg + 1) + lg->payload_size);
+    lg->prev = NULL;
+    lg->next = g_gc_heap.large_list;
+    if (g_gc_heap.large_list != NULL) g_gc_heap.large_list->prev = lg;
+    g_gc_heap.large_list = lg;
+    if (worker_old_noscan_lg) {
+      lg->gen = SK_GC_GEN_OLD;
+      lg->young_next = NULL;
+      cur_reg->old_bytes += lg->payload_size;
+      g_gc_heap.old_live_bytes += lg->payload_size;
+      g_gc_heap.old_bytes_since_major += lg->payload_size;
+    } else {
+      lg->gen = SK_GC_GEN_YOUNG;
+      lg->young_next = g_gc_heap.young_large;
+      g_gc_heap.young_large = lg;
+      g_gc_heap.young_bytes += lg->payload_size;
+    }
+    sk_gc_large_set_insert(lg);
+    g_gc_heap.cur_large_bytes += lg->payload_size;
+    if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
+      g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;
+    }
+    lg = next;
+  }
+  det->large_set_len = 0;
 }
 
 void SKIP_gc_worker_release(void* detached) {
   if (detached == NULL) return;
   sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_gc_trace_free_range_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(free_hook != NULL, 0)) {
+    for (sk_gc_block_t* blk = det->all_blocks; blk != NULL;
+         blk = blk->all_next) {
+      free_hook((const char*)blk + SK_GC_DATA_START,
+                (const char*)blk + SK_GC_BLOCK_SIZE);
+    }
+  }
   sk_gc_free_block_chain_os(det->all_blocks, 1);
   sk_gc_free_block_chain_os(det->empty_blocks, 0);
   for (sk_gc_large_t* lg = det->large_list; lg != NULL;) {
     sk_gc_large_t* next = lg->next;
+    if (__builtin_expect(free_hook != NULL, 0)) {
+      free_hook((const void*)(lg + 1),
+                (const char*)(lg + 1) + lg->payload_size);
+    }
     sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
     lg = next;
   }
@@ -5257,6 +5928,9 @@ void SKIP_gc_worker_release(void* detached) {
   }
   if (det->large_set != NULL) {
     sk_gc_sys_free(det->large_set, det->large_set_cap * sizeof(sk_gc_large_t*));
+  }
+  if (det->arr_vt_set != NULL) {
+    sk_gc_sys_free(det->arr_vt_set, det->arr_vt_cap * sizeof(uintptr_t));
   }
   free(det);
 }
@@ -5324,10 +5998,10 @@ void SKIP_gc_worker_restore(void* saved) {
   if (sk_gc_enabled) {
     sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
     sk_obstack_set_gc_mem_hooks(sk_gc_allocated_bytes, SKIP_gc_collect);
-    sk_obstack_set_gc_region_hooks(
-        sk_gc_region_push, sk_gc_region_destroy,
-        sk_gc_region_destroy_with_value, sk_gc_region_collect_with_value,
-        sk_gc_region_is_token);
+    sk_obstack_set_gc_region_hooks(sk_gc_region_push, sk_gc_region_destroy,
+                                   sk_gc_region_destroy_with_value,
+                                   sk_gc_region_collect_with_value,
+                                   sk_gc_region_is_token);
     sk_obstack_set_gc_pin_hooks(SKIP_gc_pin_all_push, SKIP_gc_pin_all_pop);
   }
   free(s);

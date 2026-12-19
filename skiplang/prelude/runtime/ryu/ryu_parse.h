@@ -17,14 +17,14 @@
 #ifndef RYU_PARSE_H
 #define RYU_PARSE_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// This is an experimental implementation of parsing strings to 64-bit floats
-// using a Ryu-like algorithm. At this time, it only support up to 17 non-zero
-// digits in the input, and also does not support all formats. Use at your own
-// risk.
+// String-to-double / string-to-float parsing using Ryu's 17-digit fast path
+// with an exact arbitrary-precision decimal fallback in s2d_n / s2d_n_size.
 
 enum Status {
   SUCCESS,
@@ -33,11 +33,12 @@ enum Status {
   MALFORMED_INPUT
 };
 
-enum Status s2d_n(const char *buffer, const int len, double *result);
-enum Status s2d(const char *buffer, double *result);
+enum Status s2d_n_size(const char* buffer, const size_t len, double* result);
+enum Status s2d_n(const char* buffer, const int len, double* result);
+enum Status s2d(const char* buffer, double* result);
 
-enum Status s2f_n(const char *buffer, const int len, float *result);
-enum Status s2f(const char *buffer, float *result);
+enum Status s2f_n(const char* buffer, const int len, float* result);
+enum Status s2f(const char* buffer, float* result);
 
 #ifdef __cplusplus
 }

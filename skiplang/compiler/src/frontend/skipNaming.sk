@@ -236,16 +236,16 @@ fun type_name(env: Env, x: A.Type_name): A.Name {
  */
 /*****************************************************************************/
 
-fun checkNoReturnBody(body: N.Expr_body): void {
+fun checkNoReturnBody(body: N.Expr_body, inGenerator: Bool = false): void {
   body match {
   | N.Abstract()
   | N.Native() ->
     void
-  | N.Implemented(e) -> checkNoReturn(e)
+  | N.Implemented(e) -> checkNoReturn(e, inGenerator)
   }
 }
 
-fun checkNoReturn(posBody: N.Expr): void {
+fun checkNoReturn(posBody: N.Expr, inGenerator: Bool = false): void {
   (pos, returnedExpr) = posBody;
   returnedExpr match {
   | N.Classname _
@@ -253,15 +253,15 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Var _
   | N.Object _ ->
     void
-  | N.Seq(_, right) -> checkNoReturn(right)
+  | N.Seq(_, right) -> checkNoReturn(right, inGenerator)
   | N.If(_, t, f) ->
-    checkNoReturn(t);
-    checkNoReturn(f)
+    checkNoReturn(t, inGenerator);
+    checkNoReturn(f, inGenerator)
   | N.Call _
   | N.ArrayGet _ ->
     void
-  | N.Annotated(e, _) -> checkNoReturn(e)
-  | N.Bind(_, _, cont, _) -> checkNoReturn(cont)
+  | N.Annotated(e, _) -> checkNoReturn(e, inGenerator)
+  | N.Bind(_, _, cont, _) -> checkNoReturn(cont, inGenerator)
   | N.Assign _
   | N.Dot _
   | N.StaticDot _
@@ -270,11 +270,11 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Unop _ ->
     void
   | N.Try(e, branches_opt, _fin_opt, _l1, _l2, _l3) ->
-    checkNoReturn(e);
+    checkNoReturn(e, inGenerator);
     branches_opt.each(branches -> {
       for (branch in branches) {
         (_, _, action) = branch;
-        checkNoReturn(action)
+        checkNoReturn(action, inGenerator)
       }
     })
   | N.Is _
@@ -283,21 +283,23 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Match(_, branches) ->
     for (branch in branches) {
       (_, _, action) = branch;
-      checkNoReturn(action)
+      checkNoReturn(action, inGenerator)
     }
-  | N.Lambda(_, _, _, body, _) -> checkNoReturn(body)
+  | N.Lambda(_, _, _, body, yields) -> checkNoReturn(body, yields.isSome())
   | N.Await _ -> void
   | N.Return _ ->
-    SkipError.error(
-      pos,
-      "The 'return' keyword is superfluous here, please remove it",
-    )
+    if (!inGenerator) {
+      SkipError.error(
+        pos,
+        "The 'return' keyword is superfluous here, please remove it",
+      )
+    }
   | N.Yield _
   | N.YieldBreak _ ->
     void
-  | N.Async(_, body) -> checkNoReturn(body)
+  | N.Async(_, body) -> checkNoReturn(body, false)
   | N.Throw _ -> void
-  | N.Concurrent(exprs) -> exprs.each(checkNoReturn)
+  | N.Concurrent(exprs) -> exprs.each(e -> checkNoReturn(e, inGenerator))
   | N.Array _
   | N.With _
   | N.AssignField _
@@ -309,7 +311,344 @@ fun checkNoReturn(posBody: N.Expr): void {
     void
   | N.DoWhile(_, _, body2)
   | N.While(_, _, body2) ->
-    checkNoReturn(body2)
+    checkNoReturn(body2, inGenerator)
+  }
+}
+
+/*****************************************************************************/
+/* Checks that a hybrid generator never returns after yielding on any path.  */
+/*****************************************************************************/
+
+private value class YieldPathState(
+  reachable: Bool,
+  firstYield: ?FileRange,
+) uses Equality {
+  static fun unreachable(): YieldPathState {
+    YieldPathState(false, None())
+  }
+
+  static fun initial(): YieldPathState {
+    YieldPathState(true, None())
+  }
+
+  fun join(other: YieldPathState): YieldPathState {
+    if (!this.reachable) return other;
+    if (!other.reachable) return this;
+    YieldPathState(
+      true,
+      this.firstYield match {
+      | Some _ -> this.firstYield
+      | None() -> other.firstYield
+      },
+    )
+  }
+}
+
+private value class YieldPathOutcome(
+  fallthrough: YieldPathState,
+  breakState: YieldPathState = YieldPathState::unreachable(),
+  continueState: YieldPathState = YieldPathState::unreachable(),
+) {
+  static fun fromFallthrough(state: YieldPathState): YieldPathOutcome {
+    YieldPathOutcome(state)
+  }
+
+  fun join(other: YieldPathOutcome): YieldPathOutcome {
+    YieldPathOutcome(
+      this.fallthrough.join(other.fallthrough),
+      this.breakState.join(other.breakState),
+      this.continueState.join(other.continueState),
+    )
+  }
+
+  fun withExits(other: YieldPathOutcome): YieldPathOutcome {
+    YieldPathOutcome(
+      this.fallthrough,
+      this.breakState.join(other.breakState),
+      this.continueState.join(other.continueState),
+    )
+  }
+}
+
+private fun checkYieldReturnDisjointBody(
+  acc: readonly Acc,
+  body: N.Expr_body,
+): void {
+  if (acc.yields.isSome() && acc.returns.isSome()) {
+    body match {
+    | N.Implemented(e) -> checkYieldReturnDisjoint(e)
+    | N.Abstract()
+    | N.Native() ->
+      void
+    }
+  }
+}
+
+private fun checkYieldReturnDisjoint(body: N.Expr): void {
+  _ = walkYieldReturnDisjoint(body, YieldPathState::initial())
+}
+
+private fun walkExprSeq(
+  first: N.Expr,
+  second: N.Expr,
+  state: YieldPathState,
+): YieldPathOutcome {
+  o1 = walkYieldReturnDisjoint(first, state);
+  o2 = walkYieldReturnDisjoint(second, o1.fallthrough);
+  o2.withExits(o1)
+}
+
+private fun walkOrderedExprs(
+  ordered: mutable Vector<N.Ordered_expr>,
+  state: YieldPathState,
+): YieldPathOutcome {
+  ordered.sortBy(x ~> x.i0);
+  cur = YieldPathOutcome::fromFallthrough(state);
+  for (oe in ordered) {
+    next = walkYieldReturnDisjoint(oe.i1, cur.fallthrough);
+    !cur = next.withExits(cur)
+  };
+  cur
+}
+
+private fun walkCallArgs(
+  args: N.Call_args,
+  state: YieldPathState,
+): YieldPathOutcome {
+  ordered = mutable Vector[];
+  args.each(oe -> ordered.push(oe));
+  walkOrderedExprs(ordered, state)
+}
+
+private fun walkMatchBranches(
+  branches: List<N.Match_branch>,
+  initialGuard: YieldPathState,
+  initialOut: YieldPathOutcome,
+): YieldPathOutcome {
+  sGuard = initialGuard;
+  out = initialOut;
+  for (branch in branches) {
+    (_, guardOpt, action) = branch;
+    (sCur, oGuard) = guardOpt match {
+    | Some(g) ->
+      og = walkYieldReturnDisjoint(g, sGuard);
+      (og.fallthrough, Some(og))
+    | None() -> (sGuard, None())
+    };
+    !sGuard = sGuard.join(sCur);
+    oAct = walkYieldReturnDisjoint(action, sCur);
+    !out = out.join(oAct);
+    oGuard match {
+    | Some(og) -> !out = out.withExits(og)
+    | None() -> void
+    }
+  };
+  out
+}
+
+private fun walkYieldReturnDisjoint(
+  posExpr: N.Expr,
+  state: YieldPathState,
+): YieldPathOutcome {
+  if (!state.reachable) return YieldPathOutcome::fromFallthrough(state);
+  (pos, e) = posExpr;
+  e match {
+  | N.Classname _
+  | N.Literal _
+  | N.Var _
+  | N.Lambda _
+  | N.Async _ ->
+    YieldPathOutcome::fromFallthrough(state)
+  | N.Object(_, _, _, args) -> walkCallArgs(args, state)
+  | N.TemplateLiteral(args) -> walkCallArgs(args, state)
+  | N.Call(_, base, _, args) ->
+    o1 = walkYieldReturnDisjoint(base, state);
+    walkCallArgs(args, o1.fallthrough).withExits(o1)
+  | N.ArrayGet(base, args) ->
+    o1 = walkYieldReturnDisjoint(base, state);
+    walkCallArgs(args, o1.fallthrough).withExits(o1)
+  | N.Seq(left, right) -> walkExprSeq(left, right, state)
+  | N.Bind(_, rhs, cont, _) -> walkExprSeq(rhs, cont, state)
+  | N.If(cond, t, f) ->
+    oCond = walkYieldReturnDisjoint(cond, state);
+    oT = walkYieldReturnDisjoint(t, oCond.fallthrough);
+    oF = walkYieldReturnDisjoint(f, oCond.fallthrough);
+    oT.join(oF).withExits(oCond)
+  | N.Annotated(inner, _)
+  | N.Assign(_, inner)
+  | N.Dot(inner, _)
+  | N.StaticDot(inner, _)
+  | N.Unop(_, inner)
+  | N.Is(inner, _)
+  | N.As(inner, _)
+  | N.Await(inner) ->
+    walkYieldReturnDisjoint(inner, state)
+  | N.Pipe(left, right) -> walkExprSeq(left, right, state)
+  | N.Binop(op, left, right) ->
+    oL = walkYieldReturnDisjoint(left, state);
+    oR = walkYieldReturnDisjoint(right, oL.fallthrough);
+    op.i1 match {
+    | N.Ampamp()
+    | N.Barbar() ->
+      oL.join(oR)
+    | _ -> oR.withExits(oL)
+    }
+  | N.AssignField(base, _, rhs) -> walkExprSeq(base, rhs, state)
+  | N.Array(_, _, args) ->
+    cur = YieldPathOutcome::fromFallthrough(state);
+    for (arg in args) {
+      next = walkYieldReturnDisjoint(arg, cur.fallthrough);
+      !cur = next.withExits(cur)
+    };
+    cur
+  | N.With(base, updates) ->
+    o1 = walkYieldReturnDisjoint(base, state);
+    ordered = mutable Vector[];
+    updates.each((_, oe) -> ordered.push(oe));
+    walkOrderedExprs(ordered, o1.fallthrough).withExits(o1)
+  | N.Match(scrutinee, branches) ->
+    oScrut = walkYieldReturnDisjoint(scrutinee, state);
+    walkMatchBranches(
+      branches,
+      oScrut.fallthrough,
+      YieldPathOutcome(
+        YieldPathState::unreachable(),
+        oScrut.breakState,
+        oScrut.continueState,
+      ),
+    )
+  | N.Try(tryBody, branchesOpt, finOpt, _, _, _) ->
+    oBody = walkYieldReturnDisjoint(tryBody, state);
+    out = branchesOpt match {
+    | Some(branches) ->
+      walkMatchBranches(branches, state.join(oBody.fallthrough), oBody)
+    | None() -> oBody
+    };
+    finOpt match {
+    | Some(fin) -> walkYieldReturnDisjoint(fin, out.fallthrough).withExits(out)
+    | None() -> out
+    }
+  | N.Concurrent(exprs) ->
+    cur = YieldPathOutcome::fromFallthrough(state);
+    for (item in exprs) {
+      next = walkYieldReturnDisjoint(item, cur.fallthrough);
+      !cur = next.withExits(cur)
+    };
+    cur
+  | N.Return(retExpr) ->
+    o1 = walkYieldReturnDisjoint(retExpr, state);
+    if (o1.fallthrough.reachable) {
+      o1.fallthrough.firstYield match {
+      | Some(yieldPos) ->
+        SkipError.errorl(
+          List[
+            (pos, "Cannot return after yielding on the same execution path."),
+            (yieldPos, "Previous 'yield' occurs here"),
+          ],
+        )
+      | None() -> void
+      }
+    };
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState,
+      o1.continueState,
+    )
+  | N.Yield(yieldExpr) ->
+    o1 = walkYieldReturnDisjoint(yieldExpr, state);
+    fallthrough = if (!o1.fallthrough.reachable) {
+      o1.fallthrough
+    } else {
+      YieldPathState(
+        true,
+        o1.fallthrough.firstYield match {
+        | Some _ -> o1.fallthrough.firstYield
+        | None() -> Some(pos)
+        },
+      )
+    };
+    YieldPathOutcome(fallthrough, o1.breakState, o1.continueState)
+  | N.YieldBreak _
+  | N.Never() ->
+    YieldPathOutcome(YieldPathState::unreachable())
+  | N.Throw(throwExpr) ->
+    o1 = walkYieldReturnDisjoint(throwExpr, state);
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState,
+      o1.continueState,
+    )
+  | N.Break(breakExpr) ->
+    o1 = walkYieldReturnDisjoint(breakExpr, state);
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState.join(o1.fallthrough),
+      o1.continueState,
+    )
+  | N.Continue() ->
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      YieldPathState::unreachable(),
+      state,
+    )
+  | N.Loop(loopBody) ->
+    o1 = walkYieldReturnDisjoint(loopBody, state);
+    header2 = state.join(o1.fallthrough).join(o1.continueState);
+    breakOut = if (header2 != state) {
+      o2 = walkYieldReturnDisjoint(loopBody, header2);
+      o1.breakState.join(o2.breakState)
+    } else {
+      o1.breakState
+    };
+    YieldPathOutcome::fromFallthrough(breakOut)
+  | N.While(cond, loopBody, withoutBreak) ->
+    oCond1 = walkYieldReturnDisjoint(cond, state);
+    oBody1 = walkYieldReturnDisjoint(loopBody, oCond1.fallthrough);
+    header2 = state.join(oBody1.fallthrough).join(oBody1.continueState);
+    (sCond, innerBreak, outerExits) = if (header2 != state) {
+      oCond2 = walkYieldReturnDisjoint(cond, header2);
+      oBody2 = walkYieldReturnDisjoint(loopBody, oCond2.fallthrough);
+      (
+        oCond1.fallthrough.join(oCond2.fallthrough),
+        oBody1.breakState.join(oBody2.breakState),
+        oCond1.withExits(oCond2),
+      )
+    } else {
+      (oCond1.fallthrough, oBody1.breakState, oCond1)
+    };
+    oElse = walkYieldReturnDisjoint(withoutBreak, sCond);
+    YieldPathOutcome(
+      oElse.fallthrough.join(innerBreak),
+      oElse.breakState.join(outerExits.breakState),
+      oElse.continueState.join(outerExits.continueState),
+    )
+  | N.DoWhile(loopBody, cond, withoutBreak) ->
+    oBody1 = walkYieldReturnDisjoint(loopBody, state);
+    oCond1 = walkYieldReturnDisjoint(
+      cond,
+      oBody1.fallthrough.join(oBody1.continueState),
+    );
+    header2 = state.join(oCond1.fallthrough);
+    (sCond, innerBreak, outerExits) = if (header2 != state) {
+      oBody2 = walkYieldReturnDisjoint(loopBody, header2);
+      oCond2 = walkYieldReturnDisjoint(
+        cond,
+        oBody2.fallthrough.join(oBody2.continueState),
+      );
+      (
+        oCond1.fallthrough.join(oCond2.fallthrough),
+        oBody1.breakState.join(oBody2.breakState),
+        oCond1.withExits(oCond2),
+      )
+    } else {
+      (oCond1.fallthrough, oBody1.breakState, oCond1)
+    };
+    oElse = walkYieldReturnDisjoint(withoutBreak, sCond);
+    YieldPathOutcome(
+      oElse.fallthrough.join(innerBreak),
+      oElse.breakState.join(outerExits.breakState),
+      oElse.continueState.join(outerExits.continueState),
+    )
   }
 }
 
@@ -319,12 +658,14 @@ fun checkNoReturn(posBody: N.Expr): void {
 
 fun check_const_defined(cla: N.Class_def, con: N.Const_def): void {
   if (N.constantIsAbstract(con)) {
-    SkipError.errorl(
-      List[
-        (cla.name.i0, "Missing implementation for the constant " + con.name.i1),
-        (con.name.i0, "Defined here"),
-      ],
-    )
+    msg = cla.kind match {
+    | A.KBase() ->
+      "Missing implementation for the @base_required constant " + con.name.i1
+    | A.KClass()
+    | A.KTrait() ->
+      "Missing implementation for the constant " + con.name.i1
+    };
+    SkipError.errorl(List[(cla.name.i0, msg), (con.name.i0, "Defined here")])
   }
 }
 
@@ -381,13 +722,13 @@ fun check_const_private_abstract(con: N.Const_def): void {
   }
 }
 
-fun is_int_type(ty: N.Type_): Bool {
+fun tagged_int_field_spec(ty: N.Type_): ?TaggedIntFieldSpec {
   ty.i1 match {
   | N.Tnamed(_, inner)
   | N.Tdefault(inner) ->
-    is_int_type(inner)
-  | N.Tapply(_, (_, "Int"), tyl) -> tyl.isEmpty()
-  | _ -> false
+    tagged_int_field_spec(inner)
+  | N.Tapply(_, (_, name), tyl) if (tyl.isEmpty()) -> taggedIntFieldSpec(name)
+  | _ -> None()
   }
 }
 
@@ -395,6 +736,7 @@ private fun check_tagged_int_component(
   context: mutable SKStore.Context,
   childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   cla: N.Class_def,
+  explicitBits: ?Int = None(),
 ): void {
   // Walk shared ancestor base classes to find the transitive connected
   // component of @tagged_int classes (matching backend/Layout.sk).
@@ -443,7 +785,7 @@ private fun check_tagged_int_component(
           ) if (
             childDef.kind is A.KClass() &&
             childDef.value.isNone() &&
-            childDef.annotations.contains("@tagged_int")
+            hasTaggedIntAnnotation(childDef.annotations)
           ) ->
             !transitiveTaggedCount = transitiveTaggedCount + 1;
             if (visitedTagged.maybeInsert(childName)) {
@@ -465,6 +807,15 @@ private fun check_tagged_int_component(
         `Shared base-class hierarchy has ${sorted.size()} @tagged_int ` +
           `subclasses (${sorted.join(", ")}); at most 4 are supported`,
       )
+    }
+  } else if (visitedTagged.size() > 1) {
+    explicitBits match {
+    | Some(n) if (n > 61) ->
+      SkipError.error(
+        cla.name.i0,
+        `@tagged_int("${n}") exceeds the maximum inline width of 61 bits for a shared base-class hierarchy`,
+      )
+    | _ -> void
     }
   }
 }
@@ -493,7 +844,8 @@ fun check_class_rules(
       "@cpp_export classes must be final and may not extend any base classes",
     )
   };
-  if (cla.annotations.contains("@tagged_int")) {
+  if (hasTaggedIntAnnotation(cla.annotations)) {
+    explicitBits = parseTaggedIntExplicitBits(cla.annotations, cla.name.i0);
     if (!(cla.kind is A.KClass()) || cla.value.isSome()) {
       SkipError.error(
         cla.name.i0,
@@ -524,20 +876,38 @@ fun check_class_rules(
         "@tagged_int classes cannot have type parameters",
       )
     };
-    isSingleInt = cla.params match {
+    fieldSpec = cla.params match {
     | N.HasParams(cp) if (cp.params.size() == 1) ->
       p = cp.params.values().next().fromSome();
-      p.mutable_.isNone() && is_int_type(p.type)
-    | _ -> false
+      if (p.mutable_.isNone()) tagged_int_field_spec(p.type) else None()
+    | _ -> None()
     };
-    if (!isSingleInt) {
+    fieldSpec match {
+    | None() ->
       SkipError.error(
         cla.name.i0,
-        "@tagged_int requires a single immutable Int field",
+        "@tagged_int requires a single immutable integer field (Int, Int8/16/32, UInt8/16/32/64, Char, or Bool)",
       )
+    | Some(spec) ->
+      explicitBits match {
+      | Some(n) ->
+        maxBits = min(spec.inferredBits, 63);
+        if (n > maxBits) {
+          hint = if (spec.fieldBits == 64) {
+            " (omit the argument for full 64-bit values with heap overflow)"
+          } else {
+            ""
+          };
+          SkipError.error(
+            cla.name.i0,
+            `@tagged_int("${n}") exceeds the maximum bit width of ${maxBits} for this field type${hint}`,
+          )
+        }
+      | None() -> void
+      }
     };
     if (cla.kind is A.KClass() && cla.value.isNone()) {
-      check_tagged_int_component(context, childDir, cla)
+      check_tagged_int_component(context, childDir, cla, explicitBits)
     }
   };
   if (cla.kind is A.KBase()) {
@@ -549,7 +919,7 @@ fun check_class_rules(
       ) if (
         childDef.kind is A.KClass() &&
         childDef.value.isNone() &&
-        childDef.annotations.contains("@tagged_int")
+        hasTaggedIntAnnotation(childDef.annotations)
       ) ->
         taggedChildren.push(childName)
       | _ -> void
@@ -600,7 +970,12 @@ fun check_class_rules(
     for (t in cla.types) check_type_defined(cla, t)
   | A.KBase() ->
     for (m in cla.methods) check_method_private_abstract(m);
-    for (c in cla.consts) check_const_private_abstract(c)
+    for (c in cla.consts) {
+      check_const_private_abstract(c);
+      if (hasBaseRequiredAnnotation(c.annotations, c.name.i0)) {
+        check_const_defined(cla, c)
+      }
+    }
   | A.KTrait() -> void
   }
 }
@@ -645,6 +1020,7 @@ fun pattern_bindings(acc: UMap<void>, pat: A.Pattern): UMap<void> {
       _ = pattern_bindings(acc, pats[i])
     };
     res
+  | A.Pat_module(_, _) -> invariant_violation("ICE unexpanded Pat_module")
   }
 }
 
@@ -1342,6 +1718,9 @@ fun const_def_with_acc(
   env: Env,
   cst: A.Const_def,
 ): N.Const_def {
+  if (env.sk_this.isNone()) {
+    rejectBaseRequiredAnnotation(cst.annotations, cst.name.i0)
+  };
   !env.in_deferred = cst.deferred_.isSome();
   (from_, source, (localsErrors, value)) = const_val(
     context,
@@ -2047,33 +2426,17 @@ mutable class Acc{
   mutable returns: ?FileRange = None(),
   mutable yields: ?FileRange = None(),
 } {
-  private readonly fun badReturn(
-    returnPos: FileRange,
-    yieldPos: FileRange,
-  ): void {
-    SkipError.errorl(
-      List[
-        (yieldPos, "Cannot both yield and return in the same function."),
-        (returnPos, "To return from a generator use 'yield break'"),
-      ],
-    )
-  }
-
   // Record that the current function uses "yield" or "yield break".
   mutable fun setYields(yieldPos: FileRange): void {
-    (this.returns, this.yields) match {
-    | (_, Some _) -> void
-    | (Some(returnPos), _) -> this.badReturn(returnPos, yieldPos)
-    | _ -> this.!yields = Some(yieldPos)
+    if (this.yields.isNone()) {
+      this.!yields = Some(yieldPos)
     }
   }
 
   // Record that the current function uses "return".
   mutable fun setReturns(returnPos: FileRange): void {
-    (this.returns, this.yields) match {
-    | (Some _, _) -> void
-    | (_, Some(yieldPos)) -> this.badReturn(returnPos, yieldPos)
-    | _ -> this.!returns = Some(returnPos)
+    if (this.returns.isNone()) {
+      this.!returns = Some(returnPos)
     }
   }
 }
@@ -2321,6 +2684,10 @@ fun make_const_fields(
       };
       field_type = N.Field_type{
         abstract,
+        base_required => hasBaseRequiredAnnotation(
+          cst.annotations,
+          cst.name.i0,
+        ),
         deferred_ => cst.deferred_,
         visibility => cst.visibility,
         eltk => N.EConst(),
@@ -2361,6 +2728,7 @@ fun param_field(par: N.Parameter): N.Field_type {
     source => par.source.fromSome(),
     deferred_ => par.deferred_,
     abstract => None(),
+    base_required => false,
   }
 }
 
@@ -2411,6 +2779,10 @@ fun make_method_fields(
       };
       field_type = N.Field_type{
         abstract,
+        base_required => hasBaseRequiredAnnotation(
+          met.annotations,
+          met.name.i0,
+        ),
         deferred_ => met.deferred_,
         visibility => met.visibility,
         eltk => N.EMethod(),
@@ -2485,6 +2857,7 @@ fun make_type_fields(
         source => tyd.source,
         deferred_ => None(),
         abstract => None(),
+        base_required => false,
       };
       fields.add(tyd.name, field_type)
     },
@@ -2647,7 +3020,8 @@ fun method_def(
       "ICE multiple mutually exclusive method modifiers in Naming",
     )
   };
-  checkNoReturnBody(body);
+  checkNoReturnBody(body, acc.yields.isSome());
+  checkYieldReturnDisjointBody(acc, body);
   N.Method_def{
     visibility => visibility(met.visibility),
     annotations => met.annotations,
@@ -3022,7 +3396,8 @@ fun fun_def(
     fd.native_,
     fd.body.map(x -> x(context)),
   );
-  checkNoReturnBody(body);
+  checkNoReturnBody(body, acc.yields.isSome());
+  checkYieldReturnDisjointBody(acc, body);
 
   result = N.Fun_def{
     native_ => fd.native_,
@@ -3182,6 +3557,7 @@ fun parameter_(
   env: Env,
   par: A.Parameter,
 ): N.Parameter {
+  rejectBaseRequiredAnnotation(par.annotations, par.name.i0);
   deferred_ = cdo match {
   | None() -> None()
   | Some(cd) ->
@@ -5013,6 +5389,21 @@ fun expr_(
       acc.setYields(pos);
       N.Yield(expr(context, acc, env, e))
     }
+  | A.YieldStar(e) ->
+    if (env.return_forbidden) {
+      SkipError.error(
+        pos,
+        "Forbidden use of 'yield*' inside a 'try' expression.",
+        None(),
+      )
+    } else {
+      acc.setYields(pos);
+      itemName = sk_new_var_name(acc.classAcc.next_id, pos);
+      binding = A.FEIdent(itemName, pos);
+      yieldBody = (pos, A.Yield((pos, A.Var(itemName))));
+      voidExpr = (pos, A.Literal(A.VoidLiteral()));
+      expandForEachMacro(context, acc, env, binding, e, yieldBody, voidExpr)
+    }
   | A.YieldBreak() ->
     if (env.return_forbidden) {
       SkipError.error(
@@ -5168,6 +5559,9 @@ fun lambda(
   nparams1 = lambda_parameters(context, acc, env, nparams);
   env1 = env with {in_async => None()};
   e1 = expr(context, acc, env1, e);
+  if (acc.yields.isSome() && acc.returns.isSome()) {
+    checkYieldReturnDisjoint(e1)
+  };
   e2 = if (acc.yields.isSome()) appendYieldBreak(e1) else e1;
   N.Lambda(mods1, nparams1, SortedMap[], e2, acc.yields);
 }
@@ -5375,6 +5769,7 @@ fun translate_pattern(
     (pos, N.Pat_as(translate_pattern(context, acc, env, p), n))
   | (pos, A.Pat_or(pats)) ->
     (pos, N.Pat_or(pats.map(p -> translate_pattern(context, acc, env, p))))
+  | (_, A.Pat_module(_, _)) -> invariant_violation("ICE unexpanded Pat_module")
   }
 }
 

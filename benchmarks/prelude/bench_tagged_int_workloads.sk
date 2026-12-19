@@ -1,0 +1,818 @@
+// Licensed under the MIT License.
+//
+// Realistic workloads exercising @tagged_int optimizations (issue #154):
+//   1. AST build + evaluate + constant-fold rewrite (mixed narrow/bounded
+//      @tagged_int leaves + 1-byte KTaggedInt OpCode inside BinOp nodes)
+//   2. Compact lexer token stream (8-byte NOSCAN value class with KTaggedInt
+//      fields and IntSentinelStyle ?TokFlag vs 32-byte pointer-heavy tokens)
+//   3. SKStore reactive directory (cold build + incremental edit wave + lookups
+//      with KTaggedInt keys, IntSentinelStyle fields, and closed tagged base)
+//
+// Usage: bench_tagged_int_workloads <boxed|tagged64|narrow> [--quick]
+
+@no_inline
+fun blackbox(x: Int): Int {
+  if (x == -123456789123456789) {
+    print_string("sink")
+  };
+  x
+}
+
+fun nowNs(): Int {
+  Time.time_ns()
+}
+
+fun emitMetric(name: String, value: Float, unit: String): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"lower","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+// ============================================================================
+// Mode 1: boxed (no @tagged_int)
+// ============================================================================
+
+class BOpCode(code: Int)
+base class BExpr
+class BLit(n: Int) extends BExpr
+class BVar(slot: Int) extends BExpr
+class BBinOp(op: BOpCode, lhs: BExpr, rhs: BExpr) extends BExpr
+
+class BTokKind(v: Int)
+class BTokFlag(v: Int)
+class BColNo(v: Int)
+class BLineNo(v: Int)
+value class BToken(
+  kind: BTokKind,
+  flags: ?BTokFlag,
+  col: BColNo,
+  line: BLineNo,
+)
+
+class BRowId(v: Int) uses Orderable, Hashable
+class BRowStatus(v: Int)
+class BRowPrio(v: Int)
+base class BRowTag {
+  fun weight(): Int;
+}
+class BTagA(v: Int) extends BRowTag {
+  fun weight(): Int {
+    this.v + 1
+  }
+}
+class BTagB(v: Int) extends BRowTag {
+  fun weight(): Int {
+    this.v * 2
+  }
+}
+class BRowKey(id: BRowId) extends SKStore.Key {
+  fun toString(): String {
+    this.id.v.toString()
+  }
+}
+class BRowFile(
+  status: ?BRowStatus,
+  prio: BRowPrio,
+  tag: BRowTag,
+) extends SKStore.File
+
+fun buildBExpr(depth: Int, seed: Int): BExpr {
+  if (depth == 0) {
+    if (seed.and(3) == 0) {
+      BVar(seed.and(63))
+    } else {
+      BLit(seed.and(1023) - 512)
+    }
+  } else {
+    op = BOpCode(seed.and(3));
+    lhs = buildBExpr(depth - 1, seed * 3 + 1);
+    rhs = buildBExpr(depth - 1, seed * 5 + 2);
+    BBinOp(op, lhs, rhs)
+  }
+}
+
+fun evalBExpr(e: BExpr, env: Array<Int>): Int {
+  e match {
+  | BLit(n) -> n
+  | BVar(slot) -> env[slot]
+  | BBinOp(op, l, r) ->
+    lv = evalBExpr(l, env);
+    rv = evalBExpr(r, env);
+    op.code match {
+    | 0 -> lv + rv
+    | 1 -> lv - rv
+    | 2 -> lv.xor(rv)
+    | _ -> lv.and(0xFFFF) + rv.and(0xFFFF)
+    }
+  }
+}
+
+fun foldBExpr(e: BExpr): BExpr {
+  e match {
+  | BLit _
+  | BVar _ ->
+    e
+  | BBinOp(op, l, r) ->
+    fl = foldBExpr(l);
+    fr = foldBExpr(r);
+    (fl, fr) match {
+    | (BLit(a), BLit(b)) ->
+      v = op.code match {
+      | 0 -> a + b
+      | 1 -> a - b
+      | 2 -> a.xor(b)
+      | _ -> a.and(0xFFFF) + b.and(0xFFFF)
+      };
+      BLit(v)
+    | _ -> BBinOp(op, fl, fr)
+    }
+  }
+}
+
+fun runBoxed(
+  astDepth: Int,
+  astReps: Int,
+  tokN: Int,
+  tokReps: Int,
+  skN: Int,
+  skEdits: Int,
+  skLookups: Int,
+): void {
+  env = Array::fillBy(64, i -> i * 7 - 100);
+  t0 = nowNs();
+  tree = buildBExpr(astDepth, 1);
+  t1 = nowNs();
+  emitMetric("ast_build_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = nowNs();
+  acc = 0;
+  for (_ in Range(0, astReps)) {
+    !acc = acc + evalBExpr(tree, env)
+  };
+  t3 = nowNs();
+  _ = blackbox(acc);
+  emitMetric("ast_eval_ms", elapsedMs(t2, t3), "ms");
+
+  t4 = nowNs();
+  folded = foldBExpr(tree);
+  fval = evalBExpr(folded, env);
+  t5 = nowNs();
+  _ = blackbox(fval);
+  emitMetric("ast_rewrite_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = nowNs();
+  tokens = Array::fillBy(tokN, i ->
+    BToken(
+      BTokKind(i.and(63)),
+      if (i.and(3) == 0) None() else Some(BTokFlag(i.and(31))),
+      BColNo(i.and(1023)),
+      BLineNo(i.shr(5)),
+    )
+  );
+  t7 = nowNs();
+  emitMetric("token_lex_ms", elapsedMs(t6, t7), "ms");
+
+  t8 = nowNs();
+  tokSum = 0;
+  for (_ in Range(0, tokReps)) {
+    s = 0;
+    for (tok in tokens) {
+      !s = s + tok.kind.v + tok.col.v + tok.line.v;
+      tok.flags match {
+      | Some(f) -> !s = s + f.v
+      | None() -> void
+      }
+    };
+    !tokSum = tokSum + s
+  };
+  t9 = nowNs();
+  _ = blackbox(tokSum);
+  emitMetric("token_scan_ms", elapsedMs(t8, t9), "ms");
+
+  ctx = SKStore.Context::mcreate{};
+  t10 = nowNs();
+  initRows = Array::fillBy(skN, i -> {
+    tag: BRowTag = if (i.and(1) == 0) {
+      BTagA(i.and(1023))
+    } else {
+      BTagB(i.and(1023))
+    };
+    status: ?BRowStatus = if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(BRowStatus(i.and(63)))
+    };
+    (BRowKey(BRowId(i)), BRowFile(status, BRowPrio(i.and(4095)), tag))
+  });
+  dir = ctx.mkdir(
+    BRowKey::keyType,
+    BRowFile::type,
+    SKStore.DirName::create("/bench_boxed/"),
+    initRows,
+  );
+  mapped = dir.map(
+    BRowKey::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/bench_boxed_out/"),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      s = f.prio.v + f.tag.weight() + f.status.map(x -> x.v).default(0);
+      writer.set(key, SKStore.IntFile(s))
+    },
+  );
+  ctx.update();
+  t11 = nowNs();
+  emitMetric("skstore_cold_ms", elapsedMs(t10, t11), "ms");
+
+  t12 = nowNs();
+  for (i in Range(0, skEdits)) {
+    idx = (i * 17) % skN;
+    tag: BRowTag = if (i.and(1) == 0) {
+      BTagB(idx.and(1023))
+    } else {
+      BTagA(idx.and(1023))
+    };
+    dir.writeArray(
+      ctx,
+      BRowKey(BRowId(idx)),
+      Array[
+        BRowFile(Some(BRowStatus((i + 1).and(63))), BRowPrio(i.and(4095)), tag),
+      ],
+    )
+  };
+  ctx.update();
+  t13 = nowNs();
+  emitMetric("skstore_incr_ms", elapsedMs(t12, t13), "ms");
+
+  t14 = nowNs();
+  lSum = 0;
+  for (i in Range(0, skLookups)) {
+    k = BRowKey(BRowId((i * 31) % skN));
+    !lSum = lSum + mapped.get(ctx, k).value
+  };
+  t15 = nowNs();
+  _ = blackbox(lSum);
+  emitMetric("skstore_lookup_ms", elapsedMs(t14, t15), "ms");
+  localGC();
+  _ = blackbox(tokens.size() + evalBExpr(folded, env))
+}
+
+// ============================================================================
+// Mode 2: tagged64 (bare 64-bit @tagged_int — pre-#154 baseline)
+// ============================================================================
+
+@tagged_int
+class TOpCode(
+  code: Int,
+)
+base class TExpr
+@tagged_int
+class TLit(
+  n: Int,
+) extends TExpr
+@tagged_int
+class TVar(
+  slot: Int,
+) extends TExpr
+class TBinOp(op: TOpCode, lhs: TExpr, rhs: TExpr) extends TExpr
+
+@tagged_int
+class TTokKind(
+  v: Int,
+)
+@tagged_int
+class TTokFlag(
+  v: Int,
+)
+@tagged_int
+class TColNo(
+  v: Int,
+)
+@tagged_int
+class TLineNo(
+  v: Int,
+)
+value class TToken(
+  kind: TTokKind,
+  flags: ?TTokFlag,
+  col: TColNo,
+  line: TLineNo,
+)
+
+@tagged_int
+class TRowId(
+  v: Int,
+) uses Orderable, Hashable
+@tagged_int
+class TRowStatus(
+  v: Int,
+)
+@tagged_int
+class TRowPrio(
+  v: Int,
+)
+base class TRowTag {
+  fun weight(): Int;
+}
+@tagged_int
+class TTagA(
+  v: Int,
+) extends TRowTag {
+  fun weight(): Int {
+    this.v + 1
+  }
+}
+@tagged_int
+class TTagB(
+  v: Int,
+) extends TRowTag {
+  fun weight(): Int {
+    this.v * 2
+  }
+}
+class TRowKey(id: TRowId) extends SKStore.Key {
+  fun toString(): String {
+    this.id.v.toString()
+  }
+}
+class TRowFile(
+  status: ?TRowStatus,
+  prio: TRowPrio,
+  tag: TRowTag,
+) extends SKStore.File
+
+fun buildTExpr(depth: Int, seed: Int): TExpr {
+  if (depth == 0) {
+    if (seed.and(3) == 0) {
+      TVar(seed.and(63))
+    } else {
+      TLit(seed.and(1023) - 512)
+    }
+  } else {
+    op = TOpCode(seed.and(3));
+    lhs = buildTExpr(depth - 1, seed * 3 + 1);
+    rhs = buildTExpr(depth - 1, seed * 5 + 2);
+    TBinOp(op, lhs, rhs)
+  }
+}
+
+fun evalTExpr(e: TExpr, env: Array<Int>): Int {
+  e match {
+  | TLit(n) -> n
+  | TVar(slot) -> env[slot]
+  | TBinOp(op, l, r) ->
+    lv = evalTExpr(l, env);
+    rv = evalTExpr(r, env);
+    op.code match {
+    | 0 -> lv + rv
+    | 1 -> lv - rv
+    | 2 -> lv.xor(rv)
+    | _ -> lv.and(0xFFFF) + rv.and(0xFFFF)
+    }
+  }
+}
+
+fun foldTExpr(e: TExpr): TExpr {
+  e match {
+  | TLit _
+  | TVar _ ->
+    e
+  | TBinOp(op, l, r) ->
+    fl = foldTExpr(l);
+    fr = foldTExpr(r);
+    (fl, fr) match {
+    | (TLit(a), TLit(b)) ->
+      v = op.code match {
+      | 0 -> a + b
+      | 1 -> a - b
+      | 2 -> a.xor(b)
+      | _ -> a.and(0xFFFF) + b.and(0xFFFF)
+      };
+      TLit(v)
+    | _ -> TBinOp(op, fl, fr)
+    }
+  }
+}
+
+fun runTagged64(
+  astDepth: Int,
+  astReps: Int,
+  tokN: Int,
+  tokReps: Int,
+  skN: Int,
+  skEdits: Int,
+  skLookups: Int,
+): void {
+  env = Array::fillBy(64, i -> i * 7 - 100);
+  t0 = nowNs();
+  tree = buildTExpr(astDepth, 1);
+  t1 = nowNs();
+  emitMetric("ast_build_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = nowNs();
+  acc = 0;
+  for (_ in Range(0, astReps)) {
+    !acc = acc + evalTExpr(tree, env)
+  };
+  t3 = nowNs();
+  _ = blackbox(acc);
+  emitMetric("ast_eval_ms", elapsedMs(t2, t3), "ms");
+
+  t4 = nowNs();
+  folded = foldTExpr(tree);
+  fval = evalTExpr(folded, env);
+  t5 = nowNs();
+  _ = blackbox(fval);
+  emitMetric("ast_rewrite_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = nowNs();
+  tokens = Array::fillBy(tokN, i ->
+    TToken(
+      TTokKind(i.and(63)),
+      if (i.and(3) == 0) None() else Some(TTokFlag(i.and(31))),
+      TColNo(i.and(1023)),
+      TLineNo(i.shr(5)),
+    )
+  );
+  t7 = nowNs();
+  emitMetric("token_lex_ms", elapsedMs(t6, t7), "ms");
+
+  t8 = nowNs();
+  tokSum = 0;
+  for (_ in Range(0, tokReps)) {
+    s = 0;
+    for (tok in tokens) {
+      !s = s + tok.kind.v + tok.col.v + tok.line.v;
+      tok.flags match {
+      | Some(f) -> !s = s + f.v
+      | None() -> void
+      }
+    };
+    !tokSum = tokSum + s
+  };
+  t9 = nowNs();
+  _ = blackbox(tokSum);
+  emitMetric("token_scan_ms", elapsedMs(t8, t9), "ms");
+
+  ctx = SKStore.Context::mcreate{};
+  t10 = nowNs();
+  initRows = Array::fillBy(skN, i -> {
+    tag: TRowTag = if (i.and(1) == 0) {
+      TTagA(i.and(1023))
+    } else {
+      TTagB(i.and(1023))
+    };
+    status: ?TRowStatus = if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(TRowStatus(i.and(63)))
+    };
+    (TRowKey(TRowId(i)), TRowFile(status, TRowPrio(i.and(4095)), tag))
+  });
+  dir = ctx.mkdir(
+    TRowKey::keyType,
+    TRowFile::type,
+    SKStore.DirName::create("/bench_tagged64/"),
+    initRows,
+  );
+  mapped = dir.map(
+    TRowKey::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/bench_tagged64_out/"),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      s = f.prio.v + f.tag.weight() + f.status.map(x -> x.v).default(0);
+      writer.set(key, SKStore.IntFile(s))
+    },
+  );
+  ctx.update();
+  t11 = nowNs();
+  emitMetric("skstore_cold_ms", elapsedMs(t10, t11), "ms");
+
+  t12 = nowNs();
+  for (i in Range(0, skEdits)) {
+    idx = (i * 17) % skN;
+    tag: TRowTag = if (i.and(1) == 0) {
+      TTagB(idx.and(1023))
+    } else {
+      TTagA(idx.and(1023))
+    };
+    dir.writeArray(
+      ctx,
+      TRowKey(TRowId(idx)),
+      Array[
+        TRowFile(Some(TRowStatus((i + 1).and(63))), TRowPrio(i.and(4095)), tag),
+      ],
+    )
+  };
+  ctx.update();
+  t13 = nowNs();
+  emitMetric("skstore_incr_ms", elapsedMs(t12, t13), "ms");
+
+  t14 = nowNs();
+  lSum = 0;
+  for (i in Range(0, skLookups)) {
+    k = TRowKey(TRowId((i * 31) % skN));
+    !lSum = lSum + mapped.get(ctx, k).value
+  };
+  t15 = nowNs();
+  _ = blackbox(lSum);
+  emitMetric("skstore_lookup_ms", elapsedMs(t14, t15), "ms");
+  localGC();
+  _ = blackbox(tokens.size() + evalTExpr(folded, env))
+}
+
+// ============================================================================
+// Mode 3: narrow (PR #154: KTaggedInt + IntSentinelStyle + explicit bounds +
+//         narrow field inference + closed all-tagged base)
+// ============================================================================
+
+@tagged_int("7")
+class NOpCode(
+  code: Int,
+)
+base class NExpr
+@tagged_int("31")
+class NLit(
+  n: Int,
+) extends NExpr
+@tagged_int
+class NVar(
+  slot: Int16,
+) extends NExpr
+class NBinOp(op: NOpCode, lhs: NExpr, rhs: NExpr) extends NExpr
+
+@tagged_int("7")
+class NTokKind(
+  v: Int,
+)
+@tagged_int("7")
+class NTokFlag(
+  v: Int,
+)
+@tagged_int("15")
+class NColNo(
+  v: Int,
+)
+@tagged_int("31")
+class NLineNo(
+  v: Int,
+)
+value class NToken(
+  kind: NTokKind,
+  flags: ?NTokFlag,
+  col: NColNo,
+  line: NLineNo,
+)
+
+@tagged_int("31")
+class NRowId(
+  v: Int,
+) uses Orderable, Hashable
+@tagged_int("7")
+class NRowStatus(
+  v: Int,
+)
+@tagged_int("15")
+class NRowPrio(
+  v: Int,
+)
+base class NRowTag {
+  fun weight(): Int;
+}
+@tagged_int("15")
+class NTagA(
+  v: Int,
+) extends NRowTag {
+  fun weight(): Int {
+    this.v + 1
+  }
+}
+@tagged_int("15")
+class NTagB(
+  v: Int,
+) extends NRowTag {
+  fun weight(): Int {
+    this.v * 2
+  }
+}
+class NRowKey(id: NRowId) extends SKStore.Key {
+  fun toString(): String {
+    this.id.v.toString()
+  }
+}
+class NRowFile(
+  status: ?NRowStatus,
+  prio: NRowPrio,
+  tag: NRowTag,
+) extends SKStore.File
+
+fun buildNExpr(depth: Int, seed: Int): NExpr {
+  if (depth == 0) {
+    if (seed.and(3) == 0) {
+      NVar(Int16::truncate(seed.and(63)))
+    } else {
+      NLit(seed.and(1023) - 512)
+    }
+  } else {
+    op = NOpCode(seed.and(3));
+    lhs = buildNExpr(depth - 1, seed * 3 + 1);
+    rhs = buildNExpr(depth - 1, seed * 5 + 2);
+    NBinOp(op, lhs, rhs)
+  }
+}
+
+fun evalNExpr(e: NExpr, env: Array<Int>): Int {
+  e match {
+  | NLit(n) -> n
+  | NVar(slot) -> env[slot.toInt()]
+  | NBinOp(op, l, r) ->
+    lv = evalNExpr(l, env);
+    rv = evalNExpr(r, env);
+    op.code match {
+    | 0 -> lv + rv
+    | 1 -> lv - rv
+    | 2 -> lv.xor(rv)
+    | _ -> lv.and(0xFFFF) + rv.and(0xFFFF)
+    }
+  }
+}
+
+fun foldNExpr(e: NExpr): NExpr {
+  e match {
+  | NLit _
+  | NVar _ ->
+    e
+  | NBinOp(op, l, r) ->
+    fl = foldNExpr(l);
+    fr = foldNExpr(r);
+    (fl, fr) match {
+    | (NLit(a), NLit(b)) ->
+      v = op.code match {
+      | 0 -> a + b
+      | 1 -> a - b
+      | 2 -> a.xor(b)
+      | _ -> a.and(0xFFFF) + b.and(0xFFFF)
+      };
+      NLit(v.and(0x3FFFFFFF))
+    | _ -> NBinOp(op, fl, fr)
+    }
+  }
+}
+
+fun runNarrow(
+  astDepth: Int,
+  astReps: Int,
+  tokN: Int,
+  tokReps: Int,
+  skN: Int,
+  skEdits: Int,
+  skLookups: Int,
+): void {
+  env = Array::fillBy(64, i -> i * 7 - 100);
+  t0 = nowNs();
+  tree = buildNExpr(astDepth, 1);
+  t1 = nowNs();
+  emitMetric("ast_build_ms", elapsedMs(t0, t1), "ms");
+
+  t2 = nowNs();
+  acc = 0;
+  for (_ in Range(0, astReps)) {
+    !acc = acc + evalNExpr(tree, env)
+  };
+  t3 = nowNs();
+  _ = blackbox(acc);
+  emitMetric("ast_eval_ms", elapsedMs(t2, t3), "ms");
+
+  t4 = nowNs();
+  folded = foldNExpr(tree);
+  fval = evalNExpr(folded, env);
+  t5 = nowNs();
+  _ = blackbox(fval);
+  emitMetric("ast_rewrite_ms", elapsedMs(t4, t5), "ms");
+
+  t6 = nowNs();
+  tokens = Array::fillBy(tokN, i ->
+    NToken(
+      NTokKind(i.and(63)),
+      if (i.and(3) == 0) None() else Some(NTokFlag(i.and(31))),
+      NColNo(i.and(1023)),
+      NLineNo(i.shr(5)),
+    )
+  );
+  t7 = nowNs();
+  emitMetric("token_lex_ms", elapsedMs(t6, t7), "ms");
+
+  t8 = nowNs();
+  tokSum = 0;
+  for (_ in Range(0, tokReps)) {
+    s = 0;
+    for (tok in tokens) {
+      !s = s + tok.kind.v + tok.col.v + tok.line.v;
+      tok.flags match {
+      | Some(f) -> !s = s + f.v
+      | None() -> void
+      }
+    };
+    !tokSum = tokSum + s
+  };
+  t9 = nowNs();
+  _ = blackbox(tokSum);
+  emitMetric("token_scan_ms", elapsedMs(t8, t9), "ms");
+
+  ctx = SKStore.Context::mcreate{};
+  t10 = nowNs();
+  initRows = Array::fillBy(skN, i -> {
+    tag: NRowTag = if (i.and(1) == 0) {
+      NTagA(i.and(1023))
+    } else {
+      NTagB(i.and(1023))
+    };
+    status: ?NRowStatus = if (i.and(3) == 0) {
+      None()
+    } else {
+      Some(NRowStatus(i.and(63)))
+    };
+    (NRowKey(NRowId(i)), NRowFile(status, NRowPrio(i.and(4095)), tag))
+  });
+  dir = ctx.mkdir(
+    NRowKey::keyType,
+    NRowFile::type,
+    SKStore.DirName::create("/bench_narrow/"),
+    initRows,
+  );
+  mapped = dir.map(
+    NRowKey::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/bench_narrow_out/"),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      s = f.prio.v + f.tag.weight() + f.status.map(x -> x.v).default(0);
+      writer.set(key, SKStore.IntFile(s))
+    },
+  );
+  ctx.update();
+  t11 = nowNs();
+  emitMetric("skstore_cold_ms", elapsedMs(t10, t11), "ms");
+
+  t12 = nowNs();
+  for (i in Range(0, skEdits)) {
+    idx = (i * 17) % skN;
+    tag: NRowTag = if (i.and(1) == 0) {
+      NTagB(idx.and(1023))
+    } else {
+      NTagA(idx.and(1023))
+    };
+    dir.writeArray(
+      ctx,
+      NRowKey(NRowId(idx)),
+      Array[
+        NRowFile(Some(NRowStatus((i + 1).and(63))), NRowPrio(i.and(4095)), tag),
+      ],
+    )
+  };
+  ctx.update();
+  t13 = nowNs();
+  emitMetric("skstore_incr_ms", elapsedMs(t12, t13), "ms");
+
+  t14 = nowNs();
+  lSum = 0;
+  for (i in Range(0, skLookups)) {
+    k = NRowKey(NRowId((i * 31) % skN));
+    !lSum = lSum + mapped.get(ctx, k).value
+  };
+  t15 = nowNs();
+  _ = blackbox(lSum);
+  emitMetric("skstore_lookup_ms", elapsedMs(t14, t15), "ms");
+  localGC();
+  _ = blackbox(tokens.size() + evalNExpr(folded, env))
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  mode = if (args.size() >= 2) args[1] else "narrow";
+  quick = args.any(a -> a == "--quick");
+  astDepth = if (quick) 14 else 17;
+  astReps = if (quick) 4 else 12;
+  tokN = if (quick) 250000 else 2000000;
+  tokReps = if (quick) 2 else 8;
+  skN = if (quick) 10000 else 60000;
+  skEdits = if (quick) 1000 else 4000;
+  skLookups = if (quick) 20000 else 150000;
+  mode match {
+  | "boxed" ->
+    runBoxed(astDepth, astReps, tokN, tokReps, skN, skEdits, skLookups)
+  | "tagged64" ->
+    runTagged64(astDepth, astReps, tokN, tokReps, skN, skEdits, skLookups)
+  | "narrow" ->
+    runNarrow(astDepth, astReps, tokN, tokReps, skN, skEdits, skLookups)
+  | other -> invariant_violation(`Unknown mode: ${other}`)
+  }
+}

@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    control route backing them
 
 ### Fixed
+ - `@skiplang/json`, `@skipruntime/core`: freeze arrays returned by
+   `interpretPointer()`, type `EagerCollection.getArray()` and
+   `LazyCollection.getArray()` as `readonly (V & DepSafe)[] & Managed`, accept
+   deeply `Object.freeze()`'d plain objects/arrays as well as `bigint`/`symbol`
+   primitives in `checkOrCloneParam()`/`deepFreeze()`, deep-freeze cloned
+   `ObjectProxy` parameters, and surface an actionable error pointing to
+   `deepFreeze()` when non-frozen objects are passed to `Mapper`/`Reducer`/
+   `LazyCompute` constructors (#1151)
  - `@skip-adapter/postgres`: normalize `TIMESTAMP` and `TIMESTAMPTZ` columns to
    ISO 8601 UTC strings on both initial loads and `NOTIFY` updates (#1152, #1801)
  - `@skip-adapter/postgres`: handle `TRUNCATE` statements on watched tables via

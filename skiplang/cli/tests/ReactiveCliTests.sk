@@ -84,7 +84,38 @@ fun testReactiveCliDurabilityAndCapacityParsing(): void {
   | Cli.InvalidArgumentError _ -> !badDb = true
   | exn -> throw exn
   };
-  T.expectTrue(badDb, "empty --state-db must throw InvalidArgumentError")
+  T.expectTrue(badDb, "empty --state-db must throw InvalidArgumentError");
+
+  slotNoDb = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(cmd, Array["--slot", "worker1"]),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !slotNoDb = true
+  | exn -> throw exn
+  };
+  T.expectTrue(
+    slotNoDb,
+    "--slot without --state-db must throw InvalidArgumentError",
+  );
+
+  blankSlot = false;
+  try {
+    _ = Cli.ReactiveCli::durabilityFromArgs(
+      Cli.parseArgsFrom(
+        cmd,
+        Array["--state-db", "/tmp/demo.db", "--slot", "   "],
+      ),
+    )
+  } catch {
+  | Cli.InvalidArgumentError _ -> !blankSlot = true
+  | exn -> throw exn
+  };
+  T.expectTrue(
+    blankSlot,
+    "whitespace-only --slot must throw InvalidArgumentError",
+  )
 }
 
 @test
@@ -349,7 +380,7 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
 fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
   tmpDir = `/tmp/skip_rcli_persist_${Time.time_ns()}`;
   fileA = Path.join(tmpDir, "input.txt");
-  dbPath = Path.join(tmpDir, "state.db");
+  dbPath = activeOrTempDbPath(Path.join(tmpDir, "state.db"));
   slotName = `rcli_slot_${Time.time_ns()}`;
 
   cmd = Cli.Command("persist_demo")
@@ -408,17 +439,35 @@ fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
     );
     s1 = Cli.ReactiveCli::open(args1, buildApp);
     !s1Opt = Some(s1);
-    res1 = s1.run(args1, (ctx, h) ->
-      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    (res1, tick1) = s1.run(args1, (ctx, h) ->
+      (h.app.unsafeGet(ctx, SKStore.SID("k")).value, ctx.getTick())
     );
     T.expectEq(res1, "v1:first");
     s1.close();
     !s1Opt = None();
+    // Persistent close() must detach (NOT delete the slot or wipe the graph).
+    T.expectTrue(SKStore.withNamedContext(slotName, opt -> opt.isSome()));
 
-    // Edit file on disk between sessions, then reopen the same persistent slot.
-    FileSystem.writeTextFile(fileA, "secnd");
+    // Reopen WITHOUT editing fileA -> zero recomputation (warm cache hit!).
     s2 = Cli.ReactiveCli::open(args1, buildApp);
     !s2Opt = Some(s2);
+    (resWarm, warmChanged) = s2.run(args1, (ctx, h) ->
+      (
+        h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+        ctx
+          .unsafeGetEagerDir(h.app.dirName)
+          .data.getChangesAfter(tick1)
+          .contains(SKStore.SID("k")),
+      )
+    );
+    T.expectEq(resWarm, "v1:first");
+    T.expectFalse(
+      warmChanged,
+      "reopening persistent slot must preserve cache without cold rebuild",
+    );
+
+    // Edit file on disk -> incremental refresh catches the edit.
+    FileSystem.writeTextFile(fileA, "secnd");
     res2 = s2.run(args1, (ctx, h) ->
       h.app.unsafeGet(ctx, SKStore.SID("k")).value
     );
@@ -567,6 +616,303 @@ fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
     T.expectEq(r5Sym, "<missing>")
   } finally {
     sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
+  // 1) Relative `<symlink>/..` normalization preserves `..` instead of
+  //    collapsing lexically via Path.join, and empty path returns "".
+  T.expectEq(
+    Cli.FsHandle::normalizePath("link/../data.txt", "/tmp/base"),
+    "/tmp/base/link/../data.txt",
+  );
+  T.expectEq(Cli.FsHandle::normalizePath("", "/tmp/base"), "");
+
+  tmpDir = `/tmp/skip_rcli_many_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "a.txt");
+  fileB = Path.join(tmpDir, "b.txt");
+  noPermFile = Path.join(tmpDir, "secret.txt");
+  cmd = Cli.Command("many_demo").reactiveArgs();
+  args = Cli.parseArgsFrom(cmd, Array[]);
+
+  sessionOpt: ?mutable Cli.ReactiveCliSession<
+    (
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+      SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+    ),
+  > = None();
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "v0");
+    FileSystem.writeTextFile(fileB, "other");
+    FileSystem.writeTextFile(noPermFile, "hidden");
+
+    session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/many/trig/"),
+        Array[
+          (SKStore.SID("a"), SKStore.StringFile(fileA)),
+          (SKStore.SID("empty"), SKStore.StringFile("")),
+          (SKStore.SID("perm"), SKStore.StringFile(noPermFile)),
+        ],
+      );
+      out = g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/many/out/"),
+        (r, w, k, vs) ~> {
+          path = vs.next().fromSome().value;
+          w.set(k, SKStore.StringFile(fs.read(r, path).default("<missing>")))
+        },
+      );
+      (trig, out)
+    });
+    !sessionOpt = Some(session);
+
+    // 2) Run >12 times (past default lazyCapacity=10) without editing `fileA`:
+    //    `collect => false` must prevent silent eviction to LRemoved so edits on
+    //    run 16 still invalidate `out`.
+    for (_ in Range(0, 15)) {
+      v = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value
+      );
+      T.expectEq(v, "v0")
+    };
+    FileSystem.writeTextFile(fileA, "v16");
+    v16 = session.run(args, (ctx, h) ->
+      (
+        h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
+        h.app.i1.unsafeGet(ctx, SKStore.SID("empty")).value,
+      )
+    );
+    T.expectEq(v16, ("v16", "<missing>"));
+
+    // 3) Unreferenced keys are evicted in refresh() once no mapper reads them.
+    _ = session.run(
+      args,
+      (ctx, h) -> h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
+      (tx, h) ~> tx.set(h.app.i0, SKStore.SID("a"), SKStore.StringFile(fileB)),
+    );
+    // Next refresh sees `fileA` has no readers and evicts it cleanly.
+    fileAStillCached = session.run(args, (ctx, h) ->
+      ctx
+        .unsafeGetLazyDir(h.fs.handle.dirName)
+        .typed()
+        .keys()
+        .contains(SKStore.SID(fileA))
+    );
+    T.expectFalse(
+      fileAStillCached,
+      "unreferenced fileA must be evicted from FsHandle",
+    );
+
+    // 4) Unreadable file (chmod 000): tryReadTextFile must return Failure
+    //    (FsUnreadable -> <missing>) instead of calling exit(), and chmod 644
+    //    restores readability on the next run. Note: when running as root (e.g.
+    //    in Docker), root bypasses chmod 000, so guard the assertion when uid!=0.
+    isRoot = System.subprocess(Array["id", "-u"])
+      .map(r -> r.stdout.trim() == "0")
+      .maybeSuccess()
+      .default(false);
+    if (!isRoot) {
+      T.expectTrue(
+        System.subprocess(Array["chmod", "000", noPermFile])
+          .fromSuccess()
+          .success(),
+      );
+      unreadableVal = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
+      );
+      T.expectEq(unreadableVal, "<missing>");
+      T.expectTrue(
+        System.subprocess(Array["chmod", "644", noPermFile])
+          .fromSuccess()
+          .success(),
+      );
+      readableAgain = session.run(args, (ctx, h) ->
+        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
+      );
+      T.expectEq(readableAgain, "hidden")
+    }
+  } finally {
+    _ = System.subprocess(Array["chmod", "644", noPermFile]);
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+fun testFsHandleNormalizePathPreservesTrailingSlash(): void {
+  T.expectEq(Cli.FsHandle::normalizePath("/"), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("///"), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("/."), "/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/./b"), "/a/b");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b/"), "/a/b/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b///"), "/a/b/");
+  T.expectEq(Cli.FsHandle::normalizePath("/a/b/."), "/a/b/");
+
+  tmpDir = `/tmp/skip_rcli_slash_${Time.time_ns()}`;
+  fileA = Path.join(tmpDir, "file.txt");
+  cmd = Cli.Command("slash_demo").reactiveArgs();
+  sessionOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    FileSystem.writeTextFile(fileA, "hello");
+    args = Cli.parseArgsFrom(cmd, Array[]);
+    session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/slash/trig/"),
+        Array[
+          (SKStore.SID("plain"), SKStore.StringFile(fileA)),
+          (SKStore.SID("trailing"), SKStore.StringFile(`${fileA}/`)),
+        ],
+      );
+      g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/slash/out/"),
+        (r, w, k, vs) ~> {
+          p = vs.next().fromSome().value;
+          w.set(k, SKStore.StringFile(fs.read(r, p).default("<missing>")))
+        },
+      )
+    });
+    !sessionOpt = Some(session);
+    (plainRes, trailingRes) = session.run(args, (ctx, h) ->
+      (
+        h.app.unsafeGet(ctx, SKStore.SID("plain")).value,
+        h.app.unsafeGet(ctx, SKStore.SID("trailing")).value,
+      )
+    );
+    T.expectEq(plainRes, "hello");
+    T.expectEq(trailingRes, "<missing>")
+  } finally {
+    sessionOpt.each(s -> s.close());
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@allow_tracked_call
+private untracked fun activeOrTempDbPath(fallback: String): String {
+  Runtime.persistentHeapPath().default(fallback)
+}
+
+@test
+fun testReactiveCliDistinctScopeNamesCoexistInSharedStore(): void {
+  tmpDir = `/tmp/skip_rcli_scope_${Time.time_ns()}`;
+  cmd = Cli.Command("scoped_demo")
+    .reactiveArgs()
+    .arg(Cli.Arg::string("tag").long("tag").default("a"));
+  scopeA = SKStore.DirName::create(`/scoped_cli_a_${Time.time_ns()}/`);
+  scopeB = SKStore.DirName::create(`/scoped_cli_b_${Time.time_ns()}/`);
+
+  sharedSlot = `scoped_shared_${Time.time_ns()}`;
+  dbPath = activeOrTempDbPath(Path.join(tmpDir, "state.db"));
+  argsA = Cli.parseArgsFrom(
+    cmd,
+    Array["--state-db", dbPath, "--slot", sharedSlot, "--tag", "alpha"],
+  );
+  argsB = Cli.parseArgsFrom(
+    cmd,
+    Array["--state-db", dbPath, "--slot", sharedSlot, "--tag", "beta"],
+  );
+
+  sAOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+  sBOpt: ?mutable Cli.ReactiveCliSession<
+    SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  > = None();
+
+  mkApp = (scope: SKStore.DirName) ->
+    (
+      g: mutable SKStore.GraphContext,
+      env: Cli.EnvHandle,
+      flags: Cli.FlagsHandle,
+      _fs: Cli.FsHandle,
+    ) ~> {
+      trig = g.input(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        scope.sub("trig"),
+        Array[(SKStore.SID("k"), SKStore.StringFile("go"))],
+      );
+      g.map(
+        trig,
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        scope.sub("out"),
+        (r, w, k, _) ~> {
+          v = env.getOr(r, "WHO", "none");
+          t = flags.getString(r, "tag", "");
+          w.set(k, SKStore.StringFile(`${v}:${t}`))
+        },
+      )
+    };
+
+  try {
+    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    // Open two ReactiveCli sessions in the same persistent slot with distinct
+    // scopeNames: their env/flags/fs dirs must not collide.
+    sA = Cli.ReactiveCli::open(
+      argsA,
+      mkApp(scopeA),
+      Cli.ReactiveCliConfig{
+        scopeName => scopeA,
+        envAllowlist => Some(Array["WHO"]),
+      },
+    );
+    !sAOpt = Some(sA);
+    sB = Cli.ReactiveCli::open(
+      argsB,
+      mkApp(scopeB),
+      Cli.ReactiveCliConfig{
+        scopeName => scopeB,
+        envAllowlist => Some(Array["WHO"]),
+      },
+    );
+    !sBOpt = Some(sB);
+
+    T.expectEq(sA.store.handles().env.handle.dirName, scopeA.sub("env"));
+    T.expectEq(sA.store.handles().flags.flags.dirName, scopeA.sub("flags"));
+    T.expectEq(sA.store.handles().fs.handle.dirName, scopeA.sub("fs"));
+    T.expectEq(sB.store.handles().env.handle.dirName, scopeB.sub("env"));
+    T.expectEq(sB.store.handles().flags.flags.dirName, scopeB.sub("flags"));
+    T.expectEq(sB.store.handles().fs.handle.dirName, scopeB.sub("fs"));
+
+    outA = sA.run(
+      argsA,
+      (ctx, h) -> h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+      (_, _) ~> void,
+      Some(Map["WHO" => "one"]),
+    );
+    outB = sB.run(
+      argsB,
+      (ctx, h) -> h.app.unsafeGet(ctx, SKStore.SID("k")).value,
+      (_, _) ~> void,
+      Some(Map["WHO" => "two"]),
+    );
+    // Re-read sA after sB ran to confirm sB did not overwrite sA's env/flags.
+    outAAgain = sA.read((ctx, h) ->
+      h.app.unsafeGet(ctx, SKStore.SID("k")).value
+    );
+    T.expectEq(outA, "one:alpha");
+    T.expectEq(outB, "two:beta");
+    T.expectEq(outAAgain, "one:alpha")
+  } finally {
+    sAOpt.each(s -> s.close());
+    sBOpt.each(s -> s.close());
+    SKStore.removeNamedContext(sharedSlot);
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
 }

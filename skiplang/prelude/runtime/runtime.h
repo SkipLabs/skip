@@ -486,6 +486,12 @@ void*(memset)(void* b, int c, size_t len);
 #endif
 
 char* SKIP_Obstack_alloc(size_t size);
+char* SKIP_Obstack_alloc_slow(size_t size);
+#ifdef SKIP64
+extern __thread char* SKIP_obstack_head;
+extern __thread char* SKIP_obstack_end;
+void SKIP_Obstack_trim_pool(void);
+#endif
 uint32_t SKIP_String_byteSize(char* str);
 void sk_obstack_unlink_page(sk_cell_t*, sk_cell_t*, size_t);
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages);
@@ -543,6 +549,7 @@ void sk_staging(void);
 char* sk_string_alloc(uint32_t size);
 void sk_string_set_hash(char* obj);
 char* sk_string_create(const char* buffer, uint32_t size);
+char* sk_string_create_pinned(const char* buffer, uint32_t size);
 void sk_string_check_c_safe(char* str);
 void throw_Invalid_utf8(void);
 void todo(char* err, char* msg);
@@ -556,6 +563,7 @@ uint32_t SKIP_is_nofile_mode(void);
 char* SKIP_persistent_heap_path(void);
 void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
                                int64_t capacity);
+void SKIP_ensure_no_aslr(void);
 int32_t SKIP_disable_runtime_cli_args(void);
 extern sk_list_t* sk_external_pointers;
 #ifdef SKIP64
@@ -625,6 +633,8 @@ char* SKIP_gc_alloc_scan_slow(size_t alloc_sz);
 char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz);
 void* SKIP_gc_calloc_scan(size_t size);
 void* SKIP_gc_calloc_noscan(size_t size);
+void* SKIP_gc_calloc_scan_slow(size_t alloc_sz);
+void* SKIP_gc_calloc_noscan_slow(size_t alloc_sz);
 void sk_obstack_set_gc_hook(char* (*hook)(size_t));
 void sk_obstack_set_gc_mem_hooks(size_t (*bytes_fn)(void),
                                  void (*collect_fn)(void));
@@ -644,10 +654,10 @@ void sk_runtime_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
 void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame);
 void sk_copy_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 void sk_copy_set_on_move_hook(void (*hook)(void* old_obj, void* new_obj));
-void sk_gc_set_trace_hooks(
-    void (*on_move)(void* old_obj, void* new_obj),
-    void (*on_free_range)(const void* start, const void* end),
-    void (*on_sweep_dead)(int (*is_live)(const void*)));
+void sk_gc_set_trace_hooks(void (*on_move)(void* old_obj, void* new_obj),
+                           void (*on_free_range)(const void* start,
+                                                 const void* end),
+                           void (*on_sweep_dead)(int (*is_live)(const void*)));
 void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 #ifdef SKIP32
@@ -670,6 +680,8 @@ int sk_gc_get_ancestor_heaps(const void** out, int max_count);
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
+int SKIP_gc_worker_should_adopt(const void* detached);
+void SKIP_gc_worker_adopt(void* detached);
 void SKIP_gc_worker_release(void* detached);
 void* SKIP_gc_worker_save(void);
 const void* SKIP_gc_worker_saved_heap(const void* saved);
@@ -684,6 +696,7 @@ int64_t SKIP_telemetry_log_enabled(int64_t level);
 void SKIP_telemetry_set_tick(int64_t tick);
 int64_t SKIP_telemetry_active_tick(void);
 int64_t SKIP_telemetry_active_id(void);
+int64_t SKIP_telemetry_dropped_count(void);
 int64_t SKIP_telemetry_start(int64_t parent_id, int64_t dir_hi, int64_t dir_lo,
                              char* kind);
 void SKIP_telemetry_end(int64_t id, int64_t prev_id, int64_t prev_dir_hi,

@@ -1197,7 +1197,7 @@ private fun parseFilinArgs(
     } else if (a == "--export-dynamic" || a == "-E") {
       !exportDynamic = true;
       !i = i + 1
-    } else if (a == "--allow-undefined") {
+    } else if (a == "--allow-undefined" || a == "-allow-undefined") {
       !allowUndefined = true;
       !i = i + 1
     } else if (a == "-undefined" && i + 1 < args.size()) {
@@ -1325,11 +1325,26 @@ private fun parseFilinArgs(
     } else if (a.startsWith("--rpath=")) {
       rpaths.push(a.stripPrefix("--rpath="));
       !i = i + 1
-    } else if (a == "--export" && i + 1 < args.size()) {
+    } else if (
+      (a == "--export" ||
+        a == "-export" ||
+        a == "--export-if-defined" ||
+        a == "-export-if-defined") &&
+      i + 1 < args.size()
+    ) {
       exports.push(args[i + 1]);
       !i = i + 2
     } else if (a.startsWith("--export=")) {
       exports.push(a.stripPrefix("--export="));
+      !i = i + 1
+    } else if (a.startsWith("-export=")) {
+      exports.push(a.stripPrefix("-export="));
+      !i = i + 1
+    } else if (a.startsWith("--export-if-defined=")) {
+      exports.push(a.stripPrefix("--export-if-defined="));
+      !i = i + 1
+    } else if (a.startsWith("-export-if-defined=")) {
+      exports.push(a.stripPrefix("-export-if-defined="));
       !i = i + 1
     } else if (a == "--initial-memory" && i + 1 < args.size()) {
       parseIntOpt(args[i + 1], "--initial-memory").each(bytes -> {
@@ -1477,11 +1492,11 @@ private fun parseFilinArgs(
       a == "--disable-new-dtags" ||
       a == "--color-diagnostics" ||
       a == "--no-color-diagnostics" ||
-      a == "--threads" ||
       a.startsWith("--threads=") ||
       a == "--fatal-warnings" ||
       a == "--no-fatal-warnings" ||
       a == "--no-undefined" ||
+      a == "-EL" ||
       a == "-demangle" ||
       a == "-dynamic" ||
       a == "-search_paths_first" ||
@@ -1502,6 +1517,20 @@ private fun parseFilinArgs(
       a == "-Os"
     ) {
       !i = i + 1
+    } else if (a == "-mllvm" && i + 1 < args.size()) {
+      // Non-LTO LLVM codegen flags passed by clang drivers (e.g. macOS clang
+      // `-mllvm -enable-linkonceodr-outlining` and Wasm EH flags) are no-ops
+      // on already-compiled relocatable objects.
+      !i = i + 2
+    } else if (a == "--threads") {
+      if (
+        i + 1 < args.size() &&
+        (args[i + 1] == "all" || args[i + 1].toIntOption().isSome())
+      ) {
+        !i = i + 2
+      } else {
+        !i = i + 1
+      }
     } else if (a == "-l" && i + 1 < args.size()) {
       cliInputs.push(
         CliLib(args[i + 1], preferStatic, wholeArchive || allLoad),
@@ -1799,8 +1828,11 @@ private fun executeFilinLink(
     };
     ("macho", inc, readN, totalN)
   | FormatElf() ->
-    fullSearchDirs = opts.searchDirs.concat(defaultElfSearchDirs());
+    fullSearchDirs = opts.searchDirs.concat(
+      defaultElfSearchDirs(targetMach, opts.sysroot),
+    );
     resolved = mutable Vector<ResolvedInput>[];
+    asNeededLibs = mutable Vector<String>[];
     visited = mutable UnorderedSet<String>[];
     for (inp in opts.inputs) {
       inp match {
@@ -1813,6 +1845,7 @@ private fun executeFilinLink(
           resolved,
           targetMach,
           opts.sysroot,
+          Some(asNeededLibs),
         )
       | CliLib(name, isStatic, isWhole) ->
         resolveElfLibrary(
@@ -1824,16 +1857,25 @@ private fun executeFilinLink(
           resolved,
           targetMach,
           opts.sysroot,
+          Some(asNeededLibs),
         )
       }
     };
     linker = ElfLinker::openOrCreate(ctx);
-    (neededLibs, inputOrder, readN, totalN) = syncElfInputs(
+    (baseNeededLibs, inputOrder, readN, totalN) = syncElfInputs(
       ctx,
       linker,
       meta,
       resolved.toArray(),
     );
+    neededVec = mutable Vector<String>[];
+    for (lib in baseNeededLibs) {
+      if (!neededVec.contains(lib)) neededVec.push(lib)
+    };
+    for (lib in asNeededLibs) {
+      if (!neededVec.contains(lib)) neededVec.push(lib)
+    };
+    neededLibs = neededVec.toArray();
     runpathOpt = if (opts.rpaths.isEmpty()) {
       None()
     } else {
@@ -2062,8 +2104,11 @@ private fun resolveExternalLinkSpecInner(
   isDeclPlaceholder = (path: String) ~> declObjectsPlaceholder == Some(path);
   fmt match {
   | FormatElf() ->
-    fullSearchDirs = opts.searchDirs.concat(defaultElfSearchDirs());
+    fullSearchDirs = opts.searchDirs.concat(
+      defaultElfSearchDirs(targetMach, opts.sysroot),
+    );
     resolved = mutable Vector<ResolvedInput>[];
+    asNeededLibs = mutable Vector<String>[];
     visited = mutable UnorderedSet<String>[];
     extObjects = mutable Vector<String>[];
     extArchives = mutable Vector<(String, Bool)>[];
@@ -2119,6 +2164,7 @@ private fun resolveExternalLinkSpecInner(
           resolved,
           targetMach,
           opts.sysroot,
+          Some(asNeededLibs),
         )
       | CliLib(name, isStatic, isWhole) ->
         resolveElfLibrary(
@@ -2130,10 +2176,14 @@ private fun resolveExternalLinkSpecInner(
           resolved,
           targetMach,
           opts.sysroot,
+          Some(asNeededLibs),
         )
       }
     };
     flushResolved();
+    for (lib in asNeededLibs) {
+      if (!neededLibs.contains(lib)) neededLibs.push(lib)
+    };
     if (placeholderCount != 1) {
       linkError(
         `expected exactly 1 objects placeholder, found ${placeholderCount}`,
@@ -2606,7 +2656,9 @@ fun main(): void {
         }
       })
     } catch {
-    | exn -> print_error(exn.getMessage())
+    | exn ->
+      print_error(`filin: ${exn.getMessage()}\n`);
+      skipExit(1)
     };
     pendingError = SKStore.withContext(c ->
       c.getGlobal("FILIN_PENDING_ERROR").map(f ->

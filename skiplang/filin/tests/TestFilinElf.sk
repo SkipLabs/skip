@@ -2548,6 +2548,28 @@ fun testElf64P2MergedCommonStSizeInSharedAndSysrootNonEscape(): void {
     "cannot find",
   );
 
+  // 2b. `--sysroot` dot-dot traversal: `/../...` or `<sysroot>/../../...` must stay inside `--sysroot`.
+  escapePath = `${sysrootDir}/../../${hostObjPath.stripPrefix("/")}`;
+  scriptEscapePath = `${tmpDir}/escape.so`;
+  FileSystem.writeTextFile(scriptEscapePath, `GROUP ( ${escapePath} )
+`);
+  expectElfLinkError(
+    () -> {
+      res = mutable Vector<Filin.ResolvedInput>[];
+      vis = mutable UnorderedSet<String>[];
+      Filin.resolveElfInputPath(
+        scriptEscapePath,
+        false,
+        Array[],
+        vis,
+        res,
+        None(),
+        Some(sysrootDir),
+      )
+    },
+    "cannot find",
+  );
+
   // Inside `AS_NEEDED(...)` with `--sysroot`, missing sysroot file must also NOT escape to host!
   scriptOptPath = `${tmpDir}/opt.so`;
   FileSystem.writeTextFile(

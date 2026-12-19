@@ -75,6 +75,9 @@ private const kLinkMountCDir: SKStore.DirName = SKStore.DirName::create(
 private const kLinkMountResDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/res/",
 );
+private const kLinkMountLlvmDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvm/",
+);
 private const kFrontendMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/frontendExtern/",
 );
@@ -84,15 +87,25 @@ private const kBackendMountExternDir: SKStore.DirName = SKStore.DirName::create(
 private const kCMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/cExtern/",
 );
+private const kLlvmMountExternDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvmExtern/",
+);
+private const kLlvmMountCDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/llvmC/",
+);
 private const kResMountExternDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/resExtern/",
 );
 private const kResMountCDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/resC/",
 );
+private const kResMountLlvmDir: SKStore.DirName = SKStore.DirName::create(
+  "/cg/mount/resLlvm/",
+);
 private const kReactiveObjectsPlaceholder: String = "__SKC_REACTIVE_OBJECTS__";
 private const kDeclReactiveObjectsPlaceholder: String = "__SKC_DECL_REACTIVE_OBJECTS__";
 private const kFilinHandlePersistentKey: String = "SKC_CG_FILIN_LINKER";
+private const kLinkOutputStampPersistentKey: String = "SKC_CG_LINK_OUTPUT_STAMP";
 
 private class BackendMetaFile(
   exports: Array<String>,
@@ -100,6 +113,12 @@ private class BackendMetaFile(
   texts: Array<(String, String)>,
   emit: String,
   stopAfterSpecialization: Bool,
+) extends SKStore.File
+
+private class LinkOutputStampFile(
+  forceRev: Int,
+  outputPath: String,
+  outputHash: String,
 ) extends SKStore.File
 
 private class BackendNotesFile(notes: Array<String>) extends SKStore.File
@@ -111,6 +130,7 @@ private class LinkInputFile(
   linkerMode: String,
   toolchainId: String,
   declPlan: ?(BuildPlan.Plan, BuildRunner.PreparedPlan) = None(),
+  deferredLlvmStamps: Array<(String, String)> = Array[],
   probeEpoch: Int = 0,
   extStampRev: Int = 0,
 ) extends SKStore.File
@@ -133,6 +153,9 @@ private class LinkPlanFile(
   forceRev: Int,
   probeEpoch: Int = 0,
   extStampRev: Int = 0,
+  deferredLlvmStamps: Array<(String, String)> = Array[],
+  deferredLlvmUnits: Array<BuildPlan.LlvmTranslationUnit> = Array[],
+  declOpts: ?BuildRunner.BuildOptions = None(),
 ) extends SKStore.File
 
 private class LinkProbeReqFile(
@@ -195,9 +218,7 @@ private base class FilinLinkerHandle extends SKStore.File {
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
     this match {
-    | FilinElfHandle(l) ->
-      l.clearDiskSync(ctx);
-      ctx.update()
+    | FilinElfHandle(l) -> l.clearDiskSync(ctx)
     | FilinWasmHandle(l) -> l.clearDiskSync(ctx)
     | FilinMachOHandle(l) -> l.clearDiskSync(ctx)
     }
@@ -211,8 +232,11 @@ private class DeclPlanContext(
   resPrepared: BuildRunner.PreparedPlan,
   hasExtern: Bool,
   hasC: Bool,
+  hasLlvm: Bool,
+  llvmNeedsC: Bool,
   hasRes: Bool,
   resNeedsC: Bool,
+  resNeedsLlvm: Bool,
   cPlanTag: String,
   resPlanTag: String,
 )
@@ -263,6 +287,7 @@ private fun parseForceRebaseEnv(): Bool {
     }
   }
 }
+
 private fun frontendStageId(config: Config.Config): String {
   if (config.allowModulePrivateAccess) {
     `frontend/${config.target}/mpa`
@@ -288,29 +313,94 @@ private fun parseLinkerModeEnv(): String {
   }
 }
 
-private fun declCPlanTag(plan: BuildPlan.Plan, pic: Bool): String {
-  parts = mutable Vector<String>[if (pic) "pic" else "nopic"];
+private fun declCPlanTag(
+  plan: BuildPlan.Plan,
+  pic: Bool,
+  mcpu: ?String,
+): String {
+  parts = mutable Vector<String>[];
   for (u in plan.cUnits) {
     parts.push(
-      `${u.moduleName}:${u.unitName}:${u.source}:${u.compiler}:${u.flags.join(
-        ",",
-      )}:${u.defines.join(",")}:${u.includeDirs.join(",")}`,
+      BuildManifest.hashTaggedList(
+        "cunit",
+        Array[
+          u.moduleName,
+          u.unitName,
+          u.baseDir,
+          u.source,
+          u.compiler,
+          BuildManifest.hashTaggedList("flags", u.flags),
+          BuildManifest.hashTaggedList("defines", u.defines),
+          BuildManifest.hashTaggedList("inc", u.includeDirs),
+          BuildManifest.hashTaggedList("owninc", u.ownIncludeDirs),
+          BuildManifest.hashTaggedList("picdef", u.picDefines),
+          BuildManifest.hashTaggedList("nonpicdef", u.nonPicDefines),
+          BuildManifest.hashTaggedList("nonpicflags", u.nonPicFlags),
+          if (u.preLto) "1" else "0",
+          u.emitBitcode.default(""),
+        ],
+      ),
     )
   };
   parts.sort();
-  BuildManifest.shortHash(parts.join("\n"))
+  BuildManifest.shortHash(
+    BuildManifest.hashTaggedList(
+      "cplan",
+      Array[if (pic) "pic" else "nopic", mcpu.default("")].concat(
+        parts.toArray(),
+      ),
+    ),
+  )
 }
 
-private fun declResPlanTag(plan: BuildPlan.Plan, pic: Bool): String {
-  parts = mutable Vector<String>[if (pic) "pic" else "nopic"];
+private fun declResPlanTag(
+  plan: BuildPlan.Plan,
+  pic: Bool,
+  mcpu: ?String,
+  cPlanTag: String,
+): String {
+  parts = mutable Vector<String>[];
   for (r in plan.resources) {
-    parts.push(`${r.moduleName}:${r.relPath}:${r.absPath}:${r.symbol}`)
+    parts.push(
+      BuildManifest.hashTaggedList(
+        "res",
+        Array[r.moduleName, r.relPath, r.absPath, r.symbol],
+      ),
+    )
   };
   for (m in plan.modules) {
-    m.wasmVersionSymbol.each(sym -> parts.push(`wver:${m.name}:${sym}`))
+    m.wasmVersionSymbol.each(sym -> {
+      envParts = mutable Vector<String>[];
+      for (k => v in m.env) {
+        envParts.push(BuildManifest.hashTaggedList("env", Array[k, v]))
+      };
+      envParts.sort();
+      parts.push(
+        BuildManifest.hashTaggedList(
+          "wver",
+          Array[
+            m.name,
+            sym,
+            cPlanTag,
+            BuildManifest.hashTaggedList("deps", m.deps),
+            BuildManifest.hashTaggedList("sk", m.skipSources),
+            BuildManifest.hashTaggedList("pre", m.preambles),
+            BuildManifest.hashTaggedList("la", m.linkArgs),
+            BuildManifest.hashTaggedList("envs", envParts.toArray()),
+          ],
+        ),
+      )
+    })
   };
   parts.sort();
-  BuildManifest.shortHash(parts.join("\n"))
+  BuildManifest.shortHash(
+    BuildManifest.hashTaggedList(
+      "resplan",
+      Array[if (pic) "pic" else "nopic", mcpu.default("")].concat(
+        parts.toArray(),
+      ),
+    ),
+  )
 }
 
 private fun resolveDeclPlan(
@@ -328,6 +418,11 @@ private fun resolveDeclPlan(
     }
   };
   try {
+    objBase = if (config.check && config.output == "a.out") {
+      stateDbOpt.default(config.output)
+    } else {
+      config.output
+    };
     plan = config.buildPlan match {
     | Some(planPath) -> BuildPlan.parseFile(planPath)
     | None() ->
@@ -346,13 +441,19 @@ private fun resolveDeclPlan(
     };
     hasExtern = !plan.externSteps.isEmpty();
     hasC = !plan.cUnits.isEmpty();
-    hasRes =
-      !plan.resources.isEmpty() ||
-      plan.modules.any(m -> m.wasmVersionSymbol.isSome());
-    resNeedsC = plan.modules.any(m -> m.wasmVersionSymbol.isSome()) && hasC;
+    hasLlvm = plan.llvmUnits.any(u -> u.inlineSkipHelpers.isEmpty());
+    llvmNeedsC = hasC && hasLlvm;
+    hasWasmVer = plan.modules.any(m -> m.wasmVersionSymbol.isSome());
+    hasRes = !plan.resources.isEmpty() || hasWasmVer;
+    resNeedsC = hasWasmVer && hasC;
+    resNeedsLlvm = hasWasmVer && hasLlvm;
     pic = config.emit == "cdylib" && !config.target.startsWith("wasm");
-    cPlanTag = declCPlanTag(plan, pic);
-    resPlanTag = declResPlanTag(plan, pic);
+    defaultObjDir = `${objBase}.declbuild/${config.target}/${profileTag(
+      config,
+    )}`;
+    baseOpts = BuildDriver.makeBuildOptions(config, defaultObjDir);
+    cPlanTag = declCPlanTag(plan, pic, config.mcpu);
+    resPlanTag = declResPlanTag(plan, pic, config.mcpu, cPlanTag);
     // Share C & resource `.o` output directories across sibling binaries when
     // no per-binary `[[extern]]` upstream is present and `--state-db` is set.
     // Keep C (`c_<cPlanTag>`) and resource (`res_<resPlanTag>`) object dirs
@@ -373,33 +474,32 @@ private fun resolveDeclPlan(
     } else {
       None()
     };
-    defaultObjDir = `${config.output}.declbuild`;
     cObjDir = sharedBaseOpt
       .map(b -> Path.join(b, `c_${cPlanTag}`))
       .default(defaultObjDir);
-    resObjDir = sharedBaseOpt
-      .map(b -> Path.join(b, `res_${resPlanTag}`))
-      .default(defaultObjDir);
-    skcVer = skcShortVersion();
-    mkOpts = (dir: String) ->
-      BuildRunner.BuildOptions(config.target, dir, config.buildRoot){
-        release => config.release,
-        optLevel => config.optLevel,
-        debugInfo => config.debugInfo,
-        pic,
-        verbose => config.verbose,
-        skcVersion => skcVer,
-      };
-    prepared = BuildRunner.preparePlan(plan, mkOpts(defaultObjDir));
+    resObjDir = if (resNeedsLlvm) {
+      defaultObjDir
+    } else {
+      sharedBaseOpt
+        .map(b -> Path.join(b, `res_${resPlanTag}`))
+        .default(defaultObjDir)
+    };
+    prepared = BuildRunner.preparePlan(plan, baseOpts);
     cPrepared = if (cObjDir == defaultObjDir) {
       prepared
     } else {
-      BuildRunner.preparePlan(plan, mkOpts(cObjDir))
+      BuildRunner.preparePlan(
+        plan,
+        BuildDriver.makeBuildOptions(config, cObjDir),
+      )
     };
     resPrepared = if (resObjDir == defaultObjDir) {
       prepared
     } else {
-      BuildRunner.preparePlan(plan, mkOpts(resObjDir))
+      BuildRunner.preparePlan(
+        plan,
+        BuildDriver.makeBuildOptions(config, resObjDir),
+      )
     };
     Some(
       DeclPlanContext(
@@ -409,8 +509,11 @@ private fun resolveDeclPlan(
         resPrepared,
         hasExtern,
         hasC,
+        hasLlvm,
+        llvmNeedsC,
         hasRes,
         resNeedsC,
+        resNeedsLlvm,
         cPlanTag,
         resPlanTag,
       ),
@@ -705,6 +808,8 @@ private fun ensureLinkGraph(
       | Some(meta) ->
         !meta.stopAfterSpecialization &&
           meta.emit != "llvm-ir" &&
+          meta.emit != "llvm-ir-units" &&
+          inp.deferredLlvmStamps.isEmpty() &&
           inp.linkerMode != "lld" &&
           ReactiveLink.supportsFilinFastPath(inp.config)
       | None() -> false
@@ -765,6 +870,11 @@ private fun ensureLinkGraph(
         kLinkMountCDir,
         BuildRunner.CompiledObjFile::type,
       );
+      llvmObjs = readEagerValuesTracked(
+        ctx,
+        kLinkMountLlvmDir,
+        BuildRunner.CompiledLlvmObjFile::type,
+      );
       resObjs = readEagerValuesTracked(
         ctx,
         kLinkMountResDir,
@@ -777,13 +887,17 @@ private fun ensureLinkGraph(
         declReactiveSet.insert(co.objPath);
         declReactivePaths.push(co.objPath)
       };
+      for (lo in llvmObjs) {
+        declReactiveSet.insert(lo.objPath);
+        declReactivePaths.push(lo.objPath)
+      };
       for (ro in resObjs) {
         declReactiveSet.insert(ro.objPath);
         declReactivePaths.push(ro.objPath)
       };
 
-      effectiveConfig = inp.declPlan match {
-      | None() -> conf
+      (effectiveConfig, declBrOpt) = inp.declPlan match {
+      | None() -> (conf, None())
       | Some((plan, prepared)) ->
         br = BuildRunner.assembleFromStages(
           plan,
@@ -791,12 +905,19 @@ private fun ensureLinkGraph(
           externOuts,
           cObjs,
           resObjs,
+          llvmObjs,
         );
-        conf with {
-          preambles => conf.preambles.concat(br.preambles),
-          static_libraries => conf.static_libraries.concat(br.objectFiles),
+        ec = conf with {
+          preambles => Preamble.mergePreamblePaths(
+            conf.preambles,
+            br.preambles,
+          ),
+          static_libraries => BuildDriver.dedupPathsLastSeen(
+            conf.static_libraries.concat(br.objectFiles),
+          ),
           link_args => conf.link_args.concat(br.linkArgs),
-        }
+        };
+        (ec, Some(br))
       };
 
       (allStaticLibs, linkArgs) = ReactiveLink.collectStaticLibsAndLinkArgs(
@@ -804,7 +925,7 @@ private fun ensureLinkGraph(
       );
       beArr = backendObjPaths.toArray();
       declArr = declReactivePaths.toArray();
-      // Preserve the exact link-order position of declarative C/resource `.o`
+      // Preserve the exact link-order position of declarative C/LLVM/resource `.o`
       // files inside the `staticLibs` slice (after `middle`) via a dedicated
       // placeholder, instead of moving them ahead of `middle`.
       extStaticLibsVec = mutable Vector<String>[];
@@ -829,8 +950,14 @@ private fun ensureLinkGraph(
         for (pair in eo.linkLibs) extHashes.push(pair)
       };
 
+      deferredLlvmUnits = declBrOpt
+        .map(b -> b.deferredLlvmUnits)
+        .default(Array[]);
+      declOpts = declBrOpt.flatMap(b -> b.options);
       useFilin =
         meta.emit != "llvm-ir" &&
+        meta.emit != "llvm-ir-units" &&
+        deferredLlvmUnits.isEmpty() &&
         inp.linkerMode != "lld" &&
         ReactiveLink.supportsFilinFastPath(effectiveConfig) &&
         (!beArr.isEmpty() || !declArr.isEmpty());
@@ -855,6 +982,9 @@ private fun ensureLinkGraph(
           inp.forceRev,
           inp.probeEpoch,
           inp.extStampRev,
+          inp.deferredLlvmStamps,
+          deferredLlvmUnits,
+          declOpts,
         ),
       )
     },
@@ -1091,6 +1221,32 @@ private fun ensureLinkGraph(
       ),
     )
   };
+  if (context.maybeGetDir(kLinkMountLlvmDir).isSome()) {
+    objParents.push(
+      (
+        asFileHandle(kLinkMountLlvmDir),
+        (
+          (ctx, writer, _key, values) ~> {
+            if (
+              filinActive
+                .maybeGet(ctx, SKStore.IID(0))
+                .map(b -> b.value)
+                .default(false)
+            ) {
+              for (v in values) {
+                lo = BuildRunner.CompiledLlvmObjFile::type(v);
+                writer.set(
+                  SKStore.SID(lo.objPath),
+                  Filin.readObjectBytesReactive(lo.objPath),
+                )
+              }
+            }
+          },
+          None(),
+        ),
+      ),
+    )
+  };
   if (context.maybeGetDir(kLinkMountResDir).isSome()) {
     objParents.push(
       (
@@ -1280,10 +1436,28 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     print_error(`[new-backend] emission notes: ${allNotes.size()}\n`);
     for (n in allNotes.toArray().slice(0, 20)) print_error(`  ${n}\n`)
   };
+  recordOutputStamp = () -> {
+    outHash = if (
+      plan.effectiveConfig.output != "-" &&
+      FileSystem.exists(plan.effectiveConfig.output)
+    ) {
+      BuildManifest.hashFileOnDisk(plan.effectiveConfig.output)
+    } else {
+      ""
+    };
+    ctx.setPersistent(
+      kLinkOutputStampPersistentKey,
+      LinkOutputStampFile(plan.forceRev, plan.effectiveConfig.output, outHash),
+    )
+  };
   if (plan.emit == "llvm-ir") {
     runCompilerPhase("next/emit_llvm_ir", () ->
       ReactiveLink.emitLlvmIr(plan.effectiveConfig, plan.texts)
     );
+    recordOutputStamp();
+    return void
+  };
+  if (plan.emit == "llvm-ir-units") {
     return void
   };
 
@@ -1319,6 +1493,14 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     effectiveStatus match {
     | Filin.FilinGraphOk() ->
       handle = handleOpt.fromSome();
+      forceFullFlush = ctx.getPersistent(kLinkOutputStampPersistentKey) match {
+      | Some(d @ LinkOutputStampFile _) ->
+        d.forceRev != plan.forceRev || d.outputPath != conf.output
+      | _ -> true
+      };
+      if (forceFullFlush) {
+        handle.clearDiskSync(ctx)
+      };
       Filin.removeStandaloneDb(conf.output);
       flushOutcome: Result<Bool, Filin.FilinGraphStatus> = runCompilerPhase(
         "next/filin",
@@ -1337,6 +1519,7 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
             `[cg-link] linker=filin format=${handle.formatName()} incremental=${inc}\n`,
           )
         };
+        recordOutputStamp();
         return void
       | Failure(Filin.FilinGraphFallback(reason)) ->
         if (plan.linkerMode == "filin") {
@@ -1392,9 +1575,59 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
 
   handleOpt.each(h -> h.clearDiskSync(ctx));
   Filin.removeStandaloneDb(conf.output);
+  linkObjects = if (plan.deferredLlvmUnits.isEmpty()) {
+    plan.backendObjects
+  } else {
+    objPathsVec = mutable Vector<String>[];
+    for (o in plan.backendObjects) objPathsVec.push(o);
+    plan.declOpts.each(opts -> {
+      selectors = mutable Vector<String>[];
+      for (du in plan.deferredLlvmUnits) {
+        for (sel in du.inlineSkipHelpers) selectors.push(sel)
+      };
+      shardTexts = mutable Vector<(String, String)>[];
+      ctx.unsafeMaybeGetEagerDir(kLinkBeObjPathsDirName).each(pd -> {
+        for ((unitKey, files) in pd.unsafeGetFileIter()) {
+          uName = SKStore.SID::keyType(unitKey).value;
+          if (
+            selectors.any(sel ->
+              BuildRunner.matchesSkipHelperSelector(uName, sel)
+            )
+          ) {
+            for (f in files) {
+              objPath = SKStore.StringFile::type(f).value;
+              llPath = objPath.stripSuffix(".o") + ".ll";
+              if (FileSystem.exists(llPath)) {
+                shardTexts.push((uName, FileSystem.readTextFile(llPath)))
+              }
+            }
+          }
+        }
+      });
+      deferredObjs = runCompilerPhase("next/declbuild_llvm_deferred", () ->
+        try {
+          BuildRunner.runDeferredLlvmUnits(
+            SKStore.Context::mcreate{},
+            plan.deferredLlvmUnits,
+            shardTexts.toArray(),
+            opts,
+          )
+        } catch {
+        | err @ BuildRunner.Error _ ->
+          throw SkipError.CompileFailureException{
+            message => `${err.getMessage()}\n`,
+          }
+        | exn -> throw exn
+        }
+      );
+      for (dObj in deferredObjs) objPathsVec.push(dObj)
+    });
+    objPathsVec.toArray()
+  };
   runCompilerPhase("next/link", () ->
-    ReactiveLink.link(conf, plan.backendObjects, plan.exports)
-  )
+    ReactiveLink.link(conf, linkObjects, plan.exports)
+  );
+  recordOutputStamp()
 }
 
 fun run(
@@ -1437,14 +1670,44 @@ private fun runInner(
   ReactivePipeline.checkSupported(config);
   declOpt = resolveDeclPlan(config, stateDbOpt);
 
-  durability = stateDbOpt match {
-  | Some(path) -> SKStore.Persistent(path)
+  (durability, lockFdOpt) = stateDbOpt match {
+  | Some(path) ->
+    parentDir = Path.dirname(path);
+    if (!parentDir.isEmpty()) {
+      BuildManifest.ensureDir(parentDir)
+    };
+    lockPath = `${path}.skc.lock`;
+    lockFd = Posix.tryLockFile(lockPath) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      throw SkipError.CompileFailureException{
+        message => `Failed to acquire state-db lock '${lockPath}': ${err}\n`,
+      }
+    };
+    (SKStore.Persistent(path), Some(lockFd))
   | None() ->
-    if (useExistingPersistentHeap) SKStore.Persistent("") else {
+    dur = if (useExistingPersistentHeap) SKStore.Persistent("") else {
       SKStore.InMemory()
-    }
+    };
+    (dur, None())
   };
 
+  try {
+    runWithDurability(config, debugStore, declOpt, durability)
+  } catch {
+  | exn ->
+    lockFdOpt.each(Posix.unlockFile);
+    throw exn
+  };
+  lockFdOpt.each(Posix.unlockFile)
+}
+
+private fun runWithDurability(
+  config: Config.Config,
+  debugStore: Bool,
+  declOpt: ?DeclPlanContext,
+  durability: SKStore.Durability,
+): void {
   graph = SKStore.ContextGraph::create{durability, sync => false};
   profile = ReactivePipeline.contextProfile();
   tgt = config.target;
@@ -1458,14 +1721,27 @@ private fun runInner(
     frontendStageId(config)
   };
   beId = `backend/${tgt}/${prof}/${bin}`;
-  linkId = `link/${tgt}/${prof}/${bin}`;
+  linkDeclMask = declOpt
+    .map(dc ->
+      (if (dc.hasExtern) 1 else 0) +
+        (if (dc.hasC) 2 else 0) +
+        (if (dc.hasLlvm) 4 else 0) +
+        (if (dc.hasRes) 8 else 0)
+    )
+    .default(0);
+  linkId = if (linkDeclMask == 0) {
+    `link/${tgt}/${prof}/${bin}`
+  } else {
+    `link/${tgt}/${prof}/${bin}/d${linkDeclMask}`
+  };
   extId = `declbuild/extern/${tgt}/${prof}/${bin}`;
   cId = declOpt match {
   | Some(dc) if (!dc.hasExtern) -> `declbuild/c/${tgt}/${prof}/${dc.cPlanTag}`
   | _ -> `declbuild/c/${tgt}/${prof}/${bin}`
   };
+  llvmId = `declbuild/llvm/${tgt}/${prof}/${bin}`;
   resId = declOpt match {
-  | Some(dc) if (!dc.hasExtern) ->
+  | Some(dc) if (!dc.hasExtern && !dc.resNeedsLlvm) ->
     `declbuild/res/${tgt}/${prof}/${dc.resPlanTag}`
   | _ -> `declbuild/res/${tgt}/${prof}/${bin}`
   };
@@ -1526,6 +1802,62 @@ private fun runInner(
       })
     };
 
+    if (dc.hasLlvm) {
+      llvmDepsVec = mutable Vector<SKStore.StageMountDep>[];
+      if (dc.hasExtern) {
+        llvmDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => extId,
+            sourceFeed => BuildRunner.kExternOutputsFeed,
+            mountName => kLlvmMountExternDir,
+          },
+        )
+      };
+      if (dc.llvmNeedsC) {
+        llvmDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => cId,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
+            mountName => kLlvmMountCDir,
+          },
+        )
+      };
+      graph.addStageFun{
+        id => llvmId,
+        build => (g, upstreams) ~> {
+          if (dc.hasExtern) {
+            _ = g.mountFeed(
+              kLlvmMountExternDir,
+              upstreams[extId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.ExternOutputFile::type,
+                BuildRunner.kExternOutputsFeed,
+              ),
+            )
+          };
+          if (dc.llvmNeedsC) {
+            _ = g.mountFeed(
+              kLlvmMountCDir,
+              upstreams[cId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledObjFile::type,
+                BuildRunner.kCFinalObjectsFeed,
+              ),
+            )
+          }
+        },
+        deps => llvmDepsVec.toArray(),
+        profile,
+      };
+      activeInputs.set(llvmId, tx ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        BuildRunner.runLlvmStage(ctx, dc.plan, dc.prepared)
+      })
+    };
+
     if (dc.hasRes) {
       resDepsVec = mutable Vector<SKStore.StageMountDep>[];
       if (dc.hasExtern) {
@@ -1541,8 +1873,17 @@ private fun runInner(
         resDepsVec.push(
           SKStore.StageFeedMount{
             upstreamStage => cId,
-            sourceFeed => BuildRunner.kCObjectsFeed,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
             mountName => kResMountCDir,
+          },
+        )
+      };
+      if (dc.resNeedsLlvm) {
+        resDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => llvmId,
+            sourceFeed => BuildRunner.kLlvmObjectsFeed,
+            mountName => kResMountLlvmDir,
           },
         )
       };
@@ -1567,7 +1908,18 @@ private fun runInner(
               SKStore.FeedHandle(
                 SKStore.SID::keyType,
                 BuildRunner.CompiledObjFile::type,
-                BuildRunner.kCObjectsFeed,
+                BuildRunner.kCFinalObjectsFeed,
+              ),
+            )
+          };
+          if (dc.resNeedsLlvm) {
+            _ = g.mountFeed(
+              kResMountLlvmDir,
+              upstreams[llvmId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledLlvmObjFile::type,
+                BuildRunner.kLlvmObjectsFeed,
               ),
             )
           }
@@ -1588,7 +1940,19 @@ private fun runInner(
           kResMountCDir,
           BuildRunner.CompiledObjFile::type,
         );
-        BuildRunner.runResStage(ctx, dc.plan, dc.resPrepared, extOuts, cObjs)
+        llvmObjs = readEagerValuesReadonly(
+          ctx,
+          kResMountLlvmDir,
+          BuildRunner.CompiledLlvmObjFile::type,
+        );
+        BuildRunner.runResStage(
+          ctx,
+          dc.plan,
+          dc.resPrepared,
+          extOuts,
+          cObjs,
+          llvmObjs,
+        )
       })
     }
   });
@@ -1649,6 +2013,7 @@ private fun runInner(
     profile,
     peerGroup => fePeerGroup,
     postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+    wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
   };
   if (fePeerGroup.isSome() && parseForceRebaseEnv()) {
     graph.forceRebase(feId)
@@ -1819,6 +2184,7 @@ private fun runInner(
         None()
       },
       postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
+      wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
     };
     activeInputs.set(beId, tx ~> {
       ctx = tx.unsafeContext();
@@ -1835,7 +2201,11 @@ private fun runInner(
           BuildRunner.ExternOutputFile::type,
         );
         preambles = BuildRunner.collectSkipInputs(dc.plan, extOuts).i1;
-        config with {preambles => config.preambles.concat(preambles)}
+        planLinkArgs = BuildRunner.collectPlanLinkArgs(dc.plan, extOuts);
+        config with {
+          preambles => Preamble.mergePreamblePaths(config.preambles, preambles),
+          link_args => config.link_args.concat(planLinkArgs),
+        }
       };
       outputs = if (
         ctx.unsafeMaybeGetEagerDir(ReactivePipeline.kConfigDirName).isSome()
@@ -1879,8 +2249,17 @@ private fun runInner(
         linkDepsVec.push(
           SKStore.StageFeedMount{
             upstreamStage => cId,
-            sourceFeed => BuildRunner.kCObjectsFeed,
+            sourceFeed => BuildRunner.kCFinalObjectsFeed,
             mountName => kLinkMountCDir,
+          },
+        )
+      };
+      if (dc.hasLlvm) {
+        linkDepsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => llvmId,
+            sourceFeed => BuildRunner.kLlvmObjectsFeed,
+            mountName => kLinkMountLlvmDir,
           },
         )
       };
@@ -1934,7 +2313,18 @@ private fun runInner(
               SKStore.FeedHandle(
                 SKStore.SID::keyType,
                 BuildRunner.CompiledObjFile::type,
-                BuildRunner.kCObjectsFeed,
+                BuildRunner.kCFinalObjectsFeed,
+              ),
+            )
+          };
+          if (dc.hasLlvm) {
+            _ = g.mountFeed(
+              kLinkMountLlvmDir,
+              upstreams[llvmId],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                BuildRunner.CompiledLlvmObjFile::type,
+                BuildRunner.kLlvmObjectsFeed,
               ),
             )
           };
@@ -1959,18 +2349,29 @@ private fun runInner(
       ctx = tx.unsafeContext();
       ctx.!debugMode = debugStore;
       linkCfgDir = ensureLinkGraph(ctx, config.target);
+      planLinkArgs = declOpt match {
+      | None() -> Array[]
+      | Some(dc) ->
+        out = mutable Vector<String>[];
+        for (m in dc.plan.modules) out.extend(m.linkArgs);
+        for (e in dc.plan.externSteps) out.extend(e.linkArgs);
+        for (c in dc.plan.cUnits) out.extend(c.linkArgs);
+        if (dc.hasExtern) {
+          extOuts = readEagerValuesReadonly(
+            ctx,
+            kLinkMountExternDir,
+            BuildRunner.ExternOutputFile::type,
+          );
+          for (o in extOuts) {
+            out.extend(o.linkArgs);
+            for ((libPath, _) in o.linkLibs) out.push(libPath)
+          }
+        };
+        out.toArray()
+      };
+      libHashes = ReactiveLink.hashLinkArchiveInputs(config, planLinkArgs);
       staticLibSet = mutable UnorderedSet<String>[];
-      for (p in config.static_libraries) staticLibSet.insert(p);
-      libHashes = config.static_libraries.map(p ->
-        (
-          p,
-          if (FileSystem.exists(p)) {
-            BuildManifest.hashFileOnDisk(p)
-          } else {
-            "missing"
-          },
-        )
-      );
+      for ((p, _) in libHashes) staticLibSet.insert(p);
       prevOpt = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
       prevRev = prevOpt.map(p -> p.forceRev).default(0);
       prevProbeEpoch = prevOpt.map(p -> p.probeEpoch).default(0);
@@ -1978,11 +2379,10 @@ private fun runInner(
       nextProbeEpoch = prevProbeEpoch;
       nextExtStampRev = prevExtStampRev;
       // Check previously resolved external `.o`/`.a` inputs not already in
-      // `config.static_libraries` (e.g. `-L/-l` archives, CRT objects,
-      // `--link-args` objects) against the stamps recorded in
-      // `extObjPaths`/`extArPaths`. Only bump `extStampRev` when an external
-      // file actually changed on disk so no-op runs keep `newInput == prevInput`
-      // and skip `link/` in O(1).
+      // `libHashes` (e.g. CRT objects, system archives) against the stamps
+      // recorded in `extObjPaths`/`extArPaths`. Only bump `extStampRev` when
+      // an external file actually changed on disk so no-op runs keep
+      // `newInput == prevInput` and skip `link/` in O(1).
       if (ctx.unsafeMaybeGetEagerDir(kLinkExtSpecDirName).isSome()) {
         extSpecDir = SKStore.EHandle(
           SKStore.IID::keyType,
@@ -2087,20 +2487,47 @@ private fun runInner(
           }
         })
       };
-      nextRev = if (ReactivePipeline.outputMissing(config)) {
+      outputDrifted =
+        !config.stopAfterSpecialization &&
+        config.emit != "llvm-ir-units" &&
+        !(config.no_link && config.emit != "llvm-ir") &&
+        config.output != "-" &&
+        FileSystem.exists(config.output) &&
+        (ctx.getPersistent(kLinkOutputStampPersistentKey) match {
+        | Some(d @ LinkOutputStampFile _) ->
+          d.outputPath == config.output &&
+            !d.outputHash.isEmpty() &&
+            BuildManifest.hashFileOnDisk(config.output) != d.outputHash
+        | _ -> false
+        });
+      alwaysEmit =
+        !config.stopAfterSpecialization &&
+        (config.output == "-" ||
+          (config.no_link &&
+            config.emit != "llvm-ir" &&
+            config.emit != "llvm-ir-units"));
+      nextRev = if (
+        ReactivePipeline.outputMissing(config) ||
+        outputDrifted ||
+        alwaysEmit
+      ) {
         prevRev + 1
       } else {
         prevRev
       };
       declPlanOpt = declOpt.map(dc -> (dc.plan, dc.prepared with {now => 0}));
+      defLlvmStamps = declOpt
+        .map(dc -> BuildRunner.deferredLlvmStamps(dc.plan, dc.prepared.options))
+        .default(Array[]);
       toolchainId = if (config.isWasm()) "" else nativeToolchainIdentity();
       newInput = LinkInputFile(
-        config,
+        config.backendConfig(),
         libHashes,
         nextRev,
         parseLinkerModeEnv(),
         toolchainId,
         declPlanOpt,
+        defLlvmStamps,
         nextProbeEpoch,
         nextExtStampRev,
       );
@@ -2114,6 +2541,7 @@ private fun runInner(
     out = mutable Vector<String>[feId];
     declOpt.each(dc -> {
       if (dc.hasC) out.push(cId);
+      if (dc.hasLlvm) out.push(llvmId);
       if (dc.hasRes) out.push(resId)
     });
     out.toArray()
@@ -2143,12 +2571,13 @@ private fun runInner(
       })
     });
 
-  // When `--emit-abi` is requested alongside a backend/link build, drain and
-  // validate the frontend + ABI BEFORE running backend/link so ABI errors
-  // never leave a newly written binary or manifest behind (matching Pipeline.sk).
+  // When `--emit-abi` is requested alongside backend/link or C/resource
+  // stages, drain and validate the frontend + ABI BEFORE running downstream
+  // stages so ABI errors never leave newly compiled C/resource objects,
+  // binaries, or manifests behind (matching Pipeline.sk).
   (renderedAbiOpt, runResult) = if (
     config.emitAbiPath.isSome() &&
-    needBackend
+    (needBackend || targets.size() > 1)
   ) {
     feOnlyInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
     for (k => v in activeInputs) {
@@ -2196,46 +2625,57 @@ private fun runInner(
   };
 
   assembleDeclResult = (dc: DeclPlanContext) -> {
-    extOuts = if (dc.hasExtern) {
-      graph.read(extId, s ->
+    readStageIds = mutable Vector<String>[];
+    if (dc.hasExtern) readStageIds.push(extId);
+    if (dc.hasC) readStageIds.push(cId);
+    if (dc.hasLlvm) readStageIds.push(llvmId);
+    if (dc.hasRes) readStageIds.push(resId);
+    graph.readMany(readStageIds.toArray(), snaps -> {
+      extOuts = if (dc.hasExtern) {
         readEagerValuesReadonly(
-          s,
+          snaps[extId],
           BuildRunner.kExternOutputsDir,
           BuildRunner.ExternOutputFile::type,
         )
-      )
-    } else {
-      Array<BuildRunner.ExternOutputFile>[]
-    };
-    cObjs = if (dc.hasC) {
-      graph.read(cId, s ->
+      } else {
+        Array<BuildRunner.ExternOutputFile>[]
+      };
+      cObjs = if (dc.hasC) {
         readEagerValuesReadonly(
-          s,
-          BuildRunner.kCObjectsDir,
+          snaps[cId],
+          BuildRunner.kCFinalObjectsDir,
           BuildRunner.CompiledObjFile::type,
         )
-      )
-    } else {
-      Array<BuildRunner.CompiledObjFile>[]
-    };
-    resObjs = if (dc.hasRes) {
-      graph.read(resId, s ->
+      } else {
+        Array<BuildRunner.CompiledObjFile>[]
+      };
+      llvmObjs = if (dc.hasLlvm) {
         readEagerValuesReadonly(
-          s,
+          snaps[llvmId],
+          BuildRunner.kLlvmObjectsDir,
+          BuildRunner.CompiledLlvmObjFile::type,
+        )
+      } else {
+        Array<BuildRunner.CompiledLlvmObjFile>[]
+      };
+      resObjs = if (dc.hasRes) {
+        readEagerValuesReadonly(
+          snaps[resId],
           BuildRunner.kResObjectsDir,
           BuildRunner.CompiledResourceFile::type,
         )
+      } else {
+        Array<BuildRunner.CompiledResourceFile>[]
+      };
+      BuildRunner.assembleFromStages(
+        dc.plan,
+        dc.prepared,
+        extOuts,
+        cObjs,
+        resObjs,
+        llvmObjs,
       )
-    } else {
-      Array<BuildRunner.CompiledResourceFile>[]
-    };
-    BuildRunner.assembleFromStages(
-      dc.plan,
-      dc.prepared,
-      extOuts,
-      cObjs,
-      resObjs,
-    )
+    })
   };
   assembledDeclOpt: ?BuildRunner.BuildResult = None();
 
@@ -2265,14 +2705,39 @@ private fun runInner(
     AbiEmit.writeIfChanged(abiPath, renderedAbiOpt.fromSome())
   });
 
-  // Emit atomic declarative build manifests after a fully successful build.
+  // Emit C compiler/header-scan warnings once and write atomic declarative
+  // build manifests after a fully successful build, reading all active
+  // declbuild stages under a single pinned `Contexts` root.
   declOpt.each(dc -> {
     if (config.manifestPath.isSome() || config.compileCommandsPath.isSome()) {
       br = assembledDeclOpt match {
       | Some(b) -> b
       | None() -> assembleDeclResult(dc)
       };
+      for (w in br.manifest.warnings) {
+        print_error(`warning: ${w}\n`)
+      };
       BuildDriver.writeManifests(config, Some(br))
+    } else if (dc.hasC) {
+      assembledDeclOpt match {
+      | Some(br) ->
+        for (w in br.manifest.warnings) {
+          print_error(`warning: ${w}\n`)
+        }
+      | None() ->
+        graph.read(cId, s -> {
+          cObjs = readEagerValuesReadonly(
+            s,
+            BuildRunner.kCFinalObjectsDir,
+            BuildRunner.CompiledObjFile::type,
+          );
+          for (o in cObjs.sortedBy(x ~> x.srcPath)) {
+            for (w in o.warnings) {
+              print_error(`warning: ${w}\n`)
+            }
+          }
+        })
+      }
     }
   })
 }

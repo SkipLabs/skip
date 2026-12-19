@@ -4,7 +4,7 @@ module SkapiTests;
 
 @test
 fun testSkapiJsonRpcTypedRpcAndProtoSpec(): void {
-  svc = buildDemoService();
+  svc = buildWave8DemoService();
 
   // 1. Auto-generated Protobuf 3 / gRPC spec (including optional scalars).
   proto = svc.protoSpec();
@@ -352,12 +352,7 @@ fun testSkapiRpcEdgeCasesProtoValidationAndErrorCodes(): void {
   T.expectTrue(fldColFailed);
 
   // 4. Protobuf top-level service vs generated message collision (`foo-request` + op `foo`).
-  bSvcCol = Skapi.ServiceBuilder::create(
-    "foo-request",
-    "1.0.0",
-    "col",
-    _ ~> 0,
-  );
+  bSvcCol = Skapi.ServiceBuilder::create("foo-request", "1.0.0", "col", _ ~> 0);
   _ = bSvcCol.query("foo", "a", Array[], (_, _, _) ~> Success(JSON.Null()));
   svcColFailed = false;
   try {
@@ -385,6 +380,409 @@ fun testSkapiRpcEdgeCasesProtoValidationAndErrorCodes(): void {
   | _ -> !jsonColFailed = true
   };
   T.expectTrue(jsonColFailed)
+}
+
+@test
+fun testWave9RpcLimitsAndStrictParams(): void {
+  b = Skapi.ServiceBuilder::create("rpc-lim", "1.0.0", "RPC limits", _ ~> 0)
+    .strictParams(true)
+    .limits(
+      Skapi.RequestLimits{maxBodyBytes => Some(96), maxSseEvents => Some(2)},
+    );
+  _ = b
+    .query(
+      "echo",
+      "Echo key",
+      Array[
+        Skapi.ParamSpec{
+          name => "key",
+          kind => Skapi.PString(),
+          required => true,
+        },
+      ],
+      (_, _, p) ~> Success(JSON.String(p.getString("key"))),
+    )
+    .stream(
+      "events",
+      "Emit n events",
+      Array[
+        Skapi.ParamSpec{
+          name => "n",
+          kind => Skapi.PInt(),
+          required => false,
+          defaultValue => Some(JSON.IntNumber(1)),
+        },
+      ],
+      (_, _, p) ~> {
+        out = mutable Vector<JSON.Value>[];
+        for (i in Range(0, p.getInt("n"))) {
+          out.push(JSON.IntNumber(i))
+        };
+        Success(out.toArray())
+      },
+    );
+  rt = b.build().open{};
+  try {
+    // 1. maxBodyBytes enforced in dispatchJsonRpc before decoding (even with padding).
+    okResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(okResp["result"].expectString(), "a");
+
+    bigPayload =
+      "                                                                        " +
+      `{"jsonrpc":"2.0","method":"echo","params":{"key":"a"},"id":2}`;
+    bigResp = JSON.decode(rt.dispatchJsonRpc(bigPayload)).expectObject();
+    T.expectEq(bigResp["error"].expectObject()["code"].expectInt(), -32013);
+    T.expectEq(
+      bigResp["error"]
+        .expectObject()
+        ["data"].expectObject()
+        ["error"].expectObject()
+        ["code"].expectString(),
+      "payload_too_large",
+    );
+
+    // 2. strictParams rejects unknown named params in JSON-RPC 2.0 with -32602.
+    strictResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"echo","params":{"key":"a","extra":1},"id":3}`,
+      ),
+    ).expectObject();
+    T.expectEq(strictResp["error"].expectObject()["code"].expectInt(), -32602);
+    T.expectTrue(
+      strictResp["error"]
+        .expectObject()
+        ["message"].expectString()
+        .contains("Unknown parameter 'extra'"),
+    );
+
+    // 3. maxSseEvents enforced on StreamOp in both dispatchJsonRpc and dispatchRpc.
+    okStream = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"events","params":{"n":2},"id":4}`,
+      ),
+    ).expectObject();
+    T.expectEq(okStream["result"].expectArray().value.size(), 2);
+
+    overJsonRpc = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"events","params":{"n":3},"id":5}`,
+      ),
+    ).expectObject();
+    T.expectEq(overJsonRpc["error"].expectObject()["code"].expectInt(), -32603);
+    T.expectEq(
+      overJsonRpc["error"]
+        .expectObject()
+        ["data"].expectObject()
+        ["error"].expectObject()
+        ["code"].expectString(),
+      "stream_limit_exceeded",
+    );
+
+    overRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "s-1",
+        "events",
+        Skapi.Params(Map["n" => JSON.IntNumber(3)]),
+      ),
+    );
+    T.expectEq(overRpc.status, 500);
+    T.expectEq(overRpc.result.fromFailure().code, "stream_limit_exceeded")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave9JsonRpcIdAndReservedMethods(): void {
+  // 1. Non-finite float ids (`1e9999`, `-1e9999`) must fail with -32600,
+  //    echo id=null, emit valid JSON, and NOT execute the mutation.
+  svc = buildWave8DemoService();
+  rt = svc.open{};
+  try {
+    for (badFloatId in Array["1e9999", "-1e9999"]) {
+      raw = rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"inf_id","value":7},"id":${badFloatId}}`,
+      );
+      resp = JSON.decode(raw).expectObject();
+      T.expectEq(resp["error"].expectObject()["code"].expectInt(), -32600);
+      T.expectTrue(resp["id"] is JSON.Null())
+    };
+    notStored = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"inf_id"},"id":1}`,
+      ),
+    ).expectObject();
+    T.expectEq(notStored["error"].expectObject()["code"].expectInt(), -32004);
+
+    // 2. Explicit `"id": null` is a request (NOT a notification) and must reply.
+    nullIdResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"null_id","value":9},"id":null}`,
+      ),
+    ).expectObject();
+    T.expectTrue(nullIdResp["id"] is JSON.Null());
+    T.expectEq(nullIdResp["result"].expectObject()["stored"].expectInt(), 9);
+
+    // 3. Mutation failure in JSON-RPC rolls back partial SKStore writes atomically.
+    rbResp = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"createItem","params":{"key":"rolled_back","value":42,"failAfterWrite":true},"id":"rb-1"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rbResp["error"].expectObject()["code"].expectInt(), -32009);
+    rbCheck = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"getItem","params":{"key":"rolled_back"},"id":"rb-2"}`,
+      ),
+    ).expectObject();
+    T.expectEq(rbCheck["error"].expectObject()["code"].expectInt(), -32004)
+  } finally {
+    rt.close()
+  };
+
+  // 4. JSON-RPC 2.0 §4.1 reserved `rpc.*` method prefix rejected with -32601
+  //    even when registered as an operation name, and never executed on notification.
+  b = Skapi.ServiceBuilder::create("rpc-res", "1.0.0", "reserved", g ~>
+    g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/rpcres/hits/"),
+    )
+  );
+  _ = b
+    .mutation("rpc.internal", "reserved name", Array[], (tx, h, _) ~> {
+      tx.set(h, SKStore.SID("hit"), SKStore.IntFile(1));
+      Success(JSON.Bool(true))
+    })
+    .query("hits", "count hits", Array[], (ctx, h, _) ~> {
+      Success(
+        JSON.IntNumber(
+          h
+            .unsafeMaybeGet(ctx, SKStore.SID("hit"))
+            .map(v -> v.value)
+            .default(0),
+        ),
+      )
+    });
+  rt2 = b.build().open{};
+  try {
+    res = JSON.decode(
+      rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"rpc.internal","id":1}`),
+    ).expectObject();
+    T.expectEq(res["error"].expectObject()["code"].expectInt(), -32601);
+
+    notifRes = rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"rpc.internal"}`);
+    T.expectEq(notifRes, "");
+
+    hits = JSON.decode(
+      rt2.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"hits","id":2}`),
+    ).expectObject();
+    T.expectEq(hits["result"].expectInt(), 0)
+  } finally {
+    rt2.close()
+  }
+}
+
+@test
+fun testWave9RpcErrorSanitizationOpResponseAndLastEventIdScoping(): void {
+  b = Skapi.ServiceBuilder::create("rpc-sec", "1.0.0", "RPC security", _ ~> 0);
+  _ = b
+    .query("boom", "throws secret", Array[], (_, _, _) ~> {
+      invariant_violation("secret:/internal/rpc/path")
+    })
+    .query("err999", "returns out-of-range error", Array[], (_, _, _) ~>
+      Failure(Skapi.ServiceError(999, "oob", "secret details"))
+    )
+    .queryResponse("badStatus", "returns status 999", Array[], (_, _, _) ~>
+      Success(Skapi.JsonResponse(JSON.Bool(true), 999))
+    )
+    .queryResponse("badHeader", "returns CRLF header", Array[], (_, _, _) ~>
+      Success(
+        Skapi.JsonResponse(
+          JSON.Bool(true),
+          200,
+          Map["X-Test" => "ok\r\nX-Evil: 1"],
+        ),
+      )
+    )
+    .query("checkCursorQuery", "reports lastEventId", Array[], (_, _, p) ~>
+      Success(JSON.String(p.lastEventId.default("none")))
+    )
+    .stream("checkCursorStream", "reports lastEventId", Array[], (_, _, p) ~>
+      Success(Array[(JSON.String(p.lastEventId.default("none")) : JSON.Value)])
+    );
+  rt = b.build().open{};
+  try {
+    // 1. Duplicate security headers rejected with 400 in dispatchRpc even on
+    //    unknown operation names, and rejected with -32600 in dispatchJsonRpc.
+    dupHdrs = Map["Authorization" => "Bearer a", "authorization" => "Bearer b"];
+    dupRpc = rt.dispatchRpc(
+      Skapi.RpcRequest("dup-1", "doesNotExist", Skapi.Params::empty(), dupHdrs),
+    );
+    T.expectEq(dupRpc.status, 400);
+    dupJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"doesNotExist","id":1}`,
+        dupHdrs,
+      ),
+    ).expectObject();
+    T.expectEq(dupJson["error"].expectObject()["code"].expectInt(), -32600);
+
+    // 2. Internal 5xx exceptions and out-of-range ServiceErrors sanitized in
+    //    dispatchRpc (and dispatchJsonRpc).
+    boomRpc = rt.dispatchRpc(Skapi.RpcRequest("b-1", "boom"));
+    T.expectEq(boomRpc.status, 500);
+    T.expectEq(boomRpc.result.fromFailure().message, "Internal server error");
+    T.expectFalse(boomRpc.result.fromFailure().message.contains("secret:"));
+
+    oobRpc = rt.dispatchRpc(Skapi.RpcRequest("oob-1", "err999"));
+    T.expectEq(oobRpc.status, 500);
+    T.expectEq(oobRpc.result.fromFailure().message, "Internal server error");
+    T.expectFalse(oobRpc.result.fromFailure().message.contains("secret"));
+
+    boomJson = JSON.decode(
+      rt.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"boom","id":2}`),
+    ).expectObject();
+    T.expectEq(boomJson["error"].expectObject()["code"].expectInt(), -32603);
+    T.expectFalse(boomJson.encode().contains("secret:"));
+
+    // 3. Invalid OpResponse status (999) and CRLF headers rejected as 500 / -32603.
+    for (opName in Array["badStatus", "badHeader"]) {
+      badRpc = rt.dispatchRpc(Skapi.RpcRequest(`bad-${opName}`, opName));
+      T.expectEq(badRpc.status, 500);
+      T.expectEq(badRpc.result.fromFailure().code, "internal_error");
+
+      badJson = JSON.decode(
+        rt.dispatchJsonRpc(`{"jsonrpc":"2.0","method":"${opName}","id":3}`),
+      ).expectObject();
+      T.expectEq(badJson["error"].expectObject()["code"].expectInt(), -32603)
+    };
+
+    // 4. Last-Event-ID scoped strictly to StreamOp in both dispatchRpc & dispatchJsonRpc.
+    cursorHdr = Map["Last-Event-ID" => "ev-7"];
+    qRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "q-1",
+        "checkCursorQuery",
+        Skapi.Params::empty(),
+        cursorHdr,
+      ),
+    );
+    T.expectEq(
+      JSON.decode(qRpc.result.fromSuccess().encodeText()).expectString(),
+      "none",
+    );
+    sRpc = rt.dispatchRpc(
+      Skapi.RpcRequest(
+        "s-1",
+        "checkCursorStream",
+        Skapi.Params::empty(),
+        cursorHdr,
+      ),
+    );
+    T.expectEq(
+      JSON.decode(sRpc.result.fromSuccess().encodeText())
+        .expectArray()
+        .value[0].expectString(),
+      "ev-7",
+    );
+
+    qJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"checkCursorQuery","id":4}`,
+        cursorHdr,
+      ),
+    ).expectObject();
+    T.expectEq(qJson["result"].expectString(), "none");
+    sJson = JSON.decode(
+      rt.dispatchJsonRpc(
+        `{"jsonrpc":"2.0","method":"checkCursorStream","id":5}`,
+        cursorHdr,
+      ),
+    ).expectObject();
+    T.expectEq(sJson["result"].expectArray().value[0].expectString(), "ev-7")
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testWave9ProtoSpecKeywordsUnderscoresAndDeterminism(): void {
+  // 1. Keyword service name auto-escapes package to `f_service`, and keyword /
+  //    underscore-only param names escape cleanly without empty JSON names.
+  b = Skapi.ServiceBuilder::create("service", "1.0.0", "kw", _ ~> 0);
+  _ = b.query(
+    "query",
+    "Uses Proto3 keywords and underscore-only param names",
+    Array[
+      Skapi.ParamSpec{name => "map", kind => Skapi.PString(), required => true},
+      Skapi.ParamSpec{
+        name => "optional",
+        kind => Skapi.PInt(),
+        required => false,
+      },
+      Skapi.ParamSpec{name => "_", kind => Skapi.PString(), required => true},
+      Skapi.ParamSpec{name => "__", kind => Skapi.PBool(), required => false},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  svc = b.build();
+  spec1 = svc.protoSpec();
+  spec2 = svc.protoSpec();
+  T.expectEq(spec1, spec2);
+  T.expectTrue(spec1.contains(`package f_service;`));
+  T.expectTrue(spec1.contains(`service Service {`));
+  T.expectTrue(spec1.contains(`  string f_map = 1;`));
+  T.expectTrue(spec1.contains(`  optional int64 f_optional = 2;`));
+  T.expectTrue(spec1.contains(`  string field_3 = 3;`));
+  T.expectTrue(spec1.contains(`  optional bool field_4 = 4;`));
+
+  // 2. Underscore-only service name falls back to `package skapi_service;`.
+  bUnder = Skapi.ServiceBuilder::create("___", "1.0.0", "u", _ ~> 0);
+  _ = bUnder.query("ping", "p", Array[], (_, _, _) ~> Success(JSON.Null()));
+  T.expectTrue(bUnder.build().protoSpec().contains(`package skapi_service;`));
+
+  // 3. Explicit package names with Proto3 keywords or underscore-only segments rejected.
+  for (badPkg in Array[
+    "service",
+    "message",
+    "package",
+    "a.import.b",
+    "a.syntax.b",
+    "_",
+    "a._.b",
+  ]) {
+    failed = false;
+    try {
+      _ = svc.protoSpec(Some(badPkg))
+    } catch {
+    | _ -> !failed = true
+    };
+    T.expectTrue(failed, `expected protoSpec to reject package '${badPkg}'`)
+  };
+
+  // 4. Escaped keyword colliding with explicit `f_map` parameter detected.
+  bCol = Skapi.ServiceBuilder::create("kwcol", "1.0.0", "c", _ ~> 0);
+  _ = bCol.query(
+    "q",
+    "q",
+    Array[
+      Skapi.ParamSpec{name => "map", kind => Skapi.PString()},
+      Skapi.ParamSpec{name => "f_map", kind => Skapi.PString()},
+    ],
+    (_, _, _) ~> Success(JSON.Null()),
+  );
+  colFailed = false;
+  try {
+    _ = bCol.build().protoSpec()
+  } catch {
+  | _ -> !colFailed = true
+  };
+  T.expectTrue(colFailed)
 }
 
 module end;

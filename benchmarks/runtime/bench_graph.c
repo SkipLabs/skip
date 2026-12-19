@@ -469,6 +469,134 @@ static void bench_float_parse_format(int quick) {
                     "ns/op", "lower", 5.0);
 }
 
+// 10b. ryu-detail: category-level breakdown of s2d and d2s throughput across
+// common floats, small integers, subnormals, scientific notation, and long
+// (>17-digit / >255-byte) strings.
+static double bench_s2d_table(char** strs, int table_n, uint64_t n_ops,
+                              double* sink_out) {
+  uint64_t t0 = bench_now_ns();
+  double sum = 0.0;
+  for (uint64_t i = 0; i < n_ops; i++) {
+    sum += SKIP_String__toFloat_raw(strs[i & (uint64_t)(table_n - 1)]);
+  }
+  uint64_t t1 = bench_now_ns();
+  *sink_out += sum;
+  return (double)(t1 - t0) / (double)n_ops;
+}
+
+static double bench_d2s_table(const double* vals, int table_n, uint64_t n_ops,
+                              uint64_t* sink_out) {
+  uint64_t chunks = n_ops / 4096;
+  if (chunks == 0) chunks = 1;
+  uint64_t t0 = bench_now_ns();
+  uint64_t len_sum = 0;
+  for (uint64_t chunk = 0; chunk < chunks; chunk++) {
+    sk_saved_obstack_t* reg = SKIP_new_Obstack();
+    for (uint64_t j = 0; j < 4096; j++) {
+      char* s = SKIP_Float_toStringShortest(
+          vals[(chunk * 4096 + j) & (uint64_t)(table_n - 1)]);
+      len_sum += SKIP_String_byteSize(s);
+    }
+    SKIP_destroy_Obstack(reg);
+  }
+  uint64_t t1 = bench_now_ns();
+  *sink_out ^= len_sum;
+  return (double)(t1 - t0) / (double)(chunks * 4096);
+}
+
+static void bench_ryu_detail(int quick) {
+  enum { N = 256 };
+  const uint64_t n_ops = quick ? 100000ULL : 1000000ULL;
+  const uint64_t n_long_ops = quick ? 20000ULL : 200000ULL;
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  double common_v[N], int_v[N], sub_v[N], sci_v[N];
+  char* common_s[N];
+  char* int_s[N];
+  char* sub_s[N];
+  char* sci_s[N];
+  char* long_s[N];
+
+  bench_rng_t rng;
+  bench_rng_seed(&rng, 0x2718281828459045ULL);
+
+  for (int i = 0; i < N; i++) {
+    uint64_t r = bench_rng_next(&rng);
+    // Common fixed-notation floats in [-1e6, 1e6].
+    double c = (double)((int64_t)(r % 2000000000ULL) - 1000000000LL) / 1000.0;
+    common_v[i] = c;
+    common_s[i] = SKIP_Float_toStringShortest(c);
+
+    // Small integers in [-10^9, 10^9].
+    double iv = (double)((int64_t)(bench_rng_next(&rng) % 2000000000ULL) -
+                         1000000000LL);
+    int_v[i] = iv;
+    int_s[i] = SKIP_Float_toStringShortest(iv);
+
+    // Subnormals across the full 52-bit subnormal mantissa range.
+    uint64_t sub_bits = ((bench_rng_next(&rng) & 1ULL) << 63) |
+                        ((bench_rng_next(&rng) & ((1ULL << 52) - 1)) | 1ULL);
+    double sv;
+    memcpy(&sv, &sub_bits, sizeof(sv));
+    sub_v[i] = sv;
+    sub_s[i] = SKIP_Float_toStringShortest(sv);
+
+    // Scientific notation floats (large/small exponents outside [-4, 14]).
+    uint64_t sr = bench_rng_next(&rng);
+    int sign = (int)(sr & 1ULL);
+    uint64_t exp_bits =
+        (i & 1) ? (1023ULL + 60ULL + (sr % 950ULL))   // large: 2^60 .. 2^1010
+                : (1023ULL - 60ULL - (sr % 950ULL));  // small: 2^-60 .. 2^-1010
+    uint64_t sci_bits = ((uint64_t)sign << 63) | (exp_bits << 52) |
+                        (bench_rng_next(&rng) & ((1ULL << 52) - 1));
+    double scv;
+    memcpy(&scv, &sci_bits, sizeof(scv));
+    sci_v[i] = scv;
+    sci_s[i] = SKIP_Float_toStringShortest(scv);
+
+    // Long (>17 significant digits, 40..300 bytes) decimal strings.
+    char buf[384];
+    int pos = 0;
+    if (i & 1) buf[pos++] = '-';
+    buf[pos++] = (char)('1' + (i % 9));
+    buf[pos++] = '.';
+    int extra = 25 + (i % 260);
+    for (int d = 0; d < extra; d++) {
+      buf[pos++] = (char)('0' + ((bench_rng_next(&rng)) % 10));
+    }
+    int e = (int)(bench_rng_next(&rng) % 500) - 250;
+    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "e%d", e);
+    long_s[i] = sk_string_create(buf, (uint32_t)pos);
+  }
+
+  double sum_sink = 0.0;
+  uint64_t len_sink = 0;
+
+  double s2d_common = bench_s2d_table(common_s, N, n_ops, &sum_sink);
+  double s2d_int = bench_s2d_table(int_s, N, n_ops, &sum_sink);
+  double s2d_sub = bench_s2d_table(sub_s, N, n_ops, &sum_sink);
+  double s2d_sci = bench_s2d_table(sci_s, N, n_ops, &sum_sink);
+  double s2d_long = bench_s2d_table(long_s, N, n_long_ops, &sum_sink);
+
+  double d2s_common = bench_d2s_table(common_v, N, n_ops, &len_sink);
+  double d2s_int = bench_d2s_table(int_v, N, n_ops, &len_sink);
+  double d2s_sub = bench_d2s_table(sub_v, N, n_ops, &len_sink);
+  double d2s_sci = bench_d2s_table(sci_v, N, n_ops, &len_sink);
+
+  bench_sink_u64 = (uint64_t)sum_sink ^ len_sink;
+  SKIP_destroy_Obstack(saved);
+
+  bench_emit_metric("s2d_common_ns", s2d_common, "ns/op", "lower", 5.0);
+  bench_emit_metric("s2d_int_ns", s2d_int, "ns/op", "lower", 5.0);
+  bench_emit_metric("s2d_subnormal_ns", s2d_sub, "ns/op", "lower", 5.0);
+  bench_emit_metric("s2d_sci_ns", s2d_sci, "ns/op", "lower", 5.0);
+  bench_emit_metric("s2d_long_ns", s2d_long, "ns/op", "lower", 5.0);
+  bench_emit_metric("d2s_common_ns", d2s_common, "ns/op", "lower", 5.0);
+  bench_emit_metric("d2s_int_ns", d2s_int, "ns/op", "lower", 5.0);
+  bench_emit_metric("d2s_subnormal_ns", d2s_sub, "ns/op", "lower", 5.0);
+  bench_emit_metric("d2s_sci_ns", d2s_sci, "ns/op", "lower", 5.0);
+}
+
 // 11. palloc-compact: persistent heap compaction & noscan leaf dedup (#1969,
 // #2035, #2098).
 static void bench_palloc_compact(int quick) {
@@ -573,6 +701,8 @@ int main(int argc, char** argv) {
     bench_hash_graph(quick);
   } else if (strcmp(name, "float-parse-format") == 0) {
     bench_float_parse_format(quick);
+  } else if (strcmp(name, "ryu-detail") == 0) {
+    bench_ryu_detail(quick);
   } else if (strcmp(name, "palloc-compact") == 0) {
     bench_palloc_compact(quick);
   } else {

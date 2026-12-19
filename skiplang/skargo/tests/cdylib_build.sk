@@ -31,7 +31,11 @@ private fun run_skargo(
     args => Array[skargo].concat(args),
     // Clear SKTEST_FILTERS so nested `skargo test` runs its own fixture tests
     // when this suite runs under CircleCI's `bin/run-sktest.sh`.
-    env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+    env => Map[
+      "SKARGO_BIN" => "skargo",
+      "SKTEST_FILTERS" => "",
+      "SKC_COMPILE_WORKERS" => "2",
+    ],
     cwd => Some(cwd),
   }.fromSuccess()
 }
@@ -191,8 +195,10 @@ fun test_cdylib_with_bin_lib_build_compiles_once(): void {
   )
 }
 
-// `skargo check` in dev mode on a `cdylib` + `[[bin]]` package must compile
-// dependencies only once (for `cdylib`), skipping `__merged`'s static subgraph.
+// `skargo check` in dev mode on a `cdylib` + `[[bin]]` package must check
+// `__merged` once (covering `src/`, `tests/`, and the bin dispatcher) and skip
+// the redundant `cdylib` root so `build.sk` runs only once (no duplicate `pic`
+// subgraph).
 @test
 fun test_cdylib_with_bin_check_compiles_once(): void {
   skargo = skargo_bin() match {
@@ -229,9 +235,22 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
   T.expectEq(
     count_lines_containing(
       check.stderr,
-      "Checking: cdylibcheck v0.1.0 [cdylib]",
+      "Checking: cdylibcheck v0.1.0 [__merged]",
     ),
     1,
+    check.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(
+      check.stderr,
+      "Checking: cdylibcheck v0.1.0 [cdylib]",
+    ),
+    0,
+    check.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(check.stderr, "[build-script-std]"),
+    2,
     check.stderr,
   )
 }

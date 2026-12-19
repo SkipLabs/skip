@@ -730,7 +730,12 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
       "-lweakdef",
     ],
   );
-  T.expectTrue(wsErr.contains("delegating to"));
+  // On x86_64 `-fno-pie` emits a direct non-GOT relocation so filin delegates;
+  // on aarch64 clang uses GOT relocations and filin links it directly. Either
+  // way `weak_shared_fn` must resolve to 77 (never silently 0 / -1).
+  if (runCmd(Array["uname", "-m"]) == "x86_64") {
+    T.expectTrue(wsErr.contains("delegating to"))
+  };
   T.expectEq("77", runCmd(Array[weakSoOut]));
 
   // 8. Fallback linker strips `--filin-verbose` when `filin` itself receives
@@ -775,6 +780,65 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
   );
   T.expectTrue(rfEmptyErr.contains("delegating to"));
   T.expectEq("40", runCmd(Array[rspEmptyTmpOut]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testCliThreadsTwoTokenAndAsNeededScript(): void {
+  tmpDir = `/tmp/filin-cli-threads-asneeded-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  filinBin = filinBinaryPath();
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/dep.c`,
+    "int asneed_val(void) { return 77; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/use.c`,
+    "extern int asneed_val(void);\nint call_asneed(void) { return asneed_val(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-shared",
+      "-fPIC",
+      "-Wl,-soname,libasneed_dep.so.1",
+      "-o",
+      `${tmpDir}/libasneed_dep.so.1`,
+      `${tmpDir}/dep.c`,
+    ],
+  );
+  _ = runCmd(
+    Array["clang", "-fPIC", "-c", "-o", `${tmpDir}/use.o`, `${tmpDir}/use.c`],
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/libasneed_wrap.so`,
+    `GROUP ( AS_NEEDED ( ${tmpDir}/libasneed_dep.so.1 ) )\n`,
+  );
+
+  // Direct filin invocation exercises:
+  // 1. `--threads 4` two-token form (must not treat `4` as an input file).
+  // 2. GNU ld script `AS_NEEDED(...)` forwarding into DT_NEEDED.
+  outSo = `${tmpDir}/libuse.so`;
+  _ = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      filinBin,
+      "--no-cache",
+      "--threads",
+      "4",
+      "-shared",
+      "-o",
+      outSo,
+      `${tmpDir}/use.o`,
+      `-L${tmpDir}`,
+      "-lasneed_wrap",
+    ],
+  );
+  dynOut = runCmd(Array["llvm-readelf-20", "-d", outSo]);
+  T.expectTrue(dynOut.contains("libasneed_dep.so.1"));
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
@@ -970,6 +1034,65 @@ fun testReactiveCreateFromDirsAndErrorRecovery(): void {
   T.expectFalse(FileSystem.exists(`${wasmOut}.filin.db`));
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testResolveExternalLinkSpecCrossTargetFlags(): void {
+  statusStr = (st: Filin.FilinGraphStatus) ->
+    st match {
+    | Filin.FilinGraphOk() -> "ok"
+    | Filin.FilinGraphIdle() -> "idle"
+    | Filin.FilinGraphFallback(r) -> `fallback(${r})`
+    | Filin.FilinGraphFailed(m) -> `failed(${m})`
+    };
+  // 1. Linux aarch64 `-EL` must be accepted without falling back.
+  elfSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["-EL", "-o", "/tmp/out_aarch64", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(elfSpec.status), "ok");
+
+  // 2. Wasm32 `-allow-undefined`, `--export-if-defined=...`, `-export=...`, and
+  //    `-mllvm <arg>` EH flags must all be accepted.
+  wasmSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array[
+      "-o",
+      "/tmp/out.wasm",
+      "--no-entry",
+      "-allow-undefined",
+      "--export-if-defined=SKIP_gc_get_frame",
+      "-export=skip_main",
+      "-mllvm",
+      "-wasm-enable-eh",
+      "-mllvm",
+      "-exception-model=wasm",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(wasmSpec.status), "ok");
+  wcfg = wasmSpec.wasmConfig.fromSome();
+  T.expectTrue(wcfg.allowUndefined);
+  T.expectTrue(wcfg.exports.contains("SKIP_gc_get_frame"));
+  T.expectTrue(wcfg.exports.contains("skip_main"));
+
+  // 3. macOS clang 21+ `-mllvm -enable-linkonceodr-outlining` must be accepted.
+  machoSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatMachO(),
+    Array[
+      "-o",
+      "/tmp/out_macho",
+      "-undefined",
+      "dynamic_lookup",
+      "-mllvm",
+      "-enable-linkonceodr-outlining",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(machoSpec.status), "ok")
 }
 
 module end;

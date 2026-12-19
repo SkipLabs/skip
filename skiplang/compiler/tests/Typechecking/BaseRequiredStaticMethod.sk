@@ -1,0 +1,183 @@
+module Typechecking_BaseRequiredStaticMethod;
+
+// 1. FromIterator-like trait with @base_required returning inst
+trait MyFromIter<+T> {
+  @base_required
+  static fun fromIter<I: mutable Iterator<T>>(it: I): inst;
+
+  // Non-deferred static helper calling @base_required abstract static via static::
+  static fun fromSingle(x: T): inst {
+    static::fromIter(Array[x].values())
+  }
+}
+
+fun collectClass<T, C: MyFromIter<T>>(
+  it: mutable Iterator<T>,
+  cls: Class<C>,
+): C {
+  cls::fromIter(it)
+}
+
+fun collectBase<T, C: MyFromIter<T>>(it: mutable Iterator<T>, cls: Base<C>): C {
+  cls::fromIter(it)
+}
+
+fun collectConcrete<T, C: MyFromIter<T>>(
+  it: mutable Iterator<T>,
+  cls: Concrete<C>,
+): C {
+  cls::fromIter(it)
+}
+
+// ADT base class implementing MyFromIter
+base class MyList<+T> uses MyFromIter<T> {
+  children =
+  | MyNil()
+  | MyCons(T, MyList<T>)
+
+  static fun fromIter<I: mutable Iterator<T>>(it: I): MyList<T> {
+    items = it.collect(Array);
+    res: MyList<T> = MyNil();
+    i = items.size() - 1;
+    while (i >= 0) {
+      !res = MyCons(items[i], res);
+      !i = i - 1
+    };
+    res
+  }
+
+  fun sum[T: Int](): Int
+  | MyNil() -> 0
+  | MyCons(h, t) -> h + t.sum()
+}
+
+// Concrete class implementing MyFromIter
+class MySum(total: Int) uses MyFromIter<Int> {
+  static fun fromIter<I: mutable Iterator<Int>>(it: I): MySum {
+    acc = 0;
+    for (x in it) !acc = acc + x;
+    MySum(acc)
+  }
+}
+
+// 2. Dynamic Class<T> dispatch + inheritance & override on base classes
+trait Named {
+  @base_required
+  static fun label(): String;
+}
+
+trait SubNamed extends Named {
+  // Redeclaring abstract without repeating @base_required preserves it
+  static fun label(): String;
+}
+
+base class BaseA uses SubNamed {
+  children =
+  | LeafA()
+  static overridable fun label(): String {
+    "BaseA"
+  }
+}
+
+base class BaseB extends BaseA {
+  children =
+  | LeafB()
+  static fun label(): String {
+    "BaseB"
+  }
+}
+
+base class BaseInherit extends BaseA {
+  children =
+  | LeafInherit()
+}
+
+class ConcreteC() uses Named {
+  static fun label(): String {
+    "ConcreteC"
+  }
+}
+
+fun readLabel<C: Named>(cls: Class<C>): String {
+  cls::label()
+}
+
+fun readSubLabel<C: SubNamed>(cls: Class<C>): String {
+  cls::label()
+}
+
+// 3. Conditional when clause on @base_required method
+class NotShow()
+
+trait CondBaseReq<T> {
+  @base_required
+  static fun describe[T: Show](): String;
+}
+
+// Unsatisfiable [NotShow: Show] does not require implementation
+base class UnsatisfiableBase uses CondBaseReq<NotShow> {
+  children =
+  | UnsatLeaf()
+}
+
+base class SatisfiableBase<T> uses CondBaseReq<T> {
+  children =
+  | SatLeaf()
+  static fun describe[T: Show](): String {
+    "sat"
+  }
+}
+
+fun callCond<T: Show, C: CondBaseReq<T>>(cls: Class<C>, _witness: T): String {
+  cls::describe()
+}
+
+// 4. Plain (non-@base_required) abstract static trait method still allowed on base class
+trait PlainConcreteOnly {
+  static fun onlyConcrete(): String;
+}
+
+base class AbstractPlainBase uses PlainConcreteOnly {
+  children =
+  | ConcretePlainChild()
+}
+
+extension class ConcretePlainChild {
+  static fun onlyConcrete(): String {
+    "concrete-only"
+  }
+}
+
+fun callPlainConcrete<C: PlainConcreteOnly>(cls: Concrete<C>): String {
+  cls::onlyConcrete()
+}
+
+@exptest
+fun main(): void {
+  l1 = collectClass(Array[1, 2, 3].values(), MyList);
+  l2 = collectBase(Array[4, 5].values(), MyList);
+  l3 = MyList::fromSingle(10);
+  s1 = collectClass(Array[1, 2, 3].values(), MySum);
+  s2 = collectConcrete(Array[4, 5].values(), MySum);
+  s3 = MySum::fromSingle(10);
+
+  dyn1: Class<BaseA> = if (true) BaseA else BaseB;
+  dyn2: Class<BaseA> = if (false) BaseA else BaseB;
+  dyn3: Class<BaseA> = if (false) BaseA else LeafB;
+
+  print_string(
+    `${l1.sum()},${l2.sum()},${l3.sum()},${s1.total},${s2.total},${s3.total}`,
+  );
+  print_string(
+    `${readLabel(BaseA)},${readLabel(BaseB)},${readLabel(
+      BaseInherit,
+    )},${readSubLabel(BaseA)},${readLabel(ConcreteC)},${readLabel(
+      dyn1,
+    )},${readLabel(dyn2)},${readLabel(dyn3)}`,
+  );
+  print_string(
+    `${callCond(SatisfiableBase, 0)},${callPlainConcrete(ConcretePlainChild)}`,
+  )
+}
+
+module end;

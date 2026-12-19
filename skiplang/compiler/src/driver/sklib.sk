@@ -426,10 +426,10 @@ mutable class .SklibBuilder(
     };
     lib_file_name = Path.basename(path);
     for ((obj_file_header, contents) in lib_ar.items()) {
-      if (!obj_file_header.identifier.endsWith(".o")) continue;
-      this.files.push(
-        (`${lib_file_name}@${obj_file_header.identifier}`, contents),
-      )
+      ident = obj_file_header.identifier;
+      if (!ident.endsWith(".o") && !ident.endsWith(".obj")) continue;
+      member_name = `lib_${this.files.size()}@${lib_file_name}@${ident}`;
+      this.files.push((member_name, contents))
     };
     lib_file.close()
   }

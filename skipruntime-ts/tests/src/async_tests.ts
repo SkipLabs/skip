@@ -8,11 +8,13 @@ import type {
   Context,
   EagerCollection,
   Entry,
+  ExternalService,
   LazyCollection,
   LazyCompute,
   Mapper,
   Resource,
   ServiceInstance,
+  Store,
   Values,
 } from "@skipruntime/core";
 import { InputDefinition, LoadStatus } from "@skipruntime/core";
@@ -1188,6 +1190,237 @@ export function initAsyncTests(
     }
   });
 
+  it("testAsyncPersistedConvergentMergeResolvesNewAsyncCalls", async () => {
+    asyncCallCounts.clear();
+    let releaseSave!: () => void;
+    let markSaveEntered!: () => void;
+    const saveEntered = new Promise<void>((resolve) => {
+      markSaveEntered = resolve;
+    });
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const saved = new Map<number, number[]>();
+    const gatedStore: Store<number, number> = {
+      load(): Promise<Entry<number, number>[]> {
+        return Promise.resolve(Array.from(saved.entries()));
+      },
+      async save(entries: Entry<number, number>[]): Promise<void> {
+        markSaveEntered();
+        await saveGate;
+        for (const [k, vs] of entries) {
+          if (vs.length === 0) saved.delete(k);
+          else saved.set(k, [...vs]);
+        }
+      },
+    };
+    class MapPersistedConvergent
+      implements Mapper<number, number, number, number>
+    {
+      constructor(private readonly other: EagerCollection<number, number>) {}
+
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        const v1 = values.getUnique();
+        const others = this.other.getArray(key);
+        const v2 = others.length > 0 ? others[0]! : 0;
+        return Array([key, ctx.asyncCall(DoubleAsync, v1 + v2)]);
+      }
+    }
+    let pushExt!: (
+      entries: Entry<number, number>[],
+      isInit: boolean,
+    ) => Promise<void>;
+    const extService: ExternalService = {
+      subscribe(_instance, _resource, _params, callbacks) {
+        pushExt = (entries, isInit) => callbacks.update(entries, isInit);
+        return Promise.resolve();
+      },
+      unsubscribe() {},
+      shutdown() {
+        return Promise.resolve();
+      },
+    };
+    const persistedService = {
+      inputs: {
+        input1: new InputDefinition<number, number>([], gatedStore),
+      },
+      externalServices: { ext: extService },
+      resources: { multi: MultiInputResource },
+      createGraph(
+        inputCollections: { input1: EagerCollection<number, number> },
+        ctx: Context,
+      ) {
+        const extCol = ctx.useExternalResource<number, number>({
+          service: "ext",
+          identifier: "side",
+        });
+        return {
+          input1: inputCollections.input1.map(MapPersistedConvergent, extCol),
+          input2: extCol,
+        };
+      },
+    };
+    const service = await initService(persistedService);
+    let w1: Promise<void> | undefined;
+    try {
+      // W1 applies on its fork (resolving DoubleAsync(10)) and then pauses in
+      // gatedStore.save(...) before merging into main.
+      w1 = service.update("input1", [[1, [10]]]);
+      await saveEntered;
+
+      // While W1 is awaiting store I/O (holding #txCommitMutex), an external
+      // CollectionWriter update advances main concurrently.
+      await pushExt([[1, [5]]], false);
+
+      // Let store.save() finish: merge() must run mergeAsync so the newly needed
+      // DoubleAsync(15) call during DefaultForkSynchronizer merge converges cleanly.
+      releaseSave();
+      await w1;
+
+      expect(await service.getArray("multi", 1)).toEqual([30]);
+      expect(saved.get(1)).toEqual([10]);
+      expect(asyncCallCounts.get("Double:15")).toEqual(1);
+    } finally {
+      releaseSave();
+      await w1?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncCloseCancelsInFlightInstantiateResource", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    class GatedResource implements Resource<Input_NN> {
+      instantiate(collections: Input_NN): EagerCollection<number, number> {
+        return collections.input.map(MapChainedGatedAsync);
+      }
+    }
+    const gatedResourceService = {
+      inputs: {
+        input: new InputDefinition<number, number>([[1, [0]]]),
+      },
+      resources: { gated: GatedResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input };
+      },
+    };
+    const reachedGate = createGate();
+    const service = await initService(gatedResourceService);
+    let closed = false;
+    let req: Promise<Entry<number, number>[]> | undefined;
+    try {
+      req = service.getAll("gated");
+      await waitForGate(
+        reachedGate,
+        req.then(() => undefined),
+      );
+      const settled = req.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      await service.close();
+      closed = true;
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /Service closed while async calls were pending/,
+        );
+      }
+    } finally {
+      releaseGate();
+      await req?.catch(() => {});
+      if (!closed) {
+        await service.close();
+      }
+    }
+  });
+
+  it("testAsyncTransactionAbortCancelsInFlightUpdate", async () => {
+    asyncCallCounts.clear();
+    firstRuns = 0;
+    const reachedGate = createGate();
+    const service = await initService(asyncConcurrentService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = service.startTransaction();
+      txUpdate = tx.update("input", [[1, [0]]]);
+      await waitForGate(reachedGate, txUpdate);
+      const settled = txUpdate.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      // Must not deadlock on tx.#opMutex while tx.update() is awaiting GatedAsync.
+      await tx.abort();
+      const res = await settled;
+      expect(res.ok).toEqual(false);
+      if (!res.ok) {
+        expect(res.err).toBeA(Error);
+        expect((res.err as Error).message).toMatchRegex(
+          /was aborted while async calls were pending/,
+        );
+      }
+      expect(tx.state).toEqual("aborted");
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testAsyncTransactionSnapshotsEntriesBeforeReplay", async () => {
+    asyncCallCounts.clear();
+    const reachedGate = createGate();
+    class MapValPlusGated implements Mapper<number, number, number, number> {
+      mapEntry(
+        key: number,
+        values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        return Array([
+          key,
+          values.getUnique() + ctx.asyncCall(GatedAsync, key),
+        ]);
+      }
+    }
+    const snapService = {
+      inputs: { input: new InputDefinition<number, number>() },
+      resources: { asyncCall: AsyncCallResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input.map(MapValPlusGated) };
+      },
+    };
+    const service = await initService(snapService);
+    let txUpdate: Promise<void> | undefined;
+    try {
+      const tx = service.startTransaction();
+      const entries: Entry<number, number>[] = [[1, [10]]];
+      txUpdate = tx.update("input", entries);
+      await waitForGate(reachedGate, txUpdate);
+      // Mutate caller's entries array while tx.update() is parked on GatedAsync.
+      entries[0]![1][0] = 9999;
+      releaseGate();
+      await txUpdate;
+      // Read-your-own-writes and committed value must both reflect the snapshot (10 + (1 + 1) = 12).
+      expect(await tx.getArray("asyncCall", 1)).toEqual([12]);
+      const reachedCommitGate = createGate();
+      const commitPromise = tx.commit();
+      await waitForGate(reachedCommitGate, commitPromise);
+      releaseGate();
+      await commitPromise;
+      expect(await service.getArray("asyncCall", 1)).toEqual([12]);
+    } finally {
+      releaseGate();
+      await txUpdate?.catch(() => {});
+      await service.close();
+    }
+  });
+
   it("testAsyncLazyComputeDoesNotInheritWriteContext", async () => {
     asyncCallCounts.clear();
     const service = await initService(asyncLazyComputeService);
@@ -1199,6 +1432,131 @@ export function initAsyncTests(
         expect(e).toBeA(Error);
         expect((e as Error).message).toMatchRegex(/outside of a write/);
       }
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testAsyncReentrantMutatingCallsRejectedWithoutDeadlock", async () => {
+    let activeService: ServiceInstance | null = null;
+    let mode: "sync-update" | "async-update" | "reload" | "close" =
+      "sync-update";
+    const saved = new Map<number, number[]>();
+    const memStore: Store<number, number> = {
+      load: () => Promise.resolve(Array.from(saved.entries())),
+      save: (entries) => {
+        for (const [k, vs] of entries) {
+          if (vs.length === 0) saved.delete(k);
+          else saved.set(k, [...vs]);
+        }
+        return Promise.resolve();
+      },
+    };
+    class ReentrantAsync implements AsyncFunction<number, number> {
+      async compute(key: number): Promise<number> {
+        const svc = activeService!;
+        if (mode === "sync-update") {
+          await svc.update("input", [[99, [1]]]);
+        } else if (mode === "async-update") {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.update("input", [[99, [1]]]);
+        } else if (mode === "reload") {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.reload(reentrantService, new ReloadAllChanges());
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          await svc.close();
+        }
+        return key;
+      }
+    }
+    class MapReentrant implements Mapper<number, number, number, number> {
+      mapEntry(
+        key: number,
+        _values: Values<number>,
+        ctx: Context,
+      ): Iterable<[number, number]> {
+        return [[key, ctx.asyncCall(ReentrantAsync, key)]];
+      }
+    }
+    const reentrantService = {
+      inputs: { input: new InputDefinition<number, number>([], memStore) },
+      resources: { asyncCall: AsyncCallResource },
+      createGraph(inputCollections: Input_NN) {
+        return { input: inputCollections.input.map(MapReentrant) };
+      },
+    };
+    const service = await initService(reentrantService);
+    activeService = service;
+    try {
+      for (const nextMode of [
+        "sync-update",
+        "async-update",
+        "reload",
+        "close",
+      ] as const) {
+        mode = nextMode;
+        try {
+          await service.update("input", [[1, [10]]]);
+          throw new Error(`expected re-entrant ${nextMode} to reject`);
+        } catch (e: unknown) {
+          expect(e).toBeA(Error);
+          expect((e as Error).message).toMatchRegex(/re-entrantly/);
+        }
+      }
+    } finally {
+      activeService = null;
+      await service.close();
+    }
+  });
+
+  // Embedded NUL bytes in AsyncFunction keys and parameters must not be
+  // truncated across the native N-API Skip -> JS AsyncCache lookup boundary.
+  it("Async call preserves embedded NUL bytes in keys and parameters", async () => {
+    class TagAsync implements AsyncFunction<string, string> {
+      constructor(private readonly tag: string) {}
+
+      async compute(key: string): Promise<string> {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        return `${this.tag}:${key.length}:${key}`;
+      }
+    }
+    class MapNulAsync implements Mapper<string, string, string, string> {
+      mapEntry(
+        key: string,
+        _values: Values<string>,
+        ctx: Context,
+      ): Iterable<[string, string]> {
+        const a = ctx.asyncCall(TagAsync, key, "p\u0000one");
+        const b = ctx.asyncCall(TagAsync, key, "p\u0000two");
+        return [[key, `${a}|${b}`]];
+      }
+    }
+    type Input_SS = { input: EagerCollection<string, string> };
+    class StrResource implements Resource<Input_SS> {
+      instantiate(collections: Input_SS): EagerCollection<string, string> {
+        return collections.input;
+      }
+    }
+    const nulService = {
+      inputs: { input: new InputDefinition<string, string>() },
+      resources: { res: StrResource },
+      createGraph(inputCollections: Input_SS) {
+        return { input: inputCollections.input.map(MapNulAsync) };
+      },
+    };
+    const service = await initService(nulService);
+    try {
+      await service.update("input", [
+        ["k\u0000alpha", ["1"]],
+        ["k\u0000beta", ["2"]],
+      ]);
+      const r1 = await service.getArray("res", "k\u0000alpha");
+      const r2 = await service.getArray("res", "k\u0000beta");
+      expect(r1).toEqual([
+        "p\u0000one:7:k\u0000alpha|p\u0000two:7:k\u0000alpha",
+      ]);
+      expect(r2).toEqual(["p\u0000one:6:k\u0000beta|p\u0000two:6:k\u0000beta"]);
     } finally {
       await service.close();
     }

@@ -9,7 +9,9 @@ interface Exports {
 const wasmPath = process.argv[2];
 assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
 
-const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { instance } = await WebAssembly.instantiate(
+  new Uint8Array(readFileSync(wasmPath)),
+);
 const { memory, SKIP_Float_toStringShortest } =
   instance.exports as unknown as Exports;
 
@@ -23,7 +25,12 @@ function format(value: number): string {
 // Number.prototype.toString, laid out in Skip's conventions (fixed notation for
 // 1e-4 <= value < 1e15, ".0" for integers, exponents e+N, e-0N and e-NN).
 function expected(value: number): string {
+  if (Number.isNaN(value)) return "nan";
+  if (Object.is(value, -0)) return "-0.0";
   if (value === 0) return "0.0";
+  if (value === Infinity) return "inf";
+  if (value === -Infinity) return "-inf";
+  if (value < 0) return `-${expected(-value)}`;
   const parts = value.toExponential().split("e");
   const mantissa = parts[0]!;
   const exp = parts[1]!;
@@ -41,18 +48,30 @@ function expected(value: number): string {
 function check(value: number): void {
   const got = format(value);
   assert.equal(got, expected(value), `formatting ${value}`);
-  assert.ok(Object.is(Number(got), value), `${got} does not round-trip`);
+  if (Number.isFinite(value)) {
+    assert.ok(Object.is(Number(got), value), `${got} does not round-trip`);
+  }
 }
 
 for (const value of [
   0,
+  -0,
+  NaN,
+  -NaN,
+  Infinity,
+  -Infinity,
   1,
+  -1,
   0.1,
+  -0.1,
   0.3,
+  -0.5,
   0.1 + 0.2,
   1 / 3,
   100,
+  -100,
   123.456,
+  -123.456,
   999999999999999,
   1e15,
   9999999999999998,
@@ -60,16 +79,20 @@ for (const value of [
   2 ** 53,
   2 ** 53 - 1,
   0.0001,
+  -0.0001,
   0.00009999,
   0.00001,
   1e-7,
+  -1.5e20,
   1e21,
   1e100,
   1e-100,
   5e-324,
+  -5e-324,
   2.225073858507201e-308,
   2.2250738585072014e-308,
   Number.MAX_VALUE,
+  -Number.MAX_VALUE,
 ]) {
   check(value);
 }
@@ -83,14 +106,15 @@ function next(): bigint {
   return state;
 }
 
-// Random positive doubles across the whole range, and random decimals near
+// Random signed doubles across the whole range, and random decimals near
 // the fixed/scientific boundaries.
 const bits = new DataView(new ArrayBuffer(8));
 for (let i = 0; i < 100000; i++) {
-  bits.setBigUint64(0, next() & 0x7fffffffffffffffn);
+  bits.setBigUint64(0, next());
   const value = bits.getFloat64(0);
-  if (Number.isFinite(value)) check(value);
-  check(Number(next() % 100000000n) / 10 ** Number(next() % 24n));
+  check(value);
+  const d = Number(next() % 100000000n) / 10 ** Number(next() % 24n);
+  check(i & 1 ? -d : d);
 }
 
 console.log("Wasm Float.toString matches JS digits in Skip's layout.");

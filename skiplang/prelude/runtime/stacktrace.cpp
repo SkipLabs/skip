@@ -186,7 +186,8 @@ void symbolizeSinglePc(struct backtrace_state* state, uintptr_t pc,
     backtrace_pcinfo(state, query_pc, pcInfoCallback, lbtErrorCallback,
                      &pc_ctx);
     // libbacktrace reports frames from innermost inlined callee to outermost
-    // physical caller, so all but the last frame emitted for this PC are inlined.
+    // physical caller, so all but the last frame emitted for this PC are
+    // inlined.
     if (out.size() > before + 1) {
       for (size_t i = before; i + 1 < out.size(); i++) {
         out[i].inlined = true;
@@ -364,9 +365,8 @@ BacktraceMode getBacktraceMode() {
   }
   BacktraceMode mode = parseBacktraceModeFromEnv();
   uint64_t desired = (st & ~uint64_t{0xffu}) | static_cast<uint64_t>(mode);
-  if (g_bt_mode_state.compare_exchange_strong(st, desired,
-                                              std::memory_order_release,
-                                              std::memory_order_acquire)) {
+  if (g_bt_mode_state.compare_exchange_strong(
+          st, desired, std::memory_order_release, std::memory_order_acquire)) {
     return mode;
   }
   val = st & 0xffu;

@@ -75,10 +75,11 @@ class BootstrapModuleTests(unittest.TestCase):
 
     def test_stage_skargo_builds_are_isolated_under_j(self):
         # #1581: concurrent skargo processes sharing a target dir race on the
-        # per-unit state.db files. stage1/bin/skc+skfmt build in stage1/target,
+        # per-unit state.db files. stage1/bin/skc builds in stage1/target,
         # and stage1/lib/libstd.sklib runs after stage1/bin/skc against the
         # same stage1/target (hitting Fresh on std [lib], #1985).
-        # stage1/bin/skargo builds in its own stage1/target-skargo so it can
+        # stage1/bin/skfmt and stage1/bin/skargo build in their own isolated
+        # target dirs (stage1/target-skfmt, stage1/target-skargo) so they
         # overlap with stage1/bin/skc under -j without sharing a target dir.
         # Every stage skargo invocation passes --jobs.
         database = self.make("-pRrq", "-n", "STAGE=1").stdout
@@ -108,9 +109,13 @@ class BootstrapModuleTests(unittest.TestCase):
             return marked.group(1)
 
         self.assertEqual(prereqs("stage1/bin/skargo"), ["stage0"])
+        self.assertEqual(prereqs("stage1/bin/skfmt"), ["stage0"])
         self.assertIn("stage1/bin/skc", prereqs("stage1/lib/libstd.sklib"))
         self.assertIn(
             "--target-dir stage1/target-skargo ", recipe("stage1/bin/skargo")
+        )
+        self.assertIn(
+            "--target-dir stage1/target-skfmt", recipe("stage1/bin/skfmt")
         )
         self.assertIn(
             "--target-dir stage1/target ", recipe("stage1/lib/libstd.sklib")
@@ -118,6 +123,7 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertNotIn("target-lib", recipe("stage1/lib/libstd.sklib"))
         for target in (
             "stage1/bin/skc",
+            "stage1/bin/skfmt",
             "stage1/bin/skargo",
             "stage1/lib/libstd.sklib",
         ):
@@ -139,6 +145,21 @@ class BootstrapModuleTests(unittest.TestCase):
             self.bootstrap / "skargo_vtables64.ll.gz", "rt"
         ) as promoted:
             self.assertEqual(promoted.read(), "; skargo tables\n")
+
+    def test_promote_reads_skfmt_from_target_skfmt(self):
+        (self.deps / "skfmt-123.ll").unlink()
+        skfmt_deps = self.root / "stage1/target-skfmt/host/release/deps"
+        skfmt_deps.mkdir(parents=True)
+        (skfmt_deps / "skfmt-456.ll").write_text("; skfmt from target-skfmt\n")
+        (skfmt_deps / "skfmt-456.vtables.ll").write_text("; skfmt tables\n")
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with gzip.open(self.bootstrap / "skfmt_out64.ll.gz", "rt") as promoted:
+            self.assertEqual(promoted.read(), "; skfmt from target-skfmt\n")
+        with gzip.open(
+            self.bootstrap / "skfmt_vtables64.ll.gz", "rt"
+        ) as promoted:
+            self.assertEqual(promoted.read(), "; skfmt tables\n")
 
     @unittest.skipUnless(shutil.which("llvm-link"), "llvm-link is required")
     def test_promote_objs_with_vtables_preserves_split_bootstrap(self):
@@ -265,18 +286,20 @@ class BootstrapModuleTests(unittest.TestCase):
             self.assertEqual(prereqs(database, f"stage{n}/bin/skc"), [prev])
             self.assertIn("--bin skc ", recipe(database, f"stage{n}/bin/skc"))
             self.assertNotIn("--bins", recipe(database, f"stage{n}/bin/skc"))
-            # skfmt is serialized after libstd.sklib (which waits on skc) so
-            # nothing shares stageN/target concurrently under -j (#1581).
+            # libstd.sklib waits on skc so nothing shares stageN/target
+            # concurrently under -j (#1581); skfmt uses stageN/target-skfmt so
+            # it runs concurrently with skc.
             self.assertIn(
                 f"stage{n}/bin/skc",
                 prereqs(database, f"stage{n}/lib/libstd.sklib"),
             )
-            self.assertIn(
-                f"stage{n}/lib/libstd.sklib",
-                prereqs(database, f"stage{n}/bin/skfmt"),
-            )
+            self.assertEqual(prereqs(database, f"stage{n}/bin/skfmt"), [prev])
             self.assertIn(
                 "--bin skfmt ", recipe(database, f"stage{n}/bin/skfmt")
+            )
+            self.assertIn(
+                f"--target-dir stage{n}/target-skfmt",
+                recipe(database, f"stage{n}/bin/skfmt"),
             )
 
         no_deps = self.make("-pRrq", "-n", "STAGE_DEPS=0").stdout
@@ -289,6 +312,65 @@ class BootstrapModuleTests(unittest.TestCase):
             prereqs(no_deps, "stage2/lib/libstd.sklib"), ["stage2/bin/skc"]
         )
         self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
+
+    def test_skargo_no_link_and_no_thinlto_probes(self):
+        stage0_bin = self.root / "stage0/bin"
+        stage0_bin.mkdir(parents=True)
+        log = self.root / "skargo.log"
+
+        def write_stubs(*, supports_no_link, supports_no_thinlto):
+            skc_help = "--thinlto" if supports_no_thinlto else "--release"
+            skargo_help = (
+                "--link  Link final binaries (use --no-link)"
+                if supports_no_link
+                else "--one-shot"
+            )
+            skc_stub = stage0_bin / "skc"
+            skc_stub.write_text(f"#!/bin/sh\necho '{skc_help}'\n")
+            skc_stub.chmod(0o755)
+            skargo_stub = stage0_bin / "skargo"
+            skargo_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "$2" = "--help" ]; then\n'
+                f"  echo '{skargo_help}'\n"
+                "  exit 0\n"
+                "fi\n"
+                f'printf "%s\\n" "$*" > "{log}"\n'
+            )
+            skargo_stub.chmod(0o755)
+
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertIn("--no-link", args)
+        self.assertIn("--no-thinlto", args)
+
+        # Older stage0 without either flag omits both cleanly.
+        write_stubs(supports_no_link=False, supports_no_thinlto=False)
+        res = self.make(
+            "STAGE_DEPS=0",
+            "SKARGO_NO_LINK=1",
+            "SKC_NO_THINLTO=1",
+            "stage1/bin/skc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
+
+        # Default (flags = 0) never passes either even when stubs support them.
+        write_stubs(supports_no_link=True, supports_no_thinlto=True)
+        res = self.make("STAGE_DEPS=0", "stage1/bin/skc")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = log.read_text().split()
+        self.assertNotIn("--no-link", args)
+        self.assertNotIn("--no-thinlto", args)
 
     def test_selective_promote_bins(self):
         result = self.make(
@@ -483,15 +565,16 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertNotEqual(run_check().returncode, 0)
         (build / "skc_cgu_9.ll").unlink()
 
-        # Simulate verify-fixpoint CI job where stage0-toolchain.tar only
-        # packages build/skc_out64.ll while bootstrap/skc_cgu_*.ll.gz comes
-        # from the bootstrap-ir-skc artifact.
+        # Simulate verify-fixpoint CI job where stage0-toolchain.tar.gz omits
+        # unpacked build/skc_*.ll files and bootstrap/skc_*.ll.gz comes solely
+        # from the bootstrap-ir artifact.
         (build / "skc_cgu_1.ll").unlink()
+        (build / "skc_out64.ll").unlink()
         res_gz = run_check()
         self.assertEqual(res_gz.returncode, 0, res_gz.stderr)
 
         # Mutating one reactive module must fail the promoted check even when
-        # shard 1 is read from bootstrap/skc_cgu_1.ll.gz.
+        # all shards are read from bootstrap/skc_*.ll.gz.
         (objs / "mod_c.ll").write_text(
             "define i64 @skc_c() {\n  ret i64 42\n}\n"
         )
@@ -506,7 +589,9 @@ class BootstrapModuleTests(unittest.TestCase):
             "STAGE=1",
         )
         self.assertNotEqual(bad.returncode, 0)
-        self.assertEqual(bad.stderr.count("BOOTSTRAP_CGUS must be a positive"), 1)
+        self.assertEqual(
+            bad.stderr.count("BOOTSTRAP_CGUS must be a positive"), 1
+        )
 
     def test_monolithic_promotion_removes_stale_cgu_shards(self):
         (self.bootstrap / "skc_cgu_1.ll.gz").write_bytes(

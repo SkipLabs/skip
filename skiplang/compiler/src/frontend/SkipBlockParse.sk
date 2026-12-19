@@ -370,6 +370,48 @@ private fun endsWithContinuation(text: String): Bool {
   }
 }
 
+// Returns true if the next non-whitespace, non-comment token starting at `start`
+// continues a preceding class/trait header (e.g. a named-parameter class
+// `class Foo { x: Int }\n  extends Bar\n  uses Equality\n{\n  ...\n}`).
+private fun nextTokenContinuesDecl(bytes: readonly Bytes, start: Int): Bool {
+  n = bytes.size();
+  p = start;
+  while (p < n) {
+    c = byteAt(bytes, p);
+    if (isSpace(c)) {
+      !p = p + 1;
+      continue
+    };
+    if (c == 47 && p + 1 < n && byteAt(bytes, p + 1) == 47) {
+      !p = p + 2;
+      while (p < n && byteAt(bytes, p) != 10) !p = p + 1;
+      continue
+    };
+    if (c == 47 && p + 1 < n && byteAt(bytes, p + 1) == 42) {
+      !p = p + 2;
+      while (
+        p + 1 < n &&
+        !(byteAt(bytes, p) == 42 && byteAt(bytes, p + 1) == 47)
+      ) {
+        !p = p + 1
+      };
+      if (p + 1 < n) !p = p + 2 else return false;
+      continue
+    };
+    if (c == 123) return true;
+    if (isIdentStart(c)) {
+      end = p + 1;
+      while (end < n && isIdentCont(byteAt(bytes, end))) !end = end + 1;
+      return sliceStr(bytes, p, end) match {
+      | "extends" | "uses" | "where" -> true
+      | _ -> false
+      }
+    };
+    return false
+  };
+  false
+}
+
 // Split a `.sk` file into top-level declaration blocks at line boundaries.
 // Returns `None()` to fall back to whole-file parsing on small files,
 // unbalanced delimiters, or unsupported top-level constructs.
@@ -461,7 +503,11 @@ fun splitTopLevelBlocks(
         parenDepth == 0 &&
         bracketDepth == 0
       ) {
-        flushBlock(i + 1, BkDecl(), activeModule)
+        if (nextTokenContinuesDecl(bytes, i + 1)) {
+          !pendingCutAfterDecl = false
+        } else {
+          flushBlock(i + 1, BkDecl(), activeModule)
+        }
       };
       !i = i + 1;
       continue
@@ -480,6 +526,7 @@ fun splitTopLevelBlocks(
 
     // Block comment `/* ... */`
     if (c == 47 && i + 1 < n && byteAt(bytes, i + 1) == 42) {
+      commentStartLine = line;
       !i = i + 2;
       closed = false;
       while (i + 1 < n) {
@@ -495,6 +542,9 @@ fun splitTopLevelBlocks(
         !i = i + 1
       };
       if (!closed) return None();
+      if (line != commentStartLine) {
+        !atLineStart = false
+      };
       continue
     };
 
@@ -678,6 +728,7 @@ fun splitTopLevelBlocks(
 
     !curBlockHasCode = true;
     !atLineStart = false;
+    !pendingCutAfterDecl = false;
 
     // Track delimiters
     if (c == 123) {
