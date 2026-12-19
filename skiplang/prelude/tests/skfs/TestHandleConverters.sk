@@ -1,0 +1,165 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+// Characterization tests for mistralai/skip#243 Phase 0.
+//
+// These pin the CURRENT converter semantics of the erased-Dir / typed-Handle
+// bridge, so that the generic-dirs refactor (TEagerDir<K,V>/TLazyDir<K,V>)
+// can see exactly which behaviors change. All tests in this file must pass
+// on unmodified code; if a later phase intentionally changes one of these
+// semantics, update the test in the same commit that changes the behavior.
+//
+// Pinned semantics:
+//  1. Converters are arbitrary `File ~> V` / `Key ~> K` lambdas, applied
+//     per value at read time (Handle.getArray maps `this.type` over raw
+//     files) — not just downcasts: they may transform values.
+//  2. A dir created with a subclass converter can be read through a
+//     base-typed handle: the per-value downcast tolerates subtyping
+//     (the pattern SQL table dirs rely on, see issue #243 Conflict B).
+//  3. Handle equality compares converter lambdas by reference identity
+//     (native_eq), not by behavior.
+//  4. A handle is just a (keyType, type, dirName) triple: a freshly
+//     constructed handle with the same triple reads the same directory.
+
+base class ConvBaseFile extends SKStore.File
+class ConvChildFile(value: Int) extends ConvBaseFile
+class ConvSiblingFile(value: Int) extends ConvBaseFile
+class ConvIBox(value: Int) extends SKStore.File
+
+fun convKeyA(key: SKStore.Key): SKStore.IID {
+  key match {
+  | x @ SKStore.IID _ -> x
+  | _ -> invariant_violation("Was expecting an IID")
+  }
+}
+
+fun convChildFile(file: SKStore.File): ConvChildFile {
+  file match {
+  | x @ ConvChildFile _ -> x
+  | _ -> invariant_violation("Was expecting a ConvChildFile")
+  }
+}
+
+fun convBaseFile(file: SKStore.File): ConvBaseFile {
+  file match {
+  | x @ ConvBaseFile _ -> x
+  | _ -> invariant_violation("Was expecting a ConvBaseFile")
+  }
+}
+
+fun convIntA(file: SKStore.File): SKStore.IntFile {
+  file match {
+  | x @ SKStore.IntFile _ -> x
+  | _ -> invariant_violation("Was expecting an IntFile")
+  }
+}
+
+fun convIntB(file: SKStore.File): SKStore.IntFile {
+  file match {
+  | x @ SKStore.IntFile _ -> x
+  | _ -> invariant_violation("Was expecting an IntFile")
+  }
+}
+
+// A TRANSFORMING converter: StringFile -> ConvIBox, not a downcast.
+fun convTransform(file: SKStore.File): ConvIBox {
+  file match {
+  | SKStore.StringFile(v) -> ConvIBox(v.toInt())
+  | _ -> invariant_violation("Was expecting a StringFile")
+  }
+}
+
+@test
+fun testConverterSubtypingReadTolerated(): void {
+  dirName = SKStore.DirName::create("/conv/subtype/");
+  _ = SKStore.run(context ~> {
+    _input = context.mkdir(
+      SKStore.IID::keyType,
+      convChildFile,
+      dirName,
+      Array[(SKStore.IID(0), ConvChildFile(42))],
+    );
+    // Re-attach through a BASE-typed handle over a dir created with the
+    // subclass converter: today's lazy per-value downcast tolerates this.
+    baseHandle = SKStore.EHandle(SKStore.IID::keyType, convBaseFile, dirName);
+    values = baseHandle.getArray(context, SKStore.IID(0));
+    T.expectEq(values.size(), 1, "subtype read: one value");
+    values[0] match {
+    | ConvChildFile(v) -> T.expectEq(v, 42, "subtype read: value preserved")
+    | ConvSiblingFile _ -> T.fail("subtype read: expected a ConvChildFile")
+    }
+  });
+}
+
+@test
+fun testConverterTransformingLambda(): void {
+  dirName = SKStore.DirName::create("/conv/transform/");
+  _ = SKStore.run(context ~> {
+    _input = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.StringFile::type,
+      dirName,
+      Array[(SKStore.IID(0), SKStore.StringFile("42"))],
+    );
+    // Converters may transform values, not just downcast them.
+    transforming = SKStore.EHandle(
+      SKStore.IID::keyType,
+      convTransform,
+      dirName,
+    );
+    values = transforming.getArray(context, SKStore.IID(0));
+    T.expectEq(values.size(), 1, "transform: one value");
+    // values is statically Array<ConvIBox>: the transforming converter was
+    // applied per value at read time.
+    T.expectEq(values[0].value, 42, "transform: StringFile -> ConvIBox")
+  });
+}
+
+@test
+fun testHandleEqualityConverterIdentity(): void {
+  dirName = SKStore.DirName::create("/conv/equality/");
+  _ = SKStore.run(context ~> {
+    _input = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      dirName,
+      Array[(SKStore.IID(0), SKStore.IntFile(1))],
+    );
+    h1 = SKStore.EHandle(convKeyA, convIntA, dirName);
+    h2 = SKStore.EHandle(convKeyA, convIntA, dirName);
+    h3 = SKStore.EHandle(convKeyA, convIntB, dirName);
+    // Same converter references -> equal handles.
+    T.expectTrue(h1 == h2, "equality: same converter references");
+    // Distinct lambda instances with identical behavior -> NOT equal:
+    // converters are compared by reference identity (native_eq).
+    T.expectFalse(h1 == h3, "equality: distinct converter instances");
+  });
+}
+
+@test
+fun testHandleReattachmentByName(): void {
+  dirName = SKStore.DirName::create("/conv/reattach/");
+  _ = SKStore.run(context ~> {
+    _input = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      dirName,
+      Array[(SKStore.IID(0), SKStore.IntFile(7))],
+    );
+    // A handle is just (keyType, type, dirName): a freshly constructed
+    // handle with the same triple reads the same directory.
+    reattached = SKStore.EHandle(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      dirName,
+    );
+    T.expectEq(
+      reattached.getArray(context, SKStore.IID(0)).map(f -> f.value),
+      Array[7],
+      "reattach: same data through a fresh handle",
+    );
+  });
+}
+
+module end;
