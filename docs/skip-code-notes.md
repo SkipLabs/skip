@@ -42,6 +42,18 @@ before/after snippet when it helps.
 
 <!-- Newest entries first. Add yours at the top of this section. -->
 
+### Extract immutable locals before `~>` closures instead of capturing mutable receivers
+
+Pure `~>` closures are deeply `frozen` and cannot capture mutable variables (see [language.md](../skiplang/docs/language.md) — "Pure `~>` closures cannot capture mutable locals"), so reading a field through a captured `mutable` receiver fails to compile. Bind the handle or value you need to an immutable local *outside* the closure and capture that — the same pattern `ReactiveGraphCliSession.run` already uses for `envH`/`flagsH`/`fsH`. This bites in practice when a parameter's type forces a pure closure (e.g. `extraInputs: readonly Map<String, mutable SKStore.TxContext ~> void>`), where switching to `->` is not an option.
+
+    // worse: captures the mutable session; reading session.time inside the
+    // pure closure is rejected ("Mutable because of this position")
+    extraInputs => Map[Cli.kCliInputsStage => tx ~> session.time.syncAt(tx, t)],
+
+    // better: immutable local captured by the closure
+    timeH = session.time;
+    extraInputs => Map[Cli.kCliInputsStage => tx ~> timeH.syncAt(tx, t)],
+
 ### Prefer nested or-patterns in `is`/`as` and heavy repetition, not stacked `match` arms
 
 Use nested or-patterns (`(...)`) to replace repeated `x is A _ || x is B _` chains and non-exhaustive wildcard boolean matches (`x match { | A _ | B _ -> true | _ -> false }`), and inside `match` arms only when factoring removes heavy repetition (e.g. duplicated match bodies or long repeated sibling fields/tuple elements) and stays compact. Keep stacked top-level `|` arms in `match` when the shared wrapper is trivial (`Some(' ')` / `Some('\t')`, `(_, P1)` / `(_, P2)`) **or** when nesting would force `skfmt` to break a long alternative list across multiple indented lines (e.g. `Some(c @ ('\t' | ...))` or `TWord(_, _, Some(TIs() | ...))`), which adds wrapper noise, deepens indentation, and loses per-arm comments. Keep exhaustive `match` expressions (no `_` wildcard) as `match` so adding a new variant stays a compile error.
