@@ -248,6 +248,9 @@ fun parseTime(
 fun parseTimeZone(str: String): ?TimeZone {
   iter = str.getIter();
   iter.next() match {
+  | Some('Z')
+  | Some('z') ->
+    if (iter.next().isNone()) Some(TimeZone::create()) else None()
   | Some(sign @ '+')
   | Some(sign @ '-') ->
     parseTimezone(iter, sign)
