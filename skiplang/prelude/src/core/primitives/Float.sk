@@ -60,6 +60,7 @@ native value class Float uses Number {
    * Flips the IEEE 754 sign bit: correctly maps 0.0 to -0.0 and vice versa,
    * and flips the sign of NaN values (matching C/Rust behavior).
    */
+  @pure
   @cpp_extern("SKIP_Float_negate")
   @no_alloc
   native fun negate(): Float;
@@ -150,6 +151,7 @@ native value class Float uses Number {
  * the shortest decimal string that round-trips (via Ryu's d2s), in Skip's
  * number-format conventions.
  */
+@pure
 @cpp_extern("SKIP_Float_toStringShortest")
 @alloc("bounded")
 native fun toStringShortest(value: Float): String;
@@ -160,6 +162,7 @@ native fun toStringShortest(value: Float): String;
  * Handles special cases (NaN, infinity, negative zero) and formats the
  * result with scientific notation for very large or very small values.
  */
+@pure
 @cpp_extern("SKIP_Float_fromBits")
 @no_alloc
 native fun floatFromBitsRaw(bits: Int): Float;

@@ -48,6 +48,7 @@ native value class RawStorage<+T> {
 }
 
 mutable value class Ptr<T>(inner: Runtime.NonGCPointer) uses Show {
+  @pure
   @cpp_extern
   @no_alloc
   native readonly fun toInt(): Int;
@@ -119,6 +120,7 @@ fun array_blit<T>(
   }
 }
 
+@debug
 @cpp_extern
 @no_alloc
 native fun array_ptr<T>(
@@ -126,18 +128,22 @@ native fun array_ptr<T>(
   byte_offset: Int,
 ): Runtime.NonGCPointer;
 
+@pure
 @cpp_extern
 @no_alloc
 native fun array_byte_size<T>(v: readonly Array<T>): Int;
 
+@pure
 @cpp_extern
 @no_alloc
 native fun array_get_byte<T>(v: readonly Array<T>, i: Int): UInt8;
 
+@debug
 @cpp_extern
 @no_alloc
 native fun array_set_byte<T>(v: mutable Array<T>, i: Int, b: UInt8): void;
 
+@debug
 @cpp_extern
 @no_alloc
 native fun string_ptr(v: String, i: Int): Runtime.NonGCPointer;

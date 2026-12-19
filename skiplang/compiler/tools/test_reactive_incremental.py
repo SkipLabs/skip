@@ -545,7 +545,7 @@ class ReactiveIncrementalTests(unittest.TestCase):
         self.write(
             "main.sk",
             (
-                '@cpp_extern("nonexistent_link_symbol_review_2008")\n'
+                '@debug\n@cpp_extern("nonexistent_link_symbol_review_2008")\n'
                 "@no_alloc\n"
                 "native fun missing_link_sym(): void;\n"
                 "untracked fun main(): void {\n"

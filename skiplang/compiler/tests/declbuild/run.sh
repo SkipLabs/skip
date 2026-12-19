@@ -66,14 +66,17 @@ EOF
 printf 'HELLO' > "$TMP/app/res/msg.bin"
 
 cat > "$TMP/app/src/Main.sk" << 'EOF'
+@debug
 @cpp_extern("app_calc")
 @no_alloc
 native fun appCalc(): Int;
 
+@debug
 @cpp_extern("app_res_len")
 @no_alloc
 native fun appResLen(): Int;
 
+@debug
 @cpp_extern("app_res_byte")
 @no_alloc
 native fun appResByte(idx: Int): Int;
@@ -208,6 +211,7 @@ EOF
 chmod +x "$TMP/ext/build_so.sh"
 
 cat > "$TMP/papp/src/Main.sk" << 'EOF'
+@debug
 @cpp_extern("ext_so_value")
 @no_alloc
 native fun extSoValue(): Int;
@@ -257,6 +261,7 @@ fun skipHelperMul(x: Int): Int {
 EOF
 
 cat > "$TMP/lapp/src/Main.sk" << 'EOF'
+@debug
 @cpp_extern("llvm_compute")
 @no_alloc
 native fun llvmCompute(x: Int): Int;
@@ -345,15 +350,18 @@ base class Shape {
 
 class Box<T: BaseTag>(item: T)
 
+@debug
 @cpp_extern("host_notify")
 @ffi_mode("callback_async")
 @no_alloc
 native fun hostNotify(msg: String): Void;
 
+@debug
 @cpp_extern("shared_ext")
 @no_alloc
 native fun sharedExt1(): Int;
 
+@debug
 @cpp_extern("shared_ext")
 @no_alloc
 native fun sharedExt2(): Int;
@@ -663,7 +671,7 @@ run_abi_neg empty_mode '@export("f") @ffi_mode("") fun f(): Int { 0 }' 'Argument
 run_abi_neg bad_mode '@export("f") @ffi_mode("bogus") fun f(): Int { 0 }' 'Argument 1 of @ffi_mode must be'
 run_abi_neg orphan_mode '@ffi_mode("sync") fun f(): Int { 0 }' 'requires an FFI annotation'
 run_abi_neg export_native '@export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'cannot be used on native function'
-run_abi_neg import_non_native '@cpp_extern("f") @no_alloc fun f(): Int { 0 }' 'can only be used on a native function'
+run_abi_neg import_non_native '@debug @cpp_extern("f") @no_alloc fun f(): Int { 0 }' 'can only be used on a native function'
 run_abi_neg dir_conflict '@export("f") @cpp_extern("f") @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
 run_abi_neg bind_dir_conflict '@bind @cpp_export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
 run_abi_neg dup_sym '@export("dup") fun dup1(): Int { 1 } @export("dup") fun dup2(): Int { 2 }' 'Duplicate FFI export symbol'
@@ -679,9 +687,9 @@ if grep -F -q "InternalError" "$TMP/abi/neg_dup_param_twice.err"; then
   exit 1
 fi
 run_abi_neg dup_bind_bare_param '@bind @bind("foo") fun dupBind(): Int { 0 }' 'Annotation @bind is specified more than once'
-run_abi_neg async_worker_import '@cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
+run_abi_neg async_worker_import '@debug @cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
 run_abi_neg callback_async_export '@export("exp") @ffi_mode("callback_async") fun expCb(): void { void }' 'is only valid for FFI imports'
-run_abi_neg callback_async_nonvoid '@cpp_extern("cb") @ffi_mode("callback_async") @no_alloc native fun cbNonVoid(): Int;' 'requires Void return type'
+run_abi_neg callback_async_nonvoid '@debug @cpp_extern("cb") @ffi_mode("callback_async") @no_alloc native fun cbNonVoid(): Int;' 'requires Void return type'
 run_abi_neg intrinsic_ffi_mode '@intrinsic @cpp_extern("my_intr") @ffi_mode("sync") native fun intrMode(): Int;' '@ffi_mode cannot be used on @intrinsic'
 run_abi_neg wasm_import_no_alloc '@wasm_import("f") native fun f(): Int;' 'must declare its allocation contract' --target=wasm32-unknown-unknown
 run_abi_neg wasm_import_named_vc 'value class Named{a: Int} @wasm_import("f") @no_alloc native fun f(x: Named): Int;' 'with named fields' --target=wasm32-unknown-unknown
@@ -693,9 +701,11 @@ native value class Void
 native value class Int
 
 @intrinsic
+@debug
 @cpp_extern("intr_should_not_appear")
 native fun intrIgnored(): Int;
 
+@debug
 @cpp_extern("c_imp_sym")
 @bind("js_imp_sym")
 @no_alloc
@@ -799,6 +809,7 @@ grep -F -q "collides with --manifest" "$TMP/abi/err_col_man.log"
 
 # 10d. Deferred write on backend/link failure: abi.json must not be created (and pre-existing abi.json must remain intact)
 cat > "$TMP/abi/link_fail.sk" << 'EOF'
+@debug
 @cpp_extern("nonexistent_abi_test_symbol_xyz")
 @no_alloc
 native fun missingSym(): Int;
@@ -1125,6 +1136,7 @@ PY
 #      appear in abi.json with static/instance signatures and no subclass duplication.
 cat > "$TMP/abi/methods.sk" << 'EOF'
 mutable base class BaseHandle {
+  @debug
   @cpp_extern("base_close")
   @ffi_mode("callback_async")
   @no_alloc
@@ -1132,10 +1144,12 @@ mutable base class BaseHandle {
 }
 
 mutable class MyHandle(id: Int) extends BaseHandle {
+  @debug
   @cpp_extern("handle_create")
   @no_alloc
   native static fun create(seed: Int): mutable MyHandle;
 
+  @debug
   @cpp_extern("handle_step")
   @no_alloc
   mutable native fun step(delta: Int): Int;
@@ -1177,7 +1191,7 @@ run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare
 run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
 run_abi_neg export_default_param '@export("f") fun f(x: Int = 0): Int { x }' 'cannot have default parameter values'
 run_abi_neg bind_export_default '@bind("f") fun f{a: Int, b: Int = 1}: Int { a }' 'cannot have default parameter values'
-run_abi_neg conflict_imp_sig '@cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
+run_abi_neg conflict_imp_sig '@debug @cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
 
 cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
 @bind("host_mul")

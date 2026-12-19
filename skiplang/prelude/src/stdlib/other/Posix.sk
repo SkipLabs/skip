@@ -148,6 +148,7 @@ untracked native fun dup(fd: Int): Int;
 @no_alloc
 untracked native fun dup2(oldfd: Int, newfd: Int): void;
 
+@pure
 @cpp_extern("SKIP_posix_open_flags")
 @no_alloc
 native fun open_flags(
@@ -159,21 +160,27 @@ native fun open_flags(
   create_new: Int,
 ): Int;
 
+@pure
 @cpp_extern("SKIP_posix_wifexited")
 @no_alloc
 native fun wifexited(stat_loc: Int): Bool;
+@pure
 @cpp_extern("SKIP_posix_wifsignaled")
 @no_alloc
 native fun wifsignaled(stat_loc: Int): Bool;
+@pure
 @cpp_extern("SKIP_posix_wifstopped")
 @no_alloc
 native fun wifstopped(stat_loc: Int): Bool;
+@pure
 @cpp_extern("SKIP_posix_wexitstatus")
 @no_alloc
 native fun wexitstatus(stat_loc: Int): Int;
+@pure
 @cpp_extern("SKIP_posix_wtermsig")
 @no_alloc
 native fun wtermsig(stat_loc: Int): Int;
+@pure
 @cpp_extern("SKIP_posix_wstopsig")
 @no_alloc
 native fun wstopsig(stat_loc: Int): Int;
@@ -209,6 +216,7 @@ untracked fun processExists(pid: Int): Bool {
   rawProcessExists(pid) != 0
 }
 
+@debug
 @cpp_extern("SKIP_posix_signal_os_code")
 @no_alloc
 private native fun rawSignalOsCode(portableCode: Int): Int;
@@ -925,26 +933,32 @@ mutable value class Pollfd(fd: Int32, events: Int16, revents: Int16) {
 }
 
 mutable native class SpawnFileActions {
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_init")
   @no_alloc
   native static fun init(): mutable SpawnFileActions;
 
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_destroy")
   @no_alloc
   mutable native fun destroy(): void;
 
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_adddup2")
   @no_alloc
   mutable native fun dup2(oldfd: Int, newfd: Int): void;
 
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_addclose")
   @no_alloc
   mutable native fun close(fd: Int): void;
 
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_addopen")
   @no_alloc
   mutable native fun rawOpen(fd: Int, path: String, oflag: Int, mode: Int): Int;
 
+  @debug
   @cpp_extern("SKIP_posix_spawn_file_actions_addchdir")
   @no_alloc
   mutable native fun chdir(path: String): Int;
