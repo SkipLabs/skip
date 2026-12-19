@@ -13,6 +13,8 @@
   </p>
 </div>
 
+> **Note:** Skip is currently temporarily unmaintained.
+
 This repository contains the Skip Framework for building reactive backend services, the Skiplang toolchain that powers its native runtime, and SKDB, a reactive SQL database built on Skip.
 
 ## Contents
