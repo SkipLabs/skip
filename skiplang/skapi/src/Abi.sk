@@ -18,7 +18,17 @@
 module Skapi;
 
 private const kEmbeddedRegistrySlot: String = "__skapi_embedded_registry__";
-private const kRegistryGlobalKey: String = "__skapi_registry_state__";
+private const kRegistryDirName: SKStore.DirName = SKStore.DirName::create(
+  "/skapi/embedded_registry/",
+);
+private const kRegistryHandle: SKStore.EHandle<
+  SKStore.UnitID,
+  EmbeddedRegistryState,
+> = SKStore.EHandle(
+  SKStore.UnitID::keyType,
+  EmbeddedRegistryState::type,
+  kRegistryDirName,
+);
 private const kMaxHandleId: Int = 0x7FFFFFFF;
 
 base class AnyReactiveService {
@@ -87,10 +97,12 @@ private fun ensureRegistryInitialized(): void {
 private fun readRegistryState(
   ctx: readonly SKStore.Context,
 ): EmbeddedRegistryState {
-  ctx.getGlobal(kRegistryGlobalKey) match {
-  | Some(st @ EmbeddedRegistryState _) -> st
-  | _ -> EmbeddedRegistryState::empty()
-  }
+  ctx
+    .unsafeMaybeGetEagerDir(kRegistryDirName)
+    .flatMap(_ ->
+      kRegistryHandle.unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
+    )
+    .default(EmbeddedRegistryState::empty())
 }
 
 private fun withRegistryState<T>(f: EmbeddedRegistryState -> T): T {
@@ -107,9 +119,16 @@ private fun updateRegistryState<T>(
 ): T {
   ensureRegistryInitialized();
   SKStore.runNamedContext(kEmbeddedRegistrySlot, ctx -> {
+    if (ctx.unsafeMaybeGetEagerDir(kRegistryDirName).isNone()) {
+      _ = ctx.mkdir(
+        SKStore.UnitID::keyType,
+        EmbeddedRegistryState::type,
+        kRegistryDirName,
+      )
+    };
     cur = readRegistryState(ctx);
     (next, out) = f(cur);
-    ctx.setGlobal(kRegistryGlobalKey, next);
+    kRegistryHandle.writeArray(ctx, SKStore.UnitID::singleton, Array[next]);
     out
   })
 }
