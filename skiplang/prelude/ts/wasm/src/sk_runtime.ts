@@ -111,22 +111,57 @@ class LinksImpl implements Links {
       // coercing to 32-bit, thereby clearing the bits we want
       return Math.floor(this.lastTime / 2 ** 32);
     };
-    const makeLocalDate = (year: int, month: int, day: int): Date => {
+    const makeLocalDate = (year: int, month: int, day: int): Date | null => {
+      const y = year >>> 0;
+      const m = month >>> 0;
+      const d = day >>> 0;
+      if (m < 1 || m > 12) {
+        return null;
+      }
+      const isLeap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+      const daysInMonth =
+        m === 2
+          ? isLeap
+            ? 29
+            : 28
+          : m === 4 || m === 6 || m === 9 || m === 11
+            ? 30
+            : 31;
+      if (d < 1 || d > daysInMonth) {
+        return null;
+      }
       const date = new Date(0);
       date.setHours(0, 0, 0, 0);
-      date.setFullYear(year >>> 0, (month >>> 0) - 1, day >>> 0);
+      date.setFullYear(y, m - 1, d);
+      if (Number.isNaN(date.getTime())) {
+        return null;
+      }
       return date;
     };
     this.SKIP_localetimezone = (year: int, month: int, day: int) => {
       const date = makeLocalDate(year, month, day);
-      if (Number.isNaN(date.getTime())) {
+      if (date === null) {
         return 0;
       }
-      return -(date.getTimezoneOffset() * 60) | 0;
+      // Compute offset from local components vs UTC epoch to preserve
+      // sub-minute historical LMT offsets (Date.getTimezoneOffset truncates to
+      // whole minutes).
+      const utc = new Date(0);
+      utc.setUTCHours(
+        date.getHours(),
+        date.getMinutes(),
+        date.getSeconds(),
+        date.getMilliseconds(),
+      );
+      utc.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+      if (Number.isNaN(utc.getTime())) {
+        return -(date.getTimezoneOffset() * 60) | 0;
+      }
+      return Math.round((utc.getTime() - date.getTime()) / 1000) | 0;
     };
     this.SKIP_localetimezonename = (year: int, month: int, day: int) => {
       const date = makeLocalDate(year, month, day);
-      if (Number.isNaN(date.getTime())) {
+      if (date === null) {
         return utils.exportString("");
       }
       const timeZone =

@@ -29,13 +29,14 @@ fun testLocalTzOffsetAndName(): void {
     )
   };
   // Verify years 0..99 are handled without crashing or 1900-offsetting bugs.
+  // Historical LMT offsets (e.g. Asia/Manila -15h56m) can exceed modern ±14h.
   y50Offset = Time.local_tz_offset(
     UInt32::truncate(50),
     UInt32::truncate(1),
     UInt32::truncate(1),
   ).toInt();
   T.expectTrue(
-    y50Offset >= -14 * 3600 && y50Offset <= 14 * 3600,
+    y50Offset >= -18 * 3600 && y50Offset <= 18 * 3600,
     `unexpected local_tz_offset for year 50: ${y50Offset}`,
   );
   y50Name = Time.local_tz_name(
@@ -46,6 +47,23 @@ fun testLocalTzOffsetAndName(): void {
   T.expectFalse(
     y50Name.contains(","),
     `local_tz_name for year 50 should not include a formatted date: ${y50Name}`,
+  );
+  // Valid leap day succeeds.
+  leapOffset = Time.local_tz_offset(
+    UInt32::truncate(2024),
+    UInt32::truncate(2),
+    UInt32::truncate(29),
+  ).toInt();
+  T.expectTrue(
+    leapOffset >= -14 * 3600 && leapOffset <= 14 * 3600,
+    `unexpected local_tz_offset for leap day 2024-02-29: ${leapOffset}`,
+  );
+  T.expectFalse(
+    Time.local_tz_name(
+      UInt32::truncate(2024),
+      UInt32::truncate(2),
+      UInt32::truncate(29),
+    ).isEmpty(),
   )
 }
 
@@ -57,43 +75,45 @@ fun testLocalTzOutOfRangeDatesDoNotCrash(): void {
     d = UInt32::truncate(1);
     offset = Time.local_tz_offset(y, m, d).toInt();
     T.expectTrue(
-      offset >= -14 * 3600 && offset <= 14 * 3600,
+      offset >= -18 * 3600 && offset <= 18 * 3600,
       `unexpected offset for out-of-range year ${year}: ${offset}`,
     );
     _ = Time.local_tz_name(y, m, d)
   };
-  T.expectEq(
-    Time.local_tz_offset(
-      UInt32::truncate(0xFFFFFFFF),
-      UInt32::truncate(1),
-      UInt32::truncate(1),
-    ).toInt(),
-    0,
-  );
-  T.expectEq(
-    Time.local_tz_name(
-      UInt32::truncate(0xFFFFFFFF),
-      UInt32::truncate(1),
-      UInt32::truncate(1),
-    ),
-    "",
-  );
-  T.expectEq(
-    Time.local_tz_offset(
-      UInt32::truncate(2025),
-      UInt32::truncate(0xFFFFFFFF),
-      UInt32::truncate(1),
-    ).toInt(),
-    0,
-  );
-  T.expectEq(
-    Time.local_tz_name(
-      UInt32::truncate(2025),
-      UInt32::truncate(1),
-      UInt32::truncate(0xFFFFFFFF),
-    ),
-    "",
-  )
+  invalidDates = Array[
+    (0xFFFFFFFF, 1, 1),
+    (2025, 0xFFFFFFFF, 1),
+    (2025, 1, 0xFFFFFFFF),
+    (2025, 0x80000000, 1),
+    (2025, 1, 0x7FFFFFFF),
+    (2025, 0, 15),
+    (2025, 13, 15),
+    (2025, 1, 0),
+    (2025, 2, 29),
+    (2100, 2, 29),
+    (2025, 3, 35),
+    (2025, 4, 31),
+  ];
+  for ((y, m, d) in invalidDates) {
+    T.expectEq(
+      Time.local_tz_offset(
+        UInt32::truncate(y),
+        UInt32::truncate(m),
+        UInt32::truncate(d),
+      ).toInt(),
+      0,
+      `invalid date (${y}, ${m}, ${d}) must return offset 0`,
+    );
+    T.expectEq(
+      Time.local_tz_name(
+        UInt32::truncate(y),
+        UInt32::truncate(m),
+        UInt32::truncate(d),
+      ),
+      "",
+      `invalid date (${y}, ${m}, ${d}) must return empty tz name`,
+    )
+  }
 }
 
 module end;

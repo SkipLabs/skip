@@ -510,19 +510,30 @@ char* SKIP_strftime_utc(char* formatp, int64_t timestamp) {
   return SKIP_unix_strftime(formatp, (char*)&tm);
 }
 
+static uint32_t sk_days_in_month(uint32_t year, uint32_t month) {
+  static const uint8_t kDays[12] = {31, 28, 31, 30, 31, 30,
+                                    31, 31, 30, 31, 30, 31};
+  if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) {
+    return 29;
+  }
+  return kDays[month - 1];
+}
+
 static bool sk_localtime_for_date(struct tm* local, uint32_t year,
                                   uint32_t month, uint32_t day) {
   memset(local, 0, sizeof(*local));
+  if (month < 1 || month > 12 || day < 1 ||
+      day > sk_days_in_month(year, month)) {
+    return false;
+  }
   int64_t tm_year = (int64_t)year - 1900;
-  int64_t tm_mon = (int64_t)month - 1;
-  if (tm_year < INT_MIN || tm_year > INT_MAX || tm_mon < INT_MIN ||
-      tm_mon > INT_MAX || day > (uint32_t)INT_MAX) {
+  if (tm_year < INT_MIN || tm_year > INT_MAX) {
     return false;
   }
   struct tm tm_info;
   memset(&tm_info, 0, sizeof(tm_info));
   tm_info.tm_year = (int)tm_year;
-  tm_info.tm_mon = (int)tm_mon;
+  tm_info.tm_mon = (int)(month - 1);
   tm_info.tm_mday = (int)day;
   tm_info.tm_isdst = -1;
   tm_info.tm_wday = -1;
