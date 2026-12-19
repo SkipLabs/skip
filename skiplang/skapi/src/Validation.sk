@@ -702,7 +702,7 @@ private fun isAsciiAlpha(c: Char): Bool {
   (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-private fun daysInMonth(year: Int, month: Int): Int {
+private fun daysInGregorianMonth(year: Int, month: Int): Int {
   month match {
   | 1
   | 3
@@ -724,6 +724,21 @@ private fun daysInMonth(year: Int, month: Int): Int {
   }
 }
 
+private fun isStrictGregorianDate(year: Int, month: Int, day: Int): Bool {
+  month >= 1 &&
+    month <= 12 &&
+    day >= 1 &&
+    day <= daysInGregorianMonth(year, month)
+}
+
+private fun parseTwoDigits(cs: Vector<Char>, i: Int): Int {
+  (cs[i].code() - '0'.code()) * 10 + (cs[i + 1].code() - '0'.code())
+}
+
+private fun parseFourDigits(cs: Vector<Char>, i: Int): Int {
+  parseTwoDigits(cs, i) * 100 + parseTwoDigits(cs, i + 2)
+}
+
 private fun isValidDateYmd(cs: Vector<Char>): Bool {
   if (
     cs.size() < 10 ||
@@ -740,15 +755,160 @@ private fun isValidDateYmd(cs: Vector<Char>): Bool {
   ) {
     return false
   };
-  year =
-    (cs[0].code() - '0'.code()) * 1000 +
-    (cs[1].code() - '0'.code()) * 100 +
-    (cs[2].code() - '0'.code()) * 10 +
-    (cs[3].code() - '0'.code());
-  month = (cs[5].code() - '0'.code()) * 10 + (cs[6].code() - '0'.code());
-  day = (cs[8].code() - '0'.code()) * 10 + (cs[9].code() - '0'.code());
-  maxDay = daysInMonth(year, month);
-  month >= 1 && month <= 12 && day >= 1 && day <= maxDay
+  isStrictGregorianDate(
+    parseFourDigits(cs, 0),
+    parseTwoDigits(cs, 5),
+    parseTwoDigits(cs, 8),
+  )
+}
+
+private fun isUtcMonthEnd(
+  year: Int,
+  month: Int,
+  day: Int,
+  dayDelta: Int,
+): Bool {
+  (uy, um, ud) = if (dayDelta == 0) {
+    (year, month, day)
+  } else if (dayDelta < 0) {
+    if (day > 1) {
+      (year, month, day - 1)
+    } else if (month > 1) {
+      (year, month - 1, daysInGregorianMonth(year, month - 1))
+    } else {
+      (year - 1, 12, 31)
+    }
+  } else {
+    if (day < daysInGregorianMonth(year, month)) {
+      (year, month, day + 1)
+    } else if (month < 12) {
+      (year, month + 1, 1)
+    } else {
+      (year + 1, 1, 1)
+    }
+  };
+  ud == daysInGregorianMonth(uy, um)
+}
+
+// RFC 3339 `full-time` (`partial-time time-offset`): timezone offset is
+// required (`Z`/`z` or `[+-]HH:MM`), and leap second `:60` is only valid when
+// the UTC-adjusted time is `23:59` (and, when `dateYmd` is provided for
+// `date-time`, on the last day of the UTC month per RFC 3339 §5.7).
+private fun matchesTimeSuffix(
+  cs: Vector<Char>,
+  start: Int,
+  dateYmd: ?(Int, Int, Int) = None(),
+): Bool {
+  n = cs.size();
+  if (start + 8 > n) return false;
+  if (
+    !(isAsciiDigit(cs[start]) &&
+      isAsciiDigit(cs[start + 1]) &&
+      cs[start + 2] == ':' &&
+      isAsciiDigit(cs[start + 3]) &&
+      isAsciiDigit(cs[start + 4]) &&
+      cs[start + 5] == ':' &&
+      isAsciiDigit(cs[start + 6]) &&
+      isAsciiDigit(cs[start + 7]))
+  ) {
+    return false
+  };
+  hour = parseTwoDigits(cs, start);
+  minute = parseTwoDigits(cs, start + 3);
+  sec = parseTwoDigits(cs, start + 6);
+  if (hour > 23 || minute > 59 || sec > 60) return false;
+  idx = start + 8;
+  if (idx < n && cs[idx] == '.') {
+    !idx = idx + 1;
+    fracStart = idx;
+    while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
+    if (idx == fracStart) return false
+  };
+  (offsetSign, offH, offM) = if (
+    idx == n - 1 &&
+    (cs[idx] == 'Z' || cs[idx] == 'z')
+  ) {
+    (0, 0, 0)
+  } else if (
+    idx + 6 == n &&
+    (cs[idx] == '+' || cs[idx] == '-') &&
+    isAsciiDigit(cs[idx + 1]) &&
+    isAsciiDigit(cs[idx + 2]) &&
+    cs[idx + 3] == ':' &&
+    isAsciiDigit(cs[idx + 4]) &&
+    isAsciiDigit(cs[idx + 5])
+  ) {
+    oh = parseTwoDigits(cs, idx + 1);
+    om = parseTwoDigits(cs, idx + 4);
+    if (oh > 23 || om > 59) return false;
+    (if (cs[idx] == '+') 1 else -1, oh, om)
+  } else {
+    return false
+  };
+  if (sec == 60) {
+    rawMinutes = hour * 60 + minute - offsetSign * (offH * 60 + offM);
+    utcMinutes = (rawMinutes % 1440 + 1440) % 1440;
+    if (utcMinutes != 23 * 60 + 59) return false;
+    dateYmd match {
+    | Some((y, m, d)) ->
+      dayDelta = if (rawMinutes < 0) -1 else if (rawMinutes >= 1440) 1 else 0;
+      if (!isUtcMonthEnd(y, m, d, dayDelta)) return false
+    | None() -> void
+    }
+  };
+  true
+}
+
+// Validate a strict RFC 3339 `date` (`YYYY-MM-DD`) or `date-time` and normalize
+// it for `SKDate`'s parser: uppercase `'T'`, leap second `:60` clamped to
+// `:59.999` (since `SKDate` rejects `seconds >= 60`, preserving civil date
+// without rollover), fractional seconds normalized to exactly 3 digits
+// (millisecond precision), and trailing `Z`/`z` rewritten to `+00:00` only in
+// timezone position.
+private fun normalizeRfc3339ForSkDate(s: String): ?String {
+  cs = s.chars();
+  n = cs.size();
+  if (n == 10) {
+    return if (isValidDateYmd(cs)) Some(s) else None()
+  };
+  if (n < 20 || !isValidDateYmd(cs) || !(cs[10] == 'T' || cs[10] == 't')) {
+    return None()
+  };
+  ymd = (parseFourDigits(cs, 0), parseTwoDigits(cs, 5), parseTwoDigits(cs, 8));
+  if (!matchesTimeSuffix(cs, 11, Some(ymd))) {
+    return None()
+  };
+  out = mutable Vector<Char>[];
+  for (i in Range(0, 10)) out.push(cs[i]);
+  out.push('T');
+  isLeapSec = cs[17] == '6' && cs[18] == '0';
+  idx = 19;
+  if (isLeapSec) {
+    for (i in Range(11, 17)) out.push(cs[i]);
+    for (c in "59.999".chars()) out.push(c);
+    if (idx < n && cs[idx] == '.') {
+      !idx = idx + 1;
+      while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1
+    }
+  } else {
+    for (i in Range(11, 19)) out.push(cs[i]);
+    if (idx < n && cs[idx] == '.') {
+      !idx = idx + 1;
+      fracStart = idx;
+      while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
+      fracLen = idx - fracStart;
+      out.push('.');
+      out.push(cs[fracStart]);
+      out.push(if (fracLen >= 2) cs[fracStart + 1] else '0');
+      out.push(if (fracLen >= 3) cs[fracStart + 2] else '0');
+    }
+  };
+  if (idx == n - 1 && (cs[idx] == 'Z' || cs[idx] == 'z')) {
+    for (c in "+00:00".chars()) out.push(c)
+  } else {
+    for (i in Range(idx, n)) out.push(cs[i])
+  };
+  Some(String::fromChars(out.toArray()))
 }
 
 private fun isValidIpv4(s: String): Bool {
@@ -862,54 +1022,25 @@ private fun matchesFormat(fmt: String, s: String): Bool {
   | "date" ->
     cs = s.chars();
     cs.size() == 10 && isValidDateYmd(cs)
+  | "time" -> matchesTimeSuffix(s.chars(), 0)
   | "date-time" ->
-    // ISO-8601 / RFC 3339 check: YYYY-MM-DDTHH:MM:SS(.fff)?(Z|[+-]HH:MM)
+    // RFC 3339 date-time validation (strict proleptic Gregorian calendar,
+    // including UTC month-end check for `:60` leap seconds).
     cs = s.chars();
-    n = cs.size();
-    if (n < 20 || !isValidDateYmd(cs)) return false;
-    if (
-      !((cs[10] == 'T' || cs[10] == 't') &&
-        isAsciiDigit(cs[11]) &&
-        isAsciiDigit(cs[12]) &&
-        cs[13] == ':' &&
-        isAsciiDigit(cs[14]) &&
-        isAsciiDigit(cs[15]) &&
-        cs[16] == ':' &&
-        isAsciiDigit(cs[17]) &&
-        isAsciiDigit(cs[18]))
-    ) {
-      return false
-    };
-    twoDigit = (i: Int) ->
-      (cs[i].code() - '0'.code()) * 10 + (cs[i + 1].code() - '0'.code());
-    hour = twoDigit(11);
-    minute = twoDigit(14);
-    sec = twoDigit(17);
-    if (hour > 23 || minute > 59 || sec > 60) {
-      return false
-    };
-    idx = 19;
-    if (idx < n && cs[idx] == '.') {
-      !idx = idx + 1;
-      fracStart = idx;
-      while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
-      if (idx == fracStart) return false
-    };
-    if (idx == n - 1 && (cs[idx] == 'Z' || cs[idx] == 'z')) {
-      true
-    } else if (
-      idx + 6 == n &&
-      (cs[idx] == '+' || cs[idx] == '-') &&
-      isAsciiDigit(cs[idx + 1]) &&
-      isAsciiDigit(cs[idx + 2]) &&
-      cs[idx + 3] == ':' &&
-      isAsciiDigit(cs[idx + 4]) &&
-      isAsciiDigit(cs[idx + 5])
-    ) {
-      twoDigit(idx + 1) <= 23 && twoDigit(idx + 4) <= 59
-    } else {
-      false
-    }
+    cs.size() >= 20 &&
+      isValidDateYmd(cs) &&
+      (cs[10] == 'T' || cs[10] == 't') &&
+      matchesTimeSuffix(
+        cs,
+        11,
+        Some(
+          (
+            parseFourDigits(cs, 0),
+            parseTwoDigits(cs, 5),
+            parseTwoDigits(cs, 8),
+          ),
+        ),
+      )
   | "ipv4" -> isValidIpv4(s)
   | "ipv6" -> isValidIpv6(s)
   | _ -> true

@@ -525,4 +525,169 @@ fun testSkapiValidationReviewEdgeCases(): void {
   )
 }
 
+@test
+fun testSkapiSkDateFormatsAndTypedParams(): void {
+  // Proleptic Gregorian leap-year and boundary validation for `date` and `date-time`.
+  dateSchema = Skapi.Schema::string{format => Some("date")};
+  T.expectTrue(dateSchema.validate(JSON.String("2024-02-29")).isEmpty());
+  T.expectTrue(dateSchema.validate(JSON.String("0000-01-01")).isEmpty());
+  T.expectTrue(dateSchema.validate(JSON.String("0000-02-29")).isEmpty());
+  T.expectTrue(dateSchema.validate(JSON.String("2000-02-29")).isEmpty());
+  T.expectTrue(dateSchema.validate(JSON.String("9999-12-31")).isEmpty());
+  T.expectEq(dateSchema.validate(JSON.String("1900-02-29")).size(), 1);
+  T.expectEq(dateSchema.validate(JSON.String("2026-02-29")).size(), 1);
+  T.expectEq(dateSchema.validate(JSON.String("2026-04-31")).size(), 1);
+
+  dtSchema = Skapi.Schema::string{format => Some("date-time")};
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2024-02-29T12:00:00Z")).isEmpty(),
+  );
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2026-12-18t14:30:00z")).isEmpty(),
+  );
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2016-12-31T23:59:60Z")).isEmpty(),
+  );
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2017-01-01T00:59:60+01:00")).isEmpty(),
+  );
+  T.expectEq(dtSchema.validate(JSON.String("2026-12-18T23:59:60Z")).size(), 1);
+  T.expectEq(dtSchema.validate(JSON.String("2026-02-29T12:00:00Z")).size(), 1);
+  T.expectEq(dtSchema.validate(JSON.String("2026-12-18T12:00:60Z")).size(), 1);
+
+  // RFC 3339 `full-time` requires a timezone offset and restricts `:60` to 23:59 UTC.
+  timeSchema = Skapi.Schema::string{format => Some("time")};
+  T.expectEq(timeSchema.validate(JSON.String("14:30:00")).size(), 1);
+  T.expectTrue(timeSchema.validate(JSON.String("14:30:00Z")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("14:30:00.500Z")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("14:30:00+02:00")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("00:00:00-00:00")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("23:59:60Z")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("00:59:60+01:00")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("22:59:60-01:00")).isEmpty());
+  T.expectEq(timeSchema.validate(JSON.String("12:00:60Z")).size(), 1);
+  T.expectEq(timeSchema.validate(JSON.String("23:59:60+01:00")).size(), 1);
+  T.expectEq(timeSchema.validate(JSON.String("25:00:00Z")).size(), 1);
+
+  // Typed Params::maybeGetDate / maybeGetCalendar helpers.
+  params = Skapi.Params(
+    Map[
+      "day" => JSON.String("2024-02-29"),
+      "ts" => JSON.String("2026-12-18T14:30:00Z"),
+      "lower" => JSON.String("2026-12-18t14:30:00z"),
+      "frac1" => JSON.String("2026-12-18T14:30:00.5Z"),
+      "frac3" => JSON.String("2026-12-18T14:30:00.123Z"),
+      "frac6" => JSON.String("2026-12-18T14:30:00.123456+02:00"),
+      "cross_pos" => JSON.String("2026-12-18T01:00:00+02:00"),
+      "cross_neg" => JSON.String("2026-12-18T22:00:00-05:00"),
+      "neg_zero" => JSON.String("2026-12-18T14:30:00-00:00"),
+      "leap_utc" => JSON.String("2016-12-31T23:59:60Z"),
+      "leap_off" => JSON.String("2017-01-01T00:59:60+01:00"),
+      "bad_leap_day" => JSON.String("2026-12-18T23:59:60Z"),
+      "bad_leap" => JSON.String("2026-02-29"),
+      "bad_foo" => JSON.String("fooZ"),
+      "bad_date_z" => JSON.String("2026-12-18Z"),
+      "time_only" => JSON.String("14:30:00Z"),
+      "non_str" => JSON.IntNumber(42),
+    ],
+  );
+  T.expectEq(
+    params.maybeGetDate("day"),
+    Some(SKDate.Date::create(2024, 2, 29)),
+  );
+  T.expectEq(
+    params.maybeGetDate("ts"),
+    Some(SKDate.Date::create(2026, 12, 18)),
+  );
+  cal = params.maybeGetCalendar("ts").fromSome();
+  T.expectEq(cal.date, SKDate.Date::create(2026, 12, 18));
+  T.expectEq(cal.time.getHours(), 14);
+  T.expectEq(cal.time.getMinutes(), 30);
+
+  // Lowercase `t`/`z`.
+  calLower = params.maybeGetCalendar("lower").fromSome();
+  T.expectEq(calLower.date, SKDate.Date::create(2026, 12, 18));
+  T.expectEq(calLower.time.getHours(), 14);
+  T.expectEq(
+    params.maybeGetDate("lower"),
+    Some(SKDate.Date::create(2026, 12, 18)),
+  );
+
+  // Fractional seconds: 1, 3, and 6 digits (preserving timezone offset).
+  calF1 = params.maybeGetCalendar("frac1").fromSome();
+  T.expectEq(calF1.time.getMilliseconds(), 500);
+  calF3 = params.maybeGetCalendar("frac3").fromSome();
+  T.expectEq(calF3.time.getMilliseconds(), 123);
+  calF6 = params.maybeGetCalendar("frac6").fromSome();
+  T.expectEq(calF6.time.getHours(), 12);
+  T.expectEq(calF6.time.getMinutes(), 30);
+  T.expectEq(calF6.time.getMilliseconds(), 123);
+
+  // Offsets crossing midnight: maybeGetCalendar converts into `tz` (UTC by
+  // default), while maybeGetDate preserves the input string's civil date.
+  calPos = params.maybeGetCalendar("cross_pos").fromSome();
+  T.expectEq(calPos.date, SKDate.Date::create(2026, 12, 17));
+  T.expectEq(calPos.time.getHours(), 23);
+  T.expectEq(
+    params.maybeGetDate("cross_pos"),
+    Some(SKDate.Date::create(2026, 12, 18)),
+  );
+  calNeg = params.maybeGetCalendar("cross_neg").fromSome();
+  T.expectEq(calNeg.date, SKDate.Date::create(2026, 12, 19));
+  T.expectEq(calNeg.time.getHours(), 3);
+  T.expectEq(
+    params.maybeGetDate("cross_neg"),
+    Some(SKDate.Date::create(2026, 12, 18)),
+  );
+
+  // Date-only 10-char calendar & `-00:00` offset.
+  calDay = params.maybeGetCalendar("day").fromSome();
+  T.expectEq(calDay.date, SKDate.Date::create(2024, 2, 29));
+  T.expectEq(calDay.time.getHours(), 0);
+  T.expectEq(calDay.time.getMinutes(), 0);
+  calNegZero = params.maybeGetCalendar("neg_zero").fromSome();
+  T.expectEq(calNegZero.date, SKDate.Date::create(2026, 12, 18));
+  T.expectEq(calNegZero.time.getHours(), 14);
+  T.expectEq(calNegZero.time.getMinutes(), 30);
+
+  // Valid RFC 3339 leap seconds clamped to `:59.999` without day rollover.
+  calLeapUtc = params.maybeGetCalendar("leap_utc").fromSome();
+  T.expectEq(calLeapUtc.date, SKDate.Date::create(2016, 12, 31));
+  T.expectEq(calLeapUtc.time.getHours(), 23);
+  T.expectEq(calLeapUtc.time.getMinutes(), 59);
+  T.expectEq(calLeapUtc.time.getSeconds(), 59);
+  T.expectEq(calLeapUtc.time.getMilliseconds(), 999);
+  T.expectEq(
+    params.maybeGetDate("leap_utc"),
+    Some(SKDate.Date::create(2016, 12, 31)),
+  );
+  calLeapOff = params.maybeGetCalendar("leap_off").fromSome();
+  T.expectEq(calLeapOff.date, SKDate.Date::create(2016, 12, 31));
+  T.expectEq(calLeapOff.time.getHours(), 23);
+  T.expectEq(calLeapOff.time.getMinutes(), 59);
+  T.expectEq(calLeapOff.time.getSeconds(), 59);
+  T.expectEq(calLeapOff.time.getMilliseconds(), 999);
+  T.expectEq(
+    params.maybeGetDate("leap_off"),
+    Some(SKDate.Date::create(2017, 1, 1)),
+  );
+
+  // Strict rejection (no silent rollover, no time-only fallback, no blind Z,
+  // and no non-month-end leap second).
+  T.expectTrue(params.maybeGetDate("bad_leap_day").isNone());
+  T.expectTrue(params.maybeGetCalendar("bad_leap_day").isNone());
+  T.expectTrue(params.maybeGetDate("bad_leap").isNone());
+  T.expectTrue(params.maybeGetCalendar("bad_leap").isNone());
+  T.expectTrue(params.maybeGetDate("bad_foo").isNone());
+  T.expectTrue(params.maybeGetCalendar("bad_foo").isNone());
+  T.expectTrue(params.maybeGetDate("bad_date_z").isNone());
+  T.expectTrue(params.maybeGetCalendar("bad_date_z").isNone());
+  T.expectTrue(params.maybeGetDate("time_only").isNone());
+  T.expectTrue(params.maybeGetCalendar("time_only").isNone());
+  T.expectTrue(params.maybeGetDate("missing").isNone());
+  T.expectTrue(params.maybeGetCalendar("missing").isNone());
+  T.expectTrue(params.maybeGetDate("non_str").isNone());
+  T.expectTrue(params.maybeGetCalendar("non_str").isNone())
+}
+
 module end;
