@@ -766,4 +766,59 @@ fun testOpenApiMutationResponseSchemaAnd422Details(): void {
   T.expectEq(errProps.getObject("details").getString("type"), "array")
 }
 
+@test
+fun testRegexParserEscapesAnchorsAndQuantifiers(): void {
+  // 1. Character class escapes: \-, \], \d, \D, \W, \S, \n, \r, \t.
+  slug = Skapi.Schema::string{pattern => Some("^[a-z\\-_]+$")};
+  T.expectTrue(slug.validate(JSON.String("a-b_z")).isEmpty());
+  T.expectFalse(slug.validate(JSON.String("a\\b")).isEmpty());
+
+  bracket = Skapi.Schema::string{pattern => Some("^[\\]]+$")};
+  T.expectTrue(bracket.validate(JSON.String("]]")).isEmpty());
+  T.expectFalse(bracket.validate(JSON.String("a")).isEmpty());
+
+  digitsClass = Skapi.Schema::string{pattern => Some("^[\\d]+$")};
+  T.expectTrue(digitsClass.validate(JSON.String("019")).isEmpty());
+  T.expectFalse(digitsClass.validate(JSON.String("d")).isEmpty());
+
+  negEsc = Skapi.Schema::string{pattern => Some("^\\D\\W\\S\\t\\n\\r$")};
+  T.expectTrue(negEsc.validate(JSON.String("a!x\t\n\r")).isEmpty());
+  T.expectFalse(negEsc.validate(JSON.String("1!x\t\n\r")).isEmpty());
+
+  // 2. End-anchor backslash parity: \\$ is escaped backslash + end anchor.
+  bsEnd = Skapi.Schema::string{pattern => Some("^a\\\\$")};
+  T.expectTrue(bsEnd.validate(JSON.String("a\\")).isEmpty());
+  T.expectFalse(bsEnd.validate(JSON.String("a\\x")).isEmpty());
+
+  litDollar = Skapi.Schema::string{pattern => Some("^a\\$$")};
+  T.expectTrue(litDollar.validate(JSON.String("a$")).isEmpty());
+  T.expectFalse(litDollar.validate(JSON.String("a")).isEmpty());
+
+  // 3. Invalid patterns must throw (not silently corrupt or misparse).
+  badPatterns = Array[
+    "[abc",
+    "[]",
+    "[^]",
+    "[z-a]",
+    "abc\\",
+    "*abc",
+    "a+?",
+    "a*?",
+    "a{1,2}?",
+    "a++",
+    "a^b",
+    "a$b",
+  ];
+  for (pat in badPatterns) {
+    s = Skapi.Schema::string{pattern => Some(pat)};
+    threw = false;
+    try {
+      _ = s.validate(JSON.String("abc"))
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw, `invalid regex '${pat}' must be rejected`)
+  }
+}
+
 module end;

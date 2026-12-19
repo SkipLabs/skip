@@ -1055,20 +1055,43 @@ private base class RxAtom {
   children =
   | RxAny()
   | RxLit(ch: Char)
+  | RxRange(lo: Char, hi: Char)
   | RxDigit()
+  | RxNotDigit()
   | RxWord()
+  | RxNotWord()
   | RxSpace()
-  | RxClass(negated: Bool, ranges: Array<(Char, Char)>)
+  | RxNotSpace()
+  | RxClass(negated: Bool, atoms: Array<RxAtom>)
 
   fun matches(c: Char): Bool
   | RxAny() -> c != '\n'
   | RxLit(ch) -> c == ch
+  | RxRange(lo, hi) -> c >= lo && c <= hi
   | RxDigit() -> isAsciiDigit(c)
+  | RxNotDigit() -> !isAsciiDigit(c)
   | RxWord() -> isAsciiAlnum(c) || c == '_'
+  | RxNotWord() -> !(isAsciiAlnum(c) || c == '_')
   | RxSpace() -> c == ' ' || c == '\t' || c == '\n' || c == '\r'
-  | RxClass(negated, ranges) ->
-    hit = ranges.any(r -> c >= r.i0 && c <= r.i1);
+  | RxNotSpace() -> !(c == ' ' || c == '\t' || c == '\n' || c == '\r')
+  | RxClass(negated, atoms) ->
+    hit = atoms.any(a -> a.matches(c));
     if (negated) !hit else hit
+}
+
+private fun parseRegexEscape(esc: Char): RxAtom {
+  esc match {
+  | 'd' -> RxDigit()
+  | 'D' -> RxNotDigit()
+  | 'w' -> RxWord()
+  | 'W' -> RxNotWord()
+  | 's' -> RxSpace()
+  | 'S' -> RxNotSpace()
+  | 'n' -> RxLit('\n')
+  | 'r' -> RxLit('\r')
+  | 't' -> RxLit('\t')
+  | other -> RxLit(other)
+  }
 }
 
 private base class RxQuant {
@@ -1092,18 +1115,33 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
     !i = i + 1
   };
   endIdx = n;
-  if (
-    endIdx > i &&
-    cs[endIdx - 1] == '$' &&
-    (endIdx < 2 || cs[endIdx - 2] != '\\')
-  ) {
-    !anchorEnd = true;
-    !endIdx = endIdx - 1
+  if (endIdx > i && cs[endIdx - 1] == '$') {
+    bsCount = 0;
+    k = endIdx - 2;
+    while (k >= i && cs[k] == '\\') {
+      !bsCount = bsCount + 1;
+      !k = k - 1
+    };
+    if (bsCount % 2 == 0) {
+      !anchorEnd = true;
+      !endIdx = endIdx - 1
+    }
   };
   tokens = mutable Vector<RxToken>[];
   while (i < endIdx) {
     c0 = cs[i];
-    if (c0 == '|' || c0 == '(' || c0 == ')' || c0 == '{' || c0 == '}') {
+    if (
+      c0 == '|' ||
+      c0 == '(' ||
+      c0 == ')' ||
+      c0 == '{' ||
+      c0 == '}' ||
+      c0 == '*' ||
+      c0 == '+' ||
+      c0 == '?' ||
+      c0 == '^' ||
+      c0 == '$'
+    ) {
       invariant_violation(
         `Unsupported regex metacharacter '${c0}' in pattern '${pat}'`,
       )
@@ -1111,15 +1149,11 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
     atom: RxAtom = if (c0 == '.') {
       !i = i + 1;
       RxAny()
-    } else if (c0 == '\\' && i + 1 < endIdx) {
+    } else if (c0 == '\\') {
+      invariant(i + 1 < endIdx, `Trailing backslash in pattern '${pat}'`);
       esc = cs[i + 1];
       !i = i + 2;
-      esc match {
-      | 'd' -> RxDigit()
-      | 'w' -> RxWord()
-      | 's' -> RxSpace()
-      | other -> RxLit(other)
-      }
+      parseRegexEscape(esc)
     } else if (c0 == '[') {
       !i = i + 1;
       neg = false;
@@ -1127,20 +1161,69 @@ private fun parseSimpleRegex(pat: String): (Bool, Bool, Array<RxToken>) {
         !neg = true;
         !i = i + 1
       };
-      ranges = mutable Vector<(Char, Char)>[];
+      classAtoms = mutable Vector<RxAtom>[];
       while (i < endIdx && cs[i] != ']') {
-        lo = cs[i];
-        if (i + 2 < endIdx && cs[i + 1] == '-' && cs[i + 2] != ']') {
-          hi = cs[i + 2];
-          ranges.push((lo, hi));
-          !i = i + 3
+        unit: RxAtom = if (cs[i] == '\\') {
+          invariant(
+            i + 1 < endIdx,
+            `Trailing backslash in character class in pattern '${pat}'`,
+          );
+          esc = cs[i + 1];
+          !i = i + 2;
+          parseRegexEscape(esc)
         } else {
-          ranges.push((lo, lo));
-          !i = i + 1
+          ch = cs[i];
+          !i = i + 1;
+          RxLit(ch)
+        };
+        if (i + 1 < endIdx && cs[i] == '-' && cs[i + 1] != ']') {
+          unit match {
+          | RxLit(lo) ->
+            !i = i + 1;
+            hiUnit: RxAtom = if (cs[i] == '\\') {
+              invariant(
+                i + 1 < endIdx,
+                `Trailing backslash in character class range in pattern '${pat}'`,
+              );
+              esc = cs[i + 1];
+              !i = i + 2;
+              parseRegexEscape(esc)
+            } else {
+              ch = cs[i];
+              !i = i + 1;
+              RxLit(ch)
+            };
+            hiUnit match {
+            | RxLit(hi) ->
+              invariant(
+                lo <= hi,
+                `Invalid character class range '${lo}-${hi}' in pattern '${pat}'`,
+              );
+              classAtoms.push(RxRange(lo, hi))
+            | _ ->
+              invariant_violation(
+                `Invalid character class range in pattern '${pat}'`,
+              )
+            }
+          | _ ->
+            invariant_violation(
+              `Invalid character class range in pattern '${pat}'`,
+            )
+          }
+        } else {
+          classAtoms.push(unit)
         }
       };
-      if (i < endIdx && cs[i] == ']') !i = i + 1;
-      RxClass(neg, ranges.toArray())
+      invariant(
+        i < endIdx && cs[i] == ']',
+        `Unterminated character class '[' in pattern '${pat}'`,
+      );
+      invariant(
+        !classAtoms.isEmpty(),
+        `Empty character class in pattern '${pat}'`,
+      );
+      !i = i + 1;
+      RxClass(neg, classAtoms.toArray())
     } else {
       !i = i + 1;
       RxLit(c0)
