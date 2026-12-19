@@ -690,4 +690,80 @@ fun testSkapiSkDateFormatsAndTypedParams(): void {
   T.expectTrue(params.maybeGetCalendar("non_str").isNone())
 }
 
+@test
+fun testOpenApiMutationResponseSchemaAnd422Details(): void {
+  respSchema = Skapi.Schema::object(
+    Array[Skapi.FieldSchema{name => "id", schema => Skapi.Schema::int{}}],
+  );
+  svc = Skapi.ServiceBuilder::create(
+    "oa_mut",
+    "1.0.0",
+    "OpenAPI mutation & 422 details",
+    g ~>
+      g.input(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/oa_mut/items/"),
+      )
+    ,
+  )
+    .mutation("create_item", "Create item", Array[], (_tx, _h, _p) ~>
+      Success(JSON.Object(Map["id" => JSON.IntNumber(1)]))
+    ){httpPath => Some("/items"), responseSchema => Some(respSchema)}
+    .asyncMutation(
+      "start_job",
+      "Start async job",
+      Array[],
+      (_tx, _h, _p, _jobId) ~>
+        Success(
+          Skapi.JsonResponse(JSON.Object(Map["ok" => JSON.Bool(true)]), 202),
+        )
+      ,
+    ){httpPath => Some("/jobs")}
+    .build();
+
+  doc = JSON.decode(svc.openApiJson());
+  paths = doc.expectObject().getObject("paths");
+
+  // MutationOp must emit its responseSchema and include 422 response.
+  mutResps = paths.getObject("/items").getObject("post").getObject("responses");
+  T.expectTrue(mutResps.value.containsKey("422"));
+  mutSchema = mutResps
+    .getObject("200")
+    .getObject("content")
+    .getObject("application/json")
+    .getObject("schema");
+  T.expectEq(mutSchema.getString("type"), "object");
+  T.expectTrue(mutSchema.getObject("properties").value.containsKey("id"));
+
+  // AsyncMutationOp must emit "Accepted" description and object schema.
+  asyncResps = paths
+    .getObject("/jobs")
+    .getObject("post")
+    .getObject("responses");
+  T.expectTrue(asyncResps.value.containsKey("422"));
+  async202 = asyncResps.getObject("202");
+  T.expectEq(async202.getString("description"), "Accepted");
+  T.expectEq(
+    async202
+      .getObject("content")
+      .getObject("application/json")
+      .getObject("schema")
+      .getString("type"),
+    "object",
+  );
+
+  // ServiceError schema must allow optional error.details array of FieldError.
+  errProps = doc
+    .expectObject()
+    .getObject("components")
+    .getObject("schemas")
+    .getObject("ServiceError")
+    .getObject("properties")
+    .getObject("error")
+    .getObject("properties");
+  T.expectTrue(errProps.value.containsKey("details"));
+  T.expectEq(errProps.getObject("details").getString("type"), "array")
+}
+
 module end;

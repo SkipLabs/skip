@@ -2448,6 +2448,37 @@ class ReactiveService<Handles: frozen>(
                     "message" => JSON.Object(
                       Map["type" => JSON.String("string")],
                     ),
+                    "details" => JSON.Object(
+                      Map[
+                        "type" => JSON.String("array"),
+                        "items" => JSON.Object(
+                          Map[
+                            "type" => JSON.String("object"),
+                            "required" => JSON.Array(
+                              Vector[
+                                JSON.String("path"),
+                                JSON.String("code"),
+                                JSON.String("message"),
+                              ],
+                            ),
+                            "additionalProperties" => JSON.Bool(false),
+                            "properties" => JSON.Object(
+                              Map[
+                                "path" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                                "code" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                                "message" => JSON.Object(
+                                  Map["type" => JSON.String("string")],
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ],
@@ -2508,6 +2539,7 @@ class ReactiveService<Handles: frozen>(
       "400" => static::openApiErrorResponse("Bad Request"),
       "404" => static::openApiErrorResponse("Not Found"),
       "405" => static::openApiErrorResponse("Method Not Allowed", true),
+      "422" => static::openApiErrorResponse("Unprocessable Entity"),
       "500" => static::openApiErrorResponse("Internal Server Error"),
     ];
     if (includeAuthErrors) {
@@ -2699,23 +2731,6 @@ class ReactiveService<Handles: frozen>(
                 ),
               ],
             )
-          | AsyncMutationOp _ ->
-            JSON.Object(
-              Map[
-                "description" => JSON.String("Accepted"),
-                "content" => JSON.Object(
-                  Map[
-                    "application/json" => JSON.Object(
-                      Map[
-                        "schema" => JSON.Object(
-                          Map["type" => JSON.String("object")],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ],
-            )
           | _ ->
             JSON.Object(
               Map[
@@ -2796,6 +2811,25 @@ class ReactiveService<Handles: frozen>(
               ),
             ],
           )
+        } else if (op is AsyncMutationOp _) {
+          JSON.Object(
+            Map[
+              "description" => JSON.String("Accepted"),
+              "content" => JSON.Object(
+                Map[
+                  "application/json" => JSON.Object(
+                    Map[
+                      "schema" => op.responseSchema
+                        .map(s -> s.toOpenApi())
+                        .default(
+                          JSON.Object(Map["type" => JSON.String("object")]),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          )
         } else {
           JSON.Object(
             Map[
@@ -2803,7 +2837,11 @@ class ReactiveService<Handles: frozen>(
               "content" => JSON.Object(
                 Map[
                   "application/json" => JSON.Object(
-                    Map["schema" => JSON.Object(Map[])],
+                    Map[
+                      "schema" => op.responseSchema
+                        .map(s -> s.toOpenApi())
+                        .default(JSON.Object(Map[])),
+                    ],
                   ),
                 ],
               ),
