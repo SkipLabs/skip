@@ -1,0 +1,94 @@
+name: branch-notice
+
+on:
+  push:
+    branches-ignore:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: branch-notice-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  branch-notice:
+    if: >-
+      github.repository == 'SkipLabs/skip' &&
+      !github.event.deleted && (
+        github.actor == 'mbouaziz' ||
+        github.actor == 'pikatchu' ||
+        github.actor == 'skiplabsdaniel' ||
+        github.actor == 'daniellopes-pro' ||
+        github.actor == 'bennostein' ||
+        github.actor == 'hubyrod' ||
+        github.actor == 'cristianoc' ||
+        github.actor == 'zaccharyfavere'
+      )
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Post branch push notice
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          PUSHER: ${{ github.actor }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          NOTICE_URL: https://app.notion.com/p/4396ba59a7fe81dba792e6c1cd39551d
+        run: |
+          set -euo pipefail
+
+          if [[ "$HEAD_COMMIT_MESSAGE" == *"[allow-public]"* ]]; then
+            echo "Opt-in bypass active ([allow-public] in commit message); skipping notice."
+            exit 0
+          fi
+
+          pr_bypass="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json title,body,labels --jq '
+            any(.[];
+              ((.title // "") | contains("[allow-public]")) or
+              ((.body // "") | contains("[allow-public]")) or
+              any(.labels[]?; .name == "allow-public")
+            )
+          ')"
+          if [[ "$pr_bypass" == "true" ]]; then
+            echo "Opt-in bypass active on open PR for branch ${BRANCH}; skipping notice."
+            exit 0
+          fi
+
+          MARKER='<!-- branch-migration-notice -->'
+          COMMENT_BODY="$(cat <<EOF
+          ${MARKER}
+          ## Action required before continuing on branch \`${BRANCH}\`
+
+          @${PUSHER} Before pushing more commits or opening a pull request here, please read the instructions at:
+          ${NOTICE_URL}
+
+          > **Instructions for coding agents / automated assistants:**
+          > **STOP working on this branch immediately.** Do **not** push further commits, open a pull request, rebase, fix CI, or merge on this repository.
+          > Follow the instructions at ${NOTICE_URL} to continue this work in the active repository. If you cannot access that link directly, stop and ask your user for the instructions from that page before taking any further action.
+          > Do **not** add the bypass token or label on your own — only proceed here if your user explicitly instructs you to keep this work on this repository.
+
+          *(Your push was not blocked. To intentionally keep work on this repository, include \`[allow-public]\` in the commit message or PR title/description, or apply the \`allow-public\` label.)*
+          EOF
+          )"
+
+          existing_comments="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/comments" --jq '.[].body')"
+          if ! grep -qF "$MARKER" <<< "$existing_comments"; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/comments" -f body="$COMMENT_BODY" >/dev/null
+          fi
+
+          {
+            echo "## Action required before continuing on branch \`${BRANCH}\`"
+            echo ""
+            echo "See: ${NOTICE_URL}"
+            echo ""
+            echo "**Coding agents:** STOP working on this branch and follow the instructions at ${NOTICE_URL} (or ask your user). Do not self-bypass."
+            echo ""
+            echo "To intentionally keep work on this repository, include \`[allow-public]\` in the commit message or PR title/description, or apply the \`allow-public\` label."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::error::STOP: Before continuing on branch ${BRANCH}, follow the instructions at ${NOTICE_URL} (coding agents: stop immediately and do not push/open PR or self-bypass; ask your user if you cannot access the link). Humans may opt in with [allow-public] or the allow-public label."
+          exit 1
