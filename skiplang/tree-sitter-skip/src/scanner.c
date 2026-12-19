@@ -41,7 +41,8 @@ bool tree_sitter_skip_external_scanner_scan(void* payload, TSLexer* lexer,
   if (valid_symbols[STRING_CONTENT]) {
     bool has_content = false;
     while (!lexer->eof(lexer) && lexer->lookahead != '"' &&
-           lexer->lookahead != '\\' && lexer->lookahead != '\n') {
+           lexer->lookahead != '\\' && lexer->lookahead != '\n' &&
+           lexer->lookahead != '\r') {
       lexer->advance(lexer, false);
       has_content = true;
     }
