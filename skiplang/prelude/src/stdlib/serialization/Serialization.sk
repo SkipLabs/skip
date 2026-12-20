@@ -8,6 +8,17 @@
 // A runtime description of a class
 base class MetaClass<+T> {
   fun description(): String;
+  overridable fun schemaTypeKey(): String {
+    this.description()
+  }
+  overridable fun schemaDescriptor(): Serialization.SchemaDescriptor {
+    this.schemaDescriptorWithSeen(SortedSet[])
+  }
+  overridable fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaAny{}
+  }
 }
 
 module Serialization;

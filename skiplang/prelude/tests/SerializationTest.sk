@@ -925,4 +925,60 @@ fun testHardeningRecordOrderAndExtendedCollectionSerializable(): void {
   SKTest.expectTrue(bin.size() > 0, "Binary Serializable extended collections")
 }
 
+@test
+fun testSchemaDescriptor(): void {
+  SKTest.expectEq(Bool::meta.schemaDescriptor(), S.SchemaBool{});
+  SKTest.expectEq(Int::meta.schemaDescriptor(), S.SchemaInt{});
+  SKTest.expectEq(Float::meta.schemaDescriptor(), S.SchemaFloat{});
+  SKTest.expectEq(String::meta.schemaDescriptor(), S.SchemaString{});
+  SKTest.expectEq(Void::meta.schemaDescriptor(), S.SchemaVoid{});
+  SKTest.expectEq(
+    UInt64::meta.schemaDescriptor(),
+    S.SchemaString{pattern => Some("^[0-9]+$")},
+  );
+  SKTest.expectEq(
+    Char::meta.schemaDescriptor(),
+    S.SchemaString{minLength => Some(1), maxLength => Some(1)},
+  );
+  SKTest.expectEq(
+    UInt8::meta.schemaDescriptor(),
+    S.SchemaInt{min => Some(0), max => Some(255)},
+  );
+  SKTest.expectEq(
+    Int8::meta.schemaDescriptor(),
+    S.SchemaInt{min => Some(-128), max => Some(127)},
+  );
+  SKTest.expectEq(
+    Set::meta(String::meta).schemaDescriptor(),
+    S.SchemaSet(S.SchemaString{}),
+  );
+  SKTest.expectEq(
+    Option::meta(Int::meta).schemaDescriptor(),
+    S.SchemaOption(S.SchemaInt{}),
+  );
+  SKTest.expectEq(
+    Array::meta(String::meta).schemaDescriptor(),
+    S.SchemaArray(S.SchemaString{}),
+  );
+  SKTest.expectEq(
+    Map::meta(String::meta, Float::meta).schemaDescriptor(),
+    S.SchemaMap{key => S.SchemaString{}, value => S.SchemaFloat{}},
+  );
+  SKTest.expectEq(Box::meta(Bool::meta).schemaDescriptor(), S.SchemaBool{});
+  SKTest.expectEq(
+    Result::meta(Int::meta, String::meta).schemaDescriptor(),
+    S.SchemaUnion{
+      name => "Result<Int, String>",
+      variants => Array[
+        S.SchemaVariant{name => "Success", schema => S.SchemaInt{}},
+        S.SchemaVariant{name => "Failure", schema => S.SchemaString{}},
+      ],
+    },
+  );
+  SKTest.expectEq(
+    Tuple2::meta(Int::meta, String::meta).schemaDescriptor(),
+    S.SchemaTuple(Array[S.SchemaInt{}, S.SchemaString{}]),
+  );
+}
+
 module end;

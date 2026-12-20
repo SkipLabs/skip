@@ -16,6 +16,12 @@ class BoolMetaClass()
     `Bool`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaBool{}
+  }
+
   fun serialize(value: Bool, writer: mutable Serialization.Writer): void {
     writer.writeBool(value);
   }
@@ -36,6 +42,12 @@ class FloatMetaClass()
     `Float`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaFloat{}
+  }
+
   fun serialize(value: Float, writer: mutable Serialization.Writer): void {
     writer.writeFloat(value);
   }
@@ -52,6 +64,12 @@ extension class Int {
 class IntMetaClass() extends MetaClass<Int> uses Serialization.Serializer<Int> {
   fun description(): String {
     `Int`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{}
   }
 
   fun serialize(value: Int, writer: mutable Serialization.Writer): void {
@@ -72,6 +90,12 @@ class StringMetaClass()
   uses Serialization.Serializer<String> {
   fun description(): String {
     `String`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaString{}
   }
 
   fun serialize(value: String, writer: mutable Serialization.Writer): void {
@@ -96,6 +120,16 @@ class OptionMetaClass<T, C: MetaClass<T>>(
   uses Serialization.Serializer<?T>[C: Serialization.Serializer<T>] {
   fun description(): String {
     `?${this.itemClass.description()}`
+  }
+
+  fun schemaTypeKey(): String {
+    `?${this.itemClass.schemaTypeKey()}`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaOption(this.itemClass.schemaDescriptorWithSeen(seen))
   }
 
   fun expectedType(): String {
@@ -129,6 +163,16 @@ class VectorMetaClass<T, C: MetaClass<T>>(
   uses Serialization.Serializer<Vector<T>>[C: Serialization.Serializer<T>] {
   fun description(): String {
     `Vector<${this.itemClass.description()}>`
+  }
+
+  fun schemaTypeKey(): String {
+    `Vector<${this.itemClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaArray(this.itemClass.schemaDescriptorWithSeen(seen))
   }
 
   fun expectedType(): String {
@@ -180,6 +224,16 @@ class ArrayMetaClass<T, C: MetaClass<T>>(
   uses Serialization.Serializer<Array<T>>[C: Serialization.Serializer<T>] {
   fun description(): String {
     `Array<${this.itemClass.description()}>`
+  }
+
+  fun schemaTypeKey(): String {
+    `Array<${this.itemClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaArray(this.itemClass.schemaDescriptorWithSeen(seen))
   }
 
   fun expectedType(): String {
@@ -252,6 +306,19 @@ class MapMetaClass<
     `Map<${this.keyClass.description()}, ${this.valueClass.description()}>`
   }
 
+  fun schemaTypeKey(): String {
+    `Map<${this.keyClass.schemaTypeKey()}, ${this.valueClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaMap{
+      key => this.keyClass.schemaDescriptorWithSeen(seen),
+      value => this.valueClass.schemaDescriptorWithSeen(seen),
+    }
+  }
+
   fun expectedType(): String {
     this.description()
   }
@@ -318,6 +385,16 @@ class SetMetaClass<T: Hashable & Equality, C: MetaClass<T>>(
     `Set<${this.itemClass.description()}>`
   }
 
+  fun schemaTypeKey(): String {
+    `Set<${this.itemClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaSet(this.itemClass.schemaDescriptorWithSeen(seen))
+  }
+
   fun expectedType(): String {
     this.description()
   }
@@ -365,6 +442,12 @@ class VoidMetaClass()
     `Void`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaVoid{}
+  }
+
   fun serialize(_value: Void, writer: mutable Serialization.Writer): void {
     writer.writeVoid()
   }
@@ -383,6 +466,12 @@ class CharMetaClass()
   uses Serialization.Serializer<Char> {
   fun description(): String {
     `Char`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaString{minLength => Some(1), maxLength => Some(1)}
   }
 
   fun serialize(value: Char, writer: mutable Serialization.Writer): void {
@@ -413,6 +502,15 @@ class Int8MetaClass()
     `Int8`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{
+      min => Some(Int8::min.toInt()),
+      max => Some(Int8::max.toInt()),
+    }
+  }
+
   fun serialize(value: Int8, writer: mutable Serialization.Writer): void {
     writer.writeInt(value.toInt())
   }
@@ -435,6 +533,15 @@ class Int16MetaClass()
   uses Serialization.Serializer<Int16> {
   fun description(): String {
     `Int16`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{
+      min => Some(Int16::min.toInt()),
+      max => Some(Int16::max.toInt()),
+    }
   }
 
   fun serialize(value: Int16, writer: mutable Serialization.Writer): void {
@@ -461,6 +568,15 @@ class Int32MetaClass()
     `Int32`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{
+      min => Some(Int32::min.toInt()),
+      max => Some(Int32::max.toInt()),
+    }
+  }
+
   fun serialize(value: Int32, writer: mutable Serialization.Writer): void {
     writer.writeInt(value.toInt())
   }
@@ -483,6 +599,12 @@ class UInt8MetaClass()
   uses Serialization.Serializer<UInt8> {
   fun description(): String {
     `UInt8`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{min => Some(0), max => Some(UInt8::max.toInt())}
   }
 
   fun serialize(value: UInt8, writer: mutable Serialization.Writer): void {
@@ -509,6 +631,12 @@ class UInt16MetaClass()
     `UInt16`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{min => Some(0), max => Some(UInt16::max.toInt())}
+  }
+
   fun serialize(value: UInt16, writer: mutable Serialization.Writer): void {
     writer.writeInt(value.toInt())
   }
@@ -533,6 +661,12 @@ class UInt32MetaClass()
     `UInt32`
   }
 
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaInt{min => Some(0), max => Some(UInt32::max.toInt())}
+  }
+
   fun serialize(value: UInt32, writer: mutable Serialization.Writer): void {
     writer.writeInt(value.toInt())
   }
@@ -555,6 +689,12 @@ class UInt64MetaClass()
   uses Serialization.Serializer<UInt64> {
   fun description(): String {
     `UInt64`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaString{pattern => Some("^[0-9]+$")}
   }
 
   fun serialize(value: UInt64, writer: mutable Serialization.Writer): void {
@@ -583,6 +723,16 @@ class BoxMetaClass<T, C: MetaClass<T>>(
   uses Serialization.Serializer<Box<T>>[C: Serialization.Serializer<T>] {
   fun description(): String {
     `Box<${this.itemClass.description()}>`
+  }
+
+  fun schemaTypeKey(): String {
+    `Box<${this.itemClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    this.itemClass.schemaDescriptorWithSeen(seen)
   }
 
   fun serialize[C: Serialization.Serializer<T>](
@@ -623,6 +773,28 @@ class ResultMetaClass<T, Ct: MetaClass<T>, E, Ce: MetaClass<E>>(
     `Result<${this.okClass.description()}, ${this.errClass.description()}>`
   }
 
+  fun schemaTypeKey(): String {
+    `Result<${this.okClass.schemaTypeKey()}, ${this.errClass.schemaTypeKey()}>`
+  }
+
+  fun schemaDescriptorWithSeen(
+    seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaUnion{
+      name => this.schemaTypeKey(),
+      variants => Array[
+        Serialization.SchemaVariant{
+          name => "Success",
+          schema => this.okClass.schemaDescriptorWithSeen(seen),
+        },
+        Serialization.SchemaVariant{
+          name => "Failure",
+          schema => this.errClass.schemaDescriptorWithSeen(seen),
+        },
+      ],
+    }
+  }
+
   fun serialize[
     Ct: Serialization.Serializer<T>,
     Ce: Serialization.Serializer<E>,
@@ -661,6 +833,12 @@ class BytesSerializer()
   uses Serialization.Serializer<Array<UInt8>> {
   fun description(): String {
     `Bytes`
+  }
+
+  fun schemaDescriptorWithSeen(
+    _seen: SortedSet<String>,
+  ): Serialization.SchemaDescriptor {
+    Serialization.SchemaString{}
   }
 
   fun serialize(value: Array<UInt8>, writer: mutable Writer): void {
