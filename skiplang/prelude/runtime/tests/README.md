@@ -170,6 +170,35 @@ pages, checking array/string alignment and reuse of evacuated pages. Both tests
 run through `run.sh`; the Wasm test links without unresolved imports and runs
 in Node.
 
+# Wasm 64 KiB segments, dedup, and cycle-growth (`wasm_segments_and_dedup`)
+
+`wasm_segments_and_dedup.c` compiles the real `memory.c` + `runtime32_specific.c`
+allocator for Wasm32 and runs in Node via `run.sh`. It covers:
+
+- Separate 64 KiB segments for graph vs `noscan` pools, with cross-size-class
+  segment reuse that never advances `bump_pointer`.
+- Persistent string deduplication in `noscan` segments, including hash
+  collisions and backward-shift deletion.
+- Persistent segment quarantine: segments freed by `sk_pfree_size` while a GC
+  OOM hook is active are reusable by `sk_palloc*` but withheld from `sk_malloc`
+  until `sk_memory_release_persistent_quarantine()` runs after a major GC.
+- Large (> 64 KiB) block reuse on per-slot free lists, OOM slow-path draining,
+  bitmap coalescing of contiguous free segments, and quarantine isolation.
+- Wasm32 linear-memory growth fallback (`sk32_try_wasm_grow`): refusal when
+  `heap_end` does not match the Wasm memory end, grow-hook invocation, and
+  overflow-free page-ceiling arithmetic near 4 GiB.
+- **Issue #89 cycle-growth regression** (test group 13b): repeated
+  allocate/free cycles of a mixed working set (small graph/`noscan`/persistent
+  objects plus 128–640 KiB large blocks) must not advance `bump_pointer`, must
+  not grow `__builtin_wasm_memory_size(0)`, and must return live bytes
+  (`total_size`) to baseline after each cycle, once past a 3-cycle warm-up.
+  Sub-test (a) covers the direct-reuse path (no GC OOM hook); sub-test (b)
+  covers the persistent quarantine path (GC OOM hook active, quarantine
+  released between cycles to simulate a major GC). This pins the property that
+  freed Wasm linear-memory pages are reused without further growth after
+  warm-up — the ArrayBuffer high-water mark staying constant is expected Wasm
+  semantics, not a leak.
+
 # Wasm string-to-float
 
 Without libc, the Wasm runtime parses all floats with Ryu's `s2d` (`ryu/s2d.c`),
