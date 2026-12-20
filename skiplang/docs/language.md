@@ -277,6 +277,8 @@ class Wrapper<+T>(value: T) {
 
 An implementing class may omit an abstract method with a `when` clause only when the clause's conditions are unsatisfiable at every parent instantiation the class can be upcast to. Because a contravariant (`-T`) parent type parameter allows upcasting to instantiations at *subtypes* of the direct type argument, the compiler rejects the omission (demanding an implementation) whenever the conditions mention a type in such a position and cannot prove them unreachable; implementing the method unconditionally is always accepted.
 
+- **Uninferrable class type parameters at static call sites are a compile error**: naming a generic class at a call site (e.g. `EagerFilter::create(...)`) instantiates its type parameters as fresh variables that the call's arguments must constrain. A class type parameter that appears in the callee's parameter types but not in its return type, and is still unbound once the call's constraints are solved, is reported (`cannot infer type parameter 'K' for EagerFilter::create; provide explicit type arguments, e.g. via a type alias`) instead of silently defaulting to the bottom type `_` (which previously surfaced far away as a runtime cast failure). Provide explicit type arguments, e.g. via a type alias (`type MyFilter = EagerFilter<MyKey, MyFile>; MyFilter::create(...)`). Intentional bottom inference is unaffected: class type parameters that also appear in the return type (an enclosing annotation may still constrain them), function type parameters, and constructor calls keep defaulting to `_`.
+
 ### Variance
 
 Allowed only on class/trait type parameters (not functions, methods, or type aliases):
