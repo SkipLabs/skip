@@ -5935,7 +5935,7 @@ mutable class Context private {
     this.unsafeGetDir(dirName)
   }
 
-  mutable fun maybeGetDir<T: File>(dirName: DirName): ?Dir {
+  mutable fun maybeGetDir(dirName: DirName): ?Dir {
     this.checkNotReleasedInOneShot(dirName);
     this.addRead(Path::dirTag(dirName));
     this.dirs.maybeGet(dirName);
@@ -5985,7 +5985,7 @@ mutable class Context private {
     )
   }
 
-  readonly fun unsafeMaybeGetDir<T: File>(dirName: DirName): ?Dir {
+  readonly fun unsafeMaybeGetDir(dirName: DirName): ?Dir {
     this.dirs.maybeGet(dirName);
   }
 
@@ -6526,7 +6526,7 @@ private class Dirs{
     };
     this
   }
-  fun set<T: File>(tick: Tick, key: DirName, value: Dir): this {
+  fun set(tick: Tick, key: DirName, value: Dir): this {
     !this.state = this.state.set(tick, key.id, value);
     this
   }
