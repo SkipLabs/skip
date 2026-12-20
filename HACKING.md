@@ -87,11 +87,14 @@ prebuilt stage0 compiler (`skc`, `skargo`, `skfmt`) built from the pinned
 `bin/apt-install.sh` and the Dockerfiles:
 
 - `mistralaishared.azurecr.io/skip/ci:latest` (and immutable `:<YYYYMMDD>-<sha>`)
-  — full `ci-image` target (includes Java/Gradle, Bun, and Playwright browsers).
+  — full `ci-image` target (includes Java/Gradle, Bun, Playwright browsers, and
+  `sqlite3`), used by `skdb`, `skdb-wasm`, `skipruntime-bun`, and `benchmarks`.
 - `mistralaishared.azurecr.io/skip/ci:core` (and immutable `:core-<YYYYMMDD>-<sha>`)
   — slim `skip` target (`skip-base` + `skiplang-toolchain`, without Java/Gradle,
   Bun, or Playwright browsers), built alongside `ci-image` in the same
-  `docker buildx bake` invocation on the same ACR repository.
+  `docker buildx bake` invocation on the same ACR repository and used as the
+  default image for all other Buildkite jobs (`setup`, compiler, tests,
+  packages, `skip-docker-publish`, and `bump-bootstrap`).
 
 The main-only Buildkite `skip-docker-publish` pipeline
 (`.buildkite/docker-publish.yml` -> `.buildkite/generate_docker_publish.py`)

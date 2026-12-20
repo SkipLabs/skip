@@ -13,8 +13,33 @@ import generate_pipeline as gp  # noqa: E402
 
 def test_load_ci_image_and_list_images() -> None:
     img = gp.load_ci_image()
-    assert img == "mistralaishared.azurecr.io/skip/ci:latest"
+    assert img == "mistralaishared.azurecr.io/skip/ci:core"
+    assert gp.ci_full_image(img) == "mistralaishared.azurecr.io/skip/ci:latest"
+    assert (
+        gp.ci_full_image("mistralaishared.azurecr.io/skip/ci:20261220-abc")
+        == "mistralaishared.azurecr.io/skip/ci:20261220-abc"
+    )
     assert gp.list_skiplabs_images() == ["ci"]
+
+    # Slim `:core` default vs full `:latest` jobs.
+    full_jobs = {"skdb", "skdb-wasm", "skipruntime-bun"}
+    for key in gp.JOBS:
+        step = gp.build_job_step(key, candidate=False, image=img)
+        if key == "tree-sitter-skip-rust":
+            assert step["image"] == gp.RUST_IMAGE
+        elif key in full_jobs:
+            assert (
+                step["image"] == "mistralaishared.azurecr.io/skip/ci:latest"
+            ), key
+        else:
+            assert (
+                step["image"] == "mistralaishared.azurecr.io/skip/ci:core"
+            ), key
+
+    pkg = gp.build_pkg_step(
+        "skiplang/semver", "semver", "tests", candidate=False, image=img
+    )
+    assert pkg["image"] == "mistralaishared.azurecr.io/skip/ci:core"
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -103,7 +128,7 @@ def test_sidecars_and_env_forwarding() -> None:
     assert "plugins" not in ts_rust
 
     # Plain :latest and :core jobs without sidecars still set imagePullPolicy: Always.
-    for mutable_img in (img, "mistralaishared.azurecr.io/skip/ci:core"):
+    for mutable_img in (img, gp.ci_full_image(img)):
         fc = gp.build_job_step(
             "fast-checks", candidate=False, image=mutable_img
         )

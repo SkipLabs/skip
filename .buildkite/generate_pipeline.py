@@ -309,6 +309,8 @@ JOBS: dict[str, dict[str, Any]] = {
     "skdb": {
         "label": ":database: skdb",
         "size": "xlarge",
+        # Uses `sqlite3` (sql/test_{date,diff,sql}.sh), baked into `:latest`.
+        "full_image": True,
         "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
@@ -326,6 +328,8 @@ JOBS: dict[str, dict[str, Any]] = {
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
         "size": "large",
+        # Uses JDK 21, Gradle, Playwright browsers, and sqlite3 (`:latest`).
+        "full_image": True,
         "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
@@ -387,6 +391,8 @@ JOBS: dict[str, dict[str, Any]] = {
     "skipruntime-bun": {
         "label": ":dumpling: skipruntime-bun",
         "size": "large",
+        # Uses pinned `bun` (`:latest`).
+        "full_image": True,
         "submodules": "libbacktrace",
         "sidecars": "postgres-kafka",
         "env": {
@@ -488,7 +494,7 @@ DEV_PKG_DEPS_WRITERS = frozenset({"skiplang/sktest", "skiplang/prelude"})
 
 
 def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
-    """Read the pinned CI image from .buildkite/pipeline.yml."""
+    """Read the default CI image (`:core`) from .buildkite/pipeline.yml."""
     if env_img := os.environ.get("CI_IMAGE", "").strip():
         return env_img
     pipeline_yml = repo_root / ".buildkite/pipeline.yml"
@@ -497,6 +503,17 @@ def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
         if m:
             return m.group(1).strip("'\"")
     raise RuntimeError(f"No `image:` entry found in {pipeline_yml}")
+
+
+def ci_full_image(image: str) -> str:
+    """Resolve the full `:latest` CI image (Java/Gradle/Playwright/Bun/sqlite3)
+    corresponding to a slim `:core` image.
+    """
+    if env_full := os.environ.get("CI_FULL_IMAGE", "").strip():
+        return env_full
+    if image.endswith(":core"):
+        return f"{image[:-len(':core')]}:latest"
+    return image
 
 
 def list_skiplabs_images(repo_root: Path = REPO_ROOT) -> list[str]:
@@ -509,8 +526,10 @@ def list_skiplabs_images(repo_root: Path = REPO_ROOT) -> list[str]:
         r"(?<![A-Za-z0-9._-])(?:mistralaishared\.azurecr\.io/skip|skiplabs)/([a-z0-9._-]+)(?:[:@][^ \t\"'#,}\]]*)?"
     )
     images: set[str] = set()
+    base_img = load_ci_image(repo_root)
     for img in (
-        load_ci_image(repo_root),
+        base_img,
+        ci_full_image(base_img),
         POSTGRES_IMAGE,
         KAFKA_IMAGE,
         DOCKERD_IMAGE,
@@ -1222,11 +1241,15 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
             f"tar -cf - \\\n  {tar_paths} | {GZIP_FAST_PIPE} > {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}"
         )
 
+    step_image = job.get("image") or (
+        ci_full_image(image) if job.get("full_image") else image
+    )
+
     return _base_step(
         key,
         job["label"],
         job["size"],
-        job.get("image", image),
+        step_image,
         job["timeout"],
         env=env_map or None,
         depends_on=deps,
@@ -1505,7 +1528,9 @@ def generate_pipeline(
         if is_weekly_benchmarks_due(repo_root):
             import generate_benchmarks as gb
 
-            return {"steps": [gb.build_weekly_benchmarks_step(image)]}
+            return {
+                "steps": [gb.build_weekly_benchmarks_step(ci_full_image(image))]
+            }
         return {"steps": []}
 
     sel = run_selector(repo_root, base=select_base)
@@ -1523,7 +1548,9 @@ def generate_pipeline(
     if is_pr and pr_has_run_benchmarks_label():
         import generate_benchmarks as gb
 
-        steps.append(gb.build_pr_benchmarks_step(image, os.environ))
+        steps.append(
+            gb.build_pr_benchmarks_step(ci_full_image(image), os.environ)
+        )
 
     return {"steps": steps}
 

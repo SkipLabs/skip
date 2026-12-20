@@ -20,7 +20,7 @@ def test_default_pr_diff_ab_pipeline() -> None:
 
     assert step["key"] == "benchmarks"
     assert step["label"] == ":stopwatch: benchmarks"
-    assert step["image"] == gp.load_ci_image()
+    assert step["image"] == gp.ci_full_image(gp.load_ci_image())
     assert step["timeout_in_minutes"] == 120
     assert step["agents"] == {
         "queue": gp.QUEUE,
@@ -128,8 +128,10 @@ def test_weekly_and_pr_label_steps() -> None:
     import subprocess
     import yaml
 
-    weekly = gb.build_weekly_benchmarks_step(gp.load_ci_image())
+    full_img = gp.ci_full_image(gp.load_ci_image())
+    weekly = gb.build_weekly_benchmarks_step(full_img)
     assert weekly["key"] == "benchmarks-weekly"
+    assert weekly["image"] == "mistralaishared.azurecr.io/skip/ci:latest"
     assert weekly["soft_fail"] is True
     assert weekly["env"]["INPUT_BASE_REF"] == ""
     assert weekly["env"]["INPUT_QUICK"] == "false"
@@ -147,10 +149,11 @@ def test_weekly_and_pr_label_steps() -> None:
     )
 
     pr_step = gb.build_pr_benchmarks_step(
-        gp.load_ci_image(),
+        full_img,
         {"BUILDKITE_PULL_REQUEST_BASE_BRANCH": "release-1"},
     )
     assert pr_step["key"] == "benchmarks"
+    assert pr_step["image"] == "mistralaishared.azurecr.io/skip/ci:latest"
     assert pr_step["soft_fail"] is True
     assert pr_step["env"]["INPUT_BASE_REF"] == "origin/release-1"
     assert pr_step["env"]["INPUT_QUICK"] == "false"

@@ -115,6 +115,24 @@ def test_dag_and_warden_step_keys() -> None:
         assert steps["publish"]["agents"]["resource_class"] == "x86-2x4gi"
         for k in expected_keys[:-1]:
             assert steps[k]["agents"]["resource_class"] == "cpu-16x48gi"
+        for k in expected_keys:
+            assert (
+                steps[k]["image"] == "mistralaishared.azurecr.io/skip/ci:core"
+            )
+            assert steps[k]["plugins"] == [
+                {
+                    "kubernetes": {
+                        "podSpecPatch": {
+                            "containers": [
+                                {
+                                    "name": "container-0",
+                                    "imagePullPolicy": "Always",
+                                }
+                            ]
+                        }
+                    }
+                }
+            ]
 
         # Promote steps reuse /usr stage0 in the CI image.
         assert steps["promote-skc"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"

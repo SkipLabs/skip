@@ -120,7 +120,7 @@ def generate_benchmarks_pipeline(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     env_src = os.environ if environ is None else environ
-    image = gp.load_ci_image(repo_root)
+    image = gp.ci_full_image(gp.load_ci_image(repo_root))
 
     suite = _env_opt(env_src, "BENCH_SUITE", "INPUT_SUITE", "")
     benchmarks = _env_opt(env_src, "BENCH_BENCHMARKS", "INPUT_BENCHMARKS", "")
