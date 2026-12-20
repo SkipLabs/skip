@@ -39,6 +39,8 @@ mutable class ReactiveGraphCliSession(
   env: EnvHandle,
   flags: FlagsHandle,
   fs: FsHandle,
+  private reconciledStages: mutable Set<String> = mutable Set[],
+  private stageDeps: mutable Map<String, Array<String>> = mutable Map[],
 ) {
   mutable fun addStage{
     id: String,
@@ -55,6 +57,8 @@ mutable class ReactiveGraphCliSession(
       id != kCliInputsStage,
       `Stage id '${kCliInputsStage}' is reserved by ReactiveGraphCli`,
     );
+    _ = this.reconciledStages.maybeRemove(id);
+    this.stageDeps.set(id, deps.map(d -> d.upstream()));
     this.graph.addStageFun{id, build, deps, profile, peerGroup, postUpdate}
   }
 
@@ -69,20 +73,48 @@ mutable class ReactiveGraphCliSession(
       id != kCliInputsStage,
       `Stage id '${kCliInputsStage}' is reserved by ReactiveGraphCli`,
     );
+    _ = this.reconciledStages.maybeRemove(id);
+    upstreams = mutable Vector<String>[clonePolicy.sourceStage];
+    for (d in deps) upstreams.push(d.upstream());
+    this.stageDeps.set(id, upstreams.toArray());
     this.graph.addClonedStage{id, clonePolicy, deps, profile, postUpdate}
   }
 
-  mutable fun run{
+  private readonly fun computeStageClosure(
+    seedIds: Array<String>,
+    extraInputIds: Array<String>,
+  ): Array<String> {
+    seen = mutable Set<String>[];
+    work = mutable Vector<String>[];
+    addSeed = (sid: String) -> {
+      if (!seen.contains(sid)) {
+        seen.insert(sid);
+        work.push(sid)
+      }
+    };
+    addSeed(kCliInputsStage);
+    for (id in seedIds) addSeed(id);
+    for (id in extraInputIds) addSeed(id);
+    idx = 0;
+    while (idx < work.size()) {
+      cur = work[idx];
+      !idx = idx + 1;
+      this.stageDeps.maybeGet(cur).each(ups -> {
+        for (u in ups) addSeed(u)
+      })
+    };
+    work.toArray()
+  }
+
+  private readonly fun buildInputs{
     args: ParseResults,
-    targets: ?Array<String> = None(),
     watchedPaths: ?Array<String> = None(),
     extraInputs: readonly Map<
       String,
       mutable SKStore.TxContext ~> void,
     > = Map[],
-    workers: Int = 0,
     envOverride: ?Map<String, String> = None(),
-  }: SKStore.ContextGraphRunResult {
+  }: Map<String, mutable SKStore.TxContext ~> void> {
     allowlist = this.config.envAllowlist;
     envH = this.env;
     flagsH = this.flags;
@@ -131,7 +163,85 @@ mutable class ReactiveGraphCliSession(
       userCliInput.each(fn -> fn(tx));
       _ = fsH.refresh(tx)
     });
-    this.graph.run{targets, inputs => inputs.chill(), workers}
+    inputs.chill()
+  }
+
+  // Runs the reactive CLI graph with hot-reload reconciliation and optimistic
+  // `ContextGraphFork` concurrency enabled by default:
+  // - First run per stage in a session executes via `ContextGraph.run` with
+  //   CAS retries (`maxCasRetries => 8`) so cold-start materialization and
+  //   cross-binary / DLL hot-reload `GraphBuilder` reconciliation run cleanly.
+  // - Subsequent runs execute via `ContextGraph.runForked` with
+  //   `DefaultGraphForkSynchronizer` (3-way topological merge + CAS retries).
+  mutable fun run{
+    args: ParseResults,
+    targets: ?Array<String> = None(),
+    watchedPaths: ?Array<String> = None(),
+    extraInputs: readonly Map<
+      String,
+      mutable SKStore.TxContext ~> void,
+    > = Map[],
+    workers: Int = 0,
+    envOverride: ?Map<String, String> = None(),
+    maxCasRetries: Int = 8,
+  }: SKStore.ContextGraphRunResult {
+    inputs = this.buildInputs{args, watchedPaths, extraInputs, envOverride};
+    allIds = this.graph.stageIds();
+    targetIds = targets.default(allIds);
+    extraIds = extraInputs.keys().collect(Array);
+    closureIds = this.computeStageClosure(targetIds, extraIds);
+    needsReconcile = closureIds.any(id -> !this.reconciledStages.contains(id));
+    if (needsReconcile) {
+      res = this.graph.run{targets, inputs, workers, maxCasRetries};
+      for (id => _ in res.stats) {
+        this.reconciledStages.insert(id)
+      };
+      for (id in closureIds) {
+        this.reconciledStages.insert(id)
+      };
+      res
+    } else {
+      forked = this.graph.runForked{
+        f => fk -> fk.run{targets, inputs, workers},
+        stages => Some(closureIds),
+        expandConvex => true,
+        synchronizer => SKStore.DefaultGraphForkSynchronizer(),
+        propagateDownstream => true,
+        workers,
+        maxRetries => maxCasRetries,
+      };
+      forked match {
+      | Success((res, _)) -> res
+      | Failure(exn) -> throw exn
+      }
+    }
+  }
+
+  mutable fun fork{
+    stages: ?Array<String> = None(),
+    expandConvex: Bool = true,
+  }: mutable SKStore.ContextGraphFork {
+    this.graph.fork{stages, expandConvex}
+  }
+
+  mutable fun runForked<T>{
+    f: mutable SKStore.ContextGraphFork -> T,
+    stages: ?Array<String> = None(),
+    expandConvex: Bool = true,
+    synchronizer: SKStore.GraphForkSynchronizer = SKStore.DefaultGraphForkSynchronizer(),
+    propagateDownstream: Bool = true,
+    workers: Int = 0,
+    maxRetries: Int = 8,
+  }: Result<(T, SKStore.GraphMergeResult), .Exception> {
+    this.graph.runForked{
+      f,
+      stages,
+      expandConvex,
+      synchronizer,
+      propagateDownstream,
+      workers,
+      maxRetries,
+    }
   }
 
   readonly fun read<T>(stageId: String, f: readonly SKStore.Context -> T): T {
