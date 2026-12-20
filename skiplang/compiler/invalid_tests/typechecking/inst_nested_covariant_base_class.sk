@@ -1,0 +1,24 @@
+trait OptMaker {
+  fun make(): ?inst;
+}
+
+base class MyList uses OptMaker {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int)
+
+  fun make(): ?MyList {
+    Some(MyCons(42))
+  }
+}
+
+fun callOpt<C: OptMaker>(x: C): ?C {
+  x.make()
+}
+
+fun main(): void {
+  callOpt(MyNil("ok")) match {
+  | Some(n) -> print_string(n.msg)
+  | None() -> void
+  }
+}
