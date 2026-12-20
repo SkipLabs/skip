@@ -214,6 +214,12 @@ fun pl_expr_(
       pl_expr(env, next_id, names, e),
       mbl.map(cur1 -> pl_match_branch(env, next_id, names, cur1)),
     )
+  | T.TryFinally(e, fin, ret_ty) ->
+    T.TryFinally(
+      pl_expr(env, next_id, names, e),
+      pl_expr(env, next_id, names, fin),
+      ret_ty,
+    )
   | T.Bind _ -> invariant_violation("assert false")
   | T.Assign((ty, name), rvalue) ->
     !name = pl_lookup_name(names, name);
@@ -502,6 +508,8 @@ fun sbr_expr_(env: mutable LocalsInfo, ex: T.Expr): T.Expr {
       T.Match(sbr_expr(env, e1), mbl.map(cur1 -> sbr_match_branch(env, cur1)))
     | T.Try(e1, mbl) ->
       T.Try(sbr_expr(env, e1), mbl.map(cur1 -> sbr_match_branch(env, cur1)))
+    | T.TryFinally(e1, fin, ret_ty) ->
+      T.TryFinally(sbr_expr(env, e1), sbr_expr(env, fin), ret_ty)
     | T.Bind _ -> invariant_violation("assert false")
     | T.Assign(var, rvalue) -> T.Assign(var, sbr_expr(env, rvalue))
     | T.Seq _ -> invariant_violation("assert false")

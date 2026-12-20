@@ -476,6 +476,17 @@ fun expr_(ty: T.Type_, o: mutable BufferedPrinter.Out, e: T.Expr__): void {
     o.newline();
     o.out("}");
     o.newline()
+  | T.TryFinally(e1, fin, _) ->
+    o.out("try {");
+    expr(o, e1);
+    o.newline();
+    o.out("}");
+    o.newline();
+    o.out("finally {");
+    expr(o, fin);
+    o.newline();
+    o.out("}");
+    o.newline()
   | T.Bind(v, rvalue, e1) ->
     binding(o, v);
     o.out(" = ");

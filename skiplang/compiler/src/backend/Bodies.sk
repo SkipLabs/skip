@@ -1484,7 +1484,13 @@ fun reachableBlocks(gf: O.GFunction): UnorderedSet<Int> {
     id = stack.pop();
     if (seen.maybeInsert(id)) {
       for (instr in byId[id].instrs) {
-        instr.getSuccessors().each(succs -> for (s in succs) stack.push(s.id))
+        instr.getSuccessors().each(succs -> for (s in succs) stack.push(s.id));
+        instr match {
+        | O.GObject{landingPad => Some(lp)}
+        | O.GWith{landingPad => Some(lp)} ->
+          if (byId.containsKey(lp.id)) stack.push(lp.id)
+        | _ -> void
+        }
       }
     }
   };

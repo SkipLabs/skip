@@ -360,6 +360,12 @@ mutable class Visitor<State>{
       )
     | Try(expr, branches) ->
       Try(this.visitExpr(expr), visitList(this.visitMatch_branch, branches))
+    | TryFinally(expr, fin, ret_ty) ->
+      TryFinally(
+        this.visitExpr(expr),
+        this.visitExpr(fin),
+        ret_ty.map(this.visitType_),
+      )
     | Return(expr) -> Return(this.visitExpr(expr))
     | Throw(expr) -> Throw(this.visitExpr(expr))
     | Array(args) -> Array(visitArray(this.visitExpr, args))

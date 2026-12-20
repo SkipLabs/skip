@@ -412,6 +412,18 @@ fun expr_(
         ),
       ),
     )
+  | T.TryFinally(e1, fin, ret_ty) ->
+    (
+      ty,
+      (
+        pos,
+        T.TryFinally(
+          inner(e1),
+          inner(fin),
+          ret_ty.map(rt -> type(context, env, subst, rt)),
+        ),
+      ),
+    )
   | T.Bind _ -> invariant_violation("ICE bind covered in expr")
   | T.Object(n, targs, args) ->
     (

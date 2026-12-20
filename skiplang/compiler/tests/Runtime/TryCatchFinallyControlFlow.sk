@@ -1,0 +1,305 @@
+module Runtime_TryCatchFinallyControlFlow;
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class OtherExn() extends Exception {
+  fun getMessage(): String {
+    "other"
+  }
+}
+
+fun breakInTry(): Int {
+  i = 0;
+  while (i < 10) {
+    try {
+      if (i == 3) break 300;
+      !i = i + 1
+    } catch {
+    | _ -> !i = i + 100
+    }
+  } else {
+    -1
+  }
+}
+
+fun breakInCatch(): Int {
+  i = 0;
+  loop {
+    try {
+      if (i == 2) throw MyExn("stop");
+      !i = i + 1
+    } catch {
+    | MyExn(_) -> break (i * 100)
+    }
+  }
+}
+
+fun continueInTryAndCatch(): Int {
+  sum = 0;
+  for (i in Range(0, 6)) {
+    try {
+      if (i == 1) continue;
+      if (i == 3) throw MyExn("skip");
+      !sum = sum + i
+    } catch {
+    | MyExn(_) -> continue
+    }
+  };
+  sum
+}
+
+fun returnInTry(x: Int): Int {
+  try {
+    if (x > 0) return x * 10;
+    0
+  } catch {
+  | _ -> -1
+  }
+}
+
+fun returnInCatch(x: Int): Int {
+  try {
+    if (x < 0) throw MyExn("neg");
+    x
+  } catch {
+  | MyExn(_) ->
+    if (x < 0) return 999;
+    0
+  }
+}
+
+fun breakThroughNestedFinally(log: mutable Vector<String>): Int {
+  loop {
+    try {
+      log.push("outer_try");
+      try {
+        log.push("inner_try");
+        break 42
+      } finally {
+        log.push("inner_fin")
+      }
+    } finally {
+      log.push("outer_fin")
+    }
+  }
+}
+
+fun continueThroughFinally(log: mutable Vector<String>): Int {
+  sum = 0;
+  for (i in Range(0, 3)) {
+    try {
+      if (i == 1) {
+        log.push("cont");
+        continue
+      };
+      !sum = sum + i
+    } finally {
+      log.push(`fin:${i}`)
+    }
+  };
+  sum
+}
+
+fun returnThroughNestedFinally(log: mutable Vector<String>): Int {
+  try {
+    try {
+      throw MyExn("boom")
+    } catch {
+    | MyExn(_) ->
+      log.push("caught");
+      if (true) return 77;
+      0
+    } finally {
+      log.push("inner_fin")
+    }
+  } finally {
+    log.push("outer_fin")
+  }
+}
+
+fun innerLoopBreakDoesNotTriggerOuterFinally(log: mutable Vector<String>): Int {
+  try {
+    v = loop {
+      break 10
+    };
+    log.push(`after_inner_loop:${v}`);
+    if (v > 0) return v + 5;
+    0
+  } finally {
+    log.push("outer_fin")
+  }
+}
+
+fun partialCatchRethrowsAndRunsFinally(log: mutable Vector<String>): String {
+  try {
+    try {
+      try {
+        throw OtherExn()
+      } catch {
+      | MyExn(_) -> "wrong"
+      }
+    } finally {
+      log.push("fin_on_rethrow")
+    }
+  } catch {
+  | OtherExn() -> "ok_other"
+  }
+}
+
+// Typecheck & OuterIst-lowering regression: `return` inside `try/finally` in an `async fun`
+// must type `retTmp` as `Int` (unwrapped from `^Int`).
+async fun asyncReturnInTryFinally(x: Int): ^Int {
+  try {
+    if (x > 0) return x + 1;
+    0
+  } finally {
+    void
+  }
+}
+
+fun lambdaReturnInTryFinally(log: mutable Vector<String>): Int {
+  f = (x: Int) -> {
+    try {
+      log.push("lam_try");
+      if (x > 0) return x * 3;
+      0
+    } finally {
+      log.push("lam_fin")
+    }
+  };
+  f(7)
+}
+
+fun mutBeforeThrowInCatch(): Int {
+  x = 0;
+  try {
+    !x = 1;
+    throw MyExn("mut")
+  } catch {
+  | MyExn(_) -> x
+  }
+}
+
+fun throwingHelper(): void {
+  throw MyExn("helper")
+}
+
+fun mutBeforeThrowCallInFinally(log: mutable Vector<String>): String {
+  x = 0;
+  try {
+    try {
+      !x = 1;
+      throwingHelper();
+      !x = 2
+    } finally {
+      log.push(`x=${x}`)
+    };
+    "no_throw"
+  } catch {
+  | MyExn(_) -> `caught:${x}`
+  }
+}
+
+fun returnInNestedLoopInsideTryFinally(log: mutable Vector<String>): Int {
+  try {
+    loop {
+      log.push("loop_ret");
+      return 123
+    }
+  } finally {
+    log.push("loop_fin")
+  }
+}
+
+fun finallyThrowsDuringReturn(log: mutable Vector<String>): String {
+  helper = () -> {
+    try {
+      log.push("ret_try");
+      if (true) return 1;
+      0
+    } finally {
+      log.push("ret_fin_throw");
+      throw OtherExn()
+    }
+  };
+  try {
+    _ = helper();
+    "unexpected"
+  } catch {
+  | OtherExn() -> "masked_ret"
+  }
+}
+
+fun finallyThrowsDuringBreak(log: mutable Vector<String>): String {
+  try {
+    _ = loop {
+      try {
+        log.push("brk_try");
+        break 1
+      } finally {
+        log.push("brk_fin_throw");
+        throw OtherExn()
+      }
+    };
+    "unexpected"
+  } catch {
+  | OtherExn() -> "masked_brk"
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(`breakInTry=${breakInTry()}`);
+  print_string(`breakInCatch=${breakInCatch()}`);
+  print_string(`continue=${continueInTryAndCatch()}`);
+  print_string(`returnInTry=${returnInTry(5)}`);
+  print_string(`returnInCatch=${returnInCatch(-1)}`);
+
+  l1 = mutable Vector<String>[];
+  r1 = breakThroughNestedFinally(l1);
+  print_string(`breakNestedFin=${r1}:${l1.join(",")}`);
+
+  l2 = mutable Vector<String>[];
+  r2 = continueThroughFinally(l2);
+  print_string(`contFin=${r2}:${l2.join(",")}`);
+
+  l3 = mutable Vector<String>[];
+  r3 = returnThroughNestedFinally(l3);
+  print_string(`retNestedFin=${r3}:${l3.join(",")}`);
+
+  l4 = mutable Vector<String>[];
+  r4 = innerLoopBreakDoesNotTriggerOuterFinally(l4);
+  print_string(`innerLoopBreak=${r4}:${l4.join(",")}`);
+
+  l5 = mutable Vector<String>[];
+  r5 = partialCatchRethrowsAndRunsFinally(l5);
+  print_string(`partialCatch=${r5}:${l5.join(",")}`);
+
+  l6 = mutable Vector<String>[];
+  r6 = lambdaReturnInTryFinally(l6);
+  print_string(`lamRetFin=${r6}:${l6.join(",")}`);
+
+  print_string(`mutBeforeThrow=${mutBeforeThrowInCatch()}`);
+
+  l7 = mutable Vector<String>[];
+  r7 = mutBeforeThrowCallInFinally(l7);
+  print_string(`mutCallFin=${r7}:${l7.join(",")}`);
+
+  l8 = mutable Vector<String>[];
+  r8 = returnInNestedLoopInsideTryFinally(l8);
+  print_string(`loopRetFin=${r8}:${l8.join(",")}`);
+
+  l9 = mutable Vector<String>[];
+  r9 = finallyThrowsDuringReturn(l9);
+  print_string(`finThrowRet=${r9}:${l9.join(",")}`);
+
+  l10 = mutable Vector<String>[];
+  r10 = finallyThrowsDuringBreak(l10);
+  print_string(`finThrowBrk=${r10}:${l10.join(",")}`)
+}
+
+module end;
