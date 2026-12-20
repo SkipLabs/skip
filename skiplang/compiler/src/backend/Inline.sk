@@ -193,9 +193,8 @@ fun returnCount(f: IR.Function): Int {
 // (generators, landing pads that rethrow to their own caller).
 fun hasFrameInstr(f: IR.Function): Bool {
   f.blocks.any(b ->
-    b.instrs.any(i ->
-      i is (IR.Yield _ | IR.GcCollect _ | IR.Spill _ | IR.Reload _)
-    ) || b.terminator is IR.YieldBreak _
+    b.instrs.any(i -> i is IR.(Yield _ | GcCollect _ | Spill _ | Reload _)) ||
+      b.terminator is IR.YieldBreak _
   )
 }
 
