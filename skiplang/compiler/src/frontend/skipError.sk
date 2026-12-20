@@ -145,18 +145,66 @@ fun throwFlattenedErrors(errors: Vector<Vector<Error>>): void {
   throwErrors(errors.flatten());
 }
 
-class ErrorsFile(value: List<SkipErrorException>) extends SKStore.File
+class ErrorFile(value: SkipErrorException) extends SKStore.File
+
+const allErrorsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/errors/all/",
+);
+const allErrorsDir: SKStore.EHandle<SKStore.SID, ErrorFile> = SKStore.EHandle(
+  SKStore.SID::keyType,
+  ErrorFile::type,
+  allErrorsDirName,
+);
+
+// Virtually merges per-phase error directories (`/errors/<phase>/`) into a
+// single reactive `/errors/all/` directory with zero `Context.globals` usage.
+fun mergeErrorDirs(
+  context: mutable SKStore.Context,
+  sources: Array<SKStore.EHandle<SKStore.SID, ErrorFile>>,
+): SKStore.EHandle<SKStore.SID, ErrorFile> {
+  passthrough = (
+    _ctx: mutable SKStore.Context,
+    writer: mutable SKStore.TWriter<SKStore.SID, ErrorFile>,
+    key: SKStore.SID,
+    values: mutable SKStore.NonEmptyIterator<ErrorFile>,
+  ) ~> {
+    writer.setArray(key, values.toArray())
+  };
+  SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    ErrorFile::type,
+    context,
+    sources.map(src -> (src, (passthrough, None()))),
+    allErrorsDirName,
+  )
+}
+
+fun hasContextErrors(context: readonly SKStore.Context): Bool {
+  context.unsafeMaybeGetEagerDir(allErrorsDirName) match {
+  | Some(dir) -> !dir.keys().isEmpty()
+  | None() -> false
+  }
+}
 
 fun throwContextErrors(context: mutable SKStore.Context): void {
-  context.getGlobal("ERRORS") match {
-  | Some(file) ->
-    errors = ErrorsFile::type(file).value;
-    if (!errors.isEmpty()) {
-      throw CompileFailureException{
-        message => errorsToString(
-          errors.reversed().map(x -> x.errors).flatten().collect(Vector),
-          source -> FileCache.fileDir.unsafeGetArray(context, source)[0].value,
-        ),
+  context.unsafeMaybeGetEagerDir(allErrorsDirName) match {
+  | Some(dir) ->
+    keys = dir.keys().toArray().map(k -> SKStore.SID::keyType(k)).sorted();
+    if (!keys.isEmpty()) {
+      collected = mutable Vector<Error>[];
+      for (k in keys) {
+        for (ef in allErrorsDir.unsafeGetArray(context, k)) {
+          for (e in ef.value.errors) {
+            collected.push(e)
+          }
+        }
+      };
+      if (!collected.isEmpty()) {
+        throw CompileFailureException{
+          message => errorsToString(collected.collect(Vector), source ->
+            FileCache.fileDir.unsafeGetArray(context, source)[0].value
+          ),
+        }
       }
     }
   | None() -> void
@@ -192,32 +240,6 @@ fun throwRenderedErrors(
       errors.map(x -> x.errors).flatten().collect(Vector),
       get_file,
     ),
-  }
-}
-
-fun keepErrors(
-  _phase: Int,
-  context: mutable SKStore.Context,
-  f: () -> void,
-): void {
-  // A read-only worker must propagate failures to its job boundary. The main
-  // thread retries the ordinary checker to collect diagnostics in source order;
-  // workers cannot update diagnostic globals or print lazy-cache fallback errors.
-  if (context.isParallelReadOnly()) return f();
-  try {
-    f()
-  } catch {
-  | err @ SkipError.SkipErrorException _ ->
-    errors = context.getGlobal("ERRORS") match {
-    | None() -> List[]
-    | Some(x) -> ErrorsFile::type(x).value
-    };
-    !errors = List.Cons(err, errors);
-    context.setGlobal("ERRORS", ErrorsFile(errors))
-  | exn @ SkipError.CompileFailureException _ -> throw exn
-  | exn ->
-    debug(exn);
-    throw exn
   }
 }
 

@@ -818,7 +818,6 @@ fun begin(
   context: mutable SKStore.Context,
   config: Config.Config,
 ): (Config.Config, ?BuildRunner.BuildResult) {
-  context.removeGlobal("ERRORS");
   checkSupported(config);
   (effectiveConfig, planOpt) = runCompilerPhase("next/declbuild", () ->
     BuildDriver.prepareCompile(context, config)
@@ -835,10 +834,7 @@ fun begin(
 }
 
 fun hasErrors(context: mutable SKStore.Context): Bool {
-  context.getGlobal("ERRORS") match {
-  | Some(file) -> !SkipError.ErrorsFile::type(file).value.isEmpty()
-  | None() -> false
-  }
+  SkipError.hasContextErrors(context)
 }
 
 // The frontend drain only holds /reactive/ arrows when a backend graph already

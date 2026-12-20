@@ -2021,9 +2021,6 @@ private fun runWithDurability(
   activeInputs.set(feId, tx ~> {
     ctx = tx.unsafeContext();
     ctx.!debugMode = debugStore;
-    if (ctx.getGlobal("ERRORS").isSome()) {
-      ctx.removeGlobal("ERRORS")
-    };
     feOutputs = ReactivePipeline.ensureFrontend(
       ctx,
       config.allowModulePrivateAccess,
@@ -2189,9 +2186,6 @@ private fun runWithDurability(
     activeInputs.set(beId, tx ~> {
       ctx = tx.unsafeContext();
       ctx.!debugMode = debugStore;
-      if (ctx.getGlobal("ERRORS").isSome()) {
-        ctx.removeGlobal("ERRORS")
-      };
       beConfig = declOpt match {
       | None() -> config
       | Some(dc) ->

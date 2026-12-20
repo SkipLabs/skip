@@ -253,6 +253,18 @@ fun programToDefinitions(
 /*****************************************************************************/
 class DefFile(value: TAst.Def) extends SKStore.File
 
+private base class TypingOutcome {
+  children =
+  | TypingDef(value: TAst.Def)
+  | TypingErr(err: SkipError.SkipErrorException)
+}
+
+private class TypingOutcomeFile(value: TypingOutcome) extends SKStore.File
+
+const rawDirName: SKStore.DirName = SKStore.DirName::create("/typing_raw/");
+const typingErrorsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/errors/typing/",
+);
 const dirName: SKStore.DirName = SKStore.DirName::create("/typing/");
 const dir: SKStore.EHandle<SKStore.SID, DefFile> = SKStore.EHandle(
   SKStore.SID::keyType,
@@ -263,48 +275,93 @@ const dir: SKStore.EHandle<SKStore.SID, DefFile> = SKStore.EHandle(
 fun program(
   context: mutable SKStore.Context,
   defs: SKStore.EHandle<SKStore.SID, GlobalEnv.ExpandedDefFile>,
-): SKStore.EHandle<SKStore.SID, DefFile> {
-  ParallelPhases.map(
+): (
+  SKStore.EHandle<SKStore.SID, DefFile>,
+  SKStore.EHandle<SKStore.SID, SkipError.ErrorFile>,
+) {
+  rawDir = ParallelPhases.map(
     defs,
+    SKStore.SID::keyType,
+    TypingOutcomeFile::type,
+    context,
+    rawDirName,
+    "typecheck",
+    (context, writer, key, values) ~> {
+      try {
+        values.first.value match {
+        | GlobalEnv.EClass(x) ->
+          if (context.debugMode) print_string(`TYPECHECK_CLASS: ${x.name.i1}`);
+          writer.set(
+            SKStore.SID(x.name.i1),
+            TypingOutcomeFile(
+              TypingDef(SkipTypedAst.DClass(class_def(context, x.name))),
+            ),
+          )
+        | GlobalEnv.EConst(x) ->
+          if (context.debugMode) print_string(`TYPECHECK_CONST: ${x.name.i1}`);
+          writer.set(
+            SKStore.SID(x.name.i1),
+            TypingOutcomeFile(
+              TypingDef(SkipTypedAst.DConst(global_const_def(context, x.name))),
+            ),
+          )
+        | GlobalEnv.EFun(x) ->
+          if (context.debugMode) {
+            print_string(`TYPECHECK_FUNCTION: ${x.name.i1}`)
+          };
+          writer.set(
+            SKStore.SID(x.name.i1),
+            TypingOutcomeFile(
+              TypingDef(SkipTypedAst.DFun(fun_def(context, x.name))),
+            ),
+          )
+        | GlobalEnv.EType(ta) -> SkipNaming.check_type_alias(context, ta)
+        }
+      } catch {
+      | err @ SkipError.SkipErrorException _ ->
+        if (context.isParallelReadOnly()) throw err;
+        writer.set(key, TypingOutcomeFile(TypingErr(err)))
+      | exn -> throw exn
+      }
+    },
+  );
+  typingErrorsDir = rawDir.map(
+    SKStore.SID::keyType,
+    SkipError.ErrorFile::type,
+    context,
+    typingErrorsDirName,
+    (_ctx, writer, key, values) ~> {
+      errs = mutable Vector<SkipError.ErrorFile>[];
+      for (v in values) {
+        v.value match {
+        | TypingErr(err) -> errs.push(SkipError.ErrorFile(err))
+        | TypingDef _ -> void
+        }
+      };
+      if (!errs.isEmpty()) {
+        writer.setArray(SKStore.SID(`typing:${key.value}`), errs.toArray())
+      }
+    },
+  );
+  typingDir = rawDir.map(
     SKStore.SID::keyType,
     DefFile::type,
     context,
     dirName,
-    "typecheck",
-    (context, writer, _key, values) ~> {
-      // if(values.size() > 1) TODO multiple defs
-      values.first.value match {
-      | GlobalEnv.EClass(x) ->
-        if (context.debugMode) print_string(`TYPECHECK_CLASS: ${x.name.i1}`);
-        SkipError.keepErrors(3, context, () -> {
-          writer.set(
-            SKStore.SID(x.name.i1),
-            DefFile(SkipTypedAst.DClass(class_def(context, x.name))),
-          )
-        })
-      | GlobalEnv.EConst(x) ->
-        if (context.debugMode) print_string(`TYPECHECK_CONST: ${x.name.i1}`);
-        SkipError.keepErrors(3, context, () -> {
-          writer.set(
-            SKStore.SID(x.name.i1),
-            DefFile(SkipTypedAst.DConst(global_const_def(context, x.name))),
-          )
-        })
-      | GlobalEnv.EFun(x) ->
-        if (context.debugMode) print_string(`TYPECHECK_FUNCTION: ${x.name.i1}`);
-        SkipError.keepErrors(3, context, () -> {
-          writer.set(
-            SKStore.SID(x.name.i1),
-            DefFile(SkipTypedAst.DFun(fun_def(context, x.name))),
-          )
-        })
-      | GlobalEnv.EType(ta) ->
-        SkipError.keepErrors(3, context, () -> {
-          SkipNaming.check_type_alias(context, ta)
-        })
+    (_ctx, writer, key, values) ~> {
+      defsOut = mutable Vector<DefFile>[];
+      for (v in values) {
+        v.value match {
+        | TypingDef(d) -> defsOut.push(DefFile(d))
+        | TypingErr _ -> void
+        }
+      };
+      if (!defsOut.isEmpty()) {
+        writer.setArray(key, defsOut.toArray())
       }
     },
   );
+  (typingDir, typingErrorsDir)
 }
 
 fun const_def(
