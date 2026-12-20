@@ -7,27 +7,22 @@
 
 module Tui;
 
-@allow_tracked_call
 @cpp_extern("SKIP_tui_winsize")
 @no_alloc
 private untracked native fun rawWinsize(fd: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_tui_enter_cbreak")
 @no_alloc
 private untracked native fun rawEnterCbreak(fd: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_tui_leave_cbreak")
 @no_alloc
 private untracked native fun rawLeaveCbreak(fd: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_tui_set_alt_screen")
 @no_alloc
 private untracked native fun rawSetAltScreen(fd: Int, active: Int): void;
 
-@allow_tracked_call
 @cpp_extern("SKIP_tui_write_all")
 @no_alloc
 private untracked native fun rawWriteAll(
@@ -36,7 +31,6 @@ private untracked native fun rawWriteAll(
   len: Int,
 ): Int;
 
-@allow_tracked_call
 private untracked fun writeStrAll(fd: Int, s: String): void {
   b = s.bytes();
   if (b.size() > 0) {
@@ -44,7 +38,6 @@ private untracked fun writeStrAll(fd: Int, s: String): void {
   }
 }
 
-@allow_tracked_call
 untracked fun colorEnabled(): Bool {
   IO.stdout().isatty() &&
     Environ.varOpt("TERM").default("") != "dumb" &&
@@ -52,7 +45,6 @@ untracked fun colorEnabled(): Bool {
     Environ.varOpt("CLICOLOR").default("") != "0"
 }
 
-@allow_tracked_call
 untracked fun isInteractive(): Bool {
   IO.stdin().isatty() &&
     IO.stdout().isatty() &&
@@ -61,7 +53,6 @@ untracked fun isInteractive(): Bool {
 
 // Query current terminal dimensions via TIOCGWINSZ, falling back to
 // COLUMNS/LINES env vars and finally 80x24, clamped to >= (minCols, minRows).
-@allow_tracked_call
 untracked fun size{fd: Int = 1, minCols: Int = 40, minRows: Int = 10}: Size {
   packed = rawWinsize(fd);
   if (packed > 0) {
@@ -83,7 +74,6 @@ mutable class Screen(
   private mutable active: Bool = false,
   private reader: mutable InputReader = mutable InputReader(0, 1),
 ) {
-  @allow_tracked_call
   untracked static fun enter{
     stdinFd: Int = 0,
     stdoutFd: Int = 1,
@@ -98,7 +88,6 @@ mutable class Screen(
     screen
   }
 
-  @allow_tracked_call
   untracked mutable fun pollEvent(
     timeoutMs: Int,
   ){
@@ -108,7 +97,7 @@ mutable class Screen(
     this.reader.pollEvent(timeoutMs){minCols, minRows}
   }
 
-  private mutable fun activate(): void {
+  private untracked mutable fun activate(): void {
     if (this.active) return void;
     _ = Posix.watchSignal(Posix.SIGWINCH());
     _ = Posix.watchSignal(Posix.SIGINT());
@@ -120,7 +109,6 @@ mutable class Screen(
     this.!active = true;
   }
 
-  @allow_tracked_call
   untracked readonly fun currentSize{
     minCols: Int = 40,
     minRows: Int = 10,
@@ -128,14 +116,14 @@ mutable class Screen(
     size{fd => this.stdoutFd, minCols, minRows}
   }
 
-  mutable fun draw(frameBuffer: String): void {
+  untracked mutable fun draw(frameBuffer: String): void {
     writeStrAll(this.stdoutFd, frameBuffer);
   }
 
   // Temporarily show the cursor on the bottom line to read a line directly
   // from `this.stdinFd`, then restore the hidden cursor. Reads unbuffered via
   // Posix.read so custom fds work cleanly and Ctrl-D/SIGINT never poison stdin.
-  mutable fun promptLine(prompt: String): ?String {
+  untracked mutable fun promptLine(prompt: String): ?String {
     if (!this.active) return None();
     sz = this.currentSize{};
     writeStrAll(this.stdoutFd, `\x1b[${sz.rows};1H\x1b[2K\x1b[?25h${prompt}`);
@@ -234,7 +222,7 @@ mutable class Screen(
     }
   }
 
-  mutable fun restore(): void {
+  untracked mutable fun restore(): void {
     if (!this.active) return void;
     this.!active = false;
     // Reset attributes, show cursor, and leave alternate screen buffer.
@@ -247,7 +235,6 @@ mutable class Screen(
   }
 }
 
-@allow_tracked_call
 untracked fun withScreen<T>(
   f: untracked (mutable Screen) -> T,
 ){

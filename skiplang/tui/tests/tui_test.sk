@@ -149,7 +149,7 @@ fun testParseKeyBytes(): void {
 }
 
 @test
-fun testPollEventOnPipeAndResizeSignal(): void {
+untracked fun testPollEventOnPipeAndResizeSignal(): void {
   p = Posix.pipe();
 
   // Idle pipe times out cleanly.
@@ -185,7 +185,7 @@ fun testPollEventOnPipeAndResizeSignal(): void {
 }
 
 @test
-fun testSizeEnvFallbackAndClamp(): void {
+untracked fun testSizeEnvFallbackAndClamp(): void {
   // Use a closed/non-TTY pipe fd so TIOCGWINSZ fails and falls back to env.
   p = Posix.pipe();
   prevCols = Environ.varOpt("COLUMNS");
@@ -215,7 +215,7 @@ fun testSizeEnvFallbackAndClamp(): void {
 }
 
 @test
-fun testWithScreenAndPromptLine(): void {
+untracked fun testWithScreenAndPromptLine(): void {
   inPipe = Posix.pipe();
   outPipe = Posix.pipe();
 
@@ -246,7 +246,7 @@ fun testWithScreenAndPromptLine(): void {
 }
 
 @test
-fun testInputReaderBurstSplitInvalidUtf8AndEof(): void {
+untracked fun testInputReaderBurstSplitInvalidUtf8AndEof(): void {
   // Invalid UTF-8 sequences and Alt+key must produce UnknownKey, never bogus
   // chars, Escape, or stderr invariant violations.
   T.expectTrue(Tui.parseKeyBytes("\x1bq".bytes()) is Tui.UnknownKey _);
