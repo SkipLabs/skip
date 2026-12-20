@@ -195,6 +195,11 @@ There are two escape hatches:
 A lambda's tracking context is snapshotted where the lambda is *written*, not
 where it is solved, so solve order cannot silently change what is checked.
 
+An explicitly `untracked ... ~>` lambda may capture pure `untracked` function
+values, but still rejects mutable state and impure (`->`) closures. This
+permission does not cross an enclosing tracked `~>`, `async`, or pattern-guard
+boundary; tracked `... ~>` lambdas continue to require fully frozen captures.
+
 ### `native`
 
 Declares a function, method or constant with no body, implemented outside Skip.
