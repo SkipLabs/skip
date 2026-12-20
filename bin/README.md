@@ -27,12 +27,15 @@ Convenience wrappers and CI helpers:
 
 ## Publish the CI image
 
-The `ci` group of `docker-bake.hcl` (`ci-image`) is published multi-arch
-(`linux/amd64` + `linux/arm64`) to `mistralaishared.azurecr.io/skip/ci:latest`
-(and immutable `YYYYMMDD-<sha12>` tags) by the Buildkite `skip-docker-publish`
-pipeline on every push to `main` that touches an image input, or manually with
-`SKIP_DOCKER_PUBLISH_FORCE=1`. To roll back `:latest` without rebuilding, run
-`skip-docker-publish` on `main` with `RETAG_LATEST_SOURCE=<YYYYMMDD>-<sha>`.
+Buildkite's `skip-docker-publish` pipeline publishes `ci-image` as
+`mistralaishared.azurecr.io/skip/ci:latest` (`:<YYYYMMDD>-<sha12>`) and the slim
+`skip` target as `mistralaishared.azurecr.io/skip/ci:core`
+(`:core-<YYYYMMDD>-<sha12>`) multi-arch (`linux/amd64` + `linux/arm64`) in a
+single `docker buildx bake` invocation per architecture on every push to `main`
+that touches an image input, or manually with `SKIP_DOCKER_PUBLISH_FORCE=1`. To
+roll back `:latest` without rebuilding, run `skip-docker-publish` on `main` with
+`RETAG_LATEST_SOURCE=<YYYYMMDD>-<sha>` (and set `RETAG_TARGET_TAG=core` with
+`RETAG_LATEST_SOURCE=core-<YYYYMMDD>-<sha>` to roll back `:core`).
 See [HACKING.md](../HACKING.md#publishing-ci-docker-images) for the full input
 list, manual-trigger criteria, and local/Blokhus usage.
 
