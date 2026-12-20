@@ -2,8 +2,7 @@ module alias T = SKTest;
 
 module PrintErrorTest;
 
-@allow_tracked_call
-untracked fun captureStderr(f: () -> void): String {
+untracked fun captureStderr(f: untracked () -> void): String {
   flushStdout();
   saved = Posix.dup(IO.stderr().fileno);
   tmp = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
@@ -27,16 +26,16 @@ untracked fun captureStderr(f: () -> void): String {
 }
 
 @test
-fun testPrintErrorLnSingleNewline(): void {
-  T.expectEq(captureStderr(() -> print_error_ln("foo")), "foo\n");
-  T.expectEq(captureStderr(() -> print_error_ln(42)), "42\n");
-  T.expectEq(captureStderr(() -> print_error_ln("")), "\n");
+untracked fun testPrintErrorLnSingleNewline(): void {
+  T.expectEq(captureStderr(untracked () -> print_error_ln("foo")), "foo\n");
+  T.expectEq(captureStderr(untracked () -> print_error_ln(42)), "42\n");
+  T.expectEq(captureStderr(untracked () -> print_error_ln("")), "\n");
 }
 
 @test
-fun testPrintErrorAndRaw(): void {
-  T.expectEq(captureStderr(() -> print_error("bar")), "bar\n");
-  T.expectEq(captureStderr(() -> print_error_raw("baz")), "baz");
+untracked fun testPrintErrorAndRaw(): void {
+  T.expectEq(captureStderr(untracked () -> print_error("bar")), "bar\n");
+  T.expectEq(captureStderr(untracked () -> print_error_raw("baz")), "baz");
 }
 
 module end;
