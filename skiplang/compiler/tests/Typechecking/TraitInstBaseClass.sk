@@ -1,0 +1,155 @@
+module Typechecking_TraitInstBaseClass;
+
+// 1. Instance method returning inst on base class with children
+trait Cloner {
+  fun make(): inst;
+}
+
+base class MyList uses Cloner {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int)
+
+  overridable fun make(): MyList {
+    MyCons(42)
+  }
+
+  fun show(): String
+  | MyNil(m) -> m
+  | MyCons(h) -> h.toString()
+}
+
+fun callMake<C: Cloner>(x: C): C {
+  x.make()
+}
+
+// 2. Explicit child re-implementation of Cloner
+class CustomChild(tag: String) extends MyList uses Cloner {
+  fun make(): CustomChild {
+    CustomChild(this.tag + "!")
+  }
+
+  fun show(): String {
+    this.tag
+  }
+}
+
+// 3. Static method returning inst with @base_required
+trait MyFromIter<+T> {
+  @base_required
+  static fun fromIter(x: T): inst;
+}
+
+base class MySeq<+T> uses MyFromIter<T> {
+  children =
+  | SNil(msg: String)
+  | SCons(head: T)
+
+  static fun fromIter(x: T): MySeq<T> {
+    SCons(x)
+  }
+
+  fun show[T: Show](): String
+  | SNil(m) -> m
+  | SCons(h) -> h.toString()
+}
+
+fun buildClass<T, C: MyFromIter<T>>(cls: Class<C>, x: T): C {
+  cls::fromIter(x)
+}
+
+fun buildConcrete<T, C: MyFromIter<T>>(cls: Concrete<C>, x: T): C {
+  cls::fromIter(x)
+}
+
+// 4. Purely contravariant inst trait is still inherited by children
+trait SameAs {
+  fun sameAs(other: inst): Bool;
+}
+
+base class Key uses SameAs {
+  children =
+  | KInt(v: Int)
+  | KStr(s: String)
+
+  fun sameAs(other: Key): Bool {
+    (this, other) match {
+    | (KInt(a), KInt(b)) -> a == b
+    | (KStr(a), KStr(b)) -> a == b
+    | _ -> false
+    }
+  }
+}
+
+fun checkSame<K: SameAs>(a: K, b: K): Bool {
+  a.sameAs(b)
+}
+
+// 5. Base class preserving `this` still propagates Cloner to children
+base class PolyBase uses Cloner {
+  fun make(): this;
+  fun label(): String;
+}
+
+class PolyChild(s: String) extends PolyBase {
+  fun make(): this {
+    PolyChild(this.s + "+")
+  }
+
+  fun label(): String {
+    this.s
+  }
+}
+
+// 6. Contravariant wrapper in return position (Sink<-T>) is still contravariant in inst
+class Sink<-T>(f: T ~> String) {
+  fun send(x: T): String {
+    this.f(x)
+  }
+}
+
+trait HasSink {
+  fun sink(): Sink<inst>;
+}
+
+base class Event uses HasSink {
+  children =
+  | EvA(n: Int)
+  | EvB(s: String)
+
+  fun sink(): Sink<Event> {
+    Sink(e ~>
+      e match {
+      | EvA(n) -> n.toString()
+      | EvB(s) -> s
+      }
+    )
+  }
+}
+
+fun sendToSelf<E: HasSink>(e: E): String {
+  e.sink().send(e)
+}
+
+@exptest
+fun main(): void {
+  l1 = callMake<MyList>(MyNil("ok"));
+  l2 = callMake((MyNil("ok") : MyList));
+  joined = if (true) MyNil("a") else MyCons(1);
+  l3 = callMake(joined);
+  c1: CustomChild = callMake(CustomChild("hi"));
+  s1 = buildClass(MySeq, 7);
+  s2 = buildConcrete<Int, MySeq<Int>>(SNil, 9);
+  same = checkSame(KInt(3), KInt(3));
+  p: PolyChild = callMake(PolyChild("p"));
+  ev = sendToSelf(EvA(5));
+  qc = QuickCheck.sampleShrink(if (true) Some(42) else None())
+    .take(3)
+    .collect(Array)
+    .size();
+  print_string(
+    `${l1.show()},${l2.show()},${l3.show()},${c1.show()},${s1.show()},${s2.show()},${same},${p.label()},${ev},${qc}`,
+  )
+}
+
+module end;
