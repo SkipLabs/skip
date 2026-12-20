@@ -46,12 +46,20 @@ base class StmtNode {
 
 class StmtState{sacc: List<O.Stmt>, scur: StmtNode}
 
-class Env{breakTmp: ?O.LocalVar, breakLabel: ?O.Name, continueLabel: ?O.Name}
+class Env{
+  breakTmp: ?O.LocalVar,
+  breakLabel: ?O.Name,
+  continueLabel: ?O.Name,
+  returnTmp: ?O.LocalVar,
+  returnLabel: ?O.Name,
+}
 
 const EMPTY_ENV: Env = Env{
   breakTmp => None(),
   breakLabel => None(),
   continueLabel => None(),
+  returnTmp => None(),
+  returnLabel => None(),
 };
 
 /************************************************************/
@@ -836,8 +844,15 @@ fun expr_(
     (acc1, O.Expr(ty, pos, O.Await(e2)))
   | TAst.Return(e1) ->
     (acc1, e2) = expr(new_id, env, acc, e1);
-    acc2 = List.Cons(O.Return(e2), acc1);
-    (acc2, OU.make_void(pos))
+    (env.returnTmp, env.returnLabel) match {
+    | (Some(retTmp), Some(retLabel)) ->
+      !acc1 = List.Cons(O.Assign(retTmp, e2), acc1);
+      !acc1 = List.Cons(O.JumpTo(retLabel), acc1);
+      (acc1, O.Expr(ty, pos, O.Unreachable()))
+    | _ ->
+      acc2 = List.Cons(O.Return(e2), acc1);
+      (acc2, OU.make_void(pos))
+    }
   | TAst.Async(_, e1) ->
     (acc2, e2) = expr(new_id, EMPTY_ENV, List[], e1);
     s = make_seq(acc2);
@@ -887,6 +902,110 @@ fun expr_(
     mbl1 = mbl.map(cur1 -> match_branch(new_id, env, var, cur1));
     acc2 = List.Cons(O.Try(pos, e2, mbl1), acc1);
     (acc2, expr_of_var(var))
+  | TAst.TryFinally(e1, fin, retTyOpt) ->
+    info = OU.nonconst_binding_info;
+    intTy = OU.make_int_type(pos);
+    exnTy = OU.make_exception_type(pos);
+    intLit = (n: Int) -> O.Expr(intTy, pos, O.ELiteral(O.LInt(n)));
+    (!acc, resVar) = make_var(new_id, acc, ty, pos, info);
+    (!acc, exitKindVar) = make_var(new_id, acc, intTy, pos, info);
+    (!acc, exnVar) = make_var(new_id, acc, exnTy, pos, info);
+    retTmpOpt = env.returnTmp match {
+    | Some(existing) -> Some(existing)
+    | None() ->
+      retTyOpt.map(rt -> {
+        (!acc, rv) = make_var(new_id, acc, expr_type_(rt), pos, info);
+        rv
+      })
+    };
+    l_try = O.Name(pos, "_tf_try!" + new_id());
+    l_break_fin = O.Name(pos, "_tf_break!" + new_id());
+    l_cont_fin = O.Name(pos, "_tf_cont!" + new_id());
+    l_ret_fin = O.Name(pos, "_tf_ret!" + new_id());
+    l_fin = O.Name(pos, "_tf_fin!" + new_id());
+    l_after = O.Name(pos, "_tf_after!" + new_id());
+    bodyEnv = env with {
+      breakLabel => env.breakLabel.map(_ -> l_break_fin),
+      continueLabel => env.continueLabel.map(_ -> l_cont_fin),
+      returnTmp => retTmpOpt,
+      returnLabel => retTmpOpt.map(_ -> l_ret_fin),
+    };
+    exnCatchName = O.Name(pos, "_tf_exn!" + new_id());
+    exnBinding = O.Binding(exnTy, exnCatchName, OU.const_binding_info);
+    tryBodyStmt = O.Seq(
+      List[
+        block(new_id, bodyEnv, resVar, e1),
+        O.Assign(exitKindVar, intLit(0)),
+        O.JumpTo(l_fin),
+      ],
+    );
+    catchBodyStmt = O.Seq(
+      List[
+        O.Assign(exnVar, O.Expr(exnTy, pos, O.Local(exnCatchName))),
+        O.Assign(exitKindVar, intLit(1)),
+        O.JumpTo(l_fin),
+      ],
+    );
+    finStmt = toplevel_block(new_id, env, fin);
+    switchBranches = mutable Vector<O.SwitchBranch>[
+      O.SwitchBranch(List[(pos, O.LInt(1))], O.Throw(expr_of_var(exnVar))),
+    ];
+    env.breakLabel.each(outerBreak ->
+      switchBranches.push(
+        O.SwitchBranch(List[(pos, O.LInt(2))], O.JumpTo(outerBreak)),
+      )
+    );
+    env.continueLabel.each(outerCont ->
+      switchBranches.push(
+        O.SwitchBranch(List[(pos, O.LInt(3))], O.JumpTo(outerCont)),
+      )
+    );
+    retTmpOpt.each(retTmp -> {
+      retAction = env.returnLabel match {
+      | Some(outerRet) -> O.JumpTo(outerRet)
+      | None() -> O.Return(expr_of_var(retTmp))
+      };
+      switchBranches.push(O.SwitchBranch(List[(pos, O.LInt(4))], retAction))
+    });
+    dispatchStmt = O.Switch(
+      expr_of_var(exitKindVar),
+      List::createFromItems(switchBranches),
+      Some(O.JumpTo(l_after)),
+    );
+    jumpStmts = mutable Vector<O.LabeledStmt>[
+      O.LabeledStmt(
+        l_try,
+        O.TryCatch(pos, tryBodyStmt, exnBinding, catchBodyStmt),
+      ),
+    ];
+    if (env.breakLabel.isSome()) {
+      jumpStmts.push(
+        O.LabeledStmt(
+          l_break_fin,
+          O.Seq(List[O.Assign(exitKindVar, intLit(2)), O.JumpTo(l_fin)]),
+        ),
+      )
+    };
+    if (env.continueLabel.isSome()) {
+      jumpStmts.push(
+        O.LabeledStmt(
+          l_cont_fin,
+          O.Seq(List[O.Assign(exitKindVar, intLit(3)), O.JumpTo(l_fin)]),
+        ),
+      )
+    };
+    if (retTmpOpt.isSome()) {
+      jumpStmts.push(
+        O.LabeledStmt(
+          l_ret_fin,
+          O.Seq(List[O.Assign(exitKindVar, intLit(4)), O.JumpTo(l_fin)]),
+        ),
+      )
+    };
+    jumpStmts.push(O.LabeledStmt(l_fin, O.Seq(List[finStmt, dispatchStmt])));
+    jumpStmts.push(O.LabeledStmt(l_after, OU.make_void_statement(pos)));
+    !acc = List.Cons(O.JumpBlock(List::createFromItems(jumpStmts), false), acc);
+    (acc, expr_of_var(resVar))
   | TAst.LazyLambda _ ->
     print_error(pos.toString());
     pos.die("NAst.LazyLambda should have been expanded")

@@ -20,7 +20,7 @@ Companion docs:
 - **Plain `fun` on a `mutable class` cannot be called on `mutable` or `readonly` receivers** — use `readonly fun` for read-only helpers, `mutable fun` for mutators.
 - **Pure `~>` closures cannot capture mutable locals** — use `->` when capturing/mutating locals.
 - **`while (true)` is a compile error** — use `loop { ... }`.
-- **No `return`, `break`, or `continue` directly inside `try { ... } catch { ... }`** — return a value from `try`/`catch` instead.
+- **No `return`, `break`, or `continue` directly inside a `finally { ... }` block** (and no `yield`/`yield*`/`yield break` inside `try`/`catch`/`finally`) — `return`, `break`, and `continue` are allowed inside `try` and `catch` and run enclosing `finally` blocks before transferring control.
 - **Collection literals require the type prefix**: `Array[1, 2]`, `mutable Vector[1, 2]`, `Map["a" => 1]`; bare `[1, 2]` is a syntax error.
 - **Match guards use `if (cond)`** (not `when`/`where`). **Pattern as-bindings use `x @ Pat`** (not `as`; `expr as Pat` is a runtime-checked cast).
 - **`freeze()` and `async`/`await` (`^T`) are unavailable in the current backend**: use `.chill()` / `.collect(Array)` instead of `freeze()`; do not call `async fun`.
@@ -124,7 +124,7 @@ fun bindingsDemo(): Int {
 - **`try` / `catch` / `throw`**:
   - `try { body } catch { | MyExn(m) -> handle(m) | e -> fallback(e) }`
   - `throw expr` takes any `Exception` subclass and diverges.
-  - **Restriction**: `return`, `break`, and `continue` are forbidden directly inside `try`/`catch`.
+  - **Control flow**: `return`, `break`, and `continue` are allowed inside `try` and `catch` (enclosing `finally` blocks run in inner-to-outer order before transferring control). They remain forbidden directly inside `finally`, and `yield`/`yield*`/`yield break` remain forbidden inside `try`/`catch`/`finally`.
 - **Generators (`yield` / `yield*` / `yield break`)**:
   - Any function, method, or lambda containing `yield expr`, `yield* expr`, or `yield break` is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
   - `yield* expr` delegates yielding every element of `expr` (desugaring to `for (x in expr) yield x`, accepting any `Iterator` or `Sequence` supporting `.values()`).

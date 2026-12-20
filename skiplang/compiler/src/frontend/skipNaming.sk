@@ -154,6 +154,7 @@ class Env{
   macros: UMap<MacroDefinition>,
   return_forbidden: Bool,
   break_continue_forbidden: Bool,
+  yield_forbidden: Bool,
 }
 
 // underscore patterns start with _
@@ -269,7 +270,7 @@ fun checkNoReturn(posBody: N.Expr, inGenerator: Bool = false): void {
   | N.Binop _
   | N.Unop _ ->
     void
-  | N.Try(e, branches_opt, _fin_opt, _l1, _l2, _l3) ->
+  | N.Try(e, branches_opt, _fin_opt) ->
     checkNoReturn(e, inGenerator);
     branches_opt.each(branches -> {
       for (branch in branches) {
@@ -517,7 +518,7 @@ private fun walkYieldReturnDisjoint(
         oScrut.continueState,
       ),
     )
-  | N.Try(tryBody, branchesOpt, finOpt, _, _, _) ->
+  | N.Try(tryBody, branchesOpt, finOpt) ->
     oBody = walkYieldReturnDisjoint(tryBody, state);
     out = branchesOpt match {
     | Some(branches) ->
@@ -1058,6 +1059,7 @@ fun make_env(): Env {
     macros => UMap::create(),
     return_forbidden => false,
     break_continue_forbidden => false,
+    yield_forbidden => false,
   }
 }
 
@@ -1366,7 +1368,7 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
     f = f1.union(f2);
     changed = c1 || c2;
     (f, changed, if (changed) (fr, N.Binop(op, e1, e2)) else ex)
-  | N.Try(e1, mbl_opt, fin_opt, l1, l2_opt, l3_opt) ->
+  | N.Try(e1, mbl_opt, fin_opt) ->
     (f1, c1, !e1) = check_locals(bound, e1);
     (f2, c2, !mbl_opt) = mbl_opt match {
     | None() -> (empty_free, false, None())
@@ -1380,34 +1382,9 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
       (ff, cf, !fin) = check_locals(bound, fin);
       (ff, cf, Some(fin))
     };
-    // The lambdas l1, l2, and l3 correspond to the same code as e1, mbl, and
-    // fin respectively, so we discard the computed free variables/errors as
-    // they would have been found already by the above calls. However, we still
-    // need to call check_locals on them to compute the correct captured
-    // variables.
-    (f4, c4, !l1) = check_locals(bound, l1);
-    (f5, c5, !l2_opt) = l2_opt match {
-    | None() -> (empty_free, false, None())
-    | Some(l2) ->
-      (fl2, cl2, !l2) = check_locals(bound, l2);
-      (fl2, cl2, Some(l2))
-    };
-    (f6, c6, !l3_opt) = l3_opt match {
-    | None() -> (empty_free, false, None())
-    | Some(l3) ->
-      (fl3, cl3, !l3) = check_locals(bound, l3);
-      (fl3, cl3, Some(l3))
-    };
-    invariant((f1.m == f4.m) && (f2.m == f5.m) && (f3.m == f6.m));
     f = f1.union(f2.union(f3));
-    changed = c1 || c2 || c3 || c4 || c5 || c6;
-    (
-      f,
-      changed,
-      if (changed) (fr, N.Try(e1, mbl_opt, fin_opt, l1, l2_opt, l3_opt)) else {
-        ex
-      },
-    )
+    changed = c1 || c2 || c3;
+    (f, changed, if (changed) (fr, N.Try(e1, mbl_opt, fin_opt)) else ex)
   | N.Is(e1, pat) ->
     (f1, changed, !e1) = check_locals(bound, e1);
     (f1, changed, if (changed) (fr, N.Is(e1, pat)) else ex)
@@ -5309,69 +5286,31 @@ fun expr_(
     env2 = env with {
       return_forbidden => false,
       break_continue_forbidden => false,
+      yield_forbidden => false,
     };
     lambda(context, acc, env2, pos, mods, nparams, e)
   | A.Tuple(el) ->
     N.tuple_expr(context, pos, el.map(ex -> expr(context, acc, env, ex)))
   | A.TemplateLiteral(ep) -> N.TemplateLiteral(call_args(context, acc, env, ep))
   | A.Try(e, mbl_opt, fin_opt) ->
-    env2 = env with {
+    try_env = env with {yield_forbidden => true};
+    fin_env = env with {
       return_forbidden => true,
       break_continue_forbidden => true,
+      yield_forbidden => true,
     };
-    e1 = expr(context, acc, env2, e);
+    e1 = expr(context, acc, try_env, e);
     mbl1 = mbl_opt.map(mbl ->
-      mbl.map(mb -> match_branch(context, acc, env2, mb))
+      mbl.map(mb -> match_branch(context, acc, try_env, mb))
     );
-    fin1 = fin_opt.map(fin -> expr(context, acc, env2, fin));
-    l1 = (
-      pos,
-      lambda(
-        context,
-        acc,
-        env2,
-        pos,
-        A.Lam_modifier{is_mutable => true, is_untracked => false},
-        Positional(Array[]),
-        e,
-      ),
-    );
-    l2 = mbl_opt.map(mbl -> {
-      exn_var = sk_new_var_name(acc.classAcc.next_id, pos);
-      (
-        pos,
-        lambda(
-          context,
-          acc,
-          env2,
-          pos,
-          A.Lam_modifier{is_mutable => true, is_untracked => false},
-          Positional(Array[(exn_var, None())]),
-          (pos, A.Match((pos, A.Var(exn_var)), mbl)),
-        ),
-      )
-    });
-    l3 = fin_opt.map(fin ->
-      (
-        fin.i0,
-        lambda(
-          context,
-          acc,
-          env2,
-          fin.i0,
-          A.Lam_modifier{is_mutable => true, is_untracked => false},
-          Positional(Array[]),
-          fin,
-        ),
-      )
-    );
-    N.Try(e1, mbl1, fin1, l1, l2, l3)
+    fin1 = fin_opt.map(fin -> expr(context, acc, fin_env, fin));
+    N.Try(e1, mbl1, fin1)
   | A.Await(e) -> sk_await(context, acc, env, pos, e)
   | A.Return(e) ->
     if (env.return_forbidden) {
       SkipError.error(
         pos,
-        "Forbidden use of 'return' inside a 'try' expression.",
+        "Forbidden use of 'return' inside a 'finally' expression.",
         None(),
       )
     } else {
@@ -5379,7 +5318,7 @@ fun expr_(
       N.Return(expr(context, acc, env, e))
     }
   | A.Yield(e) ->
-    if (env.return_forbidden) {
+    if (env.yield_forbidden) {
       SkipError.error(
         pos,
         "Forbidden use of 'yield' inside a 'try' expression.",
@@ -5390,7 +5329,7 @@ fun expr_(
       N.Yield(expr(context, acc, env, e))
     }
   | A.YieldStar(e) ->
-    if (env.return_forbidden) {
+    if (env.yield_forbidden) {
       SkipError.error(
         pos,
         "Forbidden use of 'yield*' inside a 'try' expression.",
@@ -5405,7 +5344,7 @@ fun expr_(
       expandForEachMacro(context, acc, env, binding, e, yieldBody, voidExpr)
     }
   | A.YieldBreak() ->
-    if (env.return_forbidden) {
+    if (env.yield_forbidden) {
       SkipError.error(
         pos,
         "Forbidden use of 'yield break' inside a 'try' expression.",
@@ -5428,7 +5367,7 @@ fun expr_(
     if (env.break_continue_forbidden) {
       SkipError.error(
         pos,
-        "Forbidden use of 'continue' inside a 'try' expression.",
+        "Forbidden use of 'continue' inside a 'finally' expression.",
         None(),
       )
     } else {
@@ -5439,7 +5378,7 @@ fun expr_(
     if (env.break_continue_forbidden) {
       SkipError.error(
         pos,
-        "Forbidden use of 'break' inside a 'try' expression.",
+        "Forbidden use of 'break' inside a 'finally' expression.",
         None(),
       )
     } else {
