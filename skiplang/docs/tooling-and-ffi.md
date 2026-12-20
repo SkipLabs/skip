@@ -162,6 +162,8 @@ skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 
 Precedence when multiple export annotations exist: target-specific (`@cpp_export` / `@wasm_export`) > `@export` > `@cpp_extern` > `@cpp_runtime` > `--export-function-as`.
 
+**Architectural invariant — no cross-call hidden state behind exports**: never build process-global mutable registries, `open`/`close` integer handle tables, or ambient cross-call state behind `@export` / `@wasm_export` / `@cpp_export` / `@cpp_extern` entrypoints. Hidden mutable state breaks pure reactive/incremental semantics and compiler CSE/purity assumptions (do not work around it with `@debug`, `untracked`, or `@allow_tracked_call`). Keep exported FFI entrypoints stateless and explicit, rooting any persistent state in `SKStore` (`ContextGraph`, named slots, `EHandle`).
+
 ### C ABI Type Mapping
 
 | Skip Type | LLVM IR | C (`runtime.h`) | Notes |
