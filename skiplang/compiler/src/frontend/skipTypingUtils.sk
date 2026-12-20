@@ -1878,6 +1878,145 @@ private fun is_never_or_never_bounded(
   }
 }
 
+private fun extract_non_contra_inst_traits(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  ty: N.Type_,
+): Array<N.Name> {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tpromoted(_, _, _, _, name, _)
+  | N.Tapply(_, name, _) ->
+    if (
+      SkipNaming.getClassTypeInfo(context, name).kind is Ast.KTrait() &&
+      SkipInherit.trait_name_has_non_contra_inst(context, name)
+    ) {
+      Array[name]
+    } else {
+      Array[]
+    }
+  | N.Tset(_, _, _, elts) ->
+    elts
+      .filter(elt ->
+        elt.kind is Ast.KTrait() &&
+          SkipInherit.trait_name_has_non_contra_inst(context, elt.name)
+      )
+      .map(elt -> elt.name)
+  | _ -> Array[]
+  }
+}
+
+private fun non_inherited_inst_trait_note_for_class(
+  context: mutable SKStore.Context,
+  pos: FileRange,
+  child_cd: SkipNaming.ClassTypeInfo,
+  traits: Array<N.Name>,
+): List<(FileRange, String)> {
+  for (tname in traits) {
+    if (
+      child_cd.use.maybeGetName(tname).isNone() &&
+      child_cd.extends_.maybeGetName(tname).isNone()
+    ) {
+      for ((base_name, _, _) in child_cd.extends_) {
+        base_cd = SkipNaming.getClassTypeInfo(context, base_name);
+        if (
+          base_cd.kind is Ast.KBase() &&
+          base_cd.use.maybeGetName(tname).isSome()
+        ) {
+          return List[
+            (
+              pos,
+              `Base class '${base_name.i1}' uses '${tname.i1}', but subclass '${
+                child_cd.name.i1
+              }' does not inherit it because '${
+                tname.i1
+              }' uses 'inst' in a covariant or invariant position and '${
+                base_name.i1
+              }' does not preserve 'this'.\nTo fix this, upcast to '${
+                base_name.i1
+              }', preserve 'this' in '${base_name.i1}', or declare 'uses ${
+                tname.i1
+              }' on '${child_cd.name.i1}'.`,
+            ),
+          ]
+        }
+      }
+    }
+  };
+  List.Nil()
+}
+
+private fun non_inherited_inst_trait_note(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  ty1: N.Type_,
+  ty2: N.Type_,
+  visited: SSet = SSet[],
+): List<(FileRange, String)> {
+  traits = extract_non_contra_inst_traits(context, acc, ty2);
+  if (traits.isEmpty()) return List.Nil();
+  Types.unfold_type(acc.subst, ty1).i1 match {
+  | N.Tpromoted(_, _, _, _, cname, _)
+  | N.Tapply(_, cname, _) ->
+    child_cd = SkipNaming.getClassTypeInfo(context, cname);
+    non_inherited_inst_trait_note_for_class(context, ty1.i0, child_cd, traits)
+  | N.Tset(_, _, _, elts) ->
+    elts.find(elt -> elt.kind is Ast.KClass()) match {
+    | Some(celt) ->
+      child_cd = SkipNaming.getClassTypeInfo(context, celt.name);
+      non_inherited_inst_trait_note_for_class(context, ty1.i0, child_cd, traits)
+    | None() ->
+      kbases = elts.filter(elt -> elt.kind is Ast.KBase());
+      min_kbases = kbases.filter(b ->
+        !kbases.any(other ->
+          other.name.i1 != b.name.i1 &&
+            SkipNaming.getClassTypeInfo(context, other.name)
+              .extends_.maybeGetName(b.name)
+              .isSome()
+        )
+      );
+      if (min_kbases.size() == 1) {
+        child_cd = SkipNaming.getClassTypeInfo(context, min_kbases[0].name);
+        non_inherited_inst_trait_note_for_class(
+          context,
+          ty1.i0,
+          child_cd,
+          traits,
+        )
+      } else if (min_kbases.size() > 1) {
+        for (tname in traits) {
+          for (b in kbases) {
+            base_cd = SkipNaming.getClassTypeInfo(context, b.name);
+            if (base_cd.use.maybeGetName(tname).isSome()) {
+              min_bases_str = min_kbases.map(m -> m.name.i1).join(" & ");
+              return List[
+                (
+                  ty1.i0,
+                  `Base class '${b.name.i1}' uses '${
+                    tname.i1
+                  }', but the joined type '${min_bases_str}' has no unique minimal base class and does not inherit traits that use 'inst' in a covariant or invariant position.\nTo fix this, upcast explicitly to '${
+                    b.name.i1
+                  }'.`,
+                ),
+              ]
+            }
+          }
+        };
+        List.Nil()
+      } else {
+        List.Nil()
+      }
+    }
+  | N.Tparam(_, _, id, _) if (!visited.contains(id)) ->
+    !visited = visited.set(id);
+    for (u in acc.tparam_constraints.findUppers(id)) {
+      note = non_inherited_inst_trait_note(context, acc, u, ty2, visited);
+      if (!note.isEmpty()) return note
+    };
+    List.Nil()
+  | _ -> List.Nil()
+  }
+}
+
 fun suggested_join_fix(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -1906,6 +2045,10 @@ fun suggested_join_fix(
         "'never' does not implicitly subtype other types inside generic, function, or awaitable type arguments"
       };
       return List[(ty1.i0, note)]
+    };
+    inst_note = non_inherited_inst_trait_note(context, acc, ty1, ty2);
+    if (!inst_note.isEmpty()) {
+      return inst_note
     };
     try {
       prom_ty2 = promote(context, env, acc, ty2);
