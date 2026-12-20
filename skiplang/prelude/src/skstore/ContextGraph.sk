@@ -2594,14 +2594,20 @@ mutable class ContextGraph private {
             this.sync,
           )
         } else {
-          registerNamedContextsChecked(
-            pinnedContexts,
-            checkedSlots.toArray(),
-            namedEntries,
-            this.sync,
-            removedSlots,
-            Array[this.slotPrefix],
-            sysEntries,
+          checkedSlotArr = checkedSlots.toArray();
+          commitSync = this.sync;
+          systemSlot = this.slotPrefix;
+          // TODO(#242): migrate ContextGraph lifecycle methods to untracked.
+          Unsafe.unsafe_untracked_call(untracked () ->
+            registerNamedContextsChecked(
+              pinnedContexts,
+              checkedSlotArr,
+              namedEntries,
+              commitSync,
+              removedSlots,
+              Array[systemSlot],
+              sysEntries,
+            )
           )
         };
         if (!committed) {
@@ -2690,16 +2696,21 @@ mutable class ContextGraph private {
               max(1, prevSeq),
             );
             slots = toRemove.toArray();
-            registerNamedContextsChecked(
-              Some(pinned),
-              slots,
-              Array[],
-              this.sync,
-              slots,
-              Array[this.slotPrefix],
-              Array[],
-              Array[this.slotPrefix],
-              Array[(this.slotPrefix, nextFloor)],
+            commitSync = this.sync;
+            systemSlot = this.slotPrefix;
+            // TODO(#242): migrate ContextGraph lifecycle methods to untracked.
+            Unsafe.unsafe_untracked_call(untracked () ->
+              registerNamedContextsChecked(
+                Some(pinned),
+                slots,
+                Array[],
+                commitSync,
+                slots,
+                Array[systemSlot],
+                Array[],
+                Array[systemSlot],
+                Array[(systemSlot, nextFloor)],
+              )
             )
           } finally {
             gUnsafeFree(pinned)
@@ -3494,14 +3505,21 @@ mutable class ContextGraph private {
             this.sync,
           )
         | None() ->
-          registerNamedContextsChecked(
-            pinnedContexts,
-            checkedSlots,
-            namedEntries,
-            this.sync,
-            Array[],
-            Array[this.slotPrefix],
-            Array[(this.slotPrefix, sysCtx.clone())],
+          sysEntries = Array[(this.slotPrefix, sysCtx.clone())];
+          checkedSlotArr = checkedSlots;
+          commitSync = this.sync;
+          systemSlot = this.slotPrefix;
+          // TODO(#242): migrate ContextGraph lifecycle methods to untracked.
+          Unsafe.unsafe_untracked_call(untracked () ->
+            registerNamedContextsChecked(
+              pinnedContexts,
+              checkedSlotArr,
+              namedEntries,
+              commitSync,
+              Array[],
+              Array[systemSlot],
+              sysEntries,
+            )
           )
         };
         if (!committed) {
