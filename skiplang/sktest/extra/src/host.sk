@@ -350,10 +350,7 @@ private mutable class WorkQueue(
   }
 }
 
-// The parallel test runner calls this from a tracked context, so it must
-// appear tracked to callers even though its body is untracked (it captures
-// stdout via the OS). @allow_tracked_call is the sanctioned escape hatch.
-@allow_tracked_call
+// This host helper captures stdout via the OS, so callers must be untracked.
 untracked fun expectStdout(
   f: untracked () ~> void,
   expectedFile: String,
