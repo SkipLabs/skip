@@ -8,7 +8,26 @@ base class ResolvedInput {
   children =
   | ResolvedObject(path: String)
   | ResolvedArchive(path: String, wholeArchive: Bool)
-  | ResolvedShared(soname: String)
+  | ResolvedShared(
+    soname: String,
+    symVersions: Array<(String, ?String)> = Array[],
+  )
+}
+
+private fun upsertSharedEntry(
+  v: mutable Vector<(String, Array<(String, ?String)>)>,
+  soname: String,
+  symVers: Array<(String, ?String)>,
+): void {
+  for (i in Range(0, v.size())) {
+    if (v[i].i0 == soname) {
+      if (v[i].i1.isEmpty() && !symVers.isEmpty()) {
+        v.set(i, (soname, symVers))
+      };
+      return void
+    }
+  };
+  v.push((soname, symVers))
 }
 
 class LinkerScriptEntry(path: String, asNeeded: Bool)
@@ -448,7 +467,8 @@ private fun classifyAndResolveFile(
   targetMachine: ?Int = None(),
   sysroot: ?String = None(),
   asNeeded: Bool = false,
-  asNeededOut: ?mutable Vector<String> = None(),
+  asNeededOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
+  sharedOrderOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
 ): void {
   canonKey = FileSystem.realpath(path).default(path);
   visitKey = if (asNeeded) `as_needed:${canonKey}` else canonKey;
@@ -475,13 +495,13 @@ private fun classifyAndResolveFile(
     if (eType == 3) { // ET_DYN shared object
       bytes = readFileBytes(path);
       soname = readElfSoname(bytes).default(Path.basename(path));
+      symVers = readElfSharedSymbolVersions(bytes);
       if (!soname.startsWith("ld-linux")) {
+        sharedOrderOut.each(v -> upsertSharedEntry(v, soname, symVers));
         if (asNeeded) {
-          asNeededOut.each(v -> {
-            if (!v.contains(soname)) v.push(soname)
-          })
+          asNeededOut.each(v -> upsertSharedEntry(v, soname, symVers))
         } else {
-          out.push(ResolvedShared(soname))
+          out.push(ResolvedShared(soname, symVers))
         }
       }
     } else {
@@ -519,6 +539,7 @@ private fun classifyAndResolveFile(
           sysroot,
           entryAsNeeded,
           asNeededOut,
+          sharedOrderOut,
         )
       } else if (entry.startsWith("/")) {
         hasSysroot = sysroot match {
@@ -537,6 +558,7 @@ private fun classifyAndResolveFile(
             sysroot,
             entryAsNeeded,
             asNeededOut,
+            sharedOrderOut,
           )
         } else if (!hasSysroot && FileSystem.exists(entry)) {
           classifyAndResolveFile(
@@ -549,6 +571,7 @@ private fun classifyAndResolveFile(
             sysroot,
             entryAsNeeded,
             asNeededOut,
+            sharedOrderOut,
           )
         } else if (!entryAsNeeded) {
           linkError(
@@ -576,13 +599,13 @@ private fun classifyAndResolveFile(
             sysroot,
             entryAsNeeded,
             asNeededOut,
+            sharedOrderOut,
           )
         | None() ->
           if (entryAsNeeded) {
             if (entry.contains(".so") && !entry.startsWith("ld-linux")) {
-              asNeededOut.each(v -> {
-                if (!v.contains(entry)) v.push(entry)
-              })
+              sharedOrderOut.each(v -> upsertSharedEntry(v, entry, Array[]));
+              asNeededOut.each(v -> upsertSharedEntry(v, entry, Array[]))
             }
           } else {
             linkError(
@@ -605,7 +628,8 @@ private fun resolveElfLibraryImpl(
   targetMachine: ?Int,
   sysroot: ?String,
   asNeeded: Bool,
-  asNeededOut: ?mutable Vector<String>,
+  asNeededOut: ?mutable Vector<(String, Array<(String, ?String)>)>,
+  sharedOrderOut: ?mutable Vector<(String, Array<(String, ?String)>)>,
 ): void {
   if (lib.startsWith(":")) {
     exact = lib.stripPrefix(":");
@@ -622,6 +646,7 @@ private fun resolveElfLibraryImpl(
           sysroot,
           asNeeded,
           asNeededOut,
+          sharedOrderOut,
         );
         return void
       }
@@ -643,6 +668,7 @@ private fun resolveElfLibraryImpl(
           sysroot,
           asNeeded,
           asNeededOut,
+          sharedOrderOut,
         );
         return void
       }
@@ -659,6 +685,7 @@ private fun resolveElfLibraryImpl(
         sysroot,
         asNeeded,
         asNeededOut,
+        sharedOrderOut,
       );
       return void
     }
@@ -677,7 +704,8 @@ fun resolveElfLibrary(
   out: mutable Vector<ResolvedInput>,
   targetMachine: ?Int = None(),
   sysroot: ?String = None(),
-  asNeededOut: ?mutable Vector<String> = None(),
+  asNeededOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
+  sharedOrderOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
 ): void {
   resolveElfLibraryImpl(
     lib,
@@ -690,6 +718,7 @@ fun resolveElfLibrary(
     sysroot,
     false,
     asNeededOut,
+    sharedOrderOut,
   )
 }
 
@@ -701,7 +730,8 @@ fun resolveElfInputPath(
   out: mutable Vector<ResolvedInput>,
   targetMachine: ?Int = None(),
   sysroot: ?String = None(),
-  asNeededOut: ?mutable Vector<String> = None(),
+  asNeededOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
+  sharedOrderOut: ?mutable Vector<(String, Array<(String, ?String)>)> = None(),
 ): void {
   classifyAndResolveFile(
     path,
@@ -713,6 +743,7 @@ fun resolveElfInputPath(
     sysroot,
     false,
     asNeededOut,
+    sharedOrderOut,
   )
 }
 

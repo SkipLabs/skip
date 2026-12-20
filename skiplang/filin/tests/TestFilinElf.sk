@@ -563,7 +563,7 @@ fun testElf64LibSearchDashLSharedSonameLinkerScriptAndRunpath(): void {
     | Filin.ResolvedObject(p) ->
       linker.putObject(context, p, Filin.readFileBytes(p))
     | Filin.ResolvedArchive(p, w) -> linker.putArchiveFile(context, p, w)
-    | Filin.ResolvedShared(sn) -> needed.push(sn)
+    | Filin.ResolvedShared(sn, _) -> needed.push(sn)
     }
   };
   T.expectTrue(needed.contains("libmydyn.so.1"));
