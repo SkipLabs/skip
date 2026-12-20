@@ -1,0 +1,211 @@
+@serialize
+base class RootShadowUnion uses Equality {
+  children =
+  | ShadowLeaf(n: Int)
+}
+
+module Syntax_SerializeSchemaDerive;
+
+// Local non-union class shadowing root union child `ShadowLeaf`, with manual
+// `meta` (no `ShadowLeafMetaClass` constructor).
+class ShadowLeaf(label: String) uses Equality {
+  const meta: ShadowLeafManualMeta = ShadowLeafManualMeta();
+}
+
+class ShadowLeafManualMeta()
+  extends MetaClass<ShadowLeaf>
+  uses Serialization.Serializer<ShadowLeaf> {
+  fun description(): String {
+    "ShadowLeaf"
+  }
+  fun serialize(value: ShadowLeaf, writer: mutable Serialization.Writer): void {
+    writer.writeString(value.label)
+  }
+  fun deserialize(reader: mutable Serialization.Reader): ShadowLeaf {
+    ShadowLeaf(reader.readString())
+  }
+}
+
+@serialize
+class ShadowHolder(leaf: ShadowLeaf) uses Equality
+
+@serialize
+class Point(x: Int, y: Int) uses Equality
+
+@schema
+@description("Postal address")
+class Address{
+  @min_length(2)
+  @max_length(100)
+  city: String,
+  @pattern("^[0-9]{5}$")
+  zip: String,
+} uses Equality
+
+@schema
+@description("User account")
+class User{
+  @format("email")
+  @max_length(255)
+  @description("Primary email")
+  email: String,
+  @min(18)
+  @max(150)
+  age: Int,
+  @enum("admin", "member", "guest")
+  role: String = "member",
+  nickname: ?String = None(),
+  @min_items(0)
+  @unique_items
+  tags: Array<String> = Array[],
+  address: Address,
+} uses Equality
+
+@schema
+class Envelope<T>{
+  data: T,
+  pair: (Int, String),
+} uses Equality[T: Equality]
+
+@schema
+@description("2D shape")
+base class Shape uses Equality {
+  children =
+  | Circle{
+    @exclusive_min(0.0)
+    radius: Float,
+  }
+  | Rect{width: Float, height: Float}
+  | UnitShape()
+}
+
+@schema
+base class Outcome<T, E> uses Equality[T: Equality, E: Equality] {
+  children =
+  | OkVal{val: T}
+  | ErrVal{err: E}
+}
+
+@schema
+base class NamedEvent{
+  id: String,
+  source: String = NamedEvent::kDefaultSource,
+} uses Equality {
+  private const kDefaultSource: String = "ui";
+  children =
+  | Click{x: Int, y: Int}
+  | Key{code: String}
+}
+
+base class PlainBase{
+  tag: String = PlainBase::kTag,
+} uses Equality {
+  private const kTag: String = "plain";
+  children =
+  | @serialize
+  PlainChild{v: Int}
+}
+
+@exptest
+fun main(): void {
+  // 1. Positional @serialize class round-trip (JSON & Binary).
+  pt = Point(3, 4);
+  ptJson = JSON.serialize(pt, Point::meta).fromSuccess();
+  ptBack = JSON.deserialize(ptJson, Point::meta).fromSuccess();
+  ptBin = Binary.serialize(pt, Point::meta).fromSuccess();
+  ptBinBack = Binary.deserialize(ptBin, Point::meta).fromSuccess();
+  print_string(`pt:${ptBack == pt}:${ptBinBack == pt}`);
+
+  // 2. Named @schema class with defaults, Option, nested @schema, and constraints.
+  addr = Address{city => "Paris", zip => "75001"};
+  user = User{
+    email => "alice@skip.dev",
+    age => 30,
+    tags => Array["dev", "skip"],
+    address => addr,
+  };
+  uJson = JSON.serialize(user, User::meta).fromSuccess();
+  uBack = JSON.deserialize(uJson, User::meta).fromSuccess();
+  uBin = Binary.serialize(user, User::meta).fromSuccess();
+  uBinBack = Binary.deserialize(uBin, User::meta).fromSuccess();
+  print_string(`user:${uBack == user}:${uBinBack == user}`);
+
+  // Deserializing with omitted defaulted/optional fields uses default values.
+  minJson = `{"email":"bob@skip.dev","age":25,"address":{"city":"Lyon","zip":"69001"}}`;
+  bob = JSON.deserialize(minJson, User::meta).fromSuccess();
+  print_string(`bob:${bob.role}:${bob.nickname.isNone()}:${bob.tags.size()}`);
+
+  // 3. Generic @schema class with tuple field.
+  env = Envelope{data => pt, pair => (7, "ok")};
+  envMeta = Envelope::meta(Point::meta);
+  envJson = JSON.serialize(env, envMeta).fromSuccess();
+  envBack = JSON.deserialize(envJson, envMeta).fromSuccess();
+  print_string(`env:${envBack == env}:${envMeta.description()}`);
+
+  // 4. Sealed base class @schema union round-trip.
+  shapes: Array<Shape> = Array[
+    Circle{radius => 2.5},
+    Rect{width => 3.0, height => 4.0},
+    UnitShape(),
+  ];
+  for (s in shapes) {
+    sj = JSON.serialize(s, Shape::meta).fromSuccess();
+    sb = JSON.deserialize(sj, Shape::meta).fromSuccess();
+    sBin = Binary.serialize(s, Shape::meta).fromSuccess();
+    sBinB = Binary.deserialize(sBin, Shape::meta).fromSuccess();
+    print_string(`shape:${sb == s}:${sBinB == s}`);
+  };
+
+  // 5. Inspect generated SchemaDescriptor & constraints.
+  User::meta.schemaDescriptor() match {
+  | Serialization.SchemaRecord{name, fields, description} ->
+    print_string(`schema:${name}:${description}:${fields.size()}`);
+    print_string(
+      `f0:${fields[0].name}:req=${fields[0].required}:c=${fields[0].constraints.size()}`,
+    );
+    print_string(
+      `f2:${fields[2].name}:req=${fields[2].required}:def=${fields[2].hasDefault}`,
+    );
+  | _ -> print_string("bad-record-schema")
+  };
+  Shape::meta.schemaDescriptor() match {
+  | Serialization.SchemaUnion{name, variants, description} ->
+    print_string(`union:${name}:${description}:${variants.size()}`)
+  | _ -> print_string("bad-union-schema")
+  };
+
+  // 6. Generic base class @schema + base class with inherited fields.
+  outMeta = Outcome::meta(Int::meta, String::meta);
+  o1: Outcome<Int, String> = OkVal{val => 42};
+  o2: Outcome<Int, String> = ErrVal{err => "boom"};
+  o1Back = JSON.deserialize(JSON.serialize(o1, outMeta).fromSuccess(), outMeta).fromSuccess();
+  o2Back = JSON.deserialize(JSON.serialize(o2, outMeta).fromSuccess(), outMeta).fromSuccess();
+  print_string(`outcome:${o1Back == o1}:${o2Back == o2}`);
+
+  ev: NamedEvent = Click{id => "e1", x => 10, y => 20};
+  evBack = JSON.deserialize(
+    JSON.serialize(ev, NamedEvent::meta).fromSuccess(),
+    NamedEvent::meta,
+  ).fromSuccess();
+  print_string(`event:${evBack == ev}`);
+
+  // 7. Inherited default referencing private base const via static::.
+  evDef = JSON.deserialize(
+    `{"Click":{"id":"e2","x":1,"y":2}}`,
+    NamedEvent::meta,
+  ).fromSuccess();
+  print_string(`event_def:${evDef.source}`);
+
+  // 8. Local non-union class shadowing root union child resolves to local meta.
+  sh = ShadowHolder(ShadowLeaf("local"));
+  shBack = JSON.deserialize(
+    JSON.serialize(sh, ShadowHolder::meta).fromSuccess(),
+    ShadowHolder::meta,
+  ).fromSuccess();
+  print_string(`shadow:${shBack == sh}:${shBack.leaf.label}`);
+
+  // 9. Annotated child of un-annotated base class inherits default helper on base.
+  pc = JSON.deserialize(`{"v":7}`, PlainChild::meta).fromSuccess();
+  print_string(`plain_child:${pc.tag}:${pc.v}`);
+}
+module end;
