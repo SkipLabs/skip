@@ -723,7 +723,8 @@ class FixpointDir private {
       context.!reads = readsCopy;
       throw exn
     };
-    context.leave(arrow);
+    // Do not materialize `arrow` in an overlay before the caller invokes `replaceDeps`.
+    context.leave(arrow, false);
     reads = context.reads.toArray();
     context.!reads = readsCopy;
     (values, rawEdges, rawJoins) = res;
@@ -769,7 +770,7 @@ class FixpointDir private {
         context.!reads = readsCopy;
         throw exn
       };
-      context.leave(arrow);
+      context.leave(arrow, false);
       edges = if (rawEdges.size() <= 1) rawEdges else {
         SortedSet::createFromItems(rawEdges).toArray()
       };
@@ -2428,7 +2429,7 @@ private class BoolFixpointDir private {
       context.!reads = readsCopy;
       throw exn
     };
-    context.leave(arrow);
+    context.leave(arrow, false);
     // Exclude this node's own entry in `domain` (already watched by
     // `fp-domain-sink`) to avoid re-evaluating it twice when `domain` changes.
     ownPath = Path::create(this.domainName, k);

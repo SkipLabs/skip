@@ -1338,4 +1338,74 @@ fun testParallelMapMixedWeightedAndUnweightedParentMaps(): void {
   invariant(unweightedLogged.toArray() == Array::fillBy(20, i -> i))
 }
 
+@test
+fun testOverlayParallelMapPrepareRowPreservesDeps(): void {
+  pRef = SKStore.Path::create(
+    SKStore.DirName::create("/pm_ov_refresh/"),
+    SKStore.SID("k1"),
+  );
+  pCfg = SKStore.Path::create(
+    SKStore.DirName::create("/pm_ov_cfg/"),
+    SKStore.SID("c"),
+  );
+
+  // 1. Direct `Context::createOverlay`: updating `cfg` in the overlay must
+  //    re-evaluate `parallelMap(..., prepareRow)` AND preserve all secondary
+  //    reads (`/pm_ov_cfg/c`, `/pm_ov_refresh/k1`) in `overlay.deps`.
+  s1 = SKStore.Context::mcreate{};
+  cfg = s1.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_ov_cfg/"),
+    Array[(SKStore.SID("c"), SKStore.IntFile(1000))],
+  );
+  parent = s1.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_ov_parent/"),
+    Array[(SKStore.SID("k1"), SKStore.IntFile(1))],
+  );
+  refresh = s1.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_ov_refresh/"),
+    Array[],
+  );
+  out = parent.parallelMap(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    s1,
+    SKStore.DirName::create("/pm_ov_out/"),
+    (_r, w, k, vals) ~> {
+      if (!vals.isEmpty()) w.set(k, SKStore.IntFile::type(vals[0]))
+    },
+    None(),
+    2,
+    _ ~> true,
+    None(),
+    Some((c, k, _vals) ~> {
+      cv = cfg.get(c, SKStore.SID("c")).value;
+      r = refresh.getArray(c, k);
+      v = cv + (if (r.isEmpty()) 10 else r[0].value + 100);
+      Array[SKStore.IntFile(v)]
+    }),
+  );
+  s1.update();
+  invariant(out.unsafeGet(s1, SKStore.SID("k1")).value == 1010);
+  invariant(s1.hasDeps(pRef));
+  invariant(s1.hasDeps(pCfg));
+
+  s2 = SKStore.Context::createOverlay(s1.clone());
+  cfg.writeArray(s2, SKStore.SID("c"), Array[SKStore.IntFile(2000)]);
+  s2.update();
+  invariant(out.unsafeGet(s2, SKStore.SID("k1")).value == 2010);
+  invariant(s2.hasDeps(pRef));
+  invariant(s2.hasDeps(pCfg));
+
+  // Subsequent write to `/pm_ov_refresh/k1` in the overlay must wake `/pm_ov_out/`.
+  refresh.writeArray(s2, SKStore.SID("k1"), Array[SKStore.IntFile(7)]);
+  s2.update();
+  invariant(out.unsafeGet(s2, SKStore.SID("k1")).value == 2107)
+}
+
 module end;
