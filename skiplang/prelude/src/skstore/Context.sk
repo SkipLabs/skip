@@ -7089,13 +7089,11 @@ fun gContextInit(context: Context, fork: ?String = None()): void {
   gContextsInit(Contexts(context))
 }
 
-@allow_tracked_call
 untracked fun gContextEnsureInit(context: Context, isSync: Bool = false): Bool {
   sync = UInt32::truncate(if (isSync) 1 else 0);
   gContextsEnsureInit(Contexts(context), sync) != UInt32::truncate(0)
 }
 
-@allow_tracked_call
 untracked fun ensureNamedContext(
   name: String,
   context: Context,
@@ -7260,7 +7258,6 @@ class NamedContextContentionError(
 
 // Untracked because these read/mutate global `Contexts.named` state outside
 // tracked dependencies (preventing CSE from merging consecutive lookups).
-@allow_tracked_call
 untracked fun registerNamedContext(
   name: String,
   ctx: Context,
@@ -7599,7 +7596,6 @@ untracked fun registerNamedContexts(
   }
 }
 
-@allow_tracked_call
 untracked fun removeNamedContext(name: String, isSync: Bool = false): void {
   if (!gHasContext()) return void;
   sync = UInt32::truncate(if (isSync) 1 else 0);
@@ -7681,7 +7677,6 @@ untracked fun withNamedContext<T>(name: String, f: (?Context) -> T): T {
 // immediately without acquiring the global lock or replacing `Contexts`.
 // On sustained contention beyond `maxRetries` attempts, throws
 // `NamedContextContentionError`.
-@allow_tracked_call
 untracked fun runNamedContextWithView<T>(
   name: String,
   f: (mutable Context, NamedContextsView) -> T,
