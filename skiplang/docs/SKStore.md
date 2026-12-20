@@ -260,6 +260,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
   - **Gotcha**: `changesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
   - If `startTick <= dir.tombLimit` (old tombstones were purged), `isReset` is `true` and `changedKeys` contains all live keys.
 - Purging runs automatically when delta entries exceed `fixedData.size()`, flattening delta `DMap`s into compact `FixedDataMap`s and dropping tombstones older than `purgeFrom` (default `tick - 1000`).
+- **Imperative snapshot boundaries**: `acquireContextSnapshot`, `releaseContextSnapshot`, `withContextSnapshot`, `getMinActiveTick`, and `FeedDispatcher.flushFromContexts` are `untracked`; use them from imperative setup/notification code, not tracked reactive mappers.
 
 ### Memory Strategies, `DirStorage`, Byte Budgets & Compaction
 
