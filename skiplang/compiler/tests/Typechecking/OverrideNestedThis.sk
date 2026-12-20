@@ -1,0 +1,36 @@
+module Typechecking_OverrideNestedThis;
+
+// Issue #260: a class parent's method return type nesting `this` in a type
+// argument of a `mutable` type constructor was spuriously rejected with
+// "Invalid override". The parent's `this` must be specialized to the child's
+// `this` before the override compatibility join.
+
+mutable class MWrapper<+T>(val: T) {
+  fun get(): T {
+    this.val
+  }
+}
+
+base class MyList {
+  fun shrink(): mutable MWrapper<this>;
+}
+
+class MyCons(head: Int) extends MyList {
+  fun shrink(): mutable MWrapper<this> {
+    mutable MWrapper(MyCons(this.head))
+  }
+}
+
+class MyNil() extends MyList {
+  fun shrink(): mutable MWrapper<this> {
+    mutable MWrapper(MyNil())
+  }
+}
+
+@exptest
+fun main(): void {
+  l: MyList = MyCons(1);
+  _ = l.shrink();
+  print_string("Pass")
+}
+module end;
