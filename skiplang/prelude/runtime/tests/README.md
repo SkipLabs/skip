@@ -429,6 +429,18 @@ allocation through the GC hook with the exact unaligned size.
 empty-string short-circuit, synthetic hash-collision fallback to `memcmp`,
 unsigned 32-to-64 zero extension of `SKIP_String_hash`, and unsigned byte reads.
 
+# Wasm32 string equality fast path (`string_fastpath_wasm`)
+
+`string_fastpath_wasm.c` / `string_fastpath_wasm.mts` compile `preamble32.ll`
+with a thin IR caller around `@SKIP_String_eq` (at `-O0` and `-O2`) and link
+the real `string.c` (SKIP32). They verify the wrapper agrees with
+`SKIP_String_cmp == 0` — the pre-fast-path definition of `SKIP_String_eq` — on
+pointer equality, equal-content distinct pointers, different sizes/hashes,
+early- and late-different content, deliberate hash collisions (forged header
+hash), empty strings, UTF-8 with embedded NUL/0xFF bytes, and string data
+pointers that are 4 mod 8 (wasm32 heap strings are only 4-byte aligned, so
+the 8-byte header load must use align 4).
+
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 
 `wasm_eh.ll` / `wasm_eh.mts` verifies LLVM's standardized Wasm EH (`try_table`)
