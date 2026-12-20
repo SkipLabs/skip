@@ -329,34 +329,34 @@ class RuntimeError(msg: String) extends Exception {
   }
 }
 
-// The three below read and write a single thread-local slot, so they are
-// untracked: they take no arguments (or a frozen one) and return frozen
-// types, which is everything CSE needs to merge two identical calls. Merging
-// two getExn() reads that straddle a write silently yields the stale value.
-@allow_tracked_call
+// The four below read and write a single thread-local slot. They remain
+// callable from tracked EH/region code, but @debug keeps the optimizer from
+// merging reads across writes: two getExn() calls straddling saveExn() must
+// observe the newer exception.
+@debug
 @cpp_extern("SKIP_getExn")
 @no_alloc
-untracked native fun getExn(): Exception;
+native fun getExn(): Exception;
 
 @export("SKIP_call0")
 fun call0(f: () -> void): void {
   f()
 }
 
-@allow_tracked_call
+@debug
 @cpp_runtime
 @no_alloc
-untracked native fun saveExn(exn: Exception): void;
+native fun saveExn(exn: Exception): void;
 
-@allow_tracked_call
+@debug
 @cpp_extern("SKIP_replaceExnWithOld")
 @no_alloc
-untracked native fun replaceExn(oldExn: Exception, newExn: Exception): void;
+native fun replaceExn(oldExn: Exception, newExn: Exception): void;
 
-@allow_tracked_call
+@debug
 @cpp_extern("SKIP_clearExn")
 @no_alloc
-untracked native fun clearExn(): void;
+native fun clearExn(): void;
 
 class ExternalException(
   private eptr: SKStore.ExternalPointer,
