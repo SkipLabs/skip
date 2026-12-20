@@ -97,13 +97,12 @@ value class Sub(
 /* Unique number generator. */
 /*****************************************************************************/
 
-// Untracked because it draws from a global counter: two identical calls must
-// not be merged, or the "unique" ids collide. @allow_tracked_call keeps the
-// tracked callers (Path::iid, skjson, the back end's type ids) compiling.
-@allow_tracked_call
+// Tracked internal primitive, but opaque to CSE: identical calls draw from
+// the global counter and must never merge or unique ids will collide.
+@debug
 @cpp_extern("SKIP_genSym")
 @no_alloc
-untracked native fun genSym(Int): Int;
+native fun genSym(Int): Int;
 
 /*****************************************************************************/
 /* Constants */
