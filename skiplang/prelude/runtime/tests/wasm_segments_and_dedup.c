@@ -749,6 +749,112 @@ int check_wasm_segments_and_dedup(void) {
     }
   }
 
+  // 13b. Issue #89 regression: repeated allocate/free cycles must not advance
+  //      bump_pointer or grow Wasm linear memory after warm-up, and live
+  //      bytes (total_size) must return to baseline after each cycle.
+  //      Simulates a resource working set — mixed small graph/noscan/
+  //      persistent objects plus large blocks — across instantiate/destroy
+  //      cycles. Sub-test (a) covers the direct-reuse path (no GC OOM hook);
+  //      sub-test (b) covers the persistent quarantine path (GC OOM hook
+  //      active, quarantine released between cycles to simulate major GC).
+  {
+    enum { WS_SMALL = 128, WS_LARGE = 4, WARMUP = 3, MEASURED = 20 };
+    void* ws_graph[WS_SMALL];
+    void* ws_noscan[WS_SMALL];
+    void* ws_palloc[WS_SMALL];
+    void* ws_large[WS_LARGE];
+    void* ws_plarge[WS_LARGE];
+    size_t graph_sz[WS_SMALL], noscan_sz[WS_SMALL], palloc_sz[WS_SMALL];
+    size_t large_sz[WS_LARGE], plarge_sz[WS_LARGE];
+    unsigned char* bump_base;
+    size_t pages_base, live_base;
+
+    // Precompute sizes so alloc and free always agree.
+    for (int i = 0; i < WS_SMALL; i++) {
+      graph_sz[i] = 64 + (i % 8) * 32;    // 64..288 B
+      noscan_sz[i] = 128 + (i % 4) * 64;  // 128..320 B
+      palloc_sz[i] = 96 + (i % 4) * 48;   // 96..240 B
+    }
+    for (int i = 0; i < WS_LARGE; i++) {
+      large_sz[i] = 128 * 1024 + i * 64 * 1024;    // 128..320 KiB
+      plarge_sz[i] = 256 * 1024 + i * 128 * 1024;  // 256..640 KiB
+    }
+
+    // (a) Direct-reuse path: no GC OOM hook, freed segments go straight to
+    // sk32_free_segs / sk32_large_free and are immediately reusable.
+    for (int cycle = 0; cycle < WARMUP + MEASURED; cycle++) {
+      for (int i = 0; i < WS_SMALL; i++) {
+        ws_graph[i] = sk_malloc(graph_sz[i]);
+        ws_noscan[i] = sk_palloc_noscan(noscan_sz[i]);
+        ws_palloc[i] = sk_palloc(palloc_sz[i]);
+      }
+      for (int i = 0; i < WS_LARGE; i++) {
+        ws_large[i] = sk_malloc(large_sz[i]);
+        ws_plarge[i] = sk_palloc(plarge_sz[i]);
+      }
+      for (int i = 0; i < WS_SMALL; i++) {
+        sk_free_size(ws_graph[i], graph_sz[i]);
+        sk_pfree_size(ws_noscan[i], noscan_sz[i]);
+        sk_pfree_size(ws_palloc[i], palloc_sz[i]);
+      }
+      for (int i = 0; i < WS_LARGE; i++) {
+        sk_free_size(ws_large[i], large_sz[i]);
+        sk_pfree_size(ws_plarge[i], plarge_sz[i]);
+      }
+      if (cycle == WARMUP - 1) {
+        bump_base = bump_pointer;
+        pages_base = __builtin_wasm_memory_size(0);
+        live_base = total_size;
+      }
+      if (cycle >= WARMUP) {
+        if (bump_pointer != bump_base) return 81;
+        if (__builtin_wasm_memory_size(0) != pages_base) return 82;
+        if (total_size != live_base) return 83;
+      }
+    }
+
+    // (b) Persistent quarantine path: GC OOM hook active, so sk_pfree_size
+    // sends persistent segments to sk32_quarantine_p_segs. Release the
+    // quarantine between cycles to simulate a major GC, then verify the same
+    // no-growth invariants hold.
+    sk_memory_set_gc_oom_hook(dummy_gc_oom_hook);
+    for (int cycle = 0; cycle < WARMUP + MEASURED; cycle++) {
+      for (int i = 0; i < WS_SMALL; i++) {
+        ws_graph[i] = sk_malloc(graph_sz[i]);
+        ws_noscan[i] = sk_palloc_noscan(noscan_sz[i]);
+        ws_palloc[i] = sk_palloc(palloc_sz[i]);
+      }
+      for (int i = 0; i < WS_LARGE; i++) {
+        ws_large[i] = sk_malloc(large_sz[i]);
+        ws_plarge[i] = sk_palloc(plarge_sz[i]);
+      }
+      for (int i = 0; i < WS_SMALL; i++) {
+        sk_free_size(ws_graph[i], graph_sz[i]);
+        sk_pfree_size(ws_noscan[i], noscan_sz[i]);
+        sk_pfree_size(ws_palloc[i], palloc_sz[i]);
+      }
+      for (int i = 0; i < WS_LARGE; i++) {
+        sk_free_size(ws_large[i], large_sz[i]);
+        sk_pfree_size(ws_plarge[i], plarge_sz[i]);
+      }
+      // Simulate major GC: release quarantined persistent segments so they
+      // become available to both persistent and non-persistent allocations.
+      sk_memory_release_persistent_quarantine();
+      if (cycle == WARMUP - 1) {
+        bump_base = bump_pointer;
+        pages_base = __builtin_wasm_memory_size(0);
+        live_base = total_size;
+      }
+      if (cycle >= WARMUP) {
+        if (bump_pointer != bump_base) return 84;
+        if (__builtin_wasm_memory_size(0) != pages_base) return 85;
+        if (total_size != live_base) return 86;
+      }
+    }
+    sk_memory_set_gc_oom_hook(NULL);
+    sk_memory_release_persistent_quarantine();
+  }
+
   // 14. Wasm32 linear memory growth fallback: refusal when limit != wasm_end,
   //     grow hook invocation, and minimal growth past wasm_end - aligned(bump).
   {
