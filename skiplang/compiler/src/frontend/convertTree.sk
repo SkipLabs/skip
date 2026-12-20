@@ -2131,7 +2131,10 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Definition {
     SkipAst.DConst(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers, ConstTarget()),
+        annotations => this.convertAnnotations(
+          modifiers,
+          TopLevelConstTarget(),
+        ),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => None(),
         deferred_ => this.convertModifier(modifiers, TokenKind.DEFERRED()),
@@ -2524,7 +2527,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Class_field {
     SkipAst.Class_const(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers, ConstTarget()),
+        annotations => this.convertAnnotations(modifiers, ClassConstTarget()),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => this.convertModifier(
           modifiers,
