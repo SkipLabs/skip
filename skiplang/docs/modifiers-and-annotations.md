@@ -6,12 +6,13 @@ differently:
 - **Modifiers** are bare keywords (`private`, `static`, `mutable`, `untracked`,
   `native`, ...). They are part of the grammar and, in most cases, part of the
   type system. The compiler checks them and rejects what it does not understand.
-- **Annotations** are `@name` or `@name("param")`. They are stored as plain
-  strings and are mostly directives to the optimizer and the back end.
-  User-defined annotations (enumerated with `#forEachFunction`, e.g. sktest's
-  `@test`) are allowed, but an unrecognized name that looks like a typo of a
-  compiler-known annotation (e.g. `@debbug` for `@debug`) is an error with a
-  "did you mean" suggestion — see [#1345].
+- **Annotations** are `@name` or `@name(arg1, arg2, ...)` with typed literal
+  arguments (strings, integers, floats, booleans), validated centrally against
+  the compiler's annotation specification table (arity, argument types, valid
+  targets, and repeatability). User-defined annotations (enumerated with
+  `#forEachFunction`, e.g. sktest's `@test`) are allowed, while an unrecognized
+  name close to a compiler-known annotation (e.g. `@debbug` for `@debug`) is
+  rejected with a "did you mean" suggestion — see [#1345].
 
 This document lists both, and what each one actually does.
 

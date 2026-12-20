@@ -1795,8 +1795,11 @@ mutable class SkipParser{
   //    child-class-list  |  child-class
   mutable fun parseChildClasses(modifiers: ParseTree): ParseTree {
     // Only 'extension' modifier is allowed on 'children'
-    for (modifier in tokenModifiers(modifiers)) {
-      if (modifier.getTokenString() != PredefinedName.extension) {
+    for (modifier in modifiers.getList()) {
+      if (
+        !modifier.isToken() ||
+        modifier.getTokenString() != PredefinedName.extension
+      ) {
         this.addErrorAtTree(
           modifier,
           errorNoModifiersOnChildren,
@@ -5257,7 +5260,12 @@ mutable class SkipParser{
 
     if (this.peekKind(TokenKind.COMMA())) {
       separators.push(this.eatTree(TokenKind.COMMA()));
-      elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+      if (!this.peekKind(TokenKind.CLOSE_PAREN())) {
+        elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+        if (this.peekKind(TokenKind.COMMA())) {
+          separators.push(this.eatTree(TokenKind.COMMA()));
+        };
+      };
     };
 
     endDelimiter = this.eatTree(TokenKind.CLOSE_PAREN(), Some(startDelimiter));
@@ -5308,7 +5316,12 @@ mutable class SkipParser{
 
     if (this.peekKind(TokenKind.COMMA())) {
       separators.push(this.eatTree(TokenKind.COMMA()));
-      elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+      if (!this.peekKind(TokenKind.CLOSE_PAREN())) {
+        elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+        if (this.peekKind(TokenKind.COMMA())) {
+          separators.push(this.eatTree(TokenKind.COMMA()));
+        };
+      };
     };
 
     endDelimiter = this.eatTree(TokenKind.CLOSE_PAREN(), Some(startDelimiter));
