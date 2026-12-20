@@ -1,0 +1,44 @@
+module Typechecking_NestedInstReturnThisOverride;
+
+// Verify that base classes overriding direct or nested `inst` return types
+// with `this` (issues #230 and #247) propagate the trait to subclasses,
+// where `this` is preserved through inheritance and re-checked per child.
+
+trait Cloner {
+  fun make(): inst;
+}
+
+base class MyList uses Cloner {
+  fun make(): this;
+}
+
+class MyCons(head: Int) extends MyList {
+  fun make(): this {
+    MyCons(this.head)
+  }
+}
+
+trait Generatable {
+  static fun generator(): Vector<inst>;
+}
+
+base class MyBox uses Generatable {
+  static fun generator(): Vector<this>;
+}
+
+class MyBoxed(v: Int) extends MyBox {
+  static fun generator(): Vector<this> {
+    Vector[MyBoxed(0)]
+  }
+}
+
+@exptest
+fun main(): void {
+  m = MyCons(1).make();
+  m match {
+  | MyCons(h) -> print_string(h.toString())
+  };
+  g = MyBoxed::generator();
+  print_string(g.size().toString())
+}
+module end;

@@ -147,8 +147,20 @@ fun main(): void {
     .take(3)
     .collect(Array)
     .size();
+  qcCheck = QuickCheck.check(Int::generator(), x ~> x + 0 == x);
+  qcOk = qcCheck match {
+  | QuickCheck.TestSuccess() -> true
+  | _ -> false
+  };
+  ordGen = Order::generator();
+  ordOk = ordGen.generate(Random::mcreate(3), 5) match {
+  | LT()
+  | EQ()
+  | GT() ->
+    true
+  };
   print_string(
-    `${l1.show()},${l2.show()},${l3.show()},${c1.show()},${s1.show()},${s2.show()},${same},${p.label()},${ev},${qc}`,
+    `${l1.show()},${l2.show()},${l3.show()},${c1.show()},${s1.show()},${s2.show()},${same},${p.label()},${ev},${qc},${qcOk},${ordOk}`,
   )
 }
 
