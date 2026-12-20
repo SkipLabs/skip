@@ -1490,6 +1490,7 @@ mutable class ContextGraph private {
     deps: Array<StageMountDep> = Array[],
     profile: Profile = Balanced(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.addClonedStage{
       id,
@@ -1501,6 +1502,7 @@ mutable class ContextGraph private {
       deps,
       profile,
       postUpdate,
+      wrapUpdate,
     }
   }
 
