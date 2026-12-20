@@ -7649,7 +7649,6 @@ class NamedContextsView(private contexts: Contexts) {
 // `MountHandle` view borrowing from it that outlives `f`, nor borrowed
 // persistent `File`s returned in `T`) escape `f` — to sync a named consumer
 // from named producers, use `runNamedContextWithView` instead.
-@allow_tracked_call
 untracked fun withNamedContext<T>(name: String, f: (?Context) -> T): T {
   if (!gHasContext()) return f(None());
   contexts = gUnsafeContextsGet();
@@ -7760,7 +7759,6 @@ untracked fun runNamedContextWithView<T>(
 // Run a mutation pass on an isolated named context outside the global lock
 // (convenience wrapper over `runNamedContextWithView` when sibling named
 // contexts are not needed).
-@allow_tracked_call
 untracked fun runNamedContext<T>(
   name: String,
   f: mutable Context -> T,
@@ -7773,7 +7771,6 @@ untracked fun runNamedContext<T>(
 // Run a mutation pass on an isolated named context and invoke `afterCommit`
 // exactly once AFTER the CAS commit succeeds, against the pinned committed
 // snapshot of `name`. Retried CAS attempts never invoke `afterCommit`.
-@allow_tracked_call
 private untracked fun runNamedContextWithCommitted<T, R>(
   name: String,
   f: mutable Context -> T,
