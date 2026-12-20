@@ -386,26 +386,30 @@ fun readFileBytes(path: String): Array<UInt8> {
   vec.toArray()
 }
 
-@allow_tracked_call
 @cpp_extern("fsync")
 @no_alloc
 private untracked native fun cFsync(fd: Int32): Int32;
 
-@allow_tracked_call
 @cpp_extern("ftruncate")
 @no_alloc
 private untracked native fun cFtruncate(fd: Int32, len: Int): Int32;
 
+// TODO(#242): make rawFsync/rawFtruncate untracked when the file-output
+// paths migrate.
 @debug
 @no_inline
 fun rawFsync(fd: Int): Int {
-  cFsync(Int32::truncate(fd)).toInt()
+  Unsafe.unsafe_untracked_call(untracked () ->
+    cFsync(Int32::truncate(fd))
+  ).toInt()
 }
 
 @debug
 @no_inline
 fun rawFtruncate(fd: Int, len: Int): Int {
-  cFtruncate(Int32::truncate(fd), len).toInt()
+  Unsafe.unsafe_untracked_call(untracked () ->
+    cFtruncate(Int32::truncate(fd), len)
+  ).toInt()
 }
 
 @debug
