@@ -851,6 +851,7 @@ private fun runStageUpdate(
 ): void {
   updateThrew = mutable Ref(false);
   body = () -> {
+    updateThrew.!value = false;
     try {
       ctx.update()
     } catch {
@@ -1216,42 +1217,28 @@ private class ContextGraphWaveJob(
   telemetryTick: Int = 0,
 ) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
-    telemActive =
-      this.telemetryParentId != 0 ||
-      Telemetry.isEnabled() ||
-      Telemetry.logEnabled(Logger.Error());
-    if (telemActive) {
-      Telemetry.workerSetParent(
-        this.telemetryParentId,
-        this.telemetryTick,
-        0,
-        0,
-      )
-    };
+    Telemetry.workerSetParent(this.telemetryParentId, this.telemetryTick, 0, 0);
+    taken = false;
     try {
       task = this.tasks[index];
       (committed, stats, nextState, onCommit) = executeStageTask(task);
-      handle = if (telemActive) Telemetry.workerTake() else 0;
-      ParallelOutcome(
-        Some(
-          ParallelRowResult(
-            SortedMap[
-              SID(task.spec.id) => Array[
-                StageOutcomeFile(committed, stats, nextState, onCommit),
-              ],
-            ],
-            SortedSet[],
-          ),
-        ),
-        None(),
-        handle,
-      )
+      rowResult = ParallelRowResult(
+        SortedMap[
+          SID(task.spec.id) => Array[
+            StageOutcomeFile(committed, stats, nextState, onCommit),
+          ],
+        ],
+        SortedSet[],
+      );
+      !taken = true;
+      handle = Telemetry.workerTake();
+      ParallelOutcome(Some(rowResult), None(), handle)
     } catch {
     | exn ->
       // Do not emit `Telemetry.crash` here: `ContextGraph.run` merges worker
       // telemetry and emits a single wave-level crash event if `ctx.update()`
       // did not already report one.
-      handle = if (telemActive) Telemetry.workerTake() else 0;
+      handle = if (!taken) Telemetry.workerTake() else 0;
       ParallelOutcome(None(), Some(exn), handle)
     }
   }
@@ -2320,7 +2307,6 @@ mutable class ContextGraph private {
       });
 
       telem = Telemetry.isEnabled();
-      logActive = telem || Telemetry.logEnabled(Logger.Error());
       prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
       waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
@@ -2333,20 +2319,14 @@ mutable class ContextGraph private {
           })
         } else {
           outcomes = parallelMapRun(
-            ContextGraphWaveJob(
-              tasks,
-              waveTelemId,
-              if (logActive) sysCtx.getTick().value else 0,
-            ),
+            ContextGraphWaveJob(tasks, waveTelemId, sysCtx.getTick().value),
             tasks.size(),
             workers,
             false,
           );
-          if (logActive) {
-            for (o in outcomes) {
-              if (o.telemetryHandle != 0) {
-                Telemetry.workerMerge(o.telemetryHandle)
-              }
+          for (o in outcomes) {
+            if (o.telemetryHandle != 0) {
+              Telemetry.workerMerge(o.telemetryHandle)
             }
           };
           // Pass 1: rethrow any stage exception BEFORE publishing any results.
@@ -2363,23 +2343,46 @@ mutable class ContextGraph private {
         }
       } catch {
       | StageUpdateAlreadyReported(cause) ->
-        if (telem) {
-          Telemetry.end(waveTelemId, prevWaveTelemId);
+        if (waveTelemId != 0) {
+          Telemetry.end(waveTelemId, prevWaveTelemId)
+        };
+        if (
+          waveTelemId != 0 ||
+          Telemetry.isEnabled() ||
+          Telemetry.logEnabled(Logger.Error())
+        ) {
           Telemetry.flush()
         };
         throw cause
       | exn ->
-        if (logActive) {
-          Telemetry.crash(exn.getMessage())
+        if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
+          msg = try {
+            exn.getMessage()
+          } catch {
+          | _ -> "exception"
+          };
+          Telemetry.crash(msg)
         };
-        if (telem) {
-          Telemetry.end(waveTelemId, prevWaveTelemId);
+        if (waveTelemId != 0) {
+          Telemetry.end(waveTelemId, prevWaveTelemId)
+        };
+        if (
+          waveTelemId != 0 ||
+          Telemetry.isEnabled() ||
+          Telemetry.logEnabled(Logger.Error())
+        ) {
           Telemetry.flush()
         };
         throw exn
       };
-      if (telem) {
-        Telemetry.end(waveTelemId, prevWaveTelemId);
+      if (waveTelemId != 0) {
+        Telemetry.end(waveTelemId, prevWaveTelemId)
+      };
+      if (
+        waveTelemId != 0 ||
+        Telemetry.isEnabled() ||
+        Telemetry.logEnabled(Logger.Error())
+      ) {
         Telemetry.flush()
       };
 
@@ -4031,7 +4034,6 @@ mutable class ContextGraphFork private {
       });
 
       telem = Telemetry.isEnabled();
-      logActive = telem || Telemetry.logEnabled(Logger.Error());
       prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
       waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
@@ -4049,11 +4051,9 @@ mutable class ContextGraphFork private {
             workers,
             false,
           );
-          if (logActive) {
-            for (o in outcomes) {
-              if (o.telemetryHandle != 0) {
-                Telemetry.workerMerge(o.telemetryHandle)
-              }
+          for (o in outcomes) {
+            if (o.telemetryHandle != 0) {
+              Telemetry.workerMerge(o.telemetryHandle)
             }
           };
           for (o in outcomes) {
@@ -4068,23 +4068,46 @@ mutable class ContextGraphFork private {
         }
       } catch {
       | StageUpdateAlreadyReported(cause) ->
-        if (telem) {
-          Telemetry.end(waveTelemId, prevWaveTelemId);
+        if (waveTelemId != 0) {
+          Telemetry.end(waveTelemId, prevWaveTelemId)
+        };
+        if (
+          waveTelemId != 0 ||
+          Telemetry.isEnabled() ||
+          Telemetry.logEnabled(Logger.Error())
+        ) {
           Telemetry.flush()
         };
         throw cause
       | exn ->
-        if (logActive) {
-          Telemetry.crash(exn.getMessage())
+        if (Telemetry.isEnabled() || Telemetry.logEnabled(Logger.Error())) {
+          msg = try {
+            exn.getMessage()
+          } catch {
+          | _ -> "exception"
+          };
+          Telemetry.crash(msg)
         };
-        if (telem) {
-          Telemetry.end(waveTelemId, prevWaveTelemId);
+        if (waveTelemId != 0) {
+          Telemetry.end(waveTelemId, prevWaveTelemId)
+        };
+        if (
+          waveTelemId != 0 ||
+          Telemetry.isEnabled() ||
+          Telemetry.logEnabled(Logger.Error())
+        ) {
           Telemetry.flush()
         };
         throw exn
       };
-      if (telem) {
-        Telemetry.end(waveTelemId, prevWaveTelemId);
+      if (waveTelemId != 0) {
+        Telemetry.end(waveTelemId, prevWaveTelemId)
+      };
+      if (
+        waveTelemId != 0 ||
+        Telemetry.isEnabled() ||
+        Telemetry.logEnabled(Logger.Error())
+      ) {
         Telemetry.flush()
       };
 

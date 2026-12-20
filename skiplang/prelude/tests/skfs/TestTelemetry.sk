@@ -1028,4 +1028,344 @@ fun testTelemetryCutoffsSnapshotLagContextDirAndContextGraph(): void {
   }
 }
 
+@test
+fun testTelemetryWorkerDynamicEnableAndLoggingFlush(): void {
+  try {
+    // 1. Dynamic enable inside `ContextDir.updateKeysParallel` worker merges
+    //    worker telemetry instead of dropping/leaking the worker handle.
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    ctx = SKStore.Context::mcreate{};
+    cdir = SKStore.ContextDir::create(
+      ctx,
+      SKStore.DirName::create("/telem_dyn_cdir/"),
+      SKStore.IID::keyType,
+    );
+    cdir.updateKeysParallel(
+      ctx,
+      Array[
+        (
+          SKStore.IID(1),
+          mc ~> {
+            Telemetry.configure{
+              enabled => true,
+              minLevel => Some(Logger.Info()),
+              sink => Telemetry.BufferSink(),
+            };
+            Telemetry.info(() -> "dyn_cdir_worker_log");
+            _ = mc.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/v/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(1))],
+            )
+          },
+        ),
+        (
+          SKStore.IID(2),
+          mc ~> {
+            _ = mc.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/v/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(2))],
+            )
+          },
+        ),
+      ],
+      2,
+    );
+    dynCdirLines = parseNonEmptyLines(Telemetry.drain());
+    T.expectEq(
+      countLinesMatching(dynCdirLines, "dyn_cdir_worker_log"),
+      1,
+      `dynamic enable in ContextDir worker must merge log: ${dynCdirLines}`,
+    );
+
+    // 2. Dynamic enable inside `ContextGraph.run` parallel wave merges worker
+    //    logs and reports crashes if enabled before a stage throws.
+    Telemetry.disable();
+    _ = Telemetry.drain();
+    cgDyn = SKStore.ContextGraph::create{};
+    try {
+      for (sid in Array["d1", "d2"]) {
+        cgDyn.addStageFun{
+          id => sid,
+          build => (g, _) ~> {
+            _ = g.input(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/in/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(1))],
+            )
+          },
+        }
+      };
+      _ = cgDyn.run{workers => 2};
+      dynCaught = false;
+      try {
+        _ = cgDyn.run{
+          workers => 2,
+          inputs => Map[
+            "d1" => _tx ~> {
+              Telemetry.configure{
+                enabled => true,
+                minLevel => Some(Logger.Info()),
+                sink => Telemetry.BufferSink(),
+              };
+              Telemetry.info(() -> "dyn_cg_worker_log");
+              invariant_violation("dyn_cg_boom")
+            },
+            "d2" => _tx ~> void,
+          ],
+        }
+      } catch {
+      | _ -> !dynCaught = true
+      };
+      T.expectTrue(dynCaught);
+      dynCgLines = parseNonEmptyLines(Telemetry.drain());
+      T.expectEq(
+        countLinesMatching(dynCgLines, "dyn_cg_worker_log"),
+        1,
+        `dynamic enable in ContextGraph worker must merge log: ${dynCgLines}`,
+      );
+      T.expectEq(
+        countLinesMatching(dynCgLines, "\"e\":\"crash\""),
+        1,
+        `dynamic enable before wave failure must emit crash: ${dynCgLines}`,
+      )
+    } finally {
+      cgDyn.close()
+    };
+
+    // 3. Logging-only mode flushes streaming sinks in both ContextDir and
+    //    ContextGraph without requiring telemetry spans to be enabled.
+    Telemetry.configure{
+      enabled => false,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.FdSink(-1),
+    };
+    beforeCdirDrop = Telemetry.droppedCount();
+    cdir.updateKeysParallel(
+      ctx,
+      Array[
+        (
+          SKStore.IID(3),
+          mc ~> {
+            Telemetry.info(() -> "log_only_cdir_flush");
+            _ = mc.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/v/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(3))],
+            )
+          },
+        ),
+        (
+          SKStore.IID(4),
+          mc ~> {
+            _ = mc.mkdir(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/v/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(4))],
+            )
+          },
+        ),
+      ],
+      2,
+    );
+    T.expectTrue(
+      Telemetry.droppedCount() > beforeCdirDrop,
+      "ContextDir.updateKeysParallel must flush streaming sink in logging-only mode",
+    );
+
+    cgFlush = SKStore.ContextGraph::create{};
+    try {
+      for (sid in Array["f1", "f2"]) {
+        cgFlush.addStageFun{
+          id => sid,
+          build => (g, _) ~> {
+            _ = g.input(
+              SKStore.IID::keyType,
+              SKStore.IntFile::type,
+              SKStore.DirName::create("/in/"),
+              Array[(SKStore.IID(1), SKStore.IntFile(1))],
+            )
+          },
+        }
+      };
+      _ = cgFlush.run{workers => 2};
+      beforeCgDrop = Telemetry.droppedCount();
+      _ = cgFlush.run{
+        workers => 2,
+        inputs => Map[
+          "f1" => _tx ~> Telemetry.info(() -> "log_only_cg_flush"),
+          "f2" => _tx ~> void,
+        ],
+      };
+      T.expectTrue(
+        Telemetry.droppedCount() > beforeCgDrop,
+        "ContextGraph.run must flush streaming sink in logging-only mode",
+      )
+    } finally {
+      cgFlush.close()
+    };
+
+    // 4. StageSpec.wrapUpdate retrying after ctx.update() failure must reset
+    //    `updateThrew` so a subsequent postUpdate exception emits a crash.
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+    cgRetry = SKStore.ContextGraph::create{};
+    try {
+      cgRetry.addStageFun{
+        id => "r1",
+        build => (g, _) ~> {
+          inp = g.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/in/"),
+            Array[(SKStore.IID(1), SKStore.IntFile(0))],
+          );
+          _ = g.map(
+            inp,
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/out/"),
+            (_c, w, k, vs) ~> {
+              if (vs.first.value == 1) {
+                invariant_violation("first_attempt_update_boom")
+              };
+              w.set(k, vs.first)
+            },
+          )
+        },
+        wrapUpdate => Some((c, body) ~> {
+          try {
+            body()
+          } catch {
+          | _ ->
+            // Fix input so retry succeeds inside `ctx.update()`, then hits `postUpdate`.
+            c
+              .unsafeGetEagerDir(SKStore.DirName::create("/in/"))
+              .unsafeWriteArray(c, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+            body()
+          }
+        }),
+        postUpdate => Some(c ~> {
+          vals = c
+            .unsafeGetEagerDir(SKStore.DirName::create("/in/"))
+            .getArrayRaw(SKStore.IID(1));
+          if (!vals.isEmpty() && SKStore.IntFile::type(vals[0]).value == 2) {
+            invariant_violation("retry_post_update_boom")
+          }
+        }),
+      };
+      _ = cgRetry.run{workers => 1};
+      _ = Telemetry.drain();
+      retryCaught = false;
+      try {
+        _ = cgRetry.run{
+          workers => 1,
+          inputs => Map[
+            "r1" => tx ~>
+              tx.set(
+                SKStore.EHandle(
+                  SKStore.IID::keyType,
+                  SKStore.IntFile::type,
+                  SKStore.DirName::create("/in/"),
+                ),
+                SKStore.IID(1),
+                SKStore.IntFile(1),
+              ),
+          ],
+        }
+      } catch {
+      | _ -> !retryCaught = true
+      };
+      T.expectTrue(retryCaught);
+      retryLines = parseNonEmptyLines(Telemetry.drain());
+      T.expectEq(
+        countLinesMatching(retryLines, "retry_post_update_boom"),
+        1,
+        `postUpdate failure after wrapUpdate retry must emit crash: ${retryLines}`,
+      )
+    } finally {
+      cgRetry.close()
+    }
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+@test
+fun testTelemetryTransientHashedCutoffAfterPurge(): void {
+  try {
+    Telemetry.configure{
+      enabled => true,
+      minLevel => Some(Logger.Info()),
+      sink => Telemetry.BufferSink(),
+    };
+    _ = Telemetry.drain();
+
+    ctx = SKStore.Context::mcreate{};
+    inp = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/telem_th_in/"),
+      Array[(SKStore.IID(1), SKStore.IntFile(10))],
+    );
+    hashed = inp.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_th_parity/"),
+      (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value % 2)),
+      None(),
+      true,
+      SKStore.DSTransientHashed(),
+    );
+    down = hashed.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/telem_th_down/"),
+      (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 100)),
+    );
+    ctx.update();
+    T.expectEq(down.get(ctx, SKStore.IID(1)).value, 100);
+    T.expectTrue(
+      ctx.unsafeGetEagerDir(hashed.dirName).isPurgedTransient(),
+      "DSTransientHashed dir must be purged after ctx.update()",
+    );
+
+    _ = Telemetry.drain();
+    // Same parity (12 % 2 == 0): digest matches after purge -> early cutoff!
+    inp.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(12)]);
+    ctx.update();
+    T.expectEq(down.get(ctx, SKStore.IID(1)).value, 100);
+
+    lines = parseNonEmptyLines(Telemetry.drain());
+    starts = lines.filter(l -> l.contains("\"kind\":\"dir_update\""));
+    T.expectEq(
+      starts.size(),
+      1,
+      `downstream must be cut off; expected only hashed dir_update: ${lines}`,
+    );
+    endLine = findEndLineForSpan(lines, starts[0]);
+    T.expectTrue(
+      endLine.contains(",\"recomputed\":1,\"changed\":0}"),
+      `purged DSTransientHashed early cutoff must report changed=0: ${endLine}`,
+    )
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
 module end;

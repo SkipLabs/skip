@@ -173,7 +173,7 @@ fun topKeys(m: Map<String, Int>, minCount: Int): Array<String> {
 | `System` | `System.subprocess(args, stdout?, stderr?)`, `System.popen{args, env?, clear_env?, stdout?, stderr?, cwd?}: Result<System.CompletedProcess, IO.Error>`. |
 | `IO` | `IO.stdin()`/`stdout()`/`stderr()`, `IO.File` (`open`/`tryOpen`), `IO.BufferedReader`, `IO.OpenOptions`, `IO.Error`, `IO.copy`, traits `IO.Read`/`Write`/`Seek`/`BufRead`/`IsTerminal`. |
 | `Posix` | Low-level syscalls (`open`/`tryOpen`, `close`, `read`, `write`, `pipe`, `dup2`, `execvp`, `spawnp`/`spawnpEx`, `Popen::create`/`Popen::spawn` with `Stdio` redirection + `detach` + portable `cwd`, `waitpid`, `poll(pollfds, timeoutMs?)`, `getpid`, `kill`/`tryKill`/`processExists`, `watchSignal`/`unwatchSignal`/`ignoreSignal`/`takeSignal`/`peekSignal`, `mkdir`/`rename`/`unlink`/`rmdir`/`mkdtemp`/`tryMkdtemp`, `isatty`, `mkstemp`). |
-| Other `stdlib/other/` | `Math`, `Random` (`Random.next()`, `class Random` Xoroshiro128+), `Time` (`time`, `time_ms`, `time_ns`, `sleep_ms`, `strftime`, `strftimeUtc`), `Base64`, `Ksuid`, `DirectedGraph`, `IndentedWriter`, `TermColor`, `Logger`. |
+| Other `stdlib/other/` | `Math`, `Random` (`Random.next()`, `class Random` Xoroshiro128+), `Time` (`time`, `time_ms`, `time_ns`, `sleep_ms`, `strftime`, `strftimeUtc`, `local_tz_offset`, `local_tz_name`), `Base64`, `Ksuid`, `DirectedGraph`, `IndentedWriter`, `TermColor`, `Logger`. |
 
 ### Parsing & Prelude `JSON` / `Serialization`
 
