@@ -1787,7 +1787,11 @@ mutable class ContextGraph private {
         };
         !attempt = attempt + 1;
         backoffMs = min(16, 1.shl(min(4, attempt - 1)));
-        Time.sleep_ms(backoffMs)
+        // Issue #242 Track 2: explicit untracked boundary for the CAS-retry
+        // backoff sleep (Time.sleep_ms no longer carries @allow_tracked_call).
+        _ = Unsafe.unsafe_untracked_call(untracked () ->
+          Time.sleep_ms(backoffMs)
+        )
       }
     }
   }
@@ -3073,7 +3077,9 @@ mutable class ContextGraph private {
       ) if (!fromCallback && attempt < maxRetries) ->
         !attempt = attempt + 1;
         backoffMs = min(16, 1.shl(min(4, attempt - 1)));
-        Time.sleep_ms(backoffMs)
+        _ = Unsafe.unsafe_untracked_call(untracked () ->
+          Time.sleep_ms(backoffMs)
+        )
       | Failure(exn) -> return Failure(exn)
       }
     }
