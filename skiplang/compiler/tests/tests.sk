@@ -258,7 +258,9 @@ private fun waitForPrebatchedInvalid(
   // ~100s before `skc [test]` completes compilation so the first check hits.
   waited = 0;
   while (!FileSystem.exists(readyFile) && waited < 6000) {
-    Time.sleep_ms(100);
+    // Issue #242 Track 2: explicit untracked boundary (Time.sleep_ms no
+    // longer carries @allow_tracked_call).
+    _ = Unsafe.unsafe_untracked_call(untracked () -> Time.sleep_ms(100));
     !waited = waited + 1
   };
   if (!FileSystem.exists(readyFile)) {
