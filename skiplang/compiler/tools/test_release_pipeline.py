@@ -111,6 +111,7 @@ untracked fun main(): void {
         binary, result = self.compile(
             "workers-plan",
             "--one-shot",
+            "--thinlto",
             "--no-link",
             extra_env={"SKC_COMPILE_WORKERS": "4"},
         )
