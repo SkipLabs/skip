@@ -364,7 +364,10 @@ class ParallelMapper(
           );
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
-          context.leave(arrow)
+          // Do not materialize `arrow` in an overlay yet: `runRows` will
+          // replay these reads and call `replaceDeps`, which relies on
+          // `!ov.materializedArrows.contains(arrow)` to seed `overlay.deps`.
+          context.leave(arrow, false)
         } catch {
         | AsyncCallPending() ->
           !prepareSuspended = prepareSuspended.set(key);
@@ -379,7 +382,7 @@ class ParallelMapper(
           );
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
-          context.leave(arrow)
+          context.leave(arrow, false)
         | ex ->
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
@@ -528,7 +531,7 @@ class ParallelMapper(
               !preparedDirs = context.newDirs;
               context.!reads = savedReads;
               context.!newDirs = savedDirs;
-              context.leave(arrow);
+              context.leave(arrow, false);
               Some((ok, recovered))
             } catch {
             | AsyncCallPending() ->
@@ -537,7 +540,7 @@ class ParallelMapper(
               };
               context.!reads = savedReads;
               context.!newDirs = savedDirs;
-              context.leave(arrow);
+              context.leave(arrow, false);
               !suspendedKeys = suspendedKeys.set(key);
               context.markPendingDir(childName);
               None()

@@ -3008,18 +3008,20 @@ mutable class Context private {
     }
   }
 
-  mutable fun leave(arrow: ArrowKey): void {
+  mutable fun leave(arrow: ArrowKey, materialize: Bool = true): void {
     this.arrowStack match {
     | List.Nil() -> invariant_violation("Cannot leave empty context")
     | List.Cons(arr, rl) ->
       invariant(arr.i0 == arrow);
       this.!arrowStack = rl;
-      this.overlay match {
-      | None() -> void
-      | Some(ov) ->
-        this.!overlay = Some(
-          ov with {materializedArrows => ov.materializedArrows.set(arrow)},
-        )
+      if (materialize) {
+        this.overlay match {
+        | None() -> void
+        | Some(ov) ->
+          this.!overlay = Some(
+            ov with {materializedArrows => ov.materializedArrows.set(arrow)},
+          )
+        }
       }
     }
   }
