@@ -1065,4 +1065,489 @@ fun testSkapiEnumErrorMessageBounded(): void {
   )
 }
 
+@schema
+@description("Derived signup payload")
+private class DerivedSignup{
+  @format("email")
+  @max_length(120)
+  @description("User email address")
+  email: String,
+  @min(18)
+  @max(150)
+  age: Int,
+  @enum("admin", "member")
+  role: String = "member",
+  @min_items(1)
+  @unique_items
+  tags: Array<String>,
+  nickname: ?String = None(),
+} uses Equality
+
+@schema
+private base class DerivedPayment uses Equality {
+  children =
+  | CardPay{
+    @min(1)
+    cents: Int,
+  }
+  | FreePay()
+}
+
+@schema
+private class DerivedNode{
+  label: String,
+  next: ?DerivedNode = None(),
+} uses Equality
+
+@schema
+private class DerivedReceipt{
+  pay: CardPay,
+} uses Equality
+
+@test
+fun testSkapiFromMetaDerivedSchema(): void {
+  schema = Skapi.Schema::fromMeta(DerivedSignup::meta);
+
+  // 1. Valid payload passes validation and round-trips through DerivedSignup::meta
+  //    including serialized `null` for `nickname: ?String = None()`.
+  validJson = `{"email":"alice@skip.dev","age":28,"tags":["dev","skip"]}`;
+  T.expectTrue(schema.validate(JSON.decode(validJson)).isEmpty());
+  decoded = JSON.deserialize(validJson, DerivedSignup::meta).fromSuccess();
+  T.expectEq(decoded.email, "alice@skip.dev");
+  T.expectEq(decoded.role, "member");
+  T.expectTrue(decoded.nickname.isNone());
+  serializedNone = JSON.serialize(decoded, DerivedSignup::meta).fromSuccess();
+  T.expectTrue(schema.validate(JSON.decode(serializedNone)).isEmpty());
+
+  // 2. Invalid payload accumulates per-field errors for format, min, enum, unique_items.
+  badJson = `{"email":"not-an-email","age":12,"role":"root","tags":["x","x"]}`;
+  errs = schema.validate(JSON.decode(badJson));
+  T.expectEq(errs.size(), 4);
+  paths = errs.map(e -> e.path);
+  T.expectTrue(paths.contains("email"));
+  T.expectTrue(paths.contains("age"));
+  T.expectTrue(paths.contains("role"));
+  T.expectTrue(paths.contains("tags[1]"));
+
+  // 3. Unknown extra field is rejected (additionalProperties => false on SchemaRecord).
+  extraErrs = schema.validate(
+    JSON.decode(`{"email":"alice@skip.dev","age":28,"tags":["dev"],"extra":1}`),
+  );
+  T.expectEq(extraErrs.size(), 1);
+  T.expectEq(extraErrs[0].code, "additional_property");
+
+  // 4. OpenAPI 3.1 projection carries derived constraints and descriptions.
+  oasObj = schema.toOpenApi();
+  T.expectEq(oasObj["description"].expectString(), "Derived signup payload");
+  props = oasObj["properties"].expectObject();
+  T.expectEq(
+    props["email"].expectObject()["description"].expectString(),
+    "User email address",
+  );
+  T.expectEq(props["email"].expectObject()["format"].expectString(), "email");
+  T.expectEq(props["age"].expectObject()["minimum"].expectInt(), 18);
+  T.expectEq(props["tags"].expectObject()["uniqueItems"].expectBool(), true);
+
+  // 5. Sealed base class @schema union validates serialized JSON, projects
+  //    OpenAPI `oneOf`, and supports concrete union children as record fields.
+  paySchema = Skapi.Schema::fromMeta(DerivedPayment::meta);
+  T.expectTrue(paySchema.toOpenApi().value.containsKey("oneOf"));
+  okPay = JSON.serialize(
+    (CardPay{cents => 500} : DerivedPayment),
+    DerivedPayment::meta,
+  ).fromSuccess();
+  T.expectTrue(paySchema.validate(JSON.decode(okPay)).isEmpty());
+  T.expectEq(
+    paySchema.validate(JSON.decode(`{"CardPay":{"cents":0}}`)).size(),
+    1,
+  );
+  T.expectEq(paySchema.validate(JSON.decode(`{"UnknownPay":{}}`)).size(), 1);
+
+  receipt = DerivedReceipt{pay => CardPay{cents => 250}};
+  receiptJson = JSON.serialize(receipt, DerivedReceipt::meta).fromSuccess();
+  receiptSchema = Skapi.Schema::fromMeta(DerivedReceipt::meta);
+  T.expectTrue(receiptSchema.validate(JSON.decode(receiptJson)).isEmpty());
+  T.expectEq(
+    JSON.deserialize(receiptJson, DerivedReceipt::meta).fromSuccess(),
+    receipt,
+  );
+
+  // 6. Recursive @schema type terminates with SchemaRef, emits $defs, and
+  //    recursively validates nested values (rejecting bad nested types).
+  nodeSchema = Skapi.Schema::fromMeta(DerivedNode::meta);
+  nodeOas = nodeSchema.toOpenApi();
+  T.expectTrue(nodeOas.value.containsKey("$defs"));
+  T.expectTrue(nodeOas.encode().contains("#/$defs/"));
+  T.expectTrue(
+    nodeSchema.validate(JSON.decode(`{"label":"root","next":null}`)).isEmpty(),
+  );
+  T.expectTrue(
+    nodeSchema
+      .validate(
+        JSON.decode(`{"label":"root","next":{"label":"child","next":null}}`),
+      )
+      .isEmpty(),
+  );
+  T.expectEq(
+    nodeSchema.validate(JSON.decode(`{"label":"root","next":17}`)).size(),
+    1,
+  );
+
+  // 7. SchemaMap, heterogeneous SchemaTuple, and SchemaVoid validation.
+  mapSchema = Skapi.Schema::fromDescriptor(
+    Serialization.SchemaMap{
+      key => Serialization.SchemaString{},
+      value => Serialization.SchemaInt{},
+    },
+  );
+  T.expectTrue(mapSchema.validate(JSON.decode(`{"a":1,"b":2}`)).isEmpty());
+  T.expectEq(mapSchema.validate(JSON.decode(`{"a":"bad"}`)).size(), 1);
+  T.expectEq(
+    mapSchema
+      .toOpenApi()
+      ["additionalProperties"].expectObject()
+      ["type"].expectString(),
+    "integer",
+  );
+
+  tupSchema = Skapi.Schema::fromDescriptor(
+    Serialization.SchemaTuple(
+      Array[Serialization.SchemaInt{}, Serialization.SchemaString{}],
+    ),
+  );
+  T.expectTrue(tupSchema.validate(JSON.decode(`[42,"ok"]`)).isEmpty());
+  T.expectEq(tupSchema.validate(JSON.decode(`["wrong",42]`)).size(), 2);
+  T.expectTrue(tupSchema.toOpenApi().value.containsKey("prefixItems"));
+
+  voidSchema = Skapi.Schema::fromDescriptor(Serialization.SchemaVoid{});
+  T.expectTrue(voidSchema.validate(JSON.Null()).isEmpty());
+  T.expectEq(voidSchema.validate(JSON.String("nope")).size(), 1);
+
+  // 8. Recursive @schema in requestBody hoists defs to #/components/schemas/
+  //    (zero dangling #/$defs/ in OpenAPI 3.1 document).
+  recSvc = Skapi.ServiceBuilder::create(
+    "recbody",
+    "1.0.0",
+    "Recursive requestBody schema test",
+    _ ~> 0,
+  )
+    .mutation(
+      "submit_node",
+      "Accepts a recursive node",
+      Array[
+        Skapi.ParamSpec{
+          name => "node",
+          kind => Skapi.PString(),
+          required => true,
+          schema => Some(nodeSchema),
+        },
+      ],
+      (_, _, _) ~> Success(JSON.Null()),
+    )
+    .build();
+  recOas = recSvc.openApiJson();
+  T.expectFalse(recOas.contains("#/$defs/"));
+  T.expectTrue(recOas.contains("#/components/schemas/"));
+
+  // 9. Nested SDefs merges outer defs during validation (no false unresolved_ref).
+  nestedDefsSchema = Skapi.SDefs{
+    root => Skapi.SDefs{
+      root => Skapi.SObject{
+        fields => Array[
+          Skapi.FieldSchema{
+            name => "outer",
+            schema => Skapi.SRef{name => "Outer"},
+          },
+          Skapi.FieldSchema{
+            name => "inner",
+            schema => Skapi.SRef{name => "Inner"},
+          },
+        ],
+      },
+      defs => Map["Inner" => Skapi.SString{}],
+    },
+    defs => Map["Outer" => Skapi.SInt{}],
+  };
+  T.expectTrue(
+    nestedDefsSchema
+      .validate(JSON.decode(`{"outer":42,"inner":"ok"}`))
+      .isEmpty(),
+  );
+  T.expectEq(
+    nestedDefsSchema
+      .validate(JSON.decode(`{"outer":"bad","inner":"ok"}`))
+      .size(),
+    1,
+  );
+
+  // 10. SDefs hoisting reserves sibling sanitized keys (A colliding while A_2
+  //     sanitizes to A__2) and resolves transitive ref differences regardless
+  //     of iteration order (A -> B when B differs from already-hoisted B).
+  hoisted = mutable Map<String, JSON.Value>[];
+  firstGroup = Skapi.SDefs{
+    root => Skapi.SRef{name => "A"},
+    defs => Map[
+      "A" => Skapi.SObject{
+        fields => Array[
+          Skapi.FieldSchema{name => "b", schema => Skapi.SRef{name => "B"}},
+        ],
+      },
+      "B" => Skapi.SInt{},
+    ],
+  };
+  _ = firstGroup.toOpenApiWithDefs(hoisted, "#/components/schemas/");
+
+  secondGroup = Skapi.SDefs{
+    root => Skapi.SObject{
+      fields => Array[
+        Skapi.FieldSchema{name => "a", schema => Skapi.SRef{name => "A"}},
+        Skapi.FieldSchema{name => "a2", schema => Skapi.SRef{name => "A_2"}},
+      ],
+    },
+    defs => Map[
+      "A" => Skapi.SObject{
+        fields => Array[
+          Skapi.FieldSchema{name => "b", schema => Skapi.SRef{name => "B"}},
+        ],
+      },
+      "A_2" => Skapi.SBool{},
+      "B" => Skapi.SString{},
+    ],
+  };
+  secondRoot = secondGroup.toOpenApiWithDefs(hoisted, "#/components/schemas/");
+  T.expectTrue(hoisted.containsKey("A"));
+  T.expectTrue(hoisted.containsKey("B"));
+  T.expectTrue(hoisted.containsKey("A__2"));
+  T.expectTrue(hoisted.containsKey("A__3"));
+  T.expectTrue(hoisted.containsKey("B__2"));
+  T.expectEq(hoisted["A__2"].expectObject()["type"].expectString(), "boolean");
+  T.expectEq(
+    hoisted["A__3"]
+      .expectObject()
+      ["properties"].expectObject()
+      ["b"].expectObject()
+      ["$ref"].expectString(),
+    "#/components/schemas/B__2",
+  );
+  T.expectEq(
+    secondRoot.value["properties"]
+      .expectObject()
+      ["a"].expectObject()
+      ["$ref"].expectString(),
+    "#/components/schemas/A__3",
+  );
+  T.expectEq(
+    secondRoot.value["properties"]
+      .expectObject()
+      ["a2"].expectObject()
+      ["$ref"].expectString(),
+    "#/components/schemas/A__2",
+  );
+
+  // 11. Nested SDefs shadowing an enclosing def name and sibling def name
+  //     cannot overwrite or silently skip the outer/sibling definitions.
+  shadowDefs = Skapi.SDefs{
+    root => Skapi.SObject{
+      fields => Array[
+        Skapi.FieldSchema{name => "a", schema => Skapi.SRef{name => "A"}},
+        Skapi.FieldSchema{name => "b", schema => Skapi.SRef{name => "B"}},
+      ],
+    },
+    defs => Map[
+      "A" => Skapi.SObject{
+        fields => Array[
+          Skapi.FieldSchema{
+            name => "innerA",
+            schema => Skapi.SDefs{
+              root => Skapi.SRef{name => "A"},
+              defs => Map["A" => Skapi.SString{}],
+            },
+          },
+          Skapi.FieldSchema{
+            name => "innerB",
+            schema => Skapi.SDefs{
+              root => Skapi.SRef{name => "B"},
+              defs => Map["B" => Skapi.SBool{}],
+            },
+          },
+        ],
+      },
+      "B" => Skapi.SInt{},
+    ],
+  };
+  shadowHoisted = mutable Map<String, JSON.Value>[];
+  _ = shadowDefs.toOpenApiWithDefs(shadowHoisted, "#/components/schemas/");
+  T.expectEq(
+    shadowHoisted["A"].expectObject()["type"].expectString(),
+    "object",
+  );
+  T.expectEq(
+    shadowHoisted["B"].expectObject()["type"].expectString(),
+    "integer",
+  );
+  T.expectEq(
+    shadowHoisted["A__2"].expectObject()["type"].expectString(),
+    "string",
+  );
+  T.expectEq(
+    shadowHoisted["B__2"].expectObject()["type"].expectString(),
+    "boolean",
+  );
+  T.expectEq(
+    shadowHoisted["A"]
+      .expectObject()
+      ["properties"].expectObject()
+      ["innerA"].expectObject()
+      ["$ref"].expectString(),
+    "#/components/schemas/A__2",
+  );
+  T.expectEq(
+    shadowHoisted["A"]
+      .expectObject()
+      ["properties"].expectObject()
+      ["innerB"].expectObject()
+      ["$ref"].expectString(),
+    "#/components/schemas/B__2",
+  );
+
+  // 12. validateDefinition rejects nested SDefs pure SRef cycle and unresolved
+  //     SRef; validate() guards cyclic refs at runtime without stack overflow.
+  nestedCycle = Skapi.SDefs{
+    root => Skapi.SRef{name => "A"},
+    defs => Map[
+      "A" => Skapi.SDefs{root => Skapi.SRef{name => "A"}, defs => Map[]},
+    ],
+  };
+  nestedCycleFailed = try {
+    nestedCycle.validateDefinition();
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(nestedCycleFailed);
+  cycleErrs = nestedCycle.validate(JSON.IntNumber(1));
+  T.expectEq(cycleErrs.size(), 1);
+  T.expectEq(cycleErrs[0].code, "cyclic_ref");
+
+  unresolvedRefFailed = try {
+    Skapi.SDefs{
+      root => Skapi.SRef{name => "Missing"},
+      defs => Map[],
+    }.validateDefinition();
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(unresolvedRefFailed);
+
+  // 13. Bounded scalar descriptors, Set uniqueItems, and SInt enum map keys.
+  u8Schema = Skapi.Schema::fromMeta(UInt8::meta);
+  T.expectTrue(u8Schema.validate(JSON.IntNumber(0)).isEmpty());
+  T.expectTrue(u8Schema.validate(JSON.IntNumber(255)).isEmpty());
+  T.expectEq(u8Schema.validate(JSON.IntNumber(-1)).size(), 1);
+  T.expectEq(u8Schema.validate(JSON.IntNumber(256)).size(), 1);
+
+  charSchema = Skapi.Schema::fromMeta(Char::meta);
+  T.expectTrue(charSchema.validate(JSON.String("x")).isEmpty());
+  T.expectEq(charSchema.validate(JSON.String("")).size(), 1);
+  T.expectEq(charSchema.validate(JSON.String("ab")).size(), 1);
+
+  u64Schema = Skapi.Schema::fromMeta(UInt64::meta);
+  T.expectTrue(
+    u64Schema.validate(JSON.String("18446744073709551615")).isEmpty(),
+  );
+  T.expectEq(u64Schema.validate(JSON.String("abc")).size(), 1);
+
+  setSchema = Skapi.Schema::fromMeta(Set::meta(Int::meta));
+  T.expectTrue(setSchema.validate(JSON.decode(`[1,2,3]`)).isEmpty());
+  T.expectEq(setSchema.validate(JSON.decode(`[1,1]`)).size(), 1);
+  T.expectEq(setSchema.toOpenApi()["uniqueItems"].expectBool(), true);
+
+  enumKeyMap = Skapi.SMap{
+    key => Skapi.SInt{enumValues => Some(Array[1, 2])},
+    value => Skapi.SString{},
+  };
+  enumPropNames = enumKeyMap.toOpenApi()["propertyNames"].expectObject();
+  enumVals = enumPropNames["enum"].expectVector();
+  T.expectEq(enumVals.size(), 2);
+  T.expectEq(enumVals[0].expectString(), "1");
+  T.expectEq(enumVals[1].expectString(), "2");
+
+  // 14. applyFieldConstraints intersects with intrinsic scalar bounds instead
+  //     of widening them (e.g. @min(-1) / @max(1000) on UInt8 stays [0, 255]).
+  u8Constrained = Skapi.Schema::fromDescriptor(
+    Serialization.SchemaRecord{
+      name => "U8Clamp",
+      fields => Array[
+        Serialization.SchemaField{
+          name => "x",
+          schema => UInt8::meta.schemaDescriptor(),
+          constraints => Array[
+            Serialization.CMinInt(-1),
+            Serialization.CMaxInt(1000),
+          ],
+        },
+      ],
+    },
+  );
+  T.expectTrue(u8Constrained.validate(JSON.decode(`{"x":0}`)).isEmpty());
+  T.expectTrue(u8Constrained.validate(JSON.decode(`{"x":255}`)).isEmpty());
+  T.expectEq(u8Constrained.validate(JSON.decode(`{"x":-1}`)).size(), 1);
+  T.expectEq(u8Constrained.validate(JSON.decode(`{"x":256}`)).size(), 1);
+
+  // 15. Lexical scoping in SDefs: outer A -> B stays bound to outer B (Int)
+  //     even when invoked from an inner SDefs that shadows B -> String; and
+  //     finite shadowing SDefs{defs:{A: SDefs{root:Ref(A), defs:{A:Int}}}} is
+  //     not falsely flagged as a cycle.
+  lexSchema = Skapi.SDefs{
+    root => Skapi.SDefs{
+      root => Skapi.SRef{name => "A"},
+      defs => Map["B" => Skapi.SString{}],
+    },
+    defs => Map[
+      "A" => Skapi.SObject{
+        fields => Array[
+          Skapi.FieldSchema{name => "b", schema => Skapi.SRef{name => "B"}},
+        ],
+      },
+      "B" => Skapi.SInt{},
+    ],
+  };
+  lexSchema.validateDefinition();
+  T.expectTrue(lexSchema.validate(JSON.decode(`{"b":42}`)).isEmpty());
+  T.expectEq(lexSchema.validate(JSON.decode(`{"b":"str"}`)).size(), 1);
+
+  finiteShadow = Skapi.SDefs{
+    root => Skapi.SRef{name => "A"},
+    defs => Map[
+      "A" => Skapi.SDefs{
+        root => Skapi.SRef{name => "A"},
+        defs => Map["A" => Skapi.SInt{}],
+      },
+    ],
+  };
+  finiteShadow.validateDefinition();
+  T.expectTrue(finiteShadow.validate(JSON.IntNumber(7)).isEmpty());
+  T.expectEq(finiteShadow.validate(JSON.String("nope")).size(), 1);
+
+  // 16. SMap with SDefs-wrapped numeric key unwraps SDefs for both runtime
+  //     validation and OpenAPI propertyNames.
+  defsKeyMap = Skapi.SMap{
+    key => Skapi.SDefs{
+      root => Skapi.SRef{name => "K"},
+      defs => Map["K" => Skapi.SInt{}],
+    },
+    value => Skapi.SString{},
+  };
+  T.expectTrue(defsKeyMap.validate(JSON.decode(`{"1":"ok"}`)).isEmpty());
+  T.expectEq(defsKeyMap.validate(JSON.decode(`{"bad":"ok"}`)).size(), 1);
+  T.expectEq(
+    defsKeyMap
+      .toOpenApi()
+      ["propertyNames"].expectObject()
+      ["pattern"].expectString(),
+    "^-?[0-9]+$",
+  );
+}
+
 module end;
