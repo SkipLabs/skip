@@ -1,0 +1,25 @@
+trait MyFromIter<+T> {
+  @base_required
+  static fun fromIter<I: mutable Iterator<T>>(it: I): inst;
+}
+
+base class MyList<+T> uses MyFromIter<T> {
+  children =
+  | MyNil()
+  | MyCons(T, MyList<T>)
+
+  static fun fromIter<I: mutable Iterator<T>>(it: I): MyList<T> {
+    _ = it;
+    MyNil()
+  }
+}
+
+fun build<T, C: MyFromIter<T>>(cls: Class<C>, x: T): C {
+  cls::fromIter(Array[x].values())
+}
+
+fun main(): void {
+  n: MyNil<Int> = build(MyNil, 1);
+  _ = n;
+  print_string("done")
+}
