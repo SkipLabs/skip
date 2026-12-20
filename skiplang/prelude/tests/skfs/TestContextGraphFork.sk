@@ -3572,4 +3572,269 @@ fun testContextGraphForkOverlayStageWrapUpdate(): void {
   }
 }
 
+@test
+fun testContextGraphForkReadMany(): void {
+  graph = makeFourStageChain();
+  inH = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, kCgfAIn);
+
+  // Fork only downstream stage `b`: `a` is pinned as an incoming boundary stage.
+  fk = graph.fork{stages => Some(Array["b"])};
+  T.expectEq(fk.readMany(Array[], snaps -> snaps.size()), 0);
+  T.expectEq(
+    fk.readMany(Array["a", "b", "a"], snaps ->
+      (
+        snaps.size(),
+        cgfReadInt(snaps["a"], kCgfAOut, 1),
+        cgfReadInt(snaps["b"], kCgfBOut, 1),
+      )
+    ),
+    (2, Some(11), Some(22)),
+  );
+
+  // Parent advances `a` concurrently: fork's `readMany` still sees the pinned
+  // boundary snapshot of `a` while the parent's `readMany` sees the new value.
+  _ = graph.run{
+    inputs => Map["a" => tx ~> tx.set(inH, SKStore.IID(1), SKStore.IntFile(8))],
+  };
+  T.expectEq(
+    fk.readMany(Array["a", "b"], snaps ->
+      (cgfReadInt(snaps["a"], kCgfAOut, 1), cgfReadInt(snaps["b"], kCgfBOut, 1))
+    ),
+    (Some(11), Some(22)),
+  );
+  T.expectEq(
+    graph.readMany(Array["a", "b"], snaps ->
+      (cgfReadInt(snaps["a"], kCgfAOut, 1), cgfReadInt(snaps["b"], kCgfBOut, 1))
+    ),
+    (Some(18), Some(36)),
+  );
+
+  // Unknown stage rejected.
+  unknownThrew = false;
+  try {
+    _ = fk.readMany(Array["missing"], _ -> 0)
+  } catch {
+  | _ -> !unknownThrew = true
+  };
+  T.expectTrue(unknownThrew);
+
+  // Closed fork rejected.
+  fk.discard();
+  closedThrew = false;
+  try {
+    _ = fk.readMany(Array["b"], _ -> 0)
+  } catch {
+  | _ -> !closedThrew = true
+  };
+  T.expectTrue(closedThrew);
+  graph.close()
+}
+
+private class InjectDuringSyncGraphSynchronizer(
+  prefix: String,
+  targetStage: String,
+  targetDir: SKStore.DirName,
+  targetKey: Int,
+  targetValue: Int,
+  inner: SKStore.GraphForkSynchronizer = SKStore.DefaultGraphForkSynchronizer(),
+) extends SKStore.GraphForkSynchronizer {
+  fun syncStage(
+    input: SKStore.GraphStageSyncInput,
+  ): Result<(SKStore.Context, Bool), .Exception> {
+    // Note: do NOT call `peer.close()` here — in Persistent mode, `close()`
+    // deletes all named slots and the System Context for `this.prefix` from
+    // `state.db` (cleaned up at test end by `graph.close()`).
+    peer = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => this.prefix,
+    };
+    peer.addStageFun{
+      id => this.targetStage,
+      build => (g, _) ~> {
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          this.targetDir,
+          Array[],
+        )
+      },
+    };
+    // One-shot guard: only inject if targetKey does not yet hold targetValue.
+    alreadyInjected =
+      peer.read(this.targetStage, ctx ->
+        cgfReadInt(ctx, this.targetDir, this.targetKey)
+      ) == Some(this.targetValue);
+    if (!alreadyInjected) {
+      h = SKStore.EHandle(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        this.targetDir,
+      );
+      fkPeer = peer.fork{stages => Some(Array[this.targetStage])};
+      try {
+        _ = fkPeer.run{
+          inputs => Map[
+            this.targetStage => tx ~>
+              tx.set(
+                h,
+                SKStore.IID(this.targetKey),
+                SKStore.IntFile(this.targetValue),
+              ),
+          ],
+        };
+        T.expectTrue(fkPeer.merge{}.isSuccess())
+      } finally {
+        if (fkPeer.isOpen()) fkPeer.discard()
+      }
+    };
+    this.inner.syncStage(input)
+  }
+}
+
+private fun readSystemSeq(prefix: String): Int {
+  seqH = SKStore.EHandle(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/sys/seq/"),
+  );
+  SKStore.withSystemContext(prefix, sysOpt ->
+    sysOpt
+      .flatMap(sys -> seqH.unsafeMaybeGet(sys, SKStore.UnitID::singleton))
+      .map(f -> f.value)
+      .default(0)
+  )
+}
+
+@test
+fun testContextGraphDisjointSystemMergeNoSpuriousCas(): void {
+  t1Dir = SKStore.DirName::create("/cgf_disjoint_cas/t1/in/");
+  t1Feed = SKStore.DirName::create("/cgf_disjoint_cas/t1/feed/");
+  t1DownMount = SKStore.DirName::create("/cgf_disjoint_cas/t1_down/mount/");
+  t1DownOut = SKStore.DirName::create("/cgf_disjoint_cas/t1_down/out/");
+  t2Dir = SKStore.DirName::create("/cgf_disjoint_cas/t2/in/");
+  t1H = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, t1Dir);
+  prefix = `cgf_disjoint_cas_${Ksuid::create()}_`;
+  graph = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  graph.addStageFun{
+    id => "t1",
+    build => (g, _) ~> {
+      inH = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        t1Dir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.feed(inH, Some(t1Feed))
+    },
+  };
+  graph.addStageFun{
+    id => "t1_down",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "t1",
+        sourceFeed => t1Feed,
+        mountName => t1DownMount,
+      },
+    ],
+    build => (g, ups) ~> {
+      m = g.mountFeed(
+        t1DownMount,
+        ups["t1"],
+        SKStore.FeedHandle(SKStore.IID::keyType, SKStore.IntFile::type, t1Feed),
+      );
+      _ = g.map(
+        m,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        t1DownOut,
+        (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "t2",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        t2Dir,
+        Array[(SKStore.IID(1), SKStore.IntFile(20))],
+      )
+    },
+  };
+  _ = graph.run{};
+  try {
+    seqBefore = readSystemSeq(prefix);
+
+    // 1. Disjoint concurrent commit on `t2` during `t1`'s merge:
+    //    `sysCtx` advances concurrently, but `t1`'s slot is unchanged.
+    //    Merge MUST succeed in a single attempt via system-metadata rebase,
+    //    rebase `/sys/seq/` monotonically (+2 for the two concurrent commits),
+    //    and preserve downstream propagation to `t1_down`.
+    fk1 = graph.fork{stages => Some(Array["t1"])};
+    _ = fk1.run{
+      inputs => Map[
+        "t1" => tx ~> tx.set(t1H, SKStore.IID(1), SKStore.IntFile(11)),
+      ],
+    };
+    res1 = fk1.merge{
+      synchronizer => InjectDuringSyncGraphSynchronizer(
+        prefix,
+        "t2",
+        t2Dir,
+        1,
+        21,
+      ),
+      propagateDownstream => true,
+    };
+    T.expectTrue(res1.isSuccess());
+    // At least 3 sequence numbers allocated: `t2` (+1), rebased `t1` (+1),
+    // and downstream `t1_down` propagation (+1).
+    T.expectTrue(readSystemSeq(prefix) >= seqBefore + 3);
+    T.expectEq(
+      graph.readMany(Array["t1", "t1_down", "t2"], snaps ->
+        (
+          cgfReadInt(snaps["t1"], t1Dir, 1),
+          cgfReadInt(snaps["t1_down"], t1DownOut, 1),
+          cgfReadInt(snaps["t2"], t2Dir, 1),
+        )
+      ),
+      (Some(11), Some(110), Some(21)),
+    );
+
+    // 2. Concurrent commit on the SAME stage `t1` during `t1`'s merge MUST still
+    //    abort with `GraphConcurrentCommit`.
+    fkSame = graph.fork{stages => Some(Array["t1"])};
+    _ = fkSame.run{
+      inputs => Map[
+        "t1" => tx ~> tx.set(t1H, SKStore.IID(2), SKStore.IntFile(100)),
+      ],
+    };
+    resSame = fkSame.merge{
+      synchronizer => InjectDuringSyncGraphSynchronizer(
+        prefix,
+        "t1",
+        t1Dir,
+        3,
+        200,
+      ),
+    };
+    resSame match {
+    | Failure(SKStore.GraphConcurrentCommit _) -> void
+    | _ ->
+      invariant_violation(
+        "expected GraphConcurrentCommit on same-stage conflict",
+      )
+    };
+    if (fkSame.isOpen()) fkSame.discard();
+    T.expectEq(graph.read("t1", ctx -> cgfReadInt(ctx, t1Dir, 2)), None());
+    T.expectEq(graph.read("t1", ctx -> cgfReadInt(ctx, t1Dir, 3)), Some(200))
+  } finally {
+    graph.close()
+  }
+}
+
 module end;
