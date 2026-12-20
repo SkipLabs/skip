@@ -835,20 +835,24 @@ mutable class Store<Handles: frozen> private {
 
     named match {
     | Some(slotName) ->
-      _ = gContextEnsureInit(
-        Context::create{
-          memoryStrategy => durability.defaultMemoryStrategy(),
-          profile,
-        },
-        sync,
+      _ = Unsafe.unsafe_untracked_call(untracked () ->
+        gContextEnsureInit(
+          Context::create{
+            memoryStrategy => durability.defaultMemoryStrategy(),
+            profile,
+          },
+          sync,
+        )
       );
-      createdSlot = ensureNamedContext(
-        slotName,
-        Context::create{
-          memoryStrategy => durability.defaultMemoryStrategy(),
-          profile,
-        },
-        sync,
+      createdSlot = Unsafe.unsafe_untracked_call(untracked () ->
+        ensureNamedContext(
+          slotName,
+          Context::create{
+            memoryStrategy => durability.defaultMemoryStrategy(),
+            profile,
+          },
+          sync,
+        )
       );
       handles = try {
         existingReuse: ?Handles = withNamedContext(slotName, optCtx ->
@@ -877,7 +881,9 @@ mutable class Store<Handles: frozen> private {
       } catch {
       | exn ->
         if (createdSlot) {
-          removeNamedContext(slotName, sync)
+          Unsafe.unsafe_untracked_call(untracked () ->
+            removeNamedContext(slotName, sync)
+          )
         };
         throw exn
       };
@@ -892,12 +898,14 @@ mutable class Store<Handles: frozen> private {
         localCommitted => None(),
       }
     | None() ->
-      _ = gContextEnsureInit(
-        Context::create{
-          memoryStrategy => durability.defaultMemoryStrategy(),
-          profile,
-        },
-        sync,
+      _ = Unsafe.unsafe_untracked_call(untracked () ->
+        gContextEnsureInit(
+          Context::create{
+            memoryStrategy => durability.defaultMemoryStrategy(),
+            profile,
+          },
+          sync,
+        )
       );
       // TODO(#242): drop explicit crossing once Store::open becomes untracked.
       forkCreated = fork match {
@@ -1407,7 +1415,12 @@ mutable class Store<Handles: frozen> private {
       "Cannot close Store during an active local transaction",
     );
     this.named match {
-    | Some(slotName) -> removeNamedContext(slotName, this.sync)
+    | Some(slotName) ->
+      // TODO(#242): drop this crossing when Store.close becomes untracked.
+      commitSync = this.sync;
+      Unsafe.unsafe_untracked_call(untracked () ->
+        removeNamedContext(slotName, commitSync)
+      )
     | None() ->
       scopeName = this.scopeName;
       this.transaction((tx, _) ~>

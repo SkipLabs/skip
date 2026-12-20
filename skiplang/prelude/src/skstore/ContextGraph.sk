@@ -1361,7 +1361,9 @@ mutable class ContextGraph private {
       _ = Unsafe.unsafe_untracked_call(untracked () ->
         Store::ensurePersistentHeap(durability)
       );
-      _ = gContextEnsureInit(Context::create{}, sync)
+      _ = Unsafe.unsafe_untracked_call(untracked () ->
+        gContextEnsureInit(Context::create{}, sync)
+      )
     };
     mutable static{
       durability,
