@@ -1,0 +1,55 @@
+module Typechecking_IsMutableBottomInference;
+
+// Preservation test for #345: intentional bottom inference must keep
+// compiling. The is_mutable call-site diagnostic only fires for tvars
+// created by mk_tparams that are left unsolved; intentional bottom-typed
+// expressions (empty collections, None) and function type parameters are
+// unaffected.
+
+class File()
+class Context()
+
+class Holder<V: File>() {
+  static fun create(_f: Context ~> Array<V>): Holder<V> {
+    Holder<V>()
+  }
+
+  fun get(_c: Context): Array<V> {
+    Array[]
+  }
+}
+
+fun takesOptional<T>(_x: ?T): void {
+  void
+}
+
+fun takesArray<T>(_x: Array<T>): void {
+  void
+}
+
+fun identity<T>(x: T): T {
+  x
+}
+
+@exptest
+fun main(): void {
+  ctx = Context();
+  // Standalone bottom-typed expressions
+  _o = None();
+  _a = Array[];
+  // Bottom arguments to function type parameters
+  takesOptional(None());
+  takesArray(Array[]);
+  _i = identity(None());
+  // Generic callbacks over bottom
+  _m = None().map(_x -> 1);
+  // Class type parameter constrained by an enclosing annotation after the
+  // call: the annotation resolves V, so no call-site diagnostic fires.
+  h: Holder<File> = Holder::create(_c ~> Array[]);
+  _r = h.get(ctx);
+  // Class type parameter constrained by a concrete lambda return type.
+  h2 = Holder::create(_c ~> Array[File()]);
+  _r2 = h2.get(ctx);
+  print_raw("Pass\n")
+}
+module end;
