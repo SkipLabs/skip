@@ -78,7 +78,13 @@ class LNone() extends FrozenLevel
 class LIfBlock(fr: FileRange, level: Level) extends FrozenLevel
 
 base class NoMutableFrozenLevel extends FrozenLevel
-class LPureLambda(fr: FileRange, level: Level) extends NoMutableFrozenLevel
+// Only explicitly untracked pure lambdas may capture pure untracked functions;
+// tracked pure lambdas still require fully frozen function types.
+class LPureLambda(
+  fr: FileRange,
+  level: Level,
+  allow_untracked: Bool,
+) extends NoMutableFrozenLevel
 class LAsyncBlock(fr: FileRange, level: Level) extends NoMutableFrozenLevel
 
 base class ReturnCase {
@@ -867,7 +873,8 @@ class LocalMutableConstraint(
   ): Acc {
     mode = this.level match {
     | LAsyncBlock _ -> is_mutable(acc, this.ty, true)
-    | LPureLambda _ -> is_mutable(acc, this.ty, false)
+    | LPureLambda(_, _, allow_untracked) ->
+      is_mutable(acc, this.ty, false, allow_untracked)
     };
     mode match {
     | N.Efrozen _ -> void
@@ -890,7 +897,7 @@ class LocalMutableConstraint(
     mutability: N.EffectiveNotFrozen,
   ): never {
     this.level match {
-    | LPureLambda(pos_closure, _) ->
+    | LPureLambda(pos_closure, _, _) ->
       local_msg = (this.fr, check_mutable_local_msg);
       mut_msg = (mutability.fr, check_mutable_error_msg(mutability));
       emsg =
@@ -1472,14 +1479,20 @@ fun type_contra_tparam_subst(
 /* Helpers on lambdas */
 /*****************************************************************************/
 
-fun is_mutable(acc: Acc, x: N.Type_, for_async: Bool): N.EffectiveMode {
-  is_mutable_(acc, x, for_async, SSet[])
+fun is_mutable(
+  acc: Acc,
+  x: N.Type_,
+  for_async: Bool,
+  allow_untracked_pure: Bool = false,
+): N.EffectiveMode {
+  is_mutable_(acc, x, for_async, allow_untracked_pure, SSet[])
 }
 
 private fun is_mutable_(
   acc: Acc,
   x: N.Type_,
   for_async: Bool,
+  allow_untracked_pure: Bool,
   visited: SSet,
 ): N.EffectiveMode {
   (pos, _) = x;
@@ -1497,9 +1510,9 @@ private fun is_mutable_(
 
   | N.Tpromoted(_, N.Mchilled(), _, _, _, tyl)
   | N.Tapply(N.Mchilled(), _, tyl) ->
-    is_mutable_object(acc, tyl, for_async, visited)
+    is_mutable_object(acc, tyl, for_async, allow_untracked_pure, visited)
   | N.Tset(_, N.Mchilled(), _, elts) ->
-    is_mutable_elts(acc, elts, for_async, visited)
+    is_mutable_elts(acc, elts, for_async, allow_untracked_pure, visited)
 
   | N.Tanything() ->
     N.unfold_tnamed(x).i1 match {
@@ -1547,9 +1560,22 @@ private fun is_mutable_(
           (res, ty) ->
             res match {
             | N.Efrozen() -> res
-            | N.Echilled _ -> is_mutable_(acc, ty, for_async, next_visited)
+            | N.Echilled _ ->
+              is_mutable_(
+                acc,
+                ty,
+                for_async,
+                allow_untracked_pure,
+                next_visited,
+              )
             | mut @ N.MnotFrozen _ ->
-              is_mutable_(acc, ty, for_async, next_visited) match {
+              is_mutable_(
+                acc,
+                ty,
+                for_async,
+                allow_untracked_pure,
+                next_visited,
+              ) match {
               | N.Echilled _ -> mut
               | next_res -> next_res
               }
@@ -1558,11 +1584,20 @@ private fun is_mutable_(
         )
     }
   | N.Tawaitable(_, inner) ->
-    if (for_async) is_mutable_(acc, inner, true, visited) else N.Mmutable(pos)
+    if (for_async) {
+      is_mutable_(acc, inner, true, allow_untracked_pure, visited)
+    } else {
+      N.Mmutable(pos)
+    }
   | N.Tlambda(_, _, mods, _)
   | N.Tfun(_, mods, _, _, _) ->
-    if (mods.isFrozen()) N.Efrozen() else N.Mmutable(pos)
-  | N.Tdefault(inner) -> is_mutable_(acc, inner, for_async, visited)
+    if (mods.isFrozen() || (allow_untracked_pure && mods.isPure())) {
+      N.Efrozen()
+    } else {
+      N.Mmutable(pos)
+    }
+  | N.Tdefault(inner) ->
+    is_mutable_(acc, inner, for_async, allow_untracked_pure, visited)
   }
 }
 
@@ -1579,6 +1614,7 @@ private fun is_mutable_object(
   acc: Acc,
   tyl: Array<N.Type_>,
   for_async: Bool,
+  allow_untracked_pure: Bool,
   visited: SSet,
 ): N.EffectiveMode {
   if (tyl.isEmpty()) return N.Efrozen();
@@ -1591,13 +1627,15 @@ private fun is_mutable_object(
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_mutable_(acc, ty, for_async, visited) match {
+        is_mutable_(acc, ty, for_async, allow_untracked_pure, visited) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_mutable_(acc, hd, for_async, visited)),
+    chilled_object_init(
+      is_mutable_(acc, hd, for_async, allow_untracked_pure, visited),
+    ),
   )
 }
 
@@ -1605,6 +1643,7 @@ private fun is_mutable_elts(
   acc: Acc,
   elts: Array<N.InterElt>,
   for_async: Bool,
+  allow_untracked_pure: Bool,
   visited: SSet,
 ): N.EffectiveMode {
   invariant(!elts.isEmpty(), "ICE Empty Tset");
@@ -1616,13 +1655,27 @@ private fun is_mutable_elts(
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_mutable_object(acc, elt.targs, for_async, visited) match {
+        is_mutable_object(
+          acc,
+          elt.targs,
+          for_async,
+          allow_untracked_pure,
+          visited,
+        ) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_mutable_object(acc, hd.targs, for_async, visited)),
+    chilled_object_init(
+      is_mutable_object(
+        acc,
+        hd.targs,
+        for_async,
+        allow_untracked_pure,
+        visited,
+      ),
+    ),
   )
 }
 

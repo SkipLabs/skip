@@ -3974,7 +3974,20 @@ fun expr_(
       lam_explicit_param_ty => explicit_params,
       lam_body => e1,
       lam_frozen_level => if (mods.isPure()) {
-        TUtils.LPureLambda(pos, acc1.level)
+        // Untracked permission cannot relax an enclosing tracked pure/async
+        // boundary or pattern guard.
+        allow_untracked =
+          mods.isUntracked() &&
+          (env.frozen_level match {
+          | TUtils.LNone()
+          | TUtils.LPureLambda(_, _, true) ->
+            true
+          | TUtils.LPureLambda(_, _, false)
+          | TUtils.LAsyncBlock _
+          | TUtils.LIfBlock _ ->
+            false
+          });
+        TUtils.LPureLambda(pos, acc1.level, allow_untracked)
       } else {
         env.frozen_level
       },
@@ -4701,6 +4714,7 @@ fun check_local_assign(
   | TUtils.LPureLambda(
     pos_closure,
     lambda_level,
+    _,
   ) if (local_level < lambda_level) ->
     emsg = "Because this closure was declared as pure (~>)\nTry '->' instead";
     SkipError.errorl(List[local_msg, (pos_closure, emsg)])
@@ -4728,6 +4742,8 @@ private fun check_local_mutable(
   mode = env.frozen_level match {
   | TUtils.LNone() ->
     N.Efrozen() // bypass the check
+  | TUtils.LPureLambda(_, _, allow_untracked) ->
+    TUtils.is_mutable(acc, ty, false, allow_untracked)
   | TUtils.LAsyncBlock _ -> TUtils.is_mutable(acc, ty, true)
   | _ -> TUtils.is_mutable(acc, ty, false)
   };
@@ -4761,6 +4777,7 @@ private fun check_local_mutable_add_constraint(
   | TUtils.LPureLambda(
     _,
     block_level,
+    _,
   ) if (local_level < block_level) ->
     !acc.constraints = acc.constraints.add_local_check(flevel, pos_local, ty);
     acc
