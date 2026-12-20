@@ -4,13 +4,11 @@ module SkargoTestExtraArgsTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-@allow_tracked_call
 untracked fun write_file(path: String, contents: String): void {
   _ = System.subprocess(Array["mkdir", "-p", Path.dirname(path)]).fromSuccess();
   FileSystem.writeTextFile(path, contents)
 }
 
-@allow_tracked_call
 untracked fun skargo_test(
   skargo: String,
   root: String,
@@ -29,7 +27,7 @@ untracked fun skargo_test(
 // harness but is not a skargo flag, so a successful run proves passthrough;
 // an unknown flag must be rejected by the harness instead.
 @test
-fun test_args_after_double_dash_reach_test_binary(): void {
+untracked fun test_args_after_double_dash_reach_test_binary(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
