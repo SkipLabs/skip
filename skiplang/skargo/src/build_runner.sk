@@ -954,11 +954,7 @@ mutable class BuildRunner(
 
   private mutable fun run_build_script(unit: Unit): BuildScriptOutput {
     pkg_name = unit.pkg.name();
-    if (
-      pkg_name != "std" &&
-      pkg_name != "skc" &&
-      this.warned_build_scripts.maybeInsert(pkg_name)
-    ) {
+    if (this.warned_build_scripts.maybeInsert(pkg_name)) {
       this.bctx.gctx.console.warn(
         `package '${pkg_name}' uses deprecated 'build.sk'; migrate to declarative '[build]' in Skargo.toml`,
       )

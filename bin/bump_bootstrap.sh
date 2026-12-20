@@ -245,7 +245,7 @@ BOOTSTRAP_INPUT_PATHSPECS=(
     skiplang/skargo/Skargo.toml
     skiplang/skargo/src
     skiplang/prelude/Skargo.toml
-    skiplang/prelude/build.sk
+    skiplang/prelude/profiles.toml
     skiplang/prelude/Makefile
     skiplang/prelude/src
     skiplang/prelude/preamble

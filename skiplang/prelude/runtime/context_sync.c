@@ -3,11 +3,11 @@
 // Legacy stage0 bootstrap compatibility only (native 64-bit): compiled strictly
 // as a standalone archive member (`context_sync.o`) in `libskip_runtime64.a`
 // (excluded from `CFILES`, `libskip_runtime64_c_lto.o`, and Wasm32 bitcode so
-// `Makefile` and `build.sk` stay identical). Provide weak fallback definitions
-// for `SKIP_resolve_context` and `SKIP_call_after_unlock` so `stage0` bootstrap
-// binaries resolve to their strong Skip `@export` definitions while current
-// binaries never pull this object. Remove this file after the next bootstrap
-// bump.
+// `Makefile` and `Skargo.toml` stay identical). Provide weak fallback
+// definitions for `SKIP_resolve_context` and `SKIP_call_after_unlock` so
+// `stage0` bootstrap binaries resolve to their strong Skip `@export`
+// definitions while current binaries never pull this object. Remove this file
+// after the next bootstrap bump.
 
 #ifdef SKIP64
 #include <stdlib.h>

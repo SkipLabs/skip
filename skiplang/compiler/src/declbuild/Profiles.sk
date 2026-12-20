@@ -112,8 +112,19 @@ class Profiles(
       "skip64" => FlagGroup("skip64", Array[], Array["SKIP64"]),
       "skip32-wasm" => FlagGroup(
         "skip32-wasm",
-        Array["--target=wasm32", "-emit-llvm", "-nostdlibinc"],
+        Array[
+          "--target=wasm32",
+          "-emit-llvm",
+          "-nostdlibinc",
+          "-fwasm-exceptions",
+          "-mllvm",
+          "-wasm-use-legacy-eh=false",
+        ],
         Array["SKIP32"],
+      ),
+      "tls-local-exec" => FlagGroup(
+        "tls-local-exec",
+        Array["-ftls-model=local-exec"],
       ),
       "opt-size" => FlagGroup(
         "opt-size",

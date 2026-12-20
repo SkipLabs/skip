@@ -162,6 +162,8 @@ skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 
 Precedence when multiple export annotations exist: target-specific (`@cpp_export` / `@wasm_export`) > `@export` > `@cpp_extern` > `@cpp_runtime` > `--export-function-as`.
 
+**Architectural invariant — no cross-call hidden state behind exports**: never build process-global mutable registries, `open`/`close` integer handle tables, or ambient cross-call state behind `@export` / `@wasm_export` / `@cpp_export` / `@cpp_extern` entrypoints. Hidden mutable state breaks pure reactive/incremental semantics and compiler CSE/purity assumptions (do not work around it with `@debug`, `untracked`, or `@allow_tracked_call`). Keep exported FFI entrypoints stateless and explicit, rooting any persistent state in `SKStore` (`ContextGraph`, named slots, `EHandle`).
+
 ### C ABI Type Mapping
 
 | Skip Type | LLVM IR | C (`runtime.h`) | Notes |
@@ -236,7 +238,7 @@ Non-empty `value class`es (and tuples) are recursively scalarized into their lea
 Packages can declare target-conditional Skip sources, C/C++ units, binary resources, and external build steps directly in `Skargo.toml` instead of writing a `build.sk`. When a package graph uses `[build]` (or `SKARGO_DECLARATIVE=1`) and has no `build.sk`, `skargo` acts as a stateless planner: it expands globs, `profiles.toml` flag groups/SDKs, `pkg-config`, and transitive `export-include` paths into one flat `plan.toml`, then invokes `skc --plan` once with a single `state-*.db` (no per-module `.sklib` and no incremental state in `skargo`).
 
 - **`[build]` sections in `Skargo.toml`**:
-  - `profiles = ["profiles.toml"]` — optional profile files (workspace `profiles.toml` is auto-loaded if present; built-in groups: `recommended-c`, `no-werror`, `pic`, `skip64`, `skip32-wasm`, `opt-size`, and link group `lld`).
+  - `profiles = ["profiles.toml"]` — optional profile files (workspace `profiles.toml` is auto-loaded if present; built-in groups: `recommended-c`, `no-werror`, `pic`, `skip64`, `skip32-wasm`, `tls-local-exec`, `opt-size`, and link group `lld`).
   - `[build.target.<all|native|wasm32|linux|macos|triple>]`: `extra-sources`, `preambles`, `link-groups`, `wasm-version-symbol`.
   - `[[build.c]]`: `name`, `target`, `cpp`, `sources`, `exclude`, `include`, `export-include` (propagated transitively to dependents), `defines`, `flags` (named flag groups only; raw `-...` flags are rejected in `build.toml`), `sdks`, `pkg-config`, `depends-on-extern`.
   - `[[build.resource]]`: `target`, `files` (embedded directly via LLVM IR `constant [N x i8]` + `_len` -> `.o`).
@@ -246,7 +248,7 @@ Packages can declare target-conditional Skip sources, C/C++ units, binary resour
 
 ### Legacy `build.sk` (Deprecated)
 
-> **Deprecated**: `build.sk` is deprecated in favor of declarative `[build]` in `Skargo.toml` and emits a deprecation warning when executed. New packages should use `[build]` (`[[build.c]]`, `[[build.llvm]]`, `[[build.resource]]`, `[[build.extern]]`, `[build.target.*]`, `[build.env]`). The `build.sk` runner remains temporarily for packages not yet migrated (`prelude`, `compiler`).
+> **Deprecated**: `build.sk` is deprecated in favor of declarative `[build]` in `Skargo.toml` and emits a deprecation warning when executed. New packages should use `[build]` (`[[build.c]]`, `[[build.llvm]]`, `[[build.resource]]`, `[[build.extern]]`, `[build.target.*]`, `[build.env]`). All in-repo packages (including `prelude` and `compiler`) now use declarative `[build]`; the `build.sk` runner remains temporarily for external packages not yet migrated.
 
 Place `build.sk` at the package root (compiled host/dev with `[build-dependencies]`).
 
@@ -261,7 +263,7 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
 - **Helper crates**:
   - `skiplang/cc` (`Cc.Build()`): compiles C/C++ sources in parallel with `clang`/`clang++` (concurrency controlled via `.jobs(n)`, `CC_JOBS`, or `SKARGO_JOBS`, default `8`, max `16`), archives them, and emits `skargo:skc-link-lib=...`.
   - `skiplang/pkg-config` (`PkgConfig.Config().probe(...)`): queries `pkg-config` and emits `-L`/`-l`/link-lib directives.
-- **Prelude runtime note**: adding/removing C files under `skiplang/prelude/runtime/` requires updating **both** `skiplang/prelude/build.sk` and `skiplang/prelude/runtime/Makefile` (plus `preamble/` for new `@cpp_extern` intrinsics).
+- **Prelude runtime note**: adding/removing C files under `skiplang/prelude/runtime/` requires updating **both** `skiplang/prelude/Skargo.toml` and `skiplang/prelude/runtime/Makefile` (plus `preamble/` for new `@cpp_extern` intrinsics).
 
 ---
 

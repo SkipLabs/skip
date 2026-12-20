@@ -447,8 +447,19 @@ private class DeclProfiles(
       "pic" => DeclFlagGroup(Array["-fPIC"], Array[]),
       "skip64" => DeclFlagGroup(Array[], Array["SKIP64"]),
       "skip32-wasm" => DeclFlagGroup(
-        Array["--target=wasm32", "-emit-llvm", "-nostdlibinc"],
+        Array[
+          "--target=wasm32",
+          "-emit-llvm",
+          "-nostdlibinc",
+          "-fwasm-exceptions",
+          "-mllvm",
+          "-wasm-use-legacy-eh=false",
+        ],
         Array["SKIP32"],
+      ),
+      "tls-local-exec" => DeclFlagGroup(
+        Array["-ftls-model=local-exec"],
+        Array[],
       ),
       "opt-size" => DeclFlagGroup(
         Array["-Os", "-ffunction-sections", "-fdata-sections"],

@@ -41,7 +41,7 @@ NATIVE_FILES=\
 # Standalone non-pre-LTO archive member(s) kept strictly in libskip_runtime64.a
 # for linking pre-#2200 stage0 bootstrap binaries; excluded from CFILES so
 # libskip_runtime32.bc, libskip_runtime64.bc, and libskip_runtime64_c_lto.o
-# stay identical to build.sk.
+# stay identical to prelude/Skargo.toml.
 STAGE0_COMPAT_OBJS=context_sync.o
 
 CFILES32=$(CFILES) runtime32_specific.c

@@ -1,9 +1,190 @@
 [package]
 name = "std"
-version = "0.72.0"
+version = "0.72.1"
 
 [dev-dependencies]
 sktest = { path = "../sktest" }
 
-[build-dependencies]
-cc = { path = "../cc" }
+[build]
+profiles = ["profiles.toml"]
+
+[build.target.native]
+preambles = ["preamble/preamble64.ll"]
+link-groups = ["lld"]
+
+[build.target.wasm32]
+preambles = ["preamble/preamble32.ll"]
+wasm-version-symbol = "SKIP_get_version"
+
+[[build.c]]
+name = "skip_runtime"
+target = "wasm32"
+include = ["runtime"]
+flags = ["recommended-c", "skip32-wasm"]
+release-defines = ["SKIP_RELEASE"]
+sources = [
+  "runtime/blake3.c",
+  "runtime/copy.c",
+  "runtime/free.c",
+  "runtime/gc_heap.c",
+  "runtime/hash.c",
+  "runtime/hashtable.c",
+  "runtime/intern.c",
+  "runtime/memory.c",
+  "runtime/obstack.c",
+  "runtime/runtime.c",
+  "runtime/stdlib.c",
+  "runtime/stack.c",
+  "runtime/string.c",
+  "runtime/telemetry.c",
+  "runtime/ryu/d2s.c",
+  "runtime/ryu/s2d.c",
+  "runtime/native_eq.c",
+  "runtime/splitmix64.c",
+  "runtime/xoroshiro128plus.c",
+  "runtime/xxh3.c",
+  "runtime/xxhash64.c",
+  "runtime/runtime32_specific.c",
+]
+
+[[build.c]]
+name = "skip_runtime"
+target = "linux"
+include = ["runtime"]
+flags = ["recommended-c", "skip64"]
+release-defines = ["SKIP_RELEASE"]
+non-pic-flags = ["tls-local-exec"]
+pre-lto = true
+emit-bitcode = "libskip_runtime64.bc"
+sources = [
+  "runtime/blake3.c",
+  "runtime/copy.c",
+  "runtime/free.c",
+  "runtime/gc_heap.c",
+  "runtime/hash.c",
+  "runtime/hashtable.c",
+  "runtime/intern.c",
+  "runtime/memory.c",
+  "runtime/obstack.c",
+  "runtime/runtime.c",
+  "runtime/stdlib.c",
+  "runtime/stack.c",
+  "runtime/string.c",
+  "runtime/telemetry.c",
+  "runtime/ryu/d2s.c",
+  "runtime/ryu/s2d.c",
+  "runtime/native_eq.c",
+  "runtime/splitmix64.c",
+  "runtime/xoroshiro128plus.c",
+  "runtime/xxh3.c",
+  "runtime/xxhash64.c",
+  "runtime/consts.c",
+  "runtime/palloc.c",
+  "runtime/posix.c",
+  "runtime/runtime_cli_default.c",
+]
+
+[[build.c]]
+name = "skip_runtime"
+target = "macos"
+include = ["runtime"]
+flags = ["recommended-c", "skip64"]
+release-defines = ["SKIP_RELEASE"]
+pre-lto = true
+emit-bitcode = "libskip_runtime64.bc"
+sources = [
+  "runtime/blake3.c",
+  "runtime/copy.c",
+  "runtime/free.c",
+  "runtime/gc_heap.c",
+  "runtime/hash.c",
+  "runtime/hashtable.c",
+  "runtime/intern.c",
+  "runtime/memory.c",
+  "runtime/obstack.c",
+  "runtime/runtime.c",
+  "runtime/stdlib.c",
+  "runtime/stack.c",
+  "runtime/string.c",
+  "runtime/telemetry.c",
+  "runtime/ryu/d2s.c",
+  "runtime/ryu/s2d.c",
+  "runtime/native_eq.c",
+  "runtime/splitmix64.c",
+  "runtime/xoroshiro128plus.c",
+  "runtime/xxh3.c",
+  "runtime/xxhash64.c",
+  "runtime/consts.c",
+  "runtime/palloc.c",
+  "runtime/posix.c",
+  "runtime/runtime_cli_default.c",
+]
+
+[[build.c]]
+name = "skip_runtime64"
+target = "linux"
+cpp = true
+include = ["runtime/libbacktrace_config/linux", "libbacktrace"]
+flags = ["skip64"]
+release-defines = ["SKIP_RELEASE"]
+pic-defines = ["SKIP_LIBRARY"]
+non-pic-defines = ["SKIP_BINARY"]
+non-pic-flags = ["tls-local-exec"]
+sources = [
+  "runtime/runtime64_specific.cpp",
+  "runtime/stacktrace.cpp",
+  "runtime/parallel_map.cpp",
+]
+
+[[build.c]]
+name = "skip_runtime64"
+target = "macos"
+cpp = true
+include = ["runtime/libbacktrace_config/darwin", "libbacktrace"]
+flags = ["skip64"]
+release-defines = ["SKIP_RELEASE"]
+pic-defines = ["SKIP_LIBRARY"]
+non-pic-defines = ["SKIP_BINARY"]
+sources = [
+  "runtime/runtime64_specific.cpp",
+  "runtime/stacktrace.cpp",
+  "runtime/parallel_map.cpp",
+]
+
+[[build.c]]
+name = "backtrace"
+target = "linux"
+include = ["runtime/libbacktrace_config/linux", "libbacktrace"]
+sources = [
+  "libbacktrace/atomic.c",
+  "libbacktrace/backtrace.c",
+  "libbacktrace/simple.c",
+  "libbacktrace/dwarf.c",
+  "libbacktrace/fileline.c",
+  "libbacktrace/posix.c",
+  "libbacktrace/print.c",
+  "libbacktrace/sort.c",
+  "libbacktrace/state.c",
+  "libbacktrace/mmap.c",
+  "libbacktrace/mmapio.c",
+  "libbacktrace/elf.c",
+]
+
+[[build.c]]
+name = "backtrace"
+target = "macos"
+include = ["runtime/libbacktrace_config/darwin", "libbacktrace"]
+sources = [
+  "libbacktrace/atomic.c",
+  "libbacktrace/backtrace.c",
+  "libbacktrace/simple.c",
+  "libbacktrace/dwarf.c",
+  "libbacktrace/fileline.c",
+  "libbacktrace/posix.c",
+  "libbacktrace/print.c",
+  "libbacktrace/sort.c",
+  "libbacktrace/state.c",
+  "libbacktrace/mmap.c",
+  "libbacktrace/mmapio.c",
+  "libbacktrace/macho.c",
+]

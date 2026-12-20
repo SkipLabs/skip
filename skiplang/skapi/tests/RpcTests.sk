@@ -1056,12 +1056,11 @@ fun testWave9ProtoSpecDocComments(): void {
 fun testWave9AnyServiceRuntimeRpcExposure(): void {
   svc = buildWave8DemoService();
 
-  // protoSpec is accessible through the AnyReactiveService base class.
-  anySvc: Skapi.AnyReactiveService = Skapi.TypedReactiveService(svc);
-  protoViaBase = anySvc.protoSpec();
-  T.expectTrue(protoViaBase.contains(`syntax = "proto3";`));
-  T.expectTrue(protoViaBase.contains(`service DemoService {`));
-  protoCustom = anySvc.protoSpec(Some("acme.v1"));
+  // protoSpec is accessible directly on ReactiveService.
+  protoViaSvc = svc.protoSpec();
+  T.expectTrue(protoViaSvc.contains(`syntax = "proto3";`));
+  T.expectTrue(protoViaSvc.contains(`service DemoService {`));
+  protoCustom = svc.protoSpec(Some("acme.v1"));
   T.expectTrue(protoCustom.contains(`package acme.v1;`));
 
   rt = svc.open{};
@@ -1111,19 +1110,12 @@ fun testWave9AnyServiceRuntimeRpcExposure(): void {
 @test
 fun testWave9AbiDispatchJsonRpcAndProtoSpec(): void {
   svc = buildWave8DemoService();
-  svcAlias = `abi_rpc_${Time.time_ns()}`;
-  Skapi.registerEmbeddedService(svc, Some(svcAlias));
+  rt = svc.open{};
   try {
-    openEnv = JSON.decode(Skapi.abiOpen(svcAlias, "", "")).expectObject();
-    T.expectTrue(openEnv["ok"].expectBool());
-    hid = UInt32::truncate(
-      openEnv["result"].expectObject()["handle"].expectInt(),
-    );
-
-    // 1. skapi_dispatch_jsonrpc: successful call.
+    // 1. abiDispatchRuntimeJsonRpc: successful call.
     callEnv = JSON.decode(
-      Skapi.abiDispatchJsonRpc(
-        hid,
+      Skapi.abiDispatchRuntimeJsonRpc(
+        rt,
         `{"jsonrpc":"2.0","method":"createItem","params":{"key":"abi","value":7},"id":1}`,
         "{}",
       ),
@@ -1132,25 +1124,25 @@ fun testWave9AbiDispatchJsonRpcAndProtoSpec(): void {
     inner = JSON.decode(callEnv["result"].expectString()).expectObject();
     T.expectEq(inner["result"].expectObject()["stored"].expectInt(), 7);
 
-    // 2. skapi_dispatch_jsonrpc: parse error surfaces as JSON-RPC error string.
+    // 2. abiDispatchRuntimeJsonRpc: parse error surfaces as JSON-RPC error string.
     errEnv = JSON.decode(
-      Skapi.abiDispatchJsonRpc(hid, "{not-json", "{}"),
+      Skapi.abiDispatchRuntimeJsonRpc(rt, "{not-json", "{}"),
     ).expectObject();
     T.expectTrue(errEnv["ok"].expectBool());
     errInner = JSON.decode(errEnv["result"].expectString()).expectObject();
     T.expectEq(errInner["error"].expectObject()["code"].expectInt(), -32700);
 
-    // 3. skapi_dispatch_jsonrpc: invalid headersJson returns a structured error.
+    // 3. abiDispatchRuntimeJsonRpc: invalid headersJson returns a structured error.
     badHdrs = JSON.decode(
-      Skapi.abiDispatchJsonRpc(hid, "{}", "not-json"),
+      Skapi.abiDispatchRuntimeJsonRpc(rt, "{}", "not-json"),
     ).expectObject();
     T.expectFalse(badHdrs["ok"].expectBool());
     T.expectEq(badHdrs["error"].expectObject()["status"].expectInt(), 400);
 
-    // 4. skapi_dispatch_jsonrpc: headers are forwarded (auth failure).
+    // 4. abiDispatchRuntimeJsonRpc: headers are forwarded (auth failure).
     authEnv = JSON.decode(
-      Skapi.abiDispatchJsonRpc(
-        hid,
+      Skapi.abiDispatchRuntimeJsonRpc(
+        rt,
         `{"jsonrpc":"2.0","method":"deleteItem","params":{"key":"abi"},"id":2}`,
         "{}",
       ),
@@ -1159,46 +1151,29 @@ fun testWave9AbiDispatchJsonRpcAndProtoSpec(): void {
     authInner = JSON.decode(authEnv["result"].expectString()).expectObject();
     T.expectEq(authInner["error"].expectObject()["code"].expectInt(), -32001);
 
-    // 5. skapi_dispatch_jsonrpc: unknown handle returns structured error.
-    badHandle = JSON.decode(
-      Skapi.abiDispatchJsonRpc(UInt32::truncate(99999), "{}", "{}"),
-    ).expectObject();
-    T.expectFalse(badHandle["ok"].expectBool());
-    T.expectEq(badHandle["error"].expectObject()["status"].expectInt(), 404);
-
-    // 6. skapi_proto_spec: returns the proto spec string.
-    protoEnv = JSON.decode(Skapi.abiProtoSpec(hid, "")).expectObject();
+    // 5. abiProtoSpecService: returns the proto spec string.
+    protoEnv = JSON.decode(Skapi.abiProtoSpecService(svc)).expectObject();
     T.expectTrue(protoEnv["ok"].expectBool());
     protoText = protoEnv["result"].expectString();
     T.expectTrue(protoText.contains(`syntax = "proto3";`));
     T.expectTrue(protoText.contains(`service DemoService {`));
 
-    // 7. skapi_proto_spec: custom package name.
+    // 6. abiProtoSpecService: custom package name.
     protoCustom = JSON.decode(
-      Skapi.abiProtoSpec(hid, "acme.v1"),
+      Skapi.abiProtoSpecService(svc, Some("acme.v1")),
     ).expectObject();
     T.expectTrue(protoCustom["ok"].expectBool());
     T.expectTrue(
       protoCustom["result"].expectString().contains(`package acme.v1;`),
     );
 
-    // 8. skapi_proto_spec: invalid package name returns structured error.
-    protoBad = JSON.decode(Skapi.abiProtoSpec(hid, "bad-pkg")).expectObject();
-    T.expectFalse(protoBad["ok"].expectBool());
-
-    // 9. skapi_proto_spec: unknown handle returns structured error.
-    protoBadHandle = JSON.decode(
-      Skapi.abiProtoSpec(UInt32::truncate(99999), ""),
+    // 7. abiProtoSpecService: invalid package name returns structured error.
+    protoBad = JSON.decode(
+      Skapi.abiProtoSpecService(svc, Some("bad-pkg")),
     ).expectObject();
-    T.expectFalse(protoBadHandle["ok"].expectBool());
-    T.expectEq(
-      protoBadHandle["error"].expectObject()["status"].expectInt(),
-      404,
-    );
-
-    _ = JSON.decode(Skapi.abiClose(hid)).expectObject()
+    T.expectFalse(protoBad["ok"].expectBool())
   } finally {
-    _ = Skapi.unregisterEmbeddedService(svcAlias)
+    rt.close()
   }
 }
 

@@ -389,8 +389,8 @@ run_libbacktrace_native() {
   "$d/libbacktrace-native"
 }
 
-# Guard against dual-build source drift between runtime/Makefile (CFILES) and
-# prelude/build.sk (srcs).
+# Guard against dual-build source drift between runtime/Makefile (CFILES /
+# NATIVE_FILES) and prelude/Skargo.toml (`[[build.c]]` `skip_runtime` units).
 makefile_cfiles=$(awk '
   /^CFILES=/ { in_c=1; next }
   in_c {
@@ -401,21 +401,47 @@ makefile_cfiles=$(awk '
     print line
   }
 ' "$runtime_test_sources/../Makefile" | LC_ALL=C sort)
-buildsk_cfiles=$(awk '
-  /^[ \t]*srcs = Array\[/ { in_s=1; next }
-  in_s && /\];/ { in_s=0; next }
-  in_s {
-    if (match($0, /"runtime\/[^"]+"/)) {
-      s=substr($0, RSTART+9, RLENGTH-10)
-      print s
-    }
+makefile_native_cfiles=$(awk '
+  /^NATIVE_FILES=/ { in_n=1; next }
+  in_n {
+    line=$0
+    gsub(/\\/, "", line)
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "") { in_n=0; next }
+    print line
   }
-' "$runtime_test_sources/../../build.sk" | LC_ALL=C sort)
-if [ "$makefile_cfiles" != "$buildsk_cfiles" ]; then
-  echo "error: runtime/Makefile CFILES diverged from prelude/build.sk srcs" >&2
-  diff -u <(printf '%s\n' "$makefile_cfiles") <(printf '%s\n' "$buildsk_cfiles") >&2 || true
-  exit 1
-fi
+' "$runtime_test_sources/../Makefile")
+extract_skargo_runtime_cfiles() {
+  local target="$1"
+  awk -v target="$target" '
+    /^\[\[build\.c\]\]/ { in_block=1; is_rt=0; match_t=0; in_srcs=0; next }
+    in_block && /^\[/ { in_block=0; in_srcs=0 }
+    in_block && /^name = "skip_runtime"/ { is_rt=1; next }
+    in_block && $0 == ("target = \"" target "\"") { match_t=1; next }
+    in_block && is_rt && match_t && /^sources = \[/ { in_srcs=1; next }
+    in_srcs && /^\]/ { in_srcs=0; next }
+    in_srcs {
+      if (match($0, /"runtime\/[^"]+"/)) {
+        print substr($0, RSTART+9, RLENGTH-10)
+      }
+    }
+  ' "$runtime_test_sources/../../Skargo.toml" | LC_ALL=C sort
+}
+expected_wasm_cfiles=$(printf '%s\nruntime32_specific.c\n' "$makefile_cfiles" | LC_ALL=C sort)
+expected_native_cfiles=$(printf '%s\n%s\n' "$makefile_cfiles" "$makefile_native_cfiles" | LC_ALL=C sort)
+for target in wasm32 linux macos; do
+  skargo_cfiles=$(extract_skargo_runtime_cfiles "$target")
+  if [ "$target" = "wasm32" ]; then
+    expected_cfiles="$expected_wasm_cfiles"
+  else
+    expected_cfiles="$expected_native_cfiles"
+  fi
+  if [ "$expected_cfiles" != "$skargo_cfiles" ]; then
+    echo "error: runtime/Makefile diverged from prelude/Skargo.toml skip_runtime ($target)" >&2
+    diff -u <(printf '%s\n' "$expected_cfiles") <(printf '%s\n' "$skargo_cfiles") >&2 || true
+    exit 1
+  fi
+done
 
 # Guard against wasm32 struct-return (`sret`) ABI mismatches on Skip<->C FFI
 # functions (#1389): `skc` lowers multi-field value classes to multi-value LLVM
