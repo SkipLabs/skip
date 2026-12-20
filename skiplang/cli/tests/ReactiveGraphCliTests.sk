@@ -1004,4 +1004,113 @@ fun testReactiveGraphCliBindFsCollectOption(): void {
   }
 }
 
+@test
+fun testReactiveGraphCliDefaultForkAndExplicitForkDiscardMerge(): void {
+  cmd = Cli.Command("forkdemo")
+    .reactiveArgs()
+    .arg(Cli.Arg::string("msg").default("v1"));
+  args1 = Cli.parseArgsFrom(cmd, Array["--one-shot", "--msg", "hello"]);
+  args2 = Cli.parseArgsFrom(cmd, Array["--one-shot", "--msg", "world"]);
+  session = Cli.ReactiveGraphCli::open(args1);
+  try {
+    inH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/app/in/"),
+    );
+    outH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/app/out/"),
+    );
+    session.addStage{
+      id => "app",
+      deps => Array[Cli.ReactiveGraphCli::mountFlags()],
+      build => (g, ups) ~> {
+        flagsM = Cli.ReactiveGraphCli::bindFlags(g, ups);
+        src = g.input(SKStore.SID::keyType, SKStore.IntFile::type, inH.dirName);
+        _ = g.map(
+          src,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          outH.dirName,
+          (r, w, k, vs) ~> {
+            msg = r
+              .maybeGet(flagsM, SKStore.SID("msg"))
+              .map(f ->
+                f.value match {
+                | Cli.StringValue(s) -> s
+                | _ -> ""
+                }
+              )
+              .default("");
+            w.set(k, SKStore.StringFile(`${msg}:${vs.first.value}`))
+          },
+        )
+      },
+    };
+
+    // 1. Cold start reconciles and materializes stages.
+    _ = session.run{
+      args => args1,
+      extraInputs => Map[
+        "app" => tx ~> tx.set(inH, SKStore.SID("k"), SKStore.IntFile(1)),
+      ],
+    };
+    T.expectEq(
+      session.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value),
+      "hello:1",
+    );
+
+    // 2. Subsequent `run` executes through `ContextGraph.runForked` by default.
+    _ = session.run{
+      args => args2,
+      extraInputs => Map[
+        "app" => tx ~> tx.set(inH, SKStore.SID("k"), SKStore.IntFile(2)),
+      ],
+    };
+    T.expectEq(
+      session.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value),
+      "world:2",
+    );
+
+    // 3. Explicit `fork` + `discard` leaves parent graph untouched.
+    fk = session.fork{stages => Some(Array["app"])};
+    _ = fk.run{
+      inputs => Map[
+        "app" => tx ~> tx.set(inH, SKStore.SID("k"), SKStore.IntFile(999)),
+      ],
+    };
+    T.expectEq(
+      fk.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value),
+      "world:999",
+    );
+    fk.discard();
+    T.expectEq(
+      session.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value),
+      "world:2",
+    );
+
+    // 4. Explicit `runForked` merges atomically.
+    merged = session.runForked{
+      stages => Some(Array["app"]),
+      f => f -> {
+        _ = f.run{
+          inputs => Map[
+            "app" => tx ~> tx.set(inH, SKStore.SID("k"), SKStore.IntFile(7)),
+          ],
+        };
+        f.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value)
+      },
+    };
+    T.expectEq(merged.fromSuccess().i0, "world:7");
+    T.expectEq(
+      session.read("app", ctx -> outH.unsafeGet(ctx, SKStore.SID("k")).value),
+      "world:7",
+    )
+  } finally {
+    session.close()
+  }
+}
+
 module end;

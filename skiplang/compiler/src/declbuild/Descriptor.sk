@@ -107,6 +107,13 @@ class ResourceDescriptor(
   files: Array<String> = Array[],
 ) uses Equality
 
+class BindDescriptor(
+  name: String,
+  lang: String,
+  out: String,
+  target: TargetPredicate = TargetAll(),
+) uses Equality
+
 class EnvDescriptor(
   gitCommitHash: Bool = false,
   srcHash: Bool = false,
@@ -124,6 +131,7 @@ class ModuleDescriptor(
   llvmUnits: Array<LlvmUnitDescriptor> = Array[],
   resources: Array<ResourceDescriptor> = Array[],
   env: EnvDescriptor = EnvDescriptor(),
+  binds: Array<BindDescriptor> = Array[],
 ) uses Equality {
   fun resolvePath(rel: String): String {
     if (Path.isAbsolute(rel)) Path.normalize(rel) else {
@@ -145,6 +153,10 @@ class ModuleDescriptor(
 
   fun activeResources(targetTriple: String): Array<ResourceDescriptor> {
     this.resources.filter(r -> r.target.matches(targetTriple))
+  }
+
+  fun activeBinds(targetTriple: String): Array<BindDescriptor> {
+    this.binds.filter(b -> b.target.matches(targetTriple))
   }
 }
 
@@ -482,7 +494,7 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
   };
   expectNoUnknownKeys(
     root,
-    Array["module", "c", "llvm", "resource", "env"],
+    Array["module", "c", "llvm", "resource", "env", "bind"],
     descriptorPath,
   );
   modTable = root.maybeGet("module") match {
@@ -571,6 +583,20 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
   | Some(_) -> throw Error(`${descriptorPath}: [env] must be a table`)
   };
 
+  binds = mutable Vector<BindDescriptor>[];
+  root.maybeGet("bind") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) ->
+      item match {
+      | t @ TOML.Table _ -> binds.push(parseBind(t, idx, descriptorPath))
+      | _ -> throw Error(`${descriptorPath}: [[bind]][${idx}] must be a table`)
+      }
+    )
+  | Some(_) ->
+    throw Error(`${descriptorPath}: 'bind' must be an array of tables`)
+  };
+
   baseDir = Path.dirname(Path.normalize(descriptorPath));
   ModuleDescriptor(
     name,
@@ -583,7 +609,35 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
     llvmUnits.toArray(),
     resources.toArray(),
     env,
+    binds.toArray(),
   )
+}
+
+private fun parseBind(
+  table: TOML.Table,
+  index: Int,
+  descriptorPath: String,
+): BindDescriptor {
+  ctx = `${descriptorPath}: [[bind]][${index}]`;
+  expectNoUnknownKeys(table, Array["name", "lang", "out", "target"], ctx);
+  name = getOptionalString(table, "name", ctx) match {
+  | Some(n) ->
+    validateIdentifier(n, ctx);
+    n
+  | None() -> throw Error(`${ctx}: missing required non-empty 'name'`)
+  };
+  lang = getOptionalString(table, "lang", ctx) match {
+  | Some(l) -> l
+  | None() -> throw Error(`${ctx}: missing required non-empty 'lang'`)
+  };
+  out = getOptionalString(table, "out", ctx) match {
+  | Some(o) -> o
+  | None() -> throw Error(`${ctx}: missing required non-empty 'out'`)
+  };
+  target = getOptionalString(table, "target", ctx)
+    .map(TargetPredicate::parse)
+    .default(TargetAll());
+  BindDescriptor(name, lang, out, target)
 }
 
 fun parseFile(descriptorPath: String): ModuleDescriptor {

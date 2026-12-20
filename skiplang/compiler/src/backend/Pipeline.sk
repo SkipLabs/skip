@@ -811,6 +811,7 @@ class DeclBuildStateFile(
 
 const kDeclStateKey: String = "REACTIVE_PIPELINE_DECLBUILD";
 const kAbiRenderedKey: String = "REACTIVE_PIPELINE_ABI_RENDERED";
+const kAbiDocKey: String = "REACTIVE_PIPELINE_ABI_DOC";
 
 // Registers the frontend graph, runs any declarative --plan / --module build
 // steps inside the same SKStore Context, and writes the source inputs.
@@ -869,11 +870,12 @@ fun frontendDone(
   planOpt: ?BuildRunner.BuildResult = None(),
 ): Bool {
   SkipError.throwContextErrors(context);
+  bindSteps = planOpt.map(p -> p.bindSteps).default(Array[]);
+  planModules = planOpt
+    .map(p -> AbiEmit.scopeModulesFromBuildResult(p))
+    .default(Array[]);
   config.emitAbiPath match {
   | Some _ ->
-    planModules = planOpt
-      .map(p -> AbiEmit.scopeModulesFromBuildResult(p))
-      .default(Array[]);
     rendered = rendering(context, () ->
       runCompilerPhase("next/emit_abi", () ->
         AbiEmit.render(
@@ -886,6 +888,21 @@ fun frontendDone(
     );
     context.setGlobal(kAbiRenderedKey, SKStore.StringFile(rendered))
   | None() -> context.removeGlobal(kAbiRenderedKey)
+  };
+  if (!bindSteps.isEmpty()) {
+    doc = rendering(context, () ->
+      runCompilerPhase("next/extract_abi_bind", () ->
+        AbiEmit.extract(
+          context,
+          ensureFrontend(context, config.allowModulePrivateAccess),
+          config,
+          planModules,
+        )
+      )
+    );
+    context.setGlobal(kAbiDocKey, BuildBind.AbiDocFile(doc))
+  } else {
+    context.removeGlobal(kAbiDocKey)
   };
   if (config.check) {
     false
@@ -900,6 +917,7 @@ fun frontendDone(
 fun writePendingAbi(
   context: mutable SKStore.Context,
   config: Config.Config,
+  planOpt: ?BuildRunner.BuildResult = None(),
 ): void {
   renderedOpt = context.getGlobal(kAbiRenderedKey).map(f ->
     SKStore.StringFile::type(f).value
@@ -911,7 +929,19 @@ fun writePendingAbi(
       `Expected rendered ABI metadata before writing '${abiPath}'`,
     );
     AbiEmit.writeIfChanged(abiPath, renderedOpt.fromSome())
-  })
+  });
+  docOpt = context.getGlobal(kAbiDocKey).map(f ->
+    BuildBind.AbiDocFile::type(f).doc
+  );
+  context.removeGlobal(kAbiDocKey);
+  bindSteps = planOpt.map(p -> p.bindSteps).default(Array[]);
+  if (!bindSteps.isEmpty()) {
+    invariant(
+      docOpt.isSome(),
+      "Expected extracted ABI document before running [[bind]] steps",
+    );
+    BuildBind.run(context, bindSteps, docOpt.fromSome())
+  }
 }
 
 fun startBackend(
@@ -990,7 +1020,7 @@ fun compile(
     );
     if (!frontendDone(context, effectiveConfig, planOpt)) {
       trace(start, "frontend");
-      writePendingAbi(context, effectiveConfig);
+      writePendingAbi(context, effectiveConfig, planOpt);
       BuildDriver.writeManifests(effectiveConfig, planOpt)
     } else {
       declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
@@ -1007,12 +1037,13 @@ fun compile(
       trace(start, "update");
       finish(context, outputs, start);
       // Emit atomic manifests only after a fully successful build.
-      writePendingAbi(context, effectiveConfig);
+      writePendingAbi(context, effectiveConfig, planOpt);
       BuildDriver.writeManifests(effectiveConfig, planOpt)
     }
   } finally {
     context.removeGlobal(kDeclStateKey);
-    context.removeGlobal(kAbiRenderedKey)
+    context.removeGlobal(kAbiRenderedKey);
+    context.removeGlobal(kAbiDocKey)
   }
 }
 
@@ -1324,7 +1355,7 @@ fun run(
       context ~> {
         if (needsBackend(context)) finish(context, Outputs::named(), start);
         (effectiveConfig, planOpt) = declState(context, config);
-        writePendingAbi(context, effectiveConfig);
+        writePendingAbi(context, effectiveConfig, planOpt);
         BuildDriver.writeManifests(effectiveConfig, planOpt);
         true
       },
@@ -1337,6 +1368,7 @@ fun run(
       context.removeGlobal(kBackendKey);
       context.removeGlobal(kDeclStateKey);
       context.removeGlobal(kAbiRenderedKey);
+      context.removeGlobal(kAbiDocKey);
       if (!context.isOneShot()) {
         applyCompactThreshold(context, compactState)
       }

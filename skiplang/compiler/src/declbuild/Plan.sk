@@ -95,12 +95,23 @@ class ResourceEntry(
   symbol: String,
 ) uses Equality
 
+// In-process FFI binding generation step (e.g. `lang = "js"` via `skbind-js`),
+// fed directly from `AbiEmit.extract()` as a typed `Skbind.AbiDocument` with
+// zero intermediate `abi.json` serialization or subprocess spawning.
+class BindStep(
+  name: String,
+  moduleName: String,
+  lang: String,
+  outDir: String,
+) uses Equality
+
 class Plan(
   modules: Array<ModuleEntry>,
   externSteps: Array<ExternStep> = Array[],
   cUnits: Array<CTranslationUnit> = Array[],
   resources: Array<ResourceEntry> = Array[],
   llvmUnits: Array<LlvmTranslationUnit> = Array[],
+  bindSteps: Array<BindStep> = Array[],
 ) uses Equality
 
 // ---------------------------------------------------------------------------
@@ -200,7 +211,7 @@ fun parse(source: String, planPath: String): Plan {
   };
   expectAllowed(
     root,
-    Array["module", "extern", "c", "llvm", "resource"],
+    Array["module", "extern", "c", "llvm", "resource", "bind"],
     planPath,
   );
   planDir = Path.dirname(Path.resolve(planPath));
@@ -572,6 +583,42 @@ fun parse(source: String, planPath: String): Plan {
   | Some(_) -> throw Error(`${planPath}: 'resource' must be an array of tables`)
   };
 
+  bindSteps = mutable Vector<BindStep>[];
+  seenBindNames = mutable UnorderedSet<String>[];
+  seenBindOutDirs = mutable UnorderedSet<String>[];
+  root.maybeGet("bind") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[bind]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(t, Array["name", "module", "lang", "out"], ctx);
+      name = reqString(t, "name", ctx);
+      BuildDescriptor.validateIdentifier(name, `${ctx}.name`);
+      modName = optString(t, "module", ctx).default("");
+      lang = reqString(t, "lang", ctx);
+      if (lang != "js" && lang != "c") {
+        throw Error(
+          `${ctx}.lang: unsupported binding language '${lang}' (supported: c, js)`,
+        )
+      };
+      outDir = Path.normalize(resolvePath(planDir, reqString(t, "out", ctx)));
+      if (!seenBindNames.maybeInsert(name)) {
+        throw Error(`${ctx}: duplicate bind step name '${name}'`)
+      };
+      if (!seenBindOutDirs.maybeInsert(outDir)) {
+        throw Error(
+          `${ctx}: duplicate bind output directory '${outDir}' (each [[bind]] step must write to a distinct directory)`,
+        )
+      };
+      bindSteps.push(BindStep(name, modName, lang, outDir))
+    })
+  | Some(_) -> throw Error(`${planPath}: 'bind' must be an array of tables`)
+  };
+
   // Validate cross-references and acyclicity of the flat plan.
   modByName = mutable Map<String, ModuleEntry>[];
   for (m in modules) modByName.set(m.name, m);
@@ -689,12 +736,23 @@ fun parse(source: String, planPath: String): Plan {
     }
   };
 
+  for (b in bindSteps) {
+    if (!b.moduleName.isEmpty() && !modNames.contains(b.moduleName)) {
+      throw Error(
+        `${planPath}: bind step '${b.name}' references unknown module '${
+          b.moduleName
+        }'`,
+      )
+    }
+  };
+
   Plan(
     modules.toArray(),
     externSteps.toArray(),
     cUnits.toArray(),
     resources.toArray(),
     llvmUnits.toArray(),
+    bindSteps.toArray(),
   )
 }
 
@@ -908,6 +966,37 @@ fun fromModules(
     }
   };
 
+  // Only collect [[bind]] steps from the root module (last in topological
+  // order) so dependency packages never write into read-only directories or
+  // collide on step names.
+  bindSteps = mutable Vector<BindStep>[];
+  seenBindNames = mutable UnorderedSet<String>[];
+  seenBindOutDirs = mutable UnorderedSet<String>[];
+  graph.ordered.maybeLast().each(rm -> {
+    desc = rm.descriptor;
+    for (b in desc.activeBinds(targetTriple)) {
+      if (b.lang != "js" && b.lang != "c") {
+        throw Error(
+          `Module '${desc.name}': unsupported bind language '${
+            b.lang
+          }' (supported: c, js)`,
+        )
+      };
+      if (!seenBindNames.maybeInsert(b.name)) {
+        throw Error(
+          `Module '${desc.name}': duplicate bind step name '${b.name}'`,
+        )
+      };
+      outDir = Path.normalize(desc.resolvePath(b.out));
+      if (!seenBindOutDirs.maybeInsert(outDir)) {
+        throw Error(
+          `Module '${desc.name}': duplicate bind output directory '${outDir}'`,
+        )
+      };
+      bindSteps.push(BindStep(b.name, desc.name, b.lang, outDir))
+    }
+  });
+
   validateUniqueEmitBitcodes(cUnits.toArray());
   Plan(
     modules.toArray(),
@@ -915,6 +1004,7 @@ fun fromModules(
     cUnits.toArray(),
     resources.toArray(),
     llvmUnits.toArray(),
+    bindSteps.toArray(),
   )
 }
 

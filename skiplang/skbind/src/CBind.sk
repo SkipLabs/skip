@@ -1,0 +1,332 @@
+// Reactive SKStore C99/C++11 header generator (`SkbindC`) for standalone Skip
+// DLLs (`--emit=cdylib`) and static libraries.
+//
+// Produces a self-contained `bindings.generated.h` directly from `Skbind.AbiDirs`
+// so C/C++ (or any C-FFI host: Python ctypes, Rust bindgen, Go cgo, Swift) can
+// call exported Skip symbols directly without JS, Node, or Wasm.
+
+module SkbindC;
+
+private fun uniqueValue<T: SKStore.File>(
+  values: mutable SKStore.NonEmptyIterator<T>,
+  label: String,
+): T {
+  first = values.next().fromSome();
+  invariant(values.next().isNone(), `Expected unique value for ${label}`);
+  first
+}
+
+private fun sanitizeCIdent(raw: String): String {
+  if (raw.isEmpty()) return "sk_unnamed";
+  Skbind.sanitizeIdent(raw)
+}
+
+private fun cTypeName(skipTypeName: String): String {
+  `sk_${sanitizeCIdent(skipTypeName)}_t`
+}
+
+private fun renderCType(
+  ctx: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  ty: Skbind.AbiType,
+  isParam: Bool = false,
+): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim(name) ->
+    name match {
+    | "Void" ->
+      if (isParam) {
+        throw Skbind.AbiParseError(
+          `SkbindC (lang = "c") does not allow Void as a parameter type`,
+        )
+      };
+      "void"
+    | "Bool" -> "bool"
+    | "Int" -> "int64_t"
+    | "Int8" -> "int8_t"
+    | "Int16" -> "int16_t"
+    | "Int32" -> "int32_t"
+    | "UInt8" -> "uint8_t"
+    | "UInt16" -> "uint16_t"
+    | "UInt32" -> "uint32_t"
+    | "UInt64" -> "uint64_t"
+    | "Float" -> "double"
+    | "Char" -> "uint32_t"
+    | "String" -> "sk_str_t"
+    | other ->
+      throw Skbind.AbiParseError(
+        `SkbindC (lang = "c") does not support primitive type '${other}'`,
+      )
+    }
+  | Skbind.AbiNever() ->
+    if (isParam) {
+      throw Skbind.AbiParseError(
+        `SkbindC (lang = "c") does not allow Never as a parameter type`,
+      )
+    };
+    "void"
+  | Skbind.AbiApply(name, args) ->
+    if (name == "Option" || name.startsWith("Tuple")) {
+      throw Skbind.AbiParseError(
+        `SkbindC (lang = "c") does not support '${name}' directly in C FFI signatures (not represented as a plain pointer in Skip's LLVM ABI)`,
+      )
+    };
+    typesDir.maybeGet(ctx, SKStore.SID(name)) match {
+    | Some(td) ->
+      if (td.isValue) {
+        throw Skbind.AbiParseError(
+          `SkbindC (lang = "c") does not support value class '${name}' directly in C FFI signatures (Skip lowers value classes by value; wrap in a heap class or pass scalar fields)`,
+        )
+      };
+      if (args.isEmpty()) cTypeName(name) else "sk_obj_t"
+    | None() ->
+      throw Skbind.AbiParseError(
+        `SkbindC (lang = "c") cannot map unknown type '${name}' to a C ABI type`,
+      )
+    }
+  | Skbind.AbiTparam(name) ->
+    throw Skbind.AbiParseError(
+      `SkbindC (lang = "c") does not support unmonomorphized type parameter '${name}'`,
+    )
+  | Skbind.AbiFun _ ->
+    throw Skbind.AbiParseError(
+      `SkbindC (lang = "c") does not support Skip function closures in C FFI signatures`,
+    )
+  | Skbind.AbiMutable _
+  | Skbind.AbiReadonly _ ->
+    invariant_violation("unwrapModifiers() removes Mutable/Readonly")
+  }
+}
+
+private fun renderCTypeDecl(
+  _ctx: mutable SKStore.Context,
+  _typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  td: Skbind.AbiTypeDef,
+): String {
+  // Value classes are lowered by value in Skip's LLVM ABI and cannot be
+  // represented as opaque pointers; `renderCType` rejects them if referenced
+  // in any C FFI signature. Skip emitting a typedef for them here.
+  if (td.isValue) {
+    return ""
+  };
+  cname = cTypeName(td.name);
+  Array[
+    `#ifndef SKBIND_TYPE_${cname}_DEFINED`,
+    `#define SKBIND_TYPE_${cname}_DEFINED`,
+    `typedef struct ${cname}_s* ${cname};`,
+    `#endif`,
+  ].join("\n")
+}
+
+private fun renderCFunProto(
+  ctx: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  fn: Skbind.AbiFunction,
+): String {
+  if (
+    fn.symbol.contains(".") ||
+    !Skbind.isValidSymbol(fn.symbol) ||
+    Skbind.sanitizeIdent(fn.symbol) != fn.symbol
+  ) {
+    throw Skbind.AbiParseError(
+      `SkbindC (lang = "c"): exported/imported symbol '${
+        fn.symbol
+      }' is not a valid C/C++ identifier`,
+    )
+  };
+  ret = renderCType(ctx, typesDir, fn.returnType, false);
+  paramsStr = if (fn.params.isEmpty()) {
+    "void"
+  } else {
+    seen = mutable UnorderedSet<String>[];
+    parts = mutable Vector<String>[];
+    for (i => p in fn.params) {
+      baseName = if (p.name.isEmpty()) `arg${i}` else sanitizeCIdent(p.name);
+      pname = if (seen.contains(baseName)) `${baseName}_${i}` else baseName;
+      seen.insert(pname);
+      parts.push(`${renderCType(ctx, typesDir, p.type, true)} ${pname}`)
+    };
+    parts.toArray().join(", ")
+  };
+  `${ret} ${fn.symbol}(${paramsStr});`
+}
+
+private fun collectAll(
+  context: mutable SKStore.Context,
+  src: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  dirPath: String,
+): SKStore.EHandle<SKStore.UnitID, SKStore.StringFile> {
+  src.map(
+    SKStore.UnitID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(dirPath),
+    (_ctx, writer, key, values) ~> {
+      v = uniqueValue(values, `collect:${key.value}`);
+      writer.set(
+        SKStore.UnitID::singleton,
+        SKStore.StringFile(`${key.value}\n${v.value}`),
+      )
+    },
+  )
+}
+
+private fun readCollected(
+  ctx: mutable SKStore.Context,
+  dir: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+): Array<String> {
+  entries = dir
+    .getArray(ctx, SKStore.UnitID::singleton)
+    .map(f -> {
+      (k, body) = f.value.splitFirst("\n");
+      (k, body)
+    })
+    .sortedBy(x ~> x.i0);
+  entries.map(x -> x.i1)
+}
+
+// Reactive SKStore graph mapping `Skbind.AbiDirs` -> `bindings.generated.h`.
+fun graph(
+  context: mutable SKStore.Context,
+  abiDirs: Skbind.AbiDirs,
+  prefix: String = "/skbind-c",
+): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  base = Skbind.normalizePrefix(prefix);
+
+  typeDeclDir = abiDirs.types.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/c/type_decl/`),
+    (ctx, writer, key, values) ~> {
+      td = uniqueValue(values, `c_type:${key.value}`);
+      writer.set(
+        key,
+        SKStore.StringFile(renderCTypeDecl(ctx, abiDirs.types, td)),
+      )
+    },
+  );
+  typeDeclAll = collectAll(context, typeDeclDir, `${base}/c/type_decl_all/`);
+
+  exportProtoDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/c/export_proto/`),
+    (ctx, writer, key, values) ~> {
+      fn = uniqueValue(values, `c_export:${key.value}`);
+      writer.set(
+        key,
+        SKStore.StringFile(renderCFunProto(ctx, abiDirs.types, fn)),
+      )
+    },
+  );
+  exportProtoAll = collectAll(
+    context,
+    exportProtoDir,
+    `${base}/c/export_proto_all/`,
+  );
+
+  importProtoDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/c/import_proto/`),
+    (ctx, writer, key, values) ~> {
+      fn = uniqueValue(values, `c_import:${key.value}`);
+      writer.set(
+        key,
+        SKStore.StringFile(renderCFunProto(ctx, abiDirs.types, fn)),
+      )
+    },
+  );
+  importProtoAll = collectAll(
+    context,
+    importProtoDir,
+    `${base}/c/import_proto_all/`,
+  );
+
+  abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/out/`),
+    (ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "c_meta");
+      lines = mutable Vector<String>[
+        "/* Generated by skc [[bind]] (lang = \"c\"). Do not edit. */",
+        `/* Target: ${meta.target} (ABI schema v${meta.version}) */`,
+        "#pragma once",
+        "",
+        "#include <stdbool.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#include <string.h>",
+        "",
+        "#ifdef __cplusplus",
+        "extern \"C\" {",
+        "#endif",
+        "",
+        "/* Skip runtime C ABI primitives */",
+        "#ifndef SKIP_RUNTIME_C_PRIMITIVES",
+        "#define SKIP_RUNTIME_C_PRIMITIVES",
+        "typedef char* sk_str_t;",
+        "typedef void* sk_obj_t;",
+        "",
+        "void SKIP_initializeSkip(void);",
+        "void* SKIP_new_Obstack(void);",
+        "void SKIP_destroy_Obstack(void* saved);",
+        "void SKIP_clearExn(void);",
+        "sk_str_t sk_string_create(const char* buffer, uint32_t size);",
+        "uint32_t SKIP_String_byteSize(sk_str_t str);",
+        "",
+        "/* Allocate a Skip string on the active obstack (call SKIP_new_Obstack first).",
+        " * Note: when passing multiple sk_str_from_cstr() values to an @export, wrap",
+        " * the call in SKIP_new_Obstack()/SKIP_destroy_Obstack() on the same thread. */",
+        "static inline sk_str_t sk_str_from_cstr(const char* s) {",
+        "  size_t n = strlen(s);",
+        "  return sk_string_create(s, n > UINT32_MAX ? UINT32_MAX : (uint32_t)n);",
+        "}",
+        "",
+        "static inline uint32_t sk_str_byte_len(sk_str_t s) {",
+        "  return SKIP_String_byteSize(s);",
+        "}",
+        "#endif /* SKIP_RUNTIME_C_PRIMITIVES */",
+      ];
+
+      typeDecls = readCollected(ctx, typeDeclAll).filter(d -> !d.isEmpty());
+      if (!typeDecls.isEmpty()) {
+        lines.push("");
+        lines.push("/* Referenced Skip types */");
+        for (decl in typeDecls) lines.push(decl)
+      };
+
+      exportProtos = readCollected(ctx, exportProtoAll);
+      if (!exportProtos.isEmpty()) {
+        lines.push("");
+        lines.push("/* Exported Skip functions */");
+        for (proto in exportProtos) lines.push(proto)
+      };
+
+      importProtos = readCollected(ctx, importProtoAll);
+      if (!importProtos.isEmpty()) {
+        lines.push("");
+        lines.push("/* Host-provided imported functions */");
+        for (proto in importProtos) lines.push(`extern ${proto}`)
+      };
+
+      lines.push("");
+      lines.push("#ifdef __cplusplus");
+      lines.push("} /* extern \"C\" */");
+      lines.push("#endif");
+      lines.push("");
+
+      writer.set(
+        SKStore.SID("bindings.generated.h"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  )
+}
+
+module end;

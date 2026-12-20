@@ -279,3 +279,29 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
   - Wrap JS->Wasm calls in `Utils.runWithGc(fn)` (`SKIP_new_Obstack` + save `SKIP_gc_get_frame` -> run -> clone proxy handles -> clear `SKIP_gc_clear_pins` on outermost exit -> `SKIP_destroy_Obstack`, restoring `SKIP_gc_restore_frame` on throw, unwrapping `WebAssembly.Exception` before obstack teardown, and clearing `SKIP_clearExn`/pins + destroying `obsPos` in `finally`).
   - Marshal strings/typed arrays via `importString`/`exportString` (using `sk_string_alloc` + `sk_string_set_hash` when exported and pinning exported handles via `SKIP_gc_pin` across multi-argument calls) and `importBytes`/`exportBytes` (`sk_types.ts`).
   - **Exception interop**: `SKIP_throw` throws directly in Wasm via `__builtin_wasm_throw(0, exc)` using the exported `__cpp_exception` tag, and `@SKIP_etry` catches natively via `try_table`/`catchpad`. At JS->Wasm boundaries (`Utils.{main,runWithGc,runCheckError,init}`), `Utils.unwrapWasmException` decodes escaping `WebAssembly.Exception`s into `SkError` (preferring `SKIP_formatExceptionChain` for `Caused by:` chains, preserving `WebAssembly.Exception.stack`, or returning the original JS error for `ExternalException`), invokes `env.onException()`, and clears `exn`/`sk_gc_exn_root` via `SKIP_clearExn`. At Wasm->JS callback boundaries (`skipruntime_module.ts`, `skdb_skdb.ts`), `Utils.throwExternalException` converts JS errors into Wasm throws via `SKIP_throwExternalException` so Skip `try`/`catch` blocks can catch them, and `ExternalException.backtrace()` surfaces JS `Error.stack` via `SKIP_external_exception_stack`.
+
+---
+
+## 8. In-process Declarative FFI Binding Generation (`[[bind]]`)
+
+Declarative `build.toml` (`skc --module`) and `plan.toml` (`skc --plan`) plans
+support `[[bind]]` sections that run `skbind` / `skbind-js` **in-process** as an
+`SKStore` reactive graph inside `skc` (no intermediate `abi.json` file and no
+subprocess):
+
+```toml
+[[bind]]
+name = "c"
+lang = "c"            # "c" (standalone DLL bindings.generated.h) or "js" (TS/Wasm/N-API)
+out = "dist/include"
+target = "all"        # optional in build.toml (all / native / wasm32 / linux / macos)
+```
+
+`skc` extracts a typed `Skbind.AbiDocument` directly from `OuterIst`
+(`AbiEmit.extract`), writes per-symbol entries into `Skbind.AbiDirs` (persisted
+in `state.db` under `/declbuild/bind/<lang>/<name>/` and in a dedicated
+`declbuild/bind/...` stage in `ContextGraph`), runs `SkbindC.graph` (`lang = "c"`,
+emitting `bindings.generated.h` for standalone `--emit=cdylib` DLLs) or
+`SkbindJs.graph` (`lang = "js"`), and updates only changed files in `out` via
+`Skbind.writeGeneratedFiles`.
+

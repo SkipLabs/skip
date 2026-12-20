@@ -670,12 +670,12 @@ EOF
 run_abi_neg empty_mode '@export("f") @ffi_mode("") fun f(): Int { 0 }' 'Argument 1 of @ffi_mode must be'
 run_abi_neg bad_mode '@export("f") @ffi_mode("bogus") fun f(): Int { 0 }' 'Argument 1 of @ffi_mode must be'
 run_abi_neg orphan_mode '@ffi_mode("sync") fun f(): Int { 0 }' 'requires an FFI annotation'
-run_abi_neg export_native '@export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'cannot be used on native function'
+run_abi_neg export_native '@export("f") @cpp_runtime @pure @no_alloc native fun f(): Int;' 'cannot be used on native function'
 run_abi_neg import_non_native '@debug @cpp_extern("f") @no_alloc fun f(): Int { 0 }' 'can only be used on a native function'
-run_abi_neg dir_conflict '@export("f") @cpp_extern("f") @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
-run_abi_neg bind_dir_conflict '@bind @cpp_export("f") @cpp_runtime @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
+run_abi_neg dir_conflict '@export("f") @cpp_extern("f") @pure @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
+run_abi_neg bind_dir_conflict '@bind @cpp_export("f") @cpp_runtime @pure @no_alloc native fun f(): Int;' 'Conflicting FFI directions'
 run_abi_neg dup_sym '@export("dup") fun dup1(): Int { 1 } @export("dup") fun dup2(): Int { 2 }' 'Duplicate FFI export symbol'
-run_abi_neg exp_imp_collision '@export("shared_sym") fun expFn(): Int { 1 } @cpp_extern("shared_sym") @no_alloc native fun impFn(): Int;' 'collides with FFI export'
+run_abi_neg exp_imp_collision '@export("shared_sym") fun expFn(): Int { 1 } @cpp_extern("shared_sym") @pure @no_alloc native fun impFn(): Int;' 'collides with FFI export'
 run_abi_neg generic_export '@export("gen_fn") fun genFn<T>(x: T): T { x }' 'Cannot export generic function'
 run_abi_neg empty_sym '@export("") fun emptySym(): Int { 0 }' 'requires a non-empty symbol name'
 run_abi_neg whitespace_sym '@export("   ") fun wsSym(): Int { 0 }' 'requires a non-empty symbol name'
@@ -690,7 +690,7 @@ run_abi_neg dup_bind_bare_param '@bind @bind("foo") fun dupBind(): Int { 0 }' 'A
 run_abi_neg async_worker_import '@debug @cpp_extern("imp") @ffi_mode("async_worker") @no_alloc native fun impAsync(): Int;' 'is only valid for FFI exports'
 run_abi_neg callback_async_export '@export("exp") @ffi_mode("callback_async") fun expCb(): void { void }' 'is only valid for FFI imports'
 run_abi_neg callback_async_nonvoid '@debug @cpp_extern("cb") @ffi_mode("callback_async") @no_alloc native fun cbNonVoid(): Int;' 'requires Void return type'
-run_abi_neg intrinsic_ffi_mode '@intrinsic @cpp_extern("my_intr") @ffi_mode("sync") native fun intrMode(): Int;' '@ffi_mode cannot be used on @intrinsic'
+run_abi_neg intrinsic_ffi_mode '@intrinsic @cpp_extern("my_intr") @pure @ffi_mode("sync") native fun intrMode(): Int;' '@ffi_mode cannot be used on @intrinsic'
 run_abi_neg wasm_import_no_alloc '@wasm_import("f") native fun f(): Int;' 'must declare its allocation contract' --target=wasm32-unknown-unknown
 run_abi_neg wasm_import_named_vc 'value class Named{a: Int} @wasm_import("f") @no_alloc native fun f(x: Named): Int;' 'with named fields' --target=wasm32-unknown-unknown
 run_abi_neg wasm_import_default '@wasm_import("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values' --target=wasm32-unknown-unknown
@@ -1015,7 +1015,7 @@ deps = ["nsr_app"]
 EOF
 "$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_pipe.json"
 "$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_nonskip_root/state.db" --check --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_cg.json"
-"$SKC" --sysroot "$SYSROOT" --emit=sklib --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_sklib.json" -o "$TMP/abi_nonskip_root/libother.sklib"
+"$SKC" --sysroot "$SYSROOT" --emit=sklib --sklib-name nsr_wrapper --plan "$TMP/abi_nonskip_root/plan.toml" --emit-abi "$TMP/abi_nonskip_root/abi_sklib.json" -o "$TMP/abi_nonskip_root/libother.sklib"
 cmp "$TMP/abi_nonskip_root/abi_pipe.json" "$TMP/abi_nonskip_root/abi_cg.json"
 cmp "$TMP/abi_nonskip_root/abi_pipe.json" "$TMP/abi_nonskip_root/abi_sklib.json"
 python3 - "$TMP/abi_nonskip_root/abi_pipe.json" << 'PY'
@@ -1050,7 +1050,7 @@ if "$SKC" --sysroot "$SYSROOT" --state-db "$TMP/abi_check_failfast/state.db" --c
   echo "FAIL: expected --state-db --check --plan ABI error to fail" >&2
   exit 1
 fi
-grep -F -q "Invalid @ffi_mode" "$TMP/abi_check_failfast/err.log"
+grep -F -q "Argument 1 of @ffi_mode must be" "$TMP/abi_check_failfast/err.log"
 if grep -F -q "C stage must not run" "$TMP/abi_check_failfast/err.log"; then
   echo "FAIL: C stage ran despite ABI error" >&2
   exit 1
@@ -1191,7 +1191,7 @@ run_abi_neg bind_native_no_alloc '@bind("f") native fun f(): Int;' 'must declare
 run_abi_neg bind_native_default '@bind("f") @no_alloc native fun f(x: Int = 0): Int;' 'cannot have default parameter values'
 run_abi_neg export_default_param '@export("f") fun f(x: Int = 0): Int { x }' 'cannot have default parameter values'
 run_abi_neg bind_export_default '@bind("f") fun f{a: Int, b: Int = 1}: Int { a }' 'cannot have default parameter values'
-run_abi_neg conflict_imp_sig '@debug @cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
+run_abi_neg conflict_imp_sig '@debug @cpp_extern("dup_imp") @no_alloc native fun impA(x: Int): Int; @debug @cpp_extern("dup_imp") @no_alloc native fun impB(): Int;' 'Conflicting FFI import signatures'
 
 cat > "$TMP/abi/bind_e2e.sk" << 'EOF'
 @bind("host_mul")
@@ -1224,5 +1224,74 @@ assert [i["symbol"] for i in abi["imports"]] == ["host_mul"], abi["imports"]
 PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
+
+# 10q. In-process declarative `[[bind]]` (`--module build.toml` and
+#      `--plan plan.toml --state-db`): zero intermediate `abi.json`, zero
+#      subprocess, byte-identical output across both pipelines, and incremental
+#      cutoff on no-op rebuilds.
+mkdir -p "$TMP/inproc_bind"
+cat > "$TMP/inproc_bind/demo.sk" << 'EOF'
+class BindPoint(x: Int, y: Int)
+
+@export("inproc_add")
+fun inprocAdd(a: Int, b: Int): Int {
+  a + b
+}
+
+@export("inproc_make_point")
+fun inprocMakePoint(x: Int, y: Int): BindPoint {
+  BindPoint(x, y)
+}
+
+fun main(): void {
+  void
+}
+EOF
+cat > "$TMP/inproc_bind/build.toml" << 'EOF'
+[module]
+name = "inproc_demo"
+sources = ["demo.sk"]
+
+[[bind]]
+name = "js"
+lang = "js"
+out = "dist/bindings"
+
+[[bind]]
+name = "c"
+lang = "c"
+out = "dist/include"
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --check --module "$TMP/inproc_bind/build.toml" -o "$TMP/inproc_bind/out_mod"
+test -f "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+test -f "$TMP/inproc_bind/dist/bindings/wasm.generated.ts"
+test -f "$TMP/inproc_bind/dist/bindings/tojs.generated.cc"
+test -f "$TMP/inproc_bind/dist/bindings/fromjs.generated.cc"
+test -f "$TMP/inproc_bind/dist/include/bindings.generated.h"
+grep -q "inproc_add" "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+grep -q "inproc_make_point" "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+grep -q "int64_t inproc_add(int64_t a, int64_t b);" "$TMP/inproc_bind/dist/include/bindings.generated.h"
+grep -q "typedef struct sk_BindPoint_t_s\* sk_BindPoint_t;" "$TMP/inproc_bind/dist/include/bindings.generated.h"
+test -z "$(find "$TMP/inproc_bind" -name '*abi*.json')"
+
+cat > "$TMP/inproc_bind/plan.toml" << EOF
+[[module]]
+name = "inproc_demo"
+base-dir = "$TMP/inproc_bind"
+skip-sources = ["$TMP/inproc_bind/demo.sk"]
+
+[[bind]]
+name = "js"
+module = "inproc_demo"
+lang = "js"
+out = "$TMP/inproc_bind/dist/bindings-cg"
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/inproc_bind/plan.toml" --state-db "$TMP/inproc_bind/state.db" -o "$TMP/inproc_bind/out_cg"
+diff -ru "$TMP/inproc_bind/dist/bindings" "$TMP/inproc_bind/dist/bindings-cg"
+BIND_BEFORE=$(stat -c %Y "$TMP/inproc_bind/dist/bindings-cg/binding.generated.ts")
+sleep 1
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/inproc_bind/plan.toml" --state-db "$TMP/inproc_bind/state.db" -o "$TMP/inproc_bind/out_cg"
+BIND_AFTER=$(stat -c %Y "$TMP/inproc_bind/dist/bindings-cg/binding.generated.ts")
+test "$BIND_BEFORE" = "$BIND_AFTER"
 
 echo "ALL 10 DECLBUILD E2E CHECKS PASSED"
