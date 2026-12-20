@@ -3462,4 +3462,47 @@ fun testContextGraphForkLazyMountSyncCommitsNewUnobservedKeys(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphRunForkedRejectsNegativeWorkers(): void {
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cgf_nw/in/"),
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    },
+  };
+  try {
+    _ = graph.run{};
+    threw = false;
+    try {
+      _ = graph.runForked{
+        workers => -1,
+        f => fk ~> {
+          _ = fk.run{};
+          0
+        },
+      }
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw, "runForked must reject workers < 0 upfront");
+
+    // The default workers => 0 path still commits atomically.
+    okRes = graph.runForked{
+      f => fk ~> {
+        _ = fk.run{};
+        0
+      },
+    };
+    T.expectTrue(okRes.isSuccess())
+  } finally {
+    graph.close()
+  }
+}
+
 module end;
