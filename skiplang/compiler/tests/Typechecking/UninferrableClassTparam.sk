@@ -22,6 +22,20 @@ class JsonFile() extends File
 // explicit type arguments constrains them at the call site.
 type JsonEagerFilter = EagerFilter<JsonKey, JsonFile>;
 
+class Bag<K, V>() {
+  static fun createFromItems<C: Sequence<(K, V)>>(_items: C): this {
+    Bag()
+  }
+
+  fun add<V2>[V: V2](_k: K, _v: V2): Bag<K, V2> {
+    Bag()
+  }
+
+  fun fold<R>(_f: (R, K, V) -> R, init: R): R {
+    init
+  }
+}
+
 fun fileSizeOf(_f: File): Int {
   0
 }
@@ -62,6 +76,13 @@ fun main(): void {
   _i = id(None());
   // - generic callbacks and bottom-typed receivers
   _m = None().map(_x -> 1);
+  // - instance method calls on receivers built from empty collection
+  //   literals: the class tvar stays intentionally bottom (add re-
+  //   instantiates at V2 instead of binding V), and the receiver tvar is
+  //   created lazily inside the call's base expression. This must not be
+  //   reported (only static calls are checked).
+  toBag = items -> items.reduce((m, p) -> m.add("k", p), Bag[]);
+  _r = toBag(Array[1, 2]).fold((acc, _k, _v) -> acc, 0);
   print_raw("Pass\n")
 }
 module end;

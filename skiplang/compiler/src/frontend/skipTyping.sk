@@ -2963,7 +2963,7 @@ fun describe_call_callee(base: TAst.Expr): String {
   }
 }
 
-/* Reports class type parameters that a call site left unconstrained.
+/* Reports class type parameters that a static call site left unconstrained.
  *
  * Naming a generic class at a call site (e.g. `EagerFilter::create(...)`)
  * instantiates its type parameters as fresh tvars that the call's arguments
@@ -2973,6 +2973,11 @@ fun describe_call_callee(base: TAst.Expr): String {
  * one can never be pinned down by later context: report it instead of
  * silently defaulting it to the bottom type `_`, which surfaces far away as
  * a confusing runtime cast failure (#338).
+ *
+ * Only static calls (`ClassName::method(...)`) are checked: for instance
+ * method calls the class tvars come from the receiver expression, where
+ * bottom-typed receivers built from empty collection literals (`UMap[]`)
+ * are intentional and must keep compiling.
  *
  * Deliberately out of scope, to preserve intentional bottom inference:
  * - class type parameters that also appear in the return type (an enclosing
@@ -2986,6 +2991,8 @@ fun check_call_class_tparams(
   base: TAst.Expr,
   last_tvar: Int,
 ): void {
+  (_, (_, e__)) = base;
+  if (!(e__ is TAst.StaticDot _)) return void;
   Types.unfold_type(acc.subst, TAstUtils.get_type(base)) match {
   | (_, N.Tfun(_, _, _, params, rty)) ->
     param_ids = params.foldl(
