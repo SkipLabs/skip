@@ -235,7 +235,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 - **Rules**:
   1. Never create an `EagerDir` or input dir (`mkdir`) inside an `LHandle` / `MHandle` callback (throws).
   2. Avoid `mkdir` (input dirs) inside mappers — removing the creating key deletes the input dir and all externally written data in it.
-  3. Two mapper rows creating the same `DirName` crash with `Duplicate subdirectory` unless `context.setWithSharedSubDirs(parentDirName)` is enabled for refcounted sharing.
+  3. Two mapper rows must not create the same `DirName` (doing so throws `Duplicate subdirectory`); hoist shared subgraphs outside the mapper (or use `DemandGraph`) and give per-row dynamic subdirs unique `DirName`s.
   4. Never read a directory inside the same mapper invocation that creates it.
   5. Keep nested mapper closures stable (capture only handles/small constants) so `isReusable` hits O(1) `reuseDir` instead of rebuilding the whole subtree.
 
