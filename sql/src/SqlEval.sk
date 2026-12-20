@@ -244,7 +244,9 @@ fun computeInsertRow(
           if (tyDescr.ty is P.TEXT()) {
             Some(CString(Ksuid::create().toString()))
           } else {
-            Some(CInt(Random.next()))
+            Some(
+              CInt(Unsafe.unsafe_untracked_call(untracked () -> Random.next())),
+            )
           };
         } else if (!tyDescr.notNull.isSome() && !tyDescr.unique.isSome()) {
           None()
