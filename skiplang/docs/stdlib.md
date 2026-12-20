@@ -17,8 +17,7 @@ Companion docs:
 - **`uses Orderable, Equality` conflicts on `==`**: both traits define `==`. Override `fun ==(other: MyClass): Bool` explicitly; `!=` is inherited from `Equality`.
 - **`Hashable.hash()` is NOT `readonly`**: it requires an immutable receiver. Global `hash<T>(v: T): Int` (64-bit `SKIP_hash`) and `hash128<T>(v: T): UInt128` (128-bit `SKIP_hash128`) work on any value. For 128-bit byte/string hashing identical across `native64` and `wasm32`, use `XXH3` (fast non-cryptographic `XXH3_128bits`: `hash128String`, `combine128`) for internal identity or `Blake3` (cryptographic BLAKE3-128: `hash128String`, `combine128`) for untrusted external inputs and persisted content IDs.
 - **`String` has no `[]` indexing**: `s.length()` is O(n) Unicode scalar count; byte size is `String.byteSize(s): UInt32` or `s.bytes().size()`. `toInt()`/`toFloat()` crash on invalid input — use `toIntOption()` / `toFloatOption()`.
-- **Iterator consumption**: `.values()`/`.items()`/`.keys()` return a single-use `mutable Iterator`. Materialize with `.collect(Array)`, `.collect(Vector)`, `.collect(Map)`, or `.toArray()`.
-- **`List` and `SortedMap` do not declare `uses FromIterator`**: `iter.collect(List)` and `iter.collect(SortedMap)` fail typechecking — use `List::createFromIterator(iter)` / `SortedMap::createFromIterator(iter)` instead.
+- **Iterator consumption**: `.values()`/`.items()`/`.keys()` return a single-use `mutable Iterator`. Materialize with `.collect(Array)`, `.collect(Vector)`, `.collect(Map)`, `.collect(List)`, `.collect(SortedMap)`, or `.toArray()`.
 - **`print_error(s)` already appends `\n`** (as does `print_error_ln(v)` for any `Show` value). Use `print_error_raw(s)` for no newline.
 - **No built-in `Regex` engine**: `Regex.sk` in prelude is empty.
 
@@ -91,7 +90,7 @@ fun parsePositiveSum(items: Array<String>): Result<Int, String> {
 | `HasClassName` | — | Yes (`macro readonly fun getClassName(): String`) | Inherited by `Orderable` and `Exception`. Returns unspecialized class name. |
 | `HasTypeName` | — | Yes (`macro readonly fun getTypeName(): String`) | Uses `typeName<this>()` to return the canonical specialized type name (e.g. `"Box<Int>"`) via O(1) virtual dispatch. |
 | `IntoIterator<+T>` | `readonly fun iterator(): mutable Iterator<T>` | No | — |
-| `FromIterator<+T>` | `static fun createFromIterator<I: mutable Iterator<T>>(I): inst` | No | Enables `iter.collect(MyCollection)`. |
+| `FromIterator<+T>` | `@base_required static fun createFromIterator<I: mutable Iterator<T>>(I): inst` | No | Enables `iter.collect(MyCollection)` for concrete classes and base classes. |
 
 There is no `Inspectable` trait: `inspect<T>(x: T): Inspect` is a compiler intrinsic that calls a class's `fun inspect(): Inspect` if defined, or auto-generates a structural representation. Similarly, `typeName<T>(): String` is a specialization-time intrinsic returning the canonical specialized type name of `T` as a static `String` literal (`Class<C>` for a concrete class `C` normalizes to `"Concrete<C>"`, matching parametric calls).
 
@@ -110,7 +109,7 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 ### `Iterator<+T>` & `Sequence<+T>`
 
 - **`mutable base class Iterator<+T>`**:
-  - Core: `next(): ?T`, `sizeHint(): SizeHint`, `collect(Concrete<C>)`, `toArray(): Array<T>`, `Iterator::concatAll(readonly Array<mutable Iterator<T>>)`.
+  - Core: `next(): ?T`, `sizeHint(): SizeHint`, `collect(Class<C>)`, `toArray(): Array<T>`, `Iterator::concatAll(readonly Array<mutable Iterator<T>>)`.
   - `value class SizeHint(lower: Int, upper: ?Int)`: lower and optional upper bounds on remaining items (`SizeHint::exact(n)`, `atLeast(n)`, `atMost(n)`, `between(lower, upper)`, `unknown()`, and `exactSize(): ?Int`).
   - Lazy combinators: `map`, `flatMap`, `flatten`, `concat` (`ConcatIterator`, preserves `sizeHint` & `each`), `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
   - Consumers: `each`, `eachWithIndex`, `find`, `findMap`, `all`, `any`, `reduce(f, init)`, `min{default}`.
@@ -127,9 +126,9 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 | `UnorderedMap<+K, +V>` | Unordered Robin Hood hash table | O(1) lookup/update/amort. insert (faster & smaller than `Map`) | Same `MutableKeyedSequence` API as `Map`. |
 | `Set<+T>` | Insertion-ordered hash set (`T: Hashable & Equality`) | O(1) lookup/amort. insert | `Set[1, 2]`, `mutable Set[]`. `UniqueSequence`, `FromIterator`. `contains`, `add`, `insert`, `remove`, `maybeRemove`, `union`, `intersection`, `difference`, `subtract`. |
 | `UnorderedSet<+T>` | Unordered hash set | O(1) lookup/amort. insert | Same `UniqueSequence` API as `Set`. |
-| `SortedMap<+K, +V>` | Persistent balanced BST (`K: Orderable`) | O(log n) `get`/`set`/`remove`/`min`/`max` | Purely persistent (`set`/`remove` return a new `SortedMap`). Has `itemsAfter(start)`, `minimum()`, `maximum()`, `merge`, `mergeWith`, and O(n) `SortedMap::createFromSortedDistinct`. **Does not declare `FromIterator`/`IntoIterator`**; use `SortedMap::createFromItems` / `SortedMap::createFromIterator`. |
+| `SortedMap<+K, +V>` | Persistent balanced BST (`K: Orderable`) | O(log n) `get`/`set`/`remove`/`min`/`max` | Purely persistent (`set`/`remove` return a new `SortedMap`); `uses IntoIterator<(K, V)>, FromIterator<(K, V)>`. Has `itemsAfter(start)`, `minimum()`, `maximum()`, `merge`, `mergeWith`, and O(n) `SortedMap::createFromSortedDistinct`. |
 | `SortedSet<+T>` | Persistent balanced BST (`T: Orderable`) | O(log n) ops | Purely persistent; `uses IntoIterator<T>, FromIterator<T>`. `add`, `set`, `remove`, `min`, `max`, and O(n) `SortedSet::createFromSortedDistinct`. |
-| `List<+T>` | Singly linked list (`Nil() \| Cons(head, tail)`) | O(1) cons/head/tail; O(n) `size()` | `List[1, 2]`. **Does not declare `FromIterator`**; use `List::createFromIterator`. |
+| `List<+T>` | Singly linked list (`Nil() \| Cons(head, tail)`) | O(1) cons/head/tail; O(n) `size()` | `List[1, 2]`. Extends `Sequence<T>`, `uses FromIterator<T>`. |
 | `Queue<+T>` | Persistent two-list FIFO queue | Amort. O(1) `push`/`pop` | `Queue::empty()`, `push(x)`, `pop(): ?(this, T)`. |
 | `Persistent.RadixTreeVector<+T>` | 32-way persistent radix tree | O(log₃₂ n) ops; **O(1) `clone()` and `chill()`** | Implements `MutableIndexedSequence<T>`. |
 | `Rope<+T>` (`skstore/Rope.sk`) | Tree rope (`Nil \| Union \| Cons`) | O(1) `+` / `union` / `append` | Immutable; `values()`, `toArray()`. |
