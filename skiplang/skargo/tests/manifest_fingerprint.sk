@@ -19,13 +19,12 @@ private fun app_toml(
   `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[[bin]]\nname = "alpha"\nmain = "${alpha_main}"\n\n[[bin]]\nname = "beta"\nmain = "${beta_main}"\n`
 }
 
-// `untracked` (not just `@allow_tracked_call`) is load-bearing: these helpers
-// are called twice with identical arguments across a rebuild, and a plain
-// tracked wrapper around the untracked `Posix`/`system` primitives is itself
-// CSE-able, so the second call would be merged into the first and observe the
-// pre-rebuild result. `@allow_tracked_call` keeps them callable from the
-// tracked `@test`.
-@allow_tracked_call
+// `untracked` is load-bearing: these helpers are called twice with identical
+// arguments across a rebuild, and a plain tracked wrapper around the untracked
+// `Posix`/`system` primitives is itself CSE-able, so the second call would be
+// merged into the first and observe the pre-rebuild result. The imperative
+// `@test` is also `untracked`, so it calls these helpers directly without a
+// tracked-call bridge.
 untracked fun run_build(skargo: String, app_dir: String): (Bool, String) {
   proc = Posix.Popen::create{
     args => Array[skargo, "build", "--one-shot"],
@@ -40,7 +39,6 @@ untracked fun run_build(skargo: String, app_dir: String): (Bool, String) {
   (proc.wait().success(), err)
 }
 
-@allow_tracked_call
 untracked fun run_bin(bin_path: String, name: String): (Bool, String, String) {
   proc = Posix.Popen::create{
     args => Array[bin_path],
@@ -66,7 +64,7 @@ untracked fun run_bin(bin_path: String, name: String): (Bool, String, String) {
 // merged-*ness* in a unit's artifact identity; this is about the merged
 // dispatcher's *contents* tracking the manifest.)
 @test
-fun test_manifest_edit_rebuilds_merged_bin(): void {
+untracked fun test_manifest_edit_rebuilds_merged_bin(): void {
   // Only meaningful in the dev profile, where the merged binary that runs this
   // test is also a full `skargo` and can be re-executed as one.
   if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
