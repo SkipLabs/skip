@@ -312,6 +312,15 @@ private fun splitModuleName(moduleName: String): (String, String) {
   (suite, testName)
 }
 
+// TODO(#242): inline into `untracked () ~>` once untracked pure lambdas
+// allow calling unbridged top-level untracked functions.
+private fun runExpectStdout(
+  f: untracked () ~> void,
+  expectedFile: String,
+): void {
+  Unsafe.unsafe_untracked_call(untracked () -> T.expectStdout(f, expectedFile))
+}
+
 // Discover @exptest-annotated functions. These are present when all
 // test .sk files are compiled into this binary (i.e. when `tests` is
 // not set in Skargo.toml, so Skargo auto-discovers all files in tests/).
@@ -331,7 +340,7 @@ private macro fun addExpTestFunctions(
         T.Test{
           name => testName,
           func => untracked () ~>
-            T.expectStdout(testFn, `tests/${suite}/${testName}.exp`),
+            runExpectStdout(testFn, `tests/${suite}/${testName}.exp`),
         },
       );
   };
