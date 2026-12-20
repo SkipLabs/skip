@@ -628,10 +628,7 @@ fun printBinaryExpression(
 }
 
 fun isMemberish(t: ParseTree): Bool {
-  t is (
-    ParseTree.MemberSelectionExpressionTree _
-    | ParseTree.CallArrayExpressionTree _
-  )
+  t is ParseTree.(MemberSelectionExpressionTree _ | CallArrayExpressionTree _)
 }
 
 fun isCallArrayInteger(t: ParseTree): Bool {
@@ -667,15 +664,13 @@ fun printMemberNode(ctx: Context, t: ParseTree): Doc {
 }
 
 fun isFactory(t: ParseTree): Bool {
-  t is (
-    ParseTree.GenericTypeNameTree{
-      name => ParseTree.TokenTree{
+  t is ParseTree.(
+    GenericTypeNameTree{
+      name => TokenTree{
         token => Token.Token{kind => TokenKind.TYPE_IDENTIFIER()},
       },
     }
-    | ParseTree.TokenTree{
-      token => Token.Token{kind => TokenKind.THIS() | TokenKind.STATIC()},
-    }
+    | TokenTree{token => Token.Token{kind => TokenKind.(THIS() | STATIC())}}
   )
 }
 
@@ -856,12 +851,12 @@ fun printMemberChain(ctx: Context, t: ParseTree): Doc {
 
 fun shouldExpandBinary(ctx: Context, n: Int = 0): Bool {
   parent = ctx.getParent(n + 1);
-  parent is (
-    ParseTree.IfExpressionTree _
-    | ParseTree.WhileLoopExpressionTree _
-    | ParseTree.InfiniteLoopExpressionTree _
-    | ParseTree.IfClauseTree _
-    | ParseTree.SimpleBindingExpressionTree _
+  parent is ParseTree.(
+    IfExpressionTree _
+    | WhileLoopExpressionTree _
+    | InfiniteLoopExpressionTree _
+    | IfClauseTree _
+    | SimpleBindingExpressionTree _
   ) ||
     (parent is ParseTree.UnaryExpressionTree _ &&
       ctx.getParent(n + 2) is ParseTree.SimpleBindingExpressionTree _)
