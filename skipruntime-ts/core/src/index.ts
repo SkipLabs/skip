@@ -1074,7 +1074,15 @@ export interface ServiceInstance {
   readonly forkName: Nullable<string>;
 
   /**
-   * Instantiate a resource with some parameters and client session authentication token
+   * Instantiate a resource with some parameters and client session authentication token.
+   *
+   * @remarks
+   * The instance remains in the reactive graph until it is closed via
+   * `closeResourceInstance` or its subscription ends via `unsubscribe`
+   * (e.g. an SSE client disconnect), after which the resource GC destroys it
+   * once its TTL expires and a subsequent activity triggers a sweep. See
+   * `SkipService.gcConfig` to tune the GC.
+   *
    * @param identifier - The resource instance identifier
    * @param resource - A resource name, which must correspond to a key in this `SkipService`'s `resources` field
    * @param params - Resource parameters, which will be passed to the resource constructor specified in this `SkipService`'s `resources` field
@@ -1117,7 +1125,19 @@ export interface ServiceInstance {
   ): Promise<V[]>;
 
   /**
-   * Close the specified resource instance
+   * Close the specified resource instance and queue it for garbage collection.
+   *
+   * @remarks
+   * The instance is tombstoned immediately but destroyed asynchronously by
+   * the resource GC: once its TTL expires (default 30s, configurable via
+   * `SkipService.gcConfig`) and a subsequent runtime activity (`subscribe`,
+   * `instantiateResource`, `unsubscribe`, or `closeResourceInstance`)
+   * triggers a sweep. This method does not guarantee synchronous destruction.
+   *
+   * When a subscription ends via `unsubscribe` (e.g. an SSE client
+   * disconnects), the instance is already tombstoned automatically — calling
+   * this method afterwards is redundant but harmless.
+   *
    * @param resourceInstanceId - The resource identifier
    */
   closeResourceInstance(resourceInstanceId: string): void;
@@ -1136,6 +1156,12 @@ export interface ServiceInstance {
    * Initiate reactive subscription on a resource instance.
    *
    * @remarks `K` and `V` are caller-asserted and not validated at runtime.
+   *
+   * If the instance was previously tombstoned (e.g. by an earlier
+   * `unsubscribe` or `closeResourceInstance`) but not yet swept by the GC,
+   * subscribing revives it: the tombstone is cleared and the instance stays
+   * live. Once the GC has destroyed the instance, subscribing throws
+   * `SkipUnknownCollectionError`.
    *
    * @param resourceInstanceId - the resource instance identifier
    * @param notifier - the object containing subscription callbacks
@@ -1156,7 +1182,16 @@ export interface ServiceInstance {
   ): SubscriptionID;
 
   /**
-   * Terminate a client's subscription to a reactive resource instance
+   * Terminate a client's subscription to a reactive resource instance.
+   *
+   * @remarks
+   * This is the SSE disconnect path: when the last subscription to a resource
+   * instance ends, the instance is automatically tombstoned and queued for
+   * garbage collection. The GC destroys it once its TTL expires (default 30s,
+   * configurable via `SkipService.gcConfig`) and a subsequent runtime
+   * activity (`subscribe`, `instantiateResource`, `unsubscribe`,
+   * `closeResourceInstance`) triggers a sweep. No manual cleanup is needed.
+   *
    * @param id - The subscription identifier returned by a call to `subscribe`
    */
   unsubscribe(id: SubscriptionID): void;
