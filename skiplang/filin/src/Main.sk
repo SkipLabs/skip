@@ -2632,10 +2632,28 @@ fun main(): void {
   };
 
   if (p.stateActive || SKStore.gHasContext()) {
+    pendingDirName = SKStore.DirName::create("/filin/pending_status/");
+    pendingKeyErr = SKStore.SID("error");
+    pendingKeyFallback = SKStore.SID("fallback");
+    ensurePendingHandle = (ctx: mutable SKStore.Context) ~>
+      if (ctx.unsafeMaybeGetEagerDir(pendingDirName).isSome()) {
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          pendingDirName,
+        )
+      } else {
+        ctx.mkdir(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          pendingDirName,
+        )
+      };
     try {
       SKStore.runLocked(SKStore.Context::create{}, ctx ~> {
-        ctx.removeGlobal("FILIN_PENDING_FALLBACK");
-        ctx.removeGlobal("FILIN_PENDING_ERROR");
+        ph = ensurePendingHandle(ctx);
+        ph.writeArray(ctx, pendingKeyFallback, Array[]);
+        ph.writeArray(ctx, pendingKeyErr, Array[]);
         savedCtx = ctx.mclone();
         try {
           runLinkSafe(ctx)
@@ -2643,14 +2661,24 @@ fun main(): void {
         | FallbackRequestedError(reason) ->
           ctx.replaceFromSaved(savedCtx);
           invalidateFilinDiskSync(ctx, fmt);
-          ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(reason))
+          ph2 = ensurePendingHandle(ctx);
+          ph2.writeArray(
+            ctx,
+            pendingKeyFallback,
+            Array[SKStore.StringFile(reason)],
+          )
         | LinkError(msg) ->
           ctx.replaceFromSaved(savedCtx);
           invalidateFilinDiskSync(ctx, fmt);
+          ph2 = ensurePendingHandle(ctx);
           if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) {
-            ctx.setGlobal("FILIN_PENDING_FALLBACK", SKStore.StringFile(msg))
+            ph2.writeArray(
+              ctx,
+              pendingKeyFallback,
+              Array[SKStore.StringFile(msg)],
+            )
           } else {
-            ctx.setGlobal("FILIN_PENDING_ERROR", SKStore.StringFile(msg))
+            ph2.writeArray(ctx, pendingKeyErr, Array[SKStore.StringFile(msg)])
           }
         | exn -> throw exn
         }
@@ -2660,19 +2688,26 @@ fun main(): void {
       print_error(`filin: ${exn.getMessage()}\n`);
       skipExit(1)
     };
+    pendingHandle = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      pendingDirName,
+    );
     pendingError = SKStore.withContext(c ->
-      c.getGlobal("FILIN_PENDING_ERROR").map(f ->
-        SKStore.StringFile::type(f).value
-      )
+      c
+        .unsafeMaybeGetEagerDir(pendingDirName)
+        .flatMap(_ -> pendingHandle.unsafeMaybeGet(c, pendingKeyErr))
+        .map(f -> f.value)
     );
     pendingError.each(msg -> {
       print_error(`filin: ${msg}\n`);
       skipExit(1)
     });
     pendingFallback = SKStore.withContext(c ->
-      c.getGlobal("FILIN_PENDING_FALLBACK").map(f ->
-        SKStore.StringFile::type(f).value
-      )
+      c
+        .unsafeMaybeGetEagerDir(pendingDirName)
+        .flatMap(_ -> pendingHandle.unsafeMaybeGet(c, pendingKeyFallback))
+        .map(f -> f.value)
     );
     pendingFallback.each(reason ->
       execFallbackLinker(fmt, rawArgs, reason, opts.verbose, selfBin)

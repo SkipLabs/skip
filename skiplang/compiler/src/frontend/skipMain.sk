@@ -204,7 +204,9 @@ fun type_program(
   inhDir = SkipInherit.populateClassesDir(context);
   SkipNaming.populateClasses(context, defsDir, inhDir, childDir);
   SkipNaming.populateFuns(context, defsDir);
-  SkipTyping.program(context, defsDir)
+  (typingDir, typingErrorsDir) = SkipTyping.program(context, defsDir);
+  _ = SkipError.mergeErrorDirs(context, Array[typingErrorsDir]);
+  typingDir
 }
 
 module end;
