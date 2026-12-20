@@ -207,7 +207,7 @@ Add to `Skargo.toml` via `{ path = "../<pkg>" }`:
 | `skbigint` | `SKBigInt` | Pure-Skip arbitrary-precision `BigInt` / `UBigInt` (`fromInt`, `fromUInt64`, `fromString`, `fromStringRadix`, `toInt`, `toUInt64`, `add`, `sub`, `mul`, `div`, `mod`, `divMod`, `pow`, `gcd`). **Uses named methods (`add`/`sub`/…), not `+`/`-` operators.** |
 | `skdate` | `SKDate` | Calendar/date/time/timezone (`Date`, `Time`, `Calendar`, `TimeZone`, `SKDate.utc`, `format`, `parseFullDate`). |
 | `cli` | `Cli` | Builder CLI parser (`Cli.Command`, `Cli.Arg::string/int/bool`, `.help()`, `.runtimeArgs()`, `.parseArgs()`). |
-| `tui` | `Tui` | Full-screen terminal UI helpers (`Tui.Screen`/`withScreen`, `Tui.size`, `Tui.InputReader`/`pollEvent`/`Key`/`Event`, `Tui.Style`/`Color`, `Tui.stripAnsi`/`sanitizeLogLine`, `Tui.displayWidth`/`fit`/`hline`/`Frame`). |
+| `tui` | `Tui` | Full-screen terminal UI helpers (`Tui.Screen`/`withScreen`, `Tui.size`, `Tui.InputReader`/`pollEvent`/`Key`/`Event`, `Tui.Style`/`Color`, `Tui.stripAnsi`/`sanitizeLogLine`, `Tui.displayWidth`/`fit`/`hline`/`Frame`). Terminal-I/O functions and methods are `untracked`; Skip callers must also be `untracked` (layout/style helpers remain tracked). |
 | `toml` | `TOML` | TOML v1.0.0 decoder (`TOML.decode(s): TOML.Table`, `expect*`, `get*`/`maybeGet*`). Decoder-only. |
 | `semver` | `Semver` | SemVer 2.0 `Version` & `VersionReq` (`Version::fromString`, `VersionReq::fromString`, `matches`). Use `compare_precedence` (ignores build metadata) rather than `compare`. |
 | `cc` / `pkg-config` | `Cc` / `PkgConfig` | Build-script (`build.sk`) helpers for compiling C/C++ libraries and probing system packages. |
