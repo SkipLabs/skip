@@ -60,9 +60,8 @@ encourages batching unrelated changes.
 - Long Python test suites should report per-test durations (as
   `skiplang/compiler/tools/run_backend_tests.py` does) so regressions in a
   single test are visible in the CI log.
-- `backend-regressions` runs in a single `xlarge` container by default and
-  supports parallel sharding via its `shards` field in
-  `.buildkite/generate_pipeline.py`. See
+- `backend-regressions` runs across 2 `xlarge` shards by default, configured via
+  its `shards` field in `.buildkite/generate_pipeline.py`. See
   [`skiplang/compiler/tools/README.md`](skiplang/compiler/tools/README.md#sharding-in-ci)
   for how modules are balanced and how to refresh their expected durations.
 - The native-addon release rehearsal is its own `native-addon-unreleased` job,

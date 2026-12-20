@@ -32,7 +32,7 @@ Buildkite's `backend-regressions` job splits the test modules across
 `.buildkite/generate_pipeline.py` (`backend-regressions` `shards`) (default 2);
 change it only there. Each container runs
 `run_backend_tests.py --shard "$BUILDKITE_PARALLEL_JOB/$BUILDKITE_PARALLEL_JOB_COUNT"`
-with `--jobs 8` and a 14 GiB RSS guard, and stores its evidence under
+with `--jobs 16` and a 20 GiB RSS guard, and stores its evidence under
 `.buildkite-artifacts/backend-regressions/regressions-<index>/`.
 
 `--shard INDEX/TOTAL` assigns modules longest first to the least-loaded shard,
