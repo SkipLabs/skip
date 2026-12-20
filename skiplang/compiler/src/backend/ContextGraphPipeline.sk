@@ -2541,11 +2541,14 @@ private fun runWithDurability(
     out.toArray()
   };
 
-  renderAbi = () ->
-    config.emitAbiPath.map(_ -> {
-      planModules = declOpt
-        .map(dc -> AbiEmit.scopeModulesFromPlan(dc.plan))
-        .default(Array[]);
+  bindSteps = declOpt.map(dc -> dc.plan.bindSteps).default(Array[]);
+  needsAbi = config.emitAbiPath.isSome() || !bindSteps.isEmpty();
+
+  renderAbi = () -> {
+    planModules = declOpt
+      .map(dc -> AbiEmit.scopeModulesFromPlan(dc.plan))
+      .default(Array[]);
+    renderedOpt = config.emitAbiPath.map(_ ->
       graph.read(feId, feSnap -> {
         ctx = feSnap.mclone();
         ctx.!debugMode = debugStore;
@@ -2563,14 +2566,39 @@ private fun runWithDurability(
           )
         )
       })
-    });
+    );
+    bindDocOpt = if (bindSteps.isEmpty()) {
+      None()
+    } else {
+      Some(
+        graph.read(feId, feSnap -> {
+          ctx = feSnap.mclone();
+          ctx.!debugMode = debugStore;
+          ReactivePipeline.rendering(ctx, () ->
+            runCompilerPhase("next/extract_abi_bind", () ->
+              AbiEmit.extract(
+                ctx,
+                ReactivePipeline.ensureFrontend(
+                  ctx,
+                  config.allowModulePrivateAccess,
+                ),
+                config,
+                planModules,
+              )
+            )
+          )
+        }),
+      )
+    };
+    (renderedOpt, bindDocOpt)
+  };
 
-  // When `--emit-abi` is requested alongside backend/link or C/resource
-  // stages, drain and validate the frontend + ABI BEFORE running downstream
-  // stages so ABI errors never leave newly compiled C/resource objects,
-  // binaries, or manifests behind (matching Pipeline.sk).
-  (renderedAbiOpt, runResult) = if (
-    config.emitAbiPath.isSome() &&
+  // When `--emit-abi` or `[[bind]]` is requested alongside backend/link or
+  // C/resource stages, drain and validate the frontend + ABI BEFORE running
+  // downstream stages so ABI errors never leave newly compiled C/resource
+  // objects, binaries, or manifests behind (matching Pipeline.sk).
+  ((renderedAbiOpt, bindDocOpt), runResult) = if (
+    needsAbi &&
     (needBackend || targets.size() > 1)
   ) {
     feOnlyInputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
@@ -2689,14 +2717,26 @@ private fun runWithDurability(
     })
   };
 
-  // Write `--emit-abi` metadata after full build success and BEFORE atomic
-  // declarative build manifests (matching Pipeline.sk).
+  // Write `--emit-abi` metadata and run in-process `[[bind]]` reactive stages
+  // after full build success and BEFORE atomic declarative build manifests.
   config.emitAbiPath.each(abiPath -> {
     invariant(
       renderedAbiOpt.isSome(),
       `Expected rendered ABI metadata before writing '${abiPath}'`,
     );
     AbiEmit.writeIfChanged(abiPath, renderedAbiOpt.fromSome())
+  });
+  bindDocOpt.each(doc -> {
+    bindId = `declbuild/bind/${tgt}/${prof}/${bin}`;
+    graph.addStageFun{id => bindId, build => (_, _) ~> void, profile};
+    bindInputs = Map[
+      bindId => (tx: mutable SKStore.TxContext) ~> {
+        ctx = tx.unsafeContext();
+        ctx.!debugMode = debugStore;
+        BuildBind.run(ctx, bindSteps, doc)
+      },
+    ];
+    _ = graph.run{targets => Some(Array[bindId]), inputs => bindInputs}
   });
 
   // Emit C compiler/header-scan warnings once and write atomic declarative

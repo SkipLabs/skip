@@ -1225,4 +1225,73 @@ PY
 test ! -f "$TMP/abi_check_failfast/abi.json"
 test -z "$(find "$TMP/abi_check_failfast" -name '*.o')"
 
+# 10q. In-process declarative `[[bind]]` (`--module build.toml` and
+#      `--plan plan.toml --state-db`): zero intermediate `abi.json`, zero
+#      subprocess, byte-identical output across both pipelines, and incremental
+#      cutoff on no-op rebuilds.
+mkdir -p "$TMP/inproc_bind"
+cat > "$TMP/inproc_bind/demo.sk" << 'EOF'
+class BindPoint(x: Int, y: Int)
+
+@export("inproc_add")
+fun inprocAdd(a: Int, b: Int): Int {
+  a + b
+}
+
+@export("inproc_make_point")
+fun inprocMakePoint(x: Int, y: Int): BindPoint {
+  BindPoint(x, y)
+}
+
+fun main(): void {
+  void
+}
+EOF
+cat > "$TMP/inproc_bind/build.toml" << 'EOF'
+[module]
+name = "inproc_demo"
+sources = ["demo.sk"]
+
+[[bind]]
+name = "js"
+lang = "js"
+out = "dist/bindings"
+
+[[bind]]
+name = "c"
+lang = "c"
+out = "dist/include"
+EOF
+"$SKC" --sysroot "$SYSROOT" --one-shot --check --module "$TMP/inproc_bind/build.toml" -o "$TMP/inproc_bind/out_mod"
+test -f "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+test -f "$TMP/inproc_bind/dist/bindings/wasm.generated.ts"
+test -f "$TMP/inproc_bind/dist/bindings/tojs.generated.cc"
+test -f "$TMP/inproc_bind/dist/bindings/fromjs.generated.cc"
+test -f "$TMP/inproc_bind/dist/include/bindings.generated.h"
+grep -q "inproc_add" "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+grep -q "inproc_make_point" "$TMP/inproc_bind/dist/bindings/binding.generated.ts"
+grep -q "int64_t inproc_add(int64_t a, int64_t b);" "$TMP/inproc_bind/dist/include/bindings.generated.h"
+grep -q "typedef struct sk_BindPoint_t_s\* sk_BindPoint_t;" "$TMP/inproc_bind/dist/include/bindings.generated.h"
+test -z "$(find "$TMP/inproc_bind" -name '*abi*.json')"
+
+cat > "$TMP/inproc_bind/plan.toml" << EOF
+[[module]]
+name = "inproc_demo"
+base-dir = "$TMP/inproc_bind"
+skip-sources = ["$TMP/inproc_bind/demo.sk"]
+
+[[bind]]
+name = "js"
+module = "inproc_demo"
+lang = "js"
+out = "$TMP/inproc_bind/dist/bindings-cg"
+EOF
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/inproc_bind/plan.toml" --state-db "$TMP/inproc_bind/state.db" -o "$TMP/inproc_bind/out_cg"
+diff -ru "$TMP/inproc_bind/dist/bindings" "$TMP/inproc_bind/dist/bindings-cg"
+BIND_BEFORE=$(stat -c %Y "$TMP/inproc_bind/dist/bindings-cg/binding.generated.ts")
+sleep 1
+"$SKC" --sysroot "$SYSROOT" --check --plan "$TMP/inproc_bind/plan.toml" --state-db "$TMP/inproc_bind/state.db" -o "$TMP/inproc_bind/out_cg"
+BIND_AFTER=$(stat -c %Y "$TMP/inproc_bind/dist/bindings-cg/binding.generated.ts")
+test "$BIND_BEFORE" = "$BIND_AFTER"
+
 echo "ALL 10 DECLBUILD E2E CHECKS PASSED"

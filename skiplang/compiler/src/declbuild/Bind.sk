@@ -1,0 +1,76 @@
+// In-process reactive FFI binding generation (`[[bind]]`) for `skc`.
+//
+// Consumes a typed `Skbind.AbiDocument` extracted directly from `OuterIst`
+// (`AbiEmit.extract`) with zero JSON serialization/parsing and zero subprocess
+// spawning, feeding `Skbind.AbiDirs` -> `SkbindJs.graph` inside an `SKStore`
+// context so incremental rebuilds recompute only changed symbols.
+
+module BuildBind;
+
+class AbiDocFile(doc: Skbind.AbiDocument) extends SKStore.File
+
+private class BindGraphFile(
+  abiDirs: Skbind.AbiDirs,
+  outDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+) extends SKStore.File
+
+private fun graphGlobalKey(lang: String, stepName: String): String {
+  `DECLBUILD_BIND_GRAPH_V1:${lang}:${stepName}`
+}
+
+private fun ensureGraph(
+  ctx: mutable SKStore.Context,
+  step: BuildPlan.BindStep,
+): BindGraphFile {
+  key = graphGlobalKey(step.lang, step.name);
+  ctx.getGlobal(key) match {
+  | Some(bg @ BindGraphFile _) -> bg
+  | _ ->
+    prefix = `/declbuild/bind/${step.lang}/${step.name}`;
+    abiDirs = Skbind.AbiDirs::create(ctx, prefix);
+    outDir = step.lang match {
+    | "js" -> SkbindJs.graph(ctx, abiDirs, prefix)
+    | "c" -> SkbindC.graph(ctx, abiDirs, prefix)
+    | other ->
+      throw SkipError.CompileFailureException{
+        message => `Unsupported [[bind]] language '${other}' for step '${
+          step.name
+        }'\n`,
+      }
+    };
+    bg = BindGraphFile(abiDirs, outDir);
+    ctx.setGlobal(key, bg);
+    bg
+  }
+}
+
+// Run all declarative `[[bind]]` steps in-process on `ctx` (or an ephemeral
+// incremental context when `ctx.isOneShot()`). Each step binds the linked
+// artifact's `AbiDocument` (`step.moduleName` records the owning `build.toml`
+// package and is validated by `BuildPlan`).
+fun run(
+  ctx: mutable SKStore.Context,
+  bindSteps: Array<BuildPlan.BindStep>,
+  doc: Skbind.AbiDocument,
+): void {
+  if (bindSteps.isEmpty()) return void;
+  targetCtx = if (ctx.isOneShot()) SKStore.Context::mcreate{} else ctx;
+  for (step in bindSteps) {
+    try {
+      bg = ensureGraph(targetCtx, step);
+      bg.abiDirs.writeDocument(targetCtx, doc);
+      targetCtx.update();
+      _ = Skbind.writeGeneratedFiles(targetCtx, step.outDir, bg.outDir)
+    } catch {
+    | exn @ Skbind.AbiParseError _ ->
+      throw SkipError.CompileFailureException{
+        message => `[[bind]] step '${step.name}' (${
+          step.lang
+        }) failed: ${exn.getMessage()}\n`,
+      }
+    | other -> throw other
+    }
+  }
+}
+
+module end;

@@ -761,12 +761,172 @@ private fun outOfScopeValueClassToJson(cls: I.ClassDef): JSON.Object {
   ]
 }
 
-fun render(
+private fun typeToAbiType(
+  ty: I.Type,
+  refs: mutable UnorderedSet<String>,
+): Skbind.AbiType {
+  ty.ty match {
+  | I.Tany() -> Skbind.AbiNever()
+  | I.Tfrozen() -> Skbind.AbiPrim("frozen")
+  | I.TnonNullable() -> Skbind.AbiPrim("nonNullable")
+  | I.Tapply(name, args)
+  | I.TsetElt(_, name, args) ->
+    if (kPrimitives.contains(name.id) && args.isEmpty()) {
+      Skbind.AbiPrim(name.id)
+    } else {
+      refs.insert(name.id);
+      Skbind.AbiApply(name.id, args.map(a -> typeToAbiType(a, refs)))
+    }
+  | I.Tmutable(inner) -> Skbind.AbiMutable(typeToAbiType(inner, refs))
+  | I.Treadonly(inner) -> Skbind.AbiReadonly(typeToAbiType(inner, refs))
+  | I.Tparam(_, _, name, _) -> Skbind.AbiTparam(name.id)
+  | I.Tfun(_, params, ret) ->
+    pTypes = mutable Vector<Skbind.AbiType>[];
+    pushSortedNamed = (pm: UMap<I.Type>) -> {
+      namedEntries = mutable Vector<(String, I.Type)>[];
+      for (k => p in pm) namedEntries.push((k.i1, p));
+      namedEntries.sortBy(x ~> x.i0);
+      for ((_, p) in namedEntries) pTypes.push(typeToAbiType(p, refs))
+    };
+    params match {
+    | Positional(ps) -> for (p in ps) pTypes.push(typeToAbiType(p, refs))
+    | Named(pm) -> pushSortedNamed(pm)
+    | Mixed(ps, pm, _) ->
+      for (p in ps) pTypes.push(typeToAbiType(p, refs));
+      pushSortedNamed(pm)
+    };
+    Skbind.AbiFun(pTypes.toArray(), typeToAbiType(ret, refs))
+  | I.Tnamed(_, inner)
+  | I.Tdefault(inner) ->
+    typeToAbiType(inner, refs)
+  }
+}
+
+private fun paramsToAbiParams(
+  params: Parameters<I.Parameter>,
+  refs: mutable UnorderedSet<String>,
+  receiverParam: ?I.Parameter = None(),
+  sortNamedAlphabetically: Bool = false,
+): Array<Skbind.AbiParam> {
+  arr = mutable Vector<Skbind.AbiParam>[];
+  pushParam = (p: I.Parameter) -> {
+    arr.push(
+      Skbind.AbiParam(
+        p.name.id,
+        typeToAbiType(p.type, refs),
+        p.mutable_.isSome(),
+      ),
+    )
+  };
+  receiverParam.each(pushParam);
+  pushNamed = (pm: UMap<I.Parameter>) -> {
+    if (sortNamedAlphabetically) {
+      sorted = mutable Vector<(String, I.Parameter)>[];
+      for (_ => p in pm) sorted.push((p.name.id, p));
+      sorted.sortBy(x ~> x.i0);
+      for ((_, p) in sorted) pushParam(p)
+    } else {
+      sorted = mutable Vector<(Int, I.Parameter)>[];
+      for (_ => p in pm) sorted.push((p.index, p));
+      sorted.sortBy(x ~> x.i0);
+      for ((_, p) in sorted) pushParam(p)
+    }
+  };
+  params match {
+  | Positional(ps) -> for (p in ps) pushParam(p)
+  | Named(pm) -> pushNamed(pm)
+  | Mixed(ps, pm, _) ->
+    for (p in ps) pushParam(p);
+    pushNamed(pm)
+  };
+  arr.toArray()
+}
+
+private fun funEntryToAbiFunction(
+  entry: AbiFunEntry,
+  refs: mutable UnorderedSet<String>,
+): Skbind.AbiFunction {
+  f = entry.callable;
+  Skbind.AbiFunction(
+    entry.symbol,
+    entry.skipName,
+    entry.direction,
+    entry.annotations,
+    entry.executionMode,
+    entry.tparams.map(tp -> tp.name.id),
+    paramsToAbiParams(f.params, refs, entry.receiverParam, true),
+    typeToAbiType(f.return_, refs),
+  )
+}
+
+private fun classDefToAbiTypeDef(
+  context: mutable SKStore.Context,
+  frontend: ReactiveFrontend.Outputs,
+  scopePkgs: readonly UnorderedSet<String>,
+  cls: I.ClassDef,
+  refs: mutable UnorderedSet<String>,
+): Skbind.AbiTypeDef {
+  kindStr = cls.kind match {
+  | I.KClass() -> "class"
+  | I.KBase() -> "base"
+  | I.KTrait() -> "trait"
+  };
+  fields = cls.params match {
+  | None() -> Array[]
+  | Some(cp) -> paramsToAbiParams(cp.params, refs)
+  };
+  variants = mutable Vector<String>[];
+  for (childName in cls.concrete_children) {
+    frontend.outerIst.maybeGetClass(context, childName) match {
+    | Some(childCls) if (inAbiTypeScope(childCls.name.pos.file, scopePkgs)) ->
+      refs.insert(childName);
+      variants.push(childName)
+    | _ -> void
+    }
+  };
+  Skbind.AbiTypeDef(
+    cls.name.id,
+    kindStr,
+    cls.value.isSome(),
+    cls.mutable_.isSome(),
+    cls.native_.isSome(),
+    cls.tparams.map(tp -> tp.name.id),
+    fields,
+    variants.toArray(),
+  )
+}
+
+private fun outOfScopeValueClassToAbiTypeDef(
+  cls: I.ClassDef,
+): Skbind.AbiTypeDef {
+  kindStr = cls.kind match {
+  | I.KClass() -> "class"
+  | I.KBase() -> "base"
+  | I.KTrait() -> "trait"
+  };
+  ignoredRefs = mutable UnorderedSet<String>[];
+  fields = cls.params match {
+  | None() -> Array[]
+  | Some(cp) -> paramsToAbiParams(cp.params, ignoredRefs)
+  };
+  Skbind.AbiTypeDef(
+    cls.name.id,
+    kindStr,
+    true,
+    cls.mutable_.isSome(),
+    cls.native_.isSome(),
+    cls.tparams.map(tp -> tp.name.id),
+    fields,
+    Array[],
+  )
+}
+
+private fun collectAbiEntries(
   context: mutable SKStore.Context,
   frontend: ReactiveFrontend.Outputs,
   config: Config.Config,
-  planModules: Array<(String, Array<String>)> = Array[],
-): String {
+  planModules: Array<(String, Array<String>)>,
+): (UnorderedSet<String>, Array<AbiFunEntry>, Array<AbiFunEntry>) {
   scopePkgs = buildScopePackages(config, planModules);
   exportsVec = mutable Vector<AbiFunEntry>[];
   importsVec = mutable Vector<AbiFunEntry>[];
@@ -834,13 +994,80 @@ fun render(
   importsVec.sort();
   dedupedImports = deduplicateImports(importsVec);
   checkDuplicateSymbols(exportsVec, dedupedImports);
+  (scopePkgs, exportsVec.toArray(), dedupedImports.toArray())
+}
+
+// Direct in-memory ABI extraction into `Skbind.AbiDocument` (zero JSON).
+fun extract(
+  context: mutable SKStore.Context,
+  frontend: ReactiveFrontend.Outputs,
+  config: Config.Config,
+  planModules: Array<(String, Array<String>)> = Array[],
+): Skbind.AbiDocument {
+  (scopePkgs, exports, imports) = collectAbiEntries(
+    context,
+    frontend,
+    config,
+    planModules,
+  );
+  refs = mutable UnorderedSet<String>[];
+  abiExports = exports.map(e -> funEntryToAbiFunction(e, refs));
+  abiImports = imports.map(e -> funEntryToAbiFunction(e, refs));
+
+  visited = mutable UnorderedSet<String>[];
+  typesMap = SortedMap<String, Skbind.AbiTypeDef>[];
+  loop {
+    batch = mutable Vector<String>[];
+    for (name in refs) {
+      if (!visited.contains(name)) {
+        visited.insert(name);
+        batch.push(name)
+      }
+    };
+    if (batch.isEmpty()) break void;
+    for (name in batch) {
+      frontend.outerIst.maybeGetClass(context, name) match {
+      | Some(cls) if (inAbiTypeScope(cls.name.pos.file, scopePkgs)) ->
+        !typesMap = typesMap.set(
+          name,
+          classDefToAbiTypeDef(context, frontend, scopePkgs, cls, refs),
+        )
+      | Some(cls) if (cls.value.isSome()) ->
+        !typesMap = typesMap.set(name, outOfScopeValueClassToAbiTypeDef(cls))
+      | _ -> void
+      }
+    }
+  };
+
+  typesArr = mutable Vector<Skbind.AbiTypeDef>[];
+  for (_ => td in typesMap) typesArr.push(td);
+  Skbind.AbiDocument(
+    Skbind.AbiMeta(kAbiSchemaVersion, config.target),
+    abiExports,
+    abiImports,
+    typesArr.toArray(),
+  )
+}
+
+fun render(
+  context: mutable SKStore.Context,
+  frontend: ReactiveFrontend.Outputs,
+  config: Config.Config,
+  planModules: Array<(String, Array<String>)> = Array[],
+): String {
+  (scopePkgs, exportsArr, importsArr) = collectAbiEntries(
+    context,
+    frontend,
+    config,
+    planModules,
+  );
 
   refs = mutable UnorderedSet<String>[];
   exportsJson = Vector::createFromItems(
-    exportsVec.toArray().map(e -> funEntryToJson(e, refs)),
+    exportsArr.map(e -> funEntryToJson(e, refs)),
   );
   importsJson = Vector::createFromItems(
-    dedupedImports.toArray().map(e -> funEntryToJson(e, refs)),
+    importsArr.map(e -> funEntryToJson(e, refs)),
   );
 
   // Transitive closure of referenced user-defined types within ABI scope.

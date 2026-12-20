@@ -268,6 +268,7 @@ class BuildResult(
   deferredLlvmUnits: Array<BuildPlan.LlvmTranslationUnit> = Array[],
   options: ?BuildOptions = None(),
   moduleOutputs: Map<String, ModuleBuildOutputs> = Map[],
+  bindSteps: Array<BuildPlan.BindStep> = Array[],
 )
 
 private class ExternWaveHandles(
@@ -5215,6 +5216,7 @@ fun runPlan(
     deferredLlvmUnits.toArray(),
     Some(options),
     moduleOutputsMap.chill(),
+    plan.bindSteps,
   )
 }
 
@@ -6433,6 +6435,7 @@ fun assembleFromStages(
     deferredLlvmUnits,
     Some(prepared.options),
     moduleOutputsMap.chill(),
+    plan.bindSteps,
   )
 }
 
