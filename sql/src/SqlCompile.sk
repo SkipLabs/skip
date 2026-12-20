@@ -169,6 +169,24 @@ fun genSelectId(select: P.Select): P.Name {
   P.Name::create("SELECT_" + hash(select with {pos => 0}))
 }
 
+private fun cexprUpDepth<T: frozen>(e: CExpr<T>): Int {
+  e match {
+  | CUp(inner) -> 1 + cexprUpDepth(inner)
+  | _ -> 0
+  }
+}
+
+private fun cgexprUpDepth(e: CGExpr): Int {
+  e match {
+  | CIExpr(ce) -> cexprUpDepth(ce)
+  | CFExpr(ce) -> cexprUpDepth(ce)
+  | CSExpr(ce) -> cexprUpDepth(ce)
+  | CJExpr(ce) -> cexprUpDepth(ce)
+  | CTExpr(ce) -> cexprUpDepth(ce)
+  | CGNull() -> 0
+  }
+}
+
 mutable class Compiler{
   directMode: Bool,
   options: Options,
@@ -178,7 +196,7 @@ mutable class Compiler{
   mutable ambiguous: mutable Set<P.Identifier> = mutable Set[],
   mutable isAggr: Bool = false,
   mutable aggrVars: mutable Vector<(AggrKind, CGExpr)> = mutable Vector[],
-  mutable needUp: Bool = false,
+  mutable upDepth: Int = 0,
   mutable other: mutable Vector<SubSelectTask> = mutable Vector[],
 } {
   static fun create(
@@ -228,7 +246,7 @@ mutable class Compiler{
     substCopy = this.subst;
     ambiguousCopy = this.ambiguous;
     aggrVarsCopy = this.aggrVars;
-    needUpCopy = this.needUp;
+    upDepthCopy = this.upDepth;
     isAggrCopy = this.isAggr;
     otherCopy = this.other;
 
@@ -249,7 +267,7 @@ mutable class Compiler{
     this.!subst = newSubst;
     this.!ambiguous = newAmbiguous;
     this.!aggrVars = mutable Vector[];
-    this.!needUp = false;
+    this.!upDepth = 0;
     this.!other = mutable Vector[];
 
     isAggr = selectIsAggr(select);
@@ -293,7 +311,7 @@ mutable class Compiler{
       where => if (where is Some(CILiteral(1))) None() else where,
       groupBy,
       having,
-      needUp => this.needUp,
+      needUp => this.upDepth > 0,
       other => this.other.toArray(),
       format => SKStore.OSQL(),
       directMode => false,
@@ -303,10 +321,15 @@ mutable class Compiler{
       limit => None(),
     };
 
+    childUpDepth = this.upDepth;
     this.!subst = substCopy;
     this.!ambiguous = ambiguousCopy;
     this.!aggrVars = aggrVarsCopy;
-    this.!needUp = needUpCopy;
+    this.!upDepth = if (childUpDepth > 1) {
+      max(upDepthCopy, childUpDepth - 1)
+    } else {
+      upDepthCopy
+    };
     this.!isAggr = isAggrCopy;
     this.!other = otherCopy;
 
@@ -1016,6 +1039,24 @@ mutable class Compiler{
     }
   }
 
+  private mutable fun hoistSubquery(cselect: CSelect): CSelect {
+    if (!cselect.needUp) {
+      this.other.push(SubSelect(cselect));
+      cselect
+    } else if (!cselect.other.isEmpty()) {
+      remaining = mutable Vector[];
+      for (task in cselect.other) {
+        task match {
+        | SubSelect(c) if (!c.needUp) -> this.other.push(task)
+        | _ -> remaining.push(task)
+        }
+      };
+      cselect with {other => remaining.toArray()}
+    } else {
+      cselect
+    }
+  }
+
   mutable fun compileExpr(
     context: mutable SKStore.Context,
     expr: P.Expr,
@@ -1073,12 +1114,9 @@ mutable class Compiler{
       this.subst.maybeGet(id) match {
       | None() -> error(this.pos, `Unbound name: ${id}`)
       | Some(e) ->
-        e match {
-        | CIExpr(CUp _)
-        | CFExpr(CUp _)
-        | CSExpr(CUp _) ->
-          this.!needUp = true
-        | _ -> void
+        d = cgexprUpDepth(e);
+        if (d > this.upDepth) {
+          this.!upDepth = d
         };
         if (this.isAggr) {
           slot = this.aggrVars.size();
@@ -1242,6 +1280,7 @@ mutable class Compiler{
       if (cselect.params.size() != 1) {
         error(this.pos, "Invalid type for inner SELECT");
       };
+      !cselect = this.hoistSubquery(cselect);
       cselect.params[0].getType() match {
       | P.INTEGER() -> CIExpr(CIQuery(cselect))
       | P.FLOAT() -> CFExpr(CFQuery(cselect))
@@ -1252,11 +1291,9 @@ mutable class Compiler{
     | P.Exists(select, true) ->
       this.compileExpr(context, P.UnOp(P.UnaryNot(), P.Exists(select, false)))
     | P.Exists(select @ P.Select _, false) ->
-      CIExpr(
-        CExists(
-          this.compileSelect(context, select, genSelectId(select), false),
-        ),
-      )
+      cselect = this.compileSelect(context, select, genSelectId(select), false);
+      !cselect = this.hoistSubquery(cselect);
+      CIExpr(CExists(cselect))
 
     | e @ P.In(_, _, true) ->
       this.compileExpr(context, P.UnOp(P.UnaryNot(), e with {negated => false}))
