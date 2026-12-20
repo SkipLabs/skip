@@ -148,7 +148,7 @@ if [ "$want_ci_tools" = true ]; then
     # setup_remote_docker, so dockerd/containerd/runc are never used.
     # python3-yaml is used by Buildkite pipeline tests in mistralai/skip and
     # downstream mistralai/skjs (previously pulled in accidentally via llvm-dev).
-    apt_pkgs+=("clang-format-$LLVM_VERSION" curl docker-ce-cli docker-buildx-plugin docker-compose-plugin parallel pip python3-yaml shellcheck)
+    apt_pkgs+=(ccache "clang-format-$LLVM_VERSION" curl docker-ce-cli docker-buildx-plugin docker-compose-plugin parallel pigz pip python3-yaml shellcheck zstd)
 fi
 if [ "$want_dev_tools" = true ]; then
     apt_pkgs+=(rsync)
