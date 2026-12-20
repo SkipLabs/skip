@@ -692,14 +692,14 @@ def kubernetes_plugins(
     """Build the kubernetes plugin list for a Buildkite step.
 
     `ci-swedencentral-canary` configures `default-image-pull-policy:
-    IfNotPresent` cluster-wide, so a mutable `:latest` CI image tag otherwise
-    stays pinned to whatever older digest a runner node happened to pull first.
-    Force `imagePullPolicy: Always` on `container-0` for `:latest` images so
-    every job picks up freshly published toolchains (a fast manifest HEAD when
-    the node already caches the current layers).
+    IfNotPresent` cluster-wide, so mutable `:latest` / `:core` CI image tags
+    otherwise stay pinned to whatever older digest a runner node happened to
+    pull first. Force `imagePullPolicy: Always` on `container-0` for mutable
+    tags so every job picks up freshly published toolchains (a fast manifest
+    HEAD when the node already caches the current layers).
     """
     k8s: dict[str, Any] = {}
-    if image.endswith(":latest"):
+    if image.endswith((":latest", ":core")):
         k8s["podSpecPatch"] = {
             "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
         }

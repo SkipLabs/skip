@@ -22,6 +22,7 @@ def test_load_ci_image_and_list_images() -> None:
         (root / ".buildkite/pipeline.yml").write_text(
             "steps:\n"
             "  - image: mistralaishared.azurecr.io/skip/ci:latest\n"
+            "  - image: mistralaishared.azurecr.io/skip/ci:core\n"
             "  # mistralaishared.azurecr.io/skip/comment-ignored:latest\n"
             "  # skiplabs/comment-ignored:latest\n"
             "  - image: skiplabs/skip:latest\n",
@@ -101,19 +102,28 @@ def test_sidecars_and_env_forwarding() -> None:
     )
     assert "plugins" not in ts_rust
 
-    # Plain :latest job without sidecars still sets imagePullPolicy: Always.
-    fc = gp.build_job_step("fast-checks", candidate=False, image=img)
-    assert fc["plugins"] == [
-        {
-            "kubernetes": {
-                "podSpecPatch": {
-                    "containers": [
-                        {"name": "container-0", "imagePullPolicy": "Always"}
-                    ]
+    # Plain :latest and :core jobs without sidecars still set imagePullPolicy: Always.
+    for mutable_img in (img, "mistralaishared.azurecr.io/skip/ci:core"):
+        fc = gp.build_job_step(
+            "fast-checks", candidate=False, image=mutable_img
+        )
+        assert fc["plugins"] == [
+            {
+                "kubernetes": {
+                    "podSpecPatch": {
+                        "containers": [
+                            {"name": "container-0", "imagePullPolicy": "Always"}
+                        ]
+                    }
                 }
             }
-        }
-    ]
+        ], mutable_img
+    assert (
+        gp.kubernetes_plugins(
+            "mistralaishared.azurecr.io/skip/ci:20261220-abcdef012345"
+        )
+        == []
+    )
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
     assert ex["parallelism"] == 2
