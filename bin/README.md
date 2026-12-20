@@ -142,3 +142,53 @@ The release procedure for the runtime library binary is:
 8. Click "Publish release"
 
 9. Test the new release by running `cd skipruntime-ts/tests/native_addon/ ; ./run.sh`
+
+## Safe Vibe sessions and command timeouts
+
+Start a resumable Vibe session from a dedicated Skip worktree (never the main
+checkout):
+
+```bash
+bin/skip-session.sh
+# Later, using the ID printed at startup:
+bin/skip-session.sh --resume SESSION_ID
+```
+
+The launcher requires a linked worktree on a dedicated branch, uses Vibe's
+`--worktree` integration, and seeds the session with
+`bin/skip-session-prompt.md`. It defaults to a 1800-second total timeout, a
+300-second no-output timeout, and one wrapped command per worktree. Override
+those with `SKIP_SAFE_TIMEOUT`, `SKIP_SAFE_IDLE_TIMEOUT`, and
+`SKIP_SAFE_LOCK=0`; set `SKIP_SESSION_BRANCH` to select another dedicated
+branch. The launcher exports `SKIP_SAFE_LOCK_ROOT` automatically.
+
+Use the wrapper directly for long builds and tests:
+
+```bash
+python3 bin/safe-run.py --timeout 1800 --idle-timeout 300 -- skargo test
+python3 bin/safe-run.py -- docker run --rm IMAGE [COMMAND...]
+```
+
+Run long wrapped commands as background processes and poll their output, but
+do not intentionally background children inside the wrapped command. On every
+exit, the wrapper terminates any remaining members of that command's process
+group. Direct `docker run` and `docker container run` commands get a unique
+label and their containers are removed on every exit, including exception
+paths. Detached mode, restart policies, user-supplied safe-run labels, global
+options before `run`, `create`, `start`, `container update`, and `compose up`
+are rejected. Cleanup retries the labeled-container lookup to close creation
+races. Shell-wrapped Docker is undetectable and policy-forbidden. The
+per-worktree lock prevents concurrent
+wrapped builds unless `--no-lock` is explicitly supplied; when invoking from
+outside the checkout, select the target with `--lock-root /path/to/worktree`.
+
+Exit status is the command's status, `1` for output/cleanup failure, `2` for an
+unsafe command, `75` for a busy lock, `124` for the total deadline, `125` for
+the no-output deadline, `126`/`127` for start failures, or `128 + signal`.
+The wrapper prints its run ID at startup. After an uncatchable `SIGKILL`, find
+containers from that session with
+`docker ps -aq --filter label=ai.mistral.vibe.skip-session=SESSION_ID`, inspect
+them, and remove only the intended IDs with `docker rm -f CONTAINER_ID`.
+
+Run the focused tests with `PYTHONDONTWRITEBYTECODE=1 python3 bin/test_safe_run.py`
+and `PYTHONDONTWRITEBYTECODE=1 python3 bin/test_skip_session.py`.

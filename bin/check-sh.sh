@@ -39,6 +39,13 @@ run_shellcheck() {
     -name "*.sh" -print0 | xargs -0 shellcheck --exclude SC2181 --exclude SC2002
 }
 
+run_safe_session_tests() {
+  PYTHONDONTWRITEBYTECODE=1 python3 bin/safe-run.py --no-lock --timeout 120 --idle-timeout 0 \
+    -- python3 bin/test_safe_run.py
+  PYTHONDONTWRITEBYTECODE=1 python3 bin/safe-run.py --no-lock --timeout 120 --idle-timeout 0 \
+    -- python3 bin/test_skip_session.py
+}
+
 run_merge_bot_selftest() {
   bin/merge-bot.sh --selftest
 }
@@ -80,6 +87,7 @@ CHECK_NAMES=(
   ".buildkite/test_generate_pipeline.sh"
   ".circleci/test_generate_config.sh"
   "shellcheck"
+  "safe-session tests"
   "ci/test_render.py"
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
@@ -91,6 +99,7 @@ CHECK_FUNCS=(
   run_buildkite_test_generate
   run_circleci_test_generate
   run_shellcheck
+  run_safe_session_tests
   run_ci_test_render
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
