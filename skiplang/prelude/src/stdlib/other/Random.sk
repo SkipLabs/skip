@@ -15,7 +15,10 @@ private native fun init(): void;
 const _unit: void = init();
 
 @cpp_extern("SKIP_random_next")
-@allow_tracked_call
+// Issue #242 Track 2: deliberately no `@allow_tracked_call` bridge — tracked
+// callers cross the untracked boundary explicitly via
+// `Unsafe.unsafe_untracked_call(untracked () -> Random.next())` so every
+// global-RNG draw is an auditable boundary crossing.
 @no_alloc
 untracked native fun next(): Int;
 

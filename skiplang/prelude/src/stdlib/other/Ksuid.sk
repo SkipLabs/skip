@@ -39,8 +39,8 @@ value class Ksuid(bytes: Array<UInt8>) uses Hashable, Orderable, Show {
   static fun create(): this {
     static::create_raw(
       static::time_sec_since_ksuid_epoch(),
-      Random.next(),
-      Random.next(),
+      Unsafe.unsafe_untracked_call(untracked () -> Random.next()),
+      Unsafe.unsafe_untracked_call(untracked () -> Random.next()),
     );
   }
 
