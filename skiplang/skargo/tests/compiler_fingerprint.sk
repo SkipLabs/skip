@@ -4,7 +4,6 @@ module SkargoCompilerFingerprintTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-@allow_tracked_call
 untracked fun write_file(path: String, contents: String): void {
   T.expectTrue(
     System.subprocess(Array["mkdir", "-p", Path.dirname(path)])
@@ -14,7 +13,6 @@ untracked fun write_file(path: String, contents: String): void {
   FileSystem.writeTextFile(path, contents)
 }
 
-@allow_tracked_call
 untracked fun write_wrapper(
   path: String,
   real_skc: String,
@@ -34,7 +32,6 @@ untracked fun write_wrapper(
   )
 }
 
-@allow_tracked_call
 untracked fun build_with_skc(
   skargo: String,
   app_dir: String,
@@ -52,7 +49,6 @@ untracked fun build_with_skc(
   }.fromSuccess()
 }
 
-@allow_tracked_call
 untracked fun resolve_skc(): String {
   cmd = Environ.varOpt("SKC").default("skc");
   p = System.subprocess(
@@ -66,7 +62,7 @@ untracked fun resolve_skc(): String {
 // to the real executable (so two symlinks to the same binary share identity),
 // and change when the executable's version, path, mtime, or size changes.
 @test
-fun test_compute_skc_identity_tracks_compiler_changes(): void {
+untracked fun test_compute_skc_identity_tracks_compiler_changes(): void {
   real_skc = resolve_skc();
   root = Path.join(kManifestDir, "target", "it-compiler-identity");
   T.expectTrue(
@@ -125,7 +121,7 @@ fun test_compute_skc_identity_tracks_compiler_changes(): void {
 // reporting `Fresh`, and a foreign `state.db` left behind by the previous
 // compiler must be discarded and reinitialized cleanly instead of aborting.
 @test
-fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
+untracked fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
