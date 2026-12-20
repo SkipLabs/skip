@@ -162,7 +162,7 @@ def _step(
         "resource_class": resource_class,
     }
     step["image"] = image
-    if image.endswith(":latest"):
+    if image.endswith((":latest", ":core")):
         step["plugins"] = [
             {
                 "kubernetes": {

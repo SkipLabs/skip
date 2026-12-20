@@ -5,8 +5,10 @@
 # non-shallow submodule clones), checks out via /opt/ci-tools/bin/warden-cli,
 # and uploads the dynamically generated pipeline.
 #
-# All jobs inherit the `image:` configured on `setup` below —
-# `.buildkite/generate_pipeline.py` reads it directly from this file.
+# Jobs inherit the slim `:core` `image:` configured on `setup` below —
+# `.buildkite/generate_pipeline.py` reads it directly from this file and maps
+# only jobs requiring Java/Gradle, Playwright, Bun, or sqlite3 (`skdb`,
+# `skdb-wasm`, `skipruntime-bun`, and `benchmarks`) onto `:latest`.
 
 agents:
   queue: ci-swedencentral-canary
@@ -18,7 +20,7 @@ steps:
     agents:
       queue: ci-swedencentral-canary
       resource_class: x86-1x2gi
-    image: mistralaishared.azurecr.io/skip/ci:latest
+    image: mistralaishared.azurecr.io/skip/ci:core
     plugins:
       - kubernetes:
           podSpecPatch:
