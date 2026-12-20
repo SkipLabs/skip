@@ -7289,7 +7289,6 @@ untracked fun registerNamedContext(
 // contexts iff every slot in `checkedSlots` (named) and `checkedSystemSlots`
 // (system) still matches `expectedContexts` (preventing lost updates from
 // concurrent commits). Returns `true` on commit, `false` on CAS conflict.
-@allow_tracked_call
 untracked fun registerNamedContextsChecked(
   expectedContexts: ?Contexts,
   checkedSlots: readonly Sequence<String>,
@@ -7571,7 +7570,6 @@ untracked fun removeSystemContext(name: String, isSync: Bool = false): void {
 
 // Atomically registers/replaces and/or removes multiple named contexts in a
 // single `gGlobalLock()` / `gContextsReplaceNoLock` transaction (one commit/sync).
-@allow_tracked_call
 untracked fun registerNamedContexts(
   entries: readonly Sequence<(String, Context)>,
   isSync: Bool = false,
