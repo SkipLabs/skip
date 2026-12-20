@@ -780,6 +780,212 @@ fun readElfSoname(bytes: Array<UInt8>): ?String {
   None()
 }
 
+// Read exported symbols and their default versions (`(symName, ?verName)`) from
+// an ELF64 shared library (`ET_DYN`) using `SHT_DYNSYM`, `SHT_GNU_versym`, and
+// `SHT_GNU_verdef`.
+// - `Some(verName)`: default version (`@@VER`, high bit `0x8000` clear, index >= 2).
+// - `None()`: unversioned global/weak/unique export (included so an earlier
+//   unversioned library shadows a later versioned definition).
+fun readElfSharedSymbolVersions(bytes: Array<UInt8>): Array<(String, ?String)> {
+  fileSize = bytes.size();
+  if (fileSize < 64) return Array[];
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46 ||
+    bytes[4].toInt() != 2 ||
+    bytes[5].toInt() != 1
+  ) {
+    return Array[]
+  };
+  if (readBufU16LE(bytes, 16) != 3) return Array[]; // ET_DYN
+  eShoff = readBufU64LE(bytes, 40);
+  eShentsize = readBufU16LE(bytes, 58);
+  eShnumRaw = readBufU16LE(bytes, 60);
+  eShnum = if (
+    eShnumRaw == 0 &&
+    eShoff >= 64 &&
+    eShentsize == 64 &&
+    fileSize >= 64 &&
+    eShoff <= fileSize - 64
+  ) {
+    readBufU64LE(bytes, eShoff + 32)
+  } else {
+    eShnumRaw
+  };
+  if (
+    eShoff == 0 ||
+    eShnum == 0 ||
+    eShentsize != 64 ||
+    eShoff < 0 ||
+    eShoff > fileSize ||
+    eShnum > (fileSize - eShoff) / 64
+  ) {
+    return Array[]
+  };
+
+  dynsymShndx = -1;
+  dynsymOff = -1;
+  dynsymSize = 0;
+  dynsymEntsize = 24;
+  dynsymLink = -1;
+  versymOff = -1;
+  versymSize = 0;
+  versymLink = -1;
+  verdefOff = -1;
+  verdefSize = 0;
+  verdefLink = -1;
+  for (i in Range(0, eShnum)) {
+    shBase = eShoff + i * 64;
+    shType = readBufU32LE(bytes, shBase + 4);
+    shOff = readBufU64LE(bytes, shBase + 24);
+    shSize = readBufU64LE(bytes, shBase + 32);
+    shLink = readBufU32LE(bytes, shBase + 40);
+    shEntsize = readBufU64LE(bytes, shBase + 56);
+    if (shType == 11 && dynsymShndx < 0) { // SHT_DYNSYM
+      !dynsymShndx = i;
+      !dynsymOff = shOff;
+      !dynsymSize = shSize;
+      !dynsymEntsize = if (shEntsize >= 24) shEntsize else 24;
+      !dynsymLink = shLink
+    } else if (shType == 0x6FFFFFFF && versymOff < 0) { // SHT_GNU_versym
+      !versymOff = shOff;
+      !versymSize = shSize;
+      !versymLink = shLink
+    } else if (shType == 0x6FFFFFFD && verdefOff < 0) { // SHT_GNU_verdef
+      !verdefOff = shOff;
+      !verdefSize = shSize;
+      !verdefLink = shLink
+    }
+  };
+  if (
+    dynsymShndx < 0 ||
+    dynsymOff < 0 ||
+    dynsymLink <= 0 ||
+    dynsymLink >= eShnum ||
+    dynsymSize <= 0 ||
+    dynsymOff > fileSize ||
+    dynsymSize > fileSize - dynsymOff
+  ) {
+    return Array[]
+  };
+
+  readStrtabBounds = (idx: Int) -> {
+    if (idx <= 0 || idx >= eShnum) return (None() : ?(Int, Int));
+    sb = eShoff + idx * 64;
+    shType = readBufU32LE(bytes, sb + 4);
+    if (shType != 3) return (None() : ?(Int, Int)); // SHT_STRTAB
+    off = readBufU64LE(bytes, sb + 24);
+    sz = readBufU64LE(bytes, sb + 32);
+    if (off < 0 || sz <= 0 || off > fileSize || sz > fileSize - off) {
+      None()
+    } else {
+      Some((off, off + sz))
+    }
+  };
+  (dynstrOff, dynstrEnd) = readStrtabBounds(dynsymLink) match {
+  | Some(b) -> b
+  | None() -> return Array[]
+  };
+
+  // Validate SHT_GNU_versym + SHT_GNU_verdef if present.
+  hasVersions =
+    versymOff >= 0 &&
+    versymLink == dynsymShndx &&
+    versymSize > 0 &&
+    versymOff <= fileSize &&
+    versymSize <= fileSize - versymOff &&
+    verdefOff >= 0 &&
+    verdefSize > 0 &&
+    verdefOff <= fileSize &&
+    verdefSize <= fileSize - verdefOff;
+
+  verNames = mutable UnorderedMap<Int, String>[];
+  if (hasVersions) {
+    readStrtabBounds(verdefLink).each(vb -> {
+      (verstrOff, verstrEnd) = vb;
+      vdPos = 0;
+      maxSteps = verdefSize / 20 + 1;
+      steps = 0;
+      while (vdPos + 20 <= verdefSize && steps < maxSteps) {
+        !steps = steps + 1;
+        base = verdefOff + vdPos;
+        vdVersion = readBufU16LE(bytes, base);
+        vdFlags = readBufU16LE(bytes, base + 2);
+        vdNdx = readBufU16LE(bytes, base + 4).and(0x7FFF);
+        vdCnt = readBufU16LE(bytes, base + 6);
+        vdAux = readBufU32LE(bytes, base + 12);
+        vdNext = readBufU32LE(bytes, base + 16);
+        if (
+          vdVersion == 1 &&
+          vdFlags.and(1) == 0 && // skip VER_FLG_BASE
+          vdNdx >= 2 &&
+          vdCnt >= 1 &&
+          vdAux >= 20 &&
+          vdPos + vdAux + 8 <= verdefSize
+        ) {
+          vdaNameOff = readBufU32LE(bytes, base + vdAux);
+          vname = readCStr(bytes, verstrOff, verstrEnd, vdaNameOff);
+          if (!vname.isEmpty()) verNames.set(vdNdx, vname)
+        };
+        if (vdNext == 0 || vdNext < 20 || vdPos + vdNext > verdefSize) {
+          break void
+        };
+        !vdPos = vdPos + vdNext
+      }
+    })
+  };
+
+  numSyms = if (hasVersions && !verNames.isEmpty()) {
+    min(dynsymSize / dynsymEntsize, versymSize / 2)
+  } else {
+    dynsymSize / dynsymEntsize
+  };
+  out = mutable Vector<(String, ?String)>[];
+  for (i in Range(1, numSyms)) {
+    sb = dynsymOff + i * dynsymEntsize;
+    stName = readBufU32LE(bytes, sb);
+    stInfo = bytes[sb + 4].toInt();
+    stOther = bytes[sb + 5].toInt();
+    stShndx = readBufU16LE(bytes, sb + 6);
+    bind = stInfo.ushr(4);
+    vis = stOther.and(3);
+    // Exported dynamic definitions only: GLOBAL (1), WEAK (2), GNU_UNIQUE (10);
+    // STV_DEFAULT (0) or STV_PROTECTED (3); exclude SHN_UNDEF (0) and
+    // SHN_ABS (0xFFF1, used for version-definition marker symbols).
+    if (
+      stShndx != 0 &&
+      stShndx != 0xFFF1 &&
+      (bind == 1 || bind == 2 || bind == 10) &&
+      (vis == 0 || vis == 3) &&
+      stName != 0
+    ) {
+      sname = readCStr(bytes, dynstrOff, dynstrEnd, stName);
+      if (!sname.isEmpty()) {
+        if (hasVersions && !verNames.isEmpty()) {
+          vsym = readBufU16LE(bytes, versymOff + i * 2);
+          // Bit 15 (`0x8000`) marks a hidden/non-default compat version (`@VER`).
+          if (vsym.and(0x8000) == 0) {
+            verIdx = vsym.and(0x7FFF);
+            if (verIdx >= 2) {
+              verNames.maybeGet(verIdx) match {
+              | Some(vname) -> out.push((sname, Some(vname)))
+              | None() -> out.push((sname, None()))
+              }
+            } else if (verIdx == 1) {
+              out.push((sname, None()))
+            }
+          }
+        } else {
+          out.push((sname, None()))
+        }
+      }
+    }
+  };
+  out.toArray()
+}
+
 // Parse a GNU/LLVM thin archive (`!<thin>\n`), resolving each member path
 // relative to the archive's parent directory. Returns `None()` if `archivePath`
 // is not a thin archive.

@@ -1095,4 +1095,108 @@ fun testResolveExternalLinkSpecCrossTargetFlags(): void {
   T.expectEq(statusStr(machoSpec.status), "ok")
 }
 
+@test
+fun testElfSymbolVersioningSharedCondvar(): void {
+  // Linux-only ELF symbol versioning regression test:
+  // Without `.gnu.version` / `.gnu.version_r`, glibc's dynamic linker resolves
+  // unversioned `pthread_cond_init` / `pthread_cond_broadcast` to the legacy
+  // `GLIBC_2.2.5` ABI, which stores a process-local `malloc()` pointer inside
+  // the shared `pthread_cond_t` and SIGSEGVs when a second process broadcasts.
+  if (runCmd(Array["uname", "-s"]) != "Linux") return void;
+  if (system("command -v readelf >/dev/null 2>&1") != 0) return void;
+
+  filinBin = filinBinaryPath();
+  if (!FileSystem.exists(filinBin)) return void;
+
+  tmpDir = `/tmp/filin-symver-e2e-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  try {
+    cSrc = `${tmpDir}/shared_cond.c`;
+    objPath = `${tmpDir}/shared_cond.o`;
+    appPath = `${tmpDir}/shared_cond`;
+    shmPath = `${tmpDir}/cond.shm`;
+    FileSystem.writeTextFile(
+      cSrc,
+      "#include <fcntl.h>\n" +
+        "#include <pthread.h>\n" +
+        "#include <stdio.h>\n" +
+        "#include <string.h>\n" +
+        "#include <sys/mman.h>\n" +
+        "#include <unistd.h>\n" +
+        "struct Shared { pthread_mutex_t mu; pthread_cond_t cv; };\n" +
+        "int main(int argc, char** argv) {\n" +
+        "  if (argc != 3) return 2;\n" +
+        "  int init = strcmp(argv[1], \"init\") == 0;\n" +
+        "  int fd = open(argv[2], init ? (O_CREAT | O_RDWR | O_TRUNC) : O_RDWR, 0600);\n" +
+        "  if (fd < 0) return 3;\n" +
+        "  if (init && ftruncate(fd, sizeof(struct Shared)) != 0) return 4;\n" +
+        "  struct Shared* s = mmap(NULL, sizeof(struct Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);\n" +
+        "  if (s == MAP_FAILED) return 5;\n" +
+        "  if (init) {\n" +
+        "    pthread_mutexattr_t ma; pthread_mutexattr_init(&ma);\n" +
+        "    pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);\n" +
+        "    pthread_mutex_init(&s->mu, &ma);\n" +
+        "    pthread_condattr_t ca; pthread_condattr_init(&ca);\n" +
+        "    pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);\n" +
+        "    pthread_cond_init(&s->cv, &ca);\n" +
+        "    puts(\"init-ok\");\n" +
+        "  } else {\n" +
+        "    pthread_mutex_lock(&s->mu);\n" +
+        "    pthread_cond_broadcast(&s->cv);\n" +
+        "    pthread_mutex_unlock(&s->mu);\n" +
+        "    puts(\"broadcast-ok\");\n" +
+        "  }\n" +
+        "  return 0;\n" +
+        "}\n",
+    );
+    _ = runCmd(Array["clang", "-O2", "-c", cSrc, "-o", objPath]);
+    _ = runCmd(
+      Array[
+        "env",
+        "FILIN_NO_FALLBACK=1",
+        "clang",
+        `-fuse-ld=${filinBin}`,
+        "-o",
+        appPath,
+        objPath,
+        "-lpthread",
+      ],
+    );
+
+    verOut = runCmd(Array["readelf", "-V", appPath]);
+    dynSyms = runCmd(Array["readelf", "-W", "--dyn-syms", appPath]);
+    // On glibc Linux, `.gnu.version_r` and versioned `pthread_cond_*` bindings
+    // must be emitted (`GLIBC_2.3.2` on x86_64; e.g. `GLIBC_2.17` on aarch64).
+    if (verOut.contains("GLIBC_")) {
+      T.expectTrue(
+        verOut.contains(".gnu.version_r"),
+        `missing .gnu.version_r in:\n${verOut}`,
+      );
+      T.expectTrue(
+        dynSyms.contains("pthread_cond_broadcast@GLIBC_"),
+        `pthread_cond_broadcast missing GLIBC version:\n${dynSyms}`,
+      );
+      T.expectTrue(
+        dynSyms.contains("pthread_cond_init@GLIBC_"),
+        `pthread_cond_init missing GLIBC version:\n${dynSyms}`,
+      );
+      if (runCmd(Array["uname", "-m"]) == "x86_64") {
+        T.expectTrue(
+          dynSyms.contains("pthread_cond_broadcast@GLIBC_2.3.2"),
+          `pthread_cond_broadcast not bound to GLIBC_2.3.2 on x86_64:\n${dynSyms}`,
+        );
+        T.expectTrue(
+          dynSyms.contains("pthread_cond_init@GLIBC_2.3.2"),
+          `pthread_cond_init not bound to GLIBC_2.3.2 on x86_64:\n${dynSyms}`,
+        )
+      }
+    };
+
+    T.expectEq("init-ok", runCmd(Array[appPath, "init", shmPath]));
+    T.expectEq("broadcast-ok", runCmd(Array[appPath, "broadcast", shmPath]))
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;

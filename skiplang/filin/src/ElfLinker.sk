@@ -47,6 +47,9 @@ class ElfLinkConfig{
   // `PT_DYNAMIC`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.got`)
   // with `DF_BIND_NOW` + `R_*_GLOB_DAT`/`R_*_JUMP_SLOT`.
   neededLibs: Array<String> = Array[],
+  // Default symbol versions from input `DT_NEEDED` shared libraries:
+  // `symName -> (soname, versionName)` (e.g. `pthread_cond_broadcast -> ("libc.so.6", "GLIBC_2.3.2")`).
+  sharedSymVersions: Map<String, (String, String)> = Map[],
   interpreter: ?String = None(),
   // Optional colon-separated runtime library search path (`DT_RUNPATH`).
   runpath: ?String = None(),
@@ -256,6 +259,11 @@ class ElfImageLayoutFile(
   dynsymSize: Int,
   dynstrVaddr: Int,
   dynstrBytes: Array<UInt8>,
+  versymVaddr: Int,
+  versymBytes: Array<UInt8>,
+  verneedVaddr: Int,
+  verneedBytes: Array<UInt8>,
+  verneedNum: Int,
   neededNameOffs: Array<Int>,
   sonameOff: ?Int,
   runpathNameOff: ?Int,
@@ -431,6 +439,11 @@ class ElfImageMetaFile(
   initEnd: Int = 0,
   finiVaddr: Int = 0,
   finiEnd: Int = 0,
+  versymVaddr: Int = 0,
+  versymSize: Int = 0,
+  verneedVaddr: Int = 0,
+  verneedSize: Int = 0,
+  verneedNum: Int = 0,
 ) extends ElfImageMetaResult
 class ElfImageMetaErr(status: FilinGraphStatus) extends ElfImageMetaResult
 
@@ -2792,15 +2805,27 @@ private fun computeElfLayoutPure(
   dynstrW = mutable BinWriter();
   dynstrW.writeU8(0);
   neededNameOffs = mutable Vector<Int>[];
+  neededNameOffMap = mutable UnorderedMap<String, Int>[];
   seenNeeded = mutable UnorderedSet<String>[];
   runpathNameOff: ?Int = None();
   sonameOff: ?Int = None();
   dynSymNameOffs = mutable Vector<Int>[];
+  verneedOrder = mutable Vector<String>[];
+  // soname -> Vector[(verName, verNameOff, vnaOther)]
+  verneedGroups = mutable UnorderedMap<
+    String,
+    mutable Vector<(String, Int, Int)>,
+  >[];
+  verKeyToIdx = mutable UnorderedMap<(String, String), Int>[];
+  nextVerIdx = 2;
+  dynSymVerIndices = mutable Vector<Int>[];
   if (isDynamic) {
     for (lib in config.neededLibs) {
       if (!seenNeeded.contains(lib)) {
         seenNeeded.insert(lib);
-        neededNameOffs.push(dynstrW.size());
+        libOff = dynstrW.size();
+        neededNameOffs.push(libOff);
+        neededNameOffMap.set(lib, libOff);
         for (b in lib.utf8()) dynstrW.writeU8(b.toInt());
         dynstrW.writeU8(0)
       }
@@ -2822,7 +2847,34 @@ private fun computeElfLayoutPure(
     for (nm in dynSymNames) {
       dynSymNameOffs.push(dynstrW.size());
       for (b in nm.utf8()) dynstrW.writeU8(b.toInt());
-      dynstrW.writeU8(0)
+      dynstrW.writeU8(0);
+      vIdx = config.sharedSymVersions.maybeGet(nm) match {
+      | Some((soname, verName)) if (neededNameOffMap.containsKey(soname)) ->
+        verKeyToIdx.maybeGet((soname, verName)) match {
+        | Some(existing) -> existing
+        | None() ->
+          assigned = nextVerIdx;
+          if (assigned >= 0x8000) {
+            linkError(
+              `ELF symbol version index overflow (${assigned} >= 0x8000)`,
+            )
+          };
+          !nextVerIdx = nextVerIdx + 1;
+          verKeyToIdx.set((soname, verName), assigned);
+          verNameOff = dynstrW.size();
+          for (b in verName.utf8()) dynstrW.writeU8(b.toInt());
+          dynstrW.writeU8(0);
+          if (!verneedGroups.containsKey(soname)) {
+            verneedOrder.push(soname);
+            verneedGroups.set(soname, mutable Vector[])
+          };
+          verneedGroups[soname].push((verName, verNameOff, assigned));
+          assigned
+        }
+      | _ ->
+        1 // VER_NDX_GLOBAL (unversioned)
+      };
+      dynSymVerIndices.push(vIdx)
     };
     for ((nm, oid, bind, symType, vis, shndx, sz) in exportedDynSymRaw) {
       nOff = dynstrW.size();
@@ -2832,6 +2884,49 @@ private fun computeElfLayoutPure(
     }
   };
   dynstrBytes = dynstrW.toArray();
+  verneedNum = verneedOrder.size();
+  versymBytes = if (isDynamic && verneedNum > 0) {
+    vsw = mutable BinWriter();
+    vsw.writeU16LE(0); // STN_UNDEF -> VER_NDX_LOCAL
+    for (vIdx in dynSymVerIndices) vsw.writeU16LE(vIdx);
+    for (_ in exportedDynSyms) vsw.writeU16LE(1); // VER_NDX_GLOBAL
+    arr = vsw.toArray();
+    invariant(
+      arr.size() == 2 * (dynSymNames.size() + exportedDynSyms.size() + 1),
+    );
+    arr
+  } else {
+    Array<UInt8>[]
+  };
+  verneedBytes = if (isDynamic && verneedNum > 0) {
+    vnw = mutable BinWriter();
+    for ((gIdx, soname) in verneedOrder.items()) {
+      auxs = verneedGroups[soname];
+      if (auxs.size() > 0xFFFF) {
+        linkError(
+          `ELF .gnu.version_r vn_cnt overflow for '${soname}' (${auxs.size()} > 0xFFFF)`,
+        )
+      };
+      vnNext = if (gIdx + 1 < verneedNum) 16 + auxs.size() * 16 else 0;
+      vnw.writeU16LE(1); // vn_version = VER_NEED_CURRENT
+      vnw.writeU16LE(auxs.size()); // vn_cnt
+      vnw.writeU32LE(neededNameOffMap[soname]); // vn_file
+      vnw.writeU32LE(16); // vn_aux
+      vnw.writeU32LE(vnNext); // vn_next
+      for ((aIdx, aux) in auxs.items()) {
+        (verName, verNameOff, vnaOther) = aux;
+        vnaNext = if (aIdx + 1 < auxs.size()) 16 else 0;
+        vnw.writeU32LE(elfSysVHash(verName)); // vna_hash
+        vnw.writeU16LE(0); // vna_flags
+        vnw.writeU16LE(vnaOther); // vna_other
+        vnw.writeU32LE(verNameOff); // vna_name
+        vnw.writeU32LE(vnaNext) // vna_next
+      }
+    };
+    vnw.toArray()
+  } else {
+    Array<UInt8>[]
+  };
 
   numPhdrs =
     (if (isDynamic) (if (hasInterp) 5 else 4) else 2) +
@@ -2862,6 +2957,16 @@ private fun computeElfLayoutPure(
 
   dynstrVaddr = rxCursor;
   if (isDynamic) !rxCursor = alignUp(rxCursor + dynstrBytes.size(), 8);
+
+  versymVaddr = if (isDynamic && verneedNum > 0) rxCursor else 0;
+  if (isDynamic && verneedNum > 0) {
+    !rxCursor = alignUp(rxCursor + versymBytes.size(), 8)
+  };
+
+  verneedVaddr = if (isDynamic && verneedNum > 0) rxCursor else 0;
+  if (isDynamic && verneedNum > 0) {
+    !rxCursor = alignUp(rxCursor + verneedBytes.size(), 8)
+  };
 
   relaDynVaddr = rxCursor;
   relaDynMaxEntries =
@@ -3082,6 +3187,7 @@ private fun computeElfLayoutPure(
     if (sonameOff.isSome()) !n = n + 1; // DT_SONAME
     if (runpathNameOff.isSome()) !n = n + 1; // DT_RUNPATH
     !n = n + 8; // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT
+    if (verneedNum > 0) !n = n + 3; // DT_VERSYM, DT_VERNEED, DT_VERNEEDNUM
     if (hasJumpSlots) !n = n + 4; // DT_PLTGOT, DT_PLTRELSZ, DT_PLTREL, DT_JMPREL
     if (initVaddr != 0) !n = n + 1; // DT_INIT
     if (finiVaddr != 0) !n = n + 1; // DT_FINI
@@ -3717,6 +3823,11 @@ private fun computeElfLayoutPure(
       dynsymSize,
       dynstrVaddr,
       dynstrBytes,
+      versymVaddr,
+      versymBytes,
+      verneedVaddr,
+      verneedBytes,
+      verneedNum,
       neededNameOffs.toArray(),
       sonameOff,
       runpathNameOff,
@@ -4157,6 +4268,11 @@ private fun buildElfImageMetaPure(
 
     blitAt(layout.dynstrVaddr - baseAddr, layout.dynstrBytes);
 
+    if (layout.verneedNum > 0) {
+      blitAt(layout.versymVaddr - baseAddr, layout.versymBytes);
+      blitAt(layout.verneedVaddr - baseAddr, layout.verneedBytes)
+    };
+
     globDatType = if (layout.machine == kEM_AARCH64) kR_AARCH64_GLOB_DAT else {
       kR_X86_64_GLOB_DAT
     };
@@ -4253,6 +4369,11 @@ private fun buildElfImageMetaPure(
     writeDyn(9, 24); // DT_RELAENT
     writeDyn(10, layout.dynstrBytes.size()); // DT_STRSZ
     writeDyn(11, 24); // DT_SYMENT
+    if (layout.verneedNum > 0) {
+      writeDyn(0x6FFFFFF0, layout.versymVaddr); // DT_VERSYM
+      writeDyn(0x6FFFFFFE, layout.verneedVaddr); // DT_VERNEED
+      writeDyn(0x6FFFFFFF, layout.verneedNum) // DT_VERNEEDNUM
+    };
     if (layout.hasJumpSlots) {
       writeDyn(3, layout.pltGotVaddr); // DT_PLTGOT
       writeDyn(2, layout.relaPltSize); // DT_PLTRELSZ
@@ -4352,6 +4473,11 @@ private fun buildElfImageMetaPure(
     layout.initEnd,
     layout.finiVaddr,
     layout.finiEnd,
+    layout.versymVaddr,
+    layout.versymBytes.size(),
+    layout.verneedVaddr,
+    layout.verneedBytes.size(),
+    layout.verneedNum,
   )
 }
 
@@ -6750,6 +6876,7 @@ private fun assembleElfTailFromChunks(
   };
 
   if (meta.isDynamic) {
+    dynsymIdx = shdrs.size() + 1;
     dynstrIdx = shdrs.size() + 2;
     shdrs.push(
       (
@@ -6792,7 +6919,37 @@ private fun assembleElfTailFromChunks(
         1,
         0,
       ),
-    )
+    );
+    if (meta.verneedNum > 0) {
+      shdrs.push(
+        (
+          addShStr(".gnu.version"),
+          0x6FFFFFFF,
+          2,
+          meta.versymVaddr,
+          meta.versymVaddr - baseAddr,
+          meta.versymSize,
+          dynsymIdx,
+          0,
+          2,
+          2,
+        ),
+      );
+      shdrs.push(
+        (
+          addShStr(".gnu.version_r"),
+          0x6FFFFFFE,
+          2,
+          meta.verneedVaddr,
+          meta.verneedVaddr - baseAddr,
+          meta.verneedSize,
+          dynstrIdx,
+          meta.verneedNum,
+          8,
+          0,
+        ),
+      )
+    }
   };
 
   // 3. Compute exact tail layout and assemble in a single pre-sized buffer.

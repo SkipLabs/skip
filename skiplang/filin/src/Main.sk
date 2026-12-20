@@ -527,7 +527,7 @@ private fun syncElfInputs(
           )
         }
       }
-    | ResolvedShared(soname) ->
+    | ResolvedShared(soname, _) ->
       if (!neededLibs.contains(soname)) neededLibs.push(soname)
     }
   };
@@ -1832,7 +1832,8 @@ private fun executeFilinLink(
       defaultElfSearchDirs(targetMach, opts.sysroot),
     );
     resolved = mutable Vector<ResolvedInput>[];
-    asNeededLibs = mutable Vector<String>[];
+    asNeededLibs = mutable Vector<(String, Array<(String, ?String)>)>[];
+    sharedOrder = mutable Vector<(String, Array<(String, ?String)>)>[];
     visited = mutable UnorderedSet<String>[];
     for (inp in opts.inputs) {
       inp match {
@@ -1846,6 +1847,7 @@ private fun executeFilinLink(
           targetMach,
           opts.sysroot,
           Some(asNeededLibs),
+          Some(sharedOrder),
         )
       | CliLib(name, isStatic, isWhole) ->
         resolveElfLibrary(
@@ -1858,6 +1860,7 @@ private fun executeFilinLink(
           targetMach,
           opts.sysroot,
           Some(asNeededLibs),
+          Some(sharedOrder),
         )
       }
     };
@@ -1872,10 +1875,23 @@ private fun executeFilinLink(
     for (lib in baseNeededLibs) {
       if (!neededVec.contains(lib)) neededVec.push(lib)
     };
-    for (lib in asNeededLibs) {
+    for ((lib, _) in asNeededLibs) {
       if (!neededVec.contains(lib)) neededVec.push(lib)
     };
     neededLibs = neededVec.toArray();
+    // First-wins in exact CLI order; an earlier unversioned export (`None()`)
+    // shadows any later versioned definition so filin leaves it unversioned.
+    seenSymVer = mutable UnorderedSet<String>[];
+    symVerMap = mutable Map<String, (String, String)>[];
+    for ((soname, symVers) in sharedOrder) {
+      for ((sym, verOpt) in symVers) {
+        if (!seenSymVer.contains(sym)) {
+          seenSymVer.insert(sym);
+          verOpt.each(ver -> symVerMap.set(sym, (soname, ver)))
+        }
+      }
+    };
+    sharedSymVersions = symVerMap.chill();
     runpathOpt = if (opts.rpaths.isEmpty()) {
       None()
     } else {
@@ -1892,6 +1908,7 @@ private fun executeFilinLink(
         soname => opts.soname,
         slotSlack => opts.slotSlack,
         neededLibs,
+        sharedSymVersions,
         interpreter => opts.interpreter,
         runpath => runpathOpt,
         inputOrder,
@@ -2108,7 +2125,8 @@ private fun resolveExternalLinkSpecInner(
       defaultElfSearchDirs(targetMach, opts.sysroot),
     );
     resolved = mutable Vector<ResolvedInput>[];
-    asNeededLibs = mutable Vector<String>[];
+    asNeededLibs = mutable Vector<(String, Array<(String, ?String)>)>[];
+    sharedOrder = mutable Vector<(String, Array<(String, ?String)>)>[];
     visited = mutable UnorderedSet<String>[];
     extObjects = mutable Vector<String>[];
     extArchives = mutable Vector<(String, Bool)>[];
@@ -2139,7 +2157,7 @@ private fun resolveExternalLinkSpecInner(
             )
           | Some(_) -> void
           }
-        | ResolvedShared(soname) ->
+        | ResolvedShared(soname, _) ->
           if (!neededLibs.contains(soname)) neededLibs.push(soname)
         }
       };
@@ -2165,6 +2183,7 @@ private fun resolveExternalLinkSpecInner(
           targetMach,
           opts.sysroot,
           Some(asNeededLibs),
+          Some(sharedOrder),
         )
       | CliLib(name, isStatic, isWhole) ->
         resolveElfLibrary(
@@ -2177,12 +2196,23 @@ private fun resolveExternalLinkSpecInner(
           targetMach,
           opts.sysroot,
           Some(asNeededLibs),
+          Some(sharedOrder),
         )
       }
     };
     flushResolved();
-    for (lib in asNeededLibs) {
+    for ((lib, _) in asNeededLibs) {
       if (!neededLibs.contains(lib)) neededLibs.push(lib)
+    };
+    seenSymVer = mutable UnorderedSet<String>[];
+    symVerMap = mutable Map<String, (String, String)>[];
+    for ((soname, symVers) in sharedOrder) {
+      for ((sym, verOpt) in symVers) {
+        if (!seenSymVer.contains(sym)) {
+          seenSymVer.insert(sym);
+          verOpt.each(ver -> symVerMap.set(sym, (soname, ver)))
+        }
+      }
     };
     if (placeholderCount != 1) {
       linkError(
@@ -2207,6 +2237,7 @@ private fun resolveExternalLinkSpecInner(
       soname => opts.soname,
       slotSlack => opts.slotSlack,
       neededLibs => neededLibs.toArray(),
+      sharedSymVersions => symVerMap.chill(),
       interpreter => opts.interpreter,
       runpath => runpathOpt,
     };
