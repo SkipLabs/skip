@@ -659,7 +659,13 @@ fun testReactiveGraphCliEnvAllowlistAndExtraInputsOrder(): void {
 
 @test
 fun testReactiveGraphCliMountedFsReactiveCwd(): void {
-  tmpDir = `/tmp/skip_rcli_cg_cwd_${Time.time_ns()}`;
+  lexicalTmpDir = `/tmp/skip_rcli_cg_cwd_${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", lexicalTmpDir]).fromSuccess();
+  // macOS: /tmp is a symlink to /private/tmp, and getcwd() returns the
+  // physical path after chdir while FsHandle keys stay lexical. Resolve the
+  // tmp dir physically so watched-path keys and cwd-derived relative read
+  // keys agree (otherwise relative reads miss the warmed entries, #257).
+  tmpDir = FileSystem.realpath(lexicalTmpDir).default(lexicalTmpDir);
   dirA = Path.join(tmpDir, "a");
   dirB = Path.join(tmpDir, "b");
   _ = System.subprocess(Array["mkdir", "-p", dirA, dirB]).fromSuccess();
@@ -681,6 +687,11 @@ fun testReactiveGraphCliMountedFsReactiveCwd(): void {
 
   try {
     Environ.set_current_dir(dirA);
+    // Pin the #257 precondition: with tmpDir resolved via realpath above,
+    // getcwd() (what FsHandle.refresh syncs into the cwd handle) returns
+    // dirA itself, so lexical watched-path keys and cwd-derived relative
+    // read keys agree on every platform.
+    T.expectEq(Environ.current_dir(), dirA);
     args = Cli.parseArgsFrom(cmd, Array[]);
     session = Cli.ReactiveGraphCli::open(args);
     try {
