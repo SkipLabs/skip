@@ -17,6 +17,9 @@ class CliOptions(
   allowUndefined: Bool,
   gcSections: Bool,
   gcSectionsExplicit: Bool,
+  icfAll: Bool,
+  icfSafe: Bool,
+  icfIgnoreDataAddrEq: Bool,
   pie: Bool,
   shared: Bool,
   dylib: Bool,
@@ -1039,6 +1042,9 @@ private class ParsedFilinArgs{
   allowUndefined: Bool,
   gcSections: Bool,
   gcSectionsExplicit: Bool,
+  icfAll: Bool,
+  icfSafe: Bool,
+  icfIgnoreDataAddrEq: Bool,
   pie: Bool,
   shared: Bool,
   dylib: Bool,
@@ -1089,6 +1095,9 @@ private fun parseFilinArgs(
   allowUndefined = false;
   gcSections = false;
   gcSectionsExplicit = false;
+  icfAll = false;
+  icfSafe = false;
+  icfIgnoreDataAddrEq = false;
   pie = false;
   shared = false;
   dylib = false;
@@ -1476,6 +1485,26 @@ private fun parseFilinArgs(
         (!preferStatic, !wholeArchive) = stateStack.pop()
       };
       !i = i + 1
+    } else if (a == "--icf=all") {
+      !icfAll = true;
+      !icfSafe = false;
+      !i = i + 1
+    } else if (a == "--icf=safe") {
+      !icfAll = true;
+      !icfSafe = true;
+      !i = i + 1
+    } else if (a == "--icf=none") {
+      !icfAll = false;
+      !icfSafe = false;
+      !i = i + 1
+    } else if (a.startsWith("--icf=")) {
+      if (parseError.isNone()) {
+        !parseError = Some(`unknown --icf value: '${a}'`)
+      };
+      !i = i + 1
+    } else if (a == "--ignore-data-address-equality") {
+      !icfIgnoreDataAddrEq = true;
+      !i = i + 1
     } else if (
       a.startsWith("--hash-style=") ||
       a == "--build-id" ||
@@ -1492,6 +1521,7 @@ private fun parseFilinArgs(
       a == "--disable-new-dtags" ||
       a == "--color-diagnostics" ||
       a == "--no-color-diagnostics" ||
+      a == "--ignore-function-address-equality" ||
       a.startsWith("--threads=") ||
       a == "--fatal-warnings" ||
       a == "--no-fatal-warnings" ||
@@ -1583,6 +1613,9 @@ private fun parseFilinArgs(
       allowUndefined,
       gcSections,
       gcSectionsExplicit,
+      icfAll,
+      icfSafe,
+      icfIgnoreDataAddrEq,
       pie,
       shared,
       dylib,
@@ -1670,6 +1703,9 @@ private fun buildCliOptions(
     p.allowUndefined,
     p.gcSections,
     p.gcSectionsExplicit,
+    p.icfAll,
+    p.icfSafe,
+    p.icfIgnoreDataAddrEq,
     p.pie,
     p.shared,
     p.dylib,
@@ -1702,6 +1738,9 @@ private fun executeFilinLink(
   meta = CliMetaStore::openOrCreate(ctx);
   fmt match {
   | FormatMachO() ->
+    if (opts.icfAll) {
+      throw FallbackRequestedError("Mach-O --icf flag requires ld64")
+    };
     linker = MachOLinker::openOrCreate(ctx);
     neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
     tbdSymDylibs = mutable Vector<(String, Int)>[];
@@ -1903,6 +1942,9 @@ private fun executeFilinLink(
       ElfLinkConfig{
         entry => opts.entry.default("_start"),
         gcSections => opts.gcSections,
+        icfAll => opts.icfAll,
+        icfSafe => opts.icfSafe,
+        icfIgnoreDataAddrEq => opts.icfIgnoreDataAddrEq,
         pie => opts.pie,
         shared => opts.shared,
         soname => opts.soname,
@@ -2094,6 +2136,11 @@ fun resolveExternalLinkSpec(
       status => FilinGraphFallback("Mach-O -rpath / -shared flag"),
     }
   };
+  if (fmt is FormatMachO() && p.icfAll) {
+    return ResolvedExternalLinkSpec{
+      status => FilinGraphFallback("Mach-O --icf flag"),
+    }
+  };
 
   opts = buildCliOptions(p, p.slotSlackOpt.default(slotSlackDefault));
   targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
@@ -2232,6 +2279,9 @@ private fun resolveExternalLinkSpecInner(
     cfg = ElfLinkConfig{
       entry => opts.entry.default("_start"),
       gcSections => opts.gcSections,
+      icfAll => opts.icfAll,
+      icfSafe => opts.icfSafe,
+      icfIgnoreDataAddrEq => opts.icfIgnoreDataAddrEq,
       pie => opts.pie,
       shared => opts.shared,
       soname => opts.soname,

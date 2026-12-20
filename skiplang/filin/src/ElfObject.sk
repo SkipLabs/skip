@@ -101,6 +101,8 @@ const kR_AARCH64_TLS_TPREL64: Int = 1030;
 const kR_AARCH64_TLS_DTPREL32: Int = 1031;
 const kR_AARCH64_IRELATIVE: Int = 1032;
 
+const kSHT_LLVM_ADDRSIG: Int = 0x6FFF4C03;
+
 class ElfSection(
   index: Int,
   name: String,
@@ -111,6 +113,7 @@ class ElfSection(
   fileOffset: Int, // offset in raw object bytes (0 for SHT_NOBITS / empty)
   relaOffset: Int, // offset of SHT_RELA table in raw object bytes
   relaSize: Int, // byte size of SHT_RELA table (24 B/entry)
+  shLink: Int = 0, // raw `sh_link` field (used e.g. to validate `.llvm_addrsig`)
 ) {
   fun isAlloc(): Bool {
     this.flags.and(kSHF_ALLOC) != 0
@@ -191,6 +194,7 @@ class ElfObject(
   sections: Array<ElfSection>,
   symbols: Array<ElfSym>,
   comdats: Array<ElfComdatGroup>,
+  symtabShndx: Int = -1,
 )
 
 private fun readCStr(
@@ -425,11 +429,23 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
   };
 
   sections = Array::fillBy(eShnum, i -> {
-    (shName, shType, shFlags, shOffset, shSize, _, _, shAlign, _) = rawShdrs[i];
+    (
+      shName,
+      shType,
+      shFlags,
+      shOffset,
+      shSize,
+      shLink,
+      _,
+      shAlign,
+      _,
+    ) = rawShdrs[i];
     sName = readCStr(bytes, shstrOff, shstrEnd, shName);
     isDebug = sName.startsWith(".debug_");
     fOff = if (
-      (!isDebug && shFlags.and(kSHF_ALLOC) == 0) ||
+      (!isDebug &&
+        shType != kSHT_LLVM_ADDRSIG &&
+        shFlags.and(kSHF_ALLOC) == 0) ||
       shType == kSHT_NOBITS ||
       shType == kSHT_NULL ||
       shSize == 0
@@ -448,6 +464,7 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
       fOff,
       relaOffByTarget[i],
       relaSizeByTarget[i],
+      shLink,
     )
   });
 
@@ -474,9 +491,11 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
 
   // Parse symbol table (`SHT_SYMTAB`) directly without allocating BinReader per symbol.
   symbols = Array<ElfSym>[];
+  symtabShndx = -1;
   for ((symSecIdx, sh) in rawShdrs.items()) {
     (_, shType, _, shOffset, shSize, shLink, _, _, shEntsize) = sh;
     if (shType == kSHT_SYMTAB) {
+      !symtabShndx = symSecIdx;
       if (shLink <= 0 || shLink >= eShnum) {
         linkError(
           `ELF object '${id}': SHT_SYMTAB has invalid sh_link=${shLink}`,
@@ -626,7 +645,7 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
     }
   };
 
-  ElfObject(id, machine, sections, symbols, comdats.toArray())
+  ElfObject(id, machine, sections, symbols, comdats.toArray(), symtabShndx)
 }
 
 // Read `DT_SONAME` from an ELF64 shared library (`ET_DYN`), if present.
