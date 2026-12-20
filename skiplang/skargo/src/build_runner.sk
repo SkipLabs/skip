@@ -93,13 +93,19 @@ mutable class BuildRunner(
       _ = hash_of(unit, bctx, hashes)
     };
 
+    // TODO(#242): Revisit this explicit crossing when the CLI command
+    // callers migrate to untracked; this is the imperative driver boundary.
+    skc_cmd = bctx.target_data.skc.cmd;
+    skc_identity = Unsafe.unsafe_untracked_call(untracked () ->
+      compute_skc_identity(skc_cmd)
+    );
     mutable BuildRunner(
       bctx,
       host_layout,
       target_layout,
       fingerprint_dir,
       hashes.chill(),
-      compute_skc_identity(bctx.target_data.skc.cmd),
+      skc_identity,
     )
   }
 
@@ -1611,7 +1617,6 @@ private fun fingerprint_dir_bytes(dir: String): Int {
 // invalidates cached artifacts instead of reusing them silently (#1500).
 // `untracked` so repeated calls in tests observe filesystem changes instead of
 // being CSE'd.
-@allow_tracked_call
 untracked fun compute_skc_identity(cmd: String): String {
   version = System.subprocess(Array[cmd, "--version"]) match {
   | Success(p) if (p.success()) -> p.stdout.trim()
