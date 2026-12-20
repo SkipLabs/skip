@@ -1,0 +1,67 @@
+module alias T = SKTest;
+
+module XmlReporterTests;
+
+@test
+fun test_xml_reporter_escapes_quotes_and_ampersands(): void {
+  tmpPath = `/tmp/sktest-xml-escape-${Ksuid::create()}.xml`;
+  try {
+    rep = mutable T.XmlTestReporter{output => Some(tmpPath)};
+    rep.report(
+      T.TestResult{
+        name => "test_special_chars",
+        suite => "XmlSuite",
+        file => "test.sk",
+        line => 1,
+        result => "failure",
+        time => 0.01,
+        failure_type => "ExpectationError",
+        failure_message => "expected \"a & b\" < 'c' > d\nline2\tindented\x1b[31mred\x1b[0m",
+        stdout => "out: a & b <c> \"quoted\"\x1b[32mok\x1b[0m\x00\x07",
+        stderr => "err: x & y > z\x0b\x0c",
+      },
+    );
+    rep.finish();
+
+    xml = FileSystem.readTextFile(tmpPath);
+    T.expectFalse(
+      xml.contains("&quote;"),
+      `invalid &quote; entity in:\n${xml}`,
+    );
+    T.expectTrue(xml.contains("&quot;"), `missing &quot; entity in:\n${xml}`);
+    T.expectTrue(xml.contains("&amp;"), `missing &amp; entity in:\n${xml}`);
+    T.expectTrue(xml.contains("&#10;"), `missing &#10; entity in:\n${xml}`);
+    T.expectTrue(xml.contains("&#9;"), `missing &#9; entity in:\n${xml}`);
+
+    p = Posix.Popen::create{
+      args => Array[
+        "python3",
+        "-c",
+        "import sys, xml.etree.ElementTree as ET; " +
+          "root = ET.parse(sys.argv[1]).getroot(); " +
+          "tc = root.find('./testsuite/testcase'); " +
+          "assert tc is not None; " +
+          "fail = tc.find('failure'); " +
+          "assert fail is not None; " +
+          "assert fail.attrib['type'] == 'ExpectationError', repr(fail.attrib['type']); " +
+          "assert fail.attrib['message'] == 'expected \"a & b\" < \\'c\\' > d\\nline2\\tindented[31mred[0m', repr(fail.attrib['message']); " +
+          "out = tc.find('system-out'); " +
+          "err = tc.find('system-err'); " +
+          "assert out is not None and out.text == 'out: a & b <c> \"quoted\"[32mok[0m', repr(out.text if out is not None else None); " +
+          "assert err is not None and err.text == 'err: x & y > z', repr(err.text if err is not None else None)",
+        tmpPath,
+      ],
+      stdout => false,
+      stderr => true,
+    }.fromSuccess();
+    err = p.stderr.fromSome().read_to_string().fromSuccess();
+    T.expectTrue(
+      p.wait().success(),
+      `JUnit XML failed to parse:\n${err}\n${xml}`,
+    )
+  } finally {
+    _ = system(`rm -f "${tmpPath}"`)
+  }
+}
+
+module end;
