@@ -16,7 +16,10 @@ fun getExceptionMessage(exn: Exception): String {
 }
 
 @cpp_export("sk_format_exception_chain")
-fun formatExceptionChain(exn: Exception, includeBacktrace: Int32): String {
+untracked fun formatExceptionChain(
+  exn: Exception,
+  includeBacktrace: Int32,
+): String {
   exn.format(includeBacktrace.toInt() != 0)
 }
 
@@ -41,67 +44,54 @@ fun formatExceptionChainWasm(exn: Exception): String {
   }
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_capture")
 @no_alloc
 untracked native fun btCaptureRaw(skipFrames: Int32): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_load_exception")
 @no_alloc
 untracked native fun btLoadExceptionRaw(exn: Exception): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_get_pc")
 @no_alloc
 untracked native fun btGetPcRaw(idx: Int32): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_is_truncated")
 @no_alloc
 untracked native fun btIsTruncatedRaw(): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_reset")
 @no_alloc
 untracked native fun btSymResetRaw(): void;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_push_pc")
 @no_alloc
 untracked native fun btSymPushPcRaw(pc: Int): void;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_run")
 @no_alloc
 untracked native fun btSymRunRaw(full: Int32): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_address")
 @no_alloc
 untracked native fun btSymAddressRaw(idx: Int32): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_symbol")
 @alloc("bounded")
 untracked native fun btSymSymbolRaw(idx: Int32): String;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_file")
 @alloc("bounded")
 untracked native fun btSymFileRaw(idx: Int32): String;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_line")
 @no_alloc
 untracked native fun btSymLineRaw(idx: Int32): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_sym_inlined")
 @no_alloc
 untracked native fun btSymInlinedRaw(idx: Int32): Int32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_backtrace_wasm_raw")
 @alloc("bounded")
 untracked native fun btWasmRaw(exn: Exception): String;
@@ -129,7 +119,6 @@ class Backtrace(
   private truncated: Bool = false,
   private rawText: ?String = None(),
 ) uses Show {
-  @allow_tracked_call
   untracked static fun capture(skipFrames: Int = 0): Backtrace {
     clamped = min(max(0, skipFrames), 0x7FFFFFFF);
     n = btCaptureRaw(Int32::truncate(clamped)).toInt();
@@ -145,7 +134,6 @@ class Backtrace(
     this.pcs.isEmpty() && this.rawText.isNone()
   }
 
-  @allow_tracked_call
   untracked fun frames(full: Bool = false): Array<StackFrame> {
     if (this.pcs.isEmpty()) {
       return Array[]
@@ -175,7 +163,6 @@ class Backtrace(
     })
   }
 
-  @allow_tracked_call
   untracked fun format(full: Bool = false): String {
     this.rawText match {
     | Some(raw) -> raw
@@ -195,12 +182,14 @@ class Backtrace(
     }
   }
 
+  // Show requires a tracked method; keep the host-dependent formatting
+  // boundary explicit and opaque to CSE.
+  @debug
   fun toString(): String {
-    this.format(false)
+    Unsafe.unsafe_untracked_call(untracked () -> this.format(false))
   }
 }
 
-@allow_tracked_call
 untracked fun exceptionBacktrace(exn: Exception): ?Backtrace {
   exn.backtrace() match {
   | some @ Some _ -> some
@@ -238,7 +227,6 @@ base class Exception uses HasClassName {
     None()
   }
 
-  @allow_tracked_call
   untracked fun format(includeBacktrace: Bool = true): String {
     out = mutable Vector[];
     cur: ?Exception = Some(this);
