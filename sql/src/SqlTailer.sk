@@ -393,7 +393,6 @@ module SKStore;
 
 // Untracked because it writes the notification file: the write IS the
 // notification, so two identical calls must not be merged into one.
-@allow_tracked_call
 @cpp_extern("SKIP_notify")
 @no_alloc
 untracked native fun unixNotify(String, Int32): Int32;
@@ -473,7 +472,12 @@ class NMultipleDirs(
 
       file.close()
     | NNotify{fileName} ->
-      _ = unixNotify(fileName, Int32::truncate(start.value))
+      // TODO(#242): drop explicit crossing once SKStore.CmdKind.notify
+      // is untracked.
+      notificationTick = Int32::truncate(start.value);
+      _ = Unsafe.unsafe_untracked_call(untracked () ->
+        unixNotify(fileName, notificationTick)
+      )
     | NTail() ->
       cond = unfreezeCond(sub.cond);
       _ = condBroadcast(cond)
