@@ -3220,14 +3220,21 @@ fun type_parameter(
   tp: A.Type_parameter,
 ): (Env, A.Type_parameter) {
   (variance, ident, name, ty) = tp;
+  // Bind the parameter before expanding its constraint types so
+  // self-referential (F-bounded) constraints resolve the parameter itself,
+  // shadowing any outer parameter of the same name. `type_name` preresolves
+  // tparam references against this environment, so this mirrors
+  // SkipNaming.type_parameter, which binds before naming the constraint.
+  env1 = env with {
+    tparams => env.tparams.set(name.i1, (variance, ident, name, ty)),
+  };
   tparam = (
     variance,
     ident,
     name,
-    ty.map((l -> l.map(cur1 -> type(context, env, cur1)))),
+    ty.map((l -> l.map(cur1 -> type(context, env1, cur1)))),
   );
-  tparams = env.tparams.set(name.i1, tparam);
-  (env with {tparams}, tparam)
+  (env1 with {tparams => env1.tparams.set(name.i1, tparam)}, tparam)
 }
 
 fun when_params(

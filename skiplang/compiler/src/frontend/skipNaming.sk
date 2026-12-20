@@ -3495,12 +3495,16 @@ fun type_parameter(
   tp: A.Type_parameter,
 ): (Env, N.Type_parameter) {
   (var, ident, name, ty) = tp;
+  // Bind the parameter before naming its constraint so self-referential
+  // (F-bounded) constraints like `A: Shrinkable<A>` resolve the parameter
+  // itself, shadowing any outer parameter of the same name. Later parameters
+  // stay out of scope, so forward references remain rejected.
+  !env.tparams = tparam_add(env.tparams, tp);
   tya = ty match {
   | None() -> Array[]
   | Some(tyl) ->
     tylist(context, acc, env with {is_constraint_position => true}, tyl)
   };
-  !env.tparams = tparam_add(env.tparams, tp);
   (env, (var, ident, name, tya))
 }
 

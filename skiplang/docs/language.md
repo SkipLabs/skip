@@ -261,6 +261,7 @@ base class Expr {
 ### Generics, Constraints & Method `when` Clauses
 
 - Bounds use `:` and `&`: `fun sort<T: Orderable & Show>(xs: Array<T>): Array<T>`.
+- A type parameter's bounds may reference the parameter itself (F-bounded constraints, e.g. `fun f<A: Shrinkable<A>>(a: A)`) and any earlier parameter in the same list; later parameters are out of scope, so forward references (including mutually recursive bounds) are rejected.
 - **Constraint-only keywords**:
   - `frozen` — deeply immutable (contains no mutable references anywhere).
   - `nonNullable` — excludes `Option` (`?T`).
