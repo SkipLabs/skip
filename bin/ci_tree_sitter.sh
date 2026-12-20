@@ -31,11 +31,21 @@ done
 cd skiplang/tree-sitter-skip
 
 if ! $rust_only; then
-  npm install --no-audit --no-fund
-  npx tree-sitter init --update
-  npx tree-sitter generate
-  npx tree-sitter test
-  git ls-files '../../*.sk' | grep -v 'invalid_tests/' | xargs npx tree-sitter parse --quiet --stat
+  ts_cmd=(npx tree-sitter)
+  req_mm=$(jq -r '.devDependencies["tree-sitter-cli"] // ""' package.json 2>/dev/null | sed -E 's/^[^0-9]*([0-9]+\.[0-9]+).*/\1/' || true)
+  if [ -n "$req_mm" ] && command -v tree-sitter >/dev/null 2>&1; then
+    inst_ver=$(tree-sitter --version 2>/dev/null | awk '{print $2}' || true)
+    if [[ "$inst_ver" == "${req_mm}."* ]]; then
+      ts_cmd=(tree-sitter)
+    fi
+  fi
+  if [ "${ts_cmd[0]}" = "npx" ]; then
+    npm install --no-audit --no-fund
+  fi
+  "${ts_cmd[@]}" init --update
+  "${ts_cmd[@]}" generate
+  "${ts_cmd[@]}" test
+  git ls-files '../../*.sk' | grep -v 'invalid_tests/' | xargs "${ts_cmd[@]}" parse --quiet --stat
 fi
 
 if command -v cargo >/dev/null 2>&1; then

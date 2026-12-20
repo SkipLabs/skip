@@ -60,6 +60,9 @@ COMPILER_AUX_WORKSPACE_ARCHIVE = (
 )
 STAGE0_WORKSPACE_ARCHIVE = ".buildkite-artifacts/stage0-workspace.tar.gz"
 TREE_SITTER_CRATE_ARCHIVE = ".buildkite-artifacts/tree-sitter-skip-crate.tar.gz"
+# Use parallel pigz when available in the CI image, falling back to gzip -1 so
+# archives remain standard .tar.gz readable by every image (e.g. rust:1.99).
+GZIP_FAST_PIPE = "(command -v pigz >/dev/null 2>&1 && pigz -1 || gzip -1)"
 WORKSPACE_PATHS = [
     "skiplang/compiler/stage1/bin/skc",
     "skiplang/compiler/stage1/lib",
@@ -425,7 +428,7 @@ JOBS: dict[str, dict[str, Any]] = {
                 "--exclude=skiplang/tree-sitter-skip/node_modules "
                 "--exclude=skiplang/tree-sitter-skip/target "
                 "skiplang/tree-sitter-skip bin/ci_tree_sitter.sh "
-                f"| gzip -1 > {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)}"
+                f"| {GZIP_FAST_PIPE} > {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)}"
             ),
         ],
     },
@@ -548,10 +551,16 @@ def warden_checkout_lines() -> list[str]:
     ]
 
 
+LIBBACKTRACE_MIRROR = "/opt/git-mirrors/libbacktrace.git"
+LIBBACKTRACE_SUBMODULE_CMD = (
+    "git submodule update --init --depth=1 "
+    f"$([ -d {LIBBACKTRACE_MIRROR} ] && echo --reference {LIBBACKTRACE_MIRROR}) "
+    "skiplang/prelude/libbacktrace"
+)
+
+
 def libbacktrace_submodule_lines() -> list[str]:
-    return [
-        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace",
-    ]
+    return [LIBBACKTRACE_SUBMODULE_CMD]
 
 
 def warden_submodule_lines() -> list[str]:
@@ -604,9 +613,7 @@ def parallel_workspace_fetch_lines(
     lines: list[str] = []
     pids: list[str] = []
     if submodules_mode == "libbacktrace":
-        lines.append(
-            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace &"
-        )
+        lines.append(f"{LIBBACKTRACE_SUBMODULE_CMD} &")
         lines.append("_p_sub=$!")
         pids.append("$_p_sub")
     else:
@@ -1196,7 +1203,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(WORKSPACE_PATHS)
         cmds.append(
-            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(WORKSPACE_ARCHIVE)}"
+            f"tar -cf - \\\n  {tar_paths} | {GZIP_FAST_PIPE} > {shlex.quote(WORKSPACE_ARCHIVE)}"
         )
     if job.get("produces_aux_workspace"):
         archive_parent = str(Path(COMPILER_AUX_WORKSPACE_ARCHIVE).parent)
@@ -1204,7 +1211,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(COMPILER_AUX_WORKSPACE_PATHS)
         cmds.append(
-            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}"
+            f"tar -cf - \\\n  {tar_paths} | {GZIP_FAST_PIPE} > {shlex.quote(COMPILER_AUX_WORKSPACE_ARCHIVE)}"
         )
     if job.get("produces_stage0_workspace"):
         archive_parent = str(Path(STAGE0_WORKSPACE_ARCHIVE).parent)
@@ -1212,7 +1219,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append("shopt -s nullglob")
         tar_paths = " \\\n  ".join(STAGE0_WORKSPACE_PATHS)
         cmds.append(
-            f"tar -cf - \\\n  {tar_paths} | gzip -1 > {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}"
+            f"tar -cf - \\\n  {tar_paths} | {GZIP_FAST_PIPE} > {shlex.quote(STAGE0_WORKSPACE_ARCHIVE)}"
         )
 
     return _base_step(

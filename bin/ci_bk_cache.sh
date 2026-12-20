@@ -145,15 +145,53 @@ get_access_token() {
   printf '%s' "$access_token"
 }
 
-# Pick the most recently modified .tar.gz blob name from Azure List Blobs XML.
+# Choose archive codec: prefer multi-threaded zstd when available (4-5x faster
+# decompression and smaller blobs than gzip), falling back transparently to
+# gzip when zstd is absent (or forced via BK_CACHE_CODEC=gzip).
+cache_codec() {
+  case "${BK_CACHE_CODEC:-auto}" in
+    zstd)
+      if command -v zstd >/dev/null 2>&1; then
+        printf 'zstd'
+      else
+        printf 'gzip'
+      fi
+      ;;
+    gzip)
+      printf 'gzip'
+      ;;
+    auto | '')
+      if command -v zstd >/dev/null 2>&1; then
+        printf 'zstd'
+      else
+        printf 'gzip'
+      fi
+      ;;
+    *)
+      printf 'gzip'
+      ;;
+  esac
+}
+
+codec_ext() {
+  if [ "$1" = "zstd" ]; then printf '.tar.zst'; else printf '.tar.gz'; fi
+}
+
+codec_content_type() {
+  if [ "$1" = "zstd" ]; then printf 'application/zstd'; else printf 'application/gzip'; fi
+}
+
+# Pick the most recently modified cache blob name from Azure List Blobs XML.
+# Accepts .tar.zst (when zstd is available) and .tar.gz for seamless rollout.
 select_newest_fallback_blob() {
-  local xml_file="$1" prefix="$2"
-  python3 - "$xml_file" "$prefix" <<'PY'
+  local xml_file="$1" prefix="$2" allow_zst="${3:-0}"
+  python3 - "$xml_file" "$prefix" "$allow_zst" <<'PY'
 import email.utils
 import sys
 import xml.etree.ElementTree as ET
 
-xml_path, prefix = sys.argv[1], sys.argv[2]
+xml_path, prefix, allow_zst = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+suffixes = (".tar.zst", ".tar.gz") if allow_zst else (".tar.gz",)
 try:
     root = ET.parse(xml_path).getroot()
 except Exception:
@@ -163,7 +201,7 @@ best_ts = None
 best_name = ""
 for blob in root.findall(".//Blob"):
     name = (blob.findtext("Name") or "").strip()
-    if not name.startswith(prefix) or not name.endswith(".tar.gz"):
+    if not name.startswith(prefix) or not name.endswith(suffixes):
         continue
     lm_text = (blob.findtext("Properties/Last-Modified") or "").strip()
     try:
@@ -181,12 +219,19 @@ PY
 
 # Validate archive entries and extract atomically into <dest_dir>.
 extract_archive() {
-  local archive="$1" dest_dir="$2"
+  local archive="$1" dest_dir="$2" ext="${3:-.tar.gz}"
   local listing entry dest_parent stage_dir
 
-  if ! listing=$(tar -tzf "$archive" 2>/dev/null); then
-    log "WARNING: corrupt or unreadable cache archive; skipping extraction"
-    return 1
+  if [ "$ext" = ".tar.zst" ]; then
+    if ! listing=$(tar --use-compress-program="zstd -dc" -tf "$archive" 2>/dev/null); then
+      log "WARNING: corrupt or unreadable cache archive; skipping extraction"
+      return 1
+    fi
+  else
+    if ! listing=$(tar -tzf "$archive" 2>/dev/null); then
+      log "WARNING: corrupt or unreadable cache archive; skipping extraction"
+      return 1
+    fi
   fi
 
   while IFS= read -r entry; do
@@ -207,10 +252,18 @@ extract_archive() {
   mkdir -p "$dest_parent"
   stage_dir=$(mktemp -d "${dest_parent}/.bk-cache-stage.XXXXXX")
 
-  if ! tar -xzf "$archive" --no-same-owner -C "$stage_dir" 2>/dev/null; then
-    rm -rf "$stage_dir"
-    log "WARNING: failed to extract cache archive into staging directory"
-    return 1
+  if [ "$ext" = ".tar.zst" ]; then
+    if ! tar --use-compress-program="zstd -dc" -xf "$archive" --no-same-owner -C "$stage_dir" 2>/dev/null; then
+      rm -rf "$stage_dir"
+      log "WARNING: failed to extract cache archive into staging directory"
+      return 1
+    fi
+  else
+    if ! tar -xzf "$archive" --no-same-owner -C "$stage_dir" 2>/dev/null; then
+      rm -rf "$stage_dir"
+      log "WARNING: failed to extract cache archive into staging directory"
+      return 1
+    fi
   fi
 
   if [ ! -e "$dest_dir" ]; then
@@ -265,11 +318,14 @@ cmd_restore() {
 
   local container_url="${BK_CACHE_CONTAINER_URL%/}"
   local api_version="${BK_CACHE_API_VERSION:-$DEFAULT_API_VERSION}"
-  local tmp_dir archive list_xml http_code list_code fallback_blob sz
+  local codec ext allow_zst tmp_dir archive list_xml http_code list_code fallback_blob fb_ext fb_key sz
+  codec=$(cache_codec)
+  ext=$(codec_ext "$codec")
+  allow_zst=$([ "$codec" = "zstd" ] && echo 1 || echo 0)
   tmp_dir=$(mktemp -d)
   # shellcheck disable=SC2064 # expand tmp_dir now so RETURN trap cleans up this call's dir
   trap "rm -rf '$tmp_dir'" RETURN
-  archive="${tmp_dir}/cache.tar.gz"
+  archive="${tmp_dir}/cache${ext}"
   list_xml="${tmp_dir}/list.xml"
 
   http_code=$(curl -sS --connect-timeout 15 --max-time 300 \
@@ -277,11 +333,25 @@ cmd_restore() {
     -H "x-ms-version: ${api_version}" \
     -o "$archive" \
     -w '%{http_code}' \
-    "${container_url}/${key}.tar.gz" 2>/dev/null) || http_code="000"
+    "${container_url}/${key}${ext}" 2>/dev/null) || http_code="000"
+
+  # Seamless transition: if zstd blob does not exist yet, fall back to any
+  # existing .tar.gz blob for the same exact key before prefix fallback.
+  local got_ext="$ext"
+  if [ "$http_code" = "404" ] && [ "$ext" = ".tar.zst" ]; then
+    got_ext=".tar.gz"
+    archive="${tmp_dir}/cache.tar.gz"
+    http_code=$(curl -sS --connect-timeout 15 --max-time 300 \
+      -H "Authorization: Bearer ${token}" \
+      -H "x-ms-version: ${api_version}" \
+      -o "$archive" \
+      -w '%{http_code}' \
+      "${container_url}/${key}.tar.gz" 2>/dev/null) || http_code="000"
+  fi
 
   if [ "$http_code" = "200" ]; then
     sz=$(human_size "$(file_size "$archive")")
-    if extract_archive "$archive" "$dest_dir"; then
+    if extract_archive "$archive" "$dest_dir" "$got_ext"; then
       log "restored ${key} (${sz}) -> ${dest_dir}"
     fi
     return 0
@@ -297,8 +367,16 @@ cmd_restore() {
       2>/dev/null) || list_code="000"
 
     if [ "$list_code" = "200" ]; then
-      fallback_blob=$(select_newest_fallback_blob "$list_xml" "$fallback_prefix")
+      fallback_blob=$(select_newest_fallback_blob "$list_xml" "$fallback_prefix" "$allow_zst")
       if [ -n "$fallback_blob" ] && validate_key "$fallback_blob"; then
+        if [[ "$fallback_blob" == *.tar.zst ]]; then
+          fb_ext=".tar.zst"
+          fb_key="${fallback_blob%.tar.zst}"
+        else
+          fb_ext=".tar.gz"
+          fb_key="${fallback_blob%.tar.gz}"
+        fi
+        archive="${tmp_dir}/fallback${fb_ext}"
         rm -f "$archive"
         http_code=$(curl -sS --connect-timeout 15 --max-time 300 \
           -H "Authorization: Bearer ${token}" \
@@ -308,8 +386,8 @@ cmd_restore() {
           "${container_url}/${fallback_blob}" 2>/dev/null) || http_code="000"
         if [ "$http_code" = "200" ]; then
           sz=$(human_size "$(file_size "$archive")")
-          if extract_archive "$archive" "$dest_dir"; then
-            log "restored fallback ${fallback_blob%.tar.gz} for ${key} (${sz}) -> ${dest_dir}"
+          if extract_archive "$archive" "$dest_dir" "$fb_ext"; then
+            log "restored fallback ${fb_key} for ${key} (${sz}) -> ${dest_dir}"
           fi
           return 0
         fi
@@ -381,8 +459,11 @@ cmd_save() {
 
   local container_url="${BK_CACHE_CONTAINER_URL%/}"
   local api_version="${BK_CACHE_API_VERSION:-$DEFAULT_API_VERSION}"
-  local blob_url="${container_url}/${key}.tar.gz"
-  local head_code put_code tmp_dir archive resp_file sz
+  local codec ext ctype blob_url head_code put_code tmp_dir archive resp_file sz
+  codec=$(cache_codec)
+  ext=$(codec_ext "$codec")
+  ctype=$(codec_content_type "$codec")
+  blob_url="${container_url}/${key}${ext}"
 
   head_code=$(curl -sS --connect-timeout 10 --max-time 30 \
     -I \
@@ -404,12 +485,19 @@ cmd_save() {
   tmp_dir=$(mktemp -d)
   # shellcheck disable=SC2064 # expand tmp_dir now so RETURN trap cleans up this call's dir
   trap "rm -rf '$tmp_dir'" RETURN
-  archive="${tmp_dir}/cache.tar.gz"
+  archive="${tmp_dir}/cache${ext}"
   resp_file="${tmp_dir}/resp"
 
-  if ! (tar -cf - -C "$base_dir" -- "${existing[@]}" 2>/dev/null | gzip -1 >"$archive"); then
-    log "WARNING: failed to pack archive for ${key}; skipping upload"
-    return 0
+  if [ "$codec" = "zstd" ]; then
+    if ! (tar -cf - -C "$base_dir" -- "${existing[@]}" 2>/dev/null | zstd -q -T0 -1 -o "$archive"); then
+      log "WARNING: failed to pack archive for ${key}; skipping upload"
+      return 0
+    fi
+  else
+    if ! (tar -cf - -C "$base_dir" -- "${existing[@]}" 2>/dev/null | gzip -1 >"$archive"); then
+      log "WARNING: failed to pack archive for ${key}; skipping upload"
+      return 0
+    fi
   fi
 
   sz=$(human_size "$(file_size "$archive")")
@@ -418,7 +506,7 @@ cmd_save() {
     -H "Authorization: Bearer ${token}" \
     -H "x-ms-version: ${api_version}" \
     -H "x-ms-blob-type: BlockBlob" \
-    -H "Content-Type: application/gzip" \
+    -H "Content-Type: ${ctype}" \
     -H "If-None-Match: *" \
     --upload-file "$archive" \
     -o "$resp_file" \
@@ -439,7 +527,7 @@ cmd_save() {
   return 0
 }
 
-# Check whether <key>.tar.gz already exists in the Azure Blob container.
+# Check whether <key> already exists in the Azure Blob container.
 # Exit codes:
 #   0  blob exists (HTTP 200)
 #   1  blob confirmed absent (HTTP 404)
@@ -463,8 +551,10 @@ cmd_exists() {
 
   local container_url="${BK_CACHE_CONTAINER_URL%/}"
   local api_version="${BK_CACHE_API_VERSION:-$DEFAULT_API_VERSION}"
-  local blob_url="${container_url}/${key}.tar.gz"
-  local head_code
+  local codec ext blob_url head_code
+  codec=$(cache_codec)
+  ext=$(codec_ext "$codec")
+  blob_url="${container_url}/${key}${ext}"
 
   head_code=$(curl -sS --connect-timeout 10 --max-time 30 \
     -I \
@@ -473,6 +563,16 @@ cmd_exists() {
     -o /dev/null \
     -w '%{http_code}' \
     "$blob_url" 2>/dev/null) || head_code="000"
+
+  if [ "$head_code" = "404" ] && [ "$ext" = ".tar.zst" ]; then
+    head_code=$(curl -sS --connect-timeout 10 --max-time 30 \
+      -I \
+      -H "Authorization: Bearer ${token}" \
+      -H "x-ms-version: ${api_version}" \
+      -o /dev/null \
+      -w '%{http_code}' \
+      "${container_url}/${key}.tar.gz" 2>/dev/null) || head_code="000"
+  fi
 
   case "$head_code" in
     200) return 0 ;;
@@ -565,7 +665,7 @@ if [[ "$url" == *"comp=list"* ]]; then
   prefix="${url##*prefix=}"
   {
     printf '<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>'
-    for f in "$TEST_BLOB_STORE/${prefix}"*.tar.gz; do
+    for f in "$TEST_BLOB_STORE/${prefix}"*.tar.zst "$TEST_BLOB_STORE/${prefix}"*.tar.gz; do
       [ -f "$f" ] || continue
       name=$(basename "$f")
       lm=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' "$TEST_BLOB_STORE/_mtimes.txt" 2>/dev/null || true)
@@ -618,6 +718,7 @@ STUB
     "BK_AZURE_CLIENT_ID=test-client-id"
     "BK_CACHE_CONTAINER_URL=https://mistralaibkcacheswe.blob.core.windows.net/test"
     "BK_CACHE_TOKEN_FILE=${td}/token-cache"
+    "BK_CACHE_CODEC=gzip"
   )
 
   # 1. Graceful no-op when BK_AZURE_CLIENT_ID is empty/unset.
@@ -766,6 +867,28 @@ PY
     return 1
   fi
   echo "ok   bearer token cache reuses valid token and refreshes when expired"
+
+  # 14. zstd codec save/restore and seamless .tar.gz fallback when zstd is installed.
+  if command -v zstd >/dev/null 2>&1; then
+    local zstd_env=(
+      "${run_env[@]}"
+      "BK_AZURE_CLIENT_ID=test-client-id"
+      "BK_CACHE_CONTAINER_URL=https://mistralaibkcacheswe.blob.core.windows.net/test"
+      "BK_CACHE_TOKEN_FILE=${td}/token-cache"
+      "BK_CACHE_CODEC=zstd"
+    )
+    env "${zstd_env[@]}" "$self" save zst-v1 -C "$td/src_dir" . 2>/dev/null
+    [ -f "$store/zst-v1.tar.zst" ] || { echo "FAIL zstd save did not upload .tar.zst" >&2; return 1; }
+    env "${zstd_env[@]}" "$self" restore zst-v1 "$td/zst_restored" 2>/dev/null
+    [ "$(cat "$td/zst_restored/sub/data.txt")" = "hello-cache" ] || { echo "FAIL zstd restore content" >&2; return 1; }
+    # Exact-key fallback from .tar.zst miss to existing legacy .tar.gz blob:
+    env "${zstd_env[@]}" "$self" restore key-v1-abc "$td/zst_legacy" 2>/dev/null
+    [ "$(cat "$td/zst_legacy/sub/data.txt")" = "hello-cache" ] || { echo "FAIL zstd->gz fallback restore" >&2; return 1; }
+    env "${zstd_env[@]}" "$self" exists key-v1-abc 2>/dev/null || { echo "FAIL zstd exists legacy gz" >&2; return 1; }
+    echo "ok   zstd codec save/restore + transparent legacy .tar.gz fallback"
+  else
+    echo "ok   zstd codec fallback skipped (zstd binary not installed)"
+  fi
 
   echo "ci_bk_cache.sh --selftest: all passed"
 }

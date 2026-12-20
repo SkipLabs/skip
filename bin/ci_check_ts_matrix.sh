@@ -149,20 +149,42 @@ t_locked_start=$SECONDS
 CHECK_TS_JOBS="$LOCKED_JOBS" SKIP_LINT=1 bin/check-ts.sh >"$tmp/locked-tc.log" 2>&1 &
 locked_tc_pid=$!
 
-# Install each matrix TypeScript version sequentially (keeping ~/.npm access
-# serialized) and launch its isolated typecheck worker immediately.
+# Reuse a pre-baked TypeScript prefix under /opt/ts-matrix/<major>.<minor>
+# when its installed version satisfies `~<major>.<minor>.0`; otherwise install
+# into $tmp sequentially (keeping ~/.npm access serialized).
+find_prebaked_ts_prefix() {
+  local range="$1" mm prebaked ver
+  if [[ "$range" =~ ^~([0-9]+\.[0-9]+)\.0$ ]]; then
+    mm="${BASH_REMATCH[1]}"
+    prebaked="/opt/ts-matrix/${mm}"
+    if [ -x "$prebaked/node_modules/.bin/tsc" ] && \
+       [ -f "$prebaked/node_modules/typescript/package.json" ]; then
+      ver=$(jq -r '.version // ""' "$prebaked/node_modules/typescript/package.json" 2>/dev/null || true)
+      if [[ "$ver" == "${mm}."* ]]; then
+        printf '%s' "$prebaked"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
 RANGES=('~5.8.0' '~6.0.0' '~7.0.0')
 matrix_pids=()
 matrix_install_rcs=()
 
 for i in "${!RANGES[@]}"; do
   range="${RANGES[$i]}"
-  ts_prefix="$tmp/ts-$i"
   ws_dir="$tmp/ws-$i"
-  mkdir -p "$ts_prefix"
   install_rc=0
-  npm install --prefix "$ts_prefix" --no-save --ignore-scripts --no-audit --no-fund \
-    "typescript@$range" >"$tmp/matrix-$i.log" 2>&1 || install_rc=$?
+  if ts_prefix=$(find_prebaked_ts_prefix "$range"); then
+    printf 'Using pre-baked TypeScript prefix %s for %s\n' "$ts_prefix" "$range" >"$tmp/matrix-$i.log"
+  else
+    ts_prefix="$tmp/ts-$i"
+    mkdir -p "$ts_prefix"
+    npm install --prefix "$ts_prefix" --no-save --ignore-scripts --no-audit --no-fund \
+      "typescript@$range" >"$tmp/matrix-$i.log" 2>&1 || install_rc=$?
+  fi
   matrix_install_rcs+=("$install_rc")
   if [ "$install_rc" -eq 0 ]; then
     stage_ts_workspace "$ws_dir" "$ts_prefix"

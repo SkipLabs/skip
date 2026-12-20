@@ -84,6 +84,44 @@ RUN --mount=type=bind,source=./bin/apt-install.sh,target=/tmp/apt-install.sh \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     /tmp/apt-install.sh skipruntime-deps other-CI-tools other-dev-tools
 
+# Pre-install pinned JS/TS CI tools so fast-checks and check-ts avoid per-run
+# npm/npx downloads while automatically falling back if package.json or
+# ci_check_ts_matrix.sh bumps a version.
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g --ignore-scripts --no-audit --no-fund prettier@3.4.1 && \
+    mkdir -p /opt/ts-matrix/5.8 /opt/ts-matrix/6.0 /opt/ts-matrix/7.0 && \
+    npm install --prefix=/opt/ts-matrix/5.8 --no-save --ignore-scripts --no-audit --no-fund typescript@5.8.3 && \
+    npm install --prefix=/opt/ts-matrix/6.0 --no-save --ignore-scripts --no-audit --no-fund typescript@6.0.3 && \
+    npm install --prefix=/opt/ts-matrix/7.0 --no-save --ignore-scripts --no-audit --no-fund typescript@7.0.2
+
+# Pre-install the pinned tree-sitter CLI binary from GitHub Releases with
+# SHA256 verification (avoiding npm lifecycle scripts) so tree-sitter-skip
+# skips per-run `npm install` while falling back if package.json bumps.
+# To update the pins: ./bin/update_docker_checksums.sh --apply
+ARG TREE_SITTER_AMD64_SHA256=7ed56d152c52437397b9fcaa43cf341f49933cecc1ca291843f0d347c6e2cb3a
+ARG TREE_SITTER_ARM64_SHA256=34fcc5c4fa7bdd2058a2a45a03b6eb9a49b03a93b6d52ec750f99b1516d98d33
+RUN set -e; \
+    case "$TARGETARCH" in \
+      amd64) ts_arch=x64; ts_sha="${TREE_SITTER_AMD64_SHA256}" ;; \
+      arm64) ts_arch=arm64; ts_sha="${TREE_SITTER_ARM64_SHA256}" ;; \
+      *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    wget -q --tries=3 \
+      "https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.2/tree-sitter-linux-${ts_arch}.gz" \
+      -O /tmp/tree-sitter.gz; \
+    echo "${ts_sha}  /tmp/tree-sitter.gz" | sha256sum -c -; \
+    gunzip -c /tmp/tree-sitter.gz > /usr/local/bin/tree-sitter; \
+    chmod +x /usr/local/bin/tree-sitter; \
+    rm -f /tmp/tree-sitter.gz
+
+# Pre-bake a bare mirror of the public libbacktrace submodule (~2.5 MiB) so
+# Buildkite's 24 libbacktrace submodule checkouts reuse local git objects via
+# `--reference /opt/git-mirrors/libbacktrace.git` instead of re-fetching from
+# GitHub on every pod.
+RUN mkdir -p /opt/git-mirrors && \
+    git clone --bare https://github.com/ianlancetaylor/libbacktrace.git \
+      /opt/git-mirrors/libbacktrace.git
+
 FROM skip-base AS skip
 
 COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/

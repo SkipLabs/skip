@@ -28,6 +28,8 @@ fi
 # dockerfile|ARG name|download url
 ENTRIES=(
     "sql/Dockerfile|GRADLE_SHA256|https://services.gradle.org/distributions/gradle-9.6.1-bin.zip"
+    "Dockerfile|TREE_SITTER_AMD64_SHA256|https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.2/tree-sitter-linux-x64.gz"
+    "Dockerfile|TREE_SITTER_ARM64_SHA256|https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.2/tree-sitter-linux-arm64.gz"
 )
 
 status=0
