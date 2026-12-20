@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Generate the Buildkite multi-arch CI image publish pipeline for mistralai/skip.
 
-Publishes only the internal `ci-image` bake target to
-`mistralaishared.azurecr.io/skip/ci:<YYYYMMDD>-<sha>` and `:latest` when any
-Docker image input changed since the previous commit, or when forced via
+Publishes the `ci-image` bake target as `:latest` / `:<YYYYMMDD>-<sha>` and the
+slim `skip` bake target as `:core` / `:core-<YYYYMMDD>-<sha>` on the same ACR
+repository (`mistralaishared.azurecr.io/skip/ci`) when any Docker image input
+changed since the previous commit, or when forced via
 `SKIP_DOCKER_PUBLISH_FORCE=1` or a manual Buildkite rebuild.
 
 Usage:
-  .buildkite/generate_docker_publish.py [--base <ref>] [--force] [--retag-latest <tag-or-digest>]
+  .buildkite/generate_docker_publish.py [--base <ref>] [--force] [--retag-latest <tag-or-digest>] [--retag-target <tag>]
 """
 
 from __future__ import annotations
@@ -31,7 +32,14 @@ WARDEN_SECRET = "X_PRIVATE_ACCESS_STAGING"
 
 ACR_REGISTRY = "mistralaishared.azurecr.io"
 CI_IMAGE_REPO = f"{ACR_REGISTRY}/skip/ci"
-BAKE_TARGET = "ci-image"
+# Bake targets published into CI_IMAGE_REPO as `(bake_target, mutable_tag)`
+# pairs in a single `docker buildx bake` invocation per architecture. `skip`
+# (`skip-base` + `skiplang-toolchain`) is a strict subset of `ci-image`'s
+# build graph, so building both together shares the entire base/toolchain build.
+PUBLISH_TARGETS: tuple[tuple[str, str], ...] = (
+    ("ci-image", "latest"),
+    ("skip", "core"),
+)
 
 AZURE_TENANT_ID = "4fbc1168-2984-4d17-af19-ac5138c2378e"
 AZURE_CLIENT_ID = "be2c25be-5474-40bd-8bd1-38c9388ab8f1"
@@ -64,10 +72,10 @@ ARCH_MATRIX: list[dict[str, str]] = [
     },
 ]
 
-# Paths whose changes affect the `ci-image` target (matching the legacy
-# `.github/workflows/docker-publish.yml` paths filter for `ci-image`, plus
-# Buildkite publish plumbing). `skiplang/compiler/bootstrap` is a submodule
-# gitlink (mode 160000), so match the path itself.
+# Paths whose changes affect `ci-image` (and its strict subset `skip`),
+# matching the legacy `.github/workflows/docker-publish.yml` paths filter for
+# `ci-image` plus Buildkite publish plumbing. `skiplang/compiler/bootstrap` is
+# a submodule gitlink (mode 160000), so match the path itself.
 DOCKER_INPUT_PATHSPECS: list[str] = [
     "skiplang/prelude",
     ":(exclude)skiplang/prelude/tests",
@@ -283,7 +291,7 @@ def _kubernetes_plugins(
     sidecars: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     k8s: dict[str, Any] = {}
-    if image.endswith(":latest"):
+    if image.endswith((":latest", ":core")):
         k8s["podSpecPatch"] = {
             "containers": [{"name": "container-0", "imagePullPolicy": "Always"}]
         }
@@ -296,6 +304,10 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
     arch = spec["arch"]
     platform = spec["platform"]
     meta_out = f"{META_ARTIFACT_DIR}/{arch}.json"
+    target_flags = " ".join(
+        f"--target {shlex.quote(f'{target}:{tag}')}"
+        for target, tag in PUBLISH_TARGETS
+    )
 
     cmd_lines = [
         "set -euo pipefail",
@@ -308,7 +320,7 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
         'docker buildx create --name ci-buildkit --driver remote "$BUILDKIT_HOST" --use',
         (
             "bin/ci_docker_publish.sh build-arch "
-            f"--target {shlex.quote(BAKE_TARGET)} "
+            f"{target_flags} "
             f"--image {shlex.quote(CI_IMAGE_REPO)} "
             f"{shlex.quote(arch)} {shlex.quote(platform)} "
             f"{shlex.quote(meta_out)}"
@@ -316,7 +328,7 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
     ]
 
     return {
-        "label": f":docker: Build & push ci-image ({arch})",
+        "label": f":docker: Build & push ci-image + skip ({arch})",
         "key": f"build-{arch}",
         "timeout_in_minutes": 60,
         "env": {
@@ -361,7 +373,7 @@ def build_merge_step(image: str) -> dict[str, Any]:
     ]
 
     step: dict[str, Any] = {
-        "label": ":docker: Merge multi-arch ci-image manifest",
+        "label": ":docker: Merge multi-arch ci-image + skip manifests",
         "key": "merge",
         "depends_on": deps,
         "timeout_in_minutes": 15,
@@ -411,19 +423,36 @@ _RETAG_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _RETAG_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 
-def _validate_retag_source(source: str) -> str:
-    src = source.strip()
-    if _RETAG_DIGEST_RE.fullmatch(src):
-        return src
-    if src != "latest" and _RETAG_TAG_RE.fullmatch(src):
-        return src
+def _validate_retag_target(target_tag: str) -> str:
+    tag = target_tag.strip()
+    if _RETAG_TAG_RE.fullmatch(tag):
+        return tag
     raise ValueError(
-        f"RETAG_LATEST_SOURCE must be a non-'latest' tag or sha256 digest (got {source!r})"
+        f"RETAG_TARGET_TAG must be a valid OCI tag (got {target_tag!r})"
     )
 
 
-def build_retag_latest_step(image: str, source: str) -> dict[str, Any]:
-    validated = _validate_retag_source(source)
+def _validate_retag_source(source: str, target_tag: str = "latest") -> str:
+    src = source.strip()
+    if _RETAG_DIGEST_RE.fullmatch(src):
+        return src
+    if src != target_tag and _RETAG_TAG_RE.fullmatch(src):
+        return src
+    raise ValueError(
+        f"RETAG_LATEST_SOURCE must be a non-{target_tag!r} tag or sha256 digest (got {source!r})"
+    )
+
+
+def build_retag_latest_step(
+    image: str, source: str, target_tag: str = "latest"
+) -> dict[str, Any]:
+    validated_target = _validate_retag_target(target_tag)
+    validated = _validate_retag_source(source, target_tag=validated_target)
+    tag_arg = (
+        f"--tag {shlex.quote(validated_target)} "
+        if validated_target != "latest"
+        else ""
+    )
     cmd_lines = [
         "set -euo pipefail",
         "DOCKER_CONFIG=$(mktemp -d)",
@@ -434,12 +463,13 @@ def build_retag_latest_step(image: str, source: str) -> dict[str, Any]:
         (
             "bin/ci_docker_publish.sh retag-latest "
             f"--expected-platforms {len(ARCH_MATRIX)} "
+            f"{tag_arg}"
             f"{shlex.quote(CI_IMAGE_REPO)} "
             f"{shlex.quote(validated)}"
         ),
     ]
     step: dict[str, Any] = {
-        "label": f":rewind: Retag ci-image :latest -> {validated}",
+        "label": f":rewind: Retag ci :{validated_target} -> {validated}",
         "key": "retag-latest",
         "timeout_in_minutes": 10,
         "env": {
@@ -466,6 +496,7 @@ def generate_pipeline(
     base: str | None = None,
     force: bool = False,
     retag_latest: str | None = None,
+    retag_target: str | None = None,
 ) -> dict[str, Any]:
     retag_src = (
         retag_latest
@@ -473,8 +504,17 @@ def generate_pipeline(
         else os.environ.get("RETAG_LATEST_SOURCE", "").strip()
     )
     if retag_src:
+        target_tag = (
+            retag_target
+            if retag_target is not None
+            else (os.environ.get("RETAG_TARGET_TAG", "").strip() or "latest")
+        )
         image = load_ci_image(repo_root)
-        return {"steps": [build_retag_latest_step(image, retag_src)]}
+        return {
+            "steps": [
+                build_retag_latest_step(image, retag_src, target_tag=target_tag)
+            ]
+        }
     if not should_publish(repo_root, base=base, force=force):
         return {"steps": []}
     image = load_ci_image(repo_root)
@@ -498,7 +538,12 @@ def main() -> int:
     parser.add_argument(
         "--retag-latest",
         default=None,
-        help="Retag :latest to an existing tag or sha256 digest without rebuilding",
+        help="Retag a mutable tag (default :latest) to an existing tag or sha256 digest without rebuilding",
+    )
+    parser.add_argument(
+        "--retag-target",
+        default=None,
+        help="Mutable target tag to retag with --retag-latest (default: RETAG_TARGET_TAG or latest)",
     )
     args = parser.parse_args()
 
@@ -507,6 +552,7 @@ def main() -> int:
         base=args.base,
         force=args.force,
         retag_latest=args.retag_latest,
+        retag_target=args.retag_target,
     )
     sys.stdout.write(dump_yaml(doc))
     return 0

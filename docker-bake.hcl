@@ -20,8 +20,10 @@ group "default" {
   ]
 }
 
-# The set of CI images published by Buildkite `skip-docker-publish`
+# The set of CI image repositories published by Buildkite `skip-docker-publish`
 # (.buildkite/generate_docker_publish.py) to `mistralaishared.azurecr.io/skip/*`.
+# `skip-docker-publish` publishes `ci-image` as `skip/ci:latest` and the slim
+# `skip` subset as `skip/ci:core` in the same ACR repository.
 # `bin/check_ci_images.sh` asserts that every internal CI image Buildkite pulls
 # appears here.
 group "ci" {

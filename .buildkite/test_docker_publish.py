@@ -175,7 +175,8 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
             in cmd
         )
         assert (
-            "bin/ci_docker_publish.sh build-arch --target ci-image "
+            "bin/ci_docker_publish.sh build-arch "
+            "--target ci-image:latest --target skip:core "
             "--image mistralaishared.azurecr.io/skip/ci "
             f"{arch} {plat} {gdp.META_ARTIFACT_DIR}/{arch}.json"
         ) in cmd
@@ -323,7 +324,34 @@ def test_retag_latest_mode_and_script() -> None:
         in step["command"]
     )
 
-    # Rejects literal 'latest' and invalid refs.
+    # Generator also supports retagging :core via retag_target or RETAG_TARGET_TAG.
+    doc_core = gdp.generate_pipeline(
+        REPO_ROOT,
+        retag_latest="core-20261216-fb94a27c94df",
+        retag_target="core",
+    )
+    step_core = yaml.safe_load(gdp.dump_yaml(doc_core))["steps"][0]
+    assert (
+        "bin/ci_docker_publish.sh retag-latest --expected-platforms 2 "
+        "--tag core mistralaishared.azurecr.io/skip/ci "
+        "core-20261216-fb94a27c94df" in step_core["command"]
+    )
+    assert ":core -> core-20261216-fb94a27c94df" in step_core["label"]
+
+    saved_retag_target = os.environ.get("RETAG_TARGET_TAG")
+    try:
+        os.environ["RETAG_TARGET_TAG"] = "core"
+        doc_env_core = gdp.generate_pipeline(
+            REPO_ROOT, retag_latest="core-20261216-fb94a27c94df"
+        )
+        assert "--tag core" in doc_env_core["steps"][0]["command"]
+    finally:
+        if saved_retag_target is None:
+            os.environ.pop("RETAG_TARGET_TAG", None)
+        else:
+            os.environ["RETAG_TARGET_TAG"] = saved_retag_target
+
+    # Rejects literal target tag and invalid refs/targets.
     for bad in ("latest", "bad ref", "../escape", "sha256:short"):
         try:
             gdp.generate_pipeline(REPO_ROOT, retag_latest=bad)
@@ -331,6 +359,22 @@ def test_retag_latest_mode_and_script() -> None:
             pass
         else:
             raise AssertionError(f"expected ValueError for {bad!r}")
+
+    for bad_src, bad_tgt in (
+        ("core", "core"),
+        ("core-20261216-fb94a27c94df", "bad tag"),
+        ("core-20261216-fb94a27c94df", ""),
+    ):
+        try:
+            gdp.generate_pipeline(
+                REPO_ROOT, retag_latest=bad_src, retag_target=bad_tgt
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"expected ValueError for ({bad_src!r}, {bad_tgt!r})"
+            )
 
     # End-to-end test of bin/ci_docker_publish.sh retag-latest with stubbed docker.
     script = REPO_ROOT / "bin/ci_docker_publish.sh"
