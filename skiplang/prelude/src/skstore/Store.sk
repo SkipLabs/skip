@@ -899,9 +899,14 @@ mutable class Store<Handles: frozen> private {
         },
         sync,
       );
-      forkCreated = fork
-        .map(forkName -> ensureForkFromMain(forkName, sync))
-        .default(false);
+      // TODO(#242): drop explicit crossing once Store::open becomes untracked.
+      forkCreated = fork match {
+      | Some(forkName) ->
+        Unsafe.unsafe_untracked_call(untracked () ->
+          ensureForkFromMain(forkName, sync)
+        )
+      | None() -> false
+      };
       handles = try {
         existingReuse: ?Handles = withContext(
           ctx ->
