@@ -1640,14 +1640,18 @@ mutable class ContextGraph private {
       `Unknown ContextGraph stage '${stageId}'`,
     );
     if (this.durability.isPersistent()) {
-      withNamedContext(this.slotName(stageId), optCtx ->
+      readStage = (optCtx: ?Context) ->
         optCtx match {
         | Some(ctx) -> f(ctx)
         | None() ->
           invariant_violation(
             `ContextGraph stage '${stageId}' has not been run yet`,
           )
-        }
+        };
+      slotName = this.slotName(stageId);
+      // TODO(#242): migrate ContextGraph methods to untracked.
+      Unsafe.unsafe_untracked_call(untracked () ->
+        withNamedContext(slotName, readStage)
       )
     } else {
       this.localStages.maybeGet(stageId) match {
