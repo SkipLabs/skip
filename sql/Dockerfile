@@ -26,6 +26,7 @@ ARG TARGETARCH
 # downloading the new revision.
 ARG GRADLE_SHA256=9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14
 ARG PLAYWRIGHT_VERSION=1.56.1
+ARG BUN_VERSION=1.3.14
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
@@ -39,7 +40,7 @@ RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=lo
       > /etc/apt/sources.list.d/adoptium.list; \
     apt-get update; \
     apt-get install -q -y --no-install-recommends curl sqlite3 unzip zip temurin-21-jdk; \
-    npm install -g bun; \
+    npm install -g "bun@${BUN_VERSION}"; \
     npx -y "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium firefox; \
     wait "$gradle_pid"; \
     echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c -; \
