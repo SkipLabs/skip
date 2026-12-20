@@ -460,6 +460,19 @@ untracked fun test_harness(
   // test without clear_env run as independent harnesses.
   Environ.varOpt("SKTEST_RANK") match {
   | Some(_) ->
+    // On macOS, opening a persistent heap re-execs the process from main()
+    // with ASLR disabled (palloc.c sk_disable_aslr, exposed as
+    // Runtime.ensureNoAslr). If that happens mid-test, the re-exec'd image
+    // restarts after the worker context below (SKTEST_RANK, the stdin command
+    // pipe, the in-flight test index) is already gone: it re-runs as a fresh
+    // parent harness with default args and exits 1, which the real parent
+    // surfaces as a SubprocessCrash with empty output (skip issue #257).
+    // Re-exec now instead, at worker startup before any test state exists:
+    // the re-exec'd image still sees SKTEST_RANK and re-enters this branch,
+    // where the dyld slide is already 0, so this call is then a no-op and
+    // tests can open persistent heaps mid-run without re-exec. No-op off
+    // macOS and once ASLR is already disabled.
+    Runtime.ensureNoAslr();
     worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
     | Some(s) ->
       s.trim().toIntOption() match {
