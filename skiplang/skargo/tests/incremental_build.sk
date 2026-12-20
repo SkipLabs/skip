@@ -3,7 +3,6 @@ module SkargoIncrementalBuildTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-@allow_tracked_call
 untracked fun write_file(path: String, text: String): void {
   T.expectTrue(
     System.subprocess(Array["mkdir", "-p", Path.dirname(path)])
@@ -13,7 +12,6 @@ untracked fun write_file(path: String, text: String): void {
   FileSystem.writeTextFile(path, text)
 }
 
-@allow_tracked_call
 untracked fun build(
   skargo: String,
   dir: String,
@@ -32,7 +30,6 @@ untracked fun build(
   result
 }
 
-@allow_tracked_call
 untracked fun run_probe(dir: String, expected: String): void {
   result = System.popen{
     args => Array[dir + "/target/host/dev/probe"],
@@ -42,17 +39,30 @@ untracked fun run_probe(dir: String, expected: String): void {
   T.expectEq(result.stdout, expected)
 }
 
-@allow_tracked_call
 untracked fun mtime(path: String): Int {
   FileSystem.getLastModificationTime(path)
 }
 
-@allow_tracked_call
 untracked fun contents(path: String): String {
   FileSystem.readTextFile(path)
 }
 
-@allow_tracked_call
+untracked fun contentsOf(paths: Array<String>): Array<String> {
+  result = mutable Vector[];
+  for (path in paths) {
+    result.push(contents(path))
+  };
+  result.toArray()
+}
+
+untracked fun mtimesOf(paths: Array<String>): Array<Int> {
+  result = mutable Vector[];
+  for (path in paths) {
+    result.push(mtime(path))
+  };
+  result.toArray()
+}
+
 untracked fun skargo_under_test(): ?String {
   Environ.varOpt("SKARGO_UNDER_TEST") match {
   | some @ Some _ -> some
@@ -68,7 +78,6 @@ untracked fun skargo_under_test(): ?String {
   }
 }
 
-@allow_tracked_call
 untracked fun merged_ll_modules(dir: String): Array<String> {
   FileSystem.readFilesRecursive(dir + "/target/host/dev/deps", path ->
     path.endsWith(".ll") &&
@@ -83,7 +92,7 @@ untracked fun merged_ll_modules(dir: String): Array<String> {
 // C archive bytes leave consumer LLVM untouched while real native edits
 // repackage even with unchanged Skip sources.
 @test
-fun test_incremental_native_archive_repackaging(): void {
+untracked fun test_incremental_native_archive_repackaging(): void {
   skargo = skargo_under_test() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -124,13 +133,13 @@ fun test_incremental_native_archive_repackaging(): void {
   run_probe(consumer, "1");
   modules = merged_ll_modules(consumer);
   T.expectTrue(!modules.isEmpty());
-  oldContents = modules.map(contents);
+  oldContents = contentsOf(modules);
   T.expectTrue(
     System.subprocess(Array["touch", "-t", "200001010000.00"].concat(modules))
       .fromSuccess()
       .success(),
   );
-  oldTimes = modules.map(mtime);
+  oldTimes = mtimesOf(modules);
 
   // A C comment changes the build fingerprint but not the deterministic
   // native bytes. Recomputed LLVM, if any, must remain byte-identical.
@@ -145,8 +154,8 @@ fun test_incremental_native_archive_repackaging(): void {
   );
   _ = build(skargo, consumer);
   run_probe(consumer, "1");
-  T.expectEq(modules.map(contents), oldContents);
-  T.expectEq(modules.map(mtime), oldTimes);
+  T.expectEq(contentsOf(modules), oldContents);
+  T.expectEq(mtimesOf(modules), oldTimes);
 
   // Native bytes must be repackaged even though the Skip source is unchanged.
   write_file(
@@ -165,7 +174,7 @@ fun test_incremental_native_archive_repackaging(): void {
 // `--one-shot` compiles every unit without persistent compiler state, does not
 // reuse incremental artifacts, and stays fresh.
 @test
-fun test_one_shot_build_keeps_no_state(): void {
+untracked fun test_one_shot_build_keeps_no_state(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
@@ -219,7 +228,7 @@ fun test_one_shot_build_keeps_no_state(): void {
 }
 
 @test
-fun test_one_shot_test(): void {
+untracked fun test_one_shot_test(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
@@ -271,7 +280,7 @@ fun test_one_shot_test(): void {
 }
 
 @test
-fun test_one_shot_run(): void {
+untracked fun test_one_shot_run(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
@@ -318,7 +327,7 @@ fun test_one_shot_run(): void {
 // from incremental builds: editing + building with `--one-shot` and reverting
 // must not leave a stale one-shot binary or clobber incremental `link-args`.
 @test
-fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
+untracked fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
   skargo = skargo_under_test() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -394,7 +403,7 @@ fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
 // `skargo check --release` must retain its `state.db` across a
 // `skargo build --release --one-shot` invocation in the same target dir.
 @test
-fun test_release_check_state_survives_one_shot_build(): void {
+untracked fun test_release_check_state_survives_one_shot_build(): void {
   skargo = skargo_under_test() match {
   | Some(executable) -> executable
   | None() -> return void
