@@ -439,7 +439,10 @@ pointer equality, equal-content distinct pointers, different sizes/hashes,
 early- and late-different content, deliberate hash collisions (forged header
 hash), empty strings, UTF-8 with embedded NUL/0xFF bytes, and string data
 pointers that are 4 mod 8 (wasm32 heap strings are only 4-byte aligned, so
-the 8-byte header load must use align 4).
+the 8-byte header load must use align 4). The run.sh task also asserts the
+`-O2` wasm codegen of `@SKIP_String_eq`: one `i64.load` with `p2align=2`
+(align 4) header read, never align 8, plus the `@SKIP_String_cmp`
+fallthrough.
 
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 

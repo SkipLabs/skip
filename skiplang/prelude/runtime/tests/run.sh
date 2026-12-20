@@ -846,6 +846,30 @@ define zeroext i1 @test_preamble_string_eq(ptr %a, ptr %b) {
 }
 EOF
   } > "$d/string_fastpath_wasm_caller.ll"
+  # Codegen check: at -O2 the wasm body of @SKIP_String_eq must read the
+  # 8-byte string header as one i64 load with align 4 (p2align=2) -- never
+  # align 8, since wasm32 string data pointers are only 4-byte aligned --
+  # and keep the @SKIP_String_cmp fallthrough for header-matching pairs.
+  "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
+    -wasm-enable-eh -wasm-use-legacy-eh=false \
+    -exception-model=wasm -mattr=+exception-handling \
+    -O2 -filetype=asm "$d/string_fastpath_wasm_caller.ll" \
+    -o "$d/string_fastpath_wasm_caller.s"
+  local eq_body
+  eq_body=$(awk '/^SKIP_String_eq:/{p=1} p{print} p&&/end_function/{exit}' \
+    "$d/string_fastpath_wasm_caller.s")
+  if ! printf '%s' "$eq_body" | grep -q 'i64\.load.*p2align=2'; then
+    echo "error: preamble32.ll @SKIP_String_eq has no align-4 i64 header load at -O2" >&2
+    exit 1
+  fi
+  if printf '%s' "$eq_body" | grep -q 'i64\.load.*p2align=3'; then
+    echo "error: preamble32.ll @SKIP_String_eq uses an align-8 i64 header load (unsafe on wasm32)" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$eq_body" | grep -q 'call.*SKIP_String_cmp'; then
+    echo "error: preamble32.ll @SKIP_String_eq lost its @SKIP_String_cmp fallthrough" >&2
+    exit 1
+  fi
   for runtime_test_opt in -O0 -O2; do
     "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
       -wasm-enable-eh -wasm-use-legacy-eh=false \

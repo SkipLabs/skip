@@ -273,10 +273,39 @@ declare i64 @SKIP_String_cmp(ptr captures(none), ptr captures(none)) memory(argm
 declare i64 @SKIP_String_hash(ptr captures(none)) memory(argmem: read) willreturn nounwind
 declare align 8 ptr @SKIP_Float_toString(double)
 
+; On SKIP32 (wasm32, little-endian), sk_string_t precedes the string data
+; pointer with { uint32_t size @ -8, uint32_t hash @ -4 } -- the reverse of
+; SKIP64, so the tagged hash (bit 1 always set) sits in the obj-4 slot that
+; SKIP_is_string reads as the vtable pointer (runtime.h sk_string_t;
+; Emit.sk stringSizeOffset/stringHashOffset). Heap string data pointers are
+; only 4-byte aligned on wasm32, so the 8-byte header is read as one i64 load
+; with align 4 -- the same load Emit.sk emits for StringSwitch -- yielding
+; hash << 32 | size. Equal content implies equal size and hash (the header
+; hash is a deterministic function of size + bytes), so a header mismatch
+; proves inequality; a header match falls through to the unchanged
+; SKIP_String_cmp path, which still byte-compares (hash collisions are
+; possible). The wasm32 runtime's memcmp (memory.c) is a signed byte loop
+; measured ~17-25% slower than SKIP_String_cmp's loop for full equal scans
+; under V8, so unlike preamble64.ll the fallthrough keeps SKIP_String_cmp.
 define i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) nounwind willreturn memory(argmem: read) {
-  %3 = call i64 @SKIP_String_cmp(ptr %0, ptr %1)
-  %4 = icmp eq i64 %3, 0
-  ret i1 %4
+entry:
+  %same = icmp eq ptr %0, %1
+  br i1 %same, label %ret_true, label %check_hdr
+check_hdr:
+  %h0p = getelementptr inbounds i8, ptr %0, i32 -8
+  %h1p = getelementptr inbounds i8, ptr %1, i32 -8
+  %h0 = load i64, ptr %h0p, align 4
+  %h1 = load i64, ptr %h1p, align 4
+  %hdr_eq = icmp eq i64 %h0, %h1
+  br i1 %hdr_eq, label %cmp_bytes, label %ret_false
+cmp_bytes:
+  %c = tail call i64 @SKIP_String_cmp(ptr %0, ptr %1)
+  %eq = icmp eq i64 %c, 0
+  ret i1 %eq
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
 }
 
 
