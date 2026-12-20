@@ -6275,6 +6275,31 @@ fun specialize_trait(
   }
 }
 
+/* Substitute `this` in the return type of a method type, leaving parameter
+ * types untouched. For base class parents, `this` in parameter (contravariant)
+ * position must not be specialized to the child's `this`: the parent's method
+ * can be called through a base-typed reference with any sibling subtype as
+ * argument, so narrowing the parameter type would be unsound (see
+ * invalid_tests/typechecking/this_base_trait.sk and inst_with_this.sk).
+ * In return (covariant) position, specializing `this` to the child's `this`
+ * is sound and required: without it, a return type nesting `this` inside an
+ * invariant type argument (e.g. `mutable Iterator<this>`) spuriously fails
+ * the override join (issue #260).
+ */
+fun substitute_this_in_return_type(
+  old_this_str: String,
+  p: N.Type_,
+  ty: N.Type_,
+): N.Type_ {
+  (pos, ty_) = ty;
+  ty_ match {
+  | N.Tfun(variance, ml, tyl, params, rty) ->
+    rty1 = TUtils.substitute_inst_and_this(old_this_str, p, rty);
+    (pos, N.Tfun(variance, ml, tyl, params, rty1))
+  | _ -> TUtils.substitute_inst_and_this(old_this_str, p, ty)
+  }
+}
+
 fun specialize_this_type(
   parent: SkipNaming.ClassMembersInfo,
   child: N.Class_def,
@@ -6285,6 +6310,9 @@ fun specialize_this_type(
   | (Ast.KTrait(), _) ->
     (_, old_this_str) = parent.name;
     TUtils.substitute_inst_and_this(old_this_str, new_this_ty, ty)
+  | (Ast.KBase(), _) ->
+    (_, old_this_str) = parent.name;
+    substitute_this_in_return_type(old_this_str, new_this_ty, ty)
   | _ -> ty
   }
 }
