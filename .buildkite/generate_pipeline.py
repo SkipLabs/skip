@@ -551,10 +551,16 @@ def warden_checkout_lines() -> list[str]:
     ]
 
 
+LIBBACKTRACE_MIRROR = "/opt/git-mirrors/libbacktrace.git"
+LIBBACKTRACE_SUBMODULE_CMD = (
+    "git submodule update --init --depth=1 "
+    f"$([ -d {LIBBACKTRACE_MIRROR} ] && echo --reference {LIBBACKTRACE_MIRROR}) "
+    "skiplang/prelude/libbacktrace"
+)
+
+
 def libbacktrace_submodule_lines() -> list[str]:
-    return [
-        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace",
-    ]
+    return [LIBBACKTRACE_SUBMODULE_CMD]
 
 
 def warden_submodule_lines() -> list[str]:
@@ -607,9 +613,7 @@ def parallel_workspace_fetch_lines(
     lines: list[str] = []
     pids: list[str] = []
     if submodules_mode == "libbacktrace":
-        lines.append(
-            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace &"
-        )
+        lines.append(f"{LIBBACKTRACE_SUBMODULE_CMD} &")
         lines.append("_p_sub=$!")
         pids.append("$_p_sub")
     else:

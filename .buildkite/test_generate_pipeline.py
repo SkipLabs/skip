@@ -62,10 +62,7 @@ def test_warden_checkout() -> None:
     # Warden call for skiplang-bootstrap.
     for key in ("compiler-tests", "backend-regressions", "skdb", "skipruntime"):
         step = gp.build_job_step(key, candidate=False, image=img)
-        assert (
-            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
-            in step["command"]
-        ), key
+        assert gp.LIBBACKTRACE_SUBMODULE_CMD in step["command"], key
         assert "skiplang-bootstrap" not in step["command"], key
 
     # Non-Skip jobs skip submodules altogether.
@@ -77,10 +74,7 @@ def test_warden_checkout() -> None:
     pkg = gp.build_pkg_step(
         "skiplang/semver", "semver", "tests", candidate=False, image=img
     )
-    assert (
-        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
-        in pkg["command"]
-    )
+    assert gp.LIBBACKTRACE_SUBMODULE_CMD in pkg["command"]
     assert "skiplang-bootstrap" not in pkg["command"]
 
 

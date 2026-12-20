@@ -114,6 +114,14 @@ RUN set -e; \
     chmod +x /usr/local/bin/tree-sitter; \
     rm -f /tmp/tree-sitter.gz
 
+# Pre-bake a bare mirror of the public libbacktrace submodule (~2.5 MiB) so
+# Buildkite's 24 libbacktrace submodule checkouts reuse local git objects via
+# `--reference /opt/git-mirrors/libbacktrace.git` instead of re-fetching from
+# GitHub on every pod.
+RUN mkdir -p /opt/git-mirrors && \
+    git clone --bare https://github.com/ianlancetaylor/libbacktrace.git \
+      /opt/git-mirrors/libbacktrace.git
+
 FROM skip-base AS skip
 
 COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
