@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -174,7 +175,8 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
             in cmd
         )
         assert (
-            "bin/ci_docker_publish.sh build-arch --target ci-image "
+            "bin/ci_docker_publish.sh build-arch "
+            "--target ci-image:latest --target skip:core "
             "--image mistralaishared.azurecr.io/skip/ci "
             f"{arch} {plat} {gdp.META_ARTIFACT_DIR}/{arch}.json"
         ) in cmd
@@ -322,7 +324,34 @@ def test_retag_latest_mode_and_script() -> None:
         in step["command"]
     )
 
-    # Rejects literal 'latest' and invalid refs.
+    # Generator also supports retagging :core via retag_target or RETAG_TARGET_TAG.
+    doc_core = gdp.generate_pipeline(
+        REPO_ROOT,
+        retag_latest="core-20261216-fb94a27c94df",
+        retag_target="core",
+    )
+    step_core = yaml.safe_load(gdp.dump_yaml(doc_core))["steps"][0]
+    assert (
+        "bin/ci_docker_publish.sh retag-latest --expected-platforms 2 "
+        "--tag core mistralaishared.azurecr.io/skip/ci "
+        "core-20261216-fb94a27c94df" in step_core["command"]
+    )
+    assert ":core -> core-20261216-fb94a27c94df" in step_core["label"]
+
+    saved_retag_target = os.environ.get("RETAG_TARGET_TAG")
+    try:
+        os.environ["RETAG_TARGET_TAG"] = "core"
+        doc_env_core = gdp.generate_pipeline(
+            REPO_ROOT, retag_latest="core-20261216-fb94a27c94df"
+        )
+        assert "--tag core" in doc_env_core["steps"][0]["command"]
+    finally:
+        if saved_retag_target is None:
+            os.environ.pop("RETAG_TARGET_TAG", None)
+        else:
+            os.environ["RETAG_TARGET_TAG"] = saved_retag_target
+
+    # Rejects literal target tag and invalid refs/targets.
     for bad in ("latest", "bad ref", "../escape", "sha256:short"):
         try:
             gdp.generate_pipeline(REPO_ROOT, retag_latest=bad)
@@ -330,6 +359,22 @@ def test_retag_latest_mode_and_script() -> None:
             pass
         else:
             raise AssertionError(f"expected ValueError for {bad!r}")
+
+    for bad_src, bad_tgt in (
+        ("core", "core"),
+        ("core-20261216-fb94a27c94df", "bad tag"),
+        ("core-20261216-fb94a27c94df", ""),
+    ):
+        try:
+            gdp.generate_pipeline(
+                REPO_ROOT, retag_latest=bad_src, retag_target=bad_tgt
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"expected ValueError for ({bad_src!r}, {bad_tgt!r})"
+            )
 
     # End-to-end test of bin/ci_docker_publish.sh retag-latest with stubbed docker.
     script = REPO_ROOT / "bin/ci_docker_publish.sh"
@@ -378,6 +423,480 @@ fi
             "docker buildx imagetools create -t mistralaishared.azurecr.io/skip/ci:latest mistralaishared.azurecr.io/skip/ci:20261216-fb94a27c94df",
             "docker buildx imagetools inspect mistralaishared.azurecr.io/skip/ci:latest --raw",
         ], calls
+
+        # Retagging :core via --tag core.
+        log_file.unlink()
+        proc_core = subprocess.run(
+            [
+                str(script),
+                "retag-latest",
+                "--expected-platforms",
+                "2",
+                "--tag",
+                "core",
+                "mistralaishared.azurecr.io/skip/ci",
+                "core-20261216-fb94a27c94df",
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_core.returncode == 0, proc_core.stderr
+        core_calls = log_file.read_text(encoding="utf-8").splitlines()
+        assert core_calls == [
+            "docker buildx imagetools inspect mistralaishared.azurecr.io/skip/ci:core-20261216-fb94a27c94df --raw",
+            "docker buildx imagetools create -t mistralaishared.azurecr.io/skip/ci:core mistralaishared.azurecr.io/skip/ci:core-20261216-fb94a27c94df",
+            "docker buildx imagetools inspect mistralaishared.azurecr.io/skip/ci:core --raw",
+        ], core_calls
+
+        # Rejects source equal to --tag target.
+        proc_same = subprocess.run(
+            [
+                str(script),
+                "retag-latest",
+                "--tag",
+                "core",
+                "mistralaishared.azurecr.io/skip/ci",
+                "core",
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_same.returncode == 2
+
+
+def test_build_arch_multi_target_script() -> None:
+    """build-arch builds multiple targets in one bake invocation and records tags."""
+    script = REPO_ROOT / "bin/ci_docker_publish.sh"
+    repo = "mistralaishared.azurecr.io/skip/ci"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log_file = tmp / "docker.log"
+        meta_out = tmp / "meta" / "amd64.json"
+        stub = bin_dir / "docker"
+        bake_plan = json.dumps(
+            {
+                "target": {
+                    "ci-image": {},
+                    "skip": {},
+                    "skip-base": {},
+                    "skiplang-toolchain": {},
+                    "stage0-objs": {},
+                }
+            }
+        )
+        raw_meta = json.dumps(
+            {
+                "buildx.build.warnings": [],
+                "skip-base": {},
+                "ci-image": {
+                    "image.name": repo,
+                    "containerimage.digest": "sha256:fullamd64",
+                },
+                "skip": {
+                    "image.name": repo,
+                    "containerimage.digest": "sha256:coreamd64",
+                },
+            }
+        )
+        stub.write_text(
+            f"""#!/bin/bash
+echo "docker $*" >> "{log_file}"
+meta_file=""
+is_print=false
+prev=""
+for arg in "$@"; do
+  if [ "$arg" = "--print" ]; then
+    is_print=true
+  fi
+  if [ "$prev" = "--metadata-file" ]; then
+    meta_file="$arg"
+  fi
+  prev="$arg"
+done
+if [ "$is_print" = true ]; then
+  printf '%s\\n' '{bake_plan}'
+elif [ -n "$meta_file" ]; then
+  printf '%s\\n' '{raw_meta}' > "$meta_file"
+fi
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+        proc = subprocess.run(
+            [
+                str(script),
+                "build-arch",
+                "--target",
+                "ci-image:latest",
+                "--target",
+                "skip:core",
+                "--image",
+                repo,
+                "amd64",
+                "linux/amd64",
+                str(meta_out),
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        calls = log_file.read_text(encoding="utf-8").splitlines()
+        assert len(calls) == 2, calls
+        assert calls[0] == (
+            "docker buildx bake -f docker-bake.hcl --print ci-image skip"
+        )
+        bake_cmd = calls[1]
+        assert bake_cmd.endswith(" ci-image skip"), bake_cmd
+        for expected_flag in (
+            f"--set ci-image.tags={repo}",
+            "--set ci-image.attest=type=provenance,mode=max",
+            "--set ci-image.attest=type=sbom",
+            f"--set ci-image.cache-from=type=registry,ref={repo}:latest",
+            "--set ci-image.cache-to=type=inline",
+            f"--set skip.tags={repo}",
+            "--set skip.attest=type=provenance,mode=max",
+            "--set skip.attest=type=sbom",
+            f"--set skip.cache-from=type=registry,ref={repo}:core",
+            f"--set skip.cache-from=type=registry,ref={repo}:latest",
+            "--set skip.cache-to=type=inline",
+            f"--set stage0-objs.cache-from=type=registry,ref={repo}:latest",
+            f"--set skip-base.cache-from=type=registry,ref={repo}:latest",
+            f"--set skiplang-toolchain.cache-from=type=registry,ref={repo}:latest",
+        ):
+            assert (
+                expected_flag in bake_cmd
+            ), f"missing {expected_flag} in {bake_cmd}"
+        # Cacheonly helper targets must never get attestations.
+        assert "skip-base.attest=" not in bake_cmd
+        assert "stage0-objs.attest=" not in bake_cmd
+
+        meta = json.loads(meta_out.read_text(encoding="utf-8"))
+        assert sorted(meta, key=lambda item: item["tag"]) == [
+            {"image": repo, "tag": "core", "digest": "sha256:coreamd64"},
+            {"image": repo, "tag": "latest", "digest": "sha256:fullamd64"},
+        ]
+
+        # Backwards compatibility: single --target without :tag defaults to latest.
+        raw_meta_single = json.dumps(
+            {
+                "ci-image": {
+                    "image.name": repo,
+                    "containerimage.digest": "sha256:single",
+                }
+            }
+        )
+        stub.write_text(
+            f"""#!/bin/bash
+meta_file=""
+is_print=false
+prev=""
+for arg in "$@"; do
+  [ "$arg" = "--print" ] && is_print=true
+  [ "$prev" = "--metadata-file" ] && meta_file="$arg"
+  prev="$arg"
+done
+if [ "$is_print" = true ]; then
+  printf '%s\\n' '{{"target":{{"ci-image":{{}}}}}}'
+elif [ -n "$meta_file" ]; then
+  printf '%s\\n' '{raw_meta_single}' > "$meta_file"
+fi
+""",
+            encoding="utf-8",
+        )
+        single_out = tmp / "meta" / "single.json"
+        proc_single = subprocess.run(
+            [
+                str(script),
+                "build-arch",
+                "--target",
+                "ci-image",
+                "--image",
+                repo,
+                "amd64",
+                "linux/amd64",
+                str(single_out),
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_single.returncode == 0, proc_single.stderr
+        assert json.loads(single_out.read_text(encoding="utf-8")) == [
+            {"image": repo, "tag": "latest", "digest": "sha256:single"}
+        ]
+
+        # Reject duplicate targets and duplicate destination tags.
+        for bad_args in (
+            [
+                "--target",
+                "ci-image:latest",
+                "--target",
+                "ci-image:core",
+                "--image",
+                repo,
+            ],
+            [
+                "--target",
+                "ci-image:latest",
+                "--target",
+                "skip:latest",
+                "--image",
+                repo,
+            ],
+            ["--target", "ci-image:bad tag", "--image", repo],
+        ):
+            bad_proc = subprocess.run(
+                [
+                    str(script),
+                    "build-arch",
+                    *bad_args,
+                    "amd64",
+                    "linux/amd64",
+                    str(tmp / "bad.json"),
+                ],
+                env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+            )
+            assert bad_proc.returncode == 2, (bad_args, bad_proc.stderr)
+
+
+def test_merge_multi_tag_script() -> None:
+    """merge groups by (image, tag), publishes versioned tags, and enforces all-or-nothing."""
+    script = REPO_ROOT / "bin/ci_docker_publish.sh"
+    repo = "mistralaishared.azurecr.io/skip/ci"
+    version_tag = "20261220-abcdef012345"
+    good_manifest = (
+        '{"manifests":['
+        '{"platform":{"architecture":"amd64"}},'
+        '{"platform":{"architecture":"arm64"}},'
+        '{"annotations":{"vnd.docker.reference.type":"attestation-manifest"}},'
+        '{"annotations":{"vnd.docker.reference.type":"attestation-manifest"}}'
+        "]}"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log_file = tmp / "docker.log"
+        stub = bin_dir / "docker"
+        stub.write_text(
+            f"""#!/bin/bash
+echo "docker $*" >> "{log_file}"
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
+  ref="$4"
+  if [ "${{FAIL_ATTEST_REF:-}}" = "$ref" ]; then
+    echo '{{"manifests":[{{"platform":{{"architecture":"amd64"}}}}]}}'
+  elif [ "${{DIFF_MANIFEST_REF:-}}" = "$ref" ]; then
+    echo '{{"manifests":[{{"platform":{{"architecture":"amd64"}}}},{{"platform":{{"architecture":"arm64"}}}},{{"annotations":{{"vnd.docker.reference.type":"attestation-manifest"}}}},{{"annotations":{{"vnd.docker.reference.type":"attestation-manifest"}}}}],"extra":true}}'
+  else
+    echo '{good_manifest}'
+  fi
+fi
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+        meta_dir = tmp / "meta"
+        meta_dir.mkdir()
+        (meta_dir / "amd64.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "image": repo,
+                        "tag": "latest",
+                        "digest": "sha256:fullamd64",
+                    },
+                    {
+                        "image": repo,
+                        "tag": "core",
+                        "digest": "sha256:coreamd64",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (meta_dir / "arm64.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "image": repo,
+                        "tag": "latest",
+                        "digest": "sha256:fullarm64",
+                    },
+                    {
+                        "image": repo,
+                        "tag": "core",
+                        "digest": "sha256:corearm64",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        proc = subprocess.run(
+            [
+                str(script),
+                "merge",
+                "--expected-platforms",
+                "2",
+                "--version-tag",
+                version_tag,
+                str(meta_dir),
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        calls = set(log_file.read_text(encoding="utf-8").splitlines())
+        assert calls == {
+            f"docker buildx imagetools create -t {repo}:core -t {repo}:core-{version_tag} {repo}@sha256:coreamd64 {repo}@sha256:corearm64",
+            f"docker buildx imagetools create -t {repo}:latest -t {repo}:{version_tag} {repo}@sha256:fullamd64 {repo}@sha256:fullarm64",
+            f"docker buildx imagetools inspect {repo}:core --raw",
+            f"docker buildx imagetools inspect {repo}:core-{version_tag} --raw",
+            f"docker buildx imagetools inspect {repo}:latest --raw",
+            f"docker buildx imagetools inspect {repo}:{version_tag} --raw",
+        }, calls
+
+        # Backward compatibility: legacy metadata without `tag` defaults to `latest`.
+        legacy_dir = tmp / "legacy"
+        legacy_dir.mkdir()
+        (legacy_dir / "amd64.json").write_text(
+            json.dumps([{"image": repo, "digest": "sha256:legamd64"}]),
+            encoding="utf-8",
+        )
+        (legacy_dir / "arm64.json").write_text(
+            json.dumps([{"image": repo, "digest": "sha256:legarm64"}]),
+            encoding="utf-8",
+        )
+        log_file.unlink()
+        proc_legacy = subprocess.run(
+            [
+                str(script),
+                "merge",
+                "--expected-platforms",
+                "2",
+                "--version-tag",
+                version_tag,
+                str(legacy_dir),
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_legacy.returncode == 0, proc_legacy.stderr
+        legacy_calls = set(log_file.read_text(encoding="utf-8").splitlines())
+        assert (
+            f"docker buildx imagetools create -t {repo}:latest -t {repo}:{version_tag} {repo}@sha256:legamd64 {repo}@sha256:legarm64"
+            in legacy_calls
+        )
+
+        # Split-digest rejection: arm64 missing :core must abort before creating ANY tag.
+        split_dir = tmp / "split"
+        split_dir.mkdir()
+        (split_dir / "amd64.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "image": repo,
+                        "tag": "latest",
+                        "digest": "sha256:fullamd64",
+                    },
+                    {
+                        "image": repo,
+                        "tag": "core",
+                        "digest": "sha256:coreamd64",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (split_dir / "arm64.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "image": repo,
+                        "tag": "latest",
+                        "digest": "sha256:fullarm64",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        log_file.unlink()
+        proc_split = subprocess.run(
+            [
+                str(script),
+                "merge",
+                "--expected-platforms",
+                "2",
+                "--version-tag",
+                version_tag,
+                str(split_dir),
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_split.returncode != 0
+        assert f"{repo}:core has 1 digest(s), expected 2" in proc_split.stderr
+        assert not log_file.exists(), "must not publish any tag on split digest"
+
+        # Attestation failure on :core fails the merge.
+        proc_attest = subprocess.run(
+            [
+                str(script),
+                "merge",
+                "--expected-platforms",
+                "2",
+                "--version-tag",
+                version_tag,
+                str(meta_dir),
+            ],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAIL_ATTEST_REF": f"{repo}:core",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert proc_attest.returncode != 0
+        assert f"ERROR: {repo}:core: expected 4 manifests" in proc_attest.stdout
+
+        # Versioned tag mismatch on :core-<version> fails the merge.
+        proc_diff = subprocess.run(
+            [
+                str(script),
+                "merge",
+                "--expected-platforms",
+                "2",
+                "--version-tag",
+                version_tag,
+                str(meta_dir),
+            ],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "DIFF_MANIFEST_REF": f"{repo}:core-{version_tag}",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert proc_diff.returncode != 0
+        assert (
+            f"ERROR: {repo}:core-{version_tag} manifest differs from {repo}:core"
+            in proc_diff.stdout
+        )
 
 
 def test_blobless_clone_delete_add_no_promisor_fetch() -> None:
@@ -441,6 +960,8 @@ def main() -> int:
         test_generated_steps_and_yaml_roundtrip,
         test_ci_acr_login_script,
         test_retag_latest_mode_and_script,
+        test_build_arch_multi_target_script,
+        test_merge_multi_tag_script,
     ]
     for fn in tests:
         fn()

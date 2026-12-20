@@ -80,18 +80,29 @@ encourages batching unrelated changes.
 
 ### Publishing CI Docker images
 
-Buildkite jobs run inside `mistralaishared.azurecr.io/skip/ci:latest`, built
-multi-arch (`linux/amd64` + `linux/arm64`) from the `ci-image` target in
-`docker-bake.hcl`. It carries a prebuilt stage0 compiler (`skc`, `skargo`,
-`skfmt`) built from the pinned `skiplang/compiler/bootstrap` submodule, plus the
-apt/npm/pip/Playwright tooling from `bin/apt-install.sh` and the Dockerfiles.
+Buildkite jobs run inside `mistralaishared.azurecr.io/skip/ci`, built
+multi-arch (`linux/amd64` + `linux/arm64`) from `docker-bake.hcl`. It carries a
+prebuilt stage0 compiler (`skc`, `skargo`, `skfmt`) built from the pinned
+`skiplang/compiler/bootstrap` submodule, plus the apt/npm/pip tooling from
+`bin/apt-install.sh` and the Dockerfiles:
+
+- `mistralaishared.azurecr.io/skip/ci:latest` (and immutable `:<YYYYMMDD>-<sha>`)
+  — full `ci-image` target (includes Java/Gradle, Bun, and Playwright browsers).
+- `mistralaishared.azurecr.io/skip/ci:core` (and immutable `:core-<YYYYMMDD>-<sha>`)
+  — slim `skip` target (`skip-base` + `skiplang-toolchain`, without Java/Gradle,
+  Bun, or Playwright browsers), built alongside `ci-image` in the same
+  `docker buildx bake` invocation on the same ACR repository.
 
 The main-only Buildkite `skip-docker-publish` pipeline
 (`.buildkite/docker-publish.yml` -> `.buildkite/generate_docker_publish.py`)
-rebuilds and publishes `mistralaishared.azurecr.io/skip/ci:latest` and
-`:<YYYYMMDD>-<sha>` automatically on every `main` push that touches a Docker
-input (`DOCKER_INPUT_PATHSPECS`), and can also be triggered manually via the
-Buildkite UI or API (or `SKIP_DOCKER_PUBLISH_FORCE=1`). To roll back `:latest` to a previously published immutable tag or digest without rebuilding, trigger `skip-docker-publish` on `main` with `RETAG_LATEST_SOURCE=<YYYYMMDD>-<sha>` (or `sha256:...`).
+rebuilds and publishes both tags automatically on every `main` push that touches
+a Docker input (`DOCKER_INPUT_PATHSPECS`), and can also be triggered manually
+via the Buildkite UI or API (or `SKIP_DOCKER_PUBLISH_FORCE=1`). To roll back
+`:latest` to a previously published immutable tag or digest without rebuilding,
+trigger `skip-docker-publish` on `main` with
+`RETAG_LATEST_SOURCE=<YYYYMMDD>-<sha>` (or `sha256:...`). To roll back `:core`,
+additionally set `RETAG_TARGET_TAG=core` with
+`RETAG_LATEST_SOURCE=core-<YYYYMMDD>-<sha>` (or `sha256:...`).
 
 The image's stage0 toolchain is built by `make STAGE=0` in the root
 `Dockerfile` from `skiplang/compiler` **and the prelude it builds**, so all of
