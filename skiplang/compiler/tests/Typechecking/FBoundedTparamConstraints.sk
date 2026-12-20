@@ -1,0 +1,87 @@
+// F-bounded (self-referential) type parameter constraints (#261): a type
+// parameter's bounds may reference the parameter itself and earlier
+// parameters, but not later ones (forward references and mutually recursive
+// bounds stay rejected — see invalid_tests/typechecking/dependent_generic_args4.sk,
+// fbound_forward_ref.sk, and fbound_mutual_recursion.sk).
+
+module Typechecking_FBoundedTparamConstraints;
+
+trait Shrinkable<T> {
+  fun shrink(): mutable Iterator<T>;
+}
+
+class SelfShrink() uses Shrinkable<SelfShrink> {
+  fun shrink(): mutable Iterator<SelfShrink> {
+    Array<SelfShrink>[this, this].values()
+  }
+}
+
+// 1. Free function with an F-bounded type parameter (#261 reproducer).
+fun shrinkAll<A: Shrinkable<A>>(a: A): mutable Iterator<A> {
+  a.shrink()
+}
+
+// 2. Method type parameter with an F-bound.
+class Holder<A>(a: A) {
+  fun get<B: Shrinkable<B>>(x: B): mutable Iterator<B> {
+    x.shrink()
+  }
+}
+
+// 3. Class type parameter with an F-bound.
+class FBox<A: Shrinkable<A>>(a: A) {
+  fun get(): mutable Iterator<A> {
+    this.a.shrink()
+  }
+}
+
+// 4. Shadowing: the method type parameter `A` shadows the class type
+//    parameter `A`; its bound must reference the *method's* `A` (the fresh
+//    binder), not the outer class `A`. The outer `A` is instantiated at
+//    `Int`, which is not `Shrinkable`, so this only compiles if the bound
+//    binds the method's `A`.
+class ShadowHolder<A>(a: A) {
+  fun get<A: Shrinkable<A>>(x: A): mutable Iterator<A> {
+    x.shrink()
+  }
+}
+
+// 5. A later parameter's bound may reference an earlier parameter, and the
+//    earlier parameter's own bound may reference itself.
+fun shrinkPair<A: Shrinkable<A>, B: Shrinkable<A>>(
+  a: A,
+  _b: B,
+): mutable Iterator<A> {
+  a.shrink()
+}
+
+// 6. Nested self-reference: the bound references the parameter inside a type
+//    application.
+class Group() uses Shrinkable<Array<Group>> {
+  fun shrink(): mutable Iterator<Array<Group>> {
+    Array<Array<Group>>[Array<Group>[this]].values()
+  }
+}
+
+fun shrinkNested<A: Shrinkable<Array<A>>>(a: A): mutable Iterator<Array<A>> {
+  a.shrink()
+}
+
+@exptest
+fun main(): void {
+  s = SelfShrink();
+  print_string(`fun:${shrinkAll<SelfShrink>(s).collect(Array).size()}`);
+  print_string(
+    `method:${Holder<Int>(0).get<SelfShrink>(s).collect(Array).size()}`,
+  );
+  print_string(`class:${FBox<SelfShrink>(s).get().collect(Array).size()}`);
+  print_string(
+    `shadow:${ShadowHolder<Int>(0).get<SelfShrink>(s).collect(Array).size()}`,
+  );
+  print_string(
+    `pair:${shrinkPair<SelfShrink, SelfShrink>(s, s).collect(Array).size()}`,
+  );
+  print_string(`nested:${shrinkNested<Group>(Group()).collect(Array).size()}`)
+}
+
+module end;
