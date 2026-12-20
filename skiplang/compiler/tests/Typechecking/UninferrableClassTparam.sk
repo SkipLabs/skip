@@ -1,0 +1,67 @@
+module Typechecking_UninferrableClassTparam;
+
+base class Key
+base class File
+
+class KeyRange<K: Key>()
+
+class EagerFilter<K: Key, F: File>() {
+  static fun create(
+    _fileSize: F ~> Int,
+    _filter: (K, F) ~> Bool,
+    _rangesOpt: ?Array<KeyRange<K>>,
+  ): void {
+    void
+  }
+}
+
+class JsonKey() extends Key
+class JsonFile() extends File
+
+// Workaround for uninferrable class type parameters: a type alias with
+// explicit type arguments constrains them at the call site.
+type JsonEagerFilter = EagerFilter<JsonKey, JsonFile>;
+
+fun fileSizeOf(_f: File): Int {
+  0
+}
+
+fun noFilter<K2: Key, F2: File>(_k: K2, _f: F2): Bool {
+  true
+}
+
+fun concreteFilter(_k: JsonKey, _f: JsonFile): Bool {
+  true
+}
+
+fun takesOptional<T>(_x: ?T): void {
+  void
+}
+
+fun takesArray<T>(_x: Array<T>): void {
+  void
+}
+
+fun id<T>(x: T): T {
+  x
+}
+
+@exptest
+fun main(): void {
+  // Explicit type arguments via a type alias constrain K and F.
+  JsonEagerFilter::create(fileSizeOf, noFilter, None());
+  // Concrete callback arguments constrain the class type parameters.
+  EagerFilter::create(fileSizeOf, concreteFilter, None());
+  // Intentional bottom inference is preserved:
+  // - standalone None() and empty array literals
+  _o = None();
+  _a = Array[];
+  // - bottom arguments to function type parameters
+  takesOptional(None());
+  takesArray(Array[]);
+  _i = id(None());
+  // - generic callbacks and bottom-typed receivers
+  _m = None().map(_x -> 1);
+  print_raw("Pass\n")
+}
+module end;
