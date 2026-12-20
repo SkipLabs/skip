@@ -243,7 +243,7 @@ fun testMountDirResetRebindReadOnlyGuardAndChain(): void {
 }
 
 @test
-fun testNamedContextsRegistryWithMountDir(): void {
+untracked fun testNamedContextsRegistryWithMountDir(): void {
   // Initialize global `Contexts` if needed (avoid clobbering existing state).
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})
@@ -302,7 +302,11 @@ fun testNamedContextsRegistryWithMountDir(): void {
       ,
     );
     appCtx.update();
-    SKStore.registerNamedContext("app", appCtx.clone());
+    // `appCtx` borrows zero-copy data from pinned `stdSnap1`; intern it before
+    // this callback unpins the snapshot (TODO(#242): explicit test crossing).
+    Unsafe.unsafe_untracked_call(untracked () ->
+      SKStore.registerNamedContext("app", appCtx.clone())
+    );
   });
 
   T.expectEq(
@@ -1228,7 +1232,7 @@ fun testMountDirMultiIncrementVsColdOracle(): void {
 }
 
 @test
-fun testMountDirUnmountInvalidationPurgeGuardAndNamedContextAntiCse(): void {
+untracked fun testMountDirUnmountInvalidationPurgeGuardAndNamedContextAntiCse(): void {
   // 1. `unmount` invalidates downstream readers observing `dirTag` / `filesTag` / keys.
   prod = SKStore.Context::mcreate{};
   pData = prod.mkdir(
@@ -1345,7 +1349,7 @@ fun testMountDirUnmountInvalidationPurgeGuardAndNamedContextAntiCse(): void {
 }
 
 @test
-fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
+untracked fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
   // 1. Producer lineage mismatch (same tick) and tick rewind (`srcTick < syncedTick`).
   srcName = SKStore.DirName::create("/guard/src/");
   feedName = SKStore.DirName::create("/guard/feed/");
@@ -1620,8 +1624,12 @@ fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
   SKStore.runNamedContext(abaName, ctx -> {
     !abaAttempts = abaAttempts + 1;
     if (abaAttempts == 1) {
-      SKStore.removeNamedContext(abaName);
-      SKStore.registerNamedContext(abaName, abaInit.clone())
+      // ABA fault injection intentionally mutates the registry inside this
+      // tracked CAS callback (TODO(#242): explicit test crossing).
+      Unsafe.unsafe_untracked_call(untracked () -> {
+        SKStore.removeNamedContext(abaName);
+        SKStore.registerNamedContext(abaName, abaInit.clone())
+      })
     };
     abaHdl.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(77)]);
     ctx.update()
@@ -1660,7 +1668,11 @@ fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
     SKStore.runNamedContext(
       abaName,
       ctx -> {
-        SKStore.registerNamedContext(abaName, abaInit.clone());
+        // Contention is injected intentionally inside this tracked CAS callback
+        // (TODO(#242): explicit test crossing).
+        Unsafe.unsafe_untracked_call(untracked () ->
+          SKStore.registerNamedContext(abaName, abaInit.clone())
+        );
         abaHdl.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(88)]);
         ctx.update()
       },
