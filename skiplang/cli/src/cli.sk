@@ -10,6 +10,7 @@ base class Arg{
   _repeatable: Bool = false,
   _default: ?Value = None(),
   _positional: Bool = false,
+  _hidden: Bool = false,
 } {
   // Builder interface methods.
   fun short(flag: String): this {
@@ -30,6 +31,12 @@ base class Arg{
 
   fun global(): this {
     this with {_global => true}
+  }
+
+  // Hidden arguments parse like any other argument but are omitted from
+  // `usage()` output, for internal flags that are not part of the public CLI.
+  fun hidden(value: Bool = true): this {
+    this with {_hidden => value}
   }
 
   fun repeatable(value: Bool = true): this {

@@ -134,11 +134,13 @@ fun usage(
   header: Bool = true,
   parent: ?Command = None(),
 ): String {
-  positionalArgs = cmd._args.filter(arg -> arg._positional);
+  positionalArgs = cmd._args.filter(arg -> arg._positional && !arg._hidden);
   options = cmd._args
-    .filter(arg -> !arg._positional)
+    .filter(arg -> !arg._positional && !arg._hidden)
     .concat(
-      parent.map(p -> p._args.filter(arg -> arg._global)).default(Array[]),
+      parent
+        .map(p -> p._args.filter(arg -> arg._global && !arg._hidden))
+        .default(Array[]),
     );
   prefix = parent.map(x -> x.name + " ").default("");
   values = cmd._args.filterMap(
@@ -147,7 +149,7 @@ fun usage(
       | ValuedArg{
         _value_name => value_name,
         _value_about => value_about,
-      } if (value_about.size() > 0) ->
+      } if (value_about.size() > 0 && !arg._hidden) ->
         Some((value_name, value_about))
       | _ -> None()
       })),
