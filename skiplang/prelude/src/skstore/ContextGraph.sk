@@ -1490,6 +1490,7 @@ mutable class ContextGraph private {
     deps: Array<StageMountDep> = Array[],
     profile: Profile = Balanced(),
     postUpdate: ?(mutable Context ~> void) = None(),
+    wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
   }: void {
     this.addClonedStage{
       id,
@@ -1501,6 +1502,7 @@ mutable class ContextGraph private {
       deps,
       profile,
       postUpdate,
+      wrapUpdate,
     }
   }
 
@@ -2873,6 +2875,10 @@ mutable class ContextGraph private {
     invariant(
       maxRetries >= 0,
       `ContextGraph.runForked maxRetries must be >= 0 (got ${maxRetries})`,
+    );
+    invariant(
+      workers >= 0,
+      `ContextGraph.runForked workers must be >= 0 (got ${workers})`,
     );
     attempt = 0;
     loop {

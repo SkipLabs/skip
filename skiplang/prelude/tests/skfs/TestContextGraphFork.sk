@@ -3462,4 +3462,114 @@ fun testContextGraphForkLazyMountSyncCommitsNewUnobservedKeys(): void {
   graph.close()
 }
 
+@test
+fun testContextGraphRunForkedRejectsNegativeWorkers(): void {
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cgf_nw/in/"),
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      )
+    },
+  };
+  try {
+    _ = graph.run{};
+    threw = false;
+    try {
+      _ = graph.runForked{
+        workers => -1,
+        f => fk ~> {
+          _ = fk.run{};
+          0
+        },
+      }
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw, "runForked must reject workers < 0 upfront");
+
+    // The default workers => 0 path still commits atomically.
+    okRes = graph.runForked{
+      f => fk ~> {
+        _ = fk.run{};
+        0
+      },
+    };
+    T.expectTrue(okRes.isSuccess())
+  } finally {
+    graph.close()
+  }
+}
+
+@test
+fun testContextGraphForkOverlayStageWrapUpdate(): void {
+  baseDir = SKStore.DirName::create("/cgf/ovw/base/");
+  wrapLog = `/tmp/skip_cgf_ovw_${Time.time_ns()}.txt`;
+  FileSystem.writeTextFile(wrapLog, "");
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "base",
+    build => (g, _) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        baseDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      )
+    },
+  };
+  graph.addOverlayStage{
+    id => "ov",
+    baseStage => "base",
+    postUpdate => Some(ctx ~> {
+      ctx.setGlobal("cgf_ovw_post", SKStore.IntFile(1))
+    }),
+    wrapUpdate => Some((_ctx, f) ~> {
+      prev = FileSystem.readTextFile(wrapLog);
+      FileSystem.writeTextFile(wrapLog, prev + "W");
+      f()
+    }),
+  };
+  try {
+    _ = graph.run{};
+    baseH = SKStore.EHandle(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      baseDir,
+    );
+
+    fk = graph.fork{};
+    _ = fk.run{
+      inputs => Map[
+        "base" => tx ~> tx.set(baseH, SKStore.IID(1), SKStore.IntFile(11)),
+      ],
+    };
+    // Parent concurrently updates a disjoint key on `base`.
+    _ = graph.run{
+      inputs => Map[
+        "base" => tx ~> tx.set(baseH, SKStore.IID(2), SKStore.IntFile(22)),
+      ],
+    };
+
+    // Clear the log right before the merge so any "W" comes from the overlay
+    // stage's own wrapUpdate during the merge.
+    FileSystem.writeTextFile(wrapLog, "");
+    T.expectTrue(fk.merge{}.isSuccess());
+    T.expectTrue(
+      FileSystem.readTextFile(wrapLog).length() > 0,
+      "addOverlayStage wrapUpdate must wrap the overlay stage postUpdate on merge",
+    );
+    T.expectEq(graph.read("ov", ctx -> cgfReadInt(ctx, baseDir, 1)), Some(11));
+    T.expectEq(graph.read("ov", ctx -> cgfReadInt(ctx, baseDir, 2)), Some(22))
+  } finally {
+    _ = System.subprocess(Array["rm", "-f", wrapLog]);
+    graph.close()
+  }
+}
+
 module end;

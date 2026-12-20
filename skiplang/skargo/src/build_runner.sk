@@ -908,9 +908,10 @@ mutable class BuildRunner(
       return void
     };
     // Always isolate `dst` on its own inode via copy-on-write (`cp --reflink=auto`
-    // where supported, else `cp`) + atomic `mv -f`. Sharing an inode via `ln -f`
-    // would cause Filin's in-place `pwrite` on `src` to mutate a running `dst`
-    // (ETXTBSY on Linux, SIGKILL on signed macOS arm64 binaries).
+    // on GNU coreutils, `cp -c` clonefile on macOS BSD `cp`, else plain `cp`)
+    // + atomic `mv -f`. Sharing an inode via `ln -f` would cause Filin's in-place
+    // `pwrite` on `src` to mutate a running `dst` (ETXTBSY on Linux, SIGKILL on
+    // signed macOS arm64 binaries).
     temporary = `${dst}.tmp.${Ksuid::create()}`;
     try {
       reflinked = System.subprocess(
@@ -919,7 +920,18 @@ mutable class BuildRunner(
       | Success(p) -> p.success()
       | Failure(_) -> false
       };
-      if (!reflinked) {
+      cloned = if (reflinked) {
+        true
+      } else {
+        // macOS BSD `cp` rejects `--reflink=auto`; `-c` (clonefile) gives the
+        // same copy-on-write inode isolation on APFS. GNU `cp` rejects `-c`,
+        // so this is a no-op extra probe on Linux.
+        System.subprocess(Array["cp", "-c", "--", src, temporary]) match {
+        | Success(p) -> p.success()
+        | Failure(_) -> false
+        }
+      };
+      if (!cloned) {
         _ = this.run_cmd(
           ProcessBuilder::create{
             cmd => "cp",
