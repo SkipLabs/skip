@@ -7374,6 +7374,159 @@ untracked fun registerNamedContextsChecked(
   }
 }
 
+// Atomically registers/replaces and/or removes multiple named contexts and one
+// system context slot under `gGlobalLock()`.
+// - If any slot in `checkedSlots` diverged from `expectedContexts`, aborts and
+//   returns `false` (CAS conflict).
+// - If all `checkedSlots` still match `expectedContexts` but `systemSlot`
+//   changed concurrently (e.g. a disjoint stage committed its own metadata into
+//   the shared system context), invokes `mergeSystem(curSys, newSys)` under the
+//   lock to rebase the system metadata instead of failing with a spurious CAS
+//   conflict. Returning `None()` from `mergeSystem` aborts and returns `false`.
+@allow_tracked_call
+untracked fun registerNamedContextsWithSystemMerge(
+  expectedContexts: ?Contexts,
+  checkedSlots: readonly Sequence<String>,
+  entries: readonly Sequence<(String, Context)>,
+  systemSlot: String,
+  systemEntry: ?Context,
+  mergeSystem: (Context, Context) -> ?Context,
+  isSync: Bool = false,
+  removals: readonly Sequence<String> = Array[],
+): Bool {
+  items = entries.collect(Array);
+  toRemove = removals.collect(Array);
+  if (items.isEmpty() && toRemove.isEmpty() && systemEntry.isNone()) {
+    return true
+  };
+  slots = checkedSlots.collect(Array);
+  invariant(
+    gHasContext(),
+    "registerNamedContextsWithSystemMerge requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  maxAttempts = 8;
+  preparedContexts: ?Contexts = None();
+  preparedMerged: ?Context = None();
+  result: ?Bool = None();
+  try {
+    attempt = 0;
+    while (attempt < maxAttempts && result.isNone()) {
+      !attempt = attempt + 1;
+      gGlobalLock();
+      contexts: ?Contexts = None();
+      needMerge: ?(Contexts, Context, Context) = None();
+      done: ?Bool = None();
+      try {
+        c = gContextsGetNoLock();
+        !contexts = Some(c);
+        namedConflict = expectedContexts match {
+        | Some(exp) ->
+          slots.any(slot ->
+            (c.maybeGetNamed(slot), exp.maybeGetNamed(slot)) match {
+            | (None(), None()) -> false
+            | (Some(curCtx), Some(expCtx)) -> !Runtime.phys_eq(curCtx, expCtx)
+            | _ -> true
+            }
+          )
+        | None() -> false
+        };
+        if (namedConflict) {
+          !done = Some(false)
+        } else {
+          sysAction: ?(?Context) = expectedContexts match {
+          | None() -> Some(systemEntry)
+          | Some(exp) ->
+            (
+              c.maybeGetSystem(systemSlot),
+              exp.maybeGetSystem(systemSlot),
+            ) match {
+            | (None(), None()) -> Some(systemEntry)
+            | (
+              Some(curSys),
+              Some(expSys),
+            ) if (Runtime.phys_eq(curSys, expSys)) ->
+              Some(systemEntry)
+            | (Some(curSys), _) ->
+              (
+                preparedContexts.flatMap(pc -> pc.maybeGetSystem(systemSlot)),
+                preparedMerged,
+              ) match {
+              | (
+                Some(prepBase),
+                Some(prepSys),
+              ) if (Runtime.phys_eq(curSys, prepBase)) ->
+                Some(Some(prepSys))
+              | _ ->
+                systemEntry match {
+                | Some(newSys) ->
+                  // Transfer ownership of pinned `c` to run `mergeSystem`
+                  // outside `gGlobalLock()`.
+                  !needMerge = Some((c, curSys, newSys));
+                  !contexts = None();
+                  None()
+                | None() ->
+                  !done = Some(false);
+                  None()
+                }
+              }
+            | (None(), Some(_)) ->
+              !done = Some(false);
+              None()
+            }
+          };
+          sysAction match {
+          | Some(finalSysEntry) ->
+            new_contexts = c;
+            for (name in toRemove) {
+              !new_contexts = new_contexts.withoutNamed(name)
+            };
+            for ((name, ctx) in items) {
+              !new_contexts = new_contexts.withNamed(name, ctx)
+            };
+            finalSysEntry.each(sysCtx -> {
+              !new_contexts = new_contexts.withSystem(systemSlot, sysCtx)
+            });
+            gContextsReplaceNoLock(new_contexts, sync);
+            !done = Some(true)
+          | None() -> void
+          }
+        }
+      } finally {
+        gGlobalUnlock();
+        contexts.each(gUnsafeFree);
+      };
+      done match {
+      | Some(res) -> !result = Some(res)
+      | None() ->
+        needMerge match {
+        | Some((pinnedC, curSys, newSys)) ->
+          // Do not prepare another merge on the final iteration when no
+          // subsequent publish attempt remains.
+          if (attempt >= maxAttempts) {
+            gUnsafeFree(pinnedC);
+            !result = Some(false)
+          } else {
+            // Prepare merged system context OUTSIDE `gGlobalLock()` to avoid
+            // lock contention and self-deadlock during `mclone`/`update`/`clone`.
+            preparedContexts.each(gUnsafeFree);
+            !preparedContexts = Some(pinnedC);
+            !preparedMerged = None();
+            mergeSystem(curSys, newSys) match {
+            | Some(mergedSys) -> !preparedMerged = Some(mergedSys)
+            | None() -> !result = Some(false)
+            }
+          }
+        | None() -> !result = Some(false)
+        }
+      }
+    };
+    result.default(false)
+  } finally {
+    preparedContexts.each(gUnsafeFree)
+  }
+}
+
 // Reads a dedicated system context snapshot from `Contexts.system` (pinned for
 // the duration of `f`, isolated from `Contexts.named`).
 // As with `withContext`/`withNamedContext`, `T` must not return references to

@@ -258,6 +258,93 @@ private fun sysValidationHandle(): EHandle<UnitID, SysGraphValidationFile> {
   EHandle(UnitID::keyType, SysGraphValidationFile::type, kSysValidationDirName)
 }
 
+// Rebases pure stage-state (`kSysStateDirName`) and sequence (`kSysSeqDirName`)
+// updates onto a concurrently-committed `curSys` when no checked named stage
+// slot conflicted.
+//
+// Callers MUST only invoke this when the local system delta touches ONLY
+// `kSysStateDirName` and `kSysSeqDirName` (no spec/topology changes or stage
+// removals). `expectedSpecs` and `expectedStates` MUST be read from the pinned
+// baseline system snapshot (`expSys`), never from the post-edit `sysCtx`.
+//
+// Returns `None()` if the system context layout is missing, or if any stage in
+// `expectedSpecs` or `expectedStates` diverged in `curSys` relative to `expSys`.
+private fun mergeSystemStageStates(
+  curSys: Context,
+  dirtyStates: Array<(String, SysStageStateFile)>,
+  expectedSpecs: readonly Map<String, ?SysStageSpecFile>,
+  expectedStates: readonly Map<String, ?SysStageStateFile>,
+  baseSeq: Int,
+  nextSeq: Int,
+): ?Context {
+  stagesDir = curSys.unsafeMaybeGetEagerDir(kSysStagesDirName) match {
+  | Some(_) -> sysStagesHandle()
+  | None() -> return None()
+  };
+  stateDir = curSys.unsafeMaybeGetEagerDir(kSysStateDirName) match {
+  | Some(_) -> sysStateHandle()
+  | None() -> return None()
+  };
+  seqDir = curSys.unsafeMaybeGetEagerDir(kSysSeqDirName) match {
+  | Some(_) -> sysSeqHandle()
+  | None() -> return None()
+  };
+  for (id => expSpecOpt in expectedSpecs) {
+    if (stagesDir.unsafeMaybeGet(curSys, SID(id)) != expSpecOpt) {
+      return None()
+    }
+  };
+  for (id => expStateOpt in expectedStates) {
+    if (stateDir.unsafeMaybeGet(curSys, SID(id)) != expStateOpt) {
+      return None()
+    }
+  };
+  curSeq = seqDir
+    .unsafeMaybeGet(curSys, UnitID::singleton)
+    .map(f -> f.value)
+    .default(1);
+  seqDelta = max(0, curSeq - baseSeq);
+  merged = curSys.mclone();
+  for ((id, rawState) in dirtyStates) {
+    rebasedState = if (seqDelta == 0) {
+      rawState
+    } else {
+      rebasedDepGens = SortedMap<DirName, Int>[];
+      for (m => g in rawState.depGens) {
+        !rebasedDepGens = rebasedDepGens.set(
+          m,
+          if (g >= baseSeq) g + seqDelta else g,
+        )
+      };
+      rawState with {
+        depGens => rebasedDepGens,
+        lineageGen => if (rawState.lineageGen >= baseSeq) {
+          rawState.lineageGen + seqDelta
+        } else {
+          rawState.lineageGen
+        },
+        commitId => if (rawState.commitId >= baseSeq) {
+          rawState.commitId + seqDelta
+        } else {
+          rawState.commitId
+        },
+        sourceLineageGen => if (rawState.sourceLineageGen >= baseSeq) {
+          rawState.sourceLineageGen + seqDelta
+        } else {
+          rawState.sourceLineageGen
+        },
+      }
+    };
+    stateDir.writeArray(merged, SID(id), Array[rebasedState])
+  };
+  mergedSeq = max(curSeq, nextSeq + seqDelta);
+  seqDir.writeArray(merged, UnitID::singleton, Array[IntFile(mergedSeq)]);
+  if (merged.hasPendingUpdates()) {
+    merged.update()
+  };
+  Some(merged.clone())
+}
+
 private fun sysInvalidationHandle(): EHandle<SID, SysStageInvalidationFile> {
   EHandle(SID::keyType, SysStageInvalidationFile::type, kSysInvalidationDirName)
 }
@@ -2444,15 +2531,72 @@ mutable class ContextGraph private {
         for (id in this.stageOrder) checkedSlots.push(this.slotName(id));
         for (src in externalCloneSources) checkedSlots.push(this.slotName(src));
         for (slot in removedSlots) checkedSlots.push(slot);
-        committed = registerNamedContextsChecked(
-          pinnedContexts,
-          checkedSlots.toArray(),
-          namedEntries,
-          this.sync,
-          removedSlots,
-          Array[this.slotPrefix],
-          sysEntries,
-        );
+        canMergeSystem =
+          removedSlots.isEmpty() &&
+          !dirtyCommits.isEmpty() &&
+          sysDirty &&
+          (committedSysOpt match {
+          | Some(expSys) ->
+            !this.stageOrder.any(id ->
+              stagesDir.unsafeMaybeGet(sysCtx, SID(id)) !=
+                stagesDir.unsafeMaybeGet(expSys, SID(id))
+            )
+          | None() -> false
+          });
+        committed = if (canMergeSystem) {
+          expSys = committedSysOpt.fromSome();
+          writtenStates = mutable Vector<(String, SysStageStateFile)>[];
+          expectedSpecs = mutable Map<String, ?SysStageSpecFile>[];
+          expectedStates = mutable Map<String, ?SysStageStateFile>[];
+          for (id in this.stageOrder) {
+            expSpec = stagesDir.unsafeMaybeGet(expSys, SID(id));
+            expState = stateDir.unsafeMaybeGet(expSys, SID(id));
+            expectedSpecs.set(id, expSpec);
+            expectedStates.set(id, expState);
+            stateDir.unsafeMaybeGet(sysCtx, SID(id)) match {
+            | Some(curSt) if (Some(curSt) != expState) ->
+              writtenStates.push((id, curSt))
+            | _ -> void
+            }
+          };
+          for (src in externalCloneSources) {
+            if (!expectedSpecs.containsKey(src)) {
+              expectedSpecs.set(
+                src,
+                stagesDir.unsafeMaybeGet(expSys, SID(src)),
+              );
+              expectedStates.set(src, stateDir.unsafeMaybeGet(expSys, SID(src)))
+            }
+          };
+          dirtyStates = writtenStates.toArray();
+          registerNamedContextsWithSystemMerge(
+            pinnedContexts,
+            checkedSlots.toArray(),
+            namedEntries,
+            this.slotPrefix,
+            Some(sysCtx.clone()),
+            (curSys, _) ->
+              mergeSystemStageStates(
+                curSys,
+                dirtyStates,
+                expectedSpecs,
+                expectedStates,
+                baseSeq,
+                nextSeq,
+              ),
+            this.sync,
+          )
+        } else {
+          registerNamedContextsChecked(
+            pinnedContexts,
+            checkedSlots.toArray(),
+            namedEntries,
+            this.sync,
+            removedSlots,
+            Array[this.slotPrefix],
+            sysEntries,
+          )
+        };
         if (!committed) {
           return None()
         }
@@ -3302,19 +3446,55 @@ mutable class ContextGraph private {
         namedEntries = dirtyCommits
           .map(t -> (this.slotName(t.i0), t.i1))
           .toArray();
-        sysEntries = Array[(this.slotPrefix, sysCtx.clone())];
-        checkedSlots = mutable Vector<String>[];
-        for (id in fork.stageIds()) checkedSlots.push(this.slotName(id));
-        for (x in fork.boundaryStageIds()) checkedSlots.push(this.slotName(x));
-        committed = registerNamedContextsChecked(
-          pinnedContexts,
-          checkedSlots.toArray(),
-          namedEntries,
-          this.sync,
-          Array[],
-          Array[this.slotPrefix],
-          sysEntries,
-        );
+        dirtyStates = dirtyCommits.map(t -> (t.i0, t.i2)).toArray();
+        checkedIds = mutable Vector<String>[];
+        seenChecked = mutable Set<String>[];
+        addCheckedId = (cid: String) -> {
+          if (!seenChecked.contains(cid)) {
+            seenChecked.insert(cid);
+            checkedIds.push(cid)
+          }
+        };
+        for (id in fork.stageIds()) addCheckedId(id);
+        for (x in fork.boundaryStageIds()) addCheckedId(x);
+        for ((id, _, _) in dirtyCommits) addCheckedId(id);
+        checkedSlots = checkedIds.map(id -> this.slotName(id)).toArray();
+        committed = committedSysOpt match {
+        | Some(expSys) ->
+          expectedSpecs = mutable Map<String, ?SysStageSpecFile>[];
+          expectedStates = mutable Map<String, ?SysStageStateFile>[];
+          for (id in checkedIds) {
+            expectedSpecs.set(id, stagesDir.unsafeMaybeGet(expSys, SID(id)));
+            expectedStates.set(id, stateDir.unsafeMaybeGet(expSys, SID(id)))
+          };
+          registerNamedContextsWithSystemMerge(
+            pinnedContexts,
+            checkedSlots,
+            namedEntries,
+            this.slotPrefix,
+            Some(sysCtx.clone()),
+            (curSys, _) ->
+              mergeSystemStageStates(
+                curSys,
+                dirtyStates,
+                expectedSpecs,
+                expectedStates,
+                baseSeq,
+                nextSeq,
+              ),
+            this.sync,
+          )
+        | None() ->
+          registerNamedContextsChecked(
+            pinnedContexts,
+            checkedSlots,
+            namedEntries,
+            this.sync,
+            Array[],
+            Array[this.slotPrefix],
+            Array[(this.slotPrefix, sysCtx.clone())],
+          )
+        };
         if (!committed) {
           return Failure(GraphConcurrentCommit())
         }
@@ -3861,6 +4041,30 @@ mutable class ContextGraphFork private {
         )
       }
     }
+  }
+
+  // Lock-free atomic read across multiple forked and/or pinned incoming
+  // boundary stages in this fork.
+  readonly fun readMany<T>(
+    stageIds: Array<String>,
+    f: readonly Map<String, Context> -> T,
+  ): T {
+    this.requireOpen("readMany");
+    snaps = mutable Map<String, Context>[];
+    for (stageId in stageIds) {
+      this.workingSnaps.maybeGet(stageId) match {
+      | Some(ctx) -> snaps.set(stageId, ctx)
+      | None() ->
+        this.boundarySnaps.maybeGet(stageId) match {
+        | Some(ctx) -> snaps.set(stageId, ctx)
+        | None() ->
+          invariant_violation(
+            `Stage '${stageId}' is not part of this ContextGraphFork (neither forked nor an incoming boundary stage)`,
+          )
+        }
+      }
+    };
+    f(snaps)
   }
 
   // Executes the minimal transitive ancestor sub-DAG inside `S` for `targets`
