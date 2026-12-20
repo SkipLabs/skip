@@ -189,7 +189,6 @@ untracked native fun getpid(): Int;
 @no_alloc
 untracked native fun kill(pid: Int, sig: Int): void;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_try_kill")
 @no_alloc
 private untracked native fun rawTryKill(pid: Int, sig: Int): Int;
@@ -200,7 +199,6 @@ untracked fun tryKill(pid: Int, sig: Int): Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_process_exists")
 @no_alloc
 private untracked native fun rawProcessExists(pid: Int): Int;
@@ -215,27 +213,22 @@ untracked fun processExists(pid: Int): Bool {
 @no_alloc
 private native fun rawSignalOsCode(portableCode: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_watch")
 @no_alloc
 private untracked native fun rawSignalWatch(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_unwatch")
 @no_alloc
 private untracked native fun rawSignalUnwatch(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_ignore")
 @no_alloc
 private untracked native fun rawSignalIgnore(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_take")
 @no_alloc
 private untracked native fun rawSignalTake(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_peek")
 @no_alloc
 private untracked native fun rawSignalPeek(osSig: Int): Int;
