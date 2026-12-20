@@ -7378,10 +7378,11 @@ untracked fun registerNamedContextsChecked(
 //   returns `false` (CAS conflict).
 // - If all `checkedSlots` still match `expectedContexts` but `systemSlot`
 //   changed concurrently (e.g. a disjoint stage committed its own metadata into
-//   the shared system context), invokes `mergeSystem(curSys, newSys)` under the
-//   lock to rebase the system metadata instead of failing with a spurious CAS
-//   conflict. Returning `None()` from `mergeSystem` aborts and returns `false`.
-@allow_tracked_call
+//   the shared system context), invokes `mergeSystem(curSys, newSys)` outside
+//   `gGlobalLock()` to rebase the system metadata instead of failing with a
+//   spurious CAS conflict. Returning `None()` from `mergeSystem` aborts and
+//   returns `false`.
+// Tracked callers cross this boundary explicitly; `mergeSystem` remains tracked.
 untracked fun registerNamedContextsWithSystemMerge(
   expectedContexts: ?Contexts,
   checkedSlots: readonly Sequence<String>,
