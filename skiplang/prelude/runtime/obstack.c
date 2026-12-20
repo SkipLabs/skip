@@ -719,6 +719,8 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
   }
   sk_new_page();
   const size_t prefix_bytes = SK_REGION_BITMAP_WORDS * sizeof(uint32_t);
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
   for (size_t i = 0; i < count; i++) {
     sk_region_page_t* info = &stats[i];
     if (info->live == 0) continue;
@@ -753,6 +755,10 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
         info->relocated[ordinal++] = copy + left;
         bits &= bits - 1;
       }
+    }
+    if (__builtin_expect(free_hook != NULL, 0)) {
+      free_hook((const void*)pages[i].key,
+                (const char*)pages[i].key + pages[i].key->size);
     }
     sk_free_page(pages[i].key);
   }
@@ -830,6 +836,8 @@ void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
   sk_obstack_t* last = NULL;
   size_t retained = 0;
   size_t live = 0;
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
   for (sk_obstack_t* cursor = page; cursor != saved->page;) {
     sk_obstack_t* previous = cursor->previous;
     size_t index = sk_get_obstack_idx((char*)cursor, pages, count);
@@ -842,6 +850,9 @@ void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
       retained += cursor->size;
       live += stats[index].live;
     } else {
+      if (__builtin_expect(free_hook != NULL, 0)) {
+        free_hook((const void*)cursor, (const char*)cursor + cursor->size);
+      }
       sk_free_page(cursor);
     }
     cursor = previous;
@@ -1115,9 +1126,15 @@ void SKIP_adopt_Obstack(void* detached) {
 void SKIP_release_Obstack(void* detached) {
   sk_detached_arena_t* arena = detached;
   if (arena == NULL) return;
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_obstack_on_free_page_hook, __ATOMIC_RELAXED);
   for (size_t i = 0; i < arena->count; i++) {
     if ((uint64_t)arena->pages[i].key != arena->pages[i].value) {
-      sk_free_page(arena->pages[i].key);
+      sk_obstack_t* fpage = arena->pages[i].key;
+      if (__builtin_expect(free_hook != NULL, 0)) {
+        free_hook((const void*)fpage, (const char*)fpage + fpage->size);
+      }
+      sk_free_page(fpage);
     }
   }
   if (arena->pages)
