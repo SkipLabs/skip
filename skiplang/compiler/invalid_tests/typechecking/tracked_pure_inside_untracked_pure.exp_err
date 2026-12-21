@@ -1,0 +1,23 @@
+File "invalid_tests/typechecking/tracked_pure_inside_untracked_pure.sk", line 4, characters 30-30:
+You cannot capture this variable
+2 |   u = untracked () ~> 42;
+3 |   outer = untracked () ~> {
+4 |     inner: () ~> Int = () ~> u();
+  |                              ^
+5 |     inner()
+
+File "invalid_tests/typechecking/tracked_pure_inside_untracked_pure.sk", line 2, characters 7-24:
+Mutable because of this position
+1 | untracked fun main(): void {
+2 |   u = untracked () ~> 42;
+  |       ^^^^^^^^^^^^^^^^^^
+3 |   outer = untracked () ~> {
+
+File "invalid_tests/typechecking/tracked_pure_inside_untracked_pure.sk", line 4, characters 24-32:
+Because this closure was declared as pure (~>)
+Try '->' instead
+2 |   u = untracked () ~> 42;
+3 |   outer = untracked () ~> {
+4 |     inner: () ~> Int = () ~> u();
+  |                        ^^^^^^^^^
+5 |     inner()

@@ -4,6 +4,22 @@ module Typechecking_UntrackedLambdaTarget;
 untracked fun answer(): Int {
   42
 }
+
+untracked fun addOne(x: Int): Int {
+  x + 1
+}
+
+class StaticTarget() {
+  static untracked fun fortyTwo(): Int {
+    42
+  }
+}
+
+mutable class LocalCell(mutable v: Int)
+
+fun wrapPure<F: untracked () ~> Int>(fn: F): untracked () ~> Int {
+  untracked () ~> fn()
+}
 module end;
 
 module Typechecking_UntrackedLambda;
@@ -15,6 +31,37 @@ untracked fun main(): void {
   f = untracked () ~> Target.answer();
   u: untracked () ~> Int = untracked () ~> 42;
   g = untracked () ~> u();
-  print_raw(if (inc(0) == 1 && f() == 42 && g() == 42) "Pass\n" else "Fail")
+  nested = untracked () ~> {
+    inner = untracked () ~> u();
+    inner()
+  };
+  vec = Vector[u];
+  fromVec = untracked () ~> vec[0]();
+  wrapped = Target.wrapPure(u);
+  piped = untracked () ~> (41 |> Target.addOne);
+  staticRef = Target.StaticTarget::fortyTwo;
+  fromStatic = untracked () ~> staticRef();
+  localMut = untracked () ~> {
+    x = 41;
+    !x = x + 1;
+    x
+  };
+  mutParam: untracked (mutable Target.LocalCell) ~> Int = untracked c ~> {
+    c.!v = c.v + 1;
+    c.v
+  };
+  fromMutParam = untracked () ~> mutParam(mutable Target.LocalCell(41));
+  ok =
+    inc(0) == 1 &&
+    f() == 42 &&
+    g() == 42 &&
+    nested() == 42 &&
+    fromVec() == 42 &&
+    wrapped() == 42 &&
+    piped() == 42 &&
+    fromStatic() == 42 &&
+    localMut() == 42 &&
+    fromMutParam() == 42;
+  print_raw(if (ok) "Pass\n" else "Fail")
 }
 module end;
