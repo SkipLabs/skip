@@ -167,10 +167,16 @@ fun testExceptionStateReadsAreNotCseMerged(): void {
       throw RuntimeError("outer")
     } catch {
     | outer ->
+      saveExn(outer);
       innerMessage = try {
         throw RuntimeError("inner")
       } catch {
-      | inner -> inner.getMessage()
+      | inner ->
+        prev = getExn();
+        saveExn(inner);
+        innerRead = getExn().getMessage();
+        saveExn(prev);
+        innerRead
       };
       T.expectEq(innerMessage, "inner");
       T.expectEq(getExn().getMessage(), "outer");
