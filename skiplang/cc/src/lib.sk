@@ -551,7 +551,9 @@ class Build(
       };
       !in_flight = remaining;
       if (!progressed && !in_flight.isEmpty()) {
-        Time.sleep_ms(5)
+        // Issue #242 Track 2: explicit untracked boundary for the poll-loop
+        // sleep (Time.sleep_ms no longer carries @allow_tracked_call).
+        _ = Unsafe.unsafe_untracked_call(untracked () -> Time.sleep_ms(5))
       }
     };
 

@@ -20,7 +20,10 @@ untracked native fun time_ms(): Int;
 untracked native fun time_ns(): Int;
 
 // Sleep for the given number of milliseconds.
-@allow_tracked_call
+// Issue #242 Track 2 (slice B): deliberately no `@allow_tracked_call`
+// bridge — imperative callers should be declared `untracked` and call
+// `Time.sleep_ms` directly; only reactive-boundary code crosses from
+// tracked code via `Unsafe.unsafe_untracked_call`.
 @cpp_extern("SKIP_sleep_ms")
 @no_alloc
 untracked native fun sleep_ms(ms: Int): void;
@@ -30,7 +33,9 @@ untracked native fun sleep_ms(ms: Int): void;
 @alloc("bounded")
 native fun strftime(format: String, timestamp: Int): String;
 
-@allow_tracked_call
+// Issue #242 Track 2 (slice B): no `@allow_tracked_call` bridge — see
+// `sleep_ms` above for the caller convention. `strftimeUtc` is
+// LC_TIME-dependent, so keeping it `untracked` is sound.
 @cpp_extern("SKIP_strftime_utc")
 @alloc("bounded")
 untracked native fun strftimeUtc(format: String, timestamp: Int): String;
@@ -38,7 +43,8 @@ untracked native fun strftimeUtc(format: String, timestamp: Int): String;
 // Local timezone offset from UTC in seconds for the given calendar date.
 // Reads the ambient process timezone (`TZ` / `/etc/localtime`); returns 0 if
 // the date cannot be represented by the host platform's localtime conversion.
-@allow_tracked_call
+// Issue #242 Track 2 (slice B): no `@allow_tracked_call` bridge — see
+// `sleep_ms` above for the caller convention.
 @cpp_extern("SKIP_localetimezone")
 @no_alloc
 untracked native fun local_tz_offset(
@@ -50,7 +56,8 @@ untracked native fun local_tz_offset(
 // Local timezone abbreviation (e.g. "UTC", "CET", "PDT") for the given date.
 // Reads the ambient process timezone (`TZ` / `/etc/localtime`); returns "" if
 // the date cannot be represented by the host platform's localtime conversion.
-@allow_tracked_call
+// Issue #242 Track 2 (slice B): no `@allow_tracked_call` bridge — see
+// `sleep_ms` above for the caller convention.
 @cpp_extern("SKIP_localetimezonename")
 @alloc("bounded")
 untracked native fun local_tz_name(

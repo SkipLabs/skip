@@ -630,6 +630,14 @@ fun feedDeltaStr(
   if (isReset) "RESET" else \`DELTA:\${keys.size()}\`
 }
 
+// Issue #242 Track 2: named tracked helper for the untracked sleep —
+// Time.sleep_ms no longer carries @allow_tracked_call, and a direct call or
+// inline wrap inside the pure ctx ~> lambda in main below would trip
+// frozen_lambda_captures_untracked.
+fun sleepMsHold(ms: Int): void {
+  _ = Unsafe.unsafe_untracked_call(untracked () -> Time.sleep_ms(ms))
+}
+
 fun main(): void {
   args = Environ.args().collect(Array);
   doCompact = args.contains("--compact");
@@ -668,7 +676,7 @@ fun main(): void {
 
       if (holdMs > 0) {
         readyFile.each(p -> FileSystem.writeTextFile(p, "ready"));
-        _ = Time.sleep_ms(holdMs)
+        sleepMsHold(holdMs)
       };
 
       print_string(

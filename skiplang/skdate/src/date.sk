@@ -1,6 +1,11 @@
 module SKDate;
 
-fun localeTimeZone(year: UInt32, month: UInt32, day: UInt32): Int32 {
+// Reads the ambient process timezone — genuinely external state, so this is
+// `untracked` per the issue #242 Track 2 convention (Time.local_tz_offset no
+// longer carries @allow_tracked_call). Tracked callers cross via
+// `Unsafe.unsafe_untracked_call`; the SKDate formatting machinery should
+// migrate to untracked entrypoints in a follow-up (TODO(#242)).
+untracked fun localeTimeZone(year: UInt32, month: UInt32, day: UInt32): Int32 {
   Time.local_tz_offset(year, month, day)
 }
 
@@ -406,10 +411,14 @@ base class TZKind {
   fun toTimeZone(date: Date): TimeZone
   | TZ(value) -> value
   | TZLocal() ->
-    ltz = localeTimeZone(
-      UInt32::truncate(date.getYear()),
-      UInt32::truncate(date.getMonth().getCode()),
-      UInt32::truncate(date.getDayOfMonth()),
+    // TODO(#242): temporary bridge — TZKind.toTimeZone and the SKDate
+    // formatting machinery should become untracked entrypoints in a follow-up.
+    ltz = Unsafe.unsafe_untracked_call(untracked () ->
+      localeTimeZone(
+        UInt32::truncate(date.getYear()),
+        UInt32::truncate(date.getMonth().getCode()),
+        UInt32::truncate(date.getDayOfMonth()),
+      )
     );
     TimeZone::fromSeconds(ltz.toInt())
 }

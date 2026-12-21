@@ -33,7 +33,16 @@ fun localDateName_(month: Bool, code: Int, short: Bool): String {
   )
 }
 
-fun localeTimeZoneName(year: UInt32, month: UInt32, day: UInt32): String {
+// Reads the ambient process timezone — genuinely external state, so this is
+// `untracked` per the issue #242 Track 2 convention (Time.local_tz_name no
+// longer carries @allow_tracked_call). Tracked callers cross via
+// `Unsafe.unsafe_untracked_call`; the SKDate formatting machinery should
+// migrate to untracked entrypoints in a follow-up (TODO(#242)).
+untracked fun localeTimeZoneName(
+  year: UInt32,
+  month: UInt32,
+  day: UInt32,
+): String {
   Time.local_tz_name(year, month, day)
 }
 
@@ -157,10 +166,14 @@ base class FmtElement uses Equality {
       }
     }
   | FmtTimezoneName() ->
-    localeTimeZoneName(
-      UInt32::truncate(date.date.getYear()),
-      UInt32::truncate(date.date.getMonth().getCode()),
-      UInt32::truncate(date.date.getDayOfMonth()),
+    // TODO(#242): temporary bridge — the SKDate formatting machinery should
+    // become untracked entrypoints in a follow-up.
+    Unsafe.unsafe_untracked_call(untracked () ->
+      localeTimeZoneName(
+        UInt32::truncate(date.date.getYear()),
+        UInt32::truncate(date.date.getMonth().getCode()),
+        UInt32::truncate(date.date.getDayOfMonth()),
+      )
     )
 }
 
