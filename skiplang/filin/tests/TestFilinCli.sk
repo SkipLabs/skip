@@ -1096,6 +1096,55 @@ fun testResolveExternalLinkSpecCrossTargetFlags(): void {
 }
 
 @test
+fun testWasmStackFirstFlagParsing(): void {
+  // `--stack-first` (issue #90 §6) must be ACCEPTED by filin's wasm arg
+  // parsing: filin's in-memory linker already places the stack at the start
+  // of linear memory (ReactiveLinker assigns data addresses starting at
+  // max(16, alignUp(stackSize, 16)) and initializes `__stack_pointer` to the
+  // aligned stack size), so the flag is a no-op for the in-memory path and
+  // only matters when filin falls back to wasm-ld with the raw args.
+  // Accepting it here also keeps skc's reactive wasm links (which pass the
+  // flag via buildWasmFilinArgs) on the in-memory fast path instead of
+  // forcing a fallback on every link.
+  statusStr = (st: Filin.FilinGraphStatus) ->
+    st match {
+    | Filin.FilinGraphOk() -> "ok"
+    | Filin.FilinGraphIdle() -> "idle"
+    | Filin.FilinGraphFallback(r) -> `fallback(${r})`
+    | Filin.FilinGraphFailed(m) -> `failed(${m})`
+    };
+  sfSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array[
+      "-o",
+      "/tmp/out_stack_first.wasm",
+      "--no-entry",
+      "-allow-undefined",
+      "--stack-first",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectEq(statusStr(sfSpec.status), "ok");
+
+  // `--no-stack-first` requests the data-first layout, which filin's
+  // in-memory linker cannot produce: it must fall back to wasm-ld (which
+  // honors the flag) rather than silently linking with the wrong layout.
+  nsfSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array[
+      "-o",
+      "/tmp/out_no_stack_first.wasm",
+      "--no-entry",
+      "--no-stack-first",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  T.expectTrue(nsfSpec.status is Filin.FilinGraphFallback _)
+}
+
+@test
 fun testElfSymbolVersioningSharedCondvar(): void {
   // Linux-only ELF symbol versioning regression test:
   // Without `.gnu.version` / `.gnu.version_r`, glibc's dynamic linker resolves
