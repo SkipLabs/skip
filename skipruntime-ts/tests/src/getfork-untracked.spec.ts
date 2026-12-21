@@ -11,6 +11,7 @@
 // crossing accepts a tracked callee too), so only a source-level pin catches
 // a revert of the declaration itself; the compiler-side CSE semantics are
 // pinned at -O2 by skiplang/compiler/tests/reactive/codegen/cse_untracked.sk.in.
+import { describe, it } from "node:test";
 import { expect } from "earl";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

@@ -165,7 +165,7 @@ test-native-example-%:
 .PHONY: run-bun-unit
 run-bun-unit:
 	cd tests && \
-	bun --bun ../../node_modules/.bin/mocha --config .mocharc.bun.json
+	bun test --timeout 30000 dist/src/addon.spec.js
 
 .PHONY: test-bun-unit
 test-bun-unit: build

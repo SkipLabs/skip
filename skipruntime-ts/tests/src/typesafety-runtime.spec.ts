@@ -1,3 +1,4 @@
+import { describe, it } from "node:test";
 import { expect } from "earl";
 import type { AnySkipService } from "@skipruntime/core/internal.js";
 import {

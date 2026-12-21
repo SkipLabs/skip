@@ -14,7 +14,7 @@ Skip reactive runtime: TypeScript packages (`@skipruntime/*`, `@skip-adapter/*`,
 | `adapters/{foundationdb,kafka,postgres,rocksdb,sql}/` | `@skip-adapter/{foundationdb,kafka,postgres,rocksdb,sql}` |
 | `metapackage/` | `@skiplabs/skip` |
 | `skiplang/{core,ffi}/` | Skiplang reactive runtime (`Runtime.sk`) and C/Wasm FFI (`FFI.sk`) |
-| `tests/` | Mocha unit tests (`src/*.spec.ts`), Wasm/native example goldens (`tests/examples/`), `native_addon_unreleased/` Docker rehearsal |
+| `tests/` | `node:test` unit tests (`src/*.spec.ts`), Wasm/native example goldens (`tests/examples/`), `native_addon_unreleased/` Docker rehearsal |
 
 ## Build & test
 
@@ -25,7 +25,7 @@ Always use `make` targets rather than bare `npm` commands — `Makefile` exports
 | Typecheck & lint TS (fast, no native build) | `make check-ts` |
 | Verify type-safety probes with TScert (fast, no native build) | `make check-tscert` |
 | Full Node test suite (unit + Wasm/native examples + error-type check) | `make test-skipruntime-ts` |
-| Unit tests only (Mocha, after `make -C skipruntime-ts build`) | `make -C skipruntime-ts test` (single spec: `cd skipruntime-ts/tests && npx mocha dist/src/<name>.spec.js`) |
+| Unit tests only (`node:test`, after `make -C skipruntime-ts build`) | `make -C skipruntime-ts test` (single spec: `cd skipruntime-ts/tests && node --test dist/src/<name>.spec.js`) |
 | Bun tests (unit + examples) | `make test-skipruntime-ts-bun` |
 | Single Wasm / native example | `make -C skipruntime-ts test-wasm-example-<name>` / `test-native-example-<name>` |
 | Native-addon release rehearsal (Docker) | `cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh` |

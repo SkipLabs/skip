@@ -1,3 +1,4 @@
+import { describe, it } from "node:test";
 import { expect } from "earl";
 import { exportJSON, type Binding } from "@skipruntime/core/json.js";
 

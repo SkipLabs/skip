@@ -32,7 +32,7 @@ import {
 } from "@skipruntime/core";
 import { Count, Sum } from "@skipruntime/helpers";
 
-import { it as mit, type AsyncFunc } from "mocha";
+import { it as mit, type TestContext } from "node:test";
 
 import pg from "pg";
 import { PostgresExternalService } from "@skip-adapter/postgres";
@@ -931,19 +931,87 @@ class PostgresBoolCheck
   }
 }
 
-class PostgresBoolResource implements Resource<Input_NN> {
-  instantiate(
-    _collections: Input_NN,
-    context: Context,
-  ): EagerCollection<number, boolean> {
-    return context
-      .useExternalResource<number, PostgresRow>({
-        service: "postgres",
-        identifier: "skip_test",
-        params: { key: { col: "id", type: "INTEGER" } },
-      })
-      .map(PostgresBoolCheck);
+function makePostgresResources(table1: string, table2: string) {
+  class PostgresBoolResource implements Resource<Input_NN> {
+    instantiate(
+      _collections: Input_NN,
+      context: Context,
+    ): EagerCollection<number, boolean> {
+      return context
+        .useExternalResource<number, PostgresRow>({
+          service: "postgres",
+          identifier: table1,
+          params: { key: { col: "id", type: "INTEGER" } },
+        })
+        .map(PostgresBoolCheck);
+    }
   }
+
+  class PostgresResource implements Resource<Input_NN> {
+    instantiate(
+      collections: Input_NN,
+      context: Context,
+    ): EagerCollection<number, number> {
+      const pg_data: EagerCollection<number, number> = context
+        .useExternalResource<number, PostgresRow>({
+          service: "postgres",
+          identifier: table1,
+          params: { key: { col: "id", type: "INTEGER" } },
+        })
+        .map(PostgresRowExtract);
+      const pg_data2: EagerCollection<number, number> = context
+        .useExternalResource<number, PostgresRow>({
+          service: "postgres",
+          identifier: table2,
+          params: { key: { col: "id", type: "INTEGER" } },
+        })
+        .map(PostgresRowExtract);
+      return collections.input
+        .map(PointwiseSum, pg_data)
+        .map(PointwiseSum, pg_data2);
+    }
+  }
+
+  class PostgresResourceWithException implements Resource<Input_NN> {
+    instantiate(
+      _collections: Input_NN,
+      context: Context,
+    ): EagerCollection<number, number> {
+      const pg_data: EagerCollection<number, number> = context
+        .useExternalResource<number, PostgresRow>({
+          service: "postgres",
+          identifier: table1,
+          params: { key: { col: "id", type: "INTEGER" } },
+        })
+        .map(PostgresRowExtract);
+      return pg_data.map(NMapWithException);
+    }
+  }
+
+  class StreamingPostgresResource implements Resource<Input_NN> {
+    instantiate(
+      _collections: Input_NN,
+      context: Context,
+    ): EagerCollection<number, number> {
+      return context
+        .useExternalResource<number, PostgresRow>({
+          service: "postgres",
+          identifier: table1,
+          params: {
+            key: { col: "id", type: "INTEGER" },
+            syncHistoricData: false,
+          },
+        })
+        .map(PostgresRowExtract);
+    }
+  }
+
+  return {
+    PostgresBoolResource,
+    PostgresResource,
+    PostgresResourceWithException,
+    StreamingPostgresResource,
+  };
 }
 
 class PointwiseSum implements Mapper<number, number, number, number> {
@@ -956,68 +1024,9 @@ class PointwiseSum implements Mapper<number, number, number, number> {
   }
 }
 
-class PostgresResource implements Resource<Input_NN> {
-  instantiate(
-    collections: Input_NN,
-    context: Context,
-  ): EagerCollection<number, number> {
-    const pg_data: EagerCollection<number, number> = context
-      .useExternalResource<number, PostgresRow>({
-        service: "postgres",
-        identifier: "skip_test",
-        params: { key: { col: "id", type: "INTEGER" } },
-      })
-      .map(PostgresRowExtract);
-    const pg_data2: EagerCollection<number, number> = context
-      .useExternalResource<number, PostgresRow>({
-        service: "postgres",
-        identifier: "skip_test2",
-        params: { key: { col: "id", type: "INTEGER" } },
-      })
-      .map(PostgresRowExtract);
-    return collections.input
-      .map(PointwiseSum, pg_data)
-      .map(PointwiseSum, pg_data2);
-  }
-}
-
 class InputResource implements Resource<Input_NN> {
   instantiate(collections: Input_NN): EagerCollection<number, number> {
     return collections.input;
-  }
-}
-
-class PostgresResourceWithException implements Resource<Input_NN> {
-  instantiate(
-    _collections: Input_NN,
-    context: Context,
-  ): EagerCollection<number, number> {
-    const pg_data: EagerCollection<number, number> = context
-      .useExternalResource<number, PostgresRow>({
-        service: "postgres",
-        identifier: "skip_test",
-        params: { key: { col: "id", type: "INTEGER" } },
-      })
-      .map(PostgresRowExtract);
-    return pg_data.map(NMapWithException);
-  }
-}
-
-class StreamingPostgresResource implements Resource<Input_NN> {
-  instantiate(
-    _collections: Input_NN,
-    context: Context,
-  ): EagerCollection<number, number> {
-    return context
-      .useExternalResource<number, PostgresRow>({
-        service: "postgres",
-        identifier: "skip_test",
-        params: {
-          key: { col: "id", type: "INTEGER" },
-          syncHistoricData: false,
-        },
-      })
-      .map(PostgresRowExtract);
   }
 }
 
@@ -1029,35 +1038,36 @@ const pg_config = {
   password: "secret",
 };
 
-// One-off client to create a test SQL table and set up its contents
-const pgSetupClient = new pg.Client(pg_config);
-let pgIsSetup = false;
+const pgSetupTables = new Set<string>();
 
 async function trySetupDB(
   service: PostgresExternalService,
+  table1: string,
+  table2: string,
   retries: number = 3,
 ): Promise<boolean> {
   if (retries <= 0) {
     return false;
   }
-  if (
-    !service.isConnected() ||
-    !("_connected" in pgSetupClient) ||
-    !pgSetupClient._connected
-  ) {
+  if (!service.isConnected()) {
     await timeout(50);
-    return await trySetupDB(service, retries - 1);
+    return await trySetupDB(service, table1, table2, retries - 1);
   }
-  if (!pgIsSetup) {
-    await pgSetupClient.query(`
-DROP TABLE IF EXISTS skip_test;
-CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
-INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, true);
-DROP TABLE IF EXISTS skip_test2;
-CREATE TABLE skip_test2 (id INTEGER, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
-INSERT INTO skip_test2 (id, x, flag) VALUES (1, 100, true), (2, 100, false), (2, 100, true), (3, 100, false), (3, 100, true), (3, 100, false);`);
-    await pgSetupClient.end();
-    pgIsSetup = true;
+  if (!pgSetupTables.has(table1)) {
+    const setupClient = new pg.Client(pg_config);
+    await setupClient.connect();
+    try {
+      await setupClient.query(`
+DROP TABLE IF EXISTS ${table1};
+CREATE TABLE ${table1} (id INTEGER PRIMARY KEY, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO ${table1} (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, true);
+DROP TABLE IF EXISTS ${table2};
+CREATE TABLE ${table2} (id INTEGER, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO ${table2} (id, x, flag) VALUES (1, 100, true), (2, 100, false), (2, 100, true), (3, 100, false), (3, 100, true), (3, 100, false);`);
+      pgSetupTables.add(table1);
+    } finally {
+      await setupClient.end();
+    }
   }
 
   return true;
@@ -1073,29 +1083,31 @@ class ParseAndMultiply implements Mapper<string, string, string, number> {
   }
 }
 
-class KafkaResource implements Resource<Input_NN> {
-  instantiate(
-    collections: Input_NN,
-    context: Context,
-  ): EagerCollection<string, number> {
-    return context
-      .useExternalResource<string, string>({
-        service: "kafka",
-        identifier: "skip-test-topic",
-        params: {},
-      })
-      .map(ParseAndMultiply, collections.input);
-  }
-}
-
 const kafka_config = {
   clientId: "skip-kafka-test",
   brokers: [{ host: "localhost", port: 9092 }],
   retry: { multiplier: 1.5 },
   logLevel: kafkaLogLevel.NOTHING,
 };
-function kafkaService() {
-  const kafka = new KafkaExternalService(kafka_config);
+function kafkaService(topic: string, suffix: string) {
+  class KafkaResource implements Resource<Input_NN> {
+    instantiate(
+      collections: Input_NN,
+      context: Context,
+    ): EagerCollection<string, number> {
+      return context
+        .useExternalResource<string, string>({
+          service: "kafka",
+          identifier: topic,
+          params: {},
+        })
+        .map(ParseAndMultiply, collections.input);
+    }
+  }
+  const kafka = new KafkaExternalService({
+    ...kafka_config,
+    clientId: `skip-kafka-test-${suffix}`,
+  });
   return {
     inputs: {
       input: new InputDefinition<number, number>([
@@ -1115,19 +1127,32 @@ function kafkaService() {
 // Wrap service instantiation in a function so that the WASM and Native tests get ahold
 // of separate DB clients and manage their lifecycle properly; normally you'd just
 // construct a service object like the other tests in this file.
-const postgresService = async (inresource: boolean) => {
+const postgresService = async (
+  inresource: boolean,
+  table1: string,
+  table2: string,
+) => {
   const postgres = new PostgresExternalService(pg_config);
-  await withAlternateConsoleError(
-    () => {},
-    async () => {
-      pgSetupClient.connect().catch(() => {
-        throw new Error("Error connecting to PostgreSQL test instance");
-      });
-      if (!(await trySetupDB(postgres))) {
-        throw new Error("Failed to set up test Postgres DB");
-      }
-    },
-  );
+  try {
+    await withAlternateConsoleError(
+      () => {},
+      async () => {
+        if (!(await trySetupDB(postgres, table1, table2))) {
+          throw new Error("Failed to set up test Postgres DB");
+        }
+      },
+    );
+  } catch (e) {
+    await postgres.shutdown();
+    throw e;
+  }
+
+  const {
+    PostgresBoolResource,
+    PostgresResource,
+    PostgresResourceWithException,
+    StreamingPostgresResource,
+  } = makePostgresResources(table1, table2);
 
   return {
     inputs: {
@@ -1149,14 +1174,14 @@ const postgresService = async (inresource: boolean) => {
       const pg_data: EagerCollection<number, number> = context
         .useExternalResource<number, PostgresRow>({
           service: "postgres",
-          identifier: "skip_test",
+          identifier: table1,
           params: { key: { col: "id", type: "INTEGER" } },
         })
         .map(PostgresRowExtract);
       const pg_data2: EagerCollection<number, number> = context
         .useExternalResource<number, PostgresRow>({
           service: "postgres",
-          identifier: "skip_test2",
+          identifier: table2,
           params: { key: { col: "id", type: "INTEGER" } },
         })
         .map(PostgresRowExtract);
@@ -1452,8 +1477,16 @@ export function initTests(
     service: SkipService<InputDefs, ResourceInputs>,
   ) => Promise<ServiceInstance>,
 ) {
-  const it = (title: string, fn?: AsyncFunc) =>
-    mit(`${title}[${category}]`, fn);
+  const it = (
+    title: string,
+    fn?: (t: TestContext) => Promise<void> | void,
+  ): void => {
+    if (fn === undefined) {
+      void mit.todo(`${title}[${category}]`);
+    } else {
+      void mit(`${title}[${category}]`, { timeout: 30000 }, fn);
+    }
+  };
 
   it("testLegacyInitialDataServiceRejected", async () => {
     const legacyService = {
@@ -2316,14 +2349,17 @@ export function initTests(
     }
   });
 
-  const testPostgres = async function (
-    ctx: Mocha.Context,
-    inresource: boolean,
-  ) {
+  const suffix = category.toLowerCase();
+  const pgTable1 = `skip_test_${suffix}`;
+  const pgTable2 = `skip_test2_${suffix}`;
+
+  const testPostgres = async function (ctx: TestContext, inresource: boolean) {
     let service;
     const pgClient = new pg.Client(pg_config);
     try {
-      service = await initService(await postgresService(inresource));
+      service = await initService(
+        await postgresService(inresource, pgTable1, pgTable2),
+      );
       await pgClient.connect();
     } catch {
       if ("CIRCLECI" in process.env || "BUILDKITE" in process.env) {
@@ -2339,6 +2375,7 @@ export function initTests(
       );
       if (service) await service.close();
       ctx.skip();
+      return;
     }
     try {
       const resource = "resource";
@@ -2355,8 +2392,8 @@ export function initTests(
         [2, [222]],
         [3, [333]],
       ]);
-      await pgClient.query("UPDATE skip_test SET x = 1000 WHERE id = 1;");
-      await pgClient.query("DELETE FROM skip_test WHERE id = 2;");
+      await pgClient.query(`UPDATE ${pgTable1} SET x = 1000 WHERE id = 1;`);
+      await pgClient.query(`DELETE FROM ${pgTable1} WHERE id = 2;`);
       await notifier.wait([
         [false, [[1, [1110]]]],
         [false, [[2, [220]]]],
@@ -2373,11 +2410,11 @@ export function initTests(
       const notifier2 = new Notifier(service, instanceId2);
       notifier2.checkInit([]);
 
-      await pgClient.query("INSERT INTO skip_test (id, x) VALUES (5, 5);");
+      await pgClient.query(`INSERT INTO ${pgTable1} (id, x) VALUES (5, 5);`);
       await notifier2.wait([[false, [[5, [5]]]]]);
       expect(await service.getAll(streamingResource)).toEqual([[5, [5]]]);
 
-      await pgClient.query("TRUNCATE skip_test;");
+      await pgClient.query(`TRUNCATE ${pgTable1};`);
       await Promise.all([
         notifier2.wait([[false, [[5, []]]]]),
         notifier.wait([
@@ -2398,13 +2435,13 @@ export function initTests(
       ]);
       notifier.close();
 
-      await pgClient.query("INSERT INTO skip_test (id, x) VALUES (6, 6);");
+      await pgClient.query(`INSERT INTO ${pgTable1} (id, x) VALUES (6, 6);`);
       await notifier2.wait([[false, [[6, [6]]]]]);
       expect(await service.getAll(streamingResource)).toEqual([[6, [6]]]);
       notifier2.close();
 
       await pgClient.query(
-        "INSERT INTO skip_test (id, x, flag) VALUES (7, 7, true);",
+        `INSERT INTO ${pgTable1} (id, x, flag) VALUES (7, 7, true);`,
       );
       const boolResource = "boolResource";
       const boolInstanceId = "unsafe.fixed.resource.ident.bool";
@@ -2427,7 +2464,7 @@ export function initTests(
       expect((initBools[0]![1][0] as unknown) === false).toEqual(true);
       expect((initBools[1]![1][0] as unknown) === true).toEqual(true);
 
-      await pgClient.query("UPDATE skip_test SET flag = false WHERE id = 7;");
+      await pgClient.query(`UPDATE ${pgTable1} SET flag = false WHERE id = 7;`);
       await boolNotifier.wait([[false, [[7, [false]]]]]);
       const updatedBools = await service.getAll<number, boolean>(boolResource);
       expect(updatedBools).toEqual([
@@ -2453,7 +2490,7 @@ export function initTests(
         (...msgs) => msgs.forEach((x) => errorMessages.push(x)),
         async () => {
           await pgClient.query(
-            "INSERT INTO skip_test (id, x) VALUES (42, 42);",
+            `INSERT INTO ${pgTable1} (id, x) VALUES (42, 42);`,
           );
           await withRetries(
             () => {
@@ -2464,7 +2501,7 @@ export function initTests(
             20,
           );
           expect(errorMessages[0]).toEqual(
-            "Uncaught error triggered by Postgres adapter update (key 42, table skip_test):",
+            `Uncaught error triggered by Postgres adapter update (key 42, table ${pgTable1}):`,
           );
           expect(errorMessages[1]).toBeA(Error);
           expect((errorMessages[1] as Error).message).toMatchRegex(
@@ -2474,34 +2511,46 @@ export function initTests(
       );
     } finally {
       await pgClient.query(`
-DROP TABLE IF EXISTS skip_test;
-CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
-INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, true);`);
+DROP TABLE IF EXISTS ${pgTable1};
+CREATE TABLE ${pgTable1} (id INTEGER PRIMARY KEY, x INTEGER, flag BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO ${pgTable1} (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, true);`);
       await pgClient.end();
       await service.close();
     }
   };
 
-  it("testPostgresInResource", async function () {
-    await testPostgres(this, true);
+  it("testPostgresInResource", async (t) => {
+    await testPostgres(t, true);
   });
 
-  it("testPostgresInService", async function () {
-    await testPostgres(this, false);
+  it("testPostgresInService", async (t) => {
+    await testPostgres(t, false);
   });
 
-  it("testKafka", async function () {
+  it("testKafka", async (t) => {
     const resourceId = "unsafe.fixed.resource.ident";
+    const kafkaTopic = `skip-test-topic-${suffix}`;
+    const kafkaTopic2 = `skip-test-topic2-${suffix}`;
     let service;
     let producer;
     try {
-      service = await initService(kafkaService());
-      producer = new Kafka({
+      const kafkaClient = new Kafka({
         ...kafka_config,
-        clientId: "skip-test-producer",
+        clientId: `skip-test-producer-${suffix}`,
         brokers: ["localhost:9092"],
         retry: { retries: 3, maxRetryTime: 1000 },
-      }).producer();
+      });
+      const admin = kafkaClient.admin();
+      await admin.connect();
+      try {
+        await admin.createTopics({
+          topics: [{ topic: kafkaTopic }, { topic: kafkaTopic2 }],
+        });
+      } finally {
+        await admin.disconnect();
+      }
+      service = await initService(kafkaService(kafkaTopic, suffix));
+      producer = kafkaClient.producer();
       await producer.connect();
     } catch {
       if ("CIRCLECI" in process.env || "BUILDKITE" in process.env) {
@@ -2513,11 +2562,9 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       console.warn(
         "\tdocker run -d --name=skip-kafka-container -p 9092:9092 apache/kafka",
       );
-      console.warn(
-        "\tdocker exec -ti skip-kafka-container /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic skip-test-topic",
-      );
       if (service) await service.close();
-      this.skip();
+      t.skip();
+      return;
     }
     try {
       await service.instantiateResource(resourceId, "resource", {});
@@ -2527,8 +2574,8 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
         const noise = Math.floor(Math.random() * 1_000_000_000);
         return { key: String(noise), value: String(1 + (noise % 5)) };
       });
-      await producer.send({ topic: "skip-test-topic", messages });
-      await producer.send({ topic: "skip-test-topic2", messages });
+      await producer.send({ topic: kafkaTopic, messages });
+      await producer.send({ topic: kafkaTopic2, messages });
       await withRetries(async () => {
         for (const { key, value } of messages) {
           const expected = 10 * Number(value) ** 2;

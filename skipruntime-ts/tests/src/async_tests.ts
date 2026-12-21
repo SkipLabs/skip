@@ -19,7 +19,7 @@ import type {
 } from "@skipruntime/core";
 import { InputDefinition, LoadStatus } from "@skipruntime/core";
 
-import { it as mit, type AsyncFunc } from "mocha";
+import { it as mit, type TestContext } from "node:test";
 
 type Input_NN = { input: EagerCollection<number, number> };
 
@@ -732,8 +732,16 @@ export function initAsyncTests(
     service: SkipService<InputDefs, ResourceInputs>,
   ) => Promise<ServiceInstance>,
 ) {
-  const it = (title: string, fn?: AsyncFunc) =>
-    mit(`${title}[${category}]`, fn);
+  const it = (
+    title: string,
+    fn?: (t: TestContext) => Promise<void> | void,
+  ): void => {
+    if (fn === undefined) {
+      void mit.todo(`${title}[${category}]`);
+    } else {
+      void mit(`${title}[${category}]`, { timeout: 30000 }, fn);
+    }
+  };
 
   it("testAsyncCall", async () => {
     asyncCallCounts.clear();

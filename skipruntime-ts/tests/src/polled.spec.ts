@@ -2,7 +2,7 @@ import { expect } from "earl";
 import type { Entry, Json } from "@skipruntime/core";
 import { SkipUnknownResourceError } from "@skipruntime/core";
 import { PolledExternalService } from "@skipruntime/helpers";
-import { describe, it, beforeEach, afterEach } from "mocha";
+import { describe, it, beforeEach, afterEach } from "node:test";
 
 type FetchHandler = (
   input: string | URL | Request,

@@ -1,3 +1,4 @@
+import { afterEach, describe, it } from "node:test";
 import { expect } from "chai";
 import * as fs from "node:fs";
 import * as net from "node:net";
