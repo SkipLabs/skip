@@ -52,6 +52,7 @@ EXPECTED_SECONDS = {
     "test_context_graph_pipeline": 346.0,
     "test_reactive_backend_opt": 289.0,
     "test_archive_metadata_cache": 288.3,
+    "test_ir_verification": 280.0,
     "test_hot_reload": 260.0,
     "test_reactive_incremental": 216.8,
     "test_release_pipeline": 184.4,

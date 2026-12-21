@@ -58,6 +58,7 @@ class Config{
   output: String,
   // profilePath: String,
   emit: String,
+  backend: String,
   lib_name: ?String,
   target: String,
   mcpu: ?String = None(),
@@ -137,6 +138,19 @@ class Config{
       )
     } else {
       None()
+    };
+    backend = results.getString("backend");
+    if (backend == "llvm" || backend == "both") {
+      print_error(
+        `--backend=${backend} is not implemented yet; only --backend=text is supported.\n`,
+      );
+      skipExit(2)
+    };
+    if (backend != "text") {
+      print_error(
+        `Invalid --backend value '${backend}'; expected text, llvm, or both.\n`,
+      );
+      skipExit(2)
     };
     target = results.maybeGetString("target").default(hostTarget());
     mcpu = resolveMcpu(
@@ -370,6 +384,7 @@ class Config{
       output,
       // profilePath,
       emit,
+      backend,
       lib_name,
       target,
       mcpu,

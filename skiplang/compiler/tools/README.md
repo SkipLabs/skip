@@ -114,3 +114,30 @@ Keep raw caches and compiler binaries outside the checkout. Export bounded
 summaries, toolchain/source identities and correctness results before deleting
 an experiment's caches. The original exploratory records are retained on the
 [`codex/incremental-backend-progress-20261103` backup branch](https://github.com/SkipLabs/skip/tree/c480092af62bdcb92ee502c30f9f81ba9b39e496/skiplang/docs/experiments).
+
+## Differential IR verification harness (issue #91)
+
+`ir_verification.py` is the normalizing oracle + T1/T2 comparator suite for
+the libLLVM migration: both sides go through parse->print with the same
+pinned LLVM tools (`llvm-as` | `llvm-dis` over stdin pipes, so `ModuleID` /
+`source_filename` stay path-independent) plus quote-aware sequential metadata
+renumbering; `llvm-as` verifies on parse. The oracle is idempotent on real skc
+output. T1 comparators: `opt -passes=verify` on each raw side, identical
+symbol sets (name, linkage, type), per-function opcode histograms. T2:
+bounded normalized per-function textual diff. Unlike
+`llvm_artifact_diff.py` (byte-exact, no normalization), this harness
+normalizes before comparing. No libLLVM Skip bindings exist (#93), so the
+oracle shells out to the pinned LLVM tools; locate them with `LLVM_BIN`,
+PATH, or `/usr/lib/llvm-20/bin` (same order as `tests/reactive/codegen/run.sh`).
+
+`test_ir_verification.py` runs in the `backend-regressions` CI job via
+`run_backend_tests.py` discovery: pure comparator/oracle tests (including a
+negative test proving an injected one-instruction change is caught), skc-gated
+tests of the hidden `--backend={text,llvm,both}` selector, and the CI corpus
+— every `tests/Native/*.sk` compiled twice with `--backend=text` asserting
+byte-identical normalized output, plus a bounded generated scale program as
+the proxy for the issue's "one skc self-build" item (a full self-build twice
+would add tens of minutes to the critical path). Corpus bounds:
+`SKC_IR_CORPUS_LIMIT` (default 0 = all files) and `SKC_IR_CORPUS_JOBS`
+(default 2). Set `SKC_IR_SAMPLE=<file.ll>` locally to also prove oracle
+idempotence on a real skc-generated module.

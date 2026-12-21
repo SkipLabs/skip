@@ -492,4 +492,45 @@ fun runtimeArgsAreGlobal(): void {
   T.expectEq(args.getString("capacity"), "8G");
 }
 
+@test
+fun hiddenArgumentParses(): void {
+  cmd = Cli.Command("foo").arg(Cli.Arg::string("bar").hidden());
+  args = Cli.parseArgsFrom(cmd, Array["--bar", "value"]);
+
+  T.expectTrue(args.error is None _);
+  T.expectEq(args.getString("bar"), "value");
+}
+
+@test
+fun hiddenArgumentAbsentFromUsage(): void {
+  cmd = Cli.Command("foo")
+    .arg(Cli.Arg::string("bar").hidden())
+    .arg(Cli.Arg::bool("visible").about("Visible flag."));
+  text = Cli.usage(cmd);
+
+  T.expectFalse(text.contains("--bar"));
+  T.expectTrue(text.contains("--visible"));
+}
+
+@test
+fun hiddenPositionalAbsentFromUsage(): void {
+  cmd = Cli.Command("foo")
+    .arg(Cli.Arg::string("secret").positional().hidden())
+    .arg(Cli.Arg::string("public").positional());
+  text = Cli.usage(cmd);
+
+  T.expectFalse(text.contains("<secret>"));
+  T.expectTrue(text.contains("<public>"));
+}
+
+@test
+fun hiddenGlobalArgumentAbsentFromSubcommandUsage(): void {
+  cmd = Cli.Command("foo")
+    .arg(Cli.Arg::bool("topsecret").global().hidden())
+    .subcommand(Cli.Command("bar"));
+  text = Cli.usage(cmd._subcommands[0], true, Some(cmd));
+
+  T.expectFalse(text.contains("--topsecret"));
+}
+
 module end;
