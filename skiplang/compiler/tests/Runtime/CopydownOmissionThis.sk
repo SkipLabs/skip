@@ -1,0 +1,161 @@
+module Runtime_CopydownOmissionThis;
+
+// Pinning test for issue #358: per-method copydown omission for self-parameterized
+// base classes. Modeled after the EagerDir/TEagerDir pattern from PR #316:
+// a NON-GENERIC self-parameterized base class with GENERIC subclasses.
+//
+// Before the fix: a single `: this` annotation on any method set
+// is_self_parameterized=true for the whole class, disabling copydown omission
+// for ALL methods and forcing each to be copied into every generic subclass
+// specialization.
+// After the fix: only methods that reference `this` at the type level
+// (signature or body) are copied down; the rest stay on the non-generic
+// base class and are shared via methodSources.
+
+base class Animal {
+  fun sound(): String;
+}
+
+class Dog(name: String) extends Animal {
+  fun sound(): String {
+    "woof:" + this.name
+  }
+}
+
+class Cat() extends Animal {
+  fun sound(): String {
+    "meow"
+  }
+}
+
+// NON-GENERIC self-parameterized base class (like EagerDir).
+// `CopyBase` name avoids collision with prelude `Class.Base`.
+base class CopyBase {
+  fun tag(): String;
+
+  // --- Methods WITHOUT type-level `this`: should stay on CopyBase ---
+  // (value-level `this` like `this.tag()` does not set seen_this_type)
+
+  fun describe(): String {
+    "base:" + this.tag()
+  }
+
+  fun describeTwice(): String {
+    this.describe() + "|" + this.describe()
+  }
+
+  fun soundTag(): String {
+    this.tag() + ":" + this.animalSound()
+  }
+
+  fun animalSound(): String;
+
+  // --- Methods WITH type-level `this`: must still be copied down ---
+
+  fun selfCopy(): this {
+    this
+  }
+
+  fun selfPair(): (this, this) {
+    (this, this)
+  }
+}
+
+// GENERIC subclasses (like TEagerDir<K,V>).
+class SubA<+T>(v: T, a: Animal) extends CopyBase {
+  fun tag(): String {
+    "A"
+  }
+
+  fun animalSound(): String {
+    this.a.sound()
+  }
+}
+
+class SubB<K, +T>(_k: K, v: T, a: Animal) extends CopyBase {
+  fun tag(): String {
+    "B"
+  }
+
+  fun animalSound(): String {
+    this.a.sound()
+  }
+}
+
+class SubC(a: Animal) extends CopyBase {
+  fun tag(): String {
+    "C"
+  }
+
+  fun animalSound(): String {
+    this.a.sound()
+  }
+}
+
+// Non-generic control: plain inheritance without any generics.
+base class PlainBase {
+  fun name(): String;
+
+  fun hello(): String {
+    "hello:" + this.name()
+  }
+
+  fun selfRef(): this {
+    this
+  }
+}
+
+class PlainSub() extends PlainBase {
+  fun name(): String {
+    "plain"
+  }
+}
+
+class PlainSub2() extends PlainBase {
+  fun name(): String {
+    "plain2"
+  }
+}
+
+@no_inline
+fun hideCopyBase(b: CopyBase): CopyBase {
+  b
+}
+
+@no_inline
+fun hidePlain(b: PlainBase): PlainBase {
+  b
+}
+
+@exptest
+fun main(): void {
+  // 1. Non-`this` methods work correctly across generic specializations
+  a = hideCopyBase(SubA(1, Dog("rex")));
+  b = hideCopyBase(SubB("k", "hello", Cat()));
+  c = hideCopyBase(SubC(Dog("fido")));
+  print_string(`${a.describe()},${b.describe()},${c.describe()}`);
+
+  // 2. Method calling another non-`this` method on `this`
+  print_string(`${a.describeTwice()},${b.describeTwice()}`);
+
+  // 3. Method calling abstract method on `this`
+  print_string(`${a.soundTag()},${b.soundTag()},${c.soundTag()}`);
+
+  // 4. `this` return type preserves runtime vtable identity
+  print_string(`${a.selfCopy().tag()},${b.selfCopy().tag()},${c.selfCopy().tag()}`);
+
+  // 5. `this` in tuple return type
+  p = b.selfPair();
+  print_string(`${p.i0.tag()},${p.i1.tag()}`);
+
+  // 6. `this` return chained with virtual dispatch
+  print_string(`${a.selfCopy().describe()},${b.selfCopy().describe()}`);
+
+  // 7. Non-generic inheritance (control case)
+  pb1 = hidePlain(PlainSub());
+  pb2 = hidePlain(PlainSub2());
+  print_string(`${pb1.hello()},${pb2.hello()}`);
+  print_string(`${pb1.selfRef().name()},${pb2.selfRef().name()}`);
+}
+
+module end;
