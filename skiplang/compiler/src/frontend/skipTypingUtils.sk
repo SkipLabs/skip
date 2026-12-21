@@ -142,6 +142,13 @@ class Acc{
   /* Upper bounds of type parameters */
   tparam_constraints: TparamConstraints,
 
+  /* Source names of class type parameters instantiated as fresh tvars when
+   * typing a classname expression (e.g. the `EagerFilter` in
+   * `EagerFilter::create(...)`), keyed by tvar id. Used to report class type
+   * parameters that a call site left unconstrained (see
+   * SkipTyping.check_call_class_tparams). */
+  class_tparam_names: IMap<String>,
+
   /* MismatchedVariance Tparams need to get replaced for the NBE.
    * This map stores what the type would have been if not mismatched
    */
@@ -177,6 +184,7 @@ const empty_acc: Acc = Acc{
   tparam_constraints => TparamConstraints::empty,
   subst => SortedMap[],
   tvars => SortedMap[],
+  class_tparam_names => SortedMap[],
   lambdas => SortedMap[],
   lambda_list => List[],
   lambda_bodies => SortedMap[],
@@ -3148,6 +3156,30 @@ fun mk_tparams_with_targs(
   subst = N.make_subst(pos, tparam_idents, targs);
   acc1 = mk_param_constraints(pos, subst, acc, tparams, targs);
   (acc1, subst)
+}
+
+/* Records the source name of each class type parameter instantiated as a
+ * fresh tvar, so that a call through the classname can report parameters
+ * the call site left unconstrained (see SkipTyping.check_call_class_tparams).
+ * `targs` must be the fresh tvars `mk_tparams` produced for `tparams`. */
+fun record_class_tparam_names(
+  acc: Acc,
+  tparams: Array<N.Type_parameter>,
+  targs: Array<N.Type_>,
+): Acc {
+  names = tparams
+    .zip(targs)
+    .foldl(
+      (m, tp_targ) -> {
+        (tp, targ) = tp_targ;
+        targ match {
+        | (_, N.Tvar(id)) -> m.set(id, N.tparam_name(tp).i1)
+        | _ -> m
+        }
+      },
+      acc.class_tparam_names,
+    );
+  acc with {class_tparam_names => names}
 }
 
 /*****************************************************************************/
