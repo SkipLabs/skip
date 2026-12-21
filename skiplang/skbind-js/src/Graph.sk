@@ -121,6 +121,32 @@ private fun renderTsMethodSig(f: Skbind.AbiFunction, isExport: Bool): String {
   `  ${Skbind.sanitizeIdent(f.symbol)}${tparams}(${params}): ${ret};`
 }
 
+private fun effectiveTsTparamCount(
+  context: mutable SKStore.Context,
+  typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
+  t: Skbind.AbiTypeDef,
+  visited: mutable UnorderedSet<String>,
+): Int {
+  if (t.tparams.isEmpty()) return 0;
+  if (t.kind != "base" || t.variants.isEmpty()) return t.tparams.size();
+  if (visited.contains(t.name)) return 0;
+  visited.insert(t.name);
+  res = 0;
+  for (v in t.variants) {
+    typesDir.maybeGet(context, SKStore.SID(v)) match {
+    | Some(vDef) ->
+      vCount = effectiveTsTparamCount(context, typesDir, vDef, visited);
+      if (vCount > 0 && vCount == t.tparams.size()) {
+        !res = t.tparams.size();
+        break void
+      }
+    | None() -> void
+    }
+  };
+  visited.remove(t.name);
+  res
+}
+
 private fun renderTsTypeDef(
   context: mutable SKStore.Context,
   typesDir: SKStore.EHandle<SKStore.SID, Skbind.AbiTypeDef>,
@@ -141,6 +167,7 @@ private fun renderTsTypeDef(
     `<${sanitizedTparams.join(", ")}>`
   };
   if (t.kind == "base" && !t.variants.isEmpty()) {
+    usesTparams = false;
     union = t.variants
       .map(v -> {
         vIdent = Skbind.sanitizeIdent(v);
@@ -152,18 +179,30 @@ private fun renderTsTypeDef(
           )
         };
         typesDir.maybeGet(context, SKStore.SID(v)) match {
-        | Some(vDef) if (!vDef.tparams.isEmpty()) ->
-          if (vDef.tparams.size() == t.tparams.size()) {
-            `${vIdent}${tparams}`
+        | Some(vDef) ->
+          vCount = effectiveTsTparamCount(
+            context,
+            typesDir,
+            vDef,
+            mutable UnorderedSet[t.name],
+          );
+          if (vCount > 0) {
+            if (vCount == t.tparams.size()) {
+              !usesTparams = true;
+              `${vIdent}${tparams}`
+            } else {
+              args = Array::fill(vCount, "unknown").join(", ");
+              `${vIdent}<${args}>`
+            }
           } else {
-            args = vDef.tparams.map(_ -> "unknown").join(", ");
-            `${vIdent}<${args}>`
+            vIdent
           }
-        | _ -> vIdent
+        | None() -> vIdent
         }
       })
       .join(" | ");
-    return `export type ${tsName}${tparams} = ${union};`
+    baseTparams = if (usesTparams) tparams else "";
+    return `export type ${tsName}${baseTparams} = ${union};`
   };
   usedFields = mutable UnorderedSet<String>[];
   for (f in t.fields) {
@@ -383,7 +422,10 @@ private fun renderWasmExportWrap(f: Skbind.AbiFunction): String {
       `      );`,
       `    },`,
     ].join("\n")
-  } else if (isOpaqueHandleType(f.returnType)) {
+  } else if (
+    isOpaqueHandleType(f.returnType) ||
+    f.params.any(p -> p.isMutable)
+  ) {
     Array[`    ${sym}(${pNames.join(", ")}) {`, `      ${body}`, `    },`].join(
       "\n",
     )
@@ -967,13 +1009,24 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push(`${cRet} ${ffiIdent}(${params}) ${cppAsmLabel(f.symbol)};`);
     lines.push(`${cRet} ${ffiIdent}(${params}) {`);
     lines.push("  auto sk_state = GetSyncToBindingState();");
-    lines.push(
-      "  if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
-    );
-    lines.push(
-      `    ThrowExternalError("ToBinding callback '${jsProp}' called without active JS binding");`,
-    );
-    lines.push("  }");
+    if (cRet == "void") {
+      lines.push("  if (sk_state && sk_state->closed.load()) {");
+      lines.push("    return;");
+      lines.push("  }");
+      lines.push("  if (!sk_state || sk_state->callbacks.IsEmpty()) {");
+      lines.push(
+        `    ThrowExternalError("ToBinding callback '${jsProp}' called without active JS binding");`,
+      );
+      lines.push("  }")
+    } else {
+      lines.push(
+        "  if (!sk_state || sk_state->closed.load() || sk_state->callbacks.IsEmpty()) {",
+      );
+      lines.push(
+        `    ThrowExternalError("ToBinding callback '${jsProp}' called without active JS binding");`,
+      );
+      lines.push("  }")
+    };
     lines.push("  Napi::Env sk_env = sk_state->callbacks.Env();");
     lines.push("  Napi::HandleScope sk_scope(sk_env);");
     lines.push("  Napi::Object sk_cb = sk_state->callbacks.Value();");
@@ -2244,14 +2297,14 @@ fun graph(
         "  if (e.m_skipException == nullptr) {",
         "    return \"SkipException\";",
         "  }",
-        "  std::string type = SKStringToStdString(",
-        "      static_cast<char*>(sk_get_exception_type(e.m_skipException)));",
         "  std::string msg = SKStringToStdString(",
         "      static_cast<char*>(sk_get_exception_message(e.m_skipException)));",
-        "  if (type.empty()) {",
-        "    return msg.empty() ? std::string(\"SkipException\") : msg;",
+        "  if (!msg.empty()) {",
+        "    return msg;",
         "  }",
-        "  return msg.empty() ? type : (type + \": \" + msg);",
+        "  std::string type = SKStringToStdString(",
+        "      static_cast<char*>(sk_get_exception_type(e.m_skipException)));",
+        "  return type.empty() ? std::string(\"SkipException\") : type;",
         "}",
         "",
         "inline Napi::String FromSKString(Napi::Env env, char* s) {",
