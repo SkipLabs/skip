@@ -427,6 +427,47 @@ for opt in O0 O2; do
   echo "ok   wasm GC edge cases -$opt"
 done
 
+# Stack-first layout check (issue #90 §6): the wasm link must place the 64 KiB
+# shadow stack at the START of linear memory so a stack overflow traps instead
+# of growing down into the data segment. Force the classic wasm-ld path
+# (SKC_LINKER=lld) so this pins wasm-ld's layout; filin's in-memory linker
+# already lays out stack-first natively and is pinned by its own tests.
+cp "$here/wasm/smoke.sk.in" "$out/stack_first.sk"
+wasm_sf="$out/stack_first.wasm"
+if ! SKC_LINKER=lld "$SKC" -O0 \
+    --target=wasm32-unknown-unknown --sysroot "$WASM_SYSROOT" \
+    -o "$wasm_sf" "$out/stack_first.sk" > "$out/stack_first.log" 2>&1; then
+  echo "FAIL wasm stack-first: compilation (see $out/stack_first.log)"
+  fail=1
+elif [ -n "$NODE" ]; then
+  if ! "${NODE_TS[@]}" "$here/wasm/check-stack-first.mts" "$wasm_sf"; then
+    echo "FAIL wasm stack-first: layout check (SKC_LINKER=lld)"
+    fail=1
+  else
+    echo "ok   wasm stack-first layout (SKC_LINKER=lld)"
+  fi
+  # Smoke: the stack-first module must still run correctly under Node.
+  if ! got=$("${NODE_TS[@]}" "$here/wasm/run-wasm.mts" "$wasm_sf" 5); then
+    echo "FAIL wasm stack-first: node execution failed"
+    fail=1
+  elif [ "$got" != "$expected_initial" ]; then
+    echo "FAIL wasm stack-first: got $got, expected $expected_initial"
+    fail=1
+  else
+    echo "ok   wasm stack-first smoke (SKC_LINKER=lld)"
+  fi
+  # The -O2 smoke artifact also links through wasm-ld (ThinLTO disables the
+  # filin fast path); pin its layout too when it was built above.
+  if [ -f "$out/smoke-O2.wasm" ]; then
+    if ! "${NODE_TS[@]}" "$here/wasm/check-stack-first.mts" "$out/smoke-O2.wasm"; then
+      echo "FAIL wasm stack-first: -O2 (ThinLTO) layout check"
+      fail=1
+    else
+      echo "ok   wasm stack-first layout (-O2 ThinLTO)"
+    fi
+  fi
+fi
+
 if [ "$fail" -ne 0 ] && [ "$cleanup_out" = true ]; then
   trap - EXIT
   echo "Kept failing wasm test artifacts in $out" >&2
