@@ -527,6 +527,15 @@ fun method_allows_copydown_omission(
     met.deferred_.isNone() &&
     // ...and not macro
     met.macro_.isNone() &&
+    // ...and the method does not reference `this` anywhere (signature or
+    // body). Per-method check replaces the former class-level
+    // is_self_parameterized gate: `uses_this_type` is set during naming by
+    // snapshotting ClassAcc.seen_this_type around each method_def call.
+    // Methods that reference `this` must be re-typed per subclass during
+    // copydown because `this` resolves differently on each subclass and
+    // type errors are only detected during that re-typing (see
+    // invalid_tests/typechecking/this_type_inherit_2.sk).
+    !met.uses_this_type &&
     SkipNaming.copydownSourceAllowsOmission(context, met.source)
 }
 

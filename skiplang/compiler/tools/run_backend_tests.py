@@ -58,6 +58,7 @@ EXPECTED_SECONDS = {
     "test_release_pipeline": 184.4,
     "test_archive_index": 167.6,
     "test_final_base_devirt": 107.7,
+    "test_copydown_omission_this": 60.0,
     "test_ffi_value_class_returns": 77.4,
     "test_reactive_sklib_incremental": 49.2,
     "test_reactive_mode_parity": 48.0,

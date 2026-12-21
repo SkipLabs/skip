@@ -2227,8 +2227,7 @@ fun populateClasses(
         SKStore.BoolFile(
           !(source.kind is A.KTrait()) &&
             !source.fields.any((_, f) -> f.deferred_.isSome()) &&
-            !source.types.any((_, tyd) -> tyd.body is N.TydAbstract _) &&
-            !source.is_self_parameterized,
+            !source.types.any((_, tyd) -> tyd.body is N.TydAbstract _),
         ),
       )
     },
@@ -2879,6 +2878,10 @@ fun method_def(
   cla_tparams: Array<N.Type_parameter>,
   met: A.Method_def,
 ): N.Method_def {
+  // Track per-method `this` usage (signature + body) for copydown omission.
+  // Snapshot the cumulative flag, reset, and restore at the end.
+  seen_this_before = classAcc.seen_this_type;
+  classAcc.!seen_this_type = false;
   (_position, method_name) = met.name;
   if (
     met.untracked_.isNone() &&
@@ -2996,6 +2999,8 @@ fun method_def(
   };
   checkNoReturnBody(body, acc.yields.isSome());
   checkYieldReturnDisjointBody(acc, body);
+  method_uses_this = classAcc.seen_this_type;
+  classAcc.!seen_this_type = seen_this_before || method_uses_this;
   N.Method_def{
     visibility => visibility(met.visibility),
     annotations => met.annotations,
@@ -3021,6 +3026,7 @@ fun method_def(
     | _ -> invariant_violation("Unexpected generator")
     },
     localsErrors,
+    uses_this_type => method_uses_this,
   }
 }
 
