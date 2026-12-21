@@ -65,7 +65,7 @@ fun testWithRegionReclaimsAfterCaughtException(): void {
   context = SKStore.Context::mcreate{};
   (res, peakBytes) = SKStore.withRegion(context, (_, ctx) ~> {
     // Allocate > 8 MiB of scratch and catch an exception inside the region.
-    // `vtry` must clear the caught exception slot (`clearExn`) so it does not
+    // Inline `try`/`catch` must clear the caught exception slot (`saveExn`) so it does not
     // pin the region and block O(1) reclamation on exit.
     scratch = Array::fillBy(160, _ -> "x".repeat(65536));
     caught = try {
