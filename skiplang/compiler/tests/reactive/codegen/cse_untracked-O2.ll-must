@@ -1,0 +1,8 @@
+# One extended regexp per line, matched against the LLVM of cse_untracked at
+# -O2 (run.sh); "= N " prefixed: exactly N LLVM lines match, "in SYMBOL: "
+# restricts a line to the LLVM definition of SYMBOL. Issue #360: an untracked
+# wrapper around a host-state read is never CSE-merged — both hostRead calls
+# in wrapperStraddle are kept, so the second read executes and sees the host
+# state current at that point (Environ.set_var in between) instead of
+# collapsing onto the stale first value.
+in sk.wrapperStraddle: = 2 call .*@"sk\.hostRead"\(
