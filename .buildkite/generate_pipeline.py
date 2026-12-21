@@ -489,6 +489,11 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
         "candidate_compiler": True,
         "timeout": 30,
     },
+    "skiplang/prelude": {
+        # Dev suite plus the targeted release-profile regression run for
+        # mistralai/skip#349 needs headroom beyond the default 20 minutes.
+        "timeout": 40,
+    },
 }
 
 DEV_PKG_DEPS_WRITERS = frozenset({"skiplang/sktest", "skiplang/prelude"})
@@ -1372,6 +1377,20 @@ def build_pkg_step(
                 "  fi",
                 "fi",
             ]
+        )
+
+    if mode == "tests" and pkg_dir == "skiplang/prelude":
+        # mistralai/skip#349: the default package CI runs the dev profile
+        # only, which is why the release-only native_eq closure code-content
+        # divergence (identical-body converters comparing equal) was not
+        # caught. Re-run the converter handle-equality regression test under
+        # the release profile in this same job so the pinning test is
+        # validated in both profiles. Placed after the dev-deps cache save so
+        # release artifacts never enter the dev cache.
+        cmds.append(
+            f"(cd {shlex.quote(pkg_dir)} && "
+            f"skargo test --profile release --one-shot "
+            f"--jobs {test_jobs} HandleEqualityConverterIdentity)"
         )
 
     return _base_step(

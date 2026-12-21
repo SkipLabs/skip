@@ -17,8 +17,12 @@ module SKStoreTest;
 //  2. A dir created with a subclass converter can be read through a
 //     base-typed handle: the per-value downcast tolerates subtyping
 //     (the pattern SQL table dirs rely on, see issue #243 Conflict B).
-//  3. Handle equality compares converter lambdas by reference identity
-//     (native_eq), not by behavior.
+//  3. Handle equality compares converter lambdas with native_eq's
+//     conservative structural-capture + transitive code-content equality,
+//     not nominal reference identity: each function reference is eta-expanded
+//     into a fresh closure class, so the same function referenced at distinct
+//     call sites compares equal (identical code content), while behaviorally
+//     distinct converters compare not-equal. See mistralai/skip#349.
 //  4. A handle is just a (keyType, type, dirName) triple: a freshly
 //     constructed handle with the same triple reads the same directory.
 
@@ -55,9 +59,14 @@ fun convIntA(file: SKStore.File): SKStore.IntFile {
   }
 }
 
+// Behaviorally DISTINCT from convIntA: same type, but transforms the value
+// (increments) instead of identity-downcasting. Used as the negative case in
+// testHandleEqualityConverterIdentity: a converter with observably different
+// behavior has a different transitive code-content hash, so native_eq reports
+// it not-equal in BOTH dev and release (mistralai/skip#349).
 fun convIntB(file: SKStore.File): SKStore.IntFile {
   file match {
-  | x @ SKStore.IntFile _ -> x
+  | SKStore.IntFile(v) -> SKStore.IntFile(v + 1)
   | _ -> invariant_violation("Was expecting an IntFile")
   }
 }
@@ -129,11 +138,16 @@ fun testHandleEqualityConverterIdentity(): void {
     h1 = SKStore.EHandle(convKeyA, convIntA, dirName);
     h2 = SKStore.EHandle(convKeyA, convIntA, dirName);
     h3 = SKStore.EHandle(convKeyA, convIntB, dirName);
-    // Same converter references -> equal handles.
-    T.expectTrue(h1 == h2, "equality: same converter references");
-    // Distinct lambda instances with identical behavior -> NOT equal:
-    // converters are compared by reference identity (native_eq).
-    T.expectFalse(h1 == h3, "equality: distinct converter instances");
+    // Same function referenced at distinct call sites -> equal handles. Each
+    // reference is eta-expanded into a fresh closure class, so this pins
+    // intentional code-content equivalence (native_eq), not nominal reference
+    // identity.
+    T.expectTrue(h1 == h2, "equality: same converter code content");
+    // Behaviorally distinct converter (convIntB increments; convIntA
+    // identity-downcasts) -> different transitive code-content hash -> NOT
+    // equal in BOTH dev and release. Pins that Handle.== does not ignore
+    // converters altogether. See mistralai/skip#349.
+    T.expectFalse(h1 == h3, "equality: behaviorally distinct converters");
   });
 }
 
