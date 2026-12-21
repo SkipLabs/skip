@@ -145,7 +145,7 @@ class ExternLazyCompute(eptr: SKStore.ExternalPointer) extends LazyCompute {
 fun updateOfCollectionWriter(
   collection: String,
   values: SKJSON.CJArray,
-  isInit: Int32,
+  isInit: Bool,
 ): SKJSON.CJSON {
   writer = CollectionWriter(SKStore.DirName::create(collection));
   writer.update(
@@ -156,7 +156,7 @@ fun updateOfCollectionWriter(
         (e[0], SKJSON.expectArray(e[1]))
       })
     },
-    isInit != 0,
+    isInit,
   ) match {
   | Success(handles) ->
     SKJSON.CJArray(handles.map(h -> SKJSON.CJFloat(h.value)))
@@ -800,12 +800,12 @@ fun forkOfRuntime(name: String): Float {
 @export("SkipRuntime_Runtime__merge")
 fun mergeForkForOfRuntime(
   streamsToIgnore: SKJSON.CJArray,
-  allowSync: Int32,
+  allowSync: Bool,
 ): SKJSON.CJSON {
   streamsToIgnore match {
   | SKJSON.CJArray(values) ->
     ignore = values.iterator().map(SKJSON.asString).collect(Set);
-    sync = if (allowSync != 0) {
+    sync = if (allowSync) {
       Some(SKStore.DefaultForkSynchronizer())
     } else {
       None()
@@ -839,8 +839,8 @@ fun abortForkOfRuntime(): Float {
 }
 
 @export("SkipRuntime_Runtime__forkExists")
-fun forkExistsOfRuntime(name: String): UInt32 {
-  UInt32::truncate(if (SKStore.forkExists(name)) 1 else 0);
+fun forkExistsOfRuntime(name: String): Bool {
+  SKStore.forkExists(name)
 }
 
 @export("SkipRuntime_Runtime__reload")

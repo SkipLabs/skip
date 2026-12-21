@@ -9,7 +9,7 @@ namespace skipruntime {
 
 extern "C" {
 CJSON SkipRuntime_CollectionWriter__update(char* collection, CJArray values,
-                                           int32_t isInit);
+                                           bool isInit);
 
 char* SkipRuntime_Context__createLazyCollection(SKLazyCompute lazyCompute);
 CJArray SkipRuntime_Context__jsonExtract(CJObject json, char* pattern);
@@ -55,9 +55,9 @@ CJSON SkipRuntime_Runtime__getForKey(char* resource, CJObject jsonParams,
 CJSON SkipRuntime_Runtime__update(char* input, CJSON values);
 CJSON SkipRuntime_Runtime__updateAll(CJSON collections);
 double SkipRuntime_Runtime__fork(char* input);
-CJSON SkipRuntime_Runtime__merge(CJArray, int32_t);
+CJSON SkipRuntime_Runtime__merge(CJArray, bool);
 double SkipRuntime_Runtime__abortFork();
-uint32_t SkipRuntime_Runtime__forkExists(char* input);
+bool SkipRuntime_Runtime__forkExists(char* input);
 CJSON SkipRuntime_Runtime__reload(SKService service);
 double SkipRuntime_Runtime__closeResourceStreams(CJArray streams);
 int64_t SkipRuntime_getSkipPersistentSize();
@@ -87,7 +87,7 @@ Napi::Value UpdateOfCollectionWriter(const Napi::CallbackInfo& info) {
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
     char* skcollection = ToSKString(info[0]);
     CJArray skvalues = info[1].As<Napi::External<void>>().Data();
-    int32_t skisinit = info[2].As<Napi::Boolean>().Value() ? 1 : 0;
+    bool skisinit = info[2].As<Napi::Boolean>().Value();
     CJSON skresult =
         SkipRuntime_CollectionWriter__update(skcollection, skvalues, skisinit);
     result = Napi::External<void>::New(env, skresult);
@@ -754,7 +754,7 @@ Napi::Value MergeOfRuntime(const Napi::CallbackInfo& info) {
   }
   Napi::Value result;
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
-    int32_t allowSync = info[1].As<Napi::Boolean>().Value() ? 1 : 0;
+    bool allowSync = info[1].As<Napi::Boolean>().Value();
     CJSON skresult = SkipRuntime_Runtime__merge(
         info[0].As<Napi::External<void>>().Data(), allowSync);
     if (skresult == nullptr) {
@@ -787,8 +787,8 @@ Napi::Value ForkExistsOfRuntime(const Napi::CallbackInfo& info) {
   Napi::Value result;
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
     char* skname = ToSKString(info[0]);
-    uint32_t skexists = SkipRuntime_Runtime__forkExists(skname);
-    result = Napi::Boolean::New(env, skexists != 0);
+    bool skexists = SkipRuntime_Runtime__forkExists(skname);
+    result = Napi::Boolean::New(env, skexists);
   });
   return result;
 }
