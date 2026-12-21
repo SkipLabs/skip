@@ -1312,4 +1312,77 @@ fun testStandaloneNapiHeaderAndPrefixFilter(): void {
   T.expectTrue(filteredFromJs.contains("host_notify"))
 }
 
+@test
+fun testWasmInt64RangeCheck(): void {
+  abiWithInt = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [
+      {
+        "symbol": "take_i64",
+        "skip_name": "takeI64",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [{"name": "n", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "return_type": {"kind": "primitive", "name": "Int"}
+      }
+    ],
+    "imports": [
+      {
+        "symbol": "host_get_i64",
+        "skip_name": "hostGetI64",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Int"}
+      }
+    ],
+    "types": {}
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiWithInt));
+  ctx.update();
+
+  wasm = out.get(ctx, SKStore.SID("wasm.generated.ts")).value;
+  T.expectTrue(wasm.contains("const __I64_MIN = -0x8000000000000000n;"));
+  T.expectTrue(wasm.contains("const __I64_MAX = 0x7fffffffffffffffn;"));
+  T.expectTrue(wasm.contains("function __checkInt64(v: bigint): bigint {"));
+  T.expectTrue(wasm.contains("__checkInt64(_p_0_n)"));
+  T.expectTrue(wasm.contains("__checkInt64(__res)"));
+
+  // Without any JS->Wasm Int parameter or callback return, helper is omitted.
+  abiNoInt = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [
+      {
+        "symbol": "noop",
+        "skip_name": "noop",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      }
+    ],
+    "imports": [],
+    "types": {}
+  }`;
+  ctx2 = SKStore.Context::create{}.mclone();
+  abiDirs2 = Skbind.AbiDirs::create(ctx2);
+  out2 = SkbindJs.graph(ctx2, abiDirs2);
+  abiDirs2.writeDocument(ctx2, Skbind.parseAbiJson(abiNoInt));
+  ctx2.update();
+
+  wasm2 = out2.get(ctx2, SKStore.SID("wasm.generated.ts")).value;
+  T.expectFalse(wasm2.contains("__checkInt64"))
+}
+
 module end;
