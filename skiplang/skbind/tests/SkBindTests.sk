@@ -1,0 +1,99 @@
+module alias T = SKTest;
+
+module SkBindTests;
+
+@test
+fun test_normalize_prefix_and_sanitize_ident(): void {
+  T.expectEq(Skbind.normalizePrefix("foo/bar/"), "/foo/bar");
+  T.expectEq(Skbind.normalizePrefix("/a/b"), "/a/b");
+  T.expectEq(Skbind.sanitizeIdent("MyMod.fnName"), "MyMod_x2e_fnName");
+  T.expectEq(Skbind.sanitizeIdent("plain_ok_1"), "plain_ok_1")
+}
+
+@test
+fun test_valid_symbol_and_escaping(): void {
+  T.expectTrue(Skbind.isValidSymbol("sk_hello_1"));
+  T.expectFalse(Skbind.isValidSymbol(""));
+  T.expectFalse(Skbind.isValidSymbol("1bad"));
+  T.expectFalse(Skbind.isValidSymbol("bad-name"));
+  T.expectEq(Skbind.escapeJsStringLiteral("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+  T.expectEq(Skbind.escapeCppStringLiteral("x\"y\nz"), "x\\\"y\\nz");
+  T.expectEq(Skbind.sanitizeCommentLine("hi\nthere"), "hi there")
+}
+
+@test
+fun test_parse_abi_json_and_cbind_header_generation(): void {
+  raw = `{
+  "version": 1,
+  "target": "x86_64-unknown-linux-gnu",
+  "exports": [
+    {
+      "symbol": "demo_add",
+      "skip_name": "Demo.add",
+      "direction": "export",
+      "annotations": [],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        { "name": "a", "mutable": false, "type": { "kind": "primitive", "name": "Int" } },
+        { "name": "b", "mutable": false, "type": { "kind": "primitive", "name": "Int" } }
+      ],
+      "return_type": { "kind": "primitive", "name": "Int" }
+    }
+  ],
+  "imports": [],
+  "types": {}
+}`;
+  doc = Skbind.parseAbiJson(raw);
+  T.expectEq(doc.exports.size(), 1);
+  T.expectEq(doc.exports[0].symbol, "demo_add");
+
+  ctx = SKStore.Context::mcreate{};
+  abiDirs = Skbind.AbiDirs::create(ctx, "/test-abi");
+  abiDirs.writeDocument(ctx, doc);
+  outDir = SkbindC.graph(ctx, abiDirs, "/test-c");
+  ctx.update();
+
+  hdr = outDir.get(ctx, SKStore.SID("bindings.generated.h")).value;
+  T.expectTrue(hdr.contains("int64_t demo_add(int64_t a, int64_t b);"), hdr);
+  T.expectTrue(hdr.contains("extern \"C\""), hdr)
+}
+
+@test
+fun test_parse_abi_json_rejects_malformed_json(): void {
+  errMsg = try {
+    _ = Skbind.parseAbiJson("{invalid");
+    ""
+  } catch {
+  | err @ Skbind.AbiParseError _ -> err.getMessage()
+  | exn -> T.fail(`unexpected exception: ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    errMsg.contains("Invalid JSON"),
+    `expected Invalid JSON error, got '${errMsg}'`,
+  )
+}
+
+@test
+fun test_parse_abi_json_rejects_unsupported_version(): void {
+  raw = `{
+  "version": 999,
+  "target": "x86_64-unknown-linux-gnu",
+  "exports": [],
+  "imports": [],
+  "types": {}
+}`;
+  errMsg = try {
+    _ = Skbind.parseAbiJson(raw);
+    ""
+  } catch {
+  | err @ Skbind.AbiParseError _ -> err.getMessage()
+  | exn -> T.fail(`unexpected exception: ${exn.getMessage()}`)
+  };
+  T.expectTrue(
+    errMsg.contains("999"),
+    `expected unsupported version error mentioning 999, got '${errMsg}'`,
+  )
+}
+
+module end;
