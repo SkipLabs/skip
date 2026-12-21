@@ -1,0 +1,23 @@
+File "invalid_tests/typechecking/untracked_pure_lambda_escapes_via_impure.sk", line 5, characters 23-23:
+You cannot capture this variable
+3 |   outer: () ~> (untracked () -> (untracked () ~> Int)) = () ~> {
+4 |     untracked () -> {
+5 |       untracked () ~> u()
+  |                       ^
+6 |     }
+
+File "invalid_tests/typechecking/untracked_pure_lambda_escapes_via_impure.sk", line 2, characters 6-24:
+Mutable because of this position
+1 | untracked fun main(): void {
+2 |   u: untracked () ~> Int = untracked () ~> 42;
+  |      ^^^^^^^^^^^^^^^^^^^
+3 |   outer: () ~> (untracked () -> (untracked () ~> Int)) = () ~> {
+
+File "invalid_tests/typechecking/untracked_pure_lambda_escapes_via_impure.sk", line 5, characters 7-25:
+Because this closure was declared as pure (~>)
+Try '->' instead
+3 |   outer: () ~> (untracked () -> (untracked () ~> Int)) = () ~> {
+4 |     untracked () -> {
+5 |       untracked () ~> u()
+  |       ^^^^^^^^^^^^^^^^^^^
+6 |     }
