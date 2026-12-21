@@ -19,7 +19,6 @@ import re
 import subprocess
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 
 import ir_verification as irv
 
@@ -386,25 +385,51 @@ class SkcBackendFlagTests(unittest.TestCase):
         )
 
 
+# Number of round-robin batches the Native corpus is split into, one test
+# method each, so run_backend_tests.py fans the corpus across its --jobs
+# workers instead of serializing it in a single ~220s method that dominates
+# the backend-regressions critical path (mistralai/skip#107). Within a batch
+# files compile serially; parallelism comes from the runner across batches.
+CORPUS_BATCH_COUNT = 8
+
+
+def corpus_batches():
+    """Partition tests/Native/*.sk into balanced round-robin batches.
+
+    Honors SKC_IR_CORPUS_LIMIT (default 0 = all files). Returns a list of
+    (batch_name, files) groups; an empty corpus yields a single empty batch
+    so the "no corpus files" assertion still fires when that batch runs.
+    """
+    files = sorted(NATIVE_TESTS_DIR.glob("*.sk"))
+    limit = int(os.environ.get("SKC_IR_CORPUS_LIMIT", "0"))
+    if limit > 0:
+        files = files[:limit]
+    if not files:
+        return [("batch_0", ())]
+    count = min(CORPUS_BATCH_COUNT, len(files))
+    return [
+        (f"batch_{index}", tuple(files[index::count])) for index in range(count)
+    ]
+
+
+@unittest.skipUnless(
+    bool(skc_wrapper()) and llvm_tools_or_none() is not None,
+    "Needs skc wrapper and LLVM tools (llvm-as/llvm-dis/opt)",
+)
 class CorpusDeterminismTests(unittest.TestCase):
     """CI corpus: compile with --backend=text twice, compare normalized IR.
 
-    Bounded by SKC_IR_CORPUS_LIMIT (default: all tests/Native/*.sk) and
-    SKC_IR_CORPUS_JOBS (default: 2 concurrent skc processes).
+    The Native corpus is split into CORPUS_BATCH_COUNT round-robin batches
+    (one test method each, attached below) so run_backend_tests.py runs them
+    concurrently across its workers. Bounded by SKC_IR_CORPUS_LIMIT
+    (default: all tests/Native/*.sk).
     """
-
-    @classmethod
-    def setUpClass(cls):
-        if not skc_wrapper():
-            raise unittest.SkipTest("Needs skc wrapper")
-        cls.tools = llvm_tools_or_none()
-        if cls.tools is None:
-            raise unittest.SkipTest("Needs LLVM tools (llvm-as/llvm-dis/opt)")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="skip-ir-corpus-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.tools = llvm_tools_or_none()
 
     def compile_ll(self, source, out_ll, entry, extra=()):
         out_ll.parent.mkdir(parents=True, exist_ok=True)
@@ -465,15 +490,11 @@ class CorpusDeterminismTests(unittest.TestCase):
             raise AssertionError(f"{name}: " + "; ".join(problems))
         return len(norm_a)
 
-    def test_native_corpus_byte_identical_normalized(self):
-        files = sorted(NATIVE_TESTS_DIR.glob("*.sk"))
-        limit = int(os.environ.get("SKC_IR_CORPUS_LIMIT", "0"))
-        if limit > 0:
-            files = files[:limit]
+    def run_corpus_files(self, files):
+        """Compile each file twice; assert normalized byte-identity."""
         self.assertTrue(files, "no tests/Native/*.sk corpus files found")
-        jobs = max(1, int(os.environ.get("SKC_IR_CORPUS_JOBS", "2")))
-
-        def run_file(source):
+        sizes = {}
+        for source in files:
             match = re.search(
                 r"^module (\w+);", source.read_text(), re.MULTILINE
             )
@@ -486,12 +507,7 @@ class CorpusDeterminismTests(unittest.TestCase):
             raw_b = self.compile_ll(
                 source, self.root / "run2" / f"{source.stem}.ll", entry
             )
-            return source.stem, self.check_pair(source.stem, raw_a, raw_b)
-
-        sizes = {}
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            for stem, size in pool.map(run_file, files):
-                sizes[stem] = size
+            sizes[source.stem] = self.check_pair(source.stem, raw_a, raw_b)
         self.assertEqual(len(sizes), len(files))
 
     def test_scale_program_byte_identical_normalized(self):
@@ -515,6 +531,36 @@ class CorpusDeterminismTests(unittest.TestCase):
         self.assertGreater(size, 100_000, f"scale module too small: {size}")
         functions = irv.opcode_histograms(irv.normalize(raw_a, self.tools))
         self.assertGreaterEqual(len(functions), SCALE_FUNCTIONS)
+
+
+def _attach_corpus_batches(cls, batches):
+    """Attach one `test_*` method per `(batch_name, files)` onto `cls`.
+
+    Mirrors test_reactive_backend.attach_case_tests: each batch becomes an
+    independent unittest method so run_backend_tests.py discovery splits them
+    into separate units that run concurrently across the runner's workers.
+    """
+    cls._corpus_batches = {}
+    for name, files in batches:
+        selected = tuple(files)
+        method_name = f"test_native_corpus_byte_identical_normalized_{name}"
+        if method_name in cls._corpus_batches:
+            raise ValueError(f"Duplicate corpus batch {name!r}")
+
+        def _make_test(selected_files):
+            def _test(self):
+                self.run_corpus_files(selected_files)
+
+            return _test
+
+        test_fn = _make_test(selected)
+        test_fn.__name__ = method_name
+        test_fn.__qualname__ = f"{cls.__name__}.{method_name}"
+        setattr(cls, method_name, test_fn)
+        cls._corpus_batches[method_name] = selected
+
+
+_attach_corpus_batches(CorpusDeterminismTests, corpus_batches())
 
 
 if __name__ == "__main__":

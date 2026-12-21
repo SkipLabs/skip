@@ -137,7 +137,10 @@ tests of the hidden `--backend={text,llvm,both}` selector, and the CI corpus
 — every `tests/Native/*.sk` compiled twice with `--backend=text` asserting
 byte-identical normalized output, plus a bounded generated scale program as
 the proxy for the issue's "one skc self-build" item (a full self-build twice
-would add tens of minutes to the critical path). Corpus bounds:
-`SKC_IR_CORPUS_LIMIT` (default 0 = all files) and `SKC_IR_CORPUS_JOBS`
-(default 2). Set `SKC_IR_SAMPLE=<file.ll>` locally to also prove oracle
+would add tens of minutes to the critical path). The corpus is split into
+`CORPUS_BATCH_COUNT` round-robin batch methods (one per method, attached via
+`_attach_corpus_batches`) so discovery fans it across the runner's `--jobs`
+workers instead of serializing it in a single method; within a batch files
+compile serially. Corpus bound: `SKC_IR_CORPUS_LIMIT` (default 0 = all
+files). Set `SKC_IR_SAMPLE=<file.ll>` locally to also prove oracle
 idempotence on a real skc-generated module.
