@@ -1410,7 +1410,11 @@ mutable class ContextGraph private {
         }
       };
     if (this.durability.isPersistent()) {
-      withSystemContext(this.slotPrefix, extract)
+      systemSlot = this.slotPrefix;
+      // TODO(#242): migrate ContextGraph methods to untracked.
+      Unsafe.unsafe_untracked_call(untracked () ->
+        withSystemContext(systemSlot, extract)
+      )
     } else {
       extract(this.localSysCtx)
     }
@@ -1432,7 +1436,11 @@ mutable class ContextGraph private {
         )
       );
     if (this.durability.isPersistent()) {
-      withSystemContext(this.slotPrefix, extract)
+      systemSlot = this.slotPrefix;
+      // TODO(#242): migrate ContextGraph methods to untracked.
+      Unsafe.unsafe_untracked_call(untracked () ->
+        withSystemContext(systemSlot, extract)
+      )
     } else {
       extract(this.localSysCtx)
     }
@@ -3155,7 +3163,11 @@ mutable class ContextGraph private {
       targets.toArray()
     };
     targets = if (this.durability.isPersistent()) {
-      withSystemContext(this.slotPrefix, computeTargets)
+      systemSlot = this.slotPrefix;
+      // TODO(#242): migrate ContextGraph methods to untracked.
+      Unsafe.unsafe_untracked_call(untracked () ->
+        withSystemContext(systemSlot, computeTargets)
+      )
     } else {
       computeTargets(this.localSysCtx)
     };

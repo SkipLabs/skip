@@ -3691,7 +3691,7 @@ private class InjectDuringSyncGraphSynchronizer(
   }
 }
 
-private fun readSystemSeq(prefix: String): Int {
+private untracked fun readSystemSeq(prefix: String): Int {
   seqH = SKStore.EHandle(
     SKStore.UnitID::keyType,
     SKStore.IntFile::type,
@@ -3706,7 +3706,7 @@ private fun readSystemSeq(prefix: String): Int {
 }
 
 @test
-fun testContextGraphDisjointSystemMergeNoSpuriousCas(): void {
+untracked fun testContextGraphDisjointSystemMergeNoSpuriousCas(): void {
   t1Dir = SKStore.DirName::create("/cgf_disjoint_cas/t1/in/");
   t1Feed = SKStore.DirName::create("/cgf_disjoint_cas/t1/feed/");
   t1DownMount = SKStore.DirName::create("/cgf_disjoint_cas/t1_down/mount/");
