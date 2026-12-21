@@ -3,7 +3,7 @@ module alias T = SKTest;
 module ExceptionTest;
 
 @no_inline
-private fun helperCaptureSite(): Backtrace {
+private untracked fun helperCaptureSite(): Backtrace {
   bt = Backtrace::capture();
   // Prevent -O2 tail-call elimination so helperCaptureSite stays on the stack.
   T.expectFalse(bt.isEmpty());
@@ -37,7 +37,7 @@ private fun secondStaticThrow(log: mutable Vector<String>): void {
 }
 
 @test
-fun testBacktraceCaptureAndFrames(): void {
+untracked fun testBacktraceCaptureAndFrames(): void {
   bt = helperCaptureSite();
   T.expectFalse(bt.isEmpty());
   frames = bt.frames();
@@ -48,7 +48,10 @@ fun testBacktraceCaptureAndFrames(): void {
   T.expectFalse(frames[0].toString().isEmpty());
 }
 
-private fun withBacktraceEnv(valOpt: ?String, f: () -> void): void {
+private untracked fun withBacktraceEnv(
+  valOpt: ?String,
+  f: untracked () -> void,
+): void {
   prev = Environ.varOpt("SKIP_BACKTRACE");
   try {
     valOpt match {
@@ -65,8 +68,8 @@ private fun withBacktraceEnv(valOpt: ?String, f: () -> void): void {
 }
 
 @test
-fun testExceptionThrowAndRethrowPreservesOrigin(): void {
-  withBacktraceEnv(Some("1"), () -> {
+untracked fun testExceptionThrowAndRethrowPreservesOrigin(): void {
+  withBacktraceEnv(Some("1"), untracked () -> {
     caught: ?Exception = None();
     try {
       middleRethrow(42)
@@ -83,8 +86,8 @@ fun testExceptionThrowAndRethrowPreservesOrigin(): void {
 }
 
 @test
-fun testStaticSingletonDoesNotReuseStaleTrace(): void {
-  withBacktraceEnv(Some("1"), () -> {
+untracked fun testStaticSingletonDoesNotReuseStaleTrace(): void {
+  withBacktraceEnv(Some("1"), untracked () -> {
     log = mutable Vector[];
     try {
       firstStaticThrow(log)
@@ -109,7 +112,7 @@ fun testStaticSingletonDoesNotReuseStaleTrace(): void {
 }
 
 @test
-fun testWrappedExceptionCauseAndFormat(): void {
+untracked fun testWrappedExceptionCauseAndFormat(): void {
   root = RuntimeError("disk full");
   mid = WrappedException("write failed", root);
   explicitBt = helperCaptureSite();
@@ -157,8 +160,8 @@ private fun throwInsideRegion(tag: Int): Int {
 }
 
 @test
-fun testRegionRelocatedExceptionPreservesBacktrace(): void {
-  withBacktraceEnv(Some("1"), () -> {
+untracked fun testRegionRelocatedExceptionPreservesBacktrace(): void {
+  withBacktraceEnv(Some("1"), untracked () -> {
     ctx = SKStore.Context::create{}.mclone();
     caught: ?Exception = None();
     try {
@@ -179,7 +182,7 @@ fun testRegionRelocatedExceptionPreservesBacktrace(): void {
 }
 
 @test
-fun testSkipBacktraceEnvOverride(): void {
+untracked fun testSkipBacktraceEnvOverride(): void {
   prev = Environ.varOpt("SKIP_BACKTRACE");
   try {
     Environ.set_var("SKIP_BACKTRACE", "0");
