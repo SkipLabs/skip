@@ -42,6 +42,34 @@ before/after snippet when it helps.
 
 <!-- Newest entries first. Add yours at the top of this section. -->
 
+### Type-level `this` anywhere in a method triggers per-subclass copydown
+
+A type-level `this` reference anywhere in a base class method — return type (`: this`), parameter type, or local variable annotation in the body (`_: Vector<this>`) — causes the compiler to copy that method into every subclass specialization instead of sharing it via the base class. This multiplies IR size across generic subclass hierarchies (the EagerDir/TEagerDir explosion, #358). Value-level `this` (e.g. `this.tag()`) is different: it dispatches virtually at runtime and does not trigger copying. When the precise self-type is not needed by callers, prefer the explicit base class name over `: this`.
+
+    // worse: copied into every TEagerDir<K,V> specialization
+    base class EagerDir {
+      fun copy(): this { this }
+    }
+
+    // better: compiled once on the non-generic base, shared via methodSources
+    base class EagerDir {
+      fun copy(): EagerDir { this }
+    }
+
+### Model inheritance patterns accurately in copydown/specialization tests
+
+When writing tests for copydown omission or method specialization, use a **non-generic** base class with **generic** subclasses (the EagerDir/TEagerDir pattern). A generic base class confounds the result: its methods are specialized per type argument regardless of copydown behavior, so the test cannot distinguish "copied down per subclass" from "specialized per type argument." Count function definitions in emitted LLVM IR (`--emit llvm-ir`) to verify sharing quantitatively.
+
+    // better: non-generic base + generic subclasses — copydown omission
+    // has a measurable effect (1 definition vs N)
+    base class CopyBase { fun describe(): String { ... } }
+    class SubA<+T>(v: T) extends CopyBase { ... }
+    class SubB<K, +T>(k: K, v: T) extends CopyBase { ... }
+
+    // worse: generic base — methods specialized per T regardless of copydown
+    base class CopyBase<+T> { fun describe(): String { ... } }
+    class SubA<+T>(v: T) extends CopyBase<T> { ... }
+
 ### Extract immutable locals before `~>` closures instead of capturing mutable receivers
 
 Pure `~>` closures are deeply `frozen` and cannot capture mutable variables (see [language.md](../skiplang/docs/language.md) — "Pure `~>` closures cannot capture mutable locals"), so reading a field through a captured `mutable` receiver fails to compile. Bind the handle or value you need to an immutable local *outside* the closure and capture that — the same pattern `ReactiveGraphCliSession.run` already uses for `envH`/`flagsH`/`fsH`. This bites in practice when a parameter's type forces a pure closure (e.g. `extraInputs: readonly Map<String, mutable SKStore.TxContext ~> void>`), where switching to `->` is not an option.
