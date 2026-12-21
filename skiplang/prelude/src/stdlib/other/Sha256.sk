@@ -1,0 +1,248 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// FIPS 180-4 SHA-256 cryptographic hashing, ported from the audited
+// pure-Skip implementation in skiplang/filin/src/Sha256.sk (same repository,
+// MIT license; originally written for Mach-O Apple Silicon ad-hoc signing
+// and validated there against NIST known-answer vectors). Pure Skip with
+// fixed-width Int arithmetic only: deterministic and bit-for-bit identical
+// across native64 and wasm32. Suitable for untrusted external inputs and
+// persisted content digests (e.g. verifying pinned downloads).
+
+module Sha256;
+
+private const kSha256K: Array<Int> = Array[
+  0x428A2F98,
+  0x71374491,
+  0xB5C0FBCF,
+  0xE9B5DBA5,
+  0x3956C25B,
+  0x59F111F1,
+  0x923F82A4,
+  0xAB1C5ED5,
+  0xD807AA98,
+  0x12835B01,
+  0x243185BE,
+  0x550C7DC3,
+  0x72BE5D74,
+  0x80DEB1FE,
+  0x9BDC06A7,
+  0xC19BF174,
+  0xE49B69C1,
+  0xEFBE4786,
+  0x0FC19DC6,
+  0x240CA1CC,
+  0x2DE92C6F,
+  0x4A7484AA,
+  0x5CB0A9DC,
+  0x76F988DA,
+  0x983E5152,
+  0xA831C66D,
+  0xB00327C8,
+  0xBF597FC7,
+  0xC6E00BF3,
+  0xD5A79147,
+  0x06CA6351,
+  0x14292967,
+  0x27B70A85,
+  0x2E1B2138,
+  0x4D2C6DFC,
+  0x53380D13,
+  0x650A7354,
+  0x766A0ABB,
+  0x81C2C92E,
+  0x92722C85,
+  0xA2BFE8A1,
+  0xA81A664B,
+  0xC24B8B70,
+  0xC76C51A3,
+  0xD192E819,
+  0xD6990624,
+  0xF40E3585,
+  0x106AA070,
+  0x19A4C116,
+  0x1E376C08,
+  0x2748774C,
+  0x34B0BCB5,
+  0x391C0CB3,
+  0x4ED8AA4A,
+  0x5B9CCA4F,
+  0x682E6FF3,
+  0x748F82EE,
+  0x78A5636F,
+  0x84C87814,
+  0x8CC70208,
+  0x90BEFFFA,
+  0xA4506CEB,
+  0xBEF9A3F7,
+  0xC67178F2,
+];
+
+private fun rotr32(x: Int, n: Int): Int {
+  u = x.and(0xFFFFFFFF);
+  u.ushr(n).or(u.shl(32 - n)).and(0xFFFFFFFF)
+}
+
+// Compute the 32-byte SHA-256 digest of `data[start .. end)` in streaming
+// fashion (zero full-buffer padding copy).
+private fun digestSlice(
+  data: readonly Array<UInt8>,
+  start: Int,
+  end: Int,
+): Array<UInt8> {
+  invariant(
+    start >= 0 && start <= end && end <= data.size(),
+    `sha256: invalid slice [${start}..${end}) for size ${data.size()}`,
+  );
+  msgLen = end - start;
+  bitLen = msgLen * 8;
+  fullBlocks = msgLen / 64;
+  rem = msgLen - fullBlocks * 64;
+
+  // Build only the final 1 or 2 padded blocks (64 or 128 bytes).
+  tailBlocks = if (rem + 9 <= 64) 1 else 2;
+  tailLen = tailBlocks * 64;
+  tail = Array::mfill(tailLen, UInt8::truncate(0));
+  remBase = start + fullBlocks * 64;
+  for (i in Range(0, rem)) {
+    Unsafe.array_set(tail, i, Unsafe.array_get(data, remBase + i))
+  };
+  Unsafe.array_set(tail, rem, UInt8::truncate(0x80));
+  for (bi in Range(0, 8)) {
+    Unsafe.array_set(
+      tail,
+      tailLen - 1 - bi,
+      UInt8::truncate(bitLen.ushr(bi * 8).and(0xFF)),
+    )
+  };
+
+  h0 = 0x6A09E667;
+  h1 = 0xBB67AE85;
+  h2 = 0x3C6EF372;
+  h3 = 0xA54FF53A;
+  h4 = 0x510E527F;
+  h5 = 0x9B05688C;
+  h6 = 0x1F83D9AB;
+  h7 = 0x5BE0CD19;
+
+  w = Array::mfill(64, 0);
+  kArr = kSha256K;
+  nBlocks = fullBlocks + tailBlocks;
+  for (blk in Range(0, nBlocks)) {
+    (src, base) = if (blk < fullBlocks) {
+      (data, start + blk * 64)
+    } else {
+      (tail, (blk - fullBlocks) * 64)
+    };
+    for (i in Range(0, 16)) {
+      o = base + i * 4;
+      Unsafe.array_set(
+        w,
+        i,
+        Unsafe.array_get(src, o)
+          .toInt()
+          .shl(24)
+          .or(Unsafe.array_get(src, o + 1).toInt().shl(16))
+          .or(Unsafe.array_get(src, o + 2).toInt().shl(8))
+          .or(Unsafe.array_get(src, o + 3).toInt()),
+      )
+    };
+    for (i in Range(16, 64)) {
+      w15 = Unsafe.array_get(w, i - 15);
+      w2 = Unsafe.array_get(w, i - 2);
+      s0 = rotr32(w15, 7).xor(rotr32(w15, 18)).xor(w15.ushr(3));
+      s1 = rotr32(w2, 17).xor(rotr32(w2, 19)).xor(w2.ushr(10));
+      Unsafe.array_set(
+        w,
+        i,
+        (Unsafe.array_get(w, i - 16) +
+          s0 +
+          Unsafe.array_get(w, i - 7) +
+          s1).and(0xFFFFFFFF),
+      )
+    };
+
+    a = h0;
+    b = h1;
+    c = h2;
+    d = h3;
+    e = h4;
+    f = h5;
+    g = h6;
+    hh = h7;
+
+    for (i in Range(0, 64)) {
+      s1 = rotr32(e, 6).xor(rotr32(e, 11)).xor(rotr32(e, 25));
+      ch = e.and(f).xor(e.xor(0xFFFFFFFF).and(g));
+      t1 = (hh +
+        s1 +
+        ch +
+        Unsafe.array_get(kArr, i) +
+        Unsafe.array_get(w, i)).and(0xFFFFFFFF);
+      s0 = rotr32(a, 2).xor(rotr32(a, 13)).xor(rotr32(a, 22));
+      maj = a.and(b).xor(a.and(c)).xor(b.and(c));
+      t2 = (s0 + maj).and(0xFFFFFFFF);
+      !hh = g;
+      !g = f;
+      !f = e;
+      !e = (d + t1).and(0xFFFFFFFF);
+      !d = c;
+      !c = b;
+      !b = a;
+      !a = (t1 + t2).and(0xFFFFFFFF)
+    };
+
+    !h0 = (h0 + a).and(0xFFFFFFFF);
+    !h1 = (h1 + b).and(0xFFFFFFFF);
+    !h2 = (h2 + c).and(0xFFFFFFFF);
+    !h3 = (h3 + d).and(0xFFFFFFFF);
+    !h4 = (h4 + e).and(0xFFFFFFFF);
+    !h5 = (h5 + f).and(0xFFFFFFFF);
+    !h6 = (h6 + g).and(0xFFFFFFFF);
+    !h7 = (h7 + hh).and(0xFFFFFFFF)
+  };
+
+  out = Array::mfill(32, UInt8::truncate(0));
+  words = Array[h0, h1, h2, h3, h4, h5, h6, h7];
+  for ((wi, word) in words.items()) {
+    out![wi * 4 + 0] = UInt8::truncate(word.ushr(24).and(0xFF));
+    out![wi * 4 + 1] = UInt8::truncate(word.ushr(16).and(0xFF));
+    out![wi * 4 + 2] = UInt8::truncate(word.ushr(8).and(0xFF));
+    out![wi * 4 + 3] = UInt8::truncate(word.and(0xFF))
+  };
+  out.chill()
+}
+
+// Lowercase hex encoding of arbitrary bytes (2 hex chars per byte).
+private fun toHex(bytes: readonly Array<UInt8>): String {
+  digits = "0123456789abcdef".chars();
+  out = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    out.push(digits[v.ushr(4).and(0xF)]);
+    out.push(digits[v.and(0xF)])
+  };
+  String::fromChars(out.toArray())
+}
+
+// 32-byte FIPS 180-4 SHA-256 digest of `data`.
+fun hash(data: readonly Array<UInt8>): Array<UInt8> {
+  digestSlice(data, 0, data.size())
+}
+
+// 64-lowercase-hex-character SHA-256 digest of `data`.
+fun hashHex(data: readonly Array<UInt8>): String {
+  toHex(hash(data))
+}
+
+// 64-lowercase-hex-character SHA-256 digest of the UTF-8 encoding of `data`
+// (Skip strings are UTF-8; identical to `hashHex(data.utf8())`).
+fun hashString(data: String): String {
+  hashHex(data.utf8())
+}
+
+module end;

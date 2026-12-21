@@ -1,0 +1,171 @@
+module alias T = SKTest;
+
+module Sha256Test;
+
+// All expected digests below are independent known-answer vectors: standard
+// FIPS 180-4 / RFC 4634 publications or values computed with a reference
+// implementation (Python hashlib, OpenSSL). None are produced by the Skip
+// implementation under test.
+
+private fun hexOfBytes(bytes: readonly Array<UInt8>): String {
+  digits = "0123456789abcdef".chars();
+  out = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    out.push(digits[v.ushr(4).and(0xF)]);
+    out.push(digits[v.and(0xF)])
+  };
+  String::fromChars(out.toArray())
+}
+
+// Deterministic test pattern: byte i = (i * 31 + 17) & 0xFF (same generator
+// as the filin SHA-256 tests; reference values computed with hashlib).
+private fun patternBytes(n: Int): Array<UInt8> {
+  Array::fillBy(n, i -> UInt8::truncate((i * 31 + 17).and(0xFF)))
+}
+
+@test
+fun testSha256StandardVectors(): void {
+  // FIPS 180-4 example vectors (empty, "abc", 56-byte and 112-byte messages).
+  T.expectEq(
+    Sha256.hashString(""),
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+  T.expectEq(
+    Sha256.hashString("abc"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+  T.expectEq(
+    Sha256.hashString(
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+    ),
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+  );
+  T.expectEq(
+    Sha256.hashString(
+      "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno" +
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+    ),
+    "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+  );
+
+  // Byte-array entry points agree with the string entry point on UTF-8 input.
+  abcBytes = "abc".utf8();
+  T.expectEq(
+    Sha256.hashHex(abcBytes),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+  digest = Sha256.hash(abcBytes);
+  T.expectEq(digest.size(), 32);
+  T.expectEq(
+    hexOfBytes(digest),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+  T.expectEq(
+    hexOfBytes(Sha256.hash(Array<UInt8>[])),
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  )
+}
+
+@test
+fun testSha256PaddingBoundaries(): void {
+  // Lengths around the 55/56 (padding fits in one block) and 63/64/65
+  // (block boundary) edges, plus two-block boundaries. Reference digests
+  // computed with hashlib over patternBytes(n).
+  vectors = Array[
+    (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    (1, "4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a"),
+    (55, "c096925d8ee622ec75c396b1712bcb599952e05c2cd1f3e33032514893edbc83"),
+    (56, "4e3bd718369bf855312b6fae0e874c697a5c910c0270ebab390f15872a7878a5"),
+    (57, "a95f9745ff3e28365a048b4659b6e5fff8532d9afaa811ddb9af0abba41b8363"),
+    (63, "e5e8e5e7481532428a3d324d4163fe92fea5f52e85fbe33abfa5aa9235c5addf"),
+    (64, "f616afd08efb65e91c7fa856fff5e2b991980c5b3fbdffb81f1e4d9dbdb509d7"),
+    (65, "8ce44bf6e55d58f6f5fa326e9fa574cf8fd80adcaf299d4b2f93e9b7414a9821"),
+    (119, "c00e1cc2347e04aa6a068b6b5c23009fa561f4ef726da233b8b5f32794ae0332"),
+    (120, "d6fe8be9a4f9a257e2f833c02739fffb8dfe6ea0d5ff008a0782d3b00d246274"),
+    (127, "45cfe66b76289d753ceee6558f70d82af6b8c590265cacb2d4aa11f3b0396fb0"),
+    (128, "fdb50d75cc2ca56537d86f78e871f423691c3822ad1ac9653e84ab9781328f9f"),
+    (129, "7b69204869f4800e543ca75165bbe5b2d5dab3379c9b5f6caacfd36888958834"),
+  ];
+  for ((n, expected) in vectors) {
+    T.expectEq(Sha256.hashHex(patternBytes(n)), expected)
+  }
+}
+
+@test
+fun testSha256BinaryBytes(): void {
+  // Zero, high-bit, and mixed binary content (reference digests via hashlib).
+  T.expectEq(
+    Sha256.hashHex(Array::fillBy(32, _ -> UInt8::truncate(0x00))),
+    "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",
+  );
+  T.expectEq(
+    Sha256.hashHex(Array::fillBy(32, _ -> UInt8::truncate(0xFF))),
+    "af9613760f72635fbdb44a5a0a63c39f12af30f950a6ee5c971be188e89c4051",
+  );
+  T.expectEq(
+    Sha256.hashHex(
+      Array::fillBy(32, i -> UInt8::truncate(if (i % 2 == 0) 0x00 else 0xFF)),
+    ),
+    "6bd25f5d5bc8ca90d74d76e96509d85351800e38ce101abf0ffa81c8a7e755a7",
+  );
+  // Every high-bit byte value 0x80..0xFF.
+  T.expectEq(
+    Sha256.hashHex(Array::fillBy(128, i -> UInt8::truncate(0x80 + i))),
+    "60ae23ee1dd9974d2f4036aa646f97b13f1a5a8b6304c31faea05c59cb363c65",
+  );
+  T.expectEq(
+    Sha256.hashHex(
+      Array[
+        UInt8::truncate(0x00),
+        UInt8::truncate(0x7F),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0xFF),
+        UInt8::truncate(0x00),
+        UInt8::truncate(0xFF),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x7F),
+        UInt8::truncate(0x01),
+        UInt8::truncate(0xFE),
+      ],
+    ),
+    "30a44e94a59f73d4735c288627b08d78b05f2735618bba2d8686679b7568fe18",
+  )
+}
+
+@test
+fun testSha256MultiBlock(): void {
+  // Realistic larger inputs exercising many blocks (reference digests via
+  // hashlib): 100,000 pattern bytes (1,563 blocks) and 88,000 bytes of
+  // repeated text (1,375 blocks).
+  T.expectEq(
+    Sha256.hashHex(patternBytes(100000)),
+    "d0db95ede787ded98870becb78de30e22d3603b21ea7dad43d7a9f4e358d4ca0",
+  );
+  T.expectEq(
+    Sha256.hashString(
+      "The quick brown fox jumps over the lazy dog\n".repeat(2000),
+    ),
+    "d727b941718acf2462ffb038bd31cf91c4e227b72514bc33284ab061c8e437ba",
+  )
+}
+
+@test
+fun testSha256StringUtf8Encoding(): void {
+  // hashString hashes the UTF-8 encoding of the string (reference digests
+  // via hashlib on the UTF-8 bytes); non-ASCII scalar values pin the encoding.
+  s1 = "héllo wörld ✓";
+  T.expectEq(
+    Sha256.hashString(s1),
+    "c2a59c71097b678dc5af2eb1f98ddc575b63948b0fa6740071a945673aaada4d",
+  );
+  T.expectEq(Sha256.hashString(s1), Sha256.hashHex(s1.utf8()));
+  s2 = "Skip 👋 SHA-256";
+  T.expectEq(
+    Sha256.hashString(s2),
+    "20487fd38e205673f8157778ebaa9dfec147395ed56451dbd57cc1b346bdaa7a",
+  );
+  T.expectEq(Sha256.hashString(s2), Sha256.hashHex(s2.utf8()))
+}
+
+module end;
