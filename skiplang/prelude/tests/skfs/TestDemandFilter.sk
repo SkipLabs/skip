@@ -1,0 +1,741 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testFilterByDemandIncrementalAddUpdateEvict(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/df_src/"),
+    Array[
+      (SKStore.SID("a"), SKStore.IntFile(10)),
+      (SKStore.SID("b"), SKStore.IntFile(20)),
+      (SKStore.SID("c"), SKStore.IntFile(30)),
+      (SKStore.SID("d"), SKStore.IntFile(40)),
+    ],
+  );
+  demand = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_demand/"),
+    Array[
+      (SKStore.SID("a"), SKStore.VoidFile()),
+      (SKStore.SID("b"), SKStore.VoidFile()),
+    ],
+  );
+  filtered = source.filterByDemand(
+    ctx,
+    demand,
+    SKStore.DirName::create("/df_filtered/"),
+  );
+  doubled = filtered.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/df_doubled/"),
+    (_c, writer, k, it) ~> {
+      writer.set(k, SKStore.IntFile(it.first.value * 2))
+    },
+  );
+  ctx.update();
+
+  // Only demanded keys are materialized.
+  T.expectEq(doubled.unsafeGet(ctx, SKStore.SID("a")).value, 20);
+  T.expectEq(doubled.unsafeGet(ctx, SKStore.SID("b")).value, 40);
+  T.expectTrue(doubled.unsafeMaybeGet(ctx, SKStore.SID("c")).isNone());
+  T.expectTrue(doubled.unsafeMaybeGet(ctx, SKStore.SID("d")).isNone());
+
+  // Updating non-demanded keys triggers zero downstream work.
+  source.writeArray(ctx, SKStore.SID("c"), Array[SKStore.IntFile(300)]);
+  source.writeArray(ctx, SKStore.SID("d"), Array[SKStore.IntFile(400)]);
+  changedNonDemanded = ctx.updateWithStatus();
+  T.expectFalse(changedNonDemanded);
+  T.expectTrue(doubled.unsafeMaybeGet(ctx, SKStore.SID("c")).isNone());
+
+  // Updating a demanded key propagates incrementally.
+  source.writeArray(ctx, SKStore.SID("a"), Array[SKStore.IntFile(15)]);
+  ctx.update();
+  T.expectEq(doubled.unsafeGet(ctx, SKStore.SID("a")).value, 30);
+
+  // Adding a key to demand materializes its current source value.
+  demand.writeArray(ctx, SKStore.SID("c"), Array[SKStore.VoidFile()]);
+  ctx.update();
+  T.expectEq(doubled.unsafeGet(ctx, SKStore.SID("c")).value, 600);
+
+  // Removing a key from demand evicts it automatically and drops its dependency.
+  demand.writeArray(ctx, SKStore.SID("b"), Array[]);
+  ctx.update();
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("b")).isNone());
+  T.expectTrue(doubled.unsafeMaybeGet(ctx, SKStore.SID("b")).isNone());
+
+  // Subsequent writes to evicted key 'b' trigger zero downstream work.
+  source.writeArray(ctx, SKStore.SID("b"), Array[SKStore.IntFile(999)]);
+  changedAfterEvict = ctx.updateWithStatus();
+  T.expectFalse(changedAfterEvict);
+  T.expectTrue(doubled.unsafeMaybeGet(ctx, SKStore.SID("b")).isNone());
+
+  // Multi-value source entries are preserved faithfully.
+  source.writeArray(
+    ctx,
+    SKStore.SID("a"),
+    Array[SKStore.IntFile(1), SKStore.IntFile(2), SKStore.IntFile(3)],
+  );
+  ctx.update();
+  T.expectEq(filtered.getArray(ctx, SKStore.SID("a")).size(), 3)
+}
+
+@test
+fun testDemandUnionDeduplicationAndLastConsumerEviction(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/du_src/"),
+    Array[
+      (SKStore.SID("k1"), SKStore.IntFile(10)),
+      (SKStore.SID("k2"), SKStore.IntFile(20)),
+      (SKStore.SID("k3"), SKStore.IntFile(30)),
+    ],
+  );
+  d1 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/du_d1/"),
+    Array[
+      (SKStore.SID("k1"), SKStore.IntFile(1)),
+      (SKStore.SID("k2"), SKStore.IntFile(2)),
+    ],
+  );
+  d2 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/du_d2/"),
+    Array[
+      (SKStore.SID("k1"), SKStore.StringFile("sub")),
+      (SKStore.SID("k3"), SKStore.StringFile("sub")),
+    ],
+  );
+
+  unionDir = SKStore.EHandle::demandUnion(
+    SKStore.SID::keyType,
+    ctx,
+    Array[d1.dirName, d2.dirName],
+    SKStore.DirName::create("/du_union/"),
+  );
+  filtered = source.filterByDemand(
+    ctx,
+    unionDir,
+    SKStore.DirName::create("/du_filtered/"),
+  );
+  ctx.update();
+
+  // Shared key k1 is deduplicated to a single VoidFile entry.
+  T.expectEq(unionDir.getArray(ctx, SKStore.SID("k1")).size(), 1);
+  T.expectEq(filtered.getArray(ctx, SKStore.SID("k1")).size(), 1);
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("k1")).value, 10);
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("k2")).value, 20);
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("k3")).value, 30);
+
+  // Removing k1 from d1 keeps k1 alive because d2 still demands it.
+  d1.writeArray(ctx, SKStore.SID("k1"), Array[]);
+  ctx.update();
+  T.expectEq(unionDir.getArray(ctx, SKStore.SID("k1")).size(), 1);
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("k1")).value, 10);
+
+  // Removing k1 from d2 (the last consumer) evicts k1 automatically.
+  d2.writeArray(ctx, SKStore.SID("k1"), Array[]);
+  ctx.update();
+  T.expectTrue(unionDir.unsafeMaybeGet(ctx, SKStore.SID("k1")).isNone());
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("k1")).isNone());
+
+  // Empty demandUnion creates a valid empty directory.
+  emptyUnion = SKStore.EHandle::demandUnion(
+    SKStore.SID::keyType,
+    ctx,
+    Array[],
+    SKStore.DirName::create("/du_empty/"),
+  );
+  ctx.update();
+  T.expectTrue(emptyUnion.unsafeMaybeGet(ctx, SKStore.SID("k1")).isNone())
+}
+
+@test
+fun testFilterByDemandUnnamedWithOpKey(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dfu_src/"),
+    Array[
+      (SKStore.SID("x"), SKStore.IntFile(7)),
+      (SKStore.SID("y"), SKStore.IntFile(8)),
+    ],
+  );
+  demand = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/dfu_demand/"),
+    Array[(SKStore.SID("x"), SKStore.VoidFile())],
+  );
+  filtered = source.filterByDemandUnnamed(
+    ctx,
+    demand,
+    SKStore.DSPersisted(),
+    Some("active_items"),
+    Some("ActiveItems"),
+    Some("Demanded subset of dfu_src"),
+  );
+  ctx.update();
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("x")).value, 7);
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("y")).isNone())
+}
+
+private class DemandHubStageBuilder(
+  demandDirName: SKStore.DirName,
+  demandFeedName: SKStore.DirName,
+) extends SKStore.StageBuilder {
+  fun build(
+    g: mutable SKStore.GraphContext,
+    _upstreams: readonly Map<String, SKStore.Context>,
+  ): void {
+    dHdl = g.input(
+      SKStore.SID::keyType,
+      SKStore.VoidFile::type,
+      this.demandDirName,
+      Array[(SKStore.SID("k1"), SKStore.VoidFile())],
+    );
+    _ = g.feed(dHdl, Some(this.demandFeedName))
+  }
+}
+
+private class DemandComputeStageBuilder(
+  mountedDemandName: SKStore.DirName,
+  demandFeedName: SKStore.DirName,
+  itemsDirName: SKStore.DirName,
+  filteredDirName: SKStore.DirName,
+  outDirName: SKStore.DirName,
+) extends SKStore.StageBuilder {
+  fun build(
+    g: mutable SKStore.GraphContext,
+    upstreams: readonly Map<String, SKStore.Context>,
+  ): void {
+    items = g.input(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      this.itemsDirName,
+      Array[
+        (SKStore.SID("k1"), SKStore.IntFile(10)),
+        (SKStore.SID("k2"), SKStore.IntFile(20)),
+      ],
+    );
+    mountedDemand = g.mountFeed(
+      this.mountedDemandName,
+      upstreams["demand_hub"],
+      SKStore.FeedHandle(
+        SKStore.SID::keyType,
+        SKStore.VoidFile::type,
+        this.demandFeedName,
+      ),
+    );
+    demanded = g.filterByDemand(items, mountedDemand, this.filteredDirName);
+    _ = g.map(
+      demanded,
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      this.outDirName,
+      (_rctx, writer, k, it) ~> {
+        writer.set(k, SKStore.IntFile(it.first.value + 1))
+      },
+    )
+  }
+}
+
+@test
+fun testFilterByDemandAcrossContextGraphStages(): void {
+  slotPrefix = `test_cg_demand_filter_${Time.time_ns()}`;
+  demandDirName = SKStore.DirName::create("/active_keys/");
+  demandFeedName = SKStore.DirName::create("/active_keys_feed/");
+  mountedDemandName = SKStore.DirName::create("/mounted_demand/");
+  itemsDirName = SKStore.DirName::create("/items/");
+  filteredDirName = SKStore.DirName::create("/items_demanded/");
+  outDirName = SKStore.DirName::create("/computed/");
+
+  graph = SKStore.ContextGraph::create{slotPrefix};
+  try {
+    graph.addStage{
+      id => "demand_hub",
+      builder => DemandHubStageBuilder(demandDirName, demandFeedName),
+    };
+    graph.addStage{
+      id => "compute",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "demand_hub",
+          sourceFeed => demandFeedName,
+          mountName => mountedDemandName,
+        },
+      ],
+      builder => DemandComputeStageBuilder(
+        mountedDemandName,
+        demandFeedName,
+        itemsDirName,
+        filteredDirName,
+        outDirName,
+      ),
+    };
+
+    _ = graph.run{targets => Some(Array["compute"])};
+    (v1, v2) = graph.read("compute", ctx -> {
+      outHdl = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        outDirName,
+      );
+      (
+        outHdl.unsafeMaybeGet(ctx, SKStore.SID("k1")).map(f -> f.value),
+        outHdl.unsafeMaybeGet(ctx, SKStore.SID("k2")).map(f -> f.value),
+      )
+    });
+    T.expectEq(v1, Some(11));
+    T.expectTrue(v2.isNone());
+
+    // Shift demand from k1 to k2 across stages.
+    _ = graph.run{
+      targets => Some(Array["compute"]),
+      inputs => Map[
+        "demand_hub" => tx ~> {
+          dHdl = SKStore.EHandle(
+            SKStore.SID::keyType,
+            SKStore.VoidFile::type,
+            demandDirName,
+          );
+          tx.remove(dHdl, SKStore.SID("k1"));
+          tx.set(dHdl, SKStore.SID("k2"), SKStore.VoidFile())
+        },
+      ],
+    };
+    (v1b, v2b) = graph.read("compute", ctx -> {
+      outHdl = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        outDirName,
+      );
+      (
+        outHdl.unsafeMaybeGet(ctx, SKStore.SID("k1")).map(f -> f.value),
+        outHdl.unsafeMaybeGet(ctx, SKStore.SID("k2")).map(f -> f.value),
+      )
+    });
+    T.expectTrue(v1b.isNone());
+    T.expectEq(v2b, Some(21))
+  } finally {
+    graph.close()
+  }
+}
+
+@test
+fun testFilterByDemandMissingSourceSimultaneousEvictAndEmptyToggle(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/df_edge_src/"),
+    Array[(SKStore.SID("present"), SKStore.IntFile(5))],
+  );
+  // Demand 'ghost' before it exists in source.
+  demand = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_edge_demand/"),
+    Array[
+      (SKStore.SID("ghost"), SKStore.VoidFile()),
+      (SKStore.SID("present"), SKStore.VoidFile()),
+    ],
+  );
+  filtered = source.filterByDemand(
+    ctx,
+    demand,
+    SKStore.DirName::create("/df_edge_filtered/"),
+  );
+  ctx.update();
+
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("ghost")).isNone());
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("present")).value, 5);
+
+  // 'ghost' appears in source later -> materialized automatically.
+  source.writeArray(ctx, SKStore.SID("ghost"), Array[SKStore.IntFile(42)]);
+  ctx.update();
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("ghost")).value, 42);
+
+  // 'ghost' deleted from source while still demanded -> evicted cleanly.
+  source.writeArray(ctx, SKStore.SID("ghost"), Array[]);
+  ctx.update();
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("ghost")).isNone());
+
+  // 'ghost' re-inserted into source -> materialized again.
+  source.writeArray(ctx, SKStore.SID("ghost"), Array[SKStore.IntFile(99)]);
+  ctx.update();
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("ghost")).value, 99);
+
+  // Simultaneous source update AND demand eviction in the same tick.
+  source.writeArray(ctx, SKStore.SID("ghost"), Array[SKStore.IntFile(123)]);
+  demand.writeArray(ctx, SKStore.SID("ghost"), Array[]);
+  ctx.update();
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("ghost")).isNone());
+
+  // Empty demand completely, then re-demand 'ghost' -> sees latest value 123.
+  demand.writeArray(ctx, SKStore.SID("present"), Array[]);
+  ctx.update();
+  T.expectTrue(filtered.unsafeMaybeGet(ctx, SKStore.SID("present")).isNone());
+
+  demand.writeArray(ctx, SKStore.SID("ghost"), Array[SKStore.VoidFile()]);
+  ctx.update();
+  T.expectEq(filtered.unsafeGet(ctx, SKStore.SID("ghost")).value, 123)
+}
+
+@test
+fun testFilterByDemandCascadedAndDynamicDerivedDemand(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/df_cas_src/"),
+    Array[
+      (SKStore.SID("k1"), SKStore.IntFile(10)),
+      (SKStore.SID("k2"), SKStore.IntFile(20)),
+      (SKStore.SID("k3"), SKStore.IntFile(30)),
+    ],
+  );
+  // Reactive subscriptions: client -> demanded key.
+  subs = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/df_cas_subs/"),
+    Array[
+      (SKStore.SID("c1"), SKStore.StringFile("k1")),
+      (SKStore.SID("c2"), SKStore.StringFile("k2")),
+    ],
+  );
+  derivedDemand1 = subs.map(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    ctx,
+    SKStore.DirName::create("/df_cas_dem1/"),
+    (_c, writer, _client, it) ~> {
+      writer.set(SKStore.SID(it.first.value), SKStore.VoidFile())
+    },
+  );
+  stage1 = source
+    .filterByDemand(ctx, derivedDemand1, SKStore.DirName::create("/df_cas_f1/"))
+    .map(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create("/df_cas_m1/"),
+      (_c, writer, k, it) ~> {
+        writer.set(k, SKStore.IntFile(it.first.value * 10))
+      },
+    );
+  demand2 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_cas_dem2/"),
+    Array[(SKStore.SID("k1"), SKStore.VoidFile())],
+  );
+  stage2 = stage1.filterByDemand(
+    ctx,
+    demand2,
+    SKStore.DirName::create("/df_cas_f2/"),
+  );
+  ctx.update();
+
+  T.expectEq(stage1.unsafeGet(ctx, SKStore.SID("k1")).value, 100);
+  T.expectEq(stage1.unsafeGet(ctx, SKStore.SID("k2")).value, 200);
+  T.expectTrue(stage1.unsafeMaybeGet(ctx, SKStore.SID("k3")).isNone());
+  T.expectEq(stage2.unsafeGet(ctx, SKStore.SID("k1")).value, 100);
+  T.expectTrue(stage2.unsafeMaybeGet(ctx, SKStore.SID("k2")).isNone());
+
+  // Retarget client c1 from k1 to k3: k1 evicted across both stages, k3 enters stage1.
+  subs.writeArray(ctx, SKStore.SID("c1"), Array[SKStore.StringFile("k3")]);
+  ctx.update();
+  T.expectTrue(stage1.unsafeMaybeGet(ctx, SKStore.SID("k1")).isNone());
+  T.expectTrue(stage2.unsafeMaybeGet(ctx, SKStore.SID("k1")).isNone());
+  T.expectEq(stage1.unsafeGet(ctx, SKStore.SID("k3")).value, 300);
+
+  // Add k3 to demand2 -> stage2 picks up 300.
+  demand2.writeArray(ctx, SKStore.SID("k3"), Array[SKStore.VoidFile()]);
+  ctx.update();
+  T.expectEq(stage2.unsafeGet(ctx, SKStore.SID("k3")).value, 300)
+}
+
+@test
+fun testDemandUnionDuplicateDirsThreeConsumersAndReadd(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/du3_src/"),
+    Array[(SKStore.SID("k"), SKStore.IntFile(77))],
+  );
+  d1 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/du3_d1/"),
+    Array[(SKStore.SID("k"), SKStore.VoidFile())],
+  );
+  d2 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/du3_d2/"),
+    Array[(SKStore.SID("k"), SKStore.VoidFile())],
+  );
+  d3 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/du3_d3/"),
+    Array[(SKStore.SID("k"), SKStore.VoidFile())],
+  );
+  // Pass d1 twice to verify deduplication of duplicate demand DirNames.
+  u = SKStore.EHandle::demandUnion(
+    SKStore.SID::keyType,
+    ctx,
+    Array[d1.dirName, d1.dirName, d2.dirName, d3.dirName],
+    SKStore.DirName::create("/du3_union/"),
+  );
+  f = source.filterByDemand(ctx, u, SKStore.DirName::create("/du3_filt/"));
+  ctx.update();
+
+  T.expectEq(u.getArray(ctx, SKStore.SID("k")).size(), 1);
+  T.expectEq(f.unsafeGet(ctx, SKStore.SID("k")).value, 77);
+
+  d1.writeArray(ctx, SKStore.SID("k"), Array[]);
+  ctx.update();
+  T.expectEq(f.unsafeGet(ctx, SKStore.SID("k")).value, 77);
+
+  d2.writeArray(ctx, SKStore.SID("k"), Array[]);
+  ctx.update();
+  T.expectEq(f.unsafeGet(ctx, SKStore.SID("k")).value, 77);
+
+  d3.writeArray(ctx, SKStore.SID("k"), Array[]);
+  ctx.update();
+  T.expectTrue(u.unsafeMaybeGet(ctx, SKStore.SID("k")).isNone());
+  T.expectTrue(f.unsafeMaybeGet(ctx, SKStore.SID("k")).isNone());
+
+  // Re-add after complete eviction and source update while evicted.
+  source.writeArray(ctx, SKStore.SID("k"), Array[SKStore.IntFile(88)]);
+  ctx.update();
+  T.expectTrue(f.unsafeMaybeGet(ctx, SKStore.SID("k")).isNone());
+
+  d2.writeArray(ctx, SKStore.SID("k"), Array[SKStore.VoidFile()]);
+  ctx.update();
+  T.expectEq(f.unsafeGet(ctx, SKStore.SID("k")).value, 88)
+}
+
+private class DemandReconcileBuilder(
+  demands: Array<SKStore.DirName>,
+  src: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  unionName: SKStore.DirName,
+  filtName: SKStore.DirName,
+) extends SKStore.GraphBuilder<SKStore.EHandle<SKStore.SID, SKStore.IntFile>> {
+  fun build(
+    g: mutable SKStore.GraphContext,
+  ): SKStore.EHandle<SKStore.SID, SKStore.IntFile> {
+    u = g.demandUnion(SKStore.SID::keyType, this.demands, this.unionName);
+    g.filterByDemand(this.src, u, this.filtName, Some(SKStore.DSTransient()))
+  }
+}
+
+@test
+fun testDemandUnionGraphBuilderReconcileAndTransientStorage(): void {
+  ctx = SKStore.Context::mcreate{};
+  d1 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/gb_du_d1/"),
+    Array[(SKStore.SID("k1"), SKStore.VoidFile())],
+  );
+  d2 = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/gb_du_d2/"),
+    Array[(SKStore.SID("k2"), SKStore.VoidFile())],
+  );
+  src = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/gb_du_src/"),
+    Array[
+      (SKStore.SID("k1"), SKStore.IntFile(11)),
+      (SKStore.SID("k2"), SKStore.IntFile(22)),
+    ],
+  );
+  unionName = SKStore.DirName::create("/gb_du_union/");
+  filtName = SKStore.DirName::create("/gb_du_filt/");
+
+  // Pass 1: demands = [d1], DSTransient()
+  filtHdl = DemandReconcileBuilder(
+    Array[d1.dirName],
+    src,
+    unionName,
+    filtName,
+  ).reconcile(ctx);
+  T.expectEq(filtHdl.get(ctx, SKStore.SID("k1")).value, 11);
+  T.expectTrue(filtHdl.maybeGet(ctx, SKStore.SID("k2")).isNone());
+
+  // Pass 2: reconcile to empty demands = []
+  _ = DemandReconcileBuilder(Array[], src, unionName, filtName).reconcile(ctx);
+  T.expectTrue(filtHdl.maybeGet(ctx, SKStore.SID("k1")).isNone());
+  T.expectTrue(filtHdl.maybeGet(ctx, SKStore.SID("k2")).isNone());
+
+  // Pass 3: reconcile to demands = [d2]
+  _ = DemandReconcileBuilder(
+    Array[d2.dirName],
+    src,
+    unionName,
+    filtName,
+  ).reconcile(ctx);
+  T.expectTrue(filtHdl.maybeGet(ctx, SKStore.SID("k1")).isNone());
+  T.expectEq(filtHdl.get(ctx, SKStore.SID("k2")).value, 22);
+
+  // Writing to removed parent d1 must not resurrect k1 in the union.
+  d1.writeArray(ctx, SKStore.SID("k1"), Array[SKStore.VoidFile()]);
+  ctx.update();
+  T.expectTrue(filtHdl.maybeGet(ctx, SKStore.SID("k1")).isNone());
+
+  // Pass 4: reorder and duplicate demands [d2, d1, d2] vs [d1, d2] reuses dir.
+  _ = DemandReconcileBuilder(
+    Array[d1.dirName, d2.dirName],
+    src,
+    unionName,
+    filtName,
+  ).reconcile(ctx);
+  createdBefore = ctx.unsafeGetEagerDir(unionName).created;
+  _ = DemandReconcileBuilder(
+    Array[d2.dirName, d1.dirName, d2.dirName],
+    src,
+    unionName,
+    filtName,
+  ).reconcile(ctx);
+  createdAfter = ctx.unsafeGetEagerDir(unionName).created;
+  T.expectEq(createdAfter, createdBefore)
+}
+
+@test
+fun testDemandFilterUnnamedDistinctDemandsAndKeyTypeAndSelfRefGuards(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/df_guard_src/"),
+    Array[
+      (SKStore.SID("a"), SKStore.IntFile(1)),
+      (SKStore.SID("b"), SKStore.IntFile(2)),
+    ],
+  );
+  demandA = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_guard_da/"),
+    Array[(SKStore.SID("a"), SKStore.VoidFile())],
+  );
+  demandB = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_guard_db/"),
+    Array[(SKStore.SID("b"), SKStore.VoidFile())],
+  );
+
+  // Same opKey on two distinct demand dirs must not collide.
+  fA = source.filterByDemandUnnamed(
+    ctx,
+    demandA,
+    SKStore.DSPersisted(),
+    Some("shared_op"),
+  );
+  fB = source.filterByDemandUnnamed(
+    ctx,
+    demandB,
+    SKStore.DSPersisted(),
+    Some("shared_op"),
+  );
+  ctx.update();
+  T.expectTrue(fA.dirName != fB.dirName);
+  T.expectEq(fA.unsafeGet(ctx, SKStore.SID("a")).value, 1);
+  T.expectTrue(fA.unsafeMaybeGet(ctx, SKStore.SID("b")).isNone());
+  T.expectEq(fB.unsafeGet(ctx, SKStore.SID("b")).value, 2);
+  T.expectTrue(fB.unsafeMaybeGet(ctx, SKStore.SID("a")).isNone());
+
+  // demandUnion validates key types via keyType(key).
+  intDemand = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/df_guard_iid/"),
+    Array[(SKStore.IID(1), SKStore.VoidFile())],
+  );
+  keyMismatchFailed = try {
+    _ = SKStore.EHandle::demandUnion(
+      SKStore.SID::keyType,
+      ctx,
+      Array[intDemand.dirName],
+      SKStore.DirName::create("/df_guard_bad_union/"),
+    );
+    ctx.update();
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(keyMismatchFailed);
+
+  // Self-reference guards in filterByDemand and demandUnion.
+  selfFilterFailed = try {
+    _ = source.filterByDemand(ctx, demandA, demandA.dirName);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(selfFilterFailed);
+
+  selfUnionFailed = try {
+    _ = SKStore.EHandle::demandUnion(
+      SKStore.SID::keyType,
+      ctx,
+      Array[demandA.dirName],
+      demandA.dirName,
+    );
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(selfUnionFailed);
+
+  // GraphContext.filterByDemand rejects aliasing external source or demand dir.
+  gbSourceAliasFailed = try {
+    _ = DemandReconcileBuilder(
+      Array[demandA.dirName],
+      source,
+      SKStore.DirName::create("/df_gb_alias_u1/"),
+      source.dirName,
+    ).reconcile(ctx);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(gbSourceAliasFailed);
+
+  gbDemandAliasFailed = try {
+    aliasUnion = SKStore.DirName::create("/df_gb_alias_u2/");
+    _ = DemandReconcileBuilder(
+      Array[demandA.dirName],
+      source,
+      aliasUnion,
+      aliasUnion,
+    ).reconcile(ctx);
+    false
+  } catch {
+  | _ -> true
+  };
+  T.expectTrue(gbDemandAliasFailed)
+}
+
+module end;
