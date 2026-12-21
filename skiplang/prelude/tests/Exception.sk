@@ -150,6 +150,38 @@ fun testCRuntimeErrorReadableMessages(): void {
   T.expectTrue(unknown.contains("999"));
 }
 
+@test
+fun testExceptionStateReadsAreNotCseMerged(): void {
+  clearExn();
+  first = RuntimeError("first");
+  second = RuntimeError("second");
+  try {
+    saveExn(first);
+    firstRead = getExn();
+    saveExn(second);
+    secondRead = getExn();
+    T.expectEq(firstRead.getMessage(), "first");
+    T.expectEq(secondRead.getMessage(), "second");
+
+    outerMessage = try {
+      throw RuntimeError("outer")
+    } catch {
+    | outer ->
+      innerMessage = try {
+        throw RuntimeError("inner")
+      } catch {
+      | inner -> inner.getMessage()
+      };
+      T.expectEq(innerMessage, "inner");
+      T.expectEq(getExn().getMessage(), "outer");
+      outer.getMessage()
+    };
+    T.expectEq(outerMessage, "outer")
+  } finally {
+    clearExn()
+  }
+}
+
 @no_inline
 private fun throwInsideRegion(tag: Int): Int {
   // Allocate padding inside the region so evacuation/copy relocates the
