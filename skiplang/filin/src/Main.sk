@@ -830,7 +830,6 @@ private fun removeDbFiles(dbPath: String): void {
 }
 
 // POSIX/BSD `flock(fd, op)` (`LOCK_EX = 2`, `LOCK_NB = 4` on both Linux & macOS).
-@allow_tracked_call
 @cpp_extern("flock")
 @no_alloc
 private untracked native fun cFlock(fd: Int32, op: Int32): Int32;
@@ -841,7 +840,7 @@ private untracked native fun cFlock(fd: Int32, op: Int32): Int32;
 // or crash (eliminating concurrent output/cache corruption under contention).
 @debug
 @no_inline
-private fun acquireDbLock(lockPath: String): ?Int {
+private untracked fun acquireDbLock(lockPath: String): ?Int {
   flags = Posix.open_flags(0, 1, 0, 0, 1, 0);
   fd = Posix.open(lockPath, flags, 0o600);
   if (fd < 0) return None();
@@ -864,7 +863,7 @@ private fun canUsePersistentDbForOutPath(outPath: String): Bool {
 // Run a cached child process under a blocking kernel `flock` on
 // `<dbPath>.filin.lock` with schema version checks and automatic recovery on
 // corrupted `--data` files.
-private fun runWithPersistentDb(
+private untracked fun runWithPersistentDb(
   selfBin: String,
   dbPath: String,
   rawArgs: Array<String>,
@@ -2524,7 +2523,7 @@ private fun resolveExternalLinkSpecInner(
   }
 }
 
-fun main(): void {
+untracked fun main(): void {
   // Touch stamp immediately when spawned by `runWithPersistentDb` so the parent
   // can distinguish a corrupted-DB runtime abort from a normal linker error.
   Environ.varOpt("FILIN_OK_STAMP").each(stamp -> {

@@ -1258,4 +1258,32 @@ fun testIcfFlagValidationAndSafeMode(): void {
   T.expectEq(statusKind(machoIcfSpec.status), "fallback")
 }
 
+@test
+untracked fun testRawFsyncAndFtruncateBoundaries(): void {
+  tmpDir = `/tmp/filin-raw-fd-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  path = `${tmpDir}/data.bin`;
+  try {
+    Filin.writeFileBytes(
+      path,
+      Array[UInt8::truncate(1), UInt8::truncate(2), UInt8::truncate(3)],
+    );
+
+    file = IO.File::open(path, IO.OpenOptions{write => true});
+    try {
+      T.expectEq(0, Filin.rawFsync(file.fileno));
+      T.expectEq(0, Filin.rawFtruncate(file.fileno, 2));
+    } finally {
+      file.close()
+    };
+
+    T.expectEq(
+      Array[UInt8::truncate(1), UInt8::truncate(2)],
+      Filin.readFileBytes(path),
+    );
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
+}
+
 module end;
