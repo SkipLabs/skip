@@ -158,14 +158,12 @@ untracked fun stat(path: String): ?FileStat {
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
-@allow_tracked_call
 untracked fun lstat(path: String): ?FileStat {
   result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
   rc = fillLstatEx(result, path);
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
-@allow_tracked_call
 untracked fun fstat(fd: Int): ?FileStat {
   result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
   rc = fillFstatEx(result, fd);
@@ -260,7 +258,6 @@ untracked fun removeDir(path: String): Result<void, IO.Error> {
   Posix.rmdir(path)
 }
 
-@allow_tracked_call
 untracked fun removeDirAll(path: String): Result<void, IO.Error> {
   // Trim trailing slashes (preserving "/") before lstat so a symlink to a
   // directory passed as "link/" is unlinked rather than dereferenced.
@@ -339,7 +336,6 @@ untracked fun tryWriteTextFile(
   }
 }
 
-@allow_tracked_call
 untracked fun tryAppendTextFile(
   path: String,
   contents: String,

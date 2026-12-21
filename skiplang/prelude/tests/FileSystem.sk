@@ -10,7 +10,7 @@ module alias T = SKTest;
 module FileSystemTest;
 
 @test
-fun testMkdirRenameAndRemove(): void {
+untracked fun testMkdirRenameAndRemove(): void {
   root = FileSystem.mkdtemp("sk-fs-test-").fromSuccess();
   T.expectTrue(FileSystem.isDirectory(root));
 
@@ -96,7 +96,7 @@ untracked fun testStrftimeUtc(): void {
 }
 
 @test
-fun testFileSystemEdgeCases(): void {
+untracked fun testFileSystemEdgeCases(): void {
   // mkdirAll("") must fail with ENOENT rather than silently succeeding.
   T.expectTrue(FileSystem.mkdirAll("").isFailure());
 
