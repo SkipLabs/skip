@@ -1319,7 +1319,20 @@ private fun ensureLinkGraph(
               );
               writer.set(
                 SKStore.SID("config"),
-                baseCfg with {inputOrder => order},
+                baseCfg with {
+                  inputOrder => order,
+                  slotSlack => if (!baseCfg.pie && !baseCfg.shared) {
+                    0
+                  } else {
+                    baseCfg.slotSlack
+                  },
+                  objSlack => if (!baseCfg.pie && !baseCfg.shared) {
+                    0
+                  } else {
+                    baseCfg.objSlack
+                  },
+                  useSlotAlloc => !baseCfg.pie && !baseCfg.shared,
+                },
               )
             }
           })
@@ -1387,7 +1400,14 @@ private fun ensureLinkGraph(
               );
               writer.set(
                 SKStore.SID("config"),
-                baseCfg with {inputOrder => order},
+                baseCfg with {
+                  inputOrder => order,
+                  slotSlack => if (plan.effectiveConfig.optLevel > 0) {
+                    0
+                  } else {
+                    baseCfg.slotSlack
+                  },
+                },
               )
             }
           })

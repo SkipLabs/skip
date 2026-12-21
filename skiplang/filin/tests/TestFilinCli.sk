@@ -104,7 +104,7 @@ fun testCliFallbackDetectionAndArgStripping(): void {
   T.expectTrue(Filin.checkFallbackFlag(Array["-bundle", "a.o"]).isSome());
   T.expectTrue(Filin.checkFallbackFlag(Array["-r", "a.o"]).isSome());
   T.expectTrue(Filin.checkFallbackFlag(Array["-flto", "a.o"]).isSome());
-  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=all", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=all", "a.o"]).isNone());
   T.expectTrue(
     Filin.checkFallbackFlag(Array["--version-script=foo.map", "a.o"]).isSome(),
   );
@@ -1198,6 +1198,64 @@ fun testElfSymbolVersioningSharedCondvar(): void {
   } finally {
     _ = runCmd(Array["rm", "-rf", tmpDir])
   }
+}
+
+@test
+fun testIcfFlagValidationAndSafeMode(): void {
+  // `--icf=safe` is handled natively by filin without fallback.
+  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=safe"]).isNone());
+  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=all"]).isNone());
+  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=none"]).isNone());
+
+  statusKind = (st: Filin.FilinGraphStatus) ->
+    st match {
+    | Filin.FilinGraphOk() -> "ok"
+    | Filin.FilinGraphIdle() -> "idle"
+    | Filin.FilinGraphFallback _ -> "fallback"
+    | Filin.FilinGraphFailed _ -> "failed"
+    };
+  allSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["--icf=all", "-o", "/tmp/out_icf", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusKind(allSpec.status), "ok");
+  T.expectTrue(allSpec.elfConfig.fromSome().icfAll);
+  T.expectFalse(allSpec.elfConfig.fromSome().icfSafe);
+
+  noneSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["--icf=none", "-o", "/tmp/out_icf", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusKind(noneSpec.status), "ok");
+  T.expectFalse(noneSpec.elfConfig.fromSome().icfAll);
+  T.expectFalse(noneSpec.elfConfig.fromSome().icfSafe);
+
+  safeSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["--icf=safe", "-o", "/tmp/out_icf", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusKind(safeSpec.status), "ok");
+  T.expectTrue(safeSpec.elfConfig.fromSome().icfAll);
+  T.expectTrue(safeSpec.elfConfig.fromSome().icfSafe);
+
+  badSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["--icf=al", "-o", "/tmp/out_icf", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusKind(badSpec.status), "failed");
+
+  // Mach-O does not implement ICF yet: `--icf=all` / `--icf=safe` must delegate
+  // instead of silently becoming no-ops.
+  machoIcfSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatMachO(),
+    Array["--icf=safe", "-o", "/tmp/out_macho_icf", "__OBJS__"],
+    "__OBJS__",
+  );
+  T.expectEq(statusKind(machoIcfSpec.status), "fallback")
 }
 
 module end;

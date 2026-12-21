@@ -2852,7 +2852,7 @@ fun reactiveInlineCallerGrowthCapTest(): void {
 
 fun reactiveLinkShardingAndSoloPromotionTest(): void {
   // Pure helper invariants: compile-worker parsing, tiers, root grouping,
-  // solo promotion, DWARF source path.
+  // semantic class co-location, solo promotion, DWARF source path.
   T.expectEq(ReactiveLink.parseCompileWorkers(None()), 8);
   T.expectEq(ReactiveLink.parseCompileWorkers(Some("")), 8);
   T.expectEq(ReactiveLink.parseCompileWorkers(Some("abc")), 8);
@@ -2863,9 +2863,38 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
   T.expectEq(ReactiveLink.parseCompileWorkers(Some("128")), 64);
 
   T.expectEq(ReactiveLink.chooseShardCount(500000), 1);
-  T.expectEq(ReactiveLink.chooseShardCount(2500000), 4);
-  T.expectEq(ReactiveLink.chooseShardCount(9000000), 8);
-  T.expectEq(ReactiveLink.chooseShardCount(25000000), 16);
+  T.expectEq(ReactiveLink.chooseShardCount(2000000), 4);
+  T.expectEq(ReactiveLink.chooseShardCount(8000000), 8);
+  T.expectEq(ReactiveLink.chooseShardCount(20000000), 16);
+
+  T.expectEq(
+    ReactiveLink.semanticShardKey("sk.ElfLinker::flushToFile"),
+    "sk.ElfLinker",
+  );
+  T.expectEq(
+    ReactiveLink.semanticShardKey("sk.Array<Int>::map"),
+    "sk.Array<Int>",
+  );
+  T.expectEq(
+    ReactiveLink.semanticShardKey("sk.IR::ClosureInfo::dump"),
+    "sk.IR::ClosureInfo",
+  );
+  T.expectEq(ReactiveLink.semanticShardKey("sk.Mod.freeFn"), "sk.Mod.freeFn");
+  // Methods of the same class co-locate onto the same shard.
+  T.expectEq(
+    ReactiveLink.assignFunctionUnit(
+      "src/Big.sk",
+      "sk.ElfLinker::linkToFile",
+      8,
+      false,
+    ),
+    ReactiveLink.assignFunctionUnit(
+      "src/Big.sk",
+      "sk.ElfLinker::flushToFile",
+      8,
+      false,
+    ),
+  );
 
   T.expectEq(
     ReactiveLink.rootDeclName("sk.Mod_run::Closure13::call"),
@@ -3009,21 +3038,21 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
       ),
     ),
   );
-  // Single solo function >= 500 KB.
+  // Single solo function >= 500 KB (`kSoloUnitThresholdBytes`).
   initFns.push(
     (
       makeInstKey("heavy_fn"),
       ReactiveText.ChunkFile(
-        makeFnChunk("sk.heavy_fn", "src/Large.sk", 520000, "v1"),
+        makeFnChunk("sk.heavy_fn", "src/Large.sk", 550000, "v1"),
       ),
     ),
   );
-  // Combined solo promotion: root (300 KB) + nested closure (250 KB) = 550 KB >= 500 KB!
+  // Combined solo promotion: root (280 KB) + nested closure (250 KB) = 530 KB >= 500 KB!
   initFns.push(
     (
       makeInstKey("combo_fn"),
       ReactiveText.ChunkFile(
-        makeFnChunk("sk.combo_fn", "src/Large.sk", 300000, "v1"),
+        makeFnChunk("sk.combo_fn", "src/Large.sk", 280000, "v1"),
       ),
     ),
   );
@@ -3037,6 +3066,23 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
           250000,
           "v1",
         ),
+      ),
+    ),
+  );
+  // Two methods of the same class must co-locate in the same shard unit.
+  initFns.push(
+    (
+      makeInstKey("widget_render"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.Widget::render", "src/Large.sk", 10000, "v1"),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("widget_layout"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.Widget::layout", "src/Large.sk", 10000, "v1"),
       ),
     ),
   );
@@ -3066,6 +3112,7 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
   );
   T.expectNe(fn0Shard, crossShard);
 
+  // `src/Large.sk` non-solo IR: 12 * 180 KB = 2.16 MB (in 2 MB..8 MB -> K=4 shards).
   // `sk.fn_0` calls non-root `crossSym` across shards (tests `keptClosure` + `declare hidden`).
   initFns.push(
     (
@@ -3074,7 +3121,7 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
         makeFnChunkEx(
           "sk.fn_0",
           "src/Large.sk",
-          110000,
+          180000,
           "v1",
           true,
           Array[crossSym],
@@ -3099,13 +3146,13 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
       ),
     ),
   );
-  for (i in Range(1, 20)) {
+  for (i in Range(1, 12)) {
     nm = `fn_${i}`;
     initFns.push(
       (
         makeInstKey(nm),
         ReactiveText.ChunkFile(
-          makeFnChunk(`sk.${nm}`, "src/Large.sk", 110000, "v1"),
+          makeFnChunk(`sk.${nm}`, "src/Large.sk", 180000, "v1"),
         ),
       ),
     )
@@ -3198,6 +3245,17 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
   );
   T.expectTrue(shardUnits.size() >= 2 && shardUnits.size() <= 4);
 
+  // Same-class methods co-locate in the same emitted shard unit.
+  widgetShard = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.Widget::render",
+    4,
+    false,
+  );
+  widgetText = linkOut.texts.get(ctx, SKStore.SID(widgetShard)).text;
+  T.expectTrue(widgetText.contains("@\"sk.Widget::render\""));
+  T.expectTrue(widgetText.contains("@\"sk.Widget::layout\""));
+
   // Cross-shard call: `fn0Shard` declares `crossSym`, and `crossShard` defines it!
   fn0Text = linkOut.texts.get(ctx, SKStore.SID(fn0Shard)).text;
   T.expectTrue(fn0Text.contains("@\"sk.fn_0\""));
@@ -3206,7 +3264,7 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
   crossText = linkOut.texts.get(ctx, SKStore.SID(crossShard)).text;
   T.expectTrue(crossText.contains(`define hidden void @"${crossSym}"()`));
 
-  // Size-changing edit ONLY on `fn_0` (+15 KB, still inside the same 2..8 MB tier):
+  // Size-changing edit ONLY on `fn_0` (+15 KB, still inside the same 2 MB..8 MB tier):
   // ONLY `fn0Shard` may be dirtied in `linkOut.texts` (ZERO domino on other
   // shards, solo units, or other files).
   tEdit = ctx.getTick();
@@ -3218,7 +3276,7 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
         makeFnChunkEx(
           "sk.fn_0",
           "src/Large.sk",
-          125000,
+          195000,
           "v2",
           true,
           Array[crossSym],
@@ -3242,7 +3300,7 @@ fun reactiveLinkShardingAndSoloPromotionTest(): void {
     makeInstKey("small_fn"),
     Array[
       ReactiveText.ChunkFile(
-        makeFnChunk("sk.small_fn", "src/Small.sk", 520000, "v2"),
+        makeFnChunk("sk.small_fn", "src/Small.sk", 550000, "v2"),
       ),
     ],
   );
