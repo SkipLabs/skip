@@ -973,7 +973,7 @@ private class CgPersistSrcStage(
 }
 
 @test
-fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
+untracked fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
   prefix = "test_cg_persist:";
   inDir = SKStore.DirName::create("/cgp/in/");
   feedDir = SKStore.DirName::create("/cgp/feed/");
@@ -1112,7 +1112,7 @@ fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
 }
 
 @test
-fun testContextGraphSystemContextPartialPreservationAndRemoveStage(): void {
+untracked fun testContextGraphSystemContextPartialPreservationAndRemoveStage(): void {
   prefix = "test_cg_sys_partial:";
   inDir = SKStore.DirName::create("/cgsp/in/");
   feedDir = SKStore.DirName::create("/cgsp/feed/");
@@ -1516,7 +1516,7 @@ fun testContextGraphPersistentSessionIdentityAndMonotonicLineage(): void {
 }
 
 @test
-fun testContextGraphCloneInputWriterReopenAndRemoveReadd(): void {
+untracked fun testContextGraphCloneInputWriterReopenAndRemoveReadd(): void {
   prefix = "cg_test_clone_reopen/";
   srcIn = SKStore.DirName::create("/cr/src/in/");
   srcOut = SKStore.DirName::create("/cr/src/out/");
@@ -1760,7 +1760,7 @@ fun testContextGraphRunsTxContextOnCommitCallbacks(): void {
 }
 
 @test
-fun testContextGraphPersistsUnchangedStateAfterDepReordering(): void {
+untracked fun testContextGraphPersistsUnchangedStateAfterDepReordering(): void {
   prefix = `cg_reord_${Time.time_ns()}/`;
   logPath = `/tmp/skstore_cg_reord_${Time.time_ns()}.log`;
   if (FileSystem.exists(logPath)) {
@@ -5126,7 +5126,7 @@ fun testOverlayContextAdvanceBaseReseedsOnStatefulOnUpdateDir(): void {
 }
 
 @test
-fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
+untracked fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})
   };
@@ -5136,7 +5136,7 @@ fun testContextGraphClosePreservesMonotonicSeqAndSessionReconcile(): void {
   inHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, inDir);
   outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
 
-  cleanup = () -> {
+  cleanup = untracked () -> {
     SKStore.removeNamedContext(prefix + "A");
     SKStore.removeSystemContext(prefix)
   };
