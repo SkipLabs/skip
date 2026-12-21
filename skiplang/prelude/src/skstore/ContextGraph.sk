@@ -1357,7 +1357,10 @@ mutable class ContextGraph private {
     slotPrefix: String = kDefaultContextGraphSlotPrefix,
   }: mutable this {
     if (durability.isPersistent()) {
-      Store::ensurePersistentHeap(durability);
+      // TODO(#242): ContextGraph::create becomes untracked in the SKStore B2 migration.
+      _ = Unsafe.unsafe_untracked_call(untracked () ->
+        Store::ensurePersistentHeap(durability)
+      );
       _ = gContextEnsureInit(Context::create{}, sync)
     };
     mutable static{

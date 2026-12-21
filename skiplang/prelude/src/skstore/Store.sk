@@ -745,7 +745,6 @@ mutable class Store<Handles: frozen> private {
   private mutable closed: Bool = false,
   private mutable inLocalTx: Bool = false,
 } {
-  @allow_tracked_call
   static untracked fun ensurePersistentHeap(durability: Durability): void {
     durability match {
     | Persistent(path, createOpt, capacityOpt) ->
@@ -829,7 +828,10 @@ mutable class Store<Handles: frozen> private {
       }
     };
 
-    static::ensurePersistentHeap(durability);
+    // TODO(#242): Store::open becomes untracked in the SKStore B2 migration.
+    _ = Unsafe.unsafe_untracked_call(untracked () ->
+      static::ensurePersistentHeap(durability)
+    );
 
     named match {
     | Some(slotName) ->
