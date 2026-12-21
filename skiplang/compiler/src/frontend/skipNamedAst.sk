@@ -198,6 +198,10 @@ base class Callable_def{
   yields: ?FileRange,
   // Errors for locals generated during naming aren't raised until after typing
   localsErrors: List<SkipError.Trace>,
+  // True if this callable's signature or body references `this` type anywhere.
+  // Set during naming by snapshotting ClassAcc.seen_this_type around each
+  // method_def call. Used for per-method copydown omission decisions.
+  uses_this_type: Bool = false,
 }
 
 class Method_def{
