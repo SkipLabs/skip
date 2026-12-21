@@ -259,7 +259,6 @@ fun parseKeyBytes(bytes: readonly Bytes): Key {
   }
 }
 
-@allow_tracked_call
 private untracked fun checkPendingSignals{
   minCols: Int,
   minRows: Int,
@@ -296,7 +295,7 @@ mutable class InputReader(
     }
   }
 
-  private mutable fun readMore(timeoutMs: Int): Int {
+  private untracked mutable fun readMore(timeoutMs: Int): Int {
     pollfds = Array::mcreateFromItems(
       Array[Posix.Pollfd::create(this.stdinFd)],
     );
@@ -313,7 +312,6 @@ mutable class InputReader(
     n
   }
 
-  @allow_tracked_call
   untracked mutable fun pollEvent(
     timeoutMs: Int,
   ){
@@ -411,7 +409,6 @@ mutable class InputReader(
 // interrupt signal. Returns TimeoutEvent() when the deadline expires.
 // For persistent buffering of rapid key bursts across calls, prefer
 // `screen.pollEvent(...)` or `InputReader`.
-@allow_tracked_call
 untracked fun pollEvent(
   timeoutMs: Int,
 ){
