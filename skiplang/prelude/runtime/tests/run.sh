@@ -475,6 +475,32 @@ run_wasm_sret_check() {
   done
 }
 
+# Pin the GC slow-path `noinline` invariant required for cross-language LTO
+# (skip#102, native plan item 3; attributes introduced by PR #2182): the
+# major/minor collector entry points, the allocation slow paths, and the
+# write-barrier slow path must stay `__attribute__((noinline))` in gc_heap.c.
+# Pre-LTO (`opt -O3` over libskip_runtime64.bc) and `inline-runtime-bc`
+# available_externally inlining must never fold a GC safepoint slow path into
+# a hot Skip caller, which would invalidate the caller's GC stack map.
+run_gc_slowpath_noinline_check() {
+  local gc_heap="$runtime_test_sources/../gc_heap.c"
+  local fn ctx
+  for fn in \
+    SKIP_gc_collect \
+    SKIP_gc_collect_minor \
+    SKIP_gc_alloc_scan_slow \
+    SKIP_gc_alloc_noscan_slow \
+    SKIP_gc_write_barrier_slow; do
+    # Each slow path has exactly one column-0 definition line in gc_heap.c;
+    # the attribute must sit on that line or on the line directly above it.
+    ctx=$(grep -B1 -E "^[A-Za-z_].*${fn}[[:space:]]*\\(" "$gc_heap" || true)
+    if ! grep -qF '__attribute__((noinline))' <<< "$ctx"; then
+      echo "error: ${fn} definition in gc_heap.c is missing or lost its __attribute__((noinline)) (GC safepoint invariant, skip#102)" >&2
+      exit 1
+    fi
+  done
+}
+
 # --- Darwin-specific checks ---
 
 run_macos_persistent_heap() {
@@ -934,6 +960,7 @@ add_task "obstack_trace_hooks_native (-O0)" run_obstack_trace_hooks_native -O0
 add_task "obstack_trace_hooks_native (-O2)" run_obstack_trace_hooks_native -O2
 add_task "gc_inline_alloc_header" run_gc_inline_alloc_header
 add_task "gc_edge_cases_native" run_gc_edge_cases_native
+add_task "gc_slowpath_noinline_check" run_gc_slowpath_noinline_check
 add_task "to_float_raw_native" run_to_float_raw_native
 add_task "hash (-O0)" run_hash_native -O0
 add_task "hash (-O2)" run_hash_native -O2
