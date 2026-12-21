@@ -1,0 +1,46 @@
+module alias T = SKTest;
+
+module PkgConfigTests;
+
+@test
+fun test_library_parse_flags_defines_and_paths(): void {
+  lib = PkgConfig.Library::parse(
+    "-I/usr/include/foo -DFOO=1 -DBAR -L/usr/lib/foo -lfoo -lm /usr/lib/extra.a",
+    " 1.2.3\n",
+  );
+  T.expectEq(lib.version, "1.2.3");
+  T.expectEq(lib.include_paths, Array["/usr/include/foo"]);
+  T.expectEq(lib.link_paths, Array["/usr/lib/foo"]);
+  T.expectEq(lib.libs, Array["foo", "m"]);
+  T.expectEq(lib.link_files, Array["/usr/lib/extra.a"]);
+  T.expectEq(lib.defines["FOO"], Some("1"));
+  T.expectEq(lib.defines["BAR"], None())
+}
+
+@test
+fun test_library_parse_escaped_spaces(): void {
+  lib = PkgConfig.Library::parse("-I/opt/my\\ dir/include -lbar", "2.0.0\n");
+  T.expectEq(lib.include_paths, Array["/opt/my dir/include"]);
+  T.expectEq(lib.libs, Array["bar"])
+}
+
+@test
+fun test_config_builder_and_missing_package(): void {
+  cfg = PkgConfig.Config()
+    .statik(true)
+    .atleast_version("1.0")
+    .atmost_version("9.9")
+    .skargo_metadata(false);
+  missing = "nonexistent-sktest-pkg-xyz-99999";
+  cfg.probe(missing) match {
+  | Failure(PkgConfig.ErrorProbeFailure(name, _, _)) ->
+    T.expectEq(name, missing)
+  | Failure(PkgConfig.ErrorCommand(cmd)) ->
+    T.fail(
+      `pkg-config failed to execute (${cmd}) instead of reporting missing package`,
+    )
+  | Success(_) -> T.fail("expected probe failure for missing package")
+  }
+}
+
+module end;
