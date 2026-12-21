@@ -2174,6 +2174,93 @@ private fun wasmExportArgsTest(): void {
   T.expectFalse(runtimeOnly.contains("-export=SKIP_tracked_call"));
 }
 
+private fun wasmCommonLinkArgsTest(): void {
+  // Pins the shared wasm link flags used by BOTH the classic wasm-ld path
+  // (ReactiveLink.link) and the reactive filin args (buildWasmFilinArgs):
+  // every pre-existing flag must be preserved, and `--stack-first` must place
+  // the shadow stack at the start of linear memory so a stack overflow traps
+  // instead of growing down into the data segment (issue #90 §6).
+  args = ReactiveLink.wasmCommonLinkArgs("out.wasm", false);
+  argSet = SortedSet::createFromItems(args);
+  T.expectTrue(argSet.contains("--stack-first"));
+  T.expectTrue(argSet.contains("--initial-memory=1073741824"));
+  T.expectTrue(argSet.contains("-o"));
+  T.expectTrue(argSet.contains("out.wasm"));
+  T.expectTrue(argSet.contains("--no-entry"));
+  T.expectTrue(argSet.contains("-allow-undefined"));
+  T.expectTrue(argSet.contains("--export-if-defined=SKIP_gc_get_frame"));
+  T.expectTrue(argSet.contains("--export-if-defined=SKIP_gc_restore_frame"));
+  T.expectTrue(argSet.contains("--export-if-defined=SKIP_gc_pin"));
+  T.expectTrue(argSet.contains("--export-if-defined=SKIP_gc_clear_pins"));
+  T.expectTrue(argSet.contains("--export-if-defined=__cpp_exception"));
+  T.expectTrue(argSet.contains("--export-if-defined=SKIP_clearExn"));
+  T.expectTrue(argSet.contains("-wasm-enable-eh"));
+  T.expectTrue(argSet.contains("-wasm-use-legacy-eh=false"));
+  T.expectTrue(argSet.contains("-exception-model=wasm"));
+  T.expectTrue(argSet.contains("-mattr=+exception-handling"));
+  // Debug stripping keeps the name section (`-S`, never `-s`) unless debug
+  // info was explicitly requested.
+  T.expectTrue(argSet.contains("-S"));
+  T.expectFalse(argSet.contains("-s"));
+  T.expectFalse(argSet.contains("--strip-all"));
+
+  debugArgs = ReactiveLink.wasmCommonLinkArgs("out.wasm", true);
+  debugSet = SortedSet::createFromItems(debugArgs);
+  T.expectTrue(debugSet.contains("--stack-first"));
+  T.expectFalse(debugSet.contains("-S"));
+}
+
+private fun nativeLinkExcludesWasmStackFirstTest(): void {
+  // End-to-end pin that the wasm-only `--stack-first` link flag never leaks
+  // into native links: force the classic linker path (SKC_LINKER=lld) with
+  // verbose output and inspect the clang++ link command line.
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/hello.sk";
+  output = dir + "/hello.bin";
+  FileSystem.writeTextFile(
+    source,
+    "fun main(): void {\n  print_raw(\"hello\")\n}\n",
+  );
+  try {
+    compiled = System.subprocess(
+      kSkcDispatch
+        .concat(Array["SKC_LINKER=lld"])
+        .concat(
+          Array[
+            "skc",
+            "-O0",
+            "--no-inline",
+            "--verbose",
+            "--export-function-as",
+            "main=skip_main",
+            "-o",
+            output,
+            source,
+          ],
+        ),
+    ).fromSuccess();
+    T.expectTrue(
+      compiled.success(),
+      "native compile failed: " + compiled.stderr,
+    );
+    linkLines = compiled.stderr.split("\n").filter(line ->
+      line.startsWith(">> clang++") && line.contains("-fuse-ld=lld")
+    );
+    T.expectTrue(
+      linkLines.size() > 0,
+      "no verbose clang++ link line in: " + compiled.stderr,
+    );
+    T.expectFalse(
+      compiled.stderr.contains("--stack-first"),
+      "native link must not pass --stack-first: " + compiled.stderr,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+  }
+}
+
 fun formatYieldStarTest(): void {
   fmt = (src: String) ~> {
     (parsed, _) = SkipParser.parseSource(src, false);
@@ -3797,6 +3884,14 @@ untracked fun main(): void {
       },
       T.Test{name => "log_macro_metadata", func => () ~> logMacroMetadata()},
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
+      T.Test{
+        name => "wasm_common_link_args",
+        func => () ~> wasmCommonLinkArgsTest(),
+      },
+      T.Test{
+        name => "native_link_excludes_wasm_stack_first",
+        func => () ~> nativeLinkExcludesWasmStackFirstTest(),
+      },
       T.Test{
         name => "rewrite_preamble_target",
         func => () ~> rewritePreambleTargetTest(),

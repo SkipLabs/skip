@@ -2667,6 +2667,37 @@ fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
   )
 }
 
+// Common wasm link flags shared by the classic `wasm-ld` path (`link`) and
+// the reactive filin args (`buildWasmFilinArgs`), so both linkers always see
+// the same memory-layout, runtime-export, EH, and debug-strip flags. Unless
+// debug info was explicitly requested (`-g`), the flags strip DWARF while
+// keeping the `name` section (`-S`, not `-s`) for JS stack traces.
+//
+// `--stack-first` (wasm-ld, LLVM 19+; the default since LLVM 22) places the
+// shadow stack at the start of linear memory, so a stack overflow traps on
+// the out-of-bounds access below address 0 instead of growing down into the
+// data segment and silently corrupting it (issue #90 §6). Filin's in-memory
+// linker already uses this layout natively.
+fun wasmCommonLinkArgs(output: String, debugInfo: Bool): Array<String> {
+  stripArgs = if (debugInfo) {
+    Array<String>[]
+  } else {
+    Array["-S"]
+  };
+  Array[
+    "--initial-memory=1073741824",
+    "-o",
+    output,
+    "--no-entry",
+    "-allow-undefined",
+    "--stack-first",
+    "--export-if-defined=SKIP_gc_get_frame",
+    "--export-if-defined=SKIP_gc_restore_frame",
+    "--export-if-defined=SKIP_gc_pin",
+    "--export-if-defined=SKIP_gc_clear_pins",
+  ].concat(kWasmLinkEHArgs).concat(stripArgs)
+}
+
 // Links the objects of the units into the executable (or wasm module).
 fun link(
   config: Config.Config,
@@ -2701,13 +2732,6 @@ fun link(
   workers = compileWorkers();
   args = if (config.isWasm()) {
     exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
-    // Strip DWARF unless debug info was explicitly requested (`-g`), while
-    // keeping the `name` section (`-S`, not `-s`) for JS stack traces.
-    stripArgs = if (ReactiveEmit.emitDebugInfo(config)) {
-      Array<String>[]
-    } else {
-      Array["-S"]
-    };
     ltoArgs = if (useThinLTO(config)) {
       Array[
         `--lto-O${linkOptLevel(config)}`,
@@ -2722,20 +2746,9 @@ fun link(
     } else {
       Array<String>[]
     };
-    Array[
-      "wasm-ld",
-      `--threads=${workers}`,
-      "--initial-memory=1073741824",
-      "-o",
-      config.output,
-      "--no-entry",
-      "-allow-undefined",
-      "--export-if-defined=SKIP_gc_get_frame",
-      "--export-if-defined=SKIP_gc_restore_frame",
-      "--export-if-defined=SKIP_gc_pin",
-      "--export-if-defined=SKIP_gc_clear_pins",
-    ].concat(kWasmLinkEHArgs)
-      .concat(stripArgs)
+    Array["wasm-ld", `--threads=${workers}`].concat(
+      wasmCommonLinkArgs(config.output, ReactiveEmit.emitDebugInfo(config)),
+    )
       .concat(ltoArgs)
       .concat(exportArgs)
       .concat(allObjects)
@@ -2948,23 +2961,7 @@ fun buildWasmFilinArgs(
   linkArgs: Array<String>,
 ): Array<String> {
   exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
-  stripArgs = if (ReactiveEmit.emitDebugInfo(config)) {
-    Array<String>[]
-  } else {
-    Array["-S"]
-  };
-  Array[
-    "--initial-memory=1073741824",
-    "-o",
-    config.output,
-    "--no-entry",
-    "-allow-undefined",
-    "--export-if-defined=SKIP_gc_get_frame",
-    "--export-if-defined=SKIP_gc_restore_frame",
-    "--export-if-defined=SKIP_gc_pin",
-    "--export-if-defined=SKIP_gc_clear_pins",
-  ].concat(kWasmLinkEHArgs)
-    .concat(stripArgs)
+  wasmCommonLinkArgs(config.output, ReactiveEmit.emitDebugInfo(config))
     .concat(exportArgs)
     .concat(objects)
     .concat(staticLibs)
