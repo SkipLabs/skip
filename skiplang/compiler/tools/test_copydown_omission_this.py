@@ -186,6 +186,97 @@ untracked fun main(): void {
                 f"Unexpected vtable slot for {sym}",
             )
 
+    def _count_definitions(self, ll_text, symbol_prefix):
+        """Count `define` lines matching a symbol prefix in LLVM IR."""
+        return len(
+            re.findall(
+                rf'^define\b[^\n]*@"sk\.{re.escape(symbol_prefix)}',
+                ll_text,
+                re.MULTILINE,
+            )
+        )
+
+    def _ir_metrics(self, ll_text):
+        """Collect quantitative IR size metrics for reporting."""
+        total_defines = len(re.findall(r"^define\b", ll_text, re.MULTILINE))
+        total_lines = len(ll_text.splitlines())
+        vtable_entries = len(
+            re.findall(r'^@"?sk\.vtable\.', ll_text, re.MULTILINE)
+        )
+        # Per-method definition counts for copydown-relevant methods.
+        # Without the fix, these would be copied into each generic subclass
+        # specialization (3+ definitions each). With the fix, they stay on
+        # the non-generic CopyBase (1 definition each).
+        method_counts = {}
+        for sym in (
+            "CopyBase::describe",
+            "CopyBase::describeTwice",
+            "CopyBase::soundTag",
+            "CopyBase::selfCopy",
+        ):
+            method_counts[sym] = self._count_definitions(ll_text, sym + '"')
+        return {
+            "total_defines": total_defines,
+            "total_lines": total_lines,
+            "vtable_entries": vtable_entries,
+            "method_counts": method_counts,
+        }
+
+    def test_ir_size_metrics(self):
+        """Report quantitative IR metrics demonstrating duplication reduction.
+
+        Without the fix (class-level is_self_parameterized gate), methods
+        without type-level `this` are copied into every generic subclass
+        specialization. With the fix (per-method uses_this_type check),
+        they stay on the non-generic base class — exactly 1 definition each.
+
+        Expected method definition counts (after fix):
+        - CopyBase::describe:    1 (was 3+ without fix — one per subclass)
+        - CopyBase::describeTwice: 1 (was 3+ without fix)
+        - CopyBase::soundTag:    1 (was 3+ without fix)
+        - CopyBase::selfCopy:    1+ (has type-level `this`, still copied
+                                 down conservatively — may be >1)
+        """
+        for name, extra in (
+            ("oneshot", ["--release", "--one-shot", "--no-inline"]),
+            ("reactive", ["--release", "--no-inline"]),
+        ):
+            with self.subTest(backend=name):
+                ll_path = self.root / f"metrics-{name}.ll"
+                self.run_skc(
+                    *extra,
+                    "--emit",
+                    "llvm-ir",
+                    "--export-function-as",
+                    "main=skip_main",
+                    str(self.source),
+                    "-o",
+                    str(ll_path),
+                )
+                metrics = self._ir_metrics(ll_path.read_text())
+                print(
+                    f"\n=== IR Metrics ({name}) ===\n"
+                    f"  total define lines: {metrics['total_defines']}\n"
+                    f"  total IR lines:     {metrics['total_lines']}\n"
+                    f"  vtable entries:     {metrics['vtable_entries']}\n"
+                    f"  method definitions:"
+                )
+                for sym, count in metrics["method_counts"].items():
+                    print(f"    {sym}: {count}")
+                # Non-this methods must be defined exactly once.
+                for sym in (
+                    "CopyBase::describe",
+                    "CopyBase::describeTwice",
+                    "CopyBase::soundTag",
+                ):
+                    self.assertEqual(
+                        metrics["method_counts"][sym],
+                        1,
+                        f"{sym} should have exactly 1 definition "
+                        f"(shared via methodSources), got "
+                        f"{metrics['method_counts'][sym]}",
+                    )
+
     def test_oneshot_shared_methods(self):
         ll_path = self.root / "oneshot.ll"
         self.run_skc(
