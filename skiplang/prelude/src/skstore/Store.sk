@@ -706,15 +706,15 @@ private fun storePersistentStep<Handles: frozen>(
 ): (TxOp, Profile, Array<() ~> void>) {
   named match {
   | Some(slotName) ->
-    runNamedContext(
-      slotName,
-      ctx -> {
-        tx = TxContext::create(ctx);
-        r = f(tx, handles);
-        ctx.update();
-        (r, ctx.getProfile(), tx.drainOnCommit())
-      },
-      sync,
+    runStep = (ctx: mutable Context) -> {
+      tx = TxContext::create(ctx);
+      r = f(tx, handles);
+      ctx.update();
+      (r, ctx.getProfile(), tx.drainOnCommit())
+    };
+    // TODO(#242): drop this crossing when the persistent step becomes untracked.
+    Unsafe.unsafe_untracked_call(untracked () ->
+      runNamedContext(slotName, runStep, sync)
     )
   | None() ->
     runWithResult(
@@ -854,28 +854,29 @@ mutable class Store<Handles: frozen> private {
           sync,
         )
       );
+      reuseExisting = (optCtx: ?Context) ->
+        optCtx.flatMap(ctx ->
+          if (ctx.getProfile() == profile) {
+            GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+          } else {
+            None()
+          }
+        );
       handles = try {
-        existingReuse: ?Handles = withNamedContext(slotName, optCtx ->
-          optCtx.flatMap(ctx ->
-            if (ctx.getProfile() == profile) {
-              GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
-            } else {
-              None()
-            }
-          )
+        existingReuse: ?Handles = Unsafe.unsafe_untracked_call(untracked () ->
+          withNamedContext(slotName, reuseExisting)
         );
         existingReuse match {
         | Some(h) -> h
         | None() ->
-          runNamedContext(
-            slotName,
-            ctx -> {
-              if (ctx.getProfile() != profile) {
-                ctx.setProfile(profile)
-              };
-              GraphScope::reconcile(ctx, scopeName, builder){settle => true}
-            },
-            sync,
+          reconcileNamed = (ctx: mutable Context) -> {
+            if (ctx.getProfile() != profile) {
+              ctx.setProfile(profile)
+            };
+            GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+          };
+          Unsafe.unsafe_untracked_call(untracked () ->
+            runNamedContext(slotName, reconcileNamed, sync)
           )
         }
       } catch {
@@ -1015,14 +1016,17 @@ mutable class Store<Handles: frozen> private {
     | None() ->
       this.named match {
       | Some(slotName) ->
-        withNamedContext(slotName, optCtx ->
+        readNamed = (optCtx: ?Context) ->
           optCtx match {
           | Some(ctx) -> f(ctx, handles)
           | None() ->
             invariant_violation(
               `Persistent named Store '${slotName}' is closed or missing`,
             )
-          }
+          };
+        // TODO(#242): drop this crossing when Store.read becomes untracked.
+        Unsafe.unsafe_untracked_call(untracked () ->
+          withNamedContext(slotName, readNamed)
         )
       | None() -> withContext(ctx -> f(ctx, handles), this.fork)
       }
@@ -1064,16 +1068,18 @@ mutable class Store<Handles: frozen> private {
     | None() ->
       this.named match {
       | Some(slotName) ->
-        (res, nextProfile, onCommitActions) = runNamedContext(
-          slotName,
-          ctx -> {
-            tx = TxContext::create(ctx);
-            r = f(tx, handles);
-            ctx.update();
-            (r, ctx.getProfile(), tx.drainOnCommit())
-          },
-          this.sync,
+        runTx = (ctx: mutable Context) -> {
+          tx = TxContext::create(ctx);
+          r = f(tx, handles);
+          ctx.update();
+          (r, ctx.getProfile(), tx.drainOnCommit())
+        };
+        commitSync = this.sync;
+        // TODO(#242): drop this crossing when Store.transaction becomes untracked.
+        outcome: (T, Profile, Array<() ~> void>) = Unsafe.unsafe_untracked_call(
+          untracked () -> runNamedContext(slotName, runTx, commitSync),
         );
+        (res, nextProfile, onCommitActions) = outcome;
         this.!currentProfile = nextProfile;
         for (action in onCommitActions) action();
         if (!this.closed) this.maybeCompactPersistent();
@@ -1149,21 +1155,25 @@ mutable class Store<Handles: frozen> private {
     | None() ->
       this.named match {
       | Some(slotName) ->
-        res = runNamedContextWithCommitted(
-          slotName,
-          ctx -> {
-            tx = TxContext::create(ctx);
-            f(tx, handles);
-            ctx.update();
-            (ctx.getProfile(), tx.drainOnCommit())
-          },
-          (committedCtx, meta) -> {
-            (nextProfile, onCommitActions) = meta;
-            this.!currentProfile = nextProfile;
-            for (action in onCommitActions) action();
-            onResult(committedCtx, handles)
-          },
-          this.sync,
+        runTx = (ctx: mutable Context) -> {
+          tx = TxContext::create(ctx);
+          f(tx, handles);
+          ctx.update();
+          (ctx.getProfile(), tx.drainOnCommit())
+        };
+        afterCommit = (
+          committedCtx: readonly Context,
+          meta: (Profile, Array<() ~> void>),
+        ) -> {
+          (nextProfile, onCommitActions) = meta;
+          this.!currentProfile = nextProfile;
+          for (action in onCommitActions) action();
+          onResult(committedCtx, handles)
+        };
+        commitSync = this.sync;
+        // TODO(#242): drop this crossing when Store.transactionAndRead becomes untracked.
+        res = Unsafe.unsafe_untracked_call(untracked () ->
+          runNamedContextWithCommitted(slotName, runTx, afterCommit, commitSync)
         );
         if (!this.closed) this.maybeCompactPersistent();
         res
@@ -1340,18 +1350,20 @@ mutable class Store<Handles: frozen> private {
     | None() ->
       this.named match {
       | Some(slotName) ->
-        (newHandles, nextProfile) = runNamedContext(
-          slotName,
-          ctx -> {
-            h = GraphScope::reconcile(ctx, scopeName, builder){
-              settle => true,
-              force,
-            };
-            ctx.update();
-            (h, ctx.getProfile())
-          },
-          this.sync,
+        reconcileNamed = (ctx: mutable Context) -> {
+          h = GraphScope::reconcile(ctx, scopeName, builder){
+            settle => true,
+            force,
+          };
+          ctx.update();
+          (h, ctx.getProfile())
+        };
+        commitSync = this.sync;
+        // TODO(#242): drop this crossing when Store.reconcile becomes untracked.
+        outcome: (Handles, Profile) = Unsafe.unsafe_untracked_call(
+          untracked () -> runNamedContext(slotName, reconcileNamed, commitSync),
         );
+        (newHandles, nextProfile) = outcome;
         this.!currentHandles = newHandles;
         this.!currentProfile = nextProfile;
         if (!this.closed) this.maybeCompactPersistent();
