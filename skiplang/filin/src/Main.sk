@@ -1408,6 +1408,21 @@ private fun parseFilinArgs(
         !stackSize = v
       );
       !i = i + 1
+    } else if (a == "--stack-first") {
+      // wasm-ld flag (LLVM 19+; default since LLVM 22): place the stack at
+      // the start of linear memory so an overflow traps instead of growing
+      // down into the data segment. Filin's in-memory wasm linker already
+      // uses that layout (data addresses start at max(16, alignUp(stackSize,
+      // 16)) and `__stack_pointer` initializes to the aligned stack size —
+      // see ReactiveLinker), so this is a no-op here; it only matters when
+      // filin falls back to wasm-ld with the raw args, which then receives
+      // the flag.
+      !i = i + 1
+    } else if (a == "--no-stack-first") {
+      // Requests the data-first layout, which filin's in-memory linker
+      // cannot produce: fall back to wasm-ld, which honors the flag.
+      if (unknownFlag.isNone()) !unknownFlag = Some(a);
+      !i = i + 1
     } else if (a == "-z" && i + 1 < args.size()) {
       zarg = args[i + 1];
       if (zarg.startsWith("stack-size=")) {

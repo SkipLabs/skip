@@ -2672,6 +2672,12 @@ fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
 // the same memory-layout, runtime-export, EH, and debug-strip flags. Unless
 // debug info was explicitly requested (`-g`), the flags strip DWARF while
 // keeping the `name` section (`-S`, not `-s`) for JS stack traces.
+//
+// `--stack-first` (wasm-ld, LLVM 19+; the default since LLVM 22) places the
+// shadow stack at the start of linear memory, so a stack overflow traps on
+// the out-of-bounds access below address 0 instead of growing down into the
+// data segment and silently corrupting it (issue #90 §6). Filin's in-memory
+// linker already uses this layout natively.
 fun wasmCommonLinkArgs(output: String, debugInfo: Bool): Array<String> {
   stripArgs = if (debugInfo) {
     Array<String>[]
@@ -2684,6 +2690,7 @@ fun wasmCommonLinkArgs(output: String, debugInfo: Bool): Array<String> {
     output,
     "--no-entry",
     "-allow-undefined",
+    "--stack-first",
     "--export-if-defined=SKIP_gc_get_frame",
     "--export-if-defined=SKIP_gc_restore_frame",
     "--export-if-defined=SKIP_gc_pin",
