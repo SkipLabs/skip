@@ -25,21 +25,46 @@ fun test_library_parse_escaped_spaces(): void {
 }
 
 @test
-fun test_config_builder_and_missing_package(): void {
-  cfg = PkgConfig.Config()
-    .statik(true)
-    .atleast_version("1.0")
-    .atmost_version("9.9")
-    .skargo_metadata(false);
-  missing = "nonexistent-sktest-pkg-xyz-99999";
-  cfg.probe(missing) match {
-  | Failure(PkgConfig.ErrorProbeFailure(name, _, _)) ->
-    T.expectEq(name, missing)
-  | Failure(PkgConfig.ErrorCommand(cmd)) ->
-    T.fail(
-      `pkg-config failed to execute (${cmd}) instead of reporting missing package`,
-    )
-  | Success(_) -> T.fail("expected probe failure for missing package")
+untracked fun test_config_builder_and_missing_package(): void {
+  tmpDir = `/tmp/sktest-pkgconfig-${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+  stubPath = `${tmpDir}/pkg-config`;
+  FileSystem.writeTextFile(
+    stubPath,
+    "#!/bin/sh\necho \"Package not found: $*\" >&2\nexit 1\n",
+  );
+  _ = System.subprocess(Array["chmod", "+x", stubPath]).fromSuccess();
+  prevPath = Environ.varOpt("PATH");
+  newPath = prevPath match {
+  | Some(p) -> `${tmpDir}:${p}`
+  | None() -> tmpDir
+  };
+  Environ.set_var("PATH", newPath);
+  try {
+    cfg = PkgConfig.Config()
+      .statik(true)
+      .atleast_version("1.0")
+      .atmost_version("9.9")
+      .skargo_metadata(false);
+    missing = "nonexistent-sktest-pkg-xyz-99999";
+    cfg.probe(missing) match {
+    | Failure(PkgConfig.ErrorProbeFailure(name, cmd, _)) ->
+      T.expectEq(name, missing);
+      T.expectTrue(cmd.contains("--static"));
+      T.expectTrue(cmd.contains("--atleast-version 1.0"));
+      T.expectTrue(cmd.contains("--max-version 9.9"))
+    | Failure(PkgConfig.ErrorCommand(cmd)) ->
+      T.fail(
+        `pkg-config failed to execute (${cmd}) instead of reporting missing package`,
+      )
+    | Success(_) -> T.fail("expected probe failure for missing package")
+    }
+  } finally {
+    prevPath match {
+    | Some(p) -> Environ.set_var("PATH", p)
+    | None() -> Environ.remove_var("PATH")
+    };
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
 }
 
