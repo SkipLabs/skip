@@ -1,0 +1,69 @@
+module alias T = SKTest;
+
+module CcTests;
+
+@test
+fun test_build_builder_methods(): void {
+  b = Cc.Build()
+    .compiler("clang")
+    .cpp(false)
+    .include("/tmp/inc")
+    .define("FOO", Some("42"))
+    .define("BAR")
+    .flag("-O2")
+    .skargo_metadata(false);
+  T.expectEq(b.compiler_, Some("clang"));
+  T.expectFalse(b.cpp_);
+  T.expectEq(b.include_directories_, Array["/tmp/inc"]);
+  T.expectEq(b.definitions_["FOO"], Some("42"));
+  T.expectEq(b.definitions_["BAR"], None());
+  T.expectEq(b.flags_, Array["-O2"])
+}
+
+@test
+fun test_compile_c_file_to_static_archive(): void {
+  baseTmp = Environ.varOpt("TMPDIR").default("/tmp");
+  ccBin = Environ.varOpt("CC").default("clang");
+  tmpDir = Path.join(baseTmp, `sk-cc-test-${Ksuid::create()}`);
+  outDir = Path.join(tmpDir, "out");
+  mk = Posix.Popen::create{args => Array["mkdir", "-p", outDir]}.fromSuccess();
+  T.expectTrue(mk.wait().success(), `mkdir -p ${outDir} failed`);
+  try {
+    cFile = Path.join(tmpDir, "add.c");
+    FileSystem.writeTextFile(
+      cFile,
+      "#include <stdint.h>\nint64_t cc_test_add(int64_t a, int64_t b) { return a + b; }\n",
+    );
+    p = Posix.Popen::create{
+      args => Array[ccBin, "-dumpmachine"],
+      stdout => true,
+    }.fromSuccess();
+    triple = p.stdout.fromSome().read_to_string().fromSuccess().trim();
+    T.expectTrue(p.wait().success(), `${ccBin} -dumpmachine failed`);
+    T.expectTrue(!triple.isEmpty(), "empty target triple from -dumpmachine");
+    Cc.Build()
+      .compiler(ccBin)
+      .target(triple)
+      .debug(false)
+      .file(cFile)
+      .out_dir(outDir)
+      .opt_level("2")
+      .skargo_metadata(false)
+      .compile("cctest");
+    archivePath = Path.join(outDir, "libcctest.a");
+    T.expectTrue(FileSystem.exists(archivePath), `missing ${archivePath}`);
+    hdrProc = Posix.Popen::create{
+      args => Array["head", "-c", "8", archivePath],
+      stdout => true,
+    }.fromSuccess();
+    magic = hdrProc.stdout.fromSome().read_to_string().fromSuccess();
+    T.expectTrue(hdrProc.wait().success(), "head -c 8 failed");
+    T.expectEq(magic, "!<arch>\n")
+  } finally {
+    _ = Posix.Popen::create{args => Array["rm", "-rf", tmpDir]}
+      .fromSuccess()
+      .wait()
+  }
+}
+
+module end;

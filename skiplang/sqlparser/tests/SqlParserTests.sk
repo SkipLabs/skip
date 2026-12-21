@@ -1,0 +1,202 @@
+module alias T = SKTest;
+module alias P = SQLParser;
+
+module SqlParserTests;
+
+private fun parseAll(
+  sql: String,
+  requireFinalSemicolon: Bool = false,
+): Array<P.Stmt> {
+  parser = P.Parser::create(sql);
+  out = mutable Vector<P.Stmt>[];
+  loop {
+    parser.next_stmt(requireFinalSemicolon) match {
+    | Success(None()) -> break void
+    | Success(Some(stmt)) -> out.push(stmt)
+    | Failure(err) ->
+      T.fail(`Unexpected parse error for '${sql}': ${err.getMessage()}`)
+    }
+  };
+  out.toArray()
+}
+
+@test
+fun test_tokenizer_literals_comments_and_eof(): void {
+  tok = P.Tokenizer::create(
+    "-- line comment\nSELECT 42, 3.14, 'hi''there' /* block */ FROM t1;",
+  );
+  seen = mutable Vector<P.Token>[];
+  loop {
+    t = tok.next().fromSuccess().token;
+    seen.push(t);
+    if (t == P.TEOF()) break void
+  };
+  T.expectFalse(seen.any(t -> t is P.TSingleLineComment _));
+  T.expectFalse(seen.any(t -> t is P.TMultiLineComment _));
+  T.expectTrue(seen.any(t -> t == P.TInteger("42")));
+  T.expectTrue(seen.any(t -> t == P.TFloat("3.14")));
+  T.expectTrue(seen.any(t -> t == P.TSingleQuotedString("hi'there")));
+  T.expectEq(seen[seen.size() - 1], P.TEOF())
+}
+
+@test
+fun test_parse_select_expressions_joins_groupby_limit(): void {
+  stmts = parseAll(
+    "SELECT a, count(*) AS n, sum(b + 1) FROM t1 JOIN t2 ON t1.id = t2.id WHERE a > 0 AND name LIKE 'foo%' GROUP BY a HAVING count(*) > 1 ORDER BY n DESC LIMIT 10;",
+  );
+  T.expectEq(stmts.size(), 1);
+  T.expectTrue(stmts[0] is P.Select _)
+}
+
+@test
+fun test_parse_create_table_constraints_and_defaults(): void {
+  stmts = parseAll(
+    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'anon', score FLOAT UNIQUE);",
+  );
+  T.expectEq(stmts.size(), 1);
+  stmts[0] match {
+  | P.CreateTableSchema{ifNotExists, name, schema} ->
+    T.expectTrue(ifNotExists);
+    T.expectEq(name.origName, "users");
+    T.expectEq(schema.columns.size(), 3)
+  | other -> T.fail(`Expected CreateTableSchema, got ${other}`)
+  }
+}
+
+@test
+fun test_parse_create_reactive_view_and_index(): void {
+  stmts = parseAll(
+    "CREATE REACTIVE VIEW IF NOT EXISTS v1 AS SELECT a FROM t1; CREATE UNIQUE INDEX IF NOT EXISTS idx_a ON t1(a);",
+  );
+  T.expectEq(stmts.size(), 2);
+  stmts[0] match {
+  | P.CreateView{reactive, ifNotExists, name} ->
+    T.expectTrue(reactive);
+    T.expectTrue(ifNotExists);
+    T.expectEq(name.origName, "v1")
+  | other -> T.fail(`Expected CreateView, got ${other}`)
+  };
+  stmts[1] match {
+  | P.CreateIndex{unique, ifNotExists, name} ->
+    T.expectTrue(unique);
+    T.expectTrue(ifNotExists);
+    T.expectEq(name.origName, "idx_a")
+  | other -> T.fail(`Expected CreateIndex, got ${other}`)
+  }
+}
+
+@test
+fun test_parse_insert_replace_and_ignore(): void {
+  stmts = parseAll(
+    "INSERT INTO t1(a, b) VALUES (1, 'x'), (2, 'y'); INSERT OR REPLACE INTO t1 VALUES (1, 'z'); INSERT OR IGNORE INTO t1 VALUES (3, 'w');",
+  );
+  T.expectEq(stmts.size(), 3);
+  stmts[0] match {
+  | P.Insert{onConflict => None(), name} -> T.expectEq(name.origName, "t1")
+  | other -> T.fail(`Expected plain Insert, got ${other}`)
+  };
+  stmts[1] match {
+  | P.Insert{onConflict => Some(P.OCReplace()), name} ->
+    T.expectEq(name.origName, "t1")
+  | other -> T.fail(`Expected Insert OR REPLACE, got ${other}`)
+  };
+  stmts[2] match {
+  | P.Insert{onConflict => Some(P.OCIgnore()), name} ->
+    T.expectEq(name.origName, "t1")
+  | other -> T.fail(`Expected Insert OR IGNORE, got ${other}`)
+  }
+}
+
+@test
+fun test_parse_update_and_delete(): void {
+  stmts = parseAll(
+    "UPDATE t1 SET b = 'new' WHERE a = 1; DELETE FROM t1 WHERE a > 10;",
+  );
+  T.expectEq(stmts.size(), 2);
+  T.expectTrue(stmts[0] is P.Update _);
+  T.expectTrue(stmts[1] is P.Delete _)
+}
+
+@test
+fun test_parse_alter_and_drop(): void {
+  stmts = parseAll(
+    "ALTER TABLE t1 ADD COLUMN c INTEGER; DROP TABLE IF EXISTS t1; DROP VIEW IF EXISTS v1; DROP INDEX IF EXISTS idx_a;",
+  );
+  T.expectEq(stmts.size(), 4);
+  T.expectTrue(stmts[0] is P.AlterTable _);
+  T.expectTrue(stmts[1] is P.DropTable _);
+  T.expectTrue(stmts[2] is P.DropView _);
+  T.expectTrue(stmts[3] is P.DropIndex _)
+}
+
+@test
+fun test_parse_transactions_and_pragma(): void {
+  stmts = parseAll(
+    "BEGIN TRANSACTION; SELECT 1; COMMIT; PRAGMA cache_size = 100;",
+  );
+  T.expectEq(stmts.size(), 4);
+  T.expectTrue(stmts[0] is P.BeginTransaction _);
+  T.expectTrue(stmts[1] is P.Select _);
+  T.expectTrue(stmts[2] is P.EndTransaction _);
+  T.expectTrue(stmts[3] is P.Pragma _)
+}
+
+@test
+fun test_parse_require_final_semicolon(): void {
+  p1 = P.Parser::create("SELECT 1");
+  p1.next_stmt(false) match {
+  | Success(Some(P.Select _)) -> void
+  | other -> T.fail(`Expected Success(Some(Select)), got ${inspect(other)}`)
+  };
+
+  p2 = P.Parser::create("SELECT 1");
+  T.expectTrue(p2.next_stmt(true).isFailure());
+
+  p3 = P.Parser::create("SELECT 1;");
+  p3.next_stmt(true) match {
+  | Success(Some(P.Select _)) -> void
+  | other -> T.fail(`Expected Success(Some(Select)), got ${inspect(other)}`)
+  }
+}
+
+@test
+fun test_parse_empty_statements_and_multiple_stmts(): void {
+  stmts = parseAll(";;; SELECT 1; ; SELECT 2 ;;;");
+  T.expectEq(stmts.size(), 2)
+}
+
+@test
+fun test_ast_pretty_print_roundtrip(): void {
+  inputs = Array[
+    "CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT)",
+    "CREATE REACTIVE VIEW v1 AS SELECT a FROM t1 WHERE a > 5",
+    "CREATE UNIQUE INDEX idx1 ON t1(a)",
+    "DELETE FROM t1 WHERE a = 1",
+    "DROP TABLE IF EXISTS t1",
+  ];
+  for (sql in inputs) {
+    stmts1 = parseAll(sql);
+    T.expectEq(stmts1.size(), 1);
+    printed = stmts1[0].toString();
+    stmts2 = parseAll(printed);
+    T.expectEq(stmts2.size(), 1);
+    T.expectEq(stmts2[0].toString(), printed)
+  }
+}
+
+@test
+fun test_parse_errors_and_unimplemented_keywords(): void {
+  bad = Array[
+    "FOOBAR 123;",
+    "SELECT 1 FROM;",
+    "CREATE TABLE ();",
+    "VACUUM;",
+    "SELECT 'unterminated;",
+  ];
+  for (sql in bad) {
+    p = P.Parser::create(sql);
+    T.expectTrue(p.next_stmt().isFailure(), `Expected failure for '${sql}'`)
+  }
+}
+
+module end;
