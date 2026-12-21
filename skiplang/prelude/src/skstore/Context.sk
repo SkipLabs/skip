@@ -110,27 +110,34 @@ native fun genSym(Int): Int;
 
 const debugMode: Bool = false;
 
-@allow_tracked_call
 @cpp_extern("SKIP_skstore_get_env_flags")
 @no_alloc
 private untracked native fun rawGetEnvFlags(): UInt32;
 
-@allow_tracked_call
 @cpp_extern("SKIP_skstore_set_env_flags")
 @no_alloc
 private untracked native fun rawSetEnvFlags(UInt32): void;
 
+@debug
 private fun skstoreEnvFlags(): UInt32 {
-  flags = rawGetEnvFlags();
-  if (flags != UInt32::truncate(0)) return flags;
-  computed = UInt32::truncate(
-    1 +
-      (if (Environ.varOpt("SKSTORE_PROFILE").isSome()) 2 else 0) +
-      (if (Environ.varOpt("SKSTORE_DELTA_LAZY_RETENTION").isSome()) 4 else 0) +
-      (if (Environ.varOpt("SKSTORE_PARALLEL_PROFILE").isSome()) 8 else 0),
-  );
-  rawSetEnvFlags(computed);
-  computed
+  // TODO(#242): migrate these profile readers to reactive config inputs.
+  Unsafe.unsafe_untracked_call(untracked () -> {
+    flags = rawGetEnvFlags();
+    if (flags != UInt32::truncate(0)) {
+      flags
+    } else {
+      computed = UInt32::truncate(
+        1 +
+          (if (Environ.varOpt("SKSTORE_PROFILE").isSome()) 2 else 0) +
+          (if (Environ.varOpt("SKSTORE_DELTA_LAZY_RETENTION").isSome()) 4 else {
+            0
+          }) +
+          (if (Environ.varOpt("SKSTORE_PARALLEL_PROFILE").isSome()) 8 else 0),
+      );
+      rawSetEnvFlags(computed);
+      computed
+    }
+  })
 }
 
 fun skstoreProfileEnabled(): Bool {
