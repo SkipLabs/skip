@@ -829,6 +829,70 @@ run_wasm_etry_gc() {
   "${NODE_TS[@]}" "$runtime_test_sources/wasm_etry_gc.mts" "$d/wasm-etry-gc.wasm"
 }
 
+# Wasm32 string equality fast path (#309): compiles preamble32.ll with a thin
+# IR caller around @SKIP_String_eq and links it against the real string.c
+# (SKIP32), then checks the wrapper against SKIP_String_cmp == 0 (the
+# pre-fast-path definition) on pointer equality, equal/different content,
+# sizes, deliberate hash collisions, UTF-8, and 4-mod-8-aligned strings.
+run_wasm_string_fastpath() {
+  local d="$1" runtime_test_opt
+  {
+    cat "$runtime_test_sources/../../preamble/preamble32.ll"
+    cat << 'EOF'
+
+define zeroext i1 @test_preamble_string_eq(ptr %a, ptr %b) {
+  %r = call i1 @SKIP_String_eq(ptr %a, ptr %b)
+  ret i1 %r
+}
+EOF
+  } > "$d/string_fastpath_wasm_caller.ll"
+  # Codegen check: at -O2 the wasm body of @SKIP_String_eq must read the
+  # 8-byte string header as one i64 load with align 4 (p2align=2) -- never
+  # align 8, since wasm32 string data pointers are only 4-byte aligned --
+  # and keep the @SKIP_String_cmp fallthrough for header-matching pairs.
+  "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
+    -wasm-enable-eh -wasm-use-legacy-eh=false \
+    -exception-model=wasm -mattr=+exception-handling \
+    -O2 -filetype=asm "$d/string_fastpath_wasm_caller.ll" \
+    -o "$d/string_fastpath_wasm_caller.s"
+  local eq_body
+  eq_body=$(awk '/^SKIP_String_eq:/{p=1} p{print} p&&/end_function/{exit}' \
+    "$d/string_fastpath_wasm_caller.s")
+  if ! printf '%s' "$eq_body" | grep -q 'i64\.load.*p2align=2'; then
+    echo "error: preamble32.ll @SKIP_String_eq has no align-4 i64 header load at -O2" >&2
+    exit 1
+  fi
+  if printf '%s' "$eq_body" | grep -q 'i64\.load.*p2align=3'; then
+    echo "error: preamble32.ll @SKIP_String_eq uses an align-8 i64 header load (unsafe on wasm32)" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$eq_body" | grep -q 'call.*SKIP_String_cmp'; then
+    echo "error: preamble32.ll @SKIP_String_eq lost its @SKIP_String_cmp fallthrough" >&2
+    exit 1
+  fi
+  for runtime_test_opt in -O0 -O2; do
+    "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
+      -wasm-enable-eh -wasm-use-legacy-eh=false \
+      -exception-model=wasm -mattr=+exception-handling \
+      "$runtime_test_opt" -filetype=obj "$d/string_fastpath_wasm_caller.ll" \
+      -o "$d/string_fastpath_wasm_caller${runtime_test_opt}.o"
+    clang --target=wasm32 -DSKIP32 -std=c2x "$runtime_test_opt" \
+      -nostdlib -nostdlibinc \
+      -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+      -Wall -Wextra -Werror -Wno-c2x-extensions \
+      -I"$runtime_test_sources/.." -c \
+      "$runtime_test_sources/string_fastpath_wasm.c" \
+      -o "$d/string_fastpath_wasm${runtime_test_opt}.o"
+    "$runtime_test_linker" --no-entry --gc-sections \
+      --export=run_string_fastpath_wasm_tests \
+      "$d/string_fastpath_wasm${runtime_test_opt}.o" \
+      "$d/string_fastpath_wasm_caller${runtime_test_opt}.o" \
+      -o "$d/string-fastpath-wasm${runtime_test_opt}.wasm"
+    "${NODE_TS[@]}" "$runtime_test_sources/string_fastpath_wasm.mts" \
+      "$d/string-fastpath-wasm${runtime_test_opt}.wasm"
+  done
+}
+
 # Precompile the shared Wasm32 runtime object once before dispatching Wasm
 # tasks that link against it.
 if [ "$has_wasm" -eq 1 ]; then
@@ -911,6 +975,7 @@ fi
 if [ "$has_wasm" -eq 1 ]; then
   add_task "wasm: gc_edge_cases" run_wasm_gc_edge_cases
   add_task "wasm: etry_gc" run_wasm_etry_gc
+  add_task "wasm: string_fastpath" run_wasm_string_fastpath
   add_task "wasm: segments_and_dedup" run_wasm_segments_and_dedup
   add_task "wasm: region_checkpoint" run_wasm_region_checkpoint
   add_task "wasm: size_classes" run_wasm_size_classes
