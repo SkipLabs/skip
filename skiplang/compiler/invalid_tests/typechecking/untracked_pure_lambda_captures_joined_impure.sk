@@ -1,0 +1,12 @@
+mutable class Cell(mutable v: Int)
+
+untracked fun main(): void {
+  c = mutable Cell(1);
+  imp: untracked () -> Int = untracked () -> {
+    c.!v = c.v + 1;
+    c.v
+  };
+  u = if (false) (untracked () ~> 42) else imp;
+  f = untracked () ~> u();
+  _ = f()
+}

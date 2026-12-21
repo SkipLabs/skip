@@ -1589,7 +1589,8 @@ private fun is_mutable_(
     } else {
       N.Mmutable(pos)
     }
-  | N.Tlambda(_, _, mods, _)
+  | N.Tlambda(_, _, _, inner) ->
+    is_mutable_(acc, inner, for_async, allow_untracked_pure, visited)
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen() || (allow_untracked_pure && mods.isPure())) {
       N.Efrozen()
@@ -1740,7 +1741,7 @@ private fun is_readonly_(acc: Acc, x: N.Type_, visited: SSet): N.EffectiveMode {
         )
     }
   | N.Tawaitable _ -> N.Mmutable(pos)
-  | N.Tlambda(_, _, mods, _)
+  | N.Tlambda(_, _, _, inner) -> is_readonly_(acc, inner, visited)
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) N.Efrozen() else N.Mmutable(pos)
   | N.Tdefault(inner) -> is_readonly_(acc, inner, visited)
@@ -1816,7 +1817,7 @@ private fun pat_object_mode_(acc: Acc, x: N.Type_, visited: SSet): N.Modality {
   | N.Tfrozen _ ->
     N.Mchilled()
   | N.Tawaitable _ -> N.Mmutable(pos)
-  | N.Tlambda(_, _, mods, _)
+  | N.Tlambda(_, _, _, inner) -> pat_object_mode_(acc, inner, visited)
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) N.Mchilled() else N.Mmutable(pos)
 

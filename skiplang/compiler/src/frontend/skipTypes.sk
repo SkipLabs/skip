@@ -1661,7 +1661,13 @@ fun join_(
   | ((pos, N.Tlambda(var, id, mods, ty11)), ty21)
   | (ty21, (pos, N.Tlambda(var, id, mods, ty11))) ->
     (!acc, ty) = join_visited(context, next_id, env, acc, ty11, ty21, visited);
-    (acc, (pos, N.Tlambda(var, id, mods, ty)))
+    (new_var, new_mods) = unfold_type(acc.subst, ty).i1 match {
+    | N.Tfun(v, m, _, _, _)
+    | N.Tlambda(v, _, m, _) ->
+      (v, m)
+    | _ -> (var, mods)
+    };
+    (acc, (pos, N.Tlambda(new_var, id, new_mods, ty)))
 
   /* Constraints */
   | ((_, N.Tfrozen(A.Vplus())), tother)
