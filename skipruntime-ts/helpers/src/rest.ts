@@ -285,11 +285,24 @@ export class SkipServiceBroker {
   }
 
   /**
-   * Destroy a resource instance.
+   * Close a resource instance and queue it for garbage collection.
    *
-   * Under normal circumstances, resource instances are deleted automatically after some period of inactivity; this method enables immediately deleting live streams under exceptional circumstances.
+   * @remarks
+   * Resource instances are automatically reclaimed by the runtime's garbage
+   * collector. When a subscription ends (e.g. an SSE client disconnects) or
+   * this method is called, the instance is tombstoned and destroyed once its
+   * TTL expires (default: 30 seconds, configurable via `SkipService.gcConfig`)
+   * and a subsequent runtime activity triggers a sweep. Sweeps are triggered
+   * by `subscribe`, `instantiateResource`, `unsubscribe`, and
+   * `closeResourceInstance` — not by input updates — so a fully idle service
+   * does not sweep until the next such activity.
    *
-   * @param uuid - Resource instance UUID.
+   * This method accelerates cleanup for exceptional cases (e.g. immediate
+   * teardown on server shutdown); it does not guarantee synchronous
+   * destruction. For the normal SSE disconnect path, no manual cleanup is
+   * needed — `unsubscribe` already queues the instance for GC.
+   *
+   * @param uuid - Resource instance UUID, as returned by {@link getStreamUUID}.
    * @returns {void}
    */
   async deleteUUID(uuid: string): Promise<void> {

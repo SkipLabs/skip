@@ -675,6 +675,34 @@ const boolSpreadService = {
   createGraph: (ic: Input_BO) => ic,
 };
 
+//// testResourceGCOnUnsubscribe (#88)
+
+// Service for verifying that resource instances are garbage-collected after
+// unsubscribe (the SSE disconnect path), not only after explicit
+// closeResourceInstance. ttlMillis: 0 makes tombstoned resources eligible for
+// sweeping on the next runtime activity (subscribe / instantiateResource /
+// unsubscribe / closeResourceInstance), without waiting for the default 30s
+// TTL. Note: input updates (service.update) deliberately do NOT trigger GC
+// sweeps — see writeInCollection in Runtime.sk.
+class GCMapper implements Mapper<string, number, string, number> {
+  mapEntry(key: string, values: Values<number>): Iterable<[string, number]> {
+    return Array([key, values.getUnique()]);
+  }
+}
+
+class GCResource implements Resource<Input_SN> {
+  instantiate(cs: Input_SN): EagerCollection<string, number> {
+    return cs.input.map(GCMapper);
+  }
+}
+
+const gcService = {
+  inputs: { input: new InputDefinition<string, number>() },
+  resources: { gcResource: GCResource },
+  createGraph: (ic: Input_SN) => ic,
+  gcConfig: () => ({ ttlMillis: 0 }),
+};
+
 //// testExternalService
 
 async function timeout(ms: number) {
@@ -3500,6 +3528,89 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       expect(await service.getAll("byGetArray", {})).toEqual([
         ["p3", [{ id: "p3", groupId: "g3" }]],
       ]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("testResourceGCOnUnsubscribe", async () => {
+    const service = await initService(gcService);
+    try {
+      await service.update("input", [
+        ["a", [1]],
+        ["b", [2]],
+      ]);
+
+      // Warm up: run full instantiate→subscribe→unsubscribe cycles to
+      // stabilize one-time allocations (JIT, internal caches, SKStore
+      // metadata) before measuring persistent size.
+      for (let i = 0; i < 3; i++) {
+        const uuid = `warmup-${i}`;
+        await service.instantiateResource(uuid, "gcResource", {});
+        const sid = service.subscribe(uuid, {
+          subscribed: () => {},
+          notify: () => {},
+          close: () => {},
+        });
+        service.unsubscribe(sid);
+        // Let the millisecond clock advance so the next sweep sees the
+        // tombstone as expired (ttlMillis: 0 requires time - tombstone > 0).
+        await timeout(5);
+      }
+
+      const baseline = service.getSkipPersistentSize();
+
+      // Simulate SSE connect/disconnect cycles:
+      // instantiate → subscribe → unsubscribe (disconnect).
+      // unsubscribe() tombstones the resource; the NEXT instantiateResource
+      // calls checkGarbage, which sweeps the expired tombstone (ttlMillis: 0).
+      const CYCLES = 10;
+      for (let i = 0; i < CYCLES; i++) {
+        const uuid = `cycle-${i}`;
+        await service.instantiateResource(uuid, "gcResource", {});
+        const sid = service.subscribe(uuid, {
+          subscribed: () => {},
+          notify: () => {},
+          close: () => {},
+        });
+        // Simulate SSE client disconnect.
+        service.unsubscribe(sid);
+        await timeout(5);
+      }
+
+      // One final instantiateResource sweeps the last cycle's tombstone.
+      await service.instantiateResource("final-sweep", "gcResource", {});
+      await timeout(5);
+
+      // Structural assertion: resources from earlier cycles were destroyed
+      // by the GC after unsubscribe + subsequent activity. Subscribing to a
+      // destroyed resource instance must throw SkipUnknownCollectionError.
+      // Verify both the first cycle (swept long ago) and the last cycle
+      // (swept by final-sweep's instantiateResource).
+      for (const uuid of ["cycle-0", `cycle-${CYCLES - 1}`]) {
+        let threw = false;
+        try {
+          service.subscribe(uuid, {
+            subscribed: () => {},
+            notify: () => {},
+            close: () => {},
+          });
+        } catch (e) {
+          threw = true;
+          expect(e).toBeA(SkipUnknownCollectionError);
+        }
+        expect(threw).toEqual(true);
+      }
+
+      // Memory assertion: persistent-size growth is bounded, not linear in
+      // CYCLES. With ttlMillis: 0, at most one or two tombstones are pending
+      // at any time. The tolerance is generous to absorb allocator behavior
+      // and measurement noise while still catching unbounded (linear) growth.
+      // Note: this measures Skip's persistent live bytes, not WASM linear
+      // memory (which is high-water-mark and never shrinks — see #89).
+      const after = service.getSkipPersistentSize();
+      const growth = after - baseline;
+      expect(growth).toBeLessThan(1_000_000);
     } finally {
       await service.close();
     }

@@ -851,21 +851,47 @@ export type NamedInputDefinitions = {
 
 /**
  * Configuration for the resource garbage collector.
- * Returned by SkipService.gcConfig; all fields are optional and any
+ * Returned by {@link SkipService.gcConfig}; all fields are optional and any
  * unspecified field uses its default value.
+ *
+ * @remarks
+ * When a resource instance's subscription ends (e.g. an SSE client
+ * disconnects) or `closeResourceInstance` is called, the instance is
+ * tombstoned and queued for collection. The GC destroys tombstoned instances
+ * whose TTL has expired, but sweeps are **activity-triggered**: they run on
+ * `subscribe`, `instantiateResource`, `unsubscribe`, and
+ * `closeResourceInstance` — not on input updates. A fully idle service does
+ * not sweep until the next such activity occurs.
+ *
+ * Defaults: `enabled: true`, `ttlMillis: 30000` (30 seconds),
+ * `maxGarbageSize: null` (no cap), `logsEnabled: false`.
  */
 export interface GCConfig {
+  /**
+   * Whether the resource GC is enabled. Defaults to `true`.
+   * When `false`, tombstoned resource instances are never destroyed,
+   * causing unbounded memory growth. Only disable for debugging.
+   */
   enabled?: boolean;
   /**
-   * How long (ms) a resource may stay queued before collection. 0 collects
-   * almost immediately; a negative value disables time-based eviction.
+   * How long (ms) a tombstoned resource instance may stay queued before
+   * being destroyed on the next sweep. Defaults to `30000` (30 seconds).
+   * `0` makes instances eligible for sweeping on the very next activity;
+   * a negative value disables time-based eviction (instances are only
+   * evicted by `maxGarbageSize`).
    */
   ttlMillis?: number;
   /**
-   * Cap on the number of queued entries; oldest are evicted past the cap.
-   * null or a negative value means no cap; 0 evicts the whole queue each sweep.
+   * Cap on the number of tombstoned entries in the GC queue; when exceeded,
+   * the oldest entries are destroyed on the next sweep regardless of TTL.
+   * `null` or a negative value means no cap (the default); `0` evicts the
+   * whole queue on every sweep.
    */
   maxGarbageSize?: number | null;
+  /**
+   * When `true`, the GC emits `print_debug` traces on each sweep.
+   * Defaults to `false`.
+   */
   logsEnabled?: boolean;
 }
 
@@ -951,8 +977,19 @@ export interface SkipService<
   readonly pivotStore?: PivotStore;
 
   /**
-   * Optional garbage-collection configuration provider.
-   * Called each time the runtime needs the current GC config.
+   * Optional garbage-collection configuration provider for resource instances.
+   *
+   * @remarks
+   * Called by the runtime on each GC sweep to read the current configuration,
+   * so the config can react to the environment in real time. When omitted,
+   * defaults apply: GC enabled, 30-second TTL, no queue size cap.
+   *
+   * Resource instances are automatically tombstoned when their subscription
+   * ends (e.g. SSE disconnect via `unsubscribe`) or when
+   * `closeResourceInstance` is called, and destroyed by the GC once their TTL
+   * expires and a subsequent runtime activity (`subscribe`,
+   * `instantiateResource`, `unsubscribe`, `closeResourceInstance`) triggers a
+   * sweep. See {@link GCConfig} for details.
    */
   readonly gcConfig?: () => GCConfig;
 }
