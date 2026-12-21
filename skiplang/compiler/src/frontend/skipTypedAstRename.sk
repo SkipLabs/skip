@@ -483,7 +483,12 @@ fun sbr_expr_(env: mutable LocalsInfo, ex: T.Expr): T.Expr {
     | T.Dot(di) -> T.Dot(di with {obj_expr => sbr_expr(env, di.obj_expr)})
     | T.Lambda(params, fvs, e1, yields) ->
       !fvs = fvs.map((_, b) -> sbr_binding(env, b));
-      SkipTypingUtils.is_mutable(SkipTypingUtils.empty_acc, ty, false) match {
+      SkipTypingUtils.is_mutable(
+        SkipTypingUtils.empty_acc,
+        ty,
+        false,
+        true,
+      ) match {
       | N.MnotFrozen _ -> void
       | N.Echilled _ -> SkipError.error(pos, "ICE lambda shouldnt be chilled")
       | N.Efrozen() -> check_captured_locals(fvs, "Pure lambda ")
