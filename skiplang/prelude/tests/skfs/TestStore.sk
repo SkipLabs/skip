@@ -1088,4 +1088,13 @@ fun testTxContextLazyPeekArrayAndUpdateLazyPureEntryArray(): void {
   T.expectEq(afterPeek.map(f -> f.value), Array[30, 40, 50])
 }
 
+@test
+fun testGenSymIdenticalCallsAreNotCseMerged(): void {
+  first = SKStore.genSym(0);
+  second = SKStore.genSym(0);
+  third = SKStore.genSym(0);
+  T.expectTrue(second > first);
+  T.expectTrue(third > second)
+}
+
 module end;
