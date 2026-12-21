@@ -3669,4 +3669,102 @@ fun testElfIcfSafeRespectsLlvmAddrSigCrossObject(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testElf64IncrementalPwriteSurvivesCtimeOnlyAdvance(): void {
+  tmpDir = `/tmp/opencode/filin-ctime-advance-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Regression test for #371. `flushToFile`'s in-place-patch guard compared
+  // `FileSystem.stat(outPath).ctime` against the persisted disk-sync value,
+  // but the native runtime truncates `FileStat.ctime` to whole seconds.
+  // Any benign metadata operation that advances the inode ctime without
+  // changing content, size, or mtime (`chmod`, hardlink creation) therefore
+  // made the guard depend on whether a wall-clock second boundary fell
+  // between the recording stat and the operation: same second -> incremental
+  // pwrite, boundary crossed -> full rewrite (`lastLinkWasIncremental ==
+  // false`), i.e. a timing flake. This test forces the boundary crossing
+  // deterministically and pins that the link must STAY incremental; external
+  // overwrite invalidation remains pinned by
+  // `testElf64StaticWeakUndefGotPhdrsBuildIdAndExternalOverwrite`.
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 1; }\n" +
+      "int second_fn(int x) { return x * 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "#include <stdio.h>\n" +
+      "extern int first_fn(int);\n" +
+      "extern int second_fn(int);\n" +
+      "int main() { printf(\"%d,%d\\n\", first_fn(5), second_fn(5)); return 0; }\n",
+  );
+
+  compile = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array["clang", "-O2", "-fno-pie", "-fno-PIC", "-c", src, "-o", obj],
+    )
+  };
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  compile(`${tmpDir}/app.c`, `${tmpDir}/app.o`);
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    slotSlack => 256,
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/prog`;
+
+  // Cold link; the persisted disk-sync state records this inode's ctime.
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  stat0 = FileSystem.stat(binPath) match {
+  | Some(fs) -> fs
+  | None() -> invariant_violation("stat failed after cold link")
+  };
+
+  // Advance ONLY the inode ctime across a wall-clock second boundary: sleep
+  // past the next second tick, then create a hardlink (POSIX `link()` updates
+  // ctime; content, size, and mtime are untouched).
+  _ = runCmd(Array["sleep", "1.1"]);
+  _ = runCmd(Array["ln", "-f", binPath, `${tmpDir}/prog_hl`]);
+  stat1 = FileSystem.stat(binPath) match {
+  | Some(fs) -> fs
+  | None() -> invariant_violation("stat failed after hardlink")
+  };
+  T.expectTrue(
+    stat1.ctime != stat0.ctime,
+    "setup: seconds-truncated ctime must have advanced",
+  );
+  T.expectEq(stat0.mtime, stat1.mtime);
+  T.expectEq(stat0.size, stat1.size);
+
+  // Same-size body edit within `slotSlack` -> the link must still patch in
+  // place even though the persisted ctime no longer matches the on-disk one.
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 2; }\n" +
+      "int second_fn(int x) { return x * 20; }\n",
+  );
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(
+    linker.lastLinkWasIncremental(context),
+    "incremental pwrite must survive a ctime-only advance (#371)",
+  );
+  T.expectEq("7,100", runCmd(Array[binPath]));
+  // In-place patched bytes must match a fresh full link byte-for-byte.
+  T.expectEq(Filin.readFileBytes(binPath), linker.link(context, cfg));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;

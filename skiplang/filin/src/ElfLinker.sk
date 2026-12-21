@@ -9834,14 +9834,20 @@ class ElfLinker(
     } else {
       prevSync match {
       | Some(st) if (st.canonPath == canonOut && FileSystem.exists(outPath)) ->
-        // Check `(kind, size, mtime, ctime)` + content fingerprint before
-        // patching `outPath` in place.
+        // Check `(kind, size, mtime)` + content fingerprint before patching
+        // `outPath` in place. `ctime` is deliberately NOT compared: the
+        // native runtime truncates `FileStat.ctime` to whole seconds, and
+        // benign metadata operations (`chmod`, hardlink creation) advance the
+        // inode ctime without changing content, size, or mtime — comparing it
+        // made the guard depend on wall-clock second boundaries, i.e. a
+        // timing flake that intermittently forced full rewrites (#371).
+        // External-overwrite safety is preserved by size + mtime + the
+        // content fingerprint.
         statMatches = FileSystem.stat(outPath) match {
         | Some(fs) ->
           fs.kind() == FKRegular() &&
             fs.size == st.fileSize &&
-            fs.mtime == st.mtime &&
-            fs.ctime == st.ctime
+            fs.mtime == st.mtime
         | None() -> false
         };
         if (!statMatches) {
