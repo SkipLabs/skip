@@ -1,0 +1,40 @@
+base class Key()
+class ConcreteKey() extends Key
+class File()
+
+class Context()
+class DirName()
+
+class LHandle<K: Key, V: File>() {
+  static fun create(
+    _context: Context,
+    _dirName: DirName,
+    _f: (Context, LHandle<K, V>, K) ~> Array<V>,
+  ): LHandle<K, V> {
+    LHandle<K, V>()
+  }
+
+  fun getArray(_context: Context, _key: K): Array<V> {
+    Array[]
+  }
+}
+
+fun useKeyOnly<K2: Key, V2: File>(_h: LHandle<K2, V2>, _k: K2): void {
+  void
+}
+
+fun main(): void {
+  ctx = Context();
+  dirName = DirName();
+  // V is left unconstrained: the lambda returns an empty (bottom-typed) array.
+  h = LHandle::create(ctx, dirName, (c2, self, key) ~> Array[]);
+  // Constrain K only; V stays unsolved.
+  useKeyOnly(h, ConcreteKey());
+  // Referencing h inside a pure lambda triggers the mutability check on
+  // LHandle<ConcreteKey, V_tvar>. The diagnostic must point at the call site
+  // that left V unconstrained, not at the generic class declaration (#345).
+  mapper = (c: Context) ~> {
+    h.getArray(c, ConcreteKey())
+  };
+  void
+}

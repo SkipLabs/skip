@@ -156,6 +156,14 @@ class Acc{
   /* Type variables produced by diverging expressions (coercible to any type,
    * treated as `never` while unbound). */
   diverging_tvars: ISet = ISet[],
+
+  /* Instantiation-site position of each tvar created by `mk_tparams`, keyed
+   * by tvar id. The tvar's own FileRange stays at the generic declaration
+   * site; this map records where the tvar was instantiated so that
+   * diagnostics on unsolved tvars (e.g. the `is_mutable` internal error) can
+   * point at the use site that left the type parameter unconstrained instead
+   * of the declaration site (#345). */
+  tvar_call_site: IMap<FileRange>,
 } {
   fun last_lambda_id(): Int {
     this.lambda_list match {
@@ -176,6 +184,7 @@ const empty_acc: Acc = Acc{
   level => 0,
   generic_maps => SortedMap[],
   mismatched_variance_bounds => SortedMap[],
+  tvar_call_site => SortedMap[],
 };
 
 // tparam prefix for uknown type argument existentials
@@ -1486,17 +1495,32 @@ private fun is_mutable_(
 
   | N.Tanything() ->
     N.unfold_tnamed(x).i1 match {
-    | N.Tvar _ ->
-      SkipError.error(
-        pos,
-        "[Internal Error] The type cannot be resolved. It is likely a type " +
-          "parameter that has not received a concrete type argument in this " +
-          "typechecking context. Often this can be worked around by supplying " +
-          "a type annotation: for example, if you write Vector[], it may " +
-          "suffice to write (e.g.) Vector<String>[]. Note that this is a " +
-          "limitation of the current type system - your code is probably not " +
-          "at fault. (site=is_mutable)",
-      )
+    | N.Tvar(id) ->
+      /* When this tvar was instantiated by `mk_tparams` at a use site,
+       * report at that site: the declaration-site position is unhelpful when
+       * a call site left the type parameter unconstrained (#345). Tvars not
+       * created by `mk_tparams` (e.g. lambda parameters) keep reporting at
+       * their own position. */
+      acc.tvar_call_site.maybeGet(id) match {
+      | Some(call_pos) ->
+        SkipError.error(
+          call_pos,
+          "The type cannot be resolved: a type parameter was left " +
+            "unconstrained at this call site. Supply an explicit type " +
+            "annotation or type argument. (site=is_mutable)",
+        )
+      | None() ->
+        SkipError.error(
+          pos,
+          "[Internal Error] The type cannot be resolved. It is likely a type " +
+            "parameter that has not received a concrete type argument in this " +
+            "typechecking context. Often this can be worked around by supplying " +
+            "a type annotation: for example, if you write Vector[], it may " +
+            "suffice to write (e.g.) Vector<String>[]. Note that this is a " +
+            "limitation of the current type system - your code is probably not " +
+            "at fault. (site=is_mutable)",
+        )
+      }
     | _ -> N.Efrozen()
     }
   | N.TnonNullable _ -> N.Mmutable(pos)
@@ -3094,9 +3118,23 @@ fun mk_tparams(
 ): (Acc, SMap<(FileRange, N.Type__)>, Array<(FileRange, N.Type__)>) {
   tparam_names = tparams.map(N.tparam_name);
   targs = tparam_names.map(cur1 -> fresh(next_id, cur1));
+  /* Record the instantiation-site position of each fresh tvar so that
+   * diagnostics on unsolved tvars can point at the use site that left the
+   * type parameter unconstrained rather than the generic declaration site
+   * (#345). The tvar's own FileRange is left unchanged, preserving
+   * declaration-site reporting everywhere else. */
+  call_sites = targs.foldl(
+    (m, targ) ->
+      targ match {
+      | (_, N.Tvar(id)) -> m.set(id, pos)
+      | _ -> m
+      },
+    acc.tvar_call_site,
+  );
+  acc0 = acc with {tvar_call_site => call_sites};
   tparam_idents = tparams.map(N.tparam_ident);
   subst = N.make_subst(pos, tparam_idents, targs);
-  acc1 = mk_param_constraints(pos, subst, acc, tparams, targs);
+  acc1 = mk_param_constraints(pos, subst, acc0, tparams, targs);
   (acc1, subst, targs)
 }
 
