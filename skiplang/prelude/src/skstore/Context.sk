@@ -7176,9 +7176,7 @@ fun gContextInitIfMissing(context: Context, fork: ?String = None()): void {
 // the snapshot in shared memory with zero copying and `minActiveTick()` stays
 // pinned at or below `snap.tick`.
 // Untracked because these read/mutate global `Contexts` state outside tracked
-// dependencies (preventing CSE from merging calls); `@allow_tracked_call`
-// keeps tracked callers such as `FeedDispatcher.flushFromContexts` compiling.
-@allow_tracked_call
+// dependencies (preventing CSE from merging calls); call from imperative boundaries.
 untracked fun acquireContextSnapshot(
   name: String,
   from: ?String = None(),
@@ -7205,7 +7203,6 @@ untracked fun acquireContextSnapshot(
   }
 }
 
-@allow_tracked_call
 untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   gGlobalLock();
   contexts: ?Contexts = None();
@@ -7223,7 +7220,6 @@ untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   }
 }
 
-@allow_tracked_call
 untracked fun withContextSnapshot<T>(
   name: String,
   f: ContextSnapshot -> T,
@@ -7237,7 +7233,6 @@ untracked fun withContextSnapshot<T>(
   }
 }
 
-@allow_tracked_call
 untracked fun getMinActiveTick(): Tick {
   gGlobalLock();
   contexts: ?Contexts = None();
