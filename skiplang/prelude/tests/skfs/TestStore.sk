@@ -184,7 +184,7 @@ fun testStoreInMemoryBasicTransactionsAndReads(): void {
 }
 
 @test
-fun testStoreTransactionRollbackAndOnCommit(): void {
+untracked fun testStoreTransactionRollbackAndOnCommit(): void {
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})
   };
@@ -570,7 +570,7 @@ fun testStoreReconcileHotReloadAndRollback(): void {
 }
 
 @test
-fun testStorePersistentNamedReopenHotReloadAndClose(): void {
+untracked fun testStorePersistentNamedReopenHotReloadAndClose(): void {
   slot = "test_store_persistent_hot_reload";
   SKStore.removeNamedContext(slot);
 
@@ -869,7 +869,7 @@ fun testStoreOpenPersistentForkCleansUpOnBuilderFailure(): void {
 }
 
 @test
-fun testStoreTransactionAndReadPostCommitOrderingAndDetach(): void {
+untracked fun testStoreTransactionAndReadPostCommitOrderingAndDetach(): void {
   // 1) Persistent non-named Store.transactionAndRead: onCommit actions MUST run
   //    BEFORE onResult (even when onResult throws) and read the committed snapshot.
   inDir = SKStore.DirName::create("/st_tar_in/");
