@@ -16,11 +16,12 @@
 set -euo pipefail
 
 SCENARIO="all"
+VALID_SCENARIOS="all|core|adv-o0|adv-o0-chain|adv-o0-conc|adv-o0-scc|adv-o2"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --scenario)
       if [ "$#" -lt 2 ]; then
-        echo "error: --scenario requires a value (all|core|adv-o0|adv-o2)" >&2
+        echo "error: --scenario requires a value ($VALID_SCENARIOS)" >&2
         exit 2
       fi
       SCENARIO="$2"
@@ -38,9 +39,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$SCENARIO" in
-  all|core|adv-o0|adv-o2) ;;
+  all|core|adv-o0|adv-o0-chain|adv-o0-conc|adv-o0-scc|adv-o2) ;;
   *)
-    echo "error: invalid --scenario '$SCENARIO' (expected all|core|adv-o0|adv-o2)" >&2
+    echo "error: invalid --scenario '$SCENARIO' (expected $VALID_SCENARIOS)" >&2
     exit 2
     ;;
 esac
@@ -679,25 +680,45 @@ fun main(): void {
 EOF
 }
 
-run_adv_o0() {
-  for g in 1 2 3 4; do
-    gen_adv_app "$TMP/adv_g${g}.sk" "$g" $((g % 2)) 0 0
-  done
-  gen_adv_app "$TMP/adv_scc.sk" 1 0 7 0
-  gen_adv_app "$TMP/adv_badkey.sk" 1 0 7 1
+ADV_O0_BUILD_DB=""
 
-  # Reuse core's incremental build.db when running `all`; otherwise initialize
-  # a fresh build DB for this standalone scenario.
-  local build_db="$TMP/build_adv_o0.db"
-  local first_flag="--init"
-  if [ -f "$TMP/build.db" ]; then
-    build_db="$TMP/build.db"
-    first_flag="--data"
+ensure_adv_o0_build_db() {
+  if [ -n "$ADV_O0_BUILD_DB" ]; then
+    return
   fi
+  # Reuse core's incremental build.db when running `all`; otherwise initialize
+  # a fresh build DB for standalone adv-o0 scenarios.
+  if [ -f "$TMP/build.db" ]; then
+    ADV_O0_BUILD_DB="$TMP/build.db"
+  else
+    ADV_O0_BUILD_DB="$TMP/build_adv_o0.db"
+  fi
+}
 
-  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_g1" "$TMP/adv_g1.sk" "$first_flag" "$build_db"
-  for name in adv_g2 adv_g3 adv_g4 adv_scc adv_badkey; do
-    "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/${name}" "$TMP/${name}.sk" --data "$build_db"
+ensure_adv_o0_bin() {
+  local name="$1"
+  if [ -x "$TMP/${name}" ]; then
+    return
+  fi
+  ensure_adv_o0_build_db
+  local flag="--data"
+  if [ ! -f "$ADV_O0_BUILD_DB" ]; then
+    flag="--init"
+  fi
+  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/${name}" "$TMP/${name}.sk" "$flag" "$ADV_O0_BUILD_DB"
+}
+
+ensure_adv_gen_src() {
+  local g="$1"
+  if [ ! -f "$TMP/adv_g${g}.sk" ]; then
+    gen_adv_app "$TMP/adv_g${g}.sk" "$g" $((g % 2)) 0 0
+  fi
+}
+
+run_adv_o0_chain() {
+  for g in 1 2 3 4; do
+    ensure_adv_gen_src "$g"
+    ensure_adv_o0_bin "adv_g${g}"
   done
 
   # Scenario 5: Multi-generation chain G1 -> G2 -> G3 -> G4 -> rollback G1
@@ -723,6 +744,13 @@ run_adv_o0() {
   test "$(grep -c '^RUN_DB$' "$TMP/adv_out_rb.txt" || true)" -eq 1
   CHAIN_BLOBS_AFTER=$(wc -c < "$TMP/adv_chain.db.blobs")
   test "$CHAIN_BLOBS_AFTER" -le $((CHAIN_BLOBS_INIT + 65536))
+}
+
+run_adv_o0_conc() {
+  ensure_adv_gen_src 1
+  ensure_adv_gen_src 2
+  ensure_adv_o0_bin adv_g1
+  ensure_adv_o0_bin adv_g2
 
   # Scenario 6 (-O0): Concurrent multi-process storm:
   # - While holder G1 holds LOCK_SH, G2 (which introduces a modified closure
@@ -736,8 +764,8 @@ run_adv_o0() {
     "$TMP/adv_g1.sk" > "$TMP/adv_divA.sk"
   sed 's/"gen_1"/"div_B"/; s/Array\[1, 2, 3\]/Array[22, 2, 3]/' \
     "$TMP/adv_g1.sk" > "$TMP/adv_divB.sk"
-  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divA" "$TMP/adv_divA.sk" --data "$build_db"
-  "$SKC" --no-std -L "$TMP" -l std -O0 -o "$TMP/adv_divB" "$TMP/adv_divB.sk" --data "$build_db"
+  ensure_adv_o0_bin adv_divA
+  ensure_adv_o0_bin adv_divB
 
   "$TMP/adv_g1" --init "$TMP/adv_conc.db" > /dev/null
   READY="$TMP/adv_holder.ready"
@@ -782,6 +810,15 @@ run_adv_o0() {
 
   "$TMP/adv_g2" --data "$TMP/adv_conc.db" > "$TMP/adv_conc_ex.out"
   grep -q "^ADV GEN=2 TAG=gen_2 EXTRA=extra_2 ARR0=2 FA=DELTA:0 FDA=DELTA:0 FB=DELTA:1 FDB=DELTA:1 VA0=11 VB7=2140$" "$TMP/adv_conc_ex.out"
+}
+
+run_adv_o0_scc() {
+  ensure_adv_gen_src 1
+  gen_adv_app "$TMP/adv_scc.sk" 1 0 7 0
+  gen_adv_app "$TMP/adv_badkey.sk" 1 0 7 1
+  ensure_adv_o0_bin adv_g1
+  ensure_adv_o0_bin adv_scc
+  ensure_adv_o0_bin adv_badkey
 
   # Scenario 7: Mutual SCC (`pong`) invalidation + Key.compare STORAGE_INVARIANT rejection
   "$TMP/adv_g1" --init "$TMP/adv_scc.db" > /dev/null
@@ -800,6 +837,12 @@ run_adv_o0() {
   grep -q "storage-invariant" "$TMP/adv_badkey.err"
   test "$(file_sha256 "$TMP/adv_scc.db")" = "$SCC_DB_SHA"
   test "$(file_sha256 "$TMP/adv_scc.db.blobs")" = "$SCC_BLOBS_SHA"
+}
+
+run_adv_o0() {
+  run_adv_o0_chain
+  run_adv_o0_conc
+  run_adv_o0_scc
 }
 
 run_adv_o2() {
@@ -828,6 +871,15 @@ case "$SCENARIO" in
     ;;
   adv-o0)
     run_adv_o0
+    ;;
+  adv-o0-chain)
+    run_adv_o0_chain
+    ;;
+  adv-o0-conc)
+    run_adv_o0_conc
+    ;;
+  adv-o0-scc)
+    run_adv_o0_scc
     ;;
   adv-o2)
     run_adv_o2

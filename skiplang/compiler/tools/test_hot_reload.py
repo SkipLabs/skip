@@ -56,8 +56,14 @@ class HotReloadE2ETests(unittest.TestCase):
     def test_hot_reload_core(self):
         self._run_scenario("core")
 
-    def test_hot_reload_advanced_o0(self):
-        self._run_scenario("adv-o0")
+    def test_hot_reload_advanced_o0_chain(self):
+        self._run_scenario("adv-o0-chain")
+
+    def test_hot_reload_advanced_o0_concurrent(self):
+        self._run_scenario("adv-o0-conc")
+
+    def test_hot_reload_advanced_o0_scc(self):
+        self._run_scenario("adv-o0-scc")
 
     def test_hot_reload_advanced_o2(self):
         self._run_scenario("adv-o2")

@@ -727,6 +727,38 @@ class ReactiveBackendSplitTests(unittest.TestCase):
             "Orphan *-O2.ll-must files without matching *.sk.in",
         )
 
+    def test_discover_splits_hot_reload_scenarios(self):
+        units = runner.discover_module_units("test_hot_reload", TOOLS)
+        self.assertEqual(
+            [target for _, target in units],
+            [
+                "test_hot_reload.HotReloadE2ETests.test_hot_reload_advanced_o0_chain",
+                "test_hot_reload.HotReloadE2ETests.test_hot_reload_advanced_o0_concurrent",
+                "test_hot_reload.HotReloadE2ETests.test_hot_reload_advanced_o0_scc",
+                "test_hot_reload.HotReloadE2ETests.test_hot_reload_advanced_o2",
+                "test_hot_reload.HotReloadE2ETests.test_hot_reload_core",
+            ],
+        )
+
+    def test_hot_reload_script_rejects_invalid_scenario(self):
+        script = (
+            TOOLS.parent
+            / "tests"
+            / "reactive"
+            / "codegen"
+            / "test-hot-reload.sh"
+        )
+        result = subprocess.run(
+            ["bash", str(script), "--scenario", "bogus"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("adv-o0-chain", result.stderr)
+        self.assertIn("adv-o0-conc", result.stderr)
+        self.assertIn("adv-o0-scc", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
