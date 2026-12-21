@@ -260,6 +260,16 @@ run_obstack_pool_native() {
   "$d/obstack-pool-native"
 }
 
+run_obstack_trace_hooks_native() {
+  local d="$1" opt="$2"
+  clang -std=c2x "$opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gc_sections_flag" \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
+    "$runtime_test_sources/obstack_trace_hooks_native.c" \
+    -o "$d/obstack-trace-hooks-native"
+  "$d/obstack-trace-hooks-native"
+}
+
 run_obstack_inline_fastpath() {
   local d="$1" runtime_test_opt
   {
@@ -856,6 +866,8 @@ add_task "obstack_copy (-O0)" run_obstack_copy -O0
 add_task "obstack_copy (-O2)" run_obstack_copy -O2
 add_task "obstack_pool_native (-O0)" run_obstack_pool_native -O0
 add_task "obstack_pool_native (-O2)" run_obstack_pool_native -O2
+add_task "obstack_trace_hooks_native (-O0)" run_obstack_trace_hooks_native -O0
+add_task "obstack_trace_hooks_native (-O2)" run_obstack_trace_hooks_native -O2
 add_task "gc_inline_alloc_header" run_gc_inline_alloc_header
 add_task "gc_edge_cases_native" run_gc_edge_cases_native
 add_task "to_float_raw_native" run_to_float_raw_native

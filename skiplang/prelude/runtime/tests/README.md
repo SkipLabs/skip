@@ -389,6 +389,26 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 /tmp/obstack-pool-native
 ```
 
+# Obstack free-page trace hooks (`obstack_trace_hooks_native`)
+
+`obstack_trace_hooks_native.c` pins mistralai/skip#41: every `sk_free_page`
+call site in `obstack.c` must notify `sk_obstack_on_free_page_hook` (installed
+unconditionally at runtime init by `stacktrace.cpp` `initHooks()` as
+`clearActiveTracesInRange`) so the thread-local active stack-trace ring never
+keeps exception pointers into reclaimed pages. It drives
+`SKIP_collect_Obstack_with_value` (dead-page pre-pass and `sk_compact_region`
+evacuation frees), `SKIP_detach_Obstack` + `SKIP_release_Obstack` (parallel_map
+worker arenas), and the `SKIP_destroy_Obstack` rewind path as a control,
+asserting each freed page range is reported exactly once.
+
+```sh
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,-dead_strip -fsanitize=undefined -fsanitize-trap=all -pthread \
+  skiplang/prelude/runtime/tests/obstack_trace_hooks_native.c \
+  -o /tmp/obstack-trace-hooks-native
+/tmp/obstack-trace-hooks-native
+```
+
 # Obstack inline fast path (`obstack_inline_fastpath_native`)
 
 `obstack_inline_fastpath_native.c` compiles `preamble64.ll` with a thin IR
