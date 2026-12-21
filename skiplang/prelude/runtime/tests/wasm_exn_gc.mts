@@ -6,8 +6,8 @@ interface WasmEHGlobal {
 }
 
 interface Exports {
-  test_etry_normal: () => number;
-  test_etry_throw: () => number;
+  test_save_and_clear_exn: () => number;
+  test_shadow_stack_restore: () => number;
   test_get_exn: () => number;
   test_get_recorded_exn_root: () => number;
   SKIP_clearExn: () => void;
@@ -22,8 +22,8 @@ assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
 const mod = await WebAssembly.compile(new Uint8Array(readFileSync(wasmPath)));
 const instance = await WebAssembly.instantiate(mod, {});
 const {
-  test_etry_normal,
-  test_etry_throw,
+  test_save_and_clear_exn,
+  test_shadow_stack_restore,
   test_get_exn,
   test_get_recorded_exn_root,
   SKIP_clearExn,
@@ -41,18 +41,18 @@ assert.equal(
 );
 
 assert.equal(
-  test_etry_normal(),
+  test_save_and_clear_exn(),
   0,
-  "SKIP_etry normal return must root onError and pop shadow frame",
+  "SKIP_saveExn/SKIP_clearExn must update both current exception and GC exn root",
 );
 assert.equal(
-  test_etry_throw(),
+  test_shadow_stack_restore(),
   0,
-  "SKIP_etry catch path must root onError, unwind shadow frames, and pass caught exception",
+  "SKIP_gc_get_frame/SKIP_gc_restore_frame must unwind nested shadow-stack frames",
 );
 assert.equal(test_get_exn(), 0x12345678);
 assert.equal(test_get_recorded_exn_root(), 0x12345678);
 SKIP_clearExn();
 assert.equal(test_get_exn(), 0);
 assert.equal(test_get_recorded_exn_root(), 0);
-console.log("Wasm SKIP_etry GC shadow-stack checks passed.");
+console.log("Wasm exception-root and GC shadow-stack checks passed.");

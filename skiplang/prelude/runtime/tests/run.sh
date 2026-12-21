@@ -807,7 +807,7 @@ run_wasm_eh() {
   "${NODE_TS[@]}" "$runtime_test_sources/wasm_eh.mts" "$d/wasm-eh.wasm"
 }
 
-run_wasm_etry_gc() {
+run_wasm_exn_gc() {
   local d="$1"
   "$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
     -wasm-enable-eh -wasm-use-legacy-eh=false \
@@ -817,16 +817,16 @@ run_wasm_etry_gc() {
   clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
     -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
     -Wall -Wextra -Werror -Wno-c2x-extensions \
-    -I"$runtime_test_sources/.." -c "$runtime_test_sources/wasm_etry_gc.c" \
-    -o "$d/wasm-etry-gc.o"
+    -I"$runtime_test_sources/.." -c "$runtime_test_sources/wasm_exn_gc.c" \
+    -o "$d/wasm-exn-gc.o"
   "$runtime_test_linker" --no-entry --gc-sections \
-    --export=test_etry_normal --export=test_etry_throw \
+    --export=test_save_and_clear_exn --export=test_shadow_stack_restore \
     --export=test_get_exn --export=test_get_recorded_exn_root \
     --export-if-defined=__cpp_exception --export-if-defined=SKIP_clearExn \
-    "$d/wasm-etry-gc.o" "$d/preamble32.o" \
+    "$d/wasm-exn-gc.o" "$d/preamble32.o" \
     "$runtime_test_dir/runtime32-specific.o" \
-    -o "$d/wasm-etry-gc.wasm"
-  "${NODE_TS[@]}" "$runtime_test_sources/wasm_etry_gc.mts" "$d/wasm-etry-gc.wasm"
+    -o "$d/wasm-exn-gc.wasm"
+  "${NODE_TS[@]}" "$runtime_test_sources/wasm_exn_gc.mts" "$d/wasm-exn-gc.wasm"
 }
 
 # Wasm32 string equality fast path (#309): compiles preamble32.ll with a thin
@@ -974,7 +974,7 @@ fi
 
 if [ "$has_wasm" -eq 1 ]; then
   add_task "wasm: gc_edge_cases" run_wasm_gc_edge_cases
-  add_task "wasm: etry_gc" run_wasm_etry_gc
+  add_task "wasm: exn_gc" run_wasm_exn_gc
   add_task "wasm: string_fastpath" run_wasm_string_fastpath
   add_task "wasm: segments_and_dedup" run_wasm_segments_and_dedup
   add_task "wasm: region_checkpoint" run_wasm_region_checkpoint

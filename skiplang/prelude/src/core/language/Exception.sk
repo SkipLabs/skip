@@ -403,27 +403,6 @@ fun throwExternalException(exc: UInt32): never {
   throw ExternalException::make(exc)
 }
 
-// TODO: Deprecate vtry/etry once they are not used downstream anymore.
-@debug
-@cpp_runtime
-@may_alloc
-native fun etry<T>(f: () -> void, onError: () -> void): void;
-
-fun vtry<T>(f: () -> T, onError: Exception -> T): T {
-  prevExn = getExn();
-  result: ?T = None();
-  etry(
-    () -> {
-      !result = Some(f());
-    },
-    () -> {
-      !result = Some(onError(getExn()));
-      saveExn(prevExn);
-    },
-  );
-  result.fromSome()
-}
-
 /*****************************************************************************/
 /* The definitions for the C runtime errors (thrown from C code). */
 /*****************************************************************************/
