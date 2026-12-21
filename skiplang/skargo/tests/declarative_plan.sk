@@ -9,7 +9,6 @@ module alias T = SKTest;
 
 module SkargoDeclarativePlanTests;
 
-@allow_tracked_call
 untracked private fun write_file(path: String, text: String): void {
   T.expectTrue(
     System.subprocess(Array["mkdir", "-p", Path.dirname(path)])
@@ -20,7 +19,7 @@ untracked private fun write_file(path: String, text: String): void {
 }
 
 @test
-fun test_declarative_plan_single_state_db_no_sklib(): void {
+untracked fun test_declarative_plan_single_state_db_no_sklib(): void {
   // Verify the `skc` on PATH supports `--plan` (set when testing against a
   // newly built stage1/release skc from this branch).
   help = System.popen{
@@ -254,7 +253,7 @@ files = ["res/greeting.bin"]
 // `skc --plan --sklib-name=<pkg>` (bundling C `.o` + binary resource `.o` +
 // Skip sources), and a downstream consumer links against that `.sklib`.
 @test
-fun test_declarative_lib_emits_sklib_with_c_and_resources(): void {
+untracked fun test_declarative_lib_emits_sklib_with_c_and_resources(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -421,7 +420,7 @@ module end;
 // packages!), passes the `.a` to the declarative plan, and rebuilds cleanly on
 // both C and Skip edits.
 @test
-fun test_declarative_default_with_external_build_sk_static_lib(): void {
+untracked fun test_declarative_default_with_external_build_sk_static_lib(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -592,7 +591,7 @@ main = "main"
 }
 
 @test
-fun test_declarative_split_root_tests_preambles_and_shared_bs_libs(): void {
+untracked fun test_declarative_split_root_tests_preambles_and_shared_bs_libs(): void {
   // 1. Unit check: last-seen deduplication keeps shared archives after every
   //    dependent archive for left-to-right GNU `ld` resolution.
   T.expectEq(
@@ -725,7 +724,7 @@ module end;
 // the `.sklib` archive alongside the binary, and `SKARGO_DECLARATIVE=0` must
 // emit a deprecation warning.
 @test
-fun test_explicit_lib_sklib_emitted_alongside_bin_and_cdylib(): void {
+untracked fun test_explicit_lib_sklib_emitted_alongside_bin_and_cdylib(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -844,7 +843,7 @@ module end;
 }
 
 @test
-fun test_declarative_check_typechecks_tests_and_bin_entry(): void {
+untracked fun test_declarative_check_typechecks_tests_and_bin_entry(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -933,7 +932,7 @@ main = "App.missingEntry"
 }
 
 @test
-fun test_declarative_build_script_multi_flag_link_arg(): void {
+untracked fun test_declarative_build_script_multi_flag_link_arg(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1004,7 +1003,7 @@ main = "main"
 }
 
 @test
-fun test_explicit_lib_with_bin_emits_sklib_and_binary(): void {
+untracked fun test_explicit_lib_with_bin_emits_sklib_and_binary(): void {
   skargo = Environ.current_exe();
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_explicit_lib_bin_${Time.time_ns()}`;
@@ -1059,7 +1058,7 @@ main = "LibAndBin.main"
 }
 
 @test
-fun test_check_skips_redundant_cdylib_build_script(): void {
+untracked fun test_check_skips_redundant_cdylib_build_script(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1125,7 +1124,7 @@ type = ["sklib", "cdylib"]
 }
 
 @test
-fun test_skcopt_one_shot_works_for_build_and_check(): void {
+untracked fun test_skcopt_one_shot_works_for_build_and_check(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1199,7 +1198,7 @@ main = "OneShotApp.main"
 }
 
 @test
-fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(): void {
+untracked fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1337,7 +1336,7 @@ module end;
 }
 
 @test
-fun test_lib_and_cdylib_roots_exclude_dev_dependencies_in_dev_mode(): void {
+untracked fun test_lib_and_cdylib_roots_exclude_dev_dependencies_in_dev_mode(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1411,7 +1410,7 @@ main = "NoDevLeak.main"
 }
 
 @test
-fun test_declarative_sklib_rejects_deferred_llvm_units(): void {
+untracked fun test_declarative_sklib_rejects_deferred_llvm_units(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1475,7 +1474,7 @@ module end;
 }
 
 @test
-fun test_declarative_sklib_deduplicates_preambles_and_generated_sources(): void {
+untracked fun test_declarative_sklib_deduplicates_preambles_and_generated_sources(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1580,7 +1579,7 @@ module end;
 }
 
 @test
-fun test_declarative_sklib_symlinked_cwd_relativizes_sources(): void {
+untracked fun test_declarative_sklib_symlinked_cwd_relativizes_sources(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1648,7 +1647,7 @@ version = "0.1.0"
 }
 
 @test
-fun test_declarative_multi_root_merges_compile_commands_json(): void {
+untracked fun test_declarative_multi_root_merges_compile_commands_json(): void {
   help = System.popen{
     args => Array["skc", "--help"],
     env => Map["SKARGO_BIN" => "skc"],
@@ -1737,7 +1736,7 @@ module end;
 }
 
 @test
-fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(): void {
+untracked fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(): void {
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skc_sklib_static_dup_${Time.time_ns()}`;
   dir_a = Path.join(tmp, "a");

@@ -13,7 +13,6 @@ private fun app_toml(prelude: String, version: String): String {
   `[package]\nname = "app"\nversion = "${version}"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[[bin]]\nname = "app"\nmain = "main"\n`
 }
 
-@allow_tracked_call
 untracked fun skargo_exe(): ?String {
   Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> Some(executable)
@@ -26,7 +25,6 @@ untracked fun skargo_exe(): ?String {
   }
 }
 
-@allow_tracked_call
 untracked fun run_build(
   skargo: String,
   app_dir: String,
@@ -47,13 +45,11 @@ untracked fun run_build(
   (proc.wait().success(), err)
 }
 
-@allow_tracked_call
 untracked fun list_app_fingerprint_dirs(fp_dir: String): Array<String> {
   if (!FileSystem.exists(fp_dir)) return Array[];
   FileSystem.readDirectory(fp_dir).filter(e -> e.startsWith("app-")).sorted()
 }
 
-@allow_tracked_call
 untracked fun dir_bytes(dir: String): Int {
   if (!FileSystem.exists(dir)) return 0;
   total = 0;
@@ -71,7 +67,6 @@ untracked fun dir_bytes(dir: String): Int {
   total
 }
 
-@allow_tracked_call
 untracked fun check_lru_keeps_recent_and_refreshes(
   extra: Array<String>,
   label: String,
@@ -150,19 +145,19 @@ untracked fun check_lru_keeps_recent_and_refreshes(
 
 // Verify `--lib` (`.sklib` / compile_serial path) LRU fingerprint pruning.
 @test
-fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_lib(): void {
+untracked fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_lib(): void {
   check_lru_keeps_recent_and_refreshes(Array["--lib"], "lib")
 }
 
 // Verify default bin build (declarative or `.sklib` path depending on `skc`)
 // LRU fingerprint pruning.
 @test
-fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_bin(): void {
+untracked fun test_lru_keeps_recent_and_refreshes_on_fresh_hit_bin(): void {
   check_lru_keeps_recent_and_refreshes(Array[], "bin")
 }
 
 @test
-fun test_lru_keep_one_and_zero_disable(): void {
+untracked fun test_lru_keep_one_and_zero_disable(): void {
   skargo = skargo_exe() match {
   | Some(s) -> s
   | None() -> return void
@@ -228,7 +223,7 @@ fun test_lru_keep_one_and_zero_disable(): void {
 }
 
 @test
-fun test_global_max_mb_evicts_oldest_inactive_and_preserves_active(): void {
+untracked fun test_global_max_mb_evicts_oldest_inactive_and_preserves_active(): void {
   skargo = skargo_exe() match {
   | Some(s) -> s
   | None() -> return void

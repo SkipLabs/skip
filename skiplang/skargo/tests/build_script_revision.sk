@@ -3,20 +3,17 @@ module SkargoBuildScriptRevisionTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-@allow_tracked_call
 untracked fun command(args: Array<String>): String {
   result = System.subprocess(args).fromSuccess();
   T.expectTrue(result.success(), result.stderr);
   result.stdout.trim()
 }
 
-@allow_tracked_call
 untracked fun write_file(path: String, contents: String): void {
   _ = command(Array["mkdir", "-p", Path.dirname(path)]);
   FileSystem.writeTextFile(path, contents)
 }
 
-@allow_tracked_call
 untracked fun build(
   skargo: String,
   root: String,
@@ -31,7 +28,6 @@ untracked fun build(
   result.stderr
 }
 
-@allow_tracked_call
 untracked fun run_probe(root: String): String {
   result = System.popen{
     args => Array[root + "/target/host/dev/probe"],
@@ -42,7 +38,7 @@ untracked fun run_probe(root: String): String {
 }
 
 @test
-fun test_build_script_tracks_git_revision_and_package_sources(): void {
+untracked fun test_build_script_tracks_git_revision_and_package_sources(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
@@ -139,7 +135,7 @@ fun test_build_script_tracks_git_revision_and_package_sources(): void {
 // against the same --target-dir should reuse the dependency's cached build
 // instead of ping-pong invalidating it (#1985).
 @test
-fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void {
+untracked fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->
@@ -244,7 +240,7 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
 // A build script that declares explicit `skargo:rerun-if-changed` inputs should
 // not be invalidated by an unrelated git commit (#1985).
 @test
-fun test_rerun_if_changed_build_script_ignores_git_head(): void {
+untracked fun test_rerun_if_changed_build_script_ignores_git_head(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> executable
   | None() ->

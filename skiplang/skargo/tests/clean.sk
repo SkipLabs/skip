@@ -4,7 +4,6 @@ module SkargoCleanTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-@allow_tracked_call
 untracked fun write_file(path: String, contents: String): void {
   T.expectTrue(
     System.subprocess(Array["mkdir", "-p", Path.dirname(path)])
@@ -14,7 +13,6 @@ untracked fun write_file(path: String, contents: String): void {
   FileSystem.writeTextFile(path, contents)
 }
 
-@allow_tracked_call
 untracked fun skargo_exe(): ?String {
   Environ.varOpt("SKARGO_UNDER_TEST") match {
   | Some(executable) -> Some(executable)
@@ -27,7 +25,6 @@ untracked fun skargo_exe(): ?String {
   }
 }
 
-@allow_tracked_call
 untracked fun run_clean(
   skargo: String,
   root: String,
@@ -40,7 +37,6 @@ untracked fun run_clean(
   }.fromSuccess()
 }
 
-@allow_tracked_call
 untracked fun host_triple(): String {
   p = System.subprocess(Array["llvm-config", "--host-target"]).fromSuccess();
   T.expectTrue(p.success(), p.stderr);
@@ -50,7 +46,6 @@ untracked fun host_triple(): String {
 // Populates a fake target directory containing host/dev, host/release,
 // wasm32-unknown-unknown/dev, wasm32-unknown-unknown/release, and
 // .fingerprints so each clean invocation can be verified independently.
-@allow_tracked_call
 untracked fun setup_fixture(root: String): String {
   _ = System.subprocess(Array["rm", "-rf", root]).fromSuccess();
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
@@ -106,7 +101,7 @@ fun test_clean_path_resolution(): void {
 }
 
 @test
-fun test_clean_default_removes_whole_target_dir(): void {
+untracked fun test_clean_default_removes_whole_target_dir(): void {
   skargo = skargo_exe() match {
   | Some(exe) -> exe
   | None() -> return void
@@ -124,7 +119,7 @@ fun test_clean_default_removes_whole_target_dir(): void {
 }
 
 @test
-fun test_clean_target_only_removes_target_subdir(): void {
+untracked fun test_clean_target_only_removes_target_subdir(): void {
   skargo = skargo_exe() match {
   | Some(exe) -> exe
   | None() -> return void
@@ -162,7 +157,7 @@ fun test_clean_target_only_removes_target_subdir(): void {
 }
 
 @test
-fun test_clean_profile_and_release_only_removes_profile_subdir(): void {
+untracked fun test_clean_profile_and_release_only_removes_profile_subdir(): void {
   skargo = skargo_exe() match {
   | Some(exe) -> exe
   | None() -> return void
@@ -211,7 +206,7 @@ fun test_clean_profile_and_release_only_removes_profile_subdir(): void {
 }
 
 @test
-fun test_clean_target_and_profile_removes_only_matching_subdir(): void {
+untracked fun test_clean_target_and_profile_removes_only_matching_subdir(): void {
   skargo = skargo_exe() match {
   | Some(exe) -> exe
   | None() -> return void
