@@ -1002,4 +1002,67 @@ fun testFromSampleVariantSIntNegZeroUniqueItemsAndFormatHardening(): void {
   )
 }
 
+@test
+fun testSkapiEnumErrorMessageBounded(): void {
+  roleSchema = Skapi.Schema::enumOf(Array["admin", "member"]);
+
+  // Short invalid values are reflected verbatim.
+  shortErrs = roleSchema.validate(JSON.String("guest"), "role");
+  T.expectEq(shortErrs.size(), 1);
+  T.expectEq(shortErrs[0].code, "enum");
+  T.expectEq(
+    shortErrs[0].message,
+    "Value 'guest' is not one of [admin, member]",
+  );
+
+  // Exact boundary (64 chars) is not truncated.
+  exact64 = String::fromChars(Array::fill(64, 'a'));
+  exactErrs = roleSchema.validate(JSON.String(exact64), "role");
+  T.expectEq(exactErrs.size(), 1);
+  T.expectEq(
+    exactErrs[0].message,
+    `Value '${exact64}' is not one of [admin, member]`,
+  );
+
+  // One char past the boundary (65 chars) is truncated to 64 chars + "...".
+  over65 = exact64 + "z";
+  overErrs = roleSchema.validate(JSON.String(over65), "role");
+  T.expectEq(overErrs.size(), 1);
+  T.expectEq(
+    overErrs[0].message,
+    `Value '${exact64}...' is not one of [admin, member]`,
+  );
+
+  // Oversized client payload does not inflate 422 responses.
+  huge = String::fromChars(Array::fill(50000, 'x'));
+  hugeErrs = roleSchema.validate(JSON.String(huge), "role");
+  T.expectEq(hugeErrs.size(), 1);
+  T.expectEq(hugeErrs[0].code, "enum");
+  expectedPrefix64 = String::fromChars(Array::fill(64, 'x'));
+  T.expectEq(
+    hugeErrs[0].message,
+    `Value '${expectedPrefix64}...' is not one of [admin, member]`,
+  );
+
+  // Multi-byte UTF-8 values truncate cleanly on character boundaries.
+  utf8Huge = String::fromChars(Array::fill(100, 'é'));
+  utf8Prefix64 = String::fromChars(Array::fill(64, 'é'));
+  utf8Errs = roleSchema.validate(JSON.String(utf8Huge), "role");
+  T.expectEq(utf8Errs.size(), 1);
+  T.expectEq(
+    utf8Errs[0].message,
+    `Value '${utf8Prefix64}...' is not one of [admin, member]`,
+  );
+
+  // Integer enum values are naturally bounded.
+  intEnumSchema = Skapi.Schema::int{enumValues => Some(Array[1, 2, 3])};
+  intErrs = intEnumSchema.validate(JSON.IntNumber(Int::min), "code");
+  T.expectEq(intErrs.size(), 1);
+  T.expectEq(intErrs[0].code, "enum");
+  T.expectEq(
+    intErrs[0].message,
+    `Value ${Int::min} is not in allowed enum values`,
+  )
+}
+
 module end;

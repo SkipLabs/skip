@@ -1695,9 +1695,6 @@ fun const_def_with_acc(
   env: Env,
   cst: A.Const_def,
 ): N.Const_def {
-  if (env.sk_this.isNone()) {
-    rejectBaseRequiredAnnotation(cst.annotations, cst.name.i0)
-  };
   !env.in_deferred = cst.deferred_.isSome();
   (from_, source, (localsErrors, value)) = const_val(
     context,
@@ -3538,7 +3535,6 @@ fun parameter_(
   env: Env,
   par: A.Parameter,
 ): N.Parameter {
-  rejectBaseRequiredAnnotation(par.annotations, par.name.i0);
   deferred_ = cdo match {
   | None() -> None()
   | Some(cd) ->

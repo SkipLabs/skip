@@ -1,5 +1,15 @@
 module Skapi;
 
+private const kMaxEnumErrorValueChars: Int = 64;
+
+private fun truncateEnumErrorValue(s: String, len: Int): String {
+  if (len <= kMaxEnumErrorValueChars) {
+    s
+  } else {
+    `${s.take(kMaxEnumErrorValueChars)}...`
+  }
+}
+
 // Structured per-field validation error returned in HTTP 422 responses.
 class FieldError(
   path: String,
@@ -282,11 +292,12 @@ base class Schema {
         });
         enumValues.each(allowed -> {
           if (!allowed.contains(s)) {
+            shown = truncateEnumErrorValue(s, len);
             out.push(
               FieldError(
                 path,
                 "enum",
-                `Value '${s}' is not one of [${allowed.join(", ")}]`,
+                `Value '${shown}' is not one of [${allowed.join(", ")}]`,
               ),
             )
           }

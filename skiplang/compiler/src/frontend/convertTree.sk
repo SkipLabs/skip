@@ -902,11 +902,18 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     body: ParseTree,
   ): SkipAst.Expr_ {
     args = (params as ParseTree.PositionalArgumentsTree _).arguments.getList();
+    annTree = args[0];
+    annName = this.convertAnnotation(annTree) match {
+    | Some(annotation) ->
+      range = this.convertRange(annTree.range);
+      for (error in annotationErrors(annotation, FunTarget())) {
+        SkipError.error(range, error)
+      };
+      annotation.toString()
+    | None() -> ""
+    };
     SkipAst.ForEachFunctionMacro(
-      this.createName(
-        args[0],
-        this.convertAnnotation(args[0]).fromSome().toString(),
-      ),
+      this.createName(annTree, annName),
       this.convertName(args[1]),
       if (args.size() == 3) {
         Some(this.convertName(args[2]))
@@ -2124,7 +2131,10 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Definition {
     SkipAst.DConst(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers, ConstTarget()),
+        annotations => this.convertAnnotations(
+          modifiers,
+          TopLevelConstTarget(),
+        ),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => None(),
         deferred_ => this.convertModifier(modifiers, TokenKind.DEFERRED()),
@@ -2517,7 +2527,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Class_field {
     SkipAst.Class_const(
       SkipAst.Const_def{
-        annotations => this.convertAnnotations(modifiers, ConstTarget()),
+        annotations => this.convertAnnotations(modifiers, ClassConstTarget()),
         native_ => this.convertModifier(modifiers, TokenKind.NATIVE()),
         overridable_ => this.convertModifier(
           modifiers,

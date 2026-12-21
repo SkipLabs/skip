@@ -241,7 +241,8 @@ base class AnnotationTarget uses Equality {
   | FunTarget()
   | MethodTarget()
   | ClassTarget()
-  | ConstTarget()
+  | TopLevelConstTarget()
+  | ClassConstTarget()
   | ParamTarget()
   | TypeDefTarget()
 
@@ -249,7 +250,8 @@ base class AnnotationTarget uses Equality {
   | FunTarget() -> "a function"
   | MethodTarget() -> "a method"
   | ClassTarget() -> "a class"
-  | ConstTarget() -> "a constant"
+  | TopLevelConstTarget() -> "a top-level constant"
+  | ClassConstTarget() -> "a class constant"
   | ParamTarget() -> "a parameter"
   | TypeDefTarget() -> "a type definition"
 }
@@ -278,7 +280,8 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
     FunTarget(),
     MethodTarget(),
     ClassTarget(),
-    ConstTarget(),
+    TopLevelConstTarget(),
+    ClassConstTarget(),
   ];
   flag = AnnotationSpec{targets => callable};
   symbol = AnnotationSpec{params => Array[StringKind()], targets => callable};
@@ -300,7 +303,7 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
     ("@always_inline", flag),
     (
       "@base_required",
-      AnnotationSpec{targets => Array[MethodTarget(), ConstTarget()]},
+      AnnotationSpec{targets => Array[MethodTarget(), ClassConstTarget()]},
     ),
     ("@bind", symbol),
     ("@cpp_extern", exportSymbol),
@@ -431,21 +434,8 @@ fun annotationErrors(
   }
 }
 
-fun annotationError(pos: Pos, msg: String): never {
-  SkipError.error(FileRange{file => pos.file, range => pos.range}, msg)
-}
-
 fun hasBaseRequiredAnnotation(annotations: Annotations, _pos: Pos): Bool {
   annotations.contains("@base_required")
-}
-
-fun rejectBaseRequiredAnnotation(annotations: Annotations, pos: Pos): void {
-  if (annotations.contains("@base_required")) {
-    annotationError(
-      pos,
-      "@base_required is only valid on abstract static members in a trait",
-    )
-  }
 }
 
 fun hasTaggedIntAnnotation(annotations: Annotations): Bool {

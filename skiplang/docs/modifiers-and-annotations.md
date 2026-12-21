@@ -324,7 +324,10 @@ compiler keeps each annotation as its name and its typed arguments, so no
 reader parses strings back.
 
 `#forEachFunction (@name(...), ...)` matches functions whose annotation has the
-same name and the same arguments.
+same name and the same arguments. Query annotations passed to `#forEachFunction`
+are checked against `compilerAnnotations` as function annotations, so typos of
+compiler annotations (such as `@debbug`) or non-function compiler annotations
+are diagnosed rather than silently matching zero functions.
 
 ### Open annotation names and checks
 
