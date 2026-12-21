@@ -9,7 +9,6 @@ fun open(path: String, oflag: Int, mode: Int = 0): Int {
   internalOpen(path, oflag, mode)
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_try_open")
 @no_alloc
 private untracked native fun rawTryOpen(
@@ -28,7 +27,6 @@ untracked fun tryOpen(
   if (fd >= 0) Success(fd) else Failure(IO.Error(-fd))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_mkdir")
 @no_alloc
 private untracked native fun rawMkdir(path: String, mode: Int): Int;
@@ -39,7 +37,6 @@ untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_rename")
 @no_alloc
 private untracked native fun rawRename(oldpath: String, newpath: String): Int;
@@ -50,7 +47,6 @@ untracked fun rename{from: String, to: String}: Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_unlink")
 @no_alloc
 private untracked native fun rawUnlink(path: String): Int;
@@ -61,7 +57,6 @@ untracked fun unlink(path: String): Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_rmdir")
 @no_alloc
 private untracked native fun rawRmdir(path: String): Int;
@@ -74,7 +69,6 @@ untracked fun rmdir(path: String): Result<void, IO.Error> {
 
 private mutable class MkdtempErr(mutable errno: Int = 0)
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_mkdtemp_with_err")
 @alloc("bounded")
 private untracked native fun rawMkdtempWithErr(
@@ -195,7 +189,6 @@ untracked native fun getpid(): Int;
 @no_alloc
 untracked native fun kill(pid: Int, sig: Int): void;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_try_kill")
 @no_alloc
 private untracked native fun rawTryKill(pid: Int, sig: Int): Int;
@@ -206,7 +199,6 @@ untracked fun tryKill(pid: Int, sig: Int): Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_process_exists")
 @no_alloc
 private untracked native fun rawProcessExists(pid: Int): Int;
@@ -221,27 +213,22 @@ untracked fun processExists(pid: Int): Bool {
 @no_alloc
 private native fun rawSignalOsCode(portableCode: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_watch")
 @no_alloc
 private untracked native fun rawSignalWatch(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_unwatch")
 @no_alloc
 private untracked native fun rawSignalUnwatch(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_ignore")
 @no_alloc
 private untracked native fun rawSignalIgnore(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_take")
 @no_alloc
 private untracked native fun rawSignalTake(osSig: Int): Int;
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_signal_peek")
 @no_alloc
 private untracked native fun rawSignalPeek(osSig: Int): Int;
@@ -292,7 +279,6 @@ untracked fun peekSignal(sig: Signal): Bool {
   }
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_waitpid")
 @no_alloc
 private untracked native fun rawWaitpid(pid: Int, nohang: Bool): Int;
@@ -312,7 +298,6 @@ fun execvp(args: Array<String>): never {
   never
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_poll_timeout")
 @no_alloc
 private untracked native fun rawPoll(
@@ -1012,7 +997,6 @@ untracked fun spawnpEx(
   Success(mutable Process(pid))
 }
 
-@allow_tracked_call
 @cpp_extern("SKIP_posix_file_lock_acquire")
 @no_alloc
 private untracked native fun rawFileLockAcquire(
