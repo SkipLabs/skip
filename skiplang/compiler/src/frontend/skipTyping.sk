@@ -2914,7 +2914,7 @@ fun finish_call(
     acc,
     acc.lambda_list,
   );
-  check_call_class_tparams(acc, c.pos, base, c.last_tvar);
+  check_call_class_tparams(context, acc, c.pos, base, c.last_tvar);
   (acc, call)
 }
 
@@ -2950,6 +2950,116 @@ fun collect_call_tvar_ids(ty: N.Type_): Array<Int> {
   }
 }
 
+fun flip_call_variance(v: Ast.Variance): Ast.Variance {
+  v match {
+  | Ast.Vplus() -> Ast.Vminus()
+  | Ast.Vminus() -> Ast.Vplus()
+  | Ast.Vnone() -> Ast.Vnone()
+  }
+}
+
+fun compose_call_variance(
+  outer: Ast.Variance,
+  inner: Ast.Variance,
+): Ast.Variance {
+  (outer, inner) match {
+  | (Ast.Vnone(), _)
+  | (_, Ast.Vnone()) ->
+    Ast.Vnone()
+  | (Ast.Vplus(), v) -> v
+  | (Ast.Vminus(), v) -> flip_call_variance(v)
+  }
+}
+
+fun collect_class_targ_tvar_ids(
+  context: mutable SKStore.Context,
+  variance: Ast.Variance,
+  mode: N.Modality,
+  name: N.Name,
+  targs: Array<N.Type_>,
+): Array<Int> {
+  base_var = mode match {
+  | N.Mmutable _ -> Ast.Vnone()
+  | _ -> variance
+  };
+  cd = SkipNaming.getClassTypeInfo(context, name);
+  cd.tparams
+    .zip(targs)
+    .foldl(
+      (ids, tp_targ) -> {
+        (tp, targ) = tp_targ;
+        child_var = compose_call_variance(base_var, tp.i0);
+        ids.concat(collect_non_covariant_tvar_ids(context, child_var, targ))
+      },
+      (Array[] : Array<Int>),
+    )
+}
+
+/* Collects the ids of tvars appearing in `ty` at non-covariant positions
+ * relative to `variance` (i.e., contravariant or invariant positions when
+ * `variance` starts at `Vplus` for a parameter type).
+ *
+ * A class type parameter that occurs ONLY covariantly in parameter types
+ * (e.g. `FilterBox::create(_opt: ?Array<K>)` called with `None()`) is purely
+ * an input from the caller, so bottom `_` is a valid empty-input instantiation
+ * and must not be reported. By contrast, a contravariant (e.g. a callback
+ * parameter `(K, F) ~> Bool`) or invariant (e.g. `mutable Array<K>`)
+ * occurrence means the callee expects to produce or bidirectionally use `K`,
+ * where silently defaulting `K` to `_` causes runtime cast failures (#338). */
+fun collect_non_covariant_tvar_ids(
+  context: mutable SKStore.Context,
+  variance: Ast.Variance,
+  ty: N.Type_,
+): Array<Int> {
+  (_, ty_) = ty;
+  ty_ match {
+  | N.Tvar(id) ->
+    variance match {
+    | Ast.Vplus() -> Array[]
+    | Ast.Vminus()
+    | Ast.Vnone() ->
+      Array[id]
+    }
+  | N.Tapply(mode, name, tyl)
+  | N.Tpromoted(_, mode, _, _, name, tyl) ->
+    collect_class_targ_tvar_ids(context, variance, mode, name, tyl)
+  | N.Tfun(_, _, _, params, rty) ->
+    param_var = flip_call_variance(variance);
+    params
+      .foldl(
+        (ids, p) ->
+          ids.concat(collect_non_covariant_tvar_ids(context, param_var, p)),
+        (Array[] : Array<Int>),
+      )
+      .concat(collect_non_covariant_tvar_ids(context, variance, rty))
+  | N.Tlambda(_, _, _, t)
+  | N.Tawaitable(_, t)
+  | N.Tdefault(t)
+  | N.Tnamed(_, t) ->
+    collect_non_covariant_tvar_ids(context, variance, t)
+  | N.Tset(_, mode, _, interl) ->
+    interl.foldl(
+      (ids, elt) ->
+        ids.concat(
+          collect_class_targ_tvar_ids(
+            context,
+            variance,
+            mode,
+            elt.name,
+            elt.targs,
+          ),
+        ),
+      (Array[] : Array<Int>),
+    )
+  | N.Tanything()
+  | N.Tfrozen _
+  | N.TnonNullable _
+  | N.Tnever _
+  | N.Tparam _ ->
+    Array[]
+  }
+}
+
 /* Human-readable description of a call's callee, for diagnostics. */
 fun describe_call_callee(base: TAst.Expr): String {
   (_, (_, e__)) = base;
@@ -2967,12 +3077,14 @@ fun describe_call_callee(base: TAst.Expr): String {
  *
  * Naming a generic class at a call site (e.g. `EagerFilter::create(...)`)
  * instantiates its type parameters as fresh tvars that the call's arguments
- * must constrain. A class type parameter that appears in the callee's
- * parameter types but not in its return type can only be constrained by the
- * arguments themselves, so once the call's constraints are solved an unbound
- * one can never be pinned down by later context: report it instead of
- * silently defaulting it to the bottom type `_`, which surfaces far away as
- * a confusing runtime cast failure (#338).
+ * must constrain. A class type parameter that appears in a non-covariant
+ * (contravariant or invariant) position of the callee's parameter types —
+ * e.g. a callback parameter `(K, F) ~> Bool` or a `mutable Array<K>` — and
+ * not in its return type can only be constrained by the arguments themselves,
+ * so once the call's constraints are solved an unbound one can never be pinned
+ * down by later context: report it instead of silently defaulting it to the
+ * bottom type `_`, which surfaces far away as a confusing runtime cast
+ * failure (#338).
  *
  * Only static calls (`ClassName::method(...)`) are checked: for instance
  * method calls the class tvars come from the receiver expression, where
@@ -2980,12 +3092,16 @@ fun describe_call_callee(base: TAst.Expr): String {
  * are intentional and must keep compiling.
  *
  * Deliberately out of scope, to preserve intentional bottom inference:
+ * - class type parameters that occur ONLY covariantly in parameter types
+ *   (e.g. `FilterBox::create(_opt: ?Array<K>)` called with `None()` or
+ *   `Array[]`, where `_` is the exact empty-input instantiation),
  * - class type parameters that also appear in the return type (an enclosing
  *   annotation may still constrain them after the call),
  * - function (non-class) type parameters,
  * - constructor calls,
  * - tvars created before this call (watermark `last_tvar`). */
 fun check_call_class_tparams(
+  context: mutable SKStore.Context,
   acc: TUtils.Acc,
   pos: FileRange,
   base: TAst.Expr,
@@ -2996,7 +3112,8 @@ fun check_call_class_tparams(
   Types.unfold_type(acc.subst, TAstUtils.get_type(base)) match {
   | (_, N.Tfun(_, _, _, params, rty)) ->
     param_ids = params.foldl(
-      (ids, p) -> ids.concat(collect_call_tvar_ids(p)),
+      (ids, p) ->
+        ids.concat(collect_non_covariant_tvar_ids(context, Ast.Vplus(), p)),
       (Array[] : Array<Int>),
     );
     result_ids = collect_call_tvar_ids(rty);
