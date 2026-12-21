@@ -132,27 +132,44 @@ mutable class TestSuiteStats(
   }
 }
 
+private fun isIllegalXmlChar(c: Char): Bool {
+  code = c.code();
+  (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D) ||
+    (code >= 0xD800 && code <= 0xDFFF) ||
+    code == 0xFFFE ||
+    code == 0xFFFF
+}
+
 private fun requiresEscapeXmlText(c: Char): Bool {
-  c == '<' || c == '>'
+  c == '<' || c == '>' || c == '&' || isIllegalXmlChar(c)
 }
 
 private fun escapeXmlTextChar(c: Char): String {
   c match {
   | '<' -> "&lt;"
   | '>' -> "&gt;"
+  | '&' -> "&amp;"
+  | _ if (isIllegalXmlChar(c)) -> ""
   | _ -> c.toString()
   }
 }
 
 private fun requiresEscapeXmlAttr(c: Char): Bool {
-  c == '"' || c == '\'' || c == '&' || requiresEscapeXmlText(c)
+  c == '"' ||
+    c == '\'' ||
+    c == '\n' ||
+    c == '\r' ||
+    c == '\t' ||
+    requiresEscapeXmlText(c)
 }
 
 private fun escapeXmlAttrChar(c: Char): String {
   c match {
-  | '"' -> "&quote;"
+  | '"' -> "&quot;"
   | '\'' -> "&apos;"
-  | '&' -> "&amp;"
+  | '\n' -> "&#10;"
+  | '\r' -> "&#13;"
+  | '\t' -> "&#9;"
   | _ -> escapeXmlTextChar(c)
   }
 }
