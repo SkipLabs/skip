@@ -1043,7 +1043,13 @@ fun inherit_class(
   tparams = parent_class.tparams.map(AU.tparam_id);
   subst = AU.make_subst(parent_pos, tparams, type_arguments);
   parent_extends = parent_class.extends_;
-  parent_uses = parent_class.use;
+  parent_uses = if (cd.kind is A.KTrait()) {
+    parent_class.use
+  } else {
+    parent_class.use.filter(up ->
+      should_inherit_parent_use(context, parent_class, up)
+    )
+  };
   parent_methods = parent_class.methods;
   parent_consts = parent_class.consts;
   depth = inherit_depth(parent_class.depth, cd.depth);
@@ -1252,6 +1258,493 @@ fun inherit_uses(
       p
     })
     .concat(cd.use)
+}
+
+/* Variance position for checking whether a trait uses `inst` covariantly or
+ * invariantly. A base class `B uses Tr` satisfies `Tr` with `inst = B`, so
+ * subclasses `C extends B` soundly inherit `C <: Tr` only when `Tr` uses
+ * `inst` purely contravariantly (e.g. `Equality`, `Orderable`) or when `B`
+ * preserves `this` at every non-contravariant `inst` position. */
+base class InstPosition {
+  children =
+  | InstCovariant()
+  | InstContravariant()
+  | InstInvariant()
+
+  fun flip(): InstPosition
+  | InstCovariant() -> InstContravariant()
+  | InstContravariant() -> InstCovariant()
+  | InstInvariant() -> InstInvariant()
+
+  fun isNonContravariant(): Bool
+  | InstContravariant() -> false
+  | InstCovariant()
+  | InstInvariant() ->
+    true
+
+  fun combineTparamVariance(var: A.Variance): InstPosition {
+    (var, this) match {
+    | (A.Vnone(), _)
+    | (_, InstInvariant()) ->
+      InstInvariant()
+    | (A.Vplus(), _) -> this
+    | (A.Vminus(), _) -> this.flip()
+    }
+  }
+}
+
+fun maybe_expand_type_alias(
+  context: mutable SKStore.Context,
+  tn: A.Type_name,
+  args: Array<A.Type_>,
+  fr: FileRange,
+  visited: SSet,
+): ?(A.Type_, SSet) {
+  cname = tn match {
+  | A.Tclass(n) -> n.i1
+  | A.Tmodule_class(_, mn, cn) -> mn.i1 + "." + cn.i1
+  | A.Tparam _
+  | A.Tmacro _ ->
+    return None()
+  };
+  if (visited.contains(cname)) return None();
+  GlobalEnv.getType(context, cname) match {
+  | Some(tyd) if (tyd.tparams.size() == args.size()) ->
+    tparams = tyd.tparams.map(AU.tparam_name);
+    subst = AU.make_name_subst(fr, tparams, args);
+    Some((AU.type_subst(subst, tyd.body), visited.set(cname)))
+  | _ -> None()
+  }
+}
+
+fun type_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  pos: InstPosition,
+  ty: A.Type_,
+  visited: SSet = SSet[],
+): Bool {
+  (fr, ty_) = ty;
+  ty_ match {
+  | A.Tany()
+  | A.Tunder()
+  | A.Tthis()
+  | A.Tfrozen()
+  | A.TnonNullable()
+  | A.Tnever()
+  | A.Tabstract _ ->
+    false
+  | A.Tinst() -> pos.isNonContravariant()
+  | A.Tapply(tn, args) ->
+    if (args.isEmpty()) {
+      maybe_expand_type_alias(context, tn, args, fr, visited) match {
+      | Some((expanded, next_visited)) ->
+        type_has_non_contra_inst(context, pos, expanded, next_visited)
+      | None() -> false
+      }
+    } else {
+      tapply_has_non_contra_inst(context, pos, fr, tn, args, visited)
+    }
+  | A.Ttuple(tyl) ->
+    tyl.any(t -> type_has_non_contra_inst(context, pos, t, visited))
+  | A.Tfun(_, params, ret) ->
+    flipped = pos.flip();
+    params.any(t -> type_has_non_contra_inst(context, flipped, t, visited)) ||
+      type_has_non_contra_inst(context, pos, ret, visited)
+  | A.Tmutable(inner) ->
+    // `mutable C<T>` makes C's type arguments invariant, while `mutable inst`
+    // preserves the outer variance of `inst` itself (`mutable C <: mutable B`).
+    inner.i1 match {
+    | A.Tinst() -> pos.isNonContravariant()
+    | A.Tapply(tn, args) ->
+      maybe_expand_type_alias(context, tn, args, inner.i0, visited) match {
+      | Some((expanded, next_visited)) ->
+        type_has_non_contra_inst(
+          context,
+          pos,
+          (fr, A.Tmutable(expanded)),
+          next_visited,
+        )
+      | None() ->
+        args.any(t ->
+          type_has_non_contra_inst(context, InstInvariant(), t, visited)
+        )
+      }
+    | _ -> type_has_non_contra_inst(context, InstInvariant(), inner, visited)
+    }
+  | A.Treadonly(inner)
+  | A.Tawaitable(inner) ->
+    type_has_non_contra_inst(context, pos, inner, visited)
+  }
+}
+
+fun tapply_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  pos: InstPosition,
+  fr: FileRange,
+  tn: A.Type_name,
+  args: Array<A.Type_>,
+  visited: SSet,
+): Bool {
+  maybe_expand_type_alias(context, tn, args, fr, visited) match {
+  | Some((expanded, next_visited)) ->
+    return type_has_non_contra_inst(context, pos, expanded, next_visited)
+  | None() -> void
+  };
+  target_opt = tn match {
+  | A.Tclass(n) -> GlobalEnv.getClass(context, n.i1)
+  | A.Tmodule_class(_, mn, cn) ->
+    GlobalEnv.getClass(context, mn.i1 + "." + cn.i1)
+  | A.Tparam _
+  | A.Tmacro _ ->
+    None()
+  };
+  target_opt match {
+  | Some(target_cd) if (target_cd.tparams.size() == args.size()) ->
+    Range(0, args.size()).any(i -> {
+      (var, _, _, _) = target_cd.tparams[i];
+      arg_pos = pos.combineTparamVariance(var);
+      type_has_non_contra_inst(context, arg_pos, args[i], visited)
+    })
+  | _ ->
+    args.any(t ->
+      type_has_non_contra_inst(context, InstInvariant(), t, visited)
+    )
+  }
+}
+
+fun whenclauses_have_non_contra_inst(
+  context: mutable SKStore.Context,
+  wcs: Array<A.When_type_clause>,
+): Bool {
+  wcs.any(wc ->
+    type_has_non_contra_inst(context, InstInvariant(), wc.i0) ||
+      wc.i1.any(t -> type_has_non_contra_inst(context, InstInvariant(), t))
+  )
+}
+
+fun method_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  met: A.Method_def,
+): Bool {
+  met.params.any(p ->
+    type_has_non_contra_inst(context, InstContravariant(), p.type)
+  ) ||
+    type_has_non_contra_inst(context, InstCovariant(), met.return_) ||
+    whenclauses_have_non_contra_inst(context, met.whenparams)
+}
+
+fun param_inst_position(par: A.Parameter): InstPosition {
+  if (par.mutable_.isSome()) InstInvariant() else InstCovariant()
+}
+
+fun cla_tyd_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  body: A.Cla_tyd,
+): Bool {
+  body match {
+  | A.TydDefined(ty) -> type_has_non_contra_inst(context, InstInvariant(), ty)
+  | A.TydAbstract(constraint_opt, default_opt) ->
+    constraint_opt.maybe(false, ty ->
+      type_has_non_contra_inst(context, InstCovariant(), ty)
+    ) ||
+      default_opt.maybe(false, ty ->
+        type_has_non_contra_inst(context, InstInvariant(), ty)
+      )
+  }
+}
+
+fun trait_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  tc: A.Class_def,
+): Bool {
+  if (!(tc.kind is A.KTrait())) return false;
+  has_param = tc.params.transformClassParams(
+    cp ->
+      cp.params.any(p ->
+        type_has_non_contra_inst(context, param_inst_position(p), p.type)
+      ),
+    false,
+  );
+  has_param ||
+    tc.consts.any((_, con) ->
+      type_has_non_contra_inst(context, InstCovariant(), con.type)
+    ) ||
+    tc.types.any((_, tyd) -> cla_tyd_has_non_contra_inst(context, tyd.body)) ||
+    tc.methods.any((_, met) -> method_has_non_contra_inst(context, met))
+}
+
+fun trait_name_has_non_contra_inst(
+  context: mutable SKStore.Context,
+  name: A.Name,
+): Bool {
+  maybeGetClass(context, name.i1) match {
+  | Some(tc) -> trait_has_non_contra_inst(context, tc)
+  | None() -> false
+  }
+}
+
+fun params_preserve_this_for_inst<T>(
+  p1: Parameters<T>,
+  p2: Parameters<T>,
+  f: (T, T) -> Bool,
+): Bool {
+  (p1, p2) match {
+  | (Positional(a1), Positional(a2)) ->
+    a1.size() == a2.size() && Range(0, a1.size()).all(i -> f(a1[i], a2[i]))
+  | (Named(m1), Named(m2)) ->
+    m1.size() == m2.size() &&
+      m1.all((k, v1) -> m2.maybeGet(k).maybe(false, v2 -> f(v1, v2)))
+  | (Mixed(pos1, nam1, _), Mixed(pos2, nam2, _)) ->
+    pos1.size() == pos2.size() &&
+      nam1.size() == nam2.size() &&
+      Range(0, pos1.size()).all(i -> f(pos1[i], pos2[i])) &&
+      nam1.all((k, v1) -> nam2.maybeGet(k).maybe(false, v2 -> f(v1, v2)))
+  | _ -> false
+  }
+}
+
+fun type_preserves_this_for_inst(
+  context: mutable SKStore.Context,
+  pos: InstPosition,
+  trait_ty: A.Type_,
+  parent_ty: A.Type_,
+  visited: SSet = SSet[],
+): Bool {
+  if (!type_has_non_contra_inst(context, pos, trait_ty, visited)) {
+    return true
+  };
+  if (parent_ty.i1 is A.Tnever() && pos is InstCovariant()) return true;
+  (trait_ty.i1, parent_ty.i1) match {
+  | (A.Tinst(), A.Tthis()) -> true
+  | (A.Tmutable(t_inner), A.Tmutable(p_inner)) ->
+    (t_inner.i1, p_inner.i1) match {
+    | (A.Tinst(), A.Tthis()) -> true
+    | (A.Tinst(), A.Tnever()) if (pos is InstCovariant()) -> true
+    | (A.Tapply(tn1, args1), A.Tapply(tn2, args2)) ->
+      maybe_expand_type_alias(context, tn1, args1, t_inner.i0, visited) match {
+      | Some((exp1, nv)) ->
+        type_preserves_this_for_inst(
+          context,
+          pos,
+          (trait_ty.i0, A.Tmutable(exp1)),
+          parent_ty,
+          nv,
+        )
+      | None() ->
+        maybe_expand_type_alias(
+          context,
+          tn2,
+          args2,
+          p_inner.i0,
+          visited,
+        ) match {
+        | Some((exp2, nv)) ->
+          type_preserves_this_for_inst(
+            context,
+            pos,
+            trait_ty,
+            (parent_ty.i0, A.Tmutable(exp2)),
+            nv,
+          )
+        | None() ->
+          args1.size() == args2.size() &&
+            Range(0, args1.size()).all(i ->
+              type_preserves_this_for_inst(
+                context,
+                InstInvariant(),
+                args1[i],
+                args2[i],
+                visited,
+              )
+            )
+        }
+      }
+    | _ ->
+      type_preserves_this_for_inst(
+        context,
+        InstInvariant(),
+        t_inner,
+        p_inner,
+        visited,
+      )
+    }
+  | (A.Treadonly(t_inner), A.Treadonly(p_inner)) ->
+    type_preserves_this_for_inst(context, pos, t_inner, p_inner, visited)
+  | (A.Treadonly(t_inner), A.Tmutable(p_inner)) if (pos is InstCovariant()) ->
+    type_preserves_this_for_inst(context, pos, t_inner, p_inner, visited)
+  | (A.Treadonly(t_inner), _) if (pos is InstCovariant()) ->
+    type_preserves_this_for_inst(context, pos, t_inner, parent_ty, visited)
+  | (A.Tawaitable(t_inner), A.Tawaitable(p_inner)) ->
+    type_preserves_this_for_inst(context, pos, t_inner, p_inner, visited)
+  | (A.Ttuple(tyl1), A.Ttuple(tyl2)) ->
+    tyl1.size() == tyl2.size() &&
+      Range(0, tyl1.size()).all(i ->
+        type_preserves_this_for_inst(context, pos, tyl1[i], tyl2[i], visited)
+      )
+  | (A.Tfun(_, params1, ret1), A.Tfun(_, params2, ret2)) ->
+    flipped = pos.flip();
+    params_preserve_this_for_inst(params1, params2, (t1, t2) ->
+      type_preserves_this_for_inst(context, flipped, t1, t2, visited)
+    ) && type_preserves_this_for_inst(context, pos, ret1, ret2, visited)
+  | (A.Tapply(tn1, args1), _) ->
+    maybe_expand_type_alias(context, tn1, args1, trait_ty.i0, visited) match {
+    | Some((exp1, nv)) ->
+      return type_preserves_this_for_inst(context, pos, exp1, parent_ty, nv)
+    | None() -> void
+    };
+    parent_ty.i1 match {
+    | A.Tapply(tn2, args2) ->
+      maybe_expand_type_alias(
+        context,
+        tn2,
+        args2,
+        parent_ty.i0,
+        visited,
+      ) match {
+      | Some((exp2, nv)) ->
+        return type_preserves_this_for_inst(context, pos, trait_ty, exp2, nv)
+      | None() -> void
+      };
+      if (args1.size() != args2.size()) return false;
+      target_opt = tn1 match {
+      | A.Tclass(n) -> GlobalEnv.getClass(context, n.i1)
+      | A.Tmodule_class(_, mn, cn) ->
+        GlobalEnv.getClass(context, mn.i1 + "." + cn.i1)
+      | A.Tparam _
+      | A.Tmacro _ ->
+        None()
+      };
+      target_opt match {
+      | Some(target_cd) if (target_cd.tparams.size() == args1.size()) ->
+        Range(0, args1.size()).all(i -> {
+          (var, _, _, _) = target_cd.tparams[i];
+          arg_pos = pos.combineTparamVariance(var);
+          type_preserves_this_for_inst(
+            context,
+            arg_pos,
+            args1[i],
+            args2[i],
+            visited,
+          )
+        })
+      | _ ->
+        Range(0, args1.size()).all(i ->
+          type_preserves_this_for_inst(
+            context,
+            InstInvariant(),
+            args1[i],
+            args2[i],
+            visited,
+          )
+        )
+      }
+    | _ -> false
+    }
+  | _ -> false
+  }
+}
+
+fun parent_preserves_this_for_trait(
+  context: mutable SKStore.Context,
+  parent_class: A.Class_def,
+  tc: A.Class_def,
+): Bool {
+  params_ok = tc.params match {
+  | A.NoParams()
+  | A.NativeConstruct _ ->
+    true
+  | A.HasParams(tcp) ->
+    has_non_contra_param = tcp.params.any(p ->
+      type_has_non_contra_inst(context, param_inst_position(p), p.type)
+    );
+    if (!has_non_contra_param) true else {
+      parent_class.params match {
+      | A.HasParams(pcp) ->
+        params_preserve_this_for_inst(tcp.params, pcp.params, (tp, pp) ->
+          type_preserves_this_for_inst(
+            context,
+            param_inst_position(tp),
+            tp.type,
+            pp.type,
+          )
+        )
+      | A.NoParams()
+      | A.NativeConstruct _ ->
+        false
+      }
+    }
+  };
+  if (!params_ok) return false;
+
+  consts_ok = tc.consts.all((name, con) ->
+    if (!type_has_non_contra_inst(context, InstCovariant(), con.type)) {
+      true
+    } else {
+      parent_class.consts.maybeGet(name).maybe(false, pcon ->
+        type_preserves_this_for_inst(
+          context,
+          InstCovariant(),
+          con.type,
+          pcon.type,
+        )
+      )
+    }
+  );
+  if (!consts_ok) return false;
+
+  types_ok = tc.types.all((name, tyd) ->
+    if (!cla_tyd_has_non_contra_inst(context, tyd.body)) true else {
+      parent_class.types.maybeGet(name).maybe(false, ptyd ->
+        (tyd.body, ptyd.body) match {
+        | (A.TydDefined(t1), A.TydDefined(t2)) ->
+          type_preserves_this_for_inst(context, InstInvariant(), t1, t2)
+        | (A.TydAbstract(Some(c1), _), A.TydDefined(t2)) ->
+          type_preserves_this_for_inst(context, InstCovariant(), c1, t2)
+        | (A.TydAbstract(Some(c1), _), A.TydAbstract(Some(c2), _)) ->
+          type_preserves_this_for_inst(context, InstCovariant(), c1, c2)
+        | _ -> false
+        }
+      )
+    }
+  );
+  if (!types_ok) return false;
+
+  tc.methods.all((name, met) ->
+    if (!method_has_non_contra_inst(context, met)) true else {
+      if (whenclauses_have_non_contra_inst(context, met.whenparams)) {
+        false
+      } else {
+        parent_class.methods.maybeGet(name).maybe(false, pmet ->
+          params_preserve_this_for_inst(met.params, pmet.params, (tp, pp) ->
+            type_preserves_this_for_inst(
+              context,
+              InstContravariant(),
+              tp.type,
+              pp.type,
+            )
+          ) &&
+            type_preserves_this_for_inst(
+              context,
+              InstCovariant(),
+              met.return_,
+              pmet.return_,
+            )
+        )
+      }
+    }
+  )
+}
+
+fun should_inherit_parent_use(
+  context: mutable SKStore.Context,
+  parent_class: A.Class_def,
+  up: A.Parent,
+): Bool {
+  (tc_cident, _) = up.parent;
+  tc_name = make_class_name(tc_cident);
+  tc_class = getClass(context, tc_name);
+  !trait_has_non_contra_inst(context, tc_class) ||
+    parent_preserves_this_for_trait(context, parent_class, tc_class)
 }
 
 fun verify_methods_and_consts(cd: A.Class_def): void {

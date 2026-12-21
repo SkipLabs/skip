@@ -294,7 +294,7 @@ Variance checking is bypassed inside `mutable` methods, and `static` methods ign
 | --- | --- |
 | `?T` | Sugar for `Option<T>` (`Some(x)` / `None()`). |
 | `this` | Dynamic receiver type (covariant self type in class/trait). |
-| `inst` | Valid **only inside a `trait`**; substituted with the using class (use in contravariant positions like `fun ==(other: inst): Bool`). |
+| `inst` | Valid **only inside a `trait`**; substituted with the using class. Traits using `inst` purely contravariantly (e.g. `Equality`, `Orderable`) are inherited by subclasses of a `base class`; traits using `inst` covariantly or invariantly (e.g. `FromIterator`, `Shrinkable`) are satisfied by the `base class` itself and are inherited by subclasses only when the base class preserves `this` in those positions (or the subclass explicitly `uses` the trait). |
 | `_` | Fresh anonymous type parameter in signatures; inferred type wildcard in type arguments/annotations. |
 
 ### Mutability, `readonly`, `frozen` & `const`

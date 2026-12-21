@@ -1,0 +1,22 @@
+trait Cloner {
+  fun make(): inst;
+}
+
+base class MyList uses Cloner {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int)
+
+  fun make(): MyList {
+    MyCons(42)
+  }
+}
+
+fun callMake<C: Cloner>(x: C): C {
+  x.make()
+}
+
+fun main(): void {
+  n: MyNil = callMake(MyNil("ok"));
+  print_string(n.msg)
+}

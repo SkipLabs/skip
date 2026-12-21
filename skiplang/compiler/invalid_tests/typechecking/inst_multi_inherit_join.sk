@@ -1,0 +1,34 @@
+trait Cloner {
+  fun make(): inst;
+}
+
+base class B1 uses Cloner {
+  fun make(): B1 {
+    OnlyB1()
+  }
+}
+
+base class B2 {
+  fun b2Only(): String;
+}
+
+class OnlyB1() extends B1
+class Both1() extends B1, B2 {
+  fun b2Only(): String {
+    "1"
+  }
+}
+class Both2() extends B1, B2 {
+  fun b2Only(): String {
+    "2"
+  }
+}
+
+fun callMake<C: Cloner>(x: C): C {
+  x.make()
+}
+
+fun main(): void {
+  x = if (true) Both1() else Both2();
+  print_string(callMake(x).b2Only())
+}

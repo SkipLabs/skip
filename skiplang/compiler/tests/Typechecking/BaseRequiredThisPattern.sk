@@ -1,0 +1,55 @@
+module Typechecking_BaseRequiredThisPattern;
+
+// Sound pattern: trait declares `inst`, base class implementation uses `this`.
+// The compiler re-checks the body for each concrete child.
+trait Factory<+T> {
+  @base_required
+  static fun make(value: T): inst;
+}
+
+base class Boxed<+T> uses Factory<T> {
+  children =
+  | Empty()
+  | Full(T)
+
+  static overridable fun make(value: T): this {
+    _ = value;
+    Empty()
+  }
+}
+
+extension class Empty {
+  static fun make(value: T): this {
+    _ = value;
+    Empty()
+  }
+}
+
+extension class Full {
+  static fun make(value: T): this {
+    Full(value)
+  }
+}
+
+fun build<T, C: Factory<T>>(cls: Class<C>, value: T): C {
+  cls::make(value)
+}
+
+fun buildBase<T, C: Factory<T>>(cls: Base<C>, value: T): C {
+  cls::make(value)
+}
+
+@exptest
+fun main(): void {
+  b = build(Boxed, 42);
+  _ = b;
+  e = build(Empty, 42);
+  _ = e;
+  f = build(Full, 42);
+  _ = f;
+  b2 = buildBase(Boxed, 42);
+  _ = b2;
+  print_string("Pass")
+}
+
+module end;

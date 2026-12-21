@@ -1,0 +1,33 @@
+File "invalid_tests/typechecking/inst_callback_covariant_base_class.sk", line 22, characters 3-5:
+Constraint not satisfied
+20 |
+21 | fun main(): void {
+22 |   run(MyNil("ok"), (n: MyNil) -> print_string(n.msg))
+   |   ^^^
+23 | }
+
+File "invalid_tests/typechecking/inst_callback_covariant_base_class.sk", line 22, characters 7-17:
+The type: MyNil
+20 |
+21 | fun main(): void {
+22 |   run(MyNil("ok"), (n: MyNil) -> print_string(n.msg))
+   |       ^^^^^^^^^^^
+23 | }
+
+File "invalid_tests/typechecking/inst_callback_covariant_base_class.sk", line 17, characters 12-23:
+Is not a subtype of: CallbackUser
+15 | }
+16 |
+17 | fun run<C: CallbackUser>(x: C, f: C -> void): void {
+   |            ^^^^^^^^^^^^
+18 |   x.withSelf(f)
+
+File "invalid_tests/typechecking/inst_callback_covariant_base_class.sk", line 22, characters 7-17:
+Base class 'MyList' uses 'CallbackUser', but subclass 'MyNil' does not inherit it because 'CallbackUser' uses 'inst' in a covariant or invariant position and 'MyList' does not preserve 'this'.
+To fix this, upcast to 'MyList', preserve 'this' in 'MyList', or declare 'uses CallbackUser' on 'MyNil'.
+20 |
+21 | fun main(): void {
+22 |   run(MyNil("ok"), (n: MyNil) -> print_string(n.msg))
+   |       ^^^^^^^^^^^
+23 | }
+

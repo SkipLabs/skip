@@ -1,0 +1,33 @@
+File "invalid_tests/typechecking/inst_return_base_class_instance.sk", line 20, characters 14-21:
+Constraint not satisfied
+18 |
+19 | fun main(): void {
+20 |   n: MyNil = callMake(MyNil("ok"));
+   |              ^^^^^^^^
+21 |   print_string(n.msg)
+
+File "invalid_tests/typechecking/inst_return_base_class_instance.sk", line 20, characters 23-33:
+The type: MyNil
+18 |
+19 | fun main(): void {
+20 |   n: MyNil = callMake(MyNil("ok"));
+   |                       ^^^^^^^^^^^
+21 |   print_string(n.msg)
+
+File "invalid_tests/typechecking/inst_return_base_class_instance.sk", line 15, characters 17-22:
+Is not a subtype of: Cloner
+13 | }
+14 |
+15 | fun callMake<C: Cloner>(x: C): C {
+   |                 ^^^^^^
+16 |   x.make()
+
+File "invalid_tests/typechecking/inst_return_base_class_instance.sk", line 20, characters 23-33:
+Base class 'MyList' uses 'Cloner', but subclass 'MyNil' does not inherit it because 'Cloner' uses 'inst' in a covariant or invariant position and 'MyList' does not preserve 'this'.
+To fix this, upcast to 'MyList', preserve 'this' in 'MyList', or declare 'uses Cloner' on 'MyNil'.
+18 |
+19 | fun main(): void {
+20 |   n: MyNil = callMake(MyNil("ok"));
+   |                       ^^^^^^^^^^^
+21 |   print_string(n.msg)
+

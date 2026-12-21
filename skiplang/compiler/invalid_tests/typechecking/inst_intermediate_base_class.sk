@@ -1,0 +1,22 @@
+trait Cloner {
+  fun make(): inst;
+}
+
+base class Base1 uses Cloner {
+  fun make(): Base1 {
+    Leaf1()
+  }
+}
+
+base class Base2 extends Base1
+class Leaf1() extends Base1
+class Leaf2(msg: String) extends Base2
+
+fun callMake<C: Cloner>(x: C): C {
+  x.make()
+}
+
+fun main(): void {
+  b2: Base2 = callMake((Leaf2("ok") : Base2));
+  _ = b2
+}

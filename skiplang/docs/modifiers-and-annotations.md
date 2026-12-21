@@ -448,6 +448,15 @@ base class Boxed<+T> uses Factory<T> {
 }
 ```
 
+When a trait returns `inst` (directly or nested, e.g. `Vector<inst>`),
+`Boxed<T>` satisfies `Factory<T>` (`build(Boxed, 42)`), while subclasses
+(`Empty`, `Full`) do **not** automatically inherit `Factory<T>` because
+`Boxed::make` returns `Boxed<T>` rather than each child's own type. To make
+subclasses inherit `Factory<T>` as well, preserve `this` in the return type
+(e.g. `static overridable fun make(value: T): this`) and override per child so
+the compiler re-checks every subclass against its own `this` (or explicitly
+declare `uses Factory<T>` on the child).
+
 **Constraints and inheritance rules:**
 
 - Only valid on an abstract, non-`deferred`, non-`private` `static fun` or

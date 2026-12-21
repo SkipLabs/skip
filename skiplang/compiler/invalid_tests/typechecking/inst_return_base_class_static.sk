@@ -1,0 +1,23 @@
+trait MyFromIter<+T> {
+  static fun fromIter(x: T): inst;
+}
+
+base class MyList<+T> uses MyFromIter<T> {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int, tail: MyList<T>)
+
+  static fun fromIter(x: T): MyList<T> {
+    _ = x;
+    MyCons(42, MyNil("ok"))
+  }
+}
+
+fun build<T, C: MyFromIter<T>>(cls: Concrete<C>, x: T): C {
+  cls::fromIter(x)
+}
+
+fun main(): void {
+  n: MyNil<Int> = build(MyNil, 1);
+  print_string(n.msg)
+}

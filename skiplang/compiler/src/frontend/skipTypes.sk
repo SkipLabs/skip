@@ -2044,13 +2044,24 @@ fun join_(
     tparams = join_set_tparams(var1, tparams1, var2, tparams2);
     all_ktype_1 = all_ktype(elts1);
     all_ktype_2 = all_ktype(elts2);
-    tyl3 = {
+    (!acc, tyl3) = {
       if (all_ktype_1 && all_ktype_2) {
-        elts
+        (acc, elts)
       } else if ((all_ktype_1 || all_ktype_2) && env.solving_constraints) {
-        elts
+        (acc, elts)
       } else {
-        drop_extraneous_ktype(context, elts)
+        dropped = drop_extraneous_ktype(context, elts);
+        restore_unique_kbase_traits(
+          context,
+          next_id,
+          env,
+          acc,
+          pos,
+          var,
+          mode,
+          dropped,
+          visited,
+        )
       }
     };
     if (tyl3.isEmpty()) throw exn;
@@ -2218,6 +2229,105 @@ fun drop_extraneous_ktype(
     | A.KTrait() -> kbases_implement.contains(elt.name.i1)
     }
   })
+}
+
+/* When a covariant join widens distinct subtypes up to a unique minimal KBase
+ * (e.g. joining MyNil and MyCons to MyList, or Some and None to Option),
+ * traits with non-contravariant `inst` that were intentionally omitted from
+ * the children's `use` lists are valid on the joined KBase itself. Restore
+ * any missing traits from that unique minimal KBase's `use` list.
+ *
+ * Only runs when `elts[0]` is a KBase and every other KBase in `elts` is an
+ * ancestor of `elts[0]`, so joining unrelated multiple-inheritance bases
+ * `B1 & B2` never falsely claims a trait that only `B1` implements. */
+fun restore_unique_kbase_traits(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  env: Env,
+  acc: Acc,
+  pos: FileRange,
+  variance: N.Variance,
+  mode: N.Modality,
+  elts: Array<N.InterElt>,
+  visited: SSet,
+): (Acc, Array<N.InterElt>) {
+  if (!(variance is A.Vplus()) || elts.isEmpty()) return (acc, elts);
+  top = elts[0];
+  if (!(top.kind is A.KBase())) return (acc, elts);
+
+  cd = SkipNaming.getClassTypeInfo(context, top.name);
+  if (cd.use.isEmpty() || has_looped_promotion(env, cd.name)) {
+    return (acc, elts)
+  };
+
+  isUniqueMinimal = elts.all(e ->
+    e.kind match {
+    | A.KClass() -> false
+    | A.KTrait() -> true
+    | A.KBase() ->
+      e.name.i1 == top.name.i1 || cd.extends_.maybeGetName(e.name).isSome()
+    }
+  );
+  if (!isUniqueMinimal) return (acc, elts);
+
+  existingTraits = mutable Set[];
+  for (e in elts) {
+    if (e.kind is A.KTrait()) existingTraits.insert(e.name.i1)
+  };
+
+  tparams = cd.tparams.map(N.tparam_ident);
+  subst_tparams = N.make_subst(pos, tparams, top.targs);
+  parent_tenv = env with {promoted => env.promoted.set(cd.name.i1)};
+  tsubst = t -> N.type_subst(freeze, subst_tparams, env.tparam_constraints, t);
+
+  added = mutable Vector[];
+  seenAdded = mutable Set[];
+  hasDup = false;
+  for ((name, targa, info) in cd.use) {
+    if (existingTraits.contains(name.i1)) continue;
+    // Only restore traits with non-contravariant `inst`: other traits are
+    // already inherited by subclasses, so their absence here means
+    // `join_set_plus_plus` intentionally dropped them (e.g. unsatisfied
+    // conditional `uses`).
+    if (!SkipInherit.trait_name_has_non_contra_inst(context, name)) continue;
+    !targa = targa.map(tsubst);
+    conditions = info.conditions.map(wca ->
+      wca.map(wc -> {
+        lhs = tsubst(wc.i0);
+        rhs = wc.i1.map(tsubst);
+        (lhs, rhs)
+      })
+    );
+    elt = make_promoted_elt(context, name, targa, conditions);
+    promoted = promote_inter_elt(
+      context,
+      parent_tenv,
+      variance,
+      mode,
+      acc.subst,
+      elt,
+    );
+    if (!validConditions(context, next_id, env, acc, promoted, visited)) {
+      continue
+    };
+    !promoted.conditions = satisfyCondition(promoted.conditions);
+    if (seenAdded.contains(name.i1)) !hasDup = true else {
+      seenAdded.insert(name.i1)
+    };
+    added.push(promoted)
+  };
+  if (added.isEmpty()) return (acc, elts);
+
+  fullElts = mutable Vector[];
+  elts.each(fullElts.push);
+  added.each(fullElts.push);
+  fullElts.sortBy(x ~> Orderable.create(x, compare_set_elt));
+  result = fullElts.toArray();
+  if (!hasDup) {
+    (acc, result)
+  } else {
+    uniq_join(context, next_id, env, acc, result, visited)
+  }
 }
 
 fun promote_tpromoted(

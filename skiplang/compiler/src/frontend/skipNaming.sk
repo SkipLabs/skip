@@ -2521,7 +2521,11 @@ fun make_extends(
     wcarr = par.conditions.map(wc -> when_clause(context, acc, env, wc));
 
     wckey = N.WhenclauseKey(wcarr);
-    effective_source = if (has_tconst) sk_this else par.source;
+    recheck_inst =
+      !(env.sk_this.fromSome().kind is A.KTrait()) &&
+      par.source.i1 != sk_this.i1 &&
+      SkipInherit.trait_name_has_non_contra_inst(context, parentName);
+    effective_source = if (has_tconst || recheck_inst) sk_this else par.source;
     inherited_source = par.source;
     nkey = N.NameKey(parentName);
     targkey = N.TargKey(parentTargs);

@@ -1,0 +1,23 @@
+type ProducerFn<T> = T -> void;
+
+trait CallbackUser {
+  fun withSelf(f: ProducerFn<inst>): void;
+}
+
+base class MyList uses CallbackUser {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int)
+
+  fun withSelf(f: MyList -> void): void {
+    f(MyCons(42))
+  }
+}
+
+fun run<C: CallbackUser>(x: C, f: C -> void): void {
+  x.withSelf(f)
+}
+
+fun main(): void {
+  run(MyNil("ok"), (n: MyNil) -> print_string(n.msg))
+}

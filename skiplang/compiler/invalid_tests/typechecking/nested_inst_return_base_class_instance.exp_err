@@ -1,0 +1,33 @@
+File "invalid_tests/typechecking/nested_inst_return_base_class_instance.sk", line 21, characters 8-17:
+Constraint not satisfied
+19 |
+20 | fun main(): void {
+21 |   it = callShrink(MyCons(42));
+   |        ^^^^^^^^^^
+22 |   for (n in it) {
+
+File "invalid_tests/typechecking/nested_inst_return_base_class_instance.sk", line 21, characters 19-28:
+The type: MyCons
+19 |
+20 | fun main(): void {
+21 |   it = callShrink(MyCons(42));
+   |                   ^^^^^^^^^^
+22 |   for (n in it) {
+
+File "invalid_tests/typechecking/nested_inst_return_base_class_instance.sk", line 16, characters 19-28:
+Is not a subtype of: Shrinkable
+14 | }
+15 |
+16 | fun callShrink<C: Shrinkable>(x: C): mutable Iterator<C> {
+   |                   ^^^^^^^^^^
+17 |   x.shrink()
+
+File "invalid_tests/typechecking/nested_inst_return_base_class_instance.sk", line 21, characters 19-28:
+Base class 'MyList' uses 'Shrinkable', but subclass 'MyCons' does not inherit it because 'Shrinkable' uses 'inst' in a covariant or invariant position and 'MyList' does not preserve 'this'.
+To fix this, upcast to 'MyList', preserve 'this' in 'MyList', or declare 'uses Shrinkable' on 'MyCons'.
+19 |
+20 | fun main(): void {
+21 |   it = callShrink(MyCons(42));
+   |                   ^^^^^^^^^^
+22 |   for (n in it) {
+

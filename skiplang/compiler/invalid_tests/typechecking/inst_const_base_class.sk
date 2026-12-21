@@ -1,0 +1,20 @@
+trait HasZero {
+  const zero: inst;
+}
+
+base class MyNum uses HasZero {
+  children =
+  | NumA(msg: String)
+  | NumB(x: Int)
+
+  const zero: MyNum = NumB(0);
+}
+
+fun getZero<C: HasZero>(cls: Concrete<C>): C {
+  cls::zero
+}
+
+fun main(): void {
+  a: NumA = getZero(NumA);
+  print_string(a.msg)
+}

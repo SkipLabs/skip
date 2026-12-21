@@ -1,0 +1,25 @@
+trait Shrinkable {
+  fun shrink(): mutable Iterator<inst>;
+}
+
+base class MyList uses Shrinkable {
+  children =
+  | MyNil(msg: String)
+  | MyCons(head: Int)
+
+  fun shrink(): mutable Iterator<MyList> {
+    yield MyNil("shrunk");
+    yield MyCons(0)
+  }
+}
+
+fun callShrink<C: Shrinkable>(x: C): mutable Iterator<C> {
+  x.shrink()
+}
+
+fun main(): void {
+  it = callShrink(MyCons(42));
+  for (n in it) {
+    print_string(n.head.toString())
+  }
+}
