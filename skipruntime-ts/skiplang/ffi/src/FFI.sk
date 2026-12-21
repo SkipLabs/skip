@@ -787,7 +787,10 @@ fun forkOfRuntime(name: String): Float {
     if (!SKStore.gHasContext()) {
       SKStore.gContextInit(initCtx());
     };
-    SKStore.forkNoGc(name, getFork());
+    // Issue #360: getFork is untracked; this @export boundary is the audited
+    // crossing (see skiplang/core/src/Extern.sk).
+    parentFork = Unsafe.unsafe_untracked_call(untracked () -> getFork());
+    SKStore.forkNoGc(name, parentFork);
     0.0
   } catch {
   | err -> getErrorHdl(err)
@@ -808,7 +811,10 @@ fun mergeForkForOfRuntime(
       None()
     };
     try {
-      getFork().each(f ->
+      // Issue #360: getFork is untracked; this @export boundary is the
+      // audited crossing (see skiplang/core/src/Extern.sk).
+      current = Unsafe.unsafe_untracked_call(untracked () -> getFork());
+      current.each(f ->
         SKStore.mergeForkNoGc(f, SKStore.ForkSettings::keepall(ignore), sync)
       );
       SKJSON.CJArray(Array[])
@@ -822,7 +828,10 @@ fun mergeForkForOfRuntime(
 @export("SkipRuntime_Runtime__abortFork")
 fun abortForkOfRuntime(): Float {
   try {
-    getFork().each(fork -> SKStore.removeForkNoGc(fork));
+    // Issue #360: getFork is untracked; this @export boundary is the audited
+    // crossing (see skiplang/core/src/Extern.sk).
+    current = Unsafe.unsafe_untracked_call(untracked () -> getFork());
+    current.each(fork -> SKStore.removeForkNoGc(fork));
     0.0
   } catch {
   | err -> getErrorHdl(err)

@@ -395,6 +395,15 @@ side effects like writing to an external database"*. So a plain wrapper around a
 `untracked`, not `@debug`. For a dynamic dispatch, CSE is allowed only when
 *every* implementation the call might reach is CSE-able.
 
+Concretely, a native that reads mutable host state reassigned from outside Skip
+must be `untracked`, not `@debug`: `@debug` only stops the optimizer from merging
+direct calls to that native, while a tracked wrapper around it still looks pure
+to CSE and its calls can collapse onto a stale first value. skipruntime's
+`getFork()` (host fork state reassigned by the TS-side `setFork()`,
+mistralai/skip#360) is the canonical example: it is `untracked native`, and its
+tracked callers cross explicitly via `Unsafe.unsafe_untracked_call` at audited
+boundaries, so every host-state read is an auditable crossing.
+
 Note the name is misleading: `@debug` is not only for printing. It is the marker
 for any function the optimizer must not merge.
 

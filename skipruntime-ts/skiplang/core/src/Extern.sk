@@ -19,13 +19,18 @@ native fun popContext(): void;
 @may_alloc
 native fun getContext(): ?mutable SKStore.Context;
 
-// Opaque to the optimizer because it reads host state that the TS side
-// reassigns via setFork(), which the compiler cannot see: two reads straddling
-// a setFork must not collapse onto the stale first value. (getContext is safe
-// by accident — its ?mutable Context return already blocks CSE.)
-@debug
+// Untracked because it reads host state that the TS side reassigns via
+// setFork(), which the compiler cannot see: two reads straddling a setFork
+// must not collapse onto the stale first value. Issue #360: deliberately no
+// `@allow_tracked_call` bridge and no `@debug` — `@debug`'s no-CSE guarantee
+// is not transitive (a tracked wrapper around a `@debug` call is still
+// CSE-mergeable at -O1+), while `untracked` is part of the type, so tracked
+// callers cross the boundary explicitly via
+// `Unsafe.unsafe_untracked_call(untracked () -> getFork())`, making every
+// host fork read an auditable crossing. (getContext is safe by accident —
+// its ?mutable Context return already blocks CSE.)
 @cpp_extern("SkipRuntime_getFork")
 @may_alloc
-native fun getFork(): ?String;
+untracked native fun getFork(): ?String;
 
 module end;

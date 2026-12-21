@@ -1,0 +1,66 @@
+// Common subexpression elimination through untracked wrappers and explicit
+// untracked crossings (src/backend/CSE.sk), checked on the LLVM at -O2
+// (cse_untracked-O2.ll-must) and by the runtime output at -O0 and -O2.
+//
+// Issue #360: skipruntime's getFork() reads host fork state that the TS side
+// reassigns via setFork(); the compiler cannot see those mutations, so two
+// reads straddling a setFork must never collapse onto the stale first value.
+// `@debug` on the callee does not give that guarantee transitively — a
+// tracked wrapper around a `@debug` call is still CSE-able — while
+// `untracked` does: tracking is part of the type, so a tracked caller cannot
+// reach an untracked function without an explicit, auditable
+// `Unsafe.unsafe_untracked_call` crossing.
+//
+// Environ.varOpt/set_var play the getFork/setFork roles here: deterministic
+// mutable host state the compiler cannot see. If either shape below were
+// CSE-merged, its second read would return the stale "old" and the output
+// would read "old>old" instead of "old>new".
+
+const kProbe: String = "SK_CSE_UNTRACKED_PROBE_360";
+
+// Shape A: an untracked wrapper around the host read. Tracking is transitive
+// through untracked wrappers — the wrapper is itself untracked, so CSE never
+// merges its calls: both reads execute and see the current host state.
+untracked @no_inline
+fun hostRead(name: String): ?String {
+  Environ.varOpt(name)
+}
+
+untracked @no_inline
+fun wrapperStraddle(name: String): String {
+  first = hostRead(name) match {
+  | Some(v) -> v
+  | None() -> "none"
+  };
+  Environ.set_var(name, "new");
+  second = hostRead(name) match {
+  | Some(v) -> v
+  | None() -> "none"
+  };
+  `${first}>${second}`
+}
+
+// Shape B: tracked code reaching the host read only through explicit
+// crossings. Each crossing is an auditable boundary; the crossing callee is
+// untracked, so CSE never merges the reads either.
+@no_inline
+fun crossedStraddle(name: String): String {
+  first = Unsafe.unsafe_untracked_call(untracked () -> Environ.varOpt(name)) match {
+  | Some(v) -> v
+  | None() -> "none"
+  };
+  _ = Unsafe.unsafe_untracked_call(untracked () -> Environ.set_var(name, "new"));
+  second = Unsafe.unsafe_untracked_call(untracked () -> Environ.varOpt(name)) match {
+  | Some(v) -> v
+  | None() -> "none"
+  };
+  `${first}>${second}`
+}
+
+untracked fun main(): void {
+  Environ.set_var(kProbe, "old");
+  a = wrapperStraddle(kProbe);
+  Environ.set_var(kProbe, "old");
+  b = crossedStraddle(kProbe);
+  print_raw(`${a} ${b}\n`)
+}

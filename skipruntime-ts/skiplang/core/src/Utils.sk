@@ -142,7 +142,10 @@ fun runWithResult<T>(f: mutable SKStore.Context ~> T): Result<T, .Exception> {
       res
     },
     false,
-    getFork(),
+    // Issue #360: getFork is untracked (host state the TS side reassigns via
+    // setFork); this top-level entry point is the audited crossing, so every
+    // caller above it (FFI exports, service setup) stays tracked.
+    Unsafe.unsafe_untracked_call(untracked () -> getFork()),
   )
 }
 
