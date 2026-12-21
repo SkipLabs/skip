@@ -2854,18 +2854,12 @@ base class EagerDir protected {
         context.importDeps(from, arrow, reads)
       )
     );
-    // Import sub dir (shared sub dir)
+    // Import sub dir
     if (!dir.pure) {
-      withShared = from.isWithSharedSubDirs(childName);
-      if (withShared) {
-        context.setWithSharedSubDirs(childName)
-      };
       copyDir = v ->
-        v.getNewDirs().each(dirName ->
-          if (context.copyDir(from, dirName) && withShared) {
-            context.incrRefCount(dirName)
-          }
-        );
+        v.getNewDirs().each(dirName -> {
+          _ = context.copyDir(from, dirName)
+        });
       dir.old.each((_, v) -> copyDir(v));
       dir.fixedOld.items().each(e -> copyDir(e.i1));
     };
@@ -4880,36 +4874,12 @@ base class EagerDir protected {
   ): this {
     minfo = this.getOld(source);
     lastRoundDirs = minfo.getNewDirs();
+    if (lastRoundDirs.isEmpty()) return this;
     removed = mutable Vector[];
-    if (context.isWithSharedSubDirs(this.dirName)) {
-      toAdd = newDirs;
-      toRemove = mutable Vector[];
-      for (dirName in lastRoundDirs) {
-        if (toAdd.contains(dirName)) {
-          !toAdd = toAdd.remove(dirName)
-        } else {
-          toRemove.push(dirName);
-        }
-      };
-
-      for (newDir in toAdd) {
-        context.incrRefCount(newDir);
-      };
-
-      for (dirName in toRemove) {
-        if (context.decrRefCount(dirName)) {
-          context.removeDir(dirName);
-          removed.push(dirName)
-        }
-      };
-    } else {
-      if (minfo.getNewDirs().isEmpty()) return this;
-
-      for (dirName in lastRoundDirs) {
-        if (newDirs.contains(dirName)) continue;
-        context.removeDir(dirName);
-        removed.push(dirName)
-      }
+    for (dirName in lastRoundDirs) {
+      if (newDirs.contains(dirName)) continue;
+      context.removeDir(dirName);
+      removed.push(dirName)
     };
     !minfo = minfo.setNewDirs(newDirs.toArray());
     !this.old[source] = minfo;

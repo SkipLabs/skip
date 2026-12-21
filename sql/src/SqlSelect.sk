@@ -206,6 +206,17 @@ fun evalSelect(
   makeSelectEvaluator(context, select, up).evalSelect(context)
 }
 
+fun uncorrelatedSelectDirName(select: CSelect): SKStore.DirName {
+  selectName1 = makeSelectName(select.id.lower);
+  if (select.limit is Some _ && !select.directMode) {
+    if (select.aggr is Some _) selectName1.sub("aggrEnv") else selectName1
+  } else if (select.aggr is None() && select.from.size() > 0 && select.isNoop) {
+    select.from[0].i0.dirName
+  } else {
+    selectName1
+  }
+}
+
 fun makeSelectEvaluator(
   context: mutable SKStore.Context,
   select: CSelect,
@@ -215,7 +226,19 @@ fun makeSelectEvaluator(
     if (context.canReuse is SKStore.CRNever()) {
       queryPrefix + SKStore.genSym(0)
     } else {
-      select.id.lower + if (select.needUp) "_" + hash(up) else ""
+      select.id.lower +
+        if (select.needUp) {
+          context.currentArrow() match {
+          | Some(arrow) ->
+            "_" +
+              hash(
+                (arrow.parentName, arrow.childName, arrow.getKeyString(), up),
+              )
+          | None() -> "_" + hash(up)
+          }
+        } else {
+          ""
+        }
     },
   );
   selectName2 = if (select.aggr is Some _) {
@@ -406,7 +429,10 @@ class SelectEvaluator{
     subTask: SubSelectTask,
   ): void {
     subTask match {
-    | SubSelect(cselect) -> _ = evalSelect(context, cselect, None())
+    | SubSelect(cselect) ->
+      if (!(context.canReuse is SKStore.CRNever())) {
+        _ = evalSelect(context, cselect, None())
+      }
     | SubMerge{
       leftDirName,
       leftColNbr,

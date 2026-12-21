@@ -1920,8 +1920,6 @@ mutable class Context private {
   private mutable sessions: SortedMap<String, Sub> = SortedMap[],
   private mutable postponables: Queue<UPostponable> = Queue[],
   private mutable fpostponables: Queue<FPostponable> = Queue[],
-  private mutable dirsWithSharedSubDirs: SortedSet<DirName> = SortedSet[],
-  private mutable sharedSubDirsRefCount: SortedMap<DirName, Int> = SortedMap[],
   mutable writeChecker: ?(mutable WriteChecker) = None(),
   mutable purgeFrom: (readonly Context, Dir) ~> Tick = (ctx, _) ~>
     Tick(ctx.getTick().value - 1000),
@@ -2673,33 +2671,6 @@ mutable class Context private {
     }
   }
 
-  readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
-    this.dirsWithSharedSubDirs.contains(dirName)
-  }
-
-  mutable fun setWithSharedSubDirs(dirName: DirName): void {
-    this.requireWritable();
-    this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.set(dirName);
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  mutable fun incrRefCount(dirName: DirName): void {
-    this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.set(
-      dirName,
-      this.sharedSubDirsRefCount.maybeGet(dirName).default(0) + 1,
-    )
-  }
-
-  mutable fun decrRefCount(dirName: DirName): Bool {
-    ref = this.sharedSubDirsRefCount.maybeGet(dirName).default(1) - 1;
-    if (ref == 0) {
-      this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName)
-    } else {
-      this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.set(dirName, ref)
-    };
-    ref == 0
-  }
-
   mutable fun postpone(postponable: Postponable): void {
     this.requireWritable();
     postponable match {
@@ -2847,8 +2818,6 @@ mutable class Context private {
       sessions => this.sessions,
       postponables => this.postponables,
       fpostponables => this.fpostponables,
-      dirsWithSharedSubDirs => this.dirsWithSharedSubDirs,
-      sharedSubDirsRefCount => this.sharedSubDirsRefCount,
       writeChecker => this.writeChecker.map(x -> x.mclone()),
       asyncData => this.asyncData.mclone(),
       asyncCache => this.asyncCache,
@@ -2930,8 +2899,6 @@ mutable class Context private {
     this.!sessions = ctx.sessions;
     this.!postponables = ctx.postponables;
     this.!fpostponables = ctx.fpostponables;
-    this.!dirsWithSharedSubDirs = ctx.dirsWithSharedSubDirs;
-    this.!sharedSubDirsRefCount = ctx.sharedSubDirsRefCount;
     this.!writeChecker = ctx.writeChecker.map(x -> x.mclone());
     this.!asyncData = ctx.asyncData.mclone();
     this.!asyncCache = ctx.asyncCache;
@@ -4759,8 +4726,6 @@ mutable class Context private {
       globals => base.globals,
       persistents => base.persistents,
       canReuse => base.canReuse,
-      dirsWithSharedSubDirs => base.dirsWithSharedSubDirs,
-      sharedSubDirsRefCount => base.sharedSubDirsRefCount,
       purgeFrom => base.purgeFrom,
       feeds => overlayFeeds,
       feedsByTarget => base.feedsByTarget,
@@ -6182,12 +6147,6 @@ mutable class Context private {
 
       this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
-      if (!dir.isPure()) {
-        this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(
-          dirName,
-        );
-      };
-      this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
       this.!mounts = this.mounts.remove(dirName);
       this.!dirs = this.dirs.removeMeta(dirName.id);
       wasLazyMount = this.lazyMounts.containsKey(dirName);

@@ -57,6 +57,32 @@ class ExprEvaluator(
     inspect(this).toString()
   }
 
+  private fun evalSubqueryDir(
+    context: mutable SKStore.Context,
+    select: CSelect,
+  ): SKStore.EagerDir {
+    dirOpt = if (!select.needUp && !(context.canReuse is SKStore.CRNever())) {
+      context.unsafeMaybeGetEagerDir(uncorrelatedSelectDirName(select))
+    } else {
+      None()
+    };
+    dirOpt match {
+    | Some(d) -> d
+    | None() ->
+      sdir = evalSelect(
+        context,
+        select,
+        if (select.needUp) Some(this) else None(),
+      );
+      dir = context.unsafeGetEagerDir(sdir.dirName);
+      if (!select.isNoop && dir.getTime().value > 0) {
+        !dir = dir.reverseTime();
+        context.setDir(dir);
+      };
+      dir
+    }
+  }
+
   private fun evalCFExpr(
     context: mutable SKStore.Context,
     expr: SKDB.CExpr<Float>,
@@ -658,12 +684,7 @@ class ExprEvaluator(
       this.evalCIExpr(context, n).flatMap(x -> ADef(if (x < 0) -x else x))
 
     | CExists(select) ->
-      sdir = evalSelect(context, select, Some(this));
-      dir = context.unsafeGetEagerDir(sdir.dirName);
-      if (dir.getTime().value > 0) {
-        !dir = dir.reverseTime();
-        context.setDir(dir);
-      };
+      dir = this.evalSubqueryDir(context, select);
       size = dir.size(context);
       ADef(if (size > 0) 1 else 0)
 
@@ -844,13 +865,7 @@ class ExprEvaluator(
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      sdir = evalSelect(context, query, Some(this));
-      dirName = sdir.dirName;
-      dir = context.unsafeGetEagerDir(dirName);
-      if (dir.getTime().value > 0) {
-        !dir = dir.reverseTime();
-        context.setDir(dir);
-      };
+      dir = this.evalSubqueryDir(context, query);
       invariant(query.orderBy is None());
       invariant(query.params.size() == 1);
       row = RowValues::create(Array[Some(CInt(v))], 1);
@@ -888,13 +903,7 @@ class ExprEvaluator(
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      sdir = evalSelect(context, query, Some(this));
-      dirName = sdir.dirName;
-      dir = context.unsafeGetEagerDir(dirName);
-      if (dir.getTime().value > 0) {
-        !dir = dir.reverseTime();
-        context.setDir(dir);
-      };
+      dir = this.evalSubqueryDir(context, query);
       invariant(query.orderBy is None());
       invariant(query.params.size() == 1);
       row = RowValues::create(Array[Some(CFloat(v))], 1);
@@ -932,13 +941,7 @@ class ExprEvaluator(
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      sdir = evalSelect(context, query, Some(this));
-      dirName = sdir.dirName;
-      dir = context.unsafeGetEagerDir(dirName);
-      if (dir.getTime().value > 0) {
-        !dir = dir.reverseTime();
-        context.setDir(dir);
-      };
+      dir = this.evalSubqueryDir(context, query);
       invariant(query.orderBy is None());
       invariant(query.params.size() == 1);
       row = RowValues::create(Array[Some(CString(v))], 1);
@@ -1015,12 +1018,9 @@ class ExprEvaluator(
     context: mutable SKStore.Context,
     select: CSelect,
   ): AValue<CValue> {
-    sdir = evalSelect(context, select, Some(this));
-    dirName = sdir.dirName;
-    dir = context.unsafeGetEagerDir(dirName);
-    if (dir.getTime().value > 0) {
-      !dir = dir.reverseTime();
-      context.setDir(dir);
+    dir = this.evalSubqueryDir(context, select);
+    if (dir.size(context) == 0) {
+      return ANull();
     };
     keys = dir.keys();
     if (keys.size() == 0) {
