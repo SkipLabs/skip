@@ -2590,22 +2590,30 @@ mutable class ContextGraph private {
             }
           };
           dirtyStates = writtenStates.toArray();
-          registerNamedContextsWithSystemMerge(
-            pinnedContexts,
-            checkedSlots.toArray(),
-            namedEntries,
-            this.slotPrefix,
-            Some(sysCtx.clone()),
-            (curSys, _) ->
-              mergeSystemStageStates(
-                curSys,
-                dirtyStates,
-                expectedSpecs,
-                expectedStates,
-                baseSeq,
-                nextSeq,
-              ),
-            this.sync,
+          mergeSys = (curSys: Context, _newSys: Context) ->
+            mergeSystemStageStates(
+              curSys,
+              dirtyStates,
+              expectedSpecs,
+              expectedStates,
+              baseSeq,
+              nextSeq,
+            );
+          checkedSlotArr = checkedSlots.toArray();
+          systemSlot = this.slotPrefix;
+          sysEntry = Some(sysCtx.clone());
+          commitSync = this.sync;
+          // TODO(#242): migrate ContextGraph lifecycle methods to untracked.
+          Unsafe.unsafe_untracked_call(untracked () ->
+            registerNamedContextsWithSystemMerge(
+              pinnedContexts,
+              checkedSlotArr,
+              namedEntries,
+              systemSlot,
+              sysEntry,
+              mergeSys,
+              commitSync,
+            )
           )
         } else {
           checkedSlotArr = checkedSlots.toArray();
@@ -3505,22 +3513,29 @@ mutable class ContextGraph private {
             expectedSpecs.set(id, stagesDir.unsafeMaybeGet(expSys, SID(id)));
             expectedStates.set(id, stateDir.unsafeMaybeGet(expSys, SID(id)))
           };
-          registerNamedContextsWithSystemMerge(
-            pinnedContexts,
-            checkedSlots,
-            namedEntries,
-            this.slotPrefix,
-            Some(sysCtx.clone()),
-            (curSys, _) ->
-              mergeSystemStageStates(
-                curSys,
-                dirtyStates,
-                expectedSpecs,
-                expectedStates,
-                baseSeq,
-                nextSeq,
-              ),
-            this.sync,
+          mergeSys = (curSys: Context, _newSys: Context) ->
+            mergeSystemStageStates(
+              curSys,
+              dirtyStates,
+              expectedSpecs,
+              expectedStates,
+              baseSeq,
+              nextSeq,
+            );
+          systemSlot = this.slotPrefix;
+          sysEntry = Some(sysCtx.clone());
+          commitSync = this.sync;
+          // TODO(#242): migrate ContextGraph lifecycle methods to untracked.
+          Unsafe.unsafe_untracked_call(untracked () ->
+            registerNamedContextsWithSystemMerge(
+              pinnedContexts,
+              checkedSlots,
+              namedEntries,
+              systemSlot,
+              sysEntry,
+              mergeSys,
+              commitSync,
+            )
           )
         | None() ->
           sysEntries = Array[(this.slotPrefix, sysCtx.clone())];
