@@ -15,6 +15,7 @@ from unittest import mock
 import run_backend_tests as runner
 import test_reactive_backend as reactive_o0
 import test_reactive_backend_opt as reactive_o2
+import test_ir_verification as irv_test
 
 TOOLS = Path(__file__).resolve().parent
 
@@ -758,6 +759,67 @@ class ReactiveBackendSplitTests(unittest.TestCase):
         self.assertIn("adv-o0-chain", result.stderr)
         self.assertIn("adv-o0-conc", result.stderr)
         self.assertIn("adv-o0-scc", result.stderr)
+
+
+class CorpusBatchSplitTests(unittest.TestCase):
+    """Pins the Native corpus batch split that removes the CI serial tail.
+
+    The corpus determinism check used to run as one monolithic method inside
+    a setUpClass-grouped class, forming a ~220s serial unit on one
+    backend-regressions shard (mistralai/skip#107). It is now split into
+    round-robin batch methods the runner fans across its workers.
+    """
+
+    def test_discover_splits_corpus_determinism_into_batch_methods(self):
+        units = runner.discover_module_units("test_ir_verification", TOOLS)
+        prefix = "test_ir_verification.CorpusDeterminismTests.test_"
+        corpus = [target for _, target in units if target.startswith(prefix)]
+        # One method per corpus batch plus the scale-program proxy, each an
+        # independent unit (the class no longer groups via setUpClass).
+        self.assertEqual(len(corpus), len(irv_test.corpus_batches()) + 1)
+        self.assertGreater(len(corpus), 2)
+
+    def test_corpus_batches_cover_all_native_files_without_drift(self):
+        on_disk = {p.stem for p in irv_test.NATIVE_TESTS_DIR.glob("*.sk")}
+        cls = irv_test.CorpusDeterminismTests
+        discovered = unittest.TestLoader().getTestCaseNames(cls)
+        batch_methods = [m for m in discovered if m in cls._corpus_batches]
+        self.assertEqual(len(batch_methods), len(irv_test.corpus_batches()))
+        covered = [
+            p.stem
+            for method in batch_methods
+            for p in cls._corpus_batches[method]
+        ]
+        self.assertEqual(
+            len(covered),
+            len(set(covered)),
+            "Duplicate corpus file across batches",
+        )
+        self.assertEqual(
+            set(covered),
+            on_disk,
+            "Corpus batches drifted from tests/Native/*.sk",
+        )
+
+    def test_corpus_batches_are_balanced(self):
+        sizes = [len(files) for _, files in irv_test.corpus_batches()]
+        self.assertLessEqual(max(sizes) - min(sizes), 1)
+
+    def test_corpus_batches_honor_limit_without_duplicates(self):
+        with mock.patch.dict(os.environ, {"SKC_IR_CORPUS_LIMIT": "3"}):
+            batches = irv_test.corpus_batches()
+        covered = [p.stem for _, files in batches for p in files]
+        self.assertEqual(len(covered), 3)
+        self.assertEqual(len(covered), len(set(covered)))
+
+    def test_empty_corpus_yields_single_empty_batch(self):
+        # Keeps the "no corpus files" assertion reachable instead of silently
+        # attaching no batch methods at all.
+        with mock.patch.object(
+            irv_test, "NATIVE_TESTS_DIR", Path("/nonexistent-corpus-dir")
+        ):
+            batches = irv_test.corpus_batches()
+        self.assertEqual(batches, [("batch_0", ())])
 
 
 if __name__ == "__main__":
