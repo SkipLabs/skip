@@ -759,6 +759,40 @@ class Add(lhs: Expr, rhs: Expr) extends Expr {
   on cross-type or cross-architecture canonical BLAKE3 distinction between
   unrelated `@tagged_int` classes.
 
+### Serialization and schema derivation
+
+**`@serialize`** and **`@schema`** on a concrete `class` or a closed
+`base class` (with `children = ...`) synthesize a companion `<Class>MetaClass`
+extending `MetaClass<T>` and implementing `Serialization.Serializer<T>`, and
+attach `T::meta` (`const meta` for non-generic classes, `static fun meta(...)`
+for generic classes).
+
+The generated `<Class>MetaClass` also implements
+`schemaDescriptor(): Serialization.SchemaDescriptor`, emitting field types,
+optionality/default flags, and any field constraint annotations attached to
+constructor parameters:
+
+| Annotation | Target | Arguments |
+| --- | --- | --- |
+| `@serialize` | Class | none |
+| `@schema` | Class | none |
+| `@description` | Class, parameter | 1 string |
+| `@min`, `@max`, `@exclusive_min`, `@exclusive_max` | Parameter | 1 int or float |
+| `@multiple_of` | Parameter | 1 int |
+| `@min_length`, `@max_length` | Parameter | 1 int |
+| `@pattern`, `@format` | Parameter | 1 string |
+| `@min_items`, `@max_items` | Parameter | 1 int |
+| `@unique_items` | Parameter | none |
+| `@enum` | Parameter | 1+ strings or 1+ ints (uniform kind) |
+
+Constraints:
+
+- Not allowed on `trait`, `extension class`, `native`-constructed classes,
+  `open base class`, or `base class` without `children = ...`.
+- Positional parameters must be named (`class Point(x: Int, y: Int)`), and mixed
+  positional/named constructors are rejected.
+- Classes that already declare `meta` are rejected.
+
 ### Garbage collection
 
 | Annotation | Effect |

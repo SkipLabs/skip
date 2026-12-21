@@ -1,0 +1,90 @@
+module Serialization;
+
+// Structural validation constraints attached to a field or type descriptor.
+base class SchemaConstraint uses Equality, Show {
+  children =
+  | CMinInt(value: Int)
+  | CMaxInt(value: Int)
+  | CExclusiveMinInt(value: Int)
+  | CExclusiveMaxInt(value: Int)
+  | CMultipleOf(value: Int)
+  | CMinFloat(value: Float)
+  | CMaxFloat(value: Float)
+  | CExclusiveMinFloat(value: Float)
+  | CExclusiveMaxFloat(value: Float)
+  | CMinLength(value: Int)
+  | CMaxLength(value: Int)
+  | CPattern(value: String)
+  | CFormat(value: String)
+  | CDescription(value: String)
+  | CMinItems(value: Int)
+  | CMaxItems(value: Int)
+  | CUniqueItems()
+  | CEnumString(values: Array<String>)
+  | CEnumInt(values: Array<Int>)
+
+  fun toString(): String
+  | CMinInt(v) -> `min(${v})`
+  | CMaxInt(v) -> `max(${v})`
+  | CExclusiveMinInt(v) -> `exclusive_min(${v})`
+  | CExclusiveMaxInt(v) -> `exclusive_max(${v})`
+  | CMultipleOf(v) -> `multiple_of(${v})`
+  | CMinFloat(v) -> `min(${v})`
+  | CMaxFloat(v) -> `max(${v})`
+  | CExclusiveMinFloat(v) -> `exclusive_min(${v})`
+  | CExclusiveMaxFloat(v) -> `exclusive_max(${v})`
+  | CMinLength(v) -> `min_length(${v})`
+  | CMaxLength(v) -> `max_length(${v})`
+  | CPattern(v) -> `pattern("${v}")`
+  | CFormat(v) -> `format("${v}")`
+  | CDescription(v) -> `description("${v}")`
+  | CMinItems(v) -> `min_items(${v})`
+  | CMaxItems(v) -> `max_items(${v})`
+  | CUniqueItems() -> "unique_items"
+  | CEnumString(vs) -> `enum(${vs.join(", ")})`
+  | CEnumInt(vs) -> `enum(${vs.map(v -> v.toString()).join(", ")})`
+}
+
+class SchemaField{
+  name: String,
+  schema: SchemaDescriptor,
+  required: Bool = true,
+  hasDefault: Bool = false,
+  constraints: Array<SchemaConstraint> = Array[],
+} uses Equality
+
+class SchemaVariant{name: String, schema: SchemaDescriptor} uses Equality
+
+// Format-agnostic structural description of a serializable Skip type.
+base class SchemaDescriptor uses Equality {
+  children =
+  | SchemaString{
+    description: String = "",
+    minLength: ?Int = None(),
+    maxLength: ?Int = None(),
+    pattern: ?String = None(),
+  }
+  | SchemaInt{description: String = "", min: ?Int = None(), max: ?Int = None()}
+  | SchemaFloat{description: String = ""}
+  | SchemaBool{description: String = ""}
+  | SchemaVoid{description: String = ""}
+  | SchemaOption(inner: SchemaDescriptor)
+  | SchemaArray(items: SchemaDescriptor)
+  | SchemaSet(items: SchemaDescriptor)
+  | SchemaMap{key: SchemaDescriptor, value: SchemaDescriptor}
+  | SchemaTuple(items: Array<SchemaDescriptor>)
+  | SchemaRecord{
+    name: String,
+    fields: Array<SchemaField>,
+    description: String = "",
+  }
+  | SchemaUnion{
+    name: String,
+    variants: Array<SchemaVariant>,
+    description: String = "",
+  }
+  | SchemaRef{name: String}
+  | SchemaAny{description: String = ""}
+}
+
+module end;

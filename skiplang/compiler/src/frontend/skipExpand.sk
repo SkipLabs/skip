@@ -1232,6 +1232,53 @@ fun program(
   SKStore.EHandle<SKStore.SID, GlobalEnv.ExpandedDefFile>,
   SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
 ) {
+  classMetaKindDir = files.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/union_child_metas/"),
+    (_ctx, writer, _key, values) ~> {
+      for (fileDefs in values) {
+        scanMod = "";
+        for (d in fileDefs.value) {
+          d match {
+          | A.DModule(_, modName) -> !scanMod = modName.i1
+          | A.DModuleEnd(_) -> !scanMod = ""
+          | A.DType(td) ->
+            qname = if (scanMod.isEmpty()) {
+              td.name.i1
+            } else {
+              `${scanMod}.${td.name.i1}`
+            };
+            writer.set(SKStore.SID(qname), SKStore.IntFile(0))
+          | A.DClass(cd) ->
+            cqname = if (scanMod.isEmpty()) {
+              cd.name.i1
+            } else {
+              `${scanMod}.${cd.name.i1}`
+            };
+            writer.set(SKStore.SID(cqname), SKStore.IntFile(0));
+            isDerivedBase =
+              cd.kind is A.KBase() &&
+              (cd.annotations.contains("@schema") ||
+                cd.annotations.contains("@serialize"));
+            for (chi in cd.children_) {
+              qname = if (scanMod.isEmpty()) {
+                chi.chi_name.i1
+              } else {
+                `${scanMod}.${chi.chi_name.i1}`
+              };
+              writer.set(
+                SKStore.SID(qname),
+                SKStore.IntFile(if (isDerivedBase) 1 else 0),
+              )
+            }
+          | _ -> void
+          }
+        }
+      }
+    },
+  );
   moduleDefsPhase1Dir = files.map(
     SKStore.SID::keyType,
     DefsFile::type,
@@ -1240,7 +1287,14 @@ fun program(
     (context, writer, _key, values) ~> {
       for (fileDefs in values) {
         SkipError.catchErrors(1, context, () -> {
-          moduleMap = definitions(context, fileDefs.value);
+          moduleMap = definitions(context, fileDefs.value, qname -> {
+            arr = classMetaKindDir.getArray(context, SKStore.SID(qname));
+            if (arr.isEmpty()) {
+              None()
+            } else {
+              Some(arr.any(f -> f.value == 1))
+            }
+          });
           for (moduleName => defs in moduleMap) {
             writer.set(SKStore.SID(moduleName), DefsFile(defs))
           }
@@ -1358,13 +1412,14 @@ fun mergePrograms(prog2: A.Program, prog1: A.Program): A.Program {
 fun definitions(
   context: mutable SKStore.Context,
   file: List<SkipAst.Definition>,
+  classMetaKind: String -> ?Bool = _ -> None(),
 ): Module_map_t {
   env = makeEnv();
   module_defs = SortedMap[];
   !env.current_module = Unqualified();
   assert(env.module_aliases.isEmpty());
   (!env, !module_defs) = file.foldl(
-    (acc, x) -> definition(context, acc, x),
+    (acc, x) -> definition(context, acc, x, classMetaKind),
     (env, module_defs),
   );
   !env.module_aliases = UMap[];
@@ -1375,6 +1430,7 @@ fun definition(
   context: mutable SKStore.Context,
   acc: (Env, Module_map_t),
   x: A.Definition,
+  classMetaKind: String -> ?Bool = _ -> None(),
 ): (Env, Module_map_t) {
   (env, module_defs) = acc;
   x match {
@@ -1415,6 +1471,7 @@ fun definition(
     });
     (env, module_defs)
   | A.DFun(fd) ->
+    SkipSerializeDerive.rejectSchemaConstraintAnnotationsOnParams(fd.params);
     (_, function_name) = fd.name;
     fun_context = "<fun>" + function_name + ":" + env.context_name;
     !fd.tparams = unique_tparams(fun_context, fd.tparams);
@@ -1425,6 +1482,31 @@ fun definition(
     });
     (env, module_defs)
   | A.DClass(cd) ->
+    for (m in cd.methods) {
+      SkipSerializeDerive.rejectSchemaConstraintAnnotationsOnParams(m.params)
+    };
+    hasDerive =
+      cd.annotations.contains("@schema") ||
+      cd.annotations.contains("@serialize");
+    if (!hasDerive) {
+      cd.params match {
+      | A.HasParams(cp) ->
+        SkipSerializeDerive.rejectSchemaConstraintAnnotationsOnParams(cp.params)
+      | _ -> void
+      };
+      for (chi in cd.children_) {
+        if (
+          !chi.chi_annotations.contains("@schema") &&
+          !chi.chi_annotations.contains("@serialize")
+        ) {
+          chi.chi_params.each(cp ->
+            SkipSerializeDerive.rejectSchemaConstraintAnnotationsOnParams(
+              cp.params,
+            )
+          )
+        }
+      }
+    };
     (_, class_name) = cd.name;
     class_context = "<class>" + class_name + ":" + env.context_name;
     !cd = setNativeConstructor(cd);
@@ -1433,23 +1515,116 @@ fun definition(
       tparams_method(class_context, cur1)
     );
     !cd = malias_class_def(context, env, cd);
+    modPrefix = env.current_module match {
+    | Module((_, mname)) -> mname
+    | Unqualified() -> ""
+    };
+    (!cd, derivedMetaOpt) = SkipSerializeDerive.derive(
+      cd,
+      None(),
+      true,
+      classMetaKind,
+      false,
+      modPrefix,
+      None(),
+    );
+    if (derivedMetaOpt.isSome()) {
+      !cd.methods = cd.methods.map((k, cur1) ->
+        if (
+          k.i1 == "meta" ||
+          k.i1 == "selfMeta" ||
+          k.i1.startsWith("__sk_default_")
+        ) {
+          tparams_method(class_context, cur1)
+        } else {
+          cur1
+        }
+      );
+    };
+    baseParamsOpt = cd.params match {
+    | A.HasParams(cp) -> Some(cp)
+    | _ -> None()
+    };
+    hasAnnotatedChild = cd.children_.any(chi ->
+      chi.chi_annotations.contains("@serialize") ||
+        chi.chi_annotations.contains("@schema")
+    );
+    baseHasDefaultHelpers = derivedMetaOpt.isSome();
+    if (!baseHasDefaultHelpers && hasAnnotatedChild) {
+      baseParamsOpt.each(baseCp -> {
+        !cd = SkipSerializeDerive.attachBaseDefaultHelpers(
+          cd,
+          baseCp,
+          "@serialize",
+        );
+        !cd.methods = cd.methods.map((k, cur1) ->
+          if (k.i1.startsWith("__sk_default_")) {
+            tparams_method(class_context, cur1)
+          } else {
+            cur1
+          }
+        );
+        !baseHasDefaultHelpers = true;
+      });
+    };
     children_ = cd.children_;
     !module_defs = add_def(env, module_defs, defs -> {
       (class_defs, !cd) = add_cd_merge_extentions(defs.class_defs, cd);
+      derivedMetaOpt match {
+      | Some(metaCd) ->
+        meta_context = "<class>" + metaCd.name.i1 + ":" + env.context_name;
+        !metaCd.tparams = unique_tparams(meta_context, metaCd.tparams);
+        !metaCd.methods = metaCd.methods.map((_, cur1) ->
+          tparams_method(meta_context, cur1)
+        );
+        !class_defs = class_defs.add(metaCd.name, metaCd)
+      | None() -> void
+      };
       defs with {class_defs}
     });
     add_child = (chi: A.Child, map: UMap<A.Class_def>) -> {
-      map.add(
-        chi.chi_name,
-        child(
-          env.context_name,
-          cd.name,
-          cd.private_,
-          cd.mutable_,
-          cd.tparams,
-          chi,
-        ),
-      )
+      childCd = child(
+        env.context_name,
+        cd.name,
+        cd.private_,
+        cd.mutable_,
+        cd.tparams,
+        chi,
+      );
+      (!childCd, childMetaOpt) = SkipSerializeDerive.derive(
+        childCd,
+        baseParamsOpt,
+        derivedMetaOpt.isNone(),
+        classMetaKind,
+        true,
+        modPrefix,
+        if (baseHasDefaultHelpers) Some(cd.name) else None(),
+      );
+      if (childMetaOpt.isSome()) {
+        child_ctx = "<class>" + childCd.name.i1 + ":" + env.context_name;
+        !childCd.methods = childCd.methods.map((k, cur1) ->
+          if (
+            k.i1 == "meta" ||
+            k.i1 == "selfMeta" ||
+            k.i1.startsWith("__sk_default_")
+          ) {
+            tparams_method(child_ctx, cur1)
+          } else {
+            cur1
+          }
+        );
+      };
+      !map = map.add(chi.chi_name, childCd);
+      childMetaOpt match {
+      | Some(metaCd) ->
+        meta_context = "<class>" + metaCd.name.i1 + ":" + env.context_name;
+        !metaCd.tparams = unique_tparams(meta_context, metaCd.tparams);
+        !metaCd.methods = metaCd.methods.map((_, cur1) ->
+          tparams_method(meta_context, cur1)
+        );
+        map.add(metaCd.name, metaCd)
+      | None() -> map
+      }
     };
     !module_defs = add_def(env, module_defs, defs -> {
       class_defs = children_.foldr(add_child, defs.class_defs);

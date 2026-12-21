@@ -796,6 +796,16 @@ class ParamSpec{
     }
   }
 
+  fun effectiveOpenApiSchemaWithDefs(
+    hoistedDefs: mutable Map<String, JSON.Value>,
+    refPrefix: String,
+  ): JSON.Object {
+    this.schema match {
+    | Some(s) -> s.toOpenApiWithDefs(hoistedDefs, refPrefix)
+    | None() -> this.kind.openApiSchema()
+    }
+  }
+
   fun isEffectivelyRequired(): Bool {
     this.required && this.defaultValue.isNone()
   }
@@ -2581,11 +2591,15 @@ class ReactiveService<Handles: frozen>(
   private static fun openApiQueryOrPathParameters(
     params: Array<ParamSpec>,
     pathParamNames: Set<String>,
+    componentSchemas: mutable Map<String, JSON.Value>,
   ): Vector<JSON.Value> {
     Vector::createFromItems(
       params.map(p -> {
         schemaMap = mutable Map<String, JSON.Value>[];
-        for (k => v in p.effectiveOpenApiSchema().value) {
+        for (k => v in p.effectiveOpenApiSchemaWithDefs(
+          componentSchemas,
+          "#/components/schemas/",
+        ).value) {
           schemaMap.set(k, v)
         };
         p.defaultValue.each(dv -> schemaMap.set("default", dv));
@@ -2713,6 +2727,10 @@ class ReactiveService<Handles: frozen>(
       ),
     );
 
+    componentSchemas = mutable Map<String, JSON.Value>[
+      "ServiceError" => static::openApiServiceErrorSchema(),
+    ];
+
     for (op in this.operations) {
       statusStr = op.defaultStatus.toString();
       needsSec = op.requireAuth || !op.requiredRoles.isEmpty();
@@ -2729,6 +2747,7 @@ class ReactiveService<Handles: frozen>(
         parameters = static::openApiQueryOrPathParameters(
           op.params,
           frozenPathParams,
+          componentSchemas,
         );
         respObj = if (isBodylessStatus(op.defaultStatus)) {
           JSON.Object(
@@ -2766,7 +2785,12 @@ class ReactiveService<Handles: frozen>(
                     "application/json" => JSON.Object(
                       Map[
                         "schema" => op.responseSchema
-                          .map(s -> s.toOpenApi())
+                          .map(s ->
+                            s.toOpenApiWithDefs(
+                              componentSchemas,
+                              "#/components/schemas/",
+                            )
+                          )
                           .default(JSON.Object(Map[])),
                       ],
                     ),
@@ -2800,7 +2824,12 @@ class ReactiveService<Handles: frozen>(
         req = mutable Vector<JSON.Value>[];
         for (p in op.params) {
           propMap = mutable Map<String, JSON.Value>[];
-          for (k => v in p.effectiveOpenApiSchema().value) propMap.set(k, v);
+          for (k => v in p.effectiveOpenApiSchemaWithDefs(
+            componentSchemas,
+            "#/components/schemas/",
+          ).value) {
+            propMap.set(k, v)
+          };
           if (!p.description.isEmpty()) {
             propMap.set("description", JSON.String(p.description))
           };
@@ -2846,7 +2875,12 @@ class ReactiveService<Handles: frozen>(
                   "application/json" => JSON.Object(
                     Map[
                       "schema" => op.responseSchema
-                        .map(s -> s.toOpenApi())
+                        .map(s ->
+                          s.toOpenApiWithDefs(
+                            componentSchemas,
+                            "#/components/schemas/",
+                          )
+                        )
                         .default(
                           JSON.Object(Map["type" => JSON.String("object")]),
                         ),
@@ -2865,7 +2899,12 @@ class ReactiveService<Handles: frozen>(
                   "application/json" => JSON.Object(
                     Map[
                       "schema" => op.responseSchema
-                        .map(s -> s.toOpenApi())
+                        .map(s ->
+                          s.toOpenApiWithDefs(
+                            componentSchemas,
+                            "#/components/schemas/",
+                          )
+                        )
                         .default(JSON.Object(Map[])),
                     ],
                   ),
@@ -2918,9 +2957,7 @@ class ReactiveService<Handles: frozen>(
       paths.set(p, JSON.Object(methods.chill()))
     };
     componentsMap = mutable Map<String, JSON.Value>[
-      "schemas" => JSON.Object(
-        Map["ServiceError" => static::openApiServiceErrorSchema()],
-      ),
+      "schemas" => JSON.Object(componentSchemas.chill()),
     ];
     if (
       this.authProvider.isSome() ||

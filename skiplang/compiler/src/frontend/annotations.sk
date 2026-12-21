@@ -220,6 +220,7 @@ base class AnnotationArgKind uses Equality {
   | FloatKind()
   | BoolKind()
   | NumberKind()
+  | StringOrIntKind()
 
   fun accepts(arg: AnnotationArg): Bool
   | StringKind() -> arg is StringArg _
@@ -227,6 +228,7 @@ base class AnnotationArgKind uses Equality {
   | FloatKind() -> arg is FloatArg _
   | BoolKind() -> arg is BoolArg _
   | NumberKind() -> arg is IntArg _ || arg is FloatArg _
+  | StringOrIntKind() -> arg is StringArg _ || arg is IntArg _
 
   fun description(): String
   | StringKind() -> "a string"
@@ -234,6 +236,7 @@ base class AnnotationArgKind uses Equality {
   | FloatKind() -> "a float"
   | BoolKind() -> "a boolean"
   | NumberKind() -> "a number"
+  | StringOrIntKind() -> "a string or an integer"
 }
 
 base class AnnotationTarget uses Equality {
@@ -262,6 +265,8 @@ class AnnotationSpec{
   params: Array<AnnotationArgKind> = Array[],
   // How many of the leading arguments are required; the others are optional.
   required: Int = 0,
+  // When true, the last parameter kind may be repeated arbitrarily many times.
+  variadic: Bool = false,
   // When not empty, the values a string argument may take.
   stringValues: Array<String> = Array[],
   // Whether one definition may carry the annotation several times.
@@ -289,6 +294,21 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
     params => Array[StringKind()],
     targets => callableOrClassOrConst,
   };
+  paramInt = AnnotationSpec{
+    params => Array[IntKind()],
+    required => 1,
+    targets => Array[ParamTarget()],
+  };
+  paramNumber = AnnotationSpec{
+    params => Array[NumberKind()],
+    required => 1,
+    targets => Array[ParamTarget()],
+  };
+  paramString = AnnotationSpec{
+    params => Array[StringKind()],
+    required => 1,
+    targets => Array[ParamTarget()],
+  };
   Array[
     (
       "@alloc",
@@ -311,7 +331,26 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
     ("@cpp_runtime", symbol),
     ("@cpp_virtual", AnnotationSpec{targets => Array[MethodTarget()]}),
     ("@debug", AnnotationSpec{targets => callableOrClassOrConst}),
+    (
+      "@description",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        targets => Array[ClassTarget(), ParamTarget()],
+      },
+    ),
     ("@disasm", flag),
+    (
+      "@enum",
+      AnnotationSpec{
+        params => Array[StringOrIntKind()],
+        required => 1,
+        variadic => true,
+        targets => Array[ParamTarget()],
+      },
+    ),
+    ("@exclusive_max", paramNumber),
+    ("@exclusive_min", paramNumber),
     ("@export", exportSymbol),
     (
       "@ffi_mode",
@@ -327,14 +366,25 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
         targets => callable,
       },
     ),
+    ("@format", paramString),
     ("@gc", flag),
     ("@intrinsic", flag),
+    ("@max", paramNumber),
+    ("@max_items", paramInt),
+    ("@max_length", paramInt),
     ("@may_alloc", flag),
+    ("@min", paramNumber),
+    ("@min_items", paramInt),
+    ("@min_length", paramInt),
+    ("@multiple_of", paramInt),
     ("@no_alloc", flag),
     ("@no_gc", flag),
     ("@no_inline", flag),
     ("@no_throw", flag),
+    ("@pattern", paramString),
     ("@pure", flag),
+    ("@schema", AnnotationSpec{targets => Array[ClassTarget()]}),
+    ("@serialize", AnnotationSpec{targets => Array[ClassTarget()]}),
     (
       "@synonym",
       AnnotationSpec{
@@ -351,6 +401,7 @@ const compilerAnnotations: Array<(String, AnnotationSpec)> = {
         targets => Array[ClassTarget()],
       },
     ),
+    ("@unique_items", AnnotationSpec{targets => Array[ParamTarget()]}),
     ("@wasm_export", exportSymbol),
     ("@wasm_import", symbol),
   ]
@@ -392,8 +443,12 @@ fun annotationErrors(
       )
     };
     max = spec.params.size();
-    if (args.size() < spec.required || args.size() > max) {
-      expected = if (max == 0) {
+    tooFew = args.size() < spec.required;
+    tooMany = !spec.variadic && args.size() > max;
+    if (tooFew || tooMany) {
+      expected = if (spec.variadic) {
+        `at least ${annotationArgumentCount(spec.required)}`
+      } else if (max == 0) {
         "no arguments"
       } else if (spec.required == max) {
         annotationArgumentCount(max)
@@ -405,7 +460,8 @@ fun annotationErrors(
       errors.push(`Annotation ${name} takes ${expected}, not ${args.size()}`)
     } else {
       for ((i, arg) in args.items()) {
-        kind = spec.params[i];
+        kindIdx = if (i < max) i else max - 1;
+        kind = spec.params[kindIdx];
         if (!kind.accepts(arg)) {
           errors.push(
             `Argument ${i +

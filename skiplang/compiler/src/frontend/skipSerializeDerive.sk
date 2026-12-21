@@ -1,0 +1,2190 @@
+module alias A = SkipAst;
+
+module SkipSerializeDerive;
+
+const kSchemaConstraintAnnotations: Set<String> = Set[
+  "@min",
+  "@max",
+  "@exclusive_min",
+  "@exclusive_max",
+  "@multiple_of",
+  "@min_length",
+  "@max_length",
+  "@pattern",
+  "@format",
+  "@min_items",
+  "@max_items",
+  "@unique_items",
+  "@enum",
+];
+
+// Reject schema-constraint annotations placed on parameters outside
+// `@schema` / `@serialize` class constructors.
+fun rejectSchemaConstraintAnnotationsOnParams(
+  params: Parameters<A.Parameter>,
+): void {
+  for (p in params) {
+    for (ann in p.annotations) {
+      if (kSchemaConstraintAnnotations.contains(ann.name)) {
+        SkipError.error(
+          p.name.i0,
+          `Annotation ${
+            ann.name
+          } is only valid on constructor parameters of @schema or @serialize classes`,
+        )
+      }
+    }
+  }
+}
+
+// Synthesizes `<Class>MetaClass` (extending `MetaClass<T>` and implementing
+// `Serialization.Serializer<T>` + `schemaDescriptorWithSeen(seen)`) and attaches
+// `meta` (`const meta` for non-generic classes, `static fun meta` for generic
+// ones) on classes annotated with `@serialize` or `@schema`.
+fun derive(
+  cd: A.Class_def,
+  inheritedParams: ?A.Class_params = None(),
+  attachMeta: Bool = true,
+  classMetaKind: String -> ?Bool = _ -> None(),
+  isChildOfBase: Bool = false,
+  modulePrefix: String = "",
+  baseClassName: ?A.Name = None(),
+): (A.Class_def, ?A.Class_def) {
+  hasSerialize = cd.annotations.contains("@serialize");
+  hasSchema = cd.annotations.contains("@schema");
+  if (!hasSerialize && !hasSchema) {
+    return (cd, None());
+  };
+
+  pos = cd.range;
+  (_, classNameStr) = cd.name;
+  annotLabel = if (hasSchema) "@schema" else "@serialize";
+
+  if (cd.extension.isSome()) {
+    SkipError.error(
+      pos,
+      `${annotLabel} cannot be applied to an extension class`,
+    );
+  };
+  if (cd.kind is A.KTrait()) {
+    SkipError.error(pos, `${annotLabel} cannot be applied to a trait`);
+  };
+  if (
+    attachMeta &&
+    (cd.consts.containsKey((pos, "meta")) ||
+      cd.methods.containsKey((pos, "meta")))
+  ) {
+    SkipError.error(
+      pos,
+      `Class '${classNameStr}' already defines 'meta'; remove ${annotLabel} or rename 'meta'`,
+    );
+  };
+
+  cd.kind match {
+  | A.KClass() ->
+    deriveConcrete(
+      cd,
+      inheritedParams,
+      attachMeta,
+      classMetaKind,
+      isChildOfBase,
+      modulePrefix,
+      baseClassName,
+      annotLabel,
+    )
+  | A.KBase() -> deriveBase(cd, hasSchema, modulePrefix, annotLabel)
+  | A.KTrait() -> invariant_violation("KTrait rejected above")
+  }
+}
+
+private fun deriveConcrete(
+  cd: A.Class_def,
+  inheritedParams: ?A.Class_params,
+  attachMeta: Bool,
+  classMetaKind: String -> ?Bool,
+  isChildOfBase: Bool,
+  modulePrefix: String,
+  baseClassName: ?A.Name,
+  annotLabel: String,
+): (A.Class_def, ?A.Class_def) {
+  pos = cd.range;
+  (_, classNameStr) = cd.name;
+  metaClassNameStr = classNameStr + "MetaClass";
+  metaClassName = (pos, metaClassNameStr);
+
+  (isNamed, fields, inheritedFieldNames) = collectConcreteFields(
+    cd,
+    inheritedParams,
+    isChildOfBase,
+    annotLabel,
+  );
+
+  // Build type-parameter mapping: for each class tparam `T` (with optional
+  // bounds), `<Class>MetaClass` declares `T` and a hygienic meta tparam
+  // `: .MetaClass<T>` with conditional `Serialization.Serializer<T>` when-clauses.
+  (
+    metaClassTparams,
+    metaClassFields,
+    tparamMap,
+    whenClauses,
+    targetType,
+  ) = buildMetaClassGenerics(pos, cd.name, cd.tparams);
+
+  // Synthesize static default-value helpers on the declaring class so default
+  // expressions execute in their own lexical scope (preserving `static::` and
+  // private members). Inherited defaults live on the declaring base class when
+  // `baseClassName` is present.
+  ownFieldsForDefaults = if (baseClassName.isSome()) {
+    fields.filter(p -> !inheritedFieldNames.contains(p.name.i1))
+  } else {
+    fields
+  };
+  updatedCd0 = attachDefaultHelpers(cd, ownFieldsForDefaults, annotLabel);
+
+  classDesc = cd.annotations.stringArg("@description").default("");
+
+  descMethod = makeDescriptionMethod(pos, classNameStr, cd.tparams, tparamMap);
+  typeKeyMethod = makeSchemaTypeKeyMethod(
+    pos,
+    modulePrefix,
+    classNameStr,
+    cd.tparams,
+    tparamMap,
+  );
+  schemaMethod = makeRecordSchemaMethod(
+    pos,
+    modulePrefix,
+    classDesc,
+    fields,
+    tparamMap,
+    classMetaKind,
+  );
+  serializeMethod = makeRecordSerializeMethod(
+    pos,
+    modulePrefix,
+    targetType,
+    fields,
+    tparamMap,
+    classMetaKind,
+    whenClauses,
+  );
+  deserializeMethod = makeRecordDeserializeMethod(
+    pos,
+    cd.name,
+    classNameStr,
+    modulePrefix,
+    targetType,
+    isNamed,
+    fields,
+    tparamMap,
+    classMetaKind,
+    whenClauses,
+    baseClassName,
+    inheritedFieldNames,
+  );
+
+  methods = UMap[
+    (pos, "description") => descMethod,
+    (pos, "schemaTypeKey") => typeKeyMethod,
+    (pos, "schemaDescriptorWithSeen") => schemaMethod,
+    (pos, "serialize") => serializeMethod,
+    (pos, "deserialize") => deserializeMethod,
+  ];
+
+  metaClassDef = makeMetaClassDef(
+    pos,
+    cd.private_,
+    metaClassName,
+    metaClassTparams,
+    metaClassFields,
+    targetType,
+    whenClauses,
+    methods,
+  );
+
+  updatedCd = if (attachMeta) {
+    attachMetaMember(updatedCd0, metaClassName, "meta", annotLabel)
+  } else {
+    attachMetaMember(updatedCd0, metaClassName, "selfMeta", annotLabel)
+  };
+  (updatedCd, Some(metaClassDef))
+}
+
+private fun deriveBase(
+  cd: A.Class_def,
+  hasSchema: Bool,
+  modulePrefix: String,
+  annotLabel: String,
+): (A.Class_def, ?A.Class_def) {
+  pos = cd.range;
+  (_, classNameStr) = cd.name;
+  metaClassNameStr = classNameStr + "MetaClass";
+  metaClassName = (pos, metaClassNameStr);
+
+  if (cd.open_.isSome() || cd.children_.isEmpty()) {
+    SkipError.error(
+      pos,
+      `${annotLabel} on a base class requires a closed hierarchy with 'children = ...'`,
+    );
+  };
+
+  propagatedAnnot = Annotation(if (hasSchema) "@schema" else "@serialize");
+  updatedChildren = cd.children_.map(chi -> {
+    if (
+      chi.chi_annotations.contains("@serialize") ||
+      chi.chi_annotations.contains("@schema")
+    ) {
+      chi
+    } else {
+      chi with {chi_annotations => chi.chi_annotations.add(propagatedAnnot)}
+    }
+  });
+
+  (
+    metaClassTparams,
+    metaClassFields,
+    tparamMap,
+    whenClauses,
+    targetType,
+  ) = buildMetaClassGenerics(pos, cd.name, cd.tparams);
+
+  classDesc = cd.annotations.stringArg("@description").default("");
+  childNames = updatedChildren.collect(Array).map(c -> c.chi_name);
+
+  descMethod = makeDescriptionMethod(pos, classNameStr, cd.tparams, tparamMap);
+  typeKeyMethod = makeSchemaTypeKeyMethod(
+    pos,
+    modulePrefix,
+    classNameStr,
+    cd.tparams,
+    tparamMap,
+  );
+  schemaMethod = makeUnionSchemaMethod(
+    pos,
+    modulePrefix,
+    classDesc,
+    childNames,
+    cd.tparams,
+    tparamMap,
+  );
+  serializeMethod = makeUnionSerializeMethod(
+    pos,
+    targetType,
+    childNames,
+    cd.tparams,
+    tparamMap,
+    whenClauses,
+  );
+  deserializeMethod = makeUnionDeserializeMethod(
+    pos,
+    classNameStr,
+    targetType,
+    childNames,
+    cd.tparams,
+    tparamMap,
+    whenClauses,
+  );
+
+  methods = UMap[
+    (pos, "description") => descMethod,
+    (pos, "schemaTypeKey") => typeKeyMethod,
+    (pos, "schemaDescriptorWithSeen") => schemaMethod,
+    (pos, "serialize") => serializeMethod,
+    (pos, "deserialize") => deserializeMethod,
+  ];
+
+  metaClassDef = makeMetaClassDef(
+    pos,
+    cd.private_,
+    metaClassName,
+    metaClassTparams,
+    metaClassFields,
+    targetType,
+    whenClauses,
+    methods,
+  );
+
+  cdWithDefaults = cd.params match {
+  | A.HasParams(baseCp) ->
+    (_, baseFields) = extractSingleParamList(
+      cd.range,
+      baseCp.params,
+      annotLabel,
+    );
+    attachDefaultHelpers(cd, baseFields, annotLabel)
+  | _ -> cd
+  };
+
+  updatedCd = attachMetaMember(
+    cdWithDefaults with {children_ => updatedChildren},
+    metaClassName,
+    "meta",
+    annotLabel,
+  );
+  (updatedCd, Some(metaClassDef))
+}
+
+/*****************************************************************************/
+/* Field collection for concrete classes */
+/*****************************************************************************/
+
+private fun collectConcreteFields(
+  cd: A.Class_def,
+  inheritedParams: ?A.Class_params,
+  isChildOfBase: Bool,
+  annotLabel: String,
+): (Bool, Array<A.Parameter>, Set<String>) {
+  if (!isChildOfBase && !cd.extends_.isEmpty()) {
+    SkipError.error(
+      cd.range,
+      `${annotLabel} on a class with 'extends' is only supported inside a base class 'children =' declaration`,
+    );
+  };
+
+  ownParams = cd.params match {
+  | A.NativeConstruct(fr) ->
+    SkipError.error(
+      fr,
+      `${annotLabel} cannot be applied to a native-constructed class`,
+    )
+  | A.NoParams() -> None()
+  | A.HasParams(cp) -> Some(cp)
+  };
+
+  (isNamed, rawFields, inheritedFieldNames) = (
+    ownParams,
+    inheritedParams,
+  ) match {
+  | (None(), None()) ->
+    SkipError.error(
+      cd.range,
+      `${annotLabel} requires a constructor (e.g. 'class ${cd.name.i1}()')`,
+    )
+  | (Some(cp), None()) ->
+    (n, fs) = extractSingleParamList(cd.range, cp.params, annotLabel);
+    (n, fs, Set[])
+  | (None(), Some(baseCp)) ->
+    (n, fs) = extractSingleParamList(cd.range, baseCp.params, annotLabel);
+    (n, fs, fs.map(p -> p.name.i1).collect(Set))
+  | (Some(cp), Some(baseCp)) ->
+    (cp.params, baseCp.params) match {
+    | (Positional(a1), _) if (a1.isEmpty()) ->
+      (n, fs) = extractSingleParamList(cd.range, baseCp.params, annotLabel);
+      (n, fs, fs.map(p -> p.name.i1).collect(Set))
+    | (_, Positional(a2)) if (a2.isEmpty()) ->
+      (n, fs) = extractSingleParamList(cd.range, cp.params, annotLabel);
+      (n, fs, Set[])
+    | (Named(m1), _) if (m1.isEmpty()) ->
+      (n, fs) = extractSingleParamList(cd.range, baseCp.params, annotLabel);
+      (n, fs, fs.map(p -> p.name.i1).collect(Set))
+    | (_, Named(m2)) if (m2.isEmpty()) ->
+      (n, fs) = extractSingleParamList(cd.range, cp.params, annotLabel);
+      (n, fs, Set[])
+    | (Named(m1), Named(m2)) ->
+      childSorted = m1.values().collect(Array).sortedBy(p ~> p.index, compare);
+      baseSorted = m2
+        .values()
+        .filter(p -> !m1.containsKey(p.name))
+        .collect(Array)
+        .sortedBy(p ~> p.index, compare);
+      (
+        true,
+        childSorted.concat(baseSorted),
+        baseSorted.map(p -> p.name.i1).collect(Set),
+      )
+    | (Positional(a1), Positional(a2)) ->
+      // Match skipInherit.merge_ordered_params: [child fields] @ [base fields]
+      // with duplicate ancestor fields removed.
+      childNames = a1.map(p -> p.name.i1).collect(Set);
+      baseFiltered = a2.filter(p -> !childNames.contains(p.name.i1));
+      (
+        false,
+        a1.concat(baseFiltered),
+        baseFiltered.map(p -> p.name.i1).collect(Set),
+      )
+    | (Mixed _, _)
+    | (_, Mixed _) ->
+      SkipError.error(
+        cd.range,
+        `${annotLabel} does not support mixed positional and named constructor parameters`,
+      )
+    | _ ->
+      SkipError.error(
+        cd.range,
+        `${annotLabel} cannot combine named and positional constructor parameters between base and child classes`,
+      )
+    }
+  };
+
+  for (p in rawFields) {
+    if (p.anonymous) {
+      SkipError.error(
+        p.name.i0,
+        `${annotLabel} requires named fields (add a field name to this parameter)`,
+      );
+    };
+    if (p.visibility.i1 != A.VPublic()) {
+      SkipError.error(
+        p.name.i0,
+        `${annotLabel} cannot serialize private or protected field '${
+          p.name.i1
+        }'`,
+      );
+    }
+  };
+
+  (isNamed, rawFields, inheritedFieldNames)
+}
+
+private fun extractSingleParamList(
+  range: FileRange,
+  params: Parameters<A.Parameter>,
+  annotLabel: String,
+): (Bool, Array<A.Parameter>) {
+  params match {
+  | Positional(arr) -> (false, arr)
+  | Named(umap) ->
+    (true, umap.values().collect(Array).sortedBy(p ~> p.index, compare))
+  | Mixed _ ->
+    SkipError.error(
+      range,
+      `${annotLabel} does not support mixed positional and named constructor parameters`,
+    )
+  }
+}
+
+/*****************************************************************************/
+/* Generic type parameters & meta member attachment */
+/*****************************************************************************/
+
+private fun freshIdent(used: mutable Set<String>, base: String): String {
+  cand = base;
+  while (used.contains(cand)) {
+    !cand = cand + "_"
+  };
+  used.insert(cand);
+  cand
+}
+
+fun attachBaseDefaultHelpers(
+  cd: A.Class_def,
+  baseCp: A.Class_params,
+  annotLabel: String,
+): A.Class_def {
+  (_, baseFields) = extractSingleParamList(cd.range, baseCp.params, annotLabel);
+  attachDefaultHelpers(cd, baseFields, annotLabel)
+}
+
+private fun attachDefaultHelpers(
+  cd: A.Class_def,
+  fields: Array<A.Parameter>,
+  annotLabel: String,
+): A.Class_def {
+  methods = cd.methods;
+  hasAny = false;
+  for (p in fields) {
+    p.value match {
+    | Some(defaultExpr) ->
+      !hasAny = true;
+      fpos = p.name.i0;
+      helperName = `__sk_default_${p.name.i1}`;
+      if (methods.containsKey((fpos, helperName))) {
+        SkipError.error(
+          fpos,
+          `${annotLabel} cannot synthesize default helper '${helperName}' because class '${
+            cd.name.i1
+          }' already defines it`,
+        )
+      };
+      helperTparams = cd.tparams.map(tp -> {
+        (_, _, n, bounds) = tp;
+        (A.Vnone(), "", n, bounds)
+      });
+      helperMethod = A.Method_def{
+        range => fpos,
+        visibility => (fpos, A.VPublic()),
+        static_ => Some(fpos),
+        macro_ => None(),
+        mutable_ => None(),
+        frozen_ => None(),
+        readonly_ => None(),
+        overridable_ => None(),
+        deferred_ => None(),
+        whenparams => Array[],
+        body => (fpos, A.Body(A.BExpr(_ ~> defaultExpr))),
+        annotations => Annotations(),
+        name => (fpos, helperName),
+        tparams => helperTparams,
+        params => Positional(Array[]),
+        return_ => p.type,
+        native_ => None(),
+        untracked_ => None(),
+        async_ => None(),
+      };
+      !methods = methods.set((fpos, helperName), helperMethod)
+    | None() -> void
+    }
+  };
+  if (hasAny) cd with {methods} else cd
+}
+
+private fun buildMetaClassGenerics(
+  pos: FileRange,
+  className: A.Name,
+  classTparams: Array<A.Type_parameter>,
+): (
+  Array<A.Type_parameter>,
+  Array<A.Parameter>,
+  Map<String, String>,
+  Array<A.When_type_clause>,
+  A.Type_,
+) {
+  usedNames = mutable Set<String>[];
+  for (tp in classTparams) {
+    (_, _, (_, tpName), _) = tp;
+    usedNames.insert(tpName)
+  };
+  metaTparams = mutable Vector<A.Type_parameter>[];
+  metaFields = mutable Vector<A.Parameter>[];
+  tparamMap = mutable Map<String, String>[];
+  whenClauses = mutable Vector<A.When_type_clause>[];
+  targetTargs = mutable Vector<A.Type_>[];
+
+  for ((idx, tp) in classTparams.items()) {
+    (_, _, (tpPos, tpName), tpBounds) = tp;
+    metaParamName = freshIdent(usedNames, `SkM_${idx}`);
+    metaFieldName = `skm_${idx}`;
+    tparamMap![tpName] = metaFieldName;
+
+    // Declare `T` (invariant) with the same upper bounds as on the target class.
+    metaTparams.push((A.Vnone(), "", (tpPos, tpName), tpBounds));
+
+    tType = (tpPos, A.Tapply(A.Tclass((tpPos, tpName)), Array[]));
+    targetTargs.push(tType);
+
+    // Declare `SkM_i: .MetaClass<T>`.
+    metaBound = (
+      tpPos,
+      A.Tapply(A.Tclass((tpPos, ".MetaClass")), Array[tType]),
+    );
+    metaTparams.push(
+      (A.Vnone(), "", (tpPos, metaParamName), Some(Array[metaBound])),
+    );
+
+    // Constructor field `skm_i: SkM_i`.
+    metaFieldType = (
+      tpPos,
+      A.Tapply(A.Tclass((tpPos, metaParamName)), Array[]),
+    );
+    metaFields.push(makeParam(tpPos, metaFieldName, metaFieldType, idx));
+
+    // When-clause: `SkM_i: Serialization.Serializer<T>`.
+    serializerBound = (
+      tpPos,
+      A.Tapply(
+        A.Tmodule_class(tpPos, (tpPos, "Serialization"), (tpPos, "Serializer")),
+        Array[tType],
+      ),
+    );
+    whenClauses.push((metaFieldType, Array[serializerBound]));
+  };
+
+  targetType = (pos, A.Tapply(A.Tclass(className), targetTargs.toArray()));
+  (
+    metaTparams.toArray(),
+    metaFields.toArray(),
+    tparamMap.chill(),
+    whenClauses.toArray(),
+    targetType,
+  )
+}
+
+private fun attachMetaMember(
+  cd: A.Class_def,
+  metaClassName: A.Name,
+  memberName: String,
+  annotLabel: String,
+): A.Class_def {
+  pos = cd.range;
+  if (
+    cd.consts.containsKey((pos, memberName)) ||
+    cd.methods.containsKey((pos, memberName))
+  ) {
+    SkipError.error(
+      pos,
+      `Class '${
+        cd.name.i1
+      }' already defines '${memberName}'; remove ${annotLabel} or rename '${memberName}'`,
+    )
+  };
+  if (cd.tparams.isEmpty()) {
+    metaType = (pos, A.Tapply(A.Tclass(metaClassName), Array[]));
+    metaVal = (
+      pos,
+      A.Call(
+        (pos, A.Cstr(metaClassName, Array[])),
+        Array[],
+        Positional(Array[]),
+      ),
+    );
+    constDef = A.Const_def{
+      annotations => Annotations(),
+      native_ => None(),
+      overridable_ => None(),
+      deferred_ => None(),
+      visibility => (pos, A.VPublic()),
+      name => (pos, memberName),
+      type => metaType,
+      value => (pos, A.Body(A.BExpr(_ ~> metaVal))),
+    };
+    cd with {consts => cd.consts.add((pos, memberName), constDef)}
+  } else {
+    // Re-declare fresh hygienic type parameters on `static fun meta`
+    // (matching `Option::meta`, `Array::meta`, etc.) so covariant/contravariant
+    // class tparams never trip variance checks or collide with user names.
+    usedNames = mutable Set<String>[];
+    for (tp in cd.tparams) {
+      (_, _, (_, tpName), _) = tp;
+      usedNames.insert(tpName)
+    };
+    fnTparams = mutable Vector<A.Type_parameter>[];
+    fnParams = mutable Vector<A.Parameter>[];
+    retTargs = mutable Vector<A.Type_>[];
+    callArgs = mutable Vector<A.Ordered_expr>[];
+
+    // Map original tparam names -> fresh hygienic names for rewriting bounds.
+    renameMap = mutable Map<String, String>[];
+    freshTNames = mutable Vector<String>[];
+    freshMNames = mutable Vector<String>[];
+    for ((idx, tp) in cd.tparams.items()) {
+      (_, _, (_, tpName), _) = tp;
+      ft = freshIdent(usedNames, `SkT_${idx}`);
+      fm = freshIdent(usedNames, `SkM_${idx}`);
+      renameMap![tpName] = ft;
+      freshTNames.push(ft);
+      freshMNames.push(fm);
+    };
+    frozenRename = renameMap.chill();
+
+    for ((idx, tp) in cd.tparams.items()) {
+      (_, _, (tpPos, _), tpBounds) = tp;
+      freshT = freshTNames[idx];
+      freshM = freshMNames[idx];
+      argName = `skm_${idx}`;
+      rewrittenBounds = tpBounds.map(bs ->
+        bs.map(b -> renameTypeParams(frozenRename, b))
+      );
+      fnTparams.push((A.Vnone(), "", (tpPos, freshT), rewrittenBounds));
+
+      tType = (tpPos, A.Tapply(A.Tclass((tpPos, freshT)), Array[]));
+      metaBound = (
+        tpPos,
+        A.Tapply(A.Tclass((tpPos, ".MetaClass")), Array[tType]),
+      );
+      fnTparams.push((A.Vnone(), "", (tpPos, freshM), Some(Array[metaBound])));
+
+      mType = (tpPos, A.Tapply(A.Tclass((tpPos, freshM)), Array[]));
+      fnParams.push(makeParam(tpPos, argName, mType, idx));
+      retTargs.push(tType);
+      retTargs.push(mType);
+      callArgs.push((idx, (tpPos, A.Var((tpPos, argName)))));
+    };
+
+    retType = (pos, A.Tapply(A.Tclass(metaClassName), retTargs.toArray()));
+    bodyExpr = (
+      pos,
+      A.Call(
+        (pos, A.Cstr(metaClassName, Array[])),
+        Array[],
+        Positional(callArgs.toArray()),
+      ),
+    );
+    metaMethod = A.Method_def{
+      range => pos,
+      visibility => (pos, A.VPublic()),
+      static_ => Some(pos),
+      macro_ => None(),
+      mutable_ => None(),
+      frozen_ => None(),
+      readonly_ => None(),
+      overridable_ => None(),
+      deferred_ => None(),
+      whenparams => Array[],
+      body => (pos, A.Body(A.BExpr(_ ~> bodyExpr))),
+      annotations => Annotations(),
+      async_ => None(),
+      name => (pos, memberName),
+      native_ => None(),
+      params => Positional(fnParams.toArray()),
+      return_ => retType,
+      tparams => fnTparams.toArray(),
+      untracked_ => None(),
+    };
+    cd with {methods => cd.methods.add((pos, memberName), metaMethod)}
+  }
+}
+
+private fun renameTypeParams(
+  rename: Map<String, String>,
+  ty: A.Type_,
+): A.Type_ {
+  (pos, t) = ty;
+  t1 = t match {
+  | A.Tapply(A.Tclass((npos, name)), targs) ->
+    newName = rename.maybeGet(name).default(name);
+    A.Tapply(
+      A.Tclass((npos, newName)),
+      targs.map(a -> renameTypeParams(rename, a)),
+    )
+  | A.Tapply(tn, targs) ->
+    A.Tapply(tn, targs.map(a -> renameTypeParams(rename, a)))
+  | A.Ttuple(tys) -> A.Ttuple(tys.map(a -> renameTypeParams(rename, a)))
+  | A.Tmutable(inner) -> A.Tmutable(renameTypeParams(rename, inner))
+  | A.Treadonly(inner) -> A.Treadonly(renameTypeParams(rename, inner))
+  | A.Tawaitable(inner) -> A.Tawaitable(renameTypeParams(rename, inner))
+  | other -> other
+  };
+  (pos, t1)
+}
+
+/*****************************************************************************/
+/* Synthesizing <Class>MetaClass */
+/*****************************************************************************/
+
+private fun makeMetaClassDef(
+  pos: FileRange,
+  private_: ?FileRange,
+  metaClassName: A.Name,
+  tparams: Array<A.Type_parameter>,
+  fields: Array<A.Parameter>,
+  targetType: A.Type_,
+  whenClauses: Array<A.When_type_clause>,
+  methods: UMap<A.Method_def>,
+): A.Class_def {
+  extends_ = Array[
+    A.Parent{
+      source => (pos, ""),
+      parent => (A.Tclass((pos, ".MetaClass")), Array[targetType]),
+      conditions => Array[],
+    },
+  ];
+  use = Array[
+    A.Parent{
+      source => (pos, ""),
+      parent => (
+        A.Tmodule_class(pos, (pos, "Serialization"), (pos, "Serializer")),
+        Array[targetType],
+      ),
+      conditions => whenClauses,
+    },
+  ];
+  params = A.HasParams(
+    A.Class_params{
+      pos,
+      final_ => None(),
+      params => Positional(fields),
+      source => metaClassName,
+      visibility => (pos, A.VPublic()),
+    },
+  );
+  A.Class_def{
+    range => pos,
+    depth => -2,
+    extension => None(),
+    native_ => None(),
+    kind => A.KClass(),
+    open_ => None(),
+    mutable_ => None(),
+    value => None(),
+    data => None(),
+    name => metaClassName,
+    tparams,
+    params,
+    extends_,
+    use,
+    children_ => List[],
+    consts => UMap[],
+    types => UMap[],
+    methods,
+    private_,
+    annotations => Annotations(),
+    fields => Array[],
+  }
+}
+
+/*****************************************************************************/
+/* Method builders: description, schemaDescriptor, serialize, deserialize */
+/*****************************************************************************/
+
+private fun makeDescriptionMethod(
+  pos: FileRange,
+  classNameStr: String,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+): A.Method_def {
+  bodyExpr = if (classTparams.isEmpty()) {
+    strLit(pos, classNameStr)
+  } else {
+    // Build `"ClassName<" + this.skm_0.description() + ", " + ... + ">"`
+    acc: A.Expr = strLit(pos, classNameStr + "<");
+    for ((idx, tp) in classTparams.items()) {
+      (_, _, (_, tpName), _) = tp;
+      if (idx > 0) {
+        !acc = (pos, A.Binop((pos, A.Plus()), acc, strLit(pos, ", ")));
+      };
+      mExpr = thisDot(pos, tparamMap[tpName]);
+      descCall = callMethod(pos, mExpr, "description", Array[]);
+      !acc = (pos, A.Binop((pos, A.Plus()), acc, descCall));
+    };
+    (pos, A.Binop((pos, A.Plus()), acc, strLit(pos, ">")))
+  };
+  makeMethod(
+    pos,
+    "description",
+    Array[],
+    rootType(pos, ".String"),
+    Array[],
+    bodyExpr,
+  )
+}
+
+private fun makeSchemaTypeKeyMethod(
+  pos: FileRange,
+  modulePrefix: String,
+  classNameStr: String,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+): A.Method_def {
+  qualName = if (modulePrefix.isEmpty()) {
+    classNameStr
+  } else {
+    `${modulePrefix}.${classNameStr}`
+  };
+  bodyExpr = if (classTparams.isEmpty()) {
+    strLit(pos, qualName)
+  } else {
+    acc: A.Expr = strLit(pos, qualName + "<");
+    for ((idx, tp) in classTparams.items()) {
+      (_, _, (_, tpName), _) = tp;
+      if (idx > 0) {
+        !acc = (pos, A.Binop((pos, A.Plus()), acc, strLit(pos, ", ")));
+      };
+      mExpr = thisDot(pos, tparamMap[tpName]);
+      keyCall = callMethod(pos, mExpr, "schemaTypeKey", Array[]);
+      !acc = (pos, A.Binop((pos, A.Plus()), acc, keyCall));
+    };
+    (pos, A.Binop((pos, A.Plus()), acc, strLit(pos, ">")))
+  };
+  makeMethod(
+    pos,
+    "schemaTypeKey",
+    Array[],
+    rootType(pos, ".String"),
+    Array[],
+    bodyExpr,
+  )
+}
+
+private fun qualifiedKeyExpr(pos: FileRange, _modulePrefix: String): A.Expr {
+  callMethod(pos, (pos, A.Var((pos, "this"))), "schemaTypeKey", Array[])
+}
+
+private fun makeRecordSchemaMethod(
+  pos: FileRange,
+  modulePrefix: String,
+  classDesc: String,
+  fields: Array<A.Parameter>,
+  tparamMap: Map<String, String>,
+  classMetaKind: String -> ?Bool,
+): A.Method_def {
+  fieldExprs = fields.map(p -> {
+    fpos = p.name.i0;
+    fname = p.name.i1;
+    metaExpr = metaExprForType(
+      fpos,
+      tparamMap,
+      classMetaKind,
+      modulePrefix,
+      p.type,
+    );
+    schemaExpr = callMethod(
+      fpos,
+      metaExpr,
+      "schemaDescriptorWithSeen",
+      Array[varExpr(fpos, "skNextSeen")],
+    );
+    hasDefault = p.value.isSome();
+    required = !hasDefault && !isOptionType(p.type);
+    constraintExprs = constraintsForParam(p);
+    namedCall(
+      fpos,
+      serializationCstr(fpos, "SchemaField"),
+      Array[
+        ("name", strLit(fpos, fname)),
+        ("schema", schemaExpr),
+        ("required", boolLit(fpos, required)),
+        ("hasDefault", boolLit(fpos, hasDefault)),
+        ("constraints", arrayLit(fpos, constraintExprs)),
+      ],
+    )
+  });
+
+  recordExpr = namedCall(
+    pos,
+    serializationCstr(pos, "SchemaRecord"),
+    Array[
+      ("name", varExpr(pos, "skTypeKey")),
+      ("fields", arrayLit(pos, fieldExprs)),
+      ("description", strLit(pos, classDesc)),
+    ],
+  );
+
+  refExpr = namedCall(
+    pos,
+    serializationCstr(pos, "SchemaRef"),
+    Array[("name", varExpr(pos, "skTypeKey"))],
+  );
+
+  condExpr = callMethod(
+    pos,
+    varExpr(pos, "skSeen"),
+    "contains",
+    Array[varExpr(pos, "skTypeKey")],
+  );
+  elseBranch = if (fields.isEmpty()) {
+    recordExpr
+  } else {
+    nextSeenExpr = callMethod(
+      pos,
+      varExpr(pos, "skSeen"),
+      "set",
+      Array[varExpr(pos, "skTypeKey")],
+    );
+    bindLocal(pos, "skNextSeen", nextSeenExpr, recordExpr)
+  };
+  bodyExpr = bindLocal(
+    pos,
+    "skTypeKey",
+    qualifiedKeyExpr(pos, modulePrefix),
+    (pos, A.If(condExpr, refExpr, elseBranch)),
+  );
+
+  seenType = (
+    pos,
+    A.Tapply(A.Tclass((pos, ".SortedSet")), Array[rootType(pos, ".String")]),
+  );
+  makeMethod(
+    pos,
+    "schemaDescriptorWithSeen",
+    Array[makeParam(pos, "skSeen", seenType, 0)],
+    serializationType(pos, "SchemaDescriptor"),
+    Array[],
+    bodyExpr,
+  )
+}
+
+private fun makeRecordSerializeMethod(
+  pos: FileRange,
+  modulePrefix: String,
+  targetType: A.Type_,
+  fields: Array<A.Parameter>,
+  tparamMap: Map<String, String>,
+  classMetaKind: String -> ?Bool,
+  whenClauses: Array<A.When_type_clause>,
+): A.Method_def {
+  fieldNameLits = fields.map(p -> strLit(p.name.i0, p.name.i1));
+  writeRecordCall = callMethod(
+    pos,
+    varExpr(pos, "writer"),
+    "writeRecord",
+    Array[arrayLit(pos, fieldNameLits)],
+  );
+
+  endCall = callMethod(pos, varExpr(pos, "skRecord"), "end", Array[]);
+  stmts: A.Expr = endCall;
+  for (p in fields.reversed()) {
+    fpos = p.name.i0;
+    fname = p.name.i1;
+    fieldAccess = (fpos, A.Dot(varExpr(fpos, "value"), (fpos, fname)));
+    metaExpr = metaExprForType(
+      fpos,
+      tparamMap,
+      classMetaKind,
+      modulePrefix,
+      p.type,
+    );
+    writeItem = callMethod(
+      fpos,
+      varExpr(fpos, "skRecord"),
+      "writeItem",
+      Array[strLit(fpos, fname), fieldAccess, metaExpr],
+    );
+    !stmts = (fpos, A.Seq(writeItem, stmts));
+  };
+
+  bodyExpr = bindLocal(pos, "skRecord", writeRecordCall, stmts);
+
+  writerType = (pos, A.Tmutable(serializationType(pos, "Writer")));
+  valParamName = if (fields.isEmpty()) "_value" else "value";
+  makeMethod(
+    pos,
+    "serialize",
+    Array[
+      makeParam(pos, valParamName, targetType, 0),
+      makeParam(pos, "writer", writerType, 1),
+    ],
+    rootType(pos, ".Void"),
+    whenClauses,
+    bodyExpr,
+  )
+}
+
+private fun makeRecordDeserializeMethod(
+  pos: FileRange,
+  className: A.Name,
+  classNameStr: String,
+  modulePrefix: String,
+  targetType: A.Type_,
+  isNamed: Bool,
+  fields: Array<A.Parameter>,
+  tparamMap: Map<String, String>,
+  classMetaKind: String -> ?Bool,
+  whenClauses: Array<A.When_type_clause>,
+  baseClassName: ?A.Name,
+  inheritedFieldNames: Set<String>,
+): A.Method_def {
+  fieldNameLits = fields.map(p -> strLit(p.name.i0, p.name.i1));
+  readRecordCall = callMethod(
+    pos,
+    varExpr(pos, "reader"),
+    "readRecord",
+    Array[arrayLit(pos, fieldNameLits)],
+  );
+
+  // Build constructor call after `skRecord.end()`.
+  fieldExtract = (p: A.Parameter) -> {
+    fpos = p.name.i0;
+    fname = p.name.i1;
+    localName = `skf_${fname}`;
+    noneFallback = p.value match {
+    | Some(_) ->
+      helperClass = if (inheritedFieldNames.contains(fname)) {
+        baseClassName.default(className)
+      } else {
+        className
+      };
+      helperRef = (
+        fpos,
+        A.StaticDot(
+          (fpos, A.Cstr(helperClass, Array[])),
+          (fpos, `__sk_default_${fname}`),
+        ),
+      );
+      posCall(fpos, helperRef, Array[])
+    | None() ->
+      if (isOptionType(p.type)) {
+        posCall(fpos, (fpos, A.Cstr((fpos, ".None"), Array[])), Array[])
+      } else {
+        (
+          fpos,
+          A.Throw(
+            posCall(
+              fpos,
+              serializationCstr(fpos, "RecordMissingFieldError"),
+              Array[strLit(fpos, classNameStr), strLit(fpos, fname)],
+            ),
+          ),
+        )
+      }
+    };
+    branches = List[
+      (
+        (
+          fpos,
+          A.Pat_type(
+            A.Tid_object(A.Tclass((fpos, ".Some"))),
+            Some(Positional(Array[(fpos, A.Pat_var((fpos, "skv")))])),
+            A.Complete(),
+          ),
+        ),
+        None(),
+        varExpr(fpos, "skv"),
+      ),
+      (
+        (
+          fpos,
+          A.Pat_type(
+            A.Tid_object(A.Tclass((fpos, ".None"))),
+            Some(Positional(Array[])),
+            A.Complete(),
+          ),
+        ),
+        None(),
+        noneFallback,
+      ),
+    ];
+    (fpos, A.Match(varExpr(fpos, localName), branches))
+  };
+
+  ctorCall = if (isNamed) {
+    namedCall(
+      pos,
+      (pos, A.Cstr(className, Array[])),
+      fields.map(p -> (p.name.i1, fieldExtract(p))),
+    )
+  } else {
+    posCall(pos, (pos, A.Cstr(className, Array[])), fields.map(fieldExtract))
+  };
+
+  endAndConstruct = (
+    pos,
+    A.Seq(callMethod(pos, varExpr(pos, "skRecord"), "end", Array[]), ctorCall),
+  );
+
+  // Build `loop { skRecord.readKey() match { ... } }`.
+  matchBranches = mutable Vector<A.Match_branch>[];
+  for (p in fields) {
+    fpos = p.name.i0;
+    fname = p.name.i1;
+    localName = `skf_${fname}`;
+    metaExpr = metaExprForType(
+      fpos,
+      tparamMap,
+      classMetaKind,
+      modulePrefix,
+      p.type,
+    );
+    readVal = callMethod(
+      fpos,
+      varExpr(fpos, "skRecord"),
+      "readValue",
+      Array[metaExpr],
+    );
+    someVal = posCall(
+      fpos,
+      (fpos, A.Cstr((fpos, ".Some"), Array[])),
+      Array[readVal],
+    );
+    assignExpr = (
+      fpos,
+      A.Bind(
+        (fpos, A.Lvalue_assign(A.Lvalue_assign_local((fpos, localName)))),
+        someVal,
+        (fpos, A.evoid_),
+        false,
+      ),
+    );
+    pat = (
+      fpos,
+      A.Pat_type(
+        A.Tid_object(A.Tclass((fpos, ".Some"))),
+        Some(Positional(Array[(fpos, A.Pat_literal(A.StringLiteral(fname)))])),
+        A.Complete(),
+      ),
+    );
+    matchBranches.push((pat, None(), assignExpr));
+  };
+  // Unknown key -> `throw Serialization.FieldNotInClassError(skk, fieldNames)`.
+  matchBranches.push(
+    (
+      (
+        pos,
+        A.Pat_type(
+          A.Tid_object(A.Tclass((pos, ".Some"))),
+          Some(Positional(Array[(pos, A.Pat_var((pos, "skk")))])),
+          A.Complete(),
+        ),
+      ),
+      None(),
+      (
+        pos,
+        A.Throw(
+          posCall(
+            pos,
+            serializationCstr(pos, "FieldNotInClassError"),
+            Array[varExpr(pos, "skk"), arrayLit(pos, fieldNameLits)],
+          ),
+        ),
+      ),
+    ),
+  );
+  // None() -> `break void`.
+  matchBranches.push(
+    (
+      (
+        pos,
+        A.Pat_type(
+          A.Tid_object(A.Tclass((pos, ".None"))),
+          Some(Positional(Array[])),
+          A.Complete(),
+        ),
+      ),
+      None(),
+      (pos, A.Break((pos, A.evoid_))),
+    ),
+  );
+
+  loopExpr = (
+    pos,
+    A.Loop(
+      (
+        pos,
+        A.Match(
+          callMethod(pos, varExpr(pos, "skRecord"), "readKey", Array[]),
+          List::createFromItems(matchBranches),
+        ),
+      ),
+    ),
+  );
+
+  // Bind each `skf_<field>: ?<T> = .None()` before the loop.
+  afterRecord: A.Expr = (pos, A.Seq(loopExpr, endAndConstruct));
+  for (p in fields.reversed()) {
+    fpos = p.name.i0;
+    fname = p.name.i1;
+    localName = `skf_${fname}`;
+    optType = (fpos, A.Tapply(A.Tclass((fpos, ".Option")), Array[p.type]));
+    initVal = (
+      fpos,
+      A.Annotated(
+        posCall(fpos, (fpos, A.Cstr((fpos, ".None"), Array[])), Array[]),
+        optType,
+      ),
+    );
+    !afterRecord = bindLocal(fpos, localName, initVal, afterRecord);
+  };
+
+  bodyExpr = bindLocal(pos, "skRecord", readRecordCall, afterRecord);
+
+  readerType = (pos, A.Tmutable(serializationType(pos, "Reader")));
+  makeMethod(
+    pos,
+    "deserialize",
+    Array[makeParam(pos, "reader", readerType, 0)],
+    targetType,
+    whenClauses,
+    bodyExpr,
+  )
+}
+
+/*****************************************************************************/
+/* Union (base class with children = ...) method builders */
+/*****************************************************************************/
+
+private fun childMetaExpr(
+  pos: FileRange,
+  childName: A.Name,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+): A.Expr {
+  (cpos, cname) = childName;
+  metaCstr = (cpos, A.Cstr((cpos, cname + "MetaClass"), Array[]));
+  args = classTparams.map(tp -> {
+    (_, _, (_, tpName), _) = tp;
+    thisDot(pos, tparamMap[tpName])
+  });
+  posCall(pos, metaCstr, args)
+}
+
+private fun makeUnionSchemaMethod(
+  pos: FileRange,
+  modulePrefix: String,
+  classDesc: String,
+  childNames: Array<A.Name>,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+): A.Method_def {
+  variantExprs = childNames.map(cn -> {
+    (cpos, cname) = cn;
+    cMeta = childMetaExpr(cpos, cn, classTparams, tparamMap);
+    namedCall(
+      cpos,
+      serializationCstr(cpos, "SchemaVariant"),
+      Array[
+        ("name", strLit(cpos, cname)),
+        (
+          "schema",
+          callMethod(
+            cpos,
+            cMeta,
+            "schemaDescriptorWithSeen",
+            Array[varExpr(cpos, "skNextSeen")],
+          ),
+        ),
+      ],
+    )
+  });
+
+  unionExpr = namedCall(
+    pos,
+    serializationCstr(pos, "SchemaUnion"),
+    Array[
+      ("name", varExpr(pos, "skTypeKey")),
+      ("variants", arrayLit(pos, variantExprs)),
+      ("description", strLit(pos, classDesc)),
+    ],
+  );
+
+  refExpr = namedCall(
+    pos,
+    serializationCstr(pos, "SchemaRef"),
+    Array[("name", varExpr(pos, "skTypeKey"))],
+  );
+
+  condExpr = callMethod(
+    pos,
+    varExpr(pos, "skSeen"),
+    "contains",
+    Array[varExpr(pos, "skTypeKey")],
+  );
+  nextSeenExpr = callMethod(
+    pos,
+    varExpr(pos, "skSeen"),
+    "set",
+    Array[varExpr(pos, "skTypeKey")],
+  );
+  elseBranch = bindLocal(pos, "skNextSeen", nextSeenExpr, unionExpr);
+  bodyExpr = bindLocal(
+    pos,
+    "skTypeKey",
+    qualifiedKeyExpr(pos, modulePrefix),
+    (pos, A.If(condExpr, refExpr, elseBranch)),
+  );
+
+  seenType = (
+    pos,
+    A.Tapply(A.Tclass((pos, ".SortedSet")), Array[rootType(pos, ".String")]),
+  );
+  makeMethod(
+    pos,
+    "schemaDescriptorWithSeen",
+    Array[makeParam(pos, "skSeen", seenType, 0)],
+    serializationType(pos, "SchemaDescriptor"),
+    Array[],
+    bodyExpr,
+  )
+}
+
+private fun makeUnionSerializeMethod(
+  pos: FileRange,
+  targetType: A.Type_,
+  childNames: Array<A.Name>,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+  whenClauses: Array<A.When_type_clause>,
+): A.Method_def {
+  branches = childNames.map(cn -> {
+    (cpos, cname) = cn;
+    pat = (
+      cpos,
+      A.Pat_as(
+        (cpos, A.Pat_type(A.Tid_object(A.Tclass(cn)), None(), A.Incomplete())),
+        (cpos, "skv"),
+      ),
+    );
+    cMeta = childMetaExpr(cpos, cn, classTparams, tparamMap);
+    rhs = callMethod(
+      cpos,
+      varExpr(cpos, "writer"),
+      "writeVariant",
+      Array[strLit(cpos, cname), varExpr(cpos, "skv"), cMeta],
+    );
+    (pat, None(), rhs)
+  });
+
+  bodyExpr = (
+    pos,
+    A.Match(varExpr(pos, "value"), List::createFromItems(branches)),
+  );
+  writerType = (pos, A.Tmutable(serializationType(pos, "Writer")));
+  makeMethod(
+    pos,
+    "serialize",
+    Array[
+      makeParam(pos, "value", targetType, 0),
+      makeParam(pos, "writer", writerType, 1),
+    ],
+    rootType(pos, ".Void"),
+    whenClauses,
+    bodyExpr,
+  )
+}
+
+private fun makeUnionDeserializeMethod(
+  pos: FileRange,
+  classNameStr: String,
+  targetType: A.Type_,
+  childNames: Array<A.Name>,
+  classTparams: Array<A.Type_parameter>,
+  tparamMap: Map<String, String>,
+  whenClauses: Array<A.When_type_clause>,
+): A.Method_def {
+  branches = mutable Vector<A.Match_branch>[];
+  for (cn in childNames) {
+    (cpos, cname) = cn;
+    cMeta = childMetaExpr(cpos, cn, classTparams, tparamMap);
+    rhs = callMethod(
+      cpos,
+      cMeta,
+      "deserialize",
+      Array[varExpr(cpos, "skvalueReader")],
+    );
+    branches.push(((cpos, A.Pat_literal(A.StringLiteral(cname))), None(), rhs));
+  };
+  branches.push(
+    (
+      (pos, A.Pat_var((pos, "_"))),
+      None(),
+      (
+        pos,
+        A.Throw(
+          posCall(
+            pos,
+            serializationCstr(pos, "NotChildClassError"),
+            Array[strLit(pos, classNameStr), varExpr(pos, "skTag")],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  matchExpr = (
+    pos,
+    A.Match(varExpr(pos, "skTag"), List::createFromItems(branches)),
+  );
+  endAndRet = (
+    pos,
+    A.Seq(posCall(pos, varExpr(pos, "skEnd"), Array[]), varExpr(pos, "skRes")),
+  );
+  bindRes = bindLocal(pos, "skRes", matchExpr, endAndRet);
+  tupleLval = (
+    pos,
+    A.Lvalue_tuple(
+      Array[
+        (pos, A.Lvalue_bind_local((pos, "skTag"))),
+        (pos, A.Lvalue_bind_local((pos, "skvalueReader"))),
+        (pos, A.Lvalue_bind_local((pos, "skEnd"))),
+      ],
+    ),
+  );
+  bodyExpr = (
+    pos,
+    A.Bind(
+      tupleLval,
+      callMethod(pos, varExpr(pos, "reader"), "readVariant", Array[]),
+      bindRes,
+      false,
+    ),
+  );
+
+  readerType = (pos, A.Tmutable(serializationType(pos, "Reader")));
+  makeMethod(
+    pos,
+    "deserialize",
+    Array[makeParam(pos, "reader", readerType, 0)],
+    targetType,
+    whenClauses,
+    bodyExpr,
+  )
+}
+
+/*****************************************************************************/
+/* Field type -> meta expression & parameter annotation -> SchemaConstraint */
+/*****************************************************************************/
+
+private fun metaExprForType(
+  pos: FileRange,
+  tparamMap: Map<String, String>,
+  classMetaKind: String -> ?Bool,
+  modulePrefix: String,
+  ty: A.Type_,
+): A.Expr {
+  (tpos, t) = ty;
+  t match {
+  | A.Tapply(
+    A.Tclass((_, tname)),
+    targs,
+  ) if (targs.isEmpty() && tparamMap.containsKey(tname)) ->
+    thisDot(tpos, tparamMap[tname])
+  | A.Tapply(
+    A.Tparam((_, tname), _),
+    targs,
+  ) if (targs.isEmpty() && tparamMap.containsKey(tname)) ->
+    thisDot(tpos, tparamMap[tname])
+  | A.Tapply(tn, targs) ->
+    unionChildMetaOpt: ?A.Expr = tn match {
+    | A.Tclass((npos, cname)) ->
+      isChild = if (cname.startsWith(".")) {
+        classMetaKind(cname.stripPrefix(".")) == Some(true)
+      } else if (modulePrefix.isEmpty()) {
+        classMetaKind(cname) == Some(true)
+      } else {
+        classMetaKind(`${modulePrefix}.${cname}`) match {
+        | Some(v) -> v
+        | None() -> classMetaKind(cname) == Some(true)
+        }
+      };
+      if (isChild) {
+        metaCstr = (npos, A.Cstr((npos, cname + "MetaClass"), Array[]));
+        Some(
+          posCall(
+            tpos,
+            metaCstr,
+            targs.map(a ->
+              metaExprForType(a.i0, tparamMap, classMetaKind, modulePrefix, a)
+            ),
+          ),
+        )
+      } else {
+        None()
+      }
+    | A.Tmodule_class(mpos, mn, (cpos, cname)) ->
+      if (classMetaKind(`${mn.i1}.${cname}`) == Some(true)) {
+        metaCstr = (
+          mpos,
+          A.Dot((mpos, A.Cstr(mn, Array[])), (cpos, cname + "MetaClass")),
+        );
+        Some(
+          posCall(
+            tpos,
+            metaCstr,
+            targs.map(a ->
+              metaExprForType(a.i0, tparamMap, classMetaKind, modulePrefix, a)
+            ),
+          ),
+        )
+      } else {
+        None()
+      }
+    | _ -> None()
+    };
+    unionChildMetaOpt match {
+    | Some(expr) -> expr
+    | None() ->
+      clsExpr = tn match {
+      | A.Tclass(n) -> (tpos, A.Cstr(n, Array[]))
+      | A.Tmodule_class(mpos, mn, cn) ->
+        (mpos, A.Dot((mpos, A.Cstr(mn, Array[])), cn))
+      | _ ->
+        SkipError.error(
+          tpos,
+          "@serialize/@schema does not support this field type",
+        )
+      };
+      metaRef = (tpos, A.StaticDot(clsExpr, (tpos, "meta")));
+      if (targs.isEmpty()) {
+        metaRef
+      } else {
+        posCall(
+          tpos,
+          metaRef,
+          targs.map(a ->
+            metaExprForType(a.i0, tparamMap, classMetaKind, modulePrefix, a)
+          ),
+        )
+      }
+    }
+  | A.Ttuple(tys) ->
+    n = tys.size();
+    if (n < 2 || n > 10) {
+      SkipError.error(
+        tpos,
+        `@serialize/@schema supports tuples of arity 2..10, got ${n}`,
+      );
+    };
+    metaRef = (
+      tpos,
+      A.StaticDot(
+        (tpos, A.Cstr((tpos, `.Tuple${n}`), Array[])),
+        (tpos, "meta"),
+      ),
+    );
+    posCall(
+      tpos,
+      metaRef,
+      tys.map(a ->
+        metaExprForType(a.i0, tparamMap, classMetaKind, modulePrefix, a)
+      ),
+    )
+  | _ ->
+    SkipError.error(pos, "@serialize/@schema does not support this field type")
+  }
+}
+
+private fun isOptionType(ty: A.Type_): Bool {
+  ty.i1 match {
+  | A.Tapply(A.Tclass((_, n)), targs) ->
+    (n == "Option" || n == ".Option") && targs.size() == 1
+  | _ -> false
+  }
+}
+
+private fun unwrapOptionTypeName(ty: A.Type_): ?String {
+  inner = ty.i1 match {
+  | A.Tapply(
+    A.Tclass((_, n)),
+    targs,
+  ) if ((n == "Option" || n == ".Option") && targs.size() == 1) ->
+    targs[0]
+  | _ -> ty
+  };
+  inner.i1 match {
+  | A.Tapply(A.Tclass((_, n)), _) ->
+    Some(if (n.startsWith(".")) n.stripPrefix(".") else n)
+  | _ -> None()
+  }
+}
+
+private fun isIntTypeName(n: String): Bool {
+  // Note: UInt64 is intentionally excluded because UInt64MetaClass emits
+  // SchemaString (decimal string) rather than SchemaInt.
+  n == "Int" ||
+    n == "Int8" ||
+    n == "Int16" ||
+    n == "Int32" ||
+    n == "UInt8" ||
+    n == "UInt16" ||
+    n == "UInt32"
+}
+
+private fun isSeqTypeName(n: String): Bool {
+  n == "Array" || n == "Vector" || n == "Set"
+}
+
+private fun constraintsForParam(param: A.Parameter): Array<A.Expr> {
+  pos = param.name.i0;
+  typeNameOpt = unwrapOptionTypeName(param.type);
+  out = mutable Vector<A.Expr>[];
+  for (ann in param.annotations) {
+    if (
+      ann.name != "@description" &&
+      kSchemaConstraintAnnotations.contains(ann.name) &&
+      typeNameOpt.isNone()
+    ) {
+      SkipError.error(
+        pos,
+        `Constraint ${ann.name} is not supported on this field type`,
+      )
+    };
+    ann.name match {
+    | "@min" ->
+      ann.args[0] match {
+      | IntArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn) && tn != "Float") {
+            SkipError.error(
+              pos,
+              `@min is only valid on Int or Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMinInt"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      | FloatArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (tn != "Float") {
+            SkipError.error(
+              pos,
+              `@min with a Float bound is only valid on Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMinFloat"),
+            Array[floatLit(pos, v)],
+          ),
+        )
+      | _ -> void
+      }
+    | "@max" ->
+      ann.args[0] match {
+      | IntArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn) && tn != "Float") {
+            SkipError.error(
+              pos,
+              `@max is only valid on Int or Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMaxInt"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      | FloatArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (tn != "Float") {
+            SkipError.error(
+              pos,
+              `@max with a Float bound is only valid on Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMaxFloat"),
+            Array[floatLit(pos, v)],
+          ),
+        )
+      | _ -> void
+      }
+    | "@exclusive_min" ->
+      ann.args[0] match {
+      | IntArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn) && tn != "Float") {
+            SkipError.error(
+              pos,
+              `@exclusive_min is only valid on Int or Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CExclusiveMinInt"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      | FloatArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (tn != "Float") {
+            SkipError.error(
+              pos,
+              `@exclusive_min with a Float bound is only valid on Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CExclusiveMinFloat"),
+            Array[floatLit(pos, v)],
+          ),
+        )
+      | _ -> void
+      }
+    | "@exclusive_max" ->
+      ann.args[0] match {
+      | IntArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn) && tn != "Float") {
+            SkipError.error(
+              pos,
+              `@exclusive_max is only valid on Int or Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CExclusiveMaxInt"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      | FloatArg(v) ->
+        typeNameOpt.each(tn -> {
+          if (tn != "Float") {
+            SkipError.error(
+              pos,
+              `@exclusive_max with a Float bound is only valid on Float fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CExclusiveMaxFloat"),
+            Array[floatLit(pos, v)],
+          ),
+        )
+      | _ -> void
+      }
+    | "@multiple_of" ->
+      ann.intArg().each(v -> {
+        if (v <= 0) {
+          SkipError.error(
+            pos,
+            `@multiple_of requires a positive integer (> 0), got ${v}`,
+          )
+        };
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn)) {
+            SkipError.error(
+              pos,
+              `@multiple_of is only valid on Int fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMultipleOf"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      })
+    | "@min_length" ->
+      ann.intArg().each(v -> {
+        if (v < 0) {
+          SkipError.error(
+            pos,
+            `@min_length requires a non-negative integer (>= 0), got ${v}`,
+          )
+        };
+        typeNameOpt.each(tn -> {
+          if (tn != "String") {
+            SkipError.error(
+              pos,
+              `@min_length is only valid on String fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMinLength"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      })
+    | "@max_length" ->
+      ann.intArg().each(v -> {
+        if (v < 0) {
+          SkipError.error(
+            pos,
+            `@max_length requires a non-negative integer (>= 0), got ${v}`,
+          )
+        };
+        typeNameOpt.each(tn -> {
+          if (tn != "String") {
+            SkipError.error(
+              pos,
+              `@max_length is only valid on String fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMaxLength"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      })
+    | "@pattern" ->
+      ann.stringArg().each(v -> {
+        typeNameOpt.each(tn -> {
+          if (tn != "String") {
+            SkipError.error(
+              pos,
+              `@pattern is only valid on String fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CPattern"),
+            Array[strLit(pos, v)],
+          ),
+        )
+      })
+    | "@format" ->
+      ann.stringArg().each(v -> {
+        typeNameOpt.each(tn -> {
+          if (tn != "String") {
+            SkipError.error(
+              pos,
+              `@format is only valid on String fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CFormat"),
+            Array[strLit(pos, v)],
+          ),
+        )
+      })
+    | "@description" ->
+      ann.stringArg().each(v ->
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CDescription"),
+            Array[strLit(pos, v)],
+          ),
+        )
+      )
+    | "@min_items" ->
+      ann.intArg().each(v -> {
+        if (v < 0) {
+          SkipError.error(
+            pos,
+            `@min_items requires a non-negative integer (>= 0), got ${v}`,
+          )
+        };
+        typeNameOpt.each(tn -> {
+          if (!isSeqTypeName(tn)) {
+            SkipError.error(
+              pos,
+              `@min_items is only valid on sequence fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMinItems"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      })
+    | "@max_items" ->
+      ann.intArg().each(v -> {
+        if (v < 0) {
+          SkipError.error(
+            pos,
+            `@max_items requires a non-negative integer (>= 0), got ${v}`,
+          )
+        };
+        typeNameOpt.each(tn -> {
+          if (!isSeqTypeName(tn)) {
+            SkipError.error(
+              pos,
+              `@max_items is only valid on sequence fields, not '${tn}'`,
+            )
+          }
+        });
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CMaxItems"),
+            Array[intLit(pos, v)],
+          ),
+        )
+      })
+    | "@unique_items" ->
+      typeNameOpt.each(tn -> {
+        if (!isSeqTypeName(tn)) {
+          SkipError.error(
+            pos,
+            `@unique_items is only valid on sequence fields, not '${tn}'`,
+          )
+        }
+      });
+      out.push(posCall(pos, serializationCstr(pos, "CUniqueItems"), Array[]))
+    | "@enum" ->
+      allStrings = ann.args.all(a -> a is StringArg _);
+      allInts = ann.args.all(a -> a is IntArg _);
+      if (allStrings) {
+        typeNameOpt.each(tn -> {
+          if (tn != "String") {
+            SkipError.error(
+              pos,
+              `@enum with string values is only valid on String fields, not '${tn}'`,
+            )
+          }
+        });
+        vals = ann.args.map(a ->
+          a match {
+          | StringArg(s) -> strLit(pos, s)
+          | _ -> invariant_violation("checked allStrings")
+          }
+        );
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CEnumString"),
+            Array[arrayLit(pos, vals)],
+          ),
+        );
+      } else if (allInts) {
+        typeNameOpt.each(tn -> {
+          if (!isIntTypeName(tn)) {
+            SkipError.error(
+              pos,
+              `@enum with integer values is only valid on Int fields, not '${tn}'`,
+            )
+          }
+        });
+        vals = ann.args.map(a ->
+          a match {
+          | IntArg(n) -> intLit(pos, n)
+          | _ -> invariant_violation("checked allInts")
+          }
+        );
+        out.push(
+          posCall(
+            pos,
+            serializationCstr(pos, "CEnumInt"),
+            Array[arrayLit(pos, vals)],
+          ),
+        );
+      } else {
+        SkipError.error(
+          pos,
+          "@enum arguments must all be strings or all be integers",
+        );
+      }
+    | _ -> void
+    }
+  };
+  out.toArray()
+}
+
+/*****************************************************************************/
+/* Low-level AST construction helpers */
+/*****************************************************************************/
+
+private fun rootType(pos: FileRange, name: String): A.Type_ {
+  (pos, A.Tapply(A.Tclass((pos, name)), Array[]))
+}
+
+private fun serializationType(pos: FileRange, name: String): A.Type_ {
+  (
+    pos,
+    A.Tapply(
+      A.Tmodule_class(pos, (pos, "Serialization"), (pos, name)),
+      Array[],
+    ),
+  )
+}
+
+private fun serializationCstr(pos: FileRange, name: String): A.Expr {
+  (pos, A.Dot((pos, A.Cstr((pos, "Serialization"), Array[])), (pos, name)))
+}
+
+private fun varExpr(pos: FileRange, name: String): A.Expr {
+  (pos, A.Var((pos, name)))
+}
+
+private fun thisDot(pos: FileRange, field: String): A.Expr {
+  (pos, A.Dot(varExpr(pos, "this"), (pos, field)))
+}
+
+private fun strLit(pos: FileRange, value: String): A.Expr {
+  (pos, A.Literal(A.StringLiteral(value)))
+}
+
+private fun intLit(pos: FileRange, value: Int): A.Expr {
+  (pos, A.Literal(A.IntLiteral(value)))
+}
+
+private fun floatLit(pos: FileRange, value: Float): A.Expr {
+  (pos, A.Literal(A.FloatLiteral(value)))
+}
+
+private fun boolLit(pos: FileRange, value: Bool): A.Expr {
+  (pos, A.Literal(A.BoolLiteral(value)))
+}
+
+private fun arrayLit(pos: FileRange, items: Array<A.Expr>): A.Expr {
+  (
+    pos,
+    A.CallArray(
+      (pos, A.Cstr((pos, ".Array"), Array[])),
+      Array[],
+      Positional(items.mapWithIndex((i, e) -> (i, e))),
+    ),
+  )
+}
+
+private fun posCall(pos: FileRange, fn: A.Expr, args: Array<A.Expr>): A.Expr {
+  (pos, A.Call(fn, Array[], Positional(args.mapWithIndex((i, e) -> (i, e)))))
+}
+
+private fun namedCall(
+  pos: FileRange,
+  fn: A.Expr,
+  args: Array<(String, A.Expr)>,
+): A.Expr {
+  map = UMap::createFromItems(
+    args.mapWithIndex((i, kv) -> ((pos, kv.i0), (i, kv.i1))),
+  );
+  (pos, A.Call(fn, Array[], Named(map)))
+}
+
+private fun callMethod(
+  pos: FileRange,
+  recv: A.Expr,
+  method: String,
+  args: Array<A.Expr>,
+): A.Expr {
+  posCall(pos, (pos, A.Dot(recv, (pos, method))), args)
+}
+
+private fun bindLocal(
+  pos: FileRange,
+  name: String,
+  rhs: A.Expr,
+  rest: A.Expr,
+): A.Expr {
+  (pos, A.Bind((pos, A.Lvalue_bind_local((pos, name))), rhs, rest, false))
+}
+
+private fun makeParam(
+  pos: FileRange,
+  name: String,
+  ty: A.Type_,
+  index: Int,
+): A.Parameter {
+  A.Parameter{
+    annotations => Annotations(),
+    visibility => (pos, A.VPublic()),
+    deferred_ => None(),
+    mutable_ => None(),
+    anonymous => false,
+    name => (pos, name),
+    type => ty,
+    value => None(),
+    source => None(),
+    index,
+  }
+}
+
+private fun makeMethod(
+  pos: FileRange,
+  name: String,
+  params: Array<A.Parameter>,
+  return_: A.Type_,
+  whenparams: Array<A.When_type_clause>,
+  bodyExpr: A.Expr,
+): A.Method_def {
+  A.Method_def{
+    range => pos,
+    visibility => (pos, A.VPublic()),
+    static_ => None(),
+    macro_ => None(),
+    mutable_ => None(),
+    frozen_ => None(),
+    readonly_ => None(),
+    overridable_ => None(),
+    deferred_ => None(),
+    whenparams,
+    body => (pos, A.Body(A.BExpr(_ ~> bodyExpr))),
+    annotations => Annotations(),
+    async_ => None(),
+    name => (pos, name),
+    native_ => None(),
+    params => Positional(params),
+    return_,
+    tparams => Array[],
+    untracked_ => None(),
+  }
+}
+
+module end;

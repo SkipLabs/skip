@@ -75,6 +75,7 @@ base class Schema {
     description: String = "",
   }
   | SBool{description: String = ""}
+  | SNull{description: String = ""}
   | SArray{
     items: Schema,
     minItems: ?Int = None(),
@@ -82,11 +83,16 @@ base class Schema {
     uniqueItems: Bool = false,
     description: String = "",
   }
+  | STuple{items: Array<Schema>, description: String = ""}
+  | SMap{key: Schema = SString{}, value: Schema, description: String = ""}
   | SObject{
     fields: Array<FieldSchema>,
     additionalProperties: Bool = true,
     description: String = "",
   }
+  | SUnion{variants: Array<(String, Schema)>, description: String = ""}
+  | SRef{name: String, description: String = ""}
+  | SDefs{root: Schema, defs: Map<String, Schema>, description: String = ""}
   | SOptional(inner: Schema)
   | SNullable(inner: Schema)
   | SRefined{
@@ -182,6 +188,106 @@ base class Schema {
     probe.result()
   }
 
+  // Auto-discovers a structural + constrained `Schema` directly from any
+  // `MetaClass<T>` (including compiler-derived `@schema` / `@serialize`
+  // classes via `User::meta`) without requiring a sample instance.
+  static fun fromMeta<T, M: MetaClass<T>>(meta: M): Schema {
+    static::fromDescriptor(meta.schemaDescriptor())
+  }
+
+  // Converts a format-agnostic `Serialization.SchemaDescriptor` into a `Schema`.
+  static fun fromDescriptor(desc: Serialization.SchemaDescriptor): Schema {
+    defs = mutable Map<String, Schema>[];
+    hasRef = mutable Ref(false);
+    root = static::fromDescriptorCollecting(desc, defs, hasRef);
+    res = if (hasRef.value && !defs.isEmpty()) {
+      SDefs{root, defs => defs.chill()}
+    } else {
+      root
+    };
+    res.validateDefinition();
+    res
+  }
+
+  private static fun fromDescriptorCollecting(
+    desc: Serialization.SchemaDescriptor,
+    defs: mutable Map<String, Schema>,
+    hasRef: mutable Ref<Bool>,
+  ): Schema {
+    desc match {
+    | Serialization.SchemaString{description, minLength, maxLength, pattern} ->
+      SString{description, minLength, maxLength, pattern}
+    | Serialization.SchemaInt{description, min, max} ->
+      SInt{description, min, max}
+    | Serialization.SchemaFloat{description} -> SFloat{description}
+    | Serialization.SchemaBool{description} -> SBool{description}
+    | Serialization.SchemaVoid{description} -> SNull{description}
+    | Serialization.SchemaOption(inner) ->
+      SNullable(static::fromDescriptorCollecting(inner, defs, hasRef))
+    | Serialization.SchemaArray(items) ->
+      SArray{items => static::fromDescriptorCollecting(items, defs, hasRef)}
+    | Serialization.SchemaSet(items) ->
+      SArray{
+        items => static::fromDescriptorCollecting(items, defs, hasRef),
+        uniqueItems => true,
+      }
+    | Serialization.SchemaMap{key, value} ->
+      SMap{
+        key => static::fromDescriptorCollecting(key, defs, hasRef),
+        value => static::fromDescriptorCollecting(value, defs, hasRef),
+      }
+    | Serialization.SchemaTuple(items) ->
+      STuple{
+        items => items.map(it ->
+          static::fromDescriptorCollecting(it, defs, hasRef)
+        ),
+      }
+    | Serialization.SchemaRecord{name, fields, description} ->
+      objSchema = SObject{
+        fields => fields.map(f -> {
+          rawSchema = static::fromDescriptorCollecting(f.schema, defs, hasRef);
+          constrained = applyFieldConstraints(rawSchema, f.constraints);
+          fieldDesc = f.constraints
+            .find(c -> c is Serialization.CDescription _)
+            .flatMap(c ->
+              c match {
+              | Serialization.CDescription(d) -> Some(d)
+              | _ -> None()
+              }
+            )
+            .default("");
+          FieldSchema{
+            name => f.name,
+            schema => constrained,
+            required => f.required,
+            description => fieldDesc,
+          }
+        }),
+        additionalProperties => false,
+        description,
+      };
+      if (!name.isEmpty()) {
+        defs.set(name, objSchema)
+      };
+      objSchema
+    | Serialization.SchemaUnion{name, variants, description} ->
+      unionSchema = SUnion{
+        variants => variants.map(v ->
+          (v.name, static::fromDescriptorCollecting(v.schema, defs, hasRef))
+        ),
+        description,
+      };
+      if (!name.isEmpty()) {
+        defs.set(name, unionSchema)
+      };
+      unionSchema
+    | Serialization.SchemaRef{name} ->
+      hasRef.!value = true;
+      SRef{name}
+    | Serialization.SchemaAny{description} -> SAny{description}
+    }
+  }
+
   fun optional(): Schema {
     SOptional(this)
   }
@@ -198,21 +304,86 @@ base class Schema {
     SRefined{inner => this, check, code, description}
   }
 
-  fun validateDefinition(): void {
+  fun validateDefinition(
+    scope: ?DefScope = None(),
+    nextScopeId: mutable Ref<Int> = mutable Ref(1),
+  ): void {
     this match {
     | SString{pattern} -> pattern.each(pat -> _ = parseSimpleRegex(pat))
     | SInt{multipleOf} ->
       multipleOf.each(m ->
         invariant(m > 0, `Schema SInt.multipleOf must be positive, got ${m}`)
       )
-    | SArray{items} -> items.validateDefinition()
-    | SObject{fields} -> for (f in fields) f.schema.validateDefinition()
+    | SArray{items} -> items.validateDefinition(scope, nextScopeId)
+    | STuple{items} ->
+      for (it in items) it.validateDefinition(scope, nextScopeId)
+    | SMap{key, value} ->
+      key.validateDefinition(scope, nextScopeId);
+      value.validateDefinition(scope, nextScopeId)
+    | SObject{fields} ->
+      for (f in fields) f.schema.validateDefinition(scope, nextScopeId)
+    | SUnion{variants} ->
+      for ((_, s) in variants) s.validateDefinition(scope, nextScopeId)
+    | SRef{name} ->
+      if (scope.flatMap(sc -> sc.lookup(name)).isNone()) {
+        invariant_violation(`Unresolved schema reference '${name}'`)
+      }
+    | SDefs{root, defs => innerDefs} ->
+      sid = nextScopeId.value;
+      nextScopeId.!value = sid + 1;
+      childScope = DefScope(sid, innerDefs, scope);
+      childScopeOpt = Some(childScope);
+      root.validateDefinition(childScopeOpt, nextScopeId);
+      for (_ => s in innerDefs) {
+        s.validateDefinition(childScopeOpt, nextScopeId)
+      };
+      checkPureRefCycle = (
+        start: Schema,
+        startScope: ?DefScope,
+        visited: mutable UnorderedSet<(Int, String)>,
+      ) -> {
+        cur = start;
+        curScope = startScope;
+        loop {
+          cur match {
+          | SRef{name} ->
+            curScope.flatMap(sc -> sc.lookup(name)) match {
+            | Some((declScopeId, next, declScope)) ->
+              if (!visited.maybeInsert((declScopeId, name))) {
+                invariant_violation(
+                  `Pure SRef cycle detected in schema definition involving '${name}'`,
+                )
+              };
+              !cur = next;
+              !curScope = Some(declScope)
+            | None() ->
+              invariant_violation(`Unresolved schema reference '${name}'`)
+            }
+          | SDefs{root => nestedRoot, defs => nestedDefs} ->
+            nsid = nextScopeId.value;
+            nextScopeId.!value = nsid + 1;
+            !curScope = Some(DefScope(nsid, nestedDefs, curScope));
+            !cur = nestedRoot
+          | SOptional(inner)
+          | SNullable(inner)
+          | SRefined{inner} ->
+            !cur = inner
+          | _ -> break void
+          }
+        }
+      };
+      checkPureRefCycle(root, childScopeOpt, mutable UnorderedSet[]);
+      for (k => s in innerDefs) {
+        vis = mutable UnorderedSet[(sid, k)];
+        checkPureRefCycle(s, childScopeOpt, vis)
+      }
     | SOptional(inner)
     | SNullable(inner) ->
-      inner.validateDefinition()
-    | SRefined{inner} -> inner.validateDefinition()
+      inner.validateDefinition(scope, nextScopeId)
+    | SRefined{inner} -> inner.validateDefinition(scope, nextScopeId)
     | SFloat _
     | SBool _
+    | SNull _
     | SAny _ ->
       void
     }
@@ -240,25 +411,227 @@ base class Schema {
     value: JSON.Value,
     path: String,
     out: mutable Vector<FieldError>,
+    scope: ?DefScope = None(),
+    activeRefs: SortedSet<(Int, String)> = SortedSet[],
+    nextScopeId: mutable Ref<Int> = mutable Ref(1),
   ): void {
     this match {
     | SAny _ -> void
 
+    | SDefs{root, defs => innerDefs} ->
+      sid = nextScopeId.value;
+      nextScopeId.!value = sid + 1;
+      childScope = Some(DefScope(sid, innerDefs, scope));
+      root.validateInto(value, path, out, childScope, activeRefs, nextScopeId)
+
+    | SRef{name} ->
+      scope.flatMap(sc -> sc.lookup(name)) match {
+      | Some((declScopeId, target, declScope)) ->
+        refKey = (declScopeId, name);
+        if (activeRefs.contains(refKey)) {
+          out.push(
+            FieldError(path, "cyclic_ref", `Cyclic schema reference '${name}'`),
+          );
+          return void
+        };
+        target.validateInto(
+          value,
+          path,
+          out,
+          Some(declScope),
+          activeRefs.set(refKey),
+          nextScopeId,
+        )
+      | None() ->
+        out.push(
+          FieldError(
+            path,
+            "unresolved_ref",
+            `Unresolved schema reference '${name}'`,
+          ),
+        )
+      }
+
+    | SNull _ ->
+      value match {
+      | JSON.Null() -> void
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected null"))
+      }
+
+    | STuple{items} ->
+      value match {
+      | JSON.Array(elems) ->
+        if (elems.size() != items.size()) {
+          out.push(
+            FieldError(
+              path,
+              "tuple_length",
+              `Expected tuple of length ${items.size()}, got ${elems.size()}`,
+            ),
+          )
+        } else {
+          for (i in Range(0, items.size())) {
+            itemPath = if (path.isEmpty()) `[${i}]` else `${path}[${i}]`;
+            items[i].validateInto(
+              elems[i],
+              itemPath,
+              out,
+              scope,
+              SortedSet[],
+              nextScopeId,
+            )
+          }
+        }
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected an array"))
+      }
+
+    | SMap{key => keySchema, value => valSchema} ->
+      value match {
+      | JSON.Object(obj) ->
+        resolvedKey = unwrapMapKeySchemaInScope(keySchema, scope, nextScopeId);
+        for (k => v in obj) {
+          childPath = if (path.isEmpty()) k else `${path}.${k}`;
+          resolvedKey match {
+          | SInt _ ->
+            k.toIntOption() match {
+            | Some(n) ->
+              keySchema.validateInto(
+                JSON.IntNumber(n),
+                childPath,
+                out,
+                scope,
+                SortedSet[],
+                nextScopeId,
+              )
+            | None() ->
+              out.push(
+                FieldError(
+                  childPath,
+                  "invalid_key",
+                  `Expected integer map key, got '${k}'`,
+                ),
+              )
+            }
+          | SFloat _ ->
+            k.toFloatOption() match {
+            | Some(
+              fv,
+            ) if (!fv.isNaN() && fv != Float::inf && fv != -Float::inf) ->
+              keySchema.validateInto(
+                JSON.FloatNumber(fv),
+                childPath,
+                out,
+                scope,
+                SortedSet[],
+                nextScopeId,
+              )
+            | _ ->
+              out.push(
+                FieldError(
+                  childPath,
+                  "invalid_key",
+                  `Expected float map key, got '${k}'`,
+                ),
+              )
+            }
+          | SBool _ ->
+            if (k == "true") {
+              keySchema.validateInto(
+                JSON.Bool(true),
+                childPath,
+                out,
+                scope,
+                SortedSet[],
+                nextScopeId,
+              )
+            } else if (k == "false") {
+              keySchema.validateInto(
+                JSON.Bool(false),
+                childPath,
+                out,
+                scope,
+                SortedSet[],
+                nextScopeId,
+              )
+            } else {
+              out.push(
+                FieldError(
+                  childPath,
+                  "invalid_key",
+                  `Expected boolean map key ('true' or 'false'), got '${k}'`,
+                ),
+              )
+            }
+          | _ ->
+            keySchema.validateInto(
+              JSON.String(k),
+              childPath,
+              out,
+              scope,
+              SortedSet[],
+              nextScopeId,
+            )
+          };
+          valSchema.validateInto(
+            v,
+            childPath,
+            out,
+            scope,
+            SortedSet[],
+            nextScopeId,
+          )
+        }
+      | _ -> out.push(FieldError(path, "invalid_type", "Expected an object"))
+      }
+
+    | SUnion{variants} ->
+      value match {
+      | JSON.Object(obj) if (obj.size() == 1) ->
+        for (k => payload in obj) {
+          variants.find(v -> v.i0 == k) match {
+          | None() ->
+            out.push(
+              FieldError(path, "invalid_variant", `Unknown variant '${k}'`),
+            )
+          | Some((_, vSchema)) ->
+            childPath = if (path.isEmpty()) k else `${path}.${k}`;
+            vSchema.validateInto(
+              payload,
+              childPath,
+              out,
+              scope,
+              SortedSet[],
+              nextScopeId,
+            )
+          }
+        }
+      | _ ->
+        out.push(
+          FieldError(
+            path,
+            "invalid_variant",
+            "Expected a single-key variant object",
+          ),
+        )
+      }
+
     | SOptional(inner) ->
       value match {
       | JSON.Null() -> void
-      | _ -> inner.validateInto(value, path, out)
+      | _ ->
+        inner.validateInto(value, path, out, scope, activeRefs, nextScopeId)
       }
 
     | SNullable(inner) ->
       value match {
       | JSON.Null() -> void
-      | _ -> inner.validateInto(value, path, out)
+      | _ ->
+        inner.validateInto(value, path, out, scope, activeRefs, nextScopeId)
       }
 
     | SRefined{inner, check, code} ->
       before = out.size();
-      inner.validateInto(value, path, out);
+      inner.validateInto(value, path, out, scope, activeRefs, nextScopeId);
       if (out.size() == before) {
         check(value).each(msg -> out.push(FieldError(path, code, msg)))
       }
@@ -496,7 +869,14 @@ base class Schema {
           seen = mutable Set<String>[];
           for (i in Range(0, sz)) {
             itemPath = if (path.isEmpty()) `[${i}]` else `${path}[${i}]`;
-            items.validateInto(elems[i], itemPath, out);
+            items.validateInto(
+              elems[i],
+              itemPath,
+              out,
+              scope,
+              SortedSet[],
+              nextScopeId,
+            );
             if (uniqueItems) {
               encoded = canonicalJsonKey(elems[i]);
               if (seen.contains(encoded)) {
@@ -534,7 +914,15 @@ base class Schema {
                 ),
               )
             }
-          | Some(v) -> f.schema.validateInto(v, childPath, out)
+          | Some(v) ->
+            f.schema.validateInto(
+              v,
+              childPath,
+              out,
+              scope,
+              SortedSet[],
+              nextScopeId,
+            )
           }
         };
         if (!additionalProperties) {
@@ -558,6 +946,25 @@ base class Schema {
 
   // Projects this schema to an OpenAPI 3.1 / JSON Schema object.
   fun toOpenApi(): JSON.Object {
+    hoistedDefs = mutable Map<String, JSON.Value>[];
+    base = this.toOpenApiWithDefs(hoistedDefs, "#/$defs/");
+    if (hoistedDefs.isEmpty()) {
+      base
+    } else {
+      m = mutable Map<String, JSON.Value>[];
+      for (k => v in base.value) m.set(k, v);
+      m.set("$defs", JSON.Object(hoistedDefs.chill()));
+      JSON.Object(m.chill())
+    }
+  }
+
+  fun toOpenApiWithDefs(
+    hoistedDefs: mutable Map<String, JSON.Value>,
+    refPrefix: String = "#/$defs/",
+    activeDefs: Map<String, Schema> = Map[],
+    refRename: Map<String, String> = Map[],
+    reservedKeys: mutable Set<String> = mutable Set[],
+  ): JSON.Object {
     this match {
     | SAny{description} ->
       m = mutable Map<String, JSON.Value>[];
@@ -566,10 +973,25 @@ base class Schema {
       };
       JSON.Object(m.chill())
 
-    | SOptional(inner) -> inner.nullable().toOpenApi()
+    | SOptional(inner) ->
+      inner
+        .nullable()
+        .toOpenApiWithDefs(
+          hoistedDefs,
+          refPrefix,
+          activeDefs,
+          refRename,
+          reservedKeys,
+        )
 
     | SNullable(inner) ->
-      base = inner.toOpenApi();
+      base = inner.toOpenApiWithDefs(
+        hoistedDefs,
+        refPrefix,
+        activeDefs,
+        refRename,
+        reservedKeys,
+      );
       if (base.value.containsKey("enum") || !base.value.containsKey("type")) {
         JSON.Object(
           Map[
@@ -590,7 +1012,13 @@ base class Schema {
       }
 
     | SRefined{inner, description} ->
-      base = inner.toOpenApi();
+      base = inner.toOpenApiWithDefs(
+        hoistedDefs,
+        refPrefix,
+        activeDefs,
+        refRename,
+        reservedKeys,
+      );
       if (description.isEmpty()) {
         base
       } else {
@@ -669,10 +1097,227 @@ base class Schema {
       };
       JSON.Object(m.chill())
 
+    | SNull{description} ->
+      m = mutable Map<String, JSON.Value>["type" => JSON.String("null")];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | STuple{items, description} ->
+      m = mutable Map<String, JSON.Value>[
+        "type" => JSON.String("array"),
+        "prefixItems" => JSON.Array(
+          Vector::createFromItems(
+            items.map(it ->
+              (it.toOpenApiWithDefs(
+                hoistedDefs,
+                refPrefix,
+                activeDefs,
+                refRename,
+                reservedKeys,
+              ) : JSON.Value)
+            ),
+          ),
+        ),
+        "minItems" => JSON.IntNumber(items.size()),
+        "maxItems" => JSON.IntNumber(items.size()),
+      ];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SMap{key => keySchema, value => valSchema, description} ->
+      m = mutable Map<String, JSON.Value>[
+        "type" => JSON.String("object"),
+        "additionalProperties" => valSchema.toOpenApiWithDefs(
+          hoistedDefs,
+          refPrefix,
+          activeDefs,
+          refRename,
+          reservedKeys,
+        ),
+      ];
+      keySchema match {
+      | SString{
+        minLength => None(),
+        maxLength => None(),
+        pattern => None(),
+        format => None(),
+        enumValues => None(),
+        description => "",
+      } ->
+        void
+      | _ ->
+        m.set(
+          "propertyNames",
+          openApiMapPropertyNames(
+            keySchema,
+            hoistedDefs,
+            refPrefix,
+            activeDefs,
+            refRename,
+            reservedKeys,
+          ),
+        )
+      };
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SUnion{variants, description} ->
+      branches = variants.map(v -> {
+        (vName, vSchema) = v;
+        (JSON.Object(
+          Map[
+            "type" => JSON.String("object"),
+            "properties" => JSON.Object(
+              Map[
+                vName => vSchema.toOpenApiWithDefs(
+                  hoistedDefs,
+                  refPrefix,
+                  activeDefs,
+                  refRename,
+                  reservedKeys,
+                ),
+              ],
+            ),
+            "required" => JSON.Array(Vector[JSON.String(vName)]),
+            "additionalProperties" => JSON.Bool(false),
+          ],
+        ) : JSON.Value)
+      });
+      m = mutable Map<String, JSON.Value>[
+        "oneOf" => JSON.Array(Vector::createFromItems(branches)),
+      ];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SRef{name, description} ->
+      safeName = refRename.maybeGet(name).default(sanitizeOpenApiDefName(name));
+      m = mutable Map<String, JSON.Value>[
+        "$ref" => JSON.String(`${refPrefix}${safeName}`),
+      ];
+      if (!description.isEmpty()) {
+        m.set("description", JSON.String(description))
+      };
+      JSON.Object(m.chill())
+
+    | SDefs{root, defs, description} ->
+      mergedDefs = mutable Map<String, Schema>[];
+      for (k => v in activeDefs) mergedDefs.set(k, v);
+      for (k => v in defs) mergedDefs.set(k, v);
+      nextActiveDefs = mergedDefs.chill();
+
+      tentative = mutable Map<String, String>[];
+      for (k => v in refRename) tentative.set(k, v);
+      reservedByBase = mutable Set<String>[];
+      for (k => _ in defs) {
+        baseKey = sanitizeOpenApiDefName(k);
+        tentative.set(k, baseKey);
+        reservedByBase.insert(baseKey);
+      };
+      // Pass 1: fixed-point disambiguation so structural equality is
+      // independent of map iteration order and newly allocated keys never
+      // collide with existing hoistedDefs, enclosing reservedKeys, sibling
+      // base keys, or each other.
+      disambiguated = mutable Set<String>[];
+      allocated = mutable Set<String>[];
+      changed = true;
+      while (changed) {
+        !changed = false;
+        for (k => v in defs) {
+          if (disambiguated.contains(k)) continue;
+          baseKey = sanitizeOpenApiDefName(k);
+          needsDisamb = hoistedDefs.maybeGet(baseKey) match {
+          | None() -> reservedKeys.contains(baseKey)
+          | Some(existing) ->
+            probe = mutable Map<String, JSON.Value>[];
+            for (hk => hv in hoistedDefs) probe.set(hk, hv);
+            probeReserved = mutable Set<String>[];
+            for (rk in reservedKeys) probeReserved.insert(rk);
+            for (_ => tv in tentative) probeReserved.insert(tv);
+            cand = v.toOpenApiWithDefs(
+              probe,
+              refPrefix,
+              nextActiveDefs,
+              tentative.chill(),
+              probeReserved,
+            );
+            existing.encode() != cand.encode()
+          };
+          if (needsDisamb) {
+            idx = 2;
+            disamb = `${baseKey}__${idx}`;
+            while (
+              hoistedDefs.containsKey(disamb) ||
+              reservedKeys.contains(disamb) ||
+              reservedByBase.contains(disamb) ||
+              allocated.contains(disamb)
+            ) {
+              !idx = idx + 1;
+              !disamb = `${baseKey}__${idx}`
+            };
+            allocated.insert(disamb);
+            disambiguated.insert(k);
+            tentative.set(k, disamb);
+            !changed = true;
+          }
+        }
+      };
+      nextRename = tentative.chill();
+      // Reserve every targetKey of this scope before recursively projecting
+      // any body, so nested SDefs or siblings cannot claim or overwrite them.
+      toEmit = mutable Vector<(String, Schema)>[];
+      for (k => v in defs) {
+        targetKey = nextRename[k];
+        if (!hoistedDefs.containsKey(targetKey)) {
+          reservedKeys.insert(targetKey);
+          toEmit.push((targetKey, v));
+        }
+      };
+      for ((targetKey, v) in toEmit) {
+        hoistedDefs.set(
+          targetKey,
+          v.toOpenApiWithDefs(
+            hoistedDefs,
+            refPrefix,
+            nextActiveDefs,
+            nextRename,
+            reservedKeys,
+          ),
+        )
+      };
+      base = root.toOpenApiWithDefs(
+        hoistedDefs,
+        refPrefix,
+        nextActiveDefs,
+        nextRename,
+        reservedKeys,
+      );
+      if (description.isEmpty()) {
+        base
+      } else {
+        m = mutable Map<String, JSON.Value>[];
+        for (k => v in base.value) m.set(k, v);
+        m.set("description", JSON.String(description));
+        JSON.Object(m.chill())
+      }
+
     | SArray{items, minItems, maxItems, uniqueItems, description} ->
       m = mutable Map<String, JSON.Value>[
         "type" => JSON.String("array"),
-        "items" => items.toOpenApi(),
+        "items" => items.toOpenApiWithDefs(
+          hoistedDefs,
+          refPrefix,
+          activeDefs,
+          refRename,
+          reservedKeys,
+        ),
       ];
       minItems.each(v -> m.set("minItems", JSON.IntNumber(v)));
       maxItems.each(v -> m.set("maxItems", JSON.IntNumber(v)));
@@ -687,7 +1332,15 @@ base class Schema {
       req = mutable Vector<JSON.Value>[];
       for (f in fields) {
         fm = mutable Map<String, JSON.Value>[];
-        for (k => v in f.schema.toOpenApi().value) fm.set(k, v);
+        for (k => v in f.schema.toOpenApiWithDefs(
+          hoistedDefs,
+          refPrefix,
+          activeDefs,
+          refRename,
+          reservedKeys,
+        ).value) {
+          fm.set(k, v)
+        };
         if (!f.description.isEmpty()) {
           fm.set("description", JSON.String(f.description))
         };
@@ -1634,6 +2287,464 @@ private mutable class SchemaProbeWriter(
     // `JSON.serialize` emits variants as externally-tagged single-key objects
     // `{"VariantName": ...}`; allow any variant tag on the resulting object.
     this.!out = Schema::object(Array[]){additionalProperties => true}
+  }
+}
+
+private fun applyFieldConstraints(
+  schema: Schema,
+  constraints: Array<Serialization.SchemaConstraint>,
+): Schema {
+  if (constraints.isEmpty()) {
+    return schema
+  };
+  schema match {
+  | SOptional(inner) -> SOptional(applyFieldConstraints(inner, constraints))
+  | SNullable(inner) -> SNullable(applyFieldConstraints(inner, constraints))
+  | s @ SString _ ->
+    res = s;
+    extraPatterns = mutable Vector<String>[];
+    for (c in constraints) {
+      !res = c match {
+      | Serialization.CMinLength(v) ->
+        invariant(v >= 0, `Invalid @min_length(${v}): must be >= 0`);
+        nextMin = res.minLength match {
+        | Some(cur) -> max(cur, v)
+        | None() -> v
+        };
+        res.maxLength.each(mx ->
+          invariant(
+            nextMin <= mx,
+            `Contradictory string length bounds: minLength ${nextMin} > maxLength ${mx}`,
+          )
+        );
+        res with {minLength => Some(nextMin)}
+      | Serialization.CMaxLength(v) ->
+        invariant(v >= 0, `Invalid @max_length(${v}): must be >= 0`);
+        nextMax = res.maxLength match {
+        | Some(cur) -> min(cur, v)
+        | None() -> v
+        };
+        res.minLength.each(mn ->
+          invariant(
+            mn <= nextMax,
+            `Contradictory string length bounds: minLength ${mn} > maxLength ${nextMax}`,
+          )
+        );
+        res with {maxLength => Some(nextMax)}
+      | Serialization.CPattern(v) ->
+        res.pattern match {
+        | None() -> res with {pattern => Some(v)}
+        | Some(existing) ->
+          if (existing != v) {
+            _ = parseSimpleRegex(v);
+            extraPatterns.push(v);
+          };
+          res
+        }
+      | Serialization.CFormat(v) -> res with {format => Some(v)}
+      | Serialization.CEnumString(vs) -> res with {enumValues => Some(vs)}
+      | Serialization.CDescription(d) -> res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a String schema`,
+        )
+      }
+    };
+    out: Schema = res;
+    for (pat in extraPatterns) {
+      !out = SRefined{
+        inner => out,
+        code => "pattern",
+        check => val ~>
+          val match {
+          | JSON.String(str) if (!simpleRegexMatches(pat, str)) ->
+            Some(`String does not match pattern '${pat}'`)
+          | _ -> None()
+          },
+      }
+    };
+    out
+  | s @ SInt _ ->
+    res = s;
+    for (c in constraints) {
+      !res = c match {
+      | Serialization.CMinInt(v) ->
+        nextMin = res.min match {
+        | Some(cur) -> max(cur, v)
+        | None() -> v
+        };
+        res.max.each(mx ->
+          invariant(
+            nextMin <= mx,
+            `Contradictory integer bounds: min ${nextMin} > max ${mx}`,
+          )
+        );
+        res with {min => Some(nextMin)}
+      | Serialization.CMaxInt(v) ->
+        nextMax = res.max match {
+        | Some(cur) -> min(cur, v)
+        | None() -> v
+        };
+        res.min.each(mn ->
+          invariant(
+            mn <= nextMax,
+            `Contradictory integer bounds: min ${mn} > max ${nextMax}`,
+          )
+        );
+        res with {max => Some(nextMax)}
+      | Serialization.CExclusiveMinInt(v) ->
+        nextEx = res.exclusiveMin match {
+        | Some(cur) -> max(cur, v)
+        | None() -> v
+        };
+        res with {exclusiveMin => Some(nextEx)}
+      | Serialization.CExclusiveMaxInt(v) ->
+        nextEx = res.exclusiveMax match {
+        | Some(cur) -> min(cur, v)
+        | None() -> v
+        };
+        res with {exclusiveMax => Some(nextEx)}
+      | Serialization.CMultipleOf(v) ->
+        invariant(v > 0, `Invalid @multiple_of(${v}): must be > 0`);
+        res with {multipleOf => Some(v)}
+      | Serialization.CEnumInt(vs) -> res with {enumValues => Some(vs)}
+      | Serialization.CDescription(d) -> res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on an Int schema`,
+        )
+      }
+    };
+    res
+  | s @ SFloat _ ->
+    res = s;
+    for (c in constraints) {
+      !res = c match {
+      | Serialization.CMinFloat(v) ->
+        nextMin = res.min match {
+        | Some(cur) -> max(cur, v)
+        | None() -> v
+        };
+        res with {min => Some(nextMin)}
+      | Serialization.CMinInt(v) ->
+        vf = v.toFloat();
+        nextMin = res.min match {
+        | Some(cur) -> max(cur, vf)
+        | None() -> vf
+        };
+        res with {min => Some(nextMin)}
+      | Serialization.CMaxFloat(v) ->
+        nextMax = res.max match {
+        | Some(cur) -> min(cur, v)
+        | None() -> v
+        };
+        res with {max => Some(nextMax)}
+      | Serialization.CMaxInt(v) ->
+        vf = v.toFloat();
+        nextMax = res.max match {
+        | Some(cur) -> min(cur, vf)
+        | None() -> vf
+        };
+        res with {max => Some(nextMax)}
+      | Serialization.CExclusiveMinFloat(v) ->
+        nextEx = res.exclusiveMin match {
+        | Some(cur) -> max(cur, v)
+        | None() -> v
+        };
+        res with {exclusiveMin => Some(nextEx)}
+      | Serialization.CExclusiveMinInt(v) ->
+        vf = v.toFloat();
+        nextEx = res.exclusiveMin match {
+        | Some(cur) -> max(cur, vf)
+        | None() -> vf
+        };
+        res with {exclusiveMin => Some(nextEx)}
+      | Serialization.CExclusiveMaxFloat(v) ->
+        nextEx = res.exclusiveMax match {
+        | Some(cur) -> min(cur, v)
+        | None() -> v
+        };
+        res with {exclusiveMax => Some(nextEx)}
+      | Serialization.CExclusiveMaxInt(v) ->
+        vf = v.toFloat();
+        nextEx = res.exclusiveMax match {
+        | Some(cur) -> min(cur, vf)
+        | None() -> vf
+        };
+        res with {exclusiveMax => Some(nextEx)}
+      | Serialization.CDescription(d) -> res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Float schema`,
+        )
+      }
+    };
+    res
+  | s @ SArray _ ->
+    res = s;
+    for (c in constraints) {
+      !res = c match {
+      | Serialization.CMinItems(v) ->
+        invariant(v >= 0, `Invalid @min_items(${v}): must be >= 0`);
+        res with {minItems => Some(v)}
+      | Serialization.CMaxItems(v) ->
+        invariant(v >= 0, `Invalid @max_items(${v}): must be >= 0`);
+        res with {maxItems => Some(v)}
+      | Serialization.CUniqueItems() -> res with {uniqueItems => true}
+      | Serialization.CDescription(d) -> res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on an Array schema`,
+        )
+      }
+    };
+    res
+  | s @ SBool _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Bool schema`,
+        )
+      }
+    };
+    res
+  | s @ SNull _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Null schema`,
+        )
+      }
+    };
+    res
+  | s @ STuple _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Tuple schema`,
+        )
+      }
+    };
+    res
+  | s @ SMap _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Map schema`,
+        )
+      }
+    };
+    res
+  | s @ SObject _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on an Object schema`,
+        )
+      }
+    };
+    res
+  | s @ SUnion _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Union schema`,
+        )
+      }
+    };
+    res
+  | s @ SRef _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | other ->
+        invariant_violation(
+          `Constraint '${other}' is not valid on a Ref schema`,
+        )
+      }
+    };
+    res
+  | s @ SAny _ ->
+    res = s;
+    for (c in constraints) {
+      c match {
+      | Serialization.CDescription(d) -> !res = res with {description => d}
+      | _ -> void
+      }
+    };
+    res
+  | other -> other
+  }
+}
+
+private class DefScope(id: Int, defs: Map<String, Schema>, parent: ?DefScope) {
+  fun lookup(name: String): ?(Int, Schema, DefScope) {
+    this.defs.maybeGet(name) match {
+    | Some(s) -> Some((this.id, s, this))
+    | None() -> this.parent.flatMap(p -> p.lookup(name))
+    }
+  }
+}
+
+private fun unwrapMapKeySchemaInScope(
+  s: Schema,
+  scope: ?DefScope,
+  nextScopeId: mutable Ref<Int>,
+): Schema {
+  cur = s;
+  curScope = scope;
+  visited = mutable UnorderedSet<(Int, String)>[];
+  loop {
+    cur match {
+    | SRef{name} ->
+      curScope.flatMap(sc -> sc.lookup(name)) match {
+      | Some((declScopeId, next, declScope)) ->
+        if (!visited.maybeInsert((declScopeId, name))) break void;
+        !cur = next;
+        !curScope = Some(declScope)
+      | None() -> break void
+      }
+    | SDefs{root, defs => innerDefs} ->
+      sid = nextScopeId.value;
+      nextScopeId.!value = sid + 1;
+      !curScope = Some(DefScope(sid, innerDefs, curScope));
+      !cur = root
+    | SRefined{inner} -> !cur = inner
+    | _ -> break void
+    }
+  };
+  cur
+}
+
+private fun unwrapMapKeySchema(s: Schema, defs: Map<String, Schema>): Schema {
+  nextScopeId = mutable Ref(1);
+  initialScope = if (defs.isEmpty()) None() else {
+    Some(DefScope(0, defs, None()))
+  };
+  unwrapMapKeySchemaInScope(s, initialScope, nextScopeId)
+}
+
+private fun hexDigit(n: Int): Char {
+  if (n < 10) Char::fromCode('0'.code() + n) else {
+    Char::fromCode('a'.code() + (n - 10))
+  }
+}
+
+private fun appendCodeHex(buf: mutable Vector<Char>, code: Int): void {
+  digits = mutable Vector<Char>[];
+  v = code;
+  if (v == 0) {
+    digits.push('0')
+  } else {
+    while (v > 0) {
+      digits.push(hexDigit(v % 16));
+      !v = v / 16
+    }
+  };
+  i = digits.size() - 1;
+  while (i >= 0) {
+    buf.push(digits[i]);
+    !i = i - 1
+  }
+}
+
+// Injective encoding of arbitrary Skip type keys into OpenAPI 3.1 component
+// schema keys (`[A-Za-z0-9._-]+`): `_` escapes as `__` and any non-safe char
+// escapes as `_u<hex>_`.
+private fun sanitizeOpenApiDefName(name: String): String {
+  if (name.isEmpty()) return "_empty_";
+  buf = mutable Vector<Char>[];
+  for (ch in name.chars()) {
+    isPlainSafe =
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' ||
+      ch == '-';
+    if (isPlainSafe) {
+      buf.push(ch)
+    } else if (ch == '_') {
+      buf.push('_');
+      buf.push('_')
+    } else {
+      buf.push('_');
+      buf.push('u');
+      appendCodeHex(buf, ch.code());
+      buf.push('_')
+    }
+  };
+  String::fromChars(buf.toArray())
+}
+
+private fun openApiMapPropertyNames(
+  keySchema: Schema,
+  hoistedDefs: mutable Map<String, JSON.Value>,
+  refPrefix: String,
+  activeDefs: Map<String, Schema>,
+  refRename: Map<String, String>,
+  reservedKeys: mutable Set<String>,
+): JSON.Object {
+  inner = unwrapMapKeySchema(keySchema, activeDefs);
+  inner match {
+  | SInt{enumValues => Some(vs)} ->
+    JSON.Object(
+      Map[
+        "type" => JSON.String("string"),
+        "enum" => JSON.Array(
+          Vector::createFromItems(
+            vs.map(v -> (JSON.String(v.toString()) : JSON.Value)),
+          ),
+        ),
+      ],
+    )
+  | SInt _ ->
+    JSON.Object(
+      Map[
+        "type" => JSON.String("string"),
+        "pattern" => JSON.String("^-?[0-9]+$"),
+      ],
+    )
+  | SFloat _ ->
+    JSON.Object(
+      Map[
+        "type" => JSON.String("string"),
+        "pattern" => JSON.String("^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"),
+      ],
+    )
+  | SBool _ ->
+    JSON.Object(
+      Map[
+        "type" => JSON.String("string"),
+        "enum" => JSON.Array(Vector[JSON.String("true"), JSON.String("false")]),
+      ],
+    )
+  | _ ->
+    keySchema.toOpenApiWithDefs(
+      hoistedDefs,
+      refPrefix,
+      activeDefs,
+      refRename,
+      reservedKeys,
+    )
   }
 }
 
