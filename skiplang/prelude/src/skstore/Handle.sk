@@ -1291,6 +1291,113 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
   fun containsKey(context: mutable Context, key: K): Bool {
     this.getArray(context, key).size() > 0
   }
+
+  // Reactively restricts `this` to the set of keys currently present in
+  // `demand`.
+  //
+  // Complexity: O(|delta demand| + |delta source_demanded|). Writes to keys in
+  // `this` that are not in `demand` register no dependency and trigger zero
+  // work. Removing a key from `demand` automatically evicts it from the output
+  // directory and drops the point dependency on `this`.
+  fun filterByDemand<V2: File>(
+    context: mutable Context,
+    demand: EHandle<K, V2>,
+    childName: DirName,
+    storage: DirStorage = DSPersisted(),
+  ): EHandle<K, V> {
+    invariant(
+      childName != this.dirName && childName != demand.dirName,
+      `filterByDemand childName '${childName}' cannot alias source or demand directory`,
+    );
+    source = this;
+    demand.map(
+      this.keyType,
+      this.type,
+      context,
+      childName,
+      (ctx, writer, key, _demandValues) ~> {
+        writer.setArray(key, source.getArray(ctx, key))
+      },
+      None(),
+      true,
+      storage,
+    )
+  }
+
+  // Unnamed variant of `filterByDemand`. Pass a stable `opKey` when called
+  // inside a reactive mapper so the child directory identity stays
+  // deterministic across re-executions.
+  fun filterByDemandUnnamed<V2: File>(
+    context: mutable Context,
+    demand: EHandle<K, V2>,
+    storage: DirStorage = DSPersisted(),
+    opKey: ?String = None(),
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K, V> {
+    childName = opKey match {
+    | Some(key) ->
+      DirName::derivedKey(this.dirName, `filterByDemand:${demand.dirName}`, key)
+    | None() -> DirName::fromId(context.freshDirId())
+    };
+    handle = this.filterByDemand(context, demand, childName, storage);
+    if (label.isSome() || description.isSome()) {
+      context.setDirMeta(childName, label, description)
+    };
+    handle
+  }
+
+  // Reactively unions key sets from multiple demand directories into a single
+  // deduplicated `EHandle<K2, VoidFile>` (one `VoidFile()` per active key).
+  // When the last demand directory removes a key, the key is automatically
+  // evicted from the union without manual refcounting.
+  static fun demandUnion<K2: Key>(
+    keyType: Key ~> K2,
+    context: mutable Context,
+    demands: Array<DirName>,
+    childName: DirName,
+  ): EHandle<K2, VoidFile> {
+    voidReducer = EReducer{
+      type => VoidFile::type,
+      canReset => true,
+      init => it ~> if (it.next() is Some _) Array[VoidFile()] else Array[],
+      update => (_, _, _) ~> None(),
+    };
+    mapper: (
+      mutable Context,
+      mutable Writer,
+      Key,
+      mutable Iterator<File>,
+    ) ~> void = (_ctx, writer, key, values) ~> {
+      if (values.next() is Some _) {
+        k = keyType(key);
+        writer.set(k, VoidFile())
+      }
+    };
+    uniqueDemands = SortedSet::createFromItems(demands).toArray();
+    for (d in uniqueDemands) {
+      invariant(
+        d != childName,
+        `demandUnion childName '${childName}' cannot alias one of its demand directories`,
+      )
+    };
+    parents = if (uniqueDemands.isEmpty()) {
+      FixedSingle::empty()
+    } else {
+      FixedSingle::create(
+        Vector::mcreateFromItems(
+          uniqueDemands.map(d -> (d, Array[(mapper, None(), None())])),
+        ),
+      )
+    };
+    TEagerDir::applyMany(
+      context,
+      parents,
+      childName,
+      Some(IReducerBase(voidReducer, VoidFile::type)),
+    );
+    EHandle(keyType, VoidFile::type, childName)
+  }
 }
 
 module end;

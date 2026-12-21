@@ -1467,6 +1467,53 @@ mutable class GraphContext private (
     SetDir::project(this.ctx, keyType, source, dirName, extract)
   }
 
+  mutable fun filterByDemand<K: Key, V: File, V2: File>(
+    source: EHandle<K, V>,
+    demand: EHandle<K, V2>,
+    dirName: DirName,
+    storage: ?DirStorage = None(),
+  ): EHandle<K, V> {
+    invariant(
+      dirName != source.dirName && dirName != demand.dirName,
+      `filterByDemand dirName '${dirName}' cannot alias source or demand directory`,
+    );
+    this.map(
+      demand,
+      source.keyType,
+      source.type,
+      dirName,
+      (rctx, writer, key, _demandValues) ~> {
+        writer.setArray(key, rctx.getArray(source, key))
+      },
+    ){storage}
+  }
+
+  mutable fun demandUnion<K: Key>(
+    keyType: Key ~> K,
+    demands: Array<DirName>,
+    dirName: DirName,
+  ): EHandle<K, VoidFile> {
+    normalizedDemands = SortedSet::createFromItems(demands).toArray();
+    for (d in normalizedDemands) {
+      invariant(
+        d != dirName,
+        `demandUnion dirName '${dirName}' cannot alias one of its demand directories`,
+      )
+    };
+    this.claimPrimary(dirName);
+    this.dropIfLazy(dirName);
+    dirs = Array[dirName];
+    this.recordDirs(dirs);
+    if (
+      this.canReusePrimitive(dirs, normalizedDemands, probe -> {
+        _ = EHandle::demandUnion(keyType, probe, normalizedDemands, dirName)
+      })
+    ) {
+      return EHandle(keyType, VoidFile::type, dirName)
+    };
+    EHandle::demandUnion(keyType, this.ctx, normalizedDemands, dirName)
+  }
+
   mutable fun dynamicSlice<K: Key, V: File>(
     source: EHandle<K, V>,
     window: EHandle<UnitID, SliceWindowFile<K>>,
