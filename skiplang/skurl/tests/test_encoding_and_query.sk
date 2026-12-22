@@ -1,0 +1,56 @@
+module alias T = SKTest;
+module alias U = SKUrl;
+
+module EncodingAndQueryTests;
+
+@test
+fun test_percent_encoding_and_decoding(): void {
+  T.expectEq(
+    U.percentEncode("hello world/a?b=c&d=é"),
+    "hello%20world%2Fa%3Fb%3Dc%26d%3D%C3%A9",
+  );
+  T.expectEq(
+    U.percentDecode("hello%20world%2Fa%3Fb%3Dc%26d%3D%C3%A9").fromSuccess(),
+    "hello world/a?b=c&d=é",
+  );
+
+  // Path encoding keeps '/' and ':' unescaped.
+  T.expectEq(
+    U.percentEncode("/api/v1/café:ok", U.EncodeSetPath()),
+    "/api/v1/caf%C3%A9:ok",
+  );
+
+  // Form encoding maps space to '+'.
+  T.expectEq(U.formEncode("a b+c"), "a+b%2Bc");
+  T.expectEq(U.formDecode("a+b%2Bc").fromSuccess(), "a b+c");
+
+  // Invalid percent escapes and invalid UTF-8 fail cleanly.
+  T.expectTrue(U.percentDecode("abc%2").isFailure());
+  T.expectTrue(U.percentDecode("abc%ZZ").isFailure());
+  T.expectTrue(U.percentDecode("%FF%FE").isFailure());
+}
+
+@test
+fun test_query_params_parse_and_mutate(): void {
+  q = U.QueryParams::parse(
+    "?a=1&tag=skip&tag=reactive&empty&msg=hello+world%21",
+  ).fromSuccess();
+  T.expectEq(q.size(), 5);
+  T.expectEq(q.get("a"), Some("1"));
+  T.expectEq(q.get("tag"), Some("skip"));
+  T.expectEq(q.getAll("tag"), Array["skip", "reactive"]);
+  T.expectEq(q.get("empty"), Some(""));
+  T.expectEq(q.get("msg"), Some("hello world!"));
+  T.expectEq(q.get("missing"), None());
+
+  q2 = q.set("tag", "only-one").remove("empty").append("z", "a&b");
+  T.expectEq(q2.getAll("tag"), Array["only-one"]);
+  T.expectFalse(q2.has("empty"));
+  T.expectEq(q2.get("z"), Some("a&b"));
+
+  // Round-trip serialization.
+  serialized = q2.toString();
+  T.expectEq(U.QueryParams::parse(serialized).fromSuccess(), q2);
+}
+
+module end;

@@ -1,0 +1,241 @@
+module SKUrl;
+
+class UrlError(message: String) uses Orderable, Show {
+  fun toString(): String {
+    `UrlError: ${this.message}`
+  }
+}
+
+base class EncodeSet uses Orderable {
+  children =
+  | EncodeSetComponent() // RFC 3986 unreserved only: A-Z a-z 0-9 - . _ ~
+  | EncodeSetPath() // unreserved + sub-delims + : @ /
+  | EncodeSetUserInfo() // unreserved + sub-delims + :
+  | EncodeSetQuery() // unreserved + sub-delims + : @ / ?
+  | EncodeSetFragment() // unreserved + sub-delims + : @ / ?
+  | EncodeSetForm() // application/x-www-form-urlencoded (space -> '+')
+}
+
+private const kHexUpper: Array<Char> = Array[
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  'A',
+  'B',
+  'C',
+  'D',
+  'E',
+  'F',
+];
+
+private fun isUnreservedByte(b: Int): Bool {
+  (b >= 65 && b <= 90) || // A-Z
+    (b >= 97 && b <= 122) || // a-z
+    (b >= 48 && b <= 57) || // 0-9
+    b == 45 || // -
+    b == 46 || // .
+    b == 95 || // _
+    b ==
+      126 // ~
+}
+
+private fun isSubDelimByte(b: Int): Bool {
+  b == 33 || // !
+    b == 36 || // $
+    b == 38 || // &
+    b == 39 || // '
+    b == 40 || // (
+    b == 41 || // )
+    b == 42 || // *
+    b == 43 || // +
+    b == 44 || // ,
+    b == 59 || // ;
+    b ==
+      61 // =
+}
+
+private fun shouldKeepRaw(b: Int, set: EncodeSet): Bool {
+  set match {
+  | EncodeSetComponent() -> isUnreservedByte(b)
+  | EncodeSetForm() ->
+    (b >= 65 && b <= 90) ||
+      (b >= 97 && b <= 122) ||
+      (b >= 48 && b <= 57) ||
+      b == 42 || // *
+      b == 45 || // -
+      b == 46 || // .
+      b ==
+        95 // _
+  | EncodeSetUserInfo() -> isUnreservedByte(b) || isSubDelimByte(b) || b == 58
+  | EncodeSetPath() ->
+    isUnreservedByte(b) || isSubDelimByte(b) || b == 58 || b == 64 || b == 47
+  | EncodeSetQuery()
+  | EncodeSetFragment() ->
+    isUnreservedByte(b) ||
+      isSubDelimByte(b) ||
+      b == 58 ||
+      b == 64 ||
+      b == 47 ||
+      b == 63
+  }
+}
+
+fun percentEncode(
+  input: String,
+  set: EncodeSet = EncodeSetComponent(),
+): String {
+  out = mutable Vector[];
+  isForm = set is EncodeSetForm();
+  for (byte in input.bytes()) {
+    b = byte.toInt();
+    if (isForm && b == 32) {
+      out.push('+');
+    } else if (shouldKeepRaw(b, set)) {
+      out.push(Char::fromCode(b));
+    } else {
+      out.push('%');
+      out.push(kHexUpper[b.ushr(4).and(0xF)]);
+      out.push(kHexUpper[b.and(0xF)]);
+    };
+  };
+  String::fromChars(out.toArray())
+}
+
+fun formEncode(input: String): String {
+  percentEncode(input, EncodeSetForm())
+}
+
+private fun hexDigit(b: Int): ?Int {
+  if (b >= 48 && b <= 57) {
+    Some(b - 48)
+  } else if (b >= 65 && b <= 70) {
+    Some(b - 55)
+  } else if (b >= 97 && b <= 102) {
+    Some(b - 87)
+  } else {
+    None()
+  }
+}
+
+fun percentDecodeBytes(
+  input: String,
+  plusAsSpace: Bool = false,
+): Result<Array<UInt8>, UrlError> {
+  raw = input.bytes().toArray();
+  n = raw.size();
+  out = mutable Vector[];
+  i = 0;
+  while (i < n) {
+    b = raw[i].toInt();
+    if (plusAsSpace && b == 43) {
+      out.push(UInt8::truncate(32));
+      !i = i + 1;
+    } else if (b == 37) {
+      if (i + 2 >= n) {
+        return Failure(UrlError(`Truncated percent-escape at byte ${i}`));
+      };
+      hi = hexDigit(raw[i + 1].toInt()) match {
+      | Some(v) -> v
+      | None() ->
+        return Failure(UrlError(`Invalid percent-escape at byte ${i}`))
+      };
+      lo = hexDigit(raw[i + 2].toInt()) match {
+      | Some(v) -> v
+      | None() ->
+        return Failure(UrlError(`Invalid percent-escape at byte ${i}`))
+      };
+      out.push(UInt8::truncate(hi.shl(4).or(lo)));
+      !i = i + 3;
+    } else {
+      out.push(raw[i]);
+      !i = i + 1;
+    };
+  };
+  Success(out.toArray())
+}
+
+private fun isValidUtf8(bytes: readonly Array<UInt8>): Bool {
+  n = bytes.size();
+  i = 0;
+  while (i < n) {
+    b0 = bytes[i].toInt();
+    if (b0 < 0x80) {
+      !i = i + 1;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= n) {
+        return false;
+      };
+      b1 = bytes[i + 1].toInt();
+      if (b1.and(0xC0) != 0x80) {
+        return false;
+      };
+      !i = i + 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= n) {
+        return false;
+      };
+      b1 = bytes[i + 1].toInt();
+      b2 = bytes[i + 2].toInt();
+      if (b1.and(0xC0) != 0x80 || b2.and(0xC0) != 0x80) {
+        return false;
+      };
+      // Reject overlong 3-byte sequences and UTF-16 surrogates (U+D800..U+DFFF).
+      if (b0 == 0xE0 && b1 < 0xA0) {
+        return false;
+      };
+      if (b0 == 0xED && b1 >= 0xA0) {
+        return false;
+      };
+      !i = i + 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= n) {
+        return false;
+      };
+      b1 = bytes[i + 1].toInt();
+      b2 = bytes[i + 2].toInt();
+      b3 = bytes[i + 3].toInt();
+      if (
+        b1.and(0xC0) != 0x80 ||
+        b2.and(0xC0) != 0x80 ||
+        b3.and(0xC0) != 0x80
+      ) {
+        return false;
+      };
+      if (b0 == 0xF0 && b1 < 0x90) {
+        return false;
+      };
+      if (b0 == 0xF4 && b1 >= 0x90) {
+        return false;
+      };
+      !i = i + 4;
+    } else {
+      return false;
+    };
+  };
+  true
+}
+
+fun percentDecode(input: String): Result<String, UrlError> {
+  bytes = percentDecodeBytes(input, false)?;
+  if (!isValidUtf8(bytes)) {
+    return Failure(UrlError("Invalid UTF-8 in percent-encoded string"));
+  };
+  Success(String::fromUtf8(bytes))
+}
+
+fun formDecode(input: String): Result<String, UrlError> {
+  bytes = percentDecodeBytes(input, true)?;
+  if (!isValidUtf8(bytes)) {
+    return Failure(UrlError("Invalid UTF-8 in form-urlencoded string"));
+  };
+  Success(String::fromUtf8(bytes))
+}
+
+module end;
