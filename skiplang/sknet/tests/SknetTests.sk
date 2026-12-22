@@ -1,0 +1,647 @@
+module alias T = SKTest;
+
+module SknetTests;
+
+@test
+fun testWebSocketRfc6455AcceptVector(): void {
+  // Official RFC 6455 Section 1.3 test vector.
+  T.expectEq(
+    Sknet.wsAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="),
+    "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+  )
+}
+
+@test
+untracked fun testHttpGetAndPostLoopback(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  try {
+    // 1. Client connects and sends a POST request before server accepts (kernel backlog).
+    client = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      rawReq =
+        "POST /items?tag=fast HTTP/1.1\r\n" +
+        "Host: 127.0.0.1\r\n" +
+        "Content-Type: application/json\r\n" +
+        "Content-Length: 13\r\n\r\n" +
+        `{"hello":123}`;
+      _ = client.writeString(rawReq).fromSuccess();
+
+      server = listener.accept().fromSuccess();
+      try {
+        req = Sknet.readHttpRequest(server).fromSuccess().fromSome();
+        T.expectEq(req.method, "POST");
+        T.expectEq(req.path(), "/items");
+        T.expectEq(req.query(), "tag=fast");
+        T.expectEq(req.header("content-type"), Some("application/json"));
+        T.expectEq(req.body, `{"hello":123}`);
+
+        _ = Sknet.writeHttpResponse(
+          server,
+          Sknet.HttpResponse::json(201, `{"ok":true}`),
+        ).fromSuccess()
+      } finally {
+        server.close()
+      };
+
+      resp = Sknet.readHttpResponse(client).fromSuccess();
+      T.expectEq(resp.status, 201);
+      T.expectEq(
+        resp.headers.maybeGet("content-type"),
+        Some("application/json"),
+      );
+      T.expectEq(resp.body, `{"ok":true}`)
+    } finally {
+      client.close()
+    }
+  } finally {
+    listener.close()
+  }
+}
+
+@test
+untracked fun testSseStreamLoopback(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  try {
+    client = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      _ = client
+        .writeString("GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .fromSuccess();
+
+      server = listener.accept().fromSuccess();
+      try {
+        req = Sknet.readHttpRequest(server).fromSuccess().fromSome();
+        T.expectEq(req.path(), "/events");
+
+        sse = mutable Sknet.SseWriter(server);
+        _ = sse.sendHeaders().fromSuccess();
+        _ = sse.sendEvent("hello", Some("update"), Some("42")).fromSuccess();
+        _ = sse.sendKeepAlive().fromSuccess()
+      } finally {
+        server.close()
+      };
+
+      T.expectEq(client.readLine().fromSuccess(), Some("HTTP/1.1 200 OK"));
+      gotEventStream = false;
+      loop {
+        client.readLine().fromSuccess() match {
+        | Some("") -> break void
+        | Some(h) if (h.lowercase() == "content-type: text/event-stream") ->
+          !gotEventStream = true
+        | Some(_) -> void
+        | None() -> break void
+        }
+      };
+      T.expectTrue(gotEventStream);
+      T.expectEq(client.readLine().fromSuccess(), Some("id: 42"));
+      T.expectEq(client.readLine().fromSuccess(), Some("event: update"));
+      T.expectEq(client.readLine().fromSuccess(), Some("data: hello"));
+      T.expectEq(client.readLine().fromSuccess(), Some(""));
+      T.expectEq(client.readLine().fromSuccess(), Some(": ping"))
+    } finally {
+      client.close()
+    }
+  } finally {
+    listener.close()
+  }
+}
+
+@test
+untracked fun testWebSocketHandshakeAndFramesLoopback(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  try {
+    clientStream = Sknet.TcpStream::connect(
+      "127.0.0.1",
+      listener.port,
+    ).fromSuccess();
+    try {
+      // Client initiates upgrade request.
+      key = "dGhlIHNhbXBsZSBub25jZQ==";
+      _ = clientStream
+        .writeString(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .fromSuccess();
+
+      serverStream = listener.accept().fromSuccess();
+      try {
+        req = Sknet.readHttpRequest(serverStream).fromSuccess().fromSome();
+        T.expectTrue(req.isWebSocketUpgrade());
+        serverWs = Sknet.WebSocket::acceptUpgrade(
+          serverStream,
+          req,
+        ).fromSuccess();
+
+        // Client verifies 101 Switching Protocols + Sec-WebSocket-Accept.
+        statusLine = clientStream.readLine().fromSuccess().fromSome();
+        T.expectTrue(statusLine.contains(" 101 "));
+        gotAccept = "";
+        loop {
+          clientStream.readLine().fromSuccess() match {
+          | Some("") -> break void
+          | Some(
+            line,
+          ) if (line.lowercase().startsWith("sec-websocket-accept:")) ->
+            !gotAccept = line.splitFirst(":").i1.trim()
+          | Some(_) -> void
+          | None() -> break void
+          }
+        };
+        T.expectEq(gotAccept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        clientWs = mutable Sknet.WebSocket(clientStream, true);
+
+        // Client -> Server masked text frame.
+        _ = clientWs.sendText("hello sknet ws").fromSuccess();
+        f1 = serverWs.readFrame().fromSuccess();
+        T.expectEq(f1.opcode, Sknet.kWsOpText);
+        T.expectEq(f1.text(), "hello sknet ws");
+
+        // Server -> Client unmasked text frame + ping/pong + close.
+        _ = serverWs.sendText("reply from skip").fromSuccess();
+        f2 = clientWs.readFrame().fromSuccess();
+        T.expectEq(f2.opcode, Sknet.kWsOpText);
+        T.expectEq(f2.text(), "reply from skip");
+
+        _ = clientWs.sendPing("p".bytes().collect(Array)).fromSuccess();
+        ping = serverWs.readFrame().fromSuccess();
+        T.expectEq(ping.opcode, Sknet.kWsOpPing);
+        _ = serverWs.sendPong(ping.payload).fromSuccess();
+        pong = clientWs.readFrame().fromSuccess();
+        T.expectEq(pong.opcode, Sknet.kWsOpPong);
+        T.expectEq(pong.text(), "p");
+
+        _ = clientWs.sendClose().fromSuccess();
+        cl = serverWs.readFrame().fromSuccess();
+        T.expectEq(cl.opcode, Sknet.kWsOpClose);
+        serverWs.close()
+      } finally {
+        serverStream.close()
+      }
+    } finally {
+      clientStream.close()
+    }
+  } finally {
+    listener.close()
+  }
+}
+
+private mutable class MemStream(
+  private inBytes: Array<UInt8>,
+  private mutable pos: Int = 0,
+  outBytes: mutable Vector<UInt8> = mutable Vector[],
+  mutable closed: Bool = false,
+) extends Sknet.Stream {
+  untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    rem = this.inBytes.size() - this.pos;
+    if (rem <= 0) return Success(0);
+    n = min(rem, buf.size());
+    for (i in Range(0, n)) {
+      buf![i] = this.inBytes[this.pos + i]
+    };
+    this.!pos = this.pos + n;
+    Success(n)
+  }
+
+  untracked mutable fun writeAll(
+    bytes: readonly Bytes,
+  ): Result<void, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    for (b in bytes) this.outBytes.push(b);
+    Success(void)
+  }
+
+  untracked mutable fun close(): void {
+    this.!closed = true
+  }
+
+  readonly fun writtenString(): String {
+    String::fromUtf8(this.outBytes.toArray())
+  }
+}
+
+@test
+untracked fun testHttpFramingSmugglingAndCrlfGuards(): void {
+  // Reject whitespace before `:`, colonless line, premature EOF, duplicate CL,
+  // non-numeric CL, and CL + TE smuggling.
+  badReqs = Array[
+    "GET / HTTP/1.1\r\nHost : example.com\r\n\r\n",
+    "GET / HTTP/1.1\r\nBadHeaderLine\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: example.com\r\n",
+    "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+    "POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+    "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+  ];
+  for (raw in badReqs) {
+    st = mutable MemStream(raw.bytes().collect(Array));
+    T.expectTrue(Sknet.readHttpRequest(st).isFailure(), raw)
+  };
+
+  // Chunked response decoding + EOF-delimited response decoding.
+  chunkedResp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+  rChunked = Sknet.readHttpResponse(
+    mutable MemStream(chunkedResp.bytes().collect(Array)),
+  ).fromSuccess();
+  T.expectEq(rChunked.body, "hello world");
+
+  eofResp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\neof-body";
+  rEof = Sknet.readHttpResponse(
+    mutable MemStream(eofResp.bytes().collect(Array)),
+  ).fromSuccess();
+  T.expectEq(rEof.body, "eof-body");
+
+  // 204 No Content omits Content-Length and body; CRLF injection rejected.
+  out204 = mutable MemStream(Array[]);
+  _ = Sknet.writeHttpResponse(
+    out204,
+    Sknet.HttpResponse{status => 204, body => "ignored"},
+  ).fromSuccess();
+  T.expectFalse(out204.writtenString().lowercase().contains("content-length"));
+  T.expectFalse(out204.writtenString().contains("ignored"));
+
+  outBad = mutable MemStream(Array[]);
+  T.expectTrue(
+    Sknet.writeHttpResponse(
+      outBad,
+      Sknet.HttpResponse{
+        status => 200,
+        headers => Map["X-Bad" => "ok\r\nInjected: yes"],
+      },
+    ).isFailure(),
+  )
+}
+
+@test
+untracked fun testSseInjectionGuards(): void {
+  st = mutable MemStream(Array[]);
+  sse = mutable Sknet.SseWriter(st);
+  // CRLF in extra header rejected.
+  T.expectTrue(sse.sendHeaders(Map["X-Test" => "a\r\nEvil: 1"]).isFailure());
+  _ = sse.sendHeaders().fromSuccess();
+  // Bare \r in data is normalized to separate `data:` lines.
+  _ = sse.sendEvent("line1\rid: forged").fromSuccess();
+  T.expectTrue(
+    st.writtenString().contains("data: line1\ndata: id: forged\n\n"),
+  );
+  // \r / \n / \0 rejected in event, id, and keep-alive comment.
+  T.expectTrue(sse.sendEvent("x", Some("bad\nevent")).isFailure());
+  T.expectTrue(sse.sendEvent("x", None(), Some("bad\rid")).isFailure());
+  T.expectTrue(sse.sendEvent("x", None(), Some("bad\0id")).isFailure());
+  T.expectTrue(sse.sendKeepAlive("bad\ncomment").isFailure())
+}
+
+@test
+untracked fun testWebSocketSecurityAndClosedFdGuards(): void {
+  // Stream.readExact(-1) must fail.
+  stNeg = mutable MemStream(Array[]);
+  T.expectTrue(stNeg.readExact(-1).isFailure());
+
+  // Reject MSB-set 64-bit WebSocket length (RFC 6455 §5.2) without OOM.
+  msbHdr = Array[
+    UInt8::truncate(0x82),
+    UInt8::truncate(0xFF), // masked + len7=127
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0x01),
+  ];
+  wsMsb = mutable Sknet.WebSocket(mutable MemStream(msbHdr), false);
+  T.expectTrue(wsMsb.readFrame(1024).isFailure());
+
+  // Reject unmasked client->server frame, non-zero RSV, reserved opcode,
+  // and fragmented control frame.
+  badFrames = Array[
+    Array[UInt8::truncate(0x81), UInt8::truncate(0x00)], // unmasked on server
+    Array[
+      UInt8::truncate(0xC1),
+      UInt8::truncate(0x80),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ], // RSV1 set
+    Array[
+      UInt8::truncate(0x83),
+      UInt8::truncate(0x80),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ], // reserved opcode 0x3
+    Array[
+      UInt8::truncate(0x09),
+      UInt8::truncate(0x80),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ], // fragmented ping
+  ];
+  for (raw in badFrames) {
+    ws = mutable Sknet.WebSocket(mutable MemStream(raw), false);
+    T.expectTrue(ws.readFrame().isFailure())
+  };
+
+  // Closed TcpListener and UdpSocket reject further operations.
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  listener.close();
+  T.expectTrue(listener.accept().isFailure());
+
+  udp = Sknet.UdpSocket::bind("127.0.0.1", 0).fromSuccess();
+  udp.close();
+  T.expectTrue(udp.recvFrom().isFailure());
+  T.expectTrue(udp.sendTo("127.0.0.1", 9, "x".bytes()).isFailure());
+
+  // Chunked body signed 64-bit overflow must be rejected without OOM.
+  overflowChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n7fffffffffffffff\r\n";
+  T.expectTrue(
+    Sknet.readHttpResponse(
+      mutable MemStream(overflowChunked.bytes().collect(Array)),
+      1024,
+    ).isFailure(),
+  );
+
+  // Caller-supplied Transfer-Encoding / Content-Length rejected on writeHttpResponse,
+  // 304 omits body, HEAD response skips body, bare \r & duplicate Host rejected.
+  T.expectTrue(
+    Sknet.writeHttpResponse(
+      mutable MemStream(Array[]),
+      Sknet.HttpResponse{
+        status => 200,
+        headers => Map["Transfer-Encoding" => "chunked"],
+        body => "x",
+      },
+    ).isFailure(),
+  );
+  out304 = mutable MemStream(Array[]);
+  _ = Sknet.writeHttpResponse(
+    out304,
+    Sknet.HttpResponse{status => 304, body => "nope"},
+  ).fromSuccess();
+  T.expectFalse(out304.writtenString().contains("nope"));
+
+  headResp = "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n";
+  rHead = Sknet.readHttpResponse(
+    mutable MemStream(headResp.bytes().collect(Array)),
+    1024,
+    false,
+  ).fromSuccess();
+  T.expectEq(rHead.body, "");
+
+  T.expectTrue(
+    Sknet.readHttpRequest(
+      mutable MemStream(
+        "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n".bytes().collect(Array),
+      ),
+    ).isFailure(),
+  );
+  T.expectTrue(
+    Sknet.readHttpRequest(
+      mutable MemStream(
+        "GET / HTTP/1.1\r\nX-A: foo\rbar\r\n\r\n".bytes().collect(Array),
+      ),
+    ).isFailure(),
+  );
+
+  // WebSocket invalid UTF-8 text frame, non-minimal len7=126, reserved close code 2000,
+  // and unsolicited continuation frame must all fail.
+  wsExtraBad = Array[
+    // Unfragmented text frame with invalid UTF-8 [0xFF] (masked with key 0,0,0,0)
+    Array[
+      UInt8::truncate(0x81),
+      UInt8::truncate(0x81),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0xFF),
+    ],
+    // Non-minimal 16-bit extended length (len7=126, ext=5)
+    Array[
+      UInt8::truncate(0x82),
+      UInt8::truncate(0xFE),
+      UInt8::truncate(0),
+      UInt8::truncate(5),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ],
+    // Close frame with reserved code 2000 (0x07D0)
+    Array[
+      UInt8::truncate(0x88),
+      UInt8::truncate(0x82),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0x07),
+      UInt8::truncate(0xD0),
+    ],
+    // Unsolicited continuation frame
+    Array[
+      UInt8::truncate(0x80),
+      UInt8::truncate(0x80),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ],
+  ];
+  for (raw in wsExtraBad) {
+    ws = mutable Sknet.WebSocket(mutable MemStream(raw), false);
+    T.expectTrue(ws.readFrame().isFailure())
+  }
+}
+
+@test
+untracked fun testRound3RfcConformanceFixes(): void {
+  // 1. Fragmented WebSocket text UTF-8 validation (with interleaved Ping).
+  // Frame 1: non-final text [0xC3] (first byte of U+00E9 'é'), masked with 0
+  // Frame 2: Ping [] (control frame interleaved)
+  // Frame 3: final continuation [0xFF] (invalid UTF-8 sequence [0xC3, 0xFF])
+  badFrag = Array[
+    UInt8::truncate(0x01),
+    UInt8::truncate(0x81),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0xC3),
+    UInt8::truncate(0x89),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x81),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0xFF),
+  ];
+  wsBad = mutable Sknet.WebSocket(mutable MemStream(badFrag), false);
+  T.expectTrue(wsBad.readFrame().isSuccess()); // text frag 1
+  T.expectTrue(wsBad.readFrame().isSuccess()); // interleaved ping
+  T.expectTrue(wsBad.readFrame().isFailure()); // final cont fails UTF-8
+
+  // Valid split multi-byte UTF-8: [0xC3] + [0xA9] = "é"
+  goodFrag = Array[
+    UInt8::truncate(0x01),
+    UInt8::truncate(0x81),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0xC3),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x81),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0),
+    UInt8::truncate(0xA9),
+  ];
+  wsGood = mutable Sknet.WebSocket(mutable MemStream(goodFrag), false);
+  T.expectTrue(wsGood.readFrame().isSuccess());
+  T.expectTrue(wsGood.readFrame().isSuccess());
+
+  // 2. HTTP/1.1 requires valid Host header; isWebSocketUpgrade requires Host.
+  T.expectTrue(
+    Sknet.readHttpRequest(
+      mutable MemStream("GET / HTTP/1.1\r\n\r\n".bytes().collect(Array)),
+    ).isFailure(),
+  );
+  T.expectTrue(
+    Sknet.readHttpRequest(
+      mutable MemStream(
+        "GET / HTTP/1.1\r\nHost: evil.com foo\r\n\r\n".bytes().collect(Array),
+      ),
+    ).isFailure(),
+  );
+  noHostUpgrade = Sknet.HttpRequest{
+    method => "GET",
+    target => "/ws",
+    version => "HTTP/1.1",
+    headers => Map[
+      "upgrade" => "websocket",
+      "connection" => "Upgrade",
+      "sec-websocket-version" => "13",
+      "sec-websocket-key" => "dGhlIHNhbXBsZSBub25jZQ==",
+    ],
+    body => "",
+  };
+  T.expectFalse(noHostUpgrade.isWebSocketUpgrade());
+
+  // 3. WebSocket closeSent rejects subsequent frames; clientHandshake rejects
+  //    unsolicited Sec-WebSocket-Extensions / Sec-WebSocket-Protocol.
+  wsSend = mutable Sknet.WebSocket(mutable MemStream(Array[]), false);
+  T.expectTrue(wsSend.sendClose().isSuccess());
+  T.expectTrue(wsSend.sendText("after-close").isFailure());
+
+  key = "dGhlIHNhbXBsZSBub25jZQ==";
+  acc = Sknet.wsAcceptKey(key);
+  unsolicitedExtResp =
+    "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    `Sec-WebSocket-Accept: ${acc}\r\n` +
+    "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+  T.expectTrue(
+    Sknet.WebSocket::clientHandshake(
+      mutable MemStream(unsolicitedExtResp.bytes().collect(Array)),
+      "localhost",
+      "/ws",
+      Some(key),
+    ).isFailure(),
+  );
+
+  // 4. ASCII CTLs rejected in isValidHeaderValue (HTAB allowed); HTTP/1.0
+  //    rejects Transfer-Encoding.
+  T.expectTrue(Sknet.isValidHeaderValue("ok\tval"));
+  T.expectFalse(Sknet.isValidHeaderValue("bad\x01val"));
+  T.expectFalse(Sknet.isValidHeaderValue("bad\x7Fval"));
+  T.expectTrue(
+    Sknet.readHttpRequest(
+      mutable MemStream(
+        "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+          .bytes()
+          .collect(Array),
+      ),
+    ).isFailure(),
+  );
+  T.expectTrue(
+    Sknet.readHttpResponse(
+      mutable MemStream(
+        "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+          .bytes()
+          .collect(Array),
+      ),
+    ).isFailure(),
+  )
+}
+
+@test
+untracked fun testRound4HttpSseTransportFixes(): void {
+  // 1. readLine(maxBytes) accepts exact maxBytes + CRLF, rejects maxBytes + 1.
+  exactLine = mutable MemStream("abcd\r\n".bytes().collect(Array));
+  T.expectEq(exactLine.readLine(4).fromSuccess(), Some("abcd"));
+  tooLong = mutable MemStream("abcde\r\n".bytes().collect(Array));
+  T.expectTrue(tooLong.readLine(4).isFailure());
+
+  // 2. SseWriter.sendHeaders deduplicates & allows overriding defaults.
+  sseOut = mutable MemStream(Array[]);
+  sse = mutable Sknet.SseWriter(sseOut);
+  T.expectTrue(
+    sse
+      .sendHeaders(
+        Map[
+          "Content-Type" => "text/event-stream; charset=utf-8",
+          "Connection" => "close",
+          "connection" => "keep-alive",
+        ],
+      )
+      .isSuccess(),
+  );
+  sseRaw = String::fromUtf8(sseOut.outBytes.toArray());
+  T.expectTrue(
+    sseRaw.contains("Content-Type: text/event-stream; charset=utf-8\r\n"),
+  );
+  T.expectFalse(sseRaw.contains("Content-Type: text/event-stream\r\n"));
+  T.expectTrue(sseRaw.contains("Cache-Control: no-cache\r\n"));
+  T.expectEq(sseRaw.split("Connection:").size(), 2);
+
+  // 3. writeHttpResponse(..., sendBody = false) writes Content-Length without body.
+  headOut = mutable MemStream(Array[]);
+  T.expectTrue(
+    Sknet.writeHttpResponse(
+      headOut,
+      Sknet.HttpResponse::ok("hello world"),
+      false,
+    ).isSuccess(),
+  );
+  headRaw = String::fromUtf8(headOut.outBytes.toArray());
+  T.expectTrue(headRaw.contains("Content-Length: 11\r\n"));
+  T.expectFalse(headRaw.contains("hello world"));
+
+  // 4. Unknown status codes return empty reason phrase, not "OK".
+  T.expectEq(Sknet.httpReasonPhrase(599), "");
+  T.expectEq(Sknet.httpReasonPhrase(502), "Bad Gateway");
+
+  // 5. readExact fails with EOF on truncated stream without pre-allocating n.
+  shortStream = mutable MemStream("hi".bytes().collect(Array));
+  T.expectTrue(shortStream.readExact(10000000).isFailure())
+}
+
+module end;

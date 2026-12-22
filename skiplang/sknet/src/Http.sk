@@ -1,0 +1,584 @@
+// HTTP/1.1 request/response parser, writer, minimal client, and server helpers
+// over any `Sknet.Stream`.
+
+module Sknet;
+
+// RFC 9110 §5.6.2 token character check (used for header field names & methods).
+fun isValidHttpToken(s: String): Bool {
+  if (s.isEmpty()) return false;
+  for (c in s.chars()) {
+    code = c.code();
+    ok =
+      (code >= 0x30 && code <= 0x39) || // 0-9
+      (code >= 0x41 && code <= 0x5A) || // A-Z
+      (code >= 0x61 && code <= 0x7A) || // a-z
+      c == '!' ||
+      c == '#' ||
+      c == '$' ||
+      c == '%' ||
+      c == '&' ||
+      c == '\'' ||
+      c == '*' ||
+      c == '+' ||
+      c == '-' ||
+      c == '.' ||
+      c == '^' ||
+      c == '_' ||
+      c == '`' ||
+      c == '|' ||
+      c == '~';
+    if (!ok) return false
+  };
+  true
+}
+
+// Reject ASCII control characters (except HTAB 0x09) and DEL (0x7F) in header
+// values, reason phrases, and SSE metadata (RFC 9110 §5.5).
+fun isValidHeaderValue(s: String): Bool {
+  for (c in s.chars()) {
+    code = c.code();
+    if ((code < 0x20 && code != 0x09) || code == 0x7F) return false
+  };
+  true
+}
+
+// Reject empty, whitespace, CR, LF, or NUL in HTTP request targets and Host.
+fun isValidRequestTarget(s: String): Bool {
+  if (s.isEmpty()) return false;
+  for (c in s.chars()) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
+      return false
+    }
+  };
+  true
+}
+
+fun headerContainsToken(headerVal: String, tokenLower: String): Bool {
+  for (part in headerVal.split(",")) {
+    if (part.trim().lowercase() == tokenLower) return true
+  };
+  false
+}
+
+private fun isAsciiDigits(s: String): Bool {
+  if (s.isEmpty()) return false;
+  for (c in s.chars()) {
+    if (c < '0' || c > '9') return false
+  };
+  true
+}
+
+private fun parseHexSize(s: String): ?Int {
+  trimmed = s.trim();
+  if (trimmed.isEmpty()) return None();
+  acc = 0;
+  for (c in trimmed.chars()) {
+    digit = if (c >= '0' && c <= '9') {
+      c.code() - '0'.code()
+    } else if (c >= 'a' && c <= 'f') {
+      10 + c.code() - 'a'.code()
+    } else if (c >= 'A' && c <= 'F') {
+      10 + c.code() - 'A'.code()
+    } else {
+      return None()
+    };
+    if (acc > (0x7FFFFFFFFFFFFFFF / 16)) return None();
+    !acc = acc * 16 + digit
+  };
+  Some(acc)
+}
+
+// Bounded, strict HTTP/1.1 header block reader (RFC 9112 §5).
+untracked fun readHttpHeaders(
+  stream: mutable Stream,
+  maxHeaders: Int = 100,
+  maxHeaderBytes: Int = 65536,
+): Result<Map<String, String>, IO.Error> {
+  headers = mutable Map<String, String>[];
+  headerCount = 0;
+  totalBytes = 0;
+  loop {
+    stream.readLine(maxHeaderBytes)? match {
+    | None() ->
+      return Failure(IO.Error(32)) // premature EOF before blank line
+    | Some(line) if (line.isEmpty()) -> break void
+    | Some(line) ->
+      !headerCount = headerCount + 1;
+      !totalBytes = totalBytes + line.bytes().size() + 2;
+      if (headerCount > maxHeaders || totalBytes > maxHeaderBytes) {
+        return Failure(IO.Error(22))
+      };
+      if (!line.contains(":")) {
+        return Failure(IO.Error(22))
+      };
+      (rawKey, rawVal) = line.splitFirst(":");
+      // RFC 9112 §5.1: no whitespace allowed between field-name and colon,
+      // and no bare CR or NUL allowed in header field values.
+      if (!isValidHttpToken(rawKey) || !isValidHeaderValue(rawVal)) {
+        return Failure(IO.Error(22))
+      };
+      kl = rawKey.lowercase();
+      v = rawVal.trim();
+      if (kl == "host") {
+        if (headers.containsKey("host") || !isValidRequestTarget(v)) {
+          return Failure(IO.Error(22))
+        };
+        headers.set(kl, v)
+      } else if (kl == "content-length") {
+        // Reject duplicate or non-numeric Content-Length headers.
+        if (
+          headers.containsKey("content-length") ||
+          !isAsciiDigits(v) ||
+          v.toIntOption().isNone()
+        ) {
+          return Failure(IO.Error(22))
+        };
+        headers.set(kl, v)
+      } else {
+        headers.maybeGet(kl) match {
+        | Some(prev) -> headers.set(kl, `${prev}, ${v}`)
+        | None() -> headers.set(kl, v)
+        }
+      }
+    }
+  };
+  // RFC 9112 §6.3: reject messages carrying both Transfer-Encoding and Content-Length.
+  if (
+    headers.containsKey("transfer-encoding") &&
+    headers.containsKey("content-length")
+  ) {
+    return Failure(IO.Error(22))
+  };
+  Success(headers.chill())
+}
+
+// RFC 9112 §7.1 chunked transfer-coding decoder with bounded total body size.
+private untracked fun readChunkedBody(
+  stream: mutable Stream,
+  maxBodyBytes: Int,
+): Result<Array<UInt8>, IO.Error> {
+  if (maxBodyBytes < 0) return Failure(IO.Error(22));
+  acc = mutable Vector<UInt8>[];
+  loop {
+    sizeLine = stream.readLine(4096)? match {
+    | Some(l) -> l
+    | None() -> return Failure(IO.Error(32))
+    };
+    if (!isValidHeaderValue(sizeLine)) return Failure(IO.Error(22));
+    sizeToken = if (sizeLine.contains(";")) {
+      sizeLine.splitFirst(";").i0
+    } else {
+      sizeLine
+    };
+    chunkSize = parseHexSize(sizeToken) match {
+    | Some(n) if (n >= 0) -> n
+    | _ -> return Failure(IO.Error(22))
+    };
+    if (chunkSize == 0) {
+      // Consume optional trailer lines up to the terminating empty line.
+      trailerCount = 0;
+      loop {
+        stream.readLine(4096)? match {
+        | None() -> return Failure(IO.Error(32))
+        | Some(tl) if (tl.isEmpty()) -> break void
+        | Some(tl) ->
+          if (!isValidHeaderValue(tl)) return Failure(IO.Error(22));
+          !trailerCount = trailerCount + 1;
+          if (trailerCount > 64) return Failure(IO.Error(22))
+        }
+      };
+      return Success(acc.toArray())
+    };
+    if (chunkSize > maxBodyBytes - acc.size()) {
+      return Failure(IO.Error(22))
+    };
+    chunk = stream.readExact(chunkSize)?;
+    for (b in chunk) acc.push(b);
+    // Chunk data must be followed by CRLF.
+    crlf = stream.readExact(2)?;
+    if (crlf[0] != UInt8::truncate(13) || crlf[1] != UInt8::truncate(10)) {
+      return Failure(IO.Error(22))
+    }
+  }
+}
+
+class HttpRequest{
+  method: String,
+  target: String,
+  version: String = "HTTP/1.1",
+  headers: Map<String, String> = Map[],
+  body: String = "",
+} {
+  fun header(name: String): ?String {
+    target = name.lowercase();
+    this.headers.maybeGet(target) match {
+    | s @ Some _ -> s
+    | None() ->
+      for (k => v in this.headers) {
+        if (k.lowercase() == target) return Some(v)
+      };
+      None()
+    }
+  }
+
+  fun path(): String {
+    if (this.target.contains("?")) {
+      this.target.splitFirst("?").i0
+    } else {
+      this.target
+    }
+  }
+
+  fun query(): String {
+    if (this.target.contains("?")) {
+      this.target.splitFirst("?").i1
+    } else {
+      ""
+    }
+  }
+
+  fun isWebSocketUpgrade(): Bool {
+    if (this.method.uppercase() != "GET" || this.version != "HTTP/1.1") {
+      return false
+    };
+    hasHost = this.header("host").map(isValidRequestTarget).default(false);
+    hasUpgrade = this.header("upgrade")
+      .map(v -> headerContainsToken(v, "websocket"))
+      .default(false);
+    hasConn = this.header("connection")
+      .map(v -> headerContainsToken(v, "upgrade"))
+      .default(false);
+    hasVer =
+      this.header("sec-websocket-version").map(v -> v.trim()) == Some("13");
+    hasKey = this.header("sec-websocket-key")
+      .map(k -> isValidWsKey(k))
+      .default(false);
+    hasHost && hasUpgrade && hasConn && hasVer && hasKey
+  }
+}
+
+class HttpResponse{
+  status: Int,
+  reason: String = "",
+  headers: Map<String, String> = Map[],
+  body: String = "",
+} {
+  static fun ok(
+    body: String,
+    contentType: String = "text/plain; charset=utf-8",
+  ): HttpResponse {
+    HttpResponse{
+      status => 200,
+      reason => "OK",
+      headers => Map["Content-Type" => contentType],
+      body,
+    }
+  }
+
+  static fun json(status: Int, body: String): HttpResponse {
+    HttpResponse{
+      status,
+      reason => httpReasonPhrase(status),
+      headers => Map["Content-Type" => "application/json"],
+      body,
+    }
+  }
+
+  static fun notFound(body: String = "Not Found"): HttpResponse {
+    HttpResponse{
+      status => 404,
+      reason => "Not Found",
+      headers => Map["Content-Type" => "text/plain; charset=utf-8"],
+      body,
+    }
+  }
+}
+
+fun httpReasonPhrase(status: Int): String {
+  status match {
+  | 101 -> "Switching Protocols"
+  | 200 -> "OK"
+  | 201 -> "Created"
+  | 204 -> "No Content"
+  | 301 -> "Moved Permanently"
+  | 302 -> "Found"
+  | 304 -> "Not Modified"
+  | 400 -> "Bad Request"
+  | 401 -> "Unauthorized"
+  | 403 -> "Forbidden"
+  | 404 -> "Not Found"
+  | 405 -> "Method Not Allowed"
+  | 409 -> "Conflict"
+  | 422 -> "Unprocessable Entity"
+  | 429 -> "Too Many Requests"
+  | 500 -> "Internal Server Error"
+  | 502 -> "Bad Gateway"
+  | 503 -> "Service Unavailable"
+  | 504 -> "Gateway Timeout"
+  | _ -> ""
+  }
+}
+
+untracked fun readHttpRequest(
+  stream: mutable Stream,
+  maxBodyBytes: Int = 10485760,
+): Result<?HttpRequest, IO.Error> {
+  reqLine = stream.readLine()? match {
+  | None() -> return Success(None())
+  | Some(l) if (l.isEmpty()) -> return Success(None())
+  | Some(l) -> l
+  };
+  if (!isValidHeaderValue(reqLine)) {
+    return Failure(IO.Error(22))
+  };
+  parts = reqLine.split(" ");
+  if (parts.size() != 3) {
+    return Failure(IO.Error(22))
+  };
+  method = parts[0].uppercase();
+  target = parts[1];
+  version = parts[2];
+  if (
+    !isValidHttpToken(method) ||
+    !isValidRequestTarget(target) ||
+    (version != "HTTP/1.1" && version != "HTTP/1.0")
+  ) {
+    return Failure(IO.Error(22))
+  };
+
+  headers = readHttpHeaders(stream)?;
+  if (version == "HTTP/1.1" && !headers.containsKey("host")) {
+    return Failure(IO.Error(22))
+  };
+
+  bodyBytes = headers.maybeGet("transfer-encoding") match {
+  | Some(te) ->
+    if (version == "HTTP/1.0") {
+      return Failure(IO.Error(22))
+    };
+    if (te.trim().lowercase() == "chunked") {
+      readChunkedBody(stream, maxBodyBytes)?
+    } else {
+      return Failure(IO.Error(22))
+    }
+  | None() ->
+    contentLen = headers.maybeGet("content-length") match {
+    | Some(s) ->
+      s.toIntOption() match {
+      | Some(n) -> n
+      | None() -> return Failure(IO.Error(22))
+      }
+    | None() -> 0
+    };
+    if (contentLen < 0 || contentLen > maxBodyBytes) {
+      return Failure(IO.Error(22))
+    };
+    if (contentLen > 0) stream.readExact(contentLen)? else Array[]
+  };
+  body = safeFromUtf8(bodyBytes)?;
+
+  Success(Some(HttpRequest{method, target, version, headers, body}))
+}
+
+untracked fun writeHttpResponse(
+  stream: mutable Stream,
+  resp: HttpResponse,
+  sendBody: Bool = true,
+): Result<void, IO.Error> {
+  if (resp.status < 100 || resp.status > 999) {
+    return Failure(IO.Error(22))
+  };
+  reason = if (resp.reason.isEmpty()) {
+    httpReasonPhrase(resp.status)
+  } else {
+    resp.reason
+  };
+  if (!isValidHeaderValue(reason)) {
+    return Failure(IO.Error(22))
+  };
+  noBodyStatus =
+    (resp.status >= 100 && resp.status < 200) ||
+    resp.status == 204 ||
+    resp.status == 304;
+  bodyBytes = if (noBodyStatus) Array<UInt8>[].bytes() else resp.body.bytes();
+  buf = mutable Vector<String>[`HTTP/1.1 ${resp.status} ${reason}\r\n`];
+  seen = mutable UnorderedSet<String>[];
+  hasConn = false;
+  for (k => v in resp.headers) {
+    if (!isValidHttpToken(k) || !isValidHeaderValue(v)) {
+      return Failure(IO.Error(22))
+    };
+    kl = k.lowercase();
+    if (kl == "transfer-encoding" || kl == "content-length") {
+      return Failure(IO.Error(22))
+    };
+    if (seen.contains(kl)) continue;
+    seen.insert(kl);
+    if (kl == "connection") !hasConn = true;
+    buf.push(`${k}: ${v}\r\n`)
+  };
+  if (!noBodyStatus) {
+    buf.push(`Content-Length: ${bodyBytes.size()}\r\n`)
+  };
+  if (!hasConn) {
+    buf.push("Connection: close\r\n")
+  };
+  buf.push("\r\n");
+  stream.writeString(buf.toArray().join(""))?;
+  if (sendBody && !noBodyStatus && bodyBytes.size() > 0) {
+    stream.writeAll(bodyBytes)?
+  };
+  Success(void)
+}
+
+untracked fun readHttpResponse(
+  stream: mutable Stream,
+  maxBodyBytes: Int = 10485760,
+  expectBody: Bool = true,
+): Result<HttpResponse, IO.Error> {
+  statusLine = stream.readLine()? match {
+  | Some(l) -> l
+  | None() -> return Failure(IO.Error(32))
+  };
+  if (!isValidHeaderValue(statusLine)) {
+    return Failure(IO.Error(22))
+  };
+  parts = statusLine.split(" ");
+  if (
+    parts.size() < 2 ||
+    (parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0") ||
+    parts[1].length() != 3 ||
+    !isAsciiDigits(parts[1])
+  ) {
+    return Failure(IO.Error(22))
+  };
+  status = parts[1].toIntOption() match {
+  | Some(code) if (code >= 100 && code <= 999) -> code
+  | _ -> return Failure(IO.Error(22))
+  };
+  reason = if (parts.size() >= 3) {
+    parts.slice(2, parts.size()).join(" ")
+  } else {
+    ""
+  };
+
+  headers = readHttpHeaders(stream)?;
+
+  noBodyStatus =
+    !expectBody ||
+    (status >= 100 && status < 200) ||
+    status == 204 ||
+    status == 304;
+  bodyBytes = if (noBodyStatus) {
+    if (parts[0] == "HTTP/1.0" && headers.containsKey("transfer-encoding")) {
+      return Failure(IO.Error(22))
+    };
+    Array<UInt8>[]
+  } else {
+    headers.maybeGet("transfer-encoding") match {
+    | Some(te) ->
+      if (parts[0] == "HTTP/1.0") {
+        return Failure(IO.Error(22))
+      };
+      if (te.trim().lowercase() == "chunked") {
+        readChunkedBody(stream, maxBodyBytes)?
+      } else {
+        return Failure(IO.Error(22))
+      }
+    | None() ->
+      headers.maybeGet("content-length") match {
+      | Some(s) ->
+        contentLen = s.toIntOption() match {
+        | Some(n) -> n
+        | None() -> return Failure(IO.Error(22))
+        };
+        if (contentLen < 0 || contentLen > maxBodyBytes) {
+          return Failure(IO.Error(22))
+        };
+        if (contentLen > 0) stream.readExact(contentLen)? else Array[]
+      | None() -> stream.readAllBounded(maxBodyBytes)?
+      }
+    }
+  };
+  body = safeFromUtf8(bodyBytes)?;
+  Success(HttpResponse{status, reason, headers, body})
+}
+
+untracked fun httpRequest(
+  host: String,
+  port: Int,
+  method: String,
+  target: String,
+  body: String = "",
+  headers: Map<String, String> = Map[],
+): Result<HttpResponse, IO.Error> {
+  normMethod = method.uppercase();
+  if (
+    !isValidHttpToken(normMethod) ||
+    !isValidRequestTarget(target) ||
+    !isValidRequestTarget(host)
+  ) {
+    return Failure(IO.Error(22))
+  };
+  for (k => v in headers) {
+    if (!isValidHttpToken(k) || !isValidHeaderValue(v)) {
+      return Failure(IO.Error(22))
+    };
+    kl = k.lowercase();
+    if (kl == "transfer-encoding" || kl == "content-length") {
+      return Failure(IO.Error(22))
+    }
+  };
+  stream = TcpStream::connect(host, port)?;
+  try {
+    bodyBytes = body.bytes();
+    buf = mutable Vector<String>[`${normMethod} ${target} HTTP/1.1\r\n`];
+    seen = mutable UnorderedSet<String>[];
+    hasHost = false;
+    hasConn = false;
+    for (k => v in headers) {
+      kl = k.lowercase();
+      if (seen.contains(kl)) continue;
+      seen.insert(kl);
+      if (kl == "host") !hasHost = true;
+      if (kl == "connection") !hasConn = true;
+      buf.push(`${k}: ${v}\r\n`)
+    };
+    if (!hasHost) {
+      hostHeader = if (host.contains(":") && !host.startsWith("[")) {
+        `[${host}]:${port}`
+      } else {
+        `${host}:${port}`
+      };
+      buf.push(`Host: ${hostHeader}\r\n`)
+    };
+    if (!hasConn) {
+      buf.push("Connection: close\r\n")
+    };
+    if (bodyBytes.size() > 0) {
+      buf.push(`Content-Length: ${bodyBytes.size()}\r\n`)
+    };
+    buf.push("\r\n");
+    stream.writeString(buf.toArray().join(""))?;
+    if (bodyBytes.size() > 0) {
+      stream.writeAll(bodyBytes)?
+    };
+    expectBody = normMethod != "HEAD";
+    interimCount = 0;
+    loop {
+      resp = readHttpResponse(stream, 10485760, expectBody)?;
+      if (resp.status >= 100 && resp.status < 200 && resp.status != 101) {
+        !interimCount = interimCount + 1;
+        if (interimCount > 16) {
+          return Failure(IO.Error(22))
+        };
+        continue
+      };
+      return Success(resp)
+    }
+  } finally {
+    stream.close()
+  }
+}
+
+module end;

@@ -1,0 +1,430 @@
+// Minimal RFC 6455 WebSocket implementation (SHA-1 handshake + framing)
+// over any `Sknet.Stream`.
+
+module Sknet;
+
+private const kWsGuid: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const kWsOpContinuation: Int = 0x0;
+const kWsOpText: Int = 0x1;
+const kWsOpBinary: Int = 0x2;
+const kWsOpClose: Int = 0x8;
+const kWsOpPing: Int = 0x9;
+const kWsOpPong: Int = 0xA;
+
+// RFC 6455 §4.1: Sec-WebSocket-Key must be a base64-encoded 16-byte nonce.
+fun isValidWsKey(key: String): Bool {
+  trimmed = key.trim();
+  if (!isValidRequestTarget(trimmed)) return false;
+  try {
+    Base64.decode(trimmed).size() == 16
+  } catch {
+  | _ -> false
+  }
+}
+
+private fun isValidWsOpcode(opcode: Int): Bool {
+  opcode == kWsOpContinuation ||
+    opcode == kWsOpText ||
+    opcode == kWsOpBinary ||
+    opcode == kWsOpClose ||
+    opcode == kWsOpPing ||
+    opcode == kWsOpPong
+}
+
+private fun isValidWsCloseCode(code: Int): Bool {
+  (code >= 1000 && code <= 1003) ||
+    (code >= 1007 && code <= 1014) ||
+    (code >= 3000 && code <= 4999)
+}
+
+// Pure-Skip SHA-1 (RFC 3174) for RFC 6455 Sec-WebSocket-Accept derivation.
+private fun rotl32(x: Int, n: Int): Int {
+  x32 = x.and(0xFFFFFFFF);
+  (x32.shl(n).or(x32.ushr(32 - n))).and(0xFFFFFFFF)
+}
+
+fun sha1Bytes(input: Array<UInt8>): Array<UInt8> {
+  bitLen = input.size() * 8;
+  padded = mutable Vector<UInt8>[];
+  for (b in input) padded.push(b);
+  padded.push(UInt8::truncate(0x80));
+  while ((padded.size() % 64) != 56) {
+    padded.push(UInt8::truncate(0))
+  };
+  for (shift in Array[56, 48, 40, 32, 24, 16, 8, 0]) {
+    padded.push(UInt8::truncate(bitLen.ushr(shift).and(0xFF)))
+  };
+
+  h0 = 0x67452301;
+  h1 = 0xEFCDAB89;
+  h2 = 0x98BADCFE;
+  h3 = 0x10325476;
+  h4 = 0xC3D2E1F0;
+
+  w = Array::mfill(80, 0);
+  offset = 0;
+  while (offset < padded.size()) {
+    for (i in Range(0, 16)) {
+      j = offset + i * 4;
+      w![i] = padded[j]
+        .toInt()
+        .shl(24)
+        .or(padded[j + 1].toInt().shl(16))
+        .or(padded[j + 2].toInt().shl(8))
+        .or(padded[j + 3].toInt())
+    };
+    for (i in Range(16, 80)) {
+      w![i] = rotl32(w[i - 3].xor(w[i - 8]).xor(w[i - 14]).xor(w[i - 16]), 1)
+    };
+    a = h0;
+    b = h1;
+    c = h2;
+    d = h3;
+    e = h4;
+    for (i in Range(0, 80)) {
+      (f, k) = if (i < 20) {
+        (b.and(c).or(b.xor(0xFFFFFFFF).and(d)), 0x5A827999)
+      } else if (i < 40) {
+        (b.xor(c).xor(d), 0x6ED9EBA1)
+      } else if (i < 60) {
+        (b.and(c).or(b.and(d)).or(c.and(d)), 0x8F1BBCDC)
+      } else {
+        (b.xor(c).xor(d), 0xCA62C1D6)
+      };
+      temp = (rotl32(a, 5) + f + e + k + w[i]).and(0xFFFFFFFF);
+      !e = d;
+      !d = c;
+      !c = rotl32(b, 30);
+      !b = a;
+      !a = temp
+    };
+    !h0 = (h0 + a).and(0xFFFFFFFF);
+    !h1 = (h1 + b).and(0xFFFFFFFF);
+    !h2 = (h2 + c).and(0xFFFFFFFF);
+    !h3 = (h3 + d).and(0xFFFFFFFF);
+    !h4 = (h4 + e).and(0xFFFFFFFF);
+    !offset = offset + 64
+  };
+
+  out = mutable Vector<UInt8>[];
+  for (h in Array[h0, h1, h2, h3, h4]) {
+    out.push(UInt8::truncate(h.ushr(24).and(0xFF)));
+    out.push(UInt8::truncate(h.ushr(16).and(0xFF)));
+    out.push(UInt8::truncate(h.ushr(8).and(0xFF)));
+    out.push(UInt8::truncate(h.and(0xFF)))
+  };
+  out.toArray()
+}
+
+fun wsAcceptKey(secWebSocketKey: String): String {
+  combined = (secWebSocketKey.trim() + kWsGuid).bytes().collect(Array);
+  Base64.encodeBytes(sha1Bytes(combined))
+}
+
+class WsFrame(opcode: Int, payload: Array<UInt8>, fin: Bool = true) {
+  fun text(): String {
+    safeFromUtf8(this.payload) match {
+    | Success(s) -> s
+    | Failure(_) -> ""
+    }
+  }
+
+  fun textResult(): Result<String, IO.Error> {
+    safeFromUtf8(this.payload)
+  }
+}
+
+mutable class WebSocket(
+  private stream: mutable Stream,
+  private isClient: Bool,
+  private mutable inFragment: Bool = false,
+  private mutable inTextFragment: Bool = false,
+  private textFragmentBuf: mutable Vector<UInt8> = mutable Vector[],
+  private mutable closeSent: Bool = false,
+) {
+  // Server-side upgrade from an already-parsed `HttpRequest` (RFC 6455 §4.2.1).
+  static untracked fun acceptUpgrade(
+    stream: mutable Stream,
+    req: HttpRequest,
+  ): Result<mutable WebSocket, IO.Error> {
+    if (!req.isWebSocketUpgrade()) {
+      return Failure(IO.Error(22))
+    };
+    key = req.header("sec-websocket-key") match {
+    | Some(k) -> k
+    | None() -> return Failure(IO.Error(22))
+    };
+    accept = wsAcceptKey(key);
+    resp =
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`;
+    stream.writeString(resp)?;
+    Success(mutable WebSocket(stream, false))
+  }
+
+  // Client-side upgrade over an already-connected `Stream` (RFC 6455 §4.1).
+  static untracked fun clientHandshake(
+    stream: mutable Stream,
+    host: String,
+    path: String,
+    key: ?String = None(),
+  ): Result<mutable WebSocket, IO.Error> {
+    if (!isValidRequestTarget(host) || !isValidRequestTarget(path)) {
+      return Failure(IO.Error(22))
+    };
+    nonce = key match {
+    | Some(k) ->
+      if (!isValidWsKey(k)) return Failure(IO.Error(22));
+      k.trim()
+    | None() -> Base64.encodeBytes(osRandomBytes(16)?)
+    };
+    req =
+      `GET ${path} HTTP/1.1\r\n` +
+      `Host: ${host}\r\n` +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Key: ${nonce}\r\n` +
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+    stream.writeString(req)?;
+    statusLine = stream.readLine()? match {
+    | Some(l) -> l
+    | None() -> return Failure(IO.Error(32))
+    };
+    if (!isValidHeaderValue(statusLine)) {
+      return Failure(IO.Error(22))
+    };
+    parts = statusLine.split(" ");
+    if (parts.size() < 2 || parts[0] != "HTTP/1.1" || parts[1] != "101") {
+      return Failure(IO.Error(22))
+    };
+    headers = readHttpHeaders(stream)?;
+    if (
+      headers.containsKey("sec-websocket-extensions") ||
+      headers.containsKey("sec-websocket-protocol")
+    ) {
+      return Failure(IO.Error(22))
+    };
+    hasUpgrade = headers
+      .maybeGet("upgrade")
+      .map(v -> headerContainsToken(v, "websocket"))
+      .default(false);
+    hasConn = headers
+      .maybeGet("connection")
+      .map(v -> headerContainsToken(v, "upgrade"))
+      .default(false);
+    expectedAccept = wsAcceptKey(nonce);
+    if (
+      !hasUpgrade ||
+      !hasConn ||
+      headers.maybeGet("sec-websocket-accept") != Some(expectedAccept)
+    ) {
+      return Failure(IO.Error(22))
+    };
+    Success(mutable WebSocket(stream, true))
+  }
+
+  untracked mutable fun close(): void {
+    this.stream.close()
+  }
+
+  untracked mutable fun sendFrame(
+    opcode: Int,
+    payload: Array<UInt8>,
+  ): Result<void, IO.Error> {
+    if (this.closeSent) {
+      return Failure(IO.Error(32))
+    };
+    if (!isValidWsOpcode(opcode) || opcode == kWsOpContinuation) {
+      return Failure(IO.Error(22))
+    };
+    len = payload.size();
+    if (opcode >= 0x8 && len > 125) {
+      return Failure(IO.Error(22))
+    };
+    if (opcode == kWsOpText) {
+      _ = safeFromUtf8(payload)?
+    };
+    if (opcode == kWsOpClose) {
+      if (len == 1) return Failure(IO.Error(22));
+      if (len >= 2) {
+        closeCode = payload[0].toInt().shl(8).or(payload[1].toInt());
+        if (!isValidWsCloseCode(closeCode)) return Failure(IO.Error(22));
+        if (len > 2) {
+          _ = safeFromUtf8(payload.slice(2, len))?
+        }
+      }
+    };
+    out = mutable Vector<UInt8>[];
+    out.push(UInt8::truncate(0x80.or(opcode.and(0x0F))));
+    maskBit = if (this.isClient) 0x80 else 0x00;
+    if (len < 126) {
+      out.push(UInt8::truncate(maskBit.or(len)))
+    } else if (len <= 65535) {
+      out.push(UInt8::truncate(maskBit.or(126)));
+      out.push(UInt8::truncate(len.ushr(8).and(0xFF)));
+      out.push(UInt8::truncate(len.and(0xFF)))
+    } else {
+      out.push(UInt8::truncate(maskBit.or(127)));
+      for (shift in Array[56, 48, 40, 32, 24, 16, 8, 0]) {
+        out.push(UInt8::truncate(len.ushr(shift).and(0xFF)))
+      }
+    };
+    if (this.isClient) {
+      mask = osRandomBytes(4)?;
+      for (m in mask) out.push(m);
+      for ((i, b) in payload.items()) {
+        out.push(UInt8::truncate(b.toInt().xor(mask[i % 4].toInt())))
+      }
+    } else {
+      for (b in payload) out.push(b)
+    };
+    this.stream.writeAll(out.toArray().bytes())?;
+    if (opcode == kWsOpClose) {
+      this.!closeSent = true
+    };
+    Success(void)
+  }
+
+  untracked mutable fun sendText(text: String): Result<void, IO.Error> {
+    this.sendFrame(kWsOpText, text.bytes().collect(Array))
+  }
+
+  untracked mutable fun sendPing(
+    payload: Array<UInt8> = Array[],
+  ): Result<void, IO.Error> {
+    this.sendFrame(kWsOpPing, payload)
+  }
+
+  untracked mutable fun sendPong(
+    payload: Array<UInt8> = Array[],
+  ): Result<void, IO.Error> {
+    this.sendFrame(kWsOpPong, payload)
+  }
+
+  untracked mutable fun sendClose(): Result<void, IO.Error> {
+    this.sendFrame(kWsOpClose, Array[])
+  }
+
+  untracked mutable fun readFrame(
+    maxPayloadBytes: Int = 16777216,
+  ): Result<WsFrame, IO.Error> {
+    hdr = this.stream.readExact(2)?;
+    b0 = hdr[0].toInt();
+    b1 = hdr[1].toInt();
+    // RFC 6455 §5.2: RSV1-3 MUST be 0 when no extension is negotiated.
+    if (b0.and(0x70) != 0) {
+      return Failure(IO.Error(22))
+    };
+    fin = b0.and(0x80) != 0;
+    opcode = b0.and(0x0F);
+    if (!isValidWsOpcode(opcode)) {
+      return Failure(IO.Error(22))
+    };
+    masked = b1.and(0x80) != 0;
+    // RFC 6455 §5.1: client->server frames MUST be masked; server->client MUST NOT.
+    if ((!this.isClient && !masked) || (this.isClient && masked)) {
+      return Failure(IO.Error(22))
+    };
+    len7 = b1.and(0x7F);
+    // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST be <= 125 bytes.
+    if (opcode >= 0x8 && (!fin || len7 > 125)) {
+      return Failure(IO.Error(22))
+    };
+    // RFC 6455 §5.4: enforce fragmentation sequencing for data/continuation frames.
+    if (opcode == kWsOpContinuation && !this.inFragment) {
+      return Failure(IO.Error(22))
+    };
+    if ((opcode == kWsOpText || opcode == kWsOpBinary) && this.inFragment) {
+      return Failure(IO.Error(22))
+    };
+    payloadLen = if (len7 < 126) {
+      len7
+    } else if (len7 == 126) {
+      ext = this.stream.readExact(2)?;
+      n = ext[0].toInt().shl(8).or(ext[1].toInt());
+      if (n < 126) return Failure(IO.Error(22));
+      n
+    } else {
+      ext = this.stream.readExact(8)?;
+      // RFC 6455 §5.2: MSB of 64-bit payload length MUST be 0.
+      if (ext[0].toInt().and(0x80) != 0) {
+        return Failure(IO.Error(22))
+      };
+      acc = 0;
+      for (b in ext) {
+        !acc = acc.shl(8).or(b.toInt())
+      };
+      if (acc <= 65535) return Failure(IO.Error(22));
+      acc
+    };
+    if (payloadLen < 0 || payloadLen > maxPayloadBytes) {
+      return Failure(IO.Error(22))
+    };
+    maskKey = if (masked) {
+      Some(this.stream.readExact(4)?)
+    } else {
+      None()
+    };
+    raw = this.stream.readExact(payloadLen)?;
+    payload = maskKey match {
+    | None() -> raw
+    | Some(mk) ->
+      Array::fillBy(raw.size(), i ->
+        UInt8::truncate(raw[i].toInt().xor(mk[i % 4].toInt()))
+      )
+    };
+    if (opcode == kWsOpText) {
+      if (fin) {
+        _ = safeFromUtf8(payload)?
+      } else {
+        this.textFragmentBuf.clear();
+        for (b in payload) this.textFragmentBuf.push(b);
+        this.!inFragment = true;
+        this.!inTextFragment = true
+      }
+    } else if (opcode == kWsOpBinary) {
+      this.textFragmentBuf.clear();
+      this.!inFragment = !fin;
+      this.!inTextFragment = false
+    } else if (opcode == kWsOpContinuation) {
+      if (this.inTextFragment) {
+        if (this.textFragmentBuf.size() + payload.size() > maxPayloadBytes) {
+          this.textFragmentBuf.clear();
+          this.!inFragment = false;
+          this.!inTextFragment = false;
+          return Failure(IO.Error(22))
+        };
+        for (b in payload) this.textFragmentBuf.push(b);
+        if (fin) {
+          assembled = this.textFragmentBuf.toArray();
+          this.textFragmentBuf.clear();
+          this.!inFragment = false;
+          this.!inTextFragment = false;
+          _ = safeFromUtf8(assembled)?
+        }
+      } else if (fin) {
+        this.!inFragment = false
+      }
+    };
+    if (opcode == kWsOpClose) {
+      if (payload.size() == 1) {
+        return Failure(IO.Error(22))
+      };
+      if (payload.size() >= 2) {
+        closeCode = payload[0].toInt().shl(8).or(payload[1].toInt());
+        if (!isValidWsCloseCode(closeCode)) {
+          return Failure(IO.Error(22))
+        };
+        if (payload.size() > 2) {
+          _ = safeFromUtf8(payload.slice(2, payload.size()))?
+        }
+      }
+    };
+    Success(WsFrame(opcode, payload, fin))
+  }
+}
+
+module end;

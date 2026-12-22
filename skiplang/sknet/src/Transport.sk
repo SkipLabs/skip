@@ -1,0 +1,280 @@
+// Transport abstraction for `sknet` (TCP, UDP, and future TLS streams).
+
+module Sknet;
+
+private fun isValidUtf8Bytes(bytes: Array<UInt8>): Bool {
+  n = bytes.size();
+  i = 0;
+  while (i < n) {
+    b0 = bytes[i].toInt();
+    if (b0 <= 0x7F) {
+      !i = i + 1
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= n) return false;
+      b1 = bytes[i + 1].toInt();
+      if (b1.and(0xC0) != 0x80) return false;
+      !i = i + 2
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= n) return false;
+      b1 = bytes[i + 1].toInt();
+      b2 = bytes[i + 2].toInt();
+      if (b1.and(0xC0) != 0x80 || b2.and(0xC0) != 0x80) return false;
+      if (b0 == 0xE0 && b1 < 0xA0) return false; // overlong
+      if (b0 == 0xED && b1 >= 0xA0) return false; // UTF-16 surrogates
+      !i = i + 3
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= n) return false;
+      b1 = bytes[i + 1].toInt();
+      b2 = bytes[i + 2].toInt();
+      b3 = bytes[i + 3].toInt();
+      if (
+        b1.and(0xC0) != 0x80 ||
+        b2.and(0xC0) != 0x80 ||
+        b3.and(0xC0) != 0x80
+      ) {
+        return false
+      };
+      if (b0 == 0xF0 && b1 < 0x90) return false; // overlong
+      if (b0 == 0xF4 && b1 > 0x8F) return false; // > U+10FFFF
+      !i = i + 4
+    } else {
+      return false
+    }
+  };
+  true
+}
+
+fun safeFromUtf8(bytes: Array<UInt8>): Result<String, IO.Error> {
+  if (!isValidUtf8Bytes(bytes)) return Failure(IO.Error(22));
+  try {
+    Success(String::fromUtf8(bytes))
+  } catch {
+  | _ -> Failure(IO.Error(22))
+  }
+}
+
+untracked fun osRandomBytes(n: Int): Result<Array<UInt8>, IO.Error> {
+  if (n < 0) return Failure(IO.Error(22));
+  if (n == 0) return Success(Array[]);
+  file = try {
+    IO.File::open("/dev/urandom", IO.OpenOptions{read => true})
+  } catch {
+  | _ -> return Failure(IO.Error(5))
+  };
+  try {
+    out = Array::mfill(n, UInt8::truncate(0));
+    filled = 0;
+    while (filled < n) {
+      chunk = Array::mfill(n - filled, UInt8::truncate(0));
+      file.read(chunk.mbytes()) match {
+      | Failure(err) -> return Failure(err)
+      | Success(0) -> return Failure(IO.Error(5))
+      | Success(got) ->
+        for (i in Range(0, got)) {
+          out![filled + i] = chunk[i]
+        };
+        !filled = filled + got
+      }
+    };
+    Success(out.chill())
+  } finally {
+    file.close()
+  }
+}
+
+// Bidirectional byte stream abstraction. `TcpStream` implements it directly
+// over `Posix` sockets; a future `sktls` crate can provide `TlsStream` on the
+// same interface without changing HTTP/SSE/WebSocket code.
+open mutable base class Stream {
+  untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error>;
+  untracked mutable fun writeAll(bytes: readonly Bytes): Result<void, IO.Error>;
+  untracked mutable fun close(): void;
+
+  untracked mutable fun writeString(s: String): Result<void, IO.Error> {
+    this.writeAll(s.bytes())
+  }
+
+  untracked mutable fun readExact(n: Int): Result<Array<UInt8>, IO.Error> {
+    if (n < 0) return Failure(IO.Error(22));
+    if (n == 0) return Success(Array[]);
+    acc = mutable Vector<UInt8>[];
+    tmp = Array::mfill(min(n, 16384), UInt8::truncate(0));
+    while (acc.size() < n) {
+      want = min(n - acc.size(), tmp.size());
+      chunk = if (want == tmp.size()) {
+        tmp
+      } else {
+        Array::mfill(want, UInt8::truncate(0))
+      };
+      this.read(chunk) match {
+      | Failure(err) -> return Failure(err)
+      | Success(0) ->
+        return Failure(IO.Error(32)) // EPIPE / unexpected EOF
+      | Success(got) ->
+        for (i in Range(0, got)) {
+          acc.push(chunk[i])
+        }
+      }
+    };
+    Success(acc.toArray())
+  }
+
+  // Read until EOF, capping total bytes at `maxBytes`.
+  untracked mutable fun readAllBounded(
+    maxBytes: Int,
+  ): Result<Array<UInt8>, IO.Error> {
+    if (maxBytes < 0) return Failure(IO.Error(22));
+    acc = mutable Vector<UInt8>[];
+    buf = Array::mfill(4096, UInt8::truncate(0));
+    loop {
+      this.read(buf) match {
+      | Failure(err) -> return Failure(err)
+      | Success(0) -> return Success(acc.toArray())
+      | Success(got) ->
+        if (acc.size() + got > maxBytes) {
+          return Failure(IO.Error(22))
+        };
+        for (i in Range(0, got)) {
+          acc.push(buf[i])
+        }
+      }
+    }
+  }
+
+  // Read bytes until `\r\n` (or `\n`), stripping the line ending.
+  // Returns `Success(None())` on clean EOF before any bytes are read, and
+  // `Failure(IO.Error(32))` on mid-line EOF without a `\n` terminator.
+  untracked mutable fun readLine(
+    maxBytes: Int = 65536,
+  ): Result<?String, IO.Error> {
+    acc = mutable Vector<UInt8>[];
+    one = Array::mfill(1, UInt8::truncate(0));
+    loop {
+      this.read(one) match {
+      | Failure(err) -> return Failure(err)
+      | Success(0) ->
+        if (acc.isEmpty()) return Success(None());
+        return Failure(IO.Error(32))
+      | Success(_) ->
+        b = one[0];
+        if (b == UInt8::truncate(10)) {
+          if (!acc.isEmpty() && acc[acc.size() - 1] == UInt8::truncate(13)) {
+            _ = acc.pop()
+          };
+          if (acc.size() > maxBytes) {
+            return Failure(IO.Error(22)) // EINVAL: line too long
+          };
+          return safeFromUtf8(acc.toArray()).map(s -> Some(s))
+        };
+        acc.push(b);
+        if (
+          acc.size() > maxBytes + 1 ||
+          (acc.size() == maxBytes + 1 && b != UInt8::truncate(13))
+        ) {
+          return Failure(IO.Error(22)) // EINVAL: line too long
+        }
+      }
+    }
+  }
+}
+
+mutable class TcpStream(
+  private file: mutable IO.File,
+  private mutable closed: Bool = false,
+) extends Stream {
+  static untracked fun connect(
+    host: String,
+    port: Int,
+  ): Result<mutable TcpStream, IO.Error> {
+    Posix.tcpConnect(host, port).map(f -> mutable TcpStream(f))
+  }
+
+  readonly fun fileno(): Int {
+    this.file.fileno
+  }
+
+  untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    this.file.read(buf.mbytes())
+  }
+
+  untracked mutable fun writeAll(
+    bytes: readonly Bytes,
+  ): Result<void, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    this.file.write_all(bytes)
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      this.file.close()
+    }
+  }
+}
+
+mutable class TcpListener(
+  fd: Int,
+  port: Int,
+  private mutable closed: Bool = false,
+) {
+  static untracked fun bind(
+    host: String,
+    port: Int,
+    backlog: Int = 128,
+  ): Result<mutable TcpListener, IO.Error> {
+    Posix.tcpListen(host, port, backlog).map(p ->
+      mutable TcpListener(p.i0, p.i1)
+    )
+  }
+
+  untracked mutable fun accept(): Result<mutable TcpStream, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    Posix.tcpAccept(this.fd).map(f -> mutable TcpStream(f))
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      Posix.close(this.fd)
+    }
+  }
+}
+
+mutable class UdpSocket(
+  fd: Int,
+  port: Int,
+  private mutable closed: Bool = false,
+) {
+  static untracked fun bind(
+    host: String,
+    port: Int,
+  ): Result<mutable UdpSocket, IO.Error> {
+    Posix.udpBind(host, port).map(p -> mutable UdpSocket(p.i0, p.i1))
+  }
+
+  untracked readonly fun sendTo(
+    host: String,
+    port: Int,
+    data: readonly Bytes,
+  ): Result<Int, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    Posix.udpSendTo(this.fd, host, port, data)
+  }
+
+  untracked readonly fun recvFrom(
+    maxBytes: Int = 65535,
+  ): Result<(Array<UInt8>, String, Int), IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    Posix.udpRecvFrom(this.fd, maxBytes)
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      Posix.close(this.fd)
+    }
+  }
+}
+
+module end;
