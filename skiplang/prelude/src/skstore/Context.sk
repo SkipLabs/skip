@@ -4580,7 +4580,18 @@ mutable class Context private {
   // replaced anywhere in this overlay stack — directly or transitively through
   // a `LazyDir` whose base-cached reads depend on a modified path.
   readonly fun isOverlayPathModified(path: Path): Bool {
-    this.isOverlayPathModifiedRec(path, SortedSet[])
+    if (this.overlay.isNone()) return false;
+    visited = mutable Ref<SortedSet<(Int, Path)>>(SortedSet[]);
+    this.isOverlayPathModifiedRec(path, 0, visited)
+  }
+
+  readonly fun areAnyOverlayPathsModified(paths: mutable Iterator<Path>): Bool {
+    if (this.overlay.isNone()) return false;
+    visited = mutable Ref<SortedSet<(Int, Path)>>(SortedSet[]);
+    for (p in paths) {
+      if (this.isOverlayPathModifiedRec(p, 0, visited)) return true
+    };
+    false
   }
 
   private readonly fun isOverlayDirModified(
@@ -4619,10 +4630,12 @@ mutable class Context private {
 
   private readonly fun isOverlayPathModifiedRec(
     path: Path,
-    visited: SortedSet<Path>,
+    depth: Int,
+    visited: mutable Ref<SortedSet<(Int, Path)>>,
   ): Bool {
-    if (visited.contains(path)) return false;
-    nextVisited = visited.set(path);
+    visitKey = (depth, path);
+    if (visited.value.contains(visitKey)) return false;
+    visited.!value = visited.value.set(visitKey);
     this.overlay match {
     | None() -> false
     | Some(ov) ->
@@ -4633,7 +4646,11 @@ mutable class Context private {
         if (role == DirId::kRoleFilters) {
           path.baseName match {
           | fk @ FilteredReadKey _ ->
-            return this.isOverlayPathModifiedRec(fk.sourcePath(), nextVisited)
+            return this.isOverlayPathModifiedRec(
+              fk.sourcePath(),
+              depth,
+              visited,
+            )
           | _ -> return this.isOverlayDirModified(DirName::fromId(dirId.base()))
           }
         } else if (role == DirId::kRoleTag) {
@@ -4647,16 +4664,16 @@ mutable class Context private {
       | None() ->
         this.hasDeletedDir(dirName) ||
           baseCtx.unsafeMaybeGetDir(dirName).isSome() ||
-          baseCtx.isOverlayPathModifiedRec(path, visited)
+          baseCtx.isOverlayPathModifiedRec(path, depth + 1, visited)
       | Some(dir @ EagerDir _) ->
         if (!dir.hasPeerOverlayBase()) {
           true
         } else if (dir.data.maybeGet(path.baseName).isSome()) {
           true
         } else {
-          // Descending to `baseCtx` for the same `path` strictly reduces stack
-          // depth; keep `visited` unchanged so ancestor layers actually inspect `path`.
-          baseCtx.isOverlayPathModifiedRec(path, visited)
+          // Descending to `baseCtx` for the same `path` increments `depth` so
+          // ancestor layers inspect `path` while still deduplicating within each layer.
+          baseCtx.isOverlayPathModifiedRec(path, depth + 1, visited)
         }
       | Some(ldir @ LazyDir _) ->
         tdir = ldir.typed();
@@ -4667,8 +4684,11 @@ mutable class Context private {
         } else {
           tdir.maybeGetOverlayBaseDefined(path.baseName) match {
           | Some((_, reads)) ->
-            reads.any(p -> this.isOverlayPathModifiedRec(p, nextVisited))
-          | None() -> baseCtx.isOverlayPathModifiedRec(path, visited)
+            for (p in reads) {
+              if (this.isOverlayPathModifiedRec(p, depth, visited)) return true
+            };
+            false
+          | None() -> baseCtx.isOverlayPathModifiedRec(path, depth + 1, visited)
           }
         }
       }

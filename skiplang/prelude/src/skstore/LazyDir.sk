@@ -324,7 +324,7 @@ class TLazyDir{
           stale = v match {
           | LDefined(_, reads)
           | LRemoved(reads) ->
-            reads.any(p -> ctx.isOverlayPathModified(p))
+            ctx.areAnyOverlayPathsModified(reads.values())
           | _ -> false
           };
           if (stale) {
@@ -1329,7 +1329,7 @@ class TLazyDir{
         this.maybeGetOverlayBaseDefined(key) match {
         | Some(
           (values, reads),
-        ) if (!reads.any(p -> context.isOverlayPathModified(p))) ->
+        ) if (!context.areAnyOverlayPathsModified(reads.values())) ->
           values
         | _ -> throw ParallelContextUnavailable()
         }
@@ -1344,7 +1344,7 @@ class TLazyDir{
     this.maybeGetOverlayBaseDefined(key) match {
     | Some(
       (arr, reads),
-    ) if (!reads.any(p -> context.isOverlayPathModified(p))) ->
+    ) if (!context.areAnyOverlayPathsModified(reads.values())) ->
       return arr
     | _ -> void
     };
