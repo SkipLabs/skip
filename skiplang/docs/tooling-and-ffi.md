@@ -12,7 +12,6 @@ Companion docs:
 
 ## 1. Quick-Hit Gotchas
 
-- **`SKARGO_BIN` leakage in dev tests**: `skargo test` sets `SKARGO_BIN=test`. When a test spawns another merged dev binary (`skc`, `skargo`, etc.), always override `SKARGO_BIN=<binary_name>` in the child env or the child will run its own test harness.
 - **No concurrent `skargo` on the same `--target-dir`**: per-unit `state.db` files will race. Use distinct `--target-dir` paths for parallel invocations.
 - **Every `@cpp_extern` / `@cpp_runtime` requires an allocation annotation** (`@no_alloc`, `@may_alloc`, or `@alloc("none"|"bounded"|"unbounded")`). `@intrinsic` must **not** carry one; non-native bodied functions cannot carry `@no_alloc`/`@may_alloc`/`@no_throw`.
 - **Every `@cpp_extern` / `@cpp_runtime` requires a purity annotation**: `untracked` (side-effecting), `@debug` (opaque to the optimizer), or `@pure` (certified side-effect-free, eligible for CSE). The optimizer CSEs identical calls to tracked natives; without an explicit purity declaration, an impure native would be silently merged. `@pure` cannot be combined with `untracked`.
@@ -72,7 +71,7 @@ mcpu = "znver3"                 # optional target CPU forwarded to skc (CLI --mc
 - **Implicit targets**: `src/**/*.sk` -> internal `sklib` (also a root target unless `[lib].type` omits `"sklib"`, e.g. `type = ["cdylib"]` emits only `.so`/`.wasm` as a root artifact while keeping the internal `sklib` for same-package bins/tests and downstream dependents); `build.sk` -> host/dev build script; `tests/**/*.sk` -> `test`.
 - **Single-package**: no `[workspace]` multi-member table; `skargo` walks upward to find `Skargo.toml`.
 - **Profiles** (optional `[profile.<name>]` table supports `mcpu`):
-  - `dev` (default): `-O0 --no-inline --no-ipa`, using `skc`'s reactive incremental backend with per-unit `state.db`. When the root package has any `[[bin]]`, folds `tests/` + `SkipInternal.dispatch` into one merged binary copied to each bin and `test`.
+  - `dev` (default): `-O0 --no-inline --no-ipa`, using `skc`'s reactive incremental backend with shared `target/state.db`. Multiple `[[bin]]` targets in the same package are compiled in one `skc --plan` invocation via `[[output]]` (sharing frontend and `OverlayContext` backend stages in `state.db`, while each binary links only its own reachable code).
   - `release` (`-r`/`--release`): `--release -O2`, using `skc`'s reactive incremental backend (with cross-unit ThinLTO + cache) and per-unit `state.db` for both `build` and `check`.
   - `mcpu` precedence: `--mcpu <CPU>` (explicit `--mcpu ""` clears) > `SKC_MCPU` > `[profile.<name>].mcpu` > omitted (portable default).
 - **Environment & config**:
