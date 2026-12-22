@@ -23,7 +23,7 @@ dependencies {
   implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
   implementation("org.java-websocket:Java-WebSocket:1.5.3")
 
-  implementation("com.fasterxml.jackson.core:jackson-databind:2.21.8") // json
+  implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1") // json
 }
 
 // Apply a specific Java toolchain to ease working on different environments.
