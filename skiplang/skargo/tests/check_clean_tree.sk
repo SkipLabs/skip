@@ -23,6 +23,7 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
     Environ.current_exe()
   };
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  sktest = Path.join(Path.dirname(kManifestDir), "sktest");
   root = Path.join(kManifestDir, "target", "it-check-clean-tree");
   _ = system(`rm -rf ${root}`);
 
@@ -30,7 +31,7 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   // depends on the package's own lib unit.
   write_file(
     Path.join(root, "Skargo.toml"),
-    `[package]\nname = "checkclean"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+    `[package]\nname = "checkclean"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[dev-dependencies]\nsktest = { path = "${sktest}" }\n`,
   );
   write_file(
     Path.join(root, "src/lib.sk"),
