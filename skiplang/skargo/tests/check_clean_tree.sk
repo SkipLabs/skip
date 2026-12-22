@@ -15,12 +15,10 @@ private fun write_file(path: String, contents: String): void {
 // same-package test target still linked against it via `-l`. A lib root that
 // a compiled unit links against must now compile fully and emit its .sklib.
 @test
-fun test_check_from_clean_tree_emits_needed_sklib(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+untracked fun test_check_from_clean_tree_emits_needed_sklib(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
   sktest = Path.join(Path.dirname(kManifestDir), "sktest");
@@ -45,7 +43,7 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   check = () -> {
     System.popen{
       args => Array[skargo, "check", "-v"],
-      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      env => Map["SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(root),
     }.fromSuccess()
   };
@@ -62,14 +60,51 @@ fun test_check_from_clean_tree_emits_needed_sklib(): void {
   );
   T.expectEq(sklibs.size(), 0, first.stderr);
   T.expectTrue(
-    first.stderr.contains("Checking: checkclean v0.1.0 [lib]") &&
-      first.stderr.contains("Checking: checkclean v0.1.0 [test]"),
+    first.stderr.contains("Checking: checkclean v0.1.0 [lib, test]"),
     first.stderr,
   );
 
   // A second check on the now-warm tree still succeeds.
   second = check();
   T.expectTrue(second.success(), second.stderr)
+}
+
+@test
+untracked fun test_check_validates_sourceless_bin_entrypoint_alongside_lib_and_test(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  sktest = Path.join(Path.dirname(kManifestDir), "sktest");
+  root = Path.join(kManifestDir, "target", "it-check-sourceless-bin-entry");
+  _ = system(`rm -rf ${root}`);
+
+  // Package with lib + test + source-less [[bin]] declaring a nonexistent main.
+  write_file(
+    Path.join(root, "Skargo.toml"),
+    `[package]\nname = "badbinentry"\nversion = "0.1.0"\n\n[[bin]]\nname = "tool"\nmain = "BadBinEntry.doesNotExist"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[dev-dependencies]\nsktest = { path = "${sktest}" }\n`,
+  );
+  write_file(
+    Path.join(root, "src/lib.sk"),
+    "module BadBinEntry;\nfun value(): Int { 1 }\nmodule end;\n",
+  );
+  write_file(
+    Path.join(root, "tests/lib.sk"),
+    "module BadBinEntryTests;\n@test\nfun t(): void { _ = BadBinEntry.value() }\nmodule end;\n",
+  );
+
+  res = System.popen{
+    args => Array[skargo, "check"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
+    cwd => Some(root),
+  }.fromSuccess();
+  T.expectFalse(
+    res.success(),
+    `expected skargo check to fail on nonexistent [[bin]] main, stderr:\n${
+      res.stderr
+    }`,
+  )
 }
 
 module end;

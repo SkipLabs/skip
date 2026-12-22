@@ -10,23 +10,16 @@ private fun write_file(path: String, contents: String): void {
 }
 
 // Regression test for #1395: skargo names a package's implicit test target
-// `test`, so a `[[bin]]` also named `test` collides with it in merged (dev)
-// builds. That collision must be rejected at manifest-parse time with a clear
-// error naming the offending target and the manifest, rather than surfacing a
-// compile error inside generated dispatch code (or silently running the bin as
-// `skargo test`).
+// `test`, so a `[[bin]]` also named `test` collides with it in
+// `target/host/<profile>/test`. That collision must be rejected at
+// manifest-parse time with a clear error naming the offending target and the
+// manifest.
 @test
-fun test_bin_named_test_is_rejected(): void {
-  // Only meaningful in the dev profile, where the merged binary that runs this
-  // test is also a full `skargo` and can be re-executed as one.
-  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-    print_string(
-      "skipping: merged-mode only, run `skargo test` in the dev profile",
-    );
-    return void
+untracked fun test_bin_named_test_is_rejected(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
   };
-
-  skargo = Environ.current_exe();
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
   root = Path.join(kManifestDir, "target", "it-bin-named-test");
   _ = system(`rm -rf ${root}`);
@@ -42,8 +35,7 @@ fun test_bin_named_test_is_rejected(): void {
 
   proc = Posix.Popen::create{
     args => Array[skargo, "build"],
-    // Route the merged binary to `skargo` rather than to this test harness.
-    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(root),
     stdout => true,
     stderr => true,

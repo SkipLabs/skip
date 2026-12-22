@@ -1,0 +1,12 @@
+module SkargoTestHelpers;
+
+untracked fun skargo_under_test(): ?String {
+  Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | some @ Some _ -> some
+  | None() ->
+    sibling = Path.join(Path.dirname(Environ.current_exe()), "skargo");
+    if (FileSystem.exists(sibling)) Some(sibling) else None()
+  }
+}
+
+module end;

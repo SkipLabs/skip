@@ -19,7 +19,7 @@ untracked fun build(
   extra: Array<String> = Array[],
   extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
-  env = mutable Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"];
+  env = mutable Map["SKC_COMPILE_WORKERS" => "2"];
   for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
@@ -33,7 +33,6 @@ untracked fun build(
 untracked fun run_probe(dir: String, expected: String): void {
   result = System.popen{
     args => Array[dir + "/target/host/dev/probe"],
-    env => Map["SKARGO_BIN" => "probe"],
   }.fromSuccess();
   T.expectTrue(result.success(), result.stderr);
   T.expectEq(result.stdout, expected)
@@ -64,24 +63,13 @@ untracked fun mtimesOf(paths: Array<String>): Array<Int> {
 }
 
 untracked fun skargo_under_test(): ?String {
-  Environ.varOpt("SKARGO_UNDER_TEST") match {
-  | some @ Some _ -> some
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-      print_string(
-        "skipping: merged-mode only, run `skargo test` in the dev profile",
-      );
-      None()
-    } else {
-      Some(Environ.current_exe())
-    }
-  }
+  SkargoTestHelpers.skargo_under_test()
 }
 
-untracked fun merged_ll_modules(dir: String): Array<String> {
+untracked fun probe_ll_modules(dir: String): Array<String> {
   FileSystem.readFilesRecursive(dir + "/target/host/dev/deps", path ->
     path.endsWith(".ll") &&
-      (Path.basename(path).startsWith("__merged-") ||
+      (Path.basename(path).startsWith("probe-") ||
         path.contains(".llvm/") ||
         path.contains(".objs/"))
   ).toArray()
@@ -131,7 +119,7 @@ untracked fun test_incremental_native_archive_repackaging(): void {
   );
   _ = build(skargo, consumer);
   run_probe(consumer, "1");
-  modules = merged_ll_modules(consumer);
+  modules = probe_ll_modules(consumer);
   T.expectTrue(!modules.isEmpty());
   oldContents = contentsOf(modules);
   T.expectTrue(
@@ -175,11 +163,9 @@ untracked fun test_incremental_native_archive_repackaging(): void {
 // reuse incremental artifacts, and stays fresh.
 @test
 untracked fun test_one_shot_build_keeps_no_state(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   root = Path.join(kManifestDir, "target/it-one-shot-build");
   T.expectTrue(
@@ -229,11 +215,9 @@ untracked fun test_one_shot_build_keeps_no_state(): void {
 
 @test
 untracked fun test_one_shot_test(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   root = Path.join(kManifestDir, "target/it-one-shot-test");
   T.expectTrue(
@@ -265,11 +249,7 @@ untracked fun test_one_shot_test(): void {
       "--release",
       "--one-shot",
     ],
-    env => Map[
-      "SKARGO_BIN" => "skargo",
-      "SKTEST_FILTERS" => "",
-      "SKC_COMPILE_WORKERS" => "2",
-    ],
+    env => Map["SKTEST_FILTERS" => "", "SKC_COMPILE_WORKERS" => "2"],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -281,11 +261,9 @@ untracked fun test_one_shot_test(): void {
 
 @test
 untracked fun test_one_shot_run(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   root = Path.join(kManifestDir, "target/it-one-shot-run");
   T.expectTrue(
@@ -313,7 +291,7 @@ untracked fun test_one_shot_run(): void {
       "alpha",
       "beta",
     ],
-    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
@@ -383,7 +361,7 @@ untracked fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void
   artifacts = FileSystem.readFilesRecursive(
     root + "/target/host/dev/deps",
     path ->
-      Path.basename(path).startsWith("__merged-") &&
+      Path.basename(path).startsWith("probe-") &&
         !path.endsWith(".ll") &&
         !path.endsWith(".o") &&
         !path.contains(".objs/") &&
@@ -425,7 +403,7 @@ untracked fun test_release_check_state_survives_one_shot_build(): void {
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
-      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      env => Map["SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(root),
     }.fromSuccess();
     T.expectTrue(result.success(), result.stderr);

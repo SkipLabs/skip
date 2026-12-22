@@ -16,7 +16,7 @@ private fun run_skargo(
 ): (Bool, String, String) {
   p = Posix.Popen::create{
     args => Array[skargo].concat(args),
-    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(cwd),
     stdout => true,
     stderr => true,
@@ -54,15 +54,11 @@ private fun setup_no_link_fixture(root: String): String {
 // producing a linked binary in target/ or --out-dir, still build/run deps, and
 // allow a subsequent normal build in the same target dir to link cleanly.
 @test
-fun test_no_link_one_shot_release_and_recovery(): void {
-  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-    print_string(
-      "skipping: merged-mode only, run `skargo test` in the dev profile",
-    );
-    return void
+untracked fun test_no_link_one_shot_release_and_recovery(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
   };
-
-  skargo = Environ.current_exe();
   root = Path.join(kManifestDir, "target", "it-no-link-release");
   app_dir = setup_no_link_fixture(root);
   out_dir = Path.join(root, "out");
@@ -139,15 +135,11 @@ fun test_no_link_one_shot_release_and_recovery(): void {
 // Incremental `skargo build --no-link` must skip linking while allowing a
 // subsequent normal incremental build in the same target dir to link cleanly.
 @test
-fun test_no_link_incremental_dev_and_recovery(): void {
-  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-    print_string(
-      "skipping: merged-mode only, run `skargo test` in the dev profile",
-    );
-    return void
+untracked fun test_no_link_incremental_dev_and_recovery(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
   };
-
-  skargo = Environ.current_exe();
   root = Path.join(kManifestDir, "target", "it-no-link-incremental");
   app_dir = setup_no_link_fixture(root);
   inc_target = Path.join(root, "target-inc");

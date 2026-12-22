@@ -1066,8 +1066,32 @@ fun emit_bind_blocks(
   out.toArray()
 }
 
+private class DeclPlanOutput(
+  name: String,
+  kind: String,
+  main: ?String,
+  out_path: String,
+  root_module: ?String = None(),
+) uses Equality
+
+private fun decl_test_module_name(
+  root_pkg: Package,
+  ordered_pkgs: Array<Package>,
+): String {
+  pkg_set = mutable UnorderedSet<String>[];
+  for (pkg in ordered_pkgs) _ = pkg_set.maybeInsert(pkg.name());
+  name = `${root_pkg.name()}__test`;
+  suffix = 1;
+  while (pkg_set.contains(name)) {
+    !name = `${root_pkg.name()}__test_${suffix}`;
+    !suffix = suffix + 1
+  };
+  name
+}
+
 // Generates a flat `plan.toml` for all packages in `ordered_pkgs` (topological
-// order, dependencies first) for a single root target.
+// order, dependencies first) for a single root target (or multiple compatible
+// outputs when `plan_outputs` is non-empty).
 private fun emit_declarative_plan_toml(
   ordered_pkgs: Array<Package>,
   root_pkg: Package,
@@ -1079,6 +1103,8 @@ private fun emit_declarative_plan_toml(
   is_cdylib: Bool,
   include_dev_deps: Bool,
   build_script_outputs: readonly Map<String, BuildScriptOutput> = Map[],
+  plan_outputs: Array<DeclPlanOutput> = Array[],
+  force_split_root_tests: Bool = false,
 ): String {
   is_release = (profile == "release");
   opt_level = if (is_release) 2 else 0;
@@ -1103,14 +1129,15 @@ private fun emit_declarative_plan_toml(
   // root's extra test sources into a separate leaf `[[module]]` depending on
   // `root_pkg` + its dev-deps, matching the DAG used by the `.sklib` path.
   split_root_tests =
-    include_dev_deps &&
-    !extra_root_skip_srcs.isEmpty() &&
-    ordered_pkgs.any(p ->
-      p != root_pkg &&
-        p.manifest.dependencies.any(d ->
-          d.kind is NormalDep _ && d.name == root_pkg.name()
-        )
-    );
+    force_split_root_tests ||
+    (include_dev_deps &&
+      !extra_root_skip_srcs.isEmpty() &&
+      ordered_pkgs.any(p ->
+        p != root_pkg &&
+          p.manifest.dependencies.any(d ->
+            d.kind is NormalDep _ && d.name == root_pkg.name()
+          )
+      ));
   root_test_mod_env: ?Map<String, String> = None();
   root_test_dev_deps = mutable Vector<String>[];
 
@@ -1171,7 +1198,7 @@ private fun emit_declarative_plan_toml(
     exported_inc.set(pkg.name(), own_and_inherited.toArray());
 
     // Skip sources: standard `src/**/*.sk` + active `[build.target.*]` extra-sources
-    // (+ test sources / merged dispatcher for root package).
+    // (+ test sources for root package).
     skip_srcs = mutable Vector<String>[];
     skip_seen = mutable UnorderedSet<String>[];
     pkg.manifest.lib_target().each(lt ->
@@ -1549,12 +1576,7 @@ private fun emit_declarative_plan_toml(
         test_deps.push(dn)
       }
     };
-    test_mod_name = `${root_pkg.name()}__test`;
-    test_mod_suffix = 1;
-    while (pkg_set.contains(test_mod_name)) {
-      !test_mod_name = `${root_pkg.name()}__test_${test_mod_suffix}`;
-      !test_mod_suffix = test_mod_suffix + 1
-    };
+    test_mod_name = decl_test_module_name(root_pkg, ordered_pkgs);
     sb.push("[[module]]\n");
     sb.push(`name = ${decl_toml_str(test_mod_name)}\n`);
     sb.push(`base-dir = ${decl_toml_str(root_norm)}\n`);
@@ -1574,12 +1596,25 @@ private fun emit_declarative_plan_toml(
     sb.push("\n")
   };
 
+  output_blocks = mutable Vector<String>[];
+  for (out in plan_outputs) {
+    ob = mutable Vector<String>[];
+    ob.push("[[output]]\n");
+    ob.push(`name = ${decl_toml_str(out.name)}\n`);
+    ob.push(`kind = ${decl_toml_str(out.kind)}\n`);
+    out.main.each(m -> ob.push(`main = ${decl_toml_str(m)}\n`));
+    out.root_module.each(rm -> ob.push(`root-module = ${decl_toml_str(rm)}\n`));
+    ob.push(`out = ${decl_toml_str(out.out_path)}\n\n`);
+    output_blocks.push(ob.join(""))
+  };
+
   sb
     .concat(extern_blocks)
     .concat(c_blocks)
     .concat(llvm_blocks)
     .concat(res_blocks)
     .concat(bind_blocks)
+    .concat(output_blocks)
     .join("")
 }
 

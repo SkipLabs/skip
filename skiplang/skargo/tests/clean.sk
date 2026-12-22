@@ -14,15 +14,7 @@ untracked fun write_file(path: String, contents: String): void {
 }
 
 untracked fun skargo_exe(): ?String {
-  Environ.varOpt("SKARGO_UNDER_TEST") match {
-  | Some(executable) -> Some(executable)
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-      None()
-    } else {
-      Some(Environ.current_exe())
-    }
-  }
+  SkargoTestHelpers.skargo_under_test()
 }
 
 untracked fun run_clean(
@@ -32,7 +24,6 @@ untracked fun run_clean(
 ): System.CompletedProcess {
   System.popen{
     args => Array[skargo, "clean"].concat(extra),
-    env => Map["SKARGO_BIN" => "skargo"],
     cwd => Some(root),
   }.fromSuccess()
 }

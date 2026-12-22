@@ -42,7 +42,10 @@ untracked fun test_declarative_plan_single_state_db_no_sklib(): void {
     return void
   };
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_${Time.time_ns()}`;
   dep_dir = Path.join(tmp, "dep");
@@ -261,7 +264,10 @@ untracked fun test_declarative_lib_emits_sklib_with_c_and_resources(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_sklib_${Time.time_ns()}`;
   lib_dir = Path.join(tmp, "mylib");
@@ -428,7 +434,10 @@ untracked fun test_declarative_default_with_external_build_sk_static_lib(): void
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_ext_bs_${Time.time_ns()}`;
   ext_dir = Path.join(tmp, "extdep");
@@ -620,7 +629,10 @@ untracked fun test_declarative_split_root_tests_preambles_and_shared_bs_libs(): 
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_split_pre_${Time.time_ns()}`;
   root_dir = Path.join(tmp, "rootpkg");
@@ -736,7 +748,10 @@ untracked fun test_explicit_lib_sklib_emitted_alongside_bin_and_cdylib(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_explicit_lib_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "mixpkg");
@@ -855,7 +870,10 @@ untracked fun test_declarative_check_typechecks_tests_and_bin_entry(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_check_merged_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -944,7 +962,10 @@ untracked fun test_declarative_build_script_multi_flag_link_arg(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_bs_linkarg_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1008,7 +1029,10 @@ main = "main"
 
 @test
 untracked fun test_explicit_lib_with_bin_emits_sklib_and_binary(): void {
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_explicit_lib_bin_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1070,7 +1094,10 @@ untracked fun test_check_skips_redundant_cdylib_build_script(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_check_dual_bs_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1136,7 +1163,10 @@ untracked fun test_skcopt_one_shot_works_for_build_and_check(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_skcopt_oneshot_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1210,7 +1240,10 @@ untracked fun test_declarative_sklib_with_path_dep_scopes_preambles_and_objects(
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   prelude = Path.join(Path.dirname(#env ("SKARGO_MANIFEST_DIR")), "prelude");
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_sklib_scope_${Time.time_ns()}`;
@@ -1365,7 +1398,10 @@ untracked fun test_lib_and_cdylib_roots_exclude_dev_dependencies_in_dev_mode(): 
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_no_dev_leak_${Time.time_ns()}`;
   devdep_dir = Path.join(tmp, "devonly");
@@ -1439,7 +1475,10 @@ untracked fun test_declarative_sklib_rejects_deferred_llvm_units(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_sklib_def_llvm_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1503,7 +1542,10 @@ untracked fun test_declarative_sklib_deduplicates_preambles_and_generated_source
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--state-db")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_sklib_dedup_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1608,7 +1650,10 @@ untracked fun test_declarative_sklib_symlinked_cwd_relativizes_sources(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_symlink_cwd_${Time.time_ns()}`;
   real_pkg = Path.join(tmp, "real/pkg");
@@ -1676,7 +1721,10 @@ untracked fun test_declarative_multi_root_merges_compile_commands_json(): void {
   T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
   if (!help.stdout.contains("--plan")) return void;
 
-  skargo = Environ.current_exe();
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
   tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
   tmp = `${tmp_base}/skargo_decl_merge_cc_${Time.time_ns()}`;
   pkg_dir = Path.join(tmp, "pkg");
@@ -1849,6 +1897,135 @@ untracked fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(
       y_members.size(),
       1,
       `expected y.obj member to be preserved: ${p_list.stdout}`,
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+  }
+}
+
+// `skargo check` must:
+// 1. Check `[[bin]]` targets with target-specific `srcs` as their own units so
+//    entry points defined in `bin.srcs` resolve cleanly.
+// 2. Validate binary entry points even in `--one-shot` mode.
+// 3. Validate `test-harness` entry points during `skargo check`.
+@test
+untracked fun test_check_bin_srcs_oneshot_and_test_entry_validation(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_check_entries_${Time.time_ns()}`;
+  pkg_bin_srcs = Path.join(tmp, "pkg_bin_srcs");
+  pkg_bad_bin = Path.join(tmp, "pkg_bad_bin");
+  pkg_bad_test = Path.join(tmp, "pkg_bad_test");
+
+  // 1. Valid [[bin]] alongside lib whose entry point lives in src/.
+  write_file(
+    Path.join(pkg_bin_srcs, "Skargo.toml"),
+    `[package]
+name = "pkg_bin_srcs"
+version = "0.1.0"
+
+[[bin]]
+name = "tool"
+main = "ToolMain.run"
+`,
+  );
+  write_file(
+    Path.join(pkg_bin_srcs, "src/lib.sk"),
+    `module PkgBinSrcs;
+fun helper(): Int { 1 }
+module end;
+`,
+  );
+  write_file(
+    Path.join(pkg_bin_srcs, "src/tool.sk"),
+    `module ToolMain;
+fun run(): void { _ = PkgBinSrcs.helper() }
+module end;
+`,
+  );
+
+  // 2. Invalid [[bin]] entry point (must fail even under --one-shot).
+  write_file(
+    Path.join(pkg_bad_bin, "Skargo.toml"),
+    `[package]
+name = "pkg_bad_bin"
+version = "0.1.0"
+
+[[bin]]
+name = "broken"
+main = "MissingMod.missingMain"
+`,
+  );
+  write_file(
+    Path.join(pkg_bad_bin, "src/lib.sk"),
+    `module PkgBadBin;
+fun ok(): Int { 0 }
+module end;
+`,
+  );
+
+  // 3. Invalid test-harness entry point (must fail under `skargo check`).
+  write_file(
+    Path.join(pkg_bad_test, "Skargo.toml"),
+    `[package]
+name = "pkg_bad_test"
+version = "0.1.0"
+test-harness = "MissingTestHarness.main"
+`,
+  );
+  write_file(
+    Path.join(pkg_bad_test, "src/lib.sk"),
+    `module PkgBadTest;
+fun ok(): Int { 0 }
+module end;
+`,
+  );
+  write_file(
+    Path.join(pkg_bad_test, "tests/t.sk"),
+    `module PkgBadTestSuite;
+fun dummy(): void { void }
+module end;
+`,
+  );
+
+  try {
+    p1 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_bin_srcs),
+    }.fromSuccess();
+    T.expectTrue(
+      p1.success(),
+      `skargo check failed on [[bin]] with target-specific srcs:\n${
+        p1.stdout
+      }\n${p1.stderr}`,
+    );
+
+    p2 = System.popen{
+      args => Array[skargo, "check", "--one-shot"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_bad_bin),
+    }.fromSuccess();
+    T.expectTrue(
+      !p2.success(),
+      `skargo check --one-shot unexpectedly passed with missing bin entry:\n${
+        p2.stdout
+      }\n${p2.stderr}`,
+    );
+
+    p3 = System.popen{
+      args => Array[skargo, "check"],
+      env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+      cwd => Some(pkg_bad_test),
+    }.fromSuccess();
+    T.expectTrue(
+      !p3.success(),
+      `skargo check unexpectedly passed with missing test-harness entry:\n${
+        p3.stdout
+      }\n${p3.stderr}`,
     )
   } finally {
     _ = System.subprocess(Array["rm", "-rf", "--", tmp])

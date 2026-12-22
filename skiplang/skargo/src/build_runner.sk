@@ -144,10 +144,7 @@ mutable class BuildRunner(
   private readonly fun skip_link_for(unit: Unit): Bool {
     this.bctx.build_config.no_link &&
       unit.target.kind is (
-        BinTarget _
-        | TestTarget _
-        | LibTarget(LibraryTypeCdylib())
-        | HardlinkTarget _
+        BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
       )
   }
 
@@ -203,15 +200,6 @@ mutable class BuildRunner(
       run_build_script =
         unit.target.is_build_script() &&
         unit.mode is CompileModeRunBuildScript _;
-      merged_bin =
-        unit.target.kind is BinTarget _ &&
-        unit.target.name == "__merged" &&
-        should_merge_unit(unit, this.bctx.ws.package);
-      // In merged mode, test sources are compiled into `__merged`,
-      // so they must be included in its fingerprint.
-      if (merged_bin) {
-        unit.pkg.manifest.test_target().each(t -> !srcs = srcs.concat(t.srcs));
-      };
       this.fingerprints![unit] = hash128(
         (
           // Default compiler flags can change without a source or profile edit.
@@ -242,14 +230,6 @@ mutable class BuildRunner(
             )
             .collect(Array),
           this.bctx.unit_graph[unit].map(dep -> this.fingerprint_for(dep)),
-          // In merged mode, the generated dispatcher is derived from the
-          // manifest's bin/test target list, so a manifest edit must rebuild
-          // `__merged` even when no source file changed.
-          if (merged_bin) {
-            Some(FileSystem.getLastModificationTime(unit.pkg.manifest_path))
-          } else {
-            None()
-          },
           if (run_build_script) {
             dep_file = this.fingerprint_dep_file_for(unit);
             declared = if (FileSystem.exists(dep_file)) {
@@ -453,56 +433,29 @@ mutable class BuildRunner(
     };
 
     // In check mode, remember which packages have a non-bin root so we only
-    // skip redundant BinTargets when LibTarget/TestTarget already checks them.
-    // Also track packages with a `__merged` root (`__merged` checks `src/`,
-    // `tests/`, and the generated bin dispatcher together) and packages with a
-    // non-cdylib root (`sklib`, `test`, or `__merged`) so check mode skips the
-    // redundant `cdylib` root and never runs duplicate `pic` + `static`
-    // `build.sk` scripts.
-    checked_non_bin_pkgs = mutable UnorderedSet<String>[];
+    // Track packages with a non-cdylib root (`sklib` or `test`) so check mode
+    // skips the redundant `cdylib` root and never runs duplicate `pic` +
+    // `static` `build.sk` scripts.
     checked_non_cdylib_pkgs = mutable UnorderedSet<String>[];
-    merged_pkgs = mutable UnorderedSet<String>[];
     for (r in this.bctx.roots) {
-      if (
-        should_merge_unit(r, this.bctx.ws.package) &&
-        r.target.name == "__merged"
-      ) {
-        _ = merged_pkgs.maybeInsert(r.pkg.name());
-        _ = checked_non_cdylib_pkgs.maybeInsert(r.pkg.name())
-      };
       if (check) {
         r.target.kind match {
         | LibTarget(LibraryTypeSklib _)
+        | BinTarget _
         | TestTarget _ ->
-          _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name());
           _ = checked_non_cdylib_pkgs.maybeInsert(r.pkg.name())
-        | LibTarget _ -> _ = checked_non_bin_pkgs.maybeInsert(r.pkg.name())
         | _ -> void
         }
       }
     };
 
     has_bin_or_test_root = this.bctx.roots.any(r ->
-      r.target.kind is (BinTarget _ | TestTarget _ | HardlinkTarget _)
+      r.target.kind is (BinTarget _ | TestTarget _)
     );
-    hardlink_units = mutable Vector<Unit>[];
     active_roots = mutable Vector<Unit>[];
     fallback_sklib_roots = mutable Vector<Unit>[];
 
     for (unit in this.bctx.roots) {
-      if (unit.target.kind is HardlinkTarget _) {
-        hardlink_units.push(unit);
-        continue
-      };
-      if (
-        check &&
-        unit.target.kind is LibTarget(LibraryTypeSklib _) &&
-        merged_pkgs.contains(unit.pkg.name())
-      ) {
-        // In check mode, `__merged` already checks `src/`, `tests/`, and the
-        // generated bin dispatcher together, so skip the redundant lib check.
-        continue
-      };
       if (
         check &&
         unit.target.kind is LibTarget(LibraryTypeCdylib _) &&
@@ -534,15 +487,6 @@ mutable class BuildRunner(
         fallback_sklib_roots.push(unit);
         continue
       };
-      if (
-        check &&
-        unit.target.kind is BinTarget _ &&
-        unit.target.name != "__merged" &&
-        checked_non_bin_pkgs.contains(unit.pkg.name()) &&
-        unit.target.srcs.isEmpty()
-      ) {
-        continue
-      };
       active_roots.push(unit)
     };
 
@@ -563,19 +507,62 @@ mutable class BuildRunner(
 
     host_triple = this.bctx.target_data.host_target.toString();
     ws_root = this.bctx.ws.package.root();
+    one_shot = this.bctx.build_config.one_shot;
     cc_entries_by_dest = mutable Map<String, mutable Vector<String>>[];
     cc_seen_by_dest = mutable Map<String, mutable Set<String>>[];
 
+    // Group compatible roots (same package, arch, profile, and relocation
+    // model) into a single `[[output]]` plan when using `--state-db` so `skc`
+    // runs ONE `ContextGraph` invocation with shared/OverlayContext frontends
+    // (splitting `<pkg>` and `<pkg>__test` via `root-module` when `TestTarget`
+    // is batched alongside `BinTarget`/`LibTarget`).
+    batches = mutable Vector<mutable Vector<Unit>>[];
+    batch_idx = mutable Map<String, Int>[];
     for (unit in active_roots) {
+      can_batch =
+        !one_shot &&
+        supports_state_db &&
+        !this.skip_link_for(unit) &&
+        (if (check) {
+          unit.target.kind is (LibTarget(LibraryTypeSklib _) | TestTarget _) ||
+            (unit.target.kind is BinTarget _ && unit.target.srcs.isEmpty())
+        } else {
+          (unit.target.kind is BinTarget _ && unit.target.srcs.isEmpty()) ||
+            unit.target.kind is TestTarget _
+        });
+      if (can_batch) {
+        key = `${unit.pkg.name()}|${unit.arch}|${unit.profile}|${
+          unit.build_opts.relocation_model
+        }`;
+        batch_idx.maybeGet(key) match {
+        | Some(idx) -> batches[idx].push(unit)
+        | None() ->
+          batch_idx.set(key, batches.size());
+          batches.push(mutable Vector[unit])
+        }
+      } else {
+        batches.push(mutable Vector[unit])
+      }
+    };
+
+    for (batch in batches) {
+      unit = batch[0];
+      is_multi = batch.size() > 1;
+      test_unit_opt = batch.find(u -> u.target.kind is TestTarget _);
+      has_non_test = batch.any(u -> !(u.target.kind is TestTarget _));
+      force_split_root_tests = test_unit_opt.isSome() && has_non_test;
+      pkg_root_unit = test_unit_opt.default(unit);
       root_pkg = unit.pkg;
-      pkgs = this.packages_for_root(unit);
+      pkgs = this.packages_for_root(pkg_root_unit);
 
       layout = this.layout_for(unit);
       this.create_dir(layout.dest);
       this.create_dir(layout.deps);
       this.create_dir(layout.build);
       if (!check) {
-        this.prepare_unit(unit)
+        for (u in batch) {
+          this.prepare_unit(u)
+        }
       };
 
       target_triple = unit.arch match {
@@ -583,36 +570,38 @@ mutable class BuildRunner(
       | TargetArchTriple(t) -> t.toString()
       };
       is_cdylib = unit.target.kind is LibTarget(LibraryTypeCdylib _);
-      is_merged =
-        should_merge_unit(unit, this.bctx.ws.package) &&
-        unit.target.name == "__merged";
-      include_dev_deps = (unit.target.kind is TestTarget _) || is_merged;
+      include_dev_deps = test_unit_opt.isSome();
 
       extra_root_srcs = mutable Vector<String>[];
-      unit.target.kind match {
-      | TestTarget _ -> extra_root_srcs.extend(unit.target.srcs)
-      | BinTarget _ -> extra_root_srcs.extend(unit.target.srcs)
-      | _ -> void
-      };
-      if (is_merged) {
-        root_pkg.manifest.test_target().each(t ->
-          extra_root_srcs.extend(t.srcs)
-        );
-        extra_root_srcs.push(this.generate_dispatcher(unit))
+      for (u in batch) {
+        u.target.kind match {
+        | TestTarget _ -> extra_root_srcs.extend(u.target.srcs)
+        | BinTarget _ -> extra_root_srcs.extend(u.target.srcs)
+        | _ -> void
+        }
       };
 
-      kind_prefix = unit.target.kind match {
-      | BinTarget _ -> "bin"
-      | LibTarget(LibraryTypeCdylib _) -> "cdylib"
-      | LibTarget _ -> "lib"
-      | TestTarget _ -> "test"
-      | _ -> "target"
+      target_tag = if (is_multi) {
+        joined = batch.map(u -> u.target.name).collect(Array).join("_");
+        if (joined.length() > 48) {
+          `multi-${decl_short_hash(joined)}`
+        } else {
+          `multi-${joined}`
+        }
+      } else {
+        kind_prefix = unit.target.kind match {
+        | BinTarget _ -> "bin"
+        | LibTarget(LibraryTypeCdylib _) -> "cdylib"
+        | LibTarget _ -> "lib"
+        | TestTarget _ -> "test"
+        | _ -> "target"
+        };
+        `${kind_prefix}-${unit.target.name}`
       };
-      target_tag = `${kind_prefix}-${unit.target.name}`;
 
-      bs_outputs = this.build_script_outputs_for_root(unit);
+      bs_outputs = this.build_script_outputs_for_root(pkg_root_unit);
       raw_bs_libs = mutable Vector<String>[];
-      if (unit.target.kind is LibTarget(LibraryTypeSklib())) {
+      if (!is_multi && unit.target.kind is LibTarget(LibraryTypeSklib())) {
         // A `.sklib` archive must only bundle its own package's native static
         // archives, never transitive dependencies' archives (such as `std`'s
         // `libskip_runtime64.a` / `libbacktrace.a`).
@@ -639,6 +628,88 @@ mutable class BuildRunner(
       // archives remain after every library that may reference their symbols.
       bs_static_libs = dedup_static_libs_last_seen(raw_bs_libs.toArray());
 
+      test_mod_name = decl_test_module_name(root_pkg, pkgs);
+      plan_outputs = if (is_multi && !check) {
+        batch
+          .map(u ->
+            u.target.kind match {
+            | BinTarget(e) ->
+              outs = this.outputs_for(u);
+              assert(outs.size() == 1);
+              DeclPlanOutput(
+                u.target.name,
+                "bin",
+                Some(e),
+                outs[0].path,
+                if (force_split_root_tests) Some(root_pkg.name()) else None(),
+              )
+            | TestTarget(e) ->
+              outs = this.outputs_for(u);
+              assert(outs.size() == 1);
+              DeclPlanOutput(
+                u.target.name,
+                "bin",
+                Some(e),
+                outs[0].path,
+                Some(test_mod_name),
+              )
+            | _ ->
+              invariant_violation(
+                "expected BinTarget or TestTarget in multi-output build batch",
+              )
+            }
+          )
+          .toArray()
+      } else if (is_multi && check) {
+        outs = mutable Vector<DeclPlanOutput>[];
+        has_bin = false;
+        for (u in batch) {
+          u.target.kind match {
+          | BinTarget(e) ->
+            !has_bin = true;
+            outs.push(
+              DeclPlanOutput(
+                u.target.name,
+                "bin",
+                Some(e),
+                Path.join(layout.build, `check-bin-${u.target.name}`),
+                if (force_split_root_tests) Some(root_pkg.name()) else None(),
+              ),
+            )
+          | _ -> void
+          }
+        };
+        if (!has_bin && has_non_test) {
+          outs.push(
+            DeclPlanOutput(
+              "lib",
+              "lib",
+              None(),
+              Path.join(layout.build, "check-lib"),
+              if (force_split_root_tests) Some(root_pkg.name()) else None(),
+            ),
+          )
+        };
+        test_unit_opt.each(tu -> {
+          entry = tu.target.kind match {
+          | TestTarget(e) -> e
+          | _ -> invariant_violation("expected TestTarget")
+          };
+          outs.push(
+            DeclPlanOutput(
+              "test",
+              "bin",
+              Some(entry),
+              Path.join(layout.build, "check-test"),
+              if (force_split_root_tests) Some(test_mod_name) else None(),
+            ),
+          )
+        });
+        outs.toArray()
+      } else {
+        Array[]
+      };
+
       plan_toml = emit_declarative_plan_toml(
         pkgs,
         root_pkg,
@@ -650,11 +721,12 @@ mutable class BuildRunner(
         is_cdylib,
         include_dev_deps,
         bs_outputs,
+        plan_outputs,
+        force_split_root_tests,
       );
       plan_path = Path.join(layout.build, `plan-${target_tag}.toml`);
       decl_write_atomic(plan_path, plan_toml);
 
-      one_shot = this.bctx.build_config.one_shot;
       profile_options = skc_profile_options(unit.profile).concat(
         if (one_shot) skc_one_shot_options() else Array[],
       );
@@ -708,14 +780,17 @@ mutable class BuildRunner(
         ],
       );
 
-      unit.target.kind match {
-      | LibTarget(LibraryTypeSklib()) if (!check) ->
-        skc.arg(`--sklib-name=${unit.pkg.name()}`)
-      | LibTarget(LibraryTypeCdylib()) -> skc.arg("--emit=cdylib")
-      | BinTarget(e)
-      | TestTarget(e) ->
-        skc.args(Array["--export-function-as", `${e}=skip_main`])
-      | _ -> void
+      if (!is_multi) {
+        unit.target.kind match {
+        | LibTarget(LibraryTypeSklib()) if (!check) ->
+          skc.arg(`--sklib-name=${unit.pkg.name()}`)
+        | LibTarget(LibraryTypeCdylib()) -> skc.arg("--emit=cdylib")
+        | BinTarget(e) ->
+          skc.args(Array["--export-function-as", `${e}=skip_main`])
+        | TestTarget(e) ->
+          skc.args(Array["--export-function-as", `${e}=skip_main`])
+        | _ -> void
+        }
       };
 
       if (check) {
@@ -730,7 +805,7 @@ mutable class BuildRunner(
         outputs = this.outputs_for(unit);
         assert(outputs.size() == 1);
         skc.args(Array["-o", outputs[0].path]);
-        if (this.skip_link_for(unit)) {
+        if (!is_multi && this.skip_link_for(unit)) {
           if (unit.target.kind is LibTarget(LibraryTypeCdylib())) {
             skc.arg("--no-link")
           } else if (!this.has_explicit_emit()) {
@@ -745,9 +820,12 @@ mutable class BuildRunner(
         }
       };
 
-      unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${
+      target_label = if (is_multi) {
+        batch.map(u -> u.target.name).collect(Array).join(", ")
+      } else {
         unit.target.name
-      }] (${unit.pkg.root()})`;
+      };
+      unit_name = `${unit.pkg.name()} v${unit.pkg.version()} [${target_label}] (${unit.pkg.root()})`;
       this.bctx.gctx.console.status(
         if (check) "Checking" else "Compiling",
         unit_name,
@@ -798,8 +876,10 @@ mutable class BuildRunner(
         }
       };
       if (!check) {
-        this.link_targets(unit);
-        this.record_fingerprint_usage(unit)
+        for (u in batch) {
+          this.link_targets(u);
+          this.record_fingerprint_usage(u)
+        }
       }
     };
 
@@ -816,13 +896,7 @@ mutable class BuildRunner(
       }
     };
 
-    // Link hardlink targets in a second pass after `__merged` has been built.
     if (!check) {
-      for (unit in hardlink_units) {
-        this.prepare_unit(unit);
-        this.link_targets(unit);
-        this.record_fingerprint_usage(unit)
-      };
       this.prune_stale_fingerprints()
     }
   }
@@ -1268,17 +1342,6 @@ mutable class BuildRunner(
         }
       };
       res.push(file)
-    | HardlinkTarget(source) ->
-      // Link from the source binary (e.g., __merged) to this target's name.
-      source_path = Path.join(layout.dest, source);
-      file = OutputFile(source_path, None(), None());
-      if (is_root) {
-        !file = file with {
-          hardlink => Some(Path.join(layout.dest, unit.target.name)),
-          export_path => export_dir.map(d -> Path.join(d, unit.target.name)),
-        }
-      };
-      res.push(file)
     | CustomBuildTarget _ ->
       base_path = this.build_dir_for(unit);
       if (unit.mode is CompileModeRunBuildScript _) {
@@ -1330,66 +1393,6 @@ mutable class BuildRunner(
     }
   }
 
-  private mutable fun generate_dispatcher(unit: Unit): String {
-    dir = Path.join(this.layout_for(unit).build, "dispatch");
-    this.create_dir(dir);
-    dispatcher_path = Path.join(dir, "__skargo_dispatch.sk");
-
-    bins = unit.pkg.manifest.targets.filter(t -> t.is_bin());
-    test_entry_opt = unit.pkg.manifest.test_target().map(t ->
-      t.kind match {
-      | TestTarget(e) -> e
-      | _ -> invariant_violation("expected TestTarget")
-      }
-    );
-
-    lines = mutable Vector[];
-    lines.push("module SkipInternal;");
-    lines.push("untracked fun dispatch(): void {");
-    lines.push("  name = Environ.varOpt(\"SKARGO_BIN\") match {");
-    lines.push("  | Some(n) -> n");
-    lines.push("  | None() -> Path.basename(Environ.args().next().fromSome())");
-    lines.push("  };");
-    lines.push("  name match {");
-    for (bin in bins) {
-      bin.kind match {
-      | BinTarget(entry) -> lines.push(`  | "${bin.name}" -> ${entry}()`)
-      | _ -> invariant_violation("expected BinTarget")
-      }
-    };
-    test_entry_opt.each(test_entry ->
-      lines.push(`  | "test" -> ${test_entry}()`)
-    );
-    if (bins.size() == 1) {
-      bins[0].kind match {
-      | BinTarget(entry) -> lines.push(`  | _ -> ${entry}()`)
-      | _ -> invariant_violation("expected BinTarget")
-      }
-    } else {
-      names = bins.map(b -> b.name);
-      if (test_entry_opt.isSome()) !names = names.concat(Array["test"]);
-      lines.push(`  | _ ->`);
-      lines.push(
-        `    print_error(\`Unknown binary '\${name}'. Set SKARGO_BIN to one of: ${names.join(
-          ", ",
-        )}\`);`,
-      );
-      lines.push("    skipExit(1)")
-    };
-    lines.push("  }");
-    lines.push("}");
-    lines.push("module end;");
-
-    content = lines.join("\n");
-    if (
-      !FileSystem.exists(dispatcher_path) ||
-      FileSystem.readTextFile(dispatcher_path) != content
-    ) {
-      FileSystem.writeTextFile(dispatcher_path, content)
-    };
-    dispatcher_path
-  }
-
   private readonly fun build_dir_for(unit: Unit): String {
     assert(unit.target.is_build_script());
 
@@ -1421,19 +1424,15 @@ mutable class BuildRunner(
     | BinTarget(_) -> "bin"
     | TestTarget(_) -> "test"
     | CustomBuildTarget() -> "build-script"
-    | HardlinkTarget(_) -> "hardlink"
     };
     mode = unit.mode match {
     | CompileModeBuild() -> "build"
     | CompileModeRunBuildScript() -> "run-build-script"
     };
-    merged =
-      should_merge_unit(unit, this.bctx.ws.package) &&
-      (unit.target.name == "__merged" || unit.target.kind is HardlinkTarget _);
     one_shot = this.bctx.build_config.one_shot;
     `${unit.pkg.name()}|${kind}|${unit.target.name}|${unit.arch}|${
       unit.profile
-    }|${mode}|${unit.build_opts.relocation_model}|${merged}|${one_shot}`
+    }|${mode}|${unit.build_opts.relocation_model}|${one_shot}`
   }
 
   private mutable fun record_fingerprint_usage(unit: Unit): void {
@@ -1673,9 +1672,6 @@ private fun hash_of(
     out.set(
       unit,
       compute_hash(unit, dep_hashes.collect(Array)){
-        merged => should_merge_unit(unit, bctx.ws.package) &&
-          (unit.target.name == "__merged" ||
-            unit.target.kind is HardlinkTarget _),
         one_shot => bctx.build_config.one_shot,
       },
     )
@@ -1684,10 +1680,8 @@ private fun hash_of(
   out[unit]
 }
 
-// NOTE: `merged` and `one_shot` are part of the artifact's identity, not just
-// of its freshness: a merged library additionally embeds the package's test
-// sources and the generated dispatcher, and a one-shot build bypasses
-// `state.db`, so sharing artifact paths or
+// NOTE: `one_shot` is part of the artifact's identity, not just of its
+// freshness: a one-shot build bypasses `state.db`, so sharing artifact paths or
 // `.fingerprints/<pkg>-<hash>/{link-args,link-status}` with incremental builds
 // would clobber incremental outputs and saved link plans behind `state.db`'s
 // back.
@@ -1695,7 +1689,6 @@ private fun compute_hash(
   unit: Unit,
   dep_hashes: Array<UInt128>,
 ){
-  merged: Bool,
   one_shot: Bool,
 }: UInt128 {
   hash128(
@@ -1708,7 +1701,6 @@ private fun compute_hash(
       unit.target.name,
       unit.target.kind,
       unit.build_opts,
-      merged,
       one_shot,
     ),
   )

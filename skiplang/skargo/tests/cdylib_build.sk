@@ -4,13 +4,8 @@ module SkargoCdylibBuildTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
-private fun skargo_bin(): ?String {
-  Environ.varOpt("SKARGO_UNDER_TEST") match {
-  | some @ Some _ -> some
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return None();
-    Some(Environ.current_exe())
-  }
+private untracked fun skargo_bin(): ?String {
+  SkargoTestHelpers.skargo_under_test()
 }
 
 private fun write_file(path: String, contents: String): void {
@@ -31,11 +26,7 @@ private fun run_skargo(
     args => Array[skargo].concat(args),
     // Clear SKTEST_FILTERS so nested `skargo test` runs its own fixture tests
     // when this suite runs under CircleCI's `bin/run-sktest.sh`.
-    env => Map[
-      "SKARGO_BIN" => "skargo",
-      "SKTEST_FILTERS" => "",
-      "SKC_COMPILE_WORKERS" => "2",
-    ],
+    env => Map["SKTEST_FILTERS" => "", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(cwd),
   }.fromSuccess()
 }
@@ -63,7 +54,7 @@ private fun make_dep(
 // must compile each dependency and the internal `[lib]` unit only once (for
 // `pic`), without exporting an undeclared `.sklib`.
 @test
-fun test_cdylib_lib_build_compiles_once(): void {
+untracked fun test_cdylib_lib_build_compiles_once(): void {
   skargo = skargo_bin() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -121,9 +112,9 @@ fun test_cdylib_lib_build_compiles_once(): void {
 
 // `[lib] type = ["cdylib"]` package that also declares `[[bin]]` (like `sql`):
 // dev-mode `skargo build --lib` must compile only the `pic` `cdylib` subgraph
-// (once), without merging `__merged` or exporting an undeclared `.sklib`.
+// (once), without compiling bins or exporting an undeclared `.sklib`.
 @test
-fun test_cdylib_with_bin_lib_build_compiles_once(): void {
+untracked fun test_cdylib_with_bin_lib_build_compiles_once(): void {
   skargo = skargo_bin() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -180,7 +171,7 @@ fun test_cdylib_with_bin_lib_build_compiles_once(): void {
   T.expectEq(
     count_lines_containing(
       build.stderr,
-      "Compiling: cdylibapp v0.1.0 [__merged]",
+      "Compiling: cdylibapp v0.1.0 [appbin]",
     ),
     0,
     build.stderr,
@@ -195,12 +186,11 @@ fun test_cdylib_with_bin_lib_build_compiles_once(): void {
   )
 }
 
-// `skargo check` in dev mode on a `cdylib` + `[[bin]]` package must check
-// `__merged` once (covering `src/`, `tests/`, and the bin dispatcher) and skip
-// the redundant `cdylib` root so `build.sk` runs only once (no duplicate `pic`
-// subgraph).
+// `skargo check` in dev mode on a `cdylib` + `[[bin]]` package (with no
+// `tests/`) must check `cdylib` once so `build.sk` runs only once (no
+// duplicate `pic` + `static` subgraphs).
 @test
-fun test_cdylib_with_bin_check_compiles_once(): void {
+untracked fun test_cdylib_with_bin_check_compiles_once(): void {
   skargo = skargo_bin() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -236,17 +226,9 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
   T.expectEq(
     count_lines_containing(
       check.stderr,
-      "Checking: cdylibcheck v0.1.0 [__merged]",
+      "Checking: cdylibcheck v0.1.0 [checkbin]",
     ),
     1,
-    check.stderr,
-  );
-  T.expectEq(
-    count_lines_containing(
-      check.stderr,
-      "Checking: cdylibcheck v0.1.0 [cdylib]",
-    ),
-    0,
     check.stderr,
   );
   T.expectEq(
@@ -263,7 +245,7 @@ fun test_cdylib_with_bin_check_compiles_once(): void {
 // - a downstream package depending on the `cdylib` package links its internal `sklib`
 // - bare `[lib]` with omitted `type` still defaults to `["sklib"]`
 @test
-fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
+untracked fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
   skargo = skargo_bin() match {
   | Some(executable) -> executable
   | None() -> return void
@@ -305,7 +287,7 @@ fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
   T.expectEq(
     count_lines_containing(
       app_test.stderr,
-      "Compiling: cdylibtest v0.1.0 [__merged]",
+      "Compiling: cdylibtest v0.1.0 [test]",
     ),
     1,
     app_test.stderr,
@@ -335,7 +317,6 @@ fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
   T.expectTrue(app_bin.success(), app_bin.stderr);
   run_app = System.popen{
     args => Array[Path.join(target_dir, "host/dev/testbin")],
-    env => Map["SKARGO_BIN" => "testbin"],
   }.fromSuccess();
   T.expectTrue(run_app.success(), run_app.stderr);
   T.expectEq(run_app.stdout, "42");
@@ -365,7 +346,6 @@ fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
   T.expectTrue(consumer_build.success(), consumer_build.stderr);
   run_consumer = System.popen{
     args => Array[Path.join(target_dir, "host/dev/consumerbin")],
-    env => Map["SKARGO_BIN" => "consumerbin"],
   }.fromSuccess();
   T.expectTrue(run_consumer.success(), run_consumer.stderr);
   T.expectEq(run_consumer.stdout, "42");
@@ -403,7 +383,7 @@ fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
 
 // Explicit `[lib] type = ["sklib", "cdylib"]` emits both artifacts.
 @test
-fun test_explicit_sklib_and_cdylib_emits_both(): void {
+untracked fun test_explicit_sklib_and_cdylib_emits_both(): void {
   skargo = skargo_bin() match {
   | Some(executable) -> executable
   | None() -> return void

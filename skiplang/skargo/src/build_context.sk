@@ -97,19 +97,6 @@ private class BuildContext{
   explicit_lib: Bool = false,
 }
 
-// In dev mode with bins, all targets are merged into a single binary.
-fun should_merge(profile: String, manifest: Manifest): Bool {
-  profile == "dev" && manifest.has_bins()
-}
-
-// Merging only ever applies to the workspace package. A dependency is built as
-// a plain library, even when it declares bins of its own: giving it the test
-// sources and the generated `SkipInternal.dispatch` shim would make every such
-// dependency define `dispatch`, and linking two of them collides.
-fun should_merge_unit(unit: Unit, ws_package: Package): Bool {
-  unit.pkg == ws_package && should_merge(unit.profile, unit.pkg.manifest)
-}
-
 // TODO: Return Result<...>
 fun create_bctx(
   gctx: GlobalContext,
@@ -133,7 +120,7 @@ fun create_bctx(
     opts.build_config,
     target_data.target_triple_for_arch(TargetArchHost()),
   );
-  unit_graph = build_unit_dependencies(roots, resolved_packages, ws.package);
+  unit_graph = build_unit_dependencies(roots, resolved_packages);
   target_dir = ws.target_dir();
   effective_mcpu = if (opts.build_config.mcpu_explicit) {
     opts.build_config.mcpu
@@ -195,29 +182,6 @@ private fun generate_root_units(
     );
     res.collect(Array)
   };
-  // In dev mode with binaries, merge selected bin/test targets into a single
-  // __merged binary. Each original bin/test becomes a HardlinkTarget. Skip
-  // when no bin or test target is selected (e.g. `skargo build --lib`).
-  !targets = if (
-    should_merge(build_config.requested_profile, package.manifest) &&
-    targets.any(t -> t.is_bin() || t.is_test())
-  ) {
-    merged = Target(BinTarget("SkipInternal.dispatch"), "__merged", Array[]);
-
-    // Replace bin/test targets with hardlinks; keep lib and others as-is.
-    replaced = targets.map(t ->
-      if (t.is_bin() || t.is_test()) {
-        t with {kind => HardlinkTarget("__merged")}
-      } else {
-        t
-      }
-    );
-
-    Array[merged].concat(replaced)
-  } else {
-    targets
-  };
-
   targets
     .map(target -> {
       Unit(
@@ -273,16 +237,10 @@ private fun find_named_target(
 fun build_unit_dependencies(
   roots: Array<Unit>,
   resolved_packages: Map<String, Package>,
-  ws_package: Package,
 ): UnitGraph {
   unit_graph = mutable UnitGraph[];
   for (unit in roots) {
-    build_unit_dependencies_for_unit(
-      unit,
-      resolved_packages,
-      ws_package,
-      unit_graph,
-    )
+    build_unit_dependencies_for_unit(unit, resolved_packages, unit_graph)
   };
 
   unit_graph.chill()
@@ -291,7 +249,6 @@ fun build_unit_dependencies(
 private fun build_unit_dependencies_for_unit(
   unit: Unit,
   resolved_packages: Map<String, Package>,
-  ws_package: Package,
   unit_graph: mutable UnitGraph,
   parents: List<Unit> = List.Nil(),
 ): void {
@@ -306,13 +263,12 @@ private fun build_unit_dependencies_for_unit(
     return void
   };
 
-  unit_deps = compute_deps(unit, resolved_packages, ws_package);
+  unit_deps = compute_deps(unit, resolved_packages);
   unit_graph![unit] = unit_deps;
   for (dep in unit_deps) {
     build_unit_dependencies_for_unit(
       dep,
       resolved_packages,
-      ws_package,
       unit_graph,
       List.Cons(unit, parents),
     )
@@ -322,7 +278,6 @@ private fun build_unit_dependencies_for_unit(
 private fun compute_deps(
   unit: Unit,
   resolved_packages: Map<String, Package>,
-  ws_package: Package,
 ): Array<Unit> {
   if (
     unit.target.kind is CustomBuildTarget _ &&
@@ -343,9 +298,6 @@ private fun compute_deps(
   unit_deps = mutable Vector[];
 
   unit.target.kind match {
-  | HardlinkTarget _ ->
-    // Hardlink targets have no compilation deps; they just link.
-    return Array[]
   | BinTarget _
   | TestTarget _
   | LibTarget(LibraryTypeCdylib _) ->
@@ -381,16 +333,11 @@ private fun compute_deps(
   deps = unit.pkg.manifest.dependencies.filter(dep ->
     unit.target.kind match {
     // Binary targets always depend on the lib target, which pulls in normal
-    // dependencies transitively; only the dev `__merged` target also pulls in
-    // dev-dependencies so they never leak into `LibTarget(Sklib/Cdylib)` roots.
-    | BinTarget _ ->
-      should_merge_unit(unit, ws_package) &&
-        unit.target.name == "__merged" &&
-        dep.kind is DevelopmentDep _
+    // dependencies transitively.
+    | BinTarget _ -> false
     | LibTarget _ -> dep.kind is NormalDep _
     | TestTarget _ -> dep.kind is DevelopmentDep _
     | CustomBuildTarget _ -> dep.kind is BuildDep _
-    | HardlinkTarget _ -> false
     }
   );
   for (dep in deps) {
