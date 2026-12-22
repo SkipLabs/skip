@@ -264,8 +264,7 @@ void* SKIP_sktls_server_ctx_new(char* cert_path, char* key_path,
   return w;
 }
 
-void* SKIP_sktls_client_ctx_new(char* ca_path, int64_t insecure_skip_verify,
-                                char* alpn_csv) {
+void* SKIP_sktls_client_ctx_new(char* ca_path, char* alpn_csv) {
   sk_string_check_c_safe(ca_path);
   sk_string_check_c_safe(alpn_csv);
 
@@ -287,26 +286,21 @@ void* SKIP_sktls_client_ctx_new(char* ca_path, int64_t insecure_skip_verify,
   }
   SSL_CTX_set_options(w->ctx, SSL_OP_NO_RENEGOTIATION);
 
-  if (insecure_skip_verify != 0) {
-    w->verify_peer = 0;
-    SSL_CTX_set_verify(w->ctx, SSL_VERIFY_NONE, NULL);
+  w->verify_peer = 1;
+  SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
+  if (ca_path[0] != '\0') {
+    if (SSL_CTX_load_verify_locations(w->ctx, ca_path, NULL) != 1) {
+      ERR_clear_error();
+      SSL_CTX_free(w->ctx);
+      free(w);
+      return NULL;
+    }
   } else {
-    w->verify_peer = 1;
-    SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
-    if (ca_path[0] != '\0') {
-      if (SSL_CTX_load_verify_locations(w->ctx, ca_path, NULL) != 1) {
-        ERR_clear_error();
-        SSL_CTX_free(w->ctx);
-        free(w);
-        return NULL;
-      }
-    } else {
-      if (SSL_CTX_set_default_verify_paths(w->ctx) != 1) {
-        ERR_clear_error();
-        SSL_CTX_free(w->ctx);
-        free(w);
-        return NULL;
-      }
+    if (SSL_CTX_set_default_verify_paths(w->ctx) != 1) {
+      ERR_clear_error();
+      SSL_CTX_free(w->ctx);
+      free(w);
+      return NULL;
     }
   }
 

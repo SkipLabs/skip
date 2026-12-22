@@ -14,7 +14,6 @@ private untracked native fun rawServerCtxNew(
 @no_alloc
 private untracked native fun rawClientCtxNew(
   caPath: String,
-  insecureSkipVerify: Int,
   alpnCsv: String,
 ): Unsafe.RawStorage<Int>;
 
@@ -69,7 +68,6 @@ class TlsServerConfig{
 
 class TlsClientConfig{
   caPath: String = "",
-  insecureSkipVerify: Bool = false,
   sniHost: ?String = None(),
   alpn: Array<String> = Array["http/1.1"],
 }
@@ -86,7 +84,7 @@ mutable class TlsStream(
     config: TlsClientConfig = TlsClientConfig{},
   ): Result<mutable TlsStream, IO.Error> {
     sni = config.sniHost.default(host);
-    if (!config.insecureSkipVerify && sni.isEmpty()) {
+    if (sni.isEmpty()) {
       return Failure(IO.Error(22))
     };
     for (proto in config.alpn) {
@@ -94,11 +92,7 @@ mutable class TlsStream(
         return Failure(IO.Error(22))
       }
     };
-    ctx = rawClientCtxNew(
-      config.caPath,
-      if (config.insecureSkipVerify) 1 else 0,
-      config.alpn.join(","),
-    );
+    ctx = rawClientCtxNew(config.caPath, config.alpn.join(","));
     if (isNullPtr(ctx)) return Failure(IO.Error(22));
     tcp = Sknet.TcpStream::connect(host, port) match {
     | Success(s) -> s
