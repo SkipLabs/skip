@@ -164,7 +164,7 @@ private fun percentDecode(
   if (!isValidUtf8(arr)) None() else Some(String::fromUtf8(arr))
 }
 
-private fun parseRawQueryString(
+fun parseRawQueryString(
   rawQuery: String,
   maxQueryBytes: ?Int = None(),
   maxQueryParams: ?Int = None(),
@@ -788,6 +788,8 @@ class ParamSpec{
   defaultValue: ?JSON.Value = None(),
   description: String = "",
   schema: ?Schema = None(),
+  short: ?String = None(),
+  positional: Bool = false,
 } {
   fun effectiveOpenApiSchema(): JSON.Object {
     this.schema match {
@@ -819,37 +821,88 @@ class ParamSpec{
         }`,
       )
     );
+    this.short.each(s -> {
+      invariant(
+        !this.positional,
+        `Positional parameter '${
+          this.name
+        }' cannot also define short flag '-${s}'`,
+      );
+      invariant(
+        s.length() == 1 && !s.startsWith("-") && s != "h",
+        `Invalid short flag '${s}' on parameter '${this.name}'`,
+      )
+    });
     needsCliRequired = this.isEffectivelyRequired();
     this.kind match {
     | PString() ->
-      a = Cli.Arg::string(this.name).long(this.name).about(this.description);
+      a = if (this.positional) {
+        Cli.Arg::string(this.name).positional().about(this.description)
+      } else {
+        base_ = Cli.Arg::string(this.name)
+          .long(this.name)
+          .about(this.description);
+        this.short match {
+        | Some(s) if (!s.isEmpty()) -> base_.short(s)
+        | _ -> base_
+        }
+      };
       !a = if (needsCliRequired) a.required() else a;
       this.defaultValue match {
       | Some(JSON.String(s)) -> a.default(s)
       | _ -> a
       }
     | PInt() ->
-      a = Cli.Arg::int(this.name).long(this.name).about(this.description);
+      a = if (this.positional) {
+        Cli.Arg::int(this.name).positional().about(this.description)
+      } else {
+        base_ = Cli.Arg::int(this.name).long(this.name).about(this.description);
+        this.short match {
+        | Some(s) if (!s.isEmpty()) -> base_.short(s)
+        | _ -> base_
+        }
+      };
       !a = if (needsCliRequired) a.required() else a;
       this.defaultValue match {
       | Some(JSON.IntNumber(n)) -> a.default(n)
       | _ -> a
       }
     | PBool() ->
-      a = Cli.Arg::bool(this.name)
+      invariant(
+        !this.positional,
+        `Boolean parameter '${this.name}' cannot be positional`,
+      );
+      base_ = Cli.Arg::bool(this.name)
         .long(this.name)
         .negatable()
         .about(this.description);
+      a = this.short match {
+      | Some(s) ->
+        invariant(
+          s.length() == 1 && !s.startsWith("-") && s != "h",
+          `Invalid short flag '${s}' on parameter '${this.name}'`,
+        );
+        base_.short(s)
+      | None() -> base_
+      };
       this.defaultValue match {
       | Some(JSON.Bool(b)) -> a.default(b)
       | _ -> a
       }
     | PStringArray() ->
-      a = Cli.Arg::string(this.name)
-        .long(this.name)
-        .about(this.description)
-        .repeatable();
+      a = if (this.positional) {
+        Cli.Arg::string(this.name).positional().about(this.description)
+      } else {
+        base_ = Cli.Arg::string(this.name)
+          .long(this.name)
+          .about(this.description);
+        this.short match {
+        | Some(s) if (!s.isEmpty()) -> base_.short(s)
+        | _ -> base_
+        }
+      };
       !a = if (needsCliRequired) a.required() else a;
+      !a = a.repeatable();
       this.defaultValue match {
       | Some(JSON.Array(items)) ->
         strs = mutable Vector<String>[];
@@ -1156,8 +1209,12 @@ class Params(
     specs: Array<ParamSpec>,
     parsed: Cli.ParseResults,
     argv: Array<String>,
+    extraGlobalValuedFlags: Array<String> = Array[],
   ): Result<UnorderedSet<String>, ServiceError> {
     globalValued = mutable UnorderedSet<String>[];
+    for (gf in extraGlobalValuedFlags) {
+      _ = globalValued.maybeInsert(gf)
+    };
     globalBools = mutable UnorderedSet<String>[];
     for (arg in parsed.cmd._args) {
       longFlag = `--${arg._long.default(arg.name)}`;
@@ -1172,29 +1229,56 @@ class Params(
     };
     subValued = mutable UnorderedSet<String>[];
     subBoolByFlag = mutable Map<String, String>[];
-    subArrayByFlag = mutable Map<String, String>[];
+    subValuedByFlag = mutable Map<String, String>[];
+    positionalSpecs = mutable Vector<ParamSpec>[];
     for (spec in specs) {
+      if (spec.positional) {
+        positionalSpecs.push(spec);
+        continue
+      };
       flag = `--${spec.name}`;
+      shortOpt = spec.short match {
+      | Some(s) if (!s.isEmpty()) -> Some(`-${s}`)
+      | _ -> None()
+      };
       spec.kind match {
       | PBool() ->
         subBoolByFlag.set(flag, spec.name);
-        subBoolByFlag.set(`--no-${spec.name}`, spec.name)
-      | PStringArray() ->
-        _ = subValued.maybeInsert(flag);
-        subArrayByFlag.set(flag, spec.name)
+        subBoolByFlag.set(`--no-${spec.name}`, spec.name);
+        shortOpt.each(sf -> subBoolByFlag.set(sf, spec.name))
+      | PStringArray()
       | PString()
       | PInt() ->
-        _ = subValued.maybeInsert(flag)
+        _ = subValued.maybeInsert(flag);
+        subValuedByFlag.set(flag, spec.name);
+        shortOpt.each(sf -> {
+          _ = subValued.maybeInsert(sf);
+          subValuedByFlag.set(sf, spec.name)
+        })
       }
     };
     explicit = mutable UnorderedSet<String>[];
     i = 0;
     n = argv.size();
     seenSubcmd = parsed.subcommand.isNone();
+    afterDoubleDash = false;
+    posIdx = 0;
     while (i < n) {
       tok = argv[i];
-      if (!seenSubcmd && parsed.subcommand == Some(tok)) {
-        !seenSubcmd = true;
+      if (afterDoubleDash) {
+        if (seenSubcmd && posIdx < positionalSpecs.size()) {
+          pspec = positionalSpecs[posIdx];
+          _ = explicit.maybeInsert(pspec.name);
+          pspec.kind match {
+          | PStringArray() -> void
+          | _ -> !posIdx = posIdx + 1
+          }
+        };
+        !i = i + 1;
+        continue
+      };
+      if (tok == "--") {
+        !afterDoubleDash = true;
         !i = i + 1;
         continue
       };
@@ -1215,8 +1299,11 @@ class Params(
           )
         };
         !i = i + 1
+      } else if (!seenSubcmd && parsed.subcommand == Some(tok)) {
+        !seenSubcmd = true;
+        !i = i + 1
       } else if (seenSubcmd && subValued.contains(flagName)) {
-        subArrayByFlag.maybeGet(flagName).each(name -> {
+        subValuedByFlag.maybeGet(flagName).each(name -> {
           _ = explicit.maybeInsert(name)
         });
         !i = i + (if (hasEq) 1 else 2)
@@ -1231,6 +1318,18 @@ class Params(
         _ = explicit.maybeInsert(subBoolByFlag[flagName]);
         !i = i + 1
       } else {
+        if (
+          seenSubcmd &&
+          !tok.startsWith("-") &&
+          posIdx < positionalSpecs.size()
+        ) {
+          pspec = positionalSpecs[posIdx];
+          _ = explicit.maybeInsert(pspec.name);
+          pspec.kind match {
+          | PStringArray() -> void
+          | _ -> !posIdx = posIdx + 1
+          }
+        };
         !i = i + 1
       }
     };
@@ -1241,10 +1340,16 @@ class Params(
     specs: Array<ParamSpec>,
     parsed: Cli.ParseResults,
     rawArgv: ?Array<String> = None(),
+    extraGlobalValuedFlags: Array<String> = Array[],
   ): Result<Params, ServiceError> {
     explicitOpt = rawArgv match {
     | Some(argv) ->
-      static::scanExplicitCliParams(specs, parsed, argv) match {
+      static::scanExplicitCliParams(
+        specs,
+        parsed,
+        argv,
+        extraGlobalValuedFlags,
+      ) match {
       | Failure(err) -> return Failure(err)
       | Success(set) -> Some(set)
       }

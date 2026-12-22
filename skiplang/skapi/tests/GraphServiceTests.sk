@@ -1,0 +1,852 @@
+module alias T = SKTest;
+
+module GraphServiceTests;
+
+private const kGsInDir: SKStore.DirName = SKStore.DirName::create("/gs/in/");
+private const kGsOutDir: SKStore.DirName = SKStore.DirName::create("/gs/out/");
+private const kGsEnvMountDir: SKStore.DirName = SKStore.DirName::create(
+  "/gs/env_mount/",
+);
+private const kGsEnvOutDir: SKStore.DirName = SKStore.DirName::create(
+  "/gs/env_out/",
+);
+
+@test
+untracked fun testGraphServiceDefaultOpPositionalShortFlagsAndResources(): void {
+  tmpDir = `/tmp/sk-skapi-gs-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  logPath = Path.join(tmpDir, "res.log");
+  try {
+    // Non-alphabetical resource names ("db" before "cache") prove declaration
+    // order acquisition and strict LIFO release.
+    svc = Skapi.GraphServiceBuilder::create(
+      "mini-skc",
+      "0.1.0",
+      "Mini compiler service",
+    )
+      .withEnv(Array["SKC_MCPU"])
+      .withResource(
+        "db",
+        untracked () ~> {
+          FileSystem.appendTextFile(logPath, "acq:db\n");
+          "h-db"
+        },
+        untracked h ~> FileSystem.appendTextFile(logPath, `rel:db:${h}\n`),
+      )
+      .withResource(
+        "cache",
+        untracked () ~> {
+          FileSystem.appendTextFile(logPath, "acq:cache\n");
+          "h-cache"
+        },
+        untracked h ~> FileSystem.appendTextFile(logPath, `rel:cache:${h}\n`),
+      )
+      .stage("compile", (g, _) ~> {
+        inp = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          kGsInDir,
+          Array[],
+        );
+        _ = g.map(
+          inp,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          kGsOutDir,
+          (_r, w, k, vs) ~>
+            w.set(k, SKStore.StringFile(`compiled:${vs.first.value}`))
+          ,
+        )
+      })
+      .query("version", "Return version", Array[], untracked (_ctx, _p) ~>
+        Success(JSON.Object["version" => JSON.String("0.1.0")])
+      )
+      .mutation(
+        "build",
+        "Compile source files",
+        Array[
+          Skapi.ParamSpec{
+            name => "output",
+            kind => Skapi.PString(),
+            short => Some("o"),
+            defaultValue => Some(JSON.String("a.out")),
+            description => "Output path",
+          },
+          Skapi.ParamSpec{
+            name => "files",
+            kind => Skapi.PStringArray(),
+            positional => true,
+            required => true,
+            description => "Source files",
+          },
+        ],
+        untracked (ctx, params) ~> {
+          outPath = params.getString("output");
+          files = params.getStringArray("files");
+          joined = files.join(",");
+          _ = ctx.graph.run{
+            targets => Some(Array["compile"]),
+            inputs => Map[
+              "compile" => (tx: mutable SKStore.TxContext) ~> {
+                tx.set(
+                  SKStore.EHandle(
+                    SKStore.SID::keyType,
+                    SKStore.StringFile::type,
+                    kGsInDir,
+                  ),
+                  SKStore.SID("src"),
+                  SKStore.StringFile(joined),
+                )
+              },
+            ],
+          };
+          compiled = ctx.graph.read("compile", snap -> {
+            SKStore.EHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              kGsOutDir,
+            ).unsafeGet(snap, SKStore.SID("src")).value
+          });
+          Success(
+            JSON.Object[
+              "output" => JSON.String(outPath),
+              "compiled" => JSON.String(compiled),
+              "db" => JSON.String(ctx.resource("db")),
+              "cache" => JSON.String(ctx.resource("cache")),
+            ],
+          )
+        },
+      )
+      .defaultOperation("build")
+      .build();
+
+    // 1. Default operation + positional args + short flag `-o`.
+    (code1, out1) = svc.runCliArgs(Array["foo.sk", "bar.sk", "-o", "mybin"]);
+    T.expectEq(code1, 0);
+    obj1 = JSON.decode(out1).expectMap();
+    T.expectEq(obj1["output"].expectString(), "mybin");
+    T.expectEq(obj1["compiled"].expectString(), "compiled:foo.sk,bar.sk");
+    T.expectEq(obj1["db"].expectString(), "h-db");
+    T.expectEq(obj1["cache"].expectString(), "h-cache");
+
+    // Resources were acquired in declaration order and released in strict LIFO order.
+    T.expectEq(
+      FileSystem.readTextFile(logPath),
+      "acq:db\nacq:cache\nrel:cache:h-cache\nrel:db:h-db\n",
+    );
+
+    // 2. Explicit subcommands including leading global flags (`--one-shot`, `--slot`, `--state-db`).
+    (codeV, outV) = svc.runCliArgs(Array["--one-shot", "version"]);
+    T.expectEq(codeV, 0);
+    T.expectEq(
+      JSON.decode(outV).expectMap()["version"].expectString(),
+      "0.1.0",
+    );
+
+    (codeO, outO) = svc.runCliArgs(
+      Array["--state-db", Path.join(tmpDir, "s.db"), "openapi"],
+    );
+    T.expectEq(codeO, 0);
+    T.expectEq(
+      JSON.decode(outO).expectMap()["openapi"].expectString(),
+      "3.1.0",
+    );
+
+    (codeH, outH) = svc.runCliArgs(Array["--slot", "s1", "--help"]);
+    T.expectEq(codeH, 0);
+    T.expectTrue(outH.contains("mini-skc"));
+
+    // 3. HTTP dispatch (health, openapi, build, 400 validation error, 503 after close).
+    rt = svc.openRuntime{oneShot => true};
+    try {
+      T.expectEq(rt.dispatchHttp("GET", "/health").status, 200);
+      T.expectEq(rt.dispatchHttp("GET", "/openapi.json").status, 200);
+      respOk = rt.dispatchHttp(
+        "POST",
+        "/build",
+        `{"files":["x.sk"],"output":"x.bin"}`,
+      );
+      T.expectEq(respOk.status, 200);
+      T.expectEq(
+        JSON.decode(respOk.body).expectMap()["compiled"].expectString(),
+        "compiled:x.sk",
+      );
+      respBad = rt.dispatchHttp("POST", "/build", `{}`);
+      T.expectEq(respBad.status, 400)
+    } finally {
+      rt.close()
+    };
+    T.expectEq(rt.dispatchHttp("GET", "/health").status, 503);
+    syncThrew = false;
+    try {
+      _ = rt.syncEnvStage()
+    } catch {
+    | _ -> !syncThrew = true
+    };
+    T.expectTrue(syncThrew)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testGraphServiceHttpQueryStringAndSharedOpenApiPath(): void {
+  svc = Skapi.GraphServiceBuilder::create("items", "1.0.0", "Items service")
+    .query(
+      "list_items",
+      "Search items",
+      Array[
+        Skapi.ParamSpec{
+          name => "q",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Query",
+        },
+        Skapi.ParamSpec{
+          name => "limit",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(10)),
+          description => "Max items",
+        },
+      ],
+      untracked (_ctx, params) ~>
+        Success(
+          JSON.Object[
+            "q" => JSON.String(params.getString("q")),
+            "limit" => JSON.IntNumber(params.getInt("limit")),
+          ],
+        )
+      ,
+    ){httpMethod => "GET", httpPath => Some("/items")}
+    .mutation(
+      "create_item",
+      "Create item",
+      Array[
+        Skapi.ParamSpec{
+          name => "name",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Item name",
+        },
+      ],
+      untracked (_ctx, params) ~>
+        Success(JSON.Object["created" => JSON.String(params.getString("name"))])
+      ,
+    ){httpMethod => "POST", httpPath => Some("/items")}
+    .build();
+
+  // OpenAPI merges both GET and POST under `/items`.
+  spec = JSON.decode(svc.openApiJson()).expectMap();
+  itemsPath = spec["paths"].expectMap()["/items"].expectMap();
+  T.expectTrue(itemsPath.containsKey("get"));
+  T.expectTrue(itemsPath.containsKey("post"));
+
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    respGet = rt.dispatchHttp("GET", "/items?q=hello%20world&limit=3");
+    T.expectEq(respGet.status, 200);
+    getObj = JSON.decode(respGet.body).expectMap();
+    T.expectEq(getObj["q"].expectString(), "hello world");
+    T.expectEq(getObj["limit"].expectInt(), 3);
+
+    respPost = rt.dispatchHttp("POST", "/items", `{"name":"widget"}`);
+    T.expectEq(respPost.status, 200);
+    T.expectEq(
+      JSON.decode(respPost.body).expectMap()["created"].expectString(),
+      "widget",
+    )
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+untracked fun testGraphServiceResourceRollbackAndThrowingRelease(): void {
+  tmpDir = `/tmp/sk-skapi-rb-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  logPath = Path.join(tmpDir, "rb.log");
+  try {
+    svc = Skapi.GraphServiceBuilder::create("rb", "0.1.0", "Rollback test")
+      .withResource(
+        "first",
+        untracked () ~> {
+          FileSystem.appendTextFile(logPath, "acq:first\n");
+          "h1"
+        },
+        untracked _h ~> FileSystem.appendTextFile(logPath, "rel:first\n"),
+      )
+      .withResource(
+        "second",
+        untracked () ~> {
+          FileSystem.appendTextFile(logPath, "acq:second\n");
+          "h2"
+        },
+        untracked _h ~> {
+          FileSystem.appendTextFile(logPath, "rel:second:throw\n");
+          invariant_violation("release boom")
+        },
+      )
+      .withResource(
+        "third",
+        untracked () ~> {
+          FileSystem.appendTextFile(logPath, "acq:third:fail\n");
+          invariant_violation("acquire boom")
+        },
+        untracked _h ~> FileSystem.appendTextFile(logPath, "rel:third\n"),
+      )
+      .query("ping", "Ping", Array[], untracked (_ctx, _p) ~>
+        Success(JSON.String("pong"))
+      )
+      .build();
+
+    // Primary acquire error is preserved, and `first` is still released even
+    // though `second.release` throws.
+    caught = "";
+    try {
+      _ = svc.openRuntime{oneShot => true}
+    } catch {
+    | exn -> !caught = exn.getMessage()
+    };
+    T.expectTrue(caught.contains("acquire boom"));
+    T.expectEq(
+      FileSystem.readTextFile(logPath),
+      "acq:first\nacq:second\nacq:third:fail\nrel:second:throw\nrel:first\n",
+    );
+
+    // CLI boundary catches runtime open failures and returns exit code 1.
+    (code, out) = svc.runCliArgs(Array["ping"]);
+    T.expectEq(code, 1);
+    T.expectTrue(out.contains("acquire boom"))
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testGraphServiceDenyByDefaultEnvAndReactiveStage(): void {
+  // 1. Deny-by-default when `.withEnv(...)` is not called.
+  noEnvSvc = Skapi.GraphServiceBuilder::create("noenv", "0.1.0", "No env")
+    .query("leak", "Attempt undeclared env", Array[], untracked (ctx, _p) ~>
+      Success(JSON.String(ctx.env("PATH", "")))
+    )
+    .build();
+  rtNoEnv = noEnvSvc.openRuntime{oneShot => true};
+  try {
+    resp = rtNoEnv.dispatchHttp("GET", "/leak");
+    T.expectEq(resp.status, 500);
+    T.expectTrue(resp.body.contains("undeclared env var"))
+  } finally {
+    rtNoEnv.close()
+  };
+
+  // 2. Allowlisted env var is readable and propagated into `kGraphEnvStageId`.
+  envSvc = Skapi.GraphServiceBuilder::create("envsvc", "0.1.0", "Env service")
+    .withEnv(Array["PATH"])
+    .stage(
+      "reader",
+      (g, ups) ~> {
+        mEnv = g.mountFeed(
+          kGsEnvMountDir,
+          ups[Skapi.kGraphEnvStageId],
+          SKStore.FeedHandle(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            Skapi.kGraphEnvFeedDir,
+          ),
+        );
+        _ = g.map(
+          mEnv,
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          kGsEnvOutDir,
+          (_r, w, k, vs) ~>
+            w.set(k, SKStore.StringFile(`env:${vs.first.value}`))
+          ,
+        )
+      },
+      Array[
+        SKStore.StageFeedMount{
+          upstreamStage => Skapi.kGraphEnvStageId,
+          sourceFeed => Skapi.kGraphEnvFeedDir,
+          mountName => kGsEnvMountDir,
+        },
+      ],
+    )
+    .query("check", "Check env", Array[], untracked (ctx, _p) ~> {
+      _ = ctx.graph.run{targets => Some(Array["reader"])};
+      hasPath = ctx.graph.read("reader", snap ->
+        if (
+          SKStore.EHandle(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            kGsEnvOutDir,
+          )
+            .unsafeMaybeGet(snap, SKStore.SID("PATH"))
+            .isSome()
+        ) {
+          "yes"
+        } else {
+          "no"
+        }
+      );
+      Success(
+        JSON.Object[
+          "nonEmpty" => JSON.Bool(!ctx.env("PATH", "").isEmpty()),
+          "stageSawPath" => JSON.String(hasPath),
+        ],
+      )
+    })
+    .build();
+  rtEnv = envSvc.openRuntime{oneShot => true};
+  try {
+    resp = rtEnv.dispatchHttp("GET", "/check");
+    T.expectEq(resp.status, 200);
+    obj = JSON.decode(resp.body).expectMap();
+    T.expectTrue(obj["nonEmpty"].expectBool());
+    T.expectEq(obj["stageSawPath"].expectString(), "yes")
+  } finally {
+    rtEnv.close()
+  }
+}
+
+@test
+fun testGraphServiceBuildValidations(): void {
+  expectThrows = (fn: () -> void) -> {
+    threw = false;
+    try {
+      fn()
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw)
+  };
+  noop = untracked (
+    _ctx: mutable Skapi.GraphServiceContext,
+    _p: Skapi.Params,
+  ) ~>
+    Success(JSON.Null());
+
+  // Reserved operation name `openapi`.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query("openapi", "bad", Array[], noop)
+      .build()
+  });
+
+  // Reserved route `GET /health`.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query("h", "bad", Array[], noop){httpPath => Some("/health")}
+      .build()
+  });
+
+  // Duplicate HTTP route.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query("a", "a", Array[], noop){httpPath => Some("/dup")}
+      .query("b", "b", Array[], noop){httpPath => Some("/dup")}
+      .build()
+  });
+
+  // Duplicate resource name.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .withResource("db", untracked () ~> "1", untracked _ ~> void)
+      .withResource("db", untracked () ~> "2", untracked _ ~> void)
+      .build()
+  });
+
+  // Positional PBool rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "flag",
+            kind => Skapi.PBool(),
+            positional => true,
+            description => "bad",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Invalid short flag (`-h` / multi-char) rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "x",
+            kind => Skapi.PString(),
+            short => Some("h"),
+            description => "bad",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Param colliding with global `--state-db` rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "state-db",
+            kind => Skapi.PString(),
+            description => "bad",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Positional + short flag rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "file",
+            kind => Skapi.PString(),
+            positional => true,
+            short => Some("f"),
+            description => "bad",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Boolean `--no-<name>` negation alias collision rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "cache",
+            kind => Skapi.PBool(),
+            description => "enable cache",
+          },
+          Skapi.ParamSpec{
+            name => "no-cache",
+            kind => Skapi.PString(),
+            description => "collides with --no-cache",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Variadic positional before another positional rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "files",
+            kind => Skapi.PStringArray(),
+            positional => true,
+            description => "files",
+          },
+          Skapi.ParamSpec{
+            name => "out",
+            kind => Skapi.PString(),
+            positional => true,
+            description => "unreachable",
+          },
+        ],
+        noop,
+      )
+      .build()
+  });
+
+  // Required positional after optional/defaulted positional rejected.
+  expectThrows(() -> {
+    _ = Skapi.GraphServiceBuilder::create("s", "1", "d")
+      .query(
+        "op",
+        "op",
+        Array[
+          Skapi.ParamSpec{
+            name => "opt",
+            kind => Skapi.PString(),
+            positional => true,
+            defaultValue => Some(JSON.String("def")),
+            description => "optional",
+          },
+          Skapi.ParamSpec{
+            name => "req",
+            kind => Skapi.PString(),
+            positional => true,
+            required => true,
+            description => "required",
+          },
+        ],
+        noop,
+      )
+      .build()
+  })
+}
+
+@test
+untracked fun testGraphServiceGlobalFlagsPositionalsAndSlotIsolation(): void {
+  // 1. Global valued flags (`--slot`, `--state-db`) before/after subcommand
+  //    and dangling `--state-db` with `defaultOperation`.
+  svc = Skapi.GraphServiceBuilder::create("gflags", "0.1.0", "Global flags")
+    .mutation(
+      "build",
+      "Build",
+      Array[
+        Skapi.ParamSpec{
+          name => "src",
+          kind => Skapi.PString(),
+          positional => true,
+          required => true,
+          description => "Primary source",
+        },
+        Skapi.ParamSpec{
+          name => "extra",
+          kind => Skapi.PString(),
+          positional => true,
+          description => "Optional second positional",
+        },
+      ],
+      untracked (_ctx, params) ~>
+        Success(
+          JSON.Object[
+            "src" => JSON.String(params.getString("src")),
+            "hasExtra" => JSON.Bool(params.maybeGetString("extra").isSome()),
+          ],
+        )
+      ,
+    )
+    .defaultOperation("build")
+    .build();
+
+  // `build --slot dev a.sk` must NOT treat `dev` as a positional.
+  (c1, out1) = svc.runCliArgs(Array["build", "--slot", "dev", "a.sk"]);
+  T.expectEq(c1, 0);
+  obj1 = JSON.decode(out1).expectMap();
+  T.expectEq(obj1["src"].expectString(), "a.sk");
+  T.expectFalse(obj1["hasExtra"].expectBool());
+
+  // `--slot build build a.sk` must NOT mistake `--slot`'s value `build` for the subcommand.
+  (c2, out2) = svc.runCliArgs(Array["--slot", "build", "build", "a.sk"]);
+  T.expectEq(c2, 0);
+  obj2 = JSON.decode(out2).expectMap();
+  T.expectEq(obj2["src"].expectString(), "a.sk");
+  T.expectFalse(obj2["hasExtra"].expectBool());
+
+  // Dangling `--state-db` must report a missing-value error instead of consuming `build`.
+  (c3, out3) = svc.runCliArgs(Array["--state-db"]);
+  T.expectEq(c3, 1);
+  T.expectTrue(out3.startsWith("error:"));
+
+  // 2. Shared `stateDb` slotPrefix isolation between ("compiler", Some("debug"))
+  //    and ("compiler_debug", None()).
+  tmpDir = `/tmp/sk-skapi-slotiso-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Path.join(tmpDir, "shared.db");
+  try {
+    makeSvc = (svcName: String) ->
+      Skapi.GraphServiceBuilder::create(svcName, "0.1.0", "Slot iso")
+        .stage("s", (g, _) ~> {
+          _ = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            kGsInDir,
+            Array[],
+          )
+        })
+        .mutation(
+          "put",
+          "Put value",
+          Array[
+            Skapi.ParamSpec{
+              name => "v",
+              kind => Skapi.PString(),
+              required => true,
+              description => "val",
+            },
+          ],
+          untracked (ctx, p) ~> {
+            v = p.getString("v");
+            _ = ctx.graph.run{
+              targets => Some(Array["s"]),
+              inputs => Map[
+                "s" => (tx: mutable SKStore.TxContext) ~> {
+                  tx.set(
+                    SKStore.EHandle(
+                      SKStore.SID::keyType,
+                      SKStore.StringFile::type,
+                      kGsInDir,
+                    ),
+                    SKStore.SID("k"),
+                    SKStore.StringFile(v),
+                  )
+                },
+              ],
+            };
+            Success(JSON.String(v))
+          },
+        )
+        .query("get", "Get value", Array[], untracked (ctx, _p) ~> {
+          _ = ctx.graph.run{targets => Some(Array["s"])};
+          val = ctx.graph.read("s", snap ->
+            SKStore.EHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              kGsInDir,
+            )
+              .unsafeMaybeGet(snap, SKStore.SID("k"))
+              .map(f -> f.value)
+              .default("")
+          );
+          Success(JSON.String(val))
+        })
+        .build();
+
+    svcA = makeSvc("compiler");
+    svcB = makeSvc("compiler_debug");
+
+    (ca1, _) = svcA.runCliArgs(
+      Array["--state-db", dbPath, "--slot", "debug", "put", "--v", "fromA"],
+    );
+    T.expectEq(ca1, 0);
+    (cb1, _) = svcB.runCliArgs(
+      Array["--state-db", dbPath, "put", "--v", "fromB"],
+    );
+    T.expectEq(cb1, 0);
+
+    (ca2, outA) = svcA.runCliArgs(
+      Array["--state-db", dbPath, "--slot", "debug", "get"],
+    );
+    T.expectEq(ca2, 0);
+    T.expectEq(JSON.decode(outA).expectString(), "fromA");
+
+    (cb2, outB) = svcB.runCliArgs(Array["--state-db", dbPath, "get"]);
+    T.expectEq(cb2, 0);
+    T.expectEq(JSON.decode(outB).expectString(), "fromB")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testGraphServiceEmptyArgvDefaultOpCloseMaskingAndEnvPurge(): void {
+  // 1. Empty argv and global-flags-only argv route to `defaultOperation`.
+  defSvc = Skapi.GraphServiceBuilder::create("def", "0.1.0", "Default op test")
+    .query("status", "Status", Array[], untracked (_ctx, _p) ~>
+      Success(JSON.String("ready"))
+    )
+    .defaultOperation("status")
+    .build();
+  (cEmpty, outEmpty) = defSvc.runCliArgs(Array[]);
+  T.expectEq(cEmpty, 0);
+  T.expectEq(JSON.decode(outEmpty).expectString(), "ready");
+  (cFlagOnly, outFlagOnly) = defSvc.runCliArgs(Array["--one-shot"]);
+  T.expectEq(cFlagOnly, 0);
+  T.expectEq(JSON.decode(outFlagOnly).expectString(), "ready");
+
+  // 2. Primary operation error is preserved when `rt.close()` also throws.
+  errSvc = Skapi.GraphServiceBuilder::create("err", "0.1.0", "Error test")
+    .withResource(
+      "r",
+      untracked () ~> "h",
+      untracked _ ~> invariant_violation("close boom"),
+    )
+    .query("fail_res", "Returns Failure", Array[], untracked (_ctx, _p) ~>
+      Failure(Skapi.ServiceError::badRequest("primary failure"))
+    )
+    .query("throw_op", "Throws", Array[], untracked (_ctx, _p) ~>
+      invariant_violation("primary throw")
+    )
+    .query("ok_op", "Succeeds", Array[], untracked (_ctx, _p) ~>
+      Success(JSON.String("ok"))
+    )
+    .build();
+  (cFail, outFail) = errSvc.runCliArgs(Array["fail_res"]);
+  T.expectEq(cFail, 1);
+  T.expectTrue(outFail.contains("primary failure"));
+  (cThrow, outThrow) = errSvc.runCliArgs(Array["throw_op"]);
+  T.expectEq(cThrow, 1);
+  T.expectTrue(outThrow.contains("primary throw"));
+  (cOk, outOk) = errSvc.runCliArgs(Array["ok_op"]);
+  T.expectEq(cOk, 1);
+  T.expectTrue(outOk.contains("close boom"));
+
+  // 3. Shrinking allowlist on persistent `--state-db` purges stale env keys.
+  tmpDir = `/tmp/sk-skapi-envpurge-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Path.join(tmpDir, "state.db");
+  try {
+    svc1 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
+      .withEnv(Array["PATH"])
+      .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
+        Success(JSON.Null())
+      )
+      .build();
+    rt1 = svc1.openRuntime{stateDb => Some(dbPath)};
+    try {
+      T.expectTrue(
+        rt1.graph.read(Skapi.kGraphEnvStageId, s ->
+          SKStore.EHandle(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            Skapi.kGraphEnvDir,
+          )
+            .unsafeMaybeGet(s, SKStore.SID("PATH"))
+            .isSome()
+        ),
+      )
+    } finally {
+      rt1.close()
+    };
+
+    svc2 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
+      .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
+        Success(JSON.Null())
+      )
+      .build();
+    rt2 = svc2.openRuntime{stateDb => Some(dbPath)};
+    try {
+      T.expectFalse(
+        rt2.graph.read(Skapi.kGraphEnvStageId, s ->
+          SKStore.EHandle(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            Skapi.kGraphEnvDir,
+          )
+            .unsafeMaybeGet(s, SKStore.SID("PATH"))
+            .isSome()
+        ),
+      )
+    } finally {
+      rt2.close()
+    }
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;
