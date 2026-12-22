@@ -349,7 +349,7 @@ module end;
       Path.join(tmp, "bad.sklib"),
       extra_sk,
     ],
-    env => Map["SKARGO_BIN" => "skc"],
+    env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(lib_dir),
   }.fromSuccess();
   T.expectFalse(
@@ -369,7 +369,7 @@ module end;
       "-o",
       Path.join(tmp, "bad_name.sklib"),
     ],
-    env => Map["SKARGO_BIN" => "skc"],
+    env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(lib_dir),
   }.fromSuccess();
   T.expectFalse(
@@ -400,7 +400,7 @@ module end;
       app_bin,
       app_src,
     ],
-    env => Map["SKARGO_BIN" => "skc"],
+    env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
   }.fromSuccess();
   T.expectTrue(c.success(), `consumer skc failed:\n${c.stdout}\n${c.stderr}`);
   r = System.popen{
@@ -691,7 +691,11 @@ module end;
   try {
     p_test = System.popen{
       args => Array[skargo, "test"],
-      env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+      env => Map[
+        "SKARGO_BIN" => "skargo",
+        "SKTEST_FILTERS" => "",
+        "SKC_COMPILE_WORKERS" => "2",
+      ],
       cwd => Some(root_dir),
     }.fromSuccess();
     T.expectTrue(
@@ -1273,8 +1277,17 @@ module end;
   );
 
   try {
+    target_dir = Path.join(tmp, "target");
     b_dep = System.popen{
-      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      args => Array[
+        skargo,
+        "build",
+        "--lib",
+        "--target-dir",
+        target_dir,
+        "--out-dir",
+        out_dir,
+      ],
       env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(cdep_dir),
     }.fromSuccess();
@@ -1284,7 +1297,15 @@ module end;
     );
 
     b_wrap = System.popen{
-      args => Array[skargo, "build", "--lib", "--out-dir", out_dir],
+      args => Array[
+        skargo,
+        "build",
+        "--lib",
+        "--target-dir",
+        target_dir,
+        "--out-dir",
+        out_dir,
+      ],
       env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
       cwd => Some(wrap_dir),
     }.fromSuccess();
@@ -1318,7 +1339,7 @@ module end;
         app_bin,
         app_src,
       ],
-      env => Map["SKARGO_BIN" => "skc"],
+      env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
     }.fromSuccess();
     T.expectTrue(
       c.success(),
@@ -1561,7 +1582,7 @@ module end;
         app_bin,
         app_src,
       ],
-      env => Map["SKARGO_BIN" => "skc"],
+      env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
     }.fromSuccess();
     T.expectTrue(
       c.success(),
@@ -1795,7 +1816,7 @@ untracked fun test_sklib_add_static_library_disambiguates_members_and_keeps_obj(
         lib_b,
         Path.join(tmp, "lib.sk"),
       ],
-      env => Map["SKARGO_BIN" => "skc"],
+      env => Map["SKARGO_BIN" => "skc", "SKC_COMPILE_WORKERS" => "2"],
     }.fromSuccess();
     T.expectTrue(
       p_skc.success(),

@@ -16,7 +16,7 @@ private fun run_skargo(
 ): (Bool, String, String) {
   p = Posix.Popen::create{
     args => Array[skargo].concat(args),
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(cwd),
     stdout => true,
     stderr => true,
@@ -26,26 +26,11 @@ private fun run_skargo(
   (p.wait().success(), out, err)
 }
 
-// `skargo build --no-link` must emit IR units without producing a linked binary
-// in target/ or --out-dir, still build/run build scripts and .sklib deps, and
-// allow a subsequent normal build in the same target dir to link cleanly.
-@test
-fun test_no_link_build_and_recovery(): void {
-  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-    print_string(
-      "skipping: merged-mode only, run `skargo test` in the dev profile",
-    );
-    return void
-  };
-
-  skargo = Environ.current_exe();
-  root = Path.join(kManifestDir, "target", "it-no-link");
+private fun setup_no_link_fixture(root: String): String {
   _ = system(`rm -rf ${root}`);
 
   dep_dir = Path.join(root, "dep");
   app_dir = Path.join(root, "app");
-  out_dir = Path.join(root, "out");
-  target_dir = Path.join(root, "target");
   write_file(
     Path.join(dep_dir, "Skargo.toml"),
     `[package]\nname = "nolink_dep"\nversion = "0.1.0"\n`,
@@ -62,6 +47,26 @@ fun test_no_link_build_and_recovery(): void {
     Path.join(app_dir, "src/main.sk"),
     "module NoLinkApp;\nuntracked fun main(): void {\n  print_raw(NoLinkDep.msg())\n}\nmodule end;\n",
   );
+  app_dir
+}
+
+// `skargo build --release --one-shot --no-link` must emit IR units without
+// producing a linked binary in target/ or --out-dir, still build/run deps, and
+// allow a subsequent normal build in the same target dir to link cleanly.
+@test
+fun test_no_link_one_shot_release_and_recovery(): void {
+  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
+    print_string(
+      "skipping: merged-mode only, run `skargo test` in the dev profile",
+    );
+    return void
+  };
+
+  skargo = Environ.current_exe();
+  root = Path.join(kManifestDir, "target", "it-no-link-release");
+  app_dir = setup_no_link_fixture(root);
+  out_dir = Path.join(root, "out");
+  target_dir = Path.join(root, "target");
 
   // 1. One-shot --no-link build: emits IR under deps/ without linking or exporting.
   (ok1, _, err1) = run_skargo(
@@ -128,9 +133,26 @@ fun test_no_link_build_and_recovery(): void {
   run_res = System.subprocess(Array[exported]).fromSuccess();
   T.expectEq(run_res.stdout, "ok");
 
-  // 3. Incremental --no-link build followed by normal incremental build recovers.
+  _ = system(`rm -rf ${root}`)
+}
+
+// Incremental `skargo build --no-link` must skip linking while allowing a
+// subsequent normal incremental build in the same target dir to link cleanly.
+@test
+fun test_no_link_incremental_dev_and_recovery(): void {
+  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
+    print_string(
+      "skipping: merged-mode only, run `skargo test` in the dev profile",
+    );
+    return void
+  };
+
+  skargo = Environ.current_exe();
+  root = Path.join(kManifestDir, "target", "it-no-link-incremental");
+  app_dir = setup_no_link_fixture(root);
   inc_target = Path.join(root, "target-inc");
-  (ok3, _, err3) = run_skargo(
+
+  (ok1, _, err1) = run_skargo(
     skargo,
     Array[
       "build",
@@ -142,16 +164,16 @@ fun test_no_link_build_and_recovery(): void {
     ],
     app_dir,
   );
-  T.expectTrue(ok3, `incremental --no-link build failed:\n${err3}`);
+  T.expectTrue(ok1, `incremental --no-link build failed:\n${err1}`);
   T.expectFalse(
     FileSystem.exists(Path.join(inc_target, "host/dev/nolink_app")),
   );
-  (ok4, _, err4) = run_skargo(
+  (ok2, _, err2) = run_skargo(
     skargo,
     Array["build", "--bin", "nolink_app", "--target-dir", inc_target],
     app_dir,
   );
-  T.expectTrue(ok4, `incremental recovery build failed:\n${err4}`);
+  T.expectTrue(ok2, `incremental recovery build failed:\n${err2}`);
   inc_bin = Path.join(inc_target, "host/dev/nolink_app");
   T.expectTrue(FileSystem.exists(inc_bin));
   T.expectEq(System.subprocess(Array[inc_bin]).fromSuccess().stdout, "ok");

@@ -235,8 +235,8 @@ def test_package_steps_and_skargo_override() -> None:
     skargo = gp.build_pkg_step(
         "skiplang/skargo", "skargo", "tests", candidate=True, image=img
     )
-    assert skargo["label"] == ":package: skargo (%n/%t)"
-    assert skargo["parallelism"] == 2
+    assert skargo["label"] == ":package: skargo"
+    assert "parallelism" not in skargo
     assert skargo["depends_on"] == ["compiler", "compiler-aux"]
     assert gp.WORKSPACE_ARCHIVE in skargo["command"]
     assert gp.COMPILER_AUX_WORKSPACE_ARCHIVE in skargo["command"]
