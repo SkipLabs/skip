@@ -34,6 +34,132 @@ private class CreateViewAlreadyExistsNoop() extends Exception {
 
 const kCatalogStageId: String = "catalog";
 
+class StageDiff{
+  name: String,
+  isReset: Bool,
+  tick: SKStore.Tick,
+  changes: Array<(RowKey, Array<RowValues>)>,
+}
+
+private fun formatCValueCsv(vOpt: ?CValue): String {
+  vOpt match {
+  | None() -> ""
+  | Some(CInt(i)) -> i.toString()
+  | Some(CFloat(f)) -> f.toString()
+  | Some(CString(s)) -> SKCSV.escapeString(s)
+  | Some(CJSON(j)) -> SKCSV.escapeString(j.prettyPrint())
+  | Some(CType _) ->
+    error(0, "CType values are not supported in CSV diff replication")
+  }
+}
+
+private fun formatRowCsv(rv: RowValues): String {
+  rv.values.map(formatCValueCsv).join(",")
+}
+
+fun formatDiffsAsCsv(diffs: readonly Map<String, StageDiff>): String {
+  lines = mutable Vector<String>[];
+  names = diffs.keys().collect(Array).sorted();
+  for (name in names) {
+    diff = diffs[name];
+    if (!diff.isReset && diff.changes.isEmpty()) continue;
+    lines.push(if (diff.isReset) `^!${name}` else `^${name}`);
+    for ((rk, rows) in diff.changes) {
+      if (rows.isEmpty()) {
+        lines.push(`0\t${formatRowCsv(rk.getRowValues())}`)
+      } else {
+        for (rv in rows) {
+          lines.push(`${rv.repeat}\t${formatRowCsv(rv)}`)
+        }
+      }
+    };
+    lines.push(`:${diff.tick.value}`)
+  };
+  if (lines.isEmpty()) "" else lines.join("\n") + "\n"
+}
+
+// Splits a CSV diff payload into logical records without breaking inside
+// double-quoted fields (handling backslash escapes like `\"` and `\\`) and
+// without stripping significant trailing spaces.
+private fun splitCsvDiffRecords(csvDiff: String): Array<String> {
+  records = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  inQuote = false;
+  escaped = false;
+  for (ch in csvDiff.chars()) {
+    if (inQuote) {
+      cur.push(ch);
+      if (escaped) {
+        !escaped = false
+      } else if (ch == '\\') {
+        !escaped = true
+      } else if (ch == '"') {
+        !inQuote = false
+      }
+    } else if (ch == '"') {
+      !inQuote = true;
+      cur.push(ch)
+    } else if (ch == '\n') {
+      if (!cur.isEmpty() && cur[cur.size() - 1] == '\r') {
+        _ = cur.pop()
+      };
+      records.push(String::fromChars(cur.toArray()));
+      cur.clear()
+    } else {
+      cur.push(ch)
+    }
+  };
+  if (inQuote) {
+    error(records.size() + 1, "Unterminated quoted string in CSV diff")
+  };
+  if (!cur.isEmpty()) {
+    if (cur[cur.size() - 1] == '\r') {
+      _ = cur.pop()
+    };
+    records.push(String::fromChars(cur.toArray()))
+  };
+  records.toArray()
+}
+
+private fun parseCsvRowLine(line: String): Array<P.Value> {
+  chars = (line + "\n").chars();
+  idx = 0;
+  next = () -> {
+    if (idx >= chars.size()) {
+      error(0, "Unexpected end of CSV diff row")
+    };
+    c = chars[idx];
+    !idx = idx + 1;
+    c
+  };
+  vals = mutable Vector<P.Value>[];
+  for (tok in SKCSV.lex(next)) {
+    vals.push(SKCSV.parseCSVValue(tok))
+  };
+  vals.toArray()
+}
+
+private fun coerceCsvValue(
+  ctx: mutable SKStore.Context,
+  pos: Int,
+  col: P.ColumnDefinition,
+  v: P.Value,
+): ?CValue {
+  (col.ty, v) match {
+  | (_, P.VNull()) -> None()
+  | (P.INTEGER(), P.VInt(i)) -> Some(CInt(i))
+  | (P.FLOAT(), P.VFloat(f)) -> Some(CFloat(f))
+  | (P.FLOAT(), P.VInt(i)) -> Some(CFloat(i.toFloat()))
+  | (P.TEXT(), P.VString(s)) -> Some(CString(s))
+  | (P.TEXT(), P.VInt(i)) -> Some(CString(i.toString()))
+  | (P.TEXT(), P.VFloat(f)) -> Some(CString(f.toString()))
+  | (P.JSON(), P.VString(s)) -> Some(CJSON(decodeJSON(ctx, s)))
+  | (P.JSON(), P.VJSON(s)) -> Some(CJSON(decodeJSON(ctx, s)))
+  | _ ->
+    error(pos, `Type mismatch in CSV diff for column '${col.name.origName}'`)
+  }
+}
+
 fun tableStageId(tableName: String): String {
   `table/${tableName.lowercase()}`
 }
@@ -2409,6 +2535,276 @@ mutable class SqlContextGraph private {
     } catch {
     | exn ->
       fkOpt.each(fk -> if (fk.isOpen()) fk.discard());
+      exn match {
+      | err @ Error _ -> Failure(err)
+      | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+      | _ -> throw exn
+      }
+    }
+  }
+
+  // Reads incremental FeedDir deltas across multiple tables and/or lazy
+  // reactive views atomically in a single `readMany` pin. Any referenced
+  // reactive views are lazily synced in O(|delta|) before reading.
+  mutable fun tailStages(
+    watermarks: readonly Map<String, SKStore.Tick>,
+  ): (Map<String, StageDiff>, Map<String, SKStore.Tick>) {
+    this.syncKnownStagesFromCatalog();
+    names = watermarks.keys().collect(Array).sorted();
+    reactiveToSync = mutable Vector<String>[];
+    stageIds = mutable Vector<String>[];
+    stageByName = mutable Map<String, String>[];
+
+    for (rawName in names) {
+      name = rawName.lowercase();
+      if (this.knownTables.contains(name)) {
+        sid = this.currentTableStageId(name);
+        stageIds.push(sid);
+        stageByName.set(rawName, sid)
+      } else if (this.knownReactiveViews.containsKey(name)) {
+        sid = this.currentViewStageId(name);
+        reactiveToSync.push(sid);
+        stageIds.push(sid);
+        stageByName.set(rawName, sid)
+      } else {
+        invariant_violation(`Unknown table or reactive view '${rawName}'`)
+      }
+    };
+
+    if (!reactiveToSync.isEmpty()) {
+      _ = this.graph.run{targets => Some(reactiveToSync.toArray())}
+    };
+
+    this.graph.readMany(stageIds.toArray(), snaps -> {
+      diffs = mutable Map<String, StageDiff>[];
+      nextWatermarks = mutable Map<String, SKStore.Tick>[];
+      for (rawName in names) {
+        name = rawName.lowercase();
+        since = watermarks[rawName];
+        snap = snaps[stageByName[rawName]];
+        curTick = snap.getTick();
+        dirName = SKStore.DirName::create("/" + name + "/");
+        (isReset, changedKeys) = snap.feedChangesAfter(dirName, since, true);
+        dir = snap.unsafeGetEagerDir(dirName);
+        changes = mutable Vector<(RowKey, Array<RowValues>)>[];
+        for (k in changedKeys) {
+          rk = RowKey::keyType(k);
+          rows = dir.getArrayRaw(k).map(RowValues::type);
+          changes.push((rk, rows))
+        };
+        diffs.set(
+          rawName,
+          StageDiff{
+            name,
+            isReset,
+            tick => curTick,
+            changes => changes.toArray(),
+          },
+        );
+        nextWatermarks.set(rawName, curTick)
+      };
+      (diffs.chill(), nextWatermarks.chill())
+    })
+  }
+
+  mutable fun diffStage(name: String, since: SKStore.Tick): StageDiff {
+    this.tailStages(Map[name => since]).i0[name]
+  }
+
+  // Parses a SKDB CSV diff payload (`^<table>` or `^!<table>` for reset
+  // snapshots, `<repeat>\t<csv_cols>`, `:<tick>`) outside any lock and commits
+  // per-table batches atomically on a `ContextGraphFork` scoped strictly to
+  // the touched `table/<name>` stages.
+  mutable fun applyCsvDiff(csvDiff: String): Result<Int, Error> {
+    // 1. Lock-free parse into ordered per-table sections (preserving reset
+    //    boundaries and section-level key overwrites).
+    sections = mutable Vector<
+      (String, Bool, mutable Vector<(Int, Array<P.Value>)>),
+    >[];
+    touchedSet = mutable Set<String>[];
+    hasAnyReset = false;
+    rowCount = 0;
+    curSectionIdx: ?Int = None();
+    lineNbr = 0;
+    parseErr: ?Error = None();
+    try {
+      for (line in splitCsvDiffRecords(csvDiff)) {
+        !lineNbr = lineNbr + 1;
+        if (!line.isEmpty()) {
+          if (line.startsWith("^")) {
+            rawHeader = line
+              .sub(line.getIter().forward(1), line.length() - 1)
+              .trim();
+            (isReset, tName) = if (rawHeader.startsWith("!")) {
+              (
+                true,
+                rawHeader
+                  .sub(rawHeader.getIter().forward(1), rawHeader.length() - 1)
+                  .trim()
+                  .lowercase(),
+              )
+            } else {
+              (false, rawHeader.lowercase())
+            };
+            touchedSet.insert(tName);
+            if (isReset) !hasAnyReset = true;
+            sections.push((tName, isReset, mutable Vector[]));
+            !curSectionIdx = Some(sections.size() - 1)
+          } else if (line == "!reset") {
+            curSectionIdx match {
+            | Some(idx) ->
+              tName = sections[idx].i0;
+              !hasAnyReset = true;
+              sections.push((tName, true, mutable Vector[]));
+              !curSectionIdx = Some(sections.size() - 1)
+            | None() ->
+              error(lineNbr, "'!reset' encountered before '^<table>' header")
+            }
+          } else if (line.startsWith(":")) {
+            void
+          } else {
+            secIdx = curSectionIdx match {
+            | Some(idx) -> idx
+            | None() ->
+              error(
+                lineNbr,
+                "CSV diff row encountered before '^<table>' header",
+              )
+            };
+            if (!line.contains("\t")) {
+              error(lineNbr, "Missing tab separator in CSV diff row")
+            };
+            (repStr, payload) = line.splitFirst("\t");
+            repeat = repStr.trim().toIntOption() match {
+            | Some(r) if (r >= 0) -> r
+            | _ ->
+              error(lineNbr, `Invalid repeat count '${repStr}' in CSV diff`)
+            };
+            vals = parseCsvRowLine(payload);
+            sections[secIdx].i2.push((repeat, vals));
+            !rowCount = rowCount + 1
+          }
+        }
+      }
+    } catch {
+    | err @ Error _ -> !parseErr = Some(err)
+    | exn -> throw exn
+    };
+    parseErr match {
+    | Some(err) -> return Failure(err)
+    | None() -> void
+    };
+
+    if (rowCount == 0 && !hasAnyReset) return Success(0);
+
+    this.syncKnownStagesFromCatalog();
+    touchedTables = touchedSet.toArray().sorted();
+    for (tName in touchedTables) {
+      if (!this.knownTables.contains(tName)) {
+        return Failure(SqlError(0, `Table not found: ${tName}`))
+      }
+    };
+
+    // Group ordered sections by table.
+    sectionsByTable = mutable Map<
+      String,
+      mutable Vector<(Bool, Array<(Int, Array<P.Value>)>)>,
+    >[];
+    for (tName in touchedTables) sectionsByTable.set(tName, mutable Vector[]);
+    for ((tName, isReset, secRows) in sections) {
+      sectionsByTable[tName].push((isReset, secRows.toArray()))
+    };
+
+    // 2. Atomic commit on a ContextGraphFork scoped strictly to touched tables.
+    targetStageIds = touchedTables.map(this.currentTableStageId);
+    fk = this.graph.fork{stages => Some(targetStageIds)};
+    try {
+      inputs = mutable Map<String, mutable SKStore.TxContext ~> void>[];
+      for (tName in touchedTables) {
+        tStage = this.currentTableStageId(tName);
+        tableSections = sectionsByTable[tName].toArray();
+        inputs.set(tStage, tx ~> {
+          ctx = tx.unsafeContext();
+          tDescr = getTable(ctx, 0, P.Name::create(tName));
+          tHandle = SKStore.EHandle(
+            RowKey::keyType,
+            RowValues::type,
+            tDescr.dirName,
+          );
+          dir = ctx.unsafeGetEagerDir(tDescr.dirName);
+          writerPath = SKStore.Path::gen(tDescr.dirName);
+          seenReset = false;
+          byKey = SortedMap<RowKey, Array<RowValues>>[];
+          for ((secReset, secRows) in tableSections) {
+            if (secReset) {
+              !seenReset = true;
+              !byKey = SortedMap[]
+            };
+            secByKey = SortedMap<RowKey, Array<RowValues>>[];
+            for ((repeat, vals) in secRows) {
+              if (vals.size() != tDescr.schema.size()) {
+                error(
+                  0,
+                  `Column count mismatch in CSV diff for table '${tName}': expected ${tDescr.schema.size()}, got ${vals.size()}`,
+                )
+              };
+              cvals = Array::fillBy(vals.size(), i ->
+                coerceCsvValue(ctx, 0, tDescr.schema[i], vals[i])
+              );
+              rv = RowValues::create(cvals, if (repeat == 0) 1 else repeat);
+              rk = RowKey::create(rv, tDescr.kinds);
+              if (repeat == 0) {
+                !secByKey = secByKey.set(rk, Array[])
+              } else {
+                prev = secByKey.maybeGet(rk).default(Array[]);
+                !secByKey = secByKey.set(rk, prev.concat(Array[rv]))
+              }
+            };
+            for (rk => rvs in secByKey) {
+              !byKey = byKey.set(rk, rvs)
+            }
+          };
+          clearEntries = mutable Vector<
+            (SKStore.Key, (SKStore.Path, SKStore.Path, Array<SKStore.File>)),
+          >[];
+          if (seenReset) {
+            for (ek in dir.keys()) {
+              for ((_, source, _) in dir.unsafeGetDataIterWithoutTombs(ek)) {
+                clearEntries.push((ek, (source, writerPath, Array[])))
+              }
+            }
+          } else {
+            for (rk => _ in byKey) {
+              for ((_, source, _) in dir.unsafeGetDataIterWithoutTombs(rk)) {
+                clearEntries.push((rk, (source, writerPath, Array[])))
+              }
+            }
+          };
+          if (!clearEntries.isEmpty()) {
+            dir.unsafeWriteArraySourceMany(ctx, clearEntries.iterator())
+          };
+          for (rk => rvs in byKey) {
+            if (!rvs.isEmpty()) {
+              tHandle.writeArray(ctx, rk, rvs)
+            }
+          };
+          ctx.update()
+        })
+      };
+      _ = fk.run{targets => Some(targetStageIds), inputs => inputs.chill()};
+      fk.merge{} match {
+      | Success(_) -> Success(rowCount)
+      | Failure(exn) ->
+        if (fk.isOpen()) fk.discard();
+        exn match {
+        | err @ Error _ -> Failure(err)
+        | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+        | _ -> throw exn
+        }
+      }
+    } catch {
+    | exn ->
+      if (fk.isOpen()) fk.discard();
       exn match {
       | err @ Error _ -> Failure(err)
       | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))

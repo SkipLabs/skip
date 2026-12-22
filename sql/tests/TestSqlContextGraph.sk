@@ -905,4 +905,267 @@ fun testSqlContextGraphReactiveViewDmlTransitiveDropAndIfNotExists(): void {
   }
 }
 
+@test
+fun testSqlContextGraphDiffAndTailWatermarks(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t1 (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);" +
+            "INSERT INTO t1 VALUES (1, 10, 5), (2, 10, 7);" +
+            "CREATE REACTIVE VIEW v1 AS SELECT k, SUM(v) AS total FROM t1 GROUP BY k;",
+        )
+        .isSuccess(),
+    );
+
+    // 1. Initial snapshot from Tick(0): isReset == true, all rows returned.
+    (diffs0, wm0) = db.tailStages(
+      Map["t1" => SKStore.Tick(0), "v1" => SKStore.Tick(0)],
+    );
+    T.expectTrue(diffs0["t1"].isReset);
+    T.expectEq(diffs0["t1"].changes.size(), 2);
+    T.expectTrue(diffs0["v1"].isReset);
+    T.expectEq(diffs0["v1"].changes.size(), 1);
+
+    // 2. No mutations -> incremental tail returns empty deltas.
+    (diffsEmpty, wm1) = db.tailStages(wm0);
+    T.expectFalse(diffsEmpty["t1"].isReset);
+    T.expectEq(diffsEmpty["t1"].changes.size(), 0);
+    T.expectFalse(diffsEmpty["v1"].isReset);
+    T.expectEq(diffsEmpty["v1"].changes.size(), 0);
+
+    // 3. Insert + Delete on t1 -> incremental FeedDir deltas on t1 and lazy v1.
+    T.expectTrue(
+      db
+        .evalSql(
+          "INSERT INTO t1 VALUES (3, 20, 9);" + "DELETE FROM t1 WHERE id = 1;",
+        )
+        .isSuccess(),
+    );
+    (diffs2, _wm2) = db.tailStages(wm1);
+    T.expectFalse(diffs2["t1"].isReset);
+    // 2 changed keys in t1: id=1 (deleted -> empty) and id=3 (inserted).
+    T.expectEq(diffs2["t1"].changes.size(), 2);
+    T.expectFalse(diffs2["v1"].isReset);
+    // 3 keys changed in v1: (10,12) removed, (10,7) inserted, (20,9) inserted!
+    T.expectEq(diffs2["v1"].changes.size(), 3)
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphReplicationRoundTrip(): void {
+  src = SKDB.SqlContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => `skdb_cg_repl_src_${Ksuid::create()}_`,
+  };
+  dst = SKDB.SqlContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => `skdb_cg_repl_dst_${Ksuid::create()}_`,
+  };
+  try {
+    schema =
+      "CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT, v INTEGER);" +
+      "CREATE TABLE t2 (id INTEGER PRIMARY KEY, score INTEGER);";
+    T.expectTrue(src.evalSql(schema).isSuccess());
+    T.expectTrue(dst.evalSql(schema).isSuccess());
+    T.expectTrue(
+      dst
+        .evalSql(
+          "CREATE REACTIVE VIEW dst_sum AS SELECT SUM(v) AS total FROM t1;",
+        )
+        .isSuccess(),
+    );
+
+    // Round 1: Initial inserts on src -> replicate to dst via CSV diff.
+    T.expectTrue(
+      src
+        .evalSql(
+          "INSERT INTO t1 VALUES (1, 'alice', 10), (2, 'bob', 25);" +
+            "INSERT INTO t2 VALUES (1, 100);",
+        )
+        .isSuccess(),
+    );
+    (d1, wm1) = src.tailStages(
+      Map["t1" => SKStore.Tick(0), "t2" => SKStore.Tick(0)],
+    );
+    csv1 = SKDB.formatDiffsAsCsv(d1);
+    T.expectEq(dst.applyCsvDiff(csv1).fromSuccess(), 3);
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(1), Some(10)], Array[Some(2), Some(25)]],
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id, score FROM t2 ORDER BY id;")),
+      Array[Array[Some(1), Some(100)]],
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT total FROM dst_sum;")),
+      Array[Array[Some(35)]],
+    );
+
+    // Round 2: Incremental DELETE + UPDATE + INSERT on src -> replicate delta.
+    T.expectTrue(
+      src
+        .evalSql(
+          "DELETE FROM t1 WHERE id = 1;" +
+            "UPDATE t1 SET v = 40 WHERE id = 2;" +
+            "INSERT INTO t1 VALUES (3, 'carol', 15);" +
+            "INSERT INTO t2 VALUES (2, 200);",
+        )
+        .isSuccess(),
+    );
+    (d2, _wm2) = src.tailStages(wm1);
+    csv2 = SKDB.formatDiffsAsCsv(d2);
+    T.expectTrue(dst.applyCsvDiff(csv2).isSuccess());
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(2), Some(40)], Array[Some(3), Some(15)]],
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id, score FROM t2 ORDER BY id;")),
+      Array[Array[Some(1), Some(100)], Array[Some(2), Some(200)]],
+    );
+    // Lazy reactive view on dst catches up automatically: 40 + 15 = 55.
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT total FROM dst_sum;")),
+      Array[Array[Some(55)]],
+    );
+
+    // Round 3: Multi-table diff batch with a type error on t2 MUST roll back t1!
+    badCsv = "^t1\n1\t99,\"dave\",999\n:99\n^t2\n1\t99,\"not_an_int\"\n:99\n";
+    T.expectTrue(dst.applyCsvDiff(badCsv).isFailure());
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id FROM t1 WHERE id = 99;")),
+      Array[],
+    )
+  } finally {
+    src.close();
+    dst.close()
+  }
+}
+
+@test
+fun testSqlContextGraphReplicationResetMultilineJsonAndMultiKey(): void {
+  src = SKDB.SqlContextGraph::create{};
+  dst = SKDB.SqlContextGraph::create{};
+  try {
+    schema = "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, meta JSON);";
+    T.expectTrue(src.evalSql(schema).isSuccess());
+    T.expectTrue(dst.evalSql(schema).isSuccess());
+
+    // Pre-populate dst with a stale row that does not exist on src.
+    T.expectTrue(
+      dst
+        .evalSql("INSERT INTO docs VALUES (99, 'stale', '{\"old\": true}');")
+        .isSuccess(),
+    );
+
+    // Insert multiline TEXT (with leading ^ and : on continuation lines and
+    // trailing spaces) plus JSON column on src.
+    T.expectTrue(
+      src
+        .evalSql(
+          "INSERT INTO docs VALUES (1, 'line1\n^fake_table\n:999\ntrail  ', '{\"a\": 1, \"b\": [2, 3]}');",
+        )
+        .isSuccess(),
+    );
+
+    // 1. Non-empty reset snapshot from Tick(0) must remove stale row 99 on dst
+    //    and preserve multiline TEXT + JSON faithfully.
+    (diffs0, _wm0) = src.tailStages(Map["docs" => SKStore.Tick(0)]);
+    T.expectTrue(diffs0["docs"].isReset);
+    csv0 = SKDB.formatDiffsAsCsv(diffs0);
+    T.expectTrue(csv0.startsWith("^!docs\n"));
+    T.expectTrue(dst.applyCsvDiff(csv0).isSuccess());
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id FROM docs ORDER BY id;")),
+      Array[Array[Some(1)]],
+    );
+    // Verify multiline text + trailing spaces + JSON round-tripped intact.
+    bodyOut = dst.evalSql("SELECT body FROM docs WHERE id = 1;").fromSuccess();
+    T.expectEq(
+      bodyOut[0].rows[0].values[0],
+      Some(SKDB.CString("line1\n^fake_table\n:999\ntrail  ")),
+    );
+    srcMetaOut = src
+      .evalSql("SELECT meta FROM docs WHERE id = 1;")
+      .fromSuccess();
+    dstMetaOut = dst
+      .evalSql("SELECT meta FROM docs WHERE id = 1;")
+      .fromSuccess();
+    T.expectEq(
+      dstMetaOut[0].rows[0].values[0],
+      srcMetaOut[0].rows[0].values[0],
+    );
+
+    // 2. Empty reset snapshot (after DELETE FROM docs) must clear dst too.
+    T.expectTrue(src.evalSql("DELETE FROM docs;").isSuccess());
+    (diffsEmptyReset, _) = src.tailStages(Map["docs" => SKStore.Tick(0)]);
+    T.expectTrue(diffsEmptyReset["docs"].isReset);
+    csvEmpty = SKDB.formatDiffsAsCsv(diffsEmptyReset);
+    T.expectTrue(dst.applyCsvDiff(csvEmpty).isSuccess());
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT id FROM docs;")),
+      Array<Array<?Int>>[],
+    );
+
+    // 3. Concatenated multi-section diffs for the same PK table overwrite
+    //    earlier sections rather than creating duplicate PK rows, and an
+    //    incremental section followed by a reset discards pre-reset rows.
+    T.expectTrue(
+      dst
+        .evalSql("CREATE TABLE kv (k INTEGER PRIMARY KEY, v INTEGER);")
+        .isSuccess(),
+    );
+    // Re-emitting the same key across two sections must overwrite (1 row, not 2).
+    T.expectTrue(
+      dst.applyCsvDiff("^kv\n1\t1,10\n:5\n^kv\n1\t1,10\n:6\n").isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT k, v FROM kv ORDER BY k;")),
+      Array[Array[Some(1), Some(10)]],
+    );
+    // Concatenated insert + update (delete old RowKey + insert new RowKey).
+    T.expectTrue(
+      dst
+        .applyCsvDiff("^kv\n1\t1,10\n:5\n^kv\n0\t1,10\n1\t1,20\n:8\n")
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT k, v FROM kv ORDER BY k;")),
+      Array[Array[Some(1), Some(20)]],
+    );
+    T.expectTrue(
+      dst.applyCsvDiff("^kv\n1\t1,99\n:9\n^!kv\n1\t2,200\n:10\n").isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT k, v FROM kv ORDER BY k;")),
+      Array[Array[Some(2), Some(200)]],
+    );
+    T.expectTrue(
+      dst.applyCsvDiff("^kv\n1\t3,300\n:11\n^!kv\n:12\n").isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT k, v FROM kv ORDER BY k;")),
+      Array<Array<?Int>>[],
+    );
+
+    // 4. Unterminated quoted string and missing tab separator return Failure
+    //    cleanly (no OutOfBounds panic and no silent NULL insert).
+    T.expectTrue(dst.applyCsvDiff("^docs\n1\t1,\"unterminated").isFailure());
+    T.expectTrue(dst.evalSql("CREATE TABLE one_col (x INTEGER);").isSuccess());
+    T.expectTrue(dst.applyCsvDiff("^one_col\n1\n:1\n").isFailure());
+    T.expectEq(
+      extractIntRows(dst.evalSql("SELECT x FROM one_col;")),
+      Array<Array<?Int>>[],
+    )
+  } finally {
+    src.close();
+    dst.close()
+  }
+}
+
 module end;
