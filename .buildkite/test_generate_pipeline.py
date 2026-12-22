@@ -454,6 +454,24 @@ def test_azure_blob_caches() -> None:
         'bin/ci_bk_cache.sh save "$_stage1_aux_key"'
     )
 
+    # compiler-tests binary cache runs after workspace archive extraction.
+    ct = gp.build_job_step("compiler-tests", candidate=False, image=img)
+    ct_cmd = ct["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+    assert (
+        "compiler-tests-bin-v1-$(bin/ci_compiler_tests_cache.sh key)" in ct_cmd
+    )
+    assert ct_cmd.index(f"tar -xzf {gp.WORKSPACE_ARCHIVE}") < ct_cmd.index(
+        "bin/ci_compiler_tests_cache.sh key"
+    )
+    assert ct_cmd.index(
+        "bin/ci_compiler_tests_cache.sh apply .compiler-tests-bin"
+    ) < ct_cmd.index("bin/ci_compiler_tests.sh")
+    assert ct_cmd.index("bin/ci_compiler_tests.sh") < ct_cmd.index(
+        'bin/ci_bk_cache.sh save "$_compiler_tests_bin_key"'
+    )
+    for k in gp.CACHE_ENV:
+        assert ct["env"][k] == gp.CACHE_ENV[k]
+
     # #8: skdb binary cache on skdb (computed after candidate toolchain install).
     skdb = gp.build_job_step("skdb", candidate=True, image=img)
     cmd = skdb["command"].split("trap _bk_on_exit EXIT\n", 1)[1]

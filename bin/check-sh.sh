@@ -96,6 +96,10 @@ run_stage1_bin_cache_selftest() {
   bin/ci_stage1_bin_cache.sh --selftest
 }
 
+run_compiler_tests_cache_selftest() {
+  bin/ci_compiler_tests_cache.sh --selftest
+}
+
 run_dev_deps_cache_selftest() {
   bin/ci_dev_deps_cache.sh --selftest
 }
@@ -136,6 +140,7 @@ CHECK_NAMES=(
   "bin/ci_bk_cache.sh --selftest"
   "bin/ci_stage1_deps_cache.sh --selftest"
   "bin/ci_stage1_bin_cache.sh --selftest"
+  "bin/ci_compiler_tests_cache.sh --selftest"
   "bin/ci_dev_deps_cache.sh --selftest"
   "bin/build_ts_workspaces.py --selftest"
   "bin/ci_check_semi_linear.sh --selftest"
@@ -158,6 +163,7 @@ CHECK_FUNCS=(
   run_bk_cache_selftest
   run_stage1_deps_cache_selftest
   run_stage1_bin_cache_selftest
+  run_compiler_tests_cache_selftest
   run_dev_deps_cache_selftest
   run_build_ts_workspaces_selftest
   run_ci_check_semi_linear_selftest
