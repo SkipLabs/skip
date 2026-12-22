@@ -12,9 +12,12 @@ function runServer(
   asWorker: boolean,
   suffix: string = "",
 ) {
-  test(t.name, async () => {
+  // eslint-disable-next-line no-empty-pattern
+  test(t.name, async ({}, testInfo) => {
     test.setTimeout(60000);
-    const skdb = await setup(8110, crypto as Crypto, asWorker, suffix);
+    const dbSuffix =
+      testInfo.retry > 0 ? `${suffix}_retry${testInfo.retry}` : suffix;
+    const skdb = await setup(8110, crypto as Crypto, asWorker, dbSuffix);
     const res = await t.fun(skdb);
     t.check(res);
   });

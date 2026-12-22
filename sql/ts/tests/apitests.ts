@@ -281,6 +281,21 @@ async function testMirroring(root: SKDB, skdb1: SKDB, skdb2: SKDB) {
   ).rejects.toThrow();
 }
 
+async function waitForAcks(skdb: SKDB, timeoutMs: number = 10000) {
+  const remote = await skdb.connectedRemote();
+  if (!remote) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const awaiting = await remote.tablesAwaitingSync();
+    if (awaiting.size < 1) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const remaining = await remote.tablesAwaitingSync();
+  expect([...remaining]).toEqual([]);
+}
+
 function waitSynch(
   skdb: SKDB,
   query: string,
@@ -389,6 +404,7 @@ async function testClientTail(root: SKDB, user: SKDB) {
     true,
   );
   expect(resv).toEqual([{ cnt: 1 }]);
+  await waitForAcks(user);
 
   await user.mirror({
     table: "test_pk_string",
@@ -486,6 +502,7 @@ async function testClientTail(root: SKDB, user: SKDB) {
     );
     expect(res).toEqual([{ cnt: 0 }]);
   }
+  await waitForAcks(user);
 }
 
 async function testLargeMirror(root: SKDB, user: SKDB) {
@@ -590,6 +607,7 @@ async function testMirrorWithAuthor(root: SKDB, user1: SKDB, user2: SKDB) {
   await user1.exec("INSERT INTO syncpk VALUES (0, 'read-write', @whoami);", {
     whoami,
   });
+  await waitForAcks(user1);
   await user2.mirror(test_pk_subset_schema, view_pk, syncDef, syncPkDef);
   expect(await user2.exec("SELECT * FROM sync")).toEqual([
     { i: 0, skdb_access: "read-write", skdb_author: whoami },
@@ -669,6 +687,7 @@ COMMIT;
     )) as SKDBTable;
     expect(res.scalarValue()).toEqual(1);
   }
+  await waitForAcks(user1);
 }
 
 async function testReboot(root: SKDB, user: SKDB, user2: SKDB) {
@@ -690,7 +709,10 @@ async function testReboot(root: SKDB, user: SKDB, user2: SKDB) {
   remote2!.onReboot(() => (user2_rebooted = true));
   const rremote = await root.connectedRemote();
   await rremote!.exec("DROP TABLE test_pk;");
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  const rebootDeadline = Date.now() + 5000;
+  while ((!user_rebooted || !user2_rebooted) && Date.now() < rebootDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   expect(user_rebooted).toEqual(true);
   expect(user2_rebooted).toEqual(true);
 }
@@ -783,6 +805,8 @@ async function testJSPrivacy(skdb: SKDB, skdb2: SKDB) {
       (rows) => rows.length == 2,
     ),
   ).toHaveLength(2);
+  await waitForAcks(skdb);
+  await waitForAcks(skdb2);
 }
 
 async function testJSGroups(skdb1: SKDB, skdb2: SKDB) {
@@ -863,16 +887,21 @@ async function testJSGroups(skdb1: SKDB, skdb2: SKDB) {
   // user1 can grant read+write permissions to user2,
   // after which user2 can insert & read
   await group.setMemberPermission(user2, "rw");
+  expect(
+    await waitSynch(
+      skdb2,
+      "SELECT * FROM skdb_group_permissions WHERE groupID=@gid AND userID=@uid",
+      (rows) => rows.length == 1,
+      { gid: group.groupID, uid: user2 },
+    ),
+  ).toHaveLength(1);
 
-  await new Promise((r) => setTimeout(r, 100));
   await skdb1.exec("INSERT INTO test_pk VALUES (1003, 3, @gid)", {
     gid: group.groupID,
   });
-  await new Promise((r) => setTimeout(r, 100));
   await skdb2.exec("INSERT INTO test_pk VALUES (@gid, 1004)", {
     gid: group.groupID,
   });
-  await new Promise((r) => setTimeout(r, 100));
   expect(
     await waitSynch(
       skdb1,
@@ -891,16 +920,23 @@ async function testJSGroups(skdb1: SKDB, skdb2: SKDB) {
   // user1 can grant admin permissions to user2, after which user2 can change member permissions
 
   await group.addAdmin(user2);
-  await new Promise((r) => setTimeout(r, 100));
+  expect(
+    await waitSynch(
+      skdb2,
+      "SELECT * FROM skdb_group_permissions WHERE groupID=@adminGroupID AND userID=@uid",
+      (rows) => rows.length == 1,
+      { adminGroupID: group.adminGroupID, uid: user2 },
+    ),
+  ).toHaveLength(1);
 
   const group_as_user2 = await skdb2.lookupGroup(group.groupID);
 
   await group_as_user2!.setMemberPermission(user1, "rw");
+  await waitForAcks(skdb2);
 
   // user1 can still take admin actions as owner after removing themself as an admin
 
   await group.removeAdmin(user1);
-  await new Promise((r) => setTimeout(r, 100));
   expect(
     await waitSynch(
       skdb1,
@@ -909,6 +945,7 @@ async function testJSGroups(skdb1: SKDB, skdb2: SKDB) {
       { adminGroupID: group.adminGroupID },
     ),
   ).toHaveLength(1);
+  await waitForAcks(skdb1);
 
   // user1 can transfer ownership to user2, after which user1 can't delete the group but user2 can
   await group.transferOwnership(user2);
@@ -939,6 +976,8 @@ async function testJSGroups(skdb1: SKDB, skdb2: SKDB) {
       { groupID: group.groupID },
     ),
   ).toHaveLength(0);
+  await waitForAcks(skdb1);
+  await waitForAcks(skdb2);
 }
 
 async function testSchemaChanges(root: SKDB, skdb1: SKDB, skdb2: SKDB) {
@@ -1051,6 +1090,8 @@ async function testSchemaChanges(root: SKDB, skdb1: SKDB, skdb2: SKDB) {
       (rows) => rows.length == 6,
     ),
   ).toHaveLength(6);
+  await waitForAcks(skdb1);
+  await waitForAcks(skdb2);
 }
 
 export const apitests = (asWorker: boolean) => {
