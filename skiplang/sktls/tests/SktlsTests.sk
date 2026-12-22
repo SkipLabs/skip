@@ -35,7 +35,7 @@ untracked fun testTlsServerHttpsAndClientConnect(): void {
     Environ.temp_dir(),
     `sktls_test_${Posix.getpid()}_${Time.time_ns()}`,
   );
-  _ = system(`mkdir -p "${tmpDir}"`);
+  FileSystem.mkdirAll(tmpDir).fromSuccess();
   try {
     (certPath, keyPath) = generateSelfSignedCert(tmpDir);
 
@@ -123,7 +123,7 @@ untracked fun testTlsServerHttpsAndClientConnect(): void {
         | Success(s) ->
           !connOpt = Some(s);
           break void
-        | Failure(_) -> _ = system("sleep 0.05")
+        | Failure(_) -> _ = System.subprocess(Array["sleep", "0.05"])
         }
       };
       conn = connOpt.fromSome();
@@ -175,7 +175,7 @@ untracked fun testTlsServerHttpsAndClientConnect(): void {
       _ = srvProc.wait()
     }
   } finally {
-    _ = system(`rm -rf "${tmpDir}"`)
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
 }
 
