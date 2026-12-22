@@ -30,13 +30,22 @@ run_diff () {
 
     TMP_DIR=skdb.test_diff.$test_id
     mkdir -p "$TMP_DIR"
-    # shellcheck disable=SC2064 # Intended immediate expansion
-    trap "rm -rf '$TMP_DIR'" EXIT
+    sqlite_pid=""
+    # shellcheck disable=SC2064 # Intended immediate expansion for TMP_DIR
+    trap "if [ -n \"\$sqlite_pid\" ]; then kill \"\$sqlite_pid\" 2>/dev/null || true; fi; rm -rf '$TMP_DIR'" EXIT
 
     DB="$TMP_DIR/db"
     SKDB="$SKDB_CMD --always-allow-joins --data $DB"
 
-    nviews=$(cat "$views_script" | grep VIEW | sed 's/CREATE REACTIVE VIEW V//' | sed 's/ .*//' | sort -n -r | head -n 1)
+    nviews=$(grep VIEW "$views_script" | sed 's/CREATE REACTIVE VIEW V//' | sed 's/ .*//' | sort -n -r | head -n 1)
+
+    if $use_sqlite; then
+        sed 's/CREATE REACTIVE VIEW V[0-9]* AS //' "$views_script" > "$TMP_DIR/selects2.sql"
+        (
+            cat "$creation_script" "${more_scripts[@]}" "$TMP_DIR/selects2.sql" | sqlite3 | sort -n > "$TMP_DIR/kk2"
+        ) &
+        sqlite_pid=$!
+    fi
 
     $SKDB_CMD --init "$DB"
     cat "$creation_script" "$views_script" | $SKDB
@@ -44,27 +53,31 @@ run_diff () {
         fail "$test_id - $views_script (creation)"
     fi
 
-    # Subscribe synchronously within each diff job: every `subscribe` acquires
-    # an exclusive lock on $DB via SKDB.runLockedSql anyway, so forking all
-    # (nviews + 1) background processes gets zero parallelism while creating
-    # ~30k concurrent skdb processes across Wave-1 SKDB_DIFF_JOBS=16 jobs
-    # (exceeding the cpu-16x48gi pod cgroup limit and triggering OOM kills).
-    for i in $(seq 0 $((nviews))); do
-        $SKDB subscribe "V$i" --connect --updates "$TMP_DIR/V$i" > /dev/null
+    # Subscribe to all views in a single call so we acquire the exclusive DB
+    # lock once and stream all views' updates (scoped by ^v<i> headers) into
+    # one file instead of spawning (nviews + 1) serial skdb processes.
+    view_names=()
+    for ((i = 0; i <= nviews; i++)); do
+        view_names+=("V$i")
     done
+    $SKDB subscribe "${view_names[@]}" --connect --updates "$TMP_DIR/updates" > /dev/null
+    if [ $? -ne 0 ]; then
+        fail "$test_id - $views_script (subscribe)"
+    fi
 
     cat "${more_scripts[@]}" | $SKDB
     if [ $? -ne 0 ]; then
         fail "$test_id - $views_script (inserts)"
     fi
 
-    for i in $(seq 0 $((nviews))); do
+    for ((i = 0; i <= nviews; i++)); do
         echo "select * from V$i;"
-    done > "$TMP_DIR/selects.sql";
+    done > "$TMP_DIR/selects.sql"
 
-    for i in $(seq 0 $((nviews))); do
-        cat "$TMP_DIR/V$i" | $SKDB_CMD replay >> "$TMP_DIR/replays"
-    done;
+    $SKDB_CMD replay < "$TMP_DIR/updates" | sort -n > "$TMP_DIR/kk3"
+    if [ $? -ne 0 ]; then
+        fail "$test_id - $views_script (replay)"
+    fi
 
     cat "$TMP_DIR/selects.sql" | $SKDB | sort -n > "$TMP_DIR/kk1"
     if [ $? -ne 0 ]; then
@@ -72,9 +85,11 @@ run_diff () {
     fi
 
     if $use_sqlite; then
-        cat "$views_script" | sed 's/CREATE REACTIVE VIEW V[0-9]* AS //' > "$TMP_DIR/selects2.sql"
-
-        cat "$creation_script" "${more_scripts[@]}" "$TMP_DIR/selects2.sql" | sqlite3 | sort -n > "$TMP_DIR/kk2"
+        wait "$sqlite_pid"
+        if [ $? -ne 0 ]; then
+            fail "$test_id - $views_script (sqlite)"
+        fi
+        sqlite_pid=""
 
         diff "$TMP_DIR/kk1" "$TMP_DIR/kk2"
         if [ $? -eq 0 ]; then
@@ -83,8 +98,6 @@ run_diff () {
             fail "$test_id - $views_script (part-1)"
         fi
     fi
-
-    cat "$TMP_DIR/replays" | sort -n > "$TMP_DIR/kk3"
 
     diff "$TMP_DIR/kk1" "$TMP_DIR/kk3" > /dev/null
     if [ $? -eq 0 ]; then
@@ -105,33 +118,33 @@ elif ${CI:-false}; then
     LIMITING+=(--jobs "$(nproc)")
 fi
 
-# Ordered largest-first (LPT) by views-file size so the heaviest select3 and
-# select4.1 jobs start in Wave 1 rather than straggling at the end.
+# Ordered longest-first (LPT) by measured runtime so the heaviest select3,
+# select4.1, and select2 jobs start in Wave 1 rather than straggling.
 parallel "${LIMITING[@]}" --colsep ' ' run_diff <<END
 08 test/diff/select3_create.sql test/diff/select3_views.sql test/diff/select3_inserts.sql test/diff/select3_partial_delete.sql
-21 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit1.sql test/diff/select3_inserts.sql test/diff/select3_partial_delete.sql
 34 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit5.sql test/diff/select3_inserts.sql test/diff/select3_partial_delete.sql
-07 test/diff/select3_create.sql test/diff/select3_views.sql test/diff/select3_inserts.sql
-20 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit1.sql test/diff/select3_inserts.sql
-33 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit5.sql test/diff/select3_inserts.sql
-09 test/diff/select4.1-create.sql test/diff/select4.1-views.sql test/diff/select4.1-inserts.sql
-22 --no-sqlite test/diff/select4.1-create.sql test/diff/select4.1-views_limit1.sql test/diff/select4.1-inserts.sql
 35 --no-sqlite test/diff/select4.1-create.sql test/diff/select4.1-views_limit5.sql test/diff/select4.1-inserts.sql
-05 test/diff/select1_float_create.sql test/diff/select1_float_views.sql test/diff/select1_float_inserts.sql
-18 --no-sqlite test/diff/select1_float_create.sql test/diff/select1_float_views_limit1.sql test/diff/select1_float_inserts.sql
-31 --no-sqlite test/diff/select1_float_create.sql test/diff/select1_float_views_limit5.sql test/diff/select1_float_inserts.sql
+21 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit1.sql test/diff/select3_inserts.sql test/diff/select3_partial_delete.sql
+22 --no-sqlite test/diff/select4.1-create.sql test/diff/select4.1-views_limit1.sql test/diff/select4.1-inserts.sql
 03 test/diff/select2_create.sql test/diff/select2_min_views.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql test/diff/select2_inserts.sql
-16 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit1.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql test/diff/select2_inserts.sql
-29 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit5.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql test/diff/select2_inserts.sql
+09 test/diff/select4.1-create.sql test/diff/select4.1-views.sql test/diff/select4.1-inserts.sql
+07 test/diff/select3_create.sql test/diff/select3_views.sql test/diff/select3_inserts.sql
+33 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit5.sql test/diff/select3_inserts.sql
 02 test/diff/select2_create.sql test/diff/select2_min_views.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql
-15 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit1.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql
-28 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit5.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql
+20 --no-sqlite test/diff/select3_create.sql test/diff/select3_views_limit1.sql test/diff/select3_inserts.sql
 06 test/diff/select2_create.sql test/diff/select2_views.sql test/diff/select2_inserts.sql
+01 test/diff/select2_create.sql test/diff/select2_min_views.sql test/diff/select2_inserts.sql
+31 --no-sqlite test/diff/select1_float_create.sql test/diff/select1_float_views_limit5.sql test/diff/select1_float_inserts.sql
+18 --no-sqlite test/diff/select1_float_create.sql test/diff/select1_float_views_limit1.sql test/diff/select1_float_inserts.sql
+29 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit5.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql test/diff/select2_inserts.sql
+05 test/diff/select1_float_create.sql test/diff/select1_float_views.sql test/diff/select1_float_inserts.sql
+28 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit5.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql
 19 --no-sqlite test/diff/select2_create.sql test/diff/select2_views_limit1.sql test/diff/select2_inserts.sql
 32 --no-sqlite test/diff/select2_create.sql test/diff/select2_views_limit5.sql test/diff/select2_inserts.sql
-01 test/diff/select2_create.sql test/diff/select2_min_views.sql test/diff/select2_inserts.sql
+15 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit1.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql
 14 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit1.sql test/diff/select2_inserts.sql
 27 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit5.sql test/diff/select2_inserts.sql
+16 --no-sqlite test/diff/select2_create.sql test/diff/select2_min_views_limit1.sql test/diff/select2_inserts.sql test/diff/select2_deletes.sql test/diff/select2_inserts.sql
 13 test/diff/slt_good_0_create.sql test/diff/slt_good_0_views.sql test/diff/slt_good_0_inserts.sql
 26 --no-sqlite test/diff/slt_good_0_create.sql test/diff/slt_good_0_views_limit1.sql test/diff/slt_good_0_inserts.sql
 39 --no-sqlite test/diff/slt_good_0_create.sql test/diff/slt_good_0_views_limit5.sql test/diff/slt_good_0_inserts.sql
