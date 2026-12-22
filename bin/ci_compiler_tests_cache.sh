@@ -68,6 +68,8 @@ cmd_key() {
       skiplang/prelude/libbacktrace \
       skiplang/sktest ':!skiplang/sktest/tests' \
       skiplang/cli ':!skiplang/cli/tests' \
+      skiplang/skdate ':!skiplang/skdate/tests' \
+      skiplang/skapi ':!skiplang/skapi/tests' \
       skiplang/arparser ':!skiplang/arparser/tests' \
       skiplang/toml ':!skiplang/toml/tests' \
       skiplang/filin ':!skiplang/filin/tests' \
