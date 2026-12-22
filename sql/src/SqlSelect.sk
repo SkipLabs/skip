@@ -202,8 +202,13 @@ fun evalSelect(
   context: mutable SKStore.Context,
   select: CSelect,
   up: ?ExprEvaluator,
+  outerSubDirs: Map<String, SKStore.DirName> = Map[],
+  outSubDirs: ?mutable Map<String, SKStore.DirName> = None(),
 ): SelectDir {
-  makeSelectEvaluator(context, select, up).evalSelect(context)
+  makeSelectEvaluator(context, select, up, outerSubDirs).evalSelect(
+    context,
+    outSubDirs,
+  )
 }
 
 fun uncorrelatedSelectDirName(select: CSelect): SKStore.DirName {
@@ -221,24 +226,13 @@ fun makeSelectEvaluator(
   context: mutable SKStore.Context,
   select: CSelect,
   up: ?ExprEvaluator,
+  outerSubDirs: Map<String, SKStore.DirName> = Map[],
 ): SelectEvaluator {
   selectName1 = makeSelectName(
     if (context.canReuse is SKStore.CRNever()) {
       queryPrefix + SKStore.genSym(0)
     } else {
-      select.id.lower +
-        if (select.needUp) {
-          context.currentArrow() match {
-          | Some(arrow) ->
-            "_" +
-              hash(
-                (arrow.parentName, arrow.childName, arrow.getKeyString(), up),
-              )
-          | None() -> "_" + hash(up)
-          }
-        } else {
-          ""
-        }
+      select.id.lower
     },
   );
   selectName2 = if (select.aggr is Some _) {
@@ -256,6 +250,7 @@ fun makeSelectEvaluator(
     selectName2,
     kinds => select.kinds,
     types,
+    subDirs => outerSubDirs,
   }
 }
 
@@ -273,9 +268,10 @@ class SelectEvaluator{
   selectName2: SKStore.DirName,
   kinds: Array<(Int, P.IKind, P.Type)>,
   types: Array<P.Type>,
+  subDirs: Map<String, SKStore.DirName> = Map[],
 } {
   fun evalStaticInt(context: mutable SKStore.Context, expr: CExpr<Int>): Int {
-    emptyEval = ExprEvaluator(Array[], this.select.from, this.up);
+    emptyEval = ExprEvaluator(Array[], this.select.from, this.up, this.subDirs);
     emptyEval.evalCIExpr(context, expr) match {
     | ANull() -> 0
     | ADef(x) -> x
@@ -284,9 +280,27 @@ class SelectEvaluator{
     }
   }
 
-  fun evalSelect(context: mutable SKStore.Context): SelectDir {
+  fun evalSelect(
+    context: mutable SKStore.Context,
+    outSubDirs: ?mutable Map<String, SKStore.DirName> = None(),
+  ): SelectDir {
+    subDirsAcc = this.subDirs.clone();
     for (subTask in this.select.other) {
-      static::evalSubTask(context, subTask);
+      static::evalSubTask(context, subTask, subDirsAcc);
+    };
+    !this.subDirs = subDirsAcc.chill();
+    outSubDirs.each(acc -> {
+      for (k => v in this.subDirs) acc![k] = v
+    });
+    if (!this.subDirs.isEmpty()) {
+      newFrom = this.select.from.map(entry -> {
+        (dd, ranges) = entry;
+        this.subDirs.maybeGet(dd.name.lower) match {
+        | Some(actualDir) -> (dd with {dirName => actualDir}, ranges)
+        | None() -> entry
+        }
+      });
+      !this.select = this.select with {from => newFrom}
     };
     this.select.limit match {
     | Some(limitExpr) if (!this.select.directMode) ->
@@ -427,12 +441,56 @@ class SelectEvaluator{
   static fun evalSubTask(
     context: mutable SKStore.Context,
     subTask: SubSelectTask,
+    subDirsAcc: mutable Map<String, SKStore.DirName>,
   ): void {
     subTask match {
     | SubSelect(cselect) ->
-      if (!(context.canReuse is SKStore.CRNever())) {
-        _ = evalSelect(context, cselect, None())
-      }
+      rewritten = if (subDirsAcc.isEmpty()) {
+        cselect
+      } else {
+        newFrom = cselect.from.map(entry -> {
+          (dd, ranges) = entry;
+          subDirsAcc.maybeGet(dd.name.lower) match {
+          | Some(actualDir) -> (dd with {dirName => actualDir}, ranges)
+          | None() -> entry
+          }
+        });
+        cselect with {from => newFrom}
+      };
+      sdir = evalSelect(
+        context,
+        rewritten,
+        None(),
+        subDirsAcc.chill(),
+        Some(subDirsAcc),
+      );
+      subDirsAcc![cselect.id.lower] = sdir.dirName
+    | SubIndexBy{srcId, srcDirName, corrKinds, childId, childName} ->
+      actualSrc = subDirsAcc.maybeGet(srcId).default(srcDirName);
+      actualChild = if (context.canReuse is SKStore.CRNever()) {
+        makeSelectName(queryPrefix + SKStore.genSym(0))
+      } else {
+        childName
+      };
+      if (context.unsafeMaybeGetEagerDir(actualChild) is None()) {
+        srcHandle = SKStore.EHandle(
+          RowKey::keyType,
+          RowValues::type,
+          actualSrc,
+        );
+        _ = srcHandle.map(
+          RowKey::keyType,
+          RowValues::type,
+          context,
+          actualChild,
+          (_ctx, writer, _key, it) ~> {
+            for (row in it) {
+              writer.append(RowKey::create(row, corrKinds), row)
+            }
+          },
+        )
+      };
+      subDirsAcc![childId] = actualChild
     | SubMerge{
       leftDirName,
       leftColNbr,
@@ -571,7 +629,12 @@ class SelectEvaluator{
 
     if (this.select.from.size() == 0) {
       if (context.unsafeMaybeGetEagerDir(this.selectName1) is None()) {
-        emptyEval = ExprEvaluator(Array[], this.select.from, this.up);
+        emptyEval = ExprEvaluator(
+          Array[],
+          this.select.from,
+          this.up,
+          this.subDirs,
+        );
         entry = static::evalRow(
           context,
           emptyEval,
@@ -588,7 +651,12 @@ class SelectEvaluator{
           );
           return this.selectName1
         };
-        evaluator = ExprEvaluator(Array[entry], this.select.from, this.up);
+        evaluator = ExprEvaluator(
+          Array[entry],
+          this.select.from,
+          this.up,
+          this.subDirs,
+        );
         static::evalRow(
           context,
           evaluator,
@@ -642,7 +710,12 @@ class SelectEvaluator{
         dataName,
         (context, writer, key, aggrResult) ~> {
           entry = aggrResult.first;
-          evaluator = ExprEvaluator(Array[entry], this.select.from, this.up);
+          evaluator = ExprEvaluator(
+            Array[entry],
+            this.select.from,
+            this.up,
+            this.subDirs,
+          );
           this.select.having match {
           | None() ->
             rowOpt = static::evalRow(
@@ -700,6 +773,7 @@ class SelectEvaluator{
             Array[emptyEntry],
             this.select.from,
             this.up,
+            this.subDirs,
           );
           static::evalRow(
             context,
@@ -808,7 +882,7 @@ class SelectEvaluator{
   }
 
   fun evalEmptyFrom(context: mutable SKStore.Context): void {
-    evaluator = ExprEvaluator(Array[], this.select.from, this.up);
+    evaluator = ExprEvaluator(Array[], this.select.from, this.up, this.subDirs);
     whereVal = evaluator.evalWhere(context, this.select.where);
     rowOpt = whereVal match {
     | ASuccess() -> unexpectedSideEffect()
@@ -1173,6 +1247,7 @@ class SelectEvaluator{
       },
       this.select.from,
       this.up,
+      this.subDirs,
     );
 
     whereVal = evaluator.evalWhere(context, this.select.where);
@@ -1215,6 +1290,8 @@ class SelectEvaluator{
             update => (_, _, _) ~> None(),
           },
         )
+      } else if (!this.select.corrExprs.isEmpty()) {
+        None()
       } else {
         Some(
           SKStore.EReducer{
@@ -1299,6 +1376,7 @@ class SelectEvaluator{
       subTask.remainingTables,
       List.Cons(subTask.inputRow, subTask.entries),
     );
+    context.addRead(SKStore.Path::filesTag(result.dirName));
     context.unsafeGetEagerDir(result.dirName).unsafeGetFileIter().map(x ->
       KVFile((x.i0, x.i1.collect(Array)))
     )
@@ -1313,24 +1391,53 @@ class SelectEvaluator{
     writer: mutable MultiWriter,
     repeat: Int,
   ): void {
-    subTask = SubTask(
-      this.selectName2.toString(),
-      key,
-      inputRow,
-      entries,
-      remainingTables,
-    );
-    result = this.createSub(context, subTask);
-    for (kv in result) {
-      writer.writeArray(
-        kv.value.i0,
-        kv.value.i1.map(x -> {
-          x match {
-          | RowValues(values, r) -> RowValues::create(values, r * repeat)
-          | _ -> invariant_violation("Unexpected Row type")
-          }
-        }),
-      )
+    remainingTables match {
+    | List.Cons(
+      (tableDescr, None()),
+      restTables,
+    ) if (this.select.aggr is None() && this.select.rest is List.Nil()) ->
+      dir = context.unsafeGetEagerDir(tableDescr.dirName);
+      context.addRead(SKStore.Path::filesTag(tableDescr.dirName));
+      nextEntries = List.Cons(inputRow, entries);
+      for ((k, _) in dir.unsafeGetFileIter()) {
+        for (f in dir.getArray(context, k)) {
+          row = Row::type(f);
+          rRepeat = row match {
+          | RowValues(_, rr) -> rr
+          | _ -> 1
+          };
+          this.evalSelectTableRow(
+            None(),
+            restTables,
+            nextEntries,
+            context,
+            writer,
+            k,
+            row,
+            repeat * rRepeat,
+          )
+        }
+      }
+    | _ ->
+      subTask = SubTask(
+        this.selectName2.toString(),
+        key,
+        inputRow,
+        entries,
+        remainingTables,
+      );
+      result = this.createSub(context, subTask);
+      for (kv in result) {
+        writer.writeArray(
+          kv.value.i0,
+          kv.value.i1.map(x -> {
+            x match {
+            | RowValues(values, r) -> RowValues::create(values, r * repeat)
+            | _ -> invariant_violation("Unexpected Row type")
+            }
+          }),
+        )
+      }
     }
   }
 }
@@ -1475,6 +1582,7 @@ fun isPotentiallyEmpty(
   for (i in Range(0, aggrKinds.size())) {
     if (aggrKinds[i] is Noop()) continue;
     state[i] match {
+    | None() -> void
     | Some(CInt(n)) -> if (n != 0) return false
     | Some(CFloat(f)) -> if (f < -0.01 || f > 0.01) return false
     | Some(CType(ty)) -> if (ty.types.isEmpty()) return false
