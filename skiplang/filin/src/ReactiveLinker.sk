@@ -39,8 +39,14 @@ class LinkConfig{
   gcSections: Bool = true,
   initialMemoryPages: Int = 16, // 1 MiB default (16 * 64 KiB)
   maxMemoryPages: ?Int = None(),
-  stackSize: Int = 65536, // 64 KiB stack at [0, stackSize)
+  stackSize: Int = 65536, // 64 KiB stack
+  stackFirst: Bool = true, // true: [0, stackSize) then data; false: data at 1024 then stack
   exportMemory: Bool = true,
+  importMemory: Bool = false,
+  sharedMemory: Bool = false,
+  exportTable: Bool = false,
+  importTable: Bool = false,
+  growableTable: Bool = false,
   // Emit standard Wasm custom "name" section (function names for readable
   // JS / Node / DevTools stack traces).
   emitNames: Bool = true,
@@ -51,6 +57,10 @@ class LinkConfig{
   // Optional CLI input order (object IDs and archive paths) for deterministic
   // object ordering and lazy archive extraction priority.
   inputOrder: Array<String> = Array[],
+  // Reactive LLVM bitcode/LTO cache invalidation & codegen parameters.
+  ltoCompilerVersion: String = "",
+  ltoTargetTriple: String = "",
+  ltoOptLevel: String = "-O2",
 } extends SKStore.File
 
 // Layout-relevant summary of a parsed Wasm object (stripped of raw code/data
@@ -1373,9 +1383,13 @@ private fun computeWasmLayoutPure(
   };
 
   // 7. Assign linear addresses for live active data segments.
-  //    Align `__stack_pointer` to 16 bytes and never place data at address 0.
+  //    - `stackFirst = true` (default): stack at `[0, alignedStackSize)`,
+  //      data at `[max(16, alignedStackSize), dataEnd)`, heap at `alignUp(dataEnd, 16)`.
+  //    - `stackFirst = false` (`--no-stack-first`, wasm-ld data-first layout):
+  //      data at `[1024, dataEnd)`, stack at `[alignUp(dataEnd, 16), stackPtrInit)`,
+  //      heap at `stackPtrInit`.
   alignedStackSize = alignUp(max(0, config.stackSize), 16);
-  curAddr = max(16, alignedStackSize);
+  curAddr = if (config.stackFirst) max(16, alignedStackSize) else 1024;
   segAddrsByObj = mutable UnorderedMap<String, Array<Int>>[];
   anyDataCount = false;
   for (obj in objects) {
@@ -1395,7 +1409,12 @@ private fun computeWasmLayoutPure(
     segAddrsByObj.set(obj.id, addrs)
   };
   dataEnd = curAddr;
-  heapBase = alignUp(dataEnd, 16);
+  (stackPtrInit, heapBase) = if (config.stackFirst) {
+    (alignedStackSize, alignUp(dataEnd, 16))
+  } else {
+    sp = alignUp(dataEnd, 16) + alignedStackSize;
+    (sp, sp)
+  };
 
   // 8. Globals (imported globals occupy 0..numImportGlobals-1; then synthetic
   //    `__stack_pointer`, `__data_end`, `__heap_base`, plus deduplicated object globals).
@@ -1403,11 +1422,14 @@ private fun computeWasmLayoutPure(
   dataEndGlobalIdx = numImportGlobals + 1;
   heapBaseGlobalIdx = numImportGlobals + 2;
   outGlobals = mutable Vector<WasmGlobalDef>[
-    WasmGlobalDef(0x7F, true, makeI32InitExpr(alignedStackSize)),
+    WasmGlobalDef(0x7F, true, makeI32InitExpr(stackPtrInit)),
     WasmGlobalDef(0x7F, false, makeI32InitExpr(dataEnd)),
     WasmGlobalDef(0x7F, false, makeI32InitExpr(heapBase)),
   ];
   globalIdxMap = mutable UnorderedMap<(String, Int), Int>[];
+  winnerGlobalIdxByName = mutable UnorderedMap<String, Int>[];
+  losingDupGlobals = mutable Vector<(String, Int, String)>[];
+  keptGlobals = mutable Vector<(String, Int, WasmGlobalDef)>[];
   for (obj in objects) {
     if (obj.hasGlobalRelocs) {
       throw FallbackRequestedError(
@@ -1425,27 +1447,55 @@ private fun computeWasmLayoutPure(
       }
     };
     for ((gi, gdef) in obj.globals.items()) {
-      if (initExprNeedsRemap(gdef.initExpr)) {
-        throw FallbackRequestedError(
-          `object '${obj.id}' global ${gi} init_expr requires index remapping`,
-        )
-      };
       localElemIdx = obj.importedGlobalCount + gi;
-      isLosingDup = globalSymByElem.maybeGet(localElemIdx) match {
+      dupWinnerName: ?String = None();
+      symNameOpt: ?String = None();
+      globalSymByElem.maybeGet(localElemIdx) match {
       | Some((si, sym)) if (!sym.isLocal() && !sym.name.isEmpty()) ->
+        !symNameOpt = Some(sym.name);
         globalDef.maybeGet(sym.name) match {
-        | Some(def) -> def.objId != obj.id || def.symIndex != si
-        | None() -> false
+        | Some(def) if (def.objId != obj.id || def.symIndex != si) ->
+          !dupWinnerName = Some(sym.name)
+        | _ -> void
         }
-      | _ -> false
+      | _ -> void
       };
-      if (isLosingDup) continue;
-      globalIdxMap.set(
-        (obj.id, localElemIdx),
-        numImportGlobals + outGlobals.size(),
-      );
-      outGlobals.push(gdef)
+      dupWinnerName match {
+      | Some(winName) ->
+        losingDupGlobals.push((obj.id, localElemIdx, winName));
+        continue
+      | None() -> void
+      };
+      finalIdx = numImportGlobals + outGlobals.size() + keptGlobals.size();
+      globalIdxMap.set((obj.id, localElemIdx), finalIdx);
+      symNameOpt.each(nm -> winnerGlobalIdxByName.set(nm, finalIdx));
+      keptGlobals.push((obj.id, gi, gdef))
     }
+  };
+  for ((oid, localElemIdx, winName) in losingDupGlobals) {
+    winnerGlobalIdxByName.maybeGet(winName).each(winIdx ->
+      globalIdxMap.set((oid, localElemIdx), winIdx)
+    )
+  };
+  for ((objId, gi, gdef) in keptGlobals) {
+    remappedInitExpr = if (initExprNeedsRemap(gdef.initExpr)) {
+      remapWasmInitExpr(
+        gdef.initExpr,
+        oldG -> globalIdxMap.maybeGet((objId, oldG)),
+        oldF -> funcIdxMap.maybeGet((objId, oldF)),
+      ) match {
+      | Some(bs) -> bs
+      | None() ->
+        throw FallbackRequestedError(
+          `object '${objId}' global ${gi} init_expr requires index remapping`,
+        )
+      }
+    } else {
+      gdef.initExpr
+    };
+    outGlobals.push(
+      WasmGlobalDef(gdef.valType, gdef.isMutable, remappedInitExpr),
+    )
   };
 
   // 9. Assign indirect table slots (1-based; 0 = null) purely from summary edges.
@@ -1503,8 +1553,11 @@ private fun computeWasmLayoutPure(
       outExports.push(ResolvedExport(name, kind, idx))
     }
   };
-  if (config.exportMemory) {
+  if (config.exportMemory && !config.importMemory) {
     addExport("memory", kEXT_MEMORY, 0)
+  };
+  if (config.exportTable) {
+    addExport("__indirect_function_table", kEXT_TABLE, 0)
   };
   if (explicitExports.contains("__stack_pointer")) {
     addExport("__stack_pointer", kEXT_GLOBAL, stackPtrGlobalIdx)
@@ -1628,9 +1681,66 @@ private fun computeWasmLayoutPure(
     out.writeSection(kSEC_TYPE, s.toArray())
   };
 
-  if (!outImports.isEmpty()) {
+  effNeedsTable = needsTable || config.exportTable || config.importTable;
+  if (config.sharedMemory) {
+    throw FallbackRequestedError(
+      "Wasm --shared-memory requires passive data segments and atomic __wasm_init_memory",
+    )
+  };
+  minPages = max(config.initialMemoryPages, (heapBase + 65535) / 65536);
+  if (minPages < 0 || minPages > 65536) {
+    linkError(`Wasm32 initial memory pages ${minPages} exceeds maximum 65536`)
+  };
+  effMaxPages = if (config.sharedMemory) {
+    Some(config.maxMemoryPages.default(minPages))
+  } else {
+    config.maxMemoryPages
+  };
+  effMaxPages.each(maxP -> {
+    if (maxP < 0 || maxP > 65536) {
+      linkError(`Wasm32 max memory pages ${maxP} exceeds maximum 65536`)
+    };
+    if (maxP < minPages) {
+      linkError(
+        `Wasm32 max memory pages ${maxP} is less than required initial pages ${minPages}`,
+      )
+    }
+  });
+  extraImports =
+    (if (config.importMemory) 1 else 0) + (if (config.importTable) 1 else 0);
+
+  if (!outImports.isEmpty() || extraImports > 0) {
     s = mutable BinWriter();
-    s.writeUleb(outImports.size());
+    s.writeUleb(outImports.size() + extraImports);
+    if (config.importMemory) {
+      s.writeString("env");
+      s.writeString("memory");
+      s.writeU8(kEXT_MEMORY);
+      effMaxPages match {
+      | None() ->
+        s.writeU8(0x00);
+        s.writeUleb(minPages)
+      | Some(maxP) ->
+        s.writeU8(if (config.sharedMemory) 0x03 else 0x01);
+        s.writeUleb(minPages);
+        s.writeUleb(maxP)
+      }
+    };
+    if (config.importTable) {
+      s.writeString("env");
+      s.writeString("__indirect_function_table");
+      s.writeU8(kEXT_TABLE);
+      s.writeU8(0x70);
+      sz = tableFuncs.size() + 1;
+      if (config.growableTable) {
+        s.writeU8(0x00);
+        s.writeUleb(sz)
+      } else {
+        s.writeU8(0x01);
+        s.writeUleb(sz);
+        s.writeUleb(sz)
+      }
+    };
     for (imp in outImports) {
       s.writeString(imp.moduleName);
       s.writeString(imp.fieldName);
@@ -1653,38 +1763,31 @@ private fun computeWasmLayoutPure(
     out.writeSection(kSEC_FUNCTION, s.toArray())
   };
 
-  if (needsTable) {
+  if (effNeedsTable && !config.importTable) {
     s = mutable BinWriter();
     s.writeUleb(1);
     s.writeU8(0x70);
-    s.writeU8(0x01);
     sz = tableFuncs.size() + 1;
-    s.writeUleb(sz);
-    s.writeUleb(sz);
+    if (config.growableTable) {
+      s.writeU8(0x00);
+      s.writeUleb(sz)
+    } else {
+      s.writeU8(0x01);
+      s.writeUleb(sz);
+      s.writeUleb(sz)
+    };
     out.writeSection(kSEC_TABLE, s.toArray())
   };
 
-  {
-    minPages = max(config.initialMemoryPages, (heapBase + 65535) / 65536);
-    if (minPages < 0 || minPages > 65536) {
-      linkError(`Wasm32 initial memory pages ${minPages} exceeds maximum 65536`)
-    };
+  if (!config.importMemory) {
     s = mutable BinWriter();
     s.writeUleb(1);
-    config.maxMemoryPages match {
+    effMaxPages match {
     | None() ->
       s.writeU8(0x00);
       s.writeUleb(minPages)
     | Some(maxP) ->
-      if (maxP < 0 || maxP > 65536) {
-        linkError(`Wasm32 max memory pages ${maxP} exceeds maximum 65536`)
-      };
-      if (maxP < minPages) {
-        linkError(
-          `Wasm32 max memory pages ${maxP} is less than required initial pages ${minPages}`,
-        )
-      };
-      s.writeU8(0x01);
+      s.writeU8(if (config.sharedMemory) 0x03 else 0x01);
       s.writeUleb(minPages);
       s.writeUleb(maxP)
     };
@@ -2097,21 +2200,30 @@ class WasmLinker(
         inp.error match {
         | Some(err) -> writer.set(key, WasmParsedErr(err))
         | None() ->
-          if (isLlvmBitcode(inp.bytes)) {
-            writer.set(
-              key,
-              WasmParsedErr(
-                FilinGraphFallback(`LLVM bitcode object '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              WasmObjectFile(parseWasmObject(key.value, inp.bytes))
-            } catch {
-            | exn -> WasmParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatWasm(),
+                false,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            WasmObjectFile(parseWasmObject(key.value, raw))
+          } catch {
+          | exn -> WasmParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -2131,21 +2243,30 @@ class WasmLinker(
         inp.error match {
         | Some(err) -> writer.set(key, WasmParsedErr(err))
         | None() ->
-          if (isLlvmBitcode(inp.bytes)) {
-            writer.set(
-              key,
-              WasmParsedErr(
-                FilinGraphFallback(`LLVM bitcode member '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              WasmObjectFile(parseWasmObject(key.value, inp.bytes))
-            } catch {
-            | exn -> WasmParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatWasm(),
+                false,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            WasmObjectFile(parseWasmObject(key.value, raw))
+          } catch {
+          | exn -> WasmParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -2507,23 +2628,16 @@ class WasmLinker(
     wholeArchive: Bool = false,
   ): Array<String> {
     rawMembers = readRegularArchiveMembers(archivePath);
-    for (pair in rawMembers) {
-      (ident, arr) = pair;
-      if (isLlvmBitcode(arr)) {
-        throw FallbackRequestedError(
-          `LLVM bitcode member '${ident}' in '${archivePath}'`,
-        )
-      }
-    };
     members = mutable Vector<String>[];
     for ((curIdx, pair) in rawMembers.items()) {
       (ident, arr) = pair;
       if (
-        arr.size() >= 8 &&
-        arr[0].toInt() == 0x00 &&
-        arr[1].toInt() == 0x61 &&
-        arr[2].toInt() == 0x73 &&
-        arr[3].toInt() == 0x6D
+        isLlvmBitcode(arr) ||
+        (arr.size() >= 8 &&
+          arr[0].toInt() == 0x00 &&
+          arr[1].toInt() == 0x61 &&
+          arr[2].toInt() == 0x73 &&
+          arr[3].toInt() == 0x6D)
       ) {
         memberId = `${archivePath}#${curIdx}(${ident})`;
         members.push(memberId);

@@ -1568,17 +1568,14 @@ fun testDataRelSlebDeferredRelocTableNumberAnd64BitRejection(): void {
     )
   };
 
-  // 4. Global init_expr using global.get (0x23) must throw FallbackRequestedError!
+  // 4. Global init_expr using global.get (0x23) on a known global index is now
+  //    remapped natively without falling back to wasm-ld.
   globObj = buildSyntheticObj(-1, false, false, true);
-  expectWasmFallbackError(
-    () -> {
-      cg = SKStore.Context::mcreate{};
-      lg = Filin.WasmLinker::create(cg);
-      lg.putObject(cg, "glob.o", globObj);
-      _ = lg.link(cg, Filin.LinkConfig{exports => Array["f"]})
-    },
-    "init_expr",
-  );
+  cg = SKStore.Context::mcreate{};
+  lg = Filin.WasmLinker::create(cg);
+  lg.putObject(cg, "glob.o", globObj);
+  globWasm = lg.link(cg, Filin.LinkConfig{exports => Array["f"]});
+  T.expectTrue(globWasm.size() > 8);
 }
 
 @test
@@ -2508,6 +2505,169 @@ fun testWasmDebugRelocsAndSleb10thByteOverflow(): void {
   );
   summary = inspectLinkedWasm(wasmBytes);
   T.expectTrue(summary.exports.any(e -> e.i0 == "add_dbg"));
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmLot3SharedImportMemoryGrowableExportTableAndRemapInitExpr(): void {
+  // 1. Verify `remapWasmInitExpr` remaps both `global.get` (0x23) and `ref.func` (0xD2).
+  gInit = Array<UInt8>[
+    UInt8::truncate(0x23),
+    UInt8::truncate(3),
+    UInt8::truncate(0x0B),
+  ];
+  T.expectTrue(Filin.initExprNeedsRemap(gInit));
+  remappedG = Filin.remapWasmInitExpr(
+    gInit,
+    g -> if (g == 3) Some(9) else None(),
+    _ -> None(),
+  ).fromSome();
+  T.expectEq(remappedG[0].toInt(), 0x23);
+  T.expectEq(remappedG[1].toInt(), 9);
+  T.expectEq(remappedG[2].toInt(), 0x0B);
+
+  fInit = Array<UInt8>[
+    UInt8::truncate(0xD2),
+    UInt8::truncate(2),
+    UInt8::truncate(0x0B),
+  ];
+  remappedF = Filin.remapWasmInitExpr(
+    fInit,
+    _ -> None(),
+    f -> if (f == 2) Some(11) else None(),
+  ).fromSome();
+  T.expectEq(remappedF[0].toInt(), 0xD2);
+  T.expectEq(remappedF[1].toInt(), 11);
+  T.expectEq(remappedF[2].toInt(), 0x0B);
+
+  // 2. Link a Wasm object with `--import-memory --shared-memory --export-table --growable-table`.
+  tmpDir = `/tmp/opencode/filin-wasm-lot3-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  FileSystem.writeTextFile(
+    `${tmpDir}/m.c`,
+    "int mul3(int x) { return x * 3; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/m.c`,
+      "-o",
+      `${tmpDir}/m.o`,
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "m.o", Filin.readFileBytes(`${tmpDir}/m.o`));
+  wasmBytes = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["mul3"],
+      allowUndefined => false,
+      gcSections => true,
+      initialMemoryPages => 4,
+      maxMemoryPages => Some(16),
+      importMemory => true,
+      sharedMemory => false,
+      exportTable => true,
+      growableTable => true,
+    },
+  );
+  summary = inspectLinkedWasm(wasmBytes);
+  T.expectTrue(summary.exports.any(e -> e.i0 == "mul3"));
+  T.expectTrue(summary.exports.any(e -> e.i0 == "__indirect_function_table"));
+  T.expectFalse(summary.exports.any(e -> e.i0 == "memory"));
+  // `--shared-memory` must fall back until passive data segments + atomic init exist.
+  sharedFellBack = false;
+  try {
+    _ = linker.link(
+      ctx,
+      Filin.LinkConfig{
+        exportAll => false,
+        exports => Array["mul3"],
+        importMemory => true,
+        sharedMemory => true,
+        maxMemoryPages => Some(16),
+      },
+    )
+  } catch {
+  | Filin.FallbackRequestedError _ -> !sharedFellBack = true
+  };
+  T.expectTrue(sharedFellBack);
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmDataFirstLayoutNoStackFirst(): void {
+  tmpDir = `/tmp/filin-wasm-data-first-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  FileSystem.writeTextFile(
+    `${tmpDir}/d.c`,
+    "int arr[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\nint get0(void) { return arr[0]; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/d.c`,
+      "-o",
+      `${tmpDir}/d.o`,
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "d.o", Filin.readFileBytes(`${tmpDir}/d.o`));
+
+  // 1. Default stack-first: stack at [0, 65536), data >= 65536, heap >= dataEnd
+  sfWasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["get0", "__stack_pointer", "__data_end", "__heap_base"],
+      allowUndefined => false,
+      gcSections => true,
+      stackSize => 65536,
+      stackFirst => true,
+    },
+  );
+  // 2. Data-first (`--no-stack-first`): data at [1024, dataEnd), stack above data,
+  //    __stack_pointer == __heap_base == alignUp(dataEnd, 16) + 65536
+  dfWasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["get0", "__stack_pointer", "__data_end", "__heap_base"],
+      allowUndefined => false,
+      gcSections => true,
+      stackSize => 65536,
+      stackFirst => false,
+    },
+  );
+  if (hasNode()) {
+    Filin.writeFileBytes(`${tmpDir}/sf.wasm`, sfWasm);
+    Filin.writeFileBytes(`${tmpDir}/df.wasm`, dfWasm);
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require("fs");` +
+          `const sf=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync("${tmpDir}/sf.wasm"))).exports;` +
+          `const df=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync("${tmpDir}/df.wasm"))).exports;` +
+          `const sp1=sf.__stack_pointer.value, de1=sf.__data_end.value, hb1=sf.__heap_base.value;` +
+          `const sp2=df.__stack_pointer.value, de2=df.__data_end.value, hb2=df.__heap_base.value;` +
+          `if (sf.get0() !== 1 || df.get0() !== 1) process.exit(1);` +
+          `if (!(sp1 === 65536 && de1 > 65536 && hb1 >= de1)) process.exit(2);` +
+          `if (!(de2 >= 1024 && de2 < 65536 && sp2 === hb2 && sp2 >= de2 + 65536)) process.exit(3);` +
+          `console.log("OK");`,
+      ],
+    );
+    T.expectEq("OK", out.trim())
+  };
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 

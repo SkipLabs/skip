@@ -232,6 +232,58 @@ private fun readInitExpr(r: mutable BinReader): Array<UInt8> {
   }
 }
 
+// Remap global (`0x23`) and function (`0xD2`) indices inside a Wasm `init_expr`.
+// Returns `None()` if an unknown opcode or unmapped index is encountered.
+fun remapWasmInitExpr(
+  initExpr: Array<UInt8>,
+  mapGlobal: Int -> ?Int,
+  mapFunc: Int -> ?Int,
+): ?Array<UInt8> {
+  r = BinReader::create(initExpr);
+  w = mutable BinWriter();
+  while (!r.eof()) {
+    op = r.readU8();
+    op match {
+    | 0x0B ->
+      w.writeU8(0x0B);
+      return Some(w.toArray())
+    | 0x41 ->
+      w.writeU8(0x41);
+      w.writeSleb(r.readSleb())
+    | 0x42 ->
+      w.writeU8(0x42);
+      w.writeSleb(r.readSleb())
+    | 0x43 ->
+      w.writeU8(0x43);
+      w.writeBytes(r.readBytes(4))
+    | 0x44 ->
+      w.writeU8(0x44);
+      w.writeBytes(r.readBytes(8))
+    | 0xD0 ->
+      w.writeU8(0xD0);
+      w.writeU8(r.readU8())
+    | 0x23 ->
+      oldIdx = r.readUleb();
+      mapGlobal(oldIdx) match {
+      | Some(newIdx) ->
+        w.writeU8(0x23);
+        w.writeUleb(newIdx)
+      | None() -> return None()
+      }
+    | 0xD2 ->
+      oldIdx = r.readUleb();
+      mapFunc(oldIdx) match {
+      | Some(newIdx) ->
+        w.writeU8(0xD2);
+        w.writeUleb(newIdx)
+      | None() -> return None()
+      }
+    | _ -> return None()
+    }
+  };
+  None()
+}
+
 // Return true if `initExpr` references a global/function index (`global.get`
 // 0x23 or `ref.func` 0xD2) or an unknown opcode that cannot be copied verbatim.
 fun initExprNeedsRemap(initExpr: Array<UInt8>): Bool {
