@@ -333,8 +333,9 @@ class Config{
         }
       }
     };
-    // Export `main` as the main entry point if none was specified.
-    if (emit == "link" && exportAs.isEmpty()) {
+    // Export `main` as the main entry point if none was specified (not in
+    // `--check` mode, where libraries without `main` must check cleanly).
+    if (emit == "link" && !check && exportAs.isEmpty()) {
       exportAs.set("main", "skip_main")
     };
 

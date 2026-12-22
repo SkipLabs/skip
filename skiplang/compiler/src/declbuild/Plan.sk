@@ -105,6 +105,18 @@ class BindStep(
   outDir: String,
 ) uses Equality
 
+// A named build output produced from a shared plan (`[[output]]`).
+// `kind` is one of `"bin"`, `"cdylib"`, or `"lib"`.
+// Optional `rootModule` scopes the output to the transitive module closure of
+// that `[[module]]` (omitted => all modules in the plan).
+class OutputEntry(
+  name: String,
+  kind: String,
+  main: ?String,
+  outPath: String,
+  rootModule: ?String = None(),
+) uses Equality
+
 class Plan(
   modules: Array<ModuleEntry>,
   externSteps: Array<ExternStep> = Array[],
@@ -112,7 +124,44 @@ class Plan(
   resources: Array<ResourceEntry> = Array[],
   llvmUnits: Array<LlvmTranslationUnit> = Array[],
   bindSteps: Array<BindStep> = Array[],
-) uses Equality
+  outputs: Array<OutputEntry> = Array[],
+) uses Equality {
+  // Returns the transitive closure of `rootModule` (inclusive) via `deps`.
+  fun moduleClosure(rootModule: String): UnorderedSet<String> {
+    byName = mutable Map<String, ModuleEntry>[];
+    for (m in this.modules) byName.set(m.name, m);
+    visited = mutable UnorderedSet<String>[];
+    walk = (_n: String) -> void;
+    !walk = (n: String) -> {
+      if (!visited.maybeInsert(n)) return void;
+      byName.maybeGet(n).each(m -> {
+        for (d in m.deps) walk(d)
+      })
+    };
+    walk(rootModule);
+    visited.chill()
+  }
+
+  // Returns a view of this plan without `outputs` (so adding/editing sibling
+  // `[[output]]` entries never invalidates another output's `LinkInputFile`).
+  fun withoutOutputs(): Plan {
+    this with {outputs => Array[]}
+  }
+
+  // Returns a view of this plan filtered to modules in `allowedModules`
+  // (with `outputs` cleared to prevent cross-output cache invalidation).
+  fun filterModules(allowedModules: UnorderedSet<String>): Plan {
+    Plan(
+      this.modules.filter(m -> allowedModules.contains(m.name)),
+      this.externSteps.filter(e -> allowedModules.contains(e.moduleName)),
+      this.cUnits.filter(c -> allowedModules.contains(c.moduleName)),
+      this.resources.filter(r -> allowedModules.contains(r.moduleName)),
+      this.llvmUnits.filter(l -> allowedModules.contains(l.moduleName)),
+      this.bindSteps.filter(b -> allowedModules.contains(b.moduleName)),
+      Array[],
+    )
+  }
+}
 
 // ---------------------------------------------------------------------------
 // TOML parser for `plan.toml`
@@ -211,7 +260,7 @@ fun parse(source: String, planPath: String): Plan {
   };
   expectAllowed(
     root,
-    Array["module", "extern", "c", "llvm", "resource", "bind"],
+    Array["module", "extern", "c", "llvm", "resource", "bind", "output"],
     planPath,
   );
   planDir = Path.dirname(Path.resolve(planPath));
@@ -619,6 +668,51 @@ fun parse(source: String, planPath: String): Plan {
   | Some(_) -> throw Error(`${planPath}: 'bind' must be an array of tables`)
   };
 
+  outputs = mutable Vector<OutputEntry>[];
+  seenOutputNames = mutable UnorderedSet<String>[];
+  seenOutputPaths = mutable UnorderedSet<String>[];
+  root.maybeGet("output") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[output]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(
+        t,
+        Array["name", "kind", "main", "out", "root-module"],
+        ctx,
+      );
+      name = reqString(t, "name", ctx);
+      BuildDescriptor.validateIdentifier(name, `${ctx}.name`);
+      kind = optString(t, "kind", ctx).default("bin");
+      if (kind != "bin" && kind != "cdylib" && kind != "lib") {
+        throw Error(
+          `${ctx}.kind: unsupported output kind '${kind}' (supported: bin, cdylib, lib)`,
+        )
+      };
+      mainOpt = optString(t, "main", ctx);
+      if (kind == "bin" && mainOpt.isNone()) {
+        throw Error(`${ctx}.main: required for kind = "bin"`)
+      };
+      if (kind != "bin" && mainOpt.isSome()) {
+        throw Error(`${ctx}.main: only valid for kind = "bin"`)
+      };
+      outPath = Path.normalize(resolvePath(planDir, reqString(t, "out", ctx)));
+      rootModOpt = optString(t, "root-module", ctx);
+      if (!seenOutputNames.maybeInsert(name)) {
+        throw Error(`${ctx}: duplicate output name '${name}'`)
+      };
+      if (!seenOutputPaths.maybeInsert(outPath)) {
+        throw Error(`${ctx}: duplicate output path '${outPath}'`)
+      };
+      outputs.push(OutputEntry(name, kind, mainOpt, outPath, rootModOpt))
+    })
+  | Some(_) -> throw Error(`${planPath}: 'output' must be an array of tables`)
+  };
+
   // Validate cross-references and acyclicity of the flat plan.
   modByName = mutable Map<String, ModuleEntry>[];
   for (m in modules) modByName.set(m.name, m);
@@ -655,6 +749,17 @@ fun parse(source: String, planPath: String): Plan {
         }'`,
       )
     }
+  };
+  for (o in outputs) {
+    o.rootModule.each(rm -> {
+      if (!modNames.contains(rm)) {
+        throw Error(
+          `${planPath}: output '${
+            o.name
+          }' references unknown root-module '${rm}'`,
+        )
+      }
+    })
   };
   for (c in cUnits) {
     if (!modNames.contains(c.moduleName)) {
@@ -753,6 +858,7 @@ fun parse(source: String, planPath: String): Plan {
     resources.toArray(),
     llvmUnits.toArray(),
     bindSteps.toArray(),
+    outputs.toArray(),
   )
 }
 
