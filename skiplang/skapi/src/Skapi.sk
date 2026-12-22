@@ -790,6 +790,7 @@ class ParamSpec{
   schema: ?Schema = None(),
   short: ?String = None(),
   positional: Bool = false,
+  hidden: Bool = false,
 } {
   fun effectiveOpenApiSchema(): JSON.Object {
     this.schema match {
@@ -834,7 +835,7 @@ class ParamSpec{
       )
     });
     needsCliRequired = this.isEffectivelyRequired();
-    this.kind match {
+    arg = this.kind match {
     | PString() ->
       a = if (this.positional) {
         Cli.Arg::string(this.name).positional().about(this.description)
@@ -920,7 +921,8 @@ class ParamSpec{
         a.default_values(strs.toArray())
       | _ -> a
       }
-    }
+    };
+    if (this.hidden) arg.hidden() else arg
   }
 }
 

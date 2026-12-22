@@ -94,7 +94,7 @@ class Config{
   emitAbiPath: ?String = None(),
 } {
   static fun make(
-    results: Cli.ParseResults,
+    results: Skapi.Params,
     archiveCache: ?mutable Sklib.MetadataCache = None(),
   ): this {
     optConfig = Optimize.Config::make(
@@ -108,7 +108,7 @@ class Config{
 
     input_files_vec = mutable Vector[];
     static_libs_vec = mutable Vector[];
-    for (input_file in results.getArray("files")) {
+    for (input_file in results.getStringArray("files")) {
       if (input_file.endsWith(".sk")) {
         input_files_vec.push(input_file)
       } else if (input_file.endsWith(".a")) {
@@ -165,10 +165,10 @@ class Config{
       .maybeGetString("sysroot")
       .default(Path.join(basePath, "lib"));
     sklib_search_paths = Array[sysroot].concat(
-      results.getArray("library-paths"),
+      results.getStringArray("library-paths"),
     );
 
-    dep_roots = results.getArray("libraries");
+    dep_roots = results.getStringArray("libraries");
     direct_dependencies = dep_roots.map(v ->
       if (v.contains("=")) v.splitFirst("=").i0 else v
     );
@@ -180,8 +180,8 @@ class Config{
     dependencies = dependency_resolver.resolve(dep_roots);
 
     buildPlan = results.maybeGetString("plan");
-    buildModules = results.getArray("module");
-    buildProfiles = results.getArray("profiles");
+    buildModules = results.getStringArray("module");
+    buildProfiles = results.getStringArray("profiles");
     buildRoot = results.maybeGetString("root");
     manifestPath = results.maybeGetString("manifest");
     compileCommandsPath = results.maybeGetString("compile-commands");
@@ -281,16 +281,16 @@ class Config{
     disasmAll = results.getBool("disasm-all");
     disasmAnnotated = results.getBool("disasm-annotated");
     disasmFiles = UnorderedSet::createFromItems(
-      results.getArray("disasm-file"),
+      results.getStringArray("disasm-file"),
     );
     disasmFunctions = UnorderedSet::createFromItems(
-      results.getArray("disasm-function"),
+      results.getStringArray("disasm-function"),
     );
     exportedFunctions = UnorderedSet::createFromItems(
-      results.getArray("export-function"),
+      results.getStringArray("export-function"),
     );
     exportedAsFunctions = UnorderedSet::createFromItems(
-      results.getArray("export-function-as"),
+      results.getStringArray("export-function-as"),
     );
     // profilePath = results.getString("profile-path");
     asan = results.getBool("asan");

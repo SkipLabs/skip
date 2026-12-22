@@ -849,4 +849,63 @@ untracked fun testGraphServiceEmptyArgvDefaultOpCloseMaskingAndEnvPurge(): void 
   }
 }
 
+@test
+untracked fun testCliOnlyEnforcedInCallOperationAndPrevalidateShortCircuit(): void {
+  svc = Skapi.GraphServiceBuilder::create(
+    "clionly_test",
+    "1.0.0",
+    "Test cliOnly enforcement and prevalidate short-circuit",
+  )
+    .mutation(
+      "secret_cli",
+      "CLI-only mutation",
+      Array[
+        Skapi.ParamSpec{
+          name => "version",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+        },
+      ],
+      untracked (_ctx, _params) ~> Success(JSON.String("ran")),
+    ){
+      rawCliOutput => true,
+      cliOnly => true,
+      cliPrevalidate => Some((params, _db, _oneShot) ~>
+        if (params.getBool("version")) {
+          Some(Success(JSON.String("v1.0.0")))
+        } else {
+          None()
+        }
+      ),
+    }
+    .build();
+
+  // Direct callOperation rejects cliOnly operations when fromCli is false.
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    rt.callOperation("secret_cli", Skapi.Params(Map[])) match {
+    | Failure(err) -> T.expectEq(err.status, 404)
+    | Success _ -> invariant_violation("expected 404 for cliOnly callOperation")
+    }
+  } finally {
+    rt.close()
+  };
+
+  // CLI invocation succeeds and cliPrevalidate short-circuits before openRuntime.
+  (c1, o1) = svc.runCliArgs(Array["secret_cli"]);
+  T.expectEq(c1, 0);
+  T.expectEq(o1, "ran");
+
+  (c2, o2) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/nonexistent/dir/should_not_open.db",
+      "secret_cli",
+      "--version",
+    ],
+  );
+  T.expectEq(c2, 0);
+  T.expectEq(o2, "v1.0.0")
+}
+
 module end;
