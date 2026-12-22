@@ -6222,6 +6222,7 @@ fun computeFunctionChunk(
   } catch {
   | exn @ SkipError.SkipErrorException _ -> throw exn
   | exn @ SkipError.CompileFailureException _ -> throw exn
+  | exn @ SKStore.ParallelContextUnavailable _ -> throw exn
   | exn ->
     throw SkipError.CompileFailureException{
       message => `While emitting ${f.id}: ${exn.getMessage()}`,
@@ -6830,7 +6831,8 @@ fun graph(
     ReactiveModel.dirName("emit", "constValues"),
     computeConstValues,
   );
-  functionChunks = functions.mapPure(
+  workers = ReactiveLink.compileWorkers();
+  functionChunks = functions.parallelMapPure(
     ReactiveModel.InstanceKey::keyType,
     T.ChunkFile::type,
     context,
@@ -6849,17 +6851,17 @@ fun graph(
         constValues,
         effects,
         amounts,
-      )
-    ,
+      ),
+    workers,
   );
-  classChunks = layouts.mapPure(
+  classChunks = layouts.parallelMapPure(
     ReactiveModel.ClassKey::keyType,
     T.ChunkFile::type,
     context,
     ReactiveModel.dirName("emit", "classes"),
     (r, writer, key, values) ~>
-      computeClassChunk(r, writer, key, values, sigs, dispatch, vtableSlots)
-    ,
+      computeClassChunk(r, writer, key, values, sigs, dispatch, vtableSlots),
+    workers,
   );
   Outputs(sigs, functionChunks, classChunks)
 }

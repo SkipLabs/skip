@@ -1517,6 +1517,7 @@ fun computeFunction(
       devirtualized,
     )
   } catch {
+  | exn @ SKStore.ParallelContextUnavailable _ -> throw exn
   | exn @ SkipError.SkipErrorException _ -> throw exn
   | exn @ SkipError.CompileFailureException _ -> throw exn
   | exn ->
@@ -1638,14 +1639,37 @@ fun graph(
   converter: O.Converter,
   devirtualized: SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
 ): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
-  instances.map(
+  instances.parallelMap(
     ReactiveModel.InstanceKey::keyType,
     IR.FunctionFile::type,
     context,
     ReactiveModel.dirName("bodies", "functions"),
-    (context, writer, key, values) ~>
+    (reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      readCtx = reader.readContext();
+      iter = values.values();
+      first = iter.next().fromSome();
+      computeFunction(
+        readCtx,
+        writer,
+        key,
+        mutable SKStore.NonEmptyIterator(first, iter),
+        converter,
+        devirtualized,
+      );
+      reader.recordContext(readCtx)
+    },
+    None(),
+    ReactiveLink.compileWorkers(),
+    _ ~> true,
+    Some((context, writer, key, values) ~>
       computeFunction(context, writer, key, values, converter, devirtualized)
-    ,
+    ),
+    None(),
+    None(),
+    false,
+    None(),
+    8,
   )
 }
 

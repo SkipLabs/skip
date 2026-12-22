@@ -1283,12 +1283,35 @@ fun graph(
       }
     },
   );
-  classes.map(
+  classes.parallelMap(
     ReactiveModel.ClassKey::keyType,
     LayoutFile::type,
     context,
     ReactiveModel.dirName("layout", "classes"),
-    (context, writer, key, values) ~>
+    (reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      readCtx = reader.readContext();
+      iter = values.values();
+      first = iter.next().fromSome();
+      computeLayout(
+        readCtx,
+        writer,
+        key,
+        mutable SKStore.NonEmptyIterator(first, iter),
+        converter,
+        multiOffsets,
+        ptrSizeHandle,
+        typeSwitchTargets,
+        taggedByClass,
+        liveTaggedPerBase,
+        liveHeapPerBase,
+      );
+      reader.recordContext(readCtx)
+    },
+    None(),
+    ReactiveLink.compileWorkers(),
+    _ ~> true,
+    Some((context, writer, key, values) ~>
       computeLayout(
         context,
         writer,
@@ -1302,7 +1325,12 @@ fun graph(
         liveTaggedPerBase,
         liveHeapPerBase,
       )
-    ,
+    ),
+    None(),
+    None(),
+    false,
+    None(),
+    8,
   )
 }
 
