@@ -63,6 +63,7 @@ EXPECTED_SECONDS = {
     "test_reactive_sklib_incremental": 58.7,
     "test_reactive_mode_parity": 48.3,
     "test_subprocess_capture_pipes": 34.3,
+    "test_skc_service": 5.0,
     "test_bootstrap_modules": 1.5,
     "test_run_backend_tests": 0.6,
     "test_branch_replay": 0.4,

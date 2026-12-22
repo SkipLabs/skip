@@ -184,9 +184,20 @@ untracked fun main(): void {
     )
     .arg(Cli.Arg::string("files").positional().repeatable());
   argv = Environ.args().drop(1).collect(Array);
+  if (SkcService.isServiceInvocation(argv)) {
+    if (SkcService.needsNoAslr(argv)) {
+      Runtime.ensureNoAslr()
+    };
+    svc = SkcService.build(cmd);
+    (code, out) = svc.runCliArgs(argv);
+    if (!out.isEmpty()) {
+      if (code == 0) print_string(out) else print_error_ln(out)
+    };
+    skipExit(code)
+  };
   results = Cli.parseArgsFrom(cmd, argv);
   if (results.error.isNone() && results.getBool("help")) {
-    print_string(Cli.usage(cmd, true));
+    print_string(Cli.usage(cmd, true) + SkcService.serviceHelpSuffix());
     skipExit(0)
   };
 
