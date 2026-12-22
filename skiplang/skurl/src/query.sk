@@ -1,0 +1,119 @@
+module SKUrl;
+
+// Immutable, Orderable ordered list of `application/x-www-form-urlencoded`
+// query parameters (preserving duplicate keys and insertion order).
+class QueryParams(entries: Array<(String, String)>) uses Orderable, Show {
+  static fun empty(): QueryParams {
+    QueryParams(Array[])
+  }
+
+  static fun parse(query: String): Result<QueryParams, UrlError> {
+    trimmed = if (query.startsWith("?")) query.stripPrefix("?") else query;
+    static::parseRaw(trimmed)
+  }
+
+  static fun parseRaw(query: String): Result<QueryParams, UrlError> {
+    if (query.isEmpty()) {
+      return Success(QueryParams::empty());
+    };
+    entries = mutable Vector[];
+    for (part in query.split("&")) {
+      if (part.isEmpty()) {
+        continue;
+      };
+      if (part.contains("=")) {
+        (rawKey, rawVal) = part.splitFirst("=");
+        k = formDecode(rawKey)?;
+        v = formDecode(rawVal)?;
+        entries.push((k, v));
+      } else {
+        k = formDecode(part)?;
+        entries.push((k, ""));
+      };
+    };
+    Success(QueryParams(entries.toArray()))
+  }
+
+  fun size(): Int {
+    this.entries.size()
+  }
+
+  fun isEmpty(): Bool {
+    this.entries.isEmpty()
+  }
+
+  fun has(key: String): Bool {
+    for (e in this.entries) {
+      if (e.i0 == key) {
+        return true;
+      };
+    };
+    false
+  }
+
+  fun get(key: String): ?String {
+    for (e in this.entries) {
+      if (e.i0 == key) {
+        return Some(e.i1);
+      };
+    };
+    None()
+  }
+
+  fun getAll(key: String): Array<String> {
+    out = mutable Vector[];
+    for (e in this.entries) {
+      if (e.i0 == key) {
+        out.push(e.i1);
+      };
+    };
+    out.toArray()
+  }
+
+  fun append(key: String, value: String): QueryParams {
+    out = mutable Vector[];
+    for (e in this.entries) {
+      out.push(e);
+    };
+    out.push((key, value));
+    QueryParams(out.toArray())
+  }
+
+  // Replace the first existing occurrence of `key` and remove any duplicates,
+  // or append `(key, value)` if `key` is absent.
+  fun set(key: String, value: String): QueryParams {
+    out = mutable Vector[];
+    replaced = false;
+    for (e in this.entries) {
+      if (e.i0 == key) {
+        if (!replaced) {
+          out.push((key, value));
+          !replaced = true;
+        };
+      } else {
+        out.push(e);
+      };
+    };
+    if (!replaced) {
+      out.push((key, value));
+    };
+    QueryParams(out.toArray())
+  }
+
+  fun remove(key: String): QueryParams {
+    out = mutable Vector[];
+    for (e in this.entries) {
+      if (e.i0 != key) {
+        out.push(e);
+      };
+    };
+    QueryParams(out.toArray())
+  }
+
+  fun toString(): String {
+    parts = this.entries.map(e -> `${formEncode(e.i0)}=${formEncode(e.i1)}`);
+    "&".join(parts)
+  }
+}
+
+module end;

@@ -1,0 +1,783 @@
+module SKUrl;
+
+base class Host uses Orderable, Show {
+  children =
+  | Domain(name: String)
+  | Ipv4(a: UInt8, b: UInt8, c: UInt8, d: UInt8)
+  | Ipv6(addr: String)
+
+  fun toString(): String
+  | Domain(name) -> name
+  | Ipv4(a, b, c, d) -> `${a.toInt()}.${b.toInt()}.${c.toInt()}.${d.toInt()}`
+  | Ipv6(addr) -> `[${addr}]`
+}
+
+fun defaultPortForScheme(scheme: String): ?Int {
+  scheme.lowercase() match {
+  | "http" | "ws" -> Some(80)
+  | "https" | "wss" -> Some(443)
+  | "ftp" -> Some(21)
+  | "ssh" -> Some(22)
+  | _ -> None()
+  }
+}
+
+private fun isAsciiAlpha(c: Int): Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+private fun isAsciiDigit(c: Int): Bool {
+  c >= 48 && c <= 57
+}
+
+private fun isHexDigit(c: Int): Bool {
+  isAsciiDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+private fun isPcharByte(c: Int): Bool {
+  isUnreservedByte(c) ||
+    isSubDelimByte(c) ||
+    c == 58 ||
+    c ==
+      64 // : @
+}
+
+private fun isUserinfoByte(c: Int): Bool {
+  isUnreservedByte(c) ||
+    isSubDelimByte(c) ||
+    c ==
+      58 // :
+}
+
+private fun isRegNameByte(c: Int): Bool {
+  isUnreservedByte(c) || isSubDelimByte(c)
+}
+
+private fun isPathByte(c: Int): Bool {
+  isPcharByte(c) ||
+    c ==
+      47 // /
+}
+
+private fun isQueryOrFragByte(c: Int): Bool {
+  isPcharByte(c) ||
+    c == 47 ||
+    c ==
+      63 // / ?
+}
+
+private fun validatePctEncoded(
+  s: String,
+  allowByte: Int -> Bool,
+  label: String,
+): Result<void, UrlError> {
+  bytes = s.bytes().toArray();
+  n = bytes.size();
+  i = 0;
+  while (i < n) {
+    b = bytes[i].toInt();
+    if (b == 37) {
+      if (
+        i + 2 >= n ||
+        !isHexDigit(bytes[i + 1].toInt()) ||
+        !isHexDigit(bytes[i + 2].toInt())
+      ) {
+        return Failure(
+          UrlError(`Invalid percent-encoding in ${label}: '${s}'`),
+        );
+      };
+      !i = i + 3;
+    } else if (!allowByte(b)) {
+      return Failure(UrlError(`Invalid character in ${label}: '${s}'`));
+    } else {
+      !i = i + 1;
+    };
+  };
+  Success(void)
+}
+
+private fun isSchemeChar(c: Int): Bool {
+  isAsciiAlpha(c) || isAsciiDigit(c) || c == 43 || c == 45 || c == 46
+}
+
+private fun isValidScheme(s: String): Bool {
+  bytes = s.bytes().toArray();
+  if (bytes.isEmpty() || !isAsciiAlpha(bytes[0].toInt())) {
+    return false;
+  };
+  for (i in Range(1, bytes.size())) {
+    if (!isSchemeChar(bytes[i].toInt())) {
+      return false;
+    };
+  };
+  true
+}
+
+private fun tryParseIpv4(s: String): ?Host {
+  parts = s.split(".");
+  if (parts.size() != 4) {
+    return None();
+  };
+  octets = mutable Vector[];
+  for (p in parts) {
+    if (p.isEmpty() || p.length() > 3) {
+      return None();
+    };
+    // Reject leading zeros like "01".
+    if (p.length() > 1 && p.startsWith("0")) {
+      return None();
+    };
+    // Ensure digits only.
+    for (ch in p.getIter()) {
+      c = ch.code();
+      if (c < 48 || c > 57) {
+        return None();
+      };
+    };
+    v = p.toIntOption() match {
+    | Some(n) if (n >= 0 && n <= 255) -> n
+    | _ -> return None()
+    };
+    octets.push(UInt8::truncate(v));
+  };
+  Some(Ipv4(octets[0], octets[1], octets[2], octets[3]))
+}
+
+private fun isValidH16(g: String): Bool {
+  if (g.isEmpty() || g.length() > 4) {
+    return false;
+  };
+  for (ch in g.getIter()) {
+    if (!isHexDigit(ch.code())) {
+      return false;
+    };
+  };
+  true
+}
+
+private fun countIpv6SideGroups(side: String, allowTrailingIpv4: Bool): ?Int {
+  if (side.isEmpty()) {
+    return Some(0);
+  };
+  parts = side.split(":");
+  count = 0;
+  lastIdx = parts.size() - 1;
+  for (i => p in parts) {
+    if (p.isEmpty()) {
+      return None();
+    };
+    if (allowTrailingIpv4 && i == lastIdx && p.contains(".")) {
+      if (tryParseIpv4(p).isNone()) {
+        return None();
+      };
+      !count = count + 2;
+    } else if (isValidH16(p)) {
+      !count = count + 1;
+    } else {
+      return None();
+    };
+  };
+  Some(count)
+}
+
+private fun isValidIpv6(inner: String): Bool {
+  if (inner.isEmpty() || inner.contains(":::")) {
+    return false;
+  };
+  if (inner.startsWith(":") && !inner.startsWith("::")) {
+    return false;
+  };
+  if (inner.endsWith(":") && !inner.endsWith("::")) {
+    return false;
+  };
+  if (inner.contains("::")) {
+    (left, right) = inner.splitFirst("::");
+    if (right.contains("::")) {
+      return false;
+    };
+    leftGroups = countIpv6SideGroups(left, false) match {
+    | Some(n) -> n
+    | None() -> return false
+    };
+    rightGroups = countIpv6SideGroups(right, true) match {
+    | Some(n) -> n
+    | None() -> return false
+    };
+    leftGroups + rightGroups < 8
+  } else {
+    countIpv6SideGroups(inner, true) match {
+    | Some(n) -> n == 8
+    | None() -> false
+    }
+  }
+}
+
+private fun parseHost(raw: String): Result<Host, UrlError> {
+  if (raw.startsWith("[")) {
+    if (!raw.endsWith("]")) {
+      return Failure(UrlError(`Unclosed IPv6 literal '${raw}'`));
+    };
+    inner = raw.stripPrefix("[").stripSuffix("]");
+    if (!isValidIpv6(inner)) {
+      return Failure(UrlError(`Invalid IPv6 literal '${raw}'`));
+    };
+    return Success(Ipv6(inner.lowercase()));
+  };
+  validatePctEncoded(raw, isRegNameByte, "host")?;
+  lower = raw.lowercase();
+  tryParseIpv4(lower) match {
+  | Some(ip) -> Success(ip)
+  | None() -> Success(Domain(lower))
+  }
+}
+
+private fun parseAuthority(
+  raw: String,
+): Result<(String, ?String, Host, ?Int), UrlError> {
+  // Split optional userinfo@hostport; reject multiple '@' characters.
+  userinfo = "";
+  hostport = raw;
+  if (raw.contains("@")) {
+    (ui, hp) = raw.splitFirst("@");
+    if (hp.contains("@")) {
+      return Failure(UrlError(`Multiple '@' in authority '${raw}'`));
+    };
+    validatePctEncoded(ui, isUserinfoByte, "userinfo")?;
+    !userinfo = ui;
+    !hostport = hp;
+  };
+
+  username = "";
+  password: ?String = None();
+  if (!userinfo.isEmpty()) {
+    if (userinfo.contains(":")) {
+      (u, p) = userinfo.splitFirst(":");
+      !username = u;
+      !password = Some(p);
+    } else {
+      !username = userinfo;
+    };
+  };
+
+  hostStr = hostport;
+  port: ?Int = None();
+  if (hostport.startsWith("[")) {
+    // IPv6 literal: optional :port after closing ']'.
+    if (hostport.contains("]:")) {
+      (h, portStr) = hostport.splitFirst("]:");
+      !hostStr = h + "]";
+      if (!portStr.isEmpty()) {
+        !port = Some(parsePort(portStr)?);
+      };
+    } else if (!hostport.endsWith("]")) {
+      return Failure(UrlError(`Invalid IPv6 authority '${hostport}'`));
+    };
+  } else if (hostport.contains(":")) {
+    (h, portStr) = hostport.splitFirst(":");
+    !hostStr = h;
+    if (!portStr.isEmpty()) {
+      !port = Some(parsePort(portStr)?);
+    };
+  };
+
+  host = parseHost(hostStr)?;
+  Success((username, password, host, port))
+}
+
+private fun parsePort(s: String): Result<Int, UrlError> {
+  for (ch in s.getIter()) {
+    if (!isAsciiDigit(ch.code())) {
+      return Failure(UrlError(`Invalid port '${s}'`));
+    };
+  };
+  // Strip leading zeros and bound digit count before toIntOption to prevent
+  // 64-bit integer wraparound on huge digit strings.
+  stripped = s;
+  while (stripped.length() > 1 && stripped.startsWith("0")) {
+    !stripped = stripped.stripPrefix("0");
+  };
+  if (stripped.length() > 5) {
+    return Failure(UrlError(`Port out of range: '${s}'`));
+  };
+  stripped.toIntOption() match {
+  | Some(p) if (p >= 0 && p <= 65535) -> Success(p)
+  | _ -> Failure(UrlError(`Port out of range: '${s}'`))
+  }
+}
+
+// RFC 3986 §5.2.4 `remove_dot_segments`.
+fun removeDotSegments(path: String): String {
+  buf = path;
+  out = mutable Vector[];
+  while (!buf.isEmpty()) {
+    if (buf.startsWith("../")) {
+      !buf = buf.stripPrefix("../");
+    } else if (buf.startsWith("./")) {
+      !buf = buf.stripPrefix("./");
+    } else if (buf.startsWith("/./")) {
+      !buf = "/" + buf.stripPrefix("/./");
+    } else if (buf == "/.") {
+      !buf = "/";
+    } else if (buf.startsWith("/../")) {
+      !buf = "/" + buf.stripPrefix("/../");
+      if (!out.isEmpty()) {
+        _ = out.pop();
+      };
+    } else if (buf == "/..") {
+      !buf = "/";
+      if (!out.isEmpty()) {
+        _ = out.pop();
+      };
+    } else if (buf == "." || buf == "..") {
+      !buf = "";
+    } else {
+      // Move first path segment (including leading '/' if present) to `out`.
+      if (buf.startsWith("/")) {
+        rest = buf.stripPrefix("/");
+        if (rest.contains("/")) {
+          (seg, tail) = rest.splitFirst("/");
+          out.push("/" + seg);
+          !buf = "/" + tail;
+        } else {
+          out.push("/" + rest);
+          !buf = "";
+        };
+      } else {
+        if (buf.contains("/")) {
+          (seg, tail) = buf.splitFirst("/");
+          out.push(seg);
+          !buf = "/" + tail;
+        } else {
+          out.push(buf);
+          !buf = "";
+        };
+      };
+    };
+  };
+  "".join(out)
+}
+
+private fun mergePaths(
+  baseHasAuthority: Bool,
+  basePath: String,
+  relPath: String,
+): String {
+  if (baseHasAuthority && basePath.isEmpty()) {
+    "/" + relPath
+  } else if (basePath.contains("/")) {
+    (dir, _) = basePath.splitLast("/");
+    dir + "/" + relPath
+  } else {
+    relPath
+  }
+}
+
+// Parse and validate a raw RFC 3986 URI reference into raw components:
+// `(schemeOpt, authorityOpt, path, queryOpt, fragmentOpt)`.
+private fun splitRawReference(
+  input: String,
+): Result<(?String, ?String, String, ?String, ?String), UrlError> {
+  rest = input;
+  fragment: ?String = None();
+  if (rest.contains("#")) {
+    (before, frag) = rest.splitFirst("#");
+    validatePctEncoded(frag, isQueryOrFragByte, "fragment")?;
+    !rest = before;
+    !fragment = Some(frag);
+  };
+
+  query: ?String = None();
+  if (rest.contains("?")) {
+    (before, q) = rest.splitFirst("?");
+    validatePctEncoded(q, isQueryOrFragByte, "query")?;
+    !rest = before;
+    !query = Some(q);
+  };
+
+  // Detect scheme if ':' appears before any '/'. In RFC 3986, a ':' in the
+  // first segment of a relative-path reference without a valid scheme is
+  // invalid (`path-noscheme` forbids ':').
+  scheme: ?String = None();
+  if (rest.contains(":")) {
+    (cand, after) = rest.splitFirst(":");
+    if (!cand.contains("/")) {
+      if (!isValidScheme(cand)) {
+        return Failure(UrlError(`Invalid scheme '${cand}' in '${input}'`));
+      };
+      !scheme = Some(cand.lowercase());
+      !rest = after;
+    };
+  };
+
+  authority: ?String = None();
+  if (rest.startsWith("//")) {
+    afterSlashes = rest.stripPrefix("//");
+    if (afterSlashes.contains("/")) {
+      (auth, tail) = afterSlashes.splitFirst("/");
+      !authority = Some(auth);
+      !rest = "/" + tail;
+    } else {
+      !authority = Some(afterSlashes);
+      !rest = "";
+    };
+  };
+
+  validatePctEncoded(rest, isPathByte, "path")?;
+  Success((scheme, authority, rest, query, fragment))
+}
+
+class Url(
+  scheme: String,
+  username: String = "",
+  password: ?String = None(),
+  host: ?Host = None(),
+  port: ?Int = None(),
+  path: String = "",
+  query: ?String = None(),
+  fragment: ?String = None(),
+) uses Orderable, Show {
+  static fun parse(input: String): Result<Url, UrlError> {
+    if (input.isEmpty()) {
+      return Failure(UrlError("Empty URL"));
+    };
+    (schemeOpt, authOpt, path, query, fragment) = splitRawReference(input)?;
+    scheme = schemeOpt match {
+    | Some(s) -> s
+    | None() ->
+      return Failure(UrlError(`Missing or invalid scheme in '${input}'`))
+    };
+
+    authOpt match {
+    | Some(rawAuth) ->
+      (username, password, host, port) = parseAuthority(rawAuth)?;
+      Success(
+        Url(
+          scheme,
+          username,
+          password,
+          Some(host),
+          port,
+          path,
+          query,
+          fragment,
+        ),
+      )
+    | None() ->
+      Success(Url(scheme, "", None(), None(), None(), path, query, fragment))
+    }
+  }
+
+  static fun mustParse(input: String): Url {
+    Url::parse(input) match {
+    | Success(u) -> u
+    | Failure(err) -> invariant_violation(err.toString())
+    }
+  }
+
+  fun effectivePort(): ?Int {
+    this.port match {
+    | Some(p) -> Some(p)
+    | None() -> defaultPortForScheme(this.scheme)
+    }
+  }
+
+  fun authority(): ?String {
+    this.host.map(h -> {
+      out = mutable Vector[];
+      if (!this.username.isEmpty() || this.password is Some(_)) {
+        out.push(this.username);
+        this.password match {
+        | Some(pw) ->
+          out.push(":");
+          out.push(pw)
+        | None() -> void
+        };
+        out.push("@");
+      };
+      out.push(h.toString());
+      this.port match {
+      | Some(p) -> out.push(`:${p}`)
+      | None() -> void
+      };
+      "".join(out)
+    })
+  }
+
+  // Scheme + host + non-default port (e.g. "https://example.com:8443").
+  fun origin(): ?String {
+    this.host.map(h -> {
+      portSuffix = this.port match {
+      | Some(p) if (defaultPortForScheme(this.scheme) != Some(p)) -> `:${p}`
+      | _ -> ""
+      };
+      `${this.scheme}://${h}${portSuffix}`
+    })
+  }
+
+  fun pathSegments(): Array<String> {
+    if (this.path.isEmpty() || this.path == "/") {
+      return Array[];
+    };
+    trimmed = if (this.path.startsWith("/")) {
+      this.path.stripPrefix("/")
+    } else {
+      this.path
+    };
+    trimmed.split("/").toArray()
+  }
+
+  fun queryParams(): Result<QueryParams, UrlError> {
+    this.query match {
+    | Some(q) -> QueryParams::parseRaw(q)
+    | None() -> Success(QueryParams::empty())
+    }
+  }
+
+  // RFC 3986 §5.2 relative reference resolution against `this` as base URL.
+  fun resolve(reference: String): Result<Url, UrlError> {
+    (rScheme, rAuth, rPath, rQuery, rFrag) = splitRawReference(reference)?;
+
+    rScheme match {
+    | Some(s) ->
+      (username, password, host, port) = rAuth match {
+      | Some(a) ->
+        (u, p, h, pt) = parseAuthority(a)?;
+        (u, p, Some(h), pt)
+      | None() -> ("", None(), None(), None())
+      };
+      Success(
+        Url(
+          s,
+          username,
+          password,
+          host,
+          port,
+          removeDotSegments(rPath),
+          rQuery,
+          rFrag,
+        ),
+      )
+    | None() ->
+      rAuth match {
+      | Some(a) ->
+        (u, p, h, pt) = parseAuthority(a)?;
+        Success(
+          Url(
+            this.scheme,
+            u,
+            p,
+            Some(h),
+            pt,
+            removeDotSegments(rPath),
+            rQuery,
+            rFrag,
+          ),
+        )
+      | None() ->
+        if (rPath.isEmpty()) {
+          tQuery = rQuery match {
+          | Some(_) -> rQuery
+          | None() -> this.query
+          };
+          Success(
+            Url(
+              this.scheme,
+              this.username,
+              this.password,
+              this.host,
+              this.port,
+              this.path,
+              tQuery,
+              rFrag,
+            ),
+          )
+        } else {
+          tPath = if (rPath.startsWith("/")) {
+            removeDotSegments(rPath)
+          } else {
+            removeDotSegments(
+              mergePaths(this.host is Some(_), this.path, rPath),
+            )
+          };
+          Success(
+            Url(
+              this.scheme,
+              this.username,
+              this.password,
+              this.host,
+              this.port,
+              tPath,
+              rQuery,
+              rFrag,
+            ),
+          )
+        }
+      }
+    }
+  }
+
+  // Canonicalize scheme/host, strip default port, remove dot segments, and
+  // normalize empty path to "/" for schemes where empty path equals root.
+  fun normalize(): Url {
+    normScheme = this.scheme.lowercase();
+    normHost = this.host.map(h ->
+      h match {
+      | Domain(name) -> Domain(name.lowercase())
+      | Ipv6(addr) -> Ipv6(addr.lowercase())
+      | ip @ Ipv4 _ -> ip
+      }
+    );
+    normPort = this.port match {
+    | Some(p) if (defaultPortForScheme(normScheme) == Some(p)) -> None()
+    | other -> other
+    };
+    normPath = removeDotSegments(this.path);
+    isHttpLike =
+      normScheme == "http" ||
+      normScheme == "https" ||
+      normScheme == "ws" ||
+      normScheme == "wss";
+    finalPath = if (normHost is Some(_) && normPath.isEmpty() && isHttpLike) {
+      "/"
+    } else {
+      normPath
+    };
+    Url(
+      normScheme,
+      this.username,
+      this.password,
+      normHost,
+      normPort,
+      finalPath,
+      this.query,
+      this.fragment,
+    )
+  }
+
+  fun withScheme(scheme: String): Result<Url, UrlError> {
+    if (!isValidScheme(scheme)) {
+      return Failure(UrlError(`Invalid scheme '${scheme}'`));
+    };
+    Success(this with {scheme => scheme.lowercase()})
+  }
+
+  fun withHost(host: ?Host): Result<Url, UrlError> {
+    host match {
+    | Some(h) ->
+      h match {
+      | Domain(name) -> validatePctEncoded(name, isRegNameByte, "host")?
+      | Ipv6(addr) ->
+        if (!isValidIpv6(addr)) {
+          return Failure(UrlError(`Invalid IPv6 literal '[${addr}]'`));
+        }
+      | Ipv4 _ -> void
+      };
+      safePath = if (!this.path.isEmpty() && !this.path.startsWith("/")) {
+        "/" + this.path
+      } else {
+        this.path
+      };
+      Success(this with {host => Some(h), path => safePath})
+    | None() ->
+      Success(
+        this with {
+          username => "",
+          password => None(),
+          host => None(),
+          port => None(),
+        },
+      )
+    }
+  }
+
+  fun withPort(port: ?Int): Result<Url, UrlError> {
+    port match {
+    | Some(_) if (this.host is None()) ->
+      Failure(UrlError("Cannot set port on a URL without a host"))
+    | Some(p) if (p < 0 || p > 65535) ->
+      Failure(UrlError(`Port out of range: ${p}`))
+    | _ -> Success(this with {port})
+    }
+  }
+
+  fun withPath(path: String): Result<Url, UrlError> {
+    validatePctEncoded(path, isPathByte, "path")?;
+    safePath = if (
+      this.host is Some(_) &&
+      !path.isEmpty() &&
+      !path.startsWith("/")
+    ) {
+      "/" + path
+    } else {
+      path
+    };
+    Success(this with {path => safePath})
+  }
+
+  fun withQuery(query: ?String): Result<Url, UrlError> {
+    query match {
+    | Some(q) -> validatePctEncoded(q, isQueryOrFragByte, "query")?
+    | None() -> void
+    };
+    Success(this with {query})
+  }
+
+  fun withQueryParams(params: QueryParams): Url {
+    if (params.isEmpty()) {
+      this with {query => None()}
+    } else {
+      this with {query => Some(params.toString())}
+    }
+  }
+
+  fun withoutQuery(): Url {
+    this with {query => None()}
+  }
+
+  fun withFragment(fragment: ?String): Result<Url, UrlError> {
+    fragment match {
+    | Some(f) -> validatePctEncoded(f, isQueryOrFragByte, "fragment")?
+    | None() -> void
+    };
+    Success(this with {fragment})
+  }
+
+  fun withoutFragment(): Url {
+    this with {fragment => None()}
+  }
+
+  fun toString(): String {
+    out = mutable Vector[];
+    out.push(this.scheme);
+    out.push(":");
+    this.authority() match {
+    | Some(auth) ->
+      out.push("//");
+      out.push(auth);
+      if (!this.path.isEmpty() && !this.path.startsWith("/")) {
+        out.push("/");
+      };
+      out.push(this.path)
+    | None() ->
+      if (this.path.startsWith("//")) {
+        out.push("/.");
+      };
+      out.push(this.path)
+    };
+    this.query match {
+    | Some(q) ->
+      out.push("?");
+      out.push(q)
+    | None() -> void
+    };
+    this.fragment match {
+    | Some(f) ->
+      out.push("#");
+      out.push(f)
+    | None() -> void
+    };
+    "".join(out)
+  }
+}
+
+module end;

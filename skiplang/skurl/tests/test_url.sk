@@ -1,0 +1,259 @@
+module alias T = SKTest;
+module alias U = SKUrl;
+
+module UrlTests;
+
+@test
+fun test_parse_components_and_hosts(): void {
+  raw =
+    "HTTPS://" +
+    "alice" +
+    ":" +
+    "pw123" +
+    "@Example.COM:8443/a/b/c?x=1&y=2#top";
+  u = U.Url::parse(raw).fromSuccess();
+  T.expectEq(u.scheme, "https");
+  T.expectEq(u.username, "alice");
+  T.expectEq(u.password, Some("pw123"));
+  T.expectEq(u.host, Some(U.Domain("example.com")));
+  T.expectEq(u.port, Some(8443));
+  T.expectEq(u.effectivePort(), Some(8443));
+  T.expectEq(u.path, "/a/b/c");
+  T.expectEq(u.pathSegments(), Array["a", "b", "c"]);
+  T.expectEq(u.query, Some("x=1&y=2"));
+  T.expectEq(u.fragment, Some("top"));
+  T.expectEq(u.origin(), Some("https://example.com:8443"));
+  T.expectEq(
+    u.toString(),
+    "https://" +
+      "alice" +
+      ":" +
+      "pw123" +
+      "@example.com:8443/a/b/c?x=1&y=2#top",
+  );
+
+  // IPv4 host.
+  ip4 = U.Url::mustParse("http://127.0.0.1:8080/health");
+  T.expectEq(
+    ip4.host,
+    Some(
+      U.Ipv4(
+        UInt8::truncate(127),
+        UInt8::truncate(0),
+        UInt8::truncate(0),
+        UInt8::truncate(1),
+      ),
+    ),
+  );
+  T.expectEq(ip4.toString(), "http://127.0.0.1:8080/health");
+
+  // IPv6 host.
+  ip6 = U.Url::mustParse("http://[2001:DB8::1]:9000/status");
+  T.expectEq(ip6.host, Some(U.Ipv6("2001:db8::1")));
+  T.expectEq(ip6.port, Some(9000));
+  T.expectEq(ip6.toString(), "http://[2001:db8::1]:9000/status");
+
+  // Non-authority URI (mailto / urn).
+  m = U.Url::mustParse("mailto:user@example.com");
+  T.expectEq(m.scheme, "mailto");
+  T.expectEq(m.host, None());
+  T.expectEq(m.path, "user@example.com");
+  T.expectEq(m.toString(), "mailto:user@example.com");
+}
+
+@test
+fun test_normalize_and_builders(): void {
+  u = U.Url::mustParse("HTTP://Example.COM:80/a/b/../c/./?k=v#frag");
+  norm = u.normalize();
+  T.expectEq(norm.toString(), "http://example.com/a/c/?k=v#frag");
+  T.expectEq(norm.port, None());
+  T.expectEq(norm.effectivePort(), Some(80));
+  T.expectEq(norm.origin(), Some("http://example.com"));
+
+  // Empty path on authority URL normalizes to "/".
+  root = U.Url::mustParse("https://example.com:443").normalize();
+  T.expectEq(root.toString(), "https://example.com/");
+
+  // Immutable builders.
+  q = U.QueryParams::empty().append("page", "2").append("q", "skip lang");
+  built = root
+    .withPath("/search")
+    .fromSuccess()
+    .withQueryParams(q)
+    .withFragment(Some("r1"))
+    .fromSuccess();
+  T.expectEq(
+    built.toString(),
+    "https://example.com/search?page=2&q=skip+lang#r1",
+  );
+  T.expectEq(
+    built.withoutFragment().withoutQuery().toString(),
+    "https://example.com/search",
+  );
+}
+
+@test
+fun test_rfc3986_section54_relative_resolution(): void {
+  // Standard RFC 3986 §5.4.1 (Normal) and §5.4.2 (Abnormal) examples.
+  base = U.Url::mustParse("http://a/b/c/d;p?q");
+  cases = Array[
+    ("g:h", "g:h"),
+    ("g", "http://a/b/c/g"),
+    ("./g", "http://a/b/c/g"),
+    ("g/", "http://a/b/c/g/"),
+    ("/g", "http://a/g"),
+    ("//g", "http://g"),
+    ("?y", "http://a/b/c/d;p?y"),
+    ("g?y", "http://a/b/c/g?y"),
+    ("#s", "http://a/b/c/d;p?q#s"),
+    ("g#s", "http://a/b/c/g#s"),
+    ("g?y#s", "http://a/b/c/g?y#s"),
+    (";x", "http://a/b/c/;x"),
+    ("g;x", "http://a/b/c/g;x"),
+    ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+    ("", "http://a/b/c/d;p?q"),
+    (".", "http://a/b/c/"),
+    ("./", "http://a/b/c/"),
+    ("..", "http://a/b/"),
+    ("../", "http://a/b/"),
+    ("../g", "http://a/b/g"),
+    ("../..", "http://a/"),
+    ("../../", "http://a/"),
+    ("../../g", "http://a/g"),
+    // Abnormal examples (§5.4.2):
+    ("../../../g", "http://a/g"),
+    ("../../../../g", "http://a/g"),
+    ("/./g", "http://a/g"),
+    ("/../g", "http://a/g"),
+    ("g.", "http://a/b/c/g."),
+    (".g", "http://a/b/c/.g"),
+    ("g..", "http://a/b/c/g.."),
+    ("..g", "http://a/b/c/..g"),
+    ("./../g", "http://a/b/g"),
+    ("./g/.", "http://a/b/c/g/"),
+    ("g/./h", "http://a/b/c/g/h"),
+    ("g/../h", "http://a/b/c/h"),
+    ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+    ("g;x=1/../y", "http://a/b/c/y"),
+  ];
+
+  for ((rel, expected) in cases) {
+    resolved = base.resolve(rel).fromSuccess().toString();
+    T.expectEq(resolved, expected);
+  };
+}
+
+@test
+fun test_parse_errors(): void {
+  T.expectTrue(U.Url::parse("").isFailure());
+  T.expectTrue(U.Url::parse("/no-scheme/path").isFailure());
+  T.expectTrue(U.Url::parse("1bad://host").isFailure());
+  T.expectTrue(U.Url::parse("http://host:99999/").isFailure());
+  T.expectTrue(
+    U.Url::parse("http://host:9999999999999999999999999/").isFailure(),
+  );
+  T.expectTrue(U.Url::parse("http://host:abc/").isFailure());
+  T.expectTrue(U.Url::parse("http://[::1/").isFailure());
+  T.expectTrue(U.Url::parse("http://[not-ipv6]/").isFailure());
+
+  // 1. SSRF / CRLF / RFC 3986 character & percent-encoding validation.
+  T.expectTrue(U.Url::parse("http://evil.com\\@good.com/").isFailure());
+  T.expectTrue(
+    U.Url::parse("http://example.com\r\nX-Injected: 1/").isFailure(),
+  );
+  T.expectTrue(U.Url::parse("http://example.com\0.evil.com/").isFailure());
+  T.expectTrue(U.Url::parse("http://a@evil.com@good.com/").isFailure());
+  T.expectTrue(U.Url::parse("http://evil.com:80:443/").isFailure());
+  T.expectTrue(U.Url::parse("http://h/%GG").isFailure());
+  T.expectTrue(U.Url::parse("http://h/?q=%").isFailure());
+  T.expectTrue(U.Url::parse("http://h/#a#b").isFailure());
+  base = U.Url::mustParse("http://example.com/a/b");
+  T.expectTrue(base.resolve("1bad://evil.com").isFailure());
+  T.expectTrue(base.resolve(":foo").isFailure());
+
+  // 3. Structural IPv6 validation.
+  T.expectTrue(U.Url::parse("http://[:]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[:::]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[1::2::3]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[12345::1]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[1:2:3:4:5:6:7:8:9]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[::ffff:999.1.1.1]/").isFailure());
+  T.expectTrue(U.Url::parse("http://[::ffff:192.0.2.1]/").isSuccess());
+  T.expectTrue(U.Url::parse("http://[2001:db8::1]:8080/").isSuccess());
+}
+
+@test
+fun test_serialization_and_builder_invariants(): void {
+  // 2. Hostless `//` path must not turn into an authority on round-trip.
+  u1 = U.Url::mustParse("http:/.//evil.com/x").normalize();
+  T.expectEq(u1.host, None());
+  reparsed1 = U.Url::mustParse(u1.toString());
+  T.expectEq(reparsed1.host, None());
+
+  u2 = U.Url::mustParse("foo:/a").resolve("/.//evil").fromSuccess();
+  T.expectEq(u2.host, None());
+  T.expectEq(U.Url::mustParse(u2.toString()).host, None());
+
+  // Authority with non-empty relative path must not alter host.
+  u3 = U.Url::mustParse("https://example.com")
+    .withPath(".evil.com/x")
+    .fromSuccess();
+  T.expectEq(u3.toString(), "https://example.com/.evil.com/x");
+  T.expectEq(
+    U.Url::mustParse(u3.toString()).host,
+    Some(U.Domain("example.com")),
+  );
+
+  // 4. Url::queryParams preserves literal leading `?` in first key.
+  qp = U.Url::mustParse("https://example.com/search??key=val")
+    .queryParams()
+    .fromSuccess();
+  T.expectEq(qp.get("?key"), Some("val"));
+
+  // 5. normalize() lowercases host; withHost(None()) clears credentials/port;
+  //    withPort(Some(_)) rejects hostless URLs.
+  u5 = U.Url::mustParse(
+    "https://" + "alice" + ":" + "pw" + "@old.example:8443/p",
+  )
+    .withHost(Some(U.Domain("EXAMPLE.COM")))
+    .fromSuccess()
+    .normalize();
+  T.expectEq(u5.host, Some(U.Domain("example.com")));
+  hostless = u5.withHost(None()).fromSuccess();
+  T.expectEq(hostless.username, "");
+  T.expectEq(hostless.password, None());
+  T.expectEq(hostless.port, None());
+  T.expectTrue(hostless.withPort(Some(80)).isFailure());
+
+  // 6. Empty-path-to-root normalization is restricted to http/https/ws/wss.
+  T.expectEq(
+    U.Url::mustParse("foo://example.com").normalize().toString(),
+    "foo://example.com",
+  );
+  T.expectEq(
+    U.Url::mustParse("https://example.com").normalize().toString(),
+    "https://example.com/",
+  );
+
+  // 7. Builders validate RFC 3986 component grammar and normalize rootless paths.
+  base = U.Url::mustParse("https://example.com/");
+  T.expectTrue(base.withPath("/a?admin=1#x").isFailure());
+  T.expectTrue(base.withQuery(Some("q=1#frag")).isFailure());
+  T.expectTrue(base.withFragment(Some("x\r\nX: 1")).isFailure());
+  T.expectTrue(
+    base.withHost(Some(U.Domain("safe.example@evil.example"))).isFailure(),
+  );
+  T.expectTrue(base.withHost(Some(U.Ipv6(":::"))).isFailure());
+
+  withRooted = U.Url::mustParse("foo:leaf")
+    .withHost(Some(U.Domain("example.com")))
+    .fromSuccess();
+  T.expectEq(withRooted.path, "/leaf");
+  T.expectEq(U.Url::mustParse(withRooted.toString()), withRooted);
+  T.expectEq(
+    withRooted.resolve(".").fromSuccess().toString(),
+    "foo://example.com/",
+  );
+}
+
+module end;
