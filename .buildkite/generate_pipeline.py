@@ -1371,6 +1371,17 @@ def build_pkg_step(
                 ]
             )
 
+    if pkg_dir == "skiplang/sktls":
+        cmds.append(
+            "if ! command -v pkg-config >/dev/null 2>&1 "
+            "|| ! pkg-config --exists openssl "
+            "|| ! command -v openssl >/dev/null 2>&1; then "
+            "apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y "
+            "--no-install-recommends pkg-config libssl-dev openssl; "
+            "fi"
+        )
+
     if mode == "tests":
         cc_flag = " --candidate-compiler" if candidate_compiler else ""
         pkg_cmd = (

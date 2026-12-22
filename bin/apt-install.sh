@@ -136,7 +136,7 @@ if [ "$want_skiplang" = true ]; then
     # llvm-$LLVM_VERSION already provides llc, opt, llvm-ar, llvm-link, and
     # llvm-config; llvm-$LLVM_VERSION-dev (~440 MB of C++ headers/static libs)
     # is unused by Skiplang, skipruntime, SKDB, and skjs.
-    apt_pkgs+=(automake "clang-$LLVM_VERSION" file gawk git gzip "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION" make openssh-client tar)
+    apt_pkgs+=(automake "clang-$LLVM_VERSION" file gawk git gzip libssl-dev "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION" make openssh-client openssl pkg-config tar)
 fi
 if [ "$want_skipruntime" = true ]; then
     apt_pkgs+=(nodejs jq)

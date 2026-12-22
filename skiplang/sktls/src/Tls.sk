@@ -1,0 +1,201 @@
+// OpenSSL-backed TLS 1.2+ transport implementing `Sknet.Stream`.
+
+module Sktls;
+
+@cpp_extern("SKIP_sktls_server_ctx_new")
+@no_alloc
+private untracked native fun rawServerCtxNew(
+  certPath: String,
+  keyPath: String,
+  alpnCsv: String,
+): Unsafe.RawStorage<Int>;
+
+@cpp_extern("SKIP_sktls_client_ctx_new")
+@no_alloc
+private untracked native fun rawClientCtxNew(
+  caPath: String,
+  alpnCsv: String,
+): Unsafe.RawStorage<Int>;
+
+@cpp_extern("SKIP_sktls_ctx_free")
+@no_alloc
+private untracked native fun rawCtxFree(ctx: Unsafe.RawStorage<Int>): void;
+
+@cpp_extern("SKIP_sktls_accept")
+@no_alloc
+private untracked native fun rawAccept(
+  ctx: Unsafe.RawStorage<Int>,
+  fd: Int,
+): Unsafe.RawStorage<Int>;
+
+@cpp_extern("SKIP_sktls_connect")
+@no_alloc
+private untracked native fun rawConnect(
+  ctx: Unsafe.RawStorage<Int>,
+  fd: Int,
+  sniHost: String,
+): Unsafe.RawStorage<Int>;
+
+@cpp_extern("SKIP_sktls_read")
+@no_alloc
+private untracked native fun rawRead(
+  ssl: Unsafe.RawStorage<Int>,
+  buf: mutable Array<UInt8>,
+  len: Int,
+): Int;
+
+@cpp_extern("SKIP_sktls_write")
+@no_alloc
+private untracked native fun rawWrite(
+  ssl: Unsafe.RawStorage<Int>,
+  buf: readonly Array<UInt8>,
+  len: Int,
+): Int;
+
+@cpp_extern("SKIP_sktls_close")
+@no_alloc
+private untracked native fun rawClose(ssl: Unsafe.RawStorage<Int>): void;
+
+private fun isNullPtr(p: Unsafe.RawStorage<Int>): Bool {
+  Unsafe.RawStorage::unsafeGet(p) == 0
+}
+
+class TlsServerConfig{
+  certPath: String,
+  keyPath: String,
+  alpn: Array<String> = Array["http/1.1"],
+}
+
+class TlsClientConfig{
+  caPath: String = "",
+  sniHost: ?String = None(),
+  alpn: Array<String> = Array["http/1.1"],
+}
+
+mutable class TlsStream(
+  private tcp: mutable Sknet.TcpStream,
+  private ssl: Unsafe.RawStorage<Int>,
+  private ownedCtx: ?Unsafe.RawStorage<Int>,
+  private mutable closed: Bool = false,
+) extends Sknet.Stream {
+  static untracked fun connect(
+    host: String,
+    port: Int,
+    config: TlsClientConfig = TlsClientConfig{},
+  ): Result<mutable TlsStream, IO.Error> {
+    sni = config.sniHost.default(host);
+    if (sni.isEmpty()) {
+      return Failure(IO.Error(22))
+    };
+    for (proto in config.alpn) {
+      if (proto.isEmpty() || proto.contains(",") || proto.length() > 255) {
+        return Failure(IO.Error(22))
+      }
+    };
+    ctx = rawClientCtxNew(config.caPath, config.alpn.join(","));
+    if (isNullPtr(ctx)) return Failure(IO.Error(22));
+    tcp = Sknet.TcpStream::connect(host, port) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      rawCtxFree(ctx);
+      return Failure(err)
+    };
+    ssl = rawConnect(ctx, tcp.fileno(), sni);
+    if (isNullPtr(ssl)) {
+      tcp.close();
+      rawCtxFree(ctx);
+      return Failure(IO.Error(5)) // EIO: TLS handshake failed
+    };
+    Success(mutable TlsStream(tcp, ssl, Some(ctx)))
+  }
+
+  untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9)); // EBADF
+    n = rawRead(this.ssl, buf, buf.size());
+    if (n >= 0) Success(n) else Failure(IO.Error(-n))
+  }
+
+  untracked mutable fun writeAll(
+    bytes: readonly Bytes,
+  ): Result<void, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    arr = bytes.collect(Array);
+    total = arr.size();
+    sent = 0;
+    while (sent < total) {
+      slice = if (sent == 0) arr else arr.slice(sent, total);
+      n = rawWrite(this.ssl, slice, slice.size());
+      if (n <= 0) {
+        return Failure(IO.Error(if (n < 0) -n else 32))
+      };
+      !sent = sent + n
+    };
+    Success(void)
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      rawClose(this.ssl);
+      this.tcp.close();
+      this.ownedCtx.each(c -> rawCtxFree(c))
+    }
+  }
+}
+
+mutable class TlsListener private (
+  private tcp: mutable Sknet.TcpListener,
+  private ctx: Unsafe.RawStorage<Int>,
+  private mutable closed: Bool = false,
+) {
+  static untracked fun bind(
+    host: String,
+    port: Int,
+    config: TlsServerConfig,
+    backlog: Int = 128,
+  ): Result<mutable TlsListener, IO.Error> {
+    for (proto in config.alpn) {
+      if (proto.isEmpty() || proto.contains(",") || proto.length() > 255) {
+        return Failure(IO.Error(22))
+      }
+    };
+    ctx = rawServerCtxNew(
+      config.certPath,
+      config.keyPath,
+      config.alpn.join(","),
+    );
+    if (isNullPtr(ctx)) return Failure(IO.Error(22));
+    tcp = Sknet.TcpListener::bind(host, port, backlog) match {
+    | Success(l) -> l
+    | Failure(err) ->
+      rawCtxFree(ctx);
+      return Failure(err)
+    };
+    Success(mutable TlsListener(tcp, ctx))
+  }
+
+  readonly fun port(): Int {
+    this.tcp.port
+  }
+
+  untracked mutable fun accept(): Result<mutable TlsStream, IO.Error> {
+    if (this.closed) return Failure(IO.Error(9));
+    clientTcp = this.tcp.accept()?;
+    ssl = rawAccept(this.ctx, clientTcp.fileno());
+    if (isNullPtr(ssl)) {
+      clientTcp.close();
+      return Failure(IO.Error(5))
+    };
+    Success(mutable TlsStream(clientTcp, ssl, None()))
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      this.tcp.close();
+      rawCtxFree(this.ctx)
+    }
+  }
+}
+
+module end;
