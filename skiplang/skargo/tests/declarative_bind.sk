@@ -1,0 +1,338 @@
+module alias T = SKTest;
+
+module SkargoDeclarativeBindTests;
+
+@test
+fun test_decl_build_bind_toml_parsing(): void {
+  tomlSrc = `[package]
+name = "demo_ffi"
+version = "0.1.0"
+
+[build]
+[[build.bind]]
+name = "ts_bridge"
+lang = "js"
+out = "generated/ts"
+prefix = "Demo_"
+throw-symbol = "Demo_throwExternalException"
+
+[[build.bind]]
+name = "c_header"
+lang = "c"
+out = "generated/c"
+target = "native"
+`;
+  tbl = TOML.decode(tomlSrc);
+  spec = Skargo.DeclBuildSpec::fromTOML(tbl, "Skargo.toml");
+  T.expectTrue(spec.present);
+  T.expectEq(spec.bind_steps.size(), 2);
+
+  b0 = spec.bind_steps[0];
+  T.expectEq(b0.name, "ts_bridge");
+  T.expectEq(b0.lang, "js");
+  T.expectEq(b0.out, "generated/ts");
+  T.expectEq(b0.target, "all");
+  T.expectEq(b0.prefix, "Demo_");
+  T.expectEq(b0.throw_symbol, "Demo_throwExternalException");
+
+  b1 = spec.bind_steps[1];
+  T.expectEq(b1.name, "c_header");
+  T.expectEq(b1.lang, "c");
+  T.expectEq(b1.out, "generated/c");
+  T.expectEq(b1.target, "native");
+  T.expectEq(b1.prefix, "");
+  T.expectEq(b1.throw_symbol, "")
+}
+
+@test
+fun test_decl_build_bind_rejects_unknown_key_and_invalid_target(): void {
+  unknownKeyToml = `[package]
+name = "bad_bind"
+version = "0.1.0"
+
+[build]
+[[build.bind]]
+name = "ts_bridge"
+lang = "js"
+out = "gen"
+bogus = "nope"
+`;
+  T.expectThrow(() -> {
+    _ = Skargo.DeclBuildSpec::fromTOML(
+      TOML.decode(unknownKeyToml),
+      "Skargo.toml",
+    )
+  });
+
+  missingOutToml = `[package]
+name = "missing_out"
+version = "0.1.0"
+
+[build]
+[[build.bind]]
+name = "ts_bridge"
+lang = "js"
+`;
+  T.expectThrow(() -> {
+    _ = Skargo.DeclBuildSpec::fromTOML(
+      TOML.decode(missingOutToml),
+      "Skargo.toml",
+    )
+  });
+
+  emptyTargetToml = `[package]
+name = "bad_target"
+version = "0.1.0"
+
+[build]
+[[build.bind]]
+name = "ts_bridge"
+lang = "js"
+out = "gen"
+target = ""
+`;
+  T.expectThrow(() -> {
+    _ = Skargo.DeclBuildSpec::fromTOML(
+      TOML.decode(emptyTargetToml),
+      "Skargo.toml",
+    )
+  })
+}
+
+@test
+fun test_decl_build_bind_emission_root_only_target_filter_and_optional_fields(): void {
+  tomlSrc = `[package]
+name = "skipruntime"
+version = "0.6.0"
+
+[build]
+[[build.bind]]
+name = "ts_bridge"
+lang = "js"
+out = "generated/ts"
+prefix = "SkipRuntime_"
+throw-symbol = "SkipRuntime_throwExternalException"
+
+[[build.bind]]
+name = "c_header"
+lang = "c"
+out = "generated/c"
+target = "native"
+`;
+  spec = Skargo.DeclBuildSpec::fromTOML(TOML.decode(tomlSrc), "Skargo.toml");
+
+  // 1. Dependency package (is_root = false) emits 0 [[bind]] blocks.
+  depBlocks = Skargo.emit_bind_blocks(
+    spec,
+    "skipruntime",
+    "/work/skipruntime",
+    false,
+    "x86_64-unknown-linux-gnu",
+  );
+  T.expectEq(depBlocks.size(), 0);
+
+  // 2. Native root emits both blocks with resolved absolute out paths and
+  //    optional prefix / throw-symbol only where specified.
+  nativeBlocks = Skargo.emit_bind_blocks(
+    spec,
+    "skipruntime",
+    "/work/skipruntime",
+    true,
+    "x86_64-unknown-linux-gnu",
+  );
+  T.expectEq(nativeBlocks.size(), 2);
+  T.expectTrue(nativeBlocks[0].contains(`name = "ts_bridge"`));
+  T.expectTrue(nativeBlocks[0].contains(`module = "skipruntime"`));
+  T.expectTrue(nativeBlocks[0].contains(`lang = "js"`));
+  T.expectTrue(
+    nativeBlocks[0].contains(`out = "/work/skipruntime/generated/ts"`),
+  );
+  T.expectTrue(nativeBlocks[0].contains(`prefix = "SkipRuntime_"`));
+  T.expectTrue(
+    nativeBlocks[0].contains(
+      `throw-symbol = "SkipRuntime_throwExternalException"`,
+    ),
+  );
+  T.expectTrue(nativeBlocks[1].contains(`name = "c_header"`));
+  T.expectTrue(
+    nativeBlocks[1].contains(`out = "/work/skipruntime/generated/c"`),
+  );
+  T.expectTrue(!nativeBlocks[1].contains("prefix ="));
+  T.expectTrue(!nativeBlocks[1].contains("throw-symbol ="));
+
+  // 3. Wasm32 root filters out target = "native" and emits only ts_bridge.
+  wasmBlocks = Skargo.emit_bind_blocks(
+    spec,
+    "skipruntime",
+    "/work/skipruntime",
+    true,
+    "wasm32-unknown-unknown",
+  );
+  T.expectEq(wasmBlocks.size(), 1);
+  T.expectTrue(wasmBlocks[0].contains(`name = "ts_bridge"`))
+}
+
+private fun expectBindParseError(
+  tomlSrc: String,
+  expectedSubstr: String,
+): void {
+  threw = false;
+  try {
+    _ = Skargo.DeclBuildSpec::fromTOML(TOML.decode(tomlSrc), "Skargo.toml")
+  } catch {
+  | exn ->
+    !threw = true;
+    msg = exn.getMessage();
+    T.expectTrue(
+      msg.contains(expectedSubstr),
+      `expected '${expectedSubstr}' in error: ${msg}`,
+    )
+  };
+  T.expectTrue(threw, `expected parse error containing '${expectedSubstr}'`)
+}
+
+@test
+fun test_decl_build_bind_validates_lang_idents_out_and_duplicates(): void {
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "c_hdr"
+lang = "c"
+out = "gen"
+throw-symbol = "My_throw"
+`,
+    "only supported for lang = 'js'",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "js_br"
+lang = "js"
+out = "gen"
+throw-symbol = "bad;inject()"
+`,
+    "invalid identifier",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "js_br"
+lang = "js"
+out = "gen"
+prefix = "123bad"
+`,
+    "invalid identifier",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "rust_br"
+lang = "rust"
+out = "gen"
+`,
+    "unsupported binding language",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "abs_out"
+lang = "js"
+out = "/tmp/escape"
+`,
+    "must be relative",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "esc_out"
+lang = "js"
+out = "../escape"
+`,
+    "must be a subdirectory inside the package root",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "dot_out"
+lang = "js"
+out = "."
+`,
+    "must be a subdirectory inside the package root",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "_leading_underscore"
+lang = "js"
+out = "gen"
+`,
+    "must start with [A-Za-z0-9]",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "dup"
+lang = "js"
+out = "gen/a"
+[[build.bind]]
+name = "dup"
+lang = "c"
+out = "gen/b"
+`,
+    "duplicate bind step name",
+  );
+
+  expectBindParseError(
+    `[package]
+name = "bad"
+version = "0.1.0"
+[build]
+[[build.bind]]
+name = "a"
+lang = "js"
+out = "gen/same"
+[[build.bind]]
+name = "b"
+lang = "c"
+out = "gen/./same"
+`,
+    "duplicate bind output directory",
+  )
+}
+
+module end;

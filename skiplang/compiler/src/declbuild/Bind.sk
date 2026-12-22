@@ -14,22 +14,28 @@ private class BindGraphFile(
   outDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
 ) extends SKStore.File
 
-private fun graphGlobalKey(lang: String, stepName: String): String {
-  `DECLBUILD_BIND_GRAPH_V1:${lang}:${stepName}`
+private fun graphGlobalKey(step: BuildPlan.BindStep): String {
+  modSeg = if (step.moduleName.isEmpty()) "_" else step.moduleName;
+  `DECLBUILD_BIND_GRAPH_V1:${step.lang}:${modSeg}:${step.name}@${
+    step.throwSymbol
+  }`
 }
 
 private fun ensureGraph(
   ctx: mutable SKStore.Context,
   step: BuildPlan.BindStep,
 ): BindGraphFile {
-  key = graphGlobalKey(step.lang, step.name);
+  key = graphGlobalKey(step);
   ctx.getGlobal(key) match {
   | Some(bg @ BindGraphFile _) -> bg
   | _ ->
-    prefix = `/declbuild/bind/${step.lang}/${step.name}`;
+    modSeg = if (step.moduleName.isEmpty()) "_" else step.moduleName;
+    prefix = `/declbuild/bind/${step.lang}/${modSeg}/${step.name}@${
+      step.throwSymbol
+    }`;
     abiDirs = Skbind.AbiDirs::create(ctx, prefix);
     outDir = step.lang match {
-    | "js" -> SkbindJs.graph(ctx, abiDirs, prefix)
+    | "js" -> SkbindJs.graph(ctx, abiDirs, prefix, step.throwSymbol)
     | "c" -> SkbindC.graph(ctx, abiDirs, prefix)
     | other ->
       throw SkipError.CompileFailureException{
@@ -58,7 +64,12 @@ fun run(
   for (step in bindSteps) {
     try {
       bg = ensureGraph(targetCtx, step);
-      bg.abiDirs.writeDocument(targetCtx, doc);
+      filteredDoc = if (step.prefix.isEmpty()) {
+        doc
+      } else {
+        doc.filterPrefix(step.prefix)
+      };
+      bg.abiDirs.writeDocument(targetCtx, filteredDoc);
       targetCtx.update();
       _ = Skbind.writeGeneratedFiles(targetCtx, step.outDir, bg.outDir)
     } catch {

@@ -112,6 +112,8 @@ class BindDescriptor(
   lang: String,
   out: String,
   target: TargetPredicate = TargetAll(),
+  prefix: String = "",
+  throwSymbol: String = "",
 ) uses Equality
 
 class EnvDescriptor(
@@ -619,7 +621,11 @@ private fun parseBind(
   descriptorPath: String,
 ): BindDescriptor {
   ctx = `${descriptorPath}: [[bind]][${index}]`;
-  expectNoUnknownKeys(table, Array["name", "lang", "out", "target"], ctx);
+  expectNoUnknownKeys(
+    table,
+    Array["name", "lang", "out", "target", "prefix", "throw-symbol"],
+    ctx,
+  );
   name = getOptionalString(table, "name", ctx) match {
   | Some(n) ->
     validateIdentifier(n, ctx);
@@ -627,7 +633,13 @@ private fun parseBind(
   | None() -> throw Error(`${ctx}: missing required non-empty 'name'`)
   };
   lang = getOptionalString(table, "lang", ctx) match {
-  | Some(l) -> l
+  | Some(l) ->
+    if (l != "js" && l != "c") {
+      throw Error(
+        `${ctx}.lang: unsupported binding language '${l}' (supported: c, js)`,
+      )
+    };
+    l
   | None() -> throw Error(`${ctx}: missing required non-empty 'lang'`)
   };
   out = getOptionalString(table, "out", ctx) match {
@@ -637,7 +649,49 @@ private fun parseBind(
   target = getOptionalString(table, "target", ctx)
     .map(TargetPredicate::parse)
     .default(TargetAll());
-  BindDescriptor(name, lang, out, target)
+  prefix = getOptionalString(table, "prefix", ctx).default("");
+  if (!prefix.isEmpty()) {
+    validateCIdentifier(prefix, `${ctx}.prefix`)
+  };
+  throwSymbol = getOptionalString(table, "throw-symbol", ctx).default("");
+  if (!throwSymbol.isEmpty()) {
+    validateCIdentifier(throwSymbol, `${ctx}.throw-symbol`);
+    if (lang != "js") {
+      throw Error(
+        `${ctx}.throw-symbol: 'throw-symbol' is only supported for lang = 'js'`,
+      )
+    }
+  };
+  BindDescriptor(name, lang, out, target, prefix, throwSymbol)
+}
+
+fun validateCIdentifier(val: String, ctx: String): void {
+  chars = val.chars();
+  if (chars.isEmpty()) {
+    throw Error(`${ctx}: identifier must not be empty`)
+  };
+  first = chars[0];
+  firstOk =
+    (first >= 'a' && first <= 'z') ||
+    (first >= 'A' && first <= 'Z') ||
+    first == '_';
+  if (!firstOk) {
+    throw Error(
+      `${ctx}: invalid identifier '${val}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+    )
+  };
+  for (c in chars) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_';
+    if (!ok) {
+      throw Error(
+        `${ctx}: invalid identifier '${val}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+      )
+    }
+  }
 }
 
 fun parseFile(descriptorPath: String): ModuleDescriptor {

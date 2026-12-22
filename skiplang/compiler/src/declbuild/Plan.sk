@@ -103,6 +103,8 @@ class BindStep(
   moduleName: String,
   lang: String,
   outDir: String,
+  prefix: String = "",
+  throwSymbol: String = "",
 ) uses Equality
 
 // A named build output produced from a shared plan (`[[output]]`).
@@ -644,7 +646,11 @@ fun parse(source: String, planPath: String): Plan {
       | tbl @ TOML.Table _ -> tbl
       | _ -> throw Error(`${ctx}: expected table`)
       };
-      expectAllowed(t, Array["name", "module", "lang", "out"], ctx);
+      expectAllowed(
+        t,
+        Array["name", "module", "lang", "out", "prefix", "throw-symbol"],
+        ctx,
+      );
       name = reqString(t, "name", ctx);
       BuildDescriptor.validateIdentifier(name, `${ctx}.name`);
       modName = optString(t, "module", ctx).default("");
@@ -655,6 +661,19 @@ fun parse(source: String, planPath: String): Plan {
         )
       };
       outDir = Path.normalize(resolvePath(planDir, reqString(t, "out", ctx)));
+      prefix = optString(t, "prefix", ctx).default("");
+      if (!prefix.isEmpty()) {
+        BuildDescriptor.validateCIdentifier(prefix, `${ctx}.prefix`)
+      };
+      throwSymbol = optString(t, "throw-symbol", ctx).default("");
+      if (!throwSymbol.isEmpty()) {
+        BuildDescriptor.validateCIdentifier(throwSymbol, `${ctx}.throw-symbol`);
+        if (lang != "js") {
+          throw Error(
+            `${ctx}.throw-symbol: 'throw-symbol' is only supported for lang = 'js'`,
+          )
+        }
+      };
       if (!seenBindNames.maybeInsert(name)) {
         throw Error(`${ctx}: duplicate bind step name '${name}'`)
       };
@@ -663,7 +682,7 @@ fun parse(source: String, planPath: String): Plan {
           `${ctx}: duplicate bind output directory '${outDir}' (each [[bind]] step must write to a distinct directory)`,
         )
       };
-      bindSteps.push(BindStep(name, modName, lang, outDir))
+      bindSteps.push(BindStep(name, modName, lang, outDir, prefix, throwSymbol))
     })
   | Some(_) -> throw Error(`${planPath}: 'bind' must be an array of tables`)
   };
@@ -1099,7 +1118,9 @@ fun fromModules(
           `Module '${desc.name}': duplicate bind output directory '${outDir}'`,
         )
       };
-      bindSteps.push(BindStep(b.name, desc.name, b.lang, outDir))
+      bindSteps.push(
+        BindStep(b.name, desc.name, b.lang, outDir, b.prefix, b.throwSymbol),
+      )
     }
   });
 
