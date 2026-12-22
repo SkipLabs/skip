@@ -91,7 +91,7 @@ class ElfLinkConfig{
 private base class DefSymResolution {
   children =
   | DefSymConst(value: Int)
-  | DefSymAlias(target: String)
+  | DefSymAlias(target: String, offset: Int = 0)
   | DefSymCycle(sym: String)
   | DefSymUnsupportedExpr(expr: String)
 }
@@ -112,8 +112,42 @@ private fun isSimpleDefSymIdent(s: String): Bool {
   true
 }
 
-// Follow chained `--defsym` aliases (`a=b`, `b=target` or `b=0x1234`) with cycle
-// and unsupported-expression detection.
+// Parse `base + const` / `base - const` (including chained constant terms like
+// `sym + 0x10 - 4`) into `(baseExpr, totalOffset)`.
+private fun splitDefSymExpr(expr: String): ?(String, Int) {
+  cur = expr.trim();
+  if (cur.isEmpty()) return None();
+  accOffset = 0;
+  loop {
+    chars = cur.chars();
+    opIdx = -1;
+    i = chars.size() - 1;
+    while (i > 0) {
+      c = chars[i];
+      if (c == '+' || c == '-') {
+        !opIdx = i;
+        break void
+      };
+      !i = i - 1
+    };
+    if (opIdx <= 0) {
+      return Some((cur, accOffset))
+    };
+    lhs = String::fromChars(chars.slice(0, opIdx).toArray()).trim();
+    rhs = String::fromChars(
+      chars.slice(opIdx + 1, chars.size()).toArray(),
+    ).trim();
+    tryParseDefSymInt(rhs) match {
+    | Some(v) ->
+      !accOffset = if (chars[opIdx] == '+') accOffset + v else accOffset - v;
+      !cur = lhs
+    | None() -> return None()
+    }
+  }
+}
+
+// Follow chained `--defsym` aliases and constant offsets (`a=b+8`, `b=target-4`,
+// `c=0x100+0x20`) with cycle and unsupported-expression detection.
 private fun resolveDefSymRhs(
   defSyms: Array<(String, String)>,
   startSym: String,
@@ -122,18 +156,30 @@ private fun resolveDefSymRhs(
   defMap = mutable UnorderedMap<String, String>[];
   for ((k, v) in defSyms) defMap.set(k, v);
   cur = startRhs;
+  totalOffset = 0;
   visited = mutable UnorderedSet<String>[];
   if (!startSym.isEmpty()) visited.insert(startSym);
   loop {
     tryParseDefSymInt(cur) match {
-    | Some(v) -> return DefSymConst(v)
+    | Some(v) -> return DefSymConst(v + totalOffset)
     | None() ->
-      if (!isSimpleDefSymIdent(cur)) return DefSymUnsupportedExpr(cur);
-      if (visited.contains(cur)) return DefSymCycle(cur);
-      visited.insert(cur);
-      defMap.maybeGet(cur) match {
-      | Some(next) -> !cur = next
-      | None() -> return DefSymAlias(cur)
+      splitDefSymExpr(cur) match {
+      | None() -> return DefSymUnsupportedExpr(cur)
+      | Some((baseExpr, exprOff)) ->
+        !totalOffset = totalOffset + exprOff;
+        tryParseDefSymInt(baseExpr) match {
+        | Some(v) -> return DefSymConst(v + totalOffset)
+        | None() ->
+          if (!isSimpleDefSymIdent(baseExpr)) {
+            return DefSymUnsupportedExpr(cur)
+          };
+          if (visited.contains(baseExpr)) return DefSymCycle(baseExpr);
+          visited.insert(baseExpr);
+          defMap.maybeGet(baseExpr) match {
+          | Some(next) -> !cur = next
+          | None() -> return DefSymAlias(baseExpr, totalOffset)
+          }
+        }
       }
     }
   }
@@ -4218,7 +4264,7 @@ private fun computeElfLayoutFromInputs(
     | DefSymCycle(s) -> linkError(`cyclic --defsym alias involving '${s}'`)
     | DefSymUnsupportedExpr(expr) ->
       throw FallbackRequestedError(`unsupported --defsym expression '${expr}'`)
-    | DefSymAlias(canonRhs) ->
+    | DefSymAlias(canonRhs, _) ->
       globalDefDir.maybeGet(context, SKStore.SID(canonRhs)) match {
       | Some(ElfGlobalDefWinner _) -> void
       | _ ->
@@ -7793,7 +7839,7 @@ class ElfLinker(
             effDs = effectiveDefSyms(cfg.defSyms);
             for ((dsName, dsRhs) in effDs) {
               resolveDefSymRhs(effDs, dsName, dsRhs) match {
-              | DefSymAlias(canonRhs) ->
+              | DefSymAlias(canonRhs, _) ->
                 if (
                   directGlobalSymPresence
                     .maybeGet(ctx, SKStore.SID(canonRhs))
@@ -7917,7 +7963,7 @@ class ElfLinker(
         };
         for ((dsName, dsRhs) in effDs) {
           resolveDefSymRhs(effDs, dsName, dsRhs) match {
-          | DefSymAlias(canonRhs) if (!canonRhs.isEmpty()) ->
+          | DefSymAlias(canonRhs, _) if (!canonRhs.isEmpty()) ->
             allStrongUndefs.insert(canonRhs);
             if (!isDefined(canonRhs)) unresolved.insert(canonRhs)
           | _ -> void
@@ -8293,7 +8339,7 @@ class ElfLinker(
                 v,
               ),
             )
-          | DefSymAlias(canonRhs) ->
+          | DefSymAlias(canonRhs, _) ->
             rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
             | Some(w @ ElfGlobalDefWinner _) ->
               writer.set(
@@ -8404,7 +8450,7 @@ class ElfLinker(
               ) {
                 if (w.objId == "__defsym__") {
                   resolveDefSymName(cfg.defSyms, key.value) match {
-                  | Some(DefSymAlias(canonRhs)) ->
+                  | Some(DefSymAlias(canonRhs, _)) ->
                     rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
                     | Some(
                       tw @ ElfGlobalDefWinner _,
@@ -8456,7 +8502,7 @@ class ElfLinker(
                 ) if (!w.isCom && w.shndx != kSHN_ABS) ->
                   if (w.objId == "__defsym__") {
                     resolveDefSymName(cfg.defSyms, snm) match {
-                    | Some(DefSymAlias(canonRhs)) ->
+                    | Some(DefSymAlias(canonRhs, _)) ->
                       rawGlobalDefDir.maybeGet(
                         ctx,
                         SKStore.SID(canonRhs),
@@ -8556,7 +8602,7 @@ class ElfLinker(
                       ) if (!def.isCom && def.shndx != kSHN_ABS) ->
                         if (def.objId == "__defsym__") {
                           resolveDefSymName(cfg.defSyms, nm) match {
-                          | Some(DefSymAlias(canonRhs)) ->
+                          | Some(DefSymAlias(canonRhs, _)) ->
                             rawGlobalDefDir.maybeGet(
                               ctx,
                               SKStore.SID(canonRhs),
@@ -9389,31 +9435,32 @@ class ElfLinker(
                   pltVaddrs.push(pv);
                   tlsOffs.push(0);
                   flags.push(fl)
-                | DefSymAlias(canonRhs) ->
+                | DefSymAlias(canonRhs, symOffset) ->
                   rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
                   | Some(w @ ElfGlobalDefWinner _) ->
                     rhsAttr = symLayoutAttrsDir.maybeGet(
                       ctx,
                       SKStore.SID(canonRhs),
                     );
-                    effGa = if (ga != 0) {
+                    effGa = if (ga != 0 || symOffset != 0) {
                       ga
                     } else {
                       rhsAttr.map(a -> a.gotAddr).default(0)
                     };
-                    effGta = if (gta != 0) {
+                    effGta = if (gta != 0 || symOffset != 0) {
                       gta
                     } else {
                       rhsAttr.map(a -> a.gotTpAddr).default(0)
                     };
-                    effPv = if (pv != 0) {
+                    effPv = if (pv != 0 || symOffset != 0) {
                       pv
                     } else {
                       rhsAttr.map(a -> a.pltVaddr).default(0)
                     };
                     effPreempt =
                       isPreempt ||
-                      rhsAttr.map(a -> a.isPreemptible).default(false);
+                      (symOffset == 0 &&
+                        rhsAttr.map(a -> a.isPreemptible).default(false));
                     isTls = w.symType == kSTT_TLS;
                     isIfunc = w.symType == kSTT_GNU_IFUNC;
                     fl = kExpDefined
@@ -9422,7 +9469,7 @@ class ElfLinker(
                       .or(if (isIfunc) kExpIfunc else 0);
                     if (w.shndx == kSHN_ABS) {
                       names.push(symName);
-                      vaddrs.push(w.alignVal);
+                      vaddrs.push(w.alignVal + symOffset);
                       gotAddrs.push(effGa);
                       tpOffs.push(0);
                       gotTpAddrs.push(effGta);
@@ -9432,7 +9479,7 @@ class ElfLinker(
                     } else if (w.isCom) {
                       cv = rhsAttr.map(a -> a.commonVaddr).default(0);
                       names.push(symName);
-                      vaddrs.push(cv);
+                      vaddrs.push(cv + symOffset);
                       gotAddrs.push(effGa);
                       tpOffs.push(0);
                       gotTpAddrs.push(effGta);
@@ -9460,9 +9507,9 @@ class ElfLinker(
                       };
                       secLayouts.maybeGet(ctx, SKStore.SID(w.objId)).each(sl -> {
                         if (w.shndx >= 0 && w.shndx < sl.secVaddrs.size()) {
-                          v = sl.secVaddrs[w.shndx] + symOff;
+                          v = sl.secVaddrs[w.shndx] + symOff + symOffset;
                           tOff = if (isTls && w.shndx < sl.secTlsOffs.size()) {
-                            sl.secTlsOffs[w.shndx] + symOff
+                            sl.secTlsOffs[w.shndx] + symOff + symOffset
                           } else {
                             0
                           };
