@@ -1,0 +1,66 @@
+module SKAuth;
+
+// RFC 5869 HKDF-Extract using SHA-256.
+// If `salt` is empty, uses a 32-byte all-zero salt per RFC 5869 §2.2.
+fun hkdfExtract(
+  salt: readonly Array<UInt8>,
+  ikm: readonly Array<UInt8>,
+): Array<UInt8> {
+  effSalt = if (salt.isEmpty()) {
+    Array::fill(kSha256DigestSize, UInt8::truncate(0))
+  } else {
+    salt.toArray()
+  };
+  hmacSha256(effSalt, ikm)
+}
+
+// RFC 5869 HKDF-Expand using SHA-256.
+fun hkdfExpand(
+  prk: readonly Array<UInt8>,
+  info: readonly Array<UInt8>,
+  length: Int,
+): Result<Array<UInt8>, AuthError> {
+  maxLen = 255 * kSha256DigestSize;
+  if (length < 0 || length > maxLen) {
+    return Failure(
+      AuthError(`HKDF output length ${length} out of range 0..${maxLen}`),
+    );
+  };
+  if (length == 0) {
+    return Success(Array[]);
+  };
+  n = (length + kSha256DigestSize - 1) / kSha256DigestSize;
+  out = mutable Vector[];
+  prev: Array<UInt8> = Array[];
+  for (counter in Range(1, n + 1)) {
+    input = mutable Vector[];
+    for (b in prev) {
+      input.push(b);
+    };
+    for (b in info) {
+      input.push(b);
+    };
+    input.push(UInt8::truncate(counter));
+    t = hmacSha256(prk, input.toArray());
+    for (b in t) {
+      if (out.size() < length) {
+        out.push(b);
+      };
+    };
+    !prev = t;
+  };
+  Success(out.toArray())
+}
+
+// Combined RFC 5869 HKDF-SHA256 (Extract + Expand).
+fun hkdfSha256(
+  salt: readonly Array<UInt8>,
+  ikm: readonly Array<UInt8>,
+  info: readonly Array<UInt8>,
+  length: Int,
+): Result<Array<UInt8>, AuthError> {
+  prk = hkdfExtract(salt, ikm);
+  hkdfExpand(prk, info, length)
+}
+
+module end;

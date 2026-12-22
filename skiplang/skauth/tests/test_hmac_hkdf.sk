@@ -1,0 +1,96 @@
+module alias T = SKTest;
+module alias A = SKAuth;
+
+module HmacAndHkdfTests;
+
+@test
+fun test_rfc4231_hmac_sha256_vectors(): void {
+  // RFC 4231 Test Case 1: key = 0x0b * 20, data = "Hi There"
+  k1 = Array::fill(20, UInt8::truncate(0x0B));
+  T.expectEq(
+    A.hmacSha256Hex(k1, "Hi There".bytes().toArray()),
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+  );
+
+  // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+  T.expectEq(
+    A.hmacSha256String("Jefe", "what do ya want for nothing?"),
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+  );
+
+  // RFC 4231 Test Case 3: key = 0xaa * 20, data = 0xdd * 50
+  k3 = Array::fill(20, UInt8::truncate(0xAA));
+  d3 = Array::fill(50, UInt8::truncate(0xDD));
+  T.expectEq(
+    A.hmacSha256Hex(k3, d3),
+    "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+  );
+
+  // RFC 4231 Test Case 6: key > block size (0xaa * 131)
+  k6 = Array::fill(131, UInt8::truncate(0xAA));
+  d6 = "Test Using Larger Than Block-Size Key - Hash Key First"
+    .bytes()
+    .toArray();
+  T.expectEq(
+    A.hmacSha256Hex(k6, d6),
+    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+  );
+
+  // RFC 4231 Test Case 7: key > block size + data > block size
+  d7 = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+    .bytes()
+    .toArray();
+  T.expectEq(
+    A.hmacSha256Hex(k6, d7),
+    "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+  );
+}
+
+@test
+fun test_rfc5869_hkdf_sha256_vectors(): void {
+  // RFC 5869 Test Case 1
+  ikm1 = Array::fill(22, UInt8::truncate(0x0B));
+  salt1 = A.hexToBytes("000102030405060708090a0b0c").fromSuccess();
+  info1 = A.hexToBytes("f0f1f2f3f4f5f6f7f8f9").fromSuccess();
+  prk1 = A.hkdfExtract(salt1, ikm1);
+  T.expectEq(
+    A.bytesToHex(prk1),
+    "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+  );
+  okm1 = A.hkdfExpand(prk1, info1, 42).fromSuccess();
+  T.expectEq(
+    A.bytesToHex(okm1),
+    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+  );
+
+  // RFC 5869 Test Case 3 (empty salt & info)
+  okm3 = A.hkdfSha256(Array[], ikm1, Array[], 42).fromSuccess();
+  T.expectEq(
+    A.bytesToHex(okm3),
+    "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+  );
+
+  // Out-of-range length rejected.
+  T.expectTrue(A.hkdfExpand(prk1, Array[], -1).isFailure());
+  T.expectTrue(A.hkdfExpand(prk1, Array[], 255 * 32 + 1).isFailure());
+}
+
+@test
+fun test_constant_time_eq_and_webhooks(): void {
+  T.expectTrue(A.constantTimeEqString("token123", "token123"));
+  T.expectFalse(A.constantTimeEqString("token123", "token124"));
+  T.expectFalse(A.constantTimeEqString("token123", "token12"));
+
+  sig = A.signWebhookSha256("whsec_test", "{\"event\":\"push\"}");
+  T.expectTrue(sig.startsWith("sha256="));
+  T.expectTrue(
+    A.verifyWebhookSha256("whsec_test", "{\"event\":\"push\"}", sig),
+  );
+  T.expectFalse(A.verifyWebhookSha256("wrong", "{\"event\":\"push\"}", sig));
+  T.expectFalse(
+    A.verifyWebhookSha256("whsec_test", "{\"event\":\"pull\"}", sig),
+  );
+  T.expectFalse(A.verifyWebhookSha256("whsec_test", "{}", "md5=1234"));
+}
+
+module end;
