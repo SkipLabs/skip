@@ -515,7 +515,18 @@ class ReactiveGraphService{
       SKStore.InMemory()
     } else {
       stateDb match {
-      | Some(p) if (!p.isEmpty()) -> SKStore.Persistent(p, None(), None())
+      | Some(p) if (!p.isEmpty()) ->
+        parentDir = Path.dirname(p);
+        if (!parentDir.isEmpty()) {
+          FileSystem.mkdirAll(parentDir) match {
+          | Success _ -> void
+          | Failure(err) ->
+            throw RuntimeError(
+              `Failed to create state-db directory '${parentDir}': ${err}`,
+            )
+          }
+        };
+        SKStore.Persistent(p, None(), None())
       | _ -> SKStore.InMemory()
       }
     };

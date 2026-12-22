@@ -908,4 +908,33 @@ untracked fun testCliOnlyEnforcedInCallOperationAndPrevalidateShortCircuit(): vo
   T.expectEq(o2, "v1.0.0")
 }
 
+@test
+untracked fun testOpenRuntimeCreatesMissingStateDbParentDirs(): void {
+  tmpDir = FileSystem.mkdtemp("/tmp/skapi-nested-db-XXXXXX") match {
+  | Success(p) -> p
+  | Failure(err) -> invariant_violation(`mkdtemp failed: ${err}`)
+  };
+  try {
+    nestedDb = Path.join(
+      Path.join(Path.join(tmpDir, "nested"), "sub"),
+      "state.db",
+    );
+    svc = Skapi.GraphServiceBuilder::create(
+      "nested_db_test",
+      "1.0.0",
+      "Test automatic state-db parent directory creation",
+    )
+      .query("ping", "Ping", Array[], untracked (_ctx, _params) ~>
+        Success(JSON.String("pong"))
+      )
+      .build();
+    (code, out) = svc.runCliArgs(Array["--state-db", nestedDb, "ping"]);
+    T.expectEq(code, 0);
+    T.expectEq(out, "\"pong\"");
+    T.expectTrue(FileSystem.exists(nestedDb))
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
 module end;
