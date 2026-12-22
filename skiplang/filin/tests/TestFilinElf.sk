@@ -1981,7 +1981,9 @@ fun testElf64ShnXindexBoundsRelocOverflowPieAndIfunc(): void {
     w.writeU32LE(8);
     w.writeU8(Filin.kSTB_GLOBAL.shl(4).or(symType));
     w.writeU8(0);
-    w.writeU16LE(if (symType == Filin.kSTT_GNU_IFUNC) 1 else Filin.kSHN_ABS);
+    w.writeU16LE(
+      if (symType == Filin.kSTT_GNU_IFUNC) 1 else Filin.kSHN_ABS_WIRE,
+    );
     w.writeU64LE(if (symType == Filin.kSTT_GNU_IFUNC) 0 else absVal);
     w.writeU64LE(0);
     while (w.size() % 8 != 0) w.writeU8(0);
@@ -3670,6 +3672,426 @@ fun testElfIcfSafeRespectsLlvmAddrSigCrossObject(): void {
 }
 
 @test
+fun testElfLot1WrapDefsymExportDynamicVersionScriptAndInitFini(): void {
+  tmpDir = `/tmp/opencode/filin-elf-lot1-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/target.c`,
+    "int target_fn(int x) { return x + 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/wrap.c`,
+    "int __real_target_fn(int x);\n" +
+      "int __wrap_target_fn(int x) { return __real_target_fn(x) * 2; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "#include <stdint.h>\n" +
+      "int target_fn(int x);\n" +
+      "extern char my_magic_sym[];\n" +
+      "static int init_ran = 0;\n" +
+      "void custom_init(void) { init_ran = 1; }\n" +
+      "void exported_api(void) {}\n" +
+      "void hidden_api(void) {}\n" +
+      "int main(void) {\n" +
+      "  printf(\"%d,%lu,%d\", target_fn(5), (unsigned long)(uintptr_t)my_magic_sym, init_ran);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  for (stem in Array["target", "wrap", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-c",
+        "-O2",
+        "-fno-pie",
+        "-ffunction-sections",
+        `${tmpDir}/${stem}.c`,
+        "-o",
+        `${tmpDir}/${stem}.o`,
+      ],
+    )
+  };
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(
+    context,
+    "target.o",
+    Filin.readFileBytes(`${tmpDir}/target.o`),
+  );
+  linker.putObject(context, "wrap.o", Filin.readFileBytes(`${tmpDir}/wrap.o`));
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+    exportDynamic => true,
+    versionGlobalSymbols => Array["exported_*"],
+    versionLocalAll => true,
+    initSym => Some("custom_init"),
+    defSyms => Array[("my_magic_sym", "0x1234")],
+    wrapSyms => Array["target_fn"],
+    inputOrder => Array["crt1.o", "main.o", "target.o", "wrap.o"],
+  };
+  binPath = `${tmpDir}/lot1_bin`;
+  linker.linkToFile(context, binPath, cfg);
+  T.expectEq("30,4660,1", runCmd(Array[binPath]));
+
+  // Verify `.dynsym` contains `exported_api` (matched `exported_*`) and NOT `hidden_api`.
+  dynsym = runCmd(Array["readelf", "--dyn-syms", "-W", binPath]);
+  T.expectTrue(dynsym.contains("exported_api"));
+  T.expectFalse(dynsym.contains("hidden_api"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElfLot2DynamicIfuncAndDefsymNonZeroOffsetAlias(): void {
+  tmpDir = `/tmp/opencode/filin-elf-lot2-ifunc-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/ifunc.c`,
+    "static int impl_add(int x) { return x + 100; }\n" +
+      "static int (*resolve_add(void))(int) { return impl_add; }\n" +
+      "int my_ifunc_add(int x) __attribute__((ifunc(\"resolve_add\")));\n" +
+      "int first_in_sec(int x) { return x + 1; }\n" +
+      "int second_in_sec(int x) { return x + 77; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "int my_ifunc_add(int x);\n" +
+      "int alias_second(int x);\n" +
+      "int main(void) {\n" +
+      "  printf(\"%d,%d\", my_ifunc_add(23), alias_second(5));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  // Compile `ifunc.c` WITHOUT `-ffunction-sections` so `second_in_sec` sits at
+  // a non-zero offset inside `.text` (testing `--defsym` alias `sym.value`!).
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      `${tmpDir}/ifunc.c`,
+      "-o",
+      `${tmpDir}/ifunc.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      `${tmpDir}/main.c`,
+      "-o",
+      `${tmpDir}/main.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(
+    context,
+    "ifunc.o",
+    Filin.readFileBytes(`${tmpDir}/ifunc.o`),
+  );
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+    defSyms => Array[("alias_second", "second_in_sec")],
+    inputOrder => Array["crt1.o", "main.o", "ifunc.o"],
+  };
+  binPath = `${tmpDir}/lot2_ifunc_bin`;
+  linker.linkToFile(context, binPath, cfg);
+  T.expectEq("123,82", runCmd(Array[binPath]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElfLot4ReactiveLlvmBitcodeAndRejectUndefinedHiddenSym(): void {
+  tmpDir = `/tmp/opencode/filin-elf-lot4-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. Compile `bc_lib.c` to LLVM ThinLTO bitcode (`-flto=thin`) and link it
+  //    natively inside `ElfLinker`'s reactive SKStore DAG (no fallback!).
+  FileSystem.writeTextFile(
+    `${tmpDir}/bc_lib.c`,
+    "int bc_mul(int a, int b) { return a * b + 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "int bc_mul(int a, int b);\n" +
+      "int main(void) { printf(\"%d\", bc_mul(6, 7)); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      "-flto=thin",
+      `${tmpDir}/bc_lib.c`,
+      "-o",
+      `${tmpDir}/bc_lib.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      `${tmpDir}/main.c`,
+      "-o",
+      `${tmpDir}/main.o`,
+    ],
+  );
+  bcBytes = Filin.readFileBytes(`${tmpDir}/bc_lib.o`);
+  T.expectTrue(Filin.isLlvmBitcode(bcBytes));
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(context, "bc_lib.o", bcBytes);
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+    inputOrder => Array["crt1.o", "main.o", "bc_lib.o"],
+  };
+  binPath = `${tmpDir}/lot4_bc_bin`;
+  linker.linkToFile(context, binPath, cfg);
+  T.expectEq("43", runCmd(Array[binPath]));
+
+  // 2. Undefined non-weak `STV_HIDDEN` symbol must be rejected at link time
+  //    instead of leaking as an unresolved dynamic import.
+  FileSystem.writeTextFile(
+    `${tmpDir}/hidden_undef.c`,
+    "__attribute__((visibility(\"hidden\"))) extern int missing_hidden_fn(void);\n" +
+      "int main(void) { return missing_hidden_fn(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      `${tmpDir}/hidden_undef.c`,
+      "-o",
+      `${tmpDir}/hidden_undef.o`,
+    ],
+  );
+  c2 = SKStore.Context::mcreate{};
+  l2 = Filin.ElfLinker::create(c2);
+  l2.putObject(c2, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  l2.putObject(
+    c2,
+    "hidden_undef.o",
+    Filin.readFileBytes(`${tmpDir}/hidden_undef.o`),
+  );
+  gotHiddenErr = false;
+  try {
+    _ = l2.link(
+      c2,
+      Filin.ElfLinkConfig{
+        entry => "_start",
+        neededLibs => Array["libc.so.6"],
+        inputOrder => Array["crt1.o", "hidden_undef.o"],
+      },
+    )
+  } catch {
+  | Filin.LinkError(msg) if (msg.contains("undefined hidden ELF symbol")) ->
+    !gotHiddenErr = true
+  | exn -> throw exn
+  };
+  T.expectTrue(gotHiddenErr);
+
+  // 3. Lazy archive containing a ThinLTO bitcode member + incremental edit of
+  //    that bitcode member inside the same SKStore Context.
+  _ = runCmd(Array["ar", "rcs", `${tmpDir}/libbc.a`, `${tmpDir}/bc_lib.o`]);
+  c3 = SKStore.Context::mcreate{};
+  l3 = Filin.ElfLinker::create(c3);
+  l3.putObject(c3, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  l3.putObject(c3, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  _ = l3.putArchiveFile(c3, `${tmpDir}/libbc.a`, false);
+  cfg3 = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+    inputOrder => Array["crt1.o", "main.o", `${tmpDir}/libbc.a`],
+  };
+  binPath3 = `${tmpDir}/lot4_bc_ar_bin`;
+  l3.linkToFile(c3, binPath3, cfg3);
+  T.expectEq("43", runCmd(Array[binPath3]));
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/bc_lib.c`,
+    "int bc_mul(int a, int b) { return a * b + 100; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-c",
+      "-O2",
+      "-fno-pie",
+      "-flto=thin",
+      `${tmpDir}/bc_lib.c`,
+      "-o",
+      `${tmpDir}/bc_lib.o`,
+    ],
+  );
+  _ = runCmd(Array["ar", "rcs", `${tmpDir}/libbc.a`, `${tmpDir}/bc_lib.o`]);
+  _ = l3.putArchiveFile(c3, `${tmpDir}/libbc.a`, false);
+  l3.linkToFile(c3, binPath3, cfg3);
+  T.expectEq("142", runCmd(Array[binPath3]));
+
+  // 4. Synthetic ELF64 object with `e_shnum = 0xFFF3` (>= SHN_LORESERVE), a
+  //    real `.text.hi` section at exact index `0xFFF1` (`kSHN_ABS_WIRE`) via
+  //    `SHT_SYMTAB_SHNDX`, AND a real `SHN_ABS` symbol — verifying zero
+  //    collision with negative internal sentinel `kSHN_ABS = -1`.
+  nSh = 0xFFF3;
+  hiIdx = 0xFFF1; // exact wire value of SHN_ABS!
+  shstrIdx = 1;
+  symtabIdx = 2;
+  strtabIdx = 3;
+  shstrBytes = "\0.shstrtab\0.symtab\0.strtab\0.symtab_shndx\0.text.hi\0".utf8();
+  strBytes = "\0hi_fn\0abs_sym\0".utf8();
+  codeBytes = Array<UInt8>[UInt8::truncate(0xC3)]; // ret
+  symOff = 64;
+  symSize = 3 * 24;
+  shndxOff = symOff + symSize;
+  shndxSize = 3 * 4;
+  shstrOff = shndxOff + shndxSize;
+  strOff = shstrOff + shstrBytes.size();
+  codeOff = strOff + strBytes.size();
+  shoff = (codeOff + codeBytes.size() + 7).and(-8);
+
+  bw = mutable Filin.BinWriter();
+  // ELF64 header
+  bw.writeBytes(
+    Array[
+      UInt8::truncate(0x7F),
+      UInt8::truncate(0x45),
+      UInt8::truncate(0x4C),
+      UInt8::truncate(0x46),
+      UInt8::truncate(2),
+      UInt8::truncate(1),
+      UInt8::truncate(1),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+      UInt8::truncate(0),
+    ],
+  );
+  bw.writeU16LE(1); // ET_REL
+  bw.writeU16LE(62); // EM_X86_64
+  bw.writeU32LE(1); // EV_CURRENT
+  bw.writeU64LE(0); // e_entry
+  bw.writeU64LE(0); // e_phoff
+  bw.writeU64LE(shoff); // e_shoff
+  bw.writeU32LE(0); // e_flags
+  bw.writeU16LE(64); // e_ehsize
+  bw.writeU16LE(0); // e_phentsize
+  bw.writeU16LE(0); // e_phnum
+  bw.writeU16LE(64); // e_shentsize
+  bw.writeU16LE(0); // e_shnum == 0 -> shdr[0].sh_size holds nSh
+  bw.writeU16LE(shstrIdx); // e_shstrndx
+  // [0] null sym, [1] hi_fn (SHN_XINDEX -> 0xFFF1), [2] abs_sym (SHN_ABS_WIRE -> -1)
+  for (_ in Range(0, 24)) bw.writeU8(0);
+  bw.writeU32LE(1); // "hi_fn"
+  bw.writeU8((1).shl(4).or(2)); // STB_GLOBAL | STT_FUNC
+  bw.writeU8(0);
+  bw.writeU16LE(0xFFFF); // SHN_XINDEX
+  bw.writeU64LE(0);
+  bw.writeU64LE(1);
+  bw.writeU32LE(7); // "abs_sym"
+  bw.writeU8((1).shl(4).or(0)); // STB_GLOBAL | STT_NOTYPE
+  bw.writeU8(0);
+  bw.writeU16LE(Filin.kSHN_ABS_WIRE);
+  bw.writeU64LE(0x9999);
+  bw.writeU64LE(0);
+  // SHT_SYMTAB_SHNDX table: [0, 0xFFF1, 0]
+  bw.writeU32LE(0);
+  bw.writeU32LE(hiIdx);
+  bw.writeU32LE(0);
+  // .shstrtab, .strtab, .text.hi
+  for (b in shstrBytes) bw.writeU8(b.toInt());
+  for (b in strBytes) bw.writeU8(b.toInt());
+  bw.writeBytes(codeBytes);
+  while (bw.size() < shoff) bw.writeU8(0);
+  writeShdr = (
+    nm: Int,
+    ty: Int,
+    fl: Int,
+    off: Int,
+    sz: Int,
+    lk: Int,
+    inf: Int,
+    al: Int,
+    es: Int,
+  ) -> {
+    bw.writeU32LE(nm);
+    bw.writeU32LE(ty);
+    bw.writeU64LE(fl);
+    bw.writeU64LE(0);
+    bw.writeU64LE(off);
+    bw.writeU64LE(sz);
+    bw.writeU32LE(lk);
+    bw.writeU32LE(inf);
+    bw.writeU64LE(al);
+    bw.writeU64LE(es)
+  };
+  // shdr[0]: extended e_shnum in sh_size
+  writeShdr(0, 0, 0, 0, nSh, 0, 0, 0, 0);
+  // shdr[1]: .shstrtab
+  writeShdr(1, 3, 0, shstrOff, shstrBytes.size(), 0, 0, 1, 0);
+  // shdr[2]: .symtab
+  writeShdr(11, 2, 0, symOff, symSize, strtabIdx, 1, 8, 24);
+  // shdr[3]: .strtab
+  writeShdr(19, 3, 0, strOff, strBytes.size(), 0, 0, 1, 0);
+  // shdr[4]: .symtab_shndx
+  writeShdr(27, 18, 0, shndxOff, shndxSize, symtabIdx, 0, 4, 4);
+  // shdr[5 .. hiIdx-1]: empty NULL sections
+  for (_ in Range(5, hiIdx)) writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0);
+  // shdr[0xFFF1]: real .text.hi section!
+  writeShdr(41, 1, 6, codeOff, 1, 0, 0, 1, 0);
+  // shdr[0xFFF2]: trailing NULL section
+  writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+  parsedHi = Filin.parseElfObject("hi_shnum.o", bw.toArray());
+  T.expectEq(parsedHi.sections.size(), nSh);
+  T.expectEq(parsedHi.symbols[1].name, "hi_fn");
+  T.expectEq(parsedHi.symbols[1].shndx, hiIdx);
+  T.expectEq(parsedHi.symbols[2].name, "abs_sym");
+  T.expectEq(parsedHi.symbols[2].shndx, Filin.kSHN_ABS);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
 fun testElf64IncrementalPwriteSurvivesCtimeOnlyAdvance(): void {
   tmpDir = `/tmp/opencode/filin-ctime-advance-${Time.time_ns()}`;
   _ = runCmd(Array["mkdir", "-p", tmpDir]);
@@ -3765,6 +4187,167 @@ fun testElf64IncrementalPwriteSurvivesCtimeOnlyAdvance(): void {
   T.expectEq(Filin.readFileBytes(binPath), linker.link(context, cfg));
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+untracked fun testElf64PieIfuncGlobalFnPtr(): void {
+  tmpDir = `/tmp/filin-pie-ifunc-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  try {
+    FileSystem.writeTextFile(
+      `${tmpDir}/app.c`,
+      "#include <stdio.h>\n" +
+        "static int impl_fn(int x) { return x * 2 + 2; }\n" +
+        "static int (*resolve_fn(void))(int) { return impl_fn; }\n" +
+        "int my_ifunc(int x) __attribute__((ifunc(\"resolve_fn\")));\n" +
+        "int (*volatile g_fp)(int) = my_ifunc;\n" +
+        "int main(void) {\n" +
+        "  printf(\"%d,%d\\n\", my_ifunc(20), g_fp(20));\n" +
+        "  return 0;\n" +
+        "}\n",
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-c",
+        `${tmpDir}/app.c`,
+        "-o",
+        `${tmpDir}/app.o`,
+      ],
+    );
+    scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+    context = SKStore.Context::mcreate{};
+    linker = Filin.ElfLinker::create(context);
+    linker.putObject(context, "Scrt1.o", Filin.readFileBytes(scrt1));
+    linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+    binPath = `${tmpDir}/prog`;
+    linker.linkToFile(
+      context,
+      binPath,
+      Filin.ElfLinkConfig{
+        entry => "_start",
+        neededLibs => Array["libc.so.6"],
+        pie => true,
+        gcSections => true,
+      },
+    );
+    T.expectEq("42,42", runCmd(Array[binPath]));
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
+}
+
+@test
+untracked fun testElf64DefsymChainedAndSharedExport(): void {
+  tmpDir = `/tmp/filin-defsym-chain-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  try {
+    FileSystem.writeTextFile(
+      `${tmpDir}/lib.c`,
+      "int real_fn(int x) { return x + 7; }\n",
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIC",
+        "-ffunction-sections",
+        "-c",
+        `${tmpDir}/lib.c`,
+        "-o",
+        `${tmpDir}/lib.o`,
+      ],
+    );
+    context = SKStore.Context::mcreate{};
+    linker = Filin.ElfLinker::create(context);
+    linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+    soPath = `${tmpDir}/libchain.so`;
+    linker.linkToFile(
+      context,
+      soPath,
+      Filin.ElfLinkConfig{
+        shared => true,
+        gcSections => true,
+        versionLocalAll => true,
+        versionGlobalSymbols => Array["alias2"],
+        defSyms => Array[("alias1", "real_fn"), ("alias2", "alias1")],
+      },
+    );
+    FileSystem.writeTextFile(
+      `${tmpDir}/caller.c`,
+      "#include <stdio.h>\n" +
+        "extern int alias2(int);\n" +
+        "int main(void) { printf(\"%d\\n\", alias2(35)); return 0; }\n",
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        `${tmpDir}/caller.c`,
+        soPath,
+        `-Wl,-rpath,${tmpDir}`,
+        "-o",
+        `${tmpDir}/caller`,
+      ],
+    );
+    T.expectEq("42", runCmd(Array[`${tmpDir}/caller`]));
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
+}
+
+@test
+untracked fun testElf64WeakHiddenUndefResolvesLocallyToZero(): void {
+  tmpDir = `/tmp/filin-weak-hidden-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  try {
+    FileSystem.writeTextFile(
+      `${tmpDir}/app.c`,
+      "#include <stdio.h>\n" +
+        "extern int missing_hidden(void) __attribute__((weak, visibility(\"hidden\")));\n" +
+        "int main(void) {\n" +
+        "  printf(\"%s\\n\", missing_hidden ? \"present\" : \"null\");\n" +
+        "  return 0;\n" +
+        "}\n",
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-c",
+        `${tmpDir}/app.c`,
+        "-o",
+        `${tmpDir}/app.o`,
+      ],
+    );
+    scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+    context = SKStore.Context::mcreate{};
+    linker = Filin.ElfLinker::create(context);
+    linker.putObject(context, "Scrt1.o", Filin.readFileBytes(scrt1));
+    linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+    binPath = `${tmpDir}/prog`;
+    linker.linkToFile(
+      context,
+      binPath,
+      Filin.ElfLinkConfig{
+        entry => "_start",
+        neededLibs => Array["libc.so.6"],
+        pie => true,
+        gcSections => true,
+      },
+    );
+    T.expectEq("null", runCmd(Array[binPath]));
+    dynsyms = runCmd(Array["readelf", "--dyn-syms", "-W", binPath]);
+    T.expectFalse(
+      dynsyms.contains("missing_hidden"),
+      "weak hidden undefined symbol must not appear in .dynsym",
+    );
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
 }
 
 module end;

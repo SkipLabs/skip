@@ -47,7 +47,15 @@ class MachOLinkConfig{
   allowUndefined: Bool = true,
   // Minimum macOS version for `LC_BUILD_VERSION` (`(major << 16) | (minor << 8) | patch`; default macOS 14.0).
   minOsVersion: Int = 0x000E0000,
+  // Optional `LC_RPATH` entries (`-rpath <dir>`).
+  rpaths: Array<String> = Array[],
+  // Reactive LLVM bitcode/LTO cache invalidation & codegen parameters.
+  ltoCompilerVersion: String = "",
+  ltoTargetTriple: String = "",
+  ltoOptLevel: String = "-O2",
 } extends SKStore.File
+
+const kLC_RPATH: Int = 0x8000001C;
 
 const kMachOExpDefined: Int = 1;
 const kMachOExpDyn: Int = 2;
@@ -2971,6 +2979,18 @@ private fun computeMachOLayoutPure(
   );
   totalDylibCmdSize = 0;
   for (sz in dylibCmdSizes) !totalDylibCmdSize = totalDylibCmdSize + sz;
+  uniqueRpathsVec = mutable Vector<String>[];
+  seenRpaths = mutable UnorderedSet<String>[];
+  for (p in config.rpaths) {
+    if (!seenRpaths.contains(p)) {
+      seenRpaths.insert(p);
+      uniqueRpathsVec.push(p)
+    }
+  };
+  uniqueRpaths = uniqueRpathsVec.toArray();
+  rpathCmdSizes = uniqueRpaths.map(p -> alignUp(12 + p.utf8().size() + 1, 8));
+  totalRpathCmdSize = 0;
+  for (sz in rpathCmdSizes) !totalRpathCmdSize = totalRpathCmdSize + sz;
   dylinkerCmdSize = alignUp(12 + "/usr/lib/dyld".utf8().size() + 1, 8);
   idDylibName = config.installName.default(config.identifier);
   idDylibCmdSize = alignUp(24 + idDylibName.utf8().size() + 1, 8);
@@ -2997,6 +3017,7 @@ private fun computeMachOLayoutPure(
     24 +
     (if (config.dylib) 0 else 24) +
     totalDylibCmdSize +
+    totalRpathCmdSize +
     16;
 
   // Layout Segment `__TEXT`.
@@ -3602,6 +3623,18 @@ private fun buildMachOImageMetaPure(
   );
   totalDylibCmdSize = 0;
   for (sz in dylibCmdSizes) !totalDylibCmdSize = totalDylibCmdSize + sz;
+  uniqueRpathsVec = mutable Vector<String>[];
+  seenRpaths = mutable UnorderedSet<String>[];
+  for (p in config.rpaths) {
+    if (!seenRpaths.contains(p)) {
+      seenRpaths.insert(p);
+      uniqueRpathsVec.push(p)
+    }
+  };
+  uniqueRpaths = uniqueRpathsVec.toArray();
+  rpathCmdSizes = uniqueRpaths.map(p -> alignUp(12 + p.utf8().size() + 1, 8));
+  totalRpathCmdSize = 0;
+  for (sz in rpathCmdSizes) !totalRpathCmdSize = totalRpathCmdSize + sz;
   dylinkerPath = "/usr/lib/dyld";
   dylinkerCmdSize = alignUp(12 + dylinkerPath.utf8().size() + 1, 8);
   idDylibName = config.installName.default(config.identifier);
@@ -3623,6 +3656,7 @@ private fun buildMachOImageMetaPure(
     (if (layout.hasPageZero) 1 else 0) +
     (if (config.dylib) 10 else 11) +
     config.neededDylibs.size() +
+    uniqueRpaths.size() +
     1;
   sizeOfCmds =
     (if (layout.hasPageZero) 72 else 0) +
@@ -3639,6 +3673,7 @@ private fun buildMachOImageMetaPure(
     24 +
     (if (config.dylib) 0 else 24) +
     totalDylibCmdSize +
+    totalRpathCmdSize +
     16;
 
   patches = mutable Vector<(Int, Array<UInt8>)>[];
@@ -3982,6 +4017,16 @@ private fun buildMachOImageMetaPure(
     hdr.writeU32LE(0x00010000);
     hdr.writeU32LE(0x00010000);
     for (b in dylibPath.utf8()) hdr.writeU8(b.toInt());
+    hdr.writeU8(0);
+    while (hdr.size() % 8 != 0) hdr.writeU8(0)
+  };
+
+  for ((ri, rpathStr) in uniqueRpaths.items()) {
+    cmdSz = rpathCmdSizes[ri];
+    hdr.writeU32LE(kLC_RPATH);
+    hdr.writeU32LE(cmdSz);
+    hdr.writeU32LE(12);
+    for (b in rpathStr.utf8()) hdr.writeU8(b.toInt());
     hdr.writeU8(0);
     while (hdr.size() % 8 != 0) hdr.writeU8(0)
   };
@@ -4334,22 +4379,30 @@ class MachOLinker(
         inp.error match {
         | Some(err) -> writer.set(key, MachOParsedErr(err))
         | None() ->
-          raw = inp.bytes;
-          if (isLlvmBitcode(raw)) {
-            writer.set(
-              key,
-              MachOParsedErr(
-                FilinGraphFallback(`LLVM bitcode object '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              MachOObjectFile(parseMachOObject(key.value, raw), raw)
-            } catch {
-            | exn -> MachOParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatMachO(),
+                false,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            MachOObjectFile(parseMachOObject(key.value, raw), raw)
+          } catch {
+          | exn -> MachOParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -4369,22 +4422,30 @@ class MachOLinker(
         inp.error match {
         | Some(err) -> writer.set(key, MachOParsedErr(err))
         | None() ->
-          raw = inp.bytes;
-          if (isLlvmBitcode(raw)) {
-            writer.set(
-              key,
-              MachOParsedErr(
-                FilinGraphFallback(`LLVM bitcode member '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              MachOObjectFile(parseMachOObject(key.value, raw), raw)
-            } catch {
-            | exn -> MachOParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatMachO(),
+                false,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            MachOObjectFile(parseMachOObject(key.value, raw), raw)
+          } catch {
+          | exn -> MachOParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -4845,18 +4906,10 @@ class MachOLinker(
     rawMembers = readRegularArchiveMembers(archivePath);
     // Pre-validate all members before mutating SKStore so a bitcode member
     // never leaves orphan members behind in a persistent state.db (P12).
-    for (pair in rawMembers) {
-      (ident, arr) = pair;
-      if (isLlvmBitcode(arr)) {
-        throw FallbackRequestedError(
-          `LLVM bitcode member '${ident}' in '${archivePath}'`,
-        )
-      }
-    };
     members = mutable Vector<String>[];
     for ((idx, pair) in rawMembers.items()) {
       (ident, arr) = pair;
-      if (isMachO64Magic(arr)) {
+      if (isMachO64Magic(arr) || isLlvmBitcode(arr)) {
         // Include member ordinal index so duplicate filenames in the same `.a` never collide.
         memberId = `${archivePath}#${idx}(${ident})`;
         members.push(memberId);
