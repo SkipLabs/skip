@@ -1,0 +1,379 @@
+// Unified `Skapi.ReactiveGraphService` front-end for `skc`.
+//
+// Exposes `version`, `status`, `openapi`, `check`, and `build` over both CLI
+// (`skc <subcommand> ...`) and HTTP (`dispatchHttp` / OpenAPI 3.1), backed by
+// declarative env resources and `SKStore.ContextGraph`.
+
+module SkcService;
+
+private fun validateInputFiles(
+  files: Array<String>,
+): Result<void, Skapi.ServiceError> {
+  if (files.isEmpty()) {
+    return Failure(
+      Skapi.ServiceError::badRequest("At least one input file is required"),
+    )
+  };
+  for (f in files) {
+    if (f.isEmpty() || f.startsWith("-")) {
+      return Failure(
+        Skapi.ServiceError::badRequest(
+          `Invalid input file path '${f}': paths cannot be empty or start with '-'`,
+        ),
+      )
+    }
+  };
+  Success(void)
+}
+
+private fun validateFlagValue(
+  flagName: String,
+  value: String,
+): Result<void, Skapi.ServiceError> {
+  if (value.isEmpty() || value.startsWith("-")) {
+    return Failure(
+      Skapi.ServiceError::badRequest(
+        `Invalid value '${value}' for '${flagName}'`,
+      ),
+    )
+  };
+  Success(void)
+}
+
+private class SkcRunner() {
+  static untracked fun runCompileThroughConfig(
+    cmd: Cli.Command,
+    argv: Array<String>,
+    stateDbOpt: ?String,
+    oneShot: Bool,
+  ): Result<JSON.Value, Skapi.ServiceError> {
+    parsed = Cli.parseArgsFrom(cmd, argv);
+    parsed.error match {
+    | Some(err) ->
+      return Failure(Skapi.ServiceError::badRequest(err.getMessage()))
+    | None() -> void
+    };
+    try {
+      config = Config.Config::make(parsed);
+      t0 = Time.time_ms();
+      if (stateDbOpt.isSome() && !oneShot) {
+        ContextGraphPipeline.run(config, false, stateDbOpt, false)
+      } else {
+        ReactivePipeline.run(config, false)
+      };
+      elapsedMs = Time.time_ms() - t0;
+      if (config.check) {
+        Success(
+          JSON.Object[
+            "status" => JSON.String("ok"),
+            "check" => JSON.Bool(true),
+            "elapsedMs" => JSON.IntNumber(elapsedMs),
+          ],
+        )
+      } else {
+        Success(
+          JSON.Object[
+            "status" => JSON.String("ok"),
+            "output" => JSON.String(config.output),
+            "emit" => JSON.String(config.emit),
+            "check" => JSON.Bool(false),
+            "elapsedMs" => JSON.IntNumber(elapsedMs),
+          ],
+        )
+      }
+    } catch {
+    | exn @ SkipError.SkipErrorException _ ->
+      Failure(Skapi.ServiceError::badRequest(exn.getMessage()))
+    | exn @ SkipError.CompileFailureException _ ->
+      Failure(Skapi.ServiceError::badRequest(exn.getMessage()))
+    | exn -> Failure(Skapi.ServiceError::internal(exn.getMessage()))
+    }
+  }
+}
+
+fun build(legacyCmd: Cli.Command): Skapi.ReactiveGraphService {
+  Skapi.GraphServiceBuilder::create(
+    "skc",
+    skcVersion(),
+    "Skip compiler reactive service",
+  )
+    .withEnv(
+      Array[
+        "SKC_MCPU",
+        "SKC_CONTEXT_GRAPH",
+        "SKC_COMPILE_WORKERS",
+        "SKC_ARCHIVE_METADATA_CACHE",
+        "SKC_LINKER",
+      ],
+    )
+    .query(
+      "version",
+      "Return skc version string",
+      Array[],
+      untracked (_ctx, _params) ~>
+        Success(
+          JSON.Object[
+            "name" => JSON.String("skc"),
+            "version" => JSON.String(skcVersion()),
+          ],
+        )
+      ,
+    )
+    .query(
+      "status",
+      "Return active skc service state and resource configuration",
+      Array[],
+      untracked (ctx, _params) ~>
+        Success(
+          JSON.Object[
+            "service" => JSON.String("skc"),
+            "version" => JSON.String(skcVersion()),
+            "stateDb" => ctx.stateDb match {
+            | Some(p) -> JSON.String(p)
+            | None() -> JSON.Null()
+            },
+            "slot" => ctx.slot match {
+            | Some(s) -> JSON.String(s)
+            | None() -> JSON.Null()
+            },
+            "oneShot" => JSON.Bool(ctx.oneShot),
+          ],
+        )
+      ,
+    )
+    .mutation(
+      "check",
+      "Typecheck Skip source files without emitting code",
+      Array[
+        Skapi.ParamSpec{
+          name => "allow-module-private-access",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+          description => "Allow accessing module-private declarations across modules",
+        },
+        Skapi.ParamSpec{
+          name => "files",
+          kind => Skapi.PStringArray(),
+          positional => true,
+          required => true,
+          description => "Skip source files to typecheck",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        files = params.getStringArray("files");
+        validateInputFiles(files) match {
+        | Failure(err) -> return Failure(err)
+        | Success _ -> void
+        };
+        argv = mutable Vector<String>["--check"];
+        if (params.getBool("allow-module-private-access")) {
+          argv.push("--allow-module-private-access")
+        };
+        for (f in files) {
+          argv.push(f)
+        };
+        SkcRunner::runCompileThroughConfig(
+          legacyCmd,
+          argv.toArray(),
+          ctx.stateDb,
+          ctx.oneShot,
+        )
+      },
+    )
+    .mutation(
+      "build",
+      "Compile Skip source files into an executable, library, or LLVM IR",
+      Array[
+        Skapi.ParamSpec{
+          name => "output",
+          kind => Skapi.PString(),
+          short => Some("o"),
+          description => "Output path",
+        },
+        Skapi.ParamSpec{
+          name => "emit",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("link")),
+          description => "Output mode: link, llvm-ir, llvm-ir-units, sklib, cdylib",
+        },
+        Skapi.ParamSpec{
+          name => "opt-level",
+          kind => Skapi.PString(),
+          short => Some("O"),
+          description => "Optimization level (0..3)",
+        },
+        Skapi.ParamSpec{
+          name => "release",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+          description => "Enable release optimizations",
+        },
+        Skapi.ParamSpec{
+          name => "debug-info",
+          kind => Skapi.PBool(),
+          short => Some("g"),
+          defaultValue => Some(JSON.Bool(false)),
+          description => "Emit DWARF debug info",
+        },
+        Skapi.ParamSpec{
+          name => "target",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Target triple",
+        },
+        Skapi.ParamSpec{
+          name => "mcpu",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Target CPU",
+        },
+        Skapi.ParamSpec{
+          name => "files",
+          kind => Skapi.PStringArray(),
+          positional => true,
+          required => true,
+          description => "Skip source files to compile",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        files = params.getStringArray("files");
+        validateInputFiles(files) match {
+        | Failure(err) -> return Failure(err)
+        | Success _ -> void
+        };
+        argv = mutable Vector<String>[];
+        params.maybeGetString("output") match {
+        | Some(out) ->
+          if (out == "-") {
+            return Failure(
+              Skapi.ServiceError::badRequest(
+                "Output path '-' (stdout) is not supported in service mode",
+              ),
+            )
+          };
+          validateFlagValue("output", out) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("-o");
+          argv.push(out)
+        | None() -> void
+        };
+        emit = params.getString("emit", "link");
+        validateFlagValue("emit", emit) match {
+        | Failure(err) -> return Failure(err)
+        | Success _ -> void
+        };
+        argv.push("--emit");
+        argv.push(emit);
+        params.maybeGetString("opt-level") match {
+        | Some(opt) if (!opt.isEmpty()) ->
+          validateFlagValue("opt-level", opt) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("-O");
+          argv.push(opt)
+        | _ -> void
+        };
+        if (params.getBool("release")) argv.push("--release");
+        if (params.getBool("debug-info")) argv.push("-g");
+        tgt = params.getString("target");
+        if (!tgt.isEmpty()) {
+          validateFlagValue("target", tgt) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("--target");
+          argv.push(tgt)
+        };
+        mcpu = params.getString("mcpu");
+        if (!mcpu.isEmpty()) {
+          validateFlagValue("mcpu", mcpu) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("--mcpu");
+          argv.push(mcpu)
+        };
+        for (f in files) {
+          argv.push(f)
+        };
+        SkcRunner::runCompileThroughConfig(
+          legacyCmd,
+          argv.toArray(),
+          ctx.stateDb,
+          ctx.oneShot,
+        )
+      },
+    )
+    .build()
+}
+
+fun isServiceSubcommand(arg: String): Bool {
+  arg == "version" ||
+    arg == "status" ||
+    arg == "openapi" ||
+    arg == "check" ||
+    arg == "build"
+}
+
+// Returns true when `argv` invokes a service subcommand, skipping any leading
+// global Skapi store flags (`--state-db`, `--slot`, `--one-shot`).
+fun isServiceInvocation(argv: Array<String>): Bool {
+  i = 0;
+  while (i < argv.size()) {
+    arg = argv[i];
+    if (arg == "--one-shot") {
+      !i = i + 1
+    } else if (arg.startsWith("--state-db=") || arg.startsWith("--slot=")) {
+      !i = i + 1
+    } else if (arg == "--state-db" || arg == "--slot") {
+      !i = i + 2
+    } else {
+      return isServiceSubcommand(arg)
+    }
+  };
+  false
+}
+
+// Returns true when a service CLI invocation configures `--state-db` without
+// `--one-shot`, so ASLR can be disabled once at CLI startup before entering
+// request handlers.
+fun needsNoAslr(argv: Array<String>): Bool {
+  hasStateDb = false;
+  hasOneShot = false;
+  i = 0;
+  while (i < argv.size()) {
+    arg = argv[i];
+    if (arg == "--one-shot") {
+      !hasOneShot = true;
+      !i = i + 1
+    } else if (arg.startsWith("--state-db=")) {
+      if (arg.length() > "--state-db=".length()) {
+        !hasStateDb = true
+      };
+      !i = i + 1
+    } else if (arg == "--state-db") {
+      if (i + 1 < argv.size() && !argv[i + 1].isEmpty()) {
+        !hasStateDb = true
+      };
+      !i = i + 2
+    } else {
+      !i = i + 1
+    }
+  };
+  hasStateDb && !hasOneShot
+}
+
+fun serviceHelpSuffix(): String {
+  "\nSERVICE SUBCOMMANDS:\n" +
+    "    version    Return skc version string as JSON\n" +
+    "    status     Return active skc service state and resource configuration\n" +
+    "    openapi    Print OpenAPI 3.1 specification as JSON\n" +
+    "    check      Typecheck Skip source files without emitting code\n" +
+    "    build      Compile Skip source files into an executable, library, or LLVM IR\n" +
+    "\n    Service subcommands accept global flags: --state-db <FILE>, --slot <NAME>, --one-shot\n"
+}
+
+module end;
