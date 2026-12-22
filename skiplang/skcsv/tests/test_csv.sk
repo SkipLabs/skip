@@ -1,0 +1,92 @@
+module alias T = SKTest;
+module alias V = SKCsv;
+
+module CsvTests;
+
+@test
+fun test_rfc4180_parse_and_write_roundtrip(): void {
+  input = "name,age,bio\r\nAlice,30,\"Likes, commas\"\r\nBob,25,\"Line 1\nLine \"\"2\"\"\"\r\nCarol,40,\r\n";
+  tbl = V.parseTable(input).fromSuccess();
+  T.expectEq(tbl.headers, Array["name", "age", "bio"]);
+  T.expectEq(tbl.rowCount(), 3);
+  T.expectEq(tbl.get(0, "name"), Some("Alice"));
+  T.expectEq(tbl.get(0, "bio"), Some("Likes, commas"));
+  T.expectEq(tbl.get(1, "bio"), Some("Line 1\nLine \"2\""));
+  T.expectEq(tbl.get(2, "bio"), Some(""));
+  T.expectEq(tbl.get(2, "missing"), None());
+
+  // Round-trip write -> parse preserves every field identically.
+  written = V.writeTable(tbl);
+  tbl2 = V.parseTable(written).fromSuccess();
+  T.expectEq(tbl2, tbl);
+}
+
+@test
+fun test_tsv_and_trim_and_strict_columns(): void {
+  tsv = "k\tv\na\t1\nb\t2";
+  tbl = V.parseTable(tsv, V.CsvConfig::tsv(true, true)).fromSuccess();
+  T.expectEq(tbl.rowCount(), 2);
+  T.expectEq(tbl.get(1, "v"), Some("2"));
+
+  // Strict columns rejects ragged rows.
+  ragged = "a,b\n1,2,3\n";
+  T.expectTrue(
+    V.parseRows(ragged, V.CsvConfig{strictColumns => true}).isFailure(),
+  );
+
+  // Trim spaces trims unquoted fields but preserves spaces inside quotes.
+  spaced = "  foo , \" bar \" \n";
+  rows = V.parseRows(spaced, V.CsvConfig{trimSpaces => true}).fromSuccess();
+  T.expectEq(rows[0].fields, Array["foo", " bar "]);
+}
+
+@test
+fun test_csv_errors(): void {
+  // Unclosed quote at EOF.
+  T.expectTrue(V.parseRows("a,\"unclosed").isFailure());
+  // Stray character after closing quote.
+  T.expectTrue(V.parseRows("\"ok\"junk,b\n").isFailure());
+  // Unescaped quote inside unquoted field.
+  T.expectTrue(V.parseRows("foo\"bar,b\n").isFailure());
+}
+
+@test
+fun test_csv_single_empty_row_trim_spaces_and_bom(): void {
+  // 1. Single-column empty row round-trips cleanly.
+  rows = Array[V.Row(Array[""]), V.Row(Array["x"])];
+  encoded = V.writeRows(rows);
+  T.expectEq(encoded, "\"\"\nx\n");
+  T.expectEq(V.parseRows(encoded).fromSuccess(), rows);
+
+  // 2. writeField quotes leading/trailing whitespace when trimSpaces is true.
+  cfg = V.CsvConfig{trimSpaces => true};
+  wsRows = Array[V.Row(Array[" a ", "\tb", "c"])];
+  wsEncoded = V.writeRows(wsRows, cfg);
+  T.expectEq(V.parseRows(wsEncoded, cfg).fromSuccess(), wsRows);
+
+  // 3. Leading UTF-8 BOM (U+FEFF) is stripped cleanly before headers or quotes.
+  bom = String::fromChars(Array[Char::fromCode(0xFEFF)]);
+  tbl = V.parseTable(`${bom}name,age\nAlice,30\n`).fromSuccess();
+  T.expectEq(tbl.headers, Array["name", "age"]);
+  T.expectEq(tbl.rows.size(), 1);
+  T.expectEq(tbl.rows[0].fields, Array["Alice", "30"]);
+
+  bomQuoted = V.parseRows(`${bom}"name",age\n`).fromSuccess();
+  T.expectEq(bomQuoted.size(), 1);
+  T.expectEq(bomQuoted[0].fields, Array["name", "age"]);
+
+  // 4. Whitespace after closing quote under trimSpaces must NOT allow another quote.
+  T.expectTrue(V.parseRows("\"a\" \"b\"\n", cfg).isFailure());
+  // Valid trailing whitespace before delimiter/EOF still works under trimSpaces.
+  T.expectEq(
+    V.parseRows("\"a\"  ,  \"b\"  ", cfg).fromSuccess(),
+    Array[V.Row(Array["a", "b"])],
+  );
+
+  // 5. Literal leading U+FEFF in a field is quoted on write and round-trips intact.
+  litBomRows = Array[V.Row(Array[`${bom}name`])];
+  litBomEncoded = V.writeRows(litBomRows);
+  T.expectEq(V.parseRows(litBomEncoded).fromSuccess(), litBomRows);
+}
+
+module end;
