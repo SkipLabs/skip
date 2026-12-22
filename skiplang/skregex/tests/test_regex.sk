@@ -1,0 +1,322 @@
+module alias T = SKTest;
+module alias R = SKRegex;
+
+module RegexTests;
+
+@test
+fun test_compile_errors(): void {
+  T.expectTrue(R.Regex::compile("(abc").isFailure());
+  T.expectTrue(R.Regex::compile("abc)").isFailure());
+  T.expectTrue(R.Regex::compile("[a-z").isFailure());
+  T.expectTrue(R.Regex::compile("[z-a]").isFailure());
+  T.expectTrue(R.Regex::compile("a{5,2}").isFailure());
+  T.expectTrue(R.Regex::compile("*abc").isFailure());
+  T.expectTrue(R.Regex::compile("+abc").isFailure());
+  T.expectTrue(R.Regex::compile("?abc").isFailure());
+  T.expectTrue(R.Regex::compile("abc\\").isFailure());
+  T.expectTrue(R.Regex::compile("(?q)abc").isFailure());
+  T.expectTrue(R.Regex::compile("\\x4").isFailure());
+  T.expectTrue(R.Regex::compile("\\u{}").isFailure());
+}
+
+@test
+fun test_literals_and_escape(): void {
+  re = R.Regex::mustCompile("hello");
+  T.expectTrue(re.isMatch("say hello world"));
+  T.expectFalse(re.isMatch("say Hello world"));
+
+  esc = R.Regex::escape("a.b+c*(d)?[e]{1}^$\\|");
+  escRe = R.Regex::mustCompile(`^${esc}$`);
+  T.expectTrue(escRe.isMatch("a.b+c*(d)?[e]{1}^$\\|"));
+  T.expectFalse(escRe.isMatch("axb+c*(d)?[e]{1}^$\\|"));
+
+  hexRe = R.Regex::mustCompile("\\x41\\u00e9\\u{1F600}");
+  T.expectTrue(hexRe.isMatch("Aé😀"));
+}
+
+@test
+fun test_classes_and_shorthands(): void {
+  re = R.Regex::mustCompile("^[a-z0-9_]+$");
+  T.expectTrue(re.isMatch("foo_bar_42"));
+  T.expectFalse(re.isMatch("Foo"));
+
+  neg = R.Regex::mustCompile("^[^0-9]+$");
+  T.expectTrue(neg.isMatch("abc! "));
+  T.expectFalse(neg.isMatch("ab3c"));
+
+  // Leading ] and trailing - inside character classes.
+  edge = R.Regex::mustCompile("^[]a-]+$");
+  T.expectTrue(edge.isMatch("]a-a]"));
+  T.expectFalse(edge.isMatch("b"));
+
+  sh = R.Regex::mustCompile("^\\w+\\s+\\d+\\D+$");
+  T.expectTrue(sh.isMatch("item_1\t  42xyz"));
+  T.expectFalse(sh.isMatch("item_1 42"));
+
+  // Shorthand inside character class.
+  inCls = R.Regex::mustCompile("^[\\d\\s]+$");
+  T.expectTrue(inCls.isMatch("12 34\t5"));
+  T.expectFalse(inCls.isMatch("12a34"));
+}
+
+@test
+fun test_quantifiers_greedy_and_lazy(): void {
+  greedy = R.Regex::mustCompile("<.*>");
+  T.expectEq(greedy.find("<a><b>").map(m -> m.matched()), Some("<a><b>"));
+
+  lazy = R.Regex::mustCompile("<.*?>");
+  T.expectEq(lazy.find("<a><b>").map(m -> m.matched()), Some("<a>"));
+
+  plusLazy = R.Regex::mustCompile("a+?");
+  T.expectEq(plusLazy.find("aaaa").map(m -> m.matched()), Some("a"));
+
+  optLazy = R.Regex::mustCompile("ab??");
+  T.expectEq(optLazy.find("ab").map(m -> m.matched()), Some("a"));
+
+  bounded = R.Regex::mustCompile("^a{2,4}$");
+  T.expectFalse(bounded.isMatch("a"));
+  T.expectTrue(bounded.isMatch("aa"));
+  T.expectTrue(bounded.isMatch("aaaa"));
+  T.expectFalse(bounded.isMatch("aaaaa"));
+
+  boundedLazy = R.Regex::mustCompile("a{2,4}?");
+  T.expectEq(boundedLazy.find("aaaaa").map(m -> m.matched()), Some("aa"));
+
+  exact = R.Regex::mustCompile("^x{3}$");
+  T.expectTrue(exact.isMatch("xxx"));
+  T.expectFalse(exact.isMatch("xx"));
+
+  atLeast = R.Regex::mustCompile("^x{2,}$");
+  T.expectFalse(atLeast.isMatch("x"));
+  T.expectTrue(atLeast.isMatch("xx"));
+  T.expectTrue(atLeast.isMatch("xxxxx"));
+}
+
+@test
+fun test_alternation_and_captures(): void {
+  re = R.Regex::mustCompile("(\\d{4})-(\\d{2})-(\\d{2})");
+  T.expectEq(re.groupCount(), 3);
+  m = re.find("date: 2026-12-22!").fromSome();
+  T.expectEq(m.matched(), "2026-12-22");
+  T.expectEq(m.start(), 6);
+  T.expectEq(m.end(), 16);
+  T.expectEq(m.group(0), Some("2026-12-22"));
+  T.expectEq(m.group(1), Some("2026"));
+  T.expectEq(m.group(2), Some("12"));
+  T.expectEq(m.group(3), Some("22"));
+  T.expectEq(m.group(4), None());
+
+  // Non-capturing group + optional unmatched capture.
+  opt = R.Regex::mustCompile("(?:foo|bar)(baz)?");
+  T.expectEq(opt.groupCount(), 1);
+  m1 = opt.find("foo").fromSome();
+  T.expectEq(m1.matched(), "foo");
+  T.expectEq(m1.group(1), None());
+
+  m2 = opt.find("barbaz").fromSome();
+  T.expectEq(m2.matched(), "barbaz");
+  T.expectEq(m2.group(1), Some("baz"));
+
+  // Leftmost-first alternation priority.
+  alt = R.Regex::mustCompile("a|ab");
+  T.expectEq(alt.find("ab").map(x -> x.matched()), Some("a"));
+}
+
+@test
+fun test_anchors_and_flags(): void {
+  // Single-line vs multiline ^ and $.
+  sl = R.Regex::mustCompile("^bar$");
+  T.expectFalse(sl.isMatch("foo\nbar\nbaz"));
+
+  ml = R.Regex::mustCompile("(?m)^bar$");
+  T.expectTrue(ml.isMatch("foo\nbar\nbaz"));
+
+  // \A and \z ignore (?m).
+  az = R.Regex::mustCompile("(?m)\\Abar\\z");
+  T.expectFalse(az.isMatch("foo\nbar\nbaz"));
+  T.expectTrue(az.isMatch("bar"));
+
+  // Word boundaries \b and \B.
+  wb = R.Regex::mustCompile("\\bcat\\b");
+  T.expectTrue(wb.isMatch("the cat sat"));
+  T.expectFalse(wb.isMatch("concatenate"));
+
+  nwb = R.Regex::mustCompile("\\Bcat\\B");
+  T.expectTrue(nwb.isMatch("concatenate"));
+  T.expectFalse(nwb.isMatch("cat"));
+
+  // Case-insensitive flag (?i) and scoped (?i:...) / (?-i).
+  ci = R.Regex::mustCompile("(?i)hello");
+  T.expectTrue(ci.isMatch("HeLLo"));
+
+  scoped = R.Regex::mustCompile("(?i:foo)bar");
+  T.expectTrue(scoped.isMatch("FOObar"));
+  T.expectFalse(scoped.isMatch("FOOBAR"));
+
+  // DotAll (?s).
+  dot = R.Regex::mustCompile("a.b");
+  T.expectFalse(dot.isMatch("a\nb"));
+
+  dotAll = R.Regex::mustCompile("(?s)a.b");
+  T.expectTrue(dotAll.isMatch("a\nb"));
+}
+
+@test
+fun test_utf8_offsets_and_unicode(): void {
+  // "café" is 5 UTF-8 bytes: c(1) a(1) f(1) é(2).
+  // "🚀" is 4 UTF-8 bytes.
+  text = "café 🚀 café";
+  re = R.Regex::mustCompile("café");
+  ms = re.matches(text);
+  T.expectEq(ms.size(), 2);
+  T.expectEq(ms.get(0).span(), R.Span(0, 5));
+  T.expectEq(ms.get(0).matched(), "café");
+  // 5 ("café") + 1 (" ") + 4 ("🚀") + 1 (" ") = 11
+  T.expectEq(ms.get(1).span(), R.Span(11, 16));
+  T.expectEq(ms.get(1).matched(), "café");
+
+  T.expectEq(ms.replaceAll("thé"), "thé 🚀 thé");
+}
+
+@test
+fun test_zero_length_matches(): void {
+  re = R.Regex::mustCompile("a*");
+  ms = re.matches("bab");
+  // Matches: "" at 0..0, "a" at 1..2, "" at 2..2? Wait: after "a" (1..2), pos=2 ('b'), matches "" at 2..2, then pos=3 (end), matches "" at 3..3.
+  T.expectEq(ms.size(), 4);
+  T.expectEq(ms.get(0).span(), R.Span(0, 0));
+  T.expectEq(ms.get(1).span(), R.Span(1, 2));
+  T.expectEq(ms.get(2).span(), R.Span(2, 2));
+  T.expectEq(ms.get(3).span(), R.Span(3, 3));
+}
+
+@test
+fun test_linear_time_no_redos(): void {
+  // Classic catastrophic backtracking pattern for backtracking engines.
+  re1 = R.Regex::mustCompile("(a+)+b");
+  input1 = "a".repeat(500);
+  T.expectFalse(re1.isMatch(input1));
+  T.expectEq(re1.find(input1), None());
+  T.expectTrue(re1.isMatch(input1 + "b"));
+
+  // Classic a?^n a^n pathology (n = 25).
+  re2 = R.Regex::mustCompile("a?".repeat(25) + "a".repeat(25));
+  T.expectTrue(re2.isMatch("a".repeat(25)));
+  T.expectFalse(re2.isMatch("a".repeat(24)));
+}
+
+@test
+fun test_named_capture_groups(): void {
+  re = R.Regex::mustCompile(
+    "(?P<year>\\d{4})-(?<month>\\d{2})-(?P<day>\\d{2})",
+  );
+  T.expectEq(re.groupCount(), 3);
+  T.expectEq(re.groupNames(), Array["year", "month", "day"]);
+  T.expectEq(re.groupIndex("month"), Some(2));
+  T.expectEq(re.groupIndex("missing"), None());
+
+  ms = re.matches("dates: 2026-12-22 and 2027-01-05");
+  T.expectEq(ms.size(), 2);
+  m0 = ms.get(0);
+  T.expectEq(m0.named("year"), Some("2026"));
+  T.expectEq(m0.named("month"), Some("12"));
+  T.expectEq(m0.named("day"), Some("22"));
+  T.expectEq(m0.namedSpan("year"), Some(R.Span(7, 11)));
+  T.expectEq(m0.named("nope"), None());
+
+  T.expectEq(
+    ms.replaceAll("$day/${month}/$year"),
+    "dates: 22/12/2026 and 05/01/2027",
+  );
+
+  // Invalid / duplicate group names.
+  T.expectTrue(R.Regex::compile("(?P<a1>x)(?P<a1>y)").isFailure());
+  T.expectTrue(R.Regex::compile("(?P<>x)").isFailure());
+  T.expectTrue(R.Regex::compile("(?P<1bad>x)").isFailure());
+  T.expectTrue(R.Regex::compile("(?P<unclosed").isFailure());
+}
+
+@test
+fun test_posix_classes_and_verbose_mode(): void {
+  hex = R.Regex::mustCompile("^[[:xdigit:]]+$");
+  T.expectTrue(hex.isMatch("deadBEEF09"));
+  T.expectFalse(hex.isMatch("deadGEEF"));
+
+  alphaNum = R.Regex::mustCompile("^[[:alpha:]][[:alnum:]_]*$");
+  T.expectTrue(alphaNum.isMatch("foo_42"));
+  T.expectFalse(alphaNum.isMatch("42foo"));
+
+  negDigit = R.Regex::mustCompile("^[[:^digit:]]+$");
+  T.expectTrue(negDigit.isMatch("abc-!"));
+  T.expectFalse(negDigit.isMatch("ab3"));
+
+  T.expectTrue(R.Regex::compile("[[:bogus:]]").isFailure());
+  T.expectTrue(R.Regex::compile("[[:alpha").isFailure());
+
+  // Verbose mode (?x) ignores whitespace and # comments, preserves escaped \  and \#.
+  verbose = R.Regex::mustCompile(
+    "(?x)\n  (?P<year> \\d{4})  # 4-digit year\n  -                  # separator\n  (?P<month> \\d{2}) # 2-digit month\n  \\ \\#ok            # literal space and #",
+  );
+  m = verbose.find("2026-12 #ok").fromSome();
+  T.expectEq(m.named("year"), Some("2026"));
+  T.expectEq(m.named("month"), Some("12"));
+
+  // Scoped (?x:...) restores non-verbose mode outside.
+  scoped = R.Regex::mustCompile("(?x: a  b ) c");
+  T.expectTrue(scoped.isMatch("ab c"));
+  T.expectFalse(scoped.isMatch("abc"));
+}
+
+@test
+fun test_anchor_and_literal_prefix_prefilter(): void {
+  re1 = R.Regex::mustCompile("^TODO:(\\w+)");
+  T.expectTrue(re1.program.anchoredStart);
+  T.expectEq(re1.program.literalPrefixStr, "TODO:");
+  T.expectTrue(re1.isMatch("TODO:fix"));
+  T.expectFalse(re1.isMatch("  TODO:fix"));
+  T.expectEq(re1.find("  TODO:fix"), None());
+  T.expectEq(re1.find("TODO:fix").flatMap(m -> m.group(1)), Some("fix"));
+
+  // Unanchored literal prefix skips non-matching regions cleanly.
+  re2 = R.Regex::mustCompile("ERR_(\\d+)");
+  T.expectFalse(re2.program.anchoredStart);
+  T.expectEq(re2.program.literalPrefixStr, "ERR_");
+  ms = re2.matches("ok ok ERR_12 middle ERR_345 tail");
+  T.expectEq(ms.size(), 2);
+  T.expectEq(ms.get(0).group(1), Some("12"));
+  T.expectEq(ms.get(1).group(1), Some("345"));
+  T.expectFalse(re2.isMatch("no errors here"));
+
+  // Alternation where every branch is anchored at start.
+  re3 = R.Regex::mustCompile("^foo|^bar");
+  T.expectTrue(re3.program.anchoredStart);
+  T.expectEq(re3.program.literalPrefixStr, "");
+  T.expectTrue(re3.isMatch("barbaz"));
+  T.expectFalse(re3.isMatch("xbar"));
+
+  // Multiline ^ is NOT start-of-text anchored.
+  re4 = R.Regex::mustCompile("(?m)^foo");
+  T.expectFalse(re4.program.anchoredStart);
+  T.expectTrue(re4.isMatch("a\nfoo"));
+}
+
+@test
+fun test_nested_empty_repeat_budget_and_nullable_star_semantics(): void {
+  // 1. Nested zero-instruction repetitions must trip the compilation work budget.
+  T.expectTrue(
+    R.Regex::compile("(?:(?:(?:(?:){1000}){1000}){1000}){1000}").isFailure(),
+  );
+
+  // 2. Leftmost-first priority & empty captures on unbounded nullable repetitions.
+  reAlt = R.Regex::mustCompile("(?:|a)*");
+  mAlt = reAlt.find("a").fromSome();
+  T.expectEq(mAlt.start(), 0);
+  T.expectEq(mAlt.end(), 0);
+
+  reCap = R.Regex::mustCompile("(a?)*");
+  mCap = reCap.find("").fromSome();
+  T.expectEq(mCap.group(1), Some(""));
+  T.expectEq(mCap.groupSpan(1), Some(R.Span(0, 0)));
+}
+
+module end;

@@ -1,0 +1,184 @@
+module SKRegex;
+
+class RegexError(message: String, position: Int) uses Orderable, Show {
+  fun toString(): String {
+    `RegexError at ${this.position}: ${this.message}`
+  }
+}
+
+value class CharRange(start: Int, end: Int) uses Orderable, Show {
+  fun contains(code: Int): Bool {
+    code >= this.start && code <= this.end
+  }
+
+  fun toString(): String {
+    if (this.start == this.end) {
+      `0x${this.start.toStringHex()}`
+    } else {
+      `0x${this.start.toStringHex()}-0x${this.end.toStringHex()}`
+    }
+  }
+}
+
+class CharClass(
+  ranges: Array<CharRange>,
+  negated: Bool = false,
+) uses Orderable {
+  fun matches(ch: Char, caseInsensitive: Bool): Bool {
+    code = ch.code();
+    matched = this.matchesCode(code);
+    if (!matched && caseInsensitive) {
+      folded = foldAsciiCase(code);
+      if (folded != code) {
+        !matched = this.matchesCode(folded);
+      };
+    };
+    if (this.negated) !matched else matched
+  }
+
+  private fun matchesCode(code: Int): Bool {
+    // Ranges are sorted and non-overlapping; binary search.
+    lo = 0;
+    hi = this.ranges.size() - 1;
+    while (lo <= hi) {
+      mid = lo + (hi - lo) / 2;
+      r = this.ranges[mid];
+      if (code < r.start) {
+        !hi = mid - 1;
+      } else if (code > r.end) {
+        !lo = mid + 1;
+      } else {
+        return true;
+      };
+    };
+    false
+  }
+
+  static fun normalize(
+    rawRanges: readonly Sequence<CharRange>,
+    negated: Bool = false,
+  ): CharClass {
+    if (rawRanges.isEmpty()) {
+      return CharClass(Array[], negated);
+    };
+    sorted = rawRanges.sorted().toArray();
+    merged = mutable Vector[];
+    curStart = sorted[0].start;
+    curEnd = sorted[0].end;
+    for (i in Range(1, sorted.size())) {
+      r = sorted[i];
+      if (r.start <= curEnd + 1) {
+        if (r.end > curEnd) {
+          !curEnd = r.end;
+        };
+      } else {
+        merged.push(CharRange(curStart, curEnd));
+        !curStart = r.start;
+        !curEnd = r.end;
+      };
+    };
+    merged.push(CharRange(curStart, curEnd));
+    CharClass(merged.toArray(), negated)
+  }
+}
+
+fun foldAsciiCase(code: Int): Int {
+  if (code >= 65 && code <= 90) {
+    code + 32
+  } else if (code >= 97 && code <= 122) {
+    code - 32
+  } else {
+    code
+  }
+}
+
+fun charsEqual(a: Char, b: Char, caseInsensitive: Bool): Bool {
+  if (a == b) {
+    return true;
+  };
+  if (caseInsensitive) {
+    foldAsciiCase(a.code()) == b.code()
+  } else {
+    false
+  }
+}
+
+fun isWordChar(ch: Char): Bool {
+  c = ch.code();
+  (c >= 48 && c <= 57) || // 0-9
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    c ==
+      95 // _
+}
+
+value class Flags(
+  caseInsensitive: Bool = false,
+  multiLine: Bool = false,
+  dotAll: Bool = false,
+  verbose: Bool = false,
+) uses Orderable
+
+base class Assertion uses Orderable {
+  children =
+  | AssertStartText()
+  | AssertEndText()
+  | AssertStartLine()
+  | AssertEndLine()
+  | AssertWordBoundary()
+  | AssertNotWordBoundary()
+}
+
+base class Expr uses Orderable {
+  children =
+  | EmptyExpr()
+  | LiteralExpr(ch: Char, caseInsensitive: Bool)
+  | AnyCharExpr(dotAll: Bool)
+  | ClassExpr(cls: CharClass, caseInsensitive: Bool)
+  | AssertExpr(kind: Assertion)
+  | ConcatExpr(parts: Array<Expr>)
+  | AltExpr(branches: Array<Expr>)
+  | RepeatExpr(inner: Expr, min: Int, max: ?Int, greedy: Bool)
+  | CaptureExpr(index: Int, inner: Expr)
+}
+
+base class Inst uses Orderable {
+  children =
+  | CharInst(ch: Char, caseInsensitive: Bool)
+  | ClassInst(cls: CharClass, caseInsensitive: Bool)
+  | AnyInst(dotAll: Bool)
+  | SplitInst(first: Int, second: Int)
+  | JmpInst(target: Int)
+  | SaveInst(slot: Int)
+  | AssertInst(kind: Assertion)
+  | MatchInst()
+  | SetMatchInst(patternIndex: Int)
+}
+
+class Program(
+  insts: Array<Inst>,
+  numGroups: Int,
+  groupNames: Array<(String, Int)> = Array[],
+  anchoredStart: Bool = false,
+  literalPrefix: Array<Char> = Array[],
+  literalPrefixStr: String = "",
+) uses Orderable {
+  fun numSlots(): Int {
+    (this.numGroups + 1) * 2
+  }
+
+  fun groupIndex(name: String): ?Int {
+    lookupGroupName(this.groupNames, name)
+  }
+}
+
+fun lookupGroupName(groupNames: Array<(String, Int)>, name: String): ?Int {
+  for (entry in groupNames) {
+    if (entry.i0 == name) {
+      return Some(entry.i1);
+    };
+  };
+  None()
+}
+
+module end;

@@ -1,0 +1,144 @@
+module SKRegex;
+
+// Streaming matcher holding a compiled Regex and an immutable NFA state.
+class StreamMatcher(regex: Regex, state: NfaState) uses Orderable {
+  fun feed(chunk: String): StreamMatcher {
+    StreamMatcher(this.regex, nfaFeed(this.regex.program, this.state, chunk))
+  }
+
+  fun finish(): StreamMatcher {
+    StreamMatcher(this.regex, nfaFinish(this.regex.program, this.state))
+  }
+
+  fun isMatch(): Bool {
+    this.state.isMatch()
+  }
+}
+
+class Regex(pattern: String, program: Program) uses Orderable, Show {
+  static fun compile(pattern: String): Result<Regex, RegexError> {
+    (expr, numGroups, groupNames) = parsePattern(pattern)?;
+    program = compileProgram(expr, numGroups, groupNames)?;
+    Success(Regex(pattern, program))
+  }
+
+  static fun mustCompile(pattern: String): Regex {
+    Regex::compile(pattern) match {
+    | Success(re) -> re
+    | Failure(err) -> invariant_violation(err.toString())
+    }
+  }
+
+  // Escape all regex metacharacters so `literal` matches verbatim.
+  static fun escape(literal: String): String {
+    out = mutable Vector[];
+    for (ch in literal.getIter()) {
+      ch match {
+      | '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}'
+      | '^' | '$' ->
+        out.push('\\');
+        out.push(ch)
+      | _ -> out.push(ch)
+      };
+    };
+    String::fromChars(out.toArray())
+  }
+
+  fun groupCount(): Int {
+    this.program.numGroups
+  }
+
+  fun groupNames(): Array<String> {
+    this.program.groupNames.map(e -> e.i0)
+  }
+
+  fun groupIndex(name: String): ?Int {
+    this.program.groupIndex(name)
+  }
+
+  // Fast linear-time match test using the Thompson NFA.
+  fun isMatch(text: String): Bool {
+    if (!this.program.literalPrefixStr.isEmpty()) {
+      if (this.program.anchoredStart) {
+        if (!text.startsWith(this.program.literalPrefixStr)) {
+          return false;
+        };
+      } else if (!text.contains(this.program.literalPrefixStr)) {
+        return false;
+      };
+    };
+    st = nfaFeed(this.program, NfaState::initial(), text);
+    nfaFinish(this.program, st).isMatch()
+  }
+
+  // Find the first leftmost-first match in `text`.
+  fun find(text: String): ?Match {
+    (chars, byteOffsets) = decodeText(text);
+    pikeFindAt(this.program, chars, byteOffsets, 0).map(res ->
+      slotsToMatch(text, res.i1, this.program.groupNames)
+    )
+  }
+
+  // Single-pass discovery of all non-overlapping matches in `text`.
+  // Use the returned `MatchSet` to inspect occurrences and run replacements
+  // or splits without re-running the regex engine.
+  fun matches(text: String): MatchSet {
+    MatchSet(text, pikeFindAll(this.program, text))
+  }
+
+  fun findAll(text: String): Array<Match> {
+    pikeFindAll(this.program, text)
+  }
+
+  fun replace(text: String, template: String): String {
+    this.find(text) match {
+    | None() -> text
+    | Some(m) ->
+      byteLen = text.bytes().size();
+      sliceUtf8(text, 0, m.start()) +
+        m.expand(template) +
+        sliceUtf8(text, m.end(), byteLen)
+    }
+  }
+
+  fun replaceAll(text: String, template: String): String {
+    this.matches(text).replaceAll(template)
+  }
+
+  fun replaceN(text: String, template: String, limit: Int): String {
+    this.matches(text).replaceN(template, limit)
+  }
+
+  fun replaceAllWith(text: String, f: Match -> String): String {
+    this.matches(text).replaceAllWith(f)
+  }
+
+  fun replaceSome(text: String, f: Match -> ?String): String {
+    this.matches(text).replaceSome(f)
+  }
+
+  fun split(text: String): Array<String> {
+    this.matches(text).split()
+  }
+
+  fun splitN(text: String, limit: Int): Array<String> {
+    this.matches(text).splitN(limit)
+  }
+
+  // Start a streaming NFA matcher (`feed` chunks, then `finish`).
+  fun start(): StreamMatcher {
+    StreamMatcher(this, NfaState::initial())
+  }
+
+  // Create an incremental chunked matcher with per-chunk match caching and
+  // NFA state cutoff on updates.
+  fun chunked(chunks: Array<String>): ChunkedMatcher {
+    ChunkedMatcher::create(this, chunks)
+  }
+
+  fun toString(): String {
+    `/${this.pattern}/`
+  }
+}
+
+module end;
