@@ -23,7 +23,7 @@ extern void sk_string_check_c_safe(char* str);
 static int sktls_bio_read(BIO* b, char* out, int outl) {
   if (out == NULL || outl <= 0) return 0;
   int fd = -1;
-  BIO_get_fd(b, &fd);
+  if (BIO_get_fd(b, &fd) < 0 || fd < 0) return -1;
   BIO_clear_retry_flags(b);
   errno = 0;
   ssize_t n = recv(fd, out, (size_t)outl, 0);
@@ -42,7 +42,7 @@ static int sktls_bio_read(BIO* b, char* out, int outl) {
 static int sktls_bio_write(BIO* b, const char* in, int inl) {
   if (in == NULL || inl <= 0) return 0;
   int fd = -1;
-  BIO_get_fd(b, &fd);
+  if (BIO_get_fd(b, &fd) < 0 || fd < 0) return -1;
   BIO_clear_retry_flags(b);
   errno = 0;
   ssize_t n = send(fd, in, (size_t)inl, MSG_NOSIGNAL);
@@ -223,7 +223,12 @@ void* SKIP_sktls_server_ctx_new(char* cert_path, char* key_path,
     free(w);
     return NULL;
   }
-  SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
+  if (SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION) != 1) {
+    ERR_clear_error();
+    SSL_CTX_free(w->ctx);
+    free(w);
+    return NULL;
+  }
   SSL_CTX_set_options(w->ctx, SSL_OP_NO_RENEGOTIATION);
 
   if (SSL_CTX_use_certificate_chain_file(w->ctx, cert_path) != 1 ||
@@ -274,7 +279,12 @@ void* SKIP_sktls_client_ctx_new(char* ca_path, int64_t insecure_skip_verify,
     free(w);
     return NULL;
   }
-  SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
+  if (SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION) != 1) {
+    ERR_clear_error();
+    SSL_CTX_free(w->ctx);
+    free(w);
+    return NULL;
+  }
   SSL_CTX_set_options(w->ctx, SSL_OP_NO_RENEGOTIATION);
 
   if (insecure_skip_verify != 0) {
@@ -392,6 +402,11 @@ void* SKIP_sktls_connect(void* raw_ctx, int64_t fd, char* sni_host) {
     }
     if (w->verify_peer) {
       X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+      if (param == NULL) {
+        ERR_clear_error();
+        SSL_free(ssl);
+        return NULL;
+      }
       if (is_ip) {
         if (X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) != 1) {
           ERR_clear_error();
@@ -408,6 +423,11 @@ void* SKIP_sktls_connect(void* raw_ctx, int64_t fd, char* sni_host) {
     }
   }
   if (!sktls_attach_fd(ssl, (int)fd) || !sktls_run_handshake(ssl, 0)) {
+    ERR_clear_error();
+    SSL_free(ssl);
+    return NULL;
+  }
+  if (w->verify_peer && SSL_get_verify_result(ssl) != X509_V_OK) {
     ERR_clear_error();
     SSL_free(ssl);
     return NULL;
@@ -432,7 +452,9 @@ static int64_t sktls_map_ssl_error(int err, int saved_errno, int is_read) {
 }
 
 int64_t SKIP_sktls_read(void* raw_ssl, char* buf, int64_t len) {
-  if (raw_ssl == NULL || len < 0) return (int64_t)(-EINVAL);
+  if (raw_ssl == NULL || len < 0 || (len > 0 && buf == NULL)) {
+    return (int64_t)(-EINVAL);
+  }
   if (len == 0) return 0;
   int req = (len > INT_MAX) ? INT_MAX : (int)len;
   SSL* ssl = (SSL*)raw_ssl;
@@ -453,7 +475,9 @@ int64_t SKIP_sktls_read(void* raw_ssl, char* buf, int64_t len) {
 }
 
 int64_t SKIP_sktls_write(void* raw_ssl, char* buf, int64_t len) {
-  if (raw_ssl == NULL || len < 0) return (int64_t)(-EINVAL);
+  if (raw_ssl == NULL || len < 0 || (len > 0 && buf == NULL)) {
+    return (int64_t)(-EINVAL);
+  }
   if (len == 0) return 0;
   int req = (len > INT_MAX) ? INT_MAX : (int)len;
   SSL* ssl = (SSL*)raw_ssl;
