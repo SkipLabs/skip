@@ -1200,22 +1200,22 @@ mutable class SqlContextGraph private {
                 tStage => tx ~> {
                   ctx = tx.unsafeContext();
                   localOuts = mutable Vector<SelectOutput>[];
-                  mountedDirs = mutable Vector<SKStore.DirName>[];
-                  tInfoDir = getTableDir(ctx);
-                  addedTableInfoKeys = mutable Vector<SKStore.SID>[];
-                  vDir = getViewsDir(ctx);
-                  addedViewKeys = mutable Vector<SKStore.SID>[];
+                  // Evaluate cross-table DML inside an ephemeral zero-copy
+                  // clone of `ctx` so the committed `table/<t>` stage never
+                  // acquires temporary peer mounts or catalog/view entries.
+                  evalCtx = ctx.mclone();
+                  tInfoDir = getTableDir(evalCtx);
+                  vDir = getViewsDir(evalCtx);
                   for (p in peerTables) {
                     pSnap = frozenPeerSnaps[p];
                     pDir = SKStore.DirName::create("/" + p + "/");
                     mountEagerDirZeroCopy(
-                      ctx,
+                      evalCtx,
                       pSnap,
                       pDir,
                       RowKey::keyType,
                       RowValues::type,
                     );
-                    mountedDirs.push(pDir);
                     pinnedCatalog
                       .unsafeMaybeGetEagerDir(tableInfo)
                       .each(cdir -> {
@@ -1223,11 +1223,10 @@ mutable class SqlContextGraph private {
                         arr = cdir.getArrayRaw(sid);
                         if (arr.size() > 0) {
                           tInfoDir.writeArray(
-                            ctx,
+                            evalCtx,
                             sid,
                             Array[DirDescr::type(arr[0])],
-                          );
-                          addedTableInfoKeys.push(sid)
+                          )
                         }
                       })
                   };
@@ -1238,38 +1237,42 @@ mutable class SqlContextGraph private {
                         arr = cviews.getArrayRaw(vk);
                         if (arr.size() > 0) {
                           vDir.writeArray(
-                            ctx,
+                            evalCtx,
                             sid,
                             Array[SelectFile::type(arr[0])],
-                          );
-                          addedViewKeys.push(sid)
+                          )
                         }
                       }
                     })
                   };
-                  clearEphemeralSqlGlobals(ctx);
-                  try {
-                    evalWithContext(
-                      opts,
-                      ctx,
-                      params,
-                      stmt,
-                      isTransaction,
-                      localOuts,
-                    )
-                  } finally {
-                    for (sid in addedViewKeys) {
-                      vDir.writeArray(ctx, sid, Array[])
-                    };
-                    for (sid in addedTableInfoKeys) {
-                      tInfoDir.writeArray(ctx, sid, Array[])
-                    };
-                    for (mDir in mountedDirs) {
-                      ctx.removeMount(mDir);
-                      ctx.removeDir(mDir)
-                    };
-                    clearEphemeralSqlGlobals(ctx)
-                  }
+                  clearEphemeralSqlGlobals(evalCtx);
+                  beforeTick = evalCtx.getTick();
+                  evalWithContext(
+                    opts,
+                    evalCtx,
+                    params,
+                    stmt,
+                    isTransaction,
+                    localOuts,
+                  );
+                  tDir = SKStore.DirName::create("/" + tName + "/");
+                  tHandle = SKStore.EHandle(
+                    RowKey::keyType,
+                    RowValues::type,
+                    tDir,
+                  );
+                  evalTDir = evalCtx.unsafeGetEagerDir(tDir);
+                  (_, changedKeys) = evalTDir.inputChangesAfter(
+                    beforeTick,
+                    true,
+                    true,
+                  );
+                  for (k in changedKeys) {
+                    rk = RowKey::keyType(k);
+                    vals = evalTDir.getArrayRaw(k).map(RowValues::type);
+                    tHandle.writeArray(ctx, rk, vals)
+                  };
+                  clearEphemeralSqlGlobals(ctx)
                 },
               ],
             }
