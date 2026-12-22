@@ -1385,4 +1385,306 @@ fun testWasmInt64RangeCheck(): void {
   T.expectFalse(wasm2.contains("__checkInt64"))
 }
 
+@test
+fun testOmitsUnusedBaseUnionTparams(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [],
+    "imports": [],
+    "types": {
+      "Mod.Reducer": {
+        "name": "Mod.Reducer",
+        "kind": "base",
+        "tparams": ["V1", "V2"],
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "fields": [],
+        "children": ["Mod.JSONReducer"]
+      },
+      "Mod.JSONReducer": {
+        "name": "Mod.JSONReducer",
+        "kind": "class",
+        "tparams": [],
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "fields": [],
+        "children": []
+      },
+      "Mod.Boxed": {
+        "name": "Mod.Boxed",
+        "kind": "base",
+        "tparams": ["T"],
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "fields": [],
+        "children": ["Mod.BoxedImpl"]
+      },
+      "Mod.BoxedImpl": {
+        "name": "Mod.BoxedImpl",
+        "kind": "class",
+        "tparams": ["T"],
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "fields": [{"name": "v", "type": {"kind": "tparam", "name": "T"}, "mutable": false}],
+        "children": []
+      }
+    }
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiJson));
+  ctx.update();
+
+  binding = out.get(ctx, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(
+    binding.contains("export type Mod_x2e_Reducer = Mod_x2e_JSONReducer;"),
+  );
+  T.expectFalse(binding.contains("Mod_x2e_Reducer<V1, V2>"));
+  T.expectTrue(
+    binding.contains("export type Mod_x2e_Boxed<T> = Mod_x2e_BoxedImpl<T>;"),
+  )
+}
+
+@test
+fun testWasmSkipsRunWithGcForMutableParams(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [
+      {
+        "symbol": "push_item",
+        "skip_name": "pushItem",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [
+          {"name": "vec", "type": {"kind": "mutable", "inner": {"kind": "apply", "name": "Vector", "args": []}}, "mutable": true},
+          {"name": "val", "type": {"kind": "primitive", "name": "Int32"}, "mutable": false}
+        ],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      },
+      {
+        "symbol": "pure_void",
+        "skip_name": "pureVoid",
+        "direction": "export",
+        "annotations": ["export"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [
+          {"name": "val", "type": {"kind": "primitive", "name": "Int32"}, "mutable": false}
+        ],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      }
+    ],
+    "imports": [],
+    "types": {}
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiJson));
+  ctx.update();
+
+  wasm = out.get(ctx, SKStore.SID("wasm.generated.ts")).value;
+  T.expectTrue(
+    wasm.contains(
+      "    push_item(_p_0_vec, _p_1_val) {\n      __raw[\"push_item\"](_p_0_vec, _p_1_val);\n    },",
+    ),
+  );
+  T.expectTrue(
+    wasm.contains(
+      "    pure_void(_p_0_val) {\n      return __helpers.runWithGC(() => {\n        __raw[\"pure_void\"](_p_0_val);\n      });\n    },",
+    ),
+  )
+}
+
+@test
+fun testNapiFormatSkipExceptionAndVoidTeardown(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "x86_64-unknown-linux-gnu",
+    "exports": [],
+    "imports": [
+      {
+        "symbol": "host_finalizer",
+        "skip_name": "hostFinalizer",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [{"name": "hdl", "type": {"kind": "primitive", "name": "UInt32"}, "mutable": false}],
+        "return_type": {"kind": "primitive", "name": "Void"}
+      },
+      {
+        "symbol": "host_compute",
+        "skip_name": "hostCompute",
+        "direction": "import",
+        "annotations": ["cpp_extern"],
+        "execution_mode": "sync",
+        "tparams": [],
+        "params": [],
+        "return_type": {"kind": "primitive", "name": "Int32"}
+      }
+    ],
+    "types": {}
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiJson));
+  ctx.update();
+
+  header = out.get(ctx, SKStore.SID("skbind_napi.generated.h")).value;
+  T.expectTrue(header.contains("if (!msg.empty()) {\n    return msg;\n  }"));
+  T.expectTrue(
+    header.contains(
+      "return type.empty() ? std::string(\"SkipException\") : type;",
+    ),
+  );
+
+  fromjs = out.get(ctx, SKStore.SID("fromjs.generated.cc")).value;
+  // Void callbacks silently return only during closed teardown, and still throw when uninitialized.
+  T.expectTrue(
+    fromjs.contains(
+      "void sk_ffi_host_finalizer(uint32_t sk_arg_0_hdl) {\n  auto sk_state = GetSyncToBindingState();\n  if (sk_state && sk_state->closed.load()) {\n    return;\n  }\n  if (!sk_state || sk_state->callbacks.IsEmpty()) {\n    ThrowExternalError(\"ToBinding callback 'host_finalizer' called without active JS binding\");\n  }",
+    ),
+  );
+  // Non-void callbacks still throw when no JS binding is active.
+  T.expectTrue(
+    fromjs.contains(
+      "ThrowExternalError(\"ToBinding callback 'host_compute' called without active JS binding\");",
+    ),
+  )
+}
+
+@test
+fun testNestedBaseUnionTparamElision(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [],
+    "imports": [],
+    "types": {
+      "A": {
+        "name": "A",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T"],
+        "fields": [],
+        "children": ["B"]
+      },
+      "B": {
+        "name": "B",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T"],
+        "fields": [],
+        "children": ["C"]
+      },
+      "C": {
+        "name": "C",
+        "kind": "class",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": [],
+        "fields": [{"name": "x", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "children": []
+      }
+    }
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiJson));
+  ctx.update();
+
+  dts = out.get(ctx, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(dts.contains("export type B = C;"));
+  T.expectTrue(dts.contains("export type A = B;"));
+  T.expectFalse(dts.contains("B<T>"))
+}
+
+@test
+fun testDiamondBaseUnionTparamArity(): void {
+  abiJson = `{
+    "version": 1,
+    "target": "wasm32-unknown-unknown",
+    "exports": [],
+    "imports": [],
+    "types": {
+      "Outer": {
+        "name": "Outer",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": [],
+        "fields": [],
+        "children": ["A"]
+      },
+      "A": {
+        "name": "A",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T"],
+        "fields": [],
+        "children": ["B", "X"]
+      },
+      "B": {
+        "name": "B",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T", "U"],
+        "fields": [],
+        "children": ["X"]
+      },
+      "X": {
+        "name": "X",
+        "kind": "base",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T"],
+        "fields": [],
+        "children": ["C"]
+      },
+      "C": {
+        "name": "C",
+        "kind": "class",
+        "is_value": false,
+        "is_mutable": false,
+        "is_native": false,
+        "tparams": ["T"],
+        "fields": [{"name": "x", "type": {"kind": "primitive", "name": "Int"}, "mutable": false}],
+        "children": []
+      }
+    }
+  }`;
+  ctx = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(ctx);
+  out = SkbindJs.graph(ctx, abiDirs);
+  abiDirs.writeDocument(ctx, Skbind.parseAbiJson(abiJson));
+  ctx.update();
+
+  dts = out.get(ctx, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(dts.contains("export type A<T> = B | X<T>;"), dts);
+  T.expectTrue(dts.contains("export type Outer = A<unknown>;"), dts)
+}
+
 module end;
