@@ -122,6 +122,10 @@ RUN mkdir -p /opt/git-mirrors && \
     git clone --bare https://github.com/ianlancetaylor/libbacktrace.git \
       /opt/git-mirrors/libbacktrace.git
 
+# Pre-create /workspace so sandboxed harnesses (e.g. Harbor separate verifiers)
+# can enter workdir = "/workspace" without a wrapper image.
+RUN mkdir -p /workspace
+
 FROM skip-base AS skip
 
 COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
