@@ -637,6 +637,57 @@ void SKIP_posix_file_lock_release(int64_t fd) {
   (void)fd;
 }
 
+int64_t SKIP_posix_tcp_listen(char* host, int64_t port, int64_t backlog) {
+  (void)host;
+  (void)port;
+  (void)backlog;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_tcp_local_port(int64_t fd) {
+  (void)fd;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_tcp_accept(int64_t server_fd) {
+  (void)server_fd;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_tcp_connect(char* host, int64_t port) {
+  (void)host;
+  (void)port;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_udp_bind(char* host, int64_t port) {
+  (void)host;
+  (void)port;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_udp_sendto(int64_t fd, char* host, int64_t port, char* buf,
+                              int64_t len) {
+  (void)fd;
+  (void)host;
+  (void)port;
+  (void)buf;
+  (void)len;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
+                                char* peer_host_buf, int64_t peer_host_cap,
+                                int64_t* peer_meta_out) {
+  (void)fd;
+  (void)buf;
+  (void)cap;
+  (void)peer_host_buf;
+  (void)peer_host_cap;
+  (void)peer_meta_out;
+  return -38; /* -ENOSYS */
+}
+
 uint32_t SKIP_js_write(uint32_t fd, char* buf, uint32_t len);
 
 int64_t SKIP_posix_write(int64_t fd, char* buf, int64_t len) {
