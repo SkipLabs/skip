@@ -853,7 +853,8 @@ fun execCanMirror(args: Cli.ParseResults, _options: SKDB.Options): void {
 
 fun execReplay(_args: Cli.ParseResults, _options: SKDB.Options): void {
   state = SKCSV.replayStdin();
-  state.each((value, txNbrAndRepeat) -> {
+  state.each((tableAndValue, txNbrAndRepeat) -> {
+    (_, value) = tableAndValue;
     (_, repeat) = txNbrAndRepeat;
     for (_ in Range(0, repeat)) {
       print_string(value);

@@ -75,9 +75,10 @@ RUN_TMP=$(mktemp -d)
 pid_tail=""
 pid_privacy=""
 pid_json=""
+pid_diff=""
 cleanup() {
     local p
-    for p in "$pid_tail" "$pid_privacy" "$pid_json"; do
+    for p in "$pid_tail" "$pid_privacy" "$pid_json" "$pid_diff"; do
         if [ -n "$p" ]; then
             kill "$p" 2>/dev/null || true
         fi
@@ -98,6 +99,38 @@ finish_bg() {
     fi
 }
 
+detect_cpus() {
+    local cpus quota period cg
+    cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+    # In containerised CI pods `nproc` reports the host node's CPU count rather
+    # than the container's cgroup quota; cap to the cgroup v2/v1 limit when set.
+    if [ -r /sys/fs/cgroup/cpu.max ]; then
+        read -r quota period < /sys/fs/cgroup/cpu.max
+        if [ "$quota" != "max" ] && [ -n "$period" ] && [ "$period" -gt 0 ] 2>/dev/null; then
+            cg=$(( (quota + period - 1) / period ))
+            if [ "$cg" -ge 1 ] && [ "$cg" -lt "$cpus" ]; then
+                cpus="$cg"
+            fi
+        fi
+    elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+        quota=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)
+        period=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)
+        if [ "$quota" -gt 0 ] && [ "$period" -gt 0 ] 2>/dev/null; then
+            cg=$(( (quota + period - 1) / period ))
+            if [ "$cg" -ge 1 ] && [ "$cg" -lt "$cpus" ]; then
+                cpus="$cg"
+            fi
+        fi
+    fi
+    if [ -n "${SKDB_DIFF_JOBS:-}" ] && [ "$SKDB_DIFF_JOBS" -ge 1 ] 2>/dev/null && [ "$SKDB_DIFF_JOBS" -lt "$cpus" ]; then
+        cpus="$SKDB_DIFF_JOBS"
+    fi
+    echo "$cpus"
+}
+
+NPROC=$(detect_cpus)
+FG_JOBS="$NPROC"
+
 # Start low-CPU / sleep-bound sections in the background with per-section
 # buffered stdout/stderr so their wall time overlaps with the CPU-heavy suites
 # while preserving deterministic section order and clean stdout framing.
@@ -107,6 +140,17 @@ pid_tail=$!
 pid_privacy=$!
 ./test_json.sh > "$RUN_TMP/json.out" 2> "$RUN_TMP/json.err" &
 pid_json=$!
+
+# Overlap the long-tail diff suite (its heaviest job alone takes ~36s on 1
+# core) with the foreground suites while splitting NPROC 50/50 so the two
+# parallel pools balance total CPU without oversubscribing the container's
+# CPU quota.
+if [ "$NPROC" -ge 2 ]; then
+    DIFF_JOBS=$(( NPROC / 2 ))
+    FG_JOBS=$(( NPROC - DIFF_JOBS ))
+    SKDB_DIFF_JOBS="$DIFF_JOBS" ./test_diff.sh > "$RUN_TMP/diff.out" 2> "$RUN_TMP/diff.err" &
+    pid_diff=$!
+fi
 
 echo ""
 echo "*******************************************************************************"
@@ -129,7 +173,7 @@ ls -S \
     test/random/expr/*.sql \
     test/random/select/*.sql \
     test/random/groupby/*.sql \
-    test/random/aggregates/*.sql | parallel run_test
+    test/random/aggregates/*.sql | parallel --jobs "$FG_JOBS" run_test
 
 echo ""
 echo "*******************************************************************************"
@@ -146,7 +190,7 @@ echo "* DATES *"
 echo "*******************************************************************************"
 echo ""
 
-./test_date.sh
+SKDB_DATE_JOBS="$FG_JOBS" ./test_date.sh
 
 echo ""
 echo "*******************************************************************************"
@@ -154,7 +198,7 @@ echo "* SKDB REPLICATION TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-./test_replication.sh
+SKDB_REPL_JOBS="$FG_JOBS" ./test_replication.sh
 
 echo ""
 echo "*******************************************************************************"
@@ -162,15 +206,14 @@ echo "* SKDB CONCURRENCY TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-HEAVY_CONC_JOBS=$(( NPROC < 5 ? NPROC : 5 ))
+HEAVY_CONC_JOBS=$(( FG_JOBS < 5 ? FG_JOBS : 5 ))
 
 # inserts (4 procs/run) and sum (10 procs/run) are lightweight; run all 20
 # iterations in one GNU parallel pool.
 {
     for _ in {1..10}; do echo "cd ./test/concurrent/inserts/ && ./run.sh"; done
     for _ in {1..10}; do echo "cd ./test/concurrent/sum/ && ./run.sh"; done
-} | parallel
+} | parallel --jobs "$FG_JOBS"
 
 # test_concurrent_sync.sh (101 procs/run) and sum_transaction/run.sh (100
 # procs/run) each spawn ~100 concurrent skdb processes against their own DB;
@@ -205,7 +248,12 @@ echo "* SKDB DIFF TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-./test_diff.sh
+if [ -n "$pid_diff" ]; then
+    finish_bg "$pid_diff" diff
+    pid_diff=""
+else
+    ./test_diff.sh
+fi
 
 echo ""
 echo "*******************************************************************************"

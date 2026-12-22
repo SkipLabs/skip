@@ -387,3 +387,15 @@ if cat test/unit/test_alter_table_extract_col.sql | $SKDB --always-allow-joins |
 else
     fail "EXTRACT COLUMN"
 fi
+
+replay_multi_got=$(
+    printf '^v0\n1\tfoo\n1\tbar\n^v1\n1\tfoo\n2\tbar\n:1\n^v0 1\n0\tfoo\n^v1 1\n1\tbaz\n:2\n' \
+        | $SKDB replay \
+        | sort
+)
+replay_multi_exp=$(printf 'bar\nbar\nbar\nbaz\nfoo')
+if [ "$replay_multi_got" = "$replay_multi_exp" ]; then
+    pass "MULTI-VIEW REPLAY"
+else
+    fail "MULTI-VIEW REPLAY"
+fi
