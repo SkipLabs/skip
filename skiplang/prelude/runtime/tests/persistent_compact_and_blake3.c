@@ -1347,6 +1347,84 @@ static void test_compaction_mixed_unique_and_shared_dag(void) {
   assert(SKIP_get_persistent_live_bytes() == 0);
 }
 
+static void test_parallel_compaction_workers_and_sharing(void) {
+  sk_create_mapping(NULL, 512 * 1024 * 1024);
+
+  const size_t n_branches = 512;
+  const size_t depth = 250;
+  void** root = alloc_persistent_ptr_array(n_branches);
+  // Shared nodes referenced across many concurrent branches (`src_rc > 1`).
+  noscan_leaf_t* shared_leaf =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 4242, 9999);
+  pair_obj_t* shared_pair =
+      alloc_persistent_pair(shared_leaf, shared_leaf, 999);
+  sk_incr_ref_count(shared_leaf);  // 2 refs inside shared_pair
+
+  for (size_t b = 0; b < n_branches; b++) {
+    noscan_leaf_t* leaf =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)b, 7);
+    void* cur = leaf;
+    for (size_t d = 0; d < depth; d++) {
+      void* right = (d == depth / 2) ? (void*)shared_pair : NULL;
+      if (d == depth / 2) {
+        sk_incr_ref_count(shared_pair);
+      }
+      cur = alloc_persistent_pair(cur, right, (int64_t)d);
+    }
+    root[b] = cur;
+  }
+  // Drop initial creation ref on shared_pair (owned by all 512 branches).
+  sk_free_root((char*)shared_pair);
+
+  ginfo->contexts = (char*)root;
+  SkipInt live0 = SKIP_get_persistent_live_bytes();
+  assert(live0 > 0);
+
+  const char* worker_cfgs[3] = {"1", "4", "8"};
+  for (int c = 0; c < 3; c++) {
+    setenv("SK_COMPACT_WORKERS", worker_cfgs[c], 1);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(SKIP_palloc_compact_if_needed_sync(1.0, 0) == 1);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    printf("  parallel compaction (workers=%s): %.2f ms (live=%lld B)\n",
+           worker_cfgs[c], ms, (long long)SKIP_get_persistent_live_bytes());
+
+    void** nr = (void**)ginfo->contexts;
+    // Verify shared_pair identity and exact refcount across all 512 branches.
+    void* found_shared = NULL;
+    for (size_t b = 0; b < n_branches; b++) {
+      pair_obj_t* p = (pair_obj_t*)nr[b];
+      for (size_t d = depth; d > 0; d--) {
+        if (d - 1 == depth / 2) {
+          if (found_shared == NULL) {
+            found_shared = p->b;
+          } else {
+            assert(p->b == found_shared);
+          }
+        }
+        p = (pair_obj_t*)p->a;
+      }
+      noscan_leaf_t* lf = (noscan_leaf_t*)p;
+      assert(lf->x == (int64_t)b && lf->y == 7);
+    }
+    assert(found_shared != NULL);
+    assert(sk_get_ref_count(found_shared) == (uintptr_t)n_branches);
+    pair_obj_t* sp = (pair_obj_t*)found_shared;
+    assert(sp->a == sp->b);
+    noscan_leaf_t* sl = (noscan_leaf_t*)sp->a;
+    assert(sl->x == 4242 && sl->y == 9999);
+    assert(sk_get_ref_count(sl) == 2);
+  }
+  unsetenv("SK_COMPACT_WORKERS");
+
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
 int main(void) {
   test_estimate_and_blake3();
   test_persistent_compaction();
@@ -1360,6 +1438,7 @@ int main(void) {
   test_partial_active_and_bucket_thresholds();
   test_compaction_mixed_unique_and_shared_dag();
   test_compaction_dedup_throughput();
+  test_parallel_compaction_workers_and_sharing();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
 }
