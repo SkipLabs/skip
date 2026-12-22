@@ -85,11 +85,12 @@ fun test(): (Cli.Command, (GlobalContext, Cli.ParseResults) ~> void) {
 fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
   ws = workspace(args, gctx);
   opts = compile_options(args);
-  // In merged mode, build all bins + tests (into `__merged`) without pulling
-  // in unrelated root library targets such as `cdylib`. Otherwise, build just
-  // the test target.
+  // In dev mode, also build the package's binaries alongside `test` (without
+  // pulling in unrelated root library targets such as `cdylib`) so integration
+  // tests can spawn sibling binaries under `target/host/dev/`.
   !opts.filter = if (
-    should_merge(opts.build_config.requested_profile, ws.package.manifest)
+    opts.build_config.requested_profile == "dev" &&
+    ws.package.manifest.has_bins()
   ) {
     CompileFilter::create{
       rule_lib => LibRuleFalse(),
@@ -124,15 +125,7 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
   shards = args.maybeGetInt("shards").map(n -> `--shards=${n}`);
   list = if (args.getBool("list")) Some("--list") else None();
 
-  // Find the test unit: a TestTarget (normal mode) or a HardlinkTarget
-  // named "test" (merged mode).
-  test_unit = bctx.roots.find(r -> r.target.kind is TestTarget _) match {
-  | some @ Some _ -> some
-  | None() ->
-    bctx.roots.find(r ->
-      r.target.kind is HardlinkTarget _ && r.target.name == "test"
-    )
-  };
+  test_unit = bctx.roots.find(r -> r.target.kind is TestTarget _);
 
   optBinary = test_unit match {
   | None() ->
@@ -147,21 +140,16 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
         "host",
         opts.build_config.requested_profile,
       );
-      setSkargoBinEnv = unit.target.kind is HardlinkTarget _;
-      Some((Path.join(path, unit.target.name), setSkargoBinEnv))
+      Some(Path.join(path, unit.target.name))
     }
   };
   optBinary match {
-  | Some((binary, setSkargoBinEnv)) ->
+  | Some(binary) ->
     if (!FileSystem.exists(binary)) {
       gctx.console.error(
         `\`skargo test\` could not find test binary ${binary}.`,
       );
       skipExit(1)
-    };
-    // In merged mode, set SKARGO_BIN=test so the dispatcher routes to tests.
-    if (setSkargoBinEnv) {
-      Environ.set_var("SKARGO_BIN", "test")
     };
     cmd_args = Array[binary].concat(
       Array[junitxml, shards, filter, list, Some(`-j${jobs}`)].filterNone(),

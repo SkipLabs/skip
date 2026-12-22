@@ -40,11 +40,7 @@ untracked fun build_with_skc(
 ): System.CompletedProcess {
   System.popen{
     args => Array[skargo, "build", "--lib", "--target-dir", target_dir],
-    env => Map[
-      "SKARGO_BIN" => "skargo",
-      "SKC" => skc,
-      "SKC_COMPILE_WORKERS" => "2",
-    ],
+    env => Map["SKC" => skc, "SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(app_dir),
   }.fromSuccess()
 }
@@ -122,16 +118,9 @@ untracked fun test_compute_skc_identity_tracks_compiler_changes(): void {
 // compiler must be discarded and reinitialized cleanly instead of aborting.
 @test
 untracked fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-      print_string(
-        "skipping: merged-mode only, run `skargo test` in the dev profile",
-      );
-      return void
-    };
-    Environ.current_exe()
+  | None() -> return void
   };
 
   real_skc = resolve_skc();

@@ -14,15 +14,7 @@ private fun app_toml(prelude: String, version: String): String {
 }
 
 untracked fun skargo_exe(): ?String {
-  Environ.varOpt("SKARGO_UNDER_TEST") match {
-  | Some(executable) -> Some(executable)
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-      None()
-    } else {
-      Some(Environ.current_exe())
-    }
-  }
+  SkargoTestHelpers.skargo_under_test()
 }
 
 untracked fun run_build(
@@ -31,7 +23,7 @@ untracked fun run_build(
   extra: Array<String> = Array[],
   extra_env: Map<String, String> = Map[],
 ): (Bool, String) {
-  env = mutable Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"];
+  env = mutable Map["SKC_COMPILE_WORKERS" => "2"];
   for (k => v in extra_env) env![k] = v;
   proc = Posix.Popen::create{
     args => Array[skargo, "build"].concat(extra),

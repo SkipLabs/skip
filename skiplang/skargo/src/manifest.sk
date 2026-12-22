@@ -273,8 +273,7 @@ class Manifest(
       | LibTarget(lib_type) -> this.lib_types.contains(lib_type)
       | BinTarget _
       | TestTarget _
-      | CustomBuildTarget _
-      | HardlinkTarget _ ->
+      | CustomBuildTarget _ ->
         false
       }
     )
@@ -336,7 +335,6 @@ base class TargetKind uses Equality, Hashable {
   | BinTarget(entry_point: String)
   | TestTarget(entry_point: String)
   | CustomBuildTarget()
-  | HardlinkTarget(source: String)
 }
 
 private fun manifest_targets(
@@ -361,11 +359,9 @@ private fun manifest_targets(
   };
 
   for (bin in manifest.bin) {
-    // `test` is reserved for the implicit test target below. In merged (dev)
-    // builds a bin and the test target sharing that name collide in the
-    // generated dispatcher, so reject it here with an actionable manifest error
-    // rather than surfacing a compile error in generated code (or, when there
-    // is no `tests/` directory, silently running the bin as `skargo test`).
+    // `test` is reserved for the implicit test target below: both would emit
+    // `target/host/<profile>/test`, so reject it here with an actionable
+    // manifest error.
     if (bin.name == "test") {
       invariant_violation(
         `Failed to parse manifest at \`${Path.join(

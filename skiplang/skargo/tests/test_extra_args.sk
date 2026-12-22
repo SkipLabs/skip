@@ -16,7 +16,7 @@ untracked fun skargo_test(
 ): (Bool, String) {
   result = System.popen{
     args => Array[skargo, "test", "--one-shot"].concat(extra),
-    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(root),
   }.fromSuccess();
   (result.success(), result.stdout + result.stderr)
@@ -28,14 +28,9 @@ untracked fun skargo_test(
 // an unknown flag must be rejected by the harness instead.
 @test
 untracked fun test_args_after_double_dash_reach_test_binary(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-      print_string("skipping: merged-mode only, run `skargo test` in dev");
-      return void
-    };
-    Environ.current_exe()
+  | None() -> return void
   };
   root = Path.join(kManifestDir, "target/it-test-extra-args");
   _ = System.subprocess(Array["rm", "-rf", root]).fromSuccess();

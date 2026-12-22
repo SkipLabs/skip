@@ -18,28 +18,14 @@ private fun package_toml(
   `[package]\nname = "${name}"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n${dep_lines}\n[[bin]]\nname = "${name}"\nmain = "${name.uppercase()}.main"\n`
 }
 
-// Regression test for #1378: in the dev profile, `skargo` merges a package's
-// bin and test targets into a single binary dispatched at runtime by a
-// generated `SkipInternal.dispatch`. That shim used to be compiled into *every*
-// library whose package declared a bin, dependencies included, so as soon as
-// two such libraries were linked together the build failed with
-// `Name already bound: dispatch`.
-//
-// The smallest trigger is two bin-declaring packages anywhere in the dependency
-// closure, counting the root: an `app` with a `[[bin]]` depending on a `dep`
-// with a `[[bin]]`.
+// Regression test for #1378: an `app` with a `[[bin]]` depending on a `dep`
+// that also declares a `[[bin]]` must build cleanly in dev mode.
 @test
-fun test_bin_declaring_dependency_dev_build(): void {
-  // Only meaningful in the dev profile, where the merged binary that runs this
-  // test is also a full `skargo` and can be re-executed as one.
-  if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
-    print_string(
-      "skipping: merged-mode only, run `skargo test` in the dev profile",
-    );
-    return void
+untracked fun test_bin_declaring_dependency_dev_build(): void {
+  skargo = SkargoTestHelpers.skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
   };
-
-  skargo = Environ.current_exe();
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
   root = Path.join(kManifestDir, "target", "it-dispatch-collision");
   _ = system(`rm -rf ${root}`);
@@ -63,8 +49,7 @@ fun test_bin_declaring_dependency_dev_build(): void {
 
   proc = Posix.Popen::create{
     args => Array[skargo, "build", "--one-shot"],
-    // Route the merged binary to `skargo` rather than to this test harness.
-    env => Map["SKARGO_BIN" => "skargo", "SKC_COMPILE_WORKERS" => "2"],
+    env => Map["SKC_COMPILE_WORKERS" => "2"],
     cwd => Some(Path.join(root, "app")),
     stdout => true,
     stderr => true,
