@@ -152,6 +152,12 @@ fun build(legacyCmd: Cli.Command): Skapi.ReactiveGraphService {
           description => "Allow accessing module-private declarations across modules",
         },
         Skapi.ParamSpec{
+          name => "sysroot",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Override the sysroot location",
+        },
+        Skapi.ParamSpec{
           name => "files",
           kind => Skapi.PStringArray(),
           positional => true,
@@ -168,6 +174,15 @@ fun build(legacyCmd: Cli.Command): Skapi.ReactiveGraphService {
         argv = mutable Vector<String>["--check"];
         if (params.getBool("allow-module-private-access")) {
           argv.push("--allow-module-private-access")
+        };
+        sysroot = params.getString("sysroot");
+        if (!sysroot.isEmpty()) {
+          validateFlagValue("sysroot", sysroot) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("--sysroot");
+          argv.push(sysroot)
         };
         for (f in files) {
           argv.push(f)
@@ -226,6 +241,12 @@ fun build(legacyCmd: Cli.Command): Skapi.ReactiveGraphService {
           kind => Skapi.PString(),
           defaultValue => Some(JSON.String("")),
           description => "Target CPU",
+        },
+        Skapi.ParamSpec{
+          name => "sysroot",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Override the sysroot location",
         },
         Skapi.ParamSpec{
           name => "files",
@@ -295,6 +316,15 @@ fun build(legacyCmd: Cli.Command): Skapi.ReactiveGraphService {
           };
           argv.push("--mcpu");
           argv.push(mcpu)
+        };
+        sysroot = params.getString("sysroot");
+        if (!sysroot.isEmpty()) {
+          validateFlagValue("sysroot", sysroot) match {
+          | Failure(err) -> return Failure(err)
+          | Success _ -> void
+          };
+          argv.push("--sysroot");
+          argv.push(sysroot)
         };
         for (f in files) {
           argv.push(f)

@@ -9,30 +9,35 @@ import unittest
 
 
 @unittest.skipUnless(
-    os.environ.get("SKC_FUNCTION_TEST_COMPILER"),
-    "Set SKC_FUNCTION_TEST_COMPILER to an skc binary",
+    os.environ.get("SKC_COMPILER_BIN")
+    or os.environ.get("SKC_FUNCTION_TEST_COMPILER"),
+    "Set SKC_COMPILER_BIN or SKC_FUNCTION_TEST_COMPILER to an skc binary",
 )
 class SkcServiceTests(unittest.TestCase):
     def setUp(self):
-        self.compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
-        self.sysroot = os.environ.get("SKC_FUNCTION_TEST_SYSROOT")
+        self.compiler = (
+            os.environ.get("SKC_COMPILER_BIN")
+            or os.environ["SKC_FUNCTION_TEST_COMPILER"]
+        )
+        self.sysroot = os.environ.get("SKC_SYSROOT_DIR") or os.environ.get(
+            "SKC_FUNCTION_TEST_SYSROOT"
+        )
         self.tmp = tempfile.TemporaryDirectory(prefix="skip-skc-service-")
         self.tmpdir = Path(self.tmp.name)
 
     def tearDown(self):
         self.tmp.cleanup()
 
+    def sysroot_args(self):
+        return ["--sysroot", self.sysroot] if self.sysroot else []
+
     def run_skc(self, *args):
         cmd = [self.compiler, *args]
-        env = os.environ.copy()
-        if self.sysroot:
-            env.setdefault("SKC_SYSROOT", self.sysroot)
         return subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
             cwd=self.tmpdir,
             timeout=120,
         )
@@ -94,7 +99,7 @@ class SkcServiceTests(unittest.TestCase):
         good = self.write_source(
             "good.sk", 'fun main(): void { print_string("ok") }\n'
         )
-        res = self.run_skc("check", str(good))
+        res = self.run_skc("check", *self.sysroot_args(), str(good))
         self.assertEqual(res.returncode, 0, res.stderr)
         payload = json.loads(res.stdout)
         self.assertEqual(payload["status"], "ok")
@@ -105,7 +110,7 @@ class SkcServiceTests(unittest.TestCase):
         bad = self.write_source(
             "bad.sk", 'fun main(): void { x: Int = "no" }\n'
         )
-        bad_res = self.run_skc("check", str(bad))
+        bad_res = self.run_skc("check", *self.sysroot_args(), str(bad))
         self.assertNotEqual(bad_res.returncode, 0)
 
     def test_build_executable_and_llvm_ir(self):
@@ -113,7 +118,9 @@ class SkcServiceTests(unittest.TestCase):
             "hello.sk", 'fun main(): void { print_string("hello-service") }\n'
         )
         out_bin = self.tmpdir / "hello_bin"
-        res = self.run_skc("build", "-o", str(out_bin), str(src))
+        res = self.run_skc(
+            "build", *self.sysroot_args(), "-o", str(out_bin), str(src)
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         payload = json.loads(res.stdout)
         self.assertEqual(payload["status"], "ok")
@@ -133,7 +140,13 @@ class SkcServiceTests(unittest.TestCase):
 
         out_ll = self.tmpdir / "hello.ll"
         ir_res = self.run_skc(
-            "build", "--emit", "llvm-ir", "-o", str(out_ll), str(src)
+            "build",
+            *self.sysroot_args(),
+            "--emit",
+            "llvm-ir",
+            "-o",
+            str(out_ll),
+            str(src),
         )
         self.assertEqual(ir_res.returncode, 0, ir_res.stderr)
         self.assertTrue(out_ll.exists())
@@ -156,7 +169,7 @@ class SkcServiceTests(unittest.TestCase):
         src = self.write_source(
             "legacy.sk", 'fun main(): void { print_string("legacy") }\n'
         )
-        chk = self.run_skc("--check", str(src))
+        chk = self.run_skc("--check", *self.sysroot_args(), str(src))
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
 
