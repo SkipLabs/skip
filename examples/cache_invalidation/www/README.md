@@ -14,19 +14,19 @@ Vue.js 3 frontend for the Reactive Blogger example application, demonstrating re
 
 ```bash
 # Install dependencies
-pnpm install
+npm install
 
 # Development server with hot reload
-pnpm run dev
+npm run dev
 
 # Build for production
-pnpm run build
+npm run build
 
 # Preview the production build
-pnpm run preview
+npm run preview
 
 # Lint and fix files
-pnpm run lint
+npm run lint
 ```
 
 ## Architecture
