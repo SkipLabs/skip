@@ -1,0 +1,175 @@
+module SKAuth;
+
+const kSha256BlockSize: Int = 64;
+const kSha256DigestSize: Int = 32;
+
+class AuthError(message: String) uses Orderable, Show {
+  fun toString(): String {
+    `AuthError: ${this.message}`
+  }
+}
+
+private const kHexLower: Array<Char> = Array[
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  'a',
+  'b',
+  'c',
+  'd',
+  'e',
+  'f',
+];
+
+fun bytesToHex(bytes: readonly Array<UInt8>): String {
+  chars = mutable Vector[];
+  for (b in bytes) {
+    v = b.toInt();
+    chars.push(kHexLower[v.ushr(4).and(0xF)]);
+    chars.push(kHexLower[v.and(0xF)]);
+  };
+  String::fromChars(chars.toArray())
+}
+
+fun hexToBytes(hex: String): Result<Array<UInt8>, AuthError> {
+  raw = hex.bytes().toArray();
+  if (raw.size().and(1) != 0) {
+    return Failure(AuthError("Hex string has odd length"));
+  };
+  n = raw.size() / 2;
+  out = mutable Vector[];
+  for (i in Range(0, n)) {
+    hi = hexNibble(raw[i * 2].toInt()) match {
+    | Some(v) -> v
+    | None() -> return Failure(AuthError(`Invalid hex character at ${i * 2}`))
+    };
+    lo = hexNibble(raw[i * 2 + 1].toInt()) match {
+    | Some(v) -> v
+    | None() ->
+      return Failure(AuthError(`Invalid hex character at ${i * 2 + 1}`))
+    };
+    out.push(UInt8::truncate(hi.shl(4).or(lo)));
+  };
+  Success(out.toArray())
+}
+
+private fun hexNibble(b: Int): ?Int {
+  if (b >= 48 && b <= 57) {
+    Some(b - 48)
+  } else if (b >= 97 && b <= 102) {
+    Some(b - 87)
+  } else if (b >= 65 && b <= 70) {
+    Some(b - 55)
+  } else {
+    None()
+  }
+}
+
+// Constant-time byte slice comparison (no early exit on content mismatch).
+fun constantTimeEq(a: readonly Array<UInt8>, b: readonly Array<UInt8>): Bool {
+  if (a.size() != b.size()) {
+    return false;
+  };
+  diff = 0;
+  for (i in Range(0, a.size())) {
+    !diff = diff.or(a[i].toInt().xor(b[i].toInt()));
+  };
+  diff == 0
+}
+
+fun constantTimeEqString(a: String, b: String): Bool {
+  constantTimeEq(a.bytes().toArray(), b.bytes().toArray())
+}
+
+// RFC 2104 HMAC-SHA256 returning the raw 32-byte MAC.
+fun hmacSha256(
+  key: readonly Array<UInt8>,
+  message: readonly Array<UInt8>,
+): Array<UInt8> {
+  keyBlock = Array::mfill(kSha256BlockSize, UInt8::truncate(0));
+  effKey = if (key.size() > kSha256BlockSize) {
+    Sha256.hash(key)
+  } else {
+    key.toArray()
+  };
+  for (i in Range(0, effKey.size())) {
+    keyBlock.set(i, effKey[i]);
+  };
+
+  inner = Array::mfill(kSha256BlockSize + message.size(), UInt8::truncate(0));
+  outer = Array::mfill(
+    kSha256BlockSize + kSha256DigestSize,
+    UInt8::truncate(0),
+  );
+  for (i in Range(0, kSha256BlockSize)) {
+    kb = keyBlock[i].toInt();
+    inner.set(i, UInt8::truncate(kb.xor(0x36)));
+    outer.set(i, UInt8::truncate(kb.xor(0x5C)));
+  };
+  for (i in Range(0, message.size())) {
+    inner.set(kSha256BlockSize + i, message[i]);
+  };
+  innerHash = Sha256.hash(inner.chill());
+  for (i in Range(0, kSha256DigestSize)) {
+    outer.set(kSha256BlockSize + i, innerHash[i]);
+  };
+  Sha256.hash(outer.chill())
+}
+
+fun hmacSha256Hex(
+  key: readonly Array<UInt8>,
+  message: readonly Array<UInt8>,
+): String {
+  bytesToHex(hmacSha256(key, message))
+}
+
+fun hmacSha256String(key: String, message: String): String {
+  hmacSha256Hex(key.bytes().toArray(), message.bytes().toArray())
+}
+
+fun verifyHmacSha256(
+  key: readonly Array<UInt8>,
+  message: readonly Array<UInt8>,
+  expectedMac: readonly Array<UInt8>,
+): Bool {
+  actual = hmacSha256(key, message);
+  constantTimeEq(actual, expectedMac)
+}
+
+fun verifyHmacSha256Hex(
+  key: readonly Array<UInt8>,
+  message: readonly Array<UInt8>,
+  expectedHex: String,
+): Bool {
+  hexToBytes(expectedHex) match {
+  | Success(expectedBytes) -> verifyHmacSha256(key, message, expectedBytes)
+  | Failure(_) -> false
+  }
+}
+
+// Sign a webhook payload in standard `sha256=<lowercase-hex>` format.
+fun signWebhookSha256(secret: String, payload: String): String {
+  `sha256=${hmacSha256String(secret, payload)}`
+}
+
+// Verify a `sha256=<hex>` webhook signature header in constant time.
+fun verifyWebhookSha256(
+  secret: String,
+  payload: String,
+  signatureHeader: String,
+): Bool {
+  if (!signatureHeader.startsWith("sha256=")) {
+    return false;
+  };
+  hex = signatureHeader.stripPrefix("sha256=");
+  verifyHmacSha256Hex(secret.bytes().toArray(), payload.bytes().toArray(), hex)
+}
+
+module end;

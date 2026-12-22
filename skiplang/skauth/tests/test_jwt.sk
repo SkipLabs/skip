@@ -1,0 +1,236 @@
+module alias T = SKTest;
+module alias A = SKAuth;
+
+module JwtTests;
+
+@test
+fun test_base64url_roundtrip(): void {
+  for (s in Array[
+    "",
+    "f",
+    "fo",
+    "foo",
+    "foob",
+    "fooba",
+    "foobar",
+    "hello/world+?",
+  ]) {
+    raw = s.bytes().toArray();
+    enc = A.base64UrlEncode(raw);
+    T.expectFalse(enc.contains("="));
+    T.expectFalse(enc.contains("+"));
+    T.expectFalse(enc.contains("/"));
+    T.expectEq(A.base64UrlDecode(enc).fromSuccess(), raw);
+  };
+  T.expectTrue(A.base64UrlDecode("a").isFailure());
+  T.expectTrue(A.base64UrlDecode("ab!d").isFailure());
+}
+
+@test
+fun test_jwt_hs256_sign_verify_and_claims(): void {
+  secret = "super-secret-signing-key";
+  claims = A.JwtClaims{
+    sub => Some("user_42"),
+    iss => Some("skapi"),
+    aud => Some("web"),
+    exp => Some(2000),
+    nbf => Some(1000),
+    iat => Some(1000),
+    custom => Map["role" => JSON.String("admin")],
+  };
+
+  token = A.jwtSignHs256String(claims, secret, Some("key-2026"));
+
+  // Inspect kid before verifying.
+  (unvHeader, _) = A.jwtDecodeUnverified(token).fromSuccess();
+  T.expectEq(unvHeader.kid, Some("key-2026"));
+  T.expectEq(unvHeader.alg, "HS256");
+
+  // Valid verification within window.
+  (hdr, verified) = A.jwtVerifyHs256String(
+    token,
+    secret,
+    A.JwtValidation{
+      nowSeconds => Some(1500),
+      expectedIss => Some("skapi"),
+      expectedAud => Some("web"),
+      expectedSub => Some("user_42"),
+      requireExp => true,
+    },
+  ).fromSuccess();
+  T.expectEq(hdr.kid, Some("key-2026"));
+  T.expectEq(verified.sub, Some("user_42"));
+  T.expectEq(
+    verified.custom.maybeGet("role").map(v -> v.expectString()),
+    Some("admin"),
+  );
+
+  // Default JwtValidation{} fails closed when nowSeconds is omitted (unless skipTimeValidation is true).
+  T.expectTrue(A.jwtVerifyHs256String(token, secret).isFailure());
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{skipTimeValidation => true},
+    ).isSuccess(),
+  );
+
+  // RFC 7519 §4.1.4: now == exp (leeway 0) MUST be rejected.
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(2000)},
+    ).isFailure(),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(1999)},
+    ).isSuccess(),
+  );
+
+  // Expired token rejected; leeway allows small clock skew.
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(2005)},
+    ).isFailure(),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(2005), leewaySeconds => 10},
+    ).isSuccess(),
+  );
+
+  // Not yet valid (nbf) rejected.
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(900)},
+    ).isFailure(),
+  );
+
+  // Wrong secret or wrong iss/aud rejected.
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      "wrong-secret",
+      A.JwtValidation{nowSeconds => Some(1500)},
+    ).isFailure(),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      token,
+      secret,
+      A.JwtValidation{nowSeconds => Some(1500), expectedIss => Some("other")},
+    ).isFailure(),
+  );
+}
+
+@test
+fun test_jwt_security_and_rfc_regressions(): void {
+  secret = "k-sec";
+  val = A.JwtValidation{nowSeconds => Some(1500)};
+
+  // 2. Mistyped registered header/claim fields return Failure (never silent drop or throw).
+  badAlgHdr = A.base64UrlEncode("{\"alg\":1}".bytes().toArray());
+  okPayload = A.base64UrlEncode("{\"sub\":\"a\"}".bytes().toArray());
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      `${badAlgHdr}.${okPayload}.sig`,
+      secret,
+      val,
+    ).isFailure(),
+  );
+
+  goodHdr = A.base64UrlEncode(
+    "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".bytes().toArray(),
+  );
+  badExpPayload = A.base64UrlEncode("{\"exp\":\"1\"}".bytes().toArray());
+  badExpInput = `${goodHdr}.${badExpPayload}`;
+  badExpSig = A.base64UrlEncode(
+    A.hmacSha256(secret.bytes().toArray(), badExpInput.bytes().toArray()),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      `${badExpInput}.${badExpSig}`,
+      secret,
+      val,
+    ).isFailure(),
+  );
+
+  // 3. Non-canonical Base64url ('=' padding and non-zero trailing pad bits) rejected.
+  validTok = A.jwtSignHs256String(
+    A.JwtClaims{sub => Some("alice"), exp => Some(2000)},
+    secret,
+  );
+  T.expectTrue(A.jwtVerifyHs256String(`${validTok}=`, secret, val).isFailure());
+  // Modify trailing pad bits of a 2-char Base64url encoding of "f" ("Zg" -> "Zh").
+  T.expectEq(A.base64UrlEncode("f".bytes().toArray()), "Zg");
+  T.expectTrue(A.base64UrlDecode("Zh").isFailure());
+  T.expectTrue(A.base64UrlDecode("Zg==").isFailure());
+
+  // 4. Unsupported 'crit' header parameter MUST be rejected (RFC 7515 §4.1.11).
+  critHdr = A.base64UrlEncode(
+    "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}".bytes().toArray(),
+  );
+  critInput = `${critHdr}.${okPayload}`;
+  critSig = A.base64UrlEncode(
+    A.hmacSha256(secret.bytes().toArray(), critInput.bytes().toArray()),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(`${critInput}.${critSig}`, secret, val).isFailure(),
+  );
+
+  // 6. Array-valued 'aud' claim (RFC 7519 §4.1.3).
+  multiAudTok = A.jwtSignHs256String(
+    A.JwtClaims{
+      sub => Some("u1"),
+      audList => Array["web", "mobile"],
+      exp => Some(2000),
+    },
+    secret,
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      multiAudTok,
+      secret,
+      A.JwtValidation{nowSeconds => Some(1500), expectedAud => Some("mobile")},
+    ).isSuccess(),
+  );
+  T.expectTrue(
+    A.jwtVerifyHs256String(
+      multiAudTok,
+      secret,
+      A.JwtValidation{nowSeconds => Some(1500), expectedAud => Some("other")},
+    ).isFailure(),
+  );
+}
+
+@test
+fun test_jwt_rejects_alg_none_and_tampering(): void {
+  // Craft an unsigned `alg: "none"` token — must ALWAYS be rejected.
+  hNone = A.base64UrlEncode(
+    "{\"alg\":\"none\",\"typ\":\"JWT\"}".bytes().toArray(),
+  );
+  pNone = A.base64UrlEncode("{\"sub\":\"admin\"}".bytes().toArray());
+  noneToken = `${hNone}.${pNone}.`;
+  T.expectTrue(A.jwtVerifyHs256String(noneToken, "").isFailure());
+  T.expectTrue(A.jwtVerifyHs256String(noneToken, "secret").isFailure());
+
+  // Tampered payload with original signature must fail.
+  secret = "k1";
+  tok = A.jwtSignHs256String(A.JwtClaims{sub => Some("alice")}, secret);
+  parts = tok.split(".");
+  fakePayload = A.base64UrlEncode("{\"sub\":\"admin\"}".bytes().toArray());
+  tampered = `${parts[0]}.${fakePayload}.${parts[2]}`;
+  T.expectTrue(A.jwtVerifyHs256String(tampered, secret).isFailure());
+}
+
+module end;

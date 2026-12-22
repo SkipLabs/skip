@@ -1,0 +1,465 @@
+module SKAuth;
+
+// Fast, allocation-minimal RFC 4648 §5 Base64url encoding (no '=' padding).
+private const kB64UrlAlpha: Array<
+  UInt8,
+> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  .bytes()
+  .toArray();
+
+private const kB64UrlDecode: Array<Int> = buildB64UrlDecodeTable();
+
+private fun buildB64UrlDecodeTable(): Array<Int> {
+  t = Array::mfill(128, -1);
+  for (i in Range(0, kB64UrlAlpha.size())) {
+    t.set(kB64UrlAlpha[i].toInt(), i);
+  };
+  t.chill()
+}
+
+fun base64UrlEncode(bytes: readonly Array<UInt8>): String {
+  n = bytes.size();
+  if (n == 0) {
+    return "";
+  };
+  fullGroups = n / 3;
+  rem = n % 3;
+  outLen = fullGroups * 4 + (if (rem == 0) 0 else rem + 1);
+  out = Array::mfill(outLen, UInt8::truncate(0));
+  i = 0;
+  o = 0;
+  while (i + 2 < n) {
+    b0 = bytes[i].toInt();
+    b1 = bytes[i + 1].toInt();
+    b2 = bytes[i + 2].toInt();
+    out.set(o, kB64UrlAlpha[b0.ushr(2)]);
+    out.set(o + 1, kB64UrlAlpha[b0.and(0x03).shl(4).or(b1.ushr(4))]);
+    out.set(o + 2, kB64UrlAlpha[b1.and(0x0F).shl(2).or(b2.ushr(6))]);
+    out.set(o + 3, kB64UrlAlpha[b2.and(0x3F)]);
+    !i = i + 3;
+    !o = o + 4;
+  };
+  if (rem == 1) {
+    b0 = bytes[i].toInt();
+    out.set(o, kB64UrlAlpha[b0.ushr(2)]);
+    out.set(o + 1, kB64UrlAlpha[b0.and(0x03).shl(4)]);
+  } else if (rem == 2) {
+    b0 = bytes[i].toInt();
+    b1 = bytes[i + 1].toInt();
+    out.set(o, kB64UrlAlpha[b0.ushr(2)]);
+    out.set(o + 1, kB64UrlAlpha[b0.and(0x03).shl(4).or(b1.ushr(4))]);
+    out.set(o + 2, kB64UrlAlpha[b1.and(0x0F).shl(2)]);
+  };
+  String::fromUtf8(out.chill())
+}
+
+fun base64UrlDecode(encoded: String): Result<Array<UInt8>, AuthError> {
+  raw = encoded.bytes().toArray();
+  n = raw.size();
+  if (n == 0) {
+    return Success(Array[]);
+  };
+  rem = n % 4;
+  if (rem == 1) {
+    return Failure(AuthError("Invalid Base64url length"));
+  };
+  outLen = (n / 4) * 3 + (if (rem == 0) 0 else rem - 1);
+  out = Array::mfill(outLen, UInt8::truncate(0));
+  i = 0;
+  o = 0;
+  while (i + 3 < n) {
+    v0 = b64Val(raw[i].toInt())?;
+    v1 = b64Val(raw[i + 1].toInt())?;
+    v2 = b64Val(raw[i + 2].toInt())?;
+    v3 = b64Val(raw[i + 3].toInt())?;
+    out.set(o, UInt8::truncate(v0.shl(2).or(v1.ushr(4))));
+    out.set(o + 1, UInt8::truncate(v1.and(0x0F).shl(4).or(v2.ushr(2))));
+    out.set(o + 2, UInt8::truncate(v2.and(0x03).shl(6).or(v3)));
+    !i = i + 4;
+    !o = o + 3;
+  };
+  if (rem == 2) {
+    v0 = b64Val(raw[i].toInt())?;
+    v1 = b64Val(raw[i + 1].toInt())?;
+    if (v1.and(0x0F) != 0) {
+      return Failure(AuthError("Non-canonical Base64url trailing pad bits"));
+    };
+    out.set(o, UInt8::truncate(v0.shl(2).or(v1.ushr(4))));
+  } else if (rem == 3) {
+    v0 = b64Val(raw[i].toInt())?;
+    v1 = b64Val(raw[i + 1].toInt())?;
+    v2 = b64Val(raw[i + 2].toInt())?;
+    if (v2.and(0x03) != 0) {
+      return Failure(AuthError("Non-canonical Base64url trailing pad bits"));
+    };
+    out.set(o, UInt8::truncate(v0.shl(2).or(v1.ushr(4))));
+    out.set(o + 1, UInt8::truncate(v1.and(0x0F).shl(4).or(v2.ushr(2))));
+  };
+  Success(out.chill())
+}
+
+private fun b64Val(b: Int): Result<Int, AuthError> {
+  if (b < 0 || b >= 128) {
+    return Failure(AuthError("Non-ASCII character in Base64url"));
+  };
+  v = kB64UrlDecode[b];
+  if (v < 0) {
+    Failure(AuthError(`Invalid Base64url character code ${b}`))
+  } else {
+    Success(v)
+  }
+}
+
+private fun getOptionalStringField(
+  obj: JSON.Object,
+  key: String,
+): Result<?String, AuthError> {
+  obj.value.maybeGet(key) match {
+  | None() -> Success(None())
+  | Some(JSON.String(s)) -> Success(Some(s))
+  | Some(_) -> Failure(AuthError(`JWT field '${key}' must be a string`))
+  }
+}
+
+private fun getOptionalNumericDateField(
+  obj: JSON.Object,
+  key: String,
+): Result<?Int, AuthError> {
+  obj.value.maybeGet(key) match {
+  | None() -> Success(None())
+  | Some(JSON.IntNumber(n)) -> Success(Some(n))
+  | Some(_) ->
+    Failure(AuthError(`JWT NumericDate claim '${key}' must be an integer`))
+  }
+}
+
+private fun isExpired(now: Int, exp: Int, leeway: Int): Bool {
+  if (exp > now) {
+    false
+  } else if (now >= 0 && exp < 0) {
+    if (now >= leeway) true else now - leeway >= exp
+  } else {
+    now - exp >= leeway
+  }
+}
+
+private fun isNotYetValid(now: Int, nbf: Int, leeway: Int): Bool {
+  if (nbf <= now) {
+    false
+  } else if (nbf >= 0 && now < 0) {
+    if (nbf > leeway) true else nbf - leeway > now
+  } else {
+    nbf - now > leeway
+  }
+}
+
+class JwtHeader(
+  alg: String = "HS256",
+  typ: ?String = Some("JWT"),
+  kid: ?String = None(),
+) uses Orderable, Show {
+  fun toJson(): JSON.Object {
+    m = mutable Map<String, JSON.Value>[];
+    m!["alg"] = JSON.String(this.alg);
+    this.typ match {
+    | Some(t) -> m!["typ"] = JSON.String(t)
+    | None() -> void
+    };
+    this.kid match {
+    | Some(k) -> m!["kid"] = JSON.String(k)
+    | None() -> void
+    };
+    JSON.Object(m.chill())
+  }
+
+  static fun fromJson(obj: JSON.Object): Result<JwtHeader, AuthError> {
+    if (obj.value.containsKey("crit")) {
+      return Failure(AuthError("Unsupported JWT 'crit' header parameter"));
+    };
+    alg = obj.value.maybeGet("alg") match {
+    | Some(JSON.String(a)) -> a
+    | Some(_) -> return Failure(AuthError("JWT header 'alg' must be a string"))
+    | None() -> return Failure(AuthError("JWT header missing 'alg'"))
+    };
+    typ = getOptionalStringField(obj, "typ")?;
+    kid = getOptionalStringField(obj, "kid")?;
+    Success(JwtHeader(alg, typ, kid))
+  }
+
+  fun toString(): String {
+    this.toJson().encode()
+  }
+}
+
+class JwtClaims{
+  sub: ?String = None(),
+  iss: ?String = None(),
+  aud: ?String = None(),
+  audList: Array<String> = Array[],
+  exp: ?Int = None(),
+  nbf: ?Int = None(),
+  iat: ?Int = None(),
+  jti: ?String = None(),
+  custom: Map<String, JSON.Value> = Map[],
+} uses Show {
+  fun audiences(): Array<String> {
+    if (!this.audList.isEmpty()) {
+      this.audList
+    } else {
+      this.aud match {
+      | Some(a) -> Array[a]
+      | None() -> Array[]
+      }
+    }
+  }
+
+  fun toJson(): JSON.Object {
+    m = mutable Map<String, JSON.Value>[];
+    for ((k, v) in this.custom.items()) {
+      m![k] = v;
+    };
+    this.sub match {
+    | Some(v) -> m!["sub"] = JSON.String(v)
+    | None() -> void
+    };
+    this.iss match {
+    | Some(v) -> m!["iss"] = JSON.String(v)
+    | None() -> void
+    };
+    if (!this.audList.isEmpty()) {
+      m!["aud"] = JSON.Array(
+        Vector::createFromItems(this.audList.map(a -> JSON.String(a))),
+      );
+    } else {
+      this.aud match {
+      | Some(v) -> m!["aud"] = JSON.String(v)
+      | None() -> void
+      };
+    };
+    this.exp match {
+    | Some(v) -> m!["exp"] = JSON.IntNumber(v)
+    | None() -> void
+    };
+    this.nbf match {
+    | Some(v) -> m!["nbf"] = JSON.IntNumber(v)
+    | None() -> void
+    };
+    this.iat match {
+    | Some(v) -> m!["iat"] = JSON.IntNumber(v)
+    | None() -> void
+    };
+    this.jti match {
+    | Some(v) -> m!["jti"] = JSON.String(v)
+    | None() -> void
+    };
+    JSON.Object(m.chill())
+  }
+
+  static fun fromJson(obj: JSON.Object): Result<JwtClaims, AuthError> {
+    sub = getOptionalStringField(obj, "sub")?;
+    iss = getOptionalStringField(obj, "iss")?;
+    (aud, audList) = obj.value.maybeGet("aud") match {
+    | None() -> (None(), Array[])
+    | Some(JSON.String(s)) -> (Some(s), Array[])
+    | Some(JSON.Array(items)) ->
+      out = mutable Vector[];
+      for (it in items) {
+        it match {
+        | JSON.String(s) -> out.push(s)
+        | _ ->
+          return Failure(AuthError("JWT 'aud' array elements must be strings"))
+        };
+      };
+      arr = out.toArray();
+      (if (arr.size() == 1) Some(arr[0]) else None(), arr)
+    | Some(_) ->
+      return Failure(
+        AuthError("JWT 'aud' claim must be a string or array of strings"),
+      )
+    };
+    exp = getOptionalNumericDateField(obj, "exp")?;
+    nbf = getOptionalNumericDateField(obj, "nbf")?;
+    iat = getOptionalNumericDateField(obj, "iat")?;
+    jti = getOptionalStringField(obj, "jti")?;
+    custom = mutable Map<String, JSON.Value>[];
+    for ((k, v) in obj.value.items()) {
+      k match {
+      | "sub" | "iss" | "aud" | "exp" | "nbf" | "iat" | "jti" -> void
+      | _ -> custom![k] = v
+      };
+    };
+    Success(
+      JwtClaims{
+        sub,
+        iss,
+        aud,
+        audList,
+        exp,
+        nbf,
+        iat,
+        jti,
+        custom => custom.chill(),
+      },
+    )
+  }
+
+  fun toString(): String {
+    this.toJson().encode()
+  }
+}
+
+class JwtValidation{
+  nowSeconds: ?Int = None(),
+  skipTimeValidation: Bool = false,
+  leewaySeconds: Int = 0,
+  expectedIss: ?String = None(),
+  expectedAud: ?String = None(),
+  expectedSub: ?String = None(),
+  requireExp: Bool = false,
+} uses Orderable
+
+// Sign `claims` into an RFC 7519 JWT using HS256 (HMAC-SHA256).
+fun jwtSignHs256(
+  claims: JwtClaims,
+  secret: readonly Array<UInt8>,
+  kid: ?String = None(),
+): String {
+  header = JwtHeader("HS256", Some("JWT"), kid);
+  hEnc = base64UrlEncode(header.toJson().encode().bytes().toArray());
+  pEnc = base64UrlEncode(claims.toJson().encode().bytes().toArray());
+  signingInput = `${hEnc}.${pEnc}`;
+  sig = hmacSha256(secret, signingInput.bytes().toArray());
+  sEnc = base64UrlEncode(sig);
+  `${signingInput}.${sEnc}`
+}
+
+fun jwtSignHs256String(
+  claims: JwtClaims,
+  secret: String,
+  kid: ?String = None(),
+): String {
+  jwtSignHs256(claims, secret.bytes().toArray(), kid)
+}
+
+private fun decodeJsonObjectBytes(
+  bytes: Array<UInt8>,
+): Result<JSON.Object, AuthError> {
+  Result::guard(() -> {
+    s = String::fromUtf8(bytes);
+    JSON.decode(s)
+  }) match {
+  | Failure(e) -> Failure(AuthError(`Invalid JWT JSON: ${e.getMessage()}`))
+  | Success(v) ->
+    v match {
+    | obj @ JSON.Object _ -> Success(obj)
+    | _ -> Failure(AuthError("Expected JSON object in JWT segment"))
+    }
+  }
+}
+
+// Decode JWT header and claims WITHOUT verifying the signature.
+// Useful for inspecting `header.kid` before looking up the signing key.
+fun jwtDecodeUnverified(
+  token: String,
+): Result<(JwtHeader, JwtClaims), AuthError> {
+  parts = token.split(".");
+  if (parts.size() != 3) {
+    return Failure(AuthError("JWT must have exactly 3 dot-separated segments"));
+  };
+  hBytes = base64UrlDecode(parts[0])?;
+  pBytes = base64UrlDecode(parts[1])?;
+  hObj = decodeJsonObjectBytes(hBytes)?;
+  pObj = decodeJsonObjectBytes(pBytes)?;
+  header = JwtHeader::fromJson(hObj)?;
+  claims = JwtClaims::fromJson(pObj)?;
+  Success((header, claims))
+}
+
+// Verify an HS256 JWT signature (constant-time) and validate registered claims.
+// Explicitly rejects any `alg != "HS256"` (including `alg: "none"`).
+fun jwtVerifyHs256(
+  token: String,
+  secret: readonly Array<UInt8>,
+  validation: JwtValidation = JwtValidation{},
+): Result<(JwtHeader, JwtClaims), AuthError> {
+  parts = token.split(".");
+  if (parts.size() != 3) {
+    return Failure(AuthError("JWT must have exactly 3 dot-separated segments"));
+  };
+  hBytes = base64UrlDecode(parts[0])?;
+  hObj = decodeJsonObjectBytes(hBytes)?;
+  header = JwtHeader::fromJson(hObj)?;
+  if (header.alg != "HS256") {
+    return Failure(
+      AuthError(`Unsupported or disallowed JWT alg '${header.alg}'`),
+    );
+  };
+
+  sigBytes = base64UrlDecode(parts[2])?;
+  signingInput = `${parts[0]}.${parts[1]}`;
+  if (!verifyHmacSha256(secret, signingInput.bytes().toArray(), sigBytes)) {
+    return Failure(AuthError("Invalid JWT signature"));
+  };
+
+  pBytes = base64UrlDecode(parts[1])?;
+  pObj = decodeJsonObjectBytes(pBytes)?;
+  claims = JwtClaims::fromJson(pObj)?;
+
+  if (validation.leewaySeconds < 0) {
+    return Failure(
+      AuthError("JwtValidation.leewaySeconds must be non-negative"),
+    );
+  };
+  if (validation.requireExp && claims.exp is None()) {
+    return Failure(AuthError("JWT missing required 'exp' claim"));
+  };
+  if (!validation.skipTimeValidation) {
+    now = validation.nowSeconds match {
+    | Some(n) -> n
+    | None() ->
+      return Failure(
+        AuthError(
+          "JwtValidation.nowSeconds is required unless skipTimeValidation is true",
+        ),
+      )
+    };
+    leeway = validation.leewaySeconds;
+    claims.exp match {
+    | Some(exp) if (isExpired(now, exp, leeway)) ->
+      return Failure(AuthError("JWT has expired"))
+    | _ -> void
+    };
+    claims.nbf match {
+    | Some(nbf) if (isNotYetValid(now, nbf, leeway)) ->
+      return Failure(AuthError("JWT not yet valid (nbf)"))
+    | _ -> void
+    };
+  };
+  validation.expectedIss match {
+  | Some(want) if (claims.iss != Some(want)) ->
+    return Failure(AuthError("JWT 'iss' mismatch"))
+  | _ -> void
+  };
+  validation.expectedAud match {
+  | Some(want) if (!claims.audiences().contains(want)) ->
+    return Failure(AuthError("JWT 'aud' mismatch"))
+  | _ -> void
+  };
+  validation.expectedSub match {
+  | Some(want) if (claims.sub != Some(want)) ->
+    return Failure(AuthError("JWT 'sub' mismatch"))
+  | _ -> void
+  };
+
+  Success((header, claims))
+}
+
+fun jwtVerifyHs256String(
+  token: String,
+  secret: String,
+  validation: JwtValidation = JwtValidation{},
+): Result<(JwtHeader, JwtClaims), AuthError> {
+  jwtVerifyHs256(token, secret.bytes().toArray(), validation)
+}
+
+module end;
