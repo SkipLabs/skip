@@ -21,8 +21,10 @@ list_files() {
       ../cli/Skargo.toml \
       ../arparser/Skargo.toml \
       ../toml/Skargo.toml \
-      ../filin/Skargo.toml
-    find src ../prelude/src ../cli/src ../arparser/src ../toml/src ../filin/src -type f -name '*.sk'
+      ../filin/Skargo.toml \
+      ../skbind/Skargo.toml \
+      ../skbind-js/Skargo.toml
+    find src ../prelude/src ../cli/src ../arparser/src ../toml/src ../filin/src ../skbind/src ../skbind-js/src -type f -name '*.sk'
     find ../prelude/preamble -type f -name '*.ll'
     find ../prelude/runtime -path '../prelude/runtime/tests' -prune -o \
       -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
