@@ -3550,7 +3550,7 @@ base class EagerDir protected {
         overlayReadsModified =
           child.hasOverlayBase() &&
           (ctx.isOverlayPathModified(path) ||
-            reads.any(p -> ctx.isOverlayPathModified(p)));
+            ctx.areAnyOverlayPathsModified(reads.values()));
         writeSuspended = false;
         rowChanged = false;
         try {
@@ -3690,7 +3690,7 @@ base class EagerDir protected {
           overlayReadsModified =
             dir.hasOverlayBase() &&
             (context.isOverlayPathModified(path) ||
-              reads.any(p -> context.isOverlayPathModified(p)));
+              context.areAnyOverlayPathsModified(reads.values()));
           for (k => values in writes) {
             (!dir, _, didChange) = dir.writeEntryWithChanged(
               context,

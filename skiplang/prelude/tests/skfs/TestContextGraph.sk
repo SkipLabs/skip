@@ -6871,4 +6871,65 @@ fun testOverlayReabsorbMatchingOverridesOnEHandle(): void {
   T.expectEq(outHdl.unsafeGet(ov, SKStore.IID(2)).value, 120)
 }
 
+@test
+fun testOverlayLazyDirDiamondDagNoExponentialBlowup(): void {
+  // Build a depth-36 diamond DAG inside a LazyDir (2^36 > 68B distinct paths
+  // from root to leaf). Without memoization in `isOverlayPathModifiedRec`,
+  // reading the root key through an OverlayContext would hang forever.
+  depth = 36;
+  modVal = 1000007;
+  base = SKStore.Context::mcreate{};
+  inHdl = base.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/diamond/in/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  lazyHdl = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    base,
+    SKStore.DirName::create("/diamond/lazy/"),
+    (ctx, self, k) ~> {
+      n = k.value;
+      if (n <= 1) {
+        v = inHdl.get(ctx, SKStore.IID(0)).value;
+        Array[SKStore.IntFile(v % modVal)]
+      } else {
+        level = n / 2;
+        prevL = self.getArray(ctx, SKStore.IID(2 * (level - 1)))[0].value;
+        prevR = self.getArray(ctx, SKStore.IID(2 * (level - 1) + 1))[0].value;
+        Array[SKStore.IntFile((prevL + prevR) % modVal)]
+      }
+    },
+  );
+  base.update();
+
+  expectedFor = (seed: Int) -> {
+    acc = seed % modVal;
+    for (_ in Range(0, depth)) {
+      !acc = (acc + acc) % modVal
+    };
+    acc
+  };
+
+  rootKey = SKStore.IID(2 * depth);
+  T.expectEq(lazyHdl.getArray(base, rootKey)[0].value, expectedFor(1));
+
+  // 1. Clean overlay hit across 2^36 paths must finish instantaneously.
+  ov = SKStore.Context::createOverlay(base.clone());
+  T.expectEq(lazyHdl.getArray(ov, rootKey)[0].value, expectedFor(1));
+
+  // 2. Stacked overlay (overlay over overlay) must also finish instantaneously.
+  ov2 = SKStore.Context::createOverlay(ov.clone());
+  T.expectEq(lazyHdl.getArray(ov2, rootKey)[0].value, expectedFor(1));
+
+  // 3. Mutating the leaf input in `ov` invalidates through all 36 diamond levels.
+  inHdl.writeArray(ov, SKStore.IID(0), Array[SKStore.IntFile(3)]);
+  ov.update();
+  T.expectEq(lazyHdl.getArray(ov, rootKey)[0].value, expectedFor(3));
+  // `base` stays untouched.
+  T.expectEq(lazyHdl.getArray(base, rootKey)[0].value, expectedFor(1))
+}
+
 module end;
