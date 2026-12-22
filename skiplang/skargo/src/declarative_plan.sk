@@ -85,6 +85,15 @@ class DeclEnvSpec(
   vars: Map<String, String> = Map[],
 ) uses Equality
 
+class DeclBindStep(
+  name: String,
+  lang: String,
+  out: String,
+  target: String = "all",
+  prefix: String = "",
+  throw_symbol: String = "",
+) uses Equality
+
 class DeclBuildSpec(
   present: Bool = false,
   profiles: Array<String> = Array[],
@@ -94,6 +103,7 @@ class DeclBuildSpec(
   extern_steps: Array<DeclExternStep> = Array[],
   env: DeclEnvSpec = DeclEnvSpec(),
   llvm_units: Array<DeclLlvmUnit> = Array[],
+  bind_steps: Array<DeclBindStep> = Array[],
 ) uses Equality {
   static fun empty(): DeclBuildSpec {
     DeclBuildSpec()
@@ -106,7 +116,16 @@ class DeclBuildSpec(
       ctx = `${manifest_path}: [build]`;
       decl_expect_keys(
         bt,
-        Array["profiles", "target", "c", "llvm", "resource", "extern", "env"],
+        Array[
+          "profiles",
+          "target",
+          "c",
+          "llvm",
+          "resource",
+          "extern",
+          "env",
+          "bind",
+        ],
         ctx,
       );
       profiles = decl_str_array(bt, "profiles", ctx);
@@ -346,6 +365,58 @@ class DeclBuildSpec(
         )
       };
 
+      bind_steps = mutable Vector<DeclBindStep>[];
+      seen_bind_names = mutable UnorderedSet<String>[];
+      seen_bind_outs = mutable UnorderedSet<String>[];
+      bt.maybeGetArray("bind").each(arr ->
+        arr.eachWithIndex((idx, item) -> {
+          sub = item.expectTable();
+          bctx = `${ctx}.bind[${idx}]`;
+          decl_expect_keys(
+            sub,
+            Array["name", "lang", "out", "target", "prefix", "throw-symbol"],
+            bctx,
+          );
+          bname = sub.getString("name");
+          decl_validate_bind_name(bname, `${bctx}.name`);
+          if (!seen_bind_names.maybeInsert(bname)) {
+            invariant_violation(`${bctx}: duplicate bind step name '${bname}'`)
+          };
+          blang = sub.getString("lang");
+          if (blang != "js" && blang != "c") {
+            invariant_violation(
+              `${bctx}.lang: unsupported binding language '${blang}' (supported: c, js)`,
+            )
+          };
+          bout = sub.getString("out");
+          decl_validate_bind_out(bout, `${bctx}.out`);
+          norm_out = Path.normalize(bout);
+          if (!seen_bind_outs.maybeInsert(norm_out)) {
+            invariant_violation(
+              `${bctx}.out: duplicate bind output directory '${norm_out}'`,
+            )
+          };
+          target = sub.maybeGetString("target").default("all");
+          decl_validate_target_pred(target, bctx);
+          bprefix = sub.maybeGetString("prefix").default("");
+          if (!bprefix.isEmpty()) {
+            decl_validate_c_ident(bprefix, `${bctx}.prefix`)
+          };
+          bthrow = sub.maybeGetString("throw-symbol").default("");
+          if (!bthrow.isEmpty()) {
+            decl_validate_c_ident(bthrow, `${bctx}.throw-symbol`);
+            if (blang != "js") {
+              invariant_violation(
+                `${bctx}.throw-symbol: 'throw-symbol' is only supported for lang = 'js'`,
+              )
+            }
+          };
+          bind_steps.push(
+            DeclBindStep(bname, blang, bout, target, bprefix, bthrow),
+          )
+        })
+      );
+
       DeclBuildSpec(
         true,
         profiles,
@@ -355,8 +426,84 @@ class DeclBuildSpec(
         extern_steps.toArray(),
         env_spec,
         llvm_units.toArray(),
+        bind_steps.toArray(),
       )
     }
+  }
+}
+
+private fun decl_validate_bind_name(val: String, ctx: String): void {
+  chars = val.chars();
+  if (chars.isEmpty()) {
+    invariant_violation(`${ctx}: bind step name must not be empty`)
+  };
+  first = chars[0];
+  firstOk =
+    (first >= 'a' && first <= 'z') ||
+    (first >= 'A' && first <= 'Z') ||
+    (first >= '0' && first <= '9');
+  if (!firstOk) {
+    invariant_violation(
+      `${ctx}: invalid bind step name '${val}' (must start with [A-Za-z0-9])`,
+    )
+  };
+  for (c in chars) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '.' ||
+      c == '-';
+    if (!ok) {
+      invariant_violation(`${ctx}: invalid bind step name '${val}'`)
+    }
+  }
+}
+
+private fun decl_validate_c_ident(val: String, ctx: String): void {
+  chars = val.chars();
+  if (chars.isEmpty()) {
+    invariant_violation(`${ctx}: identifier must not be empty`)
+  };
+  first = chars[0];
+  firstOk =
+    (first >= 'a' && first <= 'z') ||
+    (first >= 'A' && first <= 'Z') ||
+    first == '_';
+  if (!firstOk) {
+    invariant_violation(
+      `${ctx}: invalid identifier '${val}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+    )
+  };
+  for (c in chars) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_';
+    if (!ok) {
+      invariant_violation(
+        `${ctx}: invalid identifier '${val}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+      )
+    }
+  }
+}
+
+private fun decl_validate_bind_out(out: String, ctx: String): void {
+  if (out.isEmpty()) {
+    invariant_violation(`${ctx}: output directory must not be empty`)
+  };
+  if (out.startsWith("/")) {
+    invariant_violation(
+      `${ctx}: output directory '${out}' must be relative to the package root`,
+    )
+  };
+  norm = Path.normalize(out);
+  if (norm == "." || norm == ".." || norm.startsWith("../")) {
+    invariant_violation(
+      `${ctx}: output directory '${out}' must be a subdirectory inside the package root`,
+    )
   }
 }
 
@@ -889,6 +1036,36 @@ private fun decl_load_pkg_profiles(
 // Stateless plan.toml generator for a resolved BuildContext
 // ---------------------------------------------------------------------------
 
+fun emit_bind_blocks(
+  spec: DeclBuildSpec,
+  pkg_name: String,
+  pkg_root: String,
+  is_root: Bool,
+  target_triple: String,
+): Array<String> {
+  if (!is_root) return Array[];
+  out = mutable Vector<String>[];
+  for (b in spec.bind_steps) {
+    if (!target_matches(b.target, target_triple)) continue;
+    abs_out = decl_resolve(pkg_root, b.out);
+    bb = mutable Vector<String>[];
+    bb.push("[[bind]]\n");
+    bb.push(`name = ${decl_toml_str(b.name)}\n`);
+    bb.push(`module = ${decl_toml_str(pkg_name)}\n`);
+    bb.push(`lang = ${decl_toml_str(b.lang)}\n`);
+    bb.push(`out = ${decl_toml_str(abs_out)}\n`);
+    if (!b.prefix.isEmpty()) {
+      bb.push(`prefix = ${decl_toml_str(b.prefix)}\n`)
+    };
+    if (!b.throw_symbol.isEmpty()) {
+      bb.push(`throw-symbol = ${decl_toml_str(b.throw_symbol)}\n`)
+    };
+    bb.push("\n");
+    out.push(bb.join(""))
+  };
+  out.toArray()
+}
+
 // Generates a flat `plan.toml` for all packages in `ordered_pkgs` (topological
 // order, dependencies first) for a single root target.
 private fun emit_declarative_plan_toml(
@@ -913,6 +1090,7 @@ private fun emit_declarative_plan_toml(
   c_blocks = mutable Vector<String>[];
   llvm_blocks = mutable Vector<String>[];
   res_blocks = mutable Vector<String>[];
+  bind_blocks = mutable Vector<String>[];
   seen_res_syms = mutable UnorderedSet<String>[];
   seen_emit_bc = mutable Map<String, String>[];
 
@@ -1343,6 +1521,17 @@ private fun emit_declarative_plan_toml(
         rb.push(`symbol = ${decl_toml_str(sym)}\n\n`);
         res_blocks.push(rb.join(""))
       }
+    };
+
+    // [[bind]] steps (root package only so dependencies never write to host dirs).
+    for (block in emit_bind_blocks(
+      spec,
+      pkg.name(),
+      root,
+      Path.normalize(root) == Path.normalize(root_pkg.root()),
+      target_triple,
+    )) {
+      bind_blocks.push(block)
     }
   };
 
@@ -1390,6 +1579,7 @@ private fun emit_declarative_plan_toml(
     .concat(c_blocks)
     .concat(llvm_blocks)
     .concat(res_blocks)
+    .concat(bind_blocks)
     .join("")
 }
 
