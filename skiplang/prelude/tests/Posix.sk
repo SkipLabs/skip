@@ -299,4 +299,86 @@ fun testFileLockAcquireAndRelease(): void {
   _ = Posix.unlink(lockPath)
 }
 
+@test
+fun testTcpListenAcceptConnectRoundtrip(): void {
+  // Invalid ports must fail cleanly.
+  T.expectTrue(Posix.tcpListen("127.0.0.1", -1).isFailure());
+  T.expectTrue(Posix.tcpListen("127.0.0.1", 70000).isFailure());
+  T.expectTrue(Posix.tcpConnect("127.0.0.1", 0).isFailure());
+
+  (serverFd, port) = Posix.tcpListen("127.0.0.1", 0).fromSuccess();
+  T.expectTrue(port > 0);
+  try {
+    client = Posix.tcpConnect("127.0.0.1", port).fromSuccess();
+    try {
+      server = Posix.tcpAccept(serverFd).fromSuccess();
+      try {
+        _ = client.write_all("PING\n".bytes()).fromSuccess();
+        reader = mutable IO.BufferedReader(server);
+        T.expectEq(reader.read_line().fromSuccess(), "PING\n");
+
+        _ = server.write_all("PONG\n".bytes()).fromSuccess();
+        clientReader = mutable IO.BufferedReader(client);
+        T.expectEq(clientReader.read_line().fromSuccess(), "PONG\n");
+      } finally {
+        server.close()
+      }
+    } finally {
+      client.close()
+    }
+  } finally {
+    Posix.close(serverFd)
+  };
+  // Connecting after the server socket is closed must fail.
+  T.expectTrue(Posix.tcpConnect("127.0.0.1", port).isFailure())
+}
+
+@test
+fun testUdpBindSendRecvRoundtrip(): void {
+  T.expectTrue(Posix.udpBind("127.0.0.1", -1).isFailure());
+  T.expectTrue(Posix.udpBind("127.0.0.1", 70000).isFailure());
+
+  (fdA, portA) = Posix.udpBind("127.0.0.1", 0).fromSuccess();
+  T.expectTrue(portA > 0);
+  try {
+    // Duplicate unicast UDP bind on the same address/port must fail (no SO_REUSEADDR).
+    T.expectTrue(Posix.udpBind("127.0.0.1", portA).isFailure());
+    // Negative maxBytes must return Failure(IO.Error), never panic.
+    T.expectTrue(Posix.udpRecvFrom(fdA, -1).isFailure());
+
+    (fdB, portB) = Posix.udpBind("127.0.0.1", 0).fromSuccess();
+    T.expectTrue(portB > 0);
+    try {
+      sent = Posix.udpSendTo(
+        fdA,
+        "127.0.0.1",
+        portB,
+        "HELLO_UDP".bytes(),
+      ).fromSuccess();
+      T.expectEq(sent, 9);
+
+      (payload, peerHost, peerPort) = Posix.udpRecvFrom(
+        fdB,
+        1024,
+      ).fromSuccess();
+      T.expectEq(String::fromUtf8(payload), "HELLO_UDP");
+      T.expectEq(peerHost, "127.0.0.1");
+      T.expectEq(peerPort, portA);
+
+      _ = Posix.udpSendTo(fdB, peerHost, peerPort, "ACK".bytes()).fromSuccess();
+      (reply, replyHost, replyPort) = Posix.udpRecvFrom(
+        fdA,
+        1024,
+      ).fromSuccess();
+      T.expectEq(String::fromUtf8(reply), "ACK");
+      T.expectEq(replyHost, "127.0.0.1");
+      T.expectEq(replyPort, portB)
+    } finally {
+      Posix.close(fdB)
+    }
+  } finally {
+    Posix.close(fdA)
+  }
+}
+
 module end;

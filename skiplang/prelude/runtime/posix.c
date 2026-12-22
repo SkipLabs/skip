@@ -5,8 +5,11 @@
 #if defined(__APPLE__)
 #include <AvailabilityMacros.h>
 #endif
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -17,6 +20,7 @@
 #include <string.h>
 #include <sys/errno.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -801,4 +805,378 @@ void SKIP_posix_file_lock_release(int64_t fd) {
   while (flock((int)fd, LOCK_UN) != 0 && errno == EINTR) {
   }
   close((int)fd);
+}
+
+static int gai_to_errno(int gai) {
+  if (gai == EAI_SYSTEM && errno != 0) {
+    return errno;
+  }
+  return EINVAL;
+}
+
+static int set_socket_cloexec_and_nosigpipe(int fd, bool already_cloexec) {
+  if (!already_cloexec) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+      return -1;
+    }
+  }
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  return 0;
+}
+
+int64_t SKIP_posix_tcp_listen(char* host, int64_t port, int64_t backlog) {
+  sk_string_check_c_safe(host);
+  if (port < 0 || port > 65535) {
+    return (int64_t)(-EINVAL);
+  }
+  int bl = (backlog > 0 && backlog <= INT_MAX) ? (int)backlog : 128;
+
+  char port_buf[16];
+  snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+
+  const char* node = (host[0] == '\0') ? NULL : host;
+  struct addrinfo* res = NULL;
+  int gai = getaddrinfo(node, port_buf, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    return (int64_t)(-gai_to_errno(gai));
+  }
+
+  int last_err = EINVAL;
+  int server_fd = -1;
+  for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+    int socktype = rp->ai_socktype;
+    bool cloexec_set = false;
+#ifdef SOCK_CLOEXEC
+    socktype |= SOCK_CLOEXEC;
+    cloexec_set = true;
+#endif
+    int fd = socket(rp->ai_family, socktype, rp->ai_protocol);
+    if (fd < 0) {
+      last_err = errno;
+      continue;
+    }
+    if (set_socket_cloexec_and_nosigpipe(fd, cloexec_set) != 0) {
+      last_err = errno;
+      close(fd);
+      continue;
+    }
+    int reuse = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (bind(fd, rp->ai_addr, rp->ai_addrlen) == 0 && listen(fd, bl) == 0) {
+      server_fd = fd;
+      break;
+    }
+    last_err = errno;
+    close(fd);
+  }
+  freeaddrinfo(res);
+  if (server_fd < 0) {
+    return (int64_t)(-last_err);
+  }
+  return (int64_t)server_fd;
+}
+
+int64_t SKIP_posix_tcp_local_port(int64_t fd) {
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  struct sockaddr_storage addr;
+  memset(&addr, 0, sizeof(addr));
+  socklen_t addrlen = sizeof(addr);
+  if (getsockname((int)fd, (struct sockaddr*)&addr, &addrlen) != 0) {
+    return (int64_t)(-errno);
+  }
+  if (addr.ss_family == AF_INET &&
+      addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+    return (int64_t)ntohs(((struct sockaddr_in*)&addr)->sin_port);
+  }
+  if (addr.ss_family == AF_INET6 &&
+      addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+    return (int64_t)ntohs(((struct sockaddr_in6*)&addr)->sin6_port);
+  }
+  return (int64_t)(-EAFNOSUPPORT);
+}
+
+int64_t SKIP_posix_tcp_accept(int64_t server_fd) {
+  if (server_fd < 0 || server_fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  int client_fd;
+  bool cloexec_set = false;
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+  while ((client_fd = accept4((int)server_fd, NULL, NULL, SOCK_CLOEXEC)) < 0 &&
+         errno == EINTR) {
+  }
+  cloexec_set = true;
+#else
+  while ((client_fd = accept((int)server_fd, NULL, NULL)) < 0 &&
+         errno == EINTR) {
+  }
+#endif
+  if (client_fd < 0) {
+    return (int64_t)(-errno);
+  }
+  if (set_socket_cloexec_and_nosigpipe(client_fd, cloexec_set) != 0) {
+    int err = errno;
+    close(client_fd);
+    return (int64_t)(-err);
+  }
+  return (int64_t)client_fd;
+}
+
+int64_t SKIP_posix_tcp_connect(char* host, int64_t port) {
+  sk_string_check_c_safe(host);
+  if (host[0] == '\0' || port <= 0 || port > 65535) {
+    return (int64_t)(-EINVAL);
+  }
+
+  char port_buf[16];
+  snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICSERV;
+
+  struct addrinfo* res = NULL;
+  int gai = getaddrinfo(host, port_buf, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    return (int64_t)(-gai_to_errno(gai));
+  }
+
+  int last_err = ECONNREFUSED;
+  int conn_fd = -1;
+  for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+    int socktype = rp->ai_socktype;
+    bool cloexec_set = false;
+#ifdef SOCK_CLOEXEC
+    socktype |= SOCK_CLOEXEC;
+    cloexec_set = true;
+#endif
+    int fd = socket(rp->ai_family, socktype, rp->ai_protocol);
+    if (fd < 0) {
+      last_err = errno;
+      continue;
+    }
+    if (set_socket_cloexec_and_nosigpipe(fd, cloexec_set) != 0) {
+      last_err = errno;
+      close(fd);
+      continue;
+    }
+    int rv = connect(fd, rp->ai_addr, rp->ai_addrlen);
+    if (rv < 0 && errno == EINTR) {
+      // POSIX: after EINTR on a blocking connect(), the handshake continues
+      // asynchronously; wait for writability and inspect SO_ERROR rather than
+      // calling connect() again.
+      struct pollfd pfd;
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      pfd.revents = 0;
+      int prv;
+      while ((prv = poll(&pfd, 1, -1)) < 0 && errno == EINTR) {
+      }
+      if (prv < 0) {
+        last_err = errno;
+        close(fd);
+        continue;
+      }
+      int so_err = 0;
+      socklen_t so_len = sizeof(so_err);
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0) {
+        last_err = errno;
+        close(fd);
+        continue;
+      }
+      if (so_err != 0) {
+        last_err = so_err;
+        close(fd);
+        continue;
+      }
+      rv = 0;
+    }
+    if (rv == 0) {
+      conn_fd = fd;
+      break;
+    }
+    last_err = errno;
+    close(fd);
+  }
+  freeaddrinfo(res);
+  if (conn_fd < 0) {
+    return (int64_t)(-last_err);
+  }
+  return (int64_t)conn_fd;
+}
+
+int64_t SKIP_posix_udp_bind(char* host, int64_t port) {
+  sk_string_check_c_safe(host);
+  if (port < 0 || port > 65535) {
+    return (int64_t)(-EINVAL);
+  }
+
+  char port_buf[16];
+  snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+
+  const char* node = (host[0] == '\0') ? NULL : host;
+  struct addrinfo* res = NULL;
+  int gai = getaddrinfo(node, port_buf, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    return (int64_t)(-gai_to_errno(gai));
+  }
+
+  int last_err = EINVAL;
+  int sock_fd = -1;
+  for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+    int socktype = rp->ai_socktype;
+    bool cloexec_set = false;
+#ifdef SOCK_CLOEXEC
+    socktype |= SOCK_CLOEXEC;
+    cloexec_set = true;
+#endif
+    int fd = socket(rp->ai_family, socktype, rp->ai_protocol);
+    if (fd < 0) {
+      last_err = errno;
+      continue;
+    }
+    if (set_socket_cloexec_and_nosigpipe(fd, cloexec_set) != 0) {
+      last_err = errno;
+      close(fd);
+      continue;
+    }
+    if (bind(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+      sock_fd = fd;
+      break;
+    }
+    last_err = errno;
+    close(fd);
+  }
+  freeaddrinfo(res);
+  if (sock_fd < 0) {
+    return (int64_t)(-last_err);
+  }
+  return (int64_t)sock_fd;
+}
+
+int64_t SKIP_posix_udp_sendto(int64_t fd, char* host, int64_t port, char* buf,
+                              int64_t len) {
+  sk_string_check_c_safe(host);
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  if (host[0] == '\0' || port <= 0 || port > 65535 || len < 0) {
+    return (int64_t)(-EINVAL);
+  }
+
+  char port_buf[16];
+  snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  hints.ai_flags = AI_NUMERICSERV;
+
+  struct addrinfo* res = NULL;
+  int gai = getaddrinfo(host, port_buf, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    return (int64_t)(-gai_to_errno(gai));
+  }
+
+  int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+  send_flags |= MSG_NOSIGNAL;
+#endif
+
+  ssize_t sent = -1;
+  int last_err = EINVAL;
+  for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+    while ((sent = sendto((int)fd, buf, (size_t)len, send_flags, rp->ai_addr,
+                          rp->ai_addrlen)) < 0 &&
+           errno == EINTR) {
+    }
+    if (sent >= 0) {
+      break;
+    }
+    last_err = errno;
+  }
+  freeaddrinfo(res);
+  if (sent < 0) {
+    return (int64_t)(-last_err);
+  }
+  return (int64_t)sent;
+}
+
+int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
+                                char* peer_host_buf, int64_t peer_host_cap,
+                                int64_t* peer_meta_out) {
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  if (cap < 0 || peer_host_cap < 0) {
+    return (int64_t)(-EINVAL);
+  }
+
+  struct sockaddr_storage src;
+  socklen_t srclen;
+  ssize_t n;
+  do {
+    memset(&src, 0, sizeof(src));
+    srclen = sizeof(src);
+    n = recvfrom((int)fd, buf, (size_t)cap, 0, (struct sockaddr*)&src, &srclen);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    return (int64_t)(-errno);
+  }
+
+  int64_t host_len = 0;
+  int64_t peer_port = 0;
+  char ip_str[NI_MAXHOST];
+  ip_str[0] = '\0';
+  if (srclen >= (socklen_t)sizeof(struct sockaddr_in) &&
+      src.ss_family == AF_INET) {
+    struct sockaddr_in* in4 = (struct sockaddr_in*)&src;
+    peer_port = (int64_t)ntohs(in4->sin_port);
+    if (getnameinfo((struct sockaddr*)&src, srclen, ip_str, sizeof(ip_str),
+                    NULL, 0, NI_NUMERICHOST) != 0) {
+      ip_str[0] = '\0';
+      (void)inet_ntop(AF_INET, &in4->sin_addr, ip_str, sizeof(ip_str));
+    }
+  } else if (srclen >= (socklen_t)sizeof(struct sockaddr_in6) &&
+             src.ss_family == AF_INET6) {
+    struct sockaddr_in6* in6 = (struct sockaddr_in6*)&src;
+    peer_port = (int64_t)ntohs(in6->sin6_port);
+    if (getnameinfo((struct sockaddr*)&src, srclen, ip_str, sizeof(ip_str),
+                    NULL, 0, NI_NUMERICHOST) != 0) {
+      ip_str[0] = '\0';
+      (void)inet_ntop(AF_INET6, &in6->sin6_addr, ip_str, sizeof(ip_str));
+    }
+  }
+  size_t slen = strlen(ip_str);
+  if ((int64_t)slen > peer_host_cap) {
+    slen = (size_t)peer_host_cap;
+  }
+  if (slen > 0) {
+    memcpy(peer_host_buf, ip_str, slen);
+    host_len = (int64_t)slen;
+  }
+  peer_meta_out[0] = host_len;
+  peer_meta_out[1] = peer_port;
+  return (int64_t)n;
 }

@@ -1018,4 +1018,133 @@ untracked fun tryLockFile(
   if (fd >= 0) Success(fd) else Failure(IO.Error(-fd))
 }
 
+@cpp_extern("SKIP_posix_tcp_listen")
+@no_alloc
+private untracked native fun rawTcpListen(
+  host: String,
+  port: Int,
+  backlog: Int,
+): Int;
+
+@cpp_extern("SKIP_posix_tcp_local_port")
+@no_alloc
+private untracked native fun rawTcpLocalPort(fd: Int): Int;
+
+@cpp_extern("SKIP_posix_tcp_accept")
+@no_alloc
+private untracked native fun rawTcpAccept(serverFd: Int): Int;
+
+@cpp_extern("SKIP_posix_tcp_connect")
+@no_alloc
+private untracked native fun rawTcpConnect(host: String, port: Int): Int;
+
+@allow_tracked_call
+untracked fun tcpLocalPort(fd: Int): Result<Int, IO.Error> {
+  p = rawTcpLocalPort(fd);
+  if (p >= 0) Success(p) else Failure(IO.Error(-p))
+}
+
+@allow_tracked_call
+untracked fun tcpListen(
+  host: String,
+  port: Int,
+  backlog: Int = 128,
+): Result<(Int, Int), IO.Error> {
+  fd = rawTcpListen(host, port, backlog);
+  if (fd < 0) return Failure(IO.Error(-fd));
+  tcpLocalPort(fd) match {
+  | Success(boundPort) -> Success((fd, boundPort))
+  | Failure(err) ->
+    close(fd);
+    Failure(err)
+  }
+}
+
+@allow_tracked_call
+untracked fun tcpAccept(serverFd: Int): Result<mutable IO.File, IO.Error> {
+  fd = rawTcpAccept(serverFd);
+  if (fd >= 0) Success(mutable IO.File(fd)) else Failure(IO.Error(-fd))
+}
+
+@allow_tracked_call
+untracked fun tcpConnect(
+  host: String,
+  port: Int,
+): Result<mutable IO.File, IO.Error> {
+  fd = rawTcpConnect(host, port);
+  if (fd >= 0) Success(mutable IO.File(fd)) else Failure(IO.Error(-fd))
+}
+
+@cpp_extern("SKIP_posix_udp_bind")
+@no_alloc
+private untracked native fun rawUdpBind(host: String, port: Int): Int;
+
+@cpp_extern("SKIP_posix_udp_sendto")
+@no_alloc
+private untracked native fun rawUdpSendTo(
+  fd: Int,
+  host: String,
+  port: Int,
+  buf: readonly Array<UInt8>,
+  len: Int,
+): Int;
+
+@cpp_extern("SKIP_posix_udp_recvfrom")
+@no_alloc
+private untracked native fun rawUdpRecvFrom(
+  fd: Int,
+  buf: mutable Array<UInt8>,
+  cap: Int,
+  peerHostBuf: mutable Array<UInt8>,
+  peerHostCap: Int,
+  peerMetaOut: mutable Array<Int>,
+): Int;
+
+@allow_tracked_call
+untracked fun udpBind(host: String, port: Int): Result<(Int, Int), IO.Error> {
+  fd = rawUdpBind(host, port);
+  if (fd < 0) return Failure(IO.Error(-fd));
+  tcpLocalPort(fd) match {
+  | Success(boundPort) -> Success((fd, boundPort))
+  | Failure(err) ->
+    close(fd);
+    Failure(err)
+  }
+}
+
+@allow_tracked_call
+untracked fun udpSendTo(
+  fd: Int,
+  host: String,
+  port: Int,
+  data: readonly Bytes,
+): Result<Int, IO.Error> {
+  arr = data.collect(Array);
+  n = rawUdpSendTo(fd, host, port, arr, arr.size());
+  if (n >= 0) Success(n) else Failure(IO.Error(-n))
+}
+
+@allow_tracked_call
+untracked fun udpRecvFrom(
+  fd: Int,
+  maxBytes: Int = 65535,
+): Result<(Array<UInt8>, String, Int), IO.Error> {
+  buf = Array::mfill(max(0, maxBytes), UInt8::truncate(0));
+  peerHostBuf = Array::mfill(128, UInt8::truncate(0));
+  peerMeta = Array::mfill(2, 0);
+  n = rawUdpRecvFrom(
+    fd,
+    buf,
+    maxBytes,
+    peerHostBuf,
+    peerHostBuf.size(),
+    peerMeta,
+  );
+  if (n < 0) return Failure(IO.Error(-n));
+  payload = buf.slice(0, n).chill();
+  peerHost = String::fromUtf8(peerHostBuf.slice(0, peerMeta[0]).chill());
+  peerPort = peerMeta[1];
+  Success((payload, peerHost, peerPort))
+}
+
 module end;
