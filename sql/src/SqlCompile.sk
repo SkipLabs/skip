@@ -187,6 +187,16 @@ private fun cgexprUpDepth(e: CGExpr): Int {
   }
 }
 
+fun makeTypedGetFrom(tableIdx: Int, colIdx: Int, ty: P.Type): CGExpr {
+  ty match {
+  | P.INTEGER() -> CIExpr(CIGetFrom(tableIdx, colIdx))
+  | P.FLOAT() -> CFExpr(CFGetFrom(tableIdx, colIdx))
+  | P.TEXT() -> CSExpr(CSGetFrom(tableIdx, colIdx))
+  | P.JSON() -> CJExpr(CJGetFrom(tableIdx, colIdx))
+  | P.SCHEMA() -> CTExpr(CTGetFrom(tableIdx, colIdx))
+  }
+}
+
 mutable class Compiler{
   directMode: Bool,
   options: Options,
@@ -198,6 +208,13 @@ mutable class Compiler{
   mutable aggrVars: mutable Vector<(AggrKind, CGExpr)> = mutable Vector[],
   mutable upDepth: Int = 0,
   mutable other: mutable Vector<SubSelectTask> = mutable Vector[],
+  mutable parentFrom: Array<
+    (DirDescr, ?Array<SKStore.KeyRange<RowKey>>),
+  > = Array[],
+  mutable corrDomIdx: Int = -1,
+  mutable corrExprs: mutable Vector<CGExpr> = mutable Vector[],
+  mutable corrMap: mutable Map<CGExpr, Int> = mutable Map[],
+  mutable ancestorFromSig: Int = 0,
 } {
   static fun create(
     directMode: Bool,
@@ -249,6 +266,17 @@ mutable class Compiler{
     upDepthCopy = this.upDepth;
     isAggrCopy = this.isAggr;
     otherCopy = this.other;
+    parentFromCopy = this.parentFrom;
+    corrDomIdxCopy = this.corrDomIdx;
+    corrExprsCopy = this.corrExprs;
+    corrMapCopy = this.corrMap;
+    ancestorFromSigCopy = this.ancestorFromSig;
+    this.!ancestorFromSig = hash(
+      (
+        ancestorFromSigCopy,
+        parentFromCopy.map(p -> (p.i0.dirName.toString(), p.i1)),
+      ),
+    );
 
     newSubst = mutable Map[];
     for (key => value in this.subst) {
@@ -269,6 +297,9 @@ mutable class Compiler{
     this.!aggrVars = mutable Vector[];
     this.!upDepth = 0;
     this.!other = mutable Vector[];
+    this.!corrExprs = mutable Vector[];
+    this.!corrMap = mutable Map[];
+    this.!corrDomIdx = -1;
 
     isAggr = selectIsAggr(select);
     this.!isAggr = isAggr;
@@ -286,6 +317,10 @@ mutable class Compiler{
     origFrom = this.compileFrom(context, joinFrom);
     (!cond, from) = this.compileJoin(context, origFrom, select.where);
     !select.where = cond;
+    if (!parentFromCopy.isEmpty()) {
+      this.!corrDomIdx = from.size();
+    };
+    this.!parentFrom = from;
     params = this.compileParams(context, select.params, origFrom);
     effects = this.compileSideEffectParams(context, select.params);
     where = this.compileWhere(context, select.where);
@@ -297,9 +332,125 @@ mutable class Compiler{
       !aggr = Some(this.aggrVars.toArray());
     };
 
+    corrArr = this.corrExprs.toArray();
+    corrKinds = corrArr.mapWithIndex((i, ce) -> (i, P.IASC(), ce.getType()));
+    emptyAggrOpt: ?(Array<(AggrKind, CGExpr)>, ?CGExpr, ?CExpr<Int>) = None();
+    havingColIdx = -1;
+    finalKinds: Array<(Int, P.IKind, P.Type)> = Array[];
+    finalNeedUp = this.upDepth > 0;
+    finalCorrDomIdx = -1;
+    parentSig = this.ancestorFromSig;
+
+    if (!corrArr.isEmpty()) {
+      domIdx = this.corrDomIdx;
+      !finalCorrDomIdx = domIdx;
+      domIdStr =
+        selectId.lower +
+        "__dom_" +
+        hash((selectId.lower, corrArr, parentSig));
+      domSchema = corrArr.mapWithIndex((i, ce) ->
+        P.ColumnDefinition{
+          name => P.Name::create(`__corr_${i}`),
+          ty => ce.getType(),
+        }
+      );
+      domDirDescr = DirDescr::create{
+        name => P.Name::create(domIdStr),
+        schema => domSchema,
+        dirName => makeSelectName(domIdStr),
+        alias => None(),
+        isInput => false,
+      };
+      domSelect = CSelect{
+        id => P.Name::create(domIdStr),
+        distinct => true,
+        params => corrArr,
+        effects => Array[],
+        sets => Array[],
+        aggr => None(),
+        kinds => corrKinds,
+        from => parentFromCopy,
+        where => None(),
+        groupBy => None(),
+        having => None(),
+        orderBy => None(),
+        limit => None(),
+        rest => List.Nil(),
+        needUp => false,
+        directMode => false,
+        format => SKStore.OSQL(),
+        other => Array[],
+      };
+      !from = from.concat(Array[(domDirDescr, None())]);
+      corrColExprs = corrArr.mapWithIndex((i, ce) ->
+        makeTypedGetFrom(domIdx, i, ce.getType())
+      );
+      aggr match {
+      | None() ->
+        !params = corrColExprs.concat(params);
+        !finalKinds = corrKinds
+      | Some(aggrArr) ->
+        aggrStart = aggrArr.size();
+        !aggr = Some(
+          aggrArr.concat(corrColExprs.map(ce -> ((Noop() : AggrKind), ce))),
+        );
+        corrGb = corrArr.mapWithIndex((i, ce) ->
+          (CGBCol(aggrStart + i, ce.getType()) : CGroupByElt)
+        );
+        corrParamCols = corrArr.mapWithIndex((i, ce) ->
+          makeTypedGetFrom(0, aggrStart + i, ce.getType())
+        );
+        if (groupBy is None()) {
+          paramOpt = if (params.size() == 1) Some(params[0]) else None();
+          !emptyAggrOpt = Some((aggrArr, paramOpt, having));
+          having match {
+          | Some(h) ->
+            !havingColIdx = corrParamCols.size() + params.size();
+            !params = params.concat(Array[CIExpr(h)]);
+            !having = None()
+          | None() -> void
+          }
+        };
+        !groupBy = groupBy match {
+        | None() -> Some(corrGb)
+        | Some(gb) -> Some(corrGb.concat(gb))
+        };
+        !params = corrParamCols.concat(params);
+        !finalKinds = corrKinds
+      };
+      allOther = mutable Vector<SubSelectTask>[SubSelect(domSelect)];
+      for (t in this.other) {
+        patched = t match {
+        | SubSelect(child) ->
+          childOther = child.other.map(ct ->
+            ct match {
+            | SubSelect(ds) if (ds.needUp && ds.id.lower.contains("__dom_")) ->
+              SubSelect(
+                ds with {
+                  from => ds.from.concat(Array[(domDirDescr, None())]),
+                  needUp => false,
+                },
+              )
+            | _ -> ct
+            }
+          );
+          SubSelect(child with {other => childOther})
+        | _ -> t
+        };
+        allOther.push(patched)
+      };
+      this.!other = allOther;
+      !finalNeedUp = false
+    };
+
     cselect = CSelect{
       id => P.Name::create(
         selectId.lower +
+          (if (corrArr.isEmpty()) {
+            ""
+          } else {
+            "__c" + hash((corrArr, parentSig)).toString()
+          }) +
           (if (this.options.reactive) "" else params.hash().toString()),
       ),
       distinct => select.distinct,
@@ -311,17 +462,21 @@ mutable class Compiler{
       where => if (where is Some(CILiteral(1))) None() else where,
       groupBy,
       having,
-      needUp => this.upDepth > 0,
+      needUp => finalNeedUp,
       other => this.other.toArray(),
       format => SKStore.OSQL(),
       directMode => false,
       rest => List.Nil(),
-      kinds => Array[],
+      kinds => finalKinds,
       orderBy => None(),
       limit => None(),
+      corrExprs => corrArr,
+      corrDomIdx => finalCorrDomIdx,
+      emptyAggr => emptyAggrOpt,
+      havingColIdx,
     };
 
-    childUpDepth = this.upDepth;
+    childUpDepth = if (finalNeedUp) this.upDepth else 0;
     this.!subst = substCopy;
     this.!ambiguous = ambiguousCopy;
     this.!aggrVars = aggrVarsCopy;
@@ -332,6 +487,11 @@ mutable class Compiler{
     };
     this.!isAggr = isAggrCopy;
     this.!other = otherCopy;
+    this.!parentFrom = parentFromCopy;
+    this.!corrDomIdx = corrDomIdxCopy;
+    this.!corrExprs = corrExprsCopy;
+    this.!corrMap = corrMapCopy;
+    this.!ancestorFromSig = ancestorFromSigCopy;
 
     cselect
   }
@@ -434,15 +594,25 @@ mutable class Compiler{
     );
     limit = this.compileLimit(context, select.limit);
 
-    kinds = orderBy match {
-    | None() ->
-      i = 0;
-      core.params.map(param -> {
-        result = (i, P.IASC(), param.getType());
-        !i = i + 1;
-        result
-      })
-    | Some(ekinds) -> computeKinds(core.params, ekinds)
+    kinds = if (!core.corrExprs.isEmpty()) {
+      if (orderBy is Some _ || limit is Some _) {
+        error(
+          this.pos,
+          "LIMIT and ORDER BY in correlated subqueries are not supported",
+        )
+      };
+      core.kinds
+    } else {
+      orderBy match {
+      | None() ->
+        i = 0;
+        core.params.map(param -> {
+          result = (i, P.IASC(), param.getType());
+          !i = i + 1;
+          result
+        })
+      | Some(ekinds) -> computeKinds(core.params, ekinds)
+      }
     };
 
     rest = this.compileRest(context, core.params, select.rest);
@@ -1039,21 +1209,130 @@ mutable class Compiler{
     }
   }
 
-  private mutable fun hoistSubquery(cselect: CSelect): CSelect {
-    if (!cselect.needUp) {
+  private mutable fun hoistSubquery(
+    cselect: CSelect,
+    includeValInKey: Bool = false,
+  ): CSelect {
+    if (!cselect.corrExprs.isEmpty()) {
+      rewroteCorr = false;
+      resolvedCorrExprs = cselect.corrExprs.map(ce -> {
+        unwrappedOpt = ce match {
+        | CIExpr(CUp(inner)) -> Some(CIExpr(inner))
+        | CFExpr(CUp(inner)) -> Some(CFExpr(inner))
+        | CSExpr(CUp(inner)) -> Some(CSExpr(inner))
+        | CJExpr(CUp(inner)) -> Some(CJExpr(inner))
+        | CTExpr(CUp(inner)) -> Some(CTExpr(inner))
+        | _ -> None()
+        };
+        unwrappedOpt match {
+        | Some(innerCG) if (this.corrDomIdx >= 0) ->
+          !rewroteCorr = true;
+          colIdx = this.corrMap.maybeGet(innerCG) match {
+          | Some(idx) -> idx
+          | None() ->
+            idx = this.corrExprs.size();
+            this.corrExprs.push(innerCG);
+            this.corrMap![innerCG] = idx;
+            idx
+          };
+          makeTypedGetFrom(this.corrDomIdx, colIdx, innerCG.getType())
+        | _ -> ce
+        }
+      });
+      subOther = if (rewroteCorr) {
+        cselect.other.map(t ->
+          t match {
+          | SubSelect(ds) if (ds.id.lower.contains("__dom_")) ->
+            SubSelect(ds with {params => resolvedCorrExprs, needUp => true})
+          | _ -> t
+          }
+        )
+      } else {
+        cselect.other
+      };
+      lookupCorrExprs = if (this.isAggr) {
+        resolvedCorrExprs.map(ce -> {
+          slot = this.aggrVars.size();
+          this.aggrVars.push((Noop(), ce));
+          makeTypedGetFrom(0, slot, ce.getType())
+        })
+      } else {
+        resolvedCorrExprs
+      };
+      // If the correlated subquery also had an internal GROUP BY beyond the
+      // correlation columns, add a SubIndexBy pass so the final directory is
+      // keyed strictly by the correlation columns.
+      needsReindex = cselect.groupBy match {
+      | Some(gb) -> gb.size() > cselect.corrExprs.size()
+      | None() -> false
+      };
+      valIdx = cselect.corrExprs.size();
+      subKinds = if (
+        includeValInKey &&
+        cselect.emptyAggr is None() &&
+        cselect.params.size() > valIdx
+      ) {
+        cselect.kinds.concat(
+          Array[(valIdx, P.IASC(), cselect.params[valIdx].getType())],
+        )
+      } else {
+        cselect.kinds
+      };
+      subId = if (includeValInKey) {
+        P.Name::create(cselect.id.lower + "__in")
+      } else {
+        cselect.id
+      };
+      subSelect = cselect with {
+        id => subId,
+        kinds => subKinds,
+        needUp => false,
+        other => subOther,
+      };
+      this.other.push(SubSelect(subSelect));
+      finalSelect = if (needsReindex) {
+        idxId = subSelect.id.lower + "__idx";
+        this.other.push(
+          SubIndexBy{
+            srcId => subSelect.id.lower,
+            srcDirName => makeSelectName(subSelect.id.lower),
+            corrKinds => subKinds,
+            childId => idxId,
+            childName => makeSelectName(idxId),
+          },
+        );
+        subSelect with {
+          id => P.Name::create(idxId),
+          corrExprs => lookupCorrExprs,
+          other => Array[],
+        }
+      } else {
+        subSelect with {corrExprs => lookupCorrExprs, other => Array[]}
+      };
+      // For correlated IN subqueries without emptyAggr, also build a corrKey-only
+      // index so nullable left operands (`NULL IN (empty)`) can check per-group
+      // emptiness in O(1) with exact reactive dependency tracking.
+      if (includeValInKey && cselect.emptyAggr is None()) {
+        corrOnlyKinds = cselect.corrExprs.mapWithIndex((i, ce) ->
+          (i, P.IASC(), ce.getType())
+        );
+        existsId = finalSelect.id.lower + "__exists";
+        this.other.push(
+          SubIndexBy{
+            srcId => subSelect.id.lower,
+            srcDirName => makeSelectName(subSelect.id.lower),
+            corrKinds => corrOnlyKinds,
+            childId => existsId,
+            childName => makeSelectName(existsId),
+          },
+        )
+      };
+      finalSelect
+    } else if (!cselect.needUp) {
       this.other.push(SubSelect(cselect));
       cselect
-    } else if (!cselect.other.isEmpty()) {
-      remaining = mutable Vector[];
-      for (task in cselect.other) {
-        task match {
-        | SubSelect(c) if (!c.needUp) -> this.other.push(task)
-        | _ -> remaining.push(task)
-        }
-      };
-      cselect with {other => remaining.toArray()}
     } else {
-      cselect
+      error(this.pos, "Correlated subquery in this position is not supported")
     }
   }
 
@@ -1118,18 +1397,37 @@ mutable class Compiler{
         if (d > this.upDepth) {
           this.!upDepth = d
         };
+        unwrappedOpt = e match {
+        | CIExpr(CUp(inner)) -> Some(CIExpr(inner))
+        | CFExpr(CUp(inner)) -> Some(CFExpr(inner))
+        | CSExpr(CUp(inner)) -> Some(CSExpr(inner))
+        | CJExpr(CUp(inner)) -> Some(CJExpr(inner))
+        | CTExpr(CUp(inner)) -> Some(CTExpr(inner))
+        | _ -> None()
+        };
+        resolved = unwrappedOpt match {
+        | Some(innerCG) ->
+          if (this.corrDomIdx >= 0) {
+            colIdx = this.corrMap.maybeGet(innerCG) match {
+            | Some(idx) -> idx
+            | None() ->
+              idx = this.corrExprs.size();
+              this.corrExprs.push(innerCG);
+              this.corrMap![innerCG] = idx;
+              idx
+            };
+            makeTypedGetFrom(this.corrDomIdx, colIdx, innerCG.getType())
+          } else {
+            e
+          }
+        | None() -> e
+        };
         if (this.isAggr) {
           slot = this.aggrVars.size();
-          this.aggrVars.push((Noop(), e));
-          e.getType() match {
-          | P.INTEGER() -> CIExpr(CIGetFrom(0, slot))
-          | P.FLOAT() -> CFExpr(CFGetFrom(0, slot))
-          | P.TEXT() -> CSExpr(CSGetFrom(0, slot))
-          | P.JSON() -> CJExpr(CJGetFrom(0, slot))
-          | P.SCHEMA() -> CTExpr(CTGetFrom(0, slot))
-          }
+          this.aggrVars.push((Noop(), resolved));
+          makeTypedGetFrom(0, slot, resolved.getType())
         } else {
-          e
+          resolved
         }
       }
 
@@ -1277,11 +1575,13 @@ mutable class Compiler{
       result
     | P.Subquery(select @ P.Select _) ->
       cselect = this.compileSelect(context, select, genSelectId(select), false);
-      if (cselect.params.size() != 1) {
+      valIdx = cselect.corrExprs.size();
+      extraCols = if (cselect.havingColIdx >= 0) 1 else 0;
+      if (cselect.params.size() - valIdx - extraCols != 1) {
         error(this.pos, "Invalid type for inner SELECT");
       };
       !cselect = this.hoistSubquery(cselect);
-      cselect.params[0].getType() match {
+      cselect.params[valIdx].getType() match {
       | P.INTEGER() -> CIExpr(CIQuery(cselect))
       | P.FLOAT() -> CFExpr(CFQuery(cselect))
       | P.TEXT() -> CSExpr(CSQuery(cselect))
@@ -1297,11 +1597,65 @@ mutable class Compiler{
 
     | e @ P.In(_, _, true) ->
       this.compileExpr(context, P.UnOp(P.UnaryNot(), e with {negated => false}))
-    | P.In(e, P.InSelect(sel), negated) ->
-      this.compileExpr(
-        context,
-        P.In(e, P.InList(Array[P.Subquery(sel)]), negated),
-      )
+    | P.In(e, P.InSelect(sel), false) ->
+      cselect = this.compileSelect(context, sel, genSelectId(sel), false);
+      valIdx = cselect.corrExprs.size();
+      extraCols = if (cselect.havingColIdx >= 0) 1 else 0;
+      if (cselect.params.size() - valIdx - extraCols != 1) {
+        error(this.pos, "Invalid type for inner SELECT");
+      };
+      ce = this.compileExpr(context, e);
+      (ce, cselect.params[valIdx].getType()) match {
+      | (CGNull(), _) ->
+        !cselect = this.hoistSubquery(cselect);
+        CIExpr(CIf(CExists(cselect), CNull(), CILiteral(0)))
+      | (CIExpr(ie), P.INTEGER()) ->
+        !cselect = this.hoistSubquery(cselect, true);
+        CIExpr(CIIn(ie, Array[CIQuery(cselect)]))
+      | (CIExpr(ie), P.FLOAT()) ->
+        !cselect = this.hoistSubquery(cselect, true);
+        CIExpr(CFIn(CFICast(ie), Array[CFQuery(cselect)]))
+      | (CFExpr(fe), P.INTEGER()) ->
+        newParams = cselect.params.mapWithIndex((idx, p) ->
+          if (idx == valIdx) {
+            p match {
+            | CIExpr(pie) -> CFExpr(CFICast(pie))
+            | _ -> p
+            }
+          } else {
+            p
+          }
+        );
+        newKinds = cselect.kinds.map(k ->
+          if (k.i0 == valIdx) (k.i0, k.i1, P.FLOAT()) else k
+        );
+        newEmptyAggr = cselect.emptyAggr.map(ea -> {
+          (aggrs, projOpt, havingOpt) = ea;
+          newProjOpt = projOpt.map(p ->
+            p match {
+            | CIExpr(pie) -> CFExpr(CFICast(pie))
+            | other -> other
+            }
+          );
+          (aggrs, newProjOpt, havingOpt)
+        });
+        !cselect = cselect with {
+          id => P.Name::create(cselect.id.lower + "__f"),
+          params => newParams,
+          kinds => newKinds,
+          emptyAggr => newEmptyAggr,
+          isNoop => false,
+        };
+        !cselect = this.hoistSubquery(cselect, true);
+        CIExpr(CFIn(fe, Array[CFQuery(cselect)]))
+      | (CFExpr(fe), P.FLOAT()) ->
+        !cselect = this.hoistSubquery(cselect, true);
+        CIExpr(CFIn(fe, Array[CFQuery(cselect)]))
+      | (CSExpr(se), P.TEXT()) ->
+        !cselect = this.hoistSubquery(cselect, true);
+        CIExpr(CSIn(se, Array[CSQuery(cselect)]))
+      | _ -> error(this.pos, "Incompatible types: IN")
+      }
     | P.In(e, P.InList(arr), false) ->
       this.compileExpr(context, e) match {
       | CGNull() -> CGNull()
@@ -2673,7 +3027,7 @@ fun hasAggr(expr: P.Expr): Bool {
       } else {
         false
       }
-  | P.In(_, P.InSelect _, _) -> invariant_violation("IN SELECT not implemented")
+  | P.In(e, P.InSelect _, _) -> hasAggr(e)
   | P.BinOp(_, e1, e2)
   | P.Like(e1, e2, _, _) ->
     hasAggr(e1) || hasAggr(e2)

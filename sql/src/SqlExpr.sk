@@ -52,6 +52,7 @@ class ExprEvaluator(
   entries: Array<Row>,
   tables: Array<(DirDescr, ?Array<SKStore.KeyRange<SKStore.Key>>)>,
   up: ?ExprEvaluator,
+  subDirs: Map<String, SKStore.DirName> = Map[],
 ) {
   fun toString(): String {
     inspect(this).toString()
@@ -61,25 +62,214 @@ class ExprEvaluator(
     context: mutable SKStore.Context,
     select: CSelect,
   ): SKStore.EagerDir {
-    dirOpt = if (!select.needUp && !(context.canReuse is SKStore.CRNever())) {
-      context.unsafeMaybeGetEagerDir(uncorrelatedSelectDirName(select))
-    } else {
-      None()
-    };
-    dirOpt match {
+    invariant(!select.needUp);
+    dirName = this.subDirs.maybeGet(select.id.lower) match {
     | Some(d) -> d
-    | None() ->
-      sdir = evalSelect(
-        context,
-        select,
-        if (select.needUp) Some(this) else None(),
+    | None() -> uncorrelatedSelectDirName(select)
+    };
+    context.unsafeGetEagerDir(dirName)
+  }
+
+  private static fun rowPassesHaving(select: CSelect, row: RowValues): Bool {
+    if (select.havingColIdx < 0) return true;
+    row.getInt(select.havingColIdx) match {
+    | Some(n) -> n != 0
+    | None() -> false
+    }
+  }
+
+  private fun evalEmptyAggr(
+    context: mutable SKStore.Context,
+    select: CSelect,
+    corrVals: Array<?CValue>,
+  ): ?(?AValue<CValue>) {
+    select.emptyAggr match {
+    | None() -> None()
+    | Some((aggrs, paramExprOpt, havingOpt)) ->
+      emptyEntry = RowValues::create(
+        aggrs.map(x ->
+          x.i0 match {
+          | Count(_) -> Some(CInt(0))
+          | Noop() ->
+            x.i1 match {
+            | CIExpr(CIGetFrom(t, c)) if (t == select.corrDomIdx) -> corrVals[c]
+            | CFExpr(CFGetFrom(t, c)) if (t == select.corrDomIdx) -> corrVals[c]
+            | CSExpr(CSGetFrom(t, c)) if (t == select.corrDomIdx) -> corrVals[c]
+            | CJExpr(CJGetFrom(t, c)) if (t == select.corrDomIdx) -> corrVals[c]
+            | CTExpr(CTGetFrom(t, c)) if (t == select.corrDomIdx) -> corrVals[c]
+            | _ -> None()
+            }
+          | _ -> None()
+          }
+        ),
+        1,
       );
-      dir = context.unsafeGetEagerDir(sdir.dirName);
-      if (!select.isNoop && dir.getTime().value > 0) {
-        !dir = dir.reverseTime();
-        context.setDir(dir);
+      emptyEval = ExprEvaluator(
+        Array[emptyEntry],
+        Array[],
+        None(),
+        this.subDirs,
+      );
+      passesHaving = havingOpt match {
+      | None() -> true
+      | Some(h) ->
+        emptyEval.evalCIExpr(context, h) match {
+        | ADef(n) -> n != 0
+        | _ -> false
+        }
       };
-      dir
+      if (!passesHaving) {
+        None()
+      } else {
+        Some(paramExprOpt.map(p -> emptyEval.evalCGExpr(context, p)))
+      }
+    }
+  }
+
+  private fun evalCorrKey(
+    context: mutable SKStore.Context,
+    select: CSelect,
+  ): ?(Array<?CValue>, RowKey) {
+    vals = mutable Vector<?CValue>[];
+    for (ce in select.corrExprs) {
+      this.evalCGExpr(context, ce) match {
+      | ADef(v) -> vals.push(Some(v))
+      | ANull() -> vals.push(None())
+      | AUndef() -> return None()
+      | ASuccess() -> unexpectedSideEffect()
+      }
+    };
+    valsArr = vals.toArray();
+    kinds = select.corrExprs.mapWithIndex((i, ce) ->
+      (i, P.IASC(), ce.getType())
+    );
+    Some((valsArr, RowKey::create(RowValues::create(valsArr, 1), kinds)))
+  }
+
+  private fun evalInQueryNull(
+    context: mutable SKStore.Context,
+    query: CSelect,
+  ): AValue<Int> {
+    if (query.corrExprs.isEmpty()) {
+      dir = this.evalSubqueryDir(context, query);
+      return if (dir.size(context) == 0) ADef(0) else ANull()
+    };
+    this.evalCorrKey(context, query) match {
+    | None() -> AUndef()
+    | Some((corrVals, corrKey)) ->
+      if (query.emptyAggr is Some _) {
+        dir = this.evalSubqueryDir(context, query);
+        files = dir.getArray(context, corrKey);
+        if (files.size() > 0) {
+          return if (
+            static::rowPassesHaving(query, RowValues::type(files[0]))
+          ) {
+            ANull()
+          } else {
+            ADef(0)
+          }
+        };
+        return this.evalEmptyAggr(context, query, corrVals) match {
+        | Some(_) -> ANull()
+        | None() -> ADef(0)
+        }
+      };
+      existsQuery = query with {
+        id => P.Name::create(query.id.lower + "__exists"),
+      };
+      existsDir = this.evalSubqueryDir(context, existsQuery);
+      if (existsDir.getArray(context, corrKey).size() == 0) {
+        ADef(0)
+      } else {
+        ANull()
+      }
+    }
+  }
+
+  private fun evalInQuery(
+    context: mutable SKStore.Context,
+    query: CSelect,
+    targetVal: CValue,
+  ): AValue<Int> {
+    dir = this.evalSubqueryDir(context, query);
+    invariant(query.orderBy is None());
+    if (query.corrExprs.isEmpty()) {
+      invariant(query.params.size() == 1);
+      if (query.aggr is Some _ && query.groupBy is None()) {
+        if (dir.size(context) == 0) return ADef(0);
+        keys = dir.keys();
+        if (keys.size() == 0) return ADef(0);
+        files = dir.getArray(context, keys.min().fromSome());
+        if (files.size() == 0) return ADef(0);
+        row = RowValues::type(files[0]);
+        return row.getValue(0) match {
+        | Some(v) -> ADef(btoi(v == targetVal))
+        | None() -> ANull()
+        }
+      };
+      valType = query.params[0].getType();
+      kinds = Array[(0, P.IASC(), valType)];
+      row = RowValues::create(Array[Some(targetVal)], 1);
+      if (dir.getArray(context, RowKey::create(row, kinds)).size() != 0) {
+        return ADef(1)
+      };
+      nullRow = RowValues::create(Array[None()], 1);
+      if (dir.getArray(context, RowKey::create(nullRow, kinds)).size() != 0) {
+        return ANull()
+      };
+      ADef(0)
+    } else {
+      valIdx = query.corrExprs.size();
+      extraCols = if (query.havingColIdx >= 0) 1 else 0;
+      invariant(query.params.size() - valIdx - extraCols == 1);
+      this.evalCorrKey(context, query) match {
+      | None() -> AUndef()
+      | Some((corrVals, corrKey)) ->
+        if (query.emptyAggr is Some _) {
+          files = dir.getArray(context, corrKey);
+          if (files.size() > 0) {
+            row = RowValues::type(files[0]);
+            if (!static::rowPassesHaving(query, row)) {
+              return ADef(0)
+            };
+            return row.getValue(valIdx) match {
+            | Some(v) -> ADef(btoi(v == targetVal))
+            | None() -> ANull()
+            }
+          };
+          return this.evalEmptyAggr(context, query, corrVals) match {
+          | Some(Some(ADef(v))) -> ADef(btoi(v == targetVal))
+          | Some(Some(ANull())) -> ANull()
+          | _ -> ADef(0)
+          }
+        };
+        kinds = query.corrExprs
+          .mapWithIndex((i, ce) -> (i, P.IASC(), ce.getType()))
+          .concat(Array[(valIdx, P.IASC(), query.params[valIdx].getType())]);
+        allVals = corrVals.concat(Array[Some(targetVal)]);
+        if (
+          dir
+            .getArray(
+              context,
+              RowKey::create(RowValues::create(allVals, 1), kinds),
+            )
+            .size() != 0
+        ) {
+          return ADef(1)
+        };
+        nullVals = corrVals.concat(Array[None()]);
+        if (
+          dir
+            .getArray(
+              context,
+              RowKey::create(RowValues::create(nullVals, 1), kinds),
+            )
+            .size() != 0
+        ) {
+          return ANull()
+        };
+        ADef(0)
+      }
     }
   }
 
@@ -685,8 +875,34 @@ class ExprEvaluator(
 
     | CExists(select) ->
       dir = this.evalSubqueryDir(context, select);
-      size = dir.size(context);
-      ADef(if (size > 0) 1 else 0)
+      if (select.corrExprs.isEmpty()) {
+        size = dir.size(context);
+        ADef(if (size > 0) 1 else 0)
+      } else {
+        this.evalCorrKey(context, select) match {
+        | None() -> AUndef()
+        | Some((corrVals, key)) ->
+          files = dir.getArray(context, key);
+          if (files.size() > 0) {
+            ADef(
+              if (
+                files.any(f ->
+                  static::rowPassesHaving(select, RowValues::type(f))
+                )
+              ) {
+                1
+              } else {
+                0
+              },
+            )
+          } else {
+            this.evalEmptyAggr(context, select, corrVals) match {
+            | Some(_) -> ADef(1)
+            | None() -> ADef(0)
+            }
+          }
+        }
+      }
 
     | CCoalesce(el) ->
       for (e in el) {
@@ -861,16 +1077,11 @@ class ExprEvaluator(
       };
       v = this.evalCIExpr(context, vExpr) match {
       | ASuccess() -> unexpectedSideEffect()
-      | ANull() -> return ANull()
+      | ANull() -> return this.evalInQueryNull(context, query)
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      dir = this.evalSubqueryDir(context, query);
-      invariant(query.orderBy is None());
-      invariant(query.params.size() == 1);
-      row = RowValues::create(Array[Some(CInt(v))], 1);
-      kinds = Array[(0, P.IASC(), P.TEXT())];
-      ADef(btoi(dir.getArray(context, RowKey::create(row, kinds)).size() != 0))
+      this.evalInQuery(context, query, CInt(v))
 
     | CIIn(vExpr, set) ->
       v = this.evalCIExpr(context, vExpr);
@@ -899,16 +1110,11 @@ class ExprEvaluator(
       };
       v = this.evalCFExpr(context, vExpr) match {
       | ASuccess() -> unexpectedSideEffect()
-      | ANull() -> return ANull()
+      | ANull() -> return this.evalInQueryNull(context, query)
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      dir = this.evalSubqueryDir(context, query);
-      invariant(query.orderBy is None());
-      invariant(query.params.size() == 1);
-      row = RowValues::create(Array[Some(CFloat(v))], 1);
-      kinds = Array[(0, P.IASC(), P.TEXT())];
-      ADef(btoi(dir.getArray(context, RowKey::create(row, kinds)).size() != 0))
+      this.evalInQuery(context, query, CFloat(v))
 
     | CFIn(vExpr, set) ->
       v = this.evalCFExpr(context, vExpr);
@@ -937,16 +1143,11 @@ class ExprEvaluator(
       };
       v = this.evalCSExpr(context, vExpr) match {
       | ASuccess() -> unexpectedSideEffect()
-      | ANull() -> return ANull()
+      | ANull() -> return this.evalInQueryNull(context, query)
       | ADef(x) -> x
       | AUndef() -> return AUndef()
       };
-      dir = this.evalSubqueryDir(context, query);
-      invariant(query.orderBy is None());
-      invariant(query.params.size() == 1);
-      row = RowValues::create(Array[Some(CString(v))], 1);
-      kinds = Array[(0, P.IASC(), P.TEXT())];
-      ADef(btoi(dir.getArray(context, RowKey::create(row, kinds)).size() != 0))
+      this.evalInQuery(context, query, CString(v))
 
     | CSIn(vExpr, set) ->
       v = this.evalCSExpr(context, vExpr);
@@ -1019,6 +1220,28 @@ class ExprEvaluator(
     select: CSelect,
   ): AValue<CValue> {
     dir = this.evalSubqueryDir(context, select);
+    if (!select.corrExprs.isEmpty()) {
+      this.evalCorrKey(context, select) match {
+      | None() -> return AUndef()
+      | Some((corrVals, key)) ->
+        files = dir.getArray(context, key);
+        if (files.size() == 0) {
+          return this.evalEmptyAggr(context, select, corrVals) match {
+          | Some(Some(v)) -> v
+          | _ -> ANull()
+          }
+        };
+        row = RowValues::type(files[0]);
+        if (!static::rowPassesHaving(select, row)) {
+          return ANull()
+        };
+        valIdx = select.corrExprs.size();
+        return row.getValue(valIdx) match {
+        | None() -> ANull()
+        | Some(x) -> ADef(x)
+        }
+      }
+    };
     if (dir.size(context) == 0) {
       return ANull();
     };
@@ -1176,16 +1399,6 @@ fun matching(text: String, pat: Pattern): Bool {
     }
   };
   idx == subs.size()
-}
-
-module end;
-
-module SKStore;
-
-extension base class EagerDir {
-  fun reverseTime(): this {
-    this with {timeStack => -this.timeStack}
-  }
 }
 
 module end;

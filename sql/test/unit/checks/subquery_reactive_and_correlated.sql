@@ -62,3 +62,93 @@ select id, cnt from v_corr_with_join order by id;
 insert into lj values (2, 200);
 insert into rj values (2, 40);
 select id, cnt from v_corr_with_join order by id;
+
+create table nums(grp integer, v integer);
+create table thresh(grp integer, t integer);
+insert into thresh values (1, 10), (2, 5), (3, 100);
+insert into nums values (1, 3), (1, 7), (1, 20), (2, 10);
+create reactive view v_corr_ineq_aggr as
+  select thresh.grp,
+         (select count(*) from nums n where n.grp = thresh.grp and n.v < thresh.t) as cnt_lt,
+         coalesce((select sum(n.v) from nums n where n.grp = thresh.grp and n.v < thresh.t), -1) as sum_lt,
+         exists (select 1 from nums n where n.grp = thresh.grp and n.v < thresh.t) as has_lt
+  from thresh;
+select grp, cnt_lt, sum_lt, has_lt from v_corr_ineq_aggr order by grp;
+insert into nums values (2, 2), (3, 50);
+select grp, cnt_lt, sum_lt, has_lt from v_corr_ineq_aggr order by grp;
+delete from nums where grp = 1 and v < 10;
+select grp, cnt_lt, sum_lt, has_lt from v_corr_ineq_aggr order by grp;
+
+create reactive view v_corr_in as
+  select thresh.grp
+  from thresh
+  where thresh.t in (select n.v from nums n where n.grp = thresh.grp);
+select grp from v_corr_in order by grp;
+insert into nums values (1, 10);
+select grp from v_corr_in order by grp;
+
+create reactive view v_outer_groupby_corr as
+  select nums.grp,
+         count(*) as outer_cnt,
+         (select count(*) from thresh th where th.grp = nums.grp) as th_cnt
+  from nums
+  group by nums.grp;
+select grp, outer_cnt, th_cnt from v_outer_groupby_corr order by grp;
+
+create table probes(grp integer);
+insert into probes values (1), (99);
+create reactive view v_empty_aggr_edge_cases as
+  select p.grp,
+         (0 in (select count(*) from nums n where n.grp = p.grp)) as zero_in_cnt,
+         coalesce((select count(*) from nums n where n.grp = p.grp having count(*) = 0), -1) as having_zero_scalar,
+         exists (select count(*) from nums n where n.grp = p.grp having count(*) = 0) as having_zero_exists,
+         (0 in (select count(*) from nums n where n.grp = p.grp having count(*) = 0)) as having_zero_in,
+         exists (select count(*), max(n.v) from nums n where n.grp = p.grp) as multicol_exists
+  from probes p;
+select grp, zero_in_cnt, having_zero_scalar, having_zero_exists, having_zero_in, multicol_exists
+from v_empty_aggr_edge_cases order by grp;
+
+create table outer_a(id integer);
+create table outer_b(id integer);
+insert into outer_a values (1);
+insert into outer_b values (2);
+create reactive view v_nested_a as
+  select x.id,
+         (select (select max(t.x) from leaf_vals t where t.k = x.id) from anchor a) as mx
+  from outer_a x;
+create reactive view v_nested_b as
+  select x.id,
+         (select (select max(t.x) from leaf_vals t where t.k = x.id) from anchor a) as mx
+  from outer_b x;
+select id, mx from v_nested_a order by id;
+select id, mx from v_nested_b order by id;
+
+create table empty_tbl(v integer);
+select coalesce(null in (select v from empty_tbl), -1), coalesce(null in (select id from outer_a), -1);
+
+create table null_probes(k integer, x integer);
+insert into null_probes values (1, null), (99, null);
+select k,
+       coalesce(x in (select v from empty_tbl), -1),
+       coalesce(x not in (select v from empty_tbl), -1),
+       coalesce(x in (select id from outer_a), -1),
+       coalesce(x in (select n.v from nums n where n.grp = null_probes.k), -1),
+       coalesce(x not in (select n.v from nums n where n.grp = null_probes.k), -1)
+from null_probes order by k;
+
+select (1.0 in (select id from outer_a)), (1.5 in (select id from outer_a)), (1.0 in (select count(*) from outer_a));
+
+select p.grp, (0.0 in (select count(*) from empty_tbl e where e.v = p.grp)), (select count(*) + (select 7) from empty_tbl e where e.v = p.grp) from probes p order by grp;
+
+select (select id from outer_a), (1 in (select id from outer_a)), (1.0 in (select id from outer_a));
+
+create reactive view v_corr_in_dup1 as
+  select thresh.grp
+  from thresh
+  where thresh.t in (select n.v from nums n where n.grp = thresh.grp);
+create reactive view v_corr_in_dup2 as
+  select thresh.grp
+  from thresh
+  where thresh.t in (select n.v from nums n where n.grp = thresh.grp);
+select grp from v_corr_in_dup1 order by grp;
+select grp from v_corr_in_dup2 order by grp;

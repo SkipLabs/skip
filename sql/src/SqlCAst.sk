@@ -285,6 +285,13 @@ base class SubSelectTask uses Equality {
     joinKind: P.JoinKind,
     onlyLeftValues: Bool = false,
   }
+  | SubIndexBy{
+    srcId: String,
+    srcDirName: SKStore.DirName,
+    corrKinds: Array<(Int, P.IKind, P.Type)>,
+    childId: String,
+    childName: SKStore.DirName,
+  }
 }
 
 class CSelect{
@@ -307,6 +314,10 @@ class CSelect{
   directMode: Bool,
   format: SKStore.OutputFormat,
   other: Array<SubSelectTask>,
+  corrExprs: Array<CGExpr> = Array[],
+  corrDomIdx: Int = -1,
+  emptyAggr: ?(Array<(AggrKind, CGExpr)>, ?CGExpr, ?CExpr<Int>) = None(),
+  havingColIdx: Int = -1,
 } uses Equality
 
 class CJoin{
