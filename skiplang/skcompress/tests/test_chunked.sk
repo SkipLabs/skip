@@ -1,0 +1,109 @@
+module alias T = SKTest;
+module alias C = SKCompress;
+
+module ChunkedGzipTests;
+
+private fun makeSampleBuffer(n: Int): Array<UInt8> {
+  state = 0x51A7F00D;
+  Array::fillBy(n, i -> {
+    // Mix structured runs with pseudo-random bytes so FastCDC finds natural
+    // boundaries and DEFLATE still gets real compression.
+    if (i.and(3) == 0) {
+      !state = (state * 1103515245 + 12345).and(0x7FFFFFFF);
+    };
+    UInt8::truncate(state.ushr(16).and(0x3F) + 48)
+  })
+}
+
+@test
+fun test_chunked_gzip_update_cutoff_and_random_access(): void {
+  c0 = "chunk 0: header metadata\n".repeat(20).bytes().toArray();
+  c1 = "chunk 1: body section A\n".repeat(20).bytes().toArray();
+  c2 = "chunk 2: body section B\n".repeat(20).bytes().toArray();
+
+  cg = C.ChunkedGzip::compress(Array[c0, c1, c2], 6);
+  T.expectEq(cg.chunkCount(), 3);
+  T.expectEq(cg.uncompressedSize(), c0.size() + c1.size() + c2.size());
+
+  // Standard multi-member gzip output decompresses as one stream.
+  gzBytes = cg.toGzipBytes();
+  T.expectEq(C.gzipDecompress(gzBytes).fromSuccess(), c0.concat(c1).concat(c2));
+
+  // Random access single chunk decompression.
+  T.expectEq(cg.decompressChunk(1).fromSuccess(), c1);
+
+  // Updating with identical content hits cutoff (no recompression).
+  (cgSame, recompressed0) = cg.updateChunk(1, c1);
+  T.expectFalse(recompressed0);
+  T.expectEq(cgSame, cg);
+
+  // Updating chunk 1 with new content recompresses only chunk 1.
+  c1New = "chunk 1: UPDATED section A!\n".repeat(20).bytes().toArray();
+  (cg2, recompressed1) = cg.updateChunk(1, c1New);
+  T.expectTrue(recompressed1);
+  T.expectEq(cg2.chunks[0], cg.chunks[0]);
+  T.expectEq(cg2.chunks[2], cg.chunks[2]);
+  T.expectEq(
+    C.gzipDecompress(cg2.toGzipBytes()).fromSuccess(),
+    c0.concat(c1New).concat(c2),
+  );
+
+  // Insert and remove chunks.
+  cExtra = "inserted chunk\n".bytes().toArray();
+  cg3 = cg2.insertChunk(1, cExtra);
+  T.expectEq(cg3.chunkCount(), 4);
+  T.expectEq(cg3.decompressChunk(1).fromSuccess(), cExtra);
+  cg4 = cg3.removeChunk(1);
+  T.expectEq(cg4.decompressAll().fromSuccess(), c0.concat(c1New).concat(c2));
+}
+
+@test
+fun test_fastcdc_insertion_resync_and_incremental_sync(): void {
+  cfg = C.ChunkConfig(1024, 4096, 16384);
+  buf = makeSampleBuffer(48000);
+
+  cg1 = C.ChunkedGzip::compressFastCdc(buf, cfg, 6);
+  T.expectTrue(cg1.chunkCount() >= 5);
+  T.expectEq(C.gzipDecompress(cg1.toGzipBytes()).fromSuccess(), buf);
+
+  // Insert 37 bytes near the start (offset 100): FastCDC resynchronizes after
+  // 1-2 chunks, so the vast majority of compressed chunks are reused verbatim!
+  prefix = buf.slice(0, 100);
+  inserted = "INSERTED-BYTES-IN-THE-MIDDLE-OF-CHUNK".bytes().toArray();
+  suffix = buf.slice(100, buf.size());
+  edited = prefix.concat(inserted).concat(suffix);
+
+  (cg2, recompressed) = cg1.syncFastCdc(edited, cfg);
+  T.expectTrue(recompressed >= 1);
+  T.expectTrue(recompressed <= 3);
+  T.expectTrue(recompressed < cg2.chunkCount() / 2);
+  T.expectEq(C.gzipDecompress(cg2.toGzipBytes()).fromSuccess(), edited);
+}
+
+@test
+fun test_chunked_gzip_rejects_crc32_adler32_collision(): void {
+  // Two distinct 20-byte chunks sharing identical CRC32, Adler32, and length.
+  p = Array[
+    UInt8::truncate(0x41),
+    UInt8::truncate(0x06),
+    UInt8::truncate(0x71),
+    UInt8::truncate(0xDB),
+    UInt8::truncate(0x01),
+  ];
+  z = Array::fill(5, UInt8::truncate(0));
+  a = p.concat(z).concat(z).concat(p);
+  b = z.concat(p).concat(p).concat(z);
+  T.expectEq(C.crc32(a), C.crc32(b));
+  T.expectEq(C.adler32(a), C.adler32(b));
+
+  cg1 = C.ChunkedGzip::compress(Array[a], 6);
+  (cg2, wasRecompressed) = cg1.updateChunk(0, b);
+  T.expectTrue(wasRecompressed);
+  T.expectEq(cg2.decompressAll().fromSuccess(), b);
+
+  (cg3, syncRecompressed) = cg1.syncChunks(Array[b]);
+  T.expectEq(syncRecompressed, 1);
+  T.expectEq(cg3.decompressAll().fromSuccess(), b);
+}
+
+module end;

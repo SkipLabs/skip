@@ -1,0 +1,123 @@
+module alias T = SKTest;
+module alias C = SKCompress;
+
+module DeflateTests;
+
+@test
+fun test_crc32_and_adler32_vectors(): void {
+  // Standard check value for "123456789":
+  // CRC-32 = 0xCBF43926, Adler-32 = 0x091E01DE.
+  T.expectEq(C.crc32String("123456789").toInt(), 0xCBF43926);
+  T.expectEq(C.crc32String("").toInt(), 0);
+  T.expectEq(C.adler32String("123456789").toInt(), 0x091E01DE);
+  T.expectEq(C.adler32String("Wikipedia").toInt(), 0x11E60398);
+  T.expectEq(C.adler32String("").toInt(), 1);
+
+  // Streaming update matches single-shot.
+  p1 = "1234".bytes().toArray();
+  p2 = "56789".bytes().toArray();
+  c1 = C.crc32Update(UInt32::zero, p1);
+  T.expectEq(C.crc32Update(c1, p2).toInt(), 0xCBF43926);
+  a1 = C.adler32Update(UInt32::truncate(1), p1);
+  T.expectEq(C.adler32Update(a1, p2).toInt(), 0x091E01DE);
+}
+
+@test
+fun test_deflate_roundtrip_levels(): void {
+  samples = Array[
+    "",
+    "a",
+    "hello world",
+    "the quick brown fox jumps over the lazy dog ".repeat(50),
+    "A".repeat(10000),
+    "{\"key\":\"value\",\"nums\":[1,2,3,4,5]}\n".repeat(400),
+  ];
+
+  for (s in samples) {
+    raw = s.bytes().toArray();
+    for (level in Array[0, 1, 6, 9]) {
+      comp = C.deflateCompress(raw, level);
+      decomp = C.deflateDecompress(comp).fromSuccess();
+      T.expectEq(decomp, raw);
+    };
+  };
+
+  // Verify repetitive text actually shrinks at level 6.
+  big = "hello skip reactive world! ".repeat(200).bytes().toArray();
+  compBig = C.deflateCompress(big, 6);
+  T.expectTrue(compBig.size() < big.size() / 5);
+
+  // Verify structured text selects Dynamic Huffman (BTYPE=10) and round-trips.
+  parts = mutable Vector[];
+  for (i in Range(0, 80)) {
+    parts.push(`{"id":${i},"name":"entry_${i}","ok":true}\n`);
+  };
+  jsonBytes = "".join(parts).bytes().toArray();
+  compJson = C.deflateCompress(jsonBytes, 6);
+  btype = compJson[0].toInt().ushr(1).and(3);
+  T.expectEq(btype, 2);
+  T.expectEq(C.deflateDecompress(compJson).fromSuccess(), jsonBytes);
+}
+
+@test
+fun test_deflate_large_incompressible_fallback(): void {
+  // Deterministic pseudo-random bytes (> 64 KiB to exercise multi-block stored fallback).
+  n = 70000;
+  state = 0x12345678;
+  raw = Array::fillBy(n, _ -> {
+    !state = (state * 1103515245 + 12345).and(0x7FFFFFFF);
+    UInt8::truncate(state.ushr(16).and(0xFF))
+  });
+  comp = C.deflateCompress(raw, 6);
+  decomp = C.deflateDecompress(comp).fromSuccess();
+  T.expectEq(decomp, raw);
+}
+
+@test
+fun test_inflate_errors(): void {
+  // Empty stream.
+  T.expectTrue(C.deflateDecompress(Array[]).isFailure());
+  // Invalid block type 3 (0b11 -> byte 0x07).
+  T.expectTrue(C.deflateDecompress(Array[UInt8::truncate(0x07)]).isFailure());
+  // Corrupt stored block NLEN mismatch.
+  T.expectTrue(
+    C.deflateDecompress(
+      Array[
+        UInt8::truncate(0x01),
+        UInt8::truncate(0x02),
+        UInt8::truncate(0x00),
+        UInt8::truncate(0x00),
+        UInt8::truncate(0x00),
+      ],
+    ).isFailure(),
+  );
+  // Incomplete Huffman tree (dynamic block with single code-length symbol of bit length 2).
+  T.expectTrue(
+    C.deflateDecompress(
+      Array[
+        UInt8::truncate(0x05),
+        UInt8::truncate(0x00),
+        UInt8::truncate(0x04),
+        UInt8::truncate(0x00),
+      ],
+    ).isFailure(),
+  );
+  // Decompression bomb / maxOutputSize guards across DEFLATE, zlib, and gzip.
+  bigRaw = "A".repeat(4096).bytes().toArray();
+  compDeflate = C.deflateCompress(bigRaw, 6);
+  T.expectTrue(C.deflateDecompress(compDeflate, 1024).isFailure());
+  T.expectEq(C.deflateDecompress(compDeflate, 4096).fromSuccess(), bigRaw);
+
+  compZlib = C.zlibCompress(bigRaw, 6);
+  T.expectTrue(C.zlibDecompress(compZlib, 1024).isFailure());
+  T.expectEq(C.zlibDecompress(compZlib, 4096).fromSuccess(), bigRaw);
+
+  compGzip = C.gzipCompress(bigRaw, 6);
+  T.expectTrue(C.gzipDecompress(compGzip, 1024).isFailure());
+  // Cumulative budget across multi-member gzip (2 * 4096 = 8192 > 6000).
+  twoMembers = compGzip.concat(compGzip);
+  T.expectTrue(C.gzipDecompress(twoMembers, 6000).isFailure());
+  T.expectEq(C.gzipDecompress(twoMembers, 8192).fromSuccess().size(), 8192);
+}
+
+module end;

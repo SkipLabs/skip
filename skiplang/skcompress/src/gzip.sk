@@ -1,0 +1,178 @@
+module SKCompress;
+
+// Compress `data` into a standard RFC 1952 gzip member.
+fun gzipCompress(data: readonly Array<UInt8>, level: Int = 6): Array<UInt8> {
+  payload = deflateCompress(data, level);
+  out = mutable Vector[];
+  // 10-byte RFC 1952 header: ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0,
+  // MTIME=0, XFL=0, OS=255 (unknown).
+  out.push(UInt8::truncate(0x1F));
+  out.push(UInt8::truncate(0x8B));
+  out.push(UInt8::truncate(0x08));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0x00));
+  out.push(UInt8::truncate(0xFF));
+
+  for (b in payload) {
+    out.push(b);
+  };
+
+  // 8-byte trailer: CRC32 (LE) + ISIZE mod 2^32 (LE).
+  crc = crc32(data).toInt();
+  isize = data.size().and(0xFFFFFFFF);
+  pushUInt32LE(out, crc);
+  pushUInt32LE(out, isize);
+  out.toArray()
+}
+
+// Decompress one or more concatenated RFC 1952 gzip members, returning each
+// member's uncompressed bytes separately.
+fun gzipDecompressMembers(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<Array<UInt8>>, CompressError> {
+  if (maxOutputSize < 0) {
+    return Failure(CompressError("Invalid maxOutputSize"));
+  };
+  n = data.size();
+  if (n < 18) {
+    return Failure(CompressError("Gzip stream too short"));
+  };
+  members = mutable Vector[];
+  totalOut = 0;
+  pos = 0;
+  while (pos < n) {
+    if (pos + 18 > n) {
+      return Failure(CompressError("Truncated gzip member header"));
+    };
+    if (data[pos].toInt() != 0x1F || data[pos + 1].toInt() != 0x8B) {
+      return Failure(CompressError("Invalid gzip magic header"));
+    };
+    if (data[pos + 2].toInt() != 0x08) {
+      return Failure(
+        CompressError(
+          `Unsupported gzip compression method ${data[pos + 2].toInt()}`,
+        ),
+      );
+    };
+    flg = data[pos + 3].toInt();
+    if (flg.and(0xE0) != 0) {
+      return Failure(CompressError("Reserved gzip header flags set"));
+    };
+    !pos = pos + 10;
+
+    // FEXTRA
+    if (flg.and(0x04) != 0) {
+      if (pos + 2 > n) {
+        return Failure(CompressError("Truncated gzip FEXTRA length"));
+      };
+      xlen = data[pos].toInt().or(data[pos + 1].toInt().shl(8));
+      !pos = pos + 2 + xlen;
+      if (pos > n) {
+        return Failure(CompressError("Truncated gzip FEXTRA data"));
+      };
+    };
+
+    // FNAME (null-terminated)
+    if (flg.and(0x08) != 0) {
+      while (pos < n && data[pos].toInt() != 0) {
+        !pos = pos + 1;
+      };
+      if (pos >= n) {
+        return Failure(CompressError("Unterminated gzip FNAME"));
+      };
+      !pos = pos + 1;
+    };
+
+    // FCOMMENT (null-terminated)
+    if (flg.and(0x10) != 0) {
+      while (pos < n && data[pos].toInt() != 0) {
+        !pos = pos + 1;
+      };
+      if (pos >= n) {
+        return Failure(CompressError("Unterminated gzip FCOMMENT"));
+      };
+      !pos = pos + 1;
+    };
+
+    // FHCRC (2-byte header CRC16)
+    if (flg.and(0x02) != 0) {
+      if (pos + 2 > n) {
+        return Failure(CompressError("Truncated gzip FHCRC"));
+      };
+      !pos = pos + 2;
+    };
+
+    remaining = maxOutputSize - totalOut;
+    (memberBytes, consumed) = inflateRawFrom(data, pos, remaining)?;
+    !totalOut = totalOut + memberBytes.size();
+    !pos = pos + consumed;
+    if (pos + 8 > n) {
+      return Failure(CompressError("Truncated gzip trailer"));
+    };
+
+    expectedCrc = readUInt32LE(data, pos);
+    expectedSize = readUInt32LE(data, pos + 4);
+    !pos = pos + 8;
+
+    actualCrc = crc32(memberBytes).toInt();
+    if (actualCrc != expectedCrc) {
+      return Failure(
+        CompressError(
+          `Gzip CRC32 mismatch: expected 0x${expectedCrc.toStringHex()}, got 0x${actualCrc.toStringHex()}`,
+        ),
+      );
+    };
+    actualSize = memberBytes.size().and(0xFFFFFFFF);
+    if (actualSize != expectedSize) {
+      return Failure(
+        CompressError(
+          `Gzip ISIZE mismatch: expected ${expectedSize}, got ${actualSize}`,
+        ),
+      );
+    };
+
+    members.push(memberBytes);
+  };
+
+  Success(members.toArray())
+}
+
+// Decompress a standard RFC 1952 gzip stream (single or multi-member).
+fun gzipDecompress(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<UInt8>, CompressError> {
+  members = gzipDecompressMembers(data, maxOutputSize)?;
+  if (members.size() == 1) {
+    return Success(members[0]);
+  };
+  out = mutable Vector[];
+  for (m in members) {
+    for (b in m) {
+      out.push(b);
+    };
+  };
+  Success(out.toArray())
+}
+
+fun pushUInt32LE(out: mutable Vector<UInt8>, val: Int): void {
+  out.push(UInt8::truncate(val.and(0xFF)));
+  out.push(UInt8::truncate(val.ushr(8).and(0xFF)));
+  out.push(UInt8::truncate(val.ushr(16).and(0xFF)));
+  out.push(UInt8::truncate(val.ushr(24).and(0xFF)));
+}
+
+fun readUInt32LE(data: readonly Array<UInt8>, pos: Int): Int {
+  data[pos]
+    .toInt()
+    .or(data[pos + 1].toInt().shl(8))
+    .or(data[pos + 2].toInt().shl(16))
+    .or(data[pos + 3].toInt().shl(24))
+}
+
+module end;

@@ -1,0 +1,96 @@
+module alias T = SKTest;
+module alias C = SKCompress;
+
+module Lz4Tests;
+
+@test
+fun test_lz4_block_roundtrip_and_ratio(): void {
+  samples = Array[
+    "",
+    "a",
+    "short",
+    "hello world! ".repeat(50),
+    "A".repeat(8000), // Exercises overlapping RLE copy (offset=1) + extended match lengths
+    "{\"k\":\"val\",\"arr\":[1,2,3,4,5,6,7,8]}\n".repeat(300),
+  ];
+
+  for (s in samples) {
+    raw = s.bytes().toArray();
+    comp = C.lz4CompressBlock(raw);
+    decomp = C.lz4DecompressBlock(comp).fromSuccess();
+    T.expectEq(decomp, raw);
+
+    sized = C.lz4CompressSized(raw);
+    decompSized = C.lz4DecompressSized(sized).fromSuccess();
+    T.expectEq(decompSized, raw);
+  };
+
+  // Repetitive payload should shrink dramatically.
+  big = "state.db page entry with repeated keys\n"
+    .repeat(400)
+    .bytes()
+    .toArray();
+  compBig = C.lz4CompressBlock(big);
+  T.expectTrue(compBig.size() < big.size() / 10);
+}
+
+@test
+fun test_lz4_incompressible_and_errors(): void {
+  // Pseudo-random incompressible bytes (exercises extended literal lengths > 270).
+  state = 0xCAFEBABE;
+  raw = Array::fillBy(2000, _ -> {
+    !state = (state * 1103515245 + 12345).and(0x7FFFFFFF);
+    UInt8::truncate(state.ushr(16).and(0xFF))
+  });
+  comp = C.lz4CompressSized(raw);
+  T.expectEq(C.lz4DecompressSized(comp).fromSuccess(), raw);
+
+  // Empty block encodes as standard 1-byte [0x00] token.
+  emptyComp = C.lz4CompressBlock(Array[]);
+  T.expectEq(emptyComp, Array[UInt8::truncate(0)]);
+  T.expectEq(C.lz4DecompressBlock(emptyComp).fromSuccess(), Array[]);
+
+  // Decompression bomb guard (`maxOutputSize`) on both raw and sized blocks.
+  bigRaw = "Z".repeat(5000).bytes().toArray();
+  bigBlock = C.lz4CompressBlock(bigRaw);
+  T.expectTrue(C.lz4DecompressBlock(bigBlock, 1024).isFailure());
+  bigComp = C.lz4CompressSized(bigRaw);
+  T.expectTrue(C.lz4DecompressSized(bigComp, 1024).isFailure());
+
+  // Block truncated immediately after a match (no terminating literal-only sequence).
+  T.expectTrue(
+    C.lz4DecompressBlock(
+      Array[
+        UInt8::truncate(0x13),
+        UInt8::truncate(0x41),
+        UInt8::truncate(0x01),
+        UInt8::truncate(0x00),
+      ],
+    ).isFailure(),
+  );
+
+  // Invalid offset 0.
+  T.expectTrue(
+    C.lz4DecompressBlock(
+      Array[
+        UInt8::truncate(0x10),
+        UInt8::truncate(65),
+        UInt8::truncate(0x00),
+        UInt8::truncate(0x00),
+      ],
+    ).isFailure(),
+  );
+
+  // Truncated sized header.
+  T.expectTrue(C.lz4DecompressSized(Array[UInt8::truncate(1)]).isFailure());
+}
+
+@test
+fun test_lz4_skstore_block_file(): void {
+  raw = "SKStore cached page payload ".repeat(200).bytes().toArray();
+  f = C.Lz4BlockFile::compress(raw);
+  T.expectTrue(f.compressedSize() < raw.size() / 5);
+  T.expectEq(f.decompress().fromSuccess(), raw);
+}
+
+module end;

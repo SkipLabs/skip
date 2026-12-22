@@ -1,0 +1,446 @@
+module SKCompress;
+
+const kMaxHuffmanBits: Int = 15;
+
+// RFC 1951 §3.2.5 length base values (codes 257..285) and extra bits.
+const kLengthBase: Array<Int> = Array[
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  13,
+  15,
+  17,
+  19,
+  23,
+  27,
+  31,
+  35,
+  43,
+  51,
+  59,
+  67,
+  83,
+  99,
+  115,
+  131,
+  163,
+  195,
+  227,
+  258,
+];
+
+const kLengthExtra: Array<Int> = Array[
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3,
+  3,
+  4,
+  4,
+  4,
+  4,
+  5,
+  5,
+  5,
+  5,
+  0,
+];
+
+// RFC 1951 §3.2.5 distance base values (codes 0..29) and extra bits.
+const kDistBase: Array<Int> = Array[
+  1,
+  2,
+  3,
+  4,
+  5,
+  7,
+  9,
+  13,
+  17,
+  25,
+  33,
+  49,
+  65,
+  97,
+  129,
+  193,
+  257,
+  385,
+  513,
+  769,
+  1025,
+  1537,
+  2049,
+  3073,
+  4097,
+  6145,
+  8193,
+  12289,
+  16385,
+  24577,
+];
+
+const kDistExtra: Array<Int> = Array[
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  3,
+  4,
+  4,
+  5,
+  5,
+  6,
+  6,
+  7,
+  7,
+  8,
+  8,
+  9,
+  9,
+  10,
+  10,
+  11,
+  11,
+  12,
+  12,
+  13,
+  13,
+];
+
+// Order of code-length alphabet symbols in dynamic Huffman header (RFC 1951 §3.2.7).
+private const kCodeLenOrder: Array<Int> = Array[
+  16,
+  17,
+  18,
+  0,
+  8,
+  7,
+  9,
+  6,
+  10,
+  5,
+  11,
+  4,
+  12,
+  3,
+  13,
+  2,
+  14,
+  1,
+  15,
+];
+
+// Canonical Huffman decoder table.
+private class HuffmanTree(
+  counts: Array<Int>, // number of codes of each bit length 0..15
+  symbols: Array<Int>, // symbols sorted by (bit length, symbol)
+  maxBits: Int,
+) {
+  static fun fromLengths(
+    lengths: readonly Array<Int>,
+    allowEmpty: Bool = false,
+    allowSingleton: Bool = false,
+  ): Result<HuffmanTree, CompressError> {
+    counts = Array::mfill(kMaxHuffmanBits + 1, 0);
+    maxBits = 0;
+    totalSymbols = 0;
+    for (len in lengths) {
+      if (len < 0 || len > kMaxHuffmanBits) {
+        return Failure(CompressError(`Invalid Huffman code length ${len}`));
+      };
+      if (len > 0) {
+        counts.set(len, counts[len] + 1);
+        !totalSymbols = totalSymbols + 1;
+        if (len > maxBits) {
+          !maxBits = len;
+        };
+      };
+    };
+
+    if (totalSymbols == 0) {
+      if (!allowEmpty) {
+        return Failure(CompressError("Empty Huffman tree"));
+      };
+      return Success(HuffmanTree(counts.chill(), Array[], 0));
+    };
+
+    // Check Kraft inequality: reject oversubscribed trees and incomplete trees
+    // (permitting only RFC 1951's single 1-bit symbol exception where allowed).
+    left = 1;
+    for (bits in Range(1, kMaxHuffmanBits + 1)) {
+      !left = left.shl(1) - counts[bits];
+      if (left < 0) {
+        return Failure(CompressError("Oversubscribed Huffman tree"));
+      };
+    };
+    if (left > 0) {
+      isValidSingleton = allowSingleton && totalSymbols == 1 && maxBits == 1;
+      if (!isValidSingleton) {
+        return Failure(CompressError("Incomplete Huffman tree"));
+      };
+    };
+
+    // Compute starting offset in `symbols` for each bit length.
+    offsets = Array::mfill(kMaxHuffmanBits + 1, 0);
+    total = 0;
+    for (bits in Range(1, kMaxHuffmanBits + 1)) {
+      offsets.set(bits, total);
+      !total = total + counts[bits];
+    };
+
+    symbols = Array::mfill(total, 0);
+    for (sym in Range(0, lengths.size())) {
+      len = lengths[sym];
+      if (len > 0) {
+        idx = offsets[len];
+        symbols.set(idx, sym);
+        offsets.set(len, idx + 1);
+      };
+    };
+
+    Success(HuffmanTree(counts.chill(), symbols.chill(), maxBits))
+  }
+
+  fun decode(reader: mutable BitReader): Result<Int, CompressError> {
+    code = 0;
+    first = 0;
+    index = 0;
+    for (len in Range(1, this.maxBits + 1)) {
+      bit = reader.readBits(1)?;
+      !code = code.shl(1).or(bit);
+      count = this.counts[len];
+      if (code - count < first) {
+        return Success(this.symbols[index + (code - first)]);
+      };
+      !index = index + count;
+      !first = (first + count).shl(1);
+    };
+    Failure(CompressError("Invalid Huffman code in DEFLATE stream"))
+  }
+}
+
+private const kFixedLitLenTree: HuffmanTree = buildFixedLitLenTree();
+private const kFixedDistTree: HuffmanTree = buildFixedDistTree();
+
+private fun buildFixedLitLenTree(): HuffmanTree {
+  lengths = Array::fillBy(288, i ->
+    if (i <= 143) {
+      8
+    } else if (i <= 255) {
+      9
+    } else if (i <= 279) {
+      7
+    } else {
+      8
+    }
+  );
+  HuffmanTree::fromLengths(lengths).fromSuccess()
+}
+
+private fun buildFixedDistTree(): HuffmanTree {
+  lengths = Array::fill(32, 5);
+  HuffmanTree::fromLengths(lengths).fromSuccess()
+}
+
+// Decompress raw RFC 1951 DEFLATE stream starting at `startOffset`.
+// Returns `(decompressedBytes, bytesConsumedFromStartOffset)`.
+fun inflateRawFrom(
+  data: readonly Array<UInt8>,
+  startOffset: Int = 0,
+  maxOutputSize: Int = 67108864,
+): Result<(Array<UInt8>, Int), CompressError> {
+  if (maxOutputSize < 0) {
+    return Failure(CompressError("Invalid maxOutputSize"));
+  };
+  reader = mutable BitReader(data, startOffset);
+  out = mutable Vector[];
+
+  bfinal = 0;
+  while (bfinal == 0) {
+    !bfinal = reader.readBits(1)?;
+    btype = reader.readBits(2)?;
+    btype match {
+    | 0 ->
+      // Uncompressed (stored) block.
+      len = reader.readAlignedUInt16LE()?;
+      nlen = reader.readAlignedUInt16LE()?;
+      if (len.xor(0xFFFF) != nlen) {
+        return Failure(CompressError("Corrupt stored block length check"));
+      };
+      if (len > maxOutputSize - out.size()) {
+        return Failure(CompressError("DEFLATE output exceeds maxOutputSize"));
+      };
+      reader.readAlignedBytes(len, out)?
+    | 1 ->
+      // Fixed Huffman block.
+      inflateHuffmanBlock(
+        reader,
+        kFixedLitLenTree,
+        kFixedDistTree,
+        out,
+        maxOutputSize,
+      )?
+    | 2 ->
+      // Dynamic Huffman block.
+      (litLenTree, distTree) = readDynamicTrees(reader)?;
+      inflateHuffmanBlock(reader, litLenTree, distTree, out, maxOutputSize)?
+    | _ -> return Failure(CompressError(`Invalid DEFLATE block type ${btype}`))
+    };
+  };
+
+  consumed = reader.bytesConsumed() - startOffset;
+  Success((out.toArray(), consumed))
+}
+
+fun deflateDecompress(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<UInt8>, CompressError> {
+  inflateRawFrom(data, 0, maxOutputSize).map(res -> res.i0)
+}
+
+private fun readDynamicTrees(
+  reader: mutable BitReader,
+): Result<(HuffmanTree, HuffmanTree), CompressError> {
+  hlit = reader.readBits(5)? + 257;
+  hdist = reader.readBits(5)? + 1;
+  hclen = reader.readBits(4)? + 4;
+
+  if (hlit > 286 || hdist > 30) {
+    return Failure(CompressError("Dynamic Huffman header counts out of range"));
+  };
+
+  codeLenLengths = Array::mfill(19, 0);
+  for (i in Range(0, hclen)) {
+    codeLenLengths.set(kCodeLenOrder[i], reader.readBits(3)?);
+  };
+  codeLenTree = HuffmanTree::fromLengths(codeLenLengths.chill())?;
+
+  total = hlit + hdist;
+  lengths = Array::mfill(total, 0);
+  i = 0;
+  while (i < total) {
+    sym = codeLenTree.decode(reader)?;
+    if (sym <= 15) {
+      lengths.set(i, sym);
+      !i = i + 1;
+    } else if (sym == 16) {
+      if (i == 0) {
+        return Failure(CompressError("Repeat code 16 with no previous length"));
+      };
+      repeat = reader.readBits(2)? + 3;
+      prev = lengths[i - 1];
+      if (i + repeat > total) {
+        return Failure(CompressError("Code length repeat overflows table"));
+      };
+      for (_ in Range(0, repeat)) {
+        lengths.set(i, prev);
+        !i = i + 1;
+      };
+    } else if (sym == 17) {
+      repeat = reader.readBits(3)? + 3;
+      if (i + repeat > total) {
+        return Failure(CompressError("Zero length repeat 17 overflows table"));
+      };
+      for (_ in Range(0, repeat)) {
+        lengths.set(i, 0);
+        !i = i + 1;
+      };
+    } else if (sym == 18) {
+      repeat = reader.readBits(7)? + 11;
+      if (i + repeat > total) {
+        return Failure(CompressError("Zero length repeat 18 overflows table"));
+      };
+      for (_ in Range(0, repeat)) {
+        lengths.set(i, 0);
+        !i = i + 1;
+      };
+    } else {
+      return Failure(CompressError(`Invalid code-length symbol ${sym}`));
+    };
+  };
+
+  if (lengths[256] == 0) {
+    return Failure(CompressError("Missing end-of-block symbol 256"));
+  };
+
+  litLenArr = lengths.slice(0, hlit).chill();
+  distArr = lengths.slice(hlit, total).chill();
+  litLenTree = HuffmanTree::fromLengths(litLenArr, false, true)?;
+  distTree = HuffmanTree::fromLengths(distArr, true, true)?;
+  Success((litLenTree, distTree))
+}
+
+private fun inflateHuffmanBlock(
+  reader: mutable BitReader,
+  litLenTree: HuffmanTree,
+  distTree: HuffmanTree,
+  out: mutable Vector<UInt8>,
+  maxOutputSize: Int,
+): Result<void, CompressError> {
+  loop {
+    sym = litLenTree.decode(reader)?;
+    if (sym < 256) {
+      if (out.size() >= maxOutputSize) {
+        return Failure(CompressError("DEFLATE output exceeds maxOutputSize"));
+      };
+      out.push(UInt8::truncate(sym));
+    } else if (sym == 256) {
+      return Success(void);
+    } else if (sym <= 285) {
+      lenIdx = sym - 257;
+      length = kLengthBase[lenIdx] + reader.readBits(kLengthExtra[lenIdx])?;
+      distSym = distTree.decode(reader)?;
+      if (distSym >= 30) {
+        return Failure(CompressError(`Invalid distance symbol ${distSym}`));
+      };
+      distance = kDistBase[distSym] + reader.readBits(kDistExtra[distSym])?;
+      if (distance > out.size()) {
+        return Failure(
+          CompressError(
+            `Back-reference distance ${distance} exceeds output size ${out.size()}`,
+          ),
+        );
+      };
+      if (length > maxOutputSize - out.size()) {
+        return Failure(CompressError("DEFLATE output exceeds maxOutputSize"));
+      };
+      // Copy byte-by-byte so overlapping RLE copies (distance < length) work.
+      for (_ in Range(0, length)) {
+        b = out[out.size() - distance];
+        out.push(b);
+      };
+    } else {
+      return Failure(CompressError(`Invalid literal/length symbol ${sym}`));
+    };
+  }
+}
+
+module end;

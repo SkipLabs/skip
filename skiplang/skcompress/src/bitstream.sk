@@ -1,0 +1,145 @@
+module SKCompress;
+
+class CompressError(message: String) uses Orderable, Show {
+  fun toString(): String {
+    `CompressError: ${this.message}`
+  }
+}
+
+// LSB-first bit reader for RFC 1951 DEFLATE streams.
+mutable class BitReader(
+  data: readonly Array<UInt8>,
+  mutable bytePos: Int = 0,
+  mutable bitBuf: Int = 0,
+  mutable bitCount: Int = 0,
+) {
+  readonly fun bytesConsumed(): Int {
+    // Full bytes already consumed minus whole unread bytes still sitting in bitBuf.
+    this.bytePos - (this.bitCount / 8)
+  }
+
+  mutable fun ensureBits(n: Int): Result<void, CompressError> {
+    while (this.bitCount < n) {
+      if (this.bytePos >= this.data.size()) {
+        return Failure(CompressError("Unexpected end of compressed stream"));
+      };
+      b = this.data[this.bytePos].toInt();
+      this.!bytePos = this.bytePos + 1;
+      this.!bitBuf = this.bitBuf.or(b.shl(this.bitCount));
+      this.!bitCount = this.bitCount + 8;
+    };
+    Success(void)
+  }
+
+  mutable fun readBits(n: Int): Result<Int, CompressError> {
+    if (n == 0) {
+      return Success(0);
+    };
+    this.ensureBits(n)?;
+    mask = (1).shl(n) - 1;
+    val = this.bitBuf.and(mask);
+    this.!bitBuf = this.bitBuf.ushr(n);
+    this.!bitCount = this.bitCount - n;
+    Success(val)
+  }
+
+  mutable fun alignToByte(): void {
+    drop = this.bitCount.and(7);
+    if (drop > 0) {
+      this.!bitBuf = this.bitBuf.ushr(drop);
+      this.!bitCount = this.bitCount - drop;
+    };
+  }
+
+  mutable fun readAlignedUInt16LE(): Result<Int, CompressError> {
+    this.alignToByte();
+    lo = this.readBits(8)?;
+    hi = this.readBits(8)?;
+    Success(lo.or(hi.shl(8)))
+  }
+
+  mutable fun readAlignedBytes(
+    count: Int,
+    out: mutable Vector<UInt8>,
+  ): Result<void, CompressError> {
+    this.alignToByte();
+    // Drain any buffered whole bytes first.
+    rem = count;
+    while (rem > 0 && this.bitCount >= 8) {
+      b = this.bitBuf.and(0xFF);
+      this.!bitBuf = this.bitBuf.ushr(8);
+      this.!bitCount = this.bitCount - 8;
+      out.push(UInt8::truncate(b));
+      !rem = rem - 1;
+    };
+    if (this.bytePos + rem > this.data.size()) {
+      return Failure(CompressError("Unexpected end of stored block"));
+    };
+    for (_ in Range(0, rem)) {
+      out.push(this.data[this.bytePos]);
+      this.!bytePos = this.bytePos + 1;
+    };
+    Success(void)
+  }
+}
+
+// LSB-first bit writer for RFC 1951 DEFLATE streams.
+mutable class BitWriter(
+  out: mutable Vector<UInt8> = mutable Vector[],
+  mutable bitBuf: Int = 0,
+  mutable bitCount: Int = 0,
+) {
+  mutable fun writeBits(val: Int, n: Int): void {
+    if (n == 0) {
+      return void;
+    };
+    this.!bitBuf = this.bitBuf.or(val.shl(this.bitCount));
+    this.!bitCount = this.bitCount + n;
+    while (this.bitCount >= 8) {
+      this.out.push(UInt8::truncate(this.bitBuf.and(0xFF)));
+      this.!bitBuf = this.bitBuf.ushr(8);
+      this.!bitCount = this.bitCount - 8;
+    };
+  }
+
+  // Write `n` bits of `code` in MSB-first order (for canonical Huffman codes).
+  mutable fun writeBitsReversed(code: Int, n: Int): void {
+    rev = 0;
+    c = code;
+    for (_ in Range(0, n)) {
+      !rev = rev.shl(1).or(c.and(1));
+      !c = c.ushr(1);
+    };
+    this.writeBits(rev, n);
+  }
+
+  mutable fun flushToByte(): void {
+    if (this.bitCount > 0) {
+      this.out.push(UInt8::truncate(this.bitBuf.and(0xFF)));
+      this.!bitBuf = 0;
+      this.!bitCount = 0;
+    };
+  }
+
+  mutable fun writeUInt16LE(val: Int): void {
+    this.out.push(UInt8::truncate(val.and(0xFF)));
+    this.out.push(UInt8::truncate(val.ushr(8).and(0xFF)));
+  }
+
+  mutable fun writeBytesSlice(
+    data: readonly Array<UInt8>,
+    start: Int,
+    len: Int,
+  ): void {
+    for (i in Range(start, start + len)) {
+      this.out.push(data[i]);
+    };
+  }
+
+  mutable fun finish(): Array<UInt8> {
+    this.flushToByte();
+    this.out.toArray()
+  }
+}
+
+module end;

@@ -1,0 +1,177 @@
+module SKCompress;
+
+// Cryptographic content fingerprint for incremental chunk reuse (Orderable + Hashable).
+value class ChunkId(sha256: String, size: Int) uses Orderable, Hashable, Show {
+  static fun of(data: readonly Array<UInt8>): ChunkId {
+    ChunkId(Sha256.hashHex(data), data.size())
+  }
+
+  fun toString(): String {
+    `ChunkId(sha256=${this.sha256}, size=${this.size})`
+  }
+}
+
+// Single compressed RFC 1952 gzip member with its content fingerprint.
+// Immutable and `Orderable`, ready to store directly inside `SKStore`.
+class CompressedChunk(id: ChunkId, compressed: Array<UInt8>) uses Orderable {
+  static fun compress(
+    data: readonly Array<UInt8>,
+    level: Int = 6,
+  ): CompressedChunk {
+    CompressedChunk(ChunkId::of(data), gzipCompress(data, level))
+  }
+
+  fun uncompressedSize(): Int {
+    this.id.size
+  }
+
+  fun compressedSize(): Int {
+    this.compressed.size()
+  }
+
+  fun decompress(): Result<Array<UInt8>, CompressError> {
+    gzipDecompress(this.compressed)
+  }
+}
+
+// Incremental multi-member gzip archive.
+// - Each chunk is an independent RFC 1952 gzip member, so `toGzipBytes()` is a
+//   100% standard gzip stream readable by `gunzip`, `zlib`, and `gzipDecompress`.
+// - `updateChunk`, `syncChunks`, and `syncFastCdc` reuse already-compressed
+//   chunks whenever their `ChunkId` matches (incremental cutoff).
+// - `decompressChunk(i)` provides O(chunk) random-access decompression.
+class ChunkedGzip(level: Int, chunks: Array<CompressedChunk>) uses Orderable {
+  static fun compress(
+    rawChunks: Array<Array<UInt8>>,
+    level: Int = 6,
+  ): ChunkedGzip {
+    compressed = rawChunks.map(c -> CompressedChunk::compress(c, level));
+    ChunkedGzip(level, compressed)
+  }
+
+  static fun compressFastCdc(
+    data: readonly Array<UInt8>,
+    config: ChunkConfig = ChunkConfig(),
+    level: Int = 6,
+  ): ChunkedGzip {
+    ChunkedGzip::compress(fastCdcSplit(data, config), level)
+  }
+
+  fun chunkCount(): Int {
+    this.chunks.size()
+  }
+
+  fun uncompressedSize(): Int {
+    total = 0;
+    for (c in this.chunks) {
+      !total = total + c.uncompressedSize();
+    };
+    total
+  }
+
+  fun compressedSize(): Int {
+    total = 0;
+    for (c in this.chunks) {
+      !total = total + c.compressedSize();
+    };
+    total
+  }
+
+  // Update chunk `index`. Skips recompression when `ChunkId` is unchanged.
+  // Returns `(updated, wasRecompressed)`.
+  fun updateChunk(index: Int, newData: Array<UInt8>): (ChunkedGzip, Bool) {
+    newId = ChunkId::of(newData);
+    if (this.chunks[index].id == newId) {
+      return (this, false);
+    };
+    updated = this.chunks.clone();
+    updated.set(
+      index,
+      CompressedChunk(newId, gzipCompress(newData, this.level)),
+    );
+    (ChunkedGzip(this.level, updated.chill()), true)
+  }
+
+  fun insertChunk(index: Int, newData: Array<UInt8>): ChunkedGzip {
+    out = mutable Vector[];
+    for (i in Range(0, index)) {
+      out.push(this.chunks[i]);
+    };
+    out.push(CompressedChunk::compress(newData, this.level));
+    for (i in Range(index, this.chunks.size())) {
+      out.push(this.chunks[i]);
+    };
+    ChunkedGzip(this.level, out.toArray())
+  }
+
+  fun removeChunk(index: Int): ChunkedGzip {
+    out = mutable Vector[];
+    for (i in Range(0, this.chunks.size())) {
+      if (i != index) {
+        out.push(this.chunks[i]);
+      };
+    };
+    ChunkedGzip(this.level, out.toArray())
+  }
+
+  // Synchronize with a new chunk list, reusing cached compressed members by
+  // `ChunkId` (ideal after FastCDC re-chunking where indices may shift).
+  // Returns `(updated, recompressedCount)`.
+  fun syncChunks(newChunks: Array<Array<UInt8>>): (ChunkedGzip, Int) {
+    cache = mutable UnorderedMap[];
+    for (c in this.chunks) {
+      cache.set(c.id, c);
+    };
+    out = mutable Vector[];
+    recompressed = 0;
+    for (raw in newChunks) {
+      id = ChunkId::of(raw);
+      cache.maybeGet(id) match {
+      | Some(existing) -> out.push(existing)
+      | None() ->
+        out.push(CompressedChunk(id, gzipCompress(raw, this.level)));
+        !recompressed = recompressed + 1
+      };
+    };
+    (ChunkedGzip(this.level, out.toArray()), recompressed)
+  }
+
+  fun syncFastCdc(
+    data: readonly Array<UInt8>,
+    config: ChunkConfig = ChunkConfig(),
+  ): (ChunkedGzip, Int) {
+    this.syncChunks(fastCdcSplit(data, config))
+  }
+
+  // Concatenate all gzip members into a standard RFC 1952 gzip stream.
+  fun toGzipBytes(): Array<UInt8> {
+    if (this.chunks.isEmpty()) {
+      return gzipCompress(Array[], this.level);
+    };
+    out = mutable Vector[];
+    for (c in this.chunks) {
+      for (b in c.compressed) {
+        out.push(b);
+      };
+    };
+    out.toArray()
+  }
+
+  // Random-access decompression of a single chunk without touching others.
+  fun decompressChunk(index: Int): Result<Array<UInt8>, CompressError> {
+    this.chunks[index].decompress()
+  }
+
+  fun decompressAll(): Result<Array<UInt8>, CompressError> {
+    out = mutable Vector[];
+    for (c in this.chunks) {
+      part = c.decompress()?;
+      for (b in part) {
+        out.push(b);
+      };
+    };
+    Success(out.toArray())
+  }
+}
+
+module end;
