@@ -1884,6 +1884,433 @@ fun testExpandFlagGroupsPreservesDefines(): void {
   T.expectTrue(expanded.contains("-DSTATIC_MODE=1"))
 }
 
+private fun expectPlanError(msgSubstr: String, toml: String): void {
+  caught: ?String = None();
+  try {
+    _ = BuildPlan.parse(toml, "/tmp/test-plan.toml")
+  } catch {
+  | err @ BuildPlan.Error _ -> !caught = Some(err.getMessage())
+  | exn -> throw exn
+  };
+  caught match {
+  | None() -> T.fail(`Expected BuildPlan.Error containing '${msgSubstr}'`)
+  | Some(msg) ->
+    T.expectTrue(
+      msg.contains(msgSubstr),
+      `Expected '${msgSubstr}' in error: ${msg}`,
+    )
+  }
+}
+
+fun testMultiOutputPlanParsingAndClosure(): void {
+  toml = `
+[[module]]
+name = "base"
+base-dir = "/repo/base"
+skip-sources = ["/repo/base/Base.sk"]
+
+[[module]]
+name = "devdep"
+base-dir = "/repo/devdep"
+deps = ["base"]
+skip-sources = ["/repo/devdep/Dev.sk"]
+
+[[module]]
+name = "app"
+base-dir = "/repo/app"
+deps = ["base"]
+skip-sources = ["/repo/app/App.sk"]
+
+[[module]]
+name = "app__test"
+base-dir = "/repo/app"
+deps = ["app", "devdep"]
+skip-sources = ["/repo/app/Tests.sk"]
+
+[[output]]
+name = "alpha"
+kind = "bin"
+main = "Alpha.main"
+root-module = "app"
+out = "/tmp/out/alpha"
+
+[[output]]
+name = "test"
+kind = "bin"
+main = "Tests.main"
+root-module = "app__test"
+out = "/tmp/out/test"
+
+[[output]]
+name = "app"
+kind = "lib"
+root-module = "app"
+out = "/tmp/out/libapp.sklib"
+`;
+  plan = BuildPlan.parse(toml, "/tmp/plan.toml");
+  T.expectEq(plan.outputs.size(), 3);
+  T.expectEq(plan.outputs[0].rootModule, Some("app"));
+  T.expectEq(plan.outputs[1].rootModule, Some("app__test"));
+  T.expectEq(plan.outputs[2].kind, "lib");
+
+  appClosure = plan.moduleClosure("app");
+  T.expectTrue(appClosure.contains("base"));
+  T.expectTrue(appClosure.contains("app"));
+  T.expectFalse(appClosure.contains("devdep"));
+  T.expectFalse(appClosure.contains("app__test"));
+
+  testClosure = plan.moduleClosure("app__test");
+  T.expectTrue(testClosure.contains("base"));
+  T.expectTrue(testClosure.contains("devdep"));
+  T.expectTrue(testClosure.contains("app"));
+  T.expectTrue(testClosure.contains("app__test"));
+
+  filtered = plan.filterModules(appClosure);
+  T.expectEq(filtered.modules.size(), 2);
+
+  expectPlanError(
+    "unknown root-module 'nope'",
+    `
+[[module]]
+name = "app"
+base-dir = "/repo/app"
+
+[[output]]
+name = "alpha"
+kind = "bin"
+main = "Alpha.main"
+root-module = "nope"
+out = "/tmp/out/alpha"
+`,
+  );
+  expectPlanError(
+    "required for kind = \"bin\"",
+    `
+[[module]]
+name = "app"
+base-dir = "/repo/app"
+
+[[output]]
+name = "alpha"
+kind = "bin"
+out = "/tmp/out/alpha"
+`,
+  );
+  expectPlanError(
+    "only valid for kind = \"bin\"",
+    `
+[[module]]
+name = "app"
+base-dir = "/repo/app"
+
+[[output]]
+name = "app"
+kind = "lib"
+main = "Alpha.main"
+out = "/tmp/out/libapp.sklib"
+`,
+  )
+}
+
+fun testMultiOutputEndToEndCheckAndBuild(): void {
+  tmpRoot = `/tmp/skc-multi-out-${Time.time_ns()}-${Ksuid::create()}`;
+  srcDir = Path.join(tmpRoot, "src");
+  testDir = Path.join(tmpRoot, "tests");
+  outDev = Path.join(tmpRoot, "out-dev");
+  outRel = Path.join(tmpRoot, "out-rel");
+  _ = System.subprocess(
+    Array["mkdir", "-p", srcDir, testDir, outDev, outRel],
+  ).fromSuccess();
+  try {
+    FileSystem.writeTextFile(
+      Path.join(srcDir, "Shared.sk"),
+      "module Shared;\nfun factor(): Int { 2 }\nmodule end;\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(srcDir, "Alpha.sk"),
+      "module Alpha;\nfun main(): void {\n  print_string(`alpha:${21 * Shared.factor()}`)\n}\nfun badArity(x: Int): void { _ = x }\nfun badRet(): Int { 1 }\nmodule end;\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(srcDir, "Beta.sk"),
+      "module Beta;\nfun main(): void {\n  print_string(`beta:${42 * Shared.factor()}`)\n}\nmodule end;\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(testDir, "Suite.sk"),
+      "module Suite;\nfun testOnly(): void {\n  print_string(`test:${3 * Shared.factor()}`)\n}\nmodule end;\n",
+    );
+
+    runSkc = (args: Array<String>) ->
+      System.popen{
+        args => Array["skc"].concat(args),
+        env => Map["SKC_COMPILE_WORKERS" => "2"],
+      }.fromSuccess();
+
+    baseModules = `
+[[module]]
+name = "app"
+base-dir = "${tmpRoot}"
+skip-sources = ["${srcDir}/Shared.sk", "${srcDir}/Alpha.sk", "${srcDir}/Beta.sk"]
+
+[[module]]
+name = "app__test"
+base-dir = "${tmpRoot}"
+deps = ["app"]
+skip-sources = ["${testDir}/Suite.sk"]
+`;
+
+    // 1. `--check` catches missing, parameterized, non-void, and root-module-isolated entry points.
+    checkDb = Path.join(tmpRoot, "state-check.db");
+    writeCheckPlan = (name: String, outBlock: String) -> {
+      p = Path.join(tmpRoot, `plan-check-${name}.toml`);
+      FileSystem.writeTextFile(p, baseModules + outBlock);
+      p
+    };
+
+    pMissing = runSkc(
+      Array[
+        "--check",
+        "--plan",
+        writeCheckPlan(
+          "missing",
+          `[[output]]\nname = "a"\nkind = "bin"\nmain = "Alpha.nope"\nroot-module = "app"\nout = "${outDev}/a"\n`,
+        ),
+        "--state-db",
+        checkDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectFalse(pMissing.success(), "expected missing entry to fail --check");
+    T.expectTrue(
+      pMissing.stderr.contains("Entry point 'Alpha.nope' not found"),
+      pMissing.stderr,
+    );
+
+    pArity = runSkc(
+      Array[
+        "--check",
+        "--plan",
+        writeCheckPlan(
+          "arity",
+          `[[output]]\nname = "a"\nkind = "bin"\nmain = "Alpha.badArity"\nroot-module = "app"\nout = "${outDev}/a"\n`,
+        ),
+        "--state-db",
+        checkDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectFalse(
+      pArity.success(),
+      "expected parameterized entry to fail --check",
+    );
+    T.expectTrue(
+      pArity.stderr.contains("must take no parameters"),
+      pArity.stderr,
+    );
+
+    pRet = runSkc(
+      Array[
+        "--check",
+        "--plan",
+        writeCheckPlan(
+          "ret",
+          `[[output]]\nname = "a"\nkind = "bin"\nmain = "Alpha.badRet"\nroot-module = "app"\nout = "${outDev}/a"\n`,
+        ),
+        "--state-db",
+        checkDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectFalse(pRet.success(), "expected non-void entry to fail --check");
+    T.expectTrue(pRet.stderr.contains("must return void"), pRet.stderr);
+
+    // Isolation: `root-module = "app"` cannot see `Suite.testOnly` from `app__test`.
+    pIsolated = runSkc(
+      Array[
+        "--check",
+        "--plan",
+        writeCheckPlan(
+          "iso",
+          `[[output]]\nname = "a"\nkind = "bin"\nmain = "Suite.testOnly"\nroot-module = "app"\nout = "${outDev}/a"\n`,
+        ),
+        "--state-db",
+        checkDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectFalse(
+      pIsolated.success(),
+      "expected root-module=app not to see app__test symbols",
+    );
+
+    // 2. Unified dev build: 2 bins (`root-module = "app"`) + test (`root-module = "app__test"`) + lib (`.sklib`).
+    planDev = Path.join(tmpRoot, "plan-dev.toml");
+    FileSystem.writeTextFile(
+      planDev,
+      baseModules +
+        `
+[[output]]
+name = "alpha"
+kind = "bin"
+main = "Alpha.main"
+root-module = "app"
+out = "${outDev}/alpha"
+
+[[output]]
+name = "beta"
+kind = "bin"
+main = "Beta.main"
+root-module = "app"
+out = "${outDev}/beta"
+
+[[output]]
+name = "test"
+kind = "bin"
+main = "Suite.testOnly"
+root-module = "app__test"
+out = "${outDev}/test"
+
+[[output]]
+name = "app"
+kind = "lib"
+root-module = "app"
+out = "${outDev}/libapp.sklib"
+`,
+    );
+    pCheckOk = runSkc(
+      Array[
+        "--check",
+        "--plan",
+        planDev,
+        "--state-db",
+        checkDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectTrue(pCheckOk.success(), pCheckOk.stderr);
+
+    devDb = Path.join(tmpRoot, "state-dev.db");
+    pDev = runSkc(
+      Array[
+        "--plan",
+        planDev,
+        "--state-db",
+        devDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectTrue(pDev.success(), pDev.stderr);
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "alpha")])
+        .fromSuccess()
+        .stdout.trim(),
+      "alpha:42",
+    );
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "beta")])
+        .fromSuccess()
+        .stdout.trim(),
+      "beta:84",
+    );
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "test")])
+        .fromSuccess()
+        .stdout.trim(),
+      "test:6",
+    );
+    T.expectTrue(FileSystem.exists(Path.join(outDev, "libapp.sklib")));
+
+    // 2b. Incremental edit of Alpha.sk updates alpha while keeping beta & test working.
+    FileSystem.writeTextFile(
+      Path.join(srcDir, "Alpha.sk"),
+      "module Alpha;\nfun main(): void {\n  print_string(`alpha:${50 * Shared.factor()}`)\n}\nmodule end;\n",
+    );
+    pDevInc = runSkc(
+      Array[
+        "--plan",
+        planDev,
+        "--state-db",
+        devDb,
+        "-o",
+        Path.join(outDev, "dummy"),
+      ],
+    );
+    T.expectTrue(pDevInc.success(), pDevInc.stderr);
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "alpha")])
+        .fromSuccess()
+        .stdout.trim(),
+      "alpha:100",
+    );
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "beta")])
+        .fromSuccess()
+        .stdout.trim(),
+      "beta:84",
+    );
+    T.expectEq(
+      System.subprocess(Array[Path.join(outDev, "test")])
+        .fromSuccess()
+        .stdout.trim(),
+      "test:6",
+    );
+
+    // 3. Release mode (`--release -O2`, Option B isolated backends) sharing frontend.
+    planRel = Path.join(tmpRoot, "plan-rel.toml");
+    FileSystem.writeTextFile(
+      planRel,
+      baseModules +
+        `
+[[output]]
+name = "alpha"
+kind = "bin"
+main = "Alpha.main"
+root-module = "app"
+out = "${outRel}/alpha"
+
+[[output]]
+name = "beta"
+kind = "bin"
+main = "Beta.main"
+root-module = "app"
+out = "${outRel}/beta"
+`,
+    );
+    pRel = runSkc(
+      Array[
+        "--release",
+        "-O2",
+        "--plan",
+        planRel,
+        "--state-db",
+        Path.join(tmpRoot, "state-rel.db"),
+        "-o",
+        Path.join(outRel, "dummy"),
+      ],
+    );
+    T.expectTrue(pRel.success(), pRel.stderr);
+    T.expectEq(
+      System.subprocess(Array[Path.join(outRel, "alpha")])
+        .fromSuccess()
+        .stdout.trim(),
+      "alpha:100",
+    );
+    T.expectEq(
+      System.subprocess(Array[Path.join(outRel, "beta")])
+        .fromSuccess()
+        .stdout.trim(),
+      "beta:84",
+    )
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", tmpRoot])
+  }
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1952,6 +2379,14 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "expand_flag_groups_preserves_defines",
         func => () ~> testExpandFlagGroupsPreservesDefines(),
+      },
+      T.Test{
+        name => "multi_output_plan_parsing_and_closure",
+        func => () ~> testMultiOutputPlanParsingAndClosure(),
+      },
+      T.Test{
+        name => "multi_output_end_to_end_check_and_build",
+        func => () ~> testMultiOutputEndToEndCheckAndBuild(),
       },
     ],
   )
