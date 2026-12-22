@@ -1,0 +1,73 @@
+module alias T = SKTest;
+module alias V = SKCsv;
+
+module StreamAndChunkedCsvTests;
+
+@test
+fun test_streaming_one_char_at_a_time(): void {
+  input = "a,b,c\r\n1,\"two\nlines\",\"quote\"\"here\"\"\"\r\n3,4,5";
+  expected = V.parseRows(input).fromSuccess();
+
+  reader = V.StreamReader::create();
+  allRows = mutable Vector[];
+  for (ch in input.getIter()) {
+    (next, rows) = reader.feed(ch.toString()).fromSuccess();
+    !reader = next;
+    for (r in rows) {
+      allRows.push(r);
+    };
+  };
+  for (r in reader.finish().fromSuccess()) {
+    allRows.push(r);
+  };
+  T.expectEq(allRows.toArray(), expected);
+}
+
+@test
+fun test_chunked_csv_cutoff_and_cross_chunk_quotes(): void {
+  chunks = Array["id,val\n", "1,alpha\n", "2,beta\n", "3,gamma\n", "4,delta\n"];
+  cc = V.ChunkedCsv::create(chunks).fromSuccess();
+  T.expectEq(cc.allRows().fromSuccess().size(), 5);
+
+  // Replace chunk 1 with 2 lines: boundary state at end of chunk 1 is still
+  // clean StateFieldStart, so cutoff stops immediately (only 1 chunk reparsed!).
+  (cc2, reparsed) = cc.updateChunk(1, "1,ALPHA\n1b,EXTRA\n").fromSuccess();
+  T.expectEq(reparsed, 1);
+  rows2 = cc2.allRows().fromSuccess();
+  T.expectEq(rows2.size(), 6);
+  T.expectEq(rows2[1].fields, Array["1", "ALPHA"]);
+  T.expectEq(rows2[2].fields, Array["1b", "EXTRA"]);
+  T.expectEq(rows2[3].fields, Array["2", "beta"]);
+
+  // Cross-chunk quoted field spanning chunks 1 and 2.
+  cc3 = V.ChunkedCsv::create(
+    Array["id,note\n", "1,\"hello\n", "world\"\n", "2,ok\n"],
+  ).fromSuccess();
+  rows3 = cc3.allRows().fromSuccess();
+  T.expectEq(rows3.size(), 3);
+  T.expectEq(rows3[1].fields, Array["1", "hello\nworld"]);
+  T.expectEq(rows3[2].fields, Array["2", "ok"]);
+
+  // Editing chunk 0 from "" to non-empty (and back) when chunk 1 starts with U+FEFF
+  // must re-evaluate chunk 1's BOM eligibility rather than cutting off early.
+  bom = String::fromChars(Array[Char::fromCode(0xFEFF)]);
+  ccBom = V.ChunkedCsv::create(Array["", `${bom}a,b\n`]).fromSuccess();
+  T.expectEq(
+    ccBom.allRows().fromSuccess(),
+    V.parseRows(`${bom}a,b\n`).fromSuccess(),
+  );
+  (ccBom2, reparsedBom) = ccBom.updateChunk(0, "x,y\n").fromSuccess();
+  T.expectEq(reparsedBom, 2);
+  T.expectEq(
+    ccBom2.allRows().fromSuccess(),
+    V.parseRows(`x,y\n${bom}a,b\n`).fromSuccess(),
+  );
+  (ccBom3, reparsedBom2) = ccBom2.updateChunk(0, "").fromSuccess();
+  T.expectEq(reparsedBom2, 2);
+  T.expectEq(
+    ccBom3.allRows().fromSuccess(),
+    V.parseRows(`${bom}a,b\n`).fromSuccess(),
+  );
+}
+
+module end;

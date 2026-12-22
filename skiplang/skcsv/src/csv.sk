@@ -1,0 +1,494 @@
+module SKCsv;
+
+class CsvError(message: String, line: Int, column: Int) uses Orderable, Show {
+  fun toString(): String {
+    `CsvError(${this.line}:${this.column}): ${this.message}`
+  }
+}
+
+value class CsvConfig{
+  delimiter: Char = ',',
+  quote: Char = '"',
+  hasHeader: Bool = true,
+  strictColumns: Bool = false,
+  trimSpaces: Bool = false,
+  lineEnding: String = "\n",
+} uses Orderable {
+  static fun tsv(
+    hasHeader: Bool = true,
+    strictColumns: Bool = false,
+  ): CsvConfig {
+    CsvConfig{delimiter => '\t', hasHeader, strictColumns}
+  }
+}
+
+class Row(fields: Array<String>) uses Orderable, Show {
+  fun size(): Int {
+    this.fields.size()
+  }
+
+  fun isEmpty(): Bool {
+    this.fields.isEmpty()
+  }
+
+  fun get(index: Int): String {
+    this.fields[index]
+  }
+
+  fun maybeGet(index: Int): ?String {
+    if (index < 0 || index >= this.fields.size()) {
+      None()
+    } else {
+      Some(this.fields[index])
+    }
+  }
+
+  fun toString(): String {
+    `Row(${this.fields})`
+  }
+}
+
+class Table(headers: Array<String>, rows: Array<Row>) uses Orderable, Show {
+  fun rowCount(): Int {
+    this.rows.size()
+  }
+
+  fun colCount(): Int {
+    this.headers.size()
+  }
+
+  fun headerIndex(name: String): ?Int {
+    for (i in Range(0, this.headers.size())) {
+      if (this.headers[i] == name) {
+        return Some(i);
+      };
+    };
+    None()
+  }
+
+  fun get(rowIndex: Int, colName: String): ?String {
+    if (rowIndex < 0 || rowIndex >= this.rows.size()) {
+      return None();
+    };
+    this.headerIndex(colName).flatMap(colIdx ->
+      this.rows[rowIndex].maybeGet(colIdx)
+    )
+  }
+
+  fun toString(): String {
+    `Table(${this.headers.size()} cols, ${this.rows.size()} rows)`
+  }
+}
+
+// Parse state for RFC 4180 state machine (shared with streaming reader).
+base class ParseState uses Orderable {
+  children =
+  | StateFieldStart()
+  | StateUnquoted()
+  | StateQuoted()
+  | StateQuoteEnd()
+  | StateAfterQuoteWs()
+  | StateAfterCR()
+}
+
+// Immutable, Orderable state snapshot for RFC 4180 streaming CSV parsing.
+class StreamReader(
+  config: CsvConfig,
+  state: ParseState = StateFieldStart(),
+  curField: Array<Char> = Array[],
+  curRow: Array<String> = Array[],
+  line: Int = 1,
+  col: Int = 1,
+  expectedCols: ?Int = None(),
+) uses Orderable {
+  static fun create(config: CsvConfig = CsvConfig{}): StreamReader {
+    StreamReader(config)
+  }
+
+  fun inQuotedField(): Bool {
+    this.state is StateQuoted() || this.state is StateQuoteEnd()
+  }
+
+  fun hasPendingData(): Bool {
+    !this.curField.isEmpty() ||
+      !this.curRow.isEmpty() ||
+      this.state is StateUnquoted() ||
+      this.state is StateQuoted() ||
+      this.state is StateQuoteEnd() ||
+      this.state is StateAfterQuoteWs()
+  }
+
+  // Feed a chunk of text and emit all completed rows found in this chunk.
+  fun feed(chunk: String): Result<(StreamReader, Array<Row>), CsvError> {
+    delim = this.config.delimiter;
+    quote = this.config.quote;
+    trim = this.config.trimSpaces;
+    strict = this.config.strictColumns;
+
+    state = this.state;
+    curField = mutable Vector[];
+    for (c in this.curField) {
+      curField.push(c);
+    };
+    curRow = mutable Vector[];
+    for (s in this.curRow) {
+      curRow.push(s);
+    };
+    rows = mutable Vector[];
+    line = this.line;
+    col = this.col;
+    expectedCols = this.expectedCols;
+
+    finishField = () -> {
+      s = String::fromChars(curField.toArray());
+      curField.clear();
+      curRow.push(if (trim) s.trim() else s);
+    };
+
+    finishRow: () -> Result<void, CsvError> = () -> {
+      rowArr = curRow.toArray();
+      curRow.clear();
+      if (strict) {
+        expectedCols match {
+        | None() -> !expectedCols = Some(rowArr.size())
+        | Some(exp) if (rowArr.size() != exp) ->
+          return Failure(
+            CsvError(
+              `Expected ${exp} columns, got ${rowArr.size()}`,
+              line,
+              col,
+            ),
+          )
+        | _ -> void
+        };
+      };
+      rows.push(Row(rowArr));
+      Success(void)
+    };
+
+    for (ch in chunk.getIter()) {
+      // Handle deferred '\n' after '\r'.
+      if (state is StateAfterCR()) {
+        !state = StateFieldStart();
+        if (ch == '\n') {
+          continue;
+        };
+      };
+
+      state match {
+      | StateFieldStart() ->
+        if (
+          ch.code() == 0xFEFF &&
+          line == 1 &&
+          col == 1 &&
+          curRow.isEmpty() &&
+          curField.isEmpty()
+        ) {
+          !col = col + 1;
+        } else if (trim && ch != delim && (ch == ' ' || ch == '\t')) {
+          !col = col + 1;
+        } else if (ch == quote) {
+          !state = StateQuoted();
+          !col = col + 1;
+        } else if (ch == delim) {
+          finishField();
+          !col = col + 1;
+        } else if (ch == '\r') {
+          if (!curRow.isEmpty()) {
+            finishField();
+            finishRow()?;
+          };
+          !line = line + 1;
+          !col = 1;
+          !state = StateAfterCR();
+        } else if (ch == '\n') {
+          if (!curRow.isEmpty()) {
+            finishField();
+            finishRow()?;
+          };
+          !line = line + 1;
+          !col = 1;
+        } else {
+          curField.push(ch);
+          !state = StateUnquoted();
+          !col = col + 1;
+        }
+      | StateUnquoted() ->
+        if (ch == delim) {
+          finishField();
+          !state = StateFieldStart();
+          !col = col + 1;
+        } else if (ch == '\r') {
+          finishField();
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateAfterCR();
+        } else if (ch == '\n') {
+          finishField();
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateFieldStart();
+        } else if (ch == quote) {
+          return Failure(
+            CsvError("Unexpected quote in unquoted field", line, col),
+          );
+        } else {
+          curField.push(ch);
+          !col = col + 1;
+        }
+      | StateQuoted() ->
+        if (ch == quote) {
+          !state = StateQuoteEnd();
+          !col = col + 1;
+        } else {
+          curField.push(ch);
+          if (ch == '\n') {
+            !line = line + 1;
+            !col = 1;
+          } else {
+            !col = col + 1;
+          };
+        }
+      | StateQuoteEnd() ->
+        if (trim && ch != delim && (ch == ' ' || ch == '\t')) {
+          !state = StateAfterQuoteWs();
+          !col = col + 1;
+        } else if (ch == quote) {
+          // Escaped quote ("") inside quoted field.
+          curField.push(quote);
+          !state = StateQuoted();
+          !col = col + 1;
+        } else if (ch == delim) {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          !state = StateFieldStart();
+          !col = col + 1;
+        } else if (ch == '\r') {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateAfterCR();
+        } else if (ch == '\n') {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateFieldStart();
+        } else {
+          return Failure(
+            CsvError(
+              `Unexpected character '${ch}' after closing quote`,
+              line,
+              col,
+            ),
+          );
+        }
+      | StateAfterQuoteWs() ->
+        if (trim && ch != delim && (ch == ' ' || ch == '\t')) {
+          !col = col + 1;
+        } else if (ch == delim) {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          !state = StateFieldStart();
+          !col = col + 1;
+        } else if (ch == '\r') {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateAfterCR();
+        } else if (ch == '\n') {
+          s = String::fromChars(curField.toArray());
+          curField.clear();
+          curRow.push(s);
+          finishRow()?;
+          !line = line + 1;
+          !col = 1;
+          !state = StateFieldStart();
+        } else {
+          return Failure(
+            CsvError(
+              `Unexpected character '${ch}' after closing quote`,
+              line,
+              col,
+            ),
+          );
+        }
+      | StateAfterCR() -> void
+      };
+    };
+
+    nextReader = StreamReader(
+      this.config,
+      state,
+      curField.toArray(),
+      curRow.toArray(),
+      line,
+      col,
+      expectedCols,
+    );
+    Success((nextReader, rows.toArray()))
+  }
+
+  // Finalize stream at EOF, emitting any trailing row without a final newline.
+  fun finish(): Result<Array<Row>, CsvError> {
+    if (this.state is StateQuoted()) {
+      return Failure(
+        CsvError("Unclosed quoted field at end of input", this.line, this.col),
+      );
+    };
+    if (!this.hasPendingData()) {
+      return Success(Array[]);
+    };
+    curRow = mutable Vector[];
+    for (s in this.curRow) {
+      curRow.push(s);
+    };
+    rawField = String::fromChars(this.curField);
+    fieldVal = if (
+      this.state is StateQuoteEnd() ||
+      this.state is StateAfterQuoteWs() ||
+      !this.config.trimSpaces
+    ) {
+      rawField
+    } else {
+      rawField.trim()
+    };
+    curRow.push(fieldVal);
+    rowArr = curRow.toArray();
+    if (this.config.strictColumns) {
+      this.expectedCols match {
+      | Some(exp) if (rowArr.size() != exp) ->
+        return Failure(
+          CsvError(
+            `Expected ${exp} columns, got ${rowArr.size()}`,
+            this.line,
+            this.col,
+          ),
+        )
+      | _ -> void
+      };
+    };
+    Success(Array[Row(rowArr)])
+  }
+}
+
+fun parseRows(
+  input: String,
+  config: CsvConfig = CsvConfig{},
+): Result<Array<Row>, CsvError> {
+  (reader, rows1) = StreamReader::create(config).feed(input)?;
+  rows2 = reader.finish()?;
+  if (rows2.isEmpty()) {
+    Success(rows1)
+  } else {
+    Success(rows1.concat(rows2))
+  }
+}
+
+fun parseTable(
+  input: String,
+  config: CsvConfig = CsvConfig{},
+): Result<Table, CsvError> {
+  allRows = parseRows(input, config)?;
+  if (allRows.isEmpty()) {
+    return Success(Table(Array[], Array[]));
+  };
+  if (config.hasHeader) {
+    headers = allRows[0].fields;
+    body = allRows.slice(1, allRows.size());
+    Success(Table(headers, body))
+  } else {
+    Success(Table(Array[], allRows))
+  }
+}
+
+fun writeField(field: String, config: CsvConfig = CsvConfig{}): String {
+  delim = config.delimiter;
+  quote = config.quote;
+  needsQuote = false;
+  firstChar: ?Char = None();
+  lastChar: ?Char = None();
+  for (ch in field.getIter()) {
+    if (firstChar is None()) {
+      !firstChar = Some(ch);
+    };
+    !lastChar = Some(ch);
+    if (ch == delim || ch == quote || ch == '\n' || ch == '\r') {
+      !needsQuote = true;
+      break void;
+    };
+  };
+  if (!needsQuote && firstChar == Some(Char::fromCode(0xFEFF))) {
+    !needsQuote = true;
+  };
+  if (!needsQuote && config.trimSpaces) {
+    isTrimWs = (opt: ?Char) ->
+      opt match {
+      | Some(c) -> c != delim && (c == ' ' || c == '\t')
+      | None() -> false
+      };
+    if (isTrimWs(firstChar) || isTrimWs(lastChar)) {
+      !needsQuote = true;
+    };
+  };
+  if (!needsQuote) {
+    return field;
+  };
+  out = mutable Vector[];
+  out.push(quote);
+  for (ch in field.getIter()) {
+    if (ch == quote) {
+      out.push(quote);
+    };
+    out.push(ch);
+  };
+  out.push(quote);
+  String::fromChars(out.toArray())
+}
+
+fun writeRow(
+  fields: readonly Array<String>,
+  config: CsvConfig = CsvConfig{},
+): String {
+  if (fields.size() == 1 && fields[0].isEmpty()) {
+    return String::fromChars(Array[config.quote, config.quote]);
+  };
+  sep = config.delimiter.toString();
+  sep.join(fields.map(f -> writeField(f, config)))
+}
+
+fun writeRows(
+  rows: readonly Array<Row>,
+  config: CsvConfig = CsvConfig{},
+): String {
+  if (rows.isEmpty()) {
+    return "";
+  };
+  lines = rows.map(r -> writeRow(r.fields, config));
+  config.lineEnding.join(lines) + config.lineEnding
+}
+
+fun writeTable(table: Table, config: CsvConfig = CsvConfig{}): String {
+  allRows = mutable Vector[];
+  if (!table.headers.isEmpty()) {
+    allRows.push(Row(table.headers));
+  };
+  for (r in table.rows) {
+    allRows.push(r);
+  };
+  writeRows(allRows.toArray(), config)
+}
+
+module end;

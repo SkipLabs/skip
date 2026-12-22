@@ -1,0 +1,109 @@
+module SKCsv;
+
+// Structural boundary state (excludes line/col numbers so inserting or removing
+// lines in chunk `k` still hits cutoff on chunk `k+1` when the parser returns
+// to the same structural state).
+private fun sameBoundaryState(a: StreamReader, b: StreamReader): Bool {
+  a.state == b.state &&
+    a.curField == b.curField &&
+    a.curRow == b.curRow &&
+    a.expectedCols == b.expectedCols &&
+    (a.line == 1 && a.col == 1) == (b.line == 1 && b.col == 1)
+}
+
+class CsvChunkEntry(
+  text: String,
+  entryState: StreamReader,
+  exitState: StreamReader,
+  rows: Array<Row>,
+) uses Orderable
+
+// Incremental chunked CSV parser (immutable & `Orderable`).
+// Editing chunk `k` re-parses chunk `k` and propagates forward only while the
+// boundary `StreamReader` state changes (stopping immediately on cutoff).
+class ChunkedCsv(
+  config: CsvConfig,
+  entries: Array<CsvChunkEntry>,
+) uses Orderable {
+  static fun create(
+    chunks: Array<String>,
+    config: CsvConfig = CsvConfig{},
+  ): Result<ChunkedCsv, CsvError> {
+    entries = mutable Vector[];
+    cur = StreamReader::create(config);
+    for (chunk in chunks) {
+      (next, rows) = cur.feed(chunk)?;
+      entries.push(CsvChunkEntry(chunk, cur, next, rows));
+      !cur = next;
+    };
+    Success(ChunkedCsv(config, entries.toArray()))
+  }
+
+  fun chunkCount(): Int {
+    this.entries.size()
+  }
+
+  fun chunkRows(index: Int): Array<Row> {
+    this.entries[index].rows
+  }
+
+  // All rows across all chunks, flushing any trailing row without final newline.
+  fun allRows(): Result<Array<Row>, CsvError> {
+    out = mutable Vector[];
+    for (e in this.entries) {
+      for (r in e.rows) {
+        out.push(r);
+      };
+    };
+    if (!this.entries.isEmpty()) {
+      tail = this.entries[this.entries.size() - 1].exitState.finish()?;
+      for (r in tail) {
+        out.push(r);
+      };
+    };
+    Success(out.toArray())
+  }
+
+  // Update chunk `index` with `newText`. Propagates forward only while the
+  // structural boundary state changes. Returns `(updated, chunksReparsed)`.
+  fun updateChunk(
+    index: Int,
+    newText: String,
+  ): Result<(ChunkedCsv, Int), CsvError> {
+    n = this.entries.size();
+    updated = this.entries.clone();
+    entryState = if (index == 0) {
+      StreamReader::create(this.config)
+    } else {
+      updated[index - 1].exitState
+    };
+    (newExit, newRows) = entryState.feed(newText)?;
+    prevExit = updated[index].exitState;
+    updated.set(index, CsvChunkEntry(newText, entryState, newExit, newRows));
+    reparsed = 1;
+
+    curExit = newExit;
+    if (!sameBoundaryState(curExit, prevExit)) {
+      for (i in Range(index + 1, n)) {
+        oldEntry = updated[i];
+        if (sameBoundaryState(oldEntry.entryState, curExit)) {
+          break void;
+        };
+        (nextExit, nextRows) = curExit.feed(oldEntry.text)?;
+        updated.set(
+          i,
+          CsvChunkEntry(oldEntry.text, curExit, nextExit, nextRows),
+        );
+        !reparsed = reparsed + 1;
+        if (sameBoundaryState(nextExit, oldEntry.exitState)) {
+          break void;
+        };
+        !curExit = nextExit;
+      };
+    };
+
+    Success((ChunkedCsv(this.config, updated.chill()), reparsed))
+  }
+}
+
+module end;
