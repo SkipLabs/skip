@@ -27,6 +27,230 @@ fun isLlvmBitcode(bytes: Array<UInt8>): Bool {
     (b0 == 0xDE && b1 == 0xC0 && b2 == 0x17 && b3 == 0x0B)
 }
 
+fun detectHostClangTriple(fmt: TargetFormat): String {
+  fmt match {
+  | FormatWasm() -> "wasm32-unknown-unknown"
+  | FormatElf() ->
+    arch = System.subprocess(Array["uname", "-m"]) match {
+    | Success(p) if (p.success()) -> p.stdout.trim()
+    | _ ->
+      throw FallbackRequestedError(
+        "failed to detect host architecture for LLVM bitcode compilation",
+      )
+    };
+    if (arch == "aarch64" || arch == "arm64") {
+      "aarch64-unknown-linux-gnu"
+    } else {
+      "x86_64-unknown-linux-gnu"
+    }
+  | FormatMachO() ->
+    arch = System.subprocess(Array["uname", "-m"]) match {
+    | Success(p) if (p.success()) -> p.stdout.trim()
+    | _ ->
+      throw FallbackRequestedError(
+        "failed to detect host architecture for LLVM bitcode compilation",
+      )
+    };
+    if (arch == "aarch64" || arch == "arm64") {
+      "arm64-apple-darwin"
+    } else {
+      "x86_64-apple-darwin"
+    }
+  }
+}
+
+// Return an explicit LLVM target triple ONLY when the caller passed `-m`/`-arch`
+// (or for Wasm32). Returns `""` otherwise so `clang -c -x ir` preserves the
+// bitcode module's own target triple and avoids spawning `uname -m` on every link.
+fun effectiveLtoTargetTriple(
+  fmt: TargetFormat,
+  targetMach: ?Int,
+  targetArch: ?String,
+): String {
+  fmt match {
+  | FormatWasm() -> "wasm32-unknown-unknown"
+  | FormatElf() ->
+    targetMach match {
+    | Some(183) -> "aarch64-unknown-linux-gnu"
+    | Some(62) -> "x86_64-unknown-linux-gnu"
+    | _ -> ""
+    }
+  | FormatMachO() ->
+    targetArch match {
+    | Some("arm64")
+    | Some("aarch64") ->
+      "arm64-apple-darwin"
+    | Some("x86_64") -> "x86_64-apple-darwin"
+    | _ -> ""
+    }
+  }
+}
+
+fun clangVersionFingerprint(): String {
+  try {
+    System.subprocess(Array["clang", "--version"]) match {
+    | Success(p) if (p.success()) ->
+      p.stdout.split("\n").maybeGet(0).default("").trim()
+    | _ -> ""
+    }
+  } catch {
+  | _ -> ""
+  }
+}
+
+// Extract the `target triple = "..."` line from an LLVM bitcode file via `opt -S`
+// so `clang -c -x ir` does not silently override a cross-arch module triple with
+// the host default when no explicit `-m`/`-arch` flag was provided.
+private fun extractBitcodeModuleTriple(inPath: String): ?String {
+  try {
+    System.subprocess(Array["opt", "-S", "-o", "-", inPath]) match {
+    | Success(p) if (p.success()) ->
+      for (line in p.stdout.split("\n")) {
+        trimmed = line.trim();
+        if (
+          trimmed.startsWith("target triple = \"") &&
+          trimmed.endsWith("\"")
+        ) {
+          rest = trimmed.stripPrefix("target triple = \"");
+          t = rest.stripSuffix("\"");
+          if (!t.isEmpty()) return Some(t)
+        } else if (
+          trimmed.startsWith("define ") ||
+          trimmed.startsWith("declare ") ||
+          trimmed.startsWith("@")
+        ) {
+          break void
+        }
+      };
+      None()
+    | _ -> None()
+    }
+  } catch {
+  | _ -> None()
+  }
+}
+
+// Compile an LLVM bitcode object (`BC\xc0\xde` or wrapper) to a native
+// relocatable object file (`.o`) via `clang -c -x ir` so it can be linked
+// natively inside the SKStore reactive DAG without falling back to lld.
+// Environment or compilation failures throw `FallbackRequestedError` so the
+// system linker can handle LTO cleanly.
+fun compileLlvmBitcodeToNativeObject(
+  id: String,
+  bytes: Array<UInt8>,
+  fmt: TargetFormat,
+  pic: Bool = false,
+  targetTriple: ?String = None(),
+  optLevel: String = "-O2",
+): Array<UInt8> {
+  tmpDir = Environ.varOpt("TMPDIR") match {
+  | Some(d) if (!d.isEmpty()) -> d
+  | _ -> "/tmp"
+  };
+  tag = Ksuid::create();
+  workDir = Path.join(tmpDir, `filin-lto-${tag}`);
+  Posix.mkdir(workDir, 0o700) match {
+  | Success _ -> void
+  | Failure(err) ->
+    throw FallbackRequestedError(
+      `failed to create private temp dir '${workDir}' for LLVM bitcode '${id}': ${err}`,
+    )
+  };
+  inPath = Path.join(workDir, "input.bc");
+  outPath = Path.join(workDir, "output.o");
+  try {
+    writeFileBytes(inPath, bytes);
+    effTriple = targetTriple match {
+    | Some(t) if (!t.isEmpty()) -> t
+    | _ ->
+      fmt match {
+      | FormatWasm() -> "wasm32-unknown-unknown"
+      | _ ->
+        extractBitcodeModuleTriple(inPath) match {
+        | Some(modTriple) -> modTriple
+        | None() ->
+          throw FallbackRequestedError(
+            `cannot determine target triple for LLVM bitcode '${id}' without explicit -m/-arch`,
+          )
+        }
+      }
+    };
+    args = mutable Vector<String>[
+      "clang",
+      "-c",
+      "-x",
+      "ir",
+      optLevel,
+      `--target=${effTriple}`,
+    ];
+    fmt match {
+    | FormatWasm() -> void
+    | FormatElf() ->
+      if (pic) {
+        args.push("-fPIC")
+      } else {
+        args.push("-fno-pie")
+      }
+    | FormatMachO() -> void
+    };
+    args.push("-o");
+    args.push(outPath);
+    args.push(inPath);
+    outBuf = mutable Vector<String>[];
+    p = System.subprocess(
+      args.toArray(),
+      s -> outBuf.push(s),
+      s -> outBuf.push(s),
+    ) match {
+    | Success(res) -> res
+    | Failure(err) ->
+      throw FallbackRequestedError(
+        `failed to invoke clang for LLVM bitcode '${id}': ${err}`,
+      )
+    };
+    if (!p.success()) {
+      throw FallbackRequestedError(
+        `failed to compile LLVM bitcode '${id}' via clang: ${outBuf
+          .collect(Array)
+          .join("")}`,
+      )
+    };
+    objBytes = readFileBytes(outPath);
+    validMagic = fmt match {
+    | FormatElf() ->
+      objBytes.size() >= 4 &&
+        objBytes[0].toInt() == 0x7F &&
+        objBytes[1].toInt() == 0x45 &&
+        objBytes[2].toInt() == 0x4C &&
+        objBytes[3].toInt() == 0x46
+    | FormatWasm() ->
+      objBytes.size() >= 4 &&
+        objBytes[0].toInt() == 0x00 &&
+        objBytes[1].toInt() == 0x61 &&
+        objBytes[2].toInt() == 0x73 &&
+        objBytes[3].toInt() == 0x6D
+    | FormatMachO() ->
+      objBytes.size() >= 4 &&
+        ((objBytes[0].toInt() == 0xCF &&
+          objBytes[1].toInt() == 0xFA &&
+          objBytes[2].toInt() == 0xED &&
+          objBytes[3].toInt() == 0xFE) ||
+          (objBytes[0].toInt() == 0xFE &&
+            objBytes[1].toInt() == 0xED &&
+            objBytes[2].toInt() == 0xFA &&
+            objBytes[3].toInt() == 0xCF))
+    };
+    if (!validMagic) {
+      throw FallbackRequestedError(
+        `clang produced unexpected object format for LLVM bitcode '${id}'`,
+      )
+    };
+    objBytes
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", workDir])
+  }
+}
+
 // Detect GNU thin archive magic (`!<thin>\n`).
 fun isThinArchiveBytes(bytes: Array<UInt8>): Bool {
   bytes.size() >= 8 &&
@@ -285,8 +509,6 @@ fun checkFallbackFlag(args: Array<String>): ?String {
     } else if (a == "-r" || a == "--relocatable") {
       return Some(`relocatable link flag '${a}'`)
     } else if (
-      a == "--version-script" ||
-      a.startsWith("--version-script=") ||
       a == "-T" ||
       (a.startsWith("-T") && a.length() > 2) ||
       a == "--script" ||
@@ -295,36 +517,6 @@ fun checkFallbackFlag(args: Array<String>): ?String {
     ) {
       return Some(`linker script flag '${a}'`)
     } else if (
-      a == "-init" ||
-      a == "--init" ||
-      a.startsWith("--init=") ||
-      a == "-fini" ||
-      a == "--fini" ||
-      a.startsWith("--fini=")
-    ) {
-      return Some(`init/fini symbol flag '${a}'`)
-    } else if (
-      a == "-plugin" ||
-      a.startsWith("-plugin-opt") ||
-      a.startsWith("--plugin-opt") ||
-      a.startsWith("--thinlto-") ||
-      a.startsWith("--lto-") ||
-      a == "-lto_library" ||
-      a == "-object_path_lto" ||
-      a == "-cache_path_lto" ||
-      a == "-flto" ||
-      a.startsWith("-flto=")
-    ) {
-      return Some(`LTO flag '${a}'`)
-    } else if (
-      a == "--wrap" ||
-      a.startsWith("--wrap=") ||
-      a == "--defsym" ||
-      a.startsWith("--defsym=") ||
-      a == "--dynamic-list" ||
-      a.startsWith("--dynamic-list=") ||
-      a == "--export-dynamic-symbol" ||
-      a.startsWith("--export-dynamic-symbol=") ||
       a == "--retain-symbols-file" ||
       a.startsWith("--retain-symbols-file=") ||
       a == "-order_file" ||
@@ -336,23 +528,195 @@ fun checkFallbackFlag(args: Array<String>): ?String {
       a == "-filelist"
     ) {
       return Some(`advanced linker flag '${a}'`)
-    } else if (
-      a == "--import-memory" ||
-      a == "--shared-memory" ||
-      a == "--export-table" ||
-      a == "--import-table" ||
-      a == "--growable-table" ||
-      a == "--import-undefined" ||
-      a == "--experimental-pic" ||
-      a.startsWith("--features=")
-    ) {
+    } else if (a == "--experimental-pic" || a.startsWith("--features=")) {
       return Some(`unsupported Wasm flag '${a}'`)
-    } else if (a == "-static") {
-      return Some("full static executable flag '-static'")
     };
     !i = i + 1
   };
   None()
+}
+
+private fun stripLinkerScriptComments(content: String): String {
+  chars = content.chars();
+  n = chars.size();
+  out = mutable Vector<Char>[];
+  i = 0;
+  while (i < n) {
+    if (i + 1 < n && chars[i] == '/' && chars[i + 1] == '*') {
+      !i = i + 2;
+      while (i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/')) {
+        !i = i + 1
+      };
+      !i = min(n, i + 2);
+      out.push(' ')
+    } else if (chars[i] == '#') {
+      while (i < n && chars[i] != '\n') !i = i + 1
+    } else {
+      out.push(chars[i]);
+      !i = i + 1
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Parse an ELF `--version-script` file, returning `(globalPatterns, localAll, fallbackReason)`.
+// Only anonymous scripts (`{ global: ...; local: *; };`) are handled natively;
+// named version nodes, `extern` blocks, and per-symbol `local:` rules return
+// `Some(reason)` so the caller falls back cleanly.
+fun parseElfVersionScript(content: String): (Array<String>, Bool, ?String) {
+  fallbackReason: ?String = None();
+  // Detect unterminated `/* ... */` block comments before stripping.
+  rawChars = content.chars();
+  ci = 0;
+  inRawQuote = false;
+  while (ci < rawChars.size()) {
+    ch = rawChars[ci];
+    if (inRawQuote) {
+      if (ch == '"') !inRawQuote = false;
+      !ci = ci + 1
+    } else if (ch == '"') {
+      !inRawQuote = true;
+      !ci = ci + 1
+    } else if (
+      ch == '/' &&
+      ci + 1 < rawChars.size() &&
+      rawChars[ci + 1] == '*'
+    ) {
+      !ci = ci + 2;
+      closed = false;
+      while (ci + 1 < rawChars.size()) {
+        if (rawChars[ci] == '*' && rawChars[ci + 1] == '/') {
+          !ci = ci + 2;
+          !closed = true;
+          break void
+        };
+        !ci = ci + 1
+      };
+      if (!closed) {
+        !fallbackReason = Some(
+          "malformed ELF --version-script: unterminated block comment",
+        );
+        break void
+      }
+    } else {
+      !ci = ci + 1
+    }
+  };
+  clean = stripLinkerScriptComments(content);
+  globals = mutable Vector<String>[];
+  localAll = false;
+  // Section state: 0 = outside/default, 1 = global, 2 = local
+  mode = 0;
+  braceDepth = 0;
+  tokens = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  inQuote = false;
+  flushTok = () -> {
+    if (!cur.isEmpty()) {
+      tokens.push(String::fromChars(cur.toArray()));
+      cur.clear()
+    }
+  };
+  for (ch in clean.chars()) {
+    if (inQuote) {
+      if (ch == '"') {
+        !inQuote = false;
+        flushTok()
+      } else {
+        cur.push(ch)
+      }
+    } else if (ch == '"') {
+      flushTok();
+      !inQuote = true
+    } else if (ch == '{' || ch == '}' || ch == ';' || ch == ':') {
+      flushTok();
+      tokens.push(ch.toString())
+    } else if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+      flushTok()
+    } else {
+      cur.push(ch)
+    }
+  };
+  flushTok();
+  if (inQuote && fallbackReason.isNone()) {
+    !fallbackReason = Some(
+      "malformed ELF --version-script: unterminated quoted string",
+    )
+  };
+  ti = 0;
+  while (ti < tokens.size()) {
+    tok = tokens[ti];
+    if (tok == "global" && ti + 1 < tokens.size() && tokens[ti + 1] == ":") {
+      !mode = 1;
+      !ti = ti + 2;
+      continue
+    } else if (
+      tok == "local" &&
+      ti + 1 < tokens.size() &&
+      tokens[ti + 1] == ":"
+    ) {
+      !mode = 2;
+      !ti = ti + 2;
+      continue
+    } else if (tok == "{") {
+      !braceDepth = braceDepth + 1;
+      if (mode == 0) !mode = 1;
+      !ti = ti + 1;
+      continue
+    } else if (tok == "}") {
+      !braceDepth = braceDepth - 1;
+      if (braceDepth < 0 && fallbackReason.isNone()) {
+        !fallbackReason = Some("malformed ELF --version-script: unmatched '}'")
+      };
+      !mode = 0;
+      !ti = ti + 1;
+      continue
+    } else if (tok == "extern") {
+      if (fallbackReason.isNone()) {
+        !fallbackReason = Some("ELF --version-script extern block")
+      };
+      !ti = ti + 1;
+      continue
+    } else if (tok == ";" || tok == ":") {
+      !ti = ti + 1;
+      continue
+    };
+    if (mode == 0) {
+      // Named version node (e.g. `V1 { ... }`) or parent version tag.
+      if (fallbackReason.isNone()) {
+        !fallbackReason = Some(`ELF --version-script named version '${tok}'`)
+      }
+    } else if (mode == 1) {
+      if (tok.contains("[") || tok.contains("]")) {
+        if (fallbackReason.isNone()) {
+          !fallbackReason = Some(
+            `ELF --version-script character-class glob '${tok}'`,
+          )
+        }
+      } else {
+        globals.push(tok)
+      }
+    } else if (mode == 2) {
+      if (tok == "*") {
+        !localAll = true
+      } else if (fallbackReason.isNone()) {
+        !fallbackReason = Some(
+          `ELF --version-script per-symbol local rule '${tok}'`,
+        )
+      }
+    };
+    !ti = ti + 1
+  };
+  if (braceDepth != 0 && fallbackReason.isNone()) {
+    !fallbackReason = Some("malformed ELF --version-script: unclosed '{'")
+  };
+  (globals.toArray(), localAll, fallbackReason)
+}
+
+// Parse an ELF `--dynamic-list` file (`{ sym1; sym2; };`).
+fun parseElfDynamicList(content: String): (Array<String>, ?String) {
+  (globals, _, fallbackReason) = parseElfVersionScript(content);
+  (globals, fallbackReason)
 }
 
 // Strip filin-only CLI flags before exec'ing the fallback linker.

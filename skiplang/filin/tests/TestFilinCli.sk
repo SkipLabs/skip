@@ -103,22 +103,35 @@ fun testCliResponseFileParsingAndExpansion(): void {
 fun testCliFallbackDetectionAndArgStripping(): void {
   T.expectTrue(Filin.checkFallbackFlag(Array["-bundle", "a.o"]).isSome());
   T.expectTrue(Filin.checkFallbackFlag(Array["-r", "a.o"]).isSome());
-  T.expectTrue(Filin.checkFallbackFlag(Array["-flto", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-flto", "a.o"]).isNone());
   T.expectTrue(Filin.checkFallbackFlag(Array["--icf=all", "a.o"]).isNone());
   T.expectTrue(
-    Filin.checkFallbackFlag(Array["--version-script=foo.map", "a.o"]).isSome(),
+    Filin.checkFallbackFlag(Array["--version-script=foo.map", "a.o"]).isNone(),
   );
   T.expectTrue(Filin.checkFallbackFlag(Array["-Tscript.ld", "a.o"]).isSome());
   T.expectTrue(
-    Filin.checkFallbackFlag(Array["--init", "my_init", "a.o"]).isSome(),
+    Filin.checkFallbackFlag(Array["--init", "my_init", "a.o"]).isNone(),
   );
   T.expectTrue(
-    Filin.checkFallbackFlag(Array["--import-memory", "a.o"]).isSome(),
+    Filin.checkFallbackFlag(Array["--import-memory", "a.o"]).isNone(),
+  );
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--shared-memory", "a.o"]).isNone(),
+  );
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--export-table", "a.o"]).isNone(),
+  );
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--growable-table", "a.o"]).isNone(),
   );
   T.expectTrue(
     Filin.checkFallbackFlag(Array["-order_file", "ord", "a.o"]).isSome(),
   );
-  T.expectTrue(Filin.checkFallbackFlag(Array["-static", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-static", "a.o"]).isNone());
+  T.expectTrue(Filin.checkFallbackFlag(Array["--wrap=foo", "a.o"]).isNone());
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--defsym=bar=0x100", "a.o"]).isNone(),
+  );
   // Runtime-injected `--init <db> --filin-state-active` is NOT an ELF `--init` fallback!
   T.expectTrue(
     Filin.checkFallbackFlag(
@@ -1127,9 +1140,8 @@ fun testWasmStackFirstFlagParsing(): void {
   );
   T.expectEq(statusStr(sfSpec.status), "ok");
 
-  // `--no-stack-first` requests the data-first layout, which filin's
-  // in-memory linker cannot produce: it must fall back to wasm-ld (which
-  // honors the flag) rather than silently linking with the wrong layout.
+  // `--no-stack-first` requests the data-first layout, handled natively by
+  // Filin's Wasm linker (`stackFirst => false`) without falling back to wasm-ld.
   nsfSpec = Filin.resolveExternalLinkSpec(
     Filin.FormatWasm(),
     Array[
@@ -1141,7 +1153,9 @@ fun testWasmStackFirstFlagParsing(): void {
     ],
     "__OBJS__",
   );
-  T.expectTrue(nsfSpec.status is Filin.FilinGraphFallback _)
+  T.expectEq(statusStr(nsfSpec.status), "ok");
+  T.expectFalse(nsfSpec.wasmConfig.fromSome().stackFirst);
+  T.expectTrue(sfSpec.wasmConfig.fromSome().stackFirst)
 }
 
 @test
@@ -1330,6 +1344,96 @@ untracked fun testRawFsyncAndFtruncateBoundaries(): void {
       Array[UInt8::truncate(1), UInt8::truncate(2)],
       Filin.readFileBytes(path),
     );
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
+}
+
+@test
+fun testVersionScriptCharClassTriggersFallback(): void {
+  (_, _, fb) = Filin.parseElfVersionScript(
+    "{ global: foo_[0-9]*; local: *; };",
+  );
+  T.expectTrue(fb.isSome());
+  (_, dlFb) = Filin.parseElfDynamicList("{ foo_[0-9]*; };");
+  T.expectTrue(dlFb.isSome());
+  // Malformed version scripts (unclosed brace, unterminated comment/quote) must fall back.
+  (_, _, fbUnclosed) = Filin.parseElfVersionScript("{ global: foo; local: *;");
+  T.expectTrue(fbUnclosed.isSome());
+  (_, _, fbComment) = Filin.parseElfVersionScript(
+    "/* unterminated { global: foo; };",
+  );
+  T.expectTrue(fbComment.isSome());
+  (_, _, fbQuote) = Filin.parseElfVersionScript("{ global: \"foo; };");
+  T.expectTrue(fbQuote.isSome());
+  // ELF-only flags must fall back on Mach-O and Wasm targets.
+  machoSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatMachO(),
+    Array["--wrap=malloc", "-o", "/tmp/out_wrap", "__OBJS__"],
+    "__OBJS__",
+  );
+  machoSpec.status match {
+  | Filin.FilinGraphFallback _ -> void
+  | _ -> invariant_violation("expected FilinGraphFallback for Mach-O --wrap")
+  };
+  wasmSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatWasm(),
+    Array["--defsym=a=b", "-o", "/tmp/out_defsym", "__OBJS__"],
+    "__OBJS__",
+  );
+  wasmSpec.status match {
+  | Filin.FilinGraphFallback _ -> void
+  | _ -> invariant_violation("expected FilinGraphFallback for Wasm --defsym")
+  };
+  // Wasm-only memory/table flags must fall back on ELF and Mach-O targets.
+  elfWasmFlagSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array["--shared-memory", "-o", "/tmp/out_sm", "__OBJS__"],
+    "__OBJS__",
+  );
+  elfWasmFlagSpec.status match {
+  | Filin.FilinGraphFallback _ -> void
+  | _ ->
+    invariant_violation("expected FilinGraphFallback for ELF --shared-memory")
+  };
+  // Non-LLVM `-plugin` (e.g. GCC liblto_plugin.so) must fall back.
+  gccPluginSpec = Filin.resolveExternalLinkSpec(
+    Filin.FormatElf(),
+    Array[
+      "-plugin",
+      "/usr/lib/gcc/liblto_plugin.so",
+      "-o",
+      "/tmp/out_gcc_lto",
+      "__OBJS__",
+    ],
+    "__OBJS__",
+  );
+  gccPluginSpec.status match {
+  | Filin.FilinGraphFallback _ -> void
+  | _ -> invariant_violation("expected FilinGraphFallback for GCC -plugin")
+  }
+}
+
+@test
+untracked fun testPluginOptAfterResponseFileAndTargetTriple(): void {
+  tmpDir = `/tmp/filin-plugin-opt-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  try {
+    rspPath = `${tmpDir}/flags.rsp`;
+    FileSystem.writeTextFile(rspPath, "-o /tmp/out_lto -m aarch64linux\n");
+    spec = Filin.resolveExternalLinkSpec(
+      Filin.FormatElf(),
+      Array[`@${rspPath}`, "-plugin-opt", "O3", "__OBJS__"],
+      "__OBJS__",
+    );
+    spec.status match {
+    | Filin.FilinGraphOk() -> void
+    | _ -> invariant_violation("expected FilinGraphOk")
+    };
+    cfg = spec.elfConfig.fromSome();
+    T.expectEq("-O3", cfg.ltoOptLevel);
+    T.expectEq("aarch64-unknown-linux-gnu", cfg.ltoTargetTriple);
+    T.expectEq(Some(183), cfg.expectedMachine);
   } finally {
     _ = runCmd(Array["rm", "-rf", tmpDir]);
   }

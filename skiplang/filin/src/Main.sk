@@ -33,6 +33,7 @@ class CliOptions(
   initialMemoryPages: Int,
   maxMemoryPages: ?Int,
   stackSize: Int,
+  stackFirst: Bool,
   exports: Array<String>,
   searchDirs: Array<String>,
   rpaths: Array<String>,
@@ -40,6 +41,20 @@ class CliOptions(
   slotSlack: Int,
   verbose: Bool,
   inputs: Array<CliInput>,
+  staticExec: Bool = false,
+  exportDynamicSymbols: Array<String> = Array[],
+  versionGlobalSymbols: Array<String> = Array[],
+  versionLocalAll: Bool = false,
+  initSym: ?String = None(),
+  finiSym: ?String = None(),
+  defSyms: Array<(String, String)> = Array[],
+  wrapSyms: Array<String> = Array[],
+  importMemory: Bool = false,
+  sharedMemory: Bool = false,
+  exportTable: Bool = false,
+  importTable: Bool = false,
+  growableTable: Bool = false,
+  ltoOptLevel: String = "-O2",
 )
 
 private fun isArchiveMagicBytes(hdr: Array<UInt8>): Bool {
@@ -465,9 +480,6 @@ private fun syncElfInputs(
           });
           preStat = CliMetaStore::statSnapshot(path);
           bytes = readFileBytes(path);
-          if (isLlvmBitcode(bytes)) {
-            throw FallbackRequestedError(`LLVM bitcode object '${path}'`)
-          };
           changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
           | Some(prev) -> prev.bytes != bytes
           | None() -> true
@@ -595,9 +607,6 @@ private fun syncMachOInputs(
         });
         preStat = CliMetaStore::statSnapshot(path);
         bytes = readFileBytes(path);
-        if (isLlvmBitcode(bytes)) {
-          throw FallbackRequestedError(`LLVM bitcode object '${path}'`)
-        };
         changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
         | Some(prev) -> prev.bytes != bytes
         | None() -> true
@@ -722,9 +731,6 @@ private fun syncWasmInputs(
         });
         preStat = CliMetaStore::statSnapshot(path);
         bytes = readFileBytes(path);
-        if (isLlvmBitcode(bytes)) {
-          throw FallbackRequestedError(`LLVM bitcode object '${path}'`)
-        };
         changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
         | Some(prev) -> prev.bytes != bytes
         | None() -> true
@@ -1015,12 +1021,7 @@ fun expandArchiveMembersReactive(
     out = mutable Vector<(String, ObjectBytesFile)>[];
     for ((idx, pair) in rawMembers.items()) {
       (ident, arr) = pair;
-      if (isLlvmBitcode(arr)) {
-        throw FallbackRequestedError(
-          `LLVM bitcode member '${ident}' in '${archivePath}'`,
-        )
-      };
-      if (matchesArchiveMemberMagic(fmt, arr)) {
+      if (isLlvmBitcode(arr) || matchesArchiveMemberMagic(fmt, arr)) {
         out.push((`${archivePath}#${idx}(${ident})`, ObjectBytesFile(arr)))
       }
     };
@@ -1058,6 +1059,7 @@ private class ParsedFilinArgs{
   initialMemoryPages: Int,
   maxMemoryPages: ?Int,
   stackSize: Int,
+  stackFirst: Bool,
   exports: Array<String>,
   searchDirs: Array<String>,
   rpaths: Array<String>,
@@ -1073,6 +1075,20 @@ private class ParsedFilinArgs{
   parseError: ?String,
   finalInputs: Array<CliInput>,
   firstFilePath: ?String,
+  staticExec: Bool = false,
+  exportDynamicSymbols: Array<String> = Array[],
+  versionGlobalSymbols: Array<String> = Array[],
+  versionLocalAll: Bool = false,
+  initSym: ?String = None(),
+  finiSym: ?String = None(),
+  defSyms: Array<(String, String)> = Array[],
+  wrapSyms: Array<String> = Array[],
+  importMemory: Bool = false,
+  sharedMemory: Bool = false,
+  exportTable: Bool = false,
+  importTable: Bool = false,
+  growableTable: Bool = false,
+  ltoOptLevel: String = "-O2",
 }
 
 private fun parseFilinArgs(
@@ -1109,12 +1125,27 @@ private fun parseFilinArgs(
   wholeArchive = false;
   allLoad = false;
   preferStatic = false;
+  staticExec = false;
+  exportDynamicSymbols = mutable Vector<String>[];
+  versionGlobalSymbols = mutable Vector<String>[];
+  versionLocalAll = false;
+  initSym: ?String = None();
+  finiSym: ?String = None();
+  defSyms = mutable Vector<(String, String)>[];
+  wrapSyms = mutable Vector<String>[];
+  importMemory = false;
+  sharedMemory = false;
+  exportTable = false;
+  importTable = false;
+  growableTable = false;
+  ltoOptLevel = "-O2";
   stateStack = mutable Vector<(Bool, Bool)>[];
   entry: ?String = None();
   noEntry = false;
   initialMemoryPages = 16;
   maxMemoryPages: ?Int = None();
   stackSize = 65536;
+  stackFirst = true;
   exports = mutable Vector<String>[];
   searchDirs = mutable Vector<String>[];
   rpaths = mutable Vector<String>[];
@@ -1409,19 +1440,10 @@ private fun parseFilinArgs(
       );
       !i = i + 1
     } else if (a == "--stack-first") {
-      // wasm-ld flag (LLVM 19+; default since LLVM 22): place the stack at
-      // the start of linear memory so an overflow traps instead of growing
-      // down into the data segment. Filin's in-memory wasm linker already
-      // uses that layout (data addresses start at max(16, alignUp(stackSize,
-      // 16)) and `__stack_pointer` initializes to the aligned stack size —
-      // see ReactiveLinker), so this is a no-op here; it only matters when
-      // filin falls back to wasm-ld with the raw args, which then receives
-      // the flag.
+      !stackFirst = true;
       !i = i + 1
     } else if (a == "--no-stack-first") {
-      // Requests the data-first layout, which filin's in-memory linker
-      // cannot produce: fall back to wasm-ld, which honors the flag.
-      if (unknownFlag.isNone()) !unknownFlag = Some(a);
+      !stackFirst = false;
       !i = i + 1
     } else if (a == "-z" && i + 1 < args.size()) {
       zarg = args[i + 1];
@@ -1515,6 +1537,171 @@ private fun parseFilinArgs(
       if (parseError.isNone()) {
         !parseError = Some(`unknown --icf value: '${a}'`)
       };
+      !i = i + 1
+    } else if (a == "-static" || a == "-dn" || a == "-non_shared") {
+      !preferStatic = true;
+      !staticExec = true;
+      !i = i + 1
+    } else if (a == "--import-memory") {
+      !importMemory = true;
+      !i = i + 1
+    } else if (a == "--shared-memory") {
+      !sharedMemory = true;
+      !i = i + 1
+    } else if (a == "--export-table") {
+      !exportTable = true;
+      !i = i + 1
+    } else if (a == "--import-table") {
+      !importTable = true;
+      !i = i + 1
+    } else if (a == "--growable-table") {
+      !growableTable = true;
+      !i = i + 1
+    } else if (a == "-plugin" && i + 1 < args.size()) {
+      pluginPath = args[i + 1];
+      if (!pluginPath.contains("LLVMgold") && !pluginPath.contains("libLTO")) {
+        if (unknownFlag.isNone()) !unknownFlag = Some(`-plugin ${pluginPath}`)
+      };
+      !i = i + 2
+    } else if (a.startsWith("-plugin=")) {
+      pluginPath = a.stripPrefix("-plugin=");
+      if (!pluginPath.contains("LLVMgold") && !pluginPath.contains("libLTO")) {
+        if (unknownFlag.isNone()) !unknownFlag = Some(a)
+      };
+      !i = i + 1
+    } else if (
+      (a == "-lto_library" ||
+        a == "-object_path_lto" ||
+        a == "-cache_path_lto") &&
+      i + 1 < args.size()
+    ) {
+      !i = i + 2
+    } else if (a == "-plugin-opt" || a == "--plugin-opt") {
+      if (i + 1 < args.size()) {
+        val = args[i + 1];
+        if (val == "O0" || val == "O1" || val == "O2" || val == "O3") {
+          !ltoOptLevel = `-${val}`
+        } else {
+          if (unknownFlag.isNone()) !unknownFlag = Some(`${a} ${val}`)
+        };
+        !i = i + 2
+      } else {
+        if (parseError.isNone()) !parseError = Some(`missing value for ${a}`);
+        !i = i + 1
+      }
+    } else if (a.startsWith("-plugin-opt=") || a.startsWith("--plugin-opt=")) {
+      val = if (a.startsWith("--")) {
+        a.stripPrefix("--plugin-opt=")
+      } else {
+        a.stripPrefix("-plugin-opt=")
+      };
+      if (val == "O0" || val == "O1" || val == "O2" || val == "O3") {
+        !ltoOptLevel = `-${val}`
+      } else {
+        if (unknownFlag.isNone()) !unknownFlag = Some(a)
+      };
+      !i = i + 1
+    } else if (a == "-flto" || a == "-flto=thin" || a == "-flto=full") {
+      !i = i + 1
+    } else if (
+      a.startsWith("-flto=") ||
+      a.startsWith("--thinlto-") ||
+      a.startsWith("--lto-")
+    ) {
+      if (unknownFlag.isNone()) !unknownFlag = Some(a);
+      !i = i + 1
+    } else if (a == "--import-undefined") {
+      !allowUndefined = true;
+      !i = i + 1
+    } else if (a == "--export-dynamic-symbol" && i + 1 < args.size()) {
+      exportDynamicSymbols.push(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--export-dynamic-symbol=")) {
+      exportDynamicSymbols.push(a.stripPrefix("--export-dynamic-symbol="));
+      !i = i + 1
+    } else if (
+      (a == "--dynamic-list" && i + 1 < args.size()) ||
+      a.startsWith("--dynamic-list=")
+    ) {
+      dlPath = if (a == "--dynamic-list") {
+        !i = i + 2;
+        args[i - 1]
+      } else {
+        !i = i + 1;
+        a.stripPrefix("--dynamic-list=")
+      };
+      if (FileSystem.exists(dlPath)) {
+        (dlSyms, dlFallback) = parseElfDynamicList(
+          FileSystem.readTextFile(dlPath),
+        );
+        dlFallback match {
+        | Some(reason) -> if (unknownFlag.isNone()) !unknownFlag = Some(reason)
+        | None() ->
+          for (sym in dlSyms) {
+            exportDynamicSymbols.push(sym)
+          }
+        }
+      } else if (parseError.isNone()) {
+        !parseError = Some(`cannot open dynamic-list '${dlPath}'`)
+      }
+    } else if (
+      (a == "--version-script" && i + 1 < args.size()) ||
+      a.startsWith("--version-script=")
+    ) {
+      vsPath = if (a == "--version-script") {
+        !i = i + 2;
+        args[i - 1]
+      } else {
+        !i = i + 1;
+        a.stripPrefix("--version-script=")
+      };
+      if (FileSystem.exists(vsPath)) {
+        (globs, locAll, vsFallback) = parseElfVersionScript(
+          FileSystem.readTextFile(vsPath),
+        );
+        vsFallback match {
+        | Some(reason) -> if (unknownFlag.isNone()) !unknownFlag = Some(reason)
+        | None() ->
+          for (g in globs) versionGlobalSymbols.push(g);
+          if (locAll) !versionLocalAll = true
+        }
+      } else if (parseError.isNone()) {
+        !parseError = Some(`cannot open version-script '${vsPath}'`)
+      }
+    } else if (a == "--wrap" && i + 1 < args.size()) {
+      wrapSyms.push(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--wrap=")) {
+      wrapSyms.push(a.stripPrefix("--wrap="));
+      !i = i + 1
+    } else if (
+      (a == "--defsym" && i + 1 < args.size()) ||
+      a.startsWith("--defsym=")
+    ) {
+      spec = if (a == "--defsym") {
+        !i = i + 2;
+        args[i - 1]
+      } else {
+        !i = i + 1;
+        a.stripPrefix("--defsym=")
+      };
+      (lhs, rhs) = spec.splitFirst("=");
+      if (!lhs.isEmpty() && !rhs.isEmpty()) {
+        defSyms.push((lhs.trim(), rhs.trim()))
+      } else if (parseError.isNone()) {
+        !parseError = Some(`invalid --defsym expression '${spec}'`)
+      }
+    } else if ((a == "-init" || a == "--init") && i + 1 < args.size()) {
+      !initSym = Some(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--init=")) {
+      !initSym = Some(a.stripPrefix("--init="));
+      !i = i + 1
+    } else if ((a == "-fini" || a == "--fini") && i + 1 < args.size()) {
+      !finiSym = Some(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--fini=")) {
+      !finiSym = Some(a.stripPrefix("--fini="));
       !i = i + 1
     } else if (a == "--ignore-data-address-equality") {
       !icfIgnoreDataAddrEq = true;
@@ -1644,6 +1831,7 @@ private fun parseFilinArgs(
       initialMemoryPages,
       maxMemoryPages,
       stackSize,
+      stackFirst,
       exports => exports.toArray(),
       searchDirs => searchDirs.toArray(),
       rpaths => rpaths.toArray(),
@@ -1659,6 +1847,20 @@ private fun parseFilinArgs(
       parseError,
       finalInputs,
       firstFilePath,
+      staticExec,
+      exportDynamicSymbols => exportDynamicSymbols.toArray(),
+      versionGlobalSymbols => versionGlobalSymbols.toArray(),
+      versionLocalAll,
+      initSym,
+      finiSym,
+      defSyms => defSyms.toArray(),
+      wrapSyms => wrapSyms.toArray(),
+      importMemory,
+      sharedMemory,
+      exportTable,
+      importTable,
+      growableTable,
+      ltoOptLevel,
     },
   )
 }
@@ -1733,6 +1935,7 @@ private fun buildCliOptions(
     p.initialMemoryPages,
     p.maxMemoryPages,
     p.stackSize,
+    p.stackFirst,
     p.exports,
     p.searchDirs,
     p.rpaths,
@@ -1740,7 +1943,154 @@ private fun buildCliOptions(
     effectiveSlotSlack,
     p.verbose,
     p.finalInputs,
+    p.staticExec,
+    p.exportDynamicSymbols,
+    p.versionGlobalSymbols,
+    p.versionLocalAll,
+    p.initSym,
+    p.finiSym,
+    p.defSyms,
+    p.wrapSyms,
+    p.importMemory,
+    p.sharedMemory,
+    p.exportTable,
+    p.importTable,
+    p.growableTable,
+    p.ltoOptLevel,
   )
+}
+
+private fun checkFormatSpecificFlags(
+  fmt: TargetFormat,
+  opts: CliOptions,
+): ?String {
+  hasWasmFlags =
+    opts.importMemory ||
+    opts.sharedMemory ||
+    opts.exportTable ||
+    opts.importTable ||
+    opts.growableTable;
+  fmt match {
+  | FormatElf() ->
+    if (hasWasmFlags) {
+      Some("Wasm-only memory/table flag is not supported on ELF targets")
+    } else {
+      None()
+    }
+  | FormatMachO()
+  | FormatWasm() ->
+    if (fmt is FormatMachO() && hasWasmFlags) {
+      Some("Wasm-only memory/table flag is not supported on Mach-O targets")
+    } else if (!opts.wrapSyms.isEmpty()) {
+      Some("--wrap is only supported for ELF targets")
+    } else if (!opts.defSyms.isEmpty()) {
+      Some("--defsym is only supported for ELF targets")
+    } else if (!opts.versionGlobalSymbols.isEmpty() || opts.versionLocalAll) {
+      Some("--version-script is only supported for ELF targets")
+    } else if (!opts.exportDynamicSymbols.isEmpty()) {
+      Some(
+        "--dynamic-list/--export-dynamic-symbol is only supported for ELF targets",
+      )
+    } else if (opts.initSym.isSome() || opts.finiSym.isSome()) {
+      Some("-init/-fini is only supported for ELF targets")
+    } else if (opts.staticExec) {
+      Some("-static is only supported for ELF targets")
+    } else {
+      None()
+    }
+  }
+}
+
+private fun fileStartsWithLlvmBitcode(path: String): Bool {
+  try {
+    if (!FileSystem.exists(path)) return false;
+    hdr = readFileHeader(path, 4);
+    isLlvmBitcode(hdr)
+  } catch {
+  | _ -> false
+  }
+}
+
+private fun archiveContainsLlvmBitcode(path: String): Bool {
+  try {
+    if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) return false;
+    hdr = readFileHeader(path, 8);
+    if (!isArchiveMagicBytes(hdr)) return false;
+    bytes = readFileBytes(path);
+    isThin = isThinArchiveBytes(hdr);
+    pos = 8;
+    strTabStart = -1;
+    strTabLen = 0;
+    archiveDir = Path.dirname(path);
+    while (pos + 60 <= bytes.size()) {
+      nameRaw = sliceAscii(bytes, pos, 16).trim();
+      sz = parseArAsciiInt(bytes, pos + 48, 10);
+      if (sz < 0) break void;
+      dataOff = pos + 60;
+      if (
+        nameRaw == "/" ||
+        nameRaw == "/SYM64/" ||
+        nameRaw == "__.SYMDEF" ||
+        nameRaw == "__.SYMDEF SORTED"
+      ) {
+        !pos = dataOff + sz + sz.and(1)
+      } else if (nameRaw == "//") {
+        !strTabStart = dataOff;
+        !strTabLen = sz;
+        !pos = dataOff + sz + sz.and(1)
+      } else if (isThin) {
+        memberRel = if (nameRaw.startsWith("/") && strTabStart >= 0) {
+          off = try {
+            nameRaw.stripPrefix("/").toInt()
+          } catch {
+          | _ -> -1
+          };
+          if (off >= 0 && off < strTabLen) {
+            raw = sliceAscii(bytes, strTabStart + off, strTabLen - off);
+            raw.splitFirst("\n").i0.trim().stripSuffix("/")
+          } else {
+            ""
+          }
+        } else {
+          nameRaw.stripSuffix("/")
+        };
+        if (!memberRel.isEmpty()) {
+          full = if (memberRel.startsWith("/")) {
+            memberRel
+          } else {
+            Path.join(archiveDir, memberRel)
+          };
+          if (fileStartsWithLlvmBitcode(full)) return true
+        };
+        !pos = dataOff
+      } else {
+        if (dataOff + 4 <= bytes.size()) {
+          mHdr = Array[
+            bytes[dataOff],
+            bytes[dataOff + 1],
+            bytes[dataOff + 2],
+            bytes[dataOff + 3],
+          ];
+          if (isLlvmBitcode(mHdr)) return true
+        };
+        !pos = dataOff + sz + sz.and(1)
+      }
+    };
+    false
+  } catch {
+  | _ -> false
+  }
+}
+
+private fun fileOrArchiveHasLlvmBitcode(path: String): Bool {
+  fileStartsWithLlvmBitcode(path) || archiveContainsLlvmBitcode(path)
+}
+
+private fun ltoVersionForPaths(paths: readonly Sequence<String>): String {
+  for (p in paths) {
+    if (fileOrArchiveHasLlvmBitcode(p)) return clangVersionFingerprint()
+  };
+  ""
 }
 
 private fun executeFilinLink(
@@ -1749,6 +2099,9 @@ private fun executeFilinLink(
   opts: CliOptions,
   targetMach: ?Int,
 ): (String, Bool, Int, Int) {
+  checkFormatSpecificFlags(fmt, opts).each(reason ->
+    throw FallbackRequestedError(reason)
+  );
   meta = CliMetaStore::openOrCreate(ctx);
   fmt match {
   | FormatMachO() ->
@@ -1861,7 +2214,7 @@ private fun executeFilinLink(
       MachOLinkConfig{
         entry => opts.entry.default("_main"),
         gcSections => opts.gcSections,
-        dylib => opts.dylib,
+        dylib => opts.dylib || opts.shared,
         installName => opts.installName,
         allowUndefined => opts.allowUndefined,
         slotSlack => opts.slotSlack,
@@ -1869,6 +2222,14 @@ private fun executeFilinLink(
         tbdSymbolDylibs => tbdSymDylibs.toArray(),
         identifier => Path.basename(opts.outPath),
         inputOrder => inputOrder.toArray(),
+        rpaths => opts.rpaths,
+        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
+        ltoTargetTriple => effectiveLtoTargetTriple(
+          FormatMachO(),
+          targetMach,
+          opts.targetArch,
+        ),
+        ltoOptLevel => opts.ltoOptLevel,
       },
     );
     inc = linker.lastLinkWasIncremental(ctx);
@@ -1932,6 +2293,11 @@ private fun executeFilinLink(
       if (!neededVec.contains(lib)) neededVec.push(lib)
     };
     neededLibs = neededVec.toArray();
+    if (opts.staticExec && !neededLibs.isEmpty()) {
+      throw FallbackRequestedError(
+        "-static combined with dynamic libraries (-Bdynamic)",
+      )
+    };
     // First-wins in exact CLI order; an earlier unversioned export (`None()`)
     // shadows any later versioned definition so filin leaves it unversioned.
     seenSymVer = mutable UnorderedSet<String>[];
@@ -1963,11 +2329,27 @@ private fun executeFilinLink(
         shared => opts.shared,
         soname => opts.soname,
         slotSlack => opts.slotSlack,
-        neededLibs,
-        sharedSymVersions,
-        interpreter => opts.interpreter,
+        neededLibs => if (opts.staticExec) Array[] else neededLibs,
+        sharedSymVersions => if (opts.staticExec) Map[] else sharedSymVersions,
+        interpreter => if (opts.staticExec) None() else opts.interpreter,
         runpath => runpathOpt,
         inputOrder,
+        exportDynamic => opts.exportDynamic,
+        exportDynamicSymbols => opts.exportDynamicSymbols,
+        versionGlobalSymbols => opts.versionGlobalSymbols,
+        versionLocalAll => opts.versionLocalAll,
+        initSym => opts.initSym,
+        finiSym => opts.finiSym,
+        defSyms => opts.defSyms,
+        wrapSyms => opts.wrapSyms,
+        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
+        ltoTargetTriple => effectiveLtoTargetTriple(
+          FormatElf(),
+          targetMach,
+          opts.targetArch,
+        ),
+        ltoOptLevel => opts.ltoOptLevel,
+        expectedMachine => targetMach,
       },
     );
     inc = linker.lastLinkWasIncremental(ctx);
@@ -2061,9 +2443,22 @@ private fun executeFilinLink(
         gcSections => opts.gcSections,
         initialMemoryPages => opts.initialMemoryPages,
         maxMemoryPages => opts.maxMemoryPages,
+        importMemory => opts.importMemory,
+        sharedMemory => opts.sharedMemory,
+        exportTable => opts.exportTable,
+        importTable => opts.importTable,
+        growableTable => opts.growableTable,
         stackSize => opts.stackSize,
+        stackFirst => opts.stackFirst,
         slotSlack => opts.slotSlack,
         inputOrder => inputOrder.toArray(),
+        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
+        ltoTargetTriple => effectiveLtoTargetTriple(
+          FormatWasm(),
+          targetMach,
+          opts.targetArch,
+        ),
+        ltoOptLevel => opts.ltoOptLevel,
       },
     );
     inc = linker.lastLinkWasIncremental(ctx);
@@ -2140,16 +2535,6 @@ fun resolveExternalLinkSpec(
       status => FilinGraphFallback("Wasm -shared/-pie flag"),
     }
   };
-  if (fmt is FormatElf() && p.exportDynamic) {
-    return ResolvedExternalLinkSpec{
-      status => FilinGraphFallback("ELF --export-dynamic / -E flag"),
-    }
-  };
-  if (fmt is FormatMachO() && (!p.rpaths.isEmpty() || p.shared)) {
-    return ResolvedExternalLinkSpec{
-      status => FilinGraphFallback("Mach-O -rpath / -shared flag"),
-    }
-  };
   if (fmt is FormatMachO() && p.icfAll) {
     return ResolvedExternalLinkSpec{
       status => FilinGraphFallback("Mach-O --icf flag"),
@@ -2157,6 +2542,11 @@ fun resolveExternalLinkSpec(
   };
 
   opts = buildCliOptions(p, p.slotSlackOpt.default(slotSlackDefault));
+  checkFormatSpecificFlags(fmt, opts) match {
+  | Some(reason) ->
+    return ResolvedExternalLinkSpec{status => FilinGraphFallback(reason)}
+  | None() -> void
+  };
   targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
 
   try {
@@ -2212,10 +2602,11 @@ private fun resolveExternalLinkSpecInner(
             seenExtAr.set(path, isWhole);
             extArchives.push((path, isWhole));
             orderTemplate.push(path)
-          | Some(prevWhole) if (prevWhole != isWhole) ->
-            throw FallbackRequestedError(
-              `archive '${path}' repeated with conflicting --whole-archive mode`,
-            )
+          | Some(prevWhole) if (isWhole && !prevWhole) ->
+            seenExtAr.set(path, true);
+            for (ai in Range(0, extArchives.size())) {
+              if (extArchives[ai].i0 == path) extArchives![ai] = (path, true)
+            }
           | Some(_) -> void
           }
         | ResolvedShared(soname, _) ->
@@ -2265,6 +2656,13 @@ private fun resolveExternalLinkSpecInner(
     for ((lib, _) in asNeededLibs) {
       if (!neededLibs.contains(lib)) neededLibs.push(lib)
     };
+    if (opts.staticExec && !neededLibs.isEmpty()) {
+      return ResolvedExternalLinkSpec{
+        status => FilinGraphFallback(
+          "-static combined with dynamic libraries (-Bdynamic)",
+        ),
+      }
+    };
     seenSymVer = mutable UnorderedSet<String>[];
     symVerMap = mutable Map<String, (String, String)>[];
     for ((soname, symVers) in sharedOrder) {
@@ -2300,10 +2698,28 @@ private fun resolveExternalLinkSpecInner(
       shared => opts.shared,
       soname => opts.soname,
       slotSlack => opts.slotSlack,
-      neededLibs => neededLibs.toArray(),
-      sharedSymVersions => symVerMap.chill(),
-      interpreter => opts.interpreter,
+      neededLibs => if (opts.staticExec) Array[] else neededLibs.toArray(),
+      sharedSymVersions => if (opts.staticExec) Map[] else symVerMap.chill(),
+      interpreter => if (opts.staticExec) None() else opts.interpreter,
       runpath => runpathOpt,
+      exportDynamic => opts.exportDynamic,
+      exportDynamicSymbols => opts.exportDynamicSymbols,
+      versionGlobalSymbols => opts.versionGlobalSymbols,
+      versionLocalAll => opts.versionLocalAll,
+      initSym => opts.initSym,
+      finiSym => opts.finiSym,
+      defSyms => opts.defSyms,
+      wrapSyms => opts.wrapSyms,
+      ltoCompilerVersion => ltoVersionForPaths(
+        extObjects.toArray().concat(extArchives.toArray().map(a -> a.i0)),
+      ),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatElf(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
+      expectedMachine => targetMach,
     };
     ResolvedExternalLinkSpec{
       extObjects => extObjects.toArray(),
@@ -2326,10 +2742,11 @@ private fun resolveExternalLinkSpecInner(
         seenExtAr.set(arPath, isWhole);
         extArchives.push((arPath, isWhole));
         orderTemplate.push(arPath)
-      | Some(prevWhole) if (prevWhole != isWhole) ->
-        throw FallbackRequestedError(
-          `archive '${arPath}' repeated with conflicting --whole-archive mode`,
-        )
+      | Some(prevWhole) if (isWhole && !prevWhole) ->
+        seenExtAr.set(arPath, true);
+        for (ai in Range(0, extArchives.size())) {
+          if (extArchives[ai].i0 == arPath) extArchives![ai] = (arPath, true)
+        }
       | Some(_) -> void
       }
     };
@@ -2383,10 +2800,25 @@ private fun resolveExternalLinkSpecInner(
       gcSectionsExplicit => opts.gcSectionsExplicit,
       allowUndefined => opts.allowUndefined,
       gcSections => opts.gcSections,
+      importMemory => opts.importMemory,
+      sharedMemory => opts.sharedMemory,
+      exportTable => opts.exportTable,
+      importTable => opts.importTable,
+      growableTable => opts.growableTable,
       initialMemoryPages => opts.initialMemoryPages,
       maxMemoryPages => opts.maxMemoryPages,
       stackSize => opts.stackSize,
+      stackFirst => opts.stackFirst,
       slotSlack => opts.slotSlack,
+      ltoCompilerVersion => ltoVersionForPaths(
+        extObjects.toArray().concat(extArchives.toArray().map(a -> a.i0)),
+      ),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatWasm(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
     };
     ResolvedExternalLinkSpec{
       extObjects => extObjects.toArray(),
@@ -2431,10 +2863,11 @@ private fun resolveExternalLinkSpecInner(
         seenExtAr.set(arPath, isWhole);
         extArchives.push((arPath, isWhole));
         orderTemplate.push(arPath)
-      | Some(prevWhole) if (prevWhole != isWhole) ->
-        throw FallbackRequestedError(
-          `archive '${arPath}' repeated with conflicting --whole-archive mode`,
-        )
+      | Some(prevWhole) if (isWhole && !prevWhole) ->
+        seenExtAr.set(arPath, true);
+        for (ai in Range(0, extArchives.size())) {
+          if (extArchives[ai].i0 == arPath) extArchives![ai] = (arPath, true)
+        }
       | Some(_) -> void
       }
     };
@@ -2521,13 +2954,23 @@ private fun resolveExternalLinkSpecInner(
     cfg = MachOLinkConfig{
       entry => opts.entry.default("_main"),
       gcSections => opts.gcSections,
-      dylib => opts.dylib,
+      dylib => opts.dylib || opts.shared,
       installName => opts.installName,
       allowUndefined => opts.allowUndefined,
       slotSlack => opts.slotSlack,
       neededDylibs => neededDylibs.toArray(),
       tbdSymbolDylibs => tbdSymDylibs.toArray(),
       identifier => Path.basename(opts.outPath),
+      rpaths => opts.rpaths,
+      ltoCompilerVersion => ltoVersionForPaths(
+        extObjects.toArray().concat(extArchives.toArray().map(a -> a.i0)),
+      ),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatMachO(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
     };
     ResolvedExternalLinkSpec{
       extObjects => extObjects.toArray(),
@@ -2655,19 +3098,6 @@ untracked fun main(): void {
     p.syslibroot,
     p.finalInputs,
   );
-  firstHeaderOpt.each(hdr -> {
-    if (isLlvmBitcode(hdr)) {
-      fp = p.firstFilePath.fromSome();
-      invalidateDbForEarlyFallback();
-      execFallbackLinker(
-        fmt,
-        rawArgs,
-        `LLVM bitcode input '${fp}'`,
-        p.verbose,
-        selfBin,
-      )
-    }
-  });
   if (fmt is FormatWasm() && (p.shared || p.pie)) {
     invalidateDbForEarlyFallback();
     execFallbackLinker(
