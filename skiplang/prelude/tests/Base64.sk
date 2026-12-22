@@ -12,6 +12,106 @@ fun base64Decode(): void {
   Base64().decode();
 }
 
+@test
+fun base64AllBytesAndLengths(): void {
+  // All 256 byte values 0x00..0xFF in both standard and URL-safe modes.
+  allBytes = Array::fillBy(256, i -> UInt8::truncate(i));
+  encStd = Base64.encodeBytes(allBytes);
+  T.expectTrue(encStd.contains("+"));
+  T.expectTrue(encStd.contains("/"));
+  T.expectEq(Base64.decode(encStd), allBytes);
+
+  encUrl = Base64.encodeBytes(allBytes){urlSafe => true};
+  T.expectFalse(encUrl.contains("+"));
+  T.expectFalse(encUrl.contains("/"));
+  T.expectTrue(encUrl.contains("-"));
+  T.expectTrue(encUrl.contains("_"));
+  T.expectEq(Base64.decode(encUrl), allBytes);
+
+  // Every length 0..67 (all mod-3 remainders and boundary sizes).
+  for (len in Range(0, 68)) {
+    raw = Array::fillBy(len, i -> UInt8::truncate((i * 37 + 13).and(0xFF)));
+    T.expectEq(Base64.decode(Base64.encodeBytes(raw)), raw);
+    T.expectEq(Base64.decode(Base64.encodeBytes(raw){urlSafe => true}), raw);
+  };
+
+  // Large payload (100 KiB) round-trip.
+  big = Array::fillBy(102400, i -> UInt8::truncate((i * 131 + 7).and(0xFF)));
+  T.expectEq(Base64.decode(Base64.encodeBytes(big)), big);
+  T.expectEq(Base64.b64Decode(Base64.b64Encode(big)), big);
+
+  // Direct `encode(str)` matches `encodeString(str).utf8()`.
+  T.expectEq(
+    Base64.encode("🤖coöperate"),
+    Base64.encodeString("🤖coöperate").utf8(),
+  );
+  T.expectEq(
+    Base64.encode("🤖coöperate"){urlSafe => true},
+    Base64.encodeString("🤖coöperate"){urlSafe => true}.utf8(),
+  );
+  T.expectEq(Base64.encode(""), Array[]);
+}
+
+@test
+fun base64WhitespaceAndMixedAlphabet(): void {
+  // Whitespace-only decodes to empty.
+  T.expectEq(Base64.decode("   \r\n\n  "), Array[]);
+
+  // Whitespace interleaved everywhere, including inside '=' padding.
+  T.expectEq(Base64.decodeString(" Z g = \r\n = "), "f");
+  T.expectEq(Base64.decodeString("\nZ\rm\n8\r ="), "fo");
+  T.expectEq(
+    Base64.decodeString("  SGVs\r\nbG8g V29y\nbGQ=\r\n"),
+    "Hello World",
+  );
+
+  // Mixed standard (+, /) and URL-safe (-, _) in the same encoded string.
+  T.expectEq(Base64.decodeString("8J-k\nlg=="), "🤖");
+  T.expectEq(Base64.decodeString("Y2/DtnBlcmF0ZQ=="), "coöperate");
+  T.expectEq(Base64.decodeString("Y2_DtnBlcmF0ZQ=="), "coöperate");
+}
+
+@test
+fun base64MalformedAndNonAsciiRejected(): void {
+  badInputs = Array[
+    // Non-multiple of 4 lengths.
+    "A",
+    "AA",
+    "AAA",
+    "AAAAA",
+    "Zm9",
+    // Invalid padding placement.
+    "=",
+    "==",
+    "===",
+    "====",
+    "A===",
+    "AA=A",
+    "=AAA",
+    "A=AA",
+    "Zg==Zg==", // padding in a non-final quartet
+    "Zm8=Zm8=", // padding in a non-final quartet
+    " Z g = = Z g = = ", // padding in non-final quartet with whitespace
+    // Invalid ASCII characters (below 43, between ranges, >= 123).
+    "AA!A",
+    "AA@A",
+    "AA[A",
+    "AA`A",
+    "~~~~",
+    "{\x7f}A",
+    "AA\x00A",
+    "AA\tA", // tab is not in skipped whitespace set (' ', '\n', '\r')
+    // Non-ASCII / multibyte UTF-8 (must throw InvariantViolation, never OOB).
+    "éé",
+    "éééé",
+    "🤖🤖",
+    "AAé",
+  ];
+  for (bad in badInputs) {
+    T.expectThrow(() -> _ = Base64.decode(bad));
+  };
+}
+
 class Base64() {
   const cases: Array<(String, String)> = Array[
     ("aaaaaaaaaaaaaaaaa", "YWFhYWFhYWFhYWFhYWFhYWE="),
