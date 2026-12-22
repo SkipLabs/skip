@@ -283,6 +283,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "depends_on": ["compiler", "compiler-aux"],
         "consumes_workspace": True,
         "consumes_aux_workspace": True,
+        "caches": ["compiler-tests-bin"],
         "timeout": 60,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
         "log_files": ["skiplang/compiler/runs/ci-compiler-tests/command.log"],
@@ -804,6 +805,10 @@ def _base_step(
 # therefore must run after `CANDIDATE_INSTALL_CMD` when `use_candidate=True`.
 TOOLCHAIN_DEPENDENT_CACHES = frozenset({"skdb-bin", "skdb-wasm-bin", "native"})
 
+# Caches whose keys depend on extracted workspace archives (e.g. stage1/bin/skc)
+# and therefore must run after workspace archive download/extraction.
+WORKSPACE_DEPENDENT_CACHES = frozenset({"compiler-tests-bin"})
+
 
 def _parallel_blocks(blocks: list[list[str]], prefix: str) -> list[str]:
     """Run independent shell command blocks concurrently and wait for all."""
@@ -927,6 +932,34 @@ def _cache_parts(
                 'bin/ci_bk_cache.sh save "$_stage1_aux_key" '
                 "skiplang/compiler/stage1/bin/skfmt "
                 "skiplang/compiler/stage1/bin/skargo",
+            ],
+        )
+    if cache_name == "compiler-tests-bin":
+        return (
+            [
+                '_compiler_tests_bin_key="compiler-tests-bin-v1-'
+                '$(bin/ci_compiler_tests_cache.sh key)"'
+            ],
+            [
+                "rm -rf .compiler-tests-bin",
+                'bin/ci_bk_cache.sh restore "$_compiler_tests_bin_key" '
+                ".compiler-tests-bin",
+                "bin/ci_compiler_tests_cache.sh apply .compiler-tests-bin",
+                "rm -rf .compiler-tests-bin",
+            ],
+            [
+                "_ctb_rc=0",
+                'bin/ci_bk_cache.sh exists "$_compiler_tests_bin_key" '
+                "|| _ctb_rc=$?",
+                'if [ "$_ctb_rc" -eq 1 ] && '
+                "bin/ci_compiler_tests_cache.sh has-bin; then",
+                "  rm -rf .compiler-tests-bin-stage",
+                "  bin/ci_compiler_tests_cache.sh stage "
+                ".compiler-tests-bin-stage",
+                '  bin/ci_bk_cache.sh save "$_compiler_tests_bin_key" '
+                "-C .compiler-tests-bin-stage skiplang",
+                "  rm -rf .compiler-tests-bin-stage",
+                "fi",
             ],
         )
     if cache_name == "skdb-bin":
@@ -1083,6 +1116,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     )
     overlap_stage1_bin = overlap_stage0 and "stage1-bin" in caches
     overlap_stage1_aux = overlap_stage0 and "stage1-aux" in caches
+    pre_caches: list[str] = []
     if overlap_stage0:
         cmds.extend(
             [
@@ -1151,7 +1185,8 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         pre_caches = [
             c
             for c in caches
-            if (not use_candidate) or (c not in TOOLCHAIN_DEPENDENT_CACHES)
+            if (not use_candidate or c not in TOOLCHAIN_DEPENDENT_CACHES)
+            and c not in WORKSPACE_DEPENDENT_CACHES
         ]
         post_caches = [c for c in caches if c not in pre_caches]
         pre_restore_blocks: list[list[str]] = []
@@ -1198,13 +1233,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
             )
             or (overlap_stage1_bin and cache_name == "stage1-bin")
             or (overlap_stage1_aux and cache_name == "stage1-aux")
-            or (
-                not overlap_stage0
-                and (
-                    (not use_candidate)
-                    or (cache_name not in TOOLCHAIN_DEPENDENT_CACHES)
-                )
-            )
+            or (not overlap_stage0 and cache_name in pre_caches)
         )
         if not already_restored:
             cmds.extend(key_lines)
