@@ -267,6 +267,11 @@ run_date_job () {
 # Make functions defined in this file visible to parallel's sub-shells
 export -f pass fail run_date run_l_date run_hour_single run_date_test run_test run_modify_time run_epoch_utc_test run_epoch_locale_test run_date_job
 
+DATE_PARALLEL_ARGS=(--colsep '\t')
+if [ -n "${SKDB_DATE_JOBS:-}" ]; then
+    DATE_PARALLEL_ARGS+=(--jobs "$SKDB_DATE_JOBS")
+fi
+
 # Run all date tests in a single GNU parallel pool, starting with the largest
 # SQL files (LPT scheduling) so no barrier or long tail leaves cores idle.
 {
@@ -309,4 +314,4 @@ export -f pass fail run_date run_l_date run_hour_single run_date_test run_test r
             printf 'hour\t-%s day\t%s\n' "$n" "$hour"
         done
     done
-} | parallel --colsep '\t' run_date_job
+} | parallel "${DATE_PARALLEL_ARGS[@]}" run_date_job
