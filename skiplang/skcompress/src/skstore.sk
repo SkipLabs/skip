@@ -1,0 +1,52 @@
+module SKCompress;
+
+// `SKStore.File` wrapper for raw uncompressed byte chunks.
+class RawBytesFile(bytes: Array<UInt8>) extends SKStore.File
+
+// `SKStore.File` wrapper for a single compressed RFC 1952 gzip member.
+class CompressedChunkFile(chunk: CompressedChunk) extends SKStore.File
+
+// Build a reactive `SKStore` directory that compresses each key's `RawBytesFile`
+// into an independent RFC 1952 gzip member. When a single key changes, only
+// that key is recompressed.
+fun reactiveGzipDir<K: SKStore.Key>(
+  ctx: mutable SKStore.Context,
+  input: SKStore.EHandle<K, RawBytesFile>,
+  typeKey: SKStore.Key ~> K,
+  outDir: SKStore.DirName,
+  level: Int = 6,
+): SKStore.EHandle<K, CompressedChunkFile> {
+  input.map(
+    typeKey,
+    CompressedChunkFile::type,
+    ctx,
+    outDir,
+    (_ctx, writer, k, values) ~> {
+      raw = values.first.bytes;
+      writer.set(k, CompressedChunkFile(CompressedChunk::compress(raw, level)));
+    },
+  )
+}
+
+// Assemble all compressed members from a reactive gzip directory (in key order)
+// into a single standard RFC 1952 multi-member gzip stream.
+fun assembleReactiveGzip<K: SKStore.Key>(
+  ctx: mutable SKStore.Context,
+  compressedDir: SKStore.EHandle<K, CompressedChunkFile>,
+): Array<UInt8> {
+  out = mutable Vector[];
+  for ((_, files) in compressedDir.items(ctx)) {
+    for (f in files) {
+      for (b in f.chunk.compressed) {
+        out.push(b);
+      };
+    };
+  };
+  if (out.isEmpty()) {
+    gzipCompress(Array[])
+  } else {
+    out.toArray()
+  }
+}
+
+module end;

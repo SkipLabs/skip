@@ -1,0 +1,66 @@
+module SKCompress;
+
+const kCrc32Poly: Int = 0xEDB88320;
+const kAdler32Mod: Int = 65521;
+
+private const kCrc32Table: Array<Int> = buildCrc32Table();
+
+private fun buildCrc32Table(): Array<Int> {
+  Array::fillBy(256, n -> {
+    c = n;
+    for (_ in Range(0, 8)) {
+      if (c.and(1) != 0) {
+        !c = kCrc32Poly.xor(c.ushr(1));
+      } else {
+        !c = c.ushr(1);
+      };
+    };
+    c.and(0xFFFFFFFF)
+  })
+}
+
+fun crc32Update(crc: UInt32, data: readonly Array<UInt8>): UInt32 {
+  c = crc.toInt().xor(0xFFFFFFFF).and(0xFFFFFFFF);
+  for (b in data) {
+    idx = c.xor(b.toInt()).and(0xFF);
+    !c = kCrc32Table[idx].xor(c.ushr(8)).and(0xFFFFFFFF);
+  };
+  UInt32::truncate(c.xor(0xFFFFFFFF).and(0xFFFFFFFF))
+}
+
+fun crc32(data: readonly Array<UInt8>): UInt32 {
+  crc32Update(UInt32::zero, data)
+}
+
+fun crc32String(s: String): UInt32 {
+  crc32(s.bytes().toArray())
+}
+
+fun adler32Update(adler: UInt32, data: readonly Array<UInt8>): UInt32 {
+  s1 = adler.toInt().and(0xFFFF);
+  s2 = adler.toInt().ushr(16).and(0xFFFF);
+  // Process in blocks of 5552 bytes before modulo to avoid overflow.
+  n = data.size();
+  i = 0;
+  while (i < n) {
+    end = min(i + 5552, n);
+    while (i < end) {
+      !s1 = s1 + data[i].toInt();
+      !s2 = s2 + s1;
+      !i = i + 1;
+    };
+    !s1 = s1 % kAdler32Mod;
+    !s2 = s2 % kAdler32Mod;
+  };
+  UInt32::truncate(s2.shl(16).or(s1).and(0xFFFFFFFF))
+}
+
+fun adler32(data: readonly Array<UInt8>): UInt32 {
+  adler32Update(UInt32::truncate(1), data)
+}
+
+fun adler32String(s: String): UInt32 {
+  adler32(s.bytes().toArray())
+}
+
+module end;

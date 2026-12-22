@@ -1,0 +1,70 @@
+module SKCompress;
+
+// Compress `data` into a standard RFC 1950 zlib stream.
+fun zlibCompress(data: readonly Array<UInt8>, level: Int = 6): Array<UInt8> {
+  payload = deflateCompress(data, level);
+  out = mutable Vector[];
+  // CMF = 0x78 (DEFLATE, 32 KiB window), FLG = 0x9C (default level, FCHECK valid: 0x789C % 31 == 0).
+  out.push(UInt8::truncate(0x78));
+  out.push(UInt8::truncate(0x9C));
+  for (b in payload) {
+    out.push(b);
+  };
+  // Big-endian Adler-32 trailer.
+  adler = adler32(data).toInt();
+  out.push(UInt8::truncate(adler.ushr(24).and(0xFF)));
+  out.push(UInt8::truncate(adler.ushr(16).and(0xFF)));
+  out.push(UInt8::truncate(adler.ushr(8).and(0xFF)));
+  out.push(UInt8::truncate(adler.and(0xFF)));
+  out.toArray()
+}
+
+// Decompress a standard RFC 1950 zlib stream.
+fun zlibDecompress(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<UInt8>, CompressError> {
+  n = data.size();
+  if (n < 6) {
+    return Failure(CompressError("Zlib stream too short"));
+  };
+  cmf = data[0].toInt();
+  flg = data[1].toInt();
+  if (cmf.and(0x0F) != 8) {
+    return Failure(
+      CompressError(`Unsupported zlib compression method ${cmf.and(0x0F)}`),
+    );
+  };
+  if (cmf.ushr(4) > 7) {
+    return Failure(CompressError("Invalid zlib window size"));
+  };
+  if ((cmf.shl(8).or(flg)) % 31 != 0) {
+    return Failure(CompressError("Invalid zlib header checksum"));
+  };
+  if (flg.and(0x20) != 0) {
+    return Failure(CompressError("Preset zlib dictionaries are not supported"));
+  };
+
+  (uncompressed, consumed) = inflateRawFrom(data, 2, maxOutputSize)?;
+  trailerPos = 2 + consumed;
+  if (trailerPos + 4 > n) {
+    return Failure(CompressError("Truncated zlib Adler-32 trailer"));
+  };
+  expected = data[trailerPos]
+    .toInt()
+    .shl(24)
+    .or(data[trailerPos + 1].toInt().shl(16))
+    .or(data[trailerPos + 2].toInt().shl(8))
+    .or(data[trailerPos + 3].toInt());
+  actual = adler32(uncompressed).toInt();
+  if (actual != expected) {
+    return Failure(
+      CompressError(
+        `Zlib Adler-32 mismatch: expected 0x${expected.toStringHex()}, got 0x${actual.toStringHex()}`,
+      ),
+    );
+  };
+  Success(uncompressed)
+}
+
+module end;

@@ -1,0 +1,102 @@
+module SKCompress;
+
+// Configuration for FastCDC (Content-Defined Chunking).
+value class ChunkConfig(
+  minSize: Int = 16384,
+  avgSize: Int = 65536,
+  maxSize: Int = 262144,
+) uses Orderable
+
+// Deterministic 256-entry Gear hash table (SplitMix64 seeded).
+private const kGearTable: Array<Int> = buildGearTable();
+
+private fun buildGearTable(): Array<Int> {
+  // Deterministic 32-bit mixing table (portable across 64-bit native & wasm32).
+  Array::fillBy(256, i -> {
+    x = (i + 1) * 0x9E3779B9;
+    !x = x.xor(x.ushr(16)) * 0x85EBCA6B;
+    !x = x.xor(x.ushr(13)) * 0xC2B2AE35;
+    x.xor(x.ushr(16)).and(0xFFFFFFFF)
+  })
+}
+
+private fun maskForAvgSize(avgSize: Int): Int {
+  // Compute number of 1-bits k such that 2^k ~= avgSize.
+  bits = 0;
+  v = avgSize;
+  while (v > 1 && bits < 24) {
+    !v = v.ushr(1);
+    !bits = bits + 1;
+  };
+  if (bits == 0) {
+    0
+  } else {
+    ((1).shl(bits) - 1)
+  }
+}
+
+// Split `data` into content-defined chunks using normalized FastCDC.
+// Insertions or deletions only affect 1–2 neighboring chunks; all other chunk
+// boundaries resynchronize automatically.
+fun fastCdcSplit(
+  data: readonly Array<UInt8>,
+  config: ChunkConfig = ChunkConfig(),
+): Array<Array<UInt8>> {
+  n = data.size();
+  if (n == 0) {
+    return Array[];
+  };
+  minSz = max(1, config.minSize);
+  avgSz = max(minSz, config.avgSize);
+  maxSz = max(avgSz, config.maxSize);
+
+  // Normalized chunking: stricter mask before avgSz, looser mask after avgSz.
+  baseMask = maskForAvgSize(avgSz);
+  maskS = baseMask.shl(1).or(1).and(0xFFFFFFFF);
+  maskL = baseMask.ushr(1);
+
+  chunks = mutable Vector[];
+  pos = 0;
+  while (pos < n) {
+    rem = n - pos;
+    if (rem <= minSz) {
+      chunks.push(data.slice(pos, n));
+      break void;
+    };
+    limit = min(maxSz, rem);
+    normalPoint = min(avgSz, limit);
+    fp = 0;
+    i = minSz;
+    cut = limit;
+
+    // Phase 1: [minSz, normalPoint) with stricter maskS.
+    while (i < normalPoint) {
+      !fp = fp.shl(1).and(0xFFFFFFFF) + kGearTable[data[pos + i].toInt()];
+      !fp = fp.and(0xFFFFFFFF);
+      if (fp.and(maskS) == 0) {
+        !cut = i + 1;
+        break void;
+      };
+      !i = i + 1;
+    };
+
+    // Phase 2: [normalPoint, limit) with looser maskL.
+    if (cut == limit) {
+      while (i < limit) {
+        !fp = fp.shl(1).and(0xFFFFFFFF) + kGearTable[data[pos + i].toInt()];
+        !fp = fp.and(0xFFFFFFFF);
+        if (fp.and(maskL) == 0) {
+          !cut = i + 1;
+          break void;
+        };
+        !i = i + 1;
+      };
+    };
+
+    chunks.push(data.slice(pos, pos + cut));
+    !pos = pos + cut;
+  };
+  chunks.toArray()
+}
+
+module end;

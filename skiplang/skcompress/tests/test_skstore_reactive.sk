@@ -1,0 +1,59 @@
+module alias T = SKTest;
+module alias C = SKCompress;
+
+module SKStoreCompressTests;
+
+@test
+fun test_reactive_skstore_per_chunk_gzip(): void {
+  ctx = SKStore.Context::mcreate{};
+
+  c0 = "chunk 0: alpha ".repeat(40).bytes().toArray();
+  c1 = "chunk 1: beta ".repeat(40).bytes().toArray();
+  c2 = "chunk 2: gamma ".repeat(40).bytes().toArray();
+
+  rawDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    C.RawBytesFile::type,
+    SKStore.DirName::create("/skcompress_raw/"),
+    Array[
+      (SKStore.IID(0), C.RawBytesFile(c0)),
+      (SKStore.IID(1), C.RawBytesFile(c1)),
+      (SKStore.IID(2), C.RawBytesFile(c2)),
+    ],
+  );
+
+  gzDir = C.reactiveGzipDir(
+    ctx,
+    rawDir,
+    SKStore.IID::keyType,
+    SKStore.DirName::create("/skcompress_gz/"),
+    6,
+  );
+  ctx.update();
+
+  gz0 = gzDir.get(ctx, SKStore.IID(0)).chunk;
+  gz1 = gzDir.get(ctx, SKStore.IID(1)).chunk;
+  gz2 = gzDir.get(ctx, SKStore.IID(2)).chunk;
+
+  stream1 = C.assembleReactiveGzip(ctx, gzDir);
+  T.expectEq(C.gzipDecompress(stream1).fromSuccess(), c0.concat(c1).concat(c2));
+
+  // Update only chunk 1 and trigger reactive update.
+  c1Updated = "chunk 1: UPDATED BETA! ".repeat(40).bytes().toArray();
+  rawDir.writeArray(ctx, SKStore.IID(1), Array[C.RawBytesFile(c1Updated)]);
+  ctx.update();
+
+  // Untouched chunks 0 and 2 keep their exact cached CompressedChunk values.
+  T.expectEq(gzDir.get(ctx, SKStore.IID(0)).chunk, gz0);
+  T.expectNe(gzDir.get(ctx, SKStore.IID(1)).chunk, gz1);
+  T.expectEq(gzDir.get(ctx, SKStore.IID(2)).chunk, gz2);
+
+  // Assembled multi-member gzip stream decompresses to the updated document.
+  stream2 = C.assembleReactiveGzip(ctx, gzDir);
+  T.expectEq(
+    C.gzipDecompress(stream2).fromSuccess(),
+    c0.concat(c1Updated).concat(c2),
+  );
+}
+
+module end;

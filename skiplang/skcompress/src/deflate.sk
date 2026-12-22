@@ -1,0 +1,522 @@
+module SKCompress;
+
+private const kWindowSize: Int = 32768;
+private const kMaxMatchLen: Int = 258;
+private const kMinMatchLen: Int = 3;
+private const kHashSize: Int = 32768; // 1 << 15
+private const kHashMask: Int = 32767;
+private const kMaxStoredBlock: Int = 65535;
+
+// Order of code-length alphabet symbols in dynamic Huffman header (RFC 1951 §3.2.7).
+private const kEncCodeLenOrder: Array<Int> = Array[
+  16,
+  17,
+  18,
+  0,
+  8,
+  7,
+  9,
+  6,
+  10,
+  5,
+  11,
+  4,
+  12,
+  3,
+  13,
+  2,
+  14,
+  1,
+  15,
+];
+
+private base class LzToken {
+  children =
+  | LitToken(byte: Int)
+  | MatchToken(lenIdx: Int, lenExtraVal: Int, distIdx: Int, distExtraVal: Int)
+}
+
+// Compress `data` into a raw RFC 1951 DEFLATE stream.
+// `level`: 0 = stored blocks (no compression), 1..9 = LZ77 + smallest of
+// dynamic Huffman (`BTYPE=10`), fixed Huffman (`BTYPE=01`), or stored (`BTYPE=00`).
+fun deflateCompress(data: readonly Array<UInt8>, level: Int = 6): Array<UInt8> {
+  if (level <= 0 || data.isEmpty()) {
+    return deflateStored(data);
+  };
+  clampedLevel = min(level, 9);
+  (tokens, litFreqs, distFreqs) = lz77Tokenize(data, clampedLevel);
+
+  fixedBytes = encodeFixedBlock(tokens);
+  dynBytes = encodeDynamicBlock(tokens, litFreqs, distFreqs);
+  best = if (dynBytes.size() < fixedBytes.size()) dynBytes else fixedBytes;
+
+  storedOverhead = data.size() + ((data.size() / kMaxStoredBlock) + 1) * 5;
+  if (best.size() >= storedOverhead) {
+    deflateStored(data)
+  } else {
+    best
+  }
+}
+
+private fun deflateStored(data: readonly Array<UInt8>): Array<UInt8> {
+  writer = mutable BitWriter();
+  n = data.size();
+  if (n == 0) {
+    writer.writeBits(1, 1); // BFINAL = 1
+    writer.writeBits(0, 2); // BTYPE = 00 (stored)
+    writer.flushToByte();
+    writer.writeUInt16LE(0);
+    writer.writeUInt16LE(0xFFFF);
+    return writer.finish();
+  };
+  pos = 0;
+  while (pos < n) {
+    chunkLen = min(kMaxStoredBlock, n - pos);
+    isFinal = if (pos + chunkLen >= n) 1 else 0;
+    writer.writeBits(isFinal, 1);
+    writer.writeBits(0, 2);
+    writer.flushToByte();
+    writer.writeUInt16LE(chunkLen);
+    writer.writeUInt16LE(chunkLen.xor(0xFFFF));
+    writer.writeBytesSlice(data, pos, chunkLen);
+    !pos = pos + chunkLen;
+  };
+  writer.finish()
+}
+
+private fun hash3(data: readonly Array<UInt8>, pos: Int): Int {
+  b0 = data[pos].toInt();
+  b1 = data[pos + 1].toInt();
+  b2 = data[pos + 2].toInt();
+  b0.shl(10).xor(b1.shl(5)).xor(b2).and(kHashMask)
+}
+
+private fun lengthCodeIndex(length: Int): Int {
+  if (length == 258) {
+    return 28;
+  };
+  idx = 0;
+  while (idx + 1 < 28 && kLengthBase[idx + 1] <= length) {
+    !idx = idx + 1;
+  };
+  idx
+}
+
+private fun distCodeIndex(dist: Int): Int {
+  idx = 0;
+  while (idx + 1 < 30 && kDistBase[idx + 1] <= dist) {
+    !idx = idx + 1;
+  };
+  idx
+}
+
+private fun lz77Tokenize(
+  data: readonly Array<UInt8>,
+  level: Int,
+): (Array<LzToken>, Array<Int>, Array<Int>) {
+  n = data.size();
+  tokens: mutable Vector<LzToken> = mutable Vector[];
+  litFreqs = Array::mfill(286, 0);
+  distFreqs = Array::mfill(30, 0);
+
+  head = Array::mfill(kHashSize, -1);
+  prev = Array::mfill(kWindowSize, -1);
+  maxChain = level match {
+  | 1 -> 4
+  | 2 -> 8
+  | 3 -> 16
+  | 4 -> 24
+  | 5 -> 32
+  | 6 -> 48
+  | 7 -> 64
+  | 8 -> 128
+  | _ -> 256
+  };
+
+  pos = 0;
+  while (pos < n) {
+    bestLen = 0;
+    bestDist = 0;
+
+    if (pos + kMinMatchLen <= n) {
+      h = hash3(data, pos);
+      cand = head[h];
+      prev.set(pos.and(kWindowSize - 1), cand);
+      head.set(h, pos);
+
+      maxLen = min(kMaxMatchLen, n - pos);
+      steps = 0;
+      while (cand >= 0 && pos - cand <= kWindowSize && steps < maxChain) {
+        !steps = steps + 1;
+        if (
+          bestLen == 0 ||
+          (cand + bestLen < n && data[cand + bestLen] == data[pos + bestLen])
+        ) {
+          mlen = 0;
+          while (mlen < maxLen && data[cand + mlen] == data[pos + mlen]) {
+            !mlen = mlen + 1;
+          };
+          if (mlen >= kMinMatchLen && mlen > bestLen) {
+            !bestLen = mlen;
+            !bestDist = pos - cand;
+            if (bestLen == maxLen) {
+              break void;
+            };
+          };
+        };
+        nextCand = prev[cand.and(kWindowSize - 1)];
+        if (nextCand >= cand) {
+          break void;
+        };
+        !cand = nextCand;
+      };
+    };
+
+    if (bestLen >= kMinMatchLen) {
+      lIdx = lengthCodeIndex(bestLen);
+      dIdx = distCodeIndex(bestDist);
+      tokens.push(
+        MatchToken(
+          lIdx,
+          bestLen - kLengthBase[lIdx],
+          dIdx,
+          bestDist - kDistBase[dIdx],
+        ),
+      );
+      litFreqs.set(257 + lIdx, litFreqs[257 + lIdx] + 1);
+      distFreqs.set(dIdx, distFreqs[dIdx] + 1);
+      for (k in Range(1, bestLen)) {
+        p = pos + k;
+        if (p + kMinMatchLen <= n) {
+          hk = hash3(data, p);
+          prev.set(p.and(kWindowSize - 1), head[hk]);
+          head.set(hk, p);
+        };
+      };
+      !pos = pos + bestLen;
+    } else {
+      b = data[pos].toInt();
+      tokens.push(LitToken(b));
+      litFreqs.set(b, litFreqs[b] + 1);
+      !pos = pos + 1;
+    };
+  };
+
+  litFreqs.set(256, 1); // End-of-block symbol
+  (tokens.toArray(), litFreqs.chill(), distFreqs.chill())
+}
+
+private fun writeFixedLitLen(writer: mutable BitWriter, sym: Int): void {
+  if (sym <= 143) {
+    writer.writeBitsReversed(0x30 + sym, 8);
+  } else if (sym <= 255) {
+    writer.writeBitsReversed(0x190 + (sym - 144), 9);
+  } else if (sym <= 279) {
+    writer.writeBitsReversed(sym - 256, 7);
+  } else {
+    writer.writeBitsReversed(0xC0 + (sym - 280), 8);
+  };
+}
+
+private fun encodeFixedBlock(tokens: Array<LzToken>): Array<UInt8> {
+  writer = mutable BitWriter();
+  writer.writeBits(1, 1); // BFINAL = 1
+  writer.writeBits(1, 2); // BTYPE = 01 (fixed Huffman)
+  for (tok in tokens) {
+    tok match {
+    | LitToken(b) -> writeFixedLitLen(writer, b)
+    | MatchToken(lIdx, lExtra, dIdx, dExtra) ->
+      writeFixedLitLen(writer, 257 + lIdx);
+      if (kLengthExtra[lIdx] > 0) {
+        writer.writeBits(lExtra, kLengthExtra[lIdx]);
+      };
+      writer.writeBitsReversed(dIdx, 5);
+      if (kDistExtra[dIdx] > 0) {
+        writer.writeBits(dExtra, kDistExtra[dIdx]);
+      }
+    };
+  };
+  writeFixedLitLen(writer, 256);
+  writer.finish()
+}
+
+// Build length-limited canonical Huffman code lengths (`<= maxBits`).
+private fun buildCodeLengths(freqs: Array<Int>, maxBits: Int): Array<Int> {
+  n = freqs.size();
+  lengths = Array::mfill(n, 0);
+
+  // Collect active symbols.
+  activeSyms = mutable Vector[];
+  for (i in Range(0, n)) {
+    if (freqs[i] > 0) {
+      activeSyms.push(i);
+    };
+  };
+  k = activeSyms.size();
+  if (k == 0) {
+    return lengths.chill();
+  };
+  if (k == 1) {
+    lengths.set(activeSyms[0], 1);
+    return lengths.chill();
+  };
+
+  // Build Huffman tree over `k` leaves (nodes 0..k-1 are leaves, k..2k-2 internal).
+  totalNodes = 2 * k - 1;
+  weight = Array::mfill(totalNodes, 0);
+  parent = Array::mfill(totalNodes, -1);
+  alive = Array::mfill(totalNodes, false);
+  for (i in Range(0, k)) {
+    weight.set(i, freqs[activeSyms[i]]);
+    alive.set(i, true);
+  };
+
+  nextNode = k;
+  for (_ in Range(0, k - 1)) {
+    // Pick two alive nodes with minimum weight.
+    min1 = -1;
+    min2 = -1;
+    for (j in Range(0, nextNode)) {
+      if (alive[j]) {
+        if (min1 < 0 || weight[j] < weight[min1]) {
+          !min2 = min1;
+          !min1 = j;
+        } else if (min2 < 0 || weight[j] < weight[min2]) {
+          !min2 = j;
+        };
+      };
+    };
+    alive.set(min1, false);
+    alive.set(min2, false);
+    weight.set(nextNode, weight[min1] + weight[min2]);
+    parent.set(min1, nextNode);
+    parent.set(min2, nextNode);
+    alive.set(nextNode, true);
+    !nextNode = nextNode + 1;
+  };
+
+  // Compute leaf depths.
+  overMax = false;
+  for (i in Range(0, k)) {
+    depth = 0;
+    cur = i;
+    while (parent[cur] >= 0) {
+      !cur = parent[cur];
+      !depth = depth + 1;
+    };
+    if (depth > maxBits) {
+      !depth = maxBits;
+      !overMax = true;
+    };
+    lengths.set(activeSyms[i], depth);
+  };
+
+  // Enforce Kraft inequality when any depth was clamped to `maxBits`.
+  if (overMax) {
+    target = (1).shl(maxBits);
+    kraft = 0;
+    for (i in Range(0, k)) {
+      !kraft = kraft + (1).shl(maxBits - lengths[activeSyms[i]]);
+    };
+    while (kraft > target) {
+      // Pick active symbol with longest length < maxBits to increment.
+      pick = -1;
+      for (i in Range(0, k)) {
+        sym = activeSyms[i];
+        l = lengths[sym];
+        if (l < maxBits && (pick < 0 || l > lengths[pick])) {
+          !pick = sym;
+        };
+      };
+      oldL = lengths[pick];
+      newL = oldL + 1;
+      lengths.set(pick, newL);
+      !kraft = kraft - (1).shl(maxBits - newL);
+    };
+    while (kraft < target) {
+      // Try shortening a symbol if it fits within `target`.
+      improved = false;
+      for (i in Range(0, k)) {
+        sym = activeSyms[i];
+        l = lengths[sym];
+        if (l > 1) {
+          delta = (1).shl(maxBits - l);
+          if (kraft + delta <= target) {
+            lengths.set(sym, l - 1);
+            !kraft = kraft + delta;
+            !improved = true;
+            break void;
+          };
+        };
+      };
+      if (!improved) {
+        break void;
+      };
+    };
+  };
+
+  lengths.chill()
+}
+
+private fun buildCanonicalCodes(lengths: Array<Int>, maxBits: Int): Array<Int> {
+  blCount = Array::mfill(maxBits + 1, 0);
+  for (l in lengths) {
+    if (l > 0) {
+      blCount.set(l, blCount[l] + 1);
+    };
+  };
+  nextCode = Array::mfill(maxBits + 1, 0);
+  code = 0;
+  for (bits in Range(1, maxBits + 1)) {
+    !code = (code + blCount[bits - 1]).shl(1);
+    nextCode.set(bits, code);
+  };
+  codes = Array::mfill(lengths.size(), 0);
+  for (sym in Range(0, lengths.size())) {
+    l = lengths[sym];
+    if (l > 0) {
+      codes.set(sym, nextCode[l]);
+      nextCode.set(l, nextCode[l] + 1);
+    };
+  };
+  codes.chill()
+}
+
+// RLE-encode combined lit/len + dist code lengths into `(symbol, extraBits, extraVal)`.
+private fun rleEncodeCodeLengths(
+  allLengths: Array<Int>,
+): Array<(Int, Int, Int)> {
+  out = mutable Vector[];
+  n = allLengths.size();
+  i = 0;
+  while (i < n) {
+    val = allLengths[i];
+    run = 1;
+    while (i + run < n && allLengths[i + run] == val) {
+      !run = run + 1;
+    };
+    if (val == 0) {
+      rem = run;
+      while (rem >= 11) {
+        take = min(138, rem);
+        out.push((18, 7, take - 11));
+        !rem = rem - take;
+      };
+      if (rem >= 3) {
+        out.push((17, 3, rem - 3));
+        !rem = 0;
+      };
+      for (_ in Range(0, rem)) {
+        out.push((0, 0, 0));
+      };
+    } else {
+      out.push((val, 0, 0));
+      rem = run - 1;
+      while (rem >= 3) {
+        take = min(6, rem);
+        out.push((16, 2, take - 3));
+        !rem = rem - take;
+      };
+      for (_ in Range(0, rem)) {
+        out.push((val, 0, 0));
+      };
+    };
+    !i = i + run;
+  };
+  out.toArray()
+}
+
+private fun encodeDynamicBlock(
+  tokens: Array<LzToken>,
+  litFreqs: Array<Int>,
+  distFreqs: Array<Int>,
+): Array<UInt8> {
+  // Ensure at least one distance symbol exists (RFC 1951 requires HDIST >= 1).
+  hasDist = false;
+  for (f in distFreqs) {
+    if (f > 0) {
+      !hasDist = true;
+      break void;
+    };
+  };
+  effDistFreqs = if (hasDist) {
+    distFreqs
+  } else {
+    tmp = distFreqs.clone();
+    tmp.set(0, 1);
+    tmp.chill()
+  };
+
+  litLengths = buildCodeLengths(litFreqs, kMaxHuffmanBits);
+  distLengths = buildCodeLengths(effDistFreqs, kMaxHuffmanBits);
+  litCodes = buildCanonicalCodes(litLengths, kMaxHuffmanBits);
+  distCodes = buildCanonicalCodes(distLengths, kMaxHuffmanBits);
+
+  hlit = 286;
+  while (hlit > 257 && litLengths[hlit - 1] == 0) {
+    !hlit = hlit - 1;
+  };
+  hdist = 30;
+  while (hdist > 1 && distLengths[hdist - 1] == 0) {
+    !hdist = hdist - 1;
+  };
+
+  combined = mutable Vector[];
+  for (i in Range(0, hlit)) {
+    combined.push(litLengths[i]);
+  };
+  for (i in Range(0, hdist)) {
+    combined.push(distLengths[i]);
+  };
+  rle = rleEncodeCodeLengths(combined.toArray());
+
+  clFreqs = Array::mfill(19, 0);
+  for (entry in rle) {
+    clFreqs.set(entry.i0, clFreqs[entry.i0] + 1);
+  };
+  clLengths = buildCodeLengths(clFreqs.chill(), 7);
+  clCodes = buildCanonicalCodes(clLengths, 7);
+
+  hclen = 19;
+  while (hclen > 4 && clLengths[kEncCodeLenOrder[hclen - 1]] == 0) {
+    !hclen = hclen - 1;
+  };
+
+  writer = mutable BitWriter();
+  writer.writeBits(1, 1); // BFINAL = 1
+  writer.writeBits(2, 2); // BTYPE = 10 (dynamic Huffman)
+  writer.writeBits(hlit - 257, 5);
+  writer.writeBits(hdist - 1, 5);
+  writer.writeBits(hclen - 4, 4);
+
+  for (i in Range(0, hclen)) {
+    writer.writeBits(clLengths[kEncCodeLenOrder[i]], 3);
+  };
+  for (entry in rle) {
+    sym = entry.i0;
+    writer.writeBitsReversed(clCodes[sym], clLengths[sym]);
+    if (entry.i1 > 0) {
+      writer.writeBits(entry.i2, entry.i1);
+    };
+  };
+
+  for (tok in tokens) {
+    tok match {
+    | LitToken(b) -> writer.writeBitsReversed(litCodes[b], litLengths[b])
+    | MatchToken(lIdx, lExtra, dIdx, dExtra) ->
+      lsym = 257 + lIdx;
+      writer.writeBitsReversed(litCodes[lsym], litLengths[lsym]);
+      if (kLengthExtra[lIdx] > 0) {
+        writer.writeBits(lExtra, kLengthExtra[lIdx]);
+      };
+      writer.writeBitsReversed(distCodes[dIdx], distLengths[dIdx]);
+      if (kDistExtra[dIdx] > 0) {
+        writer.writeBits(dExtra, kDistExtra[dIdx]);
+      }
+    };
+  };
+  writer.writeBitsReversed(litCodes[256], litLengths[256]);
+  writer.finish()
+}
+
+module end;

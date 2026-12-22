@@ -1,0 +1,275 @@
+module SKCompress;
+
+private const kLz4HashBits: Int = 14;
+private const kLz4HashSize: Int = 16384; // 1 << 14
+private const kLz4MinMatch: Int = 4;
+private const kLz4MaxDist: Int = 65535;
+private const kLz4MfLimit: Int = 12;
+private const kLz4LastLiterals: Int = 5;
+
+private fun lz4Hash4(data: readonly Array<UInt8>, pos: Int): Int {
+  v = data[pos]
+    .toInt()
+    .or(data[pos + 1].toInt().shl(8))
+    .or(data[pos + 2].toInt().shl(16))
+    .or(data[pos + 3].toInt().shl(24));
+  ((v * 2654435761).and(0xFFFFFFFF)).ushr(32 - kLz4HashBits)
+}
+
+private fun lz4WriteLength(out: mutable Vector<UInt8>, len: Int): void {
+  rem = len;
+  while (rem >= 255) {
+    out.push(UInt8::truncate(255));
+    !rem = rem - 255;
+  };
+  out.push(UInt8::truncate(rem));
+}
+
+// Compress `data` using the standard LZ4 block format.
+fun lz4CompressBlock(data: readonly Array<UInt8>): Array<UInt8> {
+  n = data.size();
+  if (n == 0) {
+    return Array[UInt8::truncate(0)];
+  };
+  out = mutable Vector[];
+  if (n < kLz4MfLimit) {
+    // Emit a single literals-only final sequence.
+    litToken = min(n, 15);
+    out.push(UInt8::truncate(litToken.shl(4)));
+    if (n >= 15) {
+      lz4WriteLength(out, n - 15);
+    };
+    for (b in data) {
+      out.push(b);
+    };
+    return out.toArray();
+  };
+
+  table = Array::mfill(kLz4HashSize, -1);
+  mflimit = n - kLz4MfLimit;
+  matchLimit = n - kLz4LastLiterals;
+
+  anchor = 0;
+  pos = 0;
+
+  while (pos <= mflimit) {
+    h = lz4Hash4(data, pos);
+    ref = table[h];
+    table.set(h, pos);
+
+    if (
+      ref >= 0 &&
+      pos - ref <= kLz4MaxDist &&
+      data[ref] == data[pos] &&
+      data[ref + 1] == data[pos + 1] &&
+      data[ref + 2] == data[pos + 2] &&
+      data[ref + 3] == data[pos + 3]
+    ) {
+      // Extend match up to `matchLimit`.
+      matchLen = kLz4MinMatch;
+      while (
+        pos + matchLen < matchLimit &&
+        data[ref + matchLen] == data[pos + matchLen]
+      ) {
+        !matchLen = matchLen + 1;
+      };
+
+      litLen = pos - anchor;
+      litToken = min(litLen, 15);
+      mlCode = matchLen - kLz4MinMatch;
+      matchToken = min(mlCode, 15);
+      out.push(UInt8::truncate(litToken.shl(4).or(matchToken)));
+
+      if (litLen >= 15) {
+        lz4WriteLength(out, litLen - 15);
+      };
+      for (i in Range(anchor, pos)) {
+        out.push(data[i]);
+      };
+
+      offset = pos - ref;
+      out.push(UInt8::truncate(offset.and(0xFF)));
+      out.push(UInt8::truncate(offset.ushr(8).and(0xFF)));
+
+      if (mlCode >= 15) {
+        lz4WriteLength(out, mlCode - 15);
+      };
+
+      !pos = pos + matchLen;
+      !anchor = pos;
+      // Record last position before new anchor for better chaining.
+      if (pos <= mflimit && pos >= 2) {
+        table.set(lz4Hash4(data, pos - 2), pos - 2);
+      };
+    } else {
+      !pos = pos + 1;
+    };
+  };
+
+  // Emit trailing literals.
+  lastLitLen = n - anchor;
+  litToken = min(lastLitLen, 15);
+  out.push(UInt8::truncate(litToken.shl(4)));
+  if (lastLitLen >= 15) {
+    lz4WriteLength(out, lastLitLen - 15);
+  };
+  for (i in Range(anchor, n)) {
+    out.push(data[i]);
+  };
+  out.toArray()
+}
+
+// Decompress a standard LZ4 block.
+fun lz4DecompressBlock(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<UInt8>, CompressError> {
+  if (maxOutputSize < 0) {
+    return Failure(CompressError("Invalid maxOutputSize"));
+  };
+  n = data.size();
+  if (n == 0) {
+    return Success(Array[]);
+  };
+  out = mutable Vector[];
+  pos = 0;
+
+  while (pos < n) {
+    token = data[pos].toInt();
+    !pos = pos + 1;
+
+    litLen = token.ushr(4);
+    if (litLen == 15) {
+      loop {
+        if (pos >= n) {
+          return Failure(CompressError("Truncated LZ4 literal length"));
+        };
+        b = data[pos].toInt();
+        !pos = pos + 1;
+        !litLen = litLen + b;
+        if (b != 255) {
+          break void;
+        };
+      };
+    };
+
+    if (litLen > n - pos) {
+      return Failure(CompressError("Truncated LZ4 literals"));
+    };
+    if (litLen > maxOutputSize - out.size()) {
+      return Failure(CompressError("LZ4 output exceeds maxOutputSize"));
+    };
+    for (i in Range(pos, pos + litLen)) {
+      out.push(data[i]);
+    };
+    !pos = pos + litLen;
+
+    // End of block after final literal sequence.
+    if (pos >= n) {
+      break void;
+    };
+
+    if (pos + 2 > n) {
+      return Failure(CompressError("Truncated LZ4 match offset"));
+    };
+    offset = data[pos].toInt().or(data[pos + 1].toInt().shl(8));
+    !pos = pos + 2;
+    if (offset == 0 || offset > out.size()) {
+      return Failure(
+        CompressError(
+          `Invalid LZ4 match offset ${offset} at output size ${out.size()}`,
+        ),
+      );
+    };
+
+    matchLen = token.and(0x0F) + kLz4MinMatch;
+    if (token.and(0x0F) == 15) {
+      loop {
+        if (pos >= n) {
+          return Failure(CompressError("Truncated LZ4 match length"));
+        };
+        b = data[pos].toInt();
+        !pos = pos + 1;
+        !matchLen = matchLen + b;
+        if (b != 255) {
+          break void;
+        };
+      };
+    };
+
+    if (matchLen > maxOutputSize - out.size()) {
+      return Failure(CompressError("LZ4 output exceeds maxOutputSize"));
+    };
+    // Byte-by-byte copy handles overlapping RLE matches (offset < matchLen).
+    for (_ in Range(0, matchLen)) {
+      b = out[out.size() - offset];
+      out.push(b);
+    };
+    // Standard LZ4 blocks must terminate with a final literal-only sequence.
+    if (pos >= n) {
+      return Failure(CompressError("Truncated LZ4 block after match"));
+    };
+  };
+
+  Success(out.toArray())
+}
+
+// Compress with a 4-byte little-endian uncompressed size prefix (ideal for
+// `.db` / `SKStore` value and page storage).
+fun lz4CompressSized(data: readonly Array<UInt8>): Array<UInt8> {
+  block = lz4CompressBlock(data);
+  out = mutable Vector[];
+  pushUInt32LE(out, data.size().and(0xFFFFFFFF));
+  for (b in block) {
+    out.push(b);
+  };
+  out.toArray()
+}
+
+// Decompress a 4-byte LE size-prefixed LZ4 block.
+fun lz4DecompressSized(
+  data: readonly Array<UInt8>,
+  maxOutputSize: Int = 67108864,
+): Result<Array<UInt8>, CompressError> {
+  if (data.size() < 4) {
+    return Failure(CompressError("Truncated LZ4 sized header"));
+  };
+  expectedSize = readUInt32LE(data, 0);
+  if (expectedSize > maxOutputSize) {
+    return Failure(
+      CompressError(
+        `LZ4 declared size ${expectedSize} exceeds limit ${maxOutputSize}`,
+      ),
+    );
+  };
+  payload = data.slice(4, data.size());
+  res = lz4DecompressBlock(payload, expectedSize)?;
+  if (res.size() != expectedSize) {
+    return Failure(
+      CompressError(
+        `LZ4 decompressed size mismatch: expected ${expectedSize}, got ${res.size()}`,
+      ),
+    );
+  };
+  Success(res)
+}
+
+// Compact `SKStore.File` wrapper storing a size-prefixed LZ4 block for low-RSS
+// `.db` / `SKStore` persistence.
+class Lz4BlockFile(compressed: Array<UInt8>) extends SKStore.File {
+  static fun compress(raw: readonly Array<UInt8>): Lz4BlockFile {
+    Lz4BlockFile(lz4CompressSized(raw))
+  }
+
+  fun decompress(
+    maxOutputSize: Int = 67108864,
+  ): Result<Array<UInt8>, CompressError> {
+    lz4DecompressSized(this.compressed, maxOutputSize)
+  }
+
+  fun compressedSize(): Int {
+    this.compressed.size()
+  }
+}
+
+module end;
