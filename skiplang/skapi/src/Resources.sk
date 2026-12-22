@@ -60,6 +60,12 @@ class GraphOperation{
   httpMethod: String,
   httpPath: String,
   isMutation: Bool,
+  rawCliOutput: Bool = false,
+  cliOnly: Bool = false,
+  cliPrevalidate: ?((Params, ?String, Bool) ~> ?Result<
+    JSON.Value,
+    ServiceError,
+  >) = None(),
   handler: untracked (mutable GraphServiceContext, Params) ~> Result<
     JSON.Value,
     ServiceError,
@@ -101,6 +107,7 @@ mutable class GraphServiceBuilder private (
   private resourcesVec: mutable Vector<ServiceResourceSpec> = mutable Vector[],
   private ops: mutable Vector<GraphOperation> = mutable Vector[],
   private mutable defaultOpName: ?String = None(),
+  private mutable includeRuntimeArgs: Bool = false,
 ) {
   static fun create(
     name: String,
@@ -145,6 +152,11 @@ mutable class GraphServiceBuilder private (
     this
   }
 
+  mutable fun withRuntimeArgs(enabled: Bool = true): mutable this {
+    this.!includeRuntimeArgs = enabled;
+    this
+  }
+
   mutable fun query(
     name: String,
     description: String,
@@ -182,6 +194,12 @@ mutable class GraphServiceBuilder private (
   ){
     httpMethod: String = "POST",
     httpPath: ?String = None(),
+    rawCliOutput: Bool = false,
+    cliOnly: Bool = false,
+    cliPrevalidate: ?((Params, ?String, Bool) ~> ?Result<
+      JSON.Value,
+      ServiceError,
+    >) = None(),
   }: mutable this {
     this.ops.push(
       GraphOperation{
@@ -191,6 +209,9 @@ mutable class GraphServiceBuilder private (
         httpMethod => httpMethod.uppercase(),
         httpPath => httpPath.default(`/${name}`),
         isMutation => true,
+        rawCliOutput,
+        cliOnly,
+        cliPrevalidate,
         handler,
       },
     );
@@ -231,17 +252,21 @@ mutable class GraphServiceBuilder private (
         !byName.containsKey(op.name),
         `Duplicate GraphService operation '${op.name}'`,
       );
-      invariant(
-        !(op.httpMethod == "GET" &&
-          (op.httpPath == "/health" || op.httpPath == "/openapi.json")),
-        `GraphService HTTP route '${op.httpMethod} ${op.httpPath}' is reserved`,
-      );
-      routeKey = (op.httpMethod, op.httpPath);
-      invariant(
-        !seenRoutes.contains(routeKey),
-        `Duplicate GraphService HTTP route '${op.httpMethod} ${op.httpPath}'`,
-      );
-      seenRoutes.insert(routeKey);
+      if (!op.cliOnly) {
+        invariant(
+          !(op.httpMethod == "GET" &&
+            (op.httpPath == "/health" || op.httpPath == "/openapi.json")),
+          `GraphService HTTP route '${op.httpMethod} ${
+            op.httpPath
+          }' is reserved`,
+        );
+        routeKey = (op.httpMethod, op.httpPath);
+        invariant(
+          !seenRoutes.contains(routeKey),
+          `Duplicate GraphService HTTP route '${op.httpMethod} ${op.httpPath}'`,
+        );
+        seenRoutes.insert(routeKey)
+      };
 
       seenParams = mutable UnorderedSet<String>[];
       seenLongFlags = mutable UnorderedSet<String>[
@@ -344,6 +369,7 @@ mutable class GraphServiceBuilder private (
       operations => this.ops.toArray(),
       byName => byName.chill(),
       defaultOperation => this.defaultOpName,
+      includeRuntimeArgs => this.includeRuntimeArgs,
     }
   }
 }
@@ -368,9 +394,13 @@ class ReactiveGraphService{
   operations: Array<GraphOperation>,
   byName: Map<String, GraphOperation>,
   defaultOperation: ?String,
+  includeRuntimeArgs: Bool = false,
 } {
   fun toCliCommand(includeStoreArgs: Bool = true): Cli.Command {
     cmd = Cli.Command(this.name).about(this.description).help();
+    if (this.includeRuntimeArgs) {
+      !cmd = cmd.runtimeArgs()
+    };
     if (includeStoreArgs) {
       !cmd = cmd.args(
         Array[
@@ -406,6 +436,7 @@ class ReactiveGraphService{
   fun openApiJson(): String {
     paths = mutable Map<String, mutable Map<String, JSON.Value>>[];
     for (op in this.operations) {
+      if (op.cliOnly) continue;
       methodKey = op.httpMethod.lowercase();
       opObj = mutable Map<String, JSON.Value>[
         "operationId" => JSON.String(op.name),
@@ -484,7 +515,18 @@ class ReactiveGraphService{
       SKStore.InMemory()
     } else {
       stateDb match {
-      | Some(p) if (!p.isEmpty()) -> SKStore.Persistent(p, None(), None())
+      | Some(p) if (!p.isEmpty()) ->
+        parentDir = Path.dirname(p);
+        if (!parentDir.isEmpty()) {
+          FileSystem.mkdirAll(parentDir) match {
+          | Success _ -> void
+          | Failure(err) ->
+            throw RuntimeError(
+              `Failed to create state-db directory '${parentDir}': ${err}`,
+            )
+          }
+        };
+        SKStore.Persistent(p, None(), None())
       | _ -> SKStore.InMemory()
       }
     };
@@ -636,7 +678,16 @@ class ReactiveGraphService{
         | Some(subCmd) -> Cli.usage(subCmd, true, Some(cmd))
         | None() -> Cli.usage(cmd)
         }
-      | None() -> Cli.usage(cmd)
+      | None() ->
+        baseHelp = Cli.usage(cmd);
+        this.defaultOperation match {
+        | Some(defName) ->
+          cmd._subcommands.find(sc -> sc.name == defName) match {
+          | Some(defCmd) -> `${baseHelp}\n${Cli.usage(defCmd, true, Some(cmd))}`
+          | None() -> baseHelp
+          }
+        | None() -> baseHelp
+        }
       };
       return (0, helpText)
     };
@@ -655,18 +706,78 @@ class ReactiveGraphService{
     | None() -> return (1, `error: unknown subcommand '${subName}'`)
     | Some(found) -> found
     };
+    extraGlobals = if (this.includeRuntimeArgs) {
+      Array["--state-db", "--slot", "--init", "--data"]
+    } else {
+      Array["--state-db", "--slot"]
+    };
     params = Params::fromCli(
       op.params,
       parsed,
       Some(effectiveArgv),
-      Array["--state-db", "--slot"],
+      extraGlobals,
     ) match {
-    | Failure(err) -> return (1, err.toJson().encode())
+    | Failure(err) ->
+      return if (op.rawCliOutput) {
+        (1, `${err.message}\n${Cli.usage(parsed.cmd, false)}`)
+      } else {
+        (1, err.toJson().encode())
+      }
     | Success(p) -> p
     };
     oneShot = parsed.maybeGetBool("one-shot", false).default(false);
     stateDbOpt = parsed.maybeGetString("state-db", false);
     slotOpt = parsed.maybeGetString("slot", false);
+    if (this.includeRuntimeArgs) {
+      merged = params.values.clone();
+      parsed.maybeGetString("init", false).each(v ->
+        merged.set("init", JSON.String(v))
+      );
+      parsed.maybeGetString("data", false).each(v ->
+        merged.set("data", JSON.String(v))
+      );
+      !params = Params(merged.chill(), params.principal, params.lastEventId)
+    };
+    formatOpResult = (res: Result<JSON.Value, ServiceError>) ->
+      res match {
+      | Success(val) ->
+        if (op.rawCliOutput) {
+          val match {
+          | JSON.Null() -> (0, "")
+          | JSON.String(s) -> (0, s)
+          | _ -> (0, val.encode())
+          }
+        } else {
+          (0, val.encode())
+        }
+      | Failure(err) ->
+        if (op.rawCliOutput) {
+          (
+            err.status match {
+            | 400 -> 2
+            | _ -> 1
+            },
+            err.message,
+          )
+        } else {
+          (1, err.toJson().encode())
+        }
+      };
+    op.cliPrevalidate match {
+    | Some(validate) ->
+      validate(params, stateDbOpt, oneShot) match {
+      | Some(res) -> return formatOpResult(res)
+      | None() -> void
+      }
+    | None() -> void
+    };
+
+    formatInternalErr = (msg: String) ->
+      if (op.rawCliOutput) {
+        (1, msg)
+      } else {
+        (1, ServiceError::internal(msg).toJson().encode())
+      };
 
     try {
       rt = this.openRuntime{stateDb => stateDbOpt, slot => slotOpt, oneShot};
@@ -674,10 +785,7 @@ class ReactiveGraphService{
       opExn: ?Exception = None();
       try {
         !opResult = Some(
-          rt.callOperation(op.name, params) match {
-          | Success(val) -> (0, val.encode())
-          | Failure(err) -> (1, err.toJson().encode())
-          },
+          formatOpResult(rt.callOperation(op.name, params, true)),
         )
       } catch {
       | exn -> !opExn = Some(exn)
@@ -689,8 +797,7 @@ class ReactiveGraphService{
       | exn -> !closeExn = Some(exn)
       };
       opExn match {
-      | Some(exn) ->
-        (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+      | Some(exn) -> formatInternalErr(exn.getMessage())
       | None() ->
         opResult match {
         | Some((code, body)) ->
@@ -698,22 +805,15 @@ class ReactiveGraphService{
             (code, body)
           } else {
             closeExn match {
-            | Some(exn) ->
-              (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+            | Some(exn) -> formatInternalErr(exn.getMessage())
             | None() -> (code, body)
             }
           }
-        | None() ->
-          (
-            1,
-            ServiceError::internal("missing operation result")
-              .toJson()
-              .encode(),
-          )
+        | None() -> formatInternalErr("missing operation result")
         }
       }
     } catch {
-    | exn -> (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+    | exn -> formatInternalErr(exn.getMessage())
     }
   }
 }
@@ -782,11 +882,15 @@ mutable class GraphServiceRuntime(
   untracked mutable fun callOperation(
     opName: String,
     params: Params,
+    fromCli: Bool = false,
   ): Result<JSON.Value, ServiceError> {
     invariant(!this.closed, "GraphServiceRuntime is closed");
     op = this.service.byName.maybeGet(opName) match {
     | Some(found) -> found
     | None() ->
+      return Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
+    };
+    if (op.cliOnly && !fromCli) {
       return Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
     };
     envSnapshot = this.syncEnvStage();
@@ -832,6 +936,7 @@ mutable class GraphServiceRuntime(
       return HttpResponse(200, "application/json", this.service.openApiJson())
     };
     for (op in this.service.operations) {
+      if (op.cliOnly) continue;
       if (op.httpMethod == normMethod && op.httpPath == routePath) {
         paramsRes = if (!op.isMutation) {
           if (rawQuery.isEmpty() && !body.trim().isEmpty()) {

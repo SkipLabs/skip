@@ -94,6 +94,8 @@ class SkcServiceTests(unittest.TestCase):
         self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
         for sub in ("version", "status", "openapi", "check", "build"):
             self.assertIn(sub, help_proc.stdout)
+        for flag in ("--plan", "--emit", "--sysroot", "--one-shot"):
+            self.assertIn(flag, help_proc.stdout)
 
     def test_check_success_and_compile_error(self):
         good = self.write_source(
@@ -166,11 +168,49 @@ class SkcServiceTests(unittest.TestCase):
         self.assertEqual(ver.returncode, 0, ver.stderr)
         self.assertTrue(ver.stdout.startswith("skc "))
 
+        ver_short = self.run_skc("-V")
+        self.assertEqual(ver_short.returncode, 0, ver_short.stderr)
+        self.assertTrue(ver_short.stdout.startswith("skc "))
+
         src = self.write_source(
             "legacy.sk", 'fun main(): void { print_string("legacy") }\n'
         )
         chk = self.run_skc("--check", *self.sysroot_args(), str(src))
         self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_compile_is_cli_only_not_in_openapi(self):
+        spec_proc = self.run_skc("openapi")
+        self.assertEqual(spec_proc.returncode, 0, spec_proc.stderr)
+        spec = json.loads(spec_proc.stdout)
+        self.assertNotIn("/compile", spec["paths"])
+
+    def test_rejected_flag_combos_exit_2_without_creating_state_db(self):
+        src = self.write_source(
+            "ok.sk", 'fun main(): void { print_string("ok") }\n'
+        )
+        bad_db = self.tmpdir / "should_not_exist.db"
+        res = self.run_skc("--state-db", str(bad_db), "--init", "img", str(src))
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertFalse(res.stderr.lstrip().startswith("{"))
+        self.assertIn("--state-db", res.stderr)
+        self.assertFalse(bad_db.exists())
+
+    def test_version_short_circuits_without_opening_state_db(self):
+        missing_db = self.tmpdir / "version_should_not_exist.db"
+        res = self.run_skc("--state-db", str(missing_db), "-V")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(res.stdout.startswith("skc "))
+        self.assertFalse(missing_db.exists())
+
+        bad_parent_db = self.tmpdir / "nonexistent_dir" / "x.db"
+        res2 = self.run_skc("--state-db", str(bad_parent_db), "--version")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertTrue(res2.stdout.startswith("skc "))
+
+    def test_raw_cli_error_is_plain_text_not_json(self):
+        res = self.run_skc("--opt-level")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(res.stderr.lstrip().startswith("{"))
 
 
 if __name__ == "__main__":

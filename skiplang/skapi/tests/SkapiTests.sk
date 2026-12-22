@@ -545,11 +545,10 @@ untracked fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
 
   // 2. Service-level `ReactiveService.runCliArgs` honours `--state-db` + `--slot`
   //    across separate invocations and persists mutations.
-  tmpDir = `/tmp/skip_skapi_cli_${Time.time_ns()}`;
-  dbPath = Path.join(tmpDir, "state.db");
+  dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
   slotName = `skapi_slot_${Time.time_ns()}`;
   try {
-    _ = System.subprocess(Array["mkdir", "-p", tmpDir]).fromSuccess();
+    _ = FileSystem.mkdirAll(Path.dirname(dbPath)).fromSuccess();
 
     (hCode, hOut) = svc.runCliArgs(Array["--help"]);
     T.expectEq(hCode, 0);
@@ -585,8 +584,7 @@ untracked fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
     T.expectEq(c2, 0, o2);
     T.expectEq(o2, `{"key": "persisted", "doubled": 24}`)
   } finally {
-    SKStore.removeNamedContext(slotName);
-    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+    SKStore.removeNamedContext(slotName)
   }
 }
 

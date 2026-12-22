@@ -22,7 +22,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 TS_SRC="202501010000.00"
 
 # Dependency packages compiled into stage1/target before `skc` itself.
-DEP_PKGS=(cc std cli arparser toml filin skbind skbind-js)
+DEP_PKGS=(cc std cli skdate skapi arparser toml filin skbind skbind-js)
 
 cmd_key() {
   {
@@ -34,6 +34,8 @@ cmd_key() {
     git ls-files -s \
       skiplang/cc ':!skiplang/cc/tests' \
       skiplang/cli ':!skiplang/cli/tests' \
+      skiplang/skdate ':!skiplang/skdate/tests' \
+      skiplang/skapi ':!skiplang/skapi/tests' \
       skiplang/arparser ':!skiplang/arparser/tests' \
       skiplang/toml ':!skiplang/toml/tests' \
       skiplang/filin ':!skiplang/filin/tests' \
@@ -49,7 +51,7 @@ cmd_normalize_mtimes() {
   # manifests) to match `ci_stage0_cache.sh`'s fixed TS_SRC so `skargo`'s
   # mtime-based fingerprints match across CI pods.
   local d
-  for d in skiplang/cc skiplang/cli skiplang/arparser skiplang/toml skiplang/filin skiplang/skbind skiplang/skbind-js; do
+  for d in skiplang/cc skiplang/cli skiplang/skdate skiplang/skapi skiplang/arparser skiplang/toml skiplang/filin skiplang/skbind skiplang/skbind-js; do
     if [ -d "$d" ]; then
       find "$d" \( -name target -o -name build \) -prune -o \
         -type f -exec env TZ=UTC touch -t "$TS_SRC" {} +
@@ -215,6 +217,8 @@ cmd_selftest() {
     "$tgt/.fingerprints/build-script-std-222" \
     "$tgt/.fingerprints/cc-333" \
     "$tgt/.fingerprints/cli-444" \
+    "$tgt/.fingerprints/skdate-450" \
+    "$tgt/.fingerprints/skapi-451" \
     "$tgt/.fingerprints/arparser-555" \
     "$tgt/.fingerprints/toml-666" \
     "$tgt/.fingerprints/skbind-700" \
@@ -242,6 +246,8 @@ cmd_selftest() {
 
   printf 'std-sklib\n' > "$tgt/host/release/deps/libstd-111.sklib"
   printf 'cli-sklib\n' > "$tgt/host/release/deps/libcli-444.sklib"
+  printf 'skdate-sklib\n' > "$tgt/host/release/deps/libskdate-450.sklib"
+  printf 'skapi-sklib\n' > "$tgt/host/release/deps/libskapi-451.sklib"
   printf 'skbind-sklib\n' > "$tgt/host/release/deps/libskbind-700.sklib"
   printf 'skbind-js-sklib\n' > "$tgt/host/release/deps/libskbind-js-701.sklib"
   printf 'skc-sklib\n' > "$tgt/host/release/deps/libskc-999.sklib"
@@ -268,6 +274,8 @@ cmd_selftest() {
   [ ! -e "$st/host/dev/deps/build-script-skc-888" ] || { echo "FAIL skc build-script leaked" >&2; return 1; }
   [ -f "$st/host/release/deps/libstd-111.sklib" ] || { echo "FAIL missing libstd" >&2; return 1; }
   [ -f "$st/host/release/deps/libcli-444.sklib" ] || { echo "FAIL missing libcli" >&2; return 1; }
+  [ -f "$st/host/release/deps/libskdate-450.sklib" ] || { echo "FAIL missing libskdate" >&2; return 1; }
+  [ -f "$st/host/release/deps/libskapi-451.sklib" ] || { echo "FAIL missing libskapi" >&2; return 1; }
   [ -f "$st/host/release/deps/libskbind-700.sklib" ] || { echo "FAIL missing libskbind" >&2; return 1; }
   [ -f "$st/host/release/deps/libskbind-js-701.sklib" ] || { echo "FAIL missing libskbind-js" >&2; return 1; }
   [ ! -e "$st/host/release/deps/libskc-999.sklib" ] || { echo "FAIL libskc leaked" >&2; return 1; }

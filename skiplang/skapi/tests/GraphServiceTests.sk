@@ -664,92 +664,86 @@ untracked fun testGraphServiceGlobalFlagsPositionalsAndSlotIsolation(): void {
 
   // 2. Shared `stateDb` slotPrefix isolation between ("compiler", Some("debug"))
   //    and ("compiler_debug", None()).
-  tmpDir = `/tmp/sk-skapi-slotiso-${Ksuid::create()}`;
-  _ = system(`mkdir -p "${tmpDir}"`);
-  dbPath = Path.join(tmpDir, "shared.db");
-  try {
-    makeSvc = (svcName: String) ->
-      Skapi.GraphServiceBuilder::create(svcName, "0.1.0", "Slot iso")
-        .stage("s", (g, _) ~> {
-          _ = g.input(
+  dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+  makeSvc = (svcName: String) ->
+    Skapi.GraphServiceBuilder::create(svcName, "0.1.0", "Slot iso")
+      .stage("s", (g, _) ~> {
+        _ = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          kGsInDir,
+          Array[],
+        )
+      })
+      .mutation(
+        "put",
+        "Put value",
+        Array[
+          Skapi.ParamSpec{
+            name => "v",
+            kind => Skapi.PString(),
+            required => true,
+            description => "val",
+          },
+        ],
+        untracked (ctx, p) ~> {
+          v = p.getString("v");
+          _ = ctx.graph.run{
+            targets => Some(Array["s"]),
+            inputs => Map[
+              "s" => (tx: mutable SKStore.TxContext) ~> {
+                tx.set(
+                  SKStore.EHandle(
+                    SKStore.SID::keyType,
+                    SKStore.StringFile::type,
+                    kGsInDir,
+                  ),
+                  SKStore.SID("k"),
+                  SKStore.StringFile(v),
+                )
+              },
+            ],
+          };
+          Success(JSON.String(v))
+        },
+      )
+      .query("get", "Get value", Array[], untracked (ctx, _p) ~> {
+        _ = ctx.graph.run{targets => Some(Array["s"])};
+        val = ctx.graph.read("s", snap ->
+          SKStore.EHandle(
             SKStore.SID::keyType,
             SKStore.StringFile::type,
             kGsInDir,
-            Array[],
           )
-        })
-        .mutation(
-          "put",
-          "Put value",
-          Array[
-            Skapi.ParamSpec{
-              name => "v",
-              kind => Skapi.PString(),
-              required => true,
-              description => "val",
-            },
-          ],
-          untracked (ctx, p) ~> {
-            v = p.getString("v");
-            _ = ctx.graph.run{
-              targets => Some(Array["s"]),
-              inputs => Map[
-                "s" => (tx: mutable SKStore.TxContext) ~> {
-                  tx.set(
-                    SKStore.EHandle(
-                      SKStore.SID::keyType,
-                      SKStore.StringFile::type,
-                      kGsInDir,
-                    ),
-                    SKStore.SID("k"),
-                    SKStore.StringFile(v),
-                  )
-                },
-              ],
-            };
-            Success(JSON.String(v))
-          },
-        )
-        .query("get", "Get value", Array[], untracked (ctx, _p) ~> {
-          _ = ctx.graph.run{targets => Some(Array["s"])};
-          val = ctx.graph.read("s", snap ->
-            SKStore.EHandle(
-              SKStore.SID::keyType,
-              SKStore.StringFile::type,
-              kGsInDir,
-            )
-              .unsafeMaybeGet(snap, SKStore.SID("k"))
-              .map(f -> f.value)
-              .default("")
-          );
-          Success(JSON.String(val))
-        })
-        .build();
+            .unsafeMaybeGet(snap, SKStore.SID("k"))
+            .map(f -> f.value)
+            .default("")
+        );
+        Success(JSON.String(val))
+      })
+      .build();
 
-    svcA = makeSvc("compiler");
-    svcB = makeSvc("compiler_debug");
+  svcA = makeSvc("compiler");
+  svcB = makeSvc("compiler_debug");
 
-    (ca1, _) = svcA.runCliArgs(
-      Array["--state-db", dbPath, "--slot", "debug", "put", "--v", "fromA"],
-    );
-    T.expectEq(ca1, 0);
-    (cb1, _) = svcB.runCliArgs(
-      Array["--state-db", dbPath, "put", "--v", "fromB"],
-    );
-    T.expectEq(cb1, 0);
+  (ca1, _) = svcA.runCliArgs(
+    Array["--state-db", dbPath, "--slot", "debug", "put", "--v", "fromA"],
+  );
+  T.expectEq(ca1, 0);
+  (cb1, _) = svcB.runCliArgs(
+    Array["--state-db", dbPath, "put", "--v", "fromB"],
+  );
+  T.expectEq(cb1, 0);
 
-    (ca2, outA) = svcA.runCliArgs(
-      Array["--state-db", dbPath, "--slot", "debug", "get"],
-    );
-    T.expectEq(ca2, 0);
-    T.expectEq(JSON.decode(outA).expectString(), "fromA");
+  (ca2, outA) = svcA.runCliArgs(
+    Array["--state-db", dbPath, "--slot", "debug", "get"],
+  );
+  T.expectEq(ca2, 0);
+  T.expectEq(JSON.decode(outA).expectString(), "fromA");
 
-    (cb2, outB) = svcB.runCliArgs(Array["--state-db", dbPath, "get"]);
-    T.expectEq(cb2, 0);
-    T.expectEq(JSON.decode(outB).expectString(), "fromB")
-  } finally {
-    _ = system(`rm -rf "${tmpDir}"`)
-  }
+  (cb2, outB) = svcB.runCliArgs(Array["--state-db", dbPath, "get"]);
+  T.expectEq(cb2, 0);
+  T.expectEq(JSON.decode(outB).expectString(), "fromB")
 }
 
 @test
@@ -796,57 +790,128 @@ untracked fun testGraphServiceEmptyArgvDefaultOpCloseMaskingAndEnvPurge(): void 
   T.expectTrue(outOk.contains("close boom"));
 
   // 3. Shrinking allowlist on persistent `--state-db` purges stale env keys.
-  tmpDir = `/tmp/sk-skapi-envpurge-${Ksuid::create()}`;
-  _ = system(`mkdir -p "${tmpDir}"`);
-  dbPath = Path.join(tmpDir, "state.db");
+  dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+  svc1 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
+    .withEnv(Array["PATH"])
+    .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
+      Success(JSON.Null())
+    )
+    .build();
+  rt1 = svc1.openRuntime{stateDb => Some(dbPath)};
   try {
-    svc1 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
-      .withEnv(Array["PATH"])
-      .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
-        Success(JSON.Null())
-      )
-      .build();
-    rt1 = svc1.openRuntime{stateDb => Some(dbPath)};
-    try {
-      T.expectTrue(
-        rt1.graph.read(Skapi.kGraphEnvStageId, s ->
-          SKStore.EHandle(
-            SKStore.SID::keyType,
-            SKStore.StringFile::type,
-            Skapi.kGraphEnvDir,
-          )
-            .unsafeMaybeGet(s, SKStore.SID("PATH"))
-            .isSome()
-        ),
-      )
-    } finally {
-      rt1.close()
-    };
+    T.expectTrue(
+      rt1.graph.read(Skapi.kGraphEnvStageId, s ->
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          Skapi.kGraphEnvDir,
+        )
+          .unsafeMaybeGet(s, SKStore.SID("PATH"))
+          .isSome()
+      ),
+    )
+  } finally {
+    rt1.close()
+  };
 
-    svc2 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
-      .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
-        Success(JSON.Null())
-      )
-      .build();
-    rt2 = svc2.openRuntime{stateDb => Some(dbPath)};
-    try {
-      T.expectFalse(
-        rt2.graph.read(Skapi.kGraphEnvStageId, s ->
-          SKStore.EHandle(
-            SKStore.SID::keyType,
-            SKStore.StringFile::type,
-            Skapi.kGraphEnvDir,
-          )
-            .unsafeMaybeGet(s, SKStore.SID("PATH"))
-            .isSome()
-        ),
-      )
-    } finally {
-      rt2.close()
+  svc2 = Skapi.GraphServiceBuilder::create("ep", "0.1.0", "Env purge")
+    .query("noop", "Noop", Array[], untracked (_ctx, _p) ~>
+      Success(JSON.Null())
+    )
+    .build();
+  rt2 = svc2.openRuntime{stateDb => Some(dbPath)};
+  try {
+    T.expectFalse(
+      rt2.graph.read(Skapi.kGraphEnvStageId, s ->
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          Skapi.kGraphEnvDir,
+        )
+          .unsafeMaybeGet(s, SKStore.SID("PATH"))
+          .isSome()
+      ),
+    )
+  } finally {
+    rt2.close()
+  }
+}
+
+@test
+untracked fun testCliOnlyEnforcedInCallOperationAndPrevalidateShortCircuit(): void {
+  svc = Skapi.GraphServiceBuilder::create(
+    "clionly_test",
+    "1.0.0",
+    "Test cliOnly enforcement and prevalidate short-circuit",
+  )
+    .mutation(
+      "secret_cli",
+      "CLI-only mutation",
+      Array[
+        Skapi.ParamSpec{
+          name => "version",
+          kind => Skapi.PBool(),
+          defaultValue => Some(JSON.Bool(false)),
+        },
+      ],
+      untracked (_ctx, _params) ~> Success(JSON.String("ran")),
+    ){
+      rawCliOutput => true,
+      cliOnly => true,
+      cliPrevalidate => Some((params, _db, _oneShot) ~>
+        if (params.getBool("version")) {
+          Some(Success(JSON.String("v1.0.0")))
+        } else {
+          None()
+        }
+      ),
+    }
+    .build();
+
+  // Direct callOperation rejects cliOnly operations when fromCli is false.
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    rt.callOperation("secret_cli", Skapi.Params(Map[])) match {
+    | Failure(err) -> T.expectEq(err.status, 404)
+    | Success _ -> invariant_violation("expected 404 for cliOnly callOperation")
     }
   } finally {
-    _ = system(`rm -rf "${tmpDir}"`)
-  }
+    rt.close()
+  };
+
+  // CLI invocation succeeds and cliPrevalidate short-circuits before openRuntime.
+  (c1, o1) = svc.runCliArgs(Array["secret_cli"]);
+  T.expectEq(c1, 0);
+  T.expectEq(o1, "ran");
+
+  (c2, o2) = svc.runCliArgs(
+    Array[
+      "--state-db",
+      "/nonexistent/dir/should_not_open.db",
+      "secret_cli",
+      "--version",
+    ],
+  );
+  T.expectEq(c2, 0);
+  T.expectEq(o2, "v1.0.0")
+}
+
+@test
+untracked fun testOpenRuntimeCreatesMissingStateDbParentDirs(): void {
+  nestedDb = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+  svc = Skapi.GraphServiceBuilder::create(
+    "nested_db_test",
+    "1.0.0",
+    "Test automatic state-db parent directory creation",
+  )
+    .query("ping", "Ping", Array[], untracked (_ctx, _params) ~>
+      Success(JSON.String("pong"))
+    )
+    .build();
+  (code, out) = svc.runCliArgs(Array["--state-db", nestedDb, "ping"]);
+  T.expectEq(code, 0);
+  T.expectEq(out, "\"pong\"");
+  T.expectTrue(FileSystem.exists(nestedDb))
 }
 
 module end;
