@@ -20,7 +20,7 @@ repositories {
 
 dependencies {
   implementation(project(":core"))
-  implementation("org.postgresql:postgresql:42.7.3") //pgjdbc
+  implementation("org.postgresql:postgresql:42.7.15") //pgjdbc
 }
 
 // Apply a specific Java toolchain to ease working on different environments.
