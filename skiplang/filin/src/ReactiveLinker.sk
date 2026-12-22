@@ -327,6 +327,121 @@ private fun makeTrapStubBody(): Array<UInt8> {
   w.toArray()
 }
 
+// Synthesize `__wasm_init_memory` for `--shared-memory` (WebAssembly Threads):
+private fun u32ToI32Sleb(x: Int): Int {
+  if (x < 0 || x > 0xFFFFFFFF) {
+    linkError(`Wasm32 i32.const operand ${x} out of 32-bit range`)
+  };
+  if (x >= 0x80000000) x - 0x100000000 else x
+}
+
+// atomically claims initialization via `i32.atomic.rmw.cmpxchg` at
+// `initFlagAddr` (0 -> 1 -> 2), runs `memory.init` on each passive segment
+// converted from an active segment, wakes concurrent instances via
+// `memory.atomic.notify`, or waits via `memory.atomic.wait32` ONLY while
+// `flag == 1` (never calling `wait32` when `flag == 2`, so non-blocking agents
+// like browser main threads do not trap), then drops the passive segments.
+private fun makeWasmInitMemoryBody(
+  initFlagAddr: Int,
+  activeSegs: Array<(Int, Int, Int)>,
+): Array<UInt8> {
+  flagSleb = u32ToI32Sleb(initFlagAddr);
+  w = mutable BinWriter();
+  // 1 local declaration group: 1 x i32 (local 0 holds cmpxchg/load status)
+  w.writeUleb(1);
+  w.writeUleb(1);
+  w.writeU8(0x7F);
+  // local.tee 0 (i32.atomic.rmw.cmpxchg(initFlagAddr, 0, 1))
+  w.writeU8(0x41);
+  w.writeSleb(flagSleb);
+  w.writeU8(0x41);
+  w.writeSleb(0);
+  w.writeU8(0x41);
+  w.writeSleb(1);
+  w.writeU8(0xFE);
+  w.writeUleb(0x48); // i32.atomic.rmw.cmpxchg
+  w.writeUleb(2); // align=4 (2^2)
+  w.writeUleb(0); // offset=0
+  w.writeU8(0x22); // local.tee
+  w.writeUleb(0);
+  w.writeU8(0x45); // i32.eqz
+  w.writeU8(0x04); // if
+  w.writeU8(0x40); // void block type
+  for ((segIdx, addr, byteSize) in activeSegs) {
+    w.writeU8(0x41);
+    w.writeSleb(u32ToI32Sleb(addr));
+    w.writeU8(0x41);
+    w.writeSleb(0);
+    w.writeU8(0x41);
+    w.writeSleb(u32ToI32Sleb(byteSize));
+    w.writeU8(0xFC);
+    w.writeUleb(0x08); // memory.init
+    w.writeUleb(segIdx);
+    w.writeU8(0x00); // memory index 0
+  };
+  // i32.atomic.store(initFlagAddr, 2)
+  w.writeU8(0x41);
+  w.writeSleb(flagSleb);
+  w.writeU8(0x41);
+  w.writeSleb(2);
+  w.writeU8(0xFE);
+  w.writeUleb(0x17); // i32.atomic.store
+  w.writeUleb(2);
+  w.writeUleb(0);
+  // drop(memory.atomic.notify(initFlagAddr, -1))
+  w.writeU8(0x41);
+  w.writeSleb(flagSleb);
+  w.writeU8(0x41);
+  w.writeSleb(-1);
+  w.writeU8(0xFE);
+  w.writeUleb(0x00); // memory.atomic.notify
+  w.writeUleb(2);
+  w.writeUleb(0);
+  w.writeU8(0x1A); // drop
+  w.writeU8(0x05); // else
+  // loop: while (local.get 0 == 1) { wait32(initFlagAddr, 1, -1); local 0 = atomic.load(initFlagAddr); }
+  w.writeU8(0x03); // loop
+  w.writeU8(0x40); // void block type
+  w.writeU8(0x20); // local.get
+  w.writeUleb(0);
+  w.writeU8(0x41);
+  w.writeSleb(1);
+  w.writeU8(0x46); // i32.eq
+  w.writeU8(0x04); // if
+  w.writeU8(0x40); // void block type
+  w.writeU8(0x41);
+  w.writeSleb(flagSleb);
+  w.writeU8(0x41);
+  w.writeSleb(1);
+  w.writeU8(0x42);
+  w.writeSleb(-1);
+  w.writeU8(0xFE);
+  w.writeUleb(0x01); // memory.atomic.wait32
+  w.writeUleb(2);
+  w.writeUleb(0);
+  w.writeU8(0x1A); // drop
+  w.writeU8(0x41);
+  w.writeSleb(flagSleb);
+  w.writeU8(0xFE);
+  w.writeUleb(0x10); // i32.atomic.load
+  w.writeUleb(2);
+  w.writeUleb(0);
+  w.writeU8(0x21); // local.set
+  w.writeUleb(0);
+  w.writeU8(0x0C); // br 1 (loop)
+  w.writeUleb(1);
+  w.writeU8(0x0B); // end if
+  w.writeU8(0x0B); // end loop
+  w.writeU8(0x0B); // end outer if
+  for ((segIdx, _, _) in activeSegs) {
+    w.writeU8(0xFC);
+    w.writeUleb(0x09); // data.drop
+    w.writeUleb(segIdx)
+  };
+  w.writeU8(0x0B); // end function
+  w.toArray()
+}
+
 private fun findBodyForOffset(bodies: Array<WasmCodeBody>, offset: Int): Int {
   lo = 0;
   hi = bodies.size() - 1;
@@ -1408,6 +1523,36 @@ private fun computeWasmLayoutPure(
     });
     segAddrsByObj.set(obj.id, addrs)
   };
+  allSegs = mutable Vector<(String, Bool, Int, Int)>[];
+  sharedActiveSegs = mutable Vector<(Int, Int, Int)>[];
+  for (obj in objects) {
+    addrs = segAddrsByObj[obj.id];
+    for ((si, sm) in obj.segMeta.items()) {
+      (isPassive, _, byteSize) = sm;
+      if (liveSegs.contains((obj.id, si)) && (byteSize > 0 || isPassive)) {
+        segIdx = allSegs.size();
+        allSegs.push((obj.id, isPassive, addrs[si], byteSize));
+        if (config.sharedMemory && !isPassive && byteSize > 0) {
+          sharedActiveSegs.push((segIdx, addrs[si], byteSize))
+        }
+      }
+    }
+  };
+  initMemoryFuncIdx: ?Int = None();
+  initMemoryBody: ?Array<UInt8> = None();
+  if (config.sharedMemory && !sharedActiveSegs.isEmpty()) {
+    !curAddr = alignUp(curAddr, 4);
+    initFlagAddr = curAddr;
+    !curAddr = curAddr + 4;
+    voidTyIdx = internType(WasmFuncType(Array[], Array[]));
+    !initMemoryFuncIdx = Some(nextFuncIdx);
+    definedFuncTypes.push(voidTyIdx);
+    funcNames.push((nextFuncIdx, "__wasm_init_memory"));
+    !initMemoryBody = Some(
+      makeWasmInitMemoryBody(initFlagAddr, sharedActiveSegs.toArray()),
+    );
+    !nextFuncIdx = nextFuncIdx + 1
+  };
   dataEnd = curAddr;
   (stackPtrInit, heapBase) = if (config.stackFirst) {
     (alignedStackSize, alignUp(dataEnd, 16))
@@ -1682,11 +1827,6 @@ private fun computeWasmLayoutPure(
   };
 
   effNeedsTable = needsTable || config.exportTable || config.importTable;
-  if (config.sharedMemory) {
-    throw FallbackRequestedError(
-      "Wasm --shared-memory requires passive data segments and atomic __wasm_init_memory",
-    )
-  };
   minPages = max(config.initialMemoryPages, (heapBase + 65535) / 65536);
   if (minPages < 0 || minPages > 65536) {
     linkError(`Wasm32 initial memory pages ${minPages} exceeds maximum 65536`)
@@ -1826,6 +1966,12 @@ private fun computeWasmLayoutPure(
     out.writeSection(kSEC_EXPORT, s.toArray())
   };
 
+  initMemoryFuncIdx.each(fidx -> {
+    s = mutable BinWriter();
+    s.writeUleb(fidx);
+    out.writeSection(kSEC_START, s.toArray())
+  });
+
   if (!tableFuncs.isEmpty()) {
     s = mutable BinWriter();
     s.writeUleb(1);
@@ -1834,17 +1980,6 @@ private fun computeWasmLayoutPure(
     s.writeUleb(tableFuncs.size());
     for (fidx in tableFuncs) s.writeUleb(fidx);
     out.writeSection(kSEC_ELEM, s.toArray())
-  };
-
-  allSegs = mutable Vector<(String, Bool, Int, Int)>[];
-  for (obj in objects) {
-    addrs = segAddrsByObj[obj.id];
-    for ((si, sm) in obj.segMeta.items()) {
-      (isPassive, _, byteSize) = sm;
-      if (liveSegs.contains((obj.id, si)) && (byteSize > 0 || isPassive)) {
-        allSegs.push((obj.id, isPassive, addrs[si], byteSize))
-      }
-    }
   };
 
   if (anyDataCount || !allSegs.isEmpty()) {
@@ -1885,6 +2020,10 @@ private fun computeWasmLayoutPure(
       s.writeUleb(body.size());
       s.writeBytes(body)
     };
+    initMemoryBody.each(body -> {
+      s.writeUleb(body.size());
+      s.writeBytes(body)
+    });
     payload = s.toArray();
     out.writeU8(kSEC_CODE);
     out.writeUleb(payload.size());
@@ -1899,7 +2038,7 @@ private fun computeWasmLayoutPure(
     s.writeUleb(allSegs.size());
     segSlotsByObj = mutable UnorderedMap<String, mutable Vector<(Int, Int)>>[];
     for ((id, isPassive, addr, byteSize) in allSegs) {
-      if (isPassive) {
+      if (isPassive || config.sharedMemory) {
         s.writeUleb(1)
       } else {
         s.writeUleb(0);

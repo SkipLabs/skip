@@ -4350,4 +4350,75 @@ untracked fun testElf64WeakHiddenUndefResolvesLocallyToZero(): void {
   }
 }
 
+@test
+fun testElfDefSymOffsetExpressions(): void {
+  tmpDir = makeTempDir("filin-elf-defsym-expr");
+  try {
+    FileSystem.writeTextFile(
+      `${tmpDir}/data.c`,
+      "int base_arr[4] = { 10, 20, 30, 40 };\n",
+    );
+    FileSystem.writeTextFile(
+      `${tmpDir}/main.c`,
+      "#include <stdio.h>\n" +
+        "#include <stdint.h>\n" +
+        "extern int elem1;\n" +
+        "extern int elem2;\n" +
+        "extern int elem0_back;\n" +
+        "extern char magic_val[];\n" +
+        "int main(void) {\n" +
+        "  printf(\"%d,%d,%d,%#lx\\n\", elem1, elem2, elem0_back, (unsigned long)(uintptr_t)magic_val);\n" +
+        "  return 0;\n" +
+        "}\n",
+    );
+    for (nm in Array["data", "main"]) {
+      _ = runCmd(
+        Array[
+          "clang",
+          "-O2",
+          "-fno-PIE",
+          "-c",
+          `${tmpDir}/${nm}.c`,
+          "-o",
+          `${tmpDir}/${nm}.o`,
+        ],
+      )
+    };
+    crt1 = runCmd(Array["clang", "-print-file-name=crt1.o"]).trim();
+    context = SKStore.Context::mcreate{};
+    linker = Filin.ElfLinker::create(context);
+    linker.putObject(context, "crt1.o", Filin.readFileBytes(crt1));
+    linker.putObject(
+      context,
+      "data.o",
+      Filin.readFileBytes(`${tmpDir}/data.o`),
+    );
+    linker.putObject(
+      context,
+      "main.o",
+      Filin.readFileBytes(`${tmpDir}/main.o`),
+    );
+    binPath = `${tmpDir}/defsym_expr_bin`;
+    linker.linkToFile(
+      context,
+      binPath,
+      Filin.ElfLinkConfig{
+        entry => "_start",
+        neededLibs => Array["libc.so.6"],
+        gcSections => true,
+        defSyms => Array[
+          ("elem1", "base_arr + 4"),
+          ("elem2", "elem1 + 4"),
+          ("elem0_back", "elem2 - 8"),
+          ("magic_val", "0x100 + 0x23 - 3"),
+        ],
+        inputOrder => Array["crt1.o", "data.o", "main.o"],
+      },
+    );
+    T.expectEq("20,30,10,0x120", runCmd(Array[binPath]).trim());
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
+}
+
 module end;

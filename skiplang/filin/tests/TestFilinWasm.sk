@@ -2580,23 +2580,20 @@ fun testWasmLot3SharedImportMemoryGrowableExportTableAndRemapInitExpr(): void {
   T.expectTrue(summary.exports.any(e -> e.i0 == "mul3"));
   T.expectTrue(summary.exports.any(e -> e.i0 == "__indirect_function_table"));
   T.expectFalse(summary.exports.any(e -> e.i0 == "memory"));
-  // `--shared-memory` must fall back until passive data segments + atomic init exist.
-  sharedFellBack = false;
-  try {
-    _ = linker.link(
-      ctx,
-      Filin.LinkConfig{
-        exportAll => false,
-        exports => Array["mul3"],
-        importMemory => true,
-        sharedMemory => true,
-        maxMemoryPages => Some(16),
-      },
-    )
-  } catch {
-  | Filin.FallbackRequestedError _ -> !sharedFellBack = true
-  };
-  T.expectTrue(sharedFellBack);
+  // `--shared-memory` now links natively with passive data segments + atomic init.
+  sharedBytes = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["mul3"],
+      importMemory => true,
+      sharedMemory => true,
+      maxMemoryPages => Some(16),
+    },
+  );
+  sharedSummary = inspectLinkedWasm(sharedBytes);
+  T.expectTrue(sharedSummary.exports.any(e -> e.i0 == "mul3"));
+  T.expectFalse(sharedSummary.exports.any(e -> e.i0 == "memory"));
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
@@ -2669,6 +2666,72 @@ fun testWasmDataFirstLayoutNoStackFirst(): void {
     T.expectEq("OK", out.trim())
   };
   _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmSharedMemoryPassiveDataAndAtomicInit(): void {
+  tmpDir = makeTempDir("filin-wasm-shared-mem");
+  try {
+    FileSystem.writeTextFile(
+      `${tmpDir}/sh.c`,
+      "int vals[2] = { 41, 99 };\n" +
+        "int get_v0(void) { return vals[0]; }\n" +
+        "int get_v1(void) { return vals[1]; }\n" +
+        "void inc_v0(void) { vals[0] += 1; }\n",
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-matomics",
+        "-mbulk-memory",
+        "-O2",
+        "-c",
+        `${tmpDir}/sh.c`,
+        "-o",
+        `${tmpDir}/sh.o`,
+      ],
+    );
+    ctx = SKStore.Context::mcreate{};
+    linker = Filin.WasmLinker::create(ctx);
+    linker.putObject(ctx, "sh.o", Filin.readFileBytes(`${tmpDir}/sh.o`));
+
+    wasm = linker.link(
+      ctx,
+      Filin.LinkConfig{
+        exportAll => false,
+        exports => Array["get_v0", "get_v1", "inc_v0"],
+        allowUndefined => false,
+        gcSections => true,
+        importMemory => true,
+        sharedMemory => true,
+        initialMemoryPages => 4,
+        maxMemoryPages => Some(8),
+      },
+    );
+    T.expectTrue(wasm.size() > 8);
+    if (hasNode()) {
+      Filin.writeFileBytes(`${tmpDir}/sh.wasm`, wasm);
+      out = runCmd(
+        Array[
+          "node",
+          "-e",
+          `const fs=require("fs");` +
+            `const mod=new WebAssembly.Module(fs.readFileSync("${tmpDir}/sh.wasm"));` +
+            `const mem=new WebAssembly.Memory({initial:4,maximum:8,shared:true});` +
+            `const i1=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;` +
+            `if (i1.get_v0() !== 41 || i1.get_v1() !== 99) process.exit(1);` +
+            `i1.inc_v0();` +
+            `const i2=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;` +
+            `if (i2.get_v0() !== 42 || i2.get_v1() !== 99) process.exit(2);` +
+            `console.log("OK");`,
+        ],
+      );
+      T.expectEq("OK", out.trim())
+    }
+  } finally {
+    _ = runCmd(Array["rm", "-rf", tmpDir]);
+  }
 }
 
 module end;
