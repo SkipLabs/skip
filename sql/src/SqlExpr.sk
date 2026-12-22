@@ -65,7 +65,13 @@ class ExprEvaluator(
     invariant(!select.needUp);
     dirName = this.subDirs.maybeGet(select.id.lower) match {
     | Some(d) -> d
-    | None() -> uncorrelatedSelectDirName(select)
+    | None() ->
+      candidate = uncorrelatedSelectDirName(select);
+      if (context.unsafeMaybeGetEagerDir(candidate).isSome()) {
+        candidate
+      } else {
+        evalSelect(context, select, None(), this.subDirs).dirName
+      }
     };
     context.unsafeGetEagerDir(dirName)
   }
