@@ -1056,10 +1056,11 @@ fun replayDiff<S: frozen>(
   })
 }
 
-fun replayStdin(): Map<String, (Int, Int)> {
+fun replayStdin(): Map<(String, String), (Int, Int)> {
   txNbr = 0;
-  all = mutable Map<String, (Int, Int)>[];
-  tx = mutable Map<String, (Int, Int)>[];
+  currentTable = "";
+  all = mutable Map<(String, String), (Int, Int)>[];
+  tx = mutable Map<(String, String), (Int, Int)>[];
   commit = () -> {
     for (x => y in tx) {
       all![x] = y
@@ -1077,32 +1078,28 @@ fun replayStdin(): Map<String, (Int, Int)> {
       if (stripped == "") continue else stripped
     | Failure(err) -> throw err
     };
+    if (line.startsWith("^")) {
+      !currentTable = line.stripPrefix("^").split(" ", 2)[0];
+      continue;
+    };
+    if (line.startsWith("!")) {
+      continue;
+    };
+    if (line.startsWith(":")) {
+      commit();
+      continue;
+    };
     chars: mutable Vector<Char> = mutable Vector[];
     iter = line.getIter();
-    skip = false;
-    checkpoint = false;
     loop {
       c = iter.next() match {
       | None() ->
         print_error("Error, line " + lineNbr + ": unexpected end of line");
         skipExit(23)
-      | Some('^') ->
-        !skip = true;
-        break void
-      | Some('!') ->
-        !skip = true;
-        break void
-      | Some(':') ->
-        !checkpoint = true;
-        break void
       | Some(x) -> x
       };
       if (c == '\t') {
-        if (chars.size() == 0 || chars[0] == '\t') {
-          break void
-        } else {
-          break void
-        }
+        break void
       };
       if (c < '0' || c > '9') {
         print_error("Error, line " + lineNbr + ": expected an integer key");
@@ -1110,16 +1107,9 @@ fun replayStdin(): Map<String, (Int, Int)> {
       };
       chars.push(c);
     };
-    if (skip) {
-      continue;
-    };
-    if (checkpoint) {
-      commit();
-      continue;
-    };
     repeat = String::fromChars(chars.toArray()).toInt();
     value = line.sub(iter, line.length() - chars.size() - 1);
-    tx![value] = (txNbr, repeat);
+    tx![(currentTable, value)] = (txNbr, repeat);
     !lineNbr = lineNbr + 1;
   }
 }
