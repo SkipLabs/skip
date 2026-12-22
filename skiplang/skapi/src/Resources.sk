@@ -1,0 +1,913 @@
+// Declarative resource management (allowlisted reactive environment variables,
+// managed external resources) and multi-stage `SKStore.ContextGraph` service
+// support for `Skapi`.
+//
+// Designed for compiler/tooling services like `skc` that:
+//   - Run on a multi-stage `SKStore.ContextGraph` (`frontend` -> `backend` -> `link`)
+//   - Declare deny-by-default environment variable allowlists (propagated into
+//     `kGraphEnvStageId` / `kGraphEnvDir` for reactive invalidation) and managed
+//     lifecycle resources (acquired in declaration order, released in LIFO order)
+//   - Expose a single unified CLI (`--state-db`, `--slot`, `--one-shot`,
+//     positional args, short flags, default operation), HTTP, and OpenAPI 3.1
+//     surface.
+
+module Skapi;
+
+const kGraphEnvStageId: String = "__skapi_env__";
+const kGraphEnvFeedDir: SKStore.DirName = SKStore.DirName::create(
+  "/__skapi__/env_feed/",
+);
+const kGraphEnvDir: SKStore.DirName = SKStore.DirName::create(
+  "/__skapi__/env/",
+);
+
+class ServiceResourceSpec{
+  name: String,
+  acquire: untracked () ~> String,
+  release: untracked (String) ~> void,
+}
+
+mutable class GraphServiceContext{
+  graph: mutable SKStore.ContextGraph,
+  envAllowlist: Array<String>,
+  envSnapshot: Map<String, ?String>,
+  resources: Map<String, String>,
+  stateDb: ?String,
+  slot: ?String,
+  oneShot: Bool,
+} {
+  readonly fun resource(name: String): String {
+    this.resources.maybeGet(name) match {
+    | Some(v) -> v
+    | None() ->
+      invariant_violation(`GraphService accessed undeclared resource '${name}'`)
+    }
+  }
+
+  untracked readonly fun env(name: String, defaultValue: String = ""): String {
+    invariant(
+      this.envAllowlist.contains(name),
+      `GraphService accessed undeclared env var '${name}'`,
+    );
+    this.envSnapshot.maybeGet(name).flatMap(v -> v).default(defaultValue)
+  }
+}
+
+class GraphOperation{
+  name: String,
+  description: String,
+  params: Array<ParamSpec>,
+  httpMethod: String,
+  httpPath: String,
+  isMutation: Bool,
+  handler: untracked (mutable GraphServiceContext, Params) ~> Result<
+    JSON.Value,
+    ServiceError,
+  >,
+}
+
+private fun validateGraphParamShort(opName: String, spec: ParamSpec): void {
+  spec.short.each(s -> {
+    invariant(
+      !spec.positional,
+      `Positional parameter '${
+        spec.name
+      }' of operation '${opName}' cannot also define short flag '-${s}'`,
+    );
+    invariant(
+      s.length() == 1 && !s.startsWith("-") && s != "h",
+      `Invalid short flag '${s}' on parameter '${
+        spec.name
+      }' of operation '${opName}' (must be a single character other than 'h' or '-')`,
+    )
+  })
+}
+
+mutable class GraphServiceBuilder private (
+  name: String,
+  version: String,
+  description: String,
+  private stages: mutable Vector<
+    (
+      String,
+      (
+        mutable SKStore.GraphContext,
+        readonly Map<String, SKStore.Context>,
+      ) ~> void,
+      Array<SKStore.StageMountDep>,
+    ),
+  > = mutable Vector[],
+  private envAllowlistVec: mutable Vector<String> = mutable Vector[],
+  private resourcesVec: mutable Vector<ServiceResourceSpec> = mutable Vector[],
+  private ops: mutable Vector<GraphOperation> = mutable Vector[],
+  private mutable defaultOpName: ?String = None(),
+) {
+  static fun create(
+    name: String,
+    version: String,
+    description: String,
+  ): mutable GraphServiceBuilder {
+    mutable GraphServiceBuilder(name, version, description)
+  }
+
+  mutable fun withEnv(allowlist: Array<String>): mutable this {
+    for (k in allowlist) {
+      if (!this.envAllowlistVec.contains(k)) {
+        this.envAllowlistVec.push(k)
+      }
+    };
+    this
+  }
+
+  mutable fun withResource(
+    name: String,
+    acquire: untracked () ~> String,
+    release: untracked (String) ~> void,
+  ): mutable this {
+    this.resourcesVec.push(ServiceResourceSpec{name, acquire, release});
+    this
+  }
+
+  mutable fun stage(
+    id: String,
+    build: (
+      mutable SKStore.GraphContext,
+      readonly Map<String, SKStore.Context>,
+    ) ~> void,
+    deps: Array<SKStore.StageMountDep> = Array[],
+  ): mutable this {
+    this.stages.push((id, build, deps));
+    this
+  }
+
+  mutable fun defaultOperation(name: String): mutable this {
+    this.!defaultOpName = Some(name);
+    this
+  }
+
+  mutable fun query(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    handler: untracked (mutable GraphServiceContext, Params) ~> Result<
+      JSON.Value,
+      ServiceError,
+    >,
+  ){
+    httpMethod: String = "GET",
+    httpPath: ?String = None(),
+  }: mutable this {
+    this.ops.push(
+      GraphOperation{
+        name,
+        description,
+        params,
+        httpMethod => httpMethod.uppercase(),
+        httpPath => httpPath.default(`/${name}`),
+        isMutation => false,
+        handler,
+      },
+    );
+    this
+  }
+
+  mutable fun mutation(
+    name: String,
+    description: String,
+    params: Array<ParamSpec>,
+    handler: untracked (mutable GraphServiceContext, Params) ~> Result<
+      JSON.Value,
+      ServiceError,
+    >,
+  ){
+    httpMethod: String = "POST",
+    httpPath: ?String = None(),
+  }: mutable this {
+    this.ops.push(
+      GraphOperation{
+        name,
+        description,
+        params,
+        httpMethod => httpMethod.uppercase(),
+        httpPath => httpPath.default(`/${name}`),
+        isMutation => true,
+        handler,
+      },
+    );
+    this
+  }
+
+  readonly fun build(): ReactiveGraphService {
+    seenStages = mutable UnorderedSet<String>[];
+    for ((stageId, _, _) in this.stages) {
+      invariant(
+        stageId != kGraphEnvStageId,
+        `Stage ID '${stageId}' is reserved by GraphService`,
+      );
+      invariant(
+        !seenStages.contains(stageId),
+        `Duplicate GraphService stage '${stageId}'`,
+      );
+      seenStages.insert(stageId)
+    };
+
+    resourcesByName = mutable Map<String, ServiceResourceSpec>[];
+    for (spec in this.resourcesVec) {
+      invariant(
+        !resourcesByName.containsKey(spec.name),
+        `Duplicate GraphService resource '${spec.name}'`,
+      );
+      resourcesByName.set(spec.name, spec)
+    };
+
+    byName = mutable Map<String, GraphOperation>[];
+    seenRoutes = mutable UnorderedSet<(String, String)>[];
+    for (op in this.ops) {
+      invariant(
+        op.name != "openapi" && op.name != "help",
+        `GraphService operation name '${op.name}' is reserved`,
+      );
+      invariant(
+        !byName.containsKey(op.name),
+        `Duplicate GraphService operation '${op.name}'`,
+      );
+      invariant(
+        !(op.httpMethod == "GET" &&
+          (op.httpPath == "/health" || op.httpPath == "/openapi.json")),
+        `GraphService HTTP route '${op.httpMethod} ${op.httpPath}' is reserved`,
+      );
+      routeKey = (op.httpMethod, op.httpPath);
+      invariant(
+        !seenRoutes.contains(routeKey),
+        `Duplicate GraphService HTTP route '${op.httpMethod} ${op.httpPath}'`,
+      );
+      seenRoutes.insert(routeKey);
+
+      seenParams = mutable UnorderedSet<String>[];
+      seenLongFlags = mutable UnorderedSet<String>[
+        "state-db",
+        "slot",
+        "one-shot",
+        "help",
+      ];
+      seenShorts = mutable UnorderedSet<String>[];
+      seenOptionalPos = false;
+      seenVariadicPos = false;
+      for (p in op.params) {
+        invariant(
+          p.name != "state-db" &&
+            p.name != "slot" &&
+            p.name != "one-shot" &&
+            p.name != "help",
+          `Parameter '${p.name}' in operation '${
+            op.name
+          }' collides with a reserved GraphService global flag`,
+        );
+        invariant(
+          !seenParams.contains(p.name),
+          `Duplicate parameter '${p.name}' in operation '${op.name}'`,
+        );
+        seenParams.insert(p.name);
+        if (p.positional) {
+          invariant(
+            !seenVariadicPos,
+            `Positional parameter '${p.name}' in operation '${
+              op.name
+            }' cannot follow a variadic PStringArray positional`,
+          );
+          if (p.isEffectivelyRequired()) {
+            invariant(
+              !seenOptionalPos,
+              `Required positional parameter '${p.name}' in operation '${
+                op.name
+              }' cannot follow an optional or defaulted positional`,
+            )
+          } else {
+            !seenOptionalPos = true
+          };
+          p.kind match {
+          | PStringArray() -> !seenVariadicPos = true
+          | PBool() ->
+            invariant_violation(
+              `Boolean parameter '${p.name}' in operation '${
+                op.name
+              }' cannot be positional`,
+            )
+          | _ -> void
+          }
+        } else {
+          invariant(
+            !seenLongFlags.contains(p.name),
+            `Long flag '--${p.name}' in operation '${
+              op.name
+            }' collides with an existing flag or boolean negation alias`,
+          );
+          seenLongFlags.insert(p.name);
+          p.kind match {
+          | PBool() ->
+            negFlag = `no-${p.name}`;
+            invariant(
+              !seenLongFlags.contains(negFlag),
+              `Boolean negation flag '--${negFlag}' in operation '${
+                op.name
+              }' collides with an existing parameter or global flag`,
+            );
+            seenLongFlags.insert(negFlag)
+          | _ -> void
+          }
+        };
+        validateGraphParamShort(op.name, p);
+        p.short.each(s -> {
+          invariant(
+            !seenShorts.contains(s),
+            `Duplicate short flag '-${s}' in operation '${op.name}'`,
+          );
+          seenShorts.insert(s)
+        })
+      };
+      byName.set(op.name, op)
+    };
+    this.defaultOpName.each(defName ->
+      invariant(
+        byName.containsKey(defName),
+        `defaultOperation '${defName}' is not a registered operation`,
+      )
+    );
+    ReactiveGraphService{
+      name => this.name,
+      version => this.version,
+      description => this.description,
+      stages => this.stages.toArray(),
+      envAllowlist => this.envAllowlistVec.toArray(),
+      resources => this.resourcesVec.toArray(),
+      resourcesByName => resourcesByName.chill(),
+      operations => this.ops.toArray(),
+      byName => byName.chill(),
+      defaultOperation => this.defaultOpName,
+    }
+  }
+}
+
+class ReactiveGraphService{
+  name: String,
+  version: String,
+  description: String,
+  stages: Array<
+    (
+      String,
+      (
+        mutable SKStore.GraphContext,
+        readonly Map<String, SKStore.Context>,
+      ) ~> void,
+      Array<SKStore.StageMountDep>,
+    ),
+  >,
+  envAllowlist: Array<String>,
+  resources: Array<ServiceResourceSpec>,
+  resourcesByName: Map<String, ServiceResourceSpec>,
+  operations: Array<GraphOperation>,
+  byName: Map<String, GraphOperation>,
+  defaultOperation: ?String,
+} {
+  fun toCliCommand(includeStoreArgs: Bool = true): Cli.Command {
+    cmd = Cli.Command(this.name).about(this.description).help();
+    if (includeStoreArgs) {
+      !cmd = cmd.args(
+        Array[
+          Cli.Arg::string("state-db")
+            .long("state-db")
+            .value_name("FILE")
+            .about("Persistent state.db file")
+            .global(),
+          Cli.Arg::string("slot")
+            .long("slot")
+            .value_name("NAME")
+            .about("Named ContextGraph slot prefix in shared --state-db")
+            .global(),
+          Cli.Arg::bool("one-shot")
+            .long("one-shot")
+            .about("Run in memory without persistent state.db")
+            .global(),
+        ],
+      )
+    };
+    for (op in this.operations) {
+      sub = Cli.Command(op.name)
+        .about(op.description)
+        .args(op.params.map(p -> p.toCliArg()));
+      !cmd = cmd.subcommand(sub)
+    };
+    !cmd = cmd.subcommand(
+      Cli.Command("openapi").about("Print OpenAPI 3.1 specification as JSON"),
+    );
+    cmd
+  }
+
+  fun openApiJson(): String {
+    paths = mutable Map<String, mutable Map<String, JSON.Value>>[];
+    for (op in this.operations) {
+      methodKey = op.httpMethod.lowercase();
+      opObj = mutable Map<String, JSON.Value>[
+        "operationId" => JSON.String(op.name),
+        "summary" => JSON.String(op.description),
+        "responses" => JSON.Object[
+          "200" => JSON.Object["description" => JSON.String("OK")],
+        ],
+      ];
+      if (!op.params.isEmpty()) {
+        if (op.isMutation) {
+          props = mutable Map<String, JSON.Value>[];
+          req = mutable Vector<JSON.Value>[];
+          for (p in op.params) {
+            props.set(p.name, p.effectiveOpenApiSchema());
+            if (p.isEffectivelyRequired()) req.push(JSON.String(p.name))
+          };
+          schemaObj = mutable Map<String, JSON.Value>[
+            "type" => JSON.String("object"),
+            "properties" => JSON.Object(props.chill()),
+          ];
+          if (!req.isEmpty()) {
+            schemaObj.set("required", JSON.Array(req.chill()))
+          };
+          opObj.set(
+            "requestBody",
+            JSON.Object[
+              "required" => JSON.Bool(!req.isEmpty()),
+              "content" => JSON.Object[
+                "application/json" => JSON.Object[
+                  "schema" => JSON.Object(schemaObj.chill()),
+                ],
+              ],
+            ],
+          )
+        } else {
+          paramList = op.params.map(p ->
+            JSON.Object[
+              "name" => JSON.String(p.name),
+              "in" => JSON.String("query"),
+              "required" => JSON.Bool(p.isEffectivelyRequired()),
+              "schema" => p.effectiveOpenApiSchema(),
+            ]
+          );
+          opObj.set(
+            "parameters",
+            JSON.Array(Vector::createFromItems(paramList)),
+          )
+        }
+      };
+      pathMethods = paths.getOrAdd(op.httpPath, () ->
+        mutable Map<String, JSON.Value>[]
+      );
+      pathMethods.set(methodKey, JSON.Object(opObj.chill()))
+    };
+    frozenPaths = mutable Map<String, JSON.Value>[];
+    for (p => methods in paths) {
+      frozenPaths.set(p, JSON.Object(methods.chill()))
+    };
+    JSON.Object[
+      "openapi" => JSON.String("3.1.0"),
+      "info" => JSON.Object[
+        "title" => JSON.String(this.name),
+        "version" => JSON.String(this.version),
+        "description" => JSON.String(this.description),
+      ],
+      "paths" => JSON.Object(frozenPaths.chill()),
+    ].encode()
+  }
+
+  untracked fun openRuntime{
+    stateDb: ?String = None(),
+    slot: ?String = None(),
+    oneShot: Bool = false,
+  }: mutable GraphServiceRuntime {
+    durability = if (oneShot) {
+      SKStore.InMemory()
+    } else {
+      stateDb match {
+      | Some(p) if (!p.isEmpty()) -> SKStore.Persistent(p, None(), None())
+      | _ -> SKStore.InMemory()
+      }
+    };
+    // Length-prefixed encoding guarantees injectivity across service names and
+    // slots containing `_` (e.g. `("compiler", Some("debug"))` vs
+    // `("compiler_debug", None())`).
+    namePart = `${this.name.length()}_${this.name}`;
+    slotPrefix = slot match {
+    | Some(s) if (!s.isEmpty()) -> `gs_${namePart}_s_${s.length()}_${s}_`
+    | _ -> `gs_${namePart}_n_`
+    };
+    graph = SKStore.ContextGraph::create{durability, slotPrefix, sync => false};
+    try {
+      graph.addStageFun{
+        id => kGraphEnvStageId,
+        build => (g, _) ~> {
+          envIn = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            kGraphEnvDir,
+            Array[],
+          );
+          _ = g.feed(envIn, Some(kGraphEnvFeedDir))
+        },
+        deps => Array[],
+      };
+      for ((stageId, buildFn, deps) in this.stages) {
+        graph.addStageFun{id => stageId, build => buildFn, deps}
+      }
+    } catch {
+    | exn ->
+      if (!durability.isPersistent()) {
+        try {
+          graph.close()
+        } catch {
+        | _ -> void
+        }
+      };
+      throw exn
+    };
+
+    acquired = mutable Map<String, String>[];
+    acquiredOrder = mutable Vector<(String, String)>[];
+    try {
+      for (spec in this.resources) {
+        h = spec.acquire();
+        acquired.set(spec.name, h);
+        acquiredOrder.push((spec.name, h))
+      }
+    } catch {
+    | exn ->
+      i = acquiredOrder.size() - 1;
+      while (i >= 0) {
+        (rname, h) = acquiredOrder[i];
+        try {
+          this.resourcesByName[rname].release(h)
+        } catch {
+        | _ -> void
+        };
+        !i = i - 1
+      };
+      if (!durability.isPersistent()) {
+        try {
+          graph.close()
+        } catch {
+        | _ -> void
+        }
+      };
+      throw exn
+    };
+
+    rt = mutable GraphServiceRuntime(
+      this,
+      graph,
+      acquired.chill(),
+      acquiredOrder.toArray(),
+      stateDb,
+      slot,
+      oneShot,
+    );
+    try {
+      _ = rt.syncEnvStage()
+    } catch {
+    | exn ->
+      try {
+        rt.close()
+      } catch {
+      | _ -> void
+      };
+      throw exn
+    };
+    rt
+  }
+
+  untracked fun runCliArgs(argv: Array<String>): (Int, String) {
+    // Skip leading global store flags (`--state-db`, `--slot`, `--one-shot`)
+    // before deciding whether an explicit subcommand or `--help` is present.
+    idx = 0;
+    danglingGlobal = false;
+    while (idx < argv.size()) {
+      tok = argv[idx];
+      if (tok == "--state-db" || tok == "--slot") {
+        if (idx + 1 >= argv.size()) {
+          !danglingGlobal = true;
+          break void
+        };
+        !idx = idx + 2
+      } else if (
+        tok.startsWith("--state-db=") ||
+        tok.startsWith("--slot=") ||
+        tok == "--one-shot"
+      ) {
+        !idx = idx + 1
+      } else {
+        break void
+      }
+    };
+    effectiveArgv = if (danglingGlobal) {
+      argv
+    } else if (idx >= argv.size()) {
+      this.defaultOperation match {
+      | Some(defOp) -> argv.concat(Array[defOp])
+      | None() -> argv
+      }
+    } else {
+      first = argv[idx];
+      isKnownSub =
+        first == "openapi" ||
+        first == "--help" ||
+        first == "-h" ||
+        this.byName.containsKey(first);
+      if (isKnownSub) {
+        argv
+      } else {
+        this.defaultOperation match {
+        | Some(defOp) ->
+          argv.slice(0, idx).concat(Array[defOp]).concat(argv.slice(idx))
+        | None() -> argv
+        }
+      }
+    };
+
+    cmd = this.toCliCommand(true);
+    parsed = Cli.parseArgsFrom(cmd, effectiveArgv);
+    if (parsed.maybeGetBool("help", false).default(false)) {
+      helpText = parsed.subcommand match {
+      | Some(subName) ->
+        cmd._subcommands.find(sc -> sc.name == subName) match {
+        | Some(subCmd) -> Cli.usage(subCmd, true, Some(cmd))
+        | None() -> Cli.usage(cmd)
+        }
+      | None() -> Cli.usage(cmd)
+      };
+      return (0, helpText)
+    };
+    parsed.error match {
+    | Some(err) -> return (1, `error: ${err.getMessage()}`)
+    | None() -> void
+    };
+    subName = parsed.subcommand match {
+    | None() -> return (1, "error: missing subcommand")
+    | Some(n) -> n
+    };
+    if (subName == "openapi") {
+      return (0, this.openApiJson())
+    };
+    op = this.byName.maybeGet(subName) match {
+    | None() -> return (1, `error: unknown subcommand '${subName}'`)
+    | Some(found) -> found
+    };
+    params = Params::fromCli(
+      op.params,
+      parsed,
+      Some(effectiveArgv),
+      Array["--state-db", "--slot"],
+    ) match {
+    | Failure(err) -> return (1, err.toJson().encode())
+    | Success(p) -> p
+    };
+    oneShot = parsed.maybeGetBool("one-shot", false).default(false);
+    stateDbOpt = parsed.maybeGetString("state-db", false);
+    slotOpt = parsed.maybeGetString("slot", false);
+
+    try {
+      rt = this.openRuntime{stateDb => stateDbOpt, slot => slotOpt, oneShot};
+      opResult: ?(Int, String) = None();
+      opExn: ?Exception = None();
+      try {
+        !opResult = Some(
+          rt.callOperation(op.name, params) match {
+          | Success(val) -> (0, val.encode())
+          | Failure(err) -> (1, err.toJson().encode())
+          },
+        )
+      } catch {
+      | exn -> !opExn = Some(exn)
+      };
+      closeExn: ?Exception = None();
+      try {
+        rt.close()
+      } catch {
+      | exn -> !closeExn = Some(exn)
+      };
+      opExn match {
+      | Some(exn) ->
+        (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+      | None() ->
+        opResult match {
+        | Some((code, body)) ->
+          if (code != 0) {
+            (code, body)
+          } else {
+            closeExn match {
+            | Some(exn) ->
+              (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+            | None() -> (code, body)
+            }
+          }
+        | None() ->
+          (
+            1,
+            ServiceError::internal("missing operation result")
+              .toJson()
+              .encode(),
+          )
+        }
+      }
+    } catch {
+    | exn -> (1, ServiceError::internal(exn.getMessage()).toJson().encode())
+    }
+  }
+}
+
+mutable class GraphServiceRuntime(
+  service: ReactiveGraphService,
+  graph: mutable SKStore.ContextGraph,
+  acquiredResources: Map<String, String>,
+  private acquiredOrder: Array<(String, String)>,
+  stateDb: ?String,
+  slot: ?String,
+  oneShot: Bool,
+  private mutable closed: Bool = false,
+) {
+  untracked mutable fun syncEnvStage(): Map<String, ?String> {
+    invariant(!this.closed, "GraphServiceRuntime is closed");
+    snap = mutable Map<String, ?String>[];
+    for (k in this.service.envAllowlist) {
+      snap.set(k, Environ.varOpt(k))
+    };
+    envSnap = snap.chill();
+    // Ensure `kGraphEnvStageId` is initialized (loading any persisted state.db
+    // snapshot) before scanning for stale keys removed from `envAllowlist`.
+    _ = this.graph.run{targets => Some(Array[kGraphEnvStageId])};
+    staleKeys = mutable Vector<SKStore.SID>[];
+    existing = this.graph.read(kGraphEnvStageId, s -> {
+      s.unsafeMaybeGetEagerDir(kGraphEnvDir) match {
+      | Some(dir) -> dir.keys().collect(Array)
+      | None() -> Array[]
+      }
+    });
+    for (k in existing) {
+      k match {
+      | sid @ SKStore.SID _ if (!envSnap.containsKey(sid.value)) ->
+        staleKeys.push(sid)
+      | _ -> void
+      }
+    };
+    if (!envSnap.isEmpty() || !staleKeys.isEmpty()) {
+      staleArr = staleKeys.toArray();
+      _ = this.graph.run{
+        targets => Some(Array[kGraphEnvStageId]),
+        inputs => Map[
+          kGraphEnvStageId => (tx: mutable SKStore.TxContext) ~> {
+            eh = SKStore.EHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              kGraphEnvDir,
+            );
+            for (sid in staleArr) {
+              tx.remove(eh, sid)
+            };
+            for (k => vOpt in envSnap) {
+              vOpt match {
+              | Some(v) -> tx.set(eh, SKStore.SID(k), SKStore.StringFile(v))
+              | None() -> tx.remove(eh, SKStore.SID(k))
+              }
+            }
+          },
+        ],
+      }
+    };
+    envSnap
+  }
+
+  untracked mutable fun callOperation(
+    opName: String,
+    params: Params,
+  ): Result<JSON.Value, ServiceError> {
+    invariant(!this.closed, "GraphServiceRuntime is closed");
+    op = this.service.byName.maybeGet(opName) match {
+    | Some(found) -> found
+    | None() ->
+      return Failure(ServiceError::notFound(`Unknown operation '${opName}'`))
+    };
+    envSnapshot = this.syncEnvStage();
+    ctx = mutable GraphServiceContext{
+      graph => this.graph,
+      envAllowlist => this.service.envAllowlist,
+      envSnapshot,
+      resources => this.acquiredResources,
+      stateDb => this.stateDb,
+      slot => this.slot,
+      oneShot => this.oneShot,
+    };
+    op.handler(ctx, params)
+  }
+
+  untracked mutable fun dispatchHttp(
+    method: String,
+    path: String,
+    body: String = "",
+  ): HttpResponse {
+    if (this.closed) {
+      err = ServiceError(
+        503,
+        "service_unavailable",
+        "GraphServiceRuntime is closed",
+      );
+      return HttpResponse(503, "application/json", err.toJson().encode())
+    };
+    normMethod = method.uppercase();
+    (routePath, rawQuery) = if (path.contains("?")) {
+      path.splitFirst("?")
+    } else {
+      (path, "")
+    };
+    if (normMethod == "GET" && routePath == "/health") {
+      return HttpResponse(
+        200,
+        "application/json",
+        JSON.Object["status" => JSON.String("ok")].encode(),
+      )
+    };
+    if (normMethod == "GET" && routePath == "/openapi.json") {
+      return HttpResponse(200, "application/json", this.service.openApiJson())
+    };
+    for (op in this.service.operations) {
+      if (op.httpMethod == normMethod && op.httpPath == routePath) {
+        paramsRes = if (!op.isMutation) {
+          if (rawQuery.isEmpty() && !body.trim().isEmpty()) {
+            Params::fromJsonString(op.params, body)
+          } else {
+            parseRawQueryString(rawQuery) match {
+            | Failure(err) -> Failure(err)
+            | Success(qmap) -> Params::fromMultiQueryStrings(op.params, qmap)
+            }
+          }
+        } else {
+          bodyJson = if (body.trim().isEmpty()) "{}" else body;
+          Params::fromJsonString(op.params, bodyJson)
+        };
+        params = paramsRes match {
+        | Failure(err) ->
+          return HttpResponse(
+            err.status,
+            "application/json",
+            err.toJson().encode(),
+          )
+        | Success(p) -> p
+        };
+        return try {
+          this.callOperation(op.name, params) match {
+          | Success(v) -> HttpResponse(200, "application/json", v.encode())
+          | Failure(err) ->
+            HttpResponse(err.status, "application/json", err.toJson().encode())
+          }
+        } catch {
+        | exn ->
+          err = ServiceError::internal(exn.getMessage());
+          HttpResponse(500, "application/json", err.toJson().encode())
+        }
+      }
+    };
+    HttpResponse(
+      404,
+      "application/json",
+      ServiceError::notFound(`No route for ${normMethod} ${routePath}`)
+        .toJson()
+        .encode(),
+    )
+  }
+
+  untracked mutable fun close(): void {
+    if (this.closed) return void;
+    this.!closed = true;
+    firstErr: ?Exception = None();
+    i = this.acquiredOrder.size() - 1;
+    while (i >= 0) {
+      (rname, h) = this.acquiredOrder[i];
+      try {
+        this.service.resourcesByName[rname].release(h)
+      } catch {
+      | exn -> if (firstErr.isNone()) !firstErr = Some(exn)
+      };
+      !i = i - 1
+    };
+    // Only call `graph.close()` for in-memory graphs: on persistent graphs,
+    // `ContextGraph::close()` deletes the committed slots from `state.db`.
+    isPersistent =
+      !this.oneShot &&
+      (this.stateDb match {
+      | Some(p) if (!p.isEmpty()) -> true
+      | _ -> false
+      });
+    if (!isPersistent) {
+      try {
+        this.graph.close()
+      } catch {
+      | exn -> if (firstErr.isNone()) !firstErr = Some(exn)
+      }
+    };
+    firstErr.each(exn -> throw exn)
+  }
+}
+
+module end;
