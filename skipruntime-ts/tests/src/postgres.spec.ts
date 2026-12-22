@@ -1,6 +1,6 @@
 import { expect } from "earl";
 import type { Entry, Json } from "@skipruntime/core";
-import { describe, it, beforeEach, afterEach } from "mocha";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import pg from "pg";
 import {
   pgTimestampToISO,

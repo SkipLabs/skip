@@ -1,3 +1,4 @@
+import { describe, it } from "node:test";
 import { expect } from "earl";
 import { Utils, type Environment } from "@skip-wasm/std";
 
