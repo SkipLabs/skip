@@ -47,8 +47,12 @@ const kSTV_HIDDEN: Int = 2;
 const kSTV_PROTECTED: Int = 3;
 const kSHN_UNDEF: Int = 0;
 const kSHN_LORESERVE: Int = 0xFF00;
-const kSHN_ABS: Int = 0xFFF1;
-const kSHN_COMMON: Int = 0xFFF2;
+const kSHN_ABS_WIRE: Int = 0xFFF1;
+const kSHN_COMMON_WIRE: Int = 0xFFF2;
+// Internal sentinel section indices (negative so they never collide with real
+// section indices >= SHN_LORESERVE when `e_shnum >= 0xFF00`).
+const kSHN_ABS: Int = -1;
+const kSHN_COMMON: Int = -2;
 const kSHN_XINDEX: Int = 0xFFFF;
 
 // x86_64 relocations
@@ -296,11 +300,6 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
       `ELF object '${id}': section header table out of bounds (e_shoff=${eShoff}, e_shnum=${eShnum}, fileSize=${fileSize})`,
     )
   };
-  if (eShnum >= kSHN_LORESERVE) {
-    throw FallbackRequestedError(
-      `ELF object '${id}' has ${eShnum} sections (>= SHN_LORESERVE)`,
-    )
-  };
 
   // ELF64 extended shstrndx: when e_shstrndx == SHN_XINDEX (0xFFFF), shdr[0].sh_link holds index.
   eShstrndx = if (eShstrndxRaw == kSHN_XINDEX) {
@@ -537,11 +536,18 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
             )
           };
           resolved
+        } else if (stShndxRaw == kSHN_ABS_WIRE) {
+          kSHN_ABS
+        } else if (stShndxRaw == kSHN_COMMON_WIRE) {
+          kSHN_COMMON
         } else {
+          if (stShndxRaw >= kSHN_LORESERVE) {
+            linkError(
+              `ELF object '${id}': symbol ${k} uses unsupported reserved shndx=${stShndxRaw}`,
+            )
+          };
           if (
             stShndxRaw != kSHN_UNDEF &&
-            stShndxRaw != kSHN_ABS &&
-            stShndxRaw != kSHN_COMMON &&
             (stShndxRaw < 0 || stShndxRaw >= eShnum)
           ) {
             linkError(

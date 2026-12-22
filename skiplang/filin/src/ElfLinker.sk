@@ -64,7 +64,195 @@ class ElfLinkConfig{
   // Optional CLI input order (object IDs and archive paths) used to order
   // objects and lazy archive resolution before alphabetical fallback.
   inputOrder: Array<String> = Array[],
+  // Export all defined global symbols to `.dynsym` even in executables (`--export-dynamic` / `-E`).
+  exportDynamic: Bool = false,
+  // Explicit symbol names or glob patterns exported to `.dynsym` (`--export-dynamic-symbol`, `--dynamic-list`).
+  exportDynamicSymbols: Array<String> = Array[],
+  // Version-script global symbol patterns (`--version-script`).
+  versionGlobalSymbols: Array<String> = Array[],
+  // When true (`local: *;` in `--version-script`), only symbols matching `versionGlobalSymbols` are exported.
+  versionLocalAll: Bool = false,
+  // Optional custom `DT_INIT` / `DT_FINI` symbol names (`-init` / `-fini`).
+  initSym: ?String = None(),
+  finiSym: ?String = None(),
+  // Synthetic symbol definitions `(name, valueOrAlias)` (`--defsym=name=expr`).
+  defSyms: Array<(String, String)> = Array[],
+  // Wrapped symbol names (`--wrap=sym`: undefined `sym` -> `__wrap_sym`, `__real_sym` -> `sym`).
+  wrapSyms: Array<String> = Array[],
+  // Host `clang` version fingerprint for reactive LLVM bitcode/LTO cache invalidation.
+  ltoCompilerVersion: String = "",
+  // Explicit LLVM target triple & optimization level for reactive bitcode compilation.
+  ltoTargetTriple: String = "",
+  ltoOptLevel: String = "-O2",
+  // Optional expected ELF `e_machine` from `-m` / `-arch` for cross-arch validation.
+  expectedMachine: ?Int = None(),
 } extends SKStore.File
+
+private base class DefSymResolution {
+  children =
+  | DefSymConst(value: Int)
+  | DefSymAlias(target: String)
+  | DefSymCycle(sym: String)
+  | DefSymUnsupportedExpr(expr: String)
+}
+
+private fun isSimpleDefSymIdent(s: String): Bool {
+  if (s.isEmpty()) return false;
+  for (c in s.chars()) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '.' ||
+      c == '$' ||
+      c == '@';
+    if (!ok) return false
+  };
+  true
+}
+
+// Follow chained `--defsym` aliases (`a=b`, `b=target` or `b=0x1234`) with cycle
+// and unsupported-expression detection.
+private fun resolveDefSymRhs(
+  defSyms: Array<(String, String)>,
+  startSym: String,
+  startRhs: String,
+): DefSymResolution {
+  defMap = mutable UnorderedMap<String, String>[];
+  for ((k, v) in defSyms) defMap.set(k, v);
+  cur = startRhs;
+  visited = mutable UnorderedSet<String>[];
+  if (!startSym.isEmpty()) visited.insert(startSym);
+  loop {
+    tryParseDefSymInt(cur) match {
+    | Some(v) -> return DefSymConst(v)
+    | None() ->
+      if (!isSimpleDefSymIdent(cur)) return DefSymUnsupportedExpr(cur);
+      if (visited.contains(cur)) return DefSymCycle(cur);
+      visited.insert(cur);
+      defMap.maybeGet(cur) match {
+      | Some(next) -> !cur = next
+      | None() -> return DefSymAlias(cur)
+      }
+    }
+  }
+}
+
+private fun effectiveDefSyms(
+  defSyms: Array<(String, String)>,
+): Array<(String, String)> {
+  if (defSyms.size() <= 1) return defSyms;
+  lastIdx = mutable UnorderedMap<String, Int>[];
+  for ((i, p) in defSyms.items()) {
+    lastIdx.set(p.i0, i)
+  };
+  out = mutable Vector<(String, String)>[];
+  for ((i, p) in defSyms.items()) {
+    if (lastIdx[p.i0] == i) out.push(p)
+  };
+  out.toArray()
+}
+
+private fun resolveDefSymName(
+  defSyms: Array<(String, String)>,
+  symName: String,
+): ?DefSymResolution {
+  rhsOpt: ?String = None();
+  for ((k, v) in defSyms) {
+    if (k == symName) !rhsOpt = Some(v)
+  };
+  rhsOpt.map(rhs -> resolveDefSymRhs(defSyms, symName, rhs))
+}
+
+// Simple glob matcher supporting `*` and `?` for `--version-script` / `--dynamic-list`.
+private fun elfGlobMatch(pattern: String, text: String): Bool {
+  if (pattern == "*") return true;
+  if (!pattern.contains("*") && !pattern.contains("?")) {
+    return pattern == text
+  };
+  p = pattern.chars();
+  t = text.chars();
+  pi = 0;
+  ti = 0;
+  starPi = -1;
+  starTi = -1;
+  while (ti < t.size()) {
+    if (pi < p.size() && (p[pi] == '?' || p[pi] == t[ti])) {
+      !pi = pi + 1;
+      !ti = ti + 1
+    } else if (pi < p.size() && p[pi] == '*') {
+      !starPi = pi;
+      !starTi = ti;
+      !pi = pi + 1
+    } else if (starPi >= 0) {
+      !pi = starPi + 1;
+      !starTi = starTi + 1;
+      !ti = starTi
+    } else {
+      return false
+    }
+  };
+  while (pi < p.size() && p[pi] == '*') !pi = pi + 1;
+  pi == p.size()
+}
+
+private fun elfSymExportedToDynsym(
+  config: ElfLinkConfig,
+  nm: String,
+  vis: Int,
+): Bool {
+  if (vis == kSTV_HIDDEN || vis == kSTV_INTERNAL) return false;
+  baseEligible = if (config.shared || config.exportDynamic) {
+    true
+  } else if (!config.exportDynamicSymbols.isEmpty()) {
+    matched = false;
+    for (pat in config.exportDynamicSymbols) {
+      if (elfGlobMatch(pat, nm)) {
+        !matched = true;
+        break void
+      }
+    };
+    matched
+  } else {
+    false
+  };
+  if (!baseEligible) return false;
+  if (config.versionLocalAll) {
+    for (pat in config.versionGlobalSymbols) {
+      if (elfGlobMatch(pat, nm)) return true
+    };
+    return false
+  };
+  true
+}
+
+private fun elfHasCustomDynExports(config: ElfLinkConfig): Bool {
+  config.shared ||
+    config.exportDynamic ||
+    !config.exportDynamicSymbols.isEmpty()
+}
+
+private fun rewriteWrapSymName(
+  name: String,
+  wrapSet: readonly UnorderedSet<String>,
+): String {
+  if (wrapSet.isEmpty()) return name;
+  if (wrapSet.contains(name)) return `__wrap_${name}`;
+  if (name.startsWith("__real_")) {
+    orig = name.stripPrefix("__real_");
+    if (wrapSet.contains(orig)) return orig
+  };
+  name
+}
+
+private fun tryParseDefSymInt(raw: String): ?Int {
+  try {
+    Some(parseLinkerInt(raw, "--defsym"))
+  } catch {
+  | _ -> None()
+  }
+}
 
 private fun elfSysVHash(name: String): Int {
   h = 0;
@@ -85,6 +273,7 @@ const kExpWeakUndef: Int = 8;
 const kExpPreemptible: Int = 16;
 const kExpDynHasPlt: Int = 32;
 const kExpDynWeak: Int = 64;
+const kExpIfunc: Int = 128;
 
 // External reference flag bits in `ElfObjSummaryFile.extRefEdges`
 const kRefUsesGot: Int = 1;
@@ -93,6 +282,7 @@ const kRefAbs64NonExec: Int = 4;
 const kRefCallPlt: Int = 8;
 const kRefEhFrame: Int = 16;
 const kRefTlsLe: Int = 32;
+const kRefHidden: Int = 64;
 
 // Per-object exported symbol table in SKStore (`objExports` EHandle, 1 key per
 // defining `.o` + 1 `"__dyn__"` key for dynamic/synthetic/weak-undef symbols).
@@ -475,6 +665,11 @@ class ElfImageLayoutFile(
   localRelRelas: Array<(Int, Int)>,
   // Global ET_DYN RELATIVE relas resolved via `objExports`: (placeVaddr, defObjId, symName, addend)
   globalRelRelaSpecs: Array<(Int, String, String, Int)>,
+  // Optional custom `DT_INIT` / `DT_FINI` symbol specs (`-init` / `-fini`): `(defObjId, symName)`
+  initSymSpec: ?(String, String) = None(),
+  finiSymSpec: ?(String, String) = None(),
+  // `STT_GNU_IFUNC` specs: `(ipltStubVaddr, igotSlotVaddr, defObjId, symName)`
+  ifuncSpecs: Array<(Int, Int, String, String)> = Array[],
 ) extends ElfImageLayoutResult
 
 class ElfOrderRankFile(ranks: Map<String, Int>) extends SKStore.File
@@ -1593,8 +1788,11 @@ private fun relocateElfObjectReactive(
   obj: ElfObject,
   layout: ElfSecLayoutFile,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+  wrapSyms: Array<String> = Array[],
 ): ElfRelocatedObjectFile {
   (expFiles, symIndex) = loadDepExports(ctx, layout.depObjIds, objExports);
+  wrapSet = mutable UnorderedSet<String>[];
+  for (w in wrapSyms) _ = wrapSet.maybeInsert(w);
 
   nSyms = obj.symbols.size();
   // Per-object packed cache: -2 = unqueried, -1 = missing, >= 0 = `(fi << 32) | ei`
@@ -1603,7 +1801,12 @@ private fun relocateElfObjectReactive(
   getExtPacked = (symIdx: Int, name: String) -> {
     p = extPacked[symIdx];
     if (p == -2) {
-      !p = symIndex.maybeGet(name).default(-1);
+      effName = if (obj.symbols[symIdx].isUndefined()) {
+        rewriteWrapSymName(name, wrapSet)
+      } else {
+        name
+      };
+      !p = symIndex.maybeGet(effName).default(-1);
       extPacked![symIdx] = p
     };
     p
@@ -1682,11 +1885,11 @@ private fun relocateElfObjectReactive(
           continue
         };
         sym = obj.symbols[rSym];
-        if (sym.isIfunc()) {
+        if (sym.isIfunc() && sym.isLocal()) {
           throw FallbackRequestedError(
-            `STT_GNU_IFUNC symbol '${sym.name}' in '${
+            `local STT_GNU_IFUNC symbol '${sym.name}' in '${
               obj.id
-            }' requires IRELATIVE support`,
+            }' requires local IRELATIVE support`,
           )
         };
 
@@ -1884,6 +2087,8 @@ private fun relocateElfObjectReactive(
                 (ef.gotTpAddrs[ei], rAddend)
               } else if (relocUsesGot(machine, rType)) {
                 (ef.gotAddrs[ei], rAddend)
+              } else if (fl.and(kExpIfunc) != 0 && ef.pltVaddrs[ei] != 0) {
+                (ef.pltVaddrs[ei], rAddend)
               } else if (
                 layout.isShared &&
                 fl.and(kExpPreemptible) != 0 &&
@@ -2684,10 +2889,13 @@ private fun summarizeElfObject(
   icfIgnoreDataAddrEq: Bool = false,
   isShared: Bool = false,
   objSlack: Int = 0,
+  wrapSyms: Array<String> = Array[],
 ): ElfObjSummaryFile {
   obj = ef.obj;
   rb = ef.rawBytes;
   machine = obj.machine;
+  wrapSet = mutable UnorderedSet<String>[];
+  for (w in wrapSyms) _ = wrapSet.maybeInsert(w);
 
   lsdaFuncNames = mutable UnorderedSet<String>[];
   ehProtectedSecs = mutable UnorderedSet<Int>[];
@@ -2852,7 +3060,7 @@ private fun summarizeElfObject(
         ),
       )
     } else if (sym.isUndefined()) {
-      undefs.push((sym.name, sym.isWeak()))
+      undefs.push((rewriteWrapSymName(sym.name, wrapSet), sym.isWeak()))
     }
   };
 
@@ -2922,20 +3130,29 @@ private fun summarizeElfObject(
       } else {
         // Non-local symbol: NEVER add to `localEdgeSet` (resolve strictly via winning `globalDef`, #2).
         if (!sym.name.isEmpty()) {
+          effName = if (sym.isUndefined()) {
+            rewriteWrapSymName(sym.name, wrapSet)
+          } else {
+            sym.name
+          };
+          isHidden =
+            sym.visibility == kSTV_HIDDEN ||
+            sym.visibility == kSTV_INTERNAL;
           rf = (if (usesGot) kRefUsesGot else 0)
             .or(if (usesGotTp) kRefUsesGotTp else 0)
             .or(if (isAbs64) kRefAbs64NonExec else 0)
             .or(if (isCallPlt) kRefCallPlt else 0)
             .or(if (isEh) kRefEhFrame else 0)
-            .or(if (isTlsLe) kRefTlsLe else 0);
-          rk = (sec.index, sym.name, sym.isWeak());
+            .or(if (isTlsLe) kRefTlsLe else 0)
+            .or(if (isHidden) kRefHidden else 0);
+          rk = (sec.index, effName, sym.isWeak());
           prevRf = extRefFlags.maybeGet(rk).default(0);
           extRefFlags.set(rk, prevRf.or(rf));
           if (isDynamic && isAbs64) {
             rOffset = readBufU64LE(rb, pos);
             rAddend = readBufU64LE(rb, pos + 16);
             dynAbs64Relas.push(
-              (sec.index, rOffset, false, sym.shndx, sym.name, 0, rAddend),
+              (sec.index, rOffset, false, sym.shndx, effName, 0, rAddend),
             )
           }
         }
@@ -3041,7 +3258,10 @@ private fun computeElfObjExportsPure(
           } else {
             0
           };
-          fl = kExpDefined.or(if (isTls) kExpTls else 0).or(preemptBit);
+          fl = kExpDefined
+            .or(if (isTls) kExpTls else 0)
+            .or(preemptBit)
+            .or(if (sym.isIfunc()) kExpIfunc else 0);
           expNames.push(sym.name);
           expVaddrs.push(vaddr);
           expGotAddrs.push(gotAddr);
@@ -3562,7 +3782,7 @@ private fun buildObjLayoutInputPure(
     ) {
       continue
     };
-    wantShared = config.shared && vis != kSTV_HIDDEN && vis != kSTV_INTERNAL;
+    wantShared = elfSymExportedToDynsym(config, nm, vis);
     if (wantShared || isCom) {
       globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
       | Some(w @ ElfGlobalDefWinner _) if (w.objId == obj.id) ->
@@ -3992,21 +4212,72 @@ private fun computeElfLayoutFromInputs(
   if (rawObjs.isEmpty()) linkError("no ELF input objects");
   objects = rawObjs.toArray().sortedBy(o ~> o.cliRank);
   objectIds = objects.map(o -> o.id);
+  effDefSyms = effectiveDefSyms(config.defSyms);
+  for ((dsName, dsRhs) in effDefSyms) {
+    resolveDefSymRhs(effDefSyms, dsName, dsRhs) match {
+    | DefSymCycle(s) -> linkError(`cyclic --defsym alias involving '${s}'`)
+    | DefSymUnsupportedExpr(expr) ->
+      throw FallbackRequestedError(`unsupported --defsym expression '${expr}'`)
+    | DefSymAlias(canonRhs) ->
+      globalDefDir.maybeGet(context, SKStore.SID(canonRhs)) match {
+      | Some(ElfGlobalDefWinner _) -> void
+      | _ ->
+        throw FallbackRequestedError(
+          `--defsym target '${canonRhs}' is not a locally defined ELF symbol`,
+        )
+      }
+    | DefSymConst(_) -> void
+    }
+  };
+
   machine = objects[0].machine;
+  config.expectedMachine.each(exp -> {
+    if (machine != exp) {
+      linkError(
+        `ELF object '${objects[0].id}' has machine ${machine}, expected ${exp}`,
+      )
+    }
+  });
   for (obj in objects) {
     if (obj.machine != machine) {
       linkError(`incompatible ELF machine in '${obj.id}'`)
     }
   };
 
-  // Detect live STT_GNU_IFUNC references / exports (#5) and TLS-LE in `-shared` (#13).
+  // Collect live STT_GNU_IFUNC symbols (supported natively via IPLT + R_*_IRELATIVE
+  // in dynamic/PIE/-shared links) and reject TLS-LE in `-shared` (#13).
+  ifuncDefObjByName = mutable UnorderedMap<String, String>[];
+  ifuncOrder = mutable Vector<String>[];
+  recordIfunc = (nm: String, defObjId: String, defVis: Int) -> {
+    if (config.neededLibs.isEmpty() && !isDynImage) {
+      throw FallbackRequestedError(
+        `STT_GNU_IFUNC symbol '${nm}' (defined in '${defObjId}') requires dynamic IRELATIVE support`,
+      )
+    };
+    if (config.shared && defVis == kSTV_DEFAULT) {
+      throw FallbackRequestedError(
+        `preemptible STT_GNU_IFUNC symbol '${nm}' in -shared requires dynamic PLT interposition`,
+      )
+    };
+    if (!ifuncDefObjByName.containsKey(nm)) {
+      ifuncDefObjByName.set(nm, defObjId);
+      ifuncOrder.push(nm)
+    }
+  };
   for (obj in objects) {
     for ((_, nm) in obj.ifuncRefs) {
-      throw FallbackRequestedError(
-        `STT_GNU_IFUNC symbol '${nm}' referenced in '${
-          obj.id
-        }' requires IRELATIVE support`,
-      )
+      globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+      | Some(def @ ElfGlobalDefWinner _) ->
+        if (def.symType == kSTT_GNU_IFUNC) {
+          recordIfunc(nm, def.objId, def.vis)
+        }
+      | _ ->
+        throw FallbackRequestedError(
+          `STT_GNU_IFUNC symbol '${nm}' referenced in '${
+            obj.id
+          }' has no global definition`,
+        )
+      }
     };
     if (config.shared && !obj.localTlsLeSecs.isEmpty()) {
       linkError(
@@ -4025,23 +4296,30 @@ private fun computeElfLayoutFromInputs(
       };
       defOpt.each(def -> {
         if (def.symType == kSTT_GNU_IFUNC) {
-          throw FallbackRequestedError(
-            `STT_GNU_IFUNC symbol '${nm}' (defined in '${
-              def.objId
-            }') requires IRELATIVE support`,
-          )
+          recordIfunc(nm, def.objId, def.vis)
         }
       })
     };
     if (config.shared) {
       for ((nm, def) in obj.sharedExportedDefs) {
         if (def.symType == kSTT_GNU_IFUNC) {
-          throw FallbackRequestedError(
-            `exported STT_GNU_IFUNC symbol '${nm}' in '${
-              def.objId
-            }' requires IRELATIVE support`,
-          )
+          recordIfunc(nm, def.objId, def.vis)
         }
+      }
+    }
+  };
+  if (config.shared) {
+    for ((symName, _) in effDefSyms) {
+      globalDefDir.maybeGet(context, SKStore.SID(symName)) match {
+      | Some(
+        def @ ElfGlobalDefWinner _,
+      ) if (
+        def.objId == "__defsym__" &&
+        def.symType == kSTT_GNU_IFUNC &&
+        elfSymExportedToDynsym(config, symName, def.vis)
+      ) ->
+        recordIfunc(symName, "__defsym__", def.vis)
+      | _ -> void
       }
     }
   };
@@ -4077,17 +4355,29 @@ private fun computeElfLayoutFromInputs(
   dynSymNeedsGotTp = mutable Vector<Bool>[];
   dynSymNeedsPlt = mutable Vector<Bool>[];
   dynSymIdxByName = mutable UnorderedMap<String, Int>[];
-  // Local lookup for layout-relevant global winners (GOT/GOTTP/PLT/preemptible).
+  // Local lookup for layout-relevant global winners (GOT/GOTTP/PLT/preemptible)
+  // and symbols constrained to STV_HIDDEN by any referencing object.
   layoutWinnerByName = mutable UnorderedMap<String, ElfGlobalDefWinner>[];
+  hiddenRefSyms = mutable UnorderedSet<String>[];
   if (isDynamic) {
     for (obj in objects) {
       for ((_, nm, isWeak, rf, defOpt) in obj.layoutExtRefs) {
+        if (rf.and(kRefHidden) != 0) hiddenRefSyms.insert(nm);
         defOpt match {
         | Some(def) ->
           if (!layoutWinnerByName.containsKey(nm)) {
             layoutWinnerByName.set(nm, def)
           }
         | None() if (!isSyntheticElfSym(nm)) ->
+          if (rf.and(kRefHidden) != 0) {
+            if (!isWeak) {
+              linkError(
+                `undefined hidden ELF symbol '${nm}' referenced by '${obj.id}'`,
+              )
+            };
+            // Weak hidden undefined symbols resolve locally to 0 (no dynamic import).
+            continue
+          };
           usesGot = rf.and(kRefUsesGot) != 0;
           usesGotTp = rf.and(kRefUsesGotTp) != 0;
           isCall = rf.and(kRefCallPlt) != 0;
@@ -4139,18 +4429,54 @@ private fun computeElfLayoutFromInputs(
   >[];
   expDynIdxByName = mutable UnorderedMap<String, Int>[];
   preemptibleSet = mutable UnorderedSet<String>[];
-  if (config.shared) {
+  if (isDynamic && elfHasCustomDynExports(config)) {
     for (obj in objects) {
       for ((nm, def) in obj.sharedExportedDefs) {
-        if (dynSymIdxByName.containsKey(nm)) continue;
+        if (dynSymIdxByName.containsKey(nm) || hiddenRefSyms.contains(nm)) {
+          continue
+        };
         expDynIdx = dynSymNames.size() + 1 + exportedDynSymRaw.size();
         exportedDynSymRaw.push(
           (nm, def.objId, def.bind, def.symType, def.vis, def.shndx, def.size),
         );
         expDynIdxByName.set(nm, expDynIdx);
-        if (def.vis == kSTV_DEFAULT && def.shndx != kSHN_ABS) {
+        if (config.shared && def.vis == kSTV_DEFAULT && def.shndx != kSHN_ABS) {
           preemptibleSet.insert(nm)
         }
+      }
+    };
+    for ((symName, _) in effDefSyms) {
+      if (
+        dynSymIdxByName.containsKey(symName) ||
+        expDynIdxByName.containsKey(symName) ||
+        hiddenRefSyms.contains(symName)
+      ) {
+        continue
+      };
+      globalDefDir.maybeGet(context, SKStore.SID(symName)) match {
+      | Some(
+        def @ ElfGlobalDefWinner _,
+      ) if (
+        def.objId == "__defsym__" &&
+        elfSymExportedToDynsym(config, symName, def.vis)
+      ) ->
+        expDynIdx = dynSymNames.size() + 1 + exportedDynSymRaw.size();
+        exportedDynSymRaw.push(
+          (
+            symName,
+            "__defsym__",
+            def.bind,
+            def.symType,
+            def.vis,
+            def.shndx,
+            def.size,
+          ),
+        );
+        expDynIdxByName.set(symName, expDynIdx);
+        if (config.shared && def.vis == kSTV_DEFAULT && def.shndx != kSHN_ABS) {
+          preemptibleSet.insert(symName)
+        }
+      | _ -> void
       }
     }
   };
@@ -4207,12 +4533,16 @@ private fun computeElfLayoutFromInputs(
           !dynSymIdxByName.containsKey(nm) &&
           !isSyntheticElfSym(nm) &&
           isWeak &&
-          (usesGot || usesGotTp)
+          (usesGot || usesGotTp || rf.and(kRefHidden) != 0)
         ) {
           weakUndefGotSet.insert(nm)
         }
       };
-      if (usesGot && !dynSymIdxByName.containsKey(nm)) {
+      if (
+        usesGot &&
+        !dynSymIdxByName.containsKey(nm) &&
+        !ifuncDefObjByName.containsKey(nm)
+      ) {
         if (!gotSlotByGlobal.containsKey(nm)) {
           slot = gotSlotCount;
           !gotSlotCount = gotSlotCount + 1;
@@ -4682,13 +5012,21 @@ private fun computeElfLayoutFromInputs(
     !rxCursor = alignUp(rxCursor + verneedBytes.size(), 8)
   };
 
+  ifuncGotSlotByName = mutable UnorderedMap<String, Int>[];
+  for (nm in ifuncOrder) {
+    ifuncGotSlotByName.set(nm, gotSlotCount);
+    !gotSlotCount = gotSlotCount + 1
+  };
+  ifuncCount = ifuncOrder.size();
+
   relaDynVaddr = rxCursor;
   relaDynMaxEntries =
     globDatCount +
     tpOff64Count +
     dynDataRelaCount +
     relDataRelaCount +
-    relGotCount;
+    relGotCount +
+    ifuncCount;
   relaDynSize = if (isDynamic) relaDynMaxEntries * 24 else 0;
   if (isDynamic) !rxCursor = alignUp(rxCursor + relaDynSize, 16);
 
@@ -4697,8 +5035,12 @@ private fun computeElfLayoutFromInputs(
   if (hasJumpSlots) !rxCursor = alignUp(rxCursor + relaPltSize, 16);
 
   pltVaddr = rxCursor;
-  pltSize = if (hasJumpSlots) jumpSlotCount * 16 else 0;
-  if (hasJumpSlots) !rxCursor = alignUp(rxCursor + pltSize, 16);
+  pltSize = if (hasJumpSlots || ifuncCount > 0) {
+    (jumpSlotCount + ifuncCount) * 16
+  } else {
+    0
+  };
+  if (pltSize > 0) !rxCursor = alignUp(rxCursor + pltSize, 16);
 
   secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
   secSlotMap = mutable UnorderedMap<(String, Int), Int>[];
@@ -5019,6 +5361,24 @@ private fun computeElfLayoutFromInputs(
   rwStart = alignUp(rxEnd, config.pageAlign);
   rwCursor = rwStart;
 
+  initSymSpec = config.initSym.flatMap(snm ->
+    globalDefDir.maybeGet(context, SKStore.SID(snm)) match {
+    | Some(
+      w @ ElfGlobalDefWinner _,
+    ) if (w.shndx != kSHN_ABS || w.alignVal != 0) ->
+      Some((w.objId, snm))
+    | _ -> None()
+    }
+  );
+  finiSymSpec = config.finiSym.flatMap(snm ->
+    globalDefDir.maybeGet(context, SKStore.SID(snm)) match {
+    | Some(
+      w @ ElfGlobalDefWinner _,
+    ) if (w.shndx != kSHN_ABS || w.alignVal != 0) ->
+      Some((w.objId, snm))
+    | _ -> None()
+    }
+  );
   // Exact `.dynamic` entry count (#17)
   dynamicVaddr = rwCursor;
   numDynamicEntries = if (isDynamic) {
@@ -5028,8 +5388,8 @@ private fun computeElfLayoutFromInputs(
     !n = n + 8; // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT
     if (verneedNum > 0) !n = n + 3; // DT_VERSYM, DT_VERNEED, DT_VERNEEDNUM
     if (hasJumpSlots) !n = n + 4; // DT_PLTGOT, DT_PLTRELSZ, DT_PLTREL, DT_JMPREL
-    if (initVaddr != 0) !n = n + 1; // DT_INIT
-    if (finiVaddr != 0) !n = n + 1; // DT_FINI
+    if (initVaddr != 0 || initSymSpec.isSome()) !n = n + 1; // DT_INIT
+    if (finiVaddr != 0 || finiSymSpec.isSome()) !n = n + 1; // DT_FINI
     if (hasPreinitArraySec) !n = n + 2; // DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ
     if (hasInitArraySec) !n = n + 2; // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
     if (hasFiniArraySec) !n = n + 2; // DT_FINI_ARRAY, DT_FINI_ARRAYSZ
@@ -5612,6 +5972,17 @@ private fun computeElfLayoutFromInputs(
     )
   };
 
+  ifuncPltVaddrByName = mutable UnorderedMap<String, Int>[];
+  ifuncSpecs = mutable Vector<(Int, Int, String, String)>[];
+  for ((ii, nm) in ifuncOrder.items()) {
+    ipltVaddr = pltVaddr + (jumpSlotCount + ii) * 16;
+    igotSlot = ifuncGotSlotByName[nm];
+    igotVaddr = gotAddrStart + igotSlot * 8;
+    defObjId = ifuncDefObjByName[nm];
+    ifuncPltVaddrByName.set(nm, ipltVaddr);
+    ifuncSpecs.push((ipltVaddr, igotVaddr, defObjId, nm))
+  };
+
   // Sparse per-symbol GOT/GOTTP/PLT/COMMON/preemptible attrs consumed by
   // per-object `secLayouts` without touching `layoutDir` for ordinary symbols.
   attrSymNames = mutable UnorderedSet<String>[];
@@ -5619,19 +5990,25 @@ private fun computeElfLayoutFromInputs(
   for ((nm, _) in gotTpSlotByGlobal.items()) attrSymNames.insert(nm);
   for ((nm, _) in commonVaddrByName.items()) attrSymNames.insert(nm);
   for ((nm, _) in preemptPltIdxByName.items()) attrSymNames.insert(nm);
+  for (nm in ifuncOrder) attrSymNames.insert(nm);
   for (nm in preemptibleSet) attrSymNames.insert(nm);
   symLayoutAttrs = mutable Vector<(String, ElfSymLayoutAttrFile)>[];
   for (nm in attrSymNames.collect(Array).sorted()) {
-    ga = gotSlotByGlobal.maybeGet(nm).map(s -> gotAddrStart + s * 8).default(0);
+    ga = ifuncGotSlotByName.maybeGet(nm) match {
+    | Some(s) -> gotAddrStart + s * 8
+    | None() ->
+      gotSlotByGlobal.maybeGet(nm).map(s -> gotAddrStart + s * 8).default(0)
+    };
     gta = gotTpSlotByGlobal
       .maybeGet(nm)
       .map(s -> gotAddrStart + s * 8)
       .default(0);
     cv = commonVaddrByName.maybeGet(nm).default(0);
-    pv = preemptPltIdxByName
-      .maybeGet(nm)
-      .map(pi -> pltVaddr + pi * 16)
-      .default(0);
+    pv = ifuncPltVaddrByName.maybeGet(nm) match {
+    | Some(iv) -> iv
+    | None() ->
+      preemptPltIdxByName.maybeGet(nm).map(pi -> pltVaddr + pi * 16).default(0)
+    };
     symLayoutAttrs.push(
       (nm, ElfSymLayoutAttrFile(ga, gta, cv, pv, preemptibleSet.contains(nm))),
     )
@@ -5728,6 +6105,9 @@ private fun computeElfLayoutFromInputs(
       dynDataRelas.toArray(),
       localRelRelas.toArray(),
       globalRelRelaSpecs.toArray(),
+      initSymSpec,
+      finiSymSpec,
+      ifuncSpecs.toArray(),
     ),
     dynExports,
     secBaseLayouts.toArray(),
@@ -5739,6 +6119,23 @@ private fun lookupElfExportVaddr(ef: ElfObjExportsFile, name: String): ?Int {
   for ((i, nm) in ef.names.items()) {
     if (nm == name && ef.flags[i].and(kExpDefined) != 0) {
       return Some(ef.vaddrs[i])
+    }
+  };
+  None()
+}
+
+// Effective runtime address for code/data references: for STT_GNU_IFUNC symbols
+// with an IPLT stub, return the IPLT stub vaddr (not the resolver vaddr).
+private fun lookupElfExportAddr(ef: ElfObjExportsFile, name: String): ?Int {
+  for ((i, nm) in ef.names.items()) {
+    if (nm == name && ef.flags[i].and(kExpDefined) != 0) {
+      return Some(
+        if (ef.flags[i].and(kExpIfunc) != 0 && ef.pltVaddrs[i] != 0) {
+          ef.pltVaddrs[i]
+        } else {
+          ef.vaddrs[i]
+        },
+      )
     }
   };
   None()
@@ -5860,7 +6257,7 @@ private fun buildElfImageMetaPure(
   };
   for ((slot, defObjId, nm, needsRel) in layout.globalGotSpecs) {
     vOpt = objExports.maybeGet(context, SKStore.SID(defObjId)).flatMap(ef ->
-      lookupElfExportVaddr(ef, nm)
+      lookupElfExportAddr(ef, nm)
     );
     v = vOpt.default(0);
     patchU64LE(gotBytes, slot * 8, v);
@@ -5880,7 +6277,7 @@ private fun buildElfImageMetaPure(
   for ((placeVaddr, defObjId, nm, addend) in layout.globalRelRelaSpecs) {
     objExports
       .maybeGet(context, SKStore.SID(defObjId))
-      .flatMap(ef -> lookupElfExportVaddr(ef, nm))
+      .flatMap(ef -> lookupElfExportAddr(ef, nm))
       .each(tv -> relRelas.push((placeVaddr, tv + addend)))
   };
 
@@ -6101,7 +6498,7 @@ private fun buildElfImageMetaPure(
       } else {
         expOpt.flatMap(ef -> lookupElfExportVaddr(ef, nm)).default(0)
       };
-      outShndx = if (shndx == kSHN_ABS) kSHN_ABS else 1;
+      outShndx = if (shndx == kSHN_ABS) kSHN_ABS_WIRE else 1;
       sw.writeU32LE(nameOff);
       sw.writeU8(bind.shl(4).or(symType.and(0xF)));
       sw.writeU8(vis);
@@ -6168,6 +6565,23 @@ private fun buildElfImageMetaPure(
       rw.writeU64LE(relativeType);
       rw.writeU64LE(addend)
     };
+    irelativeType = if (layout.machine == kEM_AARCH64) 1032 else 37;
+    for ((
+      ipltStubVaddr,
+      igotSlotVaddr,
+      defObjId,
+      symName,
+    ) in layout.ifuncSpecs) {
+      resolverVaddr = objExports
+        .maybeGet(context, SKStore.SID(defObjId))
+        .flatMap(ef -> lookupElfExportVaddr(ef, symName))
+        .default(0);
+      rw.writeU64LE(igotSlotVaddr);
+      rw.writeU64LE(irelativeType);
+      rw.writeU64LE(resolverVaddr);
+      stub = buildPltStub(layout.machine, ipltStubVaddr, igotSlotVaddr);
+      blitAt(ipltStubVaddr - baseAddr, stub)
+    };
     relaDynBytes = rw.toArray();
     if (relaDynBytes.size() > layout.relaDynSize) {
       linkError(
@@ -6225,8 +6639,24 @@ private fun buildElfImageMetaPure(
       writeDyn(20, 7); // DT_PLTREL = DT_RELA
       writeDyn(23, layout.relaPltVaddr) // DT_JMPREL
     };
-    if (layout.initVaddr != 0) writeDyn(12, layout.initVaddr); // DT_INIT
-    if (layout.finiVaddr != 0) writeDyn(13, layout.finiVaddr); // DT_FINI
+    effInitVaddr = layout.initSymSpec match {
+    | Some((oid, snm)) ->
+      objExports
+        .maybeGet(context, SKStore.SID(oid))
+        .flatMap(ef -> lookupElfExportVaddr(ef, snm))
+        .default(layout.initVaddr)
+    | None() -> layout.initVaddr
+    };
+    effFiniVaddr = layout.finiSymSpec match {
+    | Some((oid, snm)) ->
+      objExports
+        .maybeGet(context, SKStore.SID(oid))
+        .flatMap(ef -> lookupElfExportVaddr(ef, snm))
+        .default(layout.finiVaddr)
+    | None() -> layout.finiVaddr
+    };
+    if (effInitVaddr != 0) writeDyn(12, effInitVaddr); // DT_INIT
+    if (effFiniVaddr != 0) writeDyn(13, effFiniVaddr); // DT_FINI
     if (layout.preinitArrayEnd > layout.preinitArrayStart) {
       writeDyn(32, layout.preinitArrayStart); // DT_PREINIT_ARRAY
       writeDyn(33, layout.preinitArrayEnd - layout.preinitArrayStart) // DT_PREINIT_ARRAYSZ
@@ -6602,7 +7032,7 @@ private fun computeElfObjSymChunk(
               v
             };
             shndx = if (sym.shndx == kSHN_ABS) {
-              kSHN_ABS
+              kSHN_ABS_WIRE
             } else if (sym.isCommon()) {
               3
             } else if (sym.shndx < obj.sections.size()) {
@@ -6961,22 +7391,31 @@ class ElfLinker(
         inp.error match {
         | Some(err) -> writer.set(key, ElfParsedErr(err))
         | None() ->
-          raw = inp.bytes;
-          if (isLlvmBitcode(raw)) {
-            writer.set(
-              key,
-              ElfParsedErr(
-                FilinGraphFallback(`LLVM bitcode object '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              ElfObjectFile(parseElfObject(key.value, raw), raw)
-            } catch {
-            | exn -> ElfParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              pic = cfgOpt.map(c -> c.pie || c.shared).default(false);
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatElf(),
+                pic,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            ElfObjectFile(parseElfObject(key.value, raw), raw)
+          } catch {
+          | exn -> ElfParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -6996,22 +7435,31 @@ class ElfLinker(
         inp.error match {
         | Some(err) -> writer.set(key, ElfParsedErr(err))
         | None() ->
-          raw = inp.bytes;
-          if (isLlvmBitcode(raw)) {
-            writer.set(
-              key,
-              ElfParsedErr(
-                FilinGraphFallback(`LLVM bitcode member '${key.value}'`),
-              ),
-            )
-          } else {
-            res = try {
-              ElfObjectFile(parseElfObject(key.value, raw), raw)
-            } catch {
-            | exn -> ElfParsedErr(filinStatusFromExn(exn))
+          res = try {
+            raw = if (isLlvmBitcode(inp.bytes)) {
+              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              pic = cfgOpt.map(c -> c.pie || c.shared).default(false);
+              tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
+              tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
+              optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
+              // Track clang version fingerprint in SKStore dependencies.
+              _ = cfgOpt.map(c -> c.ltoCompilerVersion).default("");
+              compileLlvmBitcodeToNativeObject(
+                key.value,
+                inp.bytes,
+                FormatElf(),
+                pic,
+                tripleOpt,
+                optLevel,
+              )
+            } else {
+              inp.bytes
             };
-            writer.set(key, res)
-          }
+            ElfObjectFile(parseElfObject(key.value, raw), raw)
+          } catch {
+          | exn -> ElfParsedErr(filinStatusFromExn(exn))
+          };
+          writer.set(key, res)
         }
       },
     );
@@ -7059,6 +7507,7 @@ class ElfLinker(
           icfIgnoreData = cfgOpt.map(c -> c.icfIgnoreDataAddrEq).default(false);
           isShared = cfgOpt.map(c -> c.shared).default(false);
           objSlack = cfgOpt.map(c -> c.objSlack).default(0);
+          wrapSyms = cfgOpt.map(c -> c.wrapSyms).default(Array[]);
           writer.set(
             key,
             summarizeElfObject(
@@ -7070,6 +7519,7 @@ class ElfLinker(
               icfIgnoreData,
               isShared,
               objSlack,
+              wrapSyms,
             ),
           )
         | ElfParsedErr _ -> void
@@ -7094,6 +7544,7 @@ class ElfLinker(
           icfIgnoreData = cfgOpt.map(c -> c.icfIgnoreDataAddrEq).default(false);
           isShared = cfgOpt.map(c -> c.shared).default(false);
           objSlack = cfgOpt.map(c -> c.objSlack).default(0);
+          wrapSyms = cfgOpt.map(c -> c.wrapSyms).default(Array[]);
           writer.set(
             key,
             summarizeElfObject(
@@ -7105,6 +7556,7 @@ class ElfLinker(
               icfIgnoreData,
               isShared,
               objSlack,
+              wrapSyms,
             ),
           )
         | ElfParsedErr _ -> void
@@ -7337,6 +7789,23 @@ class ElfLinker(
               bestArchiveCandidate(cands, ranks).each(def ->
                 edges.push(EAKObj(def.objId))
               )
+            };
+            effDs = effectiveDefSyms(cfg.defSyms);
+            for ((dsName, dsRhs) in effDs) {
+              resolveDefSymRhs(effDs, dsName, dsRhs) match {
+              | DefSymAlias(canonRhs) ->
+                if (
+                  directGlobalSymPresence
+                    .maybeGet(ctx, SKStore.SID(canonRhs))
+                    .isNone()
+                ) {
+                  cands = archiveSymIndex.getArray(ctx, SKStore.SID(canonRhs));
+                  bestArchiveCandidate(cands, ranks).each(def ->
+                    edges.push(EAKObj(def.objId))
+                  )
+                }
+              | _ -> void
+              }
             }
           });
           SKStore.FixpointStep(Array[], edges.toArray())
@@ -7348,10 +7817,17 @@ class ElfLinker(
           sumOpt match {
           | None() -> SKStore.FixpointStep(Array[], Array[])
           | Some(s) ->
+            defSymLhs = mutable UnorderedSet<String>[];
+            cfgOpt.each(cfg -> {
+              for ((dsName, _) in effectiveDefSyms(cfg.defSyms)) {
+                defSymLhs.insert(dsName)
+              }
+            });
             edges = mutable Vector<ElfActiveKey>[];
             for ((nm, isWeak) in s.undefs) {
               if (
                 !isWeak &&
+                !defSymLhs.contains(nm) &&
                 directGlobalSymPresence.maybeGet(ctx, SKStore.SID(nm)).isNone()
               ) {
                 cands = archiveSymIndex.getArray(ctx, SKStore.SID(nm));
@@ -7426,14 +7902,26 @@ class ElfLinker(
           String,
           ((Int, Int, Int, String), String),
         >[];
+        effDs = effectiveDefSyms(cfg.defSyms);
+        defSymLhs = mutable UnorderedSet<String>[];
+        for ((dsName, _) in effDs) defSymLhs.insert(dsName);
         isDefined = (nm: String) ->
           directGlobalSymPresence.maybeGet(ctx, SKStore.SID(nm)).isSome() ||
-            definedAr.contains(nm);
+            definedAr.contains(nm) ||
+            defSymLhs.contains(nm);
         unresolved = mutable UnorderedSet<String>[];
         allStrongUndefs = mutable UnorderedSet<String>[];
         if (!cfg.shared && !cfg.entry.isEmpty()) {
           allStrongUndefs.insert(cfg.entry);
           if (!isDefined(cfg.entry)) unresolved.insert(cfg.entry)
+        };
+        for ((dsName, dsRhs) in effDs) {
+          resolveDefSymRhs(effDs, dsName, dsRhs) match {
+          | DefSymAlias(canonRhs) if (!canonRhs.isEmpty()) ->
+            allStrongUndefs.insert(canonRhs);
+            if (!isDefined(canonRhs)) unresolved.insert(canonRhs)
+          | _ -> void
+          }
         };
         for ((k, _) in directStrongUndefs.items(ctx)) {
           allStrongUndefs.insert(k.value);
@@ -7645,11 +8133,11 @@ class ElfLinker(
         })
       },
     );
-    globalDefDir = activeObjsById.mapReduce(
+    rawGlobalDefDir = activeObjsById.mapReduce(
       SKStore.SID::keyType,
       ElfGlobalCandFile::type,
       context,
-      SKStore.DirName::create("/filin_elf/global_defs/"),
+      SKStore.DirName::create("/filin_elf/raw_global_defs/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
@@ -7725,7 +8213,7 @@ class ElfLinker(
         },
       },
     );
-    globalDefErrors = globalDefDir.map(
+    globalDefErrors = rawGlobalDefDir.map(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
       context,
@@ -7779,6 +8267,100 @@ class ElfLinker(
         })
       },
     );
+    defSymDefsDir = configDir.map(
+      SKStore.SID::keyType,
+      ElfGlobalDefResult::castFile,
+      context,
+      SKStore.DirName::create("/filin_elf/defsym_defs/"),
+      (ctx, writer, _key, values) ~> {
+        cfg = values.first;
+        effDs = effectiveDefSyms(cfg.defSyms);
+        for ((symName, rhs) in effDs) {
+          resolveDefSymRhs(effDs, symName, rhs) match {
+          | DefSymConst(v) ->
+            writer.set(
+              SKStore.SID(symName),
+              ElfGlobalDefWinner(
+                "__defsym__",
+                -1,
+                kSHN_ABS,
+                kSTB_GLOBAL,
+                kSTT_NOTYPE,
+                kSTV_DEFAULT,
+                false,
+                false,
+                0,
+                v,
+              ),
+            )
+          | DefSymAlias(canonRhs) ->
+            rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+            | Some(w @ ElfGlobalDefWinner _) ->
+              writer.set(
+                SKStore.SID(symName),
+                ElfGlobalDefWinner(
+                  "__defsym__",
+                  w.symIdx,
+                  w.shndx,
+                  w.bind,
+                  w.symType,
+                  w.vis,
+                  w.isWeakOrCom,
+                  w.isCom,
+                  w.size,
+                  w.alignVal,
+                ),
+              )
+            | _ -> void
+            }
+          | DefSymCycle(_)
+          | DefSymUnsupportedExpr(_) ->
+            void
+          }
+        }
+      },
+    );
+    globalDefDir = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      ElfGlobalDefResult::castFile,
+      context,
+      Array[
+        (
+          asFileHandle(rawGlobalDefDir.dirName),
+          (
+            (ctx, writer, key, values) ~> {
+              overridden = configDir
+                .maybeGet(ctx, SKStore.SID("config"))
+                .map(cfg -> {
+                  found = false;
+                  for ((dsName, _) in cfg.defSyms) {
+                    if (dsName == key.value) {
+                      !found = true;
+                      break void
+                    }
+                  };
+                  found
+                })
+                .default(false);
+              if (!overridden) {
+                writer.set(key, ElfGlobalDefResult::castFile(values.first))
+              }
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(defSymDefsDir.dirName),
+          (
+            (_ctx, writer, key, values) ~> {
+              writer.set(key, ElfGlobalDefResult::castFile(values.first))
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/global_defs/"),
+    );
     gcRootSecsDir = activeObjsById.map(
       SKStore.SID::keyType,
       ElfObjSecRefFile::type,
@@ -7805,39 +8387,41 @@ class ElfLinker(
         })
       },
     );
-    isSharedDir = configDir.map(
-      SKStore.SID::keyType,
-      SKStore.IntFile::type,
-      context,
-      SKStore.DirName::create("/filin_elf/is_shared/"),
-      (_ctx, writer, _key, values) ~>
-        writer.set(
-          SKStore.SID("s"),
-          SKStore.IntFile(if (values.first.shared) 1 else 0),
-        )
-      ,
-    );
     sharedExportRootsDir = globalDefDir.map(
       SKStore.SID::keyType,
       ElfObjSecRefFile::type,
       context,
       SKStore.DirName::create("/filin_elf/shared_export_roots/"),
       (ctx, writer, key, values) ~> {
-        if (
-          isSharedDir
-            .maybeGet(ctx, SKStore.SID("s"))
-            .map(f -> f.value != 0)
-            .default(false)
-        ) {
-          values.first match {
-          | w @ ElfGlobalDefWinner _ ->
-            isHid = w.vis == kSTV_HIDDEN || w.vis == kSTV_INTERNAL;
-            if (!isHid && !w.isCom && w.shndx != kSHN_ABS) {
-              writer.set(key, ElfObjSecRefFile(w.objId, w.shndx))
+        configDir.maybeGet(ctx, SKStore.SID("config")).each(cfg -> {
+          if (elfHasCustomDynExports(cfg)) {
+            values.first match {
+            | w @ ElfGlobalDefWinner _ ->
+              if (
+                elfSymExportedToDynsym(cfg, key.value, w.vis) &&
+                !w.isCom &&
+                w.shndx != kSHN_ABS
+              ) {
+                if (w.objId == "__defsym__") {
+                  resolveDefSymName(cfg.defSyms, key.value) match {
+                  | Some(DefSymAlias(canonRhs)) ->
+                    rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+                    | Some(
+                      tw @ ElfGlobalDefWinner _,
+                    ) if (!tw.isCom && tw.shndx != kSHN_ABS) ->
+                      writer.set(key, ElfObjSecRefFile(tw.objId, tw.shndx))
+                    | _ -> void
+                    }
+                  | _ -> void
+                  }
+                } else {
+                  writer.set(key, ElfObjSecRefFile(w.objId, w.shndx))
+                }
+              }
+            | ElfGlobalDefDupErr _ -> void
             }
-          | ElfGlobalDefDupErr _ -> void
           }
-        }
+        })
       },
     );
     liveSecsFp = SKStore.FixpointDir::create(
@@ -7860,19 +8444,42 @@ class ElfLinker(
                 edges.push(ELKObj(ok.value))
               }
             } else {
-              if (cfg.shared) {
+              if (elfHasCustomDynExports(cfg)) {
                 for ((_, rs) in sharedExportRootsDir.items(ctx)) {
                   for (r in rs) edges.push(ELKSec(r.objId, r.secIdx))
                 }
-              } else {
-                globalDefDir.maybeGet(ctx, SKStore.SID(cfg.entry)) match {
+              };
+              addDefRoot = (snm: String) -> {
+                globalDefDir.maybeGet(ctx, SKStore.SID(snm)) match {
                 | Some(
                   w @ ElfGlobalDefWinner _,
                 ) if (!w.isCom && w.shndx != kSHN_ABS) ->
-                  edges.push(ELKSec(w.objId, w.shndx))
+                  if (w.objId == "__defsym__") {
+                    resolveDefSymName(cfg.defSyms, snm) match {
+                    | Some(DefSymAlias(canonRhs)) ->
+                      rawGlobalDefDir.maybeGet(
+                        ctx,
+                        SKStore.SID(canonRhs),
+                      ) match {
+                      | Some(
+                        tw @ ElfGlobalDefWinner _,
+                      ) if (!tw.isCom && tw.shndx != kSHN_ABS) ->
+                        edges.push(ELKSec(tw.objId, tw.shndx))
+                      | _ -> void
+                      }
+                    | _ -> void
+                    }
+                  } else {
+                    edges.push(ELKSec(w.objId, w.shndx))
+                  }
                 | _ -> void
                 }
               };
+              if (!cfg.shared) {
+                addDefRoot(cfg.entry)
+              };
+              cfg.initSym.each(addDefRoot);
+              cfg.finiSym.each(addDefRoot);
               for ((_, rs) in gcRootSecsDir.items(ctx)) {
                 for (r in rs) edges.push(ELKSec(r.objId, r.secIdx))
               }
@@ -7947,7 +8554,24 @@ class ElfLinker(
                       | Some(
                         def @ ElfGlobalDefWinner _,
                       ) if (!def.isCom && def.shndx != kSHN_ABS) ->
-                        edges.push(ELKSec(def.objId, def.shndx))
+                        if (def.objId == "__defsym__") {
+                          resolveDefSymName(cfg.defSyms, nm) match {
+                          | Some(DefSymAlias(canonRhs)) ->
+                            rawGlobalDefDir.maybeGet(
+                              ctx,
+                              SKStore.SID(canonRhs),
+                            ) match {
+                            | Some(
+                              tw @ ElfGlobalDefWinner _,
+                            ) if (!tw.isCom && tw.shndx != kSHN_ABS) ->
+                              edges.push(ELKSec(tw.objId, tw.shndx))
+                            | _ -> void
+                            }
+                          | _ -> void
+                          }
+                        } else {
+                          edges.push(ELKSec(def.objId, def.shndx))
+                        }
                       | _ -> void
                       };
                       if (!isEh) {
@@ -8733,6 +9357,153 @@ class ElfLinker(
             None(),
           ),
         ),
+        (
+          asFileHandle(configDir.dirName),
+          (
+            (ctx, writer, _key, values) ~> {
+              cfg = ElfLinkConfig::type(values.first);
+              if (cfg.defSyms.isEmpty()) return void;
+              names = mutable Vector<String>[];
+              vaddrs = mutable Vector<Int>[];
+              gotAddrs = mutable Vector<Int>[];
+              tpOffs = mutable Vector<Int>[];
+              gotTpAddrs = mutable Vector<Int>[];
+              pltVaddrs = mutable Vector<Int>[];
+              tlsOffs = mutable Vector<Int>[];
+              flags = mutable Vector<Int>[];
+              effDs = effectiveDefSyms(cfg.defSyms);
+              for ((symName, rhs) in effDs) {
+                symAttr = symLayoutAttrsDir.maybeGet(ctx, SKStore.SID(symName));
+                ga = symAttr.map(a -> a.gotAddr).default(0);
+                gta = symAttr.map(a -> a.gotTpAddr).default(0);
+                pv = symAttr.map(a -> a.pltVaddr).default(0);
+                isPreempt = symAttr.map(a -> a.isPreemptible).default(false);
+                resolveDefSymRhs(effDs, symName, rhs) match {
+                | DefSymConst(constVal) ->
+                  fl = kExpDefined.or(if (isPreempt) kExpPreemptible else 0);
+                  names.push(symName);
+                  vaddrs.push(constVal);
+                  gotAddrs.push(ga);
+                  tpOffs.push(0);
+                  gotTpAddrs.push(gta);
+                  pltVaddrs.push(pv);
+                  tlsOffs.push(0);
+                  flags.push(fl)
+                | DefSymAlias(canonRhs) ->
+                  rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+                  | Some(w @ ElfGlobalDefWinner _) ->
+                    rhsAttr = symLayoutAttrsDir.maybeGet(
+                      ctx,
+                      SKStore.SID(canonRhs),
+                    );
+                    effGa = if (ga != 0) {
+                      ga
+                    } else {
+                      rhsAttr.map(a -> a.gotAddr).default(0)
+                    };
+                    effGta = if (gta != 0) {
+                      gta
+                    } else {
+                      rhsAttr.map(a -> a.gotTpAddr).default(0)
+                    };
+                    effPv = if (pv != 0) {
+                      pv
+                    } else {
+                      rhsAttr.map(a -> a.pltVaddr).default(0)
+                    };
+                    effPreempt =
+                      isPreempt ||
+                      rhsAttr.map(a -> a.isPreemptible).default(false);
+                    isTls = w.symType == kSTT_TLS;
+                    isIfunc = w.symType == kSTT_GNU_IFUNC;
+                    fl = kExpDefined
+                      .or(if (isTls) kExpTls else 0)
+                      .or(if (effPreempt) kExpPreemptible else 0)
+                      .or(if (isIfunc) kExpIfunc else 0);
+                    if (w.shndx == kSHN_ABS) {
+                      names.push(symName);
+                      vaddrs.push(w.alignVal);
+                      gotAddrs.push(effGa);
+                      tpOffs.push(0);
+                      gotTpAddrs.push(effGta);
+                      pltVaddrs.push(effPv);
+                      tlsOffs.push(0);
+                      flags.push(fl)
+                    } else if (w.isCom) {
+                      cv = rhsAttr.map(a -> a.commonVaddr).default(0);
+                      names.push(symName);
+                      vaddrs.push(cv);
+                      gotAddrs.push(effGa);
+                      tpOffs.push(0);
+                      gotTpAddrs.push(effGta);
+                      pltVaddrs.push(effPv);
+                      tlsOffs.push(0);
+                      flags.push(fl)
+                    } else {
+                      symOff = if (w.symIdx >= 0) {
+                        lookupParsedElfObject(
+                          ctx,
+                          parsed,
+                          archiveParsed,
+                          w.objId,
+                        )
+                          .flatMap(ef ->
+                            if (w.symIdx < ef.obj.symbols.size()) {
+                              Some(ef.obj.symbols[w.symIdx].value)
+                            } else {
+                              None()
+                            }
+                          )
+                          .default(0)
+                      } else {
+                        0
+                      };
+                      secLayouts.maybeGet(ctx, SKStore.SID(w.objId)).each(sl -> {
+                        if (w.shndx >= 0 && w.shndx < sl.secVaddrs.size()) {
+                          v = sl.secVaddrs[w.shndx] + symOff;
+                          tOff = if (isTls && w.shndx < sl.secTlsOffs.size()) {
+                            sl.secTlsOffs[w.shndx] + symOff
+                          } else {
+                            0
+                          };
+                          tp = if (isTls) sl.tlsTpBase + tOff else 0;
+                          names.push(symName);
+                          vaddrs.push(v);
+                          gotAddrs.push(effGa);
+                          tpOffs.push(tp);
+                          gotTpAddrs.push(effGta);
+                          pltVaddrs.push(effPv);
+                          tlsOffs.push(tOff);
+                          flags.push(fl)
+                        }
+                      })
+                    }
+                  | _ -> void
+                  }
+                | DefSymCycle(_)
+                | DefSymUnsupportedExpr(_) ->
+                  void
+                }
+              };
+              if (!names.isEmpty()) {
+                writer.set(
+                  SKStore.SID("__defsym__"),
+                  ElfObjExportsFile(
+                    names.toArray(),
+                    vaddrs.toArray(),
+                    gotAddrs.toArray(),
+                    tpOffs.toArray(),
+                    gotTpAddrs.toArray(),
+                    pltVaddrs.toArray(),
+                    tlsOffs.toArray(),
+                    flags.toArray(),
+                  ),
+                )
+              }
+            },
+            None(),
+          ),
+        ),
       ],
       SKStore.DirName::create("/filin_elf/obj_exports/"),
     );
@@ -8749,12 +9520,17 @@ class ElfLinker(
               | ef @ ElfObjectFile _ ->
                 secLayouts.maybeGet(ctx, key).each(layout -> {
                   res = try {
+                    wrapSyms = configDir
+                      .maybeGet(ctx, SKStore.SID("config"))
+                      .map(c -> c.wrapSyms)
+                      .default(Array[]);
                     relocateElfObjectReactive(
                       ctx,
                       ef.rawBytes,
                       ef.obj,
                       layout,
                       objExports,
+                      wrapSyms,
                     )
                   } catch {
                   | exn -> ElfRelocatedErr(filinStatusFromExn(exn))
@@ -8775,12 +9551,17 @@ class ElfLinker(
               | ef @ ElfObjectFile _ ->
                 secLayouts.maybeGet(ctx, key).each(layout -> {
                   res = try {
+                    wrapSyms = configDir
+                      .maybeGet(ctx, SKStore.SID("config"))
+                      .map(c -> c.wrapSyms)
+                      .default(Array[]);
                     relocateElfObjectReactive(
                       ctx,
                       ef.rawBytes,
                       ef.obj,
                       layout,
                       objExports,
+                      wrapSyms,
                     )
                   } catch {
                   | exn -> ElfRelocatedErr(filinStatusFromExn(exn))
@@ -9560,18 +10341,10 @@ class ElfLinker(
   ): Array<String> {
     readThinArchiveMembers(archivePath) match {
     | Some(thinMembers) ->
-      for (pair in thinMembers) {
-        (memberRel, arr) = pair;
-        if (isLlvmBitcode(arr)) {
-          throw FallbackRequestedError(
-            `LLVM bitcode member '${memberRel}' in thin archive '${archivePath}'`,
-          )
-        }
-      };
       members = mutable Vector<String>[];
       for ((idx, pair) in thinMembers.items()) {
         (memberRel, arr) = pair;
-        if (isElf64Magic(arr)) {
+        if (isElf64Magic(arr) || isLlvmBitcode(arr)) {
           memberId = `${archivePath}#${idx}(${memberRel})`;
           members.push(memberId);
           if (wholeArchive) {
@@ -9590,18 +10363,10 @@ class ElfLinker(
     };
 
     rawMembers = readRegularArchiveMembers(archivePath);
-    for (pair in rawMembers) {
-      (memberName, arr) = pair;
-      if (isLlvmBitcode(arr)) {
-        throw FallbackRequestedError(
-          `LLVM bitcode member '${memberName}' in '${archivePath}'`,
-        )
-      }
-    };
     members = mutable Vector<String>[];
     for ((idx, pair) in rawMembers.items()) {
       (memberName, arr) = pair;
-      if (isElf64Magic(arr)) {
+      if (isElf64Magic(arr) || isLlvmBitcode(arr)) {
         memberId = `${archivePath}#${idx}(${memberName})`;
         members.push(memberId);
         if (wholeArchive) {
