@@ -1,0 +1,260 @@
+module alias T = SKTest;
+module alias R = SKRegex;
+
+module IncrementalRegexTests;
+
+@test
+fun test_match_set_inspect_and_replace_without_rematching(): void {
+  re = R.Regex::mustCompile("(\\w+)=(\\d+)");
+  text = "a=10, b=20, c=30";
+
+  // Single pass discovery.
+  ms = re.matches(text);
+  T.expectEq(ms.size(), 3);
+  T.expectFalse(ms.isEmpty());
+
+  T.expectEq(ms.get(0).span(), R.Span(0, 4));
+  T.expectEq(ms.get(0).group(1), Some("a"));
+  T.expectEq(ms.get(0).group(2), Some("10"));
+
+  T.expectEq(ms.get(1).span(), R.Span(6, 10));
+  T.expectEq(ms.get(1).group(1), Some("b"));
+  T.expectEq(ms.get(1).group(2), Some("20"));
+
+  T.expectEq(ms.get(2).span(), R.Span(12, 16));
+  T.expectEq(ms.get(2).group(1), Some("c"));
+  T.expectEq(ms.get(2).group(2), Some("30"));
+
+  // Multiple replacements and split directly from the cached MatchSet.
+  T.expectEq(ms.replaceFirst("$1:$2"), "a:10, b=20, c=30");
+  T.expectEq(ms.replaceN("$1:$2", 0), "a=10, b=20, c=30");
+  T.expectEq(ms.replaceN("$1:$2", 2), "a:10, b:20, c=30");
+  T.expectEq(ms.replaceN("$1:$2", 10), "a:10, b:20, c:30");
+  T.expectEq(ms.replaceAll("${2}->$1 ($$)"), "10->a ($), 20->b ($), 30->c ($)");
+  T.expectEq(
+    ms.replaceAllWith(m -> {
+      k = m.group(1).fromSome();
+      v = m.group(2).fromSome().toInt();
+      `${k}=${v * 2}`
+    }),
+    "a=20, b=40, c=60",
+  );
+
+  // Selective replacement: only replace entries whose value >= 20.
+  T.expectEq(
+    ms.replaceSome(m -> {
+      v = m.group(2).fromSome().toInt();
+      if (v >= 20) {
+        Some(`${m.group(1).fromSome()}=BIG`)
+      } else {
+        None()
+      }
+    }),
+    "a=10, b=BIG, c=BIG",
+  );
+
+  // Split and splitN using the same MatchSet.
+  T.expectEq(ms.split(), Array["", ", ", ", ", ""]);
+  T.expectEq(ms.splitN(0), Array[]);
+  T.expectEq(ms.splitN(1), Array[text]);
+  T.expectEq(ms.splitN(2), Array["", ", b=20, c=30"]);
+  T.expectEq(ms.splitN(3), Array["", ", ", ", c=30"]);
+  T.expectEq(ms.splitN(10), Array["", ", ", ", ", ""]);
+}
+
+@test
+fun test_streaming_nfa_across_chunk_boundaries(): void {
+  re = R.Regex::mustCompile("foo\\d+bar");
+
+  // Feed 1 character at a time.
+  st = re.start();
+  for (ch in "xxfoo1234barzz".getIter()) {
+    !st = st.feed(ch.toString());
+  };
+  T.expectTrue(st.finish().isMatch());
+
+  // Non-matching stream.
+  st2 = re.start().feed("foo12").feed("baz").finish();
+  T.expectFalse(st2.isMatch());
+
+  // Anchors across chunk boundaries: ^, $, \b.
+  anchored = R.Regex::mustCompile("^hello\\b world$");
+  st3 = anchored.start().feed("hel").feed("lo").feed(" wor").feed("ld");
+  T.expectFalse(st3.isMatch()); // $ not satisfied before finish()
+  T.expectTrue(st3.finish().isMatch());
+
+  // \b across chunk boundary ("cat" followed by "s" in next chunk).
+  wb = R.Regex::mustCompile("\\bcat\\b");
+  st4 = wb.start().feed("the cat").feed("s").finish();
+  T.expectFalse(st4.isMatch());
+
+  st5 = wb.start().feed("the cat").feed("!").finish();
+  T.expectTrue(st5.isMatch());
+}
+
+@test
+fun test_chunked_matcher_cutoff_and_replace(): void {
+  re = R.Regex::mustCompile("TODO:\\s*(\\w+)");
+  chunks = Array[
+    "line 0: ok\n",
+    "line 1: TODO: alpha\n",
+    "line 2: ok\n",
+    "line 3: TODO: beta\n",
+    "line 4: ok\n",
+  ];
+
+  cm = re.chunked(chunks);
+  T.expectTrue(cm.isMatch());
+  all = cm.allMatches();
+  T.expectEq(all.size(), 2);
+  T.expectEq(all[0].group(1), Some("alpha"));
+  T.expectEq(all[1].group(1), Some("beta"));
+
+  // Verify global byte offsets match full-text search.
+  fullMatches = re.findAll(cm.text());
+  T.expectEq(all.size(), fullMatches.size());
+  for (i in Range(0, all.size())) {
+    T.expectEq(all[i].span(), fullMatches[i].span());
+    T.expectEq(all[i].matched(), fullMatches[i].matched());
+  };
+
+  // Replace without re-matching.
+  T.expectEq(
+    cm.replaceAll("DONE($1)"),
+    "line 0: ok\nline 1: DONE(alpha)\nline 2: ok\nline 3: DONE(beta)\nline 4: ok\n",
+  );
+
+  // Selective replace on chunked matcher.
+  T.expectEq(
+    cm.replaceSome(m ->
+      if (m.group(1) == Some("beta")) Some("DONE(beta)") else None()
+    ),
+    "line 0: ok\nline 1: TODO: alpha\nline 2: ok\nline 3: DONE(beta)\nline 4: ok\n",
+  );
+
+  // Edit chunk 2: exitState is unchanged (hasMatched is already true after chunk 1),
+  // so cutoff stops immediately after rescanning only 1 chunk!
+  (cm2, rescanned) = cm.updateChunk(2, "line 2: TODO: gamma\n");
+  T.expectEq(rescanned, 1);
+  T.expectEq(cm2.allMatches().size(), 3);
+  T.expectEq(cm2.allMatches()[1].group(1), Some("gamma"));
+
+  // Verify global offsets after edit still match full-text search.
+  full2 = re.findAll(cm2.text());
+  all2 = cm2.allMatches();
+  T.expectEq(all2.size(), full2.size());
+  for (i in Range(0, all2.size())) {
+    T.expectEq(all2[i].span(), full2[i].span());
+  };
+
+  // Insert an independent line in the middle: only the new chunk is scanned.
+  (cmIns, insRescanned) = cm2.insertChunk(3, "line 2.5: TODO: delta\n");
+  T.expectEq(insRescanned, 1);
+  T.expectEq(cmIns.allMatches().size(), 4);
+  T.expectEq(cmIns.allMatches()[2].group(1), Some("delta"));
+
+  // Remove that independent line: 0 chunks need rescanning!
+  (cmRem, remRescanned) = cmIns.removeChunk(3);
+  T.expectEq(remRescanned, 0);
+  T.expectEq(cmRem.allMatches().size(), 3);
+  T.expectEq(cmRem.text(), cm2.text());
+}
+
+@test
+fun test_chunked_matcher_cross_chunk_is_match(): void {
+  re = R.Regex::mustCompile("BEGIN(.*)END");
+  cm = re.chunked(Array["aaa ", "BEGIN middle ", "still ", "END zzz"]);
+  T.expectTrue(cm.isMatch());
+
+  // Cross-chunk match is captured with exact global offsets and group content.
+  all = cm.allMatches();
+  T.expectEq(all.size(), 1);
+  T.expectEq(all[0].span(), R.Span(4, 26));
+  T.expectEq(all[0].matched(), "BEGIN middle still END");
+  T.expectEq(all[0].group(1), Some(" middle still "));
+  T.expectEq(cm.replaceAll("[$1]"), "aaa [ middle still ] zzz");
+
+  // Editing an unrelated preceding chunk stops immediately via NFA cutoff.
+  (cmEdit0, rescanned0) = cm.updateChunk(0, "bbb ");
+  T.expectEq(rescanned0, 1);
+  T.expectEq(cmEdit0.replaceAll("[$1]"), "bbb [ middle still ] zzz");
+
+  // Remove "END" from chunk 3 -> cross-chunk match disappears.
+  (cm2, _) = cm.updateChunk(3, "nope zzz");
+  T.expectFalse(cm2.isMatch());
+  T.expectEq(cm2.allMatches().size(), 0);
+  T.expectEq(cm2.replaceAll("X"), cm2.text());
+
+  // Restore "END" in chunk 3 -> cross-chunk match reappears with exact spans.
+  (cm3, _) = cm2.updateChunk(3, "ok END!");
+  T.expectTrue(cm3.isMatch());
+  T.expectEq(cm3.allMatches().size(), 1);
+  T.expectEq(cm3.allMatches()[0].matched(), "BEGIN middle still ok END");
+  T.expectEq(cm3.replaceAll("DONE"), "aaa DONE!");
+
+  // Insert and remove chunks across a cross-chunk match.
+  (cm4, _) = cm2.insertChunk(3, "END ");
+  T.expectTrue(cm4.isMatch());
+  T.expectEq(cm4.replaceAll("DONE"), "aaa DONE nope zzz");
+  (cm5, _) = cm4.removeChunk(3);
+  T.expectFalse(cm5.isMatch());
+  T.expectEq(cm5.allMatches().size(), 0);
+}
+
+@test
+fun test_review_regressions_boundary_empty_budget_overflow_case_cutoff(): void {
+  // 1. Boundary assertions across chunk boundaries (\b, (?m)^).
+  reWord = R.Regex::mustCompile("\\bcat");
+  cmWord = reWord.chunked(Array["x", "cat"]);
+  T.expectFalse(cmWord.isMatch());
+  T.expectEq(cmWord.allMatches().size(), 0);
+
+  reLine = R.Regex::mustCompile("(?m)^b");
+  cmLine = reLine.chunked(Array["a\n", "b"]);
+  T.expectTrue(cmLine.isMatch());
+  T.expectEq(cmLine.allMatches().size(), 1);
+  T.expectEq(cmLine.allMatches()[0].start(), 2);
+  T.expectEq(cmLine.allMatches()[0].end(), 3);
+
+  // 2. No duplicate empty matches at chunk boundaries; 0-chunk empty match.
+  reEmpty = R.Regex::mustCompile("");
+  cmEmpty = reEmpty.chunked(Array["a", "b"]);
+  T.expectEq(cmEmpty.replaceAll("-"), "-a-b-");
+
+  reZero = R.Regex::mustCompile("^$");
+  cmZero = reZero.chunked(Array[]);
+  T.expectTrue(cmZero.isMatch());
+  T.expectEq(cmZero.allMatches().size(), 1);
+  T.expectEq(cmZero.replaceAll("X"), "X");
+
+  // 3. Global instruction budget rejects nested repetition blowup.
+  T.expectTrue(R.Regex::compile("(?:(?:a{1000}){1000}){1000}").isFailure());
+
+  // 4. Decimal overflow in quantifiers and replacement $N.
+  T.expectTrue(R.Regex::compile("a{9223372036854775808,1}").isFailure());
+  T.expectTrue(R.Regex::compile("a{18446744073709551616}").isFailure());
+  reRep = R.Regex::mustCompile("(a)");
+  T.expectEq(reRep.replaceAll("a", "$18446744073709551616"), "");
+
+  // 5. Monotone owner & span slicing on many single-char chunks.
+  reA = R.Regex::mustCompile("a");
+  manyA = reA.chunked(Array::fill(100, "a"));
+  T.expectEq(manyA.allMatches().size(), 100);
+
+  // 6. Case-insensitive negated POSIX class (?i)[[:^lower:]].
+  reNegPosix = R.Regex::mustCompile("(?i)[[:^lower:]]");
+  T.expectFalse(reNegPosix.isMatch("a"));
+  T.expectFalse(reNegPosix.isMatch("A"));
+  T.expectTrue(reNegPosix.isMatch("1"));
+
+  // 7. Flipping match presence in chunk 0 still cuts off NFA propagation.
+  reCutoff = R.Regex::mustCompile("needle");
+  chunks = Array::fillBy(20, i -> if (i == 0) "needle " else "plain ");
+  cmCut = reCutoff.chunked(chunks);
+  T.expectTrue(cmCut.isMatch());
+  (cmCut2, rescanned) = cmCut.updateChunk(0, "none ");
+  T.expectFalse(cmCut2.isMatch());
+  T.expectTrue(rescanned <= 2);
+}
+
+module end;

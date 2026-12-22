@@ -1,0 +1,547 @@
+module SKRegex;
+
+fun charUtf8Len(ch: Char): Int {
+  code = ch.code();
+  if (code < 0x80) {
+    1
+  } else if (code < 0x800) {
+    2
+  } else if (code < 0x10000) {
+    3
+  } else {
+    4
+  }
+}
+
+fun decodeText(text: String): (Array<Char>, Array<Int>) {
+  chars = mutable Vector[];
+  offsets = mutable Vector[];
+  bytePos = 0;
+  for (ch in text.getIter()) {
+    offsets.push(bytePos);
+    chars.push(ch);
+    !bytePos = bytePos + charUtf8Len(ch);
+  };
+  offsets.push(bytePos);
+  (chars.toArray(), offsets.toArray())
+}
+
+fun sliceUtf8(text: String, start: Int, end: Int): String {
+  if (start >= end) {
+    return "";
+  };
+  String::fromUtf8(text.bytes().slice(start, end).toArray())
+}
+
+fun checkAssertion(
+  kind: Assertion,
+  prevChar: ?Char,
+  nextChar: ?Char,
+  atStart: Bool,
+  atEnd: Bool,
+): Bool {
+  kind match {
+  | AssertStartText() -> atStart
+  | AssertEndText() -> atEnd
+  | AssertStartLine() -> atStart || prevChar == Some('\n')
+  | AssertEndLine() -> atEnd || nextChar == Some('\n')
+  | AssertWordBoundary() ->
+    prevWord = prevChar.maybe(false, isWordChar);
+    nextWord = nextChar.maybe(false, isWordChar);
+    prevWord != nextWord
+  | AssertNotWordBoundary() ->
+    prevWord = prevChar.maybe(false, isWordChar);
+    nextWord = nextChar.maybe(false, isWordChar);
+    prevWord == nextWord
+  }
+}
+
+// Immutable, Orderable NFA state for streaming and chunked incremental matching.
+class NfaState(
+  active: Array<Int>,
+  prevChar: ?Char,
+  atStart: Bool,
+  hasMatched: Bool,
+) uses Orderable {
+  static fun initial(): NfaState {
+    NfaState(Array[0], None(), true, false)
+  }
+
+  fun isMatch(): Bool {
+    this.hasMatched
+  }
+}
+
+// Feed a chunk of text into a streaming NFA state (unanchored search).
+// When `seedAlways` is true, PC 0 continues to be seeded even after a match
+// has already been seen so `active` accurately tracks any in-flight partial
+// matches crossing chunk boundaries.
+fun nfaFeed(
+  prog: Program,
+  state: NfaState,
+  chunk: String,
+  seedAlways: Bool = false,
+): NfaState {
+  insts = prog.insts;
+  nInsts = insts.size();
+  active = state.active;
+  prevChar = state.prevChar;
+  atStart = state.atStart;
+  hasMatched = state.hasMatched;
+
+  // Reuse generation arrays across characters in this chunk.
+  closureMark = Array::mfill(nInsts, 0);
+  nextMark = Array::mfill(nInsts, 0);
+  gen = 0;
+
+  for (ch in chunk.getIter()) {
+    !gen = gen + 1;
+    // Epsilon-closure before consuming `ch`.
+    stack = mutable Vector[];
+    closure = mutable Vector[];
+    // Push existing active PCs and (if not yet matched, or `seedAlways`) a fresh start at PC 0.
+    for (pc in active) {
+      if (closureMark[pc] != gen) {
+        closureMark.set(pc, gen);
+        stack.push(pc);
+      };
+    };
+    if (
+      (seedAlways || !hasMatched) &&
+      (!prog.anchoredStart || atStart) &&
+      closureMark[0] != gen
+    ) {
+      closureMark.set(0, gen);
+      stack.push(0);
+    };
+
+    while (!stack.isEmpty()) {
+      pc = stack.pop();
+      insts[pc] match {
+      | SplitInst(a, b) ->
+        if (closureMark[b] != gen) {
+          closureMark.set(b, gen);
+          stack.push(b);
+        };
+        if (closureMark[a] != gen) {
+          closureMark.set(a, gen);
+          stack.push(a);
+        }
+      | JmpInst(target) ->
+        if (closureMark[target] != gen) {
+          closureMark.set(target, gen);
+          stack.push(target);
+        }
+      | SaveInst(_) ->
+        nxt = pc + 1;
+        if (closureMark[nxt] != gen) {
+          closureMark.set(nxt, gen);
+          stack.push(nxt);
+        }
+      | AssertInst(kind) ->
+        if (checkAssertion(kind, prevChar, Some(ch), atStart, false)) {
+          nxt = pc + 1;
+          if (closureMark[nxt] != gen) {
+            closureMark.set(nxt, gen);
+            stack.push(nxt);
+          };
+        }
+      | MatchInst() -> !hasMatched = true
+      | _ -> closure.push(pc)
+      };
+    };
+
+    // Consume `ch` from closure PCs.
+    nextPcs = mutable Vector[];
+    for (pc in closure) {
+      matched = insts[pc] match {
+      | CharInst(c, ci) -> charsEqual(ch, c, ci)
+      | ClassInst(cls, ci) -> cls.matches(ch, ci)
+      | AnyInst(dotAll) -> dotAll || ch != '\n'
+      | _ -> false
+      };
+      if (matched) {
+        nxt = pc + 1;
+        if (nextMark[nxt] != gen) {
+          nextMark.set(nxt, gen);
+          nextPcs.push(nxt);
+        };
+      };
+    };
+
+    !active = nextPcs.sorted().toArray();
+    !prevChar = Some(ch);
+    !atStart = false;
+  };
+
+  NfaState(active, prevChar, atStart, hasMatched)
+}
+
+// Finalize a streaming NFA state at end-of-input (evaluates $, \z, \b, etc.).
+fun nfaFinish(prog: Program, state: NfaState): NfaState {
+  if (state.hasMatched) {
+    return state;
+  };
+  insts = prog.insts;
+  nInsts = insts.size();
+  mark = Array::mfill(nInsts, false);
+  stack = mutable Vector[];
+  for (pc in state.active) {
+    if (!mark[pc]) {
+      mark.set(pc, true);
+      stack.push(pc);
+    };
+  };
+  if ((!prog.anchoredStart || state.atStart) && !mark[0]) {
+    mark.set(0, true);
+    stack.push(0);
+  };
+  hasMatched = false;
+  while (!stack.isEmpty()) {
+    pc = stack.pop();
+    insts[pc] match {
+    | SplitInst(a, b) ->
+      if (!mark[b]) {
+        mark.set(b, true);
+        stack.push(b);
+      };
+      if (!mark[a]) {
+        mark.set(a, true);
+        stack.push(a);
+      }
+    | JmpInst(target) ->
+      if (!mark[target]) {
+        mark.set(target, true);
+        stack.push(target);
+      }
+    | SaveInst(_) ->
+      nxt = pc + 1;
+      if (!mark[nxt]) {
+        mark.set(nxt, true);
+        stack.push(nxt);
+      }
+    | AssertInst(kind) ->
+      if (checkAssertion(kind, state.prevChar, None(), state.atStart, true)) {
+        nxt = pc + 1;
+        if (!mark[nxt]) {
+          mark.set(nxt, true);
+          stack.push(nxt);
+        };
+      }
+    | MatchInst() ->
+      !hasMatched = true;
+      break void
+    | _ -> void
+    };
+  };
+  NfaState(state.active, state.prevChar, state.atStart, hasMatched)
+}
+
+private class Thread(pc: Int, slots: Array<Int>)
+
+private fun addThread(
+  prog: Program,
+  list: mutable Vector<Thread>,
+  visited: mutable Array<Int>,
+  gen: Int,
+  startPc: Int,
+  startSlots: Array<Int>,
+  bytePos: Int,
+  prevChar: ?Char,
+  nextChar: ?Char,
+  atStart: Bool,
+  atEnd: Bool,
+): void {
+  stack = mutable Vector[Thread(startPc, startSlots)];
+  while (!stack.isEmpty()) {
+    cur = stack.pop();
+    pc = cur.pc;
+    if (visited[pc] == gen) {
+      continue;
+    };
+    visited.set(pc, gen);
+    prog.insts[pc] match {
+    | JmpInst(target) -> stack.push(Thread(target, cur.slots))
+    | SplitInst(first, second) ->
+      // Push `second` first so `first` is popped first (leftmost-first priority).
+      stack.push(Thread(second, cur.slots));
+      stack.push(Thread(first, cur.slots))
+    | SaveInst(slot) ->
+      updated = cur.slots.clone();
+      updated.set(slot, bytePos);
+      stack.push(Thread(pc + 1, updated.chill()))
+    | AssertInst(kind) ->
+      if (checkAssertion(kind, prevChar, nextChar, atStart, atEnd)) {
+        stack.push(Thread(pc + 1, cur.slots));
+      }
+    | _ -> list.push(cur)
+    };
+  }
+}
+
+private fun findLiteralPrefixAt(
+  chars: Array<Char>,
+  prefix: Array<Char>,
+  from: Int,
+): ?Int {
+  n = chars.size();
+  pLen = prefix.size();
+  if (pLen == 0) {
+    return Some(from);
+  };
+  limit = n - pLen;
+  first = prefix[0];
+  i = from;
+  while (i <= limit) {
+    if (chars[i] == first) {
+      matched = true;
+      for (j in Range(1, pLen)) {
+        if (chars[i + j] != prefix[j]) {
+          !matched = false;
+          break void;
+        };
+      };
+      if (matched) {
+        return Some(i);
+      };
+    };
+    !i = i + 1;
+  };
+  None()
+}
+
+// PikeVM leftmost-first search starting at `startCharIdx` within `chars`.
+// Returns `(matchEndCharIdx, slots)` where `slots` holds
+// UTF-8 byte offsets (or -1 for unmatched capture groups).
+fun pikeFindAt(
+  prog: Program,
+  chars: Array<Char>,
+  byteOffsets: Array<Int>,
+  startCharIdx: Int,
+  baseByteOffset: Int = 0,
+  textAtStart: Bool = true,
+  textAtEnd: Bool = true,
+  extPrevChar: ?Char = None(),
+  extNextChar: ?Char = None(),
+): ?(Int, Array<Int>) {
+  n = chars.size();
+  if (startCharIdx > n) {
+    return None();
+  };
+  if (prog.anchoredStart && (!textAtStart || startCharIdx > 0)) {
+    return None();
+  };
+  nInsts = prog.insts.size();
+  emptySlots = Array::fill(prog.numSlots(), -1);
+  visited = Array::mfill(nInsts, 0);
+  gen = 0;
+
+  curList: mutable Vector<Thread> = mutable Vector[];
+  nextList: mutable Vector<Thread> = mutable Vector[];
+  bestSlots: ?Array<Int> = None();
+  bestEndChar = -1;
+
+  i = startCharIdx;
+  while (i <= n) {
+    // Fast-skip using literal prefix when no threads are in flight.
+    if (
+      bestSlots is None() &&
+      curList.isEmpty() &&
+      !prog.literalPrefix.isEmpty()
+    ) {
+      if (prog.anchoredStart) {
+        // Anchored at start: prefix must match right at position 0.
+        if (i > 0) {
+          break void;
+        };
+        findLiteralPrefixAt(chars, prog.literalPrefix, 0) match {
+        | Some(0) -> void
+        | _ -> break void
+        };
+      } else {
+        findLiteralPrefixAt(chars, prog.literalPrefix, i) match {
+        | Some(nextIdx) -> !i = nextIdx
+        | None() -> break void
+        };
+      };
+    };
+
+    prevChar = if (i > 0) Some(chars[i - 1]) else extPrevChar;
+    nextChar = if (i < n) Some(chars[i]) else extNextChar;
+    atStart = textAtStart && i == 0;
+    atEnd = textAtEnd && i == n;
+    bytePos = baseByteOffset + byteOffsets[i];
+
+    // If no match has been found yet, seed a new leftmost-first attempt at `i`
+    // (for anchored patterns, only at position 0 when `textAtStart` is true).
+    if (bestSlots is None() && (!prog.anchoredStart || atStart)) {
+      !gen = gen + 1;
+      // Preserve existing visited PCs from `curList` so earlier threads keep priority.
+      for (t in curList) {
+        visited.set(t.pc, gen);
+      };
+      addThread(
+        prog,
+        curList,
+        visited,
+        gen,
+        0,
+        emptySlots,
+        bytePos,
+        prevChar,
+        nextChar,
+        atStart,
+        atEnd,
+      );
+    };
+
+    if (curList.isEmpty()) {
+      if (bestSlots is Some(_) || prog.anchoredStart) {
+        break void;
+      };
+      !i = i + 1;
+      continue;
+    };
+
+    !gen = gen + 1;
+    nextList.clear();
+
+    nextPrevChar = nextChar;
+    nextNextChar = if (i + 1 < n) Some(chars[i + 1]) else extNextChar;
+    nextAtStart = false;
+    nextAtEnd = textAtEnd && (i + 1 == n);
+    nextBytePos = if (i < n) baseByteOffset + byteOffsets[i + 1] else bytePos;
+
+    for (t in curList) {
+      prog.insts[t.pc] match {
+      | MatchInst() ->
+        !bestSlots = Some(t.slots);
+        !bestEndChar = i;
+        // All later threads in `curList` have strictly lower priority.
+        break void
+      | CharInst(c, ci) ->
+        if (i < n && charsEqual(chars[i], c, ci)) {
+          addThread(
+            prog,
+            nextList,
+            visited,
+            gen,
+            t.pc + 1,
+            t.slots,
+            nextBytePos,
+            nextPrevChar,
+            nextNextChar,
+            nextAtStart,
+            nextAtEnd,
+          );
+        }
+      | ClassInst(cls, ci) ->
+        if (i < n && cls.matches(chars[i], ci)) {
+          addThread(
+            prog,
+            nextList,
+            visited,
+            gen,
+            t.pc + 1,
+            t.slots,
+            nextBytePos,
+            nextPrevChar,
+            nextNextChar,
+            nextAtStart,
+            nextAtEnd,
+          );
+        }
+      | AnyInst(dotAll) ->
+        if (i < n && (dotAll || chars[i] != '\n')) {
+          addThread(
+            prog,
+            nextList,
+            visited,
+            gen,
+            t.pc + 1,
+            t.slots,
+            nextBytePos,
+            nextPrevChar,
+            nextNextChar,
+            nextAtStart,
+            nextAtEnd,
+          );
+        }
+      | _ -> void
+      };
+    };
+
+    tmp = curList;
+    !curList = nextList;
+    !nextList = tmp;
+    !i = i + 1;
+  };
+
+  bestSlots.map(slots -> (bestEndChar, slots))
+}
+
+fun slotsToMatch(
+  text: String,
+  slots: Array<Int>,
+  groupNames: Array<(String, Int)> = Array[],
+  baseByteOffset: Int = 0,
+): Match {
+  numGroups = slots.size() / 2;
+  spans: mutable Vector<?Span> = mutable Vector[];
+  for (g in Range(0, numGroups)) {
+    s = slots[g * 2];
+    e = slots[g * 2 + 1];
+    if (s >= 0 && e >= s) {
+      spans.push(Some(Span(s, e)));
+    } else {
+      spans.push(None());
+    };
+  };
+  Match(text, spans.toArray(), groupNames, baseByteOffset)
+}
+
+fun pikeFindAll(
+  prog: Program,
+  text: String,
+  baseByteOffset: Int = 0,
+  textAtStart: Bool = true,
+  textAtEnd: Bool = true,
+  extPrevChar: ?Char = None(),
+  extNextChar: ?Char = None(),
+): Array<Match> {
+  (chars, byteOffsets) = decodeText(text);
+  n = chars.size();
+  matches = mutable Vector[];
+  pos = 0;
+  while (pos <= n) {
+    pikeFindAt(
+      prog,
+      chars,
+      byteOffsets,
+      pos,
+      baseByteOffset,
+      textAtStart,
+      textAtEnd,
+      extPrevChar,
+      extNextChar,
+    ) match {
+    | None() -> break void
+    | Some((endChar, slots)) ->
+      matches.push(slotsToMatch(text, slots, prog.groupNames, baseByteOffset));
+      startByte = slots[0];
+      endByte = slots[1];
+      if (endByte == startByte) {
+        // Zero-length match: advance by one character to avoid infinite loops.
+        if (endChar >= n) {
+          break void;
+        };
+        !pos = endChar + 1;
+      } else {
+        !pos = endChar;
+      }
+    };
+  };
+  matches.toArray()
+}
+
+module end;

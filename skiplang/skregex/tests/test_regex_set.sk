@@ -1,0 +1,48 @@
+module alias T = SKTest;
+module alias R = SKRegex;
+
+module RegexSetTests;
+
+@test
+fun test_regex_set_single_pass(): void {
+  set = R.RegexSet::mustCompile(
+    Array["^ERROR:", "\\bwarn(ing)?\\b", "code=\\d{3}", "(?i)timeout$"],
+  );
+  T.expectEq(set.size(), 4);
+  T.expectFalse(set.isEmpty());
+
+  m1 = set.matches("ERROR: request failed code=504 TIMEOUT");
+  T.expectTrue(m1.isMatched());
+  T.expectEq(m1.indices(), Array[0, 2, 3]);
+  T.expectEq(m1.count(), 3);
+  T.expectTrue(m1.matched(0));
+  T.expectFalse(m1.matched(1));
+  T.expectTrue(m1.matched(2));
+  T.expectTrue(m1.matched(3));
+
+  m2 = set.matches("just a warning");
+  T.expectEq(m2.indices(), Array[1]);
+
+  m3 = set.matches("all good");
+  T.expectFalse(m3.isMatched());
+  T.expectEq(m3.indices(), Array[]);
+  T.expectFalse(set.isMatch("all good"));
+}
+
+@test
+fun test_regex_set_streaming_and_empty(): void {
+  empty = R.RegexSet::mustCompile(Array[]);
+  T.expectTrue(empty.isEmpty());
+  T.expectFalse(empty.isMatch("anything"));
+
+  set = R.RegexSet::mustCompile(Array["foo\\d+bar", "^start", "end$"]);
+  st = set.start().feed("start ").feed("foo42").feed("bar ").feed("end");
+  // "end$" not satisfied until finish().
+  T.expectEq(st.matches().indices(), Array[0, 1]);
+  T.expectEq(st.finish().matches().indices(), Array[0, 1, 2]);
+
+  // Compile error in any pattern fails the set.
+  T.expectTrue(R.RegexSet::compile(Array["ok", "(bad"]).isFailure());
+}
+
+module end;

@@ -1,0 +1,798 @@
+module SKRegex;
+
+// Half-open UTF-8 byte range [start, end).
+value class Span(start: Int, end: Int) uses Orderable, Show {
+  fun length(): Int {
+    this.end - this.start
+  }
+
+  fun isEmpty(): Bool {
+    this.start >= this.end
+  }
+
+  fun slice(text: String): String {
+    sliceUtf8(text, this.start, this.end)
+  }
+
+  fun toString(): String {
+    `${this.start}..${this.end}`
+  }
+}
+
+// Single regex match with its full span (group 0) and optional capture groups.
+// `baseOffset` allows matches inside a chunk to carry global document byte
+// offsets while still slicing cleanly into the chunk's `text`.
+class Match(
+  text: String,
+  groups: Array<?Span>,
+  groupNames: Array<(String, Int)> = Array[],
+  baseOffset: Int = 0,
+) uses Orderable, Show {
+  fun span(): Span {
+    this.groups[0].fromSome()
+  }
+
+  fun start(): Int {
+    this.span().start
+  }
+
+  fun end(): Int {
+    this.span().end
+  }
+
+  fun length(): Int {
+    this.span().length()
+  }
+
+  fun matched(): String {
+    sp = this.span();
+    sliceUtf8(this.text, sp.start - this.baseOffset, sp.end - this.baseOffset)
+  }
+
+  fun groupCount(): Int {
+    this.groups.size() - 1
+  }
+
+  fun groupSpan(index: Int): ?Span {
+    if (index < 0 || index >= this.groups.size()) {
+      None()
+    } else {
+      this.groups[index]
+    }
+  }
+
+  fun group(index: Int): ?String {
+    this.groupSpan(index).map(sp ->
+      sliceUtf8(this.text, sp.start - this.baseOffset, sp.end - this.baseOffset)
+    )
+  }
+
+  fun namedSpan(name: String): ?Span {
+    lookupGroupName(this.groupNames, name).flatMap(idx -> this.groupSpan(idx))
+  }
+
+  fun named(name: String): ?String {
+    lookupGroupName(this.groupNames, name).flatMap(idx -> this.group(idx))
+  }
+
+  // Expand a replacement template supporting $0, $1..$N, ${1}..${N},
+  // $name, ${name}, and $$.
+  fun expand(template: String): String {
+    chars = template.chars().toArray();
+    n = chars.size();
+    parts = mutable Vector[];
+    buf = mutable Vector[];
+    i = 0;
+    while (i < n) {
+      ch = chars[i];
+      if (ch == '$' && i + 1 < n) {
+        next = chars[i + 1];
+        if (next == '$') {
+          buf.push('$');
+          !i = i + 2;
+        } else if (next == '{') {
+          // Parse ${digits} or ${name}
+          j = i + 2;
+          while (j < n && chars[j] != '}') {
+            !j = j + 1;
+          };
+          if (j > i + 2 && j < n && chars[j] == '}') {
+            key = String::fromChars(chars.slice(i + 2, j));
+            val = key.toIntOption() match {
+            | Some(num) -> this.group(num)
+            | None() -> this.named(key)
+            };
+            if (!buf.isEmpty()) {
+              parts.push(String::fromChars(buf.toArray()));
+              buf.clear();
+            };
+            val match {
+            | Some(s) -> parts.push(s)
+            | None() -> void
+            };
+            !i = j + 1;
+          } else {
+            buf.push('$');
+            !i = i + 1;
+          };
+        } else if (next.code() >= 48 && next.code() <= 57) {
+          j = i + 1;
+          num = 0;
+          overflow = false;
+          while (j < n && chars[j].code() >= 48 && chars[j].code() <= 57) {
+            if (num > 1000000000) {
+              !overflow = true;
+            } else {
+              !num = num * 10 + (chars[j].code() - 48);
+            };
+            !j = j + 1;
+          };
+          if (!buf.isEmpty()) {
+            parts.push(String::fromChars(buf.toArray()));
+            buf.clear();
+          };
+          if (!overflow) {
+            this.group(num) match {
+            | Some(s) -> parts.push(s)
+            | None() -> void
+            };
+          };
+          !i = j;
+        } else if (isIdentStart(next)) {
+          j = i + 1;
+          while (j < n && isIdentCont(chars[j])) {
+            !j = j + 1;
+          };
+          name = String::fromChars(chars.slice(i + 1, j));
+          if (!buf.isEmpty()) {
+            parts.push(String::fromChars(buf.toArray()));
+            buf.clear();
+          };
+          this.named(name) match {
+          | Some(s) -> parts.push(s)
+          | None() -> void
+          };
+          !i = j;
+        } else {
+          buf.push('$');
+          !i = i + 1;
+        };
+      } else {
+        buf.push(ch);
+        !i = i + 1;
+      };
+    };
+    if (!buf.isEmpty()) {
+      parts.push(String::fromChars(buf.toArray()));
+    };
+    "".join(parts)
+  }
+
+  fun toString(): String {
+    `Match(${this.span()}, ${inspect(this.matched())})`
+  }
+}
+
+// Single-pass collection of all matches in `text`.
+// Inspect occurrences, positions, captures, and perform replacements or splits
+// directly from the cached offsets without ever re-running the regex engine.
+class MatchSet(text: String, matches: Array<Match>) uses Orderable, Show {
+  fun size(): Int {
+    this.matches.size()
+  }
+
+  fun isEmpty(): Bool {
+    this.matches.isEmpty()
+  }
+
+  fun get(index: Int): Match {
+    this.matches[index]
+  }
+
+  fun first(): ?Match {
+    this.matches.maybeFirst()
+  }
+
+  fun last(): ?Match {
+    this.matches.maybeLast()
+  }
+
+  fun values(): mutable Iterator<Match> {
+    this.matches.values()
+  }
+
+  fun replaceAll(template: String): String {
+    this.replaceAllWith(m -> m.expand(template))
+  }
+
+  fun replaceN(template: String, limit: Int): String {
+    if (limit <= 0 || this.matches.isEmpty()) {
+      return this.text;
+    };
+    parts = mutable Vector[];
+    cursor = 0;
+    replaced = 0;
+    for (m in this.matches) {
+      if (replaced >= limit) {
+        break void;
+      };
+      if (m.start() > cursor) {
+        parts.push(sliceUtf8(this.text, cursor, m.start()));
+      };
+      parts.push(m.expand(template));
+      !cursor = m.end();
+      !replaced = replaced + 1;
+    };
+    byteLen = this.text.bytes().size();
+    if (cursor < byteLen) {
+      parts.push(sliceUtf8(this.text, cursor, byteLen));
+    };
+    "".join(parts)
+  }
+
+  fun replaceFirst(template: String): String {
+    this.replaceN(template, 1)
+  }
+
+  fun replaceAllWith(f: Match -> String): String {
+    if (this.matches.isEmpty()) {
+      return this.text;
+    };
+    parts = mutable Vector[];
+    cursor = 0;
+    for (m in this.matches) {
+      if (m.start() > cursor) {
+        parts.push(sliceUtf8(this.text, cursor, m.start()));
+      };
+      parts.push(f(m));
+      !cursor = m.end();
+    };
+    byteLen = this.text.bytes().size();
+    if (cursor < byteLen) {
+      parts.push(sliceUtf8(this.text, cursor, byteLen));
+    };
+    "".join(parts)
+  }
+
+  // Selective replacement: return Some(replacement) to replace an occurrence,
+  // or None() to keep the original matched text unchanged.
+  fun replaceSome(f: Match -> ?String): String {
+    if (this.matches.isEmpty()) {
+      return this.text;
+    };
+    parts = mutable Vector[];
+    cursor = 0;
+    for (m in this.matches) {
+      f(m) match {
+      | Some(rep) ->
+        if (m.start() > cursor) {
+          parts.push(sliceUtf8(this.text, cursor, m.start()));
+        };
+        parts.push(rep);
+        !cursor = m.end()
+      | None() -> void
+      };
+    };
+    byteLen = this.text.bytes().size();
+    if (cursor < byteLen) {
+      parts.push(sliceUtf8(this.text, cursor, byteLen));
+    };
+    "".join(parts)
+  }
+
+  fun split(): Array<String> {
+    if (this.matches.isEmpty()) {
+      return Array[this.text];
+    };
+    parts = mutable Vector[];
+    cursor = 0;
+    for (m in this.matches) {
+      parts.push(sliceUtf8(this.text, cursor, m.start()));
+      !cursor = m.end();
+    };
+    byteLen = this.text.bytes().size();
+    parts.push(sliceUtf8(this.text, cursor, byteLen));
+    parts.toArray()
+  }
+
+  // Split into at most `limit` pieces (the last piece holds any unsplit tail).
+  fun splitN(limit: Int): Array<String> {
+    if (limit <= 0) {
+      return Array[];
+    };
+    if (limit == 1 || this.matches.isEmpty()) {
+      return Array[this.text];
+    };
+    parts = mutable Vector[];
+    cursor = 0;
+    for (m in this.matches) {
+      if (parts.size() + 1 >= limit) {
+        break void;
+      };
+      parts.push(sliceUtf8(this.text, cursor, m.start()));
+      !cursor = m.end();
+    };
+    byteLen = this.text.bytes().size();
+    parts.push(sliceUtf8(this.text, cursor, byteLen));
+    parts.toArray()
+  }
+
+  fun toString(): String {
+    `MatchSet(${this.matches.size()} matches)`
+  }
+}
+
+// Per-chunk cached state for incremental chunked matching.
+// `exitState.hasMatched` is always `false` so NFA state equality cutoffs are
+// never defeated by a match flip in an earlier chunk; per-chunk match presence
+// is tracked separately in `matched`.
+class ChunkEntry(
+  text: String,
+  entryState: NfaState,
+  exitState: NfaState,
+  matches: Array<Match>,
+  matched: Bool = false,
+) uses Orderable
+
+private fun feedChunkState(
+  prog: Program,
+  entryState: NfaState,
+  chunk: String,
+): (NfaState, Bool) {
+  raw = nfaFeed(prog, entryState, chunk, true);
+  cleanExit = NfaState(raw.active, raw.prevChar, raw.atStart, false);
+  (cleanExit, raw.hasMatched)
+}
+
+// Incremental matcher over a sequence of text chunks (e.g. lines or blocks).
+// - Tracks exact streaming NFA state across all chunks (so `isMatch()` handles
+//   cross-chunk matches and edits stop propagating as soon as `exitState`
+//   matches the previously cached state).
+// - Caches matches per independent NFA segment (bounded where `exitState.active`
+//   is empty), so single-chunk edits rescan only the affected chunk/segment
+//   while `allMatches()` and `replace*()` remain 100% exact even for matches
+//   that span multiple chunks.
+class ChunkedMatcher(regex: Regex, entries: Array<ChunkEntry>) uses Orderable {
+  static fun create(regex: Regex, chunks: Array<String>): ChunkedMatcher {
+    n = chunks.size();
+    entries = mutable Vector[];
+    curState = NfaState::initial();
+    for (i in Range(0, n)) {
+      chunk = chunks[i];
+      (exitState, matched) = feedChunkState(regex.program, curState, chunk);
+      entries.push(ChunkEntry(chunk, curState, exitState, Array[], matched));
+      !curState = exitState;
+    };
+    arr = entries.toArray().clone();
+    if (n > 0) {
+      rescanSegments(regex.program, arr, 0, n - 1);
+    };
+    ChunkedMatcher(regex, arr.chill())
+  }
+
+  fun chunkCount(): Int {
+    this.entries.size()
+  }
+
+  fun chunkText(index: Int): String {
+    this.entries[index].text
+  }
+
+  fun chunkMatches(index: Int): Array<Match> {
+    this.entries[index].matches
+  }
+
+  fun text(): String {
+    "".join(this.entries.map(e -> e.text))
+  }
+
+  // Exact match test across the entire concatenated text (including across
+  // chunk boundaries).
+  fun isMatch(): Bool {
+    if (this.entries.any(e -> e.matched)) {
+      return true;
+    };
+    lastState = if (this.entries.isEmpty()) {
+      NfaState::initial()
+    } else {
+      this.entries[this.entries.size() - 1].exitState
+    };
+    nfaFinish(this.regex.program, lastState).isMatch()
+  }
+
+  // All cached matches with global UTF-8 byte offsets in the concatenated text.
+  fun allMatches(): Array<Match> {
+    if (this.entries.isEmpty()) {
+      return pikeFindAll(this.regex.program, "", 0, true, true);
+    };
+    res = mutable Vector[];
+    offset = 0;
+    for (entry in this.entries) {
+      for (m in entry.matches) {
+        shiftedGroups = m.groups.map(g ->
+          g.map(sp -> Span(sp.start + offset, sp.end + offset))
+        );
+        res.push(
+          Match(m.text, shiftedGroups, m.groupNames, m.baseOffset + offset),
+        );
+      };
+      !offset = offset + entry.text.bytes().size();
+    };
+    res.toArray()
+  }
+
+  fun toMatchSet(): MatchSet {
+    MatchSet(this.text(), this.allMatches())
+  }
+
+  // Update chunk `index` with `newText`. Re-scans chunk `index` and propagates
+  // NFA state forward only while `exitState` changes (cutoff on equal state).
+  // Recomputes PikeVM matches only on the affected segment(s) bounded by empty
+  // `exitState.active`. Returns `(updatedMatcher, chunksRescanned)`.
+  fun updateChunk(index: Int, newText: String): (ChunkedMatcher, Int) {
+    n = this.entries.size();
+    updated = this.entries.clone();
+    rescanned = 0;
+
+    // Recompute NFA state on edited chunk.
+    entryState = if (index == 0) {
+      NfaState::initial()
+    } else {
+      updated[index - 1].exitState
+    };
+    (newExit, newMatched) = feedChunkState(
+      this.regex.program,
+      entryState,
+      newText,
+    );
+    prevExit = updated[index].exitState;
+    updated.set(
+      index,
+      ChunkEntry(newText, entryState, newExit, Array[], newMatched),
+    );
+    !rescanned = 1;
+    lastTouched = index;
+
+    // Propagate NFA state forward until exitState stabilizes (cutoff).
+    curExit = newExit;
+    if (curExit != prevExit) {
+      for (i in Range(index + 1, n)) {
+        oldEntry = updated[i];
+        if (oldEntry.entryState == curExit) {
+          break void;
+        };
+        (nextExit, nextMatched) = feedChunkState(
+          this.regex.program,
+          curExit,
+          oldEntry.text,
+        );
+        updated.set(
+          i,
+          ChunkEntry(
+            oldEntry.text,
+            curExit,
+            nextExit,
+            oldEntry.matches,
+            nextMatched,
+          ),
+        );
+        !rescanned = rescanned + 1;
+        !lastTouched = i;
+        if (nextExit == oldEntry.exitState) {
+          break void;
+        };
+        !curExit = nextExit;
+      };
+    };
+
+    // Expand [lo, hi] to the nearest clean segment boundaries where no partial
+    // match is in flight (`exitState.active.isEmpty()`). Include `index - 1`
+    // so boundary assertions (`\b`, `(?m)$`) against `newText`'s first char
+    // stay exact.
+    lo = if (index > 0) index - 1 else 0;
+    while (lo > 0 && !updated[lo - 1].exitState.active.isEmpty()) {
+      !lo = lo - 1;
+    };
+    hi = lastTouched;
+    while (hi < n - 1 && !updated[hi].exitState.active.isEmpty()) {
+      !hi = hi + 1;
+    };
+    rescanSegments(this.regex.program, updated, lo, hi);
+
+    (ChunkedMatcher(this.regex, updated.chill()), rescanned)
+  }
+
+  // Insert `chunkText` at `index`, keeping untouched prefix/suffix chunks
+  // cached via NFA state cutoff. Returns `(updatedMatcher, chunksRescanned)`.
+  fun insertChunk(index: Int, chunkText: String): (ChunkedMatcher, Int) {
+    oldN = this.entries.size();
+    newN = oldN + 1;
+    entryState = if (index == 0) {
+      NfaState::initial()
+    } else {
+      this.entries[index - 1].exitState
+    };
+    (newExit, newMatched) = feedChunkState(
+      this.regex.program,
+      entryState,
+      chunkText,
+    );
+
+    vec = mutable Vector[];
+    for (i in Range(0, index)) {
+      vec.push(this.entries[i]);
+    };
+    vec.push(ChunkEntry(chunkText, entryState, newExit, Array[], newMatched));
+    for (i in Range(index, oldN)) {
+      vec.push(this.entries[i]);
+    };
+    arr = vec.toArray().clone();
+
+    rescanned = 1;
+    lastTouched = index;
+    curExit = newExit;
+    for (i in Range(index + 1, newN)) {
+      oldEntry = arr[i];
+      if (oldEntry.entryState == curExit) {
+        break void;
+      };
+      (nextExit, nextMatched) = feedChunkState(
+        this.regex.program,
+        curExit,
+        oldEntry.text,
+      );
+      arr.set(
+        i,
+        ChunkEntry(
+          oldEntry.text,
+          curExit,
+          nextExit,
+          oldEntry.matches,
+          nextMatched,
+        ),
+      );
+      !rescanned = rescanned + 1;
+      !lastTouched = i;
+      if (nextExit == oldEntry.exitState) {
+        break void;
+      };
+      !curExit = nextExit;
+    };
+
+    lo = if (index > 0) index - 1 else 0;
+    while (lo > 0 && !arr[lo - 1].exitState.active.isEmpty()) {
+      !lo = lo - 1;
+    };
+    hi = lastTouched;
+    while (hi < newN - 1 && !arr[hi].exitState.active.isEmpty()) {
+      !hi = hi + 1;
+    };
+    rescanSegments(this.regex.program, arr, lo, hi);
+
+    (ChunkedMatcher(this.regex, arr.chill()), rescanned)
+  }
+
+  // Remove chunk at `index`, keeping untouched prefix/suffix chunks cached via
+  // NFA state cutoff. Returns `(updatedMatcher, chunksRescanned)`.
+  fun removeChunk(index: Int): (ChunkedMatcher, Int) {
+    oldN = this.entries.size();
+    newN = oldN - 1;
+    if (newN == 0) {
+      return (ChunkedMatcher(this.regex, Array[]), 0);
+    };
+
+    vec = mutable Vector[];
+    for (i in Range(0, oldN)) {
+      if (i != index) {
+        vec.push(this.entries[i]);
+      };
+    };
+    arr = vec.toArray().clone();
+
+    rescanned = 0;
+    lastTouched = if (index < newN) index else newN - 1;
+    if (index < newN) {
+      curExit = if (index == 0) {
+        NfaState::initial()
+      } else {
+        arr[index - 1].exitState
+      };
+      for (i in Range(index, newN)) {
+        oldEntry = arr[i];
+        if (oldEntry.entryState == curExit) {
+          break void;
+        };
+        (nextExit, nextMatched) = feedChunkState(
+          this.regex.program,
+          curExit,
+          oldEntry.text,
+        );
+        arr.set(
+          i,
+          ChunkEntry(
+            oldEntry.text,
+            curExit,
+            nextExit,
+            oldEntry.matches,
+            nextMatched,
+          ),
+        );
+        !rescanned = rescanned + 1;
+        !lastTouched = i;
+        if (nextExit == oldEntry.exitState) {
+          break void;
+        };
+        !curExit = nextExit;
+      };
+    };
+
+    lo = if (index > 0) index - 1 else 0;
+    while (lo > 0 && !arr[lo - 1].exitState.active.isEmpty()) {
+      !lo = lo - 1;
+    };
+    hi = if (index == newN) newN - 1 else lastTouched;
+    while (hi < newN - 1 && !arr[hi].exitState.active.isEmpty()) {
+      !hi = hi + 1;
+    };
+    rescanSegments(this.regex.program, arr, lo, hi);
+
+    (ChunkedMatcher(this.regex, arr.chill()), rescanned)
+  }
+
+  fun replaceAll(template: String): String {
+    this.toMatchSet().replaceAll(template)
+  }
+
+  fun replaceAllWith(f: Match -> String): String {
+    this.toMatchSet().replaceAllWith(f)
+  }
+
+  fun replaceSome(f: Match -> ?String): String {
+    this.toMatchSet().replaceSome(f)
+  }
+}
+
+// Recompute cached matches for chunks in [lo..=hi], splitting into independent
+// sub-segments wherever `exitState.active` is empty.
+private fun rescanSegments(
+  prog: Program,
+  entries: mutable Array<ChunkEntry>,
+  lo: Int,
+  hi: Int,
+): void {
+  n = entries.size();
+  segStart = lo;
+  while (segStart <= hi) {
+    segEnd = segStart;
+    while (segEnd < hi && !entries[segEnd].exitState.active.isEmpty()) {
+      !segEnd = segEnd + 1;
+    };
+    rescanSingleSegment(prog, entries, segStart, segEnd, n);
+    !segStart = segEnd + 1;
+  };
+}
+
+private fun firstCharAfterSegment(
+  entries: mutable Array<ChunkEntry>,
+  segEnd: Int,
+  totalChunks: Int,
+): ?Char {
+  j = segEnd + 1;
+  while (j < totalChunks) {
+    entries[j].text.getIter().next() match {
+    | Some(ch) -> return Some(ch)
+    | None() -> !j = j + 1
+    };
+  };
+  None()
+}
+
+private fun rescanSingleSegment(
+  prog: Program,
+  entries: mutable Array<ChunkEntry>,
+  segStart: Int,
+  segEnd: Int,
+  totalChunks: Int,
+): void {
+  isLastSeg = segEnd == totalChunks - 1;
+  extPrevChar = entries[segStart].entryState.prevChar;
+  extNextChar = firstCharAfterSegment(entries, segEnd, totalChunks);
+
+  if (segStart == segEnd) {
+    e = entries[segStart];
+    rawMatches = pikeFindAll(
+      prog,
+      e.text,
+      0,
+      segStart == 0,
+      isLastSeg,
+      extPrevChar,
+      extNextChar,
+    );
+    segByteLen = e.text.bytes().size();
+    // In non-final segments, drop any terminal empty match at `segByteLen`;
+    // the next segment owns boundary offset 0 with `extPrevChar`.
+    localMatches = if (isLastSeg) {
+      rawMatches
+    } else {
+      rawMatches.filter(m ->
+        !(m.start() == segByteLen && m.end() == segByteLen)
+      )
+    };
+    entries.set(
+      segStart,
+      ChunkEntry(e.text, e.entryState, e.exitState, localMatches, e.matched),
+    );
+    return void;
+  };
+
+  // Concatenate chunks in [segStart..=segEnd] and record chunk start byte offsets.
+  segParts = mutable Vector[];
+  chunkStarts = mutable Vector[];
+  segOffset = 0;
+  for (i in Range(segStart, segEnd + 1)) {
+    chunkStarts.push(segOffset);
+    t = entries[i].text;
+    segParts.push(t);
+    !segOffset = segOffset + t.bytes().size();
+  };
+  segText = "".join(segParts);
+  segMatches = pikeFindAll(
+    prog,
+    segText,
+    0,
+    segStart == 0,
+    isLastSeg,
+    extPrevChar,
+    extNextChar,
+  );
+
+  segLen = segEnd - segStart + 1;
+  buckets = Array::fillBy(segLen, _ -> mutable Vector<Match>[]);
+  owner = 0;
+  for (m in segMatches) {
+    if (!isLastSeg && m.start() == segOffset && m.end() == segOffset) {
+      continue;
+    };
+    // Advance owner monotonically since `segMatches` is ordered by start offset.
+    while (owner + 1 < segLen && chunkStarts[owner + 1] <= m.start()) {
+      !owner = owner + 1;
+    };
+    ownerStart = chunkStarts[owner];
+    relGroups = m.groups.map(g ->
+      g.map(sp -> Span(sp.start - ownerStart, sp.end - ownerStart))
+    );
+    // Slice only the match span `[m.start(), m.end()]` (O(|match|), avoiding
+    // O(N^2) suffix copies across large segments).
+    matchText = sliceUtf8(segText, m.start(), m.end());
+    relBase = m.start() - ownerStart;
+    buckets[owner].push(Match(matchText, relGroups, m.groupNames, relBase));
+  };
+
+  for (k in Range(0, segLen)) {
+    idx = segStart + k;
+    e = entries[idx];
+    entries.set(
+      idx,
+      ChunkEntry(
+        e.text,
+        e.entryState,
+        e.exitState,
+        buckets[k].toArray(),
+        e.matched,
+      ),
+    );
+  };
+}
+
+private fun isIdentStart(ch: Char): Bool {
+  c = ch.code();
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+private fun isIdentCont(ch: Char): Bool {
+  c = ch.code();
+  isIdentStart(ch) || (c >= 48 && c <= 57)
+}
+
+module end;

@@ -1,0 +1,286 @@
+module SKRegex;
+
+// Result of matching a `RegexSet` against text in a single pass.
+class SetMatches(matchedFlags: Array<Bool>) uses Orderable, Show {
+  fun isMatched(): Bool {
+    for (b in this.matchedFlags) {
+      if (b) {
+        return true;
+      };
+    };
+    false
+  }
+
+  fun matched(index: Int): Bool {
+    if (index < 0 || index >= this.matchedFlags.size()) {
+      false
+    } else {
+      this.matchedFlags[index]
+    }
+  }
+
+  fun indices(): Array<Int> {
+    out = mutable Vector[];
+    for (i in Range(0, this.matchedFlags.size())) {
+      if (this.matchedFlags[i]) {
+        out.push(i);
+      };
+    };
+    out.toArray()
+  }
+
+  fun count(): Int {
+    c = 0;
+    for (b in this.matchedFlags) {
+      if (b) {
+        !c = c + 1;
+      };
+    };
+    c
+  }
+
+  fun toString(): String {
+    `SetMatches(${this.indices()})`
+  }
+}
+
+// Immutable, Orderable NFA state for streaming multi-pattern matching.
+class SetNfaState(
+  active: Array<Int>,
+  prevChar: ?Char,
+  atStart: Bool,
+  matchedFlags: Array<Bool>,
+) uses Orderable {
+  static fun initial(patternCount: Int): SetNfaState {
+    initialActive = if (patternCount == 0) Array[] else Array[0];
+    SetNfaState(initialActive, None(), true, Array::fill(patternCount, false))
+  }
+
+  fun matches(): SetMatches {
+    SetMatches(this.matchedFlags)
+  }
+}
+
+private fun setNfaFeed(
+  insts: Array<Inst>,
+  state: SetNfaState,
+  chunk: String,
+): SetNfaState {
+  nInsts = insts.size();
+  if (nInsts == 0) {
+    return state;
+  };
+  active = state.active;
+  prevChar = state.prevChar;
+  atStart = state.atStart;
+  matched = state.matchedFlags.clone();
+
+  closureMark = Array::mfill(nInsts, 0);
+  nextMark = Array::mfill(nInsts, 0);
+  gen = 0;
+
+  for (ch in chunk.getIter()) {
+    !gen = gen + 1;
+    stack = mutable Vector[];
+    closure = mutable Vector[];
+    for (pc in active) {
+      if (closureMark[pc] != gen) {
+        closureMark.set(pc, gen);
+        stack.push(pc);
+      };
+    };
+    // Always seed a fresh start at PC 0 so any pattern can start at `ch`.
+    if (closureMark[0] != gen) {
+      closureMark.set(0, gen);
+      stack.push(0);
+    };
+
+    while (!stack.isEmpty()) {
+      pc = stack.pop();
+      insts[pc] match {
+      | SplitInst(a, b) ->
+        if (closureMark[b] != gen) {
+          closureMark.set(b, gen);
+          stack.push(b);
+        };
+        if (closureMark[a] != gen) {
+          closureMark.set(a, gen);
+          stack.push(a);
+        }
+      | JmpInst(target) ->
+        if (closureMark[target] != gen) {
+          closureMark.set(target, gen);
+          stack.push(target);
+        }
+      | SaveInst(_) ->
+        nxt = pc + 1;
+        if (closureMark[nxt] != gen) {
+          closureMark.set(nxt, gen);
+          stack.push(nxt);
+        }
+      | AssertInst(kind) ->
+        if (checkAssertion(kind, prevChar, Some(ch), atStart, false)) {
+          nxt = pc + 1;
+          if (closureMark[nxt] != gen) {
+            closureMark.set(nxt, gen);
+            stack.push(nxt);
+          };
+        }
+      | SetMatchInst(idx) -> matched.set(idx, true)
+      | _ -> closure.push(pc)
+      };
+    };
+
+    nextPcs = mutable Vector[];
+    for (pc in closure) {
+      ok = insts[pc] match {
+      | CharInst(c, ci) -> charsEqual(ch, c, ci)
+      | ClassInst(cls, ci) -> cls.matches(ch, ci)
+      | AnyInst(dotAll) -> dotAll || ch != '\n'
+      | _ -> false
+      };
+      if (ok) {
+        nxt = pc + 1;
+        if (nextMark[nxt] != gen) {
+          nextMark.set(nxt, gen);
+          nextPcs.push(nxt);
+        };
+      };
+    };
+
+    !active = nextPcs.sorted().toArray();
+    !prevChar = Some(ch);
+    !atStart = false;
+  };
+
+  SetNfaState(active, prevChar, atStart, matched.chill())
+}
+
+private fun setNfaFinish(insts: Array<Inst>, state: SetNfaState): SetNfaState {
+  nInsts = insts.size();
+  if (nInsts == 0) {
+    return state;
+  };
+  mark = Array::mfill(nInsts, false);
+  stack = mutable Vector[];
+  for (pc in state.active) {
+    if (!mark[pc]) {
+      mark.set(pc, true);
+      stack.push(pc);
+    };
+  };
+  if (!mark[0]) {
+    mark.set(0, true);
+    stack.push(0);
+  };
+  matched = state.matchedFlags.clone();
+  while (!stack.isEmpty()) {
+    pc = stack.pop();
+    insts[pc] match {
+    | SplitInst(a, b) ->
+      if (!mark[b]) {
+        mark.set(b, true);
+        stack.push(b);
+      };
+      if (!mark[a]) {
+        mark.set(a, true);
+        stack.push(a);
+      }
+    | JmpInst(target) ->
+      if (!mark[target]) {
+        mark.set(target, true);
+        stack.push(target);
+      }
+    | SaveInst(_) ->
+      nxt = pc + 1;
+      if (!mark[nxt]) {
+        mark.set(nxt, true);
+        stack.push(nxt);
+      }
+    | AssertInst(kind) ->
+      if (checkAssertion(kind, state.prevChar, None(), state.atStart, true)) {
+        nxt = pc + 1;
+        if (!mark[nxt]) {
+          mark.set(nxt, true);
+          stack.push(nxt);
+        };
+      }
+    | SetMatchInst(idx) -> matched.set(idx, true)
+    | _ -> void
+    };
+  };
+  SetNfaState(state.active, state.prevChar, state.atStart, matched.chill())
+}
+
+// Streaming multi-pattern matcher.
+class StreamSetMatcher(set: RegexSet, state: SetNfaState) uses Orderable {
+  fun feed(chunk: String): StreamSetMatcher {
+    StreamSetMatcher(this.set, setNfaFeed(this.set.insts, this.state, chunk))
+  }
+
+  fun finish(): StreamSetMatcher {
+    StreamSetMatcher(this.set, setNfaFinish(this.set.insts, this.state))
+  }
+
+  fun isMatch(): Bool {
+    this.state.matches().isMatched()
+  }
+
+  fun matches(): SetMatches {
+    this.state.matches()
+  }
+}
+
+// Multi-pattern regular expression set evaluated in a single linear pass.
+class RegexSet(
+  patterns: Array<String>,
+  insts: Array<Inst>,
+) uses Orderable, Show {
+  static fun compile(patterns: Array<String>): Result<RegexSet, RegexError> {
+    exprs = mutable Vector[];
+    for (pat in patterns) {
+      (expr, _, _) = parsePattern(pat)?;
+      exprs.push(expr);
+    };
+    insts = compileSetProgram(exprs.toArray())?;
+    Success(RegexSet(patterns, insts))
+  }
+
+  static fun mustCompile(patterns: Array<String>): RegexSet {
+    RegexSet::compile(patterns) match {
+    | Success(s) -> s
+    | Failure(err) -> invariant_violation(err.toString())
+    }
+  }
+
+  fun size(): Int {
+    this.patterns.size()
+  }
+
+  fun isEmpty(): Bool {
+    this.patterns.isEmpty()
+  }
+
+  fun start(): StreamSetMatcher {
+    StreamSetMatcher(this, SetNfaState::initial(this.patterns.size()))
+  }
+
+  fun matches(text: String): SetMatches {
+    st = setNfaFeed(
+      this.insts,
+      SetNfaState::initial(this.patterns.size()),
+      text,
+    );
+    setNfaFinish(this.insts, st).matches()
+  }
+
+  fun isMatch(text: String): Bool {
+    this.matches(text).isMatched()
+  }
+
+  fun toString(): String {
+    `RegexSet(${this.patterns.size()} patterns)`
+  }
+}
+
+module end;

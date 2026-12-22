@@ -1,0 +1,720 @@
+module SKRegex;
+
+private mutable class Parser(
+  chars: Array<Char>,
+  mutable pos: Int = 0,
+  mutable groupCount: Int = 0,
+  groupNames: mutable Vector<(String, Int)> = mutable Vector[],
+  mutable flags: Flags = Flags(),
+) {
+  mutable fun parse(): Result<(Expr, Int, Array<(String, Int)>), RegexError> {
+    expr = this.parseAlternation()?;
+    if (this.pos < this.chars.size()) {
+      return Failure(
+        RegexError(`Unexpected '${this.chars[this.pos]}'`, this.pos),
+      );
+    };
+    Success((expr, this.groupCount, this.groupNames.toArray()))
+  }
+
+  readonly fun atEnd(): Bool {
+    this.pos >= this.chars.size()
+  }
+
+  readonly fun peek(): ?Char {
+    if (this.pos < this.chars.size()) {
+      Some(this.chars[this.pos])
+    } else {
+      None()
+    }
+  }
+
+  readonly fun peekAt(offset: Int): ?Char {
+    idx = this.pos + offset;
+    if (idx >= 0 && idx < this.chars.size()) {
+      Some(this.chars[idx])
+    } else {
+      None()
+    }
+  }
+
+  mutable fun next(): Char {
+    ch = this.chars[this.pos];
+    this.!pos = this.pos + 1;
+    ch
+  }
+
+  mutable fun parseAlternation(): Result<Expr, RegexError> {
+    branches = mutable Vector[];
+    first = this.parseConcat()?;
+    branches.push(first);
+    while (this.peek() == Some('|')) {
+      _ = this.next();
+      branch = this.parseConcat()?;
+      branches.push(branch);
+    };
+    if (branches.size() == 1) {
+      Success(branches[0])
+    } else {
+      Success(AltExpr(branches.toArray()))
+    }
+  }
+
+  mutable fun skipVerbose(): void {
+    if (!this.flags.verbose) {
+      return void;
+    };
+    while (!this.atEnd()) {
+      this.chars[this.pos] match {
+      | ' ' | '\t' | '\n' | '\r' -> this.!pos = this.pos + 1
+      | '#' ->
+        while (!this.atEnd() && this.chars[this.pos] != '\n') {
+          this.!pos = this.pos + 1;
+        }
+      | _ -> break void
+      };
+    };
+  }
+
+  mutable fun parseConcat(): Result<Expr, RegexError> {
+    parts = mutable Vector[];
+    loop {
+      this.skipVerbose();
+      this.peek() match {
+      | None()
+      | Some('|')
+      | Some(')') ->
+        break void
+      | Some(_) ->
+        item = this.parseQuantified()?;
+        item match {
+        | EmptyExpr() -> void
+        | _ -> parts.push(item)
+        }
+      };
+    };
+    if (parts.isEmpty()) {
+      Success(EmptyExpr())
+    } else if (parts.size() == 1) {
+      Success(parts[0])
+    } else {
+      Success(ConcatExpr(parts.toArray()))
+    }
+  }
+
+  mutable fun parseQuantified(): Result<Expr, RegexError> {
+    atom = this.parseAtom()?;
+    loop {
+      this.skipVerbose();
+      this.peek() match {
+      | Some('*') ->
+        _ = this.next();
+        greedy = this.consumeLazyModifier();
+        !atom = RepeatExpr(atom, 0, None(), greedy)
+      | Some('+') ->
+        _ = this.next();
+        greedy = this.consumeLazyModifier();
+        !atom = RepeatExpr(atom, 1, None(), greedy)
+      | Some('?') ->
+        _ = this.next();
+        greedy = this.consumeLazyModifier();
+        !atom = RepeatExpr(atom, 0, Some(1), greedy)
+      | Some('{') ->
+        savedPos = this.pos;
+        this.tryParseRepetitionRange() match {
+        | Some((min, max)) ->
+          max match {
+          | Some(m) if (m < min) ->
+            return Failure(
+              RegexError(
+                `Invalid repetition range {${min},${m}}: max < min`,
+                savedPos,
+              ),
+            )
+          | _ -> void
+          };
+          greedy = this.consumeLazyModifier();
+          !atom = RepeatExpr(atom, min, max, greedy)
+        | None() ->
+          this.!pos = savedPos;
+          break void
+        }
+      | _ -> break void
+      };
+    };
+    Success(atom)
+  }
+
+  mutable fun consumeLazyModifier(): Bool {
+    if (this.peek() == Some('?')) {
+      _ = this.next();
+      false
+    } else {
+      true
+    }
+  }
+
+  mutable fun tryParseRepetitionRange(): ?(Int, ?Int) {
+    if (this.peek() != Some('{')) {
+      return None();
+    };
+    _ = this.next();
+    min = this.parseUint() match {
+    | Some(v) -> v
+    | None() -> return None()
+    };
+    this.peek() match {
+    | Some('}') ->
+      _ = this.next();
+      Some((min, Some(min)))
+    | Some(',') ->
+      _ = this.next();
+      this.peek() match {
+      | Some('}') ->
+        _ = this.next();
+        Some((min, None()))
+      | _ ->
+        max = this.parseUint() match {
+        | Some(v) -> v
+        | None() -> return None()
+        };
+        if (this.peek() != Some('}')) {
+          return None();
+        };
+        _ = this.next();
+        Some((min, Some(max)))
+      }
+    | _ -> None()
+    }
+  }
+
+  mutable fun parseUint(): ?Int {
+    start = this.pos;
+    val = 0;
+    while (!this.atEnd()) {
+      c = this.chars[this.pos].code();
+      if (c >= 48 && c <= 57) {
+        if (val <= 1000000000) {
+          !val = val * 10 + (c - 48);
+        };
+        this.!pos = this.pos + 1;
+      } else {
+        break void;
+      };
+    };
+    if (this.pos == start) None() else Some(val)
+  }
+
+  mutable fun parseAtom(): Result<Expr, RegexError> {
+    startPos = this.pos;
+    ch = this.next();
+    ch match {
+    | '.' -> Success(AnyCharExpr(this.flags.dotAll))
+    | '^' ->
+      if (this.flags.multiLine) {
+        Success(AssertExpr(AssertStartLine()))
+      } else {
+        Success(AssertExpr(AssertStartText()))
+      }
+    | '$' ->
+      if (this.flags.multiLine) {
+        Success(AssertExpr(AssertEndLine()))
+      } else {
+        Success(AssertExpr(AssertEndText()))
+      }
+    | '(' -> this.parseGroup(startPos)
+    | '[' -> this.parseCharClass(startPos)
+    | '\\' -> this.parseEscape(startPos)
+    | '*' | '+' | '?' ->
+      Failure(RegexError(`Nothing to repeat before '${ch}'`, startPos))
+    | _ -> Success(LiteralExpr(ch, this.flags.caseInsensitive))
+    }
+  }
+
+  mutable fun parseGroup(startPos: Int): Result<Expr, RegexError> {
+    if (this.peek() == Some('?')) {
+      _ = this.next();
+      this.peek() match {
+      | Some(':') ->
+        _ = this.next();
+        savedFlags = this.flags;
+        inner = this.parseAlternation()?;
+        this.!flags = savedFlags;
+        if (this.peek() != Some(')')) {
+          return Failure(RegexError("Unclosed group", startPos));
+        };
+        _ = this.next();
+        Success(inner)
+      | Some('i')
+      | Some('m')
+      | Some('s')
+      | Some('x')
+      | Some('-') ->
+        this.parseFlagsGroup(startPos)
+      | Some('P') ->
+        _ = this.next();
+        if (this.peek() != Some('<')) {
+          return Failure(RegexError("Expected '<' after '(?P'", this.pos));
+        };
+        _ = this.next();
+        this.parseNamedGroup(startPos)
+      | Some('<') ->
+        _ = this.next();
+        this.parseNamedGroup(startPos)
+      | Some(other) ->
+        Failure(RegexError(`Unsupported group syntax '(?${other}'`, startPos))
+      | None() -> Failure(RegexError("Unclosed group", startPos))
+      }
+    } else {
+      this.!groupCount = this.groupCount + 1;
+      idx = this.groupCount;
+      savedFlags = this.flags;
+      inner = this.parseAlternation()?;
+      this.!flags = savedFlags;
+      if (this.peek() != Some(')')) {
+        return Failure(RegexError("Unclosed capturing group", startPos));
+      };
+      _ = this.next();
+      Success(CaptureExpr(idx, inner))
+    }
+  }
+
+  mutable fun parseNamedGroup(startPos: Int): Result<Expr, RegexError> {
+    nameStart = this.pos;
+    nameChars = mutable Vector[];
+    while (!this.atEnd() && this.peek() != Some('>')) {
+      ch = this.next();
+      c = ch.code();
+      validFirst = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+      validRest = validFirst || (c >= 48 && c <= 57);
+      if (nameChars.isEmpty() && !validFirst) {
+        return Failure(
+          RegexError(`Invalid group name start '${ch}'`, this.pos - 1),
+        );
+      } else if (!validRest) {
+        return Failure(
+          RegexError(`Invalid group name character '${ch}'`, this.pos - 1),
+        );
+      };
+      nameChars.push(ch);
+    };
+    if (nameChars.isEmpty() || this.peek() != Some('>')) {
+      return Failure(RegexError("Unclosed or empty group name", nameStart));
+    };
+    _ = this.next();
+    name = String::fromChars(nameChars.toArray());
+    for (existing in this.groupNames) {
+      if (existing.i0 == name) {
+        return Failure(
+          RegexError(`Duplicate capture group name '${name}'`, nameStart),
+        );
+      };
+    };
+    this.!groupCount = this.groupCount + 1;
+    idx = this.groupCount;
+    this.groupNames.push((name, idx));
+    savedFlags = this.flags;
+    inner = this.parseAlternation()?;
+    this.!flags = savedFlags;
+    if (this.peek() != Some(')')) {
+      return Failure(RegexError("Unclosed named capturing group", startPos));
+    };
+    _ = this.next();
+    Success(CaptureExpr(idx, inner))
+  }
+
+  mutable fun parseFlagsGroup(startPos: Int): Result<Expr, RegexError> {
+    ci = this.flags.caseInsensitive;
+    ml = this.flags.multiLine;
+    da = this.flags.dotAll;
+    vb = this.flags.verbose;
+    setting = true;
+    loop {
+      this.peek() match {
+      | Some('i') ->
+        _ = this.next();
+        !ci = setting
+      | Some('m') ->
+        _ = this.next();
+        !ml = setting
+      | Some('s') ->
+        _ = this.next();
+        !da = setting
+      | Some('x') ->
+        _ = this.next();
+        !vb = setting
+      | Some('-') ->
+        _ = this.next();
+        !setting = false
+      | Some(')') ->
+        _ = this.next();
+        this.!flags = Flags(ci, ml, da, vb);
+        return Success(EmptyExpr())
+      | Some(':') ->
+        _ = this.next();
+        savedFlags = this.flags;
+        this.!flags = Flags(ci, ml, da, vb);
+        inner = this.parseAlternation()?;
+        this.!flags = savedFlags;
+        if (this.peek() != Some(')')) {
+          return Failure(RegexError("Unclosed flag group", startPos));
+        };
+        _ = this.next();
+        return Success(inner)
+      | Some(other) ->
+        return Failure(RegexError(`Unknown flag '${other}'`, this.pos))
+      | None() -> return Failure(RegexError("Unclosed flag group", startPos))
+      };
+    }
+  }
+
+  mutable fun parseEscape(startPos: Int): Result<Expr, RegexError> {
+    if (this.atEnd()) {
+      return Failure(RegexError("Trailing backslash", startPos));
+    };
+    ch = this.next();
+    ch match {
+    | 'd' -> Success(ClassExpr(shorthandDigit(false), false))
+    | 'D' -> Success(ClassExpr(shorthandDigit(true), false))
+    | 'w' -> Success(ClassExpr(shorthandWord(false), false))
+    | 'W' -> Success(ClassExpr(shorthandWord(true), false))
+    | 's' -> Success(ClassExpr(shorthandSpace(false), false))
+    | 'S' -> Success(ClassExpr(shorthandSpace(true), false))
+    | 'b' -> Success(AssertExpr(AssertWordBoundary()))
+    | 'B' -> Success(AssertExpr(AssertNotWordBoundary()))
+    | 'A' -> Success(AssertExpr(AssertStartText()))
+    | 'z' -> Success(AssertExpr(AssertEndText()))
+    | _ ->
+      escaped = this.decodeEscapeChar(ch, startPos)?;
+      Success(LiteralExpr(escaped, this.flags.caseInsensitive))
+    }
+  }
+
+  mutable fun decodeEscapeChar(
+    ch: Char,
+    startPos: Int,
+  ): Result<Char, RegexError> {
+    ch match {
+    | 'n' -> Success('\n')
+    | 'r' -> Success('\r')
+    | 't' -> Success('\t')
+    | 'f' -> Success(Char::fromCode(12))
+    | 'v' -> Success(Char::fromCode(11))
+    | '0' -> Success(Char::fromCode(0))
+    | 'x' -> this.parseHexEscape(2, startPos)
+    | 'u' ->
+      if (this.peek() == Some('{')) {
+        _ = this.next();
+        this.parseBracedHexEscape(startPos)
+      } else {
+        this.parseHexEscape(4, startPos)
+      }
+    | _ -> Success(ch)
+    }
+  }
+
+  mutable fun parseHexEscape(
+    digits: Int,
+    startPos: Int,
+  ): Result<Char, RegexError> {
+    val = 0;
+    for (_ in Range(0, digits)) {
+      if (this.atEnd()) {
+        return Failure(RegexError("Incomplete hex escape", startPos));
+      };
+      d = hexDigitValue(this.next()) match {
+      | Some(v) -> v
+      | None() -> return Failure(RegexError("Invalid hex escape", startPos))
+      };
+      !val = val * 16 + d;
+    };
+    if (!Char::isValidCharCodePoint(val)) {
+      return Failure(
+        RegexError(`Invalid Unicode scalar 0x${val.toStringHex()}`, startPos),
+      );
+    };
+    Success(Char::fromCode(val))
+  }
+
+  mutable fun parseBracedHexEscape(startPos: Int): Result<Char, RegexError> {
+    val = 0;
+    count = 0;
+    while (!this.atEnd() && this.peek() != Some('}')) {
+      d = hexDigitValue(this.next()) match {
+      | Some(v) -> v
+      | None() ->
+        return Failure(RegexError("Invalid \\u{...} escape", startPos))
+      };
+      !val = val * 16 + d;
+      !count = count + 1;
+      if (count > 6) {
+        return Failure(RegexError("Unicode escape too long", startPos));
+      };
+    };
+    if (count == 0 || this.peek() != Some('}')) {
+      return Failure(RegexError("Unclosed \\u{...} escape", startPos));
+    };
+    _ = this.next();
+    if (!Char::isValidCharCodePoint(val)) {
+      return Failure(
+        RegexError(`Invalid Unicode scalar 0x${val.toStringHex()}`, startPos),
+      );
+    };
+    Success(Char::fromCode(val))
+  }
+
+  mutable fun parseCharClass(startPos: Int): Result<Expr, RegexError> {
+    negated = false;
+    if (this.peek() == Some('^')) {
+      _ = this.next();
+      !negated = true;
+    };
+    ranges = mutable Vector[];
+    first = true;
+    while (!this.atEnd()) {
+      if (!first && this.peek() == Some(']')) {
+        _ = this.next();
+        return Success(
+          ClassExpr(
+            CharClass::normalize(ranges, negated),
+            this.flags.caseInsensitive,
+          ),
+        );
+      };
+      !first = false;
+      itemStart = this.pos;
+      item = this.parseClassItem(itemStart)?;
+      item match {
+      | Left(ch) ->
+        if (this.peek() == Some('-') && this.peekAt(1) != Some(']')) {
+          _ = this.next();
+          endPos = this.pos;
+          if (this.atEnd()) {
+            return Failure(RegexError("Unclosed character class", startPos));
+          };
+          endItem = this.parseClassItem(endPos)?;
+          endItem match {
+          | Left(endCh) ->
+            if (endCh.code() < ch.code()) {
+              return Failure(
+                RegexError(
+                  `Invalid character range '${ch}-${endCh}'`,
+                  itemStart,
+                ),
+              );
+            };
+            ranges.push(CharRange(ch.code(), endCh.code()))
+          | Right(_) ->
+            return Failure(
+              RegexError(
+                "Character class shorthand cannot end a range",
+                endPos,
+              ),
+            )
+          };
+        } else {
+          ranges.push(CharRange(ch.code(), ch.code()));
+        }
+      | Right(clsRanges) ->
+        for (r in clsRanges) {
+          ranges.push(r);
+        }
+      };
+    };
+    Failure(RegexError("Unclosed character class", startPos))
+  }
+
+  mutable fun parseClassItem(
+    startPos: Int,
+  ): Result<Either<Char, Array<CharRange>>, RegexError> {
+    if (this.peek() == Some('[') && this.peekAt(1) == Some(':')) {
+      return this.parsePosixClass(startPos);
+    };
+    ch = this.next();
+    if (ch != '\\') {
+      return Success(Left(ch));
+    };
+    if (this.atEnd()) {
+      return Failure(
+        RegexError("Trailing backslash in character class", startPos),
+      );
+    };
+    esc = this.next();
+    esc match {
+    | 'd' -> Success(Right(shorthandDigitRanges()))
+    | 'D' -> Success(Right(invertRanges(shorthandDigitRanges())))
+    | 'w' -> Success(Right(shorthandWordRanges()))
+    | 'W' -> Success(Right(invertRanges(shorthandWordRanges())))
+    | 's' -> Success(Right(shorthandSpaceRanges()))
+    | 'S' -> Success(Right(invertRanges(shorthandSpaceRanges())))
+    | _ ->
+      decoded = this.decodeEscapeChar(esc, startPos)?;
+      Success(Left(decoded))
+    }
+  }
+
+  mutable fun parsePosixClass(
+    startPos: Int,
+  ): Result<Either<Char, Array<CharRange>>, RegexError> {
+    // Consume '[' and ':'
+    _ = this.next();
+    _ = this.next();
+    negated = false;
+    if (this.peek() == Some('^')) {
+      _ = this.next();
+      !negated = true;
+    };
+    nameChars = mutable Vector[];
+    while (!this.atEnd() && this.peek() != Some(':')) {
+      nameChars.push(this.next());
+    };
+    if (this.peek() != Some(':') || this.peekAt(1) != Some(']')) {
+      return Failure(RegexError("Unclosed POSIX character class", startPos));
+    };
+    _ = this.next();
+    _ = this.next();
+    name = String::fromChars(nameChars.toArray());
+    ranges = posixClassRanges(name) match {
+    | Some(r) -> r
+    | None() ->
+      return Failure(
+        RegexError(`Unknown POSIX character class '[:${name}:]'`, startPos),
+      )
+    };
+    if (negated) {
+      effective = if (this.flags.caseInsensitive) {
+        expandAsciiCaseRanges(ranges)
+      } else {
+        ranges
+      };
+      Success(Right(invertRanges(effective)))
+    } else {
+      Success(Right(ranges))
+    }
+  }
+}
+
+private fun expandAsciiCaseRanges(ranges: Array<CharRange>): Array<CharRange> {
+  expanded = mutable Vector[];
+  for (r in ranges) {
+    expanded.push(r);
+    // Overlap with 'A'..'Z' (65..90) -> add corresponding 'a'..'z' (97..122).
+    uLo = max(r.start, 65);
+    uHi = min(r.end, 90);
+    if (uLo <= uHi) {
+      expanded.push(CharRange(uLo + 32, uHi + 32));
+    };
+    // Overlap with 'a'..'z' (97..122) -> add corresponding 'A'..'Z' (65..90).
+    lLo = max(r.start, 97);
+    lHi = min(r.end, 122);
+    if (lLo <= lHi) {
+      expanded.push(CharRange(lLo - 32, lHi - 32));
+    };
+  };
+  CharClass::normalize(expanded).ranges
+}
+
+private base class Either<+A, +B> {
+  children =
+  | Left(value: A)
+  | Right(value: B)
+}
+
+private fun hexDigitValue(ch: Char): ?Int {
+  c = ch.code();
+  if (c >= 48 && c <= 57) {
+    Some(c - 48)
+  } else if (c >= 65 && c <= 70) {
+    Some(c - 55)
+  } else if (c >= 97 && c <= 102) {
+    Some(c - 87)
+  } else {
+    None()
+  }
+}
+
+private fun shorthandDigitRanges(): Array<CharRange> {
+  Array[CharRange(48, 57)]
+}
+
+private fun shorthandWordRanges(): Array<CharRange> {
+  Array[
+    CharRange(48, 57),
+    CharRange(65, 90),
+    CharRange(95, 95),
+    CharRange(97, 122),
+  ]
+}
+
+private fun shorthandSpaceRanges(): Array<CharRange> {
+  Array[
+    CharRange(9, 13), // \t \n \v \f \r
+    CharRange(32, 32), // ' '
+  ]
+}
+
+private fun shorthandDigit(negated: Bool): CharClass {
+  CharClass(shorthandDigitRanges(), negated)
+}
+
+private fun shorthandWord(negated: Bool): CharClass {
+  CharClass(shorthandWordRanges(), negated)
+}
+
+private fun shorthandSpace(negated: Bool): CharClass {
+  CharClass(shorthandSpaceRanges(), negated)
+}
+
+private fun posixClassRanges(name: String): ?Array<CharRange> {
+  name match {
+  | "alnum" ->
+    Some(Array[CharRange(48, 57), CharRange(65, 90), CharRange(97, 122)])
+  | "alpha" -> Some(Array[CharRange(65, 90), CharRange(97, 122)])
+  | "ascii" -> Some(Array[CharRange(0, 127)])
+  | "blank" -> Some(Array[CharRange(9, 9), CharRange(32, 32)])
+  | "cntrl" -> Some(Array[CharRange(0, 31), CharRange(127, 127)])
+  | "digit" -> Some(shorthandDigitRanges())
+  | "graph" -> Some(Array[CharRange(33, 126)])
+  | "lower" -> Some(Array[CharRange(97, 122)])
+  | "print" -> Some(Array[CharRange(32, 126)])
+  | "punct" ->
+    Some(
+      Array[
+        CharRange(33, 47),
+        CharRange(58, 64),
+        CharRange(91, 96),
+        CharRange(123, 126),
+      ],
+    )
+  | "space" -> Some(shorthandSpaceRanges())
+  | "upper" -> Some(Array[CharRange(65, 90)])
+  | "word" -> Some(shorthandWordRanges())
+  | "xdigit" ->
+    Some(Array[CharRange(48, 57), CharRange(65, 70), CharRange(97, 102)])
+  | _ -> None()
+  }
+}
+
+private fun invertRanges(ranges: Array<CharRange>): Array<CharRange> {
+  res = mutable Vector[];
+  cur = 0;
+  for (r in ranges) {
+    if (cur < r.start) {
+      res.push(CharRange(cur, r.start - 1));
+    };
+    !cur = r.end + 1;
+  };
+  if (cur <= 0x10FFFF) {
+    res.push(CharRange(cur, 0x10FFFF));
+  };
+  res.toArray()
+}
+
+fun parsePattern(
+  pattern: String,
+): Result<(Expr, Int, Array<(String, Int)>), RegexError> {
+  parser = mutable Parser(pattern.chars().toArray());
+  parser.parse()
+}
+
+module end;

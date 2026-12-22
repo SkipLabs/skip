@@ -1,0 +1,239 @@
+module SKRegex;
+
+private const kMaxBoundedRepeat: Int = 1000;
+private const kMaxInstructions: Int = 65536;
+private const kMaxCompileSteps: Int = 262144;
+
+private mutable class Compiler(
+  insts: mutable Vector<Inst> = mutable Vector[],
+  mutable workSteps: Int = 0,
+) {
+  mutable fun checkBudget(): Result<void, RegexError> {
+    this.!workSteps = this.workSteps + 1;
+    if (this.workSteps > kMaxCompileSteps) {
+      Failure(
+        RegexError(
+          `Compiled regex exceeds maximum compilation work budget (${kMaxCompileSteps})`,
+          0,
+        ),
+      )
+    } else if (this.insts.size() >= kMaxInstructions) {
+      Failure(
+        RegexError(
+          `Compiled regex exceeds maximum instruction budget (${kMaxInstructions})`,
+          0,
+        ),
+      )
+    } else {
+      Success(void)
+    }
+  }
+
+  mutable fun emit(inst: Inst): Int {
+    idx = this.insts.size();
+    this.insts.push(inst);
+    idx
+  }
+
+  mutable fun patch(idx: Int, inst: Inst): void {
+    this.insts.set(idx, inst);
+  }
+
+  mutable fun compileExpr(expr: Expr): Result<void, RegexError> {
+    this.checkBudget()?;
+    expr match {
+    | EmptyExpr() -> Success(void)
+    | LiteralExpr(ch, ci) ->
+      _ = this.emit(CharInst(ch, ci));
+      Success(void)
+    | AnyCharExpr(dotAll) ->
+      _ = this.emit(AnyInst(dotAll));
+      Success(void)
+    | ClassExpr(cls, ci) ->
+      _ = this.emit(ClassInst(cls, ci));
+      Success(void)
+    | AssertExpr(kind) ->
+      _ = this.emit(AssertInst(kind));
+      Success(void)
+    | ConcatExpr(parts) ->
+      for (part in parts) {
+        this.compileExpr(part)?;
+      };
+      Success(void)
+    | AltExpr(branches) -> this.compileAlt(branches)
+    | CaptureExpr(index, inner) ->
+      _ = this.emit(SaveInst(index * 2));
+      this.compileExpr(inner)?;
+      _ = this.emit(SaveInst(index * 2 + 1));
+      Success(void)
+    | RepeatExpr(inner, min, max, greedy) ->
+      this.compileRepeat(inner, min, max, greedy)
+    }
+  }
+
+  mutable fun compileAlt(branches: Array<Expr>): Result<void, RegexError> {
+    if (branches.isEmpty()) {
+      return Success(void);
+    };
+    if (branches.size() == 1) {
+      return this.compileExpr(branches[0]);
+    };
+    jumps = mutable Vector[];
+    for (i in Range(0, branches.size() - 1)) {
+      splitPc = this.emit(SplitInst(0, 0));
+      firstPc = this.insts.size();
+      this.compileExpr(branches[i])?;
+      jmpPc = this.emit(JmpInst(0));
+      jumps.push(jmpPc);
+      secondPc = this.insts.size();
+      this.patch(splitPc, SplitInst(firstPc, secondPc));
+    };
+    this.compileExpr(branches[branches.size() - 1])?;
+    endPc = this.insts.size();
+    for (jmpPc in jumps) {
+      this.patch(jmpPc, JmpInst(endPc));
+    };
+    Success(void)
+  }
+
+  mutable fun compileRepeat(
+    inner: Expr,
+    min: Int,
+    max: ?Int,
+    greedy: Bool,
+  ): Result<void, RegexError> {
+    limit = max match {
+    | Some(m) -> m
+    | None() -> min
+    };
+    if (min < 0 || limit > kMaxBoundedRepeat) {
+      return Failure(
+        RegexError(
+          `Repetition count ${limit} exceeds maximum ${kMaxBoundedRepeat}`,
+          0,
+        ),
+      );
+    };
+    // Emit required `min` copies.
+    for (_ in Range(0, min)) {
+      this.checkBudget()?;
+      this.compileExpr(inner)?;
+    };
+    max match {
+    | Some(m) ->
+      // Emit `m - min` optional copies.
+      for (_ in Range(min, m)) {
+        this.checkBudget()?;
+        splitPc = this.emit(SplitInst(0, 0));
+        bodyPc = this.insts.size();
+        this.compileExpr(inner)?;
+        afterPc = this.insts.size();
+        if (greedy) {
+          this.patch(splitPc, SplitInst(bodyPc, afterPc));
+        } else {
+          this.patch(splitPc, SplitInst(afterPc, bodyPc));
+        };
+      };
+      Success(void)
+    | None() ->
+      // Emit zero-or-more loop for the unbounded tail using an entry split +
+      // trailing split so nullable bodies preserve leftmost-first priority and
+      // empty captures.
+      entrySplitPc = this.emit(SplitInst(0, 0));
+      bodyPc = this.insts.size();
+      this.compileExpr(inner)?;
+      tailSplitPc = this.emit(SplitInst(0, 0));
+      afterPc = this.insts.size();
+      if (greedy) {
+        this.patch(entrySplitPc, SplitInst(bodyPc, afterPc));
+        this.patch(tailSplitPc, SplitInst(bodyPc, afterPc));
+      } else {
+        this.patch(entrySplitPc, SplitInst(afterPc, bodyPc));
+        this.patch(tailSplitPc, SplitInst(afterPc, bodyPc));
+      };
+      Success(void)
+    }
+  }
+}
+
+private fun isAnchoredStart(expr: Expr): Bool {
+  expr match {
+  | AssertExpr(AssertStartText()) -> true
+  | CaptureExpr(_, inner) -> isAnchoredStart(inner)
+  | ConcatExpr(parts) -> !parts.isEmpty() && isAnchoredStart(parts[0])
+  | AltExpr(branches) -> !branches.isEmpty() && branches.all(isAnchoredStart)
+  | _ -> false
+  }
+}
+
+private fun collectLiteralPrefix(expr: Expr, out: mutable Vector<Char>): Bool {
+  expr match {
+  | EmptyExpr() -> true
+  | AssertExpr(AssertStartText()) -> true
+  | LiteralExpr(ch, false) ->
+    out.push(ch);
+    true
+  | CaptureExpr(_, inner) -> collectLiteralPrefix(inner, out)
+  | ConcatExpr(parts) ->
+    for (part in parts) {
+      if (!collectLiteralPrefix(part, out)) {
+        return false;
+      };
+    };
+    true
+  | _ -> false
+  }
+}
+
+fun compileProgram(
+  expr: Expr,
+  numGroups: Int,
+  groupNames: Array<(String, Int)> = Array[],
+): Result<Program, RegexError> {
+  compiler = mutable Compiler();
+  _ = compiler.emit(SaveInst(0));
+  compiler.compileExpr(expr)?;
+  _ = compiler.emit(SaveInst(1));
+  _ = compiler.emit(MatchInst());
+  anchoredStart = isAnchoredStart(expr);
+  prefixVec = mutable Vector[];
+  _ = collectLiteralPrefix(expr, prefixVec);
+  literalPrefix = prefixVec.toArray();
+  literalPrefixStr = String::fromChars(literalPrefix);
+  Success(
+    Program(
+      compiler.insts.toArray(),
+      numGroups,
+      groupNames,
+      anchoredStart,
+      literalPrefix,
+      literalPrefixStr,
+    ),
+  )
+}
+
+fun compileSetProgram(exprs: Array<Expr>): Result<Array<Inst>, RegexError> {
+  if (exprs.isEmpty()) {
+    return Success(Array[]);
+  };
+  compiler = mutable Compiler();
+  n = exprs.size();
+  // Emit dispatch splits for patterns 0..n-1.
+  splitPcs = mutable Vector[];
+  for (_ in Range(0, n - 1)) {
+    splitPcs.push(compiler.emit(SplitInst(0, 0)));
+  };
+  entryPcs = mutable Vector[];
+  for (i in Range(0, n)) {
+    entryPcs.push(compiler.insts.size());
+    compiler.compileExpr(exprs[i])?;
+    _ = compiler.emit(SetMatchInst(i));
+  };
+  for (i in Range(0, n - 1)) {
+    nextDispatch = if (i + 1 < n - 1) splitPcs[i + 1] else entryPcs[n - 1];
+    compiler.patch(splitPcs[i], SplitInst(entryPcs[i], nextDispatch));
+  };
+  Success(compiler.insts.toArray())
+}
+
+module end;
