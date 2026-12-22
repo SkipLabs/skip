@@ -1,0 +1,87 @@
+// Server-Sent Events (SSE) writer over any `Sknet.Stream`.
+
+module Sknet;
+
+mutable class SseWriter(
+  private stream: mutable Stream,
+  private mutable headersSent: Bool = false,
+) {
+  untracked mutable fun sendHeaders(
+    extraHeaders: Map<String, String> = Map[],
+  ): Result<void, IO.Error> {
+    if (this.headersSent) return Success(void);
+    buf = mutable Vector<String>["HTTP/1.1 200 OK\r\n"];
+    seen = mutable UnorderedSet<String>[];
+    extraBuf = mutable Vector<String>[];
+    for (k => v in extraHeaders) {
+      if (!isValidHttpToken(k) || !isValidHeaderValue(v)) {
+        return Failure(IO.Error(22))
+      };
+      kl = k.lowercase();
+      if (kl == "transfer-encoding" || kl == "content-length") {
+        return Failure(IO.Error(22))
+      };
+      if (seen.contains(kl)) continue;
+      seen.insert(kl);
+      extraBuf.push(`${k}: ${v}\r\n`)
+    };
+    if (!seen.contains("content-type")) {
+      buf.push("Content-Type: text/event-stream\r\n")
+    };
+    if (!seen.contains("cache-control")) {
+      buf.push("Cache-Control: no-cache\r\n")
+    };
+    if (!seen.contains("connection")) {
+      buf.push("Connection: keep-alive\r\n")
+    };
+    for (line in extraBuf) buf.push(line);
+    buf.push("\r\n");
+    this.stream.writeString(buf.toArray().join("")) match {
+    | Success _ ->
+      this.!headersSent = true;
+      Success(void)
+    | Failure(err) -> Failure(err)
+    }
+  }
+
+  untracked mutable fun sendEvent(
+    data: String,
+    event: ?String = None(),
+    id: ?String = None(),
+  ): Result<void, IO.Error> {
+    id match {
+    | Some(v) if (!isValidHeaderValue(v)) -> return Failure(IO.Error(22))
+    | _ -> void
+    };
+    event match {
+    | Some(v) if (!isValidHeaderValue(v)) -> return Failure(IO.Error(22))
+    | _ -> void
+    };
+    if (!this.headersSent) {
+      this.sendHeaders()?
+    };
+    buf = mutable Vector<String>[];
+    id.each(v -> buf.push(`id: ${v}\n`));
+    event.each(v -> buf.push(`event: ${v}\n`));
+    normalized = data.replace("\r\n", "\n").replace("\r", "\n");
+    for (line in normalized.split("\n")) {
+      buf.push(`data: ${line}\n`)
+    };
+    buf.push("\n");
+    this.stream.writeString(buf.toArray().join(""))
+  }
+
+  untracked mutable fun sendKeepAlive(
+    comment: String = "ping",
+  ): Result<void, IO.Error> {
+    if (!isValidHeaderValue(comment)) {
+      return Failure(IO.Error(22))
+    };
+    if (!this.headersSent) {
+      this.sendHeaders()?
+    };
+    this.stream.writeString(`: ${comment}\n\n`)
+  }
+}
+
+module end;
