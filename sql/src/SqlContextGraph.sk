@@ -1,0 +1,1342 @@
+/*****************************************************************************/
+/* SKDB Multi-Context Engine backed by SKStore.ContextGraph (Phase C.1).     */
+/*                                                                           */
+/* Decomposes a SKDB database into independent SKStore.ContextGraph stages:  */
+/*   - `catalog`: schema metadata (`tableInfo`, `views`, `indexInput`,       */
+/*     `schemaVersion`). Mutated exclusively by DDL.                         */
+/*   - `table/<name>`: owns `/<name>/`, local PK/UNIQUE/secondary indexes,   */
+/*     and a bound `FeedDir` for zero-copy downstream mounts and tailing.    */
+/*                                                                           */
+/* Read-only SELECT queries pin `{catalog} U referenced_tables` atomically   */
+/* via `ContextGraph.readMany`, mount them zero-copy into an ephemeral       */
+/* query Context via `MountHandle::mount`, and run `evalSelect` lock-free.   */
+/*                                                                           */
+/* Single-table and multi-table DML execute on a `ContextGraphFork` scoped   */
+/* strictly to the touched `table/<name>` stages so disjoint-table writers   */
+/* commit concurrently without spurious CAS conflicts.                       */
+/*****************************************************************************/
+
+module alias P = SQLParser;
+
+module SKDB;
+
+private class CreateIndexAlreadyExistsNoop() extends Exception {
+  fun getMessage(): String {
+    "CreateIndex IF NOT EXISTS noop"
+  }
+}
+
+const kCatalogStageId: String = "catalog";
+const kSchemaVersionDir: SKStore.DirName = SKStore.DirName::create(
+  "/schemaVersion/",
+);
+
+fun tableStageId(tableName: String): String {
+  `table/${tableName.lowercase()}`
+}
+
+fun tableFeedDirName(tableName: String): SKStore.DirName {
+  SKStore.FeedDir::feedNameForTarget(
+    SKStore.DirName::create("/" + tableName.lowercase() + "/"),
+  )
+}
+
+private fun mountEagerDirZeroCopy<K: SKStore.Key, V: SKStore.File>(
+  targetCtx: mutable SKStore.Context,
+  sourceCtx: readonly SKStore.Context,
+  dirName: SKStore.DirName,
+  keyType: SKStore.Key ~> K,
+  fileType: SKStore.File ~> V,
+): void {
+  feedName = SKStore.FeedDir::feedNameForTarget(dirName);
+  if (sourceCtx.maybeGetFeedDir(feedName).isSome()) {
+    _ = SKStore.MountHandle::mount(
+      targetCtx,
+      dirName,
+      sourceCtx,
+      SKStore.FeedHandle(keyType, fileType, feedName),
+    )
+  }
+}
+
+// Collects all table/view names referenced by a parsed SQL Select statement.
+private fun collectSelectRefs(
+  select: P.Select,
+  out: mutable Set<String>,
+): void {
+  collectSelectCoreRefs(select.core, out);
+  for ((_, restCore) in select.rest) {
+    collectSelectCoreRefs(restCore, out)
+  };
+  select.orderBy.each(ob -> for ((e, _) in ob) collectExprRefs(e, out));
+  select.limit.each(e -> collectExprRefs(e, out))
+}
+
+private fun collectSelectCoreRefs(
+  core: P.SelectCore,
+  out: mutable Set<String>,
+): void {
+  core match {
+  | P.SelectCoreValues{values} ->
+    for (row in values) {
+      for (e in row) collectExprRefs(e, out)
+    }
+  | q @ P.SelectCoreQuery _ ->
+    q.from.each(from -> collectFromRefs(from, out));
+    for (p in q.params) {
+      p match {
+      | P.SelectExpr(e, _) -> collectExprRefs(e, out)
+      | P.SelectStar _ -> void
+      }
+    };
+    q.where.each(e -> collectExprRefs(e, out));
+    q.groupBy.each(es -> for (e in es) collectExprRefs(e, out));
+    q.having.each(e -> collectExprRefs(e, out))
+  }
+}
+
+private fun collectFromRefs(
+  from: P.SelectFrom,
+  out: mutable Set<String>,
+): void {
+  from match {
+  | P.FromTable{name} -> out.insert(name.lower)
+  | P.FromQuery{select} -> collectSelectRefs(select, out)
+  | P.Join{lhs, rhs, on} ->
+    collectFromRefs(lhs, out);
+    collectFromRefs(rhs, out);
+    on.each(e -> collectExprRefs(e, out))
+  }
+}
+
+private fun collectExprRefs(expr: P.Expr, out: mutable Set<String>): void {
+  expr match {
+  | P.Subquery(sel)
+  | P.Exists(sel, _) ->
+    collectSelectRefs(sel, out)
+  | P.UnOp(_, e)
+  | P.Cast(e, _)
+  | P.Collate(e, _)
+  | P.Check(e) ->
+    collectExprRefs(e, out)
+  | P.BinOp(_, e1, e2) ->
+    collectExprRefs(e1, out);
+    collectExprRefs(e2, out)
+  | P.Between(e1, e2, e3, _) ->
+    collectExprRefs(e1, out);
+    collectExprRefs(e2, out);
+    collectExprRefs(e3, out)
+  | P.Like(e1, e2, e3, _) ->
+    collectExprRefs(e1, out);
+    collectExprRefs(e2, out);
+    e3.each(e -> collectExprRefs(e, out))
+  | P.In(e, rhs, _) ->
+    collectExprRefs(e, out);
+    rhs match {
+    | P.InList(es) -> for (x in es) collectExprRefs(x, out)
+    | P.InSelect(sel) -> collectSelectRefs(sel, out)
+    }
+  | P.Call(_, args, _)
+  | P.Tuple(args) ->
+    for (a in args) collectExprRefs(a, out)
+  | P.Case(condOpt, whens, elseOpt) ->
+    condOpt.each(e -> collectExprRefs(e, out));
+    for ((w, t) in whens) {
+      collectExprRefs(w, out);
+      collectExprRefs(t, out)
+    };
+    elseOpt.each(e -> collectExprRefs(e, out))
+  | P.On _
+  | P.VNull()
+  | P.VInt _
+  | P.VFloat _
+  | P.VString _
+  | P.VSeqNum _
+  | P.VId _
+  | P.VCurrentTime _
+  | P.VCurrentDate _
+  | P.VCurrentTimestamp _
+  | P.VParam _
+  | P.VJSON _
+  | P.VPermission _
+  | P.Identifier _ ->
+    void
+  }
+}
+
+private fun collectStmtReadRefs(stmt: P.Stmt, out: mutable Set<String>): void {
+  stmt match {
+  | s @ P.Select _ -> collectSelectRefs(s, out)
+  | P.Insert{values} ->
+    values match {
+    | P.IQuery(sel) -> collectSelectRefs(sel, out)
+    | P.IValues(rows) ->
+      for (row in rows) {
+        for (e in row) collectExprRefs(e, out)
+      }
+    | P.IDefault() -> void
+    }
+  | P.Update{where, sets, from} ->
+    where.each(e -> collectExprRefs(e, out));
+    for (s in sets) collectExprRefs(s.value, out);
+    from.each(f -> collectFromRefs(f, out))
+  | P.Delete{where} -> where.each(e -> collectExprRefs(e, out))
+  | _ -> void
+  }
+}
+
+private fun stmtTargetTable(stmt: P.Stmt): ?String {
+  stmt match {
+  | P.Insert{name} -> Some(name.lower)
+  | P.Update{name} -> Some(name.lower)
+  | P.Delete{name} -> Some(name.lower)
+  | _ -> None()
+  }
+}
+
+private fun isDdlStmt(stmt: P.Stmt): Bool {
+  stmt match {
+  | P.CreateTableSchema _
+  | P.CreateTableAs _
+  | P.DropTable _
+  | P.CreateIndex _
+  | P.DropIndex _
+  | P.CreateView _
+  | P.DropView _
+  | P.AlterTable _ ->
+    true
+  | _ -> false
+  }
+}
+
+// Expands view names recursively using the pinned `catalog` snapshot so we
+// know the exact set of physical `table/<name>` stages a SELECT touches.
+private fun resolvePhysicalTables(
+  catalogSnap: readonly SKStore.Context,
+  names: readonly Set<String>,
+): Array<String> {
+  tables = mutable Set<String>[];
+  visitedViews = mutable Set<String>[];
+  stack = mutable Vector<String>[];
+  for (n in names) stack.push(n);
+
+  viewsDirOpt = catalogSnap.unsafeMaybeGetEagerDir(views);
+  tablesDirOpt = catalogSnap.unsafeMaybeGetEagerDir(tableInfo);
+
+  while (!stack.isEmpty()) {
+    name = stack.pop();
+    isView = viewsDirOpt match {
+    | Some(vdir) ->
+      arr = vdir.getArrayRaw(SKStore.SID::create(name));
+      if (arr.size() > 0) {
+        if (!visitedViews.contains(name)) {
+          visitedViews.add(name);
+          sf = SelectFile::type(arr[0]);
+          subRefs = mutable Set<String>[];
+          collectSelectRefs(sf.select, subRefs);
+          for (r in subRefs) stack.push(r)
+        };
+        true
+      } else {
+        false
+      }
+    | None() -> false
+    };
+    if (!isView) {
+      tablesDirOpt.each(tdir -> {
+        if (tdir.getArrayRaw(SKStore.SID::create(name)).size() > 0) {
+          tables.insert(name)
+        }
+      })
+    }
+  };
+  tables.toArray().sorted()
+}
+
+private fun buildCatalogStage(ctx: mutable SKStore.Context): void {
+  _ = getTableDir(ctx);
+  _ = getViewsDir(ctx);
+  _ = getIndexInputDir(ctx);
+  _ = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    kSchemaVersionDir,
+    Array[(SKStore.UnitID::singleton, SKStore.IntFile(0))],
+  );
+  _ = SKStore.FeedDir::bindForTarget(ctx, tableInfo);
+  _ = SKStore.FeedDir::bindForTarget(ctx, views);
+  _ = SKStore.FeedDir::bindForTarget(ctx, indexInput);
+  _ = SKStore.FeedDir::bindForTarget(ctx, kSchemaVersionDir);
+  ctx.update()
+}
+
+private fun bumpSchemaVersion(ctx: mutable SKStore.Context): Int {
+  verH = SKStore.EHandle(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    kSchemaVersionDir,
+  );
+  next =
+    verH
+      .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
+      .map(f -> f.value)
+      .default(0) + 1;
+  verH.writeArray(ctx, SKStore.UnitID::singleton, Array[SKStore.IntFile(next)]);
+  next
+}
+
+// Mounts catalog metadata and the requested physical tables (plus their local
+// indexes) zero-copy into an ephemeral query `Context`.
+private fun buildEphemeralQueryContext(
+  catalogSnap: readonly SKStore.Context,
+  tableSnaps: readonly Map<String, SKStore.Context>,
+  tableNames: Array<String>,
+  stageIdOf: String -> String = tableStageId,
+): mutable SKStore.Context {
+  queryCtx = makeSqlContext().mclone();
+  mountEagerDirZeroCopy(
+    queryCtx,
+    catalogSnap,
+    tableInfo,
+    SKStore.SID::keyType,
+    DirDescr::type,
+  );
+  mountEagerDirZeroCopy(
+    queryCtx,
+    catalogSnap,
+    views,
+    SKStore.SID::keyType,
+    SelectFile::type,
+  );
+
+  idxByColEntries = mutable Vector<(SKStore.SID, Array<IndexDescr>)>[];
+  idxByNameEntries = mutable Vector<(SKStore.SID, Array<IndexDescr>)>[];
+
+  for (tName in tableNames) {
+    tSnap = tableSnaps[stageIdOf(tName)];
+    tDir = SKStore.DirName::create("/" + tName + "/");
+    mountEagerDirZeroCopy(
+      queryCtx,
+      tSnap,
+      tDir,
+      RowKey::keyType,
+      RowValues::type,
+    );
+    tSnap.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
+      for (k in dir.keys()) {
+        sid = SKStore.SID::keyType(k);
+        descrs = dir.getArrayRaw(k).map(IndexDescr::type);
+        if (!descrs.isEmpty()) {
+          idxByColEntries.push((sid, descrs));
+          for (idxDescr in descrs) {
+            if (idxDescr.dirName != tDir) {
+              if (queryCtx.unsafeMaybeGetDir(idxDescr.dirName).isNone()) {
+                mountEagerDirZeroCopy(
+                  queryCtx,
+                  tSnap,
+                  idxDescr.dirName,
+                  RowKey::keyType,
+                  RowValues::type,
+                )
+              }
+            }
+          }
+        }
+      }
+    });
+    tSnap.unsafeMaybeGetEagerDir(indexByName).each(dir -> {
+      for (k in dir.keys()) {
+        sid = SKStore.SID::keyType(k);
+        descrs = dir.getArrayRaw(k).map(IndexDescr::type);
+        if (!descrs.isEmpty()) {
+          idxByNameEntries.push((sid, descrs))
+        }
+      }
+    })
+  };
+
+  if (!idxByColEntries.isEmpty()) {
+    _ = queryCtx.mkdirMulti(
+      SKStore.SID::keyType,
+      IndexDescr::type,
+      indexByCol,
+      idxByColEntries.toArray(),
+    )
+  };
+  if (!idxByNameEntries.isEmpty()) {
+    _ = queryCtx.mkdirMulti(
+      SKStore.SID::keyType,
+      IndexDescr::type,
+      indexByName,
+      idxByNameEntries.toArray(),
+    )
+  };
+  queryCtx
+}
+
+mutable class SqlContextGraph private {
+  mutable graph: mutable SKStore.ContextGraph,
+  private durability: SKStore.Durability,
+  private slotPrefix: String,
+  private sync: Bool,
+  private knownTables: mutable Set<String>,
+  private registeredStages: mutable Set<String>,
+  private inMemoryStageGen: mutable Map<String, Int> = mutable Map[],
+  options: Options,
+} {
+  static fun create{
+    durability: SKStore.Durability = SKStore.InMemory(),
+    slotPrefix: String = "skdb_cg_",
+    sync: Bool = false,
+    options: Options = Options{
+      alwaysAllowJoins => true,
+      backtrace => false,
+      sync => false,
+      reactive => false,
+      showUsedIndexes => false,
+    },
+  }: mutable this {
+    graph = SKStore.ContextGraph::create{durability, slotPrefix, sync};
+    graph.addStageFun{id => kCatalogStageId, build => (_, _) ~> void};
+    _ = graph.run{
+      targets => Some(Array[kCatalogStageId]),
+      inputs => Map[
+        kCatalogStageId => tx ~> {
+          ctx = tx.unsafeContext();
+          if (ctx.unsafeMaybeGetEagerDir(kSchemaVersionDir).isNone()) {
+            buildCatalogStage(ctx)
+          }
+        },
+      ],
+    };
+    cg = mutable static{
+      graph,
+      durability,
+      slotPrefix,
+      sync,
+      knownTables => mutable Set[],
+      registeredStages => mutable Set[kCatalogStageId],
+      options,
+    };
+    cg.syncKnownTablesFromCatalog();
+    cg
+  }
+
+  mutable fun close(): void {
+    this.graph.close()
+  }
+
+  private static fun readSchemaVersionFromSnap(
+    ctx: readonly SKStore.Context,
+  ): Int {
+    SKStore.EHandle(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      kSchemaVersionDir,
+    )
+      .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
+      .map(f -> f.value)
+      .default(0)
+  }
+
+  readonly fun schemaVersion(): Int {
+    this.graph.read(kCatalogStageId, static::readSchemaVersionFromSnap)
+  }
+
+  readonly fun tableNames(): Array<String> {
+    this.graph.read(kCatalogStageId, ctx -> {
+      out = mutable Vector<String>[];
+      ctx.unsafeMaybeGetEagerDir(tableInfo).each(dir -> {
+        for (k in dir.keys()) {
+          if (dir.getArrayRaw(k).size() > 0) {
+            out.push(SKStore.SID::keyType(k).value)
+          }
+        }
+      });
+      out.toArray().sorted()
+    })
+  }
+
+  // Ensures `this.knownTables` and registered stages match `catalog`
+  // (adding newly created tables and pruning tables dropped by another handle).
+  mutable fun syncKnownTablesFromCatalog(): void {
+    descrs = this.graph.read(kCatalogStageId, ctx -> {
+      out = mutable Vector<(String, DirDescr)>[];
+      ctx.unsafeMaybeGetEagerDir(tableInfo).each(dir -> {
+        for (k in dir.keys()) {
+          sid = SKStore.SID::keyType(k);
+          arr = dir.getArrayRaw(k);
+          if (arr.size() > 0) {
+            out.push((sid.value, DirDescr::type(arr[0])))
+          }
+        }
+      });
+      out.toArray()
+    });
+    liveSet = mutable Set<String>[];
+    for ((tName, descr) in descrs) {
+      liveSet.insert(tName);
+      this.registerTableStage(tName, descr)
+    };
+    stale = mutable Vector<String>[];
+    for (tName in this.knownTables) {
+      if (!liveSet.contains(tName)) stale.push(tName)
+    };
+    for (tName in stale) {
+      this.knownTables.remove(tName)
+    }
+  }
+
+  private readonly fun currentTableStageId(tName: String): String {
+    if (this.durability.isPersistent()) {
+      tableStageId(tName)
+    } else {
+      gen = this.inMemoryStageGen.maybeGet(tName).default(0);
+      `table/g${gen}/${tName}`
+    }
+  }
+
+  private mutable fun registerTableStage(
+    tName: String,
+    _dirDescr: DirDescr,
+  ): void {
+    stageId = this.currentTableStageId(tName);
+    if (!this.knownTables.contains(tName)) {
+      this.knownTables.add(tName)
+    };
+    if (this.registeredStages.contains(stageId)) return void;
+    this.registeredStages.add(stageId);
+    this.graph.addStageFun{id => stageId, build => (_, _) ~> void}
+  }
+
+  // Executes a single SQL statement or semicolon-separated script (including
+  // `BEGIN TRANSACTION ... COMMIT;`), routing:
+  //   - Read-only SELECTs -> lock-free `readMany` + ephemeral mounted Context
+  //   - Single/multi-table DML -> `ContextGraphFork` scoped to touched tables
+  //   - DDL -> exclusive catalog + table stage lifecycle update
+  mutable fun evalSql(
+    sql: String,
+    params: Map<String, P.Value> = Map[],
+  ): Result<Array<SelectOutput>, Error> {
+    parser = P.Parser::create(sql);
+    allOutputs = mutable Vector<SelectOutput>[];
+    loop {
+      stmt = parser.next_stmt() match {
+      | Success(None()) -> break void
+      | Success(Some(s)) -> s
+      | Failure(err) -> return Failure(SqlError(0, err.getMessage()))
+      };
+      batchRes = stmt match {
+      | P.BeginTransaction _ ->
+        txStmts = mutable Vector<P.Stmt>[];
+        loop {
+          nextStmt = parser.next_stmt() match {
+          | Success(None()) ->
+            return Failure(
+              SqlError(stmt.pos, "Unterminated transaction (missing COMMIT)"),
+            )
+          | Success(Some(s)) -> s
+          | Failure(err) -> return Failure(SqlError(0, err.getMessage()))
+          };
+          nextStmt match {
+          | P.EndTransaction _ -> break void
+          | P.BeginTransaction{pos} ->
+            return Failure(SqlError(pos, "Nested transactions not supported"))
+          | s -> txStmts.push(s)
+          }
+        };
+        this.evalBatch(txStmts.toArray(), params, true)
+      | P.EndTransaction{pos} ->
+        return Failure(SqlError(pos, "COMMIT outside of transaction"))
+      | s -> this.evalBatch(Array[s], params, false)
+      };
+      batchRes match {
+      | Success(outs) -> for (o in outs) allOutputs.push(o)
+      | Failure(err) -> return Failure(err)
+      }
+    };
+    Success(allOutputs.toArray())
+  }
+
+  private mutable fun evalBatch(
+    statements: Array<P.Stmt>,
+    params: Map<String, P.Value>,
+    isTransaction: Bool,
+  ): Result<Array<SelectOutput>, Error> {
+    if (statements.isEmpty()) return Success(Array[]);
+    this.syncKnownTablesFromCatalog();
+
+    if (isReadOnlyBatch(statements)) {
+      return this.evalReadOnlyBatch(statements, params)
+    };
+    if (statements.any(isDdlStmt)) {
+      if (isTransaction) {
+        return Failure(
+          SqlError(
+            statements[0].pos,
+            "DDL statements inside multi-statement transactions are not supported",
+          ),
+        )
+      };
+      outs = mutable Vector<SelectOutput>[];
+      for (stmt in statements) {
+        this.evalDdl(stmt, params) match {
+        | Success(o) -> for (x in o) outs.push(x)
+        | Failure(err) -> return Failure(err)
+        }
+      };
+      return Success(outs.toArray())
+    };
+    this.evalDmlBatch(statements, params, isTransaction)
+  }
+
+  // Resolves physical tables referenced by `refs` and pins a schemaVersion-
+  // consistent `readMany` snapshot (retrying on concurrent DDL between
+  // discovery and `readMany`).
+  private readonly fun readConsistentSnapshots<T>(
+    refs: readonly Set<String>,
+    body: (
+      SKStore.Context,
+      readonly Map<String, SKStore.Context>,
+      Array<String>,
+    ) -> T,
+  ): T {
+    for (_attempt in Range(0, 8)) {
+      (ver0, physicalTables) = this.graph.read(kCatalogStageId, catalogSnap ->
+        (
+          static::readSchemaVersionFromSnap(catalogSnap),
+          resolvePhysicalTables(catalogSnap, refs),
+        )
+      );
+      stageIds = mutable Vector<String>[kCatalogStageId];
+      for (t in physicalTables) stageIds.push(this.currentTableStageId(t));
+      matched: ?T = this.graph.readMany(stageIds.toArray(), snaps -> {
+        pinnedCatalog = snaps[kCatalogStageId];
+        if (static::readSchemaVersionFromSnap(pinnedCatalog) != ver0) {
+          None()
+        } else {
+          Some(body(pinnedCatalog, snaps, physicalTables))
+        }
+      });
+      matched match {
+      | Some(v) -> return v
+      | None() -> void
+      }
+    };
+    throw SqlError(
+      0,
+      "Concurrent schema modification prevented consistent snapshot read",
+    )
+  }
+
+  // Lock-free read path using `ContextGraph.readMany` + zero-copy `MountHandle`.
+  private readonly fun evalReadOnlyBatch(
+    statements: Array<P.Stmt>,
+    params: Map<String, P.Value>,
+  ): Result<Array<SelectOutput>, Error> {
+    refs = mutable Set<String>[];
+    for (stmt in statements) collectStmtReadRefs(stmt, refs);
+
+    try {
+      outputs = this.readConsistentSnapshots(
+        refs,
+        (catalogSnap, snaps, physicalTables) -> {
+          queryCtx = buildEphemeralQueryContext(
+            catalogSnap,
+            snaps,
+            physicalTables,
+            this.currentTableStageId,
+          );
+          evalStatementsOnContext(
+            queryCtx,
+            statements,
+            this.options,
+            params,
+            true,
+          )
+        },
+      );
+      Success(outputs)
+    } catch {
+    | err @ Error _ -> Failure(err)
+    | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+    | exn -> throw exn
+    }
+  }
+
+  private mutable fun evalDdl(
+    stmt: P.Stmt,
+    params: Map<String, P.Value>,
+  ): Result<Array<SelectOutput>, Error> {
+    res: Result<Array<SelectOutput>, Error> = try {
+      stmt match {
+      | P.CreateTableSchema{pos, name, schema, ifNotExists} ->
+        tName = name.lower;
+        dirDescr = computeTableDescr(name, schema.columns);
+        (tableExists, viewExists) = this.graph.read(kCatalogStageId, ctx -> {
+          key = SKStore.SID::create(tName);
+          tEx = ctx
+            .unsafeMaybeGetEagerDir(tableInfo)
+            .map(d -> d.getArrayRaw(key).size() > 0)
+            .default(false);
+          vEx = ctx
+            .unsafeMaybeGetEagerDir(views)
+            .map(d -> d.getArrayRaw(key).size() > 0)
+            .default(false);
+          (tEx, vEx)
+        });
+        if (viewExists) {
+          Failure<Array<SelectOutput>, Error>(
+            SqlError(pos, `View '${name}' already exists`),
+          )
+        } else if (tableExists) {
+          if (ifNotExists) {
+            Success(Array[])
+          } else {
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(pos, `Table '${name}' already exists`),
+            )
+          }
+        } else {
+          wasKnown = this.knownTables.contains(tName);
+          this.registerTableStage(tName, dirDescr);
+          stageId = this.currentTableStageId(tName);
+          opts = this.options;
+          try {
+            _ = this.graph.run{
+              targets => Some(Array[kCatalogStageId, stageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  key = SKStore.SID::create(tName);
+                  vDir = getViewsDir(ctx);
+                  if (vDir.unsafeGetArray(ctx, key).size() > 0) {
+                    error(pos, `View '${name}' already exists`)
+                  };
+                  tDir = getTableDir(ctx);
+                  if (tDir.unsafeGetArray(ctx, key).size() > 0) {
+                    if (!ifNotExists) {
+                      error(pos, `Table '${name}' already exists`)
+                    }
+                  } else {
+                    tDir.writeArray(ctx, key, Array[dirDescr]);
+                    _ = bumpSchemaVersion(ctx);
+                    ctx.update()
+                  }
+                },
+                stageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  eval = Evaluator{options => opts, user => None()};
+                  eval.createTable(ctx, pos, dirDescr.name, dirDescr, true);
+                  _ = SKStore.FeedDir::bindForTarget(ctx, dirDescr.dirName);
+                  ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
+                    for (k in dir.keys()) {
+                      for (f in dir.getArrayRaw(k)) {
+                        idxDescr = IndexDescr::type(f);
+                        if (idxDescr.dirName != dirDescr.dirName) {
+                          feedName = SKStore.FeedDir::feedNameForTarget(
+                            idxDescr.dirName,
+                          );
+                          if (ctx.maybeGetFeedDir(feedName).isNone()) {
+                            _ = SKStore.FeedDir::bindForTarget(
+                              ctx,
+                              idxDescr.dirName,
+                            )
+                          }
+                        }
+                      }
+                    }
+                  });
+                  ctx.update()
+                },
+              ],
+            }
+          } catch {
+          | exn ->
+            if (!wasKnown) this.knownTables.remove(tName);
+            throw exn
+          };
+          Success(Array[])
+        }
+
+      | P.DropTable{pos, name, ifExists} ->
+        tName = name.lower;
+        exists = this.graph.read(kCatalogStageId, ctx ->
+          ctx
+            .unsafeMaybeGetEagerDir(tableInfo)
+            .map(d -> d.getArrayRaw(SKStore.SID::create(tName)).size() > 0)
+            .default(false)
+        );
+        if (!exists) {
+          if (ifExists) {
+            Success(Array[])
+          } else {
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(pos, `Table not found: ${name}`),
+            )
+          }
+        } else {
+          stageId = this.currentTableStageId(tName);
+          clearCatalogTableAndIndexes = (ctx: mutable SKStore.Context) ~> {
+            tDir = getTableDir(ctx);
+            tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
+            inDir = getIndexInputDir(ctx);
+            inEager = ctx.unsafeGetEagerDir(inDir.dirName);
+            for (k in inEager.keys()) {
+              arr = inEager.getArrayRaw(k);
+              if (
+                arr.size() > 0 &&
+                P.CreateIndex::type(arr[0]).on.lower == tName
+              ) {
+                inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
+              }
+            };
+            _ = bumpSchemaVersion(ctx);
+            ctx.update()
+          };
+          if (this.durability.isPersistent()) {
+            // Build `nextGraph` without mutating `this` until the single atomic
+            // commit (catalog deletion + `pendingRemovals` for `stageId`) succeeds.
+            nextGraph = SKStore.ContextGraph::create{
+              durability => this.durability,
+              slotPrefix => this.slotPrefix,
+              sync => this.sync,
+            };
+            nextGraph.addStageFun{
+              id => kCatalogStageId,
+              build => (_, _) ~> void,
+            };
+            nextStages = mutable Set<String>[kCatalogStageId];
+            for (remTable in this.knownTables) {
+              if (remTable != tName) {
+                remStage = tableStageId(remTable);
+                nextStages.insert(remStage);
+                nextGraph.addStageFun{id => remStage, build => (_, _) ~> void}
+              }
+            };
+            nextGraph.removeStage(stageId);
+            _ = nextGraph.run{
+              targets => Some(Array[kCatalogStageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~>
+                  clearCatalogTableAndIndexes(tx.unsafeContext()),
+              ],
+            };
+            this.!graph = nextGraph;
+            this.knownTables.remove(tName);
+            this.registeredStages.clear();
+            for (sid in nextStages) this.registeredStages.add(sid)
+          } else {
+            tDirName = SKStore.DirName::create("/" + tName + "/");
+            _ = this.graph.run{
+              targets => Some(Array[kCatalogStageId, stageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~>
+                  clearCatalogTableAndIndexes(tx.unsafeContext()),
+                stageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  // Collect all secondary index dirs & feeds BEFORE clearing indexInput.
+                  idxDirs = mutable Vector<SKStore.DirName>[];
+                  ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
+                    for (k in dir.keys()) {
+                      for (f in dir.getArrayRaw(k)) {
+                        idxDescr = IndexDescr::type(f);
+                        if (idxDescr.dirName != tDirName) {
+                          idxDirs.push(idxDescr.dirName)
+                        }
+                      }
+                    }
+                  });
+                  inDir = getIndexInputDir(ctx);
+                  for (k in ctx.unsafeGetEagerDir(inDir.dirName).keys()) {
+                    inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
+                  };
+                  ctx.update();
+                  for (iDir in idxDirs) {
+                    iFeed = SKStore.FeedDir::feedNameForTarget(iDir);
+                    if (ctx.maybeGetFeedDir(iFeed).isSome()) {
+                      ctx.removeFeedDir(iFeed)
+                    };
+                    if (ctx.unsafeMaybeGetDir(iDir).isSome()) {
+                      ctx.removeDir(iDir)
+                    }
+                  };
+                  feedName = SKStore.FeedDir::feedNameForTarget(tDirName);
+                  if (ctx.maybeGetFeedDir(feedName).isSome()) {
+                    ctx.removeFeedDir(feedName)
+                  };
+                  if (ctx.unsafeMaybeGetDir(tDirName).isSome()) {
+                    ctx.removeDir(tDirName)
+                  };
+                  tDir = getTableDir(ctx);
+                  tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
+                  ctx.update()
+                },
+              ],
+            };
+            this.knownTables.remove(tName);
+            prevGen = this.inMemoryStageGen.maybeGet(tName).default(0);
+            this.inMemoryStageGen.set(tName, prevGen + 1)
+          };
+          Success(Array[])
+        }
+
+      | idx @ P.CreateIndex{
+        pos,
+        name => idxName,
+        on => tableName,
+        ifNotExists,
+      } ->
+        tName = tableName.lower;
+        (tableExists, indexExists) = this.graph.read(kCatalogStageId, ctx -> {
+          tEx = ctx
+            .unsafeMaybeGetEagerDir(tableInfo)
+            .map(d -> d.getArrayRaw(SKStore.SID::create(tName)).size() > 0)
+            .default(false);
+          iEx = ctx
+            .unsafeMaybeGetEagerDir(indexInput)
+            .map(d ->
+              d.getArrayRaw(SKStore.SID::create(idxName.lower)).size() > 0
+            )
+            .default(false);
+          (tEx, iEx)
+        });
+        if (!tableExists) {
+          Failure(SqlError(pos, `Table not found: ${tableName}`))
+        } else if (indexExists) {
+          if (ifNotExists) {
+            Success(Array[])
+          } else {
+            Failure(SqlError(pos, `Index '${idxName}' already exists`))
+          }
+        } else {
+          stageId = this.currentTableStageId(tName);
+          opts = this.options;
+          try {
+            _ = this.graph.run{
+              targets => Some(Array[kCatalogStageId, stageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  tDir = getTableDir(ctx);
+                  if (
+                    tDir
+                      .unsafeGetArray(ctx, SKStore.SID::create(tName))
+                      .size() == 0
+                  ) {
+                    error(pos, `Table not found: ${tableName}`)
+                  };
+                  inDir = getIndexInputDir(ctx);
+                  key = SKStore.SID::create(idxName.lower);
+                  if (inDir.unsafeGetArray(ctx, key).size() > 0) {
+                    if (ifNotExists) {
+                      throw CreateIndexAlreadyExistsNoop()
+                    } else {
+                      error(pos, `Index '${idxName}' already exists`)
+                    }
+                  };
+                  inDir.writeArray(ctx, key, Array[idx]);
+                  _ = bumpSchemaVersion(ctx);
+                  ctx.update()
+                },
+                stageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  outs = mutable Vector<SelectOutput>[];
+                  evalWithContext(opts, ctx, params, idx, false, outs);
+                  ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
+                    for (k in dir.keys()) {
+                      for (f in dir.getArrayRaw(k)) {
+                        idxDescr = IndexDescr::type(f);
+                        tDir = SKStore.DirName::create("/" + tName + "/");
+                        if (idxDescr.dirName != tDir) {
+                          feedName = SKStore.FeedDir::feedNameForTarget(
+                            idxDescr.dirName,
+                          );
+                          if (ctx.maybeGetFeedDir(feedName).isNone()) {
+                            _ = SKStore.FeedDir::bindForTarget(
+                              ctx,
+                              idxDescr.dirName,
+                            )
+                          }
+                        }
+                      }
+                    }
+                  });
+                  ctx.update()
+                },
+              ],
+            }
+          } catch {
+          | CreateIndexAlreadyExistsNoop() -> void
+          };
+          Success(Array[])
+        }
+
+      | viewStmt @ P.CreateView{
+        pos,
+        name => viewName,
+        query => P.SQuery(selectAst @ P.Select _),
+        ifNotExists,
+        reactive,
+      } ->
+        if (reactive) {
+          Failure<Array<SelectOutput>, Error>(
+            SqlError(
+              pos,
+              "Reactive views in SqlContextGraph are planned for Phase C.2",
+            ),
+          )
+        } else if (selectAst.core is P.SelectCoreValues _) {
+          Failure<Array<SelectOutput>, Error>(
+            SqlError(
+              selectAst.pos,
+              "CREATE VIEW AS VALUES ... not implemented",
+            ),
+          )
+        } else {
+          refs = mutable Set<String>[];
+          collectSelectRefs(selectAst, refs);
+          opts = this.options;
+          cselect1 = this.readConsistentSnapshots(
+            refs,
+            (catalogSnap, snaps, physicalTables) -> {
+              queryCtx = buildEphemeralQueryContext(
+                catalogSnap,
+                snaps,
+                physicalTables,
+                this.currentTableStageId,
+              );
+              compiler = SKDB.Compiler::create(
+                false,
+                opts,
+                selectAst.pos,
+                params,
+              );
+              compiler.compileSelect(queryCtx, selectAst, viewName, true)
+            },
+          );
+          _ = this.graph.run{
+            targets => Some(Array[kCatalogStageId]),
+            inputs => Map[
+              kCatalogStageId => tx ~> {
+                ctx = tx.unsafeContext();
+                viewsDir = getViewsDir(ctx);
+                key = SKStore.SID::create(viewName.lower);
+                existing = viewsDir.unsafeGetArray(ctx, key);
+                if (existing.size() > 0) {
+                  existing[0] match {
+                  | _ if (!ifNotExists) ->
+                    error(pos, "VIEW " + viewName + " already exists")
+                  | SelectFile(_, _, _, _, _, cs, _, _) if (cselect1 != cs) ->
+                    error(
+                      pos,
+                      "VIEW " +
+                        viewName +
+                        " already exists with a different query",
+                    )
+                  | _ -> void
+                  }
+                } else {
+                  tablesDir = ctx.unsafeGetEagerDir(getTableDir(ctx).dirName);
+                  if (tablesDir.getArrayRaw(key).size() != 0) {
+                    error(pos, "Table " + viewName + " exists")
+                  };
+                  viewsDir.writeArray(
+                    ctx,
+                    key,
+                    Array[
+                      SelectFile(
+                        ctx.getTick().value,
+                        viewName,
+                        false,
+                        viewStmt.toString(),
+                        (selectAst.core as P.SelectCoreQuery _).params,
+                        cselect1,
+                        selectAst,
+                        params,
+                      ),
+                    ],
+                  );
+                  _ = bumpSchemaVersion(ctx);
+                  ctx.update()
+                }
+              },
+            ],
+          };
+          Success(Array[])
+        }
+
+      | dropView @ P.DropView _ ->
+        opts = this.options;
+        _ = this.graph.run{
+          targets => Some(Array[kCatalogStageId]),
+          inputs => Map[
+            kCatalogStageId => tx ~> {
+              ctx = tx.unsafeContext();
+              outs = mutable Vector<SelectOutput>[];
+              evalWithContext(opts, ctx, params, dropView, false, outs);
+              _ = bumpSchemaVersion(ctx);
+              ctx.update()
+            },
+          ],
+        };
+        Success(Array[])
+
+      | other ->
+        Failure(
+          SqlError(
+            other.pos,
+            "Unsupported DDL statement in SqlContextGraph Phase C.1",
+          ),
+        )
+      }
+    } catch {
+    | err @ Error _ -> Failure(err)
+    | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+    | exn -> throw exn
+    };
+    res
+  }
+
+  // Executes single-table or multi-table DML atomically on a `ContextGraphFork`
+  // scoped strictly to the touched `table/<name>` stages.
+  private mutable fun evalDmlBatch(
+    statements: Array<P.Stmt>,
+    params: Map<String, P.Value>,
+    isTransaction: Bool,
+  ): Result<Array<SelectOutput>, Error> {
+    targetSet = mutable Set<String>[];
+    readSet = mutable Set<String>[];
+    for (stmt in statements) {
+      stmtTargetTable(stmt).each(t -> targetSet.insert(t));
+      collectStmtReadRefs(stmt, readSet)
+    };
+    for (t in targetSet) {
+      if (!this.knownTables.contains(t)) {
+        return Failure(SqlError(statements[0].pos, `Table not found: ${t}`))
+      }
+    };
+    targetTables = targetSet.toArray().sorted();
+    targetStageIds = targetTables.map(this.currentTableStageId);
+
+    // Pin a single schemaVersion-consistent snapshot of catalog + all external
+    // read-only tables for the duration of this DML batch/transaction.
+    allRefs = mutable Set<String>[];
+    for (r in readSet) allRefs.insert(r);
+    for (t in targetTables) allRefs.insert(t);
+
+    opts = this.options;
+    fkOpt: ?mutable SKStore.ContextGraphFork = None();
+    try {
+      (
+        startSchemaVer,
+        pinnedCatalog,
+        pinnedParentSnaps,
+      ) = this.readConsistentSnapshots(allRefs, (catSnap, snaps, _phys) ->
+        (static::readSchemaVersionFromSnap(catSnap), catSnap, snaps)
+      );
+      fk = this.graph.fork{stages => Some(targetStageIds)};
+      !fkOpt = Some(fk);
+      outputs = mutable Vector<SelectOutput>[];
+      // Execute statement-by-statement on the fork so multi-table transactions
+      // see their own prior writes (via `fk.workingSnap`) alongside the single
+      // pinned snapshot of untouched tables, and commit atomically at `fk.merge()`.
+      for (stmt in statements) {
+        stmtTargetTable(stmt) match {
+        | Some(tName) ->
+          tStage = this.currentTableStageId(tName);
+          stmtReads = mutable Set<String>[];
+          collectStmtReadRefs(stmt, stmtReads);
+          hasViewRef = pinnedCatalog
+            .unsafeMaybeGetEagerDir(views)
+            .map(vd ->
+              stmtReads.any(r ->
+                vd.getArrayRaw(SKStore.SID::create(r)).size() > 0
+              )
+            )
+            .default(false);
+          peerTables = resolvePhysicalTables(pinnedCatalog, stmtReads).filter(
+            p -> p != tName,
+          );
+          needsCrossTableMount = !peerTables.isEmpty() || hasViewRef;
+
+          if (!needsCrossTableMount) {
+            _ = fk.run{
+              targets => Some(Array[tStage]),
+              inputs => Map[
+                tStage => tx ~> {
+                  ctx = tx.unsafeContext();
+                  localOuts = mutable Vector<SelectOutput>[];
+                  clearEphemeralSqlGlobals(ctx);
+                  evalWithContext(
+                    opts,
+                    ctx,
+                    params,
+                    stmt,
+                    isTransaction,
+                    localOuts,
+                  );
+                  clearEphemeralSqlGlobals(ctx)
+                },
+              ],
+            }
+          } else {
+            peerSnaps = mutable Map<String, SKStore.Context>[];
+            for (p in peerTables) {
+              pStage = this.currentTableStageId(p);
+              peerSnaps.set(
+                p,
+                if (targetSet.contains(p)) {
+                  fk.workingSnap(pStage)
+                } else {
+                  pinnedParentSnaps[pStage]
+                },
+              )
+            };
+            frozenPeerSnaps = peerSnaps.chill();
+            _ = fk.run{
+              targets => Some(Array[tStage]),
+              inputs => Map[
+                tStage => tx ~> {
+                  ctx = tx.unsafeContext();
+                  localOuts = mutable Vector<SelectOutput>[];
+                  mountedDirs = mutable Vector<SKStore.DirName>[];
+                  tInfoDir = getTableDir(ctx);
+                  addedTableInfoKeys = mutable Vector<SKStore.SID>[];
+                  vDir = getViewsDir(ctx);
+                  addedViewKeys = mutable Vector<SKStore.SID>[];
+                  for (p in peerTables) {
+                    pSnap = frozenPeerSnaps[p];
+                    pDir = SKStore.DirName::create("/" + p + "/");
+                    mountEagerDirZeroCopy(
+                      ctx,
+                      pSnap,
+                      pDir,
+                      RowKey::keyType,
+                      RowValues::type,
+                    );
+                    mountedDirs.push(pDir);
+                    pinnedCatalog
+                      .unsafeMaybeGetEagerDir(tableInfo)
+                      .each(cdir -> {
+                        sid = SKStore.SID::create(p);
+                        arr = cdir.getArrayRaw(sid);
+                        if (arr.size() > 0) {
+                          tInfoDir.writeArray(
+                            ctx,
+                            sid,
+                            Array[DirDescr::type(arr[0])],
+                          );
+                          addedTableInfoKeys.push(sid)
+                        }
+                      })
+                  };
+                  if (hasViewRef) {
+                    pinnedCatalog.unsafeMaybeGetEagerDir(views).each(cviews -> {
+                      for (vk in cviews.keys()) {
+                        sid = SKStore.SID::keyType(vk);
+                        arr = cviews.getArrayRaw(vk);
+                        if (arr.size() > 0) {
+                          vDir.writeArray(
+                            ctx,
+                            sid,
+                            Array[SelectFile::type(arr[0])],
+                          );
+                          addedViewKeys.push(sid)
+                        }
+                      }
+                    })
+                  };
+                  clearEphemeralSqlGlobals(ctx);
+                  try {
+                    evalWithContext(
+                      opts,
+                      ctx,
+                      params,
+                      stmt,
+                      isTransaction,
+                      localOuts,
+                    )
+                  } finally {
+                    for (sid in addedViewKeys) {
+                      vDir.writeArray(ctx, sid, Array[])
+                    };
+                    for (sid in addedTableInfoKeys) {
+                      tInfoDir.writeArray(ctx, sid, Array[])
+                    };
+                    for (mDir in mountedDirs) {
+                      ctx.removeMount(mDir);
+                      ctx.removeDir(mDir)
+                    };
+                    clearEphemeralSqlGlobals(ctx)
+                  }
+                },
+              ],
+            }
+          }
+        | None() ->
+          // Read-only SELECT inside a transaction: read from fork workingSnaps
+          // for mutated tables and the pinned snapshot for untouched tables.
+          stmtReads = mutable Set<String>[];
+          collectStmtReadRefs(stmt, stmtReads);
+          phys = resolvePhysicalTables(pinnedCatalog, stmtReads);
+          combined = mutable Map<String, SKStore.Context>[];
+          for (k => v in pinnedParentSnaps) combined.set(k, v);
+          for (p in phys) {
+            pStage = this.currentTableStageId(p);
+            if (targetSet.contains(p)) {
+              combined.set(pStage, fk.workingSnap(pStage))
+            }
+          };
+          queryCtx = buildEphemeralQueryContext(
+            pinnedCatalog,
+            combined,
+            phys,
+            this.currentTableStageId,
+          );
+          for (o in evalStatementsOnContext(
+            queryCtx,
+            Array[stmt],
+            opts,
+            params,
+            true,
+          )) {
+            outputs.push(o)
+          }
+        }
+      };
+
+      // Reject commit if concurrent DDL changed the catalog schemaVersion.
+      if (this.schemaVersion() != startSchemaVer) {
+        if (fk.isOpen()) fk.discard();
+        return Failure(
+          SqlError(
+            statements[0].pos,
+            "Concurrent schema change during DML transaction",
+          ),
+        )
+      };
+
+      fk.merge{} match {
+      | Success(_) -> Success(outputs.toArray())
+      | Failure(exn) ->
+        if (fk.isOpen()) fk.discard();
+        exn match {
+        | err @ Error _ -> Failure(err)
+        | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+        | _ -> throw exn
+        }
+      }
+    } catch {
+    | exn ->
+      fkOpt.each(fk -> if (fk.isOpen()) fk.discard());
+      exn match {
+      | err @ Error _ -> Failure(err)
+      | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+      | _ -> throw exn
+      }
+    }
+  }
+}
+
+module end;

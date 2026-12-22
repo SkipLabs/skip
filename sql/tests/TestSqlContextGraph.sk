@@ -1,0 +1,498 @@
+module alias T = SKTest;
+
+module SqlContextGraphTest;
+
+private fun extractIntRows(
+  res: Result<Array<SKDB.SelectOutput>, SKDB.Error>,
+): Array<Array<?Int>> {
+  outputs = res match {
+  | Success(o) -> o
+  | Failure(err) -> invariant_violation(`SQL failed: ${err.getMessage()}`)
+  };
+  rows = mutable Vector<Array<?Int>>[];
+  for (out in outputs) {
+    for (rv in out.rows) {
+      vals = rv.values.map(v ->
+        v match {
+        | Some(SKDB.CInt(i)) -> Some(i)
+        | _ -> None()
+        }
+      );
+      for (_ in Range(0, rv.repeat)) {
+        rows.push(vals)
+      }
+    }
+  };
+  rows.toArray()
+}
+
+@test
+fun testSqlContextGraphDdlAndCrud(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectEq(db.schemaVersion(), 0);
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(db.schemaVersion(), 1);
+    T.expectEq(db.tableNames(), Array["users"]);
+
+    T.expectTrue(
+      db.evalSql("CREATE INDEX idx_users_age ON users(age);").isSuccess(),
+    );
+    T.expectEq(db.schemaVersion(), 2);
+
+    T.expectTrue(
+      db
+        .evalSql(
+          "INSERT INTO users VALUES (1, 'Alice', 30), (2, 'Bob', 25), (3, 'Carol', 35);",
+        )
+        .isSuccess(),
+    );
+
+    T.expectEq(
+      extractIntRows(
+        db.evalSql("SELECT id, age FROM users WHERE age >= 30 ORDER BY id;"),
+      ),
+      Array[Array[Some(1), Some(30)], Array[Some(3), Some(35)]],
+    );
+
+    // UPDATE + DELETE on single table stage
+    T.expectTrue(
+      db.evalSql("UPDATE users SET age = 31 WHERE id = 1;").isSuccess(),
+    );
+    T.expectTrue(db.evalSql("DELETE FROM users WHERE id = 2;").isSuccess());
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, age FROM users ORDER BY id;")),
+      Array[Array[Some(1), Some(31)], Array[Some(3), Some(35)]],
+    );
+
+    // Regular SQL view stored in catalog and resolved via readMany
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE VIEW senior_users AS SELECT id, age FROM users WHERE age > 32;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, age FROM senior_users;")),
+      Array[Array[Some(3), Some(35)]],
+    );
+    T.expectTrue(db.evalSql("DROP VIEW senior_users;").isSuccess());
+
+    // DROP TABLE removes table stage and catalog entry
+    db.evalSql("DROP TABLE users;") match {
+    | Success(_) -> void
+    | Failure(err) ->
+      invariant_violation(`DROP TABLE failed: ${err.getMessage()}`)
+    };
+    T.expectEq(db.tableNames(), Array[])
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphMultiTableJoinAndSubqueries(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE dept (did INTEGER PRIMARY KEY, budget INTEGER);" +
+            "CREATE TABLE emp (eid INTEGER PRIMARY KEY, did INTEGER, salary INTEGER);" +
+            "INSERT INTO dept VALUES (1, 1000), (2, 2000);" +
+            "INSERT INTO emp VALUES (10, 1, 300), (11, 1, 400), (20, 2, 500);",
+        )
+        .isSuccess(),
+    );
+
+    // Multi-table JOIN + GROUP BY via readMany + zero-copy MountHandle
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "SELECT dept.did, SUM(emp.salary) FROM dept INNER JOIN emp ON dept.did = emp.did GROUP BY dept.did ORDER BY 1;",
+        ),
+      ),
+      Array[Array[Some(1), Some(700)], Array[Some(2), Some(500)]],
+    );
+
+    // Uncorrelated + correlated subqueries across separate table stages
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "SELECT did, (SELECT COUNT(*) FROM emp WHERE emp.did = dept.did) FROM dept ORDER BY did;",
+        ),
+      ),
+      Array[Array[Some(1), Some(2)], Array[Some(2), Some(1)]],
+    );
+
+    // Cross-table INSERT ... SELECT
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE high_earners (eid INTEGER PRIMARY KEY, salary INTEGER);" +
+            "INSERT INTO high_earners SELECT eid, salary FROM emp WHERE salary >= 400;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(
+        db.evalSql("SELECT eid, salary FROM high_earners ORDER BY eid;"),
+      ),
+      Array[Array[Some(11), Some(400)], Array[Some(20), Some(500)]],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphMultiTableTransactionAtomicityAndRollback(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "INSERT INTO t1 VALUES (1, 10);" +
+            "INSERT INTO t2 VALUES (1, 20);",
+        )
+        .isSuccess(),
+    );
+
+    // Atomic multi-table commit
+    T.expectTrue(
+      db
+        .evalSql(
+          "BEGIN TRANSACTION;" +
+            "INSERT INTO t1 VALUES (2, 11);" +
+            "INSERT INTO t2 VALUES (2, 21);" +
+            "COMMIT;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(1), Some(10)], Array[Some(2), Some(11)]],
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t2 ORDER BY id;")),
+      Array[Array[Some(1), Some(20)], Array[Some(2), Some(21)]],
+    );
+
+    // Failing multi-table transaction (PK conflict on t2) MUST roll back t1 too!
+    failRes = db.evalSql(
+      "BEGIN TRANSACTION;" +
+        "INSERT INTO t1 VALUES (3, 99);" +
+        "INSERT INTO t2 VALUES (1, 999);" +
+        "COMMIT;",
+    );
+    T.expectTrue(failRes.isFailure());
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(1), Some(10)], Array[Some(2), Some(11)]],
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t2 ORDER BY id;")),
+      Array[Array[Some(1), Some(20)], Array[Some(2), Some(21)]],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphDisjointTableParallelCommitsPersistent(): void {
+  prefix = `skdb_cg_disjoint_${Ksuid::create()}_`;
+  db = SKDB.SqlContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "INSERT INTO t1 VALUES (1, 10);" +
+            "INSERT INTO t2 VALUES (1, 20);",
+        )
+        .isSuccess(),
+    );
+
+    // Verify each table stage exposes a bound FeedDir for downstream mounts.
+    T.expectTrue(
+      db.graph.read(SKDB.tableStageId("t1"), ctx ->
+        ctx.maybeGetFeedDir(SKDB.tableFeedDirName("t1")).isSome()
+      ),
+    );
+    T.expectTrue(
+      db.graph.read(SKDB.tableStageId("t2"), ctx ->
+        ctx.maybeGetFeedDir(SKDB.tableFeedDirName("t2")).isSome()
+      ),
+    );
+
+    // Open two concurrent forks targeting disjoint tables `table/t1` and
+    // `table/t2` simultaneously; both must merge cleanly without spurious CAS
+    // conflicts (exercising registerNamedContextsWithSystemMerge from B.1).
+    fk1 = db.graph.fork{stages => Some(Array[SKDB.tableStageId("t1")])};
+    fk2 = db.graph.fork{stages => Some(Array[SKDB.tableStageId("t2")])};
+    try {
+      stmt1 = SQLParser.Parser::create("INSERT INTO t1 VALUES (2, 100);")
+        .next_stmt()
+        .fromSuccess()
+        .fromSome();
+      stmt2 = SQLParser.Parser::create("INSERT INTO t2 VALUES (2, 200);")
+        .next_stmt()
+        .fromSuccess()
+        .fromSome();
+      opts = db.options;
+      _ = fk1.run{
+        inputs => Map[
+          SKDB.tableStageId("t1") => tx ~> {
+            outs = mutable Vector<SKDB.SelectOutput>[];
+            SKDB.evalWithContext(
+              opts,
+              tx.unsafeContext(),
+              Map[],
+              stmt1,
+              false,
+              outs,
+            )
+          },
+        ],
+      };
+      _ = fk2.run{
+        inputs => Map[
+          SKDB.tableStageId("t2") => tx ~> {
+            outs = mutable Vector<SKDB.SelectOutput>[];
+            SKDB.evalWithContext(
+              opts,
+              tx.unsafeContext(),
+              Map[],
+              stmt2,
+              false,
+              outs,
+            )
+          },
+        ],
+      };
+      T.expectTrue(fk1.merge{}.isSuccess());
+      T.expectTrue(fk2.merge{}.isSuccess())
+    } finally {
+      if (fk1.isOpen()) fk1.discard();
+      if (fk2.isOpen()) fk2.discard()
+    };
+
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(1), Some(10)], Array[Some(2), Some(100)]],
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM t2 ORDER BY id;")),
+      Array[Array[Some(1), Some(20)], Array[Some(2), Some(200)]],
+    );
+
+    // Reopen a second persistent handle on the same slotPrefix: must discover
+    // tables from catalog and read the committed data.
+    db2 = SKDB.SqlContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    T.expectEq(db2.tableNames(), Array["t1", "t2"]);
+    T.expectEq(
+      extractIntRows(db2.evalSql("SELECT id, v FROM t1 ORDER BY id;")),
+      Array[Array[Some(1), Some(10)], Array[Some(2), Some(100)]],
+    );
+
+    // DROP TABLE in Persistent mode removes stage from catalog & state.db.
+    T.expectTrue(db2.evalSql("DROP TABLE t2;").isSuccess());
+    T.expectEq(db2.tableNames(), Array["t1"])
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphEdgeCasesSelfJoinAndIntraTxSelect(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "BEGIN TRANSACTION;" +
+            "INSERT INTO items VALUES (1, 10);" +
+            "INSERT INTO items VALUES (2, 20);" +
+            "SELECT id, v FROM items ORDER BY id;" +
+            "COMMIT;",
+        )
+        .isSuccess(),
+    );
+
+    // Self-JOIN (same table referenced twice)
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "SELECT a.id, b.id FROM items AS a INNER JOIN items AS b ON a.id < b.id ORDER BY 1, 2;",
+        ),
+      ),
+      Array[Array[Some(1), Some(2)]],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphDropTableIndexCleanupViewDmlAndValues(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    // 1. DROP TABLE cleans catalog indexInput and in-memory stage index state,
+    //    so re-creating the table and same-named index succeeds cleanly.
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);" +
+            "CREATE INDEX idx_a ON t(a);" +
+            "INSERT INTO t VALUES (1, 10), (2, 20);" +
+            "DROP TABLE t;" +
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);" +
+            "CREATE INDEX idx_a ON t(a);" +
+            "INSERT INTO t VALUES (3, 30);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, a FROM t WHERE a = 30;")),
+      Array[Array[Some(3), Some(30)]],
+    );
+
+    // 2. CREATE INDEX IF NOT EXISTS short-circuits globally when index already
+    //    exists on another table (does not create an orphaned local index on b).
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE b (id INTEGER PRIMARY KEY, x INTEGER);" +
+            "CREATE INDEX IF NOT EXISTS idx_a ON b(x);" +
+            "INSERT INTO b VALUES (1, 99);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, x FROM b;")),
+      Array[Array[Some(1), Some(99)]],
+    );
+
+    // 3. CREATE VIEW / CREATE TABLE shared namespace collision rejected.
+    T.expectTrue(
+      db.evalSql("CREATE VIEW v_shared AS SELECT id, a FROM t;").isSuccess(),
+    );
+    T.expectTrue(
+      db.evalSql("CREATE TABLE v_shared (id INTEGER PRIMARY KEY);").isFailure(),
+    );
+
+    // 4. DML referencing views (both cross-table and self-table views).
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE dst (id INTEGER PRIMARY KEY, a INTEGER);" +
+            "INSERT INTO dst SELECT id, a FROM v_shared;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, a FROM dst ORDER BY id;")),
+      Array[Array[Some(3), Some(30)]],
+    );
+    T.expectTrue(
+      db
+        .evalSql("DELETE FROM dst WHERE id = (SELECT id FROM v_shared);")
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id FROM dst;")),
+      Array<Array<?Int>>[],
+    );
+
+    // 5. SelectCoreValues scalar subquery & CREATE VIEW AS VALUES clean error.
+    T.expectEq(
+      extractIntRows(db.evalSql("VALUES ((SELECT max(a) FROM t));")),
+      Array[Array[Some(30)]],
+    );
+    T.expectTrue(db.evalSql("CREATE VIEW v_val AS VALUES (1);").isFailure());
+
+    // 6. tableNames() omits dropped tables, recreating a dropped table works
+    //    cleanly under injective stage IDs, and LIMIT subqueries resolve refs.
+    T.expectTrue(db.evalSql("DROP TABLE dst;").isSuccess());
+    T.expectFalse(db.tableNames().contains("dst"));
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE dst (id INTEGER PRIMARY KEY); INSERT INTO dst VALUES (42);",
+        )
+        .isSuccess(),
+    );
+    T.expectTrue(db.tableNames().contains("dst"));
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id FROM dst;")),
+      Array[Array[Some(42)]],
+    );
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE lim_src (n INTEGER); INSERT INTO lim_src VALUES (1);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "SELECT id FROM t ORDER BY id LIMIT (SELECT n FROM lim_src);",
+        ),
+      ),
+      Array[Array[Some(3)]],
+    );
+
+    // 7. Failed CREATE INDEX (invalid column or UNIQUE violation on duplicates)
+    //    must NOT leave an orphaned catalog entry behind.
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE uq (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "INSERT INTO uq VALUES (1, 7), (2, 7);",
+        )
+        .isSuccess(),
+    );
+    T.expectTrue(
+      db.evalSql("CREATE INDEX idx_atomic ON uq(no_such_col);").isFailure(),
+    );
+    T.expectTrue(
+      db.evalSql("CREATE UNIQUE INDEX idx_atomic ON uq(v);").isFailure(),
+    );
+    // After removing the duplicate, creating `idx_atomic` succeeds because
+    // neither failed attempt committed to catalog `indexInput`.
+    T.expectTrue(
+      db
+        .evalSql(
+          "DELETE FROM uq WHERE id = 2; CREATE UNIQUE INDEX idx_atomic ON uq(v);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM uq WHERE v = 7;")),
+      Array[Array[Some(1), Some(7)]],
+    )
+  } finally {
+    db.close()
+  }
+}
+
+module end;
