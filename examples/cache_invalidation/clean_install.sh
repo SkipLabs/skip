@@ -22,14 +22,14 @@ process_directory() {
         
         # Clean and install
         echo -e "${YELLOW}Cleaning $dir...${NC}"
-        if ! pnpm clean; then
+        if ! npm run clean; then
             echo -e "${RED}Error: Clean failed in $dir${NC}"
             cd - || return 1
             return 1
         fi
         
         echo -e "${YELLOW}Installing dependencies in $dir...${NC}"
-        if ! pnpm install; then
+        if ! npm install; then
             echo -e "${RED}Error: Install failed in $dir${NC}"
             cd - || return 1
             return 1
