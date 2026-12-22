@@ -1,0 +1,71 @@
+module alias T = SKTest;
+module alias G = SKGlob;
+
+module GitIgnoreTests;
+
+@test
+fun test_gitignore_rules_negation_and_dirs(): void {
+  content = "# Comments and blank lines\n\n*.log\n!important.log\nbuild/\n/root-only.txt\ndocs/*.tmp\n";
+  ig = G.GitIgnore::parse(content).fromSuccess();
+
+  T.expectTrue(ig.isIgnored("app.log"));
+  T.expectTrue(ig.isIgnored("a/b/debug.log"));
+  T.expectFalse(ig.isIgnored("important.log"));
+  T.expectFalse(ig.isIgnored("sub/important.log"));
+
+  // Directory-only rule `build/` matches dir and anything inside it, not a plain file named `build`.
+  T.expectFalse(ig.isIgnored("build", false));
+  T.expectTrue(ig.isIgnored("build", true));
+  T.expectTrue(ig.isIgnored("build/output.o", false));
+  T.expectTrue(ig.isIgnored("pkg/build/output.o", false));
+
+  // Anchored rules (`/root-only.txt`, `docs/*.tmp`).
+  T.expectTrue(ig.isIgnored("root-only.txt"));
+  T.expectFalse(ig.isIgnored("sub/root-only.txt"));
+  T.expectTrue(ig.isIgnored("docs/a.tmp"));
+  T.expectFalse(ig.isIgnored("sub/docs/a.tmp"));
+}
+
+@test
+fun test_nested_ignore_stack(): void {
+  rootIg = G.GitIgnore::parse("*.log\nbuild/\n").fromSuccess();
+  subIg = G.GitIgnore::parse("!keep.log\n*.secret\n").fromSuccess();
+
+  stack = G.IgnoreStack::empty().push("", rootIg).push("packages/app", subIg);
+
+  T.expectTrue(stack.isIgnored("root.log"));
+  T.expectTrue(stack.isIgnored("packages/app/debug.log"));
+  T.expectFalse(stack.isIgnored("packages/app/keep.log"));
+  T.expectTrue(stack.isIgnored("packages/app/key.secret"));
+  T.expectFalse(stack.isIgnored("packages/other/key.secret"));
+  // Parent dir `build/` ignored by root still ignores files inside `packages/app/build/`.
+  T.expectTrue(stack.isIgnored("packages/app/build/keep.log"));
+}
+
+@test
+fun test_gitignore_segment_boundaries_braces_and_malformed_lines(): void {
+  ig = G.GitIgnore::parse(
+    "build/\n{a,b}.txt\nreport}.txt\n[unclosed\n*.tmp\n",
+  ).fromSuccess();
+
+  // 1. Unanchored 'build/' must NOT match partial segment suffix 'rebuild'.
+  T.expectTrue(ig.isIgnored("build", true));
+  T.expectTrue(ig.isIgnored("sub/build", true));
+  T.expectFalse(ig.isIgnored("rebuild", true));
+  T.expectFalse(ig.isIgnored("sub/rebuild", true));
+
+  // 2. No brace expansion in .gitignore; literal '{a,b}.txt' and 'report}.txt' work,
+  //    and malformed '[unclosed' line is skipped without aborting the file.
+  T.expectTrue(ig.isIgnored("{a,b}.txt"));
+  T.expectFalse(ig.isIgnored("a.txt"));
+  T.expectFalse(ig.isIgnored("b.txt"));
+  T.expectTrue(ig.isIgnored("report}.txt"));
+  T.expectTrue(ig.isIgnored("foo.tmp"));
+
+  // IgnoreStack.push(".") normalizes to the root scope.
+  dotStack = G.IgnoreStack::empty().push(".", ig);
+  T.expectTrue(dotStack.isIgnored("foo.tmp"));
+  T.expectTrue(dotStack.isIgnored("sub/foo.tmp"));
+}
+
+module end;

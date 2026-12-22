@@ -1,0 +1,225 @@
+module SKGlob;
+
+base class IgnoreDecision uses Orderable, Show {
+  children =
+  | Ignored()
+  | Included()
+
+  fun toString(): String
+  | Ignored() -> "Ignored"
+  | Included() -> "Included"
+}
+
+class IgnoreRule(
+  rawPattern: String,
+  glob: Glob,
+  negated: Bool,
+  dirOnly: Bool,
+) uses Orderable {
+  fun matches(relPath: String, isDir: Bool): Bool {
+    if (this.dirOnly && !isDir) {
+      return false;
+    };
+    this.glob.isMatch(relPath)
+  }
+}
+
+private fun trimTrailingUnescapedSpaces(line: String): String {
+  chars = line.chars().toArray();
+  end = chars.size();
+  while (end > 0 && chars[end - 1] == ' ') {
+    // Count preceding backslashes to see if this space is escaped.
+    bs = 0;
+    k = end - 2;
+    while (k >= 0 && chars[k] == '\\') {
+      !bs = bs + 1;
+      !k = k - 1;
+    };
+    if (bs.and(1) == 1) {
+      break void;
+    };
+    !end = end - 1;
+  };
+  String::fromChars(chars.slice(0, end))
+}
+
+private fun parseIgnoreLine(rawLine: String): Result<?IgnoreRule, GlobError> {
+  line = if (rawLine.endsWith("\r")) rawLine.stripSuffix("\r") else rawLine;
+  !line = trimTrailingUnescapedSpaces(line);
+  if (line.isEmpty() || line.startsWith("#")) {
+    return Success(None());
+  };
+
+  negated = false;
+  pat = line;
+  if (pat.startsWith("!")) {
+    !negated = true;
+    !pat = pat.stripPrefix("!");
+  } else if (pat.startsWith("\\#") || pat.startsWith("\\!")) {
+    !pat = pat.stripPrefix("\\");
+  };
+
+  if (pat.isEmpty()) {
+    return Success(None());
+  };
+
+  dirOnly = false;
+  if (pat.endsWith("/")) {
+    !dirOnly = true;
+    !pat = pat.stripSuffix("/");
+  };
+  if (pat.isEmpty()) {
+    return Success(None());
+  };
+
+  // A '/' at start or middle anchors the pattern to the .gitignore directory;
+  // otherwise it matches at any depth.
+  anchored = pat.contains("/");
+  if (pat.startsWith("/")) {
+    !pat = pat.stripPrefix("/");
+  };
+  fullPattern = if (anchored) pat else `**/${pat}`;
+  glob = Glob::compileNoBraces(fullPattern)?;
+  Success(Some(IgnoreRule(line, glob, negated, dirOnly)))
+}
+
+// Compiled `.gitignore` rule list (immutable & `Orderable`).
+class GitIgnore(rules: Array<IgnoreRule>) uses Orderable {
+  static fun empty(): GitIgnore {
+    GitIgnore(Array[])
+  }
+
+  static fun parse(content: String): Result<GitIgnore, GlobError> {
+    rules = mutable Vector[];
+    for (line in content.split("\n")) {
+      parseIgnoreLine(line) match {
+      | Success(Some(r)) -> rules.push(r)
+      | Success(None())
+      | Failure(_) ->
+        void
+      };
+    };
+    Success(GitIgnore(rules.toArray()))
+  }
+
+  // Evaluate rules in order; last matching rule wins.
+  fun matchRule(relPath: String, isDir: Bool = false): ?IgnoreDecision {
+    norm = normalizePath(relPath);
+    if (norm.startsWith("/")) {
+      !norm = norm.stripPrefix("/");
+    };
+    if (norm.endsWith("/")) {
+      !norm = norm.stripSuffix("/");
+    };
+    decision: ?IgnoreDecision = None();
+    for (rule in this.rules) {
+      if (rule.matches(norm, isDir)) {
+        !decision = Some(if (rule.negated) Included() else Ignored());
+      };
+    };
+    decision
+  }
+
+  // Check if `relPath` is ignored, also respecting git's rule that files inside
+  // an ignored parent directory remain ignored.
+  fun isIgnored(relPath: String, isDir: Bool = false): Bool {
+    norm = normalizePath(relPath);
+    if (norm.startsWith("/")) {
+      !norm = norm.stripPrefix("/");
+    };
+    if (norm.endsWith("/")) {
+      !norm = norm.stripSuffix("/");
+    };
+    // Check parent directories from top down.
+    parts = norm.split("/").toArray();
+    if (parts.size() > 1) {
+      prefix = parts[0];
+      for (i in Range(0, parts.size() - 1)) {
+        if (i > 0) {
+          !prefix = `${prefix}/${parts[i]}`;
+        };
+        this.matchRule(prefix, true) match {
+        | Some(Ignored()) -> return true
+        | _ -> void
+        };
+      };
+    };
+    this.matchRule(norm, isDir) == Some(Ignored())
+  }
+}
+
+// Hierarchical stack of `.gitignore` scopes (outermost to innermost).
+class IgnoreScope(baseDir: String, ignore: GitIgnore) uses Orderable
+
+class IgnoreStack(scopes: Array<IgnoreScope>) uses Orderable {
+  static fun empty(): IgnoreStack {
+    IgnoreStack(Array[])
+  }
+
+  fun push(baseDir: String, ignore: GitIgnore): IgnoreStack {
+    normBase = normalizePath(baseDir);
+    if (normBase.startsWith("/")) {
+      !normBase = normBase.stripPrefix("/");
+    };
+    if (normBase.endsWith("/")) {
+      !normBase = normBase.stripSuffix("/");
+    };
+    if (normBase == ".") {
+      !normBase = "";
+    };
+    out = mutable Vector[];
+    for (s in this.scopes) {
+      out.push(s);
+    };
+    out.push(IgnoreScope(normBase, ignore));
+    IgnoreStack(out.toArray())
+  }
+
+  private fun matchAtPath(normPath: String, isDir: Bool): ?IgnoreDecision {
+    decision: ?IgnoreDecision = None();
+    for (scope in this.scopes) {
+      relOpt = if (scope.baseDir.isEmpty()) {
+        Some(normPath)
+      } else if (normPath.startsWith(`${scope.baseDir}/`)) {
+        Some(normPath.stripPrefix(`${scope.baseDir}/`))
+      } else {
+        None()
+      };
+      relOpt match {
+      | Some(rel) ->
+        scope.ignore.matchRule(rel, isDir) match {
+        | Some(d) -> !decision = Some(d)
+        | None() -> void
+        }
+      | None() -> void
+      };
+    };
+    decision
+  }
+
+  fun isIgnored(path: String, isDir: Bool = false): Bool {
+    norm = normalizePath(path);
+    if (norm.startsWith("/")) {
+      !norm = norm.stripPrefix("/");
+    };
+    if (norm.endsWith("/")) {
+      !norm = norm.stripSuffix("/");
+    };
+    parts = norm.split("/").toArray();
+    if (parts.size() > 1) {
+      prefix = parts[0];
+      for (i in Range(0, parts.size() - 1)) {
+        if (i > 0) {
+          !prefix = `${prefix}/${parts[i]}`;
+        };
+        this.matchAtPath(prefix, true) match {
+        | Some(Ignored()) -> return true
+        | _ -> void
+        };
+      };
+    };
+    this.matchAtPath(norm, isDir) == Some(Ignored())
+  }
+}
+
+module end;

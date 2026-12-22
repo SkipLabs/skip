@@ -1,0 +1,110 @@
+module alias T = SKTest;
+module alias G = SKGlob;
+
+module GlobTests;
+
+@test
+fun test_wildcards_and_globstar(): void {
+  g1 = G.Glob::mustCompile("src/*.sk");
+  T.expectTrue(g1.isMatch("src/lib.sk"));
+  T.expectTrue(g1.isMatch("./src/lib.sk"));
+  T.expectFalse(g1.isMatch("src/sub/lib.sk"));
+
+  g2 = G.Glob::mustCompile("src/**/*.sk");
+  T.expectTrue(g2.isMatch("src/lib.sk"));
+  T.expectTrue(g2.isMatch("src/a/b/c/lib.sk"));
+  T.expectFalse(g2.isMatch("tests/lib.sk"));
+
+  g3 = G.Glob::mustCompile("**/target/**");
+  T.expectTrue(g3.isMatch("target/debug/app"));
+  T.expectTrue(g3.isMatch("a/b/target/c"));
+  T.expectFalse(g3.isMatch("a/b/target"));
+
+  g4 = G.Glob::mustCompile("file?.txt");
+  T.expectTrue(g4.isMatch("file1.txt"));
+  T.expectFalse(g4.isMatch("file12.txt"));
+  T.expectFalse(g4.isMatch("file/.txt"));
+}
+
+@test
+fun test_classes_braces_and_escapes(): void {
+  cls = G.Glob::mustCompile("log_[0-9][!a-z].txt");
+  T.expectTrue(cls.isMatch("log_3A.txt"));
+  T.expectFalse(cls.isMatch("log_3a.txt"));
+  T.expectFalse(cls.isMatch("log_3/.txt"));
+
+  br = G.Glob::mustCompile("src/**/*.{sk,{c,h}}");
+  T.expectTrue(br.isMatch("src/main.sk"));
+  T.expectTrue(br.isMatch("src/rt/mem.c"));
+  T.expectTrue(br.isMatch("src/rt/mem.h"));
+  T.expectFalse(br.isMatch("src/rt/mem.rs"));
+
+  esc = G.Glob::mustCompile("a\\*b\\?c\\[1\\]");
+  T.expectTrue(esc.isMatch("a*b?c[1]"));
+  T.expectFalse(esc.isMatch("axbyc1"));
+
+  set = G.GlobSet::mustCompile(Array["*.sk", "src/**", "**/*.md"]);
+  T.expectEq(set.matches("src/README.md"), Array[1, 2]);
+  T.expectEq(set.matches("foo.sk"), Array[0]);
+  T.expectFalse(set.isMatch("foo.txt"));
+}
+
+@test
+fun test_linear_time_and_compile_errors(): void {
+  // Pathological wildcard chain that blows up naive recursive glob matchers.
+  evil = G.Glob::mustCompile("a*a*a*a*a*a*a*a*b");
+  T.expectFalse(evil.isMatch("a".repeat(200)));
+  T.expectTrue(evil.isMatch("a".repeat(200) + "b"));
+
+  T.expectTrue(G.Glob::compile("[a-z").isFailure());
+  T.expectTrue(G.Glob::compile("[z-a]").isFailure());
+  T.expectTrue(G.Glob::compile("{a,b").isFailure());
+  T.expectTrue(G.Glob::compile("a,b}").isFailure());
+  T.expectTrue(G.Glob::compile("abc\\").isFailure());
+}
+
+@test
+fun test_globstar_boundaries_braces_and_prefix_normalization(): void {
+  // 1. '**/' must not stop mid-segment.
+  g1 = G.Glob::mustCompile("**/b");
+  T.expectTrue(g1.isMatch("b"));
+  T.expectTrue(g1.isMatch("a/b"));
+  T.expectFalse(g1.isMatch("ab"));
+  T.expectFalse(g1.isMatch("x/ab"));
+
+  g2 = G.Glob::mustCompile("a/**/b");
+  T.expectTrue(g2.isMatch("a/b"));
+  T.expectTrue(g2.isMatch("a/x/b"));
+  T.expectFalse(g2.isMatch("a/xb"));
+
+  // 3. Character classes inside brace alternatives (containing ',' and '}').
+  g3 = G.Glob::mustCompile("{[a,b],c}");
+  T.expectTrue(g3.isMatch("a"));
+  T.expectTrue(g3.isMatch(","));
+  T.expectTrue(g3.isMatch("c"));
+  T.expectFalse(g3.isMatch("d"));
+
+  g4 = G.Glob::mustCompile("*.{[}]x,md}");
+  T.expectTrue(g4.isMatch("a.}x"));
+  T.expectTrue(g4.isMatch("a.md"));
+
+  // 4. Deeply nested braces hit depth cap cleanly instead of blowing the stack,
+  //    and sequential top-level brace groups iterate without suffix recursion.
+  deep = "{".repeat(64) + "x" + "}".repeat(64);
+  T.expectTrue(G.Glob::compile(deep).isFailure());
+  T.expectTrue(G.Glob::compile("{a,b}".repeat(100000)).isFailure());
+  seqSingle = G.Glob::compile("{a}".repeat(10000)).fromSuccess();
+  T.expectTrue(seqSingle.isMatch("a".repeat(10000)));
+  T.expectFalse(seqSingle.isMatch("a".repeat(9999)));
+
+  // 5. Embedded '**' behaves like '*', and leading './' normalizes on patterns too.
+  g5 = G.Glob::mustCompile("a**b/c");
+  T.expectTrue(g5.isMatch("axxxb/c"));
+  T.expectFalse(g5.isMatch("a/x/b/c"));
+
+  g6 = G.Glob::mustCompile("./src/*.sk");
+  T.expectTrue(g6.isMatch("./src/a.sk"));
+  T.expectTrue(g6.isMatch("src/a.sk"));
+}
+
+module end;

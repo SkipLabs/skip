@@ -1,0 +1,500 @@
+module SKGlob;
+
+private const kMaxBraceExpansions: Int = 256;
+private const kMaxBraceDepth: Int = 32;
+
+class GlobError(message: String, position: Int) uses Orderable, Show {
+  fun toString(): String {
+    `GlobError at ${this.position}: ${this.message}`
+  }
+}
+
+private value class CharRange(start: Int, end: Int) uses Orderable
+
+private base class Token uses Orderable {
+  children =
+  | LitTok(ch: Char)
+  | AnyCharTok() // '?' (any char != '/')
+  | ClassTok(
+    ranges: Array<CharRange>,
+    negated: Bool,
+  ) // [...] (never matches '/')
+  | StarTok() // '*' (0+ chars != '/')
+  | GlobStarTok() // '**' (0+ chars including '/')
+  | GlobStarSlashTok() // '**/' (0+ path segments ending in '/', or empty)
+}
+
+private fun matchClass(
+  ranges: Array<CharRange>,
+  negated: Bool,
+  ch: Char,
+): Bool {
+  if (ch == '/') {
+    return false;
+  };
+  code = ch.code();
+  found = false;
+  for (r in ranges) {
+    if (code >= r.start && code <= r.end) {
+      !found = true;
+      break void;
+    };
+  };
+  if (negated) !found else found
+}
+
+// Expand `{a,b,{c,d}}` brace groups into a flat list of plain glob patterns.
+private fun expandBraces(pattern: String): Result<Array<String>, GlobError> {
+  chars = pattern.chars().toArray();
+  expandBracesSlice(chars, 0, chars.size(), 0)
+}
+
+private fun expandBracesSlice(
+  chars: Array<Char>,
+  start: Int,
+  end: Int,
+  nestingDepth: Int,
+): Result<Array<String>, GlobError> {
+  if (nestingDepth > kMaxBraceDepth) {
+    return Failure(
+      GlobError(`Brace nesting depth exceeds limit (${kMaxBraceDepth})`, start),
+    );
+  };
+  // Iterate left-to-right over sibling top-level `{...}` groups in `[start, end)`
+  // without suffix recursion (preventing stack overflow on sequential groups)
+  // and accumulate pieces in per-variant vectors (preventing O(N^2) string copies).
+  acc: mutable Vector<mutable Vector<String>> = mutable Vector[
+    mutable Vector[],
+  ];
+  cursor = start;
+
+  loop {
+    openIdx = -1;
+    closeIdx = -1;
+    depth = 0;
+    commas = mutable Vector[];
+    i = cursor;
+    while (i < end) {
+      ch = chars[i];
+      if (ch == '\\' && i + 1 < end) {
+        !i = i + 2;
+        continue;
+      };
+      if (ch == '[') {
+        // Skip character class at any brace depth so '{', '}', ',' inside [...]
+        // are treated as character-class literals.
+        !i = i + 1;
+        if (i < end && (chars[i] == '!' || chars[i] == '^')) {
+          !i = i + 1;
+        };
+        if (i < end && chars[i] == ']') {
+          !i = i + 1;
+        };
+        while (i < end && chars[i] != ']') {
+          if (chars[i] == '\\' && i + 1 < end) {
+            !i = i + 2;
+          } else {
+            !i = i + 1;
+          };
+        };
+        !i = i + 1;
+        continue;
+      };
+      if (ch == '{') {
+        if (depth == 0) {
+          !openIdx = i;
+          commas.clear();
+        };
+        !depth = depth + 1;
+        if (nestingDepth + depth > kMaxBraceDepth) {
+          return Failure(
+            GlobError(
+              `Brace nesting depth exceeds limit (${kMaxBraceDepth})`,
+              i,
+            ),
+          );
+        };
+      } else if (ch == ',') {
+        if (depth == 1) {
+          commas.push(i);
+        };
+      } else if (ch == '}') {
+        if (depth == 0) {
+          return Failure(GlobError("Unmatched '}'", i));
+        };
+        !depth = depth - 1;
+        if (depth == 0) {
+          !closeIdx = i;
+          break void;
+        };
+      };
+      !i = i + 1;
+    };
+
+    if (depth > 0) {
+      return Failure(GlobError("Unclosed '{'", openIdx));
+    };
+    if (openIdx < 0) {
+      if (cursor < end) {
+        tail = String::fromChars(chars.slice(cursor, end));
+        for (parts in acc) {
+          parts.push(tail);
+        };
+      };
+      break void;
+    };
+
+    if (cursor < openIdx) {
+      prefix = String::fromChars(chars.slice(cursor, openIdx));
+      for (parts in acc) {
+        parts.push(prefix);
+      };
+    };
+
+    // Expand alternatives between openIdx and closeIdx with nestingDepth + 1.
+    alts = mutable Vector[];
+    segStart = openIdx + 1;
+    for (cIdx in commas) {
+      sub = expandBracesSlice(chars, segStart, cIdx, nestingDepth + 1)?;
+      for (s in sub) {
+        if (alts.size() >= kMaxBraceExpansions) {
+          return Failure(
+            GlobError(
+              `Brace expansion exceeds limit (${kMaxBraceExpansions})`,
+              openIdx,
+            ),
+          );
+        };
+        alts.push(s);
+      };
+      !segStart = cIdx + 1;
+    };
+    lastSub = expandBracesSlice(chars, segStart, closeIdx, nestingDepth + 1)?;
+    for (s in lastSub) {
+      if (alts.size() >= kMaxBraceExpansions) {
+        return Failure(
+          GlobError(
+            `Brace expansion exceeds limit (${kMaxBraceExpansions})`,
+            openIdx,
+          ),
+        );
+      };
+      alts.push(s);
+    };
+
+    if (alts.size() == 1) {
+      only = alts[0];
+      if (!only.isEmpty()) {
+        for (parts in acc) {
+          parts.push(only);
+        };
+      };
+    } else {
+      if (acc.size() > kMaxBraceExpansions / alts.size()) {
+        return Failure(
+          GlobError(
+            `Brace expansion exceeds limit (${kMaxBraceExpansions})`,
+            openIdx,
+          ),
+        );
+      };
+      nextAcc: mutable Vector<mutable Vector<String>> = mutable Vector[];
+      for (parts in acc) {
+        for (alt in alts) {
+          cloned = parts.clone();
+          if (!alt.isEmpty()) {
+            cloned.push(alt);
+          };
+          nextAcc.push(cloned);
+        };
+      };
+      !acc = nextAcc;
+    };
+    !cursor = closeIdx + 1;
+  };
+
+  Success(acc.toArray().map(parts -> "".join(parts)))
+}
+
+private fun compileSinglePattern(
+  pattern: String,
+): Result<Array<Token>, GlobError> {
+  norm = normalizePath(pattern);
+  chars = norm.chars().toArray();
+  n = chars.size();
+  tokens: mutable Vector<Token> = mutable Vector[];
+  i = 0;
+
+  while (i < n) {
+    ch = chars[i];
+    ch match {
+    | '\\' ->
+      if (i + 1 >= n) {
+        return Failure(GlobError("Trailing backslash", i));
+      };
+      tokens.push(LitTok(chars[i + 1]));
+      !i = i + 2
+    | '?' ->
+      tokens.push(AnyCharTok());
+      !i = i + 1
+    | '*' ->
+      if (i + 1 < n && chars[i + 1] == '*') {
+        // Only treat '**' as cross-directory when at a segment boundary
+        // (start-of-pattern or after '/', and end-of-pattern or before '/').
+        starStart = i;
+        !i = i + 2;
+        while (i < n && chars[i] == '*') {
+          !i = i + 1;
+        };
+        atSegStart = starStart == 0 || chars[starStart - 1] == '/';
+        atSegEnd = i == n || chars[i] == '/';
+        if (atSegStart && atSegEnd) {
+          if (i < n && chars[i] == '/') {
+            tokens.push(GlobStarSlashTok());
+            !i = i + 1;
+          } else {
+            tokens.push(GlobStarTok());
+          };
+        } else {
+          tokens.push(StarTok());
+        };
+      } else {
+        tokens.push(StarTok());
+        !i = i + 1;
+      }
+    | '[' ->
+      startPos = i;
+      !i = i + 1;
+      negated = false;
+      if (i < n && (chars[i] == '!' || chars[i] == '^')) {
+        !negated = true;
+        !i = i + 1;
+      };
+      ranges = mutable Vector[];
+      first = true;
+      closed = false;
+      while (i < n) {
+        if (!first && chars[i] == ']') {
+          !closed = true;
+          !i = i + 1;
+          break void;
+        };
+        !first = false;
+        c1 = if (chars[i] == '\\' && i + 1 < n) {
+          !i = i + 2;
+          chars[i - 1]
+        } else {
+          !i = i + 1;
+          chars[i - 1]
+        };
+        if (i + 1 < n && chars[i] == '-' && chars[i + 1] != ']') {
+          !i = i + 1;
+          c2 = if (chars[i] == '\\' && i + 1 < n) {
+            !i = i + 2;
+            chars[i - 1]
+          } else {
+            !i = i + 1;
+            chars[i - 1]
+          };
+          if (c2.code() < c1.code()) {
+            return Failure(
+              GlobError(`Invalid character range '${c1}-${c2}'`, startPos),
+            );
+          };
+          ranges.push(CharRange(c1.code(), c2.code()));
+        } else {
+          ranges.push(CharRange(c1.code(), c1.code()));
+        };
+      };
+      if (!closed) {
+        return Failure(GlobError("Unclosed character class '['", startPos));
+      };
+      tokens.push(ClassTok(ranges.toArray(), negated))
+    | _ ->
+      tokens.push(LitTok(ch));
+      !i = i + 1
+    };
+  };
+
+  Success(tokens.toArray())
+}
+
+private fun applyEpsilonClosure(
+  tokens: Array<Token>,
+  states: mutable Array<Bool>,
+): void {
+  m = tokens.size();
+  for (t in Range(0, m)) {
+    if (states[t]) {
+      tokens[t] match {
+      | StarTok()
+      | GlobStarTok()
+      | GlobStarSlashTok() ->
+        states.set(t + 1, true)
+      | _ -> void
+      };
+    };
+  };
+}
+
+// Linear-time O(|tokens| * |path|) glob matcher (immune to backtracking DoS).
+// `cur[t]` represents segment-start state for `GlobStarSlashTok` (eligible for
+// epsilon transition `t -> t + 1`), while `curMid[t]` represents mid-segment
+// consumption inside `GlobStarSlashTok` (must see '/' before transitioning to
+// `start[t]` / `t + 1`).
+private fun matchTokens(tokens: Array<Token>, path: String): Bool {
+  m = tokens.size();
+  cur = Array::mfill(m + 1, false);
+  curMid = Array::mfill(m, false);
+  cur.set(0, true);
+  applyEpsilonClosure(tokens, cur);
+
+  for (ch in path.getIter()) {
+    next = Array::mfill(m + 1, false);
+    nextMid = Array::mfill(m, false);
+    anyActive = false;
+    for (t in Range(0, m)) {
+      if (curMid[t]) {
+        if (ch == '/') {
+          next.set(t, true);
+        } else {
+          nextMid.set(t, true);
+        };
+        !anyActive = true;
+      };
+      if (!cur[t]) {
+        continue;
+      };
+      tokens[t] match {
+      | LitTok(c) ->
+        if (ch == c) {
+          next.set(t + 1, true);
+          !anyActive = true;
+        }
+      | AnyCharTok() ->
+        if (ch != '/') {
+          next.set(t + 1, true);
+          !anyActive = true;
+        }
+      | ClassTok(ranges, neg) ->
+        if (matchClass(ranges, neg, ch)) {
+          next.set(t + 1, true);
+          !anyActive = true;
+        }
+      | StarTok() ->
+        if (ch != '/') {
+          next.set(t, true);
+          !anyActive = true;
+        }
+      | GlobStarTok() ->
+        next.set(t, true);
+        !anyActive = true
+      | GlobStarSlashTok() ->
+        if (ch == '/') {
+          next.set(t, true);
+        } else {
+          nextMid.set(t, true);
+        };
+        !anyActive = true
+      };
+    };
+    if (!anyActive) {
+      return false;
+    };
+    applyEpsilonClosure(tokens, next);
+    !cur = next;
+    !curMid = nextMid;
+  };
+
+  cur[m]
+}
+
+fun normalizePath(path: String): String {
+  p = path;
+  while (p.startsWith("./")) {
+    !p = p.stripPrefix("./");
+  };
+  p
+}
+
+class Glob(
+  pattern: String,
+  variants: Array<Array<Token>>,
+) uses Orderable, Show {
+  static fun compile(pattern: String): Result<Glob, GlobError> {
+    expanded = expandBraces(pattern)?;
+    variants = mutable Vector[];
+    for (p in expanded) {
+      variants.push(compileSinglePattern(p)?);
+    };
+    Success(Glob(pattern, variants.toArray()))
+  }
+
+  static fun compileNoBraces(pattern: String): Result<Glob, GlobError> {
+    toks = compileSinglePattern(pattern)?;
+    Success(Glob(pattern, Array[toks]))
+  }
+
+  static fun mustCompile(pattern: String): Glob {
+    Glob::compile(pattern) match {
+    | Success(g) -> g
+    | Failure(err) -> invariant_violation(err.toString())
+    }
+  }
+
+  fun isMatch(path: String): Bool {
+    norm = normalizePath(path);
+    for (toks in this.variants) {
+      if (matchTokens(toks, norm)) {
+        return true;
+      };
+    };
+    false
+  }
+
+  fun toString(): String {
+    this.pattern
+  }
+}
+
+class GlobSet(globs: Array<Glob>) uses Orderable, Show {
+  static fun compile(patterns: Array<String>): Result<GlobSet, GlobError> {
+    out = mutable Vector[];
+    for (p in patterns) {
+      out.push(Glob::compile(p)?);
+    };
+    Success(GlobSet(out.toArray()))
+  }
+
+  static fun mustCompile(patterns: Array<String>): GlobSet {
+    GlobSet::compile(patterns) match {
+    | Success(s) -> s
+    | Failure(err) -> invariant_violation(err.toString())
+    }
+  }
+
+  fun isMatch(path: String): Bool {
+    for (g in this.globs) {
+      if (g.isMatch(path)) {
+        return true;
+      };
+    };
+    false
+  }
+
+  fun matches(path: String): Array<Int> {
+    out = mutable Vector[];
+    for (i in Range(0, this.globs.size())) {
+      if (this.globs[i].isMatch(path)) {
+        out.push(i);
+      };
+    };
+    out.toArray()
+  }
+
+  fun toString(): String {
+    `GlobSet(${this.globs.size()} patterns)`
+  }
+}
+
+module end;
