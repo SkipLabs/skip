@@ -30,7 +30,7 @@ private fun extractIntRows(
 fun testSqlContextGraphDdlAndCrud(): void {
   db = SKDB.SqlContextGraph::create{};
   try {
-    T.expectEq(db.schemaVersion(), 0);
+    id0 = db.catalogIdentity();
     T.expectTrue(
       db
         .evalSql(
@@ -38,13 +38,15 @@ fun testSqlContextGraphDdlAndCrud(): void {
         )
         .isSuccess(),
     );
-    T.expectEq(db.schemaVersion(), 1);
+    id1 = db.catalogIdentity();
+    T.expectTrue(id1 != id0);
     T.expectEq(db.tableNames(), Array["users"]);
 
     T.expectTrue(
       db.evalSql("CREATE INDEX idx_users_age ON users(age);").isSuccess(),
     );
-    T.expectEq(db.schemaVersion(), 2);
+    id2 = db.catalogIdentity();
+    T.expectTrue(id2 != id1);
 
     T.expectTrue(
       db
@@ -558,6 +560,346 @@ fun testSqlContextGraphCrossTableDmlEphemeralEvalAndIndexes(): void {
       extractIntRows(db.evalSql("SELECT id, code FROM dst WHERE code = 100;")),
       Array<Array<?Int>>[],
     )
+  } finally {
+    db.close()
+  }
+}
+
+@test
+fun testSqlContextGraphLazyReactiveViewsAndDrop(): void {
+  prefix = `skdb_cg_rview_${Ksuid::create()}_`;
+  db = SKDB.SqlContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t1 (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);" +
+            "CREATE TABLE t2 (k INTEGER PRIMARY KEY, mult INTEGER);" +
+            "INSERT INTO t1 VALUES (1, 10, 5), (2, 10, 7), (3, 20, 4);" +
+            "INSERT INTO t2 VALUES (10, 2), (20, 3);",
+        )
+        .isSuccess(),
+    );
+
+    // Create reactive view v1 and chained reactive view v2 -> v1 JOIN t2.
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE REACTIVE VIEW v1 AS SELECT k, SUM(v) AS total FROM t1 GROUP BY k;",
+        )
+        .isSuccess(),
+    );
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE REACTIVE VIEW v2 AS SELECT v1.k, v1.total * t2.mult AS weighted FROM v1 INNER JOIN t2 ON v1.k = t2.k;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(db.reactiveViewNames(), Array["v1", "v2"]);
+    T.expectEq(db.tableNames(), Array["t1", "t2"]);
+
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT k, total FROM v1 ORDER BY k;")),
+      Array[Array[Some(10), Some(12)], Array[Some(20), Some(4)]],
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT k, weighted FROM v2 ORDER BY k;")),
+      Array[Array[Some(10), Some(24)], Array[Some(20), Some(12)]],
+    );
+
+    // Record view/v1 and view/v2 ticks BEFORE DML on t1.
+    v1TickBefore = db.graph.read(SKDB.reactiveViewStageId("v1"), ctx ->
+      ctx.getTick()
+    );
+    v2TickBefore = db.graph.read(SKDB.reactiveViewStageId("v2"), ctx ->
+      ctx.getTick()
+    );
+
+    // DML on t1 MUST NOT eagerly recompute v1 or v2 (zero write overhead!).
+    T.expectTrue(
+      db
+        .evalSql(
+          "INSERT INTO t1 VALUES (4, 10, 8);" +
+            "UPDATE t1 SET v = 10 WHERE id = 3;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      db.graph.read(SKDB.reactiveViewStageId("v1"), ctx -> ctx.getTick()),
+      v1TickBefore,
+    );
+    T.expectEq(
+      db.graph.read(SKDB.reactiveViewStageId("v2"), ctx -> ctx.getTick()),
+      v2TickBefore,
+    );
+
+    // Reading v2 lazily syncs v1 -> v2 incrementally in O(|delta|) and returns
+    // updated results: k=10 -> (5+7+8)*2 = 40, k=20 -> 10*3 = 30.
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT k, weighted FROM v2 ORDER BY k;")),
+      Array[Array[Some(10), Some(40)], Array[Some(20), Some(30)]],
+    );
+    T.expectTrue(
+      db.graph.read(SKDB.reactiveViewStageId("v1"), ctx -> ctx.getTick()) >
+        v1TickBefore,
+    );
+
+    // Dropping v1 while v2 depends on it MUST fail cleanly; same for t1.
+    T.expectTrue(db.evalSql("DROP VIEW v1;").isFailure());
+    T.expectTrue(db.evalSql("DROP TABLE t1;").isFailure());
+
+    // Dropping v2 then v1 succeeds and removes stages from catalog & state.db.
+    T.expectTrue(db.evalSql("DROP VIEW v2;").isSuccess());
+    T.expectEq(db.reactiveViewNames(), Array["v1"]);
+    T.expectTrue(db.evalSql("DROP VIEW v1;").isSuccess());
+    T.expectEq(db.reactiveViewNames(), Array[]);
+
+    // Reopen second persistent handle: views remain dropped, tables intact.
+    db2 = SKDB.SqlContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    T.expectEq(db2.reactiveViewNames(), Array[]);
+    T.expectEq(db2.tableNames(), Array["t1", "t2"]);
+
+    // Multi-handle DDL sync: db2 drops t2, db1 observes catalog (lineage, tick)
+    // change and rejects DML against the dropped table without stale cache.
+    T.expectTrue(db2.evalSql("DROP TABLE t2;").isSuccess());
+    T.expectTrue(db.evalSql("INSERT INTO t2 VALUES (99, 1);").isFailure())
+  } finally {
+    db.close()
+  };
+
+  // Also verify legacy monolithic SqlEval.sk supports DROP REACTIVE VIEW.
+  opts = SKDB.Options{
+    alwaysAllowJoins => true,
+    backtrace => false,
+    sync => false,
+    reactive => false,
+    showUsedIndexes => false,
+  };
+  ctx = SKDB.makeSqlContext().mclone();
+  runLegacy = (sql: String) -> {
+    stmt = SQLParser.Parser::create(sql).next_stmt().fromSuccess().fromSome();
+    outs = mutable Vector<SKDB.SelectOutput>[];
+    SKDB.evalWithContext(opts, ctx, Map[], stmt, false, outs)
+  };
+  runLegacy("CREATE TABLE lt (id INTEGER PRIMARY KEY, v INTEGER);");
+  runLegacy("INSERT INTO lt VALUES (1, 10), (2, 20);");
+  runLegacy("CREATE REACTIVE VIEW lv AS SELECT id, v FROM lt WHERE v > 15;");
+  runLegacy("DROP VIEW lv;");
+  T.expectTrue(
+    ctx.unsafeMaybeGetEagerDir(SKStore.DirName::create("/lv/")).isNone(),
+  )
+}
+
+@test
+fun testSqlContextGraphReactiveViewReviewRegressions(): void {
+  // 1. In-memory DROP VIEW + re-CREATE REACTIVE VIEW over a different table `u`.
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "INSERT INTO t1 VALUES (1, 10);" +
+            "INSERT INTO t2 VALUES (2, 200);" +
+            "CREATE REACTIVE VIEW rv AS SELECT id, v FROM t1;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM rv;")),
+      Array[Array[Some(1), Some(10)]],
+    );
+    // 2. DROP TABLE and CREATE INDEX on a reactive view must be rejected.
+    T.expectTrue(db.evalSql("DROP TABLE rv;").isFailure());
+    T.expectTrue(db.evalSql("CREATE INDEX bad_idx ON rv(v);").isFailure());
+
+    // Drop and recreate `rv` over `t2` instead of `t1`.
+    T.expectTrue(
+      db
+        .evalSql(
+          "DROP VIEW rv; CREATE REACTIVE VIEW rv AS SELECT id, v FROM t2;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM rv;")),
+      Array[Array[Some(2), Some(200)]],
+    );
+
+    // 3. Reactive view over an ordinary (non-reactive) view + DROP VIEW guard.
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE VIEW ord_v AS SELECT id, v FROM t1;" +
+            "CREATE REACTIVE VIEW rv_over_ord AS SELECT id, v FROM ord_v;",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM rv_over_ord;")),
+      Array[Array[Some(1), Some(10)]],
+    );
+    T.expectTrue(db.evalSql("DROP VIEW ord_v;").isFailure());
+    T.expectTrue(
+      db.evalSql("DROP VIEW rv_over_ord; DROP VIEW ord_v;").isSuccess(),
+    );
+
+    // 4. Intra-tx SELECT of a reactive view after mutating its source table fails cleanly.
+    T.expectTrue(
+      db
+        .evalSql(
+          "BEGIN TRANSACTION;" +
+            "INSERT INTO t2 VALUES (3, 300);" +
+            "SELECT id, v FROM rv;" +
+            "COMMIT;",
+        )
+        .isFailure(),
+    )
+  } finally {
+    db.close()
+  };
+
+  // 5. Chained reactive view `a_top` over `b_base` ("a_top" < "b_base") survives
+  //    persistent reopen and persistent DROP TABLE on an unrelated table.
+  prefix = `sqlcg_vtopo_${Ksuid::create()}_`;
+  pdb1 = SKDB.SqlContextGraph::create{
+    durability => SKStore.Persistent(),
+    slotPrefix => prefix,
+  };
+  try {
+    T.expectTrue(
+      pdb1
+        .evalSql(
+          "CREATE TABLE src (id INTEGER PRIMARY KEY, x INTEGER);" +
+            "CREATE TABLE junk (id INTEGER PRIMARY KEY);" +
+            "INSERT INTO src VALUES (1, 5), (2, 15);" +
+            "CREATE REACTIVE VIEW b_base AS SELECT id, x FROM src WHERE x > 0;" +
+            "CREATE REACTIVE VIEW a_top AS SELECT id, x FROM b_base WHERE x > 10;",
+        )
+        .isSuccess(),
+    );
+    // Persistent DROP TABLE rebuilds the graph with `a_top` and `b_base` topo-sorted.
+    T.expectTrue(pdb1.evalSql("DROP TABLE junk;").isSuccess());
+
+    // Reopen a second handle on the same persistent slotPrefix.
+    pdb2 = SKDB.SqlContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    try {
+      T.expectEq(
+        extractIntRows(pdb2.evalSql("SELECT id, x FROM a_top ORDER BY id;")),
+        Array[Array[Some(2), Some(15)]],
+      )
+    } finally {
+      pdb2.close()
+    }
+  } finally {
+    pdb1.close()
+  }
+}
+
+@test
+fun testSqlContextGraphReactiveViewDmlTransitiveDropAndIfNotExists(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "CREATE TABLE dst (id INTEGER PRIMARY KEY, v INTEGER);" +
+            "INSERT INTO src VALUES (1, 10), (2, 20);" +
+            "CREATE VIEW ov1 AS SELECT id, v FROM src WHERE v > 5;" +
+            "CREATE VIEW ov2 AS SELECT id, v FROM ov1 WHERE v > 15;" +
+            "CREATE REACTIVE VIEW rv AS SELECT id, v FROM ov2;",
+        )
+        .isSuccess(),
+    );
+
+    // 1. DML reading a reactive view (`INSERT INTO dst SELECT ... FROM rv`).
+    T.expectTrue(
+      db.evalSql("INSERT INTO dst SELECT id, v FROM rv;").isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM dst ORDER BY id;")),
+      Array[Array[Some(2), Some(20)]],
+    );
+
+    // Direct DML targeting a reactive view must fail cleanly.
+    T.expectTrue(db.evalSql("INSERT INTO rv VALUES (3, 30);").isFailure());
+
+    // Read-before-write transaction (`SELECT FROM rv; INSERT INTO src;`) succeeds.
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "BEGIN TRANSACTION; SELECT id, v FROM rv; INSERT INTO src VALUES (3, 30); COMMIT;",
+        ),
+      ),
+      Array[Array[Some(2), Some(20)]],
+    );
+    // Write-before-read transaction (`INSERT INTO src; SELECT FROM rv;`) is rejected.
+    T.expectTrue(
+      db
+        .evalSql(
+          "BEGIN TRANSACTION; INSERT INTO src VALUES (4, 40); SELECT id, v FROM rv; COMMIT;",
+        )
+        .isFailure(),
+    );
+    // Autocommit script (`INSERT INTO src; SELECT FROM rv;`) commits the write
+    // and refreshes `rv` instead of rejecting/rolling back.
+    T.expectEq(
+      extractIntRows(
+        db.evalSql(
+          "INSERT INTO src VALUES (4, 40); SELECT id, v FROM rv ORDER BY id;",
+        ),
+      ),
+      Array[
+        Array[Some(2), Some(20)],
+        Array[Some(3), Some(30)],
+        Array[Some(4), Some(40)],
+      ],
+    );
+
+    // Multi-statement DML transaction remains atomic: a failing 2nd statement
+    // (PK conflict) rolls back the 1st statement even when reactive views
+    // exist in the database.
+    T.expectTrue(
+      db
+        .evalSql(
+          "BEGIN TRANSACTION; INSERT INTO dst VALUES (10, 100); INSERT INTO dst VALUES (10, 200); COMMIT;",
+        )
+        .isFailure(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, v FROM dst ORDER BY id;")),
+      Array[Array[Some(2), Some(20)]],
+    );
+
+    // 2. Transitive ordinary-view dependency (`ov1 -> ov2 -> rv`) blocks DROP VIEW ov1.
+    T.expectTrue(db.evalSql("DROP VIEW ov1;").isFailure());
+    T.expectTrue(db.evalSql("DROP VIEW ov2;").isFailure());
+
+    // 3. CREATE REACTIVE VIEW IF NOT EXISTS short-circuits before resolving missing tables.
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE REACTIVE VIEW IF NOT EXISTS rv AS SELECT * FROM nonexistent_tbl;",
+        )
+        .isSuccess(),
+    );
+
+    // Dropping rv unblocks dropping ov2 and ov1.
+    T.expectTrue(db.evalSql("DROP VIEW rv;").isSuccess());
+    T.expectTrue(db.evalSql("DROP VIEW ov2;").isSuccess());
+    T.expectTrue(db.evalSql("DROP VIEW ov1;").isSuccess())
   } finally {
     db.close()
   }

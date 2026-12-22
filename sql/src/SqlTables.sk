@@ -577,6 +577,32 @@ fun getTables(origContext: readonly SKStore.Context): Array<DirDescr> {
     .collect(Array);
 }
 
+private fun ensureOrdinaryViewDeps(
+  context: mutable SKStore.Context,
+  viewsDir: SKStore.EagerDir,
+  cselect: CSelect,
+): void {
+  for ((fromDirDescr, _) in cselect.from) {
+    fromDirName = fromDirDescr.dirName;
+    if (context.unsafeMaybeGetDir(fromDirName).isNone()) {
+      for (vk in viewsDir.keys()) {
+        arr = viewsDir.getArrayRaw(vk);
+        if (arr.size() > 0) {
+          sf = SelectFile::type(arr[0]);
+          if (
+            !sf.reactive &&
+            SKStore.DirName::create("/" + sf.cselect.id + "/") == fromDirName
+          ) {
+            ensureOrdinaryViewDeps(context, viewsDir, sf.cselect);
+            _ = evalSelect(context, sf.cselect, None());
+            break void
+          }
+        }
+      }
+    }
+  }
+}
+
 fun getTable(
   context: mutable SKStore.Context,
   pos: Int,
@@ -605,6 +631,7 @@ fun getTable(
         dirName,
       );
       if (!selectFile.reactive) {
+        ensureOrdinaryViewDeps(context, viewsDir, cselect);
         _ = evalSelect(context, cselect, None());
       };
       dirDescr

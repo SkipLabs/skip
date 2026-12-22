@@ -1210,7 +1210,19 @@ class Evaluator{options: Options, user: ?UserFile} {
       };
       selectFile = SelectFile::type(files[0]);
       if (selectFile.reactive) {
-        error(pos, "Cannot drop a reactive view");
+        dirName = SKStore.DirName::create("/" + viewName + "/");
+        if (context.hasDirReaders(dirName.id)) {
+          error(
+            pos,
+            `Cannot drop reactive view '${viewName}': other reactive views depend on it`,
+          )
+        };
+        viewsDir.writeArray(context, key, Array[]);
+        tableDir = getTableDir(context);
+        tableDir.writeArray(context, key, Array[]);
+        context.removeDir(dirName);
+        errorAllExistingSubs(context, dirName);
+        context.update()
       } else {
         viewsDir.writeArray(context, key, Array[]);
         context.update()

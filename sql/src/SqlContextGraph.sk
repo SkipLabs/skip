@@ -26,10 +26,13 @@ private class CreateIndexAlreadyExistsNoop() extends Exception {
   }
 }
 
+private class CreateViewAlreadyExistsNoop() extends Exception {
+  fun getMessage(): String {
+    "CreateView IF NOT EXISTS noop"
+  }
+}
+
 const kCatalogStageId: String = "catalog";
-const kSchemaVersionDir: SKStore.DirName = SKStore.DirName::create(
-  "/schemaVersion/",
-);
 
 fun tableStageId(tableName: String): String {
   `table/${tableName.lowercase()}`
@@ -38,6 +41,16 @@ fun tableStageId(tableName: String): String {
 fun tableFeedDirName(tableName: String): SKStore.DirName {
   SKStore.FeedDir::feedNameForTarget(
     SKStore.DirName::create("/" + tableName.lowercase() + "/"),
+  )
+}
+
+fun reactiveViewStageId(viewName: String): String {
+  `view/${viewName.lowercase()}`
+}
+
+fun reactiveViewFeedDirName(viewName: String): SKStore.DirName {
+  SKStore.FeedDir::feedNameForTarget(
+    SKStore.DirName::create("/" + viewName.lowercase() + "/"),
   )
 }
 
@@ -209,13 +222,15 @@ private fun isDdlStmt(stmt: P.Stmt): Bool {
   }
 }
 
-// Expands view names recursively using the pinned `catalog` snapshot so we
-// know the exact set of physical `table/<name>` stages a SELECT touches.
-private fun resolvePhysicalTables(
+// Expands non-reactive view names recursively using the pinned `catalog`
+// snapshot and separates physical `table/<name>` stages from materialized
+// reactive `view/<name>` stages.
+private fun resolveReadStages(
   catalogSnap: readonly SKStore.Context,
   names: readonly Set<String>,
-): Array<String> {
+): (Array<String>, Array<String>) {
   tables = mutable Set<String>[];
+  reactiveViews = mutable Set<String>[];
   visitedViews = mutable Set<String>[];
   stack = mutable Vector<String>[];
   for (n in names) stack.push(n);
@@ -229,9 +244,11 @@ private fun resolvePhysicalTables(
     | Some(vdir) ->
       arr = vdir.getArrayRaw(SKStore.SID::create(name));
       if (arr.size() > 0) {
-        if (!visitedViews.contains(name)) {
-          visitedViews.add(name);
-          sf = SelectFile::type(arr[0]);
+        sf = SelectFile::type(arr[0]);
+        if (sf.reactive) {
+          reactiveViews.insert(name)
+        } else if (!visitedViews.contains(name)) {
+          visitedViews.insert(name);
           subRefs = mutable Set<String>[];
           collectSelectRefs(sf.select, subRefs);
           for (r in subRefs) stack.push(r)
@@ -250,48 +267,63 @@ private fun resolvePhysicalTables(
       })
     }
   };
-  tables.toArray().sorted()
+  (tables.toArray().sorted(), reactiveViews.toArray().sorted())
+}
+
+private fun resolvePhysicalTables(
+  catalogSnap: readonly SKStore.Context,
+  names: readonly Set<String>,
+): Array<String> {
+  resolveReadStages(catalogSnap, names).i0
+}
+
+private fun reactiveViewsDependOnAnyTable(
+  catalogSnap: readonly SKStore.Context,
+  rViews: Array<String>,
+  targetSet: readonly Set<String>,
+): Bool {
+  viewsDirOpt = catalogSnap.unsafeMaybeGetEagerDir(views);
+  visited = mutable Set<String>[];
+  stack = mutable Vector<String>[];
+  for (v in rViews) stack.push(v);
+  while (!stack.isEmpty()) {
+    name = stack.pop();
+    if (visited.contains(name)) continue;
+    visited.insert(name);
+    if (targetSet.contains(name)) return true;
+    viewsDirOpt.each(vdir -> {
+      arr = vdir.getArrayRaw(SKStore.SID::create(name));
+      if (arr.size() > 0) {
+        sf = SelectFile::type(arr[0]);
+        subRefs = mutable Set<String>[];
+        collectSelectRefs(sf.select, subRefs);
+        for (r in subRefs) stack.push(r)
+      }
+    })
+  };
+  false
 }
 
 private fun buildCatalogStage(ctx: mutable SKStore.Context): void {
   _ = getTableDir(ctx);
   _ = getViewsDir(ctx);
   _ = getIndexInputDir(ctx);
-  _ = ctx.mkdir(
-    SKStore.UnitID::keyType,
-    SKStore.IntFile::type,
-    kSchemaVersionDir,
-    Array[(SKStore.UnitID::singleton, SKStore.IntFile(0))],
-  );
   _ = SKStore.FeedDir::bindForTarget(ctx, tableInfo);
   _ = SKStore.FeedDir::bindForTarget(ctx, views);
   _ = SKStore.FeedDir::bindForTarget(ctx, indexInput);
-  _ = SKStore.FeedDir::bindForTarget(ctx, kSchemaVersionDir);
   ctx.update()
 }
 
-private fun bumpSchemaVersion(ctx: mutable SKStore.Context): Int {
-  verH = SKStore.EHandle(
-    SKStore.UnitID::keyType,
-    SKStore.IntFile::type,
-    kSchemaVersionDir,
-  );
-  next =
-    verH
-      .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
-      .map(f -> f.value)
-      .default(0) + 1;
-  verH.writeArray(ctx, SKStore.UnitID::singleton, Array[SKStore.IntFile(next)]);
-  next
-}
-
-// Mounts catalog metadata and the requested physical tables (plus their local
-// indexes) zero-copy into an ephemeral query `Context`.
+// Mounts catalog metadata, requested physical tables (plus their local
+// indexes), and requested materialized reactive views zero-copy into an
+// ephemeral query `Context`.
 private fun buildEphemeralQueryContext(
   catalogSnap: readonly SKStore.Context,
-  tableSnaps: readonly Map<String, SKStore.Context>,
+  stageSnaps: readonly Map<String, SKStore.Context>,
   tableNames: Array<String>,
+  reactiveViewNames: Array<String> = Array[],
   stageIdOf: String -> String = tableStageId,
+  viewStageIdOf: String -> String = reactiveViewStageId,
 ): mutable SKStore.Context {
   queryCtx = makeSqlContext().mclone();
   mountEagerDirZeroCopy(
@@ -309,11 +341,23 @@ private fun buildEphemeralQueryContext(
     SelectFile::type,
   );
 
+  for (vName in reactiveViewNames) {
+    vSnap = stageSnaps[viewStageIdOf(vName)];
+    vDir = SKStore.DirName::create("/" + vName + "/");
+    mountEagerDirZeroCopy(
+      queryCtx,
+      vSnap,
+      vDir,
+      RowKey::keyType,
+      RowValues::type,
+    )
+  };
+
   idxByColEntries = mutable Vector<(SKStore.SID, Array<IndexDescr>)>[];
   idxByNameEntries = mutable Vector<(SKStore.SID, Array<IndexDescr>)>[];
 
   for (tName in tableNames) {
-    tSnap = tableSnaps[stageIdOf(tName)];
+    tSnap = stageSnaps[stageIdOf(tName)];
     tDir = SKStore.DirName::create("/" + tName + "/");
     mountEagerDirZeroCopy(
       queryCtx,
@@ -380,8 +424,13 @@ mutable class SqlContextGraph private {
   private slotPrefix: String,
   private sync: Bool,
   private knownTables: mutable Set<String>,
+  private knownTableSchemas: mutable Map<String, String> = mutable Map[],
+  private knownReactiveViews: mutable Map<String, Array<(String, String)>>,
+  private knownReactiveViewTicks: mutable Map<String, Int> = mutable Map[],
   private registeredStages: mutable Set<String>,
   private inMemoryStageGen: mutable Map<String, Int> = mutable Map[],
+  private inMemoryViewGen: mutable Map<String, Int> = mutable Map[],
+  private mutable syncedCatalogIdentity: ?(Int, SKStore.Tick),
   options: Options,
 } {
   static fun create{
@@ -403,7 +452,7 @@ mutable class SqlContextGraph private {
       inputs => Map[
         kCatalogStageId => tx ~> {
           ctx = tx.unsafeContext();
-          if (ctx.unsafeMaybeGetEagerDir(kSchemaVersionDir).isNone()) {
+          if (ctx.unsafeMaybeGetEagerDir(tableInfo).isNone()) {
             buildCatalogStage(ctx)
           }
         },
@@ -415,10 +464,12 @@ mutable class SqlContextGraph private {
       slotPrefix,
       sync,
       knownTables => mutable Set[],
+      knownReactiveViews => mutable Map[],
       registeredStages => mutable Set[kCatalogStageId],
+      syncedCatalogIdentity => None(),
       options,
     };
-    cg.syncKnownTablesFromCatalog();
+    cg.syncKnownStagesFromCatalog();
     cg
   }
 
@@ -426,21 +477,8 @@ mutable class SqlContextGraph private {
     this.graph.close()
   }
 
-  private static fun readSchemaVersionFromSnap(
-    ctx: readonly SKStore.Context,
-  ): Int {
-    SKStore.EHandle(
-      SKStore.UnitID::keyType,
-      SKStore.IntFile::type,
-      kSchemaVersionDir,
-    )
-      .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
-      .map(f -> f.value)
-      .default(0)
-  }
-
-  readonly fun schemaVersion(): Int {
-    this.graph.read(kCatalogStageId, static::readSchemaVersionFromSnap)
+  readonly fun catalogIdentity(): (Int, SKStore.Tick) {
+    this.graph.read(kCatalogStageId, ctx -> (ctx.getLineage(), ctx.getTick()))
   }
 
   readonly fun tableNames(): Array<String> {
@@ -448,7 +486,8 @@ mutable class SqlContextGraph private {
       out = mutable Vector<String>[];
       ctx.unsafeMaybeGetEagerDir(tableInfo).each(dir -> {
         for (k in dir.keys()) {
-          if (dir.getArrayRaw(k).size() > 0) {
+          arr = dir.getArrayRaw(k);
+          if (arr.size() > 0 && !DirDescr::type(arr[0]).view) {
             out.push(SKStore.SID::keyType(k).value)
           }
         }
@@ -457,34 +496,182 @@ mutable class SqlContextGraph private {
     })
   }
 
-  // Ensures `this.knownTables` and registered stages match `catalog`
-  // (adding newly created tables and pruning tables dropped by another handle).
-  mutable fun syncKnownTablesFromCatalog(): void {
-    descrs = this.graph.read(kCatalogStageId, ctx -> {
-      out = mutable Vector<(String, DirDescr)>[];
-      ctx.unsafeMaybeGetEagerDir(tableInfo).each(dir -> {
+  readonly fun reactiveViewNames(): Array<String> {
+    this.graph.read(kCatalogStageId, ctx -> {
+      out = mutable Vector<String>[];
+      ctx.unsafeMaybeGetEagerDir(views).each(dir -> {
         for (k in dir.keys()) {
-          sid = SKStore.SID::keyType(k);
           arr = dir.getArrayRaw(k);
-          if (arr.size() > 0) {
-            out.push((sid.value, DirDescr::type(arr[0])))
+          if (arr.size() > 0 && SelectFile::type(arr[0]).reactive) {
+            out.push(SKStore.SID::keyType(k).value)
           }
         }
       });
-      out.toArray()
-    });
-    liveSet = mutable Set<String>[];
-    for ((tName, descr) in descrs) {
-      liveSet.insert(tName);
-      this.registerTableStage(tName, descr)
+      out.toArray().sorted()
+    })
+  }
+
+  // Topologically orders reactive views so every upstream reactive view is
+  // registered in `ContextGraph` before any downstream view that mounts it
+  // (independent of alphabetical key order, e.g. `a` over `b`).
+  private static fun topoSortReactiveViews(
+    viewsList: Array<(String, Array<(String, String)>)>,
+  ): Array<(String, Array<(String, String)>)> {
+    byName = mutable Map<String, Array<(String, String)>>[];
+    for ((vn, srcs) in viewsList) byName.set(vn, srcs);
+    visited = mutable Set<String>[];
+    inStack = mutable Set<String>[];
+    ordered = mutable Vector<(String, Array<(String, String)>)>[];
+    visit: String -> void = _ -> void;
+    !visit = (vn: String) -> {
+      if (visited.contains(vn) || inStack.contains(vn)) return void;
+      inStack.insert(vn);
+      byName.maybeGet(vn).each(srcs -> {
+        for ((srcName, _) in srcs) {
+          if (byName.containsKey(srcName)) visit(srcName)
+        };
+        ordered.push((vn, srcs))
+      });
+      inStack.remove(vn);
+      visited.insert(vn)
     };
-    stale = mutable Vector<String>[];
-    for (tName in this.knownTables) {
-      if (!liveSet.contains(tName)) stale.push(tName)
+    for ((vn, _) in viewsList) visit(vn);
+    ordered.toArray()
+  }
+
+  // O(1) when catalog `(lineage, tick)` has not changed; otherwise reconciles
+  // `knownTables` and `knownReactiveViews` (both additions and removals) from
+  // `catalog` so multiple handles sharing a persistent `state.db` never drift.
+  mutable fun syncKnownStagesFromCatalog(): void {
+    curId = this.catalogIdentity();
+    this.syncedCatalogIdentity match {
+    | Some(prevId) if (prevId == curId) -> return void
+    | _ -> void
     };
-    for (tName in stale) {
-      this.knownTables.remove(tName)
-    }
+    (tablesList, viewsList, viewTicks) = this.graph.read(
+      kCatalogStageId,
+      ctx -> {
+        tOut = mutable Vector<(String, DirDescr)>[];
+        ctx.unsafeMaybeGetEagerDir(tableInfo).each(dir -> {
+          for (k in dir.keys()) {
+            sid = SKStore.SID::keyType(k);
+            arr = dir.getArrayRaw(k);
+            if (arr.size() > 0) {
+              d = DirDescr::type(arr[0]);
+              if (!d.view) tOut.push((sid.value, d))
+            }
+          }
+        });
+        vOut = mutable Vector<(String, Array<(String, String)>)>[];
+        vTicks = mutable Map<String, Int>[];
+        ctx.unsafeMaybeGetEagerDir(views).each(dir -> {
+          for (k in dir.keys()) {
+            sid = SKStore.SID::keyType(k);
+            arr = dir.getArrayRaw(k);
+            if (arr.size() > 0) {
+              sf = SelectFile::type(arr[0]);
+              if (sf.reactive) {
+                refs = mutable Set<String>[];
+                collectSelectRefs(sf.select, refs);
+                (srcTables, srcViews) = resolveReadStages(ctx, refs);
+                srcStages = mutable Vector<(String, String)>[];
+                for (st in srcTables) {
+                  srcStages.push((st, this.currentTableStageId(st)))
+                };
+                for (sv in srcViews) {
+                  srcStages.push((sv, this.currentViewStageId(sv)))
+                };
+                vOut.push((sid.value, srcStages.toArray()));
+                vTicks.set(sid.value, sf.tick)
+              }
+            }
+          }
+        });
+        (tOut.toArray(), vOut.toArray(), vTicks.chill())
+      },
+    );
+    sortedViews = static::topoSortReactiveViews(viewsList);
+    needsPersistentRebuild = if (this.durability.isPersistent()) {
+      changed = false;
+      newTableNames = mutable Set<String>[];
+      for ((tName, descr) in tablesList) {
+        newTableNames.insert(tName);
+        this.knownTableSchemas.maybeGet(tName) match {
+        | Some(prevSchema) if (prevSchema != inspect(descr).toString()) ->
+          !changed = true;
+          break void
+        | _ -> void
+        }
+      };
+      if (!changed) {
+        for (prevTable in this.knownTables) {
+          if (!newTableNames.contains(prevTable)) {
+            !changed = true;
+            break void
+          }
+        }
+      };
+      if (!changed) {
+        newViewNames = mutable Set<String>[];
+        for ((vName, srcStages) in sortedViews) {
+          newViewNames.insert(vName);
+          this.knownReactiveViews.maybeGet(vName) match {
+          | Some(prevSources) if (prevSources != srcStages) ->
+            !changed = true;
+            break void
+          | None() if (
+            this.registeredStages.contains(reactiveViewStageId(vName))
+          ) ->
+            !changed = true;
+            break void
+          | _ -> void
+          };
+          this.knownReactiveViewTicks.maybeGet(vName) match {
+          | Some(prevTick) if (Some(prevTick) != viewTicks.maybeGet(vName)) ->
+            !changed = true;
+            break void
+          | _ -> void
+          }
+        };
+        if (!changed) {
+          for (prevView => _ in this.knownReactiveViews) {
+            if (!newViewNames.contains(prevView)) {
+              !changed = true;
+              break void
+            }
+          }
+        }
+      };
+      changed
+    } else {
+      false
+    };
+    this.knownTables.clear();
+    this.knownTableSchemas.clear();
+    this.knownReactiveViews.clear();
+    this.knownReactiveViewTicks.clear();
+    if (needsPersistentRebuild) {
+      nextGraph = SKStore.ContextGraph::create{
+        durability => this.durability,
+        slotPrefix => this.slotPrefix,
+        sync => this.sync,
+      };
+      nextGraph.addStageFun{id => kCatalogStageId, build => (_, _) ~> void};
+      this.!graph = nextGraph;
+      this.registeredStages.clear();
+      this.registeredStages.insert(kCatalogStageId)
+    };
+    for ((tName, descr) in tablesList) {
+      this.registerTableStage(tName, descr);
+      this.knownTableSchemas.set(tName, inspect(descr).toString())
+    };
+    for ((vName, srcStages) in sortedViews) {
+      this.registerReactiveViewStage(vName, srcStages);
+      viewTicks.maybeGet(vName).each(tk ->
+        this.knownReactiveViewTicks.set(vName, tk)
+      )
+    };
+    this.!syncedCatalogIdentity = Some(curId)
   }
 
   private readonly fun currentTableStageId(tName: String): String {
@@ -496,17 +683,232 @@ mutable class SqlContextGraph private {
     }
   }
 
+  private readonly fun currentViewStageId(vName: String): String {
+    if (this.durability.isPersistent()) {
+      reactiveViewStageId(vName)
+    } else {
+      gen = this.inMemoryViewGen.maybeGet(vName).default(0);
+      `view/g${gen}/${vName}`
+    }
+  }
+
+  // Finds any live reactive view in `ctx` that directly references
+  // `targetName` (as a physical table when `isView == false`, or as an
+  // upstream reactive view when `isView == true`).
+  private static fun findDependentReactiveViewInCtx(
+    ctx: readonly SKStore.Context,
+    targetName: String,
+    isView: Bool,
+    excludeView: ?String = None(),
+  ): ?String {
+    found: ?String = None();
+    ctx.unsafeMaybeGetEagerDir(views).each(dir -> {
+      for (k in dir.keys()) {
+        if (found.isSome()) continue;
+        vName = SKStore.SID::keyType(k).value;
+        if (excludeView == Some(vName)) continue;
+        arr = dir.getArrayRaw(k);
+        if (arr.size() > 0) {
+          sf = SelectFile::type(arr[0]);
+          if (sf.reactive) {
+            refs = mutable Set<String>[];
+            collectSelectRefs(sf.select, refs);
+            (srcTables, srcViews) = resolveReadStages(ctx, refs);
+            if (
+              (!isView && srcTables.contains(targetName)) ||
+              (isView && srcViews.contains(targetName))
+            ) {
+              !found = Some(vName)
+            }
+          }
+        }
+      }
+    });
+    found
+  }
+
+  private readonly fun findDependentReactiveView(
+    targetName: String,
+    isView: Bool,
+    excludeView: ?String = None(),
+  ): ?String {
+    this.graph.read(kCatalogStageId, ctx ->
+      static::findDependentReactiveViewInCtx(
+        ctx,
+        targetName,
+        isView,
+        excludeView,
+      )
+    )
+  }
+
+  // Finds any live reactive view in `ctx` whose SELECT directly or transitively
+  // references an ordinary view `ordinaryViewName`.
+  private static fun findReactiveViewReferencingOrdinaryViewInCtx(
+    ctx: readonly SKStore.Context,
+    ordinaryViewName: String,
+  ): ?String {
+    found: ?String = None();
+    ctx.unsafeMaybeGetEagerDir(views).each(dir -> {
+      for (k in dir.keys()) {
+        if (found.isSome()) continue;
+        vName = SKStore.SID::keyType(k).value;
+        if (vName == ordinaryViewName) continue;
+        arr = dir.getArrayRaw(k);
+        if (arr.size() > 0) {
+          sf = SelectFile::type(arr[0]);
+          if (sf.reactive) {
+            directRefs = mutable Set<String>[];
+            collectSelectRefs(sf.select, directRefs);
+            visited = mutable Set<String>[];
+            queue = mutable Vector<String>[];
+            for (r in directRefs) queue.push(r);
+            idx = 0;
+            while (idx < queue.size() && found.isNone()) {
+              cur = queue[idx];
+              !idx = idx + 1;
+              if (cur == ordinaryViewName) {
+                !found = Some(vName);
+                break void
+              };
+              if (visited.contains(cur)) continue;
+              visited.insert(cur);
+              cArr = dir.getArrayRaw(SKStore.SID::create(cur));
+              if (cArr.size() > 0) {
+                cSf = SelectFile::type(cArr[0]);
+                if (!cSf.reactive) {
+                  childRefs = mutable Set<String>[];
+                  collectSelectRefs(cSf.select, childRefs);
+                  for (cr in childRefs) {
+                    if (!visited.contains(cr)) queue.push(cr)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    });
+    found
+  }
+
+  private readonly fun findReactiveViewReferencingOrdinaryView(
+    ordinaryViewName: String,
+  ): ?String {
+    this.graph.read(kCatalogStageId, ctx ->
+      static::findReactiveViewReferencingOrdinaryViewInCtx(
+        ctx,
+        ordinaryViewName,
+      )
+    )
+  }
+
   private mutable fun registerTableStage(
     tName: String,
     _dirDescr: DirDescr,
   ): void {
     stageId = this.currentTableStageId(tName);
-    if (!this.knownTables.contains(tName)) {
-      this.knownTables.add(tName)
-    };
+    this.knownTables.insert(tName);
     if (this.registeredStages.contains(stageId)) return void;
-    this.registeredStages.add(stageId);
+    this.registeredStages.insert(stageId);
     this.graph.addStageFun{id => stageId, build => (_, _) ~> void}
+  }
+
+  private mutable fun registerReactiveViewStage(
+    vName: String,
+    sources: Array<(String, String)>,
+  ): void {
+    stageId = this.currentViewStageId(vName);
+    this.knownReactiveViews.set(vName, sources);
+    if (this.registeredStages.contains(stageId)) return void;
+    this.registeredStages.insert(stageId);
+    deps = sources.map(pair -> {
+      (srcName, srcStageId) = pair;
+      mountDir = SKStore.DirName::create("/" + srcName + "/");
+      feedDir = SKStore.FeedDir::feedNameForTarget(mountDir);
+      SKStore.StageFeedMount{
+        upstreamStage => srcStageId,
+        sourceFeed => feedDir,
+        mountName => mountDir,
+      }
+    });
+    this.graph.addStageFun{
+      id => stageId,
+      deps,
+      build => (g, ups) ~> {
+        for ((srcName, srcStageId) in sources) {
+          mountDir = SKStore.DirName::create("/" + srcName + "/");
+          feedDir = SKStore.FeedDir::feedNameForTarget(mountDir);
+          _ = g.mountFeed(
+            mountDir,
+            ups[srcStageId],
+            SKStore.FeedHandle(RowKey::keyType, RowValues::type, feedDir),
+          )
+        }
+      },
+    }
+  }
+
+  // Builds a replacement persistent `ContextGraph` with `removedStageId`
+  // scheduled in `pendingRemovals` WITHOUT mutating `this` — callers must
+  // commit the catalog update on `nextGraph` first and publish `this.graph` /
+  // bookkeeping only after the commit succeeds.
+  private readonly fun buildPersistentGraphWithout(
+    removedStageId: String,
+    excludeTable: ?String = None(),
+    excludeView: ?String = None(),
+  ): (mutable SKStore.ContextGraph, mutable Set<String>) {
+    nextGraph = SKStore.ContextGraph::create{
+      durability => this.durability,
+      slotPrefix => this.slotPrefix,
+      sync => this.sync,
+    };
+    nextGraph.addStageFun{id => kCatalogStageId, build => (_, _) ~> void};
+    nextStages = mutable Set<String>[kCatalogStageId];
+    for (remTable in this.knownTables) {
+      if (excludeTable == Some(remTable)) continue;
+      remStage = tableStageId(remTable);
+      nextStages.insert(remStage);
+      nextGraph.addStageFun{id => remStage, build => (_, _) ~> void}
+    };
+    remViewsRaw = mutable Vector<(String, Array<(String, String)>)>[];
+    for (remView => remSources in this.knownReactiveViews) {
+      if (excludeView == Some(remView)) continue;
+      remViewsRaw.push((remView, remSources))
+    };
+    for ((remView, remSources) in static::topoSortReactiveViews(
+      remViewsRaw.toArray(),
+    )) {
+      remStage = reactiveViewStageId(remView);
+      nextStages.insert(remStage);
+      deps = remSources.map(pair -> {
+        (srcName, srcStageId) = pair;
+        mountDir = SKStore.DirName::create("/" + srcName + "/");
+        feedDir = SKStore.FeedDir::feedNameForTarget(mountDir);
+        SKStore.StageFeedMount{
+          upstreamStage => srcStageId,
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        }
+      });
+      nextGraph.addStageFun{
+        id => remStage,
+        deps,
+        build => (g, ups) ~> {
+          for ((srcName, srcStageId) in remSources) {
+            mountDir = SKStore.DirName::create("/" + srcName + "/");
+            feedDir = SKStore.FeedDir::feedNameForTarget(mountDir);
+            _ = g.mountFeed(
+              mountDir,
+              ups[srcStageId],
+              SKStore.FeedHandle(RowKey::keyType, RowValues::type, feedDir),
+            )
+          }
+        },
+      }
+    };
+    nextGraph.removeStage(removedStageId);
+    (nextGraph, nextStages)
   }
 
   // Executes a single SQL statement or semicolon-separated script (including
@@ -564,11 +966,11 @@ mutable class SqlContextGraph private {
     isTransaction: Bool,
   ): Result<Array<SelectOutput>, Error> {
     if (statements.isEmpty()) return Success(Array[]);
-    this.syncKnownTablesFromCatalog();
 
     if (isReadOnlyBatch(statements)) {
       return this.evalReadOnlyBatch(statements, params)
     };
+    this.syncKnownStagesFromCatalog();
     if (statements.any(isDdlStmt)) {
       if (isTransaction) {
         return Failure(
@@ -590,32 +992,73 @@ mutable class SqlContextGraph private {
     this.evalDmlBatch(statements, params, isTransaction)
   }
 
-  // Resolves physical tables referenced by `refs` and pins a schemaVersion-
-  // consistent `readMany` snapshot (retrying on concurrent DDL between
-  // discovery and `readMany`).
-  private readonly fun readConsistentSnapshots<T>(
+  // Resolves physical tables & reactive views referenced by `refs` and pins a
+  // catalog-identity-consistent `readMany` snapshot (retrying on concurrent DDL
+  // or concurrent source-table DML between `graph.run` and `readMany`).
+  private mutable fun readConsistentSnapshots<T>(
     refs: readonly Set<String>,
     body: (
       SKStore.Context,
       readonly Map<String, SKStore.Context>,
       Array<String>,
+      Array<String>,
     ) -> T,
   ): T {
     for (_attempt in Range(0, 8)) {
-      (ver0, physicalTables) = this.graph.read(kCatalogStageId, catalogSnap ->
-        (
-          static::readSchemaVersionFromSnap(catalogSnap),
-          resolvePhysicalTables(catalogSnap, refs),
-        )
+      (id0, physicalTables, reactiveViews) = this.graph.read(
+        kCatalogStageId,
+        catalogSnap -> {
+          (phys, rvs) = resolveReadStages(catalogSnap, refs);
+          ((catalogSnap.getLineage(), catalogSnap.getTick()), phys, rvs)
+        },
       );
+      tableTicksBefore: ?Map<String, (Int, SKStore.Tick)> = if (
+        !physicalTables.isEmpty() &&
+        !reactiveViews.isEmpty()
+      ) {
+        tStageIds = physicalTables.map(this.currentTableStageId);
+        Some(
+          this.graph.readMany(tStageIds, tSnaps -> {
+            m = mutable Map<String, (Int, SKStore.Tick)>[];
+            for (t in physicalTables) {
+              ts = tSnaps[this.currentTableStageId(t)];
+              m.set(t, (ts.getLineage(), ts.getTick()))
+            };
+            m.chill()
+          }),
+        )
+      } else {
+        None()
+      };
+      if (!reactiveViews.isEmpty()) {
+        _ = this.graph.run{
+          targets => Some(reactiveViews.map(this.currentViewStageId)),
+        }
+      };
       stageIds = mutable Vector<String>[kCatalogStageId];
       for (t in physicalTables) stageIds.push(this.currentTableStageId(t));
+      for (v in reactiveViews) stageIds.push(this.currentViewStageId(v));
       matched: ?T = this.graph.readMany(stageIds.toArray(), snaps -> {
         pinnedCatalog = snaps[kCatalogStageId];
-        if (static::readSchemaVersionFromSnap(pinnedCatalog) != ver0) {
+        consistent =
+          (pinnedCatalog.getLineage(), pinnedCatalog.getTick()) == id0;
+        if (consistent) {
+          tableTicksBefore match {
+          | Some(expectedTicks) ->
+            for (t => expTick in expectedTicks) {
+              ts = snaps[this.currentTableStageId(t)];
+              if ((ts.getLineage(), ts.getTick()) != expTick) {
+                !consistent = false;
+                break void
+              }
+            }
+          | None() -> void
+          }
+        };
+        if (!consistent) {
           None()
         } else {
-          Some(body(pinnedCatalog, snaps, physicalTables))
+          Some(body(pinnedCatalog, snaps, physicalTables, reactiveViews))
         }
       });
       matched match {
@@ -629,23 +1072,130 @@ mutable class SqlContextGraph private {
     )
   }
 
-  // Lock-free read path using `ContextGraph.readMany` + zero-copy `MountHandle`.
-  private readonly fun evalReadOnlyBatch(
+  // Lock-free read path using a single `ContextGraph.readMany` pin in the
+  // steady state (verifying `catalog` `(lineage, tick)` inside the same pin,
+  // falling back to catalog resync on concurrent DDL or non-reactive views).
+  private mutable fun evalReadOnlyBatch(
     statements: Array<P.Stmt>,
     params: Map<String, P.Value>,
   ): Result<Array<SelectOutput>, Error> {
     refs = mutable Set<String>[];
     for (stmt in statements) collectStmtReadRefs(stmt, refs);
 
+    // Fast path: all referenced names are known physical tables or reactive
+    // views and we already have a synced catalog identity -> 1 single pin!
+    this.syncedCatalogIdentity match {
+    | Some(expectedCatId) ->
+      allKnown = true;
+      fastTables = mutable Vector<String>[];
+      fastViews = mutable Vector<String>[];
+      for (r in refs) {
+        if (this.knownTables.contains(r)) {
+          fastTables.push(r)
+        } else if (this.knownReactiveViews.containsKey(r)) {
+          fastViews.push(r)
+        } else {
+          !allKnown = false;
+          break void
+        }
+      };
+      if (allKnown && this.catalogIdentity() == expectedCatId) {
+        tArr = fastTables.toArray().sorted();
+        vArr = fastViews.toArray().sorted();
+        stageIds = mutable Vector<String>[kCatalogStageId];
+        for (t in tArr) stageIds.push(this.currentTableStageId(t));
+        for (v in vArr) stageIds.push(this.currentViewStageId(v));
+        fastRes: Result<?Array<SelectOutput>, Error> = try {
+          tableTicksBefore: ?Map<String, (Int, SKStore.Tick)> = if (
+            !tArr.isEmpty() &&
+            !vArr.isEmpty()
+          ) {
+            tStageIds = tArr.map(this.currentTableStageId);
+            Some(
+              this.graph.readMany(tStageIds, tSnaps -> {
+                m = mutable Map<String, (Int, SKStore.Tick)>[];
+                for (t in tArr) {
+                  ts = tSnaps[this.currentTableStageId(t)];
+                  m.set(t, (ts.getLineage(), ts.getTick()))
+                };
+                m.chill()
+              }),
+            )
+          } else {
+            None()
+          };
+          if (!vArr.isEmpty()) {
+            _ = this.graph.run{
+              targets => Some(vArr.map(this.currentViewStageId)),
+            }
+          };
+          maybeOuts = this.graph.readMany(stageIds.toArray(), snaps -> {
+            catSnap = snaps[kCatalogStageId];
+            consistent =
+              (catSnap.getLineage(), catSnap.getTick()) == expectedCatId;
+            if (consistent) {
+              tableTicksBefore match {
+              | Some(expectedTicks) ->
+                for (t => expTick in expectedTicks) {
+                  ts = snaps[this.currentTableStageId(t)];
+                  if ((ts.getLineage(), ts.getTick()) != expTick) {
+                    !consistent = false;
+                    break void
+                  }
+                }
+              | None() -> void
+              }
+            };
+            if (!consistent) {
+              None()
+            } else {
+              queryCtx = buildEphemeralQueryContext(
+                catSnap,
+                snaps,
+                tArr,
+                vArr,
+                this.currentTableStageId,
+                this.currentViewStageId,
+              );
+              Some(
+                evalStatementsOnContext(
+                  queryCtx,
+                  statements,
+                  this.options,
+                  params,
+                  true,
+                ),
+              )
+            }
+          });
+          Success(maybeOuts)
+        } catch {
+        | err @ Error _ -> Failure(err)
+        | Conflict(pos, msg, _, _) -> Failure(SqlError(pos, msg))
+        | exn -> throw exn
+        };
+        fastRes match {
+        | Success(Some(outs)) -> return Success(outs)
+        | Failure(err) -> return Failure(err)
+        | Success(None()) -> void
+        }
+      }
+    | None() -> void
+    };
+
+    // Slow path: non-reactive view expansion or concurrent catalog DDL.
+    this.syncKnownStagesFromCatalog();
     try {
       outputs = this.readConsistentSnapshots(
         refs,
-        (catalogSnap, snaps, physicalTables) -> {
+        (catalogSnap, snaps, physicalTables, reactiveViews) -> {
           queryCtx = buildEphemeralQueryContext(
             catalogSnap,
             snaps,
             physicalTables,
+            reactiveViews,
             this.currentTableStageId,
+            this.currentViewStageId,
           );
           evalStatementsOnContext(
             queryCtx,
@@ -720,7 +1270,6 @@ mutable class SqlContextGraph private {
                     }
                   } else {
                     tDir.writeArray(ctx, key, Array[dirDescr]);
-                    _ = bumpSchemaVersion(ctx);
                     ctx.update()
                   }
                 },
@@ -756,18 +1305,28 @@ mutable class SqlContextGraph private {
             if (!wasKnown) this.knownTables.remove(tName);
             throw exn
           };
+          this.!syncedCatalogIdentity = None();
+          this.syncKnownStagesFromCatalog();
           Success(Array[])
         }
 
       | P.DropTable{pos, name, ifExists} ->
         tName = name.lower;
-        exists = this.graph.read(kCatalogStageId, ctx ->
-          ctx
-            .unsafeMaybeGetEagerDir(tableInfo)
-            .map(d -> d.getArrayRaw(SKStore.SID::create(tName)).size() > 0)
-            .default(false)
+        descrOpt = this.graph.read(kCatalogStageId, ctx ->
+          ctx.unsafeMaybeGetEagerDir(tableInfo).flatMap(d -> {
+            arr = d.getArrayRaw(SKStore.SID::create(tName));
+            if (arr.size() > 0) Some(DirDescr::type(arr[0])) else None()
+          })
         );
-        if (!exists) {
+        descrOpt match {
+        | Some(d) if (d.view) ->
+          Failure<Array<SelectOutput>, Error>(
+            SqlError(
+              pos,
+              `Cannot DROP TABLE '${name}': '${name}' is a view (use DROP VIEW)`,
+            ),
+          )
+        | None() ->
           if (ifExists) {
             Success(Array[])
           } else {
@@ -775,110 +1334,114 @@ mutable class SqlContextGraph private {
               SqlError(pos, `Table not found: ${name}`),
             )
           }
-        } else {
+        | Some(_) ->
           stageId = this.currentTableStageId(tName);
-          clearCatalogTableAndIndexes = (ctx: mutable SKStore.Context) ~> {
-            tDir = getTableDir(ctx);
-            tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
-            inDir = getIndexInputDir(ctx);
-            inEager = ctx.unsafeGetEagerDir(inDir.dirName);
-            for (k in inEager.keys()) {
-              arr = inEager.getArrayRaw(k);
-              if (
-                arr.size() > 0 &&
-                P.CreateIndex::type(arr[0]).on.lower == tName
-              ) {
-                inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
-              }
+          this.findDependentReactiveView(tName, false) match {
+          | Some(depView) ->
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(
+                pos,
+                `Cannot drop table '${name}': referenced by reactive view '${depView}'`,
+              ),
+            )
+          | None() ->
+            clearCatalogTableAndIndexes = (ctx: mutable SKStore.Context) ~> {
+              static::findDependentReactiveViewInCtx(ctx, tName, false).each(
+                depView ->
+                  error(
+                    pos,
+                    `Cannot drop table '${name}': referenced by reactive view '${depView}'`,
+                  )
+                ,
+              );
+              tDir = getTableDir(ctx);
+              tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
+              inDir = getIndexInputDir(ctx);
+              inEager = ctx.unsafeGetEagerDir(inDir.dirName);
+              for (k in inEager.keys()) {
+                arr = inEager.getArrayRaw(k);
+                if (
+                  arr.size() > 0 &&
+                  P.CreateIndex::type(arr[0]).on.lower == tName
+                ) {
+                  inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
+                }
+              };
+              ctx.update()
             };
-            _ = bumpSchemaVersion(ctx);
-            ctx.update()
-          };
-          if (this.durability.isPersistent()) {
-            // Build `nextGraph` without mutating `this` until the single atomic
-            // commit (catalog deletion + `pendingRemovals` for `stageId`) succeeds.
-            nextGraph = SKStore.ContextGraph::create{
-              durability => this.durability,
-              slotPrefix => this.slotPrefix,
-              sync => this.sync,
-            };
-            nextGraph.addStageFun{
-              id => kCatalogStageId,
-              build => (_, _) ~> void,
-            };
-            nextStages = mutable Set<String>[kCatalogStageId];
-            for (remTable in this.knownTables) {
-              if (remTable != tName) {
-                remStage = tableStageId(remTable);
-                nextStages.insert(remStage);
-                nextGraph.addStageFun{id => remStage, build => (_, _) ~> void}
-              }
-            };
-            nextGraph.removeStage(stageId);
-            _ = nextGraph.run{
-              targets => Some(Array[kCatalogStageId]),
-              inputs => Map[
-                kCatalogStageId => tx ~>
-                  clearCatalogTableAndIndexes(tx.unsafeContext()),
-              ],
-            };
-            this.!graph = nextGraph;
-            this.knownTables.remove(tName);
-            this.registeredStages.clear();
-            for (sid in nextStages) this.registeredStages.add(sid)
-          } else {
-            tDirName = SKStore.DirName::create("/" + tName + "/");
-            _ = this.graph.run{
-              targets => Some(Array[kCatalogStageId, stageId]),
-              inputs => Map[
-                kCatalogStageId => tx ~>
-                  clearCatalogTableAndIndexes(tx.unsafeContext()),
-                stageId => tx ~> {
-                  ctx = tx.unsafeContext();
-                  // Collect all secondary index dirs & feeds BEFORE clearing indexInput.
-                  idxDirs = mutable Vector<SKStore.DirName>[];
-                  ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
-                    for (k in dir.keys()) {
-                      for (f in dir.getArrayRaw(k)) {
-                        idxDescr = IndexDescr::type(f);
-                        if (idxDescr.dirName != tDirName) {
-                          idxDirs.push(idxDescr.dirName)
+            if (this.durability.isPersistent()) {
+              (nextGraph, nextStages) = this.buildPersistentGraphWithout(
+                stageId,
+                Some(tName),
+                None(),
+              );
+              _ = nextGraph.run{
+                targets => Some(Array[kCatalogStageId]),
+                inputs => Map[
+                  kCatalogStageId => tx ~>
+                    clearCatalogTableAndIndexes(tx.unsafeContext()),
+                ],
+              };
+              this.!graph = nextGraph;
+              this.knownTables.remove(tName);
+              this.registeredStages.clear();
+              for (sid in nextStages) this.registeredStages.insert(sid)
+            } else {
+              tDirName = SKStore.DirName::create("/" + tName + "/");
+              _ = this.graph.run{
+                targets => Some(Array[kCatalogStageId, stageId]),
+                inputs => Map[
+                  kCatalogStageId => tx ~>
+                    clearCatalogTableAndIndexes(tx.unsafeContext()),
+                  stageId => tx ~> {
+                    ctx = tx.unsafeContext();
+                    // Collect all secondary index dirs & feeds BEFORE clearing indexInput.
+                    idxDirs = mutable Vector<SKStore.DirName>[];
+                    ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
+                      for (k in dir.keys()) {
+                        for (f in dir.getArrayRaw(k)) {
+                          idxDescr = IndexDescr::type(f);
+                          if (idxDescr.dirName != tDirName) {
+                            idxDirs.push(idxDescr.dirName)
+                          }
                         }
                       }
-                    }
-                  });
-                  inDir = getIndexInputDir(ctx);
-                  for (k in ctx.unsafeGetEagerDir(inDir.dirName).keys()) {
-                    inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
-                  };
-                  ctx.update();
-                  for (iDir in idxDirs) {
-                    iFeed = SKStore.FeedDir::feedNameForTarget(iDir);
-                    if (ctx.maybeGetFeedDir(iFeed).isSome()) {
-                      ctx.removeFeedDir(iFeed)
+                    });
+                    inDir = getIndexInputDir(ctx);
+                    for (k in ctx.unsafeGetEagerDir(inDir.dirName).keys()) {
+                      inDir.writeArray(ctx, SKStore.SID::keyType(k), Array[])
                     };
-                    if (ctx.unsafeMaybeGetDir(iDir).isSome()) {
-                      ctx.removeDir(iDir)
-                    }
-                  };
-                  feedName = SKStore.FeedDir::feedNameForTarget(tDirName);
-                  if (ctx.maybeGetFeedDir(feedName).isSome()) {
-                    ctx.removeFeedDir(feedName)
-                  };
-                  if (ctx.unsafeMaybeGetDir(tDirName).isSome()) {
-                    ctx.removeDir(tDirName)
-                  };
-                  tDir = getTableDir(ctx);
-                  tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
-                  ctx.update()
-                },
-              ],
+                    ctx.update();
+                    for (iDir in idxDirs) {
+                      iFeed = SKStore.FeedDir::feedNameForTarget(iDir);
+                      if (ctx.maybeGetFeedDir(iFeed).isSome()) {
+                        ctx.removeFeedDir(iFeed)
+                      };
+                      if (ctx.unsafeMaybeGetDir(iDir).isSome()) {
+                        ctx.removeDir(iDir)
+                      }
+                    };
+                    feedName = SKStore.FeedDir::feedNameForTarget(tDirName);
+                    if (ctx.maybeGetFeedDir(feedName).isSome()) {
+                      ctx.removeFeedDir(feedName)
+                    };
+                    if (ctx.unsafeMaybeGetDir(tDirName).isSome()) {
+                      ctx.removeDir(tDirName)
+                    };
+                    tDir = getTableDir(ctx);
+                    tDir.writeArray(ctx, SKStore.SID::create(tName), Array[]);
+                    ctx.update()
+                  },
+                ],
+              };
+              this.knownTables.remove(tName);
+              prevGen = this.inMemoryStageGen.maybeGet(tName).default(0);
+              this.inMemoryStageGen.set(tName, prevGen + 1)
             };
-            this.knownTables.remove(tName);
-            prevGen = this.inMemoryStageGen.maybeGet(tName).default(0);
-            this.inMemoryStageGen.set(tName, prevGen + 1)
-          };
-          Success(Array[])
+            this.!syncedCatalogIdentity = None();
+            this.syncKnownStagesFromCatalog();
+            Success(Array[])
+          }
         }
 
       | idx @ P.CreateIndex{
@@ -888,28 +1451,30 @@ mutable class SqlContextGraph private {
         ifNotExists,
       } ->
         tName = tableName.lower;
-        (tableExists, indexExists) = this.graph.read(kCatalogStageId, ctx -> {
-          tEx = ctx
-            .unsafeMaybeGetEagerDir(tableInfo)
-            .map(d -> d.getArrayRaw(SKStore.SID::create(tName)).size() > 0)
-            .default(false);
+        (tableDescrOpt, indexExists) = this.graph.read(kCatalogStageId, ctx -> {
+          tdOpt = ctx.unsafeMaybeGetEagerDir(tableInfo).flatMap(d -> {
+            arr = d.getArrayRaw(SKStore.SID::create(tName));
+            if (arr.size() > 0) Some(DirDescr::type(arr[0])) else None()
+          });
           iEx = ctx
             .unsafeMaybeGetEagerDir(indexInput)
             .map(d ->
               d.getArrayRaw(SKStore.SID::create(idxName.lower)).size() > 0
             )
             .default(false);
-          (tEx, iEx)
+          (tdOpt, iEx)
         });
-        if (!tableExists) {
-          Failure(SqlError(pos, `Table not found: ${tableName}`))
-        } else if (indexExists) {
+        tableDescrOpt match {
+        | None() -> Failure(SqlError(pos, `Table not found: ${tableName}`))
+        | Some(d) if (d.view) ->
+          Failure(SqlError(pos, `Cannot create index on view '${tableName}'`))
+        | Some(_) if (indexExists) ->
           if (ifNotExists) {
             Success(Array[])
           } else {
             Failure(SqlError(pos, `Index '${idxName}' already exists`))
           }
-        } else {
+        | Some(_) ->
           stageId = this.currentTableStageId(tName);
           opts = this.options;
           try {
@@ -919,12 +1484,12 @@ mutable class SqlContextGraph private {
                 kCatalogStageId => tx ~> {
                   ctx = tx.unsafeContext();
                   tDir = getTableDir(ctx);
-                  if (
-                    tDir
-                      .unsafeGetArray(ctx, SKStore.SID::create(tName))
-                      .size() == 0
-                  ) {
+                  tArr = tDir.unsafeGetArray(ctx, SKStore.SID::create(tName));
+                  if (tArr.size() == 0) {
                     error(pos, `Table not found: ${tableName}`)
+                  };
+                  if (tArr[0].view) {
+                    error(pos, `Cannot create index on view '${tableName}'`)
                   };
                   inDir = getIndexInputDir(ctx);
                   key = SKStore.SID::create(idxName.lower);
@@ -936,7 +1501,6 @@ mutable class SqlContextGraph private {
                     }
                   };
                   inDir.writeArray(ctx, key, Array[idx]);
-                  _ = bumpSchemaVersion(ctx);
                   ctx.update()
                 },
                 stageId => tx ~> {
@@ -979,32 +1543,70 @@ mutable class SqlContextGraph private {
         ifNotExists,
         reactive,
       } ->
-        if (reactive) {
-          Failure<Array<SelectOutput>, Error>(
-            SqlError(
-              pos,
-              "Reactive views in SqlContextGraph are planned for Phase C.2",
-            ),
-          )
-        } else if (selectAst.core is P.SelectCoreValues _) {
-          Failure<Array<SelectOutput>, Error>(
+        if (selectAst.core is P.SelectCoreValues _) {
+          return Failure<Array<SelectOutput>, Error>(
             SqlError(
               selectAst.pos,
               "CREATE VIEW AS VALUES ... not implemented",
             ),
           )
-        } else {
-          refs = mutable Set<String>[];
-          collectSelectRefs(selectAst, refs);
-          opts = this.options;
+        };
+        vName = viewName.lower;
+        if (reactive) {
+          alreadyExists = this.graph.read(kCatalogStageId, ctx -> {
+            key = SKStore.SID::create(vName);
+            vExists = ctx
+              .unsafeMaybeGetEagerDir(views)
+              .map(d -> d.getArrayRaw(key).size() > 0)
+              .default(false);
+            tExists = ctx
+              .unsafeMaybeGetEagerDir(tableInfo)
+              .map(d -> d.getArrayRaw(key).size() > 0)
+              .default(false);
+            (vExists, tExists)
+          });
+          if (alreadyExists.i0) {
+            if (ifNotExists) {
+              return Success(Array[])
+            } else {
+              return Failure<Array<SelectOutput>, Error>(
+                SqlError(pos, "VIEW " + viewName + " already exists"),
+              )
+            }
+          } else if (alreadyExists.i1) {
+            return Failure<Array<SelectOutput>, Error>(
+              SqlError(pos, "Table " + viewName + " exists"),
+            )
+          }
+        };
+        refs = mutable Set<String>[];
+        collectSelectRefs(selectAst, refs);
+        (physicalTables, upstreamReactiveViews) = this.graph.read(
+          kCatalogStageId,
+          catalogSnap -> resolveReadStages(catalogSnap, refs),
+        );
+        if (!upstreamReactiveViews.isEmpty()) {
+          _ = this.graph.run{
+            targets => Some(upstreamReactiveViews.map(this.currentViewStageId)),
+          }
+        };
+        stageIds = mutable Vector<String>[kCatalogStageId];
+        for (t in physicalTables) stageIds.push(this.currentTableStageId(t));
+        for (uv in upstreamReactiveViews) {
+          stageIds.push(this.currentViewStageId(uv))
+        };
+        opts = this.options;
+        if (!reactive) {
           cselect1 = this.readConsistentSnapshots(
             refs,
-            (catalogSnap, snaps, physicalTables) -> {
+            (catalogSnap, snaps, physTables, rViews) -> {
               queryCtx = buildEphemeralQueryContext(
                 catalogSnap,
                 snaps,
-                physicalTables,
+                physTables,
+                rViews,
                 this.currentTableStageId,
+                this.currentViewStageId,
               );
               compiler = SKDB.Compiler::create(
                 false,
@@ -1021,7 +1623,7 @@ mutable class SqlContextGraph private {
               kCatalogStageId => tx ~> {
                 ctx = tx.unsafeContext();
                 viewsDir = getViewsDir(ctx);
-                key = SKStore.SID::create(viewName.lower);
+                key = SKStore.SID::create(vName);
                 existing = viewsDir.unsafeGetArray(ctx, key);
                 if (existing.size() > 0) {
                   existing[0] match {
@@ -1057,30 +1659,375 @@ mutable class SqlContextGraph private {
                       ),
                     ],
                   );
-                  _ = bumpSchemaVersion(ctx);
                   ctx.update()
                 }
               },
             ],
           };
           Success(Array[])
+        } else {
+          // Reactive view: compile on ephemeral mounted Context, then register
+          // a lazy `view/<name>` stage with `StageFeedMount` dependencies on
+          // every source table / upstream reactive view.
+          viewDirName = SKStore.DirName::create("/" + vName + "/");
+          (
+            compileCatId,
+            cselect,
+            viewDirDescr,
+            srcDescrs,
+            ordinaryViews,
+          ) = this.graph.readMany(stageIds.toArray(), snaps -> {
+            catalogSnap = snaps[kCatalogStageId];
+            catId = (catalogSnap.getLineage(), catalogSnap.getTick());
+            queryCtx = buildEphemeralQueryContext(
+              catalogSnap,
+              snaps,
+              physicalTables,
+              upstreamReactiveViews,
+              this.currentTableStageId,
+              this.currentViewStageId,
+            );
+            compiler = SKDB.Compiler::create(
+              false,
+              opts with {reactive => true},
+              selectAst.pos,
+              params,
+            );
+            cs = compiler.compileSelect(queryCtx, selectAst, viewName, true);
+            dd = SKDB.Compiler::getDirDescr(
+              queryCtx,
+              (selectAst.core as P.SelectCoreQuery _).params,
+              cs.from,
+              cs.params,
+              cs.id,
+              viewDirName,
+              true,
+            );
+            sDescrs = mutable Vector<(SKStore.SID, DirDescr)>[];
+            catalogSnap.unsafeMaybeGetEagerDir(tableInfo).each(cdir -> {
+              for (st in physicalTables) {
+                sid = SKStore.SID::create(st);
+                arr = cdir.getArrayRaw(sid);
+                if (arr.size() > 0) {
+                  sDescrs.push((sid, DirDescr::type(arr[0])))
+                }
+              };
+              for (uv in upstreamReactiveViews) {
+                sid = SKStore.SID::create(uv);
+                arr = cdir.getArrayRaw(sid);
+                if (arr.size() > 0) {
+                  sDescrs.push((sid, DirDescr::type(arr[0])))
+                }
+              }
+            });
+            ordViews = mutable Vector<(SKStore.SID, SelectFile)>[];
+            catalogSnap.unsafeMaybeGetEagerDir(views).each(vdir -> {
+              for (vk in vdir.keys()) {
+                arr = vdir.getArrayRaw(vk);
+                if (arr.size() > 0) {
+                  sf = SelectFile::type(arr[0]);
+                  if (!sf.reactive) {
+                    ordViews.push((SKStore.SID::keyType(vk), sf))
+                  }
+                }
+              }
+            });
+            (catId, cs, dd, sDescrs.toArray(), ordViews.toArray())
+          });
+          srcStages = mutable Vector<(String, String)>[];
+          for (st in physicalTables) {
+            srcStages.push((st, this.currentTableStageId(st)))
+          };
+          for (uv in upstreamReactiveViews) {
+            srcStages.push((uv, this.currentViewStageId(uv)))
+          };
+          prevSources = this.knownReactiveViews.maybeGet(vName);
+          this.registerReactiveViewStage(vName, srcStages.toArray());
+          vStageId = this.currentViewStageId(vName);
+          rollbackViewStage = (bumpInMemoryGen: Bool) -> {
+            prevSources match {
+            | Some(s) -> this.knownReactiveViews.set(vName, s)
+            | None() -> this.knownReactiveViews.remove(vName)
+            };
+            this.!syncedCatalogIdentity = None();
+            if (!this.durability.isPersistent()) {
+              if (bumpInMemoryGen) {
+                prevGen = this.inMemoryViewGen.maybeGet(vName).default(0);
+                this.inMemoryViewGen.set(vName, prevGen + 1)
+              }
+            } else {
+              nextGraph = SKStore.ContextGraph::create{
+                durability => this.durability,
+                slotPrefix => this.slotPrefix,
+                sync => this.sync,
+              };
+              nextGraph.addStageFun{
+                id => kCatalogStageId,
+                build => (_, _) ~> void,
+              };
+              this.!graph = nextGraph;
+              this.registeredStages.clear();
+              this.registeredStages.insert(kCatalogStageId);
+              this.syncKnownStagesFromCatalog()
+            }
+          };
+          try {
+            _ = this.graph.run{
+              targets => Some(Array[kCatalogStageId, vStageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  key = SKStore.SID::create(vName);
+                  viewsDir = getViewsDir(ctx);
+                  existing = viewsDir.unsafeGetArray(ctx, key);
+                  if (existing.size() > 0) {
+                    if (ifNotExists) {
+                      throw CreateViewAlreadyExistsNoop()
+                    } else {
+                      error(pos, "VIEW " + viewName + " already exists")
+                    }
+                  };
+                  tDir = getTableDir(ctx);
+                  if (tDir.unsafeGetArray(ctx, key).size() > 0) {
+                    error(pos, "Table " + viewName + " exists")
+                  };
+                  if ((ctx.getLineage(), ctx.getTick()) != compileCatId) {
+                    error(
+                      pos,
+                      `Concurrent schema change while creating reactive view '${viewName}'`,
+                    )
+                  };
+                  for (st in physicalTables) {
+                    stArr = tDir.unsafeGetArray(ctx, SKStore.SID::create(st));
+                    if (stArr.isEmpty() || stArr[0].view) {
+                      error(pos, `Table not found: ${st}`)
+                    }
+                  };
+                  for (uv in upstreamReactiveViews) {
+                    uvArr = viewsDir.unsafeGetArray(
+                      ctx,
+                      SKStore.SID::create(uv),
+                    );
+                    if (uvArr.isEmpty() || !uvArr[0].reactive) {
+                      error(pos, `VIEW ${uv} does not exist`)
+                    }
+                  };
+                  viewsDir.writeArray(
+                    ctx,
+                    key,
+                    Array[
+                      SelectFile(
+                        ctx.getTick().value,
+                        viewName,
+                        true,
+                        viewStmt.toString(),
+                        (selectAst.core as P.SelectCoreQuery _).params,
+                        cselect,
+                        selectAst,
+                        params,
+                      ),
+                    ],
+                  );
+                  tDir.writeArray(ctx, key, Array[viewDirDescr]);
+                  ctx.update()
+                },
+                vStageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  tDir = getTableDir(ctx);
+                  for ((sid, dd) in srcDescrs) {
+                    tDir.writeArray(ctx, sid, Array[dd])
+                  };
+                  if (!ordinaryViews.isEmpty()) {
+                    ovDir = getViewsDir(ctx);
+                    for ((sid, sf) in ordinaryViews) {
+                      ovDir.writeArray(ctx, sid, Array[sf])
+                    }
+                  };
+                  vCompiler = SKDB.Compiler::create(
+                    false,
+                    opts with {reactive => true},
+                    selectAst.pos,
+                    params,
+                  );
+                  vCselect = vCompiler.compileSelect(
+                    ctx,
+                    selectAst,
+                    viewName,
+                    true,
+                  );
+                  _ = SKDB.evalSelect(ctx, vCselect, None());
+                  _ = SKStore.FeedDir::bindForTarget(ctx, viewDirName);
+                  ctx.update()
+                },
+              ],
+            }
+          } catch {
+          | CreateViewAlreadyExistsNoop() ->
+            rollbackViewStage(false);
+            this.syncKnownStagesFromCatalog()
+          | exn ->
+            rollbackViewStage(true);
+            throw exn
+          };
+          Success(Array[])
         }
 
-      | dropView @ P.DropView _ ->
-        opts = this.options;
-        _ = this.graph.run{
-          targets => Some(Array[kCatalogStageId]),
-          inputs => Map[
-            kCatalogStageId => tx ~> {
-              ctx = tx.unsafeContext();
-              outs = mutable Vector<SelectOutput>[];
-              evalWithContext(opts, ctx, params, dropView, false, outs);
-              _ = bumpSchemaVersion(ctx);
+      | P.DropView{pos, name => viewName, ifExists} ->
+        vName = viewName.lower;
+        sfOpt = this.graph.read(kCatalogStageId, ctx ->
+          ctx.unsafeMaybeGetEagerDir(views).flatMap(d -> {
+            arr = d.getArrayRaw(SKStore.SID::create(vName));
+            if (arr.size() > 0) Some(SelectFile::type(arr[0])) else None()
+          })
+        );
+        sfOpt match {
+        | None() ->
+          if (ifExists) {
+            Success(Array[])
+          } else {
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(pos, "VIEW " + viewName + " does not exist"),
+            )
+          }
+        | Some(sf) if (!sf.reactive) ->
+          this.findReactiveViewReferencingOrdinaryView(vName) match {
+          | Some(depView) ->
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(
+                pos,
+                `Cannot drop view '${viewName}': referenced by reactive view '${depView}'`,
+              ),
+            )
+          | None() ->
+            _ = this.graph.run{
+              targets => Some(Array[kCatalogStageId]),
+              inputs => Map[
+                kCatalogStageId => tx ~> {
+                  ctx = tx.unsafeContext();
+                  viewsDir = getViewsDir(ctx);
+                  curArr = viewsDir.unsafeGetArray(
+                    ctx,
+                    SKStore.SID::create(vName),
+                  );
+                  if (curArr.isEmpty()) {
+                    if (!ifExists) {
+                      error(pos, "VIEW " + viewName + " does not exist")
+                    }
+                  } else if (curArr[0].reactive) {
+                    error(
+                      pos,
+                      `Concurrent schema change: view '${viewName}' became reactive`,
+                    )
+                  } else {
+                    static::findReactiveViewReferencingOrdinaryViewInCtx(
+                      ctx,
+                      vName,
+                    ).each(depView ->
+                      error(
+                        pos,
+                        `Cannot drop view '${viewName}': referenced by reactive view '${depView}'`,
+                      )
+                    );
+                    viewsDir.writeArray(
+                      ctx,
+                      SKStore.SID::create(vName),
+                      Array[],
+                    );
+                    ctx.update()
+                  }
+                },
+              ],
+            };
+            Success(Array[])
+          }
+        | Some(_) ->
+          vStageId = this.currentViewStageId(vName);
+          this.findDependentReactiveView(vName, true, Some(vName)) match {
+          | Some(depView) ->
+            Failure<Array<SelectOutput>, Error>(
+              SqlError(
+                pos,
+                `Cannot drop reactive view '${viewName}': referenced by reactive view '${depView}'`,
+              ),
+            )
+          | None() ->
+            dropReactiveViewFromCatalog = (ctx: mutable SKStore.Context) ~> {
+              key = SKStore.SID::create(vName);
+              viewsDir = getViewsDir(ctx);
+              curArr = viewsDir.unsafeGetArray(ctx, key);
+              if (curArr.isEmpty()) {
+                if (!ifExists) {
+                  error(pos, "VIEW " + viewName + " does not exist")
+                };
+                return void
+              };
+              if (!curArr[0].reactive) {
+                error(
+                  pos,
+                  `Concurrent schema change: view '${viewName}' is no longer reactive`,
+                )
+              };
+              static::findDependentReactiveViewInCtx(
+                ctx,
+                vName,
+                true,
+                Some(vName),
+              ).each(depView ->
+                error(
+                  pos,
+                  `Cannot drop reactive view '${viewName}': referenced by reactive view '${depView}'`,
+                )
+              );
+              viewsDir.writeArray(ctx, key, Array[]);
+              getTableDir(ctx).writeArray(ctx, key, Array[]);
               ctx.update()
-            },
-          ],
-        };
-        Success(Array[])
+            };
+            if (this.durability.isPersistent()) {
+              (nextGraph, nextStages) = this.buildPersistentGraphWithout(
+                vStageId,
+                None(),
+                Some(vName),
+              );
+              _ = nextGraph.run{
+                targets => Some(Array[kCatalogStageId]),
+                inputs => Map[
+                  kCatalogStageId => tx ~>
+                    dropReactiveViewFromCatalog(tx.unsafeContext()),
+                ],
+              };
+              this.!graph = nextGraph;
+              this.knownReactiveViews.remove(vName);
+              this.registeredStages.clear();
+              for (sid in nextStages) this.registeredStages.insert(sid)
+            } else {
+              viewDirName = SKStore.DirName::create("/" + vName + "/");
+              _ = this.graph.run{
+                targets => Some(Array[kCatalogStageId, vStageId]),
+                inputs => Map[
+                  kCatalogStageId => tx ~>
+                    dropReactiveViewFromCatalog(tx.unsafeContext()),
+                  vStageId => tx ~> {
+                    ctx = tx.unsafeContext();
+                    feedName = SKStore.FeedDir::feedNameForTarget(viewDirName);
+                    if (ctx.maybeGetFeedDir(feedName).isSome()) {
+                      ctx.removeFeedDir(feedName)
+                    };
+                    if (ctx.unsafeMaybeGetDir(viewDirName).isSome()) {
+                      ctx.removeDir(viewDirName)
+                    };
+                    ctx.update()
+                  },
+                ],
+              };
+              this.knownReactiveViews.remove(vName);
+              prevGen = this.inMemoryViewGen.maybeGet(vName).default(0);
+              this.inMemoryViewGen.set(vName, prevGen + 1)
+            };
+            this.!syncedCatalogIdentity = None();
+            this.syncKnownStagesFromCatalog();
+            Success(Array[])
+          }
+        }
 
       | other ->
         Failure(
@@ -1105,6 +2052,45 @@ mutable class SqlContextGraph private {
     params: Map<String, P.Value>,
     isTransaction: Bool,
   ): Result<Array<SelectOutput>, Error> {
+    if (
+      !isTransaction &&
+      statements.size() > 1 &&
+      !this.knownReactiveViews.isEmpty()
+    ) {
+      chunks = this.graph.read(kCatalogStageId, catSnap -> {
+        res = mutable Vector<Array<P.Stmt>>[];
+        cur = mutable Vector<P.Stmt>[];
+        mutatedInChunk = mutable Set<String>[];
+        for (stmt in statements) {
+          stmtReads = mutable Set<String>[];
+          collectStmtReadRefs(stmt, stmtReads);
+          (_, rViews) = resolveReadStages(catSnap, stmtReads);
+          if (
+            !mutatedInChunk.isEmpty() &&
+            !rViews.isEmpty() &&
+            reactiveViewsDependOnAnyTable(catSnap, rViews, mutatedInChunk)
+          ) {
+            res.push(cur.toArray());
+            cur.clear();
+            mutatedInChunk.clear()
+          };
+          cur.push(stmt);
+          stmtTargetTable(stmt).each(t -> mutatedInChunk.insert(t))
+        };
+        if (!cur.isEmpty()) res.push(cur.toArray());
+        res.toArray()
+      });
+      if (chunks.size() > 1) {
+        outs = mutable Vector<SelectOutput>[];
+        for (chunk in chunks) {
+          this.evalBatch(chunk, params, false) match {
+          | Success(o) -> for (x in o) outs.push(x)
+          | Failure(err) -> return Failure(err)
+          }
+        };
+        return Success(outs.toArray())
+      }
+    };
     targetSet = mutable Set<String>[];
     readSet = mutable Set<String>[];
     for (stmt in statements) {
@@ -1112,15 +2098,29 @@ mutable class SqlContextGraph private {
       collectStmtReadRefs(stmt, readSet)
     };
     for (t in targetSet) {
+      if (this.knownReactiveViews.containsKey(t)) {
+        return Failure(SqlError(statements[0].pos, `Cannot modify view '${t}'`))
+      };
       if (!this.knownTables.contains(t)) {
+        isOrdView = this.graph.read(kCatalogStageId, ctx ->
+          ctx
+            .unsafeMaybeGetEagerDir(views)
+            .map(vd -> vd.getArrayRaw(SKStore.SID::create(t)).size() > 0)
+            .default(false)
+        );
+        if (isOrdView) {
+          return Failure(
+            SqlError(statements[0].pos, `Cannot modify view '${t}'`),
+          )
+        };
         return Failure(SqlError(statements[0].pos, `Table not found: ${t}`))
       }
     };
     targetTables = targetSet.toArray().sorted();
     targetStageIds = targetTables.map(this.currentTableStageId);
 
-    // Pin a single schemaVersion-consistent snapshot of catalog + all external
-    // read-only tables for the duration of this DML batch/transaction.
+    // Pin a single catalog-identity-consistent snapshot of catalog + all
+    // external read-only tables and reactive views for this DML batch/tx.
     allRefs = mutable Set<String>[];
     for (r in readSet) allRefs.insert(r);
     for (t in targetTables) allRefs.insert(t);
@@ -1129,15 +2129,33 @@ mutable class SqlContextGraph private {
     fkOpt: ?mutable SKStore.ContextGraphFork = None();
     try {
       (
-        startSchemaVer,
+        startCatId,
         pinnedCatalog,
         pinnedParentSnaps,
-      ) = this.readConsistentSnapshots(allRefs, (catSnap, snaps, _phys) ->
-        (static::readSchemaVersionFromSnap(catSnap), catSnap, snaps)
+      ) = this.readConsistentSnapshots(
+        allRefs,
+        (catSnap, snaps, _phys, _rvs) ->
+          ((catSnap.getLineage(), catSnap.getTick()), catSnap, snaps)
+        ,
       );
+      for (t in targetTables) {
+        isViewTarget = pinnedCatalog
+          .unsafeMaybeGetEagerDir(tableInfo)
+          .map(td -> {
+            arr = td.getArrayRaw(SKStore.SID::create(t));
+            arr.size() > 0 && DirDescr::type(arr[0]).view
+          })
+          .default(false);
+        if (isViewTarget) {
+          return Failure(
+            SqlError(statements[0].pos, `Cannot modify view '${t}'`),
+          )
+        }
+      };
       fk = this.graph.fork{stages => Some(targetStageIds)};
       !fkOpt = Some(fk);
       outputs = mutable Vector<SelectOutput>[];
+      mutatedSoFar = mutable Set<String>[];
       // Execute statement-by-statement on the fork so multi-table transactions
       // see their own prior writes (via `fk.workingSnap`) alongside the single
       // pinned snapshot of untouched tables, and commit atomically at `fk.merge()`.
@@ -1155,10 +2173,24 @@ mutable class SqlContextGraph private {
               )
             )
             .default(false);
-          peerTables = resolvePhysicalTables(pinnedCatalog, stmtReads).filter(
-            p -> p != tName,
-          );
-          needsCrossTableMount = !peerTables.isEmpty() || hasViewRef;
+          (physTables, rViews) = resolveReadStages(pinnedCatalog, stmtReads);
+          if (
+            !rViews.isEmpty() &&
+            reactiveViewsDependOnAnyTable(pinnedCatalog, rViews, mutatedSoFar)
+          ) {
+            if (fk.isOpen()) fk.discard();
+            return Failure(
+              SqlError(
+                stmt.pos,
+                "Reading a reactive view after modifying its source table in the same transaction is not supported",
+              ),
+            )
+          };
+          peerTables = physTables.filter(p -> p != tName);
+          needsCrossTableMount =
+            !peerTables.isEmpty() ||
+            !rViews.isEmpty() ||
+            hasViewRef;
 
           if (!needsCrossTableMount) {
             _ = fk.run{
@@ -1193,7 +2225,12 @@ mutable class SqlContextGraph private {
                 },
               )
             };
+            rvSnaps = mutable Map<String, SKStore.Context>[];
+            for (rv in rViews) {
+              rvSnaps.set(rv, pinnedParentSnaps[this.currentViewStageId(rv)])
+            };
             frozenPeerSnaps = peerSnaps.chill();
+            frozenRvSnaps = rvSnaps.chill();
             _ = fk.run{
               targets => Some(Array[tStage]),
               inputs => Map[
@@ -1220,6 +2257,30 @@ mutable class SqlContextGraph private {
                       .unsafeMaybeGetEagerDir(tableInfo)
                       .each(cdir -> {
                         sid = SKStore.SID::create(p);
+                        arr = cdir.getArrayRaw(sid);
+                        if (arr.size() > 0) {
+                          tInfoDir.writeArray(
+                            evalCtx,
+                            sid,
+                            Array[DirDescr::type(arr[0])],
+                          )
+                        }
+                      })
+                  };
+                  for (rv in rViews) {
+                    rvSnap = frozenRvSnaps[rv];
+                    rvDir = SKStore.DirName::create("/" + rv + "/");
+                    mountEagerDirZeroCopy(
+                      evalCtx,
+                      rvSnap,
+                      rvDir,
+                      RowKey::keyType,
+                      RowValues::type,
+                    );
+                    pinnedCatalog
+                      .unsafeMaybeGetEagerDir(tableInfo)
+                      .each(cdir -> {
+                        sid = SKStore.SID::create(rv);
                         arr = cdir.getArrayRaw(sid);
                         if (arr.size() > 0) {
                           tInfoDir.writeArray(
@@ -1276,13 +2337,26 @@ mutable class SqlContextGraph private {
                 },
               ],
             }
-          }
+          };
+          mutatedSoFar.insert(tName)
         | None() ->
           // Read-only SELECT inside a transaction: read from fork workingSnaps
           // for mutated tables and the pinned snapshot for untouched tables.
           stmtReads = mutable Set<String>[];
           collectStmtReadRefs(stmt, stmtReads);
-          phys = resolvePhysicalTables(pinnedCatalog, stmtReads);
+          (phys, rViews) = resolveReadStages(pinnedCatalog, stmtReads);
+          if (
+            !rViews.isEmpty() &&
+            reactiveViewsDependOnAnyTable(pinnedCatalog, rViews, mutatedSoFar)
+          ) {
+            if (fk.isOpen()) fk.discard();
+            return Failure(
+              SqlError(
+                stmt.pos,
+                "Reading a reactive view after modifying its source table in the same transaction is not supported",
+              ),
+            )
+          };
           combined = mutable Map<String, SKStore.Context>[];
           for (k => v in pinnedParentSnaps) combined.set(k, v);
           for (p in phys) {
@@ -1295,7 +2369,9 @@ mutable class SqlContextGraph private {
             pinnedCatalog,
             combined,
             phys,
+            rViews,
             this.currentTableStageId,
+            this.currentViewStageId,
           );
           for (o in evalStatementsOnContext(
             queryCtx,
@@ -1309,8 +2385,8 @@ mutable class SqlContextGraph private {
         }
       };
 
-      // Reject commit if concurrent DDL changed the catalog schemaVersion.
-      if (this.schemaVersion() != startSchemaVer) {
+      // Reject commit if concurrent DDL changed the catalog identity.
+      if (this.catalogIdentity() != startCatId) {
         if (fk.isOpen()) fk.discard();
         return Failure(
           SqlError(
