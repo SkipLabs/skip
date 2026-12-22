@@ -495,4 +495,72 @@ fun testSqlContextGraphDropTableIndexCleanupViewDmlAndValues(): void {
   }
 }
 
+@test
+fun testSqlContextGraphCrossTableDmlEphemeralEvalAndIndexes(): void {
+  db = SKDB.SqlContextGraph::create{};
+  try {
+    T.expectTrue(
+      db
+        .evalSql(
+          "CREATE TABLE src (id INTEGER PRIMARY KEY, code INTEGER);" +
+            "CREATE TABLE dst (id INTEGER PRIMARY KEY, code INTEGER);" +
+            "CREATE UNIQUE INDEX idx_dst_code ON dst(code);" +
+            "CREATE VIEW v_src AS SELECT id, code FROM src WHERE code >= 100;" +
+            "INSERT INTO src VALUES (1, 100), (2, 200), (3, 50);",
+        )
+        .isSuccess(),
+    );
+
+    // Cross-table INSERT via view populates both dst and its secondary UNIQUE index.
+    T.expectTrue(
+      db.evalSql("INSERT INTO dst SELECT id, code FROM v_src;").isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, code FROM dst WHERE code = 200;")),
+      Array[Array[Some(2), Some(200)]],
+    );
+
+    // Cross-table INSERT violating UNIQUE on dst fails cleanly without polluting dst.
+    T.expectTrue(
+      db
+        .evalSql("INSERT INTO dst SELECT id + 10, code FROM src WHERE id = 1;")
+        .isFailure(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, code FROM dst ORDER BY id;")),
+      Array[Array[Some(1), Some(100)], Array[Some(2), Some(200)]],
+    );
+
+    // Cross-table UPDATE and DELETE update dst and its secondary index cleanly.
+    T.expectTrue(
+      db
+        .evalSql(
+          "UPDATE dst SET code = 250 WHERE EXISTS (SELECT 1 FROM src WHERE src.id = dst.id AND src.code = 200);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, code FROM dst WHERE code = 250;")),
+      Array[Array[Some(2), Some(250)]],
+    );
+    T.expectTrue(
+      db
+        .evalSql(
+          "DELETE FROM dst WHERE id IN (SELECT id FROM v_src WHERE code = 100);",
+        )
+        .isSuccess(),
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, code FROM dst ORDER BY id;")),
+      Array[Array[Some(2), Some(250)]],
+    );
+    T.expectEq(
+      extractIntRows(db.evalSql("SELECT id, code FROM dst WHERE code = 100;")),
+      Array<Array<?Int>>[],
+    )
+  } finally {
+    db.close()
+  }
+}
+
 module end;
