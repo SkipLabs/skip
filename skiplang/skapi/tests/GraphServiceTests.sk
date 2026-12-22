@@ -914,4 +914,315 @@ untracked fun testOpenRuntimeCreatesMissingStateDbParentDirs(): void {
   T.expectTrue(FileSystem.exists(nestedDb))
 }
 
+@test
+untracked fun testGraphServiceServeHttpAndWebSocket(): void {
+  svc = Skapi.GraphServiceBuilder::create(
+    "srv-demo",
+    "1.0.0",
+    "Native HTTP + WS server demo",
+  )
+    .query(
+      "echo",
+      "Echo message",
+      Array[
+        Skapi.ParamSpec{
+          name => "msg",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("hi")),
+        },
+      ],
+      untracked (_ctx, params) ~>
+        Success(JSON.Object["echo" => JSON.String(params.getString("msg"))])
+      ,
+    )
+    .build();
+
+  rt = svc.openRuntime{oneShot => true};
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  try {
+    // 1. Plain HTTP/1.1 GET /echo?msg=world
+    c1 = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      _ = c1
+        .writeString("GET /echo?msg=world HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .fromSuccess();
+      s1 = listener.accept().fromSuccess();
+      try {
+        _ = rt.serveStream(s1).fromSuccess()
+      } finally {
+        s1.close()
+      };
+      resp = Sknet.readHttpResponse(c1).fromSuccess();
+      T.expectEq(resp.status, 200);
+      T.expectEq(resp.body, `{"echo": "world"}`)
+    } finally {
+      c1.close()
+    };
+
+    // 2. WebSocket multiplexed session: 2 requests on a single connection
+    c2 = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      key = "dGhlIHNhbXBsZSBub25jZQ==";
+      _ = c2
+        .writeString(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .fromSuccess();
+      // Pre-queue 2 masked JSON frames + CLOSE so server handles all in one pass.
+      wsClient = mutable Sknet.WebSocket(c2, true);
+      _ = wsClient
+        .sendText(`{"id":1,"method":"GET","path":"/health"}`)
+        .fromSuccess();
+      _ = wsClient
+        .sendText(`{"id":2,"method":"GET","path":"/echo?msg=ws"}`)
+        .fromSuccess();
+      _ = wsClient.sendClose().fromSuccess();
+
+      s2 = listener.accept().fromSuccess();
+      try {
+        _ = rt.serveStream(s2).fromSuccess()
+      } finally {
+        s2.close()
+      };
+
+      // Consume 101 Switching Protocols response headers on client side.
+      statusLine = c2.readLine().fromSuccess().fromSome();
+      T.expectTrue(statusLine.contains(" 101 "));
+      loop {
+        c2.readLine().fromSuccess() match {
+        | Some("") -> break void
+        | Some(_) -> void
+        | None() -> break void
+        }
+      };
+      f1 = wsClient.readFrame().fromSuccess();
+      T.expectTrue(f1.text().contains(`"id": 1`));
+      T.expectTrue(f1.text().contains(`"status": 200`));
+      f2 = wsClient.readFrame().fromSuccess();
+      T.expectTrue(f2.text().contains(`"id": 2`));
+      T.expectTrue(f2.text().contains(`"echo": "ws"`));
+      fClose = wsClient.readFrame().fromSuccess();
+      T.expectEq(fClose.opcode, Sknet.kWsOpClose)
+    } finally {
+      c2.close()
+    }
+  } finally {
+    listener.close();
+    rt.close()
+  }
+}
+
+@test
+untracked fun testServerSecurityAndProtocolGuards(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  try {
+    // 1. Wrong WebSocket path returns 404; mismatched Origin returns 403.
+    cWrongPath = Sknet.TcpStream::connect(
+      "127.0.0.1",
+      listener.port,
+    ).fromSuccess();
+    try {
+      _ = cWrongPath
+        .writeString(
+          "GET /not-ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .fromSuccess();
+      s = listener.accept().fromSuccess();
+      try {
+        _ = Skapi.serveHttpStream(s, untracked (_, _, _) ->
+          Skapi.HttpResponse(200, "text/plain", "ok")
+        )
+      } finally {
+        s.close()
+      };
+      resp = Sknet.readHttpResponse(cWrongPath).fromSuccess();
+      T.expectEq(resp.status, 404)
+    } finally {
+      cWrongPath.close()
+    };
+
+    cBadOrigin = Sknet.TcpStream::connect(
+      "127.0.0.1",
+      listener.port,
+    ).fromSuccess();
+    try {
+      _ = cBadOrigin
+        .writeString(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Origin: http://evil.example\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .fromSuccess();
+      s = listener.accept().fromSuccess();
+      try {
+        _ = Skapi.serveHttpStream(s, untracked (_, _, _) ->
+          Skapi.HttpResponse(200, "text/plain", "ok")
+        )
+      } finally {
+        s.close()
+      };
+      resp = Sknet.readHttpResponse(cBadOrigin).fromSuccess();
+      T.expectEq(resp.status, 403)
+    } finally {
+      cBadOrigin.close()
+    };
+
+    // 2. Throwing HTTP dispatch returns 500 without crashing serveHttpStream.
+    cErr = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      _ = cErr
+        .writeString("GET /boom HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .fromSuccess();
+      s = listener.accept().fromSuccess();
+      try {
+        _ = Skapi.serveHttpStream(s, untracked (_, _, _) ->
+          invariant_violation("secret-internal-boom")
+        ).fromSuccess()
+      } finally {
+        s.close()
+      };
+      resp = Sknet.readHttpResponse(cErr).fromSuccess();
+      T.expectEq(resp.status, 500);
+      T.expectFalse(resp.body.contains("secret-internal-boom"))
+    } finally {
+      cErr.close()
+    };
+
+    // 3. WS dispatch exception preserves id + returns 500; text/plain "42"
+    //    stays JSON.String("42"); binary frame returns Close 1003.
+    cWs = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      _ = cWs
+        .writeString(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Origin: http://127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .fromSuccess();
+      wsClient = mutable Sknet.WebSocket(cWs, true);
+      _ = wsClient
+        .sendText(`{"id":7,"method":"GET","path":"/plain"}`)
+        .fromSuccess();
+      _ = wsClient
+        .sendText(`{"id":8,"method":"GET","path":"/boom"}`)
+        .fromSuccess();
+      _ = wsClient.sendText(`{"id":9,"method":123}`).fromSuccess();
+      _ = wsClient
+        .sendFrame(Sknet.kWsOpBinary, Array[UInt8::truncate(1)])
+        .fromSuccess();
+
+      s = listener.accept().fromSuccess();
+      try {
+        _ = Skapi.serveHttpStream(s, untracked (_, path, _) ->
+          if (path == "/boom") {
+            invariant_violation("secret-ws-boom")
+          } else {
+            Skapi.HttpResponse(200, "text/plain", "42")
+          }
+        ).fromSuccess()
+      } finally {
+        s.close()
+      };
+
+      statusLine = cWs.readLine().fromSuccess().fromSome();
+      T.expectTrue(statusLine.contains(" 101 "));
+      loop {
+        cWs.readLine().fromSuccess() match {
+        | Some("") -> break void
+        | Some(_) -> void
+        | None() -> break void
+        }
+      };
+      f1 = JSON.decode(
+        wsClient.readFrame().fromSuccess().text(),
+      ).expectObject();
+      T.expectEq(f1.getInt("id"), 7);
+      T.expectEq(f1.getString("body"), "42");
+
+      f2 = JSON.decode(
+        wsClient.readFrame().fromSuccess().text(),
+      ).expectObject();
+      T.expectEq(f2.getInt("id"), 8);
+      T.expectEq(f2.getInt("status"), 500);
+      T.expectFalse(f2.getString("error").contains("secret-ws-boom"));
+
+      f3 = JSON.decode(
+        wsClient.readFrame().fromSuccess().text(),
+      ).expectObject();
+      T.expectEq(f3.getInt("id"), 9);
+      T.expectEq(f3.getInt("status"), 400);
+
+      fClose = wsClient.readFrame().fromSuccess();
+      T.expectEq(fClose.opcode, Sknet.kWsOpClose);
+      T.expectEq(fClose.payload.size(), 2);
+      closeCode = fClose.payload[0]
+        .toInt()
+        .shl(8)
+        .or(fClose.payload[1].toInt());
+      T.expectEq(closeCode, 1003)
+    } finally {
+      cWs.close()
+    };
+
+    // 4. Plain HTTP mutating POST with mismatched Origin is rejected with 403.
+    cCsrf = Sknet.TcpStream::connect("127.0.0.1", listener.port).fromSuccess();
+    try {
+      _ = cCsrf
+        .writeString(
+          "POST /mutate HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Origin: http://evil.example\r\n" +
+            "Content-Length: 2\r\n\r\n{}",
+        )
+        .fromSuccess();
+      s = listener.accept().fromSuccess();
+      try {
+        _ = Skapi.serveHttpStream(s, untracked (_, _, _) ->
+          Skapi.HttpResponse(200, "application/json", "{}")
+        )
+      } finally {
+        s.close()
+      };
+      resp = Sknet.readHttpResponse(cCsrf).fromSuccess();
+      T.expectEq(resp.status, 403)
+    } finally {
+      cCsrf.close()
+    };
+
+    // 5. serveTcp reports ephemeral bound port via onListening callback.
+    reportedPort = 0;
+    bound = Skapi.serveTcp(
+      "127.0.0.1",
+      0,
+      untracked (_, _, _) -> Skapi.HttpResponse(200, "text/plain", "ok"),
+      Some(0),
+      "/ws",
+      None(),
+      p -> !reportedPort = p,
+    ).fromSuccess();
+    T.expectTrue(bound > 0);
+    T.expectEq(reportedPort, bound)
+  } finally {
+    listener.close()
+  }
+}
+
 module end;

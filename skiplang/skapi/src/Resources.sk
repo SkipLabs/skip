@@ -430,6 +430,22 @@ class ReactiveGraphService{
     !cmd = cmd.subcommand(
       Cli.Command("openapi").about("Print OpenAPI 3.1 specification as JSON"),
     );
+    !cmd = cmd.subcommand(
+      Cli.Command("serve")
+        .about("Start native HTTP/1.1 + WebSocket server")
+        .args(
+          Array[
+            Cli.Arg::string("host")
+              .long("host")
+              .default("127.0.0.1")
+              .about("Bind host"),
+            Cli.Arg::int("port")
+              .long("port")
+              .default(8080)
+              .about("Bind port (0 for ephemeral)"),
+          ],
+        ),
+    );
     cmd
   }
 
@@ -655,6 +671,7 @@ class ReactiveGraphService{
       first = argv[idx];
       isKnownSub =
         first == "openapi" ||
+        first == "serve" ||
         first == "--help" ||
         first == "-h" ||
         this.byName.containsKey(first);
@@ -701,6 +718,24 @@ class ReactiveGraphService{
     };
     if (subName == "openapi") {
       return (0, this.openApiJson())
+    };
+    if (subName == "serve") {
+      host = parsed.maybeGetString("host", false).default("127.0.0.1");
+      port = parsed.maybeGetInt("port", false).default(8080);
+      oneShot = parsed.maybeGetBool("one-shot", false).default(false);
+      stateDbOpt = parsed.maybeGetString("state-db", false);
+      slotOpt = parsed.maybeGetString("slot", false);
+      rt = this.openRuntime{stateDb => stateDbOpt, slot => slotOpt, oneShot};
+      try {
+        rt.serve(host, port, None(), "/ws", None(), boundPort ->
+          print_string(`listening on ${host}:${boundPort}`)
+        ) match {
+        | Success(_) -> return (0, "")
+        | Failure(err) -> return (1, `error: ${err.getMessage()}`)
+        }
+      } finally {
+        rt.close()
+      }
     };
     op = this.byName.maybeGet(subName) match {
     | None() -> return (1, `error: unknown subcommand '${subName}'`)
@@ -904,6 +939,38 @@ mutable class GraphServiceRuntime(
       oneShot => this.oneShot,
     };
     op.handler(ctx, params)
+  }
+
+  untracked mutable fun serveStream(
+    stream: mutable Sknet.Stream,
+    wsPath: String = "/ws",
+    allowedOrigins: ?Array<String> = None(),
+  ): Result<void, IO.Error> {
+    serveHttpStream(
+      stream,
+      (m, p, b) -> this.dispatchHttp(m, p, b),
+      wsPath,
+      allowedOrigins,
+    )
+  }
+
+  untracked mutable fun serve(
+    host: String = "127.0.0.1",
+    port: Int = 8080,
+    maxRequests: ?Int = None(),
+    wsPath: String = "/ws",
+    allowedOrigins: ?Array<String> = None(),
+    onListening: (Int) -> void = _ -> void,
+  ): Result<Int, IO.Error> {
+    serveTcp(
+      host,
+      port,
+      (m, p, b) -> this.dispatchHttp(m, p, b),
+      maxRequests,
+      wsPath,
+      allowedOrigins,
+      onListening,
+    )
   }
 
   untracked mutable fun dispatchHttp(

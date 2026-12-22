@@ -1,0 +1,320 @@
+// Native HTTP/1.1 + WebSocket (RFC 6455) server adapter for `Skapi` over
+// `Sknet.Stream` (works over plain TCP and `Sktls.TlsStream`).
+//
+// Note: `serveTcp` currently runs a serial single-connection accept loop (one
+// active HTTP request or WebSocket session at a time).
+
+module Skapi;
+
+private const kMaxWsMessageBytes: Int = 16777216;
+
+private fun isJsonContentType(contentType: String): Bool {
+  mediaType = contentType.split(";")[0].trim().lowercase();
+  mediaType == "application/json" || mediaType.endsWith("+json")
+}
+
+private fun extractOriginHost(origin: String): ?String {
+  lower = origin.trim().lowercase();
+  rest = if (lower.startsWith("http://")) {
+    lower.stripPrefix("http://")
+  } else if (lower.startsWith("https://")) {
+    lower.stripPrefix("https://")
+  } else if (lower.startsWith("ws://")) {
+    lower.stripPrefix("ws://")
+  } else if (lower.startsWith("wss://")) {
+    lower.stripPrefix("wss://")
+  } else {
+    return None()
+  };
+  hostPart = if (rest.contains("/")) {
+    rest.splitFirst("/").i0
+  } else {
+    rest
+  };
+  if (hostPart.isEmpty()) None() else Some(hostPart)
+}
+
+private fun isAllowedOrigin(
+  req: Sknet.HttpRequest,
+  allowedOrigins: ?Array<String>,
+): Bool {
+  req.header("origin") match {
+  | None() -> true
+  | Some(origin) ->
+    allowedOrigins match {
+    | Some(allowlist) ->
+      norm = origin.trim().lowercase();
+      allowlist.any(a -> a.trim().lowercase() == norm)
+    | None() ->
+      (extractOriginHost(origin), req.header("host")) match {
+      | (Some(origHost), Some(reqHost)) ->
+        origHost == reqHost.trim().lowercase()
+      | _ -> false
+      }
+    }
+  }
+}
+
+private fun wsErrorJson(reqId: ?JSON.Value, status: Int, msg: String): String {
+  out = mutable Map<String, JSON.Value>[
+    "status" => JSON.IntNumber(status),
+    "error" => JSON.String(msg),
+  ];
+  reqId.each(idVal -> out.set("id", idVal));
+  JSON.Object(out.chill()).encode()
+}
+
+private untracked fun dispatchWsTextMessage(
+  text: String,
+  dispatch: untracked (String, String, String) -> HttpResponse,
+): String {
+  obj = try {
+    JSON.decode(text).expectObject()
+  } catch {
+  | _ -> return wsErrorJson(None(), 400, "invalid JSON request")
+  };
+  reqId = obj.maybeGet("id");
+  method = obj.maybeGet("method") match {
+  | None() -> "GET"
+  | Some(JSON.String(s)) -> s
+  | Some(_) -> return wsErrorJson(reqId, 400, "invalid request fields")
+  };
+  path = obj.maybeGet("path") match {
+  | None() -> "/health"
+  | Some(JSON.String(s)) -> s
+  | Some(_) -> return wsErrorJson(reqId, 400, "invalid request fields")
+  };
+  body = obj.maybeGet("body") match {
+  | Some(JSON.String(s)) -> s
+  | Some(v) -> v.encode()
+  | None() -> ""
+  };
+  r = try {
+    dispatch(method, path, body)
+  } catch {
+  | _ -> return wsErrorJson(reqId, 500, "internal server error")
+  };
+  bodyVal = if (isJsonContentType(r.contentType)) {
+    try {
+      JSON.decode(r.body)
+    } catch {
+    | _ -> JSON.String(r.body)
+    }
+  } else {
+    JSON.String(r.body)
+  };
+  out = mutable Map<String, JSON.Value>[
+    "status" => JSON.IntNumber(r.status),
+    "contentType" => JSON.String(r.contentType),
+    "body" => bodyVal,
+  ];
+  reqId.each(idVal -> out.set("id", idVal));
+  JSON.Object(out.chill()).encode()
+}
+
+private untracked fun handleWebSocketSession(
+  ws: mutable Sknet.WebSocket,
+  dispatch: untracked (String, String, String) -> HttpResponse,
+): Result<void, IO.Error> {
+  fragBuf = mutable Vector<UInt8>[];
+  inTextFrag = false;
+  loop {
+    ws.readFrame() match {
+    | Failure(_) -> return Success(void)
+    | Success(frame) ->
+      if (frame.opcode == Sknet.kWsOpClose) {
+        _ = ws.sendClose();
+        return Success(void)
+      } else if (frame.opcode == Sknet.kWsOpPing) {
+        ws.sendPong(frame.payload)?
+      } else if (frame.opcode == Sknet.kWsOpBinary) {
+        // RFC 6455 §7.4.1: 1003 Unsupported Data.
+        _ = ws.sendFrame(
+          Sknet.kWsOpClose,
+          Array[UInt8::truncate(0x03), UInt8::truncate(0xEB)],
+        );
+        return Success(void)
+      } else if (frame.opcode == Sknet.kWsOpText) {
+        if (frame.fin) {
+          respJson = dispatchWsTextMessage(frame.text(), dispatch);
+          ws.sendText(respJson)?
+        } else {
+          fragBuf.clear();
+          for (b in frame.payload) fragBuf.push(b);
+          !inTextFrag = true
+        }
+      } else if (frame.opcode == Sknet.kWsOpContinuation) {
+        if (inTextFrag) {
+          if (fragBuf.size() + frame.payload.size() > kMaxWsMessageBytes) {
+            // RFC 6455 §7.4.1: 1009 Message Too Big.
+            _ = ws.sendFrame(
+              Sknet.kWsOpClose,
+              Array[UInt8::truncate(0x03), UInt8::truncate(0xF1)],
+            );
+            return Success(void)
+          };
+          for (b in frame.payload) fragBuf.push(b);
+          if (frame.fin) {
+            assembled = fragBuf.toArray();
+            fragBuf.clear();
+            !inTextFrag = false;
+            msgText = Sknet.safeFromUtf8(assembled) match {
+            | Success(s) -> s
+            | Failure(_) ->
+              _ = ws.sendFrame(
+                Sknet.kWsOpClose,
+                Array[UInt8::truncate(0x03), UInt8::truncate(0xEF)],
+              );
+              return Success(void)
+            };
+            respJson = dispatchWsTextMessage(msgText, dispatch);
+            ws.sendText(respJson)?
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun isTransientAcceptErrno(code: Int): Bool {
+  // EINTR (4), EAGAIN/EWOULDBLOCK (11 Linux, 35 macOS), ECONNABORTED (103 Linux,
+  // 53 macOS), ECONNRESET (104 Linux, 54 macOS).
+  code == 4 ||
+    code == 11 ||
+    code == 35 ||
+    code == 53 ||
+    code == 54 ||
+    code == 103 ||
+    code == 104
+}
+
+untracked fun serveHttpStream(
+  stream: mutable Sknet.Stream,
+  dispatch: untracked (String, String, String) -> HttpResponse,
+  wsPath: String = "/ws",
+  allowedOrigins: ?Array<String> = None(),
+): Result<void, IO.Error> {
+  reqOpt = Sknet.readHttpRequest(stream) match {
+  | Success(opt) -> opt
+  | Failure(err) ->
+    if (err.code == 22) {
+      _ = Sknet.writeHttpResponse(
+        stream,
+        Sknet.HttpResponse{
+          status => 400,
+          reason => "Bad Request",
+          headers => Map["Content-Type" => "text/plain; charset=utf-8"],
+          body => "Bad Request",
+        },
+      )
+    };
+    return Failure(err)
+  };
+  reqOpt match {
+  | None() -> Success(void)
+  | Some(req) ->
+    if (req.isWebSocketUpgrade()) {
+      targetPath = if (req.target.contains("?")) {
+        req.target.splitFirst("?").i0
+      } else {
+        req.target
+      };
+      if (targetPath != wsPath) {
+        return Sknet.writeHttpResponse(
+          stream,
+          Sknet.HttpResponse::notFound("WebSocket endpoint not found"),
+        )
+      };
+      if (!isAllowedOrigin(req, allowedOrigins)) {
+        return Sknet.writeHttpResponse(
+          stream,
+          Sknet.HttpResponse{
+            status => 403,
+            reason => "Forbidden",
+            headers => Map["Content-Type" => "text/plain; charset=utf-8"],
+            body => "Forbidden origin",
+          },
+        )
+      };
+      ws = Sknet.WebSocket::acceptUpgrade(stream, req)?;
+      handleWebSocketSession(ws, dispatch)
+    } else {
+      normMethod = req.method.uppercase();
+      if (
+        normMethod != "GET" &&
+        normMethod != "HEAD" &&
+        !isAllowedOrigin(req, allowedOrigins)
+      ) {
+        return Sknet.writeHttpResponse(
+          stream,
+          Sknet.HttpResponse{
+            status => 403,
+            reason => "Forbidden",
+            headers => Map["Content-Type" => "text/plain; charset=utf-8"],
+            body => "Forbidden origin",
+          },
+        )
+      };
+      r = try {
+        dispatch(req.method, req.target, req.body)
+      } catch {
+      | _ ->
+        HttpResponse(
+          500,
+          "application/json",
+          ServiceError::internal("internal server error").toJson().encode(),
+        )
+      };
+      Sknet.writeHttpResponse(
+        stream,
+        Sknet.HttpResponse{
+          status => r.status,
+          headers => Map["Content-Type" => r.contentType],
+          body => r.body,
+        },
+        normMethod != "HEAD",
+      )
+    }
+  }
+}
+
+untracked fun serveTcp(
+  host: String,
+  port: Int,
+  dispatch: untracked (String, String, String) -> HttpResponse,
+  maxRequests: ?Int = None(),
+  wsPath: String = "/ws",
+  allowedOrigins: ?Array<String> = None(),
+  onListening: (Int) -> void = _ -> void,
+): Result<Int, IO.Error> {
+  listener = Sknet.TcpListener::bind(host, port)?;
+  boundPort = listener.port;
+  served = 0;
+  try {
+    onListening(boundPort);
+    loop {
+      maxRequests match {
+      | Some(limit) if (served >= limit) -> break void
+      | _ -> void
+      };
+      client = listener.accept() match {
+      | Success(c) -> c
+      | Failure(err) if (isTransientAcceptErrno(err.code)) -> continue
+      | Failure(err) -> return Failure(err)
+      };
+      try {
+        _ = serveHttpStream(client, dispatch, wsPath, allowedOrigins)
+      } catch {
+      | _ -> void
+      } finally {
+        client.close()
+      };
+      !served = served + 1
+    };
+    Success(boundPort)
+  } finally {
+    listener.close()
+  }
+}
+
+module end;

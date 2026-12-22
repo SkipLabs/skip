@@ -20,13 +20,14 @@ list_files() {
       ../prelude/runtime/Makefile \
       ../cli/Skargo.toml \
       ../skdate/Skargo.toml \
+      ../sknet/Skargo.toml \
       ../skapi/Skargo.toml \
       ../arparser/Skargo.toml \
       ../toml/Skargo.toml \
       ../filin/Skargo.toml \
       ../skbind/Skargo.toml \
       ../skbind-js/Skargo.toml
-    find src ../prelude/src ../cli/src ../skdate/src ../skapi/src ../arparser/src ../toml/src ../filin/src ../skbind/src ../skbind-js/src -type f -name '*.sk'
+    find src ../prelude/src ../cli/src ../skdate/src ../sknet/src ../skapi/src ../arparser/src ../toml/src ../filin/src ../skbind/src ../skbind-js/src -type f -name '*.sk'
     find ../skdate/extern/src -type f \( -name '*.c' -o -name '*.h' \)
     find ../prelude/preamble -type f -name '*.ll'
     find ../prelude/runtime -path '../prelude/runtime/tests' -prune -o \
