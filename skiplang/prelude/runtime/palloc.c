@@ -5764,6 +5764,487 @@ static void* sk_compact_clone_graph(void* root) {
   return new_root;
 }
 
+#if defined(SKIP64) && !defined(__wasm__)
+#define SK_COMPACT_FWD_SHARDS 64
+#define SK_COMPACT_MAX_WORKERS 16
+
+typedef struct {
+  pthread_mutex_t lock;
+  sk_compact_fwd_t fwd;
+} sk_compact_fwd_shard_t;
+
+typedef struct {
+  pthread_mutex_t lock;
+  sk_compact_dedup_t dedup;
+} sk_compact_dedup_shard_t;
+
+typedef struct {
+  pthread_mutex_t pool_lock;
+  sk_compact_fwd_shard_t shards[SK_COMPACT_FWD_SHARDS];
+  sk_compact_dedup_shard_t dedup_shards[SK_COMPACT_FWD_SHARDS];
+  sk_compact_work_t* tasks;
+  size_t task_count;
+  size_t next_task;
+} sk_compact_shared_t;
+
+typedef struct {
+  sk_compact_shared_t* shared;
+  sk_seg_t* g_active[SK_SMALL_SLOT_COUNT];
+  sk_seg_t* b_active[SK_SMALL_SLOT_COUNT];
+  size_t g_bytes;
+  size_t b_bytes;
+} sk_compact_worker_t;
+
+static int sk_compact_resolve_workers(void) {
+  const char* env = getenv("SK_COMPACT_WORKERS");
+  if (env != NULL && env[0] != '\0') {
+    char* end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end != env && v >= 1) {
+      if (v > SK_COMPACT_MAX_WORKERS) v = SK_COMPACT_MAX_WORKERS;
+      return (int)v;
+    }
+  }
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (ncpu <= 1) return 1;
+  if (ncpu > 4) ncpu = 4;
+  return (int)ncpu;
+}
+
+static inline size_t sk_compact_shard_index(void* src) {
+  uint64_t h = (uint64_t)(uintptr_t)src;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return (size_t)(h & (SK_COMPACT_FWD_SHARDS - 1));
+}
+
+static void* sk_compact_worker_alloc(sk_compact_worker_t* w, int is_noscan,
+                                     size_t size) {
+  int use_blobs = (is_noscan && binfo != NULL);
+  slot_t slot = sk_slot_of_size(size);
+  size_t chunk_sz = sk_size_of_slot(slot);
+  if (use_blobs) {
+    w->b_bytes += chunk_sz;
+  } else {
+    w->g_bytes += chunk_sz;
+  }
+
+  if (__builtin_expect(chunk_sz <= SK_SEG_SMALL_MAX, 1)) {
+    sk_seg_t** active = use_blobs ? w->b_active : w->g_active;
+    sk_seg_t* seg = active[slot];
+    if (__builtin_expect(seg != NULL && seg->bump_off + chunk_sz <= SK_SEG_SIZE,
+                         1)) {
+      void* ptr = (char*)seg + seg->bump_off;
+      seg->bump_off += (uint32_t)chunk_sz;
+      seg->live_count++;
+      return ptr;
+    }
+    sk_pool_t* pool = use_blobs ? &binfo->pool : &ginfo->pool;
+    char** head_ptr = use_blobs ? &binfo->head : &ginfo->head;
+    char** end_ptr = use_blobs ? &binfo->end : &ginfo->end;
+    int (*grow_fn)(size_t) = use_blobs ? sk_grow_blob_mapping : sk_grow_mapping;
+    const char* oom_msg = use_blobs ? "Error: out of persistent blobs memory.\n"
+                                    : "Error: out of persistent memory.\n";
+
+    pthread_mutex_lock(&w->shared->pool_lock);
+    sk_seg_t* nseg;
+    if (pool->free_segs != NULL) {
+      nseg = pool->free_segs;
+      pool->free_segs = nseg->next;
+      pool->free_seg_count--;
+      sk_pool_unpunch_bytes(pool, SK_SEG_SIZE);
+    } else {
+      nseg = (sk_seg_t*)sk_pool_bump_segs(head_ptr, end_ptr, grow_fn,
+                                          SK_SEG_SIZE, oom_msg);
+    }
+    pthread_mutex_unlock(&w->shared->pool_lock);
+
+    nseg->slot = (uint16_t)slot;
+    nseg->in_partial = 0;
+    nseg->live_count = 1;
+    nseg->bump_off = (uint32_t)(SK_SEG_HDR_SIZE + chunk_sz);
+    nseg->flags = 0;
+    nseg->cap = (uint16_t)((SK_SEG_SIZE - SK_SEG_HDR_SIZE) / chunk_sz);
+    nseg->free_list = NULL;
+    nseg->prev = NULL;
+    nseg->next = NULL;
+    nseg->lo_thresh = nseg->cap;
+    nseg->hi_thresh = nseg->cap;
+    if (nseg->bump_off + chunk_sz <= SK_SEG_SIZE) {
+      active[slot] = nseg;
+    } else {
+      active[slot] = NULL;
+    }
+    return (char*)nseg + SK_SEG_HDR_SIZE;
+  }
+
+  sk_pool_t* pool = use_blobs ? &binfo->pool : &ginfo->pool;
+  char** head_ptr = use_blobs ? &binfo->head : &ginfo->head;
+  char** end_ptr = use_blobs ? &binfo->end : &ginfo->end;
+  int (*grow_fn)(size_t) = use_blobs ? sk_grow_blob_mapping : sk_grow_mapping;
+  const char* oom_msg = use_blobs ? "Error: out of persistent blobs memory.\n"
+                                  : "Error: out of persistent memory.\n";
+  pthread_mutex_lock(&w->shared->pool_lock);
+  void* ptr = sk_pool_alloc_large(pool, head_ptr, end_ptr, grow_fn, slot,
+                                  chunk_sz, oom_msg);
+  pthread_mutex_unlock(&w->shared->pool_lock);
+  return ptr;
+}
+
+static inline void sk_compact_push_children(sk_compact_stack_t* st,
+                                            sk_compact_work_t* inline_st,
+                                            SKIP_gc_type_t* ty, char* src,
+                                            char* dst, size_t len) {
+  const SkipInt* ref_mask = ty->m_refMask;
+  size_t elem_sz = (size_t)ty->m_userByteSize;
+  size_t words = elem_sz / sizeof(void*);
+  const size_t mask_bits = sizeof(*ref_mask) * 8;
+  if (words == 0) return;
+  if (elem_sz == sizeof(void*)) {
+    if ((ref_mask[0] & 1) != 0) {
+      void** sslots = (void**)src;
+      void** dslots = (void**)dst;
+      for (size_t e = 0; e < len; e++) {
+        if (sslots[e] != NULL && !sk_is_tagged_int(sslots[e])) {
+          sk_compact_stack_push(st, inline_st, sslots + e, dslots + e);
+        }
+      }
+    }
+  } else if (__builtin_expect(words <= mask_bits, 1)) {
+    uint64_t m0 = (uint64_t)ref_mask[0];
+    if (words < 64) {
+      m0 &= ((uint64_t)1 << words) - 1;
+    }
+    if (m0 != 0) {
+      for (size_t e = 0; e < len; e++) {
+        char* se = src + e * elem_sz;
+        char* de = dst + e * elem_sz;
+        uint64_t m = m0;
+        do {
+          size_t w = (size_t)__builtin_ctzll(m);
+          m &= m - 1;
+          void** sptr = (void**)(se + w * sizeof(void*));
+          if (*sptr != NULL && !sk_is_tagged_int(*sptr)) {
+            void** dslot = (void**)(de + w * sizeof(void*));
+            sk_compact_stack_push(st, inline_st, sptr, dslot);
+          }
+        } while (m != 0);
+      }
+    }
+  } else {
+    size_t mask_words = (words + mask_bits - 1) / mask_bits;
+    for (size_t e = 0; e < len; e++) {
+      char* se = src + e * elem_sz;
+      char* de = dst + e * elem_sz;
+      for (size_t mi = 0; mi < mask_words; mi++) {
+        uint64_t m = (uint64_t)ref_mask[mi];
+        size_t base_w = mi * mask_bits;
+        while (m != 0) {
+          unsigned bit = (unsigned)__builtin_ctzll(m);
+          m &= m - 1;
+          size_t w = base_w + bit;
+          if (w >= words) break;
+          void** sptr = (void**)(se + w * sizeof(void*));
+          if (*sptr != NULL && !sk_is_tagged_int(*sptr)) {
+            void** dslot = (void**)(de + w * sizeof(void*));
+            sk_compact_stack_push(st, inline_st, sptr, dslot);
+          }
+        }
+      }
+    }
+  }
+}
+
+static void sk_compact_process_cell_par(sk_compact_worker_t* w,
+                                        sk_compact_stack_t* out_st,
+                                        sk_compact_work_t* out_inline,
+                                        sk_compact_work_t cell, int locked) {
+  char* src = (char*)(*cell.value);
+  if (src == NULL || sk_is_static(src)) {
+    *cell.slot = src;
+    return;
+  }
+
+  if (SKIP_is_string(src)) {
+    uintptr_t* rc_ptr = (uintptr_t*)src - 2;
+    if (locked) {
+      __atomic_fetch_add(rc_ptr, 1, __ATOMIC_RELAXED);
+    } else {
+      (*rc_ptr)++;
+    }
+    *cell.slot = src;
+    return;
+  }
+
+  SKIP_gc_type_t* ty = get_gc_type(src);
+  size_t leftsize = uninterned_metadata_byte_size(ty);
+  if (__builtin_expect(ty == epointer_ty ||
+                           (sk_mutex_ty != NULL && ty == sk_mutex_ty) ||
+                           (sk_cond_ty != NULL && ty == sk_cond_ty),
+                       0)) {
+    uintptr_t* rc_ptr = (uintptr_t*)(src - leftsize - sizeof(uintptr_t));
+    if (locked) {
+      __atomic_fetch_add(rc_ptr, 1, __ATOMIC_RELAXED);
+    } else {
+      (*rc_ptr)++;
+    }
+    *cell.slot = src;
+    return;
+  }
+
+  uintptr_t src_rc = *(uintptr_t*)(src - leftsize - sizeof(uintptr_t));
+  size_t len = skip_object_len(ty, src);
+  size_t memsize = (size_t)ty->m_userByteSize * len;
+  size_t alloc_size = memsize + leftsize + sizeof(uintptr_t);
+  int is_noscan = ((ty->m_refsHintMask & 1) == 0);
+  int can_dedup = is_noscan && memsize <= SK_COMPACT_DEDUP_MAX_BYTES;
+
+  // Strict lock ordering: fwd_shard -> dedup_shard -> pool_lock.
+  if (src_rc > 1) {
+    sk_compact_fwd_shard_t* shard =
+        &w->shared->shards[sk_compact_shard_index(src)];
+    if (locked) pthread_mutex_lock(&shard->lock);
+    void* existing = sk_compact_fwd_find(&shard->fwd, src);
+    if (existing != NULL) {
+      uintptr_t* dst_rc =
+          (uintptr_t*)((char*)existing - leftsize - sizeof(uintptr_t));
+      if (locked) {
+        __atomic_fetch_add(dst_rc, 1, __ATOMIC_RELAXED);
+      } else {
+        (*dst_rc)++;
+      }
+      *cell.slot = existing;
+      if (locked) pthread_mutex_unlock(&shard->lock);
+      return;
+    }
+    if (can_dedup) {
+      void* vtable = (void*)container_of(src, sk_class_inst_t, data)->vtable;
+      uint64_t dedup_hash =
+          sk_compact_dedup_hash(ty, vtable, len, src, memsize);
+      sk_compact_dedup_shard_t* dshard =
+          &w->shared->dedup_shards[dedup_hash & (SK_COMPACT_FWD_SHARDS - 1)];
+      if (locked) pthread_mutex_lock(&dshard->lock);
+      size_t dedup_idx = 0;
+      void* dup = sk_compact_dedup_probe(&dshard->dedup, dedup_hash, src, ty,
+                                         vtable, len, memsize, &dedup_idx);
+      if (dup != NULL) {
+        uintptr_t* dup_rc =
+            (uintptr_t*)((char*)dup - leftsize - sizeof(uintptr_t));
+        if (locked) {
+          __atomic_fetch_add(dup_rc, 1, __ATOMIC_RELAXED);
+        } else {
+          (*dup_rc)++;
+        }
+        sk_compact_fwd_add(&shard->fwd, src, dup);
+        if (locked) pthread_mutex_unlock(&dshard->lock);
+        if (locked) pthread_mutex_unlock(&shard->lock);
+        *cell.slot = dup;
+        return;
+      }
+      char* raw = (char*)sk_compact_worker_alloc(w, is_noscan, alloc_size);
+      *(uintptr_t*)raw = 1;
+      char* dst_meta = raw + sizeof(uintptr_t);
+      memcpy(dst_meta, src - leftsize, leftsize + memsize);
+      char* dst = dst_meta + leftsize;
+      dshard->dedup.entries[dedup_idx].hash = dedup_hash;
+      dshard->dedup.entries[dedup_idx].obj = dst;
+      dshard->dedup.len++;
+      sk_compact_fwd_add(&shard->fwd, src, dst);
+      if (locked) pthread_mutex_unlock(&dshard->lock);
+      if (locked) pthread_mutex_unlock(&shard->lock);
+      *cell.slot = dst;
+      return;
+    }
+    char* raw = (char*)sk_compact_worker_alloc(w, is_noscan, alloc_size);
+    *(uintptr_t*)raw = 1;
+    char* dst_meta = raw + sizeof(uintptr_t);
+    memcpy(dst_meta, src - leftsize, leftsize + memsize);
+    char* dst = dst_meta + leftsize;
+    sk_compact_fwd_add(&shard->fwd, src, dst);
+    if (locked) pthread_mutex_unlock(&shard->lock);
+    *cell.slot = dst;
+    if (!is_noscan) {
+      sk_compact_push_children(out_st, out_inline, ty, src, dst, len);
+    }
+    return;
+  }
+
+  if (can_dedup) {
+    void* vtable = (void*)container_of(src, sk_class_inst_t, data)->vtable;
+    uint64_t dedup_hash = sk_compact_dedup_hash(ty, vtable, len, src, memsize);
+    sk_compact_dedup_shard_t* dshard =
+        &w->shared->dedup_shards[dedup_hash & (SK_COMPACT_FWD_SHARDS - 1)];
+    if (locked) pthread_mutex_lock(&dshard->lock);
+    size_t dedup_idx = 0;
+    void* dup = sk_compact_dedup_probe(&dshard->dedup, dedup_hash, src, ty,
+                                       vtable, len, memsize, &dedup_idx);
+    if (dup != NULL) {
+      uintptr_t* dup_rc =
+          (uintptr_t*)((char*)dup - leftsize - sizeof(uintptr_t));
+      if (locked) {
+        __atomic_fetch_add(dup_rc, 1, __ATOMIC_RELAXED);
+      } else {
+        (*dup_rc)++;
+      }
+      if (locked) pthread_mutex_unlock(&dshard->lock);
+      *cell.slot = dup;
+      return;
+    }
+    char* raw = (char*)sk_compact_worker_alloc(w, is_noscan, alloc_size);
+    *(uintptr_t*)raw = 1;
+    char* dst_meta = raw + sizeof(uintptr_t);
+    memcpy(dst_meta, src - leftsize, leftsize + memsize);
+    char* dst = dst_meta + leftsize;
+    dshard->dedup.entries[dedup_idx].hash = dedup_hash;
+    dshard->dedup.entries[dedup_idx].obj = dst;
+    dshard->dedup.len++;
+    if (locked) pthread_mutex_unlock(&dshard->lock);
+    *cell.slot = dst;
+    return;
+  }
+
+  char* raw = (char*)sk_compact_worker_alloc(w, is_noscan, alloc_size);
+  *(uintptr_t*)raw = 1;
+  char* dst_meta = raw + sizeof(uintptr_t);
+  memcpy(dst_meta, src - leftsize, leftsize + memsize);
+  char* dst = dst_meta + leftsize;
+  *cell.slot = dst;
+  if (!is_noscan) {
+    sk_compact_push_children(out_st, out_inline, ty, src, dst, len);
+  }
+}
+
+static void* sk_compact_worker_run(void* arg) {
+  sk_compact_worker_t* w = (sk_compact_worker_t*)arg;
+  sk_compact_shared_t* shared = w->shared;
+  sk_compact_work_t inline_st[256];
+  sk_compact_stack_t st = {inline_st, 0, 256};
+
+  for (;;) {
+    size_t idx = __atomic_fetch_add(&shared->next_task, 1, __ATOMIC_RELAXED);
+    if (idx >= shared->task_count) break;
+    sk_compact_process_cell_par(w, &st, inline_st, shared->tasks[idx], 1);
+    while (st.len > 0) {
+      sk_compact_work_t cell = st.data[--st.len];
+      sk_compact_process_cell_par(w, &st, inline_st, cell, 1);
+    }
+  }
+
+  if (st.data != inline_st) free(st.data);
+  return NULL;
+}
+
+static void sk_compact_merge_worker_segs(
+    sk_pool_t* pool, sk_seg_t* active[SK_SMALL_SLOT_COUNT]) {
+  for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
+    sk_seg_t* seg = active[s];
+    if (seg != NULL) {
+      size_t chunk_sz = sk_size_of_slot((slot_t)s);
+      if (seg->bump_off + chunk_sz <= SK_SEG_SIZE) {
+        sk_partial_push(&pool->partial, (slot_t)s,
+                        sk_seg_bucket(seg->live_count, seg->cap), seg);
+      }
+      active[s] = NULL;
+    }
+  }
+}
+
+static void* sk_compact_clone_graph_parallel(void* root, int workers) {
+  if (root == NULL || sk_is_static(root)) return root;
+  if (workers <= 1) return sk_compact_clone_graph(root);
+
+  sk_compact_shared_t shared;
+  memset(&shared, 0, sizeof(shared));
+  pthread_mutex_init(&shared.pool_lock, NULL);
+  for (size_t i = 0; i < SK_COMPACT_FWD_SHARDS; i++) {
+    pthread_mutex_init(&shared.shards[i].lock, NULL);
+    pthread_mutex_init(&shared.dedup_shards[i].lock, NULL);
+  }
+
+  sk_compact_worker_t warr[SK_COMPACT_MAX_WORKERS];
+  memset(warr, 0, sizeof(warr));
+  for (int i = 0; i < workers; i++) {
+    warr[i].shared = &shared;
+  }
+
+  // Phase 1: BFS from `root` on the main thread until we have enough
+  // independent subtrees to feed all workers (or the whole small graph is
+  // done).
+  sk_compact_work_t inline_q[512];
+  sk_compact_stack_t q = {inline_q, 0, 512};
+  void* new_root = root;
+  sk_compact_stack_push(&q, inline_q, &root, &new_root);
+
+  size_t q_head = 0;
+  size_t target_tasks = (size_t)workers * 32;
+  while (q_head < q.len && (q.len - q_head) < target_tasks) {
+    sk_compact_work_t cell = q.data[q_head++];
+    sk_compact_process_cell_par(&warr[0], &q, inline_q, cell, 0);
+  }
+
+  size_t remaining = q.len - q_head;
+  if (remaining > 0) {
+    if (remaining < (size_t)workers * 4) {
+      // Small graph: finish directly on main thread without thread spawn.
+      sk_compact_work_t inline_st[256];
+      sk_compact_stack_t st = {inline_st, 0, 256};
+      while (q_head < q.len) {
+        sk_compact_process_cell_par(&warr[0], &st, inline_st, q.data[q_head++],
+                                    0);
+        while (st.len > 0) {
+          sk_compact_process_cell_par(&warr[0], &st, inline_st,
+                                      st.data[--st.len], 0);
+        }
+      }
+      if (st.data != inline_st) free(st.data);
+    } else {
+      shared.tasks = q.data + q_head;
+      shared.task_count = remaining;
+      shared.next_task = 0;
+
+      pthread_t threads[SK_COMPACT_MAX_WORKERS];
+      int spawned = 0;
+      for (int i = 1; i < workers; i++) {
+        if (pthread_create(&threads[i], NULL, sk_compact_worker_run,
+                           &warr[i]) == 0) {
+          spawned++;
+        } else {
+          // If thread creation fails, reduce active worker count gracefully.
+          workers = i;
+          break;
+        }
+      }
+      // Run worker 0 on the calling thread.
+      sk_compact_worker_run(&warr[0]);
+      for (int i = 1; i <= spawned; i++) {
+        pthread_join(threads[i], NULL);
+      }
+    }
+  }
+
+  // Phase 3: merge worker segment caches and byte accounting back into pools.
+  for (int i = 0; i < workers; i++) {
+    ginfo->total_palloc_size += warr[i].g_bytes;
+    sk_compact_merge_worker_segs(&ginfo->pool, warr[i].g_active);
+    if (binfo != NULL) {
+      binfo->total_palloc_size += warr[i].b_bytes;
+      sk_compact_merge_worker_segs(&binfo->pool, warr[i].b_active);
+    }
+  }
+
+  if (q.data != inline_q) free(q.data);
+  for (size_t i = 0; i < SK_COMPACT_FWD_SHARDS; i++) {
+    free(shared.shards[i].fwd.entries);
+    pthread_mutex_destroy(&shared.shards[i].lock);
+    free(shared.dedup_shards[i].dedup.entries);
+    pthread_mutex_destroy(&shared.dedup_shards[i].lock);
+  }
+  pthread_mutex_destroy(&shared.pool_lock);
+  return new_root;
+}
+#endif
+
 static size_t sk_pool_reclaimable_segs(sk_pool_t* pool) {
   size_t reclaimable = 0;
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
@@ -5937,7 +6418,12 @@ SkipInt SKIP_palloc_compact_if_needed_sync(double threshold, uint32_t sync) {
   size_t b_saved_len =
       binfo != NULL ? sk_detach_partial_segs(&binfo->pool, &b_saved) : 0;
 
+#if defined(SKIP64) && !defined(__wasm__)
+  void* new_root =
+      sk_compact_clone_graph_parallel(old_root, sk_compact_resolve_workers());
+#else
   void* new_root = sk_compact_clone_graph(old_root);
+#endif
   sk_commit((Contexts)new_root, sync);
   sk_free_root(old_root);
 
