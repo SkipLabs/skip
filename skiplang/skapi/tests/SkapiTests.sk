@@ -4125,4 +4125,239 @@ fun testSkapiJobIdCollisionGuard(): void {
   }
 }
 
+private class SinkTestHandles(
+  fs: Cli.FsBytesHandle,
+  inputPath: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+  derived: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
+  derivedFeed: SKStore.FeedHandle<SKStore.UnitID, SKStore.IntFile>,
+  failFlag: SKStore.EHandle<SKStore.UnitID, SKStore.BoolFile>,
+)
+
+private class SinkBoomError() extends Exception {
+  fun getMessage(): String {
+    "sink failed"
+  }
+}
+
+@test
+fun testSkapiPostCommitFeedSinkRecoveryAndServiceRun(): void {
+  tmpDir = `/tmp/sk-skapi-sink-test-${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
+  inFile = `${tmpDir}/in.bin`;
+  outFile = `${tmpDir}/out.txt`;
+  try {
+    FileSystem.writeTextFile(inFile, "abcde");
+    svc = Skapi.ServiceBuilder::create(
+      "sink_test",
+      "1.0.0",
+      "test post-commit feed sink and durable cursor recovery",
+      g ~> {
+        fs = Cli.FsBytesHandle::create(
+          g,
+          SKStore.DirName::create("/sink_test/fs/"),
+        );
+        inputPath = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          SKStore.DirName::create("/sink_test/in_path/"),
+        );
+        failFlag = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.BoolFile::type,
+          SKStore.DirName::create("/sink_test/fail/"),
+        );
+        derived = g.map(
+          inputPath,
+          SKStore.UnitID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/sink_test/derived/"),
+          (r, w, k, vals) ~> {
+            fs.read(r, vals.first.value).each(bytes ->
+              w.set(k, SKStore.IntFile(bytes.size()))
+            )
+          },
+        );
+        derivedFeed = g.feed(derived);
+        SinkTestHandles(fs, inputPath, derived, derivedFeed, failFlag)
+      },
+    )
+      .sink(
+        "disk",
+        h ~> Array[h.derivedFeed.dirName],
+        (snap, h, _, tick) ~> {
+          shouldFail = h.failFlag
+            .unsafeMaybeGet(snap, SKStore.UnitID::singleton)
+            .map(f -> f.value)
+            .default(false);
+          if (shouldFail) {
+            throw SinkBoomError()
+          };
+          h.derived.unsafeMaybeGet(snap, SKStore.UnitID::singleton).each(n ->
+            FileSystem.writeTextFile(outFile, n.value.toString())
+          );
+          feed = h.derivedFeed;
+          Some(tx ~> tx.feedSetWatermark(feed, `\0cursor:disk`, tick))
+        },
+      )
+      .build();
+
+    // 1. Post-commit delivery + durable cursor recovery after sink failure:
+    //    when the sink throws, the pure graph commit is preserved, the durable
+    //    cursor does NOT advance, and the next run redelivers the unacked delta!
+    rt = svc.open{durability => SKStore.InMemory()};
+    try {
+      rt.transaction((tx, h) ~> {
+        tx.set(
+          h.inputPath,
+          SKStore.UnitID::singleton,
+          SKStore.StringFile(inFile),
+        );
+        tx.set(h.failFlag, SKStore.UnitID::singleton, SKStore.BoolFile(false))
+      });
+      T.expectEq(FileSystem.readTextFile(outFile), "5");
+      cursor1 = rt.read((ctx, h) -> h.derivedFeed.cursor(ctx, "disk"));
+      T.expectTrue(cursor1.isSome());
+
+      // Edit file + trigger sink failure: pure graph commits (size=12),
+      // outFile is untouched, and durable cursor stays at cursor1.
+      FileSystem.writeTextFile(inFile, "0123456789ab");
+      threw = false;
+      try {
+        rt.transaction((tx, h) ~> {
+          tx.set(h.failFlag, SKStore.UnitID::singleton, SKStore.BoolFile(true))
+        })
+      } catch {
+      | SinkBoomError _ -> !threw = true
+      };
+      T.expectTrue(threw);
+      T.expectEq(
+        rt.read((ctx, h) ->
+          h.derived.unsafeGet(ctx, SKStore.UnitID::singleton).value
+        ),
+        12,
+      );
+      T.expectEq(FileSystem.readTextFile(outFile), "5");
+      T.expectEq(
+        rt.read((ctx, h) -> h.derivedFeed.cursor(ctx, "disk")),
+        cursor1,
+      );
+
+      // Clear failFlag (derivedFeed itself did NOT change on this commit):
+      // durable cursor recovery redelivers the unacked delta and advances cursor!
+      rt.transaction((tx, h) ~> {
+        tx.set(h.failFlag, SKStore.UnitID::singleton, SKStore.BoolFile(false))
+      });
+      T.expectEq(FileSystem.readTextFile(outFile), "12");
+      cursor2 = rt.read((ctx, h) -> h.derivedFeed.cursor(ctx, "disk"));
+      T.expectTrue(cursor2.fromSome() > cursor1.fromSome())
+    } finally {
+      rt.close()
+    };
+
+    // 2. One-shot `service.run` executes source + update + commit + post-commit sink.
+    FileSystem.writeTextFile(inFile, "123456789");
+    svc.run{durability => SKStore.InMemory()}((tx, h) ~> {
+      tx.set(
+        h.inputPath,
+        SKStore.UnitID::singleton,
+        SKStore.StringFile(inFile),
+      );
+      tx.set(h.failFlag, SKStore.UnitID::singleton, SKStore.BoolFile(false))
+    });
+    T.expectEq(FileSystem.readTextFile(outFile), "9")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+private fun makeHotReloadService(
+  multiplier: Int,
+  outFile: String,
+): Skapi.ReactiveService<SinkTestHandles> {
+  Skapi.ServiceBuilder::create(
+    "hotreload_test",
+    "1.0.0",
+    "test persistent reopen and hot-reload reconcile",
+    g ~> {
+      fs = Cli.FsBytesHandle::create(
+        g,
+        SKStore.DirName::create("/hotreload_test/fs/"),
+      );
+      inputPath = g.input(
+        SKStore.UnitID::keyType,
+        SKStore.StringFile::type,
+        SKStore.DirName::create("/hotreload_test/in_path/"),
+      );
+      failFlag = g.input(
+        SKStore.UnitID::keyType,
+        SKStore.BoolFile::type,
+        SKStore.DirName::create("/hotreload_test/fail/"),
+      );
+      derived = g.map(
+        inputPath,
+        SKStore.UnitID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/hotreload_test/derived/"),
+        (r, w, k, vals) ~> {
+          fs.read(r, vals.first.value).each(bytes ->
+            w.set(k, SKStore.IntFile(bytes.size() * multiplier))
+          )
+        },
+      );
+      derivedFeed = g.feed(derived);
+      SinkTestHandles(fs, inputPath, derived, derivedFeed, failFlag)
+    },
+  )
+    .sink(
+      "disk",
+      h ~> Array[h.derivedFeed.dirName],
+      (snap, h, _, tick) ~> {
+        h.derived.unsafeMaybeGet(snap, SKStore.UnitID::singleton).each(n ->
+          FileSystem.writeTextFile(outFile, n.value.toString())
+        );
+        feed = h.derivedFeed;
+        Some(tx ~> tx.feedSetWatermark(feed, `\0cursor:disk`, tick))
+      },
+    )
+    .build()
+}
+
+@test
+fun testSkapiHotReloadPersistentReopenAndReconcilePreservesSourcesAndSinks(): void {
+  tmpDir = `/tmp/sk-skapi-hotreload-${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
+  dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+  slot = Some(`hotreload_slot_${Time.time_ns()}`);
+  inFile = `${tmpDir}/data.bin`;
+  outFile = `${tmpDir}/out.txt`;
+  try {
+    _ = FileSystem.mkdirAll(Path.dirname(dbPath)).fromSuccess();
+    durability = SKStore.Persistent(dbPath);
+    svcV1 = makeHotReloadService(1, outFile);
+
+    // Run 1: cold open populates persistent state.db and flushes via post-commit sink.
+    FileSystem.writeTextFile(inFile, "abcd");
+    svcV1.run{durability, slot}((tx, h) ~> {
+      tx.set(h.inputPath, SKStore.UnitID::singleton, SKStore.StringFile(inFile))
+    });
+    T.expectEq(FileSystem.readTextFile(outFile), "4");
+
+    // Run 2: edit file on disk and reopen the same persistent state.db
+    // (unchanged topology -> hits `tryReuseUnchangedWithSources`).
+    // Auto-registered FsBytesHandle refreshes and post-commit FeedSink flushes!
+    FileSystem.writeTextFile(inFile, "abcdefgh");
+    svcV1.run{durability, slot}((_, _) ~> void);
+    T.expectEq(FileSystem.readTextFile(outFile), "8");
+
+    // Run 3: hot-reload schema/mapper evolution (multiplier 1 -> 10) on the
+    // same persistent state.db, plus another file edit.
+    svcV2 = makeHotReloadService(10, outFile);
+    FileSystem.writeTextFile(inFile, "xyz");
+    svcV2.run{durability, slot}((_, _) ~> void);
+    T.expectEq(FileSystem.readTextFile(outFile), "30")
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;

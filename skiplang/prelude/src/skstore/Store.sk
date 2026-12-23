@@ -678,16 +678,48 @@ mutable class TxContext private (
 
 // Dedicated `@no_inline @gc` step boundary for local `Store.runLoop` so
 // transient per-iteration scratch is reclaimed in O(1) on exit.
+// Declarative post-commit sink backed by `SKStore.FeedDispatcher` (`DMSync`)
+// and `FeedDir` durable named cursors (`pending` / `ack`).
+//
+// `onDeliver` runs strictly AFTER the reactive graph transaction has committed
+// (zero external I/O before commit). When `onDeliver` succeeds and returns
+// `Some(ackFn)`, `Store` commits `ackFn` (e.g. `tx.feedSetWatermark(...)`)
+// without re-triggering sources or sinks. If `onDeliver` throws, the durable
+// cursor does not advance and unacknowledged deltas are redelivered on the
+// next commit when `durableCursor` is true.
+class FeedSink<Handles: frozen>(
+  name: String,
+  feeds: Handles ~> Array<DirName>,
+  onDeliver: (
+    readonly Context,
+    Handles,
+    SortedSet<DirName>,
+    Tick,
+  ) ~> ?(mutable TxContext ~> void),
+  durableCursor: Bool = true,
+)
+
+private fun runStoreSources(
+  tx: mutable TxContext,
+  sources: Array<mutable TxContext ~> void>,
+): void {
+  for (src in sources) {
+    src(tx)
+  }
+}
+
 @no_inline
 @gc
 private fun storeLocalStep<Handles: frozen>(
   base: Context,
   handles: Handles,
+  sources: Array<mutable TxContext ~> void>,
   f: (mutable TxContext, Handles) ~> TxOp,
 ): (Context, TxOp, Array<() ~> void>, Array<() ~> void>) {
   txCtx = base.mclone();
   tx = TxContext::create(txCtx);
   op = f(tx, handles);
+  runStoreSources(tx, sources);
   txCtx.update();
   (committed, forkPostponables) = txCtx.clone().clearForkPostponables();
   todo = mutable Vector<() ~> void>[];
@@ -702,30 +734,43 @@ private fun storePersistentStep<Handles: frozen>(
   fork: ?String,
   sync: Bool,
   handles: Handles,
+  sources: Array<mutable TxContext ~> void>,
   f: (mutable TxContext, Handles) ~> TxOp,
+  onCommitted: (readonly Context) -> void,
 ): (TxOp, Profile, Array<() ~> void>) {
   named match {
   | Some(slotName) ->
     runStep = (ctx: mutable Context) -> {
       tx = TxContext::create(ctx);
       r = f(tx, handles);
+      runStoreSources(tx, sources);
       ctx.update();
       (r, ctx.getProfile(), tx.drainOnCommit())
     };
+    afterCommit = (
+      committedCtx: readonly Context,
+      meta: (TxOp, Profile, Array<() ~> void>),
+    ) -> {
+      onCommitted(committedCtx);
+      meta
+    };
     // TODO(#242): drop this crossing when the persistent step becomes untracked.
     Unsafe.unsafe_untracked_call(untracked () ->
-      runNamedContext(slotName, runStep, sync)
+      runNamedContextWithCommitted(slotName, runStep, afterCommit, sync)
     )
   | None() ->
     runWithResult(
       ctx ~> {
         tx = TxContext::create(ctx);
         r = f(tx, handles);
+        runStoreSources(tx, sources);
         ctx.update();
         (r, ctx.getProfile(), tx.drainOnCommit())
       },
       sync,
       fork,
+      None(),
+      Some((committedCtx, _) -> onCommitted(committedCtx)),
     ) match {
     | Success(v) -> v
     | Failure(exn) -> throw exn
@@ -740,6 +785,12 @@ mutable class Store<Handles: frozen> private {
   private scopeName: DirName,
   private named: ?String,
   private fork: ?String,
+  private sinks: Array<FeedSink<Handles>>,
+  private feedDispatcher: mutable FeedDispatcher = mutable FeedDispatcher(),
+  private pendingSinkAcks: mutable Vector<
+    mutable TxContext ~> void,
+  > = mutable Vector[],
+  private mutable currentSources: Array<mutable TxContext ~> void>,
   private mutable currentHandles: Handles,
   private mutable localCommitted: ?Context,
   private mutable closed: Bool = false,
@@ -796,6 +847,7 @@ mutable class Store<Handles: frozen> private {
     scopeName: DirName = kDefaultStoreScopeName,
     named: ?String = None(),
     fork: ?String = None(),
+    sinks: Array<FeedSink<Handles>> = Array[],
   }: mutable this {
     invariant(
       named.isNone() || durability.isPersistent(),
@@ -815,17 +867,25 @@ mutable class Store<Handles: frozen> private {
         memoryStrategy => durability.defaultMemoryStrategy(),
         profile,
       };
-      handles = GraphScope::reconcile(ctx, scopeName, builder){settle => true};
-      return mutable static{
+      (handles, sources) = GraphScope::reconcileWithSources(
+        ctx,
+        scopeName,
+        builder,
+      ){settle => true};
+      store = mutable static{
         durability,
         currentProfile => ctx.getProfile(),
         sync,
         scopeName,
         named => None(),
         fork => None(),
+        sinks,
+        currentSources => sources,
         currentHandles => handles,
         localCommitted => Some(ctx.clone()),
-      }
+      };
+      store.registerSinks(handles);
+      return store
     };
 
     // TODO(#242): Store::open becomes untracked in the SKStore B2 migration.
@@ -857,23 +917,28 @@ mutable class Store<Handles: frozen> private {
       reuseExisting = (optCtx: ?Context) ->
         optCtx.flatMap(ctx ->
           if (ctx.getProfile() == profile) {
-            GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+            GraphScope::tryReuseUnchangedWithSources(ctx, scopeName, builder)
           } else {
             None()
           }
         );
-      handles = try {
-        existingReuse: ?Handles = Unsafe.unsafe_untracked_call(untracked () ->
+      (handles, sources) = try {
+        existingReuse: ?(
+          Handles,
+          Array<mutable TxContext ~> void>,
+        ) = Unsafe.unsafe_untracked_call(untracked () ->
           withNamedContext(slotName, reuseExisting)
         );
         existingReuse match {
-        | Some(h) -> h
+        | Some(pair) -> pair
         | None() ->
           reconcileNamed = (ctx: mutable Context) -> {
             if (ctx.getProfile() != profile) {
               ctx.setProfile(profile)
             };
-            GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+            GraphScope::reconcileWithSources(ctx, scopeName, builder){
+              settle => true,
+            }
           };
           Unsafe.unsafe_untracked_call(untracked () ->
             runNamedContext(slotName, reconcileNamed, sync)
@@ -888,16 +953,20 @@ mutable class Store<Handles: frozen> private {
         };
         throw exn
       };
-      mutable static{
+      store = mutable static{
         durability,
         currentProfile => profile,
         sync,
         scopeName,
         named => Some(slotName),
         fork => None(),
+        sinks,
+        currentSources => sources,
         currentHandles => handles,
         localCommitted => None(),
-      }
+      };
+      store.registerSinks(handles);
+      store
     | None() ->
       _ = Unsafe.unsafe_untracked_call(untracked () ->
         gContextEnsureInit(
@@ -916,30 +985,35 @@ mutable class Store<Handles: frozen> private {
         )
       | None() -> false
       };
-      handles = try {
-        existingReuse: ?Handles = withContext(
+      (handles, sources) = try {
+        existingReuse: ?(
+          Handles,
+          Array<mutable TxContext ~> void>,
+        ) = withContext(
           ctx ->
             if (ctx.getProfile() == profile) {
-              GraphScope::tryReuseUnchanged(ctx, scopeName, builder)
+              GraphScope::tryReuseUnchangedWithSources(ctx, scopeName, builder)
             } else {
               None()
             },
           fork,
         );
         existingReuse match {
-        | Some(h) -> h
+        | Some(pair) -> pair
         | None() ->
           runWithResult(
             ctx ~> {
               if (ctx.getProfile() != profile) {
                 ctx.setProfile(profile)
               };
-              GraphScope::reconcile(ctx, scopeName, builder){settle => true}
+              GraphScope::reconcileWithSources(ctx, scopeName, builder){
+                settle => true,
+              }
             },
             sync,
             fork,
           ) match {
-          | Success(h) -> h
+          | Success(pair) -> pair
           | Failure(exn) -> throw exn
           }
         }
@@ -954,16 +1028,20 @@ mutable class Store<Handles: frozen> private {
         };
         throw exn
       };
-      mutable static{
+      store = mutable static{
         durability,
         currentProfile => profile,
         sync,
         scopeName,
         named => None(),
         fork,
+        sinks,
+        currentSources => sources,
         currentHandles => handles,
         localCommitted => None(),
-      }
+      };
+      store.registerSinks(handles);
+      store
     }
   }
 
@@ -975,6 +1053,7 @@ mutable class Store<Handles: frozen> private {
     scopeName: DirName = kDefaultStoreScopeName,
     named: ?String = None(),
     fork: ?String = None(),
+    sinks: Array<FeedSink<Handles>> = Array[],
   }: mutable this {
     static::open{
       builder => LambdaGraphBuilder(build),
@@ -984,6 +1063,7 @@ mutable class Store<Handles: frozen> private {
       scopeName,
       named,
       fork,
+      sinks,
     }
   }
 
@@ -1033,12 +1113,103 @@ mutable class Store<Handles: frozen> private {
     }
   }
 
-  // Atomic transaction: runs `f`, settles dirty derived directories via
-  // `update()`, commits, notifies subscribers, and executes `onCommit`
-  // callbacks. Any thrown exception rolls back atomically and propagates.
+  private mutable fun registerSinks(handles: Handles): void {
+    for (sink in this.sinks) {
+      if (this.feedDispatcher.hasSubscription(sink.name)) {
+        this.feedDispatcher.unsubscribe(sink.name)
+      };
+      feedDirs = (sink.feeds)(handles);
+      deliver = sink.onDeliver;
+      acks = this.pendingSinkAcks;
+      _ = this.feedDispatcher.subscribe(
+        sink.name,
+        feedDirs,
+        DMSync(),
+        (snap, changedFeeds, tick) -> {
+          deliver(snap, handles, changedFeeds, tick).each(ackFn ->
+            acks.push(ackFn)
+          )
+        },
+      )
+    }
+  }
+
+  // Deliver post-commit `FeedDispatcher` notifications for declared sinks.
+  // First notifies feeds that changed in this commit; then, for sinks with
+  // `durableCursor => true`, also redelivers any feed whose durable cursor
+  // still lags behind committed changes (e.g. after a previous sink failure
+  // or crash between commit and ack).
+  private mutable fun deliverCommittedSinks(committed: readonly Context): void {
+    if (this.sinks.isEmpty()) return void;
+    handles = this.currentHandles;
+    changedNow = committed.getChangedFeeds();
+    this.feedDispatcher.onCommit(committed);
+    for (sink in this.sinks) {
+      if (!sink.durableCursor) continue;
+      cursorKey = `\0cursor:${sink.name}`;
+      lagging = mutable Vector<DirName>[];
+      for (feedName in (sink.feeds)(handles)) {
+        if (changedNow.contains(feedName)) continue;
+        committed.maybeGetFeedDir(feedName).each(feed -> {
+          hasPending = feed.watermarks.maybeGet(cursorKey) match {
+          | None() -> feed.hasChangesSince(Tick(0))
+          | Some(since) -> feed.hasChangesSince(since)
+          };
+          if (hasPending) {
+            lagging.push(feedName)
+          }
+        })
+      };
+      if (!lagging.isEmpty()) {
+        (sink.onDeliver)(
+          committed,
+          handles,
+          SortedSet::createFromItems(lagging),
+          committed.getTick(),
+        ).each(ackFn -> this.pendingSinkAcks.push(ackFn))
+      }
+    }
+  }
+
+  // Commit any durable cursor acks returned by post-commit sinks without
+  // re-triggering sources or sinks.
+  private mutable fun flushPendingSinkAcks(): void {
+    if (this.pendingSinkAcks.isEmpty()) return void;
+    acks = this.pendingSinkAcks.toArray();
+    this.pendingSinkAcks.clear();
+    this.transactionImpl(
+      (tx, _) ~> {
+        for (ack in acks) ack(tx)
+      },
+      false,
+    )
+  }
+
+  // Best-effort ack flush used on exception paths so already-succeeded sinks
+  // persist their cursors without masking the original delivery exception.
+  private mutable fun flushPendingSinkAcksAfterThrow(): void {
+    try {
+      this.flushPendingSinkAcks()
+    } catch {
+    | _ -> void
+    }
+  }
+
+  // Atomic transaction: runs `f`, refreshes auto-registered graph sources,
+  // settles dirty derived directories via `update()`, commits, notifies
+  // subscribers, delivers post-commit FeedDispatcher sinks (and commits their
+  // durable cursor acks), and executes `onCommit` callbacks.
   mutable fun transaction<T>(f: (mutable TxContext, Handles) ~> T): T {
+    this.transactionImpl(f, true)
+  }
+
+  private mutable fun transactionImpl<T>(
+    f: (mutable TxContext, Handles) ~> T,
+    runHooks: Bool,
+  ): T {
     invariant(!this.closed, "Store is closed");
     handles = this.currentHandles;
+    sources = if (runHooks) this.currentSources else Array[];
     this.localCommitted match {
     | Some(base) ->
       invariant(!this.inLocalTx, "Re-entrant Store.transaction is not allowed");
@@ -1048,6 +1219,7 @@ mutable class Store<Handles: frozen> private {
       this.!inLocalTx = true;
       (res, committed, todo, onCommitActions) = try {
         r = f(tx, handles);
+        runStoreSources(tx, sources);
         txCtx.update();
         (c, forkPostponables) = txCtx.clone().clearForkPostponables();
         actions = mutable Vector<() ~> void>[];
@@ -1064,6 +1236,13 @@ mutable class Store<Handles: frozen> private {
       committed.notifyAll(startTick);
       for (action in todo) action();
       for (action in onCommitActions) action();
+      if (runHooks) {
+        try {
+          this.deliverCommittedSinks(committed)
+        } finally {
+          this.flushPendingSinkAcks()
+        }
+      };
       res
     | None() ->
       this.named match {
@@ -1071,36 +1250,71 @@ mutable class Store<Handles: frozen> private {
         runTx = (ctx: mutable Context) -> {
           tx = TxContext::create(ctx);
           r = f(tx, handles);
+          runStoreSources(tx, sources);
           ctx.update();
           (r, ctx.getProfile(), tx.drainOnCommit())
         };
+        afterCommit = (
+          committedCtx: readonly Context,
+          meta: (T, Profile, Array<() ~> void>),
+        ) -> {
+          (r, nextProfile, onCommitActions) = meta;
+          this.!currentProfile = nextProfile;
+          for (action in onCommitActions) action();
+          if (runHooks) {
+            this.deliverCommittedSinks(committedCtx)
+          };
+          r
+        };
         commitSync = this.sync;
         // TODO(#242): drop this crossing when Store.transaction becomes untracked.
-        outcome: (T, Profile, Array<() ~> void>) = Unsafe.unsafe_untracked_call(
-          untracked () -> runNamedContext(slotName, runTx, commitSync),
-        );
-        (res, nextProfile, onCommitActions) = outcome;
-        this.!currentProfile = nextProfile;
-        for (action in onCommitActions) action();
+        res: T = try {
+          Unsafe.unsafe_untracked_call(untracked () ->
+            runNamedContextWithCommitted(
+              slotName,
+              runTx,
+              afterCommit,
+              commitSync,
+            )
+          )
+        } catch {
+        | exn ->
+          if (runHooks) this.flushPendingSinkAcksAfterThrow();
+          throw exn
+        };
+        if (runHooks) this.flushPendingSinkAcks();
         if (!this.closed) this.maybeCompactPersistent();
         res
       | None() ->
+        resRef = mutable Ref<?T>(None());
         runWithResult(
           ctx ~> {
             tx = TxContext::create(ctx);
             r = f(tx, handles);
+            runStoreSources(tx, sources);
             ctx.update();
             (r, ctx.getProfile(), tx.drainOnCommit())
           },
           this.sync,
           this.fork,
+          None(),
+          Some((committedCtx, meta) -> {
+            (r, nextProfile, onCommitActions) = meta;
+            this.!currentProfile = nextProfile;
+            for (action in onCommitActions) action();
+            if (runHooks) {
+              this.deliverCommittedSinks(committedCtx)
+            };
+            resRef.set(Some(r))
+          }),
         ) match {
-        | Success((res, nextProfile, onCommitActions)) ->
-          this.!currentProfile = nextProfile;
-          for (action in onCommitActions) action();
+        | Success _ ->
+          if (runHooks) this.flushPendingSinkAcks();
           if (!this.closed) this.maybeCompactPersistent();
-          res
-        | Failure(exn) -> throw exn
+          resRef.get().fromSome()
+        | Failure(exn) ->
+          if (runHooks) this.flushPendingSinkAcksAfterThrow();
+          throw exn
         }
       }
     }
@@ -1125,6 +1339,7 @@ mutable class Store<Handles: frozen> private {
       (committed, todo, onCommitActions) = try {
         try {
           f(tx, handles);
+          runStoreSources(tx, this.currentSources);
           txCtx.update()
         } catch {
         | exn @ AsyncCallsCollected _ -> throw exn
@@ -1151,13 +1366,20 @@ mutable class Store<Handles: frozen> private {
       committed.notifyAll(startTick);
       for (action in todo) action();
       for (action in onCommitActions) action();
+      try {
+        this.deliverCommittedSinks(committed)
+      } finally {
+        this.flushPendingSinkAcks()
+      };
       onResult(committed, handles)
     | None() ->
+      sources = this.currentSources;
       this.named match {
       | Some(slotName) ->
         runTx = (ctx: mutable Context) -> {
           tx = TxContext::create(ctx);
           f(tx, handles);
+          runStoreSources(tx, sources);
           ctx.update();
           (ctx.getProfile(), tx.drainOnCommit())
         };
@@ -1168,13 +1390,26 @@ mutable class Store<Handles: frozen> private {
           (nextProfile, onCommitActions) = meta;
           this.!currentProfile = nextProfile;
           for (action in onCommitActions) action();
+          this.deliverCommittedSinks(committedCtx);
           onResult(committedCtx, handles)
         };
         commitSync = this.sync;
         // TODO(#242): drop this crossing when Store.transactionAndRead becomes untracked.
-        res = Unsafe.unsafe_untracked_call(untracked () ->
-          runNamedContextWithCommitted(slotName, runTx, afterCommit, commitSync)
-        );
+        res = try {
+          Unsafe.unsafe_untracked_call(untracked () ->
+            runNamedContextWithCommitted(
+              slotName,
+              runTx,
+              afterCommit,
+              commitSync,
+            )
+          )
+        } catch {
+        | exn ->
+          this.flushPendingSinkAcksAfterThrow();
+          throw exn
+        };
+        this.flushPendingSinkAcks();
         if (!this.closed) this.maybeCompactPersistent();
         res
       | None() ->
@@ -1183,6 +1418,7 @@ mutable class Store<Handles: frozen> private {
           ctx ~> {
             tx = TxContext::create(ctx);
             f(tx, handles);
+            runStoreSources(tx, sources);
             ctx.update();
             (ctx.getProfile(), tx.drainOnCommit())
           },
@@ -1193,13 +1429,17 @@ mutable class Store<Handles: frozen> private {
             (nextProfile, onCommitActions) = meta;
             this.!currentProfile = nextProfile;
             for (action in onCommitActions) action();
+            this.deliverCommittedSinks(committedCtx);
             resRef.set(Some(onResult(committedCtx, handles)))
           }),
         ) match {
         | Success _ ->
+          this.flushPendingSinkAcks();
           if (!this.closed) this.maybeCompactPersistent();
           resRef.get().fromSome()
-        | Failure(exn) -> throw exn
+        | Failure(exn) ->
+          this.flushPendingSinkAcksAfterThrow();
+          throw exn
         }
       }
     }
@@ -1231,7 +1471,7 @@ mutable class Store<Handles: frozen> private {
         startTick = base.getTick();
         this.!inLocalTx = true;
         stepRes = try {
-          r = storeLocalStep(base, handles, f);
+          r = storeLocalStep(base, handles, this.currentSources, f);
           this.!inLocalTx = false;
           Success(r)
         } catch {
@@ -1253,6 +1493,11 @@ mutable class Store<Handles: frozen> private {
           committed.notifyAll(startTick);
           for (action in forkActions) action();
           for (action in onCommitActions) action();
+          try {
+            this.deliverCommittedSinks(committed)
+          } finally {
+            this.flushPendingSinkAcks()
+          };
           op match {
           | TxContinue() -> void
           | TxStop() -> return void
@@ -1265,13 +1510,22 @@ mutable class Store<Handles: frozen> private {
         handles = this.currentHandles;
         stepRes = try {
           Success(
-            storePersistentStep(this.named, this.fork, this.sync, handles, f),
+            storePersistentStep(
+              this.named,
+              this.fork,
+              this.sync,
+              handles,
+              this.currentSources,
+              f,
+              committedCtx -> this.deliverCommittedSinks(committedCtx),
+            ),
           )
         } catch {
         | exn -> Failure(exn)
         };
         stepRes match {
         | Failure(exn) ->
+          this.flushPendingSinkAcksAfterThrow();
           onError match {
           | Some(handler) ->
             handler(exn);
@@ -1281,6 +1535,7 @@ mutable class Store<Handles: frozen> private {
         | Success((op, nextProfile, onCommitActions)) ->
           this.!currentProfile = nextProfile;
           for (action in onCommitActions) action();
+          this.flushPendingSinkAcks();
           if (!this.closed) this.maybeCompactPersistent();
           op match {
           | TxContinue() -> void
@@ -1308,12 +1563,16 @@ mutable class Store<Handles: frozen> private {
   }: Handles {
     invariant(!this.closed, "Store is closed");
     if (!force) {
-      unchanged: ?Handles = this.read((ctx, _) ->
-        GraphScope::tryReuseUnchanged(ctx, this.scopeName, builder)
+      unchanged: ?(Handles, Array<mutable TxContext ~> void>) = this.read(
+        (ctx, _) ->
+          GraphScope::tryReuseUnchangedWithSources(ctx, this.scopeName, builder)
+        ,
       );
       unchanged match {
-      | Some(h) ->
+      | Some((h, sources)) ->
         this.!currentHandles = h;
+        this.!currentSources = sources;
+        this.registerSinks(h);
         return h
       | None() -> void
       }
@@ -1325,14 +1584,14 @@ mutable class Store<Handles: frozen> private {
       startTick = base.getTick();
       txCtx = base.mclone();
       this.!inLocalTx = true;
-      newHandles = try {
-        h = GraphScope::reconcile(txCtx, scopeName, builder){
+      (newHandles, newSources) = try {
+        pair = GraphScope::reconcileWithSources(txCtx, scopeName, builder){
           settle => true,
           force,
         };
         txCtx.update();
         this.!inLocalTx = false;
-        h
+        pair
       } catch {
       | exn ->
         this.!inLocalTx = false;
@@ -1344,48 +1603,76 @@ mutable class Store<Handles: frozen> private {
       this.!localCommitted = Some(committed);
       this.!currentProfile = committed.getProfile();
       this.!currentHandles = newHandles;
+      this.!currentSources = newSources;
+      this.registerSinks(newHandles);
       committed.notifyAll(startTick);
+      try {
+        this.deliverCommittedSinks(committed)
+      } finally {
+        this.flushPendingSinkAcks()
+      };
       for (action in todo) action();
       newHandles
     | None() ->
       this.named match {
       | Some(slotName) ->
         reconcileNamed = (ctx: mutable Context) -> {
-          h = GraphScope::reconcile(ctx, scopeName, builder){
-            settle => true,
-            force,
-          };
+          (h, sources) = GraphScope::reconcileWithSources(
+            ctx,
+            scopeName,
+            builder,
+          ){settle => true, force};
           ctx.update();
-          (h, ctx.getProfile())
+          (h, sources, ctx.getProfile(), ctx.clone())
         };
         commitSync = this.sync;
         // TODO(#242): drop this crossing when Store.reconcile becomes untracked.
-        outcome: (Handles, Profile) = Unsafe.unsafe_untracked_call(
-          untracked () -> runNamedContext(slotName, reconcileNamed, commitSync),
+        outcome: (
+          Handles,
+          Array<mutable TxContext ~> void>,
+          Profile,
+          Context,
+        ) = Unsafe.unsafe_untracked_call(untracked () ->
+          runNamedContext(slotName, reconcileNamed, commitSync)
         );
-        (newHandles, nextProfile) = outcome;
+        (newHandles, newSources, nextProfile, committedSnap) = outcome;
         this.!currentHandles = newHandles;
+        this.!currentSources = newSources;
         this.!currentProfile = nextProfile;
+        this.registerSinks(newHandles);
+        try {
+          this.deliverCommittedSinks(committedSnap)
+        } finally {
+          this.flushPendingSinkAcks()
+        };
         if (!this.closed) this.maybeCompactPersistent();
         newHandles
       | None() ->
         runWithResult(
           ctx ~> {
-            h = GraphScope::reconcile(ctx, scopeName, builder){
-              settle => true,
-              force,
-            };
+            (h, sources) = GraphScope::reconcileWithSources(
+              ctx,
+              scopeName,
+              builder,
+            ){settle => true, force};
             ctx.update();
-            (h, ctx.getProfile())
+            (h, sources, ctx.getProfile(), ctx.clone())
           },
           this.sync,
           this.fork,
-          Some(pair -> {
-            this.!currentHandles = pair.i0;
-            this.!currentProfile = pair.i1
+          Some(quad -> {
+            this.!currentHandles = quad.i0;
+            this.!currentSources = quad.i1;
+            this.!currentProfile = quad.i2
           }),
         ) match {
-        | Success((newHandles, _)) ->
+        | Success((newHandles, _, _, committedSnap)) ->
+          this.registerSinks(newHandles);
+          try {
+            this.deliverCommittedSinks(committedSnap)
+          } finally {
+            this.flushPendingSinkAcks()
+          };
           if (!this.closed) this.maybeCompactPersistent();
           newHandles
         | Failure(exn) -> throw exn
@@ -1435,8 +1722,9 @@ mutable class Store<Handles: frozen> private {
       )
     | None() ->
       scopeName = this.scopeName;
-      this.transaction((tx, _) ~>
-        GraphScope::teardown(tx.unsafeContext(), scopeName)
+      this.transactionImpl(
+        (tx, _) ~> GraphScope::teardown(tx.unsafeContext(), scopeName),
+        false,
       )
     };
     this.!closed = true

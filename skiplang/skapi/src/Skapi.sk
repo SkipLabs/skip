@@ -1965,6 +1965,7 @@ mutable class ServiceBuilder<Handles: frozen> private (
   description: String,
   buildGraph: mutable SKStore.GraphContext ~> Handles,
   private ops: mutable Vector<Operation<Handles>>,
+  private sinks: mutable Vector<SKStore.FeedSink<Handles>>,
   private mutable strictParamsEnabled: Bool = false,
   private mutable requestLimits: RequestLimits = RequestLimits::unlimited(),
   private mutable authProvider: ?AuthProvider = None(),
@@ -1984,10 +1985,32 @@ mutable class ServiceBuilder<Handles: frozen> private (
       description,
       buildGraph,
       mutable Vector[],
+      mutable Vector[],
       strictParams,
       limits,
       None(),
     )
+  }
+
+  // Register a declarative post-commit feed sink backed by
+  // `SKStore.FeedDispatcher` (`DMSync`) and `FeedDir` durable cursors.
+  // Invoked strictly after commit on the committed snapshot; returning
+  // `Some(ackFn)` commits durable cursor acknowledgements without
+  // re-triggering sources or sinks.
+  mutable fun sink(
+    name: String,
+    feeds: Handles ~> Array<SKStore.DirName>,
+    onDeliver: (
+      readonly SKStore.Context,
+      Handles,
+      SortedSet<SKStore.DirName>,
+      SKStore.Tick,
+    ) ~> ?(mutable SKStore.TxContext ~> void),
+  ){
+    durableCursor: Bool = true,
+  }: mutable this {
+    this.sinks.push(SKStore.FeedSink(name, feeds, onDeliver, durableCursor));
+    this
   }
 
   mutable fun strictParams(enabled: Bool = true): mutable this {
@@ -2411,7 +2434,11 @@ mutable class ServiceBuilder<Handles: frozen> private (
       ordered,
       byName.chill(),
       this.authProvider,
-    ){strictParams => this.strictParamsEnabled, limits => this.requestLimits}
+    ){
+      strictParams => this.strictParamsEnabled,
+      limits => this.requestLimits,
+      sinks => this.sinks.toArray(),
+    }
   }
 }
 
@@ -2426,6 +2453,7 @@ class ReactiveService<Handles: frozen>(
 ){
   strictParams: Bool = false,
   limits: RequestLimits = RequestLimits::unlimited(),
+  sinks: Array<SKStore.FeedSink<Handles>> = Array[],
 } {
   // Derive a full Cli.Command with subcommands and typed flags directly from
   // the declared service operations. Pass `includeStoreArgs => false` when
@@ -3112,6 +3140,16 @@ class ReactiveService<Handles: frozen>(
     validateResponses: Bool = false,
   }: mutable ServiceRuntime<Handles> {
     bg = this.buildGraph;
+    storeSinks: Array<
+      SKStore.FeedSink<RuntimeHandles<Handles>>,
+    > = this.sinks.map(s ->
+      SKStore.FeedSink(
+        s.name,
+        rh ~> (s.feeds)(rh.app),
+        (snap, rh, changed, tick) ~> (s.onDeliver)(snap, rh.app, changed, tick),
+        s.durableCursor,
+      )
+    );
     store = SKStore.Store::openFun{
       build => g ~> {
         jobs = g.input(
@@ -3127,8 +3165,25 @@ class ReactiveService<Handles: frozen>(
       sync,
       scopeName,
       named => slot,
+      sinks => storeSinks,
     };
     mutable ServiceRuntime(this, store, validateResponses)
+  }
+
+  // Execute a single atomic reactive pass (open -> write inputs -> refresh
+  // registered graph sources -> update -> run declared sinks -> commit)
+  // without exposing runtime handle lifecycle management to the caller.
+  fun run<R: frozen>{
+    durability: SKStore.Durability = SKStore.InMemory(),
+    slot: ?String = None(),
+    profile: SKStore.Profile = SKStore.Balanced(),
+    sync: Bool = false,
+    scopeName: SKStore.DirName = SKStore.DirName::create("/skapi/app/"),
+  }(
+    f: (mutable SKStore.TxContext, Handles) ~> R,
+  ): R {
+    rt = this.open{durability, slot, profile, sync, scopeName};
+    rt.transaction(f)
   }
 }
 

@@ -240,6 +240,7 @@ private class StageOutcomeFile(
   stats: StageRunStats,
   nextState: SysStageStateFile,
   onCommit: Array<() ~> void> = Array[],
+  sources: Array<mutable TxContext ~> void> = Array[],
 ) extends File
 
 private fun sysStagesHandle(): EHandle<SID, SysStageSpecFile> {
@@ -765,6 +766,7 @@ private class StageWaveTask(
   reconciledInSession: Bool,
   commitId: Int,
   freshLineageGen: Int,
+  cachedSources: Array<mutable TxContext ~> void> = Array[],
 )
 
 private const kCloneOverridesDirName: DirName = DirName::create(
@@ -962,7 +964,13 @@ private fun runStageUpdate(
 
 private fun executeStageTask(
   task: StageWaveTask,
-): (Context, StageRunStats, SysStageStateFile, Array<() ~> void>) {
+): (
+  Context,
+  StageRunStats,
+  SysStageStateFile,
+  Array<() ~> void>,
+  Array<mutable TxContext ~> void>,
+) {
   spec = task.spec;
   upstreams = task.upstreams;
   inv = task.invalidation;
@@ -1031,6 +1039,7 @@ private fun executeStageTask(
       },
       nextState,
       onCommit,
+      task.cachedSources,
     )
   };
 
@@ -1042,8 +1051,10 @@ private fun executeStageTask(
       memoryStrategy => task.memoryStrategy,
       profile => spec.profile,
     };
-    _ = GraphScope::reconcileTransient(ctx, kStageScopeName, g ~>
-      builder.build(g, upstreams)
+    (_, _, stageSources) = GraphScope::reconcileWithDetails(
+      ctx,
+      kStageScopeName,
+      LambdaGraphBuilder(g ~> builder.build(g, upstreams)),
     ){settle => false};
     for (dep in spec.deps) {
       _ = syncOrRebindDep(ctx, dep, upstreams, false)
@@ -1054,6 +1065,16 @@ private fun executeStageTask(
       fn(tx);
       tx.drainOnCommit()
     | None() -> Array[]
+    };
+    if (!stageSources.isEmpty()) {
+      tx = TxContext::create(ctx);
+      for (src in stageSources) {
+        src(tx)
+      };
+      srcOnCommit = tx.drainOnCommit();
+      if (!srcOnCommit.isEmpty()) {
+        !onCommit = onCommit.concat(srcOnCommit)
+      }
     };
     runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
@@ -1080,6 +1101,7 @@ private fun executeStageTask(
       },
       nextState,
       onCommit,
+      stageSources,
     )
 
   // Path 3: Existing stage (O(1) cut-off, incremental sync, overlay base
@@ -1088,6 +1110,7 @@ private fun executeStageTask(
     ctx = existingSnap.mclone();
     dirty = false;
     commonEdits = inv.rebaseCounter;
+    stageSources = task.cachedSources;
 
     // For data-only OverlayContext stages, advance the live base snapshot
     // incrementally without rebasing (re-seeding only if topology/lineage broke).
@@ -1145,6 +1168,7 @@ private fun executeStageTask(
             },
             nextState,
             onCommit,
+            stageSources,
           )
         }
       }
@@ -1188,11 +1212,12 @@ private fun executeStageTask(
         builder = spec.builder.fromSome(
           "Expected StageBuilder for non-cloned stage",
         );
-        reconcileChanged = GraphScope::reconcileTransient(
+        (_, reconcileChanged, newSources) = GraphScope::reconcileWithDetails(
           ctx,
           kStageScopeName,
-          g ~> builder.build(g, upstreams),
+          LambdaGraphBuilder(g ~> builder.build(g, upstreams)),
         ){settle => false};
+        !stageSources = newSources;
         if (reconcileChanged) {
           !dirty = true
         };
@@ -1234,6 +1259,21 @@ private fun executeStageTask(
     | None() -> Array[]
     };
 
+    if (!stageSources.isEmpty()) {
+      preSourceSeq = ctx.getMutationSeq();
+      tx = TxContext::create(ctx);
+      for (src in stageSources) {
+        src(tx)
+      };
+      if (ctx.getMutationSeq() != preSourceSeq) {
+        !dirty = true
+      };
+      srcOnCommit = tx.drainOnCommit();
+      if (!srcOnCommit.isEmpty()) {
+        !onCommit = onCommit.concat(srcOnCommit)
+      }
+    };
+
     if (!dirty && !ctx.hasPendingUpdates()) {
       unchangedState = SysStageStateFile(
         spec.deps,
@@ -1258,6 +1298,7 @@ private fun executeStageTask(
         },
         unchangedState,
         onCommit,
+        stageSources,
       )
     };
 
@@ -1294,6 +1335,7 @@ private fun executeStageTask(
       },
       nextState,
       onCommit,
+      stageSources,
     )
   }
 }
@@ -1308,11 +1350,11 @@ private class ContextGraphWaveJob(
     taken = false;
     try {
       task = this.tasks[index];
-      (committed, stats, nextState, onCommit) = executeStageTask(task);
+      (committed, stats, nextState, onCommit, sources) = executeStageTask(task);
       rowResult = ParallelRowResult(
         SortedMap[
           SID(task.spec.id) => Array[
-            StageOutcomeFile(committed, stats, nextState, onCommit),
+            StageOutcomeFile(committed, stats, nextState, onCommit, sources),
           ],
         ],
         SortedSet[],
@@ -1331,6 +1373,23 @@ private class ContextGraphWaveJob(
   }
 }
 
+// Declarative post-commit sink for a `ContextGraph` stage, backed by
+// `SKStore.FeedDispatcher` (`DMSync`) and `FeedDir` durable named cursors.
+// Invoked strictly after the stage wave commits (zero external I/O before
+// commit); returning `Some(ackFn)` commits durable cursor acks on that stage
+// without re-triggering sources or sinks.
+class StageFeedSink(
+  stageId: String,
+  name: String,
+  feeds: Array<DirName>,
+  onDeliver: (
+    readonly Context,
+    SortedSet<DirName>,
+    Tick,
+  ) ~> ?(mutable TxContext ~> void),
+  durableCursor: Bool = true,
+)
+
 /*****************************************************************************/
 /* ContextGraph: public multi-stage parallel DAG manager. */
 /*****************************************************************************/
@@ -1347,6 +1406,13 @@ mutable class ContextGraph private {
   private reconciledInSession: mutable Map<
     String,
     (?StageBuilder, Array<StageMountDep>, Bool, Int, Tick),
+  >,
+  private stageSources: mutable Map<String, Array<mutable TxContext ~> void>>,
+  private stageSinks: mutable Vector<StageFeedSink>,
+  private stageDispatchers: mutable Map<String, mutable FeedDispatcher>,
+  private pendingStageAcks: mutable Map<
+    String,
+    mutable Vector<mutable TxContext ~> void>,
   >,
   private mutable forcedRebases: SortedSet<String>,
   private mutable pendingRemovals: SortedSet<String>,
@@ -1375,8 +1441,125 @@ mutable class ContextGraph private {
       localSysCtx => None(),
       localSeqFloor => 1,
       reconciledInSession => mutable Map[],
+      stageSources => mutable Map[],
+      stageSinks => mutable Vector[],
+      stageDispatchers => mutable Map[],
+      pendingStageAcks => mutable Map[],
       forcedRebases => SortedSet[],
       pendingRemovals => SortedSet[],
+    }
+  }
+
+  readonly fun cachedStageSources(
+    id: String,
+  ): ?Array<mutable TxContext ~> void> {
+    this.stageSources.maybeGet(id)
+  }
+
+  mutable fun addSink(sink: StageFeedSink): void {
+    replaced = false;
+    for (i in Range(0, this.stageSinks.size())) {
+      cur = this.stageSinks[i];
+      if (cur.stageId == sink.stageId && cur.name == sink.name) {
+        this.stageSinks.set(i, sink);
+        !replaced = true;
+        break void
+      }
+    };
+    if (!replaced) {
+      this.stageSinks.push(sink)
+    };
+    dispatcher = this.stageDispatchers.getOrAdd(sink.stageId, () ->
+      mutable FeedDispatcher()
+    );
+    if (dispatcher.hasSubscription(sink.name)) {
+      dispatcher.unsubscribe(sink.name)
+    };
+    acksMap = this.pendingStageAcks;
+    sid = sink.stageId;
+    deliver = sink.onDeliver;
+    _ = dispatcher.subscribe(
+      sink.name,
+      sink.feeds,
+      DMSync(),
+      (snap, changedFeeds, tick) -> {
+        deliver(snap, changedFeeds, tick).each(ackFn -> {
+          vec = acksMap.getOrAdd(sid, () -> mutable Vector[]);
+          vec.push(ackFn)
+        })
+      },
+    )
+  }
+
+  private mutable fun deliverCommittedStageSinks(
+    snaps: readonly Map<String, Context>,
+  ): void {
+    if (this.stageSinks.isEmpty()) return void;
+    for (stageId => dispatcher in this.stageDispatchers) {
+      snaps.maybeGet(stageId).each(snap -> {
+        changedNow = snap.getChangedFeeds();
+        dispatcher.onCommit(snap);
+        for (sink in this.stageSinks) {
+          if (sink.stageId != stageId || !sink.durableCursor) continue;
+          cursorKey = `\0cursor:${sink.name}`;
+          lagging = mutable Vector<DirName>[];
+          for (feedName in sink.feeds) {
+            if (changedNow.contains(feedName)) continue;
+            snap.maybeGetFeedDir(feedName).each(feed -> {
+              hasPending = feed.watermarks.maybeGet(cursorKey) match {
+              | None() -> feed.hasChangesSince(Tick(0))
+              | Some(since) -> feed.hasChangesSince(since)
+              };
+              if (hasPending) {
+                lagging.push(feedName)
+              }
+            })
+          };
+          if (!lagging.isEmpty()) {
+            (sink.onDeliver)(
+              snap,
+              SortedSet::createFromItems(lagging),
+              snap.getTick(),
+            ).each(ackFn -> {
+              vec = this.pendingStageAcks.getOrAdd(stageId, () ->
+                mutable Vector[]
+              );
+              vec.push(ackFn)
+            })
+          }
+        }
+      })
+    }
+  }
+
+  private mutable fun flushPendingStageAcks(): void {
+    if (this.pendingStageAcks.isEmpty()) return void;
+    entries = this.pendingStageAcks.items()
+      .map(p -> (p.i0, p.i1.toArray()))
+      .collect(Array);
+    this.pendingStageAcks.clear();
+    for ((stageId, acks) in entries) {
+      if (acks.isEmpty()) continue;
+      if (this.durability.isPersistent()) {
+        slot = this.slotName(stageId);
+        commitSync = this.sync;
+        runAck = (ctx: mutable Context) -> {
+          tx = TxContext::create(ctx);
+          for (ack in acks) ack(tx);
+          ctx.update()
+        };
+        Unsafe.unsafe_untracked_call(untracked () ->
+          runNamedContext(slot, runAck, commitSync)
+        )
+      } else {
+        this.localStages.maybeGet(stageId).each(base -> {
+          ctx = base.mclone();
+          tx = TxContext::create(ctx);
+          for (ack in acks) ack(tx);
+          ctx.update();
+          this.localStages.set(stageId, ctx.clone())
+        })
+      }
     }
   }
 
@@ -2413,6 +2596,7 @@ mutable class ContextGraph private {
           isReconciled,
           commitId,
           freshLineageGen,
+          this.stageSources.maybeGet(id).default(Array[]),
         )
       });
 
@@ -2420,12 +2604,19 @@ mutable class ContextGraph private {
       prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
       waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
-        (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
+        (
+          String,
+          Context,
+          StageRunStats,
+          SysStageStateFile,
+          Array<() ~> void>,
+          Array<mutable TxContext ~> void>,
+        ),
       > = try {
         if (tasks.size() == 1 || workers == 1) {
           tasks.map(t -> {
-            (ctx, st, nextState, onCommit) = executeStageTask(t);
-            (t.spec.id, ctx, st, nextState, onCommit)
+            (ctx, st, nextState, onCommit, sources) = executeStageTask(t);
+            (t.spec.id, ctx, st, nextState, onCommit, sources)
           })
         } else {
           outcomes = parallelMapRun(
@@ -2448,7 +2639,7 @@ mutable class ContextGraph private {
             id = tasks[i].spec.id;
             res = outcomes[i].result.fromSome();
             of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-            (id, of.context, of.stats, of.nextState, of.onCommit)
+            (id, of.context, of.stats, of.nextState, of.onCommit, of.sources)
           })
         }
       } catch {
@@ -2496,11 +2687,12 @@ mutable class ContextGraph private {
         Telemetry.flush()
       };
 
-      for ((id, ctx, st, nextState, onCommit) in waveResults) {
+      for ((id, ctx, st, nextState, onCommit, sources) in waveResults) {
         workingSnaps.set(id, ctx);
         workingLineageGens.set(id, nextState.lineageGen);
         workingEditCounts.set(id, nextState.editCount);
         workingCommitIds.set(id, nextState.commitId);
+        this.stageSources.set(id, sources);
         statsOut.set(id, st);
         for (cb in onCommit) allOnCommit.push(cb);
         if (st.executed) {
@@ -2670,6 +2862,13 @@ mutable class ContextGraph private {
     this.!pendingRemovals = SortedSet[];
 
     for (cb in allOnCommit) cb();
+    if (!this.stageSinks.isEmpty()) {
+      try {
+        this.deliverCommittedStageSinks(workingSnaps)
+      } finally {
+        this.flushPendingStageAcks()
+      }
+    };
     Some(ContextGraphRunResult(statsOut.chill()))
   }
 
@@ -2756,6 +2955,7 @@ mutable class ContextGraph private {
       this.!localSysCtx = None()
     };
     this.reconciledInSession.clear();
+    this.stageSources.clear();
     this.!forcedRebases = SortedSet[];
     this.!pendingRemovals = SortedSet[]
   }
@@ -3928,6 +4128,7 @@ mutable class ContextGraphFork private {
   private workingEditCounts: mutable Map<String, Int>,
   private workingCommitIds: mutable Map<String, Int>,
   private stageRunSeqs: mutable Map<String, Int>,
+  private stageSources: mutable Map<String, Array<mutable TxContext ~> void>>,
   private mutable runSeqCounter: Int,
   private mutable mutatedStages: SortedSet<String>,
   private mutable nextLocalSeq: Int,
@@ -3960,6 +4161,7 @@ mutable class ContextGraphFork private {
     workingEditCounts = mutable Map<String, Int>[];
     workingCommitIds = mutable Map<String, Int>[];
     stageRunSeqs = mutable Map<String, Int>[];
+    stageSources = mutable Map<String, Array<mutable TxContext ~> void>>[];
     maxCommitId = 1;
     for (id in orderedStages) {
       workingSnaps.set(id, baseSnaps[id]);
@@ -3968,6 +4170,7 @@ mutable class ContextGraphFork private {
       cid = baseCommitIds[id];
       workingCommitIds.set(id, cid);
       stageRunSeqs.set(id, 0);
+      parent.cachedStageSources(id).each(srcs -> stageSources.set(id, srcs));
       if (cid >= maxCommitId) !maxCommitId = cid + 1
     };
     mutable static{
@@ -3991,6 +4194,7 @@ mutable class ContextGraphFork private {
       workingEditCounts,
       workingCommitIds,
       stageRunSeqs,
+      stageSources,
       runSeqCounter => 0,
       mutatedStages => SortedSet[],
       nextLocalSeq => maxCommitId,
@@ -4300,6 +4504,7 @@ mutable class ContextGraphFork private {
           true,
           commitId,
           0,
+          this.stageSources.maybeGet(id).default(Array[]),
         )
       });
 
@@ -4307,12 +4512,19 @@ mutable class ContextGraphFork private {
       prevWaveTelemId = if (telem) Telemetry.activeId() else 0;
       waveTelemId = if (telem) Telemetry.start("wave") else 0;
       waveResults: Array<
-        (String, Context, StageRunStats, SysStageStateFile, Array<() ~> void>),
+        (
+          String,
+          Context,
+          StageRunStats,
+          SysStageStateFile,
+          Array<() ~> void>,
+          Array<mutable TxContext ~> void>,
+        ),
       > = try {
         if (tasks.size() == 1 || workers == 1) {
           tasks.map(t -> {
-            (ctx, st, nextState, onCommit) = executeStageTask(t);
-            (t.spec.id, ctx, st, nextState, onCommit)
+            (ctx, st, nextState, onCommit, sources) = executeStageTask(t);
+            (t.spec.id, ctx, st, nextState, onCommit, sources)
           })
         } else {
           outcomes = parallelMapRun(
@@ -4333,7 +4545,7 @@ mutable class ContextGraphFork private {
             id = tasks[i].spec.id;
             res = outcomes[i].result.fromSome();
             of = StageOutcomeFile::type(res.writes[SID(id)][0]);
-            (id, of.context, of.stats, of.nextState, of.onCommit)
+            (id, of.context, of.stats, of.nextState, of.onCommit, of.sources)
           })
         }
       } catch {
@@ -4381,11 +4593,12 @@ mutable class ContextGraphFork private {
         Telemetry.flush()
       };
 
-      for ((id, ctx, st, nextState, onCommit) in waveResults) {
+      for ((id, ctx, st, nextState, onCommit, sources) in waveResults) {
         nextSnaps.set(id, ctx);
         nextGens.set(id, nextState.lineageGen);
         nextEdits.set(id, nextState.editCount);
         nextCommitIds.set(id, nextState.commitId);
+        this.stageSources.set(id, sources);
         statsOut.set(id, st);
         for (cb in onCommit) runOnCommit.push(cb);
         if (st.executed) {
