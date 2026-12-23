@@ -1016,10 +1016,11 @@ fun readElfSharedSymbolVersions(bytes: Array<UInt8>): Array<(String, ?String)> {
 // is not a thin archive.
 @debug
 @no_inline
-fun readThinArchiveMembers(
+fun parseThinArchiveMembersFromBytes(
   archivePath: String,
+  bytes: Array<UInt8>,
+  readMember: String -> ?Array<UInt8>,
 ): ?Array<(String, Array<UInt8>)> {
-  bytes = readFileBytes(archivePath);
   // Magic: "!<thin>\n" (8 bytes)
   if (
     bytes.size() < 8 ||
@@ -1100,22 +1101,33 @@ fun readThinArchiveMembers(
         } else {
           Path.join(dir, memberRel)
         };
-        FileSystem.stat(fullPath) match {
-        | Some(st) if (st.kind() == FKRegular()) -> void
-        | Some(_) ->
-          linkError(
-            `non-regular member '${memberRel}' (resolved to '${fullPath}') in thin archive '${archivePath}'`,
-          )
+        readMember(fullPath) match {
+        | Some(memberBytes) -> members.push((memberRel, memberBytes))
         | None() ->
           linkError(
             `missing member '${memberRel}' (resolved to '${fullPath}') in thin archive '${archivePath}'`,
           )
-        };
-        members.push((memberRel, readFileBytes(fullPath)))
+        }
       }
     }
   };
   Some(members.toArray())
+}
+
+fun readThinArchiveMembers(
+  archivePath: String,
+): ?Array<(String, Array<UInt8>)> {
+  bytes = readFileBytes(archivePath);
+  parseThinArchiveMembersFromBytes(archivePath, bytes, fullPath ->
+    FileSystem.stat(fullPath) match {
+    | Some(st) if (st.kind() == FKRegular()) -> Some(readFileBytes(fullPath))
+    | Some(_) ->
+      linkError(
+        `non-regular member '${fullPath}' in thin archive '${archivePath}'`,
+      )
+    | None() -> None()
+    }
+  )
 }
 
 // Parse a regular GNU/BSD archive (`!<arch>\n`) sequentially by member offset,
@@ -1123,10 +1135,10 @@ fun readThinArchiveMembers(
 // stored as `util.o`) without name-keyed collisions.
 @debug
 @no_inline
-fun readRegularArchiveMembers(
+fun parseRegularArchiveMembersFromBytes(
   archivePath: String,
+  bytes: Array<UInt8>,
 ): Array<(String, Array<UInt8>)> {
-  bytes = readFileBytes(archivePath);
   if (
     bytes.size() < 8 ||
     bytes[0].toInt() != 0x21 ||
@@ -1229,6 +1241,12 @@ fun readRegularArchiveMembers(
     !pos = nextPos
   };
   members.toArray()
+}
+
+fun readRegularArchiveMembers(
+  archivePath: String,
+): Array<(String, Array<UInt8>)> {
+  parseRegularArchiveMembersFromBytes(archivePath, readFileBytes(archivePath))
 }
 
 module end;
