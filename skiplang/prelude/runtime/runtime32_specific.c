@@ -688,6 +688,24 @@ int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
   return -38; /* -ENOSYS */
 }
 
+void SKIP_posix_quick_exit(int64_t code) {
+  SKIP_exit(code);
+}
+
+int64_t SKIP_posix_reap_child(int64_t pid, int64_t nohang,
+                              int64_t* status_out) {
+  (void)pid;
+  (void)nohang;
+  (void)status_out;
+  return -38; /* -ENOSYS */
+}
+
+int64_t SKIP_posix_set_nonblocking(int64_t fd, int64_t nonblocking) {
+  (void)fd;
+  (void)nonblocking;
+  return -38; /* -ENOSYS */
+}
+
 uint32_t SKIP_js_write(uint32_t fd, char* buf, uint32_t len);
 
 int64_t SKIP_posix_write(int64_t fd, char* buf, int64_t len) {

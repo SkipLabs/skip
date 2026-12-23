@@ -1147,4 +1147,59 @@ untracked fun udpRecvFrom(
   Success((payload, peerHost, peerPort))
 }
 
+@cpp_extern("SKIP_posix_fork")
+@no_alloc
+private untracked native fun rawFork(): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_quick_exit")
+@no_alloc
+untracked native fun quickExit(code: Int): void;
+
+@cpp_extern("SKIP_posix_reap_child")
+@no_alloc
+private untracked native fun rawReapChild(
+  pid: Int,
+  nohang: Int,
+  statusOut: mutable Array<Int>,
+): Int;
+
+@cpp_extern("SKIP_posix_set_nonblocking")
+@no_alloc
+private untracked native fun rawSetNonBlocking(fd: Int, nonblocking: Int): Int;
+
+@allow_tracked_call
+untracked fun fork(): Result<Int, IO.Error> {
+  pid = rawFork();
+  if (pid >= 0) Success(pid) else Failure(IO.Error(-pid))
+}
+
+// Wait for a child process (`waitpid`). Returns `Success(None())` when
+// `nohang` is true and the child is still running, or when `waitpid` reports
+// `ECHILD` (no matching child / already reaped).
+@allow_tracked_call
+untracked fun reapChild(
+  pid: Int = -1,
+  nohang: Bool = true,
+): Result<?(Int, WExitStatus), IO.Error> {
+  statusOut = Array::mfill(1, 0);
+  rv = rawReapChild(pid, if (nohang) 1 else 0, statusOut);
+  if (rv < 0) {
+    Failure(IO.Error(-rv))
+  } else if (rv == 0) {
+    Success(None())
+  } else {
+    Success(Some((rv, WExitStatus::create(statusOut[0]))))
+  }
+}
+
+@allow_tracked_call
+untracked fun setNonBlocking(
+  fd: Int,
+  nonBlocking: Bool,
+): Result<void, IO.Error> {
+  rc = rawSetNonBlocking(fd, if (nonBlocking) 1 else 0);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
 module end;

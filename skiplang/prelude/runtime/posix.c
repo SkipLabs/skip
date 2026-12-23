@@ -113,10 +113,10 @@ int64_t SKIP_posix_rmdir(char* path) {
 char* sk_create_string_option(char* str);
 char* sk_create_none_string_option(void);
 
-char* SKIP_posix_mkdtemp_with_err(char* template, int64_t* err_out) {
-  sk_string_check_c_safe(template);
-  size_t len = SKIP_String_byteSize(template);
-  if (len < 6 || memcmp(template + len - 6, "XXXXXX", 6) != 0) {
+char* SKIP_posix_mkdtemp_with_err(char* tmpl, int64_t* err_out) {
+  sk_string_check_c_safe(tmpl);
+  size_t len = SKIP_String_byteSize(tmpl);
+  if (len < 6 || memcmp(tmpl + len - 6, "XXXXXX", 6) != 0) {
     if (err_out != NULL) {
       *err_out = EINVAL;
     }
@@ -129,7 +129,7 @@ char* SKIP_posix_mkdtemp_with_err(char* template, int64_t* err_out) {
     }
     return sk_create_none_string_option();
   }
-  memcpy(copy, template, len);
+  memcpy(copy, tmpl, len);
   copy[len] = '\0';
   char* res = mkdtemp(copy);
   if (res == NULL) {
@@ -148,8 +148,8 @@ char* SKIP_posix_mkdtemp_with_err(char* template, int64_t* err_out) {
   return sk_create_string_option(sk_str);
 }
 
-char* SKIP_posix_mkdtemp(char* template) {
-  return SKIP_posix_mkdtemp_with_err(template, NULL);
+char* SKIP_posix_mkdtemp(char* tmpl) {
+  return SKIP_posix_mkdtemp_with_err(tmpl, NULL);
 }
 
 int64_t SKIP_posix_open_flags(int64_t read, int64_t write, int64_t append,
@@ -760,15 +760,15 @@ int64_t SKIP_posix_isatty(int64_t fd) {
   return (char)rv;
 }
 
-int64_t SKIP_posix_mkstemp(char* template) {
-  sk_string_check_c_safe(template);
-  size_t memsize = SKIP_String_byteSize(template) + 1;
+int64_t SKIP_posix_mkstemp(char* tmpl) {
+  sk_string_check_c_safe(tmpl);
+  size_t memsize = SKIP_String_byteSize(tmpl) + 1;
   char* copy = (char*)malloc(memsize);
   if (copy == NULL) {
     perror("malloc");
     exit(1);
   }
-  memcpy(copy, template, memsize);
+  memcpy(copy, tmpl, memsize);
 
   int rv = mkstemp(copy);
   if (rv == -1) {
@@ -1179,4 +1179,55 @@ int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
   peer_meta_out[0] = host_len;
   peer_meta_out[1] = peer_port;
   return (int64_t)n;
+}
+
+int64_t SKIP_posix_fork(void) {
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    return (int64_t)(-errno);
+  }
+  return (int64_t)pid;
+}
+
+void SKIP_posix_quick_exit(int64_t code) {
+  _exit((int)code);
+}
+
+int64_t SKIP_posix_reap_child(int64_t pid, int64_t nohang,
+                              int64_t* status_out) {
+  if ((int64_t)(pid_t)pid != pid) {
+    return (int64_t)(-EINVAL);
+  }
+  int opts = (nohang != 0) ? WNOHANG : 0;
+  int st = 0;
+  pid_t rv;
+  do {
+    rv = waitpid((pid_t)pid, &st, opts);
+  } while (rv == -1 && errno == EINTR);
+  if (rv < 0) {
+    if (errno == ECHILD) {
+      return 0;
+    }
+    return (int64_t)(-errno);
+  }
+  if (rv > 0 && status_out != NULL) {
+    status_out[0] = (int64_t)st;
+  }
+  return (int64_t)rv;
+}
+
+int64_t SKIP_posix_set_nonblocking(int64_t fd, int64_t nonblocking) {
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  int flags = fcntl((int)fd, F_GETFL, 0);
+  if (flags < 0) {
+    return (int64_t)(-errno);
+  }
+  int next = (nonblocking != 0) ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+  if (fcntl((int)fd, F_SETFL, next) < 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
 }
