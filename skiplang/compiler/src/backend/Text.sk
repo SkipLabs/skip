@@ -257,7 +257,15 @@ class Chunk(
   classAncestors: Array<String> = Array[],
   // Disassembly metadata for `--disasm-*` functions (`!skip.disasm`).
   disasm: ?DisasmEntry = None(),
+  // Native test registry metadata for `@test` / `@test_sharded` functions.
+  testEntry: ?TestRegistryEntry = None(),
 )
+
+class TestRegistryEntry(
+  name: String,
+  symbol: String,
+  kind: Int, // 0 = @test, 1 = @test_sharded
+) uses Orderable
 
 class ChunkFile(value: Chunk) extends SKStore.File
 

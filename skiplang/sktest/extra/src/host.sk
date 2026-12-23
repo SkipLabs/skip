@@ -114,15 +114,26 @@ untracked fun run_worker(flat_tests: Array<(String, Test)>): never {
     stderr_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
     Posix.dup2(stderr_file.fileno, IO.stderr().fileno);
 
-    res = runTestReclaimingObstack(
-      test,
-      TestResult{
-        name => test.name,
-        suite => testSuite,
-        file => test.file,
-        line => test.lineno,
-      },
-    );
+    traceDeps = Environ.varOpt("SKTEST_TRACE_DEPS").default("") == "1";
+    if (traceDeps) {
+      FileSystem.traceBegin()
+    };
+    traced = "";
+    res = try {
+      runTestReclaimingObstack(
+        test,
+        TestResult{
+          name => test.name,
+          suite => testSuite,
+          file => test.file,
+          line => test.lineno,
+        },
+      )
+    } finally {
+      if (traceDeps) {
+        !traced = FileSystem.traceEnd()
+      }
+    };
 
     flushStdout();
     _ = Posix.lseek(stdout_file.fileno, 0, Posix.SeekSet());
@@ -130,6 +141,7 @@ untracked fun run_worker(flat_tests: Array<(String, Test)>): never {
     !res = res with {
       stdout => stdout_file.read_to_string().fromSuccess(),
       stderr => stderr_file.read_to_string().fromSuccess(),
+      observedDeps => traced,
     };
 
     Posix.dup2(orig_stderr, IO.stderr().fileno);
@@ -448,6 +460,27 @@ untracked fun test_harness(
         "List the test suites (one per line) and exit, without running them",
       ),
     )
+    .arg(
+      Cli.Arg::string("reactive-db")
+        .long("reactive-db")
+        .about(
+          "Path to a persistent .db file for 1-Context-per-test reactive execution (overrides SKTEST_REACTIVE_DB)",
+        ),
+    )
+    .arg(
+      Cli.Arg::string("digests-file")
+        .long("digests-file")
+        .about(
+          "Path to a Suite.test=digest file driving invalidation in --reactive-db mode (overrides SKTEST_DIGESTS_FILE)",
+        ),
+    )
+    .arg(
+      Cli.Arg::string("reactive-slot")
+        .long("reactive-slot")
+        .about(
+          "Logical slot selector when multiple test binaries share one --reactive-db (overrides SKTEST_REACTIVE_SLOT)",
+        ),
+    )
     .help()
     .parseArgs();
 
@@ -554,13 +587,47 @@ untracked fun test_harness(
     }
   );
 
-  success = WorkQueue::create(
-    flat_tests,
-    work_queue,
-    njobs,
-    nshards,
-    reporters,
-  ).run();
+  reactiveDb = args.maybeGetString("reactive-db") match {
+  | Some(p) if (!p.isEmpty()) -> Some(p)
+  | _ ->
+    Environ.varOpt("SKTEST_REACTIVE_DB") match {
+    | Some(p) if (!p.isEmpty()) -> Some(p)
+    | _ -> None()
+    }
+  };
+  digestsFile = args.maybeGetString("digests-file") match {
+  | Some(p) if (!p.isEmpty()) -> Some(p)
+  | _ ->
+    Environ.varOpt("SKTEST_DIGESTS_FILE") match {
+    | Some(p) if (!p.isEmpty()) -> Some(p)
+    | _ -> None()
+    }
+  };
+
+  reactiveSlot = args.maybeGetString("reactive-slot") match {
+  | Some(s) if (!s.isEmpty()) -> s
+  | _ ->
+    Environ.varOpt("SKTEST_REACTIVE_SLOT") match {
+    | Some(s) if (!s.isEmpty()) -> s
+    | _ -> "default"
+    }
+  };
+
+  success = reactiveDb match {
+  | Some(dbPath) ->
+    run_reactive_harness(
+      flat_tests,
+      work_queue,
+      njobs,
+      nshards,
+      dbPath,
+      digestsFile,
+      reactiveSlot,
+      reporters,
+    )
+  | None() ->
+    WorkQueue::create(flat_tests, work_queue, njobs, nshards, reporters).run()
+  };
 
   reporters.each(r -> r.finish());
 

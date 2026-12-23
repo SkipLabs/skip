@@ -1,0 +1,247 @@
+module alias T = SKTest;
+
+module ReactiveApiTests;
+
+private fun bumpFile(path: String): void {
+  prev = if (FileSystem.exists(path)) {
+    FileSystem.readTextFile(path).trim().toInt()
+  } else {
+    0
+  };
+  FileSystem.writeTextFile(path, (prev + 1).toString())
+}
+
+private fun readFileInt(path: String): Int {
+  if (FileSystem.exists(path)) {
+    FileSystem.readTextFile(path).trim().toInt()
+  } else {
+    0
+  }
+}
+
+@test
+untracked fun test_api_env_var_surgical_invalidation_and_live_value(): void {
+  tmpDir = `/tmp/sktest-api-env-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  cMode = Path.join(tmpDir, "c_mode.txt");
+  cOther = Path.join(tmpDir, "c_other.txt");
+  seenMode = Path.join(tmpDir, "seen_mode.txt");
+  try {
+    suite = T.TestSuiteBuilder::create(`env_suite_${Ksuid::create()}`)
+      .test{
+        name => "test_mode",
+        envVars => Array["SKDB_MODE"],
+        run => tctx ~> {
+          bumpFile(cMode);
+          FileSystem.writeTextFile(seenMode, tctx.env("SKDB_MODE"))
+        },
+      }
+      .test{name => "test_other", run => _ ~> bumpFile(cOther)}
+      .build();
+
+    // 1. Cold run with SKDB_MODE=dev.
+    r1 = suite.run{
+      dbPath => Some(dbPath),
+      envOverrides => Map["SKDB_MODE" => "dev"],
+    };
+    T.expectEq(r1.passed, 2);
+    T.expectEq(readFileInt(cMode), 1);
+    T.expectEq(readFileInt(cOther), 1);
+    T.expectEq(FileSystem.readTextFile(seenMode).trim(), "dev");
+
+    // 2. Warm run with same SKDB_MODE=dev: 0 re-executions.
+    r2 = suite.run{
+      dbPath => Some(dbPath),
+      envOverrides => Map["SKDB_MODE" => "dev"],
+    };
+    T.expectEq(r2.passed, 2);
+    T.expectEq(readFileInt(cMode), 1);
+    T.expectEq(readFileInt(cOther), 1);
+
+    // 3. Change SKDB_MODE=release: ONLY test_mode re-runs and sees "release".
+    r3 = suite.run{
+      dbPath => Some(dbPath),
+      envOverrides => Map["SKDB_MODE" => "release"],
+    };
+    T.expectEq(r3.passed, 2);
+    T.expectEq(readFileInt(cMode), 2);
+    T.expectEq(readFileInt(cOther), 1);
+    T.expectEq(FileSystem.readTextFile(seenMode).trim(), "release")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun test_api_watch_dir_surgical_invalidation(): void {
+  tmpDir = `/tmp/sktest-api-dir-${Ksuid::create()}`;
+  watchedDir = Path.join(tmpDir, "watched");
+  _ = system(`mkdir -p "${watchedDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  cDir = Path.join(tmpDir, "c_dir.txt");
+  cStatic = Path.join(tmpDir, "c_static.txt");
+  try {
+    FileSystem.writeTextFile(Path.join(watchedDir, "a.sql"), "SELECT 1;");
+
+    suite = T.TestSuiteBuilder::create(`dir_suite_${Ksuid::create()}`)
+      .test{
+        name => "test_dir",
+        watchDirs => Array[watchedDir],
+        run => _ ~> bumpFile(cDir),
+      }
+      .test{name => "test_static", run => _ ~> bumpFile(cStatic)}
+      .build();
+
+    r1 = suite.run{dbPath => Some(dbPath)};
+    T.expectEq(r1.passed, 2);
+    T.expectEq(readFileInt(cDir), 1);
+    T.expectEq(readFileInt(cStatic), 1);
+
+    // Add a file to watchedDir -> ONLY test_dir re-runs.
+    FileSystem.writeTextFile(Path.join(watchedDir, "b.sql"), "SELECT 2;");
+    r2 = suite.run{dbPath => Some(dbPath)};
+    T.expectEq(r2.passed, 2);
+    T.expectEq(readFileInt(cDir), 2);
+    T.expectEq(readFileInt(cStatic), 1)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_api_managed_resources_tempdir_and_with_env_cleanup_on_failure(): void {
+  tmpDir = `/tmp/sktest-api-res-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  logPath = Path.join(tmpDir, "events.log");
+  tempDirRecorder = Path.join(tmpDir, "recorded_tempdir.txt");
+  envKey = `SKTEST_API_SCOPED_${Ksuid::create()}`;
+  try {
+    Environ.set_var(envKey, "orig");
+    suite = T.TestSuiteBuilder::create("res_suite")
+      .resource(
+        "r1",
+        () ~> {
+          FileSystem.appendTextFile(logPath, "acq:r1\n");
+          "handle-1"
+        },
+        h ~> FileSystem.appendTextFile(logPath, `rel:r1:${h}\n`),
+      )
+      .resource(
+        "r2",
+        () ~> {
+          FileSystem.appendTextFile(logPath, "acq:r2\n");
+          "handle-2"
+        },
+        h ~> FileSystem.appendTextFile(logPath, `rel:r2:${h}\n`),
+      )
+      .test{
+        name => "test_failing_with_resources",
+        resources => Array["r1", "r2"],
+        run => tctx ~> {
+          T.expectEq(tctx.resource("r1"), "handle-1");
+          T.expectEq(tctx.resource("r2"), "handle-2");
+          td = tctx.tempDir("sktest-api-td");
+          FileSystem.writeTextFile(tempDirRecorder, td);
+          T.expectTrue(FileSystem.exists(td));
+          tctx.onCleanup(() ~>
+            FileSystem.appendTextFile(logPath, "cleanup:ctx\n")
+          );
+          tctx.withEnv(Map[envKey => Some("overridden")], () -> {
+            T.expectEq(Environ.var(envKey), "overridden");
+            T.fail("intentional failure")
+          })
+        },
+      }
+      .build();
+
+    rep = suite.run{};
+    T.expectEq(rep.failed, 1);
+    T.expectEq(rep.passed, 0);
+
+    // Scoped env var restored despite exception.
+    T.expectEq(Environ.var(envKey), "orig");
+
+    // Temp dir removed despite exception.
+    recordedTd = FileSystem.readTextFile(tempDirRecorder).trim();
+    T.expectTrue(!FileSystem.exists(recordedTd));
+
+    // Resources & ctx cleanups released in strict LIFO order.
+    T.expectEq(
+      FileSystem.readTextFile(logPath),
+      "acq:r1\nacq:r2\ncleanup:ctx\nrel:r2:handle-2\nrel:r1:handle-1\n",
+    )
+  } finally {
+    Environ.remove_var(envKey);
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun test_api_runtime_fixture_and_depends_on_end_to_end(): void {
+  runId = Ksuid::create();
+  tmpDir = `/tmp/sktest-api-rt-${runId}`;
+  rtSlot = `rt_slot_${runId}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  cFix = Path.join(tmpDir, "c_fix.txt");
+  cStep1 = Path.join(tmpDir, "c_step1.txt");
+  cStep2 = Path.join(tmpDir, "c_step2.txt");
+  try {
+    makeSuite = (fixVer: String) ->
+      T.TestSuiteBuilder::create(`rt_suite_${runId}`)
+        .env("MODE", Some("fast"))
+        .fixture("schema", fixVer, v ~> {
+          bumpFile(cFix);
+          SKStore.StringFile(`schema:${v}`)
+        })
+        .test{
+          name => "step1",
+          fixtures => Array["schema"],
+          run => tctx ~> {
+            bumpFile(cStep1);
+            T.expectEq(tctx.env("MODE"), "fast");
+            s = SKStore.StringFile::type(tctx.fixture("schema")).value;
+            T.expectTrue(s.startsWith("schema:"))
+          },
+        }
+        .test{
+          name => "step2",
+          fixtures => Array["schema"],
+          dependsOn => Array["step1"],
+          run => _ ~> bumpFile(cStep2),
+        }
+        .build();
+
+    // Cold run via TestRuntime.
+    r1 = T.TestRuntime::run(makeSuite("v1"), Some(dbPath), Some(rtSlot));
+    T.expectEq(r1.passed, 2);
+    T.expectEq(readFileInt(cFix), 1);
+    T.expectEq(readFileInt(cStep1), 1);
+    T.expectEq(readFileInt(cStep2), 1);
+
+    // Warm run: 0 re-executions.
+    r2 = T.TestRuntime::run(makeSuite("v1"), Some(dbPath), Some(rtSlot));
+    T.expectEq(r2.passed, 2);
+    T.expectEq(readFileInt(cFix), 1);
+    T.expectEq(readFileInt(cStep1), 1);
+    T.expectEq(readFileInt(cStep2), 1);
+
+    // Bump fixture to v2 -> fixture + both dependent tests re-run.
+    r3 = T.TestRuntime::run(makeSuite("v2"), Some(dbPath), Some(rtSlot));
+    T.expectEq(r3.passed, 2);
+    T.expectEq(readFileInt(cFix), 2);
+    T.expectEq(readFileInt(cStep1), 2);
+    T.expectEq(readFileInt(cStep2), 2)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

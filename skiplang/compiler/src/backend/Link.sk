@@ -239,6 +239,7 @@ private class KeptChunkFile(
   virtualCallSlots: Array<String> = Array[],
   virtualImpls: Array<(String, String)> = Array[],
   classAncestors: Array<String> = Array[],
+  testEntry: ?T.TestRegistryEntry = None(),
 ) extends SKStore.File {
   static fun castFile(f: SKStore.File): KeptChunkFile {
     f match {
@@ -247,6 +248,10 @@ private class KeptChunkFile(
     }
   }
 }
+
+private class TestRegistryEntryFile(
+  entry: T.TestRegistryEntry,
+) extends SKStore.File
 
 // Per-symbol ordered outgoing references isolated from `ChunkLinks`/
 // `kept-closure` so call-order edits only dirty the affected lazy SCC hash.
@@ -492,6 +497,10 @@ private fun buildCodeSccGraph(
       | Some(e) if (e.flags.and(kFlagCodeHashed) != 0) ->
         roots.push(e.vtableSym)
       | _ -> void
+      };
+      f.testEntry match {
+      | Some(te) -> roots.push(te.symbol)
+      | None() -> void
       }
     }
   };
@@ -892,6 +901,7 @@ class ChunkLinks(
   virtualCallSlots: Array<String> = Array[],
   virtualImpls: Array<(String, String)> = Array[],
   classAncestors: Array<String> = Array[],
+  testEntry: ?T.TestRegistryEntry = None(),
 ) extends SKStore.File
 
 // The key of a chunk: a class or a function, never both. The two chunk
@@ -1222,7 +1232,195 @@ private fun sortedUniqueTypeCatalogEntries(
 
 // Collects the sorted kept chunks and emission notes of one unit from `byUnit`
 // (and `keptConstInits` for the support unit `""`).
-private fun collectUnitChunks(
+private fun sortedUniqueTestEntries(
+  context: mutable SKStore.Context,
+  keptTests: SKStore.EHandle<SKStore.SID, TestRegistryEntryFile>,
+): Array<T.TestRegistryEntry> {
+  byName = mutable UnorderedMap<String, T.TestRegistryEntry>[];
+  for (f in keptTests.getArray(context, SKStore.SID(kTestRegistryUnit))) {
+    byName.set(f.entry.name, f.entry)
+  };
+  byName.values().collect(Array).sorted()
+}
+
+private fun testRegistryStringGlobal(
+  sym: String,
+  s: String,
+  isWasm: Bool,
+): (String, String) {
+  bytes = s.utf8();
+  rawHash = s.hash().and(0xffffffff);
+  hash = if (rawHash >= 0x80000000) rawHash - 0x100000000 else rawHash;
+  first = if (isWasm) bytes.size() else hash;
+  second = if (isWasm) hash else bytes.size();
+  (
+    sym,
+    `${T.sym(sym)} = private unnamed_addr constant {i32, i32, [${bytes.size() +
+      1} x i8]} {i32 ${first}, i32 ${second}, [${bytes.size() +
+      1} x i8] c"${T.escapeBytes(bytes)}\\00"}, align 8`,
+  )
+}
+
+fun buildTestRegistryChunk(
+  entries: Array<T.TestRegistryEntry>,
+  isWasm: Bool,
+): T.Chunk {
+  n = entries.size();
+  regGlobals = mutable Vector<(String, String)>[];
+  regDecls = mutable Vector<(String, String)>[];
+  regDefines = Array[
+    "SKIP_test_registry_count",
+    "SKIP_test_registry_name",
+    "SKIP_test_registry_kind",
+    "SKIP_test_registry_call",
+    "SKIP_test_registry_call_sharded",
+  ];
+  idxTy = "i64";
+  body = if (n == 0) {
+    `
+define i64 @SKIP_test_registry_count() nounwind readonly {
+  ret i64 0
+}
+define ptr @SKIP_test_registry_name(i64 %idx) nounwind readonly {
+  ret ptr null
+}
+define i64 @SKIP_test_registry_kind(i64 %idx) nounwind readonly {
+  ret i64 0
+}
+define void @SKIP_test_registry_call(i64 %idx) uwtable {
+  ret void
+}
+define void @SKIP_test_registry_call_sharded(i64 %idx, i64 %sidx, i64 %scnt) uwtable {
+  ret void
+}
+`
+  } else {
+    entryTexts = mutable Vector<String>[];
+    for ((i, e) in entries.items()) {
+      nameSym = `sk.test_registry.name.${i}`;
+      regGlobals.push(testRegistryStringGlobal(nameSym, e.name, isWasm));
+      fnSig = if (e.kind == 1) {
+        `declare hidden void ${T.sym(e.symbol)}(i64, i64)`
+      } else {
+        `declare hidden void ${T.sym(e.symbol)}()`
+      };
+      regDecls.push((e.symbol, fnSig));
+      entryTexts.push(
+        `{ptr, i64, ptr} {ptr getelementptr inbounds (i8, ptr ${T.sym(
+          nameSym,
+        )}, i64 8), i64 ${e.kind}, ptr ${T.sym(e.symbol)}}`,
+      )
+    };
+    regGlobals.push(
+      (
+        "sk.test_registry.entries",
+        `@"sk.test_registry.entries" = private unnamed_addr constant [${n} x {ptr, i64, ptr}] [\n  ${entryTexts
+          .collect(Array)
+          .join(",\n  ")}\n], align 8`,
+      ),
+    );
+    `
+define i64 @SKIP_test_registry_count() nounwind readonly {
+  ret i64 ${n}
+}
+define ptr @SKIP_test_registry_name(${idxTy} %idx) nounwind readonly {
+  %p = getelementptr inbounds [${n} x {ptr, i64, ptr}], ptr @"sk.test_registry.entries", i64 0, i64 %idx, i32 0
+  %v = load ptr, ptr %p, align 8
+  ret ptr %v
+}
+define i64 @SKIP_test_registry_kind(${idxTy} %idx) nounwind readonly {
+  %p = getelementptr inbounds [${n} x {ptr, i64, ptr}], ptr @"sk.test_registry.entries", i64 0, i64 %idx, i32 1
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+define void @SKIP_test_registry_call(${idxTy} %idx) uwtable {
+  %p = getelementptr inbounds [${n} x {ptr, i64, ptr}], ptr @"sk.test_registry.entries", i64 0, i64 %idx, i32 2
+  %fn = load ptr, ptr %p, align 8
+  tail call void %fn()
+  ret void
+}
+define void @SKIP_test_registry_call_sharded(${idxTy} %idx, i64 %sidx, i64 %scnt) uwtable {
+  %p = getelementptr inbounds [${n} x {ptr, i64, ptr}], ptr @"sk.test_registry.entries", i64 0, i64 %idx, i32 2
+  %fn = load ptr, ptr %p, align 8
+  tail call void %fn(i64 %sidx, i64 %scnt)
+  ret void
+}
+`
+  };
+  T.Chunk(
+    Array[T.PText(body)],
+    regGlobals.toArray(),
+    regDecls.toArray(),
+    regDefines,
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    true,
+    kTestRegistryUnit,
+  )
+}
+
+fun buildTestRegistryHashesChunk(
+  context: mutable SKStore.Context,
+  entries: Array<T.TestRegistryEntry>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+): T.Chunk {
+  n = entries.size();
+  regGlobals = mutable Vector<(String, String)>[];
+  body = if (n == 0) {
+    `
+define i64 @SKIP_test_registry_hash(i64 %idx) nounwind readonly {
+  ret i64 0
+}
+`
+  } else {
+    hashTexts = mutable Vector<String>[];
+    for (e in entries) {
+      h = codeSccGraph.maybeGet(
+        context,
+        SKStore.SID("root:" + e.symbol),
+      ) match {
+      | Some(CodeSccRoot(sccKey, memberIdx)) ->
+        sccCodeHashes.get(context, SKStore.SID(sccKey)).nodeHashes[memberIdx]
+      | _ -> 0
+      };
+      hashTexts.push(`i64 ${h}`)
+    };
+    regGlobals.push(
+      (
+        "sk.test_registry.hashes",
+        `@"sk.test_registry.hashes" = private unnamed_addr constant [${n} x i64] [${hashTexts
+          .collect(Array)
+          .join(", ")}], align 8`,
+      ),
+    );
+    `
+define i64 @SKIP_test_registry_hash(i64 %idx) nounwind readonly {
+  %p = getelementptr inbounds [${n} x i64], ptr @"sk.test_registry.hashes", i64 0, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+`
+  };
+  T.Chunk(
+    Array[T.PText(body)],
+    regGlobals.toArray(),
+    Array[],
+    Array["SKIP_test_registry_hash"],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    Array[],
+    true,
+    kTestRegistryHashesUnit,
+  )
+}
+
+fun collectUnitChunks(
   context: mutable SKStore.Context,
   key: SKStore.SID,
   items: readonly Sequence<UnitKeptItem>,
@@ -1230,6 +1428,7 @@ private fun collectUnitChunks(
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  keptTests: SKStore.EHandle<SKStore.SID, TestRegistryEntryFile>,
   codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
   sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): (Array<T.Chunk>, Array<String>) {
@@ -1243,7 +1442,20 @@ private fun collectUnitChunks(
     .sortedBy(f ~> f.key)
     .map(f -> f.chunk);
   notes = chunks0.map(c -> c.notes).flatten().collect(Array);
-  chunks = if (key.value.startsWith(kTypeCatalogHashesUnitPrefix)) {
+  chunks = if (key.value == kTestRegistryUnit) {
+    entries = sortedUniqueTestEntries(context, keptTests);
+    Array[buildTestRegistryChunk(entries, link.isWasm)]
+  } else if (key.value == kTestRegistryHashesUnit) {
+    entries = sortedUniqueTestEntries(context, keptTests);
+    Array[
+      buildTestRegistryHashesChunk(
+        context,
+        entries,
+        codeSccGraph,
+        sccCodeHashes,
+      ),
+    ]
+  } else if (key.value.startsWith(kTypeCatalogHashesUnitPrefix)) {
     // Pure `i64` code-hash shard (ZERO vtable pointers, ZERO relocations!):
     // body edits touching closures recompile ONLY this tiny integer array.
     shard = key.value.stripPrefix(kTypeCatalogHashesUnitPrefix);
@@ -1488,7 +1700,8 @@ private fun assembleUnitFromChunks(
 ): String {
   isClassBucket =
     unitName.startsWith(kClassesUnitPrefix) ||
-    isTypeCatalogUnit(unitName);
+    isTypeCatalogUnit(unitName) ||
+    isTestRegistryUnit(unitName);
   unitPre = if (isClassBucket) {
     classUnitPreamble(link.preamble)
   } else {
@@ -1521,6 +1734,7 @@ fun assembleUnitText(
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  keptTests: SKStore.EHandle<SKStore.SID, TestRegistryEntryFile>,
   codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
   sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): (String, Array<String>) {
@@ -1532,6 +1746,7 @@ fun assembleUnitText(
     byUnit,
     keptConstInits,
     keptTypeCatalog,
+    keptTests,
     codeSccGraph,
     sccCodeHashes,
   );
@@ -1552,6 +1767,7 @@ fun computeUnitText(
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  keptTests: SKStore.EHandle<SKStore.SID, TestRegistryEntryFile>,
   codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
   sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): void {
@@ -1566,6 +1782,7 @@ fun computeUnitText(
     byUnit,
     keptConstInits,
     keptTypeCatalog,
+    keptTests,
     codeSccGraph,
     sccCodeHashes,
   );
@@ -1868,6 +2085,7 @@ fun linksOf(
         c.virtualCallSlots.sorted(),
         c.virtualImpls,
         c.classAncestors,
+        c.testEntry,
       ),
     )
   }
@@ -2091,6 +2309,8 @@ fun graph(
           .default(false);
         rootVals = mutable Vector<KeptChunkFile>[
           KeptChunkFile("", Array[], Array[]),
+          KeptChunkFile(kTestRegistryUnit, Array[], Array[]),
+          KeptChunkFile(kTestRegistryHashesUnit, Array[], Array[]),
         ];
         if (!isWasm) {
           for (s in Range(0, kTypeCatalogStaticShardCount)) {
@@ -2131,6 +2351,7 @@ fun graph(
                 c.virtualCallSlots,
                 c.virtualImpls,
                 c.classAncestors,
+                c.testEntry,
               ),
             ]
           } else {
@@ -2150,7 +2371,7 @@ fun graph(
   // Single 3-output pure fan-out from `keptClosure`: groups kept chunks by unit,
   // collects kept constant initializers, and extracts runtime type catalog
   // entries in one pass instead of 3 sibling scans.
-  (keptByUnit, keptConstInits, keptTypeCatalog) = mapToDirs(
+  (keptByUnit, keptConstInits, keptTypeCatalog, keptTests) = mapToDirs(
     keptClosure,
     context,
     out -> {
@@ -2168,6 +2389,11 @@ fun graph(
         SKStore.SID::keyType,
         TypeCatalogEntryFile::type,
         ReactiveModel.dirName("link", "typeCatalog"),
+      );
+      testSlot = out.add(
+        SKStore.SID::keyType,
+        TestRegistryEntryFile::type,
+        ReactiveModel.dirName("link", "testRegistry"),
       );
       out.map((_r, w, key, values) ~> {
         emitOne = (f: KeptChunkFile) -> {
@@ -2188,6 +2414,15 @@ fun graph(
             };
             w.set(catSlot, SKStore.SID(catUnit), TypeCatalogEntryFile(e))
           | None() -> void
+          };
+          f.testEntry match {
+          | Some(te) ->
+            w.set(
+              testSlot,
+              SKStore.SID(kTestRegistryUnit),
+              TestRegistryEntryFile(te),
+            )
+          | None() -> void
           }
         };
         key match {
@@ -2195,7 +2430,7 @@ fun graph(
         | _ -> emitOne(values.first)
         }
       });
-      (keptSlot.handle, constSlot.handle, catSlot.handle)
+      (keptSlot.handle, constSlot.handle, catSlot.handle, testSlot.handle)
     },
   );
   // Per-symbol body hash for incremental SCC transitive_code_hash (separate
@@ -2320,6 +2555,7 @@ fun graph(
         byUnit,
         keptConstInits,
         keptTypeCatalog,
+        keptTests,
         codeSccGraph,
         sccCodeHashes,
       )
@@ -2366,6 +2602,7 @@ fun graph(
         byUnit,
         keptConstInits,
         keptTypeCatalog,
+        keptTests,
         codeSccGraph,
         sccCodeHashes,
       );
@@ -2420,9 +2657,15 @@ const kTypeCatalogHashedShardCount: Int = 2;
 const kTypeCatalogUnitPrefix: String = "\n#type_catalog_";
 const kTypeCatalogHashedUnitPrefix: String = "\n#type_catalog_hashed_";
 const kTypeCatalogHashesUnitPrefix: String = "\n#type_catalog_hashes_";
+const kTestRegistryUnit: String = "\n#test_registry";
+const kTestRegistryHashesUnit: String = "\n#test_registry_hashes";
 
 fun isTypeCatalogUnit(unitName: String): Bool {
   unitName.startsWith(kTypeCatalogUnitPrefix)
+}
+
+fun isTestRegistryUnit(unitName: String): Bool {
+  unitName == kTestRegistryUnit || unitName == kTestRegistryHashesUnit
 }
 
 fun typeCatalogStaticShardOf(vtableSym: String): Int {
@@ -2602,7 +2845,7 @@ fun run(args: Array<String>, verbose: Bool): void {
 fun unitFileName(name: String): String {
   stem = if (name == "") {
     "support"
-  } else if (isTypeCatalogUnit(name)) {
+  } else if (isTypeCatalogUnit(name) || isTestRegistryUnit(name)) {
     name.stripPrefix("\n#")
   } else {
     src = sourceFileOfUnit(name);

@@ -1,0 +1,534 @@
+// Skapi-style declarative reactive test API built on top of `ReactiveTestGraph`.
+//
+// Pattern:
+//   TestSuiteBuilder ──► ReactiveTestSuite ──► TestRuntime
+//
+// Features:
+// - Declarative environment variables (`.env(...)` / per-test `envVars`):
+//   become reactive inputs in the `ContextGraph`, so changing an env var
+//   invalidates ONLY the tests that declared it.
+// - Declarative file & directory watches (`watchFiles`, `watchDirs`).
+// - Managed ephemeral resources (`resource`, `tctx.tempDir()`, `tctx.onCleanup`,
+//   `tctx.withEnv(...)`) guaranteed to release in LIFO order inside `finally`.
+// - Shared SKStore fixtures (`.fixture(...)`) & inter-test fail-fast `dependsOn`.
+
+module SKTest;
+
+class EnvVarSpec{name: String, defaultValue: ?String = None()}
+
+class ManagedResourceSpec{
+  name: String,
+  acquire: () ~> String,
+  release: (String) ~> void,
+}
+
+class DeclaredTestSpec{
+  name: String,
+  digest: String = "v1",
+  envVars: Array<String> = Array[],
+  watchFiles: Array<String> = Array[],
+  watchDirs: Array<String> = Array[],
+  fixtures: Array<String> = Array[],
+  resources: Array<String> = Array[],
+  dependsOn: Array<String> = Array[],
+  run: (mutable TestContext) ~> void,
+}
+
+mutable class TestContext private (
+  testId: String,
+  private resolvedEnv: Map<String, String>,
+  private fixturePayloads: Map<String, SKStore.File>,
+  private acquiredResources: Map<String, String>,
+  private cleanups: mutable Vector<() ~> void> = mutable Vector[],
+) {
+  static fun create(
+    testId: String,
+    resolvedEnv: Map<String, String>,
+    fixturePayloads: Map<String, SKStore.File>,
+    acquiredResources: Map<String, String>,
+  ): mutable TestContext {
+    mutable TestContext(testId, resolvedEnv, fixturePayloads, acquiredResources)
+  }
+
+  readonly fun env(name: String): String {
+    this.resolvedEnv.maybeGet(name) match {
+    | Some(v) -> v
+    | None() ->
+      invariant_violation(
+        `Test '${
+          this.testId
+        }' accessed undeclared env var '${name}' (declare it via .env() or envVars)`,
+      )
+    }
+  }
+
+  readonly fun envOpt(name: String): ?String {
+    this.resolvedEnv.maybeGet(name)
+  }
+
+  readonly fun fixture(name: String): SKStore.File {
+    this.fixturePayloads.maybeGet(name) match {
+    | Some(f) -> f
+    | None() ->
+      invariant_violation(
+        `Test '${this.testId}' accessed undeclared fixture '${name}'`,
+      )
+    }
+  }
+
+  readonly fun resource(name: String): String {
+    this.acquiredResources.maybeGet(name) match {
+    | Some(v) -> v
+    | None() ->
+      invariant_violation(
+        `Test '${this.testId}' accessed undeclared resource '${name}'`,
+      )
+    }
+  }
+
+  mutable fun onCleanup(fn: () ~> void): void {
+    this.cleanups.push(fn)
+  }
+
+  mutable fun tempDir(prefix: String = "sktest-res"): String {
+    dir = `/tmp/${prefix}-${Ksuid::create()}`;
+    _ = FileSystem.mkdirAll(dir);
+    captured = dir;
+    this.onCleanup(() ~> {
+      Posix.Popen::create{args => Array["rm", "-rf", "--", captured]} match {
+      | Success(proc) -> _ = proc.wait()
+      | Failure(_) -> void
+      }
+    });
+    dir
+  }
+
+  // Temporarily overrides process environment variables for the duration of
+  // `body`, restoring previous values (or removing newly added keys) in `finally`.
+  readonly fun withEnv<R>(
+    overrides: readonly Map<String, ?String>,
+    body: () -> R,
+  ): R {
+    saved = mutable Map<String, ?String>[];
+    for (k => vOpt in overrides) {
+      saved.set(k, Environ.varOpt(k));
+      vOpt match {
+      | Some(v) -> Environ.set_var(k, v)
+      | None() -> Environ.remove_var(k)
+      }
+    };
+    try {
+      body()
+    } finally {
+      for (k => prevOpt in saved) {
+        prevOpt match {
+        | Some(v) -> Environ.set_var(k, v)
+        | None() -> Environ.remove_var(k)
+        }
+      }
+    }
+  }
+
+  mutable fun runCleanups(): void {
+    // LIFO release order; run every cleanup even if one throws.
+    firstErr: ?Exception = None();
+    i = this.cleanups.size() - 1;
+    while (i >= 0) {
+      fn = this.cleanups[i];
+      try {
+        fn()
+      } catch {
+      | exn ->
+        if (firstErr.isNone()) {
+          !firstErr = Some(exn)
+        }
+      };
+      !i = i - 1
+    };
+    this.cleanups.clear();
+    firstErr.each(exn -> throw exn)
+  }
+}
+
+@allow_tracked_call
+private untracked fun computeWatchedDirTreeStamp(dir: String): String {
+  FileSystem.tryReadDirectory(dir) match {
+  | Failure(err) -> `<err:${err.code}>`
+  | Success(ents) ->
+    entries = ents.sorted();
+    entryStamps = mutable Vector<String>[];
+    for (e in entries) {
+      full = Path.join(dir, e);
+      FileSystem.lstat(full) match {
+      | None() -> entryStamps.push(`${e}:<missing>`)
+      | Some(lst) ->
+        meta = `${lst.mode}:${lst.size}:${lst.mtime}:${lst.ctime}:${lst.ino}`;
+        lst.kind() match {
+        | FKDirectory() ->
+          entryStamps.push(`${e}/[${computeWatchedDirTreeStamp(full)}]`)
+        | FKRegular() ->
+          FileSystem.tryReadTextFile(full) match {
+          | Success(content) ->
+            entryStamps.push(`${e}:${content.hash()}:${content.length()}`)
+          | Failure(err) ->
+            entryStamps.push(`${e}:${meta}:<unreadable:${err.code}>`)
+          }
+        | _ -> entryStamps.push(`${e}:<special:${meta}>`)
+        }
+      }
+    };
+    entryStamps.join(",")
+  }
+}
+
+@allow_tracked_call
+private untracked fun computeWatchedDirsStamp(dirs: Array<String>): String {
+  if (dirs.isEmpty()) return "";
+  parts = mutable Vector<String>[];
+  for (d in dirs) {
+    FileSystem.lstat(d) match {
+    | None() -> parts.push(`${d}=<missing>`)
+    | Some(lst) if (lst.kind() is FKDirectory()) ->
+      parts.push(`${d}=[${computeWatchedDirTreeStamp(d)}]`)
+    | Some(lst) ->
+      meta = `${lst.mode}:${lst.size}:${lst.mtime}:${lst.ctime}:${lst.ino}`;
+      parts.push(`${d}=<notdir:${meta}>`)
+    }
+  };
+  parts.join(";")
+}
+
+mutable class TestSuiteBuilder private (
+  name: String,
+  private suiteEnvs: mutable Map<String, EnvVarSpec> = mutable Map[],
+  private suiteWatchFiles: mutable Vector<String> = mutable Vector[],
+  private suiteWatchDirs: mutable Vector<String> = mutable Vector[],
+  private fixturesVec: mutable Vector<ReactiveFixtureSpec> = mutable Vector[],
+  private resourcesMap: mutable Map<
+    String,
+    ManagedResourceSpec,
+  > = mutable Map[],
+  private testsVec: mutable Vector<DeclaredTestSpec> = mutable Vector[],
+) {
+  static fun create(name: String): mutable TestSuiteBuilder {
+    mutable TestSuiteBuilder(name)
+  }
+
+  mutable fun env(
+    name: String,
+    defaultValue: ?String = None(),
+  ): mutable TestSuiteBuilder {
+    this.suiteEnvs.set(name, EnvVarSpec{name, defaultValue});
+    this
+  }
+
+  mutable fun watchFile(path: String): mutable TestSuiteBuilder {
+    this.suiteWatchFiles.push(path);
+    this
+  }
+
+  mutable fun watchDir(path: String): mutable TestSuiteBuilder {
+    this.suiteWatchDirs.push(path);
+    this
+  }
+
+  mutable fun fixture(
+    name: String,
+    version: String,
+    build: (String) ~> SKStore.File,
+  ): mutable TestSuiteBuilder {
+    this.fixturesVec.push(ReactiveFixtureSpec{name, version, build});
+    this
+  }
+
+  mutable fun resource(
+    name: String,
+    acquire: () ~> String,
+    release: (String) ~> void,
+  ): mutable TestSuiteBuilder {
+    this.resourcesMap.set(name, ManagedResourceSpec{name, acquire, release});
+    this
+  }
+
+  mutable fun test{
+    name: String,
+    digest: String = "v1",
+    envVars: Array<String> = Array[],
+    watchFiles: Array<String> = Array[],
+    watchDirs: Array<String> = Array[],
+    fixtures: Array<String> = Array[],
+    resources: Array<String> = Array[],
+    dependsOn: Array<String> = Array[],
+    run: (mutable TestContext) ~> void,
+  }: mutable TestSuiteBuilder {
+    this.testsVec.push(
+      DeclaredTestSpec{
+        name,
+        digest,
+        envVars,
+        watchFiles,
+        watchDirs,
+        fixtures,
+        resources,
+        dependsOn,
+        run,
+      },
+    );
+    this
+  }
+
+  readonly fun build(): ReactiveTestSuite {
+    ReactiveTestSuite{
+      name => this.name,
+      suiteEnvs => this.suiteEnvs.chill(),
+      suiteWatchFiles => this.suiteWatchFiles.toArray(),
+      suiteWatchDirs => this.suiteWatchDirs.toArray(),
+      fixtures => this.fixturesVec.toArray(),
+      resources => this.resourcesMap.chill(),
+      tests => this.testsVec.toArray(),
+    }
+  }
+}
+
+class ReactiveTestSuite{
+  name: String,
+  suiteEnvs: Map<String, EnvVarSpec>,
+  suiteWatchFiles: Array<String>,
+  suiteWatchDirs: Array<String>,
+  fixtures: Array<ReactiveFixtureSpec>,
+  resources: Map<String, ManagedResourceSpec>,
+  tests: Array<DeclaredTestSpec>,
+} {
+  private fun qualifyTestId(testName: String): String {
+    if (testName.contains(".")) testName else `${this.name}.${testName}`
+  }
+
+  private fun resolveEnvForTest(
+    test: DeclaredTestSpec,
+    envOverrides: readonly Map<String, String>,
+  ): Map<String, String> {
+    keys = mutable UnorderedSet<String>[];
+    for (k in this.suiteEnvs.keys()) {
+      keys.insert(k)
+    };
+    for (k in test.envVars) {
+      keys.insert(k)
+    };
+    resolved = mutable Map<String, String>[];
+    for (k in keys.collect(Array).sorted()) {
+      val = envOverrides.maybeGet(k) match {
+      | Some(v) -> v
+      | None() ->
+        Environ.varOpt(k) match {
+        | Some(v) -> v
+        | None() ->
+          this.suiteEnvs.maybeGet(k) match {
+          | Some(spec) -> spec.defaultValue.default("")
+          | None() -> ""
+          }
+        }
+      };
+      resolved.set(k, val)
+    };
+    resolved.chill()
+  }
+
+  fun run{
+    dbPath: ?String = None(),
+    slot: ?String = None(),
+    filter: ?String = None(),
+    envOverrides: readonly Map<String, String> = Map[],
+  }: ReactiveRunReport {
+    resolvedSlot = slot match {
+    | Some(s) if (!s.isEmpty()) -> s
+    | _ -> this.name
+    };
+    slotPrefix = `sktest_api_${resolvedSlot}_`;
+    resourcesMap = this.resources;
+
+    hasFilter = filter match {
+    | Some(f) if (!f.isEmpty()) -> true
+    | _ -> false
+    };
+    byQid = mutable Map[];
+    for (t in this.tests) {
+      byQid.set(this.qualifyTestId(t.name), t)
+    };
+    selectedSet = mutable UnorderedSet<String>[];
+    for (t in this.tests) {
+      qid = this.qualifyTestId(t.name);
+      keep = filter match {
+      | Some(f) if (!f.isEmpty()) -> qid.contains(f)
+      | _ -> true
+      };
+      if (keep) {
+        selectedSet.insert(qid)
+      }
+    };
+    // Include the transitive `dependsOn` closure of filtered tests so graph
+    // construction always has every upstream prerequisite stage.
+    neededSet = mutable UnorderedSet<String>[];
+    queue = mutable Vector<String>[];
+    for (qid in selectedSet) {
+      neededSet.insert(qid);
+      queue.push(qid)
+    };
+    qi = 0;
+    while (qi < queue.size()) {
+      cur = queue[qi];
+      !qi = qi + 1;
+      byQid.maybeGet(cur).each(tc -> {
+        for (dep in tc.dependsOn) {
+          depQid = this.qualifyTestId(dep);
+          if (!neededSet.contains(depQid) && byQid.containsKey(depQid)) {
+            neededSet.insert(depQid);
+            queue.push(depQid)
+          }
+        }
+      })
+    };
+
+    graphTests = mutable Vector<ReactiveTestSpec>[];
+    for (t in this.tests) {
+      qid = this.qualifyTestId(t.name);
+      if (!neededSet.contains(qid)) {
+        continue
+      };
+
+      resolvedEnv = this.resolveEnvForTest(t, envOverrides);
+      envParts = mutable Vector<String>[];
+      for (k in resolvedEnv.keys().collect(Array).sorted()) {
+        envParts.push(`${k}=${resolvedEnv[k]}`)
+      };
+      envStamp = envParts.join(";");
+
+      allWatchFiles = this.suiteWatchFiles.concat(t.watchFiles);
+      allWatchDirs = this.suiteWatchDirs.concat(t.watchDirs);
+      dirsStamp = computeWatchedDirsStamp(allWatchDirs);
+      combinedDigest = `${t.digest}|env:${envStamp}|dirs:${dirsStamp}`;
+
+      qualifiedDeps = t.dependsOn.map(d -> this.qualifyTestId(d));
+      reqResources = t.resources;
+      testRunFn = t.run;
+      capturedQid = qid;
+
+      graphTests.push(
+        ReactiveTestSpec{
+          id => qid,
+          digest => combinedDigest,
+          env => resolvedEnv,
+          watchedFiles => allWatchFiles,
+          fixtures => t.fixtures,
+          dependsOn => qualifiedDeps,
+          runWithEnv => Some((liveEnv, fixPayloads) ~> {
+            acquired = mutable Map<String, String>[];
+            acquiredOrder = mutable Vector<(String, String)>[];
+            try {
+              for (rname in reqResources) {
+                spec = resourcesMap.maybeGet(rname) match {
+                | Some(s) -> s
+                | None() ->
+                  invariant_violation(
+                    `Test '${capturedQid}' references undeclared resource '${rname}'`,
+                  )
+                };
+                handle = spec.acquire();
+                acquired.set(rname, handle);
+                acquiredOrder.push((rname, handle))
+              };
+              tctx = TestContext::create(
+                capturedQid,
+                liveEnv.chill(),
+                fixPayloads.chill(),
+                acquired.chill(),
+              );
+              try {
+                testRunFn(tctx)
+              } finally {
+                tctx.runCleanups()
+              }
+            } finally {
+              // Release all acquired suite resources in LIFO order even if one
+              // release throws, then rethrow the first release exception.
+              firstReleaseExn: ?Exception = None();
+              i = acquiredOrder.size() - 1;
+              while (i >= 0) {
+                (rname, handle) = acquiredOrder[i];
+                try {
+                  resourcesMap[rname].release(handle)
+                } catch {
+                | exn ->
+                  if (firstReleaseExn.isNone()) {
+                    !firstReleaseExn = Some(exn)
+                  }
+                };
+                !i = i - 1
+              };
+              firstReleaseExn.each(exn -> throw exn)
+            }
+          }),
+        },
+      )
+    };
+
+    fullReport = ReactiveTestGraph::run(
+      graphTests.toArray(),
+      this.fixtures,
+      dbPath,
+      slotPrefix,
+    );
+    if (!hasFilter) {
+      return fullReport
+    };
+    filteredResults = mutable Map<String, ReactiveTestResultFile>[];
+    passed = 0;
+    failed = 0;
+    skipped = 0;
+    for (qid => rec in fullReport.results) {
+      if (selectedSet.contains(qid)) {
+        filteredResults.set(qid, rec);
+        rec.outcome match {
+        | RTOPassed() -> !passed = passed + 1
+        | RTOFailed(_) -> !failed = failed + 1
+        | RTOSkipped(_) -> !skipped = skipped + 1
+        }
+      }
+    };
+    ReactiveRunReport{
+      results => filteredResults.chill(),
+      passed,
+      failed,
+      skipped,
+    }
+  }
+}
+
+class TestRuntime() {
+  static fun run(
+    suite: ReactiveTestSuite,
+    dbPath: ?String = None(),
+    slot: ?String = None(),
+    filter: ?String = None(),
+    envOverrides: readonly Map<String, String> = Map[],
+  ): ReactiveRunReport {
+    resolvedDb = dbPath match {
+    | Some(p) if (!p.isEmpty()) -> Some(p)
+    | _ ->
+      Environ.varOpt("SKTEST_REACTIVE_DB") match {
+      | Some(p) if (!p.isEmpty()) -> Some(p)
+      | _ -> None()
+      }
+    };
+    resolvedSlot = slot match {
+    | Some(s) if (!s.isEmpty()) -> Some(s)
+    | _ ->
+      Environ.varOpt("SKTEST_REACTIVE_SLOT") match {
+      | Some(s) if (!s.isEmpty()) -> Some(s)
+      | _ -> None()
+      }
+    };
+    suite.run{dbPath => resolvedDb, slot => resolvedSlot, filter, envOverrides}
+  }
+}
+
+module end;

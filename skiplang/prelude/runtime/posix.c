@@ -55,14 +55,356 @@ static void capture_pipe_unlock(void) {
 }
 #endif
 
+#include <pthread.h>
+
+static pthread_mutex_t fs_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_fs_trace_active = 0;
+static int g_fs_trace_overflow = 0;
+
+typedef struct {
+  char* path;
+  int is_dir;
+} sk_fs_trace_entry_t;
+
+static sk_fs_trace_entry_t* g_fs_trace_entries = NULL;
+static size_t g_fs_trace_len = 0;
+static size_t g_fs_trace_cap = 0;
+
+static char** g_fs_trace_created = NULL;
+static size_t g_fs_trace_created_len = 0;
+static size_t g_fs_trace_created_cap = 0;
+
+static void fs_trace_clear_locked(void) {
+  for (size_t i = 0; i < g_fs_trace_len; i++) {
+    free(g_fs_trace_entries[i].path);
+  }
+  free(g_fs_trace_entries);
+  g_fs_trace_entries = NULL;
+  g_fs_trace_len = 0;
+  g_fs_trace_cap = 0;
+
+  for (size_t i = 0; i < g_fs_trace_created_len; i++) {
+    free(g_fs_trace_created[i]);
+  }
+  free(g_fs_trace_created);
+  g_fs_trace_created = NULL;
+  g_fs_trace_created_len = 0;
+  g_fs_trace_created_cap = 0;
+  g_fs_trace_overflow = 0;
+}
+
+static int fs_trace_skip_path(const char* p) {
+  return strncmp(p, "/proc/", 6) == 0 || strncmp(p, "/sys/", 5) == 0 ||
+         strncmp(p, "/dev/", 5) == 0 || strcmp(p, "/dev") == 0;
+}
+
+static int fs_trace_make_abs_path(const char* path, char* out, size_t out_sz) {
+  if (path[0] == '/') {
+    size_t len = strlen(path);
+    if (len >= out_sz) return 0;
+    memcpy(out, path, len + 1);
+    return 1;
+  }
+  char cwd[PATH_MAX];
+  if (getcwd(cwd, sizeof(cwd)) == NULL) return 0;
+  int n = snprintf(out, out_sz, "%s/%s", cwd, path);
+  return n > 0 && (size_t)n < out_sz;
+}
+
+static void fs_trace_add_entry_locked(const char* path, int is_dir) {
+  for (size_t i = 0; i < g_fs_trace_len; i++) {
+    if (g_fs_trace_entries[i].is_dir == is_dir &&
+        strcmp(g_fs_trace_entries[i].path, path) == 0) {
+      return;
+    }
+  }
+  if (g_fs_trace_len == g_fs_trace_cap) {
+    size_t new_cap = g_fs_trace_cap == 0 ? 32 : g_fs_trace_cap * 2;
+    sk_fs_trace_entry_t* next = (sk_fs_trace_entry_t*)realloc(
+        g_fs_trace_entries, new_cap * sizeof(sk_fs_trace_entry_t));
+    if (next == NULL) {
+      g_fs_trace_overflow = 1;
+      return;
+    }
+    g_fs_trace_entries = next;
+    g_fs_trace_cap = new_cap;
+  }
+  char* dup = strdup(path);
+  if (dup == NULL) {
+    g_fs_trace_overflow = 1;
+    return;
+  }
+  g_fs_trace_entries[g_fs_trace_len].path = dup;
+  g_fs_trace_entries[g_fs_trace_len].is_dir = is_dir;
+  g_fs_trace_len++;
+}
+
+static void fs_trace_add_created_locked(const char* path) {
+  for (size_t i = 0; i < g_fs_trace_len; i++) {
+    if (strcmp(g_fs_trace_entries[i].path, path) == 0) {
+      // Do not suppress a dependency that was already observed before creation.
+      return;
+    }
+  }
+  for (size_t i = 0; i < g_fs_trace_created_len; i++) {
+    if (strcmp(g_fs_trace_created[i], path) == 0) {
+      return;
+    }
+  }
+  if (g_fs_trace_created_len == g_fs_trace_created_cap) {
+    size_t new_cap =
+        g_fs_trace_created_cap == 0 ? 16 : g_fs_trace_created_cap * 2;
+    char** next = (char**)realloc(g_fs_trace_created, new_cap * sizeof(char*));
+    if (next == NULL) {
+      g_fs_trace_overflow = 1;
+      return;
+    }
+    g_fs_trace_created = next;
+    g_fs_trace_created_cap = new_cap;
+  }
+  char* dup = strdup(path);
+  if (dup == NULL) {
+    g_fs_trace_overflow = 1;
+    return;
+  }
+  g_fs_trace_created[g_fs_trace_created_len++] = dup;
+}
+
+static int fs_trace_was_created_locked(const char* path) {
+  for (size_t i = 0; i < g_fs_trace_created_len; i++) {
+    if (strcmp(g_fs_trace_created[i], path) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int sk_fs_trace_is_active(void) {
+  return __atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED) != 0;
+}
+
+void sk_fs_trace_record(const char* path, int is_dir) {
+  if (__builtin_expect(!__atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED),
+                       1)) {
+    return;
+  }
+  if (path == NULL || path[0] == '\0') {
+    return;
+  }
+  int saved_errno = errno;
+  char abs_buf[PATH_MAX];
+  int has_abs = fs_trace_make_abs_path(path, abs_buf, sizeof(abs_buf));
+  char resolved[PATH_MAX];
+  const char* canon = realpath(path, resolved);
+  pthread_mutex_lock(&fs_trace_mutex);
+  if (!__atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED)) {
+    pthread_mutex_unlock(&fs_trace_mutex);
+    errno = saved_errno;
+    return;
+  }
+  if (!has_abs && canon == NULL) {
+    g_fs_trace_overflow = 1;
+    pthread_mutex_unlock(&fs_trace_mutex);
+    errno = saved_errno;
+    return;
+  }
+  if (has_abs && !fs_trace_skip_path(abs_buf)) {
+    fs_trace_add_entry_locked(abs_buf, is_dir);
+  }
+  if (canon != NULL && !fs_trace_skip_path(canon) &&
+      (!has_abs || strcmp(canon, abs_buf) != 0)) {
+    fs_trace_add_entry_locked(canon, is_dir);
+  }
+  pthread_mutex_unlock(&fs_trace_mutex);
+  errno = saved_errno;
+}
+
+void sk_fs_trace_record_created(const char* path) {
+  if (__builtin_expect(!__atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED),
+                       1)) {
+    return;
+  }
+  if (path == NULL || path[0] == '\0') {
+    return;
+  }
+  int saved_errno = errno;
+  char abs_buf[PATH_MAX];
+  int has_abs = fs_trace_make_abs_path(path, abs_buf, sizeof(abs_buf));
+  char resolved[PATH_MAX];
+  const char* canon = realpath(path, resolved);
+  pthread_mutex_lock(&fs_trace_mutex);
+  if (!__atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED)) {
+    pthread_mutex_unlock(&fs_trace_mutex);
+    errno = saved_errno;
+    return;
+  }
+  if (has_abs && !fs_trace_skip_path(abs_buf)) {
+    fs_trace_add_created_locked(abs_buf);
+  }
+  if (canon != NULL && !fs_trace_skip_path(canon) &&
+      (!has_abs || strcmp(canon, abs_buf) != 0)) {
+    fs_trace_add_created_locked(canon);
+  }
+  pthread_mutex_unlock(&fs_trace_mutex);
+  errno = saved_errno;
+}
+
+static size_t fs_trace_escaped_len(const char* s) {
+  size_t n = 0;
+  for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
+    if (*p == '\\' || *p == '\n' || *p == '\r' || *p == '\t') {
+      n += 2;
+    } else {
+      n += 1;
+    }
+  }
+  return n;
+}
+
+static size_t fs_trace_write_escaped(char* dst, const char* s) {
+  size_t pos = 0;
+  for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
+    if (*p == '\\') {
+      dst[pos++] = '\\';
+      dst[pos++] = '\\';
+    } else if (*p == '\n') {
+      dst[pos++] = '\\';
+      dst[pos++] = 'n';
+    } else if (*p == '\r') {
+      dst[pos++] = '\\';
+      dst[pos++] = 'r';
+    } else if (*p == '\t') {
+      dst[pos++] = '\\';
+      dst[pos++] = 't';
+    } else {
+      dst[pos++] = (char)*p;
+    }
+  }
+  return pos;
+}
+
+static int g_fs_trace_depth = 0;
+
+void sk_fs_trace_mark_overflow(void) {
+  if (!__atomic_load_n(&g_fs_trace_active, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  pthread_mutex_lock(&fs_trace_mutex);
+  if (g_fs_trace_depth > 0) {
+    g_fs_trace_overflow = 1;
+  }
+  pthread_mutex_unlock(&fs_trace_mutex);
+}
+
+void SKIP_fs_trace_begin(void) {
+  pthread_mutex_lock(&fs_trace_mutex);
+  if (g_fs_trace_depth == 0) {
+    fs_trace_clear_locked();
+    __atomic_store_n(&g_fs_trace_active, 1, __ATOMIC_RELEASE);
+  } else {
+    g_fs_trace_overflow = 1;
+  }
+  g_fs_trace_depth++;
+  pthread_mutex_unlock(&fs_trace_mutex);
+}
+
+char* SKIP_fs_trace_end(void) {
+  pthread_mutex_lock(&fs_trace_mutex);
+  if (g_fs_trace_depth <= 0) {
+    pthread_mutex_unlock(&fs_trace_mutex);
+    return sk_string_create("", 0);
+  }
+  g_fs_trace_depth--;
+  if (g_fs_trace_depth > 0) {
+    g_fs_trace_overflow = 1;
+    pthread_mutex_unlock(&fs_trace_mutex);
+    const char* marker = "X\toverflow\n";
+    return sk_string_create(marker, strlen(marker));
+  }
+  __atomic_store_n(&g_fs_trace_active, 0, __ATOMIC_RELEASE);
+  int overflow = g_fs_trace_overflow;
+  size_t total = 0;
+  if (!overflow) {
+    for (size_t i = 0; i < g_fs_trace_len; i++) {
+      struct stat st;
+      if (lstat(g_fs_trace_entries[i].path, &st) == 0 ||
+          !fs_trace_was_created_locked(g_fs_trace_entries[i].path)) {
+        total += 2 + fs_trace_escaped_len(g_fs_trace_entries[i].path) + 1;
+      } else {
+        free(g_fs_trace_entries[i].path);
+        g_fs_trace_entries[i].path = NULL;
+      }
+    }
+  }
+  char* buf = NULL;
+  size_t pos = 0;
+  if (!overflow && total > 0) {
+    buf = (char*)malloc(total + 1);
+    if (buf == NULL) {
+      overflow = 1;
+    } else {
+      for (size_t i = 0; i < g_fs_trace_len; i++) {
+        if (g_fs_trace_entries[i].path != NULL) {
+          buf[pos++] = g_fs_trace_entries[i].is_dir ? 'D' : 'F';
+          buf[pos++] = '\t';
+          pos += fs_trace_write_escaped(buf + pos, g_fs_trace_entries[i].path);
+          buf[pos++] = '\n';
+        }
+      }
+      buf[pos] = '\0';
+    }
+  }
+  fs_trace_clear_locked();
+  pthread_mutex_unlock(&fs_trace_mutex);
+  if (overflow) {
+    free(buf);
+    const char* marker = "X\toverflow\n";
+    return sk_string_create(marker, strlen(marker));
+  }
+  char* res = sk_string_create(buf != NULL ? buf : "", pos);
+  free(buf);
+  return res;
+}
+
+static int sk_open_track_created(const char* path, int oflag, mode_t mode,
+                                 int trace_active, int* existed_before) {
+  *existed_before = 0;
+  if (trace_active && (oflag & O_CREAT) && !(oflag & O_EXCL)) {
+    int fd = open(path, oflag | O_EXCL, mode);
+    if (fd != -1) {
+      return fd;
+    }
+    if (errno != EEXIST) {
+      return -1;
+    }
+    *existed_before = 1;
+  }
+  return open(path, oflag, mode);
+}
+
 int64_t SKIP_posix_open(char* path, int64_t oflag, int64_t mode) {
   sk_string_check_c_safe(path);
-  int fd = open(path, oflag, mode);
+  int trace_active = __atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED);
+  int existed_before = 0;
+  int fd = sk_open_track_created(path, (int)oflag, (mode_t)mode, trace_active,
+                                 &existed_before);
 
   if (fd == -1) {
+    int saved_errno = errno;
+    if ((oflag & O_ACCMODE) != O_WRONLY && !(oflag & O_CREAT) &&
+        !(oflag & O_TRUNC)) {
+      sk_fs_trace_record(path, 0);
+    }
+    errno = saved_errno;
     perror("open");
     fprintf(stderr, "Could not open file: %s\n", path);
     exit(EXIT_FAILURE);
+  }
+
+  if ((oflag & O_CREAT) && !existed_before) {
+    sk_fs_trace_record_created(path);
+  } else if ((oflag & O_ACCMODE) != O_WRONLY && !(oflag & O_TRUNC)) {
+    sk_fs_trace_record(path, 0);
   }
 
   return (int64_t)fd;
@@ -70,9 +412,19 @@ int64_t SKIP_posix_open(char* path, int64_t oflag, int64_t mode) {
 
 int64_t SKIP_posix_try_open(char* path, int64_t oflag, int64_t mode) {
   sk_string_check_c_safe(path);
-  int fd = open(path, (int)oflag, (mode_t)mode);
+  int trace_active = __atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED);
+  int existed_before = 0;
+  int fd = sk_open_track_created(path, (int)oflag, (mode_t)mode, trace_active,
+                                 &existed_before);
   if (fd == -1) {
-    return (int64_t)(-errno);
+    int saved_errno = errno;
+    sk_fs_trace_record(path, 0);
+    return (int64_t)(-saved_errno);
+  }
+  if ((oflag & O_CREAT) && !existed_before) {
+    sk_fs_trace_record_created(path);
+  } else if ((oflag & O_ACCMODE) != O_WRONLY && !(oflag & O_TRUNC)) {
+    sk_fs_trace_record(path, 0);
   }
   return (int64_t)fd;
 }
@@ -675,6 +1027,7 @@ char** create_argv(char* skargv) {
 
 int64_t SKIP_posix_spawnp_ex(char* skargv, char* skenvp, char* file_actionsp,
                              int64_t detach) {
+  sk_fs_trace_mark_overflow();
   if (skip_array_len(skargv) == 0) {
     return (int64_t)(-EINVAL);
   }
@@ -1182,6 +1535,7 @@ int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
 }
 
 int64_t SKIP_posix_fork(void) {
+  sk_fs_trace_mark_overflow();
   fflush(NULL);
   pid_t pid = fork();
   if (pid < 0) {

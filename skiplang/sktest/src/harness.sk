@@ -94,6 +94,7 @@ class Test{
   func: untracked () ~> void,
   file: String = "unknown",
   lineno: Int = -1,
+  codeHash: Int = 0,
 } {}
 
 class ShardedTest{
@@ -101,6 +102,7 @@ class ShardedTest{
   func: untracked Shard ~> void,
   file: String = "unknown",
   lineno: Int = -1,
+  codeHash: Int = 0,
 } {
   fun expand(nshards: Int): Array<Test> {
     count = max(1, nshards);
@@ -111,6 +113,7 @@ class ShardedTest{
           func => untracked () ~> this.func(Shard{index => 0, count => 1}),
           file => this.file,
           lineno => this.lineno,
+          codeHash => this.codeHash,
         },
       ]
     };
@@ -120,6 +123,7 @@ class ShardedTest{
         func => untracked () ~> this.func(Shard{index, count}),
         file => this.file,
         lineno => this.lineno,
+        codeHash => this.codeHash,
       }
     )
   }
@@ -202,6 +206,10 @@ untracked fun run_test(test: Test, res: TestResult): TestResult {
   }
 }
 
+// NOTE: Keep `#forEachFunction(@test)` / `#forEachFunction(@test_sharded)`
+// until the bootstrap `skc` emits `SKIP_test_registry_*` symbols; a follow-up
+// PR after the next bootstrap bump will switch `main()` directly to the native
+// compiler-emitted test registry.
 untracked fun main(): void {
   tests = mutable Map[];
   #forEachFunction (@test, #function, #functionName) {

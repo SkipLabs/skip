@@ -1,0 +1,100 @@
+// Persistent overlay-isolated test fixtures backed by a dedicated `.db` file
+// (separate from the compiler's `target/state.db`).
+//
+// `withFixture` runs `setup` once per `(name, version)` and persists the
+// resulting `SKStore.Context` inside the fixture's `ContextGraph` stage.
+// Every test invocation then runs against a zero-copy `Context::createOverlay`
+// over the frozen fixture snapshot, so mutations stay strictly local to that
+// test while expensive setup (e.g. schema/data seeding) is skipped on warm runs.
+
+module SKTest;
+
+private const kFixtureMetaDirName: SKStore.DirName = SKStore.DirName::create(
+  "/sktest/fixture/meta/",
+);
+
+private class FixtureMetaFile(version: String) extends SKStore.File
+
+// Runs `testFn` against a zero-copy `SKStore.Context::createOverlay` layered
+// over a cached fixture stage `fixture/<name>`.
+//
+// - `version`: change this stamp (e.g. hash of fixture SQL/config) to trigger
+//   a clean re-run of `setup`.
+// - `dbPath`: path to the dedicated `.db` file (e.g. `target/test-state.db`).
+//   When `None()`, falls back to `SKTEST_FIXTURE_DB` or an in-memory graph.
+fun withFixture<R>(
+  name: String,
+  setup: mutable SKStore.Context ~> void,
+  testFn: mutable SKStore.Context -> R,
+  version: String = "v1",
+  dbPath: ?String = None(),
+): R {
+  resolvedDb = dbPath match {
+  | Some(p) if (!p.isEmpty()) -> Some(p)
+  | _ ->
+    Environ.varOpt("SKTEST_FIXTURE_DB") match {
+    | Some(p) if (!p.isEmpty()) -> Some(p)
+    | _ -> None()
+    }
+  };
+
+  durability = resolvedDb match {
+  | Some(path) ->
+    parentDir = Path.dirname(path);
+    if (!parentDir.isEmpty() && !FileSystem.exists(parentDir)) {
+      _ = FileSystem.mkdirAll(parentDir)
+    };
+    SKStore.Persistent(path)
+  | None() -> SKStore.InMemory()
+  };
+
+  stageId = `fixture/${sanitizeStageToken(name)}@${sanitizeStageToken(
+    version,
+  )}`;
+  graph = SKStore.ContextGraph::create{durability, sync => false};
+  graph.addStageFun{
+    id => stageId,
+    build => (_, _) ~> void,
+    profile => SKStore.Balanced(),
+  };
+  ver = version;
+  _ = graph.run{
+    targets => Some(Array[stageId]),
+    inputs => Map[
+      stageId => (tx: mutable SKStore.TxContext) ~> {
+        ctx = tx.unsafeContext();
+        metaDir = if (
+          ctx.unsafeMaybeGetEagerDir(kFixtureMetaDirName).isSome()
+        ) {
+          SKStore.EHandle(
+            SKStore.IID::keyType,
+            FixtureMetaFile::type,
+            kFixtureMetaDirName,
+          )
+        } else {
+          ctx.mkdir(
+            SKStore.IID::keyType,
+            FixtureMetaFile::type,
+            kFixtureMetaDirName,
+            Array[],
+          )
+        };
+        curVerOpt = metaDir.unsafeMaybeGet(ctx, SKStore.IID(0)).map(f ->
+          f.version
+        );
+        if (curVerOpt != Some(ver)) {
+          setup(ctx);
+          metaDir.writeArray(ctx, SKStore.IID(0), Array[FixtureMetaFile(ver)])
+        }
+      },
+    ],
+  };
+
+  graph.readMany(Array[stageId], snaps -> {
+    baseCtx = snaps[stageId];
+    ov = SKStore.Context::createOverlay(baseCtx);
+    testFn(ov)
+  })
+}
+
+module end;

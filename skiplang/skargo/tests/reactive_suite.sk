@@ -1,0 +1,71 @@
+module alias T = SKTest;
+
+module SkargoReactiveSuite;
+
+fun buildUnitSuite(): T.ReactiveTestSuite {
+  T.TestSuiteBuilder::create("skargo_unit")
+    .test{
+      name => "SkargoCleanTests.test_clean_path_resolution",
+      run => _ ~> SkargoCleanTests.test_clean_path_resolution(),
+    }
+    .test{
+      name => "SkargoSkcoptDedupTests.test_skcopt_deduplicated_against_profile",
+      run => _ ~>
+        SkargoSkcoptDedupTests.test_skcopt_deduplicated_against_profile(),
+    }
+    .test{
+      name => "SkargoSkcoptDedupTests.test_skcopt_kept_when_profile_lacks_it",
+      dependsOn => Array[
+        "SkargoSkcoptDedupTests.test_skcopt_deduplicated_against_profile",
+      ],
+      run => _ ~>
+        SkargoSkcoptDedupTests.test_skcopt_kept_when_profile_lacks_it(),
+    }
+    .test{
+      name => "SkargoSkcoptDedupTests.test_resolve_mcpu_precedence",
+      run => _ ~> SkargoSkcoptDedupTests.test_resolve_mcpu_precedence(),
+    }
+    .test{
+      name => "SkargoSkcoptDedupTests.test_manifest_profile_mcpu",
+      dependsOn => Array["SkargoSkcoptDedupTests.test_resolve_mcpu_precedence"],
+      run => _ ~> SkargoSkcoptDedupTests.test_manifest_profile_mcpu(),
+    }
+    .test{
+      name => "SkargoSkcoptDedupTests.test_skcopt_one_shot_promoted_into_build_config",
+      dependsOn => Array[
+        "SkargoSkcoptDedupTests.test_skcopt_deduplicated_against_profile",
+      ],
+      run => _ ~>
+        SkargoSkcoptDedupTests.test_skcopt_one_shot_promoted_into_build_config(),
+    }
+    .build()
+}
+
+@test
+untracked fun test_skargo_unit_reactive_suite_cold_and_warm(): void {
+  tmpDir = `/tmp/sktest-skargo-reactive-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    dbPath = Runtime.persistentHeapPath().default(
+      Path.join(tmpDir, "test-state.db"),
+    );
+    slotName = `skargo_unit_${Ksuid::create()}`;
+    suite = buildUnitSuite();
+
+    // 1. Cold run: all 6 unit tests execute in their own SKStore.Context.
+    r1 = T.TestRuntime::run(suite, Some(dbPath), Some(slotName));
+    T.expectEq(r1.passed, 6);
+    T.expectEq(r1.failed, 0);
+    T.expectEq(r1.skipped, 0);
+
+    // 2. Warm run on the same persistent .db: 0 re-executions, all 6 cached.
+    r2 = T.TestRuntime::run(suite, Some(dbPath), Some(slotName));
+    T.expectEq(r2.passed, 6);
+    T.expectEq(r2.failed, 0);
+    T.expectEq(r2.skipped, 0)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;
