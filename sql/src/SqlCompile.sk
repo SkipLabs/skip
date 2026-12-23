@@ -215,14 +215,16 @@ mutable class Compiler{
   mutable corrExprs: mutable Vector<CGExpr> = mutable Vector[],
   mutable corrMap: mutable Map<CGExpr, Int> = mutable Map[],
   mutable ancestorFromSig: Int = 0,
+  txState: mutable SqlTxState = mutable SqlTxState{},
 } {
   static fun create(
     directMode: Bool,
     options: Options,
     pos: Int,
     params: Map<String, P.Value>,
+    txState: mutable SqlTxState,
   ): mutable this {
-    mutable static{directMode, options, pos, params}
+    mutable static{directMode, options, pos, params, txState}
   }
 
   mutable fun expandGroupBy(core: P.SelectCore): P.SelectCore {
@@ -901,7 +903,14 @@ mutable class Compiler{
         error(select.pos, "SELECT ... FROM VALUES ... not implemented.")
       };
       cselect = this.compileSelect(context, select, genSelectId(select), false);
-      selectDir = evalSelect(context, cselect, None());
+      selectDir = evalSelect(
+        context,
+        cselect,
+        None(),
+        Map[],
+        None(),
+        this.txState.snapshotNowState(),
+      );
       static::getDirDescr(
         context,
         (select.core as P.SelectCoreQuery _).params,
@@ -1347,21 +1356,14 @@ mutable class Compiler{
     | P.VString(s) -> CSExpr(CSLiteral(s))
     | P.VJSON(s) -> CJExpr(CJJSON(CSLiteral(s)))
     | P.VSeqNum(_isPositive, Some(varName)) ->
-      globals = context.getGlobal(GLOBALS) match {
-      | None() ->
-        error(this.pos, "Unknown local_sequence_number name " + varName)
-      | Some(file) -> Globals::type(file)
-      };
+      globals = this.txState.seqNums;
       if (!globals.containsKey(varName)) {
         error(this.pos, "Unknown local_sequence_number name " + varName)
       };
       CIExpr(CILiteral(globals[varName]))
     | P.VSeqNum(isPositive, None()) -> CIExpr(CISeqNum(isPositive))
     | P.VId(Some(varName)) ->
-      namedIDs = context.getGlobal(NAMEDIDS) match {
-      | None() -> error(this.pos, "Unknown id " + varName)
-      | Some(file) -> NamedIDs::type(file)
-      };
+      namedIDs = this.txState.namedIDs;
       if (!namedIDs.containsKey(varName)) {
         error(this.pos, "Unknown id " + varName)
       };
@@ -2142,7 +2144,7 @@ mutable class Compiler{
             }
           );
 
-          CSExpr(CSLiteral(callStrftime(this.pos, context, sargs)))
+          CSExpr(CSLiteral(callStrftime(this.pos, this.txState, sargs)))
         } else {
           sargs = args.map(arg ->
             this.compileExpr(context, arg) match {
@@ -2919,8 +2921,8 @@ mutable class Compiler{
     }
   }
 
-  readonly fun evalTimeFun(
-    context: mutable SKStore.Context,
+  mutable fun evalTimeFun(
+    _context: mutable SKStore.Context,
     fname: P.Name,
     args: Array<P.Expr>,
   ): P.Expr {
@@ -2932,7 +2934,7 @@ mutable class Compiler{
         | _ -> invariant_violation("Unexpected type")
         }
       );
-      P.VString(callStrftime(this.pos, context, sargs))
+      P.VString(callStrftime(this.pos, this.txState, sargs))
     | "date" ->
       if (args.size() < 1) {
         error(this.pos, "Missing arguments");

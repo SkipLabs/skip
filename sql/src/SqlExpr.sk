@@ -53,6 +53,7 @@ class ExprEvaluator(
   tables: Array<(DirDescr, ?Array<SKStore.KeyRange<SKStore.Key>>)>,
   up: ?ExprEvaluator,
   subDirs: Map<String, SKStore.DirName> = Map[],
+  nowState: SqlNowState = NowForbidden(),
 ) {
   fun toString(): String {
     inspect(this).toString()
@@ -70,7 +71,8 @@ class ExprEvaluator(
       if (context.unsafeMaybeGetEagerDir(candidate).isSome()) {
         candidate
       } else {
-        evalSelect(context, select, None(), this.subDirs).dirName
+        evalSelect(context, select, None(), this.subDirs, None(), this.nowState)
+          .dirName
       }
     };
     context.unsafeGetEagerDir(dirName)
@@ -115,6 +117,7 @@ class ExprEvaluator(
         Array[],
         None(),
         this.subDirs,
+        this.nowState,
       );
       passesHaving = havingOpt match {
       | None() -> true
@@ -430,8 +433,8 @@ class ExprEvaluator(
             }
           };
           ADef(
-            strftime(
-              context,
+            strftimeWithNow(
+              this.nowState,
               format,
               time,
               modifiers.map(m ->

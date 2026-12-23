@@ -141,23 +141,44 @@ mutable class DateTime(mutable date: SKDate.Calendar) {
 /* Get now. */
 /*****************************************************************************/
 
-fun forbidNow(context: mutable SKStore.Context): void {
-  context.setGlobal("NowForbidden", SKStore.BoolFile(true));
+/* Immutable snapshot of transaction time / purity for ExprEvaluator. */
+base class SqlNowState {
+  children =
+  | NowForbidden()
+  | NowFixed(cal: SKDate.Calendar)
 }
 
-fun getNow(context: mutable SKStore.Context): SKDate.Calendar {
-  context.getGlobal("NowForbidden") match {
-  | Some(SKStore.BoolFile(true)) ->
+/* Per-transaction ephemeral SQL state (replaces Context.globals). */
+mutable class SqlTxState{
+  mutable seqNums: Globals = Globals(),
+  mutable namedIDs: NamedIDs = NamedIDs(),
+  mutable now: ?SKDate.Calendar = None(),
+  mutable nowForbidden: Bool = false,
+} {
+  mutable fun snapshotNowState(): SqlNowState {
+    if (this.nowForbidden) {
+      NowForbidden()
+    } else {
+      NowFixed(getNow(this))
+    }
+  }
+}
+
+fun forbidNow(txState: mutable SqlTxState): void {
+  txState.!nowForbidden = true;
+}
+
+fun getNow(txState: mutable SqlTxState): SKDate.Calendar {
+  if (txState.nowForbidden) {
     errorEval("Cannot access 'now' in this context")
-  | _ -> void
   };
 
-  context.getGlobal("Now") match {
+  txState.now match {
   | None() ->
     now = SKDate.Calendar::current();
-    context.setGlobal("Now", SKDate.File(now));
+    txState.!now = Some(now);
     now
-  | Some(file) -> SKDate.File::type(file).value
+  | Some(cal) -> cal
   }
 }
 
@@ -173,11 +194,11 @@ base class TimeZone {
 
 fun callStrftime(
   pos: Int,
-  context: mutable SKStore.Context,
+  txState: mutable SqlTxState,
   sargs: Array<String>,
 ): String {
   if (sargs.size() < 2) error(pos, "missing arguments for strftime");
-  strftime(context, sargs[0], sargs[1], sargs.slice(2, sargs.size()))
+  strftime(txState, sargs[0], sargs[1], sargs.slice(2, sargs.size()))
 }
 
 /*****************************************************************************/
@@ -202,13 +223,16 @@ fun callStrftime(
  */
 /*****************************************************************************/
 
-fun parseFullDate(
-  context: mutable SKStore.Context,
+fun parseFullDateWithNow(
+  nowState: SqlNowState,
   str: String,
   tz: SKDate.TZKind,
 ): ?SKDate.Calendar {
   if (str == "now") {
-    return Some(getNow(context).deriveTimeZone(tz))
+    nowState match {
+    | NowForbidden() -> errorEval("Cannot access 'now' in this context")
+    | NowFixed(cal) -> return Some(cal.deriveTimeZone(tz))
+    }
   };
   str.toIntOption() match {
   | Some(time) -> Some(SKDate.Calendar::epoch(time * 1000, tz))
@@ -220,13 +244,42 @@ fun parseFullDate(
   }
 }
 
-fun strftime(
-  context: mutable SKStore.Context,
+fun parseFullDate(
+  txState: mutable SqlTxState,
+  str: String,
+  tz: SKDate.TZKind,
+): ?SKDate.Calendar {
+  if (str == "now") {
+    return Some(getNow(txState).deriveTimeZone(tz))
+  };
+  parseFullDateWithNow(NowForbidden(), str, tz)
+}
+
+fun strftimeWithNow(
+  nowState: SqlNowState,
   format: String,
   timeValue: String,
   modifiers: Array<String>,
 ): String {
-  optDateTime = parseFullDate(context, timeValue, SKDate.utc);
+  optDateTime = parseFullDateWithNow(nowState, timeValue, SKDate.utc);
+  optDateTime match {
+  | Some(dateTime) ->
+    dt = mutable DateTime(dateTime);
+    for (modifier in modifiers) {
+      dt.apply(modifier);
+    };
+    SKDate.format(format, dt.date)
+  | _ -> errorEval("Invalid date format")
+  }
+}
+
+fun strftime(
+  txState: mutable SqlTxState,
+  format: String,
+  timeValue: String,
+  modifiers: Array<String>,
+): String {
+  optDateTime = parseFullDate(txState, timeValue, SKDate.utc);
   optDateTime match {
   | Some(dateTime) ->
     dt = mutable DateTime(dateTime);
