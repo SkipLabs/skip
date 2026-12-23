@@ -36,6 +36,10 @@ private untracked native fun rawConnect(
   sniHost: String,
 ): Unsafe.RawStorage<Int>;
 
+@cpp_extern("SKIP_sktls_pending")
+@no_alloc
+private untracked native fun rawPending(ssl: Unsafe.RawStorage<Int>): Int;
+
 @cpp_extern("SKIP_sktls_read")
 @no_alloc
 private untracked native fun rawRead(
@@ -107,6 +111,14 @@ mutable class TlsStream(
       return Failure(IO.Error(5)) // EIO: TLS handshake failed
     };
     Success(mutable TlsStream(tcp, ssl, Some(ctx)))
+  }
+
+  readonly fun fileno(): Int {
+    this.tcp.fileno()
+  }
+
+  untracked readonly fun pending(): Int {
+    if (this.closed) 0 else rawPending(this.ssl)
   }
 
   untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error> {

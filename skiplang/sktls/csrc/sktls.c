@@ -445,6 +445,13 @@ static int64_t sktls_map_ssl_error(int err, int saved_errno, int is_read) {
   return (int64_t)(-EIO);
 }
 
+int64_t SKIP_sktls_pending(void* raw_ssl) {
+  if (raw_ssl == NULL) {
+    return 0;
+  }
+  return (int64_t)SSL_pending((SSL*)raw_ssl);
+}
+
 int64_t SKIP_sktls_read(void* raw_ssl, char* buf, int64_t len) {
   if (raw_ssl == NULL || len < 0 || (len > 0 && buf == NULL)) {
     return (int64_t)(-EINVAL);

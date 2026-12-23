@@ -1,0 +1,496 @@
+// Pure Skip HTTP/1.1 + HTTPS fetch client built on `sknet`, `sktls`, and `skurl`.
+// Supports binary responses (`Array<UInt8>`), `Transfer-Encoding: chunked`,
+// redirect following (301/302/303/307/308) with cross-origin `Authorization`
+// stripping, and custom TLS CA roots.
+
+module Skfetch;
+
+// Strongly-typed cancellation handle (POSIX pipe read fd) with double-close guard.
+mutable class CancelToken(
+  private fd: Int,
+  private mutable closed: Bool = false,
+) {
+  readonly fun fileno(): Int {
+    this.fd
+  }
+
+  readonly fun isClosed(): Bool {
+    this.closed
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      Posix.close(this.fd)
+    }
+  }
+}
+
+// Sender half of a cancellation channel; calling `cancel()` wakes any in-flight
+// `Skfetch.fetch` waiting in `Posix.poll` immediately via POLLHUP.
+mutable class CancelSender(
+  private fd: Int,
+  private mutable closed: Bool = false,
+) {
+  untracked mutable fun cancel(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      Posix.close(this.fd)
+    }
+  }
+}
+
+untracked fun createCancelChannel(): (
+  mutable CancelSender,
+  mutable CancelToken,
+) {
+  p = Posix.pipe();
+  (mutable CancelSender(p.input), mutable CancelToken(p.output))
+}
+
+private untracked fun isCancelTokenSignaled(tok: readonly CancelToken): Bool {
+  if (tok.isClosed()) return true;
+  pfds = mutable Array[Posix.Pollfd::create(tok.fileno())];
+  rc = Posix.poll(pfds, 0);
+  rc > 0 && pfds[0].revents.toInt() != 0
+}
+
+mutable class FetchOptions{
+  method: String = "GET",
+  headers: Map<String, String> = Map[],
+  body: Array<UInt8> = Array[],
+  maxRedirects: Int = 5,
+  maxBodyBytes: Int = 67108864,
+  // Global request deadline in milliseconds across all redirects (<= 0 disables timeout).
+  timeoutMs: Int = 30000,
+  // Optional cancellation token woken via `CancelSender.cancel()`.
+  cancel: ?readonly CancelToken = None(),
+  caPath: String = "",
+}
+
+private const kPollOutEvent: Int16 = Int16::truncate(4);
+
+// Wraps any `Sknet.Stream` with a `Posix.poll` read/write deadline and optional
+// `CancelToken` so slow/hanging servers fail with ETIMEDOUT (110) and
+// invalidated requests abort immediately with ECANCELED (125).
+private mutable class TimeoutStream(
+  private inner: mutable Sknet.Stream,
+  private fd: Int,
+  private deadlineMs: Int,
+  private cancel: ?readonly CancelToken,
+) extends Sknet.Stream {
+  private untracked readonly fun pollReady(
+    events: Int16,
+  ): Result<void, IO.Error> {
+    eintrRetries = 0;
+    loop {
+      rem = if (this.deadlineMs > 0) {
+        r = this.deadlineMs - Time.time_ms();
+        if (r <= 0) {
+          return Failure(IO.Error(110)) // ETIMEDOUT
+        };
+        r
+      } else {
+        -1
+      };
+      this.cancel match {
+      | Some(tok) ->
+        if (tok.isClosed()) {
+          return Failure(IO.Error(125)) // ECANCELED
+        };
+        pfds = mutable Array[
+          Posix.Pollfd::create(this.fd, events),
+          Posix.Pollfd::create(tok.fileno()),
+        ];
+        rc = Posix.poll(pfds, rem);
+        if (rc == 0) {
+          return Failure(IO.Error(110)) // ETIMEDOUT
+        };
+        if (rc < 0) {
+          if (eintrRetries < 16) {
+            !eintrRetries = eintrRetries + 1;
+            continue
+          };
+          return Failure(IO.Error(5)) // EIO
+        };
+        // Any non-zero revents on the cancel fd (including POLLNVAL) cancels.
+        if (pfds[1].revents.toInt() != 0) {
+          return Failure(IO.Error(125)) // ECANCELED
+        };
+        if (pfds[0].revents.toInt() != 0) {
+          return Success(void)
+        }
+      | None() ->
+        pfds = mutable Array[Posix.Pollfd::create(this.fd, events)];
+        rc = Posix.poll(pfds, rem);
+        if (rc == 0) {
+          return Failure(IO.Error(110)) // ETIMEDOUT
+        };
+        if (rc < 0) {
+          if (eintrRetries < 16) {
+            !eintrRetries = eintrRetries + 1;
+            continue
+          };
+          return Failure(IO.Error(5)) // EIO
+        };
+        if (pfds[0].revents.toInt() != 0) {
+          return Success(void)
+        }
+      }
+    }
+  }
+
+  untracked readonly fun pending(): Int {
+    this.inner.pending()
+  }
+
+  untracked mutable fun read(buf: mutable Array<UInt8>): Result<Int, IO.Error> {
+    if (this.deadlineMs > 0 || this.cancel.isSome()) {
+      if (this.deadlineMs > 0 && Time.time_ms() >= this.deadlineMs) {
+        return Failure(IO.Error(110)) // ETIMEDOUT
+      };
+      this.cancel match {
+      | Some(tok) if (isCancelTokenSignaled(tok)) ->
+        return Failure(IO.Error(125)) // ECANCELED
+      | _ -> void
+      };
+      // Skip polling the raw TCP fd if TLS already holds decrypted plaintext
+      // (SSL_pending > 0); otherwise poll until readable or canceled/timed out.
+      if (this.inner.pending() <= 0) {
+        this.pollReady(Int16::truncate(1))?
+      }
+    };
+    this.inner.read(buf)
+  }
+
+  untracked mutable fun writeAll(
+    bytes: readonly Bytes,
+  ): Result<void, IO.Error> {
+    if (this.deadlineMs > 0 || this.cancel.isSome()) {
+      this.pollReady(kPollOutEvent)?
+    };
+    this.inner.writeAll(bytes)
+  }
+
+  untracked mutable fun close(): void {
+    this.inner.close()
+  }
+}
+
+class FetchResponse{
+  status: Int,
+  reason: String,
+  headers: Map<String, String>,
+  body: Array<UInt8>,
+  finalUrl: String,
+} {
+  fun text(): Result<String, String> {
+    Sknet.safeFromUtf8(this.body) match {
+    | Success(s) -> Success(s)
+    | Failure(err) -> Failure(`response body is not valid UTF-8: ${err}`)
+    }
+  }
+}
+
+private fun urlHostString(u: SKUrl.Url): Result<String, String> {
+  u.host match {
+  | Some(SKUrl.Domain(name)) -> Success(name)
+  | Some(SKUrl.Ipv4(a, b, c, d)) ->
+    Success(`${a.toInt()}.${b.toInt()}.${c.toInt()}.${d.toInt()}`)
+  | Some(SKUrl.Ipv6(addr)) -> Success(addr)
+  | None() -> Failure(`URL '${u}' is missing a host`)
+  }
+}
+
+private fun urlPort(u: SKUrl.Url): Result<Int, String> {
+  u.port match {
+  | Some(p) -> Success(p)
+  | None() ->
+    SKUrl.defaultPortForScheme(u.scheme) match {
+    | Some(dp) -> Success(dp)
+    | None() -> Failure(`unsupported URL scheme '${u.scheme}'`)
+    }
+  }
+}
+
+private fun urlRequestTarget(u: SKUrl.Url): String {
+  pathPart = if (u.path.isEmpty()) "/" else u.path;
+  u.query match {
+  | Some(q) -> `${pathPart}?${q}`
+  | None() -> pathPart
+  }
+}
+
+private fun sameOrigin(a: SKUrl.Url, b: SKUrl.Url): Bool {
+  a.scheme.lowercase() == b.scheme.lowercase() &&
+    a.host == b.host &&
+    urlPort(a) == urlPort(b)
+}
+
+private fun isRedirectStatus(status: Int): Bool {
+  status == 301 ||
+    status == 302 ||
+    status == 303 ||
+    status == 307 ||
+    status == 308
+}
+
+private untracked fun fetchSingleHop(
+  u: SKUrl.Url,
+  method: String,
+  headers: Map<String, String>,
+  body: Array<UInt8>,
+  maxBodyBytes: Int,
+  deadlineMs: Int,
+  cancel: ?readonly CancelToken,
+  caPath: String,
+): Result<Sknet.HttpBinaryResponse, String> {
+  scheme = u.scheme.lowercase();
+  if (scheme != "http" && scheme != "https") {
+    return Failure(
+      `unsupported URL scheme '${u.scheme}' (expected http or https)`,
+    )
+  };
+  host = urlHostString(u)?;
+  port = urlPort(u)?;
+  target = urlRequestTarget(u);
+  normMethod = method.uppercase();
+
+  if (
+    !Sknet.isValidHttpToken(normMethod) ||
+    !Sknet.isValidRequestTarget(target) ||
+    !Sknet.isValidRequestTarget(host)
+  ) {
+    return Failure(`invalid HTTP request parameters for '${u}'`)
+  };
+
+  for (k => v in headers) {
+    if (!Sknet.isValidHttpToken(k) || !Sknet.isValidHeaderValue(v)) {
+      return Failure(`invalid HTTP header '${k}'`)
+    };
+    kl = k.lowercase();
+    if (kl == "transfer-encoding" || kl == "content-length") {
+      return Failure(`caller must not set '${k}' header`)
+    }
+  };
+
+  (rawStream, fd): (mutable Sknet.Stream, Int) = if (scheme == "https") {
+    s = Sktls.TlsStream::connect(
+      host,
+      port,
+      Sktls.TlsClientConfig{caPath},
+    ) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      return Failure(`TLS connect to ${host}:${port} failed: ${err}`)
+    };
+    (s, s.fileno())
+  } else {
+    s = Sknet.TcpStream::connect(host, port) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      return Failure(`TCP connect to ${host}:${port} failed: ${err}`)
+    };
+    (s, s.fileno())
+  };
+  stream: mutable Sknet.Stream = if (deadlineMs > 0 || cancel.isSome()) {
+    mutable TimeoutStream(rawStream, fd, deadlineMs, cancel)
+  } else {
+    rawStream
+  };
+
+  try {
+    buf = mutable Vector<String>[`${normMethod} ${target} HTTP/1.1\r\n`];
+    seen = mutable UnorderedSet<String>[];
+    hasHost = false;
+    hasConn = false;
+    for (k => v in headers) {
+      kl = k.lowercase();
+      if (seen.contains(kl)) continue;
+      seen.insert(kl);
+      if (kl == "host") !hasHost = true;
+      if (kl == "connection") !hasConn = true;
+      buf.push(`${k}: ${v}\r\n`)
+    };
+    if (!hasHost) {
+      defaultPort = SKUrl.defaultPortForScheme(scheme);
+      hostFormatted = if (host.contains(":") && !host.startsWith("[")) {
+        `[${host}]`
+      } else {
+        host
+      };
+      hostHeader = defaultPort match {
+      | Some(dp) if (dp == port) -> hostFormatted
+      | _ -> `${hostFormatted}:${port}`
+      };
+      buf.push(`Host: ${hostHeader}\r\n`)
+    };
+    if (!hasConn) {
+      buf.push("Connection: close\r\n")
+    };
+    if (
+      body.size() > 0 ||
+      normMethod == "POST" ||
+      normMethod == "PUT" ||
+      normMethod == "PATCH"
+    ) {
+      buf.push(`Content-Length: ${body.size()}\r\n`)
+    };
+    buf.push("\r\n");
+    stream.writeString(buf.toArray().join("")) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`HTTP write headers failed: ${err}`)
+    };
+    if (body.size() > 0) {
+      stream.writeAll(body.bytes()) match {
+      | Success _ -> void
+      | Failure(err) -> return Failure(`HTTP write body failed: ${err}`)
+      }
+    };
+
+    expectBody = normMethod != "HEAD";
+    interimCount = 0;
+    loop {
+      resp = Sknet.readHttpResponseBytes(
+        stream,
+        maxBodyBytes,
+        expectBody,
+      ) match {
+      | Success(r) -> r
+      | Failure(err) -> return Failure(`HTTP read response failed: ${err}`)
+      };
+      if (resp.status >= 100 && resp.status < 200 && resp.status != 101) {
+        !interimCount = interimCount + 1;
+        if (interimCount > 16) {
+          return Failure("too many 1xx interim HTTP responses")
+        };
+        continue
+      };
+      return Success(resp)
+    }
+  } finally {
+    stream.close()
+  }
+}
+
+// Fetch an HTTP or HTTPS URL, following up to `opts.maxRedirects` redirects
+// and returning raw binary bytes + final resolved URL.
+untracked fun fetch(
+  url: String,
+  opts: readonly FetchOptions = FetchOptions{},
+): Result<FetchResponse, String> {
+  curUrl = SKUrl.Url::parse(url) match {
+  | Success(u) -> u
+  | Failure(err) -> return Failure(`invalid URL '${url}': ${err}`)
+  };
+  curMethod = opts.method.uppercase();
+  curHeaders = opts.headers;
+  curBody = opts.body;
+  deadlineMs = if (opts.timeoutMs > 0) {
+    Time.time_ms() + opts.timeoutMs
+  } else {
+    0
+  };
+  hops = 0;
+
+  loop {
+    if (deadlineMs > 0 && Time.time_ms() >= deadlineMs) {
+      return Failure(`request timed out after ${opts.timeoutMs}ms`)
+    };
+    opts.cancel match {
+    | Some(tok) if (isCancelTokenSignaled(tok)) ->
+      return Failure("request canceled (ECANCELED)")
+    | _ -> void
+    };
+    resp = fetchSingleHop(
+      curUrl,
+      curMethod,
+      curHeaders,
+      curBody,
+      opts.maxBodyBytes,
+      deadlineMs,
+      opts.cancel,
+      opts.caPath,
+    )?;
+
+    if (isRedirectStatus(resp.status)) {
+      if (opts.maxRedirects <= 0) {
+        return Success(
+          FetchResponse{
+            status => resp.status,
+            reason => resp.reason,
+            headers => resp.headers,
+            body => resp.body,
+            finalUrl => curUrl.toString(),
+          },
+        )
+      };
+      if (hops >= opts.maxRedirects) {
+        return Failure(`too many redirects (max ${opts.maxRedirects})`)
+      };
+      loc = resp.headers.maybeGet("location") match {
+      | Some(l) if (!l.trim().isEmpty()) -> l.trim()
+      | _ ->
+        return Failure(`HTTP ${resp.status} redirect missing Location header`)
+      };
+      nextUrl = curUrl.resolve(loc) match {
+      | Success(u) -> u
+      | Failure(err) ->
+        return Failure(`invalid redirect Location '${loc}': ${err}`)
+      };
+      // Strip sensitive auth/origin headers when redirecting across origins.
+      if (!sameOrigin(curUrl, nextUrl)) {
+        filtered = mutable Map<String, String>[];
+        for (k => v in curHeaders) {
+          kl = k.lowercase();
+          if (
+            kl != "authorization" &&
+            kl != "proxy-authorization" &&
+            kl != "cookie" &&
+            kl != "host"
+          ) {
+            filtered.set(k, v)
+          }
+        };
+        !curHeaders = filtered.chill()
+      };
+      // RFC 9110 §15.4.4: 303 switches non-GET/HEAD to GET without body;
+      // 301/302 switch POST to GET without body. Strip stale Content-* headers.
+      if (
+        (resp.status == 303 && curMethod != "GET" && curMethod != "HEAD") ||
+        ((resp.status == 301 || resp.status == 302) && curMethod == "POST")
+      ) {
+        !curMethod = "GET";
+        !curBody = Array[];
+        cleaned = mutable Map<String, String>[];
+        for (k => v in curHeaders) {
+          kl = k.lowercase();
+          if (
+            kl != "content-type" &&
+            kl != "content-encoding" &&
+            kl != "content-language" &&
+            kl != "content-location"
+          ) {
+            cleaned.set(k, v)
+          }
+        };
+        !curHeaders = cleaned.chill()
+      };
+      !curUrl = nextUrl;
+      !hops = hops + 1;
+      continue
+    };
+
+    return Success(
+      FetchResponse{
+        status => resp.status,
+        reason => resp.reason,
+        headers => resp.headers,
+        body => resp.body,
+        finalUrl => curUrl.toString(),
+      },
+    )
+  }
+}
+
+module end;
