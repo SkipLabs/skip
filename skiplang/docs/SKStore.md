@@ -54,7 +54,7 @@ Always use typed `Handle` subclasses rather than untyped `Dir`:
 | Handle | Construction | Purpose |
 | --- | --- | --- |
 | `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, `getArrayFilter`, and `FeedHandle` observation. |
-| `FeedHandle<K, V>` | `FeedHandle::create(ctx, feedName, target)` | Versioned observation port & bounded delta journal over an `EagerDir` (`changesAfter` -> `FeedDelta` / `FeedReset`, `rebind`, durable `watermarks`, `FeedDispatcher`). |
+| `FeedHandle<K, V>` | `FeedHandle::create(ctx, feedName, target)` | Versioned observation port & bounded delta journal over an `EagerDir` (`changesAfter` -> `FeedDelta` / `FeedReset`, durable named cursors `cursor`/`pending`/`ack`/`removeCursor`, `rebind`, `watermarks`, `FeedDispatcher`). |
 | `MountHandle<K, V>` | `MountHandle::mount(targetCtx, mountName, sourceCtx, sourceFeed)` | Zero-copy read-only mount of another `Context`'s `FeedDir`: supports direct reads AND pushed reactive pipelines (`map`, `mapReduce`, `filter`) updated in `O(\|delta\|)` via `sync(...)`. |
 | `LazyMountHandle<K, V>` | `LazyMountHandle::mount(targetCtx, mountName, sourceCtx, sourceDir, ...)` | Zero-copy cross-`Context` mount of a producer `TLazyDir` (`LHandle`) with optional local `TLazyDir` overlay on miss (`sync`, `rebindSource`, `detach`, `unmount`, `unsafePeek`, `mergePureOverlay`). |
 | `ContextDir<K>` | `ContextDir::create(parentCtx, dirName, keyType)` | First-class directory of isolated child `Context`s with key-level native parallelism (`updateKeysParallel`), zero-copy `mountFeed`/`mountLazy`, `O(\|changedChildren\|)` `mapFeeds`, and `O(1)` teardown (`remove`). |
@@ -258,6 +258,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 ### Diffing (`FeedHandle` / `changesAfter`) & Purging
 
 - Attach a `FeedHandle<K, V>` (`FeedHandle::create(ctx, feedName, handle)`), capture **`startTick = context.getTick()` *before* writing inputs**, write inputs, call `context.update()`, then call `feed.changesAfter(context, startTick)` -> `FeedDelta(keys, tick)` | `FeedReset(tick)`.
+- For durable consumers across `state.db` reloads (e.g. disk sinks), use named cursors directly on `FeedHandle`: `feed.pending(ctx, "disk")` returns `FeedReset(tick)` (first sync or after journal eviction) or `FeedDelta(keys, tick)`, and `feed.ack(ctx, "disk", tick)` persists the watermark while `maxJournalKeys` still bounds journal growth even if a cursor is abandoned (`feed.removeCursor(ctx, "disk")` deletes it).
   - **Gotcha**: `changesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
   - If `startTick <= dir.tombLimit` (old tombstones were purged), `isReset` is `true` and `changedKeys` contains all live keys.
 - Purging runs automatically when delta entries exceed `fixedData.size()`, flattening delta `DMap`s into compact `FixedDataMap`s and dropping tombstones older than `purgeFrom` (default `tick - 1000`).
