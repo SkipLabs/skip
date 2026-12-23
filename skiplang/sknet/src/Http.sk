@@ -431,11 +431,18 @@ untracked fun writeHttpResponse(
   Success(void)
 }
 
-untracked fun readHttpResponse(
+class HttpBinaryResponse{
+  status: Int,
+  reason: String,
+  headers: Map<String, String>,
+  body: Array<UInt8>,
+}
+
+untracked fun readHttpResponseBytes(
   stream: mutable Stream,
   maxBodyBytes: Int = 10485760,
   expectBody: Bool = true,
-): Result<HttpResponse, IO.Error> {
+): Result<HttpBinaryResponse, IO.Error> {
   statusLine = stream.readLine()? match {
   | Some(l) -> l
   | None() -> return Failure(IO.Error(32))
@@ -500,8 +507,24 @@ untracked fun readHttpResponse(
       }
     }
   };
-  body = safeFromUtf8(bodyBytes)?;
-  Success(HttpResponse{status, reason, headers, body})
+  Success(HttpBinaryResponse{status, reason, headers, body => bodyBytes})
+}
+
+untracked fun readHttpResponse(
+  stream: mutable Stream,
+  maxBodyBytes: Int = 10485760,
+  expectBody: Bool = true,
+): Result<HttpResponse, IO.Error> {
+  bin = readHttpResponseBytes(stream, maxBodyBytes, expectBody)?;
+  body = safeFromUtf8(bin.body)?;
+  Success(
+    HttpResponse{
+      status => bin.status,
+      reason => bin.reason,
+      headers => bin.headers,
+      body,
+    },
+  )
 }
 
 untracked fun httpRequest(

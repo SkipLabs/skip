@@ -90,6 +90,12 @@ open mutable base class Stream {
   untracked mutable fun writeAll(bytes: readonly Bytes): Result<void, IO.Error>;
   untracked mutable fun close(): void;
 
+  // Number of decrypted/buffered bytes immediately readable without polling
+  // the underlying OS descriptor (overridden by TLS/buffered streams).
+  overridable untracked readonly fun pending(): Int {
+    0
+  }
+
   untracked mutable fun writeString(s: String): Result<void, IO.Error> {
     this.writeAll(s.bytes())
   }

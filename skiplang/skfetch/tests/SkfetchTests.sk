@@ -1,0 +1,237 @@
+module alias T = SKTest;
+
+module SkfetchTests;
+
+@test
+untracked fun testChunkedBinaryAndMultiHopRedirects(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  port = listener.port;
+
+  // Non-UTF-8 binary payload (proves binary-safe fetch without UTF-8 coercion).
+  binaryPayload = Array[
+    UInt8::truncate(0x1F),
+    UInt8::truncate(0x8B),
+    UInt8::truncate(0x08),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0x00),
+    UInt8::truncate(0xFE),
+  ];
+
+  pid = Posix.fork().fromSuccess();
+  if (pid == 0) {
+    // Serve 3 requests:
+    //   1. GET /start -> 301 relative redirect to /step2
+    //   2. GET /step2 -> 302 absolute redirect to http://127.0.0.1:<port>/blob
+    //   3. GET /blob  -> 200 Transfer-Encoding: chunked binary payload
+    for (_ in Range(0, 3)) {
+      conn = listener.accept() match {
+      | Success(c) -> c
+      | Failure _ -> exit(1)
+      };
+      try {
+        req = Sknet.readHttpRequest(conn) match {
+        | Success(Some(r)) -> r
+        | _ -> exit(2)
+        };
+        if (req.target == "/start") {
+          _ = conn.writeString(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: /step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          )
+        } else if (req.target == "/step2") {
+          _ = conn.writeString(
+            `HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port}/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+          )
+        } else if (req.target == "/blob") {
+          auth = req.headers.maybeGet("authorization").default("");
+          if (auth != "Bearer secret-tok") {
+            _ = conn.writeString(
+              "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+          } else {
+            // Send 6 bytes in 2 chunks: 2 bytes + 4 bytes.
+            _ = conn.writeString(
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n",
+            );
+            _ = conn.writeAll(binaryPayload.slice(0, 2).bytes());
+            _ = conn.writeString("\r\n4\r\n");
+            _ = conn.writeAll(binaryPayload.slice(2, 6).bytes());
+            _ = conn.writeString("\r\n0\r\n\r\n")
+          }
+        } else {
+          _ = conn.writeString(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          )
+        }
+      } finally {
+        conn.close()
+      }
+    };
+    listener.close();
+    exit(0)
+  };
+
+  listener.close();
+  try {
+    resp = Skfetch.fetch(
+      `http://127.0.0.1:${port}/start`,
+      Skfetch.FetchOptions{
+        headers => Map["Authorization" => "Bearer secret-tok"],
+      },
+    ).fromSuccess();
+    T.expectEq(resp.status, 200);
+    T.expectEq(resp.finalUrl, `http://127.0.0.1:${port}/blob`);
+    T.expectEq(resp.body, binaryPayload)
+  } finally {
+    _ = Posix.waitpid(pid)
+  }
+}
+
+@test
+untracked fun testRedirectLoopRejectedByMaxRedirects(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  port = listener.port;
+
+  pid = Posix.fork().fromSuccess();
+  if (pid == 0) {
+    for (_ in Range(0, 3)) {
+      conn = listener.accept() match {
+      | Success(c) -> c
+      | Failure _ -> exit(1)
+      };
+      try {
+        _ = Sknet.readHttpRequest(conn);
+        _ = conn.writeString(
+          "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+      } finally {
+        conn.close()
+      }
+    };
+    listener.close();
+    exit(0)
+  };
+
+  listener.close();
+  try {
+    Skfetch.fetch(
+      `http://127.0.0.1:${port}/loop`,
+      Skfetch.FetchOptions{maxRedirects => 2},
+    ) match {
+    | Failure(msg) -> T.expectTrue(msg.contains("too many redirects"))
+    | Success _ -> invariant_violation("expected redirect loop error")
+    }
+  } finally {
+    _ = Posix.waitpid(pid)
+  }
+}
+
+@test
+untracked fun testRequestTimeoutOnHangingServer(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  port = listener.port;
+
+  pid = Posix.fork().fromSuccess();
+  if (pid == 0) {
+    conn = listener.accept() match {
+    | Success(c) -> c
+    | Failure _ -> exit(1)
+    };
+    // Accept connection and intentionally hang without sending any response bytes.
+    _ = system("sleep 2");
+    conn.close();
+    listener.close();
+    exit(0)
+  };
+
+  listener.close();
+  try {
+    t0 = Time.time_ms();
+    Skfetch.fetch(
+      `http://127.0.0.1:${port}/hang`,
+      Skfetch.FetchOptions{timeoutMs => 150},
+    ) match {
+    | Failure(msg) ->
+      elapsed = Time.time_ms() - t0;
+      T.expectTrue(elapsed < 1500);
+      T.expectTrue(msg.contains("HTTP read response failed"))
+    | Success _ -> invariant_violation("expected timeout failure")
+    }
+  } finally {
+    _ = Posix.waitpid(pid)
+  }
+}
+
+@test
+untracked fun testCancelTokenAbortsInFlightRequest(): void {
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  port = listener.port;
+  (sender, token) = Skfetch.createCancelChannel();
+
+  // Child 1: hanging server (sleeps 3s without responding).
+  srvPid = Posix.fork().fromSuccess();
+  if (srvPid == 0) {
+    sender.cancel();
+    token.close();
+    conn = listener.accept() match {
+    | Success(c) -> c
+    | Failure _ -> exit(1)
+    };
+    _ = system("sleep 3");
+    conn.close();
+    listener.close();
+    exit(0)
+  };
+  listener.close();
+
+  // Child 2: triggers cancellation after 100ms.
+  cancelPid = Posix.fork().fromSuccess();
+  if (cancelPid == 0) {
+    token.close();
+    _ = system("sleep 0.1");
+    sender.cancel();
+    exit(0)
+  };
+  // Parent closes its copy of sender so POLLHUP fires when Child 2 calls sender.cancel().
+  sender.cancel();
+
+  try {
+    t0 = Time.time_ms();
+    Skfetch.fetch(
+      `http://127.0.0.1:${port}/slow`,
+      mutable Skfetch.FetchOptions{timeoutMs => 10000, cancel => Some(token)},
+    ) match {
+    | Failure(msg) ->
+      elapsed = Time.time_ms() - t0;
+      T.expectTrue(elapsed < 1500);
+      T.expectTrue(msg.contains("HTTP read response failed"))
+    | Success _ -> invariant_violation("expected cancellation failure")
+    }
+  } finally {
+    token.close();
+    // Double-close on CancelToken and CancelSender must be a safe no-op.
+    token.close();
+    sender.cancel();
+    _ = Posix.waitpid(cancelPid);
+    _ = Posix.waitpid(srvPid)
+  }
+}
+
+@test
+untracked fun testPreHopCancellationAbortsBeforeConnect(): void {
+  (sender, token) = Skfetch.createCancelChannel();
+  sender.cancel();
+  try {
+    // Port 1 is unreachable, but pre-hop cancel must abort before TCP connect.
+    Skfetch.fetch(
+      "http://127.0.0.1:1/never-reached",
+      mutable Skfetch.FetchOptions{timeoutMs => 5000, cancel => Some(token)},
+    ) match {
+    | Failure(msg) -> T.expectTrue(msg.contains("canceled"))
+    | Success _ -> invariant_violation("expected pre-hop cancellation")
+    }
+  } finally {
+    token.close()
+  }
+}
+
+module end;
