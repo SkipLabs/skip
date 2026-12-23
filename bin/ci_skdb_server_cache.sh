@@ -1,22 +1,34 @@
 #!/bin/bash
 #
-# ci_skdb_server_cache.sh — Buildkite cache key helper for the SKDB Kotlin/JVM
-# dev server fat jar (`sql/server/dev/build/libs/dev.jar`), used by `skdb-wasm`:
+# ci_skdb_server_cache.sh — Buildkite cache key helper for the pure-Skip
+# SKDB dev server (`sql/server-sk/target/host/release/skdb-server`), used by
+# `skdb-wasm`:
 #
-#   bin/ci_skdb_server_cache.sh key   print a fingerprint of sql/server inputs
-#                                     plus JDK / Gradle versions
-#
-# Covers everything `cd sql/server && gradle :dev:jar` reads: every tracked file
-# under `sql/server/` (excluding `sql/server/test/` and `sql/server/deploy/`),
-# `java -version`, and `gradle --version`.
+#   bin/ci_skdb_server_cache.sh key   print a fingerprint of sql/server-sk inputs
 
 set -euo pipefail
 
 key() {
+  local f
   {
-    git ls-files -s sql/server ':!sql/server/test' ':!sql/server/deploy'
-    java -version 2>&1 | head -n 2 || true
-    gradle --version 2>&1 | grep -E '^Gradle ' || true
+    git ls-files -s \
+      sql/server-sk ':!sql/server-sk/tests' \
+      skiplang/sknet ':!skiplang/sknet/tests' \
+      skiplang/prelude ':!skiplang/prelude/tests' \
+      sql/Makefile
+    for f in /usr/bin/skc /usr/bin/skargo; do
+      if [ -f "$f" ]; then sha256sum "$f"; else echo "missing: $f"; fi
+    done
+    find /usr/lib -maxdepth 1 \( -name '*.sklib' -o -name 'lib*.a' \) -type f -print0 \
+      | LC_ALL=C sort -z | xargs -0 -r sha256sum
+    clang --version 2>/dev/null | head -n 1 || true
+    ld.lld --version 2>/dev/null | head -n 1 || true
+    if [ "${SKARGO_ONE_SHOT:-}" = "1" ]; then
+      echo "one-shot=1"
+    else
+      echo "one-shot=0"
+    fi
+    uname -m
   } | sha256sum | cut -d' ' -f1
 }
 

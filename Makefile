@@ -246,7 +246,7 @@ test-mem-stress:
 run-dev-server: sql/target/host/dev/skdb build/init.sql
 	mkdir -p build
 	cp sql/target/host/dev/skdb build
-	(cd sql/server/dev && gradle --console plain run)
+	(cd sql/server-sk && skargo run --bin skdb-server)
 
 # useful for testing in a browser
 build/index.html: sql/js/index.html
