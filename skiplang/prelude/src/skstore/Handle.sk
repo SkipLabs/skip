@@ -692,6 +692,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     // prepare/recover/replay/exception ordering is deterministic (ascending
     // key) within each 256-key batch, while batches themselves run in LPT order.
     weight: ?((K, Array<V>) ~> Int) = None(),
+    minParallelKeys: Int = 1,
   ): EHandle<K2, V2> {
     invariant(
       workers >= 0 && workers <= 64,
@@ -755,6 +756,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       weight.map(w ->
         (key, values) ~> w(inputKeyType(key), values.map(inputType))
       ),
+      minParallelKeys,
     );
     EHandle(typeKey, type, dirName)
   }
@@ -1067,6 +1069,48 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       dirName,
       LambdaPureMapper(f, collect),
     ){rangeOpt, storage}
+  }
+
+  fun parallelMapPure<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: PureMapFun<K, V, K2, V2>,
+    workers: Int = 0,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    minParallelKeys: Int = 8,
+  ): EHandle<K2, V2> {
+    this.parallelMap(
+      typeKey,
+      type,
+      context,
+      dirName,
+      (reader, writer, key, values) ~> {
+        if (values.isEmpty()) return void;
+        readCtx = reader.readContext();
+        iter = values.values();
+        first = iter.next().fromSome();
+        f(
+          ReadContext::create(readCtx),
+          writer,
+          key,
+          mutable NonEmptyIterator(first, iter),
+        );
+        reader.recordContext(readCtx)
+      },
+      rangeOpt,
+      workers,
+      _ ~> true,
+      Some((ctx, writer, key, values) ~>
+        f(ReadContext::create(ctx), writer, key, values)
+      ),
+      None(),
+      None(),
+      false,
+      None(),
+      minParallelKeys,
+    )
   }
 
   fun mapPureWith<K2: Key, V2: File>(

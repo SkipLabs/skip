@@ -264,6 +264,7 @@ class ParallelMapper(
   recoverRow: ?ParallelRecoverFun = None(),
   retainWorkerArenas: Bool = false,
   weightRow: ?ParallelWeightFun = None(),
+  minParallelKeys: Int = 1,
 ) extends Mapper<Key, File> {
   fun map(
     _context: mutable Context,
@@ -310,6 +311,15 @@ class ParallelMapper(
     };
     rawSelected = keys.filter(this.select);
     if (rawSelected.isEmpty()) return this.serialMapper();
+    if (
+      this.serial.isSome() &&
+      this.prepareRow.isNone() &&
+      this.recoverRow.isNone() &&
+      this.minParallelKeys > 1 &&
+      (this.workers == 1 || rawSelected.size() < this.minParallelKeys)
+    ) {
+      return this.serialMapper()
+    };
     useWeights = this.weightRow.isSome() && !parent.isPurgedTransient();
     selected = if (useWeights && !preOrdered && rawSelected.size() > 1) {
       weighted = mutable Vector<(Int, Int, Key)>[];
