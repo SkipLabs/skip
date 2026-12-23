@@ -24,7 +24,15 @@ fun buildTailFilter(
   filter = tailSpec.filter match {
   | None() -> replicationFilter
   | Some(strCond) ->
-    compiler = SKDB.Compiler::create(false, options, 0, tailSpec.params);
+    tailTxState = mutable SqlTxState{};
+    forbidNow(tailTxState);
+    compiler = SKDB.Compiler::create(
+      false,
+      options,
+      0,
+      tailSpec.params,
+      tailTxState,
+    );
     ast = P.Parser::create(strCond).parseExpr();
     compilerContext = context.mclone();
     _ = compiler.compileFrom(
@@ -47,7 +55,13 @@ fun buildTailFilter(
           print_error("Unexpected table entry type");
           skipExit(2)
         };
-        evaluator = SKDB.ExprEvaluator(Array[inputRow], Array[], None());
+        evaluator = SKDB.ExprEvaluator(
+          Array[inputRow],
+          Array[],
+          None(),
+          Map[],
+          NowForbidden(),
+        );
 
         evaluator.evalCIExpr(mcontext, e) match {
         | SKDB.ASuccess() -> unexpectedSideEffect()

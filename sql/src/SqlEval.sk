@@ -169,6 +169,7 @@ fun computeInsert(
   valuesArray: Array<Array<P.Expr>>,
   table: DirDescr,
   repeat: Int = 1,
+  txState: mutable SqlTxState = mutable SqlTxState{},
 ): Array<RowValues> {
   valuesArray.map(vals -> {
     values = vals.mapWithIndex((idx, expr) -> {
@@ -196,9 +197,18 @@ fun computeInsert(
         table.schema,
         schemaIdx,
         val,
+        txState,
       )
     });
-    computeInsertRow(context, pos, columnParamsOpt, values, table, repeat)
+    computeInsertRow(
+      context,
+      pos,
+      columnParamsOpt,
+      values,
+      table,
+      repeat,
+      txState,
+    )
   })
 }
 
@@ -209,6 +219,7 @@ fun computeInsertRow(
   values: Array<?CValue>,
   table: DirDescr,
   repeat: Int = 1,
+  txState: mutable SqlTxState = mutable SqlTxState{},
 ): RowValues {
   schema = table.schema;
   schemaSize = schema.size();
@@ -253,7 +264,7 @@ fun computeInsertRow(
         } else {
           error(pos, "Missing value for column: " + tyDescr.name);
         }
-      | Some(P.CCDefault{expr}) -> evaluateDefault(context, expr)
+      | Some(P.CCDefault{expr}) -> evaluateDefault(context, expr, txState)
       };
       result![table.cols[tyDescr.name]] = value;
     };
@@ -275,6 +286,7 @@ fun valueToCValue(
   schema: Array<P.ColumnDefinition>,
   idx: Int,
   val: P.Value,
+  txState: mutable SqlTxState = mutable SqlTxState{},
 ): ?CValue {
   if (idx >= schema.size()) {
     error(pos, "Too many columns defined");
@@ -313,16 +325,12 @@ fun valueToCValue(
       if (!inTransaction) {
         error(pos, "named id can only be used in a transaction");
       };
-      globals = context.getGlobal(GLOBALS) match {
-      | None() -> Globals()
-      | Some(file) -> Globals::type(file)
-      };
+      globals = txState.seqNums;
       globals.maybeGet(varName) match {
       | None() ->
         id = SKStore.genSym(0);
         if (!isPositive) !id = -id;
-        !globals = globals.set(varName, id);
-        context.setGlobal(GLOBALS, globals);
+        txState.!seqNums = globals.set(varName, id);
         Some(CInt(id))
       | Some(id) -> Some(CInt(id))
       }
@@ -367,15 +375,11 @@ fun valueToCValue(
       if (!inTransaction) {
         error(pos, "named id can only be used in a transaction");
       };
-      namedIDs = context.getGlobal(NAMEDIDS) match {
-      | None() -> NamedIDs()
-      | Some(file) -> NamedIDs::type(file)
-      };
+      namedIDs = txState.namedIDs;
       namedIDs.maybeGet(varName) match {
       | None() ->
         id = Ksuid::create().toString();
-        !namedIDs = namedIDs.set(varName, id);
-        context.setGlobal(NAMEDIDS, namedIDs);
+        txState.!namedIDs = namedIDs.set(varName, id);
         Some(CString(id))
       | Some(id) -> Some(CString(id))
       }
@@ -385,17 +389,17 @@ fun valueToCValue(
       if (inTransaction) {
         error(pos, "CURRENT_TIME cannot be used in a transaction")
       };
-      Some(CString(strftime(context, "%H:%M:%S", "now", Array[])))
+      Some(CString(strftime(txState, "%H:%M:%S", "now", Array[])))
     | P.VCurrentDate() ->
       if (inTransaction) {
         error(pos, "CURRENT_DATE cannot be used in a transaction")
       };
-      Some(CString(strftime(context, "%Y-%m-%d", "now", Array[])))
+      Some(CString(strftime(txState, "%Y-%m-%d", "now", Array[])))
     | P.VCurrentTimestamp() ->
       if (inTransaction) {
         error(pos, "CURRENT_TIMESTAMP cannot be used in a transaction");
       };
-      Some(CString(strftime(context, "%Y-%m-%d %H:%M:%S", "now", Array[])))
+      Some(CString(strftime(txState, "%Y-%m-%d %H:%M:%S", "now", Array[])))
     | v ->
       error(
         pos,
@@ -470,8 +474,9 @@ fun computeOrder(
 }
 
 fun evaluateDefault(
-  context: mutable SKStore.Context,
+  _context: mutable SKStore.Context,
   defaultExpr: P.Expr,
+  txState: mutable SqlTxState = mutable SqlTxState{},
 ): ?CValue {
   defaultExpr match {
   | P.VNull() -> None()
@@ -479,11 +484,11 @@ fun evaluateDefault(
   | P.VFloat(f) -> Some(CFloat(f))
   | P.VString(x) -> Some(CString(x))
   | P.VCurrentTime _ ->
-    Some(CString(strftime(context, "%H:%M:%S", "now", Array[])))
+    Some(CString(strftime(txState, "%H:%M:%S", "now", Array[])))
   | P.VCurrentDate _ ->
-    Some(CString(strftime(context, "%Y-%m-%d", "now", Array[])))
+    Some(CString(strftime(txState, "%Y-%m-%d", "now", Array[])))
   | P.VCurrentTimestamp _ ->
-    Some(CString(strftime(context, "%Y-%m-%d %H:%M:%S", "now", Array[])))
+    Some(CString(strftime(txState, "%Y-%m-%d %H:%M:%S", "now", Array[])))
   | _ -> invariant_violation("Invalid expression for default value")
   }
 }
@@ -499,8 +504,12 @@ class SelectFile(
   queryParams: Map<String, P.Value>,
 ) extends SKStore.File
 
-class Evaluator{options: Options, user: ?UserFile} {
-  fun write(
+mutable class Evaluator{
+  options: Options,
+  user: ?UserFile,
+  txState: mutable SqlTxState = mutable SqlTxState{},
+} {
+  mutable fun write(
     context: mutable SKStore.Context,
     dirName: SKStore.DirName,
     key: SKStore.Key,
@@ -509,7 +518,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     context.getEagerDir(dirName).unsafeWrite(context, key, value);
   }
 
-  fun writeArray(
+  mutable fun writeArray(
     context: mutable SKStore.Context,
     dirName: SKStore.DirName,
     key: SKStore.Key,
@@ -518,7 +527,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     context.getEagerDir(dirName).unsafeWriteArray(context, key, values);
   }
 
-  fun stmt(
+  mutable fun stmt(
     context: mutable SKStore.Context,
     params: Map<String, P.Value>,
     stmt: P.Stmt,
@@ -549,7 +558,13 @@ class Evaluator{options: Options, user: ?UserFile} {
       };
 
       scratch = context.mclone();
-      compiler = SKDB.Compiler::create(false, this.options, select.pos, params);
+      compiler = SKDB.Compiler::create(
+        false,
+        this.options,
+        select.pos,
+        params,
+        this.txState,
+      );
       cselect = compiler.compileSelect(
         scratch,
         select,
@@ -581,7 +596,14 @@ class Evaluator{options: Options, user: ?UserFile} {
         return void
       };
 
-      selectDir = evalSelect(scratch, cselect, None());
+      selectDir = evalSelect(
+        scratch,
+        cselect,
+        None(),
+        Map[],
+        None(),
+        this.txState.snapshotNowState(),
+      );
       scratch.update();
       content = scratch
         .unsafeGetEagerDir(selectDir.dirName)
@@ -619,6 +641,7 @@ class Evaluator{options: Options, user: ?UserFile} {
           this.options,
           selectAst.pos,
           params,
+          this.txState,
         );
         select = compiler.compileSelect(
           scratch,
@@ -628,7 +651,14 @@ class Evaluator{options: Options, user: ?UserFile} {
           ),
           true,
         );
-        selectDir = evalSelect(scratch, select, None());
+        selectDir = evalSelect(
+          scratch,
+          select,
+          None(),
+          Map[],
+          None(),
+          this.txState.snapshotNowState(),
+        );
         scratch.update();
         table = getTable(context, pos, name);
         paramsOpt match {
@@ -729,6 +759,7 @@ class Evaluator{options: Options, user: ?UserFile} {
         this.options,
         selectAst.pos,
         params,
+        this.txState,
       );
       select = compiler.compileSelect(
         scratch,
@@ -736,7 +767,14 @@ class Evaluator{options: Options, user: ?UserFile} {
         genSelectId(selectAst),
         true,
       );
-      selectDir = evalSelect(scratch, select, None());
+      selectDir = evalSelect(
+        scratch,
+        select,
+        None(),
+        Map[],
+        None(),
+        this.txState.snapshotNowState(),
+      );
       scratch.update();
       outputs.push(collectSelectOutput(scratch, select.format, selectDir))
 
@@ -1126,11 +1164,19 @@ class Evaluator{options: Options, user: ?UserFile} {
       views = getViewsDir(context);
       viewsDir = context.unsafeGetEagerDir(views.dirName);
       key = SKStore.SID(viewName.lower);
+      viewTxState = if (reactive) {
+        st = mutable SqlTxState{};
+        forbidNow(st);
+        st
+      } else {
+        this.txState
+      };
       cselect1 = SKDB.Compiler::create(
         false,
         this.options with {reactive => true},
         selectAst.pos,
         params,
+        viewTxState,
       ).compileSelect(context, selectAst, viewName, true);
       existingFiles = viewsDir.getArrayRaw(key);
       if (existingFiles.size() > 0) {
@@ -1174,6 +1220,7 @@ class Evaluator{options: Options, user: ?UserFile} {
           this.options with {reactive => true},
           selectAst.pos,
           params,
+          viewTxState,
         );
         cselect = compiler.compileSelect(context, selectAst, viewName, true);
         dirName = SKStore.DirName::create("/" + viewName + "/");
@@ -1275,7 +1322,10 @@ class Evaluator{options: Options, user: ?UserFile} {
     };
   }
 
-  fun makeIndex(context: mutable SKStore.Context, index: P.CreateIndex): void {
+  mutable fun makeIndex(
+    context: mutable SKStore.Context,
+    index: P.CreateIndex,
+  ): void {
     input = getIndexInputDir(context);
     key = SKStore.SID::create(index.name.lower);
     current = (context.unsafeGetEagerDir(input.dirName)).getArrayRaw(key);
@@ -1303,7 +1353,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     _ = getIndexOutputDir(context);
   }
 
-  fun deleteOrUpdate(
+  mutable fun deleteOrUpdate(
     context: mutable SKStore.Context,
     params: Map<String, P.Value>,
     pos: Int,
@@ -1332,6 +1382,7 @@ class Evaluator{options: Options, user: ?UserFile} {
       this.options,
       selectAst.pos,
       params,
+      this.txState,
     );
     select = compiler.compileSelect(
       scratch,
@@ -1340,7 +1391,14 @@ class Evaluator{options: Options, user: ?UserFile} {
       true,
       sets,
     );
-    selectHandle = evalSelect(scratch, select, None());
+    selectHandle = evalSelect(
+      scratch,
+      select,
+      None(),
+      Map[],
+      None(),
+      this.txState.snapshotNowState(),
+    );
     scratch.update();
     selectDir = scratch.unsafeGetEagerDir(selectHandle.dirName);
 
@@ -1374,7 +1432,13 @@ class Evaluator{options: Options, user: ?UserFile} {
         !row = row.setRepeat(repeat);
       };
 
-      evaluator = ExprEvaluator(Array[row], Array[], None());
+      evaluator = ExprEvaluator(
+        Array[row],
+        Array[],
+        None(),
+        Map[],
+        this.txState.snapshotNowState(),
+      );
       values = Array::mcreateFromItems(row.values);
 
       for (set in select.sets) {
@@ -1410,7 +1474,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     }
   }
 
-  fun insert(
+  mutable fun insert(
     context: mutable SKStore.Context,
     params: Map<String, P.Value>,
     pos: Int,
@@ -1429,6 +1493,8 @@ class Evaluator{options: Options, user: ?UserFile} {
       paramsOpt,
       values,
       table,
+      1,
+      this.txState,
     );
     if (inTransaction && onConflict is Some(P.OCIgnore())) {
       error(pos, "OR IGNORE not supported in transactions")
@@ -1540,7 +1606,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     }
   }
 
-  fun insertTable(
+  mutable fun insertTable(
     context: mutable SKStore.Context,
     table: DirDescr,
     rows: Array<RowValues>,
@@ -1556,7 +1622,7 @@ class Evaluator{options: Options, user: ?UserFile} {
     context.setDir(newDir);
   }
 
-  fun createTable(
+  mutable fun createTable(
     context: mutable SKStore.Context,
     pos: Int,
     name: P.Name,
@@ -1695,9 +1761,10 @@ fun evalWithContext(
   stmt: P.Stmt,
   inTransaction: Bool,
   outputs: mutable Vector<SelectOutput>,
+  user: ?UserFile = None(),
+  txState: mutable SqlTxState = mutable SqlTxState{},
 ): void {
-  user = context.getGlobal("USER").map(UserFile::type);
-  evaluator = Evaluator{options, user};
+  evaluator = mutable Evaluator{options, user, txState};
   evaluator.stmt(context, params, stmt, inTransaction, outputs);
 }
 
@@ -1786,14 +1853,6 @@ private fun needsExclusiveLock(
   )
 }
 
-private fun clearEphemeralSqlGlobals(context: mutable SKStore.Context): void {
-  context.removeGlobal(GLOBALS);
-  context.removeGlobal(NAMEDIDS);
-  context.removeGlobal("Now");
-  context.removeGlobal("NowForbidden");
-  context.!reads = SortedSet[];
-}
-
 private fun evalStatementsOnContext(
   context: mutable SKStore.Context,
   statements: Array<P.Stmt>,
@@ -1801,19 +1860,29 @@ private fun evalStatementsOnContext(
   params: Map<String, P.Value>,
   isTransaction: Bool,
 ): Array<SelectOutput> {
-  clearEphemeralSqlGlobals(context);
+  context.!reads = SortedSet[];
+  txState = mutable SqlTxState{};
   outputs = mutable Vector<SelectOutput>[];
 
   if (isTransaction && statements.any(stmt -> stmt is P.AlterTableDropCol _)) {
     alterTableExtractColumn(context, statements, params, options);
     context.update();
-    clearEphemeralSqlGlobals(context);
+    context.!reads = SortedSet[];
     return outputs.toArray()
   };
 
   for (stmt in statements) {
     try {
-      evalWithContext(options, context, params, stmt, isTransaction, outputs);
+      evalWithContext(
+        options,
+        context,
+        params,
+        stmt,
+        isTransaction,
+        outputs,
+        None(),
+        txState,
+      );
     } catch {
     | IgnoreAndContinue() -> void
     | SqlError(_, msg) -> throw SqlError(stmt.pos, msg)
@@ -1821,7 +1890,7 @@ private fun evalStatementsOnContext(
     };
   };
 
-  clearEphemeralSqlGlobals(context);
+  context.!reads = SortedSet[];
   outputs.toArray()
 }
 
@@ -2156,12 +2225,10 @@ fun getReactiveQueryHandle(
       reactiveSelectsDirName,
       (context, writer, key, iterator) ~> {
         current = context.canReuse;
-        globals = context.globals;
         // We want canReuse set to CRNever, because we want a guarantee
         // that no one will try to reuse our directories for something
         // else. Otherwise we would not be able to remove them safely.
         context.!canReuse = SKStore.CRNever();
-        context.!globals = SortedMap[];
         queryID = key.value;
         queryID32 = Int32::truncate(queryID);
         iterator.first.value match {
@@ -2175,7 +2242,15 @@ fun getReactiveQueryHandle(
             showUsedIndexes => false,
           };
           params = decodeParams(queryInfo.params);
-          compiler = SKDB.Compiler::create(false, skOptions, 0, params);
+          qTxState = mutable SqlTxState{};
+          forbidNow(qTxState);
+          compiler = SKDB.Compiler::create(
+            false,
+            skOptions,
+            0,
+            params,
+            qTxState,
+          );
           cselect = compiler.compileSelect(
             context,
             selectAst,
@@ -2204,8 +2279,7 @@ fun getReactiveQueryHandle(
             true,
           );
           writer.set(key, ReactiveQuery(selectDir, fieldNames));
-          context.!canReuse = current;
-          context.!globals = globals
+          context.!canReuse = current
         | _ -> jsDeleteUserFun(queryID32)
         }
       },

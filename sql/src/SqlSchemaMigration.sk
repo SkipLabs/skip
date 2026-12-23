@@ -28,11 +28,14 @@ private fun resetReactiveViews(
   for (childView in viewsToReset) {
     selectFile = SelectFile::type(childView);
     newCSelect = try {
+      migTxState = mutable SqlTxState{};
+      forbidNow(migTxState);
       SKDB.Compiler::create(
         false,
         options with {reactive => true},
         selectFile.select.pos,
         selectFile.queryParams,
+        migTxState,
       ).compileSelect(context, selectFile.select, selectFile.name, true);
     } catch {
     | SqlError _ ->
@@ -357,8 +360,7 @@ fun alterTableExtractColumn(
     }
   };
 
-  user = context.getGlobal("USER").map(UserFile::type);
-  evaluator = Evaluator{options, user};
+  evaluator = mutable Evaluator{options, user => None()};
   outputs = mutable Vector<SelectOutput>[];
   // NB: lie about being inTransaction, since we're under lock here
   evaluator.stmt(context, queryParams, createStmt, false, outputs);

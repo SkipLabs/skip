@@ -1401,7 +1401,7 @@ mutable class SqlContextGraph private {
                 },
                 stageId => tx ~> {
                   ctx = tx.unsafeContext();
-                  eval = Evaluator{options => opts, user => None()};
+                  eval = mutable Evaluator{options => opts, user => None()};
                   eval.createTable(ctx, pos, dirDescr.name, dirDescr, true);
                   _ = SKStore.FeedDir::bindForTarget(ctx, dirDescr.dirName);
                   ctx.unsafeMaybeGetEagerDir(indexByCol).each(dir -> {
@@ -1739,6 +1739,7 @@ mutable class SqlContextGraph private {
                 opts,
                 selectAst.pos,
                 params,
+                mutable SqlTxState{},
               );
               compiler.compileSelect(queryCtx, selectAst, viewName, true)
             },
@@ -1813,11 +1814,14 @@ mutable class SqlContextGraph private {
               this.currentTableStageId,
               this.currentViewStageId,
             );
+            rvTxState = mutable SqlTxState{};
+            forbidNow(rvTxState);
             compiler = SKDB.Compiler::create(
               false,
               opts with {reactive => true},
               selectAst.pos,
               params,
+              rvTxState,
             );
             cs = compiler.compileSelect(queryCtx, selectAst, viewName, true);
             dd = SKDB.Compiler::getDirDescr(
@@ -1969,11 +1973,14 @@ mutable class SqlContextGraph private {
                       ovDir.writeArray(ctx, sid, Array[sf])
                     }
                   };
+                  vTxState = mutable SqlTxState{};
+                  forbidNow(vTxState);
                   vCompiler = SKDB.Compiler::create(
                     false,
                     opts with {reactive => true},
                     selectAst.pos,
                     params,
+                    vTxState,
                   );
                   vCselect = vCompiler.compileSelect(
                     ctx,
@@ -2325,7 +2332,7 @@ mutable class SqlContextGraph private {
                 tStage => tx ~> {
                   ctx = tx.unsafeContext();
                   localOuts = mutable Vector<SelectOutput>[];
-                  clearEphemeralSqlGlobals(ctx);
+                  ctx.!reads = SortedSet[];
                   evalWithContext(
                     opts,
                     ctx,
@@ -2334,7 +2341,7 @@ mutable class SqlContextGraph private {
                     isTransaction,
                     localOuts,
                   );
-                  clearEphemeralSqlGlobals(ctx)
+                  ctx.!reads = SortedSet[]
                 },
               ],
             }
@@ -2432,7 +2439,7 @@ mutable class SqlContextGraph private {
                       }
                     })
                   };
-                  clearEphemeralSqlGlobals(evalCtx);
+                  evalCtx.!reads = SortedSet[];
                   beforeTick = evalCtx.getTick();
                   evalWithContext(
                     opts,
@@ -2459,7 +2466,7 @@ mutable class SqlContextGraph private {
                     vals = evalTDir.getArrayRaw(k).map(RowValues::type);
                     tHandle.writeArray(ctx, rk, vals)
                   };
-                  clearEphemeralSqlGlobals(ctx)
+                  ctx.!reads = SortedSet[]
                 },
               ],
             }
