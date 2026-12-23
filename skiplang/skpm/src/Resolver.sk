@@ -1,0 +1,644 @@
+// Pure deterministic SemVer resolver for `skpm`.
+//
+// Supports:
+//   - Standard SemVer ranges + npm union (`||`) and space-separated comparators
+//   - `catalog:` / `catalog:<group>` references
+//   - `workspace:*` / `workspace:^` / `workspace:~` live workspace links
+//   - Scoped `overrides` and `evictions` matched via `SKGlob.Glob`
+//   - `published` vs `workspace-override` dual profiles (e.g. `examples/**`)
+//   - Transitive dependency resolution & `peerDependencies` peer-set identity
+//   - Deterministic BLAKE3-128 `closureHash` for exact SKStore cutoff
+
+module Skpm;
+
+// Parse a SemVer version safely.
+fun parseVersion(raw: String): ?Semver.Version {
+  trimmed = raw.trim();
+  if (trimmed.isEmpty()) return None();
+  try {
+    Some(Semver.Version::fromString(trimmed))
+  } catch {
+  | _ -> None()
+  }
+}
+
+private fun isAsciiDigitChar(c: Char): Bool {
+  c >= '0' && c <= '9'
+}
+
+private fun hasWildcardVersionCore(tok: String): Bool {
+  core = tok.split("-")[0].split("+")[0];
+  core.split(".").any(part -> part == "*" || part == "x" || part == "X")
+}
+
+// Normalize a single npm/SemVer comparator conjunct (e.g. `>=1.0.0 <2.0.0`,
+// `^1.2.3, <1.9.0`, or bare npm pin `3.23.8`) into a `Semver.VersionReq`.
+private fun parseConjunctReq(
+  conjunct: String,
+): Result<Semver.VersionReq, String> {
+  trimmed = conjunct.trim();
+  if (trimmed.isEmpty() || trimmed == "*" || trimmed == "latest") {
+    return Success(Semver.VersionReq::kStar)
+  };
+  // Treat commas and spaces uniformly as conjunction separators.
+  spaced = trimmed.replace(",", " ");
+  tokens = spaced.split(" ").filter(t -> !t.trim().isEmpty()).collect(Array);
+  if (tokens.isEmpty()) {
+    return Failure(`Invalid SemVer range '${conjunct}': empty comparator`)
+  };
+  merged = mutable Vector<String>[];
+  i = 0;
+  while (i < tokens.size()) {
+    tok = tokens[i].trim();
+    if (
+      (tok == ">=" ||
+        tok == "<=" ||
+        tok == ">" ||
+        tok == "<" ||
+        tok == "=" ||
+        tok == "^" ||
+        tok == "~") &&
+      i + 1 < tokens.size()
+    ) {
+      merged.push(`${tok}${tokens[i + 1].trim()}`);
+      !i = i + 2
+    } else {
+      // Bare version without operator (e.g. "3.23.8") is an exact pin in npm,
+      // except wildcard X-ranges (e.g. "1.x", "1.2.*") which must stay bare.
+      normTok = if (
+        !tok.isEmpty() &&
+        isAsciiDigitChar(tok.getIter().next().fromSome()) &&
+        !hasWildcardVersionCore(tok)
+      ) {
+        `=${tok}`
+      } else {
+        tok
+      };
+      merged.push(normTok);
+      !i = i + 1
+    }
+  };
+  normalized = merged.toArray().join(", ");
+  try {
+    Success(Semver.VersionReq::fromString(normalized))
+  } catch {
+  | exn -> Failure(`Invalid SemVer range '${conjunct}': ${exn.getMessage()}`)
+  }
+}
+
+// Parse a SemVer / npm range supporting `||` unions.
+fun parseRange(range: String): Result<Array<Semver.VersionReq>, String> {
+  trimmed = range.trim();
+  if (trimmed.isEmpty() || trimmed == "*" || trimmed == "latest") {
+    return Success(Array[Semver.VersionReq::kStar])
+  };
+  reqs = mutable Vector<Semver.VersionReq>[];
+  for (branch in trimmed.split("||")) {
+    parseConjunctReq(branch) match {
+    | Success(r) -> reqs.push(r)
+    | Failure(err) -> return Failure(err)
+    }
+  };
+  Success(reqs.toArray())
+}
+
+// Match `version` against a SemVer / npm range supporting `||` unions.
+fun versionMatchesRange(version: Semver.Version, range: String): Bool {
+  parseRange(range) match {
+  | Success(reqs) -> reqs.any(r -> r.matches(version))
+  | Failure _ -> false
+  }
+}
+
+// Parse an eviction range strictly: empty strings and empty `||` branches
+// are rejected so an accidental blank range never evicts every release.
+fun parseEvictionRange(
+  range: String,
+): Result<Array<Semver.VersionReq>, String> {
+  trimmed = range.trim();
+  if (trimmed.isEmpty()) {
+    return Failure("Eviction range must not be empty")
+  };
+  if (trimmed == "*" || trimmed == "latest") {
+    return Success(Array[Semver.VersionReq::kStar])
+  };
+  reqs = mutable Vector<Semver.VersionReq>[];
+  for (branch in trimmed.split("||")) {
+    if (branch.trim().isEmpty()) {
+      return Failure(`Empty branch in eviction range '${range}'`)
+    };
+    parseConjunctReq(branch) match {
+    | Success(r) -> reqs.push(r)
+    | Failure(err) -> return Failure(err)
+    }
+  };
+  Success(reqs.toArray())
+}
+
+// Match an eviction range with prerelease-inclusive SemVer comparator
+// semantics (e.g. `<4.17.21` also evicts `4.17.21-rc.1`).
+fun versionMatchesEvictionRange(version: Semver.Version, range: String): Bool {
+  parseEvictionRange(range) match {
+  | Success(reqs) ->
+    reqs.any(r -> r.comparators.all(cmp -> cmp.matches(version)))
+  | Failure _ -> false
+  }
+}
+
+// Validate a `workspace:` requirement suffix against the local workspace version.
+private fun validateWorkspaceSpec(
+  effReq: String,
+  wsVersion: String,
+  depName: String,
+  origin: String,
+): ?String {
+  suffix = effReq.stripPrefix("workspace:").trim();
+  if (suffix == "*" || suffix == "^" || suffix == "~") {
+    return None()
+  };
+  if (suffix.isEmpty()) {
+    return Some(`Empty workspace range '${effReq}' (for ${depName} ${origin})`)
+  };
+  parseRange(suffix) match {
+  | Failure(err) -> Some(`${err} (for ${depName} ${origin})`)
+  | Success(reqs) ->
+    parseVersion(wsVersion) match {
+    | None() ->
+      Some(
+        `Invalid local workspace version '${wsVersion}' for '${depName}' (${origin})`,
+      )
+    | Some(ver) ->
+      if (!reqs.any(r -> r.matches(ver))) {
+        Some(
+          `workspace version conflict for '${depName}': local ${wsVersion} does not satisfy '${effReq}' (${origin})`,
+        )
+      } else {
+        None()
+      }
+    }
+  }
+}
+
+// Check if a scope path matches a glob pattern (using `SKGlob.Glob`).
+fun scopeMatchesGlob(scopePath: String, pattern: String): Bool {
+  if (pattern == "**" || pattern == "*") return true;
+  SKGlob.Glob::compile(pattern) match {
+  | Success(g) -> g.isMatch(scopePath)
+  | Failure _ -> scopePath == pattern
+  }
+}
+
+// Check whether a release is evicted either in repo metadata or by any active
+// global/local `EvictionRule` matching `scopePath`.
+fun isReleaseEvicted(
+  rel: PackageRelease,
+  ver: Semver.Version,
+  scopePath: String,
+  evictions: Array<EvictionRule>,
+): ?String {
+  if (rel.evicted) {
+    msg = if (rel.advisory.isEmpty()) "evicted in repo snapshot" else {
+      `evicted (${rel.advisory})`
+    };
+    return Some(msg)
+  };
+  for (rule in evictions) {
+    if (
+      rule.depName == rel.name &&
+      scopeMatchesGlob(scopePath, rule.scopeGlob) &&
+      versionMatchesEvictionRange(ver, rule.range)
+    ) {
+      msg = if (rule.advisory.isEmpty()) `evicted by rule ${rule.range}` else {
+        `evicted (${rule.advisory})`
+      };
+      return Some(msg)
+    }
+  };
+  None()
+}
+
+// Select the highest non-evicted release of `pkg` satisfying `range`.
+fun selectBestRelease(
+  pkg: RepoPackageFile,
+  range: String,
+  scopePath: String,
+  evictions: Array<EvictionRule>,
+): Result<(PackageRelease, Semver.Version), String> {
+  bestRel: ?PackageRelease = None();
+  bestVer: ?Semver.Version = None();
+  evictedCount = 0;
+
+  for (rel in pkg.releases) {
+    parseVersion(rel.version) match {
+    | Some(ver) if (versionMatchesRange(ver, range)) ->
+      isReleaseEvicted(rel, ver, scopePath, evictions) match {
+      | Some _ -> !evictedCount = evictedCount + 1
+      | None() ->
+        better = bestVer match {
+        | None() -> true
+        | Some(cur) -> ver.compare_precedence(cur) == GT()
+        };
+        if (better) {
+          !bestRel = Some(rel);
+          !bestVer = Some(ver)
+        }
+      }
+    | _ -> void
+    }
+  };
+
+  (bestRel, bestVer) match {
+  | (Some(r), Some(v)) -> Success((r, v))
+  | _ ->
+    if (evictedCount > 0) {
+      Failure(
+        `no non-evicted release of ${
+          pkg.name
+        } satisfies '${range}' (${evictedCount} matching release(s) evicted)`,
+      )
+    } else {
+      Failure(`no release of ${pkg.name} satisfies '${range}'`)
+    }
+  }
+}
+
+// Callback table injected by SKStore reactive mappers so every read registers a
+// fine-grained SKStore dependency ONLY on the exact keys touched by this scope.
+mutable class ResolverLookup{
+  getCatalog: (String, String) -> ?CatalogEntryFile,
+  getRepoPackage: String -> ?RepoPackageFile,
+  getWorkspaceManifest: String -> ?WorkspaceManifestFile,
+}
+
+// Compute a deterministic peer-set ID from a package's declared `peerDeps`
+// resolved against the current scope's resolved map, recording missing or
+// incompatible peers in `errors`.
+private fun computePeerSetId(
+  ownerName: String,
+  ownerVersion: String,
+  peerDeps: Array<DepSpec>,
+  resolvedVersions: readonly Map<String, String>,
+  errors: mutable Vector<String>,
+): String {
+  if (peerDeps.isEmpty()) return "";
+  parts = mutable Vector<String>[];
+  for (p in peerDeps.sorted()) {
+    resolvedVersions.maybeGet(p.name) match {
+    | Some(v) ->
+      parts.push(`${p.name}@${v}`);
+      parseVersion(v) match {
+      | Some(ver) if (!versionMatchesRange(ver, p.req)) ->
+        errors.push(
+          `incompatible peer dependency '${p.name}@${v}' (requires '${
+            p.req
+          }') for ${ownerName}@${ownerVersion}`,
+        )
+      | _ -> void
+      }
+    | None() ->
+      parts.push(`${p.name}@<unmet>`);
+      errors.push(
+        `missing peer dependency '${p.name}' (${
+          p.req
+        }) required by ${ownerName}@${ownerVersion}`,
+      )
+    }
+  };
+  parts.toArray().join("+")
+}
+
+// Resolve a single workspace package under `profile` and `policy`, reading only
+// the catalog/repo/workspace keys actually referenced by its closure.
+fun resolveWorkspaceScope(
+  manifest: WorkspaceManifestFile,
+  policy: PolicyFile,
+  profile: ProfileMode,
+  lookup: mutable ResolverLookup,
+): ResolvedScopeFile {
+  sId = scopeKey(manifest.pkgName, profile);
+  scopePath = manifest.relPath;
+
+  // Combine global + local evictions and overrides (local overrides take precedence).
+  allEvictions = policy.globalEvictions.concat(manifest.localEvictions);
+
+  findOverride = (depName: String) -> {
+    res: ?OverrideRule = None();
+    // Local package.json overrides are already scoped to this manifest.
+    for (ov in manifest.localOverrides) {
+      if (ov.depName == depName) {
+        !res = Some(ov);
+        break void
+      }
+    };
+    if (res.isNone()) {
+      for (ov in policy.globalOverrides) {
+        if (
+          ov.depName == depName &&
+          scopeMatchesGlob(scopePath, ov.scopeGlob)
+        ) {
+          !res = Some(ov);
+          break void
+        }
+      }
+    };
+    res
+  };
+
+  errors = mutable Vector<String>[];
+  prodErrors = mutable Vector<String>[];
+  devErrors = mutable Vector<String>[];
+  pushErr = (isProd: Bool, msg: String) -> {
+    errors.push(msg);
+    if (isProd) prodErrors.push(msg) else devErrors.push(msg)
+  };
+  wsOverrideActive = profile match {
+  | ProfileWorkspaceOverride() ->
+    SKGlob.GlobSet::compile(policy.workspaceOverrideGlobs) match {
+    | Success(gs) -> gs.isMatch(scopePath)
+    | Failure(err) ->
+      pushErr(true, `invalid workspace-override glob: ${err}`);
+      false
+    }
+  | ProfilePublished() -> false
+  };
+
+  // Two-phase BFS:
+  //   Phase 1: production-surface direct dependencies and their full transitive
+  //            closure (selections and errors belong strictly to prod).
+  //   Phase 2: devDependencies against the frozen production `resolvedMap`
+  //            (cannot alter prod selections; errors belong strictly to dev).
+  resolvedMap = mutable Map<String, ResolvedDep>[];
+  resolvedReleases = mutable Map<String, PackageRelease>[];
+  resolvedWorkspaceDeps = mutable Map<String, WorkspaceManifestFile>[];
+
+  runPhase = (seeds: Array<DepSpec>) -> {
+    queue = mutable Vector<(DepSpec, String)>[];
+    for (d in seeds) {
+      queue.push((d, `direct(${d.req})`))
+    };
+
+    head = 0;
+    while (head < queue.size()) {
+      (dep, origin) = queue[head];
+      !head = head + 1;
+
+      // 1. Resolve effective requirement (override -> catalog -> workspace-override -> raw).
+      effReq = dep.req.trim();
+      reason = origin;
+      source = "repo";
+
+      findOverride(dep.name) match {
+      | Some(ov) ->
+        !effReq = ov.targetReq.trim();
+        !source = "override";
+        !reason = if (ov.reason.isEmpty()) {
+          `override(${ov.scopeGlob}) -> ${effReq}`
+        } else {
+          `override(${ov.reason}) -> ${effReq}`
+        }
+      | None() -> void
+      };
+
+      if (effReq.startsWith("catalog:")) {
+        group = effReq.stripPrefix("catalog:").trim();
+        normGroup = if (group.isEmpty()) "default" else group;
+        (lookup.getCatalog)(normGroup, dep.name) match {
+        | Some(entry) ->
+          !effReq = entry.req.trim();
+          !reason = `catalog:${normGroup} -> ${effReq}`
+        | None() ->
+          pushErr(
+            dep.kind.isProdSurface(),
+            `missing catalog entry '${normGroup}/${dep.name}' required by ${
+              manifest.pkgName
+            }`,
+          );
+          continue
+        }
+      };
+
+      if (resolvedMap.containsKey(dep.name)) {
+        existing = resolvedMap[dep.name];
+        // Validate incoming edge's effective requirement against selected version/source.
+        if (effReq.startsWith("workspace:")) {
+          if (existing.source != "workspace") {
+            pushErr(
+              dep.kind.isProdSurface(),
+              `source conflict for '${dep.name}': resolved from ${
+                existing.source
+              } but '${effReq}' requires workspace (${origin})`,
+            )
+          } else {
+            validateWorkspaceSpec(
+              effReq,
+              existing.version,
+              dep.name,
+              origin,
+            ).each(err -> pushErr(dep.kind.isProdSurface(), err))
+          }
+        } else if (!(wsOverrideActive && existing.source == "workspace")) {
+          parseRange(effReq) match {
+          | Failure(err) ->
+            pushErr(
+              dep.kind.isProdSurface(),
+              `${err} (for ${dep.name} ${origin})`,
+            )
+          | Success(reqs) ->
+            parseVersion(existing.version).each(ver -> {
+              if (!reqs.any(r -> r.matches(ver))) {
+                pushErr(
+                  dep.kind.isProdSurface(),
+                  `version conflict for '${dep.name}': resolved ${
+                    existing.version
+                  } does not satisfy '${effReq}' (${origin})`,
+                )
+              }
+            })
+          }
+        };
+        continue
+      };
+
+      // 2. Check workspace protocol or `workspace-override` profile.
+      isWorkspaceProtocol = effReq.startsWith("workspace:");
+      wsCandidate = if (isWorkspaceProtocol || wsOverrideActive) {
+        (lookup.getWorkspaceManifest)(dep.name)
+      } else {
+        None()
+      };
+
+      wsCandidate match {
+      | Some(wsDep) ->
+        if (isWorkspaceProtocol) {
+          validateWorkspaceSpec(effReq, wsDep.version, dep.name, origin) match {
+          | Some(err) ->
+            pushErr(dep.kind.isProdSurface(), err);
+            continue
+          | None() -> void
+          }
+        };
+        wsReason = if (isWorkspaceProtocol) {
+          `${effReq} -> local ${wsDep.relPath}`
+        } else {
+          `workspace-override(${scopePath}) -> local ${wsDep.relPath}`
+        };
+        wsIntegrity = `workspace:${blake3Hex(
+          `${wsDep.pkgName}@${wsDep.version}:${wsDep.relPath}:${
+            wsDep.manifestSurfaceHash
+          }`,
+        )}`;
+        resolvedMap.set(
+          dep.name,
+          ResolvedDep{
+            name => dep.name,
+            version => wsDep.version,
+            integrity => wsIntegrity,
+            source => "workspace",
+            reason => wsReason,
+            kind => dep.kind,
+          },
+        );
+        resolvedWorkspaceDeps.set(dep.name, wsDep);
+        // Enqueue production transitive dependencies of workspace package.
+        for (sub in wsDep.deps.sorted()) {
+          if (sub.kind.isProdSurface()) {
+            subKind = if (dep.kind.isProdSurface()) DepProd() else DepDev();
+            queue.push(
+              (
+                DepSpec{name => sub.name, req => sub.req, kind => subKind},
+                `via ${wsDep.pkgName}@${wsDep.version}`,
+              ),
+            )
+          }
+        }
+      | None() ->
+        if (isWorkspaceProtocol) {
+          pushErr(
+            dep.kind.isProdSurface(),
+            `workspace package '${dep.name}' not found (required by ${
+              manifest.pkgName
+            })`,
+          );
+          continue
+        };
+        // Validate range syntax before lookup.
+        parseRange(effReq) match {
+        | Failure(err) ->
+          pushErr(
+            dep.kind.isProdSurface(),
+            `${err} (for ${dep.name} ${origin})`,
+          );
+          continue
+        | Success _ -> void
+        };
+        // 3. Resolve against central repo snapshot.
+        (lookup.getRepoPackage)(dep.name) match {
+        | None() ->
+          pushErr(
+            dep.kind.isProdSurface(),
+            `package '${dep.name}' not found in repo`,
+          )
+        | Some(repoPkg) ->
+          selectBestRelease(repoPkg, effReq, scopePath, allEvictions) match {
+          | Failure(err) -> pushErr(dep.kind.isProdSurface(), err)
+          | Success((rel, _ver)) ->
+            resolvedMap.set(
+              dep.name,
+              ResolvedDep{
+                name => dep.name,
+                version => rel.version,
+                integrity => rel.integrity,
+                source,
+                reason,
+                kind => dep.kind,
+              },
+            );
+            resolvedReleases.set(dep.name, rel);
+            for (sub in rel.deps.sorted()) {
+              if (sub.kind.isProdSurface()) {
+                subKind = if (dep.kind.isProdSurface()) DepProd() else DepDev();
+                queue.push(
+                  (
+                    DepSpec{name => sub.name, req => sub.req, kind => subKind},
+                    `via ${rel.name}@${rel.version}`,
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    };
+  };
+
+  sortedDirect = manifest.deps.sorted();
+  runPhase(sortedDirect.filter(d -> d.kind.isProdSurface()));
+  runPhase(sortedDirect.filter(d -> !d.kind.isProdSurface()));
+
+  // 5. Attach deterministic peer-set IDs and validate declared `peerDeps`.
+  //    Production deps resolve peers strictly against `prodVersionIndex` so
+  //    devDependencies cannot alter production peerSetId or hide missing prod peers.
+  prodVersionIndex = mutable Map<String, String>[];
+  allVersionIndex = mutable Map<String, String>[];
+  for (k => rd in resolvedMap) {
+    allVersionIndex.set(k, rd.version);
+    if (rd.kind.isProdSurface()) {
+      prodVersionIndex.set(k, rd.version)
+    }
+  };
+  finalDeps = mutable Vector<ResolvedDep>[];
+  for (name in resolvedMap.keys().collect(Array).sorted()) {
+    rd = resolvedMap[name];
+    peerIdx = if (rd.kind.isProdSurface()) prodVersionIndex else {
+      allVersionIndex
+    };
+    declaredPeers = resolvedReleases.maybeGet(name) match {
+    | Some(rel) -> Some((rel.name, rel.version, rel.peerDeps))
+    | None() ->
+      resolvedWorkspaceDeps.maybeGet(name).map(ws ->
+        (ws.pkgName, ws.version, ws.peerDeps)
+      )
+    };
+    peerId = declaredPeers match {
+    | Some((ownerName, ownerVersion, peers)) if (!peers.isEmpty()) ->
+      peerErrs = mutable Vector<String>[];
+      pid = computePeerSetId(ownerName, ownerVersion, peers, peerIdx, peerErrs);
+      for (pe in peerErrs) {
+        pushErr(rd.kind.isProdSurface(), pe)
+      };
+      pid
+    | _ -> ""
+    };
+    finalDeps.push(rd with {peerSetId => peerId})
+  };
+
+  depsArr = finalDeps.toArray();
+  errArr = errors.toArray().sorted();
+  prodErrArr = prodErrors.toArray().sorted();
+  devErrArr = devErrors.toArray().sorted();
+
+  // Deterministic closure hash covering resolved (name, version, integrity, peerSetId, kind).
+  hashBuf = mutable Vector<String>[];
+  for (d in depsArr) {
+    hashBuf.push(
+      `${d.name}@${d.version}#${d.integrity}[${d.peerSetId}](${d.kind})`,
+    )
+  };
+  for (e in errArr) {
+    hashBuf.push(`ERR:${e}`)
+  };
+  closureHash = blake3Hex(hashBuf.toArray().join("\n"));
+
+  ResolvedScopeFile{
+    scopeId => sId,
+    pkgName => manifest.pkgName,
+    profile,
+    deps => depsArr,
+    errors => errArr,
+    closureHash,
+    prodErrors => prodErrArr,
+    devErrors => devErrArr,
+  }
+}
+
+module end;

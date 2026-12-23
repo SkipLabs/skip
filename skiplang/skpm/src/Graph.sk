@@ -1,0 +1,523 @@
+// Pure reactive SKStore pipeline for `skpm`.
+//
+// Topology (single ContextGraph stage `"skpm"`, 100% keyed EagerDirs):
+//
+//   /skpm/in/repo/          ──┐
+//   /skpm/in/catalog/       ──┼──► /skpm/resolved/      (per-scope SemVer solver)
+//   /skpm/in/manifests/     ──┤          │
+//   /skpm/in/policy/        ──┘          ▼
+//                                  /skpm/prod_deps_digest/ (cutoff on devDep edits!)
+//   /skpm/in/files/ ──► /skpm/prod_files_digest/ (cutoff on test-file edits!)
+//                   └──► /skpm/test_files_digest/
+//                                        │
+//                                        ▼
+//                                  /skpm/surface/       (prod files + prod deps)
+//                                        │
+//   /skpm/in/published/ ─────────────────┼──► /skpm/needs_version/
+//   /skpm/in/baseline_*/ ────────────────┴──► /skpm/affected/ (build vs test)
+
+module Skpm;
+
+const kStageId: String = "skpm";
+
+const kRepoDir: SKStore.DirName = SKStore.DirName::create("/skpm/in/repo/");
+const kCatalogDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/catalog/",
+);
+const kPublishedDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/published/",
+);
+const kManifestsDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/manifests/",
+);
+const kFilesDir: SKStore.DirName = SKStore.DirName::create("/skpm/in/files/");
+const kPolicyDir: SKStore.DirName = SKStore.DirName::create("/skpm/in/policy/");
+const kBaselineSurfaceDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/baseline_surface/",
+);
+const kBaselineTestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/baseline_test/",
+);
+
+const kResolvedDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/resolved/",
+);
+const kProdFilesDigestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/prod_files_digest/",
+);
+const kTestFilesDigestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/test_files_digest/",
+);
+const kProdDepsDigestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/prod_deps_digest/",
+);
+const kPubProdDepsDigestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/pub_prod_deps_digest/",
+);
+const kDevDepsDigestDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/dev_deps_digest/",
+);
+const kSurfaceDir: SKStore.DirName = SKStore.DirName::create("/skpm/surface/");
+const kNeedsVersionDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/needs_version/",
+);
+const kAffectedDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/affected/",
+);
+
+fun repoHandle(): SKStore.EHandle<SKStore.SID, RepoPackageFile> {
+  SKStore.EHandle(SKStore.SID::keyType, RepoPackageFile::type, kRepoDir)
+}
+
+fun catalogHandle(): SKStore.EHandle<SKStore.SID, CatalogEntryFile> {
+  SKStore.EHandle(SKStore.SID::keyType, CatalogEntryFile::type, kCatalogDir)
+}
+
+fun publishedHandle(): SKStore.EHandle<SKStore.SID, PublishedSurfaceFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    PublishedSurfaceFile::type,
+    kPublishedDir,
+  )
+}
+
+fun manifestsHandle(): SKStore.EHandle<SKStore.SID, WorkspaceManifestFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    WorkspaceManifestFile::type,
+    kManifestsDir,
+  )
+}
+
+fun filesHandle(): SKStore.EHandle<SKStore.SID, WorkspaceFilesFile> {
+  SKStore.EHandle(SKStore.SID::keyType, WorkspaceFilesFile::type, kFilesDir)
+}
+
+fun policyHandle(): SKStore.EHandle<SKStore.SID, PolicyFile> {
+  SKStore.EHandle(SKStore.SID::keyType, PolicyFile::type, kPolicyDir)
+}
+
+fun baselineSurfaceHandle(): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kBaselineSurfaceDir,
+  )
+}
+
+fun baselineTestHandle(): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kBaselineTestDir,
+  )
+}
+
+fun resolvedHandle(): SKStore.EHandle<SKStore.SID, ResolvedScopeFile> {
+  SKStore.EHandle(SKStore.SID::keyType, ResolvedScopeFile::type, kResolvedDir)
+}
+
+fun surfaceHandle(): SKStore.EHandle<SKStore.SID, SurfaceFile> {
+  SKStore.EHandle(SKStore.SID::keyType, SurfaceFile::type, kSurfaceDir)
+}
+
+fun needsVersionHandle(): SKStore.EHandle<SKStore.SID, NeedsVersionFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    NeedsVersionFile::type,
+    kNeedsVersionDir,
+  )
+}
+
+fun affectedHandle(): SKStore.EHandle<SKStore.SID, AffectedFile> {
+  SKStore.EHandle(SKStore.SID::keyType, AffectedFile::type, kAffectedDir)
+}
+
+private fun hashSortedMap(m: Map<String, String>): String {
+  if (m.isEmpty()) return blake3Hex("");
+  parts = mutable Vector<String>[];
+  for (k in m.keys().collect(Array).sorted()) {
+    parts.push(`${k}=${m[k]}`)
+  };
+  blake3Hex(parts.toArray().join("\n"))
+}
+
+// Wire the complete `skpm` reactive pipeline into a `SKStore.GraphContext`.
+fun wireSkpmStage(
+  g: mutable SKStore.GraphContext,
+  _upstreams: readonly Map<String, SKStore.Context>,
+): void {
+  repoH = g.input(
+    SKStore.SID::keyType,
+    RepoPackageFile::type,
+    kRepoDir,
+    Array[],
+  );
+  catalogH = g.input(
+    SKStore.SID::keyType,
+    CatalogEntryFile::type,
+    kCatalogDir,
+    Array[],
+  );
+  publishedH = g.input(
+    SKStore.SID::keyType,
+    PublishedSurfaceFile::type,
+    kPublishedDir,
+    Array[],
+  );
+  manifestsH = g.input(
+    SKStore.SID::keyType,
+    WorkspaceManifestFile::type,
+    kManifestsDir,
+    Array[],
+  );
+  filesH = g.input(
+    SKStore.SID::keyType,
+    WorkspaceFilesFile::type,
+    kFilesDir,
+    Array[],
+  );
+  policyH = g.input(
+    SKStore.SID::keyType,
+    PolicyFile::type,
+    kPolicyDir,
+    Array[(SKStore.SID("active"), PolicyFile{})],
+  );
+  baselineSurfaceH = g.input(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kBaselineSurfaceDir,
+    Array[],
+  );
+  baselineTestH = g.input(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kBaselineTestDir,
+    Array[],
+  );
+
+  // 1. Resolve each workspace manifest into both `published` and (when matching
+  //    workspace-override globs) `workspace-override` scopes simultaneously.
+  resolvedH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    ResolvedScopeFile::type,
+    kResolvedDir,
+    (r, w, _k, vs) ~> {
+      manifest = vs.first;
+      policy = r.maybeGet(policyH, SKStore.SID("active")).default(PolicyFile{});
+      lookup = mutable ResolverLookup{
+        getCatalog => (grp, depName) ->
+          r.maybeGet(catalogH, SKStore.SID(catalogKey(grp, depName))),
+        getRepoPackage => depName -> r.maybeGet(repoH, SKStore.SID(depName)),
+        getWorkspaceManifest => depName ->
+          r.maybeGet(manifestsH, SKStore.SID(depName)),
+      };
+
+      pubScope = resolveWorkspaceScope(
+        manifest,
+        policy,
+        ProfilePublished(),
+        lookup,
+      );
+      w.set(SKStore.SID(pubScope.scopeId), pubScope);
+
+      wsScope = resolveWorkspaceScope(
+        manifest,
+        policy,
+        ProfileWorkspaceOverride(),
+        lookup,
+      );
+      w.set(SKStore.SID(wsScope.scopeId), wsScope)
+    },
+  );
+
+  // 2. Project prod vs test file digests separately so test-file edits cut off
+  //    before `/skpm/surface/` and `/skpm/needs_version/`.
+  prodFilesDigestH = g.map(
+    filesH,
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kProdFilesDigestDir,
+    (_r, w, k, vs) ~> {
+      wf = vs.first;
+      w.set(k, SKStore.StringFile(hashSortedMap(wf.prodFileHashes)))
+    },
+  );
+
+  testFilesDigestH = g.map(
+    filesH,
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kTestFilesDigestDir,
+    (_r, w, k, vs) ~> {
+      wf = vs.first;
+      w.set(k, SKStore.StringFile(hashSortedMap(wf.testFileHashes)))
+    },
+  );
+
+  // Helper to hash a scope's prod or dev dependencies, folding in workspace-dep
+  // prod file digests (so edits in workspace dependencies propagate) and
+  // resolution errors (so broken scopes never match clean/empty digests).
+  hashScopeDeps = (
+    r: mutable SKStore.ReadContext,
+    scopeOpt: ?ResolvedScopeFile,
+    wantProd: Bool,
+  ) ~> {
+    scopeOpt match {
+    | None() -> blake3Hex("MISSING_SCOPE")
+    | Some(scope) ->
+      parts = mutable Vector<String>[];
+      for (d in scope.deps) {
+        if (d.kind.isProdSurface() == wantProd) {
+          wsSuffix = if (d.source == "workspace") {
+            wsFilesHash = r
+              .maybeGet(prodFilesDigestH, SKStore.SID(d.name))
+              .map(f -> f.value)
+              .default(blake3Hex(""));
+            `{ws:${wsFilesHash}}`
+          } else {
+            ""
+          };
+          parts.push(
+            `${d.name}@${d.version}#${d.integrity}[${d.peerSetId}]${wsSuffix}`,
+          )
+        }
+      };
+      relevantErrors = if (wantProd) scope.prodErrors else scope.devErrors;
+      for (e in relevantErrors) {
+        parts.push(`ERR:${e}`)
+      };
+      blake3Hex(parts.toArray().join("\n"))
+    }
+  };
+
+  // 3. Project prod vs dev dependency digests separately so devDependency edits
+  //    cut off before `/skpm/surface/` and `/skpm/needs_version/`.
+  //    `pubProdDepsDigestH` always uses `ProfilePublished()` for publishing
+  //    decisions, while `prodDepsDigestH` / `devDepsDigestH` track `policy.profile`
+  //    for CI `/skpm/affected/`.
+  pubProdDepsDigestH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kPubProdDepsDigestDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      sKey = SKStore.SID(scopeKey(manifest.pkgName, ProfilePublished()));
+      prodHash = hashScopeDeps(r, r.maybeGet(resolvedH, sKey), true);
+      w.set(k, SKStore.StringFile(prodHash))
+    },
+  );
+
+  prodDepsDigestH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kProdDepsDigestDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      policy = r.maybeGet(policyH, SKStore.SID("active")).default(PolicyFile{});
+      sKey = SKStore.SID(scopeKey(manifest.pkgName, policy.profile));
+      prodHash = hashScopeDeps(r, r.maybeGet(resolvedH, sKey), true);
+      w.set(k, SKStore.StringFile(prodHash))
+    },
+  );
+
+  devDepsDigestH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kDevDepsDigestDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      policy = r.maybeGet(policyH, SKStore.SID("active")).default(PolicyFile{});
+      sKey = SKStore.SID(scopeKey(manifest.pkgName, policy.profile));
+      devHash = hashScopeDeps(r, r.maybeGet(resolvedH, sKey), false);
+      w.set(k, SKStore.StringFile(devHash))
+    },
+  );
+
+  // 4. Production surface hash (depends ONLY on prod files + `ProfilePublished()` prod deps).
+  surfaceH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    SurfaceFile::type,
+    kSurfaceDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      pfHash = r
+        .maybeGet(prodFilesDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      pdHash = r
+        .maybeGet(pubProdDepsDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      sHash = blake3Hex(
+        `prod-files:${pfHash}\nprod-deps:${pdHash}\nmanifest:${
+          manifest.manifestSurfaceHash
+        }`,
+      );
+      w.set(
+        k,
+        SurfaceFile{
+          pkgName => manifest.pkgName,
+          prodFilesHash => pfHash,
+          prodDepsHash => pdHash,
+          surfaceHash => sHash,
+        },
+      )
+    },
+  );
+
+  // 5. `/skpm/needs_version/`: compare `/skpm/surface/` against `/skpm/in/published/`.
+  _ = g.map(
+    surfaceH,
+    SKStore.SID::keyType,
+    NeedsVersionFile::type,
+    kNeedsVersionDir,
+    (r, w, k, vs) ~> {
+      surf = vs.first;
+      curVer = r.maybeGet(manifestsH, k).map(m -> m.version).default("0.0.0");
+      nv = r.maybeGet(publishedH, k) match {
+      | None() ->
+        NeedsVersionFile{
+          pkgName => surf.pkgName,
+          currentVersion => curVer,
+          publishedVersion => None(),
+          needsBump => true,
+          reason => "never published",
+          surfaceHash => surf.surfaceHash,
+        }
+      | Some(pub) ->
+        if (pub.surfaceHash == surf.surfaceHash) {
+          NeedsVersionFile{
+            pkgName => surf.pkgName,
+            currentVersion => curVer,
+            publishedVersion => Some(pub.version),
+            needsBump => false,
+            reason => `unchanged since ${pub.version}`,
+            surfaceHash => surf.surfaceHash,
+          }
+        } else {
+          alreadyBumped = (
+            parseVersion(curVer),
+            parseVersion(pub.version),
+          ) match {
+          | (Some(cv), Some(pv)) -> cv.compare_precedence(pv) == GT()
+          | _ -> false
+          };
+          if (alreadyBumped) {
+            NeedsVersionFile{
+              pkgName => surf.pkgName,
+              currentVersion => curVer,
+              publishedVersion => Some(pub.version),
+              needsBump => false,
+              reason => `already bumped to ${curVer} (> ${pub.version})`,
+              surfaceHash => surf.surfaceHash,
+            }
+          } else {
+            NeedsVersionFile{
+              pkgName => surf.pkgName,
+              currentVersion => curVer,
+              publishedVersion => Some(pub.version),
+              needsBump => true,
+              reason => `production surface changed since ${pub.version}`,
+              surfaceHash => surf.surfaceHash,
+            }
+          }
+        }
+      };
+      w.set(k, nv)
+    },
+  );
+
+  // 6. `/skpm/affected/`: fine-grained build vs test CI invalidation (tracks active `policy.profile`).
+  _ = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    AffectedFile::type,
+    kAffectedDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      pfHash = r
+        .maybeGet(prodFilesDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      activePdHash = r
+        .maybeGet(prodDepsDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      activeBuildHash = blake3Hex(
+        `prod-files:${pfHash}\nprod-deps:${activePdHash}\nmanifest:${
+          manifest.manifestSurfaceHash
+        }`,
+      );
+      testFilesH = r
+        .maybeGet(testFilesDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      devDepsH = r
+        .maybeGet(devDepsDigestH, k)
+        .map(f -> f.value)
+        .default(blake3Hex(""));
+      combinedTestDigest = blake3Hex(
+        `test-files:${testFilesH}\ndev-deps:${devDepsH}`,
+      );
+
+      reasons = mutable Vector<String>[];
+      buildAffected = r.maybeGet(baselineSurfaceH, k) match {
+      | Some(base) ->
+        if (activeBuildHash != base.value) {
+          reasons.push("production surface changed");
+          true
+        } else {
+          false
+        }
+      | None() ->
+        reasons.push("no build baseline");
+        true
+      };
+
+      testOnlyChanged = r.maybeGet(baselineTestH, k) match {
+      | Some(base) ->
+        if (combinedTestDigest != base.value) {
+          reasons.push("test files or devDependencies changed");
+          true
+        } else {
+          false
+        }
+      | None() ->
+        reasons.push("no test baseline");
+        true
+      };
+
+      w.set(
+        k,
+        AffectedFile{
+          pkgName => manifest.pkgName,
+          buildAffected,
+          testAffected => buildAffected || testOnlyChanged,
+          reasons => reasons.toArray(),
+          buildHash => activeBuildHash,
+          testDigest => combinedTestDigest,
+        },
+      )
+    },
+  )
+}
+
+// Create a standalone `SKStore.ContextGraph` pre-wired with the `skpm` stage.
+fun createGraph(
+  durability: SKStore.Durability = SKStore.InMemory(),
+): mutable SKStore.ContextGraph {
+  graph = SKStore.ContextGraph::create{durability};
+  graph.addStage{
+    id => kStageId,
+    builder => SKStore.LambdaStageBuilder(wireSkpmStage),
+  };
+  graph
+}
+
+module end;

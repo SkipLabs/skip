@@ -1,0 +1,238 @@
+// Pure immutable data model for `skpm` (reactive polyglot package manager).
+// All SKStore.File types implement `Equality` so SKStore cuts off downstream
+// recomputation whenever resolved closures or production surfaces are unchanged.
+
+module Skpm;
+
+base class Ecosystem uses Orderable, Show {
+  children =
+  | EcoNpm()
+  | EcoSkip()
+  | EcoPyPi()
+  | EcoCargo()
+  | EcoGo()
+  | EcoCustom(name: String)
+
+  fun toString(): String
+  | EcoNpm() -> "npm"
+  | EcoSkip() -> "skip"
+  | EcoPyPi() -> "pypi"
+  | EcoCargo() -> "cargo"
+  | EcoGo() -> "go"
+  | EcoCustom(n) -> n
+
+  static fun fromString(raw: String): Ecosystem {
+    raw.trim().lowercase() match {
+    | "npm" | "js" | "ts" -> EcoNpm()
+    | "skip" | "skiplang" | "skargo" -> EcoSkip()
+    | "pypi" | "python" | "py" -> EcoPyPi()
+    | "cargo" | "rust" | "rs" -> EcoCargo()
+    | "go" | "golang" -> EcoGo()
+    | other -> EcoCustom(other)
+    }
+  }
+}
+
+base class ProfileMode uses Orderable, Show {
+  children =
+  | ProfilePublished()
+  | ProfileWorkspaceOverride()
+
+  fun toString(): String
+  | ProfilePublished() -> "published"
+  | ProfileWorkspaceOverride() -> "workspace-override"
+
+  static fun fromString(raw: String): ProfileMode {
+    raw.trim().lowercase() match {
+    | "workspace-override" | "workspace" -> ProfileWorkspaceOverride()
+    | _ -> ProfilePublished()
+    }
+  }
+}
+
+base class DepKind uses Orderable, Show {
+  children =
+  | DepProd()
+  | DepDev()
+  | DepPeer()
+  | DepOptional()
+
+  fun toString(): String
+  | DepProd() -> "prod"
+  | DepDev() -> "dev"
+  | DepPeer() -> "peer"
+  | DepOptional() -> "optional"
+
+  fun isProdSurface(): Bool
+  | DepProd()
+  | DepPeer()
+  | DepOptional() ->
+    true
+  | DepDev() -> false
+}
+
+class DepSpec{
+  name: String,
+  req: String,
+  kind: DepKind = DepProd(),
+} uses Orderable, Show {
+  fun toString(): String {
+    `${this.name}@${this.req}(${this.kind})`
+  }
+}
+
+class OverrideRule{
+  scopeGlob: String,
+  depName: String,
+  targetReq: String,
+  reason: String = "",
+} uses Orderable, Show {
+  fun toString(): String {
+    `override[${this.scopeGlob}] ${this.depName} -> ${this.targetReq}`
+  }
+}
+
+class EvictionRule{
+  scopeGlob: String,
+  depName: String,
+  range: String,
+  advisory: String = "",
+} uses Orderable, Show {
+  fun toString(): String {
+    `evict[${this.scopeGlob}] ${this.depName}@${this.range}`
+  }
+}
+
+class PackageRelease{
+  name: String,
+  version: String,
+  integrity: String,
+  deps: Array<DepSpec> = Array[],
+  peerDeps: Array<DepSpec> = Array[],
+  evicted: Bool = false,
+  advisory: String = "",
+} uses Orderable, Show {
+  fun toString(): String {
+    `${this.name}@${this.version}`
+  }
+}
+
+// --- Reactive Input Files (SKStore EagerDir) ---
+
+class RepoPackageFile(
+  name: String,
+  releases: Array<PackageRelease>,
+) extends SKStore.File uses Equality
+
+class CatalogEntryFile(
+  group: String,
+  name: String,
+  req: String,
+) extends SKStore.File uses Equality
+
+class PublishedSurfaceFile(
+  pkgName: String,
+  version: String,
+  surfaceHash: String,
+) extends SKStore.File uses Equality
+
+class WorkspaceManifestFile{
+  pkgName: String,
+  version: String,
+  relPath: String,
+  ecosystem: Ecosystem = EcoNpm(),
+  deps: Array<DepSpec> = Array[],
+  peerDeps: Array<DepSpec> = Array[],
+  localOverrides: Array<OverrideRule> = Array[],
+  localEvictions: Array<EvictionRule> = Array[],
+  manifestSurfaceHash: String = "",
+} extends SKStore.File uses Equality
+
+class WorkspaceFilesFile{
+  pkgName: String,
+  prodFileHashes: Map<String, String> = Map[],
+  testFileHashes: Map<String, String> = Map[],
+} extends SKStore.File uses Equality
+
+class PolicyFile{
+  snapshotId: String = "S0",
+  profile: ProfileMode = ProfilePublished(),
+  globalOverrides: Array<OverrideRule> = Array[],
+  globalEvictions: Array<EvictionRule> = Array[],
+  denyPostinstallByDefault: Bool = true,
+  allowPostinstall: Array<String> = Array[],
+  // Glob patterns for packages whose external deps matching workspace packages
+  // are automatically overridden to `workspace:*` under `ProfileWorkspaceOverride`.
+  workspaceOverrideGlobs: Array<String> = Array["examples/**"],
+} extends SKStore.File uses Equality
+
+// --- Reactive Derived Output Files (SKStore EagerDir) ---
+
+class ResolvedDep{
+  name: String,
+  version: String,
+  integrity: String,
+  source: String,
+  reason: String,
+  peerSetId: String = "",
+  kind: DepKind = DepProd(),
+} uses Orderable, Show {
+  fun toString(): String {
+    peerSuffix = if (this.peerSetId.isEmpty()) "" else `[${this.peerSetId}]`;
+    `${this.name}@${this.version}${peerSuffix} (${this.source}: ${this.reason})`
+  }
+}
+
+class ResolvedScopeFile{
+  scopeId: String,
+  pkgName: String,
+  profile: ProfileMode,
+  deps: Array<ResolvedDep>,
+  errors: Array<String>,
+  closureHash: String,
+  prodErrors: Array<String> = Array[],
+  devErrors: Array<String> = Array[],
+} extends SKStore.File uses Equality
+
+class SurfaceFile{
+  pkgName: String,
+  prodFilesHash: String,
+  prodDepsHash: String,
+  surfaceHash: String,
+} extends SKStore.File uses Equality
+
+class NeedsVersionFile{
+  pkgName: String,
+  currentVersion: String,
+  publishedVersion: ?String,
+  needsBump: Bool,
+  reason: String,
+  surfaceHash: String,
+} extends SKStore.File uses Equality
+
+class AffectedFile{
+  pkgName: String,
+  buildAffected: Bool,
+  testAffected: Bool,
+  reasons: Array<String>,
+  buildHash: String = "",
+  testDigest: String = "",
+} extends SKStore.File uses Equality
+
+// Helper to compute deterministic BLAKE3-128 hex digests.
+fun blake3Hex(data: String): String {
+  Blake3.hash128String(data).toStringHex()
+}
+
+// Canonical catalog key: "<group>/<name>" (default group is "default").
+fun catalogKey(group: String, name: String): String {
+  g = if (group.isEmpty()) "default" else group;
+  `${g}/${name}`
+}
+
+// Canonical scope key for dual-profile coexistence in one SKStore.
+fun scopeKey(pkgName: String, profile: ProfileMode): String {
+  `${pkgName}@${profile}`
+}
+
+module end;

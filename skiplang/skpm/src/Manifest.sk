@@ -1,0 +1,394 @@
+// Manifest, catalog, and workspace configuration parsers using `JSON`, `TOML`,
+// and `SKGlob`. Pure functions with zero filesystem side effects so they can be
+// invoked directly inside reactive SKStore mappers or fed from disk walkers.
+
+module Skpm;
+
+class WorkspaceConfig{
+  members: Array<String> = Array["packages/*"],
+  exclude: Array<String> = Array[],
+  testGlobs: Array<String> = Array[
+    "tests/**",
+    "test/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/__tests__/**",
+    "docs/**",
+    "*.md",
+  ],
+  catalogs: Array<CatalogEntryFile> = Array[],
+  policy: PolicyFile = PolicyFile{},
+} uses Equality
+
+// Parse a `package.json` document into a `WorkspaceManifestFile`.
+fun parsePackageJson(
+  relPath: String,
+  content: String,
+): Result<WorkspaceManifestFile, String> {
+  raw = try {
+    JSON.decode(content)
+  } catch {
+  | exn ->
+    return Failure(`Invalid package.json at ${relPath}: ${exn.getMessage()}`)
+  };
+  obj = raw match {
+  | JSON.Object(m) -> m
+  | _ -> return Failure(`package.json at ${relPath} must be a JSON object`)
+  };
+  pkgName = obj.maybeGet("name") match {
+  | Some(JSON.String(s)) if (!s.isEmpty()) -> s
+  | _ -> relPath
+  };
+  version = obj.maybeGet("version") match {
+  | Some(JSON.String(s)) if (!s.isEmpty()) -> s
+  | _ -> "0.0.0"
+  };
+
+  // Deduplicate runtime/dev dependencies by name with explicit kind precedence:
+  // DepOptional > DepProd > DepDev (npm specifies that optionalDependencies
+  // overrides a same-name entry in dependencies). Store peerDependencies
+  // separately so a peer range never clobbers a same-name devDependencies pin.
+  depMap = mutable Map<String, DepSpec>[];
+  collectJsonDeps(obj, "devDependencies", DepDev(), depMap);
+  collectJsonDeps(obj, "dependencies", DepProd(), depMap);
+  collectJsonDeps(obj, "optionalDependencies", DepOptional(), depMap);
+  deps = depMap.values().collect(Array).sorted();
+
+  peerMap = mutable Map<String, DepSpec>[];
+  collectJsonDeps(obj, "peerDependencies", DepPeer(), peerMap);
+  peerDeps = peerMap.values().collect(Array).sorted();
+
+  localOverrides = mutable Vector<OverrideRule>[];
+  obj.maybeGet("overrides") match {
+  | Some(JSON.Object(ovMap)) ->
+    for (k => v in ovMap) {
+      v match {
+      | JSON.String(req) ->
+        localOverrides.push(
+          OverrideRule{
+            scopeGlob => relPath,
+            depName => k,
+            targetReq => req,
+            reason => `local package.json override in ${pkgName}`,
+          },
+        )
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+
+  // Compute deterministic canonical hash of all root package.json keys except
+  // `devDependencies`, `version`, and `overrides` so edits to `exports`, `main`,
+  // `bin`, `type`, `files`, `engines`, etc. invalidate the production surface.
+  surfaceEntries = mutable Vector<String>[];
+  for (k in obj.keys().collect(Array).sorted()) {
+    if (k != "devDependencies" && k != "version" && k != "overrides") {
+      surfaceEntries.push(`${k}:${obj[k].encode()}`)
+    }
+  };
+  manifestSurfaceHash = blake3Hex(surfaceEntries.toArray().join("\n"));
+
+  Success(
+    WorkspaceManifestFile{
+      pkgName,
+      version,
+      relPath,
+      ecosystem => EcoNpm(),
+      deps,
+      peerDeps,
+      localOverrides => localOverrides.toArray().sorted(),
+      localEvictions => Array[],
+      manifestSurfaceHash,
+    },
+  )
+}
+
+private fun collectJsonDeps(
+  obj: Map<String, JSON.Value>,
+  field: String,
+  kind: DepKind,
+  out: mutable Map<String, DepSpec>,
+): void {
+  obj.maybeGet(field) match {
+  | Some(JSON.Object(m)) ->
+    for (name => v in m) {
+      v match {
+      | JSON.String(req) -> out.set(name, DepSpec{name, req, kind})
+      | _ -> void
+      }
+    }
+  | _ -> void
+  }
+}
+
+// Parse a `skpm.toml` workspace + catalog + policy file.
+//
+// Example:
+//   [workspace]
+//   members = ["packages/*", "examples/*"]
+//   exclude = ["**/node_modules/**"]
+//   test-globs = ["tests/**", "**/*.test.ts"]
+//
+//   [catalog]
+//   zod = "^3.23.0"
+//
+//   [catalogs.react19]
+//   react = "^19.0.0"
+//
+//   [policy]
+//   snapshot = "S42"
+//   profile = "workspace-override"
+//   workspace-override-globs = ["examples/**"]
+//   deny-postinstall-by-default = true
+//   allow-postinstall = ["esbuild"]
+//
+//   [[overrides]]
+//   scope = "examples/**"
+//   dep = "zod"
+//   req = "3.23.8"
+//   reason = "pin for example"
+//
+//   [[evictions]]
+//   scope = "**"
+//   dep = "lodash"
+//   range = "<4.17.21"
+//   advisory = "CVE-2021-23337"
+fun parseSkpmToml(content: String): Result<WorkspaceConfig, String> {
+  try {
+    tbl = TOML.decode(content);
+
+    members = mutable Vector<String>[];
+    hasMembers = false;
+    exclude = mutable Vector<String>[];
+    testGlobs = mutable Vector<String>[];
+    hasCustomTestGlobs = false;
+
+    tbl.maybeGetTable("workspace") match {
+    | Some(ws) ->
+      ws.maybeGetArray("members").each(arr -> {
+        !hasMembers = true;
+        for (v in arr) {
+          members.push(v.expectString())
+        }
+      });
+      ws.maybeGetArray("exclude").each(arr -> {
+        for (v in arr) {
+          exclude.push(v.expectString())
+        }
+      });
+      ws.maybeGetArray("test-globs").each(arr -> {
+        !hasCustomTestGlobs = true;
+        for (v in arr) {
+          testGlobs.push(v.expectString())
+        }
+      })
+    | None() -> void
+    };
+
+    catalogs = mutable Vector<CatalogEntryFile>[];
+    tbl.maybeGetTable("catalog") match {
+    | Some(cat) ->
+      for (name => v in cat.rawMap()) {
+        catalogs.push(CatalogEntryFile("default", name, v.expectString()))
+      }
+    | None() -> void
+    };
+    tbl.maybeGetTable("catalogs") match {
+    | Some(groups) ->
+      for (groupName => gv in groups.rawMap()) {
+        gt = gv.expectTable();
+        for (name => v in gt.rawMap()) {
+          catalogs.push(CatalogEntryFile(groupName, name, v.expectString()))
+        }
+      }
+    | None() -> void
+    };
+
+    snapshotId = "S0";
+    profile: ProfileMode = ProfilePublished();
+    denyPostinstallByDefault = true;
+    allowPostinstall = mutable Vector<String>[];
+    workspaceOverrideGlobs = mutable Vector<String>[];
+    hasWsOvGlobs = false;
+
+    tbl.maybeGetTable("policy") match {
+    | Some(pol) ->
+      pol.maybeGetString("snapshot").each(s -> !snapshotId = s);
+      pol.maybeGetString("profile").each(p ->
+        !profile = ProfileMode::fromString(p)
+      );
+      pol.maybeGetBool("deny-postinstall-by-default").each(b ->
+        !denyPostinstallByDefault = b
+      );
+      pol.maybeGetArray("allow-postinstall").each(arr -> {
+        for (v in arr) {
+          allowPostinstall.push(v.expectString())
+        }
+      });
+      pol.maybeGetArray("workspace-override-globs").each(arr -> {
+        !hasWsOvGlobs = true;
+        for (v in arr) {
+          workspaceOverrideGlobs.push(v.expectString())
+        }
+      })
+    | None() -> void
+    };
+
+    globalOverrides = mutable Vector<OverrideRule>[];
+    tbl.maybeGetArray("overrides") match {
+    | Some(arr) ->
+      for (v in arr) {
+        rt = v.expectTable();
+        scopeGlob = rt.maybeGetString("scope").default("**");
+        SKGlob.Glob::compile(scopeGlob) match {
+        | Failure(err) ->
+          return Failure(`Invalid override scope glob '${scopeGlob}': ${err}`)
+        | Success _ -> void
+        };
+        globalOverrides.push(
+          OverrideRule{
+            scopeGlob,
+            depName => rt.getString("dep"),
+            targetReq => rt.getString("req"),
+            reason => rt.maybeGetString("reason").default(""),
+          },
+        )
+      }
+    | None() -> void
+    };
+
+    globalEvictions = mutable Vector<EvictionRule>[];
+    tbl.maybeGetArray("evictions") match {
+    | Some(arr) ->
+      for (v in arr) {
+        rt = v.expectTable();
+        scopeGlob = rt.maybeGetString("scope").default("**");
+        SKGlob.Glob::compile(scopeGlob) match {
+        | Failure(err) ->
+          return Failure(`Invalid eviction scope glob '${scopeGlob}': ${err}`)
+        | Success _ -> void
+        };
+        range = rt.getString("range");
+        parseEvictionRange(range) match {
+        | Failure(err) -> return Failure(`Invalid eviction range: ${err}`)
+        | Success _ -> void
+        };
+        globalEvictions.push(
+          EvictionRule{
+            scopeGlob,
+            depName => rt.getString("dep"),
+            range,
+            advisory => rt.maybeGetString("advisory").default(""),
+          },
+        )
+      }
+    | None() -> void
+    };
+
+    finalMembers = if (hasMembers) members.toArray() else Array["packages/*"];
+    finalExclude = exclude.toArray();
+    finalTestGlobs = if (hasCustomTestGlobs) testGlobs.toArray() else {
+      WorkspaceConfig{}.testGlobs
+    };
+    finalWsOvGlobs = if (hasWsOvGlobs) workspaceOverrideGlobs.toArray() else {
+      Array["examples/**"]
+    };
+
+    SKGlob.GlobSet::compile(finalMembers) match {
+    | Failure(err) -> return Failure(`Invalid workspace.members glob: ${err}`)
+    | Success _ -> void
+    };
+    SKGlob.GlobSet::compile(finalExclude) match {
+    | Failure(err) -> return Failure(`Invalid workspace.exclude glob: ${err}`)
+    | Success _ -> void
+    };
+    SKGlob.GlobSet::compile(finalTestGlobs) match {
+    | Failure(err) ->
+      return Failure(`Invalid workspace.test-globs glob: ${err}`)
+    | Success _ -> void
+    };
+    SKGlob.GlobSet::compile(finalWsOvGlobs) match {
+    | Failure(err) ->
+      return Failure(`Invalid policy.workspace-override-globs glob: ${err}`)
+    | Success _ -> void
+    };
+
+    Success(
+      WorkspaceConfig{
+        members => finalMembers,
+        exclude => finalExclude,
+        testGlobs => finalTestGlobs,
+        catalogs => catalogs.toArray(),
+        policy => PolicyFile{
+          snapshotId,
+          profile,
+          globalOverrides => globalOverrides.toArray(),
+          globalEvictions => globalEvictions.toArray().sorted(),
+          denyPostinstallByDefault,
+          allowPostinstall => allowPostinstall.toArray().sorted(),
+          workspaceOverrideGlobs => finalWsOvGlobs,
+        },
+      },
+    )
+  } catch {
+  | exn -> Failure(`Invalid skpm.toml: ${exn.getMessage()}`)
+  }
+}
+
+// Match candidate workspace member paths against `members` and `exclude` globs.
+fun filterWorkspaceMembers(
+  candidates: Array<String>,
+  members: Array<String>,
+  exclude: Array<String> = Array[],
+): Array<String> {
+  includeSet = SKGlob.GlobSet::compile(members) match {
+  | Success(gs) -> gs
+  | Failure _ -> return Array[]
+  };
+  excludeSet = SKGlob.GlobSet::compile(exclude) match {
+  | Success(gs) -> gs
+  | Failure _ -> SKGlob.GlobSet::mustCompile(Array[])
+  };
+  out = mutable Vector<String>[];
+  for (p in candidates) {
+    if (includeSet.isMatch(p) && !excludeSet.isMatch(p)) {
+      out.push(p)
+    }
+  };
+  out.toArray().sorted()
+}
+
+// Partition a package's relative file -> contentHash map into production files
+// and test/doc files using `SKGlob.GlobSet`.
+fun classifyPackageFiles(
+  pkgName: String,
+  fileHashes: Map<String, String>,
+  testGlobs: Array<String> = WorkspaceConfig{}.testGlobs,
+): WorkspaceFilesFile {
+  testSet = SKGlob.GlobSet::compile(testGlobs) match {
+  | Success(gs) -> gs
+  | Failure _ -> SKGlob.GlobSet::mustCompile(Array[])
+  };
+  prodMap = mutable Map<String, String>[];
+  testMap = mutable Map<String, String>[];
+  for (relPath => digest in fileHashes) {
+    // Root `package.json` is already hashed via `manifestSurfaceHash` +
+    // `prodDepsDigestH`; keep nested `*/package.json` files as prod files.
+    if (relPath == "package.json") {
+      continue
+    };
+    if (testSet.isMatch(relPath)) {
+      testMap.set(relPath, digest)
+    } else {
+      prodMap.set(relPath, digest)
+    }
+  };
+  WorkspaceFilesFile{
+    pkgName,
+    prodFileHashes => prodMap.chill(),
+    testFileHashes => testMap.chill(),
+  }
+}
+
+module end;
