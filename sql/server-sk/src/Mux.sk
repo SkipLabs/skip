@@ -1,0 +1,565 @@
+module SkdbServer;
+
+const kMaxClockSkewMs: Int = 10 * 60 * 1000;
+const kMaxSessionDurationMs: Int = 10 * 60 * 1000;
+const kMaxActiveStreams: Int = 256;
+
+base class MuxMsg {
+  children =
+  | MuxAuthMsg{
+    version: Int,
+    accessKey: String,
+    nonce: Array<UInt8>,
+    signature: Array<UInt8>,
+    deviceUuid: String,
+    date: String,
+    clientVersion: String,
+  }
+  | MuxGoawayMsg(lastStream: Int, errorCode: Int, msg: String)
+  | MuxPingMsg()
+  | MuxPongMsg()
+  | MuxStreamDataMsg(stream: Int, payload: Array<UInt8>)
+  | MuxStreamCloseMsg(stream: Int)
+  | MuxStreamResetMsg(stream: Int, errorCode: Int, msg: String)
+}
+
+fun encodeGoawayMsg(
+  lastStream: Int,
+  errorCode: Int,
+  msg: String,
+): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(0x01000000);
+  w.writeU32BE(lastStream.and(0xFFFFFF));
+  w.writeU32BE(errorCode);
+  msgBytes = msg.utf8();
+  w.writeU32BE(msgBytes.size());
+  w.writeBytes(msgBytes);
+  w.toArray()
+}
+
+fun encodePongMsg(): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(0x06000000);
+  w.toArray()
+}
+
+fun encodeStreamDataMsg(
+  stream: Int,
+  data: readonly Array<UInt8>,
+): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(0x02000000.or(stream.and(0xFFFFFF)));
+  w.writeBytes(data);
+  w.toArray()
+}
+
+fun encodeStreamCloseMsg(stream: Int): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(0x03000000.or(stream.and(0xFFFFFF)));
+  w.toArray()
+}
+
+fun encodeStreamErrorMsg(
+  stream: Int,
+  errorCode: Int,
+  msg: String,
+): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(0x04000000.or(stream.and(0xFFFFFF)));
+  w.writeU32BE(errorCode);
+  msgBytes = msg.utf8();
+  w.writeU32BE(msgBytes.size());
+  w.writeBytes(msgBytes);
+  w.toArray()
+}
+
+fun decodeMuxMsg(data: readonly Array<UInt8>): MuxMsg {
+  r = mutable ByteReader(data);
+  typeAndStream = r.readU32BE();
+  msgType = typeAndStream.ushr(24).and(0xFF);
+  stream = typeAndStream.and(0xFFFFFF);
+  msgType match {
+  | 0 ->
+    if (stream != 0) invariant_violation("Auth should happen on stream zero");
+    version = r.readU32BE().ushr(24).and(0xFF);
+    accessKeyRaw = r.readBytes(27);
+    zeroIdx = 27;
+    for (i in Range(0, 27)) {
+      if (accessKeyRaw[i].toInt() == 0) {
+        !zeroIdx = i;
+        break void
+      }
+    };
+    accessKey = String::fromUtf8(accessKeyRaw.slice(0, zeroIdx).chill());
+    nonce = r.readBytes(8);
+    signature = r.readBytes(32);
+    deviceUuid = r.readUtf8(36);
+    dateLenFlag = r.readU8().and(0x1);
+    dateLen = if (dateLenFlag == 0) 24 else 27;
+    date = r.readUtf8(dateLen);
+    clientVersionLen = r.readU8();
+    clientVersion = r.readUtf8(clientVersionLen);
+    MuxAuthMsg{
+      version,
+      accessKey,
+      nonce,
+      signature,
+      deviceUuid,
+      date,
+      clientVersion,
+    }
+  | 1 ->
+    if (stream != 0) invariant_violation("Goaway should happen on stream zero");
+    lastStream = r.readU32BE().and(0xFFFFFF);
+    errorCode = r.readU32BE();
+    msgLen = r.readU32BE();
+    MuxGoawayMsg(lastStream, errorCode, r.readUtf8(msgLen))
+  | 2 -> MuxStreamDataMsg(stream, r.readRemaining())
+  | 3 -> MuxStreamCloseMsg(stream)
+  | 4 ->
+    errorCode = r.readU32BE();
+    msgLen = r.readU32BE();
+    MuxStreamResetMsg(stream, errorCode, r.readUtf8(msgLen))
+  | 5 ->
+    if (stream != 0) invariant_violation("Received ping on non-zero stream");
+    MuxPingMsg()
+  | 6 ->
+    if (stream != 0) invariant_violation("Received pong on non-zero stream");
+    MuxPongMsg()
+  | _ -> invariant_violation(`Could not decode mux layer msg type ${msgType}`)
+  }
+}
+
+// Parse ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS(.sss)?Z` into epoch ms.
+fun parseIso8601UtcMs(s: String): ?Int {
+  bytes = s.utf8();
+  n = bytes.size();
+  if (n < 20 || bytes[n - 1].toInt() != 90/* 'Z' */ ) return None();
+  if (
+    bytes[4].toInt() != 45 ||
+    bytes[7].toInt() != 45 ||
+    bytes[10].toInt() != 84 ||
+    bytes[13].toInt() != 58 ||
+    bytes[16].toInt() != 58
+  ) {
+    return None()
+  };
+  readDigits = (start: Int, len: Int) -> {
+    acc = 0;
+    for (i in Range(start, start + len)) {
+      c = bytes[i].toInt() - 48;
+      if (c < 0 || c > 9) return (None() : ?Int);
+      !acc = acc * 10 + c
+    };
+    Some(acc)
+  };
+  (year, month, day, hour, minute, second) = (
+    readDigits(0, 4),
+    readDigits(5, 2),
+    readDigits(8, 2),
+    readDigits(11, 2),
+    readDigits(14, 2),
+    readDigits(17, 2),
+  ) match {
+  | (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) ->
+    (y, mo, d, h, mi, se)
+  | _ -> return None()
+  };
+  if (month < 1 || month > 12 || day < 1 || day > 31) return None();
+  if (hour > 23 || minute > 59 || second > 60) return None();
+
+  ms = if (n > 20) {
+    if (bytes[19].toInt() != 46/* '.' */ ) return None();
+    fracLen = n - 21;
+    if (fracLen < 1 || fracLen > 9) return None();
+    fracVal = readDigits(20, min(3, fracLen)) match {
+    | Some(v) -> v
+    | None() -> return None()
+    };
+    if (fracLen == 1) fracVal * 100 else if (fracLen == 2) fracVal * 10 else {
+      fracVal
+    }
+  } else {
+    0
+  };
+
+  // Howard Hinnant civil-from-days inverse: days since 1970-01-01.
+  y = if (month <= 2) year - 1 else year;
+  era = if (y >= 0) y / 400 else (y - 399) / 400;
+  yoe = y - era * 400;
+  m = month;
+  doy = (153 * (m + (if (m > 2) -3 else 9)) + 2) / 5 + day - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  days = era * 146097 + doe - 719468;
+  secs = ((days * 24 + hour) * 60 + minute) * 60 + second;
+  Some(secs * 1000 + ms)
+}
+
+fun signAuth(
+  accessKey: String,
+  privateKey: readonly Array<UInt8>,
+  nonce: readonly Array<UInt8>,
+  date: String,
+): Array<UInt8> {
+  nonce64 = Base64.encodeBytes(nonce.chill());
+  content = `auth${accessKey}${date}${nonce64}`;
+  Sha256.hmac(privateKey, content.utf8())
+}
+
+base class MuxSocketState {
+  children =
+  | MuxIdle()
+  | MuxAuth()
+  | MuxClosing()
+  | MuxCloseWait()
+  | MuxClosed()
+}
+
+base class MuxStreamState {
+  children =
+  | StreamOpen()
+  | StreamClosing()
+  | StreamCloseWait()
+  | StreamClosed()
+}
+
+mutable class MuxStream(
+  id: Int,
+  private socket: mutable MuxedSocket,
+  mutable state: MuxStreamState = StreamOpen(),
+  mutable onData: untracked Array<UInt8> -> void = untracked _ -> void,
+  mutable onClose: untracked () -> void = untracked () -> void,
+  mutable onError: untracked (Int, String) -> void = untracked (_, _) -> void,
+  mutable onLifecycleClosed: untracked () -> void = untracked () -> void,
+) {
+  untracked mutable fun send(data: readonly Array<UInt8>): void {
+    this.state match {
+    | StreamOpen()
+    | StreamCloseWait() ->
+      this.socket.sendRaw(encodeStreamDataMsg(this.id, data))
+    | _ -> void
+    }
+  }
+
+  untracked mutable fun close(): void {
+    this.state match {
+    | StreamClosed()
+    | StreamClosing() ->
+      void
+    | StreamOpen() ->
+      this.!state = StreamClosing();
+      this.socket.sendRaw(encodeStreamCloseMsg(this.id))
+    | StreamCloseWait() ->
+      this.!state = StreamClosed();
+      this.socket.sendRaw(encodeStreamCloseMsg(this.id));
+      this.socket.removeStream(this.id);
+      this.onLifecycleClosed()
+    }
+  }
+
+  untracked mutable fun error(errorCode: Int, msg: String): void {
+    this.state match {
+    | StreamClosed()
+    | StreamClosing() ->
+      this.!state = StreamClosed();
+      this.socket.removeStream(this.id);
+      this.onLifecycleClosed()
+    | StreamOpen()
+    | StreamCloseWait() ->
+      this.!state = StreamClosed();
+      this.socket.sendRaw(encodeStreamErrorMsg(this.id, errorCode, msg));
+      this.socket.removeStream(this.id);
+      this.onLifecycleClosed()
+    }
+  }
+
+  untracked mutable fun handleData(payload: Array<UInt8>): void {
+    this.state match {
+    | StreamOpen()
+    | StreamClosing() ->
+      this.onData(payload)
+    | _ -> void
+    }
+  }
+
+  untracked mutable fun handleRemoteClose(): Bool {
+    this.state match {
+    | StreamClosed()
+    | StreamCloseWait() ->
+      false
+    | StreamOpen() ->
+      this.!state = StreamCloseWait();
+      this.onClose();
+      false
+    | StreamClosing() ->
+      this.!state = StreamClosed();
+      this.onClose();
+      this.onLifecycleClosed();
+      true
+    }
+  }
+
+  untracked mutable fun handleRemoteError(errorCode: Int, msg: String): void {
+    this.state match {
+    | StreamClosed() -> void
+    | _ ->
+      this.!state = StreamClosed();
+      this.onError(errorCode, msg);
+      this.onLifecycleClosed()
+    }
+  }
+}
+
+mutable class MuxedSocket(
+  private sendWsBinary: untracked Array<UInt8> -> void,
+  private closeWs: untracked (Int, String) -> void,
+  private onStream: untracked (mutable MuxedSocket, mutable MuxStream) -> void,
+  private getDecryptedKey: untracked MuxAuthMsg -> ?Array<UInt8>,
+  private onAuthSuccess: untracked MuxAuthMsg -> Bool = _ -> true,
+  mutable state: MuxSocketState = MuxIdle(),
+  private mutable nextStream: Int = 2,
+  private mutable otherStreamWatermark: Int = 0,
+  private activeStreams: mutable Map<Int, mutable MuxStream> = mutable Map[],
+  private mutable authAtMs: Int = 0,
+) {
+  untracked mutable fun sendRaw(bytes: Array<UInt8>): void {
+    this.sendWsBinary(bytes)
+  }
+
+  mutable fun removeStream(id: Int): void {
+    _ = this.activeStreams.maybeRemove(id)
+  }
+
+  readonly fun isClosed(): Bool {
+    this.state is MuxClosed _
+  }
+
+  untracked mutable fun checkSessionExpiry(nowMs: Int): Bool {
+    this.state match {
+    | MuxAuth()
+    | MuxClosing() ->
+      if (nowMs - this.authAtMs > kMaxSessionDurationMs) {
+        this.errorSocket(1003, "session timeout");
+        true
+      } else {
+        false
+      }
+    | _ -> false
+    }
+  }
+
+  untracked mutable fun openStream(): ?mutable MuxStream {
+    this.state match {
+    | MuxAuth() ->
+      if (this.activeStreams.size() >= kMaxActiveStreams) {
+        return None()
+      };
+      id = this.nextStream;
+      this.!nextStream = id + 2;
+      s = mutable MuxStream(id, this);
+      this.activeStreams.set(id, s);
+      Some(s)
+    | _ -> None()
+    }
+  }
+
+  private untracked mutable fun verifyAuth(auth: MuxAuthMsg): Bool {
+    nowMs = Time.time_ms();
+    authMs = parseIso8601UtcMs(auth.date) match {
+    | Some(ms) -> ms
+    | None() -> return false
+    };
+    delta = if (nowMs >= authMs) nowMs - authMs else authMs - nowMs;
+    if (delta > kMaxClockSkewMs) return false;
+    key = this.getDecryptedKey(auth) match {
+    | Some(k) -> k
+    | None() -> return false
+    };
+    expected = signAuth(auth.accessKey, key, auth.nonce, auth.date);
+    if (!Sha256.constantTimeEqual(expected, auth.signature)) {
+      return false
+    };
+    this.onAuthSuccess(auth)
+  }
+
+  untracked mutable fun closeAllStreamsOnError(
+    errorCode: Int,
+    msg: String,
+  ): void {
+    ids = this.activeStreams.keys().collect(Array);
+    for (id in ids) {
+      this.activeStreams.maybeGet(id).each(s ->
+        s.handleRemoteError(errorCode, msg)
+      )
+    };
+    this.activeStreams.clear()
+  }
+
+  untracked mutable fun errorSocket(errorCode: Int, msg: String): void {
+    this.state match {
+    | MuxClosing()
+    | MuxClosed() ->
+      this.activeStreams.clear();
+      this.!state = MuxClosed()
+    | MuxIdle()
+    | MuxCloseWait()
+    | MuxAuth() ->
+      this.closeAllStreamsOnError(errorCode, msg);
+      this.!state = MuxClosed();
+      lastLocal = if (this.nextStream >= 2) this.nextStream - 2 else 0;
+      lastStream = max(lastLocal, this.otherStreamWatermark);
+      this.sendWsBinary(encodeGoawayMsg(lastStream, errorCode, msg));
+      this.closeWs(1002, msg)
+    }
+  }
+
+  untracked mutable fun closeSocket(): void {
+    this.state match {
+    | MuxClosed()
+    | MuxClosing() ->
+      void
+    | MuxIdle() ->
+      this.!state = MuxClosed();
+      this.closeWs(1000, "")
+    | MuxCloseWait() ->
+      this.!state = MuxClosed();
+      this.closeWs(1000, "")
+    | MuxAuth() ->
+      ids = this.activeStreams.keys().collect(Array);
+      for (id in ids) {
+        this.activeStreams.maybeGet(id).each(s -> s.close())
+      };
+      this.!state = MuxClosing();
+      this.closeWs(1000, "")
+    }
+  }
+
+  untracked mutable fun onSocketClose(): void {
+    this.state match {
+    | MuxClosed()
+    | MuxCloseWait() ->
+      void
+    | MuxIdle()
+    | MuxAuth() ->
+      ids = this.activeStreams.keys().collect(Array);
+      for (id in ids) {
+        this.activeStreams.maybeGet(id).each(s -> _ = s.handleRemoteClose())
+      };
+      this.activeStreams.clear();
+      this.!state = MuxCloseWait();
+      this.closeSocket()
+    | MuxClosing() ->
+      ids = this.activeStreams.keys().collect(Array);
+      for (id in ids) {
+        this.activeStreams.maybeGet(id).each(s -> _ = s.handleRemoteClose())
+      };
+      this.activeStreams.clear();
+      this.!state = MuxClosed()
+    }
+  }
+
+  untracked mutable fun onSocketMessage(payload: Array<UInt8>): void {
+    this.state match {
+    | MuxCloseWait()
+    | MuxClosed() ->
+      void
+    | MuxIdle() ->
+      msg = try {
+        decodeMuxMsg(payload)
+      } catch {
+      | _ ->
+        this.errorSocket(1000, "Could not decode mux message");
+        return void
+      };
+      msg match {
+      | auth @ MuxAuthMsg _ ->
+        if (!this.verifyAuth(auth)) {
+          this.errorSocket(1002, "Authentication failed");
+          return void
+        };
+        this.!authAtMs = Time.time_ms();
+        this.!state = MuxAuth()
+      | MuxGoawayMsg(_, code, emsg) ->
+        this.closeAllStreamsOnError(code, emsg);
+        this.!state = MuxClosed()
+      | MuxStreamDataMsg _
+      | MuxStreamCloseMsg _
+      | MuxStreamResetMsg _ ->
+        this.errorSocket(1001, "Not yet authenticated")
+      | MuxPingMsg()
+      | MuxPongMsg() ->
+        void
+      }
+    | MuxAuth()
+    | MuxClosing() ->
+      nowMs = Time.time_ms();
+      if (nowMs - this.authAtMs > kMaxSessionDurationMs) {
+        this.errorSocket(1003, "session timeout");
+        return void
+      };
+      msg = try {
+        decodeMuxMsg(payload)
+      } catch {
+      | _ ->
+        this.errorSocket(1000, "Could not decode mux message");
+        return void
+      };
+      msg match {
+      | MuxPingMsg() -> this.sendWsBinary(encodePongMsg())
+      | MuxPongMsg() -> void
+      | MuxGoawayMsg(_, code, emsg) ->
+        this.closeAllStreamsOnError(code, emsg);
+        this.!state = MuxClosed()
+      | MuxAuthMsg _ ->
+        auth = msg match {
+        | a @ MuxAuthMsg _ -> a
+        | _ -> invariant_violation("unreachable")
+        };
+        if (!this.verifyAuth(auth)) {
+          this.errorSocket(1002, "Authentication failed");
+          return void
+        };
+        this.!authAtMs = Time.time_ms()
+      | MuxStreamResetMsg(streamId, code, emsg) ->
+        this.activeStreams.maybeGet(streamId).each(s -> {
+          s.handleRemoteError(code, emsg);
+          _ = this.activeStreams.maybeRemove(streamId)
+        })
+      | MuxStreamCloseMsg(streamId) ->
+        this.activeStreams.maybeGet(streamId).each(s -> {
+          if (s.handleRemoteClose()) {
+            _ = this.activeStreams.maybeRemove(streamId)
+          }
+        })
+      | MuxStreamDataMsg(streamId, data) ->
+        streamOpt = this.activeStreams.maybeGet(streamId);
+        stream = streamOpt match {
+        | Some(s) -> Some(s)
+        | None() ->
+          if (this.state is MuxClosing _) {
+            None()
+          } else if (
+            streamId % 2 == 1 &&
+            streamId > this.otherStreamWatermark
+          ) {
+            if (this.activeStreams.size() >= kMaxActiveStreams) {
+              this.errorSocket(1008, "Too many active streams");
+              return void
+            };
+            this.!otherStreamWatermark = streamId;
+            s = mutable MuxStream(streamId, this);
+            this.activeStreams.set(streamId, s);
+            this.onStream(this, s);
+            Some(s)
+          } else {
+            None()
+          }
+        };
+        stream.each(s -> s.handleData(data))
+      }
+    }
+  }
+}
+
+module end;

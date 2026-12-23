@@ -1,0 +1,68 @@
+module SkdbServer;
+
+private fun u32Bytes(n: Int): Array<UInt8> {
+  w = mutable ByteWriter();
+  w.writeU32BE(n);
+  w.toArray()
+}
+
+untracked fun setupMuxTestStream(
+  sock: mutable MuxedSocket,
+  s: mutable MuxStream,
+): void {
+  s.!onData = untracked data -> {
+    r = mutable ByteReader(data);
+    reqType = r.readI32BE();
+    reqType match {
+    | 0 -> s.close()
+    | 1 ->
+      n = r.readI32BE();
+      s.send(u32Bytes(n))
+    | 2 ->
+      n = r.readI32BE();
+      if (n < 0 || n > 100000) {
+        s.error(2000, "count out of range")
+      } else {
+        for (i in Range(0, n + 1)) {
+          s.send(u32Bytes(i))
+        }
+      }
+    | 3 ->
+      sock.openStream().each(newStream -> {
+        setupMuxTestStream(sock, newStream);
+        newStream.send(u32Bytes(0xABCDEF12))
+      })
+    | 4 -> s.error(5, "server errored stream")
+    | 5 ->
+      streams = mutable Vector<mutable MuxStream>[];
+      for (_ in Range(0, 6)) {
+        sock.openStream().each(ns -> {
+          ns.send(u32Bytes(0));
+          streams.push(ns)
+        })
+      };
+      for (i in Range(1, 10001)) {
+        payload = u32Bytes(i);
+        for (ns in streams) {
+          ns.send(payload)
+        }
+      };
+      for (ns in streams) {
+        ns.close()
+      }
+    | _ -> s.error(2000, `unknown mux test op ${reqType}`)
+    }
+  };
+  s.!onClose = untracked () -> s.close();
+  s.!onError = untracked (_, _) -> void
+}
+
+untracked fun muxTestDecryptedKey(auth: MuxAuthMsg): ?Array<UInt8> {
+  auth.accessKey match {
+  | "ABCDEFGHIJKLMNOPQRST" -> Some("test".utf8())
+  | "root" -> Some("very_secure".utf8())
+  | _ -> None()
+  }
+}
+
+module end;

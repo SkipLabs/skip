@@ -1,0 +1,166 @@
+module SkdbServer;
+
+const kDefaultSkdbPort: Int = 3586;
+const kDefaultMuxPort: Int = 8090;
+const kDefaultSkdbPath: String = "/skdb/build/skdb";
+const kDefaultSkdbInitPath: String = "/skdb/build/init.sql";
+const kDefaultSkdbDatabases: String = "/var/db";
+
+const kDefaultBindHost: String = "127.0.0.1";
+const kDefaultMaxWorkers: Int = 64;
+
+fun isValidDbName(db: String): Bool {
+  n = db.length();
+  if (n < 1 || n > 64) return false;
+  for (c in db.chars()) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '-';
+    if (!ok) return false
+  };
+  true
+}
+
+fun isValidSqlIdent(name: String): Bool {
+  n = name.length();
+  if (n < 1 || n > 128) return false;
+  first = true;
+  for (c in name.chars()) {
+    ok = if (first) {
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    } else {
+      (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_'
+    };
+    if (!ok) return false;
+    !first = false
+  };
+  true
+}
+
+class ServerConfig{
+  bindHost: String = kDefaultBindHost,
+  port: Int = kDefaultSkdbPort,
+  skdbPath: String = kDefaultSkdbPath,
+  skdbInitPath: String = kDefaultSkdbInitPath,
+  skdbDatabases: String = kDefaultSkdbDatabases,
+  muxOnly: Bool = false,
+  muxPort: ?Int = None(),
+  concurrencyMode: String = "forked",
+  enableDevEndpoints: Bool = false,
+  maxWorkers: Int = kDefaultMaxWorkers,
+} {
+  fun resolveDbPath(db: String): String {
+    Path.join(this.skdbDatabases, `${db}.db`)
+  }
+
+  static untracked fun fromPropertiesFile(path: String): ServerConfig {
+    content = FileSystem.readTextFile(path);
+    props = mutable Map<String, String>[];
+    for (rawLine in content.split("\n")) {
+      line = rawLine.trim();
+      if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) {
+        continue
+      };
+      if (line.contains("=")) {
+        (k, v) = line.splitFirst("=");
+        props.set(k.trim(), v.trim())
+      } else if (line.contains(":")) {
+        (k, v) = line.splitFirst(":");
+        props.set(k.trim(), v.trim())
+      }
+    };
+    port = props
+      .maybeGet("skdb_port")
+      .flatMap(s -> s.toIntOption())
+      .default(kDefaultSkdbPort);
+    ServerConfig{
+      port,
+      skdbPath => props.maybeGet("skdb").default(kDefaultSkdbPath),
+      skdbInitPath => props.maybeGet("skdb_init").default(kDefaultSkdbInitPath),
+      skdbDatabases => props
+        .maybeGet("skdb_databases")
+        .default(kDefaultSkdbDatabases),
+    }
+  }
+
+  static untracked fun fromArgs(args: Array<String>): ServerConfig {
+    cfg = ServerConfig{};
+    i = 0;
+    while (i < args.size()) {
+      arg = args[i];
+      if (arg == "--config" && i + 1 < args.size()) {
+        path = args[i + 1];
+        if (FileSystem.exists(path)) {
+          loaded = static::fromPropertiesFile(path);
+          !cfg = cfg with {
+            port => loaded.port,
+            skdbPath => loaded.skdbPath,
+            skdbInitPath => loaded.skdbInitPath,
+            skdbDatabases => loaded.skdbDatabases,
+          }
+        };
+        !i = i + 2
+      } else if (arg == "--host" && i + 1 < args.size()) {
+        !cfg = cfg with {bindHost => args[i + 1]};
+        !i = i + 2
+      } else if (arg == "--enable-dev-endpoints") {
+        !cfg = cfg with {enableDevEndpoints => true};
+        !i = i + 1
+      } else if (arg == "--max-workers" && i + 1 < args.size()) {
+        raw = args[i + 1];
+        parsed = raw.toIntOption() match {
+        | Some(n) if (n >= 1 && n <= 4096) -> n
+        | _ ->
+          invariant_violation(
+            `Invalid --max-workers value '${raw}' (expected integer in 1..4096)`,
+          )
+        };
+        !cfg = cfg with {maxWorkers => parsed};
+        !i = i + 2
+      } else if (arg == "--mux-only") {
+        !cfg = cfg with {muxOnly => true};
+        !i = i + 1
+      } else if (arg == "--mux-port") {
+        if (i + 1 >= args.size()) {
+          invariant_violation("--mux-port requires a port argument in 1..65535")
+        };
+        raw = args[i + 1];
+        parsed = raw.toIntOption() match {
+        | Some(p) if (p >= 1 && p <= 65535) -> p
+        | _ ->
+          invariant_violation(
+            `Invalid --mux-port value '${raw}' (expected integer in 1..65535)`,
+          )
+        };
+        !cfg = cfg with {muxPort => Some(parsed)};
+        !i = i + 2
+      } else if (arg == "--mode") {
+        if (i + 1 >= args.size()) {
+          invariant_violation("--mode requires a concurrency mode (forked)")
+        };
+        mode = args[i + 1];
+        if (mode != "forked") {
+          invariant_violation(
+            `Unsupported --mode '${mode}' (supported: forked)`,
+          )
+        };
+        !cfg = cfg with {concurrencyMode => mode};
+        !i = i + 2
+      } else {
+        !i = i + 1
+      }
+    };
+    if (cfg.muxOnly && cfg.muxPort.isNone()) {
+      !cfg = cfg with {muxPort => Some(kDefaultMuxPort)}
+    };
+    cfg
+  }
+}
+
+module end;

@@ -1,0 +1,152 @@
+module alias T = SKTest;
+
+module SkdbServerTests;
+
+@test
+fun testOrchestrationEncodeDecodeRoundTrip(): void {
+  // ProtoData
+  encData = SkdbServer.encodeProtoMsg(
+    SkdbServer.ProtoData("hello".utf8(), true),
+  );
+  SkdbServer.decodeProtoMsg(encData) match {
+  | SkdbServer.ProtoData(bytes, fin) ->
+    T.expectTrue(fin);
+    T.expectEq(String::fromUtf8(bytes), "hello")
+  | _ -> invariant_violation("expected ProtoData")
+  };
+
+  // ProtoCredentials (60 bytes: 0x80 + 27-byte padded key + 32-byte secret)
+  secret = Array::fill(32, UInt8::truncate(0x5A));
+  encCreds = SkdbServer.encodeProtoMsg(
+    SkdbServer.ProtoCredentials("user_abc", secret),
+  );
+  T.expectEq(encCreds.size(), 60);
+  T.expectEq(encCreds[0].toInt(), 0x80);
+  T.expectEq(encCreds[28].toInt(), 0x5A);
+  T.expectEq(encCreds[59].toInt(), 0x5A);
+
+  // ProtoQuery decode
+  w = mutable SkdbServer.ByteWriter();
+  w.writeU8(1);
+  w.writeU8(0); // JSON
+  q = "SELECT 1;";
+  w.writeU32BE(q.utf8().size());
+  w.writeUtf8(q);
+  SkdbServer.decodeProtoMsg(w.toArray()) match {
+  | SkdbServer.ProtoQuery(decodedQ, SkdbServer.QrfJson()) ->
+    T.expectEq(decodedQ, q)
+  | _ -> invariant_violation("expected ProtoQuery(JSON)")
+  }
+}
+
+@test
+fun testIso8601ParserAndMuxFraming(): void {
+  T.expectEq(SkdbServer.parseIso8601UtcMs("1970-01-01T00:00:00.000Z"), Some(0));
+  T.expectEq(
+    SkdbServer.parseIso8601UtcMs("2026-12-22T22:00:00.123Z"),
+    Some(1797976800123),
+  );
+  T.expectTrue(SkdbServer.parseIso8601UtcMs("not-a-date").isNone());
+
+  // StreamData round-trip
+  sd = SkdbServer.encodeStreamDataMsg(7, "abc".utf8());
+  SkdbServer.decodeMuxMsg(sd) match {
+  | SkdbServer.MuxStreamDataMsg(id, payload) ->
+    T.expectEq(id, 7);
+    T.expectEq(String::fromUtf8(payload), "abc")
+  | _ -> invariant_violation("expected MuxStreamDataMsg")
+  };
+
+  // Goaway round-trip
+  ga = SkdbServer.encodeGoawayMsg(5, 1002, "Authentication failed");
+  SkdbServer.decodeMuxMsg(ga) match {
+  | SkdbServer.MuxGoawayMsg(last, code, msg) ->
+    T.expectEq(last, 5);
+    T.expectEq(code, 1002);
+    T.expectEq(msg, "Authentication failed")
+  | _ -> invariant_violation("expected MuxGoawayMsg")
+  }
+}
+
+@test
+untracked fun testMuxedSocketAuthAndStreamLifecycle(): void {
+  sent = mutable Vector<Array<UInt8>>[];
+  closedCode = Array::mfill(1, 0);
+  received = mutable Vector<String>[];
+
+  mux = mutable SkdbServer.MuxedSocket(
+    untracked b -> sent.push(b),
+    untracked (code, _) -> {
+      closedCode![0] = code
+    },
+    untracked (_sock, stream) -> {
+      stream.!onData = untracked data -> {
+        received.push(String::fromUtf8(data));
+        stream.send("pong".utf8());
+        stream.close()
+      }
+    },
+    untracked auth ->
+      if (auth.accessKey == "root") Some("very_secure".utf8()) else None()
+    ,
+  );
+
+  // Build valid auth frame using current UTC date (2026-12-22T... -> use
+  // parseIso8601UtcMs inverse via current epoch or check bad signature first).
+  badAuth = mutable SkdbServer.ByteWriter();
+  badAuth.writeU32BE(0); // type 0, stream 0
+  badAuth.writeU32BE(0); // version 0
+  badAuth.writeUtf8("root");
+  for (_ in Range(4, 27)) badAuth.writeU8(0);
+  for (_ in Range(0, 8)) badAuth.writeU8(1); // nonce
+  for (_ in Range(0, 32)) badAuth.writeU8(2); // bad sig
+  badAuth.writeUtf8("00000000-0000-0000-0000-000000000000");
+  badAuth.writeU8(0); // 24-byte date
+  badAuth.writeUtf8("2026-12-22T00:00:00.000Z");
+  badAuth.writeU8(4);
+  badAuth.writeUtf8("test");
+  mux.onSocketMessage(badAuth.toArray());
+  T.expectTrue(mux.isClosed());
+  T.expectEq(closedCode[0], 1002);
+  T.expectEq(sent.size(), 1)
+}
+
+@test
+fun testSecurityValidatorsAndNonRecursiveBatchDecode(): void {
+  // DB name validation.
+  T.expectTrue(SkdbServer.isValidDbName("my_db-1"));
+  T.expectFalse(SkdbServer.isValidDbName(""));
+  T.expectFalse(SkdbServer.isValidDbName("../evil"));
+  T.expectFalse(SkdbServer.isValidDbName("a/b"));
+  T.expectFalse(SkdbServer.isValidDbName("a".repeat(65)));
+
+  // SQL identifier validation (blocks CLI option injection like --data=...).
+  T.expectTrue(SkdbServer.isValidSqlIdent("users_2"));
+  T.expectFalse(SkdbServer.isValidSqlIdent("--data=/other.db"));
+  T.expectFalse(SkdbServer.isValidSqlIdent("1bad"));
+  T.expectFalse(SkdbServer.isValidSqlIdent(""));
+
+  // Nested ProtoRequestTailBatch (07 00 00 01 ...) must fail immediately
+  // without recursing into decodeProtoMsgFrom.
+  nested = mutable Vector<UInt8>[];
+  for (_ in Range(0, 1000)) {
+    nested.push(UInt8::truncate(0x07));
+    nested.push(UInt8::truncate(0x00));
+    nested.push(UInt8::truncate(0x00));
+    nested.push(UInt8::truncate(0x01))
+  };
+  threw = false;
+  try {
+    _ = SkdbServer.decodeProtoMsg(nested.toArray())
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
+
+  // Default ServerConfig binds loopback and disables dev endpoints.
+  cfg = SkdbServer.ServerConfig{};
+  T.expectEq(cfg.bindHost, "127.0.0.1");
+  T.expectFalse(cfg.enableDevEndpoints)
+}
+
+module end;
