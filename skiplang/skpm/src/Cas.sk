@@ -1,0 +1,472 @@
+// Pure Skip BLAKE3 Content-Addressed Store (CAS) and USTAR tar.gz codec
+// backed by `SKCompress` (zero external `tar`/`gzip` subprocesses).
+
+module Skpm;
+
+// Compute a deterministic BLAKE3-128 hex digest over arbitrary binary bytes.
+fun blake3BytesHex(data: readonly Array<UInt8>): String {
+  // Encode bytes losslessly as hex before hashing with Blake3.hash128String
+  // (fast, deterministic across native64 and wasm32, handles non-UTF-8 bytes).
+  hexChars = Array[
+    '0',
+    '1',
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+    '7',
+    '8',
+    '9',
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'f',
+  ];
+  chars = mutable Vector<Char>[];
+  for (b in data) {
+    v = b.toInt();
+    chars.push(hexChars[v.ushr(4).and(0xF)]);
+    chars.push(hexChars[v.and(0xF)])
+  };
+  blake3Hex(String::fromChars(chars.toArray()))
+}
+
+// Validate a relative archive path to prevent zip-slip / path traversal.
+fun sanitizeArchivePath(raw: String): Result<String, String> {
+  p = raw.trim();
+  while (p.startsWith("./")) {
+    !p = p.stripPrefix("./")
+  };
+  if (p.isEmpty() || p.startsWith("/") || p.startsWith("\\")) {
+    return Failure(`unsafe archive path '${raw}': absolute or empty`)
+  };
+  for (seg in p.split("/")) {
+    if (seg == ".." || seg == ".") {
+      return Failure(`unsafe archive path '${raw}': path traversal segment`)
+    }
+  };
+  Success(p)
+}
+
+private fun writeAsciiField(
+  buf: mutable Array<UInt8>,
+  offset: Int,
+  width: Int,
+  text: String,
+): void {
+  bs = text.bytes();
+  n = min(bs.size(), width);
+  for (i in Range(0, n)) {
+    buf![offset + i] = bs[i]
+  }
+}
+
+private fun formatOctal(val: Int, digits: Int): String {
+  if (val == 0) {
+    return Array::fill(digits, '0').join("")
+  };
+  rev = mutable Vector<Char>[];
+  cur = val;
+  while (cur > 0) {
+    rev.push(Char::fromCode('0'.code() + cur.and(7)));
+    !cur = cur.ushr(3)
+  };
+  while (rev.size() < digits) {
+    rev.push('0')
+  };
+  out = mutable Vector<Char>[];
+  i = rev.size() - 1;
+  while (i >= 0) {
+    out.push(rev[i]);
+    !i = i - 1
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun readUtf8CString(
+  data: readonly Array<UInt8>,
+  offset: Int,
+  width: Int,
+): Result<String, String> {
+  end = width;
+  for (i in Range(0, width)) {
+    if (data[offset + i].toInt() == 0) {
+      !end = i;
+      break void
+    }
+  };
+  slice = Array::fillBy(end, i -> data[offset + i]);
+  Sknet.safeFromUtf8(slice) match {
+  | Success(s) -> Success(s)
+  | Failure(err) -> Failure(`invalid UTF-8 in tar header: ${err}`)
+  }
+}
+
+private fun parseOctalField(
+  data: readonly Array<UInt8>,
+  offset: Int,
+  width: Int,
+): Result<Int, String> {
+  raw = readUtf8CString(data, offset, width)?.trim();
+  if (raw.isEmpty()) return Success(0);
+  acc = 0;
+  for (c in raw.chars()) {
+    if (c < '0' || c > '7') {
+      return Failure(`invalid octal digit '${c}' in tar header`)
+    };
+    !acc = acc * 8 + (c.code() - '0'.code())
+  };
+  Success(acc)
+}
+
+private fun parsePaxPath(payload: Array<UInt8>): Result<?String, String> {
+  text = Sknet.safeFromUtf8(payload) match {
+  | Success(s) -> s
+  | Failure(err) -> return Failure(`invalid UTF-8 in PAX header: ${err}`)
+  };
+  pathOpt: ?String = None();
+  for (rawLine in text.split("\n")) {
+    if (rawLine.isEmpty()) continue;
+    if (!rawLine.contains(" ")) continue;
+    (_lenStr, kv) = rawLine.splitFirst(" ");
+    if (kv.startsWith("path=")) {
+      !pathOpt = Some(kv.stripPrefix("path="))
+    }
+  };
+  Success(pathOpt)
+}
+
+private fun isZeroBlock(data: readonly Array<UInt8>, offset: Int): Bool {
+  for (i in Range(0, 512)) {
+    if (data[offset + i].toInt() != 0) return false
+  };
+  true
+}
+
+// Encode a map of `relPath -> bytes` into a deterministic USTAR tar archive.
+fun tarEncode(entries: Map<String, Array<UInt8>>): Array<UInt8> {
+  out = mutable Vector<UInt8>[];
+  for (path in entries.keys().collect(Array).sorted()) {
+    invariant(
+      path.bytes().size() <= 100,
+      `tarEncode: path exceeds 100-byte USTAR limit: '${path}'`,
+    );
+    content = entries[path];
+    hdr = Array::mfill(512, UInt8::truncate(0));
+    writeAsciiField(hdr, 0, 100, path);
+    writeAsciiField(hdr, 100, 8, "0000644\0");
+    writeAsciiField(hdr, 108, 8, "0000000\0");
+    writeAsciiField(hdr, 116, 8, "0000000\0");
+    writeAsciiField(hdr, 124, 12, `${formatOctal(content.size(), 11)}\0`);
+    writeAsciiField(hdr, 136, 12, "00000000000\0");
+    // Checksum field filled with spaces during checksum computation.
+    for (i in Range(148, 156)) {
+      hdr![i] = UInt8::truncate(32)
+    };
+    hdr![156] = UInt8::truncate('0'.code()); // regular file
+    writeAsciiField(hdr, 257, 6, "ustar\0");
+    writeAsciiField(hdr, 263, 2, "00");
+
+    chk = 0;
+    for (i in Range(0, 512)) {
+      !chk = chk + hdr[i].toInt()
+    };
+    writeAsciiField(hdr, 148, 8, `${formatOctal(chk, 6)}\0 `);
+
+    for (b in hdr) {
+      out.push(b)
+    };
+    for (b in content) {
+      out.push(b)
+    };
+    rem = content.size() % 512;
+    if (rem != 0) {
+      for (_ in Range(0, 512 - rem)) {
+        out.push(UInt8::truncate(0))
+      }
+    }
+  };
+  // Two 512-byte zero blocks terminate a tar stream.
+  for (_ in Range(0, 1024)) {
+    out.push(UInt8::truncate(0))
+  };
+  out.toArray()
+}
+
+// Decode a USTAR/POSIX tar archive into `relPath -> bytes`, rejecting path
+// traversal and optionally stripping a leading `package/` npm prefix.
+fun tarDecode(
+  tarBytes: readonly Array<UInt8>,
+  stripPackagePrefix: Bool = true,
+): Result<Map<String, Array<UInt8>>, String> {
+  n = tarBytes.size();
+  if (n < 512 || (n % 512) != 0) {
+    return Failure(`invalid tar archive length ${n}`)
+  };
+  files = mutable Map<String, Array<UInt8>>[];
+  pos = 0;
+  pendingLongName: ?String = None();
+  while (pos + 512 <= n) {
+    if (isZeroBlock(tarBytes, pos)) break void;
+    name = readUtf8CString(tarBytes, pos, 100)?;
+    prefix = readUtf8CString(tarBytes, pos + 345, 155)?;
+    headerName = if (prefix.isEmpty()) name else `${prefix}/${name}`;
+    typeFlag = tarBytes[pos + 156].toInt();
+    size = parseOctalField(tarBytes, pos + 124, 12)?;
+    !pos = pos + 512;
+    if (pos + size > n) {
+      return Failure(`truncated tar entry '${headerName}'`)
+    };
+    if (typeFlag == 'L'.code()) {
+      // GNU long-name extension applies to the immediately following entry.
+      longBytes = Array::fillBy(size, i -> tarBytes[pos + i]);
+      longName = readUtf8CString(longBytes, 0, size)?;
+      !pendingLongName = Some(longName)
+    } else if (typeFlag == 'x'.code()) {
+      // PAX extended header for the immediately following entry.
+      paxBytes = Array::fillBy(size, i -> tarBytes[pos + i]);
+      parsePaxPath(paxBytes)?.each(p -> !pendingLongName = Some(p))
+    } else if (typeFlag == 'g'.code()) {
+      // Ignore global PAX headers unless they carry a path override.
+      paxBytes = Array::fillBy(size, i -> tarBytes[pos + i]);
+      if (parsePaxPath(paxBytes)?.isSome()) {
+        return Failure("unsupported global PAX path override in tar archive")
+      }
+    } else {
+      fullName = pendingLongName.default(headerName);
+      !pendingLongName = None();
+      // Regular file ('0' or '\0').
+      if (typeFlag == '0'.code() || typeFlag == 0) {
+        normPath = sanitizeArchivePath(fullName)?;
+        finalPath = if (stripPackagePrefix && normPath.startsWith("package/")) {
+          sanitizeArchivePath(normPath.stripPrefix("package/"))?
+        } else {
+          normPath
+        };
+        if (finalPath == ".skpm-complete") {
+          return Failure(
+            `unsafe archive path '${fullName}': reserved marker filename`,
+          )
+        };
+        payload = Array::fillBy(size, i -> tarBytes[pos + i]);
+        files.set(finalPath, payload)
+      }
+    };
+    blocks = (size + 511) / 512;
+    !pos = pos + blocks * 512
+  };
+  Success(files.chill())
+}
+
+// Compress a file map into a `.tar.gz` byte array using `SKCompress`.
+fun targzEncode(entries: Map<String, Array<UInt8>>): Array<UInt8> {
+  SKCompress.gzipCompress(tarEncode(entries))
+}
+
+// Decompress and unpack a `.tar.gz` byte array using `SKCompress`.
+fun targzDecode(
+  tgzBytes: readonly Array<UInt8>,
+  stripPackagePrefix: Bool = true,
+): Result<Map<String, Array<UInt8>>, String> {
+  tarBytes = SKCompress.gzipDecompress(tgzBytes) match {
+  | Success(b) -> b
+  | Failure(err) -> return Failure(`gzip decompression failed: ${err}`)
+  };
+  tarDecode(tarBytes, stripPackagePrefix)
+}
+
+private untracked fun writeBinaryFile(
+  path: String,
+  data: readonly Array<UInt8>,
+): Result<void, String> {
+  parent = Path.dirname(path);
+  if (!parent.isEmpty()) {
+    FileSystem.mkdirAll(parent) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to create '${parent}': ${err}`)
+    }
+  };
+  file = try {
+    IO.File::open(
+      path,
+      IO.OpenOptions{write => true, create => true, truncate => true},
+    )
+  } catch {
+  | exn -> return Failure(`failed to open '${path}': ${exn.getMessage()}`)
+  };
+  try {
+    file.write_all(data.bytes()) match {
+    | Success _ -> Success(void)
+    | Failure(err) -> Failure(`failed to write '${path}': ${err}`)
+    }
+  } finally {
+    file.close()
+  }
+}
+
+untracked fun writeBinaryFileAtomic(
+  dst: String,
+  data: readonly Array<UInt8>,
+): Result<void, String> {
+  tmp = `${dst}.tmp-${Ksuid::create()}`;
+  writeBinaryFile(tmp, data) match {
+  | Failure(err) ->
+    _ = FileSystem.removeFile(tmp);
+    return Failure(err)
+  | Success _ -> void
+  };
+  FileSystem.rename{from => tmp, to => dst} match {
+  | Success _ -> Success(void)
+  | Failure(err) ->
+    _ = FileSystem.removeFile(tmp);
+    Failure(`failed to rename '${tmp}' -> '${dst}': ${err}`)
+  }
+}
+
+private fun treeKeyFromIntegrity(integrity: String): Result<String, String> {
+  trimmed = integrity.trim();
+  if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") {
+    return Failure(`invalid CAS integrity key '${integrity}'`)
+  };
+  // Injective hex hash prevents path traversal and base64 token collisions.
+  Success(blake3Hex(trimmed))
+}
+
+// Content-addressed package store rooted at `rootDir`.
+//   <rootDir>/blobs/<h[0..2]>/<h>       raw immutable blobs
+//   <rootDir>/trees/<hash>/...          unpacked read-only package trees
+//   <rootDir>/trees/<hash>.complete     external completion marker
+class CasStore(rootDir: String) {
+  fun blobPath(digestHex: String): String {
+    shard = if (digestHex.length() >= 2) {
+      digestHex.getIter().take(2).collect(Array).join("")
+    } else {
+      "00"
+    };
+    Path.join(Path.join(Path.join(this.rootDir, "blobs"), shard), digestHex)
+  }
+
+  fun treePath(integrity: String): String {
+    tok = treeKeyFromIntegrity(integrity) match {
+    | Success(k) -> k
+    | Failure _ -> blake3Hex(`invalid:${integrity}`)
+    };
+    Path.join(Path.join(this.rootDir, "trees"), tok)
+  }
+
+  private fun treeMarkerPath(integrity: String): String {
+    `${this.treePath(integrity)}.complete`
+  }
+
+  untracked fun hasTree(integrity: String): Bool {
+    if (treeKeyFromIntegrity(integrity).isFailure()) return false;
+    FileSystem.exists(this.treeMarkerPath(integrity)) &&
+      FileSystem.isDirectory(this.treePath(integrity))
+  }
+
+  // Store raw bytes by BLAKE3-128 digest (idempotent, atomic).
+  untracked fun putBytes(data: readonly Array<UInt8>): Result<String, String> {
+    hex = blake3BytesHex(data);
+    dst = this.blobPath(hex);
+    if (!FileSystem.exists(dst)) {
+      writeBinaryFileAtomic(dst, data)?
+    };
+    Success(`blake3-${hex}`)
+  }
+
+  // Verify integrity (supporting `blake3-<hex>` and rejecting unsupported SRI
+  // algorithms so unverified tarballs never poison CAS), decompress with
+  // `SKCompress`, unpack via `tarDecode`, stage atomically into `<root>/tmp/`,
+  // mark files read-only, and rename into place.
+  untracked fun putTargz(
+    expectedIntegrity: String,
+    tgzBytes: readonly Array<UInt8>,
+  ): Result<String, String> {
+    actualHex = blake3BytesHex(tgzBytes);
+    actualIntegrity = `blake3-${actualHex}`;
+    if (!expectedIntegrity.isEmpty()) {
+      if (expectedIntegrity.startsWith("blake3-")) {
+        if (expectedIntegrity != actualIntegrity) {
+          return Failure(
+            `integrity mismatch: expected '${expectedIntegrity}', got '${actualIntegrity}'`,
+          )
+        }
+      } else {
+        return Failure(
+          `unsupported integrity algorithm in '${expectedIntegrity}' (only blake3- is verified)`,
+        )
+      }
+    };
+    key = if (expectedIntegrity.isEmpty()) actualIntegrity else {
+      expectedIntegrity
+    };
+    _ = treeKeyFromIntegrity(key)?;
+    tDir = this.treePath(key);
+    markerPath = this.treeMarkerPath(key);
+    if (this.hasTree(key)) {
+      return Success(tDir)
+    };
+    _ = this.putBytes(tgzBytes)?;
+    files = targzDecode(tgzBytes, true)?;
+
+    treesRoot = Path.join(this.rootDir, "trees");
+    tmpRoot = Path.join(this.rootDir, "tmp");
+    FileSystem.mkdirAll(treesRoot) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to create '${treesRoot}': ${err}`)
+    };
+    FileSystem.mkdirAll(tmpRoot) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to create '${tmpRoot}': ${err}`)
+    };
+
+    stageDir = Path.join(tmpRoot, `tree-${Ksuid::create()}`);
+    FileSystem.mkdirAll(stageDir) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to create '${stageDir}': ${err}`)
+    };
+
+    renamed = false;
+    try {
+      for (relPath => content in files) {
+        filePath = Path.join(stageDir, relPath);
+        writeBinaryFile(filePath, content)?;
+        _ = System.subprocess(Array["chmod", "a-w", "--", filePath])
+      };
+      FileSystem.rename{from => stageDir, to => tDir} match {
+      | Success _ -> !renamed = true
+      | Failure(err) ->
+        if (!this.hasTree(key)) {
+          // Recover from an incomplete tree left by a crashed prior publish.
+          if (FileSystem.lstat(tDir).isSome()) {
+            _ = System.subprocess(Array["chmod", "-R", "u+w", "--", tDir]);
+            _ = FileSystem.removeDirAll(tDir)
+          };
+          FileSystem.rename{from => stageDir, to => tDir} match {
+          | Success _ -> !renamed = true
+          | Failure(err2) ->
+            if (!this.hasTree(key)) {
+              return Failure(
+                `failed to publish CAS tree '${tDir}': ${err} (retry: ${err2})`,
+              )
+            }
+          }
+        }
+      };
+      writeBinaryFileAtomic(markerPath, `${key}\n`.bytes().collect(Array))?;
+      Success(tDir)
+    } catch {
+    | exn -> Failure(`failed to materialize CAS tree: ${exn.getMessage()}`)
+    } finally {
+      if (!renamed) {
+        _ = System.subprocess(Array["chmod", "-R", "u+w", "--", stageDir]);
+        _ = FileSystem.removeDirAll(stageDir)
+      }
+    }
+  }
+}
+
+module end;

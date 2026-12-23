@@ -1,0 +1,371 @@
+// Pure reactive `/skpm/layout/` projection and incremental filesystem
+// materializer (hardlinks for immutable CAS trees, symlinks for live workspace
+// packages, zero hoisting leaks).
+
+module Skpm;
+
+const kLayoutDir: SKStore.DirName = SKStore.DirName::create("/skpm/layout/");
+
+class LayoutEntry{
+  // Relative path under `<scopeRoot>/node_modules/` (e.g. `zod` or `@skipruntime/core`).
+  linkPath: String,
+  // Package version resolved for this entry.
+  version: String,
+  // CAS integrity key (or workspace digest for local packages).
+  integrity: String,
+  // Workspace relative path if `isWorkspace == true`, else empty.
+  workspaceRelPath: String = "",
+  isWorkspace: Bool = false,
+  peerSetId: String = "",
+} uses Orderable, Show {
+  fun toString(): String {
+    `${this.linkPath} -> ${this.version}#${this.integrity}`
+  }
+
+  fun stateLine(): String {
+    wsFlag = if (this.isWorkspace) "ws" else "cas";
+    `${this.linkPath}\t${wsFlag}\t${this.version}\t${this.integrity}\t${
+      this.workspaceRelPath
+    }\t${this.peerSetId}`
+  }
+}
+
+class LayoutScopeFile{
+  scopeId: String,
+  pkgName: String,
+  profile: ProfileMode,
+  entries: Array<LayoutEntry>,
+  layoutHash: String,
+} extends SKStore.File uses Equality
+
+class LayoutSyncStats{
+  added: Int,
+  updated: Int,
+  removed: Int,
+  unchanged: Int,
+} uses Equality, Show {
+  fun toString(): String {
+    `LayoutSyncStats(added=${this.added}, updated=${this.updated}, removed=${
+      this.removed
+    }, unchanged=${this.unchanged})`
+  }
+}
+
+fun layoutHandle(): SKStore.EHandle<SKStore.SID, LayoutScopeFile> {
+  SKStore.EHandle(SKStore.SID::keyType, LayoutScopeFile::type, kLayoutDir)
+}
+
+// Compute the deterministic scoped layout projection from a `ResolvedScopeFile`.
+fun computeLayoutScope(
+  scope: ResolvedScopeFile,
+  workspaceRelPaths: Map<String, String>,
+): LayoutScopeFile {
+  entries = mutable Vector<LayoutEntry>[];
+  for (d in scope.deps) {
+    isWs = d.source == "workspace";
+    wsRel = if (isWs) workspaceRelPaths.maybeGet(d.name).default("") else "";
+    entries.push(
+      LayoutEntry{
+        linkPath => d.name,
+        version => d.version,
+        integrity => d.integrity,
+        workspaceRelPath => wsRel,
+        isWorkspace => isWs,
+        peerSetId => d.peerSetId,
+      },
+    )
+  };
+  sortedEntries = entries.toArray().sorted();
+  hashBuf = mutable Vector<String>[];
+  for (e in sortedEntries) {
+    hashBuf.push(e.stateLine())
+  };
+  lHash = blake3Hex(hashBuf.toArray().join("\n"));
+  LayoutScopeFile{
+    scopeId => scope.scopeId,
+    pkgName => scope.pkgName,
+    profile => scope.profile,
+    entries => sortedEntries,
+    layoutHash => lHash,
+  }
+}
+
+private fun isValidPkgSegment(seg: String): Bool {
+  if (seg.isEmpty() || seg == "." || seg == ".." || seg.startsWith(".")) {
+    return false
+  };
+  for (c in seg.chars()) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= '0' && c <= '9') ||
+      c == '-' ||
+      c == '_' ||
+      c == '.' ||
+      c == '~';
+    if (!ok) return false
+  };
+  true
+}
+
+// Strictly validate npm package names (`pkg` or `@scope/pkg`) to block path
+// traversal, shell metacharacters, and state-file delimiter injection.
+fun validatePackageName(name: String): Result<String, String> {
+  if (name.isEmpty() || name.length() > 214) {
+    return Failure(`invalid package name '${name}'`)
+  };
+  if (name.startsWith("@")) {
+    rest = name.stripPrefix("@");
+    if (!rest.contains("/")) {
+      return Failure(`invalid scoped package name '${name}'`)
+    };
+    (scope, pkg) = rest.splitFirst("/");
+    if (
+      pkg.contains("/") ||
+      !isValidPkgSegment(scope) ||
+      !isValidPkgSegment(pkg)
+    ) {
+      return Failure(`invalid scoped package name '${name}'`)
+    };
+    Success(name)
+  } else {
+    if (name.contains("/") || !isValidPkgSegment(name)) {
+      return Failure(`invalid package name '${name}'`)
+    };
+    Success(name)
+  }
+}
+
+private untracked fun ensureNotSymlink(path: String): Result<void, String> {
+  FileSystem.lstat(path) match {
+  | Some(st) if (st.kind() is FKSymlink()) ->
+    Failure(`refusing to traverse symlinked directory '${path}'`)
+  | _ -> Success(void)
+  }
+}
+
+private untracked fun removeEntryNoShell(path: String): Result<void, String> {
+  FileSystem.lstat(path) match {
+  | None() -> Success(void)
+  | Some(st) if (st.kind() is FKDirectory()) ->
+    FileSystem.removeDirAll(path) match {
+    | Success _ -> Success(void)
+    | Failure(err) -> Failure(`failed to remove directory '${path}': ${err}`)
+    }
+  | Some _ ->
+    FileSystem.removeFile(path) match {
+    | Success _ -> Success(void)
+    | Failure(err) -> Failure(`failed to remove '${path}': ${err}`)
+    }
+  }
+}
+
+private untracked fun readPreviousLayoutState(
+  statePath: String,
+): Map<String, String> {
+  out = mutable Map<String, String>[];
+  if (!FileSystem.exists(statePath)) return out.chill();
+  content = FileSystem.readTextFile(statePath);
+  for (rawLine in content.split("\n")) {
+    line = rawLine.stripSuffix("\r");
+    if (line.isEmpty()) continue;
+    (k, _rest) = line.splitFirst("\t");
+    if (validatePackageName(k).isSuccess()) {
+      out.set(k, line)
+    }
+  };
+  out.chill()
+}
+
+private untracked fun linkSingleEntry(
+  nmDir: String,
+  cas: CasStore,
+  workspaceRoot: String,
+  entry: LayoutEntry,
+): Result<void, String> {
+  _ = validatePackageName(entry.linkPath)?;
+  dst = Path.join(nmDir, entry.linkPath);
+  parent = Path.dirname(dst);
+  if (!parent.isEmpty()) {
+    ensureNotSymlink(parent)?;
+    FileSystem.mkdirAll(parent) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to create '${parent}': ${err}`)
+    };
+    ensureNotSymlink(parent)?
+  };
+  if (entry.isWorkspace) {
+    if (entry.workspaceRelPath.isEmpty()) {
+      return Failure(
+        `missing workspace relative path for workspace dependency '${
+          entry.linkPath
+        }'`,
+      )
+    };
+    absWsRoot = FileSystem.realpath(workspaceRoot).default(
+      if (Path.isAbsolute(workspaceRoot)) workspaceRoot else {
+        Path.join(Environ.current_dir(), workspaceRoot)
+      },
+    );
+    src = Path.join(absWsRoot, entry.workspaceRelPath);
+    removeEntryNoShell(dst)?;
+    res = System.subprocess(Array["ln", "-s", "--", src, dst]) match {
+    | Success(r) -> r
+    | Failure(err) ->
+      return Failure(`failed to spawn ln for '${src}' -> '${dst}': ${err}`)
+    };
+    if (!res.success()) {
+      return Failure(`failed to symlink '${src}' -> '${dst}': ${res.stderr}`)
+    };
+    Success(void)
+  } else {
+    src = cas.treePath(entry.integrity);
+    if (!cas.hasTree(entry.integrity)) {
+      return Failure(
+        `CAS tree missing for ${entry.linkPath}@${entry.version} (${
+          entry.integrity
+        })`,
+      )
+    };
+    // Stage into a unique sibling temp dir so failed `cp -al` on EXDEV never
+    // leaves a partial directory that nests `cp -a` inside `dst`.
+    tmpDst = `${dst}.tmp-${Ksuid::create()}`;
+    cpHard = System.subprocess(Array["cp", "-al", "--", src, tmpDst]);
+    copied = cpHard match {
+    | Success(r) if (r.success()) -> true
+    | _ -> false
+    };
+    if (!copied) {
+      _ = removeEntryNoShell(tmpDst);
+      cpFallback = System.subprocess(
+        Array["cp", "-a", "--", src, tmpDst],
+      ) match {
+      | Success(r) -> r
+      | Failure(err) ->
+        _ = removeEntryNoShell(tmpDst);
+        return Failure(`failed to copy CAS tree '${src}': ${err}`)
+      };
+      if (!cpFallback.success()) {
+        _ = removeEntryNoShell(tmpDst);
+        return Failure(
+          `failed to materialize CAS tree '${src}' -> '${dst}': ${
+            cpFallback.stderr
+          }`,
+        )
+      }
+    };
+    removeEntryNoShell(dst)?;
+    FileSystem.rename{from => tmpDst, to => dst} match {
+    | Success _ -> Success(void)
+    | Failure(err) ->
+      _ = removeEntryNoShell(tmpDst);
+      Failure(`failed to publish '${dst}': ${err}`)
+    }
+  }
+}
+
+private fun hasStateDelimiter(s: String): Bool {
+  for (c in s.chars()) {
+    if (c == '\t' || c == '\n' || c == '\r' || c.code() == 0) return true
+  };
+  false
+}
+
+private fun validateLayoutEntry(e: LayoutEntry): Result<void, String> {
+  _ = validatePackageName(e.linkPath)?;
+  if (
+    hasStateDelimiter(e.version) ||
+    hasStateDelimiter(e.integrity) ||
+    hasStateDelimiter(e.workspaceRelPath) ||
+    hasStateDelimiter(e.peerSetId)
+  ) {
+    return Failure(
+      `invalid control/delimiter character in layout entry '${e.linkPath}'`,
+    )
+  };
+  Success(void)
+}
+
+// Incrementally synchronize `<scopeRoot>/node_modules/` against `layout`.
+// Only added, updated, or removed entries touch the filesystem.
+untracked fun materializeLayoutIncremental(
+  scopeRoot: String,
+  cas: CasStore,
+  layout: LayoutScopeFile,
+  workspaceRoot: String,
+): Result<LayoutSyncStats, String> {
+  nmDir = Path.join(scopeRoot, "node_modules");
+  ensureNotSymlink(nmDir)?;
+  FileSystem.mkdirAll(nmDir) match {
+  | Success _ -> void
+  | Failure(err) -> return Failure(`failed to create '${nmDir}': ${err}`)
+  };
+  ensureNotSymlink(nmDir)?;
+  statePath = Path.join(nmDir, ".skpm-layout-state");
+  prev = readPreviousLayoutState(statePath);
+
+  desired = mutable Map<String, LayoutEntry>[];
+  for (e in layout.entries) {
+    validateLayoutEntry(e)?;
+    desired.set(e.linkPath, e)
+  };
+
+  curState = prev.clone();
+  dirtyState = !FileSystem.exists(statePath);
+  added = 0;
+  updated = 0;
+  removed = 0;
+  unchanged = 0;
+
+  try {
+    // 1. Remove entries no longer present in `layout`.
+    for (oldKey => _oldLine in prev) {
+      if (!desired.containsKey(oldKey)) {
+        _ = validatePackageName(oldKey)?;
+        oldPath = Path.join(nmDir, oldKey);
+        parentDir = Path.dirname(oldPath);
+        if (!parentDir.isEmpty()) {
+          ensureNotSymlink(parentDir)?
+        };
+        removeEntryNoShell(oldPath)?;
+        _ = curState.maybeRemove(oldKey);
+        !dirtyState = true;
+        !removed = removed + 1
+      }
+    };
+
+    // 2. Add or update only changed entries.
+    for (e in layout.entries) {
+      line = e.stateLine();
+      entryPath = Path.join(nmDir, e.linkPath);
+      prev.maybeGet(e.linkPath) match {
+      | Some(
+        oldLine,
+      ) if (oldLine == line && FileSystem.lstat(entryPath).isSome()) ->
+        !unchanged = unchanged + 1
+      | Some _ ->
+        linkSingleEntry(nmDir, cas, workspaceRoot, e)?;
+        curState.set(e.linkPath, line);
+        !dirtyState = true;
+        !updated = updated + 1
+      | None() ->
+        linkSingleEntry(nmDir, cas, workspaceRoot, e)?;
+        curState.set(e.linkPath, line);
+        !dirtyState = true;
+        !added = added + 1
+      }
+    };
+
+    Success(LayoutSyncStats{added, updated, removed, unchanged})
+  } finally {
+    if (dirtyState) {
+      lines = mutable Vector<String>[];
+      for (k in curState.keys().collect(Array).sorted()) {
+        lines.push(curState[k])
+      };
+      stateBytes = `${lines.toArray().join("\n")}\n`.bytes().collect(Array);
+      _ = writeBinaryFileAtomic(statePath, stateBytes)
+    }
+  }
+}
+
+module end;

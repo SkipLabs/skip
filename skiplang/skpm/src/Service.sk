@@ -106,6 +106,64 @@ fun buildService(): Skapi.ReactiveGraphService {
       },
     )
     .query(
+      "layout",
+      "Inspect the reactive scoped node_modules layout for a package and profile",
+      Array[
+        Skapi.ParamSpec{
+          name => "pkg",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Workspace package name",
+        },
+        Skapi.ParamSpec{
+          name => "profile",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("published")),
+          description => "Profile: published | workspace-override",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        pkg = params.getString("pkg");
+        prof = ProfileMode::fromString(params.getString("profile"));
+        sKey = SKStore.SID(scopeKey(pkg, prof));
+        res = ctx.graph.read(kStageId, snap ->
+          layoutHandle().unsafeMaybeGet(snap, sKey)
+        );
+        res match {
+        | Some(lay) ->
+          entriesJson = Vector::createFromItems(
+            lay.entries.map(e ->
+              (JSON.Object[
+                "linkPath" => JSON.String(e.linkPath),
+                "version" => JSON.String(e.version),
+                "integrity" => JSON.String(e.integrity),
+                "isWorkspace" => JSON.Bool(e.isWorkspace),
+                "workspaceRelPath" => JSON.String(e.workspaceRelPath),
+                "peerSetId" => JSON.String(e.peerSetId),
+              ] : JSON.Value)
+            ),
+          );
+          Success(
+            JSON.Object[
+              "scopeId" => JSON.String(lay.scopeId),
+              "pkgName" => JSON.String(lay.pkgName),
+              "profile" => JSON.String(lay.profile.toString()),
+              "layoutHash" => JSON.String(lay.layoutHash),
+              "entries" => JSON.Array(entriesJson),
+            ],
+          )
+        | None() ->
+          Failure(
+            Skapi.ServiceError(
+              404,
+              "not_found",
+              `Layout '${scopeKey(pkg, prof)}' not found`,
+            ),
+          )
+        }
+      },
+    )
+    .query(
       "why",
       "Explain why a dependency resolved to a specific version in a scope",
       Array[

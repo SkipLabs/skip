@@ -232,6 +232,27 @@ fun wireSkpmStage(
     },
   );
 
+  // 1b. Project `/skpm/layout/` directly from `/skpm/resolved/` (strictly scoped,
+  //     cuts off whenever `layoutHash` is unchanged).
+  _ = g.map(
+    resolvedH,
+    SKStore.SID::keyType,
+    LayoutScopeFile::type,
+    kLayoutDir,
+    (r, w, k, vs) ~> {
+      scope = vs.first;
+      wsPaths = mutable Map<String, String>[];
+      for (d in scope.deps) {
+        if (d.source == "workspace") {
+          r.maybeGet(manifestsH, SKStore.SID(d.name)).each(m ->
+            wsPaths.set(d.name, m.relPath)
+          )
+        }
+      };
+      w.set(k, computeLayoutScope(scope, wsPaths.chill()))
+    },
+  );
+
   // 2. Project prod vs test file digests separately so test-file edits cut off
   //    before `/skpm/surface/` and `/skpm/needs_version/`.
   prodFilesDigestH = g.map(
