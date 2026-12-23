@@ -2606,7 +2606,7 @@ base class EagerDir protected {
     | CRIfMatch() ->
       same =
         fsEquals(parents, child.parents) &&
-        (reducerOpt == child.reducer.map(r -> r.reducer)) &&
+        native_eq(reducerOpt, child.reducer.map(r -> r.reducer)) == 0 &&
         child.storage == storage &&
         child.coDirs == coDirs &&
         child.pure == pure;

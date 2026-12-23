@@ -6670,8 +6670,9 @@ fun computeClassChunk(
   isStorageInvariant =
     !isClosure &&
     !isCustomMapperClass &&
-    (isHashOrOrderClass || isReducerClass);
-  isReplaceable = !isClosure && isCustomMapperClass;
+    !isReducerClass &&
+    isHashOrOrderClass;
+  isReplaceable = !isClosure && (isCustomMapperClass || isReducerClass);
 
   // For concrete Hashable/Orderable classes (e.g. Map/UnorderedMap/SortedMap/
   // Set keys outside SKStore.Key), monomorphized direct or inherited
