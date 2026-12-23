@@ -3664,15 +3664,28 @@ static const char* sk_gctype_name(const SKIP_gc_type_t* ty) {
 
 static int sk_is_eager_parent_type(const SKIP_gc_type_t* ty) {
   const char* name = sk_gctype_name(ty);
-  return name != NULL && strcmp(name, "SKStore.Parent") == 0;
+  if (name == NULL) return 0;
+  return strcmp(name, "SKStore.Parent") == 0 ||
+         strcmp(name, "SKStore.TLazyDir") == 0 ||
+         strncmp(name, "SKStore.TLazyDir<", 17) == 0 ||
+         strcmp(name, "SKStore.Reducer") == 0 ||
+         strncmp(name, "SKStore.Reducer<", 16) == 0;
 }
 
 static int sk_is_mapper_wrapper_type(const SKIP_gc_type_t* ty) {
   const char* name = sk_gctype_name(ty);
   if (name == NULL) return 0;
-  return strcmp(name, "SKStore.LambdaMapper") == 0 ||
+  // All concrete Mapper/PureMapper/LazyCompute/IReducer subclasses carry
+  // SK_TYPE_FLAG_REPLACEABLE (checked via `is_replaceable_slot`). Keep only
+  // `Some<` (for `?Reducer` / `?Mapper` option wrappers) and legacy
+  // `SKStore.Lambda*` names for state.db files written by older binaries.
+  return strncmp(name, "Some<", 5) == 0 ||
+         strcmp(name, "SKStore.LambdaMapper") == 0 ||
          strncmp(name, "SKStore.LambdaMapper<", 21) == 0 ||
-         strncmp(name, "Some<", 5) == 0;
+         strcmp(name, "SKStore.LambdaPureMapper") == 0 ||
+         strncmp(name, "SKStore.LambdaPureMapper<", 25) == 0 ||
+         strcmp(name, "SKStore.LambdaLazyCompute") == 0 ||
+         strncmp(name, "SKStore.LambdaLazyCompute<", 26) == 0;
 }
 
 static int sk_ptr_set_insert(void*** set, size_t* cap, size_t* len, void* ptr) {
@@ -3710,11 +3723,18 @@ static int sk_ptr_set_insert(void*** set, size_t* cap, size_t* len, void* ptr) {
 // and pconsts to check whether any live object belongs to an incompatible
 // persisted slot (bad layout, vtable capacity overflow, changed storage
 // invariant code, removed non-closure class, live ExternalPointer, or
+typedef struct {
+  size_t byte;
+  uint8_t mask;
+  uint8_t in_g;
+} sk_vis_mark_t;
+
 // unmatched closure/replaceable class reachable outside an EagerDir Parent
 // mapper slot). Runs before mutating state.db so mismatches fail cleanly.
 static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
                                        const uint8_t* bad_by_slot_idx,
                                        uint32_t pcount, uint8_t* saw_mapper_ref,
+                                       uint8_t* stale_const_slots,
                                        uint32_t* out_bad_slot_idx,
                                        const SKIP_gc_type_t** out_parent_ty) {
   if (out_parent_ty != NULL) *out_parent_ty = NULL;
@@ -3735,6 +3755,10 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
   void** mvis = NULL;
   size_t mvis_cap = 0;
   size_t mvis_len = 0;
+
+  sk_vis_mark_t* const_vis = NULL;
+  size_t const_vis_cap = 0;
+  size_t const_vis_len = 0;
 
   // Map arena_offset -> persisted slot index for O(1) bad-slot check.
   size_t amap_cap = 64;
@@ -3769,18 +3793,10 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
     amap[idx].index = i + 1;
   }
 
-  // Seed BFS with ginfo->contexts, const_tab entries, and legacy pconsts.
+  // Seed BFS with ginfo->contexts and legacy pconsts first; const_tab entries
+  // are validated individually afterwards so a const_tab entry holding only a
+  // stale closure from a previous binary can be evicted and recomputed cleanly.
   sk_bfs_push_checked(&stack, &qlen, &qcap, ginfo->contexts, NULL, 0);
-  if (m->const_tab != NULL) {
-    for (size_t i = 0; i < m->const_tab_cap; i++) {
-      if ((m->const_tab[i].name_hash_lo != 0 ||
-           m->const_tab[i].name_hash_hi != 0) &&
-          m->const_tab[i].value != NULL) {
-        sk_bfs_push_checked(&stack, &qlen, &qcap, m->const_tab[i].value, NULL,
-                            0);
-      }
-    }
-  }
   if (m->pconsts != NULL && m->pconsts_len > 0) {
     for (size_t i = 0; i < m->pconsts_len; i++) {
       if (m->pconsts[i] != NULL) {
@@ -3790,7 +3806,24 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
   }
 
   int found_bad = 0;
-  while (qlen > 0) {
+  size_t const_idx = 0;
+  int scanning_const = 0;
+  for (;;) {
+    while (qlen == 0 && !found_bad) {
+      if (m->const_tab == NULL || const_idx >= m->const_tab_cap) {
+        break;
+      }
+      size_t ci = const_idx++;
+      if ((m->const_tab[ci].name_hash_lo != 0 ||
+           m->const_tab[ci].name_hash_hi != 0) &&
+          m->const_tab[ci].value != NULL) {
+        scanning_const = 1;
+        const_vis_len = 0;
+        sk_bfs_push_checked(&stack, &qlen, &qcap, m->const_tab[ci].value, NULL,
+                            0);
+      }
+    }
+    if (qlen == 0 || found_bad) break;
     sk_bfs_item_t item = stack[--qlen];
     void* obj = item.obj;
     const SKIP_gc_type_t* parent_ty = item.parent_ty;
@@ -3853,21 +3886,55 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
     }
 
     if (!via_mapper) {
+      size_t vbyte = 0;
+      uint8_t vmask = 0;
       if (in_g) {
         size_t bit = (p - g_base) >> 3;
-        size_t byte = bit >> 3;
-        uint8_t mask = (uint8_t)(1u << (bit & 7));
-        if (byte >= g_vbytes || (g_vis[byte] & mask)) continue;
-        g_vis[byte] |= mask;
+        vbyte = bit >> 3;
+        vmask = (uint8_t)(1u << (bit & 7));
+        if (vbyte >= g_vbytes || (g_vis[vbyte] & vmask)) continue;
+        g_vis[vbyte] |= vmask;
       } else {
         size_t bit = (p - b_base) >> 3;
-        size_t byte = bit >> 3;
-        uint8_t mask = (uint8_t)(1u << (bit & 7));
-        if (byte >= b_vbytes || (b_vis[byte] & mask)) continue;
-        b_vis[byte] |= mask;
+        vbyte = bit >> 3;
+        vmask = (uint8_t)(1u << (bit & 7));
+        if (vbyte >= b_vbytes || (b_vis[vbyte] & vmask)) continue;
+        b_vis[vbyte] |= vmask;
+      }
+      if (scanning_const) {
+        if (const_vis_len == const_vis_cap) {
+          size_t ncap = const_vis_cap == 0 ? 64 : const_vis_cap * 2;
+          sk_vis_mark_t* nbuf =
+              (sk_vis_mark_t*)realloc(const_vis, ncap * sizeof(sk_vis_mark_t));
+          if (nbuf == NULL) {
+            fprintf(stderr,
+                    "Error: out of memory validating persistent heap\n");
+            exit(ERROR_OUT_OF_MEMORY);
+          }
+          const_vis = nbuf;
+          const_vis_cap = ncap;
+        }
+        const_vis[const_vis_len].byte = vbyte;
+        const_vis[const_vis_len].mask = vmask;
+        const_vis[const_vis_len].in_g = (uint8_t)(in_g ? 1 : 0);
+        const_vis_len++;
       }
 
       if (bad_mask != SK_BAD_NONE) {
+        if (scanning_const && stale_const_slots != NULL &&
+            (bad_mask & ~SK_BAD_STALE_CLOSURE) == 0) {
+          stale_const_slots[const_idx - 1] = 1;
+          for (size_t vi = 0; vi < const_vis_len; vi++) {
+            if (const_vis[vi].in_g) {
+              g_vis[const_vis[vi].byte] &= (uint8_t)(~const_vis[vi].mask);
+            } else {
+              b_vis[const_vis[vi].byte] &= (uint8_t)(~const_vis[vi].mask);
+            }
+          }
+          const_vis_len = 0;
+          qlen = 0;
+          continue;
+        }
         *out_bad_slot_idx = bad_slot;
         if (out_parent_ty != NULL) *out_parent_ty = parent_ty;
         found_bad = 1;
@@ -3911,6 +3978,7 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
     }
   }
 
+  free(const_vis);
   free(mvis);
   free(g_vis);
   free(b_vis);
@@ -4225,6 +4293,11 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
   // object in state.db has an incompatible layout, capacity overflow, changed
   // storage-invariant code, removed class, live ExternalPointer, or stale
   // closure/replaceable mapper referenced outside EagerDir Parent slots.
+  uint8_t* stale_const_slots = NULL;
+  if (any_bad && first_user && mapping->const_tab != NULL &&
+      mapping->const_tab_cap > 0) {
+    stale_const_slots = (uint8_t*)calloc(mapping->const_tab_cap, 1);
+  }
   if (any_bad) {
     uint32_t bad_idx = 0;
     const SKIP_gc_type_t* bad_parent_ty = NULL;
@@ -4241,8 +4314,8 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
         }
       }
     } else if (sk_heap_has_live_bad_layout(mapping, pbad_reason, pcount,
-                                           saw_mapper_ref, &bad_idx,
-                                           &bad_parent_ty)) {
+                                           saw_mapper_ref, stale_const_slots,
+                                           &bad_idx, &bad_parent_ty)) {
       reject = 1;
     }
     if (reject) {
@@ -4250,6 +4323,7 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
       uint8_t reason = pbad_reason[bad_idx];
       const char* parent_name = sk_gctype_name(bad_parent_ty);
       if (need_lock) sk_global_unlock();
+      free(stale_const_slots);
       free(rindex);
       free(rmatched);
       free(pmatch);
@@ -4311,6 +4385,7 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
       sim_retired = (uint32_t*)calloc(pcount, sizeof(uint32_t));
       if (sim_retired == NULL) {
         if (need_lock) sk_global_unlock();
+        free(stale_const_slots);
         free(rindex);
         free(rmatched);
         free(pmatch);
@@ -4349,6 +4424,7 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
         if (sim_head + cap > VTABLE_ARENA_SIZE) {
           free(sim_retired);
           if (need_lock) sk_global_unlock();
+          free(stale_const_slots);
           free(rindex);
           free(rmatched);
           free(pmatch);
@@ -4361,6 +4437,55 @@ static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
       }
     }
     free(sim_retired);
+  }
+
+  // Evict stale const_tab entries only after all read-only validation and
+  // vtable arena capacity pre-checks succeed, and fail closed on OOM rather
+  // than keeping known-stale closures live.
+  if (stale_const_slots != NULL) {
+    int any_evicted = 0;
+    for (size_t i = 0; i < mapping->const_tab_cap; i++) {
+      if (stale_const_slots[i]) {
+        any_evicted = 1;
+        break;
+      }
+    }
+    if (any_evicted) {
+      size_t cap = mapping->const_tab_cap;
+      sk_const_entry_t* copy =
+          (sk_const_entry_t*)malloc(cap * sizeof(sk_const_entry_t));
+      if (copy == NULL) {
+        if (need_lock) sk_global_unlock();
+        free(stale_const_slots);
+        free(rindex);
+        free(rmatched);
+        free(pmatch);
+        free(pbad_reason);
+        free(saw_mapper_ref);
+        exit(ERROR_OUT_OF_MEMORY);
+      }
+      memcpy(copy, mapping->const_tab, cap * sizeof(sk_const_entry_t));
+      memset(mapping->const_tab, 0, cap * sizeof(sk_const_entry_t));
+      size_t mask = cap - 1;
+      size_t new_len = 0;
+      for (size_t i = 0; i < cap; i++) {
+        if (stale_const_slots[i]) continue;
+        if (copy[i].name_hash_lo != 0 || copy[i].name_hash_hi != 0) {
+          size_t idx =
+              sk_u64_pair_mix(copy[i].name_hash_lo, copy[i].name_hash_hi) &
+              mask;
+          while (mapping->const_tab[idx].name_hash_lo != 0 ||
+                 mapping->const_tab[idx].name_hash_hi != 0) {
+            idx = (idx + 1) & mask;
+          }
+          mapping->const_tab[idx] = copy[i];
+          new_len++;
+        }
+      }
+      mapping->const_tab_len = new_len;
+      free(copy);
+    }
+    free(stale_const_slots);
   }
 
   // Validation and arena capacity pre-check succeeded. Now initialize gmutex

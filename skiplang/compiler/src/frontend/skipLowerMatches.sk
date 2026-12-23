@@ -349,20 +349,7 @@ fun pick_cols(
   best_cols(cols.map(score_col))
 }
 
-// heuristic sequences described in Maranget
-const fdb: Array<List<StrippedPattern> ~> Int> = Array[
-  first_row_non_wc,
-  small_default,
-  small_branching_factor,
-];
-
-const qba: Array<List<StrippedPattern> ~> Int> = Array[
-  long_non_wc_prefix,
-  small_branching_factor,
-  low_arity,
-];
-
-/* pick a column to begin matching on. */
+/* pick a column to begin matching on (Maranget qba heuristic sequence). */
 fun select_match_column(rows: List<Row>): Int {
   r = rows.getHead();
   r.patterns.size() match {
@@ -370,7 +357,9 @@ fun select_match_column(rows: List<Row>): Int {
   | 1 -> 0
   | _ ->
     all_cols = Array::fillBy(r.patterns.size(), i ~> i);
-    best_cols = qba.foldl((cols, f) ~> pick_cols(rows, cols, f), all_cols);
+    c1 = pick_cols(rows, all_cols, long_non_wc_prefix);
+    c2 = pick_cols(rows, c1, small_branching_factor);
+    best_cols = pick_cols(rows, c2, low_arity);
     best_cols[0]
   }
 }
