@@ -1,0 +1,467 @@
+// Pure reactive test runner backed by `SKStore.ContextGraph` (1 Context per
+// test, zero imperative hit/miss loop).
+//
+// Topology persisted in `--reactive-db <path>` (`SKTEST_REACTIVE_DB`):
+//   inputs ──(isolated StageFeedMount per test)──► test/<suite>.<name>
+//
+// Each `test/<suite>.<name>` stage owns its own `SKStore.Context` with a
+// reactive `g.map` mapper from its mounted trigger feed to its result dir.
+// Invalidation is driven automatically by:
+//   1. `test.codeHash` (compiler-emitted transitive IR hash), AND
+//   2. `FileSystem.traceBegin/traceEnd` observed file/directory reads from the
+//      previous run (including ENOENT probes, symlinks, and overflow guards).
+//
+// The mapper captures only stable `String`/`Int` metadata and delegates dirty
+// test execution to the current binary's `SKTEST_RANK` worker subprocess.
+
+module SKTest;
+
+private const kRunnerTriggerMount: SKStore.DirName = SKStore.DirName::create(
+  "/sktest/m/trigger/",
+);
+private const kRunnerResultDir: SKStore.DirName = SKStore.DirName::create(
+  "/sktest/runner/result/",
+);
+private const kRunnerResultFeed: SKStore.DirName = SKStore.DirName::create(
+  "/sktest/runner/result_feed/",
+);
+
+private class ReactiveRunnerResultFile(
+  result: TestResult,
+  observedDepsStamp: String = "",
+  triggerStamp: String = "",
+) extends SKStore.File
+
+private fun sanitizeRunnerToken(raw: String): String {
+  buf = mutable Vector<String>[];
+  for (c in raw.chars()) {
+    if (
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '-'
+    ) {
+      buf.push(c.toString())
+    } else {
+      buf.push(`_${c.code().toStringHex()}_`)
+    }
+  };
+  buf.join("")
+}
+
+private fun runnerInputDir(testKey: String): SKStore.DirName {
+  SKStore.DirName::create(`/sktest/in/${sanitizeRunnerToken(testKey)}/`)
+}
+
+private fun runnerInputFeed(testKey: String): SKStore.DirName {
+  SKStore.DirName::create(`/sktest/in_feed/${sanitizeRunnerToken(testKey)}/`)
+}
+
+// Parses a line-oriented digests file (`Suite.test_name=<digest>`).
+// Blank lines and `#` comments are ignored.
+fun parseDigestsFile(path: String): Map<String, String> {
+  digests = mutable Map<String, String>[];
+  if (!FileSystem.exists(path)) {
+    return digests.chill()
+  };
+  content = FileSystem.readTextFile(path);
+  for (rawLine in content.split("\n")) {
+    line = rawLine.trim();
+    if (line.isEmpty() || line.startsWith("#")) {
+      continue
+    };
+    (k, v) = line.splitFirst("=");
+    key = k.trim();
+    if (!key.isEmpty()) {
+      digests.set(key, v.trim())
+    }
+  };
+  digests.chill()
+}
+
+private fun unescapeTracedPath(raw: String): String {
+  buf = mutable Vector<Char>[];
+  chars = raw.chars().collect(Array);
+  i = 0;
+  n = chars.size();
+  while (i < n) {
+    c = chars[i];
+    if (c == '\\' && i + 1 < n) {
+      nxt = chars[i + 1];
+      nxt match {
+      | 'n' -> buf.push('\n')
+      | 'r' -> buf.push('\r')
+      | 't' -> buf.push('\t')
+      | '\\' -> buf.push('\\')
+      | _ ->
+        buf.push('\\');
+        buf.push(nxt)
+      };
+      !i = i + 2
+    } else {
+      buf.push(c);
+      !i = i + 1
+    }
+  };
+  String::fromChars(buf.toArray())
+}
+
+// Computes a deterministic content/listing stamp for all files and directories
+// observed by `FileSystem.traceBegin/traceEnd`. Returns None() on overflow so
+// the caller forces re-execution (never a false cache hit).
+@allow_tracked_call
+private untracked fun computeObservedDepsStamp(observedDeps: String): ?String {
+  if (observedDeps.isEmpty()) return Some("");
+  parts = mutable Vector<String>[];
+  for (rawLine in observedDeps.split("\n")) {
+    if (rawLine.isEmpty()) continue;
+    (kind, rawPath) = rawLine.splitFirst("\t");
+    if (kind == "X") {
+      return None()
+    };
+    path = unescapeTracedPath(rawPath);
+    if (kind == "D") {
+      FileSystem.lstat(path) match {
+      | None() -> parts.push(`D:${path}=<missing>`)
+      | Some(lst) ->
+        meta = `${lst.mode}:${lst.mtime}:${lst.ctime}:${lst.ino}`;
+        FileSystem.tryReadDirectory(path) match {
+        | Success(ents) ->
+          entries = ents.sorted().join(",");
+          parts.push(`D:${path}=${meta}:${entries.hash()}:${entries.length()}`)
+        | Failure(err) -> parts.push(`D:${path}=${meta}:<err:${err.code}>`)
+        }
+      }
+    } else if (kind == "F") {
+      FileSystem.lstat(path) match {
+      | None() -> parts.push(`F:${path}=<missing>`)
+      | Some(lst) ->
+        lmeta = `${lst.mode}:${lst.size}:${lst.mtime}:${lst.ctime}:${lst.ino}`;
+        FileSystem.stat(path) match {
+        | Some(st) if (st.kind() is FKRegular()) ->
+          FileSystem.tryReadTextFile(path) match {
+          | Success(content) ->
+            parts.push(
+              `F:${path}=${lmeta}:${content.hash()}:${content.length()}`,
+            )
+          | Failure(err) ->
+            parts.push(`F:${path}=${lmeta}:<unreadable:${err.code}>`)
+          }
+        | Some(st) ->
+          smeta = `${st.mode}:${st.size}:${st.mtime}:${st.ctime}:${st.ino}`;
+          parts.push(`F:${path}=${lmeta}:target=${smeta}`)
+        | None() -> parts.push(`F:${path}=${lmeta}:<dangling>`)
+        }
+      }
+    }
+  };
+  joined = parts.toArray().sorted().join(";");
+  Some(`${joined.hash()}:${joined.length()}`)
+}
+
+// Runs a single test in the current binary's `SKTEST_RANK` worker subprocess
+// with `SKTEST_TRACE_DEPS=1`. Invoked ONLY by `ContextGraph`'s reactive mapper
+// when a test stage is dirty.
+@allow_tracked_call
+private untracked fun runSingleTestInWorker(
+  testIdx: Int,
+  testName: String,
+  suiteName: String,
+  testFile: String,
+  testLine: Int,
+  njobs: Int,
+  nshards: Int,
+  triggerStamp: String,
+): ReactiveRunnerResultFile {
+  workerEnv = mutable Map<String, String>[];
+  for ((k, v) in Environ.vars()) {
+    if (k != "SKTEST_REACTIVE_DB" && k != "SKTEST_REACTIVE_SLOT") {
+      workerEnv.set(k, v)
+    }
+  };
+  workerEnv.set("SKTEST_RANK", "0");
+  workerEnv.set("SKTEST_JOBS", njobs.toString());
+  workerEnv.set("SKTEST_SHARDS", nshards.toString());
+  workerEnv.set("SKTEST_TRACE_DEPS", "1");
+
+  proc = Posix.Popen::create{
+    args => Array[Environ.current_exe()],
+    env => workerEnv.chill(),
+    clear_env => true,
+    stdin => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  proc.stdin.fromSome().write_all(`${testIdx}\ndone\n`.bytes()).fromSuccess();
+  proc.stdin.fromSome().close();
+
+  reader = mutable IO.BufferedReader(proc.stdout.fromSome());
+  line = reader.read_line() match {
+  | Success(l) -> l.trim()
+  | Failure(_) -> ""
+  };
+  stderrText = proc.stderr.fromSome().read_to_string() match {
+  | Success(s) -> s
+  | Failure(_) -> ""
+  };
+  status = proc.wait();
+
+  crashed = line.isEmpty();
+  res = if (!crashed) {
+    TestResult::fromJSON(line)
+  } else {
+    TestResult{
+      name => testName,
+      suite => suiteName,
+      file => testFile,
+      line => testLine,
+      result => "error",
+      time => 0.0,
+      failure_type => "SubprocessCrash",
+      failure_message => `Test worker ${exit_reason(status)}`,
+      stderr => stderrText,
+    }
+  };
+  obsStamp = if (crashed) {
+    `crash:${Time.time_ns()}`
+  } else {
+    computeObservedDepsStamp(res.observedDeps).default(
+      `overflow:${Time.time_ns()}`,
+    )
+  };
+  ReactiveRunnerResultFile(res, obsStamp, triggerStamp)
+}
+
+untracked fun run_reactive_harness(
+  flat_tests: Array<(String, Test)>,
+  work_queue: Array<Int>,
+  njobs: Int,
+  nshards: Int,
+  dbPath: String,
+  digestsPath: ?String,
+  slot: String,
+  reporters: readonly Vector<mutable TestReporter>,
+): Bool {
+  if (work_queue.isEmpty()) {
+    return true
+  };
+
+  digests = digestsPath match {
+  | Some(p) if (!p.isEmpty()) -> parseDigestsFile(p)
+  | _ -> Map<String, String>[]
+  };
+
+  parentDir = Path.dirname(dbPath);
+  if (!parentDir.isEmpty() && !FileSystem.exists(parentDir)) {
+    _ = FileSystem.mkdirAll(parentDir)
+  };
+
+  slotPrefix = `sktest_rt_${slot}_`;
+  graph = SKStore.ContextGraph::create{
+    durability => SKStore.Persistent(dbPath),
+    slotPrefix,
+    sync => false,
+  };
+
+  cwd = Environ.current_dir();
+  selectedKeys = mutable Vector<String>[];
+  baseStamps = mutable Map<String, String>[];
+  for (idx in work_queue) {
+    (testSuite, test) = flat_tests[idx];
+    testKey = `${testSuite}.${test.name}`;
+    selectedKeys.push(testKey);
+    defaultStamp = if (test.codeHash == 0) {
+      `uncached:${Time.time_ns()}`
+    } else {
+      `${test.codeHash}|cwd:${cwd}`
+    };
+    combinedStamp = digests.maybeGet(testKey) match {
+    | Some(ext) -> `${defaultStamp}|ext:${ext}`
+    | None() -> defaultStamp
+    };
+    baseStamps.set(testKey, combinedStamp)
+  };
+  frozenKeys = selectedKeys.toArray();
+
+  // 1. "inputs" stage: one isolated input + feed per test so updating one
+  //    test's digest or observed FS deps invalidates ONLY that test's Context.
+  graph.addStageFun{
+    id => "inputs",
+    build => (g, _) ~> {
+      for (testKey in frozenKeys) {
+        h = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          runnerInputDir(testKey),
+          Array[],
+        );
+        _ = g.feed(h, Some(runnerInputFeed(testKey)))
+      }
+    },
+    profile => SKStore.Balanced(),
+  };
+
+  // 2. Test stages: 1 dedicated Context per test with a pure reactive mapper.
+  stageIds = mutable Vector<String>[];
+  for (idx in work_queue) {
+    (testSuite, test) = flat_tests[idx];
+    testKey = `${testSuite}.${test.name}`;
+    stageId = `test/${testKey}`;
+    stageIds.push(stageId);
+
+    testIdx = idx;
+    suiteName = testSuite;
+    testName = test.name;
+    testFile = test.file;
+    testLine = test.lineno;
+    j = njobs;
+    s = nshards;
+    srcFeed = runnerInputFeed(testKey);
+    graph.addStageFun{
+      id => stageId,
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "inputs",
+          sourceFeed => srcFeed,
+          mountName => kRunnerTriggerMount,
+        },
+      ],
+      build => (g, ups) ~> {
+        mTrig = g.mountFeed(
+          kRunnerTriggerMount,
+          ups["inputs"],
+          SKStore.FeedHandle(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            srcFeed,
+          ),
+        );
+        out = g.map(
+          mTrig,
+          SKStore.SID::keyType,
+          ReactiveRunnerResultFile::type,
+          kRunnerResultDir,
+          (_r, w, k, vs) ~> {
+            rec = runSingleTestInWorker(
+              testIdx,
+              testName,
+              suiteName,
+              testFile,
+              testLine,
+              j,
+              s,
+              vs.first.value,
+            );
+            w.set(k, rec)
+          },
+        );
+        _ = g.feed(out, Some(kRunnerResultFeed))
+      },
+      profile => SKStore.Balanced(),
+    }
+  };
+
+  targetStages = stageIds.toArray();
+
+  // Check previously observed FS dependencies for already-persisted test stages
+  // so modifying an undeclared file/dir read by a test changes its input stamp.
+  existingStages = targetStages.filter(sid -> graph.hasRun(sid));
+  prevRecords = if (existingStages.isEmpty()) {
+    Map<String, ReactiveRunnerResultFile>[]
+  } else {
+    graph.readMany(existingStages, snaps -> {
+      out = mutable Map<String, ReactiveRunnerResultFile>[];
+      resultH = SKStore.EHandle(
+        SKStore.SID::keyType,
+        ReactiveRunnerResultFile::type,
+        kRunnerResultDir,
+      );
+      for (sid in existingStages) {
+        snaps.maybeGet(sid).each(snap -> {
+          if (snap.unsafeMaybeGetEagerDir(kRunnerResultDir).isSome()) {
+            resultH.unsafeMaybeGet(snap, SKStore.SID("stamp")).each(rec ->
+              out.set(sid, rec)
+            )
+          }
+        })
+      };
+      out.chill()
+    })
+  };
+
+  finalStamps = mutable Map<String, String>[];
+  for (testKey in frozenKeys) {
+    base = baseStamps[testKey];
+    basePrefix = `${base.length()}:${base}|fs:`;
+    sid = `test/${testKey}`;
+    stamp = prevRecords.maybeGet(sid) match {
+    | Some(
+      prev,
+    ) if (
+      prev.result.result == "success" &&
+      prev.result.failure_type != "SubprocessCrash" &&
+      !prev.observedDepsStamp.startsWith("crash:") &&
+      !prev.observedDepsStamp.startsWith("overflow:") &&
+      prev.triggerStamp.startsWith(basePrefix)
+    ) ->
+      computeObservedDepsStamp(prev.result.observedDeps) match {
+      | Some(curObs) if (curObs == prev.observedDepsStamp) ->
+        // Unchanged code AND unchanged observed FS deps -> keep exact stamp!
+        prev.triggerStamp
+      | Some(curObs) -> `${basePrefix}${curObs}`
+      | None() -> `${basePrefix}overflow:${Time.time_ns()}`
+      }
+    | Some(_) -> `${basePrefix}retry:${Time.time_ns()}`
+    | None() -> `${basePrefix}init:${Time.time_ns()}`
+    };
+    finalStamps.set(testKey, stamp)
+  };
+  frozenStamps = finalStamps.chill();
+
+  // Inject stamps into "inputs"; ContextGraph.run propagates updates reactively
+  // and executes ONLY invalidated test stages.
+  _ = graph.run{
+    targets => Some(targetStages),
+    inputs => Map[
+      "inputs" => (tx: mutable SKStore.TxContext) ~> {
+        for (testKey => stamp in frozenStamps) {
+          tx.set(
+            SKStore.EHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              runnerInputDir(testKey),
+            ),
+            SKStore.SID("stamp"),
+            SKStore.StringFile(stamp),
+          )
+        }
+      },
+    ],
+  };
+
+  results = graph.readMany(targetStages, snaps -> {
+    out = mutable Vector<TestResult>[];
+    resultH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      ReactiveRunnerResultFile::type,
+      kRunnerResultDir,
+    );
+    for (sid in targetStages) {
+      snap = snaps[sid];
+      rec = resultH.unsafeGet(snap, SKStore.SID("stamp"));
+      out.push(rec.result)
+    };
+    out.toArray()
+  });
+
+  allSuccess = true;
+  for (res in results) {
+    if (res.result != "success") {
+      !allSuccess = false
+    };
+    reporters.each(r -> r.report(res))
+  };
+  allSuccess
+}
+
+module end;

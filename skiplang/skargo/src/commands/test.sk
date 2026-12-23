@@ -72,6 +72,35 @@ fun test(): (Cli.Command, (GlobalContext, Cli.ParseResults) ~> void) {
           .value_name("PATH")
           .about("Generate a JUnit XML report"),
       )
+      .arg(
+        Cli.Arg::bool("reactive").about(
+          "Run tests through the persistent 1-Context-per-test reactive runner (uses <target-dir>/test-state.db)",
+        ),
+      )
+      .arg(
+        Cli.Arg::string("reactive-db")
+          .long("reactive-db")
+          .value_name("PATH")
+          .about(
+            "Path to a persistent .db file for reactive test execution (implies --reactive)",
+          ),
+      )
+      .arg(
+        Cli.Arg::string("reactive-slot")
+          .long("reactive-slot")
+          .value_name("NAME")
+          .about(
+            "Logical slot selector when multiple test binaries share one --reactive-db (defaults to package name)",
+          ),
+      )
+      .arg(
+        Cli.Arg::string("digests-file")
+          .long("digests-file")
+          .value_name("PATH")
+          .about(
+            "Path to a Suite.test=digest file driving invalidation in reactive mode",
+          ),
+      )
       .arg(kSkcOptArg)
       .arg(kMcpuArg)
       .arg(kOneShotArg)
@@ -124,6 +153,35 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
   junitxml = args.maybeGetString("junitxml").map(f -> `--junitxml=${f}`);
   shards = args.maybeGetInt("shards").map(n -> `--shards=${n}`);
   list = if (args.getBool("list")) Some("--list") else None();
+  reactiveDb = args.maybeGetString("reactive-db") match {
+  | Some(p) if (!p.isEmpty()) -> Some(p)
+  | _ ->
+    if (args.getBool("reactive")) {
+      Some(Path.join(ws.target_dir(), "test-state.db"))
+    } else {
+      None()
+    }
+  };
+  reactiveDbArg = reactiveDb.map(p -> `--reactive-db=${p}`);
+  reactiveSlotArg = reactiveDb.map(_ -> {
+    slot = args.maybeGetString("reactive-slot") match {
+    | Some(s) if (!s.isEmpty()) -> s
+    | _ -> ws.package.manifest.package_id.name
+    };
+    `--reactive-slot=${slot}`
+  });
+  digestsFileArg = args.maybeGetString("digests-file") match {
+  | Some(p) if (!p.isEmpty()) -> Some(`--digests-file=${p}`)
+  | _ ->
+    reactiveDb.flatMap(_ -> {
+      defaultDigests = Path.join(ws.target_dir(), "test-digests.txt");
+      if (FileSystem.exists(defaultDigests)) {
+        Some(`--digests-file=${defaultDigests}`)
+      } else {
+        None()
+      }
+    })
+  };
 
   test_unit = bctx.roots.find(r -> r.target.kind is TestTarget _);
 
@@ -152,7 +210,16 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
       skipExit(1)
     };
     cmd_args = Array[binary].concat(
-      Array[junitxml, shards, filter, list, Some(`-j${jobs}`)].filterNone(),
+      Array[
+        junitxml,
+        shards,
+        filter,
+        list,
+        reactiveDbArg,
+        reactiveSlotArg,
+        digestsFileArg,
+        Some(`-j${jobs}`),
+      ].filterNone(),
     ).concat(args.extra);
     Posix.execvp(cmd_args)
   | _ -> void

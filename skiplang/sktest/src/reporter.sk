@@ -11,6 +11,7 @@ class TestResult{
   failure_message: String = "",
   stdout: String = "",
   stderr: String = "",
+  observedDeps: String = "",
 } {
   static fun fromJSON(s: String): TestResult {
     v = JSON.decode(s).expectMap();
@@ -25,6 +26,10 @@ class TestResult{
       failure_message => v["failure_message"].expectString(),
       stdout => v["stdout"].expectString(),
       stderr => v["stderr"].expectString(),
+      observedDeps => v
+        .maybeGet("observedDeps")
+        .map(x -> x.expectString())
+        .default(""),
     }
   }
 
@@ -40,6 +45,7 @@ class TestResult{
       "failure_message" => JSON.String(this.failure_message),
       "stdout" => JSON.String(this.stdout),
       "stderr" => JSON.String(this.stderr),
+      "observedDeps" => JSON.String(this.observedDeps),
     ].encode()
   }
 }

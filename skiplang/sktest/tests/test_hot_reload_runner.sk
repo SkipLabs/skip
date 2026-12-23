@@ -1,0 +1,192 @@
+module alias T = SKTest;
+
+module HotReloadRunnerTests;
+
+private fun readIntFile(path: String): Int {
+  if (FileSystem.exists(path)) {
+    FileSystem.readTextFile(path).trim().length()
+  } else {
+    0
+  }
+}
+
+private fun runCmdOrFail(cmd: String): String {
+  p = System.subprocess(Array["/bin/sh", "-c", cmd]).fromSuccess();
+  if (!p.success()) {
+    T.fail(
+      `Command failed (exit ${p.exitcode()}): ${cmd}\nstdout:\n${
+        p.stdout
+      }\nstderr:\n${p.stderr}`,
+    )
+  };
+  p.stdout
+}
+
+@test
+fun test_reactive_runner_cross_binary_hot_reload(): void {
+  cwd = Environ.current_dir();
+  skiplangRoot = if (
+    FileSystem.exists(Path.join(cwd, "skiplang/sktest/Skargo.toml"))
+  ) {
+    Path.join(cwd, "skiplang")
+  } else if (FileSystem.exists(Path.join(cwd, "../prelude/Skargo.toml"))) {
+    Path.parentname(cwd)
+  } else {
+    "/root/skip/skiplang"
+  };
+  sktestPath = Path.join(skiplangRoot, "sktest");
+  preludePath = Path.join(skiplangRoot, "prelude");
+
+  tmpDir = `/tmp/sktest-hotreload-${Ksuid::create()}`;
+  pkgDir = Path.join(tmpDir, "pkg");
+  srcDir = Path.join(pkgDir, "src");
+  testsDir = Path.join(pkgDir, "tests");
+  _ = system(`mkdir -p "${srcDir}" "${testsDir}"`);
+  dbPath = Path.join(tmpDir, "test-state.db");
+  cA = Path.join(tmpDir, "count_a.txt");
+  cB = Path.join(tmpDir, "count_b.txt");
+  cC = Path.join(tmpDir, "count_c.txt");
+  valA = Path.join(tmpDir, "val_a.txt");
+  extFile = Path.join(tmpDir, "undeclared_data.txt");
+  seenExt = Path.join(tmpDir, "seen_ext.txt");
+
+  try {
+    FileSystem.writeTextFile(extFile, "ext-v1");
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "Skargo.toml"),
+      `[package]
+name = "hotreload_sample"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "${preludePath}" }
+sktest = { path = "${sktestPath}" }
+`,
+    );
+
+    writeLibSource = (aVal: Int) -> {
+      FileSystem.writeTextFile(
+        Path.join(srcDir, "lib.sk"),
+        `module HotLib;
+fun helperA(): Int { ${aVal} }
+fun helperB(): Int { 20 }
+module end;
+`,
+      )
+    };
+
+    FileSystem.writeTextFile(
+      Path.join(testsDir, "hot.sk"),
+      `module alias T = SKTest;
+
+module HotSuite;
+
+private fun bump(path: String): void {
+  FileSystem.appendTextFile(path, "x")
+}
+
+@test
+fun test_a(): void {
+  bump("${cA}");
+  v = HotLib.helperA();
+  FileSystem.writeTextFile("${valA}", v.toString());
+  T.expectTrue(v > 0)
+}
+
+@test
+fun test_b(): void {
+  bump("${cB}");
+  T.expectEq(HotLib.helperB(), 20)
+}
+
+@test
+fun test_c(): void {
+  bump("${cC}");
+  data = FileSystem.readTextFile("${extFile}").trim();
+  FileSystem.writeTextFile("${seenExt}", data);
+  T.expectTrue(data.startsWith("ext-"))
+}
+
+module end;
+`,
+    );
+
+    findTestBin = () -> {
+      out = runCmdOrFail(
+        `find "${pkgDir}/target/host/dev/deps" -maxdepth 1 -type f -name 'test-*' ! -name '*.d' ! -name '*.o' ! -name '*.ll' | head -n 1`,
+      ).trim();
+      if (out.isEmpty()) {
+        T.fail(`Could not locate compiled test binary under ${pkgDir}/target`)
+      };
+      out
+    };
+
+    // 1. Build v1 binary (helperA() = 10) and run cold against test-state.db
+    //    WITHOUT any --digests-file: uses compiler-emitted test.codeHash natively!
+    writeLibSource(10);
+    _ = runCmdOrFail(
+      `SKARGO_JOBS=2 skargo build --tests --manifest-path "${pkgDir}/Skargo.toml"`,
+    );
+    binV1 = Path.join(tmpDir, "test_bin_v1");
+    _ = runCmdOrFail(`cp "${findTestBin()}" "${binV1}"`);
+
+    _ = runCmdOrFail(`"${binV1}" --reactive-db "${dbPath}"`);
+    T.expectEq(readIntFile(cA), 1);
+    T.expectEq(readIntFile(cB), 1);
+    T.expectEq(readIntFile(cC), 1);
+    T.expectEq(FileSystem.readTextFile(valA).trim(), "10");
+
+    // 2. Warm re-run of v1: 0 tests re-executed!
+    _ = runCmdOrFail(`"${binV1}" --reactive-db "${dbPath}"`);
+    T.expectEq(readIntFile(cA), 1);
+    T.expectEq(readIntFile(cB), 1);
+    T.expectEq(readIntFile(cC), 1);
+
+    // 3. Edit ONLY HotLib.helperA() (10 -> 99) without touching tests/hot.sk,
+    //    rebuild a NEW binary (v2), and run against the SAME test-state.db
+    //    with NO --digests-file: ONLY test_a re-executes automatically via codeHash!
+    writeLibSource(99);
+    _ = runCmdOrFail(
+      `SKARGO_JOBS=2 skargo build --tests --manifest-path "${pkgDir}/Skargo.toml"`,
+    );
+    binV2 = Path.join(tmpDir, "test_bin_v2");
+    _ = runCmdOrFail(`cp "${findTestBin()}" "${binV2}"`);
+
+    _ = runCmdOrFail(`"${binV2}" --reactive-db "${dbPath}"`);
+    T.expectEq(readIntFile(cA), 2);
+    T.expectEq(readIntFile(cB), 1);
+    T.expectEq(readIntFile(cC), 1);
+    T.expectEq(FileSystem.readTextFile(valA).trim(), "99");
+
+    // 4. Multi-binary slot selector on the SAME test-state.db:
+    //    running binV2 under `--reactive-slot pkg_b` isolates its stages,
+    //    and warm re-runs on both slots execute 0 tests.
+    _ = runCmdOrFail(
+      `"${binV2}" --reactive-db "${dbPath}" --reactive-slot pkg_b`,
+    );
+    T.expectEq(readIntFile(cA), 3);
+    T.expectEq(readIntFile(cB), 2);
+    T.expectEq(readIntFile(cC), 2);
+    _ = runCmdOrFail(
+      `"${binV2}" --reactive-db "${dbPath}" --reactive-slot pkg_b`,
+    );
+    _ = runCmdOrFail(`"${binV2}" --reactive-db "${dbPath}"`);
+    T.expectEq(readIntFile(cA), 3);
+    T.expectEq(readIntFile(cB), 2);
+    T.expectEq(readIntFile(cC), 2);
+
+    // 5. Modify an UNDECLARED file read by test_c (without recompiling!):
+    //    FileSystem.traceBegin/traceEnd automatically tracked `extFile`, so
+    //    ONLY test_c re-executes and observes "ext-v2" (test_a & test_b cached).
+    FileSystem.writeTextFile(extFile, "ext-v2");
+    _ = runCmdOrFail(`"${binV2}" --reactive-db "${dbPath}"`);
+    T.expectEq(readIntFile(cA), 3);
+    T.expectEq(readIntFile(cB), 2);
+    T.expectEq(readIntFile(cC), 3);
+    T.expectEq(FileSystem.readTextFile(seenExt).trim(), "ext-v2")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

@@ -714,6 +714,13 @@ void SKIP_telemetry_worker_set_parent(int64_t parent_id, int64_t tick,
 int64_t SKIP_telemetry_worker_take(void);
 void SKIP_telemetry_worker_merge(int64_t handle);
 
+int sk_fs_trace_is_active(void);
+void sk_fs_trace_record(const char* path, int is_dir);
+void sk_fs_trace_record_created(const char* path);
+void sk_fs_trace_mark_overflow(void);
+void SKIP_fs_trace_begin(void);
+char* SKIP_fs_trace_end(void);
+
 #ifdef SKIP32
 int SKIP_get_version(void);
 void sk_persistent_write(char* addr, size_t size);

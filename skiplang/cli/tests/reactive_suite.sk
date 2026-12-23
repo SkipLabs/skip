@@ -1,0 +1,229 @@
+module alias T = SKTest;
+
+module CliReactiveSuite;
+
+fun buildSuite(): T.ReactiveTestSuite {
+  T.TestSuiteBuilder::create("cli")
+    .test{
+      name => "CliTests.positionalArgs",
+      run => _ ~> CliTests.positionalArgs(),
+    }
+    .test{
+      name => "CliTests.unexpectedExtraArguments",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.unexpectedExtraArguments(),
+    }
+    .test{
+      name => "CliTests.extraArguments",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.extraArguments(),
+    }
+    .test{
+      name => "CliTests.duplicateArgument",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.duplicateArgument(),
+    }
+    .test{
+      name => "CliTests.duplicateArgumentLongFlag",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.duplicateArgumentLongFlag(),
+    }
+    .test{
+      name => "CliTests.duplicateArgumentShortFlag",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.duplicateArgumentShortFlag(),
+    }
+    .test{
+      name => "CliTests.duplicateSubcommand",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.duplicateSubcommand(),
+    }
+    .test{
+      name => "CliTests.duplicateSubcommandShort",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.duplicateSubcommandShort(),
+    }
+    .test{
+      name => "CliTests.stringArgsDefault",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.stringArgsDefault(),
+    }
+    .test{
+      name => "CliTests.stringArgsLong",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.stringArgsLong(),
+    }
+    .test{
+      name => "CliTests.stringArgsShort",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.stringArgsShort(),
+    }
+    .test{
+      name => "CliTests.stringArgsShortLong",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.stringArgsShortLong(),
+    }
+    .test{
+      name => "CliTests.boolArgsDefault",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.boolArgsDefault(),
+    }
+    .test{
+      name => "CliTests.boolArgsNegatable",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.boolArgsNegatable(),
+    }
+    .test{
+      name => "CliTests.boolNegativeArgsRejected",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.boolNegativeArgsRejected(),
+    }
+    .test{
+      name => "CliTests.subcommand",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.subcommand(),
+    }
+    .test{
+      name => "CliTests.subcommandOptions",
+      dependsOn => Array["CliTests.subcommand"],
+      run => _ ~> CliTests.subcommandOptions(),
+    }
+    .test{
+      name => "CliTests.subcommandGlobalOptions",
+      dependsOn => Array["CliTests.subcommand"],
+      run => _ ~> CliTests.subcommandGlobalOptions(),
+    }
+    .test{
+      name => "CliTests.arrayArgs",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgs(),
+    }
+    .test{
+      name => "CliTests.arrayArgsDefault",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgsDefault(),
+    }
+    .test{
+      name => "CliTests.arrayArgsPositional",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgsPositional(),
+    }
+    .test{
+      name => "CliTests.arrayArgsPositionalIntertwined",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgsPositionalIntertwined(),
+    }
+    .test{
+      name => "CliTests.arrayArgsPositionalAfterArray",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgsPositionalAfterArray(),
+    }
+    .test{
+      name => "CliTests.arrayArgsPositionalWithExtra",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.arrayArgsPositionalWithExtra(),
+    }
+    .test{
+      name => "CliTests.repeatableBoolArg",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.repeatableBoolArg(),
+    }
+    .test{
+      name => "CliTests.shortOnlyWithValueNoSpace",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.shortOnlyWithValueNoSpace(),
+    }
+    .test{
+      name => "CliTests.intArgs",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.intArgs(),
+    }
+    .test{
+      name => "CliTests.intArgsDefault",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.intArgsDefault(),
+    }
+    .test{
+      name => "CliTests.intArgsPositional",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.intArgsPositional(),
+    }
+    .test{
+      name => "CliTests.intArgsInvalid",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.intArgsInvalid(),
+    }
+    .test{
+      name => "CliTests.boolArgsFromEnv",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.boolArgsFromEnv(),
+    }
+    .test{
+      name => "CliTests.intArgsFromEnv",
+      dependsOn => Array["CliTests.boolArgsFromEnv"],
+      run => _ ~> CliTests.intArgsFromEnv(),
+    }
+    .test{
+      name => "CliTests.multipleBoolArgsTogether",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.multipleBoolArgsTogether(),
+    }
+    .test{
+      name => "CliTests.nonBoolShortArgsTogether",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.nonBoolShortArgsTogether(),
+    }
+    .test{
+      name => "CliTests.undefinedArgs",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.undefinedArgs(),
+    }
+    .test{
+      name => "CliTests.argDefaultWithUndefinedDefault",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.argDefaultWithUndefinedDefault(),
+    }
+    .test{
+      name => "CliTests.runtimeArgsAccepted",
+      dependsOn => Array["CliTests.positionalArgs"],
+      run => _ ~> CliTests.runtimeArgsAccepted(),
+    }
+    .test{
+      name => "CliTests.runtimeArgsRejectedWithoutOptIn",
+      dependsOn => Array["CliTests.runtimeArgsAccepted"],
+      run => _ ~> CliTests.runtimeArgsRejectedWithoutOptIn(),
+    }
+    .test{
+      name => "CliTests.runtimeArgsAreGlobal",
+      dependsOn => Array["CliTests.runtimeArgsAccepted"],
+      run => _ ~> CliTests.runtimeArgsAreGlobal(),
+    }
+    .build()
+}
+
+@test
+untracked fun test_cli_reactive_suite_cold_and_warm(): void {
+  slotName = `cli_${Ksuid::create()}`;
+  suite = buildSuite();
+  // 1. Cold run: all 39 CliTests execute in their own SKStore.Context.
+  r1 = T.TestRuntime::run(suite, None(), Some(slotName));
+  if (r1.failed > 0) {
+    for (id => res in r1.results) {
+      s = inspect(res.outcome).toString();
+      if (!s.contains("Passed")) {
+        print_error_ln(`FAILED: ${id}: ${s}`)
+      }
+    }
+  };
+  T.expectEq(r1.passed, 39);
+  T.expectEq(r1.failed, 0);
+  T.expectEq(r1.skipped, 0);
+
+  // 2. Warm run: all 39 pass cleanly.
+  r2 = T.TestRuntime::run(suite, None(), Some(slotName));
+  T.expectEq(r2.passed, 39);
+  T.expectEq(r2.failed, 0);
+  T.expectEq(r2.skipped, 0)
+}
+
+module end;

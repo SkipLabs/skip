@@ -939,3 +939,22 @@ __attribute__((weak, used)) ti_int __modti3(ti_int a, ti_int b) {
   skip_udivmodti4(ua, ub, &r);
   return neg_a ? (ti_int)(-r) : (ti_int)r;
 }
+
+int sk_fs_trace_is_active(void) {
+  return 0;
+}
+
+void sk_fs_trace_record(const char* path, int is_dir) {
+  (void)path;
+  (void)is_dir;
+}
+
+void sk_fs_trace_record_created(const char* path) {
+  (void)path;
+}
+
+void SKIP_fs_trace_begin(void) {}
+
+char* SKIP_fs_trace_end(void) {
+  return sk_string_create("", 0);
+}

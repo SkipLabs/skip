@@ -1816,6 +1816,16 @@ mutable class ContextGraph private {
     this.!forcedRebases = this.forcedRebases.set(stageId)
   }
 
+  // Lock-free check whether `stageId` has already been committed.
+  untracked readonly fun hasRun(stageId: String): Bool {
+    if (this.durability.isPersistent()) {
+      gHasContext() &&
+        withNamedContext(this.slotName(stageId), optCtx -> optCtx.isSome())
+    } else {
+      this.localStages.containsKey(stageId)
+    }
+  }
+
   // Lock-free read against the latest committed snapshot of `stageId`.
   readonly fun read<T>(stageId: String, f: readonly Context -> T): T {
     invariant(

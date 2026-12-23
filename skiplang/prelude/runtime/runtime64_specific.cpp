@@ -326,6 +326,7 @@ char* SKIP_open_file(char* filename) {
     fprintf(stderr, "Could not open file: %s\n", filename);
     exit(ERROR_FILE_IO);
   }
+  sk_fs_trace_record(filename, 0);
   int status = fstat(fd, &s);
   if (status == -1) {
     perror("ERROR (fstat failed)");
@@ -367,7 +368,12 @@ void SKIP_write_to_file(int64_t fd, char* str) {
 void SKIP_FileSystem_appendTextFile(char* filename, char* str_obj) {
   sk_string_check_c_safe(filename);
 
+  int trace_active = sk_fs_trace_is_active();
+  int existed_before = trace_active ? (access(filename, F_OK) == 0) : 1;
   int fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0775);
+  if (trace_active && fd >= 0 && !existed_before) {
+    sk_fs_trace_record_created(filename);
+  }
   (void)write(fd, str_obj, SKIP_String_byteSize(str_obj));
   close(fd);
 }
@@ -375,6 +381,7 @@ void SKIP_FileSystem_appendTextFile(char* filename, char* str_obj) {
 bool SKIP_check_if_file_exists(char* filename) {
   sk_string_check_c_safe(filename);
 
+  sk_fs_trace_record(filename, 0);
   bool res = (access(filename, F_OK) == 0);
 
   return res;
@@ -590,6 +597,9 @@ void SKIP_string_to_file(char* str, char* file) {
 
   int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC,
                 S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+  if (fd >= 0) {
+    sk_fs_trace_record_created(file);
+  }
   if (fd < 0) {
     perror("open");
     exit(EXIT_FAILURE);
@@ -609,6 +619,7 @@ void SKIP_string_to_file(char* str, char* file) {
 }
 
 int64_t SKIP_get_mtime(char* path) {
+  sk_fs_trace_record(path, 0);
   struct stat st;
   if (stat(path, &st) < 0) {
     return 0;
@@ -617,6 +628,7 @@ int64_t SKIP_get_mtime(char* path) {
 }
 
 bool SKIP_is_directory(char* path) {
+  sk_fs_trace_record(path, 0);
   struct stat st;
   if (stat(path, &st) < 0) {
     return 0;
@@ -656,6 +668,7 @@ static void fill_file_stat_ex(sk_file_stat_ex_t* result,
 }
 
 int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
+  sk_fs_trace_record(path, 0);
   struct stat st;
   int rc = stat(path, &st);
   if (rc < 0) {
@@ -671,6 +684,7 @@ int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
 
 int64_t SKIP_file_stat_ex(sk_file_stat_ex_t* result, char* path) {
   sk_string_check_c_safe(path);
+  sk_fs_trace_record(path, 0);
   struct stat st;
   int rc = stat(path, &st);
   if (rc < 0) {
@@ -682,6 +696,7 @@ int64_t SKIP_file_stat_ex(sk_file_stat_ex_t* result, char* path) {
 
 int64_t SKIP_file_lstat_ex(sk_file_stat_ex_t* result, char* path) {
   sk_string_check_c_safe(path);
+  sk_fs_trace_record(path, 0);
   struct stat st;
   int rc = lstat(path, &st);
   if (rc < 0) {
@@ -706,6 +721,7 @@ int64_t SKIP_file_fstat_ex(sk_file_stat_ex_t* result, int64_t fd) {
 
 int64_t SKIP_system(char* cmd) {
   sk_string_check_c_safe(cmd);
+  sk_fs_trace_mark_overflow();
   int64_t res = system(cmd);
   return res;
 }
@@ -715,7 +731,12 @@ int64_t SKIP_opendir(char* path) {
 
   DIR* res = opendir(path);
   if (res == NULL) {
+    int saved_errno = errno;
+    sk_fs_trace_record(path, 1);
+    errno = saved_errno;
     perror("Error opening dir");
+  } else {
+    sk_fs_trace_record(path, 1);
   }
 
   return (int64_t)res;
@@ -726,11 +747,14 @@ int64_t SKIP_try_opendir(int64_t* handle_out, char* path) {
 
   DIR* res = opendir(path);
   if (res == NULL) {
+    int saved_errno = errno;
+    sk_fs_trace_record(path, 1);
     if (handle_out != NULL) {
       *handle_out = 0;
     }
-    return (int64_t)(-errno);
+    return (int64_t)(-saved_errno);
   }
+  sk_fs_trace_record(path, 1);
   if (handle_out != NULL) {
     *handle_out = (int64_t)res;
   }

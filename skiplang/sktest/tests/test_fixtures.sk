@@ -1,0 +1,276 @@
+module alias T = SKTest;
+
+module FixtureTests;
+
+private const kDataDir: SKStore.DirName = SKStore.DirName::create(
+  "/fixture_test/data/",
+);
+private const kDerivedDir: SKStore.DirName = SKStore.DirName::create(
+  "/fixture_test/derived/",
+);
+
+@test
+untracked fun test_fixture_persistent_db_overlay_isolation_and_version_invalidation(): void {
+  runId = Ksuid::create();
+  tmpDir = `/tmp/sktest-fixture-${runId}`;
+  fixtureName = `demo-base-${runId}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  setupMarker = Path.join(tmpDir, "setup_count.txt");
+  try {
+    setupFn = (ctx: mutable SKStore.Context) ~> {
+      prev = if (FileSystem.exists(setupMarker)) {
+        FileSystem.readTextFile(setupMarker).trim().toInt()
+      } else {
+        0
+      };
+      FileSystem.writeTextFile(setupMarker, (prev + 1).toString());
+      dir = if (ctx.unsafeMaybeGetEagerDir(kDataDir).isSome()) {
+        SKStore.EHandle(SKStore.SID::keyType, SKStore.IntFile::type, kDataDir)
+      } else {
+        ctx.mkdir(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+          Array[],
+        )
+      };
+      dir.writeArray(ctx, SKStore.SID("seed"), Array[SKStore.IntFile(42)])
+    };
+
+    // 1. Cold run: setup executes once; test 1 mutates its overlay.
+    v1 = T.withFixture(
+      fixtureName,
+      setupFn,
+      ov -> {
+        h = SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        );
+        T.expectEq(h.get(ov, SKStore.SID("seed")).value, 42);
+        h.writeArray(ov, SKStore.SID("seed"), Array[SKStore.IntFile(999)]);
+        h.writeArray(ov, SKStore.SID("ephemeral"), Array[SKStore.IntFile(7)]);
+        ov.update();
+        h.get(ov, SKStore.SID("seed")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    T.expectEq(v1, 999);
+    T.expectEq(FileSystem.readTextFile(setupMarker).trim(), "1");
+
+    // 2. Warm run on the SAME persistent .db: setup does NOT re-run (still 1),
+    //    and test 2 sees the pristine base fixture (42, no "ephemeral" key).
+    v2 = T.withFixture(
+      fixtureName,
+      setupFn,
+      ov -> {
+        h = SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        );
+        T.expectTrue(h.maybeGet(ov, SKStore.SID("ephemeral")).isNone());
+        h.get(ov, SKStore.SID("seed")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    T.expectEq(v2, 42);
+    T.expectEq(FileSystem.readTextFile(setupMarker).trim(), "1");
+
+    // 3. Bumping version -> setup re-runs cleanly (count becomes 2).
+    _ = T.withFixture(
+      fixtureName,
+      setupFn,
+      ov -> {
+        h = SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        );
+        T.expectEq(h.get(ov, SKStore.SID("seed")).value, 42)
+      },
+      "v2",
+      Some(dbPath),
+    );
+    T.expectEq(FileSystem.readTextFile(setupMarker).trim(), "2")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_fixture_overlay_reactive_mapper_recomputes_locally(): void {
+  res = T.withFixture(
+    "reactive-mapper",
+    ctx ~> {
+      inp = ctx.mkdir(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        kDataDir,
+        Array[(SKStore.SID("x"), SKStore.IntFile(10))],
+      );
+      _ = inp.map(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        ctx,
+        kDerivedDir,
+        (_c, writer, key, values) ~> {
+          writer.set(key, SKStore.IntFile(values.first.value * 3))
+        },
+      )
+    },
+    ov -> {
+      inp = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        kDataDir,
+      );
+      der = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        kDerivedDir,
+      );
+      T.expectEq(der.get(ov, SKStore.SID("x")).value, 30);
+      inp.writeArray(ov, SKStore.SID("x"), Array[SKStore.IntFile(20)]);
+      ov.update();
+      der.get(ov, SKStore.SID("x")).value
+    },
+  );
+  T.expectEq(res, 60)
+}
+
+@test
+untracked fun test_fixture_multiple_fixtures_share_single_persistent_db(): void {
+  runId = Ksuid::create();
+  tmpDir = `/tmp/sktest-fixture-multi-${runId}`;
+  alphaName = `alpha-${runId}`;
+  betaName = `beta-${runId}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  try {
+    a = T.withFixture(
+      alphaName,
+      ctx ~> {
+        dir = ctx.mkdir(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+          Array[],
+        );
+        dir.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(11)])
+      },
+      ov -> {
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        ).get(ov, SKStore.SID("v")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    b = T.withFixture(
+      betaName,
+      ctx ~> {
+        dir = ctx.mkdir(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+          Array[],
+        );
+        dir.writeArray(ctx, SKStore.SID("v"), Array[SKStore.IntFile(22)])
+      },
+      ov -> {
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        ).get(ov, SKStore.SID("v")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    // Re-read alpha from the same DB: must still be 11, not overwritten by beta.
+    aAgain = T.withFixture(
+      alphaName,
+      _ ~> invariant_violation("alpha setup must not re-run"),
+      ov -> {
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        ).get(ov, SKStore.SID("v")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    T.expectEq(a, 11);
+    T.expectEq(b, 22);
+    T.expectEq(aAgain, 11)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun test_fixture_unlocks_on_test_exception(): void {
+  runId = Ksuid::create();
+  tmpDir = `/tmp/sktest-fixture-exn-${runId}`;
+  exnName = `exn-case-${runId}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Runtime.persistentHeapPath().default(
+    Path.join(tmpDir, "test-state.db"),
+  );
+  try {
+    caught = false;
+    try {
+      _ = T.withFixture(
+        exnName,
+        ctx ~> {
+          dir = ctx.mkdir(
+            SKStore.SID::keyType,
+            SKStore.IntFile::type,
+            kDataDir,
+            Array[],
+          );
+          dir.writeArray(ctx, SKStore.SID("k"), Array[SKStore.IntFile(5)])
+        },
+        _ -> {
+          throw RuntimeError("boom")
+        },
+        "v1",
+        Some(dbPath),
+      )
+    } catch {
+    | RuntimeError(_) -> !caught = true
+    | e -> throw e
+    };
+    T.expectTrue(caught);
+    // Next call must acquire lock cleanly and reuse the cached fixture.
+    v = T.withFixture(
+      exnName,
+      _ ~> invariant_violation("exn-case setup must not re-run"),
+      ov -> {
+        SKStore.EHandle(
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          kDataDir,
+        ).get(ov, SKStore.SID("k")).value
+      },
+      "v1",
+      Some(dbPath),
+    );
+    T.expectEq(v, 5)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

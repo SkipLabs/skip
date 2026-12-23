@@ -6081,6 +6081,13 @@ mutable class FunEmitter(
     isConstRoot =
       isConst &&
       this.context.maybeGet(this.constValues, SKStore.SID(name)).isNone();
+    testEntry = if (this.f.annotations.contains("@test")) {
+      Some(T.TestRegistryEntry(this.f.id.name, this.sig.symbol, 0))
+    } else if (this.f.annotations.contains("@test_sharded")) {
+      Some(T.TestRegistryEntry(this.f.id.name, this.sig.symbol, 1))
+    } else {
+      None()
+    };
     T.Chunk(
       this.out.done(),
       this.globals.items().collect(Array),
@@ -6095,7 +6102,7 @@ mutable class FunEmitter(
       if (isConst) Array[name] else Array[],
       this.notes.toArray(),
       this.refs.collect(Array).sorted(),
-      this.sig.external || isConstRoot,
+      this.sig.external || isConstRoot || testEntry.isSome(),
       unitOf(this.f.pos),
       this.sig.wasmExport,
       None(),
@@ -6104,6 +6111,7 @@ mutable class FunEmitter(
       Array[],
       Array[],
       this.disasmEntry,
+      testEntry,
     )
   }
 }

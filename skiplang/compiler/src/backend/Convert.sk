@@ -5246,6 +5246,7 @@ fun prepareCreateIR(
   };
 
   runtimeFunctions = mutable Vector[];
+  hasSKTestMain = funDefs.any(fd -> fd.name.id == "SKTest.main");
 
   for (funDef in funDefs) {
     pos = funDef.name.pos;
@@ -5256,6 +5257,42 @@ fun prepareCreateIR(
 
     // Should we forcibly create a Function for this, even if it appears unused?
     force = (None() : ?LazyGFun);
+
+    // When SKTest.main is linked, register all non-parametric @test /
+    // @test_sharded functions as roots directly (eliminating #forEachFunction),
+    // validating their signatures to match Link.sk's LLVM declarations.
+    if (
+      hasSKTestMain &&
+      !isParametric &&
+      funDef.native_.isNone() &&
+      (annotations.contains("@test") || annotations.contains("@test_sharded"))
+    ) {
+      isVoidRet = funDef.return_.ty match {
+      | I.Tapply(I.Name(_, "Void"), _) -> true
+      | _ -> false
+      };
+      if (!isVoidRet) {
+        pos.die(`@test function '${name}' must return void`)
+      };
+      if (annotations.contains("@test_sharded")) {
+        validShardParam = funDef.params match {
+        | Positional(ps) if (ps.size() == 1) ->
+          ps[0].type.ty match {
+          | I.Tapply(I.Name(_, "SKTest.Shard"), _) -> true
+          | _ -> false
+          }
+        | _ -> false
+        };
+        if (!validShardParam) {
+          pos.die(
+            `@test_sharded function '${name}' must take a single positional SKTest.Shard parameter`,
+          )
+        }
+      } else if (!funDef.params.isEmpty()) {
+        pos.die(`@test function '${name}' must take no parameters`)
+      };
+      !force = Some(FrontEndLazyGFun{frontEndName => name})
+    };
 
     // TODO: If the user explicitly requests we disassemble a specific
     // function, and either (1) we can't find it at all or (2) it's

@@ -1,0 +1,169 @@
+module alias T = SKTest;
+
+module SemverReactiveSuite;
+
+fun buildSuite(): T.ReactiveTestSuite {
+  builder = T.TestSuiteBuilder::create("semver")
+    // Core Version parser test (upstream dependency for comparison/req tests).
+    .test{
+      name => "VersionTests.test_parse",
+      run => _ ~> VersionTests.test_parse(),
+    }
+    .test{
+      name => "VersionTests.test_eq",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_eq(),
+    }
+    .test{
+      name => "VersionTests.test_ne",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_ne(),
+    }
+    .test{
+      name => "VersionTests.test_display",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_display(),
+    }
+    .test{
+      name => "VersionTests.test_lt",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_lt(),
+    }
+    .test{
+      name => "VersionTests.test_le",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_le(),
+    }
+    .test{
+      name => "VersionTests.test_gt",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_gt(),
+    }
+    .test{
+      name => "VersionTests.test_ge",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_ge(),
+    }
+    .test{
+      name => "VersionTests.test_spec_order",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionTests.test_spec_order(),
+    }
+    // VersionReq parser test (depends on Version parser).
+    .test{
+      name => "VersionReqTests.test_parse",
+      dependsOn => Array["VersionTests.test_parse"],
+      run => _ ~> VersionReqTests.test_parse(),
+    }
+    .test{
+      name => "VersionReqTests.test_comparator_parse",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_comparator_parse(),
+    }
+    .test{
+      name => "VersionReqTests.test_basic",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_basic(),
+    }
+    .test{
+      name => "VersionReqTests.test_exact",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_exact(),
+    }
+    .test{
+      name => "VersionReqTests.test_greater_than",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_greater_than(),
+    }
+    .test{
+      name => "VersionReqTests.test_less_than",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_less_than(),
+    }
+    .test{
+      name => "VersionReqTests.test_multiple",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_multiple(),
+    }
+    .test{
+      name => "VersionReqTests.test_whitespace_delimited_comparator_sets",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_whitespace_delimited_comparator_sets(),
+    }
+    .test{
+      name => "VersionReqTests.test_tilde",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_tilde(),
+    }
+    .test{
+      name => "VersionReqTests.test_caret",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_caret(),
+    }
+    .test{
+      name => "VersionReqTests.test_wildcard",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_wildcard(),
+    }
+    .test{
+      name => "VersionReqTests.test_logical_or",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_logical_or(),
+    }
+    .test{
+      name => "VersionReqTests.test_any",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_any(),
+    }
+    .test{
+      name => "VersionReqTests.test_pre",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_pre(),
+    }
+    .test{
+      name => "VersionReqTests.test_cargo3202",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_cargo3202(),
+    }
+    .test{
+      name => "VersionReqTests.test_digit_after_wildcard",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_digit_after_wildcard(),
+    }
+    .test{
+      name => "VersionReqTests.test_leading_digit_in_pre_and_build",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_leading_digit_in_pre_and_build(),
+    }
+    .test{
+      name => "VersionReqTests.test_wildcard_and_another",
+      dependsOn => Array["VersionReqTests.test_parse"],
+      run => _ ~> VersionReqTests.test_wildcard_and_another(),
+    };
+  builder.build()
+}
+
+@test
+fun test_semver_reactive_suite_cold_and_warm(): void {
+  tmpDir = `/tmp/sktest-semver-reactive-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  dbPath = Path.join(tmpDir, "test-state.db");
+  try {
+    suite = buildSuite();
+    // 1. Cold run: all 27 tests execute in their own SKStore.Context.
+    r1 = T.TestRuntime::run(suite, Some(dbPath), Some("semver"));
+    T.expectEq(r1.passed, 27);
+    T.expectEq(r1.failed, 0);
+    T.expectEq(r1.skipped, 0);
+
+    // 2. Warm run on the same persistent .db: 0 re-executions, all 27 cached.
+    r2 = T.TestRuntime::run(suite, Some(dbPath), Some("semver"));
+    T.expectEq(r2.passed, 27);
+    T.expectEq(r2.failed, 0);
+    T.expectEq(r2.skipped, 0)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

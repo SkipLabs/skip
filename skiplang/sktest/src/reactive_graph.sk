@@ -1,0 +1,449 @@
+// Reactive Test Graph: 1 dedicated `SKStore.Context` per test and per shared
+// fixture inside a persistent `SKStore.ContextGraph`.
+//
+// Topology:
+//   inputs  ──► fixture/<name> ──► test/<id> ──► summary
+//      └──────────────────────────────▲  │
+//                                     └──┘ (inter-test `dependsOn` fail-fast)
+//
+// Each fixture and each test owns an isolated feed from `inputs`, so bumping a
+// test's digest or modifying one of its `watchedFiles` invalidates ONLY that
+// test's `Context` (and its downstream dependents). Unchanged tests are served
+// straight from the persistent `.db` with 0 re-executions.
+
+module SKTest;
+
+base class ReactiveTestOutcome uses Equality {
+  children =
+  | RTOPassed()
+  | RTOFailed(message: String)
+  | RTOSkipped(reason: String)
+
+  fun isPassed(): Bool
+  | RTOPassed() -> true
+  | _ -> false
+}
+
+class ReactiveTestResultFile(
+  testId: String,
+  outcome: ReactiveTestOutcome,
+  durationMs: Float,
+) extends SKStore.File
+
+private class ReactiveFixtureFile(payload: SKStore.File) extends SKStore.File
+
+private class ReactiveTestTriggerFile(
+  stamp: String,
+  env: Map<String, String>,
+) extends SKStore.File uses Equality
+
+class ReactiveFixtureSpec{
+  name: String,
+  version: String = "v1",
+  build: (String) ~> SKStore.File,
+}
+
+class ReactiveTestSpec{
+  id: String,
+  digest: String = "v1",
+  env: Map<String, String> = Map[],
+  watchedFiles: Array<String> = Array[],
+  fixtures: Array<String> = Array[],
+  dependsOn: Array<String> = Array[],
+  run: (readonly Map<String, SKStore.File>) ~> void = _ ~> void,
+  runWithEnv: ?((
+    readonly Map<String, String>,
+    readonly Map<String, SKStore.File>,
+  ) ~> void) = None(),
+}
+
+class ReactiveRunReport{
+  results: Map<String, ReactiveTestResultFile>,
+  passed: Int,
+  failed: Int,
+  skipped: Int,
+}
+
+private fun sanitizeStageToken(raw: String): String {
+  buf = mutable Vector<String>[];
+  for (c in raw.chars()) {
+    if (
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '-'
+    ) {
+      buf.push(c.toString())
+    } else {
+      buf.push(`_${c.code().toStringHex()}_`)
+    }
+  };
+  buf.join("")
+}
+
+private fun fixtureInputDir(name: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/in/fixture/${sanitizeStageToken(name)}/`)
+}
+
+private fun fixtureInputFeed(name: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/in_feed/fixture/${sanitizeStageToken(name)}/`)
+}
+
+private fun fixtureOutDir(name: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/out/fixture/${sanitizeStageToken(name)}/`)
+}
+
+private fun fixtureOutFeed(name: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/out_feed/fixture/${sanitizeStageToken(name)}/`)
+}
+
+private fun testInputDir(id: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/in/test/${sanitizeStageToken(id)}/`)
+}
+
+private fun testInputFeed(id: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/in_feed/test/${sanitizeStageToken(id)}/`)
+}
+
+private fun testOutDir(id: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/out/test/${sanitizeStageToken(id)}/`)
+}
+
+private fun testOutFeed(id: String): SKStore.DirName {
+  SKStore.DirName::create(`/rtg/out_feed/test/${sanitizeStageToken(id)}/`)
+}
+
+private fun computeWatchedFilesStamp(paths: Array<String>): String {
+  if (paths.isEmpty()) return "";
+  parts = mutable Vector<String>[];
+  for (p in paths) {
+    if (FileSystem.exists(p)) {
+      content = FileSystem.readTextFile(p);
+      parts.push(`${p}=${content.hash()}:${content.length()}`)
+    } else {
+      parts.push(`${p}=<missing>`)
+    }
+  };
+  parts.join(";")
+}
+
+class ReactiveTestGraph() {
+  static fun run(
+    tests: Array<ReactiveTestSpec>,
+    fixtures: Array<ReactiveFixtureSpec> = Array[],
+    dbPath: ?String = None(),
+    slotPrefix: String = "rtg_",
+  ): ReactiveRunReport {
+    resolvedDb = dbPath match {
+    | Some(p) if (!p.isEmpty()) -> Some(p)
+    | _ -> None()
+    };
+
+    durability = resolvedDb match {
+    | Some(path) ->
+      parentDir = Path.dirname(path);
+      if (!parentDir.isEmpty() && !FileSystem.exists(parentDir)) {
+        _ = FileSystem.mkdirAll(parentDir)
+      };
+      SKStore.Persistent(path)
+    | None() -> SKStore.InMemory()
+    };
+
+    graph = SKStore.ContextGraph::create{durability, slotPrefix, sync => false};
+
+    // Precompute trigger stamps for fixtures and tests outside the graph.
+    fixtureStamps = mutable Map<String, String>[];
+    for (f in fixtures) {
+      fixtureStamps.set(f.name, f.version)
+    };
+    testTriggers = mutable Map<String, ReactiveTestTriggerFile>[];
+    for (t in tests) {
+      fStamp = computeWatchedFilesStamp(t.watchedFiles);
+      testTriggers.set(
+        t.id,
+        ReactiveTestTriggerFile(`${t.digest}|${fStamp}`, t.env),
+      )
+    };
+    frozenFixtureStamps = fixtureStamps.chill();
+    frozenTestTriggers = testTriggers.chill();
+
+    // 1. "inputs" stage: one isolated input+feed per fixture and per test.
+    fixtureNames = fixtures.map(f -> f.name);
+    testIds = tests.map(t -> t.id);
+    graph.addStageFun{
+      id => "inputs",
+      build => (g, _) ~> {
+        for (fname in fixtureNames) {
+          h = g.input(
+            SKStore.SID::keyType,
+            SKStore.StringFile::type,
+            fixtureInputDir(fname),
+            Array[],
+          );
+          _ = g.feed(h, Some(fixtureInputFeed(fname)))
+        };
+        for (tid in testIds) {
+          h = g.input(
+            SKStore.SID::keyType,
+            ReactiveTestTriggerFile::type,
+            testInputDir(tid),
+            Array[],
+          );
+          _ = g.feed(h, Some(testInputFeed(tid)))
+        }
+      },
+    };
+
+    // 2. Fixture stages: 1 Context per fixture.
+    for (f in fixtures) {
+      fname = f.name;
+      fbuild = f.build;
+      mountName = SKStore.DirName::create("/rtg/m/trigger/");
+      graph.addStageFun{
+        id => `fixture/${fname}`,
+        deps => Array[
+          SKStore.StageFeedMount{
+            upstreamStage => "inputs",
+            sourceFeed => fixtureInputFeed(fname),
+            mountName,
+          },
+        ],
+        build => (g, ups) ~> {
+          mTrig = g.mountFeed(
+            mountName,
+            ups["inputs"],
+            SKStore.FeedHandle(
+              SKStore.SID::keyType,
+              SKStore.StringFile::type,
+              fixtureInputFeed(fname),
+            ),
+          );
+          out = g.map(
+            mTrig,
+            SKStore.SID::keyType,
+            ReactiveFixtureFile::type,
+            fixtureOutDir(fname),
+            (_r, w, k, vs) ~> {
+              w.set(k, ReactiveFixtureFile(fbuild(vs.first.value)))
+            },
+          );
+          _ = g.feed(out, Some(fixtureOutFeed(fname)))
+        },
+      }
+    };
+
+    // 3. Test stages: 1 dedicated Context per test.
+    for (t in tests) {
+      tid = t.id;
+      tFixtures = t.fixtures;
+      tDeps = t.dependsOn;
+      tRun = t.run;
+      tRunWithEnv = t.runWithEnv;
+      trigMount = SKStore.DirName::create("/rtg/m/trigger/");
+
+      depsVec = mutable Vector<SKStore.StageMountDep>[
+        SKStore.StageFeedMount{
+          upstreamStage => "inputs",
+          sourceFeed => testInputFeed(tid),
+          mountName => trigMount,
+        },
+      ];
+      for (fname in tFixtures) {
+        depsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => `fixture/${fname}`,
+            sourceFeed => fixtureOutFeed(fname),
+            mountName => SKStore.DirName::create(
+              `/rtg/m/fixture/${sanitizeStageToken(fname)}/`,
+            ),
+          },
+        )
+      };
+      for (upId in tDeps) {
+        depsVec.push(
+          SKStore.StageFeedMount{
+            upstreamStage => `test/${upId}`,
+            sourceFeed => testOutFeed(upId),
+            mountName => SKStore.DirName::create(
+              `/rtg/m/dep/${sanitizeStageToken(upId)}/`,
+            ),
+          },
+        )
+      };
+
+      graph.addStageFun{
+        id => `test/${tid}`,
+        deps => depsVec.toArray(),
+        build => (g, ups) ~> {
+          mTrig = g.mountFeed(
+            trigMount,
+            ups["inputs"],
+            SKStore.FeedHandle(
+              SKStore.SID::keyType,
+              ReactiveTestTriggerFile::type,
+              testInputFeed(tid),
+            ),
+          );
+          mountedFixtures = mutable Map<
+            String,
+            SKStore.EHandle<SKStore.SID, ReactiveFixtureFile>,
+          >[];
+          for (fname in tFixtures) {
+            mf = g.mountFeed(
+              SKStore.DirName::create(
+                `/rtg/m/fixture/${sanitizeStageToken(fname)}/`,
+              ),
+              ups[`fixture/${fname}`],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                ReactiveFixtureFile::type,
+                fixtureOutFeed(fname),
+              ),
+            );
+            mountedFixtures.set(fname, mf)
+          };
+          mountedDeps = mutable Map<
+            String,
+            SKStore.EHandle<SKStore.SID, ReactiveTestResultFile>,
+          >[];
+          for (upId in tDeps) {
+            md = g.mountFeed(
+              SKStore.DirName::create(
+                `/rtg/m/dep/${sanitizeStageToken(upId)}/`,
+              ),
+              ups[`test/${upId}`],
+              SKStore.FeedHandle(
+                SKStore.SID::keyType,
+                ReactiveTestResultFile::type,
+                testOutFeed(upId),
+              ),
+            );
+            mountedDeps.set(upId, md)
+          };
+          frozenMountedFixtures = mountedFixtures.chill();
+          frozenMountedDeps = mountedDeps.chill();
+
+          out = g.map(
+            mTrig,
+            SKStore.SID::keyType,
+            ReactiveTestResultFile::type,
+            testOutDir(tid),
+            (r, w, k, vs) ~> {
+              // Check upstream test dependencies first (fail-fast barrier).
+              skipReason: ?String = None();
+              for (upId => md in frozenMountedDeps) {
+                upRes = r.maybeGet(md, SKStore.SID("stamp"));
+                upRes match {
+                | Some(res) if (res.outcome.isPassed()) -> void
+                | Some(res) ->
+                  if (skipReason.isNone()) {
+                    !skipReason = Some(
+                      res.outcome match {
+                      | RTOFailed(msg) ->
+                        `upstream test '${upId}' failed: ${msg}`
+                      | RTOSkipped(reason) ->
+                        `upstream test '${upId}' skipped: ${reason}`
+                      | RTOPassed() -> ""
+                      },
+                    )
+                  }
+                | None() ->
+                  if (skipReason.isNone()) {
+                    !skipReason = Some(
+                      `upstream test '${upId}' produced no result`,
+                    )
+                  }
+                }
+              };
+
+              skipReason match {
+              | Some(reason) ->
+                w.set(k, ReactiveTestResultFile(tid, RTOSkipped(reason), 0.0))
+              | None() ->
+                // Read all upstream fixture payloads (creates reactive edges).
+                fixPayloads = mutable Map<String, SKStore.File>[];
+                for (fname => mf in frozenMountedFixtures) {
+                  r.maybeGet(mf, SKStore.SID("stamp")).each(v ->
+                    fixPayloads.set(fname, v.payload)
+                  )
+                };
+                t0 = Time.time_ms();
+                curEnv = vs.first.env;
+                outcome = try {
+                  tRunWithEnv match {
+                  | Some(fn) -> fn(curEnv, fixPayloads.chill())
+                  | None() -> tRun(fixPayloads.chill())
+                  };
+                  RTOPassed()
+                } catch {
+                | exn -> RTOFailed(exn.getMessage())
+                };
+                elapsed = (Time.time_ms() - t0).toFloat();
+                w.set(k, ReactiveTestResultFile(tid, outcome, elapsed))
+              }
+            },
+          );
+          _ = g.feed(out, Some(testOutFeed(tid)))
+        },
+      }
+    };
+
+    // Run the graph with current stamps injected into "inputs".
+    targetStages = tests.map(t -> `test/${t.id}`);
+    _ = graph.run{
+      targets => Some(targetStages),
+      inputs => Map[
+        "inputs" => (tx: mutable SKStore.TxContext) ~> {
+          for (fname => ver in frozenFixtureStamps) {
+            tx.set(
+              SKStore.EHandle(
+                SKStore.SID::keyType,
+                SKStore.StringFile::type,
+                fixtureInputDir(fname),
+              ),
+              SKStore.SID("stamp"),
+              SKStore.StringFile(ver),
+            )
+          };
+          for (tid => trig in frozenTestTriggers) {
+            tx.set(
+              SKStore.EHandle(
+                SKStore.SID::keyType,
+                ReactiveTestTriggerFile::type,
+                testInputDir(tid),
+              ),
+              SKStore.SID("stamp"),
+              trig,
+            )
+          }
+        },
+      ],
+    };
+
+    // Read all test results from their respective stage snapshots.
+    graph.readMany(targetStages, snaps -> {
+      results = mutable Map<String, ReactiveTestResultFile>[];
+      passed = 0;
+      failed = 0;
+      skipped = 0;
+      for (t in tests) {
+        snap = snaps[`test/${t.id}`];
+        h = SKStore.EHandle(
+          SKStore.SID::keyType,
+          ReactiveTestResultFile::type,
+          testOutDir(t.id),
+        );
+        res = h.unsafeGet(snap, SKStore.SID("stamp"));
+        results.set(t.id, res);
+        res.outcome match {
+        | RTOPassed() -> !passed = passed + 1
+        | RTOFailed(_) -> !failed = failed + 1
+        | RTOSkipped(_) -> !skipped = skipped + 1
+        }
+      };
+      ReactiveRunReport{results => results.chill(), passed, failed, skipped}
+    })
+  }
+}
+
+module end;
