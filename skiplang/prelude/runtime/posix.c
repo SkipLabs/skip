@@ -366,12 +366,28 @@ char* SKIP_fs_trace_end(void) {
   return res;
 }
 
+static int sk_open_track_created(const char* path, int oflag, mode_t mode,
+                                 int trace_active, int* existed_before) {
+  *existed_before = 0;
+  if (trace_active && (oflag & O_CREAT) && !(oflag & O_EXCL)) {
+    int fd = open(path, oflag | O_EXCL, mode);
+    if (fd != -1) {
+      return fd;
+    }
+    if (errno != EEXIST) {
+      return -1;
+    }
+    *existed_before = 1;
+  }
+  return open(path, oflag, mode);
+}
+
 int64_t SKIP_posix_open(char* path, int64_t oflag, int64_t mode) {
   sk_string_check_c_safe(path);
   int trace_active = __atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED);
-  int existed_before =
-      (trace_active && (oflag & O_CREAT)) ? (access(path, F_OK) == 0) : 0;
-  int fd = open(path, oflag, mode);
+  int existed_before = 0;
+  int fd = sk_open_track_created(path, (int)oflag, (mode_t)mode, trace_active,
+                                 &existed_before);
 
   if (fd == -1) {
     int saved_errno = errno;
@@ -397,9 +413,9 @@ int64_t SKIP_posix_open(char* path, int64_t oflag, int64_t mode) {
 int64_t SKIP_posix_try_open(char* path, int64_t oflag, int64_t mode) {
   sk_string_check_c_safe(path);
   int trace_active = __atomic_load_n(&g_fs_trace_active, __ATOMIC_RELAXED);
-  int existed_before =
-      (trace_active && (oflag & O_CREAT)) ? (access(path, F_OK) == 0) : 0;
-  int fd = open(path, (int)oflag, (mode_t)mode);
+  int existed_before = 0;
+  int fd = sk_open_track_created(path, (int)oflag, (mode_t)mode, trace_active,
+                                 &existed_before);
   if (fd == -1) {
     int saved_errno = errno;
     sk_fs_trace_record(path, 0);

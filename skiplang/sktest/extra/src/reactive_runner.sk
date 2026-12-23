@@ -270,14 +270,11 @@ untracked fun run_reactive_harness(
     (testSuite, test) = flat_tests[idx];
     testKey = `${testSuite}.${test.name}`;
     selectedKeys.push(testKey);
-    defaultStamp = if (test.codeHash == 0) {
-      `uncached:${Time.time_ns()}`
-    } else {
-      `${test.codeHash}|cwd:${cwd}`
-    };
-    combinedStamp = digests.maybeGet(testKey) match {
-    | Some(ext) -> `${defaultStamp}|ext:${ext}`
-    | None() -> defaultStamp
+    combinedStamp = (test.codeHash == 0, digests.maybeGet(testKey)) match {
+    | (false, Some(ext)) -> `${test.codeHash}|cwd:${cwd}|ext:${ext}`
+    | (false, None()) -> `${test.codeHash}|cwd:${cwd}`
+    | (true, Some(ext)) -> `ext:${ext}|cwd:${cwd}`
+    | (true, None()) -> `uncached:${Time.time_ns()}`
     };
     baseStamps.set(testKey, combinedStamp)
   };
