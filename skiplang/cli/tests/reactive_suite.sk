@@ -204,9 +204,12 @@ fun buildSuite(): T.ReactiveTestSuite {
 @test
 untracked fun test_cli_reactive_suite_cold_and_warm(): void {
   slotName = `cli_${Ksuid::create()}`;
+  dbPath = Runtime.persistentHeapPath().default(
+    `/tmp/sktest-cli-shared-${Posix.getpid()}.db`,
+  );
   suite = buildSuite();
   // 1. Cold run: all 39 CliTests execute in their own SKStore.Context.
-  r1 = T.TestRuntime::run(suite, None(), Some(slotName));
+  r1 = T.TestRuntime::run(suite, Some(dbPath), Some(slotName));
   if (r1.failed > 0) {
     for (id => res in r1.results) {
       s = inspect(res.outcome).toString();
@@ -220,7 +223,7 @@ untracked fun test_cli_reactive_suite_cold_and_warm(): void {
   T.expectEq(r1.skipped, 0);
 
   // 2. Warm run: all 39 pass cleanly.
-  r2 = T.TestRuntime::run(suite, None(), Some(slotName));
+  r2 = T.TestRuntime::run(suite, Some(dbPath), Some(slotName));
   T.expectEq(r2.passed, 39);
   T.expectEq(r2.failed, 0);
   T.expectEq(r2.skipped, 0)
