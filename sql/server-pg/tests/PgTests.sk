@@ -1,0 +1,255 @@
+module alias T = SKTest;
+
+module SkdbPgTests;
+
+private mutable class TestBuf(buf: mutable Vector<UInt8> = mutable Vector[]) {
+  mutable fun u8(v: Int): void {
+    this.buf.push(UInt8::truncate(v.and(0xFF)))
+  }
+
+  mutable fun u16(v: Int): void {
+    this.u8(v.ushr(8));
+    this.u8(v)
+  }
+
+  mutable fun u32(v: Int): void {
+    this.u8(v.ushr(24));
+    this.u8(v.ushr(16));
+    this.u8(v.ushr(8));
+    this.u8(v)
+  }
+
+  mutable fun u64(v: Int): void {
+    this.u32(v.ushr(32));
+    this.u32(v)
+  }
+
+  mutable fun str(s: String): void {
+    for (b in s.utf8()) this.buf.push(b)
+  }
+
+  mutable fun cstr(s: String): void {
+    this.str(s);
+    this.u8(0)
+  }
+
+  readonly fun bytes(): Array<UInt8> {
+    this.buf.toArray()
+  }
+}
+
+@test
+fun testDecodePgOutputRelationInsertUpdateDeleteAndRenderSql(): void {
+  // 1. Decode Relation ('R'): public.items (id INT4 key, name TEXT, active BOOL)
+  rb = mutable TestBuf();
+  rb.u8(82); // 'R'
+  rb.u32(16384);
+  rb.cstr("public");
+  rb.cstr("items");
+  rb.u8(100); // 'd' default replica identity
+  rb.u16(3);
+  // col 0: id INT4 (OID 23), key
+  rb.u8(1);
+  rb.cstr("id");
+  rb.u32(23);
+  rb.u32(0);
+  // col 1: name TEXT (OID 25)
+  rb.u8(0);
+  rb.cstr("name");
+  rb.u32(25);
+  rb.u32(0);
+  // col 2: active BOOL (OID 16)
+  rb.u8(0);
+  rb.cstr("active");
+  rb.u32(16);
+  rb.u32(0);
+
+  rel = SkdbPg.decodePgMsg(rb.bytes()) match {
+  | r @ SkdbPg.PgRelation _ -> r
+  | _ -> invariant_violation("expected PgRelation")
+  };
+  T.expectEq(rel.id, 16384);
+  T.expectEq(rel.relation, "items");
+  T.expectEq(rel.cols.size(), 3);
+  T.expectTrue(rel.cols[0].isKey);
+  rels = Map[rel.id => rel];
+
+  // 2. Decode Insert ('I') with quote in TEXT to verify SQL escaping.
+  ib = mutable TestBuf();
+  ib.u8(73); // 'I'
+  ib.u32(16384);
+  ib.u8(78); // 'N'
+  ib.u16(3);
+  ib.u8(116); // 't'
+  ib.u32(2);
+  ib.str("42");
+  ib.u8(116); // 't'
+  ib.u32(5);
+  ib.str("a'b'c");
+  ib.u8(116); // 't'
+  ib.u32(1);
+  ib.str("t");
+  ins = SkdbPg.decodePgMsg(ib.bytes());
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(ins, rels),
+    Some(
+      "INSERT INTO \"items\" (\"id\",\"name\",\"active\") VALUES (42,'a''b''c',1);\n",
+    ),
+  );
+
+  // 3. Decode Update ('U') with no old tuple (key unchanged) + NULL text.
+  ub = mutable TestBuf();
+  ub.u8(85); // 'U'
+  ub.u32(16384);
+  ub.u8(78); // 'N'
+  ub.u16(3);
+  ub.u8(116);
+  ub.u32(2);
+  ub.str("42");
+  ub.u8(110); // 'n' NULL
+  ub.u8(116);
+  ub.u32(1);
+  ub.str("f");
+  upd = SkdbPg.decodePgMsg(ub.bytes());
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(upd, rels),
+    Some(
+      "UPDATE \"items\" SET \"id\" = 42,\"name\" = NULL,\"active\" = 0 WHERE \"id\" = 42;\n",
+    ),
+  );
+
+  // 4. Decode Delete ('D') with key tuple ('K').
+  db = mutable TestBuf();
+  db.u8(68); // 'D'
+  db.u32(16384);
+  db.u8(75); // 'K'
+  db.u16(3);
+  db.u8(116);
+  db.u32(2);
+  db.str("42");
+  db.u8(110);
+  db.u8(110);
+  del = SkdbPg.decodePgMsg(db.bytes());
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(del, rels),
+    Some("DELETE FROM \"items\" WHERE \"id\" = 42;\n"),
+  );
+
+  // 5. Unchanged TOAST ('u') is omitted from UPDATE SET instead of crashing.
+  tb = mutable TestBuf();
+  tb.u8(85); // 'U'
+  tb.u32(16384);
+  tb.u8(78); // 'N'
+  tb.u16(3);
+  tb.u8(116);
+  tb.u32(2);
+  tb.str("42");
+  tb.u8(117); // 'u' unchanged TOAST
+  tb.u8(116);
+  tb.u32(1);
+  tb.str("t");
+  toastUpd = SkdbPg.decodePgMsg(tb.bytes());
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(toastUpd, rels),
+    Some(
+      "UPDATE \"items\" SET \"id\" = 42,\"active\" = 1 WHERE \"id\" = 42;\n",
+    ),
+  );
+
+  // 6. TRUNCATE emits DELETE FROM for each relation, and FULL NULL uses IS NULL.
+  truncMsg = SkdbPg.PgTruncate{options => 0, relations => Array[16384]};
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(truncMsg, rels),
+    Some("DELETE FROM \"items\";\n"),
+  );
+  fullDel = SkdbPg.PgDelete{
+    relationId => 16384,
+    oldTuple => SkdbPg.PgTupleFull(
+      Array[
+        SkdbPg.PgTupleText("42"),
+        SkdbPg.PgTupleNull(),
+        SkdbPg.PgTupleText("t"),
+      ],
+    ),
+  };
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(fullDel, rels),
+    Some(
+      "DELETE FROM \"items\" WHERE \"id\" = 42 AND \"name\" IS NULL AND \"active\" = 1;\n",
+    ),
+  );
+
+  // 7. PgOrigin strips trailing NUL; Relation decodes signed typeModifier (-1) and bitmask colFlags.
+  ob = mutable TestBuf();
+  ob.u8(79); // 'O'
+  ob.u64(12345);
+  ob.cstr("origin_a");
+  SkdbPg.decodePgMsg(ob.bytes()) match {
+  | SkdbPg.PgOrigin{originLsn, origin} ->
+    T.expectEq(originLsn, 12345);
+    T.expectEq(origin, "origin_a")
+  | _ -> invariant_violation("expected PgOrigin")
+  };
+
+  rb2 = mutable TestBuf();
+  rb2.u8(82); // 'R'
+  rb2.u32(16385);
+  rb2.cstr("archive");
+  rb2.cstr("items");
+  rb2.u8(100);
+  rb2.u16(1);
+  rb2.u8(3); // bitmask with bit 0 set
+  rb2.cstr("id");
+  rb2.u32(23);
+  rb2.u32(0xFFFFFFFF); // -1
+  rel2 = SkdbPg.decodePgMsg(rb2.bytes()) match {
+  | r @ SkdbPg.PgRelation _ -> r
+  | _ -> invariant_violation("expected PgRelation")
+  };
+  T.expectTrue(rel2.cols[0].isKey);
+  T.expectEq(rel2.cols[0].typeModifier, -1);
+  T.expectEq(SkdbPg.formatRelName(rel2), "\"archive.items\"");
+
+  // 8. NaN float in WHERE renders as IS NULL, and unchanged TOAST in key column throws.
+  relFloat = SkdbPg.PgRelation{
+    id => 16386,
+    namespace => "public",
+    relation => "metrics",
+    replicaIdentitySetting => 102, // 'f'
+    cols => Array[
+      SkdbPg.PgColumn{
+        isKey => true,
+        name => "id",
+        dataType => SkdbPg.PgInt(),
+        typeModifier => -1,
+      },
+      SkdbPg.PgColumn{
+        isKey => false,
+        name => "score",
+        dataType => SkdbPg.PgFloat(),
+        typeModifier => -1,
+      },
+    ],
+  };
+  relsFloat = Map[16386 => relFloat];
+  nanDel = SkdbPg.PgDelete{
+    relationId => 16386,
+    oldTuple => SkdbPg.PgTupleFull(
+      Array[SkdbPg.PgTupleText("7"), SkdbPg.PgTupleText("NaN")],
+    ),
+  };
+  T.expectEq(
+    SkdbPg.renderPgMsgSql(nanDel, relsFloat),
+    Some("DELETE FROM \"metrics\" WHERE \"id\" = 7 AND \"score\" IS NULL;\n"),
+  );
+  toastKeyUpd = SkdbPg.PgUpdate{
+    relationId => 16386,
+    oldTuple => None(),
+    newTuple => SkdbPg.PgTupleNew(
+      Array[SkdbPg.PgTupleUnchangedToast(), SkdbPg.PgTupleText("1.5")],
+    ),
+  };
+  T.expectThrow(() -> _ = SkdbPg.renderPgMsgSql(toastKeyUpd, relsFloat))
+}
+
+module end;

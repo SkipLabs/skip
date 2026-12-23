@@ -1,0 +1,199 @@
+module SkdbPg;
+
+@cpp_extern("SKIP_skpg_connect")
+@no_alloc
+private untracked native fun rawPgConnect(
+  conninfo: String,
+): Unsafe.RawStorage<Int>;
+
+@cpp_extern("SKIP_skpg_start_logical_replication")
+@no_alloc
+private untracked native fun rawPgStartLogicalRepl(
+  conn: Unsafe.RawStorage<Int>,
+  slot: String,
+  publication: String,
+): Int;
+
+@cpp_extern("SKIP_skpg_next_copy_len")
+@no_alloc
+private untracked native fun rawPgNextCopyLen(
+  conn: Unsafe.RawStorage<Int>,
+): Int;
+
+@cpp_extern("SKIP_skpg_take_copy_data")
+@no_alloc
+private untracked native fun rawPgTakeCopyData(
+  conn: Unsafe.RawStorage<Int>,
+  buf: mutable Array<UInt8>,
+  cap: Int,
+): Int;
+
+@cpp_extern("SKIP_skpg_send_standby_status")
+@no_alloc
+private untracked native fun rawPgSendStandbyStatus(
+  conn: Unsafe.RawStorage<Int>,
+  recvLsn: Int,
+  flushLsn: Int,
+  applyLsn: Int,
+  requestReply: Int,
+): Int;
+
+@cpp_extern("SKIP_skpg_close")
+@no_alloc
+private untracked native fun rawPgClose(conn: Unsafe.RawStorage<Int>): void;
+
+private fun isNullConn(c: Unsafe.RawStorage<Int>): Bool {
+  Unsafe.RawStorage::unsafeGet(c) == 0
+}
+
+private fun readBe64(buf: readonly Array<UInt8>, off: Int): Int {
+  hi = buf[off]
+    .toInt()
+    .shl(24)
+    .or(buf[off + 1].toInt().shl(16))
+    .or(buf[off + 2].toInt().shl(8))
+    .or(buf[off + 3].toInt());
+  lo = buf[off + 4]
+    .toInt()
+    .shl(24)
+    .or(buf[off + 5].toInt().shl(16))
+    .or(buf[off + 6].toInt().shl(8))
+    .or(buf[off + 7].toInt());
+  hi.shl(32).or(lo)
+}
+
+mutable class PgEventLoop(
+  conninfo: String,
+  slot: String,
+  publication: String,
+  delegate: untracked (PgMsg, readonly Map<Int, PgRelation>) -> Result<
+    void,
+    IO.Error,
+  >,
+  private mutable conn: ?Unsafe.RawStorage<Int> = None(),
+  private mutable relations: Map<Int, PgRelation> = Map[],
+  private mutable relationsInFlight: Map<Int, PgRelation> = Map[],
+  private mutable receivedLsn: Int = 0,
+  private mutable flushedLsn: Int = 0,
+  private mutable inTxn: Bool = false,
+  private mutable lastStatusMs: Int = 0,
+) {
+  untracked mutable fun start(): Result<void, IO.Error> {
+    if (this.conn.isSome()) return Failure(IO.Error(16)); // EBUSY
+    c = rawPgConnect(this.conninfo);
+    if (isNullConn(c)) return Failure(IO.Error(5)); // EIO
+    this.!conn = Some(c);
+    rc = rawPgStartLogicalRepl(c, this.slot, this.publication);
+    if (rc < 0) {
+      this.close();
+      return Failure(IO.Error(-rc))
+    };
+
+    buf = Array::mfill(65536, UInt8::truncate(0));
+    this.!lastStatusMs = Time.time_ms();
+    try {
+      loop {
+        msgLen = rawPgNextCopyLen(c);
+        if (msgLen == 0) break void;
+        if (msgLen < 0) return Failure(IO.Error(-msgLen));
+        if (msgLen > buf.size()) {
+          !buf = Array::mfill(msgLen, UInt8::truncate(0))
+        };
+        n = rawPgTakeCopyData(c, buf, buf.size());
+        if (n < 0) return Failure(IO.Error(-n));
+
+        tag = buf[0].toInt();
+        if (tag == 119/* 'w' XLogData */ ) {
+          if (n < 25) return Failure(IO.Error(71)); // EPROTO
+          dataStart = readBe64(buf, 1);
+          if (dataStart > this.receivedLsn) this.!receivedLsn = dataStart;
+          payload = buf.slice(25, n).chill();
+          pgMsg = decodePgMsg(payload);
+          prevFlushed = this.flushedLsn;
+          this.process(pgMsg)?;
+          nowMs = Time.time_ms();
+          if (
+            this.flushedLsn > prevFlushed ||
+            nowMs - this.lastStatusMs >= 20000
+          ) {
+            stRc = rawPgSendStandbyStatus(
+              c,
+              this.receivedLsn,
+              this.flushedLsn,
+              this.flushedLsn,
+              0,
+            );
+            if (stRc < 0) return Failure(IO.Error(-stRc));
+            this.!lastStatusMs = nowMs
+          }
+        } else if (tag == 107/* 'k' Primary keepalive */ ) {
+          if (n < 18) return Failure(IO.Error(71));
+          walEnd = readBe64(buf, 1);
+          // Only advance flushedLsn on keepalive when idle (no open txn and
+          // every received message has already been durably flushed).
+          if (!this.inTxn && this.receivedLsn <= this.flushedLsn) {
+            if (walEnd > this.flushedLsn) this.!flushedLsn = walEnd;
+            if (walEnd > this.receivedLsn) this.!receivedLsn = walEnd
+          };
+          replyReq = buf[17].toInt();
+          if (replyReq != 0) {
+            stRc = rawPgSendStandbyStatus(
+              c,
+              this.receivedLsn,
+              this.flushedLsn,
+              this.flushedLsn,
+              0,
+            );
+            if (stRc < 0) return Failure(IO.Error(-stRc));
+            this.!lastStatusMs = Time.time_ms()
+          }
+        }
+      };
+      Success(void)
+    } finally {
+      this.close()
+    }
+  }
+
+  untracked mutable fun close(): void {
+    this.conn.each(c -> {
+      if (this.flushedLsn > 0 || this.receivedLsn > 0) {
+        _ = rawPgSendStandbyStatus(
+          c,
+          this.receivedLsn,
+          this.flushedLsn,
+          this.flushedLsn,
+          0,
+        )
+      };
+      rawPgClose(c)
+    });
+    this.!conn = None()
+  }
+
+  private untracked mutable fun process(msg: PgMsg): Result<void, IO.Error> {
+    msg match {
+    | PgBegin _ ->
+      this.!inTxn = true;
+      this.!relationsInFlight = this.relations
+    | r @ PgRelation _ ->
+      next = this.relationsInFlight.clone();
+      next.set(r.id, r);
+      this.!relationsInFlight = next.chill()
+    | _ -> void
+    };
+    this.delegate(msg, this.relationsInFlight)?;
+    msg match {
+    | PgCommit{txnEndLsn} ->
+      // Only after delegate commits durably (exit 0) advance flushedLsn.
+      this.!relations = this.relationsInFlight;
+      this.!inTxn = false;
+      if (txnEndLsn > this.flushedLsn) this.!flushedLsn = txnEndLsn;
+      if (txnEndLsn > this.receivedLsn) this.!receivedLsn = txnEndLsn
+    | _ -> void
+    };
+    Success(void)
+  }
+}
+
+module end;

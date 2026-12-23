@@ -1,0 +1,58 @@
+module SkdbPg;
+
+untracked fun main(): void {
+  args = Environ.args().drop(1).collect(Array);
+  conninfo = "";
+  slot = "";
+  publication = "";
+  skdbPath = "/skdb/build/skdb";
+  dbPath = "";
+  i = 0;
+  while (i < args.size()) {
+    a = args[i];
+    if (a == "--conninfo" && i + 1 < args.size()) {
+      !conninfo = args[i + 1];
+      !i = i + 2
+    } else if (a == "--slot" && i + 1 < args.size()) {
+      !slot = args[i + 1];
+      !i = i + 2
+    } else if (a == "--publication" && i + 1 < args.size()) {
+      !publication = args[i + 1];
+      !i = i + 2
+    } else if (a == "--skdb" && i + 1 < args.size()) {
+      !skdbPath = args[i + 1];
+      !i = i + 2
+    } else if (a == "--db" && i + 1 < args.size()) {
+      !dbPath = args[i + 1];
+      !i = i + 2
+    } else {
+      !i = i + 1
+    }
+  };
+  if (
+    conninfo.isEmpty() ||
+    slot.isEmpty() ||
+    publication.isEmpty() ||
+    dbPath.isEmpty()
+  ) {
+    print_error_ln(
+      "Usage: skdb-pg-sync --conninfo <str> --slot <name> --publication <name> --db <path> [--skdb <bin>]",
+    );
+    skipExit(2)
+  };
+  sync = mutable PgToSkdbSync(skdbPath, dbPath);
+  ev = mutable PgEventLoop(
+    conninfo,
+    slot,
+    publication,
+    untracked (msg, rels) -> sync.handleMsg(msg, rels),
+  );
+  ev.start() match {
+  | Success _ -> void
+  | Failure(err) ->
+    print_error_ln(`skdb-pg-sync error: ${err}`);
+    skipExit(1)
+  }
+}
+
+module end;

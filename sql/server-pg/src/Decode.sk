@@ -1,0 +1,262 @@
+module SkdbPg;
+
+// PostgreSQL logical streaming replication protocol v1 (`pgoutput`).
+// https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html
+
+private const kOidBool: Int = 16;
+private const kOidInt8: Int = 20;
+private const kOidInt2: Int = 21;
+private const kOidInt4: Int = 23;
+private const kOidText: Int = 25;
+private const kOidFloat4: Int = 700;
+private const kOidFloat8: Int = 701;
+private const kOidBpChar: Int = 1042;
+private const kOidVarchar: Int = 1043;
+
+base class PgGeneralisedDataType uses Equality {
+  children =
+  | PgBool()
+  | PgInt()
+  | PgFloat()
+  | PgText()
+  | PgUnsupported()
+}
+
+class PgColumn{
+  isKey: Bool,
+  name: String,
+  dataType: PgGeneralisedDataType,
+  typeModifier: Int,
+}
+
+base class PgTupleData {
+  children =
+  | PgTupleNull()
+  | PgTupleUnchangedToast()
+  | PgTupleText(data: String)
+}
+
+base class PgTuple {
+  children =
+  | PgTupleNew(cols: Array<PgTupleData>)
+  | PgTupleFull(cols: Array<PgTupleData>)
+  | PgTupleKey(cols: Array<PgTupleData>)
+}
+
+base class PgMsg {
+  children =
+  | PgBegin{txnFinalLsn: Int, rawTimestamp: Int, xid: Int}
+  | PgCommit{commitLsn: Int, txnEndLsn: Int, rawTimestamp: Int}
+  | PgOrigin{originLsn: Int, origin: String}
+  | PgRelation{
+    id: Int,
+    namespace: String,
+    relation: String,
+    replicaIdentitySetting: Int,
+    cols: Array<PgColumn>,
+  }
+  | PgType{id: Int, namespace: String, name: String}
+  | PgInsert{relationId: Int, newTuple: PgTuple}
+  | PgUpdate{relationId: Int, oldTuple: ?PgTuple, newTuple: PgTuple}
+  | PgDelete{relationId: Int, oldTuple: PgTuple}
+  | PgTruncate{options: Int, relations: Array<Int>}
+}
+
+private mutable class PgReader(
+  private data: readonly Array<UInt8>,
+  mutable pos: Int = 0,
+) {
+  readonly fun remaining(): Int {
+    this.data.size() - this.pos
+  }
+
+  private readonly fun require(n: Int): void {
+    if (n < 0 || this.pos + n > this.data.size()) {
+      invariant_violation(
+        `Unexpected EOF in pgoutput message (need ${n}, remaining ${this.remaining()})`,
+      )
+    }
+  }
+
+  mutable fun readU8(): Int {
+    this.require(1);
+    b = this.data[this.pos].toInt();
+    this.!pos = this.pos + 1;
+    b
+  }
+
+  mutable fun readU16BE(): Int {
+    this.require(2);
+    b0 = this.data[this.pos].toInt();
+    b1 = this.data[this.pos + 1].toInt();
+    this.!pos = this.pos + 2;
+    b0.shl(8).or(b1)
+  }
+
+  mutable fun readU32BE(): Int {
+    this.require(4);
+    b0 = this.data[this.pos].toInt();
+    b1 = this.data[this.pos + 1].toInt();
+    b2 = this.data[this.pos + 2].toInt();
+    b3 = this.data[this.pos + 3].toInt();
+    this.!pos = this.pos + 4;
+    b0.shl(24).or(b1.shl(16)).or(b2.shl(8)).or(b3)
+  }
+
+  mutable fun readI32BE(): Int {
+    u = this.readU32BE();
+    if (u.and(0x80000000) != 0) u - 0x100000000 else u
+  }
+
+  mutable fun readI64BE(): Int {
+    hi = this.readU32BE();
+    lo = this.readU32BE();
+    hi.shl(32).or(lo)
+  }
+
+  mutable fun readUtf8(n: Int): String {
+    this.require(n);
+    out = String::fromUtf8(this.data.slice(this.pos, this.pos + n).chill());
+    this.!pos = this.pos + n;
+    out
+  }
+
+  mutable fun readNulString(): String {
+    start = this.pos;
+    while (this.pos < this.data.size() && this.data[this.pos].toInt() != 0) {
+      this.!pos = this.pos + 1
+    };
+    if (this.pos >= this.data.size()) {
+      invariant_violation("Unterminated NUL string in pgoutput message")
+    };
+    s = String::fromUtf8(this.data.slice(start, this.pos).chill());
+    this.!pos = this.pos + 1;
+    s
+  }
+}
+
+fun lookupPgType(oid: Int): PgGeneralisedDataType {
+  oid match {
+  | x if (x == kOidBool) -> PgBool()
+  | x if (x == kOidInt2 || x == kOidInt4 || x == kOidInt8) -> PgInt()
+  | x if (x == kOidFloat4 || x == kOidFloat8) -> PgFloat()
+  | x if (x == kOidVarchar || x == kOidText || x == kOidBpChar) -> PgText()
+  | _ -> PgUnsupported()
+  }
+}
+
+private fun decodeTuple(r: mutable PgReader): PgTuple {
+  tag = r.readU8();
+  ncols = r.readU16BE();
+  cols = mutable Vector<PgTupleData>[];
+  for (_ in Range(0, ncols)) {
+    dt = r.readU8();
+    if (dt == 110/* 'n' */ ) {
+      cols.push(PgTupleNull())
+    } else if (dt == 117/* 'u' */ ) {
+      cols.push(PgTupleUnchangedToast())
+    } else if (dt == 116/* 't' */ ) {
+      len = r.readI32BE();
+      cols.push(PgTupleText(r.readUtf8(len)))
+    } else {
+      invariant_violation(`Could not decode column, unknown type: ${dt}`)
+    }
+  };
+  arr = cols.toArray();
+  if (tag == 78/* 'N' */ ) {
+    PgTupleNew(arr)
+  } else if (tag == 79/* 'O' */ ) {
+    PgTupleFull(arr)
+  } else if (tag == 75/* 'K' */ ) {
+    PgTupleKey(arr)
+  } else {
+    invariant_violation(`Could not decode tuple, unknown type: ${tag}`)
+  }
+}
+
+fun decodePgMsg(data: readonly Array<UInt8>): PgMsg {
+  r = mutable PgReader(data);
+  tag = r.readU8();
+  msg: PgMsg = if (tag == 66/* 'B' */ ) {
+    txnFinalLsn = r.readI64BE();
+    rawTimestamp = r.readI64BE();
+    xid = r.readU32BE();
+    PgBegin{txnFinalLsn, rawTimestamp, xid}
+  } else if (tag == 67/* 'C' */ ) {
+    _ = r.readU8(); // unused flags
+    commitLsn = r.readI64BE();
+    txnEndLsn = r.readI64BE();
+    rawTimestamp = r.readI64BE();
+    PgCommit{commitLsn, txnEndLsn, rawTimestamp}
+  } else if (tag == 79/* 'O' */ ) {
+    originLsn = r.readI64BE();
+    origin = r.readNulString();
+    PgOrigin{originLsn, origin}
+  } else if (tag == 82/* 'R' */ ) {
+    id = r.readU32BE();
+    namespace = r.readNulString();
+    relation = r.readNulString();
+    replicaIdentitySetting = r.readU8();
+    ncols = r.readU16BE();
+    cols = mutable Vector<PgColumn>[];
+    for (_ in Range(0, ncols)) {
+      colFlags = r.readU8();
+      isKey = colFlags.and(1) != 0;
+      name = r.readNulString();
+      typeId = r.readI32BE();
+      dataType = lookupPgType(typeId);
+      typeModifier = r.readI32BE();
+      cols.push(PgColumn{isKey, name, dataType, typeModifier})
+    };
+    PgRelation{
+      id,
+      namespace,
+      relation,
+      replicaIdentitySetting,
+      cols => cols.toArray(),
+    }
+  } else if (tag == 89/* 'Y' */ ) {
+    id = r.readU32BE();
+    namespace = r.readNulString();
+    name = r.readNulString();
+    PgType{id, namespace, name}
+  } else if (tag == 73/* 'I' */ ) {
+    relationId = r.readU32BE();
+    newTuple = decodeTuple(r);
+    PgInsert{relationId, newTuple}
+  } else if (tag == 85/* 'U' */ ) {
+    relationId = r.readU32BE();
+    first = decodeTuple(r);
+    first match {
+    | PgTupleNew _ ->
+      PgUpdate{relationId, oldTuple => None(), newTuple => first}
+    | _ ->
+      second = decodeTuple(r);
+      PgUpdate{relationId, oldTuple => Some(first), newTuple => second}
+    }
+  } else if (tag == 68/* 'D' */ ) {
+    relationId = r.readU32BE();
+    oldTuple = decodeTuple(r);
+    PgDelete{relationId, oldTuple}
+  } else if (tag == 84/* 'T' */ ) {
+    nrelations = r.readI32BE();
+    options = r.readU8();
+    rels = mutable Vector<Int>[];
+    for (_ in Range(0, nrelations)) {
+      rels.push(r.readU32BE())
+    };
+    PgTruncate{options, relations => rels.toArray()}
+  } else {
+    invariant_violation(
+      `Could not decode pgoutput message unknown type: ${tag}`,
+    )
+  };
+  if (r.remaining() != 0) {
+    invariant_violation(
+      `Unexpected ${r.remaining()} trailing bytes after decoding pgoutput message`,
+    )
+  };
+  msg
+}
+
+module end;
