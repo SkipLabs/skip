@@ -381,4 +381,50 @@ fun testUdpBindSendRecvRoundtrip(): void {
   }
 }
 
+@test
+untracked fun testForkReapChildAndSetNonBlocking(): void {
+  p = Posix.pipe();
+  try {
+    Posix.setNonBlocking(p.output, true).fromSuccess();
+
+    // Verify O_NONBLOCK actually takes effect on an empty pipe (EAGAIN/EWOULDBLOCK).
+    buf = Array::mfill(16, UInt8::truncate(0));
+    emptyRead = Posix.read(p.output, buf.mbytes().mptr(), buf.size());
+    T.expectTrue(emptyRead == -11 || emptyRead == -35);
+
+    // Out-of-range 64-bit fd/pid must be rejected instead of truncating to 32-bit.
+    T.expectTrue(Posix.setNonBlocking(-1, true).isFailure());
+    T.expectTrue(Posix.setNonBlocking(4294967299, true).isFailure());
+    T.expectTrue(Posix.reapChild(4294967295, true).isFailure());
+
+    pid = Posix.fork().fromSuccess();
+    if (pid == 0) {
+      try {
+        Posix.close(p.output);
+        msg = "FORK_OK".bytes();
+        _ = Posix.write(p.input, msg.ptr(), msg.size());
+        Posix.close(p.input);
+        Posix.quickExit(42)
+      } catch {
+      | _ -> Posix.quickExit(1)
+      }
+    };
+    Posix.close(p.input);
+    (reapedPid, status) = Posix.reapChild(pid, false).fromSuccess().fromSome();
+    T.expectEq(reapedPid, pid);
+    status match {
+    | Posix.WExited(code) -> T.expectEq(code, 42)
+    | _ -> invariant_violation("expected WExited(42)")
+    };
+
+    n = Posix.read(p.output, buf.mbytes().mptr(), buf.size());
+    T.expectEq(n, 7);
+    T.expectEq(String::fromUtf8(buf.slice(0, n).chill()), "FORK_OK");
+    // Reaping the already-reaped child returns Success(None()) (ECHILD).
+    T.expectTrue(Posix.reapChild(pid, true).fromSuccess().isNone())
+  } finally {
+    Posix.close(p.output)
+  }
+}
+
 module end;

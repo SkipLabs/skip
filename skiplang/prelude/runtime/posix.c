@@ -1180,3 +1180,54 @@ int64_t SKIP_posix_udp_recvfrom(int64_t fd, char* buf, int64_t cap,
   peer_meta_out[1] = peer_port;
   return (int64_t)n;
 }
+
+int64_t SKIP_posix_fork(void) {
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    return (int64_t)(-errno);
+  }
+  return (int64_t)pid;
+}
+
+void SKIP_posix_quick_exit(int64_t code) {
+  _exit((int)code);
+}
+
+int64_t SKIP_posix_reap_child(int64_t pid, int64_t nohang,
+                              int64_t* status_out) {
+  if ((int64_t)(pid_t)pid != pid) {
+    return (int64_t)(-EINVAL);
+  }
+  int opts = (nohang != 0) ? WNOHANG : 0;
+  int st = 0;
+  pid_t rv;
+  do {
+    rv = waitpid((pid_t)pid, &st, opts);
+  } while (rv == -1 && errno == EINTR);
+  if (rv < 0) {
+    if (errno == ECHILD) {
+      return 0;
+    }
+    return (int64_t)(-errno);
+  }
+  if (rv > 0 && status_out != NULL) {
+    status_out[0] = (int64_t)st;
+  }
+  return (int64_t)rv;
+}
+
+int64_t SKIP_posix_set_nonblocking(int64_t fd, int64_t nonblocking) {
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  int flags = fcntl((int)fd, F_GETFL, 0);
+  if (flags < 0) {
+    return (int64_t)(-errno);
+  }
+  int next = (nonblocking != 0) ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+  if (fcntl((int)fd, F_SETFL, next) < 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}

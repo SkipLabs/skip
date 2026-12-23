@@ -245,4 +245,55 @@ fun hashString(data: String): String {
   hashHex(data.utf8())
 }
 
+// RFC 2104 HMAC-SHA-256 returning the 32-byte authentication tag.
+fun hmac(
+  key: readonly Array<UInt8>,
+  data: readonly Array<UInt8>,
+): Array<UInt8> {
+  blockSize = 64;
+  k = if (key.size() > blockSize) {
+    hash(key)
+  } else {
+    key.chill()
+  };
+
+  inner = Array::mfill(blockSize + data.size(), UInt8::truncate(0));
+  for (i in Range(0, blockSize)) {
+    kb = if (i < k.size()) k[i].toInt() else 0;
+    inner![i] = UInt8::truncate(kb.xor(0x36))
+  };
+  for (i in Range(0, data.size())) {
+    inner![blockSize + i] = data[i]
+  };
+  innerHash = hash(inner);
+
+  outer = Array::mfill(blockSize + 32, UInt8::truncate(0));
+  for (i in Range(0, blockSize)) {
+    kb = if (i < k.size()) k[i].toInt() else 0;
+    outer![i] = UInt8::truncate(kb.xor(0x5C))
+  };
+  for (i in Range(0, 32)) {
+    outer![blockSize + i] = innerHash[i]
+  };
+  hash(outer)
+}
+
+// 64-lowercase-hex-character RFC 2104 HMAC-SHA-256 tag.
+fun hmacHex(key: readonly Array<UInt8>, data: readonly Array<UInt8>): String {
+  toHex(hmac(key, data))
+}
+
+// Constant-time byte-array equality for MAC/digest verification.
+fun constantTimeEqual(
+  a: readonly Array<UInt8>,
+  b: readonly Array<UInt8>,
+): Bool {
+  if (a.size() != b.size()) return false;
+  diff = 0;
+  for (i in Range(0, a.size())) {
+    !diff = diff.or(a[i].toInt().xor(b[i].toInt()))
+  };
+  diff == 0
+}
+
 module end;

@@ -168,4 +168,41 @@ fun testSha256StringUtf8Encoding(): void {
   T.expectEq(Sha256.hashString(s2), Sha256.hashHex(s2.utf8()))
 }
 
+@test
+fun testHmacSha256Rfc4231VectorsAndConstantTimeEqual(): void {
+  // RFC 4231 Test Case 1: key = 20 x 0x0b, data = "Hi There"
+  T.expectEq(
+    Sha256.hmacHex(Array::fill(20, UInt8::truncate(0x0b)), "Hi There".utf8()),
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+  );
+  // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+  T.expectEq(
+    Sha256.hmacHex("Jefe".utf8(), "what do ya want for nothing?".utf8()),
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+  );
+  // RFC 4231 Test Case 3: key = 20 x 0xaa, data = 50 x 0xdd
+  T.expectEq(
+    Sha256.hmacHex(
+      Array::fill(20, UInt8::truncate(0xaa)),
+      Array::fill(50, UInt8::truncate(0xdd)),
+    ),
+    "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+  );
+  // RFC 4231 Test Case 6: key > 64 bytes (131 x 0xaa)
+  T.expectEq(
+    Sha256.hmacHex(
+      Array::fill(131, UInt8::truncate(0xaa)),
+      "Test Using Larger Than Block-Size Key - Hash Key First".utf8(),
+    ),
+    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+  );
+
+  tag1 = Sha256.hmac("Jefe".utf8(), "msg".utf8());
+  tag2 = Sha256.hmac("Jefe".utf8(), "msg".utf8());
+  tag3 = Sha256.hmac("Jefe".utf8(), "msg2".utf8());
+  T.expectTrue(Sha256.constantTimeEqual(tag1, tag2));
+  T.expectFalse(Sha256.constantTimeEqual(tag1, tag3));
+  T.expectFalse(Sha256.constantTimeEqual(tag1, Array<UInt8>[]))
+}
+
 module end;
