@@ -1,0 +1,496 @@
+module SkdbServer;
+
+const kDbRootUser: String = "root";
+
+class CliOutput(output: Array<UInt8>, exitCode: Int) {
+  fun ok(): Bool {
+    this.exitCode == 0
+  }
+
+  fun decode(): String {
+    String::fromUtf8(this.output)
+  }
+
+  fun decodeOrThrow(): String {
+    if (!this.ok()) {
+      invariant_violation(
+        `skdb process exited with ${this.exitCode}: ${this.decode()}`,
+      )
+    };
+    this.decode()
+  }
+}
+
+untracked fun randomBytes(n: Int): Array<UInt8> {
+  fd = Posix.open("/dev/urandom", Posix.open_flags(1, 0, 0, 0, 0, 0), 0);
+  try {
+    buf = Array::mfill(n, UInt8::truncate(0));
+    got = 0;
+    while (got < n) {
+      chunk = Array::mfill(n - got, UInt8::truncate(0));
+      r = Posix.read(fd, chunk.mbytes().mptr(), chunk.size());
+      if (r <= 0) {
+        invariant_violation("Failed to read from /dev/urandom")
+      };
+      for (i in Range(0, r)) {
+        buf![got + i] = chunk[i]
+      };
+      !got = got + r
+    };
+    buf.chill()
+  } finally {
+    Posix.close(fd)
+  }
+}
+
+untracked fun genPrivateKey(): Array<UInt8> {
+  randomBytes(32)
+}
+
+const kPollOutEvent: Int16 = Int16::truncate(4);
+
+fun isWouldBlockOrIntr(errnoCode: Int): Bool {
+  errnoCode == 11 || errnoCode == 35 || errnoCode == 4
+}
+
+class SkdbCli(config: ServerConfig, name: String, dbPath: String) {
+  private untracked fun runMerged(
+    args: Array<String>,
+    stdinText: ?String = None(),
+  ): CliOutput {
+    proc = Posix.Popen::create{
+      args,
+      stdin => stdinText.isSome(),
+      stdout => true,
+      stderr => true,
+    }.fromSuccess();
+
+    inBytes = stdinText.map(s -> s.utf8()).default(Array<UInt8>[]);
+    inOffset = 0;
+    inOpen = stdinText.isSome();
+    proc.stdin.each(f -> {
+      if (inBytes.isEmpty()) {
+        f.close();
+        !inOpen = false
+      } else {
+        _ = Posix.setNonBlocking(f.fileno, true)
+      }
+    });
+
+    outOpen = proc.stdout.isSome();
+    proc.stdout.each(f -> _ = Posix.setNonBlocking(f.fileno, true));
+    errOpen = proc.stderr.isSome();
+    proc.stderr.each(f -> _ = Posix.setNonBlocking(f.fileno, true));
+
+    outVec = mutable Vector<UInt8>[];
+    errVec = mutable Vector<UInt8>[];
+    readBuf = Array::mfill(8192, UInt8::truncate(0));
+
+    try {
+      while (inOpen || outOpen || errOpen) {
+        fds = mutable Vector<mutable Posix.Pollfd>[];
+        inIdx = -1;
+        outIdx = -1;
+        errIdx = -1;
+        if (inOpen) {
+          !inIdx = fds.size();
+          fds.push(
+            Posix.Pollfd::create(proc.stdin.fromSome().fileno, kPollOutEvent),
+          )
+        };
+        if (outOpen) {
+          !outIdx = fds.size();
+          fds.push(Posix.Pollfd::create(proc.stdout.fromSome().fileno))
+        };
+        if (errOpen) {
+          !errIdx = fds.size();
+          fds.push(Posix.Pollfd::create(proc.stderr.fromSome().fileno))
+        };
+        pollArr = fds.toArray().clone();
+        ready = Posix.poll(pollArr, 100);
+        if (ready <= 0) continue;
+
+        if (outIdx >= 0) {
+          pfd = pollArr[outIdx];
+          if (pfd.pollin() || pfd.pollhup() || pfd.pollerr()) {
+            outFile = proc.stdout.fromSome();
+            loop {
+              outFile.read(readBuf.mbytes()) match {
+              | Success(0) ->
+                outFile.close();
+                !outOpen = false;
+                break void
+              | Success(n) -> for (i in Range(0, n)) outVec.push(readBuf[i])
+              | Failure(err) ->
+                if (!isWouldBlockOrIntr(err.code)) {
+                  outFile.close();
+                  !outOpen = false
+                };
+                break void
+              }
+            }
+          }
+        };
+
+        if (errIdx >= 0) {
+          pfd = pollArr[errIdx];
+          if (pfd.pollin() || pfd.pollhup() || pfd.pollerr()) {
+            errFile = proc.stderr.fromSome();
+            loop {
+              errFile.read(readBuf.mbytes()) match {
+              | Success(0) ->
+                errFile.close();
+                !errOpen = false;
+                break void
+              | Success(n) -> for (i in Range(0, n)) errVec.push(readBuf[i])
+              | Failure(err) ->
+                if (!isWouldBlockOrIntr(err.code)) {
+                  errFile.close();
+                  !errOpen = false
+                };
+                break void
+              }
+            }
+          }
+        };
+
+        if (inIdx >= 0) {
+          pfd = pollArr[inIdx];
+          if (
+            pfd.revents.toInt().and(kPollOutEvent.toInt()) > 0 ||
+            pfd.pollhup() ||
+            pfd.pollerr()
+          ) {
+            inFile = proc.stdin.fromSome();
+            loop {
+              if (inOffset >= inBytes.size()) {
+                inFile.close();
+                !inOpen = false;
+                break void
+              };
+              end = min(inOffset + 65536, inBytes.size());
+              slice = inBytes.slice(inOffset, end);
+              inFile.write(slice.bytes()) match {
+              | Success(n) if (n > 0) -> !inOffset = inOffset + n
+              | Success(_) ->
+                inFile.close();
+                !inOpen = false;
+                break void
+              | Failure(err) ->
+                if (!isWouldBlockOrIntr(err.code)) {
+                  inFile.close();
+                  !inOpen = false
+                };
+                break void
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      if (inOpen) proc.stdin.each(f -> f.close());
+      if (outOpen) proc.stdout.each(f -> f.close());
+      if (errOpen) proc.stderr.each(f -> f.close())
+    };
+
+    status = proc.wait();
+    code = status match {
+    | Posix.WExited(c) -> c
+    | Posix.WSignaled(s) -> 128 + s
+    | Posix.WStopped(s) -> 128 + s
+    };
+    outBytes = outVec.toArray();
+    errBytes = errVec.toArray();
+    merged = if (errBytes.isEmpty()) {
+      outBytes
+    } else if (outBytes.isEmpty()) {
+      errBytes
+    } else {
+      outBytes.concat(errBytes)
+    };
+    CliOutput(merged, code)
+  }
+
+  untracked fun sql(
+    stmts: String,
+    formatFlag: String,
+    expectQueryParams: Bool = false,
+  ): CliOutput {
+    args = if (expectQueryParams) {
+      Array[
+        this.config.skdbPath,
+        "--data",
+        this.dbPath,
+        formatFlag,
+        "--expect-query-params",
+      ]
+    } else {
+      Array[this.config.skdbPath, "--data", this.dbPath, formatFlag]
+    };
+    this.runMerged(args, Some(stmts))
+  }
+
+  untracked fun sqlWithJsonParams(
+    stmts: String,
+    paramsJson: String,
+    formatFlag: String,
+  ): CliOutput {
+    this.sql(`${paramsJson}\n${stmts}`, formatFlag, true)
+  }
+
+  untracked fun replicationId(deviceUuid: String): CliOutput {
+    if (deviceUuid.isEmpty() || deviceUuid.startsWith("-")) {
+      return CliOutput("Invalid deviceUuid".utf8(), 1)
+    };
+    this.runMerged(
+      Array[
+        this.config.skdbPath,
+        "replication-id",
+        deviceUuid,
+        "--data",
+        this.dbPath,
+      ],
+    )
+  }
+
+  untracked fun dumpTable(
+    table: String,
+    suffix: String,
+    legacySchema: Bool,
+  ): CliOutput {
+    if (!isValidSqlIdent(table) || suffix.startsWith("-")) {
+      return CliOutput(`Invalid table identifier '${table}'`.utf8(), 1)
+    };
+    args = mutable Vector[
+      this.config.skdbPath,
+      "dump-table",
+      table,
+      "--data",
+      this.dbPath,
+      "--table-suffix",
+      suffix,
+    ];
+    if (legacySchema) args.push("--legacy-schema");
+    this.runMerged(args.toArray())
+  }
+
+  untracked fun dumpView(view: String): CliOutput {
+    if (!isValidSqlIdent(view)) {
+      return CliOutput(`Invalid view identifier '${view}'`.utf8(), 1)
+    };
+    this.runMerged(
+      Array[this.config.skdbPath, "dump-view", view, "--data", this.dbPath],
+    )
+  }
+
+  untracked fun dumpSchema(): CliOutput {
+    tables = this.runMerged(
+      Array[this.config.skdbPath, "dump-tables", "--data", this.dbPath],
+    );
+    if (!tables.ok()) return tables;
+    views = this.runMerged(
+      Array[this.config.skdbPath, "dump-views", "--data", this.dbPath],
+    );
+    CliOutput(tables.output.concat(views.output), views.exitCode)
+  }
+
+  untracked fun migrate(schema: String): CliOutput {
+    this.runMerged(
+      Array[this.config.skdbPath, "migrate", "--data", this.dbPath],
+      Some(schema),
+    )
+  }
+
+  untracked fun canMirror(table: String, schema: String): Bool {
+    if (!isValidSqlIdent(table) || schema.startsWith("-")) return false;
+    res = this.runMerged(
+      Array[
+        this.config.skdbPath,
+        "can-mirror",
+        "--data",
+        this.dbPath,
+        table,
+        schema,
+      ],
+    );
+    res.ok() && res.decode().isEmpty()
+  }
+
+  untracked fun privateKeyAsStored(user: String): ?Array<UInt8> {
+    paramsJson = JSON.Object["user" => JSON.String(user)].encode();
+    res = this.sqlWithJsonParams(
+      "SELECT privateKey FROM skdb_users WHERE userID = @user;",
+      paramsJson,
+      "--format=sql",
+    );
+    if (!res.ok()) return None();
+    key = res.decode().trim();
+    if (key.isEmpty()) return None();
+    Some(Base64.decode(key))
+  }
+
+  untracked fun createDb(b64RootKey: String): void {
+    if (FileSystem.exists(this.dbPath)) return void;
+    _ = FileSystem.mkdirAll(Path.dirname(this.dbPath));
+    initScript = FileSystem.readTextFile(this.config.skdbInitPath);
+    try {
+      initRes = this.runMerged(
+        Array[this.config.skdbPath, "--init", this.dbPath],
+      );
+      if (!initRes.ok()) {
+        throw RuntimeError(`skdb --init failed: ${initRes.decode()}`)
+      };
+      schemaRes = this.runMerged(
+        Array[this.config.skdbPath, "--data", this.dbPath],
+        Some(initScript),
+      );
+      if (!schemaRes.ok()) {
+        throw RuntimeError(`skdb init script failed: ${schemaRes.decode()}`)
+      };
+      paramsJson = JSON.Object["key" => JSON.String(b64RootKey)].encode();
+      rootRes = this.sqlWithJsonParams(
+        `INSERT INTO skdb_users VALUES ('${kDbRootUser}', @key)`,
+        paramsJson,
+        "--format=sql",
+      );
+      if (!rootRes.ok()) {
+        throw RuntimeError(`skdb root user insert failed: ${rootRes.decode()}`)
+      }
+    } catch {
+    | exn ->
+      _ = FileSystem.removeFile(this.dbPath);
+      throw exn
+    }
+  }
+
+  untracked fun createUser(b64PrivateKey: String): String {
+    paramsJson = JSON.Object[
+      "privateKey" => JSON.String(b64PrivateKey),
+    ].encode();
+    this.sqlWithJsonParams(
+      "BEGIN TRANSACTION; INSERT INTO skdb_users VALUES (id('userID'), @privateKey); SELECT id('userID'); COMMIT;",
+      paramsJson,
+      "--format=sql",
+    )
+      .decodeOrThrow()
+      .trim()
+  }
+
+  untracked fun spawnWriteCsv(
+    user: String,
+    replicationId: String,
+    schemas: Array<UInt8>,
+  ): mutable Posix.Popen {
+    proc = Posix.Popen::create{
+      args => Array[
+        this.config.skdbPath,
+        "write-csv",
+        "--data",
+        this.dbPath,
+        "--user",
+        user,
+        "--source",
+        replicationId,
+        "--expect-schemas",
+      ],
+      stdin => true,
+      stdout => true,
+      stderr => false,
+    }.fromSuccess();
+    inFile = proc.stdin.fromSome();
+    _ = inFile.write_all(schemas.bytes());
+    _ = inFile.write_all("\n".bytes());
+    proc
+  }
+
+  untracked fun spawnTail(
+    user: String,
+    replicationId: String,
+    requests: Array<ProtoRequestTail>,
+  ): mutable Posix.Popen {
+    subArgs = mutable Vector[
+      this.config.skdbPath,
+      "subscribe",
+      "--data",
+      this.dbPath,
+      "--ignore-source",
+      replicationId,
+    ];
+    for (req in requests) {
+      subArgs.push(req.table)
+    };
+    subRes = this.runMerged(subArgs.toArray());
+    if (!subRes.ok()) {
+      throw RuntimeError(`skdb subscribe failed: ${subRes.decode()}`)
+    };
+    connId = subRes.decode().trim();
+    if (connId.isEmpty()) {
+      throw RuntimeError("skdb subscribe returned empty session id")
+    };
+    proc = Posix.Popen::create{
+      args => Array[
+        this.config.skdbPath,
+        "tail",
+        "--data",
+        this.dbPath,
+        "--format=csv",
+        connId,
+        "--follow",
+        "--user",
+        user,
+        "--read-spec",
+      ],
+      stdin => true,
+      stdout => true,
+      stderr => false,
+    }.fromSuccess();
+
+    specObj = mutable Map<String, JSON.Value>[];
+    for (req in requests) {
+      paramsVal = try {
+        JSON.decode(req.filterParamsJson)
+      } catch {
+      | _ -> JSON.Object[]
+      };
+      specObj.set(
+        req.table,
+        JSON.Object[
+          "since" => JSON.IntNumber(req.since),
+          "filterExpr" => JSON.String(req.filterExpr),
+          "filterParams" => paramsVal,
+          "expectedSchema" => JSON.String(req.expectedSchema),
+        ],
+      )
+    };
+    inFile = proc.stdin.fromSome();
+    _ = inFile.write_all(JSON.Object(specObj.chill()).encode().bytes());
+    inFile.close();
+    proc
+  }
+}
+
+untracked fun openOrCreateSkdb(config: ServerConfig, db: String): SkdbCli {
+  dbPath = config.resolveDbPath(db);
+  cli = SkdbCli(config, db, dbPath);
+  readyPath = `${dbPath}.ready`;
+  if (FileSystem.exists(dbPath) && FileSystem.exists(readyPath)) {
+    return cli
+  };
+  _ = FileSystem.mkdirAll(Path.dirname(dbPath));
+  lockPath = `${dbPath}.init.lock`;
+  lockFd = Posix.tryLockFile(lockPath, true).fromSuccess();
+  try {
+    if (!FileSystem.exists(dbPath)) {
+      rootKey = Base64.encodeBytes(genPrivateKey());
+      cli.createDb(rootKey)
+    };
+    if (!FileSystem.exists(readyPath)) {
+      FileSystem.writeTextFile(readyPath, "1")
+    }
+  } finally {
+    Posix.unlockFile(lockFd)
+  };
+  cli
+}
+
+module end;

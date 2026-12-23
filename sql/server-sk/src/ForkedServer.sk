@@ -1,0 +1,931 @@
+module SkdbServer;
+
+private const kMaxWsBinaryBytes: Int = 100 * 1024 * 1024;
+private const kMaxPreAuthWsBytes: Int = 4096;
+private const kStdinHighWater: Int = 8 * 1024 * 1024;
+private const kMaxStdinQueueBytes: Int = kStdinHighWater + kMaxWsBinaryBytes;
+private const kMaxActivePipesPerConn: Int = 32;
+private const kAuthDeadlineMs: Int = 10 * 1000;
+private const kIdleDeadlineMs: Int = 300 * 1000;
+
+private base class DrainResult {
+  children =
+  | DrainAlive()
+  | DrainEof()
+  | DrainError()
+}
+
+private mutable class ActiveChildPipe(
+  streamId: Int,
+  stream: mutable MuxStream,
+  proc: mutable Posix.Popen,
+  stdoutFd: Int,
+  stdinFd: ?Int,
+  isTail: Bool,
+  partialLine: mutable Vector<UInt8> = mutable Vector[],
+  pendingLines: mutable Vector<String> = mutable Vector[],
+  stdinQueue: mutable Vector<Array<UInt8>> = mutable Vector[],
+  mutable stdinHead: Int = 0,
+  mutable stdinOffset: Int = 0,
+  mutable stdinQueuedBytes: Int = 0,
+  mutable stdinClosed: Bool = false,
+  mutable closeStdinWhenDrained: Bool = false,
+  mutable remoteHalfClosed: Bool = false,
+  mutable closed: Bool = false,
+) {
+  readonly fun hasPendingStdin(): Bool {
+    !this.closed &&
+      !this.stdinClosed &&
+      this.stdinFd.isSome() &&
+      this.stdinHead < this.stdinQueue.size()
+  }
+
+  readonly fun isStdinBackpressured(): Bool {
+    !this.closed &&
+      !this.stdinClosed &&
+      this.stdinQueuedBytes >= kStdinHighWater
+  }
+
+  private mutable fun compactStdinQueueIfNeeded(): void {
+    if (this.stdinHead >= 64 && this.stdinHead * 2 >= this.stdinQueue.size()) {
+      remaining = this.stdinQueue.slice(this.stdinHead, this.stdinQueue.size());
+      this.stdinQueue.clear();
+      for (chunk in remaining) {
+        this.stdinQueue.push(chunk)
+      };
+      this.!stdinHead = 0
+    }
+  }
+
+  untracked mutable fun writeStdin(data: Array<UInt8>, flush: Bool): Bool {
+    _ = flush;
+    if (this.closed || this.stdinClosed || this.stdinFd.isNone()) return false;
+    if (!data.isEmpty()) {
+      if (this.stdinQueuedBytes + data.size() > kMaxStdinQueueBytes) {
+        this.closeStdinNow();
+        return false
+      };
+      this.stdinQueue.push(data);
+      this.!stdinQueuedBytes = this.stdinQueuedBytes + data.size();
+      if (!this.flushStdin()) {
+        return false
+      }
+    };
+    true
+  }
+
+  // Non-blocking flush of buffered stdin bytes. Returns false on fatal write error.
+  untracked mutable fun flushStdin(): Bool {
+    if (this.closed || this.stdinClosed) return true;
+    inFile = this.proc.stdin match {
+    | Some(f) -> f
+    | None() ->
+      this.!stdinClosed = true;
+      return true
+    };
+    while (this.stdinHead < this.stdinQueue.size()) {
+      front = this.stdinQueue[this.stdinHead];
+      if (this.stdinOffset >= front.size()) {
+        this.stdinQueue.set(this.stdinHead, Array[]);
+        this.!stdinHead = this.stdinHead + 1;
+        this.!stdinOffset = 0;
+        this.compactStdinQueueIfNeeded();
+        continue
+      };
+      end = min(this.stdinOffset + 65536, front.size());
+      slice = if (this.stdinOffset == 0 && end == front.size()) {
+        front
+      } else {
+        front.slice(this.stdinOffset, end)
+      };
+      inFile.write(slice.bytes()) match {
+      | Success(n) if (n > 0) ->
+        this.!stdinOffset = this.stdinOffset + n;
+        this.!stdinQueuedBytes = max(0, this.stdinQueuedBytes - n);
+        if (this.stdinOffset >= front.size()) {
+          this.stdinQueue.set(this.stdinHead, Array[]);
+          this.!stdinHead = this.stdinHead + 1;
+          this.!stdinOffset = 0;
+          this.compactStdinQueueIfNeeded()
+        }
+      | Success(_) ->
+        this.closeStdinNow();
+        return false
+      | Failure(err) ->
+        if (isWouldBlockOrIntr(err.code)) {
+          return true
+        };
+        this.closeStdinNow();
+        return false
+      }
+    };
+    this.stdinQueue.clear();
+    this.!stdinHead = 0;
+    this.!stdinOffset = 0;
+    this.!stdinQueuedBytes = 0;
+    if (this.closeStdinWhenDrained) {
+      this.closeStdinNow()
+    };
+    true
+  }
+
+  private untracked mutable fun closeStdinNow(): void {
+    if (!this.stdinClosed) {
+      this.!stdinClosed = true;
+      this.stdinQueue.clear();
+      this.!stdinHead = 0;
+      this.!stdinOffset = 0;
+      this.!stdinQueuedBytes = 0;
+      this.proc.stdin.each(f -> f.close())
+    }
+  }
+
+  untracked mutable fun closeStdin(): void {
+    if (this.closed || this.stdinClosed) return void;
+    if (this.stdinHead >= this.stdinQueue.size()) {
+      this.closeStdinNow()
+    } else {
+      this.!closeStdinWhenDrained = true;
+      _ = this.flushStdin()
+    }
+  }
+
+  // Wait for child after EOF on stdout. Returns true only on clean exit code 0.
+  untracked mutable fun finishGraceful(): Bool {
+    if (this.closed) return true;
+    this.!closed = true;
+    this.closeStdinNow();
+    this.proc.stdout.each(f -> f.close());
+    this.proc.wait() match {
+    | Posix.WExited(0) -> true
+    | _ -> false
+    }
+  }
+
+  untracked mutable fun close(): void {
+    if (this.closed) return void;
+    this.!closed = true;
+    this.closeStdinNow();
+    this.proc.stdout.each(f -> f.close());
+    this.proc.kill();
+    _ = this.proc.wait()
+  }
+
+  private untracked mutable fun emitLine(line: String): void {
+    shouldFlush = line.startsWith(":");
+    if (this.isTail) {
+      this.pendingLines.push(line);
+      if (this.pendingLines.size() > 8191 || shouldFlush) {
+        payload = this.pendingLines.toArray().join("\n") + "\n";
+        this.pendingLines.clear();
+        this.stream.send(encodeProtoMsg(ProtoData(payload.utf8(), shouldFlush)))
+      }
+    } else {
+      payload = `${line}\n`;
+      this.stream.send(encodeProtoMsg(ProtoData(payload.utf8(), shouldFlush)))
+    }
+  }
+
+  // Drain non-blocking bytes from stdoutFd.
+  untracked mutable fun drainStdout(): DrainResult {
+    if (this.closed) return DrainEof();
+    outFile = this.proc.stdout match {
+    | Some(f) -> f
+    | None() -> return DrainEof()
+    };
+    buf = Array::mfill(8192, UInt8::truncate(0));
+    loop {
+      outFile.read(buf.mbytes()) match {
+      | Success(n) if (n > 0) ->
+        for (i in Range(0, n)) {
+          b = buf[i];
+          if (b.toInt() == 10/* '\n' */ ) {
+            lineBytes = this.partialLine.toArray();
+            this.partialLine.clear();
+            line = if (
+              !lineBytes.isEmpty() &&
+              lineBytes[lineBytes.size() - 1].toInt() == 13 /* '\r' */
+            ) {
+              String::fromUtf8(lineBytes.slice(0, lineBytes.size() - 1))
+            } else {
+              String::fromUtf8(lineBytes)
+            };
+            this.emitLine(line)
+          } else {
+            this.partialLine.push(b)
+          }
+        }
+      | Success(_) ->
+        if (!this.partialLine.isEmpty()) {
+          line = String::fromUtf8(this.partialLine.toArray());
+          this.partialLine.clear();
+          this.emitLine(line)
+        };
+        if (this.isTail && !this.pendingLines.isEmpty()) {
+          payload = this.pendingLines.toArray().join("\n") + "\n";
+          this.pendingLines.clear();
+          this.stream.send(encodeProtoMsg(ProtoData(payload.utf8(), false)))
+        };
+        return DrainEof()
+      | Failure(err) ->
+        if (isWouldBlockOrIntr(err.code)) {
+          return DrainAlive()
+        };
+        return DrainError()
+      }
+    }
+  }
+}
+
+private untracked fun sendWsCloseFrame(
+  ws: mutable Sknet.WebSocket,
+  code: Int,
+  reason: String,
+): void {
+  w = mutable ByteWriter();
+  w.writeU16BE(code);
+  reasonBytes = reason.utf8();
+  maxReason = min(123, reasonBytes.size());
+  for (i in Range(0, maxReason)) {
+    w.writeU8(reasonBytes[i].toInt())
+  };
+  _ = ws.sendFrame(Sknet.kWsOpClose, w.toArray())
+}
+
+private untracked fun runMuxPollLoop(
+  tcp: mutable Sknet.TcpStream,
+  ws: mutable Sknet.WebSocket,
+  mux: mutable MuxedSocket,
+  activePipes: mutable Map<Int, mutable ActiveChildPipe>,
+  sendFailedRef: mutable Array<Bool>,
+): void {
+  wsFd = tcp.fileno();
+  startedMs = Time.time_ms();
+  lastActivityMs = startedMs;
+  try {
+    while (!mux.isClosed() && !sendFailedRef[0]) {
+      nowMs = Time.time_ms();
+      if (mux.state is MuxIdle() && nowMs - startedMs > kAuthDeadlineMs) {
+        mux.errorSocket(1002, "Authentication timeout");
+        break void
+      };
+      if (mux.checkSessionExpiry(nowMs)) {
+        break void
+      };
+      if (activePipes.isEmpty() && nowMs - lastActivityMs > kIdleDeadlineMs) {
+        mux.onSocketClose();
+        break void
+      };
+
+      pipeList = activePipes.values().collect(Array);
+      writePipes = mutable Vector<mutable ActiveChildPipe>[];
+      wsPaused = false;
+      for (p in pipeList) {
+        if (p.hasPendingStdin()) writePipes.push(p);
+        if (p.isStdinBackpressured()) !wsPaused = true
+      };
+      writePipeList = writePipes.toArray();
+      pollfds = Array::mfill(
+        1 + pipeList.size() + writePipeList.size(),
+        Posix.Pollfd::create(if (wsPaused) -1 else wsFd),
+      );
+      pollfds![0] = Posix.Pollfd::create(if (wsPaused) -1 else wsFd);
+      for ((idx, pipe) in pipeList.items()) {
+        pollfds![1 + idx] = Posix.Pollfd::create(pipe.stdoutFd)
+      };
+      for ((idx, pipe) in writePipeList.items()) {
+        pollfds![1 + pipeList.size() + idx] = Posix.Pollfd::create(
+          pipe.stdinFd.fromSome(),
+          kPollOutEvent,
+        )
+      };
+
+      ready = Posix.poll(pollfds, 100);
+      if (ready <= 0) continue;
+
+      // 1. Drain child stdout pipes first so acks/diffs flow promptly.
+      for ((idx, pipe) in pipeList.items()) {
+        pfd = pollfds[1 + idx];
+        if (pfd.pollin() || pfd.pollhup() || pfd.pollerr()) {
+          !lastActivityMs = Time.time_ms();
+          pipe.drainStdout() match {
+          | DrainAlive() -> void
+          | DrainEof() ->
+            _ = activePipes.maybeRemove(pipe.streamId);
+            if (pipe.remoteHalfClosed) {
+              if (pipe.finishGraceful()) {
+                pipe.stream.close()
+              } else {
+                pipe.stream.error(2000, "Child process exited with error")
+              }
+            } else {
+              pipe.close();
+              pipe.stream.error(2000, "Unexpected EOF")
+            }
+          | DrainError() ->
+            _ = activePipes.maybeRemove(pipe.streamId);
+            pipe.close();
+            pipe.stream.error(2000, "Child stdout read error")
+          }
+        }
+      };
+
+      // 2. Flush buffered non-blocking stdin writes when child pipes are writable.
+      for ((idx, pipe) in writePipeList.items()) {
+        pfd = pollfds[1 + pipeList.size() + idx];
+        if (
+          pfd.revents.toInt().and(kPollOutEvent.toInt()) > 0 ||
+          pfd.pollhup() ||
+          pfd.pollerr()
+        ) {
+          !lastActivityMs = Time.time_ms();
+          if (!pipe.flushStdin() && !pipe.remoteHalfClosed) {
+            _ = activePipes.maybeRemove(pipe.streamId);
+            pipe.close();
+            pipe.stream.error(2000, "Child stdin write error")
+          }
+        }
+      };
+
+      // 3. Read incoming WebSocket frame when ready.
+      wsPfd = pollfds[0];
+      if (!wsPaused && (wsPfd.pollin() || wsPfd.pollhup() || wsPfd.pollerr())) {
+        !lastActivityMs = Time.time_ms();
+        maxFrameBytes = if (mux.state is MuxIdle()) {
+          kMaxPreAuthWsBytes
+        } else {
+          kMaxWsBinaryBytes
+        };
+        ws.readFrame(maxFrameBytes) match {
+        | Success(frame) ->
+          if (frame.opcode == Sknet.kWsOpBinary) {
+            mux.onSocketMessage(frame.payload)
+          } else if (frame.opcode == Sknet.kWsOpPing) {
+            _ = ws.sendPong(frame.payload)
+          } else if (frame.opcode == Sknet.kWsOpPong) {
+            void
+          } else if (frame.opcode == Sknet.kWsOpClose) {
+            mux.onSocketClose();
+            break void
+          } else {
+            mux.errorSocket(1000, "Unexpected text message received.");
+            break void
+          }
+        | Failure(_) ->
+          mux.onSocketClose();
+          break void
+        }
+      }
+    }
+  } finally {
+    for (pipe in activePipes.values()) {
+      pipe.close()
+    };
+    activePipes.clear();
+    ws.close()
+  }
+}
+
+private untracked fun handleSkdbWsConnection(
+  config: ServerConfig,
+  dbName: String,
+  tcp: mutable Sknet.TcpStream,
+  req: Sknet.HttpRequest,
+): void {
+  ws = Sknet.WebSocket::acceptUpgrade(tcp, req) match {
+  | Success(w) -> w
+  | Failure(_) ->
+    _ = Sknet.writeHttpResponse(
+      tcp,
+      Sknet.HttpResponse{status => 400, body => "WebSocket upgrade failed"},
+    );
+    return void
+  };
+
+  dbPath = config.resolveDbPath(dbName);
+  skdb = SkdbCli(config, dbName, dbPath);
+  activePipes = mutable Map<Int, mutable ActiveChildPipe>[];
+  accessKeyRef = Array::mfill(1, "");
+  replIdRef = Array::mfill(1, "");
+  sendFailedRef = Array::mfill(1, false);
+
+  mux = mutable MuxedSocket(
+    untracked bytes -> {
+      if (!sendFailedRef[0]) {
+        ws.sendFrame(Sknet.kWsOpBinary, bytes) match {
+        | Failure(_) -> sendFailedRef![0] = true
+        | Success(_) -> void
+        }
+      }
+    },
+    untracked (code, reason) -> {
+      sendWsCloseFrame(ws, code, reason)
+    },
+    untracked (_sock, stream) -> {
+      stream.!onLifecycleClosed = untracked () -> {
+        activePipes.maybeGet(stream.id).each(p -> p.close());
+        _ = activePipes.maybeRemove(stream.id)
+      };
+      stream.!onClose = untracked () -> {
+        activePipes.maybeGet(stream.id) match {
+        | Some(pipe) if (!pipe.isTail) ->
+          // Remote half-close on write-csv push stream: close child stdin and
+          // let write-csv flush remaining acks on stdout before closing stream.
+          pipe.!remoteHalfClosed = true;
+          pipe.closeStdin()
+        | _ -> stream.close()
+        }
+      };
+      stream.!onData = untracked data -> {
+        try {
+          msg = decodeProtoMsg(data);
+          activePipes.maybeGet(stream.id) match {
+          | Some(pipe) ->
+            msg match {
+            | ProtoData(chunk, fin) if (!pipe.isTail && !pipe.stdinClosed) ->
+              if (!pipe.writeStdin(chunk, fin)) {
+                _ = activePipes.maybeRemove(stream.id);
+                pipe.close();
+                stream.error(
+                  2000,
+                  "Child stdin write error or buffer limit exceeded",
+                )
+              }
+            | _ ->
+              _ = activePipes.maybeRemove(stream.id);
+              pipe.close();
+              stream.error(2001, "unexpected request on established connection")
+            }
+          | None() ->
+            if (!(stream.state is StreamOpen())) {
+              return void
+            };
+            accessKey = accessKeyRef[0];
+            replicationId = replIdRef[0];
+            msg match {
+            | ProtoQuery(query, fmt) ->
+              if (accessKey != kDbRootUser) {
+                stream.error(2002, "Authorization error")
+              } else {
+                flag = fmt match {
+                | QrfCsv() -> "--format=csv"
+                | QrfJson() -> "--format=json"
+                | QrfRaw() -> "--format=sql"
+                };
+                res = skdb.sql(query, flag, true);
+                if (res.ok()) {
+                  stream.send(encodeProtoMsg(ProtoData(res.output, true)));
+                  stream.close()
+                } else {
+                  stream.error(2000, res.decode())
+                }
+              }
+            | ProtoSchemaQuery(nameOpt, scope, suffixOpt) ->
+              res = scope match {
+              | ScopeAll() -> skdb.dumpSchema()
+              | ScopeTable() ->
+                skdb.dumpTable(nameOpt.fromSome(), suffixOpt.default(""), false)
+              | ScopeView() -> skdb.dumpView(nameOpt.fromSome())
+              | ScopeLegacySchema() ->
+                skdb.dumpTable(nameOpt.fromSome(), suffixOpt.default(""), true)
+              };
+              if (res.ok()) {
+                stream.send(encodeProtoMsg(ProtoData(res.output, true)));
+                stream.close()
+              } else {
+                stream.error(2000, res.decode())
+              }
+            | ProtoCreateDb(_) ->
+              stream.error(
+                2003,
+                "DB creation not supported or necessary in the dev server.",
+              )
+            | ProtoCreateUser() ->
+              if (accessKey != kDbRootUser) {
+                stream.error(2002, "Authorization error")
+              } else {
+                privKey = genPrivateKey();
+                b64 = Base64.encodeBytes(privKey);
+                userId = skdb.createUser(b64);
+                stream.send(encodeProtoMsg(ProtoCredentials(userId, privKey)));
+                stream.close()
+              }
+            | t @ ProtoRequestTail _ ->
+              if (activePipes.size() >= kMaxActivePipesPerConn) {
+                stream.error(2000, "Too many concurrent streams")
+              } else if (!skdb.canMirror(t.table, t.expectedSchema)) {
+                stream.error(2003, `Invalid schema for ${t.table}`)
+              } else {
+                proc = skdb.spawnTail(accessKey, replicationId, Array[t]);
+                outFd = proc.stdout.fromSome().fileno;
+                _ = Posix.setNonBlocking(outFd, true);
+                pipe = mutable ActiveChildPipe(
+                  stream.id,
+                  stream,
+                  proc,
+                  outFd,
+                  None(),
+                  true,
+                );
+                pipe.!stdinClosed = true;
+                activePipes.set(stream.id, pipe)
+              }
+            | ProtoRequestTailBatch(reqs) ->
+              if (activePipes.size() >= kMaxActivePipesPerConn) {
+                stream.error(2000, "Too many concurrent streams")
+              } else {
+                invalidTable: ?String = None();
+                for (r in reqs) {
+                  if (!skdb.canMirror(r.table, r.expectedSchema)) {
+                    !invalidTable = Some(r.table);
+                    break void
+                  }
+                };
+                invalidTable match {
+                | Some(tbl) -> stream.error(2003, `Invalid schema for ${tbl}`)
+                | None() ->
+                  proc = skdb.spawnTail(accessKey, replicationId, reqs);
+                  outFd = proc.stdout.fromSome().fileno;
+                  _ = Posix.setNonBlocking(outFd, true);
+                  pipe = mutable ActiveChildPipe(
+                    stream.id,
+                    stream,
+                    proc,
+                    outFd,
+                    None(),
+                    true,
+                  );
+                  pipe.!stdinClosed = true;
+                  activePipes.set(stream.id, pipe)
+                }
+              }
+            | ProtoPushPromise(schemas) ->
+              if (activePipes.size() >= kMaxActivePipesPerConn) {
+                stream.error(2000, "Too many concurrent streams")
+              } else {
+                proc = skdb.spawnWriteCsv(accessKey, replicationId, schemas);
+                outFd = proc.stdout.fromSome().fileno;
+                inFd = proc.stdin.fromSome().fileno;
+                _ = Posix.setNonBlocking(outFd, true);
+                _ = Posix.setNonBlocking(inFd, true);
+                activePipes.set(
+                  stream.id,
+                  mutable ActiveChildPipe(
+                    stream.id,
+                    stream,
+                    proc,
+                    outFd,
+                    Some(inFd),
+                    false,
+                  ),
+                )
+              }
+            | ProtoData _ ->
+              stream.error(
+                2001,
+                "unexpected data on non-established connection",
+              )
+            | ProtoCredentials _ -> stream.error(2001, "unexpected message")
+            }
+          }
+        } catch {
+        | err @ RevealableError _ -> stream.error(err.code, err.msg)
+        | exn ->
+          print_error_ln(`skdb-server stream error: ${exn.getMessage()}`);
+          stream.error(2000, "Internal error")
+        }
+      }
+    },
+    untracked auth -> {
+      // Do not create DBs or spawn replication-id before HMAC verification.
+      if (!FileSystem.exists(dbPath)) {
+        None()
+      } else {
+        skdb.privateKeyAsStored(auth.accessKey)
+      }
+    },
+    untracked auth -> {
+      replRes = skdb.replicationId(auth.deviceUuid);
+      if (!replRes.ok()) {
+        false
+      } else {
+        accessKeyRef![0] = auth.accessKey;
+        replIdRef![0] = replRes.decode().trim();
+        true
+      }
+    },
+  );
+
+  runMuxPollLoop(tcp, ws, mux, activePipes, sendFailedRef)
+}
+
+private untracked fun handleMuxTestWsConnection(
+  tcp: mutable Sknet.TcpStream,
+  req: Sknet.HttpRequest,
+): void {
+  ws = Sknet.WebSocket::acceptUpgrade(tcp, req) match {
+  | Success(w) -> w
+  | Failure(_) ->
+    _ = Sknet.writeHttpResponse(
+      tcp,
+      Sknet.HttpResponse{status => 400, body => "WebSocket upgrade failed"},
+    );
+    return void
+  };
+  activePipes = mutable Map<Int, mutable ActiveChildPipe>[];
+  sendFailedRef = Array::mfill(1, false);
+  mux = mutable MuxedSocket(
+    untracked bytes -> {
+      if (!sendFailedRef[0]) {
+        ws.sendFrame(Sknet.kWsOpBinary, bytes) match {
+        | Failure(_) -> sendFailedRef![0] = true
+        | Success(_) -> void
+        }
+      }
+    },
+    untracked (code, reason) -> {
+      sendWsCloseFrame(ws, code, reason)
+    },
+    setupMuxTestStream,
+    muxTestDecryptedKey,
+  );
+  runMuxPollLoop(tcp, ws, mux, activePipes, sendFailedRef)
+}
+
+private fun extractDbRoute(path: String): ?(String, String) {
+  if (!path.startsWith("/dbs/")) return None();
+  rest = path.stripPrefix("/dbs/");
+  if (!rest.contains("/")) return None();
+  (db, tail) = rest.splitFirst("/");
+  if (!isValidDbName(db)) return None();
+  Some((db, tail))
+}
+
+private untracked fun handleMainHttpClient(
+  config: ServerConfig,
+  tcp: mutable Sknet.TcpStream,
+): void {
+  req = Sknet.readHttpRequest(tcp) match {
+  | Success(Some(r)) -> r
+  | _ -> return void
+  };
+  path = req.path();
+  if (path == "/health") {
+    _ = Sknet.writeHttpResponse(tcp, Sknet.HttpResponse::ok("ok"));
+    return void
+  };
+  extractDbRoute(path) match {
+  | Some((db, "connection")) -> handleSkdbWsConnection(config, db, tcp, req)
+  | Some((db, "users")) ->
+    if (!config.enableDevEndpoints) {
+      _ = Sknet.writeHttpResponse(
+        tcp,
+        Sknet.HttpResponse{status => 403, body => "Dev endpoints disabled"},
+      );
+      return void
+    };
+    if (req.method != "GET") {
+      _ = Sknet.writeHttpResponse(
+        tcp,
+        Sknet.HttpResponse{status => 405, body => "Method Not Allowed"},
+      );
+      return void
+    };
+    skdb = openOrCreateSkdb(config, db);
+    body = skdb
+      .sql(
+        "SELECT userID as accessKey, privateKey FROM skdb_users",
+        "--format=json",
+      )
+      .decodeOrThrow();
+    resp = Sknet.HttpResponse{
+      status => 200,
+      headers => Map["Content-Type" => "application/json"],
+      body,
+    };
+    _ = Sknet.writeHttpResponse(tcp, resp)
+  | Some((db, "schema")) ->
+    if (!config.enableDevEndpoints) {
+      _ = Sknet.writeHttpResponse(
+        tcp,
+        Sknet.HttpResponse{status => 403, body => "Dev endpoints disabled"},
+      );
+      return void
+    };
+    if (req.method != "PUT") {
+      _ = Sknet.writeHttpResponse(
+        tcp,
+        Sknet.HttpResponse{status => 405, body => "Method Not Allowed"},
+      );
+      return void
+    };
+    schema = req.body;
+    oldPath = config.resolveDbPath(db);
+    _ = FileSystem.mkdirAll(Path.dirname(oldPath));
+    schemaCachePath = Path.join(config.skdbDatabases, `${db}.schema`);
+    lockFd = Posix.tryLockFile(`${oldPath}.init.lock`, true).fromSuccess();
+    try {
+      if (
+        FileSystem.exists(schemaCachePath) &&
+        FileSystem.readTextFile(schemaCachePath) == schema
+      ) {
+        _ = Sknet.writeHttpResponse(tcp, Sknet.HttpResponse{status => 200});
+        return void
+      };
+      oldOpt = if (FileSystem.exists(oldPath)) {
+        Some(SkdbCli(config, db, oldPath))
+      } else {
+        None()
+      };
+      tmpName = `tmp_${Posix.getpid()}_${Time.time_ns()}`;
+      tmpPath = config.resolveDbPath(tmpName);
+      renamed = false;
+      try {
+        newDb = openOrCreateSkdb(config, tmpName);
+        initRes = newDb.sql(schema, "--format=sql");
+        if (!initRes.ok()) {
+          _ = Sknet.writeHttpResponse(
+            tcp,
+            Sknet.HttpResponse{
+              status => 400,
+              body => `Could not create a database with the new schema:\n${schema}`,
+            },
+          );
+          return void
+        };
+        oldOpt match {
+        | Some(old) ->
+          migRes = old.migrate(schema);
+          if (!migRes.ok()) {
+            _ = Sknet.writeHttpResponse(
+              tcp,
+              Sknet.HttpResponse{
+                status => 400,
+                body => "Failed to migrate data to the new schema.",
+              },
+            );
+            return void
+          };
+          applyRes = newDb.sql(migRes.decode(), "--format=sql");
+          if (!applyRes.ok()) {
+            _ = Sknet.writeHttpResponse(
+              tcp,
+              Sknet.HttpResponse{
+                status => 400,
+                body => `Failed to migrate data to the new schema:\n${applyRes.decode()}`,
+              },
+            );
+            return void
+          }
+        | None() -> void
+        };
+        FileSystem.rename{from => tmpPath, to => oldPath} match {
+        | Failure(_) ->
+          _ = Sknet.writeHttpResponse(
+            tcp,
+            Sknet.HttpResponse{
+              status => 500,
+              body => "Failed to finalize schema update.",
+            },
+          );
+          return void
+        | Success(_) -> void
+        };
+        !renamed = true;
+        FileSystem.writeTextFile(`${oldPath}.ready`, "1");
+        FileSystem.writeTextFile(schemaCachePath, schema);
+        _ = Sknet.writeHttpResponse(tcp, Sknet.HttpResponse{status => 201})
+      } finally {
+        if (!renamed) {
+          _ = FileSystem.removeFile(tmpPath)
+        };
+        _ = FileSystem.removeFile(`${tmpPath}.ready`);
+        _ = FileSystem.removeFile(`${tmpPath}.init.lock`)
+      }
+    } finally {
+      Posix.unlockFile(lockFd)
+    }
+  | _ ->
+    _ = Sknet.writeHttpResponse(tcp, Sknet.HttpResponse::notFound("Not Found"))
+  }
+}
+
+private untracked fun handleMuxTestHttpClient(
+  tcp: mutable Sknet.TcpStream,
+): void {
+  req = Sknet.readHttpRequest(tcp) match {
+  | Success(Some(r)) -> r
+  | _ -> return void
+  };
+  if (req.path() == "/health") {
+    _ = Sknet.writeHttpResponse(tcp, Sknet.HttpResponse::ok("ok"));
+    return void
+  };
+  handleMuxTestWsConnection(tcp, req)
+}
+
+private untracked fun reapFinishedChildren(
+  activeChildren: mutable Set<Int>,
+): void {
+  loop {
+    Posix.reapChild(-1, true) match {
+    | Success(Some((pid, _))) -> _ = activeChildren.maybeRemove(pid)
+    | _ -> break void
+    }
+  }
+}
+
+// Fork-per-connection server loop (`--mode forked`).
+// Each accepted TCP socket is handled in an isolated child process; inside each
+// child, `Posix.poll` multiplexes the WebSocket fd and its `skdb` child pipes.
+untracked fun serveForked(config: ServerConfig): void {
+  mainListener: ?mutable Sknet.TcpListener = if (!config.muxOnly) {
+    Some(Sknet.TcpListener::bind(config.bindHost, config.port).fromSuccess())
+  } else {
+    None()
+  };
+  muxListener: ?mutable Sknet.TcpListener = config.muxPort.map(p ->
+    Sknet.TcpListener::bind(config.bindHost, p).fromSuccess()
+  );
+
+  if (mainListener.isSome()) {
+    print_string(
+      `SKDB server (forked) listening on ${config.bindHost}:${config.port}`,
+    )
+  };
+  config.muxPort.each(p ->
+    print_string(
+      `SKDB mux test server (forked) listening on ${config.bindHost}:${p}`,
+    )
+  );
+
+  listeners = mutable Vector<(mutable Sknet.TcpListener, Bool)>[];
+  mainListener.each(l -> listeners.push((l, false)));
+  muxListener.each(l -> listeners.push((l, true)));
+  activeChildren = mutable Set<Int>[];
+
+  try {
+    loop {
+      reapFinishedChildren(activeChildren);
+      pollfds = Array::mfill(
+        listeners.size(),
+        Posix.Pollfd::create(listeners[0].i0.fd),
+      );
+      for ((idx, entry) in listeners.items()) {
+        pollfds![idx] = Posix.Pollfd::create(entry.i0.fd)
+      };
+      ready = Posix.poll(pollfds, 200);
+      if (ready <= 0) continue;
+
+      for ((idx, entry) in listeners.items()) {
+        (listener, isMuxTest) = entry;
+        if (!pollfds[idx].pollin()) continue;
+        clientTcp = listener.accept() match {
+        | Success(s) -> s
+        | Failure(_) -> continue
+        };
+        reapFinishedChildren(activeChildren);
+        if (activeChildren.size() >= config.maxWorkers) {
+          _ = Sknet.writeHttpResponse(
+            clientTcp,
+            Sknet.HttpResponse{status => 503, body => "Server busy"},
+          );
+          clientTcp.close();
+          continue
+        };
+        Posix.fork() match {
+        | Success(0) ->
+          // Child process: close inherited listening sockets, serve connection.
+          for ((l, _) in listeners) {
+            l.close()
+          };
+          try {
+            if (isMuxTest) {
+              handleMuxTestHttpClient(clientTcp)
+            } else {
+              handleMainHttpClient(config, clientTcp)
+            }
+          } catch {
+          | exn ->
+            print_error_ln(`skdb-server child error: ${exn.getMessage()}`)
+          };
+          clientTcp.close();
+          Posix.quickExit(0)
+        | Success(pid) ->
+          // Parent process: track live child and close accepted client fd.
+          activeChildren.insert(pid);
+          clientTcp.close()
+        | Failure(err) ->
+          print_error_ln(`skdb-server fork failed: ${err}`);
+          clientTcp.close()
+        }
+      }
+    }
+  } finally {
+    for ((l, _) in listeners) {
+      l.close()
+    }
+  }
+}
+
+module end;

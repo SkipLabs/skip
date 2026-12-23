@@ -1,0 +1,268 @@
+module SkdbServer;
+
+const kMaxQueryLength: Int = 10 * 1024 * 1024;
+
+class RevealableError(code: Int, msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+base class QueryResponseFormat {
+  children =
+  | QrfJson()
+  | QrfRaw()
+  | QrfCsv()
+}
+
+base class SchemaScope {
+  children =
+  | ScopeAll()
+  | ScopeTable()
+  | ScopeView()
+  | ScopeLegacySchema()
+}
+
+base class ProtoMessage {
+  children =
+  | ProtoData(data: Array<UInt8>, finFlagSet: Bool)
+  | ProtoQuery(query: String, format: QueryResponseFormat)
+  | ProtoRequestTail(
+    table: String,
+    expectedSchema: String,
+    since: Int,
+    filterExpr: String,
+    filterParamsJson: String,
+  )
+  | ProtoRequestTailBatch(requests: Array<ProtoRequestTail>)
+  | ProtoSchemaQuery(name: ?String, scope: SchemaScope, suffix: ?String)
+  | ProtoPushPromise(schemas: Array<UInt8>)
+  | ProtoCreateDb(name: String)
+  | ProtoCreateUser()
+  | ProtoCredentials(accessKey: String, privateKey: Array<UInt8>)
+}
+
+mutable class ByteReader(
+  private data: readonly Array<UInt8>,
+  mutable pos: Int = 0,
+) {
+  readonly fun remaining(): Int {
+    this.data.size() - this.pos
+  }
+
+  private readonly fun require(n: Int): void {
+    if (n < 0 || this.pos + n > this.data.size()) {
+      invariant_violation(
+        `Unexpected EOF in binary message (need ${n}, remaining ${this.remaining()})`,
+      )
+    }
+  }
+
+  mutable fun readU8(): Int {
+    this.require(1);
+    b = this.data[this.pos].toInt();
+    this.!pos = this.pos + 1;
+    b
+  }
+
+  mutable fun readU16BE(): Int {
+    this.require(2);
+    b0 = this.data[this.pos].toInt();
+    b1 = this.data[this.pos + 1].toInt();
+    this.!pos = this.pos + 2;
+    b0.shl(8).or(b1)
+  }
+
+  mutable fun readU32BE(): Int {
+    this.require(4);
+    b0 = this.data[this.pos].toInt();
+    b1 = this.data[this.pos + 1].toInt();
+    b2 = this.data[this.pos + 2].toInt();
+    b3 = this.data[this.pos + 3].toInt();
+    this.!pos = this.pos + 4;
+    b0.shl(24).or(b1.shl(16)).or(b2.shl(8)).or(b3)
+  }
+
+  mutable fun readI32BE(): Int {
+    u = this.readU32BE();
+    if (u.and(0x80000000) != 0) u - 0x100000000 else u
+  }
+
+  mutable fun readI64BE(): Int {
+    hi = this.readU32BE();
+    lo = this.readU32BE();
+    hi.shl(32).or(lo)
+  }
+
+  mutable fun skip(n: Int): void {
+    this.require(n);
+    this.!pos = this.pos + n
+  }
+
+  mutable fun readBytes(n: Int): Array<UInt8> {
+    this.require(n);
+    out = this.data.slice(this.pos, this.pos + n).chill();
+    this.!pos = this.pos + n;
+    out
+  }
+
+  mutable fun readRemaining(): Array<UInt8> {
+    this.readBytes(this.remaining())
+  }
+
+  mutable fun readUtf8(n: Int): String {
+    String::fromUtf8(this.readBytes(n))
+  }
+}
+
+mutable class ByteWriter(
+  private buf: mutable Vector<UInt8> = mutable Vector[],
+) {
+  mutable fun writeU8(v: Int): void {
+    this.buf.push(UInt8::truncate(v.and(0xFF)))
+  }
+
+  mutable fun writeU16BE(v: Int): void {
+    this.writeU8(v.ushr(8));
+    this.writeU8(v)
+  }
+
+  mutable fun writeU32BE(v: Int): void {
+    this.writeU8(v.ushr(24));
+    this.writeU8(v.ushr(16));
+    this.writeU8(v.ushr(8));
+    this.writeU8(v)
+  }
+
+  mutable fun writeBytes(bytes: readonly Array<UInt8>): void {
+    for (b in bytes) this.buf.push(b)
+  }
+
+  mutable fun writeUtf8(s: String): void {
+    this.writeBytes(s.utf8())
+  }
+
+  readonly fun toArray(): Array<UInt8> {
+    this.buf.toArray()
+  }
+}
+
+private const kMaxTailBatchSize: Int = 256;
+
+private fun decodeTailRequestBody(r: mutable ByteReader): ProtoRequestTail {
+  r.skip(3); // reserved
+  since = r.readI64BE();
+  tableLen = r.readU16BE();
+  table = r.readUtf8(tableLen);
+  schemaLen = r.readU16BE();
+  expectedSchema = r.readUtf8(schemaLen);
+  filterLen = r.readU16BE();
+  filterExpr = r.readUtf8(filterLen);
+  paramsLen = r.readU16BE();
+  filterParamsJson = if (paramsLen == 0) "{}" else r.readUtf8(paramsLen);
+  ProtoRequestTail(table, expectedSchema, since, filterExpr, filterParamsJson)
+}
+
+private fun decodeProtoMsgFrom(r: mutable ByteReader): ProtoMessage {
+  msgType = r.readU8();
+  msgType match {
+  | 0 ->
+    flags = r.readU8();
+    finFlagSet = flags.and(0x01) == 1;
+    ProtoData(r.readRemaining(), finFlagSet)
+  | 1 ->
+    fmtCode = r.readU8().and(0x0F);
+    format = fmtCode match {
+    | 0 -> QrfJson()
+    | 1 -> QrfRaw()
+    | 2 -> QrfCsv()
+    | _ -> invariant_violation(`Invalid QueryResponseFormat: ${fmtCode}`)
+    };
+    queryLen = r.readI32BE();
+    if (queryLen < 0 || queryLen > kMaxQueryLength) {
+      throw RevealableError(
+        2003,
+        "Query exceeded max length, try reducing query size or using a mirrored table.",
+      )
+    };
+    query = r.readUtf8(queryLen);
+    ProtoQuery(query, format)
+  | 2 -> decodeTailRequestBody(r)
+  | 3 ->
+    r.skip(3); // reserved
+    schemasLen = r.readU16BE();
+    schemas = r.readBytes(schemasLen);
+    ProtoPushPromise(schemas)
+  | 4 ->
+    scopeCode = r.readU8().and(0x0F);
+    scope = scopeCode match {
+    | 0 -> ScopeAll()
+    | 1 -> ScopeTable()
+    | 2 -> ScopeView()
+    | 3 -> ScopeLegacySchema()
+    | _ -> invariant_violation(`Invalid SchemaScope: ${scopeCode}`)
+    };
+    tableLen = r.readU16BE();
+    if (tableLen < 1) {
+      ProtoSchemaQuery(None(), scope, None())
+    } else {
+      name = r.readUtf8(tableLen);
+      suffixLen = r.readU16BE();
+      suffix = r.readUtf8(suffixLen);
+      ProtoSchemaQuery(Some(name), scope, Some(suffix))
+    }
+  | 5 ->
+    nameLen = r.readU16BE();
+    ProtoCreateDb(r.readUtf8(nameLen))
+  | 6 -> ProtoCreateUser()
+  | 7 ->
+    r.skip(1); // reserved
+    n = r.readU16BE();
+    if (n > kMaxTailBatchSize) {
+      invariant_violation(
+        `Tail batch size ${n} exceeds maximum ${kMaxTailBatchSize}`,
+      )
+    };
+    reqs = mutable Vector<ProtoRequestTail>[];
+    for (_ in Range(0, n)) {
+      elemType = r.readU8();
+      if (elemType != 2) {
+        invariant_violation("Unexpected proto message in tail batch")
+      };
+      reqs.push(decodeTailRequestBody(r))
+    };
+    ProtoRequestTailBatch(reqs.toArray())
+  | _ ->
+    invariant_violation(`Could not decode orchestration msg type ${msgType}`)
+  }
+}
+
+fun decodeProtoMsg(data: readonly Array<UInt8>): ProtoMessage {
+  decodeProtoMsgFrom(mutable ByteReader(data))
+}
+
+fun encodeProtoMsg(msg: ProtoMessage): Array<UInt8> {
+  w = mutable ByteWriter();
+  msg match {
+  | ProtoData(data, finFlagSet) ->
+    w.writeU8(0x00);
+    w.writeU8(if (finFlagSet) 0x01 else 0x00);
+    w.writeBytes(data)
+  | ProtoCredentials(accessKey, privateKey) ->
+    w.writeU8(0x80);
+    keyBytes = accessKey.utf8();
+    if (keyBytes.size() > 27) {
+      invariant_violation("accessKey exceeds 27 bytes")
+    };
+    w.writeBytes(keyBytes);
+    for (_ in Range(keyBytes.size(), 27)) w.writeU8(0);
+    if (privateKey.size() != 32) {
+      invariant_violation("privateKey must be 32 bytes")
+    };
+    w.writeBytes(privateKey)
+  | _ -> invariant_violation("Unsupported server-side ProtoMessage encoding")
+  };
+  w.toArray()
+}
+
+module end;
