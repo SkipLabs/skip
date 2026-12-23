@@ -1,0 +1,367 @@
+// Skapi service definition for `skpm`: exposes CLI, HTTP, WebSocket, and
+// OpenAPI 3.1 endpoints over a single shared reactive `SKStore.ContextGraph`.
+
+module Skpm;
+
+private fun resolvedDepToJson(d: ResolvedDep): JSON.Value {
+  JSON.Object[
+    "name" => JSON.String(d.name),
+    "version" => JSON.String(d.version),
+    "integrity" => JSON.String(d.integrity),
+    "source" => JSON.String(d.source),
+    "reason" => JSON.String(d.reason),
+    "peerSetId" => JSON.String(d.peerSetId),
+    "kind" => JSON.String(d.kind.toString()),
+  ]
+}
+
+private fun resolvedScopeToJson(s: ResolvedScopeFile): JSON.Value {
+  JSON.Object[
+    "scopeId" => JSON.String(s.scopeId),
+    "pkgName" => JSON.String(s.pkgName),
+    "profile" => JSON.String(s.profile.toString()),
+    "closureHash" => JSON.String(s.closureHash),
+    "deps" => JSON.Array(
+      Vector::createFromItems(s.deps.map(resolvedDepToJson)),
+    ),
+    "errors" => JSON.Array(
+      Vector::createFromItems(s.errors.map(e -> (JSON.String(e) : JSON.Value))),
+    ),
+  ]
+}
+
+private fun needsVersionToJson(nv: NeedsVersionFile): JSON.Value {
+  pubVal: JSON.Value = nv.publishedVersion match {
+  | Some(v) -> JSON.String(v)
+  | None() -> JSON.Null()
+  };
+  JSON.Object[
+    "pkgName" => JSON.String(nv.pkgName),
+    "currentVersion" => JSON.String(nv.currentVersion),
+    "publishedVersion" => pubVal,
+    "needsBump" => JSON.Bool(nv.needsBump),
+    "reason" => JSON.String(nv.reason),
+    "surfaceHash" => JSON.String(nv.surfaceHash),
+  ]
+}
+
+private fun affectedToJson(af: AffectedFile): JSON.Value {
+  JSON.Object[
+    "pkgName" => JSON.String(af.pkgName),
+    "buildAffected" => JSON.Bool(af.buildAffected),
+    "testAffected" => JSON.Bool(af.testAffected),
+    "buildHash" => JSON.String(af.buildHash),
+    "testDigest" => JSON.String(af.testDigest),
+    "reasons" => JSON.Array(
+      Vector::createFromItems(
+        af.reasons.map(r -> (JSON.String(r) : JSON.Value)),
+      ),
+    ),
+  ]
+}
+
+// Build the `Skapi.ReactiveGraphService` for `skpm`.
+fun buildService(): Skapi.ReactiveGraphService {
+  Skapi.GraphServiceBuilder::create(
+    "skpm",
+    "0.1.0",
+    "Reactive polyglot package manager over SKStore",
+  )
+    .stage(kStageId, wireSkpmStage)
+    .query(
+      "resolve",
+      "Inspect resolved dependencies for a workspace package and profile",
+      Array[
+        Skapi.ParamSpec{
+          name => "pkg",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Workspace package name",
+        },
+        Skapi.ParamSpec{
+          name => "profile",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("published")),
+          description => "Profile: published | workspace-override",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        pkg = params.getString("pkg");
+        prof = ProfileMode::fromString(params.getString("profile"));
+        sKey = SKStore.SID(scopeKey(pkg, prof));
+        res = ctx.graph.read(kStageId, snap ->
+          resolvedHandle().unsafeMaybeGet(snap, sKey)
+        );
+        res match {
+        | Some(scope) -> Success(resolvedScopeToJson(scope))
+        | None() ->
+          Failure(
+            Skapi.ServiceError(
+              404,
+              "not_found",
+              `Scope '${scopeKey(pkg, prof)}' not found`,
+            ),
+          )
+        }
+      },
+    )
+    .query(
+      "why",
+      "Explain why a dependency resolved to a specific version in a scope",
+      Array[
+        Skapi.ParamSpec{
+          name => "dep",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Dependency package name",
+        },
+        Skapi.ParamSpec{
+          name => "pkg",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Workspace package name",
+        },
+        Skapi.ParamSpec{
+          name => "profile",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("published")),
+          description => "Profile: published | workspace-override",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        dep = params.getString("dep");
+        pkg = params.getString("pkg");
+        prof = ProfileMode::fromString(params.getString("profile"));
+        sKey = SKStore.SID(scopeKey(pkg, prof));
+        res = ctx.graph.read(kStageId, snap ->
+          resolvedHandle().unsafeMaybeGet(snap, sKey)
+        );
+        res match {
+        | None() ->
+          Failure(
+            Skapi.ServiceError(
+              404,
+              "not_found",
+              `Scope '${scopeKey(pkg, prof)}' not found`,
+            ),
+          )
+        | Some(scope) ->
+          found: ?ResolvedDep = None();
+          for (d in scope.deps) {
+            if (d.name == dep) {
+              !found = Some(d);
+              break void
+            }
+          };
+          found match {
+          | Some(d) ->
+            Success(
+              JSON.Object[
+                "scopeId" => JSON.String(scope.scopeId),
+                "found" => JSON.Bool(true),
+                "resolution" => resolvedDepToJson(d),
+              ],
+            )
+          | None() ->
+            Success(
+              JSON.Object[
+                "scopeId" => JSON.String(scope.scopeId),
+                "found" => JSON.Bool(false),
+              ],
+            )
+          }
+        }
+      },
+    )
+    .query(
+      "needs-version",
+      "List workspace packages whose production surface changed since last publish",
+      Array[],
+      untracked (ctx, _params) ~> {
+        items = ctx.graph.read(kStageId, snap -> {
+          out = mutable Vector<JSON.Value>[];
+          dir = snap.unsafeGetEagerDir(kNeedsVersionDir);
+          for ((_k, vs) in dir.unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) -> out.push(needsVersionToJson(NeedsVersionFile::type(f)))
+            | None() -> void
+            }
+          };
+          out.toArray()
+        });
+        Success(
+          JSON.Object["packages" => JSON.Array(Vector::createFromItems(items))],
+        )
+      },
+    )
+    .query(
+      "affected",
+      "List workspace packages affected for build and/or test",
+      Array[],
+      untracked (ctx, _params) ~> {
+        items = ctx.graph.read(kStageId, snap -> {
+          out = mutable Vector<JSON.Value>[];
+          dir = snap.unsafeGetEagerDir(kAffectedDir);
+          for ((_k, vs) in dir.unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) -> out.push(affectedToJson(AffectedFile::type(f)))
+            | None() -> void
+            }
+          };
+          out.toArray()
+        });
+        Success(
+          JSON.Object["packages" => JSON.Array(Vector::createFromItems(items))],
+        )
+      },
+    )
+    .mutation(
+      "evict",
+      "Add a security eviction rule to the active policy and re-resolve",
+      Array[
+        Skapi.ParamSpec{
+          name => "dep",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Dependency package name to evict",
+        },
+        Skapi.ParamSpec{
+          name => "range",
+          kind => Skapi.PString(),
+          required => true,
+          description => "SemVer range to evict (e.g. '<4.17.21')",
+        },
+        Skapi.ParamSpec{
+          name => "scope",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("**")),
+          description => "Scope glob pattern",
+        },
+        Skapi.ParamSpec{
+          name => "advisory",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Security advisory ID (e.g. CVE-...)",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        dep = params.getString("dep");
+        range = params.getString("range");
+        scopeGlob = params.getString("scope");
+        advisory = params.getString("advisory");
+        parseEvictionRange(range) match {
+        | Failure(err) ->
+          return Failure(
+            Skapi.ServiceError(
+              400,
+              "invalid_argument",
+              `Invalid range: ${err}`,
+            ),
+          )
+        | Success _ -> void
+        };
+        SKGlob.Glob::compile(scopeGlob) match {
+        | Failure(err) ->
+          return Failure(
+            Skapi.ServiceError(
+              400,
+              "invalid_argument",
+              `Invalid scope glob '${scopeGlob}': ${err}`,
+            ),
+          )
+        | Success _ -> void
+        };
+        rule = EvictionRule{scopeGlob, depName => dep, range, advisory};
+        _ = ctx.graph.run{
+          targets => Some(Array[kStageId]),
+          inputs => Map[
+            kStageId => (tx: mutable SKStore.TxContext) ~> {
+              curPolicy = tx
+                .maybeGet(policyHandle(), SKStore.SID("active"))
+                .default(PolicyFile{});
+              nextEvictions = if (curPolicy.globalEvictions.contains(rule)) {
+                curPolicy.globalEvictions
+              } else {
+                curPolicy.globalEvictions.concat(Array[rule]).sorted()
+              };
+              tx.set(
+                policyHandle(),
+                SKStore.SID("active"),
+                curPolicy with {globalEvictions => nextEvictions},
+              )
+            },
+          ],
+        };
+        appliedSnapshotId = ctx.graph.read(kStageId, snap ->
+          policyHandle()
+            .unsafeMaybeGet(snap, SKStore.SID("active"))
+            .default(PolicyFile{}).snapshotId
+        );
+        Success(
+          JSON.Object[
+            "evicted" => JSON.String(rule.toString()),
+            "snapshotId" => JSON.String(appliedSnapshotId),
+          ],
+        )
+      },
+    )
+    .mutation(
+      "snapshot",
+      "Advance or inspect the central repository snapshot ID",
+      Array[
+        Skapi.ParamSpec{
+          name => "id",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "New snapshot ID (leave empty to inspect)",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        newId = params.getString("id").trim();
+        if (newId.isEmpty()) {
+          curPolicy = ctx.graph.read(kStageId, snap ->
+            policyHandle()
+              .unsafeMaybeGet(snap, SKStore.SID("active"))
+              .default(PolicyFile{})
+          );
+          Success(
+            JSON.Object[
+              "snapshotId" => JSON.String(curPolicy.snapshotId),
+              "profile" => JSON.String(curPolicy.profile.toString()),
+            ],
+          )
+        } else {
+          _ = ctx.graph.run{
+            targets => Some(Array[kStageId]),
+            inputs => Map[
+              kStageId => (tx: mutable SKStore.TxContext) ~> {
+                curPolicy = tx
+                  .maybeGet(policyHandle(), SKStore.SID("active"))
+                  .default(PolicyFile{});
+                tx.set(
+                  policyHandle(),
+                  SKStore.SID("active"),
+                  curPolicy with {snapshotId => newId},
+                )
+              },
+            ],
+          };
+          appliedProfile = ctx.graph.read(kStageId, snap ->
+            policyHandle()
+              .unsafeMaybeGet(snap, SKStore.SID("active"))
+              .default(PolicyFile{})
+              .profile.toString()
+          );
+          Success(
+            JSON.Object[
+              "snapshotId" => JSON.String(newId),
+              "profile" => JSON.String(appliedProfile),
+            ],
+          )
+        }
+      },
+    )
+    .build()
+}
+
+module end;

@@ -1,0 +1,1294 @@
+module alias T = SKTest;
+
+module SkpmTests;
+
+private fun makeRelease(
+  name: String,
+  version: String,
+  deps: Array<Skpm.DepSpec> = Array[],
+  peerDeps: Array<Skpm.DepSpec> = Array[],
+  evicted: Bool = false,
+  advisory: String = "",
+): Skpm.PackageRelease {
+  Skpm.PackageRelease{
+    name,
+    version,
+    integrity => `sha512-${Skpm.blake3Hex(`${name}@${version}`)}`,
+    deps,
+    peerDeps,
+    evicted,
+    advisory,
+  }
+}
+
+private fun findDep(
+  scope: Skpm.ResolvedScopeFile,
+  name: String,
+): ?Skpm.ResolvedDep {
+  for (d in scope.deps) {
+    if (d.name == name) return Some(d)
+  };
+  None()
+}
+
+@test
+fun testSemverNpmRangesAndEvictionSelection(): void {
+  v123 = Skpm.parseVersion("1.2.3").fromSome();
+  v150 = Skpm.parseVersion("1.5.0").fromSome();
+  v200 = Skpm.parseVersion("2.0.0").fromSome();
+
+  T.expectTrue(Skpm.versionMatchesRange(v123, "^1.0.0"));
+  T.expectTrue(Skpm.versionMatchesRange(v150, ">=1.2.0 <2.0.0"));
+  T.expectFalse(Skpm.versionMatchesRange(v200, ">=1.2.0 <2.0.0"));
+  T.expectTrue(Skpm.versionMatchesRange(v200, "^1.0.0 || ^2.0.0"));
+  T.expectTrue(Skpm.versionMatchesRange(v123, "*"));
+
+  pkg = Skpm.RepoPackageFile(
+    "lodash",
+    Array[
+      makeRelease("lodash", "4.17.19", Array[], Array[], true, "CVE-2020-8203"),
+      makeRelease("lodash", "4.17.20"),
+      makeRelease("lodash", "4.17.21"),
+    ],
+  );
+  // Highest non-evicted release wins.
+  (rel, _) = Skpm.selectBestRelease(
+    pkg,
+    "^4.17.0",
+    "packages/a",
+    Array[],
+  ).fromSuccess();
+  T.expectEq(rel.version, "4.17.21");
+
+  // Scoped eviction rule evicts 4.17.21 -> falls back to 4.17.20.
+  evRule = Skpm.EvictionRule{
+    scopeGlob => "packages/*",
+    depName => "lodash",
+    range => "=4.17.21",
+    advisory => "CVE-TEST",
+  };
+  (rel2, _) = Skpm.selectBestRelease(
+    pkg,
+    "^4.17.0",
+    "packages/a",
+    Array[evRule],
+  ).fromSuccess();
+  T.expectEq(rel2.version, "4.17.20");
+
+  // Evicting all matching releases yields a descriptive Failure.
+  allEv = Skpm.EvictionRule{
+    scopeGlob => "**",
+    depName => "lodash",
+    range => "^4.17.0",
+    advisory => "CVE-ALL",
+  };
+  Skpm.selectBestRelease(pkg, "^4.17.0", "packages/a", Array[allEv]) match {
+  | Failure(msg) -> T.expectTrue(msg.contains("evicted"))
+  | Success _ -> invariant_violation("expected eviction failure")
+  }
+}
+
+@test
+fun testManifestTomlAndSkglobClassification(): void {
+  pkgJson = `{
+    "name": "@skipruntime/core",
+    "version": "1.2.0",
+    "dependencies": {
+      "zod": "catalog:",
+      "react": "catalog:react19"
+    },
+    "devDependencies": {
+      "vitest": "^2.0.0"
+    },
+    "overrides": {
+      "zod": "3.23.8"
+    }
+  }`;
+  mf = Skpm.parsePackageJson("packages/core", pkgJson).fromSuccess();
+  T.expectEq(mf.pkgName, "@skipruntime/core");
+  T.expectEq(mf.version, "1.2.0");
+  T.expectEq(mf.deps.size(), 3);
+  T.expectEq(mf.localOverrides.size(), 1);
+  T.expectEq(mf.localOverrides[0].targetReq, "3.23.8");
+
+  tomlSrc = `
+[workspace]
+members = ["packages/*", "examples/*"]
+exclude = ["examples/legacy"]
+
+[catalog]
+zod = "^3.23.0"
+
+[catalogs.react19]
+react = "^19.0.0"
+
+[policy]
+snapshot = "S7"
+profile = "workspace-override"
+workspace-override-globs = ["examples/**"]
+deny-postinstall-by-default = true
+allow-postinstall = ["esbuild"]
+
+[[overrides]]
+scope = "examples/**"
+dep = "zod"
+req = "3.23.8"
+reason = "pin example"
+
+[[evictions]]
+scope = "**"
+dep = "lodash"
+range = "<4.17.21"
+advisory = "CVE-2021-23337"
+`;
+  cfg = Skpm.parseSkpmToml(tomlSrc).fromSuccess();
+  T.expectEq(cfg.policy.snapshotId, "S7");
+  T.expectEq(cfg.policy.profile, Skpm.ProfileWorkspaceOverride());
+  T.expectEq(cfg.catalogs.size(), 2);
+  T.expectEq(cfg.policy.globalOverrides.size(), 1);
+  T.expectEq(cfg.policy.globalEvictions.size(), 1);
+
+  filtered = Skpm.filterWorkspaceMembers(
+    Array[
+      "packages/core",
+      "packages/server",
+      "examples/hackernews",
+      "examples/legacy",
+      "docs/site",
+    ],
+    cfg.members,
+    cfg.exclude,
+  );
+  T.expectEq(
+    filtered,
+    Array["examples/hackernews", "packages/core", "packages/server"],
+  );
+
+  classified = Skpm.classifyPackageFiles(
+    "@skipruntime/core",
+    Map[
+      "src/index.ts" => "h1",
+      "src/runtime.ts" => "h2",
+      "tests/runtime.test.ts" => "h3",
+      "README.md" => "h4",
+    ],
+  );
+  T.expectEq(classified.prodFileHashes.size(), 2);
+  T.expectEq(classified.testFileHashes.size(), 2);
+  T.expectTrue(classified.prodFileHashes.containsKey("src/index.ts"));
+  T.expectTrue(classified.testFileHashes.containsKey("tests/runtime.test.ts"))
+}
+
+@test
+fun testReactiveCatalogUpdateCutoffAndDualProfileExamples(): void {
+  graph = Skpm.createGraph(SKStore.InMemory());
+
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("zod"),
+          Skpm.RepoPackageFile(
+            "zod",
+            Array[makeRelease("zod", "3.23.4"), makeRelease("zod", "3.23.8")],
+          ),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("chalk"),
+          Skpm.RepoPackageFile("chalk", Array[makeRelease("chalk", "5.3.0")]),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("@skipruntime/core"),
+          Skpm.RepoPackageFile(
+            "@skipruntime/core",
+            Array[makeRelease("@skipruntime/core", "0.9.0")],
+          ),
+        );
+        tx.set(
+          Skpm.catalogHandle(),
+          SKStore.SID(Skpm.catalogKey("default", "zod")),
+          Skpm.CatalogEntryFile("default", "zod", "=3.23.4"),
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("@skipruntime/core"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "@skipruntime/core",
+            version => "0.10.0",
+            relPath => "packages/core",
+            deps => Array[Skpm.DepSpec{name => "zod", req => "catalog:"}],
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("@skipruntime/cli"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "@skipruntime/cli",
+            version => "0.10.0",
+            relPath => "packages/cli",
+            deps => Array[Skpm.DepSpec{name => "chalk", req => "^5.0.0"}],
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("example-hn"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "example-hn",
+            version => "0.1.0",
+            relPath => "examples/hackernews",
+            deps => Array[
+              Skpm.DepSpec{name => "@skipruntime/core", req => "^0.9.0"},
+            ],
+          },
+        )
+      },
+    ],
+  };
+
+  // Verify initial resolution and dual-profile coexistence on `examples/hackernews`.
+  (coreHash1, cliHash1, hnPub, hnWs) = graph.read(Skpm.kStageId, snap -> {
+    coreS = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("@skipruntime/core", Skpm.ProfilePublished())),
+    );
+    cliS = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("@skipruntime/cli", Skpm.ProfilePublished())),
+    );
+    hnP = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("example-hn", Skpm.ProfilePublished())),
+    );
+    hnW = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("example-hn", Skpm.ProfileWorkspaceOverride())),
+    );
+    (coreS.closureHash, cliS.closureHash, hnP, hnW)
+  });
+
+  // `published` profile resolves example-hn -> repo @skipruntime/core@0.9.0.
+  T.expectEq(findDep(hnPub, "@skipruntime/core").fromSome().version, "0.9.0");
+  T.expectEq(findDep(hnPub, "@skipruntime/core").fromSome().source, "repo");
+  // `workspace-override` profile resolves example-hn -> live workspace 0.10.0 + transitive zod!
+  T.expectEq(findDep(hnWs, "@skipruntime/core").fromSome().version, "0.10.0");
+  T.expectEq(findDep(hnWs, "@skipruntime/core").fromSome().source, "workspace");
+  T.expectEq(findDep(hnWs, "zod").fromSome().version, "3.23.4");
+
+  // Bump catalog["zod"] from =3.23.4 -> ^3.23.0 (resolves to 3.23.8).
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.catalogHandle(),
+          SKStore.SID(Skpm.catalogKey("default", "zod")),
+          Skpm.CatalogEntryFile("default", "zod", "^3.23.0"),
+        )
+      },
+    ],
+  };
+
+  (coreScope2, cliHash2, hnWs2) = graph.read(Skpm.kStageId, snap -> {
+    coreS = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("@skipruntime/core", Skpm.ProfilePublished())),
+    );
+    cliS = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("@skipruntime/cli", Skpm.ProfilePublished())),
+    );
+    hnW = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("example-hn", Skpm.ProfileWorkspaceOverride())),
+    );
+    (coreS, cliS.closureHash, hnW)
+  });
+
+  // `@skipruntime/core` and `example-hn@workspace-override` updated to zod@3.23.8;
+  // unrelated `@skipruntime/cli` closureHash is completely unchanged.
+  T.expectEq(findDep(coreScope2, "zod").fromSome().version, "3.23.8");
+  T.expectTrue(coreScope2.closureHash != coreHash1);
+  T.expectEq(findDep(hnWs2, "zod").fromSome().version, "3.23.8");
+  T.expectEq(cliHash2, cliHash1)
+}
+
+@test
+fun testPeerSetIdentityAndWorkspaceProtocol(): void {
+  graph = Skpm.createGraph(SKStore.InMemory());
+
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("react"),
+          Skpm.RepoPackageFile(
+            "react",
+            Array[
+              makeRelease("react", "18.3.1"),
+              makeRelease("react", "19.0.0"),
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("react-query"),
+          Skpm.RepoPackageFile(
+            "react-query",
+            Array[
+              makeRelease(
+                "react-query",
+                "5.0.0",
+                Array[],
+                Array[
+                  Skpm.DepSpec{
+                    name => "react",
+                    req => ">=18.0.0",
+                    kind => Skpm.DepPeer(),
+                  },
+                ],
+              ),
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("pkg-a"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "pkg-a",
+            version => "1.0.0",
+            relPath => "packages/a",
+            deps => Array[
+              Skpm.DepSpec{name => "react", req => "^18.0.0"},
+              Skpm.DepSpec{name => "react-query", req => "^5.0.0"},
+            ],
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("pkg-b"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "pkg-b",
+            version => "1.0.0",
+            relPath => "packages/b",
+            deps => Array[
+              Skpm.DepSpec{name => "pkg-a", req => "workspace:*"},
+              Skpm.DepSpec{name => "react", req => "^19.0.0"},
+              Skpm.DepSpec{name => "react-query", req => "^5.0.0"},
+            ],
+          },
+        )
+      },
+    ],
+  };
+
+  (scopeA, scopeB) = graph.read(Skpm.kStageId, snap -> {
+    a = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("pkg-a", Skpm.ProfilePublished())),
+    );
+    b = Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("pkg-b", Skpm.ProfilePublished())),
+    );
+    (a, b)
+  });
+
+  // `react-query` gets distinct peerSetId in pkg-a (react@18.3.1) vs pkg-b (react@19.0.0).
+  T.expectEq(
+    findDep(scopeA, "react-query").fromSome().peerSetId,
+    "react@18.3.1",
+  );
+  T.expectEq(
+    findDep(scopeB, "react-query").fromSome().peerSetId,
+    "react@19.0.0",
+  );
+  T.expectEq(findDep(scopeB, "pkg-a").fromSome().source, "workspace")
+}
+
+@test
+fun testSurfaceNeedsVersionAndTestOnlyEditCutoff(): void {
+  graph = Skpm.createGraph(SKStore.InMemory());
+
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("zod"),
+          Skpm.RepoPackageFile("zod", Array[makeRelease("zod", "3.23.4")]),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("vitest"),
+          Skpm.RepoPackageFile(
+            "vitest",
+            Array[
+              makeRelease("vitest", "2.0.0"),
+              makeRelease("vitest", "2.1.0"),
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("lib"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "lib",
+            version => "1.0.0",
+            relPath => "packages/lib",
+            deps => Array[
+              Skpm.DepSpec{
+                name => "zod",
+                req => "^3.23.0",
+                kind => Skpm.DepProd(),
+              },
+              Skpm.DepSpec{
+                name => "vitest",
+                req => "=2.0.0",
+                kind => Skpm.DepDev(),
+              },
+            ],
+          },
+        );
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("lib"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "lib",
+            prodFileHashes => Map["src/lib.ts" => "prod-v1"],
+            testFileHashes => Map["tests/lib.test.ts" => "test-v1"],
+          },
+        )
+      },
+    ],
+  };
+
+  // Capture initial surface and record as published + baseline.
+  (surf1, baseTestDigest) = graph.read(Skpm.kStageId, snap -> {
+    s = Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("lib"));
+    tf = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      Skpm.kTestFilesDigestDir,
+    ).unsafeGet(snap, SKStore.SID("lib")).value;
+    dd = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      Skpm.kDevDepsDigestDir,
+    ).unsafeGet(snap, SKStore.SID("lib")).value;
+    (s, Skpm.blake3Hex(`test-files:${tf}\ndev-deps:${dd}`))
+  });
+
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.publishedHandle(),
+          SKStore.SID("lib"),
+          Skpm.PublishedSurfaceFile("lib", "1.0.0", surf1.surfaceHash),
+        );
+        tx.set(
+          Skpm.baselineSurfaceHandle(),
+          SKStore.SID("lib"),
+          SKStore.StringFile(surf1.surfaceHash),
+        );
+        tx.set(
+          Skpm.baselineTestHandle(),
+          SKStore.SID("lib"),
+          SKStore.StringFile(baseTestDigest),
+        )
+      },
+    ],
+  };
+
+  // Baseline clean: neither needsBump nor affected.
+  (nv0, af0) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.needsVersionHandle().unsafeGet(snap, SKStore.SID("lib")),
+      Skpm.affectedHandle().unsafeGet(snap, SKStore.SID("lib")),
+    )
+  );
+  T.expectFalse(nv0.needsBump);
+  T.expectFalse(af0.buildAffected);
+  T.expectFalse(af0.testAffected);
+
+  // Edit ONLY a test file -> testAffected=true, buildAffected=false, needsBump=false!
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("lib"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "lib",
+            prodFileHashes => Map["src/lib.ts" => "prod-v1"],
+            testFileHashes => Map["tests/lib.test.ts" => "test-v2"],
+          },
+        )
+      },
+    ],
+  };
+
+  (surf2, nv1, af1) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("lib")),
+      Skpm.needsVersionHandle().unsafeGet(snap, SKStore.SID("lib")),
+      Skpm.affectedHandle().unsafeGet(snap, SKStore.SID("lib")),
+    )
+  );
+  T.expectEq(surf2.surfaceHash, surf1.surfaceHash);
+  T.expectFalse(nv1.needsBump);
+  T.expectFalse(af1.buildAffected);
+  T.expectTrue(af1.testAffected);
+
+  // Edit a prod file -> surface changes, buildAffected=true, needsBump=true!
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("lib"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "lib",
+            prodFileHashes => Map["src/lib.ts" => "prod-v2"],
+            testFileHashes => Map["tests/lib.test.ts" => "test-v2"],
+          },
+        )
+      },
+    ],
+  };
+
+  (surf3, nv2, af2) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("lib")),
+      Skpm.needsVersionHandle().unsafeGet(snap, SKStore.SID("lib")),
+      Skpm.affectedHandle().unsafeGet(snap, SKStore.SID("lib")),
+    )
+  );
+  T.expectTrue(surf3.surfaceHash != surf1.surfaceHash);
+  T.expectTrue(nv2.needsBump);
+  T.expectTrue(af2.buildAffected);
+  T.expectTrue(af2.testAffected)
+}
+
+@test
+untracked fun testSkapiServiceResolveWhyEvictAndSnapshot(): void {
+  svc = Skpm.buildService();
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    // Seed graph via runtime's underlying ContextGraph.
+    _ = rt.graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.repoHandle(),
+            SKStore.SID("lodash"),
+            Skpm.RepoPackageFile(
+              "lodash",
+              Array[
+                makeRelease("lodash", "4.17.20"),
+                makeRelease("lodash", "4.17.21"),
+              ],
+            ),
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "0.1.0",
+              relPath => "packages/app",
+              deps => Array[Skpm.DepSpec{name => "lodash", req => "^4.17.0"}],
+            },
+          )
+        },
+      ],
+    };
+
+    // Query `why` via HTTP dispatch before eviction -> 4.17.21.
+    respWhy1 = rt.dispatchHttp("GET", "/why?dep=lodash&pkg=app");
+    T.expectEq(respWhy1.status, 200);
+    why1 = JSON.decode(respWhy1.body).expectMap();
+    T.expectEq(
+      why1["resolution"].expectMap()["version"].expectString(),
+      "4.17.21",
+    );
+
+    // Mutate via HTTP POST `/evict` to evict 4.17.21 -> re-resolves to 4.17.20.
+    respEv = rt.dispatchHttp(
+      "POST",
+      "/evict",
+      `{"dep":"lodash","range":"=4.17.21","advisory":"CVE-DEMO"}`,
+    );
+    T.expectEq(respEv.status, 200);
+
+    respWhy2 = rt.dispatchHttp("GET", "/why?dep=lodash&pkg=app");
+    T.expectEq(respWhy2.status, 200);
+    why2 = JSON.decode(respWhy2.body).expectMap();
+    T.expectEq(
+      why2["resolution"].expectMap()["version"].expectString(),
+      "4.17.20",
+    );
+
+    // Advance snapshot via HTTP POST `/snapshot`.
+    respSnap = rt.dispatchHttp("POST", "/snapshot", `{"id":"S99"}`);
+    T.expectEq(respSnap.status, 200);
+    T.expectEq(
+      JSON.decode(respSnap.body).expectMap()["snapshotId"].expectString(),
+      "S99",
+    );
+
+    // Invalid eviction range / glob returns HTTP 400.
+    respBadRange = rt.dispatchHttp(
+      "POST",
+      "/evict",
+      `{"dep":"lodash","range":"not-a-semver-range"}`,
+    );
+    T.expectEq(respBadRange.status, 400);
+
+    // OpenAPI 3.1 schema is served cleanly by Skapi.
+    respOas = rt.dispatchHttp("GET", "/openapi.json");
+    T.expectEq(respOas.status, 200);
+    T.expectTrue(respOas.body.contains("needs-version"));
+    T.expectTrue(respOas.body.contains("evict"))
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+fun testSemverRangeParsingBarePinsCommasAndPrereleases(): void {
+  vExact = Skpm.parseVersion("3.23.8").fromSome();
+  vHigher = Skpm.parseVersion("3.23.9").fromSome();
+  vPre = Skpm.parseVersion("4.0.0-alpha.1").fromSome();
+  vMid = Skpm.parseVersion("1.5.0").fromSome();
+  vTooHigh = Skpm.parseVersion("1.9.1").fromSome();
+
+  // Bare npm pin "3.23.8" is exact (=3.23.8), not caret (^3.23.8).
+  T.expectTrue(Skpm.versionMatchesRange(vExact, "3.23.8"));
+  T.expectFalse(Skpm.versionMatchesRange(vHigher, "3.23.8"));
+
+  // Comma-separated conjuncts work cleanly.
+  T.expectTrue(Skpm.versionMatchesRange(vMid, "^1.2.3, <1.9.0"));
+  T.expectFalse(Skpm.versionMatchesRange(vTooHigh, "^1.2.3, <1.9.0"));
+
+  // Wildcard "*" excludes prereleases.
+  T.expectTrue(Skpm.versionMatchesRange(vExact, "*"));
+  T.expectFalse(Skpm.versionMatchesRange(vPre, "*"));
+
+  // Malformed range returns Failure.
+  T.expectTrue(Skpm.parseRange("???invalid").isFailure())
+}
+
+@test
+fun testTransitiveDevToProdPromotionAndConflictValidation(): void {
+  graph = Skpm.createGraph();
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("leaf"),
+          Skpm.RepoPackageFile("leaf", Array[makeRelease("leaf", "1.0.0")]),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("shared"),
+          Skpm.RepoPackageFile(
+            "shared",
+            Array[
+              Skpm.PackageRelease{
+                name => "shared",
+                version => "1.0.0",
+                integrity => "sha512-shared-1.0.0",
+                deps => Array[Skpm.DepSpec{name => "leaf", req => "^1.0.0"}],
+              },
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("dev-root"),
+          Skpm.RepoPackageFile(
+            "dev-root",
+            Array[
+              Skpm.PackageRelease{
+                name => "dev-root",
+                version => "1.0.0",
+                integrity => "sha512-dev-root-1.0.0",
+                deps => Array[Skpm.DepSpec{name => "shared", req => "^1.0.0"}],
+              },
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("prod-root"),
+          Skpm.RepoPackageFile(
+            "prod-root",
+            Array[
+              Skpm.PackageRelease{
+                name => "prod-root",
+                version => "1.0.0",
+                integrity => "sha512-prod-root-1.0.0",
+                deps => Array[Skpm.DepSpec{name => "shared", req => "^1.0.0"}],
+                peerDeps => Array[
+                  Skpm.DepSpec{name => "missing-peer", req => "^2.0.0"},
+                ],
+              },
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.repoHandle(),
+          SKStore.SID("z-conflict-root"),
+          Skpm.RepoPackageFile(
+            "z-conflict-root",
+            Array[
+              Skpm.PackageRelease{
+                name => "z-conflict-root",
+                version => "1.0.0",
+                integrity => "sha512-z-conflict-root-1.0.0",
+                deps => Array[Skpm.DepSpec{name => "shared", req => "^2.0.0"}],
+              },
+            ],
+          ),
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("app"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "app",
+            version => "1.0.0",
+            relPath => "packages/app",
+            deps => Array[
+              Skpm.DepSpec{
+                name => "dev-root",
+                req => "^1.0.0",
+                kind => Skpm.DepDev(),
+              },
+              Skpm.DepSpec{
+                name => "prod-root",
+                req => "^1.0.0",
+                kind => Skpm.DepProd(),
+              },
+              Skpm.DepSpec{
+                name => "z-conflict-root",
+                req => "^1.0.0",
+                kind => Skpm.DepProd(),
+              },
+            ],
+          },
+        )
+      },
+    ],
+  };
+
+  scope = graph.read(Skpm.kStageId, snap ->
+    Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+    )
+  );
+  // `shared` and its transitive child `leaf` were both promoted to DepProd.
+  leafDep = scope.deps.filter(d -> d.name == "leaf");
+  T.expectEq(leafDep.size(), 1);
+  T.expectTrue(leafDep[0].kind.isProdSurface());
+  // Conflict on `shared` (^2.0.0 vs 1.0.0) and missing peer `missing-peer` recorded.
+  T.expectTrue(
+    scope.errors.any(e -> e.contains("version conflict for 'shared'")),
+  );
+  T.expectTrue(
+    scope.errors.any(e -> e.contains("missing peer dependency 'missing-peer'")),
+  )
+}
+
+@test
+fun testWorkspaceDepFilePropagationAndNeedsVersionAlreadyBumped(): void {
+  graph = Skpm.createGraph();
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("core"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "core",
+            version => "1.0.0",
+            relPath => "packages/core",
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("app"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "app",
+            version => "1.0.0",
+            relPath => "packages/app",
+            deps => Array[Skpm.DepSpec{name => "core", req => "workspace:*"}],
+          },
+        );
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("core"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "core",
+            prodFileHashes => Map["src/core.ts" => "v1"],
+          },
+        );
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("app"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "app",
+            prodFileHashes => Map["src/app.ts" => "v1"],
+          },
+        )
+      },
+    ],
+  };
+
+  surf1 = graph.read(Skpm.kStageId, snap ->
+    Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("app"))
+  );
+
+  // Record published surface for app@1.0.0.
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.publishedHandle(),
+          SKStore.SID("app"),
+          Skpm.PublishedSurfaceFile("app", "1.0.0", surf1.surfaceHash),
+        )
+      },
+    ],
+  };
+
+  // Edit a prod file in workspace dependency `core` -> `app` surface changes!
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.filesHandle(),
+          SKStore.SID("core"),
+          Skpm.WorkspaceFilesFile{
+            pkgName => "core",
+            prodFileHashes => Map["src/core.ts" => "v2"],
+          },
+        )
+      },
+    ],
+  };
+
+  (surf2, nv1) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("app")),
+      Skpm.needsVersionHandle().unsafeGet(snap, SKStore.SID("app")),
+    )
+  );
+  T.expectTrue(surf2.surfaceHash != surf1.surfaceHash);
+  T.expectTrue(nv1.needsBump);
+
+  // Bump app's version to 1.0.1 (> 1.0.0) -> needsBump becomes false!
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("app"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "app",
+            version => "1.0.1",
+            relPath => "packages/app",
+            deps => Array[Skpm.DepSpec{name => "core", req => "workspace:*"}],
+          },
+        )
+      },
+    ],
+  };
+  nv2 = graph.read(Skpm.kStageId, snap ->
+    Skpm.needsVersionHandle().unsafeGet(snap, SKStore.SID("app"))
+  );
+  T.expectFalse(nv2.needsBump)
+}
+
+@test
+fun testManifestDeduplicationAndTomlValidation(): void {
+  // Duplicate dep in dependencies + devDependencies keeps DepProd.
+  pkgRes = Skpm.parsePackageJson(
+    "packages/a",
+    `{"name":"a","version":"1.0.0","dependencies":{"zod":"^3.0.0"},"devDependencies":{"zod":"^2.0.0"}}`,
+  );
+  pkg = pkgRes match {
+  | Success(m) -> m
+  | Failure(e) -> invariant_violation(e)
+  };
+  T.expectEq(pkg.deps.size(), 1);
+  T.expectTrue(pkg.deps[0].kind.isProdSurface());
+  T.expectEq(pkg.deps[0].req, "^3.0.0");
+
+  // Explicit `members = []` is respected (not replaced by default `packages/*`).
+  emptyMembersRes = Skpm.parseSkpmToml("[workspace]\nmembers = []\n");
+  emptyCfg = emptyMembersRes match {
+  | Success(c) -> c
+  | Failure(e) -> invariant_violation(e)
+  };
+  T.expectEq(emptyCfg.members.size(), 0);
+
+  // Malformed schema types return Failure instead of crashing.
+  badToml = Skpm.parseSkpmToml("[workspace]\nmembers = [123]\n");
+  T.expectTrue(badToml.isFailure());
+
+  // Malformed eviction range in skpm.toml returns Failure.
+  badEvict = Skpm.parseSkpmToml(
+    "[[evictions]]\ndep = \"lodash\"\nrange = \"???bad\"\n",
+  );
+  T.expectTrue(badEvict.isFailure())
+}
+
+@test
+fun testReviewRound2Regressions(): void {
+  // 1. optionalDependencies overrides dependencies in package.json (npm spec),
+  //    and classifyPackageFiles excludes raw package.json from prodFileHashes.
+  optRes = Skpm.parsePackageJson(
+    "packages/a",
+    `{"name":"a","version":"1.0.0","dependencies":{"fsevents":"^1.0.0"},"optionalDependencies":{"fsevents":"^2.0.0"}}`,
+  );
+  optPkg = optRes match {
+  | Success(m) -> m
+  | Failure(e) -> invariant_violation(e)
+  };
+  T.expectEq(optPkg.deps.size(), 1);
+  T.expectEq(optPkg.deps[0].kind, Skpm.DepOptional());
+  T.expectEq(optPkg.deps[0].req, "^2.0.0");
+
+  wf = Skpm.classifyPackageFiles(
+    "a",
+    Map[
+      "package.json" => "h0",
+      "src/index.ts" => "h1",
+      "tests/a.test.ts" => "h2",
+    ],
+  );
+  T.expectFalse(wf.prodFileHashes.containsKey("package.json"));
+  T.expectTrue(wf.prodFileHashes.containsKey("src/index.ts"));
+  T.expectTrue(wf.testFileHashes.containsKey("tests/a.test.ts"));
+
+  // 2. Evictions match prereleases (e.g. `<4.17.21` evicts `4.17.21-rc.1`) and
+  //    reject empty ranges / empty `||` branches.
+  T.expectTrue(Skpm.parseEvictionRange("").isFailure());
+  T.expectTrue(Skpm.parseEvictionRange("<4.17.21 || ").isFailure());
+  rcVer = Skpm.parseVersion("4.17.21-rc.1").fromSome();
+  relVer = Skpm.parseVersion("4.17.21").fromSome();
+  T.expectTrue(Skpm.versionMatchesEvictionRange(rcVer, "<4.17.21"));
+  T.expectFalse(Skpm.versionMatchesEvictionRange(relVer, "<4.17.21"));
+
+  // 3. Dev-only resolution errors do not perturb pubProdDepsDigestH / surface.
+  graph = Skpm.createGraph();
+  try {
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("pkg"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "pkg",
+              version => "1.0.0",
+              relPath => "packages/pkg",
+              deps => Array[],
+            },
+          );
+          tx.set(
+            Skpm.filesHandle(),
+            SKStore.SID("pkg"),
+            Skpm.WorkspaceFilesFile{
+              pkgName => "pkg",
+              prodFileHashes => Map["src/a.ts" => "v1"],
+            },
+          )
+        },
+      ],
+    };
+    surfBefore = graph.read(Skpm.kStageId, snap ->
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("pkg")).surfaceHash
+    );
+    // Add a broken devDependency -> prod surface must stay identical!
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("pkg"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "pkg",
+              version => "1.0.0",
+              relPath => "packages/pkg",
+              deps => Array[
+                Skpm.DepSpec{
+                  name => "missing-dev-tool",
+                  req => "^1.0.0",
+                  kind => Skpm.DepDev(),
+                },
+              ],
+            },
+          )
+        },
+      ],
+    };
+    surfAfter = graph.read(Skpm.kStageId, snap ->
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("pkg")).surfaceHash
+    );
+    T.expectEq(surfAfter, surfBefore);
+
+    // 4. AffectedFile exposes buildHash / testDigest for baseline recording.
+    aff1 = graph.read(Skpm.kStageId, snap ->
+      Skpm.affectedHandle().unsafeGet(snap, SKStore.SID("pkg"))
+    );
+    T.expectTrue(!aff1.buildHash.isEmpty());
+    T.expectTrue(!aff1.testDigest.isEmpty());
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.baselineSurfaceHandle(),
+            SKStore.SID("pkg"),
+            SKStore.StringFile(aff1.buildHash),
+          );
+          tx.set(
+            Skpm.baselineTestHandle(),
+            SKStore.SID("pkg"),
+            SKStore.StringFile(aff1.testDigest),
+          )
+        },
+      ],
+    };
+    aff2 = graph.read(Skpm.kStageId, snap ->
+      Skpm.affectedHandle().unsafeGet(snap, SKStore.SID("pkg"))
+    );
+    T.expectFalse(aff2.buildAffected);
+    T.expectFalse(aff2.testAffected)
+  } finally {
+    graph.close()
+  };
+
+  // 5. manifestSurfaceHash detects exports changes (ignoring devDependencies/version),
+  //    and nested */package.json is preserved in prodFileHashes.
+  m1 = Skpm.parsePackageJson(
+    "packages/a",
+    `{"name":"a","version":"1.0.0","exports":"./dist/a.js","devDependencies":{"vitest":"^1.0.0"}}`,
+  ).fromSuccess();
+  m2 = Skpm.parsePackageJson(
+    "packages/a",
+    `{"name":"a","version":"1.0.1","exports":"./dist/a.js","devDependencies":{"vitest":"^2.0.0"}}`,
+  ).fromSuccess();
+  m3 = Skpm.parsePackageJson(
+    "packages/a",
+    `{"name":"a","version":"1.0.1","exports":"./dist/b.js","devDependencies":{"vitest":"^2.0.0"}}`,
+  ).fromSuccess();
+  T.expectEq(m1.manifestSurfaceHash, m2.manifestSurfaceHash);
+  T.expectNe(m2.manifestSurfaceHash, m3.manifestSurfaceHash);
+
+  wfNested = Skpm.classifyPackageFiles(
+    "a",
+    Map["package.json" => "h0", "dist/esm/package.json" => "h1"],
+  );
+  T.expectFalse(wfNested.prodFileHashes.containsKey("package.json"));
+  T.expectTrue(wfNested.prodFileHashes.containsKey("dist/esm/package.json"))
+}
+
+@test
+fun testPeerIsolationWsManifestPropagationAndRangeOrderEdgeCases(): void {
+  // 1. Delimiter-only eviction range "," is rejected; bare X-ranges work.
+  T.expectTrue(Skpm.parseEvictionRange(",").isFailure());
+  T.expectTrue(Skpm.parseEvictionRange(" , ").isFailure());
+  v123 = Skpm.parseVersion("1.2.3").fromSome();
+  v200 = Skpm.parseVersion("2.0.0").fromSome();
+  T.expectTrue(Skpm.versionMatchesRange(v123, "1.x"));
+  T.expectFalse(Skpm.versionMatchesRange(v200, "1.x"));
+  T.expectTrue(Skpm.versionMatchesRange(v123, "1.2.*"));
+
+  // 2. parseSkpmToml preserves globalOverrides declaration order so specific
+  //    overrides declared before "**" are not shadowed.
+  cfg = Skpm.parseSkpmToml(
+    "[[overrides]]\nscope = \"examples/foo\"\ndep = \"zod\"\nreq = \"3.23.8\"\n\n[[overrides]]\nscope = \"**\"\ndep = \"zod\"\nreq = \"3.24.0\"\n",
+  ).fromSuccess();
+  T.expectEq(cfg.policy.globalOverrides.size(), 2);
+  T.expectEq(cfg.policy.globalOverrides[0].scopeGlob, "examples/foo");
+  T.expectEq(cfg.policy.globalOverrides[1].scopeGlob, "**");
+
+  // 3. parsePackageJson keeps peerDependencies in peerDeps without clobbering
+  //    same-name devDependencies pin.
+  libManifest = Skpm.parsePackageJson(
+    "packages/lib",
+    `{"name":"lib","version":"1.0.0","peerDependencies":{"react":"^18.0.0"},"devDependencies":{"react":"18.3.1"}}`,
+  ).fromSuccess();
+  T.expectEq(libManifest.deps.size(), 1);
+  T.expectEq(libManifest.deps[0].name, "react");
+  T.expectEq(libManifest.deps[0].req, "18.3.1");
+  T.expectFalse(libManifest.deps[0].kind.isProdSurface());
+  T.expectEq(libManifest.peerDeps.size(), 1);
+  T.expectEq(libManifest.peerDeps[0].name, "react");
+  T.expectEq(libManifest.peerDeps[0].req, "^18.0.0");
+
+  // 4. Production peerSetId ignores devDependencies, and workspace dep
+  //    manifestSurfaceHash propagates to downstream surfaceHash.
+  graph = Skpm.createGraph();
+  try {
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.repoHandle(),
+            SKStore.SID("react"),
+            Skpm.RepoPackageFile(
+              "react",
+              Array[
+                makeRelease("react", "18.2.0"),
+                makeRelease("react", "18.3.1"),
+              ],
+            ),
+          );
+          tx.set(
+            Skpm.repoHandle(),
+            SKStore.SID("react-query"),
+            Skpm.RepoPackageFile(
+              "react-query",
+              Array[
+                Skpm.PackageRelease{
+                  name => "react-query",
+                  version => "5.0.0",
+                  integrity => "sha512-rq-5",
+                  peerDeps => Array[
+                    Skpm.DepSpec{name => "react", req => "^18.0.0"},
+                  ],
+                },
+              ],
+            ),
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("core"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "core",
+              version => "1.0.0",
+              relPath => "packages/core",
+              manifestSurfaceHash => "exports-v1",
+            },
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "1.0.0",
+              relPath => "packages/app",
+              deps => Array[
+                Skpm.DepSpec{name => "core", req => "workspace:*"},
+                Skpm.DepSpec{name => "react-query", req => "^5.0.0"},
+                Skpm.DepSpec{
+                  name => "react",
+                  req => "18.2.0",
+                  kind => Skpm.DepDev(),
+                },
+              ],
+            },
+          )
+        },
+      ],
+    };
+
+    (surf1, scope1) = graph.read(Skpm.kStageId, snap ->
+      (
+        Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("app")),
+        Skpm.resolvedHandle().unsafeGet(
+          snap,
+          SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+        ),
+      )
+    );
+    rq1 = scope1.deps.filter(d -> d.name == "react-query")[0];
+    T.expectEq(rq1.peerSetId, "react@<unmet>");
+    T.expectTrue(
+      scope1.prodErrors.any(e -> e.contains("missing peer dependency 'react'")),
+    );
+
+    // Bump devDependencies.react 18.2.0 -> 18.3.1: prod surfaceHash stays identical!
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "1.0.0",
+              relPath => "packages/app",
+              deps => Array[
+                Skpm.DepSpec{name => "core", req => "workspace:*"},
+                Skpm.DepSpec{name => "react-query", req => "^5.0.0"},
+                Skpm.DepSpec{
+                  name => "react",
+                  req => "18.3.1",
+                  kind => Skpm.DepDev(),
+                },
+              ],
+            },
+          )
+        },
+      ],
+    };
+    surf2 = graph.read(Skpm.kStageId, snap ->
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("app"))
+    );
+    T.expectEq(surf2.surfaceHash, surf1.surfaceHash);
+
+    // Edit workspace dep `core` manifestSurfaceHash: downstream `app` surfaceHash changes!
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("core"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "core",
+              version => "1.0.0",
+              relPath => "packages/core",
+              manifestSurfaceHash => "exports-v2",
+            },
+          )
+        },
+      ],
+    };
+    surf3 = graph.read(Skpm.kStageId, snap ->
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("app"))
+    );
+    T.expectNe(surf3.surfaceHash, surf1.surfaceHash)
+  } finally {
+    graph.close()
+  }
+}
+
+module end;

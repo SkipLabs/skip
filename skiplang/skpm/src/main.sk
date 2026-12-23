@@ -1,0 +1,15 @@
+module Skpm;
+
+untracked fun main(): void {
+  svc = buildService();
+  argv = Environ.args().drop(1).collect(Array);
+  (code, output) = svc.runCliArgs(argv);
+  if (!output.isEmpty()) {
+    print_raw(output)
+  };
+  if (code != 0) {
+    exit(code)
+  }
+}
+
+module end;
