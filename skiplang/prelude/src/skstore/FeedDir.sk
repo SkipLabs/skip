@@ -870,6 +870,52 @@ class FeedHandle<K: Key, V: File>(
     context.setFeedDir(feed.removeWatermark(sessionId));
   }
 
+  private static fun cursorWatermarkKey(name: String): String {
+    `\0cursor:${name}`
+  }
+
+  // Return the durable next-tick cursor for named consumer `name`, or None()
+  // if `name` has never acknowledged a tick on this feed.
+  fun cursor(context: readonly Context, name: String): ?Tick {
+    context
+      .getFeedDir(this.dirName)
+      .watermarks.maybeGet(static::cursorWatermarkKey(name))
+  }
+
+  // Return changes pending for durable consumer `name` since its last `ack`.
+  // Returns `FeedReset(curTick)` if `name` has never acked or if journal
+  // eviction (`maxJournalKeys` / `resetAt`) advanced `tombLimit` past its
+  // cursor.
+  fun pending(context: readonly Context, name: String): FeedDiff<K> {
+    this.cursor(context, name) match {
+    | None() -> FeedReset(context.getTick())
+    | Some(since) -> this.changesAfter(context, since)
+    }
+  }
+
+  // Acknowledge that durable consumer `name` has consumed all changes up
+  // through `uptoTick` (as returned by `pending`). Stores `uptoTick` directly
+  // as the persisted watermark so subsequent writes at `uptoTick` are reported
+  // on the next `pending`, `purge` may reclaim ticks `< uptoTick`, and a stale
+  // `ack` whose `uptoTick <= tombLimit` still triggers `FeedReset` on the next
+  // `pending` rather than silently skipping evicted ticks.
+  fun ack(context: mutable Context, name: String, uptoTick: Tick): void {
+    curTick = context.getTick();
+    invariant(
+      uptoTick.value <= curTick.value,
+      `FeedHandle::ack: uptoTick (${
+        uptoTick.value
+      }) cannot exceed current tick (${curTick.value})`,
+    );
+    this.setWatermark(context, static::cursorWatermarkKey(name), uptoTick)
+  }
+
+  // Remove a durable named consumer cursor so it no longer retains journal
+  // ticks during `purge`.
+  fun removeCursor(context: mutable Context, name: String): void {
+    this.removeWatermark(context, static::cursorWatermarkKey(name))
+  }
+
   fun purge(context: mutable Context, minActiveTick: ?Tick = None()): void {
     context.requireWritable();
     feed = context.getFeedDir(this.dirName);

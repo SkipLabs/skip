@@ -1091,4 +1091,137 @@ fun testFeedDirBindForTargetNamelessDir(): void {
   T.expectTrue(context.maybeGetFeedDir(feedName).isSome());
 }
 
+@test
+fun testFeedHandleDurableCursorsPendingAckAndBoundedEviction(): void {
+  context = SKStore.Context::mcreate{};
+  src = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/cursor_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  // Small maxJournalKeys = 3 to test bounded eviction with an abandoned cursor.
+  feed = SKStore.FeedHandle::create(
+    context,
+    SKStore.DirName::create("/cursor_feed/"),
+    src,
+    1,
+    3,
+  );
+  context.update();
+
+  // Never-acked consumer sees FeedReset on first `pending`.
+  T.expectEq(feed.cursor(context, "disk"), None());
+  t0 = feed.pending(context, "disk") match {
+  | SKStore.FeedReset(t) -> t
+  | SKStore.FeedDelta _ -> invariant_violation("expected initial FeedReset")
+  };
+  feed.ack(context, "disk", t0);
+  feed.ack(context, "abandoned", t0);
+
+  // Immediately after ack at the same tick: empty FeedDelta (O(1) no-op).
+  feed.pending(context, "disk") match {
+  | SKStore.FeedDelta(keys, t) ->
+    T.expectTrue(keys.isEmpty());
+    T.expectEq(t, t0)
+  | SKStore.FeedReset _ -> invariant_violation("expected empty FeedDelta")
+  };
+
+  // Write key 2 -> "disk" sees exact delta {2}.
+  src.writeArray(context, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  context.update();
+  t1 = feed.pending(context, "disk") match {
+  | SKStore.FeedDelta(keys, t) ->
+    T.expectEq(keys.collect(Array), Array[SKStore.IID(2)]);
+    t
+  | SKStore.FeedReset _ -> invariant_violation("expected FeedDelta {2}")
+  };
+  feed.ack(context, "disk", t1);
+
+  // Cursor survives context clone (same mechanism as state.db persistence).
+  cloned = context.clone();
+  feed.pending(cloned, "disk") match {
+  | SKStore.FeedDelta(keys, _) -> T.expectTrue(keys.isEmpty())
+  | SKStore.FeedReset _ -> invariant_violation("cursor lost across clone")
+  };
+
+  // Push > maxJournalKeys (3) distinct keys across multiple ticks while
+  // "abandoned" never acks: maxJournalKeys cap still bounds the journal and
+  // forces "abandoned" to receive FeedReset without leaking!
+  for (i in Range(10, 16)) {
+    src.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(i)]);
+    context.update();
+    feed.purge(context);
+  };
+  T.expectTrue(context.getFeedDir(feed.dirName).journalKeyCount() <= 3);
+  feed.pending(context, "abandoned") match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("expected FeedReset for evicted abandoned cursor")
+  };
+
+  // removeCursor clears the durable watermark cleanly.
+  feed.removeCursor(context, "abandoned");
+  T.expectEq(feed.cursor(context, "abandoned"), None());
+
+  // Delayed/stale ack after journal eviction must NOT clamp past tombLimit:
+  // the subsequent `pending` must return FeedReset rather than skipping ticks.
+  staleTick = t1;
+  feed.ack(context, "delayed", staleTick);
+  T.expectEq(feed.cursor(context, "delayed"), Some(staleTick));
+  feed.pending(context, "delayed") match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("stale ack after eviction must still trigger FeedReset")
+  };
+
+  // Future tick ack is rejected.
+  T.expectThrow(() -> feed.ack(context, "delayed", context.getTick().next()));
+
+  // Session watermarks with the same raw name do not collide with durable cursors.
+  curDisk = feed.cursor(context, "disk").fromSome();
+  feed.setWatermark(context, "disk", SKStore.Tick(1));
+  T.expectEq(feed.cursor(context, "disk"), Some(curDisk));
+  feed.removeWatermark(context, "disk");
+  T.expectEq(feed.cursor(context, "disk"), Some(curDisk));
+
+  // FeedHandle::create on a non-empty dir before update() has tombLimit == curTick:
+  // ack(curTick) must NOT jump to curTick.next() and silently drop writes at curTick.
+  ctx2 = SKStore.Context::mcreate{};
+  src2 = ctx2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/cursor_nonempty/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  feed2 = SKStore.FeedHandle::create(
+    ctx2,
+    SKStore.DirName::create("/cursor_nonempty_feed/"),
+    src2,
+  );
+  tInit = feed2.pending(ctx2, "sink") match {
+  | SKStore.FeedReset(t) -> t
+  | SKStore.FeedDelta _ -> invariant_violation("expected initial FeedReset")
+  };
+  feed2.ack(ctx2, "sink", tInit);
+  src2.writeArray(ctx2, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  ctx2.update();
+  // Write at tInit must be observed (via FeedReset since tInit <= tombLimit),
+  // never silently dropped by jumping to tInit.next().
+  tAfter = feed2.pending(ctx2, "sink") match {
+  | SKStore.FeedReset(t) -> t
+  | SKStore.FeedDelta(ks, t) ->
+    T.expectTrue(ks.contains(SKStore.IID(2)));
+    t
+  };
+  feed2.ack(ctx2, "sink", tAfter);
+  src2.writeArray(ctx2, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  ctx2.update();
+  feed2.pending(ctx2, "sink") match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(ks.collect(Array), Array[SKStore.IID(3)])
+  | SKStore.FeedReset _ -> invariant_violation("expected FeedDelta {3}")
+  };
+}
+
 module end;
