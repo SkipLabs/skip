@@ -143,9 +143,8 @@ untracked fun testGraphServiceDefaultOpPositionalShortFlagsAndResources(): void 
       "0.1.0",
     );
 
-    (codeO, outO) = svc.runCliArgs(
-      Array["--state-db", Path.join(tmpDir, "s.db"), "openapi"],
-    );
+    dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+    (codeO, outO) = svc.runCliArgs(Array["--state-db", dbPath, "openapi"]);
     T.expectEq(codeO, 0);
     T.expectEq(
       JSON.decode(outO).expectMap()["openapi"].expectString(),
@@ -1222,6 +1221,178 @@ untracked fun testServerSecurityAndProtocolGuards(): void {
     T.expectEq(reportedPort, bound)
   } finally {
     listener.close()
+  }
+}
+
+@test
+untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
+  tmpDir = `/tmp/sk-graph-fs-auto-${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
+  txtFile = `${tmpDir}/hello.txt`;
+  binFile = `${tmpDir}/data.bin`;
+  try {
+    FileSystem.writeTextFile(txtFile, "hello");
+    FileSystem.writeTextFile(binFile, "123456");
+
+    txtPathsDir = SKStore.DirName::create("/gfs/txt_paths/");
+    binPathsDir = SKStore.DirName::create("/gfs/bin_paths/");
+    summaryDir = SKStore.DirName::create("/gfs/summary/");
+    summaryFeed = SKStore.DirName::create("/gfs/summary_feed/");
+    downstreamMount = SKStore.DirName::create("/gfs/mounted_summary/");
+    downstreamOut = SKStore.DirName::create("/gfs/out/");
+    downstreamOutFeed = SKStore.DirName::create("/gfs/out_feed/");
+    sinkOutFile = `${tmpDir}/sink_out.txt`;
+
+    svc = Skapi.GraphServiceBuilder::create(
+      "graph_fs_auto",
+      "1.0.0",
+      "multi-stage auto-refreshed FsHandle & FsBytesHandle",
+    )
+      .stage("reader", (g, _) ~> {
+        fsTxt = Cli.FsHandle::create(
+          g,
+          SKStore.DirName::create("/gfs/fs_txt/"),
+        );
+        fsBin = Cli.FsBytesHandle::create(
+          g,
+          SKStore.DirName::create("/gfs/fs_bin/"),
+        );
+        tPaths = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          txtPathsDir,
+          Array[(SKStore.UnitID::singleton, SKStore.StringFile(txtFile))],
+        );
+        bPaths = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          binPathsDir,
+          Array[(SKStore.UnitID::singleton, SKStore.StringFile(binFile))],
+        );
+        summary = g.map(
+          tPaths,
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          summaryDir,
+          (r, w, k, vals) ~> {
+            t = fsTxt.read(r, vals.first.value).default("");
+            bPath = r.maybeGet(bPaths, k).map(f -> f.value).default("");
+            bLen = fsBin.read(r, bPath).map(a -> a.size()).default(-1);
+            w.set(k, SKStore.StringFile(`${t}:${bLen}`))
+          },
+        );
+        _ = g.feed(summary, Some(summaryFeed))
+      })
+      .stage(
+        "consumer",
+        (g, upstreams) ~> {
+          mounted = g.mountFeed(
+            downstreamMount,
+            upstreams["reader"],
+            SKStore.FeedHandle(
+              SKStore.UnitID::keyType,
+              SKStore.StringFile::type,
+              summaryFeed,
+            ),
+          );
+          outH = g.map(
+            mounted,
+            SKStore.UnitID::keyType,
+            SKStore.StringFile::type,
+            downstreamOut,
+            (_, w, k, vals) ~> {
+              w.set(k, SKStore.StringFile(`out=${vals.first.value}`))
+            },
+          );
+          _ = g.feed(outH, Some(downstreamOutFeed))
+        },
+        Array[
+          SKStore.StageFeedMount{
+            upstreamStage => "reader",
+            sourceFeed => summaryFeed,
+            mountName => downstreamMount,
+          },
+        ],
+      )
+      .sink("consumer", "disk", Array[downstreamOutFeed], (snap, _, tick) ~> {
+        SKStore.EHandle(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          downstreamOut,
+        )
+          .unsafeMaybeGet(snap, SKStore.UnitID::singleton)
+          .each(f -> FileSystem.writeTextFile(sinkOutFile, f.value));
+        outFeed = SKStore.FeedHandle(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          downstreamOutFeed,
+        );
+        Some(tx ~> tx.feedSetWatermark(outFeed, `\0cursor:disk`, tick))
+      })
+      .mutation(
+        "run",
+        "Run graph without manual fs.refresh",
+        Array[],
+        untracked (ctx, _) ~> {
+          res = ctx.graph.run{};
+          out = ctx.graph.read("consumer", c ->
+            SKStore.EHandle(
+              SKStore.UnitID::keyType,
+              SKStore.StringFile::type,
+              downstreamOut,
+            ).unsafeGet(c, SKStore.UnitID::singleton).value
+          );
+          Success(
+            JSON.Object[
+              "out" => JSON.String(out),
+              "readerExecuted" => JSON.Bool(res.stage("reader").executed),
+              "consumerExecuted" => JSON.Bool(res.stage("consumer").executed),
+            ],
+          )
+        },
+      )
+      .build();
+
+    dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
+    slot = Some(`gfs_auto_${Time.time_ns()}`);
+    rt = svc.openRuntime{stateDb => Some(dbPath), slot};
+    try {
+      // Run 1: cold run reads both files, propagates downstream, and post-commit sink writes file.
+      r1 = rt
+        .callOperation("run", Skapi.Params(Map[]))
+        .fromSuccess()
+        .expectObject();
+      T.expectEq(r1["out"].expectString(), "out=hello:6");
+      T.expectEq(FileSystem.readTextFile(sinkOutFile), "out=hello:6");
+      T.expectTrue(r1["readerExecuted"].expectBool());
+      T.expectTrue(r1["consumerExecuted"].expectBool());
+
+      // Run 2: unchanged files -> O(1) cut-off on both stages.
+      r2 = rt
+        .callOperation("run", Skapi.Params(Map[]))
+        .fromSuccess()
+        .expectObject();
+      T.expectEq(r2["out"].expectString(), "out=hello:6");
+      T.expectFalse(r2["readerExecuted"].expectBool());
+      T.expectFalse(r2["consumerExecuted"].expectBool());
+
+      // Run 3: edit both files on disk -> auto-registered sources refresh,
+      // propagate downstream, and post-commit sink writes updated output!
+      FileSystem.writeTextFile(txtFile, "world");
+      FileSystem.writeTextFile(binFile, "1234567890");
+      r3 = rt
+        .callOperation("run", Skapi.Params(Map[]))
+        .fromSuccess()
+        .expectObject();
+      T.expectEq(r3["out"].expectString(), "out=world:10");
+      T.expectEq(FileSystem.readTextFile(sinkOutFile), "out=world:10");
+      T.expectTrue(r3["readerExecuted"].expectBool());
+      T.expectTrue(r3["consumerExecuted"].expectBool())
+    } finally {
+      rt.close()
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
 }
 

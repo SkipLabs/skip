@@ -927,4 +927,132 @@ untracked fun testReactiveCliDistinctScopeNamesCoexistInSharedStore(): void {
   }
 }
 
+private class FsBytesTestHandles(
+  fs: Cli.FsBytesHandle,
+  paths: SKStore.EHandle<SKStore.SID, SKStore.BoolFile>,
+  sizes: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+)
+
+@test
+fun testFsBytesHandleAutoRefreshAndEviction(): void {
+  tmpDir = `/tmp/sk-fsbytes-test-${Time.time_ns()}`;
+  _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
+  binFile = `${tmpDir}/obj.bin`;
+  try {
+    // Write raw binary payload containing NUL and high bytes.
+    f1 = IO.File::open(
+      binFile,
+      IO.OpenOptions{
+        write => true,
+        create => true,
+        truncate => true,
+        mode => 0o644,
+      },
+    );
+    _ = f1
+      .write_all(
+        Array[
+          UInt8::truncate(0x00),
+          UInt8::truncate(0x7F),
+          UInt8::truncate(0x45),
+          UInt8::truncate(0x4C),
+          UInt8::truncate(0x46),
+          UInt8::truncate(0xFF),
+        ].bytes(),
+      )
+      .fromSuccess();
+    f1.close();
+
+    store = SKStore.Store::openFun{
+      build => g ~> {
+        fs = Cli.FsBytesHandle::create(
+          g,
+          SKStore.DirName::create("/fsbytes_test/fs/"),
+        );
+        paths = g.input(
+          SKStore.SID::keyType,
+          SKStore.BoolFile::type,
+          SKStore.DirName::create("/fsbytes_test/paths/"),
+        );
+        sizes = g.map(
+          paths,
+          SKStore.SID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/fsbytes_test/sizes/"),
+          (r, w, k, _) ~> {
+            fs.read(r, k.value).each(bytes ->
+              w.set(k, SKStore.IntFile(bytes.size()))
+            )
+          },
+        );
+        FsBytesTestHandles(fs, paths, sizes)
+      },
+    };
+    try {
+      store.transaction((tx, h) ~> {
+        tx.set(h.paths, SKStore.SID(binFile), SKStore.BoolFile(true))
+      });
+      T.expectEq(
+        store.read((ctx, h) ->
+          h.sizes.unsafeGet(ctx, SKStore.SID(binFile)).value
+        ),
+        6,
+      );
+
+      // Edit file within the same second: Store's auto-registered source
+      // refreshes FsBytesHandle without any manual `fs.refresh(tx)` call.
+      f2 = IO.File::open(
+        binFile,
+        IO.OpenOptions{
+          write => true,
+          create => true,
+          truncate => true,
+          mode => 0o644,
+        },
+      );
+      _ = f2
+        .write_all(
+          Array[
+            UInt8::truncate(0x00),
+            UInt8::truncate(0x01),
+            UInt8::truncate(0x02),
+            UInt8::truncate(0x03),
+          ].bytes(),
+        )
+        .fromSuccess();
+      f2.close();
+
+      store.transaction((_, _) ~> void);
+      T.expectEq(
+        store.read((ctx, h) ->
+          h.sizes.unsafeGet(ctx, SKStore.SID(binFile)).value
+        ),
+        4,
+      );
+
+      // Removing the path removes the derived entry and evicts the unreferenced
+      // FsBytesHandle key on the next automatic refresh.
+      store.transaction((tx, h) ~> {
+        tx.remove(h.paths, SKStore.SID(binFile))
+      });
+      T.expectTrue(
+        store.read((ctx, h) ->
+          h.sizes.unsafeMaybeGet(ctx, SKStore.SID(binFile)).isNone()
+        ),
+      );
+      store.transaction((_, _) ~> void);
+      normKey = SKStore.SID(Cli.FsHandle::normalizePath(binFile));
+      T.expectTrue(
+        store.transaction((tx, h) ~>
+          tx.lazyKeys(h.fs.handle).values().all(k -> k != normKey)
+        ),
+      )
+    } finally {
+      store.close()
+    }
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
 module end;

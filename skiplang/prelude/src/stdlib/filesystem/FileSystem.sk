@@ -312,6 +312,17 @@ untracked fun tryReadTextFile(path: String): Result<String, IO.Error> {
 }
 
 @allow_tracked_call
+untracked fun tryReadBinaryFile(path: String): Result<Array<UInt8>, IO.Error> {
+  file = IO.File::tryOpen(path, IO.OpenOptions{read => true})?;
+  buf = mutable Vector<UInt8>[];
+  try {
+    file.read_to_end(buf).map(_ -> buf.toArray())
+  } finally {
+    file.close()
+  }
+}
+
+@allow_tracked_call
 untracked fun tryWriteTextFile(
   path: String,
   contents: String,

@@ -105,6 +105,7 @@ mutable class GraphServiceBuilder private (
   > = mutable Vector[],
   private envAllowlistVec: mutable Vector<String> = mutable Vector[],
   private resourcesVec: mutable Vector<ServiceResourceSpec> = mutable Vector[],
+  private sinksVec: mutable Vector<SKStore.StageFeedSink> = mutable Vector[],
   private ops: mutable Vector<GraphOperation> = mutable Vector[],
   private mutable defaultOpName: ?String = None(),
   private mutable includeRuntimeArgs: Bool = false,
@@ -144,6 +145,26 @@ mutable class GraphServiceBuilder private (
     deps: Array<SKStore.StageMountDep> = Array[],
   ): mutable this {
     this.stages.push((id, build, deps));
+    this
+  }
+
+  // Register a declarative post-commit feed sink on stage `stageId` backed by
+  // `SKStore.FeedDispatcher` (`DMSync`) and `FeedDir` durable cursors.
+  mutable fun sink(
+    stageId: String,
+    name: String,
+    feeds: Array<SKStore.DirName>,
+    onDeliver: (
+      readonly SKStore.Context,
+      SortedSet<SKStore.DirName>,
+      SKStore.Tick,
+    ) ~> ?(mutable SKStore.TxContext ~> void),
+  ){
+    durableCursor: Bool = true,
+  }: mutable this {
+    this.sinksVec.push(
+      SKStore.StageFeedSink(stageId, name, feeds, onDeliver, durableCursor),
+    );
     this
   }
 
@@ -366,6 +387,7 @@ mutable class GraphServiceBuilder private (
       envAllowlist => this.envAllowlistVec.toArray(),
       resources => this.resourcesVec.toArray(),
       resourcesByName => resourcesByName.chill(),
+      sinks => this.sinksVec.toArray(),
       operations => this.ops.toArray(),
       byName => byName.chill(),
       defaultOperation => this.defaultOpName,
@@ -391,6 +413,7 @@ class ReactiveGraphService{
   envAllowlist: Array<String>,
   resources: Array<ServiceResourceSpec>,
   resourcesByName: Map<String, ServiceResourceSpec>,
+  sinks: Array<SKStore.StageFeedSink> = Array[],
   operations: Array<GraphOperation>,
   byName: Map<String, GraphOperation>,
   defaultOperation: ?String,
@@ -571,6 +594,9 @@ class ReactiveGraphService{
       };
       for ((stageId, buildFn, deps) in this.stages) {
         graph.addStageFun{id => stageId, build => buildFn, deps}
+      };
+      for (sink in this.sinks) {
+        graph.addSink(sink)
       }
     } catch {
     | exn ->

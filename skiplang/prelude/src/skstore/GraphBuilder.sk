@@ -419,6 +419,23 @@ class GraphScope private () {
     force: Bool = false,
     activeScopes: SortedSet<DirName> = SortedSet[],
   }: (Handles, Bool) {
+    (handles, changed, _) = static::reconcileWithDetails(
+      context,
+      scopeName,
+      builder,
+    ){settle, force, activeScopes};
+    (handles, changed)
+  }
+
+  static fun reconcileWithDetails<Handles: frozen>(
+    context: mutable Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ){
+    settle: Bool = true,
+    force: Bool = false,
+    activeScopes: SortedSet<DirName> = SortedSet[],
+  }: (Handles, Bool, Array<mutable TxContext ~> void>) {
     context.requireWritable();
     invariant(
       !activeScopes.contains(scopeName),
@@ -613,12 +630,28 @@ class GraphScope private () {
       if (settle && context.currentArrow().isNone() && changed) {
         context.update()
       };
-      (handles, changed)
+      (handles, changed, g.snapshotSources())
     } catch {
     | exn ->
       context.replaceFromSaved(savedCtx);
       throw exn
     }
+  }
+
+  static fun reconcileWithSources<Handles: frozen>(
+    context: mutable Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ){
+    settle: Bool = true,
+    force: Bool = false,
+  }: (Handles, Array<mutable TxContext ~> void>) {
+    (handles, _, sources) = static::reconcileWithDetails(
+      context,
+      scopeName,
+      builder,
+    ){settle, force};
+    (handles, sources)
   }
 
   static fun reconcile<Handles: frozen>(
@@ -629,7 +662,7 @@ class GraphScope private () {
     settle: Bool = true,
     force: Bool = false,
   }: Handles {
-    static::reconcileWithChanged(context, scopeName, builder){settle, force}.i0
+    static::reconcileWithDetails(context, scopeName, builder){settle, force}.i0
   }
 
   // Runs a scoped graph build returning `changed: Bool` (used by `ContextGraph`
@@ -689,19 +722,29 @@ class GraphScope private () {
   // topology/mapper changes (hot-reload safe: zero closures persisted in
   // `state.db`, runs `build(g)` on a throwaway `mclone()` and returns
   // `Some(handles)` iff every directory/mount was reused cleanly).
+  static fun tryReuseUnchangedWithSources<Handles: frozen>(
+    context: readonly Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ): ?(Handles, Array<mutable TxContext ~> void>) {
+    if (!static::hasScope(context, scopeName)) return None();
+    probe = context.mclone();
+    (handles, changed, sources) = static::reconcileWithDetails(
+      probe,
+      scopeName,
+      builder,
+    ){settle => false};
+    if (!changed) Some((handles, sources)) else None()
+  }
+
   static fun tryReuseUnchanged<Handles: frozen>(
     context: readonly Context,
     scopeName: DirName,
     builder: GraphBuilder<Handles>,
   ): ?Handles {
-    if (!static::hasScope(context, scopeName)) return None();
-    probe = context.mclone();
-    (handles, changed) = static::reconcileWithChanged(
-      probe,
-      scopeName,
-      builder,
-    ){settle => false};
-    if (!changed) Some(handles) else None()
+    static::tryReuseUnchangedWithSources(context, scopeName, builder).map(p ->
+      p.i0
+    )
   }
 
   static fun hasScope(context: readonly Context, scopeName: DirName): Bool {
@@ -864,6 +907,7 @@ mutable class GraphContext private (
   private savedCtx: readonly Context,
   private mutable recreatedDirs: SortedSet<DirName> = SortedSet[],
   private mutable mountChanged: Bool = false,
+  private sources: mutable Vector<mutable TxContext ~> void> = mutable Vector[],
 ) {
   static fun mcreate(
     ctx: mutable Context,
@@ -891,7 +935,18 @@ mutable class GraphContext private (
       savedCtx.default(ctx),
       SortedSet[],
       false,
+      mutable Vector[],
     )
+  }
+
+  // Register a reactive input source (e.g. `Cli.FsHandle` / `Cli.FsBytesHandle`)
+  // that `SKStore.Store` refreshes automatically before every `update()`.
+  mutable fun addSource(refresh: mutable TxContext ~> void): void {
+    this.sources.push(refresh)
+  }
+
+  readonly fun snapshotSources(): Array<mutable TxContext ~> void> {
+    this.sources.toArray()
   }
 
   readonly fun hasMountChanges(): Bool {
